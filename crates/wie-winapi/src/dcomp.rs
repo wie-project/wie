@@ -54,6 +54,26 @@ const IID_IDCOMPOSITION_DEVICE: [u8; 16] = [
     0x3A, 0xA9, 0x7E, 0xC3, 0xAA, 0xE7, 0x0D, 0x45, 0xB1, 0x6F, 0x97, 0x46, 0xCB, 0x04, 0x07, 0xF3,
 ];
 
+/// `IID_IDCompositionDevice2` = `{75F6468D-1B8E-447C-9BC6-75FEA80B5B25}`.
+const IID_IDCOMPOSITION_DEVICE2: [u8; 16] = [
+    0x8D, 0x46, 0xF6, 0x75, 0x8E, 0x1B, 0x7C, 0x44, 0x9B, 0xC6, 0x75, 0xFE, 0xA8, 0x0B, 0x5B, 0x25,
+];
+
+/// `IID_IDCompositionDevice3` = `{0987CB06-F916-48BF-8D35-CE7641781BD9}`.
+const IID_IDCOMPOSITION_DEVICE3: [u8; 16] = [
+    0x06, 0xCB, 0x87, 0x09, 0x16, 0xF9, 0xBF, 0x48, 0x8D, 0x35, 0xCE, 0x76, 0x41, 0x78, 0x1B, 0xD9,
+];
+
+/// `IID_IDCompositionDesktopDevice` = `{5F4633FE-1E08-4CB8-8C75-CE24333F5602}`.
+const IID_IDCOMPOSITION_DESKTOP_DEVICE: [u8; 16] = [
+    0xFE, 0x33, 0x46, 0x5F, 0x08, 0x1E, 0xB8, 0x4C, 0x8C, 0x75, 0xCE, 0x24, 0x33, 0x3F, 0x56, 0x02,
+];
+
+/// `IID_IDCompositionSurfaceFactory` = `{E334BC12-3937-4E02-85EB-FCF4EB30D2C8}`.
+const IID_IDCOMPOSITION_SURFACE_FACTORY: [u8; 16] = [
+    0x12, 0xBC, 0x34, 0xE3, 0x37, 0x39, 0x02, 0x4E, 0x85, 0xEB, 0xFC, 0xF4, 0xEB, 0x30, 0xD2, 0xC8,
+];
+
 /// `IID_IDCompositionTarget` = `{EACDD04C-117E-4E17-88F4-D1B12B0E3D89}`.
 const IID_IDCOMPOSITION_TARGET: [u8; 16] = [
     0x4C, 0xD0, 0xCD, 0xEA, 0x7E, 0x11, 0x17, 0x4E, 0x88, 0xF4, 0xD1, 0xB1, 0x2B, 0x0E, 0x3D, 0x89,
@@ -64,16 +84,31 @@ const IID_IDCOMPOSITION_VISUAL: [u8; 16] = [
     0x9D, 0x05, 0x93, 0x4D, 0x7B, 0x09, 0x51, 0x46, 0x9A, 0x60, 0xF0, 0xF2, 0x51, 0x16, 0xE2, 0xF3,
 ];
 
-/// `IDCompositionDevice` vtable length: 3 `IUnknown` slots + the device
-/// methods a guest can reach (slots `3..=25`).
-const DEVICE_SLOTS: usize = 26;
+/// `IDCompositionDevice` vtable length: 3 `IUnknown` slots + the 22 methods of
+/// the first interface (slots `3..=26`).
+const DEVICE_SLOTS: usize = 27;
+
+/// `IDCompositionDevice3` vtable length: 3 `IUnknown` slots + the 21 methods
+/// `IDCompositionDevice2` adds (slots `3..=23`) + the 13 effect factories
+/// `IDCompositionDevice3` adds (slots `24..=36`).
+const DEVICE3_SLOTS: usize = 37;
+
+/// `IDCompositionDesktopDevice` vtable length: the same 21 methods (slots
+/// `3..=23`) + `CreateTargetForHwnd`, `CreateSurfaceFromHandle` and
+/// `CreateSurfaceFromHwnd` (slots `24..=26`).
+const DESKTOP_DEVICE_SLOTS: usize = 27;
 
 /// `IDCompositionTarget` vtable length: 3 `IUnknown` slots + `SetRoot`.
 const TARGET_SLOTS: usize = 5;
 
-/// `IDCompositionVisual` vtable length: 3 `IUnknown` slots + 21 property and
-/// tree setters (slots `3..=23`).
-const VISUAL_SLOTS: usize = 24;
+/// `IDCompositionSurfaceFactory` vtable length: the `IUnknown` trio plus
+/// `CreateSurface` and `CreateVirtualSurface`.
+const SURFACE_FACTORY_SLOTS: usize = 5;
+
+/// `IDCompositionVisual2` vtable length: 3 `IUnknown` slots + the 17
+/// `IDCompositionVisual` methods (slots `3..=19`) + `SetOpacityMode` and
+/// `SetBackFaceVisibility` (slots `20`, `21`).
+const VISUAL_SLOTS: usize = 22;
 
 /// `IDCompositionSurface` vtable length: the `IUnknown` trio plus `BeginDraw`,
 /// `EndDraw`, `SuspendDraw`, `ResumeDraw` and `Scroll`.
@@ -455,6 +490,14 @@ struct ComposedLayer {
 pub struct DCompState {
     /// COM object → refcount.
     refcounts: HashMap<u64, u32>,
+    /// Any device view object → the one it is a view of, itself for the first.
+    ///
+    /// A device answers three interfaces with three vtables, so it is three host
+    /// COM objects over one compositor. This map is how a `QueryInterface` from
+    /// any of them finds the object the others were allocated against.
+    family_roots: HashMap<u64, u64>,
+    /// `(view root, view key)` → the object handed out for that view.
+    device_views: HashMap<(u64, u8), u64>,
     /// `IDCompositionTarget` → the visual installed by `SetRoot`.
     roots: HashMap<u64, u64>,
     /// `IDCompositionTarget` → the `HWND` it was created for.
@@ -515,6 +558,13 @@ impl DCompState {
             self.surfaces.remove(&obj);
             self.transforms.remove(&obj);
             self.effect_opacity.remove(&obj);
+            // A dead view takes its family membership with it, so the next
+            // `QueryInterface` from a surviving sibling re-allocates rather than
+            // handing back an object that no longer exists.
+            self.family_roots.remove(&obj);
+            self.device_views.retain(|(root, _), object| {
+                *root != obj && *object != obj
+            });
         }
         left
     }
@@ -913,8 +963,8 @@ crate::soft_dispatch::soft_exports! {
     ("dcompositionattachmousedragtohwnd", handle_e_notimpl),
     ("dcompositionattachmousewheeltohwnd", handle_e_notimpl),
     ("dcompositioncreatedevice", handle_dcomposition_create_device),
-    ("dcompositioncreatedevice2", handle_dcomposition_create_device),
-    ("dcompositioncreatedevice3", handle_dcomposition_create_device),
+    ("dcompositioncreatedevice2", handle_dcomposition_create_device2),
+    ("dcompositioncreatedevice3", handle_dcomposition_create_device3),
     ("dcompositioncreatesurfacehandle", handle_dcomposition_create_surface_handle),
     ("deserializeeffectdescription", handle_e_notimpl),
     ("dllcanunloadnow", handle_s_ok),
@@ -933,8 +983,11 @@ pub fn dispatch_dcomp(
 ) -> Result<Option<WinApiHandlerResult>> {
     if let Some((prefix, slot)) = parse_com_slot(name) {
         let res = match prefix {
-            "IDCompositionDevice" => dispatch_device(ctx, slot)?,
+            "IDCompositionDevice" => dispatch_device(ctx, DeviceView::Device1, slot)?,
+            "IDCompositionDevice3" => dispatch_device(ctx, DeviceView::Device3, slot)?,
+            "IDCompositionDesktopDevice" => dispatch_device(ctx, DeviceView::Desktop, slot)?,
             "IDCompositionTarget" => dispatch_target(ctx, slot)?,
+            "IDCompositionSurfaceFactory" => dispatch_surface_factory(ctx, slot)?,
             "IDCompositionVisual" => dispatch_visual(ctx, slot)?,
             "IDCompositionSurface" => dispatch_surface(ctx, slot)?,
             "IDCompositionTranslateTransform"
@@ -963,45 +1016,310 @@ fn handle_e_notimpl(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
     ctx.finish(E_NOTIMPL)
 }
 
-/// `HRESULT DCompositionCreateDevice([in] IDXGIDevice *dxgiDevice,
-/// [in] REFIID iid, [out] void **dcompositionDevice)`
+/// Which DirectComposition device interface one host COM object answers as.
 ///
-/// Shared by `DCompositionCreateDevice2` and `DCompositionCreateDevice3`: all
-/// three take a rendering device WIE does not bind to a compositor, so only the
-/// trailing `(riid, ppv)` pair is read and the `iid` decides whether the caller
-/// gets an `IDCompositionDevice`.
+/// A real `dcomp.dll` returns ONE device object, and `QueryInterface` on it
+/// answers `IDCompositionDevice`, `IDCompositionDevice2`/`3`/… and
+/// `IDCompositionDesktopDevice`. Those interfaces do **not** share a vtable: the
+/// numbering agrees up to slot 23 and then diverges — `IDCompositionDevice2`
+/// ends there, `IDCompositionDevice3` adds thirteen effect factories, and
+/// `IDCompositionDesktopDevice` adds `CreateTargetForHwnd`,
+/// `CreateSurfaceFromHandle` and `CreateSurfaceFromHwnd`. So each view is a
+/// host COM object of its own over the same compositor, which is only ever
+/// observable through `QueryInterface` — the same door a real device's
+/// interface pointers come out of.
+///
+/// Getting this wrong is not cosmetic: a guest that asks for
+/// `IDCompositionDesktopDevice` (Chromium does, then calls `CreateTargetForHwnd`
+/// at slot 24) and is handed the `IDCompositionDevice3` shape instead lands on
+/// `CreateGaussianBlurEffect`, and vice versa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceView {
+    /// `IDCompositionDevice`, the `DCompositionCreateDevice` interface.
+    Device1,
+    /// `IDCompositionDevice2` and `IDCompositionDevice3`, what
+    /// `DCompositionCreateDevice2` and `…3` hand out.
+    Device3,
+    /// `IDCompositionDesktopDevice`, which is what a guest needs to bind a
+    /// device to an `HWND`.
+    Desktop,
+}
+
+impl DeviceView {
+    /// The host COM interface this view is allocated as, which is what its
+    /// vtable slots encode.
+    const fn iface(self) -> HostComIface {
+        match self {
+            Self::Device1 => HostComIface::DCompDevice,
+            Self::Device3 => HostComIface::DCompDevice3,
+            Self::Desktop => HostComIface::DCompDesktopDevice,
+        }
+    }
+
+    /// Vtable length, `IUnknown` included.
+    const fn slots(self) -> usize {
+        match self {
+            Self::Device1 => DEVICE_SLOTS,
+            Self::Device3 => DEVICE3_SLOTS,
+            Self::Desktop => DESKTOP_DEVICE_SLOTS,
+        }
+    }
+
+    /// Map key for [`DCompState::device_views`], stable across releases.
+    const fn key(self) -> u8 {
+        match self {
+            Self::Device1 => 0,
+            Self::Device3 => 1,
+            Self::Desktop => 2,
+        }
+    }
+
+    /// The view an `riid` names, or `None` for an interface this compositor
+    /// does not implement. `IID_IDCompositionDevice2` shares the `Device3`
+    /// vtable: `IDCompositionDevice3` only adds slots, so the same object
+    /// serves both, exactly as the effects-free caller never reaches them.
+    fn view_for_iid(iid: &[u8; 16]) -> Option<Self> {
+        if *iid == IID_IDCOMPOSITION_DEVICE {
+            return Some(Self::Device1);
+        }
+        if *iid == IID_IDCOMPOSITION_DEVICE2 || *iid == IID_IDCOMPOSITION_DEVICE3 {
+            return Some(Self::Device3);
+        }
+        if *iid == IID_IDCOMPOSITION_DESKTOP_DEVICE {
+            return Some(Self::Desktop);
+        }
+        None
+    }
+
+    /// The method a vtable slot names, or `None` past the end of this view.
+    fn method(self, slot: u8) -> Option<DeviceMethod> {
+        let method = match self {
+            // `IDCompositionDevice`, in SDK declaration order (the ABI order the
+            // MSVC-built callers compile against).
+            Self::Device1 => match slot {
+                3 => DeviceMethod::Commit,
+                4 => DeviceMethod::WaitForCommitCompletion,
+                5 => DeviceMethod::GetFrameStatistics,
+                6 => DeviceMethod::CreateTargetForHwnd,
+                7 => DeviceMethod::CreateVisual,
+                8 => DeviceMethod::CreateSurface,
+                9 => DeviceMethod::CreateVirtualSurface,
+                10 => DeviceMethod::CreateSurfaceFromHandle,
+                11 => DeviceMethod::CreateSurfaceFromHwnd,
+                12 => DeviceMethod::CreateTransform(TransformKind::Translate),
+                13 => DeviceMethod::CreateTransform(TransformKind::Scale),
+                14 => DeviceMethod::CreateTransform(TransformKind::Rotate),
+                15 => DeviceMethod::UnmodelledObject(1),
+                16 => DeviceMethod::CreateTransform(TransformKind::Matrix),
+                17 => DeviceMethod::UnmodelledObject(3),
+                18..=22 => DeviceMethod::UnmodelledObject(1),
+                23 => DeviceMethod::CreateEffectGroup,
+                24 => DeviceMethod::UnmodelledObject(1),
+                25 => DeviceMethod::UnmodelledObject(1),
+                26 => DeviceMethod::CheckDeviceState,
+                _ => return None,
+            },
+            // `IDCompositionDevice3`: the `IDCompositionDevice2` methods first,
+            // then the thirteen effect factories.
+            Self::Device3 => match slot {
+                3 => DeviceMethod::Commit,
+                4 => DeviceMethod::WaitForCommitCompletion,
+                5 => DeviceMethod::GetFrameStatistics,
+                6 => DeviceMethod::CreateVisual,
+                7 => DeviceMethod::CreateSurfaceFactory,
+                8 => DeviceMethod::CreateSurface,
+                9 => DeviceMethod::CreateVirtualSurface,
+                10 => DeviceMethod::CreateTransform(TransformKind::Translate),
+                11 => DeviceMethod::CreateTransform(TransformKind::Scale),
+                12 => DeviceMethod::CreateTransform(TransformKind::Rotate),
+                13 => DeviceMethod::UnmodelledObject(1),
+                14 => DeviceMethod::CreateTransform(TransformKind::Matrix),
+                15 => DeviceMethod::UnmodelledObject(3),
+                16..=20 => DeviceMethod::UnmodelledObject(1),
+                21 => DeviceMethod::CreateEffectGroup,
+                22 => DeviceMethod::UnmodelledObject(1),
+                23 => DeviceMethod::UnmodelledObject(1),
+                24..=36 => DeviceMethod::EffectFactory,
+                _ => return None,
+            },
+            // `IDCompositionDesktopDevice`: `IDCompositionDevice2` plus the three
+            // window-bound factories.
+            Self::Desktop => match slot {
+                3 => DeviceMethod::Commit,
+                4 => DeviceMethod::WaitForCommitCompletion,
+                5 => DeviceMethod::GetFrameStatistics,
+                6 => DeviceMethod::CreateVisual,
+                7 => DeviceMethod::CreateSurfaceFactory,
+                8 => DeviceMethod::CreateSurface,
+                9 => DeviceMethod::CreateVirtualSurface,
+                10 => DeviceMethod::CreateTransform(TransformKind::Translate),
+                11 => DeviceMethod::CreateTransform(TransformKind::Scale),
+                12 => DeviceMethod::CreateTransform(TransformKind::Rotate),
+                13 => DeviceMethod::UnmodelledObject(1),
+                14 => DeviceMethod::CreateTransform(TransformKind::Matrix),
+                15 => DeviceMethod::UnmodelledObject(3),
+                16..=20 => DeviceMethod::UnmodelledObject(1),
+                21 => DeviceMethod::CreateEffectGroup,
+                22 => DeviceMethod::UnmodelledObject(1),
+                23 => DeviceMethod::UnmodelledObject(1),
+                24 => DeviceMethod::CreateTargetForHwnd,
+                25 => DeviceMethod::CreateSurfaceFromHandle,
+                26 => DeviceMethod::CreateSurfaceFromHwnd,
+                _ => return None,
+            },
+        };
+        Some(method)
+    }
+}
+
+/// One method of a DirectComposition device vtable, by name rather than by the
+/// slot number each view assigns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceMethod {
+    /// `Commit`.
+    Commit,
+    /// `WaitForCommitCompletion`.
+    WaitForCommitCompletion,
+    /// `GetFrameStatistics`.
+    GetFrameStatistics,
+    /// `CreateTargetForHwnd(HWND, BOOL, IDCompositionTarget **)`.
+    CreateTargetForHwnd,
+    /// `CreateVisual(IDCompositionVisual2 **)`.
+    CreateVisual,
+    /// `CreateSurfaceFactory(IUnknown *, IDCompositionSurfaceFactory **)`.
+    CreateSurfaceFactory,
+    /// `CreateSurface(UINT, UINT, DXGI_FORMAT, DXGI_ALPHA_MODE, … **)`.
+    CreateSurface,
+    /// `CreateVirtualSurface(…)`.
+    CreateVirtualSurface,
+    /// `CreateSurfaceFromHandle(HANDLE, IUnknown **)`.
+    CreateSurfaceFromHandle,
+    /// `CreateSurfaceFromHwnd(HWND, IUnknown **)`.
+    CreateSurfaceFromHwnd,
+    /// One of the `Create*Transform` factories WIE models.
+    CreateTransform(TransformKind),
+    /// A factory whose out pointer is argument `N`, nulled: the transform kinds
+    /// WIE has no geometry for, the rectangle clip, the animation, and the two
+    /// window-bound surfaces. `S_OK` with a nulled out parameter is what the
+    /// SDK permits on failure and is what a guest that only clears a property
+    /// (a null transform, a null clip) needs.
+    UnmodelledObject(u8),
+    /// `CreateEffectGroup(IDCompositionEffectGroup **)`.
+    CreateEffectGroup,
+    /// `CheckDeviceState(BOOL *)`.
+    CheckDeviceState,
+    /// One of the thirteen `IDCompositionDevice3` effect factories, which need
+    /// a Direct2D effect behind them: `E_NOTIMPL`, out pointer untouched.
+    EffectFactory,
+}
+
+/// `HRESULT DCompositionCreateDevice([in] IDXGIDevice *dxgiDevice,
+/// [in] REFIID iid, [out] void **dcompositionDevice)`.
+fn handle_dcomposition_create_device(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    create_device(ctx, DeviceView::Device1)
+}
+
+/// `HRESULT DCompositionCreateDevice2([in] IUnknown *renderingDevice, …)`.
+fn handle_dcomposition_create_device2(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    create_device(ctx, DeviceView::Device3)
+}
+
+/// `HRESULT DCompositionCreateDevice3([in] IUnknown *renderingDevice, …)` —
+/// the export a Chromium GPU process resolves with `GetProcAddress` and calls
+/// with `IID_IDCompositionDesktopDevice`.
+fn handle_dcomposition_create_device3(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    create_device(ctx, DeviceView::Desktop)
+}
+
+/// The body the three `DCompositionCreateDevice*` exports share.
+///
+/// All three take a rendering device WIE does not bind to a compositor, so only
+/// the trailing `(riid, ppv)` pair is read: the requested interface decides
+/// which vtable shape the caller is handed, and an `iid` this compositor does
+/// not implement is `E_NOINTERFACE` with the out pointer nulled, as on Windows.
+/// A NULL `riid` (legal only as a caller's bug) gets `default_view`.
 ///
 /// This is also where the compositor attaches the shared GPU: a guest that asks
 /// for a device is the one that will commit a tree, so it pays for the Metal
 /// device and nobody else does.
-fn handle_dcomposition_create_device(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+fn create_device(
+    ctx: &mut HandlerContext<'_>,
+    default_view: DeviceView,
+) -> Result<WinApiHandlerResult> {
     let riid_ptr = ctx.engine.read_rdx()?;
     let ppv = ctx.engine.read_r8()?;
     if ppv == 0 {
         return ctx.finish(E_POINTER);
     }
     write_u64(&mut *ctx.engine, ppv, 0)?;
-    if riid_ptr != 0 {
+    let view = if riid_ptr == 0 {
+        default_view
+    } else {
         let mut iid = [0u8; 16];
         read_bytes(&mut *ctx.engine, riid_ptr, &mut iid)?;
-        if iid != IID_IDCOMPOSITION_DEVICE && iid != IID_IUNKNOWN {
-            return ctx.finish(E_NOINTERFACE);
+        match DeviceView::view_for_iid(&iid) {
+            Some(view) => view,
+            // `IID_IUnknown` names no interface of its own; a device created for
+            // it answers the interface the export hands out by default.
+            None if iid == IID_IUNKNOWN => default_view,
+            None => return ctx.finish(E_NOINTERFACE),
         }
-    }
+    };
     ctx.state.dcomp().attach_gpu();
-    let device = alloc_host_com_object(
-        &mut *ctx.engine,
-        ctx.state,
-        HostComIface::DCompDevice,
-        DEVICE_SLOTS,
-    )?;
+    let device = alloc_device_view(ctx, view)?;
     if device == 0 {
         return ctx.finish(E_OUTOFMEMORY);
     }
-    ctx.state.dcomp().refcounts.insert(device, 1);
     write_u64(&mut *ctx.engine, ppv, device)?;
     ctx.finish(S_OK)
 }
+
+/// Allocate a device view object and register it as a reference.
+fn alloc_device_view(ctx: &mut HandlerContext<'_>, view: DeviceView) -> Result<u64> {
+    let object = alloc_host_com_object(
+        &mut *ctx.engine,
+        ctx.state,
+        view.iface(),
+        view.slots(),
+    )?;
+    if object != 0 {
+        let dcomp = ctx.state.dcomp();
+        dcomp.refcounts.insert(object, 1);
+        dcomp.family_roots.insert(object, object);
+    }
+    Ok(object)
+}
+
+/// The object a `QueryInterface` for `view` answers, allocating it on first ask.
+///
+/// `from` is any view of one device. Every view is its own host COM object, so
+/// the first `QueryInterface` for a view allocates it and later ones hand the
+/// same object back — a guest that queries `IDCompositionDevice3` once per frame
+/// does not leak an object per frame.
+fn device_view_object(
+    ctx: &mut HandlerContext<'_>,
+    from: u64,
+    view: DeviceView,
+) -> Result<u64> {
+    let root = ctx
+        .state
+        .dcomp()
+        .family_roots
+        .get(&from)
+        .copied()
+        .unwrap_or(from);
+    if let Some(existing) = ctx.state.dcomp().device_views.get(&(root, view.key())) {
+        return Ok(*existing);
+    }
+    let object = alloc_device_view(ctx, view)?;
+    if object != 0 {
+        let dcomp = ctx.state.dcomp();
+        dcomp.family_roots.insert(object, root);
+        dcomp.device_views.insert((root, view.key()), object);
+    }
+    Ok(object)
+}
+
 
 /// `HRESULT DCompositionCreateSurfaceHandle([in] DWORD desiredAccess,
 /// [in] SECURITY_ATTRIBUTES *securityAttributes, [out] HANDLE *surfaceHandle)`
@@ -1092,66 +1410,39 @@ fn dispatch_iunknown(
     }
 }
 
-/// `IDCompositionDevice` (26 slots).
+/// A DirectComposition device view's method body, shared by every view.
 ///
-/// Slots `8..=24` are the surface and transform factories: each would have to
-/// return a `HostComIface` WIE does not define, so they report `E_NOTIMPL`
-/// without touching their out parameters (their signatures put the out pointer
-/// after numeric first arguments, so zeroing a register argument would be a
-/// write to a bogus address, not a nulled out-param).
-fn dispatch_device(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
+/// `view` decides which slot names which method (see [`DeviceView::method`]) and
+/// the bodies below never see a slot number again. A slot past the end of the
+/// view is `E_NOTIMPL`: a guest that calls through a vtable it was not handed is
+/// already lost, and this is the only answer that does not write memory.
+fn dispatch_device(
+    ctx: &mut HandlerContext<'_>,
+    view: DeviceView,
+    slot: u8,
+) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
-    if let Some(r) = dispatch_iunknown(ctx, this, slot, &IID_IDCOMPOSITION_DEVICE)? {
+    if let Some(r) = dispatch_device_iunknown(ctx, this, view, slot)? {
         return Ok(r);
     }
-    match slot {
-        // 3: Commit(this) — compose the recorded tree into the bound window
+    let Some(method) = view.method(slot) else {
+        return ctx.finish(E_NOTIMPL);
+    };
+    match method {
+        // Commit(this) — compose the recorded tree into the bound window
         // surfaces, and on a GPU-backed compositor wait until the shared queue
         // has taken it.
-        3 => {
+        DeviceMethod::Commit => {
             commit_tree(ctx.state);
             ctx.finish(S_OK)
         }
-        // 4: WaitForCommitCompletion(this) — `Commit` already waited.
-        4 => ctx.finish(S_OK),
-        // 5: GetFrameStatistics(this, DCOMPOSITION_FRAME_STATISTICS *statistics)
-        5 => {
-            let statistics = ctx.engine.read_rdx()?;
-            if statistics == 0 {
-                return ctx.finish(E_POINTER);
-            }
-            let zeroed = [0u8; FRAME_STATISTICS_SIZE];
-            write_bytes(&mut *ctx.engine, statistics, &zeroed)?;
-            let (frame_time, interval) = ctx.state.dcomp().frame_clock();
-            write_u32(
-                &mut *ctx.engine,
-                statistics.saturating_add(FRAME_STATISTICS_RATE),
-                COMPOSITION_RATE_HZ,
-            )?;
-            write_u32(
-                &mut *ctx.engine,
-                statistics
-                    .saturating_add(FRAME_STATISTICS_RATE)
-                    .saturating_add(4),
-                COMPOSITION_RATE_DENOMINATOR,
-            )?;
-            let current_time = statistics.saturating_add(FRAME_STATISTICS_CURRENT_TIME);
-            write_u64(&mut *ctx.engine, current_time, frame_time)?;
-            write_u64(
-                &mut *ctx.engine,
-                current_time.saturating_add(8),
-                COMPOSITION_TIME_FREQUENCY,
-            )?;
-            write_u64(
-                &mut *ctx.engine,
-                current_time.saturating_add(16),
-                frame_time.saturating_add(interval),
-            )?;
-            ctx.finish(S_OK)
-        }
-        // 6: CreateTargetForHwnd(this, HWND hwnd, BOOL topmost,
+        // WaitForCommitCompletion(this) — `Commit` already waited.
+        DeviceMethod::WaitForCommitCompletion => ctx.finish(S_OK),
+        // GetFrameStatistics(this, DCOMPOSITION_FRAME_STATISTICS *statistics)
+        DeviceMethod::GetFrameStatistics => get_frame_statistics(ctx),
+        // CreateTargetForHwnd(this, HWND hwnd, BOOL topmost,
         //    IDCompositionTarget **target)
-        6 => {
+        DeviceMethod::CreateTargetForHwnd => {
             let hwnd = ctx.engine.read_rdx()?;
             let pp_target = ctx.engine.read_r9()?;
             if pp_target == 0 {
@@ -1171,8 +1462,8 @@ fn dispatch_device(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
             write_u64(&mut *ctx.engine, pp_target, target)?;
             ctx.finish(S_OK)
         }
-        // 7: CreateVisual(this, IDCompositionVisual **visual)
-        7 => {
+        // CreateVisual(this, IDCompositionVisual2 **visual)
+        DeviceMethod::CreateVisual => {
             let pp_visual = ctx.engine.read_rdx()?;
             if pp_visual == 0 {
                 return ctx.finish(E_POINTER);
@@ -1190,29 +1481,46 @@ fn dispatch_device(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
             write_u64(&mut *ctx.engine, pp_visual, visual)?;
             ctx.finish(S_OK)
         }
-        // 8: CreateSurface(this, UINT width, UINT height, DXGI_FORMAT,
-        //    DXGI_ALPHA_MODE, IDCompositionSurface **surface)
-        8 => create_surface(ctx, DrawKind::Plain),
-        // 9: CreateVirtualSurface(this, UINT initialWidth, UINT initialHeight,
-        //    DXGI_FORMAT, DXGI_ALPHA_MODE, IDCompositionVirtualSurface **)
-        9 => create_surface(ctx, DrawKind::Virtual),
-        // 10..=13: the 2D transform factories.
-        10 => create_transform(ctx, TransformKind::Translate),
-        11 => create_transform(ctx, TransformKind::Scale),
-        12 => create_transform(ctx, TransformKind::Rotate),
-        13 => create_transform(ctx, TransformKind::Matrix),
-        // 14: CreateTransformGroup, 15: CreateAnimation, 17: CreateRectangleClip
-        // — objects no draw consumes, so the out pointer is nulled.
-        14 | 15 | 17 => {
-            let out = arg(&mut *ctx.engine, 2)?;
-            if out != 0 {
-                write_u64(&mut *ctx.engine, out, 0)?;
+        // CreateSurfaceFactory(this, IUnknown *renderingDevice,
+        //    IDCompositionSurfaceFactory **factory) — the factory is the device's
+        // two surface creators without the device's other machinery, so it is an
+        // object of its own over the same compositor.
+        DeviceMethod::CreateSurfaceFactory => {
+            let pp_factory = ctx.engine.read_r8()?;
+            if pp_factory == 0 {
+                return ctx.finish(E_POINTER);
             }
+            let factory = alloc_host_com_object(
+                &mut *ctx.engine,
+                ctx.state,
+                HostComIface::DCompSurfaceFactory,
+                SURFACE_FACTORY_SLOTS,
+            )?;
+            if factory == 0 {
+                return ctx.finish(E_OUTOFMEMORY);
+            }
+            ctx.state.dcomp().refcounts.insert(factory, 1);
+            write_u64(&mut *ctx.engine, pp_factory, factory)?;
             ctx.finish(S_OK)
         }
-        // 16: CreateEffectGroup(this, IDCompositionEffectGroup **effectGroup) —
-        // the object `SetOpacity` hangs the opacity off.
-        16 => {
+        // CreateSurface(this, UINT width, UINT height, DXGI_FORMAT,
+        //    DXGI_ALPHA_MODE, IDCompositionSurface **surface)
+        DeviceMethod::CreateSurface => create_surface(ctx, DrawKind::Plain),
+        // CreateVirtualSurface(this, UINT initialWidth, UINT initialHeight,
+        //    DXGI_FORMAT, DXGI_ALPHA_MODE, IDCompositionVirtualSurface **)
+        DeviceMethod::CreateVirtualSurface => create_surface(ctx, DrawKind::Virtual),
+        // CreateSurfaceFromHandle / CreateSurfaceFromHwnd — a surface wrapping
+        // another object's pixels; WIE has no shared-handle surface to wrap, so
+        // the out pointer is nulled, which a guest sees as "no content".
+        DeviceMethod::CreateSurfaceFromHandle | DeviceMethod::CreateSurfaceFromHwnd => {
+            null_object_out(ctx, 2)
+        }
+        // The 2D transform factories WIE models: the object records its kind,
+        // which is what its setters and `Commit` read.
+        DeviceMethod::CreateTransform(kind) => create_transform(ctx, kind),
+        // CreateEffectGroup(this, IDCompositionEffectGroup **effectGroup) — the
+        // object `SetOpacity` hangs the opacity off.
+        DeviceMethod::CreateEffectGroup => {
             let out = ctx.engine.read_rdx()?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
@@ -1231,10 +1539,9 @@ fn dispatch_device(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
             write_u64(&mut *ctx.engine, out, effect)?;
             ctx.finish(S_OK)
         }
-        // 18: CheckDeviceState(this, BOOL *pfValid) — the device handed out
-        // above stays valid for the life of the process. The modelled vtable is
-        // longer than the SDK's `IDCompositionDevice`, so slot 25 answers too.
-        18 | 25 => {
+        // CheckDeviceState(this, BOOL *pfValid) — the device handed out above
+        // stays valid for the life of the process.
+        DeviceMethod::CheckDeviceState => {
             let pf_valid = ctx.engine.read_rdx()?;
             if pf_valid == 0 {
                 return ctx.finish(E_POINTER);
@@ -1242,8 +1549,124 @@ fn dispatch_device(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
             write_u32(&mut *ctx.engine, pf_valid, 1)?;
             ctx.finish(S_OK)
         }
-        _ => ctx.finish(E_NOTIMPL),
+        // A factory WIE has no object for: the out pointer is nulled, which is
+        // what a guest that clears a property with a null transform or clip
+        // needs, and `S_OK` is legal with it.
+        DeviceMethod::UnmodelledObject(out_index) => {
+            null_object_out(ctx, usize::from(out_index))
+        }
+        // The thirteen effect factories need a Direct2D effect behind them. The
+        // out pointer is left untouched — their `E_NOTIMPL` is the answer the
+        // SDK documents for a failure, and no caller in the modelled path
+        // reaches them without `IDCompositionDevice6`/`7` first.
+        DeviceMethod::EffectFactory => ctx.finish(E_NOTIMPL),
     }
+}
+
+/// `QueryInterface` / `AddRef` / `Release` for one device view.
+///
+/// On Windows the three device interfaces are one object. Here each view is a
+/// host COM object of its own — the vtables genuinely differ — so
+/// `QueryInterface` allocates the object that answers the requested interface
+/// (once per family) and `AddRef`s it, and a guest that queried during a frame
+/// does not leak one per frame.
+fn dispatch_device_iunknown(
+    ctx: &mut HandlerContext<'_>,
+    this: u64,
+    view: DeviceView,
+    slot: u8,
+) -> Result<Option<WinApiHandlerResult>> {
+    match slot {
+        0 => {
+            let riid_ptr = ctx.engine.read_rdx()?;
+            let ppv = ctx.engine.read_r8()?;
+            if ppv == 0 {
+                return Ok(Some(ctx.finish(E_POINTER)?));
+            }
+            write_u64(&mut *ctx.engine, ppv, 0)?;
+            if riid_ptr == 0 {
+                return Ok(Some(ctx.finish(E_POINTER)?));
+            }
+            let mut iid = [0u8; 16];
+            read_bytes(&mut *ctx.engine, riid_ptr, &mut iid)?;
+            if iid == IID_IUNKNOWN {
+                ctx.state.dcomp().add_ref(this);
+                write_u64(&mut *ctx.engine, ppv, this)?;
+                return Ok(Some(ctx.finish(S_OK)?));
+            }
+            let Some(target) = DeviceView::view_for_iid(&iid) else {
+                return Ok(Some(ctx.finish(E_NOINTERFACE)?));
+            };
+            // The identity interface is the view the guest already holds.
+            let object = if target == view {
+                ctx.state.dcomp().add_ref(this);
+                this
+            } else {
+                device_view_object(ctx, this, target)?
+            };
+            if object == 0 {
+                return Ok(Some(ctx.finish(E_OUTOFMEMORY)?));
+            }
+            write_u64(&mut *ctx.engine, ppv, object)?;
+            Ok(Some(ctx.finish(S_OK)?))
+        }
+        1 => {
+            let rc = ctx.state.dcomp().add_ref(this);
+            Ok(Some(ctx.finish(u64::from(rc))?))
+        }
+        2 => {
+            let rc = ctx.state.dcomp().release(this);
+            Ok(Some(ctx.finish(u64::from(rc))?))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `GetFrameStatistics`: one 40-byte `DCOMPOSITION_FRAME_STATISTICS`, at the
+/// compositor's frame clock.
+fn get_frame_statistics(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let statistics = ctx.engine.read_rdx()?;
+    if statistics == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let zeroed = [0u8; FRAME_STATISTICS_SIZE];
+    write_bytes(&mut *ctx.engine, statistics, &zeroed)?;
+    let (frame_time, interval) = ctx.state.dcomp().frame_clock();
+    write_u32(
+        &mut *ctx.engine,
+        statistics.saturating_add(FRAME_STATISTICS_RATE),
+        COMPOSITION_RATE_HZ,
+    )?;
+    write_u32(
+        &mut *ctx.engine,
+        statistics
+            .saturating_add(FRAME_STATISTICS_RATE)
+            .saturating_add(4),
+        COMPOSITION_RATE_DENOMINATOR,
+    )?;
+    let current_time = statistics.saturating_add(FRAME_STATISTICS_CURRENT_TIME);
+    write_u64(&mut *ctx.engine, current_time, frame_time)?;
+    write_u64(
+        &mut *ctx.engine,
+        current_time.saturating_add(8),
+        COMPOSITION_TIME_FREQUENCY,
+    )?;
+    write_u64(
+        &mut *ctx.engine,
+        current_time.saturating_add(16),
+        frame_time.saturating_add(interval),
+    )?;
+    ctx.finish(S_OK)
+}
+
+/// Null a factory's out pointer, which is the argument at `index`, and report
+/// `S_OK`.
+fn null_object_out(ctx: &mut HandlerContext<'_>, index: usize) -> Result<WinApiHandlerResult> {
+    let out = arg(&mut *ctx.engine, index)?;
+    if out != 0 {
+        write_u64(&mut *ctx.engine, out, 0)?;
+    }
+    ctx.finish(S_OK)
 }
 
 /// Whether `CreateVirtualSurface` was asked for (a virtual surface carries a
@@ -1311,6 +1734,30 @@ fn create_transform(
     ctx.finish(S_OK)
 }
 
+/// `IDCompositionSurfaceFactory` (5 slots).
+///
+/// The device's two surface creators without the rest of the device: a guest
+/// that wants surfaces from a rendering device it owns reaches them here. Slots
+/// 3 and 4 take the same `(width, height, DXGI_FORMAT, DXGI_ALPHA_MODE, out)`
+/// arguments the device's own factories take.
+fn dispatch_surface_factory(
+    ctx: &mut HandlerContext<'_>,
+    slot: u8,
+) -> Result<WinApiHandlerResult> {
+    let this = ctx.engine.read_rcx()?;
+    if let Some(r) = dispatch_iunknown(ctx, this, slot, &IID_IDCOMPOSITION_SURFACE_FACTORY)? {
+        return Ok(r);
+    }
+    match slot {
+        // 3: CreateSurface(this, UINT width, UINT height, DXGI_FORMAT,
+        //    DXGI_ALPHA_MODE, IDCompositionSurface **surface)
+        3 => create_surface(ctx, DrawKind::Plain),
+        // 4: CreateVirtualSurface(this, …, IDCompositionVirtualSurface **)
+        4 => create_surface(ctx, DrawKind::Virtual),
+        _ => ctx.finish(E_NOTIMPL),
+    }
+}
+
 /// `IDCompositionTarget` (5 slots).
 fn dispatch_target(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
@@ -1329,28 +1776,31 @@ fn dispatch_target(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
     }
 }
 
-/// `IDCompositionVisual` (24 slots).
+/// `IDCompositionVisual2` (22 slots).
 ///
-/// The `SetOffset` family carries two slots per axis — slot `3`/`5` take an
-/// `IDCompositionAnimation *` and slot `4`/`6` a `float` in `XMM1` — which is
-/// why the recorded offsets come only from the float variants. Property setters
-/// whose values nothing downstream consumes (transforms, clip, border mode,
-/// composite mode, rotation) are accepted as `S_OK` so the guest can finish
-/// building its scene graph.
+/// The `SetOffset` family carries two slots per axis, and the ABI order is the
+/// float overload FIRST (`SetOffsetX(float)` at 3, its animation variant at 4,
+/// then the same pair for Y at 5 and 6) — the order `dcomp.idl` and the SDK fix
+/// for an MSVC caller, which is who Windows binaries are. That is why the
+/// recorded offsets come from slots 3 and 5 and the animation variants are
+/// accepted as no-ops. Property setters whose values nothing downstream
+/// consumes (interpolation and border mode, clip, composite mode, opacity mode,
+/// back-face visibility) are accepted as `S_OK` so the guest can finish building
+/// its scene graph.
 fn dispatch_visual(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
     if let Some(r) = dispatch_iunknown(ctx, this, slot, &IID_IDCOMPOSITION_VISUAL)? {
         return Ok(r);
     }
     match slot {
-        // 4: SetOffsetX(this, float offsetX)
-        4 => {
+        // 3: SetOffsetX(this, float offsetX)
+        3 => {
             let offset = read_xmm_f32(ctx.engine, 1);
             ctx.state.dcomp().offset_x.insert(this, offset);
             ctx.finish(S_OK)
         }
-        // 6: SetOffsetY(this, float offsetY)
-        6 => {
+        // 5: SetOffsetY(this, float offsetY)
+        5 => {
             let offset = read_xmm_f32(ctx.engine, 1);
             ctx.state.dcomp().offset_y.insert(this, offset);
             ctx.finish(S_OK)
@@ -1408,11 +1858,11 @@ fn dispatch_visual(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
             ctx.state.dcomp().children.remove(&this);
             ctx.finish(S_OK)
         }
-        // 3, 5: the animation variants of SetOffset; 7: the animation variant
-        // of SetTransform; 9..=14: transform parent, effect animation,
-        // interpolation, border and clip setters; 19..=23: composite mode and
-        // rotation.
-        3 | 5 | 7 | 9 | 11..=14 | 19..=23 => ctx.finish(S_OK),
+        // 4, 6: the animation variants of SetOffset; 7: the matrix variant of
+        // SetTransform; 9: SetTransformParent; 11, 12: interpolation and border
+        // mode; 13, 14: the two SetClip variants; 19: composite mode; 20, 21:
+        // IDCompositionVisual2's opacity mode and back-face visibility.
+        4 | 6 | 7 | 9 | 11..=14 | 19..=21 => ctx.finish(S_OK),
         _ => ctx.finish(E_NOTIMPL),
     }
 }
@@ -1673,6 +2123,8 @@ fn read_xmm_f32(engine: &mut dyn wie_cpu::CpuEngine, slot: usize) -> f32 {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::guest_memory::read_u64;
+    use wie_cpu::{CpuEngine, IcedCpu};
 
     #[test]
     fn affine_composes_translate_and_scale() {
@@ -1903,4 +2355,412 @@ mod tests {
         let frames = state.take_frames();
         assert!(frames.is_empty(), "a cyclic tree has no surface to compose");
     }
+
+    // ---------------------------------------------------------------------
+    // Device interfaces: the three vtables, and the factory the GPU process
+    // actually calls.
+    // ---------------------------------------------------------------------
+
+    /// Guest address of the `REFIID` a dispatch test hands over.
+    const IID_VA: u64 = 0x3000;
+
+    /// Guest address of the out pointer the create-device exports write.
+    const OUT_VA: u64 = 0x3100;
+
+    /// The fixture heap's guest control block, whose first qword is the bump
+    /// cursor: a zeroed cursor is an exhausted heap and every allocation would
+    /// answer `Ok(0)`.
+    const HEAP_BASE: u64 = 0x2000;
+
+    /// Test engine + state whose guest heap can allocate a COM object.
+    fn device_fixture() -> (IcedCpu, crate::WinApiState) {
+        let mut engine = crate::test_support::test_engine();
+        engine
+            .mem_write(HEAP_BASE, &HEAP_BASE.to_le_bytes())
+            .expect("seed bump cursor");
+        (engine, crate::test_support::test_state_with_bump_heap())
+    }
+
+    /// Set the Win64 argument registers for one dispatch.
+    fn set_args(engine: &mut IcedCpu, args: &[u64]) {
+        let rsp = engine.read_rsp().expect("read rsp");
+        engine.write_rsp(rsp).ok();
+        engine.write_rcx(args.first().copied().unwrap_or(0)).ok();
+        engine.write_rdx(args.get(1).copied().unwrap_or(0)).ok();
+        engine.write_r8(args.get(2).copied().unwrap_or(0)).ok();
+        engine.write_r9(args.get(3).copied().unwrap_or(0)).ok();
+    }
+
+    /// Put a `float` in an XMM slot, which is how a `float` argument arrives.
+    fn set_xmm(engine: &mut IcedCpu, slot: usize, value: f32) {
+        let mut context = engine.snapshot_thread_context();
+        if let Some(cell) = context.xmm.get_mut(slot) {
+            *cell = u128::from(value.to_bits());
+        }
+        engine.restore_thread_context(&context);
+    }
+
+    /// Dispatch one `dcomp.dll` export or COM slot and return its value.
+    fn dispatch(engine: &mut IcedCpu, state: &mut crate::WinApiState, name: &str) -> u64 {
+        let mut ctx = crate::HandlerContext::new(engine, crate::test_support::test_environment(), state);
+        dispatch_dcomp(&mut ctx, name)
+            .expect("dispatch must succeed")
+            .expect("the name must be handled")
+            .return_value
+    }
+
+    /// Read the vtable entry `slot` of a host COM object.
+    fn vtable_slot(engine: &mut IcedCpu, object: u64, slot: u64) -> u64 {
+        let vtable = read_u64(engine, object).expect("the object header is readable");
+        read_u64(engine, vtable + slot * 8).expect("the vtable entry is readable")
+    }
+
+    /// Allocate one device view directly.
+    ///
+    /// The export path also attaches the process-wide Metal device, which costs
+    /// a real GPU device per test process; the tests that only care about a
+    /// view's vtable and its `QueryInterface` take this door instead, and
+    /// `create_device3_hands_out_the_desktop_device` keeps the export covered
+    /// end to end.
+    fn view_object(engine: &mut IcedCpu, state: &mut crate::WinApiState, view: DeviceView) -> u64 {
+        let mut ctx =
+            crate::HandlerContext::new(engine, crate::test_support::test_environment(), state);
+        alloc_device_view(&mut ctx, view).expect("the test heap has room for a device view")
+    }
+
+    /// Create a device through one of the three exports and return the object
+    /// it wrote, with the requested `iid` installed in guest memory.
+    fn create_device(
+        engine: &mut IcedCpu,
+        state: &mut crate::WinApiState,
+        export: &str,
+        iid: Option<&[u8; 16]>,
+    ) -> (u64, u64) {
+        if let Some(iid) = iid {
+            engine.mem_write(IID_VA, iid).expect("write the iid");
+        }
+        let riid = if iid.is_some() { IID_VA } else { 0 };
+        set_args(engine, &[0, riid, OUT_VA]);
+        let hr = dispatch(engine, state, export);
+        let object = read_u64(engine, OUT_VA).expect("read the out pointer");
+        (hr, object)
+    }
+
+    /// The slot every view assigns is the one the Windows vtable assigns: this
+    /// is the whole bug class, because a wrong slot silently calls a different
+    /// method with the same registers.
+    #[test]
+    fn device_view_slots_match_the_windows_vtables() {
+        // `IDCompositionDevice`, the SDK declaration order.
+        assert_eq!(DeviceView::Device1.method(3), Some(DeviceMethod::Commit));
+        assert_eq!(
+            DeviceView::Device1.method(6),
+            Some(DeviceMethod::CreateTargetForHwnd)
+        );
+        assert_eq!(
+            DeviceView::Device1.method(7),
+            Some(DeviceMethod::CreateVisual)
+        );
+        assert_eq!(
+            DeviceView::Device1.method(12),
+            Some(DeviceMethod::CreateTransform(TransformKind::Translate))
+        );
+        assert_eq!(
+            DeviceView::Device1.method(16),
+            Some(DeviceMethod::CreateTransform(TransformKind::Matrix))
+        );
+        assert_eq!(
+            DeviceView::Device1.method(23),
+            Some(DeviceMethod::CreateEffectGroup)
+        );
+        assert_eq!(
+            DeviceView::Device1.method(26),
+            Some(DeviceMethod::CheckDeviceState)
+        );
+        assert_eq!(DeviceView::Device1.method(27), None);
+
+        // `IDCompositionDevice3`: the `IDCompositionDevice2` methods, then the
+        // thirteen effect factories.
+        assert_eq!(DeviceView::Device3.method(6), Some(DeviceMethod::CreateVisual));
+        assert_eq!(
+            DeviceView::Device3.method(7),
+            Some(DeviceMethod::CreateSurfaceFactory)
+        );
+        assert_eq!(
+            DeviceView::Device3.method(8),
+            Some(DeviceMethod::CreateSurface)
+        );
+        assert_eq!(
+            DeviceView::Device3.method(10),
+            Some(DeviceMethod::CreateTransform(TransformKind::Translate))
+        );
+        assert_eq!(
+            DeviceView::Device3.method(21),
+            Some(DeviceMethod::CreateEffectGroup)
+        );
+        assert_eq!(DeviceView::Device3.method(23), Some(DeviceMethod::UnmodelledObject(1)));
+        for slot in 24..=36 {
+            assert_eq!(
+                DeviceView::Device3.method(slot),
+                Some(DeviceMethod::EffectFactory),
+                "slot {slot} is one of the thirteen effect factories"
+            );
+        }
+        assert_eq!(DeviceView::Device3.method(37), None);
+
+        // `IDCompositionDesktopDevice`: the same 21 methods, then the three
+        // window-bound factories — `CreateTargetForHwnd` at 24 is the one
+        // Chromium calls.
+        assert_eq!(
+            DeviceView::Desktop.method(24),
+            Some(DeviceMethod::CreateTargetForHwnd)
+        );
+        assert_eq!(
+            DeviceView::Desktop.method(25),
+            Some(DeviceMethod::CreateSurfaceFromHandle)
+        );
+        assert_eq!(
+            DeviceView::Desktop.method(26),
+            Some(DeviceMethod::CreateSurfaceFromHwnd)
+        );
+        assert_eq!(DeviceView::Desktop.method(6), Some(DeviceMethod::CreateVisual));
+        assert_eq!(DeviceView::Desktop.method(27), None);
+
+        // Only the first three slots are shared by every view.
+        for view in [DeviceView::Device1, DeviceView::Device3, DeviceView::Desktop] {
+            assert_eq!(view.method(3), Some(DeviceMethod::Commit));
+            assert_eq!(view.method(4), Some(DeviceMethod::WaitForCommitCompletion));
+            assert_eq!(view.method(5), Some(DeviceMethod::GetFrameStatistics));
+            assert_eq!(view.method(0), None, "the IUnknown trio is not a device method");
+        }
+    }
+
+    /// The four device interfaces map to their views, and nothing else does.
+    #[test]
+    fn view_for_iid_answers_the_four_device_interfaces() {
+        assert_eq!(
+            DeviceView::view_for_iid(&IID_IDCOMPOSITION_DEVICE),
+            Some(DeviceView::Device1)
+        );
+        assert_eq!(
+            DeviceView::view_for_iid(&IID_IDCOMPOSITION_DEVICE2),
+            Some(DeviceView::Device3)
+        );
+        assert_eq!(
+            DeviceView::view_for_iid(&IID_IDCOMPOSITION_DEVICE3),
+            Some(DeviceView::Device3)
+        );
+        assert_eq!(
+            DeviceView::view_for_iid(&IID_IDCOMPOSITION_DESKTOP_DEVICE),
+            Some(DeviceView::Desktop)
+        );
+        // A device does not answer its own sub-objects' interfaces.
+        assert_eq!(DeviceView::view_for_iid(&IID_IDCOMPOSITION_TARGET), None);
+        assert_eq!(DeviceView::view_for_iid(&IID_IUNKNOWN), None);
+    }
+
+    /// `DCompositionCreateDevice3(idxgi, IID_IDCompositionDesktopDevice, &out)`
+    /// — the call a Chromium GPU process makes — succeeds and hands out an
+    /// object whose slot 24 is `CreateTargetForHwnd`.
+    #[test]
+    fn create_device3_hands_out_the_desktop_device() {
+        let (mut engine, mut state) = device_fixture();
+        let (hr, object) = create_device(
+            &mut engine,
+            &mut state,
+            "DCompositionCreateDevice3",
+            Some(&IID_IDCOMPOSITION_DESKTOP_DEVICE),
+        );
+        assert_eq!(hr, S_OK);
+        assert_ne!(object, 0, "the guest heap has room for a device");
+        assert_eq!(
+            vtable_slot(&mut engine, object, 24),
+            crate::fake_va::encode_com_host(HostComIface::DCompDesktopDevice, 24),
+            "slot 24 of the desktop device is CreateTargetForHwnd"
+        );
+        assert_eq!(
+            vtable_slot(&mut engine, object, 26),
+            crate::fake_va::encode_com_host(HostComIface::DCompDesktopDevice, 26),
+            "the vtable is as long as IDCompositionDesktopDevice"
+        );
+    }
+
+    /// The `IDCompositionDevice2` and `IDCompositionDevice3` interfaces answer one
+    /// vtable whose slot 24 is an effect factory, not `CreateTargetForHwnd`.
+    #[test]
+    fn the_device3_view_ends_in_effect_factories() {
+        let (mut engine, mut state) = device_fixture();
+        let object = view_object(&mut engine, &mut state, DeviceView::Device3);
+        assert_eq!(
+            vtable_slot(&mut engine, object, 24),
+            crate::fake_va::encode_com_host(HostComIface::DCompDevice3, 24),
+            "IDCompositionDevice3 adds effect factories above the IDCompositionDevice2 methods"
+        );
+        assert_eq!(
+            vtable_slot(&mut engine, object, 36),
+            crate::fake_va::encode_com_host(HostComIface::DCompDevice3, 36)
+        );
+    }
+
+    /// The first interface keeps its own numbering, where `CreateTargetForHwnd`
+    /// is slot 6 and `CheckDeviceState` ends the vtable.
+    #[test]
+    fn the_first_interface_view_keeps_its_own_numbering() {
+        let (mut engine, mut state) = device_fixture();
+        let object = view_object(&mut engine, &mut state, DeviceView::Device1);
+        assert_eq!(
+            vtable_slot(&mut engine, object, 6),
+            crate::fake_va::encode_com_host(HostComIface::DCompDevice, 6)
+        );
+        assert_eq!(
+            vtable_slot(&mut engine, object, 26),
+            crate::fake_va::encode_com_host(HostComIface::DCompDevice, 26)
+        );
+    }
+
+    /// An `iid` this compositor does not implement is `E_NOINTERFACE` with the
+    /// out pointer nulled — never a device of the wrong shape.
+    #[test]
+    fn an_unknown_iid_is_no_interface() {
+        let (mut engine, mut state) = device_fixture();
+        let (hr, object) = create_device(
+            &mut engine,
+            &mut state,
+            "DCompositionCreateDevice3",
+            Some(&IID_IDCOMPOSITION_TARGET),
+        );
+        assert_eq!(hr, E_NOINTERFACE);
+        assert_eq!(object, 0);
+    }
+
+    /// `QueryInterface` walks between views: the desktop device answers
+    /// `IDCompositionDevice3`, it answers the same object twice, and neither
+    /// object's vtable changes.
+    #[test]
+    fn query_interface_crosses_between_device_views() {
+        let (mut engine, mut state) = device_fixture();
+        let desktop = view_object(&mut engine, &mut state, DeviceView::Desktop);
+
+        engine
+            .mem_write(IID_VA, &IID_IDCOMPOSITION_DEVICE3)
+            .expect("write the iid");
+        set_args(&mut engine, &[desktop, IID_VA, OUT_VA]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "IDCompositionDesktopDevice::Slot0"),
+            S_OK
+        );
+        let device3 = read_u64(&mut engine, OUT_VA).expect("read the queried pointer");
+        assert_ne!(device3, 0, "QueryInterface for a supported view succeeds");
+        assert_ne!(device3, desktop, "the two interfaces have different vtables");
+        assert_eq!(
+            vtable_slot(&mut engine, device3, 24),
+            crate::fake_va::encode_com_host(HostComIface::DCompDevice3, 24)
+        );
+        assert_eq!(
+            vtable_slot(&mut engine, desktop, 24),
+            crate::fake_va::encode_com_host(HostComIface::DCompDesktopDevice, 24),
+            "querying one view does not rewrite the other"
+        );
+
+        // A second query hands back the same object rather than leaking one.
+        engine
+            .mem_write(OUT_VA, &0_u64.to_le_bytes())
+            .expect("clear the out pointer");
+        set_args(&mut engine, &[desktop, IID_VA, OUT_VA]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "IDCompositionDesktopDevice::Slot0"),
+            S_OK
+        );
+        assert_eq!(
+            read_u64(&mut engine, OUT_VA).expect("read the queried pointer"),
+            device3
+        );
+
+        // `IID_IUnknown` is the object itself, as on Windows.
+        engine
+            .mem_write(IID_VA, &IID_IUNKNOWN)
+            .expect("write the iid");
+        set_args(&mut engine, &[desktop, IID_VA, OUT_VA]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "IDCompositionDesktopDevice::Slot0"),
+            S_OK
+        );
+        assert_eq!(
+            read_u64(&mut engine, OUT_VA).expect("read the queried pointer"),
+            desktop
+        );
+    }
+
+    /// An effect factory on the `IDCompositionDevice3` view is `E_NOTIMPL` and
+    /// leaves the out pointer alone, because no Direct2D effect stands behind it.
+    #[test]
+    fn device3_effect_factories_are_not_implemented() {
+        let (mut engine, mut state) = device_fixture();
+        let object = view_object(&mut engine, &mut state, DeviceView::Device3);
+        engine
+            .mem_write(OUT_VA, &0xDEAD_u64.to_le_bytes())
+            .expect("poison the out pointer");
+        set_args(&mut engine, &[object, OUT_VA]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "IDCompositionDevice3::Slot24"),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            read_u64(&mut engine, OUT_VA).expect("read the out pointer"),
+            0xDEAD,
+            "a not-implemented factory does not touch its out parameter"
+        );
+    }
+
+    /// `CreateSurfaceFactory` hands out a factory whose two slots are the
+    /// device's surface creators.
+    #[test]
+    fn create_surface_factory_hands_out_the_two_surface_creators() {
+        let (mut engine, mut state) = device_fixture();
+        let device = view_object(&mut engine, &mut state, DeviceView::Desktop);
+        set_args(&mut engine, &[device, 0, OUT_VA]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "IDCompositionDesktopDevice::Slot7"),
+            S_OK
+        );
+        let factory = read_u64(&mut engine, OUT_VA).expect("read the factory");
+        assert_ne!(factory, 0);
+        assert_eq!(
+            vtable_slot(&mut engine, factory, 4),
+            crate::fake_va::encode_com_host(HostComIface::DCompSurfaceFactory, 4),
+            "slot 4 of the factory is CreateVirtualSurface"
+        );
+    }
+
+    /// The `float` overloads of the offset setters are the ODD slots: the ABI
+    /// order is float first, then the animation. Reading the even ones recorded
+    /// a garbage offset from the animation pointer's register.
+    #[test]
+    fn visual_offsets_come_from_the_float_overloads() {
+        let (mut engine, mut state) = device_fixture();
+        const VISUAL: u64 = 0x9000;
+        set_xmm(&mut engine, 1, 4.5);
+        set_args(&mut engine, &[VISUAL]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "IDCompositionVisual::Slot3"),
+            S_OK
+        );
+        set_xmm(&mut engine, 1, -2.0);
+        set_args(&mut engine, &[VISUAL]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "IDCompositionVisual::Slot5"),
+            S_OK
+        );
+        assert_eq!(state.dcomp().offset_x.get(&VISUAL).copied(), Some(4.5));
+        assert_eq!(state.dcomp().offset_y.get(&VISUAL).copied(), Some(-2.0));
+        // The animation variants are accepted and record nothing.
+        set_xmm(&mut engine, 1, 9.0);
+        set_args(&mut engine, &[VISUAL, 0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "IDCompositionVisual::Slot4"),
+            S_OK
+        );
+        assert_eq!(state.dcomp().offset_x.get(&VISUAL).copied(), Some(4.5));
+    }
+
 }
