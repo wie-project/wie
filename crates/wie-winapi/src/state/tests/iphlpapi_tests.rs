@@ -55,15 +55,21 @@ fn read_u64_at(engine: &mut IcedCpu, va: u64) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
-/// One `GetAdaptersAddresses` through the module's string dispatch table, so
-/// the test covers the dispatch arm as well as the handler.
+/// Dispatch one `IPHLPAPI.dll` export through the module's string dispatch
+/// table, so the test covers the dispatch arm as well as the handler.
+fn dispatch_export(
+    engine: &mut IcedCpu,
+    state: &mut WinApiState,
+    name: &str,
+) -> crate::WinApiHandlerResult {
+    crate::iphlpapi::dispatch_iphlpapi(&mut HandlerContext::new(engine, default_env(), state), name)
+        .expect("dispatch must not fail")
+        .unwrap_or_else(|| panic!("{name} is implemented"))
+}
+
+/// One `GetAdaptersAddresses` through the same table.
 fn dispatch_adapters(engine: &mut IcedCpu, state: &mut WinApiState) -> crate::WinApiHandlerResult {
-    crate::iphlpapi::dispatch_iphlpapi(
-        &mut HandlerContext::new(engine, default_env(), state),
-        "GetAdaptersAddresses",
-    )
-    .expect("dispatch must not fail")
-    .expect("GetAdaptersAddresses is implemented")
+    dispatch_export(engine, state, "GetAdaptersAddresses")
 }
 
 /// The two-call contract: ask for the size, then fill. Returns the guest VA of
@@ -207,4 +213,162 @@ fn test_resolv_conf_nameserver_parse() {
         None
     );
     assert_eq!(crate::iphlpapi::parse_resolv_nameserver(""), None);
+}
+
+/// Guest layout for the notification tests: the `PHANDLE` cell, a 40-byte
+/// `OVERLAPPED` (`Internal`, `InternalHigh`, offsets, `hEvent`), and the
+/// `OVERLAPPED.Internal` NTSTATUSes the call records.
+const HANDLE_CELL: u64 = 0x3000;
+const OVERLAPPED_VA: u64 = 0x3100;
+const OVERLAPPED_H_EVENT: usize = 0x18;
+const STATUS_PENDING: u64 = 0x0000_0103;
+const STATUS_CANCELLED: u64 = 0xC000_0120;
+const ERROR_IO_PENDING: u64 = 997;
+const ERROR_NOT_SUPPORTED: u64 = 50;
+
+/// Write a zeroed `OVERLAPPED` whose `hEvent` is `event`.
+fn write_overlapped_block(engine: &mut IcedCpu, event: u64) {
+    let mut block = [0_u8; 40];
+    block[OVERLAPPED_H_EVENT..OVERLAPPED_H_EVENT + 8].copy_from_slice(&event.to_le_bytes());
+    engine
+        .mem_write(OVERLAPPED_VA, &block)
+        .expect("write the OVERLAPPED");
+}
+
+/// `NotifyAddrChange` with `overlapped != NULL` queues the request on the
+/// caller's `OVERLAPPED` and returns `ERROR_IO_PENDING` without signalling
+/// anything; `CancelIPChangeNotify` is what completes it, as `STATUS_CANCELLED`
+/// and a set event. Chromium's `NetworkChangeNotifierWin` reads exactly that:
+/// anything but `ERROR_IO_PENDING` makes it re-arm on a retry timer.
+#[test]
+fn test_notify_addr_change_parks_the_request_until_cancelled() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let (event, event_object) = state.kernel.sync.register_event(true, false);
+    write_overlapped_block(&mut engine, event);
+    engine
+        .mem_write(HANDLE_CELL, &[0xff_u8; 8])
+        .expect("seed the handle cell");
+
+    write_regs(&mut engine, HANDLE_CELL, OVERLAPPED_VA, 0, 0, STACK_TOP);
+    assert_eq!(
+        dispatch_export(&mut engine, &mut state, "NotifyAddrChange").return_value,
+        ERROR_IO_PENDING,
+        "the overlapped form queues instead of failing"
+    );
+    let handle = read_u64_at(&mut engine, HANDLE_CELL);
+    assert_ne!(handle, 0, "the request handle is handed back");
+    assert_eq!(
+        read_u64_at(&mut engine, OVERLAPPED_VA),
+        STATUS_PENDING,
+        "OVERLAPPED.Internal reports the request in flight"
+    );
+    assert!(
+        !event_object.is_signaled(),
+        "no address changed, so the event stays clear — the wait Chromium parks on"
+    );
+
+    // Re-arming the same OVERLAPPED keeps one request and one handle.
+    write_regs(&mut engine, HANDLE_CELL, OVERLAPPED_VA, 0, 0, STACK_TOP);
+    assert_eq!(
+        dispatch_export(&mut engine, &mut state, "NotifyAddrChange").return_value,
+        ERROR_IO_PENDING
+    );
+    assert_eq!(
+        read_u64_at(&mut engine, HANDLE_CELL),
+        handle,
+        "one request per OVERLAPPED"
+    );
+
+    write_regs(&mut engine, OVERLAPPED_VA, 0, 0, 0, STACK_TOP);
+    assert_eq!(
+        dispatch_export(&mut engine, &mut state, "CancelIPChangeNotify").return_value,
+        1,
+        "cancelling a request that is in flight reports TRUE"
+    );
+    assert_eq!(
+        read_u64_at(&mut engine, OVERLAPPED_VA),
+        STATUS_CANCELLED,
+        "the completion status is what a cancelled operation carries"
+    );
+    assert!(
+        event_object.is_signaled(),
+        "the event wakes whoever was waiting on the notification"
+    );
+
+    // Nothing is in flight any more, and cancelling twice reports FALSE.
+    write_regs(&mut engine, OVERLAPPED_VA, 0, 0, 0, STACK_TOP);
+    assert_eq!(
+        dispatch_export(&mut engine, &mut state, "CancelIPChangeNotify").return_value,
+        0
+    );
+}
+
+/// The blocking form has nothing to wait for: WIE observes no host address
+/// change, and a handler that parked would hold the WinAPI mutex against a wait
+/// nothing can satisfy. It refuses rather than hanging the guest.
+#[test]
+fn test_notify_addr_change_blocking_form_is_refused() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    write_regs(&mut engine, HANDLE_CELL, 0, 0, 0, STACK_TOP);
+    assert_eq!(
+        dispatch_export(&mut engine, &mut state, "NotifyAddrChange").return_value,
+        ERROR_NOT_SUPPORTED
+    );
+    write_regs(&mut engine, 0, 0, 0, 0, STACK_TOP);
+    assert_eq!(
+        dispatch_export(&mut engine, &mut state, "NotifyAddrChange").return_value,
+        ERROR_NOT_SUPPORTED
+    );
+}
+
+/// Two `OVERLAPPED`s are two requests: each carries its own handle and each
+/// completes on its own cancel.
+#[test]
+fn test_two_addr_change_requests_are_independent() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let (first_event, first_object) = state.kernel.sync.register_event(true, false);
+    write_overlapped_block(&mut engine, first_event);
+    write_regs(&mut engine, HANDLE_CELL, OVERLAPPED_VA, 0, 0, STACK_TOP);
+    assert_eq!(
+        dispatch_export(&mut engine, &mut state, "NotifyAddrChange").return_value,
+        ERROR_IO_PENDING
+    );
+    let first_handle = read_u64_at(&mut engine, HANDLE_CELL);
+
+    const SECOND_OVERLAPPED: u64 = OVERLAPPED_VA + 0x100;
+    let (second_event, second_object) = state.kernel.sync.register_event(true, false);
+    let mut block = [0_u8; 40];
+    block[OVERLAPPED_H_EVENT..OVERLAPPED_H_EVENT + 8].copy_from_slice(&second_event.to_le_bytes());
+    engine
+        .mem_write(SECOND_OVERLAPPED, &block)
+        .expect("write the second OVERLAPPED");
+    write_regs(&mut engine, HANDLE_CELL, SECOND_OVERLAPPED, 0, 0, STACK_TOP);
+    assert_eq!(
+        dispatch_export(&mut engine, &mut state, "NotifyAddrChange").return_value,
+        ERROR_IO_PENDING
+    );
+    assert_ne!(
+        read_u64_at(&mut engine, HANDLE_CELL),
+        first_handle,
+        "each request gets its own handle"
+    );
+
+    write_regs(&mut engine, SECOND_OVERLAPPED, 0, 0, 0, STACK_TOP);
+    assert_eq!(
+        dispatch_export(&mut engine, &mut state, "CancelIPChangeNotify").return_value,
+        1
+    );
+    assert!(second_object.is_signaled());
+    assert!(
+        !first_object.is_signaled(),
+        "cancelling one request leaves the other in flight"
+    );
+    assert_eq!(
+        read_u64_at(&mut engine, OVERLAPPED_VA),
+        STATUS_PENDING,
+        "the first request is still waiting for an address change"
+    );
 }

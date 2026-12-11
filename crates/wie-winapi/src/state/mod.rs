@@ -261,6 +261,9 @@ pub enum DllId {
     /// Edge WebView2 object graph (`WebView2Loader.dll` — environments,
     /// controllers, web views and their settings).
     WebView2,
+    /// In-flight `IPHLPAPI.dll` notifications (`NotifyAddrChange` requests a
+    /// guest armed with an `OVERLAPPED`).
+    Iphlpapi,
 }
 
 impl DllId {
@@ -355,6 +358,7 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::Mapi => (43, "mapi32"),
         DllId::Dde => (44, "dde"),
         DllId::WebView2 => (45, "webview2"),
+        DllId::Iphlpapi => (46, "iphlpapi"),
     }
 }
 
@@ -986,6 +990,14 @@ impl WinApiState {
     pub fn webview2(&mut self) -> &mut crate::webview2::WebView2State {
         self.dll_states
             .get_or_init::<crate::webview2::WebView2State>(DllId::WebView2)
+    }
+
+    /// The `IPHLPAPI.dll` notification requests currently in flight — the ones
+    /// `NotifyAddrChange` armed with a guest `OVERLAPPED` and
+    /// `CancelIPChangeNotify` completes.
+    pub fn iphlpapi(&mut self) -> &mut crate::iphlpapi::IphlpapiState {
+        self.dll_states
+            .get_or_init::<crate::iphlpapi::IphlpapiState>(DllId::Iphlpapi)
     }
 
     /// Mutable access to `d3dcompiler_*.dll` `ID3DBlob` state.

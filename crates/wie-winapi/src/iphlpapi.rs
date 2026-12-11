@@ -21,6 +21,18 @@ const ERROR_BUFFER_OVERFLOW: u64 = 111;
 const ERROR_INSUFFICIENT_BUFFER: u64 = 122;
 const ERROR_NOT_SUPPORTED: u64 = 50;
 const ERROR_NO_DATA: u64 = 232;
+/// `ERROR_IO_PENDING` — `NotifyAddrChange` queued the request on the guest's
+/// `OVERLAPPED` instead of waiting for the change in the call.
+const ERROR_IO_PENDING: u64 = 997;
+
+/// `STATUS_PENDING` / `STATUS_CANCELLED` — what an armed request stores in
+/// `OVERLAPPED.Internal`, and what `CancelIPChangeNotify` replaces it with.
+const STATUS_PENDING: u64 = 0x0000_0103;
+const STATUS_CANCELLED: u64 = 0xC000_0120;
+
+/// First fake `NotifyAddrChange` request handle — clear of every other handle
+/// namespace WIE hands out.
+const FIRST_ADDR_CHANGE_HANDLE: u64 = 0x5300_0001;
 
 const AF_INET: u16 = 2;
 const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
@@ -179,6 +191,19 @@ fn align8(v: u64) -> u64 {
 
 fn wide_len_bytes(text: &str) -> u64 {
     align8(u64::try_from(text.encode_utf16().count().saturating_add(1) * 2).unwrap_or(0))
+}
+
+/// Whether this host has a routed interface, i.e. whether a Windows network
+/// location provider would report internet connectivity.
+///
+/// The same probe [`discover_adapters`] reports: the routed entry is the
+/// non-loopback one, so the answer tracks `GetAdaptersAddresses` rather than
+/// asserting connectivity unconditionally. `ws2_32`'s NLA provider asks this to
+/// fill `NLA_CONNECTIVITY`.
+pub(crate) fn host_has_routed_interface() -> bool {
+    discover_adapters()
+        .iter()
+        .any(|adapter| adapter.if_type != IF_TYPE_SOFTWARE_LOOPBACK)
 }
 
 fn adapter_record_bytes(adapter: &AdapterDesc) -> u64 {
@@ -605,14 +630,106 @@ fn handle_if_indextoname(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     ctx.finish(buf)
 }
 
-fn handle_notify_addr_change(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _handle = ctx.engine.read_rcx()?;
-    let _overlapped = ctx.engine.read_rdx()?;
-    ctx.finish(ERROR_NOT_SUPPORTED)
+// ── Address-change notifications ────────────────────────────────────────────
+
+/// The `NotifyAddrChange` requests a guest has armed and not cancelled.
+///
+/// Windows completes a request when the machine's IP address changes; WIE
+/// detects no host address change, so a request stays pending until
+/// `CancelIPChangeNotify` completes it. That is the state a machine on a stable
+/// network is in on Windows, and it is what Chromium's
+/// `NetworkChangeNotifierWin` parks on: it watches the `OVERLAPPED`'s event and
+/// verifies the call answered `ERROR_IO_PENDING`.
+#[derive(Debug)]
+pub struct IphlpapiState {
+    /// Armed requests: guest `OVERLAPPED` → the handle its caller's `PHANDLE`
+    /// received.
+    pending_addr_changes: ahash::HashMap<u64, u64>,
+    /// Next fake request handle to hand out.
+    next_handle: u64,
 }
 
+impl Default for IphlpapiState {
+    fn default() -> Self {
+        Self {
+            pending_addr_changes: ahash::HashMap::default(),
+            next_handle: FIRST_ADDR_CHANGE_HANDLE,
+        }
+    }
+}
+
+impl IphlpapiState {
+    /// Record a request armed on `overlapped` and hand back the handle its
+    /// caller's `PHANDLE` receives.
+    ///
+    /// Re-arming an `OVERLAPPED` that is already armed keeps one entry and one
+    /// handle: Windows tracks one request per `OVERLAPPED`, and a second call
+    /// on the same one replaces nothing.
+    fn arm_addr_change(&mut self, overlapped: u64) -> u64 {
+        if let Some(handle) = self.pending_addr_changes.get(&overlapped) {
+            return *handle;
+        }
+        let handle = self.next_handle;
+        self.next_handle = handle.wrapping_add(1);
+        self.pending_addr_changes.insert(overlapped, handle);
+        handle
+    }
+
+    /// Take the request armed on `overlapped`, if any.
+    ///
+    /// `None` — a request that was never armed, or was cancelled already — is
+    /// what `CancelIPChangeNotify` reports as `FALSE`.
+    fn take_addr_change(&mut self, overlapped: u64) -> Option<u64> {
+        self.pending_addr_changes.remove(&overlapped)
+    }
+}
+
+/// `DWORD NotifyAddrChange(PHANDLE Handle, LPOVERLAPPED Overlapped)`
+///
+/// The overlapped form is how a Windows app watches for an IP address change
+/// without blocking a thread: it returns `ERROR_IO_PENDING`, writes a request
+/// handle to `*Handle`, and completes the `OVERLAPPED` — signalling its
+/// `hEvent` — when an address changes. WIE detects no host address change, so
+/// the request stays pending until [`handle_cancel_ip_change_notify`], which is
+/// exactly what Windows does on a machine whose addresses do not move.
+///
+/// Answering `ERROR_NOT_SUPPORTED` here instead made Chromium's
+/// `NetworkChangeNotifierWin` re-arm the notification on a retry timer for the
+/// life of the process.
+///
+/// The blocking form (`Overlapped == NULL`) is not implemented: it waits for a
+/// change that never arrives, and a handler that parked would hold the WinAPI
+/// mutex against a wait nothing can satisfy. It reports `ERROR_NOT_SUPPORTED`
+/// rather than hanging the guest.
+fn handle_notify_addr_change(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle_out = ctx.engine.read_rcx()?;
+    let overlapped = ctx.engine.read_rdx()?;
+    if overlapped == 0 {
+        return ctx.finish(ERROR_NOT_SUPPORTED);
+    }
+    if handle_out == 0 {
+        return ctx.finish(ERROR_INVALID_PARAMETER);
+    }
+    let handle = ctx.state.iphlpapi().arm_addr_change(overlapped);
+    write_u64(&mut *ctx.engine, handle_out, handle)?;
+    crate::kernel32::os_floor::write_overlapped(&mut *ctx.engine, overlapped, STATUS_PENDING, 0);
+    ctx.finish(ERROR_IO_PENDING)
+}
+
+/// `BOOL CancelIPChangeNotify(LPOVERLAPPED NotifyOverlapped)`
+///
+/// Completes the request armed on `NotifyOverlapped` with `STATUS_CANCELLED` —
+/// which `GetOverlappedResult` reports as `ERROR_OPERATION_ABORTED` — and
+/// signals its event, so a thread parked on the notification wakes instead of
+/// waiting for a change that will never be read. `TRUE` when a request was in
+/// flight, `FALSE` when there was nothing to cancel, as on Windows.
 fn handle_cancel_ip_change_notify(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _overlapped = ctx.engine.read_rcx()?;
+    let overlapped = ctx.engine.read_rcx()?;
+    if ctx.state.iphlpapi().take_addr_change(overlapped).is_none() {
+        return ctx.finish(0);
+    }
+    crate::kernel32::os_floor::write_overlapped(&mut *ctx.engine, overlapped, STATUS_CANCELLED, 0);
+    crate::kernel32::os_floor::signal_overlapped_event(&mut *ctx.engine, ctx.state, overlapped);
     ctx.finish(1)
 }
 
