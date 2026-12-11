@@ -117,7 +117,7 @@ const LANG_EN_US: u64 = 0x0409;
 /// what a double `HeapFree` reports, which the in-guest free stub mirrors.
 pub const ERROR_INVALID_HANDLE: u32 = 6;
 /// Win32 `ERROR_INVALID_PARAMETER` — an argument is malformed.
-pub(crate) const ERROR_INVALID_PARAMETER: u32 = 87;
+pub const ERROR_INVALID_PARAMETER: u32 = 87;
 /// Win32 `NORMAL_PRIORITY_CLASS` — the class WIE runs and reports.
 pub(crate) const NORMAL_PRIORITY_CLASS: u32 = 0x20;
 /// Win32 `ERROR_INSUFFICIENT_BUFFER` — the caller's buffer is too small.
@@ -468,6 +468,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getcomputernamew",
     "getprivateprofilestringa",
     "getprivateprofilestringw",
+    "getprocessheaps",
     "getconsolecp",
     "getconsolecursorinfo",
     "getconsolemode",
@@ -561,7 +562,13 @@ pub(crate) const EXPORTS: &[&str] = &[
     "interlockedpushentryslist",
     "interlockedincrement",
     "interlockedincrement64",
+    "heapcompact",
     "heapdestroy",
+    "heaplock",
+    "heapqueryinformation",
+    "heapunlock",
+    "heapvalidate",
+    "heapwalk",
     "isdebuggerpresent",
     "isprocessorfeaturepresent",
     "iswow64process",
@@ -1091,6 +1098,12 @@ pub fn dispatch_kernel32_extra(
         "openfilemappinga" => Ok(Some(ipc::handle_open_file_mapping_a(ctx)?)),
         // Mock-data stubs
         "heapdestroy" => Ok(Some(handle_heap_destroy(ctx)?)),
+        "heapcompact" => Ok(Some(handle_heap_compact(ctx)?)),
+        "heaplock" => Ok(Some(handle_heap_lock(ctx)?)),
+        "heapqueryinformation" => Ok(Some(handle_heap_query_information(ctx)?)),
+        "heapunlock" => Ok(Some(handle_heap_unlock(ctx)?)),
+        "heapvalidate" => Ok(Some(handle_heap_validate(ctx)?)),
+        "heapwalk" => Ok(Some(handle_heap_walk(ctx)?)),
         "isdebuggerpresent" => Ok(Some(handle_is_debugger_present(ctx)?)),
         "debugbreak" => Ok(Some(handle_debug_break(ctx)?)),
         "outputdebugstringa" => Ok(Some(handle_output_debug_string_a(ctx)?)),
@@ -1117,6 +1130,7 @@ pub fn dispatch_kernel32_extra(
         "getcomputernamea" => Ok(Some(handle_get_computer_name_a(ctx)?)),
         "getcomputernameexw" => Ok(Some(handle_get_computer_name_ex_w(ctx)?)),
         "getprivateprofilestringw" => Ok(Some(handle_get_private_profile_string_w(ctx)?)),
+        "getprocessheaps" => Ok(Some(handle_get_process_heaps(ctx)?)),
         "getprivateprofilestringa" => Ok(Some(handle_get_private_profile_string_a(ctx)?)),
         "getusernamew" => Ok(Some(handle_get_user_name_w(ctx)?)),
         "getusernamea" => Ok(Some(handle_get_user_name_a(ctx)?)),

@@ -5,63 +5,140 @@ use super::{
     write_guest_utf16_units,
 };
 
+/// Win32 `ERROR_NOT_ENOUGH_MEMORY` — a heap could not be created or grown.
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+/// Win32 `ERROR_CALL_NOT_IMPLEMENTED` — reported by the APIs whose Windows
+/// contract this allocator cannot honour.
+const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
+
+/// Dispatch on the heap handle.
+///
+/// Returns `Some(info)` for a live `HeapCreate` heap, `None` for the process
+/// heap or for a handle that names no heap at all (the caller tells the two
+/// apart with [`is_process_heap`]).
+fn created_heap(
+    ctx: &mut HandlerContext<'_>,
+    heap_handle: u64,
+) -> Option<crate::guest_heap::CreatedHeapInfo> {
+    crate::GuestHeap::created_heap_info(ctx.engine, heap_handle)
+}
+
+/// Whether `heap_handle` is the process heap.
+///
+/// The process heap is the one heap without a control-block header: its handle
+/// is a layout constant, and its allocator runs through `ctx.heap`.
+fn is_process_heap(ctx: &HandlerContext<'_>, heap_handle: u64) -> bool {
+    heap_handle != 0 && heap_handle == ctx.environment.process_heap_handle
+}
+
 /// Handles `KERNEL32.dll!HeapAlloc`.
 ///
 /// Hot path: locks only the heap shard (`Arc<Mutex<GuestHeap>>`) and the
 /// engine. The global `WinApiState` is not touched on the success path.
+///
+/// Dispatch is by handle: the process heap allocates through `GuestHeap`, and a
+/// `HeapCreate` heap through its own control block. A handle that names neither
+/// is refused with `ERROR_INVALID_HANDLE` rather than silently answered from
+/// the process heap, which is what the in-guest stub does too (it hands any
+/// handle it cannot validate back here).
 pub fn handle_heap_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let heap_handle = ctx.engine.read_rcx()?;
     let flags = ctx.engine.read_rdx()?;
     let size = ctx.engine.read_r8()?;
 
-    let return_value = if heap_handle == 0 {
-        0
-    } else {
-        let alloc_size = if size == 0 { 1 } else { size };
+    if heap_handle == 0 {
+        return ctx.finish(0);
+    }
+    let alloc_size = if size == 0 { 1 } else { size };
+
+    if !is_process_heap(ctx, heap_handle) {
+        let Some(info) = created_heap(ctx, heap_handle) else {
+            ctx.last_error()
+                .set_process_last_error(ERROR_INVALID_HANDLE);
+            return ctx.finish(0);
+        };
+        // The heap's own creation flags join the call's: a heap created with
+        // `HEAP_ZERO_MEMORY` zeroes every block its callers get.
+        let zero = (flags | info.flags) & HEAP_ZERO_MEMORY != 0;
         let (addr, virgin) = {
             let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
-            heap.alloc_coherent_virgin(ctx.engine, alloc_size)
+            heap.created_heap_alloc(ctx.engine, &info, alloc_size)
         };
-        // Virgin bump space is demand-zero and was never written, so it is
-        // already the zeros `HEAP_ZERO_MEMORY` asks for: memsetting it would
-        // only materialise pages the guest may never read.
-        if addr != 0 && !virgin && (flags & HEAP_ZERO_MEMORY) != 0 {
-            let zero_len = {
-                let heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
-                heap.size_of(addr).unwrap_or(alloc_size)
-            };
-            if let Ok(len) = usize::try_from(zero_len)
-                && len > 0
-                && !ctx.engine.mem_fill(addr, 0, len)
-            {
-                let zeros = vec![0_u8; len];
-                ctx.engine.mem_write(addr, &zeros)?;
+        let return_value = if addr == 0 {
+            ctx.last_error()
+                .set_process_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            0
+        } else {
+            if zero && !virgin {
+                let block_size = crate::GuestHeap::created_heap_size(ctx.engine, &info, addr)
+                    .unwrap_or(alloc_size);
+                let len = usize::try_from(block_size).unwrap_or(0);
+                zero_guest(ctx.engine, addr, len)?;
             }
-        }
-        addr
-    };
+            ctx.last_error().set_process_last_error(0);
+            addr
+        };
+        return ctx.finish(return_value);
+    }
 
-    ctx.finish(return_value)
+    let (addr, virgin) = {
+        let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
+        heap.alloc_coherent_virgin(ctx.engine, alloc_size)
+    };
+    // Virgin bump space is demand-zero and was never written, so it is
+    // already the zeros `HEAP_ZERO_MEMORY` asks for: memsetting it would
+    // only materialise pages the guest may never read.
+    if addr != 0 && !virgin && (flags & HEAP_ZERO_MEMORY) != 0 {
+        let zero_len = {
+            let heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
+            heap.size_of(addr).unwrap_or(alloc_size)
+        };
+        let len = usize::try_from(zero_len).unwrap_or(0);
+        zero_guest(ctx.engine, addr, len)?;
+    }
+
+    ctx.finish(addr)
+}
+
+/// Zero `len` guest bytes at `addr`, through the engine's bulk fill when it has
+/// one and a bounce buffer when it does not.
+fn zero_guest(engine: &mut dyn wie_cpu::CpuEngine, addr: u64, len: usize) -> Result<()> {
+    if len == 0 || engine.mem_fill(addr, 0, len) {
+        return Ok(());
+    }
+    let zeros = vec![0_u8; len];
+    engine.mem_write(addr, &zeros)?;
+    Ok(())
 }
 /// Handles `KERNEL32.dll!HeapFree`.
 ///
-/// Hot path: locks only the heap shard. On failure (invalid handle) the
-/// global `WinApiState` is locked briefly to set `last_error`.
+/// Hot path: locks only the heap shard. A free that names the wrong heap, an
+/// unknown block, or an already-freed one is exactly what Windows reports as
+/// `FALSE` + `ERROR_INVALID_PARAMETER`; the in-guest stub sends all three here
+/// rather than deciding on its own.
 pub fn handle_heap_free(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _heap_handle = ctx.engine.read_rcx()?;
+    let heap_handle = ctx.engine.read_rcx()?;
     let _flags = ctx.engine.read_rdx()?;
     let memory = ctx.engine.read_r8()?;
 
-    let freed = if memory == 0 {
-        true
-    } else {
+    if memory == 0 {
+        return ctx.finish(1);
+    }
+
+    let freed = if is_process_heap(ctx, heap_handle) {
         let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
         heap.free_coherent(ctx.engine, memory)
+    } else if let Some(info) = created_heap(ctx, heap_handle) {
+        let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
+        heap.created_heap_free(ctx.engine, &info, memory)
+    } else {
+        false
     };
     let return_value = if freed {
         1
     } else {
-        ctx.state.process.last_error = ERROR_INVALID_HANDLE;
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
         0
     };
 
@@ -69,69 +146,128 @@ pub fn handle_heap_free(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 }
 /// Handles `KERNEL32.dll!HeapReAlloc`.
 ///
-/// Hot path: heap shard only (`realloc_coherent` is heap-only).
+/// Hot path: heap shard only. In place when the block is already big enough,
+/// else allocate on the same heap, copy, and free — and on the move path the
+/// original block stays live if the new one cannot be had, as Windows
+/// documents.
 pub fn handle_heap_realloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let heap_handle = ctx.engine.read_rcx()?;
     let flags = ctx.engine.read_rdx()?;
     let memory = ctx.engine.read_r8()?;
     let new_size = ctx.engine.read_r9()?;
 
-    let return_value = if heap_handle == 0 || memory == 0 {
-        0
-    } else if new_size == 0 {
-        let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = heap.free_coherent(ctx.engine, memory);
-        0
+    if heap_handle == 0 || memory == 0 {
+        return ctx.finish(0);
+    }
+
+    let created = if is_process_heap(ctx, heap_handle) {
+        None
     } else {
-        let (new_addr, old_size) = {
-            let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
-            heap.realloc_coherent(ctx.engine, memory, new_size)?
-        };
-        let needs_zero_tail = (flags & HEAP_ZERO_MEMORY) != 0 && new_size > old_size;
-        if new_addr == 0 {
-            0
-        } else if !needs_zero_tail {
-            new_addr
-        } else {
-            let zero_start = old_size;
-            let zero_len = usize::try_from(new_size.saturating_sub(old_size)).unwrap_or(0);
-            if zero_len > 0 {
-                let dst_addr = new_addr.wrapping_add(zero_start);
-                if !ctx.engine.mem_fill(dst_addr, 0, zero_len) {
-                    let zeros = vec![0_u8; zero_len];
-                    ctx.engine.mem_write(dst_addr, &zeros)?;
-                }
+        match created_heap(ctx, heap_handle) {
+            Some(info) => Some(info),
+            None => {
+                ctx.last_error()
+                    .set_process_last_error(ERROR_INVALID_HANDLE);
+                return ctx.finish(0);
             }
-            new_addr
+        }
+    };
+
+    if new_size == 0 {
+        // `HeapReAlloc(heap, flags, block, 0)` frees the block, and the shard
+        // guard has to be gone before the last-error capability is taken.
+        let freed = {
+            let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
+            match &created {
+                Some(info) => heap.created_heap_free(ctx.engine, info, memory),
+                None => heap.free_coherent(ctx.engine, memory),
+            }
+        };
+        if !freed {
+            ctx.last_error()
+                .set_process_last_error(ERROR_INVALID_PARAMETER);
+        }
+        return ctx.finish(0);
+    }
+
+    let (new_addr, old_size) = {
+        let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
+        match &created {
+            Some(info) => heap.created_heap_realloc(ctx.engine, info, memory, new_size),
+            None => heap.realloc_coherent(ctx.engine, memory, new_size)?,
+        }
+    };
+    if new_addr == 0 {
+        return ctx.finish(0);
+    }
+    if (flags & HEAP_ZERO_MEMORY) != 0 && new_size > old_size {
+        let zero_start = new_addr.wrapping_add(old_size);
+        let zero_len = usize::try_from(new_size.saturating_sub(old_size)).unwrap_or(0);
+        zero_guest(ctx.engine, zero_start, zero_len)?;
+    }
+    ctx.finish(new_addr)
+}
+
+/// Handles `KERNEL32.dll!HeapCreate`.
+///
+/// The returned handle is the guest VA of a control block in the heap-control
+/// window — Windows' own `HANDLE` is the heap base too — so `HeapAlloc` on it
+/// needs no host lookup. The arena behind it is a reserved window, committed in
+/// segments as it grows; `dwMaximumSize == 0` means growable.
+pub fn handle_heap_create(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let flags = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for HeapCreate")?;
+    let initial_size = ctx
+        .engine
+        .read_rdx()
+        .context("failed to read RDX for HeapCreate")?;
+    let maximum_size = ctx
+        .engine
+        .read_r8()
+        .context("failed to read R8 for HeapCreate")?;
+
+    let created = {
+        let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
+        heap.create_heap(ctx.engine, flags, initial_size, maximum_size)
+    };
+    let return_value = match created {
+        Ok(handle) => {
+            ctx.last_error().set_process_last_error(0);
+            tracing::debug!(
+                handle = format_args!("{handle:#x}"),
+                flags,
+                initial_size,
+                maximum_size,
+                "HeapCreate"
+            );
+            handle
+        }
+        Err(crate::guest_heap::HeapCreateError::InvalidParameter) => {
+            ctx.last_error()
+                .set_process_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }
+        Err(crate::guest_heap::HeapCreateError::OutOfMemory) => {
+            ctx.last_error()
+                .set_process_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            0
         }
     };
 
     ctx.finish(return_value)
 }
-/// Handles `KERNEL32.dll!HeapCreate`.
-pub fn handle_heap_create(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let process_heap_handle = ctx.environment.process_heap_handle;
-    let engine = &mut *ctx.engine;
-    let _options = engine
-        .read_rcx()
-        .context("failed to read RCX for HeapCreate")?;
-
-    let _initial_size = engine
-        .read_rdx()
-        .context("failed to read RDX for HeapCreate")?;
-
-    let _maximum_size = engine
-        .read_r8()
-        .context("failed to read R8 for HeapCreate")?;
-
-    ctx.finish(process_heap_handle)
-}
 /// Handles `KERNEL32.dll!HeapDestroy`.
 ///
-/// `HeapCreate` answers with the one process-heap handle (WIE has a single
-/// guest heap), so a destroy cannot free anything without taking the process
-/// heap with it. The handle is validated and the release is a no-op — which is
-/// what a CRT that creates a scratch heap around one allocation observes.
+/// A created heap is released: its magic is cleared first, so a stub still
+/// holding the handle falls back here and fails cleanly instead of reading
+/// released memory, then its arena and control block go back to the system.
+///
+/// Destroying the process heap is refused: WIE's process heap is session state
+/// (GDI/D3D handles and the CRT's own allocations live in it), and Windows
+/// documents passing it as incorrect. It is a no-op `TRUE`, which is what a CRT
+/// tearing down a scratch heap observes.
 pub fn handle_heap_destroy(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let heap_handle = ctx.engine.read_rcx()?;
     if heap_handle == 0 {
@@ -139,44 +275,241 @@ pub fn handle_heap_destroy(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
             .set_process_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     }
-    ctx.last_error().set_process_last_error(0);
-    ctx.finish(1)
+    if is_process_heap(ctx, heap_handle) {
+        ctx.last_error().set_process_last_error(0);
+        return ctx.finish(1);
+    }
+    let destroyed = {
+        let mut heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
+        heap.destroy_created_heap(ctx.engine, heap_handle)
+    };
+    if destroyed {
+        ctx.last_error().set_process_last_error(0);
+        ctx.finish(1)
+    } else {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_HANDLE);
+        ctx.finish(0)
+    }
 }
 
 /// Handles `KERNEL32.dll!HeapSetInformation`.
+///
+/// Every documented information class is accepted for a live heap and ignored:
+/// there is one allocator (no LFH to turn on), corruption terminates the guest
+/// the way Windows' heap already does, and there are no compressed resources to
+/// optimise. Refusing them would only make startup-time probes fail.
 pub fn handle_heap_set_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let _heap_handle = engine
-        .read_rcx()
-        .context("failed to read RCX for HeapSetInformation")?;
-
-    let _heap_information_class = engine
+    let heap_handle = ctx.engine.read_rcx()?;
+    let _heap_information_class = ctx
+        .engine
         .read_rdx()
         .context("failed to read RDX for HeapSetInformation")?;
-
-    let _heap_information = engine
+    let _heap_information = ctx
+        .engine
         .read_r8()
         .context("failed to read R8 for HeapSetInformation")?;
 
+    if !heap_names_a_heap(ctx, heap_handle) {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
     ctx.finish(1)
 }
+
 /// Handles `KERNEL32.dll!HeapSize`.
 ///
-/// Hot path: heap shard only.
+/// Hot path: heap shard only. The block's own size header is the authority, so
+/// the answer is the same whether the block came from an in-guest stub or from
+/// a host handler.
 pub fn handle_heap_size(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _heap_handle = ctx.engine.read_rcx()?;
+    let heap_handle = ctx.engine.read_rcx()?;
     let _flags = ctx.engine.read_rdx()?;
     let memory = ctx.engine.read_r8()?;
 
-    let return_value = {
+    if memory == 0 {
+        return ctx.finish(HEAP_SIZE_FAILURE);
+    }
+    let size = if is_process_heap(ctx, heap_handle) {
         let heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
         heap.size_from_header(ctx.engine, memory)
-            .filter(|&size| size != 0)
-            .unwrap_or(HEAP_SIZE_FAILURE)
+    } else if let Some(info) = created_heap(ctx, heap_handle) {
+        crate::GuestHeap::created_heap_size(ctx.engine, &info, memory)
+    } else {
+        None
     };
 
-    ctx.finish(return_value)
+    ctx.finish(size.filter(|&size| size != 0).unwrap_or(HEAP_SIZE_FAILURE))
 }
+
+/// Handles `KERNEL32.dll!GetProcessHeaps`.
+///
+/// The process heap first, then every live created heap in creation order. The
+/// returned count is the number of heaps regardless of how many fit in the
+/// caller's buffer, which is what lets a caller size it in one call.
+pub fn handle_get_process_heaps(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let slots = ctx.engine.read_rcx()?;
+    let buffer = ctx.engine.read_rdx()?;
+
+    let mut handles = vec![ctx.environment.process_heap_handle];
+    {
+        let heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
+        handles.extend_from_slice(heap.created().handles());
+    }
+    let count = handles.len();
+    if buffer != 0 {
+        let fits = usize::try_from(slots.min(count as u64)).unwrap_or(0);
+        for (index, handle) in handles.iter().take(fits).enumerate() {
+            let at = buffer.wrapping_add(u64::try_from(index).unwrap_or(0) * 8);
+            crate::guest_memory::write_u64(ctx.engine, at, *handle)
+                .context("failed to write GetProcessHeaps handle")?;
+        }
+    }
+
+    ctx.finish(count as u64)
+}
+
+/// Handles `KERNEL32.dll!HeapValidate`.
+///
+/// With `lpMem` NULL this walks every size-class list of the heap: each block
+/// must lie inside the heap's arena and still carry the freed marker, which is
+/// what a corrupted list breaks first. With a block it answers whether that
+/// block belongs to this heap and is still allocated — the wrong-heap case
+/// included, so a caller can tell "mine" from "somebody else's".
+pub fn handle_heap_validate(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let heap_handle = ctx.engine.read_rcx()?;
+    let _flags = ctx.engine.read_rdx()?;
+    let block = ctx.engine.read_r8()?;
+
+    let bounds = if is_process_heap(ctx, heap_handle) {
+        let heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
+        heap.guest_control().map(|ctrl| (ctrl, heap.base, heap.end))
+    } else {
+        created_heap(ctx, heap_handle).map(|info| (info.handle, info.lo, info.limit))
+    };
+    let Some((ctrl, lo, hi)) = bounds else {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    };
+
+    let valid = if block == 0 {
+        crate::GuestHeap::validate_lists(ctx.engine, ctrl, lo, hi)
+    } else {
+        block >= lo
+            && block < hi
+            && crate::guest_heap::HeapCore::block_size(ctx.engine, block).is_some()
+    };
+    ctx.finish(u64::from(valid))
+}
+
+/// Handles `KERNEL32.dll!HeapQueryInformation`.
+///
+/// `HeapCompatibilityInformation` (class 0) is the one class callers act on:
+/// Chromium and UCRT probe it to decide whether the low-fragmentation heap is
+/// available. WIE's allocator has no LFH, so the answer is 2 ("incompatible"),
+/// which makes those callers take their generic path. Every other class is
+/// `FALSE` + `ERROR_INVALID_PARAMETER`, as Windows reports an unsupported one.
+pub fn handle_heap_query_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const HEAP_COMPATIBILITY_INFORMATION: u64 = 0;
+    const LFH_UNAVAILABLE: u32 = 2;
+
+    let heap_handle = ctx.engine.read_rcx()?;
+    let information_class = ctx.engine.read_rdx()?;
+    let buffer = ctx.engine.read_r8()?;
+    let length = ctx.engine.read_r9()?;
+
+    if !heap_names_a_heap(ctx, heap_handle) {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    if information_class != HEAP_COMPATIBILITY_INFORMATION {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    if buffer != 0 && length >= 4 {
+        ctx.engine
+            .mem_write(buffer, &LFH_UNAVAILABLE.to_le_bytes())
+            .context("failed to write HeapCompatibilityInformation")?;
+    }
+    ctx.finish(1)
+}
+
+/// Handles `KERNEL32.dll!HeapLock`.
+///
+/// `TRUE` for a live heap and a no-op: the allocator has no lock to take (every
+/// path is a compare-and-swap loop), so there is nothing a serialized heap's
+/// take could exclude. `HEAP_NO_SERIALIZE` heaps report the same, which is what
+/// Windows does — it ignores the call for them.
+pub fn handle_heap_lock(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let heap_handle = ctx.engine.read_rcx()?;
+    if heap_names_a_heap(ctx, heap_handle) {
+        ctx.finish(1)
+    } else {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_HANDLE);
+        ctx.finish(0)
+    }
+}
+
+/// Handles `KERNEL32.dll!HeapUnlock` — see [`handle_heap_lock`].
+pub fn handle_heap_unlock(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_heap_lock(ctx)
+}
+
+/// Handles `KERNEL32.dll!HeapCompact`.
+///
+/// Reports the largest block the heap could hand out without growing it: the
+/// unallocated tail of the arena, which is the honest number for a bump
+/// allocator with no coalescing. `HeapCompact` is a hint for callers deciding
+/// whether to bother freeing, so an under-estimate is the safe direction.
+pub fn handle_heap_compact(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let heap_handle = ctx.engine.read_rcx()?;
+    let _flags = ctx.engine.read_rdx()?;
+
+    let bounds = if is_process_heap(ctx, heap_handle) {
+        let heap = ctx.heap.lock().unwrap_or_else(|e| e.into_inner());
+        heap.guest_control().map(|ctrl| (ctrl, heap.end))
+    } else {
+        created_heap(ctx, heap_handle).map(|info| (info.handle, info.limit))
+    };
+    let Some((ctrl, hi)) = bounds else {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    };
+    let cursor = crate::guest_memory::read_u64(
+        ctx.engine,
+        ctrl.wrapping_add(wie_cpu::guest_layout::HEAP_CTRL_BUMP_OFFSET),
+    )
+    .unwrap_or(hi);
+    ctx.finish(hi.saturating_sub(cursor))
+}
+
+/// Handles `KERNEL32.dll!HeapWalk`.
+///
+/// Not implemented: a walk enumerates the heap's blocks one at a time, and this
+/// allocator keeps no block map (a block's size lives in its own header, and a
+/// freed block's header is the freed marker, so a linear scan cannot step over
+/// one). `FALSE` + `ERROR_CALL_NOT_IMPLEMENTED` is what Windows reports for a
+/// heap it cannot walk, and `HeapValidate` is the check callers actually need.
+pub fn handle_heap_walk(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _heap_handle = ctx.engine.read_rcx()?;
+    let _entry = ctx.engine.read_rdx()?;
+    ctx.last_error()
+        .set_process_last_error(ERROR_CALL_NOT_IMPLEMENTED);
+    ctx.finish(0)
+}
+
+/// Whether `heap_handle` names a heap this process can allocate from: the
+/// process heap, or a live created heap.
+fn heap_names_a_heap(ctx: &mut HandlerContext<'_>, heap_handle: u64) -> bool {
+    is_process_heap(ctx, heap_handle) || created_heap(ctx, heap_handle).is_some()
+}
+
 /// Mock `dwMemoryLoad` reported by the memory-status structs (25% busy).
 const MEM_LOAD_PERCENT: u32 = 25;
 /// Mock `dwTotalPhys`: 8 GiB of physical memory.
@@ -733,7 +1066,9 @@ fn add_atom(state: &mut super::WinApiState, name: String) -> Result<u64> {
 mod tests {
     use super::*;
     use crate::sync_obj::SyncState;
-    use crate::test_support::{test_engine, test_environment_with_process_heap, test_state};
+    use crate::test_support::{
+        test_engine, test_environment_with_process_heap, test_state, test_state_with_bump_heap,
+    };
     use crate::vfs::VolumeConfig;
     use crate::{
         FileHandle, FindFileHandle, GuestHeap, GuestStdinMode, HeapState, KernelState,
@@ -865,6 +1200,189 @@ mod tests {
         .expect("LocalUnlock should succeed");
         assert_eq!(result.return_value, 0, "invalid handle unlocks to FALSE");
         assert_eq!(state.process.last_error, ERROR_INVALID_HANDLE);
+    }
+
+    /// `HeapCreate` hands back a real heap: a block allocated on that handle
+    /// never comes out of the process heap's arena, a free names the heap it
+    /// belongs to, and `HeapDestroy` invalidates the handle.
+    #[test]
+    fn heap_create_allocates_on_its_own_heap() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        // Plant the process heap's bump cursor so its own allocations work.
+        engine
+            .mem_write(0x2000, &0x2000_u64.to_le_bytes())
+            .expect("write heap bump cursor");
+
+        write_regs(&mut engine, 0, 0, 0, 0);
+        let handle = handle_heap_create(&mut HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        ))
+        .expect("HeapCreate")
+        .return_value;
+        assert_ne!(handle, 0, "HeapCreate must yield a handle");
+
+        write_regs(&mut engine, handle, 0, 64, 0);
+        let block = handle_heap_alloc(&mut HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        ))
+        .expect("HeapAlloc on the created heap")
+        .return_value;
+        assert_ne!(block, 0);
+        let arena =
+            crate::GuestHeap::created_heap_info(&mut engine, handle).expect("created heap info");
+        assert!(
+            block >= arena.lo && block < arena.limit,
+            "the block comes from the created heap's own arena ({:#x}..{:#x}), not the fixture's",
+            arena.lo,
+            arena.limit
+        );
+
+        // The block belongs to this heap, so the created heap sizes and frees it.
+        write_regs(&mut engine, handle, 0, block, 0);
+        let size = handle_heap_size(&mut HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        ))
+        .expect("HeapSize")
+        .return_value;
+        assert_eq!(size, 64);
+
+        // `HeapFree` with the process heap's handle is the wrong-heap case.
+        write_regs(&mut engine, 1, 0, block, 0);
+        let wrong_heap = handle_heap_free(&mut HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        ))
+        .expect("HeapFree")
+        .return_value;
+        assert_eq!(wrong_heap, 0, "a block of another heap is not ours to free");
+        assert_eq!(state.process.last_error, ERROR_INVALID_PARAMETER);
+
+        write_regs(&mut engine, handle, 0, block, 0);
+        let freed = handle_heap_free(&mut HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        ))
+        .expect("HeapFree on the created heap")
+        .return_value;
+        assert_eq!(freed, 1);
+
+        write_regs(&mut engine, handle, 0, 0, 0);
+        let destroyed = handle_heap_destroy(&mut HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        ))
+        .expect("HeapDestroy")
+        .return_value;
+        assert_eq!(destroyed, 1);
+        // A stale handle is refused rather than answered from the process heap.
+        write_regs(&mut engine, handle, 0, 64, 0);
+        let stale = handle_heap_alloc(&mut HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        ))
+        .expect("HeapAlloc on a destroyed heap")
+        .return_value;
+        assert_eq!(stale, 0);
+        assert_eq!(state.process.last_error, ERROR_INVALID_HANDLE);
+    }
+
+    /// `GetProcessHeaps` lists the process heap and every live created heap,
+    /// with or without a buffer to write them into.
+    #[test]
+    fn get_process_heaps_lists_the_process_heap_first() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        engine
+            .mem_write(0x2000, &0x2000_u64.to_le_bytes())
+            .expect("write heap bump cursor");
+
+        write_regs(&mut engine, 0, 0, 0, 0);
+        let first = handle_heap_create(&mut HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        ))
+        .expect("first HeapCreate")
+        .return_value;
+        write_regs(&mut engine, 0, 0, 0, 0);
+        let second = handle_heap_create(&mut HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        ))
+        .expect("second HeapCreate")
+        .return_value;
+        assert!(first != 0 && second != 0 && first != second);
+
+        // A NULL buffer answers the count.
+        write_regs(&mut engine, 0, 0, 0, 0);
+        let count = handle_get_process_heaps(&mut HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        ))
+        .expect("GetProcessHeaps count")
+        .return_value;
+        assert_eq!(count, 3, "the process heap plus two created heaps");
+
+        let buffer = 0x1000;
+        write_regs(&mut engine, count, buffer, 0, 0);
+        let written = handle_get_process_heaps(&mut HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        ))
+        .expect("GetProcessHeaps write")
+        .return_value;
+        assert_eq!(written, count);
+        let mut bytes = [0_u8; 24];
+        engine.mem_read(buffer, &mut bytes).expect("read handles");
+        let listed: Vec<u64> = bytes
+            .chunks_exact(8)
+            .map(|slot| u64::from_le_bytes(slot.try_into().unwrap_or([0; 8])))
+            .collect();
+        assert_eq!(listed, vec![1, first, second]);
+    }
+
+    /// `HeapValidate` accepts a live heap and rejects a handle that names none.
+    #[test]
+    fn heap_validate_checks_the_handle() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        engine
+            .mem_write(0x2000, &0x2000_u64.to_le_bytes())
+            .expect("write heap bump cursor");
+
+        write_regs(&mut engine, 1, 0, 0, 0);
+        let valid = handle_heap_validate(&mut HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        ))
+        .expect("HeapValidate on the process heap")
+        .return_value;
+        assert_eq!(valid, 1, "an untouched process heap is valid");
+
+        write_regs(&mut engine, 0xdead_0000, 0, 0, 0);
+        let invalid = handle_heap_validate(&mut HandlerContext::new(
+            &mut engine,
+            test_environment_with_process_heap(),
+            &mut state,
+        ))
+        .expect("HeapValidate on an invalid handle")
+        .return_value;
+        assert_eq!(invalid, 0);
     }
 
     /// The `EM_GETHANDLE` → `LocalLock` → `LocalUnlock` sequence notepad's save
