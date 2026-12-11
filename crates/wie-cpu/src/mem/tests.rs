@@ -1670,3 +1670,86 @@ fn concurrent_host_threads_cannot_lose_a_push() {
         "every push must be in the chain exactly once"
     );
 }
+
+/// Two address spaces viewing one section are the same physical pages.
+///
+/// This is the invariant Windows gives every view of a section (`MapViewOfFile`
+/// in two processes, or twice in one) and the one a private copy cannot: the
+/// bytes a guest writes through one view are what the other view reads back,
+/// with no flush and no unmap in between. Chromium's ipcz `NodeLinkMemory`
+/// blocks are anonymous pagefile-backed sections passed this way.
+#[test]
+fn a_shared_view_is_the_same_bytes_in_another_address_space() {
+    let pages = super::SharedPages::new(0x2000).expect("shared pages");
+    let mut parent = GuestMemory::new();
+    let mut child = GuestMemory::new();
+    let parent_base = parent
+        .map_shared(&pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
+        .expect("parent view");
+    let child_base = child
+        .map_shared(&pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
+        .expect("child view");
+    // Each address space places its view where its own VAD is free; what they
+    // share is the bytes, not the address.
+    assert_eq!(
+        parent_base % GUEST_ALLOC_GRANULARITY,
+        0,
+        "a view starts at the allocation granularity"
+    );
+    assert_eq!(child_base % GUEST_ALLOC_GRANULARITY, 0);
+
+    parent
+        .write(parent_base, b"from-parent")
+        .expect("write the parent's view");
+    let mut seen = [0_u8; 11];
+    child
+        .read(child_base, &mut seen)
+        .expect("read the child's view");
+    assert_eq!(&seen, b"from-parent", "the child sees the live bytes");
+
+    child
+        .write(child_base + 0x20, b"from-child")
+        .expect("write the child's view");
+    parent
+        .read(parent_base + 0x20, &mut seen[..10])
+        .expect("read back");
+    assert_eq!(&seen[..10], b"from-child", "the parent sees the live bytes");
+
+    // The view describes itself as `MEM_MAPPED` and releases like any other.
+    let described = parent.virtual_query(parent_base);
+    assert_eq!(described.state, MEM_COMMIT);
+    assert_eq!(described.type_, crate::mem::MEM_MAPPED);
+    assert_eq!(described.allocation_base, parent_base);
+    parent
+        .virtual_free(parent_base, 0, MEM_RELEASE)
+        .expect("unmap the view");
+    assert_eq!(parent.virtual_query(parent_base).state, MEM_FREE);
+
+    // Releasing one view leaves the other — and the section's bytes — intact.
+    child.read(child_base, &mut seen).expect("still mapped");
+    assert_eq!(&seen, b"from-parent");
+}
+
+/// A second view in the *same* address space is also the same pages, and the
+/// two are independent allocations: unmapping one leaves the other readable.
+#[test]
+fn two_views_in_one_address_space_are_both_live() {
+    let pages = super::SharedPages::new(0x1000).expect("shared pages");
+    let mut mem = GuestMemory::new();
+    let first = mem
+        .map_shared(&pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
+        .expect("first view");
+    let second = mem
+        .map_shared(&pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
+        .expect("second view");
+    assert_ne!(first, second);
+    mem.write(first, b"written through the first view")
+        .expect("write");
+    let mut seen = [0_u8; 30];
+    mem.read(second, &mut seen).expect("read the second view");
+    assert_eq!(&seen, b"written through the first view");
+    mem.virtual_free(second, 0, MEM_RELEASE)
+        .expect("unmap the second view");
+    mem.read(first, &mut seen).expect("the first view survives");
+    assert_eq!(&seen, b"written through the first view");
+}

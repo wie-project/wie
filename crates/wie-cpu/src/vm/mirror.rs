@@ -100,12 +100,17 @@ struct Attached {
 
 #[derive(Default)]
 pub struct Mirror {
-    /// Attached arena windows by their host start. Keyed, not scanned: a
-    /// guest-sized process attaches dozens of windows and every faulted-in
-    /// page asks which one holds it. The windows never overlap (they are
-    /// 16 MiB chunks of distinct arena mappings), so the nearest key at or
-    /// below a host address is the only candidate.
-    attached: BTreeMap<usize, Attached>,
+    /// Attached arena windows by `(host start, arena serial)`. Keyed, not
+    /// scanned: a guest-sized process attaches dozens of windows and every
+    /// faulted-in page asks which one holds it. The windows of one arena never
+    /// overlap (they are 16 MiB chunks of it), so the nearest key at or below a
+    /// host address is the only candidate.
+    ///
+    /// The serial is part of the key because two arenas can start at the same
+    /// host address: two views of one section map the *same* pages, and each
+    /// needs its own window (one `hv_vm_map` of those bytes per view) so a
+    /// released view detaches only its own.
+    attached: BTreeMap<(usize, u64), Attached>,
     /// The same windows grouped by the arena they came from, so
     /// [`Self::detach_dead`] asks `GuestMemory` about one window per arena
     /// instead of one per window — and visits only the arenas that are gone.
@@ -287,12 +292,12 @@ impl Mirror {
             // An arena's serial is never reused (see `Attached::arena`), so the
             // first window still naming it answers for all of them.
             self.attached
-                .get(&host)
+                .get(&(host, arena))
                 .is_some_and(|run| mem.host_extent(run.va).is_some_and(|e| e.serial == arena))
         });
         for arena in dead {
             for host in self.by_arena.remove(&arena).unwrap_or_default() {
-                if let Some(run) = self.attached.remove(&host) {
+                if let Some(run) = self.attached.remove(&(host, arena)) {
                     vm.detach_host(run.ipa, run.len)?;
                     self.free.push((run.ipa, run.len));
                 }
@@ -414,7 +419,7 @@ impl Mirror {
             None => vm.attach_host(start as *mut u8, len)?,
         };
         self.attached.insert(
-            start,
+            (start, arena.serial),
             Attached {
                 va,
                 arena: arena.serial,
@@ -431,8 +436,11 @@ impl Mirror {
     /// been [`Self::attach`]ed there.
     fn ipa_of(&self, mem: &GuestMemory, va: u64, host: usize) -> Option<u64> {
         let arena = mem.host_extent(va)?.serial;
+        // `(host, arena)` is the exact key when this arena has a window starting
+        // at the page's host address; a window that starts earlier sorts before
+        // it and answers for a page inside its own span.
         self.attached
-            .range(..=&host)
+            .range(..=&(host, arena))
             .next_back()
             .filter(|&(_, run)| run.arena == arena && host < run.host + run.len as usize)
             .map(|(_, run)| run.ipa + (host - run.host) as u64)
