@@ -1308,6 +1308,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         inherit_environment: _,
                         inherited,
                         std_handles,
+                        create_suspended,
                     }) => {
                         // Shared with the worker policy (Chromium spawns its
                         // children from worker threads): the body drops the
@@ -1324,6 +1325,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                                 guest_args,
                                 inherited,
                                 std_handles,
+                                create_suspended,
                             },
                         ))
                     }

@@ -95,6 +95,12 @@ struct SessionEntry {
     /// without a backend memory handle — a unit-test fixture, never a live
     /// session, which always has one.
     memory: Option<Weak<RwLock<GuestMemory>>>,
+    /// The session's VM, when it runs on the translated backend. Guest code
+    /// written from another session has to invalidate whatever this one
+    /// translated from those bytes, and only this handle can publish that
+    /// (see [`wie_cpu::vm::VmShared::publish_code_written`]).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    vm: Option<Weak<wie_cpu::vm::VmShared>>,
 }
 
 /// pid → the session that owns it.
@@ -109,6 +115,9 @@ pub(crate) fn register(
     pid: u32,
     state: &Arc<Mutex<WinApiState>>,
     memory: Option<&Arc<RwLock<GuestMemory>>>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))] vm: Option<
+        &Arc<wie_cpu::vm::VmShared>,
+    >,
 ) {
     let mut table = sessions()
         .lock()
@@ -118,6 +127,8 @@ pub(crate) fn register(
         SessionEntry {
             state: Arc::downgrade(state),
             memory: memory.map(Arc::downgrade),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            vm: vm.map(Arc::downgrade),
         },
     );
 }
@@ -136,6 +147,33 @@ fn session_state(pid: u32) -> Option<Arc<Mutex<WinApiState>>> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     table.get(&pid)?.state.upgrade()
+}
+
+/// The live session's VM for `pid`, when it runs on the translated backend.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn session_vm(pid: u32) -> Option<Arc<wie_cpu::vm::VmShared>> {
+    let table = sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    table.get(&pid)?.vm.as_ref()?.upgrade()
+}
+
+/// The guest range a cross-process memory operation may have replaced code in.
+///
+/// A write replaces bytes; a protection change can turn code read-only or
+/// writable; a free unmaps it. Allocation and the read-only operations replace
+/// nothing. An empty range invalidates nothing, so it is reported as `None`.
+fn written_code_range(op: RemoteMemoryOp) -> Option<(u64, u64)> {
+    let (base, size) = match op {
+        RemoteMemoryOp::Write { base, size, .. } => (base, size),
+        RemoteMemoryOp::Protect { addr, size, .. } | RemoteMemoryOp::Free { addr, size, .. } => {
+            (addr, size as u64)
+        }
+        RemoteMemoryOp::Alloc { .. }
+        | RemoteMemoryOp::Read { .. }
+        | RemoteMemoryOp::Query { .. } => return None,
+    };
+    (size > 0).then(|| (base, base.saturating_add(size)))
 }
 
 /// The live session's guest memory for `pid`, if any.
@@ -158,13 +196,20 @@ fn pid_of(session: &crate::RuntimeSession) -> u32 {
 /// Before the guest runs on purpose: a parent may duplicate a handle into a
 /// child the instant `CreateProcessW` returns, which is earlier than the
 /// child's first instruction — and, for the same reason, may allocate or write
-/// memory in it before it executes anything.
+/// memory in it before it executes anything. A `CREATE_SUSPENDED` child is the
+/// case this exists for: Chromium's sandbox fills the child's interception
+/// buffer with `VirtualAllocEx`/`WriteProcessMemory` while the child is parked
+/// on its start gate (`sync_obj::StartGate`), and only then resumes it.
 pub(crate) fn register_session(session: &crate::RuntimeSession) {
     let memory = session.process.guest_mem_arc();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let vm = session.process.shared_vm.clone();
     register(
         pid_of(session),
         &session.process.winapi_arc(),
         memory.as_ref(),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        vm.as_ref(),
     );
 }
 
@@ -288,6 +333,22 @@ pub(crate) fn complete_memory(
         // dead process's memory operations as ERROR_INVALID_HANDLE.
         None => Err(ERROR_INVALID_HANDLE),
     };
+
+    // The target's engines did not see this write go past them: it ran on this
+    // thread, against the target's `GuestMemory`, so whatever it translated
+    // from these bytes still names the old code. Only its own vCPUs may drop a
+    // translation, so publish the range and let each of them catch up — and
+    // kick them, because one inside a run would otherwise keep executing the
+    // bytes this call replaced.
+    if outcome.is_ok()
+        && let Some((start, end)) = written_code_range(request.op)
+    {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(vm) = session_vm(request.target_pid) {
+            vm.publish_code_written(start, end);
+        }
+    }
+
     tracing::debug!(
         target_pid = request.target_pid,
         op = ?request.op,
@@ -361,6 +422,61 @@ fn duplicate(
 mod tests {
     use super::*;
 
+    /// Which cross-process operations can have replaced guest code.
+    ///
+    /// A write or a protection change over code is the sandbox patching its
+    /// child's `ntdll` stub: the bytes the child translated keep naming the old
+    /// code unless the range is published. A read, an allocation and a query
+    /// replace nothing, and an empty range invalidates nothing.
+    #[test]
+    fn only_the_operations_that_replace_bytes_name_a_code_range() {
+        assert_eq!(
+            written_code_range(RemoteMemoryOp::Write {
+                base: 0x6103_1590,
+                buffer: 0x1000,
+                size: 32,
+                written_va: 0,
+            }),
+            Some((0x6103_1590, 0x6103_15B0))
+        );
+        assert_eq!(
+            written_code_range(RemoteMemoryOp::Protect {
+                addr: 0x6103_0000,
+                size: 0x1000,
+                new_protect: 0x20,
+                old_protect_va: 0,
+            }),
+            Some((0x6103_0000, 0x6103_1000))
+        );
+        assert_eq!(
+            written_code_range(RemoteMemoryOp::Write {
+                base: 0x1000,
+                buffer: 0,
+                size: 0,
+                written_va: 0,
+            }),
+            None
+        );
+        assert_eq!(
+            written_code_range(RemoteMemoryOp::Read {
+                base: 0x6103_0000,
+                buffer: 0x2000,
+                size: 32,
+                read_va: 0,
+            }),
+            None
+        );
+        assert_eq!(
+            written_code_range(RemoteMemoryOp::Alloc {
+                addr: 0,
+                size: 0x1000,
+                alloc_type: 0x3000,
+                protect: 0x40,
+            }),
+            None
+        );
+    }
+
     /// The registry resolves a registered pid and forgets a session whose state
     /// was dropped, which is what makes a `DuplicateHandle` into an exited
     /// child `ERROR_INVALID_HANDLE` instead of a hang.
@@ -368,6 +484,9 @@ mod tests {
     fn the_registry_resolves_live_sessions_and_forgets_dead_ones() {
         let pid = 0x7000_0001;
         let state = Arc::new(Mutex::new(WinApiState::empty(0x2000, 0x10000)));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        register(pid, &state, None, None);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         register(pid, &state, None);
         assert!(
             session_state(pid).is_some_and(|found| Arc::ptr_eq(&found, &state)),
@@ -386,6 +505,9 @@ mod tests {
 
         // `unregister` is the explicit path the session's Drop takes.
         let again = Arc::new(Mutex::new(WinApiState::empty(0x2000, 0x10000)));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        register(pid, &again, None, None);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         register(pid, &again, None);
         unregister(pid);
         assert!(session_state(pid).is_none());
@@ -405,6 +527,9 @@ mod tests {
         // A real `GuestMemory` through the public constructor: `GuestMemory::new`
         // is crate-private to `wie-cpu`.
         let memory = Arc::clone(IcedCpu::open_x86_64().guest_mem_arc());
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        register(pid, &state, Some(&memory), None);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         register(pid, &state, Some(&memory));
         assert!(
             session_memory(pid).is_some_and(|found| Arc::ptr_eq(&found, &memory)),
@@ -421,6 +546,9 @@ mod tests {
 
         let state_only = 0x7000_0004;
         let state = Arc::new(Mutex::new(WinApiState::empty(0x2000, 0x10000)));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        register(state_only, &state, None, None);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         register(state_only, &state, None);
         assert!(
             session_state(state_only).is_some() && session_memory(state_only).is_none(),
