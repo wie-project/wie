@@ -252,7 +252,8 @@ pub(crate) fn va_symbol(state: &WinApiState, va: u64) -> String {
         Some(wie_winapi::port::FakeVa::Unresolved(index)) => {
             return format!("<soft-api import #{index}>");
         }
-        Some(wie_winapi::port::FakeVa::Com { .. } | wie_winapi::port::FakeVa::Special(_)) | None => {}
+        Some(wie_winapi::port::FakeVa::Com { .. } | wie_winapi::port::FakeVa::Special(_))
+        | None => {}
     }
     if va >= MAIN_EXE_PREFERRED_BASE {
         return format!("<main_exe> +0x{:x}", va - MAIN_EXE_PREFERRED_BASE);
