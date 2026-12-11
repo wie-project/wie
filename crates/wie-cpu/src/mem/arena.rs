@@ -12,14 +12,20 @@
     unsafe_code // libc mmap/munmap + forming page slices from raw mapping
 )]
 
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::backend::{PAGE_SIZE, PAGE_SIZE_USIZE};
+use super::shared::SharedPages;
 use super::vad::align_down;
 use crate::CpuError;
 use ahash::HashMapExt; // ahash::HashMap::new is not an inherent method on the alias
 
-/// One contiguous anonymous mapping covering a guest VA range.
+/// One contiguous mapping covering a guest VA range.
+///
+/// Usually one anonymous `mmap` this arena owns. A **borrowed** arena is a
+/// section view: `host` points into [`SharedPages`] another object owns, so the
+/// bytes are the same physical pages every view of that section sees, and
+/// `Drop` must not `munmap` them (see [`Self::borrowed`]).
 pub(super) struct MmapArena {
     /// Inclusive guest base (page-aligned).
     guest_base: u64,
@@ -36,6 +42,13 @@ pub(super) struct MmapArena {
     /// Never reused, unlike `host`: `mmap` hands a released arena's address to
     /// the next one, so whoever remembers an arena has to remember this.
     serial: u64,
+    /// Pages this arena borrows instead of owning — `Some` for a section view.
+    ///
+    /// Keeps them alive for as long as the view is mapped, and marks the arena
+    /// as one this address space must not change at the host level: the pages
+    /// belong to every other view of the same section, in every other session
+    /// (so no `munmap`, `mprotect`, `madvise` or decommit zeroing).
+    borrowed: Option<Arc<SharedPages>>,
 }
 
 /// The next [`MmapArena::serial`].
@@ -52,6 +65,13 @@ unsafe impl Sync for MmapArena {}
 
 impl Drop for MmapArena {
     fn drop(&mut self) {
+        // A borrowed arena's bytes belong to the section (and to its other
+        // views): releasing the view only forgets this address space's mapping.
+        if self.borrowed.is_some() {
+            self.host = std::ptr::null_mut();
+            self.size = 0;
+            return;
+        }
         if !self.host.is_null() && self.size > 0 {
             // SAFETY: `host` came from mmap of exactly `size` bytes.
             unsafe {
@@ -104,7 +124,53 @@ impl MmapArena {
             host: ptr.cast(),
             host_prot: ahash::HashMap::new(),
             serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            borrowed: None,
         })
+    }
+
+    /// Map `[guest_base, guest_base + size)` of a section onto `pages` at
+    /// `offset`: the borrowed form, one of several views of the same bytes.
+    ///
+    /// `guest_base` and `offset` are host-page aligned by the caller
+    /// ([`super::alloc`] checks both), so the guest pages of this arena are host
+    /// pages of the allocation and one `hv_vm_map` granule covers them.
+    pub(super) fn new_borrowed(
+        guest_base: u64,
+        size: usize,
+        pages: &Arc<SharedPages>,
+        offset: usize,
+    ) -> Result<Self, CpuError> {
+        if size == 0 {
+            return Err(CpuError::Message("shared arena size 0".into()));
+        }
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| CpuError::Message("shared arena span overflow".into()))?;
+        if end > pages.len() {
+            return Err(CpuError::Message(format!(
+                "shared arena {offset:#x}+{size:#x} past the section's {:#x}",
+                pages.len()
+            )));
+        }
+        // SAFETY: `[offset, offset + size)` lies inside the live allocation
+        // `pages` owns, and the `Arc` clone below keeps it alive for as long as
+        // this arena can hand the pointer out.
+        let host = unsafe { pages.host().add(offset) };
+        Ok(Self {
+            guest_base,
+            size,
+            host,
+            host_prot: ahash::HashMap::new(),
+            serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            borrowed: Some(Arc::clone(pages)),
+        })
+    }
+
+    /// Whether this arena borrows a section's pages instead of owning an
+    /// `mmap` of its own.
+    #[inline]
+    pub(super) fn is_borrowed(&self) -> bool {
+        self.borrowed.is_some()
     }
 
     #[inline]
@@ -181,6 +247,9 @@ pub(super) struct ArenaView {
     guest_base: u64,
     size: usize,
     host: *mut u8,
+    /// A section view: the pages belong to other views too, so nothing may
+    /// touch them at the host level (see [`MmapArena::borrowed`]).
+    borrowed: bool,
 }
 
 impl ArenaView {
@@ -203,6 +272,11 @@ impl ArenaView {
     pub(super) fn guest_end(self) -> u64 {
         self.guest_base
             .saturating_add(u64::try_from(self.size).unwrap_or(u64::MAX))
+    }
+
+    #[must_use]
+    pub(super) fn is_borrowed(self) -> bool {
+        self.borrowed
     }
 }
 
@@ -273,6 +347,7 @@ impl ArenaSet {
             guest_base: arena.guest_base(),
             size: arena.size(),
             host: arena.host(),
+            borrowed: arena.is_borrowed(),
         })
     }
 
@@ -312,6 +387,19 @@ impl ArenaSet {
             .unwrap_or(arenas.len());
         arenas.insert(pos, arena);
         Ok(())
+    }
+
+    /// Map `[address, address + size)` as a borrowed view of `pages` at
+    /// `offset` — one of the section's views, sharing its physical pages.
+    pub(super) fn map_shared(
+        &mut self,
+        address: u64,
+        size: usize,
+        pages: &std::sync::Arc<SharedPages>,
+        offset: usize,
+    ) -> Result<(), CpuError> {
+        let arena = MmapArena::new_borrowed(address, size, pages, offset)?;
+        self.insert(arena)
     }
 
     /// Last host protection applied to the frame starting at `frame_guest`.
@@ -687,6 +775,13 @@ impl ArenaSet {
         if arena.host().is_null() {
             return Ok(());
         }
+        // A section view's pages are mapped by every other view as well, so
+        // narrowing them here would narrow them under those sessions (whose
+        // stage-1 tables point at the same bytes). Guest rights are enforced in
+        // software regardless; the host mapping only ever carries the union.
+        if arena.is_borrowed() {
+            return Ok(());
+        }
         let arena_offset = address.saturating_sub(arena.guest_base());
         let arena_offset_usize = usize::try_from(arena_offset).map_err(|_| ())?;
         // Host base is host-page aligned; require offset multiple of host page size.
@@ -752,8 +847,13 @@ impl ArenaSet {
         let mut cycled = 0_usize;
         for arena in arenas.iter() {
             // An arena with a tightened frame keeps per-frame protections the
-            // blanket restore below would erase.
-            if arena.size < MIN_ARENA || arena.host.is_null() || !arena.host_prot.is_empty() {
+            // blanket restore below would erase, and a section view's pages are
+            // not this address space's to cycle.
+            if arena.size < MIN_ARENA
+                || arena.host.is_null()
+                || arena.is_borrowed()
+                || !arena.host_prot.is_empty()
+            {
                 continue;
             }
             let base = arena.host.cast::<libc::c_void>();
@@ -842,6 +942,12 @@ impl ArenaSet {
             if len == 0 || arena.host().is_null() || offset.saturating_add(len) > arena.size() {
                 continue;
             }
+            // A section view is not this address space's memory to zero: the
+            // bytes belong to the section (`MEM_DECOMMIT` on a view is a guest
+            // bug Windows would refuse).
+            if arena.is_borrowed() {
+                continue;
+            }
             // SAFETY: `[offset, offset+len)` lies inside this arena's live
             // mapping, and the exclusive guard keeps a concurrent `munmap` (which
             // needs the same guard) out for the whole write.
@@ -883,7 +989,7 @@ impl ArenaSet {
             return;
         }
         let host_base = arena.host();
-        if host_base.is_null() {
+        if host_base.is_null() || arena.is_borrowed() {
             return;
         }
         let offset = aligned_start.saturating_sub(arena.guest_base());
