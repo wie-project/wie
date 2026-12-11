@@ -415,6 +415,36 @@ pub trait CpuEngine: Send {
         )))
     }
 
+    /// Run the native atomic `op` once on the 4-byte guest cell at `address`
+    /// and return its result: a host `Interlocked*` that guest `lock`
+    /// instructions race on the same word.
+    ///
+    /// # Errors
+    /// As [`Self::mem_atomic_cas_u64`]; `op` did not run.
+    fn mem_atomic_i32(
+        &mut self,
+        address: u64,
+        _op: &mut dyn FnMut(&std::sync::atomic::AtomicI32) -> i32,
+    ) -> Result<i32, CpuError> {
+        Err(CpuError::Message(format!(
+            "atomic guest access at {address:#x} is not supported by this backend"
+        )))
+    }
+
+    /// The 8-byte twin of [`Self::mem_atomic_i32`].
+    ///
+    /// # Errors
+    /// As [`Self::mem_atomic_cas_u64`]; `op` did not run.
+    fn mem_atomic_i64(
+        &mut self,
+        address: u64,
+        _op: &mut dyn FnMut(&std::sync::atomic::AtomicI64) -> i64,
+    ) -> Result<i64, CpuError> {
+        Err(CpuError::Message(format!(
+            "atomic guest access at {address:#x} is not supported by this backend"
+        )))
+    }
+
     /// Atomically compare-and-swap the 16-byte guest cell at `address`:
     /// returns `(swapped, previous)` with the low quadword in the low half.
     ///
@@ -765,6 +795,20 @@ impl CpuEngine for Box<dyn CpuEngine> {
         new: u128,
     ) -> Result<(bool, u128), CpuError> {
         (**self).mem_atomic_cas_u128(address, expected, new)
+    }
+    fn mem_atomic_i32(
+        &mut self,
+        address: u64,
+        op: &mut dyn FnMut(&std::sync::atomic::AtomicI32) -> i32,
+    ) -> Result<i32, CpuError> {
+        (**self).mem_atomic_i32(address, op)
+    }
+    fn mem_atomic_i64(
+        &mut self,
+        address: u64,
+        op: &mut dyn FnMut(&std::sync::atomic::AtomicI64) -> i64,
+    ) -> Result<i64, CpuError> {
+        (**self).mem_atomic_i64(address, op)
     }
     fn mem_copy(&mut self, dst: u64, src: u64, len: usize) -> bool {
         (**self).mem_copy(dst, src, len)

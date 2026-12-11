@@ -1085,6 +1085,39 @@ pub fn handle_signal_object_and_wait(ctx: &mut HandlerContext<'_>) -> Result<Win
     }
     .into())
 }
+/// The native `op` on the 4-byte guest cell at `addr`, through the backend's
+/// own atomic access when it hands out no host span (the `vm` backend). `None`
+/// when it cannot; `op` did not run and the caller falls back to a plain
+/// read/write.
+///
+/// Never a read followed by a write when the backend can do better: the cell
+/// is ordinary guest memory that other vCPUs update with inline `lock`
+/// instructions, which never take the WinAPI lock, so the pair loses their
+/// updates. Nor a compare-and-swap retry loop: a vCPU spinning on the word
+/// wins nearly every round against it.
+fn backend_atomic_i32(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    addr: u64,
+    op: impl FnOnce(&std::sync::atomic::AtomicI32) -> i32,
+) -> Option<i32> {
+    let mut op = Some(op);
+    engine
+        .mem_atomic_i32(addr, &mut |cell| op.take().map_or(0, |op| op(cell)))
+        .ok()
+}
+
+/// The 8-byte twin of [`backend_atomic_i32`].
+fn backend_atomic_i64(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    addr: u64,
+    op: impl FnOnce(&std::sync::atomic::AtomicI64) -> i64,
+) -> Option<i64> {
+    let mut op = Some(op);
+    engine
+        .mem_atomic_i64(addr, &mut |cell| op.take().map_or(0, |op| op(cell)))
+        .ok()
+}
+
 pub(crate) fn interlocked_i32(
     engine: &mut dyn wie_cpu::CpuEngine,
     addr: u64,
@@ -1104,6 +1137,11 @@ pub(crate) fn interlocked_i32(
         #[expect(unsafe_code)]
         let atom = unsafe { &*(host.cast::<std::sync::atomic::AtomicI32>()) };
         return Ok(op(atom));
+    }
+    if addr.is_multiple_of(4)
+        && let Some(value) = backend_atomic_i32(engine, addr, op)
+    {
+        return Ok(value);
     }
     // Slow path: emulate via ordinary guest load/store.
     let mut bytes = [0_u8; 4];
@@ -1133,6 +1171,11 @@ pub(crate) fn interlocked_i32_prev(
         let atom = unsafe { &*(host.cast::<std::sync::atomic::AtomicI32>()) };
         return Ok(op(atom));
     }
+    if addr.is_multiple_of(4)
+        && let Some(value) = backend_atomic_i32(engine, addr, op)
+    {
+        return Ok(value);
+    }
     let mut bytes = [0_u8; 4];
     engine
         .mem_read(addr, &mut bytes)
@@ -1160,6 +1203,11 @@ pub(crate) fn interlocked_i64(
         let atom = unsafe { &*(host.cast::<std::sync::atomic::AtomicI64>()) };
         return Ok(op(atom));
     }
+    if addr.is_multiple_of(8)
+        && let Some(value) = backend_atomic_i64(engine, addr, op)
+    {
+        return Ok(value);
+    }
     let mut bytes = [0_u8; 8];
     engine
         .mem_read(addr, &mut bytes)
@@ -1186,6 +1234,11 @@ pub(crate) fn interlocked_i64_prev(
         #[expect(unsafe_code)]
         let atom = unsafe { &*(host.cast::<std::sync::atomic::AtomicI64>()) };
         return Ok(op(atom));
+    }
+    if addr.is_multiple_of(8)
+        && let Some(value) = backend_atomic_i64(engine, addr, op)
+    {
+        return Ok(value);
     }
     let mut bytes = [0_u8; 8];
     engine
