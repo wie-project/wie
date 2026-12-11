@@ -647,6 +647,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setconsolewindowinfo",
     "setenvironmentvariablea",
     "setenvironmentvariablew",
+    "setdefaultdlldirectories",
+    "setprocessmitigationpolicy",
     "seterrormode",
     "searchpatha",
     "searchpathw",
@@ -1131,6 +1133,8 @@ pub fn dispatch_kernel32_extra(
         "outputdebugstringa" => Ok(Some(handle_output_debug_string_a(ctx)?)),
         "outputdebugstringw" => Ok(Some(handle_output_debug_string_w(ctx)?)),
         "seterrormode" => Ok(Some(handle_set_error_mode(ctx)?)),
+        "setdefaultdlldirectories" => Ok(Some(handle_set_default_dll_directories(ctx)?)),
+        "setprocessmitigationpolicy" => Ok(Some(handle_set_process_mitigation_policy(ctx)?)),
         "setthreaderrormode" => Ok(Some(handle_set_thread_error_mode(ctx)?)),
         "getcompressedfilesizea" => Ok(Some(handle_get_compressed_file_size_a(ctx)?)),
         "getcompressedfilesizew" => Ok(Some(handle_get_compressed_file_size_w(ctx)?)),
@@ -1400,7 +1404,7 @@ pub fn dispatch_kernel32_extra(
 // Windows x64 CALL/thread entry frame: 0x20 home space + 0x8 return address.
 const THREAD_ENTRY_HOME_AND_RET: usize = 0x28;
 
-const CREATE_SUSPENDED: u32 = 0x4;
+pub(crate) const CREATE_SUSPENDED: u32 = 0x4;
 /// `CreateThread`'s `dwCreationFlags` bit: `dwStackSize` is the whole
 /// reservation rather than only the initial commit.
 const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;

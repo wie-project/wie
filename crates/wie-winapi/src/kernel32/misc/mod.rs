@@ -781,6 +781,49 @@ pub fn handle_set_thread_error_mode(ctx: &mut HandlerContext<'_>) -> Result<WinA
     state.process.last_error = 0;
     ctx.finish(1)
 }
+/// Handles `KERNEL32.dll!SetDefaultDllDirectories` — accept the flags, return
+/// success.
+///
+/// The flags (`LOAD_LIBRARY_SEARCH_*`) choose the directories a *later*
+/// `LoadLibraryEx` with `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` may search. WIE's
+/// search order is fixed — a host-served builtin module first, then the
+/// bottle's `System32` — so there is nothing here to reconfigure, and refusing
+/// the call fails a guest that only means to make its own search explicit:
+/// Chromium's sandboxed child calls this during startup and exits on `FALSE`
+/// (`VSCodium`: the GPU process dying with code 1 right after its entry
+/// point).
+pub fn handle_set_default_dll_directories(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let flags = u32::try_from(engine.read_rcx()? & 0xffff_ffff).unwrap_or(0);
+    tracing::debug!(flags, "SetDefaultDllDirectories");
+    ctx.finish(1)
+}
+
+/// Handles `KERNEL32.dll!SetProcessMitigationPolicy` — accept the policy,
+/// return success.
+///
+/// A mitigation policy is a *restriction* the guest asks the OS to enforce on
+/// itself: control-flow guard, dynamic code, image-load checks, strict handle
+/// checks. WIE models none of them — there is no CFG to arm, and guest code is
+/// translated rather than executed as the OS laid it out — so the honest
+/// reading of "apply this restriction" is "there is nothing to apply", and the
+/// restriction is what a guest would lose, not what it needs. Returning `FALSE`
+/// stops the guest instead: Chromium's sandboxed child sets its mitigations
+/// during startup and aborts the process on failure (`VSCodium`: the GPU
+/// process exiting 1 straight after its entry point).
+pub fn handle_set_process_mitigation_policy(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let policy = u32::try_from(engine.read_rcx()? & 0xffff_ffff).unwrap_or(0);
+    let buffer = engine.read_rdx()?;
+    let size = engine.read_r8()?;
+    tracing::debug!(policy, buffer, size, "SetProcessMitigationPolicy");
+    ctx.finish(1)
+}
+
 /// Handles `KERNEL32.dll!RaiseException`.
 ///
 /// An exception no frame handles takes Windows' default path: there is no
