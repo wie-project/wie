@@ -1360,6 +1360,7 @@ fn handle_rtl_get_version(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 
 mod env;
 mod nt_io;
+pub(crate) use nt_io::query_information_file;
 mod power;
 mod registry;
 mod resource;

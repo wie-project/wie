@@ -285,9 +285,33 @@ pub(super) fn handle_nt_query_information_file(
     let info_len = usize::try_from(engine.read_r9()? & u64::from(u32::MAX)).unwrap_or(0);
     let info_class = arg(engine, 4)? & u64::from(u32::MAX);
 
-    let Some(open_file) = find_open_file(ctx.state, handle) else {
-        fill_io_status(engine, io_status_va, STATUS_INVALID_HANDLE)?;
-        return ctx.finish(STATUS_INVALID_HANDLE);
+    let (status, written) =
+        query_information_file(engine, ctx.state, handle, info_va, info_len, info_class)?;
+    if written > 0 && io_status_va != 0 {
+        write_guest_u64(
+            engine,
+            io_status_va.wrapping_add(IO_STATUS_INFORMATION),
+            u64::try_from(written).unwrap_or(0),
+        )?;
+    }
+    fill_io_status(engine, io_status_va, status)?;
+    ctx.finish(status)
+}
+
+/// The body of `NtQueryInformationFile`, shared with `GetFileInformationByHandleEx`
+/// (whose basic, standard, name and attribute-tag classes have the NT layouts):
+/// fill `info_va` with class `info_class` for `handle`, and answer the NTSTATUS
+/// with the bytes written.
+pub(crate) fn query_information_file(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut crate::WinApiState,
+    handle: u64,
+    info_va: u64,
+    info_len: usize,
+    info_class: u64,
+) -> Result<(u64, usize)> {
+    let Some(open_file) = find_open_file(state, handle) else {
+        return Ok((STATUS_INVALID_HANDLE, 0));
     };
     let facts = FileFacts {
         size: open_file.size(),
@@ -304,14 +328,10 @@ pub(super) fn handle_nt_query_information_file(
         FILE_NAME_INFORMATION => 4,
         FILE_ALL_INFORMATION => FILE_ALL_MIN_SIZE,
         FILE_NETWORK_OPEN_INFORMATION => FILE_NETWORK_OPEN_SIZE,
-        _ => {
-            fill_io_status(engine, io_status_va, STATUS_INVALID_INFO_CLASS)?;
-            return ctx.finish(STATUS_INVALID_INFO_CLASS);
-        }
+        _ => return Ok((STATUS_INVALID_INFO_CLASS, 0)),
     };
     if info_va == 0 || info_len < fixed_size {
-        fill_io_status(engine, io_status_va, STATUS_INFO_LENGTH_MISMATCH)?;
-        return ctx.finish(STATUS_INFO_LENGTH_MISMATCH);
+        return Ok((STATUS_INFO_LENGTH_MISMATCH, 0));
     }
 
     // The name classes fill up to the caller's length; the rest are fixed.
@@ -395,15 +415,7 @@ pub(super) fn handle_nt_query_information_file(
     engine
         .mem_write(info_va, dest.get(..written).unwrap_or_default())
         .context("failed to write NtQueryInformationFile output")?;
-    if io_status_va != 0 {
-        write_guest_u64(
-            engine,
-            io_status_va.wrapping_add(IO_STATUS_INFORMATION),
-            u64::try_from(written).unwrap_or(0),
-        )?;
-    }
-    fill_io_status(engine, io_status_va, status)?;
-    ctx.finish(status)
+    Ok((status, written))
 }
 
 /// Handles `NtFsControlFile(HANDLE, HANDLE Event, PIO_APC_ROUTINE, PVOID,
@@ -898,9 +910,8 @@ pub(super) fn handle_nt_set_information_file(
 /// IoStatusBlockToCancel, PIO_STATUS_BLOCK IoStatusBlock)` — forwards to
 /// `CancelIo`.
 ///
-/// WIE's file handles are synchronous, so `CancelIo`'s "no overlapped I/O is in
-/// flight" answer is the complete truth, and a per-request cancellation has
-/// nothing more granular to name.
+/// WIE tracks one overlapped operation per handle, so a per-request
+/// cancellation has nothing more granular to name.
 pub(super) fn handle_nt_cancel_io_file_ex(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {

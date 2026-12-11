@@ -341,6 +341,58 @@ pub fn handle_close_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 
     ctx.finish(return_value)
 }
+/// Handles `KERNEL32.dll!GetFileInformationByHandleEx(HANDLE, FILE_INFO_BY_HANDLE_CLASS,
+/// LPVOID, DWORD)`.
+///
+/// The classes Chromium and libuv ask for — `FileBasicInfo`, `FileStandardInfo`,
+/// `FileNameInfo`, `FileAttributeTagInfo` — share their layouts with the NT
+/// information classes, so they are answered by `NtQueryInformationFile`'s
+/// body. Any other class is `ERROR_INVALID_PARAMETER`.
+pub fn handle_get_file_information_by_handle_ex(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// `ERROR_BAD_LENGTH`: the buffer is smaller than the class's fixed part.
+    const ERROR_BAD_LENGTH: u32 = 24;
+    /// `ERROR_MORE_DATA`: a name class was truncated to the buffer.
+    const ERROR_MORE_DATA: u32 = 234;
+    let handle = ctx.engine.read_rcx()?;
+    let class = ctx.engine.read_rdx()? & u64::from(u32::MAX);
+    let info_va = ctx.engine.read_r8()?;
+    let info_len = usize::try_from(ctx.engine.read_r9()? & u64::from(u32::MAX)).unwrap_or(0);
+    // FILE_INFO_BY_HANDLE_CLASS → FILE_INFORMATION_CLASS.
+    let nt_class = match class {
+        0 => 4,  // FileBasicInfo → FileBasicInformation
+        1 => 5,  // FileStandardInfo → FileStandardInformation
+        2 => 9,  // FileNameInfo → FileNameInformation
+        9 => 35, // FileAttributeTagInfo → FileAttributeTagInformation
+        _ => {
+            tracing::debug!(
+                handle,
+                class,
+                "GetFileInformationByHandleEx: unsupported class"
+            );
+            ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+            return ctx.finish(0);
+        }
+    };
+    let (status, _written) = crate::ntdll::query_information_file(
+        &mut *ctx.engine,
+        ctx.state,
+        handle,
+        info_va,
+        info_len,
+        nt_class,
+    )?;
+    let error = match status {
+        0 => 0,
+        0x8000_0005 => ERROR_MORE_DATA,      // STATUS_BUFFER_OVERFLOW
+        0xC000_0004 => ERROR_BAD_LENGTH,     // STATUS_INFO_LENGTH_MISMATCH
+        0xC000_0008 => ERROR_INVALID_HANDLE, // STATUS_INVALID_HANDLE
+        _ => ERROR_INVALID_PARAMETER,
+    };
+    ctx.state.process.last_error = error;
+    ctx.finish(u64::from(error == 0))
+}
 /// Handles `KERNEL32.dll!GetFileInformationByHandle`.
 pub fn handle_get_file_information_by_handle(
     ctx: &mut HandlerContext<'_>,
