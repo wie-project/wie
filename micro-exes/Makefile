@@ -14,9 +14,9 @@ LDFLAGS  := -nostdlib -Wl,--subsystem,console -Wl,--entry,entry
 # Ordinary CRT-linked apps (independent-style): full toolchain defaults.
 CRT_CFLAGS := -O2
 
-.PHONY: all clean heap_alloc process_ids heap_core heap_stress heap_create_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup xproc_share
+.PHONY: all clean heap_alloc process_ids heap_core heap_stress heap_create_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup xproc_mem xproc_share
 
-all: heap_alloc process_ids heap_core heap_stress heap_create_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault stack_churn terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup xproc_share
+all: heap_alloc process_ids heap_core heap_stress heap_create_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault stack_churn terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup xproc_mem xproc_share
 
 $(OUT):
 	mkdir -p $(OUT)
@@ -806,6 +806,22 @@ $(OUT)/xproc_dup_child_fs.exe: xproc_dup/child_freestanding.c | $(OUT)
 # reach the child's view without any unmap (and the child's have to reach the
 # parent's). This is the shape Chromium's ipcz `NodeLinkMemory` depends on, and
 # a section model that copies at map time fails it at step 43.
+# Cross-process MEMORY, freestanding: the parent allocates a page in the child
+# with `VirtualAllocEx`, fills it with `WriteProcessMemory`, and reads the
+# child's answer back with `ReadProcessMemory` — the sandbox broker's exact
+# sequence. The child's base travels over an inherited pipe because it is
+# per-process; the child's own check is what proves the write did not land in
+# the parent.
+xproc_mem: $(OUT)/xproc_mem_fs.exe $(OUT)/xproc_mem_child_fs.exe
+
+$(OUT)/xproc_mem_fs.exe: xproc_mem/freestanding.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/xproc_mem_child_fs.exe: xproc_mem/child_freestanding.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
 xproc_share: $(OUT)/xproc_share_fs.exe $(OUT)/xproc_share_child_fs.exe
 
 $(OUT)/xproc_share_fs.exe: xproc_share/freestanding.c | $(OUT)

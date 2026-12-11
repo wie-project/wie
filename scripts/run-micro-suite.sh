@@ -227,6 +227,8 @@ run_suite() {
     "mojo_child.exe" "mojo_child_fs.exe"
     # Cross-process DuplicateHandle child half, driven by xproc_dup_fs.
     "xproc_dup_child_fs.exe"
+    # Cross-process memory child half, driven by xproc_mem_fs.
+    "xproc_mem_child_fs.exe"
     # Live-shared-section child half, driven by xproc_share_fs.
     "xproc_share_child_fs.exe"
     # Instruction-gap targets: forms the backends do not run yet, each check
@@ -360,6 +362,20 @@ run_suite() {
         local xproc_rc=$?
         rm -rf "$XPROC_ROOT"
         return "$xproc_rc"
+        ;;
+      xproc_mem_fs.exe)
+        # Cross-process memory: the child half must sit in the same bottle at
+        # drive_c's root, because the spawn path is a compile-time
+        # `C:\\xproc_mem_child_fs.exe`. The parent allocates a page in the child
+        # and writes into it; the child proves the bytes are in ITS address
+        # space and writes the answer the parent reads back.
+        MEM_ROOT="$(mktemp -d)"
+        mkdir -p "$MEM_ROOT/drive_c"
+        cp "$OUT/xproc_mem_child_fs.exe" "$MEM_ROOT/drive_c/xproc_mem_child_fs.exe"
+        run_bottle_n2 "$exe" "$MEM_ROOT" </dev/null
+        local mem_rc=$?
+        rm -rf "$MEM_ROOT"
+        return "$mem_rc"
         ;;
       xproc_share_fs.exe)
         # Live shared memory: both sides hold their view of one anonymous
@@ -605,6 +621,18 @@ run_suite() {
       local xproc_rc=$?
       rm -rf "$xproc_root"
       return "$xproc_rc"
+    fi
+
+    if [[ "${ONLY_EXE}" == "xproc_mem_fs" ]]; then
+      local mem_root
+      make -C "$ROOT/micro-exes" xproc_mem >/dev/null
+      mem_root="$(mktemp -d)"
+      mkdir -p "$mem_root/drive_c"
+      cp "$OUT/xproc_mem_child_fs.exe" "$mem_root/drive_c/xproc_mem_child_fs.exe"
+      run_one "$target" --root "$mem_root" "${args[@]+"${args[@]}"}"
+      local mem_rc=$?
+      rm -rf "$mem_root"
+      return "$mem_rc"
     fi
 
     if [[ "${ONLY_EXE}" == "xproc_share_fs" ]]; then
