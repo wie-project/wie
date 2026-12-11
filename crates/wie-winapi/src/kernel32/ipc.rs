@@ -17,13 +17,11 @@
 use super::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
     ERROR_NOT_ENOUGH_MEMORY, FAKE_STDERR_HANDLE, FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE,
-    HandlerContext, INVALID_HANDLE_VALUE, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, Result,
-    WinApiHandlerResult, ret_u64, write_guest_u32, write_guest_u64,
+    HandlerContext, INVALID_HANDLE_VALUE, PAGE_READWRITE, Result, WinApiHandlerResult, ret_u64,
+    write_guest_u32, write_guest_u64,
 };
 use crate::guest_string::read_arg_string;
-use crate::ipc::{
-    DEFAULT_PIPE_CAPACITY, PipeDirection, PipeEnd, PipeRead, SectionView, SharedSection,
-};
+use crate::ipc::{DEFAULT_PIPE_CAPACITY, PipeDirection, PipeEnd, PipeRead, SharedSection};
 
 use anyhow::Context;
 
@@ -485,8 +483,14 @@ pub(crate) fn create_named_section_mapping(
             tracing::warn!(size = request, "CreateFileMappingW: section too large");
             return ret_u64(engine, 0, "CreateFileMapping");
         }
-        let section = std::sync::Arc::new(crate::ipc::SharedSection::new(String::new(), request));
-        let handle = state.ipc().open_section(section, access);
+        let Ok(section) = crate::ipc::SharedSection::new(String::new(), request) else {
+            state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
+            tracing::warn!(size = request, "CreateFileMappingW: section pages refused");
+            return ret_u64(engine, 0, "CreateFileMapping");
+        };
+        let handle = state
+            .ipc()
+            .open_section(std::sync::Arc::new(section), access);
         state.process.last_error = 0;
         tracing::debug!(
             handle,
@@ -507,7 +511,11 @@ pub(crate) fn create_named_section_mapping(
         tracing::warn!(%name, size = request, "CreateFileMappingW: section too large");
         return ret_u64(engine, 0, "CreateFileMapping");
     }
-    let (section, already_existed) = crate::ipc::create_named_section(&name, request);
+    let Ok((section, already_existed)) = crate::ipc::create_named_section(&name, request) else {
+        state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
+        tracing::warn!(%name, size = request, "CreateFileMappingW: section pages refused");
+        return ret_u64(engine, 0, "CreateFileMapping");
+    };
     let handle = state.ipc().open_section(section, access);
     state.process.last_error = if already_existed {
         ERROR_ALREADY_EXISTS
@@ -556,11 +564,16 @@ pub fn handle_open_file_mapping_a(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     open_file_mapping(ctx, false)
 }
 
-/// Map a view of a named section, if `mapping_handle` is one.
+/// Map a view of a pagefile-backed section, if `mapping_handle` is one.
 ///
-/// `Ok(None)` means "not a named section" and lets the file-mapping path in
+/// `Ok(None)` means "not a section" and lets the file-mapping path in
 /// `kernel32::memory` continue; `Ok(Some(va))` is the value `MapViewOfFile`
 /// returns (0 on the error paths, with `last_error` set).
+///
+/// The view is **live**: it borrows the section's own host pages
+/// (`wie_cpu::SharedPages`), so the bytes the guest reads are the bytes every
+/// other view of the section — in this session or another — has written and will
+/// read. `UnmapViewOfFile` releases the view and nothing else.
 ///
 /// It does not return from the API itself: one `ret_u64` per guest call belongs
 /// to the caller, and a second pop there re-reads a guest stack slot it has
@@ -593,97 +606,20 @@ pub(crate) fn try_map_section_view(
         state.process.last_error = ERROR_INVALID_PARAMETER;
         return Ok(Some(0));
     }
-    let bytes = section.read_range(offset, view_len);
+    // The section's own pages, borrowed for the life of the view: no copy, so a
+    // store either side makes is visible to the other while both are mapped.
     let base = engine
-        .virtual_alloc(0, view_len_usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
-        .map_err(|e| anyhow::anyhow!("MapViewOfFile section allocation failed: {e}"))?;
-    engine
-        .mem_write(base, &bytes)
-        .context("failed to copy section bytes into guest memory")?;
-    state.ipc().add_view(
-        base,
-        SectionView {
-            section: std::sync::Arc::clone(&section),
-            offset,
-            len: view_len,
-        },
-    );
+        .map_shared(section.pages(), offset, view_len_usize, PAGE_READWRITE)
+        .map_err(|e| anyhow::anyhow!("MapViewOfFile section view failed: {e}"))?;
     state.process.last_error = 0;
-    tracing::debug!(base, view_len, offset, "MapViewOfFile named section");
+    tracing::debug!(
+        base,
+        view_len,
+        offset,
+        size = section_size,
+        "MapViewOfFile section view"
+    );
     Ok(Some(base))
-}
-
-/// Publish a parent's live views of the sections it is about to hand over.
-///
-/// A view is a copy-on-map region in WIE (see [`try_map_section_view`]), written
-/// back only when the guest unmaps it. A long-lived section — Chromium's
-/// `FieldTrialAllocator` is mapped once and never unmapped — therefore has all
-/// of its content sitting in the parent's guest memory at spawn time, and a
-/// child that maps the inherited section would copy zeros and report
-/// "Corruption detected in shared-memory segment". Flushing here makes the
-/// snapshot point explicit: a child sees a section as it stood at spawn.
-pub(crate) fn flush_section_views(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    state: &mut crate::WinApiState,
-    inherited: &[crate::ipc::InheritedHandle],
-) {
-    let sections: Vec<std::sync::Arc<SharedSection>> = inherited
-        .iter()
-        .filter_map(|entry| match entry {
-            crate::ipc::InheritedHandle::Section { section, .. } => {
-                Some(std::sync::Arc::clone(section))
-            }
-            _ => None,
-        })
-        .collect();
-    if sections.is_empty() {
-        return;
-    }
-    // Copied out first: `write_range` needs the section, not the view table.
-    let views: Vec<(u64, SectionView)> = state
-        .ipc()
-        .views
-        .iter()
-        .filter(|(_, view)| {
-            sections
-                .iter()
-                .any(|section| std::sync::Arc::ptr_eq(section, &view.section))
-        })
-        .map(|(base, view)| (*base, view.clone()))
-        .collect();
-    for (base, view) in views {
-        let Ok(len) = usize::try_from(view.len) else {
-            continue;
-        };
-        let mut bytes = vec![0_u8; len];
-        if engine.mem_read(base, &mut bytes).is_err() {
-            continue;
-        }
-        view.section.write_range(view.offset, &bytes);
-    }
-}
-
-/// Copy a section view back into the section before the guest VA is freed.
-///
-/// This is the write half of the copy-on-map scheme: Windows makes the page
-/// common, so the emulator's equivalent is "the bytes are visible to the other
-/// session once the view goes away".
-pub(crate) fn write_back_section_view(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    state: &mut crate::WinApiState,
-    base: u64,
-) {
-    let Some(view) = state.ipc().take_view(base) else {
-        return;
-    };
-    let Ok(len) = usize::try_from(view.len) else {
-        return;
-    };
-    let mut bytes = vec![0_u8; len];
-    if engine.mem_read(base, &mut bytes).is_err() {
-        return;
-    }
-    view.section.write_range(view.offset, &bytes);
 }
 
 // ── Anonymous pipe I/O ──────────────────────────────────────────────────────

@@ -216,17 +216,17 @@ fn map_view_of_file(
 
 /// Handles `KERNEL32.dll!UnmapViewOfFile`.
 ///
-/// Frees the guest region `MapViewOfFile` returned. Best-effort: an unknown
-/// base address is not an error (the guest-visible return is always TRUE).
+/// Frees the guest region `MapViewOfFile` returned. Nothing is written back: a
+/// section view is the section's own pages (see
+/// [`crate::kernel32::ipc::try_map_section_view`]), so the bytes were visible to
+/// every other view all along and dropping this one changes nothing for them.
+/// Best-effort: an unknown base address is not an error (the guest-visible
+/// return is always TRUE).
 pub fn handle_unmap_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
     let base = engine
         .read_rcx()
         .context("failed to read RCX for UnmapViewOfFile")?;
-    // A section view is written back before it goes away — that copy is what
-    // makes the bytes visible to the other process that mapped the section.
-    crate::kernel32::ipc::write_back_section_view(engine, state, base);
     let _unused = engine.virtual_free(base, 0, MEM_RELEASE);
     ret_bool_true(engine, "UnmapViewOfFile")
 }
