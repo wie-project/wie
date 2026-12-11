@@ -26,6 +26,10 @@
  *      non-blocking mode through WSAEventSelect, `connect` answering
  *      WSAEWOULDBLOCK, then the registration, the callback, and the
  *      FD_CONNECT record `WSAEnumNetworkEvents` reports.
+ *   6. `UnregisterWaitEx(w, completion_event)` on a wait that never fired, then
+ *      a wait on that event — `ObjectWatcher::StopWatching`, which the browser
+ *      UI thread runs with no timeout: Windows signals the event once no
+ *      callback is running, and a runtime that drops it hangs that thread.
  *
  * Every stage waits at most 5 s for its callback, so a lost dispatch is a
  * timeout with a named exit code, never a hang.
@@ -47,6 +51,8 @@
  *  13  — callback never fired for the socket's FD_CONNECT event
  *  14  — WSAEnumNetworkEvents reported no FD_CONNECT
  *  15  — WSAEnumNetworkEvents reported FD_CONNECT with a nonzero code
+ *  16  — UnregisterWaitEx failed
+ *  17  — UnregisterWaitEx never signalled its completion event
  */
 
 #include <winsock2.h>
@@ -338,6 +344,41 @@ static int socket_connect(void) {
     return 0;
 }
 
+/* Stage 6: unregister with a completion event, the way StopWatching does. */
+static int unregister_signals_completion(void) {
+    HANDLE watched_event;
+    HANDLE fired;
+    HANDLE completion;
+    HANDLE registration = NULL;
+    LONG count = 0;
+    Watched watched;
+
+    /* never signalled: the callback must not run, only the unregister */
+    watched_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    fired = CreateEventW(NULL, TRUE, FALSE, NULL);
+    completion = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (watched_event == NULL || fired == NULL || completion == NULL) {
+        return 1;
+    }
+    watched.done = fired;
+    watched.count = &count;
+    watched.timed_out = 0;
+    if (!RegisterWaitForSingleObject(&registration, watched_event, on_wait, (PVOID)&watched,
+                                     INFINITE, WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE)) {
+        return 2;
+    }
+    if (!UnregisterWaitEx(registration, completion)) {
+        return 16;
+    }
+    if (WaitForSingleObject(completion, WAIT_SLICE_MS) != WAIT_OBJECT_0) {
+        return 17;
+    }
+    CloseHandle(completion);
+    CloseHandle(fired);
+    CloseHandle(watched_event);
+    return 0;
+}
+
 void entry(void) {
     int rc;
 
@@ -385,6 +426,14 @@ void entry(void) {
 
     say("tp_wait_connect: non-blocking connect through WSAEventSelect...\r\n");
     rc = socket_connect();
+    if (rc != 0) {
+        say("  FAILED\r\n");
+        ExitProcess((UINT)rc);
+    }
+    say("  ok\r\n");
+
+    say("tp_wait_connect: UnregisterWaitEx signals its completion event...\r\n");
+    rc = unregister_signals_completion();
     if (rc != 0) {
         say("  FAILED\r\n");
         ExitProcess((UINT)rc);
