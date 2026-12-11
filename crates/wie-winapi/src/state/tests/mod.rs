@@ -135,7 +135,6 @@ pub(crate) fn winapi_state_default() -> WinApiState {
             main_module_path: String::new(),
             main_module_host_dir: None,
             error_mode: 0,
-            suspended_threads: HashMap::new(),
             environment: DEFAULT_ENVIRONMENT
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))

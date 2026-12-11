@@ -525,6 +525,7 @@ pub(crate) fn dispatch_worker_policy(
                 inherit_environment: _,
                 inherited,
                 std_handles,
+                create_suspended,
             }) = e.downcast_ref()
             {
                 // Chromium launches its renderer, GPU and utility children from
@@ -543,6 +544,7 @@ pub(crate) fn dispatch_worker_policy(
                         guest_args: guest_args.clone(),
                         inherited: inherited.clone(),
                         std_handles: *std_handles,
+                        create_suspended: *create_suspended,
                     },
                 ));
             }
