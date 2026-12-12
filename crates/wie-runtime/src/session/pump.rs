@@ -1765,8 +1765,14 @@ impl super::RuntimeSession {
                             HostParkReason::WaitMultiple => {
                                 tracing::error!("[mt] primary park WaitMultiple");
                             }
+                            HostParkReason::MsgWaitMultiple => {
+                                tracing::error!("[mt] primary park MsgWaitMultiple");
+                            }
                             HostParkReason::Sleep { milliseconds } => {
                                 tracing::error!("[mt] primary park Sleep {milliseconds}ms");
+                            }
+                            HostParkReason::WaitOnAddress { timeout_ms } => {
+                                tracing::error!("[mt] primary park WaitOnAddress {timeout_ms}ms");
                             }
                             HostParkReason::CriticalSection { .. }
                             | HostParkReason::ConditionVariable { .. } => {}
@@ -2010,6 +2016,38 @@ impl super::RuntimeSession {
                             // so a guest that only sleeps still terminates.
                             hooks.noisy_api = hooks.noisy_api.saturating_add(1);
                         }
+                        HostParkReason::WaitOnAddress { .. } => {
+                            // `WaitOnAddress` parked with the value still
+                            // matching: WIE keeps no waiter table keyed by
+                            // guest address, so park a short slice with no
+                            // process lock held and complete the call with
+                            // `TRUE` — a permitted spurious wake — so the
+                            // guest re-checks the value and re-parks if it
+                            // still matches.
+                            let t0 = Instant::now();
+                            drop(self.process.drain_spawns());
+                            crate::quantum::sleep_unless(
+                                std::time::Duration::from_millis(1),
+                                || {
+                                    wie_winapi::port::session_stop_pending()
+                                        || self.process.with_winapi_ref(winapi_is_dying)
+                                },
+                            );
+                            park_residency_ns =
+                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
+                            self.process.with_mut(|eng, winapi_state| {
+                                winapi_state.activate_thread(primary_tid);
+                                wie_winapi::port::bind_current_tid(primary_tid);
+                                let _ = eng.return_from_win64_api(1).map_err(|e| {
+                                    tracing::error!(
+                                        "guest stack corrupted on wait-on-address park: {e}"
+                                    )
+                                });
+                            });
+                            // Billed noisy like the Sleep park: a guest that
+                            // only waits still terminates.
+                            hooks.noisy_api = hooks.noisy_api.saturating_add(1);
+                        }
                         HostParkReason::WaitMultiple => {
                             drop(self.process.drain_spawns());
                             let req = self.process.with_mut(|_, winapi_state| {
@@ -2080,6 +2118,125 @@ impl super::RuntimeSession {
                                 wie_winapi::port::bind_current_tid(primary_tid);
                                 let _ = eng.return_from_win64_api(u64::from(result)).map_err(|e| {
                                     tracing::error!("guest stack corrupted on wait park: {e}")
+                                });
+                            });
+                            hooks.charged_api = hooks.charged_api.saturating_add(1);
+                        }
+                        HostParkReason::MsgWaitMultiple => {
+                            // Same re-check loop as the worker arm: handles,
+                            // then message availability for the primary, then
+                            // the deadline. The guest session runs on its own
+                            // host thread here, so the blocking slices do NOT
+                            // starve host input: the winit/AppKit loop lives
+                            // on the main thread and `GuestHandle::post_message`
+                            // locks only the queue mutex and broadcasts a
+                            // `MessagePosted` wake token into this inbox.
+                            drop(self.process.drain_spawns());
+                            let req = self.process.with_mut(|_, winapi_state| {
+                                winapi_state.scheduler().take_msg_wait(primary_tid)
+                            });
+                            let t0 = Instant::now();
+                            let result = match req {
+                                Some(req) => {
+                                    let targets = self.process.with_mut(|_, winapi_state| {
+                                        winapi_state.wait_targets(&req.handles)
+                                    });
+                                    match targets {
+                                        Some(targets) => {
+                                            for target in &targets {
+                                                target.enter_wait(&inbox);
+                                            }
+                                            let deadline = (req.timeout_ms
+                                                != wie_winapi::port::INFINITE)
+                                                .then(|| {
+                                                    std::time::Instant::now()
+                                                        .checked_add(
+                                                            std::time::Duration::from_millis(
+                                                                u64::from(req.timeout_ms),
+                                                            ),
+                                                        )
+                                                        .unwrap_or_else(std::time::Instant::now)
+                                                });
+                                            let message_ready = u32::try_from(
+                                                u64::from(wie_winapi::port::WAIT_OBJECT_0)
+                                                    + req.handles.len() as u64,
+                                            )
+                                            .unwrap_or(wie_winapi::port::WAIT_FAILED);
+                                            let mut result = wie_winapi::port::WAIT_FAILED;
+                                            loop {
+                                                if !targets.is_empty()
+                                                    && let Some(code) =
+                                                        wie_winapi::port::wait_multiple_step(
+                                                            &targets,
+                                                            req.wait_all,
+                                                        )
+                                                {
+                                                    result = code;
+                                                    break;
+                                                }
+                                                let has_message =
+                                                    self.process.with_winapi_ref(|winapi_state| {
+                                                        winapi_state
+                                                            .thread_has_pending_message(primary_tid)
+                                                    });
+                                                if has_message {
+                                                    result = message_ready;
+                                                    break;
+                                                }
+                                                if deadline
+                                                    .is_some_and(|d| std::time::Instant::now() >= d)
+                                                {
+                                                    result = wie_winapi::port::WAIT_TIMEOUT;
+                                                    break;
+                                                }
+                                                drop(self.process.drain_spawns());
+                                                let dying =
+                                                    self.process.with_winapi_ref(winapi_is_dying);
+                                                if dying {
+                                                    break;
+                                                }
+                                                if wie_winapi::port::session_stop_pending() {
+                                                    // A profiling Ctrl+C / host
+                                                    // stop: return so the pump
+                                                    // loop's boundary check
+                                                    // takes it instead of
+                                                    // parking through it.
+                                                    break;
+                                                }
+                                                let timer_bound =
+                                                    self.process.with_winapi_ref(|winapi_state| {
+                                                        winapi_state
+                                                            .next_message_timer_deadline(
+                                                                primary_tid,
+                                                            )
+                                                            .map(|d| {
+                                                                d.saturating_duration_since(
+                                                                    std::time::Instant::now(),
+                                                                )
+                                                            })
+                                                    });
+                                                let slice = timer_bound.unwrap_or(
+                                                    std::time::Duration::from_millis(50),
+                                                );
+                                                inbox.wait_bounded(deadline, slice);
+                                            }
+                                            for target in &targets {
+                                                target.exit_wait(&inbox);
+                                            }
+                                            result
+                                        }
+                                        None => wie_winapi::port::WAIT_FAILED,
+                                    }
+                                }
+                                None => wie_winapi::port::WAIT_FAILED,
+                            };
+                            park_residency_ns =
+                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
+                            self.process.with_mut(|eng, winapi_state| {
+                                winapi_state.activate_thread(primary_tid);
+                                wie_winapi::port::bind_current_tid(primary_tid);
+                                let _ = eng.return_from_win64_api(u64::from(result)).map_err(|e| {
+                                    tracing::error!("guest stack corrupted on msg-wait park: {e}")
                                 });
                             });
                             hooks.charged_api = hooks.charged_api.saturating_add(1);

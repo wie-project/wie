@@ -1426,6 +1426,13 @@ pub enum HostParkReason {
     /// Kept small/`Copy` so [`WinApiControlSignal`] stays compact; the handle
     /// list is stored on process sync state for the duration of the park.
     WaitMultiple,
+    /// `MsgWaitForMultipleObjects(Ex)` — args live in [`SyncState::msg_wait`].
+    ///
+    /// Same stash rule as [`Self::WaitMultiple`] (kept unit/`Copy`; the handle
+    /// list may be empty — a pure message wait). The runtime parks outside the
+    /// WinAPI lock and re-checks handles AND the calling thread's message
+    /// availability on every wake slice before writing the wait result.
+    MsgWaitMultiple,
     /// A park-worthy `Sleep(milliseconds)` (`> 0` under [`crate::IdlePolicy::Park`]).
     ///
     /// The handler cannot sleep: it runs with the shared WinAPI state lock held,
@@ -1436,6 +1443,19 @@ pub enum HostParkReason {
     Sleep {
         /// Requested sleep, already masked to the low 32 bits of RCX.
         milliseconds: u64,
+    },
+    /// `WaitOnAddress` parked with the value still matching the compare.
+    ///
+    /// Same lock rule as [`HostParkReason::Sleep`]: the handler runs with the
+    /// shared WinAPI state lock held, so the wait happens in the runtime with
+    /// no lock held. WIE keeps no waiter table keyed by guest address, so the
+    /// park is a short spurious-wake slice and the call completes with `TRUE`
+    /// — Windows explicitly permits spurious wakes, and the guest re-checks
+    /// the value and loops.
+    WaitOnAddress {
+        /// Requested timeout in ms (`INFINITE` = forever), carried for
+        /// diagnostics; the park slices to a short wake slice either way.
+        timeout_ms: u32,
     },
     /// Waiting on a Windows `CONDITION_VARIABLE` (`SleepConditionVariableCS` /
     /// `SleepConditionVariableSRW`).

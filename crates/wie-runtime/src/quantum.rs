@@ -1540,7 +1540,8 @@ impl<'a> QuantumCore<'a> {
     ///
     /// Returns `Some(wait_result)` for the reasons that complete the parked API
     /// — the wait-carrying `WaitObject` / `WaitMultiple`, plus `Sleep`, whose
-    /// result is always 0 — so the caller writes it back into RAX via
+    /// result is always 0, and `WaitOnAddress`, always 1 (a spurious wake) —
+    /// so the caller writes it back into RAX via
     /// `return_from_win64_api` after its own post-wait policy, and `None` for
     /// the retry reasons (`CriticalSection` / `PthreadWait`), where the handler
     /// re-enters and re-checks its condition.
@@ -1599,6 +1600,19 @@ impl<'a> QuantumCore<'a> {
                 });
                 Some(0)
             }
+            HostParkReason::WaitOnAddress { .. } => {
+                // The value still matched and WIE keeps no waiter table keyed
+                // by guest address: park a short slice (no lock held), then
+                // complete with `TRUE` — a permitted spurious wake the caller
+                // re-checks and loops on.
+                drain();
+                let winapi = self.winapi;
+                let stats = self.lock_wait_stats;
+                sleep_unless(Duration::from_millis(1), || {
+                    Self::is_process_dying(winapi, stats)
+                });
+                Some(1)
+            }
             HostParkReason::WaitMultiple => {
                 drain();
                 let req = {
@@ -1607,6 +1621,26 @@ impl<'a> QuantumCore<'a> {
                 };
                 let result = Self::wait_multiple_with_dying(
                     req,
+                    self.winapi,
+                    self.lock_wait_stats,
+                    drain,
+                    on_dying,
+                );
+                Some(result)
+            }
+            HostParkReason::MsgWaitMultiple => {
+                drain();
+                let (req, inbox) = {
+                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
+                    (
+                        winapi_state.scheduler().take_msg_wait(self.tid),
+                        winapi_state.wake_hub().inbox_for(self.tid),
+                    )
+                };
+                let result = Self::msg_wait_with_dying(
+                    req,
+                    self.tid,
+                    inbox,
                     self.winapi,
                     self.lock_wait_stats,
                     drain,
@@ -1723,6 +1757,89 @@ impl<'a> QuantumCore<'a> {
             wie_winapi::port::wait_multiple(&ts, req.wait_all, req.timeout_ms)
         }
     }
+
+    /// Drive a parked `MsgWaitForMultipleObjects(Ex)` to its result.
+    ///
+    /// Re-check loop: satisfied handles, then a message available for `tid`,
+    /// then the deadline — blocking between checks on the thread's wake inbox
+    /// (tokens from PostMessage / SetTimer / kernel-object signals) with the
+    /// slice bounded by the remaining timeout, the nearest due `SetTimer`
+    /// timer for this thread, and a 50 ms liveness cap. The WinAPI lock is
+    /// taken only briefly for each re-check, never across the block.
+    fn msg_wait_with_dying(
+        req: Option<wie_winapi::port::MsgWaitRequest>,
+        tid: u32,
+        inbox: wie_winapi::port::ThreadInbox,
+        winapi: &Arc<Mutex<WinApiState>>,
+        stats: &LockWaitStats,
+        drain: &mut dyn FnMut(),
+        on_dying: &mut dyn FnMut(),
+    ) -> u32 {
+        let Some(req) = req else {
+            return wie_winapi::port::WAIT_FAILED;
+        };
+        let targets = {
+            let winapi_state = lock_wait(winapi, stats);
+            winapi_state.wait_targets(&req.handles)
+        };
+        // Unknown handles were rejected by the handler; an empty list is a
+        // valid pure message wait.
+        let Some(targets) = targets else {
+            return wie_winapi::port::WAIT_FAILED;
+        };
+        // Register on every target's waiter registry FIRST (tokens are hints;
+        // every wake re-checks). No tokens without targets: the 50 ms cap and
+        // the timer deadline carry those wakes.
+        for target in &targets {
+            target.enter_wait(&inbox);
+        }
+        let deadline = (req.timeout_ms != wie_winapi::port::INFINITE).then(|| {
+            std::time::Instant::now()
+                .checked_add(std::time::Duration::from_millis(u64::from(req.timeout_ms)))
+                .unwrap_or_else(std::time::Instant::now)
+        });
+        let message_ready =
+            u32::try_from(u64::from(wie_winapi::port::WAIT_OBJECT_0) + req.handles.len() as u64)
+                .unwrap_or(wie_winapi::port::WAIT_FAILED);
+        let result = loop {
+            if !targets.is_empty()
+                && let Some(code) = wie_winapi::port::wait_multiple_step(&targets, req.wait_all)
+            {
+                break code;
+            }
+            let has_message = {
+                let winapi_state = lock_wait(winapi, stats);
+                winapi_state.thread_has_pending_message(tid)
+            };
+            if has_message {
+                break message_ready;
+            }
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                break wie_winapi::port::WAIT_TIMEOUT;
+            }
+            drain();
+            if Self::is_process_dying(winapi, stats) {
+                on_dying();
+                break wie_winapi::port::WAIT_FAILED;
+            }
+            if wie_winapi::port::session_stop_pending() {
+                // A profiling Ctrl+C / host stop: return so the session loop's
+                // boundary check takes it instead of parking through it.
+                break wie_winapi::port::WAIT_FAILED;
+            }
+            let timer_bound = {
+                let winapi_state = lock_wait(winapi, stats);
+                winapi_state
+                    .next_message_timer_deadline(tid)
+                    .map(|d| d.saturating_duration_since(std::time::Instant::now()))
+            };
+            inbox.wait_bounded(deadline, timer_bound.unwrap_or(PARK_WAKE_CAP));
+        };
+        for target in &targets {
+            target.exit_wait(&inbox);
+        }
+        result
+    }
 }
 
 // ── Shared finish transition ───────────────────────────────────────────
@@ -1750,7 +1867,11 @@ fn park_may_release(reason: &HostParkReason) -> bool {
         | HostParkReason::ConditionVariable { timeout_ms, .. } => {
             u64::from(timeout_ms) >= RELEASE_MIN_WAIT_MS
         }
-        HostParkReason::PthreadWait | HostParkReason::WaitMultiple => true,
+        // A WaitOnAddress park is a fixed one-millisecond spurious-wake slice.
+        HostParkReason::WaitOnAddress { .. } => false,
+        HostParkReason::PthreadWait
+        | HostParkReason::WaitMultiple
+        | HostParkReason::MsgWaitMultiple => true,
     }
 }
 
