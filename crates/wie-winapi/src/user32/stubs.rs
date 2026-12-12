@@ -2645,3 +2645,28 @@ mod delay_load_tests {
         );
     }
 }
+
+/// Handles `USER32.dll!IsTouchWindow(hwnd, PULONG flags)` — no window is ever
+/// registered for touch, so `FALSE` with the flags cleared.
+pub fn handle_is_touch_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let flags_va = ctx.engine.read_rdx()?;
+    if flags_va != 0 {
+        write_u32(&mut *ctx.engine, flags_va, 0)?;
+    }
+    ctx.finish(0)
+}
+
+/// Handles the calls that only opt a window or the process into something WIE
+/// never delivers — `RegisterTouchWindow`, `UnregisterTouchWindow`,
+/// `SkipPointerFrameMessages`, `EnableNonClientDpiScaling`,
+/// `SetDisplayAutoRotationPreferences`: accepted, `TRUE`.
+pub fn handle_accept_true(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(1)
+}
+
+/// Handles the `GetPointer*` queries — no `WM_POINTER*` message is ever sent,
+/// so no pointer id the guest holds is valid: `FALSE`, `ERROR_INVALID_PARAMETER`.
+pub fn handle_get_pointer_no_pointer(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+    ctx.finish(0)
+}
