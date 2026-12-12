@@ -62,6 +62,45 @@ pub(crate) fn still_at_host_path(file: &crate::OpenGuestFile) -> bool {
     }
 }
 
+/// Follow a file that was just renamed: every open handle and mapped view
+/// whose `host_id` names the file now at `new_host_path` takes the file's new
+/// guest and host paths, as Windows moves the name, not the open file.
+///
+/// `host_id` is the `(dev, inode)` the caller captured from the file's host
+/// path *before* the rename; a same-volume rename changes no inode, and the
+/// stat of the new path confirms it (a file replaced at that path carries a
+/// different inode, and the handles of the replaced file are rightly left
+/// orphaned). Without this, a dirty handle's later persist finds its host
+/// path gone and drops its bytes instead of writing them to the new name, and
+/// `FileNameInfo`-style queries report the old file name.
+pub(crate) fn repoint_renamed(
+    state: &mut WinApiState,
+    host_id: (u64, u64),
+    new_guest_path: &str,
+    new_host_path: &std::path::Path,
+) {
+    let Some(confirmed) = host_id_of(new_host_path) else {
+        return;
+    };
+    if confirmed != host_id {
+        return;
+    }
+    let guest: Arc<str> = Arc::from(new_guest_path);
+    let host: Arc<std::path::Path> = Arc::from(new_host_path);
+    for file in state.file_io.open_files.values_mut() {
+        if file.host_id == Some(confirmed) {
+            file.path = guest.clone();
+            file.host_path = Some(host.clone());
+        }
+    }
+    for view in state.file_io.file_views.values_mut() {
+        if view.host_id == Some(confirmed) {
+            view.path = guest.clone();
+            view.host_path = Some(new_host_path.to_path_buf());
+        }
+    }
+}
+
 /// Mirror a change made through `handle` into every other handle open on the
 /// same file: each buffered sibling takes the file's new length and the bytes
 /// `write` put at its offset. A streaming sibling reads the host file, so when
