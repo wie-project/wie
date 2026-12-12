@@ -489,6 +489,7 @@ crate::soft_dispatch::soft_exports! {
     ("waveinclose", handle_wave_in_no_driver),
     ("waveingetdevcapsw", handle_wave_in_no_driver),
     ("waveingetnumdevs", handle_wave_in_get_num_devs),
+    ("waveinmessage", handle_wave_in_no_driver),
     ("waveinopen", handle_wave_in_no_driver),
     ("waveinprepareheader", handle_wave_in_no_driver),
     ("waveinreset", handle_wave_in_no_driver),
@@ -498,6 +499,7 @@ crate::soft_dispatch::soft_exports! {
     ("waveoutgetdevcapsw", handle_wave_out_get_dev_caps_w),
     ("waveoutgeterrortextw", handle_wave_out_get_error_text_w),
     ("waveoutgetnumdevs", handle_wave_out_get_num_devs),
+    ("waveoutmessage", handle_wave_out_message),
     ("waveoutopen", handle_wave_out_open),
     ("waveoutpause", handle_wave_out_pause),
     ("waveoutprepareheader", handle_wave_out_prepare_header),
@@ -912,6 +914,33 @@ pub fn handle_wave_out_get_dev_caps_w(ctx: &mut HandlerContext<'_>) -> Result<Wi
     engine
         .mem_write(caps_va, &caps)
         .context("failed to write WAVEOUTCAPSW")?;
+    ctx.finish(MMSYSERR_NOERROR)
+}
+
+/// `MMSYSERR_NOTSUPPORTED` — the driver does not implement the message.
+const MMSYSERR_NOTSUPPORTED: u64 = 8;
+/// `DRVM_MAPPER_PREFERRED_GET` (`DRVM_MAPPER` 0x2000 + 21): the wave mapper's
+/// preferred device id into `dw1`, its status flags into `dw2`.
+const DRVM_MAPPER_PREFERRED_GET: u64 = 0x2015;
+
+/// Handles `WINMM.dll!waveOutMessage(hwo, msg, dw1, dw2)`.
+///
+/// The one output device is the mapper's preferred one, which is what
+/// PortAudio's MME host asks for to pick its default; every other driver
+/// message is unsupported, as a driver that does not know it answers.
+pub fn handle_wave_out_message(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let message = engine.read_rdx()?;
+    let device_va = engine.read_r8()?;
+    let flags_va = engine.read_r9()?;
+    if message & 0xffff_ffff != DRVM_MAPPER_PREFERRED_GET {
+        return ctx.finish(MMSYSERR_NOTSUPPORTED);
+    }
+    if device_va == 0 || flags_va == 0 {
+        return ctx.finish(MMSYSERR_INVALPARAM);
+    }
+    engine.mem_write(device_va, &0_u32.to_le_bytes())?;
+    engine.mem_write(flags_va, &0_u32.to_le_bytes())?;
     ctx.finish(MMSYSERR_NOERROR)
 }
 
