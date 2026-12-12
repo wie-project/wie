@@ -1731,6 +1731,66 @@ pub(crate) fn finish_tid(winapi_state: &WinApiState, tid: u32, code: u32) {
     winapi_state.finish_thread_object(tid, code);
 }
 
+// ── Yield-on-park: hand the hardware vCPU back while blocked ───────────
+
+/// Waits shorter than this keep their vCPU: destroy + recreate costs more
+/// than the wait, and lock handoffs (critical sections) resolve in microseconds.
+const RELEASE_MIN_WAIT_MS: u64 = 16;
+
+/// Whether a park for `reason` is long enough to be worth giving the vCPU
+/// back to a starved guest thread.
+fn park_may_release(reason: &HostParkReason) -> bool {
+    match *reason {
+        HostParkReason::CriticalSection { .. } => false,
+        HostParkReason::Sleep { milliseconds } => milliseconds >= RELEASE_MIN_WAIT_MS,
+        HostParkReason::WaitObject { timeout_ms, .. }
+        | HostParkReason::ConditionVariable { timeout_ms, .. } => {
+            u64::from(timeout_ms) >= RELEASE_MIN_WAIT_MS
+        }
+        HostParkReason::PthreadWait | HostParkReason::WaitMultiple => true,
+    }
+}
+
+/// Release the engine's hardware context before a park when vCPUs are scarce.
+/// Returns whether it was released (the caller must then [`reclaim_after_park`]).
+pub(crate) fn release_before_park(engine: &mut dyn CpuEngine, reason: &HostParkReason) -> bool {
+    park_may_release(reason) && engine.release_hw_context_if_scarce()
+}
+
+/// Outcome of [`reclaim_after_park`].
+pub(crate) enum Reclaim {
+    /// The thread owns a vCPU again and may resume guest code.
+    Ready,
+    /// `should_stop` fired while waiting for a vCPU; finish the thread.
+    Stop,
+}
+
+/// Re-acquire the vCPU released by [`release_before_park`], retrying while
+/// the budget is exhausted. `should_stop` is polled between attempts so a
+/// dying process never strands the thread here.
+pub(crate) fn reclaim_after_park(
+    engine: &mut dyn CpuEngine,
+    tid: u32,
+    should_stop: &mut dyn FnMut() -> bool,
+) -> Result<Reclaim> {
+    let mut warned = false;
+    loop {
+        if engine
+            .reclaim_hw_context(Duration::from_millis(500))
+            .map_err(|e| anyhow::anyhow!("reclaiming vCPU after park: {e:?}"))?
+        {
+            return Ok(Reclaim::Ready);
+        }
+        if should_stop() {
+            return Ok(Reclaim::Stop);
+        }
+        if !warned {
+            tracing::warn!(tid, "woken guest thread is waiting for a free vCPU");
+            warned = true;
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::indexing_slicing, clippy::as_conversions)]
 mod tests {
