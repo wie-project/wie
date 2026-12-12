@@ -853,26 +853,70 @@ fn stream_read_ready(stream: &mut TcpStream) -> u16 {
 /// TLS record boundary — every later record parses wrong. On a socket the
 /// guest switched to non-blocking the peek also must not park (Winsock answers
 /// `WSAEWOULDBLOCK` there, which is how `IsConnectedAndIdle()` tells "idle"
-/// from "closed"), so the host socket flips for the probe and flips back — the
-/// same shape the readiness probe uses.
+/// from "closed").
 fn stream_recv(
     stream: &mut TcpStream,
     buf: &mut [u8],
     flags: u32,
     nonblocking: bool,
 ) -> std::io::Result<usize> {
-    if flags & MSG_PEEK == 0 {
-        return stream.read(buf);
-    }
-    if !nonblocking {
-        return stream.peek(buf);
-    }
-    if stream.set_nonblocking(true).is_err() {
+    // The readiness probes leave the host socket blocking whatever the guest
+    // chose, so the guest's mode is applied per read: a non-blocking read on a
+    // socket a probe had reset parked forever instead of `WSAEWOULDBLOCK`.
+    if stream.set_nonblocking(nonblocking).is_err() {
         return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
     }
-    let result = stream.peek(buf);
-    drop(stream.set_nonblocking(false));
-    result
+    if flags & MSG_PEEK == 0 {
+        stream.read(buf)
+    } else {
+        stream.peek(buf)
+    }
+}
+
+/// Read or peek a connected datagram socket, honouring the `recv` flags.
+///
+/// `MSG_PEEK` must not consume the datagram — Winsock leaves it queued for
+/// the read that follows. On a socket the guest switched to non-blocking the
+/// peek also must not park (`WSAEWOULDBLOCK` instead) — the same shape
+/// [`stream_recv`] uses.
+fn datagram_recv(
+    datagram: &mut UdpSocket,
+    buf: &mut [u8],
+    flags: u32,
+    nonblocking: bool,
+) -> std::io::Result<usize> {
+    // The readiness probes leave the host socket blocking whatever the guest
+    // chose, so the guest's mode is applied per read: a non-blocking read on a
+    // socket a probe had reset parked forever instead of `WSAEWOULDBLOCK`.
+    if datagram.set_nonblocking(nonblocking).is_err() {
+        return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+    }
+    if flags & MSG_PEEK == 0 {
+        datagram.recv(buf)
+    } else {
+        datagram.peek(buf)
+    }
+}
+
+/// The `recvfrom` twin of [`datagram_recv`]: same flags, with the sender's
+/// address reported alongside the payload.
+fn datagram_recv_from(
+    datagram: &mut UdpSocket,
+    buf: &mut [u8],
+    flags: u32,
+    nonblocking: bool,
+) -> std::io::Result<(usize, SocketAddr)> {
+    // The readiness probes leave the host socket blocking whatever the guest
+    // chose, so the guest's mode is applied per read: a non-blocking read on a
+    // socket a probe had reset parked forever instead of `WSAEWOULDBLOCK`.
+    if datagram.set_nonblocking(nonblocking).is_err() {
+        return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+    }
+    if flags & MSG_PEEK == 0 {
+        datagram.recv_from(buf)
+    } else {
+        datagram.peek_from(buf)
+    }
 }
 
 /// Readiness of a listener: a non-blocking `accept` that parks the connection.
@@ -951,6 +995,23 @@ fn take_pending_datagram(winsock: &mut Ws2State, handle: u64) -> Option<(Vec<u8>
         .pending_datagrams
         .get_mut(&handle)
         .and_then(VecDeque::pop_front)
+}
+
+/// Take — or, for `MSG_PEEK`, look at — a datagram the readiness probe
+/// parked. The peek must leave it queued for the consuming read that follows.
+fn pending_datagram(
+    winsock: &mut Ws2State,
+    handle: u64,
+    peek: bool,
+) -> Option<(Vec<u8>, SocketAddr)> {
+    if !peek {
+        return take_pending_datagram(winsock, handle);
+    }
+    winsock
+        .pending_datagrams
+        .get(&handle)
+        .and_then(VecDeque::front)
+        .cloned()
 }
 
 /// Winsock 1.1 entry points `ws2_32.dll` also exports at fixed ordinals.
@@ -1627,7 +1688,7 @@ fn handle_recv(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let mut bytes = vec![0_u8; cap];
     let (value, err) = {
         let winsock = state.ws2();
-        if let Some((parked, _peer)) = take_pending_datagram(winsock, socket) {
+        if let Some((parked, _peer)) = pending_datagram(winsock, socket, flags & MSG_PEEK != 0) {
             let copied = parked.len().min(cap);
             let slice = parked
                 .get(..copied)
@@ -1650,16 +1711,18 @@ fn handle_recv(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
                         Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
                     }
                 }
-                Some(HostSocket::Udp(datagram)) => match datagram.recv(&mut bytes) {
-                    Ok(transferred) => {
-                        let written = bytes
-                            .get(..transferred)
-                            .context("recv slice out of range")?;
-                        engine.mem_write(buf_va, written)?;
-                        (u64::try_from(transferred).unwrap_or(0), 0)
+                Some(HostSocket::Udp(datagram)) => {
+                    match datagram_recv(datagram, &mut bytes, flags, nonblocking) {
+                        Ok(transferred) => {
+                            let written = bytes
+                                .get(..transferred)
+                                .context("recv slice out of range")?;
+                            engine.mem_write(buf_va, written)?;
+                            (u64::try_from(transferred).unwrap_or(0), 0)
+                        }
+                        Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
                     }
-                    Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
-                },
+                }
                 Some(HostSocket::Unbound { .. } | HostSocket::TcpListener(_)) => {
                     (SOCKET_ERROR, WSAENOTCONN)
                 }
@@ -1694,7 +1757,7 @@ fn handle_recvfrom(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
     let mut bytes = vec![0_u8; cap];
     let (value, err, source) = {
         let winsock = state.ws2();
-        if let Some((parked, peer)) = take_pending_datagram(winsock, socket) {
+        if let Some((parked, peer)) = pending_datagram(winsock, socket, flags & MSG_PEEK != 0) {
             let copied = parked.len().min(cap);
             let slice = parked
                 .get(..copied)
@@ -1727,17 +1790,20 @@ fn handle_recvfrom(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
         } else if !winsock.sockets.contains_key(&socket) {
             (SOCKET_ERROR, WSAENOTSOCK, None)
         } else {
+            let nonblocking = winsock.is_nonblocking(socket);
             match ensure_datagram(winsock, socket) {
-                Some(datagram) => match datagram.recv_from(&mut bytes) {
-                    Ok((transferred, peer)) => {
-                        let written = bytes
-                            .get(..transferred)
-                            .context("recvfrom slice out of range")?;
-                        engine.mem_write(buf_va, written)?;
-                        (u64::try_from(transferred).unwrap_or(0), 0, Some(peer))
+                Some(datagram) => {
+                    match datagram_recv_from(datagram, &mut bytes, flags, nonblocking) {
+                        Ok((transferred, peer)) => {
+                            let written = bytes
+                                .get(..transferred)
+                                .context("recvfrom slice out of range")?;
+                            engine.mem_write(buf_va, written)?;
+                            (u64::try_from(transferred).unwrap_or(0), 0, Some(peer))
+                        }
+                        Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e), None),
                     }
-                    Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e), None),
-                },
+                }
                 // The socket exists but is not a datagram socket: a stream
                 // handle that was never connected has no peer to read from.
                 None => (SOCKET_ERROR, WSAENOTCONN, None),
@@ -3198,8 +3264,12 @@ fn handle_wsa_recv(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
     let len = usize::try_from(read_u32(&mut *ctx.engine, bufs_va)?).unwrap_or(0);
     let ptr = read_u64(&mut *ctx.engine, bufs_va.wrapping_add(8))?;
     let cap = len.min(MAX_IO_COPY);
+    let flags_va = arg(&mut *ctx.engine, 4)?;
+    let flags = read_wsa_recv_flags(&mut *ctx.engine, flags_va)?;
     let mut buf = vec![0_u8; cap];
-    let (n, peer, err) = read_datagram_or_stream(&mut *ctx.state, socket, &mut buf);
+    let overlapped = arg(&mut *ctx.engine, 5)? != 0;
+    let (n, peer, err) =
+        read_datagram_or_stream(&mut *ctx.state, socket, &mut buf, flags, overlapped);
     if let Some(code) = err {
         return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, code);
     }
@@ -3233,7 +3303,7 @@ fn handle_wsa_recv_from(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     let count = usize::try_from(low_u32(ctx.engine.read_r8()?, "WSARecvFrom count")?).unwrap_or(0);
     let recvd_out = ctx.engine.read_r9()?;
     // Argument 5 is lpFlags, 6 is lpFrom, 7 is lpFromlen.
-    let _flags_va = arg(&mut *ctx.engine, 4)?;
+    let flags_va = arg(&mut *ctx.engine, 4)?;
     let from_va = arg(&mut *ctx.engine, 5)?;
     let fromlen_va = arg(&mut *ctx.engine, 6)?;
     if bufs_va == 0 || count == 0 {
@@ -3242,8 +3312,11 @@ fn handle_wsa_recv_from(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     let len = usize::try_from(read_u32(&mut *ctx.engine, bufs_va)?).unwrap_or(0);
     let ptr = read_u64(&mut *ctx.engine, bufs_va.wrapping_add(8))?;
     let cap = len.min(MAX_IO_COPY);
+    let flags = read_wsa_recv_flags(&mut *ctx.engine, flags_va)?;
     let mut buf = vec![0_u8; cap];
-    let (n, peer, err) = read_datagram_or_stream(&mut *ctx.state, socket, &mut buf);
+    let overlapped = arg(&mut *ctx.engine, 7)? != 0;
+    let (n, peer, err) =
+        read_datagram_or_stream(&mut *ctx.state, socket, &mut buf, flags, overlapped);
     if let Some(code) = err {
         return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, code);
     }
@@ -3276,6 +3349,15 @@ fn handle_wsa_recv_from(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     finish(&mut *ctx.engine, 0)
 }
 
+/// `*lpFlags` of a `WSARecv*` call (0 when the pointer is null). Only
+/// `MSG_PEEK` changes what the read does here.
+fn read_wsa_recv_flags(engine: &mut dyn wie_cpu::CpuEngine, flags_va: u64) -> Result<u32> {
+    if flags_va == 0 {
+        return Ok(0);
+    }
+    read_u32(engine, flags_va)
+}
+
 /// Read into `buf` from a stream or a datagram socket, reporting the peer when
 /// the socket has one. The single read path behind `WSARecv`/`WSARecvFrom`, so
 /// the parked-datagram queue and the error mapping live in one place.
@@ -3283,9 +3365,11 @@ fn read_datagram_or_stream(
     state: &mut WinApiState,
     socket: u64,
     buf: &mut [u8],
+    flags: u32,
+    overlapped: bool,
 ) -> (usize, Option<SocketAddr>, Option<u32>) {
     let winsock = state.ws2();
-    if let Some((parked, peer)) = take_pending_datagram(winsock, socket) {
+    if let Some((parked, peer)) = pending_datagram(winsock, socket, flags & MSG_PEEK != 0) {
         let copied = parked.len().min(buf.len());
         if let Some(slice) = buf.get_mut(..copied)
             && let Some(source) = parked.get(..copied)
@@ -3294,12 +3378,17 @@ fn read_datagram_or_stream(
         }
         return (copied, Some(peer), None);
     }
+    // An overlapped read never answers `WSAEWOULDBLOCK`: Windows pends it, and
+    // this lane completes it synchronously, so it reads in blocking mode.
+    let nonblocking = !overlapped && winsock.is_nonblocking(socket);
     if matches!(winsock.sockets.get(&socket), Some(HostSocket::TcpStream(_))) {
         return match winsock.sockets.get_mut(&socket) {
-            Some(HostSocket::TcpStream(stream)) => match stream.read(buf) {
-                Ok(n) => (n, stream.peer_addr().ok(), None),
-                Err(e) => (0, None, Some(wsa_error_from_io(&e))),
-            },
+            Some(HostSocket::TcpStream(stream)) => {
+                match stream_recv(stream, buf, flags, nonblocking) {
+                    Ok(n) => (n, stream.peer_addr().ok(), None),
+                    Err(e) => (0, None, Some(wsa_error_from_io(&e))),
+                }
+            }
             _ => (0, None, Some(WSAENOTSOCK)),
         };
     }
@@ -3307,7 +3396,7 @@ fn read_datagram_or_stream(
         return (0, None, Some(WSAENOTSOCK));
     }
     match ensure_datagram(winsock, socket) {
-        Some(datagram) => match datagram.recv_from(buf) {
+        Some(datagram) => match datagram_recv_from(datagram, buf, flags, nonblocking) {
             Ok((n, peer)) => (n, Some(peer), None),
             Err(e) => (0, None, Some(wsa_error_from_io(&e))),
         },
