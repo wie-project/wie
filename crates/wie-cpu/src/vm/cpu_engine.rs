@@ -2870,6 +2870,104 @@ mod tests {
         }
     }
 
+    /// Differential VM-vs-Iced test for `vpermq`/`vpermpd`: memory and register
+    /// forms, `dest == src` aliasing, `vpermpd` (same lowering, opcode `01`),
+    /// every `imm8` selector on a register form, and flags untouched, with no
+    /// interpreter fallback.
+    ///
+    /// Skips cleanly when run from an unsigned `cargo test` binary without the
+    /// hypervisor entitlement (`0xfae94007`); signing the test binary with
+    /// `tools/hv-probe/hypervisor.plist` executes all checks on hardware.
+    #[test]
+    fn vm_vpermq_vpermpd_match_iced_without_fallback() {
+        let mut vm = match VmCpu::open() {
+            Ok(vm) => vm,
+            Err(err) if err.contains("0xfae94007") => return,
+            Err(err) => panic!("open VmCpu: {err}"),
+        };
+        let mut iced = IcedCpu::open_x86_64();
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_map(TEST_CODE, 0x4000, RwxPerms::ALL)
+                .expect("map code");
+            cpu.mem_map(TEST_STACK, 0x4000, RwxPerms::READ_WRITE)
+                .expect("map stack");
+            cpu.mem_map(TEST_DATA, 0x2000, RwxPerms::READ_WRITE)
+                .expect("map data");
+        }
+
+        let mut data = [0_u8; 32];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13).wrapping_add(101);
+        }
+        let entry = TEST_CODE;
+        let code = [
+            0xc4, 0xe3, 0xfd, 0x00, 0x09, 0x4e, // vpermq ymm1, [rcx], 0x4e
+            0xc4, 0xe3, 0xfd, 0x00, 0xc9, 0x1b, // vpermq ymm1, ymm1, 0x1b
+            0xc4, 0xe3, 0xfd, 0x00, 0xd2, 0xd8, // vpermq ymm2, ymm2, 0xd8 (dest == src)
+            0xc4, 0xe3, 0xfd, 0x01, 0xdd, 0x00, // vpermpd ymm3, ymm5, 0x00
+            0xc4, 0xe3, 0xfd, 0x00, 0xcd, 0xff, // vpermq ymm1, ymm5, 0xff
+            0xc4, 0xe3, 0xfd, 0x01, 0x09, 0xd8, // vpermpd ymm1, [rcx], 0xd8
+            0xc3, // ret
+        ];
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_write(entry, &code).expect("write vpermq");
+            cpu.mem_write(TEST_DATA, &data).expect("write data");
+        }
+        let nzcv_mask: u64 = (1 << 0) | (1 << 6) | (1 << 7) | (1 << 11);
+        let mut ctx = ThreadContext::new();
+        ctx.gpr[1] = TEST_DATA; // rcx
+        ctx.rflags = crate::Rflags::from(0x202 | nzcv_mask);
+        ctx.xmm[1] = 0x1111_1111_2222_2222_3333_3333_4444_4444;
+        ctx.ymm_hi[1] = 0x5555_5555_6666_6666_7777_7777_8888_8888;
+        ctx.xmm[2] = 0x9999_9999_aaaa_aaaa_bbbb_bbbb_cccc_cccc;
+        ctx.ymm_hi[2] = 0xdddd_dddd_eeee_eeee_ffff_ffff_0000_0000;
+        ctx.xmm[5] = 0x1234_5678_9abc_def0_0fed_cba9_8765_4321;
+        ctx.ymm_hi[5] = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+
+        let (vm_ctx, iced_ctx) = run_slot(&mut vm, &mut iced, entry, &ctx);
+        assert_eq!(vm.steps, 0, "vpermq/vpermpd triggered interpreter fallback");
+        for reg in [1, 2, 3, 5] {
+            assert_eq!(
+                vm_ctx.xmm[reg], iced_ctx.xmm[reg],
+                "xmm{reg} mismatch for vpermq/vpermpd sequence"
+            );
+            assert_eq!(
+                vm_ctx.ymm_hi[reg], iced_ctx.ymm_hi[reg],
+                "ymm{reg}_hi mismatch for vpermq/vpermpd sequence"
+            );
+        }
+        assert_eq!(
+            u64::from(vm_ctx.rflags) & nzcv_mask,
+            u64::from(iced_ctx.rflags) & nzcv_mask,
+            "vpermq/vpermpd clobbered flags"
+        );
+
+        // Every selector on one register form: `vpermq ymm4, ymm6, imm8`.
+        let all_entry = TEST_CODE + 0x100;
+        ctx.xmm[6] = 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100;
+        ctx.ymm_hi[6] = 0xf7f6_f5f4_f3f2_f1f0_e7e6_e5e4_e3e2_e1e0;
+        for imm in 0_u8..=255 {
+            let code = [0xc4, 0xe3, 0xfd, 0x00, 0xe6, imm, 0xc3];
+            let at = all_entry + u64::from(imm) * 16;
+            for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+                cpu.mem_write(at, &code).expect("write vpermq imm sweep");
+            }
+            let (vm_ctx, iced_ctx) = run_slot(&mut vm, &mut iced, at, &ctx);
+            assert_eq!(
+                vm.steps, 0,
+                "vpermq imm={imm:#04x} triggered interpreter fallback"
+            );
+            assert_eq!(
+                vm_ctx.xmm[4], iced_ctx.xmm[4],
+                "xmm4 mismatch for imm={imm:#04x}"
+            );
+            assert_eq!(
+                vm_ctx.ymm_hi[4], iced_ctx.ymm_hi[4],
+                "ymm4_hi mismatch for imm={imm:#04x}"
+            );
+        }
+    }
+
     /// Differential VM-vs-Iced test for `shld`/`shrd`: both widths, immediate
     /// and `cl` counts, a zero count (flags untouched), and a memory
     /// destination, with no interpreter fallback.

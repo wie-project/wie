@@ -143,6 +143,7 @@ impl Emitter {
                 self.masked_load(instr, wide)
             }
             M::Vperm2i128 | M::Vperm2f128 => self.permute_lanes(instr),
+            M::Vpermq | M::Vpermpd => self.permute_qwords(instr),
             M::Vpmovzxbw
             | M::Vpmovsxbw
             | M::Vpmovzxbd
@@ -242,6 +243,46 @@ impl Emitter {
             self.op(asm::vector_movi(WORK, 0));
         } else {
             self.op(asm::vector_mov(WORK, pick(imm & 3)));
+        }
+        self.commit(dest, WORK, Some(HI_DST));
+        Ok(())
+    }
+
+    /// `vpermq` and `vpermpd`: the destination's four qwords are the source's,
+    /// picked by `imm8` two bits at a time — `dest.q[i] = src.q[(imm >> 2i) & 3]`.
+    /// The two only differ in what the qwords are taken to hold, which no
+    /// 64-bit element move cares about.
+    fn permute_qwords(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
+        if instr.op_count() < 3 {
+            return Err(unsupported(instr));
+        }
+        let dest = vector_register(instr, 0)?;
+        // Both halves of a memory operand are read before anything is written:
+        // hardware reads the whole 32 bytes whatever `imm8` selects.
+        let (low, high) = if instr.op1_kind() == OpKind::Memory {
+            let mut upper = *instr;
+            super::vex::next_sixteen(&mut upper);
+            self.vector_access(instr, 16, true, S0)?;
+            self.vector_access(&upper, 16, true, S1)?;
+            (S0, S1)
+        } else {
+            let source = vector_register(instr, 1)?;
+            self.ymm_page();
+            self.ymm_slot(true, S0, source);
+            (source, S0)
+        };
+        // All four moves go into `WORK` and `HI_DST`, so `dest == source` is
+        // safe: nothing of `dest` is written before `commit`.
+        let imm = instr.immediate8();
+        for i in 0..4 {
+            let (result, lane) = if i < 2 { (WORK, i) } else { (HI_DST, i - 2) };
+            let pick = u32::from((imm >> (2 * i)) & 3);
+            let (source, index) = if pick < 2 {
+                (low, pick)
+            } else {
+                (high, pick - 2)
+            };
+            self.op(asm::ins_element(3, result, lane, source, index));
         }
         self.commit(dest, WORK, Some(HI_DST));
         Ok(())
