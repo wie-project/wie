@@ -38,7 +38,7 @@ use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use crate::sync_obj::{EventObject, SemaphoreObject, SyncState};
+use crate::sync_obj::{EventObject, ProcessObject, SemaphoreObject, SyncState};
 use wie_cpu::{CpuError, SharedPages};
 
 /// Ring capacity a `CreatePipe` with `nSize == 0` gets.
@@ -611,6 +611,14 @@ pub enum InheritedHandle {
         /// answers `DuplicateHandle` the way the parent's did.
         access: u32,
     },
+    /// A process object (`OpenProcess`, `DuplicateHandle`). Crashpad hands its
+    /// handler the client's own process handle this way.
+    Process {
+        /// Handle value to preserve.
+        handle: u64,
+        /// Shared process object.
+        object: Arc<ProcessObject>,
+    },
     /// One end of a named pipe.
     ///
     /// Named-pipe instances live in the process-wide namespace
@@ -642,6 +650,7 @@ impl InheritedHandle {
             | Self::Event { handle, .. }
             | Self::Semaphore { handle, .. }
             | Self::Section { handle, .. }
+            | Self::Process { handle, .. }
             | Self::NamedPipe { handle, .. } => *handle,
         }
     }
@@ -834,6 +843,12 @@ impl IpcState {
                         object: Arc::clone(semaphore),
                     });
                 }
+                Some(crate::KernelObject::Process(process)) => {
+                    inherited.push(InheritedHandle::Process {
+                        handle: *handle,
+                        object: Arc::clone(process),
+                    });
+                }
                 _ => {}
             }
         }
@@ -863,6 +878,10 @@ impl IpcState {
                 }
                 InheritedHandle::Semaphore { handle, object } => {
                     sync.insert_semaphore(*handle, Arc::clone(object));
+                    self.inheritable.insert(*handle);
+                }
+                InheritedHandle::Process { handle, object } => {
+                    sync.insert_process(*handle, Arc::clone(object));
                     self.inheritable.insert(*handle);
                 }
                 InheritedHandle::Section {

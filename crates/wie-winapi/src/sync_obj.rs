@@ -293,9 +293,18 @@ impl SyncState {
     /// Keep the allocator ahead of an inherited handle value.
     fn reserve_handle(&mut self, handle: u64) {
         if handle >= self.next_handle.as_u64() {
-            let next = handle.saturating_add(1);
+            // The next multiple of the stride above `handle`.
+            let next = (handle | (KERNEL_HANDLE_STRIDE - 1)).saturating_add(1);
             self.next_handle = KernelHandle::from(next);
         }
+    }
+
+    /// Insert an inherited process object under the parent's handle value.
+    pub fn insert_process(&mut self, handle: u64, object: Arc<ProcessObject>) {
+        self.reserve_handle(handle);
+        self.process_by_pid.entry(object.pid).or_insert(handle);
+        self.objects
+            .insert(KernelHandle::from(handle), KernelObject::Process(object));
     }
 
     /// Register a Win32 semaphore (`CreateSemaphore*`).
