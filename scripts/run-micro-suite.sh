@@ -400,6 +400,17 @@ run_suite() {
         rm -f "$yield_log"
         return "$yield_rc"
         ;;
+      vcpu_primary_lend.exe)
+        # The parent re-spawns its own image from `C:\vcpu_primary_lend.exe`
+        # as a vCPU hog; its workers only all run once the primary lends.
+        LEND_ROOT="$(mktemp -d)"
+        mkdir -p "$LEND_ROOT/drive_c"
+        cp "$OUT/vcpu_primary_lend.exe" "$LEND_ROOT/drive_c/vcpu_primary_lend.exe"
+        lend_rc=0
+        "$CLI" run "$LEND_ROOT/drive_c/vcpu_primary_lend.exe" --root "$LEND_ROOT" </dev/null || lend_rc=$?
+        rm -rf "$LEND_ROOT"
+        return "$lend_rc"
+        ;;
       exit_flush.exe)
         # The parent re-spawns its own image from `C:\exit_flush.exe`.
         FLUSH_ROOT="$(mktemp -d)"
@@ -730,7 +741,7 @@ run_suite() {
       return "$share_rc"
     fi
 
-    if [[ "${ONLY_EXE}" == "vcpu_yield" || "${ONLY_EXE}" == "exit_flush" ]]; then
+    if [[ "${ONLY_EXE}" == "vcpu_yield" || "${ONLY_EXE}" == "vcpu_primary_lend" || "${ONLY_EXE}" == "exit_flush" ]]; then
       run_one_all_exe "$target"
       return $?
     fi
