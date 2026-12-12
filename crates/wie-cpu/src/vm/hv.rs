@@ -192,6 +192,7 @@ const EXIT_REASON_CANCELED: u32 = 0;
 const KICK_BATCH: usize = SLOTS as usize;
 const REG_PC: u32 = 31;
 const REG_FPCR: u32 = 32;
+const REG_FPSR: u32 = 33;
 const REG_CPSR: u32 = 34;
 const SCTLR_EL1: u16 = 0xc080;
 const ACTLR_EL1: u16 = 0xc081;
@@ -364,6 +365,57 @@ const VCPU_WAIT: Duration = Duration::from_millis(2_000);
 /// instead of polling.
 static VCPU_FREED: Mutex<u64> = Mutex::new(0);
 static VCPU_FREED_CV: Condvar = Condvar::new();
+
+/// Guest threads the framework refused that are waiting in [`create_vcpu`]
+/// for a peer to give a vCPU back.
+static VCPU_WAITERS: AtomicU32 = AtomicU32::new(0);
+
+/// vCPUs kept free for a thread that starts or wakes: once fewer remain, a
+/// thread about to block gives its vCPU back ([`vcpu_pressure`]).
+const VCPU_RESERVE: u32 = 4;
+
+/// Whether a guest thread about to block should give its vCPU back: a thread
+/// is waiting for one, or the VM is within [`VCPU_RESERVE`] of its limit.
+///
+/// One Chromium session (browser, GPU, network, renderer, utilities sharing
+/// the VM) runs more guest threads than Hypervisor.framework has vCPUs, and
+/// almost all of them are blocked at any moment; under pressure a blocked
+/// thread holds none, so the ones running always have one.
+#[must_use]
+pub fn vcpu_pressure() -> bool {
+    let max = max_vcpus();
+    max != 0
+        && (VCPU_WAITERS.load(Ordering::Acquire) > 0
+            || live_vcpus().saturating_add(VCPU_RESERVE) >= max)
+}
+
+/// Counts one thread in [`VCPU_WAITERS`] for as long as it waits.
+struct Waiting;
+
+impl Waiting {
+    fn enter() -> Self {
+        VCPU_WAITERS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        VCPU_WAITERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Tell every refused thread that a vCPU was just destroyed.
+fn announce_vcpu_freed() {
+    match VCPU_FREED.lock() {
+        Ok(mut generation) => *generation = generation.wrapping_add(1),
+        Err(poisoned) => {
+            let mut generation = poisoned.into_inner();
+            *generation = generation.wrapping_add(1);
+        }
+    }
+    VCPU_FREED_CV.notify_all();
+}
 
 /// What `hv_vm_create` is reported as when it refuses, including the code a
 /// missing entitlement produces, which the tests and the CLI both key on.
@@ -938,7 +990,42 @@ pub struct Vm {
     pub cost: Cost,
     /// `WIE_VM_STATS` is set: only then is the clock read around every run.
     timed: bool,
+    /// `hv_vcpu_create` succeeded and [`LIVE_VCPUS`] counts this vCPU. A refused
+    /// attach drops a `Vm` that never had one: `vcpu` is then 0, a valid id of
+    /// some other thread's vCPU, so [`Drop`] must not destroy or uncount it.
+    created: bool,
+    /// The vCPU's state while [`Vm::release_vcpu`] has given the vCPU back;
+    /// `None` while one is held. The slot (code cache, lookup table, shadow
+    /// stack) stays this `Vm`'s throughout.
+    released: Option<Box<ReleasedVcpu>>,
 }
+
+/// Everything a guest thread's vCPU holds across a host stop, saved so the
+/// vCPU can be destroyed while the thread blocks and recreated after.
+///
+/// The system registers `bring_up` sets are fixed and reapplied by
+/// [`Vm::configure`]; what varies is the general registers (`x16`..`x25` carry
+/// translator scratch, the others guest state and pinned bases), the vector
+/// registers the translator keeps live (the 26 [`SAVE_VECTORS`] slots, stored
+/// raw), the FP control/status words, and the EL1 stack and return state.
+struct ReleasedVcpu {
+    x: [u64; 31],
+    pc: u64,
+    cpsr: u64,
+    fpcr: u64,
+    fpsr: u64,
+    sp_el0: u64,
+    sp_el1: u64,
+    elr_el1: u64,
+    spsr_el1: u64,
+    /// In [`Vm::vector_area`] slot order: `v0..v15`, `v24..v31`, `v20`, `v21`.
+    vectors: [u128; 26],
+}
+
+/// The vector register held in each [`Vm::vector_area`] slot.
+const VECTOR_SLOT_REGS: [u32; 26] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31, 20, 21,
+];
 
 unsafe fn anon(len: u64) -> Result<*mut u8, String> {
     let mem = unsafe {
@@ -1029,11 +1116,13 @@ impl Vm {
             vtimer_offset: 0,
             cost: Cost::default(),
             timed: false,
+            created: false,
+            released: None,
         };
-        if let Err(e) = vm.bring_up() {
-            release_slot(&shared.slots, slot);
-            return Err(e);
-        }
+        // On failure `vm` drops here, and `Drop` releases the slot: releasing
+        // it here as well freed it twice, which can hand one slot's cache and
+        // shadow stack to two live vCPUs.
+        vm.bring_up()?;
         Ok(vm)
     }
 
@@ -1052,7 +1141,7 @@ impl Vm {
     }
 
     fn bring_up(&mut self) -> Result<(), String> {
-        let created = create_vcpu(&mut self.vcpu, &mut self.exit);
+        let created = create_vcpu(&mut self.vcpu, &mut self.exit, VCPU_WAIT);
         if created != 0 {
             // The failure that sends a whole guest session — or one guest
             // thread of one — to the interpreter, so it carries the budget that
@@ -1068,13 +1157,32 @@ impl Vm {
                 vcpu_budget()
             ));
         }
+        self.adopt_vcpu()?;
+        self.configure()?;
+        self.map_slot();
+        // This slot's lookup table and shadow stack start empty.
+        self.reset_table();
+        self.reset_shadow_stack()?;
+        Ok(())
+    }
+
+    /// Count the vCPU `hv_vcpu_create` just made and publish it to peers.
+    fn adopt_vcpu(&mut self) -> Result<(), String> {
         LIVE_VCPUS.fetch_add(1, Ordering::AcqRel);
+        self.created = true;
         // Published last, before any code runs on it: see [`Vm::kick_peers`].
         self.shared
             .vcpus
             .get(self.slot as usize)
             .ok_or_else(|| format!("no slot for {}", self.slot))?
             .store(self.vcpu, Ordering::Release);
+        Ok(())
+    }
+
+    /// The fixed system-register setup of a new vCPU, its vtimer origin and a
+    /// TLB flush. Session memory (page tables, this slot's code cache, table
+    /// and shadow stack) is not touched, so a reclaimed vCPU keeps all of it.
+    fn configure(&mut self) -> Result<(), String> {
         self.set_sys(MAIR_EL1, 0xff)?;
         // Both halves: 48-bit, 4 KiB granule, write-back inner shareable,
         // 40-bit physical. TG1 encodes 4 KiB as 0b10, unlike TG0.
@@ -1112,12 +1220,109 @@ impl Vm {
             "vtimer offset",
         )?;
         self.vtimer_offset = offset;
-        self.tlbi_stub()?;
-        self.map_slot();
-        // This slot's lookup table and shadow stack start empty.
-        self.reset_table();
-        self.reset_shadow_stack()?;
-        Ok(())
+        // A new vCPU's timer is off: the next leg re-arms the slice.
+        self.slice_armed = false;
+        self.tlbi_stub()
+    }
+
+    /// Give this thread's vCPU back while it blocks, keeping its slot.
+    ///
+    /// Only between runs (the guest is stopped at a host call), on the thread
+    /// that created the vCPU — the framework binds one to its thread, which is
+    /// also why [`Vm::reclaim_vcpu`] must run on this thread. `Ok(false)` when
+    /// there is no vCPU to give.
+    ///
+    /// # Errors
+    /// A register read failed; the vCPU is then kept.
+    pub fn release_vcpu(&mut self) -> Result<bool, String> {
+        if !self.created || self.released.is_some() {
+            return Ok(false);
+        }
+        let mut x = [0_u64; 31];
+        for (reg, value) in (0_u32..).zip(x.iter_mut()) {
+            *value = self.get(reg)?;
+        }
+        let mut vectors = [0_u128; 26];
+        for (value, &reg) in vectors.iter_mut().zip(&VECTOR_SLOT_REGS) {
+            *value = self.xmm(reg)?;
+        }
+        let saved = ReleasedVcpu {
+            x,
+            pc: self.get(REG_PC)?,
+            cpsr: self.get(REG_CPSR)?,
+            fpcr: self.get(REG_FPCR)?,
+            fpsr: self.get(REG_FPSR)?,
+            sp_el0: self.sys(SP_EL0)?,
+            sp_el1: self.sys(SP_EL1)?,
+            elr_el1: self.sys(ELR_EL1)?,
+            spsr_el1: self.sys(SPSR_EL1)?,
+            vectors,
+        };
+        // Unpublished first, so no peer kicks an id that is being destroyed.
+        if let Some(handle) = self.shared.vcpus.get(self.slot as usize) {
+            handle.store(NO_VCPU, Ordering::Release);
+        }
+        // SAFETY: the vCPU was created on this thread (see the method doc).
+        unsafe { hv_vcpu_destroy(self.vcpu) };
+        self.created = false;
+        self.released = Some(Box::new(saved));
+        LIVE_VCPUS.fetch_sub(1, Ordering::AcqRel);
+        announce_vcpu_freed();
+        tracing::debug!(slot = self.slot, "parked guest thread lent its vCPU");
+        Ok(true)
+    }
+
+    /// Whether [`Vm::release_vcpu`] gave the vCPU back and it is not reclaimed.
+    #[must_use]
+    pub fn is_released(&self) -> bool {
+        self.released.is_some()
+    }
+
+    /// Recreate the vCPU [`Vm::release_vcpu`] gave back and restore its state,
+    /// waiting up to `wait` for the framework to have one. `Ok(false)` when it
+    /// still has none: the state stays saved and the caller tries again.
+    ///
+    /// # Errors
+    /// The framework failed for another reason, or the state did not load.
+    pub fn reclaim_vcpu(&mut self, wait: Duration) -> Result<bool, String> {
+        let Some(saved) = self.released.take() else {
+            return Ok(true);
+        };
+        let code = create_vcpu(&mut self.vcpu, &mut self.exit, wait);
+        if code == HV_NO_RESOURCES {
+            self.released = Some(saved);
+            return Ok(false);
+        }
+        check(code, "hv_vcpu_create (reclaim)")?;
+        self.adopt_vcpu()?;
+        self.configure()?;
+        // The vectors go through the load stub, which spends `x16`/`x17`,
+        // `PC` and `CPSR`: every general register is written after it.
+        let base = self.vector_area();
+        for (i, value) in (0_u64..).zip(&saved.vectors) {
+            self.upper_bytes(base + i * 16, 16)
+                .copy_from_slice(&value.to_le_bytes());
+        }
+        self.set(17, UPPER + base)?;
+        let reported = self.slice_reports;
+        let loaded = self.run_stub(LOAD_ONLY_VECTORS, VECTORS_LOADED)?;
+        self.slice_reports = reported;
+        if !loaded {
+            return Err("could not reload the vector registers of a reclaimed vCPU".into());
+        }
+        for (reg, &value) in (0_u32..).zip(&saved.x) {
+            self.set(reg, value)?;
+        }
+        self.set(REG_PC, saved.pc)?;
+        self.set(REG_CPSR, saved.cpsr)?;
+        self.set(REG_FPCR, saved.fpcr)?;
+        self.set(REG_FPSR, saved.fpsr)?;
+        self.set_sys(SP_EL0, saved.sp_el0)?;
+        self.set_sys(SP_EL1, saved.sp_el1)?;
+        self.set_sys(ELR_EL1, saved.elr_el1)?;
+        self.set_sys(SPSR_EL1, saved.spsr_el1)?;
+        self.stub_run = false;
+        Ok(true)
     }
 
     fn set_sys(&self, reg: u16, value: u64) -> Result<(), String> {
@@ -2423,20 +2628,22 @@ impl Vm {
 /// this one over. A host with no guest threads exiting in that window answers
 /// non-zero, exactly as before — the caller falls back to the interpreter and
 /// reports the budget it was refused against.
-fn create_vcpu(vcpu: *mut u64, exit: *mut *const ExitInfo) -> i32 {
+fn create_vcpu(vcpu: *mut u64, exit: *mut *const ExitInfo, wait: Duration) -> i32 {
     // SAFETY: out-pointers are the caller's own fields.
     let created = unsafe { hv_vcpu_create(vcpu, exit, std::ptr::null()) };
     if created != HV_NO_RESOURCES {
         return created;
     }
-    let deadline = Instant::now() + VCPU_WAIT;
+    // Counted while waiting, so a peer about to block gives its vCPU back.
+    let _waiting = Waiting::enter();
+    let deadline = Instant::now() + wait;
     let mut seen = vcpu_generation();
     loop {
         let now = Instant::now();
         if now >= deadline {
             tracing::warn!(
                 budget = %vcpu_budget(),
-                waited_ms = VCPU_WAIT.as_millis(),
+                waited_ms = wait.as_millis(),
                 "no vCPU was released while this guest thread waited"
             );
             return created;
@@ -2482,21 +2689,19 @@ fn wait_for_release(seen: &mut u64, timeout: Duration) {
 
 impl Drop for Vm {
     fn drop(&mut self) {
-        // SAFETY: the vCPU was created by `bring_up` on this thread, and this
-        // is its only destroy. The slot goes back so that a later vCPU can
-        // reuse the cache, table and shadow stack that came with it.
-        unsafe { hv_vcpu_destroy(self.vcpu) };
-        LIVE_VCPUS.fetch_sub(1, Ordering::AcqRel);
-        // Wake every thread the framework refused: this vCPU is the one they
-        // were waiting for.
-        match VCPU_FREED.lock() {
-            Ok(mut generation) => *generation = generation.wrapping_add(1),
-            Err(poisoned) => {
-                let mut generation = poisoned.into_inner();
-                *generation = generation.wrapping_add(1);
-            }
+        // A refused attach never had a vCPU: nothing to destroy, uncount or
+        // announce, only the slot to give back.
+        if self.created {
+            // SAFETY: the vCPU was created by `bring_up` on this thread, and
+            // this is its only destroy. The slot goes back below so that a
+            // later vCPU can reuse the cache, table and shadow stack that came
+            // with it.
+            unsafe { hv_vcpu_destroy(self.vcpu) };
+            LIVE_VCPUS.fetch_sub(1, Ordering::AcqRel);
+            // Wake every thread the framework refused: this vCPU is the one
+            // they were waiting for.
+            announce_vcpu_freed();
         }
-        VCPU_FREED_CV.notify_all();
         if let Some(handle) = self.shared.vcpus.get(self.slot as usize) {
             handle.store(NO_VCPU, Ordering::Release);
         }

@@ -1409,6 +1409,25 @@ impl VmCpu {
 unsafe impl Send for VmCpu {}
 
 impl CpuEngine for VmCpu {
+    fn release_hw_context_if_scarce(&mut self) -> bool {
+        if !crate::vm::hv::vcpu_pressure() {
+            return false;
+        }
+        match self.vm.release_vcpu() {
+            Ok(released) => released,
+            Err(e) => {
+                tracing::warn!(error = %e, "vm: could not give the vCPU back; keeping it");
+                false
+            }
+        }
+    }
+
+    fn reclaim_hw_context(&mut self, wait: std::time::Duration) -> Result<bool, CpuError> {
+        self.vm
+            .reclaim_vcpu(wait)
+            .map_err(|e| Self::error("reclaim vCPU", e))
+    }
+
     fn mem_reclaim_host_maps(&mut self) -> usize {
         use std::sync::OnceLock;
         use std::sync::atomic::{AtomicU64, Ordering};

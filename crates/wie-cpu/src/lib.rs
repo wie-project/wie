@@ -739,6 +739,25 @@ pub trait CpuEngine: Send {
     /// No-op for pure interpreter backends.
     fn on_thread_switch(&mut self) {}
 
+    /// Give back a scarce per-thread hardware context while this guest thread
+    /// blocks in a host wait, when other threads need one: the `vm` backend's
+    /// Hypervisor.framework vCPU. `true` when it was given back, and the
+    /// caller must then call [`Self::reclaim_hw_context`] on this same host
+    /// thread before touching any register. No-op for backends without one.
+    fn release_hw_context_if_scarce(&mut self) -> bool {
+        false
+    }
+
+    /// Take back what [`Self::release_hw_context_if_scarce`] gave, waiting up
+    /// to `wait`; `Ok(false)` when none was free yet (call again).
+    ///
+    /// # Errors
+    /// The backend could not restore the thread's state.
+    fn reclaim_hw_context(&mut self, wait: std::time::Duration) -> Result<bool, CpuError> {
+        let _ = wait;
+        Ok(true)
+    }
+
     /// Bind this engine to a guest thread's TEB page (the x64 GS segment base).
     ///
     /// WIE is 1:1 — each engine is owned by exactly one guest thread — so the
@@ -961,6 +980,12 @@ impl CpuEngine for Box<dyn CpuEngine> {
     }
     fn on_thread_switch(&mut self) {
         (**self).on_thread_switch();
+    }
+    fn release_hw_context_if_scarce(&mut self) -> bool {
+        (**self).release_hw_context_if_scarce()
+    }
+    fn reclaim_hw_context(&mut self, wait: std::time::Duration) -> Result<bool, CpuError> {
+        (**self).reclaim_hw_context(wait)
     }
     fn set_gs_base(&mut self, base: u64) {
         (**self).set_gs_base(base);
