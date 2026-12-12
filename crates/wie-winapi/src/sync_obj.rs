@@ -125,6 +125,9 @@ pub struct SyncState {
     pub(crate) suspended_spawns: HashMap<u64, PendingSpawn>,
     /// Pending `WaitForMultipleObjects` args, keyed by guest TID of the waiter.
     pub multi_wait: HashMap<u32, MultiWaitRequest>,
+    /// Pending `MsgWaitForMultipleObjects(Ex)` args, keyed by guest TID of the
+    /// waiter (same stash rule as [`Self::multi_wait`]).
+    pub msg_wait: HashMap<u32, MsgWaitRequest>,
     /// Waitable-timer handles → arm generation (see
     /// [`crate::kernel32::waitable_timer`]); the timer body is the handle's event.
     pub waitable_timers: HashMap<u64, Arc<std::sync::atomic::AtomicU64>>,
@@ -194,6 +197,24 @@ pub struct MultiWaitRequest {
     pub timeout_ms: u32,
 }
 
+/// Detached args for one `MsgWaitForMultipleObjects(Ex)` host park.
+///
+/// The handle list may be empty (`nCount == 0`, a pure message wait) — that is
+/// the shape Qt's event dispatcher parks in.
+#[derive(Debug, Clone)]
+pub struct MsgWaitRequest {
+    /// Kernel handles to wait on (possibly empty).
+    pub handles: Vec<u64>,
+    /// Wait for all handles (`MWMO_WAITALL` / non-Ex `fWaitAll`).
+    pub wait_all: bool,
+    /// Timeout in ms (`INFINITE` = forever).
+    pub timeout_ms: u32,
+    /// Requested wake mask (`QS_*`), carried for diagnostics only: WIE treats
+    /// any pending input as qualifying (see
+    /// [`crate::WinApiState::thread_has_pending_message`]).
+    pub wake_mask: u32,
+}
+
 impl SyncState {
     /// Bootstrap empty sync state (primary thread is not a kernel object until needed).
     #[must_use]
@@ -209,6 +230,7 @@ impl SyncState {
             pending_spawns: Vec::new(),
             suspended_spawns: HashMap::new(),
             multi_wait: HashMap::new(),
+            msg_wait: HashMap::new(),
             waitable_timers: HashMap::new(),
             watch_handles: HashMap::new(),
             process_dying: false,
@@ -701,6 +723,11 @@ impl SyncState {
     /// Take the pending `WaitForMultipleObjects` request for `tid`.
     pub fn take_multi_wait(&mut self, tid: u32) -> Option<MultiWaitRequest> {
         self.multi_wait.remove(&tid)
+    }
+
+    /// Take the pending `MsgWaitForMultipleObjects(Ex)` request for `tid`.
+    pub fn take_msg_wait(&mut self, tid: u32) -> Option<MsgWaitRequest> {
+        self.msg_wait.remove(&tid)
     }
 
     /// Signal the event object at `handle`, if that handle is an event.

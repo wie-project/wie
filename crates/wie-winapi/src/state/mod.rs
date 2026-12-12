@@ -1601,6 +1601,60 @@ impl WinApiState {
         self.kernel.sync.wait_targets(handles)
     }
 
+    /// Whether `PeekMessage(PM_NOREMOVE)` on `tid` would return a message now.
+    ///
+    /// Read-only predicate for `MsgWaitForMultipleObjects(Ex)` wait loops: a
+    /// posted message in the thread's sub-queue, a due `SetTimer` timer whose
+    /// `WM_TIMER` synthesis would land in this thread's queue (a window the
+    /// thread owns, or a thread timer — `SetTimer(NULL)` fires into whoever
+    /// peeks), or a pending paint on a visible window the thread owns. It
+    /// deliberately does not fire anything: the guest's next Peek/GetMessage
+    /// does the synthesis, exactly as it would have without the wait.
+    ///
+    /// `QS_*` wake masks are not filtered — any input qualifies (documented
+    /// simplification; Qt passes `QS_ALLINPUT` anyway).
+    #[must_use]
+    pub fn thread_has_pending_message(&self, tid: u32) -> bool {
+        if !self.lock_message_queue().queues.messages(tid).is_empty() {
+            return true;
+        }
+        let Some(window_state) = self.try_window_state() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        let timer_fires_here = |window_handle: crate::handles::Hwnd| {
+            window_handle == crate::handles::Hwnd::NULL
+                || self.window_owner_tid(window_handle) == Some(tid)
+        };
+        window_state
+            .timers
+            .iter()
+            .any(|timer| timer.next_fire <= now && timer_fires_here(timer.window_handle))
+            || window_state
+                .windows
+                .iter()
+                .any(|window| window.owner_tid == tid && window.visible && window.invalidated)
+    }
+
+    /// The earliest `SetTimer` deadline that can produce a message for `tid`
+    /// (same visibility rule as [`Self::thread_has_pending_message`]), if any.
+    ///
+    /// Read under the state lock to bound a MsgWait park slice; never held
+    /// across the park itself.
+    #[must_use]
+    pub fn next_message_timer_deadline(&self, tid: u32) -> Option<std::time::Instant> {
+        let window_state = self.try_window_state()?;
+        window_state
+            .timers
+            .iter()
+            .filter(|timer| {
+                timer.window_handle == crate::handles::Hwnd::NULL
+                    || self.window_owner_tid(timer.window_handle) == Some(tid)
+            })
+            .map(|timer| timer.next_fire)
+            .min()
+    }
+
     /// The saved CPU context for `tid`, while it is not running on the engine.
     #[must_use]
     pub fn saved_thread_context(&self, tid: u32) -> Option<wie_cpu::ThreadContext> {
