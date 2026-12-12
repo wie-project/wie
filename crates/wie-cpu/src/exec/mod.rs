@@ -339,6 +339,11 @@ fn execute_one(
         | Mnemonic::Wait
         | Mnemonic::Endbr64
         | Mnemonic::Endbr32
+        // CET shadow-stack hint NOPs: no CET, so the register is untouched.
+        | Mnemonic::Rdsspd
+        | Mnemonic::Rdsspq
+        | Mnemonic::Incsspd
+        | Mnemonic::Incsspq
         | Mnemonic::Out
         | Mnemonic::Outsb
         | Mnemonic::Outsw
