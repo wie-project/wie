@@ -123,6 +123,7 @@ pub(crate) fn winapi_state_default() -> WinApiState {
             stdin_cursor: 0,
             stdin_mode: GuestStdinMode::InjectOnly,
             cached_streams: HashMap::new(),
+            file_views: HashMap::new(),
         },
         process: ProcessState {
             process_id: wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
