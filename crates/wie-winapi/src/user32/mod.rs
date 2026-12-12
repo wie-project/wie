@@ -1148,6 +1148,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "tounicodeex",
     "unhookwinevent",
     "updatelayeredwindow",
+    "updatelayeredwindowindirect",
     "windowfrompoint",
     // Touch and pointer input (Qt resolves them at startup) and two opt-ins.
     "enablenonclientdpiscaling",
@@ -1404,7 +1405,9 @@ pub fn dispatch_user32_extra(
         "setwineventhook" => Ok(Some(stubs::handle_set_win_event_hook(ctx)?)),
         "tounicodeex" => Ok(Some(stubs::handle_to_unicode_ex(ctx)?)),
         "unhookwinevent" => Ok(Some(stubs::handle_unhook_win_event(ctx)?)),
-        "updatelayeredwindow" => Ok(Some(stubs::handle_update_layered_window(ctx)?)),
+        "updatelayeredwindow" | "updatelayeredwindowindirect" => {
+            Ok(Some(stubs::handle_update_layered_window(ctx)?))
+        }
         "windowfrompoint" => Ok(Some(stubs::handle_window_from_point(ctx)?)),
         _ => charfmt::dispatch_charfmt(ctx, name),
     }
