@@ -416,11 +416,15 @@ impl super::RuntimeSession {
             st.wake_hub()
         });
         let heap = Arc::clone(&process.shared_heap);
+        // A `kill` of the host must not drop the file data a session holds:
+        // the hooks make every session unwind and flush first.
+        wie_winapi::port::install_termination_hooks();
         Ok(Self {
             process,
             backend,
             heap,
             wake_hub,
+            live: wie_winapi::port::LiveSession::register(),
             entry_point_va,
             initial_rsp,
             next_api_index: 0,

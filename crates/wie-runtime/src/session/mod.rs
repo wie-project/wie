@@ -100,6 +100,9 @@ pub struct RuntimeSession {
     /// run loop parks the primary thread's inbox through it without taking
     /// the WinAPI state lock (Painpoint 1).
     wake_hub: wie_winapi::port::WakeHub,
+    /// Counts this session until it has flushed its file data for a
+    /// termination signal (or ended); the signal waits on the count.
+    live: wie_winapi::port::LiveSession,
     entry_point_va: GuestVa,
     initial_rsp: GuestStackPtr,
     next_api_index: usize,

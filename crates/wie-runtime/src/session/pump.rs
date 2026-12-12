@@ -18,6 +18,10 @@ use std::sync::Arc;
 
 use crate::mt_runtime::OrderedState;
 use std::time::Instant;
+
+/// How long a session that flushed for a termination signal waits for its
+/// in-process peers; the signal watcher's own deadline bounds the whole exit.
+const TERMINATION_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 use wie_cpu::CpuError;
 use wie_winapi::port::{
     DLL_PROCESS_ATTACH, DueTimer, DueTimerKind, GuestCallbackRequest, HostParkReason,
@@ -1630,6 +1634,13 @@ impl super::RuntimeSession {
             // between-quanta flag. `HostInterrupt` is the right termination: the
             // document's meaning is "the HOST stopped the session", not "a guest
             // exit code".
+            // A termination signal: every session (in-process children too)
+            // stops here, so none can be relied on to consume a one-shot flag.
+            if wie_winapi::port::terminating() {
+                termination = EntryTraceTermination::HostInterrupt;
+                break 'outer;
+            }
+
             if wie_winapi::port::take_host_stop() {
                 tracing::info!(target: "wiegui", "host stop requested; unwinding the session");
                 termination = EntryTraceTermination::HostInterrupt;
@@ -1912,9 +1923,15 @@ impl super::RuntimeSession {
                             // park, not after it: sleep is the guest giving up
                             // the CPU, so a spawn waiting on it may as well run.
                             drop(self.process.drain_spawns());
+                            // A host stop or termination signal cuts the sleep
+                            // short so the pump's boundary check can take it;
+                            // `Sleep(INFINITE)` would otherwise hold it forever.
                             crate::quantum::sleep_unless(
                                 wie_winapi::port::sleep_park_duration(milliseconds),
-                                || self.process.with_winapi_ref(winapi_is_dying),
+                                || {
+                                    wie_winapi::port::session_stop_pending()
+                                        || self.process.with_winapi_ref(winapi_is_dying)
+                                },
                             );
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
@@ -2017,6 +2034,17 @@ impl super::RuntimeSession {
         // loop; only after dropping it can we write.
         if self.profile_enabled {
             self.profile.add_idle_residency_ns(park_residency_ns);
+        }
+
+        // A termination signal ends the host process once every session has
+        // flushed: write this one's views and buffered files now, wait for the
+        // others, then die by the signal itself.
+        if wie_winapi::port::terminating() {
+            self.process
+                .with_mut(|engine, state| state.flush_files_at_exit(engine));
+            self.live.release();
+            wie_winapi::port::wait_for_sessions_flushed(TERMINATION_FLUSH_WAIT);
+            wie_winapi::port::finish_termination();
         }
 
         // Terminal session stops (guest exit / host interrupt / diagnostics)
