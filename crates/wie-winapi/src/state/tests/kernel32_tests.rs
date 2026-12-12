@@ -1345,6 +1345,7 @@ fn test_lock_file_ex_reports_conflicts_and_releases() {
         host_dirty: false,
         delete_on_close: false,
         null_device: false,
+        host_id: None,
     };
     let second = crate::OpenGuestFile {
         handle: lock_second,
