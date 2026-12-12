@@ -725,34 +725,80 @@ pub fn handle_backup_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         return ctx.finish(1);
     }
     let to_write_usize = usize::try_from(to_write).unwrap_or(0);
-    let is_written = match state.file_io.open_files.get_mut(&handle) {
+    let mut chunk = vec![0_u8; to_write_usize];
+    engine.mem_read(buf, &mut chunk)?;
+    // The buffer is a `WIN32_STREAM_ID` header followed by the stream data;
+    // only the data belongs in the file, written at the file pointer. A buffer
+    // that does not carry a well-formed standard-stream header keeps the legacy
+    // raw-bytes behavior. 20 = the four fixed header fields (two DWORDs, the
+    // LARGE_INTEGER Size, dwStreamNameSize); the name, if any, precedes the data.
+    const STREAM_ID_HEADER: usize = 20;
+    let stream_id = u32::from_le_bytes(
+        chunk
+            .get(..4)
+            .and_then(|b| b.try_into().ok())
+            .unwrap_or([0; 4]),
+    );
+    let stream_size = u64::from_le_bytes(
+        chunk
+            .get(8..16)
+            .and_then(|b| b.try_into().ok())
+            .unwrap_or([0; 8]),
+    );
+    let name_size = u32::from_le_bytes(
+        chunk
+            .get(16..20)
+            .and_then(|b| b.try_into().ok())
+            .unwrap_or([0; 4]),
+    );
+    let data_start = STREAM_ID_HEADER.saturating_add(usize::try_from(name_size).unwrap_or(0));
+    let data_end = data_start.saturating_add(usize::try_from(stream_size).unwrap_or(0));
+    // Stream IDs 1..=9 are BACKUP_DATA .. BACKUP_SPARSE_BLOCK, the streams a
+    // real restore carries; anything else is not a stream header.
+    let is_stream =
+        chunk.len() >= STREAM_ID_HEADER && data_end <= chunk.len() && (1..=9).contains(&stream_id);
+    let data: &[u8] = if is_stream {
+        &chunk[data_start..data_end]
+    } else {
+        &chunk[..]
+    };
+    let restored = u64::try_from(data.len()).unwrap_or(0);
+    let (is_written, path, cursor_before) = match state.file_io.open_files.get_mut(&handle) {
         Some(file) => {
-            let mut chunk = vec![0_u8; to_write_usize];
-            engine.mem_read(buf, &mut chunk)?;
-            let cursor_usize = usize::try_from(file.cursor).unwrap_or(0);
+            let path = file.path.clone();
+            let cursor_before = file.cursor;
+            let cursor_usize = usize::try_from(cursor_before).unwrap_or(0);
             // Extend the file bytes if needed.
-            if cursor_usize.saturating_add(to_write_usize) > file.bytes.len() {
-                file.bytes
-                    .resize(cursor_usize.saturating_add(to_write_usize), 0);
+            let end = cursor_usize.saturating_add(data.len());
+            if end > file.bytes.len() {
+                file.bytes.resize(end, 0);
             }
-            if let Some(dst) = file
-                .bytes
-                .get_mut(cursor_usize..cursor_usize.saturating_add(to_write_usize))
-            {
-                dst.copy_from_slice(&chunk);
+            if let Some(dst) = file.bytes.get_mut(cursor_usize..end) {
+                dst.copy_from_slice(data);
             }
             // Buffered bytes mutated: the close-time host write-back is
             // required for this handle.
             file.host_dirty = true;
-            file.cursor = file.cursor.saturating_add(to_write);
+            // The file pointer advances by the restored data, not by the
+            // header bytes the buffer also carried.
+            file.cursor = cursor_before.saturating_add(restored);
             if written_va != 0 {
                 write_guest_u32(engine, written_va, u32::try_from(to_write).unwrap_or(0))?;
             }
-            true
+            (true, Some(path), cursor_before)
         }
-        None => false,
+        None => (false, None, 0),
     };
     if is_written {
+        // The other handles and the mapped views of this file are the same
+        // bytes on Windows; WIE's are copies, so the write is mirrored into
+        // them — the same chain a WriteFile through this handle runs.
+        super::coherence::mirror_to_siblings(state, handle, Some((cursor_before, data)));
+        super::coherence::publish_sibling_sizes(engine, state, handle);
+        if let Some(path) = &path {
+            let host_id = find_open_file(state, handle).and_then(|file| file.host_id);
+            super::coherence::refresh_views(engine, state, (host_id, path), cursor_before, data)?;
+        }
         // Push the new bytes/cursor into the guest-I/O arena before any guest read.
         let _ = crate::guest_io_host::sync_slot_from_host(engine, state, handle).ok();
     }
