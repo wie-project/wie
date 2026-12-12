@@ -602,26 +602,149 @@ pub fn handle_keybd_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 pub fn handle_map_virtual_key_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     crate::user32::input::handle_map_virtual_key_a(ctx)
 }
-/// Handles `USER32.dll!MsgWaitForMultipleObjects` — same wait semantics as
-/// `WaitForMultipleObjects` (the message-wait flag is accepted and ignored).
+/// Win32 `ERROR_INVALID_HANDLE`.
+const ERROR_INVALID_HANDLE: u32 = 6;
+/// Win32 `MWMO_WAITALL` (`MsgWaitForMultipleObjectsEx` `dwFlags`).
+const MWMO_WAITALL: u32 = 0x1;
+
+/// Handles `USER32.dll!MsgWaitForMultipleObjects` — a real wait that returns
+/// when a handle is signaled, a message is available for the calling thread,
+/// or the timeout expires.
+///
+/// Argument layout (differs from the Ex variant): `nCount`, `pHandles`,
+/// `fWaitAll` (R8), `dwMilliseconds` (R9), `dwWakeMask` (stack slot 4). The
+/// wake mask is accepted and not filtered — any pending input qualifies (see
+/// [`WinApiState::thread_has_pending_message`]).
 pub fn handle_msg_wait_for_multiple_objects(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    crate::kernel32::handle_wait_for_multiple_objects(ctx)
+    let engine = &mut *ctx.engine;
+    let count = crate::kernel32::low_u32(engine.read_rcx()?, "MsgWaitForMultipleObjects count")?;
+    let handles_va = engine.read_rdx()?;
+    let wait_all = (engine.read_r8()? & 0xffff_ffff) != 0;
+    let timeout_raw = engine.read_r9()?;
+    let timeout_ms = u32::try_from(timeout_raw & u64::from(u32::MAX)).unwrap_or(0);
+    // 5th argument (dwWakeMask); an unreadable slot degrades to 0.
+    let wake_mask = crate::win64_args::arg(engine, 4)
+        .map(|raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0))
+        .unwrap_or(0);
+    msg_wait_common(
+        ctx,
+        count,
+        handles_va,
+        wait_all,
+        timeout_ms,
+        wake_mask,
+        "MsgWaitForMultipleObjects",
+    )
 }
-/// Handles `USER32.dll!MsgWaitForMultipleObjectsEx`.
+/// Handles `USER32.dll!MsgWaitForMultipleObjectsEx` — same wait as
+/// [`handle_msg_wait_for_multiple_objects`] with the Ex argument layout.
 ///
-/// Its first four arguments sit exactly where `MsgWaitForMultipleObjects` puts
-/// them — `nCount`, `pHandles`, `dwMilliseconds`, `dwWakeMask` — and only the
-/// fifth (`dwFlags`, a stack argument) is extra, so this is the same wait. The
-/// wake mask and the `MWMO_*` flags decide WHICH message interrupts the wait;
-/// this runtime never wakes a parked wait on a message (see the arm above), so
-/// they are read and ignored, and the answer matches that arm by construction.
+/// Layout: `nCount` (RCX), `pHandles` (RDX), `dwMilliseconds` (R8),
+/// `dwWakeMask` (R9), `dwFlags` (stack slot 4). `MWMO_WAITALL` maps to
+/// wait-all; `MWMO_ALERTABLE` is ignored (WIE has no APC queue — nothing can
+/// ever be pending); `MWMO_INPUTAVAILABLE` is moot because WIE's message
+/// availability check does not track "seen" messages.
 pub fn handle_msg_wait_for_multiple_objects_ex(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    crate::user32::handle_msg_wait_for_multiple_objects(ctx)
+    let engine = &mut *ctx.engine;
+    let count = crate::kernel32::low_u32(engine.read_rcx()?, "MsgWaitForMultipleObjectsEx count")?;
+    let handles_va = engine.read_rdx()?;
+    let timeout_raw = engine.read_r8()?;
+    let timeout_ms = u32::try_from(timeout_raw & u64::from(u32::MAX)).unwrap_or(0);
+    let wake_mask = u32::try_from(engine.read_r9()? & u64::from(u32::MAX)).unwrap_or(0);
+    let flags = crate::win64_args::arg(engine, 4)
+        .map(|raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0))
+        .unwrap_or(0);
+    msg_wait_common(
+        ctx,
+        count,
+        handles_va,
+        flags & MWMO_WAITALL != 0,
+        timeout_ms,
+        wake_mask,
+        "MsgWaitForMultipleObjectsEx",
+    )
 }
+
+/// Shared body of both `MsgWaitForMultipleObjects` variants.
+///
+/// Check order mirrors Windows: satisfied handles first, then an available
+/// message for the calling thread, then the zero-timeout answer; anything
+/// else stashes the request and hands the park to the runtime
+/// ([`crate::HostParkReason::MsgWaitMultiple`]), which re-checks without
+/// holding the WinAPI state lock.
+fn msg_wait_common(
+    ctx: &mut HandlerContext<'_>,
+    count: u32,
+    handles_va: u64,
+    wait_all: bool,
+    timeout_ms: u32,
+    wake_mask: u32,
+    api_name: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let count_usize = usize::try_from(count).unwrap_or(usize::MAX);
+    // MsgWait's limit is MAXIMUM_WAIT_OBJECTS - 1 (one index is the
+    // message-ready result).
+    if count_usize > crate::MAXIMUM_WAIT_OBJECTS - 1 || (count > 0 && handles_va == 0) {
+        state.process.last_error = ERROR_INVALID_PARAMETER;
+        return crate::kernel32::ret_u64(engine, u64::from(crate::WAIT_FAILED), api_name);
+    }
+
+    let mut handles = Vec::with_capacity(count_usize);
+    for i in 0..count {
+        let handle_va = handles_va.wrapping_add(u64::from(i).wrapping_mul(8));
+        handles.push(crate::guest_memory::read_u64(engine, handle_va)?);
+    }
+
+    // Fast path: a handle already satisfied (no host park). An empty handle
+    // list is valid here — the message check below answers it.
+    if !handles.is_empty() {
+        let Some(targets) = state.kernel.sync.wait_targets(&handles) else {
+            state.process.last_error = ERROR_INVALID_HANDLE;
+            return crate::kernel32::ret_u64(engine, u64::from(crate::WAIT_FAILED), api_name);
+        };
+        let result = crate::wait_multiple(&targets, wait_all, 0);
+        if result != crate::WAIT_TIMEOUT {
+            state.process.last_error = 0;
+            return crate::kernel32::ret_u64(engine, u64::from(result), api_name);
+        }
+    }
+
+    // A message the caller's next PeekMessage(PM_NOREMOVE) would return.
+    let tid = state.kernel.threads.current_tid();
+    if state.thread_has_pending_message(tid) {
+        state.process.last_error = 0;
+        return crate::kernel32::ret_u64(engine, u64::from(crate::WAIT_OBJECT_0 + count), api_name);
+    }
+
+    if timeout_ms == 0 {
+        state.process.last_error = 0;
+        return crate::kernel32::ret_u64(engine, u64::from(crate::WAIT_TIMEOUT), api_name);
+    }
+
+    // Stash args per waiter TID; the park reason stays small/Copy. The park
+    // never blocks under the shared WinAPI state lock (CLAUDE.md: threading
+    // is 1:1 — the lock would stall every other host thread).
+    state.kernel.sync.msg_wait.insert(
+        tid,
+        crate::sync_obj::MsgWaitRequest {
+            handles,
+            wait_all,
+            timeout_ms,
+            wake_mask,
+        },
+    );
+    Err(crate::WinApiControlSignal::HostPark {
+        reason: crate::HostParkReason::MsgWaitMultiple,
+    }
+    .into())
+}
+
 /// Handles `USER32.dll!PostThreadMessageW` — posts to the target thread's own
 /// message queue (`NULL` HWND: a thread message, so no window owner applies).
 ///
@@ -1177,10 +1300,11 @@ pub fn handle_map_window_points(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{
-        ERROR_INSUFFICIENT_BUFFER, FAKE_DESKTOP_HANDLE, FAKE_WINDOW_STATION_HANDLE, UOI_NAME,
-        UOI_TYPE, handle_close_desktop, handle_close_window_station, handle_create_window_station,
-        handle_get_class_info_ex_w, handle_get_class_info_w, handle_get_process_window_station,
-        handle_get_thread_desktop, handle_get_user_object_information_w,
+        ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+        FAKE_DESKTOP_HANDLE, FAKE_WINDOW_STATION_HANDLE, UOI_NAME, UOI_TYPE, handle_close_desktop,
+        handle_close_window_station, handle_create_window_station, handle_get_class_info_ex_w,
+        handle_get_class_info_w, handle_get_process_window_station, handle_get_thread_desktop,
+        handle_get_user_object_information_w, handle_msg_wait_for_multiple_objects,
         handle_msg_wait_for_multiple_objects_ex, handle_set_thread_desktop,
     };
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
@@ -1375,6 +1499,313 @@ mod tests {
             WAIT_TIMEOUT,
             "a zero timeout on an unsignaled event is WAIT_TIMEOUT"
         );
+    }
+
+    /// Run one of the two MsgWait handlers with full register control; the
+    /// caller owns the engine (so pre-written handle memory survives) and
+    /// passes it in.
+    #[allow(clippy::too_many_arguments)]
+    fn msg_wait_call(
+        state: &mut WinApiState,
+        engine: &mut wie_cpu::IcedCpu,
+        handler: MsgWaitHandler,
+        count: u64,
+        handles_va: u64,
+        arg3: u64,
+        arg4: u64,
+        stack_arg: u64,
+    ) -> anyhow::Result<u64> {
+        engine.write_rcx(count).expect("nCount");
+        engine.write_rdx(handles_va).expect("pHandles");
+        engine.write_r8(arg3).expect("arg 3");
+        engine.write_r9(arg4).expect("arg 4");
+        engine.write_rsp(STACK_TOP).expect("rsp");
+        engine
+            .mem_write(STACK_TOP + 0x28, &stack_arg.to_le_bytes())
+            .expect("5th argument");
+        Ok(handler(&mut HandlerContext::new(engine, test_environment(), state))?.return_value)
+    }
+
+    /// Which MsgWait handler to drive (the two argument layouts).
+    type MsgWaitHandler = fn(&mut HandlerContext<'_>) -> anyhow::Result<crate::WinApiHandlerResult>;
+
+    /// `nCount == 0` with a zero timeout on an empty queue is a legitimate
+    /// `WAIT_TIMEOUT` — the regression that made Qt busy-poll was answering
+    /// `WAIT_FAILED` here.
+    #[test]
+    fn msg_wait_with_no_handles_and_zero_timeout_is_wait_timeout() {
+        let mut state = test_state_with_bump_heap();
+        let mut engine = test_engine();
+        let ex = msg_wait_call(
+            &mut state,
+            &mut engine,
+            handle_msg_wait_for_multiple_objects_ex,
+            0,
+            0,
+            0,      // dwMilliseconds
+            0x1cff, // QS_ALLINPUT
+            0x6,    // MWMO_ALERTABLE | MWMO_INPUTAVAILABLE
+        )
+        .expect("MsgWaitForMultipleObjectsEx");
+        assert_eq!(ex, WAIT_TIMEOUT, "nCount=0 + timeout 0 is WAIT_TIMEOUT");
+        assert_eq!(state.process.last_error, 0);
+    }
+
+    /// A message already queued for the calling thread answers
+    /// `WAIT_OBJECT_0 + nCount` — for `nCount == 0`, plain `WAIT_OBJECT_0`.
+    #[test]
+    fn msg_wait_returns_message_ready_for_a_posted_thread_message() {
+        let mut state = test_state_with_bump_heap();
+        state
+            .post_message(crate::handles::Hwnd::NULL, 0x0400, 0, 0)
+            .expect("post a thread message");
+        let mut engine = test_engine();
+        let ex = msg_wait_call(
+            &mut state,
+            &mut engine,
+            handle_msg_wait_for_multiple_objects_ex,
+            0,
+            0,
+            0,
+            0x1cff,
+            0,
+        )
+        .expect("MsgWaitForMultipleObjectsEx");
+        assert_eq!(ex, WAIT_OBJECT_0, "a queued message is WAIT_OBJECT_0 + 0");
+    }
+
+    /// Nothing ready and `INFINITE` left to wait: the handler parks through
+    /// the runtime, stashing the full request keyed by the calling TID.
+    #[test]
+    fn msg_wait_with_nothing_ready_and_infinite_timeout_parks() {
+        let mut state = test_state_with_bump_heap();
+        let mut engine = test_engine();
+        let park_err = msg_wait_call(
+            &mut state,
+            &mut engine,
+            handle_msg_wait_for_multiple_objects_ex,
+            0,
+            0,
+            u64::from(u32::MAX), // dwMilliseconds = INFINITE
+            0x1cff,
+            0,
+        )
+        .expect_err("an infinite empty wait must park");
+        let Some(crate::WinApiControlSignal::HostPark {
+            reason: crate::HostParkReason::MsgWaitMultiple,
+        }) = park_err.downcast_ref()
+        else {
+            panic!("expected HostParkReason::MsgWaitMultiple, got {park_err:?}");
+        };
+        let tid = state.kernel.threads.current_tid();
+        let request = state
+            .kernel
+            .sync
+            .msg_wait
+            .get(&tid)
+            .expect("the request is stashed for the waiter");
+        assert!(request.handles.is_empty());
+        assert_eq!(request.timeout_ms, u32::MAX);
+        assert_eq!(request.wake_mask, 0x1cff);
+    }
+
+    /// A message queued for ANOTHER thread does not qualify: queues are
+    /// per-thread, and waking on someone else's message would turn the wait
+    /// into a poll.
+    #[test]
+    fn msg_wait_ignores_messages_addressed_to_another_thread() {
+        let mut state = test_state_with_bump_heap();
+        const OTHER_TID: u32 = 0x4242;
+        state
+            .lock_message_queue()
+            .push_to(OTHER_TID, crate::handles::Hwnd::NULL, 0x0400, 0, 0)
+            .expect("post to another thread's queue");
+        let mut engine = test_engine();
+        let park_err = msg_wait_call(
+            &mut state,
+            &mut engine,
+            handle_msg_wait_for_multiple_objects_ex,
+            0,
+            0,
+            u64::from(u32::MAX),
+            0x1cff,
+            0,
+        )
+        .expect_err("another thread's message must not wake this wait");
+        assert!(matches!(
+            park_err.downcast_ref::<crate::WinApiControlSignal>(),
+            Some(crate::WinApiControlSignal::HostPark {
+                reason: crate::HostParkReason::MsgWaitMultiple,
+            })
+        ));
+    }
+
+    /// Wait-any reports the SIGNALED handle's index, not the first slot.
+    #[test]
+    fn msg_wait_reports_the_signaled_handles_index() {
+        let mut state = test_state_with_bump_heap();
+        let (first, _object) = state.kernel.sync.register_event(true, false);
+        let (second, _object) = state.kernel.sync.register_event(true, true);
+        let mut engine = test_engine();
+        engine
+            .mem_write(HANDLES_BUF, &first.to_le_bytes())
+            .expect("write handle 0");
+        engine
+            .mem_write(HANDLES_BUF + 8, &second.to_le_bytes())
+            .expect("write handle 1");
+        let ex = msg_wait_call(
+            &mut state,
+            &mut engine,
+            handle_msg_wait_for_multiple_objects_ex,
+            2,
+            HANDLES_BUF,
+            0,
+            0,
+            0,
+        )
+        .expect("MsgWaitForMultipleObjectsEx");
+        assert_eq!(ex, WAIT_OBJECT_0 + 1, "WAIT_OBJECT_0 + index of the signal");
+    }
+
+    /// `MWMO_WAITALL` arrives in the STACK argument and flips the wait to
+    /// wait-all: with one signaled and one unsignaled event, wait-any answers
+    /// `WAIT_OBJECT_0` while `MWMO_WAITALL` answers `WAIT_TIMEOUT`.
+    #[test]
+    fn ex_variant_reads_mwmo_waitall_from_the_stack_argument() {
+        let mut state = test_state_with_bump_heap();
+        let (signaled, _object) = state.kernel.sync.register_event(true, true);
+        let (unsignaled, _object) = state.kernel.sync.register_event(true, false);
+        let mut engine = test_engine();
+        engine
+            .mem_write(HANDLES_BUF, &signaled.to_le_bytes())
+            .expect("write handle 0");
+        engine
+            .mem_write(HANDLES_BUF + 8, &unsignaled.to_le_bytes())
+            .expect("write handle 1");
+        let wait_any = msg_wait_call(
+            &mut state,
+            &mut engine,
+            handle_msg_wait_for_multiple_objects_ex,
+            2,
+            HANDLES_BUF,
+            0, // dwMilliseconds
+            0,
+            0, // no MWMO_WAITALL
+        )
+        .expect("wait-any");
+        assert_eq!(wait_any, WAIT_OBJECT_0);
+        let wait_all = msg_wait_call(
+            &mut state,
+            &mut engine,
+            handle_msg_wait_for_multiple_objects_ex,
+            2,
+            HANDLES_BUF,
+            0,
+            0,
+            0x1, // MWMO_WAITALL
+        )
+        .expect("MWMO_WAITALL");
+        assert_eq!(wait_all, WAIT_TIMEOUT, "one unsignaled handle blocks all");
+    }
+
+    /// Non-Ex layout: `fWaitAll` comes from R8 and `dwMilliseconds` from R9,
+    /// with the wake mask on the stack — the reverse of the Ex variant.
+    #[test]
+    fn non_ex_variant_reads_fwait_all_and_timeout_from_their_own_slots() {
+        let mut state = test_state_with_bump_heap();
+        let (signaled, _object) = state.kernel.sync.register_event(true, true);
+        let (unsignaled, _object) = state.kernel.sync.register_event(true, false);
+        let mut engine = test_engine();
+        engine
+            .mem_write(HANDLES_BUF, &signaled.to_le_bytes())
+            .expect("write handle 0");
+        engine
+            .mem_write(HANDLES_BUF + 8, &unsignaled.to_le_bytes())
+            .expect("write handle 1");
+        let stack_mask = 0x1cff;
+        // R8 = fWaitAll = 0, R9 = dwMilliseconds = 0: wait-any succeeds.
+        let wait_any = msg_wait_call(
+            &mut state,
+            &mut engine,
+            handle_msg_wait_for_multiple_objects,
+            2,
+            HANDLES_BUF,
+            0,
+            0,
+            stack_mask,
+        )
+        .expect("non-Ex wait-any");
+        assert_eq!(wait_any, WAIT_OBJECT_0);
+        // R8 = fWaitAll = 1: the unsignaled second handle blocks.
+        let wait_all = msg_wait_call(
+            &mut state,
+            &mut engine,
+            handle_msg_wait_for_multiple_objects,
+            2,
+            HANDLES_BUF,
+            1,
+            0,
+            stack_mask,
+        )
+        .expect("non-Ex wait-all");
+        assert_eq!(wait_all, WAIT_TIMEOUT);
+        // The stack slot is the wake MASK, not a timeout: a nonzero value
+        // there with a zero R9 timeout still answers WAIT_TIMEOUT, not an
+        // infinite park.
+        let masked = msg_wait_call(
+            &mut state,
+            &mut engine,
+            handle_msg_wait_for_multiple_objects,
+            0,
+            0,
+            0,
+            0,
+            stack_mask,
+        )
+        .expect("non-Ex empty wait");
+        assert_eq!(masked, WAIT_TIMEOUT);
+    }
+
+    /// More than `MAXIMUM_WAIT_OBJECTS - 1` handles is `WAIT_FAILED` +
+    /// `ERROR_INVALID_PARAMETER` (one index is reserved for the
+    /// message-ready result).
+    #[test]
+    fn msg_wait_rejects_more_than_63_handles() {
+        let mut state = test_state_with_bump_heap();
+        let mut engine = test_engine();
+        let ex = msg_wait_call(
+            &mut state,
+            &mut engine,
+            handle_msg_wait_for_multiple_objects_ex,
+            64,
+            HANDLES_BUF,
+            0,
+            0,
+            0,
+        )
+        .expect("MsgWaitForMultipleObjectsEx");
+        assert_eq!(ex, u64::from(crate::WAIT_FAILED));
+        assert_eq!(state.process.last_error, ERROR_INVALID_PARAMETER);
+    }
+
+    /// An unknown handle is `WAIT_FAILED` + `ERROR_INVALID_HANDLE`.
+    #[test]
+    fn msg_wait_rejects_an_unknown_handle() {
+        let mut state = test_state_with_bump_heap();
+        let mut engine = test_engine();
+        let ex = msg_wait_call(
+            &mut state,
+            &mut engine,
+            handle_msg_wait_for_multiple_objects_ex,
+            1,
+            HANDLES_BUF, // never written: reads back 0 (not a live handle)
+            0,
+            0,
+            0,
+        )
+        .expect("MsgWaitForMultipleObjectsEx");
+        assert_eq!(ex, u64::from(crate::WAIT_FAILED));
+        assert_eq!(state.process.last_error, ERROR_INVALID_HANDLE);
     }
 
     /// Read a `u32` out of the guest at `va`.
