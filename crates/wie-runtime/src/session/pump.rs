@@ -1689,6 +1689,10 @@ impl super::RuntimeSession {
                     break 'outer;
                 }
                 Step::Park(reason) => {
+                    // Under vCPU pressure the primary lends its vCPU while it
+                    // blocks, as a worker does (`mt_runtime`'s park arm).
+                    let lent =
+                        crate::quantum::release_before_park(&mut *self.process.engine, &reason);
                     if crate::knobs::mt_debug() {
                         match reason {
                             HostParkReason::WaitObject { handle, timeout_ms } => {
@@ -2020,6 +2024,37 @@ impl super::RuntimeSession {
                                 });
                             });
                             hooks.charged_api = hooks.charged_api.saturating_add(1);
+                        }
+                    }
+                    // Lent above: take a vCPU back before guest code runs.
+                    // None will come if the process is ending; the session
+                    // ends with it instead.
+                    if lent {
+                        let process = &mut self.process;
+                        let winapi = &process.shared_winapi;
+                        let stats = &process.lock_wait_stats;
+                        let reclaimed = crate::quantum::reclaim_after_park(
+                            &mut *process.engine,
+                            primary_tid,
+                            &mut || {
+                                wie_winapi::port::session_stop_pending()
+                                    || crate::mt_runtime::lock_wait(winapi, stats)
+                                        .is_process_dying()
+                            },
+                        );
+                        if !matches!(reclaimed, Ok(crate::quantum::Reclaim::Ready)) {
+                            if let Err(error) = &reclaimed {
+                                tracing::warn!(%error, "primary thread lost its vCPU");
+                            }
+                            let code = crate::mt_runtime::lock_wait(winapi, stats)
+                                .worker_exit_code()
+                                .unwrap_or(1);
+                            termination = if wie_winapi::port::session_stop_pending() {
+                                EntryTraceTermination::HostInterrupt
+                            } else {
+                                EntryTraceTermination::ExitProcess { code }
+                            };
+                            break 'outer;
                         }
                     }
                 }
