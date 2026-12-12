@@ -502,6 +502,11 @@ pub fn handle_terminate_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
         return Err(crate::WinApiControlSignal::TerminateProcess { code }.into());
     }
     if let Some(child) = state.kernel.sync.process_by_handle(handle) {
+        // A real handle to this process (`OpenProcess(GetCurrentProcessId())`)
+        // ends it, as the pseudohandle does.
+        if child.pid == state.process.process_id {
+            return Err(crate::WinApiControlSignal::TerminateProcess { code }.into());
+        }
         child.finish(code);
         state.process.last_error = 0;
         return ctx.finish(1);
@@ -1409,17 +1414,23 @@ pub fn handle_open_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let _desired_access = engine.read_rcx()?;
-    let _inherit_handle = engine.read_rdx()?;
+    let inherit = engine.read_rdx()? & 0xffff_ffff != 0;
     let pid_raw = engine.read_r8()?;
     let pid = u32::try_from(pid_raw & 0xffff_ffff).unwrap_or(u32::MAX);
-    if pid == state.process.process_id {
-        // The current process's own pid → the (HANDLE)-1 pseudohandle.
-        state.process.last_error = 0;
-        return ctx.finish(u64::MAX);
-    }
     // A handle of the opener's own, not the creator's: see
     // `SyncState::open_process` for why one close must not drop the other.
     if let Some(handle) = state.kernel.sync.open_process(pid) {
+        state.ipc().set_inheritable(handle, inherit);
+        state.process.last_error = 0;
+        return ctx.finish(handle);
+    }
+    // The current process's own pid: a real handle, not the `(HANDLE)-1`
+    // pseudohandle — a caller may hand it to a child (Crashpad passes its
+    // handler the client's process handle on the command line, and the
+    // handler rejects `-1`). The object lives as long as this session.
+    if pid == state.process.process_id {
+        let (handle, _object) = state.kernel.sync.register_process(pid);
+        state.ipc().set_inheritable(handle, inherit);
         state.process.last_error = 0;
         return ctx.finish(handle);
     }
@@ -1433,6 +1444,7 @@ pub fn handle_open_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     // child's behalf.
     if state.process.parent_process_id != 0 && pid == state.process.parent_process_id {
         let (handle, _object) = state.kernel.sync.register_process(pid);
+        state.ipc().set_inheritable(handle, inherit);
         state.process.last_error = 0;
         return ctx.finish(handle);
     }
