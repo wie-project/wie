@@ -2938,7 +2938,7 @@ fn handle_getnameinfo_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     getnameinfo_common(ctx, NameEncoding::Wide)
 }
 
-/// `int WSAIoctl(...)` — handles `FIONBIO`; rejects unknown extension ioctls cleanly.
+/// `int WSAIoctl(...)` — handles `FIONBIO` and `SIO_ADDRESS_LIST_SORT`; rejects unknown extension ioctls cleanly.
 fn handle_wsa_ioctl(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let sock = ctx.engine.read_rcx()?;
     let code = low_u32(ctx.engine.read_rdx()?, "WSAIoctl code")?;
@@ -2974,8 +2974,55 @@ fn handle_wsa_ioctl(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
         ctx.state.set_last_error(WSAENOTSOCK);
         return finish(&mut *ctx.engine, SOCKET_ERROR);
     }
+    if code == SIO_ADDRESS_LIST_SORT {
+        return address_list_sort(ctx, in_buf, out_bytes_ptr);
+    }
     ctx.state.set_last_error(WSAEOPNOTSUPP);
     finish(&mut *ctx.engine, SOCKET_ERROR)
+}
+
+/// `SIO_ADDRESS_LIST_SORT` (`ws2ipdef.h`, `_WSAIORW(IOC_WS2, 25)`).
+const SIO_ADDRESS_LIST_SORT: u32 = 0xC800_0019;
+/// `SOCKET_ADDRESS_LIST` header: `INT iAddressCount`, padded to the 8-byte
+/// alignment of the `SOCKET_ADDRESS` array that follows.
+const SOCKET_ADDRESS_LIST_HEADER: u64 = 8;
+/// `SOCKET_ADDRESS` (x64): `LPSOCKADDR` + `INT` + padding.
+const SOCKET_ADDRESS_SIZE: u64 = 16;
+
+/// Answers `SIO_ADDRESS_LIST_SORT` by keeping the caller's order: WIE has no
+/// routing table to rank destinations by (RFC 6724), and the given order is
+/// the resolver's, which is a valid answer. Chromium's DNS sorter fails every
+/// lookup's sort without it.
+fn address_list_sort(
+    ctx: &mut HandlerContext<'_>,
+    in_buf: u64,
+    out_bytes_ptr: u64,
+) -> Result<WinApiHandlerResult> {
+    let in_len = ctx.engine.read_r9()? & u64::from(u32::MAX);
+    let out_buf = arg(&mut *ctx.engine, 4)?;
+    let out_len = arg(&mut *ctx.engine, 5)? & u64::from(u32::MAX);
+    if in_buf == 0 || out_buf == 0 || in_len < SOCKET_ADDRESS_LIST_HEADER {
+        ctx.state.set_last_error(WSAEFAULT);
+        return finish(&mut *ctx.engine, SOCKET_ERROR);
+    }
+    let count = u64::from(read_u32(&mut *ctx.engine, in_buf)?);
+    let needed = count
+        .checked_mul(SOCKET_ADDRESS_SIZE)
+        .and_then(|bytes| bytes.checked_add(SOCKET_ADDRESS_LIST_HEADER))
+        .context("SOCKET_ADDRESS_LIST size overflow")?;
+    if in_len < needed || out_len < needed {
+        ctx.state.set_last_error(WSAEFAULT);
+        return finish(&mut *ctx.engine, SOCKET_ERROR);
+    }
+    if out_buf != in_buf {
+        let mut list = vec![0_u8; usize::try_from(needed)?];
+        ctx.engine.mem_read(in_buf, &mut list)?;
+        ctx.engine.mem_write(out_buf, &list)?;
+    }
+    if out_bytes_ptr != 0 {
+        write_u32(&mut *ctx.engine, out_bytes_ptr, u32::try_from(needed)?)?;
+    }
+    finish(&mut *ctx.engine, 0)
 }
 
 /// `int WSASend(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount, LPDWORD lpNumberOfBytesSent, ...)`
