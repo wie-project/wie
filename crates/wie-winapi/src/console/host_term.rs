@@ -57,9 +57,22 @@ pub(crate) const FALLBACK_ROWS: u16 = 25;
 #[cfg(unix)]
 mod imp {
     use super::{
-        CTRLC_PENDING, FALLBACK_COLUMNS, FALLBACK_ROWS, HOOKS_INSTALLED, Mutex, Ordering,
-        RAW_ACTIVE, RESIZE_PENDING,
+        CTRLC_PENDING, FALLBACK_COLUMNS, FALLBACK_ROWS, HOOKS_INSTALLED, LIVE_SESSIONS, Mutex,
+        Ordering, RAW_ACTIVE, RESIZE_PENDING, TERMINATING,
     };
+    use std::sync::atomic::{AtomicBool, AtomicI32};
+    use std::time::{Duration, Instant};
+
+    /// Write end of the termination self-pipe; `-1` until installed.
+    static TERM_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+    /// The signal that asked the process to end, re-raised once data is flushed.
+    static TERM_SIGNAL: AtomicI32 = AtomicI32::new(0);
+    /// Guards one-time installation of the termination hooks.
+    static TERMINATION_INSTALLED: AtomicBool = AtomicBool::new(false);
+    /// How long the sessions get to drain their file data before the signal is
+    /// re-raised anyway: a guest wedged with the state lock held must not turn
+    /// `kill` into a hang.
+    const FLUSH_DEADLINE: Duration = Duration::from_secs(5);
 
     /// Terminal settings captured before the first switch into cbreak mode.
     ///
@@ -89,9 +102,31 @@ mod imp {
         CTRLC_PENDING.store(true, Ordering::Release);
     }
 
-    /// `SIGTERM` handler: restore the terminal, then die by the default action.
-    extern "C" fn on_fatal_signal(signal: libc::c_int) {
-        restore_now();
+    /// `SIGTERM` / `SIGHUP` (and `SIGINT` outside a console) handler: ask every
+    /// session to unwind and flush its file data, and wake the watcher thread
+    /// that re-raises the signal once they have. A second signal dies at once.
+    ///
+    /// Async-signal-safe: atomics, `write(2)`, `signal(2)` and `raise(3)` only.
+    extern "C" fn on_terminate_signal(signal: libc::c_int) {
+        if TERMINATING.swap(true, Ordering::AcqRel) {
+            die_by(signal);
+            return;
+        }
+        TERM_SIGNAL.store(signal, Ordering::Release);
+        let fd = TERM_PIPE_WRITE.load(Ordering::Acquire);
+        if fd < 0 {
+            die_by(signal);
+            return;
+        }
+        let byte = [1_u8];
+        // SAFETY: `fd` is the write end of a pipe this module opened and never
+        // closes; the buffer is a live one-byte local.
+        #[expect(unsafe_code)]
+        let _written = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+    }
+
+    /// End the process with `signal`'s own status.
+    fn die_by(signal: libc::c_int) {
         // SAFETY: reinstalling the default disposition and re-raising is the
         // documented way to exit with the signal's own status. Both calls take
         // integers only — no pointers, no allocation.
@@ -100,6 +135,76 @@ mod imp {
             libc::signal(signal, libc::SIG_DFL);
             libc::raise(signal);
         }
+    }
+
+    /// Install the termination hooks once: the self-pipe, its watcher thread,
+    /// and the `SIGTERM`/`SIGHUP` handlers. `SIGINT` is taken too unless the
+    /// console hooks own it (Ctrl+C is then a guest key event).
+    pub(crate) fn install_termination_hooks() {
+        if TERMINATION_INSTALLED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut fds = [0_i32; 2];
+        // SAFETY: `pipe` writes two descriptors into the live two-element array.
+        #[expect(unsafe_code)]
+        let piped = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        if piped != 0 {
+            return;
+        }
+        let [read_fd, write_fd] = fds;
+        TERM_PIPE_WRITE.store(write_fd, Ordering::Release);
+        let watcher = std::thread::Builder::new()
+            .name("wie-terminate".into())
+            .spawn(move || termination_watcher(read_fd));
+        if watcher.is_err() {
+            // Without the watcher nothing would re-raise: keep the defaults.
+            return;
+        }
+        let handler = sighandler_addr(on_terminate_signal);
+        // SAFETY: plain `extern "C"` handler of the expected signature.
+        #[expect(unsafe_code)]
+        unsafe {
+            libc::signal(libc::SIGTERM, handler);
+            libc::signal(libc::SIGHUP, handler);
+            if !HOOKS_INSTALLED.load(Ordering::SeqCst) {
+                libc::signal(libc::SIGINT, handler);
+            }
+        }
+    }
+
+    /// End the process by the termination signal that arrived.
+    pub(crate) fn die_by_termination_signal() {
+        restore_now();
+        die_by(TERM_SIGNAL.load(Ordering::Acquire));
+    }
+
+    /// Waits for the first termination signal, gives the live sessions
+    /// [`FLUSH_DEADLINE`] to flush, then ends the process by that signal.
+    fn termination_watcher(read_fd: libc::c_int) {
+        let mut byte = [0_u8];
+        loop {
+            // SAFETY: reads one byte into a live one-byte local.
+            #[expect(unsafe_code)]
+            let read = unsafe { libc::read(read_fd, byte.as_mut_ptr().cast(), 1) };
+            if read == 1 {
+                break;
+            }
+            if read == 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return;
+            }
+        }
+        tracing::info!("termination signal: flushing guest file data before exit");
+        let deadline = Instant::now() + FLUSH_DEADLINE;
+        while LIVE_SESSIONS.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if LIVE_SESSIONS.load(Ordering::Acquire) > 0 {
+            tracing::warn!("termination signal: sessions did not flush in time");
+        }
+        restore_now();
+        die_by(TERM_SIGNAL.load(Ordering::Acquire));
     }
 
     /// `atexit` hook so a normal return from `main` also restores the terminal.
@@ -157,8 +262,10 @@ mod imp {
             libc::atexit(on_exit);
             libc::signal(libc::SIGWINCH, sighandler_addr(on_sigwinch));
             libc::signal(libc::SIGINT, sighandler_addr(on_sigint));
-            libc::signal(libc::SIGTERM, sighandler_addr(on_fatal_signal));
         }
+        // `SIGTERM` flushes guest file data before dying, and restores the
+        // terminal on the way out.
+        install_termination_hooks();
     }
 
     /// Read the current terminal attributes for stdin.
@@ -418,6 +525,76 @@ pub(crate) fn take_ctrlc_for_profile_stop() -> bool {
 /// gives it back — measured on DOOM Retro).
 static HOST_STOP: AtomicBool = AtomicBool::new(false);
 
+/// Set by a termination signal (`SIGTERM`, `SIGHUP`, a non-console `SIGINT`):
+/// every session unwinds, flushes the file data it holds, and the watcher
+/// re-raises the signal. Never cleared — the process is ending.
+static TERMINATING: AtomicBool = AtomicBool::new(false);
+
+/// Sessions that have not yet flushed for a termination (or ended). The
+/// termination watcher waits for this to reach zero before re-raising.
+static LIVE_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a termination signal asked the process to end.
+pub(crate) fn terminating() -> bool {
+    TERMINATING.load(Ordering::Acquire)
+}
+
+/// Install the termination-signal hooks (idempotent).
+pub(crate) fn install_termination_hooks() {
+    #[cfg(unix)]
+    imp::install_termination_hooks();
+}
+
+/// One running session, counted until it has flushed or ended.
+#[derive(Debug)]
+pub struct LiveSession {
+    released: AtomicBool,
+}
+
+impl LiveSession {
+    /// Count a new session as live.
+    #[must_use]
+    pub fn register() -> Self {
+        LIVE_SESSIONS.fetch_add(1, Ordering::AcqRel);
+        Self {
+            released: AtomicBool::new(false),
+        }
+    }
+
+    /// This session has nothing left to flush; idempotent.
+    pub fn release(&self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            LIVE_SESSIONS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Once a termination signal's flush is done, end the process by that signal
+/// so the parent sees the status it expects (143 for `SIGTERM`), not a CLI
+/// exit code. No-op without a pending termination.
+pub(crate) fn finish_termination() {
+    #[cfg(unix)]
+    if terminating() {
+        imp::die_by_termination_signal();
+    }
+}
+
+/// Block until every session has flushed for a termination, or `timeout`.
+/// A session that returned to the CLI first would otherwise let it exit while
+/// an in-process child still holds unwritten data.
+pub(crate) fn wait_for_sessions_flushed(timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while LIVE_SESSIONS.load(Ordering::Acquire) > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// Ask the session to end because the host is closing it.
 pub(crate) fn request_host_stop() {
     HOST_STOP.store(true, Ordering::Release);
@@ -434,7 +611,8 @@ pub(crate) fn take_host_stop() -> bool {
 /// infinite `WaitForSingleObject`): they leave the park on this, and the pump
 /// then takes the request at its usual boundary.
 pub(crate) fn session_stop_pending() -> bool {
-    HOST_STOP.load(Ordering::Acquire)
+    TERMINATING.load(Ordering::Acquire)
+        || HOST_STOP.load(Ordering::Acquire)
         || (profile_sigint_armed() && CTRLC_PENDING.load(Ordering::Acquire))
 }
 

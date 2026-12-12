@@ -273,8 +273,9 @@ pub use crate::user32::{Dimension, MenuEntry, MenuRecord};
 // `wie_winapi::<module>::` path that the winapi-port gate now forbids.
 pub use crate::bottle::{bottle_root_from_env, drive_d_from_env};
 pub use crate::console::{
-    request_host_stop, request_profile_stop, session_stop_pending, take_ctrlc_for_profile_stop,
-    take_host_stop,
+    LiveSession, finish_termination, install_termination_hooks, request_host_stop,
+    request_profile_stop, session_stop_pending, take_ctrlc_for_profile_stop, take_host_stop,
+    terminating, wait_for_sessions_flushed,
 };
 pub use crate::exception::{RuntimeFunction, install_image_unwind_table, parse_pdata};
 pub use crate::gdi32::enumerate::advance_enumeration;

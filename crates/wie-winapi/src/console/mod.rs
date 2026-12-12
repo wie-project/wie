@@ -587,6 +587,30 @@ pub fn take_host_stop() -> bool {
     host_term::take_host_stop()
 }
 
+pub use host_term::LiveSession;
+
+/// Whether a termination signal asked the process to end (see
+/// [`host_term::install_termination_hooks`]).
+pub fn terminating() -> bool {
+    host_term::terminating()
+}
+
+/// Install the `SIGTERM`/`SIGHUP` hooks that flush guest file data before the
+/// process dies.
+pub fn install_termination_hooks() {
+    host_term::install_termination_hooks();
+}
+
+/// End the process by the pending termination signal (no-op without one).
+pub fn finish_termination() {
+    host_term::finish_termination();
+}
+
+/// Block until every live session has flushed for a termination, or `timeout`.
+pub fn wait_for_sessions_flushed(timeout: std::time::Duration) {
+    host_term::wait_for_sessions_flushed(timeout);
+}
+
 pub fn take_ctrlc_for_profile_stop() -> bool {
     host_term::take_ctrlc_for_profile_stop()
 }
