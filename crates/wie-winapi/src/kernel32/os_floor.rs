@@ -2498,6 +2498,20 @@ pub(crate) fn is_pipe_handle(state: &mut crate::WinApiState, handle: u64) -> boo
     state.os_floor().is_pipe_handle(handle)
 }
 
+/// The name a named-pipe handle's instance was created under, as the pipe
+/// file system reports it (`FileNameInformation`): `\name`, relative to the
+/// `\\.\pipe` device. `None` when `handle` is no named-pipe end.
+pub(crate) fn pipe_file_name(state: &mut crate::WinApiState, handle: u64) -> Option<String> {
+    let name = state
+        .os_floor()
+        .with_pipe(handle, |_, pipe| pipe.name.clone())?;
+    // Instance names are normalized to `\\.\pipe\name`.
+    Some(
+        name.strip_prefix(r"\\.\pipe")
+            .map_or_else(|| name.clone(), str::to_owned),
+    )
+}
+
 /// Whether `handle` names one of THIS module's guest-visible objects: a named
 /// pipe end, a completion port, a threadpool object or pool, or a job.
 ///

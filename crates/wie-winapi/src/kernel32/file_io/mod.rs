@@ -376,6 +376,29 @@ pub fn handle_get_file_information_by_handle_ex(
             return ctx.finish(0);
         }
     };
+    // A named-pipe end has no open file behind it, but its name is real:
+    // Crashpad's handler recovers its pipe's name this way.
+    if class == 2
+        && let Some(name) = crate::kernel32::os_floor::pipe_file_name(ctx.state, handle)
+    {
+        let name_bytes: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        if info_len < 4 {
+            ctx.state.process.last_error = ERROR_BAD_LENGTH;
+            return ctx.finish(0);
+        }
+        let room = info_len - 4;
+        let length = u32::try_from(name_bytes.len()).unwrap_or(u32::MAX);
+        let mut out = length.to_le_bytes().to_vec();
+        out.extend(name_bytes.iter().take(room));
+        ctx.engine.mem_write(info_va, &out)?;
+        let error = if name_bytes.len() > room {
+            ERROR_MORE_DATA
+        } else {
+            0
+        };
+        ctx.state.process.last_error = error;
+        return ctx.finish(u64::from(error == 0));
+    }
     let (status, _written) = crate::ntdll::query_information_file(
         &mut *ctx.engine,
         ctx.state,
