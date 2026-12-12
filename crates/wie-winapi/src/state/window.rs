@@ -3,7 +3,7 @@
 use crate::gdi32::PageCanvas;
 use crate::user32::dialog::ModalFrame;
 use crate::vfs;
-use ahash::HashMapExt;
+use foldhash::HashMapExt;
 
 use super::input::KeyboardState;
 
@@ -237,7 +237,7 @@ pub struct WindowState {
     ///
     /// Ids are stable for the lifetime of the session and shared across the A
     /// and W variants of the same name (mirrors real Windows).
-    pub(crate) registered_messages: ahash::HashMap<String, u32>,
+    pub(crate) registered_messages: foldhash::HashMap<String, u32>,
     pub(crate) next_windows_hook_handle: crate::handles::HookHandle,
     pub(crate) windows_hooks: Vec<WindowsHookRecord>,
     /// All fake USER32 menus; each owns its items as a tree via `Popup`
@@ -264,7 +264,7 @@ pub struct WindowState {
     pub windows: Vec<WindowRecord>,
     /// Per-window UI state for built-in controls (pressed/focus/items).
     pub(crate) control_states:
-        ahash::HashMap<crate::handles::Hwnd, crate::user32::controls::ControlState>,
+        foldhash::HashMap<crate::handles::Hwnd, crate::user32::controls::ControlState>,
     /// In-flight native MessageBox: the guest is parked in `MessageBoxA/W`
     /// while the host alert is up. See [`PendingNativeMessageBox`].
     pub pending_native_message_box: Option<PendingNativeMessageBox>,
@@ -317,7 +317,7 @@ pub struct WindowState {
     /// `EndDialog`'s [`ModalFrame::finish`] when the modal closes. The
     /// native-bridge families carry their frame in the pending-bridge record
     /// instead (they have no guest window to key by).
-    pub(crate) modal_frames: ahash::HashMap<crate::handles::Hwnd, ModalFrame>,
+    pub(crate) modal_frames: foldhash::HashMap<crate::handles::Hwnd, ModalFrame>,
     /// In-flight child-process spawns (`CreateProcessW/A`), keyed by the guest
     /// TID of the calling thread. The guest thread is parked in the handler
     /// while the runtime builds + starts the child session. See
@@ -327,14 +327,14 @@ pub struct WindowState {
     /// worker threads, and two concurrent callers must not see each other's
     /// write-back slot (the first-arriving spawn would otherwise make the
     /// second fail closed).
-    pub(crate) pending_child_process_spawn: ahash::HashMap<u32, PendingChildProcessSpawn>,
+    pub(crate) pending_child_process_spawn: foldhash::HashMap<u32, PendingChildProcessSpawn>,
     /// In-flight cross-process `DuplicateHandle` calls, keyed by the guest TID
     /// of the calling thread. See [`PendingCrossDuplicate`].
     ///
     /// Per-thread for the same reason the spawn slot is: two guest threads may
     /// duplicate at once, and the first-arriving result would otherwise be
     /// handed to the second call.
-    pub(crate) pending_cross_duplicate: ahash::HashMap<u32, PendingCrossDuplicate>,
+    pub(crate) pending_cross_duplicate: foldhash::HashMap<u32, PendingCrossDuplicate>,
     /// In-flight cross-process memory operations (`VirtualAllocEx`,
     /// `WriteProcessMemory`, …), keyed by the guest TID of the calling thread.
     /// See [`PendingCrossMemory`].
@@ -343,7 +343,7 @@ pub struct WindowState {
     /// sandbox broker writes into a child from whichever worker thread owns the
     /// sandbox IPC, and two threads writing at once must not read each other's
     /// write-back.
-    pub(crate) pending_cross_memory: ahash::HashMap<u32, PendingCrossMemory>,
+    pub(crate) pending_cross_memory: foldhash::HashMap<u32, PendingCrossMemory>,
 }
 
 impl WindowState {
@@ -574,7 +574,7 @@ impl Default for WindowState {
     fn default() -> Self {
         Self {
             dialog_result_va: 0,
-            modal_frames: ahash::HashMap::new(),
+            modal_frames: foldhash::HashMap::new(),
             next_window_class_atom: 0xC000,
             next_window_handle: crate::handles::Hwnd::from(0x0000_0000_6610_0000),
             next_menu_handle: crate::handles::Hmenu::from(0x0000_0000_6620_0000),
@@ -582,7 +582,7 @@ impl Default for WindowState {
             next_windows_hook_handle: crate::handles::HookHandle::from(0x0000_0000_6630_0000),
             next_global_atom: 0xC000,
             next_registered_message: 0xC000,
-            registered_messages: ahash::HashMap::new(),
+            registered_messages: foldhash::HashMap::new(),
             next_timer_id: 1,
             window_long_ptr_values: Vec::new(),
             window_props: Vec::new(),
@@ -609,7 +609,7 @@ impl Default for WindowState {
             message_queue_idle_policy: MessageQueueIdlePolicy::default(),
             window_classes: Vec::new(),
             windows: Vec::new(),
-            control_states: ahash::HashMap::new(),
+            control_states: foldhash::HashMap::new(),
             pending_native_message_box: None,
             pending_native_file_dialog: None,
             comm_dlg_extended_error: 0,
@@ -621,9 +621,9 @@ impl Default for WindowState {
             window_mirror_synced_rev: 0,
             accel_tables: Vec::new(),
             resource_menus: Vec::new(),
-            pending_child_process_spawn: ahash::HashMap::new(),
-            pending_cross_duplicate: ahash::HashMap::new(),
-            pending_cross_memory: ahash::HashMap::new(),
+            pending_child_process_spawn: foldhash::HashMap::new(),
+            pending_cross_duplicate: foldhash::HashMap::new(),
+            pending_cross_memory: foldhash::HashMap::new(),
         }
     }
 }

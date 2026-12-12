@@ -78,7 +78,7 @@ pub(super) const ES_RIGHT: u32 = 0x0002;
 /// seeded with style 0 by a different seeder (`control_state_mut`'s
 /// `kind.new_state()` runs before this path saw the window record).
 pub(super) fn edit_state_mut(
-    control_states: &mut ahash::HashMap<crate::handles::Hwnd, ControlState>,
+    control_states: &mut foldhash::HashMap<crate::handles::Hwnd, ControlState>,
     hwnd: u64,
     style: u32,
 ) -> &mut ControlState {

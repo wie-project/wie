@@ -82,14 +82,14 @@ pub struct DllLifecycle {
     /// Modules that called `DisableThreadLibraryCalls`.
     silent: HashSet<String>,
     /// Worker threads still owed their thread detach.
-    live_threads: ahash::HashSet<u32>,
+    live_threads: foldhash::HashSet<u32>,
     /// Guest address of the loader lock, created on first use.
     lock_va: u64,
     /// Loads whose attach calls are running, by token.
-    loads: ahash::HashMap<u64, PendingLoad>,
+    loads: foldhash::HashMap<u64, PendingLoad>,
     next_token: u64,
     /// Threads whose `ExitProcess` was already sent through the routine.
-    exit_requests: ahash::HashSet<u32>,
+    exit_requests: foldhash::HashSet<u32>,
     /// Outstanding `LoadLibrary` count of every host-served (`BuiltinOnly`) DLL
     /// a guest loaded by name, keyed by the fake module handle the loader
     /// answered.
@@ -104,7 +104,7 @@ pub struct DllLifecycle {
     /// by handle rather than by name because `FreeLibrary` is given the handle,
     /// and because several names alias one handle (`kernelbase`/`kernel32`,
     /// `d3dcompiler_33`/…/`_47`, `winspool.dll`/`winspool.drv`).
-    builtin_loads: ahash::HashMap<u64, u32>,
+    builtin_loads: foldhash::HashMap<u64, u32>,
 }
 
 impl DllLifecycle {

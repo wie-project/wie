@@ -30,8 +30,8 @@
 //! is created lazily — only a guest that calls `DCompositionCreateDevice*` pays
 //! for one, and a host without Metal keeps the CPU compositor.
 
-use ahash::HashMap;
 use anyhow::Result;
+use foldhash::HashMap;
 use std::sync::Arc;
 
 use crate::capability::PresentAccess;

@@ -4,7 +4,7 @@
 //! Per-domain submodules below hold the definitions; `lib.rs` re-exports
 //! every name at the crate root so the public surface is unchanged.
 
-use ahash::HashMapExt as _;
+use foldhash::HashMapExt as _;
 use std::any::Any;
 use std::sync::{Arc, Mutex};
 
@@ -134,7 +134,7 @@ pub struct KernelState {
     /// shared WinAPI mutex second overwrote the first thread's payload, and
     /// the second thread later found nothing in the slot and unwound past its
     /// own catch (see `cpp_threads` micro). Per-TID storage isolates them.
-    pub seh_pending: ahash::HashMap<u32, seh::SehPending>,
+    pub seh_pending: foldhash::HashMap<u32, seh::SehPending>,
     /// Per-thread `__wine_dbg_header` prefix awaiting its message body, keyed
     /// by guest TID.
     ///
@@ -142,7 +142,7 @@ pub struct KernelState {
     /// channel, function) and then the body — so the text has to survive
     /// between them. Keyed by TID for the same reason [`Self::seh_pending`]
     /// is: two guest threads logging at once would otherwise swap prefixes.
-    pub wine_dbg_prefix: ahash::HashMap<u32, String>,
+    pub wine_dbg_prefix: foldhash::HashMap<u32, String>,
     /// Guest vectored exception handlers (`AddVectoredExceptionHandler`).
     pub vectored_handlers: seh::VectoredHandlers,
 }
@@ -1535,7 +1535,7 @@ impl WinApiState {
 
     /// Every open guest file, for a diagnostic snapshot.
     #[must_use]
-    pub fn open_guest_files(&self) -> &ahash::HashMap<u64, OpenGuestFile> {
+    pub fn open_guest_files(&self) -> &foldhash::HashMap<u64, OpenGuestFile> {
         &self.file_io.open_files
     }
 
@@ -1806,21 +1806,21 @@ impl WinApiState {
             kernel: KernelState {
                 threads: ThreadState::with_tid_base(tid_base),
                 sync: SyncState::new(),
-                seh_pending: ahash::HashMap::new(),
-                wine_dbg_prefix: ahash::HashMap::new(),
+                seh_pending: foldhash::HashMap::new(),
+                wine_dbg_prefix: foldhash::HashMap::new(),
                 vectored_handlers: seh::VectoredHandlers::default(),
             },
             file_io: FileIoState {
                 executable_file_size,
                 executable_file_bytes: init.executable_file_bytes,
-                version_blocks: ahash::HashMap::default(),
+                version_blocks: foldhash::HashMap::default(),
                 executable_file_cursor: 0,
                 next_find_handle: FindFileHandle::from(0x0000_0000_6200_0000),
                 find_handles: Vec::new(),
                 host_file_mounts: Vec::new(),
                 virtual_files: Vec::new(),
-                open_files: ahash::HashMap::new(),
-                dir_scans: ahash::HashMap::new(),
+                open_files: foldhash::HashMap::new(),
+                dir_scans: foldhash::HashMap::new(),
                 file_locks: Vec::new(),
                 next_file_handle: FileHandle::from(0x0000_0000_6700_0001),
                 next_resource_handle: ResourceHandle::from(0x0000_0000_6300_0000),
@@ -1833,8 +1833,8 @@ impl WinApiState {
                 stdin_bytes: Vec::new(),
                 stdin_cursor: 0,
                 stdin_mode: GuestStdinMode::InjectOnly,
-                cached_streams: ahash::HashMap::new(),
-                file_views: ahash::HashMap::new(),
+                cached_streams: foldhash::HashMap::new(),
+                file_views: foldhash::HashMap::new(),
             },
             dll_states: DllStateMap::new(),
             guest_calls: crate::guest_call::GuestCallStack::default(),
@@ -1842,11 +1842,11 @@ impl WinApiState {
                 crate::session_primary_tid(init.process_id),
             ))),
             module_state: ModuleState {
-                loaded_modules: ahash::HashMap::new(),
+                loaded_modules: foldhash::HashMap::new(),
                 import_resolver: None,
-                get_proc_address_cache: ahash::HashMap::with_capacity(64),
+                get_proc_address_cache: foldhash::HashMap::with_capacity(64),
                 next_module_handle: ModuleHandle::from(crate::dll_loader::REAL_MODULE_HANDLE_BASE),
-                host_exports: ahash::HashMap::new(),
+                host_exports: foldhash::HashMap::new(),
                 lifecycle: Default::default(),
                 tls: crate::tls::TlsRegistry::new(init.tls_arena_base, init.tls_arena_size),
             },
@@ -1892,21 +1892,21 @@ impl WinApiState {
             kernel: KernelState {
                 threads: ThreadState::primary(),
                 sync: SyncState::new(),
-                seh_pending: ahash::HashMap::new(),
-                wine_dbg_prefix: ahash::HashMap::new(),
+                seh_pending: foldhash::HashMap::new(),
+                wine_dbg_prefix: foldhash::HashMap::new(),
                 vectored_handlers: seh::VectoredHandlers::default(),
             },
             file_io: FileIoState {
                 executable_file_size: 0,
                 executable_file_bytes: Arc::new(Vec::new()),
-                version_blocks: ahash::HashMap::default(),
+                version_blocks: foldhash::HashMap::default(),
                 executable_file_cursor: 0,
                 next_find_handle: FindFileHandle::from(0),
                 find_handles: Vec::new(),
                 host_file_mounts: Vec::new(),
                 virtual_files: Vec::new(),
-                open_files: ahash::HashMap::new(),
-                dir_scans: ahash::HashMap::new(),
+                open_files: foldhash::HashMap::new(),
+                dir_scans: foldhash::HashMap::new(),
                 file_locks: Vec::new(),
                 next_file_handle: FileHandle::from(0),
                 next_resource_handle: ResourceHandle::from(0),
@@ -1919,18 +1919,18 @@ impl WinApiState {
                 stdin_bytes: Vec::new(),
                 stdin_cursor: 0,
                 stdin_mode: GuestStdinMode::InjectOnly,
-                cached_streams: ahash::HashMap::new(),
-                file_views: ahash::HashMap::new(),
+                cached_streams: foldhash::HashMap::new(),
+                file_views: foldhash::HashMap::new(),
             },
             dll_states: DllStateMap::new(),
             guest_calls: crate::guest_call::GuestCallStack::default(),
             message_queue: Arc::new(Mutex::new(present::MessageQueue::default())),
             module_state: ModuleState {
-                loaded_modules: ahash::HashMap::new(),
+                loaded_modules: foldhash::HashMap::new(),
                 import_resolver: None,
-                get_proc_address_cache: ahash::HashMap::new(),
+                get_proc_address_cache: foldhash::HashMap::new(),
                 next_module_handle: ModuleHandle::from(crate::dll_loader::REAL_MODULE_HANDLE_BASE),
-                host_exports: ahash::HashMap::new(),
+                host_exports: foldhash::HashMap::new(),
                 lifecycle: Default::default(),
                 tls: Default::default(),
             },

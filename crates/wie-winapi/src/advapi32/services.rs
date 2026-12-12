@@ -23,7 +23,7 @@
 //! so it parks and re-enters (the same cooperative scheme named pipes use) and
 //! returns `TRUE` on the re-entry that finds the service main finished.
 
-use ahash::HashMap;
+use foldhash::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// Win32 `ERROR_INVALID_HANDLE`.

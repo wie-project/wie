@@ -1102,8 +1102,8 @@ mod tests {
         ModuleHandle, ModuleState, ProcessState, RegistryKeyHandle, ResourceHandle, ThreadState,
         WinApiEnvironment, WinApiState,
     };
-    use ahash::HashMap;
-    use ahash::HashMapExt;
+    use foldhash::HashMap;
+    use foldhash::HashMapExt;
     use std::sync::{Arc, Mutex};
     use wie_cpu::{CpuEngine, IcedCpu, RwxPerms};
 

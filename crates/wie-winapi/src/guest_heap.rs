@@ -40,8 +40,8 @@
 //! so a block that travels through a cache or a free list is in exactly one
 //! place at a time: on a list, or in `live`, never both.
 
-use ahash::HashMap;
-use ahash::HashMapExt;
+use foldhash::HashMap;
+use foldhash::HashMapExt;
 use wie_cpu::guest_layout::{
     HEAP_ARENA_WINDOW_BASE, HEAP_ARENA_WINDOW_SIZE, HEAP_BLOCK_HEADER_SIZE,
     HEAP_CREATE_ENABLE_EXECUTE, HEAP_CREATE_FLAGS, HEAP_CTL_BLOCK_COUNT, HEAP_CTL_BLOCK_SIZE,
@@ -1724,7 +1724,7 @@ mod tests {
     #[test]
     fn the_arena_is_never_handed_out_twice() {
         let (mut engine, mut heap) = shared_heap();
-        let mut seen = ahash::HashSet::default();
+        let mut seen = foldhash::HashSet::default();
         let mut addr = heap.alloc_coherent(&mut engine, 256);
         while addr != 0 {
             assert!(seen.insert(addr), "block {addr:#x} handed out twice");
@@ -1787,7 +1787,7 @@ mod tests {
             }
         }
         // The blocks really are allocatable again, all three of them.
-        let mut popped = ahash::HashSet::default();
+        let mut popped = foldhash::HashSet::default();
         for _ in 0..2 {
             let block = heap.alloc_coherent(&mut engine, 32);
             assert!(popped.insert(block), "each cached block pops once");
@@ -1811,7 +1811,7 @@ mod tests {
         const THREADS: usize = 4;
         const PER_THREAD: usize = 64;
         let (engine, heap) = shared_heap();
-        let allocated = std::sync::Arc::new(std::sync::Mutex::new(ahash::HashSet::default()));
+        let allocated = std::sync::Arc::new(std::sync::Mutex::new(foldhash::HashSet::default()));
         let handles: Vec<_> = (0..THREADS)
             .map(|thread| {
                 let mut engine = IcedCpu::new_shared(&engine);
@@ -2020,7 +2020,7 @@ mod tests {
             "growth stays inside the reservation"
         );
         // Every block is distinct and inside the committed arena.
-        let mut unique = ahash::HashSet::default();
+        let mut unique = foldhash::HashSet::default();
         for block in &blocks {
             assert!(*block >= grown.lo && *block < grown.limit);
             assert!(unique.insert(*block), "block {block:#x} handed out twice");

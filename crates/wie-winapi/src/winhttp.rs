@@ -21,8 +21,8 @@
 //!   applied to the requests created afterwards.
 //! * `WinHttpSetStatusCallback`, async I/O and `WinHttpWebSocket*` are not
 //!   implemented at all (not in the export table) rather than stubbed.
-use ahash::HashMap;
 use anyhow::{Context, Result};
+use foldhash::HashMap;
 
 use crate::guest_memory::{read_u32, write_u32};
 use crate::http_client::{self, Proxy, ProxyEndpoint};

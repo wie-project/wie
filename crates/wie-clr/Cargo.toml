@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-ahash.workspace = true
+foldhash.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 wie-pe = { path = "../wie-pe" }

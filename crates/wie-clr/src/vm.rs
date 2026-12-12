@@ -25,7 +25,7 @@
 
 use std::rc::Rc;
 
-use ahash::HashMap;
+use foldhash::HashMap;
 
 use crate::cil::{MethodBody, Operand};
 use crate::error::{ClrError, ClrResult};

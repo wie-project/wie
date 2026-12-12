@@ -81,8 +81,8 @@ mod sm4;
 #[cfg(test)]
 mod tests;
 
-use ahash::HashMap;
 use anyhow::{Context as _, Result};
+use foldhash::HashMap;
 
 use crate::fake_va::HostComIface;
 use crate::guest_memory::{read_bytes, write_bytes, write_u64};

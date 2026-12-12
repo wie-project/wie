@@ -82,7 +82,7 @@ pub(crate) struct Statement {
     /// The statement was prepared but not executed.
     pub(crate) prepared_only: bool,
     /// Column bindings, keyed by 1-based column number.
-    pub(crate) bindings: ahash::HashMap<u16, ColumnBinding>,
+    pub(crate) bindings: foldhash::HashMap<u16, ColumnBinding>,
 }
 
 impl Statement {

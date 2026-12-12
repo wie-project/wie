@@ -12,7 +12,7 @@ use super::journal_api_return;
 use crate::hooks::ResolvedFakeApi;
 use crate::quantum::{FastStop, QuantumCore, QuantumHooks, Step};
 use crate::trace::{EntryTraceEvent, EntryTraceTermination, RuntimeRunSummary};
-use ahash::HashMap;
+use foldhash::HashMap;
 use anyhow::{Context, Result};
 use std::sync::Arc;
 

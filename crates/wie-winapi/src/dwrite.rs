@@ -30,8 +30,8 @@
 //! lie.
 
 use ab_glyph::{Font, FontArc, FontVec, ScaleFont as _};
-use ahash::{HashMap, HashSet};
 use anyhow::{Context as _, Result};
+use foldhash::{HashMap, HashSet};
 use fontdb::{Family, Query, Stretch, Style, Weight};
 
 use crate::fake_va::HostComIface;

@@ -64,8 +64,8 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ahash::HashMap;
 use anyhow::{Context as _, Result};
+use foldhash::HashMap;
 
 use crate::fake_va::HostComIface;
 use crate::guest_memory::{

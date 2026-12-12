@@ -16,7 +16,7 @@
 // swizzle assignment are documented-missing (link/compile error with a clear
 // log).
 
-use ahash::{HashMap, HashMapExt};
+use foldhash::{HashMap, HashMapExt};
 
 use super::*;
 

@@ -14,8 +14,8 @@
 //! answers with the resulting identity. Schannel's TLS handshake is still
 //! `SEC_E_UNSUPPORTED_FUNCTION` — that is a different provider, not a fake.
 
-use ahash::{HashMap, HashMapExt};
 use anyhow::Result;
+use foldhash::{HashMap, HashMapExt};
 
 use crate::auth_packages::sspi;
 use crate::auth_packages::sspi::{Credential, SecurityContext};

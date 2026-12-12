@@ -9,8 +9,8 @@
 use super::*;
 use wie_cpu::{CpuEngine, IcedCpu};
 
-use ahash::HashMap;
-use ahash::HashMapExt;
+use foldhash::HashMap;
+use foldhash::HashMapExt;
 use std::sync::{Arc, Mutex};
 
 use crate::guest_heap::GuestHeap;
@@ -102,7 +102,7 @@ pub(crate) fn winapi_state_default() -> WinApiState {
         file_io: FileIoState {
             executable_file_size: 0,
             executable_file_bytes: Arc::new(Vec::new()),
-            version_blocks: ahash::HashMap::default(),
+            version_blocks: foldhash::HashMap::default(),
             executable_file_cursor: 0,
             next_find_handle: crate::FindFileHandle::from(0),
             find_handles: Vec::new(),

@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 
-use ahash::AHashMap;
+use foldhash::{HashMap, HashMapExt};
 use iced_x86::{Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction, Mnemonic, OpKind};
 use smallvec::{SmallVec, smallvec};
 use thiserror::Error;
@@ -190,7 +190,7 @@ pub type Fetch<'a> = dyn Fn(u64, &mut [u8; 15]) -> usize + 'a;
 /// Discovered instructions sorted by guest address, with an O(1) IP → index map.
 struct Discovered {
     insns: Vec<(u64, Instruction)>,
-    index: AHashMap<u64, u32>,
+    index: HashMap<u64, u32>,
 }
 
 /// Decode what is reachable from `entry` by direct control flow and is not
@@ -202,7 +202,7 @@ fn discover(
 ) -> Result<Discovered, TranslateError> {
     let limit = unit_limit();
     let mut insns: Vec<(u64, Instruction)> = Vec::with_capacity(limit.min(128));
-    let mut index: AHashMap<u64, u32> = AHashMap::with_capacity(limit.min(128));
+    let mut index: HashMap<u64, u32> = HashMap::with_capacity(limit.min(128));
     let mut work: SmallVec<[u64; 64]> = smallvec![entry];
     while let Some(ip) = work.pop() {
         // What is left over is looked up, like any untranslated target.
@@ -904,7 +904,7 @@ fn emit_unit(
         shadow_is_live: false,
         ip: spec.entry,
     };
-    let mut bodies: AHashMap<u64, usize> = AHashMap::with_capacity(insns.len());
+    let mut bodies: HashMap<u64, usize> = HashMap::with_capacity(insns.len());
     // The bytes of the instructions emitted so far: wider than `bodies`' keys,
     // because an address's instruction runs past it, and a fused pair emits one
     // branch from two instructions' bytes.
@@ -1041,7 +1041,7 @@ fn emit_unit(
     }
 
     // Targets neither here nor translated earlier are looked up when reached.
-    let mut stubs: AHashMap<u64, usize> = AHashMap::new();
+    let mut stubs: HashMap<u64, usize> = HashMap::new();
     let mut cross_sites: SmallVec<[(u64, usize); 8]> = SmallVec::new();
     for (index, target) in std::mem::take(&mut e.fixups) {
         let mut earlier = false;
@@ -1080,7 +1080,7 @@ fn emit_unit(
     }
     // One fault stub per register and access it reports: the address goes in
     // `x16` there, so a guarded site is a single branch.
-    let mut faults: AHashMap<(Option<u32>, u16), usize> = AHashMap::new();
+    let mut faults: HashMap<(Option<u32>, u16), usize> = HashMap::new();
     for (index, key) in std::mem::take(&mut e.guards) {
         let stub = *faults.entry(key).or_insert_with(|| {
             let stub = e.code.len();
@@ -1092,7 +1092,7 @@ fn emit_unit(
         });
         e.patch(index, stub as i64, spec.entry)?;
     }
-    let mut exits: AHashMap<(u16, u64), usize> = AHashMap::new();
+    let mut exits: HashMap<(u16, u64), usize> = HashMap::new();
     for (index, key) in std::mem::take(&mut e.exits) {
         let stub = *exits.entry(key).or_insert_with(|| {
             let stub = e.code.len();
@@ -1117,7 +1117,7 @@ fn emit_unit(
         if e.code.len() % 2 == 1 {
             e.op(asm::NOP);
         }
-        let mut pool: AHashMap<u64, usize> = AHashMap::new();
+        let mut pool: HashMap<u64, usize> = HashMap::new();
         for (site, value) in std::mem::take(&mut e.literals) {
             let slot = *pool.entry(value).or_insert_with(|| {
                 let slot = e.code.len();

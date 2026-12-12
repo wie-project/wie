@@ -7,7 +7,7 @@
 //! (above the fake handle range `0x6100_xxxx`). Fake modules (kernel32,
 //! user32, etc.) keep their existing handles — the loader skips them.
 
-use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 

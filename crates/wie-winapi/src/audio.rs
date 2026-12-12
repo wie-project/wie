@@ -19,8 +19,8 @@
 //!   `IAudioClient::Start` starts the host device and every
 //!   `IAudioRenderClient::ReleaseBuffer` hands its frames to the same sink.
 
-use ahash::{HashMap, HashMapExt};
 use anyhow::Result;
+use foldhash::{HashMap, HashMapExt};
 
 use crate::audio_out::{
     AudioSink, PcmFormat, Stream, WAVE_FORMAT_IEEE_FLOAT, dsound_pan_gains, dsound_volume_gain,

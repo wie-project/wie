@@ -18,7 +18,7 @@ use super::backend::{PAGE_SIZE, PAGE_SIZE_USIZE};
 use super::shared::SharedPages;
 use super::vad::align_down;
 use crate::CpuError;
-use ahash::HashMapExt; // ahash::HashMap::new is not an inherent method on the alias
+use foldhash::HashMapExt; // foldhash::HashMap::new is not an inherent method on the alias
 
 /// One contiguous mapping covering a guest VA range.
 ///
@@ -38,7 +38,7 @@ pub(super) struct MmapArena {
     /// Absent = the `mmap` default (`PROT_READ | PROT_WRITE`), so a freshly
     /// mapped arena needs zero syscalls: `sync_host_protect` recomputes the
     /// same RW for uniform RW pages and we skip the no-op call.
-    host_prot: ahash::HashMap<u64, i32>,
+    host_prot: foldhash::HashMap<u64, i32>,
     /// Never reused, unlike `host`: `mmap` hands a released arena's address to
     /// the next one, so whoever remembers an arena has to remember this.
     serial: u64,
@@ -122,7 +122,7 @@ impl MmapArena {
             guest_base,
             size,
             host: ptr.cast(),
-            host_prot: ahash::HashMap::new(),
+            host_prot: foldhash::HashMap::new(),
             serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             borrowed: None,
         })
@@ -160,7 +160,7 @@ impl MmapArena {
             guest_base,
             size,
             host,
-            host_prot: ahash::HashMap::new(),
+            host_prot: foldhash::HashMap::new(),
             serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             borrowed: Some(Arc::clone(pages)),
         })
@@ -1130,7 +1130,7 @@ unsafe fn resident_pages(base: *mut u8, len: usize) -> Option<Vec<u8>> {
 /// to a single frame; widened to a run it lets a coalesced call skip a run that a
 /// previous sync already set, which is the repeated-`VirtualProtect` case.
 fn run_already_at(
-    cache: &ahash::HashMap<u64, i32>,
+    cache: &foldhash::HashMap<u64, i32>,
     address: u64,
     end: u64,
     host_ps: u64,

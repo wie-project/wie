@@ -33,8 +33,8 @@
 //! it, which is also true of every other host surface in WIE that has no
 //! window.
 
-use ahash::HashMap;
 use anyhow::{Result, bail};
+use foldhash::HashMap;
 
 use super::Value;
 

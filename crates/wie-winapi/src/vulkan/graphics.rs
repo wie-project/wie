@@ -781,7 +781,7 @@ fn attachment_format(format: u32) -> Option<safe_metal::texture::PixelFormat> {
 #[cfg(target_os = "macos")]
 pub(crate) fn build(
     spec: &GraphicsSpec,
-    modules: &ahash::HashMap<u64, super::shader::ShaderModule>,
+    modules: &foldhash::HashMap<u64, super::shader::ShaderModule>,
     device: &safe_metal::device::Device,
 ) -> Result<GraphicsPipeline, String> {
     use safe_metal::pipeline::{ColorAttachment, RenderPipelineDescriptor, RenderPipelineState};
@@ -2065,7 +2065,7 @@ mod tests {
             color_formats: vec![37],
             ..GraphicsSpec::default()
         };
-        let mut modules = ahash::HashMap::default();
+        let mut modules = foldhash::HashMap::default();
         modules.insert(1_u64, module);
         let graphics = build(&spec, &modules, device).expect("the render pipeline builds");
 

@@ -20,7 +20,7 @@ pub(crate) use self::types::{GuestStackPtr, GuestTid, GuestVa};
 use crate::memory::RuntimeMemoryLayout;
 use crate::mt_runtime::ProcessResources;
 use crate::trace::EntryTraceTermination;
-use ahash::HashMap;
+use foldhash::HashMap;
 use anyhow::{Context, Result};
 use std::sync::{Arc, Mutex, RwLock};
 

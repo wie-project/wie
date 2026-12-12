@@ -64,8 +64,8 @@ pub(crate) fn finish_after_detach(
     threads::finish_thread(engine, state, value)
 }
 
-use ahash::HashMap;
-use ahash::HashMapExt;
+use foldhash::HashMap;
+use foldhash::HashMapExt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};

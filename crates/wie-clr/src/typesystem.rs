@@ -22,7 +22,7 @@
 
 use std::rc::Rc;
 
-use ahash::{HashMap, HashSet};
+use foldhash::{HashMap, HashSet};
 
 use crate::error::{ClrError, ClrResult};
 use crate::heap::ClrObject;

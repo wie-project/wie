@@ -34,7 +34,7 @@
 //! reference to a named object does not remove the name, so a re-created
 //! object reports `ERROR_ALREADY_EXISTS` instead of a fresh object.
 
-use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 

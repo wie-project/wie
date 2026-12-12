@@ -12,7 +12,7 @@
 //! other `ole32` export stays with Wine's PE `ole32.dll`, which runs as guest
 //! code, so this module claims three names of a module it does not own.
 
-use ahash::HashMap;
+use foldhash::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::win64_args::arg;

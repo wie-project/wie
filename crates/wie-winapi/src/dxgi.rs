@@ -32,8 +32,8 @@
 //! `EnumWarpAdapter` → `DXGI_ERROR_NOT_FOUND` (WIE does not emulate WARP), and
 //! every other unsupported out-pointer answers `E_NOTIMPL`.
 
-use ahash::HashMap;
 use anyhow::Result;
+use foldhash::HashMap;
 use wie_cpu::CpuEngine;
 
 use crate::WinApiState;

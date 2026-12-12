@@ -10,7 +10,7 @@
 //! allocation: the VM decides when its root set is complete, and a collection
 //! that takes a root slice cannot run mid-instruction.
 
-use ahash::HashSet;
+use foldhash::HashSet;
 
 use crate::error::{ClrError, ClrResult};
 use crate::types::{ClrValue, MethodSignature, TypeId};

@@ -42,8 +42,8 @@
 //!   `TYPE I`, so `FTP_TRANSFER_TYPE_ASCII` does not rewrite line endings.
 //! * `FtpFindFirstFile` is not implemented: it enumerates into a
 //!   `WIN32_FIND_DATA` the guest walks with `InternetFindNextFile`.
-use ahash::HashMapExt;
 use anyhow::{Context, Result};
+use foldhash::HashMapExt;
 
 use crate::capability::LastErrorAccess;
 use crate::ftp_client::FtpSession;
@@ -107,11 +107,11 @@ handle_newtype! {
 #[derive(Debug)]
 pub struct WininetState {
     /// Live session handles (`InternetOpen`).
-    sessions: ahash::HashMap<SessionHandle, WininetSession>,
+    sessions: foldhash::HashMap<SessionHandle, WininetSession>,
     /// Live connection handles (`InternetConnect`).
-    connections: ahash::HashMap<ConnectionHandle, WininetConnection>,
+    connections: foldhash::HashMap<ConnectionHandle, WininetConnection>,
     /// Live request handles (`InternetOpenUrl` / `HttpOpenRequest`).
-    requests: ahash::HashMap<RequestHandle, WininetRequest>,
+    requests: foldhash::HashMap<RequestHandle, WininetRequest>,
     /// Monotonic fake-`HINTERNET` allocator.
     next_handle: u64,
 }
@@ -119,9 +119,9 @@ pub struct WininetState {
 impl Default for WininetState {
     fn default() -> Self {
         Self {
-            sessions: ahash::HashMap::new(),
-            connections: ahash::HashMap::new(),
-            requests: ahash::HashMap::new(),
+            sessions: foldhash::HashMap::new(),
+            connections: foldhash::HashMap::new(),
+            requests: foldhash::HashMap::new(),
             next_handle: HINTERNET_HANDLE_BASE,
         }
     }

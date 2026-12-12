@@ -53,8 +53,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use ahash::HashMap;
 use anyhow::{Context, Result};
+use foldhash::HashMap;
 use wie_cpu::CpuEngine;
 
 use crate::guest_memory::{read_bytes, read_u32, read_u64, write_u32, write_u64};

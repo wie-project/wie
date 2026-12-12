@@ -84,8 +84,8 @@ pub(crate) const LEGACY_GAC_ROOT: &str = r"C:\Windows\assembly";
 pub(crate) use fusion::EXPORTS as FUSION_EXPORTS;
 pub(crate) use mscoree::EXPORTS as RUNTIME_EXPORTS;
 
-use ahash::HashMap;
 use anyhow::{Context as _, Result};
+use foldhash::HashMap;
 use wie_cpu::CpuEngine;
 
 use crate::fake_va::EXT_COM_CLR_BASE;

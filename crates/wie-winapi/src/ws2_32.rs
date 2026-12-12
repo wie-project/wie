@@ -63,8 +63,8 @@ use std::net::{
 };
 use std::time::{Duration, Instant};
 
-use ahash::HashMapExt;
 use anyhow::{Context, Result};
+use foldhash::HashMapExt;
 
 use crate::guest_memory::{
     read_i32, read_u16, read_u32, read_u64, write_u16, write_u32, write_u64,
@@ -203,29 +203,29 @@ const WSAHOST_NOT_FOUND: u32 = 11001;
 #[derive(Debug)]
 pub struct Ws2State {
     /// Live guest sockets, keyed by the fake `SOCKET` handle.
-    sockets: ahash::HashMap<u64, HostSocket>,
+    sockets: foldhash::HashMap<u64, HostSocket>,
     /// Connections already pulled out of a listener by the `select` probe,
     /// keyed by the listener handle; drained by the next `accept`.
-    pending_accepts: ahash::HashMap<u64, Vec<TcpStream>>,
+    pending_accepts: foldhash::HashMap<u64, Vec<TcpStream>>,
     /// Datagrams already pulled off a `UdpSocket` by the `select` probe, keyed
     /// by the datagram socket handle; drained by the next `recv`/`recvfrom`.
-    pending_datagrams: ahash::HashMap<u64, VecDeque<(Vec<u8>, SocketAddr)>>,
+    pending_datagrams: foldhash::HashMap<u64, VecDeque<(Vec<u8>, SocketAddr)>>,
     /// Per-socket `setsockopt` state, keyed by handle.
-    options: ahash::HashMap<u64, SocketOptions>,
+    options: foldhash::HashMap<u64, SocketOptions>,
     /// Per-socket mode this lane models — the non-blocking flag and the
     /// `connect` outcome waiting to be read back — keyed by handle.
-    modes: ahash::HashMap<u64, SocketMode>,
+    modes: foldhash::HashMap<u64, SocketMode>,
     /// Per-socket `WSAEventSelect` association, keyed by handle.
-    event_selections: ahash::HashMap<u64, EventSelection>,
+    event_selections: foldhash::HashMap<u64, EventSelection>,
     /// Bytes the socket's last `WSASend*`/`WSARecv*` moved, keyed by handle.
     /// That is what `WSAGetOverlappedResult` reports: the operations here
     /// complete synchronously, so the count has to be kept for the query that
     /// follows them.
-    transfers: ahash::HashMap<u64, u32>,
+    transfers: foldhash::HashMap<u64, u32>,
     /// Monotonic fake-`SOCKET` allocator.
     next_handle: u64,
     /// Open `WSALookupServiceBegin` queries, keyed by their fake handle.
-    lookups: ahash::HashMap<u64, NlaLookup>,
+    lookups: foldhash::HashMap<u64, NlaLookup>,
     /// Monotonic fake lookup-handle allocator.
     next_lookup: u64,
     /// The `inet_ntoa` static buffer (16 bytes, allocated on first use).
@@ -305,15 +305,15 @@ impl EventSelection {
 impl Default for Ws2State {
     fn default() -> Self {
         Self {
-            sockets: ahash::HashMap::new(),
-            pending_accepts: ahash::HashMap::new(),
-            pending_datagrams: ahash::HashMap::new(),
-            options: ahash::HashMap::new(),
-            modes: ahash::HashMap::new(),
-            event_selections: ahash::HashMap::new(),
-            transfers: ahash::HashMap::new(),
+            sockets: foldhash::HashMap::new(),
+            pending_accepts: foldhash::HashMap::new(),
+            pending_datagrams: foldhash::HashMap::new(),
+            options: foldhash::HashMap::new(),
+            modes: foldhash::HashMap::new(),
+            event_selections: foldhash::HashMap::new(),
+            transfers: foldhash::HashMap::new(),
             next_handle: SOCKET_HANDLE_BASE,
-            lookups: ahash::HashMap::new(),
+            lookups: foldhash::HashMap::new(),
             next_lookup: LOOKUP_HANDLE_BASE,
             ntoa_buf: 0,
         }
@@ -473,7 +473,7 @@ impl Ws2State {
 #[derive(Debug, Default)]
 struct SocketOptions {
     /// Last value set per `(level, optname)`, in guest byte order.
-    values: ahash::HashMap<(i32, i32), Vec<u8>>,
+    values: foldhash::HashMap<(i32, i32), Vec<u8>>,
 }
 
 impl SocketOptions {

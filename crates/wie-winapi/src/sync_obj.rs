@@ -4,8 +4,8 @@
 //! the shared CPU engine. Guest data races are still the application's problem;
 //! engine metadata is serialized by the runtime process lock.
 
-use ahash::HashMap;
-use ahash::HashMapExt;
+use foldhash::HashMap;
+use foldhash::HashMapExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};

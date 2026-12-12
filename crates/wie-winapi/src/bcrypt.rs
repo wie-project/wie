@@ -11,8 +11,8 @@
 use std::fs::File;
 use std::io::Read;
 
-use ahash::{HashMap, HashMapExt};
 use anyhow::Result;
+use foldhash::{HashMap, HashMapExt};
 use sha1::{Digest as _, Sha1};
 use sha2::{Sha256, Sha384, Sha512};
 

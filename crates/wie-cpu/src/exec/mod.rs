@@ -125,7 +125,7 @@ static DEGRADED_INSNS: AtomicU64 = AtomicU64::new(0);
 ///
 /// This is a **per-instruction** path: every degraded instruction goes through
 /// [`degrade_fallback`], so the "trace once per mnemonic" latch must not be a
-/// global mutex. It used to be one (`Mutex<ahash::HashSet<u32>>`), which meant
+/// global mutex. It used to be one (`Mutex<foldhash::HashSet<u32>>`), which meant
 /// a guest full of a mnemonic nobody implements serialised every thread on one
 /// lock to re-discover a bit it had already set — the lock was taken ~20× per
 /// microsecond on `degrade_test.exe` (a loop of `fsin`, which the interpreter

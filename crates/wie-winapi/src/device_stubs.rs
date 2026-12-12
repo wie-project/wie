@@ -24,8 +24,8 @@
 //! Everything a guest dereferences is real guest memory the matching free call
 //! releases; handles are opaque host values, as they are on Windows.
 
-use ahash::{HashMap, HashMapExt};
 use anyhow::Result;
+use foldhash::{HashMap, HashMapExt};
 
 use crate::{HandlerContext, WinApiHandlerResult};
 

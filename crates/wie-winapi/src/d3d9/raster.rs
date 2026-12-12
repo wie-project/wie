@@ -261,7 +261,7 @@ fn resolve_sampler_stage<'a>(
     stage_idx: usize,
     stages: &[TextureStageState; 8],
     bindings: &[u64; 8],
-    textures: &'a ahash::HashMap<u64, TextureRecord>,
+    textures: &'a foldhash::HashMap<u64, TextureRecord>,
 ) -> Option<TextureStage<'a>> {
     let binding = bindings.get(stage_idx).copied().unwrap_or(0);
     if binding == 0 {
@@ -319,7 +319,7 @@ fn resolve_sampler_stage<'a>(
 fn resolve_texture_stage<'a>(
     stages: &[TextureStageState; 8],
     bindings: &[u64; 8],
-    textures: &'a ahash::HashMap<u64, TextureRecord>,
+    textures: &'a foldhash::HashMap<u64, TextureRecord>,
 ) -> Option<TextureStage<'a>> {
     let stage = resolve_sampler_stage(0, stages, bindings, textures)?;
     // The per-stage struct carries D3D9's stage-0 FFP defaults, so unset
@@ -337,7 +337,7 @@ fn resolve_texture_stage<'a>(
 fn resolve_ps_samplers<'a>(
     stages: &[TextureStageState; 8],
     bindings: &[u64; 8],
-    textures: &'a ahash::HashMap<u64, TextureRecord>,
+    textures: &'a foldhash::HashMap<u64, TextureRecord>,
 ) -> [Option<TextureStage<'a>>; PS_SAMPLER_COUNT] {
     let mut samplers = [None; PS_SAMPLER_COUNT];
     for (index, slot) in samplers.iter_mut().enumerate() {
@@ -359,7 +359,7 @@ fn resolve_ps_samplers<'a>(
 /// below).
 fn resolve_vs_program<'a>(
     shader_handle: u64,
-    shaders: &'a ahash::HashMap<u64, crate::d3d9_shader::ShaderRecord>,
+    shaders: &'a foldhash::HashMap<u64, crate::d3d9_shader::ShaderRecord>,
     constants: [[f32; 4]; crate::d3d9_shader::VS_CONST_COUNT],
     int_constants: [[i32; 4]; VS_INT_CONST_COUNT],
     bool_constants: [bool; VS_BOOL_CONST_COUNT],
@@ -699,7 +699,7 @@ pub(crate) fn rasterize_frame(frame: &mut RasterFrame<'_>) {
 /// map lookup produced).
 fn resolve_depth_slice(
     depth_stencil: u64,
-    depth_surfaces: &mut ahash::HashMap<u64, super::DepthStencilRecord>,
+    depth_surfaces: &mut foldhash::HashMap<u64, super::DepthStencilRecord>,
 ) -> Option<&mut [f32]> {
     if depth_stencil == 0 {
         return None;

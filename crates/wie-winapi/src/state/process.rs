@@ -1,6 +1,6 @@
 //! Process, file-I/O, module, and environment state types.
 
-use ahash::HashMap;
+use foldhash::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::dll_loader;
@@ -201,7 +201,7 @@ impl ImportResolver {
 pub struct ModuleState {
     pub loaded_modules: HashMap<String, dll_loader::LoadedModule>,
     pub import_resolver: Option<ImportResolver>,
-    pub get_proc_address_cache: ahash::HashMap<String, GetProcAddressCacheEntry>,
+    pub get_proc_address_cache: foldhash::HashMap<String, GetProcAddressCacheEntry>,
     pub next_module_handle: ModuleHandle,
     /// Guest-DLL exports a host handler serves instead of the module's own
     /// code, keyed by lowercased `"library!name"`.
@@ -210,7 +210,7 @@ pub struct ModuleState {
     /// records the module's own entry point (the fall-through target) and, when
     /// the build dispatches exports through a writable pointer, that slot.
     /// See [`crate::host_exports`].
-    pub(crate) host_exports: ahash::HashMap<String, crate::host_exports::HostExportSite>,
+    pub(crate) host_exports: foldhash::HashMap<String, crate::host_exports::HostExportSite>,
     /// Notifications, dependencies and unloading of the loaded modules.
     pub(crate) lifecycle: crate::dll_lifecycle::DllLifecycle,
     /// Loader-provided static TLS: the process TLS index of every image with a

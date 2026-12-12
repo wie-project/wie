@@ -7,8 +7,8 @@
 //! `OpenPrinter` -> `StartDocPrinter` -> `StartPagePrinter` -> `WritePrinter`
 //! -> `EndPagePrinter` -> `EndDocPrinter` -> `ClosePrinter` spooling lifecycle.
 
-use ahash::{HashMap, HashMapExt};
 use anyhow::Result;
+use foldhash::{HashMap, HashMapExt};
 
 use crate::guest_memory::{read_u16, read_u32, write_bytes, write_u32, write_u64};
 use crate::kernel32::{read_ansi_string_from_cpu, read_wide_string_from_cpu};

@@ -63,8 +63,8 @@
 //! state lives in the `dll_states` slot [`crate::DllId::D3D12`], so a guest that
 //! never touches D3D12 pays one null pointer for it.
 
-use ahash::HashMap;
 use anyhow::Result;
+use foldhash::HashMap;
 
 use crate::fake_va::EXT_COM_D3D12_BASE;
 use crate::guest_memory::{read_bytes, write_u64};

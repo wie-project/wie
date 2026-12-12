@@ -59,8 +59,8 @@
 //! since the mechanism was introduced; neither is reachable from the D2D/WIC
 //! calls this module exists for.
 
-use ahash::HashMap;
 use anyhow::{Context as _, Result};
+use foldhash::HashMap;
 use wie_cpu::CpuEngine;
 
 use crate::guest_memory::read_u64;

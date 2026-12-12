@@ -644,7 +644,7 @@ fn handle_if_indextoname(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 pub struct IphlpapiState {
     /// Armed requests: guest `OVERLAPPED` → the handle its caller's `PHANDLE`
     /// received.
-    pending_addr_changes: ahash::HashMap<u64, u64>,
+    pending_addr_changes: foldhash::HashMap<u64, u64>,
     /// Next fake request handle to hand out.
     next_handle: u64,
 }
@@ -652,7 +652,7 @@ pub struct IphlpapiState {
 impl Default for IphlpapiState {
     fn default() -> Self {
         Self {
-            pending_addr_changes: ahash::HashMap::default(),
+            pending_addr_changes: foldhash::HashMap::default(),
             next_handle: FIRST_ADDR_CHANGE_HANDLE,
         }
     }

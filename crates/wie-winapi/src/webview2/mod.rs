@@ -58,8 +58,8 @@
 //! `131.0.2903.112`: a fixed version is the honest answer for a host that ships
 //! its own engine rather than one that updates under it.
 
-use ahash::HashMap;
 use anyhow::{Context as _, Result};
+use foldhash::HashMap;
 
 use crate::fake_va::EXT_COM_WEBVIEW2_BASE;
 use crate::guest_memory::write_u64;

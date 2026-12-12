@@ -60,8 +60,8 @@ pub(crate) mod xaml;
 #[cfg(test)]
 mod tests;
 
-use ahash::HashMap;
 use anyhow::Result;
+use foldhash::HashMap;
 use wie_cpu::CpuEngine;
 
 use crate::fake_va::EXT_COM_WINRT_BASE;

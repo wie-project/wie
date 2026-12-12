@@ -59,8 +59,8 @@
 use std::fmt::Write as _;
 use std::sync::PoisonError;
 
-use ahash::HashSet;
 use anyhow::Result;
+use foldhash::HashSet;
 use wie_cpu::CpuEngine;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 

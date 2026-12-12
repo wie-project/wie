@@ -762,7 +762,7 @@ pub(crate) fn inherited_handles(
             ipc.inherited_handles(&state.kernel.sync),
             ipc.inheritable.clone(),
         ),
-        None => (Vec::new(), ahash::HashSet::default()),
+        None => (Vec::new(), foldhash::HashSet::default()),
     };
     handles.extend(state.os_floor().inheritable_pipe_ends(&inheritable));
     handles.sort_by_key(crate::ipc::InheritedHandle::handle);

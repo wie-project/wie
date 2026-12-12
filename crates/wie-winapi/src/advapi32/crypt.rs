@@ -19,10 +19,10 @@ use crate::win64_args::arg;
 use std::fs::File;
 use std::io::Read;
 
-use ahash::{HashMap, HashMapExt};
 use anyhow::{Context, Result};
 use des::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use des::{TdesEde2, TdesEde3};
+use foldhash::{HashMap, HashMapExt};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use wie_cpu::CpuEngine;

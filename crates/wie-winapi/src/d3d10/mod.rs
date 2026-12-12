@@ -34,8 +34,8 @@
 //! and refuses rather than half-compiles), and the geometry-shader stream-output
 //! variant (macOS Metal has no counterpart).
 
-use ahash::HashMap;
 use anyhow::Result;
+use foldhash::HashMap;
 
 use crate::fake_va::EXT_COM_D3D10_BASE;
 use crate::guest_memory::{read_u64, write_bytes, write_u64};

@@ -54,7 +54,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use anyhow::Result;
 
 use crate::guest_memory::{read_u32, read_u64, write_u32, write_u64};
@@ -1054,7 +1054,7 @@ impl OsFloorState {
     /// pipe without an `Arc` crossing the session boundary.
     pub(crate) fn inheritable_pipe_ends(
         &self,
-        inheritable: &ahash::HashSet<u64>,
+        inheritable: &foldhash::HashSet<u64>,
     ) -> Vec<crate::ipc::InheritedHandle> {
         let mut ends: Vec<crate::ipc::InheritedHandle> = self
             .pipe_handles

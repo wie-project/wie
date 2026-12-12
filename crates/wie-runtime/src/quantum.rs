@@ -1923,7 +1923,7 @@ mod tests {
     use crate::memory::DEFAULT_LAYOUT;
     use crate::mt_runtime::lock;
     use crate::session::GuestTid;
-    use ahash::HashMapExt;
+    use foldhash::HashMapExt;
     use std::collections::VecDeque;
     use wie_cpu::{CodeHookOutcome, InvalidMemoryAccess};
     use wie_pe::ProcessIdentity;
@@ -1952,7 +1952,7 @@ mod tests {
         /// Scripted outcomes, consumed in order.
         script: VecDeque<Result<RunUntilHook, CpuError>>,
         /// Byte store for guest memory.
-        mem: ahash::HashMap<u64, u8>,
+        mem: foldhash::HashMap<u64, u8>,
         /// Every `mem_write` to the guest TEB last-error mirror.
         last_error_writes: Vec<u32>,
         /// Every `virtual_alloc(addr, size, type, protect)` call.
@@ -1980,7 +1980,7 @@ mod tests {
             rsp: 0x1000,
             run_calls: Vec::new(),
             script: VecDeque::new(),
-            mem: ahash::HashMap::new(),
+            mem: foldhash::HashMap::new(),
             last_error_writes: Vec::new(),
             virtual_alloc_calls: Vec::new(),
             virtual_protect_calls: Vec::new(),
