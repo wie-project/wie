@@ -32,8 +32,6 @@ thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
-serde = { version = "1.0", features = ["derive"] }
-
 goblin = "0.9"
 
 foldhash = "0.2"

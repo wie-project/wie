@@ -19,7 +19,6 @@
 
 use anyhow::{Context, Result, bail};
 pub use goblin::pe::PE;
-use serde::Serialize;
 use std::path::Path;
 
 pub mod clr;
@@ -36,7 +35,7 @@ pub use resources::{
 };
 
 /// COFF `Machine` type (Microsoft PE format, `IMAGE_FILE_MACHINE_*`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Machine(u16);
 
 impl Machine {
@@ -61,7 +60,7 @@ impl From<u16> for Machine {
 /// Loader identity of a parsed PE64 image.
 ///
 /// Entry VA is `image_base + entry_rva` (`AddressOfEntryPoint` in the optional header).
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeIdentity {
     /// Host path used when the image was opened (display / diagnostics)
     pub path: String,
@@ -100,7 +99,7 @@ pub struct PeIdentity {
 }
 
 /// Guest-visible process identity derived from the host PE path.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessIdentity {
     /// Basename used for command line / module file name (e.g. `heap_alloc.exe`)
     pub module_file_name: String,
@@ -250,7 +249,7 @@ pub fn pe_identity_from_file(path: &Path) -> Result<PeIdentity> {
 }
 
 /// Basic `PE` image information needed before loading the executable.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct PeImageSummary {
     /// Input file path
     pub path: String,
@@ -281,7 +280,7 @@ pub struct PeImageSummary {
 }
 
 /// `PE` section metadata needed for image mapping.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct PeSectionSummary {
     /// Section name
     pub name: String,
@@ -335,7 +334,7 @@ const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 
 /// One section in a [`PeMapPlan`] with final guest protect.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeSectionMap {
     /// Section name (e.g. `.text`)
     pub name: String,
@@ -354,7 +353,7 @@ pub struct PeSectionMap {
 }
 
 /// Plan for mapping a PE image into guest memory: section layout and page protects.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeMapPlan {
     /// Preferred image base
     pub image_base: u64,
@@ -471,7 +470,7 @@ pub fn page_align_image_range(rva: u64, len: u64, size_of_image: u64) -> Option<
 }
 
 /// Imported `PE` function metadata.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct PeImportSummary {
     /// Imported library name
     pub library: String,
@@ -493,7 +492,7 @@ pub struct PeImportSummary {
 }
 
 /// Loaded `PE` image layout prepared for runtime mapping.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct PeLoadedImageSummary {
     /// Preferred image base (from PE optional header)
     pub image_base: u64,
@@ -515,7 +514,7 @@ pub struct PeLoadedImageSummary {
 }
 
 /// Patched fake import entry.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct PePatchedImport {
     /// Imported library name
     pub library: String,

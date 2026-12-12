@@ -16,7 +16,6 @@
 //! for callers that already have both pieces.
 
 use anyhow::{Context, Result};
-use serde::Serialize;
 
 use crate::{PE, read_u16, read_u32, rva_to_file_offset};
 
@@ -33,7 +32,7 @@ const FLAGS_OFFSET: usize = 16;
 /// `cb`, `MajorRuntimeVersion`, `MinorRuntimeVersion`, `MetaData` (RVA+size),
 /// `Flags`, `EntryPointToken`, `Resources` (RVA+size),
 /// `StrongNameSignature` (RVA+size).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClrHeader {
     /// `cb`: size of the header in bytes (72 for every conforming image).
     pub cb: u32,
