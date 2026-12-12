@@ -360,6 +360,7 @@ pub mod process_thread;
 pub mod stack_alloc;
 pub mod string;
 pub mod sync;
+pub mod waitable_timer;
 
 // The console API surface's owner is `crate::console` (`DllId::Console`), so the
 // handlers are imported rather than defined here (ADR-0005 stage 1). A glob
@@ -497,6 +498,13 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getlocaleinfow",
     "getcurrentactctx",
     "getthreadpreferreduilanguages",
+    "getuserpreferreduilanguages",
+    "createwaitabletimerw",
+    "createwaitabletimerexw",
+    "setwaitabletimer",
+    "setwaitabletimerex",
+    "cancelwaitabletimer",
+    "getsystempreferreduilanguages",
     "getuserdefaultlangid",
     "getuserdefaultlcid",
     "getuserdefaultlocalename",
@@ -1271,7 +1279,20 @@ pub fn dispatch_kernel32_extra(
         )?)),
         "__wie_dll_loaded" => Ok(Some(crate::dll_lifecycle::handle_loaded(ctx)?)),
         "__wie_dll_load_failed" => Ok(Some(crate::dll_lifecycle::handle_load_failed(ctx)?)),
-        "getthreadpreferreduilanguages" => Ok(Some(handle_get_thread_preferred_ui_languages(ctx)?)),
+        // One UI language: the thread, user and system lists are the same list.
+        "getthreadpreferreduilanguages"
+        | "getuserpreferreduilanguages"
+        | "getsystempreferreduilanguages" => {
+            Ok(Some(handle_get_thread_preferred_ui_languages(ctx)?))
+        }
+        "createwaitabletimerw" => Ok(Some(waitable_timer::handle_create_waitable_timer_w(ctx)?)),
+        "createwaitabletimerexw" => Ok(Some(waitable_timer::handle_create_waitable_timer_ex_w(
+            ctx,
+        )?)),
+        "setwaitabletimer" | "setwaitabletimerex" => {
+            Ok(Some(waitable_timer::handle_set_waitable_timer(ctx)?))
+        }
+        "cancelwaitabletimer" => Ok(Some(waitable_timer::handle_cancel_waitable_timer(ctx)?)),
         "getuserdefaultlocalename" => Ok(Some(handle_get_user_default_locale_name(ctx)?)),
         "getuserdefaultlcid"
         | "getsystemdefaultlcid"

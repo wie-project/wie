@@ -114,6 +114,9 @@ pub struct SyncState {
     pub(crate) suspended_spawns: HashMap<u64, PendingSpawn>,
     /// Pending `WaitForMultipleObjects` args, keyed by guest TID of the waiter.
     pub multi_wait: HashMap<u32, MultiWaitRequest>,
+    /// Waitable-timer handles → arm generation (see
+    /// [`crate::kernel32::waitable_timer`]); the timer body is the handle's event.
+    pub waitable_timers: HashMap<u64, Arc<std::sync::atomic::AtomicU64>>,
     /// `ReadDirectoryChangesW` anchors keyed by the guest file handle that
     /// `CreateFileW(FILE_LIST_DIRECTORY)` returned for a directory.
     ///
@@ -195,6 +198,7 @@ impl SyncState {
             pending_spawns: Vec::new(),
             suspended_spawns: HashMap::new(),
             multi_wait: HashMap::new(),
+            waitable_timers: HashMap::new(),
             watch_handles: HashMap::new(),
             process_dying: false,
             exit_owner: None,
