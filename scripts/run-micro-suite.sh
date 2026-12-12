@@ -400,6 +400,16 @@ run_suite() {
         rm -f "$yield_log"
         return "$yield_rc"
         ;;
+      exit_flush.exe)
+        # The parent re-spawns its own image from `C:\exit_flush.exe`.
+        FLUSH_ROOT="$(mktemp -d)"
+        mkdir -p "$FLUSH_ROOT/drive_c"
+        cp "$OUT/exit_flush.exe" "$FLUSH_ROOT/drive_c/exit_flush.exe"
+        flush_rc=0
+        "$CLI" run "$exe" --root "$FLUSH_ROOT" </dev/null || flush_rc=$?
+        rm -rf "$FLUSH_ROOT"
+        return "$flush_rc"
+        ;;
       suspended_spawn_fs.exe)
         # `CREATE_SUSPENDED`: the child half sits at drive_c's root because the
         # spawn path is a compile-time `C:\suspended_spawn_child_fs.exe`. It
@@ -695,7 +705,7 @@ run_suite() {
       return "$share_rc"
     fi
 
-    if [[ "${ONLY_EXE}" == "vcpu_yield" ]]; then
+    if [[ "${ONLY_EXE}" == "vcpu_yield" || "${ONLY_EXE}" == "exit_flush" ]]; then
       run_one_all_exe "$target"
       return $?
     fi
