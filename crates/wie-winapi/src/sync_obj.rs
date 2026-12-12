@@ -80,6 +80,17 @@ pub const WAIT_FAILED: u32 = 0xffff_ffff;
 /// `INFINITE` timeout.
 pub const INFINITE: u32 = 0xffff_ffff;
 
+/// First kernel-object handle. Windows handles are multiples of four that fit
+/// a signed 32-bit int (`HandleToLong` is lossless, and Chromium-derived code
+/// `checked_cast<int>`s them), with the low two bits free for callers' tags
+/// (`OVERLAPPED.hEvent | 1`). Above the token (`0x7000_xxxx`) and
+/// power-notify (`0x7200_xxxx`) values, below the TEB page.
+pub(crate) const FIRST_KERNEL_HANDLE: u64 = 0x0000_0000_7400_0004;
+/// Kernel handles step by four (see [`FIRST_KERNEL_HANDLE`]).
+const KERNEL_HANDLE_STRIDE: u64 = 4;
+/// Exclusive end of the kernel-handle range; the allocator wraps there.
+const LAST_KERNEL_HANDLE: u64 = 0x0000_0000_7EF0_0000;
+
 /// Handle table + wait infrastructure owned by [`crate::WinApiState`].
 #[derive(Debug, Clone, Default)]
 pub struct SyncState {
@@ -188,7 +199,7 @@ impl SyncState {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            next_handle: KernelHandle::from(0x0000_0000_8000_0001),
+            next_handle: KernelHandle::from(FIRST_KERNEL_HANDLE),
             objects: HashMap::new(),
             thread_cpu: HashMap::new(),
             cs_waiters: SrwWaitersHandle::default(),
@@ -214,9 +225,9 @@ impl SyncState {
 
     fn alloc_handle(&mut self) -> KernelHandle {
         let h = self.next_handle;
-        let next = h.as_u64().saturating_add(1);
-        self.next_handle = if next == 0 || next == u64::MAX {
-            KernelHandle::from(0x0000_0000_8000_0001)
+        let next = h.as_u64().saturating_add(KERNEL_HANDLE_STRIDE);
+        self.next_handle = if next >= LAST_KERNEL_HANDLE {
+            KernelHandle::from(FIRST_KERNEL_HANDLE)
         } else {
             KernelHandle::from(next)
         };

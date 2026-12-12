@@ -1808,10 +1808,9 @@ pub(crate) fn write_overlapped(
 /// Set `OVERLAPPED.hEvent`, if the value names an event object.
 ///
 /// Bit 0 of `hEvent` is reserved on Windows and a set bit is the "no event"
-/// marker, but WIE's kernel handles are allocated from `0x8000_0001` upwards
-/// one at a time, so half of them carry that bit and a bit test would drop
-/// those completions silently. The handle table is the real oracle: a marker
-/// value names no object and is left alone, and a live event is signalled.
+/// marker. WIE's kernel handles are multiples of four, but other handle
+/// tables are not, so the handle table stays the oracle: a marker value names
+/// no object and is left alone, and a live event is signalled.
 pub(crate) fn signal_overlapped_event(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,

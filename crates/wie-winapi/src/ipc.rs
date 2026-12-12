@@ -508,7 +508,7 @@ pub fn pipe_by_id(id: u64) -> Option<Arc<PipeObject>> {
 /// First handle value this session hands out for a pipe end / section.
 ///
 /// Between the file-handle range (`0x6700_0001`) and the kernel-object range
-/// (`0x8000_0001`), so the three tables stay disjoint by construction.
+/// (`0x7400_0004`), so the three tables stay disjoint by construction.
 const FIRST_IPC_HANDLE: u64 = 0x0000_0000_6800_0001;
 
 /// One end of a pipe, as this session's handle table sees it.
