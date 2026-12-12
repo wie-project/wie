@@ -2,15 +2,64 @@
 //! conversions at the guest–host boundary. Reads stop at 4 KiB page
 //! boundaries so an unmapped tail page cannot fail a valid prefix.
 //!
-//! The ANSI paths use the WHATWG windows-1252 codec (`encoding_rs`) — the
-//! single-byte mapping Windows uses for ACP 1252, C1 range (0x80–0x9F)
-//! included.
+//! The ANSI paths use the WHATWG windows-1252 codec — the single-byte mapping
+//! Windows uses for ACP 1252, C1 range (0x80–0x9F) included.
 
 use anyhow::{Context, Result};
 
 /// 4 KiB — the guest page size. Bulk reads stop at the page boundary so an
 /// unmapped following page cannot fail a read whose prefix is valid.
 const PAGE_SIZE: u64 = 4096;
+
+/// The WHATWG windows-1252 index entries for the C1 range (bytes 0x80–0x9F),
+/// in byte order. Every other byte decodes to its Latin-1 code point (U+00XX)
+/// and every other char encodes to its Latin-1 byte, so this is the only
+/// table the codec needs — the same one `encoding_rs` used before it was
+/// dropped as a dependency.
+const CP1252_C1_TABLE: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
+/// Decode one windows-1252 byte: the C1 range goes through the index table
+/// (the five undefined spots 0x81/0x8D/0x8F/0x90/0x9D map to the same C1 code
+/// point, matching the WHATWG codec), everything else is Latin-1.
+fn decode_cp1252_byte(byte: u8) -> char {
+    match byte {
+        0x80..=0x9F => CP1252_C1_TABLE[usize::from(byte) - 0x80],
+        _ => char::from(byte),
+    }
+}
+
+/// Decode a byte slice as windows-1252 (the WHATWG codec: never fails, every
+/// byte maps to exactly one char).
+fn decode_cp1252(bytes: &[u8]) -> String {
+    bytes.iter().map(|&byte| decode_cp1252_byte(byte)).collect()
+}
+
+/// Encode one char as windows-1252: `None` when the char has no single-byte
+/// mapping (this is the encoder's "error" signal — WHATWG's convenience
+/// `encode()` would emit a numeric character reference like `&#257;` instead,
+/// which is NOT what Windows `WideCharToMultiByte(CP_ACP)` writes and would
+/// corrupt A-buffer sizes).
+fn encode_cp1252_char(ch: char) -> Option<u8> {
+    let code = u32::from(ch);
+    // ASCII is the identity.
+    if code < 0x80 {
+        return Some(code as u8);
+    }
+    // The C1-range entries the index actually defines (including the five C1
+    // code points that double as byte values 0x81/0x8D/0x8F/0x90/0x9D).
+    if let Some(pos) = CP1252_C1_TABLE.iter().position(|&table_ch| table_ch == ch) {
+        return Some(0x80 + pos as u8);
+    }
+    // Latin-1 (U+00A0..=U+00FF) is the identity; U+0080 is not in the index at
+    // all (0x80 encodes '€'), so it falls through to `None` with the rest of
+    // the unmappable chars.
+    u8::try_from(code).ok().filter(|byte| *byte >= 0xA0)
+}
 
 /// Read up to `len` guest bytes starting at `addr` into `buf`, staying inside the
 /// current 4 KiB page. Returns the number of bytes actually copied (≤ `len`).
@@ -63,10 +112,7 @@ pub(crate) fn decode_ansi_lossy(bytes: &[u8]) -> String {
         .collect::<Vec<u8>>();
     match std::str::from_utf8(&head) {
         Ok(valid) => valid.to_owned(),
-        Err(_) => {
-            let (decoded, _, _) = encoding_rs::WINDOWS_1252.decode(&head);
-            decoded.into_owned()
-        }
+        Err(_) => decode_cp1252(&head),
     }
 }
 
@@ -350,28 +396,17 @@ pub(crate) fn write_fixed_utf16(
 /// Encode `text` as Windows-1252 bytes, one byte per char, with Windows'
 /// `?` (0x3F) fallback for chars cp1252 cannot represent.
 ///
-/// The WHATWG codec's convenience `encode()` emits a numeric character
-/// reference (e.g. `&#128512;`) for unmappable chars — that is the spec's
-/// encoder behavior, but it is NOT what Windows `WideCharToMultiByte(CP_ACP)`
-/// writes, and the multi-byte expansion would corrupt A-buffer sizes. So the
-/// fast path uses the codec only when every char is mappable (ASCII is a
-/// zero-copy borrow); otherwise each unmappable char is substituted with '?'
-/// first and the codec encodes the result. Output is byte-identical to the
-/// Windows ACP write path.
+/// Every mappable char encodes to exactly one byte, so a text with no
+/// unmappable char IS its cp1252 byte string. When some char is unmappable,
+/// each one is substituted with '?' first — the WHATWG encoder's numeric
+/// character reference fallback (`&#128512;`) is not Windows
+/// `WideCharToMultiByte(CP_ACP)` behavior, and the multi-byte expansion would
+/// corrupt A-buffer sizes. Output is byte-identical to the Windows ACP write
+/// path.
 pub(crate) fn encode_cp1252(text: &str) -> Vec<u8> {
-    let (encoded, _, had_errors) = encoding_rs::WINDOWS_1252.encode(text);
-    if !had_errors {
-        return encoded.into_owned();
-    }
-
-    let mut scratch = [0_u8; 4];
-    let mut replaced = String::with_capacity(text.len());
-    for ch in text.chars() {
-        let (_, _, char_had_errors) =
-            encoding_rs::WINDOWS_1252.encode(ch.encode_utf8(&mut scratch));
-        replaced.push(if char_had_errors { '?' } else { ch });
-    }
-    encoding_rs::WINDOWS_1252.encode(&replaced).0.into_owned()
+    text.chars()
+        .map(|ch| encode_cp1252_char(ch).unwrap_or(b'?'))
+        .collect()
 }
 
 /// Writes a NUL-terminated ANSI string and returns the number of content bytes.
@@ -515,10 +550,8 @@ mod tests {
         // Latin-1 range identity: é → 0xE9.
         assert_eq!(cp1252_bytes("é"), [0xE9]);
         // Decode mirrors the table: 0x80 → €, lone 0xE9 → é.
-        let (decoded, _, _) = encoding_rs::WINDOWS_1252.decode(&[0x80]);
-        assert_eq!(decoded, "€");
-        let (decoded, _, _) = encoding_rs::WINDOWS_1252.decode(&[0xE9]);
-        assert_eq!(decoded, "é");
+        assert_eq!(decode_cp1252(&[0x80]), "€");
+        assert_eq!(decode_cp1252(&[0xE9]), "é");
     }
 
     #[test]
@@ -536,22 +569,29 @@ mod tests {
     }
 
     #[test]
-    fn whatwg_raw_encode_emits_numeric_reference() {
-        // The verification behind the '?' substitution: encoding_rs's
-        // convenience `encode()` writes the WHATWG numeric character
-        // reference for unmappables — NOT Windows' '?'. That multi-byte
-        // expansion would corrupt A-buffer sizes, so `encode_cp1252` must
-        // substitute. Pinned here so the substitution cannot be "simplified"
-        // back into a bare `encode()`.
+    fn raw_cp1252_encoder_never_expands_a_char() {
+        // The verification behind the '?' substitution: the raw per-char
+        // encoder maps every char to at most ONE byte and reports `None` for
+        // unmappables — there is no WHATWG-style numeric character reference
+        // path (`&#257;`) that could expand a char to multiple bytes and
+        // corrupt A-buffer sizes. Pinned so `encode_cp1252`'s '?' fallback
+        // cannot be "simplified" into a multi-byte-emitting encoder.
+        assert_eq!(encode_cp1252_char('ā'), None, "U+0101 is not in cp1252");
         assert_eq!(
-            encoding_rs::WINDOWS_1252.encode("ā").0.as_ref(),
-            b"&#257;",
-            "WHATWG encoder writes &#257;, Windows writes '?'"
+            encode_cp1252_char('\u{1F600}'),
+            None,
+            "astral chars are unmappable"
         );
-        assert_eq!(
-            encoding_rs::WINDOWS_1252.encode("😀").0.as_ref(),
-            b"&#128512;"
-        );
+        assert_eq!(encode_cp1252_char('é'), Some(0xE9));
+        assert_eq!(encode_cp1252_char('€'), Some(0x80));
+        // The undefined index spots round-trip to the same C1 code point.
+        for byte in [0x81_u8, 0x8D, 0x8F, 0x90, 0x9D] {
+            assert_eq!(
+                encode_cp1252_char(decode_cp1252_byte(byte)),
+                Some(byte),
+                "0x{byte:02X} round-trips"
+            );
+        }
     }
 
     #[test]
