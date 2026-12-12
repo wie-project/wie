@@ -401,6 +401,7 @@ pub(crate) fn dispatch_worker_policy(
         // guest stream; fwrite bypasses it). Windows flushes stdout at
         // process exit — without this, trailing printf output is lost.
         winapi_state.flush_console();
+        winapi_state.flush_files_at_exit(core.engine());
         let code =
             u32::try_from(core.engine().read_rcx().unwrap_or(0) & u64::from(u32::MAX)).unwrap_or(0);
         winapi_state.scheduler().set_exit_code(code);
@@ -428,6 +429,7 @@ pub(crate) fn dispatch_worker_policy(
                 winapi_state.scheduler().mark_process_dying();
                 winapi_state.scheduler().broadcast_shutdown();
                 winapi_state.flush_console();
+                winapi_state.flush_files_at_exit(core.engine());
                 tracing::error!(
                     code = format_args!("{code:#x}"),
                     tid = winapi_state.active_tid(),
@@ -446,6 +448,7 @@ pub(crate) fn dispatch_worker_policy(
                 winapi_state.scheduler().mark_process_dying();
                 winapi_state.scheduler().broadcast_shutdown();
                 winapi_state.flush_console();
+                winapi_state.flush_files_at_exit(core.engine());
                 tracing::warn!(
                     code = format_args!("{code:#x}"),
                     tid = winapi_state.active_tid(),

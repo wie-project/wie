@@ -961,6 +961,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
             // process exit — without this, trailing printf output is silently
             // lost.
             guard.flush_console();
+            guard.flush_files_at_exit(core.engine());
             // A non-zero exit code is a failure signal — log it so a live run
             // shows WHY the guest stopped, not just the bare code (micro
             // self-tests exit with the failing stage's code and trace the
@@ -1409,6 +1410,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                             guard.present().drain_pending_publishes();
                         }
                         guard.flush_console();
+                        guard.flush_files_at_exit(core.engine());
                         tracing::error!(
                             code = format_args!("{code:#x}"),
                             thread = guard.active_tid(),
@@ -1431,6 +1433,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                             guard.present().drain_pending_publishes();
                         }
                         guard.flush_console();
+                        guard.flush_files_at_exit(core.engine());
                         // The same one-line context the unhandled-exception arm
                         // carries: a process that ends itself through this call
                         // names its reason in the API that answered just before,
