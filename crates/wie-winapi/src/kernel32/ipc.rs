@@ -217,7 +217,8 @@ fn read_object_name(
 /// Shared body of `CreateEventA/W`.
 fn create_event(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _attributes = engine.read_rcx()?;
+    let attributes_va = engine.read_rcx()?;
+    let inherit = security_attributes_inherit(engine, attributes_va);
     let manual_reset = engine.read_rdx()? != 0;
     let initial = engine.read_r8()? != 0;
     let name_va = engine.read_r9()?;
@@ -235,6 +236,9 @@ fn create_event(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandle
             (handle, false)
         }
     };
+    if inherit {
+        state.ipc().set_inheritable(handle, true);
+    }
     state.process.last_error = if already_existed {
         ERROR_ALREADY_EXISTS
     } else {
@@ -296,7 +300,8 @@ pub fn handle_open_event_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 /// `bInitialOwner == FALSE` therefore starts it signaled (available).
 fn create_mutex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _attributes = engine.read_rcx()?;
+    let attributes_va = engine.read_rcx()?;
+    let inherit = security_attributes_inherit(engine, attributes_va);
     let _initial_owner = engine.read_rdx()?;
     let name_va = engine.read_r8()?;
     let name = read_object_name(engine, name_va, wide)?;
@@ -313,6 +318,9 @@ fn create_mutex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandle
             (handle, false)
         }
     };
+    if inherit {
+        state.ipc().set_inheritable(handle, true);
+    }
     state.process.last_error = if already_existed {
         ERROR_ALREADY_EXISTS
     } else {
@@ -366,7 +374,8 @@ pub fn handle_open_mutex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 /// Shared body of `CreateSemaphoreA/W`.
 fn create_semaphore(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _attributes = engine.read_rcx()?;
+    let attributes_va = engine.read_rcx()?;
+    let inherit = security_attributes_inherit(engine, attributes_va);
     let initial_raw = engine.read_rdx()?;
     let maximum_raw = engine.read_r8()?;
     let name_va = engine.read_r9()?;
@@ -390,6 +399,9 @@ fn create_semaphore(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
             (handle, false)
         }
     };
+    if inherit {
+        state.ipc().set_inheritable(handle, true);
+    }
     state.process.last_error = if already_existed {
         ERROR_ALREADY_EXISTS
     } else {
