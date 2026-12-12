@@ -1382,6 +1382,7 @@ mod power;
 mod registry;
 mod resource;
 mod rtl;
+pub(crate) use rtl::wait_address_bytes_equal;
 mod wine;
 
 #[cfg(test)]
