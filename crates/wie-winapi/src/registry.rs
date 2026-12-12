@@ -80,6 +80,7 @@ impl RegistryState {
         // across a WIE upgrade. It is seeded before the early return below
         // because a session with no bottle root still has to answer it.
         seed_virtual_edge_webview2(&mut self.virtual_values);
+        seed_virtual_com_classes(&mut self.virtual_values);
         let Some(root) = root else { return };
         let path = hive_file_path(root);
         match std::fs::read(&path) {
@@ -539,6 +540,44 @@ fn seed_virtual_edge_webview2(values: &mut HashMap<String, Vec<RegistryValue>>) 
     entry.push(reg_sz("pv", crate::webview2::EDGE_RUNTIME_VERSION));
     entry.push(reg_sz("name", EDGE_WEBVIEW2_CLIENT_NAME));
     entry.push(reg_dword("isWebView2Runtime", 1));
+}
+
+/// COM classes combase cannot find on its own, as
+/// `(CLSID, server DLL, ThreadingModel)`.
+///
+/// Wine combase's `CoCreateInstance` finds an in-process server only through
+/// `HKLM\Software\Classes\CLSID\{clsid}\InprocServer32`; without the key it
+/// answers `REGDB_E_CLASSNOTREG`. The threading model is the one the server
+/// registers on Windows (and in Wine's own `.idl` registration): `Both` lets
+/// an MTA caller (Chromium's Core Audio) use the object directly, `Apartment`
+/// is what `msctf` declares.
+const SEEDED_COM_CLASSES: &[(&str, &str, &str)] = &[
+    // CLSID_MMDeviceEnumerator -> WIE host builtin (crate::audio)
+    (
+        "{BCDE0395-E52F-467C-8E3D-C4579291692E}",
+        "mmdevapi.dll",
+        "Both",
+    ),
+    // CLSID_TF_ThreadMgr -> Wine msctf.dll (vscode native-keymap)
+    (
+        "{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}",
+        "msctf.dll",
+        "Apartment",
+    ),
+];
+
+/// Seed the `InprocServer32` keys of [`SEEDED_COM_CLASSES`], virtually: they
+/// describe this WIE build's servers, not the bottle.
+fn seed_virtual_com_classes(values: &mut HashMap<String, Vec<RegistryValue>>) {
+    for (clsid, server, threading_model) in SEEDED_COM_CLASSES {
+        let entry = values
+            .entry(format!(
+                r"HKLM\Software\Classes\CLSID\{clsid}\InprocServer32"
+            ))
+            .or_default();
+        entry.push(reg_sz("", server));
+        entry.push(reg_sz("ThreadingModel", threading_model));
+    }
 }
 
 fn seed_user_shell_folders(values: &mut HashMap<String, Vec<RegistryValue>>) {
