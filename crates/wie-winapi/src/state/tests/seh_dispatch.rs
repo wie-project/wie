@@ -299,6 +299,7 @@ fn test_rtl_unwind_to_a_teb_frame_pops_the_chain_and_resumes() {
         crate::seh::SehPending {
             steps: Vec::new(),
             expect_catch_return: false,
+            catch_continuation: [0; 2],
             expect_cleanup_resume: false,
             teb_handler_return: None,
         },
