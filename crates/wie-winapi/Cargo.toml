@@ -14,9 +14,14 @@ libc = "0.2"
 ab_glyph = "0.2"
 fontdb = "0.24"
 zerocopy = { version = "0.8", features = ["derive"] }
-notify = { version = "7", features = ["macos_kqueue"] }
-sha1 = "0.10"
-sha2 = "0.10"
+# `default-features` off drops the FSEvents backend (`fsevent-sys`); only the
+# kqueue backend (`macos_kqueue`) backs the directory watchers here.
+notify = { version = "7", default-features = false, features = ["macos_kqueue"] }
+# SHA-1/SHA-256..512 digests (`src/bcrypt.rs`, `src/registry.rs`,
+# `src/advapi32/crypt.rs`, `src/vfs/guest_dlls.rs`) on the same 0.11 /
+# `digest 0.11` line `rustls-rustcrypto` and `p12-keystore` already pull.
+sha1 = "0.11"
+sha2 = "0.11"
 # 3DES-CBC for the CryptoAPI CSP surface (`src/advapi32/crypt.rs`): Wine's
 # `crypt32` runs `CryptProtectData` through `CryptEncrypt`, so a derived key has
 # to encrypt for real. Already in Cargo.lock through `p12-keystore`, and the
