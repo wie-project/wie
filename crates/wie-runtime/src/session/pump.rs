@@ -303,6 +303,40 @@ impl<'a> SessionPumpHooks<'a> {
             outer_name,
             outer_fake_va,
             kind: CallbackKind::OneShot { request },
+            resume: None,
+        });
+
+        Ok(())
+    }
+
+    /// Begins a due WINMM timer callback at the API stop `outer_fake_va`.
+    ///
+    /// On Windows the timer fires on its own thread; WIE runs it on the
+    /// primary at the next stop, so the stop it lands on is not its caller.
+    /// The registers are saved here and [`Self::complete_guest_callback`]
+    /// restores them and re-executes the stop.
+    fn begin_timer_interrupt(
+        &mut self,
+        core: &mut QuantumCore<'_>,
+        request: GuestCallbackRequest,
+        outer_library: Arc<str>,
+        outer_name: Arc<str>,
+        outer_fake_va: u64,
+    ) -> Result<()> {
+        let trampoline = core.layout().callback_return_trampoline_va;
+        let (dispatch_rsp, saved) = core.with_locked(|engine, _| {
+            let saved = Box::new(engine.snapshot_thread_context());
+            crate::guest_callback::install_guest_callback_frame(engine, &request, trampoline)
+                .map(|rsp| (rsp, saved))
+        })?;
+
+        self.pending_callbacks.push(PendingGuestCallback {
+            dispatch_rsp,
+            outer_library,
+            outer_name,
+            outer_fake_va,
+            kind: CallbackKind::OneShot { request },
+            resume: Some(saved),
         });
 
         Ok(())
@@ -345,6 +379,7 @@ impl<'a> SessionPumpHooks<'a> {
                 request,
                 id: enumeration_id,
             },
+            resume: None,
         });
 
         Ok(())
@@ -373,6 +408,7 @@ impl<'a> SessionPumpHooks<'a> {
             outer_name,
             outer_fake_va,
             kind: CallbackKind::InitOnce(request),
+            resume: None,
         });
 
         Ok(())
@@ -453,6 +489,7 @@ impl<'a> SessionPumpHooks<'a> {
                 outer_name: Arc::clone(&pending.outer_name),
                 outer_fake_va: pending.outer_fake_va,
                 kind: CallbackKind::OneShot { request },
+                resume: None,
             });
             return Ok(GuestCallbackCompletion {
                 outer_library: pending.outer_library,
@@ -462,6 +499,28 @@ impl<'a> SessionPumpHooks<'a> {
                 // Not used for a continuation: the pump re-enters the loop and
                 // `WM_CREATE` runs on the following iteration.
                 return_address: 0,
+            });
+        }
+
+        // An interrupting timer callback completes nothing: the interrupted
+        // stop runs again with the registers it had.
+        if let Some(saved) = pending.resume {
+            core.with_locked(|engine, _| -> Result<()> {
+                engine.restore_thread_context(&saved);
+                engine
+                    .write_rsp(pending.dispatch_rsp)
+                    .context("failed to restore RSP after timer callback")?;
+                engine
+                    .write_rip(pending.outer_fake_va)
+                    .context("failed to resume the interrupted API stop")?;
+                Ok(())
+            })?;
+            return Ok(GuestCallbackCompletion {
+                outer_library: pending.outer_library,
+                outer_name: pending.outer_name,
+                outer_fake_va: pending.outer_fake_va,
+                return_value: lresult,
+                return_address: pending.outer_fake_va,
             });
         }
 
@@ -886,7 +945,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         return_address: None,
                     });
                     drop(guard);
-                    if let Err(error) = self.begin_guest_callback(
+                    if let Err(error) = self.begin_timer_interrupt(
                         core,
                         request,
                         outer_library,
@@ -1093,7 +1152,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                                         return_address: None,
                                     });
                                     drop(guard);
-                                    if let Err(error) = self.begin_guest_callback(
+                                    if let Err(error) = self.begin_timer_interrupt(
                                         core,
                                         request,
                                         outer_library,
