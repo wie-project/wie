@@ -32,6 +32,7 @@ pub use time::*;
 pub use vol::*;
 pub use watch::*;
 
+pub(crate) mod coherence;
 mod dir;
 pub(crate) mod open;
 mod path;
@@ -862,6 +863,9 @@ fn set_end_of_file_info(
 /// Handles `KERNEL32.dll!SetEndOfFile` — truncate (or extend) at the cursor.
 pub fn handle_set_end_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
+    // `SetFilePointerEx` runs as an in-guest stub; truncating at the stale host
+    // cursor cut Chromium's block files to 0 bytes.
+    let _ = crate::guest_io_host::sync_host_cursor_from_guest(ctx.engine, ctx.state, handle).ok();
     let cursor = match find_open_file(ctx.state, handle) {
         Some(open_file) => open_file.cursor,
         None => {
@@ -878,7 +882,11 @@ pub fn handle_set_end_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 /// The body `SetEndOfFile` (at the handle's cursor) and `SetFileInformationByHandle`'s
 /// `FileEndOfFileInfo` (at an explicit length) share — one implementation so a
 /// streaming host file and a buffered guest file cannot diverge between them.
-fn resize_open_file(ctx: &mut HandlerContext<'_>, handle: u64, length: u64) -> Result<u64> {
+pub(crate) fn resize_open_file(
+    ctx: &mut HandlerContext<'_>,
+    handle: u64,
+    length: u64,
+) -> Result<u64> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     if !is_open_file_handle(state, handle) {
@@ -916,6 +924,9 @@ fn resize_open_file(ctx: &mut HandlerContext<'_>, handle: u64, length: u64) -> R
             // Buffered bytes mutated: the host file no longer matches them.
             open_file.host_dirty = true;
         }
+        // Every handle on the file sees the new length, as on Windows.
+        coherence::mirror_to_siblings(state, handle, None);
+        coherence::publish_sibling_sizes(engine, state, handle);
         sync_open_bytes_to_virtual(state, &path, handle);
         persist_open_file_to_host(state, handle);
         // Publish the resized size into the guest handle table.

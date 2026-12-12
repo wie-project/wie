@@ -136,6 +136,29 @@ pub fn unregister_open_file(
     Ok(())
 }
 
+/// Publishes only the size of `handle` into the guest table. For a sibling
+/// handle whose bytes another handle just changed: its cursor is the guest's
+/// (the seek stub moves it without a host stop), so it must not be overwritten.
+pub fn sync_slot_size_from_host(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &WinApiState,
+    handle: u64,
+) -> Result<()> {
+    let Some(file) = state.file_io.open_files.get(&handle) else {
+        return Ok(());
+    };
+    let (Some(slot_i), Some(cfg)) = (file.guest_slot_index, state.file_io.guest_io.as_ref()) else {
+        return Ok(());
+    };
+    let Some(slot_va) = usize::try_from(slot_i)
+        .ok()
+        .and_then(|slot| slot_va_at(cfg.table_va, slot))
+    else {
+        return Ok(());
+    };
+    write_u64(engine, slot_va.wrapping_add(16), file.size())
+}
+
 /// Syncs the guest table's cursor/size for a handle from host state.
 ///
 /// These two u64 writes are the whole payload: the guest-side SetFilePointer /
