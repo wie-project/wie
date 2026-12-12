@@ -1,8 +1,7 @@
 use super::{
     Context, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, GlobalAtomRecord, HEAP_SIZE_FAILURE,
-    HEAP_ZERO_MEMORY, HandlerContext, Result, WinApiHandlerResult, allocate_fake_heap_block,
-    read_ansi_string_from_cpu, read_guest_utf16_lossy, ret_bool_true, ret_u64,
-    write_guest_utf16_units,
+    HEAP_ZERO_MEMORY, HandlerContext, Result, WinApiHandlerResult, read_ansi_string_from_cpu,
+    read_guest_utf16_lossy, ret_bool_true, ret_u64, write_guest_utf16_units,
 };
 
 /// Win32 `ERROR_NOT_ENOUGH_MEMORY` — a heap could not be created or grown.
@@ -611,7 +610,7 @@ pub fn handle_global_memory_status_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
 }
 /// Handles `KERNEL32.dll!LocalAlloc`.
 pub fn handle_local_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _flags = ctx
+    let flags = ctx
         .engine
         .read_rcx()
         .context("failed to read RCX for LocalAlloc")?;
@@ -621,9 +620,37 @@ pub fn handle_local_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
         .read_rdx()
         .context("failed to read RDX for LocalAlloc")?;
 
-    let return_value = allocate_fake_heap_block(ctx.engine, &ctx.heap, size);
+    let return_value = alloc_local_or_global(ctx, flags, size)?;
 
     ctx.finish(return_value)
+}
+
+/// `LMEM_ZEROINIT` and `GMEM_ZEROINIT`: the same bit in both APIs.
+const MEM_ZEROINIT: u64 = 0x0040;
+
+/// The `LocalAlloc` / `GlobalAlloc` block, zeroed when the caller asked.
+///
+/// A reused size-class block still holds its previous owner's bytes, and
+/// callers such as Wine's shell folders rely on `LMEM_ZEROINIT` for every
+/// field their constructor leaves unset.
+fn alloc_local_or_global(ctx: &mut HandlerContext<'_>, flags: u64, size: u64) -> Result<u64> {
+    let size = if size == 0 { 1 } else { size };
+    let (addr, virgin) = ctx
+        .heap
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .alloc_coherent_virgin(ctx.engine, size);
+    // Virgin bump space is demand-zero already; see `handle_heap_alloc`.
+    if addr != 0 && !virgin && flags & MEM_ZEROINIT != 0 {
+        let zero_len = ctx
+            .heap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .size_of(addr)
+            .unwrap_or(size);
+        zero_guest(ctx.engine, addr, usize::try_from(zero_len).unwrap_or(0))?;
+    }
+    Ok(addr)
 }
 /// Handles `KERNEL32.dll!LocalFree`.
 pub fn handle_local_free(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -693,7 +720,7 @@ pub fn handle_local_unlock(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 }
 /// Handles `KERNEL32.dll!GlobalAlloc`.
 pub fn handle_global_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _flags = ctx
+    let flags = ctx
         .engine
         .read_rcx()
         .context("failed to read RCX for GlobalAlloc")?;
@@ -703,7 +730,7 @@ pub fn handle_global_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         .read_rdx()
         .context("failed to read RDX for GlobalAlloc")?;
 
-    let return_value = allocate_fake_heap_block(ctx.engine, &ctx.heap, size);
+    let return_value = alloc_local_or_global(ctx, flags, size)?;
 
     ctx.finish(return_value)
 }
