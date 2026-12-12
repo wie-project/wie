@@ -1313,6 +1313,74 @@ fn dispatch_mmdev_device(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
     }
 }
 
+const VT_LPWSTR: u16 = 31;
+const VT_BLOB: u16 = 65;
+/// The one endpoint's `PKEY_AudioEndpoint_GUID`, stable across runs.
+const ENDPOINT_GUID: &str = "{57494500-0000-4000-8000-000000000001}";
+
+/// The `IPropertyStore` keys the default endpoint answers.
+enum DeviceProperty {
+    FriendlyName,
+    EndpointGuid,
+    DeviceFormat,
+}
+
+/// Match a 20-byte `PROPERTYKEY` (`fmtid` GUID, then `pid`).
+fn property_key(raw: &[u8; 20]) -> Option<DeviceProperty> {
+    // GUIDs in their in-memory (little-endian Data1..Data3) layout.
+    const DEVPKEY_DEVICE: [u8; 16] = [
+        0x4e, 0x25, 0x5c, 0xa4, 0x1c, 0xdf, 0xfd, 0x4e, 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50,
+        0xe0,
+    ];
+    const AUDIO_ENDPOINT: [u8; 16] = [
+        0x03, 0xd8, 0xa5, 0x1d, 0x92, 0xd4, 0xdd, 0x4e, 0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f,
+        0x0e,
+    ];
+    const AUDIO_ENGINE_DEVICE_FORMAT: [u8; 16] = [
+        0x4d, 0x06, 0x9f, 0xf1, 0x2c, 0x08, 0x27, 0x4e, 0xbc, 0x73, 0x68, 0x82, 0xa1, 0xbb, 0x8e,
+        0x4c,
+    ];
+    let (fmtid, pid) = raw.split_at(16);
+    let pid = u32::from_le_bytes(pid.try_into().ok()?);
+    match (fmtid, pid) {
+        // PKEY_Device_FriendlyName / PKEY_Device_DeviceDesc
+        (f, 14 | 2) if f == DEVPKEY_DEVICE => Some(DeviceProperty::FriendlyName),
+        (f, 4) if f == AUDIO_ENDPOINT => Some(DeviceProperty::EndpointGuid),
+        (f, 0) if f == AUDIO_ENGINE_DEVICE_FORMAT => Some(DeviceProperty::DeviceFormat),
+        _ => None,
+    }
+}
+
+fn utf16z_bytes(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+/// The shared mix format: `WAVEFORMATEXTENSIBLE` (40 bytes), 48 kHz, 2 ch,
+/// 32-bit IEEE float.
+fn mix_format_bytes() -> [u8; 40] {
+    let block_align: u16 = DEFAULT_CHANNELS * (DEFAULT_BITS_PER_SAMPLE / 8);
+    let avg_bps: u32 = DEFAULT_SAMPLE_RATE * u32::from(block_align);
+    let mut raw = [0u8; 40];
+    raw[0..2].copy_from_slice(&0xFFFEu16.to_le_bytes()); // WAVE_FORMAT_EXTENSIBLE
+    raw[2..4].copy_from_slice(&DEFAULT_CHANNELS.to_le_bytes());
+    raw[4..8].copy_from_slice(&DEFAULT_SAMPLE_RATE.to_le_bytes());
+    raw[8..12].copy_from_slice(&avg_bps.to_le_bytes());
+    raw[12..14].copy_from_slice(&block_align.to_le_bytes());
+    raw[14..16].copy_from_slice(&DEFAULT_BITS_PER_SAMPLE.to_le_bytes());
+    raw[16..18].copy_from_slice(&22u16.to_le_bytes()); // cbSize
+    raw[18..20].copy_from_slice(&DEFAULT_BITS_PER_SAMPLE.to_le_bytes()); // wValidBitsPerSample
+    raw[20..24].copy_from_slice(&3u32.to_le_bytes()); // SPEAKER_FRONT_LEFT | RIGHT
+    // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00aa00389b71}
+    raw[24..40].copy_from_slice(&[
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+        0x71,
+    ]);
+    raw
+}
+
 fn dispatch_property_store(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
     if let Some(r) = handle_generic_iunknown(ctx, this, slot, None)? {
@@ -1329,28 +1397,48 @@ fn dispatch_property_store(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<Win
         }
         // 4: GetAt
         4 => ctx.finish(S_OK),
-        // 5: GetValue(this, key, pv) — write VT_LPWSTR (31) "WIE Default Audio Output"
+        // 5: GetValue(this, key, pv). The PROPVARIANT's type depends on the
+        // key: SDL2 reads PKEY_AudioEngine_DeviceFormat as a VT_BLOB and
+        // copies `blob.cbSize` bytes from `blob.pBlobData`, so answering a
+        // string there sends it through a null pointer.
         5 => {
+            let key = ctx.engine.read_rdx()?;
             let pv = ctx.engine.read_r8()?;
-            if pv == 0 {
+            if pv == 0 || key == 0 {
                 return ctx.finish(E_POINTER);
             }
-            let name_w: Vec<u16> = "WIE Default Audio Output\0".encode_utf16().collect();
+            let mut key_raw = [0u8; 20];
+            read_bytes(&mut *ctx.engine, key, &mut key_raw)?;
+            // PROPVARIANT is 24 bytes; unknown keys answer VT_EMPTY.
+            write_bytes(&mut *ctx.engine, pv, &[0u8; 24])?;
+            let (vt, payload): (u16, Vec<u8>) = match property_key(&key_raw) {
+                Some(DeviceProperty::FriendlyName) => {
+                    (VT_LPWSTR, utf16z_bytes("WIE Default Audio Output"))
+                }
+                Some(DeviceProperty::EndpointGuid) => (VT_LPWSTR, utf16z_bytes(ENDPOINT_GUID)),
+                Some(DeviceProperty::DeviceFormat) => (VT_BLOB, mix_format_bytes().to_vec()),
+                None => return ctx.finish(S_OK),
+            };
             let buf = ctx
                 .state
                 .heap_state
                 .heap
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .alloc_coherent(&mut *ctx.engine, (name_w.len() * 2) as u64);
+                .alloc_coherent(&mut *ctx.engine, payload.len() as u64);
             if buf == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
             }
-            let raw: Vec<u8> = name_w.iter().flat_map(|c| c.to_le_bytes()).collect();
-            write_bytes(&mut *ctx.engine, buf, &raw)?;
-            // PROPVARIANT: vt@0 (u16=31 VT_LPWSTR), pwszVal@8 (u64)
-            write_u16(&mut *ctx.engine, pv, 31)?;
-            write_u64(&mut *ctx.engine, pv + 8, buf)?;
+            write_bytes(&mut *ctx.engine, buf, &payload)?;
+            write_u16(&mut *ctx.engine, pv, vt)?;
+            if vt == VT_BLOB {
+                // blob: cbSize@8 (u32), pBlobData@16
+                write_u32(&mut *ctx.engine, pv + 8, payload.len() as u32)?;
+                write_u64(&mut *ctx.engine, pv + 16, buf)?;
+            } else {
+                // pwszVal@8
+                write_u64(&mut *ctx.engine, pv + 8, buf)?;
+            }
             ctx.finish(S_OK)
         }
         // 6: SetValue
@@ -1497,24 +1585,7 @@ fn dispatch_audio_client(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
             if buf == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
             }
-            // WAVEFORMATEXTENSIBLE (40 bytes): 48kHz, 2ch, 32-bit IEEE float
-            let block_align: u16 = DEFAULT_CHANNELS * (DEFAULT_BITS_PER_SAMPLE / 8);
-            let avg_bps: u32 = DEFAULT_SAMPLE_RATE * u32::from(block_align);
-            let mut raw = [0u8; 40];
-            raw[0..2].copy_from_slice(&0xFFFEu16.to_le_bytes()); // WAVE_FORMAT_EXTENSIBLE
-            raw[2..4].copy_from_slice(&DEFAULT_CHANNELS.to_le_bytes());
-            raw[4..8].copy_from_slice(&DEFAULT_SAMPLE_RATE.to_le_bytes());
-            raw[8..12].copy_from_slice(&avg_bps.to_le_bytes());
-            raw[12..14].copy_from_slice(&block_align.to_le_bytes());
-            raw[14..16].copy_from_slice(&DEFAULT_BITS_PER_SAMPLE.to_le_bytes());
-            raw[16..18].copy_from_slice(&22u16.to_le_bytes()); // cbSize
-            raw[18..20].copy_from_slice(&DEFAULT_BITS_PER_SAMPLE.to_le_bytes()); // wValidBitsPerSample
-            raw[20..24].copy_from_slice(&3u32.to_le_bytes()); // SPEAKER_FRONT_LEFT | RIGHT
-            // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00aa00389b71}
-            raw[24..40].copy_from_slice(&[
-                0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
-                0x9B, 0x71,
-            ]);
+            let raw = mix_format_bytes();
             write_bytes(&mut *ctx.engine, buf, &raw)?;
             write_u64(&mut *ctx.engine, pp_fmt, buf)?;
             ctx.finish(S_OK)
