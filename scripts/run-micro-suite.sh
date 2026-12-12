@@ -381,6 +381,25 @@ run_suite() {
         rm -rf "$MEM_ROOT"
         return "$mem_rc"
         ;;
+      vcpu_yield.exe)
+        # Two children of 45 threads each outnumber the VM's 64 vCPUs; the
+        # parent re-spawns its own image from `C:\vcpu_yield.exe`. A thread
+        # that fell back to the interpreter still exits 0, so the log is gated.
+        YIELD_ROOT="$(mktemp -d)"
+        mkdir -p "$YIELD_ROOT/drive_c"
+        cp "$OUT/vcpu_yield.exe" "$YIELD_ROOT/drive_c/vcpu_yield.exe"
+        yield_log="$(mktemp)"
+        yield_rc=0
+        "$CLI" run "$exe" --root "$YIELD_ROOT" </dev/null >"$yield_log" 2>&1 || yield_rc=$?
+        cat "$yield_log"
+        rm -rf "$YIELD_ROOT"
+        if [[ "$yield_rc" -eq 0 ]] && grep -q 'running it interpreted' "$yield_log"; then
+          echo "FAIL: a guest thread ran interpreted — parked threads did not lend their vCPUs" >&2
+          yield_rc=1
+        fi
+        rm -f "$yield_log"
+        return "$yield_rc"
+        ;;
       suspended_spawn_fs.exe)
         # `CREATE_SUSPENDED`: the child half sits at drive_c's root because the
         # spawn path is a compile-time `C:\suspended_spawn_child_fs.exe`. It
@@ -674,6 +693,11 @@ run_suite() {
       local share_rc=$?
       rm -rf "$share_root"
       return "$share_rc"
+    fi
+
+    if [[ "${ONLY_EXE}" == "vcpu_yield" ]]; then
+      run_one_all_exe "$target"
+      return $?
     fi
 
     if [[ "${ONLY_EXE}" == "spawn_child" || "${ONLY_EXE}" == "worker_spawn" ]]; then
