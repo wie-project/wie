@@ -98,6 +98,11 @@ pub struct FileIoState {
     pub host_file_mounts: Vec<HostFileMount>,
     pub virtual_files: Vec<VirtualGuestFile>,
     pub open_files: HashMap<u64, OpenGuestFile>,
+    /// Live `MapViewOfFile` views of files, keyed by the view's guest VA. A view
+    /// is a private guest copy of the file range, so this record is what keeps
+    /// it coherent with the file: handle writes are copied into it, and its own
+    /// writes go back to the file on `FlushViewOfFile` / `UnmapViewOfFile`.
+    pub file_views: HashMap<u64, FileView>,
     /// Directory enumerations in progress, keyed by the open directory handle
     /// they belong to. Dropped by `CloseHandle`.
     pub dir_scans: HashMap<u64, DirScan>,
@@ -329,6 +334,23 @@ pub struct DirScan {
     pub cursor: usize,
 }
 
+/// One `MapViewOfFile` view of a file (see [`FileIoState::file_views`]).
+#[derive(Debug, Clone)]
+pub struct FileView {
+    /// Guest path of the mapped file.
+    pub path: Arc<str>,
+    /// Host file behind it, where write-back lands even with no handle open.
+    pub host_path: Option<std::path::PathBuf>,
+    /// Host identity of the mapped file (see [`OpenGuestFile::host_id`]).
+    pub host_id: Option<(u64, u64)>,
+    /// File offset of the view's first byte.
+    pub offset: u64,
+    /// The view's bytes as the file last saw them. Write-back sends only the
+    /// bytes the guest changed since, so it never overwrites file data written
+    /// through a handle in the meantime.
+    pub snapshot: Vec<u8>,
+}
+
 /// One open guest file handle returned by `CreateFile*`.
 #[derive(Debug, Clone)]
 pub struct OpenGuestFile {
@@ -379,6 +401,13 @@ pub struct OpenGuestFile {
     /// (`ReadFile` at EOF, seekable, closeable). Electron's Node bootstrap
     /// redirects node's stdio here and refuses to start without it.
     pub null_device: bool,
+
+    /// Host identity `(dev, inode)` of the file this handle opened, when it is
+    /// host-backed. Two handles are the same file only if these match: a file
+    /// deleted (or renamed away) and recreated under the same path is a new
+    /// file, and the old handles must neither mirror into it nor overwrite it
+    /// when they close.
+    pub host_id: Option<(u64, u64)>,
 }
 
 impl OpenGuestFile {

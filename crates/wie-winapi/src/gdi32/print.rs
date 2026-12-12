@@ -590,6 +590,7 @@ mod tests {
                 stdin_cursor: 0,
                 stdin_mode: crate::GuestStdinMode::InjectOnly,
                 cached_streams: ahash::HashMap::default(),
+                file_views: ahash::HashMap::default(),
             },
             process: ProcessState {
                 process_id: wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
