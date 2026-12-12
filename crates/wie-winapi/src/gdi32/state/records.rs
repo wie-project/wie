@@ -95,6 +95,11 @@ pub struct DcRecord {
     pub bk_mode: u32,
     /// `SetMapMode` mode (MM_TEXT = 1 default; rendering ignores it in P1a).
     pub map_mode: u32,
+    /// `SetTextAlign` flags (`TA_LEFT | TA_TOP | TA_NOUPDATECP` = 0 default);
+    /// recorded for the round trip, text output does not consult it yet.
+    pub text_align: u32,
+    /// `SetLayout` flags (0 = left-to-right); recorded, never mirrored.
+    pub layout: u32,
 }
 
 /// A DIBSECTION allocated by CreateDIBSection (or a compatible bitmap).
@@ -400,6 +405,8 @@ impl GdiState {
             bk_color: 0x00FF_FFFF, // white
             bk_mode: 2,            // OPAQUE (real GDI default)
             map_mode: 1,           // MM_TEXT
+            text_align: 0,
+            layout: 0,
         }
     }
 
