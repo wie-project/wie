@@ -468,6 +468,21 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
         return ctx.finish(1);
     }
 
+    // A synchronous handle with an `OVERLAPPED` writes at `Offset`/`OffsetHigh`
+    // (+16/+20), as `ReadFile` reads there. Chromium's disk cache writes every
+    // block this way; ignoring the offset stacked them all at the file pointer.
+    // The seek stub moves the cursor in the guest table without a host stop.
+    if success {
+        let _ = crate::guest_io_host::sync_host_cursor_from_guest(engine, state, handle).ok();
+    }
+    let overlapped_va = arg(engine, 4).unwrap_or(0);
+    if success && overlapped_va != 0 {
+        let offset = read_u64(engine, overlapped_va + 16).context("WriteFile OVERLAPPED offset")?;
+        if let Some(open_file) = find_open_file_mut(state, handle) {
+            open_file.cursor = offset;
+        }
+    }
+
     if success {
         let write_len =
             usize::try_from(bytes_to_write).context("WriteFile byte count does not fit usize")?;
@@ -562,6 +577,13 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
             let file_size = u64::try_from(open_file.bytes.len()).unwrap_or(0);
             (path, cursor_before, cursor_after, file_size)
         };
+
+        // The other handles and the mapped views of this file are the same
+        // bytes on Windows; WIE's are copies, so the write is mirrored into them.
+        super::coherence::mirror_to_siblings(state, handle, Some((cursor_before, &data)));
+        super::coherence::publish_sibling_sizes(engine, state, handle);
+        let host_id = find_open_file(state, handle).and_then(|file| file.host_id);
+        super::coherence::refresh_views(engine, state, (host_id, &path), cursor_before, &data)?;
 
         // Do **not** full-clone / full-rewrite the file on every WriteFile.
         // That was O(n²) host I/O and a 2× temporary RAM spike while the archive

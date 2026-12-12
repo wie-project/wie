@@ -94,7 +94,11 @@ pub(crate) fn open_or_create_guest_path(
         }
         CREATE_ALWAYS => {
             let handle = if existed {
-                open_existing_guest_file(state, &full_path, bottle_dir.as_ref(), true)?
+                let handle =
+                    open_existing_guest_file(state, &full_path, bottle_dir.as_ref(), true)?;
+                // The truncation empties the file for every handle on it.
+                super::coherence::mirror_to_siblings(state, handle, None);
+                handle
             } else {
                 create_new_guest_file(state, &full_path, bottle_dir.as_ref())?
             };
@@ -126,6 +130,7 @@ pub(crate) fn open_or_create_guest_path(
                 return Err(ERROR_FILE_NOT_FOUND);
             }
             let handle = open_existing_guest_file(state, &full_path, bottle_dir.as_ref(), true)?;
+            super::coherence::mirror_to_siblings(state, handle, None);
             Ok(OpenFileOutcome::Handle(handle))
         }
         _ => {
@@ -243,6 +248,18 @@ fn resolve_guest_file_bytes_inner(state: &WinApiState, guest_path: &str) -> Resu
         return Ok((*state.file_io.executable_file_bytes).clone());
     }
 
+    // A handle already open on the file holds its current bytes: buffered
+    // writes reach the host file only on flush or close, so the disk copy may
+    // be stale. A new handle or view must see what the open one sees.
+    if let Some(open) = state.file_io.open_files.values().find(|file| {
+        !file.streaming
+            && !file.null_device
+            && paths_match_guest(&file.path, guest_path)
+            && super::coherence::still_at_host_path(file)
+    }) {
+        return Ok(open.bytes.clone());
+    }
+
     if let Some(mount) = state
         .file_io
         .host_file_mounts
@@ -327,6 +344,7 @@ pub(crate) fn allocate_open_file_ex(
             && size_u64 > crate::vfs::BUFFER_SIZE_THRESHOLD
             && !is_main_module_path(state, path));
     let bytes = if streaming { Vec::new() } else { bytes };
+    let host_id = host_path.as_deref().and_then(super::coherence::host_id_of);
 
     state.file_io.open_files.insert(
         handle,
@@ -341,6 +359,7 @@ pub(crate) fn allocate_open_file_ex(
             host_dirty: false,
             delete_on_close: false,
             null_device: false,
+            host_id,
         },
     );
 
@@ -379,6 +398,12 @@ pub(crate) fn persist_open_file_to_host(state: &mut WinApiState, handle: u64) {
         // The `.exists()` half keeps creation working: a handle that created a
         // file the host has never seen must still produce it.
         if !open_file.host_dirty && host_path.exists() {
+            return;
+        }
+        // The file was deleted, renamed away or replaced since this handle
+        // opened it: its bytes belong to the orphaned file, not to whatever
+        // now lives at the path.
+        if !super::coherence::still_at_host_path(open_file) {
             return;
         }
         if let Some(parent) = host_path.parent() {
