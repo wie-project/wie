@@ -1353,6 +1353,11 @@ pub(crate) fn finish_create_file(
         let _ = crate::kernel32::file_stages::timed_register(|| {
             crate::guest_io_host::register_open_file(engine, state, return_value).ok()
         });
+        // A truncating open emptied the file for every other handle on it
+        // (`mirror_to_siblings`); their in-guest `GetFileSize` must agree.
+        if creation_disposition == CREATE_ALWAYS || creation_disposition == TRUNCATE_EXISTING {
+            coherence::publish_sibling_sizes(engine, state, return_value);
+        }
     }
 
     return_value

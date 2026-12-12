@@ -108,8 +108,22 @@ int main(void) {
         !WriteFile(b2, "S", 1, &done, NULL))
         return fail(8, "seek + write");
     if (!read_at(b1, HDR + 512, buf, 1) || buf[0] != 'S') return fail(8, "write after seek misplaced");
+
     CloseHandle(b1);
     CloseHandle(b2);
+
+    /* 9. Truncating on open empties the file for the handles already on it,
+     *    including ones opened while it still had bytes. */
+    HANDLE t = open_rw(L"C:\\coherence_trunc.bin", CREATE_ALWAYS);
+    if (t == INVALID_HANDLE_VALUE || !write_at(t, 0, buf, 4096)) return fail(9, "seed file");
+    CloseHandle(t);
+    b1 = open_rw(L"C:\\coherence_trunc.bin", OPEN_EXISTING);
+    if (b1 == INVALID_HANDLE_VALUE || GetFileSize(b1, NULL) != 4096) return fail(9, "open seeded file");
+    t = open_rw(L"C:\\coherence_trunc.bin", TRUNCATE_EXISTING);
+    if (t == INVALID_HANDLE_VALUE) return fail(9, "TRUNCATE_EXISTING open");
+    if (GetFileSize(b1, NULL) != 0) return fail(9, "sibling size after truncating open");
+    CloseHandle(t);
+    CloseHandle(b1);
 
     printf("file_coherence ok\n");
     return 0;
