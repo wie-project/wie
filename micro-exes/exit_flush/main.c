@@ -70,7 +70,56 @@ static int round_trip(const char *mode) {
     return 0;
 }
 
+/* Seed `path` with 'A's, then leave a view write and a handle write pending
+ * on it, as `child` does, and announce it through `ready`. */
+static int hold_unflushed(const WCHAR *path, const WCHAR *ready) {
+    static char buf[SIZE];
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD done = 0;
+    memset(buf, 'A', SIZE);
+    if (h == INVALID_HANDLE_VALUE || !WriteFile(h, buf, SIZE, &done, NULL)) return 30;
+    CloseHandle(h);
+    h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 31;
+    HANDLE sec = CreateFileMappingW(h, NULL, PAGE_READWRITE, 0, 0, NULL);
+    char *view = sec ? (char *)MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    if (!view) return 32;
+    memset(view, 'V', 16);
+    memset(buf, 'W', 16);
+    OVERLAPPED ov = {0};
+    ov.Offset = 4096;
+    if (!WriteFile(h, buf, 16, &done, &ov)) return 33;
+    HANDLE r = CreateFileW(ready, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CloseHandle(r);
+    return 0;
+}
+
+/* `hang`: the suite SIGTERMs the host once C:\exit_flush.ready exists, and
+ * checks that both this process's and its child's pending writes reached disk. */
+static int hang(void) {
+    WCHAR cmd[MAX_PATH + 32];
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" hang_child", SELF);
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessW(SELF, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 40;
+    for (int i = 0; GetFileAttributesW(L"C:\\exit_flush_child.ready") == INVALID_FILE_ATTRIBUTES; i++) {
+        if (i > 600) return 41;
+        Sleep(100);
+    }
+    int rc = hold_unflushed(L"C:\\exit_flush_parent.bin", L"C:\\exit_flush.ready");
+    if (rc != 0) return rc;
+    Sleep(INFINITE);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "hang") == 0) return hang();
+    if (argc > 1 && strcmp(argv[1], "hang_child") == 0) {
+        int rc = hold_unflushed(L"C:\\exit_flush_child.bin", L"C:\\exit_flush_child.ready");
+        if (rc == 0) Sleep(INFINITE);
+        return rc;
+    }
     if (argc > 1 && strcmp(argv[1], "exit") == 0) return child(0);
     if (argc > 1 && strcmp(argv[1], "terminate") == 0) return child(1);
     int rc = round_trip("exit");

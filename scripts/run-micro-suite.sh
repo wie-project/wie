@@ -407,6 +407,31 @@ run_suite() {
         cp "$OUT/exit_flush.exe" "$FLUSH_ROOT/drive_c/exit_flush.exe"
         flush_rc=0
         "$CLI" run "$exe" --root "$FLUSH_ROOT" </dev/null || flush_rc=$?
+        if [[ "$flush_rc" -eq 0 ]]; then
+          # SIGTERM to the host: a parent and an in-process child each hold a
+          # view write and a buffered handle write; both must reach the disk.
+          "$CLI" run "$exe" --root "$FLUSH_ROOT" -- hang </dev/null &
+          hang_pid=$!
+          for _ in $(seq 1 600); do
+            [[ -e "$FLUSH_ROOT/drive_c/exit_flush.ready" ]] && break
+            sleep 0.1
+          done
+          kill -TERM "$hang_pid" 2>/dev/null
+          hang_rc=0
+          wait "$hang_pid" || hang_rc=$?
+          for f in exit_flush_parent.bin exit_flush_child.bin; do
+            got="$(head -c 1 "$FLUSH_ROOT/drive_c/$f" 2>/dev/null)$(dd if="$FLUSH_ROOT/drive_c/$f" bs=1 skip=4096 count=1 2>/dev/null)"
+            if [[ "$got" != "VW" ]]; then
+              echo "FAIL: $f lost writes across SIGTERM (got '$got')" >&2
+              flush_rc=1
+            fi
+          done
+          if [[ "$flush_rc" -eq 0 && "$hang_rc" -ne 143 ]]; then
+            echo "FAIL: SIGTERM'd host exited $hang_rc, expected 143" >&2
+            flush_rc=1
+          fi
+          [[ "$flush_rc" -eq 0 ]] && echo "exit_flush: SIGTERM flush ok"
+        fi
         rm -rf "$FLUSH_ROOT"
         return "$flush_rc"
         ;;
