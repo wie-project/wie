@@ -1067,6 +1067,18 @@ pub(crate) fn handle_duplicate_token_ex(
     return_bool(engine, true)
 }
 
+/// `BOOL DuplicateToken(existing, level, PHANDLE new)` — always yields an
+/// impersonation token, so it hands back the fake thread token.
+pub(crate) fn handle_duplicate_token(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let out_va = arg(engine, 2).context("DuplicateToken new token")?;
+    if out_va == 0 {
+        return fail_bool(engine, &mut *ctx.state, ERROR_INVALID_PARAMETER);
+    }
+    write_guest_u64(engine, out_va, FAKE_THREAD_TOKEN)?;
+    return_bool(engine, true)
+}
+
 /// `BOOL CreateRestrictedToken(...)` — same handle, no restrictions applied.
 pub(crate) fn handle_create_restricted_token(
     ctx: &mut HandlerContext<'_>,

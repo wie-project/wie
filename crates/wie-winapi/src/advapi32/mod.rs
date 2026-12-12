@@ -246,6 +246,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getsecuritydescriptorowner",
     "getsecuritydescriptorsacl",
     "getlengthsid",
+    "copysid",
     "getsidsubauthority",
     "getsidsubauthoritycount",
     "getsecurityinfo",
@@ -286,6 +287,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "regenumvaluew",
     "regflushkey",
     "reggetvaluew",
+    "regopencurrentuser",
     "regopenkeyexw",
     "regqueryinfokeya",
     "regqueryinfokeyw",
@@ -309,6 +311,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "convertstringsecuritydescriptortosecuritydescriptorw",
     "createprocessasuserw",
     "createrestrictedtoken",
+    "duplicatetoken",
     "duplicatetokenex",
     "equalsid",
     "freesid",
@@ -383,6 +386,7 @@ pub fn dispatch_advapi32_extra(
         )),
         "setservicestatus" => Ok(Some(services::handle_set_service_status(ctx)?)),
         "closeservicehandle" => Ok(Some(services::handle_close_service_handle(ctx)?)),
+        "regopencurrentuser" => Ok(Some(handle_reg_open_current_user(ctx)?)),
         "regopenkeyexw" => Ok(Some(handle_reg_open_key_ex_w(ctx)?)),
         "regqueryinfokeyw" | "regqueryinfokeya" => Ok(Some(handle_reg_query_info_key(ctx)?)),
         // The legacy pair Wine's PE shell32 reaches for the explorer settings.
@@ -437,6 +441,7 @@ pub fn dispatch_advapi32_extra(
         "getsecurityinfo" => Ok(Some(handle_get_security_info(ctx)?)),
         "isvalidsid" => Ok(Some(handle_is_valid_sid(ctx)?)),
         "getlengthsid" => Ok(Some(handle_get_length_sid(ctx)?)),
+        "copysid" => Ok(Some(handle_copy_sid(ctx)?)),
         "getsidsubauthoritycount" => Ok(Some(handle_get_sid_sub_authority_count(ctx)?)),
         "getsidsubauthority" => Ok(Some(handle_get_sid_sub_authority(ctx)?)),
         "isvalidsecuritydescriptor" => Ok(Some(handle_is_valid_security_descriptor(ctx)?)),
@@ -480,6 +485,7 @@ pub fn dispatch_advapi32_extra(
         "setsecurityinfo" => Ok(Some(security::handle_set_security_info(ctx)?)),
         "accesscheck" => Ok(Some(security::handle_access_check(ctx)?)),
         "openthreadtoken" => Ok(Some(security::handle_open_thread_token(ctx)?)),
+        "duplicatetoken" => Ok(Some(security::handle_duplicate_token(ctx)?)),
         "duplicatetokenex" => Ok(Some(security::handle_duplicate_token_ex(ctx)?)),
         "createrestrictedtoken" => Ok(Some(security::handle_create_restricted_token(ctx)?)),
         "settokeninformation" => Ok(Some(security::handle_set_token_information(ctx)?)),
@@ -1359,6 +1365,35 @@ fn handle_get_length_sid(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let length = sid_sub_authority_count(engine, sid)
         .map_or(0, |count| SID_HEADER_BYTES + 4 * u64::from(count));
     ctx.finish(length)
+}
+
+/// `BOOL CopySid(DWORD nDestinationSidLength, PSID pDestinationSid,
+/// PSID pSourceSid)`.
+fn handle_copy_sid(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    /// `ERROR_INVALID_SID`.
+    const ERROR_INVALID_SID: u32 = 1337;
+    let engine = &mut *ctx.engine;
+    let capacity = engine.read_rcx()? & 0xffff_ffff;
+    let dest = engine.read_rdx()?;
+    let source = engine.read_r8()?;
+    let Some(count) =
+        sid_sub_authority_count(engine, source).filter(|&count| count <= SID_MAX_SUB_AUTHORITIES)
+    else {
+        ctx.last_error().set_process_last_error(ERROR_INVALID_SID);
+        return ctx.finish(0);
+    };
+    let length = SID_HEADER_BYTES + 4 * u64::from(count);
+    if dest == 0 || capacity < length {
+        ctx.last_error()
+            .set_process_last_error(u32::try_from(ERROR_INSUFFICIENT_BUFFER).unwrap_or(122));
+        return ctx.finish(0);
+    }
+    let mut sid = vec![0_u8; usize::try_from(length).unwrap_or(0)];
+    read_bytes(engine, source, &mut sid)?;
+    engine
+        .mem_write(dest, &sid)
+        .context("failed to write CopySid destination")?;
+    ctx.finish(1)
 }
 
 /// `PUCHAR GetSidSubAuthorityCount(PSID sid)` — the count byte itself.
@@ -2376,6 +2411,20 @@ pub fn handle_reg_close_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         .read_rcx()
         .context("failed to read RCX for RegCloseKey")?;
 
+    return_status(engine, ERROR_SUCCESS)
+}
+
+/// Handles `ADVAPI32.dll!RegOpenCurrentUser(samDesired, PHKEY)`.
+///
+/// There is one user, so its key is the predefined `HKEY_CURRENT_USER`, which
+/// every registry handler already resolves and `RegCloseKey` accepts.
+pub fn handle_reg_open_current_user(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let result_va = engine.read_rdx()?;
+    if result_va == 0 {
+        return return_status(engine, ERROR_INVALID_PARAMETER);
+    }
+    write_guest_u64(engine, result_va, crate::registry::HKEY_CURRENT_USER)?;
     return_status(engine, ERROR_SUCCESS)
 }
 
