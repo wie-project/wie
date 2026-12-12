@@ -5,7 +5,7 @@
 //! WIE apps behave like native macOS apps: file operations never *require* a
 //! configured bottle. When no override is present, guest `C:\…` maps to a
 //! per-user app-data bottle — on macOS
-//! `~/Library/Application Support/WIE/bottle/` (via [`dirs::data_dir`], see
+//! `~/Library/Application Support/WIE/bottle/` (via [`home_library_dir`], see
 //! [`global_bottle_root`]). The bottle is created on demand: file ops create
 //! their directories through the VFS backend, so the first write that touches
 //! `C:\…` brings the global bottle into existence.
@@ -113,24 +113,28 @@ impl VolumeConfig {
     }
 }
 
+/// The per-user macOS library dir for `subdir` ("Caches" or
+/// "Application Support"): `$HOME/Library/<subdir>`, `None` when `HOME` is
+/// unset or empty — the same contract `dirs` gave its callers, whose
+/// fallbacks below keep working.
+pub(crate) fn home_library_dir(subdir: &str) -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join("Library").join(subdir))
+}
+
 /// The default (global) bottle root: the per-user app-data dir.
 ///
 /// On macOS this is `~/Library/Application Support/WIE/bottle/`
-/// ([`dirs::data_dir`] returns `~/Library/Application Support`). It is the
+/// ([`home_library_dir`] returns `~/Library/Application Support`). It is the
 /// `C:` volume when no `--root` / `WIE_ROOT` override is configured, so file
 /// operations never *require* a bottle — WIE apps behave like native macOS
 /// apps. The bottle is created on demand: the VFS backend's `create_dir_all`
 /// brings `drive_c` (and any parent) into existence on the first write.
 #[must_use]
 pub fn global_bottle_root() -> PathBuf {
-    let base = dirs::data_dir().unwrap_or_else(|| {
-        // Last-resort fallback: HOME-based app-data, then the working dir.
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Library")
-            .join("Application Support")
-    });
+    // Last-resort fallback when HOME is unset: the working dir.
+    let base = home_library_dir("Application Support").unwrap_or_else(|| PathBuf::from("."));
     base.join("WIE").join("bottle")
 }
 
@@ -672,7 +676,7 @@ mod tests {
         // The global root is the OS app-data dir under WIE/bottle.
         assert_eq!(
             global_bottle_root(),
-            dirs::data_dir()
+            home_library_dir("Application Support")
                 .expect("data dir")
                 .join("WIE")
                 .join("bottle")

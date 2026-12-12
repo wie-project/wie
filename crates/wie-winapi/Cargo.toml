@@ -15,7 +15,6 @@ ab_glyph = "0.2"
 fontdb = "0.24"
 zerocopy = { version = "0.8", features = ["derive"] }
 notify = { version = "7", features = ["macos_kqueue"] }
-dirs = "6"
 sha1 = "0.10"
 sha2 = "0.10"
 # 3DES-CBC for the CryptoAPI CSP surface (`src/advapi32/crypt.rs`): Wine's
