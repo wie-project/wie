@@ -446,7 +446,9 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         "rpcrt4.dll" => crate::rpcrt4::EXPORTS.contains(&n),
         "ole32.dll" => crate::ole32::EXPORTS.contains(&n),
         "advapi32.dll" => crate::advapi32::EXPORTS.contains(&n),
-        "kernel32.dll" => crate::kernel32::EXPORTS.contains(&n),
+        "kernel32.dll" => {
+            crate::kernel32::EXPORTS.contains(&n) || crate::kernel32::EXTRA_EXPORTS.contains(&n)
+        }
         "ws2_32.dll" => crate::ws2_32::EXPORTS.contains(&n),
         "msimg32.dll" => crate::msimg32::EXPORTS.contains(&n),
         "imm32.dll" => crate::imm32::EXPORTS.contains(&n),

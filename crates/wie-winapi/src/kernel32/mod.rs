@@ -390,6 +390,35 @@ pub use stack_alloc::*;
 pub use string::*;
 pub use sync::*;
 
+/// Names `dispatch_kernel32_extra` serves that stay out of [`EXPORTS`] (the
+/// census test cannot drive them with empty arguments). Listed so
+/// [`crate::is_winapi_implemented`] still reports them, which is what routes an
+/// `api-ms-win-*` import (e.g. `api-ms-win-core-processthreads-l1-1-1.dll!
+/// OpenProcess`) to `kernel32.dll` instead of stopping on the set's name.
+pub(crate) const EXTRA_EXPORTS: &[&str] = &[
+    "createprocessa",
+    "createprocessw",
+    "openprocess",
+    "getexitcodeprocess",
+    "readdirectorychangesw",
+    "findfirstchangenotificationa",
+    "findfirstchangenotificationw",
+    "findnextchangenotification",
+    "findclosechangenotification",
+    "getdynamictimezoneinformation",
+    "getnamedpipehandlestatew",
+    "getpackagefamilyname",
+    "getcurrentpackagefamilyname",
+    "callbackmayrunlong",
+    "disassociatecurrentthreadfromcallback",
+    "freelibrarywhencallbackreturns",
+    "leavecriticalsectionwhencallbackreturns",
+    "releasemutexwhencallbackreturns",
+    "releasesemaphorewhencallbackreturns",
+    "seteventwhencallbackreturns",
+    "waitforthreadpooliocallbacks",
+];
+
 /// The `kernel32.dll` soft export census — the single list behind
 /// [`crate::is_winapi_implemented`] and `names::SOFT_EXPORT_CENSUS`.
 ///
