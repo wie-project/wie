@@ -82,6 +82,13 @@ pub fn handle_get_file_attributes_a(ctx: &mut HandlerContext<'_>) -> Result<WinA
 
     let path = read_ansi_string_from_cpu(engine, path_va, 1024)?;
     let cwd = state.file_io.cwd_utf8();
+    // An empty name never resolves (kernelbase fails it in
+    // `RtlDosPathNameToNtPathName_U`); it must not become the working
+    // directory, or wx's `wxDir::Exists("")` holds and Audacity enumerates `\*.*`.
+    if path.is_empty() {
+        state.process.last_error = ERROR_PATH_NOT_FOUND;
+        return ctx.finish(INVALID_FILE_ATTRIBUTES);
+    }
     let full_path = resolve_full_windows_path(&cwd, &path);
     let return_value = file_attributes_for_path(state, &full_path);
     if return_value == INVALID_FILE_ATTRIBUTES {
@@ -102,6 +109,11 @@ pub fn handle_get_file_attributes_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
 
     let path = read_wide_string_from_cpu(engine, path_va, 1024)?;
     let cwd = state.file_io.cwd_utf8();
+    // Empty names fail; see GetFileAttributesA.
+    if path.is_empty() {
+        state.process.last_error = ERROR_PATH_NOT_FOUND;
+        return ctx.finish(INVALID_FILE_ATTRIBUTES);
+    }
     let full_path = resolve_full_windows_path(&cwd, &path);
     let return_value = file_attributes_for_path(state, &full_path);
     if return_value == INVALID_FILE_ATTRIBUTES {
