@@ -9,7 +9,6 @@ use std::any::Any;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, anyhow};
-use strum::IntoEnumIterator;
 use wie_cpu::CpuEngine;
 use wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET;
 
@@ -157,10 +156,9 @@ pub struct KernelState {
 /// 3. Add an accessor on [`WinApiState`].
 ///
 /// That is the entire change. The slot array length derives from
-/// [`DllId::COUNT`] (see the struct definition and `new()`), so a variant
-/// without a slot is a compile error; [`DllId::COUNT`] itself derives from
-/// the number of variants.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, strum::EnumCount, strum::EnumIter)]
+/// [`DllId::COUNT`] (see the struct definition and `new()`), which derives
+/// from the hand-kept [`DllId::ALL`]: append the new variant there too.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DllId {
     Console,
     Window,
@@ -267,10 +265,64 @@ pub enum DllId {
 }
 
 impl DllId {
-    /// Number of variants (strum-derived) — the slot-array length, so a new
-    /// variant automatically grows [`DllStateMap`] and a mismatch is a
-    /// compile error.
-    pub const COUNT: usize = <Self as strum::EnumCount>::COUNT;
+    /// Every variant, in declaration order (not slot order — see `dll_slot`).
+    ///
+    /// Hand-kept since `strum` was dropped: a new variant must be appended
+    /// here too. The assertion after this impl catches a duplicate; a
+    /// missing entry is not a compile error (its slot falls outside
+    /// [`DllStateMap`] and `set`/`get` report it at runtime instead).
+    pub const ALL: [Self; 47] = [
+        Self::Console,
+        Self::Window,
+        Self::D3D9,
+        Self::Pthread,
+        Self::Gdi,
+        Self::Present,
+        Self::Clipboard,
+        Self::Registry,
+        Self::DragDrop,
+        Self::Ws2,
+        Self::Advapi32,
+        Self::Winmm,
+        Self::Wininet,
+        Self::Winhttp,
+        Self::DInput8,
+        Self::Secur32,
+        Self::Bcrypt,
+        Self::Audio,
+        Self::OsFloor,
+        Self::DeviceStubs,
+        Self::Winspool,
+        Self::CtApi,
+        Self::DxCore,
+        Self::Qcap,
+        Self::GraphicsCapture,
+        Self::LocalSpl,
+        Self::Wpcap,
+        Self::DComp,
+        Self::OpenCl,
+        Self::D2D1,
+        Self::D3DCompiler,
+        Self::Dxgi,
+        Self::DWrite,
+        Self::XAudio2,
+        Self::Mf,
+        Self::Vulkan,
+        Self::Clr,
+        Self::Winrt,
+        Self::D3D12,
+        Self::D3D11,
+        Self::D3D10,
+        Self::Ipc,
+        Self::Services,
+        Self::Mapi,
+        Self::Dde,
+        Self::WebView2,
+        Self::Iphlpapi,
+    ];
+
+    /// Number of variants — the slot-array length.
+    pub const COUNT: usize = Self::ALL.len();
 }
 
 /// Lazy DLL state storage. Fixed-size array, zero per-call overhead.
@@ -300,6 +352,20 @@ impl Default for DllStateMap {
         Self::new()
     }
 }
+
+// `DllId::ALL` must map onto every slot exactly once: catches a duplicated
+// entry at compile time.
+const _: () = {
+    let mut seen = [false; DllId::COUNT];
+    let mut i = 0;
+    while i < DllId::COUNT {
+        let slot = dll_slot(DllId::ALL[i]).0;
+        assert!(slot < DllId::COUNT, "DllId slot outside DllId::ALL");
+        assert!(!seen[slot], "DllId listed twice in DllId::ALL");
+        seen[slot] = true;
+        i += 1;
+    }
+};
 
 /// Map a [`DllId`] to its slot: the index into [`DllStateMap::slots`] and the
 /// debug label, both from one match arm so they can never disagree.
@@ -367,7 +433,8 @@ impl std::fmt::Debug for DllStateMap {
         // Iterate the enum (declaration order equals slot order) so every
         // loaded slot is labelled by its own `dll_slot` arm — one source of
         // truth for both index and name.
-        let loaded: Vec<&str> = DllId::iter()
+        let loaded: Vec<&str> = DllId::ALL
+            .into_iter()
             .filter_map(|id| {
                 let (index, label) = dll_slot(id);
                 self.slots

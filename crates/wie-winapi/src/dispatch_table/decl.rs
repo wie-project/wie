@@ -34,7 +34,6 @@ use crate::{
     HandlerContext, WinApiHandlerResult, advapi32, d3d9, gdi32, kernel32, user32, version, winmm,
 };
 use anyhow::Result;
-use strum::{EnumCount, FromRepr};
 
 /// Expands the declaration into the enum, the dispatch match, and the name rows.
 macro_rules! winapi_ids {
@@ -47,14 +46,29 @@ macro_rules! winapi_ids {
         /// Dense handler identifier. Resolved once when building the fake-API
         /// table.
         ///
-        /// `FromRepr` replaces the old hand-checked `u16` -> `Self` transmute;
-        /// `EnumCount` supplies `COUNT` (the variant count, see
+        /// The macro emits the inherent `from_repr` / `COUNT` itself (see the
+        /// `impl` below); `COUNT` is the variant count (see
         /// `WINAPI_ID_COUNT` for why that is one less than the discriminant
         /// span).
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, FromRepr, EnumCount)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         #[repr(u16)]
         pub enum WinApiId {
             $( $name = $disc, )+
+        }
+
+        impl WinApiId {
+            /// Number of declared variants — one less than
+            /// [`WINAPI_ID_COUNT`] (the discriminant span) because of the
+            /// historical discriminant holes.
+            pub const COUNT: usize = [ $( $disc ),+ ].len();
+
+            /// Reconstruct from a raw discriminant, `None` on the holes.
+            pub const fn from_repr(disc: u16) -> Option<Self> {
+                match disc {
+                    $( $disc => Some(Self::$name), )+
+                    _ => None,
+                }
+            }
         }
 
         /// Hot-path dispatch: dense `u16` match over the `WinApiId`
