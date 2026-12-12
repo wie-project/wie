@@ -237,6 +237,29 @@ pub(crate) fn view_containing(state: &WinApiState, address: u64) -> Option<u64> 
         .map(|(va, _)| *va)
 }
 
+/// Process exit: write every live view back, then persist every buffered
+/// handle still holding unwritten bytes. Windows keeps both in the cache
+/// manager, so they reach the disk however the process ends; WIE keeps them in
+/// the session, which this is the last chance to drain.
+pub(crate) fn flush_all_at_exit(engine: &mut dyn CpuEngine, state: &mut WinApiState) {
+    let views: Vec<u64> = state.file_io.file_views.keys().copied().collect();
+    for va in views {
+        if let Err(error) = write_back_view(engine, state, va) {
+            tracing::warn!(va, %error, "mapped view write-back at exit failed");
+        }
+    }
+    let dirty: Vec<u64> = state
+        .file_io
+        .open_files
+        .iter()
+        .filter(|(_, file)| file.host_dirty && !file.streaming)
+        .map(|(&handle, _)| handle)
+        .collect();
+    for handle in dirty {
+        super::open::persist_open_file_to_host(state, handle);
+    }
+}
+
 /// Send the bytes the guest changed in the view at `va` back to the file: the
 /// buffered handles, the other views and the host file. Only changed runs are
 /// written, so a handle write that landed in the view's range meanwhile (and

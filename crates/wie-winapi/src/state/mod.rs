@@ -674,6 +674,12 @@ impl WinApiState {
         self.console().flush_stream_output();
     }
 
+    /// Drain file data the session still holds (mapped views, buffered
+    /// handles never closed) to the host at process exit.
+    pub fn flush_files_at_exit(&mut self, engine: &mut dyn CpuEngine) {
+        crate::kernel32::file_io::coherence::flush_all_at_exit(engine, self);
+    }
+
     /// Mutable access — lazy-initialises on first call.
     pub fn console(&mut self) -> &mut console::ConsoleState {
         self.dll_states
