@@ -70,6 +70,8 @@ const MIN_USER_MODE_ADDRESS: u64 = 0x1_0000;
 const MAX_USER_MODE_ADDRESS: u64 = 0x0000_7fff_ffff_ffff;
 /// Byte width of `PROCESS_BASIC_INFORMATION` (x64).
 const PBI_SIZE: u64 = 48;
+/// `PROCESSINFOCLASS::ProcessHandleTable` (Windows 8.1+).
+const PROCESS_HANDLE_TABLE: u64 = 58;
 /// Byte width of `SYSTEM_BASIC_INFORMATION` (x64).
 const SBI_SIZE: u64 = 56;
 /// `SectionBasicInformation` — the one `SECTION_INFORMATION_CLASS` WIE fills.
@@ -521,18 +523,30 @@ fn handle_nt_terminate_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 }
 
 /// Handles `NtQueryInformationProcess` — minimal: `ProcessBasicInformation`
-/// (class 0) only; other classes → `STATUS_INVALID_INFO_CLASS`.
+/// (class 0) and an empty `ProcessHandleTable` (class 58); other classes →
+/// `STATUS_INVALID_INFO_CLASS`.
 fn handle_nt_query_information_process(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let _process_handle = engine.read_rcx()?;
-    let info_class = engine.read_rdx()?;
+    let info_class = engine.read_rdx()? & 0xffff_ffff;
     let info_va = engine.read_r8()?;
     let info_len = engine.read_r9()?;
     let return_len_va = arg(engine, 4)?;
 
+    if info_class == PROCESS_HANDLE_TABLE {
+        // An array of `ULONG` handle values. Chromium's sandbox handle closer
+        // reads it and closes the ALPC ports / sections it names; WIE creates
+        // none of those, so an empty table is the honest answer, and failing
+        // the class makes the target kill itself with SBOX_FATAL_CLOSEHANDLES.
+        if return_len_va != 0 {
+            write_guest_u32(engine, return_len_va, 0)?;
+        }
+        return ctx.finish(STATUS_SUCCESS);
+    }
     if info_class != 0 {
+        tracing::debug!(info_class, "NtQueryInformationProcess: unsupported class");
         return ctx.finish(STATUS_INVALID_INFO_CLASS);
     }
     if info_va == 0 || info_len < PBI_SIZE {
@@ -563,8 +577,9 @@ fn handle_nt_query_information_process(
     engine
         .mem_write(info_va, &buf)
         .context("failed to write PROCESS_BASIC_INFORMATION")?;
+    // `ReturnLength` is a `PULONG`: four bytes, not eight.
     if return_len_va != 0 {
-        write_guest_u64(engine, return_len_va, PBI_SIZE)?;
+        write_guest_u32(engine, return_len_va, u32::try_from(PBI_SIZE)?)?;
     }
     ctx.finish(STATUS_SUCCESS)
 }
@@ -598,7 +613,9 @@ fn handle_nt_query_system_information(ctx: &mut HandlerContext<'_>) -> Result<Wi
         .mem_write(info_va, &buf)
         .context("failed to write SYSTEM_BASIC_INFORMATION")?;
     if return_len_va != 0 {
-        write_guest_u64(engine, return_len_va, SBI_SIZE)?;
+        // ReturnLength is a PULONG: an 8-byte store clobbers the caller's
+        // neighbouring local.
+        write_guest_u32(engine, return_len_va, u32::try_from(SBI_SIZE)?)?;
     }
     ctx.finish(STATUS_SUCCESS)
 }
