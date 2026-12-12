@@ -139,7 +139,9 @@ impl Emitter {
                 self.variable_shift(instr, wide)
             }
             M::Vblendvps | M::Vblendvpd | M::Vpblendvb => self.blend_by_register(instr, wide),
-            M::Vpmaskmovd | M::Vpmaskmovq => self.masked_load(instr, wide),
+            M::Vpmaskmovd | M::Vpmaskmovq | M::Vmaskmovps | M::Vmaskmovpd => {
+                self.masked_load(instr, wide)
+            }
             M::Vperm2i128 | M::Vperm2f128 => self.permute_lanes(instr),
             M::Vpmovzxbw
             | M::Vpmovsxbw
@@ -322,7 +324,7 @@ impl Emitter {
         Ok(())
     }
 
-    /// `vpmaskmovd`/`vpmaskmovq` load form: read only lanes whose mask sign bit
+    /// `vpmaskmovd`/`vpmaskmovq`/`vmaskmovps`/`vmaskmovpd` load form: read only lanes whose mask sign bit
     /// is set (suppressing faults on masked-out lanes) and zero the rest.
     fn masked_load(&mut self, instr: &Instruction, wide: bool) -> Result<(), TranslateError> {
         if instr.op0_kind() != OpKind::Register
@@ -333,7 +335,10 @@ impl Emitter {
         }
         let dest = vector_register(instr, 0)?;
         let mask_reg = vector_register(instr, 1)?;
-        let qword = instr.mnemonic() == Mnemonic::Vpmaskmovq;
+        let qword = matches!(
+            instr.mnemonic(),
+            Mnemonic::Vpmaskmovq | Mnemonic::Vmaskmovpd
+        );
         let lane_bytes: u32 = if qword { 8 } else { 4 };
         let lanes_per_half: u32 = if qword { 2 } else { 4 };
         let elem_size: u32 = if qword { 3 } else { 2 };
