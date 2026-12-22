@@ -154,7 +154,9 @@ impl Parser {
             {
                 return Err(self.error("effect-framework syntax is not supported"));
             }
-            // `static const` / `const` globals: parsed as ordinary globals.
+            // `static const` / `const` globals: parsed as ordinary globals,
+            // with `static` remembered because it changes where the value lives.
+            let mut is_static = false;
             while self.at_ident("static")
                 || self.at_ident("const")
                 || self.at_ident("uniform")
@@ -162,6 +164,9 @@ impl Parser {
                 || self.at_ident("row_major")
                 || self.at_ident("column_major")
             {
+                if self.at_ident("static") {
+                    is_static = true;
+                }
                 self.position += 1;
             }
             let ty = self.type_name()?;
@@ -169,7 +174,7 @@ impl Parser {
             if self.at_punct("(") {
                 unit.functions.push(self.function(ty, name)?);
             } else {
-                let declarations = self.declarators(ty, name)?;
+                let declarations = self.declarators(ty, name, is_static)?;
                 unit.globals.extend(declarations);
             }
         }
@@ -191,7 +196,7 @@ impl Parser {
             }
             let ty = self.type_name()?;
             let field = self.expect_ident()?;
-            let declarations = self.declarators(ty, field)?;
+            let declarations = self.declarators(ty, field, false)?;
             fields.extend(declarations);
             let _ = self.eat(";");
         }
@@ -215,7 +220,7 @@ impl Parser {
             }
             let ty = self.type_name()?;
             let member = self.expect_ident()?;
-            let declarations = self.declarators(ty, member)?;
+            let declarations = self.declarators(ty, member, false)?;
             members.extend(declarations);
             let _ = self.eat(";");
         }
@@ -228,7 +233,16 @@ impl Parser {
     }
 
     /// One or more declarators introduced by `ty name`, up to `;`.
-    fn declarators(&mut self, ty: Type, first: String) -> Result<Vec<Declaration>, Diagnostic> {
+    ///
+    /// `is_static` is whether the introducing qualifier list carried `static`:
+    /// only a `static` global may carry an initializer, since a `cbuffer`-backed
+    /// uniform's value comes from the guest, not the source.
+    fn declarators(
+        &mut self,
+        ty: Type,
+        first: String,
+        is_static: bool,
+    ) -> Result<Vec<Declaration>, Diagnostic> {
         let mut out = Vec::new();
         let mut name = first;
         loop {
@@ -244,15 +258,23 @@ impl Parser {
                     self.skip_parenthesised()?;
                 }
             }
-            if self.at_punct("=") {
-                return Err(self.error("a global initializer is not supported"));
-            }
+            let init = if self.at_punct("=") {
+                if !is_static {
+                    return Err(self.error("an initializer is only supported on a `static` global"));
+                }
+                self.position += 1;
+                Some(self.expression()?)
+            } else {
+                None
+            };
             out.push(Declaration {
                 ty: ty.clone(),
                 name,
                 semantic,
                 register,
                 array,
+                is_static,
+                init,
             });
             if !self.eat(",") {
                 break;

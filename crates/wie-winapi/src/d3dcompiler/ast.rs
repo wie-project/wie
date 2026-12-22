@@ -227,6 +227,10 @@ pub(super) struct Declaration {
     pub(super) register: Option<Register>,
     /// Array length, when the declaration is `type name[N]`.
     pub(super) array: Option<u32>,
+    /// A `static` global: mutable shader state, not a `cbuffer` member.
+    pub(super) is_static: bool,
+    /// `= expr`, on a `static` global.
+    pub(super) init: Option<Expr>,
 }
 
 /// A `cbuffer` block.

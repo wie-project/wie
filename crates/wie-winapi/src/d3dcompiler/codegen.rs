@@ -300,12 +300,14 @@ impl TexShape {
 /// Where an assignment lands.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Place {
-    /// `mask` lanes of `temp`; value lane `i` lands in the destination lane
-    /// `swizzle[i]` names.
+    /// `lanes` lanes of `temp`: value lane `k` reads and writes the component
+    /// `map[k]`, so `.z` is one lane mapping to component 2 and a whole vector
+    /// maps lane to component one-for-one.
     Temp {
         temp: u32,
-        mask: u8,
-        swizzle: [u8; 4],
+        ty: Scalar,
+        lanes: u8,
+        map: [u8; 4],
     },
     /// `register[coord] = value` on a typed UAV.
     UavStore { register: u32, coord: Src },
@@ -345,6 +347,10 @@ pub(super) struct Gen<'a> {
     pub(super) next_output: u32,
     pub(super) scopes: Vec<Vec<(String, Var)>>,
     pub(super) globals: Vec<(String, Var)>,
+    /// `static` globals, which live in temps: zeroed before the body runs.
+    pub(super) statics: Vec<Var>,
+    /// `(variable, expression)` pairs a `static` global is initialized from.
+    pub(super) static_inits: Vec<(Var, Expr)>,
     pub(super) inputs: Vec<SigElement>,
     pub(super) outputs: Vec<SigElement>,
     pub(super) cbuffers: Vec<CBufferRecord>,
@@ -389,6 +395,8 @@ pub(super) fn compile(
         next_output: 0,
         scopes: vec![Vec::new()],
         globals: Vec::new(),
+        statics: Vec::new(),
+        static_inits: Vec::new(),
         inputs: Vec::new(),
         outputs: Vec::new(),
         cbuffers: Vec::new(),
@@ -648,6 +656,18 @@ impl Gen<'_> {
         let mut sampler_registers: Vec<u32> = Vec::new();
         let mut uav_registers: Vec<u32> = Vec::new();
         for declaration in &self.unit.globals {
+            // A `static` global is mutable shader state, not a `cbuffer` member:
+            // it lives in temps, zeroed before the body runs. An array of them
+            // has no temp representation here and keeps the uniform layout.
+            if declaration.is_static && declaration.array.is_none() {
+                let var = self.declare(&declaration.ty)?;
+                if let Some(init) = &declaration.init {
+                    self.static_inits.push((var.clone(), init.clone()));
+                }
+                self.statics.push(var.clone());
+                self.globals.push((declaration.name.clone(), var));
+                continue;
+            }
             match &declaration.ty {
                 Type::Object(Object::Texture {
                     dimensions,
@@ -1183,6 +1203,15 @@ impl Gen<'_> {
                 ],
             );
         }
+        let statics = std::mem::take(&mut self.statics);
+        for var in &statics {
+            self.zero_var(var);
+        }
+        let static_inits = std::mem::take(&mut self.static_inits);
+        for (var, init) in &static_inits {
+            let value = self.eval(init)?;
+            self.store_var(var, &value)?;
+        }
         self.body.declaration(opcode::LOOP, 0, &[]);
         let entry = self.entry;
         let body = entry.body.clone();
@@ -1610,6 +1639,42 @@ impl Gen<'_> {
         }
     }
 
+    /// Zero every lane of a `static` global's temps.
+    fn zero_var(&mut self, var: &Var) {
+        match var {
+            Var::Vector { temp, lanes, .. } => {
+                let zero = self.imm([0.0; 4]);
+                self.emit(
+                    opcode::MOV,
+                    0,
+                    &[
+                        Operand::write(Reg::Temp(*temp), mask_of(*lanes)),
+                        zero.operand(),
+                    ],
+                );
+            }
+            Var::Matrix { columns, rows, .. } => {
+                for column in columns {
+                    let zero = self.imm([0.0; 4]);
+                    self.emit(
+                        opcode::MOV,
+                        0,
+                        &[
+                            Operand::write(Reg::Temp(*column), mask_of(*rows)),
+                            zero.operand(),
+                        ],
+                    );
+                }
+            }
+            Var::Structure(fields) => {
+                for (_, field) in fields {
+                    self.zero_var(field);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// `src` read as `ty`'s interpretation, converting numerically when needed.
     pub(super) fn as_kind(&mut self, src: Src, ty: Scalar) -> Src {
         if src.ty == ty {
@@ -1627,29 +1692,30 @@ impl Gen<'_> {
     pub(super) fn place(&mut self, target: &Expr) -> Result<Place, Diagnostic> {
         if let Some(path) = path_of(target)
             && let Some(var) = self.lookup(&path)
-            && let Var::Vector { temp, lanes, .. } = var
+            && let Var::Vector { temp, lanes, ty } = var
         {
             return Ok(Place::Temp {
                 temp,
-                mask: mask_of(lanes),
-                swizzle: IDENTITY,
+                ty,
+                lanes,
+                map: IDENTITY,
             });
         }
         if let Expr::Field(base, field) = target
             && let Some(path) = path_of(base)
-            && let Some(Var::Vector { temp, .. }) = self.lookup(&path)
+            && let Some(Var::Vector { temp, ty, .. }) = self.lookup(&path)
         {
             let components = swizzle_components(field)?;
-            let mut mask = 0u8;
-            let mut swizzle = IDENTITY;
+            let lanes = u8::try_from(components.len()).unwrap_or(4);
+            let mut map = [0u8; 4];
             for (lane, component) in components.iter().enumerate() {
-                mask |= 1 << component;
-                swizzle[usize::from(*component)] = u8::try_from(lane).unwrap_or(0);
+                map[lane] = *component;
             }
             return Ok(Place::Temp {
                 temp,
-                mask,
-                swizzle,
+                ty,
+                lanes,
+                map,
             });
         }
         if let Expr::Index(base, coord) = target
@@ -1673,15 +1739,17 @@ impl Gen<'_> {
     /// The current value of a place.
     pub(super) fn read_place(&mut self, place: Place) -> Result<Src, Diagnostic> {
         match place {
-            Place::Temp { temp, mask, .. } => {
-                let lanes = mask.count_ones().max(1) as u8;
-                Ok(Src {
-                    reg: Reg::Temp(temp),
-                    swizzle: IDENTITY,
-                    lanes,
-                    ty: Scalar::Float,
-                })
-            }
+            Place::Temp {
+                temp,
+                ty,
+                lanes,
+                map,
+            } => Ok(Src {
+                reg: Reg::Temp(temp),
+                swizzle: map,
+                lanes,
+                ty,
+            }),
             Place::UavStore { .. } => Err(self.error("a UAV store cannot be read")),
         }
     }
@@ -1691,17 +1759,26 @@ impl Gen<'_> {
         match place {
             Place::Temp {
                 temp,
-                mask,
-                swizzle,
+                ty,
+                lanes,
+                map,
             } => {
-                let lanes = mask.count_ones().max(1) as u8;
+                let mut mask = 0u8;
+                let mut dest_swizzle = IDENTITY;
+                for lane in 0..lanes {
+                    let component = map[usize::from(lane)];
+                    mask |= 1 << component;
+                    dest_swizzle[usize::from(component)] = lane;
+                }
+                let value = self.as_kind(value, ty);
                 let value = value.widened(lanes);
-                // A one-lane value fills every masked lane; otherwise the place's
-                // own mapping says which source lane each destination lane takes.
+                // A one-lane value fills every mapped lane; otherwise value
+                // lane `lane` lands in the component `map[lane]`, which is the
+                // destination swizzle the masked `mov` reads.
                 let read = if value.lanes == 1 {
-                    [value.swizzle[0]; 4]
+                    [0u8; 4]
                 } else {
-                    swizzle
+                    dest_swizzle
                 };
                 self.emit(
                     opcode::MOV,
