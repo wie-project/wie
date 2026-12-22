@@ -19,9 +19,12 @@
 
 use anyhow::Result;
 
+use safe_metal::blit::TextureRegion;
+
 use super::state::{
-    BlendDesc, DepthStencilDesc, InputElement, QueryRecord, RasterizerDesc, ResourceKind,
-    ResourceRecord, SamplerDesc, ShaderKind, ShaderRecord, StateDesc, ViewKind, ViewRecord,
+    BlendDesc, DepthStencilDesc, InputElement, MAX_RENDER_TARGETS, QueryRecord, RasterizerDesc,
+    ResourceKind, ResourceRecord, SamplerDesc, ShaderKind, ShaderRecord, StateDesc, StencilFace,
+    TargetBlend, ViewKind, ViewRecord, ViewShape,
 };
 use super::{
     E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, FORMAT_UNKNOWN, IFACE_BLEND_STATE, IFACE_BUFFER,
@@ -29,118 +32,46 @@ use super::{
     IFACE_GEOMETRY_SHADER, IFACE_HULL_SHADER, IFACE_INPUT_LAYOUT, IFACE_PIXEL_SHADER,
     IFACE_RASTERIZER_STATE, IFACE_RENDER_TARGET_VIEW, IFACE_SAMPLER_STATE,
     IFACE_SHADER_RESOURCE_VIEW, IFACE_TEXTURE_1D, IFACE_TEXTURE_2D, IFACE_TEXTURE_3D,
-    IFACE_UNORDERED_ACCESS_VIEW, IFACE_VERTEX_SHADER, S_OK, USAGE_DEFAULT, alloc_object,
+    IFACE_UNORDERED_ACCESS_VIEW, IFACE_VERTEX_SHADER, S_OK, alloc_object,
 };
 use crate::gpu::shader::{TranslateOptions, translate_shader_to_msl};
-use crate::guest_memory::{read_bytes, read_i32, read_u32, read_u64, write_u64};
+use crate::guest_memory::{read_bytes, read_u32, read_u64, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
 
-// ── Descriptor layouts ──────────────────────────────────────────────────
-//
-// One set of offsets per descriptor the guest passes in. They are named rather
-// than inline so a reader can check one against `d3d11.h` instead of decoding
-// `desc + 12` at every use.
+/// `N` consecutive `UINT`s: every D3D11 description is a run of 32-bit fields,
+/// so each factory names them by destructuring, in `d3d11.h` order.
+fn read_words<const N: usize>(ctx: &mut HandlerContext<'_>, address: u64) -> Result<[u32; N]> {
+    let mut words = [0_u32; N];
+    for (word, offset) in words.iter_mut().zip((0_u64..).step_by(4)) {
+        *word = read_u32(&mut *ctx.engine, address.saturating_add(offset))?;
+    }
+    Ok(words)
+}
 
-/// `D3D11_BUFFER_DESC`: `ByteWidth`, `Usage`, `BindFlags`, `CPUAccessFlags`,
-/// `MiscFlags`, `StructureByteStride`.
-pub(super) const BUFFER_DESC_BYTE_WIDTH: u64 = 0;
-pub(super) const BUFFER_DESC_USAGE: u64 = 4;
-pub(super) const BUFFER_DESC_BIND_FLAGS: u64 = 8;
-pub(super) const BUFFER_DESC_CPU_ACCESS: u64 = 12;
-pub(super) const BUFFER_DESC_STRUCTURE_STRIDE: u64 = 20;
+/// `words` as the bytes a `GetDesc` hands back.
+fn description_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
 
-/// `D3D11_SUBRESOURCE_DATA`: `pSysMem`, `SysMemPitch`, `SysMemSlicePitch`.
-pub(super) const SUBRESOURCE_DATA_POINTER: u64 = 0;
-pub(super) const SUBRESOURCE_DATA_PITCH: u64 = 8;
+/// The largest texture edge a feature level 11 device creates.
+const MAX_TEXTURE_EDGE: u32 = 16384;
 
-/// `D3D11_TEXTURE1D_DESC`.
-pub(super) const TEXTURE1D_DESC_WIDTH: u64 = 0;
-pub(super) const TEXTURE1D_DESC_MIP_LEVELS: u64 = 4;
-pub(super) const TEXTURE1D_DESC_ARRAY_SIZE: u64 = 8;
-pub(super) const TEXTURE1D_DESC_FORMAT: u64 = 12;
-pub(super) const TEXTURE1D_DESC_USAGE: u64 = 16;
-pub(super) const TEXTURE1D_DESC_BIND_FLAGS: u64 = 20;
-pub(super) const TEXTURE1D_DESC_CPU_ACCESS: u64 = 24;
+/// `D3D11_RESOURCE_MISC_TEXTURECUBE`.
+const MISC_TEXTURE_CUBE: u32 = 0x4;
 
-/// `D3D11_TEXTURE2D_DESC`.
-pub(super) const TEXTURE2D_DESC_WIDTH: u64 = 0;
-pub(super) const TEXTURE2D_DESC_HEIGHT: u64 = 4;
-pub(super) const TEXTURE2D_DESC_MIP_LEVELS: u64 = 8;
-pub(super) const TEXTURE2D_DESC_ARRAY_SIZE: u64 = 12;
-pub(super) const TEXTURE2D_DESC_FORMAT: u64 = 16;
-pub(super) const TEXTURE2D_DESC_SAMPLE_COUNT: u64 = 20;
-pub(super) const TEXTURE2D_DESC_USAGE: u64 = 28;
-pub(super) const TEXTURE2D_DESC_BIND_FLAGS: u64 = 32;
-pub(super) const TEXTURE2D_DESC_CPU_ACCESS: u64 = 36;
+/// `D3D11_APPEND_ALIGNED_ELEMENT`.
+const APPEND_ALIGNED: u32 = u32::MAX;
 
-/// `D3D11_TEXTURE3D_DESC`.
-pub(super) const TEXTURE3D_DESC_WIDTH: u64 = 0;
-pub(super) const TEXTURE3D_DESC_HEIGHT: u64 = 4;
-pub(super) const TEXTURE3D_DESC_DEPTH: u64 = 8;
-pub(super) const TEXTURE3D_DESC_MIP_LEVELS: u64 = 12;
-pub(super) const TEXTURE3D_DESC_FORMAT: u64 = 16;
-pub(super) const TEXTURE3D_DESC_USAGE: u64 = 20;
-pub(super) const TEXTURE3D_DESC_BIND_FLAGS: u64 = 24;
-pub(super) const TEXTURE3D_DESC_CPU_ACCESS: u64 = 28;
-
-/// The fields `D3D11_*_VIEW_DESC` shares across all four view families.
-pub(super) const VIEW_DESC_FORMAT: u64 = 0;
-pub(super) const VIEW_DESC_DIMENSION: u64 = 4;
-pub(super) const VIEW_DESC_MIP_SLICE: u64 = 8;
-
-/// `D3D11_INPUT_ELEMENT_DESC`.
-pub(super) const INPUT_ELEMENT_SEMANTIC: u64 = 0;
-pub(super) const INPUT_ELEMENT_INDEX: u64 = 8;
-pub(super) const INPUT_ELEMENT_FORMAT: u64 = 12;
-pub(super) const INPUT_ELEMENT_SLOT: u64 = 16;
-pub(super) const INPUT_ELEMENT_OFFSET: u64 = 20;
-pub(super) const INPUT_ELEMENT_SLOT_CLASS: u64 = 24;
-pub(super) const INPUT_ELEMENT_STEP_RATE: u64 = 28;
-pub(super) const INPUT_ELEMENT_SIZE: u64 = 32;
-
-/// `D3D11_BLEND_DESC`: two flags, then eight 32-byte render-target entries.
-pub(super) const BLEND_DESC_FIRST_RENDER_TARGET: u64 = 8;
-pub(super) const BLEND_DESC_BLEND_ENABLE: u64 = 0;
-pub(super) const BLEND_DESC_SRC_BLEND: u64 = 4;
-pub(super) const BLEND_DESC_DEST_BLEND: u64 = 8;
-pub(super) const BLEND_DESC_BLEND_OP: u64 = 12;
-pub(super) const BLEND_DESC_SRC_BLEND_ALPHA: u64 = 16;
-pub(super) const BLEND_DESC_DEST_BLEND_ALPHA: u64 = 20;
-pub(super) const BLEND_DESC_BLEND_OP_ALPHA: u64 = 24;
-pub(super) const BLEND_DESC_WRITE_MASK: u64 = 28;
-
-/// `D3D11_DEPTH_STENCIL_DESC`.
-pub(super) const DEPTH_STENCIL_DESC_DEPTH_ENABLE: u64 = 0;
-pub(super) const DEPTH_STENCIL_DESC_DEPTH_WRITE_MASK: u64 = 4;
-pub(super) const DEPTH_STENCIL_DESC_DEPTH_FUNC: u64 = 8;
-pub(super) const DEPTH_STENCIL_DESC_STENCIL_ENABLE: u64 = 12;
-
-/// `D3D11_RASTERIZER_DESC`.
-pub(super) const RASTERIZER_DESC_FILL_MODE: u64 = 0;
-pub(super) const RASTERIZER_DESC_CULL_MODE: u64 = 4;
-pub(super) const RASTERIZER_DESC_FRONT_CCW: u64 = 8;
-pub(super) const RASTERIZER_DESC_DEPTH_BIAS: u64 = 12;
-pub(super) const RASTERIZER_DESC_DEPTH_BIAS_CLAMP: u64 = 16;
-pub(super) const RASTERIZER_DESC_SLOPE_SCALED: u64 = 20;
-pub(super) const RASTERIZER_DESC_DEPTH_CLIP: u64 = 24;
-pub(super) const RASTERIZER_DESC_SCISSOR_ENABLE: u64 = 28;
-
-/// `D3D11_SAMPLER_DESC`.
-pub(super) const SAMPLER_DESC_FILTER: u64 = 0;
-pub(super) const SAMPLER_DESC_ADDRESS_U: u64 = 4;
-pub(super) const SAMPLER_DESC_ADDRESS_V: u64 = 8;
-pub(super) const SAMPLER_DESC_ADDRESS_W: u64 = 12;
-pub(super) const SAMPLER_DESC_MAX_ANISOTROPY: u64 = 20;
-pub(super) const SAMPLER_DESC_COMPARISON: u64 = 24;
-pub(super) const SAMPLER_DESC_MIN_LOD: u64 = 44;
-pub(super) const SAMPLER_DESC_MAX_LOD: u64 = 48;
-
-/// `D3D11_QUERY_DESC`: `Query`, `MiscFlags`.
-pub(super) const QUERY_DESC_QUERY: u64 = 0;
-
-/// `f32` at a guest address.
-pub(super) fn read_f32(engine: &mut dyn wie_cpu::CpuEngine, address: u64) -> Result<f32> {
-    Ok(f32::from_bits(read_u32(engine, address)?))
+/// Record who created `object` and hand it to the guest: every factory's tail.
+fn finish_create(
+    ctx: &mut HandlerContext<'_>,
+    object: u64,
+    out: u64,
+) -> Result<WinApiHandlerResult> {
+    let device = ctx.engine.read_rcx()?;
+    ctx.state.d3d11().alias_device(object, device);
+    write_u64(&mut *ctx.engine, out, object)?;
+    ctx.finish(S_OK)
 }
 
 // ── Resource creation ───────────────────────────────────────────────────
@@ -155,35 +86,26 @@ pub(super) fn create_buffer(
     if description == 0 || out == 0 {
         return ctx.finish(E_POINTER);
     }
-    let byte_width = read_u32(&mut *ctx.engine, description + BUFFER_DESC_BYTE_WIDTH)?;
-    if byte_width == 0 {
+    let [width, usage, bind, cpu_access, misc, byte_stride] = read_words(ctx, description)?;
+    if width == 0 {
         return ctx.finish(E_INVALIDARG);
     }
     let mut record = ResourceRecord {
-        kind: ResourceKind::Buffer,
-        format: FORMAT_UNKNOWN,
-        bind: read_u32(&mut *ctx.engine, description + BUFFER_DESC_BIND_FLAGS)?,
-        usage: read_u32(&mut *ctx.engine, description + BUFFER_DESC_USAGE)?,
-        cpu_access: read_u32(&mut *ctx.engine, description + BUFFER_DESC_CPU_ACCESS)?,
-        width: byte_width,
-        height: 1,
-        depth: 1,
-        mip_levels: 1,
-        array_size: 1,
-        sample_count: 1,
-        byte_stride: read_u32(&mut *ctx.engine, description + BUFFER_DESC_STRUCTURE_STRIDE)?,
-        bytes: vec![0_u8; usize::try_from(byte_width).unwrap_or(0)],
-        version: 1,
-        swap_chain: None,
-        mapped: None,
+        bind,
+        usage,
+        cpu_access,
+        width,
+        byte_stride,
+        misc,
+        ..ResourceRecord::new(ResourceKind::Buffer)
     };
-    copy_initial_data(ctx, initial, &mut record, 0)?;
+    record.ensure_mirror();
+    copy_initial_data(ctx, initial, &mut record)?;
     let Some(object) = alloc_object(ctx, IFACE_BUFFER)? else {
         return ctx.finish(E_OUTOFMEMORY);
     };
     ctx.state.d3d11().insert_resource(object, record);
-    write_u64(&mut *ctx.engine, out, object)?;
-    ctx.finish(S_OK)
+    finish_create(ctx, object, out)
 }
 
 /// `CreateTexture1D` / `CreateTexture2D` / `CreateTexture3D`.
@@ -197,92 +119,132 @@ pub(super) fn create_texture(
     if description == 0 || out == 0 {
         return ctx.finish(E_POINTER);
     }
-    let mut record = ResourceRecord {
-        kind,
-        format: FORMAT_UNKNOWN,
-        bind: 0,
-        usage: USAGE_DEFAULT,
-        cpu_access: 0,
-        width: 1,
-        height: 1,
-        depth: 1,
-        mip_levels: 1,
-        array_size: 1,
-        sample_count: 1,
-        byte_stride: 0,
-        bytes: Vec::new(),
-        version: 1,
-        swap_chain: None,
-        mapped: None,
-    };
-    match kind {
+    let base = ResourceRecord::new(kind);
+    let mut record = match kind {
         ResourceKind::Texture1D => {
-            record.width = read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_WIDTH)?;
-            record.mip_levels =
-                read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_MIP_LEVELS)?;
-            record.array_size =
-                read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_ARRAY_SIZE)?;
-            record.format = read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_FORMAT)?;
-            record.usage = read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_USAGE)?;
-            record.bind = read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_BIND_FLAGS)?;
-            record.cpu_access =
-                read_u32(&mut *ctx.engine, description + TEXTURE1D_DESC_CPU_ACCESS)?;
+            let [
+                width,
+                mip_levels,
+                array_size,
+                format,
+                usage,
+                bind,
+                cpu_access,
+                misc,
+            ] = read_words(ctx, description)?;
+            ResourceRecord {
+                width,
+                mip_levels,
+                array_size,
+                format,
+                usage,
+                bind,
+                cpu_access,
+                misc,
+                ..base
+            }
         }
         ResourceKind::Texture3D => {
-            record.width = read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_WIDTH)?;
-            record.height = read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_HEIGHT)?;
-            record.depth = read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_DEPTH)?;
-            record.mip_levels =
-                read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_MIP_LEVELS)?;
-            record.format = read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_FORMAT)?;
-            record.usage = read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_USAGE)?;
-            record.bind = read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_BIND_FLAGS)?;
-            record.cpu_access =
-                read_u32(&mut *ctx.engine, description + TEXTURE3D_DESC_CPU_ACCESS)?;
+            let [
+                width,
+                height,
+                depth,
+                mip_levels,
+                format,
+                usage,
+                bind,
+                cpu_access,
+                misc,
+            ] = read_words(ctx, description)?;
+            ResourceRecord {
+                width,
+                height,
+                depth,
+                mip_levels,
+                format,
+                usage,
+                bind,
+                cpu_access,
+                misc,
+                ..base
+            }
         }
         _ => {
-            record.width = read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_WIDTH)?;
-            record.height = read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_HEIGHT)?;
-            record.mip_levels =
-                read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_MIP_LEVELS)?;
-            record.array_size =
-                read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_ARRAY_SIZE)?;
-            record.format = read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_FORMAT)?;
-            record.sample_count =
-                read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_SAMPLE_COUNT)?;
-            record.usage = read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_USAGE)?;
-            record.bind = read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_BIND_FLAGS)?;
-            record.cpu_access =
-                read_u32(&mut *ctx.engine, description + TEXTURE2D_DESC_CPU_ACCESS)?;
+            let [
+                width,
+                height,
+                mip_levels,
+                array_size,
+                format,
+                sample_count,
+                _quality,
+                usage,
+                bind,
+                cpu_access,
+                misc,
+            ] = read_words(ctx, description)?;
+            ResourceRecord {
+                width,
+                height,
+                mip_levels,
+                array_size,
+                format,
+                sample_count,
+                usage,
+                bind,
+                cpu_access,
+                misc,
+                ..base
+            }
         }
-    }
-    if record.width == 0 || record.height == 0 || record.depth == 0 {
+    };
+    let edge = record.width.max(record.height).max(record.depth);
+    if record.width == 0
+        || record.height == 0
+        || record.depth == 0
+        || edge > MAX_TEXTURE_EDGE
+        || ResourceRecord::bytes_per_pixel(record.format).is_none()
+    {
+        tracing::debug!(
+            target: "wiegui",
+            width = record.width,
+            height = record.height,
+            format = record.format,
+            "D3D11: texture description refused"
+        );
         return ctx.finish(E_INVALIDARG);
     }
-    record.mip_levels = record.mip_levels.max(1);
     record.array_size = record.array_size.max(1);
     record.sample_count = record.sample_count.max(1);
-    // D3D11's multisample rules, enforced rather than assumed: 2, 4 or 8 samples,
-    // one mip level and one array slice. Metal's own limit is the same set, and a
-    // texture past it would fail at the first draw instead of here.
+    // Zero levels asks for the whole chain; a multisample texture's is one.
+    let chain = if record.sample_count > 1 {
+        1
+    } else {
+        u32::BITS - edge.leading_zeros()
+    };
+    if record.mip_levels > chain {
+        return ctx.finish(E_INVALIDARG);
+    }
+    if record.mip_levels == 0 {
+        record.mip_levels = chain;
+    }
+    // Metal's own limits: 2, 4 or 8 samples and, in `safe-metal`, one array
+    // slice. A texture past them would fail at the first draw instead of here.
     if record.sample_count > 1
-        && (!matches!(record.sample_count, 2 | 4 | 8)
-            || record.mip_levels != 1
-            || record.array_size != 1)
+        && (!matches!(record.sample_count, 2 | 4 | 8) || record.array_size != 1)
     {
         tracing::debug!(
             target: "wiegui",
             width = record.width,
             height = record.height,
             samples = record.sample_count,
-            mips = record.mip_levels,
             slices = record.array_size,
             "D3D11: multisample description refused"
         );
         return ctx.finish(E_INVALIDARG);
     }
-    record.bytes = vec![0_u8; record.total_bytes()];
-    copy_initial_data(ctx, initial, &mut record, 0)?;
+    record.ensure_mirror();
+    copy_initial_data(ctx, initial, &mut record)?;
     let iface = match kind {
         ResourceKind::Texture1D => IFACE_TEXTURE_1D,
         ResourceKind::Texture2D => IFACE_TEXTURE_2D,
@@ -292,64 +254,216 @@ pub(super) fn create_texture(
         return ctx.finish(E_OUTOFMEMORY);
     };
     ctx.state.d3d11().insert_resource(object, record);
-    write_u64(&mut *ctx.engine, out, object)?;
-    ctx.finish(S_OK)
+    finish_create(ctx, object, out)
 }
 
-/// Copy the guest's `D3D11_SUBRESOURCE_DATA` block into a resource's mirror.
-///
-/// Only the mip-0 row block is read: that is what every guest provides, and a
-/// partial upload of a mip chain would be indistinguishable from a full one.
-pub(super) fn copy_initial_data(
+/// Copy the guest's `D3D11_SUBRESOURCE_DATA` array, one 16-byte
+/// `{ pSysMem, SysMemPitch, SysMemSlicePitch }` per subresource, into a new
+/// resource's mirror.
+fn copy_initial_data(
     ctx: &mut HandlerContext<'_>,
     initial: u64,
     record: &mut ResourceRecord,
-    subresource: u32,
 ) -> Result<()> {
     if initial == 0 {
         return Ok(());
     }
-    let pointer = read_u64(&mut *ctx.engine, initial + SUBRESOURCE_DATA_POINTER)?;
-    if pointer == 0 {
-        return Ok(());
-    }
-    let row_pitch = read_u32(&mut *ctx.engine, initial + SUBRESOURCE_DATA_PITCH)?;
-    let Some(bytes) = record.mip_bytes(subresource).map(<[u8]>::to_vec) else {
-        return Ok(());
-    };
-    let pitch = usize::try_from(row_pitch).unwrap_or(0);
-    if record.kind == ResourceKind::Buffer || pitch == 0 || pitch == bytes.len() {
-        if let Some(destination) = record.mirror_mut(subresource) {
-            read_bytes(&mut *ctx.engine, pointer, destination)?;
-        }
-        record.touch();
-        return Ok(());
-    }
-    // A pitched source: copy row by row into the tightly packed mirror.
-    let rows = usize::try_from(record.row_count(0)).unwrap_or(0);
-    let row_bytes = usize::try_from(record.row_pitch(0)).unwrap_or(0);
-    let destination = record.mirror_mut(subresource).map(|mirror| mirror.to_vec());
-    let Some(mut destination) = destination else {
-        return Ok(());
-    };
-    for row in 0..rows {
-        let source = pointer.saturating_add(u64::try_from(row.saturating_mul(pitch)).unwrap_or(0));
-        let target = row.saturating_mul(row_bytes);
-        let Some(slice) = destination.get_mut(target..target.saturating_add(row_bytes)) else {
-            break;
+    for sub in 0..record.mip_levels.saturating_mul(record.array_size) {
+        let entry = initial.saturating_add(u64::from(sub).saturating_mul(16));
+        let data = read_u64(&mut *ctx.engine, entry)?;
+        let [row, plane] = read_words(ctx, entry.saturating_add(8))?;
+        let Some(region) = record.region(sub, None).filter(|_| data != 0) else {
+            continue;
         };
-        read_bytes(&mut *ctx.engine, source, slice)?;
+        let texels = read_texels(ctx, record, &region, data, (row, plane))?;
+        record.write_region(&region, &texels);
     }
-    if let Some(mirror) = record.mirror_mut(subresource) {
-        let limit = mirror.len().min(destination.len());
-        if let Some(target) = mirror.get_mut(..limit)
-            && let Some(source) = destination.get(..limit)
-        {
-            target.copy_from_slice(source);
-        }
-    }
-    record.touch();
     Ok(())
+}
+
+/// Read `region`'s texels from guest memory, whose rows and depth planes lie
+/// `pitches` bytes apart, into tightly packed ones.
+pub(super) fn read_texels(
+    ctx: &mut HandlerContext<'_>,
+    record: &ResourceRecord,
+    region: &TextureRegion,
+    data: u64,
+    pitches: (u32, u32),
+) -> Result<Vec<u8>> {
+    let mut texels = vec![0_u8; record.region_len(region)];
+    let (row, plane) = record.region_pitches(region);
+    if (pitches.0 == row || plane == row) && (pitches.1 == plane || region.size[2] == 1) {
+        read_bytes(&mut *ctx.engine, data, &mut texels)?;
+        return Ok(texels);
+    }
+    let rows = u64::from(record.rows(region.size[1])).max(1);
+    // A pitch below one row can only be a caller that left it out.
+    let row_pitch = u64::from(pitches.0.max(row));
+    let plane_pitch = u64::from(pitches.1).max(row_pitch.saturating_mul(rows));
+    let length = usize::try_from(row).unwrap_or(0).max(1);
+    for (line, target) in (0_u64..).zip(texels.chunks_mut(length)) {
+        let offset = (line / rows)
+            .saturating_mul(plane_pitch)
+            .saturating_add((line % rows).saturating_mul(row_pitch));
+        read_bytes(&mut *ctx.engine, data.saturating_add(offset), target)?;
+    }
+    Ok(texels)
+}
+
+// ── Views ───────────────────────────────────────────────────────────────
+
+/// The part of a resource a view description names.
+struct ViewRange {
+    shape: ViewShape,
+    /// First mip and mip count; the count may run past the last mip.
+    mips: (u32, u32),
+    /// First slice (depth plane, or buffer element) and count, likewise.
+    slices: (u32, u32),
+}
+
+/// Decode the `ViewDimension` and union of a `D3D11_*_VIEW_DESC`.
+///
+/// Each family numbers its dimensions itself: `D3D11_SRV_DIMENSION` puts
+/// `TEXTURE2D` at 4, `D3D11_DSV_DIMENSION` at 3.
+fn view_range(kind: ViewKind, dimension: u32, fields: [u32; 4]) -> Option<ViewRange> {
+    const ALL: (u32, u32) = (0, u32::MAX);
+    let [first, second, third, fourth] = fields;
+    let (shape, mips, slices) = match (kind, dimension) {
+        (ViewKind::ShaderResource, 1 | 11) => (ViewShape::Buffer, ALL, (first, second)),
+        (ViewKind::ShaderResource, 2) => (ViewShape::D1, (first, second), (0, 1)),
+        (ViewKind::ShaderResource, 3) => (ViewShape::D1Array, (first, second), (third, fourth)),
+        (ViewKind::ShaderResource, 4) => (ViewShape::D2, (first, second), (0, 1)),
+        (ViewKind::ShaderResource, 5) => (ViewShape::D2Array, (first, second), (third, fourth)),
+        (ViewKind::ShaderResource, 6 | 7) => (ViewShape::D2Multisample, ALL, (0, 1)),
+        (ViewKind::ShaderResource, 8) => (ViewShape::D3, (first, second), ALL),
+        (ViewKind::ShaderResource, 9) => (ViewShape::Cube, (first, second), (0, 6)),
+        (ViewKind::ShaderResource, 10) => (
+            ViewShape::CubeArray,
+            (first, second),
+            (third, fourth.saturating_mul(6)),
+        ),
+        // A depth view has `Flags` where the others have the mip.
+        (ViewKind::DepthStencil, 1) => (ViewShape::D1, (second, 1), (0, 1)),
+        (ViewKind::DepthStencil, 2) => (ViewShape::D1Array, (second, 1), (third, fourth)),
+        (ViewKind::DepthStencil, 3) => (ViewShape::D2, (second, 1), (0, 1)),
+        (ViewKind::DepthStencil, 4) => (ViewShape::D2Array, (second, 1), (third, fourth)),
+        (ViewKind::DepthStencil, 5 | 6) => (ViewShape::D2Multisample, ALL, (0, 1)),
+        // Render targets and unordered access agree, but for the multisample
+        // dimensions only the former has.
+        (ViewKind::RenderTarget | ViewKind::UnorderedAccess, 1) => {
+            (ViewShape::Buffer, ALL, (first, second))
+        }
+        (ViewKind::RenderTarget | ViewKind::UnorderedAccess, 2) => {
+            (ViewShape::D1, (first, 1), (0, 1))
+        }
+        (ViewKind::RenderTarget | ViewKind::UnorderedAccess, 3) => {
+            (ViewShape::D1Array, (first, 1), (second, third))
+        }
+        (ViewKind::RenderTarget | ViewKind::UnorderedAccess, 4) => {
+            (ViewShape::D2, (first, 1), (0, 1))
+        }
+        (ViewKind::RenderTarget | ViewKind::UnorderedAccess, 5) => {
+            (ViewShape::D2Array, (first, 1), (second, third))
+        }
+        (ViewKind::RenderTarget, 6 | 7) => (ViewShape::D2Multisample, ALL, (0, 1)),
+        (ViewKind::RenderTarget | ViewKind::UnorderedAccess, 8) => {
+            (ViewShape::D3, (first, 1), (second, third))
+        }
+        _ => return None,
+    };
+    Some(ViewRange {
+        shape,
+        mips,
+        slices,
+    })
+}
+
+/// What a NULL description means: the whole resource, or its first mip for a
+/// view that is written through.
+fn default_range(kind: ViewKind, resource: &ResourceRecord) -> ViewRange {
+    let shape = match resource.kind {
+        ResourceKind::Buffer => ViewShape::Buffer,
+        ResourceKind::Texture1D if resource.array_size > 1 => ViewShape::D1Array,
+        ResourceKind::Texture1D => ViewShape::D1,
+        ResourceKind::Texture3D => ViewShape::D3,
+        ResourceKind::Texture2D if resource.samples() > 1 => ViewShape::D2Multisample,
+        ResourceKind::Texture2D
+            if kind == ViewKind::ShaderResource && resource.misc & MISC_TEXTURE_CUBE != 0 =>
+        {
+            if resource.array_size > 6 {
+                ViewShape::CubeArray
+            } else {
+                ViewShape::Cube
+            }
+        }
+        ResourceKind::Texture2D if resource.array_size > 1 => ViewShape::D2Array,
+        ResourceKind::Texture2D => ViewShape::D2,
+    };
+    let mips = if kind == ViewKind::ShaderResource {
+        u32::MAX
+    } else {
+        1
+    };
+    ViewRange {
+        shape,
+        mips: (0, mips),
+        slices: (0, u32::MAX),
+    }
+}
+
+/// The description `GetDesc` reports for a view created without one.
+fn default_description(kind: ViewKind, record: &ViewRecord) -> Vec<u8> {
+    let (mips, slices) = (record.mip_count, record.slice_count);
+    let words = match (kind, record.shape) {
+        (ViewKind::ShaderResource, shape) => {
+            let dimension = match shape {
+                ViewShape::Buffer => 1,
+                ViewShape::D1 => 2,
+                ViewShape::D1Array => 3,
+                ViewShape::D2 => 4,
+                ViewShape::D2Array => 5,
+                ViewShape::D2Multisample => 6,
+                ViewShape::D3 => 8,
+                ViewShape::Cube => 9,
+                ViewShape::CubeArray => 10,
+            };
+            let count = if shape == ViewShape::CubeArray {
+                slices / 6
+            } else {
+                slices
+            };
+            match shape {
+                ViewShape::Buffer => vec![record.format, dimension, 0, slices, 0, 0],
+                _ => vec![record.format, dimension, 0, mips, 0, count],
+            }
+        }
+        (ViewKind::DepthStencil, shape) => {
+            let dimension = match shape {
+                ViewShape::D1 => 1,
+                ViewShape::D1Array => 2,
+                ViewShape::D2Array => 4,
+                ViewShape::D2Multisample => 5,
+                _ => 3,
+            };
+            vec![record.format, dimension, 0, 0, 0, slices]
+        }
+        (ViewKind::RenderTarget | ViewKind::UnorderedAccess, shape) => {
+            let dimension = match shape {
+                ViewShape::Buffer => 1,
+                ViewShape::D1 => 2,
+                ViewShape::D1Array => 3,
+                ViewShape::D2Array => 5,
+                ViewShape::D2Multisample => 6,
+                ViewShape::D3 => 8,
+                _ => 4,
+            };
+            match shape {
+                ViewShape::Buffer => vec![record.format, dimension, 0, slices, 0],
+                _ => vec![record.format, dimension, 0, 0, slices],
+            }
+        }
+    };
+    description_bytes(&words)
 }
 
 /// `CreateShaderResourceView` / `…RenderTargetView` / `…DepthStencilView` /
@@ -364,19 +478,65 @@ pub(super) fn create_view(
     if out == 0 {
         return ctx.finish(E_POINTER);
     }
-    if resource == 0 || !ctx.state.d3d11().is_live(resource) {
+    let words = if description == 0 {
+        None
+    } else if matches!(kind, ViewKind::ShaderResource | ViewKind::DepthStencil) {
+        Some(read_words::<6>(ctx, description)?)
+    } else {
+        // The other two end one field earlier.
+        let [format, dimension, first, second, third] = read_words(ctx, description)?;
+        Some([format, dimension, first, second, third, 0])
+    };
+    let Some(owner) = ctx.state.d3d11().resource(resource) else {
+        return ctx.finish(E_INVALIDARG);
+    };
+    let range = match words {
+        None => Some(default_range(kind, owner)),
+        Some([_, dimension, fields @ ..]) => view_range(kind, dimension, fields),
+    };
+    let Some(range) = range else {
+        return ctx.finish(E_INVALIDARG);
+    };
+    // Buffer elements and depth planes are counted where slices are.
+    let slices = match owner.kind {
+        ResourceKind::Buffer => owner.width,
+        ResourceKind::Texture3D => owner.mip_extent(range.mips.0)[2],
+        _ => owner.array_size,
+    };
+    let mip_count = range
+        .mips
+        .1
+        .min(owner.mip_levels.saturating_sub(range.mips.0));
+    let slice_count = range.slices.1.min(slices.saturating_sub(range.slices.0));
+    if mip_count == 0 || slice_count == 0 {
         return ctx.finish(E_INVALIDARG);
     }
-    // A NULL description means "use the resource's own format" — refused for a
-    // depth-stencil view, which needs a concrete depth view of the resource.
-    let (format, mip) = if description == 0 {
-        (FORMAT_UNKNOWN, 0)
-    } else {
-        (
-            read_u32(&mut *ctx.engine, description + VIEW_DESC_FORMAT)?,
-            read_u32(&mut *ctx.engine, description + VIEW_DESC_MIP_SLICE).unwrap_or(0),
-        )
+    let record = ViewRecord {
+        kind,
+        resource,
+        format: words
+            .map(|words| words[0])
+            .filter(|format| *format != FORMAT_UNKNOWN)
+            .unwrap_or(owner.format),
+        mip: range.mips.0,
+        mip_count,
+        slice: range.slices.0,
+        slice_count,
+        shape: range.shape,
     };
+    let described = words.map_or_else(
+        || default_description(kind, &record),
+        |mut words| {
+            words[0] = record.format;
+            // What `GetDesc` writes must stop where the guest's struct does.
+            let fields = if matches!(kind, ViewKind::ShaderResource | ViewKind::DepthStencil) {
+                6
+            } else {
+                5
+            };
+            description_bytes(words.get(..fields).unwrap_or(&words))
+        },
+    );
     let iface = match kind {
         ViewKind::ShaderResource => IFACE_SHADER_RESOURCE_VIEW,
         ViewKind::RenderTarget => IFACE_RENDER_TARGET_VIEW,
@@ -386,17 +546,10 @@ pub(super) fn create_view(
     let Some(object) = alloc_object(ctx, iface)? else {
         return ctx.finish(E_OUTOFMEMORY);
     };
-    ctx.state.d3d11().insert_view(
-        object,
-        ViewRecord {
-            kind,
-            resource,
-            format,
-            mip: if format == FORMAT_UNKNOWN { 0 } else { mip },
-        },
-    );
-    write_u64(&mut *ctx.engine, out, object)?;
-    ctx.finish(S_OK)
+    let state = ctx.state.d3d11();
+    state.insert_view(object, record);
+    state.describe(object, described);
+    finish_create(ctx, object, out)
 }
 
 /// `CreateInputLayout`.
@@ -412,27 +565,41 @@ pub(super) fn create_input_layout(
     if out == 0 {
         return ctx.finish(E_POINTER);
     }
-    let mut decoded = Vec::with_capacity(usize::try_from(count.min(32)).unwrap_or(0));
-    for index in 0..count.min(32) {
-        let base = elements.saturating_add(u64::from(index).saturating_mul(INPUT_ELEMENT_SIZE));
-        let semantic = read_u64(&mut *ctx.engine, base + INPUT_ELEMENT_SEMANTIC)?;
+    let mut decoded: Vec<InputElement> = Vec::new();
+    // Where the next `D3D11_APPEND_ALIGNED_ELEMENT` of each slot goes.
+    let mut ends: Vec<(u32, u32)> = Vec::new();
+    for position in 0..count.min(32) {
+        // `D3D11_INPUT_ELEMENT_DESC`: the semantic pointer, then six fields.
+        let base = elements.saturating_add(u64::from(position).saturating_mul(32));
+        let semantic = read_u64(&mut *ctx.engine, base)?;
+        let [index, format, slot, declared, class, step_rate] =
+            read_words(ctx, base.saturating_add(8))?;
+        let size = ResourceRecord::bytes_per_pixel(format).unwrap_or(4);
+        let end = ends.iter().find(|(entry, _)| *entry == slot);
+        let offset = if declared == APPEND_ALIGNED {
+            end.map_or(0, |(_, end)| *end)
+                .next_multiple_of(size.clamp(1, 4))
+        } else {
+            declared
+        };
+        ends.retain(|(entry, _)| *entry != slot);
+        ends.push((slot, offset.saturating_add(size)));
         decoded.push(InputElement {
             semantic: crate::guest_string::read_ansi_lossy(&mut *ctx.engine, semantic, 128)
                 .unwrap_or_default(),
-            index: read_u32(&mut *ctx.engine, base + INPUT_ELEMENT_INDEX)?,
-            format: read_u32(&mut *ctx.engine, base + INPUT_ELEMENT_FORMAT)?,
-            slot: read_u32(&mut *ctx.engine, base + INPUT_ELEMENT_SLOT)?,
-            offset: read_u32(&mut *ctx.engine, base + INPUT_ELEMENT_OFFSET)?,
-            per_instance: read_u32(&mut *ctx.engine, base + INPUT_ELEMENT_SLOT_CLASS)? == 1,
-            step_rate: read_u32(&mut *ctx.engine, base + INPUT_ELEMENT_STEP_RATE)?,
+            index,
+            format,
+            slot,
+            offset,
+            per_instance: class == 1,
+            step_rate,
         });
     }
     let Some(object) = alloc_object(ctx, IFACE_INPUT_LAYOUT)? else {
         return ctx.finish(E_OUTOFMEMORY);
     };
     ctx.state.d3d11().insert_input_layout(object, decoded);
-    write_u64(&mut *ctx.engine, out, object)?;
-    ctx.finish(S_OK)
+    finish_create(ctx, object, out)
 }
 
 /// `CreateVertexShader` and the other four programmable stages.
@@ -495,8 +662,7 @@ pub(super) fn create_shader(
             threads_per_group,
         },
     );
-    write_u64(&mut *ctx.engine, out, object)?;
-    ctx.finish(S_OK)
+    finish_create(ctx, object, out)
 }
 
 /// What creating a shader records: its Metal program, the module a pre-pass
@@ -581,73 +747,80 @@ pub(super) fn create_state(
     if out == 0 {
         return ctx.finish(E_POINTER);
     }
-    let desc = match slot {
+    let (desc, described) = match slot {
         20 => {
-            let base = description + BLEND_DESC_FIRST_RENDER_TARGET;
-            StateDesc::Blend(BlendDesc {
-                enable: read_u32(&mut *ctx.engine, base + BLEND_DESC_BLEND_ENABLE)? != 0,
-                src_blend: read_u32(&mut *ctx.engine, base + BLEND_DESC_SRC_BLEND)?,
-                dst_blend: read_u32(&mut *ctx.engine, base + BLEND_DESC_DEST_BLEND)?,
-                blend_op: read_u32(&mut *ctx.engine, base + BLEND_DESC_BLEND_OP)?,
-                src_blend_alpha: read_u32(&mut *ctx.engine, base + BLEND_DESC_SRC_BLEND_ALPHA)?,
-                dst_blend_alpha: read_u32(&mut *ctx.engine, base + BLEND_DESC_DEST_BLEND_ALPHA)?,
-                blend_op_alpha: read_u32(&mut *ctx.engine, base + BLEND_DESC_BLEND_OP_ALPHA)?,
-                write_mask: u8::try_from(
-                    read_u32(&mut *ctx.engine, base + BLEND_DESC_WRITE_MASK)? & 0xF,
-                )
-                .unwrap_or(0xF),
-            })
+            let words = read_words::<66>(ctx, description)?;
+            (
+                StateDesc::Blend(blend_desc(&words)),
+                description_bytes(&words),
+            )
         }
-        21 => StateDesc::DepthStencil(DepthStencilDesc {
-            depth_enable: read_u32(
-                &mut *ctx.engine,
-                description + DEPTH_STENCIL_DESC_DEPTH_ENABLE,
-            )? != 0,
-            depth_write: read_u32(
-                &mut *ctx.engine,
-                description + DEPTH_STENCIL_DESC_DEPTH_WRITE_MASK,
-            )? != 0,
-            depth_func: read_u32(
-                &mut *ctx.engine,
-                description + DEPTH_STENCIL_DESC_DEPTH_FUNC,
-            )?,
-            stencil_enable: read_u32(
-                &mut *ctx.engine,
-                description + DEPTH_STENCIL_DESC_STENCIL_ENABLE,
-            )? != 0,
-        }),
-        22 => StateDesc::Rasterizer(RasterizerDesc {
-            fill_mode: read_u32(&mut *ctx.engine, description + RASTERIZER_DESC_FILL_MODE)?,
-            cull_mode: read_u32(&mut *ctx.engine, description + RASTERIZER_DESC_CULL_MODE)?,
-            front_counter_clockwise: read_u32(
-                &mut *ctx.engine,
-                description + RASTERIZER_DESC_FRONT_CCW,
-            )? != 0,
-            depth_bias: read_i32(&mut *ctx.engine, description + RASTERIZER_DESC_DEPTH_BIAS)?,
-            slope_scaled_depth_bias: read_f32(
-                &mut *ctx.engine,
-                description + RASTERIZER_DESC_SLOPE_SCALED,
-            )?,
-            depth_bias_clamp: read_f32(
-                &mut *ctx.engine,
-                description + RASTERIZER_DESC_DEPTH_BIAS_CLAMP,
-            )?,
-            depth_clip: read_u32(&mut *ctx.engine, description + RASTERIZER_DESC_DEPTH_CLIP)? != 0,
-            scissor_enable: read_u32(
-                &mut *ctx.engine,
-                description + RASTERIZER_DESC_SCISSOR_ENABLE,
-            )? != 0,
-        }),
-        _ => StateDesc::Sampler(SamplerDesc {
-            filter: read_u32(&mut *ctx.engine, description + SAMPLER_DESC_FILTER)?,
-            address_u: read_u32(&mut *ctx.engine, description + SAMPLER_DESC_ADDRESS_U)?,
-            address_v: read_u32(&mut *ctx.engine, description + SAMPLER_DESC_ADDRESS_V)?,
-            address_w: read_u32(&mut *ctx.engine, description + SAMPLER_DESC_ADDRESS_W)?,
-            comparison: read_u32(&mut *ctx.engine, description + SAMPLER_DESC_COMPARISON)?,
-            min_lod: read_f32(&mut *ctx.engine, description + SAMPLER_DESC_MIN_LOD)?,
-            max_lod: read_f32(&mut *ctx.engine, description + SAMPLER_DESC_MAX_LOD)?,
-            max_anisotropy: read_u32(&mut *ctx.engine, description + SAMPLER_DESC_MAX_ANISOTROPY)?,
-        }),
+        21 => {
+            let words = read_words::<13>(ctx, description)?;
+            (
+                StateDesc::DepthStencil(depth_stencil_desc(words)),
+                description_bytes(&words),
+            )
+        }
+        22 => {
+            let words = read_words::<10>(ctx, description)?;
+            let [
+                fill_mode,
+                cull_mode,
+                winding,
+                bias,
+                clamp,
+                slope,
+                clip,
+                scissor,
+                ..,
+            ] = words;
+            (
+                StateDesc::Rasterizer(RasterizerDesc {
+                    fill_mode,
+                    cull_mode,
+                    front_counter_clockwise: winding != 0,
+                    depth_bias: bias.cast_signed(),
+                    slope_scaled_depth_bias: f32::from_bits(slope),
+                    depth_bias_clamp: f32::from_bits(clamp),
+                    depth_clip: clip != 0,
+                    scissor_enable: scissor != 0,
+                }),
+                description_bytes(&words),
+            )
+        }
+        _ => {
+            let words = read_words::<13>(ctx, description)?;
+            let [
+                filter,
+                address_u,
+                address_v,
+                address_w,
+                _lod_bias,
+                max_anisotropy,
+                comparison,
+                red,
+                green,
+                blue,
+                alpha,
+                min_lod,
+                max_lod,
+            ] = words;
+            (
+                StateDesc::Sampler(SamplerDesc {
+                    filter,
+                    address_u,
+                    address_v,
+                    address_w,
+                    comparison,
+                    min_lod: f32::from_bits(min_lod),
+                    max_lod: f32::from_bits(max_lod),
+                    max_anisotropy,
+                    border_color: [red, green, blue, alpha].map(f32::from_bits),
+                }),
+                description_bytes(&words),
+            )
+        }
     };
     let iface = match slot {
         20 => IFACE_BLEND_STATE,
@@ -658,9 +831,58 @@ pub(super) fn create_state(
     let Some(object) = alloc_object(ctx, iface)? else {
         return ctx.finish(E_OUTOFMEMORY);
     };
-    ctx.state.d3d11().insert_state(object, desc);
-    write_u64(&mut *ctx.engine, out, object)?;
-    ctx.finish(S_OK)
+    let state = ctx.state.d3d11();
+    state.insert_state(object, desc);
+    state.describe(object, described);
+    finish_create(ctx, object, out)
+}
+
+/// Decode a `D3D11_BLEND_DESC`: two flags, then eight 8-field targets.
+fn blend_desc(words: &[u32; 66]) -> BlendDesc {
+    let [alpha_to_coverage, independent, entries @ ..] = words;
+    let mut targets = [TargetBlend::default(); MAX_RENDER_TARGETS];
+    for (target, entry) in targets.iter_mut().zip(entries.as_chunks::<8>().0) {
+        let [enable, src, dst, op, src_alpha, dst_alpha, op_alpha, mask] = *entry;
+        *target = TargetBlend {
+            enable: enable != 0,
+            src_blend: src,
+            dst_blend: dst,
+            blend_op: op,
+            src_blend_alpha: src_alpha,
+            dst_blend_alpha: dst_alpha,
+            blend_op_alpha: op_alpha,
+            write_mask: u8::try_from(mask & 0xF).unwrap_or(0xF),
+        };
+    }
+    if *independent == 0 {
+        targets = [targets[0]; MAX_RENDER_TARGETS];
+    }
+    BlendDesc {
+        alpha_to_coverage: *alpha_to_coverage != 0,
+        targets,
+    }
+}
+
+/// Decode a `D3D11_DEPTH_STENCIL_DESC`, whose two stencil masks are bytes.
+fn depth_stencil_desc(words: [u32; 13]) -> DepthStencilDesc {
+    let [enable, write, depth_func, stencil, masks, faces @ ..] = words;
+    let face = |[fail, depth_fail, pass, compare]: [u32; 4]| StencilFace {
+        fail,
+        depth_fail,
+        pass,
+        compare,
+    };
+    let [f0, f1, f2, f3, b0, b1, b2, b3] = faces;
+    let [read_mask, write_mask, ..] = masks.to_le_bytes();
+    DepthStencilDesc {
+        depth_enable: enable != 0,
+        depth_write: write != 0,
+        depth_func,
+        stencil_enable: stencil != 0,
+        stencil_masks: (read_mask, write_mask),
+        front: face([f0, f1, f2, f3]),
+        back: face([b0, b1, b2, b3]),
+    }
 }
 
 /// `CreateQuery` / `CreatePredicate` / `CreateCounter`.
@@ -676,15 +898,14 @@ pub(super) fn create_query(
     if out == 0 {
         return ctx.finish(E_POINTER);
     }
-    let kind = read_u32(&mut *ctx.engine, description + QUERY_DESC_QUERY)?;
+    let kind = read_u32(&mut *ctx.engine, description)?;
     let Some(object) = alloc_object(ctx, iface)? else {
         return ctx.finish(E_OUTOFMEMORY);
     };
     ctx.state
         .d3d11()
         .insert_query(object, QueryRecord { kind, data: 0 });
-    write_u64(&mut *ctx.engine, out, object)?;
-    ctx.finish(S_OK)
+    finish_create(ctx, object, out)
 }
 
 /// Write a resource's description into the guest's block.
@@ -696,33 +917,49 @@ pub(super) fn write_buffer_like_desc(
     out: u64,
     record: &ResourceRecord,
 ) -> Result<()> {
-    match record.kind {
-        ResourceKind::Buffer => {
-            crate::guest_memory::write_u32(&mut *ctx.engine, out, record.width)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 4, record.usage)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 8, record.bind)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 12, record.cpu_access)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 16, 0)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 20, record.byte_stride)?;
-        }
-        ResourceKind::Texture2D => {
-            crate::guest_memory::write_u32(&mut *ctx.engine, out, record.width)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 4, record.height)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 8, record.mip_levels)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 12, record.array_size)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 16, record.format)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 20, record.sample_count)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 28, record.usage)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 32, record.bind)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 36, record.cpu_access)?;
-        }
-        _ => {
-            crate::guest_memory::write_u32(&mut *ctx.engine, out, record.width)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 4, record.height)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 8, record.depth)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 12, record.mip_levels)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out + 16, record.format)?;
-        }
-    }
-    Ok(())
+    let words = match record.kind {
+        ResourceKind::Buffer => vec![
+            record.width,
+            record.usage,
+            record.bind,
+            record.cpu_access,
+            record.misc,
+            record.byte_stride,
+        ],
+        ResourceKind::Texture1D => vec![
+            record.width,
+            record.mip_levels,
+            record.array_size,
+            record.format,
+            record.usage,
+            record.bind,
+            record.cpu_access,
+            record.misc,
+        ],
+        ResourceKind::Texture2D => vec![
+            record.width,
+            record.height,
+            record.mip_levels,
+            record.array_size,
+            record.format,
+            record.sample_count,
+            0,
+            record.usage,
+            record.bind,
+            record.cpu_access,
+            record.misc,
+        ],
+        ResourceKind::Texture3D => vec![
+            record.width,
+            record.height,
+            record.depth,
+            record.mip_levels,
+            record.format,
+            record.usage,
+            record.bind,
+            record.cpu_access,
+            record.misc,
+        ],
+    };
+    crate::guest_memory::write_bytes(&mut *ctx.engine, out, &description_bytes(&words))
 }
