@@ -168,8 +168,8 @@ fn signature(elements: &[Element]) -> Vec<u8> {
         );
         write_u32(&mut payload, base + 4, element.index);
         write_u32(&mut payload, base + 8, element.system_value);
-        // `R32_FLOAT`.
-        write_u32(&mut payload, base + 12, 1);
+        // `D3D10_SB_COMPONENT_TYPE_FLOAT32`.
+        write_u32(&mut payload, base + 12, 3);
         write_u32(&mut payload, base + 16, element.register);
         if let Some(slot) = payload.get_mut(base + 20) {
             *slot = element.mask;
@@ -283,6 +283,49 @@ pub(super) fn vertex_shader() -> Vec<u8> {
     ])
 }
 
+/// A Qt-Quick-style vertex shader: `TEXCOORD0` and `TEXCOORD1` in, both
+/// `float4` (`SPIRV-Cross` names every vertex input `TEXCOORD<n>`), and
+/// `SV_Position` out.
+pub(super) fn texcoord_vertex_shader() -> Vec<u8> {
+    let tokens = vec![
+        vec![opcode(104, 1, 1 << 11)],
+        declaration(95, &[input(0, 0xF), input(1, 0xF)], 0),
+        declaration(101, &[output(0, 0xF)], 0),
+        declaration(54, &[output(0, 0xF), input(0, 0xF)], 0),
+        declaration(54, &[temp(0), input(1, 0xF)], 0),
+        vec![opcode(62, 1, 0)],
+    ];
+    let input_signature = signature(&[
+        Element {
+            semantic: "TEXCOORD",
+            index: 0,
+            system_value: 0,
+            register: 0,
+            mask: 0xF,
+        },
+        Element {
+            semantic: "TEXCOORD",
+            index: 1,
+            system_value: 0,
+            register: 1,
+            mask: 0xF,
+        },
+    ]);
+    let output_signature = signature(&[Element {
+        semantic: "SV_POSITION",
+        index: 0,
+        system_value: 1,
+        register: 0,
+        mask: 0xF,
+    }]);
+    container(&[
+        (b"ISGN", input_signature),
+        (b"OSGN", output_signature),
+        (b"RDEF", resources(1, &[], 0)),
+        (b"SHDR", program(version(1, 4, 0), &tokens)),
+    ])
+}
+
 /// A pixel shader: samples `t0` through `s0`, discards, writes `SV_Target`.
 pub(super) fn pixel_shader() -> Vec<u8> {
     let tokens = vec![
@@ -366,6 +409,71 @@ pub(super) fn flat_vertex_shader() -> Vec<u8> {
         register: 0,
         mask: 0x7,
     }]);
+    let output_signature = signature(&[Element {
+        semantic: "SV_POSITION",
+        index: 0,
+        system_value: 1,
+        register: 0,
+        mask: 0xF,
+    }]);
+    container(&[
+        (b"ISGN", input_signature),
+        (b"OSGN", output_signature),
+        (b"SHDR", program(version(1, 4, 0), &tokens)),
+    ])
+}
+
+/// A vertex shader whose `SV_Position.z` a `TEXCOORD0` float input scales.
+///
+/// The shape Qt Quick's titlebar shaders have: `pos.z = c * texcoord`, with the
+/// scale arriving as an `R32_FLOAT` element. A translation that reinterprets
+/// the element's bits instead of converting its value turns `z` into ~1e9 and
+/// clips every triangle.
+pub(super) fn scaled_position_vertex_shader() -> Vec<u8> {
+    let one = 1.0_f32.to_bits();
+    let tokens = vec![
+        declaration(95, &[input(0, 0xF)], 0),
+        declaration(95, &[input(1, 0x1)], 0),
+        declaration(101, &[output(0, 0xF)], 0),
+        // o0.xy = v0.xy
+        declaration(
+            54,
+            &[
+                output(0, 0b0011),
+                vec![swizzled(KIND_INPUT, [0, 1, 0, 0], 1), 0],
+            ],
+            0,
+        ),
+        // o0.z = 1.0 * v1.x
+        declaration(
+            56,
+            &[
+                output(0, 0b0100),
+                immediate([one, one, one, one]),
+                input(1, 0x1),
+            ],
+            0,
+        ),
+        // o0.w = 1.0
+        declaration(54, &[output(0, 0b1000), immediate([one, one, one, one])], 0),
+        vec![opcode(62, 1, 0)],
+    ];
+    let input_signature = signature(&[
+        Element {
+            semantic: "POSITION",
+            index: 0,
+            system_value: 0,
+            register: 0,
+            mask: 0xF,
+        },
+        Element {
+            semantic: "TEXCOORD",
+            index: 0,
+            system_value: 0,
+            register: 1,
+            mask: 0x1,
+        },
+    ]);
     let output_signature = signature(&[Element {
         semantic: "SV_POSITION",
         index: 0,
