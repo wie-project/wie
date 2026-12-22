@@ -6,15 +6,14 @@
 
 use std::cell::Cell;
 
-use foldhash::{HashMap, HashMapExt};
-use iced_x86::{Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction, Mnemonic, OpKind};
+use iced_x86::{Code, Decoder, DecoderOptions, EncodingKind, Instruction, Mnemonic, OpKind};
 use smallvec::{SmallVec, smallvec};
 use thiserror::Error;
 
 use super::asm::{self, Logic, Size};
 #[cfg(test)]
 use super::flags::live_shadow_flags;
-use super::flags::{LiveFlags, SHADOW_BIT, analyze_flags, condition};
+use super::flags::{Facts, LiveFlags, SHADOW_BIT, analyze_flags, condition};
 use super::{
     EXIT_LOOKUP, EXIT_UNSUPPORTED, TABLE_BITS, TRAP_BREAKPOINT, TRAP_ILLEGAL_INSTRUCTION,
     TRAP_STACK_BUFFER_OVERRUN, invalid_access, trap_exit,
@@ -76,8 +75,10 @@ fn unit_limit() -> usize {
 
 #[derive(Debug, Error)]
 pub enum TranslateError {
-    #[error("unsupported at {0:#x}: {1}")]
-    Unsupported(u64, String),
+    /// Not a `String`: a lowering that does not take an instruction says so with
+    /// this, and the next one is tried.
+    #[error("unsupported at {0:#x}: {1:?} {2:?}")]
+    Unsupported(u64, Mnemonic, Code),
     #[error("address {0:#x} is outside the code")]
     OutOfRange(u64),
 }
@@ -209,23 +210,118 @@ impl Drop for XmmAlias {
 }
 
 pub(super) fn unsupported(instr: &Instruction) -> TranslateError {
-    TranslateError::Unsupported(
-        instr.ip(),
-        format!("{:?} {:?}", instr.mnemonic(), instr.code()),
-    )
+    TranslateError::Unsupported(instr.ip(), instr.mnemonic(), instr.code())
 }
+
+/// Bytes a [`Fetch`] hands over at most.
+pub const FETCH_BYTES: usize = 256;
+/// The longest x86 instruction. A decoder that has this many bytes left decodes
+/// what it would with more.
+const LONGEST: usize = 15;
 
 /// Where the translator reads guest code: copy the bytes at an address into
 /// the buffer and return how many there are, zero when there is no code there.
-/// Asked once per instruction, so a unit costs what it decodes and not what
-/// surrounds it.
-pub type Fetch<'a> = dyn Fn(u64, &mut [u8; 15]) -> usize + 'a;
+///
+/// At least 15 unless the code ends before. More only where that asks nothing
+/// else of the source: the ones past the instruction at the address may never
+/// be decoded.
+pub type Fetch<'a> = dyn Fn(u64, &mut [u8; FETCH_BYTES]) -> usize + 'a;
+
+/// A decoded instruction, and what is asked about it more than once.
+#[derive(Clone, Copy)]
+pub(super) struct Insn {
+    pub(super) instr: Instruction,
+    pub(super) facts: Facts,
+}
+
+impl Insn {
+    fn ip(&self) -> u64 {
+        self.instr.ip()
+    }
+}
+
+/// Slots of an [`Index`]: at least twice [`UNIT_LIMIT`], and a power of two.
+const INDEX_SLOTS: usize = 1024;
+
+/// Finds an instruction of a unit by its address: an open hash table of places
+/// in the list of instructions, plus one. A unit is small enough for one that
+/// never grows and is no allocation.
+struct Index([u16; INDEX_SLOTS]);
+
+impl Index {
+    /// The slot that has `ip`, or the empty one where it would go.
+    fn slot(&self, insns: &[Insn], ip: u64) -> usize {
+        const { assert!(INDEX_SLOTS >= 2 * UNIT_LIMIT && INDEX_SLOTS.is_power_of_two()) };
+        let hash = ip.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - INDEX_SLOTS.ilog2());
+        let mut slot = hash as usize;
+        while let Some(at) = usize::from(self.0[slot]).checked_sub(1)
+            && insns[at].ip() != ip
+        {
+            slot = (slot + 1) % INDEX_SLOTS;
+        }
+        slot
+    }
+
+    fn find(&self, insns: &[Insn], ip: u64) -> Option<usize> {
+        usize::from(self.0[self.slot(insns, ip)]).checked_sub(1)
+    }
+
+    /// Of all of `insns`, whose addresses differ.
+    fn of(insns: &[Insn]) -> Self {
+        let mut index = Self([0; INDEX_SLOTS]);
+        for (at, insn) in insns.iter().enumerate() {
+            let slot = index.slot(insns, insn.ip());
+            index.0[slot] = at as u16 + 1;
+        }
+        index
+    }
+}
 
 /// Discovered instructions sorted by guest address, with an O(1) IP → index map.
-struct Discovered {
-    insns: Vec<(u64, Instruction)>,
-    index: HashMap<u64, u32>,
+pub(super) struct Discovered {
+    pub(super) insns: Vec<Insn>,
+    index: Index,
+    /// Where its direct branches and calls go.
+    targets: SmallVec<[u64; 64]>,
     source: Source,
+}
+
+impl Discovered {
+    /// The place in `insns` of the instruction at `ip`.
+    pub(super) fn find(&self, ip: u64) -> Option<usize> {
+        self.index.find(&self.insns, ip)
+    }
+
+    /// The place of the instruction behind the one at `at`, which is nearly
+    /// always the next one.
+    pub(super) fn after(&self, at: usize) -> Option<usize> {
+        let ip = self.insns[at].instr.next_ip();
+        match self.insns.get(at + 1) {
+            Some(next) if next.ip() == ip => Some(at + 1),
+            _ => self.find(ip),
+        }
+    }
+}
+
+/// `insns` in address order. `runs` are the places where a straight piece of
+/// them starts, whose addresses ascend.
+fn in_order(insns: Vec<Insn>, runs: &[usize]) -> Vec<Insn> {
+    if insns.is_sorted_by_key(Insn::ip) {
+        return insns;
+    }
+    let ends = runs.iter().skip(1).copied().chain([insns.len()]);
+    let mut pieces: SmallVec<[&[Insn]; 64]> = runs
+        .iter()
+        .zip(ends)
+        .filter_map(|(&first, end)| insns.get(first..end))
+        .collect();
+    pieces.sort_unstable_by_key(|piece| piece.first().map(Insn::ip));
+    let mut sorted = pieces.concat();
+    // Two pieces that overlap: the guest jumps into the middle of instructions.
+    if !sorted.is_sorted_by_key(Insn::ip) {
+        sorted.sort_unstable_by_key(Insn::ip);
+    }
+    sorted
 }
 
 /// Decode what is reachable from `entry` by direct control flow and is not
@@ -238,51 +334,67 @@ fn discover(
     known: &dyn Fn(u64) -> Option<usize>,
 ) -> Result<Discovered, TranslateError> {
     let limit = unit_limit();
-    let mut insns: Vec<(u64, Instruction)> = Vec::with_capacity(limit.min(128));
-    let mut index: HashMap<u64, u32> = HashMap::with_capacity(limit.min(128));
+    let mut insns: Vec<Insn> = Vec::with_capacity(limit);
+    let mut index = Index([0; INDEX_SLOTS]);
+    let mut runs: SmallVec<[usize; 64]> = SmallVec::new();
     let mut work: SmallVec<[u64; 64]> = smallvec![entry];
+    let mut targets = SmallVec::new();
     let mut source = Source::default();
-    while let Some(ip) = work.pop() {
+    let mut buffer = [0; FETCH_BYTES];
+    while let Some(start) = work.pop() {
         // What is left over is looked up, like any untranslated target.
         if insns.len() == limit {
             break;
         }
-        if index.contains_key(&ip) || (ip != entry && known(ip).is_some()) {
+        let mut slot = index.slot(&insns, start);
+        if index.0[slot] != 0 || (start != entry && known(start).is_some()) {
             continue;
         }
-        let mut buffer = [0; 15];
-        let got = fetch(ip, &mut buffer);
+        let got = fetch(start, &mut buffer);
         let Some(bytes) = buffer.get(..got).filter(|b| !b.is_empty()) else {
             // A branch out of the image is looked up when it is taken.
-            if ip == entry {
-                return Err(TranslateError::OutOfRange(ip));
+            if start == entry {
+                return Err(TranslateError::OutOfRange(start));
             }
             continue;
         };
-        let instr = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE).decode();
-        source.push(ip, bytes.get(..instr.len()).unwrap_or(bytes));
-        source.partial |= instr.is_invalid();
-        let next = instr.next_ip();
-        match instr.flow_control() {
-            FlowControl::Next => work.push(next),
-            FlowControl::UnconditionalBranch => work.push(instr.near_branch_target()),
-            FlowControl::ConditionalBranch => work.extend([instr.near_branch_target(), next]),
-            FlowControl::Call if shared => work.push(next),
-            FlowControl::Call => work.extend([instr.near_branch_target(), next]),
-            FlowControl::IndirectCall => work.push(next),
-            _ => {}
+        runs.push(insns.len());
+        // Straight on from `start`, as far as the bytes go.
+        let mut decoder = Decoder::with_ip(64, bytes, start, DecoderOptions::NONE);
+        loop {
+            let mut instr = Instruction::default();
+            decoder.decode_out(&mut instr);
+            let facts = Facts::of(&instr);
+            insns.push(Insn { instr, facts });
+            source.partial |= instr.is_invalid();
+            if facts.has(Facts::DIRECT) {
+                let target = instr.near_branch_target();
+                targets.push(target);
+                if !shared || facts.has(Facts::JUMPS) {
+                    work.push(target);
+                }
+            }
+            let ip = instr.next_ip();
+            index.0[slot] = insns.len() as u16;
+            if !facts.has(Facts::DECODE_ON) {
+                break;
+            }
+            if insns.len() == limit || bytes.len() - decoder.position() < LONGEST {
+                work.push(ip);
+                break;
+            }
+            slot = index.slot(&insns, ip);
+            if index.0[slot] != 0 || known(ip).is_some() {
+                break;
+            }
         }
-        let pos = insns.len() as u32;
-        index.insert(ip, pos);
-        insns.push((ip, instr));
+        source.push(start, bytes.get(..decoder.position()).unwrap_or(bytes));
     }
-    insns.sort_unstable_by_key(|&(ip, _)| ip);
-    for (i, &(ip, _)) in insns.iter().enumerate() {
-        index.insert(ip, i as u32);
-    }
+    let insns = in_order(insns, &runs);
     Ok(Discovered {
+        index: Index::of(&insns),
         insns,
-        index,
+        targets,
         source,
     })
 }
@@ -327,7 +439,14 @@ impl Emitter {
         self.misses.truncate(mark[2]);
         self.guards.truncate(mark[3]);
         self.exits.truncate(mark[4]);
-        self.literals.retain(|&mut (site, _)| site < mark[0]);
+        self.drop_literals(mark[0]);
+    }
+
+    /// Forget the literals loaded at word `from` or behind it.
+    fn drop_literals(&mut self, from: usize) {
+        while self.literals.last().is_some_and(|&(site, _)| site >= from) {
+            self.literals.pop();
+        }
     }
 
     pub(super) fn literal(&mut self, value: u64, rd: u32) {
@@ -518,7 +637,7 @@ impl Emitter {
     ) -> Result<(), TranslateError> {
         // Before the mnemonic match: `movd`, `movq` and `punpckhdq` are SSE's
         // names too.
-        if super::mmx::is_mmx(instr) {
+        if Facts::of(instr).is_mmx() {
             return self.mmx(instr, flags_live);
         }
         match instr.mnemonic() {
@@ -753,14 +872,6 @@ fn is_cmov_or_set(m: Mnemonic) -> bool {
     )
 }
 
-/// True when control can reach the next instruction without a branch.
-fn falls_through(instr: &Instruction) -> bool {
-    !matches!(
-        instr.flow_control(),
-        FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
-    )
-}
-
 /// Translate the unit at guest address `entry`, to be placed `at` words into
 /// the cache. `code` holds the guest bytes from address `base`, and `known` gives
 /// the cache offset of instructions translated earlier.
@@ -852,7 +963,7 @@ pub fn translate_shared(
 }
 
 fn emit(discovered: Discovered, spec: &Spec<'_>) -> Result<Unit, TranslateError> {
-    let liveness = analyze_flags(&discovered.insns, &discovered.index);
+    let liveness = analyze_flags(&discovered);
     let (mut unit, refused) = emit_unit(&discovered, &liveness, false, spec)?;
     // An instruction this unit hands to the fallback stops the guest with
     // `FLAGS` observable, and the analysis cannot see that coming. Nothing may
@@ -939,6 +1050,28 @@ fn fuse_branch(instr: &Instruction, jcc: &Instruction) -> Option<u32> {
     }
 }
 
+/// Where a unit has the words for a key it needs once: a unit has about ten of
+/// them, for which looking through all is quicker than a hash map.
+struct Few<K>(SmallVec<[(K, usize); 16]>);
+
+impl<K> Default for Few<K> {
+    fn default() -> Self {
+        Self(SmallVec::new())
+    }
+}
+
+impl<K: Copy + PartialEq> Few<K> {
+    /// The word for `key`, which `emit` puts somewhere if it is the first time.
+    fn get_or(&mut self, key: K, emit: impl FnOnce() -> usize) -> usize {
+        if let Some(&(_, word)) = self.0.iter().find(|(held, _)| *held == key) {
+            return word;
+        }
+        let word = emit();
+        self.0.push((key, word));
+        word
+    }
+}
+
 /// Whether `word` is a direct `b` or `bl`: the only branches whose destination
 /// can be rewritten without changing what the branch does. Used where a branch
 /// into a translation has to be repointable — see `Unit::cross_sites`.
@@ -970,7 +1103,8 @@ fn emit_unit(
         shadow_is_live: false,
         ip: spec.entry,
     };
-    let mut bodies: HashMap<u64, usize> = HashMap::with_capacity(insns.len());
+    // The first word of each instruction emitted.
+    let mut bodies: Vec<Option<u32>> = vec![None; insns.len()];
     // The bytes of the instructions emitted so far: wider than `bodies`' keys,
     // because an address's instruction runs past it, and a fused pair emits one
     // branch from two instructions' bytes.
@@ -978,18 +1112,17 @@ fn emit_unit(
     // The entry is the word the host jumps to, so its block is emitted first and
     // the rest follow in address order: a unit that runs out of its word budget
     // leaves later blocks to lookups, never the one it was asked to translate.
-    let mut order: SmallVec<[usize; 128]> = SmallVec::with_capacity(insns.len());
-    let mut first: SmallVec<[bool; 128]> = smallvec![false; insns.len()];
-    let mut ip = spec.entry;
-    while let Some(&idx) = discovered.index.get(&ip) {
-        let idx = idx as usize;
+    let mut order = Vec::with_capacity(insns.len());
+    let mut first = vec![false; insns.len()];
+    let mut at = discovered.find(spec.entry);
+    while let Some(idx) = at {
         order.push(idx);
         first[idx] = true;
-        let instr = &insns[idx].1;
-        if !falls_through(instr) {
-            break;
-        }
-        ip = instr.next_ip();
+        at = insns[idx]
+            .facts
+            .has(Facts::FALLS_THROUGH)
+            .then(|| discovered.after(idx))
+            .flatten();
     }
     for (idx, &in_first) in first.iter().enumerate() {
         if !in_first {
@@ -998,19 +1131,16 @@ fn emit_unit(
     }
     // Mark intra-unit branch targets so peephole fusion never skips an
     // instruction that another branch can jump to directly.
-    let mut is_target: SmallVec<[bool; 128]> = smallvec![false; insns.len()];
-    for (_, instr) in insns {
-        if matches!(
-            instr.flow_control(),
-            FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch | FlowControl::Call
-        ) && let Some(&t) = discovered.index.get(&instr.near_branch_target())
-        {
-            is_target[t as usize] = true;
+    let mut is_target = vec![false; insns.len()];
+    for &target in &discovered.targets {
+        if let Some(at) = discovered.find(target) {
+            is_target[at] = true;
         }
     }
     let mut ordered = order.into_iter().peekable();
     while let Some(idx) = ordered.next() {
-        let (ip, ref instr) = insns[idx];
+        let Insn { ref instr, facts } = insns[idx];
+        let ip = instr.ip();
         if e.code.len() >= UNIT_WORDS {
             // Long enough: what is left is looked up when reached, like a
             // target this unit does not hold. It keeps every guard's `tbz`
@@ -1018,25 +1148,26 @@ fn emit_unit(
             e.branch(asm::B, ip);
             break;
         }
-        bodies.insert(ip, e.code.len());
+        bodies[idx] = Some(e.code.len() as u32);
         span = (span.0.min(ip), span.1.max(instr.next_ip()));
         // Peephole: fuse `cmp r, 0` / `test r, r` / `test r, #(1<<k)` + `je`/`jne`
         // into a single `cbz`/`cbnz`/`tbz`/`tbnz` when all flags are dead after `jcc`.
-        if !force_shadow
+        if facts.has(Facts::COMPARES)
+            && !force_shadow
             && let Some(&next_idx) = ordered.peek()
             && !is_target[next_idx]
             && liveness[next_idx] == 0
-            && insns[next_idx].0 == instr.next_ip()
-            && let Some(fused) = fuse_branch(instr, &insns[next_idx].1)
+            && insns[next_idx].ip() == instr.next_ip()
+            && let Some(fused) = fuse_branch(instr, &insns[next_idx].instr)
         {
             ordered.next();
-            let jcc = &insns[next_idx].1;
+            let jcc = &insns[next_idx].instr;
             span.1 = span.1.max(jcc.next_ip());
             e.branch(fused, jcc.near_branch_target());
             let next = jcc.next_ip();
             if ordered
                 .peek()
-                .is_none_or(|&following| insns[following].0 != next)
+                .is_none_or(|&following| insns[following].ip() != next)
             {
                 e.branch(asm::B, next);
             }
@@ -1056,10 +1187,9 @@ fn emit_unit(
         // from a clean slate, with whatever the last one half-emitted dropped.
         let live_flags = LiveFlags::from_packed(packed);
         let mut lowered = false;
-        // `vex_forms` refuses everything that is not VEX-encoded, and refusing
-        // costs a formatted `String` (`unsupported`). Every integer instruction
-        // would pay that once per lowering attempt, so only a VEX instruction
-        // tries it first; the encoder tells us before anything is emitted.
+        // `vex_forms` refuses everything that is not VEX-encoded, so only a VEX
+        // instruction tries it first; the encoder tells us before anything is
+        // emitted.
         let vex = instr.code().encoding() == EncodingKind::VEX;
         let order: [Lowering; 5] = if vex {
             [
@@ -1088,18 +1218,18 @@ fn emit_unit(
             e.misses.truncate(start.2);
             e.guards.truncate(start.3);
             e.exits.truncate(start.4);
-            e.literals.retain(|&mut (site, _)| site < start.0);
+            e.drop_literals(start.0);
         }
         if !lowered {
             refused = true;
             e.exit(EXIT_UNSUPPORTED, ip);
-        } else if falls_through(instr) {
+        } else if facts.has(Facts::FALLS_THROUGH) {
             // The fall-through is usually the next one emitted. It is not when
             // it was translated earlier or instructions overlap.
             let next = instr.next_ip();
             if ordered
                 .peek()
-                .is_none_or(|&following| insns[following].0 != next)
+                .is_none_or(|&following| insns[following].ip() != next)
             {
                 e.branch(asm::B, next);
             }
@@ -1107,17 +1237,17 @@ fn emit_unit(
     }
 
     // Targets neither here nor translated earlier are looked up when reached.
-    let mut stubs: HashMap<u64, usize> = HashMap::new();
+    let mut stubs = Few::default();
     let mut cross_sites: SmallVec<[(u64, usize); 8]> = SmallVec::new();
     for (index, target) in std::mem::take(&mut e.fixups) {
         let mut earlier = false;
-        let to = if let Some(&body) = bodies.get(&target) {
-            body as i64
+        let to = if let Some(body) = discovered.find(target).and_then(|at| bodies[at]) {
+            i64::from(body)
         } else if let Some(cached) = (spec.known)(target) {
             earlier = true;
             cached as i64 - e.at as i64
         } else {
-            let stub = *stubs.entry(target).or_insert_with(|| {
+            let stub = stubs.get_or(target, || {
                 let stub = e.code.len();
                 if spec.shared {
                     // The word the engine turns into a `b`, while other vCPUs
@@ -1158,9 +1288,9 @@ fn emit_unit(
     }
     // One fault stub per register and access it reports: the address goes in
     // `x16` there, so a guarded site is a single branch.
-    let mut faults: HashMap<(Option<u32>, u16), usize> = HashMap::new();
+    let mut faults = Few::default();
     for (index, key) in std::mem::take(&mut e.guards) {
-        let stub = *faults.entry(key).or_insert_with(|| {
+        let stub = faults.get_or(key, || {
             let stub = e.code.len();
             if let Some(reg) = key.0 {
                 e.op(asm::mov(true, ADDR, reg));
@@ -1170,9 +1300,9 @@ fn emit_unit(
         });
         e.patch(index, stub as i64, spec.entry)?;
     }
-    let mut exits: HashMap<(u16, u64), usize> = HashMap::new();
+    let mut exits = Few::default();
     for (index, key) in std::mem::take(&mut e.exits) {
-        let stub = *exits.entry(key).or_insert_with(|| {
+        let stub = exits.get_or(key, || {
             let stub = e.code.len();
             asm::mov_imm(&mut e.code, ADDR, key.1);
             e.op(super::trap(key.0));
@@ -1195,9 +1325,9 @@ fn emit_unit(
         if e.code.len() % 2 == 1 {
             e.op(asm::NOP);
         }
-        let mut pool: HashMap<u64, usize> = HashMap::new();
+        let mut pool = Few::default();
         for (site, value) in std::mem::take(&mut e.literals) {
-            let slot = *pool.entry(value).or_insert_with(|| {
+            let slot = pool.get_or(value, || {
                 let slot = e.code.len();
                 e.op(value as u32);
                 e.op((value >> 32) as u32);
@@ -1207,13 +1337,15 @@ fn emit_unit(
         }
     }
 
-    let mut entries: Vec<(u64, usize)> = bodies
-        .into_iter()
-        .map(|(ip, i)| (ip, spec.at + i))
-        .collect();
-    entries.sort_unstable_by_key(|&(ip, _)| ip);
+    let mut entries = Vec::with_capacity(insns.len());
+    for (insn, body) in insns.iter().zip(bodies) {
+        if let Some(body) = body {
+            entries.push((insn.ip(), spec.at + body as usize));
+        }
+    }
 
     let patch_sites: SmallVec<[(u64, usize); 8]> = stubs
+        .0
         .into_iter()
         .map(|(target, stub)| (target, spec.at + stub))
         .collect();
@@ -1507,14 +1639,14 @@ mod tests {
         // fault, but only a handler that looks would see that they are old, as
         // it would for the other four flags.
         let code = [0x01, 0xc8, 0x48, 0x8b, 0x03, 0x01, 0xd3, 0xc3];
-        let fetch = |ip: u64, out: &mut [u8; 15]| {
+        let fetch = |ip: u64, out: &mut [u8; FETCH_BYTES]| {
             let from = &code[usize::try_from(ip).expect("fits").min(code.len())..];
-            let got = from.len().min(15);
+            let got = from.len().min(out.len());
             out[..got].copy_from_slice(&from[..got]);
             got
         };
         let discovered = discover(&fetch, 0, false, &|_| None).expect("decodes");
-        let live = live_shadow_flags(&discovered.insns, &discovered.index);
+        let live = live_shadow_flags(&discovered);
         assert!(!live.contains(&0));
         assert!(live.contains(&5), "the caller may read the second one's");
     }
