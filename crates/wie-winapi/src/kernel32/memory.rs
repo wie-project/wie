@@ -2,6 +2,7 @@ use super::{
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, HandlerContext, Result,
     WinApiHandlerResult, ret_bool_true, ret_u64, write_guest_u32, write_guest_u64,
 };
+use crate::state::{Answer, FreeHandler};
 use crate::win64_args::arg;
 use crate::xproc_mem::{self, RemoteMemoryOp};
 
@@ -135,6 +136,7 @@ fn create_file_mapping(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinAp
         return ret_u64(engine, 0, "CreateFileMappingW");
     };
     let guest_path = open_file.path.to_string();
+    let file = open_file.file.clone();
     let file_size = open_file.size();
     // dwMaximumSize 0 = the file's current size (the documented contract);
     // a nonzero size overrides it.
@@ -158,7 +160,10 @@ fn create_file_mapping(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinAp
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
 
-    let (handle, _mapping) = state.kernel.sync.register_file_mapping(guest_path, size);
+    let (handle, _mapping) = state
+        .kernel
+        .sync
+        .register_file_mapping(guest_path, file, size);
     state.process.last_error = 0;
     tracing::info!(file_handle, size, handle, "CreateFileMappingW");
     ret_u64(engine, handle, "CreateFileMappingW")
@@ -267,11 +272,17 @@ fn map_view_of_file(
         return ret_u64(engine, 0, "MapViewOfFile");
     };
 
-    // Resolve the mapped file's current bytes (the file may have been written
-    // through the same open handle after the mapping was created).
-    let bytes =
-        crate::kernel32::resolve_guest_file_bytes(state, &mapping.guest_path).unwrap_or_default();
-    let file_len = u64::try_from(bytes.len()).unwrap_or(0);
+    // The view shows the file as it is now, not as it was when the mapping was
+    // created. A virtual file has only its bytes to show.
+    let bytes = match &mapping.file {
+        Some(_) => Vec::new(),
+        None => crate::kernel32::resolve_guest_file_bytes(state, &mapping.guest_path)
+            .unwrap_or_default(),
+    };
+    let file_len = match &mapping.file {
+        Some(file) => file.metadata().map_or(0, |meta| meta.len()),
+        None => u64::try_from(bytes.len()).unwrap_or(0),
+    };
     if offset > file_len {
         state.process.last_error = ERROR_INVALID_PARAMETER;
         return ret_u64(engine, 0, "MapViewOfFile");
@@ -291,19 +302,44 @@ fn map_view_of_file(
     let va = engine
         .virtual_alloc(0, view_len_usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .map_err(|e| anyhow::anyhow!("MapViewOfFile guest allocation failed: {e}"))?;
-    let offset_usize = usize::try_from(offset).unwrap_or(0);
-    let end = offset_usize
-        .checked_add(view_len_usize)
-        .context("MapViewOfFile byte range overflow")?;
-    let slice = bytes
-        .get(offset_usize..end)
-        .context("MapViewOfFile byte slice out of range")?;
-    engine
-        .mem_write(va, slice)
-        .context("failed to copy mapped file bytes into guest memory")?;
+    let read = match (&mapping.file, engine.host_slice_mut(va, view_len_usize)) {
+        (Some(file), Some(view)) => crate::vfs::read_file_at(file, offset, view),
+        (Some(file), None) => {
+            let mut copy = vec![0_u8; view_len_usize];
+            let read = crate::vfs::read_file_at(file, offset, &mut copy);
+            engine.mem_write(va, &copy)?;
+            read
+        }
+        (None, _) => {
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            engine
+                .mem_write(
+                    va,
+                    bytes
+                        .get(start..)
+                        .unwrap_or_default()
+                        .get(..view_len_usize)
+                        .unwrap_or_default(),
+                )
+                .context("failed to copy mapped file bytes into guest memory")?;
+            Ok(view_len_usize)
+        }
+    };
+    if let Err(error) = read {
+        tracing::warn!(path = %mapping.guest_path, %error, "MapViewOfFile could not read the file");
+        let _unused = engine.virtual_free(va, 0, MEM_RELEASE);
+        state.process.last_error = crate::kernel32::ERROR_READ_FAULT;
+        return ret_u64(engine, 0, "MapViewOfFile");
+    }
     // Only a view mapped for writing has changes to find later: the others keep
     // no second copy (`FILE_MAP_COPY` changes stay private to the view).
-    let snapshot = (desired_access & FILE_MAP_WRITE != 0).then(|| slice.to_vec());
+    let snapshot = if desired_access & FILE_MAP_WRITE != 0 {
+        let mut snapshot = vec![0_u8; view_len_usize];
+        engine.mem_read(va, &mut snapshot)?;
+        Some(snapshot)
+    } else {
+        None
+    };
     crate::kernel32::file_io::coherence::register_view(
         state,
         va,
@@ -359,12 +395,27 @@ pub fn handle_flush_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     state.process.last_error = 0;
     ret_bool_true(engine, "FlushViewOfFile")
 }
-pub(crate) fn handle_virtual_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let addr = ctx.engine.read_rcx()?;
-    let size = ctx.engine.read_rdx()?;
-    let alloc_type = u32::try_from(ctx.engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
-    let protect = u32::try_from(ctx.engine.read_r9()? & 0xffff_ffff).unwrap_or(0);
-    virtual_alloc_local(ctx, addr, size, alloc_type, protect)
+/// The memory calls that need only guest memory (see [`FreeHandler`]).
+pub(crate) fn free_handler(name: &str) -> Option<FreeHandler> {
+    const HANDLERS: &[(&str, FreeHandler)] = &[
+        ("VirtualAlloc", virtual_alloc),
+        ("VirtualFree", virtual_free),
+        ("VirtualProtect", virtual_protect),
+        ("VirtualQuery", virtual_query),
+        ("DiscardVirtualMemory", discard_virtual_memory),
+    ];
+    HANDLERS
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(name))
+        .map(|&(_, handler)| handler)
+}
+/// Handles `KERNEL32.dll!VirtualAlloc`.
+fn virtual_alloc(engine: &mut dyn wie_cpu::CpuEngine) -> Result<Answer> {
+    let addr = engine.read_rcx()?;
+    let size = engine.read_rdx()?;
+    let alloc_type = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
+    let protect = u32::try_from(engine.read_r9()? & 0xffff_ffff).unwrap_or(0);
+    Ok(virtual_alloc_local(engine, addr, size, alloc_type, protect))
 }
 
 /// Handles `KERNEL32.dll!VirtualAllocEx` — `VirtualAlloc` in `hProcess`.
@@ -412,7 +463,8 @@ pub(crate) fn handle_virtual_alloc_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
         };
         return defer_cross_memory(ctx, target, op);
     }
-    virtual_alloc_local(ctx, addr, size, alloc_type, protect)
+    let answer = virtual_alloc_local(ctx.engine, addr, size, alloc_type, protect);
+    ctx.answer(answer)
 }
 
 /// `VirtualAlloc`'s body in THIS address space.
@@ -420,50 +472,56 @@ pub(crate) fn handle_virtual_alloc_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
 /// Shared with `VirtualAllocEx`'s own-process path — `VirtualAllocEx
 /// (GetCurrentProcess(), …)` is documented to be the same call.
 fn virtual_alloc_local(
-    ctx: &mut HandlerContext<'_>,
+    engine: &mut dyn wie_cpu::CpuEngine,
     addr: u64,
     size: u64,
     alloc_type: u32,
     protect: u32,
-) -> Result<WinApiHandlerResult> {
-    let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
-    if size_usize == usize::MAX {
-        ctx.last_error()
-            .set_process_last_error(ERROR_INVALID_PARAMETER);
-        return ctx.finish(0);
-    }
-    // The allocation result is bound before the match so the engine reborrow
-    // ends before the arms take the last-error capability.
-    let allocation = ctx
-        .engine
-        .virtual_alloc(addr, size_usize, alloc_type, protect);
-    match allocation {
+) -> Answer {
+    let Some(size_usize) = usize::try_from(size)
+        .ok()
+        .filter(|&size| size != usize::MAX)
+    else {
+        return refused(ERROR_INVALID_PARAMETER);
+    };
+    match engine.virtual_alloc(addr, size_usize, alloc_type, protect) {
         Ok(base) => {
-            ctx.last_error().set_process_last_error(0);
             tracing::debug!(addr, size, alloc_type, protect, base, "VirtualAlloc ok");
-            ctx.finish(base)
+            done(base)
         }
-        Err(e) => {
-            let last_error = wie_cpu::win32_from_cpu_error(&e).unwrap_or(ERROR_INVALID_PARAMETER);
-            ctx.last_error().set_process_last_error(last_error);
-            tracing::debug!(
-                addr,
-                size,
-                alloc_type,
-                protect,
-                error = %e,
-                last_error,
-                "VirtualAlloc failed"
-            );
-            ctx.finish(0)
+        Err(error) => {
+            tracing::debug!(addr, size, alloc_type, protect, %error, "VirtualAlloc failed");
+            refused(memory_error(&error))
         }
     }
 }
-pub(crate) fn handle_virtual_free(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let addr = ctx.engine.read_rcx()?;
-    let size = ctx.engine.read_rdx()?;
-    let free_type = u32::try_from(ctx.engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
-    virtual_free_local(ctx, addr, size, free_type)
+
+/// The call failed with `error`, and answers 0.
+fn refused(error: u32) -> Answer {
+    Answer {
+        value: 0,
+        last_error: Some(error),
+    }
+}
+
+/// The call succeeded with `value`.
+fn done(value: u64) -> Answer {
+    Answer {
+        value,
+        last_error: Some(0),
+    }
+}
+
+fn memory_error(error: &wie_cpu::CpuError) -> u32 {
+    wie_cpu::win32_from_cpu_error(error).unwrap_or(ERROR_INVALID_PARAMETER)
+}
+
+/// Handles `KERNEL32.dll!VirtualFree`.
+fn virtual_free(engine: &mut dyn wie_cpu::CpuEngine) -> Result<Answer> {
+    let addr = engine.read_rcx()?;
+    let size = engine.read_rdx()?;
+    let free_type = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
+    Ok(virtual_free_local(engine, addr, size, free_type))
 }
 
 /// Handles `KERNEL32.dll!VirtualFreeEx` — `VirtualFree` in `hProcess`.
@@ -507,47 +565,39 @@ pub(crate) fn handle_virtual_free_ex(ctx: &mut HandlerContext<'_>) -> Result<Win
         };
         return defer_cross_memory(ctx, target, op);
     }
-    virtual_free_local(ctx, addr, size, free_type)
+    let answer = virtual_free_local(ctx.engine, addr, size, free_type);
+    ctx.answer(answer)
 }
 
 /// `VirtualFree`'s body in THIS address space.
 fn virtual_free_local(
-    ctx: &mut HandlerContext<'_>,
+    engine: &mut dyn wie_cpu::CpuEngine,
     addr: u64,
     size: u64,
     free_type: u32,
-) -> Result<WinApiHandlerResult> {
-    let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
-    if size_usize == usize::MAX {
-        ctx.last_error()
-            .set_process_last_error(ERROR_INVALID_PARAMETER);
-        return ctx.finish(0);
-    }
-    let freed = ctx.engine.virtual_free(addr, size_usize, free_type);
-    match freed {
-        Ok(()) => {
-            ctx.last_error().set_process_last_error(0);
-            ctx.finish(1)
-        }
-        Err(e) => {
-            let last_error = wie_cpu::win32_from_cpu_error(&e).unwrap_or(ERROR_INVALID_PARAMETER);
-            ctx.last_error().set_process_last_error(last_error);
-            ctx.finish(0)
-        }
+) -> Answer {
+    let Some(size_usize) = usize::try_from(size)
+        .ok()
+        .filter(|&size| size != usize::MAX)
+    else {
+        return refused(ERROR_INVALID_PARAMETER);
+    };
+    match engine.virtual_free(addr, size_usize, free_type) {
+        Ok(()) => done(1),
+        Err(error) => refused(memory_error(&error)),
     }
 }
-pub(crate) fn handle_virtual_protect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let addr = ctx.engine.read_rcx()?;
-    let size = ctx.engine.read_rdx()?;
-    let new_protect = u32::try_from(ctx.engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
-    let old_prot = ctx.engine.read_r9()?;
+/// Handles `KERNEL32.dll!VirtualProtect`.
+fn virtual_protect(engine: &mut dyn wie_cpu::CpuEngine) -> Result<Answer> {
+    let addr = engine.read_rcx()?;
+    let size = engine.read_rdx()?;
+    let new_protect = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
+    let old_prot = engine.read_r9()?;
     // Microsoft Learn: if lpflOldProtect is NULL or invalid, the function fails.
     if old_prot == 0 {
-        ctx.last_error()
-            .set_process_last_error(ERROR_INVALID_PARAMETER);
-        return ctx.finish(0);
+        return Ok(refused(ERROR_INVALID_PARAMETER));
     }
-    virtual_protect_local(ctx, addr, size, new_protect, old_prot)
+    virtual_protect_local(engine, addr, size, new_protect, old_prot)
 }
 
 /// Handles `KERNEL32.dll!VirtualProtectEx` — `VirtualProtect` in `hProcess`.
@@ -600,7 +650,8 @@ pub(crate) fn handle_virtual_protect_ex(
         };
         return defer_cross_memory(ctx, target, op);
     }
-    virtual_protect_local(ctx, addr, size, new_protect, old_prot)
+    let answer = virtual_protect_local(ctx.engine, addr, size, new_protect, old_prot)?;
+    ctx.answer(answer)
 }
 
 /// `VirtualProtect`'s body in THIS address space.
@@ -609,37 +660,31 @@ pub(crate) fn handle_virtual_protect_ex(
 /// or invalid `lpflOldProtect` fails the call, and that refusal has to come
 /// before the cross-process path hands the range to another session.
 fn virtual_protect_local(
-    ctx: &mut HandlerContext<'_>,
+    engine: &mut dyn wie_cpu::CpuEngine,
     addr: u64,
     size: u64,
     new_protect: u32,
     old_prot: u64,
-) -> Result<WinApiHandlerResult> {
+) -> Result<Answer> {
     let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
     if size_usize == 0 || size_usize == usize::MAX {
-        ctx.last_error()
-            .set_process_last_error(ERROR_INVALID_PARAMETER);
-        return ctx.finish(0);
+        return Ok(refused(ERROR_INVALID_PARAMETER));
     }
-    let protection = ctx.engine.virtual_protect(addr, size_usize, new_protect);
-    match protection {
-        Ok(old) => {
-            write_guest_u32(&mut *ctx.engine, old_prot, old)?;
-            ctx.last_error().set_process_last_error(0);
-            ctx.finish(1)
-        }
-        Err(e) => {
-            let last_error = wie_cpu::win32_from_cpu_error(&e).unwrap_or(ERROR_INVALID_PARAMETER);
-            ctx.last_error().set_process_last_error(last_error);
-            ctx.finish(0)
-        }
-    }
+    Ok(
+        match engine.virtual_protect(addr, size_usize, new_protect) {
+            Ok(old) => {
+                write_guest_u32(engine, old_prot, old)?;
+                done(1)
+            }
+            Err(error) => refused(memory_error(&error)),
+        },
+    )
 }
-pub(crate) fn handle_virtual_query(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let address = ctx.engine.read_rcx()?;
-    let buffer = ctx.engine.read_rdx()?;
-    let length = ctx.engine.read_r8()?;
-    virtual_query_local(ctx, address, buffer, length)
+fn virtual_query(engine: &mut dyn wie_cpu::CpuEngine) -> Result<Answer> {
+    let address = engine.read_rcx()?;
+    let buffer = engine.read_rdx()?;
+    let length = engine.read_r8()?;
+    virtual_query_local(engine, address, buffer, length)
 }
 
 /// `VirtualQuery`'s body: describe one page into `buffer`, in THIS address
@@ -649,22 +694,17 @@ pub(crate) fn handle_virtual_query(ctx: &mut HandlerContext<'_>) -> Result<WinAp
 /// address is on for the cross-process caller: the QUERY is the target's, the
 /// BUFFER is always the caller's.
 fn virtual_query_local(
-    ctx: &mut HandlerContext<'_>,
+    engine: &mut dyn wie_cpu::CpuEngine,
     address: u64,
     buffer: u64,
     length: u64,
-) -> Result<WinApiHandlerResult> {
+) -> Result<Answer> {
     if buffer == 0 || length < MEMORY_BASIC_INFORMATION_SIZE {
-        ctx.last_error()
-            .set_process_last_error(ERROR_INVALID_PARAMETER);
-        return ctx.finish(0);
+        return Ok(refused(ERROR_INVALID_PARAMETER));
     }
-
-    let mbi = ctx.engine.virtual_query(address);
-    let bytes = mbi.to_bytes();
-    ctx.engine.mem_write(buffer, &bytes)?;
-    ctx.last_error().set_process_last_error(0);
-    ctx.finish(MEMORY_BASIC_INFORMATION_SIZE)
+    let bytes = engine.virtual_query(address).to_bytes();
+    engine.mem_write(buffer, &bytes)?;
+    Ok(done(MEMORY_BASIC_INFORMATION_SIZE))
 }
 
 /// `ERROR_PARTIAL_COPY` — `ReadProcessMemory`/`WriteProcessMemory` stopped at
@@ -964,50 +1004,29 @@ pub(crate) fn handle_virtual_query_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
             },
         );
     }
-    virtual_query_local(ctx, address, buffer, length)
+    let answer = virtual_query_local(ctx.engine, address, buffer, length)?;
+    ctx.answer(answer)
 }
-
-/// Byte size of the zero-fill chunk `DiscardVirtualMemory` writes, so a large
-/// discard does not need one guest-sized host buffer.
-const DISCARD_CHUNK: usize = 64 * 1024;
 
 /// Handles `KERNEL32.dll!DiscardVirtualMemory`.
 ///
-/// The Windows contract: the range stays committed and reserved, but its
-/// contents are discarded and read back as zeroes, which lets the kernel drop
-/// the physical pages behind a buffer whose contents nobody needs. Chromium
-/// discards the backing store of large caches with it, so the honest model of
-/// "still mapped, reads zero" is a zero-fill of the range: the pages stay
-/// readable, no access faults, and a guest that still holds a stale pointer
-/// sees the same bytes it would see on Windows.
-pub(crate) fn handle_discard_virtual_memory(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let address = engine.read_rcx().context("DiscardVirtualMemory RCX")?;
-    let size = engine.read_rdx().context("DiscardVirtualMemory RDX")?;
-    let size_usize = usize::try_from(size).context("DiscardVirtualMemory size")?;
-    if size_usize == 0 || address == 0 {
-        // `ERROR_INVALID_PARAMETER` — the documented refusal.
-        ctx.last_error()
-            .set_process_last_error(ERROR_INVALID_PARAMETER);
-        return ctx.finish(u64::from(ERROR_INVALID_PARAMETER));
+/// The range stays committed and reads as zero. The pages stay the guest's too,
+/// but empty ones compress to nothing. Chromium discards the backing store of
+/// large caches with it.
+fn discard_virtual_memory(engine: &mut dyn wie_cpu::CpuEngine) -> Result<Answer> {
+    let address = engine.read_rcx()?;
+    let size = usize::try_from(engine.read_rdx()?).unwrap_or(0);
+    if size == 0 || address == 0 {
+        // The error is the return value too.
+        return Ok(Answer {
+            value: u64::from(ERROR_INVALID_PARAMETER),
+            last_error: Some(ERROR_INVALID_PARAMETER),
+        });
     }
-    let zeros = [0_u8; DISCARD_CHUNK];
-    let mut done = 0_usize;
-    while done < size_usize {
-        let chunk = (size_usize - done).min(DISCARD_CHUNK);
-        let Some(chunk_bytes) = zeros.get(..chunk) else {
-            break;
-        };
-        let offset = u64::try_from(done).context("DiscardVirtualMemory offset")?;
-        // `DiscardVirtualMemory` is an advisory hint — Windows may leave pages
-        // untouched, and Chromium/PartitionAlloc can pass ranges that straddle
-        // guard or read-only pages. Best-effort zero-fill without failing the
-        // host handler (propagating an error would kill the calling worker).
-        drop(engine.mem_write(address.saturating_add(offset), chunk_bytes));
-        done += chunk;
+    // Only advice, and PartitionAlloc can name a range with guard or read-only
+    // pages in it: what cannot be discarded as one span keeps its contents.
+    if !engine.mem_discard(address, size) {
+        tracing::debug!(address, size, "DiscardVirtualMemory left the range alone");
     }
-    ctx.last_error().set_process_last_error(0);
-    ctx.finish(0)
+    Ok(done(0))
 }

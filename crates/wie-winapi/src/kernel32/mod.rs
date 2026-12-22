@@ -336,7 +336,6 @@ mod apc;
 pub mod clock;
 pub mod environment;
 pub mod file_io;
-pub mod file_stages;
 pub mod heap;
 pub mod init_once;
 pub mod ipc;
@@ -896,14 +895,6 @@ pub(crate) const EXPORTS: &[&str] = &[
 
 pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandler> {
     let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
-        "virtualalloc" => handle_virtual_alloc,
-
-        "virtualfree" => handle_virtual_free,
-
-        "virtualprotect" => handle_virtual_protect,
-
-        "virtualquery" => handle_virtual_query,
-
         "virtualqueryex" => handle_virtual_query_ex,
 
         "readprocessmemory" => handle_read_process_memory,
@@ -1459,8 +1450,6 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "findnextstreamw" => handle_find_next_stream_w,
 
         "deviceiocontrol" => handle_device_io_control,
-
-        "discardvirtualmemory" => handle_discard_virtual_memory,
 
         "mapviewoffile" => handle_map_view_of_file,
 
