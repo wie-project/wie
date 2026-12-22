@@ -1208,6 +1208,7 @@ pub(crate) fn handle_create_process_as_user_w(
         inherit_handles,
         creation_flags,
         environment_va,
+        current_directory_va,
         startup_info_va,
         process_information_va,
     ) = {
@@ -1222,7 +1223,7 @@ pub(crate) fn handle_create_process_as_user_w(
         let inherit_handles = arg(engine, 5).context("CreateProcessAsUserW inherit handles")? != 0;
         let creation_flags = arg(engine, 6).context("CreateProcessAsUserW creation flags")?;
         let environment_va = arg(engine, 7).context("CreateProcessAsUserW environment")?;
-        let _current_directory = arg(engine, 8).context("CreateProcessAsUserW directory")?;
+        let current_directory_va = arg(engine, 8).context("CreateProcessAsUserW directory")?;
         let startup_info_va = arg(engine, 9).unwrap_or(0);
         let process_information_va = arg(engine, 10).context("CreateProcessAsUserW information")?;
         (
@@ -1231,6 +1232,7 @@ pub(crate) fn handle_create_process_as_user_w(
             inherit_handles,
             creation_flags,
             environment_va,
+            current_directory_va,
             startup_info_va,
             process_information_va,
         )
@@ -1245,13 +1247,14 @@ pub(crate) fn handle_create_process_as_user_w(
         app_name_va,
         command_line_va,
         environment_va,
+        current_directory_va,
         process_information_va,
         "CreateProcessAsUserW",
         inherit_handles,
-        // Same `CREATE_SUSPENDED` contract as `CreateProcessW`: the sandbox's
-        // lowbox launch path creates the child suspended and resumes it after
-        // the token and job are in place.
-        (creation_flags & u64::from(crate::kernel32::CREATE_SUSPENDED)) != 0,
+        // `CREATE_SUSPENDED` included: the sandbox's lowbox launch path creates
+        // the child suspended and resumes it after the token and job are in
+        // place.
+        creation_flags,
         startup_info_va,
         None,
     )
