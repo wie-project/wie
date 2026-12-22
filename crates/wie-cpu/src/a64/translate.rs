@@ -1495,11 +1495,11 @@ mod tests {
     }
 
     #[test]
-    fn a_write_before_a_memory_operand_keeps_the_record() {
+    fn a_memory_operand_does_not_keep_a_record_nothing_reads() {
         // `add eax,ecx; mov rax,[rbx]; add ebx,edx; ret`: the first `add`'s
-        // `PF`/`AF` are overwritten before anything reads them in this unit, but
-        // the load can fault and the host reads `FLAGS` there, so the record has
-        // to describe the first `add` when it does.
+        // `PF`/`AF` are overwritten before anything reads them. The load can
+        // fault, but only a handler that looks would see that they are old, as
+        // it would for the other four flags.
         let code = [0x01, 0xc8, 0x48, 0x8b, 0x03, 0x01, 0xd3, 0xc3];
         let fetch = |ip: u64, out: &mut [u8; 15]| {
             let from = &code[usize::try_from(ip).expect("fits").min(code.len())..];
@@ -1508,7 +1508,9 @@ mod tests {
             got
         };
         let discovered = discover(&fetch, 0, false, &|_| None).expect("decodes");
-        assert!(live_shadow_flags(&discovered.insns, &discovered.index).contains(&0));
+        let live = live_shadow_flags(&discovered.insns, &discovered.index);
+        assert!(!live.contains(&0));
+        assert!(live.contains(&5), "the caller may read the second one's");
     }
 
     #[test]

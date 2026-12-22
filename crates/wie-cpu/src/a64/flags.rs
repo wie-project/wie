@@ -159,6 +159,10 @@ const NONE: u32 = u32::MAX - 1;
 /// Anything whose successor is not in `code` (`call`, `ret`, indirect
 /// branches, an edge into another unit) counts as reading all five bits, so
 /// flags are live at every unit boundary.
+///
+/// An access that may fault does not: the handler of the fault then sees a flag
+/// as an earlier instruction left it, if and only if the guest never reads it
+/// again.
 pub(super) fn analyze_flags(
     code: &[(u64, Instruction)],
     index: &HashMap<u64, u32>,
@@ -185,7 +189,7 @@ pub(super) fn analyze_flags(
             };
             let reads = if straight {
                 let mut r = reads_mask(instr).0;
-                if instr.rflags_read() & PF_AF != 0 || traps(instr) {
+                if instr.rflags_read() & PF_AF != 0 {
                     r |= SHADOW_BIT;
                 }
                 r
@@ -238,22 +242,6 @@ pub(super) fn live_shadow_flags(
         .zip(live_out)
         .filter_map(|(&(ip, _), out)| (out & SHADOW_BIT != 0).then_some(ip))
         .collect()
-}
-
-/// True when the instruction can hand the guest to the host without a
-/// flow-control change, so the host may read `FLAGS` in between.
-///
-/// The guard in front of every guest memory access makes a fault reachable from
-/// any operand with memory, and division raises `#DE` and `ud2` `#UD`. Nothing else in the
-/// supported subset stops mid-unit; an instruction the translator *refuses*
-/// does, and that one is handled by re-emitting the unit with every write live.
-fn traps(instr: &Instruction) -> bool {
-    let memory = (0..instr.op_count()).any(|index| instr.op_kind(index) == OpKind::Memory);
-    memory
-        || matches!(
-            instr.mnemonic(),
-            Mnemonic::Div | Mnemonic::Idiv | Mnemonic::Ud2
-        )
 }
 
 /// True when `instr` writes both `PF` and `AF`, so neither survives it.
