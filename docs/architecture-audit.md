@@ -64,7 +64,7 @@ So WIE is level with Rosetta or ahead of it in five of eight tests. Rosetta stay
 
 ### What is left
 
-- **Launch.** Over a 4 s launch window the renderer's main thread spends about 1.6 s in guest code, 0.6 s placing and translating, and 0.2 s each in handlers and VM entries. Placing code is the largest removable part: 61,000 units, one by one, 88% of them already translated by an earlier run. Mapping whole blocks of stored code instead of placing units is the next idea to test, and it must still compare the guest bytes.
+- **Launch.** Over a 4 s launch window the renderer's main thread spends about 1.6 s in guest code, 0.6 s placing and translating, and 0.2 s each in handlers and VM entries. In one launch traced since, more than half of the placing was new code from V8 (4,500 units, about 55 µs each), which no earlier run can have stored. The 36,000 stored units took about 175 ms, 5 µs each. Placing them in batches of up to 256 took the VM exits down by about 20% and left the launch time where it was, because the time goes into comparing and indexing each unit and not into the exit. It was not kept.
 - **Lock.** Threads wait 1.5 to 2.6 s in total during a launch, but the renderer's main thread only about 20 ms of it, so a split would save CPU rather than launch time.
 - **Memory.** The code maps (123 MB) and the code caches (206 MB) are the largest parts that native does not have.
 
