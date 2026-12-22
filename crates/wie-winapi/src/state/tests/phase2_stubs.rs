@@ -113,7 +113,10 @@ fn test_try_enter_critical_section_fails_when_owned_by_other() {
     let cs = 0x3000_u64;
     write_regs(&mut engine, cs, 0, 0, 0, 0);
     dispatch_kernel32(&mut engine, &mut state, "InitializeCriticalSectionEx");
-    // Simulate another thread owning it: write OwningThread = 0x999.
+    // Simulate another thread owning it: LockCount held, OwningThread = 0x999.
+    engine
+        .mem_write(cs + 8, &crate::sync_obj::CS_HELD.to_le_bytes())
+        .expect("lock count");
     engine
         .mem_write(cs + 16, &0x999_u64.to_le_bytes())
         .expect("owner");
