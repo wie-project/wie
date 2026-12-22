@@ -971,7 +971,9 @@ impl super::RuntimeSession {
             .context("failed to initialize fake low TEB page")?;
         // PEB.ImageBaseAddress (0x10), ProcessParameters (0x20), ProcessHeap
         // (0x30) — the fields guests probe most. BeingDebugged (0x02) stays 0
-        // (the mapped page is zero-filled).
+        // (the mapped page is zero-filled). ProcessHeap is the handle
+        // `GetProcessHeap` returns: Wine's CRT allocates from it, and any other
+        // value sends every `malloc` past the in-guest allocator to the host.
         engine
             .mem_write(
                 fake_peb_va.wrapping_add(0x10),
@@ -984,7 +986,7 @@ impl super::RuntimeSession {
         engine
             .mem_write(
                 fake_peb_va.wrapping_add(0x30),
-                &layout.process_heap.base.to_le_bytes(),
+                &layout.process_heap_handle.to_le_bytes(),
             )
             .context("failed to write fake PEB ProcessHeap")?;
         // PEB.CloudFileFlags (0x7a8) — the last field of the x64 PEB, and the
