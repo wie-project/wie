@@ -197,6 +197,23 @@ pub fn quote_windows_arg(arg: &str) -> String {
     quoted
 }
 
+/// Whether the image is a console program, going by its header alone.
+#[must_use]
+pub fn is_console_program(bytes: &[u8]) -> bool {
+    /// `IMAGE_DOS_HEADER::e_lfanew`.
+    const HEADER_OFFSET_AT: usize = 0x3C;
+    /// From the PE signature to `IMAGE_OPTIONAL_HEADER64::Subsystem`.
+    const SUBSYSTEM_AT: usize = 4 + 20 + 68;
+    const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
+    let subsystem = || {
+        let at = bytes.get(HEADER_OFFSET_AT..)?.first_chunk::<4>()?;
+        let header = usize::try_from(u32::from_le_bytes(*at)).ok()?;
+        let field = bytes.get(header.checked_add(SUBSYSTEM_AT)?..)?;
+        field.first_chunk::<2>().copied().map(u16::from_le_bytes)
+    };
+    subsystem() == Some(IMAGE_SUBSYSTEM_WINDOWS_CUI)
+}
+
 /// Parse PE64 bytes and return loader identity (image base + entry).
 pub fn pe_identity_from_bytes(path: &Path, bytes: &[u8]) -> Result<PeIdentity> {
     let pe = PE::parse(bytes).context("failed to parse PE image")?;
