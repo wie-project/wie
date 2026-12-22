@@ -159,14 +159,8 @@ pub(crate) const CREATE_DEVICE_DEBUG: u32 = 2;
 pub(crate) const CREATE_DEVICE_SINGLETHREADED: u32 = 0x20;
 /// `D3D11_USAGE_DEFAULT`.
 pub(crate) const USAGE_DEFAULT: u32 = 0;
-/// `D3D11_USAGE_DYNAMIC`.
-pub(crate) const USAGE_DYNAMIC: u32 = 2;
-/// `D3D11_USAGE_STAGING`.
-pub(crate) const USAGE_STAGING: u32 = 3;
 /// `D3D11_MAP_READ`.
 pub(crate) const MAP_READ: u32 = 1;
-/// `D3D11_MAP_WRITE`.
-pub(crate) const MAP_WRITE: u32 = 2;
 /// `DXGI_FORMAT_UNKNOWN`.
 pub(crate) const FORMAT_UNKNOWN: u32 = 0;
 
@@ -249,15 +243,15 @@ pub(crate) const IFACE_CLASS_LINKAGE: u16 = EXT_COM_D3D11_BASE + 0x18;
 /// an interface whose vtable WIE does not size hands the guest a table it would
 /// call past. A `QueryInterface` for `…Device2` and up stays `E_NOINTERFACE`.
 pub(crate) const DEVICE_SLOTS: u8 = 50;
-/// `ID3D11DeviceContext`: `IUnknown` + 105 methods, then the fourteen
-/// `ID3D11DeviceContext1` additions.
-pub(crate) const CONTEXT_SLOTS: u8 = 122;
+/// `ID3D11DeviceContext`: `IUnknown` + `ID3D11DeviceChild` + 108 methods (115
+/// slots, per `d3d11.h`), then the nineteen `ID3D11DeviceContext1` additions.
+pub(crate) const CONTEXT_SLOTS: u8 = 134;
 /// `ID3D11Buffer`: `IUnknown` + `DeviceChild` + `Resource` + `GetDesc`.
 pub(crate) const BUFFER_SLOTS: u8 = IUNKNOWN_SLOTS + DEVICE_CHILD_SLOTS + RESOURCE_SLOTS + 1;
 /// `ID3D11Texture*`: as a buffer, with `GetDesc`.
 pub(crate) const TEXTURE_SLOTS: u8 = BUFFER_SLOTS;
-/// `ID3D11*View`: `IUnknown` + `DeviceChild` + `GetDesc`.
-pub(crate) const VIEW_SLOTS: u8 = IUNKNOWN_SLOTS + DEVICE_CHILD_SLOTS + 1;
+/// `ID3D11*View`: `IUnknown` + `DeviceChild` + `GetResource` + `GetDesc`.
+pub(crate) const VIEW_SLOTS: u8 = IUNKNOWN_SLOTS + DEVICE_CHILD_SLOTS + 2;
 /// `ID3D11InputLayout`: no extra methods.
 pub(crate) const INPUT_LAYOUT_SLOTS: u8 = IUNKNOWN_SLOTS + DEVICE_CHILD_SLOTS;
 /// `ID3D11*Shader`: no extra methods.
@@ -303,6 +297,7 @@ pub(crate) const IFACE_SLOTS: &[(u16, u8)] = &[
     (IFACE_CLASS_LINKAGE, CLASS_LINKAGE_SLOTS),
     (device::IFACE_DXGI_DEVICE, device::DXGI_DEVICE_SLOTS),
     (device::IFACE_VIDEO_DEVICE, device::VIDEO_DEVICE_SLOTS),
+    (device::IFACE_DXGI_RESOURCE, device::DXGI_RESOURCE_SLOTS),
     (
         device::IFACE_VIDEO_PROCESSOR_ENUMERATOR,
         device::VIDEO_PROCESSOR_ENUMERATOR_SLOTS,
@@ -340,7 +335,7 @@ pub(crate) const IID_ID3D11_DEVICE_CONTEXT: [u8; 16] = [
 
 /// `IID_ID3D11DeviceContext1` = `{BB2C6FAA-B5FB-4082-8E6B-388B8CFA90E1}`.
 ///
-/// Answerable because [`CONTEXT_SLOTS`] covers the fourteen methods `…Context1`
+/// Answerable because [`CONTEXT_SLOTS`] covers the nineteen methods `…Context1`
 /// adds; a version whose vtable WIE does not size is refused rather than handed
 /// out as a shorter table a guest would call past.
 pub(crate) const IID_ID3D11_DEVICE_CONTEXT1: [u8; 16] = [
@@ -364,12 +359,349 @@ pub(crate) const IID_ID3D11_VIDEO_DEVICE1: [u8; 16] = [
     0x51, 0x1D, 0xDA, 0x29, 0x21, 0x13, 0x54, 0x44, 0x80, 0x4B, 0xF5, 0xFC, 0x9F, 0x86, 0x1F, 0x0F,
 ];
 
-/// The IIDs each object answers as *its own* interface, keyed by interface id.
+/// A `GUID`'s bytes in guest memory, from its fields as `d3d11.h` spells them.
+const fn iid(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> [u8; 16] {
+    let [a, b, c, d] = data1.to_le_bytes();
+    let [e, f] = data2.to_le_bytes();
+    let [g, h] = data3.to_le_bytes();
+    let [i, j, k, l, m, n, o, p] = data4;
+    [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p]
+}
+
+/// `IID_ID3D11DeviceChild`.
+const IID_DEVICE_CHILD: [u8; 16] = iid(
+    0x1841_E5C8,
+    0x16B0,
+    0x489B,
+    [0xBC, 0xC8, 0x44, 0xCF, 0xB0, 0xD5, 0xDE, 0xAE],
+);
+/// `IID_ID3D11Resource`.
+const IID_RESOURCE: [u8; 16] = iid(
+    0xDC8E_63F3,
+    0xD12B,
+    0x4952,
+    [0xB4, 0x7B, 0x5E, 0x45, 0x02, 0x6A, 0x86, 0x2D],
+);
+/// `IID_ID3D11View`.
+const IID_VIEW: [u8; 16] = iid(
+    0x839D_1216,
+    0xBB2E,
+    0x412B,
+    [0xB7, 0xF4, 0xA9, 0xDB, 0xEB, 0xE0, 0x8E, 0xD1],
+);
+/// `IID_ID3D11Asynchronous`.
+const IID_ASYNCHRONOUS: [u8; 16] = iid(
+    0x4B35_D0CD,
+    0x1E15,
+    0x4258,
+    [0x9C, 0x98, 0x1B, 0x13, 0x33, 0xF6, 0xDD, 0x3B],
+);
+/// `IID_ID3D11Query`.
+const IID_QUERY: [u8; 16] = iid(
+    0xD6C0_0747,
+    0x87B7,
+    0x425E,
+    [0xB8, 0x4D, 0x44, 0xD1, 0x08, 0x56, 0x0A, 0xFD],
+);
+
+/// The IIDs each object answers as *its own* interface or a base of it, keyed by
+/// interface id.
 pub(crate) const OWN_IIDS: &[(u16, &[[u8; 16]])] = &[
     (IFACE_DEVICE, &[IID_ID3D11_DEVICE, IID_ID3D11_DEVICE1]),
     (
         IFACE_DEVICE_CONTEXT,
-        &[IID_ID3D11_DEVICE_CONTEXT, IID_ID3D11_DEVICE_CONTEXT1],
+        &[
+            IID_DEVICE_CHILD,
+            IID_ID3D11_DEVICE_CONTEXT,
+            IID_ID3D11_DEVICE_CONTEXT1,
+        ],
+    ),
+    (
+        IFACE_BUFFER,
+        &[
+            IID_DEVICE_CHILD,
+            IID_RESOURCE,
+            iid(
+                0x4857_0B85,
+                0xD1EE,
+                0x4FCD,
+                [0xA2, 0x50, 0xEB, 0x35, 0x07, 0x22, 0xB0, 0x37],
+            ),
+        ],
+    ),
+    (
+        IFACE_TEXTURE_1D,
+        &[
+            IID_DEVICE_CHILD,
+            IID_RESOURCE,
+            iid(
+                0xF8FB_5C27,
+                0xC6B3,
+                0x4F75,
+                [0xA4, 0xC8, 0x43, 0x9A, 0xF2, 0xEF, 0x56, 0x4C],
+            ),
+        ],
+    ),
+    (
+        IFACE_TEXTURE_2D,
+        &[
+            IID_DEVICE_CHILD,
+            IID_RESOURCE,
+            iid(
+                0x6F15_AAF2,
+                0xD208,
+                0x4E89,
+                [0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C],
+            ),
+        ],
+    ),
+    (
+        IFACE_TEXTURE_3D,
+        &[
+            IID_DEVICE_CHILD,
+            IID_RESOURCE,
+            iid(
+                0x037E_866E,
+                0xF56D,
+                0x4357,
+                [0xA8, 0xAF, 0x9D, 0xAB, 0xBE, 0x6E, 0x25, 0x0E],
+            ),
+        ],
+    ),
+    (
+        IFACE_SHADER_RESOURCE_VIEW,
+        &[
+            IID_DEVICE_CHILD,
+            IID_VIEW,
+            iid(
+                0xB0E0_6FE0,
+                0x8192,
+                0x4E1A,
+                [0xB1, 0xCA, 0x36, 0xD7, 0x41, 0x47, 0x10, 0xB2],
+            ),
+        ],
+    ),
+    (
+        IFACE_RENDER_TARGET_VIEW,
+        &[
+            IID_DEVICE_CHILD,
+            IID_VIEW,
+            iid(
+                0xDFDB_A067,
+                0x0B8D,
+                0x4865,
+                [0x87, 0x5B, 0xD7, 0xB4, 0x51, 0x6C, 0xC1, 0x64],
+            ),
+        ],
+    ),
+    (
+        IFACE_DEPTH_STENCIL_VIEW,
+        &[
+            IID_DEVICE_CHILD,
+            IID_VIEW,
+            iid(
+                0x9FDA_C92A,
+                0x1876,
+                0x48C3,
+                [0xAF, 0xAD, 0x25, 0xB9, 0x4F, 0x84, 0xA9, 0xB6],
+            ),
+        ],
+    ),
+    (
+        IFACE_UNORDERED_ACCESS_VIEW,
+        &[
+            IID_DEVICE_CHILD,
+            IID_VIEW,
+            iid(
+                0x28AC_F509,
+                0x7F5C,
+                0x48F6,
+                [0x86, 0x11, 0xF3, 0x16, 0x01, 0x0A, 0x63, 0x80],
+            ),
+        ],
+    ),
+    (
+        IFACE_INPUT_LAYOUT,
+        &[
+            IID_DEVICE_CHILD,
+            iid(
+                0xE481_9DDC,
+                0x4CF0,
+                0x4025,
+                [0xBD, 0x26, 0x5D, 0xE8, 0x2A, 0x3E, 0x07, 0xB7],
+            ),
+        ],
+    ),
+    (
+        IFACE_VERTEX_SHADER,
+        &[
+            IID_DEVICE_CHILD,
+            iid(
+                0x3B30_1D64,
+                0xD678,
+                0x4289,
+                [0x88, 0x97, 0x22, 0xF8, 0x92, 0x8B, 0x72, 0xF3],
+            ),
+        ],
+    ),
+    (
+        IFACE_PIXEL_SHADER,
+        &[
+            IID_DEVICE_CHILD,
+            iid(
+                0xEA82_E40D,
+                0x51DC,
+                0x4F33,
+                [0x93, 0xD4, 0xDB, 0x7C, 0x91, 0x25, 0xAE, 0x8C],
+            ),
+        ],
+    ),
+    (
+        IFACE_GEOMETRY_SHADER,
+        &[
+            IID_DEVICE_CHILD,
+            iid(
+                0x3832_5B96,
+                0xEFFB,
+                0x4022,
+                [0xBA, 0x02, 0x2E, 0x79, 0x5B, 0x70, 0x27, 0x5C],
+            ),
+        ],
+    ),
+    (
+        IFACE_HULL_SHADER,
+        &[
+            IID_DEVICE_CHILD,
+            iid(
+                0x8E5C_6061,
+                0x628A,
+                0x4C8E,
+                [0x82, 0x64, 0xBB, 0xE4, 0x5C, 0xB3, 0xD5, 0xDD],
+            ),
+        ],
+    ),
+    (
+        IFACE_DOMAIN_SHADER,
+        &[
+            IID_DEVICE_CHILD,
+            iid(
+                0xF582_C508,
+                0x0F36,
+                0x490C,
+                [0x99, 0x77, 0x31, 0xEE, 0xCE, 0x26, 0x8C, 0xFA],
+            ),
+        ],
+    ),
+    (
+        IFACE_COMPUTE_SHADER,
+        &[
+            IID_DEVICE_CHILD,
+            iid(
+                0x4F5B_196E,
+                0xC2BD,
+                0x495E,
+                [0xBD, 0x01, 0x1F, 0xDE, 0xD3, 0x8E, 0x49, 0x69],
+            ),
+        ],
+    ),
+    (
+        IFACE_BLEND_STATE,
+        &[
+            IID_DEVICE_CHILD,
+            iid(
+                0x75B6_8FAA,
+                0x347D,
+                0x4159,
+                [0x8F, 0x45, 0xA0, 0x64, 0x0F, 0x01, 0xCD, 0x9A],
+            ),
+        ],
+    ),
+    (
+        IFACE_DEPTH_STENCIL_STATE,
+        &[
+            IID_DEVICE_CHILD,
+            iid(
+                0x0382_3EFB,
+                0x8D8F,
+                0x4E1C,
+                [0x9A, 0xA2, 0xF6, 0x4B, 0xB2, 0xCB, 0xFD, 0xF1],
+            ),
+        ],
+    ),
+    (
+        IFACE_RASTERIZER_STATE,
+        &[
+            IID_DEVICE_CHILD,
+            iid(
+                0x9BB4_AB81,
+                0xAB1A,
+                0x4D8F,
+                [0xB5, 0x06, 0xFC, 0x04, 0x20, 0x0B, 0x6E, 0xE7],
+            ),
+        ],
+    ),
+    (
+        IFACE_SAMPLER_STATE,
+        &[
+            IID_DEVICE_CHILD,
+            iid(
+                0xDA6F_EA51,
+                0x564C,
+                0x4487,
+                [0x98, 0x10, 0xF0, 0xD0, 0xF9, 0xB4, 0xE3, 0xA5],
+            ),
+        ],
+    ),
+    (
+        IFACE_COMMAND_LIST,
+        &[
+            IID_DEVICE_CHILD,
+            iid(
+                0xA24B_C4D1,
+                0x769E,
+                0x43F7,
+                [0x80, 0x13, 0x98, 0xFF, 0x56, 0x6C, 0x18, 0xE2],
+            ),
+        ],
+    ),
+    (
+        IFACE_CLASS_LINKAGE,
+        &[
+            IID_DEVICE_CHILD,
+            iid(
+                0xDDF5_7CBA,
+                0x9543,
+                0x46E4,
+                [0xA1, 0x2B, 0xF2, 0x07, 0xA0, 0xFE, 0x7F, 0xED],
+            ),
+        ],
+    ),
+    (
+        IFACE_QUERY,
+        &[
+            IID_DEVICE_CHILD,
+            IID_ASYNCHRONOUS,
+            iid(
+                0xD6C0_0747,
+                0x87B7,
+                0x425E,
+                [0xB8, 0x4D, 0x44, 0xD1, 0x08, 0x56, 0x0A, 0xFD],
+            ),
+        ],
+    ),
+    (
+        IFACE_PREDICATE,
+        &[
+            IID_DEVICE_CHILD,
+            IID_ASYNCHRONOUS,
+            IID_QUERY,
+            iid(
+                0x9EB5_76DD,
+                0x9F77,
+                0x4D86,
+                [0x81, 0xAA, 0x8B, 0xAB, 0x5F, 0xE4, 0x90, 0xE2],
+            ),
+        ],
     ),
 ];
 
@@ -433,6 +765,16 @@ pub(crate) fn parse_slot(name: &str) -> Option<(u16, u8)> {
     Some((iface, slot))
 }
 
+/// The interface id of a resource of `kind`.
+const fn resource_iface(kind: state::ResourceKind) -> u16 {
+    match kind {
+        state::ResourceKind::Buffer => IFACE_BUFFER,
+        state::ResourceKind::Texture1D => IFACE_TEXTURE_1D,
+        state::ResourceKind::Texture2D => IFACE_TEXTURE_2D,
+        state::ResourceKind::Texture3D => IFACE_TEXTURE_3D,
+    }
+}
+
 /// The `IUnknown` and `ID3D11DeviceChild` slots every D3D11 object shares.
 ///
 /// `Ok(None)` means "not one of those slots — the caller's own match decides".
@@ -463,6 +805,18 @@ pub(crate) fn dispatch_child_slots(
                 crate::guest_memory::write_u64(&mut *ctx.engine, ppv, this)?;
                 return Ok(Some(ctx.finish(S_OK)?));
             }
+            // A façade is one more interface of its device: `IUnknown` and the
+            // device's own ids lead back to the pointer the guest knows it by.
+            if matches!(
+                interface,
+                device::IFACE_DXGI_DEVICE | device::IFACE_VIDEO_DEVICE
+            ) && (iid == crate::host_com::IID_IUNKNOWN || answers_own_iid(IFACE_DEVICE, &iid))
+            {
+                let device = ctx.state.d3d11().device_of(this);
+                ctx.state.d3d11().add_ref(device);
+                crate::guest_memory::write_u64(&mut *ctx.engine, ppv, device)?;
+                return Ok(Some(ctx.finish(S_OK)?));
+            }
             // Every object answers `IUnknown`, and a device additionally answers
             // the `IDXGIDevice` ladder with a device-façade object whose
             // `GetAdapter` works. Any other IID is `E_NOINTERFACE`: WIE's tables
@@ -481,7 +835,7 @@ pub(crate) fn dispatch_child_slots(
             // answer without going back to the device.
             if device::is_dxgi_device_iid(&iid) {
                 if interface == IFACE_DEVICE {
-                    let object = device::create_dxgi_device(ctx)?;
+                    let object = device::create_dxgi_device(ctx, this)?;
                     return Ok(Some(hand_out(ctx, object, ppv)?));
                 }
                 if interface == device::IFACE_DXGI_DEVICE {
@@ -509,6 +863,36 @@ pub(crate) fn dispatch_child_slots(
                 if interface == device::IFACE_VIDEO_DEVICE {
                     ctx.state.d3d11().add_ref(this);
                     crate::guest_memory::write_u64(&mut *ctx.engine, ppv, this)?;
+                    return Ok(Some(ctx.finish(S_OK)?));
+                }
+            }
+            // Every resource is an `IDXGIResource` too. Its façade answers those
+            // ids itself, and any other one as the resource does.
+            if matches!(
+                interface,
+                IFACE_BUFFER | IFACE_TEXTURE_1D | IFACE_TEXTURE_2D | IFACE_TEXTURE_3D
+            ) && device::DXGI_RESOURCE_IIDS.contains(&iid)
+            {
+                let object = device::create_dxgi_resource(ctx, this)?;
+                return Ok(Some(hand_out(ctx, object, ppv)?));
+            }
+            if interface == device::IFACE_DXGI_RESOURCE {
+                let resource = ctx.state.d3d11().device_of(this);
+                let kind = ctx
+                    .state
+                    .d3d11()
+                    .resource(resource)
+                    .map(|record| resource_iface(record.kind));
+                let target = if device::DXGI_RESOURCE_IIDS.contains(&iid) {
+                    this
+                } else if kind.is_some_and(|kind| answers_own_iid(kind, &iid)) {
+                    resource
+                } else {
+                    0
+                };
+                if target != 0 {
+                    ctx.state.d3d11().add_ref(target);
+                    crate::guest_memory::write_u64(&mut *ctx.engine, ppv, target)?;
                     return Ok(Some(ctx.finish(S_OK)?));
                 }
             }
@@ -596,6 +980,7 @@ pub fn dispatch_d3d11(
         IFACE_DEVICE_CONTEXT => context::dispatch_context(ctx, slot)?,
         IFACE_COMMAND_LIST => context::dispatch_command_list(ctx, slot)?,
         device::IFACE_VIDEO_DEVICE => device::dispatch_video_device(ctx, slot)?,
+        device::IFACE_DXGI_RESOURCE => device::dispatch_dxgi_resource(ctx, slot)?,
         device::IFACE_VIDEO_PROCESSOR_ENUMERATOR => {
             device::dispatch_video_processor_enumerator(ctx, slot)?
         }
