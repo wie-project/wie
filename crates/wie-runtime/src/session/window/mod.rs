@@ -117,6 +117,17 @@ impl GuestHandle {
             .take_frame(wie_winapi::port::Hwnd::from(hwnd))
     }
 
+    /// Take the freshest published frame across every window, if any.
+    ///
+    /// The capture read: which window published is the guest's business — a
+    /// Qt app publishes from a composition chain bound to a window created
+    /// long after its first helper windows — so the capture cannot name an
+    /// HWND. Channel-only, like [`Self::take_frame`].
+    #[must_use]
+    pub fn take_latest_frame(&self) -> Option<wie_winapi::port::SurfaceFrame> {
+        self.present_channel.take_latest_frame()
+    }
+
     /// Whether at least one frame has been published for `hwnd`.
     #[must_use]
     pub fn has_frame(&self, hwnd: u64) -> bool {
@@ -130,6 +141,12 @@ impl GuestHandle {
         self.present_channel.first_frame_rev()
     }
 
+    /// Total frames published so far, across every window.
+    #[must_use]
+    pub fn published_frames(&self) -> u64 {
+        self.present_channel.published_frames()
+    }
+
     /// Whether `hwnd` is GPU-class — the guest created a D3D9 device or made a
     /// WGL context current on it (see `PresentAccess::mark_gpu_class`).
     ///
@@ -140,14 +157,6 @@ impl GuestHandle {
     pub fn gpu_class(&self, hwnd: u64) -> bool {
         self.present_channel
             .is_gpu_class(wie_winapi::port::Hwnd::from(hwnd))
-    }
-
-    /// Frames published but not yet taken — the presenter re-arms its redraw
-    /// when this is nonzero after a take (closing the publish gate's one
-    /// race). Lock-free.
-    #[must_use]
-    pub fn pending_frames(&self) -> u64 {
-        self.present_channel.pending_frames()
     }
 
     pub fn store_spare_buffer(&self, hwnd: u64, buffer: Vec<u32>) {
@@ -271,10 +280,19 @@ impl GuestHandle {
     pub fn visible_top_level_window(&self) -> Option<u64> {
         self.present_channel
             .mirror_windows(|windows| {
-                windows
+                let mut shown = windows
                     .iter()
                     .rev()
-                    .find(|w| w.parent == wie_winapi::port::Hwnd::NULL && w.visible)
+                    .filter(|w| w.parent == wie_winapi::port::Hwnd::NULL && w.visible);
+                let newest = shown.clone().next();
+                // A tooltip or a menu is newer than its window, but not where
+                // the attention goes.
+                shown
+                    .find(|w| {
+                        let frame = wie_winapi::port::FrameStyle::from_guest_style(w.style);
+                        frame.decorated || frame.resizable
+                    })
+                    .or(newest)
                     .map(|w| w.handle.as_u64())
             })
             .flatten()
@@ -504,6 +522,20 @@ impl GuestHandle {
         })?
     }
 
+    /// The frame the host draws for the guest window `hwnd`: what its style asks
+    /// for, without the title bar when the guest draws its own. Channel-only.
+    #[must_use]
+    pub fn window_frame(&self, hwnd: u64) -> Option<wie_winapi::port::FrameStyle> {
+        let target = wie_winapi::port::Hwnd::from(hwnd);
+        self.present_channel.mirror_windows(|windows| {
+            windows.iter().find(|w| w.handle == target).map(|w| {
+                let mut frame = wie_winapi::port::FrameStyle::from_guest_style(w.style);
+                frame.decorated &= !w.guest_frame;
+                frame
+            })
+        })?
+    }
+
     /// Whether the guest has asked for the host pointer to be hidden — its
     /// `SetCursor(NULL)` (SDL2's hide path) or a negative `ShowCursor`
     /// display count, composed across the guest's threads by the WinAPI side.
@@ -516,6 +548,19 @@ impl GuestHandle {
     #[must_use]
     pub fn cursor_hidden(&self) -> bool {
         self.present_channel.cursor_hidden()
+    }
+
+    /// The `IDC_*` id of the cursor the guest last selected. Channel-only.
+    #[must_use]
+    pub fn cursor_id(&self) -> u32 {
+        self.present_channel.cursor_id()
+    }
+
+    /// Take the guest's pending minimize / maximize / restore requests, oldest
+    /// first. Channel-only.
+    #[must_use]
+    pub fn take_show_requests(&self) -> Vec<(Hwnd, wie_winapi::port::HostShow)> {
+        self.present_channel.take_show_requests()
     }
 
     /// Update one virtual key's pressed state in the guest keyboard-state
@@ -800,7 +845,7 @@ impl GuestHandle {
     }
 
     /// Set the wake callback — called when a new frame is published.
-    pub fn set_wake(&self, cb: Box<dyn Fn() + Send>) {
+    pub fn set_wake(&self, cb: wie_winapi::port::WakeCallback) {
         if let Some(mut state) = self.lock_state() {
             state.present().wake = Some(cb);
         }
@@ -848,6 +893,14 @@ impl GuestHandle {
     pub fn set_message_box_bridge(&self, cb: wie_winapi::port::MessageBoxBridge) {
         if let Some(mut state) = self.lock_state() {
             state.present().message_box_bridge = Some(cb);
+        }
+    }
+
+    /// Set the host alert for `TaskDialogIndirect`; the same contract as
+    /// [`Self::set_message_box_bridge`].
+    pub fn set_task_dialog_bridge(&self, cb: wie_winapi::port::TaskDialogBridge) {
+        if let Some(mut state) = self.lock_state() {
+            state.present().task_dialog_bridge = Some(cb);
         }
     }
 
@@ -960,27 +1013,17 @@ impl GuestHandle {
         state.sync_window_mirror();
     }
 
-    /// Consume a pending guest-requested host-window geometry change, if any.
+    /// Take the pending guest-requested host-window geometry changes:
+    /// `(hwnd, (x, y, width, height))`, screen coordinates, at most one per
+    /// window.
     ///
-    /// `SetWindowPlacement` (guest thread) records `(x, y, width, height)` in
-    /// screen coordinates here when the applied rcNormalPosition differs from
-    /// the current rect, along with the hwnd it was applied to — so with
-    /// multiple top-levels the host applies the move to the matching winit
-    /// window, not always the primary one. The host presenter applies it and
-    /// calls this to clear the slot; `None` when no move is pending. Mirrors
-    /// the [`Self::resize_window`] seam — geometry flows guest → host through
-    /// the shared `WinApiState`, applied on the event-loop thread.
-    ///
-    /// Wave 2 Step 2 note: legitimately still takes the big `WinApiState`
-    /// lock — this CONSUMES a slot (take), which a read-only mirror can't
-    /// express, and it fires once per guest-requested move, not per frame.
+    /// Takes the big `WinApiState` lock: this consumes, which the read-only
+    /// mirror cannot express, and it runs once per wake, not per frame.
     #[must_use]
-    pub fn take_host_geometry_request(&self) -> Option<(u64, i32, i32, i32, i32)> {
-        let mut state = self.lock_state()?;
-        let window_state = state.window_state();
-        let rect = window_state.host_geometry_request.take()?;
-        let hwnd = window_state.host_geometry_hwnd.take()?;
-        Some((hwnd, rect.0, rect.1, rect.2, rect.3))
+    pub fn take_host_geometry_requests(&self) -> Vec<(u64, wie_winapi::port::HostRect)> {
+        self.lock_state()
+            .map(|mut state| core::mem::take(&mut state.window_state().host_geometry_requests))
+            .unwrap_or_default()
     }
 }
 

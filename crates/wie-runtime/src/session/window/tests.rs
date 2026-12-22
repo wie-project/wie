@@ -23,7 +23,7 @@ fn window_menu_items_cache_invalidates_on_dirty() {
     };
     let mut winapi_state = crate::memory::default_winapi_state(
         &DEFAULT_LAYOUT,
-        Arc::new(Vec::new()),
+        Arc::default(),
         &process,
         wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
         0,
@@ -137,7 +137,7 @@ fn menu_node_state_reflects_guest_enable_check_mutations() {
     };
     let mut winapi_state = crate::memory::default_winapi_state(
         &DEFAULT_LAYOUT,
-        Arc::new(Vec::new()),
+        Arc::default(),
         &process,
         wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
         0,
@@ -246,7 +246,7 @@ fn window_menu_items_prefers_the_focused_windows_menu() {
     };
     let mut winapi_state = crate::memory::default_winapi_state(
         &DEFAULT_LAYOUT,
-        Arc::new(Vec::new()),
+        Arc::default(),
         &process,
         wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
         0,
@@ -368,11 +368,11 @@ fn window_menu_items_prefers_the_focused_windows_menu() {
     );
 }
 
-/// `take_host_geometry_request` reads the guest-set pending geometry —
+/// `take_host_geometry_requests` reads the guest-set pending geometry —
 /// target hwnd + rect — and clears the slot (the SetWindowPlacement
 /// host-forwarding seam).
 #[test]
-fn take_host_geometry_request_reads_and_clears_the_pending_slot() {
+fn take_host_geometry_requests_reads_and_clears_the_pending_requests() {
     let process = wie_pe::ProcessIdentity {
         module_file_name: "placement.exe".to_owned(),
         module_path: r"C:\App\placement.exe".to_owned(),
@@ -381,7 +381,7 @@ fn take_host_geometry_request_reads_and_clears_the_pending_slot() {
     };
     let mut winapi_state = crate::memory::default_winapi_state(
         &DEFAULT_LAYOUT,
-        Arc::new(Vec::new()),
+        Arc::default(),
         &process,
         wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
         0,
@@ -389,8 +389,8 @@ fn take_host_geometry_request_reads_and_clears_the_pending_slot() {
     .expect("winapi state");
     {
         let window_state = winapi_state.window_state();
-        window_state.host_geometry_request = Some((20, 30, 200, 100));
-        window_state.host_geometry_hwnd = Some(0x200);
+        window_state.host_geometry_requests =
+            vec![(0x200, (20, 30, 200, 100)), (0x201, (5, 6, 70, 80))];
     }
     let __state_arc = Arc::new(Mutex::new(winapi_state));
     let __present_channel = {
@@ -408,14 +408,14 @@ fn take_host_geometry_request_reads_and_clears_the_pending_slot() {
     };
 
     assert_eq!(
-        handle.take_host_geometry_request(),
-        Some((0x200, 20, 30, 200, 100)),
+        handle.take_host_geometry_requests(),
+        [(0x200, (20, 30, 200, 100)), (0x201, (5, 6, 70, 80))],
         "the pending geometry must be handed to the host presenter, tagged \
          with the window it targets"
     );
     assert_eq!(
-        handle.take_host_geometry_request(),
-        None,
+        handle.take_host_geometry_requests(),
+        [],
         "take clears the slot so a stale move is never re-applied"
     );
 }
@@ -435,7 +435,7 @@ fn window_at_in_hit_tests_the_named_top_level_subtree() {
     };
     let mut winapi_state = crate::memory::default_winapi_state(
         &DEFAULT_LAYOUT,
-        Arc::new(Vec::new()),
+        Arc::default(),
         &process,
         wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
         0,
@@ -546,7 +546,7 @@ fn focus_window_reflects_the_guest_focus_handle() {
     };
     let mut winapi_state = crate::memory::default_winapi_state(
         &DEFAULT_LAYOUT,
-        Arc::new(Vec::new()),
+        Arc::default(),
         &process,
         wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
         0,
@@ -608,7 +608,7 @@ fn visible_top_level_window_skips_the_hidden_sdl_helper() {
     };
     let mut winapi_state = crate::memory::default_winapi_state(
         &DEFAULT_LAYOUT,
-        Arc::new(Vec::new()),
+        Arc::default(),
         &process,
         wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
         0,
@@ -694,7 +694,7 @@ fn focused_top_level_ascends_to_the_parentless_ancestor() {
     };
     let mut winapi_state = crate::memory::default_winapi_state(
         &DEFAULT_LAYOUT,
-        Arc::new(Vec::new()),
+        Arc::default(),
         &process,
         wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
         0,
@@ -789,7 +789,7 @@ fn resize_window_erases_background_of_the_resized_window() {
     };
     let mut winapi_state = crate::memory::default_winapi_state(
         &DEFAULT_LAYOUT,
-        Arc::new(Vec::new()),
+        Arc::default(),
         &process,
         wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
         0,
@@ -881,7 +881,7 @@ fn set_drop_files_maps_host_paths_to_guest_paths() {
     };
     let mut winapi_state = crate::memory::default_winapi_state(
         &DEFAULT_LAYOUT,
-        Arc::new(Vec::new()),
+        Arc::default(),
         &process,
         wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
         0,
@@ -946,7 +946,7 @@ fn set_drop_files_returns_zero_when_nothing_maps() {
     };
     let mut winapi_state = crate::memory::default_winapi_state(
         &DEFAULT_LAYOUT,
-        Arc::new(Vec::new()),
+        Arc::default(),
         &process,
         wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
         0,
@@ -1002,7 +1002,7 @@ fn z_snapshot_reads_rev_and_order_under_one_lock() {
     };
     let mut winapi_state = crate::memory::default_winapi_state(
         &DEFAULT_LAYOUT,
-        Arc::new(Vec::new()),
+        Arc::default(),
         &process,
         wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
         0,
@@ -1061,7 +1061,7 @@ fn handle_with_stats() -> (GuestHandle, Arc<crate::mt_runtime::LockWaitStats>) {
     };
     let winapi_state = crate::memory::default_winapi_state(
         &DEFAULT_LAYOUT,
-        Arc::new(Vec::new()),
+        Arc::default(),
         &process,
         wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
         0,
@@ -1154,7 +1154,7 @@ fn handle_with_seeded_mirror() -> (GuestHandle, u64, u64) {
     };
     let mut winapi_state = crate::memory::default_winapi_state(
         &DEFAULT_LAYOUT,
-        Arc::new(Vec::new()),
+        Arc::default(),
         &process,
         wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
         0,
