@@ -38,9 +38,10 @@
 //! * `connect` on an already-`bind`-ed TCP socket fails with `WSAEINVAL` —
 //!   `std::net` cannot connect a socket that was materialised as a listener.
 //! * `send` and the overlapped receives keep their synchronous contract even on
-//!   a non-blocking socket: they wait instead of answering `WSAEWOULDBLOCK`.
-//! * `exceptfds` in `select` and `POLLPRI` in `WSAPoll` are never reported
-//!   ready: out-of-band data needs `sockatmark`, which is host FFI.
+//!   a non-blocking socket: they wait instead of answering `WSAEWOULDBLOCK`. A
+//!   `send` to a full buffer waits with the WinAPI lock held.
+//! * `exceptfds` in `select` reports only a failed `connect`, and `POLLPRI` in
+//!   `WSAPoll` nothing: out-of-band data needs `sockatmark`, which is host FFI.
 //! * `getaddrinfo` resolves through the host resolver with `ToSocketAddrs`;
 //!   service *names* ("http") are not mapped (numeric ports only), and the
 //!   result chain is one guest-heap block so `freeaddrinfo` frees one chunk.
@@ -61,9 +62,8 @@ use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener,
     TcpStream, ToSocketAddrs, UdpSocket,
 };
-use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use foldhash::HashMapExt;
@@ -76,9 +76,11 @@ use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 mod connect;
+mod wait;
 mod watch;
 
 use connect::ConnectAttempt;
+use wait::{Before, Look, SocketWait};
 use watch::{SocketWatch, WATCHED_EVENTS};
 
 /// `AF_UNSPEC` (ws2def.h) — "any family" in `getaddrinfo` hints.
@@ -101,6 +103,8 @@ const SOL_SOCKET: i32 = 0xffff;
 const IPPROTO_IPV6: i32 = 41;
 /// `FD_SETSIZE` (winsock2.h).
 const FD_SETSIZE: usize = 64;
+/// `offsetof(fd_set, fd_array)`: a `SOCKET` is 8 bytes on x64 and aligned so.
+const FD_ARRAY_OFFSET: u64 = 8;
 /// `INVALID_SOCKET` — `(SOCKET)(~0)` (winsock2.h).
 const INVALID_SOCKET: u64 = u64::MAX;
 /// `SOCKET_ERROR` — `-1`, sign-extended to the register width.
@@ -123,12 +127,6 @@ const MAX_DATAGRAM: usize = 65_507;
 const FIONBIO_32: u32 = 0x8004_667E;
 /// `FIONBIO` (winsock2.h), 64-bit `u_long` width — what a Win64 guest passes.
 const FIONBIO_64: u32 = 0x8008_667E;
-/// First poll period of the `select`/`WSAPoll` wait loop.
-const SELECT_POLL_PERIOD: Duration = Duration::from_micros(250);
-/// Largest `select` poll period; the loop starts at [`SELECT_POLL_PERIOD`] and
-/// backs off to this so an idle wait costs a handful of wakeups per second
-/// without adding visible latency to a reply that arrives mid-wait.
-const SELECT_POLL_MAX: Duration = Duration::from_millis(8);
 
 // Socket options this module acts on (winsock2.h / ws2ipdef.h).
 /// `TCP_NODELAY` at `IPPROTO_TCP` — applied with `TcpStream::set_nodelay`.
@@ -177,8 +175,6 @@ const FD_CLOSE_BIT: usize = 5;
 const FD_CONNECT_BIT: usize = 4;
 /// `FD_MAX_EVENTS` — the width of `WSANETWORKEVENTS::iErrorCode`.
 const FD_MAX_EVENTS: usize = 10;
-/// Upper bound on one park of a blocking `connect`; the wake ends it early.
-const CONNECT_PARK_SLICE: Duration = Duration::from_millis(50);
 /// `WSANETWORKEVENTS` size on x64: `long lNetworkEvents` + one `int` per event.
 const WSANETWORKEVENTS_SIZE: u64 = 4 + 4 * 10;
 
@@ -250,6 +246,9 @@ pub struct Ws2State {
     next_lookup: u64,
     /// The `inet_ntoa` static buffer (16 bytes, allocated on first use).
     ntoa_buf: u64,
+    /// The calls that are parked until one of their sockets is ready, by guest
+    /// thread and stack pointer.
+    waits: foldhash::HashMap<(u32, u64), SocketWait>,
 }
 
 /// One open `WSALookupServiceBegin` query against the NLA provider.
@@ -340,6 +339,7 @@ impl Default for Ws2State {
             lookups: foldhash::HashMap::new(),
             next_lookup: LOOKUP_HANDLE_BASE,
             ntoa_buf: 0,
+            waits: foldhash::HashMap::new(),
         }
     }
 }
@@ -421,6 +421,7 @@ impl Ws2State {
             attempt.set_event(None);
         }
         self.transfers.remove(&handle);
+        self.wake_waits(handle);
         self.sockets.remove(&handle).is_some()
     }
 
@@ -480,6 +481,7 @@ impl Ws2State {
         match (outcome, self.sockets.get_mut(&handle)) {
             (Ok(stream), Some(slot @ HostSocket::Unbound { .. })) => {
                 *slot = HostSocket::TcpStream(stream);
+                self.wake_waits(handle);
                 0
             }
             // A `bind` replaced the socket while the attempt ran.
@@ -518,6 +520,14 @@ impl Ws2State {
     /// because Windows lets a guest collect the outcome either way.
     fn take_connect_outcome(&mut self, handle: u64) -> Option<u32> {
         self.modes.get_mut(&handle)?.connect_outcome.take()
+    }
+
+    /// Whether a non-blocking `connect` failed and the guest has not read why.
+    fn connect_failed(&self, handle: u64) -> bool {
+        self.modes
+            .get(&handle)
+            .and_then(|mode| mode.connect_outcome)
+            .is_some_and(|code| code != 0)
     }
 
     /// Take the network events that occurred since the last
@@ -834,7 +844,8 @@ fn write_guest_sockaddr(
     Ok(Ok(()))
 }
 
-/// Read the socket handles of a guest `fd_set` (u32 count + u64 array).
+/// Read the socket handles of a guest `fd_set` (u32 count, then a u64 array at
+/// [`FD_ARRAY_OFFSET`]).
 /// A NULL pointer is an empty set (Windows accepts NULL `fd_set` pointers).
 fn read_fd_set(engine: &mut dyn wie_cpu::CpuEngine, va: u64) -> Result<Vec<u64>> {
     if va == 0 {
@@ -846,7 +857,7 @@ fn read_fd_set(engine: &mut dyn wie_cpu::CpuEngine, va: u64) -> Result<Vec<u64>>
     let mut socks = Vec::with_capacity(count);
     for i in 0..count {
         let entry_va = va
-            .wrapping_add(4)
+            .wrapping_add(FD_ARRAY_OFFSET)
             .wrapping_add(u64::try_from(i).unwrap_or(0).wrapping_mul(8));
         socks.push(read_u64(engine, entry_va)?);
     }
@@ -862,7 +873,7 @@ fn write_fd_set(engine: &mut dyn wie_cpu::CpuEngine, va: u64, socks: &[u64]) -> 
     write_u32(engine, va, u32::try_from(socks.len()).unwrap_or(0))?;
     for (i, s) in socks.iter().enumerate() {
         let entry_va = va
-            .wrapping_add(4)
+            .wrapping_add(FD_ARRAY_OFFSET)
             .wrapping_add(u64::try_from(i).unwrap_or(0).wrapping_mul(8));
         write_u64(engine, entry_va, *s)?;
     }
@@ -916,11 +927,6 @@ fn probe_events(winsock: &mut Ws2State, handle: u64, events: u16) -> u16 {
     }
     winsock.sockets.insert(handle, socket);
     ready & (events | POLLERR | POLLHUP | POLLNVAL)
-}
-
-/// Whether a socket is readable — the `select` `readfds` question.
-fn socket_readable(winsock: &mut Ws2State, handle: u64) -> bool {
-    (probe_events(winsock, handle, POLLIN) & POLLIN) != 0
 }
 
 /// Whether a socket is writable — the `select` `writefds` question.
@@ -1018,8 +1024,16 @@ fn datagram_recv_from(
     }
 }
 
-/// Readiness of a listener: a non-blocking `accept` that parks the connection.
+/// Readiness of a listener: a non-blocking `accept` that parks the connection,
+/// or one that is parked already.
 fn listener_read_ready(listener: &mut TcpListener, winsock: &mut Ws2State, handle: u64) -> u16 {
+    if winsock
+        .pending_accepts
+        .get(&handle)
+        .is_some_and(|queue| !queue.is_empty())
+    {
+        return POLLIN;
+    }
     if listener.set_nonblocking(true).is_err() {
         return 0;
     }
@@ -1292,22 +1306,26 @@ pub fn dispatch_ws2(
 ) -> Result<Option<WinApiHandlerResult>> {
     settle_connects(ctx.engine, ctx.state);
     let socket = ctx.engine.read_rcx()?;
+    let receives = RECEIVING_CALLS
+        .iter()
+        .any(|call| name.eq_ignore_ascii_case(call));
+    if receives && matches!(wait::before_receive(ctx, name, socket)?, Before::TimedOut) {
+        return finish_wsa_error(ctx.engine, ctx.state, WSAETIMEDOUT).map(Some);
+    }
     let result = crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name);
     if ctx.state.ws2().event_selections.contains_key(&socket) {
         // The call may have been the one that gave the socket its host object.
         start_watch(ctx.state, socket);
-        if RE_ENABLING_CALLS
-            .iter()
-            .any(|call| name.eq_ignore_ascii_case(call))
-        {
+        if receives {
             ctx.state.ws2().rearm_watch(socket);
         }
     }
     result
 }
 
-/// The calls after which Winsock reports `FD_READ` / `FD_ACCEPT` again.
-const RE_ENABLING_CALLS: [&str; 5] = ["recv", "recvfrom", "wsarecv", "wsarecvfrom", "accept"];
+/// The calls that take what arrived at a socket. After one of them Winsock
+/// reports `FD_READ` / `FD_ACCEPT` again.
+const RECEIVING_CALLS: [&str; 5] = ["recv", "recvfrom", "wsarecv", "wsarecvfrom", "accept"];
 
 /// Start the host watch behind `socket`'s `WSAEventSelect`, once the socket has
 /// a host object to watch.
@@ -1321,18 +1339,17 @@ fn start_watch(state: &mut WinApiState, socket: u64) {
     else {
         return;
     };
-    let (descriptor, listener) = match winsock.sockets.get(&socket) {
-        Some(HostSocket::TcpStream(stream)) => (stream.try_clone().map(OwnedFd::from), false),
-        Some(HostSocket::TcpListener(listener)) => (listener.try_clone().map(OwnedFd::from), true),
-        Some(HostSocket::Udp(datagram)) => (datagram.try_clone().map(OwnedFd::from), false),
-        Some(HostSocket::Unbound { .. }) | None => return,
+    let Some(host) = winsock.sockets.get(&socket) else {
+        return;
     };
+    let Some(descriptor) = host.duplicate() else {
+        return;
+    };
+    let listener = matches!(host, HostSocket::TcpListener(_));
     let Some(object) = event_object(state, event) else {
         return;
     };
-    let pool_wake = crate::kernel32::os_floor::threadpool_waker(state);
-    let started =
-        descriptor.and_then(|fd| SocketWatch::start(fd, listener, mask, object, pool_wake));
+    let started = descriptor.and_then(|fd| SocketWatch::start(fd, listener, mask, object));
     match started {
         Ok(watch) => {
             if let Some(selection) = state.ws2().event_selections.get_mut(&socket) {
@@ -1517,6 +1534,7 @@ fn handle_bind(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
                     match bound {
                         Ok(host) => {
                             *slot = host;
+                            winsock.wake_waits(socket);
                             (0, 0)
                         }
                         Err(code) => (SOCKET_ERROR, code),
@@ -1592,8 +1610,9 @@ fn handle_accept(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
                         }
                         (handle, 0)
                     }
-                    // The mode is applied per call, as in [`stream_recv`]: a
-                    // blocking `accept` parks with the WinAPI lock held.
+                    // The mode is applied per call, as in [`stream_recv`]. A
+                    // blocking `accept` finds its connection above:
+                    // [`wait::before_receive`] waited for it.
                     None => match listener
                         .set_nonblocking(nonblocking)
                         .and_then(|()| listener.accept())
@@ -1729,7 +1748,7 @@ fn connect_stream(state: &mut WinApiState, socket: u64, peer: SocketAddr) -> Res
         crate::pthread::PtPark {
             queue: Arc::clone(&attempt.wake),
             observed,
-            slice: CONNECT_PARK_SLICE,
+            deadline: None,
         },
     );
     Err(crate::WinApiControlSignal::HostPark {
@@ -2396,75 +2415,68 @@ fn handle_ioctlsocket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
 /// `int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
 ///             const struct timeval *timeout)`
 ///
-/// One non-consuming probe ([`probe_events`]) per candidate socket, repeated
-/// until something is ready or the timeout expires. The wait starts at
-/// [`SELECT_POLL_PERIOD`] and doubles up to [`SELECT_POLL_MAX`], so a parked
-/// select costs a few wakeups per second while still noticing a reply within
-/// 8 ms; a NULL `timeout` waits forever, as Winsock specifies. The result
-/// `fd_set`s are rewritten in place with the ready handles and the ready count
-/// returned.
+/// One non-consuming probe ([`probe_events`]) per candidate socket. If none is
+/// ready the thread parks until the watcher thread has news of one, and the
+/// call looks again; a NULL `timeout` waits forever, as Winsock specifies. The
+/// result `fd_set`s are rewritten in place with the ready handles and the ready
+/// count returned.
 ///
-/// `exceptfds` is drained of its matches but never reports one: out-of-band
-/// data needs `sockatmark`, which this crate cannot call. Reporting the set as
-/// not-ready is the honest answer — the guest's own `recv(MSG_OOB)` surfaces
-/// the truth.
+/// `exceptfds` reports a non-blocking `connect` that failed, and nothing else:
+/// out-of-band data needs `sockatmark`, which this crate cannot call. The
+/// guest's own `recv(MSG_OOB)` surfaces the truth.
 fn handle_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _nfds = ctx.engine.read_rcx()?;
+    let readfds_va = ctx.engine.read_rdx()?;
+    let writefds_va = ctx.engine.read_r8()?;
+    let exceptfds_va = ctx.engine.read_r9()?;
+    let timeout_va = arg(ctx.engine, 4)?;
+
+    let read_candidates = read_fd_set(ctx.engine, readfds_va)?;
+    let write_candidates = read_fd_set(ctx.engine, writefds_va)?;
+    let except_candidates = read_fd_set(ctx.engine, exceptfds_va)?;
+    let timeout = read_select_timeout(ctx.engine, timeout_va)?;
+    let look = Look::begin(ctx)?;
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let _nfds = engine.read_rcx()?;
-    let readfds_va = engine.read_rdx()?;
-    let writefds_va = engine.read_r8()?;
-    let _exceptfds_va = engine.read_r9()?;
-    let timeout_va = arg(engine, 4)?;
-
-    let read_candidates = read_fd_set(engine, readfds_va)?;
-    let write_candidates = read_fd_set(engine, writefds_va)?;
-    let timeout = read_select_timeout(engine, timeout_va)?;
-    let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
-
-    let mut period = SELECT_POLL_PERIOD;
-    let (ready_reads, ready_writes) = loop {
-        settle_connects(engine, state);
-        let (read_ready, write_ready) = {
-            let winsock = state.ws2();
-            (
-                read_candidates
-                    .iter()
-                    .copied()
-                    .filter(|h| socket_readable(winsock, *h))
-                    .collect::<Vec<u64>>(),
-                write_candidates
-                    .iter()
-                    .copied()
-                    .filter(|h| socket_writable(winsock, *h))
-                    .collect::<Vec<u64>>(),
-            )
-        };
-        if !read_ready.is_empty() || !write_ready.is_empty() {
-            break (read_ready, write_ready);
-        }
-        // A zero timeout is a pure poll: one round, then report not-ready.
-        if timeout.is_some_and(|t| t.is_zero()) {
-            break (Vec::new(), Vec::new());
-        }
-        std::thread::sleep(period);
-        period = period.saturating_mul(2).min(SELECT_POLL_MAX);
-        if let Some(deadline) = deadline
-            && Instant::now() >= deadline
+    let winsock = state.ws2();
+    let ready_reads: Vec<u64> = read_candidates
+        .iter()
+        .copied()
+        .filter(|socket| winsock.is_readable(*socket))
+        .collect();
+    let ready_writes: Vec<u64> = write_candidates
+        .iter()
+        .copied()
+        .filter(|socket| socket_writable(winsock, *socket))
+        .collect();
+    let failed: Vec<u64> = except_candidates
+        .iter()
+        .copied()
+        .filter(|socket| winsock.connect_failed(*socket))
+        .collect();
+    if ready_reads.is_empty() && ready_writes.is_empty() && failed.is_empty() {
+        let sockets = [read_candidates, write_candidates, except_candidates].concat();
+        // Closed while the call waited for it, or never one.
+        if sockets
+            .iter()
+            .any(|socket| !winsock.sockets.contains_key(socket))
         {
-            break (Vec::new(), Vec::new());
+            return finish_wsa_error(engine, state, WSAENOTSOCK);
         }
-    };
+        if let Some(park) = look.park(state, sockets, timeout) {
+            return Err(park);
+        }
+    }
 
     write_fd_set(engine, readfds_va, &ready_reads)?;
     write_fd_set(engine, writefds_va, &ready_writes)?;
-    // A socket ready in both sets counts once (Windows semantics).
-    let mut count = u64::try_from(ready_writes.len()).unwrap_or(0);
-    for h in &ready_reads {
-        if !ready_writes.contains(h) {
-            count = count.saturating_add(1);
-        }
-    }
+    write_fd_set(engine, exceptfds_va, &failed)?;
+    // A socket ready in several sets counts once (Windows semantics).
+    let ready: foldhash::HashSet<u64> = [ready_reads, ready_writes, failed]
+        .into_iter()
+        .flatten()
+        .collect();
+    let count = u64::try_from(ready.len()).unwrap_or(0);
     finish(engine, count)
 }
 
@@ -2488,13 +2500,12 @@ struct PollEntry {
 /// and counts towards the return value.
 fn handle_wsa_poll(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
     let arr_va = engine.read_rcx()?;
     let count = usize::try_from(low_u32(engine.read_rdx()?, "WSAPoll fds")?).unwrap_or(0);
     let timeout_ms =
         i32::try_from(low_u32(engine.read_r8()?, "WSAPoll timeout")?).context("WSAPoll timeout")?;
     if arr_va == 0 {
-        return finish_wsa_error(engine, state, WSAEINVAL);
+        return finish_wsa_error(engine, ctx.state, WSAEINVAL);
     }
     let mut entries = Vec::with_capacity(count.min(FD_SETSIZE));
     for i in 0..count.min(FD_SETSIZE) {
@@ -2507,36 +2518,21 @@ fn handle_wsa_poll(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
         });
     }
 
-    let deadline = if timeout_ms < 0 {
-        None
-    } else {
-        Instant::now().checked_add(Duration::from_millis(u64::from(
-            u32::try_from(timeout_ms).unwrap_or(0),
-        )))
-    };
-
-    let mut period = SELECT_POLL_PERIOD;
-    let revents = loop {
-        settle_connects(engine, state);
-        let observed = {
-            let winsock = state.ws2();
-            entries
-                .iter()
-                .map(|entry| probe_events(winsock, entry.fd, entry.events))
-                .collect::<Vec<u16>>()
-        };
-        let any_ready = observed.iter().any(|bits| *bits != 0);
-        if any_ready || timeout_ms == 0 {
-            break observed;
+    let timeout = u64::try_from(timeout_ms).ok().map(Duration::from_millis);
+    let look = Look::begin(ctx)?;
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let winsock = state.ws2();
+    let revents: Vec<u16> = entries
+        .iter()
+        .map(|entry| probe_events(winsock, entry.fd, entry.events))
+        .collect();
+    if revents.iter().all(|bits| *bits == 0) {
+        let sockets = entries.iter().map(|entry| entry.fd).collect();
+        if let Some(park) = look.park(state, sockets, timeout) {
+            return Err(park);
         }
-        std::thread::sleep(period);
-        period = period.saturating_mul(2).min(SELECT_POLL_MAX);
-        if let Some(deadline) = deadline
-            && Instant::now() >= deadline
-        {
-            break vec![0_u16; entries.len()];
-        }
-    };
+    }
 
     let mut ready_count = 0_u64;
     for (entry, bits) in entries.iter().zip(revents.iter()) {
@@ -4338,6 +4334,8 @@ mod tests {
 
     use wie_cpu::{CpuEngine, IcedCpu};
 
+    use std::time::Instant;
+
     use super::*;
     use crate::test_support::{test_engine, test_state};
 
@@ -4732,7 +4730,7 @@ mod tests {
 
         // select(readfds = {receiver}, no write set, 60 s timeout).
         drop(write_u32(&mut engine, SCRATCH, 1));
-        drop(write_u64(&mut engine, SCRATCH + 4, receiver));
+        drop(write_u64(&mut engine, SCRATCH + FD_ARRAY_OFFSET, receiver));
         // The first datagram a process receives can cost seconds on macOS —
         // the packet filter classifies the binary before it lets loopback UDP
         // through, and the same exchange costs microseconds afterwards. The
@@ -4750,7 +4748,7 @@ mod tests {
             "the ready fd_set keeps the receiver"
         );
         assert_eq!(
-            read_u64(&mut engine, SCRATCH + 4).expect("fd"),
+            read_u64(&mut engine, SCRATCH + FD_ARRAY_OFFSET).expect("fd"),
             receiver,
             "the parked socket stays in the set"
         );
@@ -4765,13 +4763,103 @@ mod tests {
         assert_eq!(&echoed, b"hi", "the parked datagram must be redelivered");
     }
 
+    /// Run a call that has to park, and hand out what the runtime would sleep on.
+    fn park(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> crate::pthread::PtPark {
+        let error = dispatch_once(engine, state, name).expect_err("nothing is ready");
+        assert!(parked(&error), "{error:#}");
+        let tid = state.current_tid();
+        state.pthread().parks.remove(&tid).expect("a park")
+    }
+
+    fn woken(park: &crate::pthread::PtPark) -> bool {
+        eventually(|| park.queue.observe() != park.observed)
+    }
+
+    /// `select`, `accept` and `recv` wait outside the handler, so another thread
+    /// can make calls meanwhile: here, the one that ends the wait.
+    #[test]
+    fn blocking_calls_park_until_their_socket_is_ready_or_closed() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (engine, state) = (&mut engine, &mut state);
+        let listener = new_socket(engine, state, 2, 1);
+        write_sockaddr_in(engine, SCRATCH, 0, [127, 0, 0, 1]);
+        write_args(engine, [listener, SCRATCH, SOCKADDR_IN_SIZE, 0]);
+        assert_eq!(dispatch(engine, state, "bind"), 0);
+        let (port, _) = bound_port(engine, state, listener);
+
+        let select = |engine: &mut IcedCpu| {
+            drop(write_u32(engine, SCRATCH, 1));
+            drop(write_u64(engine, SCRATCH + FD_ARRAY_OFFSET, listener));
+            write_args(engine, [0, SCRATCH, 0, 0]);
+            write_stack_args(engine, &[0]);
+        };
+        select(engine);
+        let wait = park(engine, state, "select");
+        assert_eq!(wait.deadline, None, "no timeout");
+        assert_eq!(wait.queue.observe(), wait.observed, "nobody connected");
+        let mut peer = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        assert!(woken(&wait), "the connection ends the wait");
+        for _ in 0..2 {
+            select(engine);
+            let ready = dispatch_once(engine, state, "select").expect("ready");
+            assert_eq!(ready, 1, "and stays there until it is accepted");
+        }
+
+        write_args(engine, [listener, 0, 0, 0]);
+        let stream = dispatch_once(engine, state, "accept").expect("accepts it");
+        assert_ne!(stream, INVALID_SOCKET);
+        let first = park(engine, state, "accept");
+
+        write_args(engine, [stream, SCRATCH, 8, 0]);
+        let wait = park(engine, state, "recv");
+        peer.write_all(b"hi").expect("send");
+        assert!(woken(&wait), "the bytes end the wait");
+        assert_eq!(dispatch_once(engine, state, "recv").expect("reads"), 2);
+
+        let wait = park(engine, state, "recv");
+        // Another thread's call: this one's stack stays as it is.
+        let stack = engine.read_rsp().expect("rsp");
+        write_args(engine, [stream, 0, 0, 0]);
+        assert_eq!(dispatch(engine, state, "closesocket"), 0);
+        engine.write_rsp(stack).expect("rsp");
+        assert!(woken(&wait), "closing the socket ends the wait");
+        assert_eq!(first.queue.observe(), first.observed, "of that one only");
+        write_args(engine, [stream, SCRATCH, 8, 0]);
+        let closed = dispatch_once(engine, state, "recv").expect("answers");
+        assert_eq!(
+            (closed, state.process.last_error),
+            (SOCKET_ERROR, WSAENOTSOCK)
+        );
+        assert!(state.ws2().waits.is_empty());
+    }
+
+    /// `SO_RCVTIMEO` counts from the call, not from each look.
+    #[test]
+    fn a_blocking_receive_gives_up_after_its_timeout() {
+        const TIMEOUT: Duration = Duration::from_millis(30);
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let socket = bind_udp_loopback(&mut engine, &mut state);
+        let Some(HostSocket::Udp(host)) = state.ws2().sockets.get(&socket) else {
+            panic!("a bound datagram socket");
+        };
+        host.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+        write_args(&mut engine, [socket, SCRATCH, 8, 0]);
+        let started = Instant::now();
+        assert_eq!(dispatch(&mut engine, &mut state, "recv"), SOCKET_ERROR);
+        assert!(started.elapsed() >= TIMEOUT);
+        assert_eq!(state.process.last_error, WSAETIMEDOUT);
+        assert!(state.ws2().waits.is_empty());
+    }
+
     #[test]
     fn test_select_with_zero_timeout_is_a_pure_poll() {
         let mut engine = test_engine();
         let mut state = test_state();
         let receiver = bind_udp_loopback(&mut engine, &mut state);
         drop(write_u32(&mut engine, SCRATCH, 1));
-        drop(write_u64(&mut engine, SCRATCH + 4, receiver));
+        drop(write_u64(&mut engine, SCRATCH + FD_ARRAY_OFFSET, receiver));
         drop(write_u32(&mut engine, SCRATCH_ALT, 0));
         drop(write_u32(&mut engine, SCRATCH_ALT + 4, 0));
         write_args(&mut engine, [0, SCRATCH, 0, 0]);
@@ -5274,6 +5362,12 @@ mod tests {
             WSAECONNREFUSED,
             "the refusal arrives through FD_CONNECT, as on Windows"
         );
+        // select(NULL, NULL, exceptfds = {client}, no timeout) says so too.
+        drop(write_u32(&mut engine, SCRATCH, 1));
+        drop(write_u64(&mut engine, SCRATCH + FD_ARRAY_OFFSET, client));
+        write_args(&mut engine, [0, 0, 0, SCRATCH]);
+        write_stack_args(&mut engine, &[0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "select"), 1);
         assert_eq!(
             socket_error(&mut engine, &mut state, client),
             WSAECONNREFUSED
