@@ -295,6 +295,9 @@ pub fn is_hybrid_user_mode_library(library: &str) -> bool {
         || lower.starts_with("msvcp")
         || lower.starts_with("concrt")
         || lower.starts_with("vcomp")
+        // Redistributed with the apps that need it: Microsoft's compiler, when
+        // one ships it, takes more HLSL than the host's.
+        || lower.starts_with("d3dcompiler_")
 }
 
 fn normalize_override_key(raw: &str) -> String {
