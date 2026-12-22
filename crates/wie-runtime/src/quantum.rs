@@ -787,6 +787,8 @@ impl<'a> QuantumCore<'a> {
         let mut ctx = HandlerContext::new(self.engine, self.config.environment, winapi_state);
         if let Some(id) = resolved.winapi_id {
             wie_winapi::port::dispatch_winapi_id(&mut ctx, id)
+        } else if let Some(handler) = resolved.handler {
+            handler(&mut ctx)
         } else {
             wie_winapi::port::dispatch_winapi(&mut ctx, &resolved.library, &resolved.name)
         }
