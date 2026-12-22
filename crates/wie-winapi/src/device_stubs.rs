@@ -24,10 +24,9 @@
 //! Everything a guest dereferences is real guest memory the matching free call
 //! releases; handles are opaque host values, as they are on Windows.
 
-use anyhow::Result;
 use foldhash::{HashMap, HashMapExt};
 
-use crate::{HandlerContext, WinApiHandlerResult};
+use crate::HandlerContext;
 
 mod ble;
 mod odbc;
@@ -194,14 +193,6 @@ crate::soft_dispatch::soft_exports! {
     ("sqlsetstmtattr", odbc::handle_success),
     ("sqltables", odbc::handle_tables),
     ("sqltablesw", odbc::handle_tables),
-}
-
-/// Dispatch a `WLANAPI` / `BLUETOOTHAPIS` / `WINSCARD` / `ODBC32` export.
-pub fn dispatch_device_stubs(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
 }
 
 // ── Shared guest-memory helpers ─────────────────────────────────────────────
