@@ -19,6 +19,7 @@
 //! therefore "no VA op named this page since the ring filled", not "nothing
 //! ever touched it".
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -113,7 +114,7 @@ impl VaEvent {
 }
 
 struct Ring {
-    events: Vec<VaEvent>,
+    events: VecDeque<VaEvent>,
     next_seq: u64,
 }
 
@@ -122,7 +123,7 @@ static RING: OnceLock<Mutex<Ring>> = OnceLock::new();
 fn ring() -> MutexGuard<'static, Ring> {
     RING.get_or_init(|| {
         Mutex::new(Ring {
-            events: Vec::with_capacity(CAP),
+            events: VecDeque::with_capacity(CAP),
             next_seq: 0,
         })
     })
@@ -149,9 +150,9 @@ pub(crate) fn record(op: VaOp, addr: u64, size: u64, flags: u32, result: u64) {
     let seq = ring.next_seq;
     ring.next_seq = seq.saturating_add(1);
     if ring.events.len() == CAP {
-        ring.events.remove(0);
+        ring.events.pop_front();
     }
-    ring.events.push(VaEvent {
+    ring.events.push_back(VaEvent {
         seq,
         thread,
         op,
@@ -190,10 +191,7 @@ pub fn recent(limit: usize) -> Vec<VaEvent> {
     let ring = ring();
     let len = ring.events.len();
     let from = len.saturating_sub(limit);
-    ring.events
-        .get(from..)
-        .map(<[VaEvent]>::to_vec)
-        .unwrap_or_default()
+    ring.events.iter().skip(from).copied().collect()
 }
 
 /// Forget every record. Tests only: the ring is process-global, so a test that
