@@ -147,7 +147,7 @@ impl ModalFrame {
         // the dialog face + controls.
         for &hwnd in subtree {
             if let Some(window) = find_window_mut(state, hwnd) {
-                window.invalidated = true;
+                window.invalidate();
             }
         }
 
@@ -238,7 +238,7 @@ impl ModalFrame {
         if owner != Hwnd::NULL
             && let Some(window) = find_window_mut(state, owner.as_u64())
         {
-            window.invalidated = true;
+            window.invalidate();
             window.flags.insert(WindowFlags::ERASE_BACKGROUND);
         }
         invalidate_subtree(state, owner);
@@ -262,7 +262,7 @@ impl ModalFrame {
         // lingering painted on the owner surface.
         for &hwnd in &self.subtree {
             if let Some(window) = find_window_mut(state, hwnd.as_u64()) {
-                window.invalidated = true;
+                window.invalidate();
             }
         }
 
@@ -298,14 +298,14 @@ fn modal_result_value(result: ModalResult) -> u64 {
 /// owner background and all remaining controls must repaint over its region).
 fn invalidate_subtree(state: &mut WinApiState, hwnd: Hwnd) {
     if let Some(window) = find_window_mut(state, hwnd.as_u64()) {
-        window.invalidated = true;
+        window.invalidate();
     }
     let mut frontier: Vec<Hwnd> = vec![hwnd];
     while !frontier.is_empty() {
         let mut next: Vec<Hwnd> = Vec::new();
         for window in &mut state.window_state().windows {
             if frontier.contains(&window.parent_handle) {
-                window.invalidated = true;
+                window.invalidate();
                 next.push(window.handle);
             }
         }

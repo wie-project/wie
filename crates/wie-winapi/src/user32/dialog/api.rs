@@ -116,7 +116,7 @@ fn handle_set_dlg_item_text_impl(
         let text = read_arg_string(engine, text_va, unicode)?;
         if let Some(window) = find_window_mut(state, child) {
             window.control_text = text;
-            window.invalidated = true;
+            window.invalidate();
         }
     }
 
@@ -153,7 +153,7 @@ pub fn handle_set_dlg_item_int(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         };
         if let Some(window) = find_window_mut(state, child) {
             window.control_text = text;
-            window.invalidated = true;
+            window.invalidate();
         }
         // Real Windows `SetDlgItemInt` sends `WM_SETTEXT` to the child, so an
         // EDIT's caret lands at the END of the new value (typing appends to a
