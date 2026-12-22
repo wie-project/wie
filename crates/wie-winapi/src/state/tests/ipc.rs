@@ -180,8 +180,35 @@ fn ipc_create_pipe_inherit_stdio_redirection_across_sessions() {
     crate::port::apply_inherited_spawn(
         &mut child,
         &inherited,
-        Some([read_handle, write_handle, write_handle]),
+        &crate::ipc::SpawnStdio {
+            std_handles: Some([read_handle, write_handle, write_handle]),
+            crt_files: b"crt descriptors".to_vec(),
+        },
     );
+    // The CRT's descriptor table reaches the child through `lpReserved2`, at
+    // the same address each time.
+    let info_va = 0x4A00_u64;
+    for _ in 0..2 {
+        write_regs(&mut child_engine, info_va, 0, 0, 0, STACK_TOP);
+        kernel32::handle_get_startup_info_w(&mut HandlerContext::new(
+            &mut child_engine,
+            test_environment(),
+            &mut child,
+        ))
+        .expect("GetStartupInfoW");
+        let info = crate::guest_memory::read_typed_copy::<crate::guest_layout::StartupInfo>(
+            &mut child_engine,
+            info_va,
+        )
+        .expect("STARTUPINFO");
+        assert_eq!(info.cb_reserved2, 15);
+        assert_eq!(Some(info.lp_reserved2), child.ipc().crt_files_va);
+        let mut table = [0_u8; 15];
+        child_engine
+            .mem_read(info.lp_reserved2, &mut table)
+            .expect("lpReserved2");
+        assert_eq!(&table, b"crt descriptors");
+    }
     assert_eq!(
         child.ipc().std_handle(kernel32::STD_OUTPUT_HANDLE_ID),
         Some(write_handle),
@@ -258,7 +285,7 @@ fn ipc_create_pipe_inherit_stdio_redirection_across_sessions() {
         "the child's stdout reached the parent"
     );
 
-    // Closing the LAST write end turns the parent's read into EOF (0 bytes).
+    // Closing the LAST write end turns the parent's read into EOF (ERROR_BROKEN_PIPE).
     // Every copy is a reference — the child's inherited end and the
     // `DuplicateHandle` copy made above keep the write side open on their own,
     // which is what makes a guest's `DuplicateHandle` + `CloseHandle` sequence
@@ -283,8 +310,81 @@ fn ipc_create_pipe_inherit_stdio_redirection_across_sessions() {
         &mut parent,
     ))
     .expect("parent ReadFile EOF");
-    assert_eq!(eof.return_value, 1, "ReadFile still succeeds");
+    assert_eq!(eof.return_value, 0, "ReadFile reports the closed peer");
+    assert_eq!(parent.process.last_error, 109, "ERROR_BROKEN_PIPE");
     assert_eq!(read_guest_u32(&mut engine, parent_read), 0, "zero bytes");
+}
+
+/// What libuv needs from a stdio pipe: a zero-byte read waits for data without
+/// taking any, `PeekNamedPipe` counts the bytes and leaves them, and each end
+/// refuses the other end's operation.
+#[test]
+fn ipc_anonymous_pipe_serves_libuv_style_readers() {
+    const BUFFER: u64 = 0x4600;
+    const COUNT: u64 = 0x4700;
+    let (mut engine, mut state) = engine_and_state();
+    write_regs(&mut engine, 0x4500, 0x4508, 0, 0x100, STACK_TOP);
+    kernel32::handle_create_pipe(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreatePipe");
+    let read_end = read_guest_u64(&mut engine, 0x4500);
+    let write_end = read_guest_u64(&mut engine, 0x4508);
+
+    // `None` is a parked call.
+    let mut read = |state: &mut WinApiState, handle: u64, length: u64| {
+        write_regs(&mut engine, handle, BUFFER, length, COUNT, STACK_TOP);
+        set_arg(&mut engine, 4, 0);
+        kernel32::handle_read_file(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            state,
+        ))
+        .ok()
+        .map(|result| (result.return_value, read_guest_u32(&mut engine, COUNT)))
+    };
+    assert_eq!(read(&mut state, read_end, 0), None, "waits for data");
+    assert_eq!(read(&mut state, write_end, 4), Some((0, 0)));
+    assert_eq!(state.process.last_error, 5, "ERROR_ACCESS_DENIED");
+
+    engine.mem_write(BUFFER, b"ping").expect("payload");
+    write_regs(&mut engine, write_end, BUFFER, 4, COUNT, STACK_TOP);
+    set_arg(&mut engine, 4, 0);
+    kernel32::handle_write_file(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("WriteFile");
+
+    // PeekNamedPipe(handle, NULL, 0, NULL, &total, NULL).
+    write_regs(&mut engine, read_end, 0, 0, 0, STACK_TOP);
+    set_arg(&mut engine, 4, COUNT);
+    set_arg(&mut engine, 5, 0);
+    let peeked = kernel32::os_floor::handle_peek_named_pipe(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("PeekNamedPipe");
+    assert_eq!(peeked.return_value, 1);
+    assert_eq!(read_guest_u32(&mut engine, COUNT), 4);
+
+    let mut read = |state: &mut WinApiState, length: u64| {
+        write_regs(&mut engine, read_end, BUFFER, length, COUNT, STACK_TOP);
+        set_arg(&mut engine, 4, 0);
+        let result = kernel32::handle_read_file(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            state,
+        ))
+        .expect("ReadFile with data queued");
+        (result.return_value, read_guest_u32(&mut engine, COUNT))
+    };
+    assert_eq!(read(&mut state, 0), (1, 0), "takes nothing");
+    assert_eq!(read(&mut state, 16), (1, 4), "the bytes are still there");
 }
 
 /// A `CreatePipe` read with nothing queued parks (the peer must run) instead of
@@ -1575,7 +1675,7 @@ fn a_section_view_is_the_sections_live_bytes_in_a_child_session() {
     let inherited = crate::kernel32::ipc::inherited_handles(&mut parent);
     assert_eq!(inherited.len(), 1, "one inheritable section");
     let (mut child_engine, mut child) = engine_and_state();
-    crate::port::apply_inherited_spawn(&mut child, &inherited, None);
+    crate::port::apply_inherited_spawn(&mut child, &inherited, &crate::ipc::SpawnStdio::default());
     write_regs(&mut child_engine, mapping, 0x4, 0, 0, STACK_TOP);
     set_arg(&mut child_engine, 4, HEADER.len() as u64);
     let child_view = kernel32::handle_map_view_of_file(&mut HandlerContext::new(
