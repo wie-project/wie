@@ -1,5 +1,5 @@
 //! x86-64 → AArch64 translation for code that runs inside a Hypervisor.framework
-//! VM (`docs/architecture/vm.md`).
+//! VM ([`crate::vm`]).
 //!
 //! The emitted code assumes what the VM provides and a macOS process does not:
 //! guest virtual addresses are the machine's virtual addresses (one guest access
@@ -76,8 +76,7 @@ mod x87_math;
 mod x87_ops;
 
 pub use translate::{
-    Constant, Fetch, PRES, PTMP, Source, TranslateError, Unit, translate, translate_from,
-    translate_shared,
+    Fetch, PRES, PTMP, Source, TranslateError, Unit, translate, translate_from, translate_shared,
 };
 
 /// Encode an unconditional AArch64 `b #offset` (in 32-bit words), or `None` if
@@ -233,7 +232,12 @@ pub fn decode_invalid_access(code: u16) -> (i32, bool) {
 }
 
 /// The lookup table has `1 << TABLE_BITS` slots of 16 bytes: guest, then host.
-pub const TABLE_BITS: u32 = 16;
+///
+/// One table serves every vCPU of a guest process, which is why a slot is only
+/// ever read and written as one 16-byte access.
+pub const TABLE_BITS: u32 = 17;
+/// Where translated code finds it, in every guest process.
+pub const LOOKUP_TABLE: u64 = 0xFFFF_8000_0020_0000;
 
 /// The slot generated code probes for `guest`.
 #[must_use]
