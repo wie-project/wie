@@ -14,6 +14,8 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod addresses;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod cache;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod codemap;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod counters;
@@ -52,7 +54,16 @@ pub fn machine_opened() -> bool {
     space::machine_opened()
 }
 
-/// Heap bytes of the units kept for every vCPU of this process to place.
+/// Bytes the code caches of every guest process take, and bytes of their maps.
+#[must_use]
+pub fn code_cache_bytes() -> (usize, usize) {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return hv::code_cache_bytes();
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    (0, 0)
+}
+
+/// Heap bytes of the units kept for every guest process to place.
 #[must_use]
 pub fn translation_store_bytes() -> usize {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -141,8 +152,10 @@ pub struct VmStats {
     /// Guest instructions retired — an upper bound: a whole entered unit is
     /// charged at every unit entry.
     pub instructions: u64,
-    /// Whole-cache drops (peer invalidations or capacity recycles).
+    /// Waits for words of the code cache to come free.
     pub evictions: u64,
+    /// Words a vCPU fetched before a peer had written them, and fetched again.
+    pub early_fetches: u64,
     /// Slice deadlines that ran out mid-run ([`Vm::arm_slice`]): a guest run
     /// cut before its own exit so budgets, SIGINT and profilers get their
     /// turn. One per engine; merged sums overlap like the walls do.
@@ -170,6 +183,7 @@ impl VmStats {
         self.rmw_emulated = self.rmw_emulated.saturating_add(other.rmw_emulated);
         self.instructions = self.instructions.saturating_add(other.instructions);
         self.evictions = self.evictions.saturating_add(other.evictions);
+        self.early_fetches = self.early_fetches.saturating_add(other.early_fetches);
         self.slices = self.slices.saturating_add(other.slices);
     }
 }

@@ -23,6 +23,7 @@
 //! and stops with [`crate::a64::EXIT_LOOKUP`]. Re-entering the target costs one
 //! extra branch, and the caller keeps working.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use foldhash::{HashMap, HashMapExt};
@@ -43,10 +44,10 @@ const SEGMENT_WORDS: usize = 1 << 14;
 /// per segment cost more than the cache it protects.
 const SEGMENTS: usize = 64;
 /// Words of re-lookup trampolines, above every segment. A slot is eight words
-/// (a branch, `mov_imm` in at most four, the trap), so this holds 16384
+/// (a branch, `mov_imm` in at most four, the trap), so this holds 65536
 /// addresses whose words were taken away while a caller still branched into
 /// them — many cache cycles' worth, and an eviction hands them all back.
-const TRAMP_WORDS: usize = 1 << 17;
+const TRAMP_WORDS: usize = 1 << 19;
 /// Words one trampoline slot reserves: `lookup_trampoline` needs at most six.
 const TRAMP_SLOT: usize = 8;
 
@@ -72,8 +73,8 @@ impl Write {
 /// leaving the others reachable leaves the rest of the unit's words running the
 /// bytes the guest has since replaced.
 struct Placed {
-    /// What was placed. Shared with the store and every other vCPU that has it,
-    /// so that the addresses of a unit are in memory once.
+    /// What was placed. Shared with the store and every other guest process that
+    /// has it, so that the addresses of a unit are in memory once.
     unit: Arc<Template>,
     /// Its first cache word. A later unit that translates one of its addresses
     /// again owns that address, and its words say so: they are outside these.
@@ -149,15 +150,36 @@ pub(super) struct CodeMap {
     /// Re-lookup trampolines, one per target whose words went away while a
     /// caller still branched into them.
     tramps: HashMap<u64, Tramp>,
-    /// Trampoline words handed out.
+    /// Trampoline words handed out, and how many ever were.
     tramp_used: usize,
+    tramp_touched: usize,
     /// First word of the trampoline region, and its length.
     tramp_base: usize,
     tramp_limit: usize,
     segment_words: usize,
-    /// Next free word, which is also `segment * segment_words + offset` within
-    /// the segment being filled.
-    words: usize,
+    /// The segment being filled, and how many of its words are.
+    filling: usize,
+    used: usize,
+    /// Words below this one have held a translation.
+    touched: usize,
+    /// The words from the cursor on belonged to translations that are gone, and
+    /// a vCPU may still stand in one: nothing is placed before [`Self::reuse`].
+    retired: Option<Retired>,
+}
+
+/// Which words [`CodeMap::reuse`] hands out again.
+#[derive(Clone, Copy)]
+enum Retired {
+    Segment,
+    Everything,
+}
+
+/// What [`CodeMap::make_room`] took away.
+pub(super) struct Taken {
+    /// The addresses whose published lookup slot may name those words; `None`
+    /// for every one there is.
+    pub(super) addresses: Option<Vec<u64>>,
+    pub(super) writes: Vec<Write>,
 }
 
 impl CodeMap {
@@ -174,7 +196,7 @@ impl CodeMap {
 
     /// `segments` segments of `segment_words` words, then `tramp` words of
     /// trampolines above them.
-    fn with_parts(segment_words: usize, segments: usize, tramp: usize) -> Self {
+    pub(super) fn with_parts(segment_words: usize, segments: usize, tramp: usize) -> Self {
         Self {
             translated: Addresses::default(),
             pages: HashMap::new(),
@@ -188,14 +210,19 @@ impl CodeMap {
             sites: HashMap::new(),
             tramps: HashMap::new(),
             tramp_used: 0,
+            tramp_touched: 0,
             tramp_base: segment_words * segments,
             tramp_limit: tramp,
             segment_words,
-            words: 0,
+            filling: 0,
+            used: 0,
+            touched: 0,
+            retired: None,
         }
     }
 
     /// Translations the cache holds.
+    #[cfg(test)]
     pub(super) fn resident(&self) -> usize {
         self.translated.resident()
     }
@@ -205,9 +232,15 @@ impl CodeMap {
         self.placed.len()
     }
 
-    /// Words of the cache in use.
-    pub(super) fn words(&self) -> usize {
-        self.words
+    /// The word the next unit goes to.
+    pub(super) fn cursor(&self) -> usize {
+        self.filling * self.segment_words + self.used
+    }
+
+    /// Words of the cache that ever held something, so that the host has memory
+    /// behind them.
+    pub(super) fn touched(&self) -> usize {
+        self.touched + self.tramp_touched
     }
 
     /// Heap bytes the maps take, near enough. The units themselves are shared
@@ -223,10 +256,9 @@ impl CodeMap {
         self.translated.word(ip)
     }
 
-    /// Whether an address is translated, for a caller that asks about one
-    /// neighbour after the other.
-    pub(super) fn probe(&self) -> impl Fn(u64) -> bool + '_ {
-        self.translated.probe()
+    /// Which addresses of the [`super::addresses::BYTES`] around `ip` are translated.
+    pub(super) fn neighbours(&self, ip: u64) -> u64 {
+        self.translated.neighbours(ip)
     }
 
     /// Guest instructions in the unit entered at `ip`, if it is translated.
@@ -255,49 +287,68 @@ impl CodeMap {
         (at + start == word).then_some(ip)
     }
 
-    /// Words in one segment — the cache is recycled that much at a time.
-    pub(super) fn segment_size(&self) -> usize {
-        self.segment_words
-    }
-
-    /// Words free in the segment being filled; zero once the cache is exactly
-    /// full, where `words` is one past the last segment.
-    pub(super) fn segment_left(&self) -> usize {
-        if self.at_used_boundary() {
-            0
-        } else {
-            self.segment_words - self.words % self.segment_words
-        }
-    }
-
-    /// The cursor stands on the first word of a segment it may not fill: past
-    /// the last one, or a segment still holding the words of an earlier lap.
-    /// A unit that fills its segment exactly leaves the cursor there, and only
-    /// a recycle hands that segment out again.
-    fn at_used_boundary(&self) -> bool {
-        if self.words == 0 || !self.words.is_multiple_of(self.segment_words) {
-            return false;
-        }
-        let seg = self.words / self.segment_words;
-        match (self.segment_units.get(seg), self.origins.get(seg)) {
-            (Some(units), Some(origins)) => !units.is_empty() || !origins.is_empty(),
-            _ => true,
-        }
-    }
-
-    /// True when `words` fit the free space left in the segment being filled.
+    /// Whether `words` fit behind the cursor.
     pub(super) fn fits(&self, words: usize) -> bool {
-        words <= self.segment_left()
+        self.retired.is_none() && words <= self.segment_words - self.used
     }
 
-    /// The segment [`Self::recycle_segment`] takes next: the one after the
-    /// segment being filled, so the words being recycled are the coldest.
-    pub(super) fn recycling(&self) -> usize {
-        // On a used boundary the segment being filled is the one that ended.
-        let at = self.words / self.segment_words;
-        let filling =
-            if self.at_used_boundary() { at - 1 } else { at }.min(self.segment_units.len() - 1);
-        (filling + 1) % self.segment_units.len()
+    /// Move the cursor to words that `words` of them fit in, taking away what
+    /// was translated there. `None` when the cache is too small for that.
+    ///
+    /// The words stay as they are until [`Self::reuse`], unless none of them
+    /// ever held anything: then they [fit](Self::fits) at once.
+    pub(super) fn make_room(&mut self, words: usize) -> Option<Taken> {
+        if words > self.segment_words {
+            return None;
+        }
+        // Recycling is only worth it when a segment holds two of these units:
+        // with one nearly a segment long, every new unit recycles the one before
+        // it, nothing stays translated, and the guest pays for a full
+        // translation at every entry — measured at 40 s against 0.3 s for
+        // `cpp_threads` with a two-unit cache. Dropping everything at least
+        // keeps two units alive.
+        if words * 2 <= self.segment_words {
+            let next = (self.filling + 1) % self.segment_units.len();
+            if let Some((addresses, writes)) = self.retire_segment(next) {
+                return Some(Taken {
+                    addresses: Some(addresses),
+                    writes,
+                });
+            }
+            // Every trampoline is in use: the cache cannot be repaired one
+            // address at a time, so drop it whole rather than leave a branch
+            // pointing into words that are about to be reused.
+        }
+        self.retire_all();
+        Some(Taken {
+            addresses: None,
+            writes: Vec::new(),
+        })
+    }
+
+    /// Whether the words at the cursor wait for [`Self::reuse`].
+    pub(super) fn is_retired(&self) -> bool {
+        self.retired.is_some()
+    }
+
+    /// The words [`Self::reuse`] would hand out that ever held something.
+    pub(super) fn retired_words(&self) -> [Range<usize>; 2] {
+        let tramps = self.tramp_base..self.tramp_base + self.tramp_touched;
+        let segment = self.filling * self.segment_words;
+        match self.retired {
+            Some(Retired::Segment) => [segment..segment + self.segment_words, 0..0],
+            Some(Retired::Everything) => [0..self.touched, tramps],
+            None => [0..0, 0..0],
+        }
+    }
+
+    /// No vCPU stands in the retired words any more: they are free.
+    pub(super) fn reuse(&mut self) {
+        match self.retired.take() {
+            Some(Retired::Segment) => self.origins[self.filling].clear(),
+            Some(Retired::Everything) => self.origins.iter_mut().for_each(Vec::clear),
+            None => {}
+        }
     }
 
     /// Record `unit` as placed at `at`, and patch every stub and trampoline that
@@ -307,7 +358,9 @@ impl CodeMap {
         let id = self.next_unit;
         self.next_unit = self.next_unit.saturating_add(1);
         let mut writes = Vec::new();
-        self.words = at + unit.code().len();
+        let end = at + unit.code().len();
+        (self.filling, self.used) = (seg, end - seg * self.segment_words);
+        self.touched = self.touched.max(end);
         for (target, stub) in unit.stubs(at) {
             // The unit was emitted without asking what this cache holds.
             if let Some(word) = self.translated.word(target)
@@ -368,8 +421,8 @@ impl CodeMap {
     ///
     /// Returns the addresses whose published lookup slot may name those words.
     ///
-    /// `None` when the trampoline region is full: the engine falls back to
-    /// [`Self::evict`], which cannot be wrong, only expensive.
+    /// `None` when the trampoline region is full: the caller falls back to
+    /// [`Self::retire_all`], which cannot be wrong, only expensive.
     pub(super) fn drop_range(&mut self, addr: u64, end: u64) -> Option<(Vec<u64>, Vec<Write>)> {
         let mut moved = Vec::new();
         let dropped = self.drop_translations(addr, end, &mut moved);
@@ -414,7 +467,7 @@ impl CodeMap {
     /// outside the flush but inside a unit it shared keeps running the old ones.
     ///
     /// The units go whole, and the words stay in the cache: only
-    /// [`Self::recycle_segment`] and [`Self::evict`] hand words back, so until
+    /// [`Self::reuse`] hands words back, so until
     /// then a fault in a word of a dropped unit must still name the guest
     /// instruction it formed — which is why the `origins` entries stay too.
     fn drop_translations(&mut self, start: u64, end: u64, moved: &mut Vec<u64>) -> Vec<u64> {
@@ -494,11 +547,11 @@ impl CodeMap {
         dropped
     }
 
-    /// Recycle segment `next`, pointing every surviving branch into it at a
-    /// trampoline.
+    /// Take away what segment `next` holds, pointing every surviving branch into
+    /// it at a trampoline, and move the cursor there.
     ///
     /// `None` as [`Self::drop_range`].
-    pub(super) fn recycle_segment(&mut self, next: usize) -> Option<(Vec<u64>, Vec<Write>)> {
+    fn retire_segment(&mut self, next: usize) -> Option<(Vec<u64>, Vec<Write>)> {
         // This segment's own branches go with its words, so its callers are no
         // longer callers at all — and they are pruned first, so the addresses
         // below are repaired only for callers that survive.
@@ -538,20 +591,17 @@ impl CodeMap {
                 }
             }
         }
-        self.origins[next].clear();
-        self.words = next * self.segment_words;
+        (self.filling, self.used) = (next, 0);
+        self.retired = (!self.origins[next].is_empty()).then_some(Retired::Segment);
         Some((recycled, writes))
     }
 
-    /// Drop every translation and rewind the cache.
-    pub(super) fn evict(&mut self) {
+    /// Take every translation away and rewind the cache.
+    pub(super) fn retire_all(&mut self) {
         self.translated.clear();
         self.pages.clear();
         self.placed.clear();
         self.next_unit = 0;
-        for list in &mut self.origins {
-            list.clear();
-        }
         for list in &mut self.segment_units {
             list.clear();
         }
@@ -565,7 +615,10 @@ impl CodeMap {
         self.sites.clear();
         self.tramps.clear();
         self.tramp_used = 0;
-        self.words = 0;
+        (self.filling, self.used) = (0, 0);
+        if self.origins.iter().any(|list| !list.is_empty()) {
+            self.retired = Some(Retired::Everything);
+        }
     }
 
     /// Take every direct branch into `ip` back to a lookup, now that its words
@@ -626,6 +679,7 @@ impl CodeMap {
         }
         let at = self.tramp_base + self.tramp_used;
         self.tramp_used += TRAMP_SLOT;
+        self.tramp_touched = self.tramp_touched.max(self.tramp_used);
         let words = lookup_trampoline(ip);
         debug_assert!(words.len() <= TRAMP_SLOT, "trampoline overruns its slot");
         self.tramps.insert(ip, Tramp { at, linked: false });
@@ -656,6 +710,27 @@ mod tests {
                 self.cross_targets[seg].push(target);
             }
             self.insert(at, &Arc::new(Template::at(at, unit)))
+        }
+
+        fn words(&self) -> usize {
+            self.cursor()
+        }
+
+        /// The segment [`Self::make_room`] takes next.
+        fn recycling(&self) -> usize {
+            (self.filling + 1) % self.segment_units.len()
+        }
+
+        /// Take segment `next` away and hand its words out again.
+        fn recycle_segment(&mut self, next: usize) -> Option<(Vec<u64>, Vec<Write>)> {
+            let taken = self.retire_segment(next);
+            self.reuse();
+            taken
+        }
+
+        fn evict(&mut self) {
+            self.retire_all();
+            self.reuse();
         }
     }
 
@@ -971,7 +1046,10 @@ mod tests {
         let mut map = cache(4, 2);
         map.place(0, unit(4, &[(0x1000, 0)], &[], &[]));
         // The first lap flows into the empty segment 1.
-        assert!(map.fits(4));
+        assert!(!map.fits(1));
+        let taken = map.make_room(2).expect("large enough");
+        assert_eq!(taken.addresses, Some(Vec::new()));
+        assert!(map.fits(4), "nothing was there, so nothing to wait for");
         map.place(4, unit(4, &[(0x2000, 4)], &[], &[]));
         assert!(!map.fits(1));
         assert_eq!(map.recycling(), 0);
@@ -1183,7 +1261,7 @@ mod tests {
         map.evict();
         assert_eq!(map.resident(), 0);
         assert_eq!(map.words(), 0);
-        assert_eq!(map.segment_left(), 8);
+        assert!(map.fits(8) && !map.fits(9));
         assert!(map.sites.is_empty());
         assert!(map.patch_sites.is_empty());
         assert!(map.tramps.is_empty());
