@@ -996,11 +996,15 @@ fn rtl_wait_on_address_compares_and_reports_timeout() {
         STATUS_SUCCESS
     );
 
-    // Matching values with nobody to wake it: a timeout, never a fake success.
+    // Matching values with a zero timeout: a timeout, never a fake success.
     engine
         .mem_write(compare_va, &7_u32.to_le_bytes())
         .expect("write matching compare");
-    write_regs(&mut engine, value_va, compare_va, 4, 0);
+    let timeout_va: u64 = 0x7A20;
+    engine
+        .mem_write(timeout_va, &0_i64.to_le_bytes())
+        .expect("write timeout");
+    write_regs(&mut engine, value_va, compare_va, 4, timeout_va);
     assert_eq!(
         dispatch(&mut engine, &mut state, "rtlwaitonaddress").return_value,
         STATUS_TIMEOUT

@@ -623,6 +623,26 @@ fn handle_nt_query_system_information(ctx: &mut HandlerContext<'_>) -> Result<Wi
     ctx.finish(STATUS_SUCCESS)
 }
 
+/// Whole milliseconds in the `LARGE_INTEGER` timeout at `timeout_va`, rounded up:
+/// 100 ns units, negative when relative, a `FILETIME` when positive, and no
+/// limit when the pointer is null.
+pub(super) fn nt_timeout_ms(engine: &mut dyn wie_cpu::CpuEngine, timeout_va: u64) -> Result<u32> {
+    if timeout_va == 0 {
+        return Ok(crate::INFINITE);
+    }
+    let raw = read_u64(engine, timeout_va).context("failed to read an NT timeout")?;
+    let ticks = i64::from_le_bytes(raw.to_le_bytes());
+    let left = if ticks <= 0 {
+        ticks.unsigned_abs()
+    } else {
+        ticks
+            .unsigned_abs()
+            .saturating_sub(crate::kernel32::system_time_filetime())
+    };
+    let milliseconds = u32::try_from(left.div_ceil(HUNDRED_NS_PER_MS)).unwrap_or(u32::MAX);
+    Ok(milliseconds.min(crate::INFINITE - 1))
+}
+
 /// Handles `NtDelayExecution` — `Sleep` semantics. The delay is a
 /// `LARGE_INTEGER` in 100 ns units; negative values are relative delays.
 fn handle_nt_delay_execution(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

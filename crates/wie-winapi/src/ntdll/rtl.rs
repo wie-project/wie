@@ -783,13 +783,9 @@ pub(crate) fn wait_address_bytes_equal(
 /// Handles `RtlWaitOnAddress(void const *Address, void const *CompareAddress,
 /// SIZE_T AddressSize, LARGE_INTEGER const *Timeout)`.
 ///
-/// WIE has no futex table under its sync objects, and the shared WinAPI lock
-/// must not be held across a park (CLAUDE.md, "Threading is 1:1"), so this
-/// never blocks: the compare-and-return half of the contract is real — a value
-/// that already differs is `STATUS_SUCCESS`, the caller's "wake up and re-check"
-/// answer — and a value that still matches reports `STATUS_TIMEOUT`, which is
-/// what a zero or expired timeout means on Windows. A caller looping on it spins
-/// instead of blocking, which costs CPU but never loses a wakeup.
+/// The `NTSTATUS` spelling of `WaitOnAddress`, on the same waiter table: a value
+/// that already differs, or a wake-up, is `STATUS_SUCCESS`; a timeout is
+/// `STATUS_TIMEOUT`.
 pub(super) fn handle_rtl_wait_on_address(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -797,23 +793,23 @@ pub(super) fn handle_rtl_wait_on_address(
     let address_va = engine.read_rcx()?;
     let compare_va = engine.read_rdx()?;
     let size = engine.read_r8()?;
+    let timeout_va = engine.read_r9()?;
     if address_va == 0 || compare_va == 0 || size == 0 || size > 8 {
         return ctx.finish(STATUS_INVALID_PARAMETER);
     }
-    if wait_address_bytes_equal(engine, address_va, compare_va, size)? {
+    let timeout_ms = super::nt_timeout_ms(engine, timeout_va)?;
+    if timeout_ms == 0 && wait_address_bytes_equal(engine, address_va, compare_va, size)? {
         return ctx.finish(STATUS_TIMEOUT);
     }
+    crate::kernel32::wait_on_address(ctx, address_va, compare_va, size, timeout_ms, true)?;
     ctx.finish(STATUS_SUCCESS)
 }
 
-/// Handles `RtlWakeAddressSingle(void const *Address)` — the wake half of a
-/// futex WIE does not model, so there is nothing queued to release. A void
-/// result, matching the NT prototype.
+/// Handles `RtlWakeAddressSingle(void const *Address)` — void.
 pub(super) fn handle_rtl_wake_address_single(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let _address = ctx.engine.read_rcx()?;
-    ctx.finish(0)
+    crate::kernel32::handle_wake_by_address_single(ctx)
 }
 
 /// Handles `_setjmp` / `_setjmpex` — snapshot the callee-saved state into the
