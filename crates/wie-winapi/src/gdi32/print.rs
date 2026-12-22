@@ -37,7 +37,7 @@ use super::state::{
     brush_color, pen_color,
 };
 
-/// Handles `GDI32.dll!CreateDCW` — allocate a print DC.
+/// Handles `GDI32.dll!CreateDCW` — a screen DC for a display name, else a print DC.
 ///
 /// Any driver name produces a print DC with the default pick (US Letter,
 /// portrait, 1 copy) — generic-app support (RNotepad never calls this; its
@@ -48,14 +48,30 @@ pub fn handle_create_dc_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     let state = &mut *ctx.state;
     let driver_va = read_arg(engine, ArgReg::Rcx, "CreateDCW")?;
 
-    if driver_va != 0 {
-        let driver = read_guest_utf16_lossy(engine, driver_va, 64).unwrap_or_default();
-        tracing::debug!(driver, "CreateDCW");
-    }
+    let driver = if driver_va == 0 {
+        String::new()
+    } else {
+        read_guest_utf16_lossy(engine, driver_va, 64).unwrap_or_default()
+    };
+    tracing::debug!(driver, "CreateDCW");
 
-    let handle = state.gdi_state().alloc_print_dc();
+    let handle = if is_display_driver(&driver) {
+        state.gdi_state().alloc_dc(DcKind::Screen)
+    } else {
+        state.gdi_state().alloc_print_dc()
+    };
 
     ctx.finish(handle.as_u64())
+}
+
+/// `"DISPLAY"` or a `\\.\DISPLAYn` device name: a screen DC, not a printer.
+/// Qt opens its screens this way (`CreateDC(szDevice, NULL, NULL, NULL)`) and
+/// reads their DPI from it.
+fn is_display_driver(driver: &str) -> bool {
+    driver.eq_ignore_ascii_case("DISPLAY")
+        || driver
+            .get(..11)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\.\DISPLAY"))
 }
 
 /// Handles `GDI32.dll!CreateDCA` — the ANSI spelling of `CreateDCW`.
@@ -68,12 +84,18 @@ pub fn handle_create_dc_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     let state = &mut *ctx.state;
     let driver_va = read_arg(engine, ArgReg::Rcx, "CreateDCA")?;
 
-    if driver_va != 0 {
-        let driver = read_guest_ansi_lossy(engine, driver_va, 64).unwrap_or_default();
-        tracing::debug!(driver, "CreateDCA");
-    }
+    let driver = if driver_va == 0 {
+        String::new()
+    } else {
+        read_guest_ansi_lossy(engine, driver_va, 64).unwrap_or_default()
+    };
+    tracing::debug!(driver, "CreateDCA");
 
-    let handle = state.gdi_state().alloc_print_dc();
+    let handle = if is_display_driver(&driver) {
+        state.gdi_state().alloc_dc(DcKind::Screen)
+    } else {
+        state.gdi_state().alloc_print_dc()
+    };
 
     ctx.finish(handle.as_u64())
 }
@@ -568,7 +590,7 @@ mod tests {
             },
             file_io: crate::FileIoState {
                 executable_file_size: 0,
-                executable_file_bytes: Arc::new(Vec::new()),
+                executable_file_bytes: Arc::default(),
                 version_blocks: foldhash::HashMap::default(),
                 executable_file_cursor: 0,
                 next_find_handle: crate::FindFileHandle::from(0),
