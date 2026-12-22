@@ -654,6 +654,10 @@ fn rtl_nt_status_to_dos_error_maps_the_common_codes() {
         (0xC000_0035, 183),
         (0x8000_0005, 234),
         (0xC000_0023, 122),
+        (0xC000_014B, 109),
+        (0xC000_0120, 995),
+        // ERROR_BROKEN_PIPE wrapped the way libuv stores it.
+        (0x8007_006D, 109),
         // No Win32 equivalent: the message-table miss code.
         (0xC000_0135, 317),
     ] {
@@ -1078,7 +1082,9 @@ fn file_state() -> WinApiState {
             guest_slot_index: None,
             host_dirty: false,
             delete_on_close: false,
+            granted_access: 0,
             null_device: false,
+            append_only: false,
             host_id: None,
         },
     );
@@ -1620,6 +1626,32 @@ fn rtl_create_environment_clones_the_process_environment() {
         dispatch(&mut engine, &mut state, "rtlcreateenvironment").return_value,
         STATUS_INVALID_PARAMETER
     );
+}
+
+/// `CreateProcess` takes either encoding; both walk to the double NUL, step by
+/// guest units rather than decoded characters, and split at the first `=`.
+#[test]
+fn an_environment_block_reads_the_same_in_utf16_and_ansi() {
+    let mut engine = test_engine();
+    let block: u64 = 0xA300;
+    let expected = [
+        ("PLACE".to_owned(), "caf\u{e9}".to_owned()),
+        ("ENTRY".to_owned(), "vs/a=b".to_owned()),
+    ];
+
+    let wide: Vec<u8> = "PLACE=caf\u{e9}\0ENTRY=vs/a=b\0\0AFTER=1\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    engine.mem_write(block, &wide).expect("write UTF-16 block");
+    let entries = super::env::read_env_block(&mut engine, block, true).expect("UTF-16 block");
+    assert_eq!(entries, expected);
+
+    engine
+        .mem_write(block, b"PLACE=caf\xC3\xA9\0ENTRY=vs/a=b\0\0AFTER=1\0")
+        .expect("write ANSI block");
+    let entries = super::env::read_env_block(&mut engine, block, false).expect("ANSI block");
+    assert_eq!(entries, expected);
 }
 
 #[test]
@@ -2187,7 +2219,9 @@ fn directory_state(tag: &str, files: &[&str]) -> (WinApiState, u64) {
             guest_slot_index: None,
             host_dirty: false,
             delete_on_close: false,
+            granted_access: 0,
             null_device: false,
+            append_only: false,
             host_id: None,
         },
     );
