@@ -5,7 +5,7 @@ use super::config::{
     CLOCK_TABLE_SLOT_TICK, CLOCK_TABLE_SLOT_TICK64, CLOCK_TABLE_SLOT_TIME, COLOR_COUNT,
     FAKE_DESKTOP_WINDOW, FAKE_SYSCOLOR_BRUSH_BASE, GuestStubConfig, LANG_EN_US, METRICS_COUNT,
 };
-use super::kind::GuestStubKind;
+use super::kind::{FastPath, GuestStubKind};
 
 /// The monotonic-clock stub: `GetTickCount`/`timeGetTime`/`GetTickCount64`.
 ///
@@ -24,6 +24,15 @@ fn clock_ms_stub(cfg: &GuestStubConfig, slot: u64, wide: bool) -> GuestStubKind 
     GuestStubKind::ClockMsFromCounter {
         multiplier: wie_cpu::counter_scale(1000).0,
         wide,
+    }
+}
+
+/// `fast` in the guest and the rest on the host; the fallback address is the
+/// entry's own, so it is filled in at plant time.
+const fn or_host(fast: FastPath) -> GuestStubKind {
+    GuestStubKind::OrHost {
+        fast,
+        fallback_va: 0,
     }
 }
 
@@ -103,6 +112,12 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
             dialog_result_va: cfg.dialog_result_va,
         }
     }),
+    ("USER32.dll", "CharUpperW", |_| {
+        or_host(FastPath::CharCase { upper: true })
+    }),
+    ("USER32.dll", "CharLowerW", |_| {
+        or_host(FastPath::CharCase { upper: false })
+    }),
     // ── WINMM ──
     ("WINMM.dll", "timeGetTime", |cfg| {
         clock_ms_stub(cfg, CLOCK_TABLE_SLOT_TIME, false)
@@ -114,8 +129,27 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     (NT_LIBRARY, "DecodePointer", |_| {
         GuestStubKind::IdentityRcxToRax
     }),
-    // Enter/Leave/DeleteCriticalSection stay on host (real owner/
-    // recursion); InitializeCriticalSection* writes RTL_CRITICAL_SECTION.
+    (NT_LIBRARY, "EnterCriticalSection", |_| {
+        or_host(FastPath::CsEnter)
+    }),
+    (NT_LIBRARY, "RtlEnterCriticalSection", |_| {
+        or_host(FastPath::CsEnter)
+    }),
+    (NT_LIBRARY, "TryEnterCriticalSection", |_| {
+        or_host(FastPath::CsTryEnter)
+    }),
+    (NT_LIBRARY, "LeaveCriticalSection", |_| {
+        or_host(FastPath::CsLeave)
+    }),
+    (NT_LIBRARY, "RtlLeaveCriticalSection", |_| {
+        or_host(FastPath::CsLeave)
+    }),
+    (NT_LIBRARY, "InitOnceExecuteOnce", |_| {
+        or_host(FastPath::InitOnceExecute)
+    }),
+    (NT_LIBRARY, "InitOnceBeginInitialize", |_| {
+        or_host(FastPath::InitOnceBegin)
+    }),
     // GetLastError/SetLastError plant GS-relative stubs: the GS base resolves
     // per engine, so every thread reads/writes ITS own TEB last-error slot.
     (NT_LIBRARY, "GetLastError", |_| GuestStubKind::LoadLastError),
@@ -129,15 +163,14 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
             ),
         }
     }),
-    // The host-fallback VA is the entry's own, so it is filled in at plant time.
     ("KERNEL32.dll", "AcquireSRWLockExclusive", |_| {
-        GuestStubKind::SrwAcquireExclusive { fallback_va: 0 }
+        or_host(FastPath::SrwAcquire)
     }),
     ("KERNEL32.dll", "TryAcquireSRWLockExclusive", |_| {
-        GuestStubKind::SrwTryAcquireExclusive { fallback_va: 0 }
+        or_host(FastPath::SrwTryAcquire)
     }),
     ("KERNEL32.dll", "ReleaseSRWLockExclusive", |_| {
-        GuestStubKind::SrwReleaseExclusive { fallback_va: 0 }
+        or_host(FastPath::SrwRelease)
     }),
     (NT_LIBRARY, "FlsGetValue", |_| GuestStubKind::FlsGetValue {
         max_slots: GUEST_FLS_SLOT_COUNT,

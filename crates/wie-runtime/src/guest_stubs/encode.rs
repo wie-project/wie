@@ -1,4 +1,5 @@
 use super::config::GuestStubConfig;
+use super::kind::FastPath;
 use crate::asm_utils::patch_rel8;
 
 /// Encoding context for the guest-stub machine-code bodies.
@@ -296,40 +297,210 @@ fn append_host_fallback(buf: &mut Vec<u8>, from: &[usize], fallback_va: u64) {
     }
 }
 
+/// The body of one [`FastPath`]; everything it does not handle jumps to the host
+/// with the arguments the handler reads still in their registers.
+pub(super) fn encode_or_host(fast: FastPath, fallback_va: u64) -> Vec<u8> {
+    let (mut buf, to_host) = match fast {
+        FastPath::SrwAcquire => encode_srw_acquire(false),
+        FastPath::SrwTryAcquire => encode_srw_acquire(true),
+        FastPath::SrwRelease => encode_srw_release(),
+        FastPath::CsEnter => encode_cs_enter(false),
+        FastPath::CsTryEnter => encode_cs_enter(true),
+        FastPath::CsLeave => encode_cs_leave(),
+        FastPath::InitOnceExecute => encode_init_once(false),
+        FastPath::InitOnceBegin => encode_init_once(true),
+        FastPath::CharCase { upper } => encode_char_case(upper),
+    };
+    append_host_fallback(&mut buf, &to_host, fallback_va);
+    buf
+}
+
+/// A stub body and the rel8 operands in it that lead to the host fallback.
+type FastBody = (Vec<u8>, Vec<usize>);
+
+/// Append `code`, whose last byte is the rel8 of a branch, and return where that
+/// byte is.
+fn branch(buf: &mut Vec<u8>, code: &[u8]) -> usize {
+    buf.extend_from_slice(code);
+    buf.len() - 1
+}
+
+/// Aim the rel8 at `imm` at the end of `buf`.
+fn land(buf: &mut [u8], imm: usize) {
+    let here = buf.len();
+    patch_rel8(buf, imm, imm + 1, here);
+}
+
+/// `mov eax, 1`.
+const RETURN_TRUE: [u8; 5] = [0xb8, 1, 0, 0, 0];
+
 /// `[Try]AcquireSRWLockExclusive(lock)`: 0 → this thread's TID, else the host.
-pub(super) fn encode_srw_acquire(fallback_va: u64, returns_true: bool) -> Vec<u8> {
+fn encode_srw_acquire(returns_true: bool) -> FastBody {
+    let mut buf = Vec::with_capacity(48);
     // test rcx, rcx ; jz .host
-    let mut buf = vec![0x48, 0x85, 0xc9, 0x74, 0x00];
-    let null_imm = buf.len() - 1;
+    let null = branch(&mut buf, &[0x48, 0x85, 0xc9, 0x74, 0]);
     // mov edx, gs:[tid]
     buf.extend_from_slice(&[0x65, 0x8b, 0x14]);
     buf.extend_from_slice(&teb_thread_id_operand());
     // xor eax, eax ; lock cmpxchg [rcx], rdx ; jne .host
-    buf.extend_from_slice(&[0x31, 0xc0, 0xf0, 0x48, 0x0f, 0xb1, 0x11, 0x75, 0x00]);
-    let held_imm = buf.len() - 1;
+    let held = branch(
+        &mut buf,
+        &[0x31, 0xc0, 0xf0, 0x48, 0x0f, 0xb1, 0x11, 0x75, 0],
+    );
     if returns_true {
-        // mov eax, 1
-        buf.extend_from_slice(&[0xb8, 1, 0, 0, 0]);
+        buf.extend_from_slice(&RETURN_TRUE);
     }
     buf.push(0xc3);
-    append_host_fallback(&mut buf, &[null_imm, held_imm], fallback_va);
-    buf
+    (buf, vec![null, held])
 }
 
 /// `ReleaseSRWLockExclusive(lock)`: this thread's TID → 0, else the host.
-pub(super) fn encode_srw_release(fallback_va: u64) -> Vec<u8> {
+fn encode_srw_release() -> FastBody {
+    let mut buf = Vec::with_capacity(48);
     // test rcx, rcx ; jz .host
-    let mut buf = vec![0x48, 0x85, 0xc9, 0x74, 0x00];
-    let null_imm = buf.len() - 1;
+    let null = branch(&mut buf, &[0x48, 0x85, 0xc9, 0x74, 0]);
     // mov eax, gs:[tid]
     buf.extend_from_slice(&[0x65, 0x8b, 0x04]);
     buf.extend_from_slice(&teb_thread_id_operand());
     // xor edx, edx ; lock cmpxchg [rcx], rdx ; jne .host ; ret
-    buf.extend_from_slice(&[0x31, 0xd2, 0xf0, 0x48, 0x0f, 0xb1, 0x11, 0x75, 0x00]);
-    let marked_imm = buf.len() - 1;
+    let marked = branch(
+        &mut buf,
+        &[0x31, 0xd2, 0xf0, 0x48, 0x0f, 0xb1, 0x11, 0x75, 0],
+    );
     buf.push(0xc3);
-    append_host_fallback(&mut buf, &[null_imm, marked_imm], fallback_va);
-    buf
+    (buf, vec![null, marked])
+}
+
+/// `[Try]EnterCriticalSection(cs)`: `LockCount` -1 → 0 makes this thread the
+/// owner; a section it already owns is entered once more. The offsets are
+/// `LockCount` +8, `RecursionCount` +12, `OwningThread` +16.
+///
+/// ```text
+///   test rcx, rcx ; jz .host
+///   mov edx, gs:[tid]
+///   mov eax, -1 ; xor r8d, r8d ; lock cmpxchg [rcx+8], r8d ; jne .held
+///   mov dword [rcx+12], 1 ; mov [rcx+16], rdx ; ret
+/// .held:
+///   cmp [rcx+16], rdx ; jne .host
+///   inc dword [rcx+12] ; ret
+/// ```
+fn encode_cs_enter(returns_true: bool) -> FastBody {
+    let mut buf = Vec::with_capacity(96);
+    let null = branch(&mut buf, &[0x48, 0x85, 0xc9, 0x74, 0]);
+    buf.extend_from_slice(&[0x65, 0x8b, 0x14]);
+    buf.extend_from_slice(&teb_thread_id_operand());
+    buf.extend_from_slice(&[0xb8, 0xff, 0xff, 0xff, 0xff, 0x45, 0x31, 0xc0]);
+    let held = branch(&mut buf, &[0xf0, 0x44, 0x0f, 0xb1, 0x41, 0x08, 0x75, 0]);
+    buf.extend_from_slice(&[0xc7, 0x41, 0x0c, 1, 0, 0, 0]);
+    buf.extend_from_slice(&[0x48, 0x89, 0x51, 0x10]);
+    if returns_true {
+        buf.extend_from_slice(&RETURN_TRUE);
+    }
+    buf.push(0xc3);
+    land(&mut buf, held);
+    let foreign = branch(&mut buf, &[0x48, 0x39, 0x51, 0x10, 0x75, 0]);
+    buf.extend_from_slice(&[0xff, 0x41, 0x0c]);
+    if returns_true {
+        buf.extend_from_slice(&RETURN_TRUE);
+    }
+    buf.push(0xc3);
+    (buf, vec![null, foreign])
+}
+
+/// `LeaveCriticalSection(cs)`: the mirror of [`encode_cs_enter`].
+///
+/// ```text
+///   test rcx, rcx ; jz .host
+///   mov edx, gs:[tid] ; cmp [rcx+16], rdx ; jne .host
+///   cmp dword [rcx+12], 1 ; ja .nested
+///   cmp dword [rcx+8], 0 ; jne .host          ; a thread is parked
+///   mov dword [rcx+12], 0 ; mov qword [rcx+16], 0
+///   xor eax, eax ; mov r8d, -1 ; lock cmpxchg [rcx+8], r8d ; jne .marked
+///   ret
+/// .marked:                                    ; it parked just now: the section
+///   mov [rcx+16], rdx                         ; is still held, so the host gets
+///   mov dword [rcx+12], 1 ; jmp .host         ; it whole
+/// .nested:
+///   dec dword [rcx+12] ; ret
+/// ```
+fn encode_cs_leave() -> FastBody {
+    let mut buf = Vec::with_capacity(112);
+    let null = branch(&mut buf, &[0x48, 0x85, 0xc9, 0x74, 0]);
+    buf.extend_from_slice(&[0x65, 0x8b, 0x14]);
+    buf.extend_from_slice(&teb_thread_id_operand());
+    let foreign = branch(&mut buf, &[0x48, 0x39, 0x51, 0x10, 0x75, 0]);
+    let nested = branch(&mut buf, &[0x83, 0x79, 0x0c, 1, 0x77, 0]);
+    let contended = branch(&mut buf, &[0x83, 0x79, 0x08, 0, 0x75, 0]);
+    buf.extend_from_slice(&[0xc7, 0x41, 0x0c, 0, 0, 0, 0]);
+    buf.extend_from_slice(&[0x48, 0xc7, 0x41, 0x10, 0, 0, 0, 0]);
+    buf.extend_from_slice(&[0x31, 0xc0, 0x41, 0xb8, 0xff, 0xff, 0xff, 0xff]);
+    let marked = branch(&mut buf, &[0xf0, 0x44, 0x0f, 0xb1, 0x41, 0x08, 0x75, 0]);
+    buf.push(0xc3);
+    land(&mut buf, marked);
+    buf.extend_from_slice(&[0x48, 0x89, 0x51, 0x10]);
+    buf.extend_from_slice(&[0xc7, 0x41, 0x0c, 1, 0, 0, 0]);
+    let restored = branch(&mut buf, &[0xeb, 0]);
+    land(&mut buf, nested);
+    buf.extend_from_slice(&[0xff, 0x49, 0x0c, 0xc3]);
+    (buf, vec![null, foreign, contended, restored])
+}
+
+/// `InitOnceExecuteOnce(once, fn, param, *context)`, or with `begin`
+/// `InitOnceBeginInitialize(once, flags, *pending, *context)`, of a word whose
+/// low two bits say "complete": hand the context back and return TRUE.
+///
+/// ```text
+///   test rcx, rcx ; jz .host
+///   test rdx, rdx ; jz .host                  ; ExecuteOnce only
+///   mov rax, [rcx] ; mov r10d, eax ; and r10d, 3 ; cmp r10d, 2 ; jne .host
+///   test r9, r9 ; jz .no_context ; and rax, -4 ; mov [r9], rax
+/// .no_context:
+///   test r8, r8 ; jz .done ; mov dword [r8], 0   ; BeginInitialize only
+/// .done:
+///   mov eax, 1 ; ret
+/// ```
+fn encode_init_once(begin: bool) -> FastBody {
+    let mut buf = Vec::with_capacity(80);
+    let mut to_host = vec![branch(&mut buf, &[0x48, 0x85, 0xc9, 0x74, 0])];
+    if !begin {
+        to_host.push(branch(&mut buf, &[0x48, 0x85, 0xd2, 0x74, 0]));
+    }
+    buf.extend_from_slice(&[0x48, 0x8b, 0x01, 0x41, 0x89, 0xc2]);
+    buf.extend_from_slice(&[0x41, 0x83, 0xe2, 3]);
+    to_host.push(branch(&mut buf, &[0x41, 0x83, 0xfa, 2, 0x75, 0]));
+    let no_context = branch(&mut buf, &[0x4d, 0x85, 0xc9, 0x74, 0]);
+    buf.extend_from_slice(&[0x48, 0x83, 0xe0, 0xfc, 0x49, 0x89, 0x01]);
+    land(&mut buf, no_context);
+    if begin {
+        let done = branch(&mut buf, &[0x4d, 0x85, 0xc0, 0x74, 0]);
+        buf.extend_from_slice(&[0x41, 0xc7, 0x00, 0, 0, 0, 0]);
+        land(&mut buf, done);
+    }
+    buf.extend_from_slice(&RETURN_TRUE);
+    buf.push(0xc3);
+    (buf, to_host)
+}
+
+/// `CharUpperW(c)` / `CharLowerW(c)` of a character rather than a string
+/// (below 0x10000): ASCII letters change case, as in the host handler.
+///
+/// ```text
+///   cmp rcx, 0xffff ; ja .host
+///   mov eax, ecx ; lea edx, [rcx - 'a'] ; cmp edx, 25 ; ja .done
+///   xor eax, 0x20
+/// .done: ret
+/// ```
+fn encode_char_case(upper: bool) -> FastBody {
+    let mut buf = Vec::with_capacity(40);
+    let string = branch(&mut buf, &[0x48, 0x81, 0xf9, 0xff, 0xff, 0, 0, 0x77, 0]);
+    // The displacement is minus the first letter that changes.
+    let first = if upper { 0x9f } else { 0xbf };
+    buf.extend_from_slice(&[0x89, 0xc8, 0x8d, 0x51, first]);
+    let done = branch(&mut buf, &[0x83, 0xfa, 25, 0x77, 0]);
+    buf.extend_from_slice(&[0x83, 0xf0, 0x20]);
+    land(&mut buf, done);
+    buf.push(0xc3);
+    (buf, vec![string])
 }
 
 pub(super) fn encode_load_u32_table(table_va: u64, max_index: u32) -> Vec<u8> {
