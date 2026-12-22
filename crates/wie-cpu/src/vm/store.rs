@@ -18,6 +18,7 @@
 //! The same argument covers a unit an earlier run left on disk ([`file`]).
 
 mod file;
+mod record;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,9 +27,10 @@ use std::time::Duration;
 
 use foldhash::HashMap;
 
-use crate::a64::{Source, Unit};
+use crate::a64::Unit;
 use crate::mem::PAGE_SIZE;
 use file::{UnitFile, Writer};
+use record::{Record, offset_of, word_of};
 
 /// Threads translate at once during start-up, each holding one shard for a map
 /// access and nothing more.
@@ -46,14 +48,9 @@ const LAST_SAVE: Duration = Duration::from_secs(640);
 
 /// A unit any guest process can place.
 pub(super) struct Template {
-    entry: u64,
-    words: Box<[u32]>,
-    /// Guest address as an offset from `entry`, and the word it starts at. In
-    /// address order.
-    entries: Box<[(i32, u32)]>,
-    span: (u64, u64),
-    stubs: Box<[(u64, usize)]>,
-    source: Source,
+    record: Record,
+    /// Its guest bytes decide it ([`crate::a64::Source::is_complete`]).
+    complete: bool,
     /// Decoded from a mapped PE image, which the next run maps again. What a
     /// guest JIT wrote is worth nothing then.
     image: bool,
@@ -64,27 +61,25 @@ pub(super) struct Template {
 impl Template {
     /// `unit`, translated by [`crate::a64::translate_shared`] from `entry`.
     /// `None` when an address is too far from `entry` to be one of its unit's.
-    pub(super) fn new(entry: u64, mut unit: Unit) -> Option<Self> {
+    pub(super) fn new(entry: u64, unit: &Unit) -> Option<Self> {
         debug_assert!(unit.cross_sites.is_empty());
-        let entries = unit
-            .entries
-            .iter()
-            .map(|&(ip, word)| {
-                let offset = i32::try_from(ip_offset(ip, entry)).ok()?;
-                Some((offset, u32::try_from(word).ok()?))
-            })
-            .collect::<Option<_>>()?;
-        unit.source.shrink();
+        debug_assert!(unit.entries.is_sorted());
         Some(Self {
-            entry,
-            words: unit.code.into(),
-            entries,
-            span: unit.span,
-            stubs: unit.patch_sites.into_vec().into(),
-            source: unit.source,
+            record: Record::new(entry, unit)?,
+            complete: unit.source.is_complete(),
             image: false,
             saved: AtomicBool::new(false),
         })
+    }
+
+    /// A unit an earlier run left on disk.
+    fn saved(record: Record) -> Self {
+        Self {
+            record,
+            complete: true,
+            image: true,
+            saved: AtomicBool::new(true),
+        }
     }
 
     /// `unit`, whose words are numbered from word `at` of a cache.
@@ -95,17 +90,17 @@ impl Template {
         }
         unit.cross_sites.clear();
         let entry = unit.entries.first().map_or(0, |&(ip, _)| ip);
-        Self::new(entry, unit).expect("in range")
+        Self::new(entry, &unit).expect("in range")
     }
 
     /// Lets the unit go to disk if `is_image` says that the guest range its
     /// bytes lie in is one PE image.
     pub(super) fn mark_image(&mut self, is_image: impl FnOnce(u64, u64) -> bool) {
-        let (runs, _) = self.source.parts();
-        let first = runs.iter().map(|&(at, _)| at).min();
-        let end = runs.iter().map(|&(at, len)| at.saturating_add(len.into()));
+        let first = self.record.runs().map(|(at, _)| at).min();
+        let runs = self.record.runs();
+        let end = runs.map(|(at, len)| at.saturating_add(len as u64)).max();
         self.image = first
-            .zip(end.max())
+            .zip(end)
             .is_some_and(|(first, end)| is_image(first, end));
     }
 
@@ -114,67 +109,67 @@ impl Template {
         self.image && !self.saved.load(Ordering::Relaxed)
     }
 
-    pub(super) fn code(&self) -> &[u32] {
-        &self.words
+    /// The machine code, a little-endian word each.
+    pub(super) fn code(&self) -> &[[u8; 4]] {
+        self.record.code()
     }
 
     /// The guest bytes it was decoded from, `[first, end)`: [`Unit::span`].
     pub(super) fn span(&self) -> (u64, u64) {
-        self.span
+        self.record.span
     }
 
     /// Guest instructions it translated.
     pub(super) fn instructions(&self) -> usize {
-        self.entries.len()
+        self.record.entries().len()
     }
 
     /// Guest address and first word of every instruction, for a unit at word
-    /// `at` of the cache.
+    /// `at` of the cache. In address order.
     pub(super) fn entries(&self, at: usize) -> impl Iterator<Item = (u64, usize)> + '_ {
-        self.entries
-            .iter()
-            .map(move |&(offset, word)| (self.ip(offset), at + word as usize))
+        let entries = self.record.entries().iter();
+        entries.map(move |entry| (self.ip(offset_of(entry)), at + word_of(entry)))
     }
 
     /// The first word of the instruction at `ip`, if it translated that.
     pub(super) fn word(&self, ip: u64) -> Option<usize> {
-        let offset = i32::try_from(ip_offset(ip, self.entry)).ok()?;
-        let entries = &self.entries;
-        let found = entries.binary_search_by_key(&offset, |&(at, _)| at).ok()?;
-        Some(entries[found].1 as usize)
+        let offset = i32::try_from(ip_offset(ip, self.record.entry)).ok()?;
+        let entries = self.record.entries();
+        let found = entries.binary_search_by_key(&offset, offset_of).ok()?;
+        entries.get(found).map(word_of)
     }
 
     /// Which of the 64 addresses from `first` on it translated, as a bit each.
     pub(super) fn addresses_in(&self, first: u64) -> u64 {
-        let from = ip_offset(first, self.entry);
-        let start = self
-            .entries
-            .partition_point(|&(offset, _)| i64::from(offset) < from);
-        self.entries[start..]
+        let from = ip_offset(first, self.record.entry);
+        let entries = self.record.entries();
+        let start = entries.partition_point(|entry| i64::from(offset_of(entry)) < from);
+        entries[start..]
             .iter()
-            .map(|&(offset, _)| i64::from(offset) - from)
+            .map(|entry| i64::from(offset_of(entry)) - from)
             .take_while(|&place| place < 64)
             .fold(0, |set, place| set | 1 << place)
     }
 
     /// Target and word of every lookup stub, for a unit at word `at`.
     pub(super) fn stubs(&self, at: usize) -> impl Iterator<Item = (u64, usize)> + '_ {
-        self.stubs.iter().map(move |&(ip, stub)| (ip, at + stub))
+        self.record.stubs().map(move |(ip, stub)| (ip, at + stub))
     }
 
     /// The instruction that `word` belongs to, and the first of its words. Of
     /// two at one word (a `nop` has none of its own), the one at the higher
     /// address.
     pub(super) fn origin(&self, word: usize) -> Option<(usize, u64)> {
-        self.entries
-            .iter()
-            .filter(|&&(_, first)| first as usize <= word)
-            .max_by_key(|&&(offset, first)| (first, offset))
-            .map(|&(offset, first)| (first as usize, self.ip(offset)))
+        let entries = self.record.entries().iter();
+        entries
+            .map(|entry| (word_of(entry), offset_of(entry)))
+            .filter(|&(first, _)| first <= word)
+            .max()
+            .map(|(first, offset)| (first, self.ip(offset)))
     }
 
     fn ip(&self, offset: i32) -> u64 {
-        self.entry.wrapping_add_signed(i64::from(offset))
+        self.record.entry.wrapping_add_signed(i64::from(offset))
     }
 
     /// The unit at word `at` of a cache, as the translator would have made it.
@@ -182,9 +177,9 @@ impl Template {
     fn place(&self, at: usize) -> Unit {
         debug_assert!(at.is_multiple_of(2), "the pool is aligned to the unit");
         Unit {
-            code: self.words.to_vec(),
+            code: self.code().iter().map(|&w| u32::from_le_bytes(w)).collect(),
             entries: self.entries(at).collect(),
-            span: self.span,
+            span: self.span(),
             patch_sites: self.stubs(at).collect(),
             ..Unit::default()
         }
@@ -196,7 +191,9 @@ impl Template {
         &self,
         mut same: impl FnMut(u64, &[u8]) -> Result<bool, E>,
     ) -> Result<bool, E> {
-        for (mut at, mut run) in self.source.runs() {
+        let mut source = self.record.source();
+        for (mut at, len) in self.record.runs() {
+            let mut run = source.split_off(..len).unwrap_or(&[]);
             while !run.is_empty() {
                 let left = (PAGE_SIZE - at % PAGE_SIZE) as usize;
                 let (piece, rest) = run.split_at(left.min(run.len()));
@@ -210,11 +207,7 @@ impl Template {
     }
 
     fn footprint(&self) -> usize {
-        size_of::<Self>()
-            + size_of_val(&*self.words)
-            + size_of_val(&*self.entries)
-            + size_of_val(&*self.stubs)
-            + self.source.footprint()
+        size_of::<Self>() + self.record.heap()
     }
 }
 
@@ -293,7 +286,7 @@ impl TranslationStore {
             }
             shard.older.remove(&entry)
         };
-        let found = found.or_else(|| Some(Arc::new(self.file()?.get(entry)?)))?;
+        let found = found.or_else(|| Some(Arc::new(self.file()?.unit(entry)?)))?;
         self.insert(entry, &found);
         Some(found)
     }
@@ -361,7 +354,7 @@ impl TranslationStore {
         // Oldest first: the last one collected for an entry is the one to write.
         let mut news: HashMap<u64, Arc<Template>> = HashMap::default();
         if let Some(fallen) = crate::lock::lock_unpoisoned(&self.fallen).as_mut() {
-            news.extend(fallen.drain(..).map(|unit| (unit.entry, unit)));
+            news.extend(fallen.drain(..).map(|unit| (unit.record.entry, unit)));
         }
         for shard in &self.shards {
             let shard = crate::lock::lock_unpoisoned(shard);
@@ -394,7 +387,7 @@ impl TranslationStore {
 
     /// Keep `unit` as the one for `entry`, unless its bytes do not decide it.
     pub(super) fn put(&self, entry: u64, unit: &Arc<Template>) {
-        if !unit.source.is_complete() {
+        if !unit.complete {
             return;
         }
         if unit.image {
@@ -432,7 +425,7 @@ mod tests {
         // unit spells differently.
         let code = [0xc5, 0xf4, 0x58, 0xc2, 0xff, 0xd0, 0xc3];
         let (entry, at) = (0x14_0000_1000, 6);
-        let template = Template::new(entry, translated(&code, entry)).expect("in range");
+        let template = Template::new(entry, &translated(&code, entry)).expect("in range");
         let placed = template.place(at);
         let mut native = crate::a64::translate(&code, entry, entry, at, &|_| None).expect("unit");
         native
@@ -448,7 +441,7 @@ mod tests {
     fn a_placed_stub_is_where_its_words_are() {
         // `call +0x100`, whose callee is no part of the unit.
         let code = [0xe8, 0, 1, 0, 0, 0xc3];
-        let template = Template::new(0x1000, translated(&code, 0x1000)).expect("in range");
+        let template = Template::new(0x1000, &translated(&code, 0x1000)).expect("in range");
         let (home, moved) = (template.place(0), template.place(6));
         let [(target, stub)] = home.patch_sites[..] else {
             panic!("one stub: {:?}", home.patch_sites);
@@ -463,7 +456,7 @@ mod tests {
         let entry = 0x1fff;
         // `mov eax, 1; ret` across a page edge.
         let code = [0xb8, 1, 0, 0, 0, 0xc3];
-        let template = Template::new(entry, translated(&code, entry)).expect("in range");
+        let template = Template::new(entry, &translated(&code, entry)).expect("in range");
         for changed in 0..=code.len() {
             let mut now = code.to_vec();
             if let Some(byte) = now.get_mut(changed) {
@@ -482,7 +475,7 @@ mod tests {
     fn an_undecodable_unit_is_not_kept() {
         let store = TranslationStore::new();
         // `06` is no instruction in 64-bit mode.
-        let unit = Template::new(0x1000, translated(&[0x06], 0x1000)).expect("in range");
+        let unit = Template::new(0x1000, &translated(&[0x06], 0x1000)).expect("in range");
         store.put(0x1000, &Arc::new(unit));
         assert!(store.get(0x1000).is_none());
     }
@@ -494,7 +487,7 @@ mod tests {
         let writer = Writer::this().expect("a linked executable has a UUID");
         let path = std::env::temp_dir().join(format!("wie-store-{}", std::process::id()));
         let put = |store: &TranslationStore, entry: u64, image: bool| {
-            let mut unit = Template::new(entry, translated(&[0xc3], entry)).expect("in range");
+            let mut unit = Template::new(entry, &translated(&[0xc3], entry)).expect("in range");
             unit.mark_image(|first, end| {
                 assert_eq!((first, end), (entry, entry + 1));
                 image
@@ -549,7 +542,7 @@ mod tests {
     #[test]
     fn a_shard_keeps_what_is_used_within_its_bound() {
         let mut shard = Shard::default();
-        let unit = Arc::new(Template::new(0, translated(&[0xc3], 0)).expect("in range"));
+        let unit = Arc::new(Template::new(0, &translated(&[0xc3], 0)).expect("in range"));
         let fits = HALF_BYTES / unit.footprint();
         for entry in 0..=fits as u64 {
             shard.insert(entry, Arc::clone(&unit));
