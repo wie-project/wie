@@ -148,10 +148,28 @@ for p in ("pcmpistri","vpcmpistri"):
     for imm in (0x40,0x42,0x41,0x43,0x15):
         add(f"{p} xmm1,xmm2,{imm}"); add(f"{p} xmm2,xmm1,{imm}"); add(f"{p} xmm0,xmm0,{imm}"); add(f"{p} xmm1,[rsi+16],{imm}")
 
+# SSE3 and SSSE3 lane ops, legacy and VEX.
+for m in "addsubps addsubpd haddps haddpd hsubps hsubpd phaddw phaddd phaddsw phsubw phsubd phsubsw psignb psignw psignd pmaddubsw pmulhrsw".split():
+    add(f"{m} xmm0,xmm1"); add(f"{m} xmm0,xmm0"); add(f"{m} xmm3,[rsi+16]")
+    for r,mem in (("xmm","[rsi+16]"),("ymm","[rsi+32]")):
+        add(f"v{m} {r}0,{r}1,{r}2"); add(f"v{m} {r}0,{r}0,{r}1"); add(f"v{m} {r}0,{r}1,{r}0"); add(f"v{m} {r}3,{r}1,{mem}")
+for imm in (0x00,0x5a,0xd6):
+    add(f"vinsertps xmm0,xmm1,xmm2,{imm}"); add(f"vinsertps xmm0,xmm1,xmm0,{imm}"); add(f"vinsertps xmm3,xmm1,[rsi+4],{imm}")
+add("vextractps eax,xmm1,2"); add("vextractps [rsi+4],xmm1,3")
+for m in "vaesenc vaesenclast vaesdec vaesdeclast".split():
+    add(f"{m} xmm0,xmm1,xmm2"); add(f"{m} xmm0,xmm1,xmm0"); add(f"{m} xmm3,xmm1,[rsi+16]")
+add("vaesimc xmm0,xmm1")
+
 # Packed doubles narrowed to half the width, from 32 bytes.
 for m in "vcvtpd2ps vcvtpd2dq vcvttpd2dq".split():
     add(f"{m} xmm3,ymm1"); add(f"{m} xmm1,ymm1"); add(f"{m} xmm3,YMMWORD PTR [rsi+32]")
     add(f"{m} xmm3,XMMWORD PTR [rsi+16]")
+
+# Masked moves, both directions, with the memory operand off its alignment too.
+for m in "vmaskmovps vmaskmovpd vpmaskmovd vpmaskmovq".split():
+    for r,sz in (("xmm",16),("ymm",32)):
+        add(f"{m} {r}0,{r}1,[rsi+{sz}]"); add(f"{m} {r}1,{r}1,[rsi+{sz}]"); add(f"{m} {r}9,{r}2,[rsi+{sz+4}]")
+        add(f"{m} [rsi+{sz}],{r}1,{r}2"); add(f"{m} [rsi+{sz}],{r}1,{r}1"); add(f"{m} [rsi+{sz+4}],{r}9,{r}0")
 
 open("t.s","w").write(".intel_syntax noprefix\n"+"\n".join(lines)+"\n")
 subprocess.check_call(["x86_64-w64-mingw32-as","t.s","-o","t.o"])

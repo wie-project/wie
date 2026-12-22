@@ -603,6 +603,19 @@ pub(super) fn try_exec(
                 from_f64x2(out)
             })
         }
+        M::Mpsadbw => {
+            let imm = usize::from(instr.immediate8());
+            binary_xmm(mem, regs, instr, |a, b| {
+                let (a, b) = (a.to_le_bytes(), b.to_le_bytes());
+                let (from_a, from_b) = (((imm >> 2) & 1) * 4, (imm & 3) * 4);
+                (0..8).fold(0_u128, |out, i| {
+                    let sum: u16 = (0..4)
+                        .map(|k| u16::from(a[from_a + i + k].abs_diff(b[from_b + k])))
+                        .sum();
+                    out | (u128::from(sum) << (i * 16))
+                })
+            })
+        }
         M::Phminposuw => unary_xmm(mem, regs, instr, |v| {
             let mut min_val = u16::MAX;
             let mut min_idx = 0_u16;
