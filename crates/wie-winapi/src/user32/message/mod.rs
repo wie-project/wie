@@ -340,57 +340,28 @@ pub fn handle_call_next_hook_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 
     ctx.finish(return_value)
 }
-/// How long a worker thread's empty `GetMessage` sleeps before re-checking.
-///
-/// A posted message wakes the thread at once; this bounds the wait for what
-/// nobody posts: `WM_TIMER` and `WM_PAINT` are made up by the re-check itself.
-const WORKER_MESSAGE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
-
-/// A worker's message wake queue and its count before the messages were scanned.
-///
-/// The host posts input without the WinAPI lock, so a message can land between
-/// the scan and the park; a count taken before the scan makes that park return
-/// at once instead of sleeping on it.
-struct PostedMark {
-    queue: std::sync::Arc<crate::pthread::WakeQueue>,
-    observed: u64,
-}
-
-/// The mark for the calling thread; `None` on the primary thread, whose empty
-/// queue is the runtime pump's business.
-fn mark_posted(state: &WinApiState) -> Option<PostedMark> {
+/// Have the calling thread hear of posts from here on, before it looks at its
+/// queue: the host posts without the WinAPI lock, so a message can land between
+/// the look and the park.
+fn listen_for_posts(state: &WinApiState) {
     let tid = state.kernel.threads.current_tid();
-    let mut messages = state.lock_message_queue();
-    if tid == messages.primary_tid {
-        return None;
-    }
-    let queue = messages.queues.posted_queue(tid);
-    let observed = queue.observe();
-    Some(PostedMark { queue, observed })
+    let _inbox = state.kernel.sync.wake_hub.inbox_for(tid);
 }
 
 /// The signal for an empty `GetMessage` queue on the calling thread.
 ///
-/// The primary thread yields to the runtime pump (`WaitingForMessage`), which
-/// also runs due timers. A worker thread has no pump to yield to — that
-/// signal used to end the thread — so it parks until a message is posted to it
-/// (or for a short slice) and then re-enters `GetMessage`, which re-checks its
-/// own queue.
-fn wait_for_message(state: &mut WinApiState, posted: Option<PostedMark>) -> anyhow::Error {
+/// The primary thread yields to the runtime pump (`WaitingForMessage`). A worker
+/// parks until something is sent to it, or its next `WM_TIMER` is due, and then
+/// runs `GetMessage` again.
+fn wait_for_message(state: &WinApiState) -> anyhow::Error {
     let tid = state.kernel.threads.current_tid();
-    let Some(PostedMark { queue, observed }) = posted else {
+    if tid == state.lock_message_queue().primary_tid {
         return WinApiControlSignal::WaitingForMessage.into();
-    };
-    state.pthread().parks.insert(
-        tid,
-        crate::pthread::PtPark {
-            queue,
-            observed,
-            slice: WORKER_MESSAGE_POLL,
-        },
-    );
+    }
     WinApiControlSignal::HostPark {
-        reason: crate::HostParkReason::PthreadWait,
+        reason: crate::HostParkReason::Message {
+            until: state.idle_message_deadline(tid),
+        },
     }
     .into()
 }
@@ -404,13 +375,12 @@ fn empty_queue_result(
     state: &mut WinApiState,
     message_address: u64,
     api_name: &str,
-    posted: Option<PostedMark>,
 ) -> Result<WinApiHandlerResult> {
     // A modal dialog is open: never synthesize the regression-mode WM_QUIT —
     // it would close the dialog the instant it opens. Yield so the runtime can
     // keep the guest alive (the dialog's own EndDialog posts the real quit).
     if state.lock_message_queue().dialog_depth > 0 {
-        return Err(wait_for_message(state, posted));
+        return Err(wait_for_message(state));
     }
 
     let return_value = match state.window_state().message_queue_idle_policy {
@@ -436,7 +406,7 @@ fn empty_queue_result(
         }
 
         MessageQueueIdlePolicy::YieldOnIdle => {
-            return Err(wait_for_message(state, posted));
+            return Err(wait_for_message(state));
         }
     };
 
@@ -466,7 +436,7 @@ pub fn handle_get_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 
     let maximum_message = low_u32(maximum_message_raw, "GetMessageA maximum message")?;
 
-    let posted = mark_posted(state);
+    listen_for_posts(state);
 
     // Keyboard messages go to the focus window; rewrite before the filter scan
     // so the filter and the returned MSG both carry the effective target.
@@ -524,7 +494,7 @@ pub fn handle_get_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
             drop(queue);
             // The synthesized message matched by construction; if it vanished
             // anyway, fall through to the empty-queue policy.
-            return empty_queue_result(engine, state, message_address, "GetMessageA", posted);
+            return empty_queue_result(engine, state, message_address, "GetMessageA");
         };
         let queued = messages.remove(synthesized_index);
         drop(queue);
@@ -538,7 +508,7 @@ pub fn handle_get_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 
         u64::from(queued.message != WM_QUIT)
     } else {
-        return empty_queue_result(engine, state, message_address, "GetMessageA", posted);
+        return empty_queue_result(engine, state, message_address, "GetMessageA");
     };
 
     ctx.finish(return_value)
@@ -1064,7 +1034,7 @@ mod tests {
     /// (`InvalidateRect` bErase, `SetWindowPlacement`, ...) leaves behind.
     fn mark_erase_pending(state: &mut WinApiState, hwnd: u64) {
         if let Some(window) = find_window_mut(state, hwnd) {
-            window.invalidated = true;
+            window.invalidate();
             window.flags.insert(WindowFlags::ERASE_BACKGROUND);
         }
     }
@@ -1235,7 +1205,7 @@ mod tests {
         if let Some(window) = find_window_mut(&mut state, hwnd) {
             window.width = 128;
             window.height = 64;
-            window.invalidated = true;
+            window.invalidate();
             window.flags.insert(WindowFlags::ERASE_BACKGROUND);
         }
 

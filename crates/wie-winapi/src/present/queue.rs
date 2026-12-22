@@ -4,32 +4,6 @@
 //! `mod.rs`).
 
 use foldhash::HashMap;
-use std::sync::{Arc, Condvar, Mutex};
-
-#[derive(Debug)]
-pub struct MessageSignal {
-    /// Set to `true` when a message is posted; the GUI loop uses this
-    /// with the condvar to wake the guest when input arrives.
-    pub triggered: Mutex<bool>,
-    /// Condvar for wait‑based message notification.
-    pub cvar: Condvar,
-}
-
-impl MessageSignal {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            triggered: Mutex::new(false),
-            cvar: Condvar::new(),
-        }
-    }
-}
-
-impl Default for MessageSignal {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// The per-thread sub-queues of the guest message pump.
 ///
@@ -57,9 +31,6 @@ pub struct MessageQueues {
     /// never re-used. Removing entries would mean mirroring two removal paths
     /// for zero behavioural gain.
     window_owner_tids: HashMap<u64, u32>,
-    /// What a worker thread's empty `GetMessage` sleeps on, per TID. Created on
-    /// the worker's first call, so a thread that never pumps costs nothing.
-    posted: HashMap<u32, Arc<crate::pthread::WakeQueue>>,
 }
 
 impl MessageQueues {
@@ -119,20 +90,10 @@ impl MessageQueues {
 
     /// Push one fully-formed message onto `tid`'s sub-queue.
     ///
-    /// The caller owns the full record shape (timestamps, cursor point). NO
-    /// wake token is broadcast here — [`MessageQueue::push_to`] and
-    /// [`MessageQueue::push_host`] do that, and a direct caller (e.g.
-    /// `RuntimeSession::post_message`) must broadcast explicitly.
-    pub fn push_message(&mut self, tid: u32, message: crate::QueuedWindowMessage) {
+    /// The caller owns the full record shape (timestamps, cursor point), and
+    /// wakes the thread ([`MessageQueue::push`] does both).
+    fn push_message(&mut self, tid: u32, message: crate::QueuedWindowMessage) {
         self.queue_for(tid).push(message);
-        if let Some(posted) = self.posted.get(&tid) {
-            posted.wake();
-        }
-    }
-
-    /// The queue every [`Self::push_message`] to `tid` wakes.
-    pub(crate) fn posted_queue(&mut self, tid: u32) -> Arc<crate::pthread::WakeQueue> {
-        Arc::clone(self.posted.entry(tid).or_default())
     }
 }
 
@@ -150,11 +111,8 @@ pub struct MessageQueue {
     /// owner (host posts know no "current thread"; the primary thread owns
     /// the windowing loop, so its queue is the correct catch-all).
     pub primary_tid: u32,
-    /// Cross-thread signal: a message was posted.
-    pub signal: Arc<MessageSignal>,
-    /// Wake hub for parked guest threads (Painpoint 1). Wired at session
-    /// init to the SAME hub as [`crate::sync_obj::SyncState::wake_hub`]; a
-    /// default (unwired) queue broadcasts into an empty hub — a no-op.
+    /// How a post wakes the thread it is for. The session shares its
+    /// [`crate::sync_obj::SyncState::wake_hub`] here; the default hub is empty.
     pub wake: crate::wake::WakeHub,
     /// Number of modal dialogs currently open in the process.
     ///
@@ -188,10 +146,15 @@ impl MessageQueue {
         Self {
             queues: MessageQueues::default(),
             primary_tid,
-            signal: Arc::new(MessageSignal::new()),
             wake: crate::wake::WakeHub::default(),
             dialog_depth: 0,
         }
+    }
+
+    /// Queue `message` for `tid` and wake that thread.
+    pub fn push(&mut self, tid: u32, message: crate::QueuedWindowMessage) {
+        self.queues.push_message(tid, message);
+        self.wake.send_to(tid);
     }
 
     /// Push one message into `tid`'s sub-queue with a fresh timestamp and a
@@ -211,7 +174,7 @@ impl MessageQueue {
         long_parameter: u64,
     ) -> anyhow::Result<()> {
         let time = message_time();
-        self.queues.push_message(
+        self.push(
             tid,
             crate::QueuedWindowMessage {
                 window_handle,
@@ -223,14 +186,6 @@ impl MessageQueue {
                 point_y: 0,
             },
         );
-        // A queued message may unblock a parked GetMessage — send one token
-        // per push. Tokens are hints: a woken pump re-checks ITS OWN queue and
-        // re-parks when nothing matches its filter.
-        //
-        // `broadcast`, not `send_to`: the hub cannot be told which inbox to
-        // wake without threading the tid through, and over-waking is safe
-        // (a spuriously woken pump re-parks) while under-waking hangs.
-        self.wake.broadcast(crate::wake::Wake::MessagePosted);
         Ok(())
     }
 
@@ -258,7 +213,7 @@ impl MessageQueue {
     ) {
         let tid = self.queues.resolve_tid(window_handle, self.primary_tid);
         let time = message_time();
-        self.queues.push_message(
+        self.push(
             tid,
             crate::QueuedWindowMessage {
                 window_handle,
@@ -270,7 +225,6 @@ impl MessageQueue {
                 point_y,
             },
         );
-        self.wake.broadcast(crate::wake::Wake::MessagePosted);
     }
 }
 
@@ -289,7 +243,7 @@ mod tests {
     const WORKER_TID: u32 = crate::FIRST_WORKER_TID;
 
     /// A host post to a window owned by another thread lands in THAT thread's
-    /// sub-queue and still broadcasts the wake token — the host holds only the
+    /// sub-queue and wakes it, and no other thread — the host holds only the
     /// queue mutex, so routing must come from the mirrored owner index.
     #[test]
     fn host_post_routes_to_the_windows_owning_thread_and_wakes_it() {
@@ -300,8 +254,6 @@ mod tests {
             .register_window_owner(hwnd.as_u64(), WORKER_TID);
         let worker_inbox = queue.wake.inbox_for(WORKER_TID);
         let primary_inbox = queue.wake.inbox_for(crate::PRIMARY_THREAD_ID);
-        worker_inbox.drain();
-        primary_inbox.drain();
 
         queue.push_host(hwnd, 0x0100, 0xAB, 0, 7, 9);
 
@@ -313,27 +265,8 @@ mod tests {
             queue.queues.messages(crate::PRIMARY_THREAD_ID).is_empty(),
             "the primary queue is untouched"
         );
-        // Deliberate scope decision: the push BROADCASTS (over-waking is safe,
-        // under-waking hangs), so BOTH inboxes see the token; only the
-        // routing is per-thread.
-        assert_eq!(primary_inbox.drain(), 1, "broadcast wakes every inbox");
-        assert_eq!(worker_inbox.drain(), 1, "the owner is woken too");
-    }
-
-    /// A post moves the count its own thread sleeps on, and no other thread's.
-    #[test]
-    fn a_post_wakes_only_the_thread_it_was_posted_to() {
-        let mut queue = MessageQueue::default();
-        let posted = queue.queues.posted_queue(WORKER_TID);
-        let other = queue.queues.posted_queue(WORKER_TID + 2);
-        let (before, other_before) = (posted.observe(), other.observe());
-
-        queue
-            .push_to(WORKER_TID, Hwnd::NULL, 0x0400, 0, 0)
-            .expect("post to the worker");
-
-        assert_ne!(posted.observe(), before, "the worker's park ends");
-        assert_eq!(other.observe(), other_before, "nobody else is woken");
+        assert!(worker_inbox.take(), "the owner is woken");
+        assert!(!primary_inbox.take(), "and nobody else");
     }
 
     /// A host post for a window with no mirrored owner falls back to the
@@ -380,11 +313,10 @@ mod tests {
     fn foreign_tid_post_reaches_the_target_threads_parked_inbox() {
         let mut queue = MessageQueue::default();
         let worker_inbox = queue.wake.inbox_for(WORKER_TID);
-        worker_inbox.drain();
         queue
             .push_to(WORKER_TID, Hwnd::NULL, 0x8000, 0xDEAD, 0xBEEF)
             .expect("post");
-        assert_eq!(worker_inbox.drain(), 1);
+        assert!(worker_inbox.take());
         assert_eq!(queue.queues.messages(WORKER_TID).len(), 1);
     }
 }
