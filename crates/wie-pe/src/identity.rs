@@ -45,27 +45,21 @@ pub struct AppIdentity {
     pub icon: Option<IconData>,
 }
 
-/// Read the identity of the PE at `path`.
+/// Read the identity of the PE at `path`, whose contents are `image`.
 ///
-/// A file that cannot be read, or whose headers do not parse, still yields an
-/// identity: the file stem with [`NameSource::ExeStem`] and no icon.
+/// Contents that do not parse, such as none at all for a file that cannot be
+/// read, still yield an identity: the file stem with [`NameSource::ExeStem`] and
+/// no icon.
 #[must_use]
-pub fn app_identity_from_file(path: &Path) -> AppIdentity {
+pub fn app_identity_of(path: &Path, image: &[u8]) -> AppIdentity {
     let stem = path
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or_default();
-    let Ok(bytes) = std::fs::read(path) else {
-        return AppIdentity {
-            name: fallback_name(stem),
-            name_source: NameSource::ExeStem,
-            icon: None,
-        };
-    };
-    let sections = crate::pe_map_plan_from_bytes(&bytes)
+    let sections = crate::pe_map_plan_from_bytes(image)
         .map(|plan| plan.sections)
         .unwrap_or_default();
-    app_identity_from_bytes(stem, &bytes, &sections)
+    app_identity_from_bytes(stem, image, &sections)
 }
 
 /// Read the identity out of already-loaded image bytes.
@@ -261,7 +255,7 @@ mod tests {
         let Some(path) = real_exe("doomretro/doomretro.exe") else {
             return;
         };
-        let identity = app_identity_from_file(&path);
+        let identity = app_identity_of(&path, &std::fs::read(&path).expect("readable"));
         assert_eq!(identity.name, "DOOM Retro");
         assert_eq!(identity.name_source, NameSource::FileDescription);
         match identity.icon.expect("the 256 px PNG icon") {
@@ -275,7 +269,7 @@ mod tests {
         let Some(path) = real_exe("notepad.exe") else {
             return;
         };
-        let identity = app_identity_from_file(&path);
+        let identity = app_identity_of(&path, &std::fs::read(&path).expect("readable"));
         assert_eq!(identity.name, "ReactOS Notepad");
         assert_eq!(identity.name_source, NameSource::FileDescription);
         match identity.icon.expect("a decoded DIB icon") {
@@ -289,7 +283,7 @@ mod tests {
 
     #[test]
     fn unreadable_file_yields_the_stem() {
-        let identity = app_identity_from_file(Path::new("/nonexistent/none/wie-missing.exe"));
+        let identity = app_identity_of(Path::new("/nonexistent/none/wie-missing.exe"), &[]);
         assert_eq!(identity.name, "wie-missing");
         assert_eq!(identity.name_source, NameSource::ExeStem);
         assert!(identity.icon.is_none());

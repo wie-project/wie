@@ -49,9 +49,10 @@ pub struct GuiIdentity {
 
 impl GuiIdentity {
     /// Read the identity out of the PE at `path` (best-effort; see
-    /// [`wie_pe::identity::app_identity_from_file`]).
+    /// [`wie_pe::identity::app_identity_of`]).
     pub fn load(path: &Path) -> Self {
-        let identity = wie_pe::identity::app_identity_from_file(path);
+        let image = wie_runtime::host::ImageFile::open(path).unwrap_or_default();
+        let identity = wie_pe::identity::app_identity_of(path, &image);
         let icon = match identity.icon {
             Some(IconData::Rgba(image)) => Some(image),
             Some(IconData::Png(bytes)) => {

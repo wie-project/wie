@@ -28,7 +28,7 @@ pub use clr::{
     CLR_HEADER_SIZE, ClrHeader, PeImage, clr_header_from_bytes, clr_header_from_parsed,
     is_il_only_bytes,
 };
-pub use identity::{AppIdentity, NameSource, app_identity_from_bytes, app_identity_from_file};
+pub use identity::{AppIdentity, NameSource, app_identity_from_bytes, app_identity_of};
 pub use resources::{
     DialogItemTemplate, DialogTemplate, IconData, IconGroup, IconGroupEntry, IconImage, ItemClass,
     MenuItemTemplate, MenuTemplate, PixelRect, RgbaImage,
