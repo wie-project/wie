@@ -265,6 +265,19 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     }),
 ];
 
+/// Every library/export with an in-guest stub.
+pub(crate) fn stubbed_exports() -> impl Iterator<Item = (&'static str, &'static str)> {
+    CLASSIFY_TABLE.iter().flat_map(|&(library, name, _)| {
+        let (first, second) = match library {
+            NT_LIBRARY => ("KERNEL32.dll", Some("ntdll.dll")),
+            _ => (library, None),
+        };
+        std::iter::once(first)
+            .chain(second)
+            .map(move |library| (library, name))
+    })
+}
+
 /// Classify a library/export as an in-guest stub when safe under Microsoft Learn.
 #[must_use]
 pub(crate) fn classify_guest_stub(

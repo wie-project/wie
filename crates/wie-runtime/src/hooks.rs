@@ -372,11 +372,13 @@ fn resolve_ext_com(address: u64) -> Option<ResolvedFakeApi> {
     })
 }
 
-/// Collect every known plantable entry for guest stubs: IAT + soft table uniques.
+/// Collect every known plantable entry for guest stubs: IAT + `stubbed` + soft
+/// table uniques.
 ///
 /// Uses a [`HashSet`] of known VAs for O(n+m) dedup instead of O(n×m) linear scan.
 pub(crate) fn collect_stub_entries(
     iat_entries: &[RuntimeFakeApiEntry],
+    stubbed: Vec<RuntimeFakeApiEntry>,
     soft: &SoftApiTable,
 ) -> Vec<RuntimeFakeApiEntry> {
     let soft = soft.snapshot();
@@ -388,9 +390,9 @@ pub(crate) fn collect_stub_entries(
         seen.insert(e.fake_target_va);
         out.push(e.clone());
     }
-    for e in &soft {
+    for e in stubbed.into_iter().chain(soft) {
         if seen.insert(e.fake_target_va) {
-            out.push(e.clone());
+            out.push(e);
         }
     }
     out
