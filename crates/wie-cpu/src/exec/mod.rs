@@ -52,10 +52,10 @@ use sse_types::{FpOp, SseBitOp};
 use string::{exec_cmps, exec_lods, exec_movs, exec_scas, exec_stos};
 
 // Re-exports preserving the `exec::` surface for iced_cpu.rs / vm / lib.rs.
-// `iced_decode_cache_flush` is only called from tests today, so the re-export
-// is dead in lib builds (matches the original `#[allow(dead_code)]`).
-#[allow(unused_imports)]
+#[cfg(test)]
 pub(crate) use cache::iced_decode_cache_flush;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use cache::iced_decode_cache_forget;
 pub(crate) use sse_types::{SseCvtOp, SseFpBinOp, SseFpUnOp, SseIntOp, SseShiftOp};
 
 /// Access kind for invalid-memory reporting.

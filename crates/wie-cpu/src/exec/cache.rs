@@ -301,19 +301,26 @@ pub(super) fn decode_at_detail(mem: &GuestMemory, rip: u64) -> DecodeOutcome {
     DecodeOutcome::Decoded(instr, len)
 }
 
-/// Invalidate the entire per-thread iced decode cache.
+/// Decode the instruction at `rip` again the next time it runs.
 ///
-/// Callers use this when they know something perturbed guest code without
-/// bumping [`GuestMemory::generation`] (e.g. an explicit `FlushInstructionCache`
-/// or a SMC path that wants to be safe). Exposed but unused today; kept for
-/// future SMC/`FlushInstructionCache` hookup.
-#[allow(dead_code)]
-pub(crate) fn iced_decode_cache_flush() {
+/// A write to guest code does not move [`GuestMemory::generation`], so an engine
+/// that uses the interpreter for single instructions says which one it wants.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    expect(dead_code, reason = "only the VM backend interprets one instruction")
+)]
+pub(crate) fn iced_decode_cache_forget(rip: u64) {
     DECODE_CACHE.with(|c| {
-        for slot in c.borrow_mut().iter_mut() {
+        if let Some(slot) = c.borrow_mut().get_mut(decode_slot_index(rip)) {
             *slot = DecodeSlot::empty();
         }
     });
+}
+
+/// Invalidate the entire per-thread iced decode cache.
+#[cfg(test)]
+pub(crate) fn iced_decode_cache_flush() {
+    DECODE_CACHE.with(|c| c.borrow_mut().fill(DecodeSlot::empty()));
 }
 
 #[cfg(test)]
