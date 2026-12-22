@@ -156,7 +156,7 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 
     // A `CreatePipe` end is a cross-session IPC handle: its ring lives in
     // `crate::ipc`, so a child inherited the same object the parent wrote.
-    if state.ipc().is_pipe_handle(handle) {
+    if state.kernel.sync.pipe_end(handle).is_some() {
         return crate::kernel32::ipc::handle_anonymous_pipe_read(
             ctx,
             handle,
@@ -168,7 +168,7 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 
     // A named-pipe end is not a file: the pipe table owns its bytes, and a read
     // with nothing queued parks and re-enters instead of returning EOF.
-    let is_pipe = crate::kernel32::os_floor::is_pipe_handle(state, handle);
+    let is_pipe = state.kernel.sync.named_pipe(handle).is_some();
     if is_pipe {
         // Argument 5 is `LPOVERLAPPED`: a port-associated handle completes
         // through the port, not through `lpNumberOfBytesRead`.
@@ -338,7 +338,7 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     }
 
     // A `CreatePipe` end (see ReadFile): the ring is the cross-session object.
-    if state.ipc().is_pipe_handle(handle) {
+    if state.kernel.sync.pipe_end(handle).is_some() {
         return crate::kernel32::ipc::handle_anonymous_pipe_write(
             ctx,
             handle,
@@ -350,7 +350,7 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 
     // A named-pipe end is not a file: write into the instance's ring, blocking
     // (park + re-enter) when it is full.
-    let is_pipe = crate::kernel32::os_floor::is_pipe_handle(state, handle);
+    let is_pipe = state.kernel.sync.named_pipe(handle).is_some();
     if is_pipe {
         let overlapped = arg(engine, 4).unwrap_or(0);
         return crate::kernel32::os_floor::handle_pipe_write(
@@ -482,7 +482,7 @@ pub fn handle_backup_read(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
         state.process.last_error = 0;
         return ctx.finish(1);
     }
-    if let Some(file) = state.file_io.open_files.get_mut(&handle) {
+    if let Some(file) = state.kernel.sync.file_mut(handle) {
         let mut data = vec![0_u8; usize::try_from(to_read).unwrap_or(0)];
         let read_len = file.read_at(file.cursor, &mut data).unwrap_or(0);
         engine.mem_write(buf, data.get(..read_len).unwrap_or_default())?;
@@ -509,7 +509,7 @@ pub fn handle_backup_seek(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     let lo_va = engine.read_r9()?;
     let _hi_va = arg(engine, 4).unwrap_or(0);
     let _context = arg(engine, 5).unwrap_or(0);
-    if let Some(file) = state.file_io.open_files.get_mut(&handle) {
+    if let Some(file) = state.kernel.sync.file_mut(handle) {
         let offset = lo | (hi << 32);
         file.cursor = offset;
         if lo_va != 0 {
@@ -582,7 +582,7 @@ pub fn handle_backup_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         &chunk[..]
     };
     let restored = u64::try_from(data.len()).unwrap_or(0);
-    let (is_written, path, cursor_before) = match state.file_io.open_files.get_mut(&handle) {
+    let (is_written, path, cursor_before) = match state.kernel.sync.file_mut(handle) {
         Some(file) => {
             let path = file.path.clone();
             let cursor_before = file.cursor;
@@ -620,7 +620,7 @@ pub fn handle_flush_file_buffers(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
-    if crate::kernel32::os_floor::is_pipe_handle(state, handle) {
+    if state.kernel.sync.named_pipe(handle).is_some() {
         return crate::kernel32::os_floor::handle_pipe_flush(ctx);
     }
     let return_value = if is_open_file_handle(state, handle) {

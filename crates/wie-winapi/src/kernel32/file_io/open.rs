@@ -22,16 +22,16 @@ pub(crate) fn paths_match_guest(requested: &str, candidate: &str) -> bool {
     crate::vfs::paths_equal_ci(requested, candidate)
 }
 pub(crate) fn find_open_file(state: &WinApiState, handle: u64) -> Option<&OpenGuestFile> {
-    state.file_io.open_files.get(&handle)
+    state.kernel.sync.file(handle)
 }
 pub(crate) fn find_open_file_mut(
     state: &mut WinApiState,
     handle: u64,
 ) -> Option<&mut OpenGuestFile> {
-    state.file_io.open_files.get_mut(&handle)
+    state.kernel.sync.file_mut(handle)
 }
 pub(crate) fn is_open_file_handle(state: &WinApiState, handle: u64) -> bool {
-    state.file_io.open_files.contains_key(&handle)
+    state.kernel.sync.file(handle).is_some()
 }
 pub fn open_guest_path(state: &mut WinApiState, guest_path: &str) -> Result<u64> {
     match open_or_create_guest_path(state, guest_path, 0, OPEN_EXISTING) {
@@ -244,13 +244,11 @@ impl OpenRequest {
                 if self.list_directory
                     && let Ok(handle) = handle
                 {
-                    state.kernel.sync.watch_handles.insert(
-                        handle,
-                        std::sync::Arc::new(crate::sync_obj::DirectoryWatchObject::new(
-                            &self.full_path,
-                            host,
-                        )),
-                    );
+                    if let Some(directory) = state.kernel.sync.file_mut(handle) {
+                        directory.watch = Some(std::sync::Arc::new(
+                            crate::sync_obj::DirectoryWatchObject::new(&self.full_path, host),
+                        ));
+                    }
                 }
                 return handle
                     .map(OpenFileOutcome::Handle)
@@ -366,7 +364,7 @@ fn resolve_guest_file_bytes_inner(state: &WinApiState, guest_path: &str) -> Resu
 
     // A handle already open on a virtual file holds its current bytes, which
     // reach the file only when it closes.
-    if let Some(open) = state.file_io.open_files.values().find(|file| {
+    if let Some((_, open)) = state.kernel.sync.files().find(|(_, file)| {
         file.host_path.is_none() && !file.null_device && paths_match_guest(&file.path, guest_path)
     }) {
         return Ok(open.bytes.clone());
@@ -440,35 +438,28 @@ pub(crate) fn allocate_open_file(
     bytes: Vec<u8>,
     host_path: Option<PathBuf>,
 ) -> Result<u64> {
-    let handle = state.file_io.next_file_handle.as_u64();
-
-    state.file_io.next_file_handle = crate::FileHandle::from(
-        state
-            .file_io
-            .next_file_handle
-            .as_u64()
-            .checked_add(1)
-            .context("guest file handle allocator overflow")?,
-    );
     let host_id = host_path.as_deref().and_then(super::coherence::host_id_of);
-
-    state.file_io.open_files.insert(
-        handle,
-        OpenGuestFile {
-            handle,
-            path: std::sync::Arc::from(path),
-            file: None,
-            bytes,
-            cursor: 0,
-            host_path: host_path.map(|p| std::sync::Arc::from(p.as_path())),
-            guest_slot_index: None,
-            delete_on_close: false,
-            granted_access: FILE_ALL_ACCESS,
-            null_device: false,
-            append_only: false,
-            host_id,
-        },
-    );
+    let file = OpenGuestFile {
+        // The table fills it in.
+        handle: 0,
+        path: std::sync::Arc::from(path),
+        file: None,
+        bytes,
+        cursor: 0,
+        host_path: host_path.map(|p| std::sync::Arc::from(p.as_path())),
+        guest_slot_index: None,
+        delete_on_close: false,
+        granted_access: FILE_ALL_ACCESS,
+        null_device: false,
+        append_only: false,
+        host_id,
+        scan: None,
+        watch: None,
+    };
+    let handle = state
+        .kernel
+        .sync
+        .insert(crate::KernelObject::File(Box::new(file)));
 
     // Keep legacy single-handle fields in sync when opening the main executable.
     if is_main_module_path(state, path) {

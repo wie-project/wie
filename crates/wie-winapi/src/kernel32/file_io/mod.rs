@@ -56,8 +56,10 @@ pub fn handle_get_file_type(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         // deciding whether the handle can be seeked: answering UNKNOWN sends
         // Chromium's channel setup down a `GetFileInformationByHandle` probe
         // that a pipe cannot satisfy.
-        _ if crate::kernel32::os_floor::is_pipe_handle(state, handle)
-            || state.ipc().is_pipe_handle(handle) =>
+        _ if matches!(
+            state.kernel.sync.object(handle),
+            Some(crate::KernelObject::PipeEnd(_) | crate::KernelObject::NamedPipe(_))
+        ) =>
         {
             state.process.last_error = 0;
             FILE_TYPE_PIPE
@@ -272,74 +274,57 @@ pub fn handle_create_file_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 pub fn handle_create_file_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     create_file(ctx, false)
 }
-/// Take the open file `handle` out of the session, and delete the file when it
-/// was marked for that.
-pub(crate) fn close_open_file(
-    engine: &mut dyn wie_cpu::CpuEngine,
+/// What closing a file or directory handle does while the handle still exists.
+pub(crate) fn before_close(
+    mut engine: Option<&mut dyn wie_cpu::CpuEngine>,
     state: &mut WinApiState,
     handle: u64,
 ) {
-    let _ = crate::guest_io_host::unregister_open_file(engine, state, handle).ok();
+    if let Some(engine) = engine.as_deref_mut() {
+        let _ = crate::guest_io_host::unregister_open_file(engine, state, handle).ok();
+    }
     if let Some(open_file) = find_open_file(state, handle) {
         let path = open_file.path.clone();
         sync_open_bytes_to_virtual(state, &path, handle);
     }
-    let closed = state.file_io.open_files.remove(&handle);
-    // Drop the NT directory-enumeration cursor: the scan belongs to the
-    // handle, and a handle value must not resume another directory's walk.
-    state.file_io.dir_scans.remove(&handle);
-    // Drop any directory-watch anchor for this handle (stops the watcher).
-    // An overlapped `ReadDirectoryChangesW` still in flight on it completes
-    // first, with `ERROR_OPERATION_ABORTED`, so a thread blocked in
+    // An overlapped `ReadDirectoryChangesW` still in flight completes with
+    // `ERROR_OPERATION_ABORTED`, so a thread blocked in
     // `GetQueuedCompletionStatus` sees the close instead of hanging.
-    crate::kernel32::os_floor::abort_pending_read(engine, state, handle);
-    if let Some(watch) = state.kernel.sync.watch_handles.remove(&handle) {
+    if let Some(engine) = engine {
+        crate::kernel32::os_floor::abort_pending_read(engine, state, handle);
+    }
+}
+
+/// What it does after the handle is gone.
+pub(crate) fn after_close(state: &mut WinApiState, closed: &OpenGuestFile) {
+    if let Some(watch) = &closed.watch {
         watch.deactivate();
     }
-    if let Some(closed) = closed.filter(|closed| closed.delete_on_close) {
+    // A lock dies with the handle it was taken through.
+    state
+        .file_io
+        .file_locks
+        .retain(|held| held.handle != closed.handle);
+    if closed.delete_on_close {
         // The delete sets last-error; the caller has its own.
         let last_error = state.process.last_error;
         let _ = finish_delete_on_close(state, &closed.path, closed.is_directory());
         state.process.last_error = last_error;
     }
 }
+
 /// Handles `KERNEL32.dll!CloseHandle`.
 pub fn handle_close_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let handle = engine
-        .read_rcx()
-        .context("failed to read RCX for CloseHandle")?;
-
-    let return_value = if handle == 0 || handle == INVALID_HANDLE_VALUE {
-        state.process.last_error = ERROR_INVALID_HANDLE;
-        0
-    } else if crate::kernel32::ipc::close_anonymous_pipe(state, handle).is_some() {
-        // A `CreatePipe` end: closing it tells the shared ring which side went
-        // away, so the peer's next read is EOF (or its write is broken pipe).
-        state.process.last_error = 0;
-        1
-    } else if crate::kernel32::os_floor::is_pipe_handle(state, handle) {
-        return crate::kernel32::os_floor::handle_pipe_close(ctx, handle);
-    } else if is_open_file_handle(state, handle) {
-        close_open_file(engine, state, handle);
-        state.process.last_error = 0;
-        1
-    } else if state.kernel.sync.remove_object(handle) {
-        // Thread / event / process kernel handles (object may still be live via
-        // Arc). Through `remove_object` rather than a raw map removal: closing
-        // the last handle to a child process also drops its pid, so
-        // `OpenProcess` and `K32EnumProcesses` stop naming it.
-        state.process.last_error = 0;
-        1
-    } else {
-        // Console / module / other fake kernel objects: accept and no-op so
-        // CRT and UI stubs that close non-file handles keep working.
-        state.process.last_error = 0;
-        1
-    };
-
-    ctx.finish(return_value)
+    let handle = ctx.engine.read_rcx()?;
+    if handle == 0 || handle == INVALID_HANDLE_VALUE {
+        ctx.state.process.last_error = ERROR_INVALID_HANDLE;
+        return ctx.finish(0);
+    }
+    // Console, module and other fake handles are in no table. Accept them, so
+    // that CRT and UI code that closes one keeps working.
+    let _known = crate::handle_table::close(Some(&mut *ctx.engine), ctx.state, handle);
+    ctx.state.process.last_error = 0;
+    ctx.finish(1)
 }
 /// Handles `KERNEL32.dll!GetFileInformationByHandleEx(HANDLE, FILE_INFO_BY_HANDLE_CLASS,
 /// LPVOID, DWORD)`.
@@ -1778,7 +1763,6 @@ mod tests {
     fn a_directory_is_deleted_only_when_empty() {
         let (mut state, root) = bottle_state("rmdir", "data.bin", b"body");
         // The fixture counts from 0, which `CloseHandle` refuses.
-        state.file_io.next_file_handle = crate::FileHandle::from(0x6700_0001);
         let host = root.join("drive_c").join("dir");
         std::fs::create_dir(&host).expect("mkdir");
         std::fs::write(host.join("inner"), b"x").expect("seed inner");
