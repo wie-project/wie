@@ -302,18 +302,6 @@ pub(crate) fn find_resource_by_handle(state: &WinApiState, handle: u64) -> Optio
 // Zeros the CS fields. Calling Delete while owned is undefined on Windows;
 // we still clear so a subsequent Initialize can reuse the memory.
 
-/// Result of a non-blocking CS enter attempt.
-pub(crate) enum EnterCsResult {
-    Acquired,
-    NeedPark,
-}
-
-// Try enter (or re-enter) a guest critical section for `owner_tid`.
-
-// Leave a guest critical section owned by `owner_tid`.
-//
-// Returns `true` if the CS became fully unlocked (wake one waiter).
-
 // Publish one FLS slot into the guest table used by in-guest `FlsGetValue`.
 
 //
