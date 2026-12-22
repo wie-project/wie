@@ -60,7 +60,7 @@ fn request_host_sync_fires_the_stored_wake() {
     let mut state = PresentState::new();
     let fired = Arc::new(AtomicBool::new(false));
     let wake_flag = Arc::clone(&fired);
-    state.wake = Some(Box::new(move || {
+    state.wake = Some(std::sync::Arc::new(move || {
         wake_flag.store(true, Ordering::SeqCst);
     }));
 
@@ -867,11 +867,7 @@ fn partial_hand_back_still_carries_the_previous_frame() {
 ///
 /// This is the Notepad typing latency, pinned: the presenter re-takes the
 /// latest slot on every redraw it is asked for (a caret blink, a coalesced
-/// request), and counting those takes as drains let `taken_seq` run ahead of
-/// `published_seq`. Every publish after that compared `prev == taken` false —
-/// nothing was in fact pending — so its wake was dropped and the pixels waited
-/// for the guest's next self-made repaint (measured: two of five typed
-/// characters arrived 200-270 ms late).
+/// request), and none of those may count as a drain of a later publish.
 #[test]
 fn re_taking_a_presented_frame_leaves_the_next_publish_woken() {
     let channel = super::PresentChannel::new();
@@ -886,7 +882,6 @@ fn re_taking_a_presented_frame_leaves_the_next_publish_woken() {
     let (_, wake) = channel.publish_frame(hwnd, frame.clone());
     assert!(wake, "the first publish has nothing pending and wakes");
     assert!(channel.take_frame(hwnd).is_some(), "the presenter takes it");
-    assert_eq!(channel.pending_frames(), 0, "nothing is pending");
 
     // Two redraws with no publish behind them — exactly what a caret blink
     // and a coalesced request look like. Both get the frame back (the
@@ -896,7 +891,6 @@ fn re_taking_a_presented_frame_leaves_the_next_publish_woken() {
         "a re-take returns the frame"
     );
     assert!(channel.take_frame(hwnd).is_some(), "and again");
-    assert_eq!(channel.pending_frames(), 0, "a re-take is not a drain");
 
     let (_, wake) = channel.publish_frame(hwnd, frame.clone());
     assert!(
@@ -904,7 +898,6 @@ fn re_taking_a_presented_frame_leaves_the_next_publish_woken() {
         "a publish with nothing pending must wake the presenter, whatever the \
          host did with the frame before it"
     );
-    assert_eq!(channel.pending_frames(), 1, "and only now is one pending");
 }
 
 /// The spare pool keeps TWO buffers per hwnd and drains them oldest-first.
@@ -994,4 +987,20 @@ fn first_frame_per_hwnd_tracks_has_frame_and_always_wakes() {
     assert!(wake_b1);
     assert!(channel.has_frame(hwnd_b));
     assert_eq!(channel.first_frame_rev(), 2);
+}
+
+/// A frame nobody takes (a window with no host window) must not suppress the
+/// wake of another window's publishes.
+#[test]
+fn an_untaken_frame_does_not_gate_another_window() {
+    let channel = super::PresentChannel::new();
+    let (stuck, live) = (Hwnd::from(0x90), Hwnd::from(0x91));
+    let frame = empty_frame();
+    drop(channel.publish_frame(stuck, frame.clone()));
+    drop(channel.publish_frame(live, frame.clone()));
+    assert!(channel.take_frame(live).is_some());
+    let (_, wake) = channel.publish_frame(live, frame.clone());
+    assert!(wake, "the live window's own slot was drained");
+    let (_, wake) = channel.publish_frame(live, frame);
+    assert!(!wake, "its pending frame already woke the host");
 }
