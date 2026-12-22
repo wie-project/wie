@@ -516,6 +516,7 @@ impl super::RuntimeSession {
         // that has a recorded worker fault into a `RuntimeStop`, so a stale record
         // would fail an innocent run.
         crate::mt_runtime::reset_worker_faults();
+        wie_cpu::host::raise_open_file_limit();
         let t_init = Instant::now();
         // Per-phase wall times, reported as one `init_phases:` line under
         // `WIE_RUNTIME_PROFILE` (the `debug!` alone is invisible in a normal
@@ -1318,6 +1319,7 @@ impl super::RuntimeSession {
                 table_va: guest_io_config.table_va,
                 file_data_base: guest_io_config.file_data_base,
                 file_data_size: guest_io_config.file_data_size,
+                used_slots: 0,
             },
             layout.guest_file_data.base,
         );

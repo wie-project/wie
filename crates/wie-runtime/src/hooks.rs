@@ -5,10 +5,10 @@ use foldhash::{HashMap, HashSet, HashSetExt};
 use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 use wie_winapi::port::{
-    ApiHandler, ComIface, ComMethod, FakeVa, SOFT_UNRESOLVED_COUNT, WinApiId, WinApiTraits,
-    builtin_export_library, decode_ext_com, decode_fake_va, encode_export, encode_unresolved,
-    ext_com_library_and_prefix, ext_com_method_name, find_handler, resolve_winapi_id,
-    winapi_id_export,
+    ApiHandler, ComIface, ComMethod, FakeVa, FreeHandler, SOFT_UNRESOLVED_COUNT, WinApiId,
+    WinApiTraits, builtin_export_library, decode_ext_com, decode_fake_va, encode_export,
+    encode_unresolved, ext_com_library_and_prefix, ext_com_method_name, find_free_handler,
+    find_handler, resolve_winapi_id, winapi_id_export,
 };
 
 /// Runtime fake API dispatch entry (IAT soft slots + trace metadata).
@@ -32,6 +32,9 @@ pub struct RuntimeFakeApiEntry {
     /// The handler itself, for an export without a dense id whose library names
     /// one function per export.
     pub(crate) handler: Option<ApiHandler>,
+
+    /// The handler, for an export that runs without the state lock.
+    pub(crate) free: Option<FreeHandler>,
 
     /// Hot-path classification resolved once at table build.
     pub traits: WinApiTraits,
@@ -223,6 +226,7 @@ pub(crate) struct ResolvedFakeApi {
     pub name: ApiName,
     pub winapi_id: Option<WinApiId>,
     pub handler: Option<ApiHandler>,
+    pub free: Option<FreeHandler>,
     pub traits: WinApiTraits,
 }
 
@@ -236,6 +240,10 @@ pub(crate) fn fake_api_entry(
     let handler = match winapi_id {
         Some(_) => None,
         None => find_handler(&library, &name),
+    };
+    let free = match winapi_id {
+        Some(_) => None,
+        None => find_free_handler(&library, &name),
     };
     let mut traits = winapi_id.map(WinApiId::traits).unwrap_or_default();
     // ExitProcess: handled specially in the session loop.
@@ -261,6 +269,7 @@ pub(crate) fn fake_api_entry(
         iat_slot_va,
         winapi_id,
         handler,
+        free,
         traits,
         stub_kind,
     }
@@ -309,6 +318,7 @@ pub(crate) fn resolve_fake_api_at(address: u64, soft: &SoftApiTable) -> Option<R
                 name: ApiName::Static(name),
                 winapi_id: Some(id),
                 handler: None,
+                free: None,
                 traits: id.traits(),
             })
         }
@@ -321,6 +331,7 @@ pub(crate) fn resolve_fake_api_at(address: u64, soft: &SoftApiTable) -> Option<R
                 name: ApiName::Shared(entry.name),
                 winapi_id: entry.winapi_id,
                 handler: entry.handler,
+                free: entry.free,
                 traits: entry.traits,
             })
         }
@@ -345,6 +356,7 @@ fn resolve_com(iface: ComIface, method: ComMethod) -> Option<ResolvedFakeApi> {
         name: api_name(name),
         winapi_id,
         handler: None,
+        free: None,
         traits,
     })
 }
@@ -368,6 +380,7 @@ fn resolve_ext_com(address: u64) -> Option<ResolvedFakeApi> {
         name: api_name(name),
         winapi_id,
         handler: None,
+        free: None,
         traits,
     })
 }
