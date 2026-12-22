@@ -252,7 +252,7 @@ fn file_stamp(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTi
 
 /// Read the bytes of an open `CreateFile` handle (the `ByHandle` path).
 fn read_open_handle_bytes(state: &WinApiState, handle: u64) -> Option<Vec<u8>> {
-    let open = state.file_io.open_files.get(&handle)?;
+    let open = state.kernel.sync.file(handle)?;
     open.contents().ok()
 }
 
