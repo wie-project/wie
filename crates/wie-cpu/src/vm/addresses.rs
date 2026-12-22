@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use foldhash::{HashMap, HashMapExt};
-use smallvec::SmallVec;
 
+use super::lists::{Lists, table_bytes};
 use super::store::Template;
 
 /// Guest bytes one chunk covers: a bit of a `u64` each.
@@ -53,17 +53,6 @@ pub(super) struct Held {
     live: bool,
 }
 
-#[derive(Default)]
-struct Chunk {
-    /// Addresses that have a translation.
-    live: u64,
-    /// Addresses a stub or an unlinked trampoline may be waiting for.
-    awaited: u64,
-    /// The first word of each unit with an instruction here, oldest first. The
-    /// last one that has an address is the one that translates it.
-    units: SmallVec<[u32; 4]>,
-}
-
 /// What became of one address of a unit that is dropped.
 pub(super) enum Dropped {
     /// It has no translation any more.
@@ -78,7 +67,12 @@ pub(super) struct Units {
     segment_words: usize,
     /// How many of them are live.
     live: usize,
-    chunks: HashMap<u64, Chunk>,
+    /// Per chunk, the first word of each live unit with an instruction in it. The
+    /// last one that has an address is the one that translates it.
+    chunks: Lists,
+    /// Per chunk, the addresses a stub or an unlinked trampoline may be waiting
+    /// for, as a bit each. None of them has a translation.
+    awaited: HashMap<u64, u64>,
 }
 
 impl Units {
@@ -87,18 +81,15 @@ impl Units {
             segments: (0..segments).map(|_| Vec::new()).collect(),
             segment_words: segment_words.max(1),
             live: 0,
-            chunks: HashMap::new(),
+            chunks: Lists::new(),
+            awaited: HashMap::new(),
         }
     }
 
     /// Heap bytes of the lists. The units are shared and count as the store's.
     pub(super) fn footprint(&self) -> usize {
         let held: usize = self.segments.iter().map(Vec::capacity).sum();
-        let spilled = self.chunks.values().filter(|c| c.units.spilled());
-        let spilled: usize = spilled.map(|c| c.units.capacity()).sum();
-        held * size_of::<Held>()
-            + self.chunks.capacity() * size_of::<(u64, Chunk)>()
-            + spilled * size_of::<u32>()
+        held * size_of::<Held>() + self.chunks.bytes() + table_bytes(&self.awaited)
     }
 
     /// Units that are live.
@@ -135,20 +126,23 @@ impl Units {
 
     /// First cache word of the translation of `ip`.
     pub(super) fn word(&self, ip: u64) -> Option<usize> {
-        let (key, place) = split(ip);
-        let chunk = self.chunks.get(&key)?;
-        if chunk.live >> place & 1 == 0 {
-            return None;
-        }
-        chunk.units.iter().rev().find_map(|&at| {
-            let at = at as usize;
-            Some(at + self.get(at)?.word(ip)?)
-        })
+        let units = self.chunks.newest_first(split(ip).0);
+        units
+            .filter_map(|at| Some(at + self.get(at)?.word(ip)?))
+            .next()
     }
 
     /// Which addresses of the chunk around `ip` are translated, as a bit each.
     pub(super) fn neighbours(&self, ip: u64) -> u64 {
-        self.chunks.get(&split(ip).0).map_or(0, |chunk| chunk.live)
+        self.translated(split(ip).0)
+    }
+
+    /// Which addresses of the chunk `key` are translated, as a bit each.
+    fn translated(&self, key: u64) -> u64 {
+        let units = self.chunks.newest_first(key);
+        units
+            .filter_map(|at| self.get(at))
+            .fold(0, |set, unit| set | unit.addresses_in(key * BYTES as u64))
     }
 
     /// Record `unit`, whose first word is `at`, behind every other of its
@@ -156,12 +150,8 @@ impl Units {
     /// ones that something waited for.
     pub(super) fn place(&mut self, at: usize, unit: &Arc<Template>, mut woken: impl FnMut(u64)) {
         for (key, new) in chunks(unit) {
-            let chunk = self.chunks.entry(key).or_default();
-            chunk.live |= new;
-            chunk.units.push(at as u32);
-            let waited = chunk.awaited & new;
-            chunk.awaited &= !new;
-            for place in bits(waited) {
+            self.chunks.push(key, at);
+            for place in bits(self.take_awaited(key, new)) {
                 woken(key * BYTES as u64 + place as u64);
             }
         }
@@ -188,22 +178,15 @@ impl Units {
         self.live -= 1;
         for (key, had) in chunks(&unit) {
             let first = key * BYTES as u64;
-            let Some(mut chunk) = self.chunks.remove(&key) else {
-                continue;
-            };
-            chunk.units.retain(|other| *other as usize != at);
-            let others = chunk.units.iter().filter_map(|&at| self.get(at as usize));
-            chunk.live = others.fold(0, |live, unit| live | unit.addresses_in(first));
+            let _last = self.chunks.retain(key, |other| other != at);
+            let left = self.translated(key);
             for place in bits(had) {
-                let what = if chunk.live >> place & 1 == 0 {
+                let what = if left >> place & 1 == 0 {
                     Dropped::Gone
                 } else {
                     Dropped::Moved
                 };
                 each(first + place as u64, what);
-            }
-            if chunk.live | chunk.awaited != 0 {
-                let _none = self.chunks.insert(key, chunk);
             }
         }
         Some(unit)
@@ -211,8 +194,9 @@ impl Units {
 
     /// Take every translation away. The words stay.
     pub(super) fn drop_all(&mut self) {
-        // Not `clear`, which keeps the table at its largest.
-        self.chunks = HashMap::new();
+        // Not `clear`, which keeps the tables at their largest.
+        self.chunks = Lists::new();
+        self.awaited = HashMap::new();
         for held in self.segments.iter_mut().flatten() {
             held.live = false;
         }
@@ -229,31 +213,40 @@ impl Units {
     /// of it finds that out.
     pub(super) fn set_awaited(&mut self, ip: u64) {
         let (chunk, at) = split(ip);
-        self.chunks.entry(chunk).or_default().awaited |= 1 << at;
+        *self.awaited.entry(chunk).or_default() |= 1 << at;
     }
 
     /// Nothing waits for `ip` any more.
     pub(super) fn clear_awaited(&mut self, ip: u64) {
         let (key, at) = split(ip);
-        if let Some(chunk) = self.chunks.get_mut(&key) {
-            chunk.awaited &= !(1 << at);
-            if chunk.live | chunk.awaited == 0 {
-                let _empty = self.chunks.remove(&key);
-            }
+        let _was = self.take_awaited(key, 1 << at);
+    }
+
+    /// Nothing waits for the addresses `places` of the chunk `key` any more. The
+    /// ones of them that something waited for.
+    fn take_awaited(&mut self, key: u64, places: u64) -> u64 {
+        let Some(awaited) = self.awaited.get_mut(&key) else {
+            return 0;
+        };
+        let taken = *awaited & places;
+        *awaited &= !places;
+        if *awaited == 0 {
+            let _empty = self.awaited.remove(&key);
         }
+        taken
     }
 
     /// Addresses that have a translation.
     #[cfg(test)]
     pub(super) fn resident(&self) -> usize {
-        let live = self.chunks.values().map(|c| c.live.count_ones() as usize);
-        live.sum()
+        let live = self.chunks.keys().map(|key| self.translated(key));
+        live.map(|set| set.count_ones() as usize).sum()
     }
 
     /// Whether nothing is translated or waited for.
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.chunks.is_empty() && self.live == 0
+        self.chunks.is_empty() && self.awaited.is_empty() && self.live == 0
     }
 }
 

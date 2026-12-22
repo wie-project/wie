@@ -26,8 +26,9 @@ pub mod hot;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod hv;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub mod mirror;
+mod lists;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod mirror;
 mod report;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod space;
