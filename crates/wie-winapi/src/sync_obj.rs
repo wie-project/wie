@@ -4,8 +4,7 @@
 //! the shared CPU engine. Guest data races are still the application's problem;
 //! engine metadata is serialized by the runtime process lock.
 
-use foldhash::HashMap;
-use foldhash::HashMapExt;
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -117,8 +116,10 @@ pub struct SyncState {
     /// `pub(crate)`: only the allocators here and the kernel32 handle writers
     /// touch the counter; external crates receive handles as raw `u64`.
     pub(crate) next_handle: KernelHandle,
-    /// Live kernel objects keyed by handle.
+    /// What each handle of the process names (see [`crate::handle_table`]).
     pub objects: HashMap<KernelHandle, KernelObject>,
+    /// Handles marked `HANDLE_FLAG_INHERIT`.
+    pub(crate) inheritable: HashSet<u64>,
     /// Guest TID → saved CPU context while not running on the shared engine.
     pub thread_cpu: HashMap<u32, ThreadContext>,
     /// Critical-section / SRW wait queues keyed by guest CS VA.
@@ -159,15 +160,6 @@ pub struct SyncState {
     /// Waitable-timer handles → arm generation (see
     /// [`crate::kernel32::waitable_timer`]); the timer body is the handle's event.
     pub waitable_timers: HashMap<u64, Arc<std::sync::atomic::AtomicU64>>,
-    /// `ReadDirectoryChangesW` anchors keyed by the guest file handle that
-    /// `CreateFileW(FILE_LIST_DIRECTORY)` returned for a directory.
-    ///
-    /// The anchor object is created at open time but its notify watcher is
-    /// started lazily by the first `ReadDirectoryChangesW` on the handle, so
-    /// opening a directory never spawns a background thread. `CloseHandle`
-    /// removes the entry, which drops the last strong ref and stops the
-    /// watcher (the watcher callback holds only a weak ref).
-    pub watch_handles: HashMap<u64, Arc<DirectoryWatchObject>>,
     /// Process is dying (`ExitProcess`); workers should stop.
     pub process_dying: bool,
     /// The object other processes know this one by; `None` in a bare state no
@@ -263,6 +255,7 @@ impl SyncState {
         Self {
             next_handle: KernelHandle::from(FIRST_KERNEL_HANDLE),
             objects: HashMap::new(),
+            inheritable: HashSet::new(),
             thread_cpu: HashMap::new(),
             cs_waiters: SrwWaitersHandle::default(),
             address_waiters: AddressWaiters::default(),
@@ -277,7 +270,6 @@ impl SyncState {
             multi_wait: HashMap::new(),
             msg_wait: HashMap::new(),
             waitable_timers: HashMap::new(),
-            watch_handles: HashMap::new(),
             process_dying: false,
             own_process: None,
             exit_owner: None,
@@ -291,15 +283,20 @@ impl SyncState {
         }
     }
 
-    fn alloc_handle(&mut self) -> KernelHandle {
-        let h = self.next_handle;
-        let next = h.as_u64().saturating_add(KERNEL_HANDLE_STRIDE);
-        self.next_handle = if next >= LAST_KERNEL_HANDLE {
-            KernelHandle::from(FIRST_KERNEL_HANDLE)
-        } else {
-            KernelHandle::from(next)
-        };
-        h
+    pub(crate) fn alloc_handle(&mut self) -> KernelHandle {
+        loop {
+            let handle = self.next_handle;
+            let next = handle.as_u64().saturating_add(KERNEL_HANDLE_STRIDE);
+            self.next_handle = if next >= LAST_KERNEL_HANDLE {
+                KernelHandle::from(FIRST_KERNEL_HANDLE)
+            } else {
+                KernelHandle::from(next)
+            };
+            // Taken only after the range wrapped.
+            if !self.objects.contains_key(&handle) {
+                return handle;
+            }
+        }
     }
 
     /// Register a new thread object; returns (handle, Arc body).
@@ -337,7 +334,7 @@ impl SyncState {
     ///
     /// The handle is fresh: two sessions share the *object*, never the handle
     /// value, except where inheritance explicitly preserves it
-    /// ([`Self::insert_event`]).
+    /// ([`Self::insert_inherited`]).
     pub fn register_event_object(&mut self, object: Arc<EventObject>) -> (u64, Arc<EventObject>) {
         let handle = self.alloc_handle();
         let handle_u64 = handle.as_u64();
@@ -346,33 +343,13 @@ impl SyncState {
         (handle_u64, object)
     }
 
-    /// Insert an event under an explicit handle value (`bInheritHandles`).
-    ///
-    /// The allocator is bumped past `handle` so a later `CreateEvent` cannot
-    /// hand out a value the inherited table already occupies.
-    pub fn insert_event(&mut self, handle: u64, object: Arc<EventObject>) {
-        self.reserve_handle(handle);
-        self.objects.insert(
-            KernelHandle::from(handle),
-            KernelObject::Event(Arc::clone(&object)),
-        );
-    }
-
     /// Keep the allocator ahead of an inherited handle value.
-    fn reserve_handle(&mut self, handle: u64) {
+    pub(crate) fn reserve_handle(&mut self, handle: u64) {
         if handle >= self.next_handle.as_u64() {
             // The next multiple of the stride above `handle`.
             let next = (handle | (KERNEL_HANDLE_STRIDE - 1)).saturating_add(1);
             self.next_handle = KernelHandle::from(next);
         }
-    }
-
-    /// Insert an inherited process object under the parent's handle value.
-    pub fn insert_process(&mut self, handle: u64, object: Arc<ProcessObject>) {
-        self.reserve_handle(handle);
-        self.process_by_pid.entry(object.pid).or_insert(handle);
-        self.objects
-            .insert(KernelHandle::from(handle), KernelObject::Process(object));
     }
 
     /// Register a Win32 semaphore (`CreateSemaphore*`).
@@ -394,15 +371,6 @@ impl SyncState {
         self.objects
             .insert(handle, KernelObject::Semaphore(Arc::clone(&object)));
         (handle_u64, object)
-    }
-
-    /// Insert a semaphore under an explicit handle value (`bInheritHandles`).
-    pub fn insert_semaphore(&mut self, handle: u64, object: Arc<SemaphoreObject>) {
-        self.reserve_handle(handle);
-        self.objects.insert(
-            KernelHandle::from(handle),
-            KernelObject::Semaphore(Arc::clone(&object)),
-        );
     }
 
     /// Register a file mapping (`CreateFileMappingW`).
@@ -475,27 +443,6 @@ impl SyncState {
         (handle_u64, object)
     }
 
-    /// Insert an EXISTING process object under a fresh handle here.
-    ///
-    /// The cross-process `DuplicateHandle` case: two sessions name one process
-    /// object through two handles, so a `WaitForSingleObject` in either sees
-    /// the same termination. Distinct from [`Self::register_process`], which
-    /// builds a new object for a pid this session spawned.
-    pub fn register_process_object(&mut self, object: Arc<ProcessObject>) -> u64 {
-        let handle = self.alloc_handle();
-        self.process_by_pid.insert(object.pid, handle.as_u64());
-        self.objects.insert(handle, KernelObject::Process(object));
-        handle.as_u64()
-    }
-
-    /// Insert an EXISTING thread object under a fresh handle here (the
-    /// cross-process `DuplicateHandle` case for a thread handle).
-    pub fn register_thread_object(&mut self, object: Arc<ThreadObject>) -> u64 {
-        let handle = self.alloc_handle();
-        self.objects.insert(handle, KernelObject::Thread(object));
-        handle.as_u64()
-    }
-
     /// Register a detached thread object with NO guest CPU-context slot.
     ///
     /// Used for a spawned child's primary-thread handle: the child runs in
@@ -547,11 +494,7 @@ impl SyncState {
     pub fn thread_by_handle(&self, handle: u64) -> Option<Arc<ThreadObject>> {
         match self.objects.get(&KernelHandle::from(handle))? {
             KernelObject::Thread(t) => Some(Arc::clone(t)),
-            KernelObject::Event(_)
-            | KernelObject::Semaphore(_)
-            | KernelObject::FileMapping(_)
-            | KernelObject::DirectoryWatch(_)
-            | KernelObject::Process(_) => None,
+            _ => None,
         }
     }
 
@@ -559,11 +502,7 @@ impl SyncState {
     pub fn process_by_handle(&self, handle: u64) -> Option<Arc<ProcessObject>> {
         match self.objects.get(&KernelHandle::from(handle))? {
             KernelObject::Process(p) => Some(Arc::clone(p)),
-            KernelObject::Thread(_)
-            | KernelObject::Event(_)
-            | KernelObject::Semaphore(_)
-            | KernelObject::FileMapping(_)
-            | KernelObject::DirectoryWatch(_) => None,
+            _ => None,
         }
     }
 
@@ -600,19 +539,13 @@ impl SyncState {
     /// instead made one close destroy the other side's handle.
     pub fn open_process(&mut self, pid: u32) -> Option<u64> {
         let Some(existing) = self.pid_to_handle(pid) else {
-            return Some(self.register_process_object(running_process(pid)?));
+            return Some(self.insert(KernelObject::Process(running_process(pid)?)));
         };
         let object = match self.objects.get(&KernelHandle::from(existing))? {
             KernelObject::Process(process) => Arc::clone(process),
-            KernelObject::Thread(_)
-            | KernelObject::Event(_)
-            | KernelObject::Semaphore(_)
-            | KernelObject::FileMapping(_)
-            | KernelObject::DirectoryWatch(_) => return None,
+            _ => return None,
         };
-        let handle = self.alloc_handle();
-        self.objects.insert(handle, KernelObject::Process(object));
-        Some(handle.as_u64())
+        Some(self.insert(KernelObject::Process(object)))
     }
 
     /// Next guest pid for a spawned child (monotonic, from the run-wide
@@ -735,7 +668,7 @@ impl SyncState {
     /// Wake every blocked waiter: CS wait queues, then every kernel object
     /// that can hold one.
     ///
-    /// File mappings hold no waiters; a directory watch is deactivated rather
+    /// Files, pipes and sections hold no waiters; a directory watch is deactivated rather
     /// than signalled; thread objects are finished so a parked
     /// `WaitForSingleObject` returns instead of outliving the teardown. A
     /// process object belongs to another process, which outlives this one: its
@@ -755,7 +688,6 @@ impl SyncState {
                         thread.finish(1);
                     }
                 }
-                KernelObject::FileMapping(_) => {}
                 KernelObject::DirectoryWatch(watch) => watch.deactivate(),
                 KernelObject::Process(process) => {
                     // Nobody is left to resume a child that never started.
@@ -764,6 +696,7 @@ impl SyncState {
                     }
                     process.waiters.wake_all(Wake::Shutdown);
                 }
+                _ => {}
             }
         }
     }
@@ -821,24 +754,7 @@ impl SyncState {
 
     /// Drop the kernel object at `handle` without signalling it.
     pub fn remove_object(&mut self, handle: u64) -> bool {
-        match self.objects.remove(&KernelHandle::from(handle)) {
-            Some(KernelObject::Process(process)) => {
-                // The pid leaves the namespace with its LAST handle, not its
-                // first: `OpenProcess` hands out an independent handle to the
-                // same process, so an opener's `CloseHandle` must not take the
-                // creator's handle (or the pid) with it.
-                let still_open = self
-                    .objects
-                    .values()
-                    .any(|object| matches!(object, KernelObject::Process(other) if other.pid == process.pid));
-                if !still_open {
-                    self.process_by_pid.remove(&process.pid);
-                }
-                true
-            }
-            Some(_) => true,
-            None => false,
-        }
+        self.release(handle).is_some()
     }
 
     /// Finish the guest thread object whose TID is `tid` (if registered).
@@ -962,6 +878,18 @@ pub enum KernelObject {
     /// separate `RuntimeSession` whose termination notifies this object (see
     /// `wie-runtime`'s `ChildProcessSpawnRequested` pump arm).
     Process(Arc<ProcessObject>),
+    /// An open file or directory (`CreateFile*`, `NtCreateFile`).
+    File(Box<crate::state::OpenGuestFile>),
+    /// One end of a `CreatePipe` pipe.
+    PipeEnd(crate::ipc::PipeEnd),
+    /// One end of a named pipe.
+    NamedPipe(crate::kernel32::os_floor::NamedPipeEnd),
+    /// A pagefile-backed section (`CreateFileMapping*` with no file).
+    Section(crate::ipc::SectionHandle),
+    /// An I/O completion port.
+    Port(Arc<crate::kernel32::os_floor::IocpPort>),
+    /// A job (`CreateJobObject*`).
+    Job(Arc<crate::kernel32::os_floor::JobObject>),
 }
 
 /// The start gate of a thread that has not run guest code yet, and its kernel
@@ -1654,7 +1582,7 @@ pub struct FileNotifyRecord {
 /// `ReadDirectoryChangesW` drains them; `FindNextChangeNotification` resets.
 pub struct DirectoryWatchObject {
     /// Kernel handle when registered in the objects table (0 for
-    /// `ReadDirectoryChangesW`-only anchors held in [`SyncState::watch_handles`]).
+    /// `ReadDirectoryChangesW`-only anchors of an open directory).
     pub handle: u64,
     /// Guest Windows path of the watched directory (`C:\...`).
     pub guest_path: Arc<str>,
@@ -2900,10 +2828,9 @@ impl SyncState {
             KernelObject::Thread(t) => Some(WaitTarget::Thread(Arc::clone(t))),
             KernelObject::Event(e) => Some(WaitTarget::Event(Arc::clone(e))),
             KernelObject::Semaphore(s) => Some(WaitTarget::Semaphore(Arc::clone(s))),
-            // File mappings are not waitable.
-            KernelObject::FileMapping(_) => None,
             KernelObject::DirectoryWatch(d) => Some(WaitTarget::DirectoryWatch(Arc::clone(d))),
             KernelObject::Process(p) => Some(WaitTarget::Process(Arc::clone(p))),
+            _ => None,
         }
     }
 
@@ -3872,8 +3799,8 @@ mod live_thread_tests {
     fn a_thread_counts_once_however_many_handles_name_it() {
         let mut sync = SyncState::new();
         let (_, first) = sync.register_detached_thread(101);
-        sync.register_thread_object(Arc::clone(&first));
-        sync.register_thread_object(first);
+        sync.insert(KernelObject::Thread(Arc::clone(&first)));
+        sync.insert(KernelObject::Thread(first));
         sync.register_detached_thread(102);
         assert_eq!(sync.live_thread_count(), 2);
     }
