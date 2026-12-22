@@ -567,7 +567,7 @@ impl Emitter {
     }
 
     /// `vzeroupper`: clear the upper half of every `ymm`.
-    fn zero_all_ymm_hi(&mut self) {
+    pub(super) fn zero_all_ymm_hi(&mut self) {
         self.ymm_page();
         self.op(asm::vector_movi(HI_DST, 0));
         for pair in 0..8_u32 {
