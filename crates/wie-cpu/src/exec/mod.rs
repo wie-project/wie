@@ -16,6 +16,7 @@ mod crypto;
 mod gpr;
 mod mmx;
 mod ops;
+mod rare;
 mod sse;
 mod sse_ext;
 mod sse_types;
@@ -333,9 +334,6 @@ fn execute_one(
         }
         // No-ops / PE userspace I/O stubs (no real ports).
         Mnemonic::Nop
-        | Mnemonic::Fnclex
-        | Mnemonic::Fninit
-        | Mnemonic::Finit
         // The `wait` prefix of `fstsw`/`fstcw`: nothing is pending here.
         | Mnemonic::Wait
         | Mnemonic::Endbr64
@@ -488,6 +486,7 @@ fn execute_one(
         Mnemonic::Xadd => exec_xadd(mem, regs, instr),
         Mnemonic::Cmpxchg => exec_cmpxchg(mem, regs, instr),
         Mnemonic::Cmpxchg16b => cas128::exec_cmpxchg16b(mem, regs, instr),
+        Mnemonic::Cmpxchg8b => exec_cmpxchg8b(mem, regs, instr),
         Mnemonic::Bswap => exec_bswap(regs, instr),
         Mnemonic::Bt => exec_bit(mem, regs, instr, BitOp::Bt),
         Mnemonic::Bts => exec_bit(mem, regs, instr, BitOp::Bts),
@@ -892,6 +891,12 @@ fn execute_one(
         | Mnemonic::Fdecstp
         | Mnemonic::Fincstp
         | Mnemonic::Ffree
+        | Mnemonic::Ffreep
+        | Mnemonic::Fstpnce
+        | Mnemonic::Fninit
+        | Mnemonic::Finit
+        | Mnemonic::Fnclex
+        | Mnemonic::Fclex
         | Mnemonic::Fnop => {
             if x87::exec_x87(mem, regs, instr)? {
                 Ok(())
@@ -911,6 +916,9 @@ fn execute_one(
                 return res;
             }
             if let Some(res) = avx_ext::try_exec(mem, regs, instr) {
+                return res;
+            }
+            if let Some(res) = rare::try_exec(mem, regs, instr) {
                 return res;
             }
             degrade_fallback(instr, other)
@@ -2001,6 +2009,28 @@ fn atomic_cas(
         write_mem_value(mem, addr, new, size)?;
     }
     Ok(old)
+}
+
+/// `CMPXCHG8B m64` — compare `EDX:EAX` with the operand; if equal store
+/// `ECX:EBX` and set `ZF`, else load the operand into `EDX:EAX` and clear it.
+/// No other flag changes, and a match leaves `RAX` and `RDX` whole.
+fn exec_cmpxchg8b(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let low = u64::from(u32::MAX);
+    let pair = |lo: u64, hi: u64| (lo & low) | (hi << 32);
+    let addr = effective_address(regs, instr)?;
+    let expected = pair(regs.gpr(0), regs.gpr(2));
+    let new = pair(regs.gpr(3), regs.gpr(1));
+    let old = atomic_cas(mem, addr, 8, expected, new)?;
+    regs.set_flag(Rflags::ZF, old == expected);
+    if old != expected {
+        regs.set_gpr(0, old & low);
+        regs.set_gpr(2, old >> 32);
+    }
+    Ok(())
 }
 
 /// `CMPXCHG r/m, r` — compare ACC with dest; if equal write src→dest and ZF=1, else dest→ACC and ZF=0.
