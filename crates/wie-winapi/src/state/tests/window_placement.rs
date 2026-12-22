@@ -488,8 +488,8 @@ fn test_set_window_placement_requests_host_geometry_on_change() {
         "known hwnd must return TRUE"
     );
     assert_eq!(
-        state.window_state().host_geometry_request,
-        Some((20, 30, 200, 100)),
+        state.window_state().host_geometry_requests,
+        [(hwnd, (20, 30, 200, 100))],
         "a changed rcNormalPosition must be forwarded to the host window"
     );
 }
@@ -508,8 +508,8 @@ fn test_set_window_placement_unchanged_rect_skips_host_sync() {
         "known hwnd must return TRUE"
     );
     assert_eq!(
-        state.window_state().host_geometry_request,
-        None,
+        state.window_state().host_geometry_requests,
+        [],
         "an unchanged rect must not move the host window"
     );
 }
@@ -531,8 +531,8 @@ fn test_set_window_placement_fake_window_forwards_host_geometry() {
         "the fake window is a known hwnd"
     );
     assert_eq!(
-        state.window_state().host_geometry_request,
-        Some((100, 200, 200, 100)),
+        state.window_state().host_geometry_requests,
+        [(user32::FAKE_WINDOW_HANDLE, (100, 200, 200, 100))],
         "the fake-window branch must forward the new geometry too"
     );
 }
@@ -543,7 +543,7 @@ fn test_set_window_placement_changed_rect_wakes_host_presenter() {
     let mut state = default_winapi_state();
     let wake_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = Arc::clone(&wake_flag);
-    state.present().wake = Some(Box::new(move || {
+    state.present().wake = Some(std::sync::Arc::new(move || {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     }));
     let hwnd = push_geometry_window(&mut state);
@@ -571,8 +571,8 @@ fn test_set_window_placement_changed_rect_wakes_host_presenter() {
         "an unchanged rect must not wake the host presenter"
     );
     assert_eq!(
-        state.window_state().host_geometry_request,
-        Some((20, 30, 200, 100)),
+        state.window_state().host_geometry_requests,
+        [(hwnd, (20, 30, 200, 100))],
         "a pending request survives an unchanged follow-up call"
     );
 }
@@ -584,7 +584,7 @@ fn wake_spy(state: &mut WinApiState) -> std::sync::Arc<std::sync::atomic::Atomic
     use std::sync::atomic::{AtomicBool, Ordering};
     let fired = std::sync::Arc::new(AtomicBool::new(false));
     let flag = std::sync::Arc::clone(&fired);
-    state.present().wake = Some(Box::new(move || {
+    state.present().wake = Some(std::sync::Arc::new(move || {
         flag.store(true, Ordering::SeqCst);
     }));
     fired

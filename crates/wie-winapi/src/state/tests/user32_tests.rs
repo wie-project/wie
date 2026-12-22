@@ -32,7 +32,7 @@ fn test_get_async_key_state_down() {
             test_environment(),
             &mut state
         )),
-        0x81
+        0x8001
     );
 }
 
@@ -748,7 +748,7 @@ fn test_keyboard_state_shift_update_path() {
             test_environment(),
             &mut state
         )),
-        0x81
+        0x8001
     );
 
     // Release: app.rs set_key_state(0x10, false).
@@ -830,7 +830,7 @@ fn test_get_key_state_reports_mirrored_mouse_buttons() {
 }
 
 /// `GetAsyncKeyState` reads the same five mouse slots from the mirror, with its
-/// own bit convention: `0x81` (high word down, "pressed since last call" set)
+/// own bit convention: `0x8001` (sign bit down, "pressed since last call" set)
 /// while held, `0` once released.
 #[test]
 fn test_get_async_key_state_reports_mirrored_mouse_buttons() {
@@ -855,7 +855,7 @@ fn test_get_async_key_state_reports_mirrored_mouse_buttons() {
                 test_environment(),
                 &mut state
             )),
-            0x81
+            0x8001
         );
     }
 
@@ -1828,5 +1828,230 @@ fn test_nc_create_then_create_follow_up() {
             .nc_create_follow_up(1)
             .is_none(),
         "only the chained variant has a follow-up"
+    );
+}
+
+/// `SetForegroundWindow` on a guest window makes it active and tells it so;
+/// `DefWindowProc` then moves the focus there. Chromium ignores every key
+/// until that `WM_ACTIVATE` arrives.
+#[test]
+fn test_set_foreground_window_activates_and_focuses() {
+    const FIRST: u64 = 0x6610_0030;
+    const SECOND: u64 = 0x6610_0031;
+    const CHILD: u64 = 0x6610_0032;
+    const WM_ACTIVATE: u32 = 0x0006;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    for (handle, parent) in [(FIRST, 0), (SECOND, 0), (CHILD, SECOND)] {
+        state.window_state().windows.push(WindowRecord {
+            handle: crate::handles::Hwnd::from(handle),
+            parent_handle: crate::handles::Hwnd::from(parent),
+            ..WindowRecord::default()
+        });
+    }
+    let mut activate = |state: &mut WinApiState, hwnd: u64| {
+        write_regs(&mut engine, hwnd, 0, 0, 0, STACK_TOP);
+        user32::handle_set_foreground_window(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            state,
+        ))
+        .expect("SetForegroundWindow")
+        .return_value
+    };
+    assert_eq!(activate(&mut state, FIRST), 1);
+    // A child stands for its top-level window.
+    assert_eq!(activate(&mut state, CHILD), 1);
+    assert_eq!(activate(&mut state, 0xDEAD), 0, "not a window");
+    assert_eq!(state.window_state().active_window_handle.as_u64(), SECOND);
+
+    let tid = state.kernel.threads.current_tid();
+    let sent: Vec<(u64, u32, u64, u64)> = state
+        .lock_message_queue()
+        .queues
+        .messages(tid)
+        .iter()
+        .map(|m| {
+            (
+                m.window_handle.as_u64(),
+                m.message,
+                m.word_parameter,
+                m.long_parameter,
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (FIRST, WM_ACTIVATE, 1, 0),
+            (FIRST, WM_ACTIVATE, 0, SECOND),
+            (SECOND, WM_ACTIVATE, 1, FIRST),
+        ]
+    );
+
+    let mut default_activate = |state: &mut WinApiState, hwnd: u64, wparam: u64| {
+        write_regs(
+            &mut engine,
+            hwnd,
+            u64::from(WM_ACTIVATE),
+            wparam,
+            0,
+            STACK_TOP,
+        );
+        user32::handle_def_window_proc_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            state,
+        ))
+        .expect("DefWindowProcW");
+    };
+    default_activate(&mut state, SECOND, 1);
+    assert_eq!(state.window_state().focus_window_handle.as_u64(), SECOND);
+    // A child that already holds the focus keeps it.
+    state.window_state().focus_window_handle = crate::handles::Hwnd::from(CHILD);
+    default_activate(&mut state, SECOND, 1);
+    assert_eq!(state.window_state().focus_window_handle.as_u64(), CHILD);
+    default_activate(&mut state, SECOND, 0);
+    assert_eq!(state.window_state().active_window_handle.as_u64(), 0);
+}
+
+/// `GetKeyState` answers as of the last message read: a quick Ctrl+S that is
+/// over before the guest reads it still shows Ctrl held at the `S`.
+#[test]
+fn test_get_key_state_lags_behind_unread_messages() {
+    const VK_CONTROL: u64 = 0x11;
+    const WM_KEYUP: u32 = 0x0101;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let mut held = |state: &mut WinApiState| {
+        write_regs(&mut engine, VK_CONTROL, 0, 0, 0, STACK_TOP);
+        user32::handle_get_key_state(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            state,
+        ))
+        .expect("GetKeyState")
+        .return_value
+    };
+    // The host has already seen the release; the guest has not read it.
+    state
+        .post_message(crate::handles::Hwnd::NULL, WM_KEYUP, VK_CONTROL, 0)
+        .expect("post");
+    assert_eq!(held(&mut state), 0x8000);
+    let tid = state.kernel.threads.current_tid();
+    state.lock_message_queue().queues.pop_back(tid);
+    assert_eq!(held(&mut state), 0);
+}
+
+/// A guest that keeps the caption area for its client (Chromium) draws its own
+/// title bar: the host shows none, and a press on the guest's one moves the
+/// window. One that leaves `WM_NCCALCSIZE` to `DefWindowProc` keeps the host's.
+#[test]
+fn test_guest_drawn_caption_replaces_the_host_one() {
+    const HWND: u64 = 0x6610_0040;
+    const WNDPROC: u64 = 0x1400_1000;
+    const WM_NCCALCSIZE: u32 = 0x0083;
+    const WM_NCHITTEST: u32 = 0x0084;
+    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+    const HTCAPTION: u64 = 2;
+    const MSG: u64 = 0x4000;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    state.window_state().windows.push(WindowRecord {
+        handle: crate::handles::Hwnd::from(HWND),
+        window_proc: WNDPROC,
+        // WS_OVERLAPPEDWINDOW
+        style: 0x00CF_0000,
+        x: 100,
+        y: 50,
+        width: 800,
+        height: 600,
+        ..WindowRecord::default()
+    });
+    let nc_create = crate::OuterReturn::NcCreateThenCreate {
+        hwnd: HWND,
+        callback_address: WNDPROC,
+        cs_va: 0x9000,
+        unicode: true,
+    };
+    let create = |engine: &mut IcedCpu, state: &mut WinApiState, default_proc: bool| {
+        let query = user32::callback_follow_up(state, engine, nc_create, 1)
+            .expect("follow-up")
+            .expect("WM_NCCALCSIZE");
+        assert_eq!((query.message, query.word_parameter), (WM_NCCALCSIZE, 0));
+        if default_proc {
+            write_regs(
+                engine,
+                HWND,
+                u64::from(WM_NCCALCSIZE),
+                0,
+                query.long_parameter,
+                STACK_TOP,
+            );
+            user32::handle_def_window_proc_w(&mut HandlerContext::new(
+                engine,
+                test_environment(),
+                state,
+            ))
+            .expect("DefWindowProcW");
+        }
+        let next = user32::callback_follow_up(state, engine, query.outer_return, 0)
+            .expect("follow-up")
+            .expect("the delayed message");
+        assert_eq!(next.message, crate::user32::WM_CREATE);
+        assert_eq!(next.outer_return, crate::OuterReturn::CreateWindow(HWND));
+        state.window_state().windows.iter().any(|window| {
+            window
+                .flags
+                .contains(crate::state::WindowFlags::GUEST_FRAME)
+        })
+    };
+    assert!(!create(&mut engine, &mut state, true), "system caption");
+    assert!(create(&mut engine, &mut state, false), "guest caption");
+
+    // The guest callback a dispatched client message at (20, 10) turns into.
+    let dispatch = |engine: &mut IcedCpu, state: &mut WinApiState, id: u32, held: u64| {
+        let mut message = [0_u8; 48];
+        message[..8].copy_from_slice(&HWND.to_le_bytes());
+        message[8..12].copy_from_slice(&id.to_le_bytes());
+        message[16..24].copy_from_slice(&held.to_le_bytes());
+        message[24..32].copy_from_slice(&0x000A_0014_u64.to_le_bytes());
+        engine.mem_write(MSG, &message).expect("MSG");
+        write_regs(engine, MSG, 0, 0, 0, STACK_TOP);
+        let error = user32::handle_dispatch_message_w(&mut HandlerContext::new(
+            engine,
+            test_environment(),
+            state,
+        ))
+        .expect_err("DispatchMessage calls the guest");
+        match error.downcast_ref() {
+            Some(WinApiControlSignal::GuestCallbackRequested { request }) => *request,
+            _ => panic!("expected a guest callback"),
+        }
+    };
+    let press = |engine: &mut IcedCpu, state: &mut WinApiState, hit: u64| {
+        let test = dispatch(engine, state, 0x0201, 1);
+        assert_eq!(test.message, WM_NCHITTEST);
+        assert_eq!(test.long_parameter, 0x003C_0078, "screen (120, 60)");
+        user32::callback_follow_up(state, engine, test.outer_return, hit)
+            .expect("follow-up")
+            .map(|press| (press.message, press.word_parameter, press.long_parameter))
+    };
+    assert_eq!(
+        press(&mut engine, &mut state, 1),
+        Some((0x0201, 1, 0x000A_0014)),
+        "client press"
+    );
+    assert_eq!(dispatch(&mut engine, &mut state, 0x0200, 1).message, 0x0200);
+    assert_eq!(
+        press(&mut engine, &mut state, HTCAPTION),
+        Some((WM_NCLBUTTONDOWN, HTCAPTION, 0x003C_0078))
+    );
+    assert_eq!(
+        state.present().channel.take_show_requests(),
+        vec![(
+            crate::handles::Hwnd::from(HWND),
+            crate::present::HostShow::Moving
+        )]
     );
 }

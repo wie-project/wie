@@ -719,7 +719,7 @@ fn test_trivial_user32_constants() {
     );
     assert_eq!(
         dispatch_user32(&mut engine, &mut state, "GetKeyboardLayout"),
-        0
+        0x0409_0409
     );
     assert_eq!(dispatch_user32(&mut engine, &mut state, "SetCursorPos"), 1);
     assert_eq!(
@@ -2149,7 +2149,9 @@ fn test_get_raw_input_data_rejects_an_unknown_hrawinput() {
     write_guest_u32(&mut engine, size_va, 64).expect("write guest u32");
     write_regs(
         &mut engine,
-        0x0000_0000_6600_0600,
+        // Far past the first handle: tests of other modules publish records
+        // into the same process-wide store.
+        0x0000_0000_66FF_0600,
         u64::from(user32::raw_input::RID_INPUT),
         out_va,
         size_va,
