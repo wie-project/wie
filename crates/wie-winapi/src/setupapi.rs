@@ -35,6 +35,7 @@ crate::soft_dispatch::soft_exports! {
 ///
 /// CFGMGR32 exports arrive as `CM_Get_Device_ID_List*`, which lowercase to
 /// the `cm_*` rows above.
+#[cfg(test)]
 pub fn dispatch_setupapi(
     ctx: &mut HandlerContext<'_>,
     name: &str,

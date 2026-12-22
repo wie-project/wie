@@ -141,14 +141,6 @@ crate::soft_dispatch::soft_exports! {
     ("verifysignature", handle_sec_unsupported),
 }
 
-/// Dispatch a `SECUR32.dll` / `SSPICLI.dll` / `SCHANNEL.dll` export by name.
-pub fn dispatch_secur32(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
-}
-
 fn current_user_name() -> String {
     crate::state::GUEST_USER_NAME.to_owned()
 }

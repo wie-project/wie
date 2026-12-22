@@ -78,6 +78,7 @@ crate::soft_dispatch::soft_exports! {
 }
 
 /// Dispatch a `SHLWAPI.dll` export by name (case-insensitive).
+#[cfg(test)]
 pub fn dispatch_shlwapi(
     ctx: &mut HandlerContext<'_>,
     name: &str,
