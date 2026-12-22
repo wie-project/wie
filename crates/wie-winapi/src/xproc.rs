@@ -28,25 +28,25 @@
 //! # What can cross a session boundary
 //!
 //! Named-pipe ends, file-mapping sections, events, semaphores (a mutex is the
-//! binary semaphore this crate models), and process / thread handles. Those are
-//! the kinds Chromium's Mojo broker and its sandbox code pass between the
-//! browser and its children. Anything else — an open file handle, a console
-//! pseudo-handle, a registry key, a completion port — is **not** silently
+//! binary semaphore this crate models), process / thread handles, and open
+//! files with a host file behind them. Those are the kinds Chromium's Mojo
+//! broker and its sandbox code pass between the browser and its children.
+//! Anything else — a console pseudo-handle, a registry key, a completion port —
+//! is **not** silently
 //! approximated: [`describe`] answers [`ERROR_NOT_SUPPORTED`], the handler
 //! turns that into `FALSE`, and the guest sees Windows' own "cannot duplicate
 //! that" rather than a handle that resolves to the wrong thing.
 //!
-//! A duplicated *file* handle is the interesting refusal: two sessions would
-//! need one host file descriptor with one shared cursor, and WIE's `OpenFile`
-//! record is a per-session snapshot. Chromium does not pass one over Mojo (it
-//! passes the section or the pipe), so the honest answer is cheaper than the
-//! modelling.
+//! A duplicated *file* handle meets its source in the host file: the source's
+//! buffered bytes are written out and both handles stream from the host from
+//! then on, so each sees what the other writes. The file *pointer* is not
+//! shared, which Windows does; Chromium passes explicit offsets.
 
 use std::sync::Arc;
 
 use crate::ipc::{PipeEnd, SectionHandle, section_grants};
 use crate::kernel32::os_floor::NamedPipeTicket;
-use crate::state::WinApiState;
+use crate::state::{OpenGuestFile, WinApiState};
 use crate::sync_obj::{
     EventObject, KernelHandle, KernelObject, ProcessObject, SemaphoreObject, ThreadObject,
 };
@@ -80,6 +80,8 @@ pub enum Duplicable {
     Process(Arc<ProcessObject>),
     /// A thread object.
     Thread(Arc<ThreadObject>),
+    /// An open file, already switched to streaming from its host file.
+    File(Box<OpenGuestFile>),
 }
 
 /// Describe the object `handle` names in this session.
@@ -93,7 +95,7 @@ pub enum Duplicable {
 ///
 /// [`crate::kernel32::ERROR_INVALID_HANDLE`] when no table knows the value, and
 /// [`ERROR_NOT_SUPPORTED`] for a kind that cannot cross a session boundary
-/// (files, std pseudo-handles, completion ports, jobs, …).
+/// (std pseudo-handles, files with no host file, completion ports, jobs, …).
 pub fn describe(state: &mut WinApiState, handle: u64) -> Result<Duplicable, u32> {
     if let Some(end) = state.ipc().pipe_end(handle) {
         return Ok(Duplicable::PipeEnd(end));
@@ -118,12 +120,41 @@ pub fn describe(state: &mut WinApiState, handle: u64) -> Result<Duplicable, u32>
             if std_handle(handle) {
                 return Err(not_supported(handle, "console std handle"));
             }
-            if state.file_io.open_files.contains_key(&handle) {
-                return Err(not_supported(handle, "open file"));
-            }
-            Err(crate::kernel32::ERROR_INVALID_HANDLE)
+            describe_file(state, handle)
         }
     }
+}
+
+/// Describe an open file, moving its contents to the host file first so the
+/// two handles share them.
+fn describe_file(state: &mut WinApiState, handle: u64) -> Result<Duplicable, u32> {
+    crate::kernel32::file_io::persist_open_file_to_host(state, handle);
+    let Some(file) = state.file_io.open_files.get_mut(&handle) else {
+        return Err(crate::kernel32::ERROR_INVALID_HANDLE);
+    };
+    let has_host_file = file
+        .host_path
+        .as_deref()
+        .is_some_and(std::path::Path::exists);
+    if !file.null_device && (!has_host_file || file.host_dirty) {
+        return Err(not_supported(handle, "file without a usable host file"));
+    }
+    // A handle in the in-guest size/cursor table must stay buffered: dropping
+    // it from that table needs the source's engine, which is not here.
+    if !file.null_device && file.guest_slot_index.is_none() {
+        file.bytes = Vec::new();
+        file.streaming = true;
+    }
+    let mut copy = file.clone();
+    if !copy.null_device {
+        copy.bytes = Vec::new();
+        copy.streaming = true;
+    }
+    copy.guest_slot_index = None;
+    // Unlink when the last handle closes: the receiver normally outlives the
+    // sender's, so the duty moves with the copy.
+    file.delete_on_close = false;
+    Ok(Duplicable::File(Box::new(copy)))
 }
 
 /// Log and answer [`ERROR_NOT_SUPPORTED`] for a kind that cannot cross.
@@ -197,6 +228,17 @@ pub fn insert(
             .sync
             .register_process_object(Arc::clone(process)),
         Duplicable::Thread(thread) => state.kernel.sync.register_thread_object(Arc::clone(thread)),
+        Duplicable::File(file) => {
+            let handle = state.file_io.next_file_handle.as_u64();
+            state.file_io.next_file_handle = crate::FileHandle::from(handle.wrapping_add(1));
+            let mut file = OpenGuestFile::clone(file);
+            file.handle = handle;
+            if desired_access != 0 {
+                file.granted_access = crate::kernel32::file_io::granted_file_access(desired_access);
+            }
+            state.file_io.open_files.insert(handle, file);
+            handle
+        }
     };
     state.ipc().set_inheritable(handle, inherit);
     Ok(handle)
@@ -215,6 +257,11 @@ pub fn close_source(state: &mut WinApiState, handle: u64) -> bool {
         return true;
     }
     if crate::kernel32::os_floor::close_pipe_end(state, handle) {
+        return true;
+    }
+    if state.file_io.open_files.remove(&handle).is_some() {
+        state.file_io.dir_scans.remove(&handle);
+        state.file_io.cached_streams.remove(&handle);
         return true;
     }
     state

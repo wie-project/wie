@@ -15,13 +15,17 @@
 //! across a blocking wait.
 
 use super::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_ENOUGH_MEMORY, FAKE_STDERR_HANDLE, FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE,
-    HandlerContext, INVALID_HANDLE_VALUE, PAGE_READWRITE, Result, WinApiHandlerResult, ret_u64,
-    write_guest_u32, write_guest_u64,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE,
+    ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, FAKE_STDERR_HANDLE, FAKE_STDIN_HANDLE,
+    FAKE_STDOUT_HANDLE, HandlerContext, INVALID_HANDLE_VALUE, PAGE_READWRITE, Result,
+    WinApiHandlerResult, ret_u64, write_guest_u32, write_guest_u64,
 };
 use crate::guest_string::read_arg_string;
-use crate::ipc::{DEFAULT_PIPE_CAPACITY, PipeDirection, PipeEnd, PipeRead, SharedSection};
+use crate::ipc::{
+    BlockedPipeIo, DEFAULT_PIPE_CAPACITY, PipeDirection, PipeEnd, PipeObject, PipeRead,
+    SharedSection,
+};
+use crate::pthread::PtPark;
 
 use anyhow::Context;
 
@@ -32,6 +36,14 @@ const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 0x2;
 
 /// Win32 `ERROR_BROKEN_PIPE` — the peer closed the other end.
 const ERROR_BROKEN_PIPE: u32 = 109;
+/// Win32 `ERROR_OPERATION_ABORTED` — `CancelSynchronousIo` ended the call.
+const ERROR_OPERATION_ABORTED: u32 = 995;
+/// Win32 `ERROR_NOT_FOUND` — the thread had no synchronous I/O to cancel.
+const ERROR_NOT_FOUND: u32 = 1168;
+
+/// Longest a blocked pipe call sleeps before looking at the ring again; a write,
+/// a read or a close on the pipe ends the sleep early.
+const PIPE_PARK_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// `bInheritHandle` offset inside Win64 `SECURITY_ATTRIBUTES`.
 ///
@@ -636,15 +648,81 @@ pub(crate) fn try_map_section_view(
 
 // ── Anonymous pipe I/O ──────────────────────────────────────────────────────
 
-/// Park the host thread so the peer can run, then re-enter this handler.
-fn park_for_retry() -> Result<WinApiHandlerResult> {
+/// Park the host thread on `pipe` so the peer can run, then re-enter this
+/// handler — or fail the call when `CancelSynchronousIo` got there first.
+///
+/// `observed` must be sampled before the caller looked at the ring: a peer that
+/// moved in between then ends the park at once.
+fn block_on_pipe(
+    ctx: &mut HandlerContext<'_>,
+    pipe: std::sync::Arc<PipeObject>,
+    observed: u64,
+    api: &'static str,
+) -> Result<WinApiHandlerResult> {
+    let state = &mut *ctx.state;
+    let tid = state.kernel.threads.current_tid();
+    let blocked = state.ipc().blocked_io.remove(&tid);
+    if blocked.is_some_and(|blocked| blocked.cancelled) {
+        state.process.last_error = ERROR_OPERATION_ABORTED;
+        return ret_u64(&mut *ctx.engine, 0, api);
+    }
+    let queue = std::sync::Arc::clone(pipe.wake_queue());
+    state.ipc().blocked_io.insert(
+        tid,
+        BlockedPipeIo {
+            pipe,
+            cancelled: false,
+        },
+    );
+    state.pthread().parks.insert(
+        tid,
+        PtPark {
+            queue,
+            observed,
+            slice: PIPE_PARK_SLICE,
+        },
+    );
     Err(crate::WinApiControlSignal::HostPark {
         reason: crate::HostParkReason::PthreadWait,
     }
     .into())
 }
 
+/// The calling thread's pipe call is over: nothing left to cancel.
+fn unblock_pipe_io(state: &mut crate::WinApiState) {
+    let tid = state.kernel.threads.current_tid();
+    drop(state.ipc().blocked_io.remove(&tid));
+}
+
+/// `BOOL CancelSynchronousIo(HANDLE hThread)`.
+///
+/// The synchronous calls that block in WIE are the anonymous-pipe ones; a
+/// thread blocked in none of them has nothing to cancel (`ERROR_NOT_FOUND`).
+pub(crate) fn handle_cancel_synchronous_io(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const API: &str = "CancelSynchronousIo";
+    let handle = ctx.engine.read_rcx().context(API)?;
+    let state = &mut *ctx.state;
+    let Some(thread) = super::process_thread::thread_object_for_handle(state, handle) else {
+        state.process.last_error = ERROR_INVALID_HANDLE;
+        return ret_u64(&mut *ctx.engine, 0, API);
+    };
+    let Some(blocked) = state.ipc().blocked_io.get_mut(&thread.tid) else {
+        state.process.last_error = ERROR_NOT_FOUND;
+        return ret_u64(&mut *ctx.engine, 0, API);
+    };
+    blocked.cancelled = true;
+    let pipe = std::sync::Arc::clone(&blocked.pipe);
+    pipe.wake_queue().wake();
+    state.process.last_error = 0;
+    ret_u64(&mut *ctx.engine, 1, API)
+}
+
 /// `ReadFile` on a `CreatePipe` read end.
+///
+/// A zero-byte read blocks until there is something to read and consumes
+/// nothing: libuv waits for data on a synchronous pipe that way.
 pub(crate) fn handle_anonymous_pipe_read(
     ctx: &mut HandlerContext<'_>,
     handle: u64,
@@ -653,7 +731,7 @@ pub(crate) fn handle_anonymous_pipe_read(
     read_out: u64,
 ) -> Result<WinApiHandlerResult> {
     let requested = usize::try_from(to_read).unwrap_or(0);
-    if requested == 0 || buffer_va == 0 {
+    if requested != 0 && buffer_va == 0 {
         ctx.last_error()
             .set_process_last_error(ERROR_INVALID_PARAMETER);
         return ret_u64(&mut *ctx.engine, 0, "ReadFile");
@@ -663,12 +741,21 @@ pub(crate) fn handle_anonymous_pipe_read(
         state.process.last_error = ERROR_INVALID_HANDLE;
         return ret_u64(&mut *ctx.engine, 0, "ReadFile");
     };
-    let mut data = vec![0_u8; requested];
+    if end.direction != PipeDirection::Read {
+        state.process.last_error = ERROR_ACCESS_DENIED;
+        return ret_u64(&mut *ctx.engine, 0, "ReadFile");
+    }
+    let observed = end.pipe.wake_queue().observe();
+    // Never larger than the ring: the length is the guest's word.
+    let mut data = vec![0_u8; requested.min(end.pipe.capacity())];
     match end.pipe.read(&mut data) {
         PipeRead::Data(read) => {
-            ctx.engine
-                .mem_write(buffer_va, &data[..read])
-                .context("failed to write pipe bytes into guest memory")?;
+            unblock_pipe_io(ctx.state);
+            if read > 0 {
+                ctx.engine
+                    .mem_write(buffer_va, &data[..read])
+                    .context("failed to write pipe bytes into guest memory")?;
+            }
             if read_out != 0 {
                 write_guest_u32(ctx.engine, read_out, u32::try_from(read).unwrap_or(0))?;
             }
@@ -676,15 +763,18 @@ pub(crate) fn handle_anonymous_pipe_read(
             ret_u64(ctx.engine, 1, "ReadFile")
         }
         PipeRead::Closed => {
-            // Windows: a read end whose writers all closed reports EOF, which
-            // `ReadFile` spells as success with zero bytes transferred.
+            // "If an anonymous pipe is being used and the write handle has been
+            // closed, when ReadFile attempts to read using the pipe's
+            // corresponding read handle, the function returns FALSE and
+            // GetLastError returns ERROR_BROKEN_PIPE."
+            unblock_pipe_io(ctx.state);
             if read_out != 0 {
                 write_guest_u32(ctx.engine, read_out, 0)?;
             }
-            ctx.last_error().set_process_last_error(0);
-            ret_u64(ctx.engine, 1, "ReadFile")
+            ctx.last_error().set_process_last_error(ERROR_BROKEN_PIPE);
+            ret_u64(ctx.engine, 0, "ReadFile")
         }
-        PipeRead::Empty => park_for_retry(),
+        PipeRead::Empty => block_on_pipe(ctx, end.pipe, observed, "ReadFile"),
     }
 }
 
@@ -713,8 +803,14 @@ pub(crate) fn handle_anonymous_pipe_write(
         state.process.last_error = ERROR_INVALID_HANDLE;
         return ret_u64(&mut *ctx.engine, 0, "WriteFile");
     };
+    if end.direction != PipeDirection::Write {
+        state.process.last_error = ERROR_ACCESS_DENIED;
+        return ret_u64(&mut *ctx.engine, 0, "WriteFile");
+    }
+    let observed = end.pipe.wake_queue().observe();
     match end.pipe.write(&data) {
         Some(written) => {
+            unblock_pipe_io(ctx.state);
             if written_out != 0 {
                 write_guest_u32(ctx.engine, written_out, u32::try_from(written).unwrap_or(0))?;
             }
@@ -722,12 +818,13 @@ pub(crate) fn handle_anonymous_pipe_write(
             ret_u64(ctx.engine, 1, "WriteFile")
         }
         None if end.pipe.is_peer_closed(end.direction) => {
+            unblock_pipe_io(ctx.state);
             ctx.last_error().set_process_last_error(ERROR_BROKEN_PIPE);
             ret_u64(ctx.engine, 0, "WriteFile")
         }
         // Full ring: wait for the reader to drain, then re-enter and write it
         // all (a blocking pipe write is all-or-nothing).
-        None => park_for_retry(),
+        None => block_on_pipe(ctx, end.pipe, observed, "WriteFile"),
     }
 }
 
@@ -772,38 +869,47 @@ pub(crate) fn inherited_handles(
 /// `STARTF_USESTDHANDLES` — `STARTUPINFO` std handles are real handles.
 const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
 
-/// Read the three `STARTUPINFO` std handles when `STARTF_USESTDHANDLES` is set.
-pub(crate) fn startup_info_std_handles(
+/// Read the `STARTUPINFO` std handles, when `STARTF_USESTDHANDLES` is set, and
+/// its `lpReserved2` block.
+pub(crate) fn startup_info_stdio(
     engine: &mut dyn wie_cpu::CpuEngine,
     startup_info_va: u64,
-) -> Result<Option<[u64; 3]>> {
+) -> Result<crate::ipc::SpawnStdio> {
     if startup_info_va == 0 {
-        return Ok(None);
+        return Ok(crate::ipc::SpawnStdio::default());
     }
     let Ok(info) = crate::guest_memory::read_typed_copy::<crate::guest_layout::StartupInfo>(
         engine,
         startup_info_va,
     ) else {
-        return Ok(None);
+        return Ok(crate::ipc::SpawnStdio::default());
     };
-    if (info.dw_flags & STARTF_USESTDHANDLES) == 0 {
-        return Ok(None);
-    }
-    Ok(Some([
+    let std_handles = (info.dw_flags & STARTF_USESTDHANDLES != 0).then_some([
         info.h_std_input,
         info.h_std_output,
         info.h_std_error,
-    ]))
+    ]);
+    let mut crt_files = Vec::new();
+    if info.lp_reserved2 != 0 && info.cb_reserved2 != 0 {
+        crt_files.resize(usize::from(info.cb_reserved2), 0);
+        engine
+            .mem_read(info.lp_reserved2, &mut crt_files)
+            .context("failed to read STARTUPINFO.lpReserved2")?;
+    }
+    Ok(crate::ipc::SpawnStdio {
+        std_handles,
+        crt_files,
+    })
 }
 
-/// The `InheritedHandle` list plus std-handle redirection a spawn carries, in
+/// The `InheritedHandle` list plus the `STARTUPINFO` files a spawn carries, in
 /// one value so the control signal stays a single field.
 #[derive(Debug, Clone, Default)]
 pub struct InheritedSpawnState {
     /// Objects the child re-registers under the parent's handle values.
     pub handles: Vec<crate::ipc::InheritedHandle>,
-    /// `STARTUPINFO.hStdInput`/`hStdOutput`/`hStdError`, when requested.
-    pub std_handles: Option<[u64; 3]>,
+    /// The child's std handles and CRT files.
+    pub stdio: crate::ipc::SpawnStdio,
 }
 
 impl InheritedSpawnState {
@@ -831,7 +937,7 @@ impl InheritedSpawnState {
         }
         Ok(Self {
             handles,
-            std_handles: startup_info_std_handles(engine, startup_info_va)?,
+            stdio: startup_info_stdio(engine, startup_info_va)?,
         })
     }
 }
