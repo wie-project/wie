@@ -188,6 +188,7 @@ fn ipc_create_pipe_inherit_stdio_redirection_across_sessions() {
         &crate::ipc::SpawnStdio {
             std_handles: Some([read_handle, write_handle, write_handle]),
             crt_files: b"crt descriptors".to_vec(),
+            ..crate::ipc::SpawnStdio::default()
         },
     );
     // The CRT's descriptor table reaches the child through `lpReserved2`, at

@@ -1,12 +1,12 @@
 use super::{
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, Context, DEFAULT_MT_MAX_THREADS,
-    ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE,
-    ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED_MT,
+    CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, Context,
+    DEFAULT_MT_MAX_THREADS, ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED_MT,
     EXTENDED_STARTUPINFO_PRESENT, FIXED_SYSTEM_FILETIME, HandlerContext, MEM_COMMIT, MEM_RESERVE,
-    PAGE_READWRITE, Result, STACK_SIZE_PARAM_IS_A_RESERVATION, THREAD_ENTRY_HOME_AND_RET,
-    WinApiHandlerResult, WinApiState, allocate_fake_heap_block, checked_address, low_u32,
-    read_guest_utf16_lossy, startup_info_handle_list, write_guest_u16, write_guest_u32,
-    write_guest_u64,
+    OTHER_CONSOLE, PAGE_READWRITE, Result, STACK_SIZE_PARAM_IS_A_RESERVATION,
+    THREAD_ENTRY_HOME_AND_RET, WinApiHandlerResult, WinApiState, allocate_fake_heap_block,
+    checked_address, low_u32, read_guest_utf16_lossy, startup_info_handle_list, write_guest_u16,
+    write_guest_u32, write_guest_u64,
 };
 
 use crate::guest_layout::{ProcessInformation, StartupInfo};
@@ -1329,13 +1329,17 @@ pub(crate) fn create_process(
     // parent's handle values, plus the `STARTUPINFO` std handles it inherits.
     // Read while the state lock is held, so the list names exactly the objects
     // that existed when the spawn was requested.
-    let inherited = crate::kernel32::ipc::InheritedSpawnState::collect(
+    let mut inherited = crate::kernel32::ipc::InheritedSpawnState::collect(
         state,
         engine,
         inherit_handles,
         startup_info_va,
         inherit_handle_list.as_deref(),
     )?;
+    inherited.stdio.off_terminal =
+        !state.process.ctrl.on_terminal() || creation_flags & u64::from(OTHER_CONSOLE) != 0;
+    inherited.stdio.ignores_ctrl_c =
+        state.process.ctrl.ignored() || creation_flags & u64::from(CREATE_NEW_PROCESS_GROUP) != 0;
     if !state
         .window_state()
         .begin_child_spawn(caller_tid, process_information_va)
