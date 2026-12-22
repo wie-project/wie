@@ -167,12 +167,6 @@ pub trait ConsoleAccess: LastErrorAccess {
     /// Unconsumed bytes in the console stdin buffer.
     fn stdin_available(&self) -> usize;
 
-    /// Refill the console stdin buffer from one host line.
-    ///
-    /// `Ok(false)` is host EOF, `Err(())` a read failure — the two are
-    /// distinguished because `ReadConsole` reports them differently.
-    fn stdin_refill(&mut self, max_line: usize) -> Result<bool, ()>;
-
     /// Take up to `capacity` bytes from the console stdin buffer, advancing it.
     fn stdin_take(&mut self, capacity: usize) -> Vec<u8>;
 
@@ -194,10 +188,6 @@ impl ConsoleAccess for WinApiState {
             .stdin_bytes
             .len()
             .saturating_sub(self.file_io.stdin_cursor)
-    }
-
-    fn stdin_refill(&mut self, max_line: usize) -> Result<bool, ()> {
-        crate::console::stdin::refill_stdin_from_host(&mut self.file_io, max_line)
     }
 
     fn stdin_take(&mut self, capacity: usize) -> Vec<u8> {

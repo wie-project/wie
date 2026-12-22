@@ -405,8 +405,8 @@ winapi_ids! {
     306 Gdi32Getstockobject "gdi32.dll" "getstockobject" => gdi32::handle_get_stock_object(ctx);
     307 Kernel32Writeconsolew "kernel32.dll" "writeconsolew" => crate::console::api::handle_write_console_w(&mut ctx.console());
     308 Kernel32Writeconsolea "kernel32.dll" "writeconsolea" => crate::console::api::handle_write_console_a(&mut ctx.console());
-    309 Kernel32Readconsolew "kernel32.dll" "readconsolew" => crate::console::api::handle_read_console_w(&mut ctx.console());
-    310 Kernel32Readconsolea "kernel32.dll" "readconsolea" => crate::console::api::handle_read_console_a(&mut ctx.console());
+    309 Kernel32Readconsolew "kernel32.dll" "readconsolew" => crate::console::api::handle_read_console_w(ctx);
+    310 Kernel32Readconsolea "kernel32.dll" "readconsolea" => crate::console::api::handle_read_console_a(ctx);
     311 Kernel32Getconsolemode "kernel32.dll" "getconsolemode" => crate::console::api::handle_get_console_mode(&mut ctx.console());
     312 Kernel32Setconsolemode "kernel32.dll" "setconsolemode" => crate::console::api::handle_set_console_mode(&mut ctx.console());
     313 Kernel32Writeconsoleoutputw "kernel32.dll" "writeconsoleoutputw" => crate::console::cells::handle_write_console_output_w(&mut ctx.console());
