@@ -26,11 +26,13 @@ impl Emitter {
         const RDI: u32 = 7;
         const RCX: u32 = 1;
         const RAX: u32 = 0;
+        // `[rsi]`/`[rdi]` are fixed, so an explicit-operand form is a different
+        // instruction. The prefixed ones go one element at a time, in
+        // `string_general`.
         if instr.segment_prefix() != Register::None
-            || !super::super::translate::is_string_form(instr)
+            || instr.has_repne_prefix()
+            || instr.op0_kind() != OpKind::MemoryESRDI
         {
-            // `[rsi]`/`[rdi]` are fixed, so a prefixed or explicit-operand form
-            // is a different instruction and not this one.
             return Err(unsupported(instr));
         }
         let (size, store_only) = match instr.mnemonic() {
@@ -345,6 +347,45 @@ impl Emitter {
         }
         self.op(asm::mov(true, RAX, ADDR));
         self.op(asm::mov(true, RDX, VALUE));
+        Ok(())
+    }
+
+    /// `cmpxchg8b m64`: `edx:eax` against the operand, `ecx:ebx` into it. One
+    /// `casal`, locked or not, as [`Self::cmpxchg16b`].
+    ///
+    /// On a match `rax` and `rdx` keep all 64 bits; on a mismatch each takes
+    /// its half of the operand, zero-extended. Only `ZF` changes.
+    pub(in crate::a64) fn cmpxchg8b(
+        &mut self,
+        instr: &Instruction,
+        flags_live: LiveFlags,
+    ) -> Result<(), TranslateError> {
+        const RAX: u32 = 0;
+        const RCX: u32 = 1;
+        const RDX: u32 = 2;
+        const RBX: u32 = 3;
+        if instr.op0_kind() != OpKind::Memory {
+            return Err(unsupported(instr));
+        }
+        self.pointer(&address(instr)?, Size::X);
+        for (pair, low, high) in [(IMM, RAX, RDX), (TAIL, RBX, RCX)] {
+            self.op(asm::mov(false, pair, low));
+            self.op(asm::bitfield(true, Bitfield::Insert, pair, high, 32, 31));
+        }
+        self.op(asm::mov(true, VALUE, IMM));
+        self.op(asm::compare_swap(Size::X, VALUE, TAIL, ADDR));
+        let keep_others = flags_live.any() && !flags_live.zf_only();
+        if keep_others {
+            self.op(asm::mrs_nzcv(ADDR));
+        }
+        self.op(asm::add_sub(true, true, true, ZR, VALUE, IMM, 0));
+        self.op(asm::mov(false, TAIL, VALUE));
+        self.op(asm::bitfield(true, Bitfield::Unsigned, AUX, VALUE, 32, 63));
+        self.op(asm::csel(true, RAX, RAX, TAIL, Cond::Eq));
+        self.op(asm::csel(true, RDX, RDX, AUX, Cond::Eq));
+        if keep_others {
+            self.op(asm::rmif(ADDR, 28, 0b1011));
+        }
         Ok(())
     }
 }

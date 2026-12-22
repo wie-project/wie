@@ -560,6 +560,7 @@ impl Emitter {
             Mnemonic::Idiv => self.divide(instr, true)?,
             Mnemonic::Cmpxchg => self.cmpxchg(instr, flags_live)?,
             Mnemonic::Cmpxchg16b => self.cmpxchg16b(instr, flags_live)?,
+            Mnemonic::Cmpxchg8b => self.cmpxchg8b(instr, flags_live)?,
             Mnemonic::Lea => self.load_address(instr)?,
             Mnemonic::Push => self.push(instr)?,
             Mnemonic::Pop => self.pop(instr)?,
@@ -1295,6 +1296,14 @@ mod tests {
     }
 
     #[test]
+    fn cmpxchg8b_is_one_casal() {
+        // `lock cmpxchg8b [rcx]; ret`
+        let code = unit(&[0xf0, 0x0f, 0xc7, 0x09, 0xc3]);
+        assert!(!code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+        assert!(code.contains(&asm::compare_swap(Size::X, VALUE, TAIL, ADDR)));
+    }
+
+    #[test]
     fn ud2_raises_where_it_stands() {
         let code = unit(&[0x90, 0x0f, 0x0b]);
         assert!(code.contains(&crate::a64::trap(crate::a64::EXIT_TRAP)));
@@ -1377,6 +1386,7 @@ mod tests {
             ("sahf", &[0x9e, 0xc3]),
             ("xlat", &[0xd7, 0xc3]),
             ("enter 0x20,0", &[0xc8, 0x20, 0x00, 0x00, 0xc3]),
+            ("enter 0x20,1", &[0xc8, 0x20, 0x00, 0x01, 0xc3]),
             ("mov eax,ds", &[0x8c, 0xd8, 0xc3]),
             ("mov word [rsi],cs", &[0x8c, 0x0e, 0xc3]),
             ("prefetch [rsi]", &[0x0f, 0x0d, 0x06, 0xc3]),
@@ -1392,13 +1402,9 @@ mod tests {
                 "{name}"
             );
         }
-        // Nested frames and a 32-bit count are not.
-        for bytes in [
-            &[0xc8, 0x20, 0x00, 0x01, 0xc3][..],
-            &[0x67, 0xe2, 0xfd, 0xc3],
-        ] {
-            assert!(unit(bytes).contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
-        }
+        // A 32-bit loop count is not.
+        let code = unit(&[0x67, 0xe2, 0xfd, 0xc3]);
+        assert!(code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
     }
 
     #[test]
