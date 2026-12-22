@@ -34,6 +34,7 @@
 //! error slot and report 0 for a call this module failed.
 
 pub(crate) mod file;
+pub(crate) mod item_dialog;
 
 use anyhow::Result;
 
@@ -72,6 +73,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "GetSaveFileNameA",
     "GetSaveFileNameW",
     "CommDlgExtendedError",
+    "DllGetClassObject",
 ];
 
 /// Is `library!name` an export of [`LIBRARY`] that a host handler serves?
@@ -97,7 +99,8 @@ pub(crate) fn dispatch(
             "getsavefilenamea" => file::handle_get_save_file_name_a,
             "getsavefilenamew" => file::handle_get_save_file_name_w,
             "commdlgextendederror" => file::handle_comm_dlg_extended_error,
-            _ => return Ok(None),
+            "dllgetclassobject" => item_dialog::handle_dll_get_class_object,
+            _ => return item_dialog::dispatch(ctx, name),
         };
     handler(ctx).map(Some)
 }
@@ -125,6 +128,7 @@ mod tests {
                         | "getsavefilenamea"
                         | "getsavefilenamew"
                         | "commdlgextendederror"
+                        | "dllgetclassobject"
                 ),
                 "{name} has no dispatch arm"
             );
