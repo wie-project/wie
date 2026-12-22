@@ -190,7 +190,7 @@ pub use crate::state::{
 // accessor *signatures* mention, so they must be nameable — but the fields
 // stay behind the accessors.
 pub use crate::state::{
-    DEFAULT_ENVIRONMENT, DisplayMetrics, DllStateMap, FileHandle, FileIoState, FindFileHandle,
+    DEFAULT_ENVIRONMENT, DisplayMetrics, DllStateMap, FileIoState, FindFileHandle,
     GuestIoRuntimeConfig, GuestStdinMode, HeapState, HostFileMount, ImportResolver, KernelState,
     ModuleHandle, ModuleState, ProcessState, RegistryKeyHandle, ResourceHandle, SessionInit,
 };
@@ -286,8 +286,9 @@ pub use crate::console::{
 };
 pub use crate::exception::{RuntimeFunction, install_image_unwind_table, parse_pdata};
 pub use crate::gdi32::enumerate::advance_enumeration;
+pub use crate::handle_table::InheritedHandle;
 pub use crate::host_facts::prefetch_host_facts;
-pub use crate::ipc::{InheritedHandle, SpawnStdio};
+pub use crate::ipc::SpawnStdio;
 pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tick_count_32};
 pub use crate::kernel32::complete_init_once;
 pub use crate::kernel32::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
@@ -316,7 +317,7 @@ pub use crate::vfs::{
     seed_default_skeleton,
 };
 pub use crate::winmm::{DueTimer, DueTimerKind, WOM_DONE, WaveOutCallbackKind};
-pub use crate::xproc::{self, Duplicable};
+pub use crate::xproc;
 // Cross-process memory: the operation description and the one function the
 // runtime runs against a peer session's memory. Everything caller-side (the
 // out-parameters, the buffer, the last error) stays in `wie-winapi`, so the
@@ -524,38 +525,22 @@ pub fn apply_inherited_spawn(
     handles: &[InheritedHandle],
     stdio: &SpawnStdio,
 ) {
-    {
-        let ipc = state
-            .dll_states
-            .get_or_init::<crate::ipc::IpcState>(crate::state::DllId::Ipc);
-        ipc.apply_inherited(&mut state.kernel.sync, handles);
-        if let Some(std) = stdio.std_handles {
-            ipc.apply_std_handles(std);
-        }
-        ipc.crt_files.clone_from(&stdio.crt_files);
+    for entry in handles {
+        state
+            .kernel
+            .sync
+            .insert_inherited(entry.handle, entry.object.clone());
     }
-    // Named-pipe ends are the OS floor's table, and they are the ones a
-    // multi-process guest passes by value: the instance is in the process-wide
-    // pipe namespace, so the child only has to learn its id. The handles come
-    // back so the mark stays in one place (`IpcState.inheritable`, which is what
-    // `SetHandleInformation` writes).
-    let inheritable = state.os_floor().apply_inherited_pipe_ends(handles);
-    if !inheritable.is_empty() {
-        let ipc = state
-            .dll_states
-            .get_or_init::<crate::ipc::IpcState>(crate::state::DllId::Ipc);
-        for handle in inheritable {
-            ipc.set_inheritable(handle, true);
-        }
+    let ipc = state.ipc();
+    if let Some(std) = stdio.std_handles {
+        ipc.apply_std_handles(std);
     }
+    ipc.crt_files.clone_from(&stdio.crt_files);
     if !handles.is_empty() {
         // The values, not just the count: a child's command line names the
         // handles it was given (`--field-trial-handle`, `--mojo-…`), so a
         // disagreement here is invisible from the count alone.
-        let values: Vec<u64> = handles
-            .iter()
-            .map(crate::port::InheritedHandle::handle)
-            .collect();
+        let values: Vec<u64> = handles.iter().map(|entry| entry.handle).collect();
         tracing::debug!(
             handles = ?values,
             std_redirected = stdio.std_handles.is_some(),

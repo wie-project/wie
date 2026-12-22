@@ -24,11 +24,6 @@ handle_newtype! {
 }
 
 handle_newtype! {
-    /// A fake open-file handle (`CreateFile` / `OpenFile`).
-    FileHandle
-}
-
-handle_newtype! {
     /// A fake resource handle (`FindResource` / `LoadResource`).
     ResourceHandle
 }
@@ -97,15 +92,11 @@ pub struct FileIoState {
     pub find_handles: Vec<FindHandle>,
     pub host_file_mounts: Vec<HostFileMount>,
     pub virtual_files: Vec<VirtualGuestFile>,
-    pub open_files: HashMap<u64, OpenGuestFile>,
     /// Live `MapViewOfFile` views of files, keyed by the view's guest VA. A view
     /// is a private guest copy of the file range, so this record is what keeps
     /// it coherent with the file: handle writes are copied into it, and its own
     /// writes go back to the file on `FlushViewOfFile` / `UnmapViewOfFile`.
     pub file_views: HashMap<u64, FileView>,
-    /// Directory enumerations in progress, keyed by the open directory handle
-    /// they belong to. Dropped by `CloseHandle`.
-    pub dir_scans: HashMap<u64, DirScan>,
     /// Byte-range locks held through `LockFile` / `LockFileEx`.
     ///
     /// WIE runs one guest process over one host filesystem, so this table *is*
@@ -114,7 +105,6 @@ pub struct FileIoState {
     /// observes (`ERROR_LOCK_VIOLATION`), and it is the whole point of
     /// implementing the pair rather than returning TRUE unconditionally.
     pub file_locks: Vec<FileByteLock>,
-    pub next_file_handle: FileHandle,
     pub next_resource_handle: ResourceHandle,
     pub resources: Vec<ResourceRecord>,
     pub current_directory_wide: Vec<u16>,
@@ -318,8 +308,8 @@ pub struct HostFileMount {
 /// `NtQueryDirectoryFile` is a cursor API: the first call matches the whole mask
 /// and each later call on the same handle continues where the previous one
 /// stopped, until `STATUS_NO_MORE_FILES`. The matches and the position between
-/// calls live here, keyed by handle in [`FileIoState::dir_scans`], so they
-/// survive until `CloseHandle` (or a `RestartScan` call re-matches the mask).
+/// calls live here, in [`OpenGuestFile::scan`], so they survive until
+/// `CloseHandle` (or a `RestartScan` call re-matches the mask).
 #[derive(Debug, Clone)]
 pub struct DirScan {
     /// Entries the scan matched, in VFS order (`.` and `..` first).
@@ -349,7 +339,7 @@ pub struct FileView {
 }
 
 /// One open guest file handle returned by `CreateFile*`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OpenGuestFile {
     /// Fake handle value.
     pub handle: u64,
@@ -407,6 +397,13 @@ pub struct OpenGuestFile {
     /// file, and the old handles must neither mirror into it nor overwrite it
     /// when they close.
     pub host_id: Option<(u64, u64)>,
+
+    /// The `NtQueryDirectoryFile` enumeration in progress on a directory.
+    pub scan: Option<DirScan>,
+
+    /// The watch `ReadDirectoryChangesW` reads, on a directory opened with
+    /// `FILE_LIST_DIRECTORY`.
+    pub watch: Option<Arc<crate::sync_obj::DirectoryWatchObject>>,
 }
 
 impl OpenGuestFile {
