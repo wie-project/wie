@@ -27,7 +27,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::cache::CodeCache;
@@ -407,6 +407,21 @@ pub fn vcpu_pressure() -> bool {
     max != 0
         && (VCPU_WAITERS.load(Ordering::Acquire) > 0
             || live_vcpus().saturating_add(VCPU_RESERVE) >= max)
+}
+
+/// What asks the blocked threads that kept their vCPU to give it back.
+static ON_SHORTAGE: OnceLock<fn()> = OnceLock::new();
+
+/// Run `ask` whenever [`vcpu_pressure`] starts to hold for the threads that are
+/// already blocked. The first caller decides; it holds for every session.
+pub fn on_vcpu_shortage(ask: fn()) {
+    let _known = ON_SHORTAGE.set(ask);
+}
+
+fn ask_for_vcpus() {
+    if let Some(ask) = ON_SHORTAGE.get() {
+        ask();
+    }
 }
 
 /// Counts one thread in [`VCPU_WAITERS`] for as long as it waits.
@@ -1169,6 +1184,9 @@ impl Vm {
             .get(self.slot as usize)
             .ok_or_else(|| format!("no slot for {}", self.slot))?
             .store(self.vcpu, Ordering::Release);
+        if vcpu_pressure() {
+            ask_for_vcpus();
+        }
         Ok(())
     }
 
@@ -2593,6 +2611,7 @@ fn create_vcpu(vcpu: *mut u64, exit: *mut *const ExitInfo, wait: Duration) -> i3
     }
     // Counted while waiting, so a peer about to block gives its vCPU back.
     let _waiting = Waiting::enter();
+    ask_for_vcpus();
     let deadline = Instant::now() + wait;
     let mut seen = vcpu_generation();
     loop {

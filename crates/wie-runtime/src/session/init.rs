@@ -391,13 +391,13 @@ impl super::RuntimeSession {
             process.lock_wait_stats.set_enabled(true);
             process.worker_time.set_enabled(true);
         }
-        // Wire the wake hub (Painpoint 1): queue pushes broadcast tokens to
-        // parked threads, and the session keeps a hub clone so the outer
-        // loop can park on the primary inbox without the state lock.
+        // Before any guest thread runs: posts then wake the thread they are for.
         let wake_hub = process.with_mut(|_, st| {
             st.wire_wake_hub();
             st.wake_hub()
         });
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        wie_cpu::vm::hv::on_vcpu_shortage(wie_winapi::port::wake_vcpu_keepers);
         let heap = Arc::clone(&process.shared_heap);
         // A `kill` of the host must not drop the file data a session holds:
         // the hooks make every session unwind and flush first.
@@ -501,7 +501,6 @@ impl super::RuntimeSession {
             starter,
             primary_link: crate::quantum::ThreadLink::default(),
             frame_stop_target: std::sync::atomic::AtomicU64::new(0),
-            drained_at: None,
         })
     }
 
