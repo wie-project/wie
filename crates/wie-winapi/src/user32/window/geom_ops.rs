@@ -3,6 +3,8 @@
 //! former `window.rs`.
 
 use super::class::{find_window, find_window_mut};
+use super::pos::{SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, pos_changed};
+use crate::OuterReturn;
 use crate::capability::PresentAccess;
 use crate::kernel32::low_u32;
 use crate::state::WindowFlags;
@@ -37,6 +39,8 @@ pub fn handle_move_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     // `forward_geometry` is whether a TOP-LEVEL window actually moved — the
     // host-forwarding gate below (children own no host window).
     let mut forward_geometry = false;
+    // What `WM_WINDOWPOSCHANGED` reports as unchanged.
+    let mut unchanged = SWP_NOMOVE | SWP_NOSIZE;
 
     let success = if window_handle == FAKE_WINDOW_HANDLE {
         let window = state.window_state();
@@ -68,6 +72,10 @@ pub fn handle_move_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
         // branch derives it from showCmd).
         forward_geometry = window.parent_handle.as_u64() == 0
             && (window.x, window.y, window.width, window.height) != (x, y, width, height);
+        unchanged = unchanged_flags(
+            (window.x, window.y, window.width, window.height),
+            (x, y, width, height),
+        );
         window.x = x;
         window.y = y;
         window.width = width;
@@ -95,14 +103,38 @@ pub fn handle_move_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     // their parent's surface and own no host window.
     if forward_geometry {
         let window_state = state.window_state();
-        window_state.host_geometry_request = Some((x, y, width, height));
-        window_state.host_geometry_hwnd = Some(window_handle);
+        window_state.request_host_geometry(window_handle, (x, y, width, height));
         state.wake_presenter();
+    }
+
+    if unchanged != SWP_NOMOVE | SWP_NOSIZE
+        && let Some(signal) = pos_changed(
+            state,
+            engine,
+            window_handle,
+            unchanged,
+            OuterReturn::Fixed(1),
+        )?
+    {
+        state.sync_window_mirror();
+        return Err(signal.into());
     }
 
     let return_value = u64::from(success);
 
     ctx.finish(return_value)
+}
+
+/// The `SWP_NOMOVE` / `SWP_NOSIZE` bits of a change from `old` to `new`.
+fn unchanged_flags(old: (i32, i32, i32, i32), new: (i32, i32, i32, i32)) -> u32 {
+    let mut flags = 0;
+    if (old.0, old.1) == (new.0, new.1) {
+        flags |= SWP_NOMOVE;
+    }
+    if (old.2, old.3) == (new.2, new.3) {
+        flags |= SWP_NOSIZE;
+    }
+    flags
 }
 /// Handles `USER32.dll!SetWindowPos`.
 ///
@@ -249,9 +281,24 @@ pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 
     if top_level && geometry_changed {
         let window_state = state.window_state();
-        window_state.host_geometry_request = Some((new_x, new_y, new_width, new_height));
-        window_state.host_geometry_hwnd = Some(window_handle);
+        window_state.request_host_geometry(window_handle, (new_x, new_y, new_width, new_height));
         state.wake_presenter();
+    }
+
+    if geometry_changed || visible_changed || flags & SWP_FRAMECHANGED != 0 {
+        let unchanged = unchanged_flags(
+            (old_x, old_y, old_width, old_height),
+            (new_x, new_y, new_width, new_height),
+        );
+        let changed = (flags & !(SWP_NOMOVE | SWP_NOSIZE)) | unchanged;
+        if let Some(signal) =
+            pos_changed(state, engine, window_handle, changed, OuterReturn::Fixed(1))?
+        {
+            // The callback leaves without `finish`, whose mirror sync the host
+            // hit-test depends on.
+            state.sync_window_mirror();
+            return Err(signal.into());
+        }
     }
 
     ctx.finish(1)
@@ -278,12 +325,6 @@ fn apply_z_order(state: &mut dyn PresentAccess, window_handle: u64, insert_after
         _ => {}
     }
 }
-
-/// `SetWindowPos` flag bit: keep the current width and height.
-const SWP_NOSIZE: u32 = 0x0001;
-
-/// `SetWindowPos` flag bit: keep the current x and y.
-const SWP_NOMOVE: u32 = 0x0002;
 
 /// `SetWindowPos` flag bit that leaves the z-order untouched.
 const SWP_NOZORDER: u32 = 0x0004;

@@ -18,9 +18,12 @@ use crate::win64_args::{ArgReg, read_arg};
 
 mod class;
 mod create;
+mod destroy;
+mod frame;
 mod geom;
 mod geom_ops;
 mod mgr;
+mod pos;
 mod text;
 
 pub(crate) use class::{find_window, find_window_mut, handle_set_window_long_ptr_impl};
@@ -31,6 +34,12 @@ pub use class::{
     handle_set_window_long_ptr_a, handle_set_window_long_ptr_w,
 };
 pub use create::{handle_create_window_ex_a, handle_create_window_ex_w};
+pub(crate) use destroy::Destruction;
+pub use destroy::{callback_follow_up, handle_destroy_window};
+pub(crate) use frame::{
+    FrameQuery, HTCAPTION, HTCLIENT, begin_move, caption_double_click, default_calc_size,
+    hit_test_press,
+};
 pub use geom::{
     handle_adjust_window_rect, handle_adjust_window_rect_ex, handle_client_to_screen,
     handle_get_client_rect, handle_get_desktop_window, handle_get_dlg_ctrl_id,
@@ -41,9 +50,9 @@ pub use geom::{
 };
 pub use geom_ops::{handle_move_window, handle_set_window_pos};
 pub use mgr::{
-    handle_destroy_window, handle_enable_window, handle_get_active_window, handle_get_ancestor,
-    handle_get_focus, handle_get_foreground_window, handle_get_parent, handle_invalidate_rect,
-    handle_is_window, handle_is_window_enabled, handle_is_window_unicode, handle_is_window_visible,
+    handle_enable_window, handle_get_active_window, handle_get_ancestor, handle_get_focus,
+    handle_get_foreground_window, handle_get_parent, handle_invalidate_rect, handle_is_window,
+    handle_is_window_enabled, handle_is_window_unicode, handle_is_window_visible,
     handle_redraw_window, handle_set_active_window, handle_set_focus, handle_set_foreground_window,
     handle_set_parent, handle_show_window, handle_update_window,
 };
@@ -57,7 +66,9 @@ pub use text::{
 #[cfg(test)]
 pub(crate) use geom::WINDOWPLACEMENT_LENGTH;
 pub(crate) use geom::sys_color;
-pub(crate) use mgr::deliver_focus_change;
+pub(crate) use mgr::{default_activate, deliver_focus_change, show_window};
+pub use pos::HOST_GEOMETRY_WPARAM;
+pub(crate) use pos::{default_pos_changed, host_move, host_resize, sys_command_show};
 pub(crate) use text::{set_window_font, window_font};
 
 /// Handles `USER32.dll!GetWindowRect`.
