@@ -607,6 +607,8 @@ impl VmCpu {
         if syndrome >> 26 != 0 || self.cache().word(pc).is_none_or(|word| word == 0) {
             return false;
         }
+        // The peer may not have come to that yet.
+        self.cache().refetch(pc);
         self.early = if self.early.0 == pc {
             (pc, self.early.1 + 1)
         } else {
@@ -1290,8 +1292,11 @@ impl VmCpu {
             self.shadow_dirty = false;
         }
         let budget = if count == 0 { UNIT_BUDGET } else { count };
-        // Asking the map takes a lock, at every entry.
-        let counting = count != 0 || stats() || self.counters.is_some();
+        // Asking the map how long a unit is takes a lock, at every entry, and the
+        // budget only has to end a run some time: a unit is a hundred
+        // instructions, near enough.
+        let counting = stats() || self.counters.is_some();
+        let nominal = if count == 0 { 1 } else { 100 };
         let mut executed = 0_usize;
         // Set after a shadow-stack guard fault: the vCPU is parked on the
         // faulting instruction with its `PSTATE` restored, so the run must
@@ -1324,7 +1329,7 @@ impl VmCpu {
             let retired = counting
                 .then(|| self.cache().instructions_at(rip))
                 .flatten()
-                .unwrap_or(1);
+                .unwrap_or(nominal);
             if let Some(hot) = self.hot.as_mut() {
                 hot.record(rip, retired);
             }
