@@ -1194,248 +1194,354 @@ pub(crate) const EXPORTS: &[&str] = &[
 /// Soft dispatch for USER32 exports beyond the dense table (enumeration,
 /// caret, icon helpers, char/format helpers). String path only — hot APIs
 /// stay dense.
-pub fn dispatch_user32_extra(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    if let Some(result) = enum_caret::dispatch_enum_caret(ctx, name)? {
-        return Ok(Some(result));
+pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandler> {
+    let part = enum_caret::soft_handler(name)
+        .or_else(|| crate::clipboard::soft_handler(name))
+        .or_else(|| raw_input::soft_handler(name))
+        .or_else(|| dde::soft_handler(name));
+    if part.is_some() {
+        return part;
     }
-    if let Some(result) = crate::clipboard::dispatch_clipboard(ctx, name)? {
-        return Ok(Some(result));
-    }
-    if let Some(result) = raw_input::dispatch_raw_input(ctx, name)? {
-        return Ok(Some(result));
-    }
-    if let Some(result) = dde::dispatch_dde(ctx, name)? {
-        return Ok(Some(result));
-    }
-    let lowercase_name = name.to_ascii_lowercase();
-    match lowercase_name.as_str() {
-        "addclipboardformatlistener" => Ok(Some(stubs::handle_add_clipboard_format_listener(ctx)?)),
-        "aredpiawarenesscontextsequal" => {
-            Ok(Some(stubs::handle_are_dpi_awareness_contexts_equal(ctx)?))
-        }
-        "attachthreadinput" => Ok(Some(stubs::handle_attach_thread_input(ctx)?)),
-        "bringwindowtotop" => Ok(Some(stubs::handle_bring_window_to_top(ctx)?)),
-        "changedisplaysettingsexw" => Ok(Some(stubs::handle_change_display_settings_ex_w(ctx)?)),
-        "checkdlgbutton" => Ok(Some(dialog::handle_check_dlg_button(ctx)?)),
-        "checkradiobutton" => Ok(Some(dialog::handle_check_radio_button(ctx)?)),
-        "copyimage" => Ok(Some(stubs::handle_copy_image(ctx)?)),
-        "createiconfromresource" => Ok(Some(stubs::handle_create_icon_from_resource(ctx)?)),
-        "createdesktopa" | "createdesktopw" => Ok(Some(stubs::handle_create_desktop(ctx)?)),
-        "createwindowstationa" | "createwindowstationw" => {
-            Ok(Some(stubs::handle_create_window_station(ctx)?))
-        }
-        "closedesktop" => Ok(Some(stubs::handle_close_desktop(ctx)?)),
-        "closewindowstation" => Ok(Some(stubs::handle_close_window_station(ctx)?)),
-        "setprocesswindowstation" => Ok(Some(stubs::handle_set_process_window_station(ctx)?)),
-        "setthreaddesktop" => Ok(Some(stubs::handle_set_thread_desktop(ctx)?)),
-        "createiconindirect" => Ok(Some(stubs::handle_create_icon_indirect(ctx)?)),
-        "dialogboxindirectparama" => Ok(Some(dialog::handle_dialog_box_indirect_param_a(ctx)?)),
-        "dialogboxindirectparamw" => Ok(Some(dialog::handle_dialog_box_indirect_param_w(ctx)?)),
-        "destroycursor" => Ok(Some(stubs::handle_destroy_cursor(ctx)?)),
-        "drawedge" => Ok(Some(draw::handle_draw_edge(ctx)?)),
-        "enumdisplaysettingsa" => Ok(Some(stubs::handle_enum_display_settings_a(ctx)?)),
-        "enumdisplaysettingsexw" => Ok(Some(stubs::handle_enum_display_settings_ex_w(ctx)?)),
-        "enumdisplaysettingsw" => Ok(Some(stubs::handle_enum_display_settings_w(ctx)?)),
-        "flashwindowex" => Ok(Some(stubs::handle_flash_window_ex(ctx)?)),
-        "getancestor" => Ok(Some(window::handle_get_ancestor(ctx)?)),
-        "getclassinfoexw" => Ok(Some(stubs::handle_get_class_info_ex_w(ctx)?)),
-        "getclassinfow" => Ok(Some(stubs::handle_get_class_info_w(ctx)?)),
+    let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
+        "addclipboardformatlistener" => stubs::handle_add_clipboard_format_listener,
+
+        "aredpiawarenesscontextsequal" => stubs::handle_are_dpi_awareness_contexts_equal,
+
+        "attachthreadinput" => stubs::handle_attach_thread_input,
+
+        "bringwindowtotop" => stubs::handle_bring_window_to_top,
+
+        "changedisplaysettingsexw" => stubs::handle_change_display_settings_ex_w,
+
+        "checkdlgbutton" => dialog::handle_check_dlg_button,
+
+        "checkradiobutton" => dialog::handle_check_radio_button,
+
+        "copyimage" => stubs::handle_copy_image,
+
+        "createiconfromresource" => stubs::handle_create_icon_from_resource,
+
+        "createdesktopa" | "createdesktopw" => stubs::handle_create_desktop,
+
+        "createwindowstationa" | "createwindowstationw" => stubs::handle_create_window_station,
+
+        "closedesktop" => stubs::handle_close_desktop,
+
+        "closewindowstation" => stubs::handle_close_window_station,
+
+        "setprocesswindowstation" => stubs::handle_set_process_window_station,
+
+        "setthreaddesktop" => stubs::handle_set_thread_desktop,
+
+        "createiconindirect" => stubs::handle_create_icon_indirect,
+
+        "dialogboxindirectparama" => dialog::handle_dialog_box_indirect_param_a,
+
+        "dialogboxindirectparamw" => dialog::handle_dialog_box_indirect_param_w,
+
+        "destroycursor" => stubs::handle_destroy_cursor,
+
+        "drawedge" => draw::handle_draw_edge,
+
+        "enumdisplaysettingsa" => stubs::handle_enum_display_settings_a,
+
+        "enumdisplaysettingsexw" => stubs::handle_enum_display_settings_ex_w,
+
+        "enumdisplaysettingsw" => stubs::handle_enum_display_settings_w,
+
+        "flashwindowex" => stubs::handle_flash_window_ex,
+
+        "getancestor" => window::handle_get_ancestor,
+
+        "getclassinfoexw" => stubs::handle_get_class_info_ex_w,
+
+        "getclassinfow" => stubs::handle_get_class_info_w,
+
         // The class a superclassed system control derives from; WIE models no
         // superclassing, so a window's own class is the answer.
-        "realgetwindowclassa" => Ok(Some(window::handle_get_class_name(
-            ctx,
-            "RealGetWindowClassA",
-            false,
-        )?)),
-        "realgetwindowclassw" => Ok(Some(window::handle_get_class_name(
-            ctx,
-            "RealGetWindowClassW",
-            true,
-        )?)),
-        "getclipboardsequencenumber" => Ok(Some(stubs::handle_get_clipboard_sequence_number(ctx)?)),
-        "getdoubleclicktime" => Ok(Some(stubs::handle_get_double_click_time(ctx)?)),
-        "getdisplayconfigbuffersizes" => {
-            Ok(Some(display::handle_get_display_config_buffer_sizes(ctx)?))
+        "realgetwindowclassa" => {
+            |ctx| window::handle_get_class_name(ctx, "RealGetWindowClassA", false)
         }
-        "getdpiforsystem" => Ok(Some(stubs::handle_get_dpi_for_system(ctx)?)),
-        "getdpiformonitorinternal" => Ok(Some(stubs::handle_get_dpi_for_monitor_internal(ctx)?)),
-        "getprocessdpiawarenessinternal" => {
-            Ok(Some(stubs::handle_get_process_dpi_awareness_internal(ctx)?))
+
+        "realgetwindowclassw" => {
+            |ctx| window::handle_get_class_name(ctx, "RealGetWindowClassW", true)
         }
-        "setprocessdpiawarenessinternal" => {
-            Ok(Some(stubs::handle_set_process_dpi_awareness_internal(ctx)?))
-        }
-        "mapwindowpoints" => Ok(Some(stubs::handle_map_window_points(ctx)?)),
-        "registeruserapihook" => Ok(Some(stubs::handle_register_user_api_hook(ctx)?)),
-        "unregisterpowersettingnotification" => Ok(Some(
-            stubs::handle_unregister_power_setting_notification(ctx)?,
-        )),
-        "unregisteruserapihook" => Ok(Some(stubs::handle_unregister_user_api_hook(ctx)?)),
-        "setsyscolors" => Ok(Some(stubs::handle_set_sys_colors(ctx)?)),
-        "setthreaddpiawarenesscontext" => {
-            Ok(Some(stubs::handle_set_thread_dpi_awareness_context(ctx)?))
-        }
-        "getkeyboardlayout" => Ok(Some(stubs::handle_get_keyboard_layout(ctx)?)),
-        "activatekeyboardlayout" => Ok(Some(stubs::handle_activate_keyboard_layout(ctx)?)),
+
+        "getclipboardsequencenumber" => stubs::handle_get_clipboard_sequence_number,
+
+        "getdoubleclicktime" => stubs::handle_get_double_click_time,
+
+        "getdisplayconfigbuffersizes" => display::handle_get_display_config_buffer_sizes,
+
+        "getdpiforsystem" => stubs::handle_get_dpi_for_system,
+
+        "getdpiformonitorinternal" => stubs::handle_get_dpi_for_monitor_internal,
+
+        "getprocessdpiawarenessinternal" => stubs::handle_get_process_dpi_awareness_internal,
+
+        "setprocessdpiawarenessinternal" => stubs::handle_set_process_dpi_awareness_internal,
+
+        "mapwindowpoints" => stubs::handle_map_window_points,
+
+        "registeruserapihook" => stubs::handle_register_user_api_hook,
+
+        "unregisterpowersettingnotification" => stubs::handle_unregister_power_setting_notification,
+
+        "unregisteruserapihook" => stubs::handle_unregister_user_api_hook,
+
+        "setsyscolors" => stubs::handle_set_sys_colors,
+
+        "setthreaddpiawarenesscontext" => stubs::handle_set_thread_dpi_awareness_context,
+
+        "getkeyboardlayout" => stubs::handle_get_keyboard_layout,
+
+        "activatekeyboardlayout" => stubs::handle_activate_keyboard_layout,
+
         // Every window carries the creating thread's context, and every
         // thread has the same one.
         "getthreaddpiawarenesscontext" | "getwindowdpiawarenesscontext" => {
-            Ok(Some(stubs::handle_get_thread_dpi_awareness_context(ctx)?))
+            stubs::handle_get_thread_dpi_awareness_context
         }
-        "getawarenessfromdpiawarenesscontext" => Ok(Some(
-            stubs::handle_get_awareness_from_dpi_awareness_context(ctx)?,
-        )),
-        "getdpifromdpiawarenesscontext" => {
-            Ok(Some(stubs::handle_get_dpi_from_dpi_awareness_context(ctx)?))
+
+        "getawarenessfromdpiawarenesscontext" => {
+            stubs::handle_get_awareness_from_dpi_awareness_context
         }
-        "getkeyboardlayoutlist" => Ok(Some(stubs::handle_get_keyboard_layout_list(ctx)?)),
-        "getmessageextrainfo" => Ok(Some(stubs::handle_get_message_extra_info(ctx)?)),
-        "getmessagetime" => Ok(Some(stubs::handle_get_message_time(ctx)?)),
-        "getpropa" => Ok(Some(stubs::handle_get_prop_a(ctx)?)),
-        "getpropw" => Ok(Some(stubs::handle_get_prop_w(ctx)?)),
-        "getprocesswindowstation" => Ok(Some(stubs::handle_get_process_window_station(ctx)?)),
-        "getthreaddesktop" => Ok(Some(stubs::handle_get_thread_desktop(ctx)?)),
-        "getuserobjectinformationw" => Ok(Some(stubs::handle_get_user_object_information_w(ctx)?)),
-        "getsubmenu" => Ok(Some(menu::handle_get_sub_menu(ctx)?)),
-        "getupdaterect" => Ok(Some(stubs::handle_get_update_rect(ctx)?)),
-        "getwindowinfo" => Ok(Some(window::handle_get_window_info(ctx)?)),
-        "getwindowlonga" => Ok(Some(stubs::handle_get_window_long_a(ctx)?)),
-        "getwindowlongw" => Ok(Some(stubs::handle_get_window_long_w(ctx)?)),
-        "insertmenuitema" => Ok(Some(menu::handle_insert_menu_item_a(ctx)?)),
-        "insertmenuitemw" => Ok(Some(menu::handle_insert_menu_item_w(ctx)?)),
-        "intersectrect" => Ok(Some(stubs::handle_intersect_rect(ctx)?)),
-        "isdlgbuttonchecked" => Ok(Some(dialog::handle_is_dlg_button_checked(ctx)?)),
-        "isvaliddpiawarenesscontext" => {
-            Ok(Some(stubs::handle_is_valid_dpi_awareness_context(ctx)?))
-        }
-        "iswindowunicode" => Ok(Some(window::handle_is_window_unicode(ctx)?)),
-        "keybd_event" => Ok(Some(stubs::handle_keybd_event(ctx)?)),
-        "mapvirtualkeyw" => Ok(Some(stubs::handle_map_virtual_key_w(ctx)?)),
-        "monitorfromrect" => Ok(Some(display::handle_monitor_from_rect(ctx)?)),
-        "msgwaitformultipleobjects" => Ok(Some(stubs::handle_msg_wait_for_multiple_objects(ctx)?)),
-        "msgwaitformultipleobjectsex" => {
-            Ok(Some(stubs::handle_msg_wait_for_multiple_objects_ex(ctx)?))
-        }
-        "postthreadmessagew" => Ok(Some(stubs::handle_post_thread_message_w(ctx)?)),
-        "ptinrect" => Ok(Some(stubs::handle_pt_in_rect(ctx)?)),
-        "querydisplayconfig" => Ok(Some(display::handle_query_display_config(ctx)?)),
-        "registerdevicenotificationw" => {
-            Ok(Some(stubs::handle_register_device_notification_w(ctx)?))
-        }
-        "registerhotkey" => Ok(Some(stubs::handle_register_hot_key(ctx)?)),
-        "registerpowersettingnotification" => Ok(Some(
-            stubs::handle_register_power_setting_notification(ctx)?,
-        )),
-        "registersuspendresumenotification" => Ok(Some(
-            stubs::handle_register_suspend_resume_notification(ctx)?,
-        )),
-        "removeclipboardformatlistener" => {
-            Ok(Some(stubs::handle_remove_clipboard_format_listener(ctx)?))
-        }
-        "removepropa" => Ok(Some(stubs::handle_remove_prop_a(ctx)?)),
-        "removepropw" => Ok(Some(stubs::handle_remove_prop_w(ctx)?)),
+
+        "getdpifromdpiawarenesscontext" => stubs::handle_get_dpi_from_dpi_awareness_context,
+
+        "getkeyboardlayoutlist" => stubs::handle_get_keyboard_layout_list,
+
+        "getmessageextrainfo" => stubs::handle_get_message_extra_info,
+
+        "getmessagetime" => stubs::handle_get_message_time,
+
+        "getpropa" => stubs::handle_get_prop_a,
+
+        "getpropw" => stubs::handle_get_prop_w,
+
+        "getprocesswindowstation" => stubs::handle_get_process_window_station,
+
+        "getthreaddesktop" => stubs::handle_get_thread_desktop,
+
+        "getuserobjectinformationw" => stubs::handle_get_user_object_information_w,
+
+        "getsubmenu" => menu::handle_get_sub_menu,
+
+        "getupdaterect" => stubs::handle_get_update_rect,
+
+        "getwindowinfo" => window::handle_get_window_info,
+
+        "getwindowlonga" => stubs::handle_get_window_long_a,
+
+        "getwindowlongw" => stubs::handle_get_window_long_w,
+
+        "insertmenuitema" => menu::handle_insert_menu_item_a,
+
+        "insertmenuitemw" => menu::handle_insert_menu_item_w,
+
+        "intersectrect" => stubs::handle_intersect_rect,
+
+        "isdlgbuttonchecked" => dialog::handle_is_dlg_button_checked,
+
+        "isvaliddpiawarenesscontext" => stubs::handle_is_valid_dpi_awareness_context,
+
+        "iswindowunicode" => window::handle_is_window_unicode,
+
+        "keybd_event" => stubs::handle_keybd_event,
+
+        "mapvirtualkeyw" => stubs::handle_map_virtual_key_w,
+
+        "monitorfromrect" => display::handle_monitor_from_rect,
+
+        "msgwaitformultipleobjects" => stubs::handle_msg_wait_for_multiple_objects,
+
+        "msgwaitformultipleobjectsex" => stubs::handle_msg_wait_for_multiple_objects_ex,
+
+        "postthreadmessagew" => stubs::handle_post_thread_message_w,
+
+        "ptinrect" => stubs::handle_pt_in_rect,
+
+        "querydisplayconfig" => display::handle_query_display_config,
+
+        "registerdevicenotificationw" => stubs::handle_register_device_notification_w,
+
+        "registerhotkey" => stubs::handle_register_hot_key,
+
+        "registerpowersettingnotification" => stubs::handle_register_power_setting_notification,
+
+        "registersuspendresumenotification" => stubs::handle_register_suspend_resume_notification,
+
+        "removeclipboardformatlistener" => stubs::handle_remove_clipboard_format_listener,
+
+        "removepropa" => stubs::handle_remove_prop_a,
+
+        "removepropw" => stubs::handle_remove_prop_w,
+
         // SetTimer plus a coalescing tolerance (the fifth argument), which
         // only lets Windows delay the tick; firing on time is within it.
-        "setcoalescabletimer" => Ok(Some(handle_set_timer(ctx)?)),
-        "istouchwindow" => Ok(Some(stubs::handle_is_touch_window(ctx)?)),
+        "setcoalescabletimer" => handle_set_timer,
+
+        "istouchwindow" => stubs::handle_is_touch_window,
+
         "registertouchwindow"
         | "unregistertouchwindow"
         | "skippointerframemessages"
         | "enablenonclientdpiscaling"
-        | "setdisplayautorotationpreferences" => Ok(Some(stubs::handle_accept_true(ctx)?)),
+        | "setdisplayautorotationpreferences" => stubs::handle_accept_true,
+
         "getpointerinfo"
         | "getpointerframetouchinfo"
         | "getpointerframetouchinfohistory"
         | "getpointerpeninfohistory"
-        | "getpointerdevicerects" => Ok(Some(stubs::handle_get_pointer_no_pointer(ctx)?)),
-        "setcursorpos" => Ok(Some(stubs::handle_set_cursor_pos(ctx)?)),
-        "setlayeredwindowattributes" => Ok(Some(stubs::handle_set_layered_window_attributes(ctx)?)),
-        "senddlgitemmessagea" => Ok(Some(dialog::handle_send_dlg_item_message_a(ctx)?)),
-        "setprocessdpiawarenesscontext" => {
-            Ok(Some(stubs::handle_set_process_dpi_awareness_context(ctx)?))
+        | "getpointerdevicerects" => stubs::handle_get_pointer_no_pointer,
+
+        "setcursorpos" => stubs::handle_set_cursor_pos,
+
+        "setlayeredwindowattributes" => stubs::handle_set_layered_window_attributes,
+
+        "senddlgitemmessagea" => dialog::handle_send_dlg_item_message_a,
+
+        "setprocessdpiawarenesscontext" => stubs::handle_set_process_dpi_awareness_context,
+
+        "setpropa" => stubs::handle_set_prop_a,
+
+        "setpropw" => stubs::handle_set_prop_w,
+
+        "setwindowrgn" => stubs::handle_set_window_rgn,
+
+        "systemparametersinfoa" => stubs::handle_system_parameters_info_a,
+
+        "systemparametersinfofordpi" => stubs::handle_system_parameters_info_for_dpi,
+
+        "systemparametersinfow" => stubs::handle_system_parameters_info_w,
+
+        "tounicode" => input::handle_to_unicode,
+
+        "trackpopupmenuex" => menu::handle_track_popup_menu_ex,
+
+        "unionrect" => rect::handle_union_rect,
+
+        "unregisterdevicenotification" => stubs::handle_unregister_device_notification,
+
+        "unregistersuspendresumenotification" => {
+            stubs::handle_unregister_suspend_resume_notification
         }
-        "setpropa" => Ok(Some(stubs::handle_set_prop_a(ctx)?)),
-        "setpropw" => Ok(Some(stubs::handle_set_prop_w(ctx)?)),
-        "setwindowrgn" => Ok(Some(stubs::handle_set_window_rgn(ctx)?)),
-        "systemparametersinfoa" => Ok(Some(stubs::handle_system_parameters_info_a(ctx)?)),
-        "systemparametersinfofordpi" => {
-            Ok(Some(stubs::handle_system_parameters_info_for_dpi(ctx)?))
-        }
-        "systemparametersinfow" => Ok(Some(stubs::handle_system_parameters_info_w(ctx)?)),
-        "tounicode" => Ok(Some(input::handle_to_unicode(ctx)?)),
-        "trackpopupmenuex" => Ok(Some(menu::handle_track_popup_menu_ex(ctx)?)),
-        "unionrect" => Ok(Some(rect::handle_union_rect(ctx)?)),
-        "unregisterdevicenotification" => {
-            Ok(Some(stubs::handle_unregister_device_notification(ctx)?))
-        }
-        "unregistersuspendresumenotification" => Ok(Some(
-            stubs::handle_unregister_suspend_resume_notification(ctx)?,
-        )),
-        "unregisterhotkey" => Ok(Some(stubs::handle_unregister_hot_key(ctx)?)),
-        "waitforinputidle" => Ok(Some(stubs::handle_wait_for_input_idle(ctx)?)),
-        "windowfromdc" => Ok(Some(dc::handle_window_from_dc(ctx)?)),
+
+        "unregisterhotkey" => stubs::handle_unregister_hot_key,
+
+        "waitforinputidle" => stubs::handle_wait_for_input_idle,
+
+        "windowfromdc" => dc::handle_window_from_dc,
+
         // The delay-loaded USER32 surface (see the `EXPORTS` block above): the
         // names `CharUpperA`, `FindWindowExW` and the classic clipboard family
         // are NOT here — `charfmt`, `enum_caret` and `clipboard` are consulted
         // before this match and already own them.
-        "allowsetforegroundwindow" => Ok(Some(stubs::handle_allow_set_foreground_window(ctx)?)),
+        "allowsetforegroundwindow" => stubs::handle_allow_set_foreground_window,
+
         // There is no UIPI to filter for, so both forms succeed unchanged.
         "changewindowmessagefilter" | "changewindowmessagefilterex" => {
-            Ok(Some(stubs::handle_change_window_message_filter_ex(ctx)?))
+            stubs::handle_change_window_message_filter_ex
         }
-        "closetouchinputhandle" => Ok(Some(stubs::handle_close_touch_input_handle(ctx)?)),
-        "copyicon" => Ok(Some(stubs::handle_copy_icon(ctx)?)),
-        "displayconfiggetdeviceinfo" => {
-            Ok(Some(stubs::handle_display_config_get_device_info(ctx)?))
-        }
-        "drawfocusrect" => Ok(Some(stubs::handle_draw_focus_rect(ctx)?)),
-        "drawframecontrol" => Ok(Some(stubs::handle_draw_frame_control(ctx)?)),
-        "enumthreadwindows" => Ok(Some(stubs::handle_enum_thread_windows(ctx)?)),
-        "equalrect" => Ok(Some(rect::handle_equal_rect(ctx)?)),
-        "framerect" => Ok(Some(stubs::handle_frame_rect(ctx)?)),
-        "getcaretblinktime" => Ok(Some(stubs::handle_get_caret_blink_time(ctx)?)),
-        "getcursorinfo" => Ok(Some(stubs::handle_get_cursor_info(ctx)?)),
-        "getguiresources" => Ok(Some(stubs::handle_get_gui_resources(ctx)?)),
-        "geticoninfo" => Ok(Some(stubs::handle_get_icon_info(ctx)?)),
-        "getkeyboardlayoutnamew" => Ok(Some(stubs::handle_get_keyboard_layout_name_w(ctx)?)),
-        "getkeyboardlayoutnamea" => Ok(Some(stubs::handle_get_keyboard_layout_name_a(ctx)?)),
-        "getlastinputinfo" => Ok(Some(stubs::handle_get_last_input_info(ctx)?)),
-        "getlayeredwindowattributes" => Ok(Some(stubs::handle_get_layered_window_attributes(ctx)?)),
-        "getmessagepos" => Ok(Some(stubs::handle_get_message_pos(ctx)?)),
-        "getpointerdevice" => Ok(Some(stubs::handle_get_pointer_device(ctx)?)),
-        "getpointerdevices" => Ok(Some(stubs::handle_get_pointer_devices(ctx)?)),
-        "getpointerpeninfo" => Ok(Some(stubs::handle_get_pointer_pen_info(ctx)?)),
-        "getpointertype" => Ok(Some(stubs::handle_get_pointer_type(ctx)?)),
-        "getqueuestatus" => Ok(Some(stubs::handle_get_queue_status(ctx)?)),
-        "getwindowrgn" => Ok(Some(stubs::handle_get_window_rgn(ctx)?)),
-        "invertrect" => Ok(Some(stubs::handle_invert_rect(ctx)?)),
-        "isrectempty" => Ok(Some(rect::handle_is_rect_empty(ctx)?)),
-        "iswindowarranged" => Ok(Some(stubs::handle_is_window_arranged(ctx)?)),
-        "mapvirtualkeyexw" => Ok(Some(stubs::handle_map_virtual_key_ex_w(ctx)?)),
-        "messagebeep" => Ok(Some(stubs::handle_message_beep(ctx)?)),
-        "notifywinevent" => Ok(Some(stubs::handle_notify_win_event(ctx)?)),
-        "offsetrect" => Ok(Some(rect::handle_offset_rect(ctx)?)),
-        "openinputdesktop" => Ok(Some(stubs::handle_open_input_desktop(ctx)?)),
-        "printwindow" => Ok(Some(stubs::handle_print_window(ctx)?)),
-        "registerpointerdevicenotifications" => Ok(Some(
-            stubs::handle_register_pointer_device_notifications(ctx)?,
-        )),
-        "sendinput" => Ok(Some(stubs::handle_send_input(ctx)?)),
-        "sendmessagetimeoutw" => Ok(Some(stubs::handle_send_message_timeout_w(ctx)?)),
-        "setmenudefaultitem" => Ok(Some(stubs::handle_set_menu_default_item(ctx)?)),
-        "setparent" => Ok(Some(window::handle_set_parent(ctx)?)),
-        "setrectempty" => Ok(Some(rect::handle_set_rect_empty(ctx)?)),
-        "setwindowdisplayaffinity" => Ok(Some(stubs::handle_set_window_display_affinity(ctx)?)),
-        "setwineventhook" => Ok(Some(stubs::handle_set_win_event_hook(ctx)?)),
-        "tounicodeex" => Ok(Some(input::handle_to_unicode(ctx)?)),
-        "unhookwinevent" => Ok(Some(stubs::handle_unhook_win_event(ctx)?)),
+
+        "closetouchinputhandle" => stubs::handle_close_touch_input_handle,
+
+        "copyicon" => stubs::handle_copy_icon,
+
+        "displayconfiggetdeviceinfo" => stubs::handle_display_config_get_device_info,
+
+        "drawfocusrect" => stubs::handle_draw_focus_rect,
+
+        "drawframecontrol" => stubs::handle_draw_frame_control,
+
+        "enumthreadwindows" => stubs::handle_enum_thread_windows,
+
+        "equalrect" => rect::handle_equal_rect,
+
+        "framerect" => stubs::handle_frame_rect,
+
+        "getcaretblinktime" => stubs::handle_get_caret_blink_time,
+
+        "getcursorinfo" => stubs::handle_get_cursor_info,
+
+        "getguiresources" => stubs::handle_get_gui_resources,
+
+        "geticoninfo" => stubs::handle_get_icon_info,
+
+        "getkeyboardlayoutnamew" => stubs::handle_get_keyboard_layout_name_w,
+
+        "getkeyboardlayoutnamea" => stubs::handle_get_keyboard_layout_name_a,
+
+        "getlastinputinfo" => stubs::handle_get_last_input_info,
+
+        "getlayeredwindowattributes" => stubs::handle_get_layered_window_attributes,
+
+        "getmessagepos" => stubs::handle_get_message_pos,
+
+        "getpointerdevice" => stubs::handle_get_pointer_device,
+
+        "getpointerdevices" => stubs::handle_get_pointer_devices,
+
+        "getpointerpeninfo" => stubs::handle_get_pointer_pen_info,
+
+        "getpointertype" => stubs::handle_get_pointer_type,
+
+        "getqueuestatus" => stubs::handle_get_queue_status,
+
+        "getwindowrgn" => stubs::handle_get_window_rgn,
+
+        "invertrect" => stubs::handle_invert_rect,
+
+        "isrectempty" => rect::handle_is_rect_empty,
+
+        "iswindowarranged" => stubs::handle_is_window_arranged,
+
+        "mapvirtualkeyexw" => stubs::handle_map_virtual_key_ex_w,
+
+        "messagebeep" => stubs::handle_message_beep,
+
+        "notifywinevent" => stubs::handle_notify_win_event,
+
+        "offsetrect" => rect::handle_offset_rect,
+
+        "openinputdesktop" => stubs::handle_open_input_desktop,
+
+        "printwindow" => stubs::handle_print_window,
+
+        "registerpointerdevicenotifications" => stubs::handle_register_pointer_device_notifications,
+
+        "sendinput" => stubs::handle_send_input,
+
+        "sendmessagetimeoutw" => stubs::handle_send_message_timeout_w,
+
+        "setmenudefaultitem" => stubs::handle_set_menu_default_item,
+
+        "setparent" => window::handle_set_parent,
+
+        "setrectempty" => rect::handle_set_rect_empty,
+
+        "setwindowdisplayaffinity" => stubs::handle_set_window_display_affinity,
+
+        "setwineventhook" => stubs::handle_set_win_event_hook,
+
+        "tounicodeex" => input::handle_to_unicode,
+
+        "unhookwinevent" => stubs::handle_unhook_win_event,
+
         "updatelayeredwindow" | "updatelayeredwindowindirect" => {
-            Ok(Some(stubs::handle_update_layered_window(ctx)?))
+            stubs::handle_update_layered_window
         }
-        "windowfrompoint" => Ok(Some(stubs::handle_window_from_point(ctx)?)),
-        _ => charfmt::dispatch_charfmt(ctx, name),
-    }
+
+        "windowfrompoint" => stubs::handle_window_from_point,
+
+        _ => return charfmt::soft_handler(name),
+    };
+    Some(handler)
+}
+
+pub fn dispatch_user32_extra(
+    ctx: &mut HandlerContext<'_>,
+    name: &str,
+) -> Result<Option<WinApiHandlerResult>> {
+    crate::soft_dispatch::run(ctx, soft_handler(name))
 }

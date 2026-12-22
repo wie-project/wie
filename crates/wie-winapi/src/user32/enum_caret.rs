@@ -38,29 +38,39 @@ static CARET_SIZES: Mutex<Vec<(u64, (u64, u64))>> = Mutex::new(Vec::new());
 static CARET_POSITION: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 
 /// Dispatches the enum/caret/drawicon lane of `dispatch_user32_extra`.
-pub(crate) fn dispatch_enum_caret(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    let lowercase_name = name.to_ascii_lowercase();
-    match lowercase_name.as_str() {
-        "enumwindows" => Ok(Some(handle_enum_windows(ctx)?)),
-        "enumchildwindows" => Ok(Some(handle_enum_child_windows(ctx)?)),
-        "findwindowa" => Ok(Some(handle_find_window_a(ctx)?)),
-        "findwindoww" => Ok(Some(handle_find_window_w(ctx)?)),
-        "findwindowexw" => Ok(Some(handle_find_window_ex_w(ctx)?)),
-        "createcaret" => Ok(Some(handle_create_caret(ctx)?)),
-        "setcaretpos" => Ok(Some(handle_set_caret_pos(ctx)?)),
-        "getcaretpos" => Ok(Some(handle_get_caret_pos(ctx)?)),
-        "showcaret" => Ok(Some(handle_show_caret(ctx)?)),
-        "hidecaret" => Ok(Some(handle_hide_caret(ctx)?)),
-        "destroycaret" => Ok(Some(handle_destroy_caret(ctx)?)),
+pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandler> {
+    let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
+        "enumwindows" => handle_enum_windows,
+
+        "enumchildwindows" => handle_enum_child_windows,
+
+        "findwindowa" => handle_find_window_a,
+
+        "findwindoww" => handle_find_window_w,
+
+        "findwindowexw" => handle_find_window_ex_w,
+
+        "createcaret" => handle_create_caret,
+
+        "setcaretpos" => handle_set_caret_pos,
+
+        "getcaretpos" => handle_get_caret_pos,
+
+        "showcaret" => handle_show_caret,
+
+        "hidecaret" => handle_hide_caret,
+
+        "destroycaret" => handle_destroy_caret,
+
         // mingw's user32 import lib exports the plain name "DrawIcon" (not
         // DrawIconA/DrawIconW) — cover both spellings.
-        "drawicon" | "drawicona" | "drawiconw" => Ok(Some(handle_draw_icon(ctx)?)),
-        "drawiconex" => Ok(Some(handle_draw_icon_ex(ctx)?)),
-        _ => Ok(None),
-    }
+        "drawicon" | "drawicona" | "drawiconw" => handle_draw_icon,
+
+        "drawiconex" => handle_draw_icon_ex,
+
+        _ => return None,
+    };
+    Some(handler)
 }
 
 /// Bridge one guest `WNDENUMPROC` call through the runtime's WndProc callback

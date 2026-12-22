@@ -28,31 +28,39 @@ const WSPRINTF_OUTPUT_MAX: usize = 1024;
 const CHAR_BUFF_MAX_UNITS: usize = STRING_READ_MAX;
 
 /// Dispatches the char/format lane of `dispatch_user32_extra`.
-pub(crate) fn dispatch_charfmt(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    let lowercase_name = name.to_ascii_lowercase();
-    match lowercase_name.as_str() {
-        "charlowera" => Ok(Some(handle_char_lower_a(ctx)?)),
-        "charlowerw" => Ok(Some(handle_char_lower_w(ctx)?)),
-        "charuppera" => Ok(Some(handle_char_upper_a(ctx)?)),
-        "charupperbuffw" => Ok(Some(handle_char_upper_buff_w(ctx)?)),
-        "charupperw" => Ok(Some(handle_char_upper_w(ctx)?)),
-        "charprevexa" => Ok(Some(handle_char_prev_ex_a(ctx)?)),
+pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandler> {
+    let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
+        "charlowera" => handle_char_lower_a,
+
+        "charlowerw" => handle_char_lower_w,
+
+        "charuppera" => handle_char_upper_a,
+
+        "charupperbuffw" => handle_char_upper_buff_w,
+
+        "charupperw" => handle_char_upper_w,
+
+        "charprevexa" => handle_char_prev_ex_a,
+
         // DialogBoxParamW's IAT is normally rewritten to the in-guest
         // modal-loop stub (wie-runtime/guest_stubs), whose callee is the dense
         // CreateDialogParamW row — so this arm is only the fallback for a
         // guest that reaches the host stop anyway. CreateDialogParamW and
         // DialogBoxParamW share the same five Win64 arguments, so routing to
         // the existing CreateDialogParamW machinery mirrors the real flow.
-        "dialogboxparamw" => Ok(Some(super::handle_create_dialog_param_w(ctx)?)),
-        "setprocessdefaultlayout" => Ok(Some(handle_set_process_default_layout(ctx)?)),
-        "winhelpw" => Ok(Some(handle_win_help_w(ctx)?)),
-        "wsprintfa" => Ok(Some(handle_wsprintf_a(ctx)?)),
-        "wsprintfw" => Ok(Some(handle_wsprintf_w(ctx)?)),
-        _ => Ok(None),
-    }
+        "dialogboxparamw" => super::handle_create_dialog_param_w,
+
+        "setprocessdefaultlayout" => handle_set_process_default_layout,
+
+        "winhelpw" => handle_win_help_w,
+
+        "wsprintfa" => handle_wsprintf_a,
+
+        "wsprintfw" => handle_wsprintf_w,
+
+        _ => return None,
+    };
+    Some(handler)
 }
 
 /// Handles `USER32.dll!CharUpperW`.
