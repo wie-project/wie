@@ -402,7 +402,7 @@ fn handle_nt_close(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
         // would recreate the file just unlinked).
         let close_path = find_open_file(state, handle)
             .filter(|open_file| open_file.delete_on_close)
-            .map(|open_file| open_file.path.clone());
+            .map(|open_file| (open_file.path.clone(), open_file.is_directory()));
         if let Some(open_file) = find_open_file(state, handle) {
             let path = open_file.path.clone();
             sync_open_bytes_to_virtual(state, &path, handle);
@@ -413,8 +413,8 @@ fn handle_nt_close(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
         state.file_io.cached_streams.remove(&handle);
         // The NT directory cursor belongs to the handle, like its bytes.
         state.file_io.dir_scans.remove(&handle);
-        if let Some(path) = close_path {
-            let _ = crate::kernel32::file_io::finish_delete_file(state, &path);
+        if let Some((path, directory)) = close_path {
+            let _ = crate::kernel32::file_io::finish_delete_on_close(state, &path, directory);
         }
         STATUS_SUCCESS
     } else if state
@@ -516,7 +516,10 @@ fn handle_nt_terminate_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         return Err(crate::WinApiControlSignal::TerminateProcess { code }.into());
     }
     if let Some(child) = state.kernel.sync.process_by_handle(handle) {
-        child.finish(code);
+        if child.pid == state.process.process_id {
+            return Err(crate::WinApiControlSignal::TerminateProcess { code }.into());
+        }
+        child.terminate(code);
         return ctx.finish(STATUS_SUCCESS);
     }
     ctx.finish(STATUS_INVALID_HANDLE)
@@ -1375,13 +1378,13 @@ fn handle_rtl_get_version(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     ctx.finish(STATUS_SUCCESS)
 }
 
-mod env;
+pub(crate) mod env;
 mod nt_io;
 pub(crate) use nt_io::query_information_file;
 mod power;
 mod registry;
 mod resource;
-mod rtl;
+pub(crate) mod rtl;
 pub(crate) use rtl::wait_address_bytes_equal;
 mod wine;
 
