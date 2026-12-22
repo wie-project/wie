@@ -37,6 +37,7 @@
 // function is wired the `dead_code` and `unreachable_pub` lints are noise.
 
 pub(crate) mod codepage;
+pub(crate) mod ctrl;
 pub(crate) mod host_term;
 pub(crate) mod input;
 pub(crate) mod pump;
