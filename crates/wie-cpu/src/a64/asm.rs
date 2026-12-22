@@ -791,7 +791,7 @@ pub(super) fn vector_indexed(
         // 8-bit `LDR/STR Bt`, silently reading/writing only 1 byte.
         16 => 0x3CA0_6800,
         8 => 0xFC20_6800,
-        2 => 0x7C62_6800,
+        2 => 0x7C20_6800,
         _ => 0xBC20_6800,
     };
     base | (u32::from(load) << 22) | (rm << 16) | (u32::from(scaled) << 12) | (rn << 5) | rt
@@ -895,5 +895,7 @@ mod tests {
         assert_eq!(vector_indexed(16, true, 0, 1, 2, false), 0x3CE2_6820);
         // STR Q3, [X4, X5, LSL #4] -> bit 12 set -> 0x3CA5_7883
         assert_eq!(vector_indexed(16, false, 3, 4, 5, true), 0x3CA5_7883);
+        // LDR H0, [X1, X2]
+        assert_eq!(vector_indexed(2, true, 0, 1, 2, false), 0x7C62_6820);
     }
 }
