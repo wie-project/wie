@@ -104,6 +104,7 @@ crate::soft_dispatch::soft_exports! {
 }
 
 /// Dispatch an `IPHLPAPI.dll` / `NSI.dll` / `ICMP.dll` export by name.
+#[cfg(test)]
 pub fn dispatch_iphlpapi(
     ctx: &mut HandlerContext<'_>,
     name: &str,

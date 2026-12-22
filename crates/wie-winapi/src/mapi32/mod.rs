@@ -1084,6 +1084,7 @@ crate::soft_dispatch::soft_exports! {
 }
 
 /// Dispatch a `MAPI32.dll` export by name (case-insensitive).
+#[cfg(test)]
 pub fn dispatch_mapi32(
     ctx: &mut HandlerContext<'_>,
     name: &str,
