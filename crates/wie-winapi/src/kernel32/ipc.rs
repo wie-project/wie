@@ -40,10 +40,6 @@ const ERROR_OPERATION_ABORTED: u32 = 995;
 /// Win32 `ERROR_NOT_FOUND` — the thread had no synchronous I/O to cancel.
 const ERROR_NOT_FOUND: u32 = 1168;
 
-/// Longest a blocked pipe call sleeps before looking at the ring again; a write,
-/// a read or a close on the pipe ends the sleep early.
-const PIPE_PARK_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
-
 /// `bInheritHandle` offset inside Win64 `SECURITY_ATTRIBUTES`.
 ///
 /// `DWORD nLength` @0, pad @4, `LPVOID lpSecurityDescriptor` @8, `BOOL
@@ -668,7 +664,7 @@ fn block_on_pipe(
         PtPark {
             queue,
             observed,
-            slice: PIPE_PARK_SLICE,
+            deadline: None,
         },
     );
     Err(crate::WinApiControlSignal::HostPark {
