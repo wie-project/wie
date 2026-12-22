@@ -468,6 +468,12 @@ fn cert_sha1_thumbprint(der: &[u8]) -> String {
     hex
 }
 
+/// Read the host's root certificates now, on the calling thread, so the first
+/// registry call that needs them does not do it under the WinAPI state lock.
+pub(crate) fn prefetch_root_certificates() {
+    host_root_certs();
+}
+
 fn host_root_certs() -> &'static Vec<(String, Vec<u8>)> {
     static ROOTS: OnceLock<Vec<(String, Vec<u8>)>> = OnceLock::new();
     ROOTS.get_or_init(|| {
@@ -563,6 +569,18 @@ const SEEDED_COM_CLASSES: &[(&str, &str, &str)] = &[
         "{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}",
         "msctf.dll",
         "Apartment",
+    ),
+    // CLSID_FileOpenDialog -> WIE host builtin (crate::comdlg32)
+    (
+        "{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}",
+        "comdlg32.dll",
+        "Both",
+    ),
+    // CLSID_FileSaveDialog -> WIE host builtin (crate::comdlg32)
+    (
+        "{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}",
+        "comdlg32.dll",
+        "Both",
     ),
 ];
 

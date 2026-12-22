@@ -16,6 +16,8 @@
 //! observe a half-filled or empty one; a guest that never triggers the
 //! prefetch simply fills them lazily, exactly as before.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 /// Fill every process-wide host-fact cache now, on the calling thread.
 ///
 /// Call before the guest runs — `RuntimeSession::new_with_options` does, gated
@@ -32,4 +34,72 @@ pub fn prefetch_host_facts() {
     // The LANGID itself is discarded — the derivation is the point.
     let _langid = crate::user32::lang::ui_language();
     crate::kernel32::misc::prefetch_host_names();
+}
+
+/// Start filling the caches in the background when a guest brings in a GUI
+/// library, by a static import or a load.
+///
+/// Session init fills them for a guest that imports `user32` or `gdi32`; a
+/// Chromium build delay-loads both and asks DirectWrite for the system fonts
+/// 150 ms after the load, sooner than a scan takes. A handler that gets there
+/// first waits for what is left of the fill, never for a second one.
+pub(crate) fn warm_for_library(state: &crate::WinApiState, library: &str) {
+    static FACTS: AtomicBool = AtomicBool::new(false);
+    static CERTIFICATES: AtomicBool = AtomicBool::new(false);
+    if CERTIFICATES.load(Ordering::Relaxed) || !is_gui_library(library) {
+        return;
+    }
+    let facts = !FACTS.swap(true, Ordering::Relaxed);
+    // Reading the keychain's roots is the slowest fill of all, and only a guest
+    // that brought `crypt32` in can ask for them.
+    let certificates = state
+        .module_state
+        .loaded_modules
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("crypt32.dll"))
+        && !CERTIFICATES.swap(true, Ordering::Relaxed);
+    if !facts && !certificates {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("wie-host-facts".to_owned())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            if facts {
+                prefetch_host_facts();
+            }
+            if certificates {
+                crate::registry::prefetch_root_certificates();
+            }
+            tracing::debug!(facts, certificates, elapsed = ?started.elapsed(), "host facts read ahead");
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "host facts will be read on first use");
+    }
+}
+
+fn is_gui_library(library: &str) -> bool {
+    let file = library.rsplit(['\\', '/']).next().unwrap_or(library);
+    let stem = file
+        .get(..file.len().saturating_sub(4))
+        .filter(|_| file.to_ascii_lowercase().ends_with(".dll"))
+        .unwrap_or(file);
+    ["user32", "gdi32", "dwrite"]
+        .iter()
+        .any(|gui| stem.eq_ignore_ascii_case(gui))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_gui_library;
+
+    #[test]
+    fn gui_libraries_are_recognised_however_the_guest_spells_them() {
+        for name in ["user32", "USER32.dll", r"C:\Windows\System32\DWrite.DLL"] {
+            assert!(is_gui_library(name), "{name}");
+        }
+        for name in ["kernel32.dll", "dll", "", "é.dll", "user32.dll.bak"] {
+            assert!(!is_gui_library(name), "{name}");
+        }
+    }
 }
