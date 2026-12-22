@@ -218,8 +218,41 @@ pub(crate) struct SignatureParam {
     pub components: u8,
     /// The declared write mask, bit 0 being `.x`.
     pub mask: u8,
+    /// The component type the signature element declares.
+    pub component: ComponentType,
+    /// The component type the data the input is fetched from delivers.
+    ///
+    /// D3D11 builds the Metal vertex descriptor from the input layout alone,
+    /// so the MSL input must be declared in the type a fetch produces and
+    /// converted to `component`'s type in-shader — the numeric conversion a
+    /// D3D11 GPU does when a `uint` element feeds a `float` input. Equal to
+    /// `component` everywhere but a vertex input re-lowered for its layout.
+    pub buffer: ComponentType,
     /// Where the value is bound on the Metal side.
     pub slot: SignatureSlot,
+}
+
+/// The component type a signature element declares (`D3D10_SB_COMPONENT_TYPE`).
+///
+/// The D3D11 layer derives a Metal vertex descriptor's attribute formats from
+/// the input layout alone, so the shader's input types must match what the
+/// signature says, or the pipeline validation pairs a `UInt` descriptor format
+/// with a `float` shader input and refuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComponentType {
+    /// `float` lanes.
+    Float,
+    /// `uint` lanes.
+    Uint,
+    /// `int` lanes.
+    Sint,
+}
+
+impl ComponentType {
+    /// Whether the lanes are integers, which Metal varyings must flag as flat.
+    pub(crate) const fn is_integer(self) -> bool {
+        !matches!(self, Self::Float)
+    }
 }
 
 /// How a signature parameter is bound.

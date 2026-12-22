@@ -43,7 +43,7 @@ use super::ir::{
     ConstantBuffer, LANES, PatchConstant, Sampler, ShaderModule, Texture, TextureShape, Uav,
     UavKind,
 };
-use super::{BuiltinSlot, ShaderError, ShaderStage, SignatureParam, SignatureSlot};
+use super::{BuiltinSlot, ComponentType, ShaderError, ShaderStage, SignatureParam, SignatureSlot};
 
 mod opcodes;
 mod operand;
@@ -329,6 +329,7 @@ fn decode_signature(payload: &[u8], sm5: bool) -> Result<Vec<SignatureParam>, Sh
             .ok_or_else(|| malformed("signature element outside the chunk"))?;
         let name_offset = u32_at(element, 0).unwrap_or(0) as usize;
         let semantic_index = u32_at(element, 4).unwrap_or(0);
+        let component = component_type(u32_at(element, 12).unwrap_or(0));
         let register = u32_at(element, 16).unwrap_or(0);
         let mask = element.get(20).copied().unwrap_or(0);
         let semantic = cstring(payload, name_offset);
@@ -340,10 +341,25 @@ fn decode_signature(payload: &[u8], sm5: bool) -> Result<Vec<SignatureParam>, Sh
             register,
             components,
             mask,
+            component,
+            buffer: component,
             slot,
         });
     }
     Ok(params)
+}
+
+/// The `D3D10_SB_COMPONENT_TYPE` token a signature element carries.
+///
+/// The MIN16 variants (4–6) step up to their 32-bit base: Metal's vertex
+/// formats already widen the buffer element, and a shader reading a
+/// `min16uint` input behaves like one reading `uint`.
+fn component_type(token: u32) -> ComponentType {
+    match token {
+        1 | 4 => ComponentType::Uint,
+        2 | 5 => ComponentType::Sint,
+        _ => ComponentType::Float,
+    }
 }
 
 /// Decode a `PCSG` chunk into patch-constant entries.
