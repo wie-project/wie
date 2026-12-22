@@ -973,40 +973,6 @@ pub fn handle_set_console_window_info(cx: &mut ConsoleCall<'_>) -> Result<WinApi
     ret_bool_true(cx.engine, "SetConsoleWindowInfo")
 }
 
-/// Dispatch the cell-API surface by name.
-pub fn dispatch_console_cells(
-    cx: &mut ConsoleCall<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    let result = match name {
-        "setconsolecursorposition" => handle_set_console_cursor_position(cx)?,
-        "setconsoletextattribute" => handle_set_console_text_attribute(cx)?,
-        "getconsolecursorinfo" => handle_get_console_cursor_info(cx)?,
-        "setconsolecursorinfo" => handle_set_console_cursor_info(cx)?,
-        "fillconsoleoutputcharacterw" => handle_fill_console_output_character_w(cx)?,
-        "fillconsoleoutputcharactera" => handle_fill_console_output_character_a(cx)?,
-        "fillconsoleoutputattribute" => handle_fill_console_output_attribute(cx)?,
-        "writeconsoleoutputw" => handle_write_console_output_w(cx)?,
-        "writeconsoleoutputa" => handle_write_console_output_a(cx)?,
-        "writeconsoleoutputcharacterw" => handle_write_console_output_character_w(cx)?,
-        "writeconsoleoutputcharactera" => handle_write_console_output_character_a(cx)?,
-        "writeconsoleoutputattribute" => handle_write_console_output_attribute(cx)?,
-        "readconsoleoutputw" => handle_read_console_output_w(cx)?,
-        "readconsoleoutputa" => handle_read_console_output_a(cx)?,
-        "readconsoleoutputcharacterw" => handle_read_console_output_character_w(cx)?,
-        "readconsoleoutputcharactera" => handle_read_console_output_character_a(cx)?,
-        "readconsoleoutputattribute" => handle_read_console_output_attribute(cx)?,
-        "scrollconsolescreenbufferw" => handle_scroll_console_screen_buffer_w(cx)?,
-        "scrollconsolescreenbuffera" => handle_scroll_console_screen_buffer_a(cx)?,
-        "createconsolescreenbuffer" => handle_create_console_screen_buffer(cx)?,
-        "setconsoleactivescreenbuffer" => handle_set_console_active_screen_buffer(cx)?,
-        "setconsolescreenbuffersize" => handle_set_console_screen_buffer_size(cx)?,
-        "setconsolewindowinfo" => handle_set_console_window_info(cx)?,
-        _ => return Ok(None),
-    };
-    Ok(Some(result))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

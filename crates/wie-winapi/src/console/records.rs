@@ -165,23 +165,6 @@ pub fn handle_flush_console_input_buffer(cx: &mut ConsoleCall<'_>) -> Result<Win
     ret_bool_true(cx.engine, "FlushConsoleInputBuffer")
 }
 
-/// Dispatch the console input surface by name.
-pub fn dispatch_console_input(
-    cx: &mut ConsoleCall<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    let result = match name {
-        "readconsoleinputw" => handle_read_console_input_w(cx)?,
-        "readconsoleinputa" => handle_read_console_input_a(cx)?,
-        "peekconsoleinputw" => handle_peek_console_input_w(cx)?,
-        "peekconsoleinputa" => handle_peek_console_input_a(cx)?,
-        "getnumberofconsoleinputevents" => handle_get_number_of_console_input_events(cx)?,
-        "flushconsoleinputbuffer" => handle_flush_console_input_buffer(cx)?,
-        _ => return Ok(None),
-    };
-    Ok(Some(result))
-}
-
 /// Take one key press for the `conio` family (`_getch`, `_getche`).
 ///
 /// Returns the character, or `None` when no terminal is attached.
