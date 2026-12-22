@@ -121,12 +121,12 @@ impl Emitter {
                 asm::mov_imm(&mut self.code, 0, 0x7);
                 self.land(instr, done)?;
             }
-            M::Ldmxcsr => {
+            M::Ldmxcsr | M::Vldmxcsr => {
                 self.point(instr)?;
                 self.access(&at_pointer(), Size::W, true, A);
                 self.set_mxcsr();
             }
-            M::Stmxcsr => {
+            M::Stmxcsr | M::Vstmxcsr => {
                 self.point(instr)?;
                 self.mxcsr();
                 self.access(&at_pointer(), Size::W, false, A);

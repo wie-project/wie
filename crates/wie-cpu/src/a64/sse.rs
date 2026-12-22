@@ -255,16 +255,21 @@ impl Emitter {
         if instr.op1_kind() != OpKind::Immediate8 {
             // The count is the low 64 bits of the source and applies unmasked
             // to every lane, so a count past the lane width clears (or sign
-            // fills) that lane. Broadcasting it to each lane's low byte and
-            // clamping that byte to 127 keeps it a positive signed amount — the
+            // fills) that lane. It is narrowed to a byte with saturation, so
+            // that one far past the width stays past it. Broadcasting that byte
+            // and clamping it to 127 keeps it a positive signed amount — the
             // per-lane shift saturates at the lane width beyond it — and a right
             // shift negates it, so one `ushl`/`sshl` covers both directions.
-            // None of `dup`, `umin`, or `sub` touches the flags, which these
-            // packed shifts leave alone.
+            // Nothing here touches the flags, which these packed shifts leave
+            // alone.
             let src = self.vector_source(instr)?;
-            self.op(asm::fmov_to_gpr64(AUX, src));
+            // `uqxtn` from 64 bits to 32, to 16, to 8.
+            self.op(0x7EA1_4800 | (src << 5) | TEMP);
+            self.op(0x7E61_4800 | (TEMP << 5) | TEMP);
+            self.op(0x7E21_4800 | (TEMP << 5) | TEMP);
             self.op(asm::vector_movi(INDEX, 0x7f));
-            self.op(asm::dup_general(TEMP, AUX, 0));
+            // `dup v.16b, v.b[0]`.
+            self.op(0x4E01_0400 | (TEMP << 5) | TEMP);
             self.op(asm::vector_umin(1, TEMP, INDEX, TEMP));
             if !left {
                 self.op(asm::vector_movi(INDEX, 0));
