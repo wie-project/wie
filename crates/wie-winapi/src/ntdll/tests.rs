@@ -1074,22 +1074,15 @@ const INFO_OUT: u64 = 0xA100;
 /// A state with one 5000-byte open file at `C:\dir\a.txt`, cursor at 7.
 fn file_state() -> WinApiState {
     let mut state = test_state();
-    state.file_io.open_files.insert(
-        FILE_HANDLE,
-        crate::OpenGuestFile {
+    state.kernel.sync.objects.insert(
+        crate::KernelHandle::from(FILE_HANDLE),
+        crate::KernelObject::File(Box::new(crate::OpenGuestFile {
             handle: FILE_HANDLE,
             path: std::sync::Arc::from(r"C:\dir\a.txt"),
             bytes: vec![0_u8; 5000],
             cursor: 7,
-            host_path: None,
-            file: None,
-            guest_slot_index: None,
-            delete_on_close: false,
-            granted_access: 0,
-            null_device: false,
-            append_only: false,
-            host_id: None,
-        },
+            ..Default::default()
+        })),
     );
     state
 }
@@ -1299,7 +1292,7 @@ fn nt_query_object_reports_type_and_name() {
     // object table. Chromium identifies a shared-memory handle it was handed on
     // the command line by this type name, and a `STATUS_INVALID_HANDLE` here
     // aborts the child.
-    let section = state.ipc().open_section(
+    let section = state.kernel.sync.open_section(
         std::sync::Arc::new(
             crate::ipc::SharedSection::new("wie-ntquery-section", 64).expect("section"),
         ),
@@ -2210,22 +2203,14 @@ fn directory_state(tag: &str, files: &[&str]) -> (WinApiState, u64) {
         bottle_root: Some(root),
         drive_d_root: None,
     };
-    state.file_io.open_files.insert(
-        DIR_HANDLE,
-        crate::OpenGuestFile {
+    state.kernel.sync.objects.insert(
+        crate::KernelHandle::from(DIR_HANDLE),
+        crate::KernelObject::File(Box::new(crate::OpenGuestFile {
             handle: DIR_HANDLE,
             path: std::sync::Arc::from(r"C:\lsdir"),
-            bytes: Vec::new(),
-            cursor: 0,
             host_path: Some(std::sync::Arc::from(host)),
-            file: None,
-            guest_slot_index: None,
-            delete_on_close: false,
-            granted_access: 0,
-            null_device: false,
-            append_only: false,
-            host_id: None,
-        },
+            ..Default::default()
+        })),
     );
     (state, DIR_HANDLE)
 }
@@ -2747,7 +2732,7 @@ fn nt_query_directory_file_reports_an_empty_listing_as_no_more_files() {
 
     // A handle whose guest path no longer resolves in the VFS is a listing with
     // nothing in it: the default mask then ends the walk with no bytes.
-    if let Some(open_file) = state.file_io.open_files.get_mut(&handle) {
+    if let Some(open_file) = state.kernel.sync.file_mut(handle) {
         open_file.path = std::sync::Arc::from(r"C:\absent");
     }
     let gone = query_directory(
@@ -2766,14 +2751,18 @@ fn nt_query_directory_file_close_handle_drops_the_scan() {
     let mut engine = test_engine();
     let first = query_directory(&mut engine, &mut state, handle, Query::new(37, 1024));
     assert_eq!(first.status, STATUS_SUCCESS);
-    assert!(state.file_io.dir_scans.contains_key(&handle));
+    let scanning = |state: &WinApiState| {
+        let directory = state.kernel.sync.file(handle);
+        directory.is_some_and(|directory| directory.scan.is_some())
+    };
+    assert!(scanning(&state));
 
     write_regs(&mut engine, handle, 0, 0, 0);
     assert_eq!(
         dispatch(&mut engine, &mut state, "ntclose").return_value,
         STATUS_SUCCESS
     );
-    assert!(state.file_io.dir_scans.is_empty());
+    assert!(!scanning(&state));
     let after = query_directory(&mut engine, &mut state, handle, Query::new(37, 1024));
     assert_eq!(after.status, STATUS_INVALID_HANDLE);
 }

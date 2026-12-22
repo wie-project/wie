@@ -22,10 +22,10 @@ use crate::kernel32::{
     handle_initialize_critical_section, handle_leave_critical_section, handle_rtl_capture_context,
     handle_rtl_unwind_ex, handle_sleep, handle_sleep_condition_variable_cs,
     handle_sleep_condition_variable_srw, handle_wake_all_condition_variable,
-    handle_wake_condition_variable, is_open_file_handle, read_wide_string_from_cpu,
+    handle_wake_condition_variable, read_wide_string_from_cpu,
 };
 use crate::win64_args::arg;
-use crate::{HandlerContext, KernelHandle, WinApiHandlerResult};
+use crate::{HandlerContext, WinApiHandlerResult};
 
 const STATUS_SUCCESS: u64 = 0;
 const STATUS_TIMEOUT: u64 = 0x0000_0102;
@@ -472,32 +472,13 @@ pub(crate) const NTDLL_UNIMPLEMENTED_EXPORTS: &[&str] = &[
 /// Handles `NtClose` / `RtlCloseHandle` — `CloseHandle` teardown with an
 /// NTSTATUS return (`STATUS_SUCCESS` / `STATUS_INVALID_HANDLE`).
 fn handle_nt_close(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let handle = engine
-        .read_rcx()
-        .context("failed to read RCX for NtClose")?;
-
-    let status = if handle == 0 || handle == INVALID_HANDLE_VALUE {
-        STATUS_INVALID_HANDLE
-    } else if is_open_file_handle(state, handle) {
-        crate::kernel32::file_io::close_open_file(engine, state, handle);
-        STATUS_SUCCESS
-    } else if state
-        .kernel
-        .sync
-        .objects
-        .remove(&KernelHandle::from(handle))
-        .is_some()
-    {
-        // Thread / event kernel handles (object may still be live via Arc).
-        STATUS_SUCCESS
-    } else {
-        // Console / module / other fake kernel objects: accept and no-op.
-        STATUS_SUCCESS
-    };
-
-    ctx.finish(status)
+    let handle = ctx.engine.read_rcx()?;
+    if handle == 0 || handle == INVALID_HANDLE_VALUE {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    }
+    // Handles in no table are accepted, as `CloseHandle` accepts them.
+    let _known = crate::handle_table::close(Some(&mut *ctx.engine), ctx.state, handle);
+    ctx.finish(STATUS_SUCCESS)
 }
 
 /// Handles `NtQuerySection` — `SectionBasicInformation` (class 0); other

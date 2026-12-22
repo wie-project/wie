@@ -342,7 +342,7 @@ pub(super) fn handle_nt_query_information_file(
 /// Granted access and `FILE_MODE_INFORMATION` of a pipe handle, `None` when
 /// `handle` is no pipe end.
 fn pipe_access_and_mode(state: &mut crate::WinApiState, handle: u64) -> Option<(u32, u32)> {
-    if let Some(end) = state.ipc().pipe_end(handle) {
+    if let Some(end) = state.kernel.sync.pipe_end(handle) {
         let access = match end.direction {
             crate::ipc::PipeDirection::Read => FILE_GENERIC_READ,
             crate::ipc::PipeDirection::Write => FILE_GENERIC_WRITE,
@@ -716,7 +716,7 @@ const STATUS_NO_SUCH_FILE: u64 = 0xC000_000F;
 /// `*`) against the handle's directory and writes as many entries as fit, and
 /// each later call continues where the last one stopped, answering
 /// `STATUS_NO_MORE_FILES` once the cursor reaches the end. The matches and the
-/// cursor live in [`crate::FileIoState::dir_scans`] under the handle, so the
+/// cursor live in [`crate::OpenGuestFile::scan`], so the
 /// walk survives between calls and dies with `CloseHandle`; `RestartScan`
 /// re-matches from the start.
 ///
@@ -786,7 +786,7 @@ pub(super) fn handle_nt_query_directory_file(
     // `FileName` is a mask relative to the directory, not a path; absent (or
     // empty) means "everything".
     let mask = read_directory_mask(engine, file_name_va)?;
-    if !restart_scan && ctx.state.file_io.dir_scans.contains_key(&handle) {
+    if !restart_scan && open_file.scan.is_some() {
         return answer.write(ctx);
     }
     let paths = crate::vfs::ResolveCtx::of(ctx.state);
@@ -796,7 +796,9 @@ pub(super) fn handle_nt_query_directory_file(
             if entries.is_empty() {
                 // Nothing to enumerate: a mask that matched nothing is
                 // `STATUS_NO_SUCH_FILE`, an empty directory is the end of the walk.
-                ctx.state.file_io.dir_scans.remove(&handle);
+                if let Some(directory) = ctx.state.kernel.sync.file_mut(handle) {
+                    directory.scan = None;
+                }
                 return answer.end(
                     ctx,
                     if matches!(mask.as_str(), "*" | "*.*") {
@@ -807,13 +809,10 @@ pub(super) fn handle_nt_query_directory_file(
                 );
             }
             // The handle can have been closed while the host listed.
-            if find_open_file(ctx.state, handle).is_none() {
+            let Some(directory) = ctx.state.kernel.sync.file_mut(handle) else {
                 return answer.end(ctx, STATUS_INVALID_HANDLE);
-            }
-            ctx.state
-                .file_io
-                .dir_scans
-                .insert(handle, crate::state::DirScan { entries, cursor: 0 });
+            };
+            directory.scan = Some(crate::state::DirScan { entries, cursor: 0 });
             answer.write(ctx)
         },
     )
@@ -907,7 +906,7 @@ fn write_directory_entries(
     budget: usize,
     single: bool,
 ) -> Option<Vec<u8>> {
-    let scan = state.file_io.dir_scans.get_mut(&handle)?;
+    let scan = state.kernel.sync.file_mut(handle)?.scan.as_mut()?;
     if scan.cursor >= scan.entries.len() {
         return None;
     }
@@ -1207,19 +1206,6 @@ fn object_facts(state: &crate::WinApiState, handle: u64) -> Option<ObjectFacts> 
         }
         _ => {}
     }
-    // `CreateFileMapping*` / `OpenFileMapping*` handles live in the IPC table,
-    // not the kernel object table, so asking only the latter reported every
-    // section handle as `STATUS_INVALID_HANDLE`. Chromium checks a switch-carried
-    // shared-memory handle by its NT type name and aborts the (GPU) child when
-    // the name is not `Section`.
-    if let Some(ipc) = state
-        .dll_states
-        .get::<crate::ipc::IpcState>(crate::state::DllId::Ipc)
-    {
-        if ipc.sections.contains_key(&handle) {
-            return Some(facts("Section", SECTION_ALL_ACCESS));
-        }
-    }
     let object = state
         .kernel
         .sync
@@ -1233,6 +1219,14 @@ fn object_facts(state: &crate::WinApiState, handle: u64) -> Option<ObjectFacts> 
         // A change-notification handle is a directory file object.
         KernelObject::DirectoryWatch(_) => facts("File", FILE_ALL_ACCESS),
         KernelObject::Process(_) => facts("Process", PROCESS_ALL_ACCESS),
+        // Chromium checks a switch-carried shared-memory handle by its NT type
+        // name and aborts the child when the name is not `Section`.
+        KernelObject::Section(_) => facts("Section", SECTION_ALL_ACCESS),
+        KernelObject::File(_) | KernelObject::PipeEnd(_) | KernelObject::NamedPipe(_) => {
+            facts("File", FILE_ALL_ACCESS)
+        }
+        KernelObject::Port(_) => facts("IoCompletion", 0x001F_0003),
+        KernelObject::Job(_) => facts("Job", 0x001F_003F),
     })
 }
 
