@@ -1,425 +1,453 @@
-//! Per-thread wake channels (Painpoint 1 — event-driven idle parking).
+//! How a parked thread wakes.
 //!
-//! Every parked host thread owns one [`ThreadInbox`]: a `std::sync::mpsc`
-//! channel carrying [`Wake`] tokens. Producers (`PostMessage`, `SetTimer`,
-//! kernel-object signals, teardown) send tokens into the inbox of a thread
-//! that might be parked; the parked thread blocks on `recv_timeout` instead of
-//! sleeping through poll quanta.
+//! Every guest thread owns one [`ThreadInbox`] and sleeps on nothing else.
+//! Whoever changes something a thread may wait for sends to its inbox: directly
+//! ([`WakeHub::send_to`]), or through the list of threads that wait for the
+//! thing ([`WaiterRegistry`]).
 //!
-//! **Tokens are hints, never data.** Dropping, duplicating, or racing a token
-//! only degrades to a spurious wakeup: every park site re-checks the real
-//! state it waits on (queue contents, timer deadlines, object signaled-state)
-//! after each wake and re-parks when nothing is ready. State therefore stays
-//! in the structures that own it today; the channel carries notification only.
+//! **A token is a hint, never data.** It says "look again". A park registers,
+//! looks, and only then sleeps ([`ThreadInbox::park`]), so a change between the
+//! look and the sleep ends the sleep, and a spare token costs one more look.
+//! There is no periodic look: a change that sends no token is a bug, which
+//! `WIE_PARK_AUDIT=1` finds.
 //!
-//! The registry rule mirrors docs/architecture/runtime.md's deadlock rule:
-//! [`WaiterRegistry`] is touched ONLY at wait-enter, wait-exit, and signal —
-//! never held across a park.
+//! [`WaiterRegistry`] is locked only to enter, leave and wake, never across a
+//! park.
 
 use foldhash::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-/// A wake token sent to a parked thread.
-///
-/// Tokens are hints ONLY: every park site re-checks its real condition after
-/// any wake, so [`Wake::Shutdown`] doubles as the generic "object state
-/// changed — recheck now" token sent by kernel-object signals (event set,
-/// semaphore release, thread/process finish). No park site acts on the token
-/// kind itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Wake {
-    /// A message was posted to the shared queue (`PostMessage*` / host input).
-    MessagePosted,
-    /// A timer was armed (`SetTimer`) — the parked pump should recompute its
-    /// deadline so the new timer is not slept past.
-    TimerArmed,
-    /// Explicit teardown: the process/session is ending; stop parking.
-    Shutdown,
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// One guest thread's inbox: cloneable send-half + the receiving half.
-///
-/// The receiver lives behind the same `Arc` as the sender; all `mpsc`
-/// receiver methods take `&self`, so clones share one queue without extra
-/// locking on the send side.
-#[derive(Debug, Clone)]
+/// What one guest thread sleeps on. Clones share it.
+#[derive(Debug, Clone, Default)]
 pub struct ThreadInbox {
     inner: Arc<InboxInner>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct InboxInner {
-    tx: std::sync::mpsc::Sender<Wake>,
-    // Mutex-wrapped so `ThreadInbox` is Send + Sync: the watcher closures in
-    // `kernel32::file_io::watch` capture weak references to objects that
-    // (transitively) contain waiter registries, and those require the whole
-    // object graph to be shareable. Only the owning thread ever receives.
-    rx: std::sync::Mutex<std::sync::mpsc::Receiver<Wake>>,
+    /// Set by a send, taken by the owner: two sends before it looks are one.
+    token: Mutex<bool>,
+    sent: Condvar,
+    /// The owner sleeps and still has its vCPU.
+    keeps_vcpu: AtomicBool,
 }
 
-impl Default for ThreadInbox {
-    fn default() -> Self {
-        Self::new()
-    }
+/// What a parked thread is told when it asks whether to go on sleeping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attend {
+    /// Sleep, but look again at this time.
+    Until(Option<Instant>),
+    /// Stop waiting: the thread or its process has to do something else.
+    Leave,
+}
+
+/// How a park ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parked<T> {
+    /// What the thread waited for.
+    Ready(T),
+    /// The deadline passed first.
+    TimedOut,
+    /// [`Attend::Leave`].
+    Left,
 }
 
 impl ThreadInbox {
-    /// Create an empty inbox.
+    /// An empty inbox.
     #[must_use]
     pub fn new() -> Self {
-        let (tx, receiver) = std::sync::mpsc::channel();
-        Self {
-            inner: std::sync::Arc::new(InboxInner {
-                tx,
-                rx: std::sync::Mutex::new(receiver),
-            }),
+        Self::default()
+    }
+
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Tell the owner to look again.
+    pub fn send(&self) {
+        let mut token = lock(&self.inner.token);
+        if !std::mem::replace(&mut *token, true) {
+            self.inner.sent.notify_one();
         }
     }
 
-    /// Whether `self` and `other` share the same underlying channel.
-    #[must_use]
-    pub fn same_channel(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
-    }
-
-    /// Send one token (best-effort). Never blocks; a dead receiver drops the
-    /// token silently — safe under the hints-never-data invariant.
-    pub fn send(&self, wake: Wake) {
-        let _ = self.inner.tx.send(wake);
-    }
-
-    /// Drain every queued token via `try_recv`. Returns how many were seen.
-    pub fn drain(&self) -> usize {
-        let receiver = self.inner.rx.lock().unwrap_or_else(|p| p.into_inner());
-        let mut seen: usize = 0;
-        while let Ok(_wake) = receiver.try_recv() {
-            seen = seen.saturating_add(1);
+    /// Say whether the owner sleeps with a vCPU that others may need.
+    pub fn set_keeps_vcpu(&self, keeps: bool) {
+        if self.inner.keeps_vcpu.swap(keeps, Ordering::SeqCst) != keeps {
+            let _before = if keeps {
+                VCPU_KEEPERS.fetch_add(1, Ordering::SeqCst)
+            } else {
+                VCPU_KEEPERS.fetch_sub(1, Ordering::SeqCst)
+            };
         }
-        seen
     }
 
-    /// Block until a token arrives or the bounded wait expires.
+    /// Take the token, if there is one.
+    pub fn take(&self) -> bool {
+        std::mem::take(&mut *lock(&self.inner.token))
+    }
+
+    /// Sleep until a token arrives or `until` passes; whether one arrived.
+    pub fn wait_until(&self, until: Option<Instant>) -> bool {
+        let mut token = lock(&self.inner.token);
+        while !*token {
+            token = match until {
+                None => self
+                    .inner
+                    .sent
+                    .wait(token)
+                    .unwrap_or_else(PoisonError::into_inner),
+                Some(until) => {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    self.inner
+                        .sent
+                        .wait_timeout(token, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
+        }
+        *token = false;
+        true
+    }
+
+    /// Sleep until `ready` has an answer, at most until `deadline`. The caller
+    /// has registered this inbox with everything that can change the answer.
     ///
-    /// `deadline` (an absolute bound, e.g. the nearest due guest timer) and
-    /// `cap` (a liveness ceiling for control-flag / signal responsiveness)
-    /// combine into one timeout. Returns whether a token arrived before then.
-    pub fn wait_bounded(&self, deadline: Option<Instant>, max_wait: Duration) -> bool {
-        let mut timeout = max_wait;
-        if let Some(deadline) = deadline {
-            timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
+    /// `attend` runs before every sleep.
+    pub fn park<T>(
+        &self,
+        deadline: Option<Instant>,
+        mut ready: impl FnMut() -> Option<T>,
+        mut attend: impl FnMut() -> Attend,
+    ) -> Parked<T> {
+        let mut unannounced = false;
+        loop {
+            if let Some(answer) = ready() {
+                if unannounced {
+                    tracing::error!("a park ended with no wake-up: someone forgot to send one");
+                }
+                return Parked::Ready(answer);
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Parked::TimedOut;
+            }
+            let next = match attend() {
+                Attend::Leave => return Parked::Left,
+                Attend::Until(next) => next,
+            };
+            let until = earliest(deadline, next);
+            unannounced = if audits_parks() {
+                let look = Instant::now() + AUDIT_PERIOD;
+                let sooner = until.is_none_or(|until| look < until);
+                !self.wait_until(earliest(until, Some(look))) && sooner
+            } else {
+                self.wait_until(until);
+                false
+            };
         }
-        let receiver = self.inner.rx.lock().unwrap_or_else(|p| p.into_inner());
-        matches!(
-            receiver.recv_timeout(timeout),
-            Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
-        )
     }
 }
 
-/// Guest TID → inbox registry.
-///
-/// One hub per session, stored in [`crate::state::KernelState`] (canonical)
-/// and cloned onto the message queue + session so producers can send without
-/// locking the big WinAPI mutex.
+/// The earlier of two optional times.
+#[must_use]
+pub fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// How often an audited park looks without having been told to.
+const AUDIT_PERIOD: Duration = Duration::from_millis(50);
+
+/// `WIE_PARK_AUDIT=1`: every park looks again each [`AUDIT_PERIOD`] and reports
+/// an answer nobody announced.
+fn audits_parks() -> bool {
+    static AUDIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AUDIT.get_or_init(|| std::env::var("WIE_PARK_AUDIT").is_ok_and(|value| value == "1"))
+}
+
+/// The inboxes of one session's threads by guest TID, and whether the session
+/// is ending. Works without the WinAPI lock.
 #[derive(Debug, Clone, Default)]
 pub struct WakeHub {
-    inner: Arc<Mutex<HashMap<u32, ThreadInbox>>>,
+    inner: Arc<HubInner>,
+}
+
+#[derive(Debug, Default)]
+struct HubInner {
+    inboxes: Mutex<HashMap<u32, ThreadInbox>>,
+    ending: AtomicBool,
+}
+
+/// Every session of this host process that can have parked threads.
+static SESSIONS: Mutex<Vec<Weak<HubInner>>> = Mutex::new(Vec::new());
+
+/// How many parked threads kept their vCPU: with none, nobody is looked for.
+static VCPU_KEEPERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Make every parked thread of every session look again: a host signal arrived.
+pub fn wake_every_session() {
+    for hub in sessions() {
+        hub.broadcast();
+    }
+}
+
+/// Guest threads run short of vCPUs: have the parked threads that kept theirs
+/// give it back.
+pub fn wake_vcpu_keepers() {
+    if VCPU_KEEPERS.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    for hub in sessions() {
+        let keepers: Vec<_> = lock(&hub.inner.inboxes)
+            .values()
+            .filter(|inbox| inbox.inner.keeps_vcpu.load(Ordering::SeqCst))
+            .cloned()
+            .collect();
+        for inbox in keepers {
+            inbox.send();
+        }
+    }
+}
+
+fn sessions() -> Vec<WakeHub> {
+    lock(&SESSIONS)
+        .iter()
+        .filter_map(Weak::upgrade)
+        .map(|inner| WakeHub { inner })
+        .collect()
 }
 
 impl WakeHub {
-    /// Get or create the inbox for `tid`.
-    ///
-    /// Idempotent: repeated registration hands back the same channel, so a
-    /// park site can call this per park without leaking duplicates.
+    /// Let [`wake_every_session`] reach this hub.
+    pub fn publish(&self) {
+        let mut sessions = lock(&SESSIONS);
+        sessions.retain(|hub| hub.strong_count() > 0);
+        sessions.push(Arc::downgrade(&self.inner));
+    }
+
+    /// The inbox of `tid`, made on first use.
     #[must_use]
     pub fn inbox_for(&self, tid: u32) -> ThreadInbox {
-        let mut inbox_map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inbox_map.entry(tid).or_default().clone()
+        lock(&self.inner.inboxes).entry(tid).or_default().clone()
     }
 
-    /// Drop the inbox registered for `tid` (thread teardown).
+    /// Forget the inbox of a thread that ended.
     pub fn remove(&self, tid: u32) {
-        let mut inbox_map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inbox_map.remove(&tid);
+        lock(&self.inner.inboxes).remove(&tid);
     }
 
-    /// Send a token to `tid`'s inbox if one is registered.
-    pub fn send_to(&self, tid: u32, wake: Wake) {
-        let inbox = {
-            let inbox_map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            inbox_map.get(&tid).cloned()
-        };
-        // Outside the map lock: sending never blocks, but keep the critical
-        // section minimal anyway.
+    /// Make `tid` look again.
+    pub fn send_to(&self, tid: u32) {
+        let inbox = lock(&self.inner.inboxes).get(&tid).cloned();
         if let Some(inbox) = inbox {
-            inbox.send(wake);
+            inbox.send();
         }
     }
 
-    /// Send a token to EVERY registered inbox.
-    ///
-    /// Broadcasts are always safe: non-target threads wake spuriously,
-    /// re-check their own wait condition, and re-park.
-    pub fn broadcast(&self, wake: Wake) {
-        let targets: Vec<ThreadInbox> = {
-            let inbox_map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            inbox_map.values().cloned().collect()
-        };
-        for inbox in targets {
-            inbox.send(wake);
+    /// Make every thread look again.
+    pub fn broadcast(&self) {
+        let inboxes: Vec<_> = lock(&self.inner.inboxes).values().cloned().collect();
+        for inbox in inboxes {
+            inbox.send();
         }
     }
 
-    /// Number of registered inboxes (diagnostics).
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).len()
+    /// The process is over: no thread parks from here on.
+    pub fn end(&self) {
+        self.inner.ending.store(true, Ordering::SeqCst);
+        self.broadcast();
     }
 
-    /// Whether no inbox is registered.
+    /// Whether [`Self::end`] was called.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    pub fn is_ending(&self) -> bool {
+        self.inner.ending.load(Ordering::SeqCst)
     }
 }
 
-/// Per-waitable-object waiter list: the inboxes of threads currently parked
-/// on THIS object.
-///
-/// Touched only at wait-enter ([`Self::enter`]), wait-exit ([`Self::exit`]),
-/// and signal ([`Self::wake_all`] / [`Self::wake_one`]) — never held across a
-/// park, preserving the documented deadlock rule.
+/// What a waiter does with a signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interest {
+    /// It takes the signal, so one that only one thread may have wakes only it.
+    Take,
+    /// It only looks, and hears of every signal: a wait for several objects at
+    /// once, and the threadpool.
+    Watch,
+}
+
+/// The threads that wait for one thing, in order of arrival.
 #[derive(Debug, Default)]
 pub struct WaiterRegistry {
-    inner: Mutex<Vec<ThreadInbox>>,
+    waiters: Mutex<Vec<(ThreadInbox, Interest)>>,
 }
 
 impl WaiterRegistry {
-    /// Register `inbox` as parked on this object (wait-enter).
+    /// Register; once per inbox and interest, however often it is called.
+    pub fn enter(&self, inbox: &ThreadInbox, interest: Interest) {
+        let mut waiters = lock(&self.waiters);
+        if !waiters
+            .iter()
+            .any(|(known, how)| known.is(inbox) && *how == interest)
+        {
+            waiters.push((inbox.clone(), interest));
+        }
+    }
+
+    /// Undo [`Self::enter`].
+    pub fn exit(&self, inbox: &ThreadInbox, interest: Interest) {
+        lock(&self.waiters).retain(|(known, how)| !(known.is(inbox) && *how == interest));
+    }
+
+    /// Wake every waiter. Each stays registered until it leaves.
+    pub fn wake_all(&self) {
+        self.wake_some(usize::MAX);
+    }
+
+    /// Wake everyone who watches and the first `takers` who take: a signal that
+    /// so many threads can have.
     ///
-    /// Idempotent per channel: a re-entering waiter does not duplicate its
-    /// entry, so `exit` removes exactly what `enter` added.
-    pub fn enter(&self, inbox: &ThreadInbox) {
-        let mut waiters = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if !waiters.iter().any(|w| w.same_channel(inbox)) {
-            waiters.push(inbox.clone());
+    /// A taker that leaves without the signal has to pass it on.
+    pub fn wake_some(&self, takers: usize) {
+        let mut left = takers;
+        let chosen: Vec<ThreadInbox> = lock(&self.waiters)
+            .iter()
+            .filter(|(_, interest)| {
+                *interest == Interest::Watch || {
+                    let chosen = left > 0;
+                    left = left.saturating_sub(1);
+                    chosen
+                }
+            })
+            .map(|(inbox, _)| inbox.clone())
+            .collect();
+        for inbox in chosen {
+            inbox.send();
         }
-    }
-
-    /// Unregister `inbox` (wait-exit).
-    pub fn exit(&self, inbox: &ThreadInbox) {
-        let mut waiters = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        waiters.retain(|w| !w.same_channel(inbox));
-    }
-
-    /// Send a token to every registered waiter (manual-reset semantics,
-    /// `ReleaseSemaphore`, thread/process finish, directory-watch push).
-    ///
-    /// Entries stay registered — removal belongs to the parking thread's
-    /// wait-exit ([`Self::exit`]), because a woken waiter that finds its
-    /// condition still unsatisfied re-parks WITHOUT re-entering.
-    pub fn wake_all(&self, wake: Wake) {
-        let targets: Vec<ThreadInbox> = {
-            let waiters = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            waiters.iter().cloned().collect()
-        };
-        for inbox in targets {
-            inbox.send(wake);
-        }
-    }
-
-    /// Send exactly ONE token — deliberate selection matching Win32
-    /// auto-reset / mutex-release semantics (a competing-consumer broadcast
-    /// would let an arbitrary waiter steal the wake). The entry stays
-    /// registered ([`Self::exit`] owns removal); the selected waiter consumes
-    /// the object state its recheck observes, and losing waiters re-park on
-    /// their next timeout tick.
-    pub fn wake_one(&self, wake: Wake) {
-        let target = {
-            let waiters = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            waiters.first().cloned()
-        };
-        if let Some(inbox) = target {
-            inbox.send(wake);
-        }
-    }
-
-    /// Number of registered waiters (diagnostics / tests).
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).len()
-    }
-
-    /// Whether no waiter is registered.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A token sent from another thread reaches a parked waiter within a
-    /// bounded time (the lost-wakeup contract).
+    const LONG: Duration = Duration::from_secs(20);
+
     #[test]
-    fn message_posted_token_wakes_parked_waiter_within_bound() {
+    fn a_token_ends_a_wait_and_is_used_up() {
         let inbox = ThreadInbox::new();
-        let waiter = inbox.clone();
-        let handle = std::thread::spawn(move || waiter.wait_bounded(None, Duration::from_secs(5)));
+        let sender = inbox.clone();
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || inbox.wait_until(None).then_some(inbox));
         std::thread::sleep(Duration::from_millis(20));
-        let start = Instant::now();
-        inbox.send(Wake::MessagePosted);
-        assert!(handle.join().expect("waiter thread"), "token received");
-        assert!(
-            start.elapsed() < Duration::from_millis(500),
-            "wake must be prompt, took {:?}",
-            start.elapsed()
+        sender.send();
+        let inbox = waiter.join().expect("waiter").expect("a token");
+        assert!(started.elapsed() < LONG);
+        assert!(!inbox.take(), "the wait took it");
+    }
+
+    #[test]
+    fn tokens_sent_before_a_look_are_one() {
+        let inbox = ThreadInbox::new();
+        inbox.send();
+        inbox.send();
+        assert!(inbox.wait_until(None));
+        assert!(!inbox.wait_until(Some(Instant::now() + Duration::from_millis(5))));
+    }
+
+    /// The look comes after the registration and before the sleep, so a change
+    /// in between is never slept through.
+    #[test]
+    fn a_park_never_misses_a_change() {
+        for _ in 0..2_000 {
+            let inbox = ThreadInbox::new();
+            let changed = Arc::new(AtomicBool::new(false));
+            let peer = {
+                let (inbox, changed) = (inbox.clone(), Arc::clone(&changed));
+                std::thread::spawn(move || {
+                    changed.store(true, Ordering::Release);
+                    inbox.send();
+                })
+            };
+            let parked = inbox.park(
+                Some(Instant::now() + LONG),
+                || changed.load(Ordering::Acquire).then_some(()),
+                || Attend::Until(None),
+            );
+            assert_eq!(parked, Parked::Ready(()));
+            peer.join().expect("peer");
+        }
+    }
+
+    #[test]
+    fn a_park_ends_at_its_deadline_or_when_told_to_leave() {
+        let inbox = ThreadInbox::new();
+        let soon = Some(Instant::now() + Duration::from_millis(10));
+        assert_eq!(
+            inbox.park(soon, || None::<()>, || Attend::Until(None)),
+            Parked::TimedOut
         );
-    }
-
-    /// A `Shutdown` token terminates a parked thread promptly even with no
-    /// deadline armed.
-    #[test]
-    fn shutdown_token_terminates_parked_thread_promptly() {
-        let inbox = ThreadInbox::new();
-        let waiter = inbox.clone();
-        let handle = std::thread::spawn(move || waiter.wait_bounded(None, Duration::from_secs(30)));
-        std::thread::sleep(Duration::from_millis(20));
-        inbox.send(Wake::Shutdown);
-        assert!(handle.join().expect("waiter thread"), "shutdown received");
-    }
-
-    /// Tokens are hints: several queued before a park drain as one spurious
-    /// wakeup, and a later park with nothing pending times out instead of
-    /// consuming phantom tokens.
-    #[test]
-    fn duplicate_tokens_drain_and_never_block_a_later_empty_park() {
-        let inbox = ThreadInbox::new();
-        inbox.send(Wake::MessagePosted);
-        inbox.send(Wake::MessagePosted);
-        inbox.send(Wake::TimerArmed);
-        assert_eq!(inbox.drain(), 3, "all queued tokens drained");
-        let start = Instant::now();
-        assert!(!inbox.wait_bounded(None, Duration::from_millis(25)));
-        assert!(start.elapsed() >= Duration::from_millis(20), "timed out");
-    }
-
-    /// Concurrent producers against a draining waiter: no lost wakeups (the
-    /// final count reaches the sent total), no panic under contention.
-    #[test]
-    fn concurrent_senders_stress_never_loses_wakeups() {
-        const SENDERS: usize = 4;
-        const PER_SENDER: usize = 250;
-        let inbox = ThreadInbox::new();
-        let received = std::sync::Arc::new(AtomicUsize::new(0));
-        let drainer_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        let drainer_inbox = inbox.clone();
-        let drainer_received = std::sync::Arc::clone(&received);
-        let drainer_stop_flag = std::sync::Arc::clone(&drainer_stop);
-        let drainer = std::thread::spawn(move || {
-            while !drainer_stop_flag.load(Ordering::Relaxed) {
-                let drained = drainer_inbox.drain();
-                if drained > 0 {
-                    drainer_received.fetch_add(drained, Ordering::Relaxed);
+        let mut looks = 0;
+        let left = inbox.park(
+            None,
+            || None::<()>,
+            || {
+                looks += 1;
+                if looks == 3 {
+                    Attend::Leave
+                } else {
+                    Attend::Until(Some(Instant::now() + Duration::from_millis(1)))
                 }
-                // A token consumed by the bounded wait counts too — every
-                // delivered token must be accounted exactly once.
-                if drainer_inbox.wait_bounded(None, Duration::from_millis(1)) {
-                    drainer_received.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            let drained = drainer_inbox.drain();
-            drainer_received.fetch_add(drained, Ordering::Relaxed);
-        });
-
-        let mut producers = Vec::new();
-        for _ in 0..SENDERS {
-            let producer_inbox = inbox.clone();
-            producers.push(std::thread::spawn(move || {
-                for _ in 0..PER_SENDER {
-                    producer_inbox.send(Wake::MessagePosted);
-                }
-            }));
-        }
-        for producer in producers {
-            producer.join().expect("producer");
-        }
-        // Wait until every token was observed by the drainer (bounded).
-        let total = SENDERS * PER_SENDER;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while received.load(Ordering::Relaxed) < total && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        drainer_stop.store(true, Ordering::Relaxed);
-        inbox.send(Wake::Shutdown); // unblock the final 1 ms wait (counted too)
-        drainer.join().expect("drainer");
-        assert!(
-            received.load(Ordering::Relaxed) >= total,
-            "mpsc must deliver every token ({} observed)",
-            received.load(Ordering::Relaxed)
+            },
         );
+        assert_eq!(left, Parked::Left);
     }
 
-    /// `WakeHub` get-or-create is idempotent and broadcasts reach everyone.
     #[test]
-    fn hub_registration_is_idempotent_and_broadcast_reaches_all() {
+    fn a_hub_reaches_one_thread_or_all() {
         let hub = WakeHub::default();
-        let primary = hub.inbox_for(0x5678);
-        let again = hub.inbox_for(0x5678);
-        assert!(primary.same_channel(&again), "re-registration is stable");
-        let worker = hub.inbox_for(0x9001);
-        assert_eq!(hub.len(), 2);
-
-        hub.broadcast(Wake::Shutdown);
-        assert_eq!(primary.drain(), 1);
-        assert_eq!(worker.drain(), 1);
-
-        hub.send_to(0x5678, Wake::MessagePosted);
-        assert_eq!(primary.drain(), 1);
-        hub.remove(0x5678);
-        hub.send_to(0x5678, Wake::MessagePosted);
-        assert_eq!(primary.drain(), 0, "removed inbox receives nothing");
+        let (one, other) = (hub.inbox_for(1), hub.inbox_for(2));
+        hub.send_to(1);
+        assert!(one.take() && !other.take());
+        hub.broadcast();
+        assert!(one.take() && other.take());
+        hub.publish();
+        wake_every_session();
+        assert!(one.take() && other.take());
+        assert!(!hub.is_ending());
+        hub.end();
+        assert!(hub.is_ending() && one.take() && other.take());
+        hub.remove(1);
+        hub.send_to(1);
+        assert!(!one.take(), "a removed inbox gets nothing");
     }
 
-    /// Registry selection semantics: `wake_one` wakes exactly one waiter;
-    /// `wake_all` wakes everyone; `exit` stops delivery.
     #[test]
-    fn registry_selects_exactly_one_on_wake_one_and_all_on_wake_all() {
+    fn one_signal_wakes_one_taker_and_every_watcher() {
         let registry = WaiterRegistry::default();
-        let inbox_a = ThreadInbox::new();
-        let inbox_b = ThreadInbox::new();
-        registry.enter(&inbox_a);
-        registry.enter(&inbox_b);
-        assert_eq!(registry.len(), 2);
-
-        registry.wake_one(Wake::TimerArmed);
-        let woke_a = inbox_a.drain();
-        let woke_b = inbox_b.drain();
-        assert_eq!(
-            woke_a + woke_b,
-            1,
-            "exactly one waiter receives the single token"
-        );
-        assert_eq!(
-            registry.len(),
-            2,
-            "selection does not unregister; exit owns removal"
-        );
-
-        registry.enter(&inbox_a);
-        registry.enter(&inbox_b);
-        registry.wake_all(Wake::Shutdown);
-        assert_eq!(inbox_a.drain(), 1, "wake_all reaches A");
-        assert_eq!(inbox_b.drain(), 1, "wake_all reaches B");
-
-        registry.exit(&inbox_a);
-        registry.wake_all(Wake::MessagePosted);
-        assert_eq!(inbox_a.drain(), 0, "exited waiter gets nothing");
-        assert_eq!(inbox_b.drain(), 1);
+        let [first, second, watcher] = [(); 3].map(|()| ThreadInbox::new());
+        registry.enter(&first, Interest::Take);
+        registry.enter(&first, Interest::Take);
+        registry.enter(&watcher, Interest::Watch);
+        registry.enter(&second, Interest::Take);
+        registry.wake_some(1);
+        assert!(first.take() && watcher.take() && !second.take());
+        registry.wake_some(2);
+        assert!(first.take() && watcher.take() && second.take());
+        registry.exit(&first, Interest::Take);
+        registry.wake_some(1);
+        assert!(!first.take() && second.take(), "the next in line");
     }
 }
