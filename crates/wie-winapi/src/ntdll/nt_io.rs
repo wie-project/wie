@@ -773,56 +773,96 @@ pub(super) fn handle_nt_query_directory_file(
         fill_io_status(engine, io_status_va, STATUS_INVALID_INFO_CLASS)?;
         return ctx.finish(STATUS_INVALID_INFO_CLASS);
     };
+    let answer = DirectoryAnswer {
+        handle,
+        io_status_va,
+        info_va,
+        info_len,
+        info_class,
+        header,
+        return_single,
+    };
 
     // `FileName` is a mask relative to the directory, not a path; absent (or
     // empty) means "everything".
     let mask = read_directory_mask(engine, file_name_va)?;
-    if restart_scan || !ctx.state.file_io.dir_scans.contains_key(&handle) {
-        let entries = crate::kernel32::file_io::collect_dir_entries(ctx.state, &dir, &mask);
-        if entries.is_empty() {
-            // Nothing to enumerate: a mask that matched nothing is
-            // `STATUS_NO_SUCH_FILE`, an empty directory is the end of the walk.
-            ctx.state.file_io.dir_scans.remove(&handle);
-            write_io_information(engine, io_status_va, 0)?;
-            let status = if matches!(mask.as_str(), "*" | "*.*") {
-                STATUS_NO_MORE_FILES
-            } else {
-                STATUS_NO_SUCH_FILE
-            };
-            fill_io_status(engine, io_status_va, status)?;
-            return ctx.finish(status);
+    if !restart_scan && ctx.state.file_io.dir_scans.contains_key(&handle) {
+        return answer.write(ctx);
+    }
+    let paths = crate::vfs::ResolveCtx::of(ctx.state);
+    ctx.unlocked(
+        move |_| (crate::vfs::list_dir_filtered(&paths, &dir, &mask), mask),
+        move |ctx, (entries, mask)| {
+            if entries.is_empty() {
+                // Nothing to enumerate: a mask that matched nothing is
+                // `STATUS_NO_SUCH_FILE`, an empty directory is the end of the walk.
+                ctx.state.file_io.dir_scans.remove(&handle);
+                return answer.end(
+                    ctx,
+                    if matches!(mask.as_str(), "*" | "*.*") {
+                        STATUS_NO_MORE_FILES
+                    } else {
+                        STATUS_NO_SUCH_FILE
+                    },
+                );
+            }
+            // The handle can have been closed while the host listed.
+            if find_open_file(ctx.state, handle).is_none() {
+                return answer.end(ctx, STATUS_INVALID_HANDLE);
+            }
+            ctx.state
+                .file_io
+                .dir_scans
+                .insert(handle, crate::state::DirScan { entries, cursor: 0 });
+            answer.write(ctx)
+        },
+    )
+}
+
+/// Where one `NtQueryDirectoryFile` call wants its entries.
+#[derive(Clone, Copy)]
+struct DirectoryAnswer {
+    handle: u64,
+    io_status_va: u64,
+    info_va: u64,
+    info_len: usize,
+    info_class: u64,
+    header: usize,
+    return_single: bool,
+}
+
+impl DirectoryAnswer {
+    /// Answer with the entries at the scan's cursor.
+    fn write(self, ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+        let Some(out) = write_directory_entries(
+            ctx.state,
+            self.handle,
+            self.info_class,
+            self.header,
+            self.info_len,
+            self.return_single,
+        ) else {
+            return self.end(ctx, STATUS_NO_MORE_FILES);
+        };
+        if out.is_empty() {
+            // The cursor did not move: the next entry does not fit, so the caller
+            // gets the same one again once it grows the buffer.
+            return self.end(ctx, STATUS_BUFFER_OVERFLOW);
         }
-        ctx.state
-            .file_io
-            .dir_scans
-            .insert(handle, crate::state::DirScan { entries, cursor: 0 });
+        ctx.engine
+            .mem_write(self.info_va, &out)
+            .context("failed to write NtQueryDirectoryFile output")?;
+        write_io_information(ctx.engine, self.io_status_va, out.len())?;
+        fill_io_status(ctx.engine, self.io_status_va, STATUS_SUCCESS)?;
+        ctx.finish(STATUS_SUCCESS)
     }
 
-    let Some(out) = write_directory_entries(
-        ctx.state,
-        handle,
-        info_class,
-        header,
-        info_len,
-        return_single,
-    ) else {
-        write_io_information(engine, io_status_va, 0)?;
-        fill_io_status(engine, io_status_va, STATUS_NO_MORE_FILES)?;
-        return ctx.finish(STATUS_NO_MORE_FILES);
-    };
-    if out.is_empty() {
-        // The cursor did not move: the next entry does not fit, so the caller
-        // gets the same one again once it grows the buffer.
-        write_io_information(engine, io_status_va, 0)?;
-        fill_io_status(engine, io_status_va, STATUS_BUFFER_OVERFLOW)?;
-        return ctx.finish(STATUS_BUFFER_OVERFLOW);
+    /// Answer `status` and no entry.
+    fn end(self, ctx: &mut HandlerContext<'_>, status: u64) -> Result<WinApiHandlerResult> {
+        write_io_information(ctx.engine, self.io_status_va, 0)?;
+        fill_io_status(ctx.engine, self.io_status_va, status)?;
+        ctx.finish(status)
     }
-    engine
-        .mem_write(info_va, &out)
-        .context("failed to write NtQueryDirectoryFile output")?;
-    write_io_information(engine, io_status_va, out.len())?;
-    fill_io_status(engine, io_status_va, STATUS_SUCCESS)?;
-    ctx.finish(STATUS_SUCCESS)
 }
 
 /// Read `NtQueryDirectoryFile`'s optional `FileName` mask.

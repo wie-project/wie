@@ -17,13 +17,12 @@ use crate::guest_memory::{
     write_u64 as write_guest_u64,
 };
 use crate::kernel32::{
-    INVALID_HANDLE_VALUE, find_open_file, handle_delete_critical_section,
-    handle_enter_critical_section, handle_heap_alloc, handle_heap_free, handle_heap_realloc,
-    handle_initialize_condition_variable, handle_initialize_critical_section,
-    handle_leave_critical_section, handle_rtl_capture_context, handle_rtl_unwind_ex, handle_sleep,
-    handle_sleep_condition_variable_cs, handle_sleep_condition_variable_srw,
-    handle_wake_all_condition_variable, handle_wake_condition_variable, is_open_file_handle,
-    persist_open_file_to_host, read_wide_string_from_cpu, sync_open_bytes_to_virtual,
+    INVALID_HANDLE_VALUE, handle_delete_critical_section, handle_enter_critical_section,
+    handle_heap_alloc, handle_heap_free, handle_heap_realloc, handle_initialize_condition_variable,
+    handle_initialize_critical_section, handle_leave_critical_section, handle_rtl_capture_context,
+    handle_rtl_unwind_ex, handle_sleep, handle_sleep_condition_variable_cs,
+    handle_sleep_condition_variable_srw, handle_wake_all_condition_variable,
+    handle_wake_condition_variable, is_open_file_handle, read_wide_string_from_cpu,
 };
 use crate::win64_args::arg;
 use crate::{HandlerContext, KernelHandle, WinApiHandlerResult};
@@ -482,25 +481,7 @@ fn handle_nt_close(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
     let status = if handle == 0 || handle == INVALID_HANDLE_VALUE {
         STATUS_INVALID_HANDLE
     } else if is_open_file_handle(state, handle) {
-        // Same teardown as CloseHandle: flush to virtual store and/or bottle,
-        // then resolve `FILE_FLAG_DELETE_ON_CLOSE` (after the write-back, or it
-        // would recreate the file just unlinked).
-        let close_path = find_open_file(state, handle)
-            .filter(|open_file| open_file.delete_on_close)
-            .map(|open_file| (open_file.path.clone(), open_file.is_directory()));
-        if let Some(open_file) = find_open_file(state, handle) {
-            let path = open_file.path.clone();
-            sync_open_bytes_to_virtual(state, &path, handle);
-        }
-        persist_open_file_to_host(state, handle);
-        let _ = crate::guest_io_host::unregister_open_file(engine, state, handle).ok();
-        state.file_io.open_files.remove(&handle);
-        state.file_io.cached_streams.remove(&handle);
-        // The NT directory cursor belongs to the handle, like its bytes.
-        state.file_io.dir_scans.remove(&handle);
-        if let Some((path, directory)) = close_path {
-            let _ = crate::kernel32::file_io::finish_delete_on_close(state, &path, directory);
-        }
+        crate::kernel32::file_io::close_open_file(engine, state, handle);
         STATUS_SUCCESS
     } else if state
         .kernel

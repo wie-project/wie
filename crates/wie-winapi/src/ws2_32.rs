@@ -2735,7 +2735,6 @@ fn getaddrinfo_common(
     encoding: NameEncoding,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
     // Clear *result up front — callers rely on it on failure.
     if result_va == 0 {
         return finish(engine, u64::from(WSAEFAULT));
@@ -2785,18 +2784,28 @@ fn getaddrinfo_common(
     } else {
         hint_protocol
     };
-    let Some(addrs) = resolve_node(&node, port, family) else {
-        return finish(engine, u64::from(WSAHOST_NOT_FOUND));
-    };
-    let canon = if node.is_empty() {
-        "localhost".to_owned()
-    } else {
-        node
-    };
-    match write_addrinfo_chain(engine, state, &addrs, socktype, protocol, &canon, result_va)? {
-        Ok(()) => finish(engine, 0),
-        Err(code) => finish(engine, u64::from(code)),
-    }
+    // The resolver can ask the network, so no other thread waits for it.
+    ctx.unlocked(
+        move |_| (resolve_node(&node, port, family), node),
+        move |ctx, (addrs, node)| {
+            let engine = &mut *ctx.engine;
+            let state = &mut *ctx.state;
+            let Some(addrs) = addrs else {
+                return finish(engine, u64::from(WSAHOST_NOT_FOUND));
+            };
+            let canon = if node.is_empty() {
+                "localhost".to_owned()
+            } else {
+                node
+            };
+            match write_addrinfo_chain(
+                engine, state, &addrs, socktype, protocol, &canon, result_va,
+            )? {
+                Ok(()) => finish(engine, 0),
+                Err(code) => finish(engine, u64::from(code)),
+            }
+        },
+    )
 }
 
 /// `int getaddrinfo(const char *node, const char *service,
