@@ -13,9 +13,9 @@ mod faults;
 mod scenarios;
 
 const X86_BASE: u64 = 0x40_0000;
-const X86_LEN: usize = 0x4_0000;
+const X86_LEN: usize = 0x10_0000;
 /// Space for one case.
-const SLOT: u64 = 0x40;
+const SLOT: u64 = 0x80;
 // 8 KiB, not 4: a case with a displacement too large for one addressing mode
 // reaches past a 4 KiB buffer (`rsi` sits 0x100 in).
 const BUF_LEN: usize = 0x2000;
@@ -172,6 +172,7 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
         let mut code = case.code.clone();
         // The `call` case ends in its own `ret`.
         code.push(0xc3);
+        assert!(code.len() <= SLOT as usize, "{name} is too long");
         engine.vm.bytes(at, code.len()).copy_from_slice(&code);
         iced.mem_write(at, &code).map_err(err)?;
         // Packed-integer ops name `xmm` too, but their lanes are integers: a
@@ -408,6 +409,8 @@ fn differential(engine: &mut Engine, cases: &[Case]) -> Result<u32, String> {
             for (i, &value) in ymm_hi.iter().enumerate() {
                 regs.set_ymm_hi_at(i, value);
             }
+            // An earlier `ldmxcsr` case leaves its rounding mode here.
+            regs.set_mxcsr(0x1F80);
             regs.rip = at;
             regs.rflags =
                 Rflags::from(u64::from(Rflags::DEFAULT) | cf | zf << 6 | sf << 7 | of << 11);
@@ -570,6 +573,7 @@ pub(crate) fn run(vm: Vm) -> Result<(), String> {
             .chain(crate::cases_int::INT_CASES)
             .chain(crate::cases_state::STATE_CASES)
             .chain(crate::cases_vex::VEX_CASES)
+            .chain(crate::cases_rare::RARE_CASES)
             .map(|&(name, code, defined)| Case {
                 name: name.to_owned(),
                 code: code.to_vec(),
