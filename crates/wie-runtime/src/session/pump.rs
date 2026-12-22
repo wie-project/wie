@@ -16,60 +16,29 @@ use anyhow::{Context, Result};
 use foldhash::HashMap;
 use std::sync::Arc;
 
-use crate::mt_runtime::OrderedState;
-use std::time::Instant;
+use crate::mt_runtime::{OrderedState, ThreadStarter};
+use std::time::{Duration, Instant};
 
 /// How long a session that flushed for a termination signal waits for its
 /// in-process peers; the signal watcher's own deadline bounds the whole exit.
 const TERMINATION_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-use wie_cpu::CpuError;
+use wie_cpu::{CpuEngine, CpuError};
 use wie_winapi::port::{
-    DLL_PROCESS_ATTACH, DueTimer, DueTimerKind, GuestCallbackRequest, HostParkReason,
+    Attend, DLL_PROCESS_ATTACH, DueTimer, DueTimerKind, GuestCallbackRequest, HostParkReason,
     InitOnceCallbackRequest, OuterReturn, StaticDllMain, WOM_DONE, WaveOutCallbackKind,
-    WinApiControlSignal, WinApiState, prepare_dll_main_call,
+    WinApiControlSignal, WinApiState, earliest, prepare_dll_main_call,
 };
 
-/// `process_dying` read through the port, as a plain fn so the three park loops
-/// can hand it to `with_winapi_ref` without restating the closure.
-fn winapi_is_dying(state: &WinApiState) -> bool {
-    state.is_process_dying()
-}
-
-/// Whether a parked primary has to leave its wait: the process is over, or a
-/// Ctrl+C / host stop waits for the pump's boundary check.
-fn park_is_over(process: &crate::mt_runtime::ProcessResources) -> bool {
-    wie_winapi::port::session_stop_pending() || process.with_winapi_ref(winapi_is_dying)
-}
-
-/// Take the primary's lent vCPU back after a park, BEFORE guest registers are
-/// touched (`return_from_win64_api` reads/writes `rsp`/`rax`) or guest code
-/// runs again. Idempotent: a vCPU that was never lent (or already reclaimed)
-/// reclaims instantly. `Some(termination)` means the reclaim starved on a host
-/// stop or a dying process and the session must finish.
-fn reclaim_parked_vcpu(
-    process: &mut crate::mt_runtime::ProcessResources,
-    tid: u32,
-) -> Option<EntryTraceTermination> {
-    let winapi = &process.shared_winapi;
-    let stats = &process.lock_wait_stats;
-    let reclaimed = crate::quantum::reclaim_after_park(&mut *process.engine, tid, &mut || {
-        wie_winapi::port::session_stop_pending()
-            || crate::mt_runtime::lock_wait(winapi, stats).is_process_dying()
-    });
-    if matches!(reclaimed, Ok(crate::quantum::Reclaim::Ready)) {
-        return None;
+/// When the next WINMM timer or finished wave buffer is due.
+pub(super) fn winmm_due(state: &WinApiState) -> Option<Instant> {
+    let winmm = state.winmm_ref()?;
+    let tick = u32::try_from(wie_winapi::port::tick_count_32() & u64::from(u32::MAX)).ok()?;
+    let now = Instant::now();
+    if winmm.peek_due(tick) {
+        return Some(now);
     }
-    if let Err(error) = &reclaimed {
-        tracing::warn!(%error, "primary thread lost its vCPU");
-    }
-    let code = crate::mt_runtime::lock_wait(&process.shared_winapi, &process.lock_wait_stats)
-        .worker_exit_code()
-        .unwrap_or(1);
-    Some(if wie_winapi::port::session_stop_pending() {
-        EntryTraceTermination::HostInterrupt
-    } else {
-        EntryTraceTermination::ExitProcess { code }
-    })
+    let left = winmm.next_due_in_ms(tick)?;
+    Some(now + Duration::from_millis(u64::from(left)))
 }
 
 /// Primary-thread hook state for one `run_until_stop` segment.
@@ -112,6 +81,18 @@ struct SessionPumpHooks<'a> {
     charged_api: usize,
     /// Fast-path (noisy) API stops not charged toward `max_api`.
     noisy_api: usize,
+    /// Stop once this many API calls are charged.
+    max_api: usize,
+    /// The same for the noisy ones.
+    max_noisy_api: usize,
+    /// Starts the threads of the process and runs its threadpool.
+    starter: Arc<ThreadStarter>,
+    /// When the threadpool was last served.
+    served_at: Option<Instant>,
+    /// See [`crate::mt_runtime::ProcessResources::frame_stop_target`].
+    frame_stop_target: u64,
+    /// Time spent in waits, for the profile.
+    waited_ns: u128,
 }
 
 impl<'a> SessionPumpHooks<'a> {
@@ -211,6 +192,10 @@ impl<'a> SessionPumpHooks<'a> {
         static_dll_mains: Vec<StaticDllMain>,
         dll_main_return_va: u64,
         primary_tid: u32,
+        max_api: usize,
+        max_noisy_api: usize,
+        starter: Arc<ThreadStarter>,
+        frame_stop_target: u64,
     ) -> Self {
         Self {
             entry_point_va,
@@ -228,6 +213,12 @@ impl<'a> SessionPumpHooks<'a> {
             primary_tid,
             charged_api: 0,
             noisy_api: 0,
+            max_api,
+            max_noisy_api,
+            starter,
+            served_at: None,
+            frame_stop_target,
+            waited_ns: 0,
         }
     }
 
@@ -609,6 +600,103 @@ impl QuantumHooks for SessionPumpHooks<'_> {
             return Ok(Some(Step::Park(HostParkReason::PthreadWait)));
         }
         Ok(None)
+    }
+
+    /// The checks that end a run, and the housekeeping of the process.
+    fn between_quanta(&mut self, core: &mut QuantumCore<'_>, busy: bool) -> Result<Option<Step>> {
+        /// The resolution of a Windows timer.
+        const TIMER_PERIOD: Duration = Duration::from_millis(1);
+
+        if self.charged_api >= self.max_api || self.noisy_api >= self.max_noisy_api {
+            return Ok(Some(Step::Stop(EntryTraceTermination::ApiLimit)));
+        }
+        // Another thread, or another process, ended this one.
+        if core.process_is_over() {
+            let code = core.with_locked(|_, state| state.worker_exit_code());
+            let end = match code {
+                Some(code) => EntryTraceTermination::ExitProcess { code },
+                None => stopped_by_a_worker_fault()
+                    .unwrap_or(EntryTraceTermination::ExitProcess { code: 1 }),
+            };
+            return Ok(Some(Step::Stop(end)));
+        }
+        // Ctrl+C with `WIE_RUNTIME_PROFILE`, a termination signal, or the
+        // presenter closing the run (not tied to a diagnostics knob). Here,
+        // because a busy guest never returns to its message loop. The signal is
+        // for every session, so nobody consumes it.
+        if wie_winapi::port::take_ctrlc_for_profile_stop() || wie_winapi::port::terminating() {
+            return Ok(Some(Step::Stop(EntryTraceTermination::HostInterrupt)));
+        }
+        if wie_winapi::port::take_host_stop() {
+            tracing::info!(target: "wiegui", "host stop requested; unwinding the session");
+            return Ok(Some(Step::Stop(EntryTraceTermination::HostInterrupt)));
+        }
+        // Headless capture: stop once the armed number of frames is published.
+        // `WaitingForMessage` hands control back to the GUI loop, whose caller
+        // takes the frame. A guest that publishes several frames per quantum
+        // overshoots the count.
+        if self.frame_stop_target != 0 {
+            let target = self.frame_stop_target;
+            let published = core.with_locked(|_, state| {
+                state
+                    .try_present()
+                    .is_some_and(|p| p.channel_arc().published_frames() >= target)
+            });
+            if published {
+                return Ok(Some(Step::Stop(EntryTraceTermination::WaitingForMessage)));
+            }
+        }
+        // Between two plain stops only as often as a timer can fire: it takes
+        // the state lock.
+        if !busy || self.served_at.is_none_or(|at| at.elapsed() >= TIMER_PERIOD) {
+            self.served_at = Some(Instant::now());
+            let _next = self.starter.serve_threadpool(core.engine());
+        }
+        // Needs the engine and no lock; limits itself to one pass a second.
+        let _ = core.engine().mem_reclaim_host_maps();
+        Ok(None)
+    }
+
+    /// The primary runs the threadpool and the WINMM timers of the process, also
+    /// while it waits.
+    fn attend(&mut self, engine: &mut dyn CpuEngine, restartable: bool) -> Attend {
+        if wie_winapi::port::session_stop_pending() {
+            return Attend::Leave;
+        }
+        let next = self.starter.serve_threadpool(engine);
+        // A timer callback runs at an API stop, so the wait is left for it and
+        // entered again. Never two at once.
+        if !restartable || !self.pending_callbacks.is_empty() {
+            return Attend::Until(next);
+        }
+        match winmm_due(&self.starter.lock_state()) {
+            Some(due) if due <= Instant::now() => Attend::Leave,
+            due => Attend::Until(earliest(next, due)),
+        }
+    }
+
+    fn waited(&mut self, reason: &HostParkReason, time: Duration, returned: bool) {
+        self.waited_ns = self.waited_ns.saturating_add(time.as_nanos());
+        match reason {
+            // The retry is the same API call.
+            HostParkReason::CriticalSection { .. } | HostParkReason::ConditionVariable { .. } => {
+                *self.next_api_index = self.next_api_index.saturating_sub(1);
+            }
+            _ if !returned => {}
+            HostParkReason::WaitObject { .. }
+            | HostParkReason::WaitMultiple
+            | HostParkReason::MsgWaitMultiple => {
+                self.charged_api = self.charged_api.saturating_add(1);
+            }
+            // Noisy, but counted: a guest that only sleeps still terminates.
+            HostParkReason::Sleep { .. }
+            | HostParkReason::VBlank
+            | HostParkReason::WaitOnAddress { .. }
+            | HostParkReason::PthreadWait
+            | HostParkReason::Message { .. } => {
+                self.noisy_api = self.noisy_api.saturating_add(1);
+            }
+        }
     }
 
     fn prepare_quantum(&mut self, core: &mut QuantumCore<'_>) -> Result<usize> {
@@ -1048,9 +1136,6 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                     .record_handler(t0.elapsed().as_nanos(), false, export_key.as_deref());
             }
             guard.scheduler().mark_process_dying();
-            // Wake every inbox-parked thread (Painpoint 1): teardown is
-            // explicit — no park loop may outlive the process decision.
-            guard.scheduler().broadcast_shutdown();
             // Flush buffered CRT console output (printf/puts buffer in the
             // guest stream; fwrite bypasses it). Windows flushes stdout at
             // process exit — without this, trailing printf output is silently
@@ -1485,7 +1570,6 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         let recent = crate::api_ring::snapshot(core.soft_apis());
                         guard.scheduler().set_exit_code(code);
                         guard.scheduler().mark_process_dying();
-                        guard.scheduler().broadcast_shutdown();
                         if self.pending_callbacks.is_empty() {
                             guard.present().drain_pending_publishes();
                         }
@@ -1508,7 +1592,6 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         // through `dll_lifecycle::process_exiting`.
                         guard.scheduler().set_exit_code(code);
                         guard.scheduler().mark_process_dying();
-                        guard.scheduler().broadcast_shutdown();
                         if self.pending_callbacks.is_empty() {
                             guard.present().drain_pending_publishes();
                         }
@@ -1609,21 +1692,25 @@ impl QuantumHooks for SessionPumpHooks<'_> {
 /// `micro-exes/out/mt_worker_fault.exe` is the witness: its worker dies at
 /// `0x7e5700000` and the primary still calls `ExitProcess(0)`.
 fn mask_a_silent_worker_fault(termination: &mut EntryTraceTermination) {
-    if !matches!(termination, EntryTraceTermination::ExitProcess { code: 0 }) {
-        return;
+    if matches!(termination, EntryTraceTermination::ExitProcess { code: 0 })
+        && let Some(stop) = stopped_by_a_worker_fault()
+    {
+        *termination = stop;
     }
-    let Some(detail) = crate::mt_runtime::worker_fault_first() else {
-        return;
-    };
+}
+
+/// How a run ends in which a worker died on an invalid memory access.
+fn stopped_by_a_worker_fault() -> Option<EntryTraceTermination> {
+    let detail = crate::mt_runtime::worker_fault_first()?;
     tracing::error!(
         target: "wiegui",
         "a guest worker died on an invalid guest memory access ({detail}); \
-         the guest reached ExitProcess(0), which would have reported success"
+         ExitProcess would have reported success"
     );
-    *termination = EntryTraceTermination::RuntimeStop(format!(
+    Some(EntryTraceTermination::RuntimeStop(format!(
         "a guest worker died on an invalid guest memory access ({detail}); \
          ExitProcess would have reported success"
-    ));
+    )))
 }
 
 impl super::RuntimeSession {
@@ -1647,13 +1734,6 @@ impl super::RuntimeSession {
             .max(max_api.saturating_add(NOISY_API_SLACK));
 
         let mut events: Vec<EntryTraceEvent> = Vec::new();
-        let mut termination = EntryTraceTermination::ApiLimit;
-
-        // Painpoint 1 park state: the primary thread's wake inbox and the
-        // accumulated idle-residency for this run segment (parked wall time).
-        let inbox = self.primary_inbox();
-        let mut park_residency_ns: u128 = 0;
-
         let mut hooks = SessionPumpHooks::new(
             self.entry_point_va.0,
             &mut self.entry_reached,
@@ -1667,13 +1747,15 @@ impl super::RuntimeSession {
             static_dll_mains,
             dll_main_return_va,
             primary_tid,
+            max_api,
+            max_noisy_api,
+            Arc::clone(&self.process.starter),
+            self.process
+                .frame_stop_target
+                .load(std::sync::atomic::Ordering::Relaxed),
         );
 
-        // Static-dependency DllMain(PROCESS_ATTACH) init phase: Windows calls
-        // each static dep's DllMain in load order (dependencies first) BEFORE
-        // the exe entry point. Skipped when the budget is zero (preparing
-        // would push a return address nothing ever pops).
-        if max_api > 0 {
+        let termination = {
             let mut core = QuantumCore::new(
                 &mut *self.process.engine,
                 &self.process.config,
@@ -1683,708 +1765,31 @@ impl super::RuntimeSession {
                 &self.process.lock_wait_stats,
                 &mut self.process.primary_link,
             )?;
-            hooks.prepare_first_quantum(&mut core)?;
-        }
-
-        // Whether the last quantum ended on a plain stop. After a wait the
-        // threadpool is always polled: the guest may be about to wait again.
-        let mut busy = false;
-        'outer: while hooks.charged_api < max_api {
-            if hooks.noisy_api >= max_noisy_api {
-                termination = EntryTraceTermination::ApiLimit;
-                break;
+            // Static-dependency DllMain(PROCESS_ATTACH) init phase: Windows
+            // calls each static dep's DllMain in load order (dependencies
+            // first) BEFORE the exe entry point. Skipped when the budget is
+            // zero (preparing would push a return address nothing ever pops).
+            if max_api > 0 {
+                hooks.prepare_first_quantum(&mut core)?;
             }
-
-            // Profiling Ctrl+C stop: with `WIE_RUNTIME_PROFILE` armed, a
-            // SIGINT ends the whole session here instead of reaching the
-            // guest as a key event. Checked at the top of every iteration so
-            // responsiveness is bounded by one quantum/API-stop boundary;
-            // gate-off cost is a single cached-bool load (no env access in
-            // this hot loop).
-            if wie_winapi::port::take_ctrlc_for_profile_stop() {
-                termination = EntryTraceTermination::HostInterrupt;
-                break 'outer;
+            match core.run(&mut hooks, &self.process.starter)? {
+                Step::Stop(termination) => termination,
+                // Primary ExitThread ≈ ExitProcess for the session.
+                Step::ExitThread(code) => EntryTraceTermination::ExitProcess { code },
+                step => anyhow::bail!("the run loop ended on {step:?}"),
             }
-
-            // Host-initiated stop: the presenter is closing the run (app/window
-            // quit). Same boundary and same unwind as the profiling Ctrl+C, but
-            // NOT gated on a diagnostics knob — a quit must work on a plain run,
-            // and it must unwind *inside* the pump, because a CPU-busy guest
-            // never returns to its message loop for the GUI loop to notice a
-            // between-quanta flag. `HostInterrupt` is the right termination: the
-            // document's meaning is "the HOST stopped the session", not "a guest
-            // exit code".
-            // A termination signal: every session (in-process children too)
-            // stops here, so none can be relied on to consume a one-shot flag.
-            if wie_winapi::port::terminating() {
-                termination = EntryTraceTermination::HostInterrupt;
-                break 'outer;
-            }
-
-            if wie_winapi::port::take_host_stop() {
-                tracing::info!(target: "wiegui", "host stop requested; unwinding the session");
-                termination = EntryTraceTermination::HostInterrupt;
-                break 'outer;
-            }
-
-            // Headless capture: stop once the armed number of frames has been
-            // published (default 1). Armed per session (a global would also
-            // stop in-process children, which read any non-ExitProcess
-            // termination as a failure), checked at the same boundary as a
-            // host stop — the publish happens inside a quantum, so a
-            // GUI-loop-level flag would miss it on a guest that runs for
-            // minutes between quanta (Audacity does). The count is the
-            // channel's publish counter, so the stop lands at the first
-            // quantum boundary at which the target is reached — a guest
-            // publishing several frames per quantum overshoots it.
-            // `WaitingForMessage` is the capture-point termination: the GUI
-            // loop hands control back at it and the caller takes the frame.
-            let frame_stop_target = self
-                .process
-                .frame_stop_target
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if frame_stop_target != 0 {
-                let published = self.process.with_winapi_ref(|state| {
-                    state
-                        .try_present()
-                        .is_some_and(|p| p.channel_arc().published_frames() >= frame_stop_target)
-                });
-                if published {
-                    termination = EntryTraceTermination::WaitingForMessage;
-                    break 'outer;
-                }
-            }
-
-            // Start any CreateThread workers before the next quantum.
-            if std::mem::take(&mut busy) {
-                self.process.drain_spawns_if_due()?;
-            } else {
-                self.process.drain_spawns()?;
-            }
-
-            // Host-map reclamation (VM backend only; a no-op elsewhere). It
-            // used to run inside `dispatch`, under the WinAPI state lock; it
-            // needs none of that state, only the engine and its own memory
-            // write lock, and the engine rate-limits it to one pass a second.
-            // This boundary is outside the lock and is reached by every way a
-            // quantum ends — a plain `Next`, a park, a message-loop yield — so
-            // an idle guest still gets its pass.
-            let _ = self.process.engine.mem_reclaim_host_maps();
-
-            // One shared quantum — activate → run → resolve → dispatch →
-            // park/finish decision. The primary-only hooks (DllMain phase,
-            // callbacks, bridges, journaling) live in `hooks`; the core owns
-            // the lock ordering, active-TID rules, and instruction budget.
-            // The core is scoped so its engine borrow drops before the park
-            // arm touches `self.process` again.
-            let step = {
-                let mut core = QuantumCore::new(
-                    &mut *self.process.engine,
-                    &self.process.config,
-                    &self.process.shared_winapi,
-                    &self.process.shared_heap,
-                    primary_tid,
-                    &self.process.lock_wait_stats,
-                    &mut self.process.primary_link,
-                )?;
-                core.step(&mut hooks)?
-            };
-
-            match step {
-                Step::Next | Step::PureCompute => busy = true,
-                Step::Stop(term) => {
-                    termination = term;
-                    break 'outer;
-                }
-                Step::ExitThread(code) => {
-                    // Primary ExitThread ≈ ExitProcess for the session.
-                    termination = EntryTraceTermination::ExitProcess { code };
-                    break 'outer;
-                }
-                Step::Park(reason) => {
-                    let _wait = wie_cpu::activity::enter(crate::quantum::waiting_for(&reason));
-                    // Under vCPU pressure the primary lends its vCPU while it
-                    // blocks, as a worker does (`mt_runtime`'s park arm).
-                    crate::quantum::release_before_park(&mut *self.process.engine, &reason);
-                    if crate::knobs::mt_debug() {
-                        match reason {
-                            HostParkReason::WaitObject { handle, timeout_ms } => {
-                                tracing::error!(
-                                    "[mt] primary park WaitObject handle={handle:#x} timeout={timeout_ms:#x}"
-                                );
-                            }
-                            HostParkReason::PthreadWait => {
-                                tracing::error!("[mt] primary park PthreadWait");
-                            }
-                            HostParkReason::WaitMultiple => {
-                                tracing::error!("[mt] primary park WaitMultiple");
-                            }
-                            HostParkReason::MsgWaitMultiple => {
-                                tracing::error!("[mt] primary park MsgWaitMultiple");
-                            }
-                            HostParkReason::Sleep { milliseconds } => {
-                                tracing::error!("[mt] primary park Sleep {milliseconds}ms");
-                            }
-                            HostParkReason::VBlank => {
-                                tracing::error!("[mt] primary park VBlank");
-                            }
-                            HostParkReason::WaitOnAddress { timeout_ms, .. } => {
-                                tracing::error!("[mt] primary park WaitOnAddress {timeout_ms}ms");
-                            }
-                            HostParkReason::CriticalSection { .. }
-                            | HostParkReason::ConditionVariable { .. } => {}
-                        }
-                    }
-                    match reason {
-                        HostParkReason::CriticalSection { cs } => {
-                            // Clone queue under lock, park **without** process
-                            // locks so the CS owner can Leave and wake us.
-                            let t0 = Instant::now();
-                            let queue = self.process.with_mut(|_, winapi_state| {
-                                wie_winapi::port::resolve_cs_queue(winapi_state, cs)
-                            });
-                            crate::quantum::park_on_lock_queue(&mut *self.process.engine, &queue);
-                            park_residency_ns =
-                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
-                            // Retry Enter: per-thread engine keeps primary
-                            // regs; only restore TLS.
-                            self.process.with_mut(|_eng, winapi_state| {
-                                winapi_state.activate_thread(primary_tid);
-                            });
-                            wie_winapi::port::bind_current_tid(primary_tid);
-                            // Do not charge API index again — undo increment.
-                            *hooks.next_api_index = hooks.next_api_index.saturating_sub(1);
-                        }
-                        HostParkReason::ConditionVariable {
-                            cv,
-                            ticket,
-                            timeout_ms,
-                        } => {
-                            drop(self.process.drain_spawns());
-                            let t0 = Instant::now();
-                            let queue = self
-                                .process
-                                .with_mut(|_, winapi_state| winapi_state.scheduler().cv_queue(cv));
-                            let woken = queue.wait(
-                                ticket,
-                                timeout_ms,
-                                crate::quantum::PARK_WAKE_CAP,
-                                || {
-                                    drop(self.process.drain_spawns());
-                                    self.process.with_winapi_ref(winapi_is_dying)
-                                },
-                            );
-                            park_residency_ns =
-                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
-                            self.process.with_mut(|_, winapi_state| {
-                                winapi_state.scheduler().finish_cv_park(primary_tid, woken);
-                                winapi_state.activate_thread(primary_tid);
-                            });
-                            wie_winapi::port::bind_current_tid(primary_tid);
-                            *hooks.next_api_index = hooks.next_api_index.saturating_sub(1);
-                        }
-                        HostParkReason::WaitObject { handle, timeout_ms } => {
-                            // Detach waitable object, wait **outside** process
-                            // locks so workers can ExitThread / SetEvent /
-                            // CreateThread.
-                            drop(self.process.drain_spawns());
-                            let target = self.process.with_mut(|_, winapi_state| {
-                                wie_winapi::port::resolve_wait_target(winapi_state, handle)
-                            });
-                            // Event-driven infinite wait (Painpoint 1):
-                            // register on the object's waiter registry FIRST,
-                            // then block on the inbox — a signal from any
-                            // peer thread delivers a token instead of the old
-                            // 50 ms poll slices. Tokens are hints; every wake
-                            // re-checks the object state. The 50 ms cap only
-                            // bounds `process_dying` / spawn-drain latency.
-                            let t0 = Instant::now();
-                            // Set when the park was cut short by a due WINMM
-                            // timer: the wait result must NOT be written (the
-                            // fake API stop re-executes — the same idempotent
-                            // re-entry the CS park uses) and the quantum
-                            // boundary dispatches the timer.
-                            let mut timer_wake = false;
-                            let result = match target {
-                                Some(target) => {
-                                    if timeout_ms == wie_winapi::port::INFINITE {
-                                        target.enter_wait(&inbox);
-                                        let mut result = wie_winapi::port::WAIT_FAILED;
-                                        loop {
-                                            if target.try_wait() {
-                                                result = wie_winapi::port::WAIT_OBJECT_0;
-                                                break;
-                                            }
-                                            drop(self.process.drain_spawns());
-                                            let dying =
-                                                self.process.with_winapi_ref(winapi_is_dying);
-                                            if dying {
-                                                break;
-                                            }
-                                            // Timer-resolution lane: bound the
-                                            // wait by the next due WINMM
-                                            // timer (clamped by any
-                                            // timeBeginPeriod request, max
-                                            // 50 ms liveness). When one is
-                                            // due, leave the park WITHOUT
-                                            // writing a wait result — the API
-                                            // stop re-executes, the quantum
-                                            // boundary dispatches the timer,
-                                            // and the handler re-parks.
-                                            let now = u32::try_from(
-                                                wie_winapi::port::tick_count_32()
-                                                    & u64::from(u32::MAX),
-                                            )
-                                            .unwrap_or(0);
-                                            let bound = {
-                                                let next =
-                                                    self.process.with_winapi_ref(|winapi_state| {
-                                                        winapi_state
-                                                            .winmm_ref()
-                                                            .and_then(|w| w.next_due_in_ms(now))
-                                                    });
-                                                let period =
-                                                    self.process.with_winapi_ref(|winapi_state| {
-                                                        winapi_state
-                                                            .winmm_ref()
-                                                            .map_or(0, |w| w.timer_period_ms())
-                                                    });
-                                                let base = next.unwrap_or(50);
-                                                base.min(if period > 0 { period } else { 50 })
-                                                    .max(1)
-                                            };
-                                            crate::quantum::release_before_park(
-                                                &mut *self.process.engine,
-                                                &reason,
-                                            );
-                                            let _ = inbox.wait_bounded(
-                                                None,
-                                                std::time::Duration::from_millis(u64::from(bound)),
-                                            );
-                                            let due =
-                                                self.process.with_winapi_ref(|winapi_state| {
-                                                    let now2 = u32::try_from(
-                                                        wie_winapi::port::tick_count_32()
-                                                            & u64::from(u32::MAX),
-                                                    )
-                                                    .unwrap_or(0);
-                                                    winapi_state
-                                                        .winmm_ref()
-                                                        .is_some_and(|w| w.peek_due(now2))
-                                                });
-                                            // A pending Ctrl+C / host stop leaves the
-                                            // park the same way, so the pump's
-                                            // boundary check can take it; an
-                                            // infinite wait would otherwise hold
-                                            // the session forever.
-                                            if due || wie_winapi::port::session_stop_pending() {
-                                                timer_wake = true;
-                                                break;
-                                            }
-                                        }
-                                        target.exit_wait(&inbox);
-                                        result
-                                    } else {
-                                        // A bounded park is sliced for the same
-                                        // reason the infinite one is: the drain
-                                        // is where the session polls the
-                                        // threadpool, so one blocking wait would
-                                        // hold every armed threadpool wait in
-                                        // the process for its whole timeout.
-                                        let mut remaining = timeout_ms;
-                                        loop {
-                                            let slice = remaining.min(50);
-                                            let bounded = target.wait(slice);
-                                            if bounded != wie_winapi::port::WAIT_TIMEOUT {
-                                                break bounded;
-                                            }
-                                            drop(self.process.drain_spawns());
-                                            remaining = remaining.saturating_sub(slice);
-                                            if remaining == 0 {
-                                                break bounded;
-                                            }
-                                            if park_is_over(&self.process) {
-                                                break wie_winapi::port::WAIT_FAILED;
-                                            }
-                                        }
-                                    }
-                                }
-                                None => wie_winapi::port::WAIT_FAILED,
-                            };
-                            park_residency_ns =
-                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
-                            if !timer_wake {
-                                if let Some(term) =
-                                    reclaim_parked_vcpu(&mut self.process, primary_tid)
-                                {
-                                    termination = term;
-                                    break 'outer;
-                                }
-                                self.process.with_mut(|eng, winapi_state| {
-                                    winapi_state.activate_thread(primary_tid);
-                                    wie_winapi::port::bind_current_tid(primary_tid);
-                                    let _ =
-                                        eng.return_from_win64_api(u64::from(result)).map_err(|e| {
-                                            tracing::error!(
-                                                "guest stack corrupted on wait park: {e}"
-                                            )
-                                        });
-                                });
-                                hooks.charged_api = hooks.charged_api.saturating_add(1);
-                            }
-                        }
-                        HostParkReason::PthreadWait => {
-                            // Event-driven pthread park (Painpoint 1): the
-                            // handler queued a park (wake queue + observed
-                            // sequence + bounded slice). Block on it until the
-                            // queue's sequence moves (its registry delivers
-                            // tokens), the slice expires, or the process starts
-                            // dying — then re-enter the idempotent handler.
-                            // Shared with the worker park path
-                            // (`crate::quantum::park_on_queued_wake`).
-                            let t0 = Instant::now();
-                            let winapi = self.process.winapi_arc();
-                            let stats = Arc::clone(&self.process.lock_wait_stats);
-                            crate::quantum::park_on_queued_wake(
-                                &winapi,
-                                &stats,
-                                primary_tid,
-                                crate::quantum::PARK_WAKE_CAP,
-                                &mut || drop(self.process.drain_spawns()),
-                            );
-                            park_residency_ns =
-                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
-                        }
-                        HostParkReason::Sleep { .. } | HostParkReason::VBlank => {
-                            // A guest `Sleep` used to sleep INSIDE its handler,
-                            // i.e. with the shared state lock held, so the
-                            // presenter and every input handler waited out the
-                            // whole sleep. Park here instead, with no process
-                            // lock held, then complete the call: `Sleep` has no
-                            // post-wait state to re-read, so there is nothing to
-                            // re-enter (unlike the wait/retry reasons).
-                            let t0 = Instant::now();
-                            // Pending CreateThread workers start before the
-                            // park, not after it: sleep is the guest giving up
-                            // the CPU, so a spawn waiting on it may as well run.
-                            drop(self.process.drain_spawns());
-                            // A host stop or termination signal cuts the sleep
-                            // short so the pump's boundary check can take it;
-                            // `Sleep(INFINITE)` would otherwise hold it forever.
-                            crate::quantum::sleep_unless(crate::quantum::sleep_of(&reason), || {
-                                wie_winapi::port::session_stop_pending()
-                                    || self.process.with_winapi_ref(winapi_is_dying)
-                            });
-                            park_residency_ns =
-                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
-                            if let Some(term) = reclaim_parked_vcpu(&mut self.process, primary_tid)
-                            {
-                                termination = term;
-                                break 'outer;
-                            }
-                            self.process.with_mut(|eng, winapi_state| {
-                                winapi_state.activate_thread(primary_tid);
-                                wie_winapi::port::bind_current_tid(primary_tid);
-                                let _ = eng.return_from_win64_api(0).map_err(|e| {
-                                    tracing::error!("guest stack corrupted on sleep park: {e}")
-                                });
-                            });
-                            // The in-handler path billed this stop as noisy
-                            // (Sleep's trait); keep the run-loop budget honest
-                            // so a guest that only sleeps still terminates.
-                            hooks.noisy_api = hooks.noisy_api.saturating_add(1);
-                        }
-                        HostParkReason::WaitOnAddress {
-                            timeout_ms,
-                            nt_status,
-                        } => {
-                            let t0 = Instant::now();
-                            drop(self.process.drain_spawns());
-                            let winapi = self.process.winapi_arc();
-                            let stats = Arc::clone(&self.process.lock_wait_stats);
-                            let result = crate::quantum::park_on_address(
-                                &winapi,
-                                &stats,
-                                primary_tid,
-                                (timeout_ms, nt_status),
-                                crate::quantum::PARK_WAKE_CAP,
-                                || {
-                                    crate::quantum::release_before_park(
-                                        &mut *self.process.engine,
-                                        &reason,
-                                    );
-                                    drop(self.process.drain_spawns());
-                                    wie_winapi::port::session_stop_pending()
-                                        || self.process.with_winapi_ref(winapi_is_dying)
-                                },
-                            );
-                            park_residency_ns =
-                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
-                            if let Some(term) = reclaim_parked_vcpu(&mut self.process, primary_tid)
-                            {
-                                termination = term;
-                                break 'outer;
-                            }
-                            self.process.with_mut(|eng, winapi_state| {
-                                winapi_state.activate_thread(primary_tid);
-                                wie_winapi::port::bind_current_tid(primary_tid);
-                                let _ = eng.return_from_win64_api(u64::from(result)).map_err(|e| {
-                                    tracing::error!(
-                                        "guest stack corrupted on wait-on-address park: {e}"
-                                    )
-                                });
-                            });
-                            // Billed noisy like the Sleep park: a guest that
-                            // only waits still terminates.
-                            hooks.noisy_api = hooks.noisy_api.saturating_add(1);
-                        }
-                        HostParkReason::WaitMultiple => {
-                            drop(self.process.drain_spawns());
-                            let req = self.process.with_mut(|_, winapi_state| {
-                                winapi_state.scheduler().take_multi_wait(primary_tid)
-                            });
-                            let t0 = Instant::now();
-                            let result = match req {
-                                Some(req) => {
-                                    let targets = self.process.with_mut(|_, winapi_state| {
-                                        winapi_state.wait_targets(&req.handles)
-                                    });
-                                    match targets {
-                                        Some(targets) => {
-                                            if req.timeout_ms == wie_winapi::port::INFINITE {
-                                                // Event-driven multi-wait:
-                                                // register on EVERY target's
-                                                // waiter registry, then
-                                                // re-check on each token.
-                                                for target in &targets {
-                                                    target.enter_wait(&inbox);
-                                                }
-                                                let mut result = wie_winapi::port::WAIT_FAILED;
-                                                loop {
-                                                    if let Some(code) =
-                                                        wie_winapi::port::wait_multiple_step(
-                                                            &targets,
-                                                            req.wait_all,
-                                                        )
-                                                    {
-                                                        result = code;
-                                                        break;
-                                                    }
-                                                    drop(self.process.drain_spawns());
-                                                    if park_is_over(&self.process) {
-                                                        break;
-                                                    }
-                                                    crate::quantum::release_before_park(
-                                                        &mut *self.process.engine,
-                                                        &reason,
-                                                    );
-                                                    // INFINITE wait: no deadline,
-                                                    // tokens + 50 ms liveness cap.
-                                                    inbox.wait_bounded(
-                                                        None,
-                                                        std::time::Duration::from_millis(50),
-                                                    );
-                                                }
-                                                for target in &targets {
-                                                    target.exit_wait(&inbox);
-                                                }
-                                                result
-                                            } else {
-                                                // Sliced like the bounded
-                                                // single wait above.
-                                                let mut remaining = req.timeout_ms;
-                                                loop {
-                                                    let slice = remaining.min(50);
-                                                    let bounded = wie_winapi::port::wait_multiple(
-                                                        &targets,
-                                                        req.wait_all,
-                                                        slice,
-                                                    );
-                                                    if bounded != wie_winapi::port::WAIT_TIMEOUT {
-                                                        break bounded;
-                                                    }
-                                                    drop(self.process.drain_spawns());
-                                                    remaining = remaining.saturating_sub(slice);
-                                                    if remaining == 0 {
-                                                        break bounded;
-                                                    }
-                                                    if park_is_over(&self.process) {
-                                                        break wie_winapi::port::WAIT_FAILED;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        None => wie_winapi::port::WAIT_FAILED,
-                                    }
-                                }
-                                None => wie_winapi::port::WAIT_FAILED,
-                            };
-                            park_residency_ns =
-                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
-                            if let Some(term) = reclaim_parked_vcpu(&mut self.process, primary_tid)
-                            {
-                                termination = term;
-                                break 'outer;
-                            }
-                            self.process.with_mut(|eng, winapi_state| {
-                                winapi_state.activate_thread(primary_tid);
-                                wie_winapi::port::bind_current_tid(primary_tid);
-                                let _ = eng.return_from_win64_api(u64::from(result)).map_err(|e| {
-                                    tracing::error!("guest stack corrupted on wait park: {e}")
-                                });
-                            });
-                            hooks.charged_api = hooks.charged_api.saturating_add(1);
-                        }
-                        HostParkReason::MsgWaitMultiple => {
-                            // Same re-check loop as the worker arm: handles,
-                            // then message availability for the primary, then
-                            // the deadline. The guest session runs on its own
-                            // host thread here, so the blocking slices do NOT
-                            // starve host input: the winit/AppKit loop lives
-                            // on the main thread and `GuestHandle::post_message`
-                            // locks only the queue mutex and broadcasts a
-                            // `MessagePosted` wake token into this inbox.
-                            drop(self.process.drain_spawns());
-                            let req = self.process.with_mut(|_, winapi_state| {
-                                winapi_state.scheduler().take_msg_wait(primary_tid)
-                            });
-                            let t0 = Instant::now();
-                            let result = match req {
-                                Some(req) => {
-                                    let targets = self.process.with_mut(|_, winapi_state| {
-                                        winapi_state.wait_targets(&req.handles)
-                                    });
-                                    match targets {
-                                        Some(targets) => {
-                                            for target in &targets {
-                                                target.enter_wait(&inbox);
-                                            }
-                                            let deadline = (req.timeout_ms
-                                                != wie_winapi::port::INFINITE)
-                                                .then(|| {
-                                                    std::time::Instant::now()
-                                                        .checked_add(
-                                                            std::time::Duration::from_millis(
-                                                                u64::from(req.timeout_ms),
-                                                            ),
-                                                        )
-                                                        .unwrap_or_else(std::time::Instant::now)
-                                                });
-                                            let message_ready = u32::try_from(
-                                                u64::from(wie_winapi::port::WAIT_OBJECT_0)
-                                                    + req.handles.len() as u64,
-                                            )
-                                            .unwrap_or(wie_winapi::port::WAIT_FAILED);
-                                            let mut result = wie_winapi::port::WAIT_FAILED;
-                                            loop {
-                                                if !targets.is_empty()
-                                                    && let Some(code) =
-                                                        wie_winapi::port::wait_multiple_step(
-                                                            &targets,
-                                                            req.wait_all,
-                                                        )
-                                                {
-                                                    result = code;
-                                                    break;
-                                                }
-                                                let has_message =
-                                                    self.process.with_winapi_ref(|winapi_state| {
-                                                        winapi_state
-                                                            .thread_has_pending_message(primary_tid)
-                                                    });
-                                                if has_message {
-                                                    result = message_ready;
-                                                    break;
-                                                }
-                                                if deadline
-                                                    .is_some_and(|d| std::time::Instant::now() >= d)
-                                                {
-                                                    result = wie_winapi::port::WAIT_TIMEOUT;
-                                                    break;
-                                                }
-                                                drop(self.process.drain_spawns());
-                                                let dying =
-                                                    self.process.with_winapi_ref(winapi_is_dying);
-                                                if dying {
-                                                    break;
-                                                }
-                                                if wie_winapi::port::session_stop_pending() {
-                                                    // A profiling Ctrl+C / host
-                                                    // stop: return so the pump
-                                                    // loop's boundary check
-                                                    // takes it instead of
-                                                    // parking through it.
-                                                    break;
-                                                }
-                                                let timer_bound =
-                                                    self.process.with_winapi_ref(|winapi_state| {
-                                                        winapi_state
-                                                            .next_message_timer_deadline(
-                                                                primary_tid,
-                                                            )
-                                                            .map(|d| {
-                                                                d.saturating_duration_since(
-                                                                    std::time::Instant::now(),
-                                                                )
-                                                            })
-                                                    });
-                                                let slice = timer_bound.unwrap_or(
-                                                    std::time::Duration::from_millis(50),
-                                                );
-                                                crate::quantum::release_before_park(
-                                                    &mut *self.process.engine,
-                                                    &reason,
-                                                );
-                                                inbox.wait_bounded(deadline, slice);
-                                            }
-                                            for target in &targets {
-                                                target.exit_wait(&inbox);
-                                            }
-                                            result
-                                        }
-                                        None => wie_winapi::port::WAIT_FAILED,
-                                    }
-                                }
-                                None => wie_winapi::port::WAIT_FAILED,
-                            };
-                            park_residency_ns =
-                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
-                            if let Some(term) = reclaim_parked_vcpu(&mut self.process, primary_tid)
-                            {
-                                termination = term;
-                                break 'outer;
-                            }
-                            self.process.with_mut(|eng, winapi_state| {
-                                winapi_state.activate_thread(primary_tid);
-                                wie_winapi::port::bind_current_tid(primary_tid);
-                                let _ = eng.return_from_win64_api(u64::from(result)).map_err(|e| {
-                                    tracing::error!("guest stack corrupted on msg-wait park: {e}")
-                                });
-                            });
-                            hooks.charged_api = hooks.charged_api.saturating_add(1);
-                        }
-                    }
-                    // Re-entry arms (CS, condvar, pthread wait, a timer-cut
-                    // wait) resume guest code by re-executing the API stop:
-                    // their vCPU must be back before the next `core.step`.
-                    // The return arms already reclaimed inside the arm, so
-                    // this is an instant no-op for them.
-                    if let Some(term) = reclaim_parked_vcpu(&mut self.process, primary_tid) {
-                        termination = term;
-                        break 'outer;
-                    }
-                }
-            }
-        }
+        };
+        let mut termination = termination;
 
         let charged_api = hooks.charged_api;
+        let waited_ns = hooks.waited_ns;
         drop(hooks);
 
         // Fold this segment's parked wall time into the idle-residency
         // counter (Painpoint 1). The hooks borrow owns `profile` during the
         // loop; only after dropping it can we write.
         if self.profile_enabled {
-            self.profile.add_idle_residency_ns(park_residency_ns);
+            self.profile.add_idle_residency_ns(waited_ns);
         }
 
         // A termination signal ends the host process once every session has
@@ -2396,18 +1801,6 @@ impl super::RuntimeSession {
             self.live.release();
             wie_winapi::port::wait_for_sessions_flushed(TERMINATION_FLUSH_WAIT);
             wie_winapi::port::finish_termination();
-        }
-
-        // Terminal session stops (guest exit / host interrupt / diagnostics)
-        // wake every inbox-parked thread: teardown is explicit.
-        if matches!(
-            termination,
-            EntryTraceTermination::ExitProcess { .. }
-                | EntryTraceTermination::RuntimeStop(_)
-                | EntryTraceTermination::UnsupportedApi(_)
-                | EntryTraceTermination::HostInterrupt
-        ) {
-            self.wake_hub.broadcast(wie_winapi::port::Wake::Shutdown);
         }
 
         // Per-frame timing sample — sync present accumulators into the
