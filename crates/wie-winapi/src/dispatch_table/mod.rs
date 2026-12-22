@@ -22,7 +22,8 @@ mod census_tests;
 mod traits;
 pub use traits::WinApiTraits;
 
-use crate::{HandlerContext, WinApiHandlerResult, advapi32, kernel32};
+use crate::soft_dispatch::SoftHandler;
+use crate::{HandlerContext, WinApiHandlerResult};
 use anyhow::{Result, bail};
 
 /// Number of dense [`WinApiId`] discriminants, i.e. one past the highest one.
@@ -61,54 +62,56 @@ impl WinApiId {
     }
 }
 
-/// Cold-path wrapper for callers that only have library/name strings.
-///
-/// Both current callers (session / worker) already checked `resolved.winapi_id`
-/// and only fall through here when the API is NOT in the dense id table, so we
-/// skip the redundant `resolve_winapi_id` scan and go straight to the UCRT /
-/// per-library fallbacks. `resolve_winapi_id` is still available for callers
-/// that don't have a pre-resolved id.
+/// The handler of an export that has no dense id, for the libraries that name
+/// one function per export. The runtime asks once, when it binds the import; a
+/// library that is not here answers by name in [`dispatch_winapi`].
+#[must_use]
+pub fn find_handler(library: &str, name: &str) -> Option<SoftHandler> {
+    let table = match library.to_ascii_lowercase().as_str() {
+        "kernel32.dll" => return crate::kernel32::soft_handler(name),
+        "user32.dll" => return crate::user32::soft_handler(name),
+        "gdi32.dll" => return crate::gdi32::soft_handler(name),
+        "advapi32.dll" => return crate::advapi32::soft_handler(name),
+        "ntdll.dll" => return crate::ntdll::soft_handler(name),
+        "shlwapi.dll" => crate::shlwapi::DISPATCH,
+        "msimg32.dll" => crate::msimg32::DISPATCH,
+        "winmm.dll" => crate::winmm::DISPATCH,
+        "imm32.dll" => crate::imm32::DISPATCH,
+        "setupapi.dll" | "cfgmgr32.dll" => crate::setupapi::DISPATCH,
+        "winhttp.dll" => crate::winhttp::DISPATCH,
+        "iphlpapi.dll" | "nsi.dll" | "icmp.dll" => crate::iphlpapi::DISPATCH,
+        "dnsapi.dll" => crate::dnsapi::DISPATCH,
+        "secur32.dll" | "sspicli.dll" | "schannel.dll" => crate::secur32::DISPATCH,
+        "netapi32.dll" => crate::netapi32::DISPATCH,
+        "bcrypt.dll" | "bcryptprimitives.dll" => crate::bcrypt::DISPATCH,
+        "winspool.drv" | "winspool.dll" => crate::winspool::DISPATCH,
+        "wlanapi.dll" | "bluetoothapis.dll" | "winscard.dll" | "odbc32.dll" => {
+            crate::device_stubs::DISPATCH
+        }
+        "ctapi32.dll" => crate::ctapi32::DISPATCH,
+        "msv1_0.dll" | "kerberos.dll" => crate::auth_packages::DISPATCH,
+        "localspl.dll" => crate::localspl::DISPATCH,
+        "wpcap.dll" => crate::wpcap::DISPATCH,
+        "opencl.dll" => crate::opencl::DISPATCH,
+        "vulkan-1.dll" | "winevulkan.dll" => crate::vulkan::DISPATCH,
+        "mapi32.dll" => crate::mapi32::DISPATCH,
+        _ => return None,
+    };
+    crate::soft_dispatch::find(table, name)
+}
+
+/// Run an export that has no dense id, by name: the libraries [`find_handler`]
+/// does not know, and callers that bound nothing.
 pub fn dispatch_winapi(
     ctx: &mut HandlerContext<'_>,
     library: &str,
     name: &str,
 ) -> Result<WinApiHandlerResult> {
-    // Kernel32 CRT-deps not yet in the dense id table (Virtual*, Tls*).
-    if library.eq_ignore_ascii_case("KERNEL32.dll")
-        && let Some(r) = kernel32::dispatch_kernel32_extra(ctx, name)?
-    {
-        return Ok(r);
-    }
-    // The shell path/string utilities. Wine's PE `shlwapi.dll` forwards them to
-    // `kernelbase.dll`, which `builtin_export_library` maps back here.
-    if library.eq_ignore_ascii_case("shlwapi.dll")
-        && let Some(r) = crate::shlwapi::dispatch_shlwapi(ctx, name)?
-    {
-        return Ok(r);
-    }
-    if library.eq_ignore_ascii_case("advapi32.dll")
-        && let Some(r) = advapi32::dispatch_advapi32_extra(ctx, name)?
-    {
-        return Ok(r);
+    if let Some(handler) = find_handler(library, name) {
+        return handler(ctx);
     }
     if library.eq_ignore_ascii_case("ws2_32.dll")
         && let Some(r) = crate::ws2_32::dispatch_ws2(ctx, name)?
-    {
-        return Ok(r);
-    }
-    if library.eq_ignore_ascii_case("msimg32.dll")
-        && let Some(r) = crate::msimg32::dispatch_msimg32(ctx, name)?
-    {
-        return Ok(r);
-    }
-    if library.eq_ignore_ascii_case("user32.dll")
-        && let Some(r) = crate::user32::dispatch_user32_extra(ctx, name)?
-    {
-        return Ok(r);
-    }
-    // GDI32 — device contexts, bitmaps, blits, text (string dispatch).
-    if library.eq_ignore_ascii_case("gdi32.dll")
-        && let Some(r) = crate::gdi32::dispatch_gdi32_extra(ctx, name)?
     {
         return Ok(r);
     }
@@ -138,66 +141,9 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
-    if library.eq_ignore_ascii_case("winmm.dll")
-        && let Some(r) = crate::winmm::dispatch_winmm_extra(ctx, name)?
-    {
-        return Ok(r);
-    }
-    if library.eq_ignore_ascii_case("imm32.dll")
-        && let Some(r) = crate::imm32::dispatch_imm32(ctx, name)?
-    {
-        return Ok(r);
-    }
-    if (library.eq_ignore_ascii_case("setupapi.dll")
-        || library.eq_ignore_ascii_case("cfgmgr32.dll"))
-        && let Some(r) = crate::setupapi::dispatch_setupapi(ctx, name)?
-    {
-        return Ok(r);
-    }
     // WININET / URLMON — Internet surface (string dispatch, host HTTP).
     if library.eq_ignore_ascii_case("wininet.dll")
         && let Some(r) = crate::wininet::dispatch_wininet(ctx, name)?
-    {
-        return Ok(r);
-    }
-    // WINHTTP — host HTTP surface.
-    if library.eq_ignore_ascii_case("winhttp.dll")
-        && let Some(r) = crate::winhttp::dispatch_winhttp(ctx, name)?
-    {
-        return Ok(r);
-    }
-    // IPHLPAPI / NSI / ICMP — IP Helper, adapter enumeration, routing.
-    if (library.eq_ignore_ascii_case("iphlpapi.dll")
-        || library.eq_ignore_ascii_case("nsi.dll")
-        || library.eq_ignore_ascii_case("icmp.dll"))
-        && let Some(r) = crate::iphlpapi::dispatch_iphlpapi(ctx, name)?
-    {
-        return Ok(r);
-    }
-    // DNSAPI — host DNS resolution.
-    if library.eq_ignore_ascii_case("dnsapi.dll")
-        && let Some(r) = crate::dnsapi::dispatch_dnsapi(ctx, name)?
-    {
-        return Ok(r);
-    }
-    // SECUR32 / SSPICLI / SCHANNEL — SSPI identity, package enum, LSA stubs.
-    if (library.eq_ignore_ascii_case("secur32.dll")
-        || library.eq_ignore_ascii_case("sspicli.dll")
-        || library.eq_ignore_ascii_case("schannel.dll"))
-        && let Some(r) = crate::secur32::dispatch_secur32(ctx, name)?
-    {
-        return Ok(r);
-    }
-    // NETAPI32 — LanMan workstation/user/join queries.
-    if library.eq_ignore_ascii_case("netapi32.dll")
-        && let Some(r) = crate::netapi32::dispatch_netapi32(ctx, name)?
-    {
-        return Ok(r);
-    }
-    // BCRYPT / BCRYPTPRIMITIVES — pure-Rust CNG hashing, HMAC, PBKDF2, CSPRNG.
-    if (library.eq_ignore_ascii_case("bcrypt.dll")
-        || library.eq_ignore_ascii_case("bcryptprimitives.dll"))
-        && let Some(r) = crate::bcrypt::dispatch_bcrypt(ctx, name)?
     {
         return Ok(r);
     }
@@ -210,37 +156,9 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
-    // WINSPOOL.DRV — print spooler builtins.
-    if (library.eq_ignore_ascii_case("winspool.drv")
-        || library.eq_ignore_ascii_case("winspool.dll"))
-        && let Some(r) = crate::winspool::dispatch_winspool(ctx, name)?
-    {
-        return Ok(r);
-    }
-    // WLANAPI / BLUETOOTHAPIS / WINSCARD / ODBC32 — hardware-probe builtins.
-    if (library.eq_ignore_ascii_case("wlanapi.dll")
-        || library.eq_ignore_ascii_case("bluetoothapis.dll")
-        || library.eq_ignore_ascii_case("winscard.dll")
-        || library.eq_ignore_ascii_case("odbc32.dll"))
-        && let Some(r) = crate::device_stubs::dispatch_device_stubs(ctx, name)?
-    {
-        return Ok(r);
-    }
-    // CTAPI32 — smart-card terminal API (Tier 1).
-    if library.eq_ignore_ascii_case("ctapi32.dll")
-        && let Some(r) = crate::ctapi32::dispatch_ctapi32(ctx, name)?
-    {
-        return Ok(r);
-    }
     // DXCORE — GPU adapter enumeration COM surface (Tier 1).
     if library.eq_ignore_ascii_case("dxcore.dll")
         && let Some(r) = crate::dxcore::dispatch_dxcore(ctx, name)?
-    {
-        return Ok(r);
-    }
-    // MSV1_0 / KERBEROS — LSA/SSP authentication packages (Tier 2).
-    if (library.eq_ignore_ascii_case("msv1_0.dll") || library.eq_ignore_ascii_case("kerberos.dll"))
-        && let Some(r) = crate::auth_packages::dispatch_auth_packages(ctx, name)?
     {
         return Ok(r);
     }
@@ -256,27 +174,9 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
-    // LOCALSPL — local print spooler provider (Tier 3).
-    if library.eq_ignore_ascii_case("localspl.dll")
-        && let Some(r) = crate::localspl::dispatch_localspl(ctx, name)?
-    {
-        return Ok(r);
-    }
-    // WPCAP — WinPcap/libpcap packet capture surface (Tier 3).
-    if library.eq_ignore_ascii_case("wpcap.dll")
-        && let Some(r) = crate::wpcap::dispatch_wpcap(ctx, name)?
-    {
-        return Ok(r);
-    }
     // DCOMP — DirectComposition visual tree + safe-metal sync (Tier 3).
     if library.eq_ignore_ascii_case("dcomp.dll")
         && let Some(r) = crate::dcomp::dispatch_dcomp(ctx, name)?
-    {
-        return Ok(r);
-    }
-    // OPENCL — OpenCL 1.2 runtime backed by safe-metal (Tier 3).
-    if library.eq_ignore_ascii_case("opencl.dll")
-        && let Some(r) = crate::opencl::dispatch_opencl(ctx, name)?
     {
         return Ok(r);
     }
@@ -359,13 +259,6 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
-    // VULKAN — native Vulkan 1.x on safe-metal + naga SPIR-V -> MSL (Tier 4).
-    if (library.eq_ignore_ascii_case("vulkan-1.dll")
-        || library.eq_ignore_ascii_case("winevulkan.dll"))
-        && let Some(r) = crate::vulkan::dispatch_vulkan(ctx, name)?
-    {
-        return Ok(r);
-    }
     // SDL2 — a *guest* module whose pixel movers a host handler serves.
     // `is_winapi_library("sdl2.dll")` stays false on purpose: the DLL must
     // still be mapped and its `DllMain` still run, and every export this
@@ -418,23 +311,10 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
-    // MAPI32 — Simple MAPI sessions, the extended-MAPI probes, and the send
-    // path that composes a `mailto:` URL for the host mail client.
-    if library.eq_ignore_ascii_case("mapi32.dll")
-        && let Some(r) = crate::mapi32::dispatch_mapi32(ctx, name)?
-    {
-        return Ok(r);
-    }
     // WEBVIEW2 — the Edge WebView2 loader exports and the `ICoreWebView2*`
     // vtable slots `fake_va` routes here (the `0x0B00` extended-COM block).
     if library.eq_ignore_ascii_case("webview2loader.dll")
         && let Some(r) = crate::webview2::dispatch_webview2(ctx, name)?
-    {
-        return Ok(r);
-    }
-    // ntdll Nt*/Rtl* surface (string dispatch, forwards to kernel32/ucrt).
-    if library.eq_ignore_ascii_case("ntdll.dll")
-        && let Some(r) = crate::ntdll::dispatch_ntdll(ctx, name)?
     {
         return Ok(r);
     }
