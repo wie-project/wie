@@ -72,6 +72,7 @@ const KIND_TEMP: u32 = 0;
 const KIND_INPUT: u32 = 1;
 const KIND_OUTPUT: u32 = 2;
 const KIND_IMMEDIATE32: u32 = 4;
+const KIND_ICB: u32 = 9;
 const KIND_SAMPLER: u32 = 6;
 const KIND_RESOURCE: u32 = 7;
 const KIND_CBUFFER: u32 = 8;
@@ -213,8 +214,8 @@ fn signature(elements: &[Element]) -> Vec<u8> {
         );
         write_u32(&mut payload, base + 4, element.index);
         write_u32(&mut payload, base + 8, element.system_value);
-        // `R32_FLOAT`.
-        write_u32(&mut payload, base + 12, 1);
+        // `D3D10_SB_COMPONENT_TYPE_FLOAT32`.
+        write_u32(&mut payload, base + 12, 3);
         write_u32(&mut payload, base + 16, element.register);
         if let Some(slot) = payload.get_mut(base + 20) {
             *slot = element.mask;
@@ -226,6 +227,16 @@ fn signature(elements: &[Element]) -> Vec<u8> {
         names.push(0);
     }
     payload.extend_from_slice(&names);
+    payload
+}
+
+/// A signature chunk whose every element declares `component`, a
+/// `D3D10_SB_COMPONENT_TYPE` token.
+fn signature_of_type(elements: &[Element], component: u32) -> Vec<u8> {
+    let mut payload = signature(elements);
+    for index in 0..elements.len() {
+        write_u32(&mut payload, 8 + index * 24 + 12, component);
+    }
     payload
 }
 
@@ -294,6 +305,8 @@ const fn version(program_type: u32, major: u32, minor: u32) -> u32 {
 /// one `mov`.
 fn vertex_shader() -> Vec<u8> {
     let tokens = vec![
+        // `dcl_globalFlags refactoringAllowed`, which fxc emits first.
+        vec![opcode(106, 1, 1 << 11)],
         // `dcl_temps 2`.
         vec![opcode(104, 1, 2 << 11)],
         // `dcl_input v0.xyz`.
@@ -345,6 +358,44 @@ fn vertex_shader() -> Vec<u8> {
                 64,
             ),
         ),
+        (b"SHDR", program(version(1, 4, 0), &tokens)),
+    ])
+}
+
+/// A vertex shader whose input signature declares `UINT`: the input is copied
+/// straight to `SV_Position`, so what is under test is the typing alone.
+fn uint_input_shader() -> Vec<u8> {
+    let tokens = vec![
+        vec![opcode(106, 1, 1 << 11)],
+        // `dcl_input v0.xyzw`.
+        declaration(95, &[input(0, 0xF)], 0),
+        // `dcl_output o0.xyzw`.
+        declaration(101, &[output(0, 0xF)], 0),
+        // `mov o0.xyzw, v0.xyzw`.
+        alu(54, &[output(0, 0xF), input(0, 0xF)], 0),
+        vec![opcode(62, 1, 0)],
+    ];
+    let input_signature = signature_of_type(
+        &[Element {
+            semantic: "BLENDINDICES",
+            index: 0,
+            system_value: 0,
+            register: 0,
+            mask: 0xF,
+        }],
+        // `D3D10_SB_COMPONENT_TYPE_UINT`.
+        1,
+    );
+    let output_signature = signature(&[Element {
+        semantic: "SV_POSITION",
+        index: 0,
+        system_value: 1,
+        register: 0,
+        mask: 0xF,
+    }]);
+    container(&[
+        (b"ISGN", input_signature),
+        (b"OSGN", output_signature),
         (b"SHDR", program(version(1, 4, 0), &tokens)),
     ])
 }
@@ -546,6 +597,154 @@ fn atomic_shader() -> Vec<u8> {
         vec![opcode(62, 1, 0)],
     ];
     container(&[(b"SHEX", program(version(5, 5, 0), &tokens))])
+}
+
+// ── Operand modifiers and the immediate constant buffer ──────────────────────
+
+/// A vertex shader whose one `mov` source carries the `_absneg` modifier —
+/// `mov o0.xyzw, -|v0.xyzw|` — through an extended operand token.
+fn modifier_shader() -> Vec<u8> {
+    // The source operand: the extended flag set in the operand token, then one
+    // extended operand token naming type 1 (`D3D10_SB_EXTENDED_OPERAND_MODIFIER`)
+    // and modifier 3 (`ABSNEG`), then the register index.
+    let absneg_input = vec![masked(KIND_INPUT, 0xF, 1) | 0x8000_0000, 1 | (3 << 6), 0];
+    let tokens = vec![
+        // `dcl_input v0.xyzw`.
+        declaration(95, &[input(0, 0xF)], 0),
+        // `dcl_output o0.xyzw`.
+        declaration(101, &[output(0, 0xF)], 0),
+        // `mov o0.xyzw, -|v0.xyzw|`.
+        alu(54, &[output(0, 0xF), absneg_input], 0),
+        vec![opcode(62, 1, 0)],
+    ];
+    let input_signature = signature(&[Element {
+        semantic: "POSITION",
+        index: 0,
+        system_value: 0,
+        register: 0,
+        mask: 0xF,
+    }]);
+    let output_signature = signature(&[Element {
+        semantic: "SV_POSITION",
+        index: 0,
+        system_value: 1,
+        register: 0,
+        mask: 0xF,
+    }]);
+    container(&[
+        (b"ISGN", input_signature),
+        (b"OSGN", output_signature),
+        (b"SHDR", program(version(1, 4, 0), &tokens)),
+    ])
+}
+
+/// A pixel shader with a three-entry `dcl_immediateConstantBuffer` that it
+/// reads at a register-computed index: `mov r0.x, l(2)` then
+/// `mov o0.xyzw, icb[r0.x]`.
+fn icb_shader() -> Vec<u8> {
+    // The custom-data block: opcode 53 with the immediate-constant-buffer class
+    // in bits 11–31, then the block's total length in DWORDs (two header words
+    // plus three vec4s), then the raw payload.
+    let dcl_icb = vec![
+        opcode(53, 0, 3 << 11),
+        2 + 12,
+        // Row 0: 1.0, 2.0, 3.0, 4.0.
+        0x3F80_0000,
+        0x4000_0000,
+        0x4040_0000,
+        0x4080_0000,
+        // Row 1: raw integers.
+        5,
+        6,
+        7,
+        8,
+        // Row 2: 5.0, 6.0, 7.0, 8.0.
+        0x40A0_0000,
+        0x40C0_0000,
+        0x40E0_0000,
+        0x4100_0000,
+    ];
+    // `icb[r0.x]`: the icb operand's one index is relative, nesting the
+    // register operand it indexes by.
+    let mut icb_of_r0 = vec![swizzled(KIND_ICB, [0, 1, 2, 3], 1) | (1 << 22)];
+    icb_of_r0.extend(temp_swizzled(0, [0, 0, 0, 0]));
+    let tokens = vec![
+        dcl_icb,
+        // `dcl_temps 1`.
+        vec![opcode(104, 1, 1 << 11)],
+        // `dcl_output o0.xyzw`.
+        declaration(101, &[output(0, 0xF)], 0),
+        // `mov r0.x, l(2)`: the index as raw bits, which is what a relative
+        // index reads.
+        alu(54, &[temp_masked(0, 0x1), immediate([2, 2, 2, 2])], 0),
+        // `mov o0.xyzw, icb[r0.x]`.
+        alu(54, &[output(0, 0xF), icb_of_r0], 0),
+        vec![opcode(62, 1, 0)],
+    ];
+    let output_signature = signature(&[Element {
+        semantic: "SV_TARGET",
+        index: 0,
+        // `D3D_NAME_TARGET`.
+        system_value: 64,
+        register: 0,
+        mask: 0xF,
+    }]);
+    container(&[
+        (b"OSGN", output_signature),
+        (b"SHEX", program(version(0, 5, 0), &tokens)),
+    ])
+}
+
+/// An operand modifier's `_abs` and `_neg` reach the Metal source, and the
+/// module still validates.
+#[test]
+fn operand_modifiers_lower_to_abs_and_negation() {
+    let translated = translate_dxbc_to_msl(&modifier_shader(), &TranslateOptions::default())
+        .expect("translation");
+    let source = &translated.msl_source;
+    assert!(
+        source.contains("abs("),
+        "`-|v0|` must lower to a Metal abs():\n{source}"
+    );
+    assert!(
+        source.contains("-(metal::abs("),
+        "the negation must wrap the absolute value:\n{source}"
+    );
+}
+
+/// A `dcl_immediateConstantBuffer` payload becomes a constant array, indexed
+/// dynamically by the register index a read carries, and the module validates.
+#[test]
+fn an_immediate_constant_buffer_is_read_by_register_index() {
+    let translated =
+        translate_dxbc_to_msl(&icb_shader(), &TranslateOptions::default()).expect("translation");
+    let source = &translated.msl_source;
+    assert!(
+        source.contains("icb"),
+        "the payload must be declared for the reads to index:\n{source}"
+    );
+    // Row 2's first word (5.0f as bits), read through `icb[r0.x]` with r0.x = 2.
+    assert!(
+        source.contains("1084227584u"),
+        "the payload's row-2 values must be in the declared array:\n{source}"
+    );
+}
+
+/// The fixtures that predate the operand modifiers and the immediate constant
+/// buffer still translate — the decoder may not lose them to the new tokens.
+#[test]
+fn the_older_fixtures_still_translate() {
+    for (name, blob) in [
+        ("vertex", vertex_shader()),
+        ("pixel", pixel_shader()),
+        ("compute", compute_shader()),
+        ("switch", switch_shader()),
+        ("atomics", atomic_shader()),
+    ] {
+        let translated = translate_dxbc_to_msl(&blob, &TranslateOptions::default())
+            .unwrap_or_else(|error| panic!("{name} fixture no longer translates: {error}"));
+        assert!(!translated.msl_source.is_empty(), "{name} produced no MSL");
+    }
 }
 
 // ── Bitstream writer (for the DXIL fixture) ──────────────────────────────────
@@ -815,6 +1014,59 @@ fn dxil_shader() -> Vec<u8> {
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
+/// A vertex shader that passes a `TEXCOORD` varying on to the pixel stage:
+/// the varying must carry an interpolation qualifier or Naga rejects the
+/// module (`MissingInterpolation`), as Qt's RHI vertex shaders hit.
+#[test]
+fn a_vertex_varying_output_passes_validation() {
+    let tokens = vec![
+        // `dcl_input v0.xyzw`.
+        declaration(95, &[input(0, 0xF)], 0),
+        // `dcl_output_siv o0.xyzw, position` (plain `dcl_output` suffices here).
+        declaration(101, &[output(0, 0xF)], 0),
+        // `dcl_output o1.xy`.
+        declaration(101, &[output(1, 0x3)], 0),
+        // `mov o0.xyzw, v0.xyzw`.
+        alu(54, &[output(0, 0xF), input(0, 0xF)], 0),
+        // `mov o1.xy, v0.xyxx`.
+        alu(54, &[output(1, 0x3), input(0, 0xF)], 0),
+        // `ret`.
+        vec![opcode(62, 1, 0)],
+    ];
+    let input_signature = signature(&[Element {
+        semantic: "POSITION",
+        index: 0,
+        system_value: 0,
+        register: 0,
+        mask: 0xF,
+    }]);
+    let output_signature = signature(&[
+        Element {
+            semantic: "SV_POSITION",
+            index: 0,
+            system_value: 1,
+            register: 0,
+            mask: 0xF,
+        },
+        Element {
+            semantic: "TEXCOORD",
+            index: 0,
+            system_value: 0,
+            register: 1,
+            mask: 0x3,
+        },
+    ]);
+    let dxbc = container(&[
+        (b"ISGN", input_signature),
+        (b"OSGN", output_signature),
+        (b"SHDR", program(version(1, 4, 0), &tokens)),
+    ]);
+    let translated =
+        translate_dxbc_to_msl(&dxbc, &TranslateOptions::default()).expect("translation");
+    assert_eq!(translated.stage, ShaderStage::Vertex);
+    assert_eq!(translated.outputs.len(), 2);
+}
+
 /// The vertex fixture produces Metal source with a position output and its
 /// constant buffer above the vertex-buffer slots.
 #[test]
@@ -857,6 +1109,30 @@ fn a_vertex_shader_becomes_a_metal_vertex_function() {
             .contains(&format!("[[buffer({CBV_BUFFER_BASE})]]")),
         "the constant buffer must be bound at slot {CBV_BUFFER_BASE}:\n{}",
         translated.msl_source
+    );
+}
+
+/// A signature element declaring `UINT` becomes a `uint` Metal input widened
+/// with zero lanes: the vertex descriptor the D3D11 layer builds from the input
+/// layout names `UInt` for such an element, so a float input could never be
+/// paired with it.
+#[test]
+fn a_uint_signature_makes_a_uint_vertex_input() {
+    let translated = translate_dxbc_to_msl(&uint_input_shader(), &TranslateOptions::default())
+        .expect("translation");
+    assert_eq!(
+        translated.inputs.first().map(|param| param.component),
+        Some(ComponentType::Uint)
+    );
+    let source = &translated.msl_source;
+    assert!(
+        source.contains("uint4"),
+        "the uint input must be declared as uint lanes:\n{source}"
+    );
+    assert!(
+        source.contains("as_type<metal::float4>"),
+        "the input must reach the shader body as the bits the vertex buffer \
+         delivered:\n{source}"
     );
 }
 
