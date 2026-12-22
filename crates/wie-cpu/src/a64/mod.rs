@@ -58,6 +58,7 @@
 mod asm;
 mod avx;
 mod avx2;
+mod avx_ext;
 mod crypto;
 mod flags;
 mod general;
