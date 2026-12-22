@@ -16,9 +16,29 @@
 //! maps it back to `C:\…`/`D:\…` (mounting an out-of-volume pick as a single
 //! host file) when it writes the result.
 
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
 use wie_runtime::GuestHandle;
 
 use super::app::ParentWindowSlots;
+
+/// Answers an input script queued (`pick <path or button>`): a panel or alert
+/// takes the next one instead of opening, since nobody is there to click in it.
+static SCRIPTED_ANSWERS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// Answer the next native panel or alert with `answer`.
+pub(crate) fn script_answer(answer: String) {
+    if let Ok(mut answers) = SCRIPTED_ANSWERS.lock() {
+        answers.push_back(answer);
+    }
+}
+
+/// The scripted answer for a panel about to open, if any.
+pub(crate) fn next_scripted_answer() -> Option<String> {
+    SCRIPTED_ANSWERS.lock().ok()?.pop_front()
+}
 
 /// Register the native open/save panel bridge on a GUI session.
 ///
@@ -67,6 +87,12 @@ fn show_native_file_dialog(
     handle: &GuestHandle,
     window_slots: &ParentWindowSlots,
 ) -> Option<wie_runtime::host::FileDialogPick> {
+    if let Some(path) = next_scripted_answer().map(PathBuf::from) {
+        tracing::info!(target: "wiegui", ?request, ?path, "native file panel answered by the script");
+        return Some(wie_runtime::host::FileDialogPick {
+            host_paths: vec![path],
+        });
+    }
     let mut dialog = rfd::FileDialog::new();
     if let Some(parent) = resolve_panel_parent(handle, window_slots) {
         dialog = dialog.set_parent(parent.as_ref());
@@ -99,6 +125,10 @@ fn show_native_file_dialog(
         // (`OFN_OVERWRITEPROMPT`), and a save may name a file that does not
         // exist yet.
         dialog.save_file().into_iter().collect::<Vec<_>>()
+    } else if request.pick_folders {
+        // One folder, even for a caller that allows several: the guest has a
+        // single free drive letter to see an outside folder through.
+        dialog.pick_folder().into_iter().collect::<Vec<_>>()
     } else if request.allow_multiple {
         // `OFN_ALLOWMULTISELECT`: the guest wants Explorer's multi-NUL form,
         // which the handler builds from however many paths come back.
