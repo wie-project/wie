@@ -1574,72 +1574,18 @@ pub(crate) fn handle_wait_for_single_object(
     let timeout_raw = engine.read_rdx()?;
     let timeout_ms = u32::try_from(timeout_raw & u64::from(u32::MAX)).unwrap_or(0);
 
-    if false {
-        let kind = match state.kernel.sync.object(handle) {
-            Some(crate::KernelObject::Thread(t)) => {
-                format!("Thread(tid={:#x},fin={})", t.tid, t.is_finished())
-            }
-            Some(crate::KernelObject::Event(e)) => format!("Event(manual={})", e.manual_reset),
-            Some(crate::KernelObject::Semaphore(_)) => "Sem".into(),
-            Some(crate::KernelObject::FileMapping(_)) => "Map".into(),
-            Some(crate::KernelObject::DirectoryWatch(d)) => {
-                format!(
-                    "DirWatch(pending={})",
-                    d.pending.lock().map_or(0, |g| g.len())
-                )
-            }
-            Some(crate::KernelObject::Process(p)) => {
-                format!("Process(pid={},fin={})", p.pid, p.is_finished())
-            }
-            None => "INVALID".into(),
-        };
-        tracing::error!(
-            handle = format_args!("{handle:#x}"),
-            timeout_ms = format_args!("{timeout_ms:#x}"),
-            kind = %kind,
-            active_tid = format_args!("{:#x}", state.kernel.threads.current_tid()),
-            pending = state.kernel.sync.pending_spawns.len(),
-            "[mt] WaitForSingleObject"
-        );
-    }
-
     // Fast path: already signaled — no park.
-    match state.kernel.sync.object(handle) {
-        Some(crate::KernelObject::Thread(t)) => {
-            if t.is_finished() {
-                state.process.last_error = 0;
-                return ctx.finish(u64::from(crate::WAIT_OBJECT_0));
-            }
+    let signaled = state
+        .kernel
+        .sync
+        .wait_target(handle)
+        .map(|target| target.try_wait());
+    match signaled {
+        Some(true) => {
+            state.process.last_error = 0;
+            return ctx.finish(u64::from(crate::WAIT_OBJECT_0));
         }
-        Some(crate::KernelObject::Event(e)) => {
-            if e.wait(0) {
-                state.process.last_error = 0;
-                return ctx.finish(u64::from(crate::WAIT_OBJECT_0));
-            }
-        }
-        Some(crate::KernelObject::Semaphore(s)) => {
-            if s.try_acquire() {
-                state.process.last_error = 0;
-                return ctx.finish(u64::from(crate::WAIT_OBJECT_0));
-            }
-        }
-        Some(crate::KernelObject::DirectoryWatch(d)) => {
-            if d.try_wait() {
-                state.process.last_error = 0;
-                return ctx.finish(u64::from(crate::WAIT_OBJECT_0));
-            }
-        }
-        Some(crate::KernelObject::Process(p)) => {
-            if p.is_finished() {
-                state.process.last_error = 0;
-                return ctx.finish(u64::from(crate::WAIT_OBJECT_0));
-            }
-        }
-        // File mappings are not waitable: treat like an invalid wait handle.
-        Some(crate::KernelObject::FileMapping(_)) => {
-            state.process.last_error = ERROR_INVALID_HANDLE;
-            return ctx.finish(u64::from(crate::WAIT_FAILED));
-        }
+        Some(false) => {}
         None => {
             state.process.last_error = ERROR_INVALID_HANDLE;
             return ctx.finish(u64::from(crate::WAIT_FAILED));
