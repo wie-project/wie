@@ -339,23 +339,26 @@ impl Mirror {
     /// Unmap what belongs to arenas that no longer exist, which also lets the
     /// host have their memory back.
     ///
-    /// Liveness is decided once per arena, from one of its windows: the windows
+    /// `mem` names the arenas released last. When more went than it remembers,
+    /// liveness is decided once per arena, from one of its windows: the windows
     /// of one arena share its serial, so one `host_extent` answers for all of
-    /// them, and the windows of an arena that is gone are the only ones this
-    /// visits. Nothing was released since the last look is the common case, and
-    /// costs one comparison.
+    /// them. Only the windows of an arena that is gone are visited. Nothing was
+    /// released since the last look is the common case, and costs one comparison.
     fn detach_dead(&mut self, vm: &mut Vm, mem: &GuestMemory) -> Result<(), String> {
         let removed = mem.arenas_removed();
         if removed == self.removed {
             return Ok(());
         }
-        let dead = dead_arenas(&self.by_arena, |arena, host| {
-            // An arena's serial is never reused (see `Attached::arena`), so the
-            // first window still naming it answers for all of them.
-            self.attached
-                .get(&(host, arena))
-                .is_some_and(|run| mem.host_extent(run.va).is_some_and(|e| e.serial == arena))
-        });
+        let dead = match mem.arenas_removed_since(self.removed) {
+            Some(gone) => gone.collect(),
+            None => dead_arenas(&self.by_arena, |arena, host| {
+                // An arena's serial is never reused (see `Attached::arena`), so
+                // the first window still naming it answers for all of them.
+                self.attached
+                    .get(&(host, arena))
+                    .is_some_and(|run| mem.host_extent(run.va).is_some_and(|e| e.serial == arena))
+            }),
+        };
         for arena in dead {
             for host in self.by_arena.remove(&arena).unwrap_or_default() {
                 if let Some(run) = self.attached.remove(&(host, arena)) {
