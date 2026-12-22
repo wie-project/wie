@@ -93,7 +93,8 @@ fn ipc_create_pipe_inherit_stdio_redirection_across_sessions() {
     assert_ne!(write_handle, 0, "write handle");
     assert_ne!(read_handle, write_handle, "distinct ends");
     assert!(
-        parent.ipc().is_inheritable(read_handle) && parent.ipc().is_inheritable(write_handle),
+        parent.kernel.sync.is_inheritable(read_handle)
+            && parent.kernel.sync.is_inheritable(write_handle),
         "SECURITY_ATTRIBUTES.bInheritHandle marks both ends"
     );
 
@@ -118,7 +119,7 @@ fn ipc_create_pipe_inherit_stdio_redirection_across_sessions() {
     ))
     .expect("SetHandleInformation");
     assert_eq!(cleared.return_value, 1);
-    assert!(!parent.ipc().is_inheritable(write_handle));
+    assert!(!parent.kernel.sync.is_inheritable(write_handle));
     // Restore it for the inheritance snapshot.
     write_regs(&mut engine, write_handle, 0x1, 0x1, 0, STACK_TOP);
     let restored = kernel32::handle_set_handle_information(&mut HandlerContext::new(
@@ -153,26 +154,30 @@ fn ipc_create_pipe_inherit_stdio_redirection_across_sessions() {
     let duplicate_handle = read_guest_u64(&mut engine, duplicate_out);
     assert_ne!(duplicate_handle, write_handle, "a fresh handle value");
     assert!(
-        parent.ipc().is_inheritable(duplicate_handle),
+        parent.kernel.sync.is_inheritable(duplicate_handle),
         "bInheritHandle marks the copy"
     );
-    let original_end = parent.ipc().pipe_end(write_handle).expect("original end");
-    let duplicate_end = parent.ipc().pipe_end(duplicate_handle).expect("copy");
+    let original_end = parent
+        .kernel
+        .sync
+        .pipe_end(write_handle)
+        .expect("original end");
+    let duplicate_end = parent.kernel.sync.pipe_end(duplicate_handle).expect("copy");
     assert!(
         Arc::ptr_eq(&original_end.pipe, &duplicate_end.pipe),
         "both handles name the same pipe"
     );
 
     // The parent's `bInheritHandles` snapshot names every inheritable end.
-    let inherited = crate::kernel32::ipc::inherited_handles(&mut parent);
+    let inherited = parent.kernel.sync.inherited_handles();
     assert_eq!(
         inherited.len(),
         3,
         "both pipe ends plus the DuplicateHandle copy"
     );
-    assert_eq!(inherited[0].handle(), read_handle);
-    assert_eq!(inherited[1].handle(), write_handle);
-    assert_eq!(inherited[2].handle(), duplicate_handle);
+    assert_eq!(inherited[0].handle, read_handle);
+    assert_eq!(inherited[1].handle, write_handle);
+    assert_eq!(inherited[2].handle, duplicate_handle);
 
     // A child session gets them under the parent's handle values, with the
     // parent's stdout handle redirected onto the pipe write end.
@@ -292,10 +297,10 @@ fn ipc_create_pipe_inherit_stdio_redirection_across_sessions() {
     // (Chromium's channel hand-off) leave the peer's copy working.
     // Four write-side references exist by now: the parent's original, the copy
     // `DuplicateHandle` made here, and the same two inherited into the child.
-    assert!(crate::kernel32::ipc::close_anonymous_pipe(&mut child, write_handle).is_some());
-    assert!(crate::kernel32::ipc::close_anonymous_pipe(&mut child, duplicate_handle).is_some());
-    assert!(crate::kernel32::ipc::close_anonymous_pipe(&mut parent, duplicate_handle).is_some());
-    assert!(crate::kernel32::ipc::close_anonymous_pipe(&mut parent, write_handle).is_some());
+    assert!(child.kernel.sync.release(write_handle).is_some());
+    assert!(child.kernel.sync.release(duplicate_handle).is_some());
+    assert!(parent.kernel.sync.release(duplicate_handle).is_some());
+    assert!(parent.kernel.sync.release(write_handle).is_some());
     write_regs(
         &mut engine,
         read_handle,
@@ -421,7 +426,7 @@ fn ipc_pipe_parks_when_empty_and_reports_broken_pipe() {
     }
 
     // Closing the read end makes the write fail with ERROR_BROKEN_PIPE.
-    assert!(parent.ipc().close_pipe_end(read_handle).is_some());
+    assert!(parent.kernel.sync.release(read_handle).is_some());
     engine.mem_write(0x4700, b"data").ok();
     write_regs(&mut engine, write_handle, 0x4700, 4, 0x4710, STACK_TOP);
     let broken = kernel32::handle_write_file(&mut HandlerContext::new(
@@ -471,8 +476,12 @@ fn mapping_named_section_is_shared_between_sessions() {
     let second_handle = again.return_value;
     assert_ne!(second_handle, 0, "a second handle to the same section");
     assert_eq!(parent.process.last_error, 183, "ERROR_ALREADY_EXISTS");
-    let first_section = parent.ipc().section(mapping).expect("first section");
-    let second_section = parent.ipc().section(second_handle).expect("second section");
+    let first_section = parent.kernel.sync.section(mapping).expect("first section");
+    let second_section = parent
+        .kernel
+        .sync
+        .section(second_handle)
+        .expect("second section");
     assert!(
         Arc::ptr_eq(&first_section, &second_section),
         "one section object behind two handles"
@@ -1417,7 +1426,11 @@ fn mapping_anonymous_pagefile_section_is_private_and_queryable() {
     let handle = created.return_value;
     assert_ne!(handle, 0, "an unnamed pagefile section must be created");
     assert_eq!(state.process.last_error, 0);
-    let section = state.ipc().section(handle).expect("the section object");
+    let section = state
+        .kernel
+        .sync
+        .section(handle)
+        .expect("the section object");
     assert_eq!(section.size(), SIZE);
     assert!(
         crate::ipc::open_named_section("").is_none(),
@@ -1437,9 +1450,10 @@ fn mapping_anonymous_pagefile_section_is_private_and_queryable() {
     assert_ne!(second.return_value, handle);
     assert!(
         !Arc::ptr_eq(
-            &state.ipc().section(handle).expect("first section"),
+            &state.kernel.sync.section(handle).expect("first section"),
             &state
-                .ipc()
+                .kernel
+                .sync
                 .section(second.return_value)
                 .expect("second section")
         ),
@@ -1519,7 +1533,8 @@ fn duplicate_handle_honours_a_section_handles_access() {
     assert_ne!(read_only, 0, "a read-only section still creates a handle");
     assert_eq!(
         state
-            .ipc()
+            .kernel
+            .sync
             .section_handle(read_only)
             .expect("handle entry")
             .access,
@@ -1572,7 +1587,12 @@ fn duplicate_handle_honours_a_section_handles_access() {
     let copy = read_guest_u64(&mut engine, DUPLICATE_OUT);
     assert_ne!(copy, read_only, "a fresh handle value");
     assert_eq!(
-        state.ipc().section_handle(copy).expect("copy entry").access,
+        state
+            .kernel
+            .sync
+            .section_handle(copy)
+            .expect("copy entry")
+            .access,
         SECTION_MAP_READ
     );
 
@@ -1608,7 +1628,8 @@ fn duplicate_handle_honours_a_section_handles_access() {
     assert_eq!(state.process.last_error, 0);
     assert_eq!(
         state
-            .ipc()
+            .kernel
+            .sync
             .section_handle(read_guest_u64(&mut engine, DUPLICATE_OUT))
             .expect("writable copy entry")
             .access,
@@ -1661,7 +1682,8 @@ fn a_section_view_is_the_sections_live_bytes_in_a_child_session() {
     // Live: the guest's store went into the section's own pages.
     assert_eq!(
         parent
-            .ipc()
+            .kernel
+            .sync
             .section(mapping)
             .expect("the section")
             .read_range(0, HEADER.len() as u64),
@@ -1671,8 +1693,8 @@ fn a_section_view_is_the_sections_live_bytes_in_a_child_session() {
 
     // A second session that inherits the handle reads those bytes through its
     // own view, while the parent's view is still mapped.
-    parent.ipc().set_inheritable(mapping, true);
-    let inherited = crate::kernel32::ipc::inherited_handles(&mut parent);
+    parent.kernel.sync.set_inheritable(mapping, true);
+    let inherited = parent.kernel.sync.inherited_handles();
     assert_eq!(inherited.len(), 1, "one inheritable section");
     let (mut child_engine, mut child) = engine_and_state();
     crate::port::apply_inherited_spawn(&mut child, &inherited, &crate::ipc::SpawnStdio::default());
@@ -1727,7 +1749,8 @@ fn a_section_view_is_the_sections_live_bytes_in_a_child_session() {
     assert_eq!(back, b"WIE-CHILD".to_vec());
     assert_eq!(
         parent
-            .ipc()
+            .kernel
+            .sync
             .section(mapping)
             .expect("the section")
             .read_range(0, 9),

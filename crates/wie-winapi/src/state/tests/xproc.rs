@@ -12,7 +12,7 @@ use super::*;
 use wie_cpu::IcedCpu;
 
 use crate::sync_obj::{KernelHandle, KernelObject};
-use crate::xproc::{self, Duplicable};
+use crate::xproc;
 
 /// Write one Win64 stack argument (`arg(engine, index)`) above the home space.
 fn set_arg(engine: &mut IcedCpu, index: usize, value: u64) {
@@ -54,8 +54,9 @@ fn an_event_duplicated_into_a_child_shares_one_signal() {
     let parent_event = event_of(&parent, parent_handle);
 
     let described = xproc::describe(&mut parent, parent_handle).expect("describe an event");
-    assert!(matches!(described, Duplicable::Event(_)));
-    let child_handle = xproc::insert(&mut child, &described, 0, false).expect("insert into child");
+    assert!(matches!(described, KernelObject::Event(_)));
+    let child_handle =
+        xproc::insert(&mut child, described.clone(), 0, false).expect("insert into child");
 
     // Handle values are per-process namespaces, so the child's copy may well
     // carry the same number as the parent's (two fresh fixtures always do).
@@ -87,7 +88,7 @@ fn a_child_can_duplicate_an_event_out_of_its_parent() {
     // browser through the broker.
     let described = xproc::describe(&mut child, child_handle).expect("describe in the child");
     let parent_handle =
-        xproc::insert(&mut parent, &described, 0, false).expect("insert into parent");
+        xproc::insert(&mut parent, described.clone(), 0, false).expect("insert into parent");
 
     assert!(std::sync::Arc::ptr_eq(
         &child_event,
@@ -101,8 +102,8 @@ fn a_semaphore_duplicated_across_sessions_is_one_count() {
     let (parent_handle, _object) = parent.kernel.sync.register_semaphore(1, 4);
 
     let described = xproc::describe(&mut parent, parent_handle).expect("describe a semaphore");
-    assert!(matches!(described, Duplicable::Semaphore(_)));
-    let child_handle = xproc::insert(&mut child, &described, 0, false).expect("insert");
+    assert!(matches!(described, KernelObject::Semaphore(_)));
+    let child_handle = xproc::insert(&mut child, described.clone(), 0, false).expect("insert");
 
     let parent_object = match parent
         .kernel
@@ -130,16 +131,16 @@ fn a_section_duplicated_across_sessions_shares_its_bytes() {
     let (_engine, mut parent, mut child) = engine_and_two_states();
     let name = format!("wie-xproc-section-{}", std::process::id());
     let (section, _created) = crate::ipc::create_named_section(&name, 4096).expect("section");
-    let parent_handle = parent.ipc().open_section(
+    let parent_handle = parent.kernel.sync.open_section(
         std::sync::Arc::clone(&section),
         crate::ipc::SECTION_ALL_ACCESS,
     );
 
     let described = xproc::describe(&mut parent, parent_handle).expect("describe a section");
-    assert!(matches!(described, Duplicable::Section(_)));
+    assert!(matches!(described, KernelObject::Section(_)));
     let child_handle = xproc::insert(
         &mut child,
-        &described,
+        described.clone(),
         crate::ipc::SECTION_ALL_ACCESS,
         false,
     )
@@ -149,7 +150,8 @@ fn a_section_duplicated_across_sessions_shares_its_bytes() {
     // child writes must be what the parent's next view reads (Chromium's
     // UnsafeSharedMemoryRegion contract).
     let child_section = child
-        .ipc()
+        .kernel
+        .sync
         .section_handle(child_handle)
         .expect("the child names the section")
         .section
@@ -168,18 +170,24 @@ fn a_read_only_section_refuses_a_write_request() {
     let name = format!("wie-xproc-readonly-{}", std::process::id());
     let (section, _created) = crate::ipc::create_named_section(&name, 1024).expect("section");
     let parent_handle = parent
-        .ipc()
+        .kernel
+        .sync
         .open_section(section, crate::ipc::SECTION_READ_ACCESS);
 
     let described = xproc::describe(&mut parent, parent_handle).expect("describe");
     // `DuplicateHandle` is how a guest probes a section handle's rights: asking
     // for `SECTION_MAP_WRITE` on a read-only section must be refused, and the
     // refusal is `ERROR_ACCESS_DENIED`.
-    let refused = xproc::insert(&mut child, &described, crate::ipc::SECTION_MAP_WRITE, false);
+    let refused = xproc::insert(
+        &mut child,
+        described.clone(),
+        crate::ipc::SECTION_MAP_WRITE,
+        false,
+    );
     assert_eq!(refused, Err(5), "ERROR_ACCESS_DENIED");
     // The same request the handle does grant still works.
     assert!(
-        xproc::insert(&mut child, &described, 0, true).is_ok(),
+        xproc::insert(&mut child, described.clone(), 0, true).is_ok(),
         "same-access duplication of the same handle"
     );
 }
@@ -191,8 +199,8 @@ fn a_process_handle_duplicated_across_sessions_names_one_process() {
     let (parent_handle, object) = parent.kernel.sync.register_process(pid);
 
     let described = xproc::describe(&mut parent, parent_handle).expect("describe a process");
-    assert!(matches!(described, Duplicable::Process(_)));
-    let child_handle = xproc::insert(&mut child, &described, 0, false).expect("insert");
+    assert!(matches!(described, KernelObject::Process(_)));
+    let child_handle = xproc::insert(&mut child, described.clone(), 0, false).expect("insert");
 
     let child_object = child
         .kernel
@@ -209,11 +217,11 @@ fn inherited_copies_are_marked_for_the_targets_own_children() {
     let (parent_handle, _object) = parent.kernel.sync.register_event(true, false);
     let described = xproc::describe(&mut parent, parent_handle).expect("describe");
 
-    let plain = xproc::insert(&mut child, &described, 0, false).expect("insert");
-    assert!(!child.ipc().is_inheritable(plain));
-    let inheritable = xproc::insert(&mut child, &described, 0, true).expect("insert");
+    let plain = xproc::insert(&mut child, described.clone(), 0, false).expect("insert");
+    assert!(!child.kernel.sync.is_inheritable(plain));
+    let inheritable = xproc::insert(&mut child, described.clone(), 0, true).expect("insert");
     assert!(
-        child.ipc().is_inheritable(inheritable),
+        child.kernel.sync.is_inheritable(inheritable),
         "bInheritHandle marks the copy in the TARGET session"
     );
 }
@@ -223,7 +231,7 @@ fn duplicate_close_source_removes_the_source_and_keeps_the_copy() {
     let (_engine, mut parent, mut child) = engine_and_two_states();
     let (parent_handle, _object) = parent.kernel.sync.register_event(true, true);
     let described = xproc::describe(&mut parent, parent_handle).expect("describe");
-    let child_handle = xproc::insert(&mut child, &described, 0, false).expect("insert");
+    let child_handle = xproc::insert(&mut child, described.clone(), 0, false).expect("insert");
 
     assert!(
         xproc::close_source(&mut parent, parent_handle),
@@ -236,6 +244,26 @@ fn duplicate_close_source_removes_the_source_and_keeps_the_copy() {
     );
 }
 
+/// A program that sends a child's output to a file marks the file's handle and
+/// starts the child with `bInheritHandles`.
+#[test]
+fn a_marked_file_is_inherited_under_its_value() {
+    let (_engine, mut parent, mut child) = engine_and_two_states();
+    let host = std::env::temp_dir().join(format!("wie-inherit-file-{}", std::process::id()));
+    std::fs::write(&host, b"").expect("seed the host file");
+    crate::kernel32::mount_host_file(&mut parent, "C:\\out.log", &host).expect("mount");
+    let handle = crate::kernel32::open_guest_path(&mut parent, "C:\\out.log").expect("open");
+    assert!(parent.kernel.sync.inherited_handles().is_empty());
+
+    parent.kernel.sync.set_inheritable(handle, true);
+    let inherited = parent.kernel.sync.inherited_handles();
+    crate::port::apply_inherited_spawn(&mut child, &inherited, &crate::ipc::SpawnStdio::default());
+    let file = child.kernel.sync.file_mut(handle).expect("inherited file");
+    file.write_at(0, b"from the child").expect("write");
+    assert_eq!(std::fs::read(&host).expect("read"), b"from the child");
+    std::fs::remove_file(&host).expect("clean up");
+}
+
 #[test]
 fn a_file_crosses_and_stays_shared() {
     let (_engine, mut parent, mut child) = engine_and_two_states();
@@ -245,15 +273,15 @@ fn a_file_crosses_and_stays_shared() {
     let source = crate::kernel32::open_guest_path(&mut parent, "C:\\shared.bin").expect("open");
 
     let described = xproc::describe(&mut parent, source).expect("describe a file");
-    let copy = xproc::insert(&mut child, &described, 0, false).expect("insert");
+    let copy = xproc::insert(&mut child, described.clone(), 0, false).expect("insert");
 
-    let written = parent.file_io.open_files.get_mut(&source).expect("source");
+    let written = parent.kernel.sync.file_mut(source).expect("source");
     written.write_at(3, b"er").expect("write");
-    let copied = &child.file_io.open_files[&copy];
+    let copied = child.kernel.sync.file(copy).expect("open file");
     assert_eq!(copied.handle, copy);
     assert_eq!(copied.contents().expect("read"), b"older");
     assert!(xproc::close_source(&mut parent, source));
-    assert!(!parent.file_io.open_files.contains_key(&source));
+    assert!(parent.kernel.sync.file(source).is_none());
     std::fs::remove_file(&host).expect("remove the host file");
 }
 
@@ -342,7 +370,7 @@ fn duplicate_handle_into_a_child_defers_to_the_runtime() {
     // What the runtime does: describe under the parent's lock, insert under the
     // child's, then answer the slot.
     let described = xproc::describe(&mut parent, event_handle).expect("describe");
-    let child_handle = xproc::insert(&mut child, &described, 0, false).expect("insert");
+    let child_handle = xproc::insert(&mut child, described.clone(), 0, false).expect("insert");
     assert!(
         parent
             .window_state()
