@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::Template;
-use crate::a64::{Constant, Source};
+use crate::a64::Source;
 
 const MAGIC: [u8; 8] = *b"WIEUNIT1";
 const HEADER_BYTES: usize = 56;
@@ -285,7 +285,6 @@ fn encode(unit: &Template, out: &mut Vec<u8>) {
         unit.words.len(),
         unit.entries.len(),
         unit.stubs.len(),
-        unit.slot_words.len(),
         runs.len(),
         bytes.len(),
     ] {
@@ -300,16 +299,6 @@ fn encode(unit: &Template, out: &mut Vec<u8>) {
         out.extend_from_slice(&ip.to_le_bytes());
         out.extend_from_slice(&(stub as u64).to_le_bytes());
     }
-    for &(word, constant) in &unit.slot_words {
-        let (kind, value) = match constant {
-            Constant::Value(value) => (0, value),
-            Constant::Table => (1, 0),
-            Constant::YmmHi => (2, 0),
-        };
-        for number in [word as u64, kind, value] {
-            out.extend_from_slice(&number.to_le_bytes());
-        }
-    }
     for &(at, len) in runs {
         out.extend_from_slice(&at.to_le_bytes());
         out.extend_from_slice(&u64::from(len).to_le_bytes());
@@ -323,7 +312,6 @@ fn decode(record: &[u8]) -> Option<Template> {
     let words = from.u32()?;
     let entries = from.u32()?;
     let stubs = from.u32()?;
-    let slots = from.u32()?;
     let runs = from.u32()?;
     let bytes = from.u32()?;
     Some(Template {
@@ -340,17 +328,6 @@ fn decode(record: &[u8]) -> Option<Template> {
                 (low_u64(b), low_u64(&b[8..]) as usize)
             })?
             .collect(),
-        slot_words: from
-            .many(slots, |b: &[u8; 24]| {
-                let constant = match low_u64(&b[8..]) {
-                    0 => Constant::Value(low_u64(&b[16..])),
-                    1 => Constant::Table,
-                    2 => Constant::YmmHi,
-                    _ => return None,
-                };
-                Some((low_u64(b) as usize, constant))
-            })?
-            .collect::<Option<_>>()?,
         source: Source::from_parts(
             from.many(runs, |b: &[u8; 16]| (low_u64(b), low_u64(&b[8..]) as u32))?
                 .collect(),
@@ -435,8 +412,8 @@ mod tests {
         build: [7; 16],
         cpu: 3,
     };
-    /// `vaddps ymm0, ymm1, ymm2; call +0x100; ret`: a per-vCPU constant and a
-    /// stub.
+    /// `vaddps ymm0, ymm1, ymm2; call +0x100; ret`: a load of the `ymm`
+    /// page's address and a stub.
     const CODE: [u8; 10] = [0xc5, 0xf4, 0x58, 0xc2, 0xe8, 0, 1, 0, 0, 0xc3];
 
     fn unit(entry: u64) -> Arc<Template> {
@@ -457,7 +434,7 @@ mod tests {
     fn a_unit_comes_back_as_it_was_written() {
         let path = scratch("round-trip");
         let (low, high) = (unit(0x1000), unit(0x7fff_0000_1000));
-        assert!(!low.slot_words.is_empty() && !low.stubs.is_empty());
+        assert!(!low.stubs.is_empty());
         write(&path, WRITER, &[Arc::clone(&high), Arc::clone(&low)], None).expect("write");
         let file = UnitFile::open(&path, WRITER).expect("open");
         for unit in [&low, &high] {

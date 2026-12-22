@@ -1,10 +1,10 @@
-//! The units this process has translated, for every vCPU to place.
+//! The units this process has translated, for every guest process to place.
 //!
-//! Each vCPU runs its own code cache, and most of what one translates another
-//! one translated before, or this one did before its cache recycled the words.
-//! A [`Template`] is a unit that names no vCPU, no guest process and no cache
-//! position, so placing it again costs a copy. Guest processes share the store
-//! too: they run the same images at the same addresses, and one that has other
+//! The threads of a guest process run one code cache ([`super::cache`]), so a
+//! unit is placed once for all of them. Guest processes each have their own, and
+//! run the same images at the same addresses. A [`Template`] names no vCPU, no
+//! guest process and no cache position, so the next process, or this one after
+//! its cache reused the words, places it with a copy. A process that has other
 //! code at an address finds that out by the comparison below.
 //!
 //! # A stored unit is only a guess
@@ -25,9 +25,8 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use foldhash::HashMap;
-use smallvec::SmallVec;
 
-use crate::a64::{Constant, Source, Unit};
+use crate::a64::{Source, Unit};
 use crate::mem::PAGE_SIZE;
 use file::{UnitFile, Writer};
 
@@ -45,7 +44,7 @@ const WORTH_SAVING: usize = 2000;
 const FIRST_SAVE: Duration = Duration::from_secs(10);
 const LAST_SAVE: Duration = Duration::from_secs(640);
 
-/// A unit any vCPU can place.
+/// A unit any guest process can place.
 pub(super) struct Template {
     entry: u64,
     words: Box<[u32]>,
@@ -53,7 +52,6 @@ pub(super) struct Template {
     entries: Box<[(i32, u32)]>,
     span: (u64, u64),
     stubs: Box<[(u64, usize)]>,
-    slot_words: SmallVec<[(usize, Constant); 2]>,
     source: Source,
     /// Decoded from a mapped PE image, which the next run maps again. What a
     /// guest JIT wrote is worth nothing then.
@@ -82,7 +80,6 @@ impl Template {
             entries,
             span: unit.span,
             stubs: unit.patch_sites.into_vec().into(),
-            slot_words: unit.slot_words,
             source: unit.source,
             image: false,
             saved: AtomicBool::new(false),
@@ -118,23 +115,6 @@ impl Template {
 
     pub(super) fn code(&self) -> &[u32] {
         &self.words
-    }
-
-    /// The constants that belong to the vCPU: word, and value for one that has
-    /// its lookup table and its `ymm` page at these addresses.
-    pub(super) fn constants(
-        &self,
-        table: u64,
-        ymm_hi: u64,
-    ) -> impl Iterator<Item = (usize, u64)> + '_ {
-        self.slot_words.iter().map(move |&(word, constant)| {
-            let value = match constant {
-                Constant::Table => table,
-                Constant::YmmHi => ymm_hi,
-                Constant::Value(value) => value,
-            };
-            (word, value)
-        })
     }
 
     /// The guest bytes it was decoded from, `[first, end)`: [`Unit::span`].
@@ -175,19 +155,12 @@ impl Template {
         self.entry.wrapping_add_signed(i64::from(offset))
     }
 
-    /// The unit at word `at` of a cache whose vCPU has its lookup table and its
-    /// `ymm` page at these addresses, as the translator would have made it.
+    /// The unit at word `at` of a cache, as the translator would have made it.
     #[cfg(test)]
-    fn place(&self, at: usize, table: u64, ymm_hi: u64) -> Unit {
+    fn place(&self, at: usize) -> Unit {
         debug_assert!(at.is_multiple_of(2), "the pool is aligned to the unit");
-        let mut code = self.words.to_vec();
-        for (word, value) in self.constants(table, ymm_hi) {
-            if let Some(slot) = code.get_mut(word..word + 2) {
-                slot.copy_from_slice(&[value as u32, (value >> 32) as u32]);
-            }
-        }
         Unit {
-            code,
+            code: self.words.to_vec(),
             entries: self.entries(at).collect(),
             span: self.span,
             patch_sites: self.stubs(at).collect(),
@@ -427,21 +400,14 @@ mod tests {
     /// there itself.
     #[test]
     fn a_placed_template_is_the_unit_translated_in_place() {
-        // `vaddps ymm0, ymm1, ymm2; call rax; ret`: both per-vCPU constants and
-        // a return address in the pool, and no stub, which a shared unit spells
-        // differently.
+        // `vaddps ymm0, ymm1, ymm2; call rax; ret`: the vCPU's `ymm` page, the
+        // table and a return address in the pool, and no stub, which a shared
+        // unit spells differently.
         let code = [0xc5, 0xf4, 0x58, 0xc2, 0xff, 0xd0, 0xc3];
-        let (entry, at, table, ymm) = (
-            0x14_0000_1000,
-            6,
-            0xffff_0000_1234_0000,
-            0xffff_0000_5678_0000,
-        );
+        let (entry, at) = (0x14_0000_1000, 6);
         let template = Template::new(entry, translated(&code, entry)).expect("in range");
-        assert_eq!(template.slot_words.len(), 2);
-        let placed = template.place(at, table, ymm);
-        let mut native =
-            crate::a64::translate(&code, entry, entry, at, table, ymm, &|_| None).expect("unit");
+        let placed = template.place(at);
+        let mut native = crate::a64::translate(&code, entry, entry, at, &|_| None).expect("unit");
         native
             .code
             .resize(placed.code.len(), placed.code.last().copied().unwrap_or(0));
@@ -456,7 +422,7 @@ mod tests {
         // `call +0x100`, whose callee is no part of the unit.
         let code = [0xe8, 0, 1, 0, 0, 0xc3];
         let template = Template::new(0x1000, translated(&code, 0x1000)).expect("in range");
-        let (home, moved) = (template.place(0, 0, 0), template.place(6, 0, 0));
+        let (home, moved) = (template.place(0), template.place(6));
         let [(target, stub)] = home.patch_sites[..] else {
             panic!("one stub: {:?}", home.patch_sites);
         };
