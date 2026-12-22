@@ -2435,6 +2435,31 @@ mod tests {
         });
     }
 
+    /// The exit that places a unit is the only one an indirect branch to it
+    /// takes: the guest finds it in the lookup table from then on.
+    #[test]
+    fn vm_an_indirect_branch_leaves_the_guest_once() {
+        let Some(mut vm) = smc_setup() else { return };
+        // `mov rdx, target`, so many times `call rdx`, `ret`, each at a page of
+        // its own with a target nothing has reached yet.
+        let mut runs = |page: u64, calls: usize| {
+            let entry = TEST_CODE + page * 0x1000;
+            let target = entry + 0x800;
+            vm.mem_write(target, &stub_code(3)).expect("write");
+            let mut code = vec![0x48, 0xc7, 0xc2];
+            code.extend(&target.to_le_bytes()[..4]);
+            code.extend([0xff, 0xd2].repeat(calls));
+            code.push(0xc3);
+            vm.mem_write(entry, &code).expect("write");
+            let before = vm.vm.cost.runs;
+            assert_eq!(run_guest(&mut vm, entry), 3);
+            vm.vm.cost.runs - before
+        };
+        // The first one faults its stack in as well.
+        let _warm = runs(0, 1);
+        assert_eq!(runs(1, 1), runs(2, 5));
+    }
+
     /// Run `ctx`'s program on both engines and return the register files.
     ///
     /// Preemption is switched off for the process first. These tests compare the
