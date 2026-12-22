@@ -237,10 +237,9 @@ run_suite() {
     "suspended_spawn_child_fs.exe"
     # Live-shared-section child half, driven by xproc_share_fs.
     "xproc_share_child_fs.exe"
-    # Instruction-gap targets: forms the backends do not run yet, each check
-    # printing its line. Run one by name (`run-micro-suite.sh exe cpu_rare_x87`);
-    # drop its entry here once it exits 0.
-    "cpu_rare_int.exe" "cpu_rare_sys.exe" "cpu_rare_x87.exe" "cpu_rare_simd.exe"
+    # Stops at line 147: `fild`/`fistp` of a 64-bit integer past 2^53. An x87
+    # register is a double here, which has no room for it.
+    "cpu_rare_x87.exe"
   )
   if [[ -n "${WIE_SKIP_LONG_LOOP:-}" ]]; then
     SKIP_EXES+=("long_loop.exe")
