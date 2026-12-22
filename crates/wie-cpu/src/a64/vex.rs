@@ -30,7 +30,7 @@ use iced_x86::{Code, EncodingKind, Instruction, Mnemonic, OpKind, Register};
 
 use super::asm;
 use super::flags::LiveFlags;
-use super::translate::{ADDR, Emitter, TranslateError, XmmAlias, unsupported};
+use super::translate::{ADDR, Constant, Emitter, TranslateError, XmmAlias, unsupported};
 
 /// Scratch NEON registers for the upper-half pass: the destination (preloaded
 /// with the first source) and the second source. The legacy lowerings own
@@ -55,7 +55,7 @@ fn legacy_codes() -> &'static HashMap<String, Code> {
 
 /// The legacy twin of a VEX instruction, and whether the VEX form has a source
 /// operand the twin lacks.
-fn legacy_form(instr: &Instruction) -> Option<(Code, bool)> {
+pub(crate) fn legacy_form(instr: &Instruction) -> Option<(Code, bool)> {
     let name = format!("{:?}", instr.code());
     let rest = name.strip_prefix("VEX_V")?;
     // `ymm` forms take their twin from the same op on `xmm`: the high pass
@@ -235,6 +235,23 @@ fn per_lane(mnemonic: Mnemonic) -> bool {
             | M::Vpacksswb
             | M::Vpackusdw
             | M::Vpackuswb
+            | M::Vaddsubps
+            | M::Vaddsubpd
+            | M::Vhaddps
+            | M::Vhaddpd
+            | M::Vhsubps
+            | M::Vhsubpd
+            | M::Vphaddw
+            | M::Vphaddd
+            | M::Vphaddsw
+            | M::Vphsubw
+            | M::Vphsubd
+            | M::Vphsubsw
+            | M::Vpsignb
+            | M::Vpsignw
+            | M::Vpsignd
+            | M::Vpmaddubsw
+            | M::Vpmulhrsw
     )
 }
 
@@ -259,6 +276,30 @@ fn verified(mnemonic: Mnemonic) -> bool {
             | M::Vaddps
             | M::Vaddsd
             | M::Vaddss
+            | M::Vaddsubpd
+            | M::Vaddsubps
+            | M::Vaesdec
+            | M::Vaesdeclast
+            | M::Vaesenc
+            | M::Vaesenclast
+            | M::Vaesimc
+            | M::Vextractps
+            | M::Vhaddpd
+            | M::Vhaddps
+            | M::Vhsubpd
+            | M::Vhsubps
+            | M::Vinsertps
+            | M::Vphaddd
+            | M::Vphaddsw
+            | M::Vphaddw
+            | M::Vphsubd
+            | M::Vphsubsw
+            | M::Vphsubw
+            | M::Vpmaddubsw
+            | M::Vpmulhrsw
+            | M::Vpsignb
+            | M::Vpsignd
+            | M::Vpsignw
             | M::Vandnpd
             | M::Vandnps
             | M::Vandpd
@@ -507,7 +548,7 @@ enum Half {
 impl Emitter {
     /// `ymm_hi` page address into [`ADDR`].
     pub(super) fn ymm_page(&mut self) {
-        self.literal(self.ymm_hi, ADDR);
+        self.constant(Constant::YmmHi, ADDR);
     }
 
     /// `ldr`/`str q<reg>, [ADDR, #16 * index]`, the page's slot for `ymm<index>`.

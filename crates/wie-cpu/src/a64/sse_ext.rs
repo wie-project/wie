@@ -59,6 +59,8 @@ const SQXTUN2_8H: u32 = 0x6E61_2800;
 const SXTL_8H: u32 = 0x0F08_A400;
 const SXTL_4S: u32 = 0x0F10_A400;
 const UXTL_8H: u32 = 0x2F08_A400;
+const SXTL2_8H: u32 = 0x4F08_A400;
+const UXTL2_8H: u32 = 0x6F08_A400;
 const UXTL_4S: u32 = 0x2F10_A400;
 const UXTL_2D: u32 = 0x2F20_A400;
 const BSL_16B: u32 = 0x6E60_1C00;
@@ -301,6 +303,23 @@ impl Emitter {
                 self.op(asm::vector_and(SCRATCH, SCRATCH, TEMP));
                 self.op(asm::vector_and(WORK, WORK, rd));
                 self.op(asm::vector_orr(rd, SCRATCH, WORK));
+            }
+            M::Pmaddubsw => {
+                let rd = xmm_reg(instr, 0)?;
+                let src = self.ext_vec_op(instr, 1, 16)?;
+                // Unsigned bytes of the destination by signed ones of the
+                // source: each product fits sixteen bits, and only the sum of a
+                // pair can saturate.
+                self.op(two(UXTL_8H, SCRATCH, rd));
+                self.op(two(SXTL_8H, WORK, src));
+                self.op(three(neon::MUL8H, SCRATCH, SCRATCH, WORK));
+                // The source may be the destination, so it is read out first.
+                self.op(two(SXTL2_8H, WORK, src));
+                self.op(two(UXTL2_8H, rd, rd));
+                self.op(three(neon::MUL8H, rd, rd, WORK));
+                self.op(three(neon::UZP2_8H, WORK, SCRATCH, rd));
+                self.op(three(UZP1_8H, rd, SCRATCH, rd));
+                self.op(three(neon::SQADD8H, rd, rd, WORK));
             }
             M::Pmulhrsw => {
                 let rd = xmm_reg(instr, 0)?;
