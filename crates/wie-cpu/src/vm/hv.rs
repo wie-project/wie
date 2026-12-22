@@ -4,7 +4,7 @@
 //! process's single hypervisor VM — see [`crate::vm::space`]) and its guest
 //! threads join it with [`Vm::attach`]. What the vCPUs of one session share is
 //! [`VmShared`], the per-session half of the machine: its arenas, its stage-1
-//! tables, its vCPU slots and its translation-drop log.
+//! tables, its vCPU slots and its code cache.
 //!
 //! The lower half of the address space is the guest's, in 4 KiB pages: a
 //! [`crate::vm::Mirror`] fills it for an engine, [`Vm::map_flat`] and
@@ -27,9 +27,10 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use super::cache::CodeCache;
 use super::counters::TranslationCounters;
 use super::mirror::Mirror;
 use super::space;
@@ -59,39 +60,34 @@ pub(crate) const HOST_WINDOW: u64 = 64 << 30;
 
 /// Virtual base of the translator's half.
 const UPPER: u64 = 0xFFFF_8000_0000_0000;
-/// Room for every slot's regions: the per-slot areas below the code cache, then
-/// a code cache for every slot. Anonymous memory, so an unused slot costs
-/// address space only — a slot maps its cache when its vCPU comes up, and never
-/// touches the words of one that did not.
-const UPPER_SIZE: u64 = (CODE_BASE + SLOTS as u64 * CODE_STRIDE).next_multiple_of(1 << 20);
+/// Room for the lookup table, every slot's regions and the code cache. Anonymous
+/// memory, so an unused slot costs address space only.
+const UPPER_SIZE: u64 = (CODE_BASE + CODE_SIZE).next_multiple_of(1 << 20);
 const VECTORS: u64 = 0;
-/// vCPUs the machine can host, one per thread: each has its own code cache,
-/// lookup table, vector area and shadow stack, because all four hold addresses
-/// that belong to that vCPU's translations.
+/// vCPUs the machine can host, one per thread: each has its own vector area,
+/// `ymm` page and shadow stack.
 /// 64 is what Hypervisor.framework allows on current Apple cores; a guest thread
 /// past that, or past what the host allows, runs interpreted.
 pub const SLOTS: u32 = 64;
 
-/// Per-slot strides. The lookup table is fixed at `2^TABLE_BITS` 16-byte slots
-/// by the emitted lookup, so it cannot be shrunk per vCPU; a shadow frame is 16
-/// bytes, so 256 KiB less its guard page is a deep stack.
-const TABLE_STRIDE: u64 = 1 << 20;
+/// The lookup table is fixed at `2^TABLE_BITS` 16-byte slots by the emitted
+/// lookup.
+const TABLE_SIZE: u64 = 16 << crate::a64::TABLE_BITS;
+/// A shadow frame is 16 bytes, so 256 KiB less its guard page is a deep stack.
 const SHADOW_STRIDE: u64 = 0x4_0000;
 /// The unmapped bottom of each shadow stack. A push past the end faults there
 /// instead of landing in the next slot's live pairs, and so does a `ret` past
 /// the sentinel of the slot below.
 const SHADOW_GUARD: u64 = 0x1000;
-/// One vCPU's code cache. Sized for a working set that does not have to be
-/// flushed at every overflow: a segment is a 64th of it, so a recycle costs
-/// what fits in L2 rather than the whole cache. A VSCodium renderer translated
-/// its units five times over in half of this; twice this saved it little more.
-const CODE_STRIDE: u64 = 32 << 20;
+/// The session's code cache: as far as a `b` reaches, so that every unit can
+/// branch straight into every other one. Memory is only behind what was used.
+const CODE_SIZE: u64 = 128 << 20;
 
-/// Where each per-slot region starts, in the upper window. The vectors page
-/// stays shared: it is read-only and identical for every vCPU.
+/// Where each region starts, in the upper window. The vectors page, the lookup
+/// table and the code cache are the session's, the others have one part a slot.
 const VECTOR_BASE: u64 = 0x1000;
-const TABLE_BASE: u64 = 0x10_0000;
-const SHADOW_BASE: u64 = TABLE_BASE + SLOTS as u64 * TABLE_STRIDE;
+const TABLE_BASE: u64 = crate::a64::LOOKUP_TABLE - UPPER;
+const SHADOW_BASE: u64 = TABLE_BASE + TABLE_SIZE;
 /// One unmapped page before the code cache: a `ret` past the last slot's
 /// sentinel walks *up*, and without it that walk reads instruction words as
 /// saved pairs (`recursion past the shadow stack` caught it).
@@ -103,7 +99,7 @@ const CODE_BASE: u64 = SHADOW_BASE + SLOTS as u64 * SHADOW_STRIDE + 0x1000;
 const YMM_BASE: u64 = VECTOR_BASE + SLOTS as u64 * 0x1000;
 const YMM_STRIDE: u64 = 0x1000;
 const _: () = assert!(YMM_BASE + SLOTS as u64 * YMM_STRIDE <= TABLE_BASE);
-const _: () = assert!(CODE_BASE + SLOTS as u64 * CODE_STRIDE <= UPPER_SIZE);
+const _: () = assert!(CODE_BASE + CODE_SIZE <= UPPER_SIZE);
 const _: () = assert!(MEM_SIZE + PHYSICAL_SIZE <= IMAGE_IPA);
 const _: () = assert!(IMAGE_IPA + IMAGE_WINDOW <= HOST_IPA);
 const _: () = assert!(HOST_IPA + HOST_WINDOW <= 1 << 40);
@@ -189,7 +185,7 @@ const SHOOT_DOWN_WAIT: Duration = Duration::from_secs(1);
 const SHOOT_DOWN_REKICK: Duration = Duration::from_micros(200);
 /// A peer thread called `hv_vcpus_exit` on this vCPU: it stopped at an
 /// instruction boundary, mid-unit, so its owner can apply the invalidation the
-/// kick is about ([`Vm::kick_peers`]).
+/// kick is about ([`Vm::wait_code_drop`]).
 const EXIT_REASON_CANCELED: u32 = 0;
 /// How many `hv_vcpus_exit` handles one kick can carry.
 const KICK_BATCH: usize = SLOTS as usize;
@@ -212,6 +208,8 @@ const MAIR_EL1: u16 = 0xc510;
 const VBAR_EL1: u16 = 0xc600;
 const SP_EL1: u16 = 0xe208;
 const SP_EL0: u16 = 0xc208;
+/// Where translated code reads the address of its vCPU's `ymm` page.
+const TPIDR_EL0: u16 = 0xde82;
 const FAULT_HVC: u64 = 0xfe;
 
 /// Guest code runs at EL0 (`WIE_VM_EL0=1`), which is the only free form of the
@@ -220,9 +218,9 @@ const FAULT_HVC: u64 = 0xfe;
 /// lookup table or the shadow stack, for every access size and for SIMD as well,
 /// at no cost in the translation. The three things translated code must still
 /// reach are mapped EL0 too — the table read-only, the cache read-only and
-/// executable, the shadow stack and the `ymm` upper-half page read-write — so what this takes away from a guest
-/// is exactly the addresses it has no business naming: the vectors and the
-/// per-vCPU vector area stay EL1.
+/// executable, the shadow stack and the `ymm` upper-half page read-write — so
+/// what this takes away from a guest is exactly the addresses it has no business
+/// naming: the vectors and the per-vCPU vector area stay EL1.
 #[must_use]
 pub fn el0() -> bool {
     crate::a64::el0_guest()
@@ -277,6 +275,15 @@ unsafe extern "C" {
     fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
     fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+}
+
+/// Make the `len` bytes of instructions at `start` fetchable by every vCPU.
+///
+/// # Safety
+/// They are mapped.
+pub(super) unsafe fn flush_code(start: *mut c_void, len: usize) {
+    // SAFETY: the caller's promise.
+    unsafe { sys_icache_invalidate(start, len) }
 }
 
 /// Let every other thread go before this one.
@@ -577,32 +584,11 @@ pub enum Exit {
     /// slice and resume it later.
     Slice,
     /// A peer thread invalidated guest code and kicked this vCPU out of its run
-    /// ([`Vm::kick_peers`]). Parked on the next instruction of translated code,
+    /// ([`Vm::wait_code_drop`]). Parked on the next instruction of translated code,
     /// like [`Exit::Slice`], but the point is the invalidation: the owner drops
     /// what the kick is about before it runs anything else.
     Kicked,
 }
-
-/// What a vCPU told its peers about guest code bytes that may have changed.
-#[derive(Clone)]
-pub(crate) enum CodeDrop {
-    /// Every translation: the whole cache went.
-    All,
-    /// The bytes of each guest range may have changed.
-    Ranges(Vec<(u64, u64)>),
-}
-
-/// Events a peer that last saw generation `seen` applies, or `None` when its
-/// cache cannot be brought up to date from the log and it has to drop
-/// everything.
-pub(crate) type CodeDrops = Vec<(u64, CodeDrop)>;
-
-/// How many invalidation events the log keeps. A peer that falls further
-/// behind than this — it would have to stall across this many drops — gives
-/// up the log and drops its whole cache, which is what it did before the log
-/// existed. VSCodium's renderer makes about a thousand in half a minute, in
-/// bursts, and a thread asleep through one falls far behind.
-const CODE_DROP_LOG: usize = 1024;
 
 /// The parts of the machine that belong to the process rather than to a thread:
 /// the stage-2 mappings, the stage-1 tables inside them, the per-slot regions,
@@ -640,11 +626,10 @@ pub struct VmShared {
     mirror: Mutex<Mirror>,
     /// Bit `n` set: slot `n` has a live vCPU.
     slots: AtomicU64,
-    /// Slot `n`'s `hv_vcpu_t`, so any thread can kick it out of its run
-    /// ([`Vm::kick_peers`]): a vCPU's translations are its own thread's to drop,
-    /// and nothing else can make that thread notice a peer's invalidation
-    /// before the end of the run it is in. A kick stays inside the session: a
-    /// child guest's code never translates into its parent's caches.
+    /// Slot `n`'s `hv_vcpu_t`, so any thread can kick it out of its run: nothing
+    /// else can make a running vCPU notice that a translation went before the
+    /// end of the run it is in. A kick stays inside the session, whose code no
+    /// other session runs.
     ///
     /// [`NO_VCPU`] marks an empty slot, not 0: the framework numbers vCPUs from
     /// 0, so the first one created — the main guest thread's — is handle 0, and
@@ -665,26 +650,11 @@ pub struct VmShared {
     /// which executes no guest code. Read beside `running` by
     /// [`Vm::wait_code_drop`].
     code_entered: [AtomicU64; SLOTS as usize],
-    /// Bumped whenever a vCPU drops the translations of a guest address range.
-    ///
-    /// Translated code is per-vCPU and only its own thread may touch it, so a
-    /// `VirtualFree`/`VirtualProtect`/`FlushInstructionCache` on one thread
-    /// cannot reach a peer's copy — the same shoot-down `stage1` carries, kept
-    /// separate because `stage1` moves on every demand fault and a translation
-    /// drop for each of those would throw a thread's whole cache away for a
-    /// page that only just appeared. Per session (and per process for the
-    /// single-guest case, which is every run without guest children): two guest
-    /// processes have disjoint address spaces, so a drop in one names code the
-    /// other never held.
-    code: AtomicU64,
-    /// One [`CodeDrop`] per generation of `code`: what changed, so a peer can
-    /// drop only the translations the change names instead of everything it
-    /// holds. Appended under the lock before the bump, so a peer that observes
-    /// the bump observes the event that goes with it.
-    drops: Mutex<Vec<(u64, CodeDrop)>>,
+    /// Every translation of the session.
+    pub(super) cache: CodeCache,
     /// What translating costs this session; `None` without a profile.
     pub(super) counters: Option<Arc<TranslationCounters>>,
-    /// The units the process's vCPUs translated, for each other to place.
+    /// The units the process translated, for each guest process to place.
     pub(super) store: &'static TranslationStore,
 }
 
@@ -747,7 +717,13 @@ impl VmShared {
         let machine = space::machine()?;
         let ipa_base = machine.alloc_span()?;
         match Self::map_arenas(Arc::clone(&machine), ipa_base) {
-            Ok(shared) => Ok(Arc::new(shared)),
+            Ok(shared) => {
+                let shared = Arc::new(shared);
+                let mut sessions = crate::lock::lock_unpoisoned(&SESSIONS);
+                sessions.retain(|session| session.strong_count() > 0);
+                sessions.push(Arc::downgrade(&shared));
+                Ok(shared)
+            }
             Err(e) => {
                 machine.free_span(ipa_base);
                 Err(e)
@@ -757,11 +733,22 @@ impl VmShared {
 
     fn map_arenas(machine: Arc<space::Machine>, ipa_base: u64) -> Result<Self, String> {
         let ipa = |at: u64| ipa_base + at;
+        let upper = Region::map(ipa(MEM_SIZE), PHYSICAL_SIZE)?;
+        // SAFETY: both are parts of `upper`, which goes with the cache, and
+        // which nothing else in this module writes there while an engine runs.
+        let cache = unsafe {
+            CodeCache::new(
+                upper.bytes().add(CODE_BASE as usize).cast(),
+                UPPER + CODE_BASE,
+                (CODE_SIZE / 4) as usize,
+                upper.bytes().add(TABLE_BASE as usize).cast(),
+            )
+        };
         Ok(Self {
             machine,
             ipa_base,
             guest: Region::map(ipa(0), MEM_SIZE)?,
-            upper: Region::map(ipa(MEM_SIZE), PHYSICAL_SIZE)?,
+            upper,
             image: Region::map(ipa(IMAGE_IPA), IMAGE_WINDOW)?,
             next_lower_table: AtomicU64::new(LOWER_TABLES + 0x1000),
             next_image_page: AtomicU64::new(0),
@@ -772,8 +759,7 @@ impl VmShared {
             stage1: AtomicU64::new(0),
             running: std::array::from_fn(|_| AtomicU64::new(NOT_RUNNING)),
             code_entered: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
-            code: AtomicU64::new(0),
-            drops: Mutex::new(Vec::new()),
+            cache,
             counters: TranslationCounters::open(),
             store: TranslationStore::shared(),
         })
@@ -800,59 +786,30 @@ impl VmShared {
         pa - ipa_base - MEM_SIZE
     }
 
-    /// Publish a translation drop and kick `kick_mask`'s vCPUs out of their run.
-    ///
-    /// The event joins the log before the generation bump, both under the log
-    /// lock, so a peer that observes the bump also observes the event the bump
-    /// is about. Release on the bump pairs with the Acquire in
-    /// [`Vm::code_generation`]: a thread that observes it must also observe the
-    /// bytes the event is about.
-    fn publish_drop(&self, drop: CodeDrop, kick_mask: u64) -> u64 {
-        if let Some(counters) = &self.counters {
-            counters.code_drop();
-        }
-        let generation = {
-            let mut log = crate::lock::lock_unpoisoned(&self.drops);
-            let generation = self.code.load(Ordering::Relaxed) + 1;
-            log.push((generation, drop));
-            let stale = log.len().saturating_sub(CODE_DROP_LOG);
-            log.drain(..stale);
-            // SeqCst: the store half of the pair `Vm::resume` loads after it
-            // publishes `running` ([`Vm::wait_code_drop`]).
-            self.code.fetch_add(1, Ordering::SeqCst);
-            generation
-        };
-        // A peer inside one run of translated code would otherwise keep running
-        // what this drop names until the run ends, which is a slice deadline
-        // away — or never, on a host whose timer registers are missing.
-        self.kick_slots(kick_mask);
-        generation
-    }
-
-    /// Publish that the guest bytes of `[start, end)` may have changed, from a
+    /// Say that the guest bytes of `[start, end)` may have changed, from a
     /// thread that owns no vCPU of this session.
     ///
     /// A cross-process `WriteProcessMemory`/`VirtualProtectEx` runs on the
-    /// caller's thread against the target's [`crate::GuestMemory`], so the
-    /// target's own engines never see the write go past them: without this the
-    /// page's translations keep running the bytes that were replaced, which for
-    /// a sandbox patching its child's `ntdll` stub means the interceptor is
-    /// never entered. The caller cannot drop a translation — that is each
-    /// vCPU's own thread — so it publishes the range and kicks every live vCPU,
-    /// and each of them applies the drop through its own `catch_up` before it
-    /// runs another unit.
-    ///
-    /// A writer that names an empty range has nothing to invalidate.
-    pub fn publish_code_written(&self, start: u64, end: u64) -> u64 {
-        if end <= start {
-            return self.code.load(Ordering::Acquire);
+    /// caller's thread against the target's [`crate::GuestMemory`], so nothing
+    /// stops it on its way: without this the translations of the range keep
+    /// running the bytes that were replaced, which for a sandbox patching its
+    /// child's `ntdll` stub means the interceptor is never entered.
+    pub fn publish_code_written(&self, start: u64, end: u64) {
+        if self.drop_code(start, end).is_some() {
+            self.kick_slots(!0);
         }
-        self.publish_drop(CodeDrop::Ranges(vec![(start, end)]), !0)
+    }
+
+    /// [`CodeCache::drop_range`], counted.
+    pub(super) fn drop_code(&self, start: u64, end: u64) -> Option<u64> {
+        if let Some(counters) = &self.counters {
+            counters.code_drop();
+        }
+        self.cache.drop_range(start, end)
     }
 
     /// Stop every vCPU whose slot bit is set in `kick_mask` at its next
-    /// instruction boundary, so its owner applies a translation drop before it
-    /// runs any more of what the drop names ([`Exit::Kicked`]).
+    /// instruction boundary ([`Exit::Kicked`]).
     ///
     /// An unresponsive handle (the vCPU went away under us) is not an error:
     /// the slot bit is what says it was alive, and the translation drop is
@@ -933,6 +890,17 @@ impl Drop for VmShared {
 unsafe impl Send for VmShared {}
 unsafe impl Sync for VmShared {}
 
+/// The sessions that are open, for [`code_cache_bytes`].
+static SESSIONS: Mutex<Vec<Weak<VmShared>>> = Mutex::new(Vec::new());
+
+/// Memory the code caches of every open session take, and their maps.
+pub(super) fn code_cache_bytes() -> (usize, usize) {
+    let sessions = crate::lock::lock_unpoisoned(&SESSIONS).clone();
+    let open = sessions.iter().filter_map(Weak::upgrade);
+    open.map(|session| session.cache.footprint())
+        .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1))
+}
+
 /// Take a free slot, or `None` when the machine is full.
 fn take_slot(slots: &AtomicU64) -> Option<u32> {
     let mut current = slots.load(Ordering::Acquire);
@@ -968,8 +936,8 @@ pub struct Cost {
 /// One vCPU on top of the shared machine, bound to the thread that created it.
 pub struct Vm {
     shared: Arc<VmShared>,
-    /// Which of the [`SLOTS`] this vCPU is: it owns that slot's code cache,
-    /// lookup table, vector area and shadow stack.
+    /// Which of the [`SLOTS`] this vCPU is: it owns that slot's vector area,
+    /// `ymm` page and shadow stack.
     slot: u32,
     vcpu: u64,
     exit: *const ExitInfo,
@@ -1017,8 +985,7 @@ pub struct Vm {
     /// some other thread's vCPU, so [`Drop`] must not destroy or uncount it.
     created: bool,
     /// The vCPU's state while [`Vm::release_vcpu`] has given the vCPU back;
-    /// `None` while one is held. The slot (code cache, lookup table, shadow
-    /// stack) stays this `Vm`'s throughout.
+    /// `None` while one is held. The slot stays this `Vm`'s throughout.
     released: Option<Box<ReleasedVcpu>>,
 }
 
@@ -1113,7 +1080,7 @@ impl Vm {
     ///
     /// The session itself — its span of stage 2, its stage 1, its per-slot
     /// regions — already exists: what is per-vCPU is the vCPU, its system
-    /// registers and its slot's lookup table.
+    /// registers and its slot's shadow stack.
     ///
     /// # Errors
     /// All [`SLOTS`] are taken, or this thread already has a vCPU
@@ -1133,7 +1100,7 @@ impl Vm {
             slice_pending: false,
             kick_pending: false,
             stub_run: false,
-            code_seen: shared.code.load(Ordering::Acquire),
+            code_seen: shared.cache.generation(),
             unentered_kick: false,
             vtimer_offset: 0,
             cost: Cost::default(),
@@ -1142,10 +1109,15 @@ impl Vm {
             released: None,
         };
         // On failure `vm` drops here, and `Drop` releases the slot: releasing
-        // it here as well freed it twice, which can hand one slot's cache and
-        // shadow stack to two live vCPUs.
+        // it here as well freed it twice, which can hand one slot's shadow
+        // stack to two live vCPUs.
         vm.bring_up()?;
         Ok(vm)
+    }
+
+    /// The session this vCPU runs in.
+    pub(super) fn shared(&self) -> &VmShared {
+        &self.shared
     }
 
     /// The session this vCPU runs in, for a second vCPU on another thread.
@@ -1182,8 +1154,7 @@ impl Vm {
         self.adopt_vcpu()?;
         self.configure()?;
         self.map_slot();
-        // This slot's lookup table and shadow stack start empty.
-        self.reset_table();
+        // This slot's shadow stack starts empty.
         self.reset_shadow_stack()?;
         Ok(())
     }
@@ -1192,7 +1163,7 @@ impl Vm {
     fn adopt_vcpu(&mut self) -> Result<(), String> {
         LIVE_VCPUS.fetch_add(1, Ordering::AcqRel);
         self.created = true;
-        // Published last, before any code runs on it: see [`Vm::kick_peers`].
+        // Published last, before any code runs on it: see [`Vm::wait_code_drop`].
         self.shared
             .vcpus
             .get(self.slot as usize)
@@ -1202,8 +1173,8 @@ impl Vm {
     }
 
     /// The fixed system-register setup of a new vCPU, its vtimer origin and a
-    /// TLB flush. Session memory (page tables, this slot's code cache, table
-    /// and shadow stack) is not touched, so a reclaimed vCPU keeps all of it.
+    /// TLB flush. Session memory (page tables, code cache, this slot's shadow
+    /// stack) is not touched, so a reclaimed vCPU keeps all of it.
     fn configure(&mut self) -> Result<(), String> {
         self.set_sys(MAIR_EL1, 0xff)?;
         // Both halves: 48-bit, 4 KiB granule, write-back inner shareable,
@@ -1214,6 +1185,8 @@ impl Vm {
         self.set_sys(TTBR0_EL1, self.shared.upper_ipa(LOWER_TABLES))?;
         self.set_sys(TTBR1_EL1, self.shared.upper_ipa(UPPER_TABLES))?;
         self.set_sys(VBAR_EL1, UPPER + VECTORS)?;
+        let ymm = UPPER + Self::slot_base(YMM_BASE, YMM_STRIDE, self.slot);
+        self.set_sys(TPIDR_EL0, ymm)?;
         // `rdtsc` reads the virtual counter from translated code at EL0.
         self.set_sys(CNTKCTL_EL1, 0b11)?;
         // FP and SIMD usable at EL1.
@@ -1416,26 +1389,10 @@ impl Vm {
         }
         // SAFETY: the range was just checked by `upper_bytes`.
         unsafe {
-            sys_icache_invalidate(
+            flush_code(
                 self.shared.upper.bytes().add(at as usize).cast(),
                 words.len() * 4,
             )
-        }
-    }
-
-    /// [`Self::write_code`], with other values for the 64-bit `constants` at
-    /// these words of it.
-    pub(super) fn write_unit(
-        &mut self,
-        at: u64,
-        words: &[u32],
-        constants: impl Iterator<Item = (usize, u64)>,
-    ) {
-        self.write_code(at, words);
-        // Data, so the instruction cache does not have them.
-        for (word, value) in constants {
-            self.upper_bytes(at + word as u64 * 4, 8)
-                .copy_from_slice(&value.to_le_bytes());
         }
     }
 
@@ -1454,29 +1411,19 @@ impl Vm {
         self.slot
     }
 
-    /// Window offset of word `at` of this vCPU's code cache.
+    /// Window offset of word `at` of the code cache.
     pub fn code_offset(&self, at: usize) -> u64 {
-        Self::slot_base(CODE_BASE, CODE_STRIDE, self.slot) + at as u64 * 4
+        CODE_BASE + at as u64 * 4
     }
 
-    /// Guest-side address of word `at` of this vCPU's code cache.
+    /// Guest-side address of word `at` of the code cache.
     pub fn code_address(&self, at: usize) -> u64 {
         UPPER + self.code_offset(at)
     }
 
-    /// Words this vCPU's code cache holds.
+    /// Words the code cache holds.
     pub fn code_capacity(&self) -> usize {
-        (CODE_STRIDE / 4) as usize
-    }
-
-    /// Guest-side address of this vCPU's lookup table.
-    pub fn table(&self) -> u64 {
-        UPPER + Self::slot_base(TABLE_BASE, TABLE_STRIDE, self.slot)
-    }
-
-    /// Guest-side address of this vCPU's `ymm` upper-half page.
-    pub fn ymm_hi_address(&self) -> u64 {
-        UPPER + Self::slot_base(YMM_BASE, YMM_STRIDE, self.slot)
+        (CODE_SIZE / 4) as usize
     }
 
     /// The upper 128 bits of `ymm0`..`ymm15`.
@@ -1520,19 +1467,11 @@ impl Vm {
         self.sys(ELR_EL1).unwrap_or(0)
     }
 
+    /// Fill a slot of the lookup table, for a harness that keeps its own cache.
     pub fn set_table_slot(&mut self, slot: u64, guest: u64, host: u64) {
-        let at = Self::slot_base(TABLE_BASE, TABLE_STRIDE, self.slot) + slot * 16;
+        let at = TABLE_BASE + slot * 16;
         self.write_upper(at, guest);
         self.write_upper(at + 8, host);
-    }
-
-    pub fn reset_table(&mut self) {
-        let at = Self::slot_base(TABLE_BASE, TABLE_STRIDE, self.slot);
-        let bytes = 16 << crate::a64::TABLE_BITS;
-        let (entries, _) = self.upper_bytes(at, bytes).as_chunks_mut::<16>();
-        let mut empty = [0; 16];
-        empty[..8].copy_from_slice(&u64::MAX.to_le_bytes());
-        entries.fill(empty);
     }
 
     /// The last-level (page) table covering `va`, creating the levels above it
@@ -1751,27 +1690,31 @@ impl Vm {
     }
 
     fn build_tables(&mut self) {
-        // The vectors must execute: the host runs its register stubs there.
-        self.map_pages_attr(
-            UPPER_TABLES,
-            UPPER + VECTORS,
-            self.shared.upper_ipa(VECTORS),
-            0x1000,
-            PagePerm {
-                read_only: true,
-                exec: true,
-                el0: false,
-            },
-        );
+        for (from, len, exec, el0) in [
+            // The vectors must execute: the host runs its register stubs there.
+            (VECTORS, 0x1000, true, false),
+            (TABLE_BASE, TABLE_SIZE, false, el0()),
+            (CODE_BASE, CODE_SIZE, true, el0()),
+        ] {
+            self.map_pages_attr(
+                UPPER_TABLES,
+                UPPER + from,
+                self.shared.upper_ipa(from),
+                len,
+                PagePerm {
+                    read_only: true,
+                    exec,
+                    el0,
+                },
+            );
+        }
     }
 
     /// Map this vCPU's own regions, when it comes up rather than for all slots
     /// at once.
     ///
-    /// Everything but the shadow stack is read-only to the guest: a stray store
-    /// through an upper address faults instead of patching code. Nothing but
-    /// the cache may be entered, so `XN` keeps a forged `x30` from running code
-    /// or data outside it.
+    /// None of them may be entered: `XN` keeps a forged `x30` from running code
+    /// or data outside the cache.
     fn map_slot(&mut self) {
         // The table pages are shared between slots and with the mirror, whose
         // lock is what orders their writers.
@@ -1780,15 +1723,6 @@ impl Vm {
         let slot = self.slot;
         let shadow = Self::slot_base(SHADOW_BASE, SHADOW_STRIDE, slot);
         for (from, len, perm) in [
-            (
-                Self::slot_base(TABLE_BASE, TABLE_STRIDE, slot),
-                TABLE_STRIDE,
-                PagePerm {
-                    read_only: true,
-                    exec: false,
-                    el0: el0(),
-                },
-            ),
             (
                 shadow + SHADOW_GUARD,
                 SHADOW_STRIDE - SHADOW_GUARD,
@@ -1813,15 +1747,6 @@ impl Vm {
                 PagePerm {
                     read_only: false,
                     exec: false,
-                    el0: el0(),
-                },
-            ),
-            (
-                Self::slot_base(CODE_BASE, CODE_STRIDE, slot),
-                CODE_STRIDE,
-                PagePerm {
-                    read_only: true,
-                    exec: true,
                     el0: el0(),
                 },
             ),
@@ -1957,17 +1882,17 @@ impl Vm {
     /// settles for — with a warning, because that reopens the race.
     pub fn shoot_down_peers(&self) {
         let generation = self.stage1_seen;
-        self.wait_for_peers("stage-1 shoot-down", |slot| {
+        let _answered = self.wait_for_peers("stage-1 shoot-down", SHOOT_DOWN_WAIT, |slot| {
             // SeqCst: the load half of the pair `publish_stage1` stores.
             let at = self.running_word(slot);
             at != NOT_RUNNING && at < generation
         });
     }
 
-    /// Wait until no peer vCPU can still run a translation the code drop
-    /// `generation` named.
+    /// Stop every other vCPU, and wait until none can still run a translation
+    /// that went at `generation`.
     ///
-    /// A drop's kick is asynchronous, and the writer that published it goes on
+    /// A kick alone is asynchronous, and the writer that caused the drop goes on
     /// running: a JIT that patches code and then publishes "ready" through
     /// ordinary memory lets a peer still inside the guest read the flag and
     /// enter its stale translation of the address before the kick lands. So
@@ -1975,7 +1900,7 @@ impl Vm {
     /// out of the guest or has entered it again having applied the drop.
     /// Bounded by [`SHOOT_DOWN_WAIT`] the same way.
     pub fn wait_code_drop(&self, generation: u64) {
-        self.wait_for_peers("code drop", |slot| {
+        let _answered = self.wait_for_peers("code drop", SHOOT_DOWN_WAIT, |slot| {
             self.running_word(slot) != NOT_RUNNING
                 && self
                     .shared
@@ -1983,6 +1908,23 @@ impl Vm {
                     .get(slot)
                     .is_some_and(|entered| entered.load(Ordering::SeqCst) < generation)
         });
+    }
+
+    /// Wait until no other vCPU can still stand in the words the code cache
+    /// retired at `generation`. Says whether that is so: a guest thread that was
+    /// suspended in the middle of an instruction can be there for long.
+    ///
+    /// Not with a lock held, nor by a vCPU that [holds](CodeCache::hold) words
+    /// itself: two of them would wait for each other. `briefly` asks once.
+    pub(super) fn wait_until_left(&self, generation: u64, briefly: bool) -> bool {
+        let limit = if briefly {
+            Duration::ZERO
+        } else {
+            SHOOT_DOWN_WAIT
+        };
+        self.wait_for_peers("code cache", limit, |slot| {
+            self.shared.cache.is_held(slot, generation)
+        })
     }
 
     fn running_word(&self, slot: usize) -> u64 {
@@ -1993,8 +1935,9 @@ impl Vm {
     }
 
     /// Kick and wait out every other live slot `pending` holds for, re-kicking
-    /// every [`SHOOT_DOWN_REKICK`] and giving up after [`SHOOT_DOWN_WAIT`].
-    fn wait_for_peers(&self, what: &str, pending: impl Fn(usize) -> bool) {
+    /// every [`SHOOT_DOWN_REKICK`] and giving up after `limit`.
+    /// Returns whether it waited them all out.
+    fn wait_for_peers(&self, what: &str, limit: Duration, pending: impl Fn(usize) -> bool) -> bool {
         let others = !(1_u64 << self.slot);
         let waiting = || {
             let live = self.shared.slots.load(Ordering::Acquire) & others;
@@ -2007,12 +1950,16 @@ impl Vm {
         loop {
             let mask = waiting();
             if mask == 0 {
-                return;
+                return true;
             }
             let now = Instant::now();
-            if now.duration_since(begun) >= SHOOT_DOWN_WAIT {
+            if now.duration_since(begun) >= limit {
+                if limit.is_zero() {
+                    self.shared.kick_slots(mask);
+                    return false;
+                }
                 tracing::warn!(mask = %format!("{mask:#x}"), "vm: {what} timed out");
-                return;
+                return false;
             }
             if kicked_at.is_none_or(|at| now.duration_since(at) >= SHOOT_DOWN_REKICK) {
                 self.shared.kick_slots(mask);
@@ -2023,57 +1970,9 @@ impl Vm {
         }
     }
 
-    /// Stop every other vCPU of the machine at its next instruction boundary,
-    /// so its owner applies a translation drop before it runs any more of what
-    /// the drop names ([`Exit::Kicked`]).
-    ///
-    /// Translations are per-vCPU and only their owner may drop them, so a peer
-    /// cannot be made to notice a drop any other way: a `catch_up` at its next
-    /// unit entry is one run too late whenever a unit it is inside chains into
-    /// what changed, and a guest that patches code another thread is executing
-    /// — a JIT rewriting a page from a different thread — has no other
-    /// synchronisation to fall back on. An unresponsive handle (the vCPU went
-    /// away under us) is not an error: the slot bit is what says it was alive,
-    /// and the translation drop is correct without it.
-    pub fn kick_peers(&self) {
-        self.shared.kick_slots(!(1 << self.slot));
-    }
-
-    /// The generation of translation drops, for an engine that keeps its own
-    /// translations and has to notice a peer's.
+    /// The generation of the code cache, which moves when a translation goes.
     pub fn code_generation(&self) -> u64 {
-        self.shared.code.load(Ordering::Acquire)
-    }
-
-    /// Publish that guest code bytes changed, naming what changed so peers can
-    /// drop only that ([`Vm::code_drops_since`]).
-    ///
-    /// The event joins the log before the generation bump, both under the log
-    /// lock, so a peer that observes the bump also observes the event the bump
-    /// is about. Release on the bump pairs with the Acquire in
-    /// [`Vm::code_generation`]: a thread that observes it must also observe
-    /// the bytes the event is about.
-    pub(crate) fn publish_code_drop(&self, drop: CodeDrop) -> u64 {
-        self.shared.publish_drop(drop, !(1 << self.slot))
-    }
-
-    /// The invalidation events a peer that last saw generation `seen` has
-    /// missed, in generation order, or `None` when it has fallen past the
-    /// oldest event the log kept and has to drop everything it holds.
-    pub(crate) fn code_drops_since(&self, seen: u64) -> Option<CodeDrops> {
-        let log = crate::lock::lock_unpoisoned(&self.shared.drops);
-        match log.first() {
-            Some(&(oldest, _)) if oldest > seen + 1 => None,
-            Some(_) => Some(
-                log.iter()
-                    .filter(|(generation, _)| *generation > seen)
-                    .map(|(generation, drop)| (*generation, drop.clone()))
-                    .collect(),
-            ),
-            // An empty log has no bump behind it; a peer that disagrees drops
-            // everything, which is never wrong.
-            None => None,
-        }
+        self.shared.cache.generation()
     }
 
     /// [`Vm::tlbi_all`] without disturbing what this vCPU was about to do.
@@ -2287,7 +2186,7 @@ impl Vm {
     /// Run the entry stub at `at` until it traps with `expect`, and say whether
     /// it did.
     ///
-    /// A peer thread's code-drop kick ([`Vm::kick_peers`]) can land inside the
+    /// A peer thread's code-drop kick ([`Vm::wait_code_drop`]) can land inside the
     /// stub, which stops it mid-way at an instruction boundary: the stub is
     /// restarted from its entry, because what it does — copying registers in or
     /// out of the vector area, then trapping — is only meaningful whole.
@@ -2552,7 +2451,7 @@ impl Vm {
             // the kick it came with, before any guest code runs. Loaded after
             // `running` is published, so a peer waiting on the drop either sees
             // this run or this load sees the drop (both SeqCst).
-            let code = self.shared.code.load(Ordering::SeqCst);
+            let code = self.shared.cache.generation();
             self.set_code_entered(code);
             if code != self.code_seen {
                 self.set_running(NOT_RUNNING);
@@ -2587,8 +2486,8 @@ impl Vm {
         std::mem::take(&mut self.unentered_kick)
     }
 
-    /// Record the code generation the engine has applied every drop up to,
-    /// which [`Vm::resume`] holds each guest run to.
+    /// Record the code generation up to which this vCPU has no way back into a
+    /// unit that went, which [`Vm::resume`] holds each guest run to.
     pub fn set_code_seen(&mut self, generation: u64) {
         self.code_seen = generation;
     }
@@ -2752,8 +2651,7 @@ impl Drop for Vm {
         if self.created {
             // SAFETY: the vCPU was created by `bring_up` on this thread, and
             // this is its only destroy. The slot goes back below so that a
-            // later vCPU can reuse the cache, table and shadow stack that came
-            // with it.
+            // later vCPU can reuse the shadow stack that came with it.
             unsafe { hv_vcpu_destroy(self.vcpu) };
             LIVE_VCPUS.fetch_sub(1, Ordering::AcqRel);
             // Wake every thread the framework refused: this vCPU is the one
@@ -2763,6 +2661,7 @@ impl Drop for Vm {
         if let Some(handle) = self.shared.vcpus.get(self.slot as usize) {
             handle.store(NO_VCPU, Ordering::Release);
         }
+        self.shared.cache.release(self.slot);
         release_slot(&self.shared.slots, self.slot);
     }
 }
