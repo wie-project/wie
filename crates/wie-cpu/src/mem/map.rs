@@ -52,6 +52,28 @@ impl super::GuestMemory {
         self.map_with_type(address, size, perms, MemType::Image)
     }
 
+    /// [`Self::map_image`] over the first `size` bytes of `file`, which has the
+    /// image as it is in memory. Its pages are shared until they are written.
+    pub(crate) fn map_image_file(
+        &mut self,
+        address: u64,
+        size: usize,
+        perms: crate::RwxPerms,
+        file: &std::fs::File,
+    ) -> Result<(), crate::CpuError> {
+        self.backend.map_file(address, size, file)?;
+        // The backend finds that arena in place and keeps it.
+        self.map_image(address, size, perms)
+    }
+
+    /// Whether `[first, end)` lies in one mapped PE image.
+    #[must_use]
+    pub(crate) fn is_image(&self, first: u64, end: u64) -> bool {
+        self.vad.find(first).is_some_and(|node| {
+            node.mem_type == MemType::Image && node.contains_range(first, end.saturating_sub(first))
+        })
+    }
+
     fn map_with_type(
         &mut self,
         address: u64,

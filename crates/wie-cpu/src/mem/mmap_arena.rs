@@ -80,6 +80,16 @@ impl MmapArenaBackend {
         self.arenas.discard_range(address, size)
     }
 
+    /// Map a file privately (see [`ArenaSet::map_file`]).
+    pub(super) fn map_file(
+        &mut self,
+        address: u64,
+        size: usize,
+        file: &std::fs::File,
+    ) -> Result<(), CpuError> {
+        self.arenas.map_file(address, size, file)
+    }
+
     /// Map a borrowed view of a section's pages (see [`ArenaSet::map_shared`]).
     pub(super) fn map_shared(
         &mut self,
