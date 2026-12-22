@@ -1,4 +1,5 @@
-//! `fsin`, `fcos`, `f2xm1`, `fyl2x` and `fyl2xp1`, written once for both engines.
+//! `fsin`, `fcos`, `fsincos`, `fptan`, `fpatan`, `f2xm1`, `fyl2x` and `fyl2xp1`,
+//! written once for both engines.
 //!
 //! Translated code cannot call the host's `libm`, and the two engines have to
 //! agree to the last bit. So each function is a straight-line [`Program`]: the
@@ -8,7 +9,7 @@
 //! inputs are picked by [`Op::Select`] at the end, so no NaN the arithmetic
 //! happens to produce reaches a result.
 //!
-//! The kernels and coefficients are fdlibm's (`__sin`, `__cos`, `log2`).
+//! The kernels and coefficients are fdlibm's (`__sin`, `__cos`, `atan`, `log2`).
 
 use std::sync::LazyLock;
 
@@ -159,6 +160,19 @@ const COS: [f64; 6] = [
     -2.755_731_435_139_066_3e-7,
     2.087_572_321_298_175e-9,
     -1.135_964_755_778_819_5e-11,
+];
+const ATAN: [f64; 11] = [
+    3.333_333_333_333_293e-1,
+    -1.999_999_999_987_648_3e-1,
+    1.428_571_427_250_346_6e-1,
+    -1.111_111_040_546_235_6e-1,
+    9.090_887_133_436_507e-2,
+    -7.691_876_205_044_83e-2,
+    6.661_073_137_387_531e-2,
+    -5.833_570_133_790_573_5e-2,
+    4.976_877_994_615_932_4e-2,
+    -3.653_157_274_421_691_6e-2,
+    1.628_582_011_536_578_2e-2,
 ];
 const LG: [f64; 7] = [
     6.666_666_666_666_735e-1,
@@ -406,52 +420,206 @@ impl Build {
     }
 }
 
+/// What the circular functions share: the argument reduced, both kernels, and
+/// the masks that pick the special cases.
+struct Circular {
+    b: Build,
+    x: V,
+    sin: V,
+    cos: V,
+    /// The number of quarter turns taken off, an integer.
+    quarters: V,
+    tiny: V,
+    finite: V,
+    invalid: V,
+    too_large: V,
+}
+
+impl Circular {
+    fn new() -> Self {
+        let mut b = Build::default();
+        let x = b.input(0);
+        let magnitude = b.and(x, !SIGN);
+        let two_over_pi = b.f(std::f64::consts::FRAC_2_PI);
+        let zero = b.f(0.0);
+        // Two passes: the first leaves a few thousand for the largest arguments.
+        let scaled = b.mul(x, two_over_pi);
+        let n1 = b.push(Op::Round(scaled));
+        let (h, l) = b.reduce(n1, x, zero);
+        let scaled = b.mul(h, two_over_pi);
+        let n2 = b.push(Op::Round(scaled));
+        let (h, l) = b.reduce(n2, h, l);
+        let sin = b.kernel_sin(h, l);
+        let cos = b.kernel_cos(h, l);
+        let q1 = b.push(Op::ToInt(n1));
+        let q2 = b.push(Op::ToInt(n2));
+        let quarters = b.push(Op::IntAdd(q1, q2));
+        // Below 2^-27 the reduction would lose the sign of a zero.
+        let tiny_bound = b.f(7.450_580_596_923_828e-9);
+        let tiny = b.gt(tiny_bound, magnitude);
+        let infinity = b.f(f64::INFINITY);
+        let finite = b.gt(infinity, magnitude);
+        let nan = b.bits(DEFAULT_NAN);
+        let invalid = b.keep_nan(x, nan);
+        // At and above 2^63 the operand stays and `C2` says so.
+        let bound = b.f(TWO_POW_63);
+        let within = b.gt(bound, magnitude);
+        let ones = b.bits(u64::MAX);
+        let outside = b.xor(within, ones);
+        let too_large = b.push(Op::And(outside, finite));
+        Self {
+            b,
+            x,
+            sin,
+            cos,
+            quarters,
+            tiny,
+            finite,
+            invalid,
+            too_large,
+        }
+    }
+
+    /// All ones after an odd number of quarter turns `q`.
+    fn odd(&mut self, q: V) -> V {
+        let low = self.b.and(q, 1);
+        let none = self.b.bits(0);
+        self.b.push(Op::IntSub(none, low))
+    }
+
+    /// `value`, unless the operand is tiny, not finite or too large.
+    fn specials(&mut self, value: V, at_tiny: V) -> V {
+        let value = self.b.select(self.tiny, at_tiny, value);
+        let value = self.b.select(self.finite, value, self.invalid);
+        self.b.select(self.too_large, self.x, value)
+    }
+
+    /// `sin(st0 + quarter * pi/2)`.
+    fn wave(&mut self, quarter: u64) -> V {
+        let q = self.b.int_add(self.quarters, quarter);
+        let odd = self.odd(q);
+        let value = self.b.select(odd, self.cos, self.sin);
+        let half_turn = self.b.and(q, 2);
+        let sign = self.b.push(Op::Shl(half_turn, 62));
+        let value = self.b.xor(value, sign);
+        let at_tiny = if quarter == 0 { self.x } else { self.b.f(1.0) };
+        self.specials(value, at_tiny)
+    }
+
+    fn tangent(&mut self) -> V {
+        let odd = self.odd(self.quarters);
+        let minus_cos = self.b.negate(self.cos);
+        let above = self.b.select(odd, minus_cos, self.sin);
+        let below = self.b.select(odd, self.sin, self.cos);
+        let value = self.b.div(above, below);
+        self.specials(value, self.x)
+    }
+
+    /// The outputs, then the `C2` bit.
+    fn finish(mut self, outputs: &[V]) -> Program {
+        let c2 = self.b.and(self.too_large, C2);
+        let mut all = outputs.to_vec();
+        all.push(c2);
+        self.b.finish(&all)
+    }
+}
+
 /// `sin(st0 + quarter * pi/2)`; outputs the new `st(0)` and the `C2` bit.
 fn circular(quarter: u64) -> Program {
+    let mut c = Circular::new();
+    let value = c.wave(quarter);
+    c.finish(&[value])
+}
+
+/// `cos(st0)`, `sin(st0)` and the `C2` bit.
+fn sine_cosine() -> Program {
+    let mut c = Circular::new();
+    let sin = c.wave(0);
+    let cos = c.wave(1);
+    c.finish(&[cos, sin])
+}
+
+/// `tan(st0)` and the `C2` bit.
+fn tangent() -> Program {
+    let mut c = Circular::new();
+    let value = c.tangent();
+    c.finish(&[value])
+}
+
+/// The angle of the point `(st0, st1)`, in `[-pi, pi]`.
+fn arctangent() -> Program {
     let mut b = Build::default();
     let x = b.input(0);
-    let magnitude = b.and(x, !SIGN);
-    let two_over_pi = b.f(std::f64::consts::FRAC_2_PI);
-    let zero = b.f(0.0);
-    // Two passes: the first leaves a few thousand for the largest arguments.
-    let scaled = b.mul(x, two_over_pi);
-    let n1 = b.push(Op::Round(scaled));
-    let (h, l) = b.reduce(n1, x, zero);
-    let scaled = b.mul(h, two_over_pi);
-    let n2 = b.push(Op::Round(scaled));
-    let (h, l) = b.reduce(n2, h, l);
-    let sin = b.kernel_sin(h, l);
-    let cos = b.kernel_cos(h, l);
-    let q1 = b.push(Op::ToInt(n1));
-    let q2 = b.push(Op::ToInt(n2));
-    let q = b.push(Op::IntAdd(q1, q2));
-    let q = b.int_add(q, quarter);
-    let low = b.and(q, 1);
-    let none = b.bits(0);
-    let odd = b.push(Op::IntSub(none, low));
-    let value = b.select(odd, cos, sin);
-    let half_turn = b.and(q, 2);
-    let sign = b.push(Op::Shl(half_turn, 62));
-    let value = b.xor(value, sign);
-    // Below 2^-27 the reduction would lose the sign of a zero.
-    let tiny_bound = b.f(7.450_580_596_923_828e-9);
-    let tiny = b.gt(tiny_bound, magnitude);
-    let at_tiny = if quarter == 0 { x } else { b.f(1.0) };
-    let value = b.select(tiny, at_tiny, value);
+    let y = b.input(1);
+    let ax = b.and(x, !SIGN);
+    let ay = b.and(y, !SIGN);
+    let steep = b.gt(ay, ax);
+    let n = b.select(steep, ax, ay);
+    let d = b.select(steep, ay, ax);
+    // Away from both ends of the range, so that `n + d` is finite and the
+    // quotient of two denormals keeps its bits.
+    let huge = b.f(f64::from_bits(1923 << 52)); // 2^900
+    let down = b.f(f64::from_bits(823 << 52)); // 2^-200
+    let small = b.f(f64::from_bits(123 << 52)); // 2^-900
+    let up = b.f(f64::from_bits(1223 << 52)); // 2^200
+    let one = b.f(1.0);
+    let is_huge = b.gt(d, huge);
+    let is_small = b.gt(small, d);
+    let factor = b.select(is_huge, down, one);
+    let factor = b.select(is_small, up, factor);
+    let n = b.mul(n, factor);
+    let d = b.mul(d, factor);
+    // Two infinities are as good as two ones.
     let infinity = b.f(f64::INFINITY);
-    let finite = b.gt(infinity, magnitude);
-    let nan = b.bits(DEFAULT_NAN);
-    let invalid = b.keep_nan(x, nan);
-    let value = b.select(finite, value, invalid);
-    // At and above 2^63 the operand stays and `C2` says so.
-    let bound = b.f(TWO_POW_63);
-    let within = b.gt(bound, magnitude);
-    let ones = b.bits(u64::MAX);
-    let outside = b.xor(within, ones);
-    let too_large = b.push(Op::And(outside, finite));
-    let value = b.select(too_large, x, value);
-    let c2 = b.and(too_large, C2);
-    b.finish(&[value, c2])
+    let both = b.eq(n, infinity);
+    let n = b.select(both, one, n);
+    let d = b.select(both, one, d);
+    // Above tan(pi/8), `atan(n/d) = pi/4 + atan((n - d) / (n + d))`.
+    let bound = b.f(0.414_213_562_373_095_03);
+    let bound = b.mul(bound, d);
+    let reduced = b.gt(n, bound);
+    let difference = b.sub(n, d);
+    let sum = b.add(n, d);
+    let above = b.select(reduced, difference, n);
+    let below = b.select(reduced, sum, d);
+    let t = b.div(above, below);
+    let zero = b.f(0.0);
+    let nothing = b.eq(d, zero);
+    let t = b.select(nothing, zero, t);
+    // The result is `k * pi/4 + t'`, `t'` being `atan(t)` or its negation:
+    // once for the steep half, once for a negative `x`.
+    let k = b.select(reduced, one, zero);
+    let two = b.f(2.0);
+    let mirrored = b.sub(two, k);
+    let k = b.select(steep, mirrored, k);
+    let left = b.push(Op::Sar(x, 63));
+    let four = b.f(4.0);
+    let mirrored = b.sub(four, k);
+    let k = b.select(left, mirrored, k);
+    let flips = b.xor(steep, left);
+    let sign = b.and(flips, SIGN);
+    let t = b.xor(t, sign);
+    let quarter = b.bits(PIO2[0] - (1 << 52));
+    let quarter_low = b.bits(PIO2[1] - (1 << 52));
+    let base = b.mul(k, quarter);
+    let minus = b.negate(base);
+    let error = b.fma(k, quarter, minus);
+    let base_low = b.fma(k, quarter_low, error);
+    let z = b.mul(t, t);
+    let w = b.mul(z, z);
+    let odd = b.horner(w, &[ATAN[0], ATAN[2], ATAN[4], ATAN[6], ATAN[8], ATAN[10]]);
+    let odd = b.mul(z, odd);
+    let even = b.horner(w, &[ATAN[1], ATAN[3], ATAN[5], ATAN[7], ATAN[9]]);
+    let series = b.fma(w, even, odd);
+    let series = b.mul(t, series);
+    let a = b.sub(series, base_low);
+    let a = b.sub(a, t);
+    let angle = b.sub(base, a);
+    let sign = b.and(y, SIGN);
+    let angle = b.xor(angle, sign);
+    let value = b.keep_nan(y, angle);
+    let value = b.keep_nan(x, value);
+    b.finish(&[value])
 }
 
 /// `2^st0 - 1`.
@@ -552,6 +720,9 @@ fn y_log2_x_plus_one() -> Program {
 
 pub(crate) static SINE: LazyLock<Program> = LazyLock::new(|| circular(0));
 pub(crate) static COSINE: LazyLock<Program> = LazyLock::new(|| circular(1));
+pub(crate) static SINE_COSINE: LazyLock<Program> = LazyLock::new(sine_cosine);
+pub(crate) static TANGENT: LazyLock<Program> = LazyLock::new(tangent);
+pub(crate) static ARCTANGENT: LazyLock<Program> = LazyLock::new(arctangent);
 pub(crate) static F2XM1: LazyLock<Program> = LazyLock::new(power_of_two_minus_one);
 pub(crate) static FYL2X: LazyLock<Program> = LazyLock::new(y_log2_x);
 pub(crate) static FYL2XP1: LazyLock<Program> = LazyLock::new(y_log2_x_plus_one);
@@ -621,6 +792,51 @@ mod tests {
         assert!(d <= 2, "sin({x:e}) is {d} ulps off");
         let (d, x) = worst(inputs.iter().copied(), |x| one(&COSINE, x), f64::cos);
         assert!(d <= 2, "cos({x:e}) is {d} ulps off");
+    }
+
+    #[test]
+    fn tangent_and_the_pair_track_libm() {
+        let mut next = stream();
+        let mut inputs = Vec::new();
+        for bound in [0.8, 10.0, 1e6, 1e12, 9.2e18] {
+            inputs.extend((0..20_000).map(|_| uniform(next(), -bound, bound)));
+        }
+        inputs.extend((1..5_000).map(|n| f64::from(n) * std::f64::consts::FRAC_PI_4));
+        inputs.extend([1e-8, 1e-300, 5e-324, -5e-324]);
+        let (d, x) = worst(inputs.iter().copied(), |x| one(&TANGENT, x), f64::tan);
+        assert!(d <= 3, "tan({x:e}) is {d} ulps off");
+        for x in inputs {
+            let [cos, sin, c2] = SINE_COSINE.eval::<3>([x, 0.0]);
+            assert_eq!(cos, one(&COSINE, x).to_bits());
+            assert_eq!(sin, one(&SINE, x).to_bits());
+            assert_eq!(c2, 0);
+        }
+    }
+
+    #[test]
+    fn arctangent_tracks_libm() {
+        let mut next = stream();
+        let check = |x: f64, y: f64| {
+            let (got, expected) = (two(&ARCTANGENT, x, y), y.atan2(x));
+            let d = ulps(got, expected);
+            assert!(d <= 2, "atan2({y:e}, {x:e}) = {got:e} is {d} ulps off");
+            assert_eq!(got.is_sign_negative(), expected.is_sign_negative());
+        };
+        for _ in 0..100_000 {
+            check(uniform(next(), -2.0, 2.0), uniform(next(), -2.0, 2.0));
+            let (x, y) = (f64::from_bits(next()), f64::from_bits(next()));
+            if !x.is_nan() && !y.is_nan() {
+                check(x, y);
+            }
+        }
+        let edges = [0.0, 5e-324, 1e-310, 1.0, f64::MAX, f64::INFINITY];
+        for x in edges {
+            for y in edges {
+                for (x, y) in [(x, y), (-x, y), (x, -y), (-x, -y)] {
+                    check(x, y);
+                }
+            }
+        }
     }
 
     #[test]
