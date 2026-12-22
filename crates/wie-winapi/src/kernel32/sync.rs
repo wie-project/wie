@@ -723,7 +723,8 @@ pub fn handle_sleep_condition_variable_cs(
         }
     }
 
-    let ticket = state.kernel.sync.cv_queue(variable_va).enter();
+    let inbox = state.kernel.sync.wake_hub.inbox_for(tid);
+    let ticket = state.kernel.sync.cv_queue(variable_va).enter(inbox);
     state.kernel.sync.cv_pending.insert(
         tid,
         crate::sync_obj::PendingCvWait {
@@ -792,7 +793,8 @@ pub fn handle_sleep_condition_variable_srw(
         }
     }
 
-    let ticket = state.kernel.sync.cv_queue(variable_va).enter();
+    let inbox = state.kernel.sync.wake_hub.inbox_for(tid);
+    let ticket = state.kernel.sync.cv_queue(variable_va).enter(inbox);
     let lock = if shared {
         crate::sync_obj::CvLockKind::SrwShared { lock: srw_lock }
     } else {
@@ -831,14 +833,15 @@ pub(crate) fn wait_on_address(
     timeout_ms: u32,
     nt_status: bool,
 ) -> Result<()> {
+    let tid = ctx.state.kernel.threads.current_tid();
     let sync = &mut ctx.state.kernel.sync;
     // Before the compare: a store and a wake after it then find this thread.
-    let wait = sync.address_waiters.enter(address_va);
+    let inbox = sync.wake_hub.inbox_for(tid);
+    let wait = sync.address_waiters.enter(address_va, inbox);
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     if !crate::ntdll::wait_address_bytes_equal(ctx.engine, address_va, compare_va, size)? {
         return Ok(());
     }
-    let tid = ctx.state.kernel.threads.current_tid();
     let _stale = ctx
         .state
         .kernel
@@ -1158,8 +1161,7 @@ pub fn handle_wait_for_multiple_objects(
 
     // Fast path: already satisfied (no host park).
     if let Some(targets) = state.kernel.sync.wait_targets(&handles) {
-        let result = crate::wait_multiple(&targets, wait_all, 0);
-        if result != crate::WAIT_TIMEOUT {
+        if let Some(result) = crate::wait_multiple_step(&targets, wait_all) {
             state.process.last_error = 0;
             return ret_u64(engine, u64::from(result), "WaitForMultipleObjects");
         }
@@ -1210,7 +1212,7 @@ pub fn handle_signal_object_and_wait(ctx: &mut HandlerContext<'_>) -> Result<Win
     // Wait on the second object (only handles events).
     match state.kernel.sync.object(wait_handle) {
         Some(crate::KernelObject::Event(e)) => {
-            if e.wait(0) {
+            if e.try_wait() {
                 state.process.last_error = 0;
                 return ctx.finish(u64::from(crate::WAIT_OBJECT_0));
             }
@@ -1905,7 +1907,7 @@ mod tests {
         ))
         .expect("WakeAllConditionVariable");
         let queue = state.kernel.sync.cv_queue(LOCK_VA);
-        let woken = queue.wait(*ticket, 50, std::time::Duration::from_millis(50), || false);
+        let woken = queue.leave(*ticket);
         assert!(woken, "WakeAllConditionVariable must satisfy wait");
         let tid = state.kernel.threads.current_tid();
         state.kernel.sync.finish_cv_park(tid, woken);
@@ -1966,7 +1968,7 @@ mod tests {
         assert_eq!(wake_res.return_value, 0);
 
         let queue = state.kernel.sync.cv_queue(LOCK_VA);
-        assert!(queue.wait(*ticket, 50, std::time::Duration::from_millis(50), || false));
+        assert!(queue.leave(*ticket));
         let tid = state.kernel.threads.current_tid();
         state.kernel.sync.finish_cv_park(tid, true);
 
@@ -2075,10 +2077,8 @@ mod tests {
             .sync
             .take_address_wait(tid)
             .expect("the handler registered the wait");
-        let nap = std::time::Duration::from_millis(1);
         state.kernel.sync.address_waiters.wake(compare_va, true);
-        assert!(!wait.wait(1, nap, || false), "another address was woken");
-        let wait = state.kernel.sync.address_waiters.enter(value_va);
+        assert!(!wait.is_woken(), "another address was woken");
         write_wait_regs(&mut engine, value_va, 0, 0, 0);
         let wake_single = handle_wake_by_address_single(&mut HandlerContext::new(
             &mut engine,
@@ -2087,7 +2087,7 @@ mod tests {
         ))
         .expect("WakeByAddressSingle");
         assert_eq!(wake_single.return_value, 0);
-        assert!(wait.wait(crate::INFINITE, nap, || false), "woken");
+        assert!(wait.finish(), "woken");
         drop(wait);
         let wake_all = handle_wake_by_address_all(&mut HandlerContext::new(
             &mut engine,

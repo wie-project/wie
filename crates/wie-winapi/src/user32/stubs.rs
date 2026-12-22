@@ -737,8 +737,7 @@ fn msg_wait_common(
             state.process.last_error = ERROR_INVALID_HANDLE;
             return crate::kernel32::ret_u64(engine, u64::from(crate::WAIT_FAILED), api_name);
         };
-        let result = crate::wait_multiple(&targets, wait_all, 0);
-        if result != crate::WAIT_TIMEOUT {
+        if let Some(result) = crate::wait_multiple_step(&targets, wait_all) {
             state.process.last_error = 0;
             return crate::kernel32::ret_u64(engine, u64::from(result), api_name);
         }
