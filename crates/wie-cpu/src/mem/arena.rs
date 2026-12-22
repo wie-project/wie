@@ -931,7 +931,7 @@ impl ArenaSet {
         cycled
     }
 
-    pub(super) fn discard_range(&mut self, address: u64, size: usize) -> Result<(), CpuError> {
+    pub(super) fn discard_range(&self, address: u64, size: usize) -> Result<(), CpuError> {
         if size == 0 {
             return Ok(());
         }
@@ -971,15 +971,15 @@ impl ArenaSet {
     /// A page nobody wrote is left alone — see [`zero_span`]. That is the
     /// difference between a decommit of untouched memory costing a syscall per
     /// host page and costing a write per page that was actually in core.
-    fn zero_run(&mut self, address: u64, end: u64) {
+    fn zero_run(&self, address: u64, end: u64) {
         if end <= address {
             return;
         }
-        let mut arenas = self.write_arenas();
+        let arenas = self.read_arenas();
         // The candidate for `address` is the last arena whose base is ≤ it; a
         // `None` means every arena starts above it, so start at the first.
         let from = Self::candidate_index(&arenas, address).unwrap_or(0);
-        for arena in arenas.iter_mut().skip(from) {
+        for arena in arenas.iter().skip(from) {
             let base = arena.guest_base();
             if base >= end {
                 break;
@@ -1002,8 +1002,8 @@ impl ArenaSet {
                 continue;
             }
             // SAFETY: `[offset, offset+len)` lies inside this arena's live
-            // mapping, and the exclusive guard keeps a concurrent `munmap` (which
-            // needs the same guard) out for the whole write.
+            // mapping, and the guard keeps a concurrent `munmap` (which needs it
+            // exclusively) out for the whole write.
             unsafe {
                 zero_span(arena.host().add(offset), len);
             }
