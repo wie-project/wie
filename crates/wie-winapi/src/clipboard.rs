@@ -436,24 +436,31 @@ pub fn handle_enum_clipboard_formats(ctx: &mut HandlerContext<'_>) -> Result<Win
 /// Currently reachable only from tests (see the module header for the
 /// routing note); once `dispatch_user32_extra` is editable, this is the
 /// one-call wiring point.
-pub fn dispatch_clipboard(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    let folded_name = name.to_ascii_lowercase();
-    match folded_name.as_str() {
-        "registerclipboardformatw" => Ok(Some(handle_register_clipboard_format_w(ctx)?)),
-        "registerclipboardformata" => Ok(Some(handle_register_clipboard_format_a(ctx)?)),
-        "getclipboardformatnamew" => Ok(Some(handle_get_clipboard_format_name_w(ctx)?)),
-        "getclipboardformatnamea" => Ok(Some(handle_get_clipboard_format_name_a(ctx)?)),
-        "openclipboard" => Ok(Some(handle_open_clipboard(ctx)?)),
-        "closeclipboard" => Ok(Some(handle_close_clipboard(ctx)?)),
-        "emptyclipboard" => Ok(Some(handle_empty_clipboard(ctx)?)),
-        "setclipboarddata" => Ok(Some(handle_set_clipboard_data(ctx)?)),
-        "getclipboarddata" => Ok(Some(handle_get_clipboard_data(ctx)?)),
-        "enumclipboardformats" => Ok(Some(handle_enum_clipboard_formats(ctx)?)),
-        _ => Ok(None),
-    }
+pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandler> {
+    let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
+        "registerclipboardformatw" => handle_register_clipboard_format_w,
+
+        "registerclipboardformata" => handle_register_clipboard_format_a,
+
+        "getclipboardformatnamew" => handle_get_clipboard_format_name_w,
+
+        "getclipboardformatnamea" => handle_get_clipboard_format_name_a,
+
+        "openclipboard" => handle_open_clipboard,
+
+        "closeclipboard" => handle_close_clipboard,
+
+        "emptyclipboard" => handle_empty_clipboard,
+
+        "setclipboarddata" => handle_set_clipboard_data,
+
+        "getclipboarddata" => handle_get_clipboard_data,
+
+        "enumclipboardformats" => handle_enum_clipboard_formats,
+
+        _ => return None,
+    };
+    Some(handler)
 }
 
 /// Read the bytes behind an HGLOBAL / hGlobal pointer.

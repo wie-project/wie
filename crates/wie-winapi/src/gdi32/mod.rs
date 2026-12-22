@@ -174,143 +174,262 @@ pub(crate) const EXPORTS: &[&str] = &[
 /// Soft dispatch for GDI32 exports beyond the dense table (DIB round-trips,
 /// regions, font enumeration, SetPixel). String path only — hot APIs stay
 /// dense.
-pub fn dispatch_gdi32_extra(
-    ctx: &mut crate::HandlerContext<'_>,
-    name: &str,
-) -> anyhow::Result<Option<crate::WinApiHandlerResult>> {
-    let lower_name = name.to_ascii_lowercase();
-    match lower_name.as_str() {
-        "getdibits" => Ok(Some(dib::handle_get_dib_bits(ctx)?)),
-        "setdibits" => Ok(Some(dib::handle_set_dib_bits(ctx)?)),
-        "setdibitstodevice" => Ok(Some(dib::handle_set_dib_bits_to_device(ctx)?)),
-        "stretchdibits" => Ok(Some(dib::handle_stretch_dib_bits(ctx)?)),
-        "createpalette" => Ok(Some(palette::handle_create_palette(ctx)?)),
-        "realizepalette" => Ok(Some(palette::handle_realize_palette(ctx)?)),
-        "getsystempaletteentries" => Ok(Some(palette::handle_get_system_palette_entries(ctx)?)),
-        "createrectrgn" => Ok(Some(regions::handle_create_rect_rgn(ctx)?)),
-        "createellipticrgn" => Ok(Some(regions::handle_create_elliptic_rgn(ctx)?)),
-        "createpolygonrgn" => Ok(Some(regions::handle_create_polygon_rgn(ctx)?)),
-        "combinergn" => Ok(Some(regions::handle_combine_rgn(ctx)?)),
-        "setrectrgn" => Ok(Some(regions::handle_set_rect_rgn(ctx)?)),
-        "getrgnbox" => Ok(Some(regions::handle_get_rgn_box(ctx)?)),
+pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandler> {
+    let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
+        "getdibits" => dib::handle_get_dib_bits,
+
+        "setdibits" => dib::handle_set_dib_bits,
+
+        "setdibitstodevice" => dib::handle_set_dib_bits_to_device,
+
+        "stretchdibits" => dib::handle_stretch_dib_bits,
+
+        "createpalette" => palette::handle_create_palette,
+
+        "realizepalette" => palette::handle_realize_palette,
+
+        "getsystempaletteentries" => palette::handle_get_system_palette_entries,
+
+        "createrectrgn" => regions::handle_create_rect_rgn,
+
+        "createellipticrgn" => regions::handle_create_elliptic_rgn,
+
+        "createpolygonrgn" => regions::handle_create_polygon_rgn,
+
+        "combinergn" => regions::handle_combine_rgn,
+
+        "setrectrgn" => regions::handle_set_rect_rgn,
+
+        "getrgnbox" => regions::handle_get_rgn_box,
+
         // Font enumeration, glyph outlines and font resources (soft-dispatch).
-        "enumfontfamiliesexw" => Ok(Some(enumerate::handle_enum_font_families_ex_w(ctx)?)),
-        "enumfontfamiliesexa" => Ok(Some(enumerate::handle_enum_font_families_ex_a(ctx)?)),
-        "enumfontfamiliesw" => Ok(Some(enumerate::handle_enum_font_families_w(ctx)?)),
-        "enumfontfamiliesa" => Ok(Some(enumerate::handle_enum_font_families_a(ctx)?)),
-        "enumfontsw" => Ok(Some(enumerate::handle_enum_fonts_w(ctx)?)),
-        "enumfontsa" => Ok(Some(enumerate::handle_enum_fonts_a(ctx)?)),
-        "getglyphoutlinew" => Ok(Some(enumerate::handle_get_glyph_outline_w(ctx)?)),
-        "getglyphoutlinea" => Ok(Some(enumerate::handle_get_glyph_outline_a(ctx)?)),
-        "addfontresourcew" => Ok(Some(enumerate::handle_add_font_resource_w(ctx)?)),
-        "addfontresourcea" => Ok(Some(enumerate::handle_add_font_resource_a(ctx)?)),
-        "removefontresourcew" => Ok(Some(enumerate::handle_remove_font_resource_w(ctx)?)),
-        "removefontresourcea" => Ok(Some(enumerate::handle_remove_font_resource_a(ctx)?)),
-        "setpixel" => Ok(Some(ctx.finish(1)?)),
-        "gdigetchardimensions" => Ok(Some(state::handle_gdi_get_char_dimensions(ctx)?)),
+        "enumfontfamiliesexw" => enumerate::handle_enum_font_families_ex_w,
+
+        "enumfontfamiliesexa" => enumerate::handle_enum_font_families_ex_a,
+
+        "enumfontfamiliesw" => enumerate::handle_enum_font_families_w,
+
+        "enumfontfamiliesa" => enumerate::handle_enum_font_families_a,
+
+        "enumfontsw" => enumerate::handle_enum_fonts_w,
+
+        "enumfontsa" => enumerate::handle_enum_fonts_a,
+
+        "getglyphoutlinew" => enumerate::handle_get_glyph_outline_w,
+
+        "getglyphoutlinea" => enumerate::handle_get_glyph_outline_a,
+
+        "addfontresourcew" => enumerate::handle_add_font_resource_w,
+
+        "addfontresourcea" => enumerate::handle_add_font_resource_a,
+
+        "removefontresourcew" => enumerate::handle_remove_font_resource_w,
+
+        "removefontresourcea" => enumerate::handle_remove_font_resource_a,
+
+        "setpixel" => |ctx| ctx.finish(1),
+
+        "gdigetchardimensions" => state::handle_gdi_get_char_dimensions,
+
         // Region round-trips and the DC's system region (ddraw's clipper).
-        "createrectrgnindirect" => Ok(Some(regions::handle_create_rect_rgn_indirect(ctx)?)),
-        "offsetrgn" => Ok(Some(regions::handle_offset_rgn(ctx)?)),
-        "getregiondata" => Ok(Some(regions::handle_get_region_data(ctx)?)),
-        "extcreateregion" => Ok(Some(regions::handle_ext_create_region(ctx)?)),
-        "getrandomrgn" => Ok(Some(regions::handle_get_random_rgn(ctx)?)),
-        "getdcorgex" => Ok(Some(regions::handle_get_dc_org_ex(ctx)?)),
-        "setdibcolortable" => Ok(Some(dib::handle_set_dib_color_table(ctx)?)),
+        "createrectrgnindirect" => regions::handle_create_rect_rgn_indirect,
+
+        "offsetrgn" => regions::handle_offset_rgn,
+
+        "getregiondata" => regions::handle_get_region_data,
+
+        "extcreateregion" => regions::handle_ext_create_region,
+
+        "getrandomrgn" => regions::handle_get_random_rgn,
+
+        "getdcorgex" => regions::handle_get_dc_org_ex,
+
+        "setdibcolortable" => dib::handle_set_dib_color_table,
+
         // The D3DKMT kernel thunks wined3d/ddraw/d3d8 reach through gdi32.
-        "d3dkmtopenadapterfromgdidisplayname" => {
-            Ok(Some(handle_open_adapter_from_gdi_display_name(ctx)?))
-        }
-        "d3dkmtopenadapterfromluid" => Ok(Some(handle_open_adapter_from_luid(ctx)?)),
-        "d3dkmtcloseadapter" => Ok(Some(handle_close_adapter(ctx)?)),
-        "d3dkmtcreatedevice" => Ok(Some(handle_create_device(ctx)?)),
-        "d3dkmtdestroydevice" => Ok(Some(handle_destroy_device(ctx)?)),
-        "d3dkmtqueryvideomemoryinfo" => Ok(Some(handle_query_video_memory_info(ctx)?)),
-        "d3dkmtsetvidpnsourceowner" => Ok(Some(handle_set_vidpn_source_owner(ctx)?)),
-        "d3dkmtescape" => Ok(Some(handle_escape(ctx)?)),
-        "d3dkmtcreatedcfrommemory" => Ok(Some(handle_create_dc_from_memory(ctx)?)),
-        "d3dkmtdestroydcfrommemory" => Ok(Some(handle_destroy_dc_from_memory(ctx)?)),
+        "d3dkmtopenadapterfromgdidisplayname" => handle_open_adapter_from_gdi_display_name,
+
+        "d3dkmtopenadapterfromluid" => handle_open_adapter_from_luid,
+
+        "d3dkmtcloseadapter" => handle_close_adapter,
+
+        "d3dkmtcreatedevice" => handle_create_device,
+
+        "d3dkmtdestroydevice" => handle_destroy_device,
+
+        "d3dkmtqueryvideomemoryinfo" => handle_query_video_memory_info,
+
+        "d3dkmtsetvidpnsourceowner" => handle_set_vidpn_source_owner,
+
+        "d3dkmtescape" => handle_escape,
+
+        "d3dkmtcreatedcfrommemory" => handle_create_dc_from_memory,
+
+        "d3dkmtdestroydcfrommemory" => handle_destroy_dc_from_memory,
+
         // Phase-3 stub wave: pixel-format delegation + gamma/bitmap/ICM.
-        "choosepixelformat" => Ok(Some(handle_choose_pixel_format(ctx)?)),
-        "setpixelformat" => Ok(Some(handle_set_pixel_format(ctx)?)),
-        "getpixelformat" => Ok(Some(handle_get_pixel_format(ctx)?)),
-        "describepixelformat" => Ok(Some(handle_describe_pixel_format(ctx)?)),
-        "swapbuffers" => Ok(Some(handle_swap_buffers(ctx)?)),
-        "createbitmap" => Ok(Some(handle_create_bitmap(ctx)?)),
-        "createpatternbrush" => Ok(Some(handle_create_pattern_brush(ctx)?)),
-        "setdevicegammaramp" => Ok(Some(handle_set_device_gamma_ramp(ctx)?)),
-        "getdevicegammaramp" => Ok(Some(handle_get_device_gamma_ramp(ctx)?)),
-        "geticmprofilew" => Ok(Some(handle_get_icm_profile_w(ctx)?)),
+        "choosepixelformat" => handle_choose_pixel_format,
+
+        "setpixelformat" => handle_set_pixel_format,
+
+        "getpixelformat" => handle_get_pixel_format,
+
+        "describepixelformat" => handle_describe_pixel_format,
+
+        "swapbuffers" => handle_swap_buffers,
+
+        "createbitmap" => handle_create_bitmap,
+
+        "createpatternbrush" => handle_create_pattern_brush,
+
+        "setdevicegammaramp" => handle_set_device_gamma_ramp,
+
+        "getdevicegammaramp" => handle_get_device_gamma_ramp,
+
+        "geticmprofilew" => handle_get_icm_profile_w,
+
         // Chromium's delay-load helper resolves the whole `gdi32.dll` import
         // directory before it paints anything, so the DC state, transform and
         // path exports it names all have to answer — see `gdi32::dc` for what
         // each one reports in place of the state WIE does not keep.
-        "savedc" => Ok(Some(dc::handle_save_dc(ctx)?)),
-        "restoredc" => Ok(Some(dc::handle_restore_dc(ctx)?)),
-        "canceldc" => Ok(Some(dc::handle_cancel_dc(ctx)?)),
-        "setstretchbltmode" => Ok(Some(dc::handle_set_stretch_blt_mode(ctx)?)),
-        "setpolyfillmode" => Ok(Some(dc::handle_set_poly_fill_mode(ctx)?)),
-        "setrop2" => Ok(Some(dc::handle_set_rop2(ctx)?)),
-        "setgraphicsmode" => Ok(Some(dc::handle_set_graphics_mode(ctx)?)),
-        "setarcdirection" => Ok(Some(dc::handle_set_arc_direction(ctx)?)),
-        "setmiterlimit" => Ok(Some(dc::handle_set_miter_limit(ctx)?)),
-        "setdcbrushcolor" => Ok(Some(dc::handle_set_dc_brush_color(ctx)?)),
-        "setdcpencolor" => Ok(Some(dc::handle_set_dc_pen_color(ctx)?)),
-        "setbrushorgex" => Ok(Some(dc::handle_set_brush_org_ex(ctx)?)),
-        "getcurrentobject" => Ok(Some(dc::handle_get_current_object(ctx)?)),
-        "getobjecttype" => Ok(Some(dc::handle_get_object_type(ctx)?)),
-        "getclipbox" => Ok(Some(dc::handle_get_clip_box(ctx)?)),
-        "getcliprgn" => Ok(Some(dc::handle_get_clip_rgn(ctx)?)),
-        "selectcliprgn" => Ok(Some(dc::handle_select_clip_rgn(ctx)?)),
-        "intersectcliprect" => Ok(Some(dc::handle_intersect_clip_rect(ctx)?)),
-        "equalrgn" => Ok(Some(dc::handle_equal_rgn(ctx)?)),
-        "getworldtransform" => Ok(Some(dc::handle_get_world_transform(ctx)?)),
-        "setworldtransform" => Ok(Some(dc::handle_set_world_transform(ctx)?)),
-        "modifyworldtransform" => Ok(Some(dc::handle_modify_world_transform(ctx)?)),
-        "movetoex" => Ok(Some(dc::handle_move_to_ex(ctx)?)),
-        "lineto" => Ok(Some(dc::handle_line_to(ctx)?)),
-        "polybezierto" => Ok(Some(dc::handle_poly_bezier_to(ctx)?)),
-        "beginpath" => Ok(Some(dc::handle_begin_path(ctx)?)),
-        "endpath" => Ok(Some(dc::handle_end_path(ctx)?)),
-        "closefigure" => Ok(Some(dc::handle_close_figure(ctx)?)),
-        "fillpath" => Ok(Some(dc::handle_fill_path(ctx)?)),
-        "strokepath" => Ok(Some(dc::handle_stroke_path(ctx)?)),
-        "strokeandfillpath" => Ok(Some(dc::handle_stroke_and_fill_path(ctx)?)),
-        "widenpath" => Ok(Some(dc::handle_widen_path(ctx)?)),
-        "selectclippath" => Ok(Some(dc::handle_select_clip_path(ctx)?)),
-        "extcreatepen" => Ok(Some(dc::handle_ext_create_pen(ctx)?)),
+        "savedc" => dc::handle_save_dc,
+
+        "restoredc" => dc::handle_restore_dc,
+
+        "canceldc" => dc::handle_cancel_dc,
+
+        "setstretchbltmode" => dc::handle_set_stretch_blt_mode,
+
+        "setpolyfillmode" => dc::handle_set_poly_fill_mode,
+
+        "setrop2" => dc::handle_set_rop2,
+
+        "setgraphicsmode" => dc::handle_set_graphics_mode,
+
+        "setarcdirection" => dc::handle_set_arc_direction,
+
+        "setmiterlimit" => dc::handle_set_miter_limit,
+
+        "setdcbrushcolor" => dc::handle_set_dc_brush_color,
+
+        "setdcpencolor" => dc::handle_set_dc_pen_color,
+
+        "setbrushorgex" => dc::handle_set_brush_org_ex,
+
+        "getcurrentobject" => dc::handle_get_current_object,
+
+        "getobjecttype" => dc::handle_get_object_type,
+
+        "getclipbox" => dc::handle_get_clip_box,
+
+        "getcliprgn" => dc::handle_get_clip_rgn,
+
+        "selectcliprgn" => dc::handle_select_clip_rgn,
+
+        "intersectcliprect" => dc::handle_intersect_clip_rect,
+
+        "equalrgn" => dc::handle_equal_rgn,
+
+        "getworldtransform" => dc::handle_get_world_transform,
+
+        "setworldtransform" => dc::handle_set_world_transform,
+
+        "modifyworldtransform" => dc::handle_modify_world_transform,
+
+        "movetoex" => dc::handle_move_to_ex,
+
+        "lineto" => dc::handle_line_to,
+
+        "polybezierto" => dc::handle_poly_bezier_to,
+
+        "beginpath" => dc::handle_begin_path,
+
+        "endpath" => dc::handle_end_path,
+
+        "closefigure" => dc::handle_close_figure,
+
+        "fillpath" => dc::handle_fill_path,
+
+        "strokepath" => dc::handle_stroke_path,
+
+        "strokeandfillpath" => dc::handle_stroke_and_fill_path,
+
+        "widenpath" => dc::handle_widen_path,
+
+        "selectclippath" => dc::handle_select_clip_path,
+
+        "extcreatepen" => dc::handle_ext_create_pen,
+
         // The font queries the same directory resolves: no font-file data, no
         // outline metrics, and one fixed advance per glyph.
-        "getcharwidthw" => Ok(Some(state::handle_get_char_width_w(ctx)?)),
-        "getfontdata" => Ok(Some(state::handle_get_font_data(ctx)?)),
-        "getoutlinetextmetricsw" => Ok(Some(state::handle_get_outline_text_metrics_w(ctx)?)),
-        "gettextfacea" => Ok(Some(state::handle_get_text_face_a(ctx)?)),
-        "gettextfacew" => Ok(Some(state::handle_get_text_face_w(ctx)?)),
-        "settextalign" => Ok(Some(state::handle_set_text_align(ctx)?)),
-        "setlayout" => Ok(Some(state::handle_set_layout(ctx)?)),
+        "getcharwidthw" => state::handle_get_char_width_w,
+
+        "getfontdata" => state::handle_get_font_data,
+
+        "getoutlinetextmetricsw" => state::handle_get_outline_text_metrics_w,
+
+        "gettextfacea" => state::handle_get_text_face_a,
+
+        "gettextfacew" => state::handle_get_text_face_w,
+
+        "settextalign" => state::handle_set_text_align,
+
+        "setlayout" => state::handle_set_layout,
+
         // No batching: every GDI call has already reached its surface.
-        "gdiflush" => ctx.finish(1).map(Some),
+        "gdiflush" => |ctx| ctx.finish(1),
+
         // Printing and enhanced-metafile stubs (no metafile device exists).
-        "extescape" => Ok(Some(metafile::handle_ext_escape(ctx)?)),
-        "gdicomment" => Ok(Some(metafile::handle_gdi_comment(ctx)?)),
-        "setabortproc" => Ok(Some(metafile::handle_set_abort_proc(ctx)?)),
-        "createenhmetafilew" => Ok(Some(metafile::handle_create_enh_meta_file_w(ctx)?)),
-        "closeenhmetafile" => Ok(Some(metafile::handle_close_enh_meta_file(ctx)?)),
-        "deleteenhmetafile" => Ok(Some(metafile::handle_delete_enh_meta_file(ctx)?)),
-        "enumenhmetafile" => Ok(Some(metafile::handle_enum_enh_meta_file(ctx)?)),
-        "getenhmetafilebits" => Ok(Some(metafile::handle_get_enh_meta_file_bits(ctx)?)),
-        "getenhmetafileheader" => Ok(Some(metafile::handle_get_enh_meta_file_header(ctx)?)),
-        "playenhmetafile" => Ok(Some(metafile::handle_play_enh_meta_file(ctx)?)),
-        "playenhmetafilerecord" => Ok(Some(metafile::handle_play_enh_meta_file_record(ctx)?)),
-        "setenhmetafilebits" => Ok(Some(metafile::handle_set_enh_meta_file_bits(ctx)?)),
+        "extescape" => metafile::handle_ext_escape,
+
+        "gdicomment" => metafile::handle_gdi_comment,
+
+        "setabortproc" => metafile::handle_set_abort_proc,
+
+        "createenhmetafilew" => metafile::handle_create_enh_meta_file_w,
+
+        "closeenhmetafile" => metafile::handle_close_enh_meta_file,
+
+        "deleteenhmetafile" => metafile::handle_delete_enh_meta_file,
+
+        "enumenhmetafile" => metafile::handle_enum_enh_meta_file,
+
+        "getenhmetafilebits" => metafile::handle_get_enh_meta_file_bits,
+
+        "getenhmetafileheader" => metafile::handle_get_enh_meta_file_header,
+
+        "playenhmetafile" => metafile::handle_play_enh_meta_file,
+
+        "playenhmetafilerecord" => metafile::handle_play_enh_meta_file_record,
+
+        "setenhmetafilebits" => metafile::handle_set_enh_meta_file_bits,
+
         // The three MSIMG32 exports are GDI32's in real Windows, and Wine's
         // `msimg32.dll` is a forwarder to exactly these names: a guest that
         // loads it reaches the forward target, so the compositing that
         // `crate::msimg32` already does must answer here too.
-        "gdialphablend" => crate::msimg32::dispatch_msimg32(ctx, "alphablend"),
-        "gdigradientfill" => crate::msimg32::dispatch_msimg32(ctx, "gradientfill"),
-        "gditransparentblt" => crate::msimg32::dispatch_msimg32(ctx, "transparentblt"),
-        _ => Ok(None),
-    }
+        "gdialphablend" => {
+            return crate::soft_dispatch::find(crate::msimg32::DISPATCH, "alphablend");
+        }
+
+        "gdigradientfill" => {
+            return crate::soft_dispatch::find(crate::msimg32::DISPATCH, "gradientfill");
+        }
+
+        "gditransparentblt" => {
+            return crate::soft_dispatch::find(crate::msimg32::DISPATCH, "transparentblt");
+        }
+
+        _ => return None,
+    };
+    Some(handler)
+}
+
+pub fn dispatch_gdi32_extra(
+    ctx: &mut crate::HandlerContext<'_>,
+    name: &str,
+) -> Result<Option<crate::WinApiHandlerResult>> {
+    crate::soft_dispatch::run(ctx, soft_handler(name))
 }
 
 // ── Phase-3 stub wave ────────────────────────────────────────────────────
