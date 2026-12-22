@@ -48,7 +48,8 @@ const LAST_SAVE: Duration = Duration::from_secs(640);
 pub(super) struct Template {
     entry: u64,
     words: Box<[u32]>,
-    /// Guest address as an offset from `entry`, and the word it starts at.
+    /// Guest address as an offset from `entry`, and the word it starts at. In
+    /// address order.
     entries: Box<[(i32, u32)]>,
     span: (u64, u64),
     stubs: Box<[(u64, usize)]>,
@@ -69,7 +70,7 @@ impl Template {
             .entries
             .iter()
             .map(|&(ip, word)| {
-                let offset = i32::try_from(ip.wrapping_sub(entry).cast_signed()).ok()?;
+                let offset = i32::try_from(ip_offset(ip, entry)).ok()?;
                 Some((offset, u32::try_from(word).ok()?))
             })
             .collect::<Option<_>>()?;
@@ -135,6 +136,27 @@ impl Template {
             .map(move |&(offset, word)| (self.ip(offset), at + word as usize))
     }
 
+    /// The first word of the instruction at `ip`, if it translated that.
+    pub(super) fn word(&self, ip: u64) -> Option<usize> {
+        let offset = i32::try_from(ip_offset(ip, self.entry)).ok()?;
+        let entries = &self.entries;
+        let found = entries.binary_search_by_key(&offset, |&(at, _)| at).ok()?;
+        Some(entries[found].1 as usize)
+    }
+
+    /// Which of the 64 addresses from `first` on it translated, as a bit each.
+    pub(super) fn addresses_in(&self, first: u64) -> u64 {
+        let from = ip_offset(first, self.entry);
+        let start = self
+            .entries
+            .partition_point(|&(offset, _)| i64::from(offset) < from);
+        self.entries[start..]
+            .iter()
+            .map(|&(offset, _)| i64::from(offset) - from)
+            .take_while(|&place| place < 64)
+            .fold(0, |set, place| set | 1 << place)
+    }
+
     /// Target and word of every lookup stub, for a unit at word `at`.
     pub(super) fn stubs(&self, at: usize) -> impl Iterator<Item = (u64, usize)> + '_ {
         self.stubs.iter().map(move |&(ip, stub)| (ip, at + stub))
@@ -194,6 +216,11 @@ impl Template {
             + size_of_val(&*self.stubs)
             + self.source.footprint()
     }
+}
+
+/// `ip` as an offset from `entry`.
+fn ip_offset(ip: u64, entry: u64) -> i64 {
+    ip.wrapping_sub(entry).cast_signed()
 }
 
 type Units = HashMap<u64, Arc<Template>>;
