@@ -1,11 +1,12 @@
 use super::{
     Context, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, FILE_BEGIN, FILE_CURRENT, FILE_END,
-    FIXED_SYSTEM_FILETIME, HandlerContext, INVALID_SET_FILE_POINTER, Result, WinApiHandlerResult,
-    find_open_file, find_open_file_mut, is_main_module_path, is_open_file_handle, read_u64,
-    ret_bool_true, ret_u64, write_guest_u16, write_guest_u32, write_guest_u64,
+    HandlerContext, INVALID_SET_FILE_POINTER, Result, WinApiHandlerResult, find_open_file,
+    find_open_file_mut, is_main_module_path, is_open_file_handle, read_u64, ret_bool_true, ret_u64,
+    write_guest_u16, write_guest_u32, write_guest_u64,
 };
 use crate::guest_layout::SystemTime;
 use crate::guest_memory::with_typed_write;
+use crate::kernel32::FIXED_SYSTEM_FILETIME;
 
 /// Handles `KERNEL32.dll!FileTimeToLocalFileTime`.
 pub fn handle_file_time_to_local_file_time(
@@ -145,19 +146,20 @@ pub fn handle_get_file_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         .read_r9()
         .context("failed to read R9 for GetFileTime")?;
 
-    let success = is_open_file_handle(state, handle);
+    let times = find_open_file(state, handle).map(crate::OpenGuestFile::times);
+    let success = times.is_some();
 
-    if success {
+    if let Some(times) = times {
         if creation_time_va != 0 {
-            write_guest_u64(engine, creation_time_va, FIXED_SYSTEM_FILETIME)?;
+            write_guest_u64(engine, creation_time_va, times.creation)?;
         }
 
         if last_access_time_va != 0 {
-            write_guest_u64(engine, last_access_time_va, FIXED_SYSTEM_FILETIME)?;
+            write_guest_u64(engine, last_access_time_va, times.access)?;
         }
 
         if last_write_time_va != 0 {
-            write_guest_u64(engine, last_write_time_va, FIXED_SYSTEM_FILETIME)?;
+            write_guest_u64(engine, last_write_time_va, times.write)?;
         }
 
         state.process.last_error = 0;

@@ -142,6 +142,15 @@ pub(crate) fn finish_delete_file(state: &mut WinApiState, path: &str) -> u64 {
     0
 }
 
+/// Remove what a closing handle was marked to delete, file or directory.
+pub(crate) fn finish_delete_on_close(state: &mut WinApiState, path: &str, directory: bool) -> u64 {
+    if directory {
+        finish_remove_directory(state, path)
+    } else {
+        finish_delete_file(state, path)
+    }
+}
+
 pub(crate) fn finish_remove_directory(state: &mut WinApiState, path: &str) -> u64 {
     if path.is_empty() {
         state.process.last_error = ERROR_PATH_NOT_FOUND;
