@@ -2,7 +2,7 @@
 
 use crate::mem::GuestMemory;
 use crate::regs::{self, RegFile, Rflags};
-use iced_x86::{Instruction, Register};
+use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use super::{StepExecError, read_mem_value, write_mem_value};
 
@@ -77,12 +77,97 @@ unsafe fn host_fill_pattern(host: *mut u8, len: usize, pattern_word: u64, size: 
     }
 }
 
+/// A form the paths below do not read: 32-bit pointers and count (`67h`), or a
+/// source relative to `fs`/`gs`.
+fn is_unusual(instr: &Instruction) -> bool {
+    has_short_pointers(instr)
+        || matches!(instr.segment_prefix(), Register::FS | Register::GS)
+            && !matches!(
+                instr.mnemonic(),
+                Mnemonic::Lodsb | Mnemonic::Lodsw | Mnemonic::Lodsd | Mnemonic::Lodsq
+            )
+}
+
+fn has_short_pointers(instr: &Instruction) -> bool {
+    (0..2).any(|i| matches!(instr.op_kind(i), OpKind::MemorySegESI | OpKind::MemoryESEDI))
+}
+
+/// One element at a time, whatever the prefixes.
+fn string_unusual(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+    size: usize,
+) -> Result<(), StepExecError> {
+    use Mnemonic as M;
+    let mask = if has_short_pointers(instr) {
+        u64::from(u32::MAX)
+    } else {
+        u64::MAX
+    };
+    // Only the source takes the override: `[rdi]` is always `es:`.
+    let segment = match instr.segment_prefix() {
+        Register::FS | Register::GS => regs.gs_base(),
+        _ => 0,
+    };
+    let step = df_step(regs, size) as u64;
+    let repeats = has_any_rep(instr);
+    while !repeats || regs.rcx() & mask != 0 {
+        let source = (regs.rsi() & mask).wrapping_add(segment);
+        let target = regs.rdi() & mask;
+        let accumulator = regs.rax() & regs::size_mask(size);
+        let (reads_source, writes_target, compares) = match instr.mnemonic() {
+            M::Movsb | M::Movsw | M::Movsd | M::Movsq => (true, true, false),
+            M::Lodsb | M::Lodsw | M::Lodsd | M::Lodsq => (true, false, false),
+            M::Stosb | M::Stosw | M::Stosd | M::Stosq => (false, true, false),
+            M::Scasb | M::Scasw | M::Scasd | M::Scasq => (false, false, true),
+            _ => (true, false, true),
+        };
+        let left = if reads_source {
+            read_mem_value(mem, source, size)?
+        } else {
+            accumulator
+        };
+        if writes_target {
+            write_mem_value(mem, target, left, size)?;
+        } else if compares {
+            let right = read_mem_value(mem, target, size)?;
+            regs::set_sub_flags(regs, left, right, left.wrapping_sub(right), size);
+        } else {
+            match size {
+                1 => regs.write_reg(Register::AL, left)?,
+                2 => regs.write_reg(Register::AX, left)?,
+                4 => regs.write_reg(Register::EAX, left)?,
+                _ => regs.set_rax(left),
+            }
+        }
+        if reads_source {
+            regs.set_rsi(regs.rsi().wrapping_add(step) & mask);
+        }
+        if writes_target || compares {
+            regs.set_rdi(regs.rdi().wrapping_add(step) & mask);
+        }
+        if !repeats {
+            break;
+        }
+        regs.set_rcx(regs.rcx().wrapping_sub(1) & mask);
+        let equal = regs.flag(Rflags::ZF);
+        if compares && equal == instr.has_repne_prefix() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn exec_stos(
     mem: &GuestMemory,
     regs: &mut RegFile,
     instr: &Instruction,
     size: usize,
 ) -> Result<(), StepExecError> {
+    if is_unusual(instr) {
+        return string_unusual(mem, regs, instr, size);
+    }
     let stay = string_stos(mem, regs, size, has_any_rep(instr))?;
     apply_string_stay(regs, instr, stay);
     Ok(())
@@ -194,6 +279,9 @@ pub(super) fn exec_movs(
     instr: &Instruction,
     size: usize,
 ) -> Result<(), StepExecError> {
+    if is_unusual(instr) {
+        return string_unusual(mem, regs, instr, size);
+    }
     let stay = string_movs(mem, regs, size, has_any_rep(instr))?;
     apply_string_stay(regs, instr, stay);
     Ok(())
@@ -344,6 +432,9 @@ pub(super) fn exec_lods(
     instr: &Instruction,
     size: usize,
 ) -> Result<(), StepExecError> {
+    if is_unusual(instr) {
+        return string_unusual(mem, regs, instr, size);
+    }
     // `lods` is the string form whose one memory operand takes an override.
     let segment = match instr.segment_prefix() {
         Register::FS | Register::GS => regs.gs_base(),
@@ -401,6 +492,9 @@ pub(super) fn exec_scas(
     instr: &Instruction,
     size: usize,
 ) -> Result<(), StepExecError> {
+    if is_unusual(instr) {
+        return string_unusual(mem, regs, instr, size);
+    }
     let stay = string_scas(
         mem,
         regs,
@@ -461,6 +555,9 @@ pub(super) fn exec_cmps(
     instr: &Instruction,
     size: usize,
 ) -> Result<(), StepExecError> {
+    if is_unusual(instr) {
+        return string_unusual(mem, regs, instr, size);
+    }
     let stay = string_cmps(
         mem,
         regs,

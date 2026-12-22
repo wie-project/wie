@@ -569,12 +569,15 @@ pub(super) fn try_exec(
             let imm = instr.immediate8();
             binary_xmm(mem, regs, instr, |a, b| {
                 let (a, b) = (as_f32x4(a), as_f32x4(b));
-                let mut sum = 0.0_f32;
-                for i in 0..4 {
+                let product = |i: usize| {
                     if (imm >> (4 + i)) & 1 != 0 {
-                        sum += a[i] * b[i];
+                        a[i] * b[i]
+                    } else {
+                        0.0
                     }
-                }
+                };
+                // The hardware adds the two pairs, then the two sums.
+                let sum = (product(0) + product(1)) + (product(2) + product(3));
                 let mut out = [0.0_f32; 4];
                 for (i, slot) in out.iter_mut().enumerate() {
                     if (imm >> i) & 1 != 0 {
