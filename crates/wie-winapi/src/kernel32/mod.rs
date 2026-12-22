@@ -894,608 +894,1007 @@ pub(crate) const EXPORTS: &[&str] = &[
     "waitnamedpipew",
 ];
 
-pub fn dispatch_kernel32_extra(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    let lowercase_name = name.to_ascii_lowercase();
-    match lowercase_name.as_str() {
-        "virtualalloc" => Ok(Some(handle_virtual_alloc(ctx)?)),
-        "virtualfree" => Ok(Some(handle_virtual_free(ctx)?)),
-        "virtualprotect" => Ok(Some(handle_virtual_protect(ctx)?)),
-        "virtualquery" => Ok(Some(handle_virtual_query(ctx)?)),
-        "virtualqueryex" => Ok(Some(handle_virtual_query_ex(ctx)?)),
-        "readprocessmemory" => Ok(Some(handle_read_process_memory(ctx)?)),
+pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandler> {
+    let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
+        "virtualalloc" => handle_virtual_alloc,
+
+        "virtualfree" => handle_virtual_free,
+
+        "virtualprotect" => handle_virtual_protect,
+
+        "virtualquery" => handle_virtual_query,
+
+        "virtualqueryex" => handle_virtual_query_ex,
+
+        "readprocessmemory" => handle_read_process_memory,
+
         // The `Ex` family and `WriteProcessMemory`: each names a process, and a
         // process that is not this session runs against the TARGET's address
         // space through the cross-process path (`crate::xproc_mem`). Chromium's
         // sandbox broker is the caller that matters: it allocates its child's
         // interception buffer with `VirtualAllocEx` and fills it with
         // `WriteProcessMemory` before the child executes an instruction.
-        "virtualallocex" => Ok(Some(handle_virtual_alloc_ex(ctx)?)),
-        "virtualfreeex" => Ok(Some(handle_virtual_free_ex(ctx)?)),
-        "virtualprotectex" => Ok(Some(handle_virtual_protect_ex(ctx)?)),
-        "writeprocessmemory" => Ok(Some(handle_write_process_memory(ctx)?)),
+        "virtualallocex" => handle_virtual_alloc_ex,
+
+        "virtualfreeex" => handle_virtual_free_ex,
+
+        "virtualprotectex" => handle_virtual_protect_ex,
+
+        "writeprocessmemory" => handle_write_process_memory,
+
         // Advisory: TRUE means "the request was understood", and the ranges
         // fault in like any other guest page.
-        "prefetchvirtualmemory" => Ok(Some(handle_prefetch_virtual_memory(ctx)?)),
+        "prefetchvirtualmemory" => handle_prefetch_virtual_memory,
+
         // The psapi module surface: Wine's `dbghelp` enumerates the process
         // modules through the `K32*` spellings on `kernelbase.dll`, which
         // `builtin_export_library` routes to the same handlers.
-        "enumprocessmodulesex" | "k32enumprocessmodulesex" => {
-            Ok(Some(handle_enum_process_modules_ex(ctx)?))
-        }
-        "getmoduleinformation" | "k32getmoduleinformation" => {
-            Ok(Some(handle_get_module_information(ctx)?))
-        }
-        "getmodulefilenameexw" | "k32getmodulefilenameexw" => {
-            Ok(Some(handle_get_module_file_name_ex_w(ctx)?))
-        }
-        "k32getmodulefilenameexa" => Ok(Some(handle_k32_get_module_file_name_ex_a(ctx)?)),
-        "k32enumprocessmodules" => Ok(Some(handle_k32_enum_process_modules(ctx)?)),
-        "k32enumprocesses" => Ok(Some(handle_k32_enum_processes(ctx)?)),
-        "k32getmodulebasenamea" => Ok(Some(handle_k32_get_module_base_name_a(ctx)?)),
-        "k32getmodulebasenamew" => Ok(Some(handle_k32_get_module_base_name_w(ctx)?)),
-        "k32getprocessimagefilenamea" => Ok(Some(handle_k32_get_process_image_file_name_a(ctx)?)),
-        "k32getprocessimagefilenamew" => Ok(Some(handle_k32_get_process_image_file_name_w(ctx)?)),
-        "k32getprocessmemoryinfo" => Ok(Some(handle_k32_get_process_memory_info(ctx)?)),
-        "k32getperformanceinfo" => Ok(Some(handle_k32_get_performance_info(ctx)?)),
-        "freeresource" => Ok(Some(handle_free_resource(ctx)?)),
+        "enumprocessmodulesex" | "k32enumprocessmodulesex" => handle_enum_process_modules_ex,
+
+        "getmoduleinformation" | "k32getmoduleinformation" => handle_get_module_information,
+
+        "getmodulefilenameexw" | "k32getmodulefilenameexw" => handle_get_module_file_name_ex_w,
+
+        "k32getmodulefilenameexa" => handle_k32_get_module_file_name_ex_a,
+
+        "k32enumprocessmodules" => handle_k32_enum_process_modules,
+
+        "k32enumprocesses" => handle_k32_enum_processes,
+
+        "k32getmodulebasenamea" => handle_k32_get_module_base_name_a,
+
+        "k32getmodulebasenamew" => handle_k32_get_module_base_name_w,
+
+        "k32getprocessimagefilenamea" => handle_k32_get_process_image_file_name_a,
+
+        "k32getprocessimagefilenamew" => handle_k32_get_process_image_file_name_w,
+
+        "k32getprocessmemoryinfo" => handle_k32_get_process_memory_info,
+
+        "k32getperformanceinfo" => handle_k32_get_performance_info,
+
+        "freeresource" => handle_free_resource,
+
         // normaliz.dll — the DLL Wine's PE `kernelbase.dll` forwards to for
         // Unicode normalisation and IDN conversion.
-        "normalizestring" => Ok(Some(handle_normalize_string(ctx)?)),
-        "isnormalizedstring" => Ok(Some(handle_is_normalized_string(ctx)?)),
-        "idntoascii" => Ok(Some(handle_idn_to_ascii(ctx)?)),
-        "idntounicode" => Ok(Some(handle_idn_to_unicode(ctx)?)),
-        "idntonameprepunicode" => Ok(Some(handle_idn_to_nameprep_unicode(ctx)?)),
+        "normalizestring" => handle_normalize_string,
+
+        "isnormalizedstring" => handle_is_normalized_string,
+
+        "idntoascii" => handle_idn_to_ascii,
+
+        "idntounicode" => handle_idn_to_unicode,
+
+        "idntonameprepunicode" => handle_idn_to_nameprep_unicode,
+
         // Profile sections — Wine's `msacm32` / `avifil32` enumerate their
         // driver sections from `DllMain`, and `WritePrivateProfileString` is
         // how a shell layer persists a folder default.
-        "getprivateprofilesectionw" => Ok(Some(handle_get_private_profile_section_w(ctx)?)),
-        "getprivateprofilesectiona" => Ok(Some(handle_get_private_profile_section_a(ctx)?)),
-        "writeprivateprofilestringw" => Ok(Some(handle_write_private_profile_string_w(ctx)?)),
-        "copyfilew" => Ok(Some(handle_copy_file_w(ctx)?)),
-        "copyfilea" => Ok(Some(handle_copy_file_a(ctx)?)),
-        "lstrcmpia" => Ok(Some(handle_lstrcmpi_a(ctx)?)),
-        "isbadreadptr" => Ok(Some(handle_is_bad_read_ptr(ctx)?)),
-        "systemtimetofiletime" => Ok(Some(handle_system_time_to_file_time(ctx)?)),
-        "processidtosessionid" => Ok(Some(handle_process_id_to_session_id(ctx)?)),
-        "getnativesysteminfo" => Ok(Some(handle_get_native_system_info(ctx)?)),
-        "geterrormode" => Ok(Some(handle_get_error_mode(ctx)?)),
-        "switchtothread" => Ok(Some(handle_switch_to_thread(ctx)?)),
+        "getprivateprofilesectionw" => handle_get_private_profile_section_w,
+
+        "getprivateprofilesectiona" => handle_get_private_profile_section_a,
+
+        "writeprivateprofilestringw" => handle_write_private_profile_string_w,
+
+        "copyfilew" => handle_copy_file_w,
+
+        "copyfilea" => handle_copy_file_a,
+
+        "lstrcmpia" => handle_lstrcmpi_a,
+
+        "isbadreadptr" => handle_is_bad_read_ptr,
+
+        "systemtimetofiletime" => handle_system_time_to_file_time,
+
+        "processidtosessionid" => handle_process_id_to_session_id,
+
+        "getnativesysteminfo" => handle_get_native_system_info,
+
+        "geterrormode" => handle_get_error_mode,
+
+        "switchtothread" => handle_switch_to_thread,
+
         // No fiber API exists here, so no thread was ever converted to one.
-        "isthreadafiber" => Ok(Some(ctx.finish(0)?)),
-        "k32queryworkingsetex" => Ok(Some(handle_k32_query_working_set_ex(ctx)?)),
-        "getprocessiocounters" => Ok(Some(handle_get_process_io_counters(ctx)?)),
-        "queryprocesscycletime" | "querythreadcycletime" => Ok(Some(handle_query_cycle_time(ctx)?)),
-        "getthreadpriorityboost" => Ok(Some(handle_get_thread_priority_boost(ctx)?)),
+        "isthreadafiber" => |ctx| ctx.finish(0),
+
+        "k32queryworkingsetex" => handle_k32_query_working_set_ex,
+
+        "getprocessiocounters" => handle_get_process_io_counters,
+
+        "queryprocesscycletime" | "querythreadcycletime" => handle_query_cycle_time,
+
+        "getthreadpriorityboost" => handle_get_thread_priority_boost,
+
         "setthreadpriorityboost"
         | "setprocessinformation"
         | "powersetrequest"
         | "powerclearrequest"
-        | "needcurrentdirectoryforexepathw" => Ok(Some(handle_accepted_hint(ctx)?)),
-        "powercreaterequest" => Ok(Some(handle_power_create_request(ctx)?)),
-        "setfilecompletionnotificationmodes" => {
-            Ok(Some(handle_set_file_completion_notification_modes(ctx)?))
-        }
+        | "needcurrentdirectoryforexepathw" => handle_accepted_hint,
+
+        "powercreaterequest" => handle_power_create_request,
+
+        "setfilecompletionnotificationmodes" => handle_set_file_completion_notification_modes,
+
         "getnamedpipeclientprocessid" | "getnamedpipeserverprocessid" => {
-            Ok(Some(handle_get_named_pipe_process_id(ctx)?))
+            handle_get_named_pipe_process_id
         }
-        "getcurrentpackagefullname" => Ok(Some(handle_get_current_package_family_name(ctx)?)),
-        "getpackagesbypackagefamily" => Ok(Some(handle_get_packages_by_package_family(ctx)?)),
-        "getpackagepathbyfullname" => Ok(Some(handle_get_package_path_by_full_name(ctx)?)),
-        "createtoolhelp32snapshot" => Ok(Some(handle_create_toolhelp32_snapshot(ctx)?)),
-        "process32firstw" | "process32nextw" => Ok(Some(handle_process32_next(ctx)?)),
-        "createsymboliclinkw" => Ok(Some(handle_create_symbolic_link_w(ctx)?)),
-        "compareobjecthandles" => Ok(Some(handle_compare_object_handles(ctx)?)),
-        "getvolumepathnamew" => Ok(Some(handle_get_volume_path_name_w(ctx)?)),
-        "lcidtolocalename" => Ok(Some(handle_lcid_to_locale_name(ctx)?)),
-        "getusergeoid" => Ok(Some(handle_get_user_geo_id(ctx)?)),
-        "getgeoinfow" => Ok(Some(handle_get_geo_info_w(ctx)?)),
-        "getthreadgroupaffinity" => Ok(Some(handle_get_thread_group_affinity(ctx)?)),
-        "registerapplicationrestart" => Ok(Some(handle_register_application_restart(ctx)?)),
-        "reopenfile" => Ok(Some(handle_reopen_file(ctx)?)),
-        "sleepex" => Ok(Some(apc::handle_sleep_ex(ctx)?)),
-        "queueuserapc" => Ok(Some(apc::handle_queue_user_apc(ctx)?)),
+
+        "getcurrentpackagefullname" => handle_get_current_package_family_name,
+
+        "getpackagesbypackagefamily" => handle_get_packages_by_package_family,
+
+        "getpackagepathbyfullname" => handle_get_package_path_by_full_name,
+
+        "createtoolhelp32snapshot" => handle_create_toolhelp32_snapshot,
+
+        "process32firstw" | "process32nextw" => handle_process32_next,
+
+        "createsymboliclinkw" => handle_create_symbolic_link_w,
+
+        "compareobjecthandles" => handle_compare_object_handles,
+
+        "getvolumepathnamew" => handle_get_volume_path_name_w,
+
+        "lcidtolocalename" => handle_lcid_to_locale_name,
+
+        "getusergeoid" => handle_get_user_geo_id,
+
+        "getgeoinfow" => handle_get_geo_info_w,
+
+        "getthreadgroupaffinity" => handle_get_thread_group_affinity,
+
+        "registerapplicationrestart" => handle_register_application_restart,
+
+        "reopenfile" => handle_reopen_file,
+
+        "sleepex" => apc::handle_sleep_ex,
+
+        "queueuserapc" => apc::handle_queue_user_apc,
+
         // Host time is already sub-microsecond; the precise variant only
         // differs on Windows, where the plain one ticks at ~15 ms.
-        "getsystemtimepreciseasfiletime" => Ok(Some(handle_get_system_time_as_file_time(ctx)?)),
+        "getsystemtimepreciseasfiletime" => handle_get_system_time_as_file_time,
+
         "queryunbiasedinterrupttime" | "queryunbiasedinterrupttimeprecise" => {
-            Ok(Some(handle_query_unbiased_interrupt_time(ctx)?))
+            handle_query_unbiased_interrupt_time
         }
-        "virtuallock" => Ok(Some(handle_virtual_lock(ctx)?)),
-        "virtualunlock" => Ok(Some(handle_virtual_unlock(ctx)?)),
-        "arefileapisansi" => Ok(Some(handle_are_file_apis_ansi(ctx)?)),
-        "checkremotedebuggerpresent" => Ok(Some(handle_check_remote_debugger_present(ctx)?)),
-        "rtlcapturestackbacktrace" => Ok(Some(handle_rtl_capture_stack_back_trace(ctx)?)),
-        "getpriorityclass" => Ok(Some(handle_get_priority_class(ctx)?)),
-        "setpriorityclass" => Ok(Some(handle_set_priority_class(ctx)?)),
-        "getprocesshandlecount" => Ok(Some(handle_get_process_handle_count(ctx)?)),
-        "getprocessinformation" => Ok(Some(handle_get_process_information(ctx)?)),
-        "getprocessmitigationpolicy" => Ok(Some(handle_get_process_mitigation_policy(ctx)?)),
+
+        "virtuallock" => handle_virtual_lock,
+
+        "virtualunlock" => handle_virtual_unlock,
+
+        "arefileapisansi" => handle_are_file_apis_ansi,
+
+        "checkremotedebuggerpresent" => handle_check_remote_debugger_present,
+
+        "rtlcapturestackbacktrace" => handle_rtl_capture_stack_back_trace,
+
+        "getpriorityclass" => handle_get_priority_class,
+
+        "setpriorityclass" => handle_set_priority_class,
+
+        "getprocesshandlecount" => handle_get_process_handle_count,
+
+        "getprocessinformation" => handle_get_process_information,
+
+        "getprocessmitigationpolicy" => handle_get_process_mitigation_policy,
+
         // Package identity: WIE runs unpackaged binaries, so the honest answer
         // is APPMODEL_ERROR_NO_PACKAGE. Chromium and Electron probe these to
         // decide whether they are packaged.
-        "getdynamictimezoneinformation" => Ok(Some(handle_get_dynamic_time_zone_information(ctx)?)),
-        "getpackagefamilyname" => Ok(Some(handle_get_package_family_name(ctx)?)),
-        "getcurrentpackagefamilyname" => Ok(Some(handle_get_current_package_family_name(ctx)?)),
-        "getproductinfo" => Ok(Some(handle_get_product_info(ctx)?)),
-        "getsystemtimeadjustment" => Ok(Some(handle_get_system_time_adjustment(ctx)?)),
-        "getcurrentprocessornumber" => Ok(Some(handle_get_current_processor_number(ctx)?)),
+        "getdynamictimezoneinformation" => handle_get_dynamic_time_zone_information,
+
+        "getpackagefamilyname" => handle_get_package_family_name,
+
+        "getcurrentpackagefamilyname" => handle_get_current_package_family_name,
+
+        "getproductinfo" => handle_get_product_info,
+
+        "getsystemtimeadjustment" => handle_get_system_time_adjustment,
+
+        "getcurrentprocessornumber" => handle_get_current_processor_number,
+
         "getactiveprocessorcount" | "getmaximumprocessorcount" => {
-            Ok(Some(process_thread::handle_get_processor_count(ctx)?))
+            process_thread::handle_get_processor_count
         }
+
         "getactiveprocessorgroupcount" | "getmaximumprocessorgroupcount" => {
-            Ok(Some(process_thread::handle_get_processor_group_count(ctx)?))
+            process_thread::handle_get_processor_group_count
         }
-        "flushprocesswritebuffers" => Ok(Some(handle_flush_process_write_buffers(ctx)?)),
-        "initializesrwlock" => Ok(Some(handle_initialize_srw_lock(ctx)?)),
-        "acquiresrwlockexclusive" => Ok(Some(handle_acquire_srw_lock_exclusive(ctx)?)),
-        "tryacquiresrwlockexclusive" => Ok(Some(handle_try_acquire_srw_lock_exclusive(ctx)?)),
-        "releasesrwlockexclusive" => Ok(Some(handle_release_srw_lock_exclusive(ctx)?)),
-        "acquiresrwlockshared" => Ok(Some(handle_acquire_srw_lock_shared(ctx)?)),
-        "tryacquiresrwlockshared" => Ok(Some(handle_try_acquire_srw_lock_shared(ctx)?)),
-        "releasesrwlockshared" => Ok(Some(handle_release_srw_lock_shared(ctx)?)),
-        "initializeconditionvariable" => Ok(Some(handle_initialize_condition_variable(ctx)?)),
-        "wakeallconditionvariable" => Ok(Some(handle_wake_all_condition_variable(ctx)?)),
-        "sleepconditionvariablecs" => Ok(Some(handle_sleep_condition_variable_cs(ctx)?)),
-        "sleepconditionvariablesrw" => Ok(Some(handle_sleep_condition_variable_srw(ctx)?)),
-        "wakeconditionvariable" => Ok(Some(handle_wake_condition_variable(ctx)?)),
-        "waitonaddress" => Ok(Some(handle_wait_on_address(ctx)?)),
-        "wakebyaddresssingle" => Ok(Some(handle_wake_by_address_single(ctx)?)),
-        "wakebyaddressall" => Ok(Some(handle_wake_by_address_all(ctx)?)),
-        "flushinstructioncache" => Ok(Some(handle_flush_instruction_cache(ctx)?)),
-        "initonceinitialize" => Ok(Some(handle_init_once_initialize(ctx)?)),
-        "initoncebegininitialize" => Ok(Some(handle_init_once_begin_initialize(ctx)?)),
-        "initoncecomplete" => Ok(Some(handle_init_once_complete(ctx)?)),
-        "initonceexecuteonce" => Ok(Some(handle_init_once_execute_once(ctx)?)),
-        "tlssetvalue" => Ok(Some(handle_tls_set_value(ctx)?)),
-        "tlsalloc" => Ok(Some(handle_tls_alloc(ctx)?)),
-        "tlsfree" => Ok(Some(handle_tls_free(ctx)?)),
+
+        "flushprocesswritebuffers" => handle_flush_process_write_buffers,
+
+        "initializesrwlock" => handle_initialize_srw_lock,
+
+        "acquiresrwlockexclusive" => handle_acquire_srw_lock_exclusive,
+
+        "tryacquiresrwlockexclusive" => handle_try_acquire_srw_lock_exclusive,
+
+        "releasesrwlockexclusive" => handle_release_srw_lock_exclusive,
+
+        "acquiresrwlockshared" => handle_acquire_srw_lock_shared,
+
+        "tryacquiresrwlockshared" => handle_try_acquire_srw_lock_shared,
+
+        "releasesrwlockshared" => handle_release_srw_lock_shared,
+
+        "initializeconditionvariable" => handle_initialize_condition_variable,
+
+        "wakeallconditionvariable" => handle_wake_all_condition_variable,
+
+        "sleepconditionvariablecs" => handle_sleep_condition_variable_cs,
+
+        "sleepconditionvariablesrw" => handle_sleep_condition_variable_srw,
+
+        "wakeconditionvariable" => handle_wake_condition_variable,
+
+        "waitonaddress" => handle_wait_on_address,
+
+        "wakebyaddresssingle" => handle_wake_by_address_single,
+
+        "wakebyaddressall" => handle_wake_by_address_all,
+
+        "flushinstructioncache" => handle_flush_instruction_cache,
+
+        "initonceinitialize" => handle_init_once_initialize,
+
+        "initoncebegininitialize" => handle_init_once_begin_initialize,
+
+        "initoncecomplete" => handle_init_once_complete,
+
+        "initonceexecuteonce" => handle_init_once_execute_once,
+
+        "tlssetvalue" => handle_tls_set_value,
+
+        "tlsalloc" => handle_tls_alloc,
+
+        "tlsfree" => handle_tls_free,
+
         // MT.2 / MT.3
-        "createthread" => Ok(Some(handle_create_thread(ctx)?)),
-        "createremotethread" => Ok(Some(handle_create_remote_thread(ctx)?)),
-        "exitthread" => Ok(Some(handle_exit_thread(ctx)?)),
-        "getexitcodethread" => Ok(Some(handle_get_exit_code_thread(ctx)?)),
-        "waitforsingleobject" => Ok(Some(handle_wait_for_single_object(ctx)?)),
-        "createeventw" => Ok(Some(ipc::handle_create_event_w(ctx)?)),
-        "createeventa" => Ok(Some(ipc::handle_create_event_a(ctx)?)),
-        "setevent" => Ok(Some(handle_set_event(ctx)?)),
-        "resetevent" => Ok(Some(handle_reset_event(ctx)?)),
-        "getcurrentthread" => Ok(Some(handle_get_current_thread(ctx)?)),
+        "createthread" => handle_create_thread,
+
+        "createremotethread" => handle_create_remote_thread,
+
+        "exitthread" => handle_exit_thread,
+
+        "getexitcodethread" => handle_get_exit_code_thread,
+
+        "waitforsingleobject" => handle_wait_for_single_object,
+
+        "createeventw" => ipc::handle_create_event_w,
+
+        "createeventa" => ipc::handle_create_event_a,
+
+        "setevent" => handle_set_event,
+
+        "resetevent" => handle_reset_event,
+
+        "getcurrentthread" => handle_get_current_thread,
+
         // MT.4 Interlocked* (host atomics on soft-translated guest memory)
-        "interlockedincrement" => Ok(Some(handle_interlocked_increment(ctx)?)),
-        "interlockeddecrement" => Ok(Some(handle_interlocked_decrement(ctx)?)),
-        "interlockedexchange" => Ok(Some(handle_interlocked_exchange(ctx)?)),
-        "interlockedcompareexchange" => Ok(Some(handle_interlocked_compare_exchange(ctx)?)),
-        "interlockedexchangeadd" => Ok(Some(handle_interlocked_exchange_add(ctx)?)),
-        "interlockedincrement64" => Ok(Some(handle_interlocked_increment64(ctx)?)),
-        "interlockeddecrement64" => Ok(Some(handle_interlocked_decrement64(ctx)?)),
-        "interlockedexchange64" => Ok(Some(handle_interlocked_exchange64(ctx)?)),
-        "interlockedcompareexchange64" => Ok(Some(handle_interlocked_compare_exchange64(ctx)?)),
-        "interlockedexchangeadd64" => Ok(Some(handle_interlocked_exchange_add64(ctx)?)),
+        "interlockedincrement" => handle_interlocked_increment,
+
+        "interlockeddecrement" => handle_interlocked_decrement,
+
+        "interlockedexchange" => handle_interlocked_exchange,
+
+        "interlockedcompareexchange" => handle_interlocked_compare_exchange,
+
+        "interlockedexchangeadd" => handle_interlocked_exchange_add,
+
+        "interlockedincrement64" => handle_interlocked_increment64,
+
+        "interlockeddecrement64" => handle_interlocked_decrement64,
+
+        "interlockedexchange64" => handle_interlocked_exchange64,
+
+        "interlockedcompareexchange64" => handle_interlocked_compare_exchange64,
+
+        "interlockedexchangeadd64" => handle_interlocked_exchange_add64,
+
         // Real-tool surface (7z / CRT-linked PE)
-        "getversion" => Ok(Some(handle_get_version(ctx)?)),
-        "getmodulehandlew" => Ok(Some(handle_get_module_handle_w(ctx)?)),
-        "lstrlenw" => Ok(Some(handle_lstrlen_w(ctx)?)),
-        "lstrcpyw" => Ok(Some(handle_lstrcpy_w(ctx)?)),
-        "lstrcatw" => Ok(Some(handle_lstrcat_w(ctx)?)),
+        "getversion" => handle_get_version,
+
+        "getmodulehandlew" => handle_get_module_handle_w,
+
+        "lstrlenw" => handle_lstrlen_w,
+
+        "lstrcpyw" => handle_lstrcpy_w,
+
+        "lstrcatw" => handle_lstrcat_w,
+
         // Console / process identity
-        "allocconsole" => Ok(Some(handle_alloc_console(&mut ctx.console())?)),
-        "attachconsole" => Ok(Some(handle_attach_console(&mut ctx.console())?)),
-        "createconsolescreenbuffer" => Ok(Some(handle_create_console_screen_buffer(
-            &mut ctx.console(),
-        )?)),
-        "fillconsoleoutputattribute" => Ok(Some(handle_fill_console_output_attribute(
-            &mut ctx.console(),
-        )?)),
-        "fillconsoleoutputcharactera" => Ok(Some(handle_fill_console_output_character_a(
-            &mut ctx.console(),
-        )?)),
-        "fillconsoleoutputcharacterw" => Ok(Some(handle_fill_console_output_character_w(
-            &mut ctx.console(),
-        )?)),
-        "flushconsoleinputbuffer" => {
-            Ok(Some(handle_flush_console_input_buffer(&mut ctx.console())?))
+        "allocconsole" => |ctx| handle_alloc_console(&mut ctx.console()),
+
+        "attachconsole" => |ctx| handle_attach_console(&mut ctx.console()),
+
+        "createconsolescreenbuffer" => {
+            |ctx| handle_create_console_screen_buffer(&mut ctx.console())
         }
-        "freeconsole" => Ok(Some(handle_free_console(&mut ctx.console())?)),
-        "getconsolecp" => Ok(Some(handle_get_console_cp(&mut ctx.console())?)),
-        "getconsolecursorinfo" => Ok(Some(handle_get_console_cursor_info(&mut ctx.console())?)),
-        "getconsoleoutputcp" => Ok(Some(handle_get_console_output_cp(&mut ctx.console())?)),
-        "getconsolescreenbufferinfo" => Ok(Some(handle_get_console_screen_buffer_info(
-            &mut ctx.console(),
-        )?)),
-        "getconsoletitlea" => Ok(Some(handle_get_console_title_a(&mut ctx.console())?)),
-        "getconsoletitlew" => Ok(Some(handle_get_console_title_w(&mut ctx.console())?)),
-        "getconsolewindow" => Ok(Some(handle_get_console_window(&mut ctx.console())?)),
-        "getlargestconsolewindowsize" => Ok(Some(handle_get_largest_console_window_size(
-            &mut ctx.console(),
-        )?)),
-        "getnumberofconsoleinputevents" => Ok(Some(handle_get_number_of_console_input_events(
-            &mut ctx.console(),
-        )?)),
-        "getnumberofconsolemousebuttons" => Ok(Some(handle_get_number_of_console_mouse_buttons(
-            &mut ctx.console(),
-        )?)),
-        "peekconsoleinputa" => Ok(Some(handle_peek_console_input_a(&mut ctx.console())?)),
-        "readconsoleinputa" => Ok(Some(handle_read_console_input_a(&mut ctx.console())?)),
-        "peekconsoleinputw" => Ok(Some(handle_peek_console_input_w(&mut ctx.console())?)),
-        "readconsoleinputw" => Ok(Some(handle_read_console_input_w(&mut ctx.console())?)),
-        "readconsolew" => Ok(Some(handle_read_console_w(&mut ctx.console())?)),
-        "readconsolea" => Ok(Some(handle_read_console_a(&mut ctx.console())?)),
-        "scrollconsolescreenbufferw" => Ok(Some(handle_scroll_console_screen_buffer_w(
-            &mut ctx.console(),
-        )?)),
-        "setconsoleactivescreenbuffer" => Ok(Some(handle_set_console_active_screen_buffer(
-            &mut ctx.console(),
-        )?)),
-        "setconsolecp" => Ok(Some(handle_set_console_cp(&mut ctx.console())?)),
-        "setconsolecursorinfo" => Ok(Some(handle_set_console_cursor_info(&mut ctx.console())?)),
-        "setconsolemode" => Ok(Some(handle_set_console_mode(&mut ctx.console())?)),
-        "getconsolemode" => Ok(Some(handle_get_console_mode(&mut ctx.console())?)),
-        "setconsoleoutputcp" => Ok(Some(handle_set_console_output_cp(&mut ctx.console())?)),
-        "setconsolescreenbuffersize" => Ok(Some(handle_set_console_screen_buffer_size(
-            &mut ctx.console(),
-        )?)),
-        "setconsolecursorposition" => Ok(Some(handle_set_console_cursor_position(
-            &mut ctx.console(),
-        )?)),
-        "setconsolectrlhandler" => Ok(Some(handle_set_console_ctrl_handler(&mut ctx.console())?)),
-        "setconsoletitlea" => Ok(Some(handle_set_console_title_a(&mut ctx.console())?)),
-        "setconsoletitlew" => Ok(Some(handle_set_console_title_w(&mut ctx.console())?)),
-        "setconsolewindowinfo" => Ok(Some(handle_set_console_window_info(&mut ctx.console())?)),
-        "writeconsolew" => Ok(Some(handle_write_console_w(&mut ctx.console())?)),
-        "writeconsolea" => Ok(Some(handle_write_console_a(&mut ctx.console())?)),
-        "writeconsoleoutputcharactera" => Ok(Some(handle_write_console_output_character_a(
-            &mut ctx.console(),
-        )?)),
-        "writeconsoleoutputcharacterw" => Ok(Some(handle_write_console_output_character_w(
-            &mut ctx.console(),
-        )?)),
-        "writeconsoleoutputattribute" => Ok(Some(handle_write_console_output_attribute(
-            &mut ctx.console(),
-        )?)),
-        "gettickcount64" => Ok(Some(handle_get_tick_count_64(ctx)?)),
-        "getenvironmentvariablew" => Ok(Some(handle_get_environment_variable_w(ctx)?)),
-        "getenvironmentvariablea" => Ok(Some(handle_get_environment_variable_a(ctx)?)),
-        "setenvironmentvariablew" => Ok(Some(handle_set_environment_variable_w(ctx)?)),
-        "setenvironmentvariablea" => Ok(Some(handle_set_environment_variable_a(ctx)?)),
-        "expandenvironmentstringsw" => Ok(Some(handle_expand_environment_strings_w(ctx)?)),
-        "expandenvironmentstringsa" => Ok(Some(handle_expand_environment_strings_a(ctx)?)),
-        "setfileapistooem" => Ok(Some(handle_set_file_apis_to_oem(ctx)?)),
-        "queryperformancefrequency" => Ok(Some(handle_query_performance_frequency(ctx)?)),
-        "getsysteminfo" => Ok(Some(handle_get_system_info(ctx)?)),
-        "getlogicalprocessorinformation" => {
-            Ok(Some(handle_get_logical_processor_information(ctx)?))
+
+        "fillconsoleoutputattribute" => {
+            |ctx| handle_fill_console_output_attribute(&mut ctx.console())
         }
-        "getlogicalprocessorinformationex" => {
-            Ok(Some(handle_get_logical_processor_information_ex(ctx)?))
+
+        "fillconsoleoutputcharactera" => {
+            |ctx| handle_fill_console_output_character_a(&mut ctx.console())
         }
-        "isprocessorfeaturepresent" => Ok(Some(handle_is_processor_feature_present(ctx)?)),
-        "searchpathw" => Ok(Some(handle_search_path_w(ctx)?)),
-        "searchpatha" => Ok(Some(handle_search_path_a(ctx)?)),
-        "iswow64process" => Ok(Some(handle_is_wow64_process(ctx)?)),
-        "iswow64process2" => Ok(Some(handle_is_wow64_process2(ctx)?)),
-        "comparestringordinal" => Ok(Some(handle_compare_string_ordinal(ctx)?)),
-        "lstrcmpiw" => Ok(Some(handle_lstrcmpi_w(ctx)?)),
-        "lstrcmpw" => Ok(Some(handle_lstrcmp_w(ctx)?)),
-        "addatomw" => Ok(Some(handle_add_atom_w(ctx)?)),
-        "addvectoredexceptionhandler" => Ok(Some(handle_add_vectored_exception_handler(ctx)?)),
-        "deleteatom" | "deleteatomw" => Ok(Some(handle_global_delete_atom(ctx)?)),
-        "globaladdatomw" => Ok(Some(handle_global_add_atom_w(ctx)?)),
-        "getatomnamew" => Ok(Some(handle_get_atom_name_w(ctx)?)),
-        "globalmemorystatusex" => Ok(Some(handle_global_memory_status_ex(ctx)?)),
-        "getprocesstimes" => Ok(Some(handle_get_process_times(ctx)?)),
-        "getlargepageminimum" => Ok(Some(handle_get_large_page_minimum(ctx)?)),
-        "getprocessaffinitymask" => Ok(Some(handle_get_process_affinity_mask(ctx)?)),
-        "setprocessaffinitymask" => Ok(Some(handle_set_process_affinity_mask(ctx)?)),
-        "setprocessshutdownparameters" => Ok(Some(handle_set_process_shutdown_parameters(ctx)?)),
-        "setthreadaffinitymask" => Ok(Some(handle_set_thread_affinity_mask(ctx)?)),
-        "comparefiletime" => Ok(Some(handle_compare_file_time(ctx)?)),
-        "localfiletimetofiletime" => Ok(Some(handle_local_file_time_to_file_time(ctx)?)),
-        "filetimetodosdatetime" => Ok(Some(handle_file_time_to_dos_date_time(ctx)?)),
-        "dosdatetimetofiletime" => Ok(Some(handle_dos_date_time_to_file_time(ctx)?)),
-        "getdiskfreespaceexw" => Ok(Some(handle_get_disk_free_space_ex_w(ctx)?)),
-        "getdiskfreespacew" => Ok(Some(handle_get_disk_free_space_w(ctx)?)),
-        "getlogicaldrivestringsw" => Ok(Some(handle_get_logical_drive_strings_w(ctx)?)),
-        "setfileattributesw" => Ok(Some(handle_set_file_attributes_w(ctx)?)),
-        "getfileinformationbyhandleex" => Ok(Some(handle_get_file_information_by_handle_ex(ctx)?)),
-        "setfileinformationbyhandle" => Ok(Some(handle_set_file_information_by_handle(ctx)?)),
-        "setfiletime" => Ok(Some(handle_set_file_time(ctx)?)),
-        "formatmessagea" => Ok(Some(handle_format_message_a(ctx)?)),
-        "formatmessagew" => Ok(Some(handle_format_message_w(ctx)?)),
-        "resumethread" => Ok(Some(handle_resume_thread(ctx)?)),
-        "resolvedelayloadedapi" => Ok(Some(handle_resolve_delay_loaded_api(ctx)?)),
-        "createsemaphorew" => Ok(Some(ipc::handle_create_semaphore_w(ctx)?)),
-        "createsemaphorea" => Ok(Some(ipc::handle_create_semaphore_a(ctx)?)),
-        "opensemaphorew" => Ok(Some(ipc::handle_open_semaphore_w(ctx)?)),
-        "opensemaphorea" => Ok(Some(ipc::handle_open_semaphore_a(ctx)?)),
-        "createpipe" => Ok(Some(ipc::handle_create_pipe(ctx)?)),
-        "sethandleinformation" => Ok(Some(ipc::handle_set_handle_information(ctx)?)),
-        "gethandleinformation" => Ok(Some(ipc::handle_get_handle_information(ctx)?)),
-        "releasesemaphore" => Ok(Some(handle_release_semaphore(ctx)?)),
-        "openeventw" => Ok(Some(ipc::handle_open_event_w(ctx)?)),
-        "openeventa" => Ok(Some(ipc::handle_open_event_a(ctx)?)),
-        "openmutexw" => Ok(Some(ipc::handle_open_mutex_w(ctx)?)),
-        "openmutexa" => Ok(Some(ipc::handle_open_mutex_a(ctx)?)),
-        "waitformultipleobjects" => Ok(Some(handle_wait_for_multiple_objects(ctx)?)),
-        "movefilewithprogressw" => Ok(Some(handle_move_file_with_progress_w(ctx)?)),
-        "createhardlinkw" => Ok(Some(handle_create_hard_link_w(ctx)?)),
-        "duplicatehandle" => Ok(Some(handle_duplicate_handle(ctx)?)),
-        "getthreadid" => Ok(Some(handle_get_thread_id(ctx)?)),
-        "getthreadpriority" => Ok(Some(handle_get_thread_priority(ctx)?)),
-        "getthreadtimes" => Ok(Some(handle_get_thread_times(ctx)?)),
-        "raiseexception" => Ok(Some(handle_raise_exception(ctx)?)),
-        "rtlcapturecontext" => Ok(Some(handle_rtl_capture_context(ctx)?)),
-        "rtlunwindex" => Ok(Some(handle_rtl_unwind_ex(ctx)?)),
-        "findfirststreamw" => Ok(Some(handle_find_first_stream_w(ctx)?)),
-        "findnextstreamw" => Ok(Some(handle_find_next_stream_w(ctx)?)),
-        "deviceiocontrol" => Ok(Some(handle_device_io_control(ctx)?)),
-        "discardvirtualmemory" => Ok(Some(handle_discard_virtual_memory(ctx)?)),
-        "mapviewoffile" => Ok(Some(handle_map_view_of_file(ctx)?)),
-        "mapviewoffileex" => Ok(Some(handle_map_view_of_file_ex(ctx)?)),
-        "unmapviewoffile" => Ok(Some(handle_unmap_view_of_file(ctx)?)),
-        "flushviewoffile" => Ok(Some(handle_flush_view_of_file(ctx)?)),
-        "createfilemappingw" => Ok(Some(handle_create_file_mapping_w(ctx)?)),
-        "openfilemappingw" => Ok(Some(ipc::handle_open_file_mapping_w(ctx)?)),
-        "openfilemappinga" => Ok(Some(ipc::handle_open_file_mapping_a(ctx)?)),
+
+        "fillconsoleoutputcharacterw" => {
+            |ctx| handle_fill_console_output_character_w(&mut ctx.console())
+        }
+
+        "flushconsoleinputbuffer" => |ctx| handle_flush_console_input_buffer(&mut ctx.console()),
+
+        "freeconsole" => |ctx| handle_free_console(&mut ctx.console()),
+
+        "getconsolecp" => |ctx| handle_get_console_cp(&mut ctx.console()),
+
+        "getconsolecursorinfo" => |ctx| handle_get_console_cursor_info(&mut ctx.console()),
+
+        "getconsoleoutputcp" => |ctx| handle_get_console_output_cp(&mut ctx.console()),
+
+        "getconsolescreenbufferinfo" => {
+            |ctx| handle_get_console_screen_buffer_info(&mut ctx.console())
+        }
+
+        "getconsoletitlea" => |ctx| handle_get_console_title_a(&mut ctx.console()),
+
+        "getconsoletitlew" => |ctx| handle_get_console_title_w(&mut ctx.console()),
+
+        "getconsolewindow" => |ctx| handle_get_console_window(&mut ctx.console()),
+
+        "getlargestconsolewindowsize" => {
+            |ctx| handle_get_largest_console_window_size(&mut ctx.console())
+        }
+
+        "getnumberofconsoleinputevents" => {
+            |ctx| handle_get_number_of_console_input_events(&mut ctx.console())
+        }
+
+        "getnumberofconsolemousebuttons" => {
+            |ctx| handle_get_number_of_console_mouse_buttons(&mut ctx.console())
+        }
+
+        "peekconsoleinputa" => |ctx| handle_peek_console_input_a(&mut ctx.console()),
+
+        "readconsoleinputa" => |ctx| handle_read_console_input_a(&mut ctx.console()),
+
+        "peekconsoleinputw" => |ctx| handle_peek_console_input_w(&mut ctx.console()),
+
+        "readconsoleinputw" => |ctx| handle_read_console_input_w(&mut ctx.console()),
+
+        "readconsolew" => |ctx| handle_read_console_w(&mut ctx.console()),
+
+        "readconsolea" => |ctx| handle_read_console_a(&mut ctx.console()),
+
+        "scrollconsolescreenbufferw" => {
+            |ctx| handle_scroll_console_screen_buffer_w(&mut ctx.console())
+        }
+
+        "setconsoleactivescreenbuffer" => {
+            |ctx| handle_set_console_active_screen_buffer(&mut ctx.console())
+        }
+
+        "setconsolecp" => |ctx| handle_set_console_cp(&mut ctx.console()),
+
+        "setconsolecursorinfo" => |ctx| handle_set_console_cursor_info(&mut ctx.console()),
+
+        "setconsolemode" => |ctx| handle_set_console_mode(&mut ctx.console()),
+
+        "getconsolemode" => |ctx| handle_get_console_mode(&mut ctx.console()),
+
+        "setconsoleoutputcp" => |ctx| handle_set_console_output_cp(&mut ctx.console()),
+
+        "setconsolescreenbuffersize" => {
+            |ctx| handle_set_console_screen_buffer_size(&mut ctx.console())
+        }
+
+        "setconsolecursorposition" => |ctx| handle_set_console_cursor_position(&mut ctx.console()),
+
+        "setconsolectrlhandler" => |ctx| handle_set_console_ctrl_handler(&mut ctx.console()),
+
+        "setconsoletitlea" => |ctx| handle_set_console_title_a(&mut ctx.console()),
+
+        "setconsoletitlew" => |ctx| handle_set_console_title_w(&mut ctx.console()),
+
+        "setconsolewindowinfo" => |ctx| handle_set_console_window_info(&mut ctx.console()),
+
+        "writeconsolew" => |ctx| handle_write_console_w(&mut ctx.console()),
+
+        "writeconsolea" => |ctx| handle_write_console_a(&mut ctx.console()),
+
+        "writeconsoleoutputcharactera" => {
+            |ctx| handle_write_console_output_character_a(&mut ctx.console())
+        }
+
+        "writeconsoleoutputcharacterw" => {
+            |ctx| handle_write_console_output_character_w(&mut ctx.console())
+        }
+
+        "writeconsoleoutputattribute" => {
+            |ctx| handle_write_console_output_attribute(&mut ctx.console())
+        }
+
+        "gettickcount64" => handle_get_tick_count_64,
+
+        "getenvironmentvariablew" => handle_get_environment_variable_w,
+
+        "getenvironmentvariablea" => handle_get_environment_variable_a,
+
+        "setenvironmentvariablew" => handle_set_environment_variable_w,
+
+        "setenvironmentvariablea" => handle_set_environment_variable_a,
+
+        "expandenvironmentstringsw" => handle_expand_environment_strings_w,
+
+        "expandenvironmentstringsa" => handle_expand_environment_strings_a,
+
+        "setfileapistooem" => handle_set_file_apis_to_oem,
+
+        "queryperformancefrequency" => handle_query_performance_frequency,
+
+        "getsysteminfo" => handle_get_system_info,
+
+        "getlogicalprocessorinformation" => handle_get_logical_processor_information,
+
+        "getlogicalprocessorinformationex" => handle_get_logical_processor_information_ex,
+
+        "isprocessorfeaturepresent" => handle_is_processor_feature_present,
+
+        "searchpathw" => handle_search_path_w,
+
+        "searchpatha" => handle_search_path_a,
+
+        "iswow64process" => handle_is_wow64_process,
+
+        "iswow64process2" => handle_is_wow64_process2,
+
+        "comparestringordinal" => handle_compare_string_ordinal,
+
+        "lstrcmpiw" => handle_lstrcmpi_w,
+
+        "lstrcmpw" => handle_lstrcmp_w,
+
+        "addatomw" => handle_add_atom_w,
+
+        "addvectoredexceptionhandler" => handle_add_vectored_exception_handler,
+
+        "deleteatom" | "deleteatomw" => handle_global_delete_atom,
+
+        "globaladdatomw" => handle_global_add_atom_w,
+
+        "getatomnamew" => handle_get_atom_name_w,
+
+        "globalmemorystatusex" => handle_global_memory_status_ex,
+
+        "getprocesstimes" => handle_get_process_times,
+
+        "getlargepageminimum" => handle_get_large_page_minimum,
+
+        "getprocessaffinitymask" => handle_get_process_affinity_mask,
+
+        "setprocessaffinitymask" => handle_set_process_affinity_mask,
+
+        "setprocessshutdownparameters" => handle_set_process_shutdown_parameters,
+
+        "setthreadaffinitymask" => handle_set_thread_affinity_mask,
+
+        "comparefiletime" => handle_compare_file_time,
+
+        "localfiletimetofiletime" => handle_local_file_time_to_file_time,
+
+        "filetimetodosdatetime" => handle_file_time_to_dos_date_time,
+
+        "dosdatetimetofiletime" => handle_dos_date_time_to_file_time,
+
+        "getdiskfreespaceexw" => handle_get_disk_free_space_ex_w,
+
+        "getdiskfreespacew" => handle_get_disk_free_space_w,
+
+        "getlogicaldrivestringsw" => handle_get_logical_drive_strings_w,
+
+        "setfileattributesw" => handle_set_file_attributes_w,
+
+        "getfileinformationbyhandleex" => handle_get_file_information_by_handle_ex,
+
+        "setfileinformationbyhandle" => handle_set_file_information_by_handle,
+
+        "setfiletime" => handle_set_file_time,
+
+        "formatmessagea" => handle_format_message_a,
+
+        "formatmessagew" => handle_format_message_w,
+
+        "resumethread" => handle_resume_thread,
+
+        "resolvedelayloadedapi" => handle_resolve_delay_loaded_api,
+
+        "createsemaphorew" => ipc::handle_create_semaphore_w,
+
+        "createsemaphorea" => ipc::handle_create_semaphore_a,
+
+        "opensemaphorew" => ipc::handle_open_semaphore_w,
+
+        "opensemaphorea" => ipc::handle_open_semaphore_a,
+
+        "createpipe" => ipc::handle_create_pipe,
+
+        "sethandleinformation" => ipc::handle_set_handle_information,
+
+        "gethandleinformation" => ipc::handle_get_handle_information,
+
+        "releasesemaphore" => handle_release_semaphore,
+
+        "openeventw" => ipc::handle_open_event_w,
+
+        "openeventa" => ipc::handle_open_event_a,
+
+        "openmutexw" => ipc::handle_open_mutex_w,
+
+        "openmutexa" => ipc::handle_open_mutex_a,
+
+        "waitformultipleobjects" => handle_wait_for_multiple_objects,
+
+        "movefilewithprogressw" => handle_move_file_with_progress_w,
+
+        "createhardlinkw" => handle_create_hard_link_w,
+
+        "duplicatehandle" => handle_duplicate_handle,
+
+        "getthreadid" => handle_get_thread_id,
+
+        "getthreadpriority" => handle_get_thread_priority,
+
+        "getthreadtimes" => handle_get_thread_times,
+
+        "raiseexception" => handle_raise_exception,
+
+        "rtlcapturecontext" => handle_rtl_capture_context,
+
+        "rtlunwindex" => handle_rtl_unwind_ex,
+
+        "findfirststreamw" => handle_find_first_stream_w,
+
+        "findnextstreamw" => handle_find_next_stream_w,
+
+        "deviceiocontrol" => handle_device_io_control,
+
+        "discardvirtualmemory" => handle_discard_virtual_memory,
+
+        "mapviewoffile" => handle_map_view_of_file,
+
+        "mapviewoffileex" => handle_map_view_of_file_ex,
+
+        "unmapviewoffile" => handle_unmap_view_of_file,
+
+        "flushviewoffile" => handle_flush_view_of_file,
+
+        "createfilemappingw" => handle_create_file_mapping_w,
+
+        "openfilemappingw" => ipc::handle_open_file_mapping_w,
+
+        "openfilemappinga" => ipc::handle_open_file_mapping_a,
+
         // Mock-data stubs
-        "heapdestroy" => Ok(Some(handle_heap_destroy(ctx)?)),
-        "heapcompact" => Ok(Some(handle_heap_compact(ctx)?)),
-        "heaplock" => Ok(Some(handle_heap_lock(ctx)?)),
-        "heapqueryinformation" => Ok(Some(handle_heap_query_information(ctx)?)),
-        "heapunlock" => Ok(Some(handle_heap_unlock(ctx)?)),
-        "heapvalidate" => Ok(Some(handle_heap_validate(ctx)?)),
-        "heapwalk" => Ok(Some(handle_heap_walk(ctx)?)),
-        "isdebuggerpresent" => Ok(Some(handle_is_debugger_present(ctx)?)),
-        "debugbreak" => Ok(Some(handle_debug_break(ctx)?)),
-        "outputdebugstringa" => Ok(Some(handle_output_debug_string_a(ctx)?)),
-        "outputdebugstringw" => Ok(Some(handle_output_debug_string_w(ctx)?)),
-        "seterrormode" => Ok(Some(handle_set_error_mode(ctx)?)),
-        "setdefaultdlldirectories" => Ok(Some(handle_set_default_dll_directories(ctx)?)),
-        "setprocessmitigationpolicy" => Ok(Some(handle_set_process_mitigation_policy(ctx)?)),
-        "setthreaderrormode" => Ok(Some(handle_set_thread_error_mode(ctx)?)),
-        "getcompressedfilesizea" => Ok(Some(handle_get_compressed_file_size_a(ctx)?)),
-        "getcompressedfilesizew" => Ok(Some(handle_get_compressed_file_size_w(ctx)?)),
-        "getvolumeinformationw" => Ok(Some(handle_get_volume_information_w(ctx)?)),
-        "getvolumeinformationa" => Ok(Some(handle_get_volume_information_a(ctx)?)),
-        "lockfile" => Ok(Some(handle_lock_file(ctx)?)),
-        "unlockfile" => Ok(Some(handle_unlock_file(ctx)?)),
-        "lockfileex" => Ok(Some(handle_lock_file_ex(ctx)?)),
-        "unlockfileex" => Ok(Some(handle_unlock_file_ex(ctx)?)),
-        "getfinalpathnamebyhandlew" => Ok(Some(handle_get_final_path_name_by_handle_w(ctx)?)),
-        "replacefilew" => Ok(Some(handle_replace_file_w(ctx)?)),
-        "replacefilea" => Ok(Some(handle_replace_file_a(ctx)?)),
-        "setfilevaliddata" => Ok(Some(handle_set_file_valid_data(ctx)?)),
-        "getlongpathnamew" => Ok(Some(handle_get_long_path_name_w(ctx)?)),
-        "getlongpathnamea" => Ok(Some(handle_get_long_path_name_a(ctx)?)),
-        "getshortpathnamew" => Ok(Some(handle_get_short_path_name_w(ctx)?)),
-        "getshortpathnamea" => Ok(Some(handle_get_short_path_name_a(ctx)?)),
-        "getcomputernamew" => Ok(Some(handle_get_computer_name_w(ctx)?)),
-        "getcomputernamea" => Ok(Some(handle_get_computer_name_a(ctx)?)),
-        "getcomputernameexw" => Ok(Some(handle_get_computer_name_ex_w(ctx)?)),
-        "getprivateprofilestringw" => Ok(Some(handle_get_private_profile_string_w(ctx)?)),
-        "getprocessheaps" => Ok(Some(handle_get_process_heaps(ctx)?)),
-        "getprivateprofilestringa" => Ok(Some(handle_get_private_profile_string_a(ctx)?)),
-        "getusernamew" => Ok(Some(handle_get_user_name_w(ctx)?)),
-        "getusernamea" => Ok(Some(handle_get_user_name_a(ctx)?)),
-        "getuserprofiledirectoryw" => Ok(Some(handle_get_user_profile_directory_w(ctx)?)),
-        "getuserprofiledirectorya" => Ok(Some(handle_get_user_profile_directory_a(ctx)?)),
-        "openthread" => Ok(Some(handle_open_thread(ctx)?)),
-        "queryfullprocessimagenamew" => Ok(Some(handle_query_full_process_image_name_w(ctx)?)),
-        "queryfullprocessimagenamea" => Ok(Some(handle_query_full_process_image_name_a(ctx)?)),
-        "createjobobjectw" => Ok(Some(handle_create_job_object_w(ctx)?)),
-        "createjobobjecta" => Ok(Some(handle_create_job_object_a(ctx)?)),
-        "assignprocesstojobobject" => Ok(Some(handle_assign_process_to_job_object(ctx)?)),
-        "terminateprocess" => Ok(Some(handle_terminate_process(ctx)?)),
-        "terminatethread" => Ok(Some(handle_terminate_thread(ctx)?)),
-        "suspendthread" => Ok(Some(handle_suspend_thread(ctx)?)),
-        "getfileattributesexw" => Ok(Some(handle_get_file_attributes_ex_w(ctx)?)),
-        "getfileattributesexa" => Ok(Some(handle_get_file_attributes_ex_a(ctx)?)),
-        "signalobjectandwait" => Ok(Some(handle_signal_object_and_wait(ctx)?)),
-        "backupread" => Ok(Some(handle_backup_read(ctx)?)),
-        "backupseek" => Ok(Some(handle_backup_seek(ctx)?)),
-        "backupwrite" => Ok(Some(handle_backup_write(ctx)?)),
+        "heapdestroy" => handle_heap_destroy,
+
+        "heapcompact" => handle_heap_compact,
+
+        "heaplock" => handle_heap_lock,
+
+        "heapqueryinformation" => handle_heap_query_information,
+
+        "heapunlock" => handle_heap_unlock,
+
+        "heapvalidate" => handle_heap_validate,
+
+        "heapwalk" => handle_heap_walk,
+
+        "isdebuggerpresent" => handle_is_debugger_present,
+
+        "debugbreak" => handle_debug_break,
+
+        "outputdebugstringa" => handle_output_debug_string_a,
+
+        "outputdebugstringw" => handle_output_debug_string_w,
+
+        "seterrormode" => handle_set_error_mode,
+
+        "setdefaultdlldirectories" => handle_set_default_dll_directories,
+
+        "setprocessmitigationpolicy" => handle_set_process_mitigation_policy,
+
+        "setthreaderrormode" => handle_set_thread_error_mode,
+
+        "getcompressedfilesizea" => handle_get_compressed_file_size_a,
+
+        "getcompressedfilesizew" => handle_get_compressed_file_size_w,
+
+        "getvolumeinformationw" => handle_get_volume_information_w,
+
+        "getvolumeinformationa" => handle_get_volume_information_a,
+
+        "lockfile" => handle_lock_file,
+
+        "unlockfile" => handle_unlock_file,
+
+        "lockfileex" => handle_lock_file_ex,
+
+        "unlockfileex" => handle_unlock_file_ex,
+
+        "getfinalpathnamebyhandlew" => handle_get_final_path_name_by_handle_w,
+
+        "replacefilew" => handle_replace_file_w,
+
+        "replacefilea" => handle_replace_file_a,
+
+        "setfilevaliddata" => handle_set_file_valid_data,
+
+        "getlongpathnamew" => handle_get_long_path_name_w,
+
+        "getlongpathnamea" => handle_get_long_path_name_a,
+
+        "getshortpathnamew" => handle_get_short_path_name_w,
+
+        "getshortpathnamea" => handle_get_short_path_name_a,
+
+        "getcomputernamew" => handle_get_computer_name_w,
+
+        "getcomputernamea" => handle_get_computer_name_a,
+
+        "getcomputernameexw" => handle_get_computer_name_ex_w,
+
+        "getprivateprofilestringw" => handle_get_private_profile_string_w,
+
+        "getprocessheaps" => handle_get_process_heaps,
+
+        "getprivateprofilestringa" => handle_get_private_profile_string_a,
+
+        "getusernamew" => handle_get_user_name_w,
+
+        "getusernamea" => handle_get_user_name_a,
+
+        "getuserprofiledirectoryw" => handle_get_user_profile_directory_w,
+
+        "getuserprofiledirectorya" => handle_get_user_profile_directory_a,
+
+        "openthread" => handle_open_thread,
+
+        "queryfullprocessimagenamew" => handle_query_full_process_image_name_w,
+
+        "queryfullprocessimagenamea" => handle_query_full_process_image_name_a,
+
+        "createjobobjectw" => handle_create_job_object_w,
+
+        "createjobobjecta" => handle_create_job_object_a,
+
+        "assignprocesstojobobject" => handle_assign_process_to_job_object,
+
+        "terminateprocess" => handle_terminate_process,
+
+        "terminatethread" => handle_terminate_thread,
+
+        "suspendthread" => handle_suspend_thread,
+
+        "getfileattributesexw" => handle_get_file_attributes_ex_w,
+
+        "getfileattributesexa" => handle_get_file_attributes_ex_a,
+
+        "signalobjectandwait" => handle_signal_object_and_wait,
+
+        "backupread" => handle_backup_read,
+
+        "backupseek" => handle_backup_seek,
+
+        "backupwrite" => handle_backup_write,
+
         // Directory change notifications (FindFirst/Next/CloseChangeNotification,
         // ReadDirectoryChangesW — see kernel32/file_io/watch.rs).
-        "findfirstchangenotificationw" => Ok(Some(handle_find_first_change_notification_w(ctx)?)),
-        "findfirstchangenotificationa" => Ok(Some(handle_find_first_change_notification_a(ctx)?)),
-        "findnextchangenotification" => Ok(Some(handle_find_next_change_notification(ctx)?)),
-        "findclosechangenotification" => Ok(Some(handle_find_close_change_notification(ctx)?)),
-        "readdirectorychangesw" => Ok(Some(handle_read_directory_changes_w(ctx)?)),
+        "findfirstchangenotificationw" => handle_find_first_change_notification_w,
+
+        "findfirstchangenotificationa" => handle_find_first_change_notification_a,
+
+        "findnextchangenotification" => handle_find_next_change_notification,
+
+        "findclosechangenotification" => handle_find_close_change_notification,
+
+        "readdirectorychangesw" => handle_read_directory_changes_w,
+
         // CreateProcess + process-wait surface (child guest sessions).
         // Process/thread attribute lists: the only consumer is
         // `CreateProcessW`'s `STARTUPINFOEXW` (kernel32/proc_attributes.rs).
-        "initializeprocthreadattributelist" => {
-            Ok(Some(handle_initialize_proc_thread_attribute_list(ctx)?))
-        }
-        "updateprocthreadattribute" => Ok(Some(handle_update_proc_thread_attribute(ctx)?)),
-        "deleteprocthreadattributelist" => Ok(Some(handle_delete_proc_thread_attribute_list(ctx)?)),
-        "createprocessw" => Ok(Some(handle_create_process_w(ctx)?)),
-        "createprocessa" => Ok(Some(handle_create_process_a(ctx)?)),
-        "getexitcodeprocess" => Ok(Some(handle_get_exit_code_process(ctx)?)),
-        "openprocess" => Ok(Some(handle_open_process(ctx)?)),
+        "initializeprocthreadattributelist" => handle_initialize_proc_thread_attribute_list,
+
+        "updateprocthreadattribute" => handle_update_proc_thread_attribute,
+
+        "deleteprocthreadattributelist" => handle_delete_proc_thread_attribute_list,
+
+        "createprocessw" => handle_create_process_w,
+
+        "createprocessa" => handle_create_process_a,
+
+        "getexitcodeprocess" => handle_get_exit_code_process,
+
+        "openprocess" => handle_open_process,
+
         // Phase-2 stub wave: boot-surface names for DOOM Retro / SDL2.
-        "initializecriticalsectionex" => Ok(Some(handle_initialize_critical_section_ex(ctx)?)),
-        "tryentercriticalsection" => Ok(Some(handle_try_enter_critical_section(ctx)?)),
-        "createmutexw" => Ok(Some(ipc::handle_create_mutex_w(ctx)?)),
-        "createmutexa" => Ok(Some(ipc::handle_create_mutex_a(ctx)?)),
-        "releasemutex" => Ok(Some(handle_release_mutex(ctx)?)),
-        "initializeslisthead" => Ok(Some(handle_initialize_slist_head(ctx)?)),
-        "interlockedflushslist" => Ok(Some(handle_interlocked_flush_slist(ctx)?)),
-        "interlockedpushentryslist" => Ok(Some(handle_interlocked_push_entry_slist(ctx)?)),
-        "interlockedpopentryslist" => Ok(Some(handle_interlocked_pop_entry_slist(ctx)?)),
-        "querydepthslist" => Ok(Some(handle_query_depth_slist(ctx)?)),
-        "waitforsingleobjectex" => Ok(Some(handle_wait_for_single_object_ex(ctx)?)),
-        "getmodulehandleexa" => Ok(Some(handle_get_module_handle_ex_a(ctx)?)),
-        "getmodulehandleexw" => Ok(Some(handle_get_module_handle_ex_w(ctx)?)),
-        "getprocessid" => Ok(Some(handle_get_process_id(ctx)?)),
-        "rtlpctofileheader" => Ok(Some(handle_rtl_pc_to_file_header(ctx)?)),
-        "rtladdfunctiontable" => Ok(Some(handle_rtl_add_function_table(ctx)?)),
-        "rtldeletefunctiontable" => Ok(Some(handle_rtl_delete_function_table(ctx)?)),
-        "rtllookupfunctionentry" => Ok(Some(handle_rtl_lookup_function_entry(ctx)?)),
-        "rtlunwind" => Ok(Some(handle_rtl_unwind(ctx)?)),
-        "rtlvirtualunwind" => Ok(Some(handle_rtl_virtual_unwind(ctx)?)),
-        "comparestringa" => Ok(Some(handle_compare_string_a(ctx)?)),
-        "comparestringw" => Ok(Some(handle_compare_string_w(ctx)?)),
-        "findfirstfileexw" => Ok(Some(handle_find_first_file_ex_w(ctx)?)),
-        "movefileexw" => Ok(Some(handle_move_file_ex_w(ctx)?)),
-        "peeknamedpipe" => Ok(Some(os_floor::handle_peek_named_pipe(ctx)?)),
-        "setnamedpipehandlestate" => Ok(Some(os_floor::handle_set_named_pipe_handle_state(ctx)?)),
-        "getoverlappedresult" => Ok(Some(os_floor::handle_get_overlapped_result(ctx)?)),
-        "cancelio" => Ok(Some(handle_cancel_io(ctx)?)),
-        "cancelsynchronousio" => Ok(Some(ipc::handle_cancel_synchronous_io(ctx)?)),
-        "getsystempowerstatus" => Ok(Some(handle_get_system_power_status(ctx)?)),
-        "setthreadexecutionstate" => Ok(Some(handle_set_thread_execution_state(ctx)?)),
-        "setthreadinformation" => Ok(Some(handle_set_thread_information(ctx)?)),
-        "setthreaddescription" => Ok(Some(handle_set_thread_description(ctx)?)),
-        "getthreaddescription" => Ok(Some(handle_get_thread_description(ctx)?)),
-        "setthreadpriority" => Ok(Some(handle_set_thread_priority(ctx)?)),
-        "setthreadstackguarantee" => Ok(Some(handle_set_thread_stack_guarantee(ctx)?)),
-        "setstdhandle" => Ok(Some(handle_set_std_handle(ctx)?)),
-        "unhandledexceptionfilter" => Ok(Some(handle_unhandled_exception_filter(ctx)?)),
-        "removevectoredexceptionhandler" => {
-            Ok(Some(handle_remove_vectored_exception_handler(ctx)?))
-        }
-        "systemtimetotzspecificlocaltime" => {
-            Ok(Some(handle_system_time_to_tz_specific_local_time(ctx)?))
-        }
-        "getlocaleinfoa" => Ok(Some(handle_get_locale_info_a(ctx)?)),
-        "getlocaleinfoex" => Ok(Some(handle_get_locale_info_ex(ctx)?)),
-        "isbadstringptra" => Ok(Some(handle_is_bad_string_ptr_a(ctx)?)),
-        "isbadstringptrw" => Ok(Some(handle_is_bad_string_ptr_w(ctx)?)),
-        "localenametolcid" => Ok(Some(handle_locale_name_to_lcid(ctx)?)),
-        "getversionexw" => Ok(Some(handle_get_version_ex_w(ctx)?)),
-        "getenvironmentstringsa" => Ok(Some(handle_get_environment_strings_a(ctx)?)),
-        "freeenvironmentstringsa" => Ok(Some(handle_free_environment_strings_a(ctx)?)),
-        "verifyconsoleiohandle" => Ok(Some(handle_verify_console_io_handle(ctx)?)),
-        "disablethreadlibrarycalls" => Ok(Some(handle_disable_thread_library_calls(ctx)?)),
-        "freelibraryandexitthread" => Ok(Some(handle_free_library_and_exit_thread(ctx)?)),
+        "initializecriticalsectionex" => handle_initialize_critical_section_ex,
+
+        "tryentercriticalsection" => handle_try_enter_critical_section,
+
+        "createmutexw" => ipc::handle_create_mutex_w,
+
+        "createmutexa" => ipc::handle_create_mutex_a,
+
+        "releasemutex" => handle_release_mutex,
+
+        "initializeslisthead" => handle_initialize_slist_head,
+
+        "interlockedflushslist" => handle_interlocked_flush_slist,
+
+        "interlockedpushentryslist" => handle_interlocked_push_entry_slist,
+
+        "interlockedpopentryslist" => handle_interlocked_pop_entry_slist,
+
+        "querydepthslist" => handle_query_depth_slist,
+
+        "waitforsingleobjectex" => handle_wait_for_single_object_ex,
+
+        "getmodulehandleexa" => handle_get_module_handle_ex_a,
+
+        "getmodulehandleexw" => handle_get_module_handle_ex_w,
+
+        "getprocessid" => handle_get_process_id,
+
+        "rtlpctofileheader" => handle_rtl_pc_to_file_header,
+
+        "rtladdfunctiontable" => handle_rtl_add_function_table,
+
+        "rtldeletefunctiontable" => handle_rtl_delete_function_table,
+
+        "rtllookupfunctionentry" => handle_rtl_lookup_function_entry,
+
+        "rtlunwind" => handle_rtl_unwind,
+
+        "rtlvirtualunwind" => handle_rtl_virtual_unwind,
+
+        "comparestringa" => handle_compare_string_a,
+
+        "comparestringw" => handle_compare_string_w,
+
+        "findfirstfileexw" => handle_find_first_file_ex_w,
+
+        "movefileexw" => handle_move_file_ex_w,
+
+        "peeknamedpipe" => os_floor::handle_peek_named_pipe,
+
+        "setnamedpipehandlestate" => os_floor::handle_set_named_pipe_handle_state,
+
+        "getoverlappedresult" => os_floor::handle_get_overlapped_result,
+
+        "cancelio" => handle_cancel_io,
+
+        "cancelsynchronousio" => ipc::handle_cancel_synchronous_io,
+
+        "getsystempowerstatus" => handle_get_system_power_status,
+
+        "setthreadexecutionstate" => handle_set_thread_execution_state,
+
+        "setthreadinformation" => handle_set_thread_information,
+
+        "setthreaddescription" => handle_set_thread_description,
+
+        "getthreaddescription" => handle_get_thread_description,
+
+        "setthreadpriority" => handle_set_thread_priority,
+
+        "setthreadstackguarantee" => handle_set_thread_stack_guarantee,
+
+        "setstdhandle" => handle_set_std_handle,
+
+        "unhandledexceptionfilter" => handle_unhandled_exception_filter,
+
+        "removevectoredexceptionhandler" => handle_remove_vectored_exception_handler,
+
+        "systemtimetotzspecificlocaltime" => handle_system_time_to_tz_specific_local_time,
+
+        "getlocaleinfoa" => handle_get_locale_info_a,
+
+        "getlocaleinfoex" => handle_get_locale_info_ex,
+
+        "isbadstringptra" => handle_is_bad_string_ptr_a,
+
+        "isbadstringptrw" => handle_is_bad_string_ptr_w,
+
+        "localenametolcid" => handle_locale_name_to_lcid,
+
+        "getversionexw" => handle_get_version_ex_w,
+
+        "getenvironmentstringsa" => handle_get_environment_strings_a,
+
+        "freeenvironmentstringsa" => handle_free_environment_strings_a,
+
+        "verifyconsoleiohandle" => handle_verify_console_io_handle,
+
+        "disablethreadlibrarycalls" => handle_disable_thread_library_calls,
+
+        "freelibraryandexitthread" => handle_free_library_and_exit_thread,
+
         // Called only by the DLL notification routine.
-        "__wie_dll_thread_attach" => Ok(Some(crate::dll_lifecycle::handle_thread_notification(
-            ctx, true,
-        )?)),
-        "__wie_dll_thread_detach" => Ok(Some(crate::dll_lifecycle::handle_thread_notification(
-            ctx, false,
-        )?)),
-        "__wie_dll_process_detach" => Ok(Some(crate::dll_lifecycle::handle_process_detach(ctx)?)),
-        "__wie_dll_pthread_finish" => Ok(Some(crate::pthread::finish_after_detach(
-            ctx.engine, ctx.state,
-        )?)),
-        "__wie_dll_loaded" => Ok(Some(crate::dll_lifecycle::handle_loaded(ctx)?)),
-        "__wie_dll_load_failed" => Ok(Some(crate::dll_lifecycle::handle_load_failed(ctx)?)),
+        "__wie_dll_thread_attach" => {
+            |ctx| crate::dll_lifecycle::handle_thread_notification(ctx, true)
+        }
+
+        "__wie_dll_thread_detach" => {
+            |ctx| crate::dll_lifecycle::handle_thread_notification(ctx, false)
+        }
+
+        "__wie_dll_process_detach" => crate::dll_lifecycle::handle_process_detach,
+
+        "__wie_dll_pthread_finish" => {
+            |ctx| crate::pthread::finish_after_detach(ctx.engine, ctx.state)
+        }
+
+        "__wie_dll_loaded" => crate::dll_lifecycle::handle_loaded,
+
+        "__wie_dll_load_failed" => crate::dll_lifecycle::handle_load_failed,
+
         // One UI language: the thread, user and system lists are the same list.
         "getthreadpreferreduilanguages"
         | "getuserpreferreduilanguages"
-        | "getsystempreferreduilanguages" => {
-            Ok(Some(handle_get_thread_preferred_ui_languages(ctx)?))
-        }
-        "createwaitabletimerw" => Ok(Some(waitable_timer::handle_create_waitable_timer_w(ctx)?)),
-        "createwaitabletimerexw" => Ok(Some(waitable_timer::handle_create_waitable_timer_ex_w(
-            ctx,
-        )?)),
-        "setwaitabletimer" | "setwaitabletimerex" => {
-            Ok(Some(waitable_timer::handle_set_waitable_timer(ctx)?))
-        }
-        "cancelwaitabletimer" => Ok(Some(waitable_timer::handle_cancel_waitable_timer(ctx)?)),
-        "getuserdefaultlocalename" => Ok(Some(handle_get_user_default_locale_name(ctx)?)),
+        | "getsystempreferreduilanguages" => handle_get_thread_preferred_ui_languages,
+
+        "createwaitabletimerw" => waitable_timer::handle_create_waitable_timer_w,
+
+        "createwaitabletimerexw" => waitable_timer::handle_create_waitable_timer_ex_w,
+
+        "setwaitabletimer" | "setwaitabletimerex" => waitable_timer::handle_set_waitable_timer,
+
+        "cancelwaitabletimer" => waitable_timer::handle_cancel_waitable_timer,
+
+        "getuserdefaultlocalename" => handle_get_user_default_locale_name,
+
         "getuserdefaultlcid"
         | "getsystemdefaultlcid"
         | "getthreadlocale"
         | "getuserdefaultlangid"
         | "getsystemdefaultlangid"
         | "getuserdefaultuilanguage"
-        | "getsystemdefaultuilanguage" => Ok(Some(handle_fixed_locale_id(ctx)?)),
-        "versetconditionmask" => Ok(Some(handle_ver_set_condition_mask(ctx)?)),
-        "verifyversioninfow" => Ok(Some(handle_verify_version_info_w(ctx)?)),
-        "enumresourcenamesw" => Ok(Some(handle_enum_resource_names_w(ctx)?)),
+        | "getsystemdefaultuilanguage" => handle_fixed_locale_id,
+
+        "versetconditionmask" => handle_ver_set_condition_mask,
+
+        "verifyversioninfow" => handle_verify_version_info_w,
+
+        "enumresourcenamesw" => handle_enum_resource_names_w,
+
         // Activation contexts. Wine's PE DLLs register the manifest they were
         // linked against from `DllMain`; `comdlg32` is the first that does so on
         // a path WIE reaches. See `kernel32/actctx.rs` for why one fake handle
         // carries the whole surface.
-        "createactctxw" => Ok(Some(handle_create_act_ctx_w(ctx)?)),
-        "createactctxa" => Ok(Some(handle_create_act_ctx_a(ctx)?)),
-        "activateactctx" => Ok(Some(handle_activate_act_ctx(ctx)?)),
-        "deactivateactctx" => Ok(Some(handle_deactivate_act_ctx(ctx)?)),
-        "releaseactctx" => Ok(Some(handle_release_act_ctx(ctx)?)),
-        "addrefactctx" => Ok(Some(handle_add_ref_act_ctx(ctx)?)),
-        "getcurrentactctx" => Ok(Some(handle_get_current_act_ctx(ctx)?)),
-        "findactctxsectionguid" => Ok(Some(handle_find_act_ctx_section_guid(ctx)?)),
-        "findactctxsectionstringa" => Ok(Some(handle_find_act_ctx_section_string_a(ctx)?)),
-        "findactctxsectionstringw" => Ok(Some(handle_find_act_ctx_section_string_w(ctx)?)),
-        "delayloadfailurehook" => Ok(Some(handle_delay_load_failure_hook(ctx)?)),
+        "createactctxw" => handle_create_act_ctx_w,
+
+        "createactctxa" => handle_create_act_ctx_a,
+
+        "activateactctx" => handle_activate_act_ctx,
+
+        "deactivateactctx" => handle_deactivate_act_ctx,
+
+        "releaseactctx" => handle_release_act_ctx,
+
+        "addrefactctx" => handle_add_ref_act_ctx,
+
+        "getcurrentactctx" => handle_get_current_act_ctx,
+
+        "findactctxsectionguid" => handle_find_act_ctx_section_guid,
+
+        "findactctxsectionstringa" => handle_find_act_ctx_section_string_a,
+
+        "findactctxsectionstringw" => handle_find_act_ctx_section_string_w,
+
+        "delayloadfailurehook" => handle_delay_load_failure_hook,
+
         // The rest of the `comdlg32` boundary wave: the missing siblings of
         // handlers that already existed for the A or W spelling.
-        "findresourcew" => Ok(Some(handle_find_resource_w(ctx)?)),
-        "lstrcmpa" => Ok(Some(handle_lstrcmp_a(ctx)?)),
-        "globalflags" => Ok(Some(handle_global_flags(ctx)?)),
-        "globalrealloc" => Ok(Some(handle_global_realloc(ctx)?)),
-        "getlocaleinfow" => Ok(Some(handle_get_locale_info_w(ctx)?)),
+        "findresourcew" => handle_find_resource_w,
+
+        "lstrcmpa" => handle_lstrcmp_a,
+
+        "globalflags" => handle_global_flags,
+
+        "globalrealloc" => handle_global_realloc,
+
+        "getlocaleinfow" => handle_get_locale_info_w,
+
         // Host OS floor hardening: IOCP, named pipes, Vista+ threadpool, job objects.
-        "createiocompletionport" => Ok(Some(os_floor::handle_create_io_completion_port(ctx)?)),
-        "postqueuedcompletionstatus" => {
-            Ok(Some(os_floor::handle_post_queued_completion_status(ctx)?))
-        }
-        "getqueuedcompletionstatus" => {
-            Ok(Some(os_floor::handle_get_queued_completion_status(ctx)?))
-        }
-        "getqueuedcompletionstatusex" => {
-            Ok(Some(os_floor::handle_get_queued_completion_status_ex(ctx)?))
-        }
-        "cancelioex" => Ok(Some(os_floor::handle_cancel_io(ctx)?)),
-        "getoverlappedresultex" => Ok(Some(os_floor::handle_get_overlapped_result(ctx)?)),
-        "createnamedpipew" => Ok(Some(os_floor::handle_create_named_pipe_w(ctx)?)),
-        "createnamedpipea" => Ok(Some(os_floor::handle_create_named_pipe_a(ctx)?)),
-        "connectnamedpipe" => Ok(Some(os_floor::handle_connect_named_pipe(ctx)?)),
-        "disconnectnamedpipe" => Ok(Some(os_floor::handle_disconnect_named_pipe(ctx)?)),
-        "waitnamedpipew" => Ok(Some(os_floor::handle_wait_named_pipe_w(ctx)?)),
-        "waitnamedpipea" => Ok(Some(os_floor::handle_wait_named_pipe_a(ctx)?)),
-        "getnamedpipeinfo" => Ok(Some(os_floor::handle_get_named_pipe_info(ctx)?)),
-        "getnamedpipehandlestatew" => {
-            Ok(Some(os_floor::handle_get_named_pipe_handle_state_w(ctx)?))
-        }
-        "transactnamedpipe" => Ok(Some(os_floor::handle_transact_named_pipe(ctx)?)),
-        "callnamedpipew" => Ok(Some(os_floor::handle_call_named_pipe_w(ctx)?)),
-        "callnamedpipea" => Ok(Some(os_floor::handle_call_named_pipe_a(ctx)?)),
+        "createiocompletionport" => os_floor::handle_create_io_completion_port,
+
+        "postqueuedcompletionstatus" => os_floor::handle_post_queued_completion_status,
+
+        "getqueuedcompletionstatus" => os_floor::handle_get_queued_completion_status,
+
+        "getqueuedcompletionstatusex" => os_floor::handle_get_queued_completion_status_ex,
+
+        "cancelioex" => os_floor::handle_cancel_io,
+
+        "getoverlappedresultex" => os_floor::handle_get_overlapped_result,
+
+        "createnamedpipew" => os_floor::handle_create_named_pipe_w,
+
+        "createnamedpipea" => os_floor::handle_create_named_pipe_a,
+
+        "connectnamedpipe" => os_floor::handle_connect_named_pipe,
+
+        "disconnectnamedpipe" => os_floor::handle_disconnect_named_pipe,
+
+        "waitnamedpipew" => os_floor::handle_wait_named_pipe_w,
+
+        "waitnamedpipea" => os_floor::handle_wait_named_pipe_a,
+
+        "getnamedpipeinfo" => os_floor::handle_get_named_pipe_info,
+
+        "getnamedpipehandlestatew" => os_floor::handle_get_named_pipe_handle_state_w,
+
+        "transactnamedpipe" => os_floor::handle_transact_named_pipe,
+
+        "callnamedpipew" => os_floor::handle_call_named_pipe_w,
+
+        "callnamedpipea" => os_floor::handle_call_named_pipe_a,
+
         // Vista+ threadpool. The `Tp*` functions are the documented ones; the
         // older `CreateThreadpool*` spellings allocate the same objects and
         // return them directly instead of through an out-pointer.
-        "tpallocwork" => Ok(Some(os_floor::handle_tp_alloc_work(ctx)?)),
-        "createthreadpoolwork" => Ok(Some(os_floor::handle_create_threadpool_work(ctx)?)),
-        "tppostwork" | "submitthreadpoolwork" => Ok(Some(os_floor::handle_tp_post_work(ctx)?)),
-        "tpreleasework" | "closethreadpoolwork" => Ok(Some(os_floor::handle_tp_release_work(ctx)?)),
+        "tpallocwork" => os_floor::handle_tp_alloc_work,
+
+        "createthreadpoolwork" => os_floor::handle_create_threadpool_work,
+
+        "tppostwork" | "submitthreadpoolwork" => os_floor::handle_tp_post_work,
+
+        "tpreleasework" | "closethreadpoolwork" => os_floor::handle_tp_release_work,
+
         "tpwaitforworkcallbacks" | "waitforthreadpoolworkcallbacks" => {
-            Ok(Some(os_floor::handle_tp_wait_for_work_callbacks(ctx)?))
+            os_floor::handle_tp_wait_for_work_callbacks
         }
-        "tpalloctimer" => Ok(Some(os_floor::handle_tp_alloc_timer(ctx)?)),
-        "createthreadpooltimer" => Ok(Some(os_floor::handle_create_threadpool_timer(ctx)?)),
-        "tpsettimer" | "setthreadpooltimer" => Ok(Some(os_floor::handle_tp_set_timer(ctx)?)),
-        "tpistimerset" | "isthreadpooltimerset" => Ok(Some(os_floor::handle_tp_is_timer_set(ctx)?)),
-        "tpreleasetimer" | "closethreadpooltimer" => {
-            Ok(Some(os_floor::handle_tp_release_timer(ctx)?))
-        }
+
+        "tpalloctimer" => os_floor::handle_tp_alloc_timer,
+
+        "createthreadpooltimer" => os_floor::handle_create_threadpool_timer,
+
+        "tpsettimer" | "setthreadpooltimer" => os_floor::handle_tp_set_timer,
+
+        "tpistimerset" | "isthreadpooltimerset" => os_floor::handle_tp_is_timer_set,
+
+        "tpreleasetimer" | "closethreadpooltimer" => os_floor::handle_tp_release_timer,
+
         "tpwaitfortimercallbacks" | "waitforthreadpooltimercallbacks" => {
-            Ok(Some(os_floor::handle_tp_wait_for_timer_callbacks(ctx)?))
+            os_floor::handle_tp_wait_for_timer_callbacks
         }
-        "tpallocwait" => Ok(Some(os_floor::handle_tp_alloc_wait(ctx)?)),
-        "createthreadpoolwait" => Ok(Some(os_floor::handle_create_threadpool_wait(ctx)?)),
-        "tpsetwait" | "setthreadpoolwait" => Ok(Some(os_floor::handle_tp_set_wait(ctx)?)),
-        "tpreleasewait" | "closethreadpoolwait" => Ok(Some(os_floor::handle_tp_release_wait(ctx)?)),
+
+        "tpallocwait" => os_floor::handle_tp_alloc_wait,
+
+        "createthreadpoolwait" => os_floor::handle_create_threadpool_wait,
+
+        "tpsetwait" | "setthreadpoolwait" => os_floor::handle_tp_set_wait,
+
+        "tpreleasewait" | "closethreadpoolwait" => os_floor::handle_tp_release_wait,
+
         "tpwaitforwaitcallbacks" | "waitforthreadpoolwaitcallbacks" => {
-            Ok(Some(os_floor::handle_tp_wait_for_wait_callbacks(ctx)?))
+            os_floor::handle_tp_wait_for_wait_callbacks
         }
-        "tpsimpletrypost" | "trysubmitthreadpoolcallback" => {
-            Ok(Some(os_floor::handle_tp_simple_try_post(ctx)?))
-        }
-        "queueuserworkitem" => Ok(Some(os_floor::handle_queue_user_work_item(ctx)?)),
-        "registerwaitforsingleobject" => {
-            Ok(Some(os_floor::handle_register_wait_for_single_object(ctx)?))
-        }
-        "unregisterwait" => Ok(Some(os_floor::handle_unregister_wait(ctx, false)?)),
-        "unregisterwaitex" => Ok(Some(os_floor::handle_unregister_wait(ctx, true)?)),
-        "createthreadpool" | "createthreadpoolcleanupgroup" => {
-            Ok(Some(os_floor::handle_tp_create_pool(ctx)?))
-        }
+
+        "tpsimpletrypost" | "trysubmitthreadpoolcallback" => os_floor::handle_tp_simple_try_post,
+
+        "queueuserworkitem" => os_floor::handle_queue_user_work_item,
+
+        "registerwaitforsingleobject" => os_floor::handle_register_wait_for_single_object,
+
+        "unregisterwait" => |ctx| os_floor::handle_unregister_wait(ctx, false),
+
+        "unregisterwaitex" => |ctx| os_floor::handle_unregister_wait(ctx, true),
+
+        "createthreadpool" | "createthreadpoolcleanupgroup" => os_floor::handle_tp_create_pool,
+
         "closethreadpool"
         | "closethreadpoolcleanupgroup"
         | "closethreadpoolcleanupgroupmembers"
@@ -1510,30 +1909,42 @@ pub fn dispatch_kernel32_extra(
         | "releasesemaphorewhencallbackreturns"
         | "releasemutexwhencallbackreturns"
         | "leavecriticalsectionwhencallbackreturns"
-        | "freelibrarywhencallbackreturns" => Ok(Some(os_floor::handle_tp_noop_void(ctx)?)),
+        | "freelibrarywhencallbackreturns" => os_floor::handle_tp_noop_void,
+
         "setthreadpoolthreadmaximum"
         | "setthreadpoolthreadminimum"
         | "callbackmayrunlong"
-        | "setthreadpoolcallbackpersistent" => Ok(Some(os_floor::handle_tp_noop_true(ctx)?)),
+        | "setthreadpoolcallbackpersistent" => os_floor::handle_tp_noop_true,
+
         // Threadpool I/O completion lives on the IOCP surface, so the five
         // `…ThreadpoolIo` entry points are accepted and inert.
         "createthreadpoolio" | "closethreadpoolio" | "waitforthreadpooliocallbacks" => {
-            Ok(Some(os_floor::handle_tp_close(ctx)?))
+            os_floor::handle_tp_close
         }
-        "openjobobjectw" => Ok(Some(os_floor::handle_open_job_object_w(ctx)?)),
-        "openjobobjecta" => Ok(Some(os_floor::handle_open_job_object_a(ctx)?)),
-        "setinformationjobobject" => Ok(Some(os_floor::handle_set_information_job_object(ctx)?)),
-        "queryinformationjobobject" => {
-            Ok(Some(os_floor::handle_query_information_job_object(ctx)?))
-        }
-        "terminatejobobject" => Ok(Some(os_floor::handle_terminate_job_object(ctx)?)),
-        "isprocessinjob" => Ok(Some(os_floor::handle_is_process_in_job(ctx)?)),
-        // Console surface: the hot calls have their own arms above; the rest
-        // live in `console` so this match does not grow a fourth screenful.
-        _ => {
-            crate::console::api::dispatch_console_extra(&mut ctx.console(), lowercase_name.as_str())
-        }
-    }
+
+        "openjobobjectw" => os_floor::handle_open_job_object_w,
+
+        "openjobobjecta" => os_floor::handle_open_job_object_a,
+
+        "setinformationjobobject" => os_floor::handle_set_information_job_object,
+
+        "queryinformationjobobject" => os_floor::handle_query_information_job_object,
+
+        "terminatejobobject" => os_floor::handle_terminate_job_object,
+
+        "isprocessinjob" => os_floor::handle_is_process_in_job,
+
+        _ => return None,
+    };
+    Some(handler)
+}
+
+#[cfg(test)]
+pub fn dispatch_kernel32_extra(
+    ctx: &mut HandlerContext<'_>,
+    name: &str,
+) -> Result<Option<WinApiHandlerResult>> {
+    crate::soft_dispatch::run(ctx, soft_handler(name))
 }
 
 // Windows x64 CALL/thread entry frame: 0x20 home space + 0x8 return address.
