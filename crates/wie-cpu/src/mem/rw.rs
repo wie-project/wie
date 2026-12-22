@@ -440,7 +440,8 @@ impl super::GuestMemory {
 
     /// Fetch a full 4 KiB executable page in one permission check, for the VM
     /// translator's per-page instruction cache. Returns `false` if any byte of
-    /// the page lacks execute permission or is unmapped.    ///
+    /// the page lacks execute permission or is unmapped.
+    ///
     /// A generation bump that lands mid-check is retried rather than reported, for
     /// the same reason [`Self::fetch_into`] is: the caller's fallback is a per
     /// instruction fetch, and a `false` here that reached the translator as a
@@ -463,10 +464,9 @@ impl super::GuestMemory {
             // not moved: a concurrent decommit would hand the translation of a
             // page the guest already released.
             if self.generation() == gen_start {
-                return self
-                    .backend
-                    .fetch_into(page_va, page_bytes)
-                    .is_ok_and(|got| got == page_bytes.len());
+                // `read`, not the backend's `fetch_into`, which stops at one
+                // instruction's 15 bytes and so could never fill a page.
+                return self.backend.read(page_va, page_bytes).is_ok();
             }
             if attempts >= DATA_ACCESS_ATTEMPTS {
                 return false;

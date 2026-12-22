@@ -14,6 +14,7 @@ use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
 pub mod a64;
+pub mod activity;
 pub mod clock;
 mod consts;
 mod exec;
@@ -649,6 +650,23 @@ pub trait CpuEngine: Send {
         self.mem_map(address, size, perms)
     }
 
+    /// [`Self::mem_map_image`], with the first `size` bytes of `file` as the
+    /// contents: the image as it is in memory. Writes stay in this address space.
+    ///
+    /// `false` when the backend cannot, and has mapped nothing.
+    ///
+    /// # Errors
+    /// Backend mapping failure.
+    fn mem_map_image_file(
+        &mut self,
+        _address: u64,
+        _size: usize,
+        _perms: RwxPerms,
+        _file: &std::fs::File,
+    ) -> Result<bool, CpuError> {
+        Ok(false)
+    }
+
     /// Run until a stop-bitmap hit, invalid memory, or instruction budget.
     ///
     /// # Errors
@@ -883,6 +901,15 @@ impl CpuEngine for Box<dyn CpuEngine> {
         perms: RwxPerms,
     ) -> Result<(), CpuError> {
         (**self).mem_map_image(address, size, perms)
+    }
+    fn mem_map_image_file(
+        &mut self,
+        address: u64,
+        size: usize,
+        perms: RwxPerms,
+        file: &std::fs::File,
+    ) -> Result<bool, CpuError> {
+        (**self).mem_map_image_file(address, size, perms, file)
     }
     fn install_runtime_hooks(
         &mut self,
