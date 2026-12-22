@@ -11,14 +11,17 @@ use anyhow::{Context, Result};
 use wie_runtime::GuestHandle;
 use wie_runtime::MenuNode;
 use wie_runtime::RuntimeSession;
-use wie_runtime::host::{Dimension, DisplayMetrics, FrameStyle, Hwnd, MessageQueueIdlePolicy};
+use wie_runtime::host::{
+    Dimension, DisplayMetrics, FrameStyle, HOST_GEOMETRY_WPARAM, HostShow, Hwnd,
+    MessageQueueIdlePolicy,
+};
 use wie_runtime::{GuiControl, GuiOutcome, run_windowed};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::gui::input;
 #[cfg(target_os = "macos")]
@@ -37,6 +40,18 @@ use native_dialog::order_window_front;
 #[cfg(target_os = "macos")]
 #[cfg(target_os = "macos")]
 use native_dialog::show_ns_alert;
+
+/// What an input script does to the main host window: the changes a user or the
+/// window manager makes, without a real pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptWindow {
+    /// This LOGICAL inner size.
+    Resize { width: u32, height: u32 },
+    /// This LOGICAL screen position.
+    MoveTo { x: u32, y: u32 },
+    /// Back from the Dock.
+    Restore,
+}
 
 /// Custom events from the guest thread to the host event loop.
 ///
@@ -57,6 +72,8 @@ pub enum WieEvent {
     /// API). The loop exits and `run_gui_windowed` returns the reason as an
     /// error, so the CLI exits non-zero instead of reporting success.
     GuestFailed(String),
+    /// An input-script step that acts on the main host window itself.
+    ScriptWindow(ScriptWindow),
     /// A macOS menu-bar item was clicked; the muda event carries the guest
     /// menu item id as a string-form [`muda::MenuId`].
     #[cfg(target_os = "macos")]
@@ -190,60 +207,68 @@ impl WieApp {
             order_window_front(&window);
         }
     }
-    /// Apply a guest-requested host-window move/resize (`SetWindowPlacement`)
-    /// to the winit window.
+    /// Give the host windows the geometry the guest asked for (`SetWindowPos`,
+    /// `SetWindowPlacement`).
     ///
-    /// The winapi handler records the pending `(hwnd, x, y, width, height)` on
-    /// the shared state and wakes the presenter; this consumes it on the
-    /// event-loop thread where winit calls must run. Guest coordinates are
-    /// LOGICAL 96-DPI pixels, so each value is multiplied by the window's
-    /// device scale factor ([`input::logical_to_physical`]) to reach winit's
-    /// physical space — the same [`MIN_GUEST_WINDOW_SIZE`] clamp guards against
-    /// a degenerate or negative rect. When no winit window exists yet (the
-    /// move arrived before the first published frame) the request stays
-    /// pending and applies once the window is created.
-    fn apply_host_geometry(&self) {
+    /// Before the first host window exists the requests stay pending. Later, a
+    /// request for a window without a host window is dropped: that window is
+    /// created with the geometry of its record.
+    fn apply_host_geometry(&mut self) {
         let Some(handle) = self.handle.as_ref() else {
             return;
         };
-        // No winit window at all: leave the request pending — the frame
-        // handler re-runs this once reconciliation creates one (the startup
-        // restore must not be dropped).
         if self.windows.is_empty() {
             return;
         }
-        let Some((hwnd, x, y, width, height)) = handle.take_host_geometry_request() else {
+        for (hwnd, (x, y, width, height)) in handle.take_host_geometry_requests() {
+            let Some(rt) = self
+                .windows
+                .values_mut()
+                .find(|rt| rt.hwnd.as_u64() == hwnd)
+            else {
+                continue;
+            };
+            rt.origin = place_window(&rt.window, x, y);
+            let least = least_size(rt.frame);
+            // The returned size is informational: the `Resized` event carries
+            // the settle.
+            let _ = rt
+                .window
+                .request_inner_size(LogicalSize::new(width.max(least), height.max(least)));
+        }
+    }
+
+    /// Apply the show states the guest asked for (`ShowWindow`, the
+    /// `WM_SYSCOMMAND` of a custom title bar) to the host windows.
+    ///
+    /// A request for a window that has no host window yet is dropped: that
+    /// window is created at the size of its record, which already is the
+    /// maximized one.
+    fn apply_show_requests(&mut self) {
+        let Some(handle) = self.handle.as_ref() else {
             return;
         };
-        // Apply to the winit window mirroring the request's hwnd; fall back
-        // to the primary window when that hwnd isn't registered (a
-        // SetWindowPlacement on a child/owned window has no host entry).
-        let Some(window_runtime) = self
-            .windows
-            .values()
-            .find(|window_runtime| window_runtime.hwnd.as_u64() == hwnd)
-            .or_else(|| self.primary_runtime())
-        else {
-            return;
-        };
-        let scale_factor = window_runtime.scale_factor;
-        window_runtime
-            .window
-            .set_outer_position(PhysicalPosition::new(
-                input::logical_to_physical(x as f64, scale_factor),
-                input::logical_to_physical(y as f64, scale_factor),
-            ));
-        // winit 0.30 removed set_inner_size; request_inner_size is its
-        // replacement (same Into<Size> contract as with_inner_size at
-        // creation, so the guest's logical size must be scaled to physical
-        // here). The returned actual size is informational — the winit
-        // Resized event carries the settle.
-        let _ = window_runtime.window.request_inner_size(PhysicalSize::new(
-            input::logical_to_physical(width.max(MIN_GUEST_WINDOW_SIZE) as f64, scale_factor)
-                as u32,
-            input::logical_to_physical(height.max(MIN_GUEST_WINDOW_SIZE) as f64, scale_factor)
-                as u32,
-        ));
+        for (hwnd, show) in handle.take_show_requests() {
+            tracing::info!(target: "wiegui", hwnd = hwnd.as_u64(), ?show, "host window show state");
+            let Some((id, rt)) = self.windows.iter().find(|(_, rt)| rt.hwnd == hwnd) else {
+                continue;
+            };
+            match show {
+                // A request that comes after the release has nothing to drag.
+                HostShow::Moving => {
+                    self.window_move = (self.mouse_buttons & input::MK_LBUTTON != 0).then_some(*id);
+                }
+                HostShow::Minimized => rt.window.set_minimized(true),
+                HostShow::Maximized => {
+                    rt.window.set_minimized(false);
+                    rt.window.set_maximized(true);
+                }
+                HostShow::Restored => {
+                    rt.window.set_minimized(false);
+                    rt.window.set_maximized(false);
+                }
+            }
+        }
     }
 
     /// Send `WM_SETCURSOR` for the mouse message about to be posted, the way
@@ -285,7 +310,15 @@ impl WieApp {
         let focused = self
             .focused_window
             .filter(|id| self.windows.contains_key(id));
+        let shape = self.handle.as_ref().map_or(CursorIcon::Default, |handle| {
+            cursor_icon(handle.cursor_id())
+        });
         for (id, rt) in self.windows.iter_mut() {
+            if rt.cursor_shape != shape {
+                rt.cursor_shape = shape;
+                rt.window.set_cursor(shape);
+                tracing::debug!(target: "wiegui", hwnd = rt.hwnd.as_u64(), ?shape, "host cursor");
+            }
             let hidden = guest_hidden && focused == Some(*id);
             if rt.cursor_hidden == hidden {
                 continue;
@@ -325,28 +358,29 @@ impl WieApp {
     }
 
     /// Re-apply the guest's window frame (native chrome, resizability) to every
-    /// host window whose `GWL_STYLE` changed since it was created.
+    /// host window whose frame changed since it was created.
     ///
     /// A guest changes its style after creation to switch frames — SDL's
     /// `SDL_SetWindowBordered` / fullscreen toggle goes through
-    /// `SetWindowLong(GWL_STYLE)` — so the pass runs with the other per-frame
+    /// `SetWindowLong(GWL_STYLE)`, and Chromium takes the caption over with
+    /// `WM_NCCALCSIZE` — so the pass runs with the other per-frame
     /// host mirrors and only touches the OS when the derived [`FrameStyle`]
     /// differs from the one the window was last built with.
     fn sync_window_decorations(&mut self) {
         let Some(handle) = self.handle.as_ref() else {
             return;
         };
-        let mut changed: Vec<(WindowId, u32, FrameStyle)> = Vec::new();
+        let mut changed: Vec<(WindowId, FrameStyle)> = Vec::new();
         for (id, rt) in &self.windows {
-            let Some(style) = handle.window_style(rt.hwnd.as_u64()) else {
+            let Some(frame) = handle.window_frame(rt.hwnd.as_u64()) else {
                 continue;
             };
-            let frame = self.host_frame(FrameStyle::from_guest_style(style), rt.fullscreen);
+            let frame = self.host_frame(frame, rt.fullscreen);
             if frame != rt.frame {
-                changed.push((*id, style, frame));
+                changed.push((*id, frame));
             }
         }
-        for (id, style, frame) in changed {
+        for (id, frame) in changed {
             let Some(rt) = self.windows.get_mut(&id) else {
                 continue;
             };
@@ -357,7 +391,6 @@ impl WieApp {
                 target: "wiegui",
                 window_id = ?id,
                 hwnd = rt.hwnd.as_u64(),
-                style = format!("{style:#010x}"),
                 decorated = frame.decorated,
                 resizable = frame.resizable,
                 "host window decorations"
@@ -451,8 +484,17 @@ impl WieApp {
                 continue;
             }
             let is_first = self.primary_hwnd.is_none();
-            let width = width.max(MIN_GUEST_WINDOW_SIZE) as u32;
-            let height = height.max(MIN_GUEST_WINDOW_SIZE) as u32;
+            // The guest's own frame: a borderless fullscreen window must not
+            // get host chrome over it. The mirror already holds it (the window
+            // set changed, so this reconcile runs after the guest created it);
+            // an unknown style falls back to a plain captioned window.
+            let style = handle.window_style(hwnd).unwrap_or(0);
+            let frame = handle
+                .window_frame(hwnd)
+                .unwrap_or_else(|| FrameStyle::from_guest_style(style));
+            let least = least_size(frame);
+            let width = u32::try_from(width.max(least)).unwrap_or(1);
+            let height = u32::try_from(height.max(least)).unwrap_or(1);
             // A guest window that covers the desktop is a fullscreen surface:
             // host it edge to edge, borderless, at the desktop origin. A
             // decorated window that size cannot fit the screen — AppKit would
@@ -466,18 +508,32 @@ impl WieApp {
             // contains the name is left alone by `window_title`, which is what
             // keeps the game's own `DOOM Retro` title unchanged.
             let caption = self.identity.title_for(&title);
-            // The guest's own frame: a borderless fullscreen window must not
-            // get host chrome over it. The mirror already holds it (the window
-            // set changed, so this reconcile runs after the guest created it);
-            // an unknown style falls back to a plain captioned window.
-            let style = handle.window_style(hwnd).unwrap_or(0);
-            let frame = self.host_frame(FrameStyle::from_guest_style(style), fullscreen);
-            let attrs = window_attributes(&caption, width, height, frame);
+            let frame = self.host_frame(frame, fullscreen);
+            // A menu, dropdown or tooltip. Taking the focus from the window it
+            // belongs to would make the guest close it again.
+            let popup = !is_first && !frame.decorated && !fullscreen && !frame.resizable;
+            let attrs = window_attributes(&caption, width, height, frame).with_active(!popup);
             let Ok(window) = event_loop.create_window(attrs) else {
                 tracing::error!(target: "wiegui", "create_window failed for a guest top-level");
                 continue;
             };
             let window = Arc::new(window);
+            let asked = handle.top_level_origin(hwnd).filter(|&(x, y)| {
+                // (0, 0) is also what a guest that did not choose gets, and a
+                // window outside the desktop could not be moved back.
+                !fullscreen
+                    && (!is_first || (x, y) != (0, 0))
+                    && x < self.desktop.width
+                    && y < self.desktop.height
+                    && x.saturating_add_unsigned(width) > 0
+                    && y.saturating_add_unsigned(height) > 0
+            });
+            let origin = match asked {
+                Some((x, y)) => place_window(&window, x, y),
+                None => client_origin(&window)
+                    .filter(|_| !fullscreen)
+                    .inspect(|&origin| post_host_move(handle, hwnd, origin)),
+            };
             if fullscreen {
                 // The desktop rect, not wherever the window manager would
                 // centre a window of this size.
@@ -495,7 +551,9 @@ impl WieApp {
             // px); the input and resize paths divide winit's physical
             // coordinates by it.
             let scale_factor = window.scale_factor();
-            window.focus_window();
+            if !popup {
+                window.focus_window();
+            }
             let id = window.id();
             // The caption the native window was created with: the main
             // window's title carries the executable's own name (see
@@ -524,8 +582,10 @@ impl WieApp {
                 occluded_retries: 0,
                 occluded: false,
                 cursor_hidden: false,
+                cursor_shape: CursorIcon::Default,
                 frame,
                 fullscreen,
+                origin,
             };
             if is_first {
                 self.primary_hwnd = Some(window_runtime.hwnd);
@@ -578,6 +638,26 @@ const MIN_GUEST_WINDOW_SIZE: i32 = 100;
 /// Win32 `WHEEL_DELTA`: the per-notch distance of a mouse-wheel line delta
 /// (winit `LineDelta` values are multiples of this).
 const WHEEL_DELTA: f32 = 120.0;
+
+/// The host pointer for a guest system cursor (`IDC_*`, winuser.h). Everything
+/// unlisted, and every cursor a guest loads from its own resources, is an arrow.
+fn cursor_icon(idc: u32) -> CursorIcon {
+    match idc {
+        32513 => CursorIcon::Text,
+        32514 => CursorIcon::Wait,
+        32515 => CursorIcon::Crosshair,
+        32642 => CursorIcon::NwseResize,
+        32643 => CursorIcon::NeswResize,
+        32644 => CursorIcon::EwResize,
+        32645 => CursorIcon::NsResize,
+        32646 => CursorIcon::Move,
+        32648 => CursorIcon::NotAllowed,
+        32649 => CursorIcon::Pointer,
+        32650 => CursorIcon::Progress,
+        32651 => CursorIcon::Help,
+        _ => CursorIcon::Default,
+    }
+}
 
 /// Accumulate a wheel delta and return the whole 120-unit notches to emit,
 /// leaving the fraction in `accumulator` for the next event.
@@ -658,6 +738,8 @@ struct WindowRuntime {
     /// last value pushed to `Window::set_cursor_visible`, so the per-frame
     /// sync only touches the OS on a change.
     cursor_hidden: bool,
+    /// The pointer shape last pushed to `Window::set_cursor`.
+    cursor_shape: CursorIcon,
     /// The guest frame this window was last built with (decorations +
     /// resizability, from its `GWL_STYLE`). The per-frame sync compares against
     /// it so the OS is only touched when the guest actually changes its style.
@@ -667,6 +749,50 @@ struct WindowRuntime {
     /// desktop. Decided once, when the window is created (a fullscreen guest
     /// keeps that geometry; leaving fullscreen is a guest restart in practice).
     fullscreen: bool,
+    /// The position the guest knows: where it last put this window, or was last
+    /// told it is. A `Moved` for it is only an echo, and by the time it arrives
+    /// the guest may already have moved the window again.
+    origin: Option<(i32, i32)>,
+}
+
+/// The guest's screen position of a host window. A guest record has no caption
+/// of its own, so its origin is that of the client area, below a host title bar.
+fn client_origin(window: &Window) -> Option<(i32, i32)> {
+    let origin = window
+        .inner_position()
+        .ok()?
+        .to_logical::<i32>(window.scale_factor());
+    Some((origin.x, origin.y))
+}
+
+/// Move the client area of a host window to the guest screen position (x, y),
+/// and return that position when it could be asked for.
+fn place_window(window: &Window, x: i32, y: i32) -> Option<(i32, i32)> {
+    let scale = window.scale_factor();
+    let outer = window.outer_position().ok()?.to_logical::<i32>(scale);
+    let (inner_x, inner_y) = client_origin(window)?;
+    window.set_outer_position(LogicalPosition::new(
+        x.saturating_sub(inner_x.saturating_sub(outer.x)),
+        y.saturating_sub(inner_y.saturating_sub(outer.y)),
+    ));
+    Some((x, y))
+}
+
+/// Tell the guest where its window is now.
+fn post_host_move(handle: &GuestHandle, hwnd: u64, (x, y): (i32, i32)) {
+    tracing::debug!(target: "wiegui", hwnd, x, y, "host window moved");
+    let lparam = input::make_lparam(x as u16, y as u16);
+    handle.post_message(hwnd, input::WM_MOVE, HOST_GEOMETRY_WPARAM, lparam);
+}
+
+/// The least width and height of a host window. Only a window with a title bar
+/// needs room for it; a tooltip may be a few pixels high.
+fn least_size(frame: FrameStyle) -> i32 {
+    if frame.decorated {
+        MIN_GUEST_WINDOW_SIZE
+    } else {
+        1
+    }
 }
 
 /// One host winit window per guest top-level window, keyed by winit
@@ -799,6 +925,9 @@ struct WieApp {
     mouse_buttons: u16,
     /// Last reported cursor position in client coords (x, y).
     cursor_pos: (f64, f64),
+    /// The window the guest asked to have dragged with the held left button,
+    /// until the next pointer move starts the drag.
+    window_move: Option<WindowId>,
     /// The guest HWND the last `WM_SETCURSOR` named — the "pointer is over
     /// this window" memo, so a move inside one window does not re-send it
     /// (Windows only re-asks when the pointer changes window or a button goes
@@ -941,7 +1070,12 @@ impl ApplicationHandler<WieEvent> for WieApp {
                     // the guest is about to recreate its DIB at.
                     handle.resize_window(hwnd, size);
                     let lparam = input::size_to_wm_size_lparam(size);
-                    handle.post_message(hwnd.as_u64(), input::WM_SIZE, 0, lparam);
+                    handle.post_message(
+                        hwnd.as_u64(),
+                        input::WM_SIZE,
+                        HOST_GEOMETRY_WPARAM,
+                        lparam,
+                    );
                     handle.post_message(hwnd.as_u64(), input::WM_PAINT, 0, 0);
                     tracing::debug!("resize settled: WM_SIZE {}x{}", size.width, size.height);
                 }
@@ -1025,6 +1159,9 @@ impl ApplicationHandler<WieEvent> for WieApp {
                     rt.retried_once = false;
                     rt.window.request_redraw();
                 }
+                // Minimize / maximize / restore before the geometry: the
+                // restore rect arrives as a geometry request.
+                self.apply_show_requests();
                 // Apply any guest-requested geometry (SetWindowPlacement) to
                 // the host window. The winapi handler set a pending request
                 // and woke the presenter, so the move lands even without a
@@ -1047,6 +1184,25 @@ impl ApplicationHandler<WieEvent> for WieApp {
                     // unchanged state.
                     self.sync_window_z_order();
                     self.sync_menu_bar();
+                }
+            }
+            WieEvent::ScriptWindow(change) => {
+                if let Some(rt) = self.primary_runtime() {
+                    // The result comes back through `Resized` and `Moved`.
+                    match change {
+                        ScriptWindow::Resize { width, height } => {
+                            let _ = rt
+                                .window
+                                .request_inner_size(LogicalSize::new(width, height));
+                        }
+                        ScriptWindow::MoveTo { x, y } => {
+                            rt.window.set_outer_position(LogicalPosition::new(x, y));
+                        }
+                        ScriptWindow::Restore => {
+                            rt.window.set_minimized(false);
+                            rt.window.focus_window();
+                        }
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
@@ -1136,10 +1292,18 @@ fn primary_display_metrics() -> Option<DisplayMetrics> {
         return None;
     }
     // Clamp before converting so the f64→i32 step cannot saturate.
-    Some(DisplayMetrics::new(
-        width.min(f64::from(i32::MAX)) as i32,
-        height.min(f64::from(i32::MAX)) as i32,
-    ))
+    let point = |value: f64| value.round().clamp(0.0, f64::from(i32::MAX)) as i32;
+    let mut display = DisplayMetrics::new(point(width), point(height));
+    // AppKit counts from the bottom left corner, Windows from the top left.
+    let visible = screen.visibleFrame();
+    let top = height - visible.origin.y - visible.size.height;
+    display.work_area = (
+        point(visible.origin.x),
+        point(top),
+        point(visible.origin.x + visible.size.width),
+        point(top + visible.size.height),
+    );
+    Some(display)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1299,7 +1463,7 @@ pub fn run_gui_windowed(
                         {
                             let proxy = proxy.clone();
                             let pending = pending_frame_guest.clone();
-                            handle.set_wake(Box::new(move || {
+                            handle.set_wake(std::sync::Arc::new(move || {
                                 // Mark the pending frame BEFORE sending so
                                 // the first Frame event always does the work.
                                 pending.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1366,6 +1530,8 @@ pub fn run_gui_windowed(
                             // Win32 call and never touches that API.
                             show_ns_alert(caption, text, mb_type)
                         }));
+                        #[cfg(target_os = "macos")]
+                        handle.set_task_dialog_bridge(Box::new(native_dialog::show_task_dialog));
 
                         drop(tx.send(handle));
 
@@ -1420,7 +1586,7 @@ pub fn run_gui_windowed(
     // Scripted input driver: posts WM_KEYDOWN/WM_CHAR/WM_COMMAND to the guest
     // on its own schedule once the guest window exists.
     if let Some(steps) = script_steps {
-        crate::gui::input_script::spawn(handle.clone(), steps)?;
+        crate::gui::input_script::spawn(handle.clone(), proxy.clone(), steps)?;
     }
 
     // Windows are created lazily when frames arrive (in user_event):
@@ -1437,6 +1603,7 @@ pub fn run_gui_windowed(
         last_z_rev: None,
         mouse_buttons: 0,
         cursor_pos: (0.0, 0.0),
+        window_move: None,
         cursor_target: None,
         focused_window: None,
         wheel_accum_x: 0.0,
