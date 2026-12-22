@@ -115,6 +115,8 @@ pub(crate) enum Verdict {
     Continue,
     /// Stop here and report `code` as the sequence's failure.
     Stop(u64),
+    /// Continue at this script index: a loop the guest decides the length of.
+    Jump(usize),
 }
 
 /// One step of a sequence.
@@ -207,6 +209,8 @@ impl SequenceState {
         if !self.awaiting {
             return Ok(true);
         }
+        // Compared by address, so a nested sequence of the same export is told
+        // apart from this one's return.
         let rip = engine
             .read_rip()
             .context("read RIP for a guest call re-entry")?;
@@ -224,24 +228,51 @@ impl SequenceState {
     }
 }
 
-/// Every guest thread's in-flight sequence, hung off [`WinApiState`].
+/// Every guest thread's in-flight sequences, hung off [`WinApiState`].
 ///
 /// Keyed by guest TID rather than by object: which handler resumes is decided by
 /// the fake VA the callee returns to, and each guest thread has its own engine,
-/// so a frame can only ever belong to the thread that planted it.
+/// so a frame can only ever belong to the thread that planted it. A callee may
+/// itself call an export that runs a sequence — a DirectWrite collection loader
+/// creates its font files that way — so each thread has a stack of them,
+/// innermost last.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GuestCallStack {
-    frames: HashMap<u32, SequenceState>,
+    frames: HashMap<u32, Vec<SequenceState>>,
 }
 
 impl GuestCallStack {
     fn take(&mut self, tid: u32) -> Option<SequenceState> {
-        self.frames.remove(&tid)
+        let stack = self.frames.get_mut(&tid)?;
+        let state = stack.pop();
+        if stack.is_empty() {
+            self.frames.remove(&tid);
+        }
+        state
     }
 
     fn put(&mut self, tid: u32, state: SequenceState) {
-        self.frames.insert(tid, state);
+        self.frames.entry(tid).or_default().push(state);
     }
+}
+
+/// Take this thread's innermost sequence if the current handler entry belongs
+/// to it, dropping the ones a guest exception or thread exit unwound past.
+fn take_resumed(ctx: &mut HandlerContext<'_>, tid: u32) -> Result<Option<SequenceState>> {
+    while let Some(state) = ctx.state.guest_calls.take(tid) {
+        if state.is_resumption(&mut *ctx.engine)? {
+            return Ok(Some(state));
+        }
+        let rsp = ctx.engine.read_rsp().context("read RSP for a guest call")?;
+        if rsp < state.frame_rsp {
+            // Deeper than the planted frame: that callee is still running, and
+            // it is what called this handler.
+            ctx.state.guest_calls.put(tid, state);
+            return Ok(None);
+        }
+        tracing::warn!(tid, "dropping a stale guest call frame");
+    }
+    Ok(None)
 }
 
 /// The frame of the sequence in flight for this guest thread, if any.
@@ -254,13 +285,9 @@ impl GuestCallStack {
 /// Propagates the thread lookup.
 pub(crate) fn in_flight(ctx: &mut HandlerContext<'_>) -> Result<Option<CallFrame>> {
     let tid = ctx.state.current_tid();
-    let Some(state) = ctx.state.guest_calls.take(tid) else {
+    let Some(state) = take_resumed(ctx, tid)? else {
         return Ok(None);
     };
-    if !state.is_resumption(&mut *ctx.engine)? {
-        tracing::warn!(tid, "dropping a stale guest call frame");
-        return Ok(None);
-    }
     let frame = state.view();
     ctx.state.guest_calls.put(tid, state);
     Ok(Some(frame))
@@ -276,13 +303,10 @@ pub(crate) fn in_flight(ctx: &mut HandlerContext<'_>) -> Result<Option<CallFrame
 /// Propagates the `RSP`/`RIP` reads that the private frame is derived from.
 pub(crate) fn open(ctx: &mut HandlerContext<'_>, seeds: Seeds) -> Result<CallFrame> {
     let tid = ctx.state.current_tid();
-    if let Some(state) = ctx.state.guest_calls.take(tid) {
-        if state.is_resumption(&mut *ctx.engine)? {
-            let frame = state.view();
-            ctx.state.guest_calls.put(tid, state);
-            return Ok(frame);
-        }
-        tracing::warn!(tid, "dropping a stale guest call frame");
+    if let Some(state) = take_resumed(ctx, tid)? {
+        let frame = state.view();
+        ctx.state.guest_calls.put(tid, state);
+        return Ok(frame);
     }
     let entry_rsp = ctx.engine.read_rsp().context("read RSP for a guest call")?;
     let self_va = ctx.engine.read_rip().context("read RIP for a guest call")?;
@@ -346,6 +370,7 @@ pub(crate) fn drive(ctx: &mut HandlerContext<'_>, script: &[Step]) -> Result<Out
                 let frame = state.view();
                 match host(&mut *ctx.engine, &mut *ctx.state, &frame)? {
                     Verdict::Continue => state.index = state.index.saturating_add(1),
+                    Verdict::Jump(index) => state.index = index,
                     Verdict::Stop(code) => {
                         return Ok(Outcome::Done {
                             failed: close(ctx.engine, state, Some(code))?,

@@ -437,8 +437,10 @@ fn path_add_backslash(
 /// `BOOL PathAppendW` / `BOOL PathAppendA` — append `pszMore` to the directory
 /// in `pszPath`, in place.
 ///
-/// A rooted or drive-qualified `pszMore` replaces the destination outright;
-/// otherwise the two are joined with exactly one separator. Nothing is
+/// A UNC or drive-qualified `pszMore` replaces the destination outright;
+/// otherwise its leading separators are dropped and the two are joined with
+/// exactly one. Wine's shell32 appends `\AppData\Roaming` to the profile this
+/// way. Nothing is
 /// resolved — `.` and `..` stay as written, which is `PathCanonicalize*`'s job.
 /// A result that does not fit `MAX_PATH` leaves the destination untouched and
 /// answers FALSE, as on Windows.
@@ -455,12 +457,17 @@ fn path_append(
     }
     let path = read_path(engine, path_va, wide, api_name)?;
     let more = read_path(engine, more_va, wide, api_name)?;
+    let separators = more.iter().take_while(|unit| is_separator(**unit)).count();
+    // A UNC path starts with exactly two.
+    let absolute = separators == 2 || more.get(1) == Some(&u16::from(b':'));
+    let more = more
+        .get(if absolute { 0 } else { separators }..)
+        .unwrap_or_default();
     if more.is_empty() {
         return ctx.finish(1);
     }
-    let rooted = is_separator(more[0]) || more.get(1) == Some(&u16::from(b':'));
-    let combined: Vec<u16> = if rooted {
-        more
+    let combined: Vec<u16> = if absolute {
+        more.to_vec()
     } else {
         let body = path
             .iter()
@@ -470,7 +477,7 @@ fn path_append(
         if !joined.is_empty() {
             joined.push(u16::from(b'\\'));
         }
-        joined.extend_from_slice(&more);
+        joined.extend_from_slice(more);
         joined
     };
     if combined.len() >= MAX_PATH {
@@ -876,7 +883,7 @@ pub fn handle_str_str_i_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 /// rest of the module needs.
 #[cfg(test)]
 mod match_spec_tests {
-    use super::{path_matches_spec, read_path};
+    use super::{MAX_PATH, path_append, path_matches_spec, read_path, write_path};
     use crate::HandlerContext;
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
     use wie_cpu::CpuEngine;
@@ -957,5 +964,38 @@ mod match_spec_tests {
             read_path(&mut engine, PATH_VA, true, "probe").expect("read back"),
             units("notes.md")
         );
+    }
+
+    #[test]
+    fn path_append_joins_with_one_separator() {
+        const PATH_VA: u64 = 0x3000;
+        const MORE_VA: u64 = 0x3400;
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        for (path, more, expected) in [
+            (r"C:\a", "b", r"C:\a\b"),
+            (r"C:\a\", r"\b", r"C:\a\b"),
+            (r"C:\a", r"D:\b", r"D:\b"),
+            (r"C:\a", r"\\host\share", r"\\host\share"),
+            (r"C:\a", "", r"C:\a"),
+            ("", "b", "b"),
+        ] {
+            write_path(&mut engine, PATH_VA, true, MAX_PATH, &units(path)).expect("path");
+            write_path(&mut engine, MORE_VA, true, MAX_PATH, &units(more)).expect("more");
+            engine.write_rcx(PATH_VA).expect("rcx");
+            engine.write_rdx(MORE_VA).expect("rdx");
+            let result = path_append(
+                &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+                true,
+                "PathAppendW",
+            )
+            .expect("PathAppendW");
+            assert_eq!(result.return_value, 1);
+            assert_eq!(
+                read_path(&mut engine, PATH_VA, true, "probe").expect("read back"),
+                units(expected),
+                "{path} + {more}"
+            );
+        }
     }
 }
