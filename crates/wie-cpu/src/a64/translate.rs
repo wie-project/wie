@@ -111,44 +111,10 @@ impl Source {
         !self.partial
     }
 
-    /// Each run of bytes and the guest address it was read from.
-    pub fn runs(&self) -> impl Iterator<Item = (u64, &[u8])> {
-        let mut rest = self.bytes.as_slice();
-        self.runs.iter().map(move |&(at, len)| {
-            let (run, after) = rest.split_at(len as usize);
-            rest = after;
-            (at, run)
-        })
-    }
-
     /// The address and length of each run, and the bytes of all of them.
     #[must_use]
     pub fn parts(&self) -> (&[(u64, u32)], &[u8]) {
         (&self.runs, &self.bytes)
-    }
-
-    /// The complete source with these [`Self::parts`]. `None` when the runs are
-    /// not as long as the bytes.
-    #[must_use]
-    pub fn from_parts(runs: Vec<(u64, u32)>, bytes: Vec<u8>) -> Option<Self> {
-        let len: u64 = runs.iter().map(|&(_, len)| u64::from(len)).sum();
-        (len == bytes.len() as u64).then_some(Self {
-            runs,
-            bytes,
-            partial: false,
-        })
-    }
-
-    /// Bytes of memory this holds on to.
-    #[must_use]
-    pub fn footprint(&self) -> usize {
-        self.bytes.capacity() + self.runs.capacity() * size_of::<(u64, u32)>()
-    }
-
-    /// Give back what the vectors grew by.
-    pub fn shrink(&mut self) {
-        self.bytes.shrink_to_fit();
-        self.runs.shrink_to_fit();
     }
 }
 

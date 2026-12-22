@@ -250,7 +250,7 @@ impl CodeCache {
         let at = state.map.cursor();
         debug_assert!(at.is_multiple_of(2), "the pool is aligned to the unit");
         // The words first: a branch into them is what makes them reachable.
-        self.store_words(at, code);
+        self.store_code(at, code);
         let writes = state.map.insert(at, unit);
         for write in &writes {
             self.store_words(write.at, &write.words);
@@ -437,9 +437,21 @@ impl CodeCache {
         }
     }
 
+    /// Write `code` to the free words from `at` on, for [`Self::flush`] to make
+    /// fetchable. Under the write lock.
+    fn store_code(&self, at: usize, code: &[[u8; 4]]) {
+        assert!(at + code.len() <= self.capacity, "outside the code cache");
+        // SAFETY: in range. The bytes are the words as this CPU has them in
+        // memory.
+        unsafe {
+            let to = self.words.add(at).cast();
+            std::ptr::copy_nonoverlapping(code.as_ptr(), to, code.len());
+        }
+    }
+
     /// Write `words` from word `at` on, for [`Self::flush`] to make fetchable.
-    /// Under the write lock. One word may be one a vCPU is running; more are
-    /// free ones, or out of its reach.
+    /// Under the write lock. One word may be one a vCPU is running; more are out
+    /// of its reach.
     fn store_words(&self, at: usize, words: &[u32]) {
         assert!(at + words.len() <= self.capacity, "outside the code cache");
         // SAFETY: in range, and aligned as `new` was promised. A single word is

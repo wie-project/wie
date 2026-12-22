@@ -849,7 +849,7 @@ impl VmCpu {
         }
         unit.map_err(|e| CpuError::Message(format!("vm: translate: {e}")))
             .and_then(|unit| {
-                Template::new(guest, unit)
+                Template::new(guest, &unit)
                     .ok_or_else(|| CpuError::Message(format!("vm: unit at {guest:#x} is too wide")))
             })
     }
