@@ -12,7 +12,7 @@ use naga::{
 };
 
 use super::super::ir::{AtomicOp, ComputeBuiltins, Dest, IrStmt, LANES, ShaderModule, ThreadSpace};
-use super::super::{BuiltinSlot, ShaderError, SignatureParam, SignatureSlot};
+use super::super::{BuiltinSlot, ComponentType, ShaderError, SignatureParam, SignatureSlot};
 
 use super::double::Helpers;
 use super::types::{Globals, Types, align_up, builtin_name, sanitize};
@@ -58,6 +58,7 @@ pub(super) const fn vector_lanes(size: VectorSize) -> u32 {
 pub(super) struct Member {
     pub(super) register: u32,
     pub(super) components: u8,
+    pub(super) component: ComponentType,
     pub(super) slot: SignatureSlot,
     pub(super) ty: Handle<Type>,
 }
@@ -151,7 +152,7 @@ impl<'a> Builder<'a> {
             }
             seen.push(param.register);
             let ty = self.signature_type(param)?;
-            let binding = self.signature_binding(param.slot);
+            let binding = self.signature_binding(param.slot, param.component, false);
             let index = self.function.arguments.len() as u32;
             self.function.arguments.push(FunctionArgument {
                 name: Some(sanitize(&param.semantic, param.semantic_index)),
@@ -214,6 +215,7 @@ impl<'a> Builder<'a> {
             self.members.push(Member {
                 register: param.register,
                 components: param.components,
+                component: param.component,
                 slot: param.slot,
                 ty,
             });
@@ -227,7 +229,7 @@ impl<'a> Builder<'a> {
             })?;
             self.function.result = Some(FunctionResult {
                 ty: member.ty,
-                binding: Some(self.signature_binding(member.slot)),
+                binding: Some(self.signature_binding(member.slot, member.component, true)),
             });
             self.members = members;
             return Ok(());
@@ -244,7 +246,7 @@ impl<'a> Builder<'a> {
             naga_members.push(naga::StructMember {
                 name: Some(format!("out{}", member.register)),
                 ty: member.ty,
-                binding: Some(self.signature_binding(member.slot)),
+                binding: Some(self.signature_binding(member.slot, member.component, true)),
                 offset,
             });
             offset = offset.saturating_add(size);
@@ -268,16 +270,41 @@ impl<'a> Builder<'a> {
     }
 
     /// The Naga type a signature parameter gets.
+    ///
+    /// A vertex input is declared in the type its buffer element delivers
+    /// (`buffer`): the D3D11 layer builds the Metal vertex descriptor's
+    /// formats from the input layout alone, so a `uint` buffer element must
+    /// reach the shader as a `uint` input, and the value is converted to the
+    /// signature's declared type in-shader ([`Builder::input_value`]). Every
+    /// other parameter keeps its signature type.
     pub(super) fn signature_type(
         &mut self,
         param: &SignatureParam,
     ) -> Result<Handle<Type>, ShaderError> {
+        let component = match param.slot {
+            SignatureSlot::Location(_) => param.buffer,
+            SignatureSlot::BuiltIn(_) => param.component,
+        };
         Ok(match param.slot {
-            SignatureSlot::Location(_) => match param.components {
-                1 => self.types.f32,
-                2 => self.types.vec2f,
-                3 => self.types.vec3f,
-                _ => self.types.vec4f,
+            SignatureSlot::Location(_) => match component {
+                ComponentType::Uint => match param.components {
+                    1 => self.types.u32,
+                    2 => self.types.vec2u,
+                    3 => self.types.vec3u,
+                    _ => self.types.vec4u,
+                },
+                ComponentType::Sint => match param.components {
+                    1 => self.types.i32,
+                    2 => self.types.vec2i,
+                    3 => self.types.vec3i,
+                    _ => self.types.vec4i,
+                },
+                ComponentType::Float => match param.components {
+                    1 => self.types.f32,
+                    2 => self.types.vec2f,
+                    3 => self.types.vec3f,
+                    _ => self.types.vec4f,
+                },
             },
             SignatureSlot::BuiltIn(slot) => match slot {
                 BuiltinSlot::Position => self.types.vec4f,
@@ -289,15 +316,25 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// The binding for one slot.
-    pub(super) fn signature_binding(&mut self, slot: SignatureSlot) -> Binding {
+    /// The binding for one slot; `output` says which side of the stage it is on.
+    ///
+    /// Integer varyings take no interpolation: Naga refuses an interpolation
+    /// mode on them, and Metal flags them flat itself.
+    pub(super) fn signature_binding(
+        &mut self,
+        slot: SignatureSlot,
+        component: ComponentType,
+        output: bool,
+    ) -> Binding {
         match slot {
             SignatureSlot::Location(location) => Binding::Location {
                 location,
-                // Fragment *inputs* interpolate; a vertex input is per-vertex
-                // and must not carry an interpolation qualifier.
-                interpolation: if self.stage == naga::ShaderStage::Fragment
-                    && self.function.result.is_none()
+                // Varyings (vertex outputs, fragment inputs) must name their
+                // interpolation; vertex inputs and render targets must not.
+                interpolation: if component.is_integer() {
+                    None
+                } else if (self.stage == naga::ShaderStage::Vertex && output)
+                    || (self.stage == naga::ShaderStage::Fragment && !output)
                 {
                     Some(Interpolation::Perspective)
                 } else {
@@ -1090,6 +1127,13 @@ impl<'a> Builder<'a> {
         let mut values = Vec::with_capacity(members.len());
         for member in &members {
             let value = self.output_value(member.register);
+            // The output locals hold the IR's float lanes; an integer output
+            // carries its bits back out the same way it carried them in.
+            let value = match member.component {
+                ComponentType::Uint => self.bitcast(value, ScalarKind::Uint),
+                ComponentType::Sint => self.bitcast(value, ScalarKind::Sint),
+                ComponentType::Float => value,
+            };
             let narrowed = self.narrow(value, member.components, member.ty);
             values.push(narrowed);
         }

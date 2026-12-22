@@ -6,12 +6,12 @@
 //! into those global variables.
 
 use naga::{
-    AddressSpace, ArraySize, BuiltIn, GlobalVariable, Handle, ImageClass, ImageDimension, Module,
-    ResourceBinding, Scalar, ScalarKind, StorageAccess, StorageFormat, Type, TypeInner,
-    UniqueArena, VectorSize,
+    AddressSpace, ArraySize, BuiltIn, Expression, GlobalVariable, Handle, ImageClass,
+    ImageDimension, Literal, Module, ResourceBinding, Scalar, ScalarKind, StorageAccess,
+    StorageFormat, Type, TypeInner, UniqueArena, VectorSize,
 };
 
-use super::super::ir::TextureShape;
+use super::super::ir::{LANES, TextureShape};
 
 use super::bindings::BindingPlan;
 
@@ -107,6 +107,8 @@ impl Types {
 /// The global variables a module declared, by register.
 pub(super) struct Globals {
     pub(super) constant_buffers: Vec<(u32, u32, Handle<GlobalVariable>)>,
+    /// The `dcl_immediateConstantBuffer` payload, when the module declared one.
+    pub(super) immediate_constants: Option<Handle<GlobalVariable>>,
     pub(super) textures: Vec<(u32, u32, Handle<GlobalVariable>)>,
     pub(super) uav_buffers: Vec<(u32, u32, Handle<GlobalVariable>)>,
     /// `(register, space, signed, handle)`: the atomic views of the buffer UAVs.
@@ -120,6 +122,9 @@ impl Globals {
     pub(super) fn all_handles(&self) -> Vec<Handle<GlobalVariable>> {
         let mut handles: Vec<Handle<GlobalVariable>> = Vec::new();
         handles.extend(self.constant_buffers.iter().map(|(_, _, handle)| *handle));
+        if let Some(handle) = self.immediate_constants {
+            handles.push(handle);
+        }
         handles.extend(self.uav_buffers.iter().map(|(_, _, handle)| *handle));
         handles.extend(self.uav_atomics.iter().map(|(_, _, _, handle)| *handle));
         handles.extend(self.textures.iter().map(|(_, _, handle)| *handle));
@@ -189,10 +194,12 @@ pub(super) fn declare_resources(
     types: &Types,
     module: &mut Module,
     uav_words: Option<u32>,
+    immediate_constants: &[[u32; LANES]],
 ) -> Globals {
     let span = naga::Span::UNDEFINED;
     let mut globals = Globals {
         constant_buffers: Vec::new(),
+        immediate_constants: declare_immediate_constants(immediate_constants, types, module, span),
         textures: Vec::new(),
         uav_buffers: Vec::new(),
         uav_atomics: Vec::new(),
@@ -458,6 +465,71 @@ pub(super) fn declare_resources(
     }
 
     globals
+}
+
+/// Declare the `dcl_immediateConstantBuffer` payload as a private
+/// `array<vec4<u32>, N>` global initialised from a constant, when the module
+/// declared one.
+///
+/// The payload is raw 32-bit words — the IR is untyped — so a read bitcasts
+/// them into the float lanes the way every other value enters the lowering.
+/// The global takes no binding: it is data the bytecode itself carries, not a
+/// resource the caller binds.
+fn declare_immediate_constants(
+    rows: &[[u32; LANES]],
+    types: &Types,
+    module: &mut Module,
+    span: naga::Span,
+) -> Option<Handle<GlobalVariable>> {
+    let count = u32::try_from(rows.len()).ok()?;
+    let size = ArraySize::Constant(std::num::NonZeroU32::new(count)?);
+    let array = module.types.insert(
+        Type {
+            name: Some("ImmediateConstantBuffer".to_string()),
+            inner: TypeInner::Array {
+                base: types.vec4u,
+                size,
+                stride: 16,
+            },
+        },
+        span,
+    );
+    let mut vectors = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut lanes = Vec::with_capacity(LANES);
+        for value in row {
+            let literal = module
+                .global_expressions
+                .append(Expression::Literal(Literal::U32(*value)), span);
+            lanes.push(literal);
+        }
+        let vector = module.global_expressions.append(
+            Expression::Compose {
+                ty: types.vec4u,
+                components: lanes,
+            },
+            span,
+        );
+        vectors.push(vector);
+    }
+    let init = module.global_expressions.append(
+        Expression::Compose {
+            ty: array,
+            components: vectors,
+        },
+        span,
+    );
+    Some(module.global_variables.append(
+        GlobalVariable {
+            name: Some("icb".to_string()),
+            space: AddressSpace::Private,
+            binding: None,
+            ty: array,
+            init: Some(init),
+            memory_decorations: naga::MemoryDecorations::empty(),
+        },
+        span,
+    ))
 }
 
 /// The Naga image dimension for a texture shape.
