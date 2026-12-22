@@ -77,6 +77,13 @@ pub(crate) fn heap_tcache_enabled() -> bool {
     !std::env::var_os("WIE_HEAP_TCACHE").is_some_and(|value| value == "0" || value == "off")
 }
 
+/// `WIE_TRANSLATION_CACHE` — keep translated code between runs, `0` off.
+///
+/// Read by [`crate::translations::keep`], before the first session.
+pub(crate) fn translation_cache() -> bool {
+    !std::env::var_os("WIE_TRANSLATION_CACHE").is_some_and(|value| value == "0" || value == "off")
+}
+
 pub(crate) fn guest_io_mode() -> Option<String> {
     None
 }

@@ -772,7 +772,7 @@ fn apply_host_guest_env_overrides(environment: &mut Vec<(String, String)>) {
 
 pub(crate) fn default_winapi_state(
     layout: &RuntimeMemoryLayout,
-    executable_file_bytes: std::sync::Arc<Vec<u8>>,
+    executable_file_bytes: std::sync::Arc<wie_winapi::port::ImageFile>,
     process: &wie_pe::ProcessIdentity,
     process_id: u32,
     parent_process_id: u32,
