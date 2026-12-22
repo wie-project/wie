@@ -35,7 +35,7 @@ const TRACE_MAX_API_DEFAULT: usize = 1_000;
 #[command(long_about = "\
 Generic PE64 userspace emulator CLI.\n\
 \n\
-Commands: install | apps | uninstall | run | inspect | trace | dlls.\n\
+Commands: install | apps | uninstall | run | ps | snapshot | inspect | trace | dlls.\n\
 run modes: micro (default, until ExitProcess) | --persistent | --console | --gui | --screenshot.\n\
 CPU backend: WIE_CPU=vm (default) | iced.\n\
 Guest memory: mmap arenas only (soft translate).\n\
@@ -102,16 +102,21 @@ pub struct RunArgs {
     #[arg(long)]
     pub screenshot: Option<PathBuf>,
 
-    /// With `--gui` and `--screenshot`: capture at the Nth *published* frame
-    /// and exit, instead of the headless first-frame capture.
+    /// With `--screenshot`: capture at the Nth *published* frame and exit,
+    /// instead of the headless first-frame capture. Works in both capture
+    /// modes — headless (`--screenshot` alone) and windowed (`--gui` +
+    /// `--screenshot`); without it, headless keeps stopping at the first
+    /// frame.
     ///
-    /// `--screenshot` alone is headless and returns when the guest reaches
+    /// `--screenshot` alone returns when the guest reaches
     /// `WaitingForMessage` after its first paint. A game loop never does
     /// (DOOM Retro runs forever), so a windowed guest needs the real window
     /// path plus a frame index to stop at. The frame is 1-based and counted
     /// per distinct published buffer, so two runs of the same build — one with
     /// the acceleration lane on, one off — dump comparable pictures and the
-    /// two BMPs can be compared byte for byte.
+    /// two BMPs can be compared byte for byte. (Headless the count is the
+    /// publish counter sampled at quantum boundaries, so the stop can
+    /// overshoot N within one quantum.)
     #[arg(long, value_name = "N")]
     pub screenshot_on_frame: Option<u64>,
 
@@ -207,6 +212,31 @@ pub enum Command {
         /// entries accept it; `--console` / `--persistent` reject it.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         guest_args: Vec<String>,
+    },
+
+    /// List the WIEs that run now, with the pid `snapshot` takes.
+    Ps,
+
+    /// Look at a running WIE: what each guest thread spends its time on, which
+    /// WinAPI calls stop the guest, and who owns the memory.
+    ///
+    /// The run needs no flag for this, and costs nothing until it is asked.
+    Snapshot {
+        /// Host pid from `wie ps` (default: the only WIE that runs).
+        #[arg(conflicts_with = "wait")]
+        pid: Option<u32>,
+
+        /// How long to sample.
+        #[arg(long, value_name = "S", default_value_t = 2.0)]
+        seconds: f64,
+
+        /// Also split the busiest threads' time into rows of 100 ms or more.
+        #[arg(long)]
+        timeline: bool,
+
+        /// Wait for the next WIE to start and sample its launch.
+        #[arg(long)]
+        wait: bool,
     },
 
     /// Controlled entry-point API trace (first N host stops).
@@ -310,12 +340,9 @@ pub fn run_entry(
         wie_runtime::host::ensure_hooks_installed();
     }
 
-    // Frame-indexed capture is the windowed counterpart of `--screenshot`; it
-    // needs both halves (the window path, and a file to write).
+    // Frame-indexed capture is the mode-agnostic counterpart of `--screenshot`
+    // (headless or windowed); it needs a file to write.
     if screenshot_on_frame.is_some() {
-        if !gui {
-            bail!("--screenshot-on-frame needs --gui (it captures from the windowed path)");
-        }
         if screenshot.is_none() {
             bail!("--screenshot-on-frame needs --screenshot <file.bmp> for the output path");
         }
@@ -361,6 +388,7 @@ pub fn run_entry(
             return gui::headless::run_screenshot(
                 path,
                 &out_path,
+                screenshot_on_frame.unwrap_or(1),
                 root.as_deref(),
                 drive_d.as_deref(),
                 app_dir.as_deref(),
@@ -482,8 +510,7 @@ pub fn run_command(command: Command) -> Result<()> {
             let effective_bottle = root_flag
                 .clone()
                 .unwrap_or_else(commands::default_bottle_root);
-            let resolved =
-                commands::resolve_run_target(&effective_bottle, &path, args.gui)?;
+            let resolved = commands::resolve_run_target(&effective_bottle, &path, args.gui)?;
             // Installed GUI apps launch in windowed GUI mode automatically
             // (no `--gui` needed) unless another run mode was requested.
             if !args.gui
@@ -504,8 +531,19 @@ pub fn run_command(command: Command) -> Result<()> {
                 root_flag.clone()
             };
 
-            run_entry(&resolved.path, effective_root, root_flag, args, guest_args)?;
+            wie_runtime::snapshot::serve();
+            wie_runtime::translations::keep(&resolved.path);
+            let ran = run_entry(&resolved.path, effective_root, root_flag, args, guest_args);
+            wie_runtime::snapshot::stop_serving();
+            ran?;
         }
+        Command::Ps => commands::ps_command()?,
+        Command::Snapshot {
+            pid,
+            seconds,
+            timeline,
+            wait,
+        } => commands::snapshot_command(pid, seconds, timeline, wait)?,
         Command::Trace { path, max_api } => {
             commands::entry_trace(&path, max_api)?;
         }
