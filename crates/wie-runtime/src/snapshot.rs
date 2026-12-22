@@ -286,7 +286,7 @@ fn write_report(
         samples.looks,
         100.0 * samples.cpu_seconds / samples.seconds.max(1e-9),
     )?;
-    write_memory(out, samples)?;
+    write_memory(out)?;
     write_processes(out, samples)?;
     write_threads(out, samples)?;
     write_calls(out, samples)?;
@@ -436,17 +436,9 @@ fn write_timeline(out: &mut String, samples: &Samples) -> std::fmt::Result {
 
 const MB: f64 = (1 << 20) as f64;
 
-fn write_memory(out: &mut String, samples: &Samples) -> std::fmt::Result {
-    let live = |pick: fn(&Totals) -> u64| {
-        let bytes: u64 = samples
-            .threads
-            .iter()
-            .filter(|seen| Arc::strong_count(&seen.thread) > 1)
-            .map(|seen| pick(&seen.thread.totals()))
-            .sum();
-        bytes as f64 / MB
-    };
-    let (code, maps) = (live(|t| t.code_bytes), live(|t| t.map_bytes));
+fn write_memory(out: &mut String) -> std::fmt::Result {
+    let (code, maps) = wie_cpu::vm::code_cache_bytes();
+    let (code, maps) = (code as f64 / MB, maps as f64 / MB);
     let store = wie_cpu::vm::translation_store_bytes() as f64 / MB;
     let Some(footprint) = Footprint::of_this_process() else {
         writeln!(out, "Memory: /usr/bin/footprint did not answer")?;

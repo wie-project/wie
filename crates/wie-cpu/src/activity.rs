@@ -103,14 +103,11 @@ impl Activity {
 pub struct Totals {
     /// Times it entered guest code.
     pub entries: u64,
-    /// Units it placed in its code cache, the ones of them another translation
+    /// Units it placed in the code cache, the ones of them another translation
     /// was reused for, and the time all of them took.
     pub units: u64,
     pub reused: u64,
     pub translate_ns: u64,
-    /// Bytes of its code cache in use, and of the maps that describe it.
-    pub code_bytes: u64,
-    pub map_bytes: u64,
 }
 
 /// One host thread that runs guest code.
@@ -123,8 +120,6 @@ pub struct Thread {
     units: AtomicU64,
     reused: AtomicU64,
     translate_ns: AtomicU64,
-    code_bytes: AtomicU64,
-    map_bytes: AtomicU64,
 }
 
 impl Thread {
@@ -152,8 +147,6 @@ impl Thread {
             units: get(&self.units),
             reused: get(&self.reused),
             translate_ns: get(&self.translate_ns),
-            code_bytes: get(&self.code_bytes),
-            map_bytes: get(&self.map_bytes),
         }
     }
 }
@@ -171,8 +164,6 @@ thread_local! {
             units: AtomicU64::new(0),
             reused: AtomicU64::new(0),
             translate_ns: AtomicU64::new(0),
-            code_bytes: AtomicU64::new(0),
-            map_bytes: AtomicU64::new(0),
         });
         let mut threads = lock_unpoisoned(&THREADS);
         threads.retain(|thread| thread.strong_count() > 0);
@@ -240,15 +231,6 @@ pub(crate) fn placed(reused: bool, ns: u64) {
             .reused
             .fetch_add(u64::from(reused), Ordering::Relaxed);
         thread.translate_ns.fetch_add(ns, Ordering::Relaxed);
-    });
-}
-
-/// Say how much memory the calling thread's code cache takes.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn cache_size(code: usize, maps: usize) {
-    let _ = CURRENT.try_with(|thread| {
-        thread.code_bytes.store(code as u64, Ordering::Relaxed);
-        thread.map_bytes.store(maps as u64, Ordering::Relaxed);
     });
 }
 
