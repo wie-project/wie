@@ -818,3 +818,157 @@ fn glsl_130_in_out_varyings_interpolate() {
     assert_ne!(centroid & 0x00FF_FFFF, 0, "the varying reached the output");
     assert_eq!(centroid >> 24, 0xFF, "alpha stays 1");
 }
+
+// ── GLSL struct uniforms (the Qt 6 shader-baker pattern) ────────────────
+
+/// The exact Qt 6 vertex shader shape that failed with
+/// `expected ';', found Sym("{")`: a `struct` declaration plus a
+/// `uniform <struct> <name>;` table. Custom attribute names are a separate
+/// documented-missing feature, so this asserts the compile only.
+#[test]
+fn glsl_qt_struct_uniform_shader_compiles() {
+    let mut ctx = GlCtx::new();
+    let shader = glsl::gl_create_shader(&mut ctx, glsl::GL_VERTEX_SHADER);
+    glsl::gl_shader_source(
+        &mut ctx,
+        shader,
+        "#version 120\n\
+         struct buf { mat4 matrix; float opacity; };\n\
+         uniform buf ubuf;\n\
+         attribute vec4 vertexCoord;\n\
+         attribute vec4 vertexColor;\n\
+         varying vec4 color;\n\
+         void main() { color = vertexColor * ubuf.opacity; \
+         gl_Position = ubuf.matrix * vertexCoord; }",
+    );
+    glsl::gl_compile_shader(&mut ctx, shader);
+    assert_eq!(
+        glsl::gl_shader_compile_status(&ctx, shader),
+        1,
+        "the Qt struct-uniform shader compiles: {}",
+        glsl::gl_shader_info_log(&ctx, shader)
+    );
+}
+
+#[test]
+fn glsl_struct_uniform_locations_resolve_and_reach_the_shader() {
+    let mut ctx = test_ctx();
+    build_program(
+        &mut ctx,
+        "#version 120\n\
+         struct buf { mat4 matrix; float opacity; };\n\
+         uniform buf ubuf;\n\
+         varying vec4 color;\n\
+         void main() {\n\
+             buf local;\n\
+             local.opacity = ubuf.opacity;\n\
+             gl_Position = ubuf.matrix * gl_Vertex;\n\
+             color = vec4(1.0) * local.opacity;\n\
+         }",
+        "#version 120\nvarying vec4 color;\nvoid main() { gl_FragColor = color; }",
+    );
+    let program = ctx.program_active;
+    let matrix_location = glsl::gl_get_uniform_location(&ctx, program, "ubuf.matrix");
+    let opacity_location = glsl::gl_get_uniform_location(&ctx, program, "ubuf.opacity");
+    assert_ne!(matrix_location, -1, "ubuf.matrix resolves");
+    assert_ne!(opacity_location, -1, "ubuf.opacity resolves");
+    assert_ne!(
+        matrix_location, opacity_location,
+        "the two members get distinct locations"
+    );
+
+    gl_clear_color(&mut ctx, 1.0, 1.0, 1.0, 1.0);
+    gl_clear(&mut ctx, GL_COLOR_BUFFER_BIT);
+    // Unset uniforms: the zero matrix collapses the quad onto a point, so
+    // nothing is drawn and the clear colour survives.
+    draw_full_quad(&mut ctx);
+    assert_eq!(
+        pixel(&ctx, 16, 16),
+        0xFF_FF_FF_FF,
+        "zero matrix draws nothing"
+    );
+
+    // glUniform through the struct-member locations reaches the shader: the
+    // identity matrix restores coverage and opacity 0 paints black.
+    glsl::gl_uniform_set(
+        &mut ctx,
+        matrix_location,
+        glsl::GlslVal::Mat4([
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]),
+    );
+    glsl::gl_uniform_set(&mut ctx, opacity_location, glsl::GlslVal::F32(0.0));
+    draw_full_quad(&mut ctx);
+    assert_eq!(pixel(&ctx, 16, 16), 0x00_00_00_00, "opacity 0 paints black");
+
+    glsl::gl_uniform_set(&mut ctx, opacity_location, glsl::GlslVal::F32(1.0));
+    draw_full_quad(&mut ctx);
+    assert_eq!(pixel(&ctx, 16, 16), 0xFF_FF_FF_FF, "opacity 1 paints white");
+}
+
+#[test]
+fn glsl_instance_named_uniform_block_resolves_dotted_names() {
+    let mut ctx = test_ctx();
+    build_program(
+        &mut ctx,
+        "#version 120\nvarying vec4 color; attribute vec4 gl_Vertex; void main() { gl_Position = gl_Vertex; color = vec4(1.0); }",
+        "#version 120\nuniform Tint { float gain; } inst;\n\
+         varying vec4 color;\n\
+         void main() { gl_FragColor = vec4(vec3(inst.gain), 1.0) * color; }",
+    );
+    let program = ctx.program_active;
+    // Both the GLSL block-name form and the instance-name form resolve.
+    let block_location = glsl::gl_get_uniform_location(&ctx, program, "Tint.gain");
+    let instance_location = glsl::gl_get_uniform_location(&ctx, program, "inst.gain");
+    assert_ne!(block_location, -1, "Tint.gain resolves");
+    assert_ne!(instance_location, -1, "inst.gain resolves");
+    assert_eq!(
+        block_location, instance_location,
+        "both spellings address the same uniform"
+    );
+
+    gl_clear_color(&mut ctx, 0.0, 0.0, 0.0, 1.0);
+    gl_clear(&mut ctx, GL_COLOR_BUFFER_BIT);
+    glsl::gl_uniform_set(&mut ctx, instance_location, glsl::GlslVal::F32(0.5));
+    draw_full_quad(&mut ctx);
+    let grey = pixel(&ctx, 16, 16);
+    let red = (grey >> 16) & 0xFF;
+    assert!(
+        (123..=133).contains(&red),
+        "gain 0.5 reaches the output as ~0.5 grey, got {grey:#010x}"
+    );
+}
+
+#[test]
+fn glsl_nested_struct_uniform_flattens_to_dotted_locations() {
+    let mut ctx = test_ctx();
+    build_program(
+        &mut ctx,
+        "#version 120\nvarying vec4 color;\n\
+         void main() { color = vec4(1.0); gl_Position = gl_Vertex; }",
+        "#version 120\n\
+         varying vec4 color;\n\
+         struct Inner { float scale; vec4 tint; };\n\
+         struct Outer { Inner inner; float bias; };\n\
+         uniform Outer u;\n\
+         void main() { gl_FragColor = vec4(vec3(u.inner.scale + u.bias), 1.0) * color; }",
+    );
+    let program = ctx.program_active;
+    let scale_location = glsl::gl_get_uniform_location(&ctx, program, "u.inner.scale");
+    let bias_location = glsl::gl_get_uniform_location(&ctx, program, "u.bias");
+    assert_ne!(scale_location, -1, "u.inner.scale resolves");
+    assert_ne!(bias_location, -1, "u.bias resolves");
+
+    gl_clear_color(&mut ctx, 0.0, 0.0, 0.0, 1.0);
+    gl_clear(&mut ctx, GL_COLOR_BUFFER_BIT);
+    glsl::gl_uniform_set(&mut ctx, scale_location, glsl::GlslVal::F32(0.5));
+    glsl::gl_uniform_set(&mut ctx, bias_location, glsl::GlslVal::F32(0.25));
+    draw_full_quad(&mut ctx);
+    // 0.75 through the 8-bit backbuffer.
+    let grey = pixel(&ctx, 16, 16);
+    let red = (grey >> 16) & 0xFF;
+    assert!(
+        (186..=196).contains(&red),
+        "0.5 + 0.25 reaches the output as ~0.75 grey, got {grey:#010x}"
+    );
+}

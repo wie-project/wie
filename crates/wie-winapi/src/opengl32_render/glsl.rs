@@ -12,9 +12,16 @@
 // blocks; user functions (recursion → link error); built-ins
 // gl_Position/gl_Vertex/gl_Normal/gl_Color/gl_MultiTexCoord0/
 // gl_ModelViewProjectionMatrix (vertex), gl_FragColor/gl_FragCoord/
-// texture2D (fragment). Custom attribute names, arrays, structs, and
-// swizzle assignment are documented-missing (link/compile error with a clear
-// log).
+// texture2D (fragment). Structs are supported flattened: a top-level
+// `struct S { … };` declares a member table, `uniform S name;` (and
+// `struct S { … } name;`) registers every leaf member under its dotted name
+// (`name.field`, nested structs included) so glGetUniformLocation/glUniform*
+// address them, member reads/writes `s.f` flatten to those dotted names at
+// parse time, and locals of struct type expand into dotted member scope
+// entries (no initializers). Struct-typed function parameters/returns,
+// whole-struct assignment/copies, arrays, swizzle assignment, and member
+// names spelled as swizzle masks (`s.xyz`) are documented-missing
+// (link/compile error with a clear log).
 
 use foldhash::{HashMap, HashMapExt};
 
@@ -423,11 +430,16 @@ pub(crate) struct FunctionDef {
     pub body: Vec<Stmt>,
 }
 
-/// A `uniform Block { … };` declaration.
+/// A `uniform Block { … } [instance];` or `struct Name { … } [instance];`
+/// declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct UniformBlockDecl {
-    /// Block name (empty for an anonymous block).
+    /// Block / struct name (empty for an anonymous block).
     pub name: String,
+    /// Instance (table) name — `uniform buf { … } ubuf;` members are
+    /// addressed as `ubuf.member` in the shader and `"buf.member"` /
+    /// `"ubuf.member"` in `glGetUniformLocation` (all registered).
+    pub instance: Option<String>,
     /// Members in declaration order (each is also a program uniform).
     pub members: Vec<VarDecl>,
 }
@@ -454,6 +466,9 @@ pub(crate) struct ParsedShader {
     pub varying_comps: HashMap<String, u32>,
     /// Attribute declaration names (in order).
     pub attributes: Vec<String>,
+    /// Declared struct types (name → flattened member list); a struct-typed
+    /// local declaration expands into dotted member scope entries.
+    pub structs: HashMap<String, Vec<VarDecl>>,
 }
 
 // ── Parser ──────────────────────────────────────────────────────────────
@@ -461,9 +476,19 @@ pub(crate) struct ParsedShader {
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    /// Declared struct types (`struct Name { … };`) — a later
+    /// `uniform Name instance;` expands into the member uniform table.
+    structs: HashMap<String, Vec<VarDecl>>,
 }
 
 impl Parser {
+    fn new(toks: Vec<Tok>) -> Self {
+        Self {
+            toks,
+            pos: 0,
+            structs: HashMap::new(),
+        }
+    }
     fn peek(&self) -> &Tok {
         self.toks.get(self.pos).unwrap_or(&Tok::Eof)
     }
@@ -524,6 +549,26 @@ impl Parser {
             return self.parse_uniform_block(blocks);
         }
         let type_name = self.expect_ident("type")?;
+        // `struct Name { … } [instance];` — a struct-like table declaration.
+        if type_name == "struct" {
+            return self.parse_struct_decl(blocks);
+        }
+        // `uniform StructName instance;` — a struct instance declared as a
+        // uniform table (members become the same dotted uniforms).
+        if qual == Qualifier::Uniform
+            && let Some(members) = self.structs.get(&type_name).cloned()
+            && matches!(self.peek(), Tok::Ident(_))
+            && self.peek_at(1) == &Tok::Sym(";".to_owned())
+        {
+            let instance = self.expect_ident("struct instance name")?;
+            self.expect_sym(";")?;
+            blocks.push(UniformBlockDecl {
+                name: type_name,
+                instance: Some(instance),
+                members,
+            });
+            return Ok(());
+        }
         let name = self.expect_ident("identifier")?;
         // Function?
         if self.peek() == &Tok::Sym("(".to_owned()) {
@@ -626,6 +671,44 @@ impl Parser {
             String::new()
         };
         self.expect_sym("{")?;
+        let members = self.parse_block_members()?;
+        self.expect_sym("}")?;
+        let instance = self.eat_instance_name()?;
+        self.expect_sym(";")?;
+        blocks.push(UniformBlockDecl {
+            name,
+            instance,
+            members,
+        });
+        Ok(())
+    }
+
+    /// `struct Name { type member; … } [instance];` — a struct-like table.
+    /// The type is recorded so a later `uniform Name instance;` expands;
+    /// an instance here registers the members as a uniform table directly.
+    fn parse_struct_decl(&mut self, blocks: &mut Vec<UniformBlockDecl>) -> Result<(), String> {
+        let name = self.expect_ident("struct name")?;
+        self.expect_sym("{")?;
+        let members = self.parse_block_members()?;
+        self.expect_sym("}")?;
+        let instance = self.eat_instance_name()?;
+        self.expect_sym(";")?;
+        self.structs.insert(name.clone(), members.clone());
+        if let Some(instance) = instance {
+            blocks.push(UniformBlockDecl {
+                name,
+                instance: Some(instance),
+                members,
+            });
+        }
+        Ok(())
+    }
+
+    /// `{ type member; … }` member list of a uniform block or struct.
+    /// A member of a previously declared struct type is flattened in place:
+    /// `Inner inner;` contributes `inner.x` etc., so nested member access
+    /// shares the dotted-name path of flat members.
+    fn parse_block_members(&mut self) -> Result<Vec<VarDecl>, String> {
         let mut members = Vec::new();
         while self.peek() != &Tok::Sym("}".to_owned()) {
             if self.peek() == &Tok::Eof {
@@ -633,14 +716,18 @@ impl Parser {
             }
             let _member_layout = self.parse_layout();
             let type_name = self.expect_ident("block member type")?;
+            let member_name = self.expect_ident("block member name")?;
+            self.expect_sym(";")?;
+            if let Some(flattened) = self.flatten_struct_members(&type_name, &member_name, 0) {
+                members.extend(flattened);
+                continue;
+            }
             if parse_type_name(&type_name).is_none() {
                 return Err(format!(
                     "line {}: unknown uniform-block member type '{type_name}'",
                     self.pos
                 ));
             }
-            let member_name = self.expect_ident("block member name")?;
-            self.expect_sym(";")?;
             members.push(VarDecl {
                 qualifier: Qualifier::Uniform,
                 type_name,
@@ -648,15 +735,52 @@ impl Parser {
                 init: None,
             });
         }
-        self.expect_sym("}")?;
-        // An optional instance name keeps its members addressable by their
-        // plain names (no struct member access in this subset).
-        if matches!(self.peek(), Tok::Ident(_)) {
-            self.next();
+        Ok(members)
+    }
+
+    /// The members of a declared struct type flattened under `prefix`
+    /// (`prefix.field`), recursing into nested struct-typed members; `None`
+    /// when `type_name` is not a declared struct. The depth bound keeps a
+    /// cyclic member type (`struct A { A a; }`, a compile error later) from
+    /// recursing forever here.
+    fn flatten_struct_members(
+        &self,
+        type_name: &str,
+        prefix: &str,
+        depth: u32,
+    ) -> Option<Vec<VarDecl>> {
+        if depth > 16 {
+            return None;
         }
-        self.expect_sym(";")?;
-        blocks.push(UniformBlockDecl { name, members });
-        Ok(())
+        let nested = self.structs.get(type_name)?;
+        let mut out = Vec::new();
+        for member in nested {
+            let dotted = if prefix.is_empty() {
+                member.name.clone()
+            } else {
+                format!("{prefix}.{}", member.name)
+            };
+            if let Some(deep) = self.flatten_struct_members(&member.type_name, &dotted, depth + 1) {
+                out.extend(deep);
+            } else {
+                out.push(VarDecl {
+                    qualifier: Qualifier::Uniform,
+                    type_name: member.type_name.clone(),
+                    name: dotted,
+                    init: None,
+                });
+            }
+        }
+        Some(out)
+    }
+
+    /// The optional instance (table) name after a block/struct body.
+    fn eat_instance_name(&mut self) -> Result<Option<String>, String> {
+        if matches!(self.peek(), Tok::Ident(_)) {
+            Ok(Some(self.expect_ident("instance name")?))
+        } else {
+            Ok(None)
+        }
     }
 
     fn parse_qualifier(&mut self) -> Qualifier {
@@ -757,7 +881,7 @@ impl Parser {
                     }
                 }
                 _ => {
-                    if is_type_keyword(kw) {
+                    if is_type_keyword(kw) || self.structs.contains_key(kw) {
                         let decl = self.parse_var_decl()?;
                         self.expect_sym(";")?;
                         Ok(Stmt::Decl(decl))
@@ -798,7 +922,7 @@ impl Parser {
 
     fn parse_var_decl_with_qual(&mut self, qual: Qualifier) -> Result<VarDecl, String> {
         let type_name = self.expect_ident("declaration type")?;
-        if parse_type_name(&type_name).is_none() {
+        if parse_type_name(&type_name).is_none() && !self.structs.contains_key(&type_name) {
             return Err(format!("line {}: unknown type '{type_name}'", self.pos));
         }
         let name = self.expect_ident("declaration name")?;
@@ -999,10 +1123,24 @@ impl Parser {
         while self.peek() == &Tok::Sym(".".to_owned()) {
             self.next();
             let mask = self.expect_ident("swizzle component")?;
-            e = Expr::Swizzle {
-                base: Box::new(e),
-                mask,
-            };
+            if !is_swizzle_mask(&mask) {
+                // Not a swizzle — a struct / uniform-block member access
+                // (`ubuf.opacity`). Flatten to a dotted variable name so the
+                // uniform machinery resolves it like any other uniform.
+                if let Expr::Var(name) = e {
+                    e = Expr::Var(format!("{name}.{mask}"));
+                } else {
+                    e = Expr::Swizzle {
+                        base: Box::new(e),
+                        mask,
+                    };
+                }
+            } else {
+                e = Expr::Swizzle {
+                    base: Box::new(e),
+                    mask,
+                };
+            }
         }
         Ok(e)
     }
@@ -1060,6 +1198,12 @@ impl Parser {
             other => Err(format!("line {}: unexpected token {other:?}", self.pos)),
         }
     }
+}
+
+/// A valid swizzle mask: 1..4 components from `xyzw`/`rgba`/`stpq`. Anything
+/// else after a `.` is a struct / uniform-block member access.
+fn is_swizzle_mask(mask: &str) -> bool {
+    (1..=4).contains(&mask.len()) && mask.chars().all(|c| "xyzwrgbastpq".contains(c))
 }
 
 /// A function prototype (`void foo();`) — accepted and ignored; a call to a
@@ -1146,6 +1290,28 @@ impl<'a> TypeChecker<'a> {
                 result
             }
             Stmt::Decl(decl) => {
+                // A struct-typed local (`buf b;`) is flattened: every (possibly
+                // nested) member becomes a dotted scope entry (`b.matrix`),
+                // the same spelling the parser produces for member access.
+                // The interpreter materialises each entry on first write and
+                // reads an unwritten one as zero, so no runtime table is
+                // needed here.
+                if let Some(members) = self.parsed.structs.get(&decl.type_name) {
+                    if decl.init.is_some() {
+                        return Err(format!(
+                            "initializers on struct-typed local '{}' are not supported",
+                            decl.name
+                        ));
+                    }
+                    let slot = scopes.last_mut().ok_or("no scope")?;
+                    for member in members {
+                        let member_ty = parse_type_name(&member.type_name).ok_or_else(|| {
+                            format!("unknown struct member type '{}'", member.type_name)
+                        })?;
+                        slot.insert(format!("{}.{}", decl.name, member.name), member_ty);
+                    }
+                    return Ok(());
+                }
                 let declared_ty = parse_type_name(&decl.type_name)
                     .ok_or_else(|| format!("unknown type '{}'", decl.type_name))?;
                 if let Some(init) = &decl.init {
@@ -1967,12 +2133,13 @@ fn link_blocks(
         for member in &block.members {
             let member_ty = parse_type_name(&member.type_name)
                 .ok_or_else(|| format!("link: unknown block member type '{}'", member.type_name))?;
-            register_uniform(
-                uniforms,
-                uniform_index,
-                member.name.clone(),
-                zero_value(member_ty),
-            );
+            let zero = zero_value(member_ty);
+            // One storage slot per member; the dotted spellings
+            // (`"Block.member"`, `"instance.member"`) alias it.
+            let location = register_uniform(uniforms, uniform_index, member.name.clone(), zero);
+            for name in block_member_names(block, &member.name) {
+                uniform_index.insert(name, location);
+            }
             members.push((member.name.clone(), member_ty));
         }
         if let Some(existing) = uniform_blocks.iter_mut().find(|b| b.name == block.name) {
@@ -1994,13 +2161,14 @@ fn register_uniform(
     uniform_index: &mut HashMap<String, usize>,
     name: String,
     default: GlslVal,
-) {
-    if uniform_index.contains_key(&name) {
-        return;
+) -> usize {
+    if let Some(existing) = uniform_index.get(&name) {
+        return *existing;
     }
     let location = uniforms.len();
     uniforms.push(default);
     uniform_index.insert(name, location);
+    location
 }
 
 /// Scan the AST for `for` loops whose bound is not a compile-time constant —
@@ -2192,7 +2360,7 @@ fn parse_shader(source: &str, kind: u32) -> Result<ParsedShader, String> {
         ));
     }
     let toks = lex(&body)?;
-    let mut parser = Parser { toks, pos: 0 };
+    let mut parser = Parser::new(toks);
     let mut functions = Vec::new();
     let mut globals = Vec::new();
     let mut blocks = Vec::new();
@@ -2263,6 +2431,7 @@ fn parse_shader(source: &str, kind: u32) -> Result<ParsedShader, String> {
         varyings,
         varying_comps,
         attributes,
+        structs: parser.structs,
     };
     // Typecheck with the global symbol table (block members are global
     // uniforms in GLSL 1.50+ — they are read by their plain member name).
@@ -2277,7 +2446,9 @@ fn parse_shader(source: &str, kind: u32) -> Result<ParsedShader, String> {
             let member_ty = parse_type_name(&member.type_name).ok_or_else(|| {
                 format!("unknown uniform-block member type '{}'", member.type_name)
             })?;
-            globals_table.insert(member.name.clone(), member_ty);
+            for name in block_member_names(block, &member.name) {
+                globals_table.insert(name, member_ty);
+            }
         }
     }
     let mut checker = TypeChecker {
@@ -2304,6 +2475,21 @@ fn record_varying(
             u32::try_from(var_ty.components()).unwrap_or(0),
         );
     }
+}
+
+/// Every name a uniform-block / struct member is addressable under: its
+/// plain member name (the shader-body spelling for an instance-less block),
+/// `"Block.member"` (the `glGetUniformLocation` form), and
+/// `"instance.member"` when the block or struct has an instance name.
+fn block_member_names(block: &UniformBlockDecl, member: &str) -> Vec<String> {
+    let mut names = vec![member.to_owned()];
+    if !block.name.is_empty() {
+        names.push(format!("{}.{}", block.name, member));
+    }
+    if let Some(instance) = &block.instance {
+        names.push(format!("{instance}.{member}"));
+    }
+    names
 }
 
 /// Strip a leading `#version` directive, returning `(version, body)`.

@@ -821,8 +821,25 @@ fn flatten(args: &[GlslVal]) -> Vec<f32> {
 
 #[must_use]
 fn construct_vec(n: u32, args: &[GlslVal]) -> GlslVal {
-    let floats = flatten(args);
     let n = usize::try_from(n).unwrap_or(0);
+    // A single scalar argument broadcasts to every component (GLSL:
+    // `vec4(1.0)` is all-ones, not a one-hot vector).
+    if args.len() == 1 {
+        let broadcast = match args.first() {
+            Some(GlslVal::F32(x)) => Some(*x),
+            Some(GlslVal::Bool(b)) => Some(f32::from(*b)),
+            _ => None,
+        };
+        if let Some(value) = broadcast {
+            let comp_values = [value; 4];
+            return match n {
+                2 => GlslVal::V2([comp_values[0], comp_values[1]]),
+                3 => GlslVal::V3([comp_values[0], comp_values[1], comp_values[2]]),
+                _ => GlslVal::V4(comp_values),
+            };
+        }
+    }
+    let floats = flatten(args);
     let mut comp_values = [0.0_f32; 4];
     for i in 0..n {
         if let Some(slot) = comp_values.get_mut(i) {
