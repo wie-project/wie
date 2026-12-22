@@ -470,7 +470,7 @@ fn test_hidden_status_bar_paint_is_skipped_and_consumes_invalidation() {
             .find(|window| window.handle == crate::handles::Hwnd::from(bar))
             .expect("status bar record");
         bar_record.visible = false;
-        bar_record.invalidated = true;
+        bar_record.invalidate();
     }
 
     crate::user32::controls::dispatch_control_proc(
@@ -589,7 +589,7 @@ fn test_status_bar_hide_paint_show_paint_round_trip() {
             .find(|window| window.handle == crate::handles::Hwnd::from(bar))
             .expect("status bar record");
         bar_record.visible = false;
-        bar_record.invalidated = true;
+        bar_record.invalidate();
     }
     crate::user32::controls::dispatch_control_proc(
         &mut engine,
@@ -625,7 +625,7 @@ fn test_status_bar_hide_paint_show_paint_round_trip() {
             .find(|window| window.handle == crate::handles::Hwnd::from(bar))
             .expect("status bar record");
         bar_record.visible = true;
-        bar_record.invalidated = true;
+        bar_record.invalidate();
     }
     crate::user32::controls::dispatch_control_proc(
         &mut engine,
