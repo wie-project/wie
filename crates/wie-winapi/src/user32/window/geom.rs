@@ -585,7 +585,7 @@ pub fn handle_set_window_placement(ctx: &mut HandlerContext<'_>) -> Result<WinAp
             // frame stays zeroed (black) until something else triggers an
             // erase. Hidden windows never paint.
             if visible {
-                window.invalidated = true;
+                window.invalidate();
                 window.flags.insert(WindowFlags::ERASE_BACKGROUND);
             }
             // rcNormalPosition is the outer window rect; the client rect
@@ -942,7 +942,7 @@ mod tests {
         let hwnd = push_child_window(&mut state, "MoveWindowRepaint", 10, 10);
         find_window_mut(&mut state, hwnd)
             .expect("window record")
-            .invalidated = true;
+            .invalidate();
 
         // bRepaint = FALSE: the pending paint stands.
         run_move_window(&mut engine, &mut state, (hwnd, 0, 0, 100, 100, 0));
