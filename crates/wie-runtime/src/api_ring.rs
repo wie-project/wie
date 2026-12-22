@@ -91,7 +91,10 @@ fn describe(fake_va: u64, soft: &crate::hooks::SoftApiTable) -> String {
             wie_winapi::port::winapi_id_export(id)
                 .map(|(library, export)| (library.to_owned(), export.to_owned()))
         }
-        Some(wie_winapi::port::FakeVa::Unresolved(index)) => soft
+        Some(
+            wie_winapi::port::FakeVa::Unresolved(index)
+            | wie_winapi::port::FakeVa::UnresolvedAlias(index),
+        ) => soft
             .get(index)
             .map(|entry| (entry.library.to_string(), entry.name.to_string())),
         Some(wie_winapi::port::FakeVa::Com { .. } | wie_winapi::port::FakeVa::Special(_))

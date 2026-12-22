@@ -249,7 +249,10 @@ pub(crate) fn va_symbol(state: &WinApiState, va: u64) -> String {
                 return format!("{library}!{export}");
             }
         }
-        Some(wie_winapi::port::FakeVa::Unresolved(index)) => {
+        Some(
+            wie_winapi::port::FakeVa::Unresolved(index)
+            | wie_winapi::port::FakeVa::UnresolvedAlias(index),
+        ) => {
             return format!("<soft-api import #{index}>");
         }
         Some(wie_winapi::port::FakeVa::Com { .. } | wie_winapi::port::FakeVa::Special(_))
@@ -297,7 +300,7 @@ mod tests {
         };
         let state = crate::memory::default_winapi_state(
             &DEFAULT_LAYOUT,
-            Arc::new(Vec::new()),
+            Arc::default(),
             &process,
             wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
             0,

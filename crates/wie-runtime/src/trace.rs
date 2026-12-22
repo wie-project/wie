@@ -228,6 +228,7 @@ pub fn run_micro_exe_with_options(
         crate::DEFAULT_LAYOUT,
         crate::SessionOptions {
             guest_args: options.guest_args,
+            command_line: None,
             stdin_bytes: options.stdin_bytes,
             // Threaded through the session so the process identity (module
             // path) derives from the same roots the volume config will use.
@@ -239,7 +240,7 @@ pub fn run_micro_exe_with_options(
             // A micro run is spawned directly by the harness, never by a guest
             // `CreateProcess`, so it inherits nothing.
             inherited_handles: Vec::new(),
-            std_handles: None,
+            stdio: wie_winapi::port::SpawnStdio::default(),
             // The harness's own run is the root process.
             process_id: None,
             parent_process_id: 0,
