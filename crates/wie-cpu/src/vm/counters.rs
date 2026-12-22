@@ -35,9 +35,7 @@ pub(super) struct TranslationCounters {
     words: AtomicU64,
     translate_ns: AtomicU64,
     recycles: AtomicU64,
-    flushes: AtomicU64,
-    /// Whole-cache flushes because the engine fell behind the code-drop log.
-    log_overruns: AtomicU64,
+    early_fetches: AtomicU64,
     code_drops: AtomicU64,
     /// Units asked of the store, the ones whose bytes compared equal, and the
     /// ones it had for other bytes.
@@ -46,14 +44,6 @@ pub(super) struct TranslationCounters {
     store_mismatches: AtomicU64,
     /// The part of `translate_ns` spent on units the store had.
     store_hit_ns: AtomicU64,
-}
-
-/// Why an engine gave translations up.
-#[derive(Clone, Copy)]
-pub(super) enum Lost {
-    Segment,
-    Everything,
-    LogOverrun,
 }
 
 fn add(counter: &AtomicU64, by: u64) {
@@ -102,15 +92,14 @@ impl TranslationCounters {
         add(&self.store_mismatches, u64::from(mismatch));
     }
 
-    pub(super) fn lost(&self, what: Lost) {
-        add(
-            match what {
-                Lost::Segment => &self.recycles,
-                Lost::Everything => &self.flushes,
-                Lost::LogOverrun => &self.log_overruns,
-            },
-            1,
-        );
+    /// An engine ran into words a peer was still writing.
+    pub(super) fn early_fetch(&self) {
+        add(&self.early_fetches, 1);
+    }
+
+    /// An engine waited for words of the cache to come free.
+    pub(super) fn recycled(&self) {
+        add(&self.recycles, 1);
     }
 
     pub(super) fn code_drop(&self) {
@@ -121,7 +110,7 @@ impl TranslationCounters {
         let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let starts = crate::lock::lock_unpoisoned(&self.starts).len();
         format!(
-            "vm session {}: engines={} translations={} engine_distinct={} distinct={starts} insns={} words={} translate_ms={:.0} recycles={} flushes={} log_overruns={} code_drops={} store_lookups={} store_hits={} store_mismatches={} store_hit_ms={:.0}",
+            "vm session {}: engines={} translations={} engine_distinct={} distinct={starts} insns={} words={} translate_ms={:.0} recycles={} early_fetches={} code_drops={} store_lookups={} store_hits={} store_mismatches={} store_hit_ms={:.0}",
             self.name,
             get(&self.engines),
             get(&self.translations),
@@ -130,8 +119,7 @@ impl TranslationCounters {
             get(&self.words),
             get(&self.translate_ns) as f64 / 1e6,
             get(&self.recycles),
-            get(&self.flushes),
-            get(&self.log_overruns),
+            get(&self.early_fetches),
             get(&self.code_drops),
             get(&self.store_lookups),
             get(&self.store_hits),
