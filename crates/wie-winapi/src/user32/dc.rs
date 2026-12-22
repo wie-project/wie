@@ -117,6 +117,11 @@ pub fn handle_begin_paint(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
         write_guest_u32(engine, checked_address(paint_va, 32, "fIncUpdate"), 0)?;
         // rgbReserved left zeroed by guest or ignored.
 
+        if let Some(window) = super::find_window_mut(state, window_handle) {
+            window.invalidated = false;
+            window.flags.remove(WindowFlags::UPDATE_PENDING);
+        }
+
         tracing::debug!(window_handle, width, height, "BeginPaint");
         begin_dc.as_u64()
     } else {
@@ -140,6 +145,7 @@ pub fn handle_end_paint(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
         // The paint cycle is over: a pending erase either ran (WM_ERASEBKGND)
         // or was seen by the WndProc via fErase and handled by the app.
         window.flags.remove(WindowFlags::ERASE_BACKGROUND);
+        window.flags.remove(WindowFlags::UPDATE_PENDING);
     }
 
     let return_value = u64::from(success);
