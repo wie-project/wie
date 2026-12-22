@@ -1626,17 +1626,15 @@ impl WinApiState {
 
     /// The open guest file for `handle`, if any.
     ///
-    /// Replaces reading `file_io.open_files` directly — the runtime's guest-file
-    /// helpers (size / peek / cursor) are the only outside readers.
+    /// For the runtime's guest-file helpers (size / peek / cursor).
     #[must_use]
     pub fn open_guest_file(&self, handle: u64) -> Option<&OpenGuestFile> {
-        self.file_io.open_files.get(&handle)
+        self.kernel.sync.file(handle)
     }
 
     /// Every open guest file, for a diagnostic snapshot.
-    #[must_use]
-    pub fn open_guest_files(&self) -> &foldhash::HashMap<u64, OpenGuestFile> {
-        &self.file_io.open_files
+    pub fn open_guest_files(&self) -> impl Iterator<Item = (u64, &OpenGuestFile)> {
+        self.kernel.sync.files()
     }
 
     /// The guest message queue shard, cloned out of the state.
@@ -1938,10 +1936,7 @@ impl WinApiState {
                 find_handles: Vec::new(),
                 host_file_mounts: Vec::new(),
                 virtual_files: Vec::new(),
-                open_files: foldhash::HashMap::new(),
-                dir_scans: foldhash::HashMap::new(),
                 file_locks: Vec::new(),
-                next_file_handle: FileHandle::from(0x0000_0000_6700_0001),
                 next_resource_handle: ResourceHandle::from(0x0000_0000_6300_0000),
                 resources: Vec::new(),
                 current_directory_wide: init.current_directory.encode_utf16().collect(),
@@ -2023,10 +2018,7 @@ impl WinApiState {
                 find_handles: Vec::new(),
                 host_file_mounts: Vec::new(),
                 virtual_files: Vec::new(),
-                open_files: foldhash::HashMap::new(),
-                dir_scans: foldhash::HashMap::new(),
                 file_locks: Vec::new(),
-                next_file_handle: FileHandle::from(0),
                 next_resource_handle: ResourceHandle::from(0),
                 resources: Vec::new(),
                 current_directory_wide: Vec::new(),

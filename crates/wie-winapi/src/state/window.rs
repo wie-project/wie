@@ -1431,7 +1431,7 @@ pub enum WinApiControlSignal {
         ///
         /// `bInheritHandles = TRUE` copies every `HANDLE_FLAG_INHERIT` handle
         /// into the child's tables; the list is empty otherwise.
-        inherited: Vec<crate::ipc::InheritedHandle>,
+        inherited: Vec<crate::handle_table::InheritedHandle>,
         /// The child's std handles and CRT files, from `STARTUPINFO`.
         stdio: crate::ipc::SpawnStdio,
         /// `CREATE_SUSPENDED`: build the child session, then hold its primary
