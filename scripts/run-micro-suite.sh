@@ -216,6 +216,8 @@ run_suite() {
     # asserts nothing; timed by hand (`make -C micro-exes gui_d3d9_bench`).
     "gui_d3d9_bench.exe"
     "gui_dialog.exe" "gui_edit.exe" "gui_menu.exe" "gui_text.exe"
+    # Never exits by design; wie-runtime::headless_frame_stop runs it.
+    "gui_paint_spin.exe"
     "notepad_smoke.exe"
     # Need outbound network / a live HTTP peer; environment-dependent.
     "http_get.exe" "wininet_http.exe"

@@ -484,7 +484,7 @@ $(OUT)/ucrt_coverage.exe: ucrt_coverage/main.c | $(OUT)
 
 gui_d3d9_bench: $(OUT)/gui_d3d9_bench.exe
 
-gui_exes: $(OUT)/gui_blit.exe $(OUT)/gui_menu.exe $(OUT)/gui_text.exe $(OUT)/gui_control.exe $(OUT)/gui_edit.exe $(OUT)/gui_dialog.exe $(OUT)/gui_d3d9.exe $(OUT)/gui_d3d9_tex.exe $(OUT)/gui_d3d9_depth.exe $(OUT)/gui_d3d9_shader.exe $(OUT)/gui_demo.exe
+gui_exes: $(OUT)/gui_blit.exe $(OUT)/gui_menu.exe $(OUT)/gui_text.exe $(OUT)/gui_control.exe $(OUT)/gui_edit.exe $(OUT)/gui_dialog.exe $(OUT)/gui_d3d9.exe $(OUT)/gui_d3d9_tex.exe $(OUT)/gui_d3d9_depth.exe $(OUT)/gui_d3d9_shader.exe $(OUT)/gui_demo.exe $(OUT)/gui_paint_spin.exe
 
 GUI_CFLAGS   := -O1 -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables
 GUI_LDFLAGS  := -nostdlib -Wl,--subsystem,windows -Wl,--entry,entry
@@ -528,6 +528,10 @@ $(OUT)/gui_demo_res.o: gui_demo/dialog.rc | $(OUT)
 
 $(OUT)/gui_demo.exe: gui_demo/main.c $(OUT)/gui_demo_res.o | $(OUT)
 	$(MINGW_CC) $(GUI_CFLAGS) $(GUI_LDFLAGS) -o $@ gui_demo/main.c $(OUT)/gui_demo_res.o $(GUI_LIBS)
+	@echo "built $@"
+
+$(OUT)/gui_paint_spin.exe: gui_paint_spin/main.c | $(OUT)
+	$(MINGW_CC) $(GUI_CFLAGS) $(GUI_LDFLAGS) -o $@ $< $(GUI_LIBS)
 	@echo "built $@"
 
 $(OUT)/gui_d3d9.exe: gui_d3d9/main.c | $(OUT)
