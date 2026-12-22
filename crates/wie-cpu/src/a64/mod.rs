@@ -66,6 +66,7 @@ mod mmx;
 mod neon;
 mod pcmp;
 mod rmw;
+mod save;
 mod sse;
 mod sse_ext;
 mod state;

@@ -20,9 +20,9 @@ pub(super) const ST: u32 = 24;
 /// Lane 0 the status word, lane 1 the control word (XOR its reset value).
 pub(super) const WORDS: u32 = 20;
 /// Lane 0 `MXCSR` (XOR its reset value).
-const MXCSR: u32 = 21;
-const CONTROL_RESET: u64 = 0x037F;
-const MXCSR_RESET: u64 = 0x1F80;
+pub(super) const MXCSR: u32 = 21;
+pub(super) const CONTROL_RESET: u64 = 0x037F;
+pub(super) const MXCSR_RESET: u64 = 0x1F80;
 /// Scratch vector registers.
 const V: u32 = 16;
 const W: u32 = 17;
@@ -52,6 +52,12 @@ const FMOV_DX: u32 = 0x9E67_0000;
 const FCVT_DS: u32 = 0x1E22_C000;
 const FCVT_SD: u32 = 0x1E62_4000;
 const SCVTF_DX: u32 = 0x9E62_0000;
+pub(super) const MRS_FPSR: u32 = 0xD53B_4420;
+pub(super) const MSR_FPSR: u32 = 0xD51B_4420;
+const MSR_FPCR: u32 = 0xD51B_4400;
+/// `FPCR.AH` and `FPCR.NEP`: x86's NaN rules, and scalar operations that keep
+/// the upper bits.
+const FPCR_BASE: u64 = 0b110;
 const MRS_CNTVCT: u32 = 0xD53B_E040;
 
 fn two(base: u32, rd: u32, rn: u32) -> u32 {
@@ -64,12 +70,20 @@ fn st_of(reg: Register) -> Option<u32> {
 }
 
 /// `[PTR]`.
-fn at_pointer() -> Address {
+pub(super) fn at_pointer() -> Address {
     Address {
         base: Some(PTR),
         index: None,
         disp: 0,
         segment: false,
+    }
+}
+
+/// `[PTR, #disp]`.
+pub(super) fn beyond_pointer(disp: i64) -> Address {
+    Address {
+        disp,
+        ..at_pointer()
     }
 }
 
@@ -79,8 +93,18 @@ impl Emitter {
         use Mnemonic as M;
         let mnemonic = instr.mnemonic();
         match mnemonic {
-            // The interpreter keeps the reset state through these.
-            M::Fninit | M::Finit | M::Fnclex | M::Wait => {}
+            M::Wait | M::Ffree | M::Fnop => {}
+            M::Fninit | M::Finit => {
+                self.leave_exceptions_to_mxcsr();
+                self.op(asm::vector_movi(WORDS, 0));
+            }
+            M::Fnclex | M::Fclex => {
+                self.leave_exceptions_to_mxcsr();
+                self.load_word(WORDS, 0, A, 0);
+                self.imm(B, 0x7f00);
+                self.op(asm::logic(true, Logic::And, A, A, B));
+                self.store_word(WORDS, 0, A, 0);
+            }
             M::Cpuid => self.cpuid(instr)?,
             M::Syscall => self.syscall(instr)?,
             M::Rdtsc => {
@@ -100,11 +124,11 @@ impl Emitter {
             M::Ldmxcsr => {
                 self.point(instr)?;
                 self.access(&at_pointer(), Size::W, true, A);
-                self.store_word(MXCSR, 0, A, MXCSR_RESET);
+                self.set_mxcsr();
             }
             M::Stmxcsr => {
                 self.point(instr)?;
-                self.load_word(MXCSR, 0, A, MXCSR_RESET);
+                self.mxcsr();
                 self.access(&at_pointer(), Size::W, false, A);
             }
             M::Fldcw => {
@@ -120,19 +144,21 @@ impl Emitter {
             M::Fnstsw | M::Fstsw => {
                 if instr.op0_kind() == OpKind::Memory {
                     self.point(instr)?;
-                    self.load_word(WORDS, 0, A, 0);
+                    self.status_word();
                     self.access(&at_pointer(), Size::H, false, A);
                 } else {
-                    self.load_word(WORDS, 0, A, 0);
+                    self.status_word();
                     self.op(asm::bitfield(true, Bitfield::Insert, 0, A, 0, 15));
                 }
             }
             M::Fld if instr.op0_kind() == OpKind::Memory && instr.memory_size().size() == 10 => {
-                self.load_extended(instr)?;
+                self.point(instr)?;
+                self.load_extended(instr, 0)?;
                 self.push_st(V);
             }
             M::Fstp if instr.op0_kind() == OpKind::Memory && instr.memory_size().size() == 10 => {
-                self.store_extended(instr)?;
+                self.point(instr)?;
+                self.store_extended(instr, ST, 0)?;
                 self.pop_st();
             }
             M::Fld => {
@@ -255,10 +281,73 @@ impl Emitter {
             | M::Ficomp
             | M::Fucom
             | M::Fucomp
-            | M::Fucompp => self.x87_compare(instr)?,
+            | M::Fucompp
+            | M::Ftst => self.x87_compare(instr)?,
             _ => return self.x87_extra(instr),
         }
         Ok(())
+    }
+
+    /// `into` = the exceptions raised since `FPSR` was last cleared, as the low
+    /// six bits of `MXCSR` and of the x87 status word lay them out.
+    ///
+    /// SSE and x87 arithmetic both raise them here, and the hardware does not
+    /// say which did: each unit's own word reports the other's as well.
+    fn raised(&mut self, into: u32) {
+        const U: u32 = 19;
+        self.op(MRS_FPSR | T);
+        self.op(asm::bitfield(true, Bitfield::Unsigned, into, T, 0, 0));
+        self.op(asm::bitfield(true, Bitfield::Unsigned, U, T, 1, 4));
+        self.op(asm::add_sub(true, false, false, into, into, U, 2));
+        self.op(asm::bitfield(true, Bitfield::Unsigned, U, T, 7, 7));
+        self.op(asm::add_sub(true, false, false, into, into, U, 1));
+    }
+
+    /// `A` = `MXCSR`.
+    pub(super) fn mxcsr(&mut self) {
+        self.raised(B);
+        self.load_word(MXCSR, 0, A, MXCSR_RESET);
+        self.op(asm::logic(true, Logic::Orr, A, A, B));
+    }
+
+    /// `A` = the x87 status word.
+    pub(super) fn status_word(&mut self) {
+        self.raised(B);
+        self.load_word(WORDS, 0, A, 0);
+        self.op(asm::logic(true, Logic::Orr, A, A, B));
+    }
+
+    /// `MXCSR` = `A`, which decides the rounding and the flushing of denormals.
+    pub(super) fn set_mxcsr(&mut self) {
+        const VALUE: u32 = 28;
+        self.op(asm::mov(false, VALUE, A));
+        // What was raised so far may be the x87 unit's.
+        self.status_word();
+        self.store_word(WORDS, 0, A, 0);
+        self.op(MSR_FPSR | ZR);
+        self.store_word(MXCSR, 0, VALUE, MXCSR_RESET);
+        self.imm(B, FPCR_BASE);
+        // `RC` (its bits the other way round), `FTZ` and `DAZ`.
+        for (from, to) in [(13, 23), (14, 22), (15, 24), (6, 0)] {
+            self.op(asm::bitfield(
+                true,
+                Bitfield::Unsigned,
+                T,
+                VALUE,
+                from,
+                from,
+            ));
+            self.op(asm::add_sub(true, false, false, B, B, T, to));
+        }
+        self.op(MSR_FPCR | B);
+    }
+
+    /// Before the x87 status word is replaced: what was raised so far stays
+    /// visible in `MXCSR`, whose it may be.
+    pub(super) fn leave_exceptions_to_mxcsr(&mut self) {
+        self.mxcsr();
+        self.store_word(MXCSR, 0, A, MXCSR_RESET);
+        self.op(MSR_FPSR | ZR);
     }
 
     /// `register` = lane `lane` of `vector`, XOR `reset`.
@@ -278,7 +367,7 @@ impl Emitter {
     }
 
     /// `fmov` chains: `st(0)` becomes `from`, the old `st(7)` is overwritten.
-    fn push_st(&mut self, from: u32) {
+    pub(super) fn push_st(&mut self, from: u32) {
         for i in (1..8).rev() {
             self.op(two(FMOV_D, ST + i, ST + i - 1));
         }
@@ -304,24 +393,23 @@ impl Emitter {
             .unwrap_or(1)
     }
 
-    /// `V` = the nearest double to the 80-bit number at the memory operand,
-    /// ties to even, as [`crate::exec`]'s conversion does it. In general
-    /// registers and flag-free: the guest's flags are live across an x87 load.
-    fn load_extended(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
+    /// `V` = the nearest double to the 80-bit number at `[PTR + offset]`, ties
+    /// to even, as [`crate::exec`]'s conversion does it. In general registers
+    /// and flag-free: the guest's flags are live across an x87 load. `PTR`
+    /// stays.
+    pub(super) fn load_extended(
+        &mut self,
+        instr: &Instruction,
+        offset: i64,
+    ) -> Result<(), TranslateError> {
         const SIGNIFICAND: u32 = A;
         const TOP: u32 = B;
         const BITS: u32 = 28;
         const E: u32 = 19;
         const U: u32 = 21;
-        self.point(instr)?;
-        self.access(&at_pointer(), Size::X, true, SIGNIFICAND);
-        let high = Address {
-            disp: 8,
-            ..at_pointer()
-        };
-        self.access(&high, Size::H, true, TOP);
-        // `PTR` is free from here.
-        let (sign, other) = (PTR, T);
+        self.access(&beyond_pointer(offset), Size::X, true, SIGNIFICAND);
+        self.access(&beyond_pointer(offset + 8), Size::H, true, TOP);
+        let (sign, other) = (18, T);
         self.lsr_imm(sign, TOP, 15);
         self.lsl_imm(sign, sign, 63);
         self.op(asm::bitfield(true, Bitfield::Unsigned, E, TOP, 0, 14));
@@ -399,15 +487,20 @@ impl Emitter {
         Ok(())
     }
 
-    /// Store `st(0)` in the 80-bit format. Exact: nothing is rounded.
-    fn store_extended(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
+    /// Store the double in `from` at `[PTR + offset]` in the 80-bit format.
+    /// Exact: nothing is rounded.
+    pub(super) fn store_extended(
+        &mut self,
+        instr: &Instruction,
+        from: u32,
+        offset: i64,
+    ) -> Result<(), TranslateError> {
         const BITS: u32 = A;
         const TOP: u32 = B;
         const SIGNIFICAND: u32 = 28;
         const E: u32 = 19;
         const U: u32 = 21;
-        self.point(instr)?;
-        self.op(two(FMOV_XD, BITS, ST));
+        self.op(two(FMOV_XD, BITS, from));
         self.op(asm::bitfield(true, Bitfield::Unsigned, E, BITS, 52, 62));
         // The fraction where the 80-bit significand wants it, under the
         // integer bit.
@@ -441,12 +534,8 @@ impl Emitter {
         self.land(instr, special)?;
         self.lsr_imm(TOP, BITS, 63);
         self.op(asm::add_sub(true, false, false, TOP, E, TOP, 15));
-        self.access(&at_pointer(), Size::X, false, SIGNIFICAND);
-        let high = Address {
-            disp: 8,
-            ..at_pointer()
-        };
-        self.access(&high, Size::H, false, TOP);
+        self.access(&beyond_pointer(offset), Size::X, false, SIGNIFICAND);
+        self.access(&beyond_pointer(offset + 8), Size::H, false, TOP);
         Ok(())
     }
 
@@ -485,7 +574,7 @@ impl Emitter {
     /// `V` = `st(0)` rounded to an integer as the control word's `RC` field
     /// (bits 10..11) says: nearest, down, up, toward zero. All are computed in
     /// turn and the right one kept, without touching the flags.
-    fn round_by_control(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
+    pub(super) fn round_by_control(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
         self.load_word(WORDS, 1, A, CONTROL_RESET);
         self.op(asm::bitfield(true, Bitfield::Unsigned, B, A, 10, 11));
         self.op(two(FRINTN, V, ST));
@@ -585,7 +674,10 @@ impl Emitter {
     fn x87_compare(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
         use Mnemonic as M;
         let mnemonic = instr.mnemonic();
-        let other = if instr.op0_kind() == OpKind::Memory {
+        let other = if mnemonic == M::Ftst {
+            self.op(FMOV_ZERO | V);
+            V
+        } else if instr.op0_kind() == OpKind::Memory {
             if matches!(mnemonic, M::Ficom | M::Ficomp) {
                 self.integer_operand(instr)?;
                 self.op(two(SCVTF_DX, V, A));
