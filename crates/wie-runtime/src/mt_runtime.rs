@@ -636,7 +636,7 @@ fn elapsed_ns(t0: Instant) -> u64 {
 /// `lock`, so a channel→state cycle panics rather than parking the thread.
 pub(crate) fn lock_wait<'a>(m: &'a Mutex<WinApiState>, stats: &LockWaitStats) -> OrderedState<'a> {
     let scope = wie_winapi::lock_order::enter(wie_winapi::lock_order::Lock::State);
-    wie_winapi::lock_order::Ordered::wrap(scope, lock_timed(m, stats))
+    wie_winapi::lock_order::Ordered::wrap(scope, lock_timed(m, stats), m)
 }
 
 /// [`lock_wait`] without the lock-order record: the timing half, generic over

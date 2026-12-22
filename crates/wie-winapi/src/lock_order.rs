@@ -45,7 +45,7 @@
 //! # fn f<T>(m: &std::sync::Mutex<T>) {
 //! let scope = enter(Lock::Queue);
 //! let guard = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-//! let guard = Ordered::wrap(scope, guard);
+//! let guard = Ordered::wrap(scope, guard, m);
 //! # let _ = guard;
 //! # }
 //! ```
@@ -53,7 +53,7 @@
 //! [`present::PresentChannel`]: crate::present::PresentChannel
 
 use std::ops::{Deref, DerefMut};
-use std::sync::MutexGuard;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::state::WinApiState;
 
@@ -211,6 +211,7 @@ pub struct Ordered<'a, T> {
     // still held would let this thread take an out-of-order lock unnoticed.
     guard: MutexGuard<'a, T>,
     _scope: Scope,
+    mutex: &'a Mutex<T>,
 }
 
 impl<'a, T> Ordered<'a, T> {
@@ -219,11 +220,17 @@ impl<'a, T> Ordered<'a, T> {
     /// The two must belong together — that is why this is a constructor rather
     /// than letting callers keep them in separate bindings, where one can be
     /// dropped early.
-    pub fn wrap(scope: Scope, guard: MutexGuard<'a, T>) -> Self {
+    pub fn wrap(scope: Scope, guard: MutexGuard<'a, T>, mutex: &'a Mutex<T>) -> Self {
         Self {
             guard,
             _scope: scope,
+            mutex,
         }
+    }
+
+    /// Give the lock back, keeping the mutex to take it again from.
+    pub fn release(self) -> &'a Mutex<T> {
+        self.mutex
     }
 }
 
@@ -325,7 +332,8 @@ mod tests {
     fn ordered_holds_the_record_for_the_lifespan_of_the_guard() {
         let mutex = Mutex::new(0_u8);
         let scope = enter(Lock::Channel);
-        let mut guard = Ordered::wrap(scope, mutex.lock().unwrap_or_else(PoisonError::into_inner));
+        let guard = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = Ordered::wrap(scope, guard, &mutex);
         *guard += 1;
         assert_eq!(*guard, 1, "Ordered derefs to the guarded value");
 
