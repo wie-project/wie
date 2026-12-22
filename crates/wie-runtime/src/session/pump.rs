@@ -1083,7 +1083,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
             }
             self.noisy_api = self.noisy_api.saturating_add(1);
             // Publish handler writes back to the engine's GS-relative TEB slot.
-            guard.publish_last_error_to_guest(core.engine());
+            core.publish_last_error(&mut guard);
             return Ok(Step::Next);
         }
 
@@ -1105,7 +1105,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                     .record_handler(t0.elapsed().as_nanos(), true, export_key.as_deref());
             }
             self.noisy_api = self.noisy_api.saturating_add(1);
-            guard.publish_last_error_to_guest(core.engine());
+            core.publish_last_error(&mut guard);
             return Ok(Step::Next);
         }
 
@@ -1134,7 +1134,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         handler_result.return_address,
                     );
                 }
-                guard.publish_last_error_to_guest(core.engine());
+                core.publish_last_error(&mut guard);
                 journal_api_return(
                     api_index,
                     resolved.library.as_str(),
@@ -1681,6 +1681,7 @@ impl super::RuntimeSession {
                 &self.process.shared_heap,
                 primary_tid,
                 &self.process.lock_wait_stats,
+                &mut self.process.primary_link,
             )?;
             hooks.prepare_first_quantum(&mut core)?;
         }
@@ -1784,6 +1785,7 @@ impl super::RuntimeSession {
                     &self.process.shared_heap,
                     primary_tid,
                     &self.process.lock_wait_stats,
+                    &mut self.process.primary_link,
                 )?;
                 core.step(&mut hooks)?
             };
@@ -1826,7 +1828,7 @@ impl super::RuntimeSession {
                             HostParkReason::VBlank => {
                                 tracing::error!("[mt] primary park VBlank");
                             }
-                            HostParkReason::WaitOnAddress { timeout_ms } => {
+                            HostParkReason::WaitOnAddress { timeout_ms, .. } => {
                                 tracing::error!("[mt] primary park WaitOnAddress {timeout_ms}ms");
                             }
                             HostParkReason::CriticalSection { .. }
@@ -1841,7 +1843,7 @@ impl super::RuntimeSession {
                             let queue = self.process.with_mut(|_, winapi_state| {
                                 wie_winapi::port::resolve_cs_queue(winapi_state, cs)
                             });
-                            queue.park_brief();
+                            crate::quantum::park_on_lock_queue(&mut *self.process.engine, &queue);
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
                             // Retry Enter: per-thread engine keeps primary
@@ -1855,7 +1857,7 @@ impl super::RuntimeSession {
                         }
                         HostParkReason::ConditionVariable {
                             cv,
-                            observed_gen,
+                            ticket,
                             timeout_ms,
                         } => {
                             drop(self.process.drain_spawns());
@@ -1864,7 +1866,7 @@ impl super::RuntimeSession {
                                 .process
                                 .with_mut(|_, winapi_state| winapi_state.scheduler().cv_queue(cv));
                             let woken = queue.wait(
-                                observed_gen,
+                                ticket,
                                 timeout_ms,
                                 crate::quantum::PARK_WAKE_CAP,
                                 || {
@@ -2092,29 +2094,41 @@ impl super::RuntimeSession {
                             // so a guest that only sleeps still terminates.
                             hooks.noisy_api = hooks.noisy_api.saturating_add(1);
                         }
-                        HostParkReason::WaitOnAddress { .. } => {
-                            // `WaitOnAddress` parked with the value still
-                            // matching: WIE keeps no waiter table keyed by
-                            // guest address, so park a short slice with no
-                            // process lock held and complete the call with
-                            // `TRUE` — a permitted spurious wake — so the
-                            // guest re-checks the value and re-parks if it
-                            // still matches.
+                        HostParkReason::WaitOnAddress {
+                            timeout_ms,
+                            nt_status,
+                        } => {
                             let t0 = Instant::now();
                             drop(self.process.drain_spawns());
-                            crate::quantum::sleep_unless(
-                                std::time::Duration::from_millis(1),
+                            let winapi = self.process.winapi_arc();
+                            let stats = Arc::clone(&self.process.lock_wait_stats);
+                            let result = crate::quantum::park_on_address(
+                                &winapi,
+                                &stats,
+                                primary_tid,
+                                (timeout_ms, nt_status),
+                                crate::quantum::PARK_WAKE_CAP,
                                 || {
+                                    crate::quantum::release_before_park(
+                                        &mut *self.process.engine,
+                                        &reason,
+                                    );
+                                    drop(self.process.drain_spawns());
                                     wie_winapi::port::session_stop_pending()
                                         || self.process.with_winapi_ref(winapi_is_dying)
                                 },
                             );
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
+                            if let Some(term) = reclaim_parked_vcpu(&mut self.process, primary_tid)
+                            {
+                                termination = term;
+                                break 'outer;
+                            }
                             self.process.with_mut(|eng, winapi_state| {
                                 winapi_state.activate_thread(primary_tid);
                                 wie_winapi::port::bind_current_tid(primary_tid);
-                                let _ = eng.return_from_win64_api(1).map_err(|e| {
+                                let _ = eng.return_from_win64_api(u64::from(result)).map_err(|e| {
                                     tracing::error!(
                                         "guest stack corrupted on wait-on-address park: {e}"
                                     )
