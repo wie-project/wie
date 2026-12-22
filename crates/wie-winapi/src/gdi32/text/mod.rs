@@ -1096,7 +1096,6 @@ mod tests {
                 stdin_bytes: Vec::new(),
                 stdin_cursor: 0,
                 stdin_mode: GuestStdinMode::InjectOnly,
-                cached_streams: foldhash::HashMap::default(),
                 file_views: foldhash::HashMap::default(),
             },
             process: ProcessState {
