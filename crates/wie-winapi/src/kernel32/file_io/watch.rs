@@ -178,7 +178,12 @@ pub fn handle_read_directory_changes_w(
 
     // The handle must be a directory opened with FILE_LIST_DIRECTORY access
     // (the anchor registered by CreateFileW); plain file handles are rejected.
-    let Some(obj) = state.kernel.sync.watch_handles.get(&handle).cloned() else {
+    let Some(obj) = state
+        .kernel
+        .sync
+        .file(handle)
+        .and_then(|file| file.watch.clone())
+    else {
         state.process.last_error = ERROR_INVALID_HANDLE;
         return ctx.finish(0);
     };

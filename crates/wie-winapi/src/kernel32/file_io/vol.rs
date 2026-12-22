@@ -320,8 +320,8 @@ fn same_file(state: &WinApiState, one: u64, other: u64) -> bool {
     if one == other {
         return true;
     }
-    let files = &state.file_io.open_files;
-    let (Some(one), Some(other)) = (files.get(&one), files.get(&other)) else {
+    let files = &state.kernel.sync;
+    let (Some(one), Some(other)) = (files.file(one), files.file(other)) else {
         return false;
     };
     match (one.host_id, other.host_id) {
@@ -350,12 +350,6 @@ fn take_file_lock(
         length: if length == 0 { u64::MAX } else { length },
         exclusive: flags & LOCKFILE_EXCLUSIVE_LOCK != 0,
     };
-    // A lock dies with the handle it was taken through, whichever call closed it.
-    let files = &state.file_io.open_files;
-    state
-        .file_io
-        .file_locks
-        .retain(|held| held.handle == FAKE_STDIN_HANDLE || files.contains_key(&held.handle));
     if state.file_io.file_locks.contains(&request) {
         state.process.last_error = 0;
         return LockReply::Immediate(1);

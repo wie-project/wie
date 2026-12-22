@@ -1,10 +1,8 @@
-use std::sync::Arc;
-
 use super::{
-    Context, DUPLICATE_CLOSE_SOURCE, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_INVALID_DRIVE, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND,
-    FAKE_STDERR_HANDLE, FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE, HandlerContext, PATH_ARG_MAX,
-    Result, WinApiHandlerResult, WinApiState, checked_address, get_user_profile_dir, low_u32,
+    Context, DUPLICATE_CLOSE_SOURCE, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DRIVE,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, FAKE_STDERR_HANDLE,
+    FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE, HandlerContext, PATH_ARG_MAX, Result,
+    WinApiHandlerResult, WinApiState, checked_address, get_user_profile_dir, low_u32,
     read_ansi_string_from_cpu, read_guest_utf16_lossy, read_u16, read_wide_string_from_cpu,
     write_guest_u64, write_guest_utf16_units,
 };
@@ -292,65 +290,22 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
         .into());
     }
 
-    // A cross-process handle (anonymous-pipe end, named section) lives in the
-    // session's IPC table, not the kernel table: a duplicate is a second entry
-    // over the same shared object, and `bInheritHandle` marks it inheritable so
-    // a child spawned with `bInheritHandles` receives it as well.
-    if let Some(end) = state.ipc().pipe_end(source_handle) {
-        let new_handle = state.ipc().open_pipe_end(end.pipe, end.direction);
-        state.ipc().set_inheritable(new_handle, inherit);
-        if close_source {
-            drop(state.ipc().close_pipe_end(source_handle));
-        }
-        engine.mem_write(target_handle_va, &new_handle.to_le_bytes())?;
-        state.set_process_last_error(0);
-        return ctx.finish(1);
-    }
-    if let Some(entry) = state.ipc().section_handle(source_handle).cloned() {
-        // `DuplicateHandle` refuses a requested access the handle does not
-        // grant. That is the only way a guest can observe a section handle's
-        // rights — Chromium asks for `SECTION_MAP_WRITE` precisely to tell a
-        // read-only shared-memory region from a writable one.
-        if !crate::ipc::section_grants(entry.access, desired_access) {
-            state.process.last_error = ERROR_ACCESS_DENIED;
-            return ctx.finish(0);
-        }
-        let access = if desired_access == 0 {
-            entry.access
-        } else {
-            desired_access
-        };
-        let new_handle = state.ipc().open_section(Arc::clone(&entry.section), access);
-        state.ipc().set_inheritable(new_handle, inherit);
-        if close_source {
-            state.ipc().remove_section(source_handle);
-        }
-        engine.mem_write(target_handle_va, &new_handle.to_le_bytes())?;
-        state.set_process_last_error(0);
-        return ctx.finish(1);
-    }
-
-    // A named-pipe end lives in the OS floor's table, and it is the handle a
-    // multi-process guest duplicates most: the Mojo channel keeps a copy per
-    // peer so closing one does not tear the pipe down.
-    if let Some(new_handle) = crate::kernel32::os_floor::duplicate_pipe_end(state, source_handle) {
-        state.ipc().set_inheritable(new_handle, inherit);
-        if close_source {
-            let _closed = crate::kernel32::os_floor::close_pipe_end(state, source_handle);
-        }
-        engine.mem_write(target_handle_va, &new_handle.to_le_bytes())?;
-        state.set_process_last_error(0);
-        return ctx.finish(1);
-    }
-
-    // The process token: WIE has exactly one token, and `OpenProcessToken`,
-    // `CreateRestrictedToken` and `DuplicateTokenEx` all hand it out as the same
-    // fake handle, so a duplicate is that handle again — the only answer that
-    // keeps every token-taking call agreeing on one identity. Chromium's sandbox
-    // duplicates the token it just created before handing it to the broker, and
-    // a failure there is `SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN`, which the
-    // guest reports as `GPU process launch failed: error_code=49`.
-    if source_handle == crate::advapi32::FAKE_PROCESS_TOKEN {
+    // Two kinds of handle are in no table, and their copy is the same value.
+    //
+    // The process token: WIE has exactly one, and `OpenProcessToken`,
+    // `CreateRestrictedToken` and `DuplicateTokenEx` all hand it out as one fake
+    // handle. Chromium's sandbox duplicates the token it just created, and a
+    // failure there is reported as `GPU process launch failed: error_code=49`.
+    //
+    // The console std handles: libuv's `uv_tty_init` duplicates one to own its
+    // copy; `CloseHandle` is a no-op on it and the console APIs match it by
+    // constant.
+    if source_handle == crate::advapi32::FAKE_PROCESS_TOKEN
+        || matches!(
+            source_handle,
+            FAKE_STDIN_HANDLE | FAKE_STDOUT_HANDLE | FAKE_STDERR_HANDLE
+        )
+    {
         if target_handle_va != 0 {
             engine.mem_write(target_handle_va, &source_handle.to_le_bytes())?;
         }
@@ -358,114 +313,39 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
         return ctx.finish(1);
     }
 
-    // Console std handles: libuv's `uv_tty_init` duplicates the std handle so
-    // it can own its copy independently. Returning the same fake handle works
-    // because `CloseHandle` is a no-op on std handles and console APIs match
-    // them by constant.
-    if matches!(
-        source_handle,
-        FAKE_STDIN_HANDLE | FAKE_STDOUT_HANDLE | FAKE_STDERR_HANDLE
-    ) {
-        if target_handle_va != 0 {
-            engine.mem_write(target_handle_va, &source_handle.to_le_bytes())?;
-        }
-        state.set_process_last_error(0);
-        return ctx.finish(1);
-    }
-
-    // Open file / directory handles: clone the `OpenFile` record under a fresh
-    // handle so closing one copy leaves the other valid.
-    if let Some(mut open_file) = state.file_io.open_files.get(&source_handle).cloned() {
-        if desired_access != 0 {
-            open_file.granted_access = super::open::granted_file_access(desired_access);
-        }
-        let new_handle = state.file_io.next_file_handle.as_u64();
-        state.file_io.next_file_handle = crate::FileHandle::from(new_handle.wrapping_add(1));
-        state.file_io.open_files.insert(new_handle, open_file);
-        if close_source {
-            state.file_io.open_files.remove(&source_handle);
-            state.file_io.dir_scans.remove(&source_handle);
-        }
-        if target_handle_va != 0 {
-            engine.mem_write(target_handle_va, &new_handle.to_le_bytes())?;
-        }
-        state.set_process_last_error(0);
-        return ctx.finish(1);
-    }
-
-    // Resolve pseudohandles to real kernel objects.
-    // Windows: (HANDLE)-1 = GetCurrentProcess, (HANDLE)-2 = GetCurrentThread.
-    // Both are resolved to a ThreadObject for the calling thread.  WIE does
-    // not model process kernel objects — all handles map to threads.
-    let tid = if source_handle == u64::MAX || source_handle == u64::MAX - 1 {
-        // Pseudohandle → resolve the current TID.  For GetCurrentProcess we
-        // use the primary TID since there is no process object.
-        state.kernel.threads.current_tid()
-    } else {
-        // Real kernel handle — skip resolution, lookup directly below.
-        let obj = state
-            .kernel
-            .sync
-            .objects
-            .get(&crate::KernelHandle::from(source_handle))
-            .cloned();
-        if let Some(obj) = obj {
-            let new_handle = state.kernel.sync.next_handle;
-            state.kernel.sync.next_handle =
-                crate::KernelHandle::from(state.kernel.sync.next_handle.as_u64().wrapping_add(4));
-            let new_handle_u64 = new_handle.as_u64();
-            state.kernel.sync.objects.insert(new_handle, obj.clone());
-            if close_source {
-                state
-                    .kernel
-                    .sync
-                    .objects
-                    .remove(&crate::KernelHandle::from(source_handle));
-            }
-            engine.mem_write(target_handle_va, &new_handle_u64.to_le_bytes())?;
-            state.set_process_last_error(0);
-            return ctx.finish(1);
-        }
-        state.process.last_error = ERROR_INVALID_HANDLE;
-        return ctx.finish(0);
-    };
-
-    // Pseudohandle path: find or create the ThreadObject for `tid`.
-    let source_obj = state
-        .kernel
-        .sync
-        .objects
-        .values()
-        .find_map(|obj| match obj {
-            crate::KernelObject::Thread(t) if t.tid == tid => Some(obj.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| {
-            let (_, th) = state
-                .kernel
-                .sync
-                .register_thread(tid, wie_cpu::ThreadContext::default());
-            crate::KernelObject::Thread(th)
+    // The pseudo handles of the current process and thread. Both give the
+    // calling thread's object: this session has none for its own process here.
+    let pseudo = source_handle == u64::MAX || source_handle == u64::MAX - 1;
+    let object = if pseudo {
+        let tid = state.kernel.threads.current_tid();
+        let sync = &mut state.kernel.sync;
+        let thread = sync.thread_by_tid(tid).unwrap_or_else(|| {
+            sync.register_thread(tid, wie_cpu::ThreadContext::default())
+                .1
         });
-
-    let new_handle = state.kernel.sync.next_handle;
-    state.kernel.sync.next_handle =
-        crate::KernelHandle::from(state.kernel.sync.next_handle.as_u64().wrapping_add(4));
-    let new_handle_u64 = new_handle.as_u64();
-    state.kernel.sync.objects.insert(new_handle, source_obj);
-
-    // Honour DUPLICATE_CLOSE_SOURCE: close the source handle after duplication.
-    if close_source && source_handle != u64::MAX && source_handle != u64::MAX - 1 {
-        state
-            .kernel
-            .sync
-            .objects
-            .remove(&crate::KernelHandle::from(source_handle));
+        Ok(crate::KernelObject::Thread(thread))
+    } else {
+        crate::xproc::describe_here(state, source_handle)
+    };
+    let copy =
+        object.and_then(|object| crate::xproc::insert(state, object, desired_access, inherit));
+    // Windows closes the source whether or not the copy succeeded.
+    if close_source && !pseudo {
+        crate::handle_table::close(Some(&mut *engine), state, source_handle);
     }
-
-    engine.mem_write(target_handle_va, &new_handle_u64.to_le_bytes())?;
-    state.set_process_last_error(0);
-    ctx.finish(1) // TRUE
+    match copy {
+        Ok(handle) => {
+            if target_handle_va != 0 {
+                engine.mem_write(target_handle_va, &handle.to_le_bytes())?;
+            }
+            state.set_process_last_error(0);
+            ctx.finish(1)
+        }
+        Err(error) => {
+            state.set_process_last_error(error);
+            ctx.finish(0)
+        }
+    }
 }
 /// Handles `KERNEL32.dll!GetFullPathNameW`.
 pub fn handle_get_full_path_name_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
