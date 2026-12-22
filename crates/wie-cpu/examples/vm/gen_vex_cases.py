@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Regenerate the translator oracle's VEX, pcmpistri and x87 cases."""
+"""Regenerate the translator oracle's VEX, x87 and rare-instruction cases."""
 import os, pathlib, subprocess, re, tempfile
 
-# Writes cases_vex.rs beside this script; the assembler's scratch files go to a
+# Writes cases_vex.rs and cases_rare.rs beside this script; the assembler's scratch files go to a
 # temporary directory. Needs the mingw-w64 binutils.
 OUT = pathlib.Path(__file__).resolve().with_name("cases_vex.rs")
 os.chdir(tempfile.mkdtemp())
@@ -203,12 +203,13 @@ def seq(name, body):
     b=open("s.bin","rb").read()
     while b.endswith(b"\x90"): b=b[:-1]
     return '    ("fld x87 %s", &[%s], ALL),\n'%(name,", ".join("0x%02x"%x for x in b))
-out=["fnstsw ax","mov [rsi+40],ax"]
+# The conditions only: the interpreter does not track raised exceptions.
+out=["fnstsw ax","and ax,0x4700","mov [rsi+40],ax"]
 two=["fninit",f"fld {Q}[rsi+8]",f"fld {Q}[rsi]"]
 pop=[f"fstp {Q}[rsi+16]",f"fstp {Q}[rsi+24]"]
 x=[]
 exp_from_eax=["and eax,0x1fff","sub eax,0x1000","mov [rsi+48],eax"]
-for op in ("fscale","fprem1"):
+for op in ("fscale","fprem","fprem1"):
     x.append(seq(op,two+[op]+out+pop))
 x.append(seq("fscale int exponent",exp_from_eax+["fninit","fild DWORD PTR [rsi+48]",f"fld {Q}[rsi]","fscale"]+out+pop))
 x.append(seq("fscale denormal",["mov [rsi+56],ecx","mov DWORD PTR [rsi+60],0"]+exp_from_eax+["fninit","fild DWORD PTR [rsi+48]",f"fld {Q}[rsi+56]","fscale"]+out+pop))
@@ -216,7 +217,7 @@ inf=["fldz","fld1","fdivrp st(1),st"]
 inf=["fld1","fldz","fdivp st(1),st"]
 for label,make in (("inf",inf),("minus inf",inf+["fchs"]),("zero",["fldz"]),("number",[f"fld {Q}[rsi+8]"])):
     for label2,val in (("zero",["fldz"]),("inf",inf),("number",[f"fld {Q}[rsi]"])):
-        for op in ("fscale","fprem1"):
+        for op in ("fscale","fprem","fprem1"):
             x.append(seq(f"{op} {label2} by {label}",["fninit"]+make+val+[op]+out+pop))
 for label,val in (("number",[f"fld {Q}[rsi]"]),("zero",["fldz"]),("minus zero",["fldz","fchs"]),("inf",inf),("minus inf",inf+["fchs"]),("denormal",["mov [rsi+56],ecx","mov DWORD PTR [rsi+60],0",f"fld {Q}[rsi+56]"]),("nan",["mov DWORD PTR [rsi+60],0x7ff80000","mov [rsi+56],ecx",f"fld {Q}[rsi+56]"])):
     x.append(seq(f"fxam {label}",["fninit"]+val+["fxam"]+out+[f"fstp {Q}[rsi+16]"]))
@@ -271,3 +272,102 @@ open("cases_vex.rs","w").write(t[:-2]+"".join(x)+"];\n")
 print(len(x),"x87 cases")
 OUT.write_text(open("cases_vex.rs").read())
 subprocess.check_call(["rustfmt","--edition","2024",str(OUT)])
+
+# What compilers rarely emit. Assembled in one go: name, body, flags to compare.
+rare=[]
+NO_FLAGS,ALL,NO_OF="0","ALL","ALL & !(1 << 28)"
+def case(name, body, flags=NO_FLAGS): rare.append((name,body,flags))
+both=[f"fstp {Q}[rsi+16]",f"fstp {Q}[rsi+24]"]
+def pair(e1, e2): return ["fninit"]+from_bits("rcx",48,e2)+from_bits("rax",56,e1)
+for op in ("fprem","fprem1"):
+    for e1,e2 in ((0x400,0x3ff),(0x410,0x3ff),(0x432,0x3ff),(0x7fe,1),(0x3fe,0x3ff),(0x3fd,0x3ff),(0x3ff,0x3ff),(0,0),(0,1),(1,0),(1,1),(2,1),(0x7ff,0x3ff),(0x3ff,0x7ff)):
+        case(f"fld x87 {op} exponents {e1:x} {e2:x}",pair(e1,e2)+[op]+out+both)
+    case(f"fld x87 {op} integers",["fninit","and eax,63","and ecx,15","mov [rsi+48],eax","mov [rsi+52],ecx","fild DWORD PTR [rsi+52]","fild DWORD PTR [rsi+48]",op]+out+both)
+for op in ("fptan","fsincos"):
+    case(f"fld x87 {op}",["fninit","fldz",f"fld {Q}[rsi]",op]+out+both)
+    for e in (0x3c0,0x3fc,0x3fe,0x400,0x408,0x420,0x43d,0x43e):
+        case(f"fld x87 {op} exponent {e:x}",["fninit","fldz"]+from_bits("rax",56,e)+[op]+out+both)
+for op in ("fptan","fsincos","fxtract"):
+    for label,val in specials.items():
+        case(f"fld x87 {op} {label}",["fninit","fldz"]+val+[op]+out+both)
+case("fld x87 fxtract bits",["fninit"]+from_bits("rax",56)+["fxtract"]+both)
+for label,val in specials.items():
+    case(f"fld x87 ftst {label}",["fninit"]+val+["ftst"]+out+keep)
+    for label2,y in specials.items():
+        case(f"fld x87 fpatan {label2} over {label}",["fninit"]+y+val+["fpatan"]+keep)
+case("fld x87 fpatan bits",["fninit"]+from_bits("rcx",48)+from_bits("rax",56)+["fpatan"]+keep)
+for e1,e2 in ((0x3ff,0x3ff),(0x400,0x3ff),(0x3fe,0x3ff),(0x7fe,0x7fe),(0,1),(0x3fc,0x3ff),(0x384,0x387),(0x77f,0x783)):
+    case(f"fld x87 fpatan exponents {e1:x} {e2:x}",pair(e1,e2)+["fpatan"]+keep)
+for cc in ("fcmovu","fcmovnu"):
+    case(f"fld x87 {cc}",two+["cmp rax,rcx",f"{cc} st,st(1)"]+pop)
+fill=["fninit"]+[f"fld {Q}[rsi+{8*i}]" for i in range(8)]
+for op in ("fdecstp","fincstp","ffree st(2)","ffreep st(1)","fnop","fstpnce","fninit","fnclex"):
+    code=[".byte 0xd9,0xda"] if op=="fstpnce" else [".byte 0xdf,0xc1"] if op.startswith("ffreep") else [op]
+    # `ffree` and the pops empty registers that nothing may read after.
+    case(f"fld x87 {op}",fill+code+[f"fstp {Q}[rsi+{0x40+8*i}]" for i in range(5)])
+case("fld x87 fbld",["fninit",f"fld {Q}[rsi]","fbld TBYTE PTR [rsi+3]"]+both)
+for e in (0,0x3fe,0x3ff,0x408,0x420,0x43a,0x43b,0x43c,0x7ff):
+    case(f"fld x87 fbstp exponent {e:x}",["fninit"]+from_bits("rax",56,e)+["fbstp TBYTE PTR [rsi+16]"])
+for control in (0x77f,0xb7f,0xf7f):
+    case(f"fld x87 fbstp control {control:x}",["fninit",f"mov WORD PTR [rsi+40],{control}","fldcw [rsi+40]"]+from_bits("rax",56,0x401)+["fbstp TBYTE PTR [rsi+16]","fninit"])
+# The state images. `fxrstor` first gives both engines the same whole state,
+# and nothing after it raises an exception; the default rounding comes back
+# last.
+known=["fxrstor [rsi+0x800]"]
+default=["fninit","mov DWORD PTR [rsi+0xf00],0x1f80","ldmxcsr [rsi+0xf00]"]
+def state(name, body): case(f"fld state {name}",known+body+default)
+state("fxsave",["fxsave [rsi+0x200]"]); state("fxsave64",["fxsave64 [rsi+0x200]"])
+state("fnsave",["fnsave [rsi+0x201]"]); state("fnstenv",["fnstenv [rsi+0x201]","fnstcw [rsi+0x240]"])
+state("frstor",["frstor [rsi+1]","fxsave [rsi+0x200]"]); state("fldenv",["fldenv [rsi+1]","fxsave [rsi+0x200]"])
+state("fnclex",["fnclex","fnstsw [rsi+0x240]"]); state("fldcw",["fldcw [rsi+2]","fxsave [rsi+0x200]"])
+state("stmxcsr",["ldmxcsr [rsi+4]","stmxcsr [rsi+0x240]"])
+for op in ("xsave","xsaveopt"):
+    for mask in range(8): state(f"{op} {mask}",[f"mov eax,{mask}","xor edx,edx",f"{op} [rsi+0x200]"])
+for mask in range(8): state(f"xrstor {mask}",[f"mov eax,{mask}","xor edx,edx","xrstor [rsi]","fxsave [rsi+0x500]"])
+
+# String instructions with 32-bit pointers and count, a segment, or the other
+# repeat prefix. An `fs`/`gs` source is relative to the data page.
+strings=[("movsb",[0xa4]),("movsw",[0x66,0xa5]),("movsd",[0xa5]),("movsq",[0x48,0xa5]),("stosb",[0xaa]),("stosd",[0xab]),("stosq",[0x48,0xab]),
+    ("lodsw",[0x66,0xad]),("lodsq",[0x48,0xad]),("scasb",[0xae]),("scasd",[0xaf]),("cmpsb",[0xa6]),("cmpsw",[0x66,0xa7]),("cmpsq",[0x48,0xa7])]
+for op,b in strings:
+    flags=ALL if op[0] in "sc" and not op.startswith("sto") else NO_FLAGS
+    for label,prefix in (("67",[0x67]),("fs",[0x64]),("gs",[0x65]),("67 gs",[0x67,0x65]),("es",[0x26]),("cs",[0x2e])):
+        for rep,rb in (("",[]),("rep ",[0xf3]),("repne ",[0xf2])):
+            for df in ([],["std"]):
+                body=["and ecx,7"]
+                if "s" == label[-1] and label not in ("es","cs"): body+=["and esi,0x3f","add esi,0x80"]
+                body+=df+[".byte "+",".join(map(str,prefix+rb+b))]+["cld"]*len(df)
+                # `rep` in the name keeps `rcx` small; the plain forms ignore it.
+                case(f"{rep}{op} prefix {label}{' down' if df else ''}",body,flags)
+    case(f"repne {op}",["and ecx,7",".byte "+",".join(map(str,[0xf2]+b))],flags)
+case("rep movsb 67 high count",["bts rcx,40","and ecx,7","bts rcx,40",".byte 0x67,0xf3,0xa4"])
+for body in ("lea ax,[rcx+rdx*2+5]","lea ax,[ecx+edx*4-9]","movnti [rsi+8],eax","movnti [rsi+8],rcx","clflush [rsi]","clflushopt [rsi]","clwb [rsi]",
+    "movbe ax,[rsi+2]","movbe eax,[rsi+4]","movbe rax,[rsi+8]","movbe [rsi+2],ax","movbe [rsi+4],ecx","movbe [rsi+8],rdx","xchg ax,ax"):
+    case(body,[body],ALL)
+for op in ("shld","shrd"):
+    for count in (0,1,5,15,16):
+        case(f"{op} ax,cx,{count}",[f"{op} ax,cx,{count}"],ALL if count<2 else NO_OF)
+        case(f"{op} WORD PTR [rsi+6],dx,{count}",[f"{op} WORD PTR [rsi+6],dx,{count}"],ALL if count<2 else NO_OF)
+    case(f"{op} ax,dx,cl",["and ecx,15",f"{op} ax,dx,cl"],NO_OF)
+case("xlatb",["mov rbx,rsi","xlatb"]); case("xlatb 67",["mov rbx,rsi","bts rbx,40",".byte 0x67,0xd7"])
+case("xlatb gs",["mov ebx,0x90",".byte 0x65,0xd7"])
+for level in (0,1,2,5,31):
+    case(f"enter 24,{level}",["mov rdx,rsp","lea rbp,[rsi+0x400]",f"enter 24,{level}","mov r8,[rdx-8]","mov r9,[rdx-16]","mov r10,[rdx-24]","mov r11,[rdx-40]","mov r12,rsp","mov rsp,rdx"])
+case("pushfw",["pushfw","pop ax"]) 
+case("popfw",["and eax,0x8d5","push ax","popfw"],"ALL | PF_AF")
+
+open("r.s","w").write(".intel_syntax noprefix\n"+"".join(f"c{i}:\n"+"\n".join(b)+"\n" for i,(_,b,_) in enumerate(rare))+"last:\n")
+subprocess.check_call(["x86_64-w64-mingw32-as","r.s","-o","r.o"])
+subprocess.check_call(["x86_64-w64-mingw32-objcopy","-O","binary","-j",".text","r.o","r.bin"])
+at={n:int(a,16) for a,_,n in (l.split() for l in subprocess.check_output(["x86_64-w64-mingw32-nm","r.o"]).decode().splitlines())}
+code=open("r.bin","rb").read()
+RARE=OUT.with_name("cases_rare.rs")
+with open(RARE,"w") as f:
+    f.write("//! Generated by `gen_vex_cases.py`; edit that, not this file.\n//!\n//! Instructions compilers rarely emit. Encodings from the mingw assembler.\n\nuse crate::cases::{ALL, PF_AF};\n\n")
+    f.write("pub(crate) const RARE_CASES: &[(&str, &[u8], u64)] = &[\n")
+    for i,(name,_,flags) in enumerate(rare):
+        b=code[at[f"c{i}"]:at.get(f"c{i+1}",at["last"])]
+        f.write('    ("%s", &[%s], %s),\n'%(name,", ".join("0x%02x"%x for x in b),flags))
+    f.write("];\n")
+subprocess.check_call(["rustfmt","--edition","2024",str(RARE)])
+print(len(rare),"rare cases")
