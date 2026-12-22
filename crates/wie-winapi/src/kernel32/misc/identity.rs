@@ -48,11 +48,6 @@ pub(crate) fn run_hostname() -> Option<String> {
     }
     None
 }
-pub(crate) fn host_user_name() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "User".to_owned())
-}
 /// Write `name` into a guest `(buffer, &size)` pair.
 ///
 /// Shared tail of every "name to caller buffer" API: NULL buffer/size fails
@@ -119,27 +114,27 @@ fn get_user_name(
     let mut size_buf = [0_u8; 4];
     ctx.engine.mem_read(size_va, &mut size_buf)?;
     let name_cap = u64::from(u32::from_le_bytes(size_buf));
-    let name = host_user_name();
+    let name = crate::state::GUEST_USER_NAME;
     let written = if unicode {
-        write_capped_string_w(&mut *ctx.engine, &mut *ctx.state, &name, name_va, name_cap)?
+        write_capped_string_w(&mut *ctx.engine, &mut *ctx.state, name, name_va, name_cap)?
     } else {
-        write_capped_string_a(&mut *ctx.engine, &mut *ctx.state, &name, name_va, name_cap)?
+        write_capped_string_a(&mut *ctx.engine, &mut *ctx.state, name, name_va, name_cap)?
     };
     if written == 0 {
         return ctx.finish(0);
     }
+    // Unlike `GetComputerName`, the count here includes the NUL.
     write_guest_u32(
         &mut *ctx.engine,
         size_va,
-        u32::try_from(written).unwrap_or(0),
+        u32::try_from(written.saturating_add(1)).unwrap_or(0),
     )?;
     ctx.state.process.last_error = 0;
     ctx.finish(1)
 }
 pub(crate) fn host_profile_dir(state: &WinApiState) -> String {
     if state.file_io.bottle_root.is_some() {
-        let user = host_user_name();
-        format!("C:\\Users\\{user}")
+        format!("C:\\Users\\{}", crate::state::GUEST_USER_NAME)
     } else {
         "C:\\Users\\User".to_owned()
     }
