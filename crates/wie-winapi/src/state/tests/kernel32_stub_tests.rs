@@ -157,12 +157,12 @@ fn test_get_user_name_w_writes_buffer_and_size() {
     assert_eq!(returned, 1, "success returns nonzero");
     assert_eq!(state.process.last_error, 0);
     let name = read_guest_utf16_raw(&mut engine, name_va, 256);
-    assert!(!name.is_empty(), "a user name must be written");
+    assert_eq!(name, "WIE", "the bottle's user, not the host's");
     let size_out = read_test_i32(&mut engine, size_va);
     assert_eq!(
         size_out,
-        i32::try_from(name.encode_utf16().count()).unwrap_or(0),
-        "the size field holds the character count excluding NUL"
+        i32::try_from(name.encode_utf16().count() + 1).unwrap_or(0),
+        "the size field holds the character count including NUL"
     );
 }
 
@@ -538,13 +538,13 @@ fn test_set_file_attributes_w_succeeds() {
 }
 
 #[test]
-fn test_set_file_time_succeeds() {
+fn test_set_file_time_rejects_an_unknown_handle() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0x8000_0001, 0, 0, 0, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "SetFileTime");
-    assert_eq!(returned, 1, "best-effort success");
-    assert_eq!(state.process.last_error, 0);
+    assert_eq!(returned, 0);
+    assert_eq!(state.process.last_error, 6, "ERROR_INVALID_HANDLE");
 }
 
 #[test]
