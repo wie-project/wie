@@ -519,10 +519,10 @@ impl Emitter {
         // Before the mnemonic match: `movd`, `movq` and `punpckhdq` are SSE's
         // names too.
         if super::mmx::is_mmx(instr) {
-            return self.mmx(instr);
+            return self.mmx(instr, flags_live);
         }
         match instr.mnemonic() {
-            Mnemonic::Nop => {}
+            Mnemonic::Nop | Mnemonic::Reservednop => {}
             // A spinlock turns on this: a fallback here exited every turn.
             Mnemonic::Pause => self.op(asm::YIELD),
             // x86 ordering is already the machine's (`EnTSO`), which lets a
