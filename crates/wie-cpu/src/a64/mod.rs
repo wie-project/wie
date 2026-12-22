@@ -71,11 +71,14 @@ mod sse_ext;
 mod state;
 mod translate;
 mod vector;
-mod vex;
+pub(crate) mod vex;
 mod x87_math;
 mod x87_ops;
 
-pub use translate::{Fetch, PRES, PTMP, TranslateError, Unit, translate, translate_from};
+pub use translate::{
+    Constant, Fetch, PRES, PTMP, Source, TranslateError, Unit, translate, translate_from,
+    translate_shared,
+};
 
 /// Encode an unconditional AArch64 `b #offset` (in 32-bit words), or `None` if
 /// `offset` exceeds the ±128 MiB range. Used to back-patch direct-branch lookup

@@ -82,7 +82,88 @@ pub enum TranslateError {
     OutOfRange(u64),
 }
 
+/// A 64-bit constant in a unit's literal pool.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Constant {
+    Value(u64),
+    /// Virtual address of the vCPU's lookup table.
+    Table,
+    /// Virtual address of the vCPU's page of `ymm` upper halves.
+    YmmHi,
+}
+
+/// The guest bytes a unit was decoded from: every discovered instruction's, the
+/// ones past the word budget too, because the flag analysis read those.
+#[derive(Default)]
+pub struct Source {
+    /// Address and length of each run, in the order `bytes` holds them.
+    runs: Vec<(u64, u32)>,
+    bytes: Vec<u8>,
+    /// An instruction did not decode, which can depend on how many bytes there
+    /// were to read and not only on the ones kept here.
+    partial: bool,
+}
+
+impl Source {
+    fn push(&mut self, ip: u64, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+        let len = bytes.len() as u32;
+        match self.runs.last_mut() {
+            Some((start, run)) if start.wrapping_add(u64::from(*run)) == ip => *run += len,
+            _ => self.runs.push((ip, len)),
+        }
+    }
+
+    /// Whether these bytes decide the unit, so that finding them again is
+    /// reason enough to run its words.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        !self.partial
+    }
+
+    /// Each run of bytes and the guest address it was read from.
+    pub fn runs(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        let mut rest = self.bytes.as_slice();
+        self.runs.iter().map(move |&(at, len)| {
+            let (run, after) = rest.split_at(len as usize);
+            rest = after;
+            (at, run)
+        })
+    }
+
+    /// The address and length of each run, and the bytes of all of them.
+    #[must_use]
+    pub fn parts(&self) -> (&[(u64, u32)], &[u8]) {
+        (&self.runs, &self.bytes)
+    }
+
+    /// The complete source with these [`Self::parts`]. `None` when the runs are
+    /// not as long as the bytes.
+    #[must_use]
+    pub fn from_parts(runs: Vec<(u64, u32)>, bytes: Vec<u8>) -> Option<Self> {
+        let len: u64 = runs.iter().map(|&(_, len)| u64::from(len)).sum();
+        (len == bytes.len() as u64).then_some(Self {
+            runs,
+            bytes,
+            partial: false,
+        })
+    }
+
+    /// Bytes of memory this holds on to.
+    #[must_use]
+    pub fn footprint(&self) -> usize {
+        self.bytes.capacity() + self.runs.capacity() * size_of::<(u64, u32)>()
+    }
+
+    /// Give back what the vectors grew by.
+    pub fn shrink(&mut self) {
+        self.bytes.shrink_to_fit();
+        self.runs.shrink_to_fit();
+    }
+}
+
 /// Code for one unit, to be placed `at` words into the cache.
+#[derive(Default)]
 pub struct Unit {
     pub code: Vec<u32>,
     /// Guest address and cache word offset of every instruction.
@@ -104,9 +185,14 @@ pub struct Unit {
     pub cross_sites: SmallVec<[(u64, usize); 8]>,
     /// `(target_guest_ip, stub_abs_word)` for each direct-branch lookup stub
     /// emitted at the end of this unit. Once `target_guest_ip` is translated,
-    /// overwriting `stub_abs_word` with `b target_word` turns the 10-word
-    /// table probe into a single direct branch.
+    /// overwriting `stub_abs_word` with `b target_word` turns the lookup into a
+    /// single direct branch.
     pub patch_sites: SmallVec<[(u64, usize); 8]>,
+    /// Word offset in `code` of each pool constant that belongs to the vCPU:
+    /// what placing the unit on another one rewrites.
+    pub slot_words: SmallVec<[(usize, Constant); 2]>,
+    /// What the unit was decoded from.
+    pub source: Source,
 }
 
 type GuardFixup = (usize, (Option<u32>, u16));
@@ -115,11 +201,6 @@ pub(super) struct Emitter {
     pub(super) code: Vec<u32>,
     /// Cache word offset of `code[0]`.
     at: usize,
-    /// Virtual address of the lookup table.
-    table: u64,
-    /// Virtual address of this vCPU's `ymm` upper-half page (16 bytes per
-    /// register, in register order).
-    pub(super) ymm_hi: u64,
     /// Branches to patch: index in `code`, guest target.
     fixups: SmallVec<[(usize, u64); 32]>,
     /// Lookup misses to emit out of line: branch index, retry index.
@@ -133,7 +214,7 @@ pub(super) struct Emitter {
     pub(super) exits: SmallVec<[(usize, (u16, u64)); 4]>,
     /// Constants to load from the pool at the end of the unit: the `ldr` site
     /// and the value. One pool word pair per distinct value, never executed.
-    literals: SmallVec<[(usize, u64); 16]>,
+    literals: SmallVec<[(usize, Constant); 16]>,
     /// Whether the instruction currently being emitted has live `PF`/`AF`
     /// shadow flags (set per instruction from `analyze_flags`).
     shadow_is_live: bool,
@@ -191,19 +272,23 @@ pub type Fetch<'a> = dyn Fn(u64, &mut [u8; 15]) -> usize + 'a;
 struct Discovered {
     insns: Vec<(u64, Instruction)>,
     index: HashMap<u64, u32>,
+    source: Source,
 }
 
 /// Decode what is reachable from `entry` by direct control flow and is not
-/// translated yet.
+/// translated yet. A `shared` unit leaves a callee to a unit of its own, which
+/// every caller's vCPU can then find, instead of repeating it in each caller.
 fn discover(
     fetch: &Fetch<'_>,
     entry: u64,
+    shared: bool,
     known: &dyn Fn(u64) -> Option<usize>,
 ) -> Result<Discovered, TranslateError> {
     let limit = unit_limit();
     let mut insns: Vec<(u64, Instruction)> = Vec::with_capacity(limit.min(128));
     let mut index: HashMap<u64, u32> = HashMap::with_capacity(limit.min(128));
     let mut work: SmallVec<[u64; 64]> = smallvec![entry];
+    let mut source = Source::default();
     while let Some(ip) = work.pop() {
         // What is left over is looked up, like any untranslated target.
         if insns.len() == limit {
@@ -222,11 +307,14 @@ fn discover(
             continue;
         };
         let instr = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE).decode();
+        source.push(ip, bytes.get(..instr.len()).unwrap_or(bytes));
+        source.partial |= instr.is_invalid();
         let next = instr.next_ip();
         match instr.flow_control() {
             FlowControl::Next => work.push(next),
             FlowControl::UnconditionalBranch => work.push(instr.near_branch_target()),
             FlowControl::ConditionalBranch => work.extend([instr.near_branch_target(), next]),
+            FlowControl::Call if shared => work.push(next),
             FlowControl::Call => work.extend([instr.near_branch_target(), next]),
             FlowControl::IndirectCall => work.push(next),
             _ => {}
@@ -239,7 +327,11 @@ fn discover(
     for (i, &(ip, _)) in insns.iter().enumerate() {
         index.insert(ip, i as u32);
     }
-    Ok(Discovered { insns, index })
+    Ok(Discovered {
+        insns,
+        index,
+        source,
+    })
 }
 
 impl Emitter {
@@ -286,6 +378,10 @@ impl Emitter {
     }
 
     pub(super) fn literal(&mut self, value: u64, rd: u32) {
+        self.constant(Constant::Value(value), rd);
+    }
+
+    pub(super) fn constant(&mut self, value: Constant, rd: u32) {
         let site = self.code.len();
         self.op(asm::ldr_literal(rd));
         self.literals.push((site, value));
@@ -350,7 +446,7 @@ impl Emitter {
             0,
             TABLE_BITS - 1,
         ));
-        self.literal(self.table, IMM);
+        self.constant(Constant::Table, IMM);
         self.op(asm::add_sub(true, false, false, VALUE, IMM, VALUE, 4));
         self.op(asm::load_pair(IMM, VALUE, VALUE));
         // `eor` + `cbnz` compares without touching the guest flags.
@@ -721,8 +817,8 @@ fn falls_through(instr: &Instruction) -> bool {
 /// vCPU's page of `ymm` upper halves, and `known` gives the cache offset of
 /// instructions translated earlier.
 ///
-/// The cache, table and shadow stack are per-vCPU, so a unit only ever runs on
-/// the vCPU that translated it and a per-slot constant is safe to bake in.
+/// The cache, table and shadow stack are per-vCPU, so this unit only ever runs
+/// on the vCPU that translated it; [`translate_shared`] is the other kind.
 pub fn translate(
     code: &[u8],
     base: u64,
@@ -758,6 +854,8 @@ pub fn translate(
 struct Spec<'a> {
     /// The guest address the unit is entered at.
     entry: u64,
+    /// Emitted by [`translate_shared`].
+    shared: bool,
     /// Cache word offset the unit is placed at.
     at: usize,
     /// Virtual address of the direct-mapped lookup table.
@@ -777,25 +875,62 @@ pub fn translate_from(
     ymm_hi: u64,
     known: &dyn Fn(u64) -> Option<usize>,
 ) -> Result<Unit, TranslateError> {
-    let discovered = discover(fetch, entry, known)?;
-    let liveness = analyze_flags(&discovered.insns, &discovered.index);
+    let discovered = discover(fetch, entry, false, known)?;
     let spec = Spec {
         entry,
+        shared: false,
         at,
         table,
         ymm_hi,
         known,
     };
-    let (unit, refused) = emit_unit(&discovered, &liveness, false, &spec)?;
-    if !refused {
-        return Ok(unit);
+    emit(discovered, &spec)
+}
+
+/// [`translate_from`] for a unit that any vCPU can place anywhere: it names no
+/// other translation, its word offsets count from its own start, its
+/// [`Unit::slot_words`] are still to be filled in, and it is an even number of
+/// words long, so units placed back to back keep their pools aligned.
+///
+/// Discovery ends at the addresses `stop` holds for, the ones the caller has
+/// translated: without that, units repeat each other, which cost three times
+/// what sharing them saves. Another vCPU has other translations, but which
+/// addresses were left out only shapes the unit: each has a stub, and the
+/// engine must link the stub whenever its target has a translation.
+pub fn translate_shared(
+    fetch: &Fetch<'_>,
+    entry: u64,
+    stop: &dyn Fn(u64) -> bool,
+) -> Result<Unit, TranslateError> {
+    let discovered = discover(fetch, entry, true, &|ip| stop(ip).then_some(0))?;
+    let spec = Spec {
+        entry,
+        shared: true,
+        at: 0,
+        table: 0,
+        ymm_hi: 0,
+        known: &|_| None,
+    };
+    let mut unit = emit(discovered, &spec)?;
+    if unit.code.len() % 2 == 1 {
+        unit.code.push(asm::NOP);
     }
+    Ok(unit)
+}
+
+fn emit(discovered: Discovered, spec: &Spec<'_>) -> Result<Unit, TranslateError> {
+    let liveness = analyze_flags(&discovered.insns, &discovered.index);
+    let (mut unit, refused) = emit_unit(&discovered, &liveness, false, spec)?;
     // An instruction this unit hands to the fallback stops the guest with
     // `FLAGS` observable, and the analysis cannot see that coming. Nothing may
     // be dropped, so every write in the unit keeps the record: the unit is
     // exit-heavy by construction anyway, and paying one extra emission for it
     // is cheaper than never being able to trust the record.
-    Ok(emit_unit(&discovered, &liveness, true, &spec)?.0)
+    if refused {
+        unit = emit_unit(&discovered, &liveness, true, spec)?.0;
+    }
+    unit.source = discovered.source;
+    Ok(unit)
 }
 
 /// Try to fuse a register-only `cmp r, 0` / `test r, r` / `test r, #(1<<k)`
@@ -894,8 +1029,6 @@ fn emit_unit(
     let mut e = Emitter {
         code: Vec::with_capacity((insns.len() * 3).min(UNIT_WORDS + 128)),
         at: spec.at,
-        table: spec.table,
-        ymm_hi: spec.ymm_hi,
         fixups: SmallVec::new(),
         misses: SmallVec::new(),
         guards: SmallVec::new(),
@@ -1054,7 +1187,13 @@ fn emit_unit(
             let stub = *stubs.entry(target).or_insert_with(|| {
                 let stub = e.code.len();
                 asm::mov_imm(&mut e.code, ADDR, target);
-                e.lookup(false);
+                if spec.shared {
+                    // The engine links this stub as soon as the target has a
+                    // translation, so the table never knows more than it does.
+                    e.op(super::trap(EXIT_LOOKUP));
+                } else {
+                    e.lookup(false);
+                }
                 stub
             });
             stub as i64
@@ -1113,20 +1252,31 @@ fn emit_unit(
 
     // The pool, last and never fallen into: a literal load is PC-relative and
     // must be 8-byte aligned, so the pool starts on an even word.
+    let mut slot_words = SmallVec::new();
     if !e.literals.is_empty() {
         if e.code.len() % 2 == 1 {
             e.op(asm::NOP);
         }
-        let mut pool: HashMap<u64, usize> = HashMap::new();
+        let mut pool: HashMap<Constant, usize> = HashMap::new();
         for (site, value) in std::mem::take(&mut e.literals) {
             let slot = *pool.entry(value).or_insert_with(|| {
                 let slot = e.code.len();
+                let value = match value {
+                    Constant::Value(value) => value,
+                    Constant::Table => spec.table,
+                    Constant::YmmHi => spec.ymm_hi,
+                };
                 e.op(value as u32);
                 e.op((value >> 32) as u32);
                 slot
             });
             e.patch(site, slot as i64, spec.entry)?;
         }
+        slot_words.extend(
+            [Constant::Table, Constant::YmmHi]
+                .into_iter()
+                .filter_map(|of| pool.get(&of).map(|&slot| (slot, of))),
+        );
     }
 
     let mut entries: Vec<(u64, usize)> = bodies
@@ -1147,6 +1297,8 @@ fn emit_unit(
             code: e.code,
             cross_sites,
             patch_sites,
+            slot_words,
+            source: Source::default(),
         },
         refused,
     ))
@@ -1431,7 +1583,7 @@ mod tests {
             out[..got].copy_from_slice(&from[..got]);
             got
         };
-        let discovered = discover(&fetch, 0, &|_| None).expect("decodes");
+        let discovered = discover(&fetch, 0, false, &|_| None).expect("decodes");
         assert!(live_shadow_flags(&discovered.insns, &discovered.index).contains(&0));
     }
 
@@ -1564,11 +1716,19 @@ mod tests {
     }
 
     #[test]
-    fn vpmaskmov_loads_and_pcmpestri_translate_without_fallback() {
+    fn vpmaskmov_and_pcmpestri_translate_without_fallback() {
         for (name, bytes) in [
             (
+                "vmaskmovps [rbx+r8*4], ymm8, ymm0",
+                &[0xc4, 0xa2, 0x3d, 0x2e, 0x04, 0x83, 0xc3][..],
+            ),
+            (
+                "vpmaskmovq [rcx], xmm2, xmm0",
+                &[0xc4, 0xe2, 0xe9, 0x8e, 0x01, 0xc3],
+            ),
+            (
                 "vpmaskmovd ymm0, ymm2, [rcx]",
-                &[0xc4, 0xe2, 0x6d, 0x8c, 0x01, 0xc3][..],
+                &[0xc4, 0xe2, 0x6d, 0x8c, 0x01, 0xc3],
             ),
             (
                 "vpmaskmovd xmm0, xmm2, [rcx]",
