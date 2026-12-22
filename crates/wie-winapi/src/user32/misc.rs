@@ -56,7 +56,13 @@ fn handle_load_image_like_impl(
         "{api_name}"
     );
 
-    ctx.finish(fake_handle)
+    // `LoadCursor(NULL, IDC_*)`: the handle has to say which shape it is.
+    let handle = if fake_handle == FAKE_CURSOR_HANDLE && instance_handle == 0 {
+        super::stock_cursor_handle(u64::from(resource_id))
+    } else {
+        fake_handle
+    };
+    ctx.finish(handle)
 }
 
 /// Decode a `LoadIcon`/`LoadCursor` name argument into `(resource_id, name)`.
