@@ -91,7 +91,7 @@ pub struct HeapState {
 pub struct FileIoState {
     pub executable_file_size: u64,
     /// Raw main-module file bytes, shared (Arc) — readers only slice them.
-    pub executable_file_bytes: Arc<Vec<u8>>,
+    pub executable_file_bytes: Arc<crate::image_file::ImageFile>,
     pub executable_file_cursor: u64,
     pub next_find_handle: FindFileHandle,
     pub find_handles: Vec<FindHandle>,
@@ -345,10 +345,13 @@ pub struct FileView {
     pub host_id: Option<(u64, u64)>,
     /// File offset of the view's first byte.
     pub offset: u64,
+    /// Length of the view in bytes.
+    pub len: u64,
     /// The view's bytes as the file last saw them. Write-back sends only the
     /// bytes the guest changed since, so it never overwrites file data written
-    /// through a handle in the meantime.
-    pub snapshot: Vec<u8>,
+    /// through a handle in the meantime. `None` for a view mapped without
+    /// `FILE_MAP_WRITE`: nothing in it ever goes back to the file.
+    pub snapshot: Option<Vec<u8>>,
 }
 
 /// One open guest file handle returned by `CreateFile*`.
@@ -396,11 +399,21 @@ pub struct OpenGuestFile {
     /// close path — the CRT's `tmpfile()` leaks a temp file per call without it.
     pub delete_on_close: bool,
 
+    /// Access rights the handle was opened with, as `NtQueryObject` reports
+    /// them: Chromium stops the process when a file it is about to hand out as
+    /// read-only claims to be writable.
+    pub granted_access: u32,
+
     /// The `NUL` device rather than a file: writes are discarded and the size
     /// stays zero, but the handle otherwise behaves like any other
     /// (`ReadFile` at EOF, seekable, closeable). Electron's Node bootstrap
     /// redirects node's stdio here and refuses to start without it.
     pub null_device: bool,
+
+    /// Opened with `FILE_APPEND_DATA` but not `FILE_WRITE_DATA`: every write
+    /// lands at the end of the file, whatever the file pointer says. This is
+    /// how libuv opens Node's `'a'` files.
+    pub append_only: bool,
 
     /// Host identity `(dev, inode)` of the file this handle opened, when it is
     /// host-backed. Two handles are the same file only if these match: a file
@@ -431,6 +444,21 @@ impl OpenGuestFile {
     #[must_use]
     pub fn is_directory(&self) -> bool {
         self.host_path.as_ref().is_some_and(|p| p.is_dir())
+    }
+
+    /// The file's times, as the handle queries report them.
+    #[must_use]
+    pub fn times(&self) -> vfs::FileTimes {
+        self.host_path
+            .as_deref()
+            .map_or_else(vfs::FileTimes::default, vfs::host_file_times)
+    }
+
+    /// The number that names the file on its volume: the host inode, so two
+    /// opens of one file agree. A file with no host backing has only its handle.
+    #[must_use]
+    pub fn file_id(&self) -> u64 {
+        self.host_id.map_or(self.handle, |(_, inode)| inode)
     }
 
     /// `FILE_ATTRIBUTE_*` for the handle, as the handle queries report it.

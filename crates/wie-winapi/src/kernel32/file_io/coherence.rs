@@ -207,9 +207,7 @@ fn refresh_views_except(
         if Some(*va) == skip || !same_file(view.host_id, &view.path, id, path) {
             continue;
         }
-        let view_end = view
-            .offset
-            .saturating_add(u64::try_from(view.snapshot.len())?);
+        let view_end = view.offset.saturating_add(view.len);
         let start = offset.max(view.offset);
         let end = write_end.min(view_end);
         if start >= end {
@@ -221,7 +219,7 @@ fn refresh_views_except(
         engine
             .mem_write(va.saturating_add(u64::try_from(in_view.start)?), bytes)
             .context("failed to refresh a mapped view")?;
-        if let Some(dst) = view.snapshot.get_mut(in_view) {
+        if let Some(dst) = view.snapshot.as_mut().and_then(|old| old.get_mut(in_view)) {
             dst.copy_from_slice(bytes);
         }
     }
@@ -229,12 +227,14 @@ fn refresh_views_except(
 }
 
 /// Remember a view just mapped at `va` so it stays coherent with its file.
+/// `snapshot` holds its bytes when the guest may write through it.
 pub(crate) fn register_view(
     state: &mut WinApiState,
     va: u64,
     path: &str,
     offset: u64,
-    snapshot: Vec<u8>,
+    len: u64,
+    snapshot: Option<Vec<u8>>,
 ) {
     let host_path = host_path_for(state, path);
     let host_id = host_path.as_deref().and_then(host_id_of);
@@ -245,6 +245,7 @@ pub(crate) fn register_view(
             host_path,
             host_id,
             offset,
+            len,
             snapshot,
         },
     );
@@ -269,10 +270,7 @@ pub(crate) fn view_containing(state: &WinApiState, address: u64) -> Option<u64> 
         .file_io
         .file_views
         .iter()
-        .find(|(va, view)| {
-            let len = u64::try_from(view.snapshot.len()).unwrap_or(0);
-            address >= **va && address < va.saturating_add(len)
-        })
+        .find(|(va, view)| address >= **va && address < va.saturating_add(view.len))
         .map(|(va, _)| *va)
 }
 
@@ -311,11 +309,14 @@ pub(crate) fn write_back_view(
     let Some(view) = state.file_io.file_views.get(&va) else {
         return Ok(());
     };
-    let mut current = vec![0_u8; view.snapshot.len()];
+    let Some(snapshot) = &view.snapshot else {
+        return Ok(());
+    };
+    let mut current = vec![0_u8; snapshot.len()];
     engine
         .mem_read(va, &mut current)
         .context("failed to read a mapped view for write-back")?;
-    let runs = changed_runs(&view.snapshot, &current);
+    let runs = changed_runs(snapshot, &current);
     if runs.is_empty() {
         return Ok(());
     }
@@ -351,7 +352,7 @@ pub(crate) fn write_back_view(
         refresh_views_except(engine, state, (host_id, &path), file_offset, data, Some(va))?;
     }
     if let Some(view) = state.file_io.file_views.get_mut(&va) {
-        view.snapshot = current;
+        view.snapshot = Some(current);
     }
     Ok(())
 }
