@@ -29,7 +29,7 @@ use std::sync::Arc;
 use foldhash::{HashMap, HashMapExt};
 use smallvec::{SmallVec, smallvec};
 
-use super::addresses::{Addresses, Dropped};
+use super::addresses::{Dropped, Units};
 use super::store::Template;
 use crate::a64::{branch_word, lookup_trampoline};
 
@@ -66,21 +66,6 @@ impl Write {
     }
 }
 
-/// One unit placed in the cache: every guest address it translated.
-///
-/// A unit is keyed by the address it was entered at, but it holds the words of
-/// its whole body, so the addresses it translated go together: dropping one and
-/// leaving the others reachable leaves the rest of the unit's words running the
-/// bytes the guest has since replaced.
-struct Placed {
-    /// What was placed. Shared with the store and every other guest process that
-    /// has it, so that the addresses of a unit are in memory once.
-    unit: Arc<Template>,
-    /// Its first cache word. A later unit that translates one of its addresses
-    /// again owns that address, and its words say so: they are outside these.
-    at: usize,
-}
-
 /// The pages `[first, end)` touches, as page-aligned addresses.
 fn page_span(first: u64, end: u64) -> impl Iterator<Item = u64> {
     let first = first / PAGE;
@@ -102,12 +87,29 @@ struct Tramp {
     linked: bool,
 }
 
+/// Cache words with a branch, or a stub, of one target.
+type Sites = SmallVec<[u32; 4]>;
+
+/// Take the words of `gone` out of the list of `target`, and the list out of
+/// `sites` with the last one: whether that is so.
+fn forget_sites(sites: &mut HashMap<u64, Sites>, target: u64, gone: &Range<usize>) -> bool {
+    let Some(list) = sites.get_mut(&target) else {
+        return false;
+    };
+    list.retain(|site| !gone.contains(&(*site as usize)));
+    let empty = list.is_empty();
+    if empty {
+        let _empty = sites.remove(&target);
+    }
+    empty
+}
+
 /// Where every translation lives, and every direct branch into one.
 pub(super) struct CodeMap {
-    /// Every guest address that has a translation, and its first word.
-    translated: Addresses,
-    /// Guest page → the ids of the units whose span touches it: what makes a
-    /// range drop take every unit that translated a byte of it.
+    /// Every unit in the cache, and the addresses they translate.
+    units: Units,
+    /// Guest page → the first words of the live units whose span touches it:
+    /// what makes a range drop take every unit that translated a byte of it.
     ///
     /// Keyed by page rather than by entry address, because a unit is reachable
     /// from every page its bytes cover and not only from the page it was
@@ -116,37 +118,17 @@ pub(super) struct CodeMap {
     /// drop it; the entry alone says only where it starts. Each page lists the
     /// units whose bytes are on it, so a drop visits the units of the pages its
     /// range names instead of every unit the cache holds.
-    pages: HashMap<u64, SmallVec<[u64; 4]>>,
-    /// The units the cache holds, by id, each with every address it translated
-    /// and the bytes those translations were read from: what makes a drop take
-    /// a unit whole.
-    placed: HashMap<u64, Placed>,
-    /// Id of the next placement. Two placements of one address are told apart
-    /// by it, and it never repeats.
-    next_unit: u64,
-    /// Per segment, the units whose words it holds and the first of those words,
-    /// in order: the way back from a faulting host instruction to the guest one.
-    /// One outlives its place in the maps, because the words do: a fault in them
-    /// still attributes to the guest instruction that formed them.
-    origins: Vec<Vec<(usize, Arc<Template>)>>,
-    /// Per segment, the ids of the units whose words it holds. A segment's list
-    /// is what `recycle` walks: a placement left in it would drop the live
-    /// translation of the next incarnation of that address.
-    segment_units: Vec<Vec<u64>>,
-    /// Per segment, the guest addresses its own units compiled a direct branch
-    /// into. The branches live in that segment's words, so they go with it and
-    /// this is the list to prune [`Self::sites`] by.
-    cross_targets: Vec<Vec<u64>>,
-    /// Lookup stubs waiting for a target, keyed by it:
-    /// `target_ip -> [(stub word, the stub's segment)]`. Back-patched to
+    pages: HashMap<u64, Vec<u32>>,
+    /// Lookup stubs waiting for a target, keyed by it. Back-patched to
     /// `b target_word` as soon as the target is translated.
-    patch_sites: HashMap<u64, SmallVec<[(usize, usize); 4]>>,
-    /// Per segment, the targets its own lookup stubs wait for: what to prune
-    /// [`Self::patch_sites`] by, instead of asking every pending target.
-    stub_targets: Vec<Vec<u64>>,
-    /// The inverse: `target_ip -> [(branch word, the segment that owns it)]`.
-    /// Taking a target's words away means visiting exactly its callers.
-    sites: HashMap<u64, SmallVec<[(usize, usize); 4]>>,
+    patch_sites: HashMap<u64, Sites>,
+    /// The words that branch straight into a target, keyed by it. Taking a
+    /// target's words away means visiting exactly its callers.
+    ///
+    /// A word is in this map or in [`Self::patch_sites`] from when its unit is
+    /// placed until its segment is taken away, and is a stub of that unit, so
+    /// the units of a segment say what to prune from both.
+    sites: HashMap<u64, Sites>,
     /// Re-lookup trampolines, one per target whose words went away while a
     /// caller still branched into them.
     tramps: HashMap<u64, Tramp>,
@@ -156,6 +138,7 @@ pub(super) struct CodeMap {
     /// First word of the trampoline region, and its length.
     tramp_base: usize,
     tramp_limit: usize,
+    segments: usize,
     segment_words: usize,
     /// The segment being filled, and how many of its words are.
     filling: usize,
@@ -198,21 +181,16 @@ impl CodeMap {
     /// trampolines above them.
     pub(super) fn with_parts(segment_words: usize, segments: usize, tramp: usize) -> Self {
         Self {
-            translated: Addresses::default(),
+            units: Units::new(segment_words, segments),
             pages: HashMap::new(),
-            placed: HashMap::new(),
-            next_unit: 0,
-            origins: vec![Vec::new(); segments],
-            segment_units: vec![Vec::new(); segments],
-            cross_targets: vec![Vec::new(); segments],
             patch_sites: HashMap::new(),
-            stub_targets: vec![Vec::new(); segments],
             sites: HashMap::new(),
             tramps: HashMap::new(),
             tramp_used: 0,
             tramp_touched: 0,
             tramp_base: segment_words * segments,
             tramp_limit: tramp,
+            segments,
             segment_words,
             filling: 0,
             used: 0,
@@ -224,12 +202,12 @@ impl CodeMap {
     /// Translations the cache holds.
     #[cfg(test)]
     pub(super) fn resident(&self) -> usize {
-        self.translated.resident()
+        self.units.resident()
     }
 
     /// Units the cache holds, each counted once however many addresses it has.
     pub(super) fn units(&self) -> usize {
-        self.placed.len()
+        self.units.len()
     }
 
     /// The word the next unit goes to.
@@ -246,45 +224,50 @@ impl CodeMap {
     /// Heap bytes the maps take, near enough. The units themselves are shared
     /// and count as the store's.
     pub(super) fn footprint(&self) -> usize {
-        let placed = self.placed.capacity() * size_of::<(u64, Placed)>();
-        let origins: usize = self.origins.iter().map(Vec::capacity).sum();
-        self.translated.footprint() + placed + origins * size_of::<(usize, Arc<Template>)>()
+        let spilled = |sites: &HashMap<u64, Sites>| -> usize {
+            let lists = sites.values().filter(|list| list.spilled());
+            lists.map(|list| list.capacity() * size_of::<u32>()).sum()
+        };
+        let pages: usize = self.pages.values().map(Vec::capacity).sum();
+        self.units.footprint()
+            + self.pages.capacity() * size_of::<(u64, Vec<u32>)>()
+            + pages * size_of::<u32>()
+            + (self.sites.capacity() + self.patch_sites.capacity()) * size_of::<(u64, Sites)>()
+            + spilled(&self.sites)
+            + spilled(&self.patch_sites)
+            + self.tramps.capacity() * size_of::<(u64, Tramp)>()
     }
 
     /// First word of the translation of `ip`, if it has one.
     pub(super) fn word_of(&self, ip: u64) -> Option<usize> {
-        self.translated.word(ip)
+        self.units.word(ip)
     }
 
     /// Which addresses of the [`super::addresses::BYTES`] around `ip` are translated.
     pub(super) fn neighbours(&self, ip: u64) -> u64 {
-        self.translated.neighbours(ip)
+        self.units.neighbours(ip)
     }
 
     /// Guest instructions in the unit entered at `ip`, if it is translated.
     pub(super) fn instructions_at(&self, ip: u64) -> Option<usize> {
-        let (_, unit) = self.unit_at(self.translated.word(ip)?)?;
-        Some(unit.instructions())
+        let held = self.units.at_word(self.units.word(ip)?)?;
+        Some(held.unit.instructions())
     }
 
-    /// The unit whose words `word` is among, and the first of them.
-    fn unit_at(&self, word: usize) -> Option<&(usize, Arc<Template>)> {
-        let seg = self.origins.get(word / self.segment_words.max(1))?;
-        seg.get(seg.partition_point(|&(at, _)| at <= word).checked_sub(1)?)
-    }
-
-    /// Guest address of the translation covering `word`.
+    /// Guest address of the translation covering `word`: the way back from a
+    /// faulting host instruction to the guest one. A dropped unit answers too,
+    /// because its words are still there.
     pub(super) fn origin(&self, word: usize) -> Option<u64> {
-        let (at, unit) = self.unit_at(word)?;
-        Some(unit.origin(word - at)?.1)
+        let held = self.units.at_word(word)?;
+        Some(held.unit.origin(word - held.at)?.1)
     }
 
     /// Guest address whose translation *starts* at `word`: the vCPU standing
     /// there has run none of that instruction yet. `None` mid-instruction.
     pub(super) fn instruction_start(&self, word: usize) -> Option<u64> {
-        let (at, unit) = self.unit_at(word)?;
-        let (start, ip) = unit.origin(word - at)?;
-        (at + start == word).then_some(ip)
+        let held = self.units.at_word(word)?;
+        let (start, ip) = held.unit.origin(word - held.at)?;
+        (held.at + start == word).then_some(ip)
     }
 
     /// Whether `words` fit behind the cursor.
@@ -308,7 +291,7 @@ impl CodeMap {
         // `cpp_threads` with a two-unit cache. Dropping everything at least
         // keeps two units alive.
         if words * 2 <= self.segment_words {
-            let next = (self.filling + 1) % self.segment_units.len();
+            let next = (self.filling + 1) % self.segments;
             if let Some((addresses, writes)) = self.retire_segment(next) {
                 return Some(Taken {
                     addresses: Some(addresses),
@@ -345,8 +328,10 @@ impl CodeMap {
     /// No vCPU stands in the retired words any more: they are free.
     pub(super) fn reuse(&mut self) {
         match self.retired.take() {
-            Some(Retired::Segment) => self.origins[self.filling].clear(),
-            Some(Retired::Everything) => self.origins.iter_mut().for_each(Vec::clear),
+            Some(Retired::Segment) => self.units.free_segment(self.filling),
+            Some(Retired::Everything) => {
+                (0..self.segments).for_each(|segment| self.units.free_segment(segment));
+            }
             None => {}
         }
     }
@@ -354,40 +339,37 @@ impl CodeMap {
     /// Record `unit` as placed at `at`, and patch every stub and trampoline that
     /// was waiting for one of its addresses.
     pub(super) fn insert(&mut self, at: usize, unit: &Arc<Template>) -> Vec<Write> {
-        let seg = (at / self.segment_words).min(self.segment_units.len() - 1);
-        let id = self.next_unit;
-        self.next_unit = self.next_unit.saturating_add(1);
+        let seg = (at / self.segment_words).min(self.segments - 1);
         let mut writes = Vec::new();
         let end = at + unit.code().len();
         (self.filling, self.used) = (seg, end - seg * self.segment_words);
         self.touched = self.touched.max(end);
         for (target, stub) in unit.stubs(at) {
             // The unit was emitted without asking what this cache holds.
-            if let Some(word) = self.translated.word(target)
+            if let Some(word) = self.units.word(target)
                 && let Some(branch) = branch_word(word as i64 - stub as i64)
             {
                 writes.push(Write::word(stub, branch));
-                self.sites.entry(target).or_default().push((stub, seg));
-                self.cross_targets[seg].push(target);
+                self.sites.entry(target).or_default().push(stub as u32);
                 continue;
             }
-            self.stub_targets[seg].push(target);
-            self.translated.set_awaited(target);
+            self.units.set_awaited(target);
             self.patch_sites
                 .entry(target)
                 .or_default()
-                .push((stub, seg));
+                .push(stub as u32);
         }
-        let mut awaited: SmallVec<[(u64, usize); 8]> = SmallVec::new();
-        self.translated
-            .place(unit.entries(at), |ip, word| awaited.push((ip, word)));
-        for (ip, word) in awaited {
-            if let Some(sites) = self.patch_sites.remove(&ip) {
-                for (stub, stub_seg) in sites {
-                    if let Some(branch) = branch_word(word as i64 - stub as i64) {
-                        writes.push(Write::word(stub, branch));
-                        self.sites.entry(ip).or_default().push((stub, stub_seg));
-                        self.cross_targets[stub_seg].push(ip);
+        let mut awaited: SmallVec<[u64; 8]> = SmallVec::new();
+        self.units.place(at, unit, |ip| awaited.push(ip));
+        for ip in awaited {
+            let Some(word) = unit.word(ip).map(|word| at + word) else {
+                continue;
+            };
+            if let Some(stubs) = self.patch_sites.remove(&ip) {
+                for stub in stubs {
+                    if let Some(branch) = branch_word(word as i64 - i64::from(stub)) {
+                        writes.push(Write::word(stub as usize, branch));
+                        self.sites.entry(ip).or_default().push(stub);
                     }
                 }
             }
@@ -401,16 +383,9 @@ impl CodeMap {
                 writes.push(Write::word(tramp.at, branch));
             }
         }
-        self.origins[seg].push((at, Arc::clone(unit)));
-        let placed = Placed {
-            unit: Arc::clone(unit),
-            at,
-        };
-        self.placed.insert(id, placed);
-        self.segment_units[seg].push(id);
         let (first, end) = unit.span();
         for page in page_span(first, end) {
-            self.pages.entry(page).or_default().push(id);
+            self.pages.entry(page).or_default().push(at as u32);
         }
         writes
     }
@@ -430,8 +405,8 @@ impl CodeMap {
     }
 
     /// Take the branches into the units just dropped off their words: `dropped`
-    /// has no translation now, and `moved` was translated again by a later unit,
-    /// which may have gone with them. Returns both, in address order.
+    /// has no translation now, and `moved` was translated by another unit too, which
+    /// may have gone with them. Returns both, in address order.
     ///
     /// `None` as [`Self::drop_range`].
     fn repair(
@@ -445,7 +420,7 @@ impl CodeMap {
         }
         moved.sort_unstable();
         moved.dedup();
-        moved.retain(|&ip| self.translated.word(ip).is_some());
+        moved.retain(|&ip| self.units.word(ip).is_some());
         for &ip in &moved {
             writes.extend(self.relink(ip)?);
         }
@@ -469,82 +444,69 @@ impl CodeMap {
     /// The units go whole, and the words stay in the cache: only
     /// [`Self::reuse`] hands words back, so until
     /// then a fault in a word of a dropped unit must still name the guest
-    /// instruction it formed — which is why the `origins` entries stay too.
+    /// instruction it formed.
     fn drop_translations(&mut self, start: u64, end: u64, moved: &mut Vec<u64>) -> Vec<u64> {
         if start >= end {
             return Vec::new();
         }
-        let mut units: SmallVec<[u64; 8]> = SmallVec::new();
         let first = start / PAGE;
         let last = end.saturating_sub(1) / PAGE;
         // Two ways to find what overlaps, and the cheaper one wins: the units of
         // the pages the range names, or a pass over every unit the cache holds.
         // A `FlushInstructionCache(0, 0)`-shaped range names more pages than any
         // cache has units.
-        if last.saturating_sub(first) >= self.placed.len() as u64 {
-            units.extend(
-                self.placed
-                    .iter()
-                    .filter(|(_, placed)| overlaps(placed.unit.span(), start, end))
-                    .map(|(&id, _)| id),
-            );
-        } else {
-            for page in page_span(start, end) {
-                let Some(ids) = self.pages.get(&page) else {
-                    continue;
-                };
-                // A page's list is a superset: a unit registered on it may have
-                // no bytes inside the range at all, and dropping it would be a
+        let mut units: SmallVec<[usize; 8]> =
+            if last.saturating_sub(first) >= self.units.len() as u64 {
+                let live = self.units.iter_live();
+                live.filter(|held| overlaps(held.unit.span(), start, end))
+                    .map(|held| held.at)
+                    .collect()
+            } else {
+                // A page's list is a superset: a unit registered on it may have no
+                // bytes inside the range at all, and dropping it would be a
                 // re-translation nobody asked for.
-                units.extend(ids.iter().copied().filter(|id| {
-                    self.placed
-                        .get(id)
-                        .is_some_and(|placed| overlaps(placed.unit.span(), start, end))
-                }));
-            }
-        }
+                page_span(start, end)
+                    .filter_map(|page| self.pages.get(&page))
+                    .flatten()
+                    .map(|&at| at as usize)
+                    .filter(|&at| {
+                        let unit = self.units.get(at);
+                        unit.is_some_and(|unit| overlaps(unit.span(), start, end))
+                    })
+                    .collect()
+            };
         units.sort_unstable();
         units.dedup();
         let mut dropped = Vec::new();
-        for id in units {
-            dropped.extend(self.drop_unit(id, moved));
+        for at in units {
+            self.drop_unit(at, &mut dropped, moved);
         }
         dropped.sort_unstable();
         dropped
     }
 
-    /// Take every address the placement `id` still owns out of the maps, and the
-    /// placement out of the page index with them.
+    /// Take the unit at word `at` out of the maps: the addresses that have no
+    /// translation now go to `dropped`.
     ///
-    /// An address a later placement owns is left to it: the unit whose words
-    /// went may not take down the translation that replaced it. It is added to
-    /// `moved`, because a branch or a lookup slot made before that placement
-    /// still names these words.
-    fn drop_unit(&mut self, id: u64, moved: &mut Vec<u64>) -> Vec<u64> {
-        let Some(Placed { unit, at }) = self.placed.remove(&id) else {
-            return Vec::new();
+    /// An address another unit translates too is left to that one, and goes to
+    /// `moved`: a branch or a lookup slot may still name the words of this one.
+    fn drop_unit(&mut self, at: usize, dropped: &mut Vec<u64>, moved: &mut Vec<u64>) {
+        let gone = self.units.drop_unit(at, |ip, what| match what {
+            Dropped::Gone => dropped.push(ip),
+            Dropped::Moved => moved.push(ip),
+        });
+        let Some(unit) = gone else {
+            return;
         };
         let (first, end) = unit.span();
         for page in page_span(first, end) {
-            let empty = match self.pages.get_mut(&page) {
-                Some(ids) => {
-                    ids.retain(|&mut unit| unit != id);
-                    ids.is_empty()
+            if let Some(units) = self.pages.get_mut(&page) {
+                units.retain(|&other| other as usize != at);
+                if units.is_empty() {
+                    let _empty = self.pages.remove(&page);
                 }
-                None => false,
-            };
-            if empty {
-                self.pages.remove(&page);
             }
         }
-        let mut dropped = Vec::with_capacity(unit.instructions());
-        let ips = unit.entries(at).map(|(ip, _)| ip);
-        self.translated
-            .drop_unit(ips, at..at + unit.code().len(), |ip, what| match what {
-                Dropped::Gone => dropped.push(ip),
-                Dropped::Moved => moved.push(ip),
-            });
-        dropped
     }
 
     /// Take away what segment `next` holds, pointing every surviving branch into
@@ -552,71 +514,50 @@ impl CodeMap {
     ///
     /// `None` as [`Self::drop_range`].
     fn retire_segment(&mut self, next: usize) -> Option<(Vec<u64>, Vec<Write>)> {
+        let words = next * self.segment_words..(next + 1) * self.segment_words;
         // This segment's own branches go with its words, so its callers are no
         // longer callers at all — and they are pruned first, so the addresses
-        // below are repaired only for callers that survive.
-        for target in std::mem::take(&mut self.cross_targets[next]) {
-            let mut empty = false;
-            if let Some(list) = self.sites.get_mut(&target) {
-                list.retain(|&mut (_, seg)| seg != next);
-                empty = list.is_empty();
-            }
-            if empty {
-                self.sites.remove(&target);
-            }
+        // below are repaired only for callers that survive. The units that were
+        // dropped before still had theirs.
+        let stubs: Vec<u64> = self
+            .units
+            .in_segment(next)
+            .iter()
+            .flat_map(|held| held.unit.stubs(held.at).map(|(target, _)| target))
+            .collect();
+        for &target in &stubs {
+            let _last = forget_sites(&mut self.sites, target, &words);
         }
-        // Only the placements that still live here: an address dropped from this
-        // segment's words and translated again elsewhere is owned by the newer
-        // placement, and recycling the stale one would take a live translation
-        // away — the words it names are not the words being reused.
-        let ids = std::mem::take(&mut self.segment_units[next]);
         let mut recycled = Vec::new();
         let mut moved = Vec::new();
-        for id in ids {
-            recycled.extend(self.drop_unit(id, &mut moved));
+        for at in self.units.live_in(next) {
+            self.drop_unit(at, &mut recycled, &mut moved);
         }
         let (recycled, writes) = self.repair(recycled, moved)?;
         // A stub whose segment is gone can never be patched: its caller went
         // with it.
-        for target in std::mem::take(&mut self.stub_targets[next]) {
-            let mut empty = false;
-            if let Some(list) = self.patch_sites.get_mut(&target) {
-                list.retain(|&mut (_, seg)| seg != next);
-                empty = list.is_empty();
-            }
-            if empty {
-                self.patch_sites.remove(&target);
-                if self.tramps.get(&target).is_none_or(|tramp| tramp.linked) {
-                    self.translated.clear_awaited(target);
-                }
+        for target in stubs {
+            if forget_sites(&mut self.patch_sites, target, &words)
+                && self.tramps.get(&target).is_none_or(|tramp| tramp.linked)
+            {
+                self.units.clear_awaited(target);
             }
         }
         (self.filling, self.used) = (next, 0);
-        self.retired = (!self.origins[next].is_empty()).then_some(Retired::Segment);
+        self.retired = (!self.units.in_segment(next).is_empty()).then_some(Retired::Segment);
         Some((recycled, writes))
     }
 
     /// Take every translation away and rewind the cache.
     pub(super) fn retire_all(&mut self) {
-        self.translated.clear();
+        self.units.drop_all();
         self.pages.clear();
-        self.placed.clear();
-        self.next_unit = 0;
-        for list in &mut self.segment_units {
-            list.clear();
-        }
-        for list in &mut self.cross_targets {
-            list.clear();
-        }
         self.patch_sites.clear();
-        for list in &mut self.stub_targets {
-            list.clear();
-        }
         self.sites.clear();
         self.tramps.clear();
         self.tramp_used = 0;
         (self.filling, self.used) = (0, 0);
-        if self.origins.iter().any(|list| !list.is_empty()) {
+        if (0..self.segments).any(|segment| !self.units.in_segment(segment).is_empty()) {
             self.retired = Some(Retired::Everything);
         }
     }
@@ -632,7 +573,7 @@ impl CodeMap {
             && tramp.linked
         {
             tramp.linked = false;
-            self.translated.set_awaited(ip);
+            self.units.set_awaited(ip);
             writes.push(Write::word(tramp.at, branch_word(1)?));
         }
         let Some(sites) = self.sites.remove(&ip) else {
@@ -640,8 +581,9 @@ impl CodeMap {
         };
         let (at, fresh) = self.trampoline(ip)?;
         writes.extend(fresh);
-        for (site, _) in sites {
-            writes.push(Write::word(site, branch_word(at as i64 - site as i64)?));
+        for site in sites {
+            let branch = branch_word(at as i64 - i64::from(site))?;
+            writes.push(Write::word(site as usize, branch));
         }
         Some(writes)
     }
@@ -650,11 +592,12 @@ impl CodeMap {
     /// its live translation: some were linked to an older placement whose words
     /// are being reused. `None` when a branch cannot reach.
     fn relink(&mut self, ip: u64) -> Option<Vec<Write>> {
-        let word = self.translated.word(ip)?;
+        let word = self.units.word(ip)?;
         let mut writes = Vec::new();
         if let Some(sites) = self.sites.get(&ip) {
-            for &(site, _) in sites {
-                writes.push(Write::word(site, branch_word(word as i64 - site as i64)?));
+            for &site in sites {
+                let branch = branch_word(word as i64 - i64::from(site))?;
+                writes.push(Write::word(site as usize, branch));
             }
         }
         if let Some(tramp) = self.tramps.get_mut(&ip)
@@ -683,7 +626,7 @@ impl CodeMap {
         let words = lookup_trampoline(ip);
         debug_assert!(words.len() <= TRAMP_SLOT, "trampoline overruns its slot");
         self.tramps.insert(ip, Tramp { at, linked: false });
-        self.translated.set_awaited(ip);
+        self.units.set_awaited(ip);
         Some((at, Some(Write { at, words })))
     }
 }
@@ -701,13 +644,12 @@ mod tests {
     use crate::a64::Unit;
 
     impl CodeMap {
-        /// Place a unit given with the words it has at `at`, whose
-        /// `cross_sites` are branches that were linked before.
-        fn place(&mut self, at: usize, unit: Unit) -> Vec<Write> {
-            let seg = at / self.segment_words;
-            for &(target, site) in &unit.cross_sites {
-                self.sites.entry(target).or_default().push((site, seg));
-                self.cross_targets[seg].push(target);
+        /// Place a unit given with the words it has at `at`. Its `cross_sites`
+        /// are stubs whose targets are translated.
+        fn place(&mut self, at: usize, mut unit: Unit) -> Vec<Write> {
+            for (target, site) in std::mem::take(&mut unit.cross_sites) {
+                assert!(self.word_of(target).is_some());
+                unit.patch_sites.push((target, site));
             }
             self.insert(at, &Arc::new(Template::at(at, unit)))
         }
@@ -718,7 +660,7 @@ mod tests {
 
         /// The segment [`Self::make_room`] takes next.
         fn recycling(&self) -> usize {
-            (self.filling + 1) % self.segment_units.len()
+            (self.filling + 1) % self.segments
         }
 
         /// Take segment `next` away and hand its words out again.
@@ -827,7 +769,7 @@ mod tests {
         );
         assert_eq!(
             map.pages[&0x2000].as_slice(),
-            [3],
+            [12],
             "the other page is its own"
         );
         // The words themselves stay in the cache, so their `origins` entries
@@ -913,10 +855,10 @@ mod tests {
         );
         assert_eq!(
             map.pages[&0x1000].as_slice(),
-            [2],
+            [8],
             "the span left the first page"
         );
-        assert_eq!(map.pages[&0x2000].as_slice(), [1], "and the second");
+        assert_eq!(map.pages[&0x2000].as_slice(), [4], "and the second");
     }
 
     /// Every page a unit spans reaches it, not just the first and the last: a
@@ -1089,14 +1031,14 @@ mod tests {
         map.drop_translations(0x1000, 0x1010, &mut Vec::new());
         assert_eq!(
             map.pages[&0x1000].as_slice(),
-            [1, 2],
-            "id 0 went with the drop"
+            [4, 8],
+            "the unit at word 0 went with the drop"
         );
         map.place(16, unit(4, &[(0x1000, 16)], &[], &[]));
         assert_eq!(
             map.pages[&0x1000].as_slice(),
-            [1, 2, 4],
-            "a fresh id, at the new word"
+            [4, 8, 16],
+            "it is at the new word"
         );
         assert_eq!(map.resident(), 4);
 
@@ -1105,14 +1047,14 @@ mod tests {
         // an evict hands words back.
         let all = map.drop_translations(0, u64::MAX, &mut Vec::new());
         assert_eq!(all.len(), 4);
-        assert!(map.translated.is_empty(), "nor a chunk of addresses");
+        assert!(map.units.is_empty(), "nor a chunk of addresses");
         assert!(map.pages.is_empty());
-        assert!(map.placed.is_empty());
-        assert_eq!(
-            map.origins.iter().map(Vec::len).sum::<usize>(),
-            5,
-            "every placed word keeps its origin"
-        );
+        for word in 0..5 {
+            assert!(
+                map.origin(word * 4).is_some(),
+                "every placed word keeps its origin"
+            );
+        }
     }
 
     /// An instruction that emits no words leaves its address on the word the
@@ -1288,8 +1230,8 @@ mod tests {
         assert!(map.patch_sites.is_empty());
         assert_eq!(
             map.sites[&0x2000].as_slice(),
-            [(2, 0)],
-            "the patched stub is a branch site of the segment that holds it"
+            [2],
+            "the patched stub is a branch site"
         );
 
         // Dropping the target points the stub at a trampoline, not into the
