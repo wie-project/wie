@@ -356,6 +356,106 @@ for level in (0,1,2,5,31):
 case("pushfw",["pushfw","pop ax"]) 
 case("popfw",["and eax,0x8d5","push ax","popfw"],"ALL | PF_AF")
 
+# The rest of MMX: register, itself, and memory at an odd address.
+mm_show=["movq [rsi+16],mm0","movq [rsi+24],mm1","emms"]
+def mmx(name, body): case(f"mmx {name}",load+body+mm_show)
+for op in ("paddb paddw paddd paddq psubb psubw psubd psubq paddsb paddsw paddusb paddusw psubsb psubsw psubusb psubusw "
+    "pcmpeqb pcmpeqw pcmpeqd pcmpgtb pcmpgtw pcmpgtd pand pandn por pxor pmullw pmulhw pmulhuw pmuludq pmaddwd pavgb pavgw pminub pmaxub pminsw pmaxsw psadbw "
+    "punpcklbw punpcklwd punpckldq punpckhbw punpckhwd punpckhdq packsswb packssdw packuswb "
+    "pshufb phaddw phaddd phaddsw phsubw phsubd phsubsw psignb psignw psignd pmaddubsw pmulhrsw pabsb pabsw pabsd").split():
+    size="DWORD" if op.startswith("punpckl") else "QWORD"
+    mmx(op,[f"{op} mm0,mm1"]); mmx(f"{op} itself",[f"{op} mm0,mm0"]); mmx(f"{op} memory",[f"{op} mm1,{size} PTR [rsi+33]"])
+for op in "psllw pslld psllq psrlw psrld psrlq psraw psrad".split():
+    for count in (0,3,15,16,33,64): mmx(f"{op} {count}",[f"{op} mm0,{count}"])
+    mmx(f"{op} by register",["and eax,0x47","movd mm1,eax",f"{op} mm0,mm1"]); mmx(f"{op} by memory",[f"{op} mm0,QWORD PTR [rsi+33]"])
+for imm in (0,0x1b,0xe4,0x93): mmx(f"pshufw {imm}",[f"pshufw mm0,mm1,{imm}"]); mmx(f"pshufw {imm} memory",[f"pshufw mm1,QWORD PTR [rsi+33],{imm}"])
+for imm in (0,3,8,11,16,200): mmx(f"palignr {imm}",[f"palignr mm0,mm1,{imm}"]); mmx(f"palignr {imm} itself",[f"palignr mm0,mm0,{imm}"])
+for imm in (0,1,3,6): mmx(f"pextrw {imm}",[f"pextrw eax,mm1,{imm}"]); mmx(f"pinsrw {imm}",[f"pinsrw mm0,ecx,{imm}"]); mmx(f"pinsrw {imm} memory",[f"pinsrw mm0,WORD PTR [rsi+33],{imm}"])
+for body in ("pmovmskb eax,mm1","movq2dq xmm0,mm1","movdq2q mm0,xmm1","movntq QWORD PTR [rsi+40],mm1","cvtpi2ps xmm0,mm1","cvtpi2ps xmm0,QWORD PTR [rsi+8]","cvtpi2pd xmm0,mm1","cvtpi2pd xmm0,QWORD PTR [rsi+8]"):
+    mmx(body,[body])
+for op in ("cvtps2pi","cvttps2pi","cvtpd2pi","cvttpd2pi"):
+    # Floats of a plausible size: raw bits are nearly always out of range.
+    mem="[rsi+0x40]"
+    for label,scale in (("small",[]),("raw",None)):
+        if scale is None: body=[f"{op} mm0,xmm1",f"{op} mm1,{'XMMWORD' if 'pd' in op else 'QWORD'} PTR {mem}"]
+        else: body=["cvtdq2pd xmm1,xmm1","divpd xmm1,[rsi+0x80]"] if "pd" in op else ["cvtdq2ps xmm1,xmm1","divps xmm1,[rsi+0x80]"]; body+= [f"{op} mm0,xmm1"]
+        mmx(f"{op} {label}",body)
+def masked(name, body): case(name,["and edi,0","mov rdi,rsi","add rdi,41"]+body)
+masked("mmx maskmovq",load+["maskmovq mm0,mm1"]+mm_show); masked("maskmovdqu",["maskmovdqu xmm1,xmm2"]); masked("vmaskmovdqu",["vmaskmovdqu xmm2,xmm1"])
+masked("maskmovdqu 67",["bts rdi,40",".byte 0x67","maskmovdqu xmm1,xmm2"])
+
+# AVX, AVX2, SSE4 and SHA forms outside the lane-wise table above.
+def lane(m, body=None, flags=NO_FLAGS): case(m,[m] if body is None else body,flags)
+def three_way(m, regs=("xmm","ymm"), tail="", size=None):
+    for r in regs:
+        mem=f"[rsi+{33 if size is None else size}]"
+        for ops in (f"{r}0,{r}1,{r}2",f"{r}0,{r}0,{r}1",f"{r}0,{r}1,{r}0",f"{r}9,{r}7,{r}9",f"{r}3,{r}1,{mem}"): lane(f"{m} {ops}{tail}")
+for m in ("vpermd","vpermps"): three_way(m,("ymm",))
+for m in ("vpermilps","vpermilpd"):
+    three_way(m)
+    for r in ("xmm","ymm"):
+        for imm in (0,0x1b,0x4e,0xe5,5,10): lane(f"{m} {r}0,{r}1,{imm}"); lane(f"{m} {r}1,{r}1,{imm}"); lane(f"{m} {r}3,[rsi+33],{imm}")
+for imm in (0,0x5a,0xa5,0xff,0x31):
+    three_way("vpblendd",tail=f",{imm}"); three_way("vblendps",("ymm",),f",{imm}"); three_way("vblendpd",("ymm",),f",{imm&15}")
+for imm in range(8,32):
+    for m in ("vcmpps","vcmppd"): three_way(m,("xmm",) if imm%3 else ("ymm",),f",{imm}")
+    lane(f"vcmpss xmm0,xmm1,xmm2,{imm}"); lane(f"vcmpsd xmm0,xmm1,xmm2,{imm}"); lane(f"vcmpss xmm3,xmm1,DWORD PTR [rsi+33],{imm}"); lane(f"vcmpsd xmm3,xmm1,QWORD PTR [rsi+33],{imm}")
+for m in "vpsllw vpslld vpsllq vpsrlw vpsrld vpsrlq vpsraw vpsrad".split():
+    lane(f"{m} ymm0,ymm1,XMMWORD PTR [rsi+33]"); lane(f"{m} ymm1,ymm1,XMMWORD PTR [rsi+33]")
+    case(f"{m} ymm0,ymm1,small count in memory",["and eax,0x47","mov [rsi+0x40],rax",f"{m} ymm0,ymm1,XMMWORD PTR [rsi+0x40]"])
+    # Past the lane width, with a low byte that is not.
+    case(f"{m[1:]} xmm0 by a wide count",["and eax,0x707","movd xmm1,eax",f"{m[1:]} xmm0,xmm1"])
+for m in ("vcvtps2pd","vcvtdq2pd"): lane(f"{m} ymm0,xmm1"); lane(f"{m} ymm1,xmm1"); lane(f"{m} ymm3,XMMWORD PTR [rsi+33]")
+for r,x,mem in (("xmm","xmm","QWORD"),("ymm","xmm","XMMWORD")):
+    lane(f"vcvtph2ps {r}0,{x}1"); lane(f"vcvtph2ps {r}1,{x}1"); lane(f"vcvtph2ps {r}3,{mem} PTR [rsi+33]")
+    for imm in range(5):
+        # Singles in the range of halves, and raw ones.
+        body=[f"vcvtph2ps {r}1,{x}2",f"vmulps {r}1,{r}1,[rsi+0x80]",f"vcvtps2ph xmm0,{r}1,{imm}"]
+        case(f"vcvtps2ph {r} {imm}",body); lane(f"vcvtps2ph xmm0,{r}1,{imm}"); lane(f"vcvtps2ph {mem} PTR [rsi+33],{r}2,{imm}")
+for m in ("vmovmskps","vmovmskpd"): lane(f"{m} eax,ymm1"); lane(f"{m} ecx,ymm0")
+for m in ("vtestps","vtestpd"):
+    for r in ("xmm","ymm"): lane(f"{m} {r}0,{r}1",None,ALL); lane(f"{m} {r}1,{r}1",None,ALL); lane(f"{m} {r}1,[rsi+33]",None,ALL)
+    lane(f"{m} ymm all signs",["vpcmpeqd ymm2,ymm2,ymm2",f"{m} ymm2,ymm1",f"{m} ymm1,ymm2"],ALL)
+for m in ("vaesenc","vaesenclast","vaesdec","vaesdeclast"): three_way(m,("ymm",))
+for r in ("xmm","ymm"):
+    lane(f"vmovddup {r}0,{r}1"); lane(f"vmovddup {r}1,{r}1"); lane(f"vmovntdqa {r}3,[rsi+32]")
+    for m in ("vrcpps","vrsqrtps"): lane(f"{m} {r}0,{r}1"); lane(f"{m} {r}3,[rsi+33]")
+lane("vmovddup xmm3,QWORD PTR [rsi+33]"); lane("vmovddup ymm3,[rsi+33]"); lane("movntdqa xmm3,[rsi+32]")
+for m in ("vrcpss","vrsqrtss"): lane(f"{m} xmm0,xmm1,xmm2"); lane(f"{m} xmm0,xmm1,xmm0"); lane(f"{m} xmm3,xmm1,DWORD PTR [rsi+33]")
+for imm in (0xff,0x71,0x3c,0xf0,0x0f,0x95):
+    three_way("vdpps",tail=f",{imm}"); three_way("vdppd",("xmm",),f",{imm}")
+    for m in ("dpps","dppd"): lane(f"{m} xmm0,xmm1,{imm}"); lane(f"{m} xmm0,xmm0,{imm}"); lane(f"{m} xmm3,[rsi+32],{imm}")
+for imm in (0,1,2,3,4,7,0x15,0x2a,0x3f):
+    three_way("vmpsadbw",tail=f",{imm}"); lane(f"mpsadbw xmm0,xmm1,{imm}"); lane(f"mpsadbw xmm0,xmm0,{imm}"); lane(f"mpsadbw xmm3,[rsi+32],{imm}")
+for m in ("phminposuw","vphminposuw"): lane(f"{m} xmm0,xmm1"); lane(f"{m} xmm1,xmm1"); lane(f"{m} xmm3,[rsi+32]")
+case("phminposuw equal words",["pshuflw xmm1,xmm1,0","punpcklqdq xmm1,xmm1","phminposuw xmm0,xmm1"])
+for m in ("vmovlpd","vmovhpd"): lane(f"{m} xmm0,xmm1,[rsi+33]"); lane(f"{m} [rsi+33],xmm2")
+for imm in (0,0x1b,0xff):
+    for m in ("vaeskeygenassist","aeskeygenassist"): lane(f"{m} xmm0,xmm1,{imm}"); lane(f"{m} xmm1,xmm1,{imm}"); lane(f"{m} xmm3,[rsi+32],{imm}")
+lane("vzeroall"); case("vldmxcsr",["and eax,0xffc0","mov [rsi+32],eax","vldmxcsr [rsi+32]","vstmxcsr [rsi+40]","mov DWORD PTR [rsi+32],0x1f80","vldmxcsr [rsi+32]"])
+for op in ("vfmaddsub","vfmsubadd"):
+    for o in ("132","213","231"):
+        for sfx in ("ps","pd"): three_way(f"{op}{o}{sfx}")
+# Gathers: indices that stay in the buffer, and a mask with some signs set.
+for m,index,elem in (("vpgatherdd",4,4),("vpgatherdq",4,8),("vpgatherqd",8,4),("vpgatherqq",8,8),("vgatherdps",4,4),("vgatherdpd",4,8),("vgatherqps",8,4),("vgatherqpd",8,8)):
+    for w in (16,32):
+        count=min(w//elem,w//index); dst="ymm" if count*elem>16 else "xmm"; idx="ymm" if count*index>16 else "xmm"
+        shift="vpsrld ymm1,ymm1,24" if index==4 else "vpsrlq ymm1,ymm1,56"
+        for scale in (1,2,4,8):
+            case(f"{m} {w} scale {scale}",[shift,f"{m} {dst}0,[rsi+{idx}1*{scale}-7],{dst}2"])
+        negative=["vpcmpeqd ymm3,ymm3,ymm3",("vpsubd" if index==4 else "vpsubq")+" ymm1,ymm3,ymm1"]
+        case(f"{m} {w} negative",[shift]+negative+["lea rax,[rsi+0x200]",f"{m} {dst}0,[rax+{idx}1],{dst}2"])
+        case(f"{m} {w} unread",[f"vpxor xmm2,xmm2,xmm2",f"{m} {dst}0,[rsi+{idx}1*8],{dst}2"])
+# Every mode of the string compares. Bytes cut down to two bits make matches
+# common; the implicit lengths come from the zeros among them.
+few=["mov eax,0x03030303","movd xmm3,eax","pshufd xmm3,xmm3,0","pand xmm1,xmm3","pand xmm2,xmm3","mov eax,ecx","and eax,31","sub eax,12","and edx,31","sub edx,12"]
+more=["movdqa xmm4,xmm1","psllw xmm4,8","por xmm1,xmm4"]
+for m in ("pcmpistri","pcmpistrm","pcmpestri","pcmpestrm"):
+    for imm in range(128): case(f"{m} few {imm:x}",few+[f"{m} xmm1,xmm2,{imm}"],"ALL | PF_AF")
+    for imm in (0,0x40,0x0d,0x4d,0x1a,0x72): lane(f"{m} xmm1,[rsi+33],{imm}",None,ALL); lane(f"{m} xmm0,xmm1,{imm}",None,ALL); lane(f"v{m} xmm0,xmm1,{imm}",None,ALL); lane(f"v{m} xmm1,[rsi+33],{imm}",None,ALL)
+for m in ("sha256rnds2","sha1nexte","sha1msg1","sha1msg2","sha256msg1","sha256msg2"): lane(f"{m} xmm1,xmm2"); lane(f"{m} xmm1,xmm1"); lane(f"{m} xmm3,[rsi+32]"); lane(f"{m} xmm0,xmm1"); lane(f"{m} xmm2,xmm0")
+for imm in range(4): lane(f"sha1rnds4 xmm1,xmm2,{imm}"); lane(f"sha1rnds4 xmm1,xmm1,{imm}"); lane(f"sha1rnds4 xmm3,[rsi+32],{imm}")
+
 open("r.s","w").write(".intel_syntax noprefix\n"+"".join(f"c{i}:\n"+"\n".join(b)+"\n" for i,(_,b,_) in enumerate(rare))+"last:\n")
 subprocess.check_call(["x86_64-w64-mingw32-as","r.s","-o","r.o"])
 subprocess.check_call(["x86_64-w64-mingw32-objcopy","-O","binary","-j",".text","r.o","r.bin"])
