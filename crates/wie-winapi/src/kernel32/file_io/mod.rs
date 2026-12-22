@@ -5,13 +5,12 @@ use super::{
     ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT, ERROR_SHARING_VIOLATION,
     FAKE_DISK_CLUSTERS, FAKE_DISK_GIB, FAKE_STDERR_HANDLE, FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE,
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_BEGIN, FILE_CURRENT, FILE_END,
-    FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, FIXED_SYSTEM_FILETIME,
-    FindHandle, HandlerContext, INVALID_FILE_ATTRIBUTES, INVALID_HANDLE_VALUE,
-    INVALID_SET_FILE_POINTER, LOGICAL_DRIVE_TCHARS, OPEN_ALWAYS, OPEN_EXISTING, OpenGuestFile,
-    Path, Result, TRUNCATE_EXISTING, WinApiHandlerResult, WinApiState, checked_address,
-    get_user_profile_dir, is_loaded_image_path, is_main_module_path, low_u32,
-    read_ansi_string_from_cpu, read_guest_utf16_lossy, read_u16, read_u64,
-    read_wide_string_from_cpu, ret_bool_true, ret_u64, write_guest_u16, write_guest_u32,
+    FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, FindHandle, HandlerContext,
+    INVALID_FILE_ATTRIBUTES, INVALID_HANDLE_VALUE, INVALID_SET_FILE_POINTER, LOGICAL_DRIVE_TCHARS,
+    OPEN_ALWAYS, OPEN_EXISTING, OpenGuestFile, Path, Result, TRUNCATE_EXISTING,
+    WinApiHandlerResult, WinApiState, checked_address, get_user_profile_dir, is_loaded_image_path,
+    is_main_module_path, low_u32, read_ansi_string_from_cpu, read_guest_utf16_lossy, read_u16,
+    read_u64, read_wide_string_from_cpu, ret_bool_true, ret_u64, write_guest_u16, write_guest_u32,
     write_guest_u64, write_guest_utf16_units,
 };
 use crate::guest_layout::{
@@ -303,7 +302,7 @@ pub fn handle_close_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         // persisted, or the write-back would recreate the file we just unlinked.
         let close_path = find_open_file(state, handle)
             .filter(|open_file| open_file.delete_on_close)
-            .map(|open_file| open_file.path.clone());
+            .map(|open_file| (open_file.path.clone(), open_file.is_directory()));
         // Flush written bytes to virtual store and/or bottle host path.
         if let Some(open_file) = find_open_file(state, handle) {
             let path = open_file.path.clone();
@@ -332,9 +331,9 @@ pub fn handle_close_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         }
         // Drop the cached streaming `File` (if any) so the host fd is released.
         state.file_io.cached_streams.remove(&handle);
-        if let Some(path) = close_path {
-            // `finish_delete_file` sets last-error; the close below clears it.
-            let _ = finish_delete_file(state, &path);
+        if let Some((path, directory)) = close_path {
+            // The delete sets last-error; the close below clears it.
+            let _ = finish_delete_on_close(state, &path, directory);
         }
         state.process.last_error = 0;
         1
@@ -449,27 +448,27 @@ pub fn handle_get_file_information_by_handle(
     if let Some(open_file) = open_file.filter(|_| info_va != 0) {
         let file_size = open_file.size();
         let attributes = open_file.attributes();
+        let times = open_file.times();
+        let file_id = open_file.file_id();
         // One shared-lock borrow instead of ten per-field writes. The view
         // starts zeroed, which covers the (empty) struct tail; every field
         // the old handler wrote is set explicitly below.
         with_typed_write::<ByHandleFileInformation, _, _>(engine, info_va, |info| {
             info.dw_file_attributes = attributes;
-            let ft_low = u32::try_from(FIXED_SYSTEM_FILETIME & 0xffff_ffff).unwrap_or(0);
-            let ft_high = u32::try_from(FIXED_SYSTEM_FILETIME >> 32).unwrap_or(0);
-            info.ft_creation_time_low = ft_low;
-            info.ft_creation_time_high = ft_high;
-            info.ft_last_access_time_low = ft_low;
-            info.ft_last_access_time_high = ft_high;
-            info.ft_last_write_time_low = ft_low;
-            info.ft_last_write_time_high = ft_high;
+            (info.ft_creation_time_low, info.ft_creation_time_high) =
+                filetime_parts(times.creation);
+            (info.ft_last_access_time_low, info.ft_last_access_time_high) =
+                filetime_parts(times.access);
+            (info.ft_last_write_time_low, info.ft_last_write_time_high) =
+                filetime_parts(times.write);
             info.dw_volume_serial_number = 0x1234_abcd;
             info.n_file_size_high =
                 u32::try_from(file_size >> 32).context("open file size high does not fit u32")?;
             info.n_file_size_low = u32::try_from(file_size & 0xffff_ffff)
                 .context("open file size low does not fit u32")?;
             info.n_number_of_links = 1;
-            info.n_file_index_high = 0;
-            info.n_file_index_low = 1;
+            info.n_file_index_high = u32::try_from(file_id >> 32).unwrap_or(0);
+            info.n_file_index_low = u32::try_from(file_id & 0xffff_ffff).unwrap_or(0);
             Ok(())
         })
         .context("failed to write BY_HANDLE_FILE_INFORMATION")?;
@@ -624,8 +623,7 @@ const FILE_DISPOSITION_FLAG_ON_CLOSE: u32 = 0x8;
 ///
 /// The classes a caller reaches through a handle it already holds — and which
 /// therefore have no other Win32 spelling — are answered here: `FileBasicInfo`
-/// (accepted; WIE keeps no timestamps and derives attributes from the host
-/// file), `FileRenameInfo` (renames through the VFS, like `MoveFileEx`, and
+/// (sets the times; attributes follow the host file), `FileRenameInfo` (renames through the VFS, like `MoveFileEx`, and
 /// re-points the open handle at the new path), `FileDispositionInfo` /
 /// `FileDispositionInfoEx` (mark the handle's file for deletion at close, the
 /// same flag `FILE_FLAG_DELETE_ON_CLOSE` sets), `FileAllocationInfo` (accepted:
@@ -646,7 +644,21 @@ pub fn handle_set_file_information_by_handle(
         ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
         return ctx.finish(0);
     }
-    let return_value = match class {
+    let return_value = set_file_information(ctx, handle, class, info_va, info_len)?;
+    ctx.finish(return_value)
+}
+
+/// The body of `SetFileInformationByHandle`, shared with `NtSetInformationFile`
+/// (whose information structs have the same layouts): apply `class` to
+/// `handle`, and answer the `BOOL` with the last error set.
+pub(crate) fn set_file_information(
+    ctx: &mut HandlerContext<'_>,
+    handle: u64,
+    class: u64,
+    info_va: u64,
+    info_len: u64,
+) -> Result<u64> {
+    Ok(match class {
         FILE_BASIC_INFO_CLASS => set_basic_info(ctx, handle, info_va, info_len)?,
         FILE_RENAME_INFO_CLASS => set_rename_info(ctx, handle, info_va, info_len)?,
         FILE_DISPOSITION_INFO_CLASS => set_disposition_info(ctx, handle, info_va, info_len)?,
@@ -668,16 +680,11 @@ pub fn handle_set_file_information_by_handle(
             ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
             0
         }
-    };
-    ctx.finish(return_value)
+    })
 }
 
-/// `FileBasicInfo`: the four timestamps and the attribute word, with 0 meaning
-/// "leave unchanged" — which here is the only outcome available, because WIE
-/// stamps no guest-visible time (its `SetFileTime` is the same best-effort
-/// success) and attributes follow the host file. The call is answered TRUE so
-/// a caller that always sets a modification time after writing does not treat
-/// it as a failed write.
+/// `FileBasicInfo`: four timestamps and the attribute word, 0 meaning "leave
+/// unchanged". `ChangeTime` and the attributes follow the host file.
 fn set_basic_info(
     ctx: &mut HandlerContext<'_>,
     handle: u64,
@@ -690,14 +697,48 @@ fn set_basic_info(
     }
     let mut buffer = [0_u8; FILE_BASIC_INFO_SIZE as usize];
     ctx.engine.mem_read(info_va, &mut buffer)?;
-    let attributes = u32::from_le_bytes(buffer[32..36].try_into().unwrap_or_default());
-    tracing::debug!(
+    let time = |at: usize| {
+        buffer
+            .get(at..at + 8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map_or(0, u64::from_le_bytes)
+    };
+    Ok(set_open_file_times(
+        ctx.state,
         handle,
-        attributes,
-        "SetFileInformationByHandle: FileBasicInfo accepted (timestamps not modelled)"
-    );
-    ctx.state.process.last_error = 0;
-    Ok(1)
+        time(0),
+        time(8),
+        time(16),
+    ))
+}
+
+/// Set the times of the open file `handle`, and answer the `BOOL` with the last
+/// error set. 0 and the two "stop updating" values (-1, -2) change nothing.
+pub(crate) fn set_open_file_times(
+    state: &mut WinApiState,
+    handle: u64,
+    creation: u64,
+    access: u64,
+    write: u64,
+) -> u64 {
+    // Buffered bytes go to the host first, or the close would write them later
+    // and overwrite the time set here.
+    persist_open_file_to_host(state, handle);
+    let Some(open_file) = find_open_file(state, handle) else {
+        state.process.last_error = ERROR_INVALID_HANDLE;
+        return 0;
+    };
+    let given = |time: u64| (time != 0 && time < u64::MAX - 1).then_some(time);
+    let failed = open_file.host_path.as_deref().and_then(|host| {
+        crate::vfs::set_host_file_times(host, given(creation), given(access), given(write)).err()
+    });
+    if let Some(error) = failed {
+        tracing::warn!(handle, %error, "file times not set");
+        state.process.last_error = ERROR_ACCESS_DENIED;
+        return 0;
+    }
+    state.process.last_error = 0;
+    1
 }
 
 /// `FileRenameInfo`: `ReplaceIfExists`, `RootDirectory`, `FileNameLength` and
@@ -819,8 +860,8 @@ fn set_disposition_info(
     let mut flag = [0_u8; 1];
     ctx.engine.mem_read(info_va, &mut flag)?;
     let delete = flag.first().copied().unwrap_or(0) != 0;
-    if let Some(open_file) = find_open_file_mut(ctx.state, handle) {
-        open_file.delete_on_close = delete;
+    if !mark_delete_on_close(ctx.state, handle, delete) {
+        return Ok(0);
     }
     tracing::debug!(
         handle,
@@ -829,6 +870,27 @@ fn set_disposition_info(
     );
     ctx.state.process.last_error = 0;
     Ok(1)
+}
+
+/// Set or clear the delete-pending flag. A directory with entries is refused
+/// here, where the caller can still see the error, not at the close.
+fn mark_delete_on_close(state: &mut WinApiState, handle: u64, delete: bool) -> bool {
+    let Some(open_file) = find_open_file_mut(state, handle) else {
+        state.process.last_error = ERROR_INVALID_HANDLE;
+        return false;
+    };
+    if delete
+        && let Some(mut entries) = open_file
+            .host_path
+            .as_deref()
+            .and_then(|host| std::fs::read_dir(host).ok())
+        && entries.next().is_some()
+    {
+        state.process.last_error = ERROR_DIR_NOT_EMPTY;
+        return false;
+    }
+    open_file.delete_on_close = delete;
+    true
 }
 
 /// `FileDispositionInfoEx`: a `DWORD` flag word.
@@ -865,8 +927,8 @@ fn set_disposition_info_ex(
             "SetFileInformationByHandle: POSIX-semantics delete deferred to close"
         );
     }
-    if let Some(open_file) = find_open_file_mut(ctx.state, handle) {
-        open_file.delete_on_close = delete;
+    if !mark_delete_on_close(ctx.state, handle, delete) {
+        return Ok(0);
     }
     ctx.state.process.last_error = 0;
     Ok(1)
@@ -1054,6 +1116,14 @@ pub(crate) fn collect_dir_entries(
     crate::vfs::list_dir_filtered(&ctx, dir, mask)
 }
 
+/// The (low, high) `DWORD` pair the Win32 structs keep a `FILETIME` in.
+pub(crate) fn filetime_parts(filetime: u64) -> (u32, u32) {
+    (
+        u32::try_from(filetime & 0xffff_ffff).unwrap_or(0),
+        u32::try_from(filetime >> 32).unwrap_or(0),
+    )
+}
+
 /// Write shared `WIN32_FIND_DATA{A,W}` header fields (not the name).
 ///
 /// Layout (minwinbase.h) — **not** `BY_HANDLE_FILE_INFORMATION`:
@@ -1069,6 +1139,7 @@ pub(crate) fn write_find_data(
     find_data_va: u64,
     attributes: u32,
     file_size: u64,
+    times: crate::vfs::FileTimes,
 ) -> Result<()> {
     if find_data_va == 0 {
         return Ok(());
@@ -1076,19 +1147,19 @@ pub(crate) fn write_find_data(
 
     // The 44-byte header goes through one typed write instead of a hand-built
     // byte array. The view starts zeroed, which covers dwReserved0/1 — the
-    // old code zeroed them explicitly in the header array. `FILETIME` is a
-    // (low, high) `DWORD` pair, so the fixed time splits like the old
-    // `to_le_bytes` header write.
+    // old code zeroed them explicitly in the header array.
     with_typed_write::<FindDataHeader, _, _>(engine, find_data_va, |header| {
         header.dw_file_attributes = attributes;
-        let ft_low = u32::try_from(FIXED_SYSTEM_FILETIME & 0xffff_ffff).unwrap_or(0);
-        let ft_high = u32::try_from(FIXED_SYSTEM_FILETIME >> 32).unwrap_or(0);
-        header.ft_creation_time_low = ft_low;
-        header.ft_creation_time_high = ft_high;
-        header.ft_last_access_time_low = ft_low;
-        header.ft_last_access_time_high = ft_high;
-        header.ft_last_write_time_low = ft_low;
-        header.ft_last_write_time_high = ft_high;
+        (header.ft_creation_time_low, header.ft_creation_time_high) =
+            filetime_parts(times.creation);
+        (
+            header.ft_last_access_time_low,
+            header.ft_last_access_time_high,
+        ) = filetime_parts(times.access);
+        (
+            header.ft_last_write_time_low,
+            header.ft_last_write_time_high,
+        ) = filetime_parts(times.write);
         header.n_file_size_high = u32::try_from(file_size >> 32).unwrap_or(0);
         header.n_file_size_low = u32::try_from(file_size & 0xffff_ffff).unwrap_or(0);
         // dwReserved0 / dwReserved1 stay zero.
@@ -1103,8 +1174,9 @@ pub(crate) fn write_find_data_w(
     file_name: &str,
     attributes: u32,
     file_size: u64,
+    times: crate::vfs::FileTimes,
 ) -> Result<()> {
-    write_find_data(engine, find_data_va, attributes, file_size)?;
+    write_find_data(engine, find_data_va, attributes, file_size, times)?;
 
     if find_data_va == 0 {
         return Ok(());
@@ -1143,8 +1215,9 @@ pub(crate) fn write_find_data_a(
     file_name: &str,
     attributes: u32,
     file_size: u64,
+    times: crate::vfs::FileTimes,
 ) -> Result<()> {
-    write_find_data(engine, find_data_va, attributes, file_size)?;
+    write_find_data(engine, find_data_va, attributes, file_size, times)?;
 
     if find_data_va == 0 {
         return Ok(());
@@ -1206,6 +1279,7 @@ pub(crate) fn finish_find_first(
             &first.name,
             first.attributes,
             first.size,
+            first.times,
         )?;
     } else {
         write_find_data_a(
@@ -1214,6 +1288,7 @@ pub(crate) fn finish_find_first(
             &first.name,
             first.attributes,
             first.size,
+            first.times,
         )?;
     }
 
@@ -1258,9 +1333,23 @@ pub(crate) fn finish_find_next(
         return Ok(0);
     };
     if unicode {
-        write_find_data_w(engine, find_data_va, &next.name, next.attributes, next.size)?;
+        write_find_data_w(
+            engine,
+            find_data_va,
+            &next.name,
+            next.attributes,
+            next.size,
+            next.times,
+        )?;
     } else {
-        write_find_data_a(engine, find_data_va, &next.name, next.attributes, next.size)?;
+        write_find_data_a(
+            engine,
+            find_data_va,
+            &next.name,
+            next.attributes,
+            next.size,
+            next.times,
+        )?;
     }
     state.process.last_error = 0;
     Ok(1)
@@ -1375,6 +1464,16 @@ pub(crate) fn finish_create_file(
             && let Some(open_file) = find_open_file_mut(state, return_value)
         {
             open_file.delete_on_close = true;
+        }
+        if let Some(open_file) = find_open_file_mut(state, return_value) {
+            open_file.granted_access = open::granted_file_access(
+                u32::try_from(desired_access & u64::from(u32::MAX)).unwrap_or(0),
+            );
+        }
+        if open::is_append_only(desired_access)
+            && let Some(open_file) = find_open_file_mut(state, return_value)
+        {
+            open_file.append_only = true;
         }
         tracing::info!(
             path = %file_name,
@@ -1555,30 +1654,6 @@ pub fn handle_find_first_file_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let return_value = finish_find_first(engine, state, &pattern, find_data_va, true)?;
     ctx.finish(return_value)
 }
-/// Handles `KERNEL32.dll!GetOverlappedResult`.
-///
-/// No overlapped I/O is in flight under WIE: writes 0 bytes transferred and
-/// returns TRUE for a valid file handle, FALSE with `ERROR_INVALID_HANDLE`
-/// otherwise. `bWait` is accepted and ignored.
-pub fn handle_get_overlapped_result(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let handle = engine
-        .read_rcx()
-        .context("failed to read RCX for GetOverlappedResult")?;
-    let _overlapped = engine.read_rdx()?;
-    let transferred_va = engine.read_r8()?;
-    let _wait = engine.read_r9()?;
-    if transferred_va != 0 {
-        crate::guest_memory::write_u32(engine, transferred_va, 0)?;
-    }
-    if state.file_io.open_files.contains_key(&handle) {
-        state.process.last_error = 0;
-        return ctx.finish(1);
-    }
-    state.process.last_error = ERROR_INVALID_HANDLE;
-    ctx.finish(0)
-}
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
@@ -1637,6 +1712,22 @@ mod tests {
         ))
         .expect("SetFileInformationByHandle")
         .return_value
+    }
+
+    /// `writeFileSync(path, "")`: the open empties the file, and no write
+    /// follows that would persist it.
+    #[test]
+    fn a_truncating_open_empties_the_file_without_a_write() {
+        for disposition in [CREATE_ALWAYS, TRUNCATE_EXISTING] {
+            let tag = format!("trunc-{disposition}");
+            let (mut state, root) = bottle_state(&tag, "t.txt", b"old content");
+            let opened =
+                open_or_create_guest_path(&mut state, r"C:\t.txt", GENERIC_WRITE, disposition);
+            assert!(opened.is_ok());
+            let on_disk = std::fs::read(root.join("drive_c/t.txt")).expect("read host file");
+            assert!(on_disk.is_empty(), "disposition {disposition}");
+            drop(std::fs::remove_dir_all(&root));
+        }
     }
 
     /// `FileEndOfFileInfo` truncates and extends through the same resize the
@@ -1816,6 +1907,58 @@ mod tests {
                 .expect("open file")
                 .delete_on_close
         );
+    }
+
+    /// `FileBasicInfo` stamps the host file, and 0 leaves a time alone: VS Code
+    /// tells a file changed on disk by its modification time.
+    #[test]
+    fn basic_info_sets_the_times_it_names() {
+        let (mut state, root) = bottle_state("times", "data.bin", b"body");
+        let handle = open_file(&mut state, "data.bin");
+        let before = find_open_file(&state, handle).expect("open file").times();
+        // 2001-09-09T01:46:40Z.
+        let write = 126_444_736_000_000_000_u64;
+        let mut info = [0_u8; 40];
+        info[16..24].copy_from_slice(&write.to_le_bytes());
+        let mut engine = test_engine();
+        engine.mem_write(INFO_VA, &info).expect("write info");
+        assert_eq!(dispatch(&mut engine, &mut state, handle, 0, 40), 1);
+
+        let after = find_open_file(&state, handle).expect("open file").times();
+        assert_eq!(after.write, write);
+        assert_eq!(after.access, before.access, "0 leaves the time alone");
+        let host = std::fs::metadata(root.join("drive_c").join("data.bin")).expect("stat");
+        assert_eq!(
+            host.modified().expect("mtime"),
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)
+        );
+    }
+
+    /// A directory with entries is refused when it is marked, not at the close.
+    #[test]
+    fn a_directory_is_deleted_only_when_empty() {
+        let (mut state, root) = bottle_state("rmdir", "data.bin", b"body");
+        // The fixture counts from 0, which `CloseHandle` refuses.
+        state.file_io.next_file_handle = crate::FileHandle::from(0x6700_0001);
+        let host = root.join("drive_c").join("dir");
+        std::fs::create_dir(&host).expect("mkdir");
+        std::fs::write(host.join("inner"), b"x").expect("seed inner");
+        let (handle, _, _) = open_directory_handle(&mut state, r"C:\dir").expect("open dir");
+        let mut engine = test_engine();
+        engine.mem_write(INFO_VA, &[1_u8]).expect("write flag");
+        assert_eq!(dispatch(&mut engine, &mut state, handle, 4, 1), 0);
+        assert_eq!(state.process.last_error, ERROR_DIR_NOT_EMPTY);
+
+        std::fs::remove_file(host.join("inner")).expect("empty it");
+        assert_eq!(dispatch(&mut engine, &mut state, handle, 4, 1), 1);
+        engine.write_rcx(handle).ok();
+        handle_close_handle(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("CloseHandle");
+        assert!(!host.exists(), "the closed directory is gone");
     }
 
     /// `FileRenameInfo` renames through the VFS and re-points the open handle,
