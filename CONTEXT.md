@@ -1,17 +1,18 @@
-# CONTEXT — Ubiquitous Language
+# CONTEXT: shared vocabulary
 
-Glossary only. No implementation detail, no spec, no scratch pad.
+Glossary only. How things work belongs in the code or the wiki.
 
-| Term | Definition |
+| Term | Meaning |
 | --- | --- |
-| **Frame** | `SurfaceFrame` the host presents — 0RGB `pixels` plus `region` and `background_color`. The unit the host `Present` consumes. |
-| **Surface** | `WindowSurface` scratch per HWND — `width×height` `Vec<u32>` that accumulates `Paint` blits before a `Publish`. |
-| **Paint** | Guest GDI/D3D9 writes into a `Surface` (`fill_rect_surface`, `blit_frame`, D3D9 raster). |
-| **Publish** | Move/slice of a `Surface` → `Frame` via `PresentState::publish` / `drain_pending_publishes` / `reconcile_and_publish`, bumping `generation`/`dirty`. |
-| **Present** | Host `WgpuPresenter::present` upload+blit of a `Frame` to the swapchain (vblank/`Fifo`). |
-| **Dirty region** | `IRect` union of writes since last `Publish` on a `Surface`; stored in `Surface::dirty` and emitted as `Frame::region` hint. `None` = whole surface. |
-| **Allocation** | Any host heap `malloc`/`Vec` grow/`Arc` alloc/`HashMap` resize after steady state (after first `Publish` + `generation` stabilize). |
-| **Copy** | Any `memcpy`/`copy_from_slice`/padded repack that duplicates pixel bytes outside `Paint`. `Publish` moves must be swaps, not copies. |
-| **Vblank coalescing** | Latest-wins per-HWND queue where multiple `Publish`es between two `Present`s collapse into one `Frame` via region union (Q5/C). |
-| **Inner loop** | Edit → build → test cycle, always in the debug profile (`target/debug/wie`, `run-micro-suite.sh --debug`). Release is reserved for perf measurement and the final gate. |
-| **Parallel sweep** | `run-micro-suite.sh all --debug -j N`: every micro-exe runs concurrently in its own temp bottle. The default way to run micro-exes; serial runs only for single-exe debugging. |
+| **Guest / host** | The Windows program being emulated / macOS and WIE's own Rust code. "Guest VA" is a guest virtual address; it never equals a host pointer. |
+| **Bottle** | The host folder that stands in for a Windows machine; guest `C:\` is its `drive_c`. |
+| **Host stop** | The guest leaving translated code so Rust can handle an API call. The unit `stops_per_1k` counts. |
+| **Unit** | A run of ARM64 words translated from one guest entry address, with its stubs and literal pool. |
+| **Code cache** | Each vCPU's own memory for units, recycled one segment at a time. |
+| **Translation store** | One per host process, for all its guest processes: units any vCPU may place in its cache, once their guest bytes compare equal. |
+| **Surface** | `WindowSurface`: a window's pixels, accumulated by the guest's drawing. |
+| **Frame** | `SurfaceFrame`: finished pixels, or a GPU IOSurface, that the host shows. |
+| **Publish** | Turn a surface into a frame and hand it to the host (`PresentChannel::publish_frame`). |
+| **Present** | The host putting the newest frame on screen (`wie-cli/src/gui/present_layer.rs`). |
+| **Dirty region** | The part of a frame that changed since the previous publish. An optimization only: a frame always holds all its pixels. |
+| **Micro-exe** | A small guest program in `micro-exes/` that tests one behaviour. |
