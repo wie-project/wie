@@ -1530,6 +1530,13 @@ impl WinApiState {
         self.process.main_module_host_dir = dir;
     }
 
+    /// Connect the process to the host terminal: a console program does so
+    /// unless its parent kept it off.
+    pub fn attach_terminal(&mut self, console_program: bool, stdio: &crate::ipc::SpawnStdio) {
+        let on_terminal = console_program && !stdio.off_terminal;
+        self.process.ctrl.attach(on_terminal, stdio.ignores_ctrl_c);
+    }
+
     /// Record whether the main module's manifest asks for Common Controls 6.
     pub fn set_common_controls_v6(&mut self, wanted: bool) {
         self.process.common_controls_v6 = wanted;
@@ -1796,6 +1803,11 @@ impl WinApiState {
         {
             os_floor.complete_callback_thread(tid);
         }
+        if self.process.ctrl.runs_on(tid) {
+            // The primary asks the next handler.
+            let primary = self.lock_message_queue().primary_tid;
+            self.wake_hub().inbox_for(primary).send();
+        }
         // `pthread_join` also waits for a thread that never came back to the
         // trampoline.
         if let Some(pthread) = self.dll_states.get::<pthread::PthreadState>(DllId::Pthread) {
@@ -1933,6 +1945,7 @@ impl WinApiState {
                 main_module_host_dir: None,
                 common_controls_v6: false,
                 error_mode: 0,
+                ctrl: crate::console::ctrl::CtrlState::default(),
                 environment: init.environment,
                 main_module_dialogs: Vec::new(),
                 main_module_menus: Vec::new(),
@@ -2015,6 +2028,7 @@ impl WinApiState {
                 main_module_host_dir: None,
                 common_controls_v6: false,
                 error_mode: 0,
+                ctrl: crate::console::ctrl::CtrlState::default(),
                 environment: Vec::new(),
                 main_module_dialogs: Vec::new(),
                 main_module_menus: Vec::new(),

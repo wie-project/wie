@@ -754,7 +754,7 @@ pub(crate) fn pthread_exiting(
 }
 
 /// The fake address of a kernel32 export, for the routine to call.
-fn host_api(state: &mut WinApiState, name: &str) -> Result<u64> {
+pub(crate) fn host_api(state: &mut WinApiState, name: &str) -> Result<u64> {
     state
         .module_state
         .import_resolver
