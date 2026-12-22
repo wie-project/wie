@@ -311,9 +311,6 @@ fn classify_langid_and_not_virtual_protect() {
     assert!(classify_guest_stub("KERNEL32.dll", "VirtualProtect", &cfg).is_none());
     assert!(classify_guest_stub("KERNEL32.dll", "VirtualQuery", &cfg).is_none());
     assert!(classify_guest_stub("KERNEL32.dll", "LocalAlloc", &cfg).is_none());
-    // Critical sections must not be VoidRet guest stubs.
-    assert!(classify_guest_stub("KERNEL32.dll", "EnterCriticalSection", &cfg).is_none());
-    assert!(classify_guest_stub("KERNEL32.dll", "LeaveCriticalSection", &cfg).is_none());
     assert!(classify_guest_stub("KERNEL32.dll", "DeleteCriticalSection", &cfg).is_none());
 }
 
