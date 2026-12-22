@@ -14,7 +14,9 @@
 
 use anyhow::Context;
 
+use crate::HandlerContext;
 use crate::capability::{ConsoleAccess, ConsoleCall};
+use crate::console::stdin::{self, HostInput};
 use crate::console::{
     self, CP_OEM_437, CP_UTF8, CP_WINDOWS_1252, ConsoleState, PRIMARY_BUFFER_HANDLE,
     VALID_INPUT_MODE, VALID_OUTPUT_MODE, codepage, host_term,
@@ -94,13 +96,6 @@ pub fn handle_get_std_handle(
     };
 
     ctx.finish(return_value)
-}
-
-pub fn handle_set_console_ctrl_handler(cx: &mut ConsoleCall<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *cx.engine;
-    let _handler = engine.read_rcx().context("SetConsoleCtrlHandler RCX")?;
-    let _add = engine.read_rdx().context("SetConsoleCtrlHandler RDX")?;
-    ret_bool_true(engine, "SetConsoleCtrlHandler")
 }
 
 pub fn handle_get_console_mode(cx: &mut ConsoleCall<'_>) -> Result<WinApiHandlerResult> {
@@ -556,7 +551,8 @@ pub fn emit_text_from_bytes(access: &mut dyn ConsoleAccess, bytes: &[u8]) {
 /// Only line input is implemented here; character-at-a-time reads arrive with
 /// Tier 2's `ReadConsoleInput`, which is the API programs actually use once
 /// they clear `ENABLE_LINE_INPUT`.
-fn read_console(cx: &mut ConsoleCall<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+fn read_console(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+    let cx = &mut ctx.console();
     let api = if wide { "ReadConsoleW" } else { "ReadConsoleA" };
     let handle = cx.engine.read_rcx().context("ReadConsole RCX")?;
     let buffer_va = cx.engine.read_rdx().context("ReadConsole RDX")?;
@@ -579,18 +575,55 @@ fn read_console(cx: &mut ConsoleCall<'_>, wide: bool) -> Result<WinApiHandlerRes
 
     // Reuse the existing stdin buffer so ReadConsole and ReadFile on the same
     // handle stay in step — a program may mix them across its lifetime.
-    // `ReadConsole` buffers a whole host line: the console's own 64 KiB cap.
-    if cx.state.stdin_available() == 0
-        && cx
-            .state
-            .stdin_refill(crate::console::stdin::MAX_HOST_STDIN_LINE)
-            .is_err()
-    {
-        cx.state
-            .set_process_last_error(crate::kernel32::ERROR_READ_FAULT);
-        return ret_u64(cx.engine, 0, api);
+    if cx.state.stdin_available() == 0 {
+        cx.state.flush_console();
+        return stdin::refill(
+            ctx,
+            false,
+            if wide { after_refill_w } else { after_refill_a },
+        );
     }
+    take_console_chars(ctx, wide)
+}
 
+fn after_refill_w(ctx: &mut HandlerContext<'_>, input: HostInput) -> Result<WinApiHandlerResult> {
+    after_refill(ctx, &input, true)
+}
+
+fn after_refill_a(ctx: &mut HandlerContext<'_>, input: HostInput) -> Result<WinApiHandlerResult> {
+    after_refill(ctx, &input, false)
+}
+
+fn after_refill(
+    ctx: &mut HandlerContext<'_>,
+    input: &HostInput,
+    wide: bool,
+) -> Result<WinApiHandlerResult> {
+    match input {
+        HostInput::Failed => {
+            ctx.state.set_last_error(crate::kernel32::ERROR_READ_FAULT);
+            return ctx.finish(0);
+        }
+        // As on Windows: a successful read of nothing.
+        HostInput::Interrupted => ctx
+            .state
+            .set_last_error(crate::kernel32::ERROR_OPERATION_ABORTED),
+        HostInput::Bytes(_) | HostInput::Eof => {}
+    }
+    take_console_chars(ctx, wide)
+}
+
+/// Hand the guest what the stdin buffer has for its `ReadConsole`.
+fn take_console_chars(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+    let api = if wide { "ReadConsoleW" } else { "ReadConsoleA" };
+    let cx = &mut ctx.console();
+    let buffer_va = cx.engine.read_rdx().context("ReadConsole RDX")?;
+    let capacity = low_u32(
+        cx.engine.read_r8().context("ReadConsole R8")?,
+        "ReadConsole capacity",
+    )?;
+    let capacity_usize = usize::try_from(capacity).unwrap_or(0);
+    let read_va = cx.engine.read_r9().context("ReadConsole R9")?;
     let chunk = cx.state.stdin_take(capacity_usize);
 
     let written = if wide {
@@ -617,12 +650,12 @@ fn read_console(cx: &mut ConsoleCall<'_>, wide: bool) -> Result<WinApiHandlerRes
     ret_bool_true(cx.engine, api)
 }
 
-pub fn handle_read_console_w(cx: &mut ConsoleCall<'_>) -> Result<WinApiHandlerResult> {
-    read_console(cx, true)
+pub fn handle_read_console_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    read_console(ctx, true)
 }
 
-pub fn handle_read_console_a(cx: &mut ConsoleCall<'_>) -> Result<WinApiHandlerResult> {
-    read_console(cx, false)
+pub fn handle_read_console_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    read_console(ctx, false)
 }
 
 /// Code pages the console accepts. Anything else fails, as on Windows without

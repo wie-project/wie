@@ -1,4 +1,4 @@
-use crate::console::stdin::refill_stdin_from_host;
+use crate::console::stdin::{self, HostInput};
 use crate::win64_args::arg;
 
 use super::{
@@ -60,6 +60,47 @@ pub(super) fn write_error(error: &std::io::Error) -> u32 {
     }
 }
 
+/// The part of `ReadFile` on the console that hands out what the stdin buffer has.
+fn read_stdin_buffer(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let buffer_va = engine.read_rdx()?;
+    let bytes_to_read = engine.read_r8()? & u64::from(u32::MAX);
+    let bytes_read_va = engine.read_r9()?;
+    let requested =
+        usize::try_from(bytes_to_read).context("ReadFile byte count does not fit usize")?;
+    let available = state
+        .file_io
+        .stdin_bytes
+        .len()
+        .saturating_sub(state.file_io.stdin_cursor);
+    let read_len = requested.min(available);
+    if read_len > 0 {
+        let end = state
+            .file_io
+            .stdin_cursor
+            .checked_add(read_len)
+            .context("ReadFile stdin end overflow")?;
+        let data = state
+            .file_io
+            .stdin_bytes
+            .get(state.file_io.stdin_cursor..end)
+            .context("ReadFile stdin slice out of range")?;
+        engine
+            .mem_write(buffer_va, data)
+            .context("failed to write ReadFile stdin bytes")?;
+        state.file_io.stdin_cursor = end;
+        if bytes_read_va != 0 {
+            let read_len_u32 =
+                u32::try_from(read_len).context("ReadFile byte count does not fit u32")?;
+            write_guest_u32(engine, bytes_read_va, read_len_u32)?;
+        }
+    }
+    // available == 0 && InjectOnly → inject exhausted → EOF (0 bytes, success).
+    state.process.last_error = 0;
+    ctx.finish(1)
+}
+
 pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -86,66 +127,28 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
         let raw = state.console().input_mode & crate::console::ENABLE_LINE_INPUT == 0
             && state.file_io.stdin_mode == crate::GuestStdinMode::LiveHost
             && crate::console::host_term::is_tty();
-        if raw && state.file_io.stdin_cursor >= state.file_io.stdin_bytes.len() {
-            crate::console::stdin::refill_stdin_raw(&mut state.file_io);
-        }
-        let requested =
-            usize::try_from(bytes_to_read).context("ReadFile byte count does not fit usize")?;
-
-        let mut available = state
-            .file_io
-            .stdin_bytes
-            .len()
-            .saturating_sub(state.file_io.stdin_cursor);
-        if available == 0 && !raw && state.file_io.stdin_mode == crate::GuestStdinMode::LiveHost {
-            match refill_stdin_from_host(
-                &mut state.file_io,
-                crate::console::stdin::MAX_HOST_STDIN_LINE,
-            ) {
-                Ok(true) => {
-                    available = state
-                        .file_io
-                        .stdin_bytes
-                        .len()
-                        .saturating_sub(state.file_io.stdin_cursor);
+        let empty = state.file_io.stdin_cursor >= state.file_io.stdin_bytes.len();
+        if empty && state.file_io.stdin_mode == crate::GuestStdinMode::LiveHost {
+            return stdin::refill(ctx, raw, |ctx, input| match input {
+                HostInput::Bytes(_) => read_stdin_buffer(ctx),
+                // Host EOF → success with 0 bytes (already zeroed count).
+                HostInput::Eof => {
+                    ctx.state.process.last_error = 0;
+                    ctx.finish(1)
                 }
-                Ok(false) => {
-                    // Host EOF → success with 0 bytes (already zeroed count).
-                    state.process.last_error = 0;
-                    return ctx.finish(1);
+                // The same, as on Windows, with a last error to tell it by.
+                HostInput::Interrupted => {
+                    ctx.state
+                        .set_last_error(super::super::ERROR_OPERATION_ABORTED);
+                    ctx.finish(1)
                 }
-                Err(()) => {
-                    state.process.last_error = ERROR_READ_FAULT;
-                    return ctx.finish(0);
+                HostInput::Failed => {
+                    ctx.state.process.last_error = ERROR_READ_FAULT;
+                    ctx.finish(0)
                 }
-            }
+            });
         }
-
-        let read_len = requested.min(available);
-        if read_len > 0 {
-            let end = state
-                .file_io
-                .stdin_cursor
-                .checked_add(read_len)
-                .context("ReadFile stdin end overflow")?;
-            let data = state
-                .file_io
-                .stdin_bytes
-                .get(state.file_io.stdin_cursor..end)
-                .context("ReadFile stdin slice out of range")?;
-            engine
-                .mem_write(buffer_va, data)
-                .context("failed to write ReadFile stdin bytes")?;
-            state.file_io.stdin_cursor = end;
-            if bytes_read_va != 0 {
-                let read_len_u32 =
-                    u32::try_from(read_len).context("ReadFile byte count does not fit u32")?;
-                write_guest_u32(engine, bytes_read_va, read_len_u32)?;
-            }
-        }
-        // available == 0 && InjectOnly → inject exhausted → EOF (0 bytes, success).
-        state.process.last_error = 0;
-        return ctx.finish(1);
+        return read_stdin_buffer(ctx);
     }
 
     // Console stdout/stderr are not readable.
