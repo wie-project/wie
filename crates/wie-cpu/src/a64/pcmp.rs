@@ -1,5 +1,6 @@
-//! `pcmpistri` in the four modes DOOM Retro's binaries use. The others are left
-//! to the interpreter.
+//! The packed string compares. [`Emitter::pcmpstr`] does every mode of the four;
+//! `pcmpistri` in the modes `strlen`, `strstr` and their kin use has a shorter
+//! lowering of its own:
 //!
 //! | `imm8` | elements | aggregation | result |
 //! | --- | --- | --- | --- |
@@ -9,17 +10,17 @@
 //! | 0x15 | unsigned words | ranges, negated | lowest index |
 //!
 //! `xmm1` is the needle, set or range list and ends at its first zero element,
-//! so the lowering walks it and leaves there: a short one costs little. For
+//! so that lowering walks it and leaves there: a short one costs little. For
 //! "equal ordered" it builds the mask of *failed* positions: a needle element
 //! past the haystack's terminator fails, one past the last element passes. For
 //! the others it builds the mask of positions found.
 
-use iced_x86::{Instruction, OpKind};
+use iced_x86::{Instruction, Mnemonic, OpKind};
 use smallvec::SmallVec;
 
 use super::asm::{self, Bitfield, Cond, ZR};
 use super::flags::LiveFlags;
-use super::translate::{AUX, Emitter, IMM, PRES, PTMP, TAIL, TranslateError, unsupported};
+use super::translate::{AUX, Emitter, IMM, PRES, PTMP, TAIL, TranslateError};
 
 /// Scratch vector registers; `v16` may hold a memory operand.
 const MEMORY: u32 = 16;
@@ -106,7 +107,7 @@ impl Emitter {
             0x40 | 0x42 => (false, Aggregation::Any),
             0x41 | 0x43 => (true, Aggregation::Any),
             0x15 => (true, Aggregation::Ranges),
-            _ => return Err(unsupported(instr)),
+            _ => return self.pcmpstr(instr, flags_live),
         };
         let lanes: u32 = if words { 8 } else { 16 };
         // Bytes to a lane, and the width bit of the lane-wise encodings.
@@ -226,16 +227,20 @@ impl Emitter {
         Ok(())
     }
 
-    /// `pcmpestri`/`vpcmpestri` across all `imm8` control modes.
+    /// Any of the four, legacy or VEX, in any `imm8` mode.
     ///
-    /// Reads explicit lengths from `eax`/`edx` (absolute value clamped to
-    /// `lanes`), writes the zero-extended index to `rcx`, and updates
-    /// `CF`/`ZF`/`SF`/`OF`/`AF`/`PF` to match [`crate::exec::sse_ext::exec_pcmpstr`].
-    pub(super) fn pcmpestri(
+    /// The lengths are `eax`/`edx` (absolute value, at most `lanes`) or end at
+    /// the first zero element. The result is an index in `rcx` or a mask in
+    /// `xmm0`; `CF`/`ZF`/`SF`/`OF`/`AF`/`PF` match
+    /// [`crate::exec::sse_ext::exec_pcmpstr`].
+    pub(super) fn pcmpstr(
         &mut self,
         instr: &Instruction,
         flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
+        use Mnemonic as M;
+        let explicit = matches!(instr.mnemonic(), M::Pcmpestri | M::Pcmpestrm);
+        let gives_mask = matches!(instr.mnemonic(), M::Pcmpestrm | M::Pcmpistrm);
         let imm = instr.immediate8();
         let words = imm & 1 != 0;
         let signed = imm & 2 != 0;
@@ -255,13 +260,28 @@ impl Emitter {
             super::sse::xmm(instr, instr.op1_register())?
         };
 
-        // Clamp `|eax as i32|` -> `LEN_A` and `|edx as i32|` -> `LEN_B` to `0..=lanes`.
-        asm::mov_imm(&mut self.code, IMM, u64::from(lanes));
-        for (src, dst) in [(RAX, LEN_A), (RDX, LEN_B)] {
-            self.op(asm::add_sub_imm(false, true, true, ZR, src, 0));
-            self.op(cneg_mi_32(dst, src));
-            self.op(asm::add_sub(false, true, true, ZR, dst, IMM, 0));
-            self.op(asm::csel(false, dst, IMM, dst, Cond::Hi));
+        // `log2` of the mask bits to a lane, so that an index is a shift.
+        let per_lane: u32 = if words { 3 } else { 2 };
+        let lsr = 0x5300_7C00 | (per_lane << 16);
+        if explicit {
+            // Clamp `|eax as i32|` -> `LEN_A` and `|edx as i32|` -> `LEN_B` to `0..=lanes`.
+            asm::mov_imm(&mut self.code, IMM, u64::from(lanes));
+            for (src, dst) in [(RAX, LEN_A), (RDX, LEN_B)] {
+                self.op(asm::add_sub_imm(false, true, true, ZR, src, 0));
+                self.op(cneg_mi_32(dst, src));
+                self.op(asm::add_sub(false, true, true, ZR, dst, IMM, 0));
+                self.op(asm::csel(false, dst, IMM, dst, Cond::Hi));
+            }
+        } else {
+            // The first zero element; `rbit; clz` counts 64 when there is none,
+            // which the shift turns into `lanes`.
+            for (vector, dst) in [(needle, LEN_A), (haystack, LEN_B)] {
+                self.op(cmeq_zero(words, FOUND, vector));
+                lane_mask(self, dst, FOUND);
+                self.op(asm::rbit(dst, dst));
+                self.op(asm::clz(dst, dst));
+                self.op(lsr | (dst << 5) | dst);
+            }
         }
 
         // Lane index vector `[0, 1, ..., lanes-1]` in `BOUND`, then `VALID_B`
@@ -366,9 +386,9 @@ impl Emitter {
 
         // Extract 64-bit lane mask (`4` bits/byte or `8` bits/word) into `AUX`.
         lane_mask(self, AUX, FOUND);
-        let per_lane: u32 = if words { 3 } else { 2 };
-        let lsr = 0x5300_7C00 | (per_lane << 16);
-        if output_sel {
+        if gives_mask {
+            // Written last: `xmm0` may be an operand.
+        } else if output_sel {
             // Highest set lane index, or `lanes` if empty.
             self.op(0xDAC0_1000 | (AUX << 5) | TAIL);
             self.op(0x5200_1400 | (TAIL << 5) | TAIL);
@@ -405,6 +425,26 @@ impl Emitter {
                 asm::mov_imm(&mut self.code, PRES, 1);
                 self.op(asm::mov(true, PTMP, ZR));
             }
+        }
+        if gives_mask && output_sel {
+            // One element of ones for each bit.
+            self.op(asm::vector_mov(0, FOUND));
+        } else if gives_mask {
+            if words {
+                // `xtn v.8b, v.8h`: a byte a lane, and zeros above.
+                self.op(0x0E21_2800 | (FOUND << 5) | FOUND);
+            }
+            // One bit a byte: each keeps its own, and three pairwise sums
+            // gather eight of them.
+            self.literal(0x8040_2010_0804_0201, AUX);
+            self.op(asm::dup_general(ROW, AUX, 3));
+            self.op(three(AND_16B, FOUND, FOUND, ROW));
+            self.op(asm::vector_movi(ZERO, 0));
+            for _ in 0..3 {
+                // `addp v.16b`.
+                self.op(three(0x4E20_BC00, FOUND, FOUND, ZERO));
+            }
+            self.op(asm::vector_mov(0, FOUND));
         }
         Ok(())
     }
