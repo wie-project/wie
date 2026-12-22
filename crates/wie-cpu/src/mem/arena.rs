@@ -12,6 +12,7 @@
     unsafe_code // libc mmap/munmap + forming page slices from raw mapping
 )]
 
+use std::collections::VecDeque;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::backend::{PAGE_SIZE, PAGE_SIZE_USIZE};
@@ -280,7 +281,13 @@ pub(super) struct ArenaSet {
     /// How many arenas were dropped so far: whoever keeps something per arena
     /// has nothing to look for while this stands still.
     removed: u64,
+    /// The serials of the last [`REMOVED_KEPT`] of them, oldest first.
+    lately_removed: VecDeque<u64>,
 }
+
+/// Enough for whoever looks after every release, whatever a few peers release
+/// at the same time.
+const REMOVED_KEPT: usize = 64;
 
 /// What the data path needs from the arena containing a VA, copied out under the
 /// read guard so the borrow cannot outlive it.
@@ -345,12 +352,21 @@ impl ArenaSet {
         Self {
             arenas: RwLock::new(Vec::new()),
             removed: 0,
+            lately_removed: VecDeque::new(),
         }
     }
 
     /// Arenas dropped so far.
     pub(super) fn removed(&self) -> u64 {
         self.removed
+    }
+
+    /// The serials of the arenas dropped since [`Self::removed`] was `seen`, or
+    /// `None` when they are not all known any more.
+    pub(super) fn removed_since(&self, seen: u64) -> Option<impl Iterator<Item = u64> + '_> {
+        let new = usize::try_from(self.removed.checked_sub(seen)?).ok()?;
+        let known = self.lately_removed.len().checked_sub(new)?;
+        Some(self.lately_removed.range(known..).copied())
     }
 
     /// Read guard, recovering from poison: a panic elsewhere must not turn every
@@ -794,9 +810,13 @@ impl ArenaSet {
         let mut arenas = self.write_arenas();
         if let Some(i) = arenas.iter().position(|a| a.is_exact_range(address, size)) {
             // Drop runs munmap via `MmapArena::Drop`.
-            arenas.remove(i);
+            let serial = arenas.remove(i).serial;
             drop(arenas);
             self.removed += 1;
+            if self.lately_removed.len() == REMOVED_KEPT {
+                self.lately_removed.pop_front();
+            }
+            self.lately_removed.push_back(serial);
         }
     }
 
@@ -942,7 +962,14 @@ impl ArenaSet {
         cycled
     }
 
-    pub(super) fn discard_range(&self, address: u64, size: usize) -> Result<(), CpuError> {
+    /// Give the memory of a range back to the system. With `keep_zero` it reads
+    /// as zero afterwards, without it as anything.
+    pub(super) fn discard_range(
+        &self,
+        address: u64,
+        size: usize,
+        keep_zero: bool,
+    ) -> Result<(), CpuError> {
         if size == 0 {
             return Ok(());
         }
@@ -954,9 +981,11 @@ impl ArenaSet {
         let end = address
             .checked_add(u64::try_from(size).unwrap_or(0))
             .ok_or_else(|| CpuError::Message("decommit range overflow".into()))?;
-        self.zero_run(address, end);
+        if keep_zero {
+            self.zero_run(address, end);
+        }
         // The advice only covers whole host pages; the partial edges keep their
-        // (just zeroed) resident pages, which costs at most two.
+        // resident pages, which costs at most two.
         let aligned_start = address
             .checked_add(host_page - 1)
             .map_or(end, |v| v & !(host_page - 1));
@@ -1071,9 +1100,9 @@ impl ArenaSet {
             {
                 // Darwin's MADV_FREE_REUSABLE marks the pages reclaimable and
                 // drops them from the footprint accounting; the contents are
-                // undefined, which is why `discard_range` writes the zeros
-                // first. (MADV_DONTNEED here would only deactivate them: the
-                // footprint stays and the bytes survive.)
+                // undefined, which is why `discard_range` zeroes a range that has
+                // to read as zero first. (MADV_DONTNEED here would only
+                // deactivate them: the footprint stays and the bytes survive.)
                 let _ = libc::madvise(host, aligned_len, libc::MADV_FREE_REUSABLE);
             }
             #[cfg(all(unix, not(target_os = "macos")))]
@@ -1124,6 +1153,12 @@ unsafe fn zero_span(ptr: *mut u8, len: usize) {
         // SAFETY: `first` is at or before `start` and no earlier than the
         // mapping's own base, which is host-page aligned.
         let base = unsafe { ptr.sub(start - first) };
+        // The whole pages of the span go in one call. The pages at its ends have
+        // bytes that are not the caller's to zero.
+        let whole = start.next_multiple_of(page)..(end & !(page - 1));
+        // SAFETY: `whole` is host-page aligned and inside the span.
+        let zeroed =
+            !whole.is_empty() && unsafe { zero_pages(ptr.add(whole.start - start), whole.len()) };
         // SAFETY: `base` is the host-page-aligned start of the pages `[base,
         // base + (last - first))`, all inside the caller's mapping.
         let Some(resident) = (unsafe { resident_pages(base, last - first) }) else {
@@ -1135,8 +1170,14 @@ unsafe fn zero_span(ptr: *mut u8, len: usize) {
             // Darwin reports a compressed or swapped dirty page as not INCORE
             // but MINCORE_PAGED_OUT (0x20, `sys/mman.h`; libc lacks it); its old
             // bytes would survive the decommit if INCORE alone decided.
-            const INCORE_OR_PAGED_OUT: u8 = 0x1 | 0x20;
-            if flags & INCORE_OR_PAGED_OUT == 0 {
+            const INCORE: u8 = 0x1;
+            const PAGED_OUT: u8 = 0x20;
+            if flags & (INCORE | PAGED_OUT) == 0 {
+                continue;
+            }
+            // Asked after `zero_pages`. What that does to a compressed page is
+            // not documented, so one that is still there is written.
+            if zeroed && flags & INCORE != 0 && whole.contains(&(first + index * page)) {
                 continue;
             }
             let from = first.saturating_add(index.saturating_mul(page)).max(start);
@@ -1153,6 +1194,29 @@ unsafe fn zero_span(ptr: *mut u8, len: usize) {
     {
         // SAFETY: the caller's mapping covers the span.
         unsafe { std::ptr::write_bytes(ptr, 0, len) };
+    }
+}
+
+/// Have the kernel zero `[base, base + len)`, which it does for the pages in
+/// core only, and in a third of the time of writing them from here. `false` when
+/// this system cannot.
+///
+/// # Safety
+/// `base` and `len` must be host-page aligned, and `[base, base + len)` inside
+/// one live mapping the caller holds exclusively.
+#[cfg(unix)]
+unsafe fn zero_pages(base: *mut u8, len: usize) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // `sys/mman.h`; libc lacks it.
+        const MADV_ZERO: libc::c_int = 11;
+        // SAFETY: the caller's contract.
+        unsafe { libc::madvise(base.cast(), len, MADV_ZERO) == 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (base, len);
+        false
     }
 }
 
@@ -1220,6 +1284,31 @@ mod tests {
     use super::super::backend::check_map_args;
     use super::*;
 
+    /// Whoever looks after every release gets the serials, and whoever comes too
+    /// late is told that some are missing.
+    #[test]
+    fn the_arenas_released_last_are_named() {
+        let mut set = ArenaSet::new();
+        let release = |set: &mut ArenaSet| {
+            set.map_range(0x10_0000, 0x11_0000, 0x1_0000, 7)
+                .expect("map");
+            let serial = set.host_extent(0x10_0000).expect("mapped").serial;
+            set.unmap_exact(0x10_0000, 0x1_0000);
+            serial
+        };
+        let first = release(&mut set);
+        let second = release(&mut set);
+        let since = |set: &ArenaSet, seen| set.removed_since(seen).map(Iterator::collect);
+        assert_eq!(since(&set, 0), Some(vec![first, second]));
+        assert_eq!(since(&set, 1), Some(vec![second]));
+        assert_eq!(since(&set, 2), Some(Vec::new()));
+        for _ in 0..REMOVED_KEPT {
+            release(&mut set);
+        }
+        assert_eq!(since(&set, 1), None);
+        assert_eq!(since(&set, 2).map(|gone| gone.len()), Some(REMOVED_KEPT));
+    }
+
     #[test]
     fn map_write_read_roundtrip() {
         let mut set = ArenaSet::new();
@@ -1249,7 +1338,7 @@ mod tests {
         // Deliberately NOT host-page aligned at either end.
         let start: u64 = 0x60_1234;
         let size: u64 = 0x30_0000;
-        set.discard_range(start, usize::try_from(size).expect("size"))
+        set.discard_range(start, usize::try_from(size).expect("size"), true)
             .expect("decommit");
 
         let mut buf = [0_u8; 16];
