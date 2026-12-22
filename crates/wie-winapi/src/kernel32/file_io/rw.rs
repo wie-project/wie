@@ -48,7 +48,8 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
     let buffer_va = engine.read_rdx()?;
-    let bytes_to_read = engine.read_r8()?;
+    // A DWORD: the register's upper half is undefined.
+    let bytes_to_read = engine.read_r8()? & u64::from(u32::MAX);
     let bytes_read_va = engine.read_r9()?;
 
     // Microsoft Learn: sets *lpNumberOfBytesRead to zero before any work/error check.
@@ -359,6 +360,17 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     // The read side of the open/read chain: one line per real-file read (the
     // console paths return earlier) — see the buffered branch's info! line.
     // Failures return earlier, so reaching this line means success.
+    if overlapped_va != 0 {
+        let end = find_open_file(state, handle).map_or(0, |open_file| open_file.cursor);
+        let offset = read_u64(engine, overlapped_va + 16).context("ReadFile OVERLAPPED offset")?;
+        crate::kernel32::os_floor::finish_file_overlapped(
+            engine,
+            state,
+            handle,
+            overlapped_va,
+            u32::try_from(end.saturating_sub(offset)).unwrap_or(0),
+        );
+    }
     let return_value = 1_u64;
     ctx.finish(return_value)
 }
@@ -376,7 +388,8 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 
     let bytes_to_write = engine
         .read_r8()
-        .context("failed to read R8 for WriteFile")?;
+        .context("failed to read R8 for WriteFile")?
+        & u64::from(u32::MAX);
 
     let bytes_written_va = engine
         .read_r9()
@@ -479,8 +492,18 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     if success && overlapped_va != 0 {
         let offset = read_u64(engine, overlapped_va + 16).context("WriteFile OVERLAPPED offset")?;
         if let Some(open_file) = find_open_file_mut(state, handle) {
-            open_file.cursor = offset;
+            // Both halves 0xFFFFFFFF mean "the end of the file".
+            open_file.cursor = if offset == u64::MAX {
+                open_file.size()
+            } else {
+                offset
+            };
         }
+    }
+    if let Some(open_file) = find_open_file_mut(state, handle)
+        && open_file.append_only
+    {
+        open_file.cursor = open_file.size();
     }
 
     if success {
@@ -610,6 +633,13 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
         if bytes_written_va != 0 {
             write_guest_u32(engine, bytes_written_va, write_len_u32)?;
         }
+        crate::kernel32::os_floor::finish_file_overlapped(
+            engine,
+            state,
+            handle,
+            overlapped_va,
+            write_len_u32,
+        );
 
         tracing::debug!(
             handle,
@@ -643,7 +673,7 @@ pub fn handle_backup_read(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
     let buf = engine.read_rdx()?;
-    let to_read = engine.read_r8()?;
+    let to_read = engine.read_r8()? & u64::from(u32::MAX);
     let bytes_read_va = engine.read_r9()?;
     let _context = arg(engine, 4).unwrap_or(0);
     let _secured = arg(engine, 5).unwrap_or(0);
@@ -713,7 +743,7 @@ pub fn handle_backup_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
     let buf = engine.read_rdx()?;
-    let to_write = engine.read_r8()?;
+    let to_write = engine.read_r8()? & u64::from(u32::MAX);
     let written_va = engine.read_r9()?;
     let _context = arg(engine, 4).unwrap_or(0);
     let _secured = arg(engine, 5).unwrap_or(0);

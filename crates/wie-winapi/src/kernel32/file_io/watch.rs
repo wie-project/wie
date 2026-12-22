@@ -171,11 +171,6 @@ pub fn handle_read_directory_changes_w(
     let overlapped = arg(engine, 6)?;
     let completion_routine = arg(engine, 7)?;
 
-    // Completion routines (APCs) stay unsupported; the overlapped form is not.
-    if completion_routine != 0 {
-        state.process.last_error = ERROR_INVALID_PARAMETER;
-        return ctx.finish(0);
-    }
     if buffer_va == 0 || buffer_len == 0 {
         state.process.last_error = ERROR_INVALID_PARAMETER;
         return ctx.finish(0);
@@ -202,12 +197,20 @@ pub fn handle_read_directory_changes_w(
         return ctx.finish(0);
     }
 
-    // Overlapped form on a handle associated with a completion port: the read
-    // stays pending and completes through the port (Chromium's file watcher
-    // blocks in GetQueuedCompletionStatus waiting for exactly that packet).
+    // Overlapped form: the read stays pending. It completes through the
+    // handle's completion port (Chromium's file watcher blocks in
+    // GetQueuedCompletionStatus waiting for exactly that packet) or through the
+    // completion routine (VS Code's, which waits in an alertable SleepEx).
     if overlapped != 0
         && crate::kernel32::os_floor::arm_pending_dir_read(
-            engine, state, handle, &obj, overlapped, buffer_va, buffer_len,
+            engine,
+            state,
+            handle,
+            &obj,
+            overlapped,
+            buffer_va,
+            buffer_len,
+            completion_routine,
         )
     {
         if bytes_returned_va != 0 {
@@ -223,9 +226,8 @@ pub fn handle_read_directory_changes_w(
         return ctx.finish(1);
     }
     if overlapped != 0 {
-        // Divergence: an overlapped read only completes through a completion
-        // port here (nothing else polls the watch for it), so the port-less
-        // form still fails rather than hanging forever.
+        // Divergence: nothing polls the watch for a read with neither a port
+        // nor a routine, so that form fails rather than hanging forever.
         state.process.last_error = ERROR_INVALID_PARAMETER;
         return ctx.finish(0);
     }
