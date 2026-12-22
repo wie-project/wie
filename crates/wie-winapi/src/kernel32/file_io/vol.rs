@@ -1,12 +1,12 @@
 use super::{
     Context, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_PATH_NOT_FOUND, FAKE_DISK_CLUSTERS, FAKE_DISK_GIB, FAKE_STDIN_HANDLE, HandlerContext,
-    INVALID_FILE_ATTRIBUTES, INVALID_HANDLE_VALUE, LOGICAL_DRIVE_TCHARS, PATH_ARG_MAX, Result,
-    WinApiHandlerResult, WinApiState, filetime_parts, finish_create_file_create_only,
-    handle_move_file_w, is_open_file_handle, low_u32, read_ansi_string_from_cpu,
-    read_wide_string_from_cpu, resolve_full_windows_path, ret_bool_true, ret_u64, stat_guest_path,
-    temp_name_id_u32, write_capped_string_a, write_capped_string_w, write_fixed_dir_a,
-    write_fixed_dir_w, write_guest_u32, write_guest_u64, write_guest_utf16_units,
+    FAKE_DISK_CLUSTERS, FAKE_DISK_GIB, FAKE_STDIN_HANDLE, HandlerContext, INVALID_FILE_ATTRIBUTES,
+    INVALID_HANDLE_VALUE, LOGICAL_DRIVE_TCHARS, PATH_ARG_MAX, Result, WinApiHandlerResult,
+    WinApiState, filetime_parts, finish_create_file_create_only, handle_move_file_w,
+    is_open_file_handle, low_u32, read_ansi_string_from_cpu, read_full_path,
+    read_wide_string_from_cpu, ret_bool_true, ret_u64, temp_name_id_u32, write_capped_string_a,
+    write_capped_string_w, write_fixed_dir_a, write_fixed_dir_w, write_guest_u32, write_guest_u64,
+    write_guest_utf16_units,
 };
 use crate::FileByteLock;
 use crate::guest_layout::FileAttributeData;
@@ -158,24 +158,23 @@ fn get_compressed_file_size(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
 ) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let path_va = engine.read_rcx()?;
-    let _high_va = engine.read_rdx()?;
-    let path = if wide {
-        read_wide_string_from_cpu(engine, path_va, 1024)?
-    } else {
-        read_ansi_string_from_cpu(engine, path_va, 1024)?
-    };
-    let cwd = state.file_io.cwd_utf8();
-    let full = resolve_full_windows_path(&cwd, &path);
-    let stat = stat_guest_path(state, &full);
-    if stat.kind == crate::vfs::PathKind::NotFound {
-        state.process.last_error = ERROR_FILE_NOT_FOUND;
+    let path_va = ctx.engine.read_rcx()?;
+    let _high_va = ctx.engine.read_rdx()?;
+    let Some(full) = read_full_path(ctx, path_va, wide)? else {
         return ctx.finish(INVALID_FILE_ATTRIBUTES);
-    }
-    state.process.last_error = 0;
-    ctx.finish(stat.size)
+    };
+    let paths = crate::vfs::ResolveCtx::of(ctx.state);
+    ctx.unlocked(
+        move |_| crate::vfs::stat_path(&paths, &full),
+        |ctx, stat| {
+            if stat.kind == crate::vfs::PathKind::NotFound {
+                ctx.state.process.last_error = ERROR_FILE_NOT_FOUND;
+                return ctx.finish(INVALID_FILE_ATTRIBUTES);
+            }
+            ctx.state.process.last_error = 0;
+            ctx.finish(stat.size)
+        },
+    )
 }
 /// Handles `KERNEL32.dll!GetCompressedFileSizeA`.
 pub fn handle_get_compressed_file_size_a(
@@ -534,81 +533,55 @@ pub fn handle_set_file_valid_data(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 pub fn handle_get_file_attributes_ex_w(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let path_va = engine.read_rcx()?;
-    let _info_level = engine.read_rdx()?;
-    let info_va = engine.read_r8()?;
-    let path = read_wide_string_from_cpu(engine, path_va, 1024)?;
-    let cwd = state.file_io.cwd_utf8();
-    if path.is_empty() {
-        // Empty names fail like GetFileAttributes (see there).
-        state.process.last_error = ERROR_PATH_NOT_FOUND;
-        return ctx.finish(0);
-    }
-    let full = resolve_full_windows_path(&cwd, &path);
-    let stat = stat_guest_path(state, &full);
-    if stat.kind == crate::vfs::PathKind::NotFound {
-        state.process.last_error = ERROR_FILE_NOT_FOUND;
-        return ctx.finish(0);
-    }
-    if info_va != 0 {
-        with_typed_write::<FileAttributeData, _, _>(engine, info_va, |data| {
-            data.dw_file_attributes = stat.attributes;
-            (data.ft_creation_time_low, data.ft_creation_time_high) =
-                filetime_parts(stat.times.creation);
-            (data.ft_last_access_time_low, data.ft_last_access_time_high) =
-                filetime_parts(stat.times.access);
-            (data.ft_last_write_time_low, data.ft_last_write_time_high) =
-                filetime_parts(stat.times.write);
-            data.n_file_size_high = u32::try_from(stat.size >> 32).unwrap_or(0);
-            data.n_file_size_low = u32::try_from(stat.size & 0xFFFF_FFFF).unwrap_or(0);
-            Ok(())
-        })
-        .context("failed to write WIN32_FILE_ATTRIBUTE_DATA")?;
-    }
-    state.process.last_error = 0;
-    ctx.finish(1)
+    get_file_attributes_ex(ctx, true)
 }
 /// Handles `KERNEL32.dll!GetFileAttributesExA` — real extended attributes via VFS.
 pub fn handle_get_file_attributes_ex_a(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let path_va = engine.read_rcx()?;
-    let _info_level = engine.read_rdx()?;
-    let info_va = engine.read_r8()?;
-    let path = read_ansi_string_from_cpu(engine, path_va, 1024)?;
-    let cwd = state.file_io.cwd_utf8();
-    if path.is_empty() {
-        // Empty names fail like GetFileAttributes (see there).
-        state.process.last_error = ERROR_PATH_NOT_FOUND;
+    get_file_attributes_ex(ctx, false)
+}
+fn get_file_attributes_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+    let path_va = ctx.engine.read_rcx()?;
+    let _info_level = ctx.engine.read_rdx()?;
+    let info_va = ctx.engine.read_r8()?;
+    let Some(full) = read_full_path(ctx, path_va, wide)? else {
         return ctx.finish(0);
-    }
-    let full = resolve_full_windows_path(&cwd, &path);
-    let stat = stat_guest_path(state, &full);
-    if stat.kind == crate::vfs::PathKind::NotFound {
-        state.process.last_error = ERROR_FILE_NOT_FOUND;
-        return ctx.finish(0);
-    }
-    if info_va != 0 {
-        with_typed_write::<FileAttributeData, _, _>(engine, info_va, |data| {
-            data.dw_file_attributes = stat.attributes;
-            (data.ft_creation_time_low, data.ft_creation_time_high) =
-                filetime_parts(stat.times.creation);
-            (data.ft_last_access_time_low, data.ft_last_access_time_high) =
-                filetime_parts(stat.times.access);
-            (data.ft_last_write_time_low, data.ft_last_write_time_high) =
-                filetime_parts(stat.times.write);
-            data.n_file_size_high = u32::try_from(stat.size >> 32).unwrap_or(0);
-            data.n_file_size_low = u32::try_from(stat.size & 0xFFFF_FFFF).unwrap_or(0);
-            Ok(())
-        })
-        .context("failed to write WIN32_FILE_ATTRIBUTE_DATA")?;
-    }
-    state.process.last_error = 0;
-    ctx.finish(1)
+    };
+    let paths = crate::vfs::ResolveCtx::of(ctx.state);
+    ctx.unlocked(
+        move |_| crate::vfs::stat_path(&paths, &full),
+        move |ctx, stat| {
+            if stat.kind == crate::vfs::PathKind::NotFound {
+                ctx.state.process.last_error = ERROR_FILE_NOT_FOUND;
+                return ctx.finish(0);
+            }
+            if info_va != 0 {
+                write_attribute_data(ctx.engine, info_va, &stat)?;
+            }
+            ctx.state.process.last_error = 0;
+            ctx.finish(1)
+        },
+    )
+}
+fn write_attribute_data(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    info_va: u64,
+    stat: &crate::vfs::PathStat,
+) -> Result<()> {
+    with_typed_write::<FileAttributeData, _, _>(engine, info_va, |data| {
+        data.dw_file_attributes = stat.attributes;
+        (data.ft_creation_time_low, data.ft_creation_time_high) =
+            filetime_parts(stat.times.creation);
+        (data.ft_last_access_time_low, data.ft_last_access_time_high) =
+            filetime_parts(stat.times.access);
+        (data.ft_last_write_time_low, data.ft_last_write_time_high) =
+            filetime_parts(stat.times.write);
+        data.n_file_size_high = u32::try_from(stat.size >> 32).unwrap_or(0);
+        data.n_file_size_low = u32::try_from(stat.size & 0xFFFF_FFFF).unwrap_or(0);
+        Ok(())
+    })
+    .context("failed to write WIN32_FILE_ATTRIBUTE_DATA")
 }
 pub fn handle_get_temp_path_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let buffer_len = ctx.engine.read_rcx()?;

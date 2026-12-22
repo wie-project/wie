@@ -4,7 +4,7 @@ use super::path::{guest_basename, paths_equal_ci, wildcard_match};
 use super::volume::{VolumeConfig, guest_path_to_host};
 use foldhash::HashMapExt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -17,9 +17,8 @@ pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 //
 // A guest file probe typically costs 3-4 real `stat()` syscalls: 7-Zip does
 // `GetFileAttributes` → `CreateFile` → `GetFileInformationByHandle` →
-// `CloseHandle` per archive member, and the size-threshold check in
-// `allocate_open_file_ex` adds another. On a wide directory tree that
-// dominates scan time.
+// `CloseHandle` per archive member. On a wide directory tree that dominates
+// scan time.
 //
 // Two independent guards keep the cache honest:
 //
@@ -96,9 +95,6 @@ fn stat_cache_put(host: &Path, stat: &PathStat) {
         );
     });
 }
-
-/// Open fully into memory when size ≤ this (also gates guest I/O mirror).
-pub const BUFFER_SIZE_THRESHOLD: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathKind {
@@ -212,26 +208,51 @@ pub struct DirEntry {
     pub times: FileTimes,
 }
 
-/// Context for resolving existence across bottle/D/mounts/virtual/main PE.
-pub struct ResolveCtx<'a> {
-    pub volumes: &'a VolumeConfig,
-    pub main_module_path: &'a str,
-    pub main_module_file_name: &'a str,
-    pub host_file_mounts: &'a [(String, PathBuf)],
-    pub virtual_files: &'a [(String, usize)],
+/// What a guest path is resolved against: bottle, D:, mounts, virtual files and
+/// the main PE.
+///
+/// A copy, so that a handler can ask the host about a path without the session's
+/// state.
+pub struct ResolveCtx {
+    pub volumes: VolumeConfig,
+    pub main_module_path: String,
+    pub main_module_file_name: String,
+    pub host_file_mounts: Vec<(String, PathBuf)>,
+    pub virtual_files: Vec<(String, usize)>,
     /// Synthetic directories that always exist as dirs (skeleton / known probes).
-    pub synthetic_dirs: &'a [&'a str],
+    pub synthetic_dirs: &'static [&'static str],
 }
 
-impl ResolveCtx<'_> {
+impl ResolveCtx {
+    /// The session's paths as they are now.
+    pub fn of(state: &crate::WinApiState) -> Self {
+        let files = &state.file_io;
+        Self {
+            volumes: files.volumes.clone(),
+            main_module_path: state.process.main_module_path.clone(),
+            main_module_file_name: state.process.main_module_file_name.clone(),
+            host_file_mounts: files
+                .host_file_mounts
+                .iter()
+                .map(|mount| (mount.guest_path.clone(), mount.host_path.clone()))
+                .collect(),
+            virtual_files: files
+                .virtual_files
+                .iter()
+                .map(|file| (file.guest_path.clone(), file.bytes.len()))
+                .collect(),
+            synthetic_dirs: super::DEFAULT_SYNTHETIC_DIRS,
+        }
+    }
+
     pub fn path_is_main_module(&self, path: &str) -> bool {
-        paths_equal_ci(path, self.main_module_path)
-            || guest_basename(path).eq_ignore_ascii_case(self.main_module_file_name)
+        paths_equal_ci(path, &self.main_module_path)
+            || guest_basename(path).eq_ignore_ascii_case(&self.main_module_file_name)
     }
 }
 
 /// Stat a guest path.
-pub fn stat_path(ctx: &ResolveCtx<'_>, full_path: &str) -> PathStat {
+pub fn stat_path(ctx: &ResolveCtx, full_path: &str) -> PathStat {
     if full_path.is_empty() {
         return not_found();
     }
@@ -256,13 +277,13 @@ pub fn stat_path(ctx: &ResolveCtx<'_>, full_path: &str) -> PathStat {
         };
     }
 
-    for (guest, host) in ctx.host_file_mounts {
+    for (guest, host) in &ctx.host_file_mounts {
         if paths_equal_ci(full_path, guest) {
             return stat_host_path(host);
         }
     }
 
-    for (guest, size) in ctx.virtual_files {
+    for (guest, size) in &ctx.virtual_files {
         if paths_equal_ci(full_path, guest) {
             return PathStat {
                 kind: PathKind::File,
@@ -273,7 +294,7 @@ pub fn stat_path(ctx: &ResolveCtx<'_>, full_path: &str) -> PathStat {
         }
     }
 
-    if let Some(map) = guest_path_to_host(ctx.volumes, full_path) {
+    if let Some(map) = guest_path_to_host(&ctx.volumes, full_path) {
         return stat_host_path(&map.host);
     }
 
@@ -296,8 +317,8 @@ pub fn stat_path(ctx: &ResolveCtx<'_>, full_path: &str) -> PathStat {
 
 /// Times for a path answered without a host stat, so a query by path and one
 /// by handle agree when the bottle does hold the file.
-fn mapped_times(ctx: &ResolveCtx<'_>, full_path: &str) -> FileTimes {
-    guest_path_to_host(ctx.volumes, full_path)
+fn mapped_times(ctx: &ResolveCtx, full_path: &str) -> FileTimes {
+    guest_path_to_host(&ctx.volumes, full_path)
         .map_or_else(FileTimes::default, |map| host_file_times(&map.host))
 }
 
@@ -318,7 +339,7 @@ fn is_drive_root(path: &str) -> bool {
         && path_bytes.first().is_some_and(u8::is_ascii_alphabetic)
 }
 
-fn is_synthetic_dir(ctx: &ResolveCtx<'_>, path: &str) -> bool {
+fn is_synthetic_dir(ctx: &ResolveCtx, path: &str) -> bool {
     let trimmed = path.trim_end_matches(['\\', '/']);
     for synthetic_dir in ctx.synthetic_dirs {
         if paths_equal_ci(trimmed, synthetic_dir) {
@@ -368,7 +389,7 @@ fn stat_host_path_uncached(host: &Path) -> PathStat {
 }
 
 /// List directory entries for a guest path (not pattern-filtered).
-pub fn list_dir(ctx: &ResolveCtx<'_>, dir_path: &str) -> Vec<DirEntry> {
+pub fn list_dir(ctx: &ResolveCtx, dir_path: &str) -> Vec<DirEntry> {
     let mut entries = Vec::new();
 
     // Always include . and .. for real/synthetic dirs that exist.
@@ -390,7 +411,7 @@ pub fn list_dir(ctx: &ResolveCtx<'_>, dir_path: &str) -> Vec<DirEntry> {
         times: FileTimes::default(),
     });
 
-    if let Some(map) = guest_path_to_host(ctx.volumes, dir_path)
+    if let Some(map) = guest_path_to_host(&ctx.volumes, dir_path)
         && map.host.is_dir()
         && let Ok(rd) = fs::read_dir(&map.host)
     {
@@ -414,7 +435,7 @@ pub fn list_dir(ctx: &ResolveCtx<'_>, dir_path: &str) -> Vec<DirEntry> {
 
     // Virtual files whose parent is this dir.
     let dir_norm = dir_path.trim_end_matches('\\');
-    for (guest, size) in ctx.virtual_files {
+    for (guest, size) in &ctx.virtual_files {
         let parent = super::path::guest_parent(guest);
         if paths_equal_ci(&parent, dir_norm) || paths_equal_ci(&parent, dir_path) {
             entries.push(DirEntry {
@@ -427,7 +448,7 @@ pub fn list_dir(ctx: &ResolveCtx<'_>, dir_path: &str) -> Vec<DirEntry> {
     }
 
     // Mounts in this dir.
-    for (guest, host) in ctx.host_file_mounts {
+    for (guest, host) in &ctx.host_file_mounts {
         let parent = super::path::guest_parent(guest);
         if paths_equal_ci(&parent, dir_norm) || paths_equal_ci(&parent, dir_path) {
             let (size, times) = fs::metadata(host).map_or((0, FileTimes::default()), |m| {
@@ -444,7 +465,7 @@ pub fn list_dir(ctx: &ResolveCtx<'_>, dir_path: &str) -> Vec<DirEntry> {
 
     // Main module if under dir.
     if !ctx.main_module_path.is_empty() {
-        let parent = super::path::guest_parent(ctx.main_module_path);
+        let parent = super::path::guest_parent(&ctx.main_module_path);
         if paths_equal_ci(&parent, dir_norm) || paths_equal_ci(&parent, dir_path) {
             let name = ctx.main_module_file_name.to_owned();
             if !entries.iter().any(|e| e.name.eq_ignore_ascii_case(&name)) {
@@ -485,7 +506,7 @@ pub fn list_dir(ctx: &ResolveCtx<'_>, dir_path: &str) -> Vec<DirEntry> {
 }
 
 /// Filter list_dir by wildcard mask.
-pub fn list_dir_filtered(ctx: &ResolveCtx<'_>, dir_path: &str, mask: &str) -> Vec<DirEntry> {
+pub fn list_dir_filtered(ctx: &ResolveCtx, dir_path: &str, mask: &str) -> Vec<DirEntry> {
     let mask = if mask.is_empty() || mask == "*.*" {
         "*"
     } else {
@@ -497,9 +518,13 @@ pub fn list_dir_filtered(ctx: &ResolveCtx<'_>, dir_path: &str, mask: &str) -> Ve
         .collect()
 }
 
-/// Read entire host/virtual file bytes (for small buffered opens).
-pub fn read_all_host(path: &Path) -> std::io::Result<Vec<u8>> {
-    fs::read(path)
+/// File length via the shared stat cache (avoids a bare `metadata` syscall).
+pub fn host_file_len(path: &Path) -> std::io::Result<u64> {
+    let stat = stat_host_path(path);
+    if stat.kind == PathKind::NotFound {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    }
+    Ok(stat.size)
 }
 
 /// Create parent dirs and empty file on host.
@@ -543,89 +568,75 @@ pub fn copy_host(from: &Path, to: &Path) -> std::io::Result<u64> {
     fs::copy(from, to)
 }
 
-/// Streamed read at offset from host path (one-shot open+seek+read+close).
-///
-/// Prefer [`cached_read_at`] on `Arc<Mutex<File>>` for hot loops — the one-shot
-/// form pays an `open` + `close` per call.
-pub fn host_read_at(path: &Path, offset: u64, buffer: &mut [u8]) -> std::io::Result<usize> {
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
-    file.read(buffer)
-}
-
-/// Streamed write at offset (extends file as needed).
-///
-/// Prefer [`cached_write_at`] on `Arc<Mutex<File>>` for hot loops.
+/// Write `bytes` at `offset` of the host file at `path`, creating it if needed.
 pub fn host_write_at(path: &Path, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
-    // Writes can extend the file, so the cached size/kind is now stale.
-    bump_fs_epoch();
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(bytes)?;
-    Ok(())
+    write_file_at(&file, offset, bytes)
 }
 
-/// Open (or reuse a cached) `File` for read+write streaming on `path`.
+/// Open an existing host file for a guest handle.
 ///
-/// Reuse is opportunistic: callers pool the returned `Arc<Mutex<File>>` in
-/// `FileIoState::cached_streams`, keyed by the guest-visible file handle, and
-/// drop it on `CloseHandle`. First call pays `File::open`; subsequent calls
-/// are free besides a mutex acquisition and a `seek`.
-pub fn open_stream_cached(path: &Path) -> std::io::Result<std::sync::Arc<std::sync::Mutex<File>>> {
-    let file = OpenOptions::new()
+/// The guest's access rights are kept by the handle, not by the descriptor: it
+/// is opened for writing whenever the host allows that. `must_write` refuses a
+/// file the host only lets us read.
+pub fn open_host_file(path: &Path, must_write: bool) -> std::io::Result<File> {
+    match OpenOptions::new().read(true).write(true).open(path) {
+        Err(error)
+            if !must_write
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+        {
+            File::open(path)
+        }
+        opened => opened,
+    }
+}
+
+/// Create the host file at `path`, or empty the one that is there.
+pub fn create_open_host_file(path: &Path) -> std::io::Result<File> {
+    let created = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
-        .truncate(false)
-        .open(path)?;
-    Ok(std::sync::Arc::new(std::sync::Mutex::new(file)))
-}
-
-/// Read at `offset` from a cached streaming file. Returns bytes read.
-pub fn cached_read_at(
-    file: &std::sync::Arc<std::sync::Mutex<File>>,
-    offset: u64,
-    buffer: &mut [u8],
-) -> std::io::Result<usize> {
-    let mut guard = file
-        .lock()
-        .map_err(|_| std::io::Error::other("cached stream mutex poisoned"))?;
-    guard.seek(SeekFrom::Start(offset))?;
-    guard.read(buffer)
-}
-
-/// Write `bytes` at `offset` to a cached streaming file.
-pub fn cached_write_at(
-    file: &std::sync::Arc<std::sync::Mutex<File>>,
-    offset: u64,
-    bytes: &[u8],
-) -> std::io::Result<()> {
-    // May extend the file — invalidate cached stats.
+        .truncate(true)
+        .open(path);
     bump_fs_epoch();
-    let mut guard = file
-        .lock()
-        .map_err(|_| std::io::Error::other("cached stream mutex poisoned"))?;
-    guard.seek(SeekFrom::Start(offset))?;
-    guard.write_all(bytes)
+    created
 }
 
-/// File length via the shared stat cache (avoids a bare `metadata` syscall).
-pub fn host_file_len(path: &Path) -> std::io::Result<u64> {
-    let stat = stat_host_path(path);
-    if stat.kind == PathKind::NotFound {
-        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+/// Fill `buffer` from `offset` of an open file; short only at the end of it.
+pub fn read_file_at(file: &File, offset: u64, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let mut done = 0;
+    while let Some(rest) = buffer.get_mut(done..).filter(|rest| !rest.is_empty()) {
+        match file.read_at(rest, offset.saturating_add(done as u64)) {
+            Ok(0) => break,
+            Ok(count) => done += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
-    Ok(stat.size)
+    Ok(done)
 }
 
-pub fn host_set_len(path: &Path, len: u64) -> std::io::Result<()> {
+/// Write `bytes` at `offset` of an open file, extending it as needed.
+pub fn write_file_at(file: &File, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+    let written = file.write_all_at(bytes, offset);
+    // After the write: a stat cached while it ran must not outlive it.
     bump_fs_epoch();
-    let file = OpenOptions::new().write(true).open(path)?;
-    file.set_len(len)
+    written
+}
+
+/// Truncate or extend an open file.
+pub fn set_file_len(file: &File, length: u64) -> std::io::Result<()> {
+    let resized = file.set_len(length);
+    bump_fs_epoch();
+    resized
 }
 
 /// Default synthetic directory list for Win10 skeleton probes.
