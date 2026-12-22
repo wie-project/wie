@@ -128,7 +128,7 @@ fn column(activity: Activity) -> usize {
     match activity {
         Activity::Guest => 0,
         Activity::Translate => 1,
-        Activity::Handler(_) => 2,
+        Activity::Handler(_) | Activity::Unlocked(_) => 2,
         Activity::StateLock => 3,
         Activity::Host => 4,
         Activity::Wait(_) => 5,
@@ -193,6 +193,8 @@ struct Samples {
     row: Duration,
     threads: Vec<Seen>,
     calls: Vec<(Box<str>, u64)>,
+    /// Seconds others waited for the state lock while a handler ran with it.
+    blocked: HashMap<Option<u32>, f64>,
 }
 
 impl Samples {
@@ -212,6 +214,10 @@ impl Samples {
             })
             .collect();
         let (mut last, mut looks) = (begun, 0_u32);
+        let mut blocked: HashMap<Option<u32>, f64> = HashMap::default();
+        // Guest process → its threads that wait for the lock, and the handler
+        // that runs with it.
+        let mut locks: HashMap<u32, (u32, Option<u32>)> = HashMap::default();
         while begun.elapsed() < window {
             std::thread::sleep(PERIOD);
             if activity::started() != started {
@@ -229,6 +235,7 @@ impl Samples {
             let seconds = now.duration_since(last).as_secs_f64();
             let at = last.duration_since(begun).as_nanos() / row.as_nanos();
             let at = usize::try_from(at).unwrap_or(usize::MAX);
+            locks.clear();
             for seen in &mut threads {
                 // Held here only: the thread has ended.
                 if Arc::strong_count(&seen.thread) == 1 {
@@ -236,12 +243,26 @@ impl Samples {
                 }
                 let doing = seen.thread.activity();
                 seen.spent.add(doing, seconds);
+                match doing {
+                    Activity::StateLock => {
+                        locks.entry(seen.thread.process()).or_default().0 += 1;
+                    }
+                    Activity::Handler(name) => {
+                        locks.entry(seen.thread.process()).or_default().1 = name;
+                    }
+                    _ => {}
+                }
                 *seen.by_activity.entry(doing).or_default() += seconds;
                 if seen.rows.len() <= at {
                     seen.rows.resize(at + 1, Spent::default());
                 }
                 if let Some(row) = seen.rows.get_mut(at) {
                     row.add(doing, seconds);
+                }
+            }
+            for &(waiting, holder) in locks.values() {
+                if waiting > 0 {
+                    *blocked.entry(holder).or_default() += f64::from(waiting) * seconds;
                 }
             }
             last = now;
@@ -257,6 +278,7 @@ impl Samples {
             row,
             threads,
             calls: activity::calls(),
+            blocked,
         }
     }
 }
@@ -290,6 +312,7 @@ fn write_report(
     write_processes(out, samples)?;
     write_threads(out, samples)?;
     write_calls(out, samples)?;
+    write_lock(out, samples)?;
     write_waits(out, samples)?;
     if timeline {
         write_timeline(out, samples)?;
@@ -365,7 +388,7 @@ fn write_calls(out: &mut String, samples: &Samples) -> std::fmt::Result {
     let mut spent: HashMap<Option<u32>, f64> = HashMap::default();
     for seen in &samples.threads {
         for (&doing, seconds) in &seen.by_activity {
-            if let Activity::Handler(name) = doing {
+            if let Activity::Handler(name) | Activity::Unlocked(name) = doing {
                 *spent.entry(name).or_default() += seconds;
             }
         }
@@ -399,6 +422,19 @@ fn write_calls(out: &mut String, samples: &Samples) -> std::fmt::Result {
             calls.2,
             calls.1
         )?;
+    }
+    writeln!(out)
+}
+
+/// Who had the state lock while others waited for it, as of each look.
+fn write_lock(out: &mut String, samples: &Samples) -> std::fmt::Result {
+    let all: f64 = samples.blocked.values().sum();
+    writeln!(out, "Waiting for the WinAPI lock: {:.0} ms", all * 1e3)?;
+    for (seconds, holder) in ranked(samples.blocked.clone()).into_iter().take(ROWS) {
+        let name = holder
+            .and_then(|id| samples.calls.get(id as usize))
+            .map_or("no handler: it changed hands", |(name, _)| &**name);
+        writeln!(out, "{name:<40}{:>8.0}", seconds * 1e3)?;
     }
     writeln!(out)
 }

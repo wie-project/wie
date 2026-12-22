@@ -63,6 +63,8 @@ pub enum Activity {
     /// A WinAPI handler; the number is an index into [`calls`], when a snapshot
     /// was sampling as the call began.
     Handler(Option<u32>),
+    /// The same handler, in a part that has given the WinAPI state lock back.
+    Unlocked(Option<u32>),
     /// Waiting for the WinAPI state lock.
     StateLock,
     Wait(Wait),
@@ -70,11 +72,13 @@ pub enum Activity {
 
 impl Activity {
     fn encode(self) -> u64 {
+        let named = |name: Option<u32>| name.map_or(0, |name| u64::from(name) + 1);
         let (kind, arg) = match self {
             Self::Host => (0, 0),
             Self::Guest => (1, 0),
             Self::Translate => (2, 0),
-            Self::Handler(name) => (3, name.map_or(0, |name| u64::from(name) + 1)),
+            Self::Handler(name) => (3, named(name)),
+            Self::Unlocked(name) => (6, named(name)),
             Self::StateLock => (4, 0),
             Self::Wait(wait) => (5, wait as u64),
         };
@@ -83,10 +87,12 @@ impl Activity {
 
     fn decode(state: u64) -> Self {
         let arg = state >> 8;
+        let name = || arg.checked_sub(1).and_then(|name| u32::try_from(name).ok());
         match state & 0xff {
             1 => Self::Guest,
             2 => Self::Translate,
-            3 => Self::Handler(arg.checked_sub(1).and_then(|name| u32::try_from(name).ok())),
+            3 => Self::Handler(name()),
+            6 => Self::Unlocked(name()),
             4 => Self::StateLock,
             5 => Self::Wait(
                 *Wait::ALL
@@ -286,6 +292,16 @@ pub fn enter_handler(name: &str) -> Entered {
     enter(Activity::Handler(id))
 }
 
+/// [`enter`] for a part of the current handler that runs without the state lock.
+#[must_use]
+pub fn enter_unlocked() -> Entered {
+    let name = CURRENT.try_with(|thread| match thread.activity() {
+        Activity::Handler(name) | Activity::Unlocked(name) => name,
+        _ => None,
+    });
+    enter(Activity::Unlocked(name.unwrap_or(None)))
+}
+
 /// Every API called since the last [`Sampling::begin`], and how often.
 #[must_use]
 pub fn calls() -> Vec<(Box<str>, u64)> {
@@ -308,6 +324,7 @@ mod tests {
             Activity::Handler(None),
             Activity::Handler(Some(0)),
             Activity::Handler(Some(u32::MAX)),
+            Activity::Unlocked(Some(3)),
             Activity::StateLock,
         ];
         for activity in waits.into_iter().chain(rest) {
