@@ -40,14 +40,6 @@ crate::soft_dispatch::soft_exports! {
     ("netwkstagetinfo", handle_net_wksta_get_info),
 }
 
-/// Dispatch a `NETAPI32.dll` export by name (case-insensitive).
-pub fn dispatch_netapi32(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
-}
-
 fn encode_wide_nul(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity((text.len() + 1) * 2);
     for unit in text.encode_utf16() {
