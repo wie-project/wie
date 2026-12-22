@@ -6,6 +6,7 @@ use super::encode::{
     encode_load_u32_table,
 };
 use wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET;
+use wie_winapi::port::{FakeVa, decode_fake_va};
 
 /// Kind of in-guest stub to plant at a fake API VA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,6 +81,15 @@ pub(crate) enum GuestStubKind {
     /// `TlsGetValue`: TEB slot of the running thread; indices past the TEB
     /// slots jump to the host handler at `fallback_va`.
     TlsGetValue { fallback_va: u64 },
+    /// `AcquireSRWLockExclusive`: takes a free lock (0 → the running thread's
+    /// TID) in the guest. Anything else, contention first of all, jumps to the
+    /// host handler, which owns the word's other states.
+    SrwAcquireExclusive { fallback_va: u64 },
+    /// `TryAcquireSRWLockExclusive`: the same, returning TRUE.
+    SrwTryAcquireExclusive { fallback_va: u64 },
+    /// `ReleaseSRWLockExclusive`: frees a lock nobody waits for. A word marked
+    /// with `SRW_WAITERS_BIT` is released by the host, which wakes the waiter.
+    SrwReleaseExclusive { fallback_va: u64 },
     /// `GetSystemMetrics` / `GetSysColor`: load `u32` from table\[rcx\] if rcx < max.
     LoadU32FromTable { table_va: u64, max_index: u32 },
     /// `GetSysColorBrush`: return `base + color_index` (Microsoft: HBRUSH handle).
@@ -113,6 +123,22 @@ pub(crate) enum GuestStubKind {
 }
 
 impl GuestStubKind {
+    /// This kind for the soft-table entry at `entry_va`: a kind that falls back
+    /// to the host gets the alias of that entry.
+    #[must_use]
+    pub(super) fn at(self, entry_va: u64) -> Self {
+        let Some(FakeVa::Unresolved(index)) = decode_fake_va(entry_va) else {
+            return self;
+        };
+        let fallback_va = FakeVa::UnresolvedAlias(index).encode();
+        match self {
+            Self::SrwAcquireExclusive { .. } => Self::SrwAcquireExclusive { fallback_va },
+            Self::SrwTryAcquireExclusive { .. } => Self::SrwTryAcquireExclusive { fallback_va },
+            Self::SrwReleaseExclusive { .. } => Self::SrwReleaseExclusive { fallback_va },
+            other => other,
+        }
+    }
+
     /// Encodes the stub body. Most stubs fit the 16-byte IAT stride; longer ones
     /// are planted outside the hooked range with a 12-byte `jmp` at the IAT.
     #[must_use]
@@ -173,6 +199,15 @@ impl GuestStubKind {
                 encode_with(cfg, |ctx| ctx.encode_fls_set(max_slots))
             }
             Self::TlsGetValue { fallback_va } => super::encode::encode_tls_get(fallback_va),
+            Self::SrwAcquireExclusive { fallback_va } => {
+                super::encode::encode_srw_acquire(fallback_va, false)
+            }
+            Self::SrwTryAcquireExclusive { fallback_va } => {
+                super::encode::encode_srw_acquire(fallback_va, true)
+            }
+            Self::SrwReleaseExclusive { fallback_va } => {
+                super::encode::encode_srw_release(fallback_va)
+            }
             Self::LoadU32FromTable {
                 table_va,
                 max_index,
@@ -211,6 +246,9 @@ impl GuestStubKind {
             Self::LoadZx64FromVa(_) => false,
             Self::LoadLastError => false,
             Self::TlsGetValue { .. } => true,
+            Self::SrwAcquireExclusive { .. } => true,
+            Self::SrwTryAcquireExclusive { .. } => true,
+            Self::SrwReleaseExclusive { .. } => true,
             Self::StoreLastError => false,
             Self::CopyU64FromVaToRcxPtr { .. } => true,
             Self::CopyU64FromVaToRcxPtrRetOne { .. } => true,
@@ -260,6 +298,9 @@ impl GuestStubKind {
             Self::FlsGetValue { .. } => false,  // GS-relative: no embedded guest VA
             Self::FlsSetValue { .. } => false,  // GS-relative: no embedded guest VA
             Self::TlsGetValue { .. } => false,  // constant alias VA
+            Self::SrwAcquireExclusive { .. } => false, // alias VA, from the entry
+            Self::SrwTryAcquireExclusive { .. } => false,
+            Self::SrwReleaseExclusive { .. } => false,
             Self::LoadU32FromTable { .. } => true,
             Self::SysColorBrush { .. } => true, // FAKE_SYSCOLOR_BRUSH_BASE constant — harmless re-classify
             Self::GetCurrentDirectoryW { .. } => true,

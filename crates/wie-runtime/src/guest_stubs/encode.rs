@@ -278,6 +278,60 @@ pub(super) fn encode_tls_get(fallback_va: u64) -> Vec<u8> {
     buf
 }
 
+/// `gs:[TEB.ClientId.UniqueThread]` as the SIB + disp32 of a `mov r32, gs:[..]`.
+fn teb_thread_id_operand() -> [u8; 5] {
+    let offset = u32::try_from(wie_cpu::guest_layout::TEB_CLIENT_ID_THREAD_OFFSET).unwrap_or(0);
+    let [a, b, c, d] = offset.to_le_bytes();
+    [0x25, a, b, c, d]
+}
+
+/// `mov rax, fallback ; jmp rax`, with the rel8 branches at `from` aimed at it.
+fn append_host_fallback(buf: &mut Vec<u8>, from: &[usize], fallback_va: u64) {
+    let host_at = buf.len();
+    buf.extend_from_slice(&[0x48, 0xb8]);
+    buf.extend_from_slice(&fallback_va.to_le_bytes());
+    buf.extend_from_slice(&[0xff, 0xe0]);
+    for &imm in from {
+        patch_rel8(buf, imm, imm + 1, host_at);
+    }
+}
+
+/// `[Try]AcquireSRWLockExclusive(lock)`: 0 → this thread's TID, else the host.
+pub(super) fn encode_srw_acquire(fallback_va: u64, returns_true: bool) -> Vec<u8> {
+    // test rcx, rcx ; jz .host
+    let mut buf = vec![0x48, 0x85, 0xc9, 0x74, 0x00];
+    let null_imm = buf.len() - 1;
+    // mov edx, gs:[tid]
+    buf.extend_from_slice(&[0x65, 0x8b, 0x14]);
+    buf.extend_from_slice(&teb_thread_id_operand());
+    // xor eax, eax ; lock cmpxchg [rcx], rdx ; jne .host
+    buf.extend_from_slice(&[0x31, 0xc0, 0xf0, 0x48, 0x0f, 0xb1, 0x11, 0x75, 0x00]);
+    let held_imm = buf.len() - 1;
+    if returns_true {
+        // mov eax, 1
+        buf.extend_from_slice(&[0xb8, 1, 0, 0, 0]);
+    }
+    buf.push(0xc3);
+    append_host_fallback(&mut buf, &[null_imm, held_imm], fallback_va);
+    buf
+}
+
+/// `ReleaseSRWLockExclusive(lock)`: this thread's TID → 0, else the host.
+pub(super) fn encode_srw_release(fallback_va: u64) -> Vec<u8> {
+    // test rcx, rcx ; jz .host
+    let mut buf = vec![0x48, 0x85, 0xc9, 0x74, 0x00];
+    let null_imm = buf.len() - 1;
+    // mov eax, gs:[tid]
+    buf.extend_from_slice(&[0x65, 0x8b, 0x04]);
+    buf.extend_from_slice(&teb_thread_id_operand());
+    // xor edx, edx ; lock cmpxchg [rcx], rdx ; jne .host ; ret
+    buf.extend_from_slice(&[0x31, 0xd2, 0xf0, 0x48, 0x0f, 0xb1, 0x11, 0x75, 0x00]);
+    let marked_imm = buf.len() - 1;
+    buf.push(0xc3);
+    append_host_fallback(&mut buf, &[null_imm, marked_imm], fallback_va);
+    buf
+}
+
 pub(super) fn encode_load_u32_table(table_va: u64, max_index: u32) -> Vec<u8> {
     // cmp rcx, max ; jae .zero
     // mov rax, table ; mov eax, [rax+rcx*4] ; ret

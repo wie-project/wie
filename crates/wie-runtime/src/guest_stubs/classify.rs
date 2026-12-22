@@ -129,6 +129,16 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
             ),
         }
     }),
+    // The host-fallback VA is the entry's own, so it is filled in at plant time.
+    ("KERNEL32.dll", "AcquireSRWLockExclusive", |_| {
+        GuestStubKind::SrwAcquireExclusive { fallback_va: 0 }
+    }),
+    ("KERNEL32.dll", "TryAcquireSRWLockExclusive", |_| {
+        GuestStubKind::SrwTryAcquireExclusive { fallback_va: 0 }
+    }),
+    ("KERNEL32.dll", "ReleaseSRWLockExclusive", |_| {
+        GuestStubKind::SrwReleaseExclusive { fallback_va: 0 }
+    }),
     (NT_LIBRARY, "FlsGetValue", |_| GuestStubKind::FlsGetValue {
         max_slots: GUEST_FLS_SLOT_COUNT,
     }),
