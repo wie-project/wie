@@ -252,7 +252,7 @@ pub(crate) fn host_move(
 fn set_geometry(window: &mut crate::WindowRecord, rect: (i32, i32, i32, i32)) {
     (window.x, window.y, window.width, window.height) = rect;
     window.client_rect = (0, 0, window.width, window.height);
-    window.invalidated = true;
+    window.invalidate();
     window.flags.insert(WindowFlags::ERASE_BACKGROUND);
 }
 
