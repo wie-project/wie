@@ -652,7 +652,7 @@ pub(crate) fn set_button_check_state(state: &mut WinApiState, hwnd: u64, value: 
         *checked = value;
     }
     if let Some(window) = find_window_mut(state, hwnd) {
-        window.invalidated = true;
+        window.invalidate();
     }
 }
 
@@ -1142,7 +1142,7 @@ impl ControlClassKind {
                 };
                 if let Some(window) = find_window_mut(state, hwnd) {
                     window.control_text = text.clone();
-                    window.invalidated = true;
+                    window.invalidate();
                 }
                 // The text changed: an EDIT's cached EM_GETHANDLE buffer is
                 // stale (the old handle is the guest's to LocalFree), and the
