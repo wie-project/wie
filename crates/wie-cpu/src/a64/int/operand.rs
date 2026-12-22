@@ -12,6 +12,9 @@ impl Emitter {
     /// Compute an effective address into `rd`. Never touches the flags.
     pub(in crate::a64) fn lea(&mut self, a: &Address, rd: u32) {
         self.sum(true, a, rd);
+        if a.segment {
+            self.op(asm::add_sub(true, false, false, rd, rd, SEG, 0));
+        }
     }
 
     /// Compute the address of an access of `bytes` bytes into `ADDR`, but for
@@ -26,7 +29,8 @@ impl Emitter {
         times as u32
     }
 
-    /// [`Self::lea`], or its low half, which leaves the high one zero.
+    /// The sum without the segment base, as `lea` wants it, or its low half,
+    /// which leaves the high one zero.
     pub(in crate::a64) fn sum(&mut self, wide: bool, a: &Address, rd: u32) {
         // `rd` is written last or from itself only, so it may alias base/index.
         let mut disp = a.disp;

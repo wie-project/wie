@@ -58,14 +58,17 @@ impl Emitter {
         match (a.base, a.index) {
             // The guest's own base register, so the core can pair it with
             // neighbouring integer accesses.
-            (Some(base), None) if a.disp >= 0 && a.disp % size == 0 && a.disp / size < 4096 => {
+            (Some(base), None)
+                if !a.segment && a.disp >= 0 && a.disp % size == 0 && a.disp / size < 4096 =>
+            {
                 self.guard(Some(base), bytes, load);
                 self.op(access(base, (a.disp / size) as u32));
             }
             // Base plus a scaled index plus a displacement: same fold as the
             // integer path, one word cheaper than summing the whole address.
             (Some(base), Some((index, scale)))
-                if (0..4096).contains(&a.disp)
+                if !a.segment
+                    && (0..4096).contains(&a.disp)
                     && (scale == 0 || scale == size.trailing_zeros())
                     && !crate::a64::translate::guard_enabled() =>
             {
