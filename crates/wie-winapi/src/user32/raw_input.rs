@@ -1232,22 +1232,27 @@ pub fn is_raw_input_input_sink(hwnd: u64, usage_page: u16, usage: u16) -> bool {
 }
 
 /// Dispatch the RawInput lane of `dispatch_user32_extra`.
-pub(crate) fn dispatch_raw_input(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    let lowercase_name = name.to_ascii_lowercase();
-    match lowercase_name.as_str() {
-        "registerrawinputdevices" => Ok(Some(handle_register_raw_input_devices(ctx)?)),
-        "getregisteredrawinputdevices" => Ok(Some(handle_get_registered_raw_input_devices(ctx)?)),
-        "getrawinputdevicelist" => Ok(Some(handle_get_raw_input_device_list(ctx)?)),
-        "getrawinputdeviceinfoa" => Ok(Some(handle_get_raw_input_device_info(ctx, false)?)),
-        "getrawinputdeviceinfow" => Ok(Some(handle_get_raw_input_device_info(ctx, true)?)),
-        "getrawinputbuffer" => Ok(Some(handle_get_raw_input_buffer(ctx)?)),
-        "getrawinputdata" => Ok(Some(handle_get_raw_input_data(ctx)?)),
-        "defrawinputproc" => Ok(Some(handle_def_raw_input_proc(ctx)?)),
-        _ => Ok(None),
-    }
+pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandler> {
+    let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
+        "registerrawinputdevices" => handle_register_raw_input_devices,
+
+        "getregisteredrawinputdevices" => handle_get_registered_raw_input_devices,
+
+        "getrawinputdevicelist" => handle_get_raw_input_device_list,
+
+        "getrawinputdeviceinfoa" => |ctx| handle_get_raw_input_device_info(ctx, false),
+
+        "getrawinputdeviceinfow" => |ctx| handle_get_raw_input_device_info(ctx, true),
+
+        "getrawinputbuffer" => handle_get_raw_input_buffer,
+
+        "getrawinputdata" => handle_get_raw_input_data,
+
+        "defrawinputproc" => handle_def_raw_input_proc,
+
+        _ => return None,
+    };
+    Some(handler)
 }
 
 /// Handles `USER32.dll!RegisterRawInputDevices`.
