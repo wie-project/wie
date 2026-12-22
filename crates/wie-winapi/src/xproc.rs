@@ -80,7 +80,7 @@ pub enum Duplicable {
     Process(Arc<ProcessObject>),
     /// A thread object.
     Thread(Arc<ThreadObject>),
-    /// An open file, already switched to streaming from its host file.
+    /// An open file.
     File(Box<OpenGuestFile>),
 }
 
@@ -125,31 +125,16 @@ pub fn describe(state: &mut WinApiState, handle: u64) -> Result<Duplicable, u32>
     }
 }
 
-/// Describe an open file, moving its contents to the host file first so the
-/// two handles share them.
+/// Describe an open file. Both handles then read and write the one open host
+/// file; a virtual file has none to share.
 fn describe_file(state: &mut WinApiState, handle: u64) -> Result<Duplicable, u32> {
-    crate::kernel32::file_io::persist_open_file_to_host(state, handle);
     let Some(file) = state.file_io.open_files.get_mut(&handle) else {
         return Err(crate::kernel32::ERROR_INVALID_HANDLE);
     };
-    let has_host_file = file
-        .host_path
-        .as_deref()
-        .is_some_and(std::path::Path::exists);
-    if !file.null_device && (!has_host_file || file.host_dirty) {
-        return Err(not_supported(handle, "file without a usable host file"));
-    }
-    // A handle in the in-guest size/cursor table must stay buffered: dropping
-    // it from that table needs the source's engine, which is not here.
-    if !file.null_device && file.guest_slot_index.is_none() {
-        file.bytes = Vec::new();
-        file.streaming = true;
+    if !file.null_device && file.host_path.is_none() {
+        return Err(not_supported(handle, "file without a host file"));
     }
     let mut copy = file.clone();
-    if !copy.null_device {
-        copy.bytes = Vec::new();
-        copy.streaming = true;
-    }
     copy.guest_slot_index = None;
     // Unlink when the last handle closes: the receiver normally outlives the
     // sender's, so the duty moves with the copy.
@@ -261,7 +246,6 @@ pub fn close_source(state: &mut WinApiState, handle: u64) -> bool {
     }
     if state.file_io.open_files.remove(&handle).is_some() {
         state.file_io.dir_scans.remove(&handle);
-        state.file_io.cached_streams.remove(&handle);
         return true;
     }
     state

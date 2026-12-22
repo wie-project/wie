@@ -251,16 +251,9 @@ fn file_stamp(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTi
 }
 
 /// Read the bytes of an open `CreateFile` handle (the `ByHandle` path).
-fn read_open_handle_bytes<'a>(
-    state: &'a WinApiState,
-    handle: u64,
-) -> Option<std::borrow::Cow<'a, [u8]>> {
+fn read_open_handle_bytes(state: &WinApiState, handle: u64) -> Option<Vec<u8>> {
     let open = state.file_io.open_files.get(&handle)?;
-    if !open.bytes.is_empty() {
-        return Some(std::borrow::Cow::Borrowed(&open.bytes));
-    }
-    let host = open.host_path.as_ref()?;
-    std::fs::read(host).ok().map(std::borrow::Cow::Owned)
+    open.contents().ok()
 }
 
 /// Shared `GetFileVersionInfoSize*` tail: resolve, size, write the handle.

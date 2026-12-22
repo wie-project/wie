@@ -407,12 +407,12 @@ impl SyncState {
 
     /// Register a file mapping (`CreateFileMappingW`).
     ///
-    /// The mapping captures the mapped file's guest path and size; the actual
-    /// byte copy happens at `MapViewOfFile` time so the file can be re-read
-    /// after the source handle closes.
+    /// The mapping keeps the file open; the actual byte copy happens at
+    /// `MapViewOfFile` time, after the source handle may have closed.
     pub fn register_file_mapping(
         &mut self,
         guest_path: String,
+        file: Option<Arc<std::fs::File>>,
         size: u64,
     ) -> (u64, Arc<FileMappingObject>) {
         let handle = self.alloc_handle();
@@ -420,6 +420,7 @@ impl SyncState {
         let object = Arc::new(FileMappingObject {
             handle: handle_u64,
             guest_path,
+            file,
             size,
         });
         self.objects
@@ -1622,6 +1623,8 @@ pub struct FileMappingObject {
     pub handle: u64,
     /// The mapped file's guest path (`C:\...` / `Z:\pick{N}\...`).
     pub guest_path: String,
+    /// The host file, when there is one.
+    pub file: Option<Arc<std::fs::File>>,
     /// Mapped size in bytes (the file size at creation).
     pub size: u64,
 }
