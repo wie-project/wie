@@ -281,6 +281,10 @@ impl CpuEngine for IcedCpu {
         lock_rd(&self.mem).mem_fill(address, byte, len)
     }
 
+    fn mem_discard(&mut self, address: u64, len: usize) -> bool {
+        lock_rd(&self.mem).mem_discard(address, len)
+    }
+
     fn mem_generation(&self) -> u64 {
         lock_rd(&self.mem).generation()
     }
