@@ -65,32 +65,30 @@ impl Emitter {
             // Base plus a scaled index plus a displacement: same fold as the
             // integer path, one word cheaper than summing the whole address.
             (Some(base), Some((index, scale)))
-                if a.disp > 0
-                    && a.disp < 4096
+                if (0..4096).contains(&a.disp)
                     && (scale == 0 || scale == size.trailing_zeros())
                     && !crate::a64::translate::guard_enabled() =>
             {
-                self.op(asm::add_sub_imm(
-                    true,
-                    false,
-                    false,
-                    ADDR,
-                    base,
-                    a.disp as u32,
-                ));
+                let base = if a.disp == 0 {
+                    base
+                } else {
+                    let disp = a.disp as u32;
+                    self.op(asm::add_sub_imm(true, false, false, ADDR, base, disp));
+                    ADDR
+                };
                 self.op(asm::vector_indexed(
                     bytes,
                     load,
                     rt,
-                    ADDR,
+                    base,
                     index,
                     scale != 0,
                 ));
             }
             _ => {
-                self.lea(&a, ADDR);
+                let index = self.lea_for(&a, size);
                 self.guard(None, bytes, load);
-                self.op(access(ADDR, 0));
+                self.op(access(ADDR, index));
             }
         }
         Ok(())

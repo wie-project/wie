@@ -11,34 +11,53 @@ use crate::a64::invalid_access;
 impl Emitter {
     /// Compute an effective address into `rd`. Never touches the flags.
     pub(in crate::a64) fn lea(&mut self, a: &Address, rd: u32) {
+        self.sum(true, a, rd);
+    }
+
+    /// Compute the address of an access of `bytes` bytes into `ADDR`, but for
+    /// what the access itself adds: the number of times `bytes` returned.
+    pub(in crate::a64) fn lea_for(&mut self, a: &Address, bytes: i64) -> u32 {
+        let times = a.disp / bytes;
+        if a.disp % bytes != 0 || !(1..4096).contains(&times) {
+            self.lea(a, ADDR);
+            return 0;
+        }
+        self.lea(&Address { disp: 0, ..*a }, ADDR);
+        times as u32
+    }
+
+    /// [`Self::lea`], or its low half, which leaves the high one zero.
+    pub(in crate::a64) fn sum(&mut self, wide: bool, a: &Address, rd: u32) {
         // `rd` is written last or from itself only, so it may alias base/index.
         let mut disp = a.disp;
         match (a.base, a.index) {
-            (Some(b), Some((i, s))) => self.op(asm::add_sub(true, false, false, rd, b, i, s)),
-            (None, Some((i, s))) => self.op(asm::add_sub(true, false, false, rd, ZR, i, s)),
-            (Some(b), None) if disp == 0 => self.op(asm::mov(true, rd, b)),
+            (Some(b), Some((i, s))) => self.op(asm::add_sub(wide, false, false, rd, b, i, s)),
+            (None, Some((i, s))) => self.op(asm::add_sub(wide, false, false, rd, ZR, i, s)),
+            (Some(b), None) if disp == 0 => self.op(asm::mov(wide, rd, b)),
             (Some(b), None) if disp.unsigned_abs() < 4096 => {
                 let imm = disp.unsigned_abs() as u32;
-                self.op(asm::add_sub_imm(true, disp < 0, false, rd, b, imm));
+                self.op(asm::add_sub_imm(wide, disp < 0, false, rd, b, imm));
                 return;
             }
             (Some(b), None) => {
                 asm::mov_imm(&mut self.code, IMM, disp as u64);
-                self.op(asm::add_sub(true, false, false, rd, b, IMM, 0));
+                self.op(asm::add_sub(wide, false, false, rd, b, IMM, 0));
                 return;
             }
             (None, None) => {
-                asm::mov_imm(&mut self.code, rd, disp as u64);
+                let value = disp as u64;
+                let value = if wide { value } else { value & 0xffff_ffff };
+                asm::mov_imm(&mut self.code, rd, value);
                 disp = 0;
             }
         }
         if disp == 0 {
         } else if disp.unsigned_abs() < 4096 {
             let imm = disp.unsigned_abs() as u32;
-            self.op(asm::add_sub_imm(true, disp < 0, false, rd, rd, imm));
+            self.op(asm::add_sub_imm(wide, disp < 0, false, rd, rd, imm));
         } else {
             asm::mov_imm(&mut self.code, IMM, disp as u64);
-            self.op(asm::add_sub(true, false, false, rd, rd, IMM, 0));
+            self.op(asm::add_sub(wide, false, false, rd, rd, IMM, 0));
         }
     }
 
@@ -112,9 +131,9 @@ impl Emitter {
                 // takes: the sum is the address, and it is the sum that must be
                 // tested (a scaled index can carry a clear top bit into a set
                 // one).
-                self.lea(a, ADDR);
+                let index = self.lea_for(a, bytes);
                 self.guard(None, 1 << size as u32, load);
-                self.op(asm::mem_scaled(size, load, rt, ADDR, 0));
+                self.op(asm::mem_scaled(size, load, rt, ADDR, index));
             }
         }
     }
