@@ -1096,10 +1096,9 @@ impl QuantumHooks for SessionPumpHooks<'_> {
             // GetLastError stub (its engine's GS-relative TEB read, no host
             // stop).
             let handler_t0 = self.profile_enabled.then(Instant::now);
-            {
-                let winapi_state = &mut *guard;
-                core.run_handler(winapi_state, resolved)?;
-            }
+            let outcome;
+            (guard, outcome) = core.run_handler(guard, resolved);
+            outcome?;
             if let Some(t0) = handler_t0 {
                 self.profile
                     .record_handler(t0.elapsed().as_nanos(), true, export_key.as_deref());
@@ -1110,7 +1109,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
         }
 
         let handler_t0 = self.profile_enabled.then(Instant::now);
-        let dispatch_result = core.run_handler(&mut guard, resolved);
+        let dispatch_result;
+        (guard, dispatch_result) = core.run_handler(guard, resolved);
         let handler_ns = handler_t0.map(|t0| t0.elapsed().as_nanos()).unwrap_or(0);
 
         match dispatch_result {

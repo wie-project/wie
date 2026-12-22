@@ -24,17 +24,6 @@ use wie_winapi::port::{
     resolve_wait_target, sleep_park_duration,
 };
 
-/// Engine-only `KERNEL32` VA calls that skip the `shared_winapi` mutex.
-#[derive(Debug, Clone, Copy)]
-enum VaFastOp {
-    /// `VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect)`.
-    Alloc,
-    /// `VirtualFree(lpAddress, dwSize, dwFreeType)`.
-    Free,
-    /// `VirtualProtect(lpAddress, dwSize, flNewProtect, lpflOldProtect)`.
-    Protect,
-}
-
 /// Atomic SRWLock Try*/Release calls that skip the `shared_winapi` mutex.
 #[derive(Debug, Clone, Copy)]
 enum SrwFastOp {
@@ -473,7 +462,9 @@ pub(crate) fn dispatch_worker_policy(
         winapi_state.scheduler().set_exit_code(code);
         return Ok(Step::ExitThread(code));
     }
-    match core.run_handler(winapi_state, resolved) {
+    let (mut guard, outcome) = core.run_handler(guard, resolved);
+    let winapi_state = &mut *guard;
+    match outcome {
         Ok(_) => {
             // Publish handler writes (`process.last_error`) back to this
             // thread's per-thread slot and its engine's GS-relative TEB
@@ -778,20 +769,49 @@ impl<'a> QuantumCore<'a> {
     }
 
     /// Shared dispatch mechanics: build a `HandlerContext` and invoke the
-    /// dense or string dispatcher. Returns the raw handler outcome.
-    pub(crate) fn run_handler(
+    /// dense or string dispatcher. Returns the raw handler outcome, and the
+    /// guard: a handler may have given it back in between
+    /// ([`HandlerContext::unlocked`]).
+    pub(crate) fn run_handler<'g>(
         &mut self,
-        winapi_state: &mut WinApiState,
+        mut guard: OrderedState<'g>,
         resolved: &ResolvedFakeApi,
-    ) -> Result<wie_winapi::port::WinApiHandlerResult> {
-        let mut ctx = HandlerContext::new(self.engine, self.config.environment, winapi_state);
-        if let Some(id) = resolved.winapi_id {
+    ) -> (
+        OrderedState<'g>,
+        Result<wie_winapi::port::WinApiHandlerResult>,
+    ) {
+        let environment = self.config.environment;
+        let mut ctx = HandlerContext::new(self.engine, environment, &mut guard).allow_unlock();
+        let mut outcome = if let Some(id) = resolved.winapi_id {
             wie_winapi::port::dispatch_winapi_id(&mut ctx, id)
         } else if let Some(handler) = resolved.handler {
             handler(&mut ctx)
         } else {
             wie_winapi::port::dispatch_winapi(&mut ctx, &resolved.library, &resolved.name)
+        };
+        let mut unlocked = ctx.take_unlocked();
+        while let Some(work) = unlocked {
+            let last_error = guard.pending_last_error();
+            let activity = wie_cpu::activity::enter_unlocked();
+            // Counts as running until it is done with guest memory: a process
+            // that ends waits for it.
+            let running = guard.scheduler().quantum_gate().enter();
+            let mutex = guard.release();
+            let finish = work(self.engine);
+            drop(running);
+            guard = lock_wait(mutex, self.lock_wait_stats);
+            drop(activity);
+            // Another thread's handlers ran meanwhile.
+            if guard.active_tid() != self.tid {
+                guard.activate_thread(self.tid);
+            }
+            guard.set_last_error(last_error);
+            let mut ctx = HandlerContext::new(self.engine, environment, &mut guard).allow_unlock();
+            outcome = finish(&mut ctx)
+                .map_err(|error| error.context(format!("{}!{}", resolved.library, resolved.name)));
+            unlocked = ctx.take_unlocked();
         }
+        (guard, outcome)
     }
 
     /// Whether `id` is in the heap fast set (`HeapAlloc`/`HeapFree`/`HeapSize`/`HeapReAlloc`).
@@ -814,15 +834,7 @@ impl<'a> QuantumCore<'a> {
     /// Returns `Some(step)` when `address` resolves to a heap fast id and the
     /// operation was handled with only the heap shard + engine. `None` means
     /// the caller should take the global guard and run the normal dispatch.
-    fn try_heap_fast<H: QuantumHooks>(
-        &mut self,
-        address: u64,
-        api_index: usize,
-        hooks: &mut H,
-    ) -> Result<Option<Step>> {
-        let Some(resolved) = resolve_fake_api_at(address, self.soft_apis()) else {
-            return Ok(None);
-        };
+    fn try_heap_fast(&mut self, resolved: &ResolvedFakeApi) -> Result<Option<Step>> {
         let Some(id) = resolved.winapi_id else {
             return Ok(None);
         };
@@ -934,175 +946,40 @@ impl<'a> QuantumCore<'a> {
             _ => return Ok(None),
         };
         engine.return_from_win64_api(return_value)?;
-        let _ = api_index;
-        let _ = hooks;
         Ok(Some(Step::Next))
     }
 
-    /// Which engine-only `KERNEL32` VA call `resolved` is, if any.
-    ///
-    /// All three handlers in `wie_winapi::kernel32::memory` are engine-only:
-    /// they read their Win64 arguments from registers, run one `virtual_*` op
-    /// and report through the last-error slot. None of them reads or writes
-    /// `WinApiState` (the sole state touch is the process last-error alias,
-    /// which the dispatch boundary folds into the guest TEB — reproduced here),
-    /// none of them can park or raise a control signal, and none of them bumps
-    /// the window mirror `HandlerContext::finish` reconciles. So the same work
-    /// can run without the global mutex, and any future change on that side
-    /// that *does* need the lock must delete its row here.
-    fn va_fast_op(resolved: &ResolvedFakeApi) -> Option<VaFastOp> {
-        // A dense id or an exit-process/guest-stub classification means the
-        // stop is not the string-dispatched `KERNEL32!Virtual*` shape below.
-        if resolved.winapi_id.is_some()
-            || resolved.traits.exit_process()
-            || resolved.traits.guest_stub()
-        {
-            return None;
-        }
-        if !resolved.library.eq_ignore_ascii_case("KERNEL32.dll") {
-            return None;
-        }
-        let name = resolved.name.as_str();
-        if name.eq_ignore_ascii_case("VirtualAlloc") {
-            Some(VaFastOp::Alloc)
-        } else if name.eq_ignore_ascii_case("VirtualFree") {
-            Some(VaFastOp::Free)
-        } else if name.eq_ignore_ascii_case("VirtualProtect") {
-            Some(VaFastOp::Protect)
-        } else {
-            None
-        }
-    }
-
-    /// Try the engine-only VA fast path for `address` (`VirtualAlloc` /
-    /// `VirtualFree` / `VirtualProtect`).
-    ///
-    /// Returns `Some(step)` when the stop was handled with only the engine, the
-    /// same contract as [`Self::try_heap_fast`]. The bodies mirror
-    /// `handle_virtual_alloc` / `handle_virtual_free` / `handle_virtual_protect`
-    /// argument for argument, including the `usize` conversions and the
-    /// `win32_from_cpu_error` mapping, so the guest cannot tell which path ran.
-    fn try_va_fast<H: QuantumHooks>(
+    /// Run the stop when its export needs no state
+    /// ([`wie_winapi::port::FreeHandler`]).
+    fn try_free<H: QuantumHooks>(
         &mut self,
+        resolved: &ResolvedFakeApi,
         address: u64,
         api_index: usize,
         hooks: &mut H,
     ) -> Result<Option<Step>> {
-        // The three are string-dispatched soft entries, so a dense export /
-        // alias / COM address is rejected on the bit-decode alone — the table
-        // lookup and entry clone only happen for the stop that can match.
-        if !matches!(
-            wie_winapi::port::decode_fake_va(address),
-            Some(wie_winapi::port::FakeVa::Unresolved(_))
-        ) {
-            return Ok(None);
-        }
-        let Some(resolved) = resolve_fake_api_at(address, self.soft_apis()) else {
+        let Some(handler) = resolved.free else {
             return Ok(None);
         };
-        let Some(op) = Self::va_fast_op(&resolved) else {
-            return Ok(None);
-        };
-        const ERROR_INVALID_PARAMETER: u32 = 87;
         let timed = hooks.wants_timing().then(Instant::now);
-        let engine: &mut dyn CpuEngine = &mut *self.engine;
-        let (return_value, last_error) = match op {
-            VaFastOp::Alloc => {
-                let addr = engine.read_rcx()?;
-                let size = engine.read_rdx()?;
-                let alloc_type = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
-                let protect = u32::try_from(engine.read_r9()? & 0xffff_ffff).unwrap_or(0);
-                let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
-                if size_usize == usize::MAX {
-                    (0, ERROR_INVALID_PARAMETER)
-                } else {
-                    match engine.virtual_alloc(addr, size_usize, alloc_type, protect) {
-                        Ok(base) => {
-                            tracing::debug!(
-                                addr,
-                                size,
-                                alloc_type,
-                                protect,
-                                base,
-                                "VirtualAlloc ok"
-                            );
-                            (base, 0)
-                        }
-                        Err(error) => {
-                            let last_error = wie_cpu::win32_from_cpu_error(&error)
-                                .unwrap_or(ERROR_INVALID_PARAMETER);
-                            tracing::debug!(
-                                addr,
-                                size,
-                                alloc_type,
-                                protect,
-                                error = %error,
-                                last_error,
-                                "VirtualAlloc failed"
-                            );
-                            (0, last_error)
-                        }
-                    }
-                }
-            }
-            VaFastOp::Free => {
-                let addr = engine.read_rcx()?;
-                let size = engine.read_rdx()?;
-                let free_type = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
-                let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
-                if size_usize == usize::MAX {
-                    (0, ERROR_INVALID_PARAMETER)
-                } else {
-                    match engine.virtual_free(addr, size_usize, free_type) {
-                        Ok(()) => (1, 0),
-                        Err(error) => {
-                            let last_error = wie_cpu::win32_from_cpu_error(&error)
-                                .unwrap_or(ERROR_INVALID_PARAMETER);
-                            (0, last_error)
-                        }
-                    }
-                }
-            }
-            VaFastOp::Protect => {
-                let addr = engine.read_rcx()?;
-                let size = engine.read_rdx()?;
-                let new_protect = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
-                let old_prot = engine.read_r9()?;
-                // Microsoft Learn: a NULL or invalid lpflOldProtect fails.
-                if old_prot == 0 {
-                    (0, ERROR_INVALID_PARAMETER)
-                } else {
-                    let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
-                    if size_usize == 0 || size_usize == usize::MAX {
-                        (0, ERROR_INVALID_PARAMETER)
-                    } else {
-                        match engine.virtual_protect(addr, size_usize, new_protect) {
-                            Ok(old) => {
-                                engine.mem_write(old_prot, &old.to_le_bytes())?;
-                                (1, 0)
-                            }
-                            Err(error) => {
-                                let last_error = wie_cpu::win32_from_cpu_error(&error)
-                                    .unwrap_or(ERROR_INVALID_PARAMETER);
-                                (0, last_error)
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        // The guest-visible last error is the engine's GS-relative TEB word.
-        // Writing it here is what keeps the fast path lock-free.
-        let slot_va = engine
-            .gs_base()
-            .saturating_add(wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET);
-        drop(engine.mem_write(slot_va, &last_error.to_le_bytes()));
-        let return_address = engine.return_from_win64_api(return_value)?;
+        let _handler = activity::enter_handler(&resolved.name);
+        let _unlocked = activity::enter_unlocked();
+        let answer = handler(self.engine)
+            .with_context(|| format!("{}!{}", resolved.library, resolved.name))?;
+        if let Some(last_error) = answer.last_error {
+            // Between stops the TEB holds the thread's last error.
+            let slot_va = self
+                .engine
+                .gs_base()
+                .saturating_add(wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET);
+            drop(self.engine.mem_write(slot_va, &last_error.to_le_bytes()));
+        }
+        let return_address = self.engine.return_from_win64_api(answer.value)?;
         hooks.on_fast_stop(FastStop {
-            resolved: &resolved,
+            resolved,
             api_index,
             hook_address: address,
-            return_value,
+            return_value: answer.value,
             return_address,
             handler_ns: timed.map(|t0| t0.elapsed().as_nanos()),
         });
@@ -1152,26 +1029,15 @@ impl<'a> QuantumCore<'a> {
     /// `shared_winapi` completely on high-frequency Try*/Release stops.
     fn try_srw_fast<H: QuantumHooks>(
         &mut self,
+        resolved: &ResolvedFakeApi,
         address: u64,
         api_index: usize,
         hooks: &mut H,
     ) -> Result<Option<Step>> {
-        if !matches!(
-            wie_winapi::port::decode_fake_va(address),
-            Some(
-                wie_winapi::port::FakeVa::Unresolved(_)
-                    | wie_winapi::port::FakeVa::UnresolvedAlias(_)
-            )
-        ) {
+        let Some(op) = Self::srw_fast_op(resolved) else {
             return Ok(None);
-        }
+        };
         let Some(waiters) = self.link.shared.as_ref().map(|shared| &shared.lock_queues) else {
-            return Ok(None);
-        };
-        let Some(resolved) = resolve_fake_api_at(address, self.soft_apis()) else {
-            return Ok(None);
-        };
-        let Some(op) = Self::srw_fast_op(&resolved) else {
             return Ok(None);
         };
         let timed = hooks.wants_timing().then(Instant::now);
@@ -1197,7 +1063,7 @@ impl<'a> QuantumCore<'a> {
         };
         let return_address = engine.return_from_win64_api(return_value)?;
         hooks.on_fast_stop(FastStop {
-            resolved: &resolved,
+            resolved,
             api_index,
             hook_address: address,
             return_value,
@@ -1354,35 +1220,23 @@ impl<'a> QuantumCore<'a> {
             hooks.on_hook_stop(self);
         }
 
-        // Lock-free fast paths, before the global WinApiState mutex:
-        // - heap ids (HeapAlloc/Free/Size/ReAlloc) run with only the heap
-        //   shard + engine (order `global -> heap` when both are taken, but the
-        //   fast path takes only heap) and reuse the fast_sync noisy
-        //   accounting;
-        // - the engine-only VA ops (VirtualAlloc/Free/Protect) need nothing
-        //   but the engine.
-        // Anything either path declines falls through to the locked dispatch.
-        if let Ok(result) = &run {
-            let outcome = RunUntilHook {
-                code: result.code,
-                invalid_memory: result.invalid_memory,
+        // What needs no `WinApiState` runs before its lock is taken: heap calls
+        // (heap shard and engine), handlers that need only the engine, and the
+        // SRW lock calls. Anything they decline goes to the locked dispatch.
+        if let Ok(result) = &run
+            && result.code.hit
+            && !result.invalid_memory.hit
+            && let address = result.code.address
+            && let Some(resolved) = resolve_fake_api_at(address, self.soft_apis())
+        {
+            let step = match self.try_heap_fast(&resolved)? {
+                Some(step) => Some(step),
+                None => match self.try_free(&resolved, address, api_index, hooks)? {
+                    Some(step) => Some(step),
+                    None => self.try_srw_fast(&resolved, address, api_index, hooks)?,
+                },
             };
-            if outcome.code.hit
-                && !outcome.invalid_memory.hit
-                && let Some(step) = self.try_heap_fast(outcome.code.address, api_index, hooks)?
-            {
-                return Ok(step);
-            }
-            if outcome.code.hit
-                && !outcome.invalid_memory.hit
-                && let Some(step) = self.try_va_fast(outcome.code.address, api_index, hooks)?
-            {
-                return Ok(step);
-            }
-            if outcome.code.hit
-                && !outcome.invalid_memory.hit
-                && let Some(step) = self.try_srw_fast(outcome.code.address, api_index, hooks)?
-            {
+            if let Some(step) = step {
                 return Ok(step);
             }
         }

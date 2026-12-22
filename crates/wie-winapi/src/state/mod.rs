@@ -797,7 +797,7 @@ impl WinApiState {
             .message_queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::lock_order::Ordered::wrap(scope, guard)
+        crate::lock_order::Ordered::wrap(scope, guard, &self.message_queue)
     }
 
     /// Guest thread that owns `window_handle` — the queue its posted messages
@@ -1554,6 +1554,12 @@ impl WinApiState {
         self.process.last_error = error;
     }
 
+    /// The last error the running handler has set, before it is published.
+    #[must_use]
+    pub fn pending_last_error(&self) -> u32 {
+        self.process.last_error
+    }
+
     /// Guest TID of the thread currently owning the engine.
     #[must_use]
     pub fn active_tid(&self) -> u32 {
@@ -1946,7 +1952,6 @@ impl WinApiState {
                 stdin_bytes: Vec::new(),
                 stdin_cursor: 0,
                 stdin_mode: GuestStdinMode::InjectOnly,
-                cached_streams: foldhash::HashMap::new(),
                 file_views: foldhash::HashMap::new(),
             },
             dll_states: DllStateMap::new(),
@@ -2032,7 +2037,6 @@ impl WinApiState {
                 stdin_bytes: Vec::new(),
                 stdin_cursor: 0,
                 stdin_mode: GuestStdinMode::InjectOnly,
-                cached_streams: foldhash::HashMap::new(),
                 file_views: foldhash::HashMap::new(),
             },
             dll_states: DllStateMap::new(),
@@ -2068,7 +2072,29 @@ pub struct HandlerContext<'a> {
     pub state: &'a mut WinApiState,
     /// Session-level heap shard (`Arc<Mutex<GuestHeap>>` in `wie-runtime`).
     pub heap: Arc<Mutex<crate::GuestHeap>>,
+    /// Whether the caller runs what [`Self::unlocked`] leaves behind.
+    may_unlock: bool,
+    unlocked: Option<UnlockedWork>,
 }
+
+/// What a [`FreeHandler`] answers: the return value, and the last error when the
+/// call sets it.
+#[derive(Debug, Clone, Copy)]
+pub struct Answer {
+    pub value: u64,
+    pub last_error: Option<u32>,
+}
+
+/// A handler that needs nothing of the session's state: the runtime calls it
+/// without the state lock.
+pub type FreeHandler = fn(&mut dyn CpuEngine) -> Result<Answer>;
+
+/// The part of a handler that runs without the state lock; it answers with the
+/// part that ends the call once the lock is held again.
+pub type UnlockedWork = Box<dyn FnOnce(&mut dyn CpuEngine) -> LockedWork>;
+/// See [`UnlockedWork`].
+pub type LockedWork =
+    Box<dyn FnOnce(&mut HandlerContext<'_>) -> Result<crate::WinApiHandlerResult>>;
 
 impl<'a> HandlerContext<'a> {
     pub fn new(
@@ -2082,7 +2108,58 @@ impl<'a> HandlerContext<'a> {
             environment,
             state,
             heap,
+            may_unlock: false,
+            unlocked: None,
         }
+    }
+
+    /// Let handlers give the state lock back: the caller takes
+    /// [`Self::take_unlocked`] after each call and runs it.
+    #[must_use]
+    pub fn allow_unlock(mut self) -> Self {
+        self.may_unlock = true;
+        self
+    }
+
+    /// What the handler left to do without the state lock. When there is
+    /// something, the result it returned means nothing.
+    pub fn take_unlocked(&mut self) -> Option<UnlockedWork> {
+        self.unlocked.take()
+    }
+
+    /// End the handler with `work`, which runs without the state lock, and then
+    /// `finish`, which runs with it. For host calls that can take long: files,
+    /// names, codecs.
+    ///
+    /// Only for the last step of a handler nothing calls but the dispatcher,
+    /// because the result returned here is a placeholder. Other threads change
+    /// the state while `work` runs, so `finish` looks everything up again; the
+    /// registers, the thread and its last error are still the caller's.
+    pub fn unlocked<T: 'static>(
+        &mut self,
+        work: impl FnOnce(&mut dyn CpuEngine) -> T + 'static,
+        finish: impl FnOnce(&mut HandlerContext<'_>, T) -> Result<crate::WinApiHandlerResult> + 'static,
+    ) -> Result<crate::WinApiHandlerResult> {
+        if !self.may_unlock {
+            let done = work(self.engine);
+            return finish(self, done);
+        }
+        self.unlocked = Some(Box::new(move |engine| {
+            let done = work(engine);
+            Box::new(move |ctx| finish(ctx, done))
+        }));
+        Ok(crate::WinApiHandlerResult {
+            return_address: 0,
+            return_value: 0,
+        })
+    }
+
+    /// End the call with what a [`FreeHandler`] answered.
+    pub fn answer(&mut self, answer: Answer) -> Result<crate::WinApiHandlerResult> {
+        if let Some(error) = answer.last_error {
+            self.state.process.last_error = error;
+        }
+        self.finish(answer.value)
     }
 
     /// The console capability: the console's own state, its stdin buffer, and
