@@ -108,12 +108,13 @@
 // of the boundary that was never in doubt.
 pub use crate::dispatch_table::{
     DllLoadPolicy, WINAPI_ID_COUNT, WinApiId, WinApiTraits, builtin_export_library,
-    dispatch_winapi, dispatch_winapi_id, dll_load_policy, find_handler,
+    dispatch_winapi, dispatch_winapi_id, dll_load_policy, find_free_handler, find_handler,
     is_hybrid_user_mode_library, is_winapi_implemented, is_winapi_library, parse_dll_overrides,
     prefers_native_dll, resolve_ordinal_export, resolve_winapi_id, winapi_id_export,
 };
 pub use crate::dynamic_apis::PREPLANTED_SOFT_APIS;
 pub use crate::soft_dispatch::SoftHandler as ApiHandler;
+pub use crate::state::{Answer, FreeHandler};
 // Guest-DLL host-export counters, rendered as `WIE_RUNTIME_PROFILE` report
 // lines. Published because the report is assembled in `wie-runtime` and these
 // numbers are the only way to tell "the interception never fired" from "it
@@ -151,7 +152,6 @@ pub fn gpu_stats_report_lines() -> Vec<String> {
 pub fn handler_stage_report_lines() -> Vec<String> {
     let mut lines = crate::kernel32::load_stages::report_lines();
     lines.extend(crate::gdi32::blit_stages::report_lines());
-    lines.extend(crate::kernel32::file_stages::report_lines());
     lines
 }
 

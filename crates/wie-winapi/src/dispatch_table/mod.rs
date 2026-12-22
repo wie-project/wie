@@ -23,6 +23,7 @@ mod traits;
 pub use traits::WinApiTraits;
 
 use crate::soft_dispatch::SoftHandler;
+use crate::state::FreeHandler;
 use crate::{HandlerContext, WinApiHandlerResult};
 use anyhow::{Result, bail};
 
@@ -100,6 +101,17 @@ pub fn find_handler(library: &str, name: &str) -> Option<SoftHandler> {
     crate::soft_dispatch::find(table, name)
 }
 
+/// The [`FreeHandler`] of an export, when it is one that needs no state. These
+/// exports have no other handler.
+#[must_use]
+pub fn find_free_handler(library: &str, name: &str) -> Option<FreeHandler> {
+    match library.to_ascii_lowercase().as_str() {
+        "kernel32.dll" => crate::kernel32::memory::free_handler(name),
+        "bcrypt.dll" | "bcryptprimitives.dll" => crate::bcrypt::free_handler(name),
+        _ => None,
+    }
+}
+
 /// Run an export that has no dense id, by name: the libraries [`find_handler`]
 /// does not know, and callers that bound nothing.
 pub fn dispatch_winapi(
@@ -109,6 +121,10 @@ pub fn dispatch_winapi(
 ) -> Result<WinApiHandlerResult> {
     if let Some(handler) = find_handler(library, name) {
         return handler(ctx);
+    }
+    if let Some(handler) = find_free_handler(library, name) {
+        let answer = handler(ctx.engine)?;
+        return ctx.answer(answer);
     }
     if library.eq_ignore_ascii_case("ws2_32.dll")
         && let Some(r) = crate::ws2_32::dispatch_ws2(ctx, name)?
