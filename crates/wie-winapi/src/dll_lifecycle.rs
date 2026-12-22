@@ -26,8 +26,8 @@ use crate::dll_loader::{
     StaticDllMain, crt_alias_target, normalize_dll_name,
 };
 use crate::kernel32::{
-    EnterCsResult, leave_critical_section_guest, try_enter_critical_section_guest,
-    write_critical_section_unlocked,
+    EnterCsResult, leave_critical_section_guest, lock_acquired, park_on_lock,
+    try_enter_critical_section_guest, write_critical_section_unlocked,
 };
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
@@ -255,11 +255,11 @@ pub(crate) fn acquire_loader_lock(ctx: &mut HandlerContext<'_>) -> Result<()> {
     let loader_guard = loader_lock_va(ctx.engine, ctx.state)?;
     let tid = ctx.state.kernel.threads.current_tid();
     match try_enter_critical_section_guest(ctx.engine, loader_guard, tid)? {
-        EnterCsResult::Acquired => Ok(()),
-        EnterCsResult::NeedPark => Err(crate::WinApiControlSignal::HostPark {
-            reason: crate::HostParkReason::CriticalSection { cs: loader_guard },
+        EnterCsResult::Acquired => {
+            lock_acquired(ctx.state, tid);
+            Ok(())
         }
-        .into()),
+        EnterCsResult::NeedPark => Err(park_on_lock(ctx.engine, ctx.state, tid, loader_guard)),
     }
 }
 
@@ -797,6 +797,20 @@ fn tail_call(
         return_address: ctx.engine.read_rip()?,
         return_value: result,
     })
+}
+
+/// Call each `(routine, arguments)` in turn on the current guest thread, then
+/// return `result` from the handler.
+pub(crate) fn call_then_return(
+    ctx: &mut HandlerContext<'_>,
+    calls: &[(u64, [u64; 4])],
+    result: u64,
+) -> Result<WinApiHandlerResult> {
+    let calls: Vec<Call> = calls
+        .iter()
+        .map(|(target, args)| Call::new(*target, *args))
+        .collect();
+    tail_call(ctx, &calls, result, OnFailure::default())
 }
 
 /// Lay the table below `stack`, which holds the return address and is 8 modulo
