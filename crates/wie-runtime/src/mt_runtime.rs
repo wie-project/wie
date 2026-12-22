@@ -892,7 +892,7 @@ impl WorkerTebPool {
 
 /// Shared process state: config, primary engine, backend caches, WinAPI.
 pub(crate) struct ProcessResources {
-    pub config: ProcessConfig,
+    pub config: Arc<ProcessConfig>,
     /// Primary (guest-entry) engine; workers get their own engine at spawn.
     pub engine: Box<dyn CpuEngine>,
     /// `Some` when the backend maps guest memory through the shared object;
@@ -916,8 +916,8 @@ pub(crate) struct ProcessResources {
     /// Guest message queue behind its own mutex — host input posts through
     /// this without ever locking `shared_winapi`.
     pub shared_message_queue: Arc<Mutex<wie_winapi::port::MessageQueue>>,
-    /// Join handles for spawned guest worker threads.
-    pub worker_joins: Vec<JoinHandle<()>>,
+    /// Starts the threads the guest creates; every worker has it too.
+    pub(crate) starter: Arc<ThreadStarter>,
     /// Armed by the headless capture driver (`--screenshot`): the pump stops
     /// once this many frames are published (0 = disabled). A PeekMessage
     /// guest never blocks in GetMessage, so a between-quanta GUI-loop check
@@ -927,11 +927,6 @@ pub(crate) struct ProcessResources {
     /// What the primary thread keeps between two quanta. Here and not in the
     /// pump, which returns in between.
     pub(crate) primary_link: crate::quantum::ThreadLink,
-    /// Distinct per-thread TEB pages for guest workers, shared with the
-    /// worker threads (they return their page on exit).
-    pub(crate) worker_teb_pool: Arc<Mutex<WorkerTebPool>>,
-    /// Set while a spawn is queued (see [`Self::drain_spawns_if_due`]).
-    pub(crate) spawns_waiting: Arc<AtomicBool>,
     /// When [`Self::drain_spawns`] last ran.
     pub(crate) drained_at: Option<Instant>,
 }
@@ -946,6 +941,11 @@ impl ProcessGuard<'_> {
     pub(crate) fn engine_and_state(&mut self) -> (&mut dyn CpuEngine, &mut WinApiState) {
         (&mut *self.eng, &mut *self.win)
     }
+}
+
+/// See [`ProcessResources::cpu_stats_key`].
+fn cpu_stats_key(guest_mem: Option<&Arc<RwLock<GuestMemory>>>) -> usize {
+    guest_mem.map_or(0, |mem| std::ptr::from_ref(mem.as_ref()) as usize)
 }
 
 impl ProcessResources {
@@ -993,10 +993,7 @@ impl ProcessResources {
     /// Session identity used to key [`WORKER_CPU_SLOTS`]: the address of the
     /// one shared backend object every engine in this session is built from.
     pub(crate) fn cpu_stats_key(&self) -> usize {
-        if let Some(mem) = &self.guest_mem {
-            return std::ptr::from_ref(mem.as_ref()) as usize;
-        }
-        0
+        cpu_stats_key(self.guest_mem.as_ref())
     }
 
     /// CPU stats for the WHOLE process: the primary engine plus every guest
@@ -1068,11 +1065,7 @@ impl ProcessResources {
     }
 
     pub(crate) fn join_workers(&mut self) {
-        join_worker_threads(
-            &self.shared_winapi,
-            &mut self.worker_joins,
-            &self.lock_wait_stats,
-        );
+        self.starter.join_all();
     }
 
     /// [`Self::drain_spawns`], for the boundary between two quanta of a busy
@@ -1081,30 +1074,74 @@ impl ProcessResources {
     pub(crate) fn drain_spawns_if_due(&mut self) -> Result<()> {
         /// The resolution of a Windows timer.
         const PERIOD: Duration = Duration::from_millis(1);
-        if !self.spawns_waiting.load(Ordering::Acquire)
-            && self.drained_at.is_some_and(|at| at.elapsed() < PERIOD)
-        {
+        if !self.starter.has_queued() && self.drained_at.is_some_and(|at| at.elapsed() < PERIOD) {
             return Ok(());
         }
         self.drain_spawns()
     }
 
-    /// Spawn a host thread for each pending `CreateThread` spawn.
+    /// Run the threadpool and start the threads that are queued.
     pub(crate) fn drain_spawns(&mut self) -> Result<()> {
         // Threadpool timers and wait-handle callbacks fire on the clock, and a
         // fired callback manufactures a spawn like `CreateThread` does — so the
         // poll has to run before the queue is taken.
         self.drained_at = Some(Instant::now());
-        let spawns: Vec<PendingSpawn> = self.with_mut(|engine, winapi_state| {
-            wie_winapi::port::poll_threadpool(engine, winapi_state);
-            winapi_state.scheduler().take_pending_spawns()
-        });
-        if spawns.is_empty() {
+        self.with_mut(wie_winapi::port::poll_threadpool);
+        self.starter.start_queued(&mut *self.engine)
+    }
+}
+
+// ── Starting threads ───────────────────────────────────────────────────
+
+/// What starting a guest thread takes.
+///
+/// Every thread of the process holds it, and the one that calls `CreateThread`
+/// starts the new thread itself. When only the primary did, a thread that a
+/// worker created began when the primary next woke, 50 ms later.
+pub(crate) struct ThreadStarter {
+    pub(crate) config: Arc<ProcessConfig>,
+    pub(crate) guest_mem: Option<Arc<RwLock<GuestMemory>>>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) shared_vm: Option<Arc<wie_cpu::vm::VmShared>>,
+    pub(crate) shared_winapi: Arc<Mutex<WinApiState>>,
+    pub(crate) shared_heap: Arc<Mutex<GuestHeap>>,
+    pub(crate) lock_wait_stats: Arc<LockWaitStats>,
+    pub(crate) worker_time: Arc<WorkerTimeStats>,
+    /// Distinct TEB pages; a worker returns its page when it ends.
+    pub(crate) teb_pool: Mutex<WorkerTebPool>,
+    /// Set while a spawn is queued, so that no thread takes the lock to ask.
+    pub(crate) spawns_waiting: Arc<AtomicBool>,
+    pub(crate) joins: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl ThreadStarter {
+    /// Whether `CreateThread` queued a thread that nobody has started.
+    pub(crate) fn has_queued(&self) -> bool {
+        self.spawns_waiting.load(Ordering::Acquire)
+    }
+
+    fn lock_state(&self) -> OrderedState<'_> {
+        lock_wait(&self.shared_winapi, &self.lock_wait_stats)
+    }
+
+    fn cpu_stats_key(&self) -> usize {
+        cpu_stats_key(self.guest_mem.as_ref())
+    }
+
+    /// Start a host thread for each queued spawn. `engine` is the caller's; it
+    /// gives back the stack of a thread that could not start.
+    pub(crate) fn start_queued(self: &Arc<Self>, engine: &mut dyn CpuEngine) -> Result<()> {
+        if !self.has_queued() {
             return Ok(());
         }
+        let (spawns, dying) = {
+            let mut winapi_state = self.lock_state();
+            let dying = winapi_state.is_process_dying();
+            (winapi_state.scheduler().take_pending_spawns(), dying)
+        };
         if crate::knobs::mt_debug() {
             tracing::error!(
-                "[mt] drain_spawns count={} tids={:?}",
+                "[mt] start_queued count={} tids={:?}",
                 spawns.len(),
                 spawns
                     .iter()
@@ -1112,222 +1149,193 @@ impl ProcessResources {
                     .collect::<Vec<_>>()
             );
         }
-        let shared_winapi = Arc::clone(&self.shared_winapi);
-        let shared_heap = Arc::clone(&self.shared_heap);
-        let config = Arc::new(self.config.clone());
-        let guest_mem = self.guest_mem.clone();
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let shared_vm = self.shared_vm.clone();
-        let lock_wait_stats = Arc::clone(&self.lock_wait_stats);
-        let worker_time = Arc::clone(&self.worker_time);
-        let worker_teb_pool = Arc::clone(&self.worker_teb_pool);
-        // Every worker TEB points at the one process PEB, which has its own
-        // page above the primary TEB (see session init).
-        let peb_va = self.layout().peb.base;
-
-        // The process's pid, read once for every worker TEB in this drain.
-        let process_id = self.config.process_id;
         for spawn in spawns {
-            let tid = spawn.tid;
-            // A worker must never start without a distinct TEB page: allocate
-            // BEFORE building the engine and fail just this spawn (mark its
-            // thread finished so joiners never hang) when the pool is full.
-            let teb = lock(&worker_teb_pool).allocate();
-            let Some(teb) = teb else {
-                tracing::error!(
-                    tid = spawn.tid,
-                    capacity = lock(&worker_teb_pool).capacity(),
-                    "worker TEB pool exhausted — refusing to start worker without a distinct TEB"
-                );
-                let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
-                finish_tid(&winapi_state, spawn.tid, 1);
-                continue;
-            };
-            let cpu_stats = WorkerCpuStats::register(self.cpu_stats_key());
-            // Where this worker's engine comes from. A VM vCPU can only be
-            // created on the thread that runs it, so that one is built inside
-            // the thread; the others are built here and moved in.
-            let source = 'pick: {
-                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                if let Some(ref shared) = shared_vm {
-                    let mem = guest_mem
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("no shared memory for worker spawn"))?;
-                    break 'pick WorkerEngine::Vm(Arc::clone(shared), Arc::clone(mem));
-                }
-                let mem = guest_mem
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("no shared memory for worker spawn"))?;
-                let temp = IcedCpu::new_standalone_with_mem(Arc::clone(mem));
-                WorkerEngine::Ready(Box::new(IcedCpu::new_shared(&temp)))
-            };
-            // The TEB page is initialized through the worker's OWN engine, so
-            // that happens in the thread as well: zero-filled page + standard
-            // x64 TEB fields (Self, stack bounds, PEB, zero last-error). Stack
-            // bounds are per-thread; the PEB is process-wide.
-            let stack_top = spawn
-                .stack_base
-                .saturating_add(u64::try_from(spawn.stack_size).unwrap_or(0));
-            let teb_init = wie_cpu::TebInit {
-                stack_top,
-                stack_limit: spawn.stack_base,
-                // `DeallocationStack` is the base of the whole allocation, so
-                // it sits a guard gap below the committed stack.
-                deallocation_stack: spawn
-                    .stack
-                    .map_or(spawn.stack_base, wie_winapi::port::StackAllocation::base),
-                peb_va,
-                client_process_id: u64::from(process_id),
-                client_thread_id: u64::from(tid),
-            };
-            let winapi = Arc::clone(&shared_winapi);
-            let heap = Arc::clone(&shared_heap);
-            let cfg = Arc::clone(&config);
-            let stats = Arc::clone(&lock_wait_stats);
-            let timing = Arc::clone(&worker_time);
-            let pool = Arc::clone(&worker_teb_pool);
-            let early_winapi = Arc::clone(&shared_winapi);
-            let early_stats = Arc::clone(&lock_wait_stats);
-            // The guest stack this worker owns, released on every path that
-            // still has an engine to unmap it with.
-            let stack = spawn.stack;
-            const STACK: usize = 8 * 1024 * 1024;
-            let handle = std::thread::Builder::new()
-                .name(format!("wie-guest-{tid}"))
-                .stack_size(STACK)
-                .spawn(move || {
-                    let mut engine = match source.into_engine() {
-                        Ok(engine) => engine,
-                        Err(error) => {
-                            tracing::error!(
-                                tid,
-                                error = %error,
-                                "the worker could not get a CPU engine (its stack stays reserved)"
-                            );
-                            let winapi_state = lock_wait(&early_winapi, &early_stats);
-                            finish_tid(&winapi_state, tid, 1);
-                            lock(&pool).release(teb);
-                            return;
-                        }
-                    };
-                    if let Err(e) = teb.init(&mut *engine, &teb_init) {
-                        tracing::error!(
-                            tid,
-                            teb = format_args!("{:#x}", teb.va()),
-                            error = %e,
-                            "failed to initialize worker TEB"
-                        );
-                        {
-                            let winapi_state = lock_wait(&early_winapi, &early_stats);
-                            finish_tid(&winapi_state, tid, 1);
-                        }
-                        release_worker_stack(&mut *engine, &early_winapi, &early_stats, tid, stack);
-                        lock(&pool).release(teb);
-                        return;
-                    }
-                    // This worker's per-thread heap cache, published through
-                    // its own TEB before it runs a single guest instruction.
-                    // Not fatal: a thread without a cache takes the shared
-                    // lock-free free lists.
-                    if let Err(e) = crate::guest_heap_accel::attach_thread_cache(
-                        &mut *engine,
-                        &cfg.layout,
-                        teb.va(),
-                    ) {
-                        tracing::warn!(
-                            tid,
-                            teb = format_args!("{:#x}", teb.va()),
-                            error = %e,
-                            "failed to attach the worker heap cache"
-                        );
-                    }
-                    // Static TLS: the worker needs a data block per image with
-                    // a TLS directory, published in ITS TEB's slot array — a
-                    // `__declspec(thread)` access in this thread reads
-                    // `[gs:[0x58] + index*8]`.
-                    let tls_attach = {
-                        let mut winapi_state = lock_wait(&early_winapi, &early_stats);
-                        wie_winapi::tls::attach_thread(&mut *engine, &mut winapi_state, teb.va())
-                    };
-                    if let Err(e) = tls_attach {
-                        tracing::error!(
-                            tid,
-                            teb = format_args!("{:#x}", teb.va()),
-                            error = %e,
-                            "failed to attach the worker's static TLS"
-                        );
-                        {
-                            let winapi_state = lock_wait(&early_winapi, &early_stats);
-                            finish_tid(&winapi_state, tid, 1);
-                        }
-                        release_worker_stack(&mut *engine, &early_winapi, &early_stats, tid, stack);
-                        lock(&pool).release(teb);
-                        return;
-                    }
-                    worker_main(
-                        engine, winapi, heap, cfg, tid, stats, teb, pool, cpu_stats, timing, stack,
-                    );
-                });
-            match handle {
-                Ok(handle) => {
-                    tracing::debug!(
-                        target: "wiegui",
-                        tid = spawn.tid,
-                        "guest worker thread started"
-                    );
-                    self.worker_joins.push(handle);
-                }
-                Err(error) => {
-                    // The host thread never ran: return the TEB page to the
-                    // pool (nothing can access it) and mark the thread
-                    // finished so a waiter never hangs, then surface the
-                    // failure through the existing spawn error path. The
-                    // guest stack goes back too — no engine ever ran on it,
-                    // and this thread can reach the primary's to unmap it.
-                    lock(&worker_teb_pool).release(teb);
-                    {
-                        let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
-                        finish_tid(&winapi_state, spawn.tid, 1);
-                    }
-                    // The guest stack belongs to a thread that will never run:
-                    // give it back through the primary's engine, which can
-                    // still unmap it.
-                    let tid = spawn.tid;
-                    let released = self.with_mut(|engine, winapi_state| {
-                        wie_winapi::port::retire_worker(engine, winapi_state, tid, spawn.stack)
-                    });
-                    if let Err(error) = released {
-                        tracing::error!(
-                            error = %error,
-                            "failed to release the stack of a worker that never started"
-                        );
-                    }
-                    return Err(error).context("failed to spawn guest worker");
-                }
+            if dying {
+                self.abandon(engine, spawn.tid, spawn.stack);
+            } else {
+                self.start(engine, spawn)?;
             }
         }
         Ok(())
     }
-}
 
-// ── Join workers ───────────────────────────────────────────────────────
-
-fn join_worker_threads(
-    winapi: &Arc<Mutex<WinApiState>>,
-    joins: &mut Vec<JoinHandle<()>>,
-    stats: &LockWaitStats,
-) {
-    {
-        let mut winapi_state = lock_wait(winapi, stats);
-        // Mark dying, then release every waiter: CS queues, and every waitable
-        // kernel object (events signalled, semaphores notified, threads and
-        // child processes finished, directory watches deactivated). The arms
-        // live in `SyncState::wake_all_waiters` now, next to the enum.
-        winapi_state.scheduler().mark_process_dying();
-        winapi_state.scheduler().wake_all_waiters();
+    /// Finish a thread that will never run, so that a waiter never hangs, and
+    /// give its stack back.
+    fn abandon(
+        &self,
+        engine: &mut dyn CpuEngine,
+        tid: u32,
+        stack: Option<wie_winapi::port::StackAllocation>,
+    ) {
+        finish_tid(&self.lock_state(), tid, 1);
+        release_worker_stack(
+            engine,
+            &self.shared_winapi,
+            &self.lock_wait_stats,
+            tid,
+            stack,
+        );
     }
-    for j in joins.drain(..) {
-        drop(j.join());
+
+    fn start(self: &Arc<Self>, engine: &mut dyn CpuEngine, spawn: PendingSpawn) -> Result<()> {
+        let tid = spawn.tid;
+        // A worker must never start without a distinct TEB page: allocate it
+        // first and fail just this spawn when the pool is full.
+        let teb = lock(&self.teb_pool).allocate();
+        let Some(teb) = teb else {
+            tracing::error!(
+                tid,
+                capacity = lock(&self.teb_pool).capacity(),
+                "worker TEB pool exhausted — refusing to start worker without a distinct TEB"
+            );
+            self.abandon(engine, spawn.tid, spawn.stack);
+            return Ok(());
+        };
+        let cpu_stats = WorkerCpuStats::register(self.cpu_stats_key());
+        // Where this worker's engine comes from. A VM vCPU can only be
+        // created on the thread that runs it, so that one is built inside
+        // the thread; the others are built here and moved in.
+        let source = 'pick: {
+            let mem = self
+                .guest_mem
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no shared memory for worker spawn"))?;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some(ref shared) = self.shared_vm {
+                break 'pick WorkerEngine::Vm(Arc::clone(shared), Arc::clone(mem));
+            }
+            let temp = IcedCpu::new_standalone_with_mem(Arc::clone(mem));
+            WorkerEngine::Ready(Box::new(IcedCpu::new_shared(&temp)))
+        };
+        // The TEB page is initialized through the worker's OWN engine, so
+        // that happens in the thread as well: zero-filled page + standard
+        // x64 TEB fields (Self, stack bounds, PEB, zero last-error). Stack
+        // bounds are per-thread; the PEB is process-wide.
+        let stack_top = spawn
+            .stack_base
+            .saturating_add(u64::try_from(spawn.stack_size).unwrap_or(0));
+        let teb_init = wie_cpu::TebInit {
+            stack_top,
+            stack_limit: spawn.stack_base,
+            // `DeallocationStack` is the base of the whole allocation, so
+            // it sits a guard gap below the committed stack.
+            deallocation_stack: spawn
+                .stack
+                .map_or(spawn.stack_base, wie_winapi::port::StackAllocation::base),
+            // Its own page above the primary TEB (see session init).
+            peb_va: self.config.layout.peb.base,
+            client_process_id: u64::from(self.config.process_id),
+            client_thread_id: u64::from(tid),
+        };
+        // The guest stack this worker owns, released on every path that
+        // still has an engine to unmap it with.
+        let stack = spawn.stack;
+        const STACK: usize = 8 * 1024 * 1024;
+        let starter = Arc::clone(self);
+        let handle = std::thread::Builder::new()
+            .name(format!("wie-guest-{tid}"))
+            .stack_size(STACK)
+            .spawn(move || {
+                let mut engine = match source.into_engine() {
+                    Ok(engine) => engine,
+                    Err(error) => {
+                        tracing::error!(
+                            tid,
+                            error = %error,
+                            "the worker could not get a CPU engine (its stack stays reserved)"
+                        );
+                        finish_tid(&starter.lock_state(), tid, 1);
+                        lock(&starter.teb_pool).release(teb);
+                        return;
+                    }
+                };
+                if let Err(error) = starter.prepare_worker(&mut *engine, &teb, &teb_init) {
+                    tracing::error!(
+                        tid,
+                        teb = format_args!("{:#x}", teb.va()),
+                        error = %format!("{error:#}"),
+                        "failed to prepare the worker's TEB"
+                    );
+                    starter.abandon(&mut *engine, tid, stack);
+                    lock(&starter.teb_pool).release(teb);
+                    return;
+                }
+                worker_main(engine, &starter, tid, teb, cpu_stats, stack);
+            });
+        match handle {
+            Ok(handle) => {
+                tracing::debug!(target: "wiegui", tid, "guest worker thread started");
+                let mut joins = lock(&self.joins);
+                // Chromium's pools end idle threads and start new ones for as
+                // long as the app runs.
+                joins.retain(|join| !join.is_finished());
+                joins.push(handle);
+                Ok(())
+            }
+            Err(error) => {
+                // The host thread never ran, so nothing can access its page.
+                lock(&self.teb_pool).release(teb);
+                self.abandon(engine, spawn.tid, spawn.stack);
+                Err(error).context("failed to spawn guest worker")
+            }
+        }
+    }
+
+    /// Fill the TEB page of a thread that is about to start, through its own
+    /// engine.
+    fn prepare_worker(
+        &self,
+        engine: &mut dyn CpuEngine,
+        teb: &wie_cpu::PerThreadTeb,
+        teb_init: &wie_cpu::TebInit,
+    ) -> Result<()> {
+        teb.init(engine, teb_init)
+            .context("TEB initialization failed")?;
+        // The per-thread heap cache, published through the TEB. Not fatal: a
+        // thread without a cache takes the shared lock-free free lists.
+        if let Err(error) =
+            crate::guest_heap_accel::attach_thread_cache(engine, &self.config.layout, teb.va())
+        {
+            tracing::warn!(
+                teb = format_args!("{:#x}", teb.va()),
+                %error,
+                "failed to attach the worker heap cache"
+            );
+        }
+        // Static TLS: the worker needs a data block per image with a TLS
+        // directory, published in ITS TEB's slot array — a `__declspec(thread)`
+        // access in this thread reads `[gs:[0x58] + index*8]`.
+        wie_winapi::tls::attach_thread(engine, &mut self.lock_state(), teb.va())
+            .context("static TLS attach failed")
+    }
+
+    /// Whether a worker was started that nobody has joined.
+    pub(crate) fn has_workers(&self) -> bool {
+        !lock(&self.joins).is_empty()
+    }
+
+    /// End every worker and wait for it.
+    fn join_all(&self) {
+        {
+            let mut winapi_state = self.lock_state();
+            // Mark dying, then release every waiter: CS queues, and every waitable
+            // kernel object (events signalled, semaphores notified, threads and
+            // child processes finished, directory watches deactivated). The arms
+            // live in `SyncState::wake_all_waiters` now, next to the enum.
+            winapi_state.scheduler().mark_process_dying();
+            winapi_state.scheduler().wake_all_waiters();
+        }
+        // A worker may still be starting another one; it is in the list, and
+        // adds the new one before it ends.
+        loop {
+            let joins = std::mem::take(&mut *lock(&self.joins));
+            if joins.is_empty() {
+                return;
+            }
+            for join in joins {
+                drop(join.join());
+            }
+        }
     }
 }
 
@@ -1757,37 +1765,15 @@ impl WorkerEngine {
 /// The TEB release is deliberately the LAST act: the engine is dropped before
 /// the page returns to the pool, so no live engine can access a page that a
 /// future worker reuses.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "worker lifecycle entry point: each parameter is a distinct per-worker resource whose ownership moves onto the host thread"
-)]
-// The wide signature is a worker-lifecycle helper: every resource is
-// per-worker and ownership moves onto this host thread for its whole life.
-#[allow(clippy::too_many_arguments)]
 fn worker_main(
     engine: Box<dyn CpuEngine>,
-    shared_winapi: Arc<Mutex<WinApiState>>,
-    shared_heap: Arc<Mutex<GuestHeap>>,
-    config: Arc<ProcessConfig>,
+    starter: &Arc<ThreadStarter>,
     tid: u32,
-    lock_wait_stats: Arc<LockWaitStats>,
     teb: wie_cpu::PerThreadTeb,
-    worker_teb_pool: Arc<Mutex<WorkerTebPool>>,
     cpu_stats: WorkerCpuStats,
-    worker_time: Arc<WorkerTimeStats>,
     stack: Option<wie_winapi::port::StackAllocation>,
 ) {
-    let mut engine = run_worker(
-        engine,
-        Arc::clone(&shared_winapi),
-        Arc::clone(&shared_heap),
-        config,
-        tid,
-        Arc::clone(&lock_wait_stats),
-        teb,
-        cpu_stats,
-        Arc::clone(&worker_time),
-    );
+    let mut engine = run_worker(engine, starter, tid, &teb, cpu_stats);
     // Last publish before the engine dies: this is what makes a *finished*
     // worker's work visible to the session profile (the common case — a guest
     // that joins its threads has no live worker left to publish).
@@ -1798,7 +1784,7 @@ fn worker_main(
     // The thread is stopped and its engine is still alive, which is exactly the
     // condition the host is allowed to touch another thread's cache under.
     {
-        let mut heap = lock(&shared_heap);
+        let mut heap = lock(&starter.shared_heap);
         let flushed =
             crate::guest_heap_accel::flush_thread_cache(engine.as_mut(), &mut heap, teb.va());
         if flushed > 0 {
@@ -1813,8 +1799,8 @@ fn worker_main(
     // live in the TEB page, and a joiner waits on the thread object.
     release_worker_stack(
         engine.as_mut(),
-        &shared_winapi,
-        &lock_wait_stats,
+        &starter.shared_winapi,
+        &starter.lock_wait_stats,
         tid,
         stack,
     );
@@ -1827,25 +1813,22 @@ fn worker_main(
             teb.va()
         );
     }
-    lock(&worker_teb_pool).release(teb);
+    lock(&starter.teb_pool).release(teb);
 }
 
 /// The worker's quantum loop; returns the engine so the caller can drop it
 /// before the TEB page is released.
-// The wide signature is a load-bearing worker-lifecycle helper: every resource
-// is per-worker and ownership moves onto the host thread.
-#[allow(clippy::too_many_arguments)]
 fn run_worker(
     mut engine: Box<dyn CpuEngine>,
-    shared_winapi: Arc<Mutex<WinApiState>>,
-    shared_heap: Arc<Mutex<GuestHeap>>,
-    config: Arc<ProcessConfig>,
+    starter: &Arc<ThreadStarter>,
     tid: u32,
-    lock_wait_stats: Arc<LockWaitStats>,
-    teb: wie_cpu::PerThreadTeb,
+    teb: &wie_cpu::PerThreadTeb,
     cpu_stats: WorkerCpuStats,
-    worker_time: Arc<WorkerTimeStats>,
 ) -> Box<dyn CpuEngine> {
+    let config = &starter.config;
+    let shared_winapi = &starter.shared_winapi;
+    let lock_wait_stats = &*starter.lock_wait_stats;
+    let worker_time = &starter.worker_time;
     if crate::knobs::mt_debug() {
         tracing::error!("[mt] worker_main start tid={tid:#x} teb={:#x}", teb.va());
     }
@@ -1862,7 +1845,7 @@ fn run_worker(
             tracing::error!("[mt] worker_main hooks failed tid={tid:#x}: {e}");
         }
         // Always mark finished so joiners do not hang forever.
-        let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+        let winapi_state = lock_wait(shared_winapi, lock_wait_stats);
         finish_tid(&winapi_state, tid, 1);
         return engine;
     }
@@ -1872,7 +1855,7 @@ fn run_worker(
 
     // Load initial thread context set by CreateThread.
     {
-        let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+        let winapi_state = lock_wait(shared_winapi, lock_wait_stats);
         if let Some(ctx) = winapi_state.saved_thread_context(tid) {
             drop(winapi_state);
             engine.restore_thread_context(&ctx);
@@ -1888,7 +1871,7 @@ fn run_worker(
 
     // DLLs hear of the thread before its start routine runs, on its own TEB.
     {
-        let mut winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+        let mut winapi_state = lock_wait(shared_winapi, lock_wait_stats);
         winapi_state.activate_thread(tid);
         if let Err(error) =
             wie_winapi::dll_lifecycle::thread_started(&mut *engine, &mut winapi_state, tid)
@@ -1900,17 +1883,17 @@ fn run_worker(
     let mut link = crate::quantum::ThreadLink::default();
     let mut core = match QuantumCore::new(
         &mut *engine,
-        &config,
-        &shared_winapi,
-        &shared_heap,
+        config,
+        shared_winapi,
+        &starter.shared_heap,
         tid,
-        &lock_wait_stats,
+        lock_wait_stats,
         &mut link,
     ) {
         Ok(core) => core,
         Err(e) => {
             tracing::error!(tid, error = %e, "failed to build worker quantum executor");
-            let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+            let winapi_state = lock_wait(shared_winapi, lock_wait_stats);
             finish_tid(&winapi_state, tid, 1);
             return engine;
         }
@@ -1918,7 +1901,7 @@ fn run_worker(
     let mut hooks = WorkerHooks {
         tid,
         teb_va: teb.va(),
-        timing: Arc::clone(&worker_time),
+        timing: Arc::clone(worker_time),
         pending_callbacks: Vec::new(),
     };
     loop {
@@ -1926,11 +1909,16 @@ fn run_worker(
             Ok(step) => step,
             Err(e) => {
                 tracing::warn!(tid, error = %e, "worker step error");
-                let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                let winapi_state = lock_wait(shared_winapi, lock_wait_stats);
                 finish_tid(&winapi_state, tid, 1);
                 return engine;
             }
         };
+        // Before a park above all: the thread just created may be the one that
+        // ends the wait.
+        if let Err(e) = starter.start_queued(core.engine()) {
+            tracing::error!(tid, error = %format!("{e:#}"), "failed to start a guest thread");
+        }
         match step {
             Step::Next => {}
             Step::PureCompute => {
@@ -1943,7 +1931,7 @@ fn run_worker(
                 // is the only place it can see the process exit (or its own
                 // termination): without it, `join_workers` waits on it forever.
                 {
-                    let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                    let winapi_state = lock_wait(shared_winapi, lock_wait_stats);
                     if winapi_state.is_process_dying() || winapi_state.is_thread_stopping(tid) {
                         finish_tid(&winapi_state, tid, 1);
                         return engine;
@@ -1952,10 +1940,10 @@ fn run_worker(
                 std::thread::yield_now();
             }
             Step::Park(reason) => {
-                // Block outside the WinAPI lock. The primary's drain covers
-                // CreateThread spawns for the whole process, so the worker
-                // passes no-op drains; `process_dying` mid-wait finishes the
-                // thread (joiners never hang). Parked wall time is the
+                // Block outside the WinAPI lock. The primary runs the
+                // threadpool for the whole process, so the worker passes no-op
+                // drains; `process_dying` mid-wait finishes the thread (joiners
+                // never hang). Parked wall time is the
                 // worker-side idle residency for the `WIE_RUNTIME_PROFILE`
                 // workers line.
                 let park_t0 = worker_time.enabled().then(Instant::now);
@@ -1963,23 +1951,23 @@ fn run_worker(
                 // starved one and takes a fresh one back when it wakes.
                 release_before_park(core.engine(), &reason);
                 let api_result = core.park(reason, &mut || {}, &mut || {
-                    let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                    let winapi_state = lock_wait(shared_winapi, lock_wait_stats);
                     finish_tid(&winapi_state, tid, 1);
                 });
                 let reclaimed = reclaim_after_park(core.engine(), tid, &mut || {
-                    let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                    let winapi_state = lock_wait(shared_winapi, lock_wait_stats);
                     winapi_state.is_process_dying() || winapi_state.is_thread_stopping(tid)
                 });
                 match reclaimed {
                     Ok(Reclaim::Ready) => {}
                     Ok(Reclaim::Stop) => {
-                        let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                        let winapi_state = lock_wait(shared_winapi, lock_wait_stats);
                         finish_tid(&winapi_state, tid, 1);
                         return engine;
                     }
                     Err(e) => {
                         tracing::warn!(tid, error = %e, "worker lost its vCPU");
-                        let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                        let winapi_state = lock_wait(shared_winapi, lock_wait_stats);
                         finish_tid(&winapi_state, tid, 1);
                         return engine;
                     }
@@ -1988,7 +1976,7 @@ fn run_worker(
                     worker_time.add_park(t0.elapsed().as_nanos());
                 }
                 if let Some(result) = api_result {
-                    let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                    let winapi_state = lock_wait(shared_winapi, lock_wait_stats);
                     if winapi_state.is_process_dying() {
                         finish_tid(&winapi_state, tid, 1);
                         return engine;
@@ -2001,7 +1989,7 @@ fn run_worker(
             }
             Step::ExitThread(code) => {
                 tracing::debug!(tid, code, "worker thread exited");
-                let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                let winapi_state = lock_wait(shared_winapi, lock_wait_stats);
                 finish_tid(&winapi_state, tid, code);
                 return engine;
             }
@@ -2009,7 +1997,7 @@ fn run_worker(
                 // Worker-side hard stop: unresolved fake API, SEH failure, or
                 // emulation error. Same finish as a thread failure.
                 tracing::warn!(tid, error = %format!("{term:?}"), "worker quantum stopped");
-                let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                let winapi_state = lock_wait(shared_winapi, lock_wait_stats);
                 finish_tid(&winapi_state, tid, 1);
                 return engine;
             }
@@ -2027,7 +2015,7 @@ mod tests {
         lock_wait,
     };
     use crate::memory::DEFAULT_LAYOUT;
-    use crate::mt_runtime::{ProcessConfig, ProcessResources};
+    use crate::mt_runtime::{ProcessConfig, ProcessResources, ThreadStarter};
     use crate::session::GuestTid;
     use std::sync::{Arc, Mutex, RwLock};
     use wie_cpu::guest_layout::TEB_PAGE_SIZE;
@@ -2132,7 +2120,7 @@ mod tests {
             )
             .expect("map primary TEB page");
 
-        let config = ProcessConfig {
+        let config = Arc::new(ProcessConfig {
             soft_apis: crate::hooks::SoftApiTable::default(),
             environment: crate::memory::default_winapi_environment(
                 &DEFAULT_LAYOUT,
@@ -2151,26 +2139,37 @@ mod tests {
             primary_tid: GuestTid(wie_winapi::port::PRIMARY_THREAD_ID),
             process_id: wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
             static_dll_mains: Vec::new(),
-        };
+        });
         let heap = winapi_state.heap_arc();
         let spawns_waiting = winapi_state.spawns_waiting();
+        let starter = Arc::new(ThreadStarter {
+            config: Arc::clone(&config),
+            guest_mem: Some(Arc::clone(&mem)),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            shared_vm: None,
+            shared_winapi: Arc::new(Mutex::new(winapi_state)),
+            shared_heap: heap,
+            lock_wait_stats: Arc::new(LockWaitStats::new()),
+            worker_time: Arc::new(WorkerTimeStats::new()),
+            teb_pool: Mutex::new(test_pool()),
+            spawns_waiting,
+            joins: Mutex::default(),
+        });
         let mut resources = ProcessResources {
             config,
             engine,
             guest_mem: Some(Arc::clone(&mem)),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             shared_vm: None,
-            spawns_waiting,
             drained_at: None,
-            shared_winapi: Arc::new(Mutex::new(winapi_state)),
-            shared_heap: heap,
-            lock_wait_stats: Arc::new(LockWaitStats::new()),
-            worker_time: Arc::new(WorkerTimeStats::new()),
+            shared_winapi: Arc::clone(&starter.shared_winapi),
+            shared_heap: Arc::clone(&starter.shared_heap),
+            lock_wait_stats: Arc::clone(&starter.lock_wait_stats),
+            worker_time: Arc::clone(&starter.worker_time),
             shared_message_queue: Arc::new(Mutex::new(wie_winapi::port::MessageQueue::default())),
-            worker_joins: Vec::new(),
+            starter,
             frame_stop_target: std::sync::atomic::AtomicU64::new(0),
             primary_link: crate::quantum::ThreadLink::default(),
-            worker_teb_pool: Arc::new(Mutex::new(test_pool())),
         };
 
         // One pending spawn: fresh worker thread with its own stack range. The
@@ -2203,8 +2202,11 @@ mod tests {
         // that runs it), so a drained spawn does not order the init against
         // this read. Init still comes before the worker's first guest
         // instruction, and the fields stay put when the page returns to the
-        // pool.
-        resources.join_workers();
+        // pool. Joined by hand: `join_workers` ends the process, which starts no
+        // second worker.
+        for join in std::mem::take(&mut *lock(&resources.starter.joins)) {
+            join.join().expect("worker A");
+        }
         let teb_a = read_worker_teb(&mem, worker_a, DEFAULT_LAYOUT.worker_tebs.base);
         assert_eq!(
             teb_a.self_ptr, DEFAULT_LAYOUT.worker_tebs.base,
