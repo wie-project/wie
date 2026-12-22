@@ -206,7 +206,7 @@ fn map_u64(a: u128, b: u128, f: impl Fn(u64, u64) -> u64) -> u128 {
 /// the second, and comes out quiet; a NaN *made* from ordinary inputs is x86's
 /// default, sign bit set. Spelled out because the host is ARM, and because LLVM
 /// may commute `a + b`, which changes whose payload survives.
-fn x86_f32(x: f32, y: f32, f: impl Fn(f32, f32) -> f32) -> f32 {
+pub(super) fn x86_f32(x: f32, y: f32, f: impl Fn(f32, f32) -> f32) -> f32 {
     let quiet = |v: f32| f32::from_bits(v.to_bits() | 0x0040_0000);
     if x.is_nan() {
         quiet(x)
@@ -218,7 +218,7 @@ fn x86_f32(x: f32, y: f32, f: impl Fn(f32, f32) -> f32) -> f32 {
 }
 
 /// [`x86_f32`] for `f64`.
-fn x86_f64(x: f64, y: f64, f: impl Fn(f64, f64) -> f64) -> f64 {
+pub(super) fn x86_f64(x: f64, y: f64, f: impl Fn(f64, f64) -> f64) -> f64 {
     let quiet = |v: f64| f64::from_bits(v.to_bits() | 0x0008_0000_0000_0000);
     if x.is_nan() {
         quiet(x)
@@ -657,9 +657,9 @@ fn exec_vex(
         }
         M::Vsqrtps => apply_unary(mem, regs, instr, wide, |v| arith_f32(v, 0, |x, _| x.sqrt())),
         M::Vsqrtpd => apply_unary(mem, regs, instr, wide, |v| arith_f64(v, 0, |x, _| x.sqrt())),
-        M::Vrcpps => apply_unary(mem, regs, instr, wide, |v| map_f32(v, 0, |x, _| 1.0 / x)),
+        M::Vrcpps => apply_unary(mem, regs, instr, wide, |v| arith_f32(v, 0, |x, _| 1.0 / x)),
         M::Vrsqrtps => apply_unary(mem, regs, instr, wide, |v| {
-            map_f32(v, 0, |x, _| 1.0 / x.sqrt())
+            arith_f32(v, 0, |x, _| 1.0 / x.sqrt())
         }),
         M::Vsqrtss | M::Vrcpss | M::Vrsqrtss => {
             let a = regs.xmm_at(instr.op1_register().number());
@@ -669,8 +669,8 @@ fn exec_vex(
             };
             let r = match mnemonic {
                 M::Vsqrtss => x86_f32(b, 0.0, |x, _| x.sqrt()),
-                M::Vrcpss => 1.0 / b,
-                _ => 1.0 / b.sqrt(),
+                M::Vrcpss => x86_f32(b, 0.0, |x, _| 1.0 / x),
+                _ => x86_f32(b, 0.0, |x, _| 1.0 / x.sqrt()),
             };
             write_vec(
                 mem,

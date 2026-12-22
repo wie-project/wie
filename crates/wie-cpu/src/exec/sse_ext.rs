@@ -9,6 +9,7 @@ use crate::consts::XMM_BYTES;
 use crate::mem::GuestMemory;
 use crate::regs::{self, RegFile, Rflags};
 
+use super::avx::{x86_f32, x86_f64};
 use super::sse::{read_sse_op, write_sse_op};
 use super::{
     StepExecError, effective_address, op_size_bytes, read_mem_value, read_op, write_mem_value,
@@ -571,13 +572,14 @@ pub(super) fn try_exec(
                 let (a, b) = (as_f32x4(a), as_f32x4(b));
                 let product = |i: usize| {
                     if (imm >> (4 + i)) & 1 != 0 {
-                        a[i] * b[i]
+                        x86_f32(a[i], b[i], |x, y| x * y)
                     } else {
                         0.0
                     }
                 };
                 // The hardware adds the two pairs, then the two sums.
-                let sum = (product(0) + product(1)) + (product(2) + product(3));
+                let add = |x, y| x86_f32(x, y, |x, y| x + y);
+                let sum = add(add(product(0), product(1)), add(product(2), product(3)));
                 let mut out = [0.0_f32; 4];
                 for (i, slot) in out.iter_mut().enumerate() {
                     if (imm >> i) & 1 != 0 {
@@ -591,12 +593,14 @@ pub(super) fn try_exec(
             let imm = instr.immediate8();
             binary_xmm(mem, regs, instr, |a, b| {
                 let (a, b) = (as_f64x2(a), as_f64x2(b));
-                let mut sum = 0.0_f64;
-                for i in 0..2 {
+                let product = |i: usize| {
                     if (imm >> (4 + i)) & 1 != 0 {
-                        sum += a[i] * b[i];
+                        x86_f64(a[i], b[i], |x, y| x * y)
+                    } else {
+                        0.0
                     }
-                }
+                };
+                let sum = x86_f64(product(0), product(1), |x, y| x + y);
                 let mut out = [0.0_f64; 2];
                 for (i, slot) in out.iter_mut().enumerate() {
                     if (imm >> i) & 1 != 0 {
