@@ -193,14 +193,6 @@ crate::soft_dispatch::soft_exports! {
     ("processprng", handle_process_prng),
 }
 
-/// Dispatch a `BCRYPT.dll` or `BCRYPTPRIMITIVES.dll` export by name.
-pub fn dispatch_bcrypt(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
-}
-
 fn fill_random(len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     if len == 0 {
