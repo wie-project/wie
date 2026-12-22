@@ -8,8 +8,7 @@ use super::objects::PtThread;
 use super::{
     CANCEL_ASYNCHRONOUS, CANCEL_ENABLE, CANCELED, CREATE_DETACHED, EAGAIN, EDEADLK, EINVAL,
     ENOTSUP, ESRCH, INHERIT_SCHED, PtPending, SCOPE_SYSTEM, call_guest, finish_guest_call, park_on,
-    read_cstr, read_u32, read_u64, ret_int, ret_u64, slice_until, trunc_i32, write_i32, write_u32,
-    write_u64,
+    read_cstr, read_u32, read_u64, ret_int, ret_u64, trunc_i32, write_i32, write_u32, write_u64,
 };
 use crate::{WinApiHandlerResult, WinApiState};
 
@@ -600,7 +599,7 @@ fn join(
             return ret_int(engine, EBUSY_TRYJOIN);
         }
         let queue = std::sync::Arc::clone(&thread.queue);
-        return Err(park_on(state, &queue, slice_until(None)));
+        return Err(park_on(state, &queue, None));
     }
 
     let value = thread.exit_value;
@@ -906,7 +905,7 @@ fn once(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<WinApiHan
             return ret_int(engine, EINVAL);
         }
         let queue = std::sync::Arc::clone(&entry.queue);
-        return Err(park_on(state, &queue, slice_until(None)));
+        return Err(park_on(state, &queue, None));
     }
     entry.running = Some(me);
 

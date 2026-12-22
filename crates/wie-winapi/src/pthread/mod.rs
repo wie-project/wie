@@ -138,24 +138,17 @@ const ERRNO_VA: u64 = 0x7EFD_0070;
 pub const PT_TAG: u64 = 0x5054_0000_0000_0000;
 const PT_TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
 
-/// Longest a parked thread sleeps before the runtime re-checks liveness.
-///
-/// Waits are not woken by `process_dying`, so an unbounded park would keep a
-/// worker alive after `ExitProcess`. 50 ms matches the slice the `WaitForSingle
-/// Object` park already uses.
-const PARK_SLICE: Duration = Duration::from_millis(50);
-
 // ── Park + pending state ───────────────────────────────────────────────
 
-/// A queued host park: what to sleep on and for how long.
+/// A queued host park: what to sleep on and until when.
 #[derive(Debug, Clone)]
 pub struct PtPark {
     /// Queue to park on.
     pub queue: std::sync::Arc<WakeQueue>,
     /// Wake sequence sampled under the WinAPI mutex.
     pub observed: u64,
-    /// Upper bound on this park (always finite; handlers re-check on re-entry).
-    pub slice: Duration,
+    /// When the handler runs again at the latest; `None` waits for a wake.
+    pub deadline: Option<Instant>,
 }
 
 /// Multi-step operation in flight on one guest thread.
@@ -293,6 +286,14 @@ impl PthreadState {
         PT_TAG | (self.next_id & !PT_TAG_MASK)
     }
 
+    /// The guest thread `tid` ended: let its joiners look again.
+    pub(crate) fn wake_joiners(&self, tid: u32) {
+        let ended = self.by_tid.get(&tid).and_then(|pt| self.threads.get(pt));
+        if let Some(thread) = ended {
+            thread.queue.wake();
+        }
+    }
+
     /// Milliseconds since process start (`CLOCK_MONOTONIC`).
     #[must_use]
     pub fn monotonic(&self) -> Duration {
@@ -401,7 +402,7 @@ fn ret_errno(engine: &mut dyn CpuEngine, code: i32) -> Result<WinApiHandlerResul
 fn park_on(
     state: &mut WinApiState,
     queue: &std::sync::Arc<WakeQueue>,
-    slice: Duration,
+    deadline: Option<Instant>,
 ) -> anyhow::Error {
     let tid = state.kernel.threads.current_tid();
     let observed = queue.observe();
@@ -410,24 +411,13 @@ fn park_on(
         PtPark {
             queue: std::sync::Arc::clone(queue),
             observed,
-            slice,
+            deadline,
         },
     );
     crate::WinApiControlSignal::HostPark {
         reason: crate::HostParkReason::PthreadWait,
     }
     .into()
-}
-
-/// How long to park given an optional absolute deadline.
-fn slice_until(deadline: Option<Instant>) -> Duration {
-    match deadline {
-        None => PARK_SLICE,
-        Some(dl) => dl
-            .saturating_duration_since(Instant::now())
-            .min(PARK_SLICE)
-            .max(Duration::from_millis(1)),
-    }
 }
 
 // ── Time helpers ───────────────────────────────────────────────────────
