@@ -237,32 +237,21 @@ fn duplicate_close_source_removes_the_source_and_keeps_the_copy() {
 }
 
 #[test]
-fn a_file_crosses_with_its_unsaved_bytes_and_stays_shared() {
+fn a_file_crosses_and_stays_shared() {
     let (_engine, mut parent, mut child) = engine_and_two_states();
     let host = std::env::temp_dir().join(format!("wie-xproc-file-{}", std::process::id()));
     std::fs::write(&host, b"old").expect("seed the host file");
-    let source = crate::kernel32::file_io::allocate_open_file(
-        &mut parent,
-        "C:\\shared.bin",
-        b"unsaved".to_vec(),
-        Some(host.clone()),
-    )
-    .expect("open");
-    parent
-        .file_io
-        .open_files
-        .get_mut(&source)
-        .expect("source record")
-        .host_dirty = true;
+    crate::kernel32::mount_host_file(&mut parent, "C:\\shared.bin", &host).expect("mount");
+    let source = crate::kernel32::open_guest_path(&mut parent, "C:\\shared.bin").expect("open");
 
     let described = xproc::describe(&mut parent, source).expect("describe a file");
     let copy = xproc::insert(&mut child, &described, 0, false).expect("insert");
 
-    assert_eq!(std::fs::read(&host).expect("host file"), b"unsaved");
-    assert!(parent.file_io.open_files[&source].streaming);
+    let written = parent.file_io.open_files.get_mut(&source).expect("source");
+    written.write_at(3, b"er").expect("write");
     let copied = &child.file_io.open_files[&copy];
-    assert!(copied.streaming && copied.handle == copy);
-    assert_eq!(copied.size(), 7);
+    assert_eq!(copied.handle, copy);
+    assert_eq!(copied.contents().expect("read"), b"older");
     assert!(xproc::close_source(&mut parent, source));
     assert!(!parent.file_io.open_files.contains_key(&source));
     std::fs::remove_file(&host).expect("remove the host file");
@@ -280,10 +269,11 @@ fn object_kinds_that_cannot_cross_report_it_instead_of_a_bogus_handle() {
     );
     // A file mapping built from a real file handle is a per-session snapshot,
     // so it cannot be handed to another session either.
-    let (mapping_handle, _object) = parent
-        .kernel
-        .sync
-        .register_file_mapping("C:\\data.bin".to_owned(), 4096);
+    let (mapping_handle, _object) =
+        parent
+            .kernel
+            .sync
+            .register_file_mapping("C:\\data.bin".to_owned(), None, 4096);
     assert_eq!(
         xproc::describe(&mut parent, mapping_handle)
             .expect_err("a per-session file mapping cannot cross"),

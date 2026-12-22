@@ -1129,7 +1129,7 @@ fn test_raise_exception_reads_the_argument_array() {
     );
 }
 
-/// Streaming (host-backed, >BUFFER_SIZE_THRESHOLD) files must honor
+/// Large host files must honor
 /// SetFilePointerEx to a high offset followed by ReadFile — the DOOM Retro
 /// WAD load seeks to the lump directory at ~28 MiB and reads it back.
 #[test]
@@ -1157,22 +1157,8 @@ fn test_streaming_seek_to_high_offset_then_read() {
         host_file.flush().expect("flush");
     }
 
-    let handle = kernel32::allocate_open_file_ex(
-        &mut state,
-        r"C:\big.bin",
-        Vec::new(),
-        Some(stream_path.clone()),
-        true,
-    )
-    .expect("open streaming file");
-    assert!(
-        state
-            .file_io
-            .open_files
-            .get(&handle)
-            .expect("file")
-            .streaming
-    );
+    kernel32::mount_host_file(&mut state, r"C:\big.bin", &stream_path).expect("mount");
+    let handle = kernel32::open_guest_path(&mut state, r"C:\big.bin").expect("open");
 
     // SetFilePointerEx(hFile, liDistanceToMove, lpNewFilePointer, dwMoveMethod):
     // R8 = lpNewFilePointer (output pointer), R9 = dwMoveMethod (FILE_BEGIN=0).
