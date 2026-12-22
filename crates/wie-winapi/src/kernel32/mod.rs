@@ -850,6 +850,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "closethreadpooltimer",
     "closethreadpoolwait",
     "closethreadpoolwork",
+    "changetimerqueuetimer",
     "connectnamedpipe",
     "createiocompletionport",
     "createnamedpipea",
@@ -860,6 +861,11 @@ pub(crate) const EXPORTS: &[&str] = &[
     "createthreadpooltimer",
     "createthreadpoolwait",
     "createthreadpoolwork",
+    "createtimerqueue",
+    "createtimerqueuetimer",
+    "deletetimerqueue",
+    "deletetimerqueueex",
+    "deletetimerqueuetimer",
     "disconnectnamedpipe",
     "getnamedpipeinfo",
     "getoverlappedresultex",
@@ -1249,15 +1255,23 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "peekconsoleinputa" => |ctx| handle_peek_console_input_a(&mut ctx.console()),
 
-        "readconsoleinputa" => |ctx| handle_read_console_input_a(&mut ctx.console()),
+        "readconsoleinputa" => |ctx| {
+            crate::console::stdin::wait_for_records(ctx, |ctx| {
+                handle_read_console_input_a(&mut ctx.console())
+            })
+        },
 
         "peekconsoleinputw" => |ctx| handle_peek_console_input_w(&mut ctx.console()),
 
-        "readconsoleinputw" => |ctx| handle_read_console_input_w(&mut ctx.console()),
+        "readconsoleinputw" => |ctx| {
+            crate::console::stdin::wait_for_records(ctx, |ctx| {
+                handle_read_console_input_w(&mut ctx.console())
+            })
+        },
 
-        "readconsolew" => |ctx| handle_read_console_w(&mut ctx.console()),
+        "readconsolew" => handle_read_console_w,
 
-        "readconsolea" => |ctx| handle_read_console_a(&mut ctx.console()),
+        "readconsolea" => handle_read_console_a,
 
         "scrollconsolescreenbufferw" => {
             |ctx| handle_scroll_console_screen_buffer_w(&mut ctx.console())
@@ -1283,7 +1297,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "setconsolecursorposition" => |ctx| handle_set_console_cursor_position(&mut ctx.console()),
 
-        "setconsolectrlhandler" => |ctx| handle_set_console_ctrl_handler(&mut ctx.console()),
+        "setconsolectrlhandler" => crate::console::ctrl::handle_set_console_ctrl_handler,
 
         "setconsoletitlea" => |ctx| handle_set_console_title_a(&mut ctx.console()),
 
@@ -1878,6 +1892,18 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "registerwaitforsingleobject" => os_floor::handle_register_wait_for_single_object,
 
+        "createtimerqueue" => os_floor::timer_queue::handle_create_timer_queue,
+
+        "createtimerqueuetimer" => os_floor::timer_queue::handle_create_timer_queue_timer,
+
+        "changetimerqueuetimer" => os_floor::timer_queue::handle_change_timer_queue_timer,
+
+        "deletetimerqueuetimer" => os_floor::timer_queue::handle_delete_timer_queue_timer,
+
+        "deletetimerqueue" => |ctx| os_floor::timer_queue::handle_delete_timer_queue(ctx, false),
+
+        "deletetimerqueueex" => |ctx| os_floor::timer_queue::handle_delete_timer_queue(ctx, true),
+
         "unregisterwait" => |ctx| os_floor::handle_unregister_wait(ctx, false),
 
         "unregisterwaitex" => |ctx| os_floor::handle_unregister_wait(ctx, true),
@@ -1940,6 +1966,11 @@ pub fn dispatch_kernel32_extra(
 const THREAD_ENTRY_HOME_AND_RET: usize = 0x28;
 
 pub(crate) const CREATE_SUSPENDED: u32 = 0x4;
+/// `DETACHED_PROCESS | CREATE_NEW_CONSOLE | CREATE_NO_WINDOW`: the child does not
+/// get its parent's console.
+pub(crate) const OTHER_CONSOLE: u32 = 0x8 | 0x10 | 0x0800_0000;
+/// The child starts out ignoring Ctrl+C.
+pub(crate) const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
 /// `lpEnvironment` is UTF-16; without it the block is ANSI, in `CreateProcessW`
 /// too.
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
