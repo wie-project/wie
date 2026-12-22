@@ -55,18 +55,10 @@ impl Engine {
             Some(&at) => at,
             None => {
                 let (base, len) = self.code;
-                let table = self.vm.table();
-                let ymm_hi = self.vm.ymm_hi_address();
                 let translated = &self.translated;
-                let unit = translate(
-                    self.vm.bytes(base, len),
-                    base,
-                    guest,
-                    self.words,
-                    table,
-                    ymm_hi,
-                    &|ip| translated.get(&ip).copied(),
-                )
+                let unit = translate(self.vm.bytes(base, len), base, guest, self.words, &|ip| {
+                    translated.get(&ip).copied()
+                })
                 .map_err(|e| e.to_string())?;
                 let at = self.words;
                 if at + unit.code.len() > self.vm.code_capacity() {
