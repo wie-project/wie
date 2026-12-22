@@ -30,8 +30,10 @@ mod memory;
 mod mt_runtime;
 mod quantum;
 mod session;
+pub mod snapshot;
 mod thread_rips;
 mod trace;
+pub mod translations;
 
 pub use gui_loop::{GuiControl, GuiOutcome, run_windowed};
 // The host-facing surface (ADR-0006 decision 3): every `wie-winapi` name the
