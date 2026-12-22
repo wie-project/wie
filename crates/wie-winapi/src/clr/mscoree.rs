@@ -103,7 +103,7 @@ pub(crate) fn dispatch_export(
 /// bytes are copied once (the VM owns its module image) — one copy at startup,
 /// not one per call, because the process starts managed code exactly once.
 fn handle_cor_exe_main(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let image = ctx.state.file_io.executable_file_bytes.as_ref().clone();
+    let image = ctx.state.file_io.executable_file_bytes.to_vec();
     let name = main_module_name(ctx);
     let code = run_entry_point(ctx, &name, image)?;
     finish_entry(ctx, code)
