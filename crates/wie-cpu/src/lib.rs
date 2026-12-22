@@ -481,8 +481,8 @@ pub trait CpuEngine: Send {
         false
     }
 
-    /// Drop the contents of a committed range, which reads as zero afterwards.
-    /// `false` when it is not one writable span.
+    /// Drop the contents of a committed range, which reads as anything until it
+    /// is written. `false` when it is not one writable span.
     fn mem_discard(&mut self, _address: u64, _len: usize) -> bool {
         false
     }

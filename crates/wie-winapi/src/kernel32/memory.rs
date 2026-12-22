@@ -1010,9 +1010,9 @@ pub(crate) fn handle_virtual_query_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
 
 /// Handles `KERNEL32.dll!DiscardVirtualMemory`.
 ///
-/// The range stays committed and reads as zero. The pages stay the guest's too,
-/// but empty ones compress to nothing. Chromium discards the backing store of
-/// large caches with it.
+/// The range stays committed, and its contents are undefined until the guest
+/// writes them, as on Windows. Chromium discards the backing store of large
+/// caches with it.
 fn discard_virtual_memory(engine: &mut dyn wie_cpu::CpuEngine) -> Result<Answer> {
     let address = engine.read_rcx()?;
     let size = usize::try_from(engine.read_rdx()?).unwrap_or(0);
