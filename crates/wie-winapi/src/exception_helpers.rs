@@ -30,7 +30,9 @@ pub fn register_table(
     image_base: u64,
     entries: Vec<RuntimeFunction>,
 ) -> u64 {
-    state.function_tables.insert(image_base, entries);
+    state
+        .function_tables
+        .insert(image_base, std::sync::Arc::new(entries));
     image_base
 }
 
