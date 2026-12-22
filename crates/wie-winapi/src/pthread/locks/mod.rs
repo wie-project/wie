@@ -19,8 +19,8 @@ use super::threads::{cancellation_point, self_pt};
 use super::{
     BARRIER_SERIAL_THREAD, EAGAIN, EBUSY, EEXIST, EINVAL, ENOENT, EPERM, ETIMEDOUT,
     MUTEX_ERRORCHECK, MUTEX_NORMAL, MUTEX_RECURSIVE, PROCESS_SHARED, PtPending, absolute_deadline,
-    is_pt_id, park_on, read_cstr, read_u32, read_u64, ret_errno, ret_int, ret_u64, slice_until,
-    trunc_i32, write_i32, write_u32, write_u64,
+    is_pt_id, park_on, read_cstr, read_u32, read_u64, ret_errno, ret_int, ret_u64, trunc_i32,
+    write_i32, write_u32, write_u64,
 };
 use crate::{WinApiHandlerResult, WinApiState};
 use cond::{DeadlineSource, cond_id, cond_wait, cond_wake};
@@ -589,7 +589,7 @@ fn mutex_lock(
                 return ret_int(engine, ETIMEDOUT);
             }
             let queue = Arc::clone(&mx.queue);
-            Err(park_on(state, &queue, slice_until(deadline)))
+            Err(park_on(state, &queue, deadline))
         }
     }
 }
@@ -652,7 +652,7 @@ fn rwlock_acquire(
         return ret_int(engine, ETIMEDOUT);
     }
     let queue = Arc::clone(&rw.queue);
-    Err(park_on(state, &queue, slice_until(deadline)))
+    Err(park_on(state, &queue, deadline))
 }
 
 /// `pthread_rwlock_unlock(l)`.
@@ -701,7 +701,7 @@ fn spin_lock(
         return ret_int(engine, EBUSY);
     }
     let queue = Arc::clone(&sp.queue);
-    Err(park_on(state, &queue, slice_until(None)))
+    Err(park_on(state, &queue, None))
 }
 
 /// `pthread_spin_unlock(l)`.
@@ -752,7 +752,7 @@ fn barrier_wait(
             return ret_int(engine, 0);
         }
         let queue = Arc::clone(&bar.queue);
-        return Err(park_on(state, &queue, slice_until(None)));
+        return Err(park_on(state, &queue, None));
     }
 
     let b = engine.read_rcx()?;
@@ -776,7 +776,7 @@ fn barrier_wait(
             generation,
         },
     );
-    Err(park_on(state, &queue, slice_until(None)))
+    Err(park_on(state, &queue, None))
 }
 
 // ── Semaphores ─────────────────────────────────────────────────────────
@@ -838,7 +838,7 @@ fn sem_wait(
         return ret_errno(engine, ETIMEDOUT);
     }
     let queue = Arc::clone(&sem.queue);
-    Err(park_on(state, &queue, slice_until(deadline)))
+    Err(park_on(state, &queue, deadline))
 }
 
 /// `sem_post(sem)` / `sem_post_multiple(sem, count)`.

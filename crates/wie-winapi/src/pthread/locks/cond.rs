@@ -11,7 +11,7 @@ use super::super::objects::{CondWaiter, PtCond};
 use super::super::threads::{cancellation_point, self_pt};
 use super::super::{
     EINVAL, ETIMEDOUT, PtPending, absolute_deadline, is_pt_id, park_on, read_u64,
-    relative_deadline, ret_int, slice_until, write_u64,
+    relative_deadline, ret_int, write_u64,
 };
 use super::mutex_id;
 use crate::{WinApiHandlerResult, WinApiState};
@@ -109,7 +109,7 @@ pub(super) fn cond_wait(
                     return ret_int(engine, EINVAL);
                 };
                 let queue = Arc::clone(&cond_state.queue);
-                return Err(park_on(state, &queue, slice_until(deadline)));
+                return Err(park_on(state, &queue, deadline));
             }
             if let Some(cond_state) = state.pthread().conds.get_mut(&cond) {
                 cond_state.remove(me);
@@ -179,7 +179,7 @@ pub(super) fn cond_wait(
                     deadline,
                 },
             );
-            Err(park_on(state, &queue, slice_until(deadline)))
+            Err(park_on(state, &queue, deadline))
         }
     }
 }
@@ -200,7 +200,7 @@ fn cond_reacquire(
     };
     if mx.owner.is_some() && mx.owner != Some(me) {
         let queue = Arc::clone(&mx.queue);
-        return Err(park_on(state, &queue, slice_until(None)));
+        return Err(park_on(state, &queue, None));
     }
     mx.owner = Some(me);
     mx.depth = depth.max(1);
