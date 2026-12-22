@@ -2,15 +2,21 @@
 //! the focus-change delivery (split from the former `window.rs`).
 
 use super::class::{find_window, find_window_mut};
+use super::pos::{SWP_FRAMECHANGED, apply_show_state, pos_changed};
 use crate::OuterReturn;
-use crate::capability::PresentAccess;
 use crate::state::WindowFlags;
+use crate::user32::wm::WinMsg;
 use crate::user32::{
-    FAKE_WINDOW_HANDLE, GWLP_WNDPROC_RAW, GuestCallbackRequest, HandlerContext, Result, WM_DESTROY,
+    FAKE_WINDOW_HANDLE, GWLP_WNDPROC_RAW, GuestCallbackRequest, HandlerContext, Result,
     WM_KILLFOCUS, WM_PAINT, WM_SETFOCUS, WinApiControlSignal, WinApiHandlerResult, WinApiState,
     dispatch_control_proc, get_window_long_ptr_value, is_known_window,
 };
 use crate::win64_args::{ArgReg, read_arg};
+
+const WM_ACTIVATE: u32 = WinMsg::WM_ACTIVATE.as_u32();
+/// `WM_ACTIVATE` low word: deactivated / activated other than by a click.
+const WA_INACTIVE: u64 = 0;
+const WA_ACTIVE: u64 = 1;
 
 /// Handles `USER32.dll!IsWindow`.
 pub fn handle_is_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -81,7 +87,22 @@ pub fn handle_set_parent(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let new_parent_handle = read_arg(engine, ArgReg::Rdx, "SetParent")?;
 
     let Some(window) = find_window_mut(state, child_handle) else {
-        return ctx.finish(0);
+        // A window of another guest process: its owner keeps the record, and its
+        // frames are shown in the new parent's top-level window from now on.
+        let caller = state.process.process_id;
+        let foreign = crate::present::peer_windows::foreign_owner(child_handle, caller);
+        let parent = crate::gdi32::resolve_window_ancestor(state, new_parent_handle);
+        let (Some(_), Some(parent)) = (foreign, parent) else {
+            return ctx.finish(0);
+        };
+        let present = state.present();
+        let adopter = crate::present::peer_windows::Adopter {
+            window: parent.hwnd,
+            channel: std::sync::Arc::clone(&present.channel),
+            wake: present.wake.clone(),
+        };
+        crate::present::peer_windows::adopt(child_handle, adopter);
+        return ctx.finish(crate::user32::FAKE_DESKTOP_WINDOW_HANDLE);
     };
     let previous_parent = window.parent_handle.as_u64();
     window.parent_handle = crate::handles::Hwnd::from(new_parent_handle);
@@ -170,7 +191,25 @@ pub fn handle_show_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 
     let show_command = read_arg(engine, ArgReg::Rdx, "ShowWindow")?;
 
-    let previously_visible = state.window_state().window_visible;
+    let previously_visible = u64::from(state.window_state().window_visible);
+    let outer_return = OuterReturn::Fixed(previously_visible);
+    if let Some(signal) = show_window(state, engine, window_handle, show_command, outer_return)? {
+        return Err(signal.into());
+    }
+
+    ctx.finish(previously_visible)
+}
+
+/// The `ShowWindow` body, shared with `DefWindowProc(WM_SYSCOMMAND)`. A change
+/// of show state is announced to the guest: the returned signal carries it and
+/// completes the calling API with `outer_return`.
+pub(crate) fn show_window(
+    state: &mut WinApiState,
+    engine: &mut dyn wie_cpu::CpuEngine,
+    window_handle: u64,
+    show_command: u64,
+    outer_return: OuterReturn,
+) -> Result<Option<WinApiControlSignal>> {
     tracing::debug!(
         target: "wiegui",
         hwnd = window_handle,
@@ -225,10 +264,15 @@ pub fn handle_show_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
         crate::present::PresentState::request_paint(state, parent.as_u64());
     }
 
-    let return_value = u64::from(previously_visible);
-
-    ctx.finish(return_value)
+    if !apply_show_state(state, window_handle, show_command) {
+        return Ok(None);
+    }
+    let signal = pos_changed(state, engine, window_handle, SWP_FRAMECHANGED, outer_return)?;
+    // The callback leaves without `finish`, whose mirror sync the host needs.
+    state.sync_window_mirror();
+    Ok(signal)
 }
+
 /// Handles `USER32.dll!EnableWindow`.
 pub fn handle_enable_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -254,17 +298,79 @@ pub fn handle_set_foreground_window(ctx: &mut HandlerContext<'_>) -> Result<WinA
     let state = &mut *ctx.state;
     let window_handle = read_arg(engine, ArgReg::Rcx, "SetForegroundWindow")?;
 
-    let success = window_handle == FAKE_WINDOW_HANDLE;
+    let success = activate_window(state, window_handle)?;
 
-    // activated; a real HWND is refused, which is worth seeing in the log.
-    if success {
-        state.window_state().foreground_window_handle = crate::handles::Hwnd::from(window_handle);
-        state.window_state().active_window_handle = crate::handles::Hwnd::from(window_handle);
+    ctx.finish(u64::from(success))
+}
+
+/// Make the top-level window of `window_handle` the active foreground window
+/// and tell both windows. Returns whether the handle names a window.
+///
+/// The `WM_ACTIVATE` pair is posted rather than sent: the bridge carries one
+/// guest callback per API stop. The keyboard focus follows when the new
+/// window's `WM_ACTIVATE` reaches `DefWindowProc`, as on Windows. Chromium
+/// drops every key until it has seen that message.
+fn activate_window(state: &mut WinApiState, window_handle: u64) -> Result<bool> {
+    if !is_known_window(state, window_handle) {
+        return Ok(false);
     }
+    let mut target = crate::handles::Hwnd::from(window_handle);
+    while let Some(window) = find_window(state, target.as_u64())
+        && window.parent_handle != crate::handles::Hwnd::NULL
+    {
+        target = window.parent_handle;
+    }
+    let windows = state.window_state();
+    let previous = windows.active_window_handle;
+    windows.active_window_handle = target;
+    windows.foreground_window_handle = target;
+    if previous == target {
+        return Ok(true);
+    }
+    if find_window(state, previous.as_u64()).is_some() {
+        state.post_message(previous, WM_ACTIVATE, WA_INACTIVE, target.as_u64())?;
+    }
+    if find_window(state, target.as_u64()).is_some() {
+        state.post_message(target, WM_ACTIVATE, WA_ACTIVE, previous.as_u64())?;
+    }
+    Ok(true)
+}
 
-    let return_value = u64::from(success);
-
-    ctx.finish(return_value)
+/// `DefWindowProc`'s `WM_ACTIVATE`: an activated window takes the keyboard
+/// focus, unless it or one of its children already has it.
+///
+/// The active window is recorded here too, because the host window's own focus
+/// changes arrive as this message without going through [`activate_window`].
+pub(crate) fn default_activate(
+    state: &mut WinApiState,
+    engine: &mut dyn wie_cpu::CpuEngine,
+    window_handle: u64,
+    word_parameter: u64,
+) -> Result<Option<WinApiControlSignal>> {
+    let target = crate::handles::Hwnd::from(window_handle);
+    if word_parameter & 0xffff == WA_INACTIVE {
+        let windows = state.window_state();
+        if windows.active_window_handle == target {
+            windows.active_window_handle = crate::handles::Hwnd::NULL;
+            windows.foreground_window_handle = crate::handles::Hwnd::NULL;
+        }
+        return Ok(None);
+    }
+    if find_window(state, window_handle).is_none() {
+        return Ok(None);
+    }
+    let windows = state.window_state();
+    windows.active_window_handle = target;
+    windows.foreground_window_handle = target;
+    let mut focused = windows.focus_window_handle;
+    while focused != crate::handles::Hwnd::NULL {
+        if focused == target {
+            return Ok(None);
+        }
+        focused = find_window(state, focused.as_u64())
+            .map_or(crate::handles::Hwnd::NULL, |window| window.parent_handle);
+    }
+    move_focus(state, engine, window_handle, OuterReturn::Fixed(0))
 }
 /// Handles `USER32.dll!SetActiveWindow`.
 pub fn handle_set_active_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -274,8 +380,10 @@ pub fn handle_set_active_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 
     let previous_window = state.window_state().active_window_handle;
 
-    if window_handle == 0 || window_handle == FAKE_WINDOW_HANDLE {
-        state.window_state().active_window_handle = crate::handles::Hwnd::from(window_handle);
+    if window_handle == 0 {
+        state.window_state().active_window_handle = crate::handles::Hwnd::NULL;
+    } else if !activate_window(state, window_handle)? {
+        return ctx.finish(0);
     }
 
     ctx.finish(previous_window.as_u64())
@@ -289,26 +397,10 @@ pub fn handle_set_focus(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     let previous_window = state.window_state().focus_window_handle;
     let accepted = window_handle == 0 || is_known_window(state, window_handle);
 
-    if accepted {
-        state.window_state().focus_window_handle = crate::handles::Hwnd::from(window_handle);
-        // The host reads focus from the presenter-side window mirror without
-        // the big lock (the key handler must never wait behind guest work),
-        // and the focus-change bridge below returns BEFORE `finish` — whose
-        // rev-gated sync would otherwise wait for the next successful
-        // dispatch. Rebuild the projection here so the mirror carries the
-        // new focus the moment the handler returns.
-        state.sync_window_mirror();
-    }
-
-    // Windows sends WM_KILLFOCUS(old, new) then WM_SETFOCUS(new, old) when
-    // the focus actually moves. Bridge synchronously (guest WndProcs) or
-    // host-side (controls) — see deliver_focus_change.
     if accepted
-        && crate::handles::Hwnd::from(window_handle) != previous_window
-        && let Some(signal) = deliver_focus_change(
+        && let Some(signal) = move_focus(
             state,
             engine,
-            previous_window.as_u64(),
             window_handle,
             OuterReturn::Fixed(previous_window.as_u64()),
         )?
@@ -317,6 +409,36 @@ pub fn handle_set_focus(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     }
 
     ctx.finish(previous_window.as_u64())
+}
+
+/// Give `window_handle` the keyboard focus and deliver the focus messages.
+/// `Some` is the bridge signal the caller has to return.
+fn move_focus(
+    state: &mut WinApiState,
+    engine: &mut dyn wie_cpu::CpuEngine,
+    window_handle: u64,
+    outer_return: OuterReturn,
+) -> Result<Option<WinApiControlSignal>> {
+    let previous_window = state.window_state().focus_window_handle;
+    state.window_state().focus_window_handle = crate::handles::Hwnd::from(window_handle);
+    // The host reads focus from the presenter-side window mirror without
+    // the big lock (the key handler must never wait behind guest work),
+    // and the focus-change bridge below returns BEFORE `finish` — whose
+    // rev-gated sync would otherwise wait for the next successful
+    // dispatch. Rebuild the projection here so the mirror carries the
+    // new focus the moment the handler returns.
+    state.sync_window_mirror();
+
+    // Windows sends WM_KILLFOCUS(old, new) then WM_SETFOCUS(new, old) when
+    // the focus actually moves. Bridge synchronously (guest WndProcs) or
+    // host-side (controls) — see deliver_focus_change.
+    deliver_focus_change(
+        state,
+        engine,
+        previous_window.as_u64(),
+        window_handle,
+        outer_return,
+    )
 }
 
 /// Bridge one guest callback, or post it when the bridge is already taken.
@@ -465,6 +587,7 @@ pub fn handle_update_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         && window.invalidated
     {
         window.invalidated = false;
+        window.flags.insert(WindowFlags::UPDATE_PENDING);
 
         // UpdateWindow paints synchronously: erase the background first when
         // the invalidation requested it and a class brush exists (the
@@ -551,59 +674,6 @@ pub fn handle_redraw_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     let return_value = u64::from(success);
 
     ctx.finish(return_value)
-}
-/// Handles `USER32.dll!DestroyWindow`.
-pub fn handle_destroy_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let window_handle = read_arg(engine, ArgReg::Rcx, "DestroyWindow")?;
-
-    // Extract window info before any mutation.
-    let window_info =
-        find_window(state, window_handle).map(|w| (w.window_proc, w.unicode, w.parent_handle));
-
-    let Some((window_proc, unicode, parent_handle)) = window_info else {
-        return ctx.finish(0);
-    };
-
-    // A destroyed top-level window publishes no frame, so the host window
-    // registry would never wake to drop the stale winit window — request the
-    // sync explicitly (the same wake the publish path fires). Children live
-    // inside their parent's surface and have no host window of their own.
-    if parent_handle == crate::handles::Hwnd::NULL {
-        state.request_host_sync();
-        // The top-level also leaves the host-visible window set and z-order.
-        // The window-set revision bumps so the presenter's Frame handler
-        // reconciles the stale host window away on the wake above — the
-        // destroy side of the reconcile-on-change latch.
-        state.unregister_top_level(crate::handles::Hwnd::from(window_handle));
-    }
-
-    tracing::debug!(target: "wiegui", hwnd = window_handle, "DestroyWindow");
-
-    if window_proc == 0 {
-        // No WndProc — remove the window and return success.
-        state
-            .window_state()
-            .windows
-            .retain(|w| w.handle != crate::handles::Hwnd::from(window_handle));
-        state.window_state().touch_window_mirror();
-        return ctx.finish(1);
-    }
-
-    // Send WM_DESTROY to the window procedure.
-    Err(WinApiControlSignal::GuestCallbackRequested {
-        request: GuestCallbackRequest {
-            callback_address: window_proc,
-            window_handle,
-            message: WM_DESTROY,
-            word_parameter: 0,
-            long_parameter: 0,
-            unicode,
-            outer_return: OuterReturn::Fixed(1),
-        },
-    }
-    .into())
 }
 
 #[cfg(test)]
