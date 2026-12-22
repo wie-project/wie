@@ -200,6 +200,7 @@ fn seek_read_cursor_tracking_regression() -> anyhow::Result<()> {
             table_va: TABLE_BASE,
             file_data_base: ARENA_BASE,
             file_data_size: ARENA_SIZE,
+            used_slots: 0,
         },
         ARENA_BASE,
     );
@@ -207,8 +208,8 @@ fn seek_read_cursor_tracking_regression() -> anyhow::Result<()> {
     // mount is validated and deduplicated here rather than pushed raw.
     mount_host_file(&mut state, r"C:\probe.bin", &tmp)?;
 
-    // CreateFileW(C:\probe.bin, GENERIC_READ, ..., OPEN_EXISTING) — the small
-    // host-backed file stays buffered and is mirrored into the guest I/O table.
+    // CreateFileW(C:\probe.bin, GENERIC_READ, ..., OPEN_EXISTING) — a read-only
+    // handle gets a slot in the guest I/O table.
     write_wide(&mut engine, FILE_NAME_VA, r"C:\probe.bin")?;
     engine.write_rcx(FILE_NAME_VA)?;
     engine.write_rdx(GENERIC_READ)?;
@@ -227,12 +228,8 @@ fn seek_read_cursor_tracking_regression() -> anyhow::Result<()> {
     let open_file = state
         .open_guest_file(handle)
         .ok_or_else(|| anyhow::anyhow!("CreateFileW did not open a file"))?;
-    assert!(
-        !open_file.streaming,
-        "small host-backed file must be buffered"
-    );
     let slot_index = open_file.guest_slot_index.ok_or_else(|| {
-        anyhow::anyhow!("buffered file must be registered in the guest I/O table")
+        anyhow::anyhow!("a read-only file must be registered in the guest I/O table")
     })?;
 
     // Sequential read seeds both the host cursor and the guest table cursor at 8.
