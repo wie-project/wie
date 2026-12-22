@@ -34,12 +34,12 @@
 //! reference to a named object does not remove the name, so a re-created
 //! object reports `ERROR_ALREADY_EXISTS` instead of a fresh object.
 
-use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use foldhash::HashMap;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::pthread::WakeQueue;
-use crate::sync_obj::{EventObject, ProcessObject, SemaphoreObject, SyncState};
+use crate::sync_obj::{EventObject, SemaphoreObject};
 use wie_cpu::{CpuError, SharedPages};
 
 /// Ring capacity a `CreatePipe` with `nSize == 0` gets.
@@ -544,12 +544,6 @@ pub fn pipe_by_id(id: u64) -> Option<Arc<PipeObject>> {
 
 // ── Session-side handles ────────────────────────────────────────────────────
 
-/// First handle value this session hands out for a pipe end / section.
-///
-/// Between the file-handle range (`0x6700_0001`) and the kernel-object range
-/// (`0x7400_0004`), so the three tables stay disjoint by construction.
-const FIRST_IPC_HANDLE: u64 = 0x0000_0000_6800_0001;
-
 /// One end of a pipe, as this session's handle table sees it.
 #[derive(Debug, Clone)]
 pub struct PipeEnd {
@@ -609,94 +603,6 @@ pub struct SectionHandle {
     pub access: u32,
 }
 
-/// An object a parent hands to a child through `bInheritHandles`.
-///
-/// The handle value travels with it: Windows keeps the parent's handle value
-/// valid in the child, and guests depend on that (a child's argv often carries
-/// the number). Applying the list in the child re-creates the entry under that
-/// exact value and bumps the child's allocator past it.
-#[derive(Debug, Clone)]
-pub enum InheritedHandle {
-    /// A pipe end (`CreatePipe`).
-    PipeEnd {
-        /// Handle value the parent used and the child must keep.
-        handle: u64,
-        /// Shared ring.
-        pipe: Arc<PipeObject>,
-        /// Which end.
-        direction: PipeDirection,
-    },
-    /// A named or anonymous event.
-    Event {
-        /// Handle value to preserve.
-        handle: u64,
-        /// Shared event object.
-        object: Arc<EventObject>,
-    },
-    /// A semaphore or mutex.
-    Semaphore {
-        /// Handle value to preserve.
-        handle: u64,
-        /// Shared semaphore object.
-        object: Arc<SemaphoreObject>,
-    },
-    /// A file-mapping section.
-    Section {
-        /// Handle value to preserve.
-        handle: u64,
-        /// Shared section.
-        section: Arc<SharedSection>,
-        /// Access bits the parent's handle granted, kept so the child's handle
-        /// answers `DuplicateHandle` the way the parent's did.
-        access: u32,
-    },
-    /// A process object (`OpenProcess`, `DuplicateHandle`). Crashpad hands its
-    /// handler the client's own process handle this way.
-    Process {
-        /// Handle value to preserve.
-        handle: u64,
-        /// Shared process object.
-        object: Arc<ProcessObject>,
-    },
-    /// One end of a named pipe.
-    ///
-    /// Named-pipe instances live in the process-wide namespace
-    /// ([`crate::kernel32::os_floor`]), so only the instance id travels: the
-    /// child's handle and the parent's reach one pipe because both resolve the
-    /// id in the same table, which is what makes a Mojo channel's two ends one
-    /// conversation across two sessions.
-    NamedPipe {
-        /// Handle value to preserve.
-        handle: u64,
-        /// Namespace-wide instance id.
-        instance: u64,
-        /// Whether this is the `CreateNamedPipeW` end (`false` = the
-        /// `CreateFileW` client end).
-        server_end: bool,
-        /// `PIPE_NOWAIT` as the parent had it.
-        nowait: bool,
-        /// `PIPE_READMODE_*` as the parent had it.
-        read_mode_byte: bool,
-    },
-}
-
-impl InheritedHandle {
-    /// The handle value the child has to use.
-    #[must_use]
-    pub fn handle(&self) -> u64 {
-        match self {
-            Self::PipeEnd { handle, .. }
-            | Self::Event { handle, .. }
-            | Self::Semaphore { handle, .. }
-            | Self::Section { handle, .. }
-            | Self::Process { handle, .. }
-            | Self::NamedPipe { handle, .. } => *handle,
-        }
-    }
-}
-
-/// Per-session IPC handle table: the pipe ends, section handles, the
-/// inheritable set, and the `STARTF_USESTDHANDLES` override.
 /// What `STARTUPINFO` carries for the child's standard and CRT files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpawnStdio {
@@ -707,14 +613,8 @@ pub struct SpawnStdio {
     pub crt_files: Vec<u8>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct IpcState {
-    /// Pipe ends this session owns, by handle.
-    pub pipe_ends: HashMap<u64, PipeEnd>,
-    /// Section handles this session owns (named sections only).
-    pub sections: HashMap<u64, SectionHandle>,
-    /// Handles marked `HANDLE_FLAG_INHERIT`.
-    pub inheritable: HashSet<u64>,
     /// Std handles redirected by `SetStdHandle` / inherited through
     /// `STARTUPINFO.hStdInput`/`hStdOutput`/`hStdError`; index 0/1/2.
     pub std_handles: [Option<u64>; 3],
@@ -725,7 +625,6 @@ pub struct IpcState {
     /// Threads blocked in a synchronous pipe read or write, by TID, which is
     /// what `CancelSynchronousIo` looks through.
     pub blocked_io: HashMap<u32, BlockedPipeIo>,
-    next_handle: u64,
 }
 
 /// A synchronous pipe operation a guest thread is blocked in.
@@ -737,124 +636,7 @@ pub struct BlockedPipeIo {
     pub cancelled: bool,
 }
 
-impl Default for IpcState {
-    fn default() -> Self {
-        Self {
-            pipe_ends: HashMap::new(),
-            sections: HashMap::new(),
-            inheritable: HashSet::new(),
-            std_handles: [None; 3],
-            crt_files: Vec::new(),
-            crt_files_va: None,
-            blocked_io: HashMap::new(),
-            next_handle: FIRST_IPC_HANDLE,
-        }
-    }
-}
-
 impl IpcState {
-    fn alloc_handle(&mut self) -> u64 {
-        let handle = self.next_handle;
-        self.next_handle = handle.saturating_add(1);
-        handle
-    }
-
-    /// Register a pipe end under a fresh handle.
-    pub fn open_pipe_end(&mut self, pipe: Arc<PipeObject>, direction: PipeDirection) -> u64 {
-        let handle = self.alloc_handle();
-        // Every handle counts on its end: a `DuplicateHandle` copy or an
-        // inherited end is one more reference, and the peer only sees EOF /
-        // broken pipe when the last one closes.
-        pipe.acquire(direction);
-        self.pipe_ends.insert(handle, PipeEnd { pipe, direction });
-        handle
-    }
-
-    /// Register a pipe end under a chosen handle (inheritance keeps values).
-    pub fn insert_pipe_end(&mut self, handle: u64, end: PipeEnd) {
-        if handle >= self.next_handle {
-            self.next_handle = handle.saturating_add(1);
-        }
-        end.pipe.acquire(end.direction);
-        self.pipe_ends.insert(handle, end);
-    }
-
-    /// The pipe end a handle names, if any.
-    #[must_use]
-    pub fn pipe_end(&self, handle: u64) -> Option<PipeEnd> {
-        self.pipe_ends.get(&handle).cloned()
-    }
-
-    /// Whether `handle` is a pipe end this session owns.
-    #[must_use]
-    pub fn is_pipe_handle(&self, handle: u64) -> bool {
-        self.pipe_ends.contains_key(&handle)
-    }
-
-    /// Close a pipe end, telling the shared ring which side went away.
-    pub fn close_pipe_end(&mut self, handle: u64) -> Option<PipeEnd> {
-        let end = self.pipe_ends.remove(&handle)?;
-        end.pipe.close(end.direction);
-        Some(end)
-    }
-
-    /// Close every pipe end this session owns.
-    pub(crate) fn close_all_pipe_ends(&mut self) {
-        for (_, end) in self.pipe_ends.drain() {
-            end.pipe.close(end.direction);
-        }
-    }
-
-    /// Register a section under a fresh handle, granting `access`.
-    pub fn open_section(&mut self, section: Arc<SharedSection>, access: u32) -> u64 {
-        let handle = self.alloc_handle();
-        self.sections
-            .insert(handle, SectionHandle { section, access });
-        handle
-    }
-
-    /// Register a section handle under a chosen handle (inheritance).
-    pub fn insert_section(&mut self, handle: u64, entry: SectionHandle) {
-        if handle >= self.next_handle {
-            self.next_handle = handle.saturating_add(1);
-        }
-        self.sections.insert(handle, entry);
-    }
-
-    /// The section a handle names, if any.
-    #[must_use]
-    pub fn section(&self, handle: u64) -> Option<Arc<SharedSection>> {
-        self.sections
-            .get(&handle)
-            .map(|entry| Arc::clone(&entry.section))
-    }
-
-    /// The section handle a handle value names, with the access it grants.
-    #[must_use]
-    pub fn section_handle(&self, handle: u64) -> Option<&SectionHandle> {
-        self.sections.get(&handle)
-    }
-
-    /// Close a section handle; `false` if the value named no section.
-    pub fn remove_section(&mut self, handle: u64) -> bool {
-        self.sections.remove(&handle).is_some()
-    }
-
-    /// Set or clear `HANDLE_FLAG_INHERIT` for a handle.
-    pub fn set_inheritable(&mut self, handle: u64, inherit: bool) {
-        if inherit {
-            self.inheritable.insert(handle);
-        } else {
-            self.inheritable.remove(&handle);
-        }
-    }
-
-    /// Whether a handle may be inherited by a child process.
-    #[must_use]
-    pub fn is_inheritable(&self, handle: u64) -> bool {
-        self.inheritable.contains(&handle)
-    }
-
     /// Std handle override for `id` (`0` stdin, `1` stdout, `2` stderr).
     #[must_use]
     pub fn std_handle(&self, id: u32) -> Option<u64> {
@@ -877,108 +659,6 @@ impl IpcState {
         };
         if let Some(slot) = self.std_handles.get_mut(index) {
             *slot = handle;
-        }
-    }
-
-    /// Inheritable objects as the child needs them, in handle order.
-    #[must_use]
-    pub fn inherited_handles(&self, sync: &SyncState) -> Vec<InheritedHandle> {
-        let mut inherited: Vec<InheritedHandle> = Vec::new();
-        for (&handle, end) in &self.pipe_ends {
-            if !self.is_inheritable(handle) {
-                continue;
-            }
-            inherited.push(InheritedHandle::PipeEnd {
-                handle,
-                pipe: Arc::clone(&end.pipe),
-                direction: end.direction,
-            });
-        }
-        for (&handle, entry) in &self.sections {
-            if !self.is_inheritable(handle) {
-                continue;
-            }
-            inherited.push(InheritedHandle::Section {
-                handle,
-                section: Arc::clone(&entry.section),
-                access: entry.access,
-            });
-        }
-        for handle in &self.inheritable {
-            match sync.object(*handle) {
-                Some(crate::KernelObject::Event(event)) => {
-                    inherited.push(InheritedHandle::Event {
-                        handle: *handle,
-                        object: Arc::clone(event),
-                    });
-                }
-                Some(crate::KernelObject::Semaphore(semaphore)) => {
-                    inherited.push(InheritedHandle::Semaphore {
-                        handle: *handle,
-                        object: Arc::clone(semaphore),
-                    });
-                }
-                Some(crate::KernelObject::Process(process)) => {
-                    inherited.push(InheritedHandle::Process {
-                        handle: *handle,
-                        object: Arc::clone(process),
-                    });
-                }
-                _ => {}
-            }
-        }
-        inherited.sort_by_key(InheritedHandle::handle);
-        inherited
-    }
-
-    /// Apply an inherited list in a child session: same objects, same handle
-    /// values.
-    pub fn apply_inherited(&mut self, sync: &mut SyncState, inherited: &[InheritedHandle]) {
-        for entry in inherited {
-            match entry {
-                InheritedHandle::PipeEnd {
-                    handle,
-                    pipe,
-                    direction,
-                } => self.insert_pipe_end(
-                    *handle,
-                    PipeEnd {
-                        pipe: Arc::clone(pipe),
-                        direction: *direction,
-                    },
-                ),
-                InheritedHandle::Event { handle, object } => {
-                    sync.insert_event(*handle, Arc::clone(object));
-                    self.inheritable.insert(*handle);
-                }
-                InheritedHandle::Semaphore { handle, object } => {
-                    sync.insert_semaphore(*handle, Arc::clone(object));
-                    self.inheritable.insert(*handle);
-                }
-                InheritedHandle::Process { handle, object } => {
-                    sync.insert_process(*handle, Arc::clone(object));
-                    self.inheritable.insert(*handle);
-                }
-                InheritedHandle::Section {
-                    handle,
-                    section,
-                    access,
-                } => {
-                    self.insert_section(
-                        *handle,
-                        SectionHandle {
-                            section: Arc::clone(section),
-                            access: *access,
-                        },
-                    );
-                    self.inheritable.insert(*handle);
-                }
-                // Named-pipe ends belong to the other IPC table: the instance
-                // is in the process-wide pipe namespace, so
-                // `OsFloorState::apply_inherited_pipe_ends` re-registers them
-                // (both are called from `port::apply_inherited_spawn`).
-                InheritedHandle::NamedPipe { .. } => {}
-            }
         }
     }
 

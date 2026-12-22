@@ -127,7 +127,7 @@ fn create_file_mapping(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinAp
     }
 
     let state = &mut *ctx.state;
-    let Some(open_file) = state.file_io.open_files.get(&file_handle) else {
+    let Some(open_file) = state.kernel.sync.file(file_handle) else {
         state.process.last_error = ERROR_INVALID_HANDLE;
         tracing::warn!(
             file_handle,
