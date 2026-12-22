@@ -18,9 +18,12 @@ use wie_runtime::{GuiControl, GuiOutcome, run_windowed};
 /// keeping the exe-only default. `guest_args` are the argv entries after the
 /// module name, forwarded into the guest session bootstrap exactly like the
 /// GUI/micro entries (e.g. Doom Retro's `-iwad freedoom1.wad`).
+/// `frame` is the 1-based published-frame index to capture at
+/// (`--screenshot-on-frame`; 1 = the first frame, the historical behaviour).
 pub fn run_screenshot(
     path: &Path,
     out_path: &Path,
+    frame: u64,
     bottle_root: Option<&Path>,
     drive_d_root: Option<&Path>,
     app_dir: Option<&Path>,
@@ -57,6 +60,9 @@ pub fn run_screenshot(
     control
         .wait_for_input
         .store(false, std::sync::atomic::Ordering::Relaxed);
+    control
+        .screenshot_frame
+        .store(frame.max(1), std::sync::atomic::Ordering::Relaxed);
 
     let outcome = run_windowed(&mut session, &control)?;
 
@@ -68,27 +74,27 @@ pub fn run_screenshot(
         tracing::error!("{}", session.profile().report());
     }
 
-    // Try to capture a frame for screenshot.
-    if let Some(hwnd) = handle.first_guest_window_handle() {
-        if let Some(frame) = handle.take_frame(hwnd) {
-            let w = frame.width;
-            let h = frame.height;
-            // A guest GPU frame has no CPU pixels until they are asked for.
-            let pixels = frame.cpu_pixels();
-            write_bmp(
-                std::fs::File::create(out_path)
-                    .with_context(|| format!("create {}", out_path.display()))?,
-                w,
-                h,
-                frame.stride,
-                &pixels,
-            )?;
-            tracing::info!("wrote screenshot {} ({}x{})", out_path.display(), w, h);
-        } else {
-            tracing::warn!("no frame captured for screenshot");
-        }
+    // Try to capture a frame for screenshot. The publishing window is not
+    // necessarily the first window the guest created (a Qt app creates
+    // helper windows first and publishes from a composition chain bound to a
+    // later one), so the capture takes the freshest published frame rather
+    // than addressing an HWND.
+    if let Some(frame) = handle.take_latest_frame() {
+        let w = frame.width;
+        let h = frame.height;
+        // A guest GPU frame has no CPU pixels until they are asked for.
+        let pixels = frame.cpu_pixels();
+        write_bmp(
+            std::fs::File::create(out_path)
+                .with_context(|| format!("create {}", out_path.display()))?,
+            w,
+            h,
+            frame.stride,
+            &pixels,
+        )?;
+        tracing::info!("wrote screenshot {} ({}x{})", out_path.display(), w, h);
     } else {
-        tracing::warn!("no window created");
+        tracing::warn!("no frame captured for screenshot");
     }
 
     match outcome {

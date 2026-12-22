@@ -15,6 +15,14 @@
 //!                               (`GetKeyState`, `SDL_GetKeyboardState`) sees
 //!                               the key down across its next frame
 //!   type <text>                 type text (WM_CHAR per char, with key down/up)
+//!   click <x> <y>               left-click at logical client (x, y)
+//!   rclick <x> <y>              right-click
+//!   move <x> <y>                move the pointer
+//!   wheel <x> <y> <notches>     turn the wheel over (x, y); positive is up
+//!   resize <w> <h>              give the main window this logical client size
+//!   pick <host path or button>  answer the next native file panel or alert
+//!   winmove <x> <y>             move the main window to this logical position
+//!   restore                     bring the main window back from the Dock
 //!   menu <id>                   post WM_COMMAND with the item id (hex or decimal)
 //!   close                       post WM_CLOSE, like clicking the window's
 //!                               close button (`CloseRequested` in the winit path)
@@ -25,12 +33,17 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use wie_runtime::{GuestHandle, Side};
+use winit::event_loop::EventLoopProxy;
 
+use super::app::{ScriptWindow, WieEvent};
 use super::input;
 
 /// One parsed script line.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ScriptStep {
+    /// Answer the next native panel with this host path, or the next task
+    /// dialog with the button of this label, without showing it.
+    Pick(String),
     /// Wait `ms` before the next step.
     Sleep(u64),
     /// Press and release one virtual key, holding Shift/Ctrl around it.
@@ -49,6 +62,18 @@ pub(crate) enum ScriptStep {
     /// Left-click at logical client (x, y): hit-test via `window_at`, then
     /// post WM_LBUTTONDOWN + WM_LBUTTONUP (the winit MouseInput path).
     Click { x: u32, y: u32 },
+    /// Double left-click, same path as [`Self::Click`].
+    DoubleClick { x: u32, y: u32 },
+    /// Right-click, same path as [`Self::Click`].
+    RightClick { x: u32, y: u32 },
+    /// Move the pointer to logical client (x, y).
+    Move { x: u32, y: u32 },
+    /// Press the left button at `from`, move to `to`, release there.
+    Drag { from: (u32, u32), to: (u32, u32) },
+    /// Turn the wheel by `notches` (positive scrolls up) over (x, y).
+    Wheel { x: u32, y: u32, notches: i16 },
+    /// Resize, move or restore the main host window.
+    Window(ScriptWindow),
     /// Dump the current published owner frame to a BMP (BMP-script oracle for
     /// real-window rendering regression checks).
     Snapshot(String),
@@ -142,23 +167,48 @@ pub(crate) fn parse_script(text: &str) -> Result<Vec<ScriptStep>> {
                     .map_err(|_| anyhow!("{}: menu id {id} out of range", what()))?;
                 steps.push(ScriptStep::Menu(id));
             }
-            "click" => {
+            "click" | "dclick" | "rclick" | "move" | "resize" | "winmove" => {
                 let mut parts = rest.split_whitespace();
-                let x = parse_u64(parts.next().with_context(what)?).with_context(what)?;
-                let y = parse_u64(parts.next().with_context(what)?).with_context(what)?;
-                steps.push(ScriptStep::Click {
-                    x: u32::try_from(x)
-                        .map_err(|_| anyhow!("{}: click x {x} out of range", what()))?,
-                    y: u32::try_from(y)
-                        .map_err(|_| anyhow!("{}: click y {y} out of range", what()))?,
+                let x = parse_u32(parts.next().with_context(what)?).with_context(what)?;
+                let y = parse_u32(parts.next().with_context(what)?).with_context(what)?;
+                steps.push(match cmd {
+                    "click" => ScriptStep::Click { x, y },
+                    "dclick" => ScriptStep::DoubleClick { x, y },
+                    "rclick" => ScriptStep::RightClick { x, y },
+                    "move" => ScriptStep::Move { x, y },
+                    "winmove" => ScriptStep::Window(ScriptWindow::MoveTo { x, y }),
+                    _ => ScriptStep::Window(ScriptWindow::Resize {
+                        width: x,
+                        height: y,
+                    }),
                 });
+            }
+            "drag" => {
+                let mut parts = rest.split_whitespace();
+                let mut next = || parse_u32(parts.next().with_context(what)?).with_context(what);
+                steps.push(ScriptStep::Drag {
+                    from: (next()?, next()?),
+                    to: (next()?, next()?),
+                });
+            }
+            "pick" => steps.push(ScriptStep::Pick(rest.to_owned())),
+            "restore" => steps.push(ScriptStep::Window(ScriptWindow::Restore)),
+            "wheel" => {
+                let mut parts = rest.split_whitespace();
+                let x = parse_u32(parts.next().with_context(what)?).with_context(what)?;
+                let y = parse_u32(parts.next().with_context(what)?).with_context(what)?;
+                let notches = parts.next().with_context(what)?;
+                let notches = notches
+                    .parse::<i16>()
+                    .map_err(|e| anyhow!("{}: invalid notch count {notches:?}: {e}", what()))?;
+                steps.push(ScriptStep::Wheel { x, y, notches });
             }
             "snapshot" => {
                 steps.push(ScriptStep::Snapshot(rest.to_owned()));
             }
             other => {
                 bail!(
-                    "{}: unknown command {other:?} (expected sleep|key|type|menu|click|snapshot)",
+                    "{}: unknown command {other:?} (expected sleep|key|keydown|keyup|type|menu|close|click|rclick|move|wheel|resize|winmove|restore|pick|snapshot)",
                     what()
                 );
             }
@@ -186,7 +236,11 @@ pub(crate) fn script_path(cli: Option<&Path>) -> Option<PathBuf> {
 ///
 /// The guest keeps running after the script ends — acceptance scripts must
 /// drive the app to quit themselves (e.g. `type q` or `menu 2`).
-pub(crate) fn spawn(handle: GuestHandle, steps: Vec<ScriptStep>) -> Result<()> {
+pub(crate) fn spawn(
+    handle: GuestHandle,
+    proxy: EventLoopProxy<WieEvent>,
+    steps: Vec<ScriptStep>,
+) -> Result<()> {
     thread::Builder::new()
         .name("wie-input-script".into())
         .spawn(move || {
@@ -198,7 +252,7 @@ pub(crate) fn spawn(handle: GuestHandle, steps: Vec<ScriptStep>) -> Result<()> {
                 return;
             };
             tracing::info!(target: "wiegui", steps = steps.len(), "input script: executing");
-            execute_real_steps(&handle, hwnd, &steps);
+            execute_real_steps(&handle, &proxy, hwnd, &steps);
             tracing::info!(target: "wiegui", "input script: finished");
         })
         .context("spawn input-script thread")?;
@@ -218,8 +272,16 @@ pub(crate) fn execute_script<S: InputSink>(sink: &S, hwnd: u64, steps: &[ScriptS
             ScriptStep::Menu(id) => {
                 sink.post_message(hwnd, input::WM_COMMAND, u64::from(*id), 0);
             }
+            ScriptStep::Pick(answer) => super::file_dialog::script_answer(answer.clone()),
             ScriptStep::Close => sink.post_message(hwnd, input::WM_CLOSE, 0, 0),
-            ScriptStep::Click { .. } | ScriptStep::Snapshot(_) => {
+            ScriptStep::Click { .. }
+            | ScriptStep::DoubleClick { .. }
+            | ScriptStep::RightClick { .. }
+            | ScriptStep::Move { .. }
+            | ScriptStep::Drag { .. }
+            | ScriptStep::Wheel { .. }
+            | ScriptStep::Window(_)
+            | ScriptStep::Snapshot(_) => {
                 // GuestHandle-specific steps: the recording fake cannot
                 // hit-test or read frames, so `spawn` drives them through
                 // `execute_real_steps` instead; this arm keeps the shared
@@ -233,7 +295,12 @@ pub(crate) fn execute_script<S: InputSink>(sink: &S, hwnd: u64, steps: &[ScriptS
 /// Execute steps against a live [`GuestHandle`], including the
 /// `GuestHandle`-only `click` and `snapshot` steps, interleaved with the
 /// shared steps.
-fn execute_real_steps(handle: &GuestHandle, hwnd: u64, steps: &[ScriptStep]) {
+fn execute_real_steps(
+    handle: &GuestHandle,
+    proxy: &EventLoopProxy<WieEvent>,
+    hwnd: u64,
+    steps: &[ScriptStep],
+) {
     for step in steps {
         match step {
             ScriptStep::Sleep(ms) => thread::sleep(Duration::from_millis(*ms)),
@@ -256,6 +323,7 @@ fn execute_real_steps(handle: &GuestHandle, hwnd: u64, steps: &[ScriptStep]) {
             ScriptStep::Menu(id) => {
                 handle.post_message(hwnd, input::WM_COMMAND, u64::from(*id), 0);
             }
+            ScriptStep::Pick(answer) => super::file_dialog::script_answer(answer.clone()),
             ScriptStep::Close => {
                 // The close BUTTON belongs to a visible window, so this
                 // resolves its target the same way a key does.
@@ -263,48 +331,37 @@ fn execute_real_steps(handle: &GuestHandle, hwnd: u64, steps: &[ScriptStep]) {
                 tracing::info!(target: "wiegui", "close -> WM_CLOSE to hwnd {target}");
                 handle.post_message(target, input::WM_CLOSE, 0, 0);
             }
-            ScriptStep::Click { x, y } => {
-                let (x, y) = (
-                    i32::try_from(*x).unwrap_or(0),
-                    i32::try_from(*y).unwrap_or(0),
-                );
-                let Some((target, rx, ry)) = handle.window_at(x, y) else {
-                    tracing::warn!(target: "wiegui", "click: no window at ({x},{y})");
-                    continue;
-                };
-                let lparam = u64::from((ry << 16) | rx);
-                // The winit path sends WM_SETCURSOR before every button
-                // message; a scripted click has to produce the same sequence
-                // or the guest never gets to select (or hide) its cursor.
-                handle.post_message(
-                    target,
-                    input::WM_SETCURSOR,
-                    target,
-                    input::make_lparam(input::HTCLIENT, input::WM_LBUTTONDOWN as u16),
-                );
-                handle.post_message_at(
-                    target,
-                    input::WM_LBUTTONDOWN,
-                    u64::from(input::MK_LBUTTON),
-                    lparam,
-                    i32::try_from(rx).unwrap_or(0),
-                    i32::try_from(ry).unwrap_or(0),
-                );
-                handle.post_message_at(
-                    target,
-                    input::WM_LBUTTONUP,
-                    0,
-                    lparam,
-                    i32::try_from(rx).unwrap_or(0),
-                    i32::try_from(ry).unwrap_or(0),
-                );
-                tracing::info!(target: "wiegui", "click ({x},{y}) -> hwnd {target}");
+            ScriptStep::Click { x, y } => post_click(handle, *x, *y, false),
+            ScriptStep::DoubleClick { x, y } => {
+                post_click(handle, *x, *y, false);
+                if let Some((target, rx, ry)) = pointer_target(handle, *x, *y) {
+                    let held = input::MK_LBUTTON;
+                    post_pointer(handle, target, input::WM_LBUTTONDBLCLK, held, rx, ry);
+                    post_pointer(handle, target, input::WM_LBUTTONUP, 0, rx, ry);
+                }
+            }
+            ScriptStep::RightClick { x, y } => post_click(handle, *x, *y, true),
+            ScriptStep::Move { x, y } => {
+                if let Some((target, rx, ry)) = pointer_target(handle, *x, *y) {
+                    post_pointer(handle, target, input::WM_MOUSEMOVE, 0, rx, ry);
+                }
+            }
+            ScriptStep::Drag { from, to } => post_drag(handle, *from, *to),
+            ScriptStep::Wheel { x, y, notches } => post_wheel(handle, *x, *y, *notches),
+            ScriptStep::Window(change) => {
+                tracing::info!(target: "wiegui", ?change, "host window");
+                drop(proxy.send_event(WieEvent::ScriptWindow(*change)));
             }
             ScriptStep::Snapshot(path) => {
                 let Some(owner) = handle.first_guest_window_handle() else {
                     continue;
                 };
-                let Some(frame) = handle.take_frame(owner) else {
+                // The first window need not be the one that draws: Chromium's
+                // is a message window.
+                let frame = handle
+                    .take_frame(owner)
+                    .or_else(|| handle.take_latest_frame());
+                let Some(frame) = frame else {
                     tracing::warn!(target: "wiegui", "snapshot: no frame");
                     continue;
                 };
@@ -336,6 +393,122 @@ fn execute_real_steps(handle: &GuestHandle, hwnd: u64, steps: &[ScriptStep]) {
             }
         }
     }
+}
+
+/// The window at client (x, y) of the visible top-level, with the point in that
+/// window's own coordinates.
+///
+/// Rooted at the window a human would point at, not the first one created:
+/// Chromium's first is a message window. Also moves the guest's pointer there —
+/// a guest may ask `GetCursorPos` instead of reading the message.
+fn pointer_target(handle: &GuestHandle, x: u32, y: u32) -> Option<(u64, u32, u32)> {
+    let (screen_x, screen_y) = screen_point(handle, x, y);
+    handle.set_cursor_pos(screen_x, screen_y);
+    let (cx, cy) = (i32::try_from(x).ok()?, i32::try_from(y).ok()?);
+    let hit = match handle.visible_top_level_window() {
+        Some(top) => handle.window_at_in(top, cx, cy),
+        None => handle.window_at(cx, cy),
+    };
+    if hit.is_none() {
+        tracing::warn!(target: "wiegui", "pointer: no window at ({x},{y})");
+    }
+    hit
+}
+
+/// Client (x, y) of the visible top-level in guest screen coordinates.
+fn screen_point(handle: &GuestHandle, x: u32, y: u32) -> (i32, i32) {
+    let (left, top) = handle
+        .visible_top_level_window()
+        .and_then(|top| handle.top_level_origin(top))
+        .unwrap_or((0, 0));
+    (
+        left.saturating_add(i32::try_from(x).unwrap_or(0)),
+        top.saturating_add(i32::try_from(y).unwrap_or(0)),
+    )
+}
+
+/// Post one mouse message at client (rx, ry) of `target`, after the
+/// `WM_SETCURSOR` the winit path sends too: without it the guest never gets to
+/// select (or hide) its cursor.
+fn post_pointer(handle: &GuestHandle, target: u64, message: u32, keys: u16, rx: u32, ry: u32) {
+    handle.post_message(
+        target,
+        input::WM_SETCURSOR,
+        target,
+        input::make_lparam(input::HTCLIENT, u16::try_from(message).unwrap_or(0)),
+    );
+    handle.post_message_at(
+        target,
+        message,
+        u64::from(keys),
+        u64::from((ry << 16) | rx),
+        i32::try_from(rx).unwrap_or(0),
+        i32::try_from(ry).unwrap_or(0),
+    );
+}
+
+/// Press and release a button at client (x, y).
+fn post_click(handle: &GuestHandle, x: u32, y: u32, right: bool) {
+    let Some((target, rx, ry)) = pointer_target(handle, x, y) else {
+        return;
+    };
+    let (down, up, held) = if right {
+        (
+            input::WM_RBUTTONDOWN,
+            input::WM_RBUTTONUP,
+            input::MK_RBUTTON,
+        )
+    } else {
+        (
+            input::WM_LBUTTONDOWN,
+            input::WM_LBUTTONUP,
+            input::MK_LBUTTON,
+        )
+    };
+    post_pointer(handle, target, down, held, rx, ry);
+    post_pointer(handle, target, up, 0, rx, ry);
+    tracing::info!(target: "wiegui", right, "click ({x},{y}) -> hwnd {target}");
+}
+
+/// Drag with the left button from one client point to another.
+fn post_drag(handle: &GuestHandle, from: (u32, u32), to: (u32, u32)) {
+    for (message, held, (x, y)) in [
+        (input::WM_LBUTTONDOWN, input::MK_LBUTTON, from),
+        (input::WM_MOUSEMOVE, input::MK_LBUTTON, to),
+        (input::WM_LBUTTONUP, 0, to),
+    ] {
+        let Some((target, rx, ry)) = pointer_target(handle, x, y) else {
+            return;
+        };
+        // A guest may poll the button instead of reading the message.
+        handle.set_mouse_buttons(held);
+        post_pointer(handle, target, message, held, rx, ry);
+        // The guest acts on the press before it can tell a drag from a click.
+        thread::sleep(Duration::from_millis(500));
+    }
+    tracing::info!(target: "wiegui", ?from, ?to, "drag");
+}
+
+/// Turn the wheel over client (x, y). Like the winit path: one message per
+/// notch to the focus window, with the pointer in screen coordinates.
+fn post_wheel(handle: &GuestHandle, x: u32, y: u32, notches: i16) {
+    let Some((under, ..)) = pointer_target(handle, x, y) else {
+        return;
+    };
+    let target = handle.focus_window().unwrap_or(under);
+    let (screen_x, screen_y) = screen_point(handle, x, y);
+    let delta: i16 = if notches < 0 { -120 } else { 120 };
+    for _ in 0..notches.unsigned_abs() {
+        handle.post_message_at(
+            target,
+            input::WM_MOUSEWHEEL,
+            input::make_wparam(0, delta as u16),
+            input::make_lparam(screen_x as u16, screen_y as u16),
+            screen_x,
+            screen_y,
+        );
+    }
+    tracing::info!(target: "wiegui", "wheel ({x},{y}) {notches} -> hwnd {target}");
 }
 
 /// The window a `key` / `type` step addresses: the guest's FOCUS window, which
@@ -540,6 +713,12 @@ fn parse_u64(s: &str) -> Result<u64> {
     }
 }
 
+/// Parse a coordinate or size, range-checked to 32 bits.
+fn parse_u32(s: &str) -> Result<u32> {
+    let value = parse_u64(s)?;
+    u32::try_from(value).map_err(|_| anyhow!("{value} out of range"))
+}
+
 /// Parse a VK code (hex `0x41` or decimal `65`), range-checked to 8 bits.
 fn parse_vk(s: &str) -> Result<u16> {
     let value = parse_u64(s)?;
@@ -681,6 +860,35 @@ type q
                 ScriptStep::Snapshot("/tmp/frame.bmp".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn parse_pointer_and_resize_commands() {
+        let steps = parse_script(
+            "rclick 4 5\nmove 6 7\nwheel 8 9 -3\nresize 900 600\nwinmove 5 40\nrestore\n",
+        )
+        .expect("parse");
+        assert_eq!(
+            steps,
+            vec![
+                ScriptStep::RightClick { x: 4, y: 5 },
+                ScriptStep::Move { x: 6, y: 7 },
+                ScriptStep::Wheel {
+                    x: 8,
+                    y: 9,
+                    notches: -3
+                },
+                ScriptStep::Window(ScriptWindow::Resize {
+                    width: 900,
+                    height: 600
+                }),
+                ScriptStep::Window(ScriptWindow::MoveTo { x: 5, y: 40 }),
+                ScriptStep::Window(ScriptWindow::Restore),
+            ]
+        );
+        for bad in ["wheel 1 2\n", "wheel 1 2 x\n", "resize 900\n", "move\n"] {
+            assert!(parse_script(bad).is_err(), "line {bad:?} should fail");
+        }
     }
 
     #[test]
