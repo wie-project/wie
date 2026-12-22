@@ -116,6 +116,8 @@ pub struct Mirror {
     /// instead of one per window — and visits only the arenas that are gone.
     /// A 1 GiB arena is 64 windows, and a sync happens on every protect.
     by_arena: BTreeMap<u64, SmallVec<[usize; 4]>>,
+    /// [`GuestMemory::arenas_removed`] when [`Self::detach_dead`] last looked.
+    removed: u64,
     /// `(ipa, len)` given back by dead arenas, so a guest that allocates and
     /// releases in a loop does not use the physical window up.
     free: Vec<(u64, u64)>,
@@ -340,8 +342,13 @@ impl Mirror {
     /// Liveness is decided once per arena, from one of its windows: the windows
     /// of one arena share its serial, so one `host_extent` answers for all of
     /// them, and the windows of an arena that is gone are the only ones this
-    /// visits.
+    /// visits. Nothing was released since the last look is the common case, and
+    /// costs one comparison.
     fn detach_dead(&mut self, vm: &mut Vm, mem: &GuestMemory) -> Result<(), String> {
+        let removed = mem.arenas_removed();
+        if removed == self.removed {
+            return Ok(());
+        }
         let dead = dead_arenas(&self.by_arena, |arena, host| {
             // An arena's serial is never reused (see `Attached::arena`), so the
             // first window still naming it answers for all of them.
@@ -357,6 +364,7 @@ impl Mirror {
                 }
             }
         }
+        self.removed = removed;
         Ok(())
     }
 
