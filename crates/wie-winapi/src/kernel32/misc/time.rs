@@ -9,43 +9,9 @@ use crate::win64_args::arg;
 
 /// Handles `KERNEL32.dll!GetLocalTime`.
 pub fn handle_get_local_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let system_time_va = engine
-        .read_rcx()
-        .context("failed to read RCX for GetLocalTime")?;
-
-    if system_time_va != 0 {
-        // SYSTEMTIME:
-        // WORD wYear;         offset 0
-        // WORD wMonth;        offset 2
-        // WORD wDayOfWeek;    offset 4
-        // WORD wDay;          offset 6
-        // WORD wHour;         offset 8
-        // WORD wMinute;       offset 10
-        // WORD wSecond;       offset 12
-        // WORD wMilliseconds; offset 14
-
-        let year_address = checked_address(system_time_va, 0, "wYear");
-        let month_address = checked_address(system_time_va, 2, "wMonth");
-        let day_of_week_address = checked_address(system_time_va, 4, "wDayOfWeek");
-        let day_address = checked_address(system_time_va, 6, "wDay");
-        let hour_address = checked_address(system_time_va, 8, "wHour");
-        let minute_address = checked_address(system_time_va, 10, "wMinute");
-        let second_address = checked_address(system_time_va, 12, "wSecond");
-        let milliseconds_address = checked_address(system_time_va, 14, "wMilliseconds");
-
-        // Deterministic fake local time.
-        write_guest_u16(engine, year_address, 2026)?;
-        write_guest_u16(engine, month_address, 7)?;
-        write_guest_u16(engine, day_of_week_address, 4)?;
-        write_guest_u16(engine, day_address, 9)?;
-        write_guest_u16(engine, hour_address, 12)?;
-        write_guest_u16(engine, minute_address, 0)?;
-        write_guest_u16(engine, second_address, 0)?;
-        write_guest_u16(engine, milliseconds_address, 0)?;
-    }
-
-    ctx.finish(0)
+    // The guest's time zone is UTC (`GetTimeZoneInformation`), so local time is
+    // the system time.
+    handle_get_system_time(ctx)
 }
 /// Convert a `FILETIME` (100-ns units since 1601-01-01 UTC) to the eight
 /// `WORD` fields of a `SYSTEMTIME` (`wYear`, `wMonth`, `wDayOfWeek`, `wDay`,
