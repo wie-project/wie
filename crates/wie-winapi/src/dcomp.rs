@@ -956,6 +956,56 @@ fn commit_tree(state: &mut crate::WinApiState) -> usize {
     composited
 }
 
+/// Point every composition swapchain hanging under a target's root at that
+/// target's window.
+///
+/// `CreateSwapChainForComposition` leaves the chain's record without an
+/// `HWND`; on Windows the chain reaches a window only through the composition
+/// tree. A visual whose `SetContent` names a swapchain object therefore binds
+/// that chain to the window of every target it hangs under, and `Present`
+/// then publishes to it exactly as an `…ForHwnd` chain does. The scan runs at
+/// `SetRoot`, `SetContent` and `Commit` — whichever a guest's build order
+/// lands last — and only rewrites records whose window differs, so it is
+/// safe to repeat.
+fn bind_swap_chain_contents(state: &mut crate::WinApiState) {
+    let targets: Vec<(u64, u64)> = {
+        let dcomp = state.dcomp();
+        dcomp
+            .target_hwnds
+            .iter()
+            .filter_map(|(target, hwnd)| dcomp.roots.get(target).map(|root| (*hwnd, *root)))
+            .collect()
+    };
+    for (hwnd, root) in targets {
+        let mut visuals = Vec::new();
+        collect_visuals(state.dcomp(), root, &mut visuals, 0);
+        for visual in visuals {
+            let content = state.dcomp().visual_content.get(&visual).copied();
+            if let Some(content) = content {
+                // The chain's first frame was presented before it had a window.
+                if state.dxgi().bind_swap_chain_hwnd(content, hwnd) {
+                    crate::dxgi::publish_swap_chain_frame(state, content);
+                }
+            }
+        }
+    }
+}
+
+/// Depth-first collection of `visual` and every visual under it, so a binding
+/// pass finds swapchain content at any depth. A malformed graph that names a
+/// cycle truncates here, mirroring the compositor's own guard.
+fn collect_visuals(dcomp: &DCompState, visual: u64, out: &mut Vec<u64>, depth: u32) {
+    const MAX_DEPTH: u32 = 64;
+    if depth > MAX_DEPTH || out.contains(&visual) {
+        return;
+    }
+    out.push(visual);
+    let children = dcomp.children.get(&visual).cloned().unwrap_or_default();
+    for child in children {
+        collect_visuals(dcomp, child, out, depth.saturating_add(1));
+    }
+}
+
 crate::soft_dispatch::soft_exports! {
     ("compileeffectdescription", handle_e_notimpl),
     ("createeffectdescription", handle_e_notimpl),
@@ -1422,6 +1472,7 @@ fn dispatch_device(
         // surfaces, and on a GPU-backed compositor wait until the shared queue
         // has taken it.
         DeviceMethod::Commit => {
+            bind_swap_chain_contents(ctx.state);
             commit_tree(ctx.state);
             ctx.finish(S_OK)
         }
@@ -1754,6 +1805,7 @@ fn dispatch_target(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
         3 => {
             let visual = ctx.engine.read_rdx()?;
             ctx.state.dcomp().roots.insert(this, visual);
+            bind_swap_chain_contents(ctx.state);
             ctx.finish(S_OK)
         }
         _ => ctx.finish(E_NOTIMPL),
@@ -1820,6 +1872,7 @@ fn dispatch_visual(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
             } else {
                 ctx.state.dcomp().visual_content.insert(this, surface);
             }
+            bind_swap_chain_contents(ctx.state);
             ctx.finish(S_OK)
         }
         // 16: AddVisual(this, IDCompositionVisual *visual, BOOL above,
