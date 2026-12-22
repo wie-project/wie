@@ -125,14 +125,6 @@ pub struct FileIoState {
     pub stdin_bytes: Vec<u8>,
     pub stdin_cursor: usize,
     pub stdin_mode: GuestStdinMode,
-    /// Cached open `File` handles for streaming host-backed guest files.
-    ///
-    /// Keyed by the guest-visible file handle. Populated lazily on the first
-    /// streamed `ReadFile`/`WriteFile` for that handle and dropped on
-    /// `CloseHandle`. Amortises the per-syscall `File::open` + seek + drop cost
-    /// that dominated 7za-style workloads (a 500 MiB archive read in 64 KiB
-    /// chunks previously did ~8k open/close/fstat triples per side).
-    pub cached_streams: HashMap<u64, std::sync::Arc<std::sync::Mutex<std::fs::File>>>,
     /// Cached `RT_VERSION` blocks, keyed by lowercase guest path.
     ///
     /// `GetFileVersionInfoSize*` and `GetFileVersionInfo*` are called as a pair
@@ -307,6 +299,8 @@ pub struct GuestIoRuntimeConfig {
     pub file_data_base: u64,
     /// Size in bytes of the file-content mirror arena.
     pub file_data_size: usize,
+    /// The handle-table slots in use, one bit each.
+    pub used_slots: u128,
 }
 
 /// One host file exposed to the guest under one or more Windows paths.
@@ -367,32 +361,24 @@ pub struct OpenGuestFile {
     /// full String copies. 100k-Read streams stop allocating 100k Strings.
     pub path: Arc<str>,
 
-    /// File contents (working buffer). Empty when [`Self::streaming`] is true.
+    /// The host file, open for as long as the guest's handle is, so a rename or
+    /// a delete of its path changes nothing for the handle. `None` for a
+    /// directory, the `NUL` device and a virtual file.
+    pub file: Option<Arc<std::fs::File>>,
+
+    /// Contents of a virtual file (one with no host file behind it).
     pub bytes: Vec<u8>,
 
     /// Current read/write cursor.
     pub cursor: u64,
 
-    /// When set, file is bottle/mount/D-backed and may be flushed/streamed here.
+    /// Where the file is on the host, when it is on a mapped volume.
     ///
-    /// `Arc<Path>` for the same reason as [`Self::path`] — streaming Read/Write
-    /// clones per syscall.
+    /// `Arc<Path>` for the same reason as [`Self::path`].
     pub host_path: Option<Arc<std::path::Path>>,
-
-    /// Large host file: I/O via `host_path` seek/read/write without full buffer.
-    pub streaming: bool,
 
     /// Index into the guest I/O handle table (if registered).
     pub guest_slot_index: Option<u32>,
-
-    /// Set when buffered `bytes` changed since the last **host** write-back, so
-    /// `persist_open_file_to_host` skips the O(size) rewrite on a close that has
-    /// nothing to persist.
-    ///
-    /// It was once distinct from a `guest_dirty` flag that the arena mirror
-    /// cleared when it synced bytes into guest memory; that mirror is gone, so
-    /// this is the only dirty flag on the record.
-    pub host_dirty: bool,
 
     /// `FILE_FLAG_DELETE_ON_CLOSE`: the file is unlinked when its last handle
     /// closes (Microsoft Learn). Set by `CreateFileA/W`, honoured by every
@@ -427,15 +413,78 @@ impl OpenGuestFile {
     /// Logical file size in bytes.
     #[must_use]
     pub fn size(&self) -> u64 {
-        if self.streaming {
-            // Route through the VFS stat cache rather than a bare `metadata`
-            // syscall — streaming WriteFile queries this per call.
-            self.host_path
-                .as_ref()
-                .map_or(0, |p| vfs::host_file_len(p).unwrap_or(0))
-        } else {
-            u64::try_from(self.bytes.len()).unwrap_or(0)
+        match &self.file {
+            Some(file) => file.metadata().map_or(0, |meta| meta.len()),
+            None => u64::try_from(self.bytes.len()).unwrap_or(0),
         }
+    }
+
+    /// Fill `buffer` from `offset` and answer how many bytes there were.
+    ///
+    /// # Errors
+    ///
+    /// The host's, when the file cannot be read.
+    pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(file) = &self.file {
+            return vfs::read_file_at(file, offset, buffer);
+        }
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(self.bytes.len());
+        let rest = self.bytes.get(start..).unwrap_or_default();
+        let count = rest.len().min(buffer.len());
+        for (to, from) in buffer.iter_mut().zip(rest) {
+            *to = *from;
+        }
+        Ok(count)
+    }
+
+    /// Write `data` at `offset`, extending the file when it ends before that.
+    ///
+    /// # Errors
+    ///
+    /// The host's: a handle that may not write, a full disk.
+    pub fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        if let Some(file) = &self.file {
+            return vfs::write_file_at(file, offset, data);
+        }
+        let too_large = || std::io::Error::from(std::io::ErrorKind::FileTooLarge);
+        let start = usize::try_from(offset).map_err(|_| too_large())?;
+        let end = start.checked_add(data.len()).ok_or_else(too_large)?;
+        if end > self.bytes.len() {
+            self.bytes.resize(end, 0);
+        }
+        if let Some(to) = self.bytes.get_mut(start..end) {
+            to.copy_from_slice(data);
+        }
+        Ok(())
+    }
+
+    /// Truncate the file, or extend it with zeros, to `length`.
+    ///
+    /// # Errors
+    ///
+    /// The host's: a handle that may not write, a full disk.
+    pub fn set_len(&mut self, length: u64) -> std::io::Result<()> {
+        if let Some(file) = &self.file {
+            return vfs::set_file_len(file, length);
+        }
+        let length = usize::try_from(length)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::FileTooLarge))?;
+        self.bytes.resize(length, 0);
+        Ok(())
+    }
+
+    /// Everything the file holds.
+    ///
+    /// # Errors
+    ///
+    /// The host's, when the file cannot be read.
+    pub fn contents(&self) -> std::io::Result<Vec<u8>> {
+        let mut contents = vec![0; usize::try_from(self.size()).unwrap_or(0)];
+        let count = self.read_at(0, &mut contents)?;
+        contents.truncate(count);
+        Ok(contents)
     }
 
     /// Whether the handle names a directory (opened with
@@ -443,12 +492,15 @@ impl OpenGuestFile {
     /// queries must report as one.
     #[must_use]
     pub fn is_directory(&self) -> bool {
-        self.host_path.as_ref().is_some_and(|p| p.is_dir())
+        self.file.is_none() && self.host_path.as_ref().is_some_and(|p| p.is_dir())
     }
 
     /// The file's times, as the handle queries report them.
     #[must_use]
     pub fn times(&self) -> vfs::FileTimes {
+        if let Some(meta) = self.file.as_ref().and_then(|file| file.metadata().ok()) {
+            return vfs::FileTimes::from(&meta);
+        }
         self.host_path
             .as_deref()
             .map_or_else(vfs::FileTimes::default, vfs::host_file_times)

@@ -1,20 +1,19 @@
 //! One file, many windows onto it: keeping handles and mapped views coherent.
 //!
-//! WIE buffers a non-streaming file per handle (`OpenGuestFile::bytes`) and
-//! maps a view as a private guest copy of the file range. On Windows all of
-//! them are the same pages, and a guest may rely on it: Chromium's disk cache
-//! opens every block file twice (an async and a sync handle), writes blocks
-//! through one, reads them back through the other, and keeps the block header
-//! in a mapped view. So every mutation is mirrored here:
+//! Every handle on a host file reads and writes that file, so they agree by
+//! themselves. Two things are copies: a mapped view is a private guest copy of
+//! the file range, and each handle on a virtual file has its own bytes. On
+//! Windows all of them are the same pages, and a guest may rely on it:
+//! Chromium's disk cache opens every block file twice (an async and a sync
+//! handle), writes blocks through one, and keeps the block header in a mapped
+//! view. So every mutation is mirrored here:
 //!
-//! - a write or resize through one handle is copied into every sibling handle
-//!   of the same file ([`mirror_to_siblings`]) and into the live views that
-//!   overlap it ([`refresh_views`]);
-//! - a view's own changes go back to the handles, the other views and the host
-//!   file on `FlushViewOfFile` / `UnmapViewOfFile` ([`write_back_view`]).
-//!
-//! Streaming handles read and write the host file directly, so the host file is
-//! their shared copy already; they are skipped as mirror targets.
+//! - a write or resize through one handle of a virtual file is copied into the
+//!   others ([`mirror_to_siblings`]);
+//! - a write through any handle is copied into the live views that overlap it
+//!   ([`refresh_views`]);
+//! - a view's own changes go back to the file and the other views on
+//!   `FlushViewOfFile` / `UnmapViewOfFile` ([`write_back_view`]).
 
 use super::open::paths_match_guest;
 use crate::WinApiState;
@@ -23,9 +22,9 @@ use anyhow::{Context, Result};
 use std::sync::Arc;
 use wie_cpu::CpuEngine;
 
-/// Whether `file` buffers its bytes (and so can go stale).
+/// Whether `file` is a virtual one, with bytes of its own.
 fn is_buffered(file: &crate::OpenGuestFile) -> bool {
-    !file.streaming && !file.null_device
+    file.host_path.is_none() && !file.null_device
 }
 
 /// Host identity `(dev, inode)` of the file at `path`, if it exists.
@@ -53,8 +52,7 @@ fn same_file(
 
 /// Whether `file` still is the file its host path names: false once the file
 /// was deleted, renamed away or replaced. Writing such a handle's bytes back
-/// to that path would resurrect or clobber a different file; on Windows they
-/// belong to the orphaned file and vanish with it.
+/// to that path would clobber a different file.
 pub(crate) fn still_at_host_path(file: &crate::OpenGuestFile) -> bool {
     match (file.host_id, file.host_path.as_deref()) {
         (Some(id), Some(path)) => host_id_of(path) == Some(id),
@@ -70,9 +68,8 @@ pub(crate) fn still_at_host_path(file: &crate::OpenGuestFile) -> bool {
 /// path *before* the rename; a same-volume rename changes no inode, and the
 /// stat of the new path confirms it (a file replaced at that path carries a
 /// different inode, and the handles of the replaced file are rightly left
-/// orphaned). Without this, a dirty handle's later persist finds its host
-/// path gone and drops its bytes instead of writing them to the new name, and
-/// `FileNameInfo`-style queries report the old file name.
+/// orphaned). Without this, `FileNameInfo`-style queries report the old file
+/// name, and a delete on close removes nothing.
 pub(crate) fn repoint_renamed(
     state: &mut WinApiState,
     host_id: (u64, u64),
@@ -101,11 +98,9 @@ pub(crate) fn repoint_renamed(
     }
 }
 
-/// Mirror a change made through `handle` into every other handle open on the
-/// same file: each buffered sibling takes the file's new length and the bytes
-/// `write` put at its offset. A streaming sibling reads the host file, so when
-/// the change came through a buffered handle it is written through to the host
-/// as well. `write` is `None` after a length-only change (a resize or a
+/// Mirror a change made through `handle` of a virtual file into every other
+/// handle open on it: each takes the file's new length and the bytes `write` put
+/// at its offset. `write` is `None` after a length-only change (a resize or a
 /// truncating open).
 pub(crate) fn mirror_to_siblings(
     state: &mut WinApiState,
@@ -115,24 +110,13 @@ pub(crate) fn mirror_to_siblings(
     let Some(source) = state.file_io.open_files.get(&handle) else {
         return;
     };
-    if source.null_device {
+    if !is_buffered(source) {
         return;
     }
     let path = source.path.clone();
-    let source_id = source.host_id;
-    let source_streaming = source.streaming;
-    let host = source.host_path.clone();
-    let total = usize::try_from(source.size()).unwrap_or(0);
-    let mut streaming_sibling = false;
+    let total = source.bytes.len();
     for (other, file) in &mut state.file_io.open_files {
-        if *other == handle
-            || file.null_device
-            || !same_file(file.host_id, &file.path, source_id, &path)
-        {
-            continue;
-        }
-        if file.streaming {
-            streaming_sibling = true;
+        if *other == handle || !is_buffered(file) || !paths_match_guest(&file.path, &path) {
             continue;
         }
         file.bytes.resize(total, 0);
@@ -142,34 +126,18 @@ pub(crate) fn mirror_to_siblings(
         {
             dst.copy_from_slice(data);
         }
-        // The sibling now holds bytes the host file may not have yet; whichever
-        // handle closes or flushes first persists them.
-        file.host_dirty = true;
-    }
-    if streaming_sibling
-        && !source_streaming
-        && let Some(host) = host
-    {
-        let result = match write {
-            Some((offset, data)) => crate::vfs::host_write_at(&host, offset, data),
-            None => crate::vfs::host_set_len(&host, u64::try_from(total).unwrap_or(0)),
-        };
-        if let Err(error) = result {
-            tracing::warn!(path = %path, %error, "write-through for a streaming sibling failed");
-        }
     }
 }
 
-/// Publish the new size of every buffered sibling of `handle` to the guest
-/// handle table, so the in-guest `GetFileSize` stub agrees with the bytes
-/// [`mirror_to_siblings`] just resized.
+/// Publish the new size of every sibling of `handle` to the guest
+/// handle table, so the in-guest `GetFileSize` stub agrees with a file just
+/// written or resized.
 pub(crate) fn publish_sibling_sizes(engine: &mut dyn CpuEngine, state: &WinApiState, handle: u64) {
     let Some(source) = state.file_io.open_files.get(&handle) else {
         return;
     };
     for (&other, file) in &state.file_io.open_files {
         if other != handle
-            && !file.streaming
             && file.guest_slot_index.is_some()
             && same_file(file.host_id, &file.path, source.host_id, &source.path)
         {
@@ -274,10 +242,9 @@ pub(crate) fn view_containing(state: &WinApiState, address: u64) -> Option<u64> 
         .map(|(va, _)| *va)
 }
 
-/// Process exit: write every live view back, then persist every buffered
-/// handle still holding unwritten bytes. Windows keeps both in the cache
-/// manager, so they reach the disk however the process ends; WIE keeps them in
-/// the session, which this is the last chance to drain.
+/// Process exit: write every live view back. Windows keeps their changes in the
+/// cache manager, so they reach the disk however the process ends; WIE keeps
+/// them in guest memory, which this is the last chance to read.
 pub(crate) fn flush_all_at_exit(engine: &mut dyn CpuEngine, state: &mut WinApiState) {
     let views: Vec<u64> = state.file_io.file_views.keys().copied().collect();
     for va in views {
@@ -285,20 +252,10 @@ pub(crate) fn flush_all_at_exit(engine: &mut dyn CpuEngine, state: &mut WinApiSt
             tracing::warn!(va, %error, "mapped view write-back at exit failed");
         }
     }
-    let dirty: Vec<u64> = state
-        .file_io
-        .open_files
-        .iter()
-        .filter(|(_, file)| file.host_dirty && !file.streaming)
-        .map(|(&handle, _)| handle)
-        .collect();
-    for handle in dirty {
-        super::open::persist_open_file_to_host(state, handle);
-    }
 }
 
-/// Send the bytes the guest changed in the view at `va` back to the file: the
-/// buffered handles, the other views and the host file. Only changed runs are
+/// Send the bytes the guest changed in the view at `va` back to the file and the
+/// other views. Only changed runs are
 /// written, so a handle write that landed in the view's range meanwhile (and
 /// was mirrored into it) is never overwritten with older bytes.
 pub(crate) fn write_back_view(
