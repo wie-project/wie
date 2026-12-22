@@ -33,9 +33,10 @@ pub fn register_open_file(
     state: &mut WinApiState,
     handle: u64,
 ) -> Result<()> {
-    let file_io = &mut state.file_io;
-    let (Some(cfg), Some(file)) = (&mut file_io.guest_io, file_io.open_files.get_mut(&handle))
-    else {
+    let (Some(cfg), Some(file)) = (
+        &mut state.file_io.guest_io,
+        state.kernel.sync.file_mut(handle),
+    ) else {
         return Ok(());
     };
     if file.granted_access & FILE_WRITE_ANY != 0 {
@@ -72,12 +73,12 @@ pub fn unregister_open_file(
     state: &mut WinApiState,
     handle: u64,
 ) -> Result<()> {
-    let file_io = &mut state.file_io;
     let (Some(cfg), Some(slot)) = (
-        &mut file_io.guest_io,
-        file_io
-            .open_files
-            .get_mut(&handle)
+        &mut state.file_io.guest_io,
+        state
+            .kernel
+            .sync
+            .file_mut(handle)
             .and_then(|file| file.guest_slot_index.take()),
     ) else {
         return Ok(());
@@ -102,7 +103,7 @@ pub fn sync_slot_size_from_host(
     state: &WinApiState,
     handle: u64,
 ) -> Result<()> {
-    let Some(file) = state.file_io.open_files.get(&handle) else {
+    let Some(file) = state.kernel.sync.file(handle) else {
         return Ok(());
     };
     let (Some(slot_i), Some(cfg)) = (file.guest_slot_index, state.file_io.guest_io.as_ref()) else {
@@ -128,7 +129,7 @@ pub fn sync_slot_from_host(
     state: &mut WinApiState,
     handle: u64,
 ) -> Result<()> {
-    let Some(file) = state.file_io.open_files.get_mut(&handle) else {
+    let Some(file) = state.kernel.sync.file_mut(handle) else {
         return Ok(());
     };
     let Some(slot_i) = file.guest_slot_index else {
@@ -163,7 +164,7 @@ pub fn sync_host_cursor_from_guest(
     let Some(cfg) = state.file_io.guest_io.as_ref() else {
         return Ok(());
     };
-    let Some(file) = state.file_io.open_files.get_mut(&handle) else {
+    let Some(file) = state.kernel.sync.file_mut(handle) else {
         return Ok(());
     };
     let Some(slot_i) = file.guest_slot_index else {

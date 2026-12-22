@@ -84,7 +84,7 @@ pub(crate) fn repoint_renamed(
     }
     let guest: Arc<str> = Arc::from(new_guest_path);
     let host: Arc<std::path::Path> = Arc::from(new_host_path);
-    for file in state.file_io.open_files.values_mut() {
+    for (_, file) in state.kernel.sync.files_mut() {
         if file.host_id == Some(confirmed) {
             file.path = guest.clone();
             file.host_path = Some(host.clone());
@@ -107,7 +107,7 @@ pub(crate) fn mirror_to_siblings(
     handle: u64,
     write: Option<(u64, &[u8])>,
 ) {
-    let Some(source) = state.file_io.open_files.get(&handle) else {
+    let Some(source) = state.kernel.sync.file(handle) else {
         return;
     };
     if !is_buffered(source) {
@@ -115,8 +115,8 @@ pub(crate) fn mirror_to_siblings(
     }
     let path = source.path.clone();
     let total = source.bytes.len();
-    for (other, file) in &mut state.file_io.open_files {
-        if *other == handle || !is_buffered(file) || !paths_match_guest(&file.path, &path) {
+    for (other, file) in state.kernel.sync.files_mut() {
+        if other == handle || !is_buffered(file) || !paths_match_guest(&file.path, &path) {
             continue;
         }
         file.bytes.resize(total, 0);
@@ -133,10 +133,10 @@ pub(crate) fn mirror_to_siblings(
 /// handle table, so the in-guest `GetFileSize` stub agrees with a file just
 /// written or resized.
 pub(crate) fn publish_sibling_sizes(engine: &mut dyn CpuEngine, state: &WinApiState, handle: u64) {
-    let Some(source) = state.file_io.open_files.get(&handle) else {
+    let Some(source) = state.kernel.sync.file(handle) else {
         return;
     };
-    for (&other, file) in &state.file_io.open_files {
+    for (other, file) in state.kernel.sync.files() {
         if other != handle
             && file.guest_slot_index.is_some()
             && same_file(file.host_id, &file.path, source.host_id, &source.path)
@@ -222,9 +222,10 @@ pub(crate) fn register_view(
 /// The host file behind `path`: an open handle's, else the volume mapping's.
 fn host_path_for(state: &WinApiState, path: &str) -> Option<std::path::PathBuf> {
     state
-        .file_io
-        .open_files
-        .values()
+        .kernel
+        .sync
+        .files()
+        .map(|(_, file)| file)
         .filter(|file| paths_match_guest(&file.path, path) && still_at_host_path(file))
         .find_map(|file| file.host_path.as_deref().map(std::path::Path::to_path_buf))
         .or_else(|| {
@@ -289,7 +290,7 @@ pub(crate) fn write_back_view(
         let file_offset = view_offset.saturating_add(u64::try_from(start)?);
         let offset = usize::try_from(file_offset)?;
         let end_offset = offset.saturating_add(data.len());
-        for file in state.file_io.open_files.values_mut() {
+        for (_, file) in state.kernel.sync.files_mut() {
             if !is_buffered(file) || !same_file(file.host_id, &file.path, host_id, &path) {
                 continue;
             }

@@ -1098,8 +1098,8 @@ mod tests {
     };
     use crate::vfs::VolumeConfig;
     use crate::{
-        FileHandle, FindFileHandle, GuestHeap, GuestStdinMode, HeapState, KernelState,
-        ModuleHandle, ModuleState, ProcessState, RegistryKeyHandle, ResourceHandle, ThreadState,
+        FindFileHandle, GuestHeap, GuestStdinMode, HeapState, KernelState, ModuleHandle,
+        ModuleState, ProcessState, RegistryKeyHandle, ResourceHandle, ThreadState,
         WinApiEnvironment, WinApiState,
     };
     use foldhash::HashMap;
