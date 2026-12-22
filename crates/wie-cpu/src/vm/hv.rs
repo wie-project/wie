@@ -232,6 +232,24 @@ pub fn el0() -> bool {
 fn pstate(nzcv: u64) -> u64 {
     (if el0() { 0x3c0 } else { 0x3c5 }) | (1 << 12) | (nzcv & 0xF000_0000)
 }
+/// `FPCR.AH` and `FPCR.NEP`: x86's NaN rules, and scalar operations that keep
+/// the upper bits.
+const FPCR_BASE: u64 = 0b110;
+
+/// `FPCR` for `mxcsr`: its rounding mode, `FTZ` and `DAZ`. What translated
+/// `ldmxcsr` computes.
+fn control_register(mxcsr: u32) -> u64 {
+    let bit = |from: u32, to: u32| u64::from((mxcsr >> from) & 1) << to;
+    FPCR_BASE | bit(13, 23) | bit(14, 22) | bit(15, 24) | bit(6, 0)
+}
+
+/// The exception flags of `FPSR` in the order of `MXCSR` and the x87 status
+/// word.
+fn raised_exceptions(fpsr: u64) -> u32 {
+    let fpsr = fpsr as u32;
+    (fpsr & 1) | (((fpsr >> 1) & 0xf) << 2) | (((fpsr >> 7) & 1) << 1)
+}
+
 /// The intermediate-physical granule `hv_vm_map` works in: the default 16 KiB,
 /// kept on purpose — see [`Vm::attach_host`].
 pub const IPA_GRANULE: u64 = 0x4000;
@@ -1210,7 +1228,7 @@ impl Vm {
         // FP and SIMD usable at EL1.
         self.set_sys(CPACR_EL1, 3 << 20)?;
         // FPCR.AH and FPCR.NEP: x86 NaN rules, scalar ops keep upper bits.
-        self.set(REG_FPCR, 0b110)?;
+        self.set(REG_FPCR, FPCR_BASE)?;
         // MMU, data cache, instruction cache.
         let sctlr = self.sys(SCTLR_EL1)?;
         self.set_sys(SCTLR_EL1, sctlr | 1 | (1 << 2) | (1 << 12))?;
@@ -2171,15 +2189,16 @@ impl Vm {
             bytes.copy_from_slice(self.upper_bytes(self.vector_area() + (16 + i as u64) * 16, 8));
             *slot = f64::from_bits(u64::from_le_bytes(bytes));
         }
-        let mut words = [0; 16];
-        words.copy_from_slice(self.upper_bytes(self.vector_area() + 24 * 16, 16));
-        let sw = u64::from_le_bytes(words[0..8].try_into().unwrap_or([0; 8]));
-        let cw_xor = u64::from_le_bytes(words[8..16].try_into().unwrap_or([0; 8]));
-        regs.x87_sw = sw as u16;
-        regs.x87_cw = (cw_xor as u16) ^ 0x037F;
+        let mut words = [0; 8];
+        words.copy_from_slice(self.upper_bytes(self.vector_area() + 24 * 16, 8));
+        // Two 32-bit lanes; the exceptions raised since are still in `FPSR`.
+        let words = u64::from_le_bytes(words);
+        let raised = raised_exceptions(self.get(REG_FPSR)?);
+        regs.x87_sw = words as u16 | raised as u16;
+        regs.x87_cw = ((words >> 32) as u16) ^ 0x037F;
         let mut mxcsr_bytes = [0; 8];
         mxcsr_bytes.copy_from_slice(self.upper_bytes(self.vector_area() + 25 * 16, 8));
-        regs.mxcsr = (u64::from_le_bytes(mxcsr_bytes) as u32) ^ 0x1F80;
+        regs.mxcsr = ((u64::from_le_bytes(mxcsr_bytes) as u32) ^ 0x1F80) | raised;
         Ok(regs)
     }
 
@@ -2311,8 +2330,8 @@ impl Vm {
                 .copy_from_slice(&buf);
         }
         let mut words = [0_u8; 16];
-        words[0..8].copy_from_slice(&u64::from(x87_sw).to_le_bytes());
-        words[8..16].copy_from_slice(&u64::from(x87_cw ^ 0x037F).to_le_bytes());
+        words[0..4].copy_from_slice(&u32::from(x87_sw).to_le_bytes());
+        words[4..8].copy_from_slice(&u32::from(x87_cw ^ 0x037F).to_le_bytes());
         self.upper_bytes(base + 24 * 16, 16).copy_from_slice(&words);
         let mut mx = [0_u8; 16];
         mx[0..8].copy_from_slice(&u64::from(mxcsr ^ 0x1F80).to_le_bytes());
@@ -2321,6 +2340,8 @@ impl Vm {
         let reported = self.slice_reports;
         let loaded = self.run_stub(LOAD_ONLY_VECTORS, VECTORS_LOADED)?;
         self.slice_reports = reported;
+        self.set(REG_FPCR, control_register(mxcsr))?;
+        self.set(REG_FPSR, 0)?;
         if loaded {
             Ok(())
         } else {
