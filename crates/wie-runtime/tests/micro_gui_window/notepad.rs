@@ -796,7 +796,7 @@ fn status_bar_toggle_wakes_with_its_publish() {
     // pump loop reads the count around each run_until_stop.
     let wake_count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let wc = std::sync::Arc::clone(&wake_count);
-    handle.set_wake(Box::new(move || {
+    handle.set_wake(std::sync::Arc::new(move || {
         wc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }));
 
