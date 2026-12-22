@@ -1848,6 +1848,14 @@ impl CpuEngine for VmCpu {
         Ok(())
     }
 
+    fn mem_discard(&mut self, address: u64, len: usize) -> bool {
+        let discarded = lock_rd(&self.mem).mem_discard(address, len);
+        if discarded {
+            self.host_wrote(address, len);
+        }
+        discarded
+    }
+
     fn mem_atomic_swap_u32(&mut self, address: u64, value: u32) -> Result<u32, CpuError> {
         lock_rd(&self.mem).atomic_swap_u32(address, value)
     }
