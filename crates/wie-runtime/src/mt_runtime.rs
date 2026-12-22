@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use wie_cpu::{CpuEngine, GuestMemory, IcedCpu, RunUntilHook};
 use wie_winapi::port::{GuestHeap, PendingSpawn, WinApiState};
 
@@ -916,9 +916,19 @@ pub(crate) struct ProcessResources {
     pub shared_message_queue: Arc<Mutex<wie_winapi::port::MessageQueue>>,
     /// Join handles for spawned guest worker threads.
     pub worker_joins: Vec<JoinHandle<()>>,
+    /// Armed by the headless capture driver (`--screenshot`): the pump stops
+    /// once this many frames are published (0 = disabled). A PeekMessage
+    /// guest never blocks in GetMessage, so a between-quanta GUI-loop check
+    /// would never fire — the stop has to unwind inside the pump, like a
+    /// host stop.
+    pub(crate) frame_stop_target: std::sync::atomic::AtomicU64,
     /// Distinct per-thread TEB pages for guest workers, shared with the
     /// worker threads (they return their page on exit).
     pub(crate) worker_teb_pool: Arc<Mutex<WorkerTebPool>>,
+    /// Set while a spawn is queued (see [`Self::drain_spawns_if_due`]).
+    pub(crate) spawns_waiting: Arc<AtomicBool>,
+    /// When [`Self::drain_spawns`] last ran.
+    pub(crate) drained_at: Option<Instant>,
 }
 
 /// Temporary exclusive access to engine + WinAPI.
@@ -1060,16 +1070,30 @@ impl ProcessResources {
         );
     }
 
+    /// [`Self::drain_spawns`], for the boundary between two quanta of a busy
+    /// guest: only when a spawn is queued or the clock may have moved a timer.
+    /// Every other stop would take the state lock twice more to find nothing.
+    pub(crate) fn drain_spawns_if_due(&mut self) -> Result<()> {
+        /// The resolution of a Windows timer.
+        const PERIOD: Duration = Duration::from_millis(1);
+        if !self.spawns_waiting.load(Ordering::Acquire)
+            && self.drained_at.is_some_and(|at| at.elapsed() < PERIOD)
+        {
+            return Ok(());
+        }
+        self.drain_spawns()
+    }
+
     /// Spawn a host thread for each pending `CreateThread` spawn.
     pub(crate) fn drain_spawns(&mut self) -> Result<()> {
         // Threadpool timers and wait-handle callbacks fire on the clock, and a
         // fired callback manufactures a spawn like `CreateThread` does — so the
         // poll has to run before the queue is taken.
-        self.with_mut(|engine, winapi_state| {
+        self.drained_at = Some(Instant::now());
+        let spawns: Vec<PendingSpawn> = self.with_mut(|engine, winapi_state| {
             wie_winapi::port::poll_threadpool(engine, winapi_state);
+            winapi_state.scheduler().take_pending_spawns()
         });
-        let spawns: Vec<PendingSpawn> =
-            self.with_mut(|_, winapi_state| winapi_state.scheduler().take_pending_spawns());
         if spawns.is_empty() {
             return Ok(());
         }
@@ -1445,8 +1469,14 @@ impl QuantumHooks for WorkerHooks {
         // outer frame (see the primary's `complete_guest_callback`): re-enter
         // for `WM_CREATE` instead of completing, so its return value is what
         // `CreateWindowEx` returns. A FALSE `WM_NCCREATE` owes no follow-up and
-        // completes with NULL below.
-        if let Some(request) = outer_return.nc_create_follow_up(lresult) {
+        // completes with NULL below. `DestroyWindow` chains its messages the
+        // same way.
+        if let Some(request) = wie_winapi::port::callback_follow_up(
+            winapi_state,
+            core.engine(),
+            outer_return,
+            lresult,
+        )? {
             let trampoline = core.layout().callback_return_trampoline_va;
             crate::guest_callback::install_guest_callback_continuation_frame(
                 core.engine(),
@@ -1919,29 +1949,27 @@ fn run_worker(
                 let park_t0 = worker_time.enabled().then(Instant::now);
                 // Under vCPU pressure a blocked thread lends its vCPU to a
                 // starved one and takes a fresh one back when it wakes.
-                let released = release_before_park(core.engine(), &reason);
+                release_before_park(core.engine(), &reason);
                 let api_result = core.park(reason, &mut || {}, &mut || {
                     let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
                     finish_tid(&winapi_state, tid, 1);
                 });
-                if released {
-                    let reclaimed = reclaim_after_park(core.engine(), tid, &mut || {
+                let reclaimed = reclaim_after_park(core.engine(), tid, &mut || {
+                    let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                    winapi_state.is_process_dying() || winapi_state.is_thread_stopping(tid)
+                });
+                match reclaimed {
+                    Ok(Reclaim::Ready) => {}
+                    Ok(Reclaim::Stop) => {
                         let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
-                        winapi_state.is_process_dying() || winapi_state.is_thread_stopping(tid)
-                    });
-                    match reclaimed {
-                        Ok(Reclaim::Ready) => {}
-                        Ok(Reclaim::Stop) => {
-                            let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
-                            finish_tid(&winapi_state, tid, 1);
-                            return engine;
-                        }
-                        Err(e) => {
-                            tracing::warn!(tid, error = %e, "worker lost its vCPU");
-                            let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
-                            finish_tid(&winapi_state, tid, 1);
-                            return engine;
-                        }
+                        finish_tid(&winapi_state, tid, 1);
+                        return engine;
+                    }
+                    Err(e) => {
+                        tracing::warn!(tid, error = %e, "worker lost its vCPU");
+                        let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                        finish_tid(&winapi_state, tid, 1);
+                        return engine;
                     }
                 }
                 if let Some(t0) = park_t0 {
@@ -2065,7 +2093,7 @@ mod tests {
         };
         let winapi_state = crate::memory::default_winapi_state(
             &DEFAULT_LAYOUT,
-            Arc::new(Vec::new()),
+            Arc::default(),
             &process,
             wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
             0,
@@ -2113,18 +2141,22 @@ mod tests {
             static_dll_mains: Vec::new(),
         };
         let heap = winapi_state.heap_arc();
+        let spawns_waiting = winapi_state.spawns_waiting();
         let mut resources = ProcessResources {
             config,
             engine,
             guest_mem: Some(Arc::clone(&mem)),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             shared_vm: None,
+            spawns_waiting,
+            drained_at: None,
             shared_winapi: Arc::new(Mutex::new(winapi_state)),
             shared_heap: heap,
             lock_wait_stats: Arc::new(LockWaitStats::new()),
             worker_time: Arc::new(WorkerTimeStats::new()),
             shared_message_queue: Arc::new(Mutex::new(wie_winapi::port::MessageQueue::default())),
             worker_joins: Vec::new(),
+            frame_stop_target: std::sync::atomic::AtomicU64::new(0),
             worker_teb_pool: Arc::new(Mutex::new(test_pool())),
         };
 
@@ -2281,7 +2313,7 @@ mod tests {
         };
         let state = crate::memory::default_winapi_state(
             &crate::DEFAULT_LAYOUT,
-            Arc::new(Vec::new()),
+            Arc::default(),
             &process,
             wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
             0,
