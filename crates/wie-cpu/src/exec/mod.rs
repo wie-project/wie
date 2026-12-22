@@ -334,6 +334,7 @@ fn execute_one(
         }
         // No-ops / PE userspace I/O stubs (no real ports).
         Mnemonic::Nop
+        | Mnemonic::Reservednop
         // The `wait` prefix of `fstsw`/`fstcw`: nothing is pending here.
         | Mnemonic::Wait
         | Mnemonic::Endbr64
@@ -929,7 +930,9 @@ fn execute_one(
 /// `cpuid` leaf 1 EDX: FPU, TSC, CX8, CMOV, CLFSH, MMX, FXSR, SSE, SSE2.
 const LEAF1_EDX: u32 = 0x0788_8111;
 /// `cpuid` leaf 1 ECX: SSE3, PCLMULQDQ, SSSE3, FMA, CX16, SSE4.1, SSE4.2,
-/// POPCNT, AES, XSAVE, OSXSAVE, AVX.
+/// MOVBE, POPCNT, AES, XSAVE, OSXSAVE, AVX. F16C (bit 29) is translated but
+/// withheld: with it Skia takes its 256-bit paths, and half of a `ymm` lives in
+/// memory here.
 ///
 /// **Advertising a bit has a performance cost until its instructions are
 /// translated:** a guest that sees it picks a new code path, and every
@@ -937,10 +940,9 @@ const LEAF1_EDX: u32 = 0x0788_8111;
 /// (`movntps` alone once took DOOM Retro to ~1 fps). Add a bit only once DOOM
 /// Retro's time to frame 100 does not move with it. Measured with the set
 /// below: 3.5 s, the same as advertising nothing, with one fallback.
-const LEAF1_ECX: u32 = 0x1E98_3203;
-/// `cpuid` leaf 7 EBX: BMI1, AVX2, BMI2. SHA (bit 29) is withheld: `sha*` is
-/// not translated.
-const LEAF7_EBX: u32 = 0x0000_0128;
+const LEAF1_ECX: u32 = 0x1ED8_3203;
+/// `cpuid` leaf 7 EBX: BMI1, AVX2, BMI2, SHA.
+const LEAF7_EBX: u32 = 0x2000_0128;
 
 /// Shared CPUID leaf/subleaf values advertised by both the interpreter and VM.
 #[must_use]
