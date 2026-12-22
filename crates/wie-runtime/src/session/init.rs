@@ -487,6 +487,7 @@ impl super::RuntimeSession {
             worker_time: Arc::new(crate::mt_runtime::WorkerTimeStats::new()),
             shared_message_queue,
             worker_joins: Vec::new(),
+            primary_link: crate::quantum::ThreadLink::default(),
             frame_stop_target: std::sync::atomic::AtomicU64::new(0),
             worker_teb_pool,
             spawns_waiting,
