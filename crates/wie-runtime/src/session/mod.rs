@@ -449,8 +449,7 @@ impl RuntimeSession {
         self.process.with_winapi_ref(|winapi_state| {
             winapi_state
                 .open_guest_files()
-                .iter()
-                .map(|(&handle, file)| (handle, file.path.to_string(), file.size()))
+                .map(|(handle, file)| (handle, file.path.to_string(), file.size()))
                 .collect()
         })
     }
