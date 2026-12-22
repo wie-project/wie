@@ -117,7 +117,8 @@ impl VolumeConfig {
 /// "Application Support"): `$HOME/Library/<subdir>`, `None` when `HOME` is
 /// unset or empty — the same contract `dirs` gave its callers, whose
 /// fallbacks below keep working.
-pub(crate) fn home_library_dir(subdir: &str) -> Option<PathBuf> {
+#[must_use]
+pub fn home_library_dir(subdir: &str) -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(|home| PathBuf::from(home).join("Library").join(subdir))
@@ -204,7 +205,7 @@ pub fn guest_path_to_host(volumes: &VolumeConfig, guest_path: &str) -> Option<Ho
         _ => return None,
     };
 
-    let mut host = host_root;
+    let mut host = host_root.clone();
     for component in relative.split('\\').filter(|c| !c.is_empty() && *c != ".") {
         if component.contains('/') || component.contains('\\') {
             return None;
@@ -212,10 +213,36 @@ pub fn guest_path_to_host(volumes: &VolumeConfig, guest_path: &str) -> Option<Ho
         host.push(component);
     }
 
-    if !host_resolves_within_roots(volumes, &host) {
+    if !has_no_symlink(&host_root, &host) && !host_resolves_within_roots(volumes, &host) {
         return None;
     }
     Some(HostMap { host, drive })
+}
+
+/// Whether no component of `host` below `root` is a symbolic link.
+///
+/// `host` is `root` and plain names, so without a link it cannot leave `root`,
+/// wherever `root` itself resolves to. That settles nearly every path with one
+/// `lstat` per component, where the full check resolves both paths from `/`.
+/// Anything but a clear answer is left to the full check.
+fn has_no_symlink(root: &Path, host: &Path) -> bool {
+    let Ok(relative) = host.strip_prefix(root) else {
+        return false;
+    };
+    let mut at = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return false;
+        };
+        at.push(name);
+        match std::fs::symlink_metadata(&at) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            // Nothing below a missing name can be a link.
+            Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+    true
 }
 
 /// Whether the canonical host target stays within the allowed volume roots.

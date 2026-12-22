@@ -236,8 +236,13 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
 
     // `dwDesiredAccess` (5th argument): `0` and `DUPLICATE_SAME_ACCESS` both
     // mean "what the source handle grants".
-    let desired_access =
-        u32::try_from(arg(engine, 4).unwrap_or(0) & 0xffff_ffff).unwrap_or(u32::MAX);
+    let same_access =
+        arg(engine, 6).is_ok_and(|raw| raw & crate::kernel32::DUPLICATE_SAME_ACCESS != 0);
+    let desired_access = if same_access {
+        0
+    } else {
+        u32::try_from(arg(engine, 4).unwrap_or(0) & 0xffff_ffff).unwrap_or(u32::MAX)
+    };
 
     // `bInheritHandle` (6th argument) decides whether the copy crosses a
     // `CreateProcessW(bInheritHandles = TRUE)` boundary.
@@ -370,7 +375,10 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
 
     // Open file / directory handles: clone the `OpenFile` record under a fresh
     // handle so closing one copy leaves the other valid.
-    if let Some(open_file) = state.file_io.open_files.get(&source_handle).cloned() {
+    if let Some(mut open_file) = state.file_io.open_files.get(&source_handle).cloned() {
+        if desired_access != 0 {
+            open_file.granted_access = super::open::granted_file_access(desired_access);
+        }
         let new_handle = state.file_io.next_file_handle.as_u64();
         state.file_io.next_file_handle = crate::FileHandle::from(new_handle.wrapping_add(1));
         state.file_io.open_files.insert(new_handle, open_file);
