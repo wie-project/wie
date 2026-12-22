@@ -193,7 +193,11 @@ pub(crate) fn create_window_return_value(lresult: u64, outer_return: OuterReturn
         // creation fails and CreateWindowEx returns NULL.
         OuterReturn::NcCreateThenCreate { .. } => 0,
         OuterReturn::Fixed(value) => value,
-        OuterReturn::Passthrough => lresult,
+        OuterReturn::Destroying(_) => 1,
+        // The last two always owe a follow-up, so they complete no API.
+        OuterReturn::Passthrough | OuterReturn::FrameQuery(_) | OuterReturn::HitTest { .. } => {
+            lresult
+        }
     }
 }
 
