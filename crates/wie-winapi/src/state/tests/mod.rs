@@ -122,7 +122,6 @@ pub(crate) fn winapi_state_default() -> WinApiState {
             stdin_bytes: Vec::new(),
             stdin_cursor: 0,
             stdin_mode: GuestStdinMode::InjectOnly,
-            cached_streams: HashMap::new(),
             file_views: HashMap::new(),
         },
         process: ProcessState {
@@ -715,7 +714,6 @@ mod listbox;
 mod menu;
 mod message_box;
 mod modal_frame;
-mod persist_dirty;
 mod phase2_stubs;
 mod phase3_stubs;
 mod registry;
