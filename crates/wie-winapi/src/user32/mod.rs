@@ -814,6 +814,7 @@ pub(crate) fn create_window_record(
     // of its life: `PostMessage(hwnd)` routes there. `current_tid()` is the
     // ACTIVE thread because every window is created inside a host API stop.
     let owner_tid = state.kernel.threads.current_tid();
+    let owner_inbox = state.kernel.sync.wake_hub.inbox_for(owner_tid);
     crate::present::peer_windows::register(handle, state.process.process_id, owner_tid);
     state.window_state().windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(handle),
@@ -835,6 +836,7 @@ pub(crate) fn create_window_record(
         visible,
         flags: WindowFlags::ENABLED,
         invalidated: control_kind.is_some() && visible,
+        owner_inbox,
         mouse_tracking: false,
         client_rect: (0, 0, 0, 0),
         control_kind,
