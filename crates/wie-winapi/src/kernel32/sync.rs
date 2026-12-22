@@ -3,6 +3,7 @@ use super::{
     HandlerContext, Result, WinApiHandlerResult, WinApiState, checked_address, i32_to_rax,
     i64_to_rax, low_u32, read_u64, ret_u64, trunc_i32, write_guest_u32, write_guest_u64,
 };
+use crate::sync_obj::SrwAttempt;
 
 /// Byte offset of `RTL_CRITICAL_SECTION.LockCount` (LONG; -1 = unlocked).
 const CS_LOCK_COUNT: u64 = 8;
@@ -144,7 +145,7 @@ pub fn handle_enter_critical_section(ctx: &mut HandlerContext<'_>) -> Result<Win
     if cs != 0 {
         let tid = state.kernel.threads.current_tid();
         match try_enter_critical_section_guest(engine, cs, tid)? {
-            EnterCsResult::Acquired => {}
+            EnterCsResult::Acquired => lock_acquired(state, tid),
             // The other threads are stopped for good while the process exits:
             // a lock one of them held would never be released.
             EnterCsResult::NeedPark if state.kernel.sync.exits_process(tid) => {
@@ -152,10 +153,7 @@ pub fn handle_enter_critical_section(ctx: &mut HandlerContext<'_>) -> Result<Win
                 let _acquired = try_enter_critical_section_guest(engine, cs, tid)?;
             }
             EnterCsResult::NeedPark => {
-                return Err(crate::WinApiControlSignal::HostPark {
-                    reason: crate::HostParkReason::CriticalSection { cs },
-                }
-                .into());
+                return Err(park_on_lock(engine, state, tid, cs));
             }
         }
     }
@@ -194,6 +192,119 @@ pub fn handle_delete_critical_section(ctx: &mut HandlerContext<'_>) -> Result<Wi
 
     ctx.finish(0)
 }
+/// How long a thread may wait for one guest lock before it is worth a warning.
+const LONG_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Guest frames named in that warning.
+const LONG_LOCK_WAIT_FRAMES: usize = 12;
+
+/// The park signal of a thread that lost the guest lock at `lock_va`.
+///
+/// Warns once when the same wait passes [`LONG_LOCK_WAIT`]. No guest holds a
+/// lock that long on purpose, and nothing else would tell a lost release from
+/// an owner that is stuck itself.
+pub(crate) fn park_on_lock(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    tid: u32,
+    lock_va: u64,
+) -> anyhow::Error {
+    let wait = state
+        .kernel
+        .sync
+        .lock_waits
+        .entry(tid)
+        .and_modify(|wait| {
+            if wait.lock_va != lock_va {
+                *wait = new_lock_wait(lock_va);
+            }
+        })
+        .or_insert_with(|| new_lock_wait(lock_va));
+    // A termination signal stops the primary thread wherever it is, locks and
+    // all, so whoever waits for it after that says nothing about the guest.
+    if !wait.reported && wait.since.elapsed() >= LONG_LOCK_WAIT && !crate::console::terminating() {
+        wait.reported = true;
+        report_long_lock_wait(engine, state, tid, lock_va);
+    }
+    crate::WinApiControlSignal::HostPark {
+        reason: crate::HostParkReason::CriticalSection { cs: lock_va },
+    }
+    .into()
+}
+
+fn new_lock_wait(lock_va: u64) -> crate::sync_obj::LockWait {
+    crate::sync_obj::LockWait {
+        lock_va,
+        since: std::time::Instant::now(),
+        reported: false,
+    }
+}
+
+/// How `tid` asks for the SRW lock at `lock_va` when it parks on a refusal.
+fn parking_attempt(state: &WinApiState, tid: u32, lock_va: u64) -> SrwAttempt {
+    let wait = state.kernel.sync.lock_waits.get(&tid);
+    SrwAttempt::Park {
+        waited: wait.is_some_and(|wait| wait.lock_va == lock_va),
+    }
+}
+
+/// `tid` got the lock it asked for: its wait, if it had to wait, is over.
+pub(crate) fn lock_acquired(state: &mut WinApiState, tid: u32) {
+    if !state.kernel.sync.lock_waits.is_empty() {
+        let _ended = state.kernel.sync.lock_waits.remove(&tid);
+    }
+}
+
+fn report_long_lock_wait(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &WinApiState,
+    tid: u32,
+    lock_va: u64,
+) {
+    let place = |va: u64| {
+        state.module_for_va(va).map_or_else(
+            || format!("{va:#x}"),
+            |(module, offset)| format!("{module}+{offset:#x}"),
+        )
+    };
+    let frames: Vec<String> = crate::seh::guest_backtrace(engine, state, LONG_LOCK_WAIT_FRAMES)
+        .iter()
+        .map(|(rip, _)| place(*rip))
+        .collect();
+    // The first word is an SRW lock's owner, the third a critical section's:
+    // the caller's shape is not known here, so both go out.
+    let srw_word = read_u64(engine, lock_va).unwrap_or(0) & !crate::sync_obj::SRW_WAITERS_BIT;
+    let cs_counts = read_u64(engine, lock_va.wrapping_add(CS_LOCK_COUNT)).unwrap_or(0);
+    let cs_owner = read_u64(engine, lock_va.wrapping_add(CS_OWNING_THREAD)).unwrap_or(0);
+    let owner = |word: u64| {
+        u32::try_from(word)
+            .ok()
+            .and_then(|owner| state.kernel.sync.thread_by_tid(owner))
+            .map_or("unknown", |thread| {
+                if thread.is_finished() {
+                    "finished"
+                } else {
+                    "running"
+                }
+            })
+    };
+    tracing::warn!(
+        tid = format_args!("{tid:#x}"),
+        lock = format_args!("{lock_va:#x} ({})", place(lock_va)),
+        srw_word = format_args!("{srw_word:#x} ({})", owner(srw_word)),
+        cs_owner = format_args!("{cs_owner:#x} ({})", owner(cs_owner)),
+        cs_counts = format_args!("{cs_counts:#x}"),
+        lock_waits = ?state
+            .kernel
+            .sync
+            .lock_waits
+            .iter()
+            .map(|(tid, wait)| format!("{tid:#x}->{:#x}", wait.lock_va))
+            .collect::<Vec<_>>(),
+        backtrace = %frames.join(" <- "),
+        "a guest thread has waited over 2 s for a lock"
+    );
+}
+
 pub(crate) fn try_enter_critical_section_guest(
     engine: &mut dyn wie_cpu::CpuEngine,
     cs: u64,
@@ -370,8 +481,9 @@ fn srw_try_acquire(
     engine: &mut dyn wie_cpu::CpuEngine,
     lock_va: u64,
     owner_id: u64,
+    attempt: SrwAttempt,
 ) -> Result<bool> {
-    crate::sync_obj::srw_try_acquire_exclusive(engine, lock_va, owner_id)
+    crate::sync_obj::srw_try_acquire_exclusive(engine, lock_va, owner_id, attempt)
 }
 
 /// Take `lock_va` *shared*: any number of readers hold it at once, and an
@@ -385,8 +497,9 @@ fn srw_try_acquire_shared(
     engine: &mut dyn wie_cpu::CpuEngine,
     lock_va: u64,
     owner_id: u64,
+    attempt: SrwAttempt,
 ) -> Result<bool> {
-    crate::sync_obj::srw_try_acquire_shared(engine, lock_va, owner_id)
+    crate::sync_obj::srw_try_acquire_shared(engine, lock_va, owner_id, attempt)
 }
 
 /// Drop a shared hold; the word goes free when the last reader leaves.
@@ -414,19 +527,18 @@ pub fn handle_acquire_srw_lock_exclusive(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let state = &*ctx.state;
+    let state = &mut *ctx.state;
     let lock_va = engine
         .read_rcx()
         .context("failed to read RCX for AcquireSRWLockExclusive")?;
-    let owner_id = u64::from(state.kernel.threads.current_tid());
+    let tid = state.kernel.threads.current_tid();
 
-    if srw_try_acquire(engine, lock_va, owner_id)? {
+    let attempt = parking_attempt(state, tid, lock_va);
+    if srw_try_acquire(engine, lock_va, u64::from(tid), attempt)? {
+        lock_acquired(state, tid);
         return ctx.finish(0);
     }
-    Err(crate::WinApiControlSignal::HostPark {
-        reason: crate::HostParkReason::CriticalSection { cs: lock_va },
-    }
-    .into())
+    Err(park_on_lock(engine, state, tid, lock_va))
 }
 
 /// Handles `KERNEL32.dll!TryAcquireSRWLockExclusive` — 1 when the lock was
@@ -440,7 +552,7 @@ pub fn handle_try_acquire_srw_lock_exclusive(
         .read_rcx()
         .context("failed to read RCX for TryAcquireSRWLockExclusive")?;
     let owner_id = u64::from(state.kernel.threads.current_tid());
-    let acquired = srw_try_acquire(engine, lock_va, owner_id)?;
+    let acquired = srw_try_acquire(engine, lock_va, owner_id, SrwAttempt::Once)?;
     ctx.finish(u64::from(acquired))
 }
 
@@ -467,19 +579,18 @@ pub fn handle_release_srw_lock_exclusive(
 /// lock, parked on the same address queue when an exclusive holder owns it.
 pub fn handle_acquire_srw_lock_shared(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let state = &*ctx.state;
+    let state = &mut *ctx.state;
     let lock_va = engine
         .read_rcx()
         .context("failed to read RCX for AcquireSRWLockShared")?;
-    let owner_id = u64::from(state.kernel.threads.current_tid());
+    let tid = state.kernel.threads.current_tid();
 
-    if srw_try_acquire_shared(engine, lock_va, owner_id)? {
+    let attempt = parking_attempt(state, tid, lock_va);
+    if srw_try_acquire_shared(engine, lock_va, u64::from(tid), attempt)? {
+        lock_acquired(state, tid);
         return ctx.finish(0);
     }
-    Err(crate::WinApiControlSignal::HostPark {
-        reason: crate::HostParkReason::CriticalSection { cs: lock_va },
-    }
-    .into())
+    Err(park_on_lock(engine, state, tid, lock_va))
 }
 
 /// Handles `KERNEL32.dll!TryAcquireSRWLockShared` — 1 when the lock was taken
@@ -493,7 +604,7 @@ pub fn handle_try_acquire_srw_lock_shared(
         .read_rcx()
         .context("failed to read RCX for TryAcquireSRWLockShared")?;
     let owner_id = u64::from(state.kernel.threads.current_tid());
-    let acquired = srw_try_acquire_shared(engine, lock_va, owner_id)?;
+    let acquired = srw_try_acquire_shared(engine, lock_va, owner_id, SrwAttempt::Once)?;
     ctx.finish(u64::from(acquired))
 }
 
@@ -604,10 +715,12 @@ fn finish_cv_reentry(
             }
         }
         crate::sync_obj::CvLockKind::SrwExclusive { lock } => {
-            lock == 0 || srw_try_acquire(engine, lock, owner_id)?
+            let attempt = parking_attempt(state, tid, lock);
+            srw_try_acquire(engine, lock, owner_id, attempt)?
         }
         crate::sync_obj::CvLockKind::SrwShared { lock } => {
-            lock == 0 || srw_try_acquire_shared(engine, lock, owner_id)?
+            let attempt = parking_attempt(state, tid, lock);
+            srw_try_acquire_shared(engine, lock, owner_id, attempt)?
         }
     };
     if !acquired {
@@ -616,11 +729,9 @@ fn finish_cv_reentry(
             crate::sync_obj::CvLockKind::SrwExclusive { lock }
             | crate::sync_obj::CvLockKind::SrwShared { lock } => lock,
         };
-        return Err(crate::WinApiControlSignal::HostPark {
-            reason: crate::HostParkReason::CriticalSection { cs: lock_va },
-        }
-        .into());
+        return Err(park_on_lock(engine, state, tid, lock_va));
     }
+    lock_acquired(state, tid);
     state.kernel.sync.cv_pending.remove(&tid);
     if pending.timed_out {
         state.process.last_error = ERROR_TIMEOUT;
@@ -1886,7 +1997,12 @@ mod tests {
         ))
         .expect("WakeAllConditionVariable");
         let queue = state.kernel.sync.cv_queue(LOCK_VA);
-        let woken = queue.wait(*observed_gen, 50, || false);
+        let woken = queue.wait(
+            *observed_gen,
+            50,
+            std::time::Duration::from_millis(50),
+            || false,
+        );
         assert!(woken, "WakeAllConditionVariable must satisfy wait");
         let tid = state.kernel.threads.current_tid();
         state.kernel.sync.finish_cv_park(tid, woken);
@@ -1947,7 +2063,12 @@ mod tests {
         assert_eq!(wake_res.return_value, 0);
 
         let queue = state.kernel.sync.cv_queue(LOCK_VA);
-        assert!(queue.wait(*observed_gen, 50, || false));
+        assert!(queue.wait(
+            *observed_gen,
+            50,
+            std::time::Duration::from_millis(50),
+            || false
+        ));
         let tid = state.kernel.threads.current_tid();
         state.kernel.sync.finish_cv_park(tid, true);
 
