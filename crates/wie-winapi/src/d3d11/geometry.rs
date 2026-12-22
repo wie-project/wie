@@ -52,18 +52,16 @@ use safe_metal::library::{CompileOptions, FunctionKind, Library};
 use safe_metal::pipeline::{
     RenderPipelineState, VertexAttribute, VertexBufferLayout, VertexDescriptor, VertexFormat,
 };
-use safe_metal::render::{ColorLoad, DepthLoad, IndexType};
+use safe_metal::render::IndexType;
 
-use super::encode::{OpenPass, PassKey, PipelineKey, end_pass};
-use super::formats::{
-    blend_attachment, pixel_format, primitive, render_pipeline_descriptor, topology_class,
-};
-use super::render::{Renderer, stage_function};
+use super::encode::{OpenPass, PassKey, PassLoads, PipelineKey, Presentation, end_pass, note_pass};
+use super::formats::{primitive, render_pipeline_descriptor, topology_class};
+use super::render::{Renderer, blend_state, stage_function};
 use super::state::{Bindings, D3d11State, DrawArgs, InputElement, StateDesc};
 use crate::gpu::shader::geometry;
 use crate::gpu::shader::ir::ShaderModule;
 use crate::gpu::shader::{TranslateOptions, TranslatedShader};
-use crate::gpu::{GpuDevice, RenderTarget, stats};
+use crate::gpu::{GpuDevice, stats};
 
 /// What identifies a compiled geometry pre-pass.
 ///
@@ -75,6 +73,15 @@ pub(crate) struct GeometryKey {
     geometry_shader: u64,
     /// The buffer length the kernels are declared with, in 32-bit words.
     words: u32,
+}
+
+impl GeometryKey {
+    /// Whether the pre-pass was lowered from one of `objects`.
+    pub(super) fn names(&self, objects: &[u64]) -> bool {
+        [self.vertex_shader, self.geometry_shader]
+            .iter()
+            .any(|shader| objects.contains(shader))
+    }
 }
 
 /// The two compute kernels of one pre-pass.
@@ -112,19 +119,6 @@ impl std::fmt::Debug for GeometryDraw {
             .field("index_count", &self.index_count)
             .finish_non_exhaustive()
     }
-}
-
-/// The attachment and state facts Metal bakes into a draw pipeline.
-pub(super) struct PipelineFacts {
-    /// `DXGI_FORMAT` of colour attachment 0.
-    pub(super) color_format: u32,
-    /// `DXGI_FORMAT` of the depth attachment (`0` when none is bound).
-    pub(super) depth_format: u32,
-    pub(super) blend: super::state::BlendDesc,
-    pub(super) depth_stencil: super::state::DepthStencilDesc,
-    pub(super) rasterizer: super::state::RasterizerDesc,
-    /// MSAA sample count.
-    pub(super) sample_count: u32,
 }
 
 /// The row counts a draw's buffers and pipeline are built from.
@@ -333,7 +327,7 @@ impl Renderer {
         draw: &GeometryDraw,
         bindings: &Bindings,
         state: &'a D3d11State,
-        presentation: &mut Option<(Arc<RenderTarget>, usize)>,
+        presentation: &mut Presentation,
     ) -> Result<(), String> {
         let (Some(plan), Some(kernels)) = (
             self.geometry_plans.get(&draw.key),
@@ -352,7 +346,7 @@ impl Renderer {
         encoder.set_pipeline(&kernels.vertex);
         self.bind_kernel_stage(
             &mut encoder,
-            &bindings.constant_buffers[0],
+            (&bindings.constant_buffers[0], &bindings.constant_offsets[0]),
             &bindings.shader_resources[0],
             &bindings.samplers[0],
             state,
@@ -380,7 +374,10 @@ impl Renderer {
         encoder.set_pipeline(&kernels.geometry);
         self.bind_kernel_stage(
             &mut encoder,
-            &bindings.geometry.constant_buffers,
+            (
+                &bindings.geometry.constant_buffers,
+                &bindings.geometry.constant_offsets,
+            ),
             &bindings.geometry.shader_resources,
             &bindings.geometry.samplers,
             state,
@@ -410,26 +407,21 @@ impl Renderer {
             return Ok(());
         };
         let pass_key = PassKey::of(bindings);
-        self.open_pass(
-            pass,
-            command_buffer,
-            pass_key,
-            ColorLoad::Load,
-            DepthLoad::Load,
-            state,
-        )?;
+        self.open_pass(pass, command_buffer, pass_key, PassLoads::default(), state)?;
         let Some(open) = pass.as_mut() else {
             return Ok(());
         };
         if open.key != pass_key {
             return Ok(());
         }
-        self.note_presentation(pass_key.color(), state, presentation);
+        note_pass(&pass_key, state, presentation);
         let encoder = &mut open.encoder;
         encoder
             .set_pipeline(pipeline)
             .map_err(|error| format!("bind geometry pipeline: {error}"))?;
-        self.bind_states(encoder, bindings, state)?;
+        if !self.bind_states(encoder, bindings, state)? {
+            return Ok(());
+        }
         encoder
             .set_vertex_buffer(ROW_BUFFER_SLOT, &draw.output_rows, 0)
             .map_err(|error| format!("bind emitted rows: {error}"))?;
@@ -510,51 +502,6 @@ impl Renderer {
         }
     }
 
-    /// The attachment and state facts Metal bakes into every draw pipeline.
-    ///
-    /// Shared with the tessellation pre-pass: a pass-through draw resolves the
-    /// same way whichever stage produced its rows.
-    pub(super) fn pipeline_facts(
-        &self,
-        bindings: &Bindings,
-        state: &D3d11State,
-    ) -> Option<PipelineFacts> {
-        let view = *bindings.render_targets.first()?;
-        Some(PipelineFacts {
-            color_format: self.attachment_format(view, state)?,
-            depth_format: bindings
-                .depth_stencil
-                .and_then(|view| state.view(view))
-                .map(|view| view.format)
-                .unwrap_or(0),
-            blend: bindings
-                .blend_state
-                .and_then(|object| state.state(object))
-                .and_then(|desc| match desc {
-                    StateDesc::Blend(desc) => Some(*desc),
-                    _ => None,
-                })
-                .unwrap_or_default(),
-            depth_stencil: bindings
-                .depth_stencil_state
-                .and_then(|object| state.state(object))
-                .and_then(|desc| match desc {
-                    StateDesc::DepthStencil(desc) => Some(*desc),
-                    _ => None,
-                })
-                .unwrap_or_default(),
-            rasterizer: bindings
-                .rasterizer_state
-                .and_then(|object| state.state(object))
-                .and_then(|desc| match desc {
-                    StateDesc::Rasterizer(desc) => Some(*desc),
-                    _ => None,
-                })
-                .unwrap_or_default(),
-            sample_count: self.attachment_samples(view, state),
-        })
-    }
-
     /// The pipeline key the pass-through draw resolves to.
     fn geometry_render_key(
         &self,
@@ -564,7 +511,6 @@ impl Renderer {
         pixel_shader: u64,
         state: &D3d11State,
     ) -> Option<PipelineKey> {
-        let attachments = self.pipeline_facts(bindings, state)?;
         Some(PipelineKey {
             // The geometry shader object stands in for the vertex shader: the
             // pass-through stage is not the guest's vertex shader, so two draws
@@ -573,15 +519,11 @@ impl Renderer {
             vertex_shader: key.geometry_shader,
             pixel_shader,
             input_layout: 0,
-            color_format: attachments.color_format,
-            depth_format: attachments.depth_format,
-            blend: attachments.blend,
-            depth_stencil: attachments.depth_stencil,
-            rasterizer: attachments.rasterizer,
+            attachments: self.attachments(bindings, state)?,
+            blend: blend_state(bindings, state),
             // The emitted primitive is a *list* whatever the input topology was:
             // the kernel does the strip-to-list conversion.
             topology: topology_class(facts.output_topology),
-            sample_count: attachments.sample_count,
             strides: vec![(ROW_BUFFER_SLOT, facts.output_rows.saturating_mul(16))],
         })
     }
@@ -597,9 +539,6 @@ impl Renderer {
         if self.geometry_render.contains_key(render) {
             return true;
         }
-        let Some(format) = pixel_format(render.color_format) else {
-            return false;
-        };
         let built = {
             let Some(plan) = self.geometry_plans.get(&key) else {
                 return false;
@@ -620,7 +559,6 @@ impl Renderer {
                 plan.output_rows,
                 pixel_program,
                 render,
-                format,
             )
         };
         match built {
@@ -640,26 +578,27 @@ impl Renderer {
     pub(super) fn bind_kernel_stage(
         &self,
         encoder: &mut ComputeEncoder<'_>,
-        constants: &[u64],
+        (constants, constant_offsets): (&Vec<u64>, &Vec<u32>),
         resources: &[u64],
         samplers: &[u64],
         state: &D3d11State,
         program: &TranslatedShader,
     ) -> Result<(), String> {
-        for (slot, object) in constants.iter().enumerate() {
-            let buffer = self.bound_buffer(*object);
-            let index = crate::gpu::shader::CBV_BUFFER_BASE
-                .saturating_add(u32::try_from(slot).unwrap_or(0));
+        for entry in &program.bindings.constant_buffers {
+            let (buffer, offset) =
+                self.bound_constants(Some(constants), Some(constant_offsets), entry.register);
             encoder
-                .set_buffer(index, &buffer, 0)
-                .map_err(|error| format!("bind kernel constant buffer {slot}: {error}"))?;
+                .set_buffer(entry.metal_index, &buffer, offset)
+                .map_err(|error| {
+                    format!("bind kernel constant buffer {}: {error}", entry.register)
+                })?;
         }
         for entry in &program.bindings.textures {
             let object = resources
                 .get(usize::try_from(entry.register).unwrap_or(usize::MAX))
                 .copied()
                 .unwrap_or(0);
-            encoder.set_texture(entry.metal_index, &self.bound_texture(object));
+            encoder.set_texture(entry.metal_index, self.bound_texture(object, state));
         }
         for entry in &program.bindings.samplers {
             let desc = samplers
@@ -898,7 +837,6 @@ pub(super) fn compile_pass_through(
     rows: u32,
     pixel: &TranslatedShader,
     render: &PipelineKey,
-    format: safe_metal::texture::PixelFormat,
 ) -> Result<RenderPipelineState, String> {
     let library = Library::from_source(
         device.device(),
@@ -914,11 +852,10 @@ pub(super) fn compile_pass_through(
     )
     .map_err(|error| format!("pixel shader compile: {error}"))?;
     let fragment = stage_function(&pixel_library, FunctionKind::Fragment)?;
-    let mut descriptor = render_pipeline_descriptor(vertex, fragment, render);
+    let mut descriptor = render_pipeline_descriptor(vertex, Some(fragment), render);
     if let Some(vertex_descriptor) = pass_through_descriptor(rows, &passthrough.inputs) {
         descriptor = descriptor.with_vertex_descriptor(vertex_descriptor);
     }
-    descriptor = descriptor.with_color_attachment(0, blend_attachment(render.blend, format));
     RenderPipelineState::new(device.device(), &descriptor)
         .map_err(|error| format!("pass-through pipeline: {error}"))
 }
