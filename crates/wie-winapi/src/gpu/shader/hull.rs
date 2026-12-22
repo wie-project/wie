@@ -578,6 +578,9 @@ fn lower_value(value: &IrExpr, registers: &Registers) -> Result<IrExpr, ShaderEr
                 None => None,
             },
         },
+        IrExpr::ImmediateConstantBuffer { index } => IrExpr::ImmediateConstantBuffer {
+            index: Box::new(lower_value(index, registers)?),
+        },
         IrExpr::Float(_)
         | IrExpr::Uint(_)
         | IrExpr::Temp(_)
