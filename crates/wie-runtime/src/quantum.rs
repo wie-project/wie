@@ -1196,10 +1196,7 @@ impl<'a> QuantumCore<'a> {
         // TEB page (the primary's fixed `GS_BASE`; a worker's `PerThreadTeb`).
         let running;
         {
-            let mut winapi_state = {
-                let _lock = activity::enter(Activity::StateLock);
-                lock_wait(self.winapi, self.lock_wait_stats)
-            };
+            let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
             if self.srw_waiters.is_none() {
                 self.srw_waiters = Some(winapi_state.srw_waiters_handle());
             }

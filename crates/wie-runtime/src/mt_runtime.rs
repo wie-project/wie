@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use wie_cpu::activity::{self, Activity};
 use wie_cpu::{CpuEngine, GuestMemory, IcedCpu, RunUntilHook};
 use wie_winapi::port::{GuestHeap, PendingSpawn, WinApiState};
 
@@ -671,6 +672,7 @@ pub(crate) fn lock_timed<'a, T>(m: &'a Mutex<T>, stats: &LockWaitStats) -> Mutex
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
+            let _waiting = activity::enter(Activity::StateLock);
             // Contended: spin before parking. A handler holds this lock for
             // microseconds (`mt_stress` worst case 32 µs), while a park/wake
             // pair costs several syscalls — so a bounded spin absorbs the hold
