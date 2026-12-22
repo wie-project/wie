@@ -997,9 +997,7 @@ fn handle_lookup_account_sid_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 
     // Same name `host_profile_dir` builds `C:\Users\{user}` from, so Wine
     // userenv's `GetUserProfileDirectoryW` lands on the same directory.
-    let name_units: Vec<u16> = crate::kernel32::misc::host_user_name()
-        .encode_utf16()
-        .collect();
+    let name_units: Vec<u16> = crate::state::GUEST_USER_NAME.encode_utf16().collect();
     let domain_units: Vec<u16> = "WIE".encode_utf16().collect();
     let name_needed = u32::try_from(name_units.len() + 1).unwrap_or(u32::MAX);
     let domain_needed = u32::try_from(domain_units.len() + 1).unwrap_or(u32::MAX);

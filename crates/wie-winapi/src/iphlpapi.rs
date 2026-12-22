@@ -75,8 +75,10 @@ crate::soft_dispatch::soft_exports! {
     ("getadaptersinfo", handle_get_adapters_info),
     ("getbestinterface", handle_get_best_interface),
     ("getbestinterfaceex", handle_get_best_interface),
+    ("getbestroute2", handle_return_not_supported),
     ("getiftable", handle_get_if_table),
     ("getiftable2", handle_get_if_table2),
+    ("getinterfaceinfo", handle_get_interface_info),
     ("getipaddrtable", handle_get_ip_addr_table),
     ("getipforwardtable", handle_get_empty_mib_table),
     ("getnetworkparams", handle_get_network_params),
@@ -89,6 +91,9 @@ crate::soft_dispatch::soft_exports! {
     ("icmpsendecho", handle_icmp_send_echo),
     ("if_indextoname", handle_if_indextoname),
     ("if_nametoindex", handle_if_nametoindex),
+    // Releasing or renewing a DHCP lease would change the host's network.
+    ("ipreleaseaddress", handle_return_not_supported),
+    ("iprenewaddress", handle_return_not_supported),
     ("notifyaddrchange", handle_notify_addr_change),
     ("notifyipinterfacechange", handle_return_not_supported),
     ("nsiallocateandgettable", handle_nsi_empty),
@@ -745,6 +750,13 @@ fn handle_icmp_close_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 fn handle_icmp_send_echo(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.state.set_last_error(ERROR_NOT_SUPPORTED as u32);
     ctx.finish(0)
+}
+
+/// `DWORD GetInterfaceInfo(PIP_INTERFACE_INFO, PULONG)`: the adapters
+/// `IpRenewAddress` and `IpReleaseAddress` act on. WIE can do neither, so it
+/// lists none.
+fn handle_get_interface_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(ERROR_NO_DATA)
 }
 
 fn handle_nsi_empty(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
