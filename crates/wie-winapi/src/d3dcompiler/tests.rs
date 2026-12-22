@@ -718,6 +718,135 @@ fn d3d_disassemble_hands_back_a_listing() {
     assert!(text.contains("ps_5_0"), "{text}");
 }
 
+// ── lvalue forms (SPIRV-Cross output) ───────────────────────────────────────
+
+/// A Qt 6 vertex shader, the shape SPIRV-Cross emits for HLSL: `static`
+/// globals, an `SV_Position` write through a component store, and a struct
+/// return filled through a local.
+const SPIRV_CROSS_VERTEX: &str = r#"
+cbuffer buf : register(b0)
+{
+    row_major float4x4 _19_matrix : packoffset(c0);
+    float _19_opacity : packoffset(c4);
+};
+
+static float4 gl_Position;
+static float4 vertexCoord;
+static float4 vertexColor;
+static float4 color;
+static float _qt_order;
+
+struct SPIRV_Cross_Input
+{
+    float4 vertexCoord : TEXCOORD0;
+    float4 vertexColor : TEXCOORD1;
+    float _qt_order : TEXCOORD2;
+};
+
+struct SPIRV_Cross_Output
+{
+    float4 color : TEXCOORD0;
+    float4 gl_Position : SV_Position;
+};
+
+void vert_main()
+{
+    gl_Position = mul(vertexCoord, _19_matrix);
+    color = vertexColor * _19_opacity;
+    gl_Position.z = _qt_order * gl_Position.w;
+}
+
+SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)
+{
+    vertexCoord = stage_input.vertexCoord;
+    vertexColor = stage_input.vertexColor;
+    _qt_order = stage_input._qt_order;
+    vert_main();
+    SPIRV_Cross_Output stage_output;
+    stage_output.color = color;
+    stage_output.gl_Position = gl_Position;
+    return stage_output;
+}
+"#;
+
+#[test]
+fn a_swizzle_store_to_a_static_global_compiles() {
+    let source = r#"
+static float4 value;
+
+float4 main() : SV_Position
+{
+    value.xy = float2(1.0, 2.0);
+    value.z = 3.0;
+    return value;
+}
+"#;
+    compile(source, "main", "vs_5_0");
+}
+
+#[test]
+fn a_store_to_a_struct_member_of_a_local_compiles() {
+    let source = r#"
+struct Payload
+{
+    float4 position;
+    float2 uv;
+};
+
+float4 main() : SV_Position
+{
+    Payload payload;
+    payload.position = float4(1.0, 2.0, 3.0, 4.0);
+    payload.uv = float2(0.5, 0.5);
+    payload.position.x = 9.0;
+    return payload.position;
+}
+"#;
+    compile(source, "main", "vs_5_0");
+}
+
+#[test]
+fn compound_assignment_on_a_swizzle_compiles() {
+    let source = r#"
+static float4 value;
+static int counter;
+
+float4 main() : SV_Position
+{
+    value.yz += float2(1.0, 2.0);
+    value.w *= 2.0;
+    counter += 3;
+    return value;
+}
+"#;
+    compile(source, "main", "vs_5_0");
+}
+
+#[test]
+fn a_static_global_with_an_initializer_compiles() {
+    let source = r#"
+static float4 tint = float4(0.25, 0.5, 0.75, 1.0);
+static float scale = 2.0;
+
+float4 main() : SV_Position
+{
+    return float4(1.0, 1.0, 1.0, 1.0) * tint * scale;
+}
+"#;
+    compile(source, "main", "vs_5_0");
+}
+
+#[test]
+fn the_spirv_cross_vertex_shader_compiles() {
+    let bytes = compile(SPIRV_CROSS_VERTEX, "main", "vs_5_0");
+    let outputs = outputs(&bytes);
+    let names: Vec<&str> = outputs
+        .iter()
+        .map(|element| element.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["TEXCOORD", "SV_POSITION"]);
+}
+
 // ── refusals ────────────────────────────────────────────────────────────────
 
 #[test]
