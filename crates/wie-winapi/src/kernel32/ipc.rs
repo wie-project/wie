@@ -36,7 +36,7 @@ const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 0x2;
 /// Win32 `ERROR_BROKEN_PIPE` — the peer closed the other end.
 const ERROR_BROKEN_PIPE: u32 = 109;
 /// Win32 `ERROR_OPERATION_ABORTED` — `CancelSynchronousIo` ended the call.
-const ERROR_OPERATION_ABORTED: u32 = 995;
+pub(crate) const ERROR_OPERATION_ABORTED: u32 = 995;
 /// Win32 `ERROR_NOT_FOUND` — the thread had no synchronous I/O to cancel.
 const ERROR_NOT_FOUND: u32 = 1168;
 
@@ -50,7 +50,7 @@ const SECURITY_ATTRIBUTES_INHERIT_OFFSET: u64 = 16;
 ///
 /// A null or unreadable structure is the documented "not inheritable" default
 /// rather than an error: callers pass `NULL` for the common case.
-fn security_attributes_inherit(engine: &mut dyn wie_cpu::CpuEngine, sa_va: u64) -> bool {
+pub(crate) fn security_attributes_inherit(engine: &mut dyn wie_cpu::CpuEngine, sa_va: u64) -> bool {
     if sa_va == 0 {
         return false;
     }
@@ -854,6 +854,7 @@ pub(crate) fn startup_info_stdio(
     Ok(crate::ipc::SpawnStdio {
         std_handles,
         crt_files,
+        ..crate::ipc::SpawnStdio::default()
     })
 }
 

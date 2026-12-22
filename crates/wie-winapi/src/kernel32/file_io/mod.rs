@@ -196,7 +196,7 @@ fn create_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandler
         .engine
         .read_r8()
         .context("failed to read R8 for CreateFile")?;
-    let _security_attributes = ctx
+    let security_attributes = ctx
         .engine
         .read_r9()
         .context("failed to read R9 for CreateFile")?;
@@ -237,6 +237,7 @@ fn create_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandler
         desired_access,
         creation_disposition,
         flags_and_attributes,
+        inherit: super::ipc::security_attributes_inherit(ctx.engine, security_attributes),
         api,
     };
     let request = OpenRequest::new(
@@ -264,6 +265,8 @@ struct Opened {
     desired_access: u64,
     creation_disposition: u64,
     flags_and_attributes: u32,
+    /// `SECURITY_ATTRIBUTES::bInheritHandle`.
+    inherit: bool,
     api: &'static str,
 }
 /// Handles `KERNEL32.dll!CreateFileW`.
@@ -1278,6 +1281,7 @@ fn finish_create_file(
         desired_access,
         creation_disposition,
         flags_and_attributes,
+        inherit,
         api: api_name,
     } = opened;
     let (desired_access, creation_disposition, flags_and_attributes) = (
@@ -1337,6 +1341,9 @@ fn finish_create_file(
     };
 
     if return_value != INVALID_HANDLE_VALUE {
+        if *inherit {
+            state.kernel.sync.set_inheritable(return_value, true);
+        }
         // `FILE_FLAG_DELETE_ON_CLOSE` names the file for deletion when its last
         // handle closes. The CRT's `tmpfile()` opens with it (and with DELETE
         // access), so dropping the flag leaks one temp file per call.
