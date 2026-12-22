@@ -290,6 +290,7 @@ fn synthesize_wm_paint(
 
     if let Some(window) = find_window_mut(state, hwnd.as_u64()) {
         window.invalidated = false;
+        window.flags.insert(WindowFlags::UPDATE_PENDING);
     }
 
     // WM_PAINT / WM_ERASEBKGND go to the owning thread's queue, exactly like

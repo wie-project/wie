@@ -4,7 +4,6 @@
 //! Filter/synthesis helpers live in [`synth`]; the class-registry handlers
 //! (RegisterClass/UnregisterClass/...) live in [`class`].
 
-use super::SC_CLOSE;
 use super::{
     Context, GuestCallbackRequest, HandlerContext, MessageQueueIdlePolicy, Msg, Result, WM_CHAR,
     WM_CLOSE, WM_DEADCHAR, WM_DESTROY, WM_ERASEBKGND, WM_GETFONT, WM_KEYDOWN, WM_KEYUP,
@@ -13,6 +12,7 @@ use super::{
     create_mdi_child_from_struct, dispatch_control_proc, find_window, find_window_mut,
     is_known_window, with_typed_read, write_message_structure,
 };
+use super::{SC_CLOSE, SC_MOVE};
 use crate::OuterReturn;
 use crate::capability::PresentAccess;
 use crate::kernel32::low_u32;
@@ -98,7 +98,7 @@ pub fn handle_peek_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
             hwnd = queued.window_handle.as_u64(),
             "PeekMessage: returning message"
         );
-        write_message_structure(engine, message_address, &queued)?;
+        read_message(engine, state, message_address, &queued)?;
         1
     } else if synthesize_idle_messages(state, window_filter, minimum_message, maximum_message)? {
         // A WM_TIMER / WM_PAINT was queued; return it on this same call.
@@ -134,7 +134,7 @@ pub fn handle_peek_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
             hwnd = queued.window_handle.as_u64(),
             "PeekMessage: returning synthesized message"
         );
-        write_message_structure(engine, message_address, &queued)?;
+        read_message(engine, state, message_address, &queued)?;
         1
     } else {
         // Queue-empty quiescence for PeekMessage-driven loops. SDL-style games
@@ -341,21 +341,46 @@ pub fn handle_call_next_hook_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     ctx.finish(return_value)
 }
 /// How long a worker thread's empty `GetMessage` sleeps before re-checking.
+///
+/// A posted message wakes the thread at once; this bounds the wait for what
+/// nobody posts: `WM_TIMER` and `WM_PAINT` are made up by the re-check itself.
 const WORKER_MESSAGE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// A worker's message wake queue and its count before the messages were scanned.
+///
+/// The host posts input without the WinAPI lock, so a message can land between
+/// the scan and the park; a count taken before the scan makes that park return
+/// at once instead of sleeping on it.
+struct PostedMark {
+    queue: std::sync::Arc<crate::pthread::WakeQueue>,
+    observed: u64,
+}
+
+/// The mark for the calling thread; `None` on the primary thread, whose empty
+/// queue is the runtime pump's business.
+fn mark_posted(state: &WinApiState) -> Option<PostedMark> {
+    let tid = state.kernel.threads.current_tid();
+    let mut messages = state.lock_message_queue();
+    if tid == messages.primary_tid {
+        return None;
+    }
+    let queue = messages.queues.posted_queue(tid);
+    let observed = queue.observe();
+    Some(PostedMark { queue, observed })
+}
 
 /// The signal for an empty `GetMessage` queue on the calling thread.
 ///
 /// The primary thread yields to the runtime pump (`WaitingForMessage`), which
 /// also runs due timers. A worker thread has no pump to yield to — that
-/// signal used to end the thread — so it parks for a short slice and then
-/// re-enters `GetMessage`, which re-checks its own queue.
-fn wait_for_message(state: &mut WinApiState) -> anyhow::Error {
+/// signal used to end the thread — so it parks until a message is posted to it
+/// (or for a short slice) and then re-enters `GetMessage`, which re-checks its
+/// own queue.
+fn wait_for_message(state: &mut WinApiState, posted: Option<PostedMark>) -> anyhow::Error {
     let tid = state.kernel.threads.current_tid();
-    if tid == state.lock_message_queue().primary_tid {
+    let Some(PostedMark { queue, observed }) = posted else {
         return WinApiControlSignal::WaitingForMessage.into();
-    }
-    let queue = crate::pthread::WakeQueue::new();
-    let observed = queue.observe();
+    };
     state.pthread().parks.insert(
         tid,
         crate::pthread::PtPark {
@@ -379,12 +404,13 @@ fn empty_queue_result(
     state: &mut WinApiState,
     message_address: u64,
     api_name: &str,
+    posted: Option<PostedMark>,
 ) -> Result<WinApiHandlerResult> {
     // A modal dialog is open: never synthesize the regression-mode WM_QUIT —
     // it would close the dialog the instant it opens. Yield so the runtime can
     // keep the guest alive (the dialog's own EndDialog posts the real quit).
     if state.lock_message_queue().dialog_depth > 0 {
-        return Err(wait_for_message(state));
+        return Err(wait_for_message(state, posted));
     }
 
     let return_value = match state.window_state().message_queue_idle_policy {
@@ -404,13 +430,13 @@ fn empty_queue_result(
                 .pop_back(tid)
                 .context("synthesized WM_QUIT vanished")?;
             drop(queue);
-            write_message_structure(engine, message_address, &quit_message)?;
+            read_message(engine, state, message_address, &quit_message)?;
 
             0
         }
 
         MessageQueueIdlePolicy::YieldOnIdle => {
-            return Err(wait_for_message(state));
+            return Err(wait_for_message(state, posted));
         }
     };
 
@@ -439,6 +465,8 @@ pub fn handle_get_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     let minimum_message = low_u32(minimum_message_raw, "GetMessageA minimum message")?;
 
     let maximum_message = low_u32(maximum_message_raw, "GetMessageA maximum message")?;
+
+    let posted = mark_posted(state);
 
     // Keyboard messages go to the focus window; rewrite before the filter scan
     // so the filter and the returned MSG both carry the effective target.
@@ -477,7 +505,7 @@ pub fn handle_get_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
             hwnd = queued.window_handle.as_u64(),
             "GetMessage: returning message"
         );
-        write_message_structure(engine, message_address, &queued)?;
+        read_message(engine, state, message_address, &queued)?;
 
         u64::from(queued.message != WM_QUIT)
     } else if synthesize_idle_messages(state, window_filter, minimum_message, maximum_message)? {
@@ -496,7 +524,7 @@ pub fn handle_get_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
             drop(queue);
             // The synthesized message matched by construction; if it vanished
             // anyway, fall through to the empty-queue policy.
-            return empty_queue_result(engine, state, message_address, "GetMessageA");
+            return empty_queue_result(engine, state, message_address, "GetMessageA", posted);
         };
         let queued = messages.remove(synthesized_index);
         drop(queue);
@@ -506,11 +534,11 @@ pub fn handle_get_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
             hwnd = queued.window_handle.as_u64(),
             "GetMessage: returning synthesized message"
         );
-        write_message_structure(engine, message_address, &queued)?;
+        read_message(engine, state, message_address, &queued)?;
 
         u64::from(queued.message != WM_QUIT)
     } else {
-        return empty_queue_result(engine, state, message_address, "GetMessageA");
+        return empty_queue_result(engine, state, message_address, "GetMessageA", posted);
     };
 
     ctx.finish(return_value)
@@ -588,6 +616,12 @@ pub(crate) fn handle_default_window_procedure(
             // nonzero when a brush erased it (host-side, no guest callback).
             u64::from(erase_window_background(state, hwnd))
         }
+        WinMsg::WM_ACTIVATE => {
+            if let Some(signal) = super::window::default_activate(state, engine, hwnd, wparam)? {
+                return Err(signal.into());
+            }
+            0
+        }
         WinMsg::WM_SETCURSOR => {
             // Cursor handled: unconditional success.
             1
@@ -618,6 +652,7 @@ pub(crate) fn handle_default_window_procedure(
                 // `erase_window_background` consumes the flag when it filled;
                 // clear it here for the no-brush fallback (nothing to erase).
                 window.flags.remove(WindowFlags::ERASE_BACKGROUND);
+                window.flags.remove(WindowFlags::UPDATE_PENDING);
             }
             0
         }
@@ -626,7 +661,44 @@ pub(crate) fn handle_default_window_procedure(
             state.post_message(crate::handles::Hwnd::from(hwnd), WM_CLOSE, 0, 0)?;
             0
         }
-        // WM_NCCALCSIZE (no non-client area) and everything else: no-op.
+        WinMsg::WM_NCCALCSIZE => {
+            super::window::default_calc_size(state, engine, hwnd, lparam)?;
+            0
+        }
+        WinMsg::WM_NCHITTEST => super::window::HTCLIENT,
+        WinMsg::WM_NCLBUTTONDOWN if wparam == super::window::HTCAPTION => {
+            super::window::begin_move(state, hwnd);
+            0
+        }
+        // SC_MOVE by mouse: what a borderless guest sends to be dragged.
+        WinMsg::WM_SYSCOMMAND if wparam == SC_MOVE | super::window::HTCAPTION => {
+            super::window::begin_move(state, hwnd);
+            0
+        }
+        WinMsg::WM_NCLBUTTONDBLCLK if wparam == super::window::HTCAPTION => {
+            if let Some((root, command)) = super::window::caption_double_click(state, hwnd)
+                && let Some(signal) =
+                    super::window::show_window(state, engine, root, command, OuterReturn::Fixed(0))?
+            {
+                return Err(signal.into());
+            }
+            0
+        }
+        WinMsg::WM_SYSCOMMAND => {
+            if let Some(command) = super::window::sys_command_show(wparam)
+                && let Some(signal) =
+                    super::window::show_window(state, engine, hwnd, command, OuterReturn::Fixed(0))?
+            {
+                return Err(signal.into());
+            }
+            0
+        }
+        WinMsg::WM_WINDOWPOSCHANGED => {
+            if let Some(signal) = super::window::default_pos_changed(state, engine, hwnd, lparam)? {
+                return Err(signal.into());
+            }
+            0
+        }
         _ => 0,
     };
 
@@ -758,6 +830,21 @@ pub fn handle_dispatch_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         "DispatchMessage"
     );
 
+    let mut word_parameter = word_parameter;
+    if word_parameter == super::window::HOST_GEOMETRY_WPARAM {
+        let signal = if message == WinMsg::WM_SIZE.as_u32() {
+            super::window::host_resize(state, engine, window_handle, long_parameter)?
+        } else if message == WinMsg::WM_MOVE.as_u32() {
+            super::window::host_move(state, engine, window_handle, long_parameter)?
+        } else {
+            None
+        };
+        if let Some(signal) = signal {
+            return Err(signal.into());
+        }
+        word_parameter = 0;
+    }
+
     if window_proc == 0 {
         // Built-in controls have no guest WndProc; route to the host-side
         // control WndProc instead of returning the neutral zero.
@@ -807,18 +894,17 @@ pub fn handle_dispatch_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
      * will invoke the callback and finally complete DispatchMessageA with the
      * callback's LRESULT.
      */
-    Err(WinApiControlSignal::GuestCallbackRequested {
-        request: GuestCallbackRequest {
-            callback_address: window_proc,
-            window_handle,
-            message,
-            word_parameter,
-            long_parameter,
-            unicode,
-            outer_return: OuterReturn::Passthrough,
-        },
-    }
-    .into())
+    let request = GuestCallbackRequest {
+        callback_address: window_proc,
+        window_handle,
+        message,
+        word_parameter,
+        long_parameter,
+        unicode,
+        outer_return: OuterReturn::Passthrough,
+    };
+    let request = super::window::hit_test_press(state, request).unwrap_or(request);
+    Err(WinApiControlSignal::GuestCallbackRequested { request }.into())
 }
 
 /// Handles `USER32.dll!PostQuitMessage`.
@@ -867,6 +953,21 @@ pub fn handle_dispatch_message_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
 pub fn handle_post_message_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     handle_post_message_a(ctx)
 }
+/// Hand `message` to the guest, and keep its stamp for `GetMessageTime`.
+fn read_message(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    message_address: u64,
+    message: &crate::QueuedWindowMessage,
+) -> Result<()> {
+    let tid = state.kernel.threads.current_tid();
+    state
+        .window_state()
+        .last_message_time
+        .insert(tid, message.time);
+    write_message_structure(engine, message_address, message)
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
