@@ -83,14 +83,6 @@ crate::soft_dispatch::soft_exports! {
     ("writeprinter", handle_write_printer),
 }
 
-/// Dispatch a `WINSPOOL.DRV` export by name (case-insensitive).
-pub fn dispatch_winspool(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
-}
-
 // ── Printer enumeration & default printer ─────────────────────────────────────
 
 fn encode_string(s: &str, wide: bool) -> Vec<u8> {
