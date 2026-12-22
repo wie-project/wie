@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+pub(crate) mod peer_windows;
 mod publish_tail;
 mod queue;
 mod stream;
@@ -253,6 +254,11 @@ pub struct WindowSurface {
 /// invoked by the `MessageBoxA/W` handlers on the guest thread.
 pub type MessageBoxBridge = Box<dyn Fn(&str, &str, u32) -> i32 + Send>;
 
+/// Host alert for `TaskDialogIndirect`, registered by the GUI presenter; blocks
+/// until the user answers, like [`MessageBoxBridge`].
+pub type TaskDialogBridge =
+    Box<dyn Fn(&crate::state::TaskDialogRequest) -> crate::state::TaskDialogPick + Send>;
+
 /// Host file-panel callback: `(request)` -> the pick (`None` = cancel).
 ///
 /// Registered by the GUI presenter via
@@ -303,31 +309,18 @@ pub struct WindowRevisions {
 /// paint handlers and `publish`); the presenter takes channel ONLY. Nobody
 /// takes channel → big, so no deadlock is possible.
 ///
-/// Wake gating: `published_seq` counts publishes (guest side), `taken_seq`
-/// counts host takes of a frame it had not been handed before. A publish fires
-/// the wake callback only when every frame published before it has already
-/// been taken — the host is idle, so without a wake it would never look again.
-/// When frames are still pending the host already has a redraw in flight whose
-/// take drains the latest slot (latest-wins), so skipping the wake caps the
+/// Wake gating is per window: a publish wakes the host unless that window's
+/// previous frame is still untaken, because the wake sent for it already has a
+/// redraw in flight and the redraw takes the latest slot. This caps the
 /// Frame-event rate at the host's drain rate instead of the guest's publish
-/// rate. The one race (a publish landing between the host's take and the end
-/// of its redraw pass) is closed host-side by re-requesting a redraw when
-/// [`Self::pending_frames`] is nonzero after a take.
+/// rate. The gate must not count frames across windows: a frame nobody takes (a
+/// window with no host window) would then suppress every other window's wake.
 ///
-/// A take of a slot the host has already been handed is free: the presenter
-/// still gets the frame (its `Arc::ptr_eq` skip needs it) but the counter does
-/// not move, because that frame is not pending anything. Counting those takes
-/// let `taken_seq` run ahead of `published_seq` — every caret-blink redraw did
-/// one — and from then on `prev == taken` was false for a publish that had
-/// nothing pending, so its wake was dropped and the pixels waited for the next
-/// repaint the guest made on its own (measured on Notepad: two of five typed
-/// characters reached the screen 200-270 ms late). The gate compares
-/// `taken >= prev` for the same reason: a counter that has run ahead means the
-/// host is idle, never that it has work left.
+/// The `taken` flag and the slot share one lock, so a publish landing after the
+/// host's take always sees `taken` and wakes.
 pub struct PresentChannel {
     inner: Mutex<ChannelInner>,
     published_seq: AtomicU64,
-    taken_seq: AtomicU64,
     /// Incremented once per HWND when its first frame is published, so the
     /// host presenter knows to re-run window reconciliation without polling.
     first_frame_rev: AtomicU64,
@@ -341,14 +334,26 @@ pub struct PresentChannel {
     /// synced at guest mutation sites via `WinApiState::sync_window_mirror`,
     /// read by the host accessors that must never block on the big lock.
     pub(crate) window_mirror: Mutex<window_mirror::WindowMirror>,
+    /// Minimize / maximize / restore requests the host has not applied yet.
+    show_requests: Mutex<Vec<(crate::handles::Hwnd, HostShow)>>,
+    /// The `IDC_*` id of the cursor the guest last selected.
+    cursor_id: std::sync::atomic::AtomicU32,
+}
+
+/// A show state the guest gave one of its top-level windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostShow {
+    Minimized,
+    Maximized,
+    Restored,
+    /// Not a show state: the user is dragging the window by a caption the guest
+    /// draws, until the button is released.
+    Moving,
 }
 
 /// One latest-wins slot: the frame and whether the host has been handed it.
 ///
-/// The flag is what keeps [`PresentChannel::taken_seq`] a count of *pending*
-/// frames drained rather than of take calls. A repeat take is normal — the
-/// presenter re-reads the slot on every redraw, and most redraws (a caret
-/// blink, a coalesced request) carry no new publish — so it is free.
+/// The flag is the wake gate: see [`PresentChannel`].
 struct LatestFrame {
     frame: SurfaceFrame,
     taken: bool,
@@ -378,6 +383,9 @@ struct ChannelInner {
     /// the guest thread, read by the host presenter to pick that window's
     /// present backend; dropped with the window.
     gpu_class: foldhash::HashSet<crate::handles::Hwnd>,
+    /// Windows another process's adopted window covers: their own frames are
+    /// behind it and stay unpublished (see [`peer_windows`]).
+    covered: foldhash::HashSet<crate::handles::Hwnd>,
     /// Presenter-side present wall-time accumulators (written by the host
     /// presenter, read by the profile dump).
     present_ns: u128,
@@ -395,15 +403,17 @@ impl PresentChannel {
                 z_rev: 0,
                 windows_rev: 0,
                 gpu_class: foldhash::HashSet::new(),
+                covered: foldhash::HashSet::new(),
                 present_ns: 0,
                 present_ns_last: 0,
             }),
             published_seq: AtomicU64::new(0),
-            taken_seq: AtomicU64::new(0),
             first_frame_rev: AtomicU64::new(0),
             present_enqueued: AtomicU64::new(0),
             capture: stream::CapturePipeline::new(),
             window_mirror: Mutex::new(window_mirror::WindowMirror::default()),
+            show_requests: Mutex::default(),
+            cursor_id: std::sync::atomic::AtomicU32::new(32512),
         }
     }
 
@@ -437,6 +447,35 @@ impl PresentChannel {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .replace(windows, focus, capture, menu_dirty, cursor_hidden);
+    }
+
+    /// Queue a show-state change for the host window of `window`.
+    pub(crate) fn push_show_request(&self, window: crate::handles::Hwnd, show: HostShow) {
+        self.show_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((window, show));
+    }
+
+    /// Take the pending show-state changes, oldest first (host side).
+    #[must_use]
+    pub fn take_show_requests(&self) -> Vec<(crate::handles::Hwnd, HostShow)> {
+        std::mem::take(
+            &mut *self
+                .show_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    pub(crate) fn set_cursor_id(&self, id: u32) {
+        self.cursor_id.store(id, Ordering::Relaxed);
+    }
+
+    /// The `IDC_*` id of the cursor the guest last selected (host read).
+    #[must_use]
+    pub fn cursor_id(&self) -> u32 {
+        self.cursor_id.load(Ordering::Relaxed)
     }
 
     /// The guest's composed "hide the pointer" flag — host read only, a copy
@@ -613,33 +652,26 @@ impl PresentChannel {
 
     /// Publish `frame` into the latest-wins slot. Returns the displaced
     /// previous slot frame (the guest side may reclaim its buffer as a spare)
-    /// and whether the host must be woken (the gate: no earlier publish is
-    /// still waiting for a take).
+    /// and whether the host must be woken (the gate: this window's previous
+    /// frame is not still waiting for a take).
     pub(crate) fn publish_frame(
         &self,
         hwnd: crate::handles::Hwnd,
         frame: SurfaceFrame,
     ) -> (Option<SurfaceFrame>, bool) {
-        let prev = {
-            let mut inner = self.lock_inner();
-            inner
-                .latest
-                .insert(
-                    hwnd,
-                    LatestFrame {
-                        frame,
-                        taken: false,
-                    },
-                )
-                .map(|slot| slot.frame)
-        };
-        let is_first_for_hwnd = prev.is_none();
-        if is_first_for_hwnd {
+        let previous = self.lock_inner().latest.insert(
+            hwnd,
+            LatestFrame {
+                frame,
+                taken: false,
+            },
+        );
+        if previous.is_none() {
             self.first_frame_rev.fetch_add(1, Ordering::Release);
         }
-        let prev_seq = self.published_seq.fetch_add(1, Ordering::Relaxed);
-        let taken_seq = self.taken_seq.load(Ordering::Relaxed);
-        (prev, is_first_for_hwnd || taken_seq >= prev_seq)
+        self.published_seq.fetch_add(1, Ordering::Relaxed);
+        let wake = previous.as_ref().is_none_or(|slot| slot.taken);
+        (previous.map(|slot| slot.frame), wake)
     }
 
     /// Whether at least one frame has been published for `hwnd`.
@@ -654,37 +686,36 @@ impl PresentChannel {
         self.first_frame_rev.load(Ordering::Acquire)
     }
 
-    /// Take the latest frame for `hwnd`, if any — the presenter's per-frame
-    /// read path. A frame the host has not been handed yet bumps the take
-    /// counter, so the publish gate sees the drain; re-reading the same frame
-    /// (most redraws) leaves it alone.
+    /// Total frames published so far, across every window.
     #[must_use]
-    pub fn take_frame(&self, hwnd: crate::handles::Hwnd) -> Option<SurfaceFrame> {
-        let (frame, first_take) = {
-            let mut inner = self.lock_inner();
-            match inner.latest.get_mut(&hwnd) {
-                Some(slot) => {
-                    let first_take = !slot.taken;
-                    slot.taken = true;
-                    (Some(slot.frame.clone()), first_take)
-                }
-                None => (None, false),
-            }
-        };
-        if first_take {
-            self.taken_seq.fetch_add(1, Ordering::Relaxed);
-        }
-        frame
+    pub fn published_frames(&self) -> u64 {
+        self.published_seq.load(Ordering::Relaxed)
     }
 
-    /// Frames published but not yet taken (saturating). The host presenter
-    /// re-requests a redraw when this is nonzero after a take — closing the
-    /// publish-between-take-and-redraw race the wake gate opens.
+    /// Take the latest frame for `hwnd`, if any — the presenter's per-frame
+    /// read path. Re-reading the same frame (most redraws) is normal.
     #[must_use]
-    pub fn pending_frames(&self) -> u64 {
-        self.published_seq
-            .load(Ordering::Relaxed)
-            .saturating_sub(self.taken_seq.load(Ordering::Relaxed))
+    pub fn take_frame(&self, hwnd: crate::handles::Hwnd) -> Option<SurfaceFrame> {
+        let mut inner = self.lock_inner();
+        let slot = inner.latest.get_mut(&hwnd)?;
+        slot.taken = true;
+        Some(slot.frame.clone())
+    }
+
+    /// Take the freshest published frame across every window — the host
+    /// capture path (`--screenshot`). The publishing window is not necessarily
+    /// the first window a guest creates (a Qt app creates helper windows
+    /// first), so the capture cannot name an HWND; the newest generation is
+    /// the frame the guest published last.
+    #[must_use]
+    pub fn take_latest_frame(&self) -> Option<SurfaceFrame> {
+        let mut inner = self.lock_inner();
+        let slot = inner
+            .latest
+            .values_mut()
+            .max_by_key(|slot| slot.frame.generation)?;
+        slot.taken = true;
+        Some(slot.frame.clone())
     }
 
     /// Recycle a superseded presented buffer into the spare pool (host side).
@@ -761,6 +792,21 @@ impl PresentChannel {
         inner.gpu_class.remove(&window);
     }
 
+    /// Set whether another process's window covers `window`.
+    pub(crate) fn set_covered(&self, window: crate::handles::Hwnd, covered: bool) {
+        let mut inner = self.lock_inner();
+        if covered {
+            inner.covered.insert(window);
+        } else {
+            inner.covered.remove(&window);
+        }
+    }
+
+    /// Whether another process's window covers `window`.
+    fn is_covered(&self, window: crate::handles::Hwnd) -> bool {
+        self.lock_inner().covered.contains(&window)
+    }
+
     /// Whether [`Self::mark_gpu_class`] was called for `window`.
     #[must_use]
     pub fn is_gpu_class(&self, window: crate::handles::Hwnd) -> bool {
@@ -808,6 +854,10 @@ pub(crate) fn next_stream_generation() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The host callback a publish fires, shared with the processes whose windows
+/// this one shows.
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 pub struct PresentState {
     /// Persistent composite surface per HWND (scratch buffer for accumulating blits).
     ///
@@ -828,7 +878,7 @@ pub struct PresentState {
     /// presenter never locks `WinApiState` per frame (ADR-0003).
     pub(crate) channel: Arc<PresentChannel>,
     /// Optional wake callback for the host presenter.
-    pub wake: Option<Box<dyn Fn() + Send>>,
+    pub wake: Option<WakeCallback>,
     /// 0RGB background color per published HWND — the owning window's
     /// class-brush color, recorded by the erase machinery so the presenter
     /// can clear its surface with it (see [`SurfaceFrame::background_color`]).
@@ -844,6 +894,9 @@ pub struct PresentState {
     /// console-echo + IDOK fallback so no guest ever hangs. Mirrors `wake`:
     /// the host stores the callback here and the winapi layer invokes it.
     pub message_box_bridge: Option<MessageBoxBridge>,
+    /// Optional host alert for `TaskDialogIndirect`; without one the guest's
+    /// own `comctl32` builds the dialog.
+    pub task_dialog_bridge: Option<TaskDialogBridge>,
     /// Optional host open/save file-panel bridge, registered by the GUI
     /// presenter via `GuestHandle::set_file_dialog_bridge`.
     ///
@@ -935,6 +988,10 @@ impl std::fmt::Debug for PresentState {
                 &self.message_box_bridge.is_some(),
             )
             .field(
+                "task_dialog_bridge_is_set",
+                &self.task_dialog_bridge.is_some(),
+            )
+            .field(
                 "file_dialog_bridge_is_set",
                 &self.file_dialog_bridge.is_some(),
             )
@@ -971,6 +1028,7 @@ impl PresentState {
             wake: None,
             background_colors: foldhash::HashMap::new(),
             message_box_bridge: None,
+            task_dialog_bridge: None,
             file_dialog_bridge: None,
             record: None,
             frames_published: 0,
@@ -1406,10 +1464,13 @@ impl PresentState {
         {
             self.channel.store_spare(hwnd, reclaimed_pixels);
         }
+        if self.channel.is_covered(hwnd) || peer_windows::publish(hwnd, &channel_frame) {
+            return;
+        }
         // Mirror the frame into the host channel (latest-wins slot) and decide
-        // the wake. The gate fires only when the host has drained every
-        // earlier publish (the presenter's in-flight redraw drains the latest
-        // slot anyway); the displaced channel slot's buffer is reclaimed as a
+        // the wake. The gate fires only when the host has taken this
+        // window's previous frame (a redraw in flight takes the latest slot
+        // anyway); the displaced channel slot's buffer is reclaimed as a
         // spare when nothing holds it. The published insert above happens
         // BEFORE this wake — a presenter taking on the wake always sees the
         // fresh frame.
