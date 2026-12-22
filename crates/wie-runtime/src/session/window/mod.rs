@@ -981,7 +981,7 @@ impl GuestHandle {
             // erase fills the reallocated surface before the guest paints.
             // Mirrors the SetWindowPlacement show path (both flags, cb38299) —
             // a bare WM_PAINT leaves the unpainted area black.
-            window.invalidated = true;
+            window.invalidate();
             window.flags.insert(WindowFlags::ERASE_BACKGROUND);
         }
         // Invalidate the whole descendant subtree (children, grandchildren —
@@ -1003,7 +1003,7 @@ impl GuestHandle {
         }
         for w in window_state.windows.iter_mut() {
             if descendants.contains(&w.handle) {
-                w.invalidated = true;
+                w.invalidate();
             }
         }
         // This mutates geometry OUTSIDE any handler's `finish()` (it runs on
