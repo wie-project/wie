@@ -694,7 +694,14 @@ impl super::RuntimeSession {
         }
         t_phase = phase("host-facts", t_phase);
 
-        let fake_api_entries = collect_stub_entries(&iat_entries, &soft_apis);
+        // Stubs are planted once, here. A guest that resolves such a name later
+        // (`GetProcAddress`, a delay load, a guest DLL's import) has to find a
+        // slot with its stub in it, not one the host answers.
+        let mut stubbed = Vec::new();
+        for (library, name) in crate::guest_stubs::stubbed_exports() {
+            stubbed.push(resolve_import_fake_va(library, name, 0, &mut soft_apis)?.1);
+        }
+        let fake_api_entries = collect_stub_entries(&iat_entries, stubbed, &soft_apis);
 
         wie_winapi::port::apply_pe_section_protects(
             engine.as_mut(),
