@@ -12,8 +12,12 @@
 // every intermediate offset would obscure the PE layout. Bounds are checked via
 // `get` / `read_mem` failure, not panic-free arithmetic at every step.
 
+use std::collections::HashMap;
+use std::hash::BuildHasher as _;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+
 /// One entry in the `.pdata` section.  12 bytes.  4-byte aligned.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeFunction {
     /// RVA of the function start (relative to image base).
     pub begin_address: u32,
@@ -246,19 +250,37 @@ pub fn lookup_function_entry(
 /// Parse `.pdata` section bytes into a sorted `Vec<RuntimeFunction>`.
 /// Returns an empty vec if the section is empty or malformed.
 pub fn parse_pdata(bytes: &[u8]) -> Vec<RuntimeFunction> {
-    let count = bytes.len() / RuntimeFunction::SIZE;
-    let mut entries = Vec::with_capacity(count);
-    for i in 0..count {
-        if let Some(e) = RuntimeFunction::from_bytes(bytes, i * RuntimeFunction::SIZE) {
-            // Skip null sentinel entries (padding at end of .pdata section).
-            if e.begin_address == 0 && e.end_address == 0 && e.unwind_data == 0 {
-                continue;
-            }
-            entries.push(e);
-        }
-    }
-    // .pdata is sorted by the linker — already in begin_address order.
+    let mut entries = Vec::with_capacity(bytes.len() / RuntimeFunction::SIZE);
+    entries.extend(pdata_entries(bytes));
     entries
+}
+
+/// The entries of a `.pdata` section, which the linker sorted.
+fn pdata_entries(bytes: &[u8]) -> impl Iterator<Item = RuntimeFunction> + '_ {
+    bytes
+        .chunks_exact(RuntimeFunction::SIZE)
+        .filter_map(|entry| RuntimeFunction::from_bytes(entry, 0))
+        // Skip null sentinel entries (padding at end of .pdata section).
+        .filter(|e| e.begin_address != 0 || e.end_address != 0 || e.unwind_data != 0)
+}
+
+/// [`parse_pdata`], or the table another guest process has from the same bytes:
+/// an Electron app starts seven processes from one executable whose table is
+/// 7 MB.
+fn shared_pdata(bytes: &[u8]) -> Arc<Vec<RuntimeFunction>> {
+    static TABLES: LazyLock<Mutex<HashMap<u64, Weak<Vec<RuntimeFunction>>>>> =
+        LazyLock::new(Mutex::default);
+    let key = foldhash::quality::FixedState::default().hash_one(bytes);
+    let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(table) = tables.get(&key).and_then(Weak::upgrade)
+        && table.iter().copied().eq(pdata_entries(bytes))
+    {
+        return table;
+    }
+    let table = Arc::new(parse_pdata(bytes));
+    tables.retain(|_, table| table.strong_count() != 0);
+    let _collided = tables.insert(key, Arc::downgrade(&table));
+    table
 }
 
 /// Parse and register the `.pdata` table of one mapped image.
@@ -284,7 +306,7 @@ pub fn install_image_unwind_table(
     let Some(raw) = pe_bytes.get(off..off.saturating_add(raw_len)) else {
         return;
     };
-    let entries = parse_pdata(raw);
+    let entries = shared_pdata(raw);
     if !entries.is_empty() {
         state
             .scheduler()
@@ -373,3 +395,23 @@ pub use dwarf::LandingPadMatch;
 pub use unwind::{
     MemRead, ReadError, find_cleanup_landing_pad, find_landing_pad_ex, virtual_unwind,
 };
+
+#[cfg(test)]
+mod shared_table_tests {
+    use super::*;
+
+    #[test]
+    fn equal_sections_share_one_table_while_it_is_in_use() {
+        let mut bytes = vec![0_u8; 3 * RuntimeFunction::SIZE];
+        for (at, byte) in bytes[..24].iter_mut().enumerate() {
+            *byte = at as u8 | 0x40;
+        }
+        let first = shared_pdata(&bytes);
+        assert_eq!(first.len(), 2, "without the padding");
+        assert!(Arc::ptr_eq(&first, &shared_pdata(&bytes)));
+        bytes[0] ^= 1;
+        let other = shared_pdata(&bytes);
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_ne!(first[0], other[0]);
+    }
+}

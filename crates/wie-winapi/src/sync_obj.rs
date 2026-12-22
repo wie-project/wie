@@ -176,8 +176,8 @@ pub struct SyncState {
     pub(crate) stop_signal: wie_cpu::StopSignal,
     /// Per-module function tables (image_base → sorted Vec of RuntimeFunction).
     /// Used by `RtlLookupFunctionEntry` to find unwind info for a given RIP.
-    /// Seeded by the runtime at session init (`parse_pdata`).
-    pub function_tables: HashMap<u64, Vec<crate::exception::RuntimeFunction>>,
+    /// An image's table is shared with the other guest processes that run it.
+    pub function_tables: HashMap<u64, Arc<Vec<crate::exception::RuntimeFunction>>>,
     /// Tables added at run time by `RtlAddFunctionTable`, keyed by the
     /// `RUNTIME_FUNCTION` array the guest passed so `RtlDeleteFunctionTable`
     /// can find and unregister exactly what that call contributed.
@@ -794,7 +794,7 @@ impl SyncState {
     pub fn install_function_table(
         &mut self,
         image_base: u64,
-        entries: Vec<crate::exception::RuntimeFunction>,
+        entries: Arc<Vec<crate::exception::RuntimeFunction>>,
     ) {
         self.function_tables.insert(image_base, entries);
     }

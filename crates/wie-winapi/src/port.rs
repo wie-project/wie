@@ -508,7 +508,11 @@ impl<'a> Scheduler<'a> {
     }
 
     /// Register the unwind tables of one mapped image.
-    pub fn install_function_table(&mut self, image_base: u64, entries: Vec<RuntimeFunction>) {
+    pub fn install_function_table(
+        &mut self,
+        image_base: u64,
+        entries: std::sync::Arc<Vec<RuntimeFunction>>,
+    ) {
         self.inner.install_function_table(image_base, entries);
     }
 }
