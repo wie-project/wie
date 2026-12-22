@@ -634,3 +634,155 @@ fn missing_result_buffer_cancels() {
     assert_eq!(result.return_value, 0);
     assert_eq!(extended_error(&mut engine, &mut state), CDERR_NONE);
 }
+
+// ── IFileOpenDialog ─────────────────────────────────────────────────────
+
+const OUT_VA: u64 = 0xD000;
+const GUID_VA: u64 = 0xD100;
+/// `CLSID_FileOpenDialog` and `IID_IFileOpenDialog` as they lie in memory.
+const CLSID_OPEN: [u8; 16] = [
+    0x9C, 0x5A, 0x1C, 0xDC, 0x8A, 0xE8, 0xDE, 0x4D, 0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7,
+];
+const IID_OPEN: [u8; 16] = [
+    0x88, 0x72, 0x7C, 0xD5, 0xAD, 0xD4, 0x68, 0x47, 0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60,
+];
+
+/// Call vtable slot `slot` of the COM object at `object`, through the address
+/// its vtable holds.
+fn call_com(
+    engine: &mut IcedCpu,
+    state: &mut WinApiState,
+    object: u64,
+    slot: u8,
+    args: [u64; 3],
+) -> anyhow::Result<u64> {
+    let vtable = crate::guest_memory::read_u64(engine, object).expect("vtable pointer");
+    let entry =
+        crate::guest_memory::read_u64(engine, vtable + u64::from(slot) * 8).expect("vtable slot");
+    let (iface, slot) = crate::fake_va::decode_ext_com(entry).expect("an extended COM address");
+    let name = crate::fake_va::ext_com_method_name(iface, slot).expect("a named interface");
+    engine.write_rcx(object).ok();
+    engine.write_rdx(args[0]).ok();
+    engine.write_r8(args[1]).ok();
+    engine.write_r9(args[2]).ok();
+    let mut ctx = HandlerContext::new(engine, test_environment(), state);
+    crate::comdlg32::dispatch(&mut ctx, &name)
+        .map(|result| result.expect("the slot belongs to comdlg32").return_value)
+}
+
+/// `FileOpenDialog` with `options`, shown once with the panel answering `pick`;
+/// the `HRESULT` of `Show` and the dialog object.
+fn show_open_dialog(
+    engine: &mut IcedCpu,
+    state: &mut WinApiState,
+    options: u64,
+    pick: Option<Vec<PathBuf>>,
+) -> (u64, u64, FileDialogRequest) {
+    register_panel(state, pick);
+    let read_out =
+        |engine: &mut IcedCpu| crate::guest_memory::read_u64(engine, OUT_VA).expect("out pointer");
+    engine.mem_write(GUID_VA, &CLSID_OPEN).expect("clsid");
+    engine
+        .mem_write(GUID_VA + 16, &crate::host_com::IID_ICLASSFACTORY)
+        .expect("iid");
+    engine.write_rcx(GUID_VA).ok();
+    engine.write_rdx(GUID_VA + 16).ok();
+    engine.write_r8(OUT_VA).ok();
+    let result = crate::comdlg32::dispatch(
+        &mut HandlerContext::new(engine, test_environment(), state),
+        "DllGetClassObject",
+    );
+    assert_eq!(result.expect("dispatch").expect("served").return_value, 0);
+    let factory = read_out(engine);
+    engine.mem_write(GUID_VA, &IID_OPEN).expect("iid");
+    let created = call_com(engine, state, factory, 3, [0, GUID_VA, OUT_VA]);
+    assert_eq!(created.expect("CreateInstance"), 0);
+    let dialog = read_out(engine);
+    assert_eq!(
+        call_com(engine, state, dialog, 9, [options, 0, 0]).expect("SetOptions"),
+        0
+    );
+
+    let parked = call_com(engine, state, dialog, 3, [0; 3]).expect_err("Show parks the guest");
+    let Some(WinApiControlSignal::FileDialogBridgeRequested { request }) = parked.downcast_ref()
+    else {
+        panic!("expected a file-dialog bridge request");
+    };
+    let request = request.clone();
+    let picked = state
+        .present()
+        .file_dialog_bridge
+        .as_ref()
+        .and_then(|bridge| bridge(&request));
+    state
+        .window_state()
+        .pending_native_file_dialog
+        .as_mut()
+        .expect("pending panel recorded")
+        .pick = picked;
+    let shown = call_com(engine, state, dialog, 3, [0; 3]).expect("the re-entry completes");
+    (shown, dialog, request)
+}
+
+/// `GetResult` then `GetDisplayName(SIGDN_FILESYSPATH)`.
+fn picked_path(engine: &mut IcedCpu, state: &mut WinApiState, dialog: u64) -> String {
+    let read_out =
+        |engine: &mut IcedCpu| crate::guest_memory::read_u64(engine, OUT_VA).expect("out pointer");
+    assert_eq!(
+        call_com(engine, state, dialog, 20, [OUT_VA, 0, 0]).expect("GetResult"),
+        0
+    );
+    let item = read_out(engine);
+    let named = call_com(engine, state, item, 5, [0x8005_8000, OUT_VA, 0]);
+    assert_eq!(named.expect("GetDisplayName"), 0);
+    let text = read_out(engine);
+    crate::guest_string::read_utf16_lossy(engine, text, 260).expect("path text")
+}
+
+#[test]
+fn com_open_dialog_returns_the_picked_file_as_a_shell_item() {
+    let (root, _volumes, mut state) = state_with_bottle("com-file");
+    let mut engine = test_engine();
+    let file = root.join("drive_c").join("Games").join("doom.wad");
+    std::fs::write(&file, b"wad").expect("create the picked file");
+    let (shown, dialog, request) = show_open_dialog(&mut engine, &mut state, 0, Some(vec![file]));
+    assert_eq!(shown, 0);
+    assert!(!request.pick_folders && !request.is_save);
+    assert_eq!(
+        picked_path(&mut engine, &mut state, dialog),
+        r"C:\Games\doom.wad"
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A folder outside the bottle becomes drive `D:`; a second one has no drive.
+#[test]
+fn com_open_dialog_mounts_an_outside_folder_once() {
+    let (root, _volumes, mut state) = state_with_bottle("com-folder");
+    let mut engine = test_engine();
+    let (first, second) = (root.join("first"), root.join("second"));
+    std::fs::create_dir_all(&first).expect("create a folder");
+    std::fs::create_dir_all(&second).expect("create a folder");
+    let pick_folders = 0x20;
+    let (shown, dialog, request) =
+        show_open_dialog(&mut engine, &mut state, pick_folders, Some(vec![first]));
+    assert_eq!(shown, 0);
+    assert!(request.pick_folders);
+    assert_eq!(picked_path(&mut engine, &mut state, dialog), r"D:\");
+    let (shown, _, _) = show_open_dialog(&mut engine, &mut state, pick_folders, Some(vec![second]));
+    assert_eq!(shown, 0x8000_4005, "E_FAIL, not a wrong path");
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn com_open_dialog_reports_a_cancel() {
+    let (root, _volumes, mut state) = state_with_bottle("com-cancel");
+    let mut engine = test_engine();
+    let (shown, dialog, _) = show_open_dialog(&mut engine, &mut state, 0, None);
+    assert_eq!(shown, 0x8007_04C7);
+    assert_eq!(
+        call_com(&mut engine, &mut state, dialog, 20, [OUT_VA, 0, 0]).expect("GetResult"),
+        0x8000_FFFF
+    );
+    std::fs::remove_dir_all(root).ok();
+}

@@ -107,7 +107,7 @@ fn request_paint_fires_the_stored_wake() {
     });
     let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = Arc::clone(&fired);
-    state.present().wake = Some(Box::new(move || {
+    state.present().wake = Some(std::sync::Arc::new(move || {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     }));
 
@@ -284,5 +284,74 @@ fn synthesize_wm_paint_selects_visible_invalidated_windows() {
             .find(|window| window.handle.as_u64() == child)
             .is_some_and(|window| !window.invalidated),
         "the synthesized window's invalidation is consumed"
+    );
+}
+
+/// Qt's `handleWmPaint` drops a WM_PAINT whose `GetUpdateRect(hwnd, NULL,
+/// FALSE)` is FALSE. The synthesizer consumes `invalidated` before dispatch,
+/// so the update region must survive until `BeginPaint` validates it.
+#[test]
+fn get_update_rect_reports_the_pending_paint_until_begin_paint() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    state.window_state().message_queue_idle_policy = MessageQueueIdlePolicy::YieldOnIdle;
+    let hwnd = 0x6610_0401_u64;
+    state.window_state().windows.push(WindowRecord {
+        handle: crate::handles::Hwnd::from(hwnd),
+        visible: true,
+        invalidated: true,
+        width: 200,
+        height: 100,
+        ..Default::default()
+    });
+
+    write_regs(&mut engine, 0x3000, 0, 0, 0, 0x3000);
+    crate::user32::handle_get_message_a(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("GetMessageA must deliver the synthesized WM_PAINT");
+
+    let get_update_rect = |engine: &mut IcedCpu, state: &mut WinApiState| {
+        write_regs(engine, hwnd, 0x3100, 0, 0, 0x3000);
+        let result = crate::user32::stubs::handle_get_update_rect(&mut HandlerContext::new(
+            engine,
+            test_environment(),
+            state,
+        ))
+        .expect("GetUpdateRect");
+        let mut rect = [0_u8; 16];
+        engine.mem_read(0x3100, &mut rect).expect("read RECT");
+        let right = i32::from_le_bytes(rect[8..12].try_into().expect("4 bytes"));
+        let bottom = i32::from_le_bytes(rect[12..16].try_into().expect("4 bytes"));
+        (result.return_value, right, bottom)
+    };
+
+    let (pending, right, bottom) = get_update_rect(&mut engine, &mut state);
+    assert_eq!(
+        pending, 1,
+        "the dispatched WM_PAINT still has an update region"
+    );
+    assert_eq!(
+        (right, bottom),
+        crate::user32::window_client_size(&mut state, hwnd),
+        "the update rect is the whole client area"
+    );
+
+    write_regs(&mut engine, hwnd, 0x3200, 0, 0, 0x3000);
+    crate::user32::handle_begin_paint(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("BeginPaint");
+
+    let (pending, right, bottom) = get_update_rect(&mut engine, &mut state);
+    assert_eq!(pending, 0, "BeginPaint validated the update region");
+    assert_eq!(
+        (right, bottom),
+        (0, 0),
+        "an empty rect when nothing is pending"
     );
 }

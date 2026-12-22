@@ -1115,3 +1115,34 @@ fn test_track_popup_menu_ex_selects_nothing() {
         0
     );
 }
+
+/// The system menu is one menu per window: a state the guest sets is still
+/// there at the next call, and it goes away with the window.
+#[test]
+fn test_get_system_menu_is_the_same_menu_each_time() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let hwnd = 0x100;
+    state.window_state().windows.push(crate::WindowRecord {
+        handle: crate::handles::Hwnd::from(hwnd),
+        ..Default::default()
+    });
+    let mut call = |state: &mut WinApiState, name: &str, args: [u64; 3]| {
+        write_regs(&mut engine, args[0], args[1], args[2], 0, STACK_TOP);
+        dispatch_user32(&mut engine, state, name)
+    };
+    let menu = call(&mut state, "GetSystemMenu", [hwnd, 0, 0]);
+    assert_ne!(menu, 0);
+    let (sc_close, grayed) = (0xF060, 1);
+    assert_eq!(
+        call(&mut state, "GetMenuState", [menu, sc_close, 0]) & grayed,
+        0
+    );
+    call(&mut state, "EnableMenuItem", [menu, sc_close, grayed]);
+    assert_eq!(call(&mut state, "GetSystemMenu", [hwnd, 0, 0]), menu);
+    assert_ne!(
+        call(&mut state, "GetMenuState", [menu, sc_close, 0]) & grayed,
+        0
+    );
+    assert_eq!(call(&mut state, "GetSystemMenu", [0xDEAD, 0, 0]), 0);
+}
