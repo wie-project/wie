@@ -127,6 +127,11 @@ pub struct SyncState {
     /// wake a parked peer: reaching the table through `shared_winapi` would put
     /// every release behind the one mutex the read-modify-write no longer needs.
     pub cs_waiters: SrwWaitersHandle,
+    /// Threads in `WaitOnAddress`.
+    pub address_waiters: AddressWaiters,
+    /// The registration of each thread about to park in `WaitOnAddress`, by TID
+    /// (same stash rule as [`Self::multi_wait`]).
+    pub address_wait: HashMap<u32, Arc<AddressWait>>,
     /// The guest lock each blocked thread (keyed by TID) is waiting for.
     pub(crate) lock_waits: HashMap<u32, LockWait>,
     /// Condition-variable wait queues keyed by guest `CONDITION_VARIABLE*` VA.
@@ -173,8 +178,8 @@ pub struct SyncState {
     pub(crate) exit_owner: Option<(u32, Instant)>,
     /// Code of an `ExitProcess` called by a worker, for the primary to report.
     pub(crate) exit_code: Option<u32>,
-    /// Threads currently inside a guest quantum.
-    pub(crate) guest_running: Arc<AtomicUsize>,
+    /// See [`QuantumGate`].
+    pub(crate) quantum_gate: Arc<QuantumGate>,
     /// Asks every CPU engine to leave guest code at its next checkpoint. Set
     /// while the process exit waits for the other threads; see
     /// [`wie_cpu::StopSignal`].
@@ -260,6 +265,8 @@ impl SyncState {
             objects: HashMap::new(),
             thread_cpu: HashMap::new(),
             cs_waiters: SrwWaitersHandle::default(),
+            address_waiters: AddressWaiters::default(),
+            address_wait: HashMap::default(),
             lock_waits: HashMap::new(),
             cv_waiters: HashMap::new(),
             cv_pending: HashMap::new(),
@@ -275,7 +282,7 @@ impl SyncState {
             own_process: None,
             exit_owner: None,
             exit_code: None,
-            guest_running: Arc::new(AtomicUsize::new(0)),
+            quantum_gate: Arc::default(),
             stop_signal: wie_cpu::StopSignal::new(),
             function_tables: HashMap::new(),
             dynamic_function_tables: HashMap::new(),
@@ -665,6 +672,7 @@ impl SyncState {
     /// long ago it was claimed.
     pub(crate) fn claim_exit(&mut self, tid: u32) -> Duration {
         let (_, since) = *self.exit_owner.get_or_insert((tid, Instant::now()));
+        self.quantum_gate.close();
         since.elapsed()
     }
 
@@ -683,6 +691,8 @@ impl SyncState {
     /// Record the exit code a worker passed to `ExitProcess`.
     pub fn set_exit_code(&mut self, code: u32) {
         self.exit_code.get_or_insert(code);
+        // The primary has to see it before its next quantum.
+        self.quantum_gate.close();
     }
 
     /// The exit code a worker passed to `ExitProcess`, or another process to
@@ -692,10 +702,10 @@ impl SyncState {
         self.exit_code.or_else(|| self.killed_with())
     }
 
-    /// Counter of threads inside a guest quantum.
+    /// The gate every guest quantum passes.
     #[must_use]
-    pub fn guest_running(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.guest_running)
+    pub fn quantum_gate(&self) -> Arc<QuantumGate> {
+        Arc::clone(&self.quantum_gate)
     }
 
     /// The signal the CPU engines poll to leave guest code (the runtime installs
@@ -730,7 +740,8 @@ impl SyncState {
     /// process object belongs to another process, which outlives this one: its
     /// waiters are only woken, to notice that they are dying.
     pub fn wake_all_waiters(&mut self) {
-        self.cs_waiters.notify_all();
+        self.cs_waiters.close();
+        self.address_waiters.wake_everyone();
         for queue in self.cv_waiters.values() {
             queue.wake_all();
         }
@@ -780,6 +791,11 @@ impl SyncState {
     /// Take the pending `WaitForMultipleObjects` request for `tid`.
     pub fn take_multi_wait(&mut self, tid: u32) -> Option<MultiWaitRequest> {
         self.multi_wait.remove(&tid)
+    }
+
+    /// Take the `WaitOnAddress` registration `tid` parks on.
+    pub fn take_address_wait(&mut self, tid: u32) -> Option<Arc<AddressWait>> {
+        self.address_wait.remove(&tid)
     }
 
     /// Take the pending `MsgWaitForMultipleObjects(Ex)` request for `tid`.
@@ -1841,162 +1857,276 @@ pub struct PendingCvWait {
     pub timed_out: bool,
 }
 
+/// What lets a thread enter guest code without the WinAPI lock, and still lets
+/// the thread that exits the process stop all the others.
+///
+/// The entering thread counts itself, then looks at `closed`; the exiting one
+/// closes, then looks at the count. Whichever comes second sees the other, so
+/// no thread slips into guest code behind the exit's back.
 #[derive(Debug, Default)]
-struct CvWaitState {
-    waiters: usize,
-    pending_single_wakes: usize,
-    broadcast_gen: u64,
+pub struct QuantumGate {
+    running: AtomicUsize,
+    closed: AtomicBool,
 }
 
-/// Host condvar queue for one guest `CONDITION_VARIABLE*`.
+impl QuantumGate {
+    /// Count the calling thread as inside guest code, until the pass is dropped.
+    #[must_use]
+    pub fn enter(self: Arc<Self>) -> QuantumPass {
+        self.running.fetch_add(1, Ordering::SeqCst);
+        QuantumPass(self)
+    }
+
+    /// Whether the process is ending: a thread that wants to enter
+    /// guest code must ask the shared state, under its lock, whether it may.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Threads inside a guest quantum.
+    pub(crate) fn running(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// One thread inside guest code; see [`QuantumGate`].
+#[derive(Debug)]
+pub struct QuantumPass(Arc<QuantumGate>);
+
+impl QuantumPass {
+    /// [`QuantumGate::is_closed`] of the gate this thread passed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
+impl Drop for QuantumPass {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Host wait queue for one guest `CONDITION_VARIABLE*` or `WaitOnAddress` address.
 ///
 /// Lost-wakeup safe: callers register (`enter()`) while still holding the
 /// WinAPI lock (atomically with releasing the guest CS/SRW lock), then park
 /// (`wait()`) outside the WinAPI lock.
+///
+/// A wake-up picks its thread when it happens, the longest waiting first. A
+/// count of wake-ups that any waiter may take is not enough: a thread that
+/// starts to wait afterwards would take one, and the thread it was for sleeps on.
 #[derive(Debug, Default)]
 pub struct CvWaitQueue {
-    state: Mutex<CvWaitState>,
-    cv: Condvar,
+    waiters: Mutex<CvWaiters>,
+}
+
+#[derive(Debug, Default)]
+struct CvWaiters {
+    next_ticket: u64,
+    /// In order of arrival.
+    list: Vec<CvWaiter>,
+}
+
+#[derive(Debug)]
+struct CvWaiter {
+    ticket: u64,
+    woken: bool,
+    /// Only ever used with [`CvWaitQueue::waiters`].
+    signal: Arc<Condvar>,
 }
 
 impl CvWaitQueue {
-    /// Register one waiter before releasing the WinAPI lock. Returns the
-    /// broadcast generation to pass into [`Self::wait`].
+    /// Register one waiter before releasing the WinAPI lock. Returns the ticket
+    /// to pass into [`Self::wait`].
     #[must_use]
     pub fn enter(&self) -> u64 {
-        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        g.waiters = g.waiters.saturating_add(1);
-        g.broadcast_gen
+        let mut waiters = self.waiters();
+        let ticket = waiters.next_ticket;
+        waiters.next_ticket = ticket.wrapping_add(1);
+        waiters.list.push(CvWaiter {
+            ticket,
+            woken: false,
+            signal: Arc::new(Condvar::new()),
+        });
+        ticket
     }
 
-    /// Wake one currently-waiting thread (`WakeConditionVariable`).
+    /// Wake the longest waiting thread (`WakeConditionVariable`).
     pub fn wake_one(&self) {
-        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if g.waiters > g.pending_single_wakes {
-            g.pending_single_wakes = g.pending_single_wakes.saturating_add(1);
-            self.cv.notify_one();
+        let mut waiters = self.waiters();
+        if let Some(waiter) = waiters.list.iter_mut().find(|waiter| !waiter.woken) {
+            waiter.woken = true;
+            waiter.signal.notify_one();
         }
     }
 
-    /// Wake all currently-waiting threads (`WakeAllConditionVariable`).
+    /// Wake every thread waiting now (`WakeAllConditionVariable`).
     pub fn wake_all(&self) {
-        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        g.broadcast_gen = g.broadcast_gen.wrapping_add(1);
-        g.pending_single_wakes = 0;
-        self.cv.notify_all();
+        for waiter in &mut self.waiters().list {
+            waiter.woken = true;
+            waiter.signal.notify_one();
+        }
     }
 
     /// Block outside the WinAPI lock until woken by `Wake[All]ConditionVariable`,
     /// `timeout_ms` elapses, or `poll_dying()` returns `true`; it is asked at
-    /// least every `slice`.
+    /// least every `slice`. Ends the registration [`Self::enter`] made.
     ///
     /// Returns `true` if woken by a signal, `false` on timeout or teardown.
     pub fn wait(
         &self,
-        observed_gen: u64,
+        ticket: u64,
+        timeout_ms: u32,
+        slice: Duration,
+        poll_dying: impl FnMut() -> bool,
+    ) -> bool {
+        self.block(ticket, timeout_ms, slice, poll_dying);
+        self.leave(ticket)
+    }
+
+    /// End a registration; returns whether a wake-up was for it. One that comes
+    /// just after the time ran out still counts: no other thread will get it.
+    fn leave(&self, ticket: u64) -> bool {
+        let mut waiters = self.waiters();
+        let place = waiters
+            .list
+            .iter()
+            .position(|waiter| waiter.ticket == ticket);
+        place.is_some_and(|place| waiters.list.remove(place).woken)
+    }
+
+    /// Whether no thread is registered.
+    fn is_idle(&self) -> bool {
+        self.waiters().list.is_empty()
+    }
+
+    fn block(
+        &self,
+        ticket: u64,
         timeout_ms: u32,
         slice: Duration,
         mut poll_dying: impl FnMut() -> bool,
-    ) -> bool {
+    ) {
         let deadline = (timeout_ms != INFINITE)
             .then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
-        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // The signal of a waiter nobody has woken yet.
+        let sleeping = |waiters: &CvWaiters| {
+            waiters
+                .list
+                .iter()
+                .find(|waiter| waiter.ticket == ticket && !waiter.woken)
+                .map(|waiter| Arc::clone(&waiter.signal))
+        };
         loop {
-            if g.broadcast_gen != observed_gen {
-                g.waiters = g.waiters.saturating_sub(1);
-                return true;
+            // Asked with no lock held: it may lock the WinAPI mutex.
+            if sleeping(&self.waiters()).is_none() || poll_dying() {
+                return;
             }
-            if g.pending_single_wakes > 0 {
-                g.pending_single_wakes -= 1;
-                g.waiters = g.waiters.saturating_sub(1);
-                return true;
+            let left = deadline.map_or(slice, |end| {
+                end.saturating_duration_since(Instant::now()).min(slice)
+            });
+            if left.is_zero() {
+                return;
             }
-            // Drop the inner mutex before calling `poll_dying` (which may
-            // lock the WinAPI mutex) to keep lock ordering strictly one-way.
-            drop(g);
-            if poll_dying() {
-                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                g.waiters = g.waiters.saturating_sub(1);
-                return false;
-            }
-            let left = match deadline {
-                Some(end) => {
-                    let now = Instant::now();
-                    if now >= end {
-                        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        g.waiters = g.waiters.saturating_sub(1);
-                        return false;
-                    }
-                    (end - now).min(slice)
-                }
-                None => slice,
+            let waiters = self.waiters();
+            let Some(signal) = sleeping(&waiters) else {
+                return;
             };
-            g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if g.broadcast_gen != observed_gen || g.pending_single_wakes > 0 {
-                continue;
-            }
-            let (next_g, _) = self
-                .cv
-                .wait_timeout(g, left)
-                .unwrap_or_else(|e| e.into_inner());
-            g = next_g;
+            drop(
+                signal
+                    .wait_timeout(waiters, left)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
         }
+    }
+
+    fn waiters(&self) -> std::sync::MutexGuard<'_, CvWaiters> {
+        self.waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
-/// Wait queue for one guest critical section VA.
-#[derive(Debug)]
+/// Wait queue for one guest lock (critical section or SRW lock).
+///
+/// A wake-up that finds nobody asleep is kept for the next thread that parks, so
+/// a release between a thread's failed attempt and its park is not lost. One is
+/// enough: a thread that was woken takes the lock with the waiters mark on, and
+/// its own release wakes the next.
+#[derive(Debug, Default)]
 pub struct CsWaitQueue {
-    /// Mutex for condvar (no extra state).
-    pub lock: Mutex<()>,
-    /// Signaled on Leave when unlocked.
-    pub cv: Condvar,
+    state: Mutex<LockWake>,
+    cv: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct LockWake {
+    /// A release nobody has consumed yet.
+    released: bool,
+    /// The process is going away: nobody parks here any more.
+    closed: bool,
 }
 
 impl CsWaitQueue {
-    /// Park until Leave notifies, or a short timeout (lost-wakeup safe).
-    ///
-    /// Callers **must** retry `EnterCriticalSection` after this returns. Never
-    /// wait forever without a timeout: Leave may notify before we reach
-    /// `wait_timeout` (classic lost wakeup under process-lock serialization).
-    pub fn wait_ms(&self, timeout_ms: u64) {
-        let Ok(guard) = self.lock.lock() else {
-            return;
-        };
-        drop(
-            self.cv
-                .wait_timeout(guard, Duration::from_millis(timeout_ms.max(1))),
-        );
-    }
-
-    /// Preferred park for contended CS: short exponential backoff yielding,
-    /// then a brief condvar wait.
-    ///
-    /// Was a fixed 16× `yield_now` spin before the condvar wait, which burns
-    /// CPU under contention with many host threads. Modern schedulers punish
-    /// long yield spins; a bounded backoff (2, 4, 8 yields) covers the "peer
-    /// unlocks immediately" case without the same cost, then falls through
-    /// to `wait_ms(1)` for genuine contention.
-    pub fn park_brief(&self) {
-        for iters in [2_u32, 4, 8] {
-            for _ in 0..iters {
-                std::thread::yield_now();
+    /// Wait for a release, at most `limit`. Returns whether one came (or the
+    /// process is going away); the caller retries the lock either way.
+    pub fn park(&self, limit: Duration) -> bool {
+        let mut state = self.state();
+        let deadline = Instant::now() + limit;
+        loop {
+            if state.closed {
+                return true;
             }
-            // No cheap ownership signal to break early; the yields simply give
-            // the current CS owner a scheduling slot to Leave. If they haven't
-            // released after 14 yields (2+4+8), fall through to condvar wait.
+            if std::mem::take(&mut state.released) {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self
+                .cv
+                .wait_timeout(state, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
-        self.wait_ms(1);
     }
 
-    /// Wake one waiter after Leave unlocks the CS.
+    /// Give the owner a few scheduling slots to release the lock before this
+    /// thread sleeps: most guest locks are held for less than a sleep costs.
+    pub fn spin(&self) -> bool {
+        for _ in 0..14 {
+            std::thread::yield_now();
+            let mut state = self.state();
+            if state.closed || std::mem::take(&mut state.released) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Wake one waiter after a release.
     pub fn notify_one(&self) {
+        self.state().released = true;
         self.cv.notify_one();
     }
 
-    /// Wake all waiters (process dying / teardown).
-    pub fn notify_all(&self) {
+    /// Wake all waiters for good (process teardown).
+    fn close(&self) {
+        self.state().closed = true;
         self.cv.notify_all();
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, LockWake> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -2011,24 +2141,33 @@ impl CsWaitQueue {
 /// [`Arc`] stays the identity of its address for the whole session.
 #[derive(Debug, Clone, Default)]
 pub struct SrwWaitersHandle {
-    inner: Arc<Mutex<HashMap<u64, Arc<CsWaitQueue>>>>,
+    inner: Arc<Mutex<LockQueues>>,
+}
+
+#[derive(Debug, Default)]
+struct LockQueues {
+    by_va: HashMap<u64, Arc<CsWaitQueue>>,
+    /// Set at teardown: a queue made after it starts closed.
+    closed: bool,
 }
 
 impl SrwWaitersHandle {
     /// The queue for guest VA `va`, created on first use.
     pub fn queue(&self, va: u64) -> Arc<CsWaitQueue> {
         let mut queues = self.queues();
-        Arc::clone(queues.entry(va).or_insert_with(|| {
-            Arc::new(CsWaitQueue {
-                lock: Mutex::new(()),
-                cv: Condvar::new(),
-            })
+        let closed = queues.closed;
+        Arc::clone(queues.by_va.entry(va).or_insert_with(|| {
+            let queue = CsWaitQueue::default();
+            if closed {
+                queue.close();
+            }
+            Arc::new(queue)
         }))
     }
 
     /// The queue for `va`, if a thread has ever parked on it.
     pub fn get(&self, va: u64) -> Option<Arc<CsWaitQueue>> {
-        self.queues().get(&va).map(Arc::clone)
+        self.queues().by_va.get(&va).map(Arc::clone)
     }
 
     /// Wake one waiter parked on `va` — a release that freed the word.
@@ -2038,21 +2177,159 @@ impl SrwWaitersHandle {
         }
     }
 
-    /// Wake every waiter on every queue (process teardown).
-    pub fn notify_all(&self) {
-        let queues = self.queues();
-        for queue in queues.values() {
-            queue.notify_all();
+    /// Wake every waiter on every queue, for good (process teardown).
+    pub fn close(&self) {
+        let mut queues = self.queues();
+        queues.closed = true;
+        for queue in queues.by_va.values() {
+            queue.close();
         }
     }
 
     /// Lock the table, treating a poisoned mutex as usable: the map is a table
     /// of `Arc`s, never a partially-updated invariant a panic could break.
-    fn queues(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<CsWaitQueue>>> {
+    fn queues(&self) -> std::sync::MutexGuard<'_, LockQueues> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// The threads in `WaitOnAddress`, by the guest address they wait on.
+///
+/// A waiter registers *before* it compares the value, and a waker looks for
+/// waiters *after* the guest stored the new one, so one of the two always sees
+/// the other. An address leaves the table with its last waiter: guests wait on
+/// stack addresses, and there is no end to those.
+#[derive(Debug, Clone, Default)]
+pub struct AddressWaiters {
+    by_va: Arc<Mutex<HashMap<u64, Arc<CvWaitQueue>>>>,
+}
+
+/// One registered `WaitOnAddress`; dropping it takes the thread off the table.
+#[derive(Debug)]
+pub struct AddressWait {
+    waiters: AddressWaiters,
+    queue: Arc<CvWaitQueue>,
+    va: u64,
+    ticket: u64,
+}
+
+impl AddressWaiters {
+    /// Register the calling thread as a waiter on `va`.
+    #[must_use]
+    pub fn enter(&self, va: u64) -> AddressWait {
+        let mut by_va = self.table();
+        let queue = Arc::clone(by_va.entry(va).or_default());
+        AddressWait {
+            waiters: self.clone(),
+            ticket: queue.enter(),
+            queue,
+            va,
+        }
+    }
+
+    /// `WakeByAddressSingle` / `WakeByAddressAll`.
+    pub fn wake(&self, va: u64, all: bool) {
+        let Some(queue) = self.table().get(&va).map(Arc::clone) else {
+            return;
+        };
+        if all {
+            queue.wake_all();
+        } else {
+            queue.wake_one();
+        }
+    }
+
+    /// Wake every waiter (process teardown).
+    pub fn wake_everyone(&self) {
+        for queue in self.table().values() {
+            queue.wake_all();
+        }
+    }
+
+    fn table(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<CvWaitQueue>>> {
+        self.by_va
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl AddressWait {
+    /// Block until a wake-up, for at most `timeout_ms`. Returns `false` when the
+    /// time ran out or `stop` said so; it is asked at least every `slice`.
+    pub fn wait(&self, timeout_ms: u32, slice: Duration, stop: impl FnMut() -> bool) -> bool {
+        self.queue.block(self.ticket, timeout_ms, slice, stop);
+        self.queue.leave(self.ticket)
+    }
+}
+
+impl Drop for AddressWait {
+    fn drop(&mut self) {
+        let mut by_va = self.waiters.table();
+        let _woken = self.queue.leave(self.ticket);
+        if self.queue.is_idle() {
+            by_va.remove(&self.va);
+        }
+    }
+}
+
+// ── RTL_CRITICAL_SECTION.LockCount ─────────────────────────────────────────
+//
+// `LockCount` alone says who may own a critical section, and every change of it
+// is one atomic step: the guest's stubs take and free an uncontended section
+// themselves (`guest_stubs`), at the same time as these handlers run.
+// `RecursionCount` and `OwningThread` belong to the thread that holds it.
+
+/// `LockCount` of a free critical section.
+pub const CS_FREE: i32 = -1;
+/// `LockCount` of a held one nobody waits for.
+pub const CS_HELD: i32 = 0;
+/// `LockCount` of a held one with a thread parked on it. Its owner comes to the
+/// host to release it, like the owner of a [`SRW_WAITERS_BIT`] word.
+pub const CS_CONTENDED: i32 = 1;
+
+/// Take the critical section whose `LockCount` is at `lock_count_va`. `false`
+/// when it is held, by whomever: recursion is the caller's to check first.
+pub(crate) fn cs_try_acquire(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    lock_count_va: u64,
+    attempt: LockAttempt,
+) -> anyhow::Result<bool> {
+    let (taken, mark) = match attempt {
+        LockAttempt::Once => (CS_HELD, false),
+        LockAttempt::Park { waited: false } => (CS_HELD, true),
+        LockAttempt::Park { waited: true } => (CS_CONTENDED, true),
+    };
+    let acquired = engine.mem_atomic_i32(lock_count_va, &mut |count| {
+        let mut current = count.load(Ordering::Acquire);
+        loop {
+            let next = if current < CS_HELD {
+                taken
+            } else if mark && current == CS_HELD {
+                CS_CONTENDED
+            } else {
+                return 0;
+            };
+            match count.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return i32::from(current < CS_HELD),
+                Err(seen) => current = seen,
+            }
+        }
+    })?;
+    Ok(acquired != 0)
+}
+
+/// Free the critical section whose `LockCount` is at `lock_count_va`; `true`
+/// when a thread is parked on it.
+pub(crate) fn cs_release(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    lock_count_va: u64,
+) -> anyhow::Result<bool> {
+    let before = engine.mem_atomic_i32(lock_count_va, &mut |count| {
+        count.swap(CS_FREE, Ordering::AcqRel)
+    })?;
+    Ok(before > CS_HELD)
 }
 
 // ── SRWLOCK words ──────────────────────────────────────────────────────────
@@ -2092,9 +2369,9 @@ pub const SRW_SHARED_BIT: u64 = 1;
 /// it fails on a marked word. A free word never carries it.
 pub const SRW_WAITERS_BIT: u64 = 1 << 63;
 
-/// What a thread does when it does not get an SRW lock at once.
+/// What a thread does when it does not get a lock at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SrwAttempt {
+pub(crate) enum LockAttempt {
     /// It gives up (`TryAcquire*`), and leaves the word as it was.
     Once,
     /// It parks, so a refusal marks the word with [`SRW_WAITERS_BIT`].
@@ -2105,7 +2382,7 @@ pub(crate) enum SrwAttempt {
     Park { waited: bool },
 }
 
-impl SrwAttempt {
+impl LockAttempt {
     /// The mark a word gets when this attempt takes the lock.
     const fn taken(self) -> u64 {
         match self {
@@ -2210,7 +2487,7 @@ pub(crate) fn srw_try_acquire_exclusive(
     engine: &mut dyn wie_cpu::CpuEngine,
     lock_va: u64,
     owner: u64,
-    attempt: SrwAttempt,
+    attempt: LockAttempt,
 ) -> anyhow::Result<bool> {
     // The word stores `owner` verbatim, so an odd owner would be read back as a
     // shared hold by [`srw_try_acquire_shared`] and by the release paths. TIDs
@@ -2244,7 +2521,7 @@ pub(crate) fn srw_try_acquire_shared(
     engine: &mut dyn wie_cpu::CpuEngine,
     lock_va: u64,
     owner: u64,
-    attempt: SrwAttempt,
+    attempt: LockAttempt,
 ) -> anyhow::Result<bool> {
     if lock_va == 0 {
         return Ok(true);
@@ -2342,7 +2619,7 @@ pub fn try_acquire_srw_exclusive_fast(
     lock_va: u64,
     _waiters: &SrwWaitersHandle,
 ) -> anyhow::Result<bool> {
-    srw_try_acquire_exclusive(engine, lock_va, u64::from(tid), SrwAttempt::Once)
+    srw_try_acquire_exclusive(engine, lock_va, u64::from(tid), LockAttempt::Once)
 }
 
 /// Acquire the SRW word at `lock_va` shared for guest thread `tid`, without the
@@ -2354,7 +2631,7 @@ pub fn try_acquire_srw_shared_fast(
     lock_va: u64,
     _waiters: &SrwWaitersHandle,
 ) -> anyhow::Result<bool> {
-    srw_try_acquire_shared(engine, lock_va, u64::from(tid), SrwAttempt::Once)
+    srw_try_acquire_shared(engine, lock_va, u64::from(tid), LockAttempt::Once)
 }
 
 /// Release the SRW word at `lock_va` from `tid`, waking one queued waiter.
@@ -3363,7 +3640,7 @@ mod srw_lock_tests {
 
         let parked = std::thread::spawn(move || {
             let started = Instant::now();
-            queue.wait_ms(5_000);
+            let _woken = queue.park(Duration::from_secs(5));
             started.elapsed()
         });
         // Let the peer reach the condvar wait: a token sent before it parks is a
@@ -3394,8 +3671,8 @@ mod srw_lock_tests {
     /// wait takes the lock with it, and a free word never has it.
     #[test]
     fn a_parked_thread_marks_the_srw_word_until_its_turn() {
-        const FIRST: SrwAttempt = SrwAttempt::Park { waited: false };
-        const AGAIN: SrwAttempt = SrwAttempt::Park { waited: true };
+        const FIRST: LockAttempt = LockAttempt::Park { waited: false };
+        const AGAIN: LockAttempt = LockAttempt::Park { waited: true };
         let (a, b) = (u64::from(OWNER_A), u64::from(OWNER_B));
         let mut engine = rw_engine();
         let engine = &mut engine;
@@ -3408,7 +3685,7 @@ mod srw_lock_tests {
             engine,
             LOCK_VA,
             b,
-            SrwAttempt::Once
+            LockAttempt::Once
         )));
         assert_eq!(read_word(engine), a, "a Try leaves no mark");
         assert!(!acquired(srw_try_acquire_shared(engine, LOCK_VA, b, FIRST)));

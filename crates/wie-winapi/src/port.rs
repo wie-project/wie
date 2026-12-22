@@ -206,10 +206,11 @@ pub use crate::state::{
 // state.
 pub use crate::state::pthread_return_trampoline_va;
 pub use crate::sync_obj::{
-    INFINITE, KernelHandle, KernelObject, MsgWaitRequest, MultiWaitRequest, PendingSpawn,
-    ProcessObject, SrwWaitersHandle, StartGate, ThreadObject, WAIT_FAILED, WAIT_OBJECT_0,
-    WAIT_TIMEOUT, WaitTarget, release_srw_exclusive_fast, release_srw_shared_fast,
-    try_acquire_srw_exclusive_fast, try_acquire_srw_shared_fast, wait_multiple, wait_multiple_step,
+    CsWaitQueue, INFINITE, KernelHandle, KernelObject, MsgWaitRequest, MultiWaitRequest,
+    PendingSpawn, ProcessObject, QuantumGate, QuantumPass, SrwWaitersHandle, StartGate,
+    ThreadObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitTarget, release_srw_exclusive_fast,
+    release_srw_shared_fast, try_acquire_srw_exclusive_fast, try_acquire_srw_shared_fast,
+    wait_multiple, wait_multiple_step,
 };
 pub use crate::thread::{
     GuestThread, PRIMARY_THREAD_ID, ThreadState, bind_current_tid, session_primary_tid,
@@ -378,10 +379,10 @@ impl<'a> Scheduler<'a> {
         self.inner.set_exit_code(code);
     }
 
-    /// Counter of threads inside a guest quantum.
+    /// The gate every guest quantum passes.
     #[must_use]
-    pub fn guest_running(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
-        self.inner.guest_running()
+    pub fn quantum_gate(&self) -> std::sync::Arc<crate::sync_obj::QuantumGate> {
+        self.inner.quantum_gate()
     }
 
     /// Wake every blocked waiter — CS queues and every waitable kernel object.
@@ -412,6 +413,14 @@ impl<'a> Scheduler<'a> {
     /// Take the pending `MsgWaitForMultipleObjects(Ex)` request for `tid`.
     pub fn take_msg_wait(&mut self, tid: u32) -> Option<crate::sync_obj::MsgWaitRequest> {
         self.inner.take_msg_wait(tid)
+    }
+
+    /// Take the `WaitOnAddress` registration `tid` parks on.
+    pub fn take_address_wait(
+        &mut self,
+        tid: u32,
+    ) -> Option<std::sync::Arc<crate::sync_obj::AddressWait>> {
+        self.inner.take_address_wait(tid)
     }
 
     /// Signal the event object at `handle`, if that handle is an event.
