@@ -2,6 +2,7 @@
 
 mod callback;
 pub(crate) mod child_spawn;
+pub use child_spawn::on_child_process;
 mod init;
 mod menu;
 mod profile;
@@ -13,7 +14,7 @@ pub(crate) mod xproc;
 
 pub use self::menu::MenuNode;
 pub use self::profile::RuntimeProfile;
-pub use self::window::GuestHandle;
+pub use self::window::{ChildFrame, GuestHandle};
 
 pub(crate) use self::types::{GuestStackPtr, GuestTid, GuestVa};
 
@@ -957,7 +958,7 @@ mod tests {
     // ── Host-window-on-first-frame contract ──────────────────────────────
 
     /// A fixed scratch address for the guest BITMAPINFO / `*ppvBits` slots,
-    /// far from the runtime layout's process heap (0x1_6000_0000) and stack.
+    /// far from the runtime layout's process heap (0x4_0000_0000) and stack.
     const SCRATCH_VA: u64 = 0x0000_0001_7000_0000;
     /// The test stack top: handlers read stack args at `rsp + 0x28…` and the
     /// dummy return address at `rsp`.
