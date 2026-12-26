@@ -202,6 +202,9 @@ pub struct ModuleState {
     /// loaded image must reach every existing thread, and every new thread must
     /// reach every loaded image (`gs:[0x58]` decode — see [`crate::tls`]).
     pub tls: crate::tls::TlsRegistry,
+    /// What `AddDllDirectory` added; its cookie is the index plus one, so a
+    /// removed one leaves its place empty.
+    pub(crate) dll_directories: Vec<Option<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +236,8 @@ pub struct ProcessState {
     /// `comctl32.dll` resolves to the side-by-side copy (see
     /// [`crate::dll_loader::resolve_process_dll_path`]).
     pub common_controls_v6: bool,
+    /// The program is of the console subsystem.
+    pub console_program: bool,
     pub error_mode: u32,
     /// Ctrl+C and who handles it.
     pub ctrl: crate::console::ctrl::CtrlState,
@@ -333,11 +338,21 @@ pub struct FileView {
     pub offset: u64,
     /// Length of the view in bytes.
     pub len: u64,
-    /// The view's bytes as the file last saw them. Write-back sends only the
-    /// bytes the guest changed since, so it never overwrites file data written
-    /// through a handle in the meantime. `None` for a view mapped without
-    /// `FILE_MAP_WRITE`: nothing in it ever goes back to the file.
-    pub snapshot: Option<Vec<u8>>,
+    /// Whose the view's bytes are.
+    pub bytes: ViewBytes,
+}
+
+/// What a [`FileView`] is made of.
+#[derive(Debug, Clone)]
+pub enum ViewBytes {
+    /// A copy nothing goes back to the file from (`FILE_MAP_COPY`).
+    Private,
+    /// A copy the guest may write through, with its bytes as the file last saw
+    /// them. Write-back sends only the bytes the guest changed since, so it never
+    /// overwrites file data written through a handle in the meantime.
+    Written(Vec<u8>),
+    /// Read-only pages that other views of the file may use too.
+    Shared(Arc<wie_cpu::SharedPages>),
 }
 
 /// One open guest file handle returned by `CreateFile*`.
@@ -602,4 +617,7 @@ pub struct RegistryKey {
 pub struct FlsSlot {
     /// Slot index.
     pub index: u32,
+    /// `PFLS_CALLBACK_FUNCTION`, or 0: called with a thread's value when that
+    /// thread ends.
+    pub callback: u64,
 }
