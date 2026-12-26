@@ -20,7 +20,6 @@ pub(crate) const WM_KEYUP: u32 = WinMsg::WM_KEYUP.as_u32();
 pub(crate) const WM_CHAR: u32 = WinMsg::WM_CHAR.as_u32();
 pub(crate) const WM_SYSKEYDOWN: u32 = WinMsg::WM_SYSKEYDOWN.as_u32();
 pub(crate) const WM_SYSKEYUP: u32 = WinMsg::WM_SYSKEYUP.as_u32();
-#[allow(dead_code)]
 pub(crate) const WM_SYSCHAR: u32 = WinMsg::WM_SYSCHAR.as_u32();
 
 /// Posted by the host menu bar (and control activation) with
@@ -217,7 +216,8 @@ fn virtual_key_of(code: winit::keyboard::KeyCode) -> u16 {
         Tab => 0x09,
         Enter => 0x0D,
         ShiftLeft | ShiftRight => 0x10,
-        ControlLeft | ControlRight => 0x11,
+        // Cmd is what a Mac user presses for the shortcuts Windows puts on Ctrl.
+        ControlLeft | ControlRight | SuperLeft | SuperRight => 0x11,
         AltLeft | AltRight => 0x12,
         Pause => 0x13,
         CapsLock => 0x14,
@@ -269,7 +269,6 @@ fn virtual_key_of(code: winit::keyboard::KeyCode) -> u16 {
         KeyX => 0x58,
         KeyY => 0x59,
         KeyZ => 0x5A,
-        SuperLeft | SuperRight => 0x5B,
         Numpad0 => 0x60,
         Numpad1 => 0x61,
         Numpad2 => 0x62,
@@ -328,15 +327,11 @@ fn virtual_key_of(code: winit::keyboard::KeyCode) -> u16 {
 /// [`scan_code_for_side`] is the same table `MapVirtualKey` answers from, so a
 /// guest comparing the two cannot see a disagreement.
 ///
-/// The repeat count stays 1 and bit 30 stays clear on a press: winit reports no
-/// auto-repeat flag and the guest key table is write-only from here, so a
-/// repeat is indistinguishable from a first press — which is what Windows sends
-/// for a first press. A release always carries bit 30, because a release always
-/// follows a key that was down.
+/// The repeat count stays 1 and bit 30 stays clear on a press; the caller adds
+/// [`PREVIOUS_DOWN`] to an auto-repeat. A release always carries bit 30, because
+/// a release always follows a key that was down.
 #[must_use]
 pub(crate) fn key_lparam(vk: u16, side: Side, pressed: bool) -> u64 {
-    /// The key was already down when this message was generated.
-    const PREVIOUS_DOWN: u64 = 1 << 30;
     /// 1 = key release, 0 = key press.
     const TRANSITION: u64 = 1 << 31;
     let (make, extended) = match scan_code_for_side(vk, side) {
@@ -353,14 +348,59 @@ pub(crate) fn key_lparam(vk: u16, side: Side, pressed: bool) -> u64 {
     lparam
 }
 
+/// Key message `lParam` bit: the key was already down (auto-repeat, release).
+pub(crate) const PREVIOUS_DOWN: u64 = 1 << 30;
+/// Key message `lParam` bit: Alt was held.
+pub(crate) const ALT_HELD: u64 = 1 << 29;
+
+/// The character Windows makes of `typed` while Ctrl is held: a control code
+/// for the letters and a few others, nothing for the rest.
+pub(crate) fn control_char(typed: char) -> Option<char> {
+    match typed {
+        'a'..='z' | 'A'..='Z' | '[' | '\\' | ']' => char::from_u32(u32::from(typed) & 0x1F),
+        '\r' => Some('\n'),
+        '\x08' => Some('\x7F'),
+        ' ' | '\t' | '\x1B' => Some(typed),
+        _ => None,
+    }
+}
+
+/// Whether Option + key typed a symbol the layout has nowhere else, as AltGr
+/// does on Windows (`{` or `@` on a French or German keyboard). Any other
+/// character means Option was Alt: `ƒ` is Alt+F.
+pub(crate) fn option_is_altgr(typed: &str, without_modifiers: Option<&str>) -> bool {
+    let mut chars = typed.chars();
+    matches!((chars.next(), chars.next()), (Some(c), None) if c.is_ascii_graphic() || c == '€')
+        && without_modifiers.is_none_or(|plain| !plain.eq_ignore_ascii_case(typed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        DOUBLE_CLICK_SLOP_PX, double_click_slop, key_lparam, logical_delta_to_physical,
-        physical_delta_to_logical, physical_to_logical, virt_key_and_side_from_physical,
+        DOUBLE_CLICK_SLOP_PX, control_char, double_click_slop, key_lparam,
+        logical_delta_to_physical, option_is_altgr, physical_delta_to_logical, physical_to_logical,
+        virt_key_and_side_from_physical,
     };
     use wie_runtime::Side;
     use winit::keyboard::{KeyCode, PhysicalKey};
+
+    /// Ctrl+C is 0x03, not the letter: an edit field would type a `c`.
+    #[test]
+    fn ctrl_turns_letters_into_control_codes() {
+        assert_eq!(control_char('c'), Some('\x03'));
+        assert_eq!(control_char('S'), Some('\x13'));
+        assert_eq!(control_char('\r'), Some('\n'));
+        assert_eq!(control_char('1'), None);
+    }
+
+    #[test]
+    fn option_is_alt_unless_it_types_a_symbol() {
+        assert!(!option_is_altgr("ƒ", Some("f")));
+        assert!(!option_is_altgr("\r", None));
+        assert!(!option_is_altgr("f", Some("F")));
+        assert!(option_is_altgr("{", Some("8")));
+        assert!(option_is_altgr("@", Some("l")));
+    }
 
     /// A press carries the scan code in bits 16-23 and nothing in bits 24-31
     /// for a plain key: `Y` is set-1 code 0x15.
