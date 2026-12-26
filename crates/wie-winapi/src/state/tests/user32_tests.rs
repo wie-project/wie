@@ -807,10 +807,10 @@ fn test_get_key_state_reports_mirrored_mouse_buttons() {
                 test_environment(),
                 &mut state
             )),
-            // 0x8000 and not 0x8001: the high-order bit is the pressed state,
+            // 0xFF80 and not 0xFF81: the high-order bit is the pressed state,
             // the low-order bit is the toggle state, and a mouse button has no
             // toggle.
-            0x8000
+            0xFF80
         );
     }
 
@@ -993,6 +993,82 @@ fn test_get_sys_color_3d_edge_colors() {
             expected
         );
     }
+}
+
+/// Qt asks for the left and right key of each modifier, never for `VK_CONTROL`.
+#[test]
+fn a_held_modifier_also_reads_as_its_left_key() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    for (pressed, expected) in [(true, 0xFF80), (false, 0)] {
+        state.present().channel.push_key_write(0x11, pressed);
+        write_regs(&mut engine, 0xA2, 0, 0, 0, STACK_TOP);
+        assert_return_value!(
+            user32::handle_get_key_state(&mut HandlerContext::new(
+                &mut engine,
+                test_environment(),
+                &mut state
+            )),
+            expected
+        );
+    }
+}
+
+/// `TranslateMessage` makes a character from a key press the guest has read, so
+/// a peek for characters must not find the one of a press still in the queue.
+#[test]
+fn a_character_is_not_there_before_its_key_press_is_read() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let tid = state.kernel.threads.current_tid();
+    for (message, word_parameter) in [
+        (user32::WM_CHAR, 0x61),
+        (user32::WM_KEYDOWN, 0x0D),
+        (user32::WM_CHAR, 0x0D),
+    ] {
+        state
+            .lock_message_queue()
+            .queues
+            .queue_for(tid)
+            .push(crate::QueuedWindowMessage {
+                window_handle: crate::handles::Hwnd::from(0x1234_u64),
+                message,
+                word_parameter,
+                long_parameter: 0,
+                time: 0,
+                point_x: 0,
+                point_y: 0,
+            });
+    }
+    let mut peek = |minimum: u32, maximum: u32| {
+        write_regs(
+            &mut engine,
+            0x4000,
+            0,
+            u64::from(minimum),
+            u64::from(maximum),
+            STACK_TOP,
+        );
+        engine
+            .mem_write(STACK_TOP + 0x28, &1_u64.to_le_bytes())
+            .expect("write PM_REMOVE");
+        user32::handle_peek_message_a(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("PeekMessage")
+        .return_value
+    };
+    let char_range = (user32::WM_CHAR, user32::WM_CHAR);
+    assert_eq!(
+        peek(char_range.0, char_range.1),
+        1,
+        "the character of a read key"
+    );
+    assert_eq!(peek(char_range.0, char_range.1), 0, "Enter is not read yet");
+    assert_eq!(peek(user32::WM_KEYDOWN, user32::WM_KEYDOWN), 1);
+    assert_eq!(peek(char_range.0, char_range.1), 1, "now it is");
 }
 
 #[test]
@@ -1937,7 +2013,7 @@ fn test_get_key_state_lags_behind_unread_messages() {
     state
         .post_message(crate::handles::Hwnd::NULL, WM_KEYUP, VK_CONTROL, 0)
         .expect("post");
-    assert_eq!(held(&mut state), 0x8000);
+    assert_eq!(held(&mut state), 0xFF80);
     let tid = state.kernel.threads.current_tid();
     state.lock_message_queue().queues.pop_back(tid);
     assert_eq!(held(&mut state), 0);

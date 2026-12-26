@@ -67,12 +67,25 @@ fn dispatch_set_window_placement(
     write_regs(engine, hwnd, placement_va, 0, 0, 0);
     let id = crate::resolve_winapi_id("user32.dll", "SetWindowPlacement")
         .expect("SetWindowPlacement must resolve to a WinApiId");
-    let dispatch_result = crate::dispatch_winapi_id(
+    let error = match crate::dispatch_winapi_id(
         &mut HandlerContext::new(engine, test_environment(), state),
         id,
-    )
-    .expect("SetWindowPlacement must dispatch");
-    dispatch_result.return_value
+    ) {
+        Ok(dispatched) => return dispatched.return_value,
+        Err(error) => error,
+    };
+    // A window with a guest WndProc is told first; answer each message it gets.
+    let Some(crate::WinApiControlSignal::GuestCallbackRequested { request }) =
+        error.downcast_ref::<crate::WinApiControlSignal>()
+    else {
+        panic!("SetWindowPlacement must dispatch: {error}");
+    };
+    let mut answered = Some(*request);
+    while let Some(request) = answered {
+        answered = user32::callback_follow_up(state, engine, request.outer_return, 0)
+            .expect("the next message");
+    }
+    1
 }
 
 #[test]

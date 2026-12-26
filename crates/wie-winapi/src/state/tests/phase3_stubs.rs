@@ -51,7 +51,7 @@ fn test_winmm_no_device_paths() {
         ),
         0
     );
-    // MIDI has no driver: every operation fails with MMSYSERR_NODRIVER (97).
+    // MIDI has no driver: every operation fails with MMSYSERR_NODRIVER (6).
     assert_eq!(
         dispatch_named!(
             winmm::dispatch_winmm_extra,
@@ -59,7 +59,7 @@ fn test_winmm_no_device_paths() {
             &mut state,
             "midiOutGetDevCapsA"
         ),
-        97
+        6
     );
     assert_eq!(
         dispatch_named!(
@@ -68,7 +68,7 @@ fn test_winmm_no_device_paths() {
             &mut state,
             "midiStreamOpen"
         ),
-        97
+        6
     );
     assert_eq!(
         dispatch_named!(
@@ -77,7 +77,7 @@ fn test_winmm_no_device_paths() {
             &mut state,
             "waveInOpen"
         ),
-        97
+        6
     );
     // Timer period toggles are accepted no-ops.
     assert_eq!(
@@ -384,4 +384,78 @@ fn test_winhttp_handle_lifecycle() {
         ),
         0
     );
+}
+
+/// Each `Add…Ace` call writes its own type, and the one without flags reads the
+/// mask one argument earlier.
+#[test]
+fn access_aces_are_written_with_their_type_and_mask() {
+    const ACL_VA: u64 = 0x5000;
+    const SID_VA: u64 = 0x5100;
+    const MASK: u64 = 0x1F_01FF;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    // S-1-1-0, everyone.
+    engine
+        .mem_write(SID_VA, &[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+        .expect("SID");
+    write_regs(&mut engine, ACL_VA, 128, 2, 0, 0);
+    assert_eq!(
+        dispatch_named!(
+            advapi32::dispatch_advapi32_extra,
+            &mut engine,
+            &mut state,
+            "InitializeAcl"
+        ),
+        1
+    );
+    engine
+        .mem_write(STACK_TOP + 0x28, &SID_VA.to_le_bytes())
+        .expect("fifth argument");
+    // ACL header, then ACEs of 8 + 12 bytes.
+    let cases = [
+        ("AddAccessAllowedAce", [MASK, SID_VA], [0, 0]),
+        ("AddAccessAllowedAceEx", [3, MASK], [0, 3]),
+        ("AddAccessDeniedAceEx", [3, MASK], [1, 3]),
+    ];
+    for (index, (name, [third, fourth], header)) in (0_u64..).zip(cases) {
+        write_regs(&mut engine, ACL_VA, 2, third, fourth, 0);
+        assert_eq!(
+            dispatch_named!(
+                advapi32::dispatch_advapi32_extra,
+                &mut engine,
+                &mut state,
+                name
+            ),
+            1,
+            "{name}"
+        );
+        let mut ace = [0_u8; 8];
+        engine
+            .mem_read(ACL_VA + 8 + index * 20, &mut ace)
+            .expect("ACE");
+        assert_eq!(ace[..2], header, "{name}");
+        assert_eq!(ace[4..], (MASK as u32).to_le_bytes(), "{name}");
+    }
+}
+
+/// A dialog of a Qt program ended the session on the first of these.
+#[test]
+fn imm32_answers_that_no_ime_is_there() {
+    const VK_PROCESSKEY: u64 = 0xE5;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    for (name, expected) in [
+        ("ImmAssociateContextEx", 1),
+        ("ImmDisableIME", 1),
+        ("ImmGetDefaultIMEWnd", 0),
+        ("ImmGetVirtualKey", VK_PROCESSKEY),
+    ] {
+        write_regs(&mut engine, 0, 0, 0, 0, 0);
+        assert_eq!(
+            dispatch_named!(imm32::dispatch_imm32, &mut engine, &mut state, name),
+            expected,
+            "{name}"
+        );
+    }
 }
