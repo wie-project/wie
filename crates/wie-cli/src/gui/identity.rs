@@ -5,19 +5,15 @@
 //! `wie run` presents a guest app in macOS chrome instead of a Windows shell,
 //! so this module carries that identity across the same way:
 //!
-//! * **window title** — [`GuiIdentity::title_for`] prefixes the guest's
-//!   own caption with the extracted name (`DOOM Retro — <caption>`), because
-//!   the caption is the guest's document/window text and dropping it would
-//!   lose information the guest deliberately published;
+//! * **menu bar** — the app menu carries the extracted name (`app/chrome.rs`);
+//! * **window title** — the guest's own caption, or the name for a window
+//!   without one ([`GuiIdentity::title_for`]);
 //! * **Dock tile** — [`GuiIdentity::apply_dock_icon`] hands the decoded icon to
 //!   `-[NSApplication setApplicationIconImage:]`, the AppKit API for that
 //!   chrome. It works for an unbundled CLI: the process has a Dock tile (winit
 //!   runs a Regular-policy application), and the call replaces that tile's
-//!   image for the lifetime of the process. Nothing is persisted — there is no
-//!   bundle to write to — and the **menu-bar application name is not
-//!   controllable**: AppKit takes it from `CFBundleName`/the process name, and
-//!   `NSProcessInfo` has no setter. Renaming the first main-menu item is the
-//!   only lever and it belongs to `muda`, not here.
+//!   image for the lifetime of the process. Nothing is persisted: there is no
+//!   bundle to write to.
 //!
 //! `wie-pe` does the resource reading and DIB decoding. A PNG-compressed icon
 //! payload arrives still compressed and [`decode_png`] expands it here, in the
@@ -82,15 +78,11 @@ impl GuiIdentity {
         }
     }
 
-    /// The native title for a guest top-level window.
-    ///
-    /// The extracted name prefixes the guest caption — `DOOM Retro — <caption>`
-    /// — so the binary's identity is visible without hiding what the guest
-    /// wrote there. A caption that already contains the name (case-insensitive)
-    /// is left alone, which avoids `DOOM Retro — DOOM Retro` for apps that set
-    /// their own name as the title; an empty caption yields the name alone.
+    /// The native title for a guest top-level window: what the guest wrote, or
+    /// the name when it wrote nothing. The menu bar shows the name anyway.
     pub fn title_for(&self, guest_caption: &str) -> String {
-        window_title(&self.name, guest_caption)
+        let caption = guest_caption.trim();
+        if caption.is_empty() { self.name.trim() } else { caption }.to_owned()
     }
 
     /// Set the Dock tile image from the executable's icon.
@@ -170,23 +162,6 @@ impl GuiIdentity {
             }
         }
     }
-}
-
-/// The title rule for a guest window: see [`GuiIdentity::title_for`].
-#[must_use]
-pub fn window_title(app_name: &str, guest_caption: &str) -> String {
-    let name = app_name.trim();
-    let caption = guest_caption.trim();
-    if name.is_empty() {
-        return caption.to_owned();
-    }
-    if caption.is_empty() {
-        return name.to_owned();
-    }
-    if caption.to_lowercase().contains(&name.to_lowercase()) {
-        return caption.to_owned();
-    }
-    format!("{name} — {caption}")
 }
 
 /// An `NSImage` built from the decoded icon, with its backing rep kept so the
@@ -350,25 +325,14 @@ mod tests {
     }
 
     #[test]
-    fn window_title_prefixes_the_guest_caption() {
-        assert_eq!(
-            window_title("DOOM Retro", "Doom Retro - E1M1"),
-            "Doom Retro - E1M1",
-            "a caption that already names the app is left alone"
-        );
-        assert_eq!(
-            window_title("ReactOS Notepad", "Untitled - Notepad"),
-            "ReactOS Notepad — Untitled - Notepad"
-        );
-        assert_eq!(window_title("DOOM Retro", ""), "DOOM Retro");
-        assert_eq!(window_title("DOOM Retro", "   "), "DOOM Retro");
-        assert_eq!(window_title("", "Untitled"), "Untitled");
-        assert_eq!(window_title("  ", ""), "");
-        assert_eq!(
-            window_title("Editor", "editor — README.txt"),
-            "editor — README.txt",
-            "the name match is case-insensitive"
-        );
+    fn a_window_without_a_caption_shows_the_name() {
+        let identity = GuiIdentity {
+            name: "Notepad".to_owned(),
+            name_source: NameSource::ExeStem,
+            icon: None,
+        };
+        assert_eq!(identity.title_for("a.txt - Notepad"), "a.txt - Notepad");
+        assert_eq!(identity.title_for("  "), "Notepad");
     }
 
     #[test]
