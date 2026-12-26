@@ -1046,6 +1046,7 @@ fn test_edit_wm_mousewheel_scrolls() {
     assert_eq!(wheel_offset(&mut engine, &mut state, edit, -240), 2); // clamped
     // Back up: 2 − 3 → 0.
     assert_eq!(wheel_offset(&mut engine, &mut state, edit, 120), 0);
-    // A partial notch (60 delta units) is below the 120-unit line threshold.
-    assert_eq!(wheel_offset(&mut engine, &mut state, edit, -60), 0);
+    // Trackpad deltas add up: 20 units are half a line.
+    assert_eq!(wheel_offset(&mut engine, &mut state, edit, -20), 0);
+    assert_eq!(wheel_offset(&mut engine, &mut state, edit, -20), 1);
 }
