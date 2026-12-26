@@ -273,7 +273,7 @@ pub(crate) fn fontdb_weight_for(lf_weight: i32) -> u16 {
 /// which the engine makes exactly equal to the px scale); `lfHeight > 0`
 /// requests the CELL height (the em square, which is the same px scale in
 /// ab_glyph — the two collapse to one number); `lfHeight == 0` uses the
-/// 16 px default.
+/// 16 px default (at 96 DPI).
 ///
 /// The result is clamped to `1..=MAX_FONT_HEIGHT_PX`: a guest that leaves
 /// `LOGFONT.lfHeight` uninitialized (or picks it on purpose) can otherwise
@@ -282,7 +282,7 @@ pub(crate) fn fontdb_weight_for(lf_weight: i32) -> u16 {
 #[must_use]
 pub(crate) fn height_px_from_lf(lf_height: i32) -> i32 {
     if lf_height == 0 {
-        16
+        crate::dpi::scaled(16)
     } else {
         i32::try_from(lf_height.unsigned_abs())
             .unwrap_or(16)

@@ -566,19 +566,22 @@ impl DisplayMetrics {
         u64::try_from(self.height).unwrap_or(0)
     }
 
-    /// HORZSIZE: screen width in millimeters at the 96-dpi logical baseline
-    /// (`px * 25.4 / 96`, rounded half-up so the default 1920 keeps 508).
+    /// HORZSIZE: screen width in millimeters at the DPI of the session
+    /// (`px * 25.4 / dpi`, rounded half-up so the default 1920 keeps 508).
     pub fn width_mm(self) -> u64 {
-        let product = i64::from(self.width) * 254;
-        u64::try_from((product + 480) / 960).unwrap_or(0)
+        millimeters(self.width)
     }
 
-    /// VERTSIZE: screen height in millimeters at the 96-dpi logical baseline
+    /// VERTSIZE: screen height in millimeters at the DPI of the session
     /// (rounded half-up so the default 1080 keeps 286).
     pub fn height_mm(self) -> u64 {
-        let product = i64::from(self.height) * 254;
-        u64::try_from((product + 480) / 960).unwrap_or(0)
+        millimeters(self.height)
     }
+}
+
+fn millimeters(pixels: i32) -> u64 {
+    let (product, divisor) = (i64::from(pixels) * 254, i64::from(crate::dpi::dpi()) * 10);
+    u64::try_from((product + divisor / 2) / divisor).unwrap_or(0)
 }
 
 impl Default for DisplayMetrics {
