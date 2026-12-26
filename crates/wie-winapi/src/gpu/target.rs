@@ -2,7 +2,7 @@
 //! rotation, the depth texture that goes with each, and the CPU readback the
 //! consumers that need bytes use.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use safe_metal::iosurface::{self, IoSurface};
@@ -97,8 +97,11 @@ impl Completion {
     fn wait(&self, timeout: std::time::Duration) -> Option<usize> {
         let mut state = self.lock();
         let deadline = std::time::Instant::now() + timeout;
+        if state.started == 0 {
+            return None;
+        }
         loop {
-            if state.completed >= state.started && state.started > 0 {
+            if state.completed >= state.started {
                 // `newest` is `index + 1`, so `0` means no frame ever finished.
                 let index = usize::try_from(state.newest.checked_sub(1)?).ok()?;
                 return Some(index);
@@ -143,6 +146,9 @@ pub struct RenderTarget {
     renders: AtomicU64,
     /// The completion of the newest flushed frame.
     completion: Completion,
+    /// The slot a DXGI swap chain's guest draws into (`index + 1`, `0` = it has
+    /// drawn nothing yet). See [`Self::present_drawn`].
+    drawn: AtomicUsize,
     /// The last readback, tagged with the `renders` value it describes.
     cached_readback: Mutex<Option<(u64, Arc<Vec<u32>>)>>,
     /// The bound depth-stencil surface's guest VA whose contents the depth
@@ -215,6 +221,7 @@ impl RenderTarget {
             depth,
             renders: AtomicU64::new(0),
             completion: Completion::default(),
+            drawn: AtomicUsize::new(0),
             cached_readback: Mutex::new(None),
             depth_surface: AtomicU64::new(0),
             depth_initialized: (0..SURFACE_COUNT).map(|_| AtomicBool::new(false)).collect(),
@@ -272,6 +279,61 @@ impl RenderTarget {
     /// surface" true by construction.
     pub(crate) fn finish_frame(&self, index: Option<usize>) {
         self.completion.finish(index);
+    }
+
+    /// Note that a swap chain's guest draws its next frame into slot `index`.
+    pub(crate) fn note_drawn(&self, index: usize) {
+        self.drawn.store(index.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// `IDXGISwapChain::Present`: make what was drawn the newest frame.
+    ///
+    /// A D3D11 guest draws every frame into buffer 0, one submission per draw,
+    /// so the screen gets a copy: the buffer itself would show frames half
+    /// drawn. The copy is committed after the draws, on the same queue. Returns
+    /// whether there is a frame.
+    pub(crate) fn present_drawn(self: &Arc<Self>) -> Result<bool, String> {
+        let Some(source) = self.drawn.load(Ordering::Relaxed).checked_sub(1) else {
+            return Ok(false);
+        };
+        // Waiting for the frame before keeps the guest from running ahead of the
+        // GPU, as DXGI's frame latency limit does.
+        let shown = self.completion.wait(std::time::Duration::from_secs(2));
+        let spare = |index: &usize| *index != source && Some(*index) != shown;
+        let in_use = |index: &usize| {
+            let surface = self.surfaces.get(*index);
+            surface.is_some_and(|surface| surface.iosurface.is_in_use())
+        };
+        let Some(dest) = (0..SURFACE_COUNT)
+            .filter(spare)
+            .min_by_key(|index| in_use(index))
+        else {
+            return Ok(false);
+        };
+        let (Some(from), Some(to)) = (self.surface_texture(source), self.surface_texture(dest))
+        else {
+            return Ok(false);
+        };
+        let failed = |error: safe_metal::Error| format!("present copy: {error}");
+        let command_buffer = self.device.queue().command_buffer().map_err(failed)?;
+        let encoder = safe_metal::blit::begin(&command_buffer).map_err(failed)?;
+        let whole = safe_metal::blit::TextureRegion {
+            slice: 0,
+            mip: 0,
+            origin: [0; 3],
+            size: [self.width, self.height, 1],
+        };
+        encoder
+            .copy_region(from, &whole, to, 0, 0, [0; 3])
+            .map_err(failed)?;
+        drop(encoder);
+        let target = Arc::clone(self);
+        command_buffer.add_completed_handler(move |status| {
+            target.finish_frame(status.is_terminal().then_some(dest));
+        });
+        self.frame_started();
+        let _committed = command_buffer.commit();
+        Ok(true)
     }
 
     /// The newest frame's `IOSurface`, waiting for the GPU if it has not
@@ -350,6 +412,7 @@ impl RenderTarget {
             bytes.extend_from_slice(&pixel.to_le_bytes());
         }
         let stride = u32::try_from(width.saturating_mul(4)).unwrap_or(u32::MAX);
+        self.note_drawn(index);
         self.frame_started();
         let result = texture
             .replace_region(0, 0, 0, self.width, self.height, &bytes, stride)

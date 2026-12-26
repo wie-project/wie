@@ -338,6 +338,8 @@ const BYTES_PER_PIXEL: u32 = 4;
 const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x0000_0020;
 /// `DXGI_SWAP_EFFECT_DISCARD` — the effect every legacy swap chain is built on.
 const SWAP_EFFECT_DISCARD: u32 = 0;
+/// `DXGI_ALPHA_MODE_PREMULTIPLIED`: the alpha channel shows what is behind.
+const ALPHA_MODE_PREMULTIPLIED: u32 = 1;
 /// `DXGI_ALPHA_MODE_IGNORE`.
 const ALPHA_MODE_IGNORE: u32 = 3;
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`.
@@ -417,10 +419,14 @@ pub struct SwapChainRecord {
     pub device: u64,
     /// `Windowed` from the creation desc.
     pub windowed: bool,
+    /// `AlphaMode` from the creation desc.
+    pub alpha_mode: u32,
     /// `SetFullscreenState`'s current answer.
     pub fullscreen: bool,
     /// `Present` / `Present1` calls served since creation.
     pub present_count: u32,
+    /// When the last frame that waits for the display leaves it.
+    pub shown_until: Option<std::time::Instant>,
 }
 
 impl Default for SwapChainRecord {
@@ -433,8 +439,10 @@ impl Default for SwapChainRecord {
             hwnd: 0,
             device: 0,
             windowed: true,
+            alpha_mode: ALPHA_MODE_IGNORE,
             fullscreen: false,
             present_count: 0,
+            shown_until: None,
         }
     }
 }
@@ -512,6 +520,12 @@ impl DxgiState {
             Some(record) => std::mem::replace(&mut record.hwnd, hwnd) != hwnd,
             None => false,
         }
+    }
+
+    /// Drop the chain behind a DirectComposition surface that is gone.
+    pub(crate) fn forget_composition_surface(&mut self, surface: u64) {
+        self.swap_chains.remove(&surface);
+        self.swap_chain_targets.remove(&surface);
     }
 
     fn add_ref(&mut self, object: u64) -> u32 {
@@ -1271,8 +1285,10 @@ fn read_swap_chain_desc(
         hwnd: read_u64(&mut *ctx.engine, desc + SWAP_CHAIN_DESC_OUTPUT_WINDOW)?,
         device,
         windowed: read_u32(&mut *ctx.engine, desc + SWAP_CHAIN_DESC_WINDOWED)? != 0,
+        alpha_mode: ALPHA_MODE_IGNORE,
         fullscreen: false,
         present_count: 0,
+        shown_until: None,
     })
 }
 
@@ -1284,6 +1300,7 @@ fn read_swap_chain_desc1(ctx: &mut HandlerContext<'_>, desc: u64) -> Result<Swap
         height: read_u32(&mut *ctx.engine, desc + SWAP_CHAIN_DESC1_HEIGHT)?,
         format: read_u32(&mut *ctx.engine, desc + SWAP_CHAIN_DESC1_FORMAT)?,
         buffer_count: read_u32(&mut *ctx.engine, desc + SWAP_CHAIN_DESC1_BUFFER_COUNT)?,
+        alpha_mode: read_u32(&mut *ctx.engine, desc + SWAP_CHAIN_DESC1_ALPHA_MODE)?,
         ..SwapChainRecord::default()
     })
 }
@@ -1630,19 +1647,55 @@ pub(crate) fn publish_swap_chain_frame(state: &mut WinApiState, chain: u64) {
     let Some(target) = existing_target(state, chain) else {
         return;
     };
-    let hwnd = state
+    let (hwnd, alpha_mode) = state
         .dxgi()
         .swap_chains
         .get(&chain)
-        .map_or(0, |record| record.hwnd);
-    // Without a presented surface nothing has been rendered into the chain yet.
-    if hwnd == 0 || target.presented_surface().is_none() {
-        tracing::trace!(target: "wiegui", chain, hwnd, "DXGI: no frame to publish");
-        return;
+        .map_or((0, ALPHA_MODE_IGNORE), |record| {
+            (record.hwnd, record.alpha_mode)
+        });
+    match target.present_drawn() {
+        Ok(true) if hwnd != 0 => {}
+        // Nothing was drawn into the chain yet, or it shows nowhere.
+        Ok(_) => {
+            tracing::trace!(target: "wiegui", chain, hwnd, "DXGI: no frame to publish");
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(target: "wiegui", %error, chain, "DXGI: frame not presented");
+            return;
+        }
     }
-    state
-        .present()
-        .publish_gpu_frame(crate::handles::Hwnd::from(hwnd), target);
+    let hwnd = crate::handles::Hwnd::from(hwnd);
+    let present = state.present();
+    // Before the frame: the host window is created for the first one.
+    present
+        .channel
+        .set_translucent(hwnd, alpha_mode == ALPHA_MODE_PREMULTIPLIED);
+    present.publish_gpu_frame(hwnd, target);
+}
+
+/// The texture a DirectComposition surface is drawn through. The surface is a
+/// one-buffer swap chain under its own address, so its frames take the same
+/// path to the window as any chain's.
+///
+/// `crate::dcomp` binds it to the window and publishes it at `Commit`.
+pub(crate) fn composition_surface_texture(
+    ctx: &mut HandlerContext<'_>,
+    surface: u64,
+    shape: &crate::dcomp::CompSurface,
+    out: u64,
+) -> Result<WinApiHandlerResult> {
+    let record = ctx.state.dxgi().swap_chains.entry(surface).or_default();
+    record.width = shape.width;
+    record.height = shape.height;
+    record.buffer_count = 1;
+    record.device = shape.device;
+    record.alpha_mode = shape.alpha_mode;
+    let Some(target) = ensure_target(ctx.state, surface) else {
+        return ctx.finish(DXGI_ERROR_INVALID_CALL);
+    };
+    crate::d3d11::create_backbuffer_texture(ctx, surface, 0, target, out)
 }
 
 // ── IDXGISwapChain ─────────────────────────────────────────────────────────
@@ -1719,9 +1772,26 @@ fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
                 return ctx.finish(DXGI_ERROR_INVALID_CALL);
             };
             chain.present_count = chain.present_count.saturating_add(1);
+            // An interval is 1 to 4 refreshes; 0 does not wait for the display.
+            let interval = low_u32(ctx.engine.read_rdx()?, "Present")?.min(4);
+            let mut wait = std::time::Duration::ZERO;
+            if interval > 0 {
+                let now = std::time::Instant::now();
+                let (end, room) = crate::idle::queue_frame(chain.shown_until, now, interval);
+                (chain.shown_until, wait) = (Some(end), room);
+            }
             ctx.state.dxgi().swap_chains.insert(this, chain);
             ctx.state.present().channel.record_d3d9_present();
             publish_swap_chain_frame(ctx.state, this);
+            let context = crate::idle::IdleContext::Persistent;
+            let milliseconds = u64::try_from(wait.as_millis()).unwrap_or(0);
+            if milliseconds > 0
+                && crate::idle::IdlePolicy::from_env_for(context).should_park_sleep()
+            {
+                // Completes the call with zero, which is `S_OK`.
+                let reason = crate::HostParkReason::Sleep { milliseconds };
+                return Err(crate::WinApiControlSignal::HostPark { reason }.into());
+            }
             ctx.finish(S_OK)
         }
         // 9: GetBuffer(this, Buffer, riid, ppSurface)
@@ -1955,7 +2025,7 @@ fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
             write_u32(
                 &mut *ctx.engine,
                 out + SWAP_CHAIN_DESC1_ALPHA_MODE,
-                ALPHA_MODE_IGNORE,
+                chain.alpha_mode,
             )?;
             write_u32(&mut *ctx.engine, out + SWAP_CHAIN_DESC1_FLAGS, 0)?;
             ctx.finish(S_OK)
