@@ -804,6 +804,12 @@ pub(crate) fn default_winapi_state(
     environment.push(("USERDOMAIN".to_owned(), computer.clone()));
     environment.push(("COMPUTERNAME".to_owned(), computer));
     environment.push((directinput_var.to_string(), directinput_value.to_string()));
+    // Qt draws its menu bar itself unless asked for a system one, which is the
+    // one macOS can show at the top of the screen.
+    environment.push((
+        "QT_QPA_PLATFORM".to_owned(),
+        "windows:menus=native".to_owned(),
+    ));
     apply_host_guest_env_overrides(&mut environment);
 
     // The remaining fields — the magic handle bases, the empty collections, the
