@@ -53,6 +53,17 @@ fn running_process(pid: u32) -> Option<Arc<ProcessObject>> {
         .upgrade()
 }
 
+/// Every process that runs in this emulator, in pid order.
+pub(crate) fn running_processes() -> Vec<Arc<ProcessObject>> {
+    PROCESSES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .filter_map(Weak::upgrade)
+        .filter(|process| !process.is_finished())
+        .collect()
+}
+
 // ── Directory change notifications (FindFirstChangeNotification* / ReadDirectoryChangesW) ──
 
 /// `FILE_NOTIFY_CHANGE_FILE_NAME` — a file was created/removed/renamed.
@@ -178,6 +189,10 @@ pub struct SyncState {
     /// Used by `RtlLookupFunctionEntry` to find unwind info for a given RIP.
     /// An image's table is shared with the other guest processes that run it.
     pub function_tables: HashMap<u64, Arc<Vec<crate::exception::RuntimeFunction>>>,
+    /// Where each image's own table lies in guest memory, by image base.
+    image_table_vas: HashMap<u64, u64>,
+    /// Bases of the images .NET's compiler made.
+    dotnet_images: std::collections::HashSet<u64>,
     /// Tables added at run time by `RtlAddFunctionTable`, keyed by the
     /// `RUNTIME_FUNCTION` array the guest passed so `RtlDeleteFunctionTable`
     /// can find and unregister exactly what that call contributed.
@@ -270,6 +285,8 @@ impl SyncState {
             quantum_gate: Arc::default(),
             stop_signal: wie_cpu::StopSignal::new(),
             function_tables: HashMap::new(),
+            image_table_vas: HashMap::new(),
+            dotnet_images: std::collections::HashSet::new(),
             dynamic_function_tables: HashMap::new(),
             process_by_pid: HashMap::new(),
             wake_hub: crate::wake::WakeHub::default(),
@@ -429,6 +446,12 @@ impl SyncState {
         let handle = self.alloc_handle();
         let handle_u64 = handle.as_u64();
         let object = Arc::new(ProcessObject::new(handle_u64, pid, gate));
+        // A child is in the jobs of its parent.
+        if let Some(parent) = &self.own_process {
+            for job in parent.jobs().iter() {
+                let _joined = object.join_job(job);
+            }
+        }
         self.process_by_pid.insert(pid, handle_u64);
         self.objects
             .insert(handle, KernelObject::Process(Arc::clone(&object)));
@@ -502,10 +525,16 @@ impl SyncState {
         self.process_by_pid.get(&pid).copied()
     }
 
+    /// The object other processes open this one by.
+    pub(crate) fn own_process(&self) -> Option<Arc<ProcessObject>> {
+        self.own_process.clone()
+    }
+
     /// Make `process` the object every other process opens this one by, and
     /// the channel a `TerminateProcess` from outside arrives on.
-    pub fn attach_own_process(&mut self, process: Arc<ProcessObject>) {
+    pub fn attach_own_process(&mut self, process: Arc<ProcessObject>, facts: ProcessFacts) {
         // The first attach wins; a session only ever has one.
+        process.facts.get_or_init(|| facts);
         process
             .session
             .get_or_init(|| (self.wake_hub.clone(), self.stop_signal.clone()));
@@ -790,13 +819,81 @@ impl SyncState {
         self.process_by_pid.remove(&pid)
     }
 
-    /// Register the unwind tables of one mapped image.
+    /// Register the unwind tables of one mapped image, which it has at
+    /// `table_va`.
     pub fn install_function_table(
         &mut self,
         image_base: u64,
         entries: Arc<Vec<crate::exception::RuntimeFunction>>,
+        table_va: u64,
     ) {
         self.function_tables.insert(image_base, entries);
+        self.image_table_vas.insert(image_base, table_va);
+    }
+
+    /// Add functions registered at run time to the ones relative to
+    /// `base_address`.
+    pub(crate) fn add_functions(
+        &mut self,
+        base_address: u64,
+        entries: Vec<crate::exception::RuntimeFunction>,
+    ) {
+        let table = Arc::make_mut(self.function_tables.entry(base_address).or_default());
+        // A code generator hands them out in address order, one at a time.
+        let in_order = entries.is_sorted_by_key(|entry| entry.begin_address)
+            && match (table.last(), entries.first()) {
+                (Some(last), Some(first)) => last.begin_address <= first.begin_address,
+                _ => true,
+            };
+        table.extend(entries);
+        // `lookup_function_entry` binary-searches and range-checks the first and
+        // last entry, so the merged table has to stay ordered by RVA.
+        if !in_order {
+            table.sort_by_key(|entry| entry.begin_address);
+        }
+    }
+
+    /// Remember that the image at `image_base` is .NET's precompiled code.
+    pub(crate) fn note_dotnet_image(&mut self, image_base: u64) {
+        let _new = self.dotnet_images.insert(image_base);
+    }
+
+    /// Whether the functions there are a run-time compiler's, precompiled or
+    /// not, whose exception tables only its own handler can read.
+    pub(crate) fn is_runtime_code(&self, image_base: u64) -> bool {
+        self.dotnet_images.contains(&image_base)
+            || self
+                .dynamic_function_tables
+                .values()
+                .any(|table| table.base_address == image_base)
+    }
+
+    /// The guest address of a `RUNTIME_FUNCTION` a lookup found: in the table
+    /// the guest registered, or in the image's own.
+    pub(crate) fn function_entry_va(&self, found: &crate::exception::FunctionEntry<'_>) -> u64 {
+        let size = crate::exception::RuntimeFunction::SIZE;
+        let at = |table_va: u64, index: usize| {
+            table_va.wrapping_add(u64::try_from(index * size).unwrap_or(0))
+        };
+        let begin = found.entry.begin_address;
+        let registered = self
+            .dynamic_function_tables
+            .iter()
+            .filter(|(_, table)| table.base_address == found.image_base)
+            .find_map(|(&table_va, table)| {
+                let index = table.begin_rvas.iter().position(|&rva| rva == begin)?;
+                Some(at(table_va, index))
+            });
+        registered.unwrap_or_else(|| {
+            let index = self
+                .function_tables
+                .get(&found.image_base)
+                .and_then(|table| table.binary_search_by_key(&begin, |e| e.begin_address).ok());
+            match (self.image_table_vas.get(&found.image_base), index) {
+                (Some(&table_va), Some(index)) => at(table_va, index),
+                _ => 0,
+            }
+        })
     }
 }
 
@@ -857,6 +954,8 @@ pub enum KernelObject {
     Port(Arc<crate::kernel32::os_floor::IocpPort>),
     /// A job (`CreateJobObject*`).
     Job(Arc<crate::kernel32::os_floor::JobObject>),
+    /// The processes of one moment (`CreateToolhelp32Snapshot`).
+    ProcessSnapshot(Arc<crate::kernel32::process_list::ProcessSnapshot>),
 }
 
 /// The start gate of a thread that has not run guest code yet, and its kernel
@@ -1084,6 +1183,41 @@ pub struct ProcessObject {
     /// How to reach the session that runs this process: its parked threads and
     /// its engines. Empty until the session is built.
     pub session: OnceLock<(WakeHub, wie_cpu::StopSignal)>,
+    /// The jobs the process is in; none once it has ended.
+    jobs: Mutex<Vec<Arc<crate::kernel32::os_floor::JobObject>>>,
+    /// What other processes are told about this one. Empty until the session
+    /// is built.
+    pub facts: OnceLock<ProcessFacts>,
+}
+
+/// What a process list says of a running process.
+#[derive(Debug)]
+pub struct ProcessFacts {
+    /// Guest path of the program.
+    pub image_path: String,
+    /// Where the program is loaded.
+    pub image_base: u64,
+    /// The process that started it, zero for the first one.
+    pub parent_pid: u32,
+    /// Start time, as a `FILETIME`.
+    pub created: u64,
+    /// Its address space.
+    pub memory: Weak<std::sync::RwLock<wie_cpu::GuestMemory>>,
+}
+
+impl ProcessFacts {
+    /// The memory the process uses, none once it is gone.
+    #[must_use]
+    pub fn memory_usage(&self) -> wie_cpu::MemoryUsage {
+        self.memory
+            .upgrade()
+            .map_or_else(Default::default, |memory| {
+                memory
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .usage()
+            })
+    }
 }
 
 impl ProcessObject {
@@ -1100,6 +1234,8 @@ impl ProcessObject {
             start_gate,
             kill_code: OnceLock::new(),
             session: OnceLock::new(),
+            jobs: Mutex::default(),
+            facts: OnceLock::new(),
         }
     }
 
@@ -1134,6 +1270,25 @@ impl ProcessObject {
             .store(code, std::sync::atomic::Ordering::Release);
         self.finished.store(true, Ordering::Release);
         self.waiters.wake_all();
+        let jobs = std::mem::take(&mut *self.jobs());
+        for job in jobs {
+            job.process_ended(self.pid);
+        }
+    }
+
+    fn jobs(&self) -> std::sync::MutexGuard<'_, Vec<Arc<crate::kernel32::os_floor::JobObject>>> {
+        self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Put the process in `job`. False when it has ended, or is in it already.
+    pub(crate) fn join_job(&self, job: &Arc<crate::kernel32::os_floor::JobObject>) -> bool {
+        let mut jobs = self.jobs();
+        if self.is_finished() || jobs.iter().any(|known| Arc::ptr_eq(known, job)) {
+            return false;
+        }
+        jobs.push(Arc::clone(job));
+        job.process_joined(self.pid);
+        true
     }
 
     /// Whether the child has terminated.
@@ -2637,7 +2792,16 @@ mod directory_watch_tests {
         let mut running = SyncState::new();
         let gate = Arc::new(StartGate::running());
         let own = Arc::new(ProcessObject::new(0, PID, gate));
-        running.attach_own_process(Arc::clone(&own));
+        let facts = ProcessFacts {
+            image_path: r"C:\app.exe".to_owned(),
+            image_base: 0,
+            parent_pid: 0,
+            created: 0,
+            memory: Weak::new(),
+        };
+        running.attach_own_process(Arc::clone(&own), facts);
+        let listed = || running_processes().iter().any(|process| process.pid == PID);
+        assert!(listed());
 
         let mut other = SyncState::new();
         let handle = other.open_process(PID).expect("a live pid opens");
@@ -2649,6 +2813,7 @@ mod directory_watch_tests {
 
         own.finish(15);
         assert!(seen.is_finished());
+        assert!(!listed(), "a finished process leaves the list");
         drop((running, own, seen));
         assert!(other.remove_object(handle));
         assert_eq!(other.open_process(PID), None, "gone with its last handle");

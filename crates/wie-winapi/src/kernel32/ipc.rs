@@ -212,12 +212,37 @@ fn read_object_name(
 
 /// Shared body of `CreateEventA/W`.
 fn create_event(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+    let manual_reset = ctx.engine.read_rdx()? != 0;
+    let initial = ctx.engine.read_r8()? != 0;
+    let name_va = ctx.engine.read_r9()?;
+    create_event_with(ctx, manual_reset, initial, name_va, wide)
+}
+
+/// Handles `KERNEL32.dll!CreateEventExW(attributes, name, flags, access)`.
+pub fn handle_create_event_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const CREATE_EVENT_MANUAL_RESET: u64 = 1;
+    const CREATE_EVENT_INITIAL_SET: u64 = 2;
+    let name_va = ctx.engine.read_rdx()?;
+    let flags = ctx.engine.read_r8()?;
+    create_event_with(
+        ctx,
+        flags & CREATE_EVENT_MANUAL_RESET != 0,
+        flags & CREATE_EVENT_INITIAL_SET != 0,
+        name_va,
+        true,
+    )
+}
+
+fn create_event_with(
+    ctx: &mut HandlerContext<'_>,
+    manual_reset: bool,
+    initial: bool,
+    name_va: u64,
+    wide: bool,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let attributes_va = engine.read_rcx()?;
     let inherit = security_attributes_inherit(engine, attributes_va);
-    let manual_reset = engine.read_rdx()? != 0;
-    let initial = engine.read_r8()? != 0;
-    let name_va = engine.read_r9()?;
     let name = read_object_name(engine, name_va, wide)?;
 
     let state = &mut *ctx.state;
@@ -295,11 +320,25 @@ pub fn handle_open_event_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 /// already models: `WaitForSingleObject` acquires, `ReleaseMutex` re-signals.
 /// `bInitialOwner == FALSE` therefore starts it signaled (available).
 fn create_mutex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+    let _initial_owner = ctx.engine.read_rdx()?;
+    let name_va = ctx.engine.read_r8()?;
+    create_mutex_with(ctx, name_va, wide)
+}
+
+/// Handles `KERNEL32.dll!CreateMutexExW(attributes, name, flags, access)`.
+pub fn handle_create_mutex_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let name_va = ctx.engine.read_rdx()?;
+    create_mutex_with(ctx, name_va, true)
+}
+
+fn create_mutex_with(
+    ctx: &mut HandlerContext<'_>,
+    name_va: u64,
+    wide: bool,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let attributes_va = engine.read_rcx()?;
     let inherit = security_attributes_inherit(engine, attributes_va);
-    let _initial_owner = engine.read_rdx()?;
-    let name_va = engine.read_r8()?;
     let name = read_object_name(engine, name_va, wide)?;
 
     let state = &mut *ctx.state;
@@ -891,9 +930,16 @@ impl InheritedSpawnState {
         if let Some(listed) = handle_list {
             handles.retain(|handle| listed.contains(&handle.handle));
         }
-        Ok(Self {
-            handles,
-            stdio: startup_info_stdio(engine, startup_info_va)?,
-        })
+        let mut stdio = startup_info_stdio(engine, startup_info_va)?;
+        if stdio.std_handles.is_none() {
+            // The parent's own, which `SetStdHandle` may have changed: a shell
+            // starts the programs of a pipe line this way.
+            let own = state.ipc().std_handles;
+            stdio.std_handles = own
+                .iter()
+                .any(Option::is_some)
+                .then(|| own.map(Option::unwrap_or_default));
+        }
+        Ok(Self { handles, stdio })
     }
 }
