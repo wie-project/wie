@@ -55,7 +55,8 @@ WINE_DLLS=(ucrtbase msvcrt vcruntime140 vcruntime140_1 msvcp140
   crypt32 wintrust ncrypt rsaenh cryptnet cryptui
   psapi userenv wtsapi32 powrprof rstrtmgr mpr pdh wevtapi credui normaliz lz32
   setupapi
-  gdiplus windowscodecs usp10 riched20 msftedit mlang t2embed
+  gdiplus windowscodecs usp10 riched20 msftedit mlang t2embed fontsub
+  d3dcompiler_47
   oleacc oledlg olepro32 hlink xmllite msxml3 msxml6
   xinput1_3 xinput1_4 xinput9_1_0
   atl atl80 atl90 atl100 atl110
@@ -83,9 +84,12 @@ WINE_DLLS=(ucrtbase msvcrt vcruntime140 vcruntime140_1 msvcp140
 
 # Wine 11.0's PE modules that are not `.dll`: the DirectShow filters and ACM
 # codecs keep the extension their import table names them by, and so does the
-# HTML property sheet. Listed whole, unlike WINE_DLLS.
+# HTML property sheet. The programs are the command interpreter and the tools a
+# console session uses. Listed whole, unlike WINE_DLLS.
 WINE_PE_EXTRAS=(l3codecx.ax msadp32.acm imaadp32.acm msg711.acm msgsm32.acm
-  l3codeca.acm hhctrl.ocx)
+  l3codeca.acm hhctrl.ocx
+  cmd.exe attrib.exe chcp.com find.exe findstr.exe hostname.exe sort.exe
+  tasklist.exe timeout.exe where.exe whoami.exe xcopy.exe)
 
 usage() {
   # The comment block above, minus the shebang and the `set -eu` line that ends

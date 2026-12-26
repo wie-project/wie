@@ -1,5 +1,6 @@
 //! The guest DLLs WIE runs on: Wine's PE builds of the C and C++ runtimes, its
-//! DirectShow filters, ACM codecs and D3D front ends.
+//! DirectShow filters, ACM codecs and D3D front ends, and its command
+//! interpreter.
 //!
 //! They are not part of the binary. The host fetches the ones a program needs
 //! into a per-user cache ([`guest_dll_cache_dir`]), checked against the pins in
@@ -29,11 +30,87 @@ pub struct GuestDll {
     pub deps: &'static [&'static str],
 }
 
+impl GuestDll {
+    /// Whether this is a program, which no import table names: the command
+    /// interpreter and the small tools it is used with.
+    #[must_use]
+    pub fn is_program(&self) -> bool {
+        self.name.ends_with(".exe") || self.name.ends_with(".com")
+    }
+}
+
 /// The release the DLLs are published under. The cache is keyed by it, so a
 /// new pin set never mixes with an old one.
 pub const GUEST_DLL_RELEASE: &str = "guest-dlls-wine-11.0";
 
 const DEFAULT_BASE_URL: &str = "https://github.com/wie-project/wie/releases/download";
+
+/// What some of [`GUEST_DLLS`] load at the first call that needs it. Wine's
+/// builds list these in no PE directory: they are the DLL names in the files
+/// that import `ResolveDelayLoadedAPI`.
+const DELAYED_DEPS: &[(&str, &[&str])] = &[
+    ("combase.dll", &["oleaut32.dll"]),
+    ("comctl32_v6.dll", &["oleacc.dll", "uxtheme.dll"]),
+    ("comdlg32.dll", &["ole32.dll"]),
+    ("crypt32.dll", &["cryptnet.dll"]),
+    ("cryptui.dll", &["urlmon.dll", "wintrust.dll"]),
+    ("dbgeng.dll", &["version.dll"]),
+    ("devenum.dll", &["msvfw32.dll"]),
+    ("gdiplus.dll", &["mlang.dll", "windowscodecs.dll"]),
+    ("hlink.dll", &["urlmon.dll"]),
+    ("hnetcfg.dll", &["shcore.dll", "xmllite.dll"]),
+    ("imagehlp.dll", &["dbghelp.dll"]),
+    ("mfplat.dll", &["bcrypt.dll"]),
+    ("mlang.dll", &["oleaut32.dll"]),
+    ("ole32.dll", &["oleaut32.dll"]),
+    (
+        "oleaut32.dll",
+        &["comctl32.dll", "urlmon.dll", "windowscodecs.dll"],
+    ),
+    ("quartz.dll", &["ddraw.dll"]),
+    ("rpcrt4.dll", &["ole32.dll", "oleaut32.dll"]),
+    ("sapi.dll", &["mfplat.dll"]),
+    ("sechost.dll", &["rpcrt4.dll"]),
+    (
+        "setupapi.dll",
+        &[
+            "cabinet.dll",
+            "comdlg32.dll",
+            "ole32.dll",
+            "shell32.dll",
+            "wintrust.dll",
+        ],
+    ),
+    ("shcore.dll", &["ole32.dll"]),
+    ("shdocvw.dll", &["ole32.dll", "oleaut32.dll", "shell32.dll"]),
+    (
+        "shell32.dll",
+        &[
+            "comctl32.dll",
+            "comdlg32.dll",
+            "gdiplus.dll",
+            "ole32.dll",
+            "oleaut32.dll",
+            "shdocvw.dll",
+            "version.dll",
+        ],
+    ),
+    (
+        "shlwapi.dll",
+        &[
+            "comdlg32.dll",
+            "mlang.dll",
+            "mpr.dll",
+            "ole32.dll",
+            "oleaut32.dll",
+            "shell32.dll",
+            "urlmon.dll",
+        ],
+    ),
+    ("urlmon.dll", &["advpack.dll", "cabinet.dll"]),
+    ("uxtheme.dll", &["msimg32.dll"]),
+    ("wintrust.dll", &["cryptui.dll", "imagehlp.dll"]),
+];
 
 /// Wine 11.0 (`wine-stable-amd64_11.0.0.0~bookworm-1`), stripped with
 /// `--strip-debug` by `./scripts/fetch.sh wine`. LGPL-2.1-or-later, see
@@ -119,6 +196,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ole32.dll", "oleaut32.dll", "shlwapi.dll", "ucrtbase.dll"],
     ),
     dll(
+        "attrib.exe",
+        104901,
+        "b726408cd558840e9cb70484805aec2e362ab900406dd26b7bad646de0e090bd",
+        &["ucrtbase.dll"],
+    ),
+    dll(
         "authz.dll",
         67080,
         "6d287c06a8bffb71b8b626bf2501dd7cbd61d0d07c865517e22475d09473425f",
@@ -161,10 +244,22 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "chcp.com",
+        71439,
+        "91ec00acee1f0763178edfc6d3f4f81ddec87148d6fb00249790ebd39fbff214",
+        &["ucrtbase.dll"],
+    ),
+    dll(
         "clusapi.dll",
         78238,
         "d71d59c4b1bef1f60ccd9bd62437bb802caae4ce89fd566b7fef227f6996394d",
         &["ucrtbase.dll"],
+    ),
+    dll(
+        "cmd.exe",
+        1114278,
+        "f9b8ddf75f0536de4d3c040f51b0a701b811a5e99b71ff3524766c29657ea91d",
+        &["shell32.dll", "ucrtbase.dll"],
     ),
     dll(
         "combase.dll",
@@ -291,6 +386,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         55113,
         "2f8b3d99536cfe31b9ae54eef952d541988973e66f67b4967b62bdb80c5ae345",
         &[],
+    ),
+    dll(
+        "d3dcompiler_47.dll",
+        332222,
+        "0a80438391a198ea18827a66c001b5b58bd621656cb4a769cb7d0f66c55f64fd",
+        &["ucrtbase.dll", "wined3d.dll"],
     ),
     dll(
         "d3drm.dll",
@@ -479,9 +580,27 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "find.exe",
+        64361,
+        "fe243e4f0c7a653fcd789e5136a11069101cd91d38237b7ac3273aa396c857b3",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "findstr.exe",
+        64214,
+        "69235f65f1ac93c4c3f52e2441b1c30a78982dc7edc205f900476440fae71776",
+        &["ucrtbase.dll"],
+    ),
+    dll(
         "fltlib.dll",
         69008,
         "78cd7cb11a3671863c295df8ba5819d06f1ab473f98f0fb4c7a1f3009319eeaf",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "fontsub.dll",
+        56709,
+        "d38ff74761d7839ce26c8299b27ecde4e9cabe8eb013945dbef4626f8d4a2d86",
         &["ucrtbase.dll"],
     ),
     dll(
@@ -537,6 +656,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         311189,
         "c5109e65241128f0a30a318164f41717ea8e64623097658f3fefa6e12e728c32",
         &["mpr.dll", "oleaut32.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "hostname.exe",
+        56762,
+        "90bddce5d254ae3cfef9c1197ba31a09238f5abc13c57d33335244365c1ae329",
+        &["ucrtbase.dll"],
     ),
     dll(
         "httpapi.dll",
@@ -1334,6 +1459,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &[],
     ),
     dll(
+        "sort.exe",
+        62708,
+        "fa2df0391f1b4f02e338cbe96c84e7a8fcfd7fc082640e428fa847fbb619886b",
+        &["ucrtbase.dll"],
+    ),
+    dll(
         "spoolss.dll",
         104446,
         "bbd76a03e22169ea2426b26e8ed93d80f59d5d545bd12175b3e70c547b41985d",
@@ -1382,6 +1513,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ucrtbase.dll"],
     ),
     dll(
+        "tasklist.exe",
+        112209,
+        "b3896e3fd0499c7220a5e40d8f3408697296bc5a7e566f360b514defc607cc0e",
+        &["ucrtbase.dll"],
+    ),
+    dll(
         "taskschd.dll",
         361703,
         "81bbcdc4db7b13538cd4ded2f5fc00ea8d97be8bf2a416d7136f1085b2017a11",
@@ -1403,6 +1540,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         "tdh.dll",
         69362,
         "a917f007e61bc1f0cd573eae66247187d79fe362db6920e9f78d31957cbebf49",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "timeout.exe",
+        43744,
+        "033cb7b9ad1839680c25cd418cc7a4f9c5fd1a5f20492ad3be0e8245b5af4c04",
         &["ucrtbase.dll"],
     ),
     dll(
@@ -1595,6 +1738,18 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         "wevtsvc.dll",
         54176,
         "59bc918126782a1ddc033aa2652fcac96442c607c677d755f5706e424d8532d9",
+        &["ucrtbase.dll"],
+    ),
+    dll(
+        "where.exe",
+        58385,
+        "fba4431e5f3a8da594ad8dcb1c4fc61f675bc33d92421ff41e01ada61dbec864",
+        &["shlwapi.dll", "ucrtbase.dll"],
+    ),
+    dll(
+        "whoami.exe",
+        60892,
+        "af1ec47b9cd45cd225fa22836b49afe102550d2f8fd1495bd860c77246d200c9",
         &["ucrtbase.dll"],
     ),
     dll(
@@ -1952,6 +2107,12 @@ pub const GUEST_DLLS: &[GuestDll] = &[
         &["ole32.dll", "ucrtbase.dll"],
     ),
     dll(
+        "xcopy.exe",
+        223798,
+        "78f4d1f448b3aacc4ac5a8e737ebb472652848110a6e7966baf1313d7db8d58f",
+        &["ucrtbase.dll"],
+    ),
+    dll(
         "xinput1_1.dll",
         112097,
         "34da1f81921846828aa4342ca41aae16c622894a746262b833d712f7b560eac7",
@@ -2063,6 +2224,13 @@ pub fn managed_guest_dll(library: &str) -> Option<&'static GuestDll> {
     let normalized = crate::dll_loader::normalize_dll_name(library);
     let name = crate::dll_loader::crt_alias_target(&normalized).unwrap_or(&normalized);
     lookup(name).or_else(|| lookup(name.strip_suffix(".dll")?))
+}
+
+/// The pinned DLLs `dll` loads at the first call that needs them.
+pub fn delayed_deps(dll: &GuestDll) -> impl Iterator<Item = &'static GuestDll> {
+    let row = DELAYED_DEPS.iter().find(|(name, _)| *name == dll.name);
+    row.into_iter()
+        .flat_map(|(_, deps)| deps.iter().copied().filter_map(lookup))
 }
 
 fn lookup(name: &str) -> Option<&'static GuestDll> {
@@ -2265,12 +2433,29 @@ fn install_from_file(source: &Path, target: &Path) -> std::io::Result<()> {
         drop(std::fs::remove_file(&staged));
         return Err(err);
     }
+    // Renaming one link of a file over another does nothing, and leaves both.
+    drop(std::fs::remove_file(&staged));
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installing_a_file_twice_leaves_only_the_target() {
+        let dir = std::env::temp_dir().join(format!("wie-install-twice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test directory");
+        let source = dir.join("source.dll");
+        let target = dir.join("target.dll");
+        std::fs::write(&source, b"dll").expect("source");
+        for _ in 0..2 {
+            install_from_file(&source, &target).expect("install");
+        }
+        let count = std::fs::read_dir(&dir).expect("listing").count();
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(count, 2, "the source and the target");
+    }
 
     #[test]
     fn imports_resolve_to_pins_like_the_loader() {
@@ -2350,6 +2535,10 @@ mod tests {
                     dll.name
                 );
             }
+        }
+        for (name, deps) in DELAYED_DEPS {
+            let dll = lookup(name).expect("a delayed row names a pin");
+            assert_eq!(delayed_deps(dll).count(), deps.len(), "{name}");
         }
     }
 }
