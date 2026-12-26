@@ -96,7 +96,15 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
             (requested_parent, None)
         } else {
             let owner = crate::gdi32::resolve_window_ancestor(state, requested_parent);
-            (0, owner.map(|ancestor| ancestor.hwnd.as_u64()))
+            let caller = state.process.process_id;
+            let owner = owner
+                .map(|ancestor| ancestor.hwnd.as_u64())
+                // Another process's window: a game started inside its editor.
+                .or_else(|| {
+                    crate::present::peer_windows::foreign_owner(requested_parent, caller)
+                        .map(|_| requested_parent)
+                });
+            (0, owner)
         };
 
     // Handle CW_USEDEFAULT — stored as a 32-bit DWORD in the stack slot, so
