@@ -9,8 +9,7 @@ use super::paint::fill_rect_clipped;
 use super::paint::invalidate_control_rect;
 use super::{
     COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, ControlClassKind, ControlState, Dimension, PaintCtx,
-    PaintFont, WHEEL_DELTA, WHEEL_SCROLL_LINES, control_items, control_sel_index, control_state,
-    control_state_mut, deliver_command,
+    PaintFont, control_items, control_sel_index, control_state, control_state_mut, deliver_command,
 };
 use crate::gdi32::render_text_into_surface;
 use crate::gdi32::{IRect, ResolvedWindow};
@@ -233,15 +232,7 @@ fn listbox_clamp_first_visible(state: &mut WinApiState, hwnd: u64, first_visible
 /// and smaller trackpad deltas scroll proportionally. A positive delta (wheel
 /// away from the user) scrolls UP. Returns whether the offset moved.
 pub(crate) fn listbox_scroll_wheel(state: &mut WinApiState, hwnd: u64, wparam: u64) -> bool {
-    let hi = u16::try_from((wparam >> 16) & 0xFFFF).unwrap_or(0);
-    let delta = i32::from(i16::from_le_bytes(hi.to_le_bytes()));
-    // Truncating division drops partial notches: a 60-unit trackpad flick is
-    // a no-op while a full notch scrolls `WHEEL_SCROLL_LINES` rows.
-    let rows = i64::from(
-        delta
-            .saturating_div(WHEEL_DELTA)
-            .saturating_mul(WHEEL_SCROLL_LINES),
-    );
+    let rows = super::wheel_rows(state, wparam);
     let old = match control_state(state, hwnd) {
         Some(ControlState::ListBox { first_visible, .. }) => *first_visible,
         _ => return false,

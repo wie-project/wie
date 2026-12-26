@@ -175,11 +175,21 @@ pub(crate) const ES_MULTILINE: u32 = 0x0004;
 /// A `WM_MOUSEWHEEL` wParam carries the signed delta in its high word; the
 /// LISTBOX and EDIT scroll one notch's worth of lines (`WHEEL_SCROLL_LINES`)
 /// per `WHEEL_DELTA`, with smaller trackpad deltas scrolling proportionally.
-pub(crate) const WHEEL_DELTA: i32 = 120;
+const WHEEL_DELTA: i32 = 120;
 
 /// Lines/rows a wheel notch scrolls — the `SPI_GETWHEELSCROLLLINES` default
 /// (3) that both the LISTBOX and EDIT scroll paths apply per `WHEEL_DELTA`.
-pub(crate) const WHEEL_SCROLL_LINES: i32 = 3;
+const WHEEL_SCROLL_LINES: i32 = 3;
+
+/// The rows a `WM_MOUSEWHEEL` scrolls up (negative: down). A trackpad sends
+/// many deltas far below a row, so the rest is carried to the next message.
+fn wheel_rows(state: &mut WinApiState, wparam: u64) -> i64 {
+    let delta = i32::from((wparam >> 16) as i16);
+    let rest = &mut state.window_state().wheel_rest;
+    let total = rest.saturating_add(delta * WHEEL_SCROLL_LINES);
+    *rest = total % WHEEL_DELTA;
+    i64::from(total / WHEEL_DELTA)
+}
 
 // ── Status-bar (SB_*) messages (commctrl.h) ─────────────────────────────
 //
