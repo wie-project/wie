@@ -317,6 +317,7 @@ pub mod lang;
 pub mod menu;
 pub mod message;
 pub mod misc;
+pub mod popup_menu;
 pub mod raw_input;
 pub mod rect;
 pub mod scancodes;
@@ -336,6 +337,7 @@ pub use lang::*;
 pub use menu::*;
 pub use message::*;
 pub use misc::*;
+pub use popup_menu::{handle_track_popup_menu, handle_track_popup_menu_ex};
 pub use raw_input::*;
 pub use rect::*;
 pub use stubs::*;
@@ -381,6 +383,8 @@ pub(crate) const GWLP_WNDPROC: i64 = -4;
 
 /// `GWLP_HWNDPARENT` (-8) — the owner of a top-level window.
 pub(crate) const GWLP_HWNDPARENT: u64 = 0xFFFF_FFF8;
+/// The same index as [`window_long_ptr_index`] stores it.
+pub(crate) const GWLP_HWNDPARENT_INDEX: i64 = -8;
 
 /// `GWL_STYLE` (-16) — `Get/SetWindowLong( Ptr )` index of the window style.
 pub(crate) const GWL_STYLE: i64 = -16;
@@ -396,15 +400,24 @@ pub(crate) const GWL_EXSTYLE: i64 = -20;
 /// `WS_CAPTION` / `WS_THICKFRAME` answer, so the guest's style is reduced to
 /// them here — the one place that knows the bit values — and the CLI never
 /// needs a winuser.h constant of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FrameStyle {
     /// The guest wants a title bar (`WS_CAPTION`).
     pub decorated: bool,
     /// The guest wants a resize border (`WS_THICKFRAME`).
     pub resizable: bool,
+    /// The guest wants a title bar and draws it itself, in its client area.
+    pub own_caption: bool,
 }
 
 impl FrameStyle {
+    /// Whether this is a window of its own, with a title bar somebody draws,
+    /// and not a menu, a tooltip or a fullscreen surface.
+    #[must_use]
+    pub fn is_titled(self) -> bool {
+        self.decorated || self.own_caption
+    }
+
     /// Reduce a guest window style (the `GWL_STYLE` value) to the two frame
     /// decisions the host can act on.
     #[must_use]
@@ -412,6 +425,7 @@ impl FrameStyle {
         Self {
             decorated: style & WS_CAPTION != 0,
             resizable: style & WS_THICKFRAME != 0,
+            own_caption: false,
         }
     }
 }
@@ -1488,7 +1502,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
             input::handle_answer_zero
         }
 
-        "trackpopupmenuex" => menu::handle_track_popup_menu_ex,
+        "trackpopupmenuex" => popup_menu::handle_track_popup_menu_ex,
 
         "unionrect" => rect::handle_union_rect,
 

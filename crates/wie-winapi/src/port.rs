@@ -258,7 +258,8 @@ pub use crate::handles::{Hmenu, Hwnd};
 // mirror the guest's chrome without naming a winuser.h constant itself.
 pub use crate::present::{
     CaptureStreamerHandle, FileDialogBridge, HostShow, MessageBoxBridge, MessageQueue,
-    MirrorWindow, PresentChannel, SurfaceFrame, TaskDialogBridge, WakeCallback,
+    MirrorWindow, PopupMenuBridge, PresentChannel, SurfaceFrame, TaskDialogBridge, WakeCallback,
+    WindowLook,
     frame_timing_enabled, peer_windows::forget_process as forget_process_windows,
     set_frame_timing_enabled, spawn_capture_streamer,
 };
@@ -277,6 +278,7 @@ pub use crate::state::{
 };
 pub use crate::user32::FrameStyle;
 pub use crate::user32::dragdrop::FAKE_HDROP;
+pub use crate::user32::popup_menu::{PendingPopupMenu, PopupMenuRequest};
 pub use crate::user32::raw_input::{
     RawInputPost, RawMouseButton, RawMouseReport, is_legacy_keyboard_input_excluded,
     is_legacy_mouse_input_excluded, post_raw_keyboard_event, post_raw_mouse_event,

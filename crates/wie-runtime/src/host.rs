@@ -54,7 +54,7 @@ pub use wie_winapi::port::{
     Dimension, DisplayMetrics, FileDialogFilter, FileDialogPick, FileDialogRequest, FrameStyle,
     HOST_GEOMETRY_WPARAM, HostShow, Hwnd, IRect, ImageFile, MessageQueueIdlePolicy, RawInputPost,
     RawMouseButton, RawMouseReport, SurfaceFrame, TaskDialogPick, TaskDialogRequest, VolumeConfig,
-    WakeCallback, WinMsg, bottle_root_from_env, drive_d_from_env, guest_path_to_host,
+    WakeCallback, WinMsg, WindowLook, bottle_root_from_env, drive_d_from_env, guest_path_to_host,
     host_path_to_guest, is_legacy_keyboard_input_excluded, is_legacy_mouse_input_excluded,
     is_winapi_implemented, post_raw_keyboard_event, post_raw_mouse_event, seed_default_skeleton,
 };
