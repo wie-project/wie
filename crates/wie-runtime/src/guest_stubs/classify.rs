@@ -258,11 +258,6 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     (NT_LIBRARY, "GetCommandLineW", |cfg| {
         GuestStubKind::ReturnImm64(cfg.command_line_w_va)
     }),
-    (NT_LIBRARY, "GetCurrentDirectoryW", |cfg| {
-        GuestStubKind::GetCurrentDirectoryW {
-            cwd_blob_va: cfg.cwd_blob_va,
-        }
-    }),
 ];
 
 /// Every library/export with an in-guest stub.

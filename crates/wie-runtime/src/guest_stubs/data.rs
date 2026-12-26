@@ -1,10 +1,8 @@
-//! Guest data-page builders: metrics/colors tables, cwd blob, clock table.
+//! Guest data-page builders: metrics/colors tables, clock table.
 
 use anyhow::{Context, Result};
 
-use super::config::{
-    CLOCK_TABLE_SIZE, COLOR_COUNT, CWD_BLOB_SIZE, CWD_MAX_CHARS, METRICS_COUNT, OFFSET_COLORS,
-};
+use super::config::{CLOCK_TABLE_SIZE, COLOR_COUNT, METRICS_COUNT, OFFSET_COLORS};
 
 /// Builds metrics/colors tables matching host `fake_system_metric` / `GetSysColor`.
 ///
@@ -12,7 +10,7 @@ use super::config::{
 /// GetSystemMetrics accelerator reports the same dimensions as the host-side
 /// handler (the table previously hardcoded 1024×768 and drifted).
 pub(crate) fn build_stub_data_page(display: wie_winapi::port::DisplayMetrics) -> Vec<u8> {
-    let mut page = vec![0_u8; 0x500 + CWD_BLOB_SIZE];
+    let mut page = vec![0_u8; 0x500];
     // Metrics
     for i in 0..METRICS_COUNT {
         let metric_value =
@@ -27,34 +25,7 @@ pub(crate) fn build_stub_data_page(display: wie_winapi::port::DisplayMetrics) ->
         let off = color_base + i * 4;
         page[off..off + 4].copy_from_slice(&color_value.to_le_bytes());
     }
-    // cwd blob starts empty (char_count = 0); session fills after process identity.
     page
-}
-
-/// Publish UTF-16 current directory into the guest cwd blob (Microsoft path string).
-pub(crate) fn publish_cwd_wide(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    cwd_blob_va: u64,
-    directory: &str,
-) -> Result<()> {
-    let mut units: Vec<u16> = directory.encode_utf16().collect();
-    if units.len() > CWD_MAX_CHARS {
-        units.truncate(CWD_MAX_CHARS);
-    }
-    let char_count = u32::try_from(units.len()).context("cwd char_count overflow")?;
-    units.push(0); // NUL
-    let mut blob = vec![0_u8; CWD_BLOB_SIZE];
-    blob[0..4].copy_from_slice(&char_count.to_le_bytes());
-    for (i, u) in units.iter().enumerate() {
-        let off = 4 + i * 2;
-        if off + 2 <= blob.len() {
-            blob[off..off + 2].copy_from_slice(&u.to_le_bytes());
-        }
-    }
-    engine
-        .mem_write(cwd_blob_va, &blob)
-        .context("failed to publish guest cwd blob")?;
-    Ok(())
 }
 
 /// Publish the current clock snapshot into the host-written guest clock table.
