@@ -8,29 +8,28 @@
 //! cache, and one that writes (an import address, a relocation) gets its own copy
 //! of that page.
 //!
-//! The first run of a program copies as before and leaves the file behind. Later
-//! runs check it whole before they use it; one that is damaged, or that is not
-//! about the program file as it is now, is a miss.
+//! The first process to load an image writes the file, which takes no longer than
+//! the copy. Later runs check it whole before they use it; one that is damaged, or
+//! that is not about the program file as it is now, is written again. DLLs gain as
+//! much: an app brings 100 MB of them, and each guest process loads its own.
 
-use crate::image_file::{FileVersion, ImageFile};
+use crate::image_file::{FileVersion, ImageFile, READ_UP_TO};
 use std::fs::File;
 use std::hash::BuildHasher as _;
 use std::io;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 const MAGIC: u64 = u64::from_le_bytes(*b"WIEIMG01");
 /// What follows the image: the numbers of [`trailer`].
 const TRAILER_BYTES: usize = 64;
-/// Threads that check a file.
+/// Threads that check a file, and the least that is worth one.
 const CHECKERS: usize = 8;
-/// How long a new file waits, so that writing it does not slow the launch that
-/// missed it.
-const AFTER_LAUNCH: Duration = Duration::from_secs(8);
+const LEAST_PART: usize = 4 << 20;
 
-/// Images by the version of their file; `None` while one is being written.
+/// Images by the version of their file; `None` for one that cannot be kept.
 type Known = foldhash::HashMap<FileVersion, Option<Arc<File>>>;
 
 /// The directory, once [`keep_in`] named one, and what is known of its files.
@@ -42,34 +41,35 @@ pub fn keep_in(dir: PathBuf) {
     *KEPT.lock().unwrap_or_else(PoisonError::into_inner) = Some((dir, Known::default()));
 }
 
-/// The laid-out form of the program `file`, read from `path`, whose image is
-/// `size` bytes. A miss has it written for the next run.
+/// The laid-out form of the PE `file`, read from `path`, whose image is `size`
+/// bytes. `None` when there is none to use: the file is small, or could not be
+/// written.
 ///
 /// The caller maps it privately: the pages are those of every other process.
 #[must_use]
-pub fn find(path: &Path, file: &Arc<ImageFile>, size: usize) -> Option<Arc<File>> {
-    let ImageFile::Mapped { version, .. } = &**file else {
+pub fn find(path: &Path, file: &ImageFile, size: usize) -> Option<Arc<File>> {
+    let ImageFile::Mapped { version, .. } = file else {
         return None;
     };
+    if version.bytes <= READ_UP_TO {
+        return None;
+    }
+    // Held while the file is written: whoever waits wants the same one.
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     let (dir, known) = kept.as_mut()?;
     if let Some(answer) = known.get(version) {
         return answer.clone();
     }
     let at = dir.join(file_name(path));
-    let found = open(&at, version, size).map(Arc::new);
+    let found = open(&at, version, size).or_else(|| match write(&at, file, size) {
+        Ok(written) => Some(written),
+        Err(error) => {
+            tracing::warn!("no laid-out image at {}: {error:#}", at.display());
+            None
+        }
+    });
+    let found = found.map(Arc::new);
     let _new = known.insert(*version, found.clone());
-    drop(kept);
-    if found.is_none() {
-        let file = Arc::clone(file);
-        let writer = std::thread::Builder::new().name("wie-image".to_owned());
-        let _detached = writer.spawn(move || {
-            std::thread::sleep(AFTER_LAUNCH);
-            if let Err(error) = write(&at, &file, size) {
-                tracing::warn!("no laid-out image at {}: {error:#}", at.display());
-            }
-        });
-    }
     found
 }
 
@@ -98,7 +98,7 @@ fn trailer(version: &FileVersion, len: u64, sum: u64) -> [u8; TRAILER_BYTES] {
 /// The hash of an image, over as many threads as make it unnoticeable.
 fn hash(image: &[u8]) -> u64 {
     let hasher = &foldhash::quality::FixedState::with_seed(MAGIC);
-    let part = image.len().div_ceil(CHECKERS).max(1);
+    let part = image.len().div_ceil(CHECKERS).max(LEAST_PART);
     std::thread::scope(|scope| {
         let parts: Vec<_> = image
             .chunks(part)
@@ -131,14 +131,14 @@ fn open(path: &Path, version: &FileVersion, size: usize) -> Option<File> {
 }
 
 /// Lay the image of `file` out in a new file at `path`.
-fn write(path: &Path, file: &ImageFile, size: usize) -> anyhow::Result<()> {
+fn write(path: &Path, file: &ImageFile, size: usize) -> anyhow::Result<File> {
     let ImageFile::Mapped {
         file: source,
         version,
         bytes,
     } = file
     else {
-        return Ok(());
+        anyhow::bail!("not a file");
     };
     let pe = goblin::pe::PE::parse(bytes)?;
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -162,14 +162,14 @@ fn write(path: &Path, file: &ImageFile, size: usize) -> anyhow::Result<()> {
             FileVersion::of(source)? == *version,
             "the program file changed"
         );
+        // Not synced: what a crash loses, the check of the next run finds.
         out.write_all_at(&trailer(version, len, sum), len)?;
-        out.sync_all()?;
         Ok(std::fs::rename(&temporary, path)?)
     })();
     if written.is_err() {
         let _gone: io::Result<()> = std::fs::remove_file(&temporary);
     }
-    written
+    written.map(|()| out)
 }
 
 #[cfg(test)]
