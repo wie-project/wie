@@ -6,7 +6,8 @@
 //! *nested operand token*, so [`Tokenizer::operand`] recurses.
 
 use super::super::ir::{
-    BinOp, ConvertOp, Dest, IrExpr, LANES, MASK_ALL, TerOp, ThreadSpace, UnOp, WriteMask,
+    BinOp, ConvertOp, Dest, IrExpr, LANES, MASK_ALL, PRIMITIVE_ID_REGISTER, TerOp, ThreadSpace,
+    UnOp, WriteMask,
 };
 use super::super::{ShaderError, ShaderStage};
 use super::opcodes::{integer_operands, register};
@@ -56,7 +57,7 @@ pub(super) enum Modifier {
 
 impl Operand {
     /// The register index this operand names, when it is not relative.
-    fn register(&self) -> Option<u32> {
+    pub(super) fn register(&self) -> Option<u32> {
         match self.index0 {
             Index::Immediate(value) => Some(value),
             Index::Relative { .. } => None,
@@ -170,14 +171,16 @@ impl Tokenizer {
                 // The literal index. Its upper bits hold SM 5's min-precision
                 // and non-uniform flags, which only matter for 16-bit operands.
                 0 => indices.push(Index::Immediate(self.word()? & 0x7FF)),
-                1 => {
+                // `D3D10_SB_OPERAND_INDEX_RELATIVE`. 1 and 4 are the 64-bit
+                // forms, which no compiler writes.
+                2 => {
                     let base = self.operand()?;
                     indices.push(Index::Relative {
                         offset: 0,
                         base: Box::new(base),
                     });
                 }
-                2 => {
+                3 => {
                     let offset = self.word()? as i32;
                     let base = self.operand()?;
                     indices.push(Index::Relative {
@@ -264,16 +267,28 @@ impl Tokenizer {
                 self.module.temps = self.module.temps.max(register.saturating_add(1));
                 IrExpr::Temp(register)
             }
+            register::INDEXABLE_TEMP => IrExpr::IndexableTemp {
+                row: Box::new(self.indexable_row(operand)?),
+            },
             // A geometry shader's input is two-dimensional: `v[vertex][register]`,
             // in the same order `dcl_input v[count][register]` declares it.
             register::INPUT if self.module.stage == ShaderStage::Geometry => {
-                let vertex = operand
-                    .immediate_index(0)
-                    .ok_or_else(|| unsupported("a relative geometry-shader input vertex"))?;
                 let register = operand
                     .immediate_index(1)
                     .ok_or_else(|| unsupported("a relative geometry-shader input register"))?;
-                IrExpr::Input { register, vertex }
+                match operand.immediate_index(0) {
+                    Some(vertex) => IrExpr::Input { register, vertex },
+                    None => {
+                        let vertex = self.index_value(operand.index(0))?;
+                        self.input_of_computed_vertex(register, &vertex)
+                    }
+                }
+            }
+            register::INPUT_PRIMITIVE_ID if self.module.stage == ShaderStage::Geometry => {
+                IrExpr::Input {
+                    register: PRIMITIVE_ID_REGISTER,
+                    vertex: 0,
+                }
             }
             // The hull and domain register files. A control point register is
             // two-dimensional (`vicp[control point][register]`) and either index
@@ -461,6 +476,52 @@ impl Tokenizer {
         }
     }
 
+    /// The row of the shared array that `x#[index]` names. An index past the end
+    /// of its `x#` is undefined in D3D; here it reads the last row.
+    fn indexable_row(&mut self, operand: &Operand) -> Result<IrExpr, ShaderError> {
+        let (_, first, rows) = operand
+            .register()
+            .and_then(|register| self.indexable.iter().find(|x| x.0 == register))
+            .copied()
+            .ok_or_else(|| malformed("an `x#` register that is not declared"))?;
+        let index = self.index_value(operand.index(1))?;
+        Ok(IrExpr::Binary {
+            op: BinOp::IAdd,
+            lhs: Box::new(IrExpr::Uint([first; LANES])),
+            rhs: Box::new(IrExpr::Binary {
+                op: BinOp::UMin,
+                lhs: Box::new(index),
+                rhs: Box::new(IrExpr::Uint([rows.saturating_sub(1); LANES])),
+            }),
+        })
+    }
+
+    /// `v[expression][register]`: a choice between the vertices there are.
+    fn input_of_computed_vertex(&self, register: u32, vertex: &IrExpr) -> IrExpr {
+        let last = self.input_vertices.saturating_sub(1);
+        let input = |vertex| IrExpr::Input { register, vertex };
+        (0..last)
+            .rev()
+            .fold(input(last), |others, index| IrExpr::Ternary {
+                op: TerOp::Select,
+                a: Box::new(IrExpr::Binary {
+                    op: BinOp::IEq,
+                    lhs: Box::new(vertex.clone()),
+                    rhs: Box::new(IrExpr::Uint([index; LANES])),
+                }),
+                b: Box::new(input(index)),
+                c: Box::new(others),
+            })
+    }
+
+    /// The stream operand of a geometry instruction. There is one stream here.
+    pub(super) fn first_stream(&mut self) -> Result<(), ShaderError> {
+        match self.operand()?.immediate_index(0) {
+            Some(0) => Ok(()),
+            _ => Err(unsupported("a second geometry output stream")),
+        }
+    }
+
     /// `base.x + offset`, as an integer index expression.
     pub(super) fn relative_index(
         &mut self,
@@ -510,6 +571,9 @@ impl Tokenizer {
                 self.module.temps = self.module.temps.max(register.saturating_add(1));
                 Some(Dest::Temp(register))
             }
+            register::INDEXABLE_TEMP => Some(Dest::IndexableTemp {
+                row: Box::new(self.indexable_row(operand)?),
+            }),
             // `o[r0.y + 0]`: a patch-constant phase that computes which factor
             // it writes. The relative index carries the register offset, so the
             // base stays zero.
@@ -554,6 +618,15 @@ impl Tokenizer {
 
     /// A resource (`t#`), UAV (`u#`) or sampler (`s#`) register number.
     pub(super) fn binding_register(&mut self, expected: &[u32]) -> Result<u32, ShaderError> {
+        Ok(self.read_binding(expected)?.0)
+    }
+
+    /// A binding an instruction reads through: its register, and the swizzle
+    /// that instruction applies to what it read (`sample r0.y, v0, t0.yxzw`).
+    pub(super) fn read_binding(
+        &mut self,
+        expected: &[u32],
+    ) -> Result<(u32, [u8; LANES]), ShaderError> {
         let operand = self.operand()?;
         if !expected.contains(&operand.kind) {
             return Err(unsupported(format!(
@@ -561,14 +634,15 @@ impl Tokenizer {
                 operand.kind
             )));
         }
-        operand
+        let register = operand
             .register()
-            .ok_or_else(|| unsupported("relative resource binding"))
+            .ok_or_else(|| unsupported("relative resource binding"))?;
+        Ok((register, operand.swizzle))
     }
 }
 
 /// Apply a read swizzle, dropping the identity one.
-fn swizzle(value: IrExpr, lanes: [u8; LANES]) -> IrExpr {
+pub(super) fn swizzle(value: IrExpr, lanes: [u8; LANES]) -> IrExpr {
     if lanes == [0, 1, 2, 3] {
         return value;
     }

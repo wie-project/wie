@@ -18,6 +18,12 @@ pub(super) const OP_CONTINUE: u32 = 7;
 pub(super) const OP_CUT: u32 = 9;
 pub(super) const OP_CONTINUEC: u32 = 8;
 pub(super) const OP_DEFAULT: u32 = 10;
+pub(super) const OP_DERIV_RTX: u32 = 11;
+pub(super) const OP_DERIV_RTY: u32 = 12;
+pub(super) const OP_DERIV_RTX_COARSE: u32 = 122;
+pub(super) const OP_DERIV_RTX_FINE: u32 = 123;
+pub(super) const OP_DERIV_RTY_COARSE: u32 = 124;
+pub(super) const OP_DERIV_RTY_FINE: u32 = 125;
 pub(super) const OP_DISCARD: u32 = 13;
 pub(super) const OP_DIV: u32 = 14;
 pub(super) const OP_DP2: u32 = 15;
@@ -26,6 +32,7 @@ pub(super) const OP_DP4: u32 = 17;
 pub(super) const OP_ELSE: u32 = 18;
 /// `emit`: one output vertex.
 pub(super) const OP_EMIT: u32 = 19;
+pub(super) const OP_EMIT_THEN_CUT: u32 = 20;
 pub(super) const OP_ENDIF: u32 = 21;
 pub(super) const OP_ENDLOOP: u32 = 22;
 pub(super) const OP_ENDSWITCH: u32 = 23;
@@ -66,6 +73,7 @@ pub(super) const OP_NOT: u32 = 59;
 pub(super) const OP_OR: u32 = 60;
 pub(super) const OP_RESINFO: u32 = 61;
 pub(super) const OP_RET: u32 = 62;
+pub(super) const OP_RETC: u32 = 63;
 pub(super) const OP_ROUND_NE: u32 = 64;
 pub(super) const OP_ROUND_NI: u32 = 65;
 pub(super) const OP_ROUND_PI: u32 = 66;
@@ -107,7 +115,20 @@ pub(super) const OP_DCL_OUTPUT: u32 = 101;
 pub(super) const OP_DCL_OUTPUT_SGV: u32 = 102;
 pub(super) const OP_DCL_OUTPUT_SIV: u32 = 103;
 pub(super) const OP_DCL_TEMPS: u32 = 104;
+pub(super) const OP_DCL_INDEXABLE_TEMP: u32 = 105;
 pub(super) const OP_DCL_GLOBAL_FLAGS: u32 = 106;
+pub(super) const OP_RCP: u32 = 129;
+pub(super) const OP_F32TOF16: u32 = 130;
+pub(super) const OP_F16TOF32: u32 = 131;
+pub(super) const OP_COUNTBITS: u32 = 134;
+pub(super) const OP_FIRSTBIT_HI: u32 = 135;
+pub(super) const OP_FIRSTBIT_LO: u32 = 136;
+pub(super) const OP_FIRSTBIT_SHI: u32 = 137;
+pub(super) const OP_UBFE: u32 = 138;
+pub(super) const OP_IBFE: u32 = 139;
+pub(super) const OP_BFI: u32 = 140;
+pub(super) const OP_BFREV: u32 = 141;
+pub(super) const OP_SWAPC: u32 = 142;
 // Hull shader structure: `dcl_tessellator_*` declarations inside `hs_decls`,
 // then one body per phase. The numbering continues the opcode table after the
 // DX10.1 range (`HS_DECLS` is 113, `HS_CONTROL_POINT_PHASE` 114,
@@ -117,6 +138,11 @@ pub(super) const OP_HS_DECLS: u32 = 113;
 pub(super) const OP_HS_CONTROL_POINT_PHASE: u32 = 114;
 pub(super) const OP_HS_FORK_PHASE: u32 = 115;
 pub(super) const OP_HS_JOIN_PHASE: u32 = 116;
+// Shader Model 5 names the stream in every one of these, also when it has one.
+pub(super) const OP_EMIT_STREAM: u32 = 117;
+pub(super) const OP_CUT_STREAM: u32 = 118;
+pub(super) const OP_EMIT_THEN_CUT_STREAM: u32 = 119;
+pub(super) const OP_DCL_STREAM: u32 = 143;
 pub(super) const OP_DCL_INPUT_CONTROL_POINT_COUNT: u32 = 147;
 pub(super) const OP_DCL_OUTPUT_CONTROL_POINT_COUNT: u32 = 148;
 pub(super) const OP_DCL_TESS_DOMAIN: u32 = 149;
@@ -206,6 +232,14 @@ pub(super) const fn integer_operands(opcode: u32) -> bool {
             | OP_ISHR
             | OP_ITOF
             | OP_UDIV
+            | OP_COUNTBITS
+            | OP_FIRSTBIT_HI
+            | OP_FIRSTBIT_LO
+            | OP_FIRSTBIT_SHI
+            | OP_UBFE
+            | OP_IBFE
+            | OP_BFI
+            | OP_BFREV
             | OP_ULT
             | OP_UGE
             | OP_UMUL
@@ -274,12 +308,15 @@ pub(super) mod register {
     pub(in super::super) const TEMP: u32 = 0;
     pub(in super::super) const INPUT: u32 = 1;
     pub(in super::super) const OUTPUT: u32 = 2;
+    pub(in super::super) const INDEXABLE_TEMP: u32 = 3;
     pub(in super::super) const IMMEDIATE32: u32 = 4;
     pub(in super::super) const IMMEDIATE64: u32 = 5;
     pub(in super::super) const SAMPLER: u32 = 6;
     pub(in super::super) const RESOURCE: u32 = 7;
     pub(in super::super) const CONSTANT_BUFFER: u32 = 8;
     pub(in super::super) const IMMEDIATE_CONSTANT_BUFFER: u32 = 9;
+    /// `vPrim`: the number of the primitive.
+    pub(in super::super) const INPUT_PRIMITIVE_ID: u32 = 11;
     pub(in super::super) const OUTPUT_DEPTH: u32 = 12;
     /// `vOutputControlPointID`: which control point the hull phase writes.
     pub(in super::super) const OUTPUT_CONTROL_POINT_ID: u32 = 22;
