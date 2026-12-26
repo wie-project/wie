@@ -282,7 +282,7 @@ impl CpuEngine for IcedCpu {
     }
 
     fn mem_discard(&mut self, address: u64, len: usize) -> bool {
-        lock_rd(&self.mem).mem_discard(address, len)
+        lock_wr(&self.mem).mem_discard(address, len, &mut |_, replace| replace())
     }
 
     fn mem_generation(&self) -> u64 {
@@ -300,7 +300,7 @@ impl CpuEngine for IcedCpu {
     }
 
     fn virtual_free(&mut self, addr: u64, size: usize, free_type: u32) -> Result<(), CpuError> {
-        lock_wr(&self.mem).virtual_free(addr, size, free_type)
+        lock_wr(&self.mem).virtual_free(addr, size, free_type, &mut |_, replace| replace())
     }
 
     fn virtual_protect(
