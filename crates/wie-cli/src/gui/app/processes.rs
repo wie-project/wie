@@ -264,6 +264,7 @@ impl ApplicationHandler<WieEvent> for GuestApps {
             self.check_quit(event_loop);
         }
         self.apps().for_each(WieApp::flush_drop);
+        self.apps().for_each(WieApp::sync_text_input);
         let retry = self.apps().filter_map(WieApp::rearm_parked_presents).min();
         let retry = retry.into_iter().chain(self.quit_check).min();
         // Always set: a deadline left in place after it passed would make the
@@ -279,7 +280,9 @@ impl ApplicationHandler<WieEvent> for GuestApps {
             WieEvent::ForceQuit => self.force_quit(event_loop),
             WieEvent::KeepWaiting => self.quit_check = Some(Instant::now() + QUIT_PATIENCE),
             #[cfg(target_os = "macos")]
-            event @ WieEvent::MenuEvent(_) => self.front_app().user_event(event_loop, event),
+            event @ (WieEvent::MenuEvent(_) | WieEvent::Typed { .. }) => {
+                self.front_app().user_event(event_loop, event)
+            }
             event @ WieEvent::ScriptWindow(_) => self.front_app().user_event(event_loop, event),
             event => self.root.user_event(event_loop, event),
         }

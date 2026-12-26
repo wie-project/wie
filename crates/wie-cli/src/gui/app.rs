@@ -37,6 +37,8 @@ mod input_events;
 /// mapping, parent-window resolution, the no-parent NSAlert fallback).
 mod native_dialog;
 mod processes;
+#[cfg(target_os = "macos")]
+mod text_input;
 
 #[cfg(target_os = "macos")]
 pub(crate) use chrome::{on_menu_tracking, pop_up_menu};
@@ -63,6 +65,12 @@ pub enum ScriptWindow {
 ///
 /// Named by the [`menu_bar`] module in its event-loop proxy.
 pub enum WieEvent {
+    /// Text that comes from no key (the emoji panel, the accent menu), and how
+    /// many typed characters it replaces.
+    Typed {
+        text: String,
+        replace: usize,
+    },
     /// A frame was published and the wake callback fired. `published_at` is
     /// the wake timestamp — the event loop measures wake→redraw latency.
     Frame {
@@ -118,6 +126,7 @@ impl WieApp {
             mouse_buttons: 0,
             cursor_pos: (0.0, 0.0),
             drop: None,
+            text_input: text_input::TextInputState::default(),
             window_move: None,
             cursor_target: None,
             focused_window: None,
@@ -1126,6 +1135,8 @@ struct WieApp {
     mouse_buttons: u16,
     /// Last reported cursor position in client coords (x, y).
     cursor_pos: (f64, f64),
+    /// What the macOS input method was told about the focused window.
+    text_input: text_input::TextInputState,
     /// The files being dropped: the window, the point in it, the paths.
     drop: Option<(u64, (i32, i32), Vec<std::path::PathBuf>)>,
     /// The window the guest asked to have dragged with the held left button,
@@ -1370,6 +1381,7 @@ impl ApplicationHandler<WieEvent> for WieApp {
             | WieEvent::Quit
             | WieEvent::ForceQuit
             | WieEvent::KeepWaiting => {}
+            WieEvent::Typed { text, replace } => self.type_text(&text, replace),
             WieEvent::HostInterrupt => {
                 // The guest thread already printed the profile report; record
                 // WHY the loop ended so `run_gui_windowed` exits 130 — unless

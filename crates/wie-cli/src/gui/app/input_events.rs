@@ -40,6 +40,7 @@ use winit::window::WindowId;
 use wie_runtime::host::{ClientPoint, HOST_GEOMETRY_WPARAM, HostMouseButton};
 
 use super::chrome::pointer_in;
+use super::text_input;
 use super::{WHEEL_DELTA, WieApp, client_origin, post_host_move, wheel_steps};
 use crate::gui::input;
 
@@ -111,6 +112,9 @@ impl WieApp {
                 };
                 let hwnd = handle.focus_window().unwrap_or(event_hwnd);
                 let pressed = matches!(event.state, winit::event::ElementState::Pressed);
+                if pressed && text_input::was_taken(event, self.modifiers) {
+                    return;
+                }
                 let (vk, side) = input::virt_key_and_side_from_physical(event.physical_key);
                 // Feed the guest keyboard-state table so GetKeyState /
                 // GetAsyncKeyState / IsDialogMessage (Shift+Tab) see
@@ -174,11 +178,15 @@ impl WieApp {
                     } else {
                         Some(typed)
                     };
-                    if let Some(character) = character {
-                        let wparam = u64::from(u32::from(character));
-                        handle.post_message(hwnd, char_message, wparam, lparam);
+                    // A message carries one UTF-16 unit.
+                    for unit in character.iter().collect::<String>().encode_utf16() {
+                        handle.post_message(hwnd, char_message, u64::from(unit), lparam);
                     }
                 }
+                return;
+            }
+            WindowEvent::Ime(event) => {
+                self.input_method(window_id, event);
                 return;
             }
             WindowEvent::Occluded(occluded) => {
