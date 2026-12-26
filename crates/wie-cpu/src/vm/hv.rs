@@ -1235,6 +1235,11 @@ impl Vm {
         // EnTSO: x86 memory ordering.
         let actlr = self.sys(ACTLR_EL1)?;
         self.set_sys(ACTLR_EL1, actlr | 2)?;
+        // Translated code has no barriers of its own, so without this the
+        // guest's threads would go wrong at random.
+        if self.sys(ACTLR_EL1)? & 2 == 0 {
+            return Err("the CPU refused x86 memory ordering (ACTLR_EL1.EnTSO)".into());
+        }
         // `PSTATE.SSBS`, or the store/reload of guest flags in the
         // translator's slow paths runs at half speed.
         let cpsr = self.get(REG_CPSR)?;
