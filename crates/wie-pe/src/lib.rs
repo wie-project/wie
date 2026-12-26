@@ -25,8 +25,8 @@ pub mod clr;
 pub mod identity;
 pub mod resources;
 pub use clr::{
-    CLR_HEADER_SIZE, ClrHeader, PeImage, clr_header_from_bytes, clr_header_from_parsed,
-    is_il_only_bytes,
+    CLR_HEADER_SIZE, ClrHeader, PeImage, assembly_as_pe64, clr_header_from_bytes,
+    clr_header_from_parsed, is_il_only_bytes,
 };
 pub use identity::{AppIdentity, NameSource, app_identity_from_bytes, app_identity_of};
 pub use resources::{
@@ -195,6 +195,42 @@ pub fn quote_windows_arg(arg: &str) -> String {
     quoted.extend(std::iter::repeat_n('\\', backslashes));
     quoted.push('"');
     quoted
+}
+
+/// Where the header keeps the size of the exception directory, and the size it
+/// should have, when it is not a whole number of entries.
+///
+/// .NET ends the table of its precompiled assemblies with a 4-byte marker,
+/// which [`PE::parse`] refuses.
+#[must_use]
+pub fn uneven_exception_directory(bytes: &[u8]) -> Option<(usize, u32)> {
+    /// `IMAGE_DOS_HEADER::e_lfanew`.
+    const HEADER_OFFSET_AT: usize = 0x3C;
+    /// `IMAGE_RUNTIME_FUNCTION_ENTRY`.
+    const ENTRY_SIZE: u32 = 12;
+    /// From the PE signature to the optional header.
+    const OPTIONAL_AT: usize = 4 + 20;
+    /// `IMAGE_NT_OPTIONAL_HDR64_MAGIC`.
+    const PE64: u16 = 0x20B;
+    /// From there to `DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size`.
+    const SIZE_AT: usize = 112 + 3 * 8 + 4;
+    let dword = |at: usize| {
+        bytes
+            .get(at..)?
+            .first_chunk()
+            .copied()
+            .map(u32::from_le_bytes)
+    };
+    let optional = usize::try_from(dword(HEADER_OFFSET_AT)?)
+        .ok()?
+        .checked_add(OPTIONAL_AT)?;
+    if bytes.get(optional..)?.first_chunk() != Some(&PE64.to_le_bytes()) {
+        return None;
+    }
+    let at = optional.checked_add(SIZE_AT)?;
+    let size = dword(at)?;
+    let rest = size.checked_rem(ENTRY_SIZE)?;
+    (rest != 0).then(|| (at, size.saturating_sub(rest)))
 }
 
 /// Whether the image is a console program, going by its header alone.
@@ -388,6 +424,9 @@ pub struct PeMapPlan {
     pub header_size: u32,
     /// Section map entries with final protects
     pub sections: Vec<PeSectionMap>,
+    /// RVA and size of the unwind table, `IMAGE_DIRECTORY_ENTRY_EXCEPTION`:
+    /// most images give it a `.pdata` section, .NET's compiled ones do not
+    pub exception_table: Option<(u32, u32)>,
 }
 
 impl PeMapPlan {
@@ -472,6 +511,11 @@ pub fn pe_map_plan_from_parsed(pe: &PE<'_>, bytes: &[u8]) -> Result<PeMapPlan> {
         size_of_image: identity.size_of_image,
         header_size: identity.size_of_headers,
         sections,
+        exception_table: pe
+            .header
+            .optional_header
+            .and_then(|header| header.data_directories.get_exception_table().copied())
+            .map(|table| (table.virtual_address, table.size)),
     })
 }
 

@@ -198,6 +198,81 @@ pub fn is_il_only_bytes(bytes: &[u8]) -> Result<bool> {
     Ok(clr_header_from_bytes(bytes)?.is_some_and(|header| header.is_il_only()))
 }
 
+/// A PE32 assembly for any processor as the 64-bit image Windows loads it as.
+///
+/// Its code is all IL, so only the header is 32-bit: the optional header grows
+/// to the PE32+ form, and loses its entry point and imports, which start a 32-bit
+/// .NET Framework. The machine stays i386: .NET tells such an image by it.
+/// `None` for any other image.
+#[must_use]
+pub fn assembly_as_pe64(bytes: &[u8]) -> Option<Vec<u8>> {
+    /// `IMAGE_DOS_HEADER::e_lfanew`.
+    const HEADER_OFFSET_AT: usize = 0x3C;
+    /// From the PE signature to the optional header.
+    const OPTIONAL_AT: usize = 4 + 20;
+    /// Where the optional header's size is, from the PE signature.
+    const OPTIONAL_SIZE_AT: usize = 4 + 16;
+    const PE32_MAGIC: u16 = 0x10B;
+    const PE64_MAGIC: u16 = 0x20B;
+    const SECTION_HEADER_SIZE: usize = 40;
+    /// What the header grows by: `BaseOfData` goes, and `ImageBase` and the four
+    /// stack and heap sizes become 8 bytes wide.
+    const GROWTH: usize = 16;
+    const DIRECTORIES_AT: usize = 112;
+    const IMPORT: usize = 1;
+    const IMPORT_ADDRESSES: usize = 12;
+
+    // Every DLL load asks, and all but these end here.
+    let signature = usize::try_from(read_u32(bytes, HEADER_OFFSET_AT).ok()?).ok()?;
+    let optional = signature.checked_add(OPTIONAL_AT)?;
+    if read_u16(bytes, optional).ok()? != PE32_MAGIC {
+        return None;
+    }
+    let pe = PE::parse(bytes).ok()?;
+    let clr = clr_header_from_parsed(&pe, bytes).ok()??;
+    if !clr.is_il_only() || clr.flags & ClrHeader::FLAG_32BIT_REQUIRED != 0 {
+        return None;
+    }
+    let old_size = usize::from(pe.header.coff_header.size_of_optional_header);
+    let sections = optional.checked_add(old_size)?;
+    let sections_end = sections.checked_add(pe.sections.len().checked_mul(SECTION_HEADER_SIZE)?)?;
+    // The file's own padding has to take the growth.
+    if bytes.get(sections_end..sections_end.checked_add(GROWTH)?)? != [0; GROWTH] {
+        return None;
+    }
+
+    let old = bytes.get(optional..sections)?;
+    let mut new = Vec::with_capacity(old_size.checked_add(GROWTH)?);
+    new.extend_from_slice(&PE64_MAGIC.to_le_bytes());
+    new.extend_from_slice(old.get(2..16)?);
+    new.extend_from_slice(&[0; 4]); // AddressOfEntryPoint
+    new.extend_from_slice(old.get(20..24)?);
+    new.extend_from_slice(old.get(28..32)?); // ImageBase
+    new.extend_from_slice(&[0; 4]);
+    new.extend_from_slice(old.get(32..72)?);
+    for size in old.get(72..88)?.chunks(4) {
+        new.extend_from_slice(size);
+        new.extend_from_slice(&[0; 4]);
+    }
+    new.extend_from_slice(old.get(88..)?);
+    for directory in [IMPORT, IMPORT_ADDRESSES] {
+        let at = DIRECTORIES_AT.checked_add(directory.checked_mul(8)?)?;
+        new.get_mut(at..at.checked_add(8)?)?.fill(0);
+    }
+
+    let mut image = bytes.to_vec();
+    let grown = u16::try_from(new.len()).ok()?;
+    new.extend_from_slice(bytes.get(sections..sections_end)?);
+    image
+        .get_mut(optional..optional.checked_add(new.len())?)?
+        .copy_from_slice(&new);
+    let size_field = signature.checked_add(OPTIONAL_SIZE_AT)?;
+    image
+        .get_mut(size_field..size_field.checked_add(2)?)?
+        .copy_from_slice(&grown.to_le_bytes());
+    Some(image)
+}
+
 /// Decode an `IMAGE_COR20_HEADER` at a raw file `offset`.
 fn read_clr_header(bytes: &[u8], offset: usize) -> Result<ClrHeader> {
     // Field order and offsets: ECMA-335 II.25.3.3. `crate::read_u16/read_u32`

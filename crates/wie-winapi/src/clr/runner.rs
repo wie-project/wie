@@ -190,23 +190,25 @@ fn entry_argument(image: &[u8]) -> Result<EntryArgumentKind> {
 }
 
 /// The CLI metadata root of `image`.
+/// The libraries a managed image (64-bit or any-processor) calls into, as its
+/// metadata spells them.
+pub fn called_libraries(image: &[u8]) -> Result<Vec<String>> {
+    let header = wie_pe::clr_header_from_bytes(image)
+        .context("reading IMAGE_COR20_HEADER")?
+        .context("the image has no CLR header")?;
+    let metadata = wie_clr::Metadata::parse(metadata_bytes(image, &header)?)
+        .context("parsing CLI metadata")?;
+    (1..=metadata.row_count(wie_clr::table::MODULE_REF))
+        .map(|row| Ok(metadata.module_ref(row)?.name))
+        .collect()
+}
+
 fn metadata_bytes<'a>(image: &'a [u8], header: &wie_pe::ClrHeader) -> Result<&'a [u8]> {
     let (rva, size) = header
         .metadata_range()
         .context("the CLR header has no metadata directory")?;
-    let plan = wie_pe::pe_map_plan_from_bytes(image).context("mapping PE sections")?;
-    let offset = plan
-        .sections
-        .iter()
-        .find_map(|section| {
-            let delta = rva.checked_sub(section.va)?;
-            if delta >= section.virtual_size.max(section.size_of_raw_data) {
-                return None;
-            }
-            let offset = section.pointer_to_raw_data.checked_add(delta)?;
-            usize::try_from(offset).ok()
-        })
-        .with_context(|| format!("metadata RVA {rva:#010x} is outside every section"))?;
+    let pe = wie_pe::PE::parse(image).context("reading PE headers")?;
+    let offset = wie_pe::rva_to_file_offset(&pe, rva)?;
     let end = offset
         .checked_add(usize::try_from(size).unwrap_or(0))
         .context("metadata range overflow")?;
