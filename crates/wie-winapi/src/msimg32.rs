@@ -267,7 +267,7 @@ enum BltPixelOp {
     },
     /// `TransparentBlt`: copy unless the pixel matches the color key.
     ColorKey {
-        /// The 0RGB key (`COLORREF` low 24 bits).
+        /// The 0RGB key.
         key: u32,
     },
 }
@@ -324,10 +324,8 @@ fn handle_transparent_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     blit_dib_to_dib(ctx, "TransparentBlt", &TRANSPARENTBLT_NAMES, |engine| {
         let cr_transparent = low_u32(arg(engine, 10)?, "TransparentBlt crTransparent")
             .context("failed to read TransparentBlt crTransparent")?;
-        // COLORREF is 0x00RRGGBB; the DIB pixel's low 24 bits are the
-        // same fields.
         Ok(BltPixelOp::ColorKey {
-            key: cr_transparent & 0x00FF_FFFF,
+            key: crate::gdi32::swap_colorref(cr_transparent),
         })
     })
 }
