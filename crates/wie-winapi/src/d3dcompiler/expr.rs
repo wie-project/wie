@@ -382,7 +382,7 @@ impl Gen<'_> {
             }
             BinOp::Mul => {
                 if integral {
-                    self.op2(opcode::IMUL, left, right, Scalar::Int)
+                    self.imul(left, right)
                 } else {
                     let left = self.as_float(left);
                     let right = self.as_float(right);
@@ -895,22 +895,11 @@ impl Gen<'_> {
                 let scaled = self.op2(opcode::MUL, logged, exponent, Scalar::Float);
                 self.op1(opcode::EXP, scaled, Scalar::Float)
             }
-            // `sincos` writes cos to `.x` and sin to `.y`.
-            "sin" => {
-                let pair = self.op1(opcode::SINCOS, first_value, Scalar::Float);
-                Src {
-                    swizzle: [1, 1, 1, 1],
-                    ..pair
-                }
-            }
-            "cos" => self.op1(opcode::SINCOS, first_value, Scalar::Float),
+            "sin" => self.sincos(first_value).0,
+            "cos" => self.sincos(first_value).1,
             "tan" => {
-                let pair = self.op1(opcode::SINCOS, first_value, Scalar::Float);
-                let sine = Src {
-                    swizzle: [1, 1, 1, 1],
-                    ..pair
-                };
-                self.op2(opcode::DIV, sine, pair, Scalar::Float)
+                let (sine, cosine) = self.sincos(first_value);
+                self.op2(opcode::DIV, sine, cosine, Scalar::Float)
             }
             "sign" => {
                 let value = first_value;
@@ -1227,15 +1216,34 @@ impl Gen<'_> {
                 Some(expression) => self.src_expr(expression)?,
                 None => self.imm([0.0; 4]),
             };
+            // The mip travels in the last lane of the coordinate.
+            let at = self.temp();
+            self.emit(
+                opcode::MOV,
+                0,
+                &[Operand::write(Reg::Temp(at), 0x7), coord.operand()],
+            );
+            let lod = Src {
+                reg: match lod.reg {
+                    Reg::Immediate([level, ..]) => Reg::Immediate([level; 4]),
+                    reg => reg,
+                },
+                swizzle: [lod.swizzle[0]; 4],
+                ..lod
+            };
+            self.emit(
+                opcode::MOV,
+                0,
+                &[Operand::write(Reg::Temp(at), 0x8), lod.operand()],
+            );
             let dest = self.temp();
             self.emit(
                 op,
                 0,
                 &[
                     Operand::write(Reg::Temp(dest), 0xF),
-                    coord.operand(),
+                    Operand::read(Reg::Temp(at)),
                     Operand::read(Reg::Resource(texture)),
-                    lod.operand(),
                 ],
             );
             return Ok(Value::Vector(Src {
