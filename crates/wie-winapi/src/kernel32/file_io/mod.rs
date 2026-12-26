@@ -31,7 +31,7 @@ pub use watch::*;
 pub(crate) mod coherence;
 mod dir;
 pub(crate) mod open;
-mod path;
+pub(crate) mod path;
 mod rw;
 mod time;
 mod vol;
