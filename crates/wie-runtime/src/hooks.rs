@@ -3,7 +3,7 @@
 use anyhow::Result;
 use foldhash::{HashMap, HashSet, HashSetExt};
 use std::borrow::Cow;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use wie_winapi::port::{
     ApiHandler, ComIface, ComMethod, FakeVa, FreeHandler, SOFT_UNRESOLVED_COUNT, WinApiId,
     WinApiTraits, builtin_export_library, decode_ext_com, decode_fake_va, encode_export,
@@ -59,11 +59,42 @@ pub(crate) struct SoftApiTable {
 
 #[derive(Debug, Default)]
 struct SoftRows {
+    /// The first rows, which other guest processes may share.
+    common: Arc<Names>,
+    /// The rows after them.
+    own: Names,
+}
+
+#[derive(Debug, Default)]
+struct Names {
     entries: Vec<RuntimeFakeApiEntry>,
-    /// Lowercase `(library, name)` → index into `entries`.
+    /// Lowercase `(library, name)` → index in the whole table.
     ///
     /// Only used by [`SoftApiTable::intern`]; stops are decoded by dense index.
     lookup: HashMap<SoftApiKey, u16>,
+}
+
+impl SoftRows {
+    fn len(&self) -> usize {
+        self.common.entries.len() + self.own.entries.len()
+    }
+
+    fn get(&self, index: usize) -> Option<&RuntimeFakeApiEntry> {
+        match index.checked_sub(self.common.entries.len()) {
+            None => self.common.entries.get(index),
+            Some(index) => self.own.entries.get(index),
+        }
+    }
+
+    fn find(&self, key: &SoftApiKey) -> Option<&RuntimeFakeApiEntry> {
+        let common = self.common.lookup.get(key);
+        let index = common.or_else(|| self.own.lookup.get(key))?;
+        self.get(usize::from(*index))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &RuntimeFakeApiEntry> {
+        self.common.entries.iter().chain(&self.own.entries)
+    }
 }
 
 impl SoftApiTable {
@@ -71,14 +102,36 @@ impl SoftApiTable {
     #[must_use]
     pub(crate) fn get(&self, index: u16) -> Option<RuntimeFakeApiEntry> {
         let rows = self.rows.read().unwrap_or_else(PoisonError::into_inner);
-        rows.entries.get(usize::from(index)).cloned()
+        rows.get(usize::from(index)).cloned()
     }
 
     /// Every entry interned so far.
     #[must_use]
     pub(crate) fn snapshot(&self) -> Vec<RuntimeFakeApiEntry> {
         let rows = self.rows.read().unwrap_or_else(PoisonError::into_inner);
-        rows.entries.clone()
+        rows.iter().cloned().collect()
+    }
+
+    /// Keep the rows so far in the memory of the last guest process that had the
+    /// same ones, as the processes of one program do: they are several MB.
+    pub(crate) fn share(&self) {
+        static LAST: Mutex<Weak<Names>> = Mutex::new(Weak::new());
+        let mut rows = self.rows.write().unwrap_or_else(PoisonError::into_inner);
+        if !rows.common.entries.is_empty() {
+            return;
+        }
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        let same = |a: &RuntimeFakeApiEntry, b: &RuntimeFakeApiEntry| {
+            // The rest of an entry follows from its names.
+            (&a.library, &a.name, a.iat_slot_va) == (&b.library, &b.name, b.iat_slot_va)
+        };
+        let mine = std::mem::take(&mut rows.own);
+        let known = last.upgrade().filter(|known| {
+            known.entries.len() == mine.entries.len()
+                && std::iter::zip(&known.entries, &mine.entries).all(|(a, b)| same(a, b))
+        });
+        rows.common = known.unwrap_or_else(|| Arc::new(mine));
+        *last = Arc::downgrade(&rows.common);
     }
 
     /// The VA `(library, name)` already occupies, without interning it.
@@ -92,10 +145,7 @@ impl SoftApiTable {
     pub(crate) fn va_for(&self, library: &str, name: &str) -> Option<u64> {
         let key = SoftApiKey::new(library, name);
         let rows = self.rows.read().unwrap_or_else(PoisonError::into_inner);
-        let index = *rows.lookup.get(&key)?;
-        rows.entries
-            .get(usize::from(index))
-            .map(|entry| entry.fake_target_va)
+        rows.find(&key).map(|entry| entry.fake_target_va)
     }
 
     /// Intern `(library, name)` → encoded VA (stable across duplicates).
@@ -107,13 +157,11 @@ impl SoftApiTable {
     ) -> Result<(u64, RuntimeFakeApiEntry)> {
         let key = SoftApiKey::new(library, name);
         let mut rows = self.rows.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(&idx) = rows.lookup.get(&key)
-            && let Some(existing) = rows.entries.get(usize::from(idx))
-        {
+        if let Some(existing) = rows.find(&key) {
             return Ok((existing.fake_target_va, existing.clone()));
         }
 
-        let idx = rows.entries.len();
+        let idx = rows.len();
         let idx_u16 =
             u16::try_from(idx).map_err(|_| anyhow::anyhow!("soft API table exceeds 65535"))?;
         if idx_u16 >= SOFT_UNRESOLVED_COUNT {
@@ -121,8 +169,8 @@ impl SoftApiTable {
         }
         let va = encode_unresolved(idx_u16);
         let entry = fake_api_entry(va, library.to_owned(), name.to_owned(), iat_slot_va);
-        rows.entries.push(entry.clone());
-        rows.lookup.insert(key, idx_u16);
+        rows.own.entries.push(entry.clone());
+        rows.own.lookup.insert(key, idx_u16);
         Ok((va, entry))
     }
 }
@@ -247,7 +295,11 @@ pub(crate) fn fake_api_entry(
     };
     let mut traits = winapi_id.map(WinApiId::traits).unwrap_or_default();
     // ExitProcess: handled specially in the session loop.
-    if library.eq_ignore_ascii_case("KERNEL32.dll") && name.eq_ignore_ascii_case("ExitProcess") {
+    let host = library.to_ascii_lowercase();
+    if name.eq_ignore_ascii_case("ExitProcess")
+        && (matches!(host.as_str(), "kernel32.dll" | "kernelbase.dll")
+            || host.starts_with("api-ms-win-core-processthreads-"))
+    {
         traits = WinApiTraits::EMPTY.with_exit_process();
     }
     // Align traits with planted guest stubs even if WinApiId map is incomplete.
@@ -432,6 +484,35 @@ mod tests {
     use wie_winapi::port::{DInput8Iface, DirectInput8Method, DirectInputDevice8Method};
 
     use crate::memory::build_default_environment_strings_w;
+
+    /// Two processes that start with the same names share them, and each keeps
+    /// its own later ones at the same indices as without that.
+    #[test]
+    fn equal_tables_share_their_rows_and_grow_apart() {
+        let start = |names: &[&str]| {
+            let mut table = SoftApiTable::default();
+            for name in names {
+                let _row = table.intern("share-test.dll", name, 0).expect("room");
+            }
+            table.share();
+            table
+        };
+        let common = |table: &SoftApiTable| Arc::as_ptr(&table.rows.read().expect("lock").common);
+        let (mut a, mut b) = (start(&["One", "Two"]), start(&["One", "Two"]));
+        assert_eq!(common(&a), common(&b));
+        assert_ne!(common(&a), common(&start(&["One", "Three"])));
+
+        let (one, _) = a.intern("SHARE-TEST.dll", "one", 0).expect("known");
+        assert_eq!(a.va_for("share-test.dll", "One"), Some(one));
+        let (four, _) = a.intern("share-test.dll", "Four", 0).expect("room");
+        let (five, _) = b.intern("share-test.dll", "Five", 0).expect("room");
+        assert_eq!(four, five, "the first index after the shared rows");
+        let name = |table: &SoftApiTable| table.get(2).map(|entry| entry.name.to_string());
+        assert_eq!(name(&a).as_deref(), Some("Four"));
+        assert_eq!(name(&b).as_deref(), Some("Five"));
+        assert_eq!(a.va_for("share-test.dll", "Five"), None);
+        assert_eq!(b.snapshot().len(), 3);
+    }
 
     /// Every modelled `IDirectInput8` / `IDirectInputDevice8` slot must resolve
     /// to `dinput8.dll` with a name the dispatcher recognises. A COM stop that
