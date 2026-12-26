@@ -127,6 +127,8 @@ const MAX_DATAGRAM: usize = 65_507;
 const FIONBIO_32: u32 = 0x8004_667E;
 /// `FIONBIO` (winsock2.h), 64-bit `u_long` width — what a Win64 guest passes.
 const FIONBIO_64: u32 = 0x8008_667E;
+/// `FIONREAD` (winsock2.h): how many bytes wait to be read.
+const FIONREAD: u32 = 0x4004_667F;
 
 // Socket options this module acts on (winsock2.h / ws2ipdef.h).
 /// `TCP_NODELAY` at `IPPROTO_TCP` — applied with `TcpStream::set_nodelay`.
@@ -1172,10 +1174,12 @@ pub(crate) const ORDINALS: &[(u16, &str)] = &[
     (21, "setsockopt"),
     (22, "shutdown"),
     (23, "socket"),
+    (52, "gethostbyname"),
     (57, "gethostname"),
     (111, "wsagetlasterror"),
     (112, "wsasetlasterror"),
     (115, "wsastartup"),
+    (116, "wsacleanup"),
     (151, "__wsafdisset"),
 ];
 
@@ -2374,19 +2378,50 @@ fn handle_getsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
     finish(engine, 0)
 }
 
+/// What one `recv` on `handle` would return now, or the Winsock error.
+// shortcut: counts at most 64 KiB of a stream, use the host's own `FIONREAD` when
+// a guest sizes one buffer from it
+fn available_bytes(winsock: &mut Ws2State, handle: u64) -> Result<u32, u32> {
+    let readable = winsock.is_readable(handle);
+    let count = match winsock.sockets.get_mut(&handle) {
+        None => return Err(WSAENOTSOCK),
+        Some(HostSocket::TcpStream(stream)) if readable => {
+            let mut buffer = vec![0_u8; 1 << 16];
+            // The probe above left the host socket blocking, and saw data, the
+            // end of the stream or an error: none of them waits.
+            stream
+                .peek(&mut buffer)
+                .map_err(|error| wsa_error_from_io(&error))?
+        }
+        Some(HostSocket::Udp(_)) => {
+            pending_datagram(winsock, handle, true).map_or(0, |(bytes, _peer)| bytes.len())
+        }
+        Some(_) => 0,
+    };
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
 /// `int ioctlsocket(SOCKET s, long cmd, u_long *argp)`
 ///
 /// `FIONBIO` flips non-blocking mode (1 = non-blocking, 0 = blocking): it is
 /// recorded in the socket table, where `connect` reads it, and applied to the
-/// host socket the same way `WSAIoctl`'s `FIONBIO` does; `SO_ERROR` is never
-/// pending, so `FIONREAD`-family commands and everything else fail with
-/// `WSAEINVAL` — honest, not faked.
+/// host socket the same way `WSAIoctl`'s `FIONBIO` does. `FIONREAD` answers with
+/// [`available_bytes`]; everything else fails with `WSAEINVAL`.
 fn handle_ioctlsocket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let socket = engine.read_rcx()?;
     let ioctl_command = low_u32(engine.read_rdx()?, "ioctlsocket cmd")?;
     let argp_va = engine.read_r8()?;
+    if ioctl_command == FIONREAD && argp_va != 0 {
+        return match available_bytes(state.ws2(), socket) {
+            Ok(count) => {
+                write_u32(engine, argp_va, count)?;
+                finish(engine, 0)
+            }
+            Err(error) => finish_wsa_error(engine, state, error),
+        };
+    }
     if (ioctl_command != FIONBIO_32 && ioctl_command != FIONBIO_64) || argp_va == 0 {
         return finish_wsa_error(engine, state, WSAEINVAL);
     }
@@ -3262,6 +3297,24 @@ fn handle_wsa_ioctl(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
         }
         ctx.state.set_last_error(WSAENOTSOCK);
         return finish(&mut *ctx.engine, SOCKET_ERROR);
+    }
+    if code == FIONREAD {
+        let out_buf = arg(&mut *ctx.engine, 4)?;
+        let answer = if out_buf == 0 {
+            Err(WSAEFAULT)
+        } else {
+            available_bytes(ctx.state.ws2(), sock)
+        };
+        return match answer {
+            Ok(count) => {
+                write_u32(&mut *ctx.engine, out_buf, count)?;
+                if out_bytes_ptr != 0 {
+                    write_u32(&mut *ctx.engine, out_bytes_ptr, 4)?;
+                }
+                finish(&mut *ctx.engine, 0)
+            }
+            Err(error) => finish_wsa_error(&mut *ctx.engine, ctx.state, error),
+        };
     }
     if code == SIO_ADDRESS_LIST_SORT {
         return address_list_sort(ctx, in_buf, out_bytes_ptr);
@@ -4364,6 +4417,13 @@ mod tests {
     /// Second scratch address (a second `sockaddr`, or a length cell).
     const SCRATCH_ALT: u64 = 0x8_2000;
 
+    #[test]
+    fn every_ordinal_has_a_handler() {
+        for (ordinal, name) in ORDINALS {
+            assert!(EXPORTS.contains(name), "{ordinal} is {name}");
+        }
+    }
+
     /// Dispatch one `WS2_32.dll` export through the real table, re-entering a
     /// call that parked as the runtime does.
     fn dispatch(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> u64 {
@@ -4832,7 +4892,20 @@ mod tests {
         let wait = park(engine, state, "recv");
         peer.write_all(b"hi").expect("send");
         assert!(woken(&wait), "the bytes end the wait");
+        let waiting = |engine: &mut IcedCpu, state: &mut WinApiState| {
+            write_args(engine, [stream, u64::from(FIONREAD), SCRATCH + 64, 0]);
+            assert_eq!(dispatch(engine, state, "ioctlsocket"), 0);
+            read_u32(engine, SCRATCH + 64).expect("the count")
+        };
+        let stack = engine.read_rsp().expect("rsp");
+        assert_eq!(waiting(engine, state), 2);
+        engine.write_rsp(stack).expect("rsp");
+        write_args(engine, [stream, SCRATCH, 8, 0]);
         assert_eq!(dispatch_once(engine, state, "recv").expect("reads"), 2);
+        let stack = engine.read_rsp().expect("rsp");
+        assert_eq!(waiting(engine, state), 0);
+        engine.write_rsp(stack).expect("rsp");
+        write_args(engine, [stream, SCRATCH, 8, 0]);
 
         let wait = park(engine, state, "recv");
         // Another thread's call: this one's stack stays as it is.
