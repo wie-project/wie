@@ -621,3 +621,25 @@ fn the_url_history_is_bounded_too() {
         Some(&format!("mailto:?subject=message%20{latest}", latest = MAX_RECORDED)[..])
     );
 }
+
+/// Only web and mail addresses reach the host: `open` would start a program
+/// for a file or an unknown scheme.
+#[test]
+fn only_web_and_mail_addresses_open_on_the_host() {
+    for url in [
+        "https://example.com/?a=1",
+        "HTTP://example.com",
+        "mailto:a@b.c",
+    ] {
+        assert!(super::open_address(url), "{url}");
+    }
+    for url in [
+        "file:///etc/passwd",
+        "/Applications/X.app",
+        "x-apple:y",
+        "-a",
+        "",
+    ] {
+        assert!(!super::open_address(url), "{url}");
+    }
+}

@@ -59,6 +59,8 @@ crate::soft_dispatch::soft_exports! {
     ("pathisuncserverw", handle_path_is_unc_server_w),
     ("pathisuncserversharea", handle_path_is_unc_server_share_a),
     ("pathisuncserversharew", handle_path_is_unc_server_share_w),
+    ("pathisurla", handle_path_is_url_a),
+    ("pathisurlw", handle_path_is_url_w),
     ("pathmatchspeca", handle_path_match_spec_a),
     ("pathmatchspecw", handle_path_match_spec_w),
     ("pathremovebackslasha", handle_path_remove_backslash_a),
@@ -97,6 +99,26 @@ pub fn handle_url_is_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
 /// Handles `SHLWAPI.dll!UrlIsW`.
 pub fn handle_url_is_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     url_is(ctx, true, "UrlIsW")
+}
+
+/// Handles `SHLWAPI.dll!PathIsURLA`.
+pub fn handle_path_is_url_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_url(ctx, false, "PathIsURLA")
+}
+/// Handles `SHLWAPI.dll!PathIsURLW`.
+pub fn handle_path_is_url_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_url(ctx, true, "PathIsURLW")
+}
+
+/// `BOOL PathIsURL(LPCTSTR pszPath)`.
+fn path_is_url(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api_name: &str,
+) -> Result<WinApiHandlerResult> {
+    let path_va = read_arg(ctx.engine, ArgReg::Rcx, api_name)?;
+    let path = String::from_utf16_lossy(&read_path(ctx.engine, path_va, wide, api_name)?);
+    ctx.finish(u64::from(url_answers(&path, 0)))
 }
 
 /// `BOOL UrlIs(LPCTSTR pszUrl, URLIS UrlIs)`.
