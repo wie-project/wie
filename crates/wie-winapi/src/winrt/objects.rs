@@ -285,8 +285,15 @@ fn dispatch_ui_settings2(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
 fn dispatch_ui_settings3(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     match slot {
         6 => {
-            let color_out = arg(ctx, 2)?;
-            write_ui_color(ctx, color_out)
+            let (which, color_out) = (arg(ctx, 1)?, arg(ctx, 2)?);
+            // `UIColorType`: 0 the background, 1 the text on it, the rest accents.
+            let dark = crate::dark_mode::host_is_dark();
+            match which & 0xFFFF_FFFF {
+                0 if dark => write_u32_out(ctx, color_out, 0x0000_00FF),
+                1 if !dark => write_u32_out(ctx, color_out, 0x0000_00FF),
+                0 | 1 => write_u32_out(ctx, color_out, 0xFFFF_FFFF),
+                _ => write_ui_color(ctx, color_out),
+            }
         }
         // 7: add_ColorValuesChanged(handler, EventRegistrationToken *token) —
         // no event ever fires, so the token is only bookkeeping for the caller.

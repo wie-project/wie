@@ -2492,9 +2492,10 @@ pub fn handle_reg_disable_predefined_cache(
     return_status(engine, ERROR_SUCCESS)
 }
 
-/// Handles `ADVAPI32.dll!RegNotifyChangeKeyValue` — accepted and never fires.
+/// Handles `ADVAPI32.dll!RegNotifyChangeKeyValue` — accepted, and fires only for
+/// the host's light or dark setting ([`crate::dark_mode`]).
 ///
-/// WIE has no change notifications: the event the caller passed is left
+/// WIE has no other change notifications: the event the caller passed is left
 /// unsignalled, so a guest that waits on it in a worker thread sees the
 /// documented "nothing changed yet" state rather than a spurious wakeup, and a
 /// guest that passed `fAsynchronous = FALSE` with no event blocks exactly as it
@@ -2503,11 +2504,19 @@ pub fn handle_reg_notify_change_key_value(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _key = engine.read_rcx().context("RegNotifyChangeKeyValue RCX")?;
+    let key = engine.read_rcx().context("RegNotifyChangeKeyValue RCX")?;
     let _watch_subtree = engine.read_rdx().context("RegNotifyChangeKeyValue RDX")?;
     let _notify_filter = engine.read_r8().context("RegNotifyChangeKeyValue R8")?;
-    let _event = engine.read_r9().context("RegNotifyChangeKeyValue R9")?;
+    let event = engine.read_r9().context("RegNotifyChangeKeyValue R9")?;
     let _asynchronous = arg(engine, 4).context("RegNotifyChangeKeyValue fAsynchronous")?;
+    let watches_colors = registry_key_full_path(ctx.state, key)
+        .is_some_and(|path| path.eq_ignore_ascii_case(crate::dark_mode::PERSONALIZE_KEY));
+    if event != 0 && watches_colors {
+        let events = &mut ctx.state.window_state().colors.events;
+        if !events.contains(&event) {
+            events.push(event);
+        }
+    }
     return_status(engine, ERROR_SUCCESS)
 }
 
