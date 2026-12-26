@@ -66,6 +66,13 @@ impl MessageQueues {
         self.by_tid.values().all(Vec::is_empty)
     }
 
+    /// Whether any thread still has a message `message` with `word_parameter`.
+    #[must_use]
+    pub fn holds(&self, message: u32, word_parameter: u64) -> bool {
+        let mut queued = self.by_tid.values().flatten();
+        queued.any(|it| (it.message, it.word_parameter) == (message, word_parameter))
+    }
+
     /// Record that `hwnd` belongs to guest thread `owner_tid` (see the
     /// `window_owner_tids` field docs).
     pub fn register_window_owner(&mut self, hwnd: u64, owner_tid: u32) {

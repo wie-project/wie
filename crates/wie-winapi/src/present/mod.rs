@@ -257,6 +257,10 @@ pub struct WindowSurface {
 /// invoked by the `MessageBoxA/W` handlers on the guest thread.
 pub type MessageBoxBridge = Box<dyn Fn(&str, &str, u32) -> i32 + Send>;
 
+/// Host context menu; blocks until the user picks a command or dismisses it.
+pub type PopupMenuBridge =
+    Box<dyn Fn(&crate::user32::popup_menu::PopupMenuRequest) -> Option<u32> + Send>;
+
 /// Host alert for `TaskDialogIndirect`, registered by the GUI presenter; blocks
 /// until the user answers, like [`MessageBoxBridge`].
 pub type TaskDialogBridge =
@@ -388,6 +392,8 @@ struct ChannelInner {
     gpu_class: foldhash::HashSet<crate::handles::Hwnd>,
     /// Windows whose frames have a real, premultiplied alpha channel.
     translucent: foldhash::HashSet<crate::handles::Hwnd>,
+    /// Title bars the guest styled itself.
+    looks: foldhash::HashMap<crate::handles::Hwnd, WindowLook>,
     /// Windows another process's adopted window covers: their own frames are
     /// behind it and stay unpublished (see [`peer_windows`]).
     covered: foldhash::HashSet<crate::handles::Hwnd>,
@@ -395,6 +401,16 @@ struct ChannelInner {
     /// presenter, read by the profile dump).
     present_ns: u128,
     present_ns_last: u128,
+}
+
+/// The title bar a guest asked for with `DwmSetWindowAttribute`. Windows draws
+/// a light one of the theme's colour when it says nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowLook {
+    /// `DWMWA_USE_IMMERSIVE_DARK_MODE`.
+    pub dark: bool,
+    /// `DWMWA_CAPTION_COLOR`, as red, green and blue.
+    pub caption: Option<(u8, u8, u8)>,
 }
 
 impl PresentChannel {
@@ -409,6 +425,7 @@ impl PresentChannel {
                 windows_rev: 0,
                 gpu_class: foldhash::HashSet::new(),
                 translucent: foldhash::HashSet::new(),
+                looks: foldhash::HashMap::new(),
                 covered: foldhash::HashSet::new(),
                 present_ns: 0,
                 present_ns_last: 0,
@@ -820,6 +837,23 @@ impl PresentChannel {
         let mut inner = self.lock_inner();
         inner.gpu_class.remove(&window);
         inner.translucent.remove(&window);
+        inner.looks.remove(&window);
+    }
+
+    /// Change what the title bar of `window` should look like.
+    pub(crate) fn set_look(
+        &self,
+        window: crate::handles::Hwnd,
+        change: impl FnOnce(&mut WindowLook),
+    ) {
+        change(self.lock_inner().looks.entry(window).or_default());
+    }
+
+    /// What the title bar of `window` should look like.
+    #[must_use]
+    pub fn window_look(&self, window: crate::handles::Hwnd) -> WindowLook {
+        let inner = self.lock_inner();
+        inner.looks.get(&window).copied().unwrap_or_default()
     }
 
     /// Set whether the alpha channel of `window`'s frames counts.
@@ -943,6 +977,8 @@ pub struct PresentState {
     /// Optional host alert for `TaskDialogIndirect`; without one the guest's
     /// own `comctl32` builds the dialog.
     pub task_dialog_bridge: Option<TaskDialogBridge>,
+    /// Optional host context menu; without one no menu opens.
+    pub popup_menu_bridge: Option<PopupMenuBridge>,
     /// Optional host open/save file-panel bridge, registered by the GUI
     /// presenter via `GuestHandle::set_file_dialog_bridge`.
     ///
@@ -1075,6 +1111,7 @@ impl PresentState {
             background_colors: foldhash::HashMap::new(),
             message_box_bridge: None,
             task_dialog_bridge: None,
+            popup_menu_bridge: None,
             file_dialog_bridge: None,
             record: None,
             frames_published: 0,
