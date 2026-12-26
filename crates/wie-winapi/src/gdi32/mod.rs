@@ -79,6 +79,10 @@ pub(crate) const EXPORTS: &[&str] = &[
     "createenhmetafilew",
     "createpalette",
     "createpatternbrush",
+    "createbrushindirect",
+    "getbkcolor",
+    "addfontresourceexw",
+    "removefontresourceexw",
     "createpolygonrgn",
     "createrectrgn",
     "createrectrgnindirect",
@@ -219,6 +223,11 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "getglyphoutlinea" => enumerate::handle_get_glyph_outline_a,
 
+        // The flags keep a font private to the process, which every one is here.
+        "addfontresourceexw" => enumerate::handle_add_font_resource_w,
+
+        "removefontresourceexw" => enumerate::handle_remove_font_resource_w,
+
         "addfontresourcew" => enumerate::handle_add_font_resource_w,
 
         "addfontresourcea" => enumerate::handle_add_font_resource_a,
@@ -279,6 +288,10 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "swapbuffers" => handle_swap_buffers,
 
         "createbitmap" => handle_create_bitmap,
+
+        "createbrushindirect" => handle_create_brush_indirect,
+
+        "getbkcolor" => handle_get_bk_color,
 
         "createpatternbrush" => handle_create_pattern_brush,
 

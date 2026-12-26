@@ -1100,6 +1100,7 @@ mod tests {
                 parent_process_id: 0,
                 last_error: 0,
                 common_controls_v6: false,
+                console_program: false,
                 next_registry_key_handle: crate::RegistryKeyHandle::from(0),
                 registry_keys: Vec::new(),
                 main_module_file_name: String::new(),
@@ -1133,6 +1134,7 @@ mod tests {
                 host_exports: foldhash::HashMap::default(),
                 lifecycle: Default::default(),
                 tls: Default::default(),
+                dll_directories: Vec::new(),
             },
         }
     }
