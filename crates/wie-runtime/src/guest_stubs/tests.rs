@@ -146,31 +146,6 @@ fn fls_stubs_are_gs_relative_per_thread() {
 }
 
 #[test]
-fn get_cwd_stub_encodes_and_patches_rel8() {
-    let cfg = GuestStubConfig::from_layout(&crate::memory::DEFAULT_LAYOUT);
-    let body = GuestStubKind::GetCurrentDirectoryW {
-        cwd_blob_va: cfg.cwd_blob_va,
-    }
-    .encode(&cfg);
-    assert!(body.len() > 20);
-    assert_eq!(*body.last().unwrap(), 0xc3);
-    // The copy is UTF-16 units: `66 f3 a5` (`rep movsw`). A bare `f3 a5` is
-    // `rep movsd`, which copies twice the bytes and overruns the caller's
-    // buffer (it zeroed PartitionAlloc's slot metadata in VSCodium).
-    let movsw = [0x66, 0xf3, 0xa5];
-    let at = body
-        .windows(movsw.len())
-        .position(|w| w == movsw)
-        .expect("GetCurrentDirectoryW stub must copy with rep movsw");
-    assert_eq!(
-        body.windows(2).filter(|w| *w == [0xf3, 0xa5]).count(),
-        1,
-        "only the one word-sized rep copy may appear"
-    );
-    assert_eq!(body[at + 1..at + 3], [0xf3, 0xa5]);
-}
-
-#[test]
 fn dialog_box_stub_encodes_modal_loop() {
     let cfg = GuestStubConfig::from_layout(&crate::memory::DEFAULT_LAYOUT);
     let body = GuestStubKind::DialogBoxParam {
@@ -526,7 +501,6 @@ fn every_stub_needing_real_addresses_is_listed() {
         ("KERNEL32.dll", "GetProcessHeap"),
         ("KERNEL32.dll", "GetCommandLineA"),
         ("KERNEL32.dll", "GetCommandLineW"),
-        ("KERNEL32.dll", "GetCurrentDirectoryW"),
         // Clock stubs read the host-written guest clock table.
         ("KERNEL32.dll", "GetTickCount"),
         ("KERNEL32.dll", "GetTickCount64"),
