@@ -58,6 +58,7 @@ pub mod dll_loader;
 pub mod dnsapi;
 pub mod dwrite;
 pub mod dxcore;
+mod dwmapi;
 pub mod dxgi;
 pub mod dynamic_apis;
 pub mod graphicscapture;
@@ -118,6 +119,7 @@ pub mod rpcrt4;
 pub mod secur32;
 pub mod seh;
 pub mod setupapi;
+mod shell32;
 pub mod shlwapi;
 pub mod vulkan;
 /// `WebView2Loader.dll` — the Edge WebView2 loader exports and the
