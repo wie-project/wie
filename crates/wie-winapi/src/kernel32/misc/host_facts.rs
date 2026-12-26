@@ -9,12 +9,11 @@ use super::{
     Context, ERROR_INVALID_PARAMETER, HandlerContext, Result, WinApiHandlerResult, low_u32,
     write_guest_u32,
 };
-use crate::guest_memory::{read_u64, write_u64};
-use crate::kernel32::ERROR_INSUFFICIENT_BUFFER;
+use crate::guest_memory::{read_u16, read_u32, read_u64, write_u16, write_u64};
+use crate::kernel32::{ERROR_INSUFFICIENT_BUFFER, ERROR_PATH_NOT_FOUND};
 
 /// `INVALID_HANDLE_VALUE`.
 const INVALID_HANDLE: u64 = u64::MAX;
-const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
 
@@ -80,9 +79,9 @@ pub fn handle_query_cycle_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 }
 
 /// `BOOL GetThreadPriorityBoost(HANDLE, PBOOL pDisable)`: never disabled.
-pub fn handle_get_thread_priority_boost(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
+/// `BOOL GetThreadIOPendingFlag(HANDLE, PBOOL pPending)`: a transfer never
+/// needs the thread that started it.
+pub fn handle_get_thread_flag(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let disabled_va = ctx.engine.read_rdx()?;
     if disabled_va == 0 {
         return fail(ctx, ERROR_INVALID_PARAMETER);
@@ -91,7 +90,7 @@ pub fn handle_get_thread_priority_boost(
     ctx.finish(1)
 }
 
-/// `BOOL GetThreadGroupAffinity(HANDLE, PGROUP_AFFINITY)`: group 0, the one
+/// `BOOL GetThreadGroupAffinity(HANDLE, PGROUP_AFFINITY)`: group 0, every
 /// processor `GetSystemInfo` reports.
 pub fn handle_get_thread_group_affinity(
     ctx: &mut HandlerContext<'_>,
@@ -101,9 +100,125 @@ pub fn handle_get_thread_group_affinity(
         return fail(ctx, ERROR_INVALID_PARAMETER);
     }
     // Mask @0, Group @8, Reserved @10.
-    write_u64(ctx.engine, affinity_va, 1)?;
+    write_u64(ctx.engine, affinity_va, super::topology::processor_mask())?;
     write_u64(ctx.engine, affinity_va.wrapping_add(8), 0)?;
     ctx.finish(1)
+}
+
+/// `BOOL GetProcessGroupAffinity(HANDLE, PUSHORT GroupCount, PUSHORT GroupArray)`:
+/// every process runs in group 0.
+pub fn handle_get_process_group_affinity(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let count_va = ctx.engine.read_rdx()?;
+    let groups_va = ctx.engine.read_r8()?;
+    if count_va == 0 {
+        return fail(ctx, ERROR_INVALID_PARAMETER);
+    }
+    let capacity = read_u16(ctx.engine, count_va)?;
+    write_u16(ctx.engine, count_va, 1)?;
+    if capacity == 0 || groups_va == 0 {
+        return fail(ctx, ERROR_INSUFFICIENT_BUFFER);
+    }
+    write_u16(ctx.engine, groups_va, 0)?;
+    ctx.finish(1)
+}
+
+/// `BOOL SetThreadGroupAffinity(HANDLE, const GROUP_AFFINITY *, PGROUP_AFFINITY
+/// Previous)`: accepted; macOS decides where a thread runs.
+pub fn handle_set_thread_group_affinity(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let previous_va = ctx.engine.read_r8()?;
+    if previous_va != 0 {
+        write_u64(ctx.engine, previous_va, super::topology::processor_mask())?;
+        write_u64(ctx.engine, previous_va.wrapping_add(8), 0)?;
+    }
+    ctx.finish(1)
+}
+
+/// `VOID GetCurrentProcessorNumberEx(PPROCESSOR_NUMBER)`: processor 0 of
+/// group 0, a `WORD` and two `BYTE`s.
+pub fn handle_get_current_processor_number_ex(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let number_va = ctx.engine.read_rcx()?;
+    write_guest_u32(ctx.engine, number_va, 0)?;
+    ctx.finish(0)
+}
+
+/// `GetThreadIdealProcessorEx(HANDLE, PPROCESSOR_NUMBER)` and
+/// `SetThreadIdealProcessorEx(HANDLE, PPROCESSOR_NUMBER, PPROCESSOR_NUMBER
+/// Previous)`: processor 0, before and after.
+pub fn handle_thread_ideal_processor_ex(
+    ctx: &mut HandlerContext<'_>,
+    number_va: u64,
+) -> Result<WinApiHandlerResult> {
+    if number_va != 0 {
+        write_guest_u32(ctx.engine, number_va, 0)?;
+    }
+    ctx.finish(1)
+}
+
+/// `BOOL GetNumaHighestNodeNumber(PULONG)`: node 0 is the only one.
+pub fn handle_get_numa_highest_node_number(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let node_va = ctx.engine.read_rcx()?;
+    if node_va == 0 {
+        return fail(ctx, ERROR_INVALID_PARAMETER);
+    }
+    write_guest_u32(ctx.engine, node_va, 0)?;
+    ctx.finish(1)
+}
+
+/// `BOOL GetNumaProcessorNodeEx(PPROCESSOR_NUMBER, PUSHORT NodeNumber)`.
+pub fn handle_get_numa_processor_node_ex(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let node_va = ctx.engine.read_rdx()?;
+    if node_va == 0 {
+        return fail(ctx, ERROR_INVALID_PARAMETER);
+    }
+    write_u16(ctx.engine, node_va, 0)?;
+    ctx.finish(1)
+}
+
+/// `HANDLE CreateMemoryResourceNotification(MEMORY_RESOURCE_NOTIFICATION_TYPE)`:
+/// an object that is never signalled, because macOS compresses and swaps
+/// instead of telling a process that memory is low.
+pub fn handle_create_memory_resource_notification(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let (handle, _event) = ctx.state.kernel.sync.register_event(true, false);
+    ctx.finish(handle)
+}
+
+/// `VOID RaiseFailFastException(PEXCEPTION_RECORD, PCONTEXT, DWORD)`: ends the
+/// process with the exception's code, past every handler.
+pub fn handle_raise_fail_fast_exception(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const STATUS_FAIL_FAST_EXCEPTION: u32 = 0xC000_0602;
+    let record_va = ctx.engine.read_rcx()?;
+    let code = if record_va == 0 {
+        STATUS_FAIL_FAST_EXCEPTION
+    } else {
+        read_u32(ctx.engine, record_va)?
+    };
+    tracing::error!(
+        code = format_args!("{code:#x}"),
+        "RaiseFailFastException: the process exits with its code"
+    );
+    Err(anyhow::Error::from(
+        crate::WinApiControlSignal::UnhandledException { code },
+    ))
+}
+
+/// `HRESULT WerRegisterRuntimeExceptionModule(PCWSTR, PVOID)`: noted by nobody,
+/// since WIE has no error reporting to load the module into.
+pub fn handle_wer_hint(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(0)
 }
 
 /// Requests Windows is free to ignore, which WIE does: `SetThreadPriorityBoost`,
@@ -152,19 +267,6 @@ pub fn handle_get_packages_by_package_family(
     ctx.finish(0)
 }
 
-/// `HANDLE CreateToolhelp32Snapshot(DWORD, DWORD)`: not modelled.
-pub fn handle_create_toolhelp32_snapshot(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    ctx.state.set_last_error(ERROR_NOT_SUPPORTED);
-    ctx.finish(INVALID_HANDLE)
-}
-
-/// `Process32FirstW` / `Process32NextW`: there is never a snapshot to walk.
-pub fn handle_process32_next(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    fail(ctx, ERROR_NO_MORE_FILES)
-}
-
 /// `BOOLEAN CreateSymbolicLinkW(...)`: what an account without the privilege or
 /// Developer Mode gets, which every caller has to handle.
 pub fn handle_create_symbolic_link_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -206,6 +308,103 @@ pub fn handle_get_volume_path_name_w(ctx: &mut HandlerContext<'_>) -> Result<Win
     write_name(ctx, out_va, capacity, &root, ERROR_FILENAME_TOO_LONG)
 }
 const ERROR_FILENAME_TOO_LONG: u32 = 206;
+const ERROR_MORE_DATA: u32 = 234;
+
+/// `BOOL GetVolumeNameForVolumeMountPointW(LPCWSTR root, LPWSTR out, DWORD cch)`.
+pub fn handle_get_volume_name_for_volume_mount_point_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let root_va = ctx.engine.read_rcx()?;
+    let out_va = ctx.engine.read_rdx()?;
+    let capacity = low_u32(
+        ctx.engine.read_r8()?,
+        "GetVolumeNameForVolumeMountPointW size",
+    )?;
+    if root_va == 0 || out_va == 0 {
+        return fail(ctx, ERROR_INVALID_PARAMETER);
+    }
+    let root = crate::guest_string::read_utf16_lossy(ctx.engine, root_va, 32_768)?;
+    let name = volume_name(root.chars().next().map(|drive| drive.to_ascii_uppercase()));
+    write_name(ctx, out_va, capacity, &name, ERROR_FILENAME_TOO_LONG)
+}
+
+/// `\\?\Volume{guid}\`, the name of the volume on `drive`.
+fn volume_name(drive: Option<char>) -> String {
+    let guid = crate::kernel32::file_io::path::volume_guid_for_drive(drive);
+    format!(r"\\?\Volume{{{guid}}}\")
+}
+
+/// `BOOL GetVolumePathNamesForVolumeNameW(LPCWSTR volume, LPWCH out, DWORD cch,
+/// PDWORD len)`: the drive roots `volume` is mounted at, as a list that an empty
+/// string ends.
+pub fn handle_get_volume_path_names_for_volume_name_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let volume_va = ctx.engine.read_rcx()?;
+    let out_va = ctx.engine.read_rdx()?;
+    let capacity = ctx.engine.read_r8()? & 0xffff_ffff;
+    let length_va = ctx.engine.read_r9()?;
+    if volume_va == 0 {
+        return fail(ctx, ERROR_INVALID_PARAMETER);
+    }
+    let volume = crate::guest_string::read_utf16_lossy(ctx.engine, volume_va, 64)?;
+    let Some(drive) = ('A'..='Z').find(|&drive| volume_name(Some(drive)) == volume) else {
+        return fail(ctx, ERROR_PATH_NOT_FOUND);
+    };
+    let list: Vec<u16> = format!("{drive}:\\\0\0").encode_utf16().collect();
+    let length = u32::try_from(list.len())?;
+    if length_va != 0 {
+        ctx.engine.mem_write(length_va, &length.to_le_bytes())?;
+    }
+    if out_va == 0 || capacity < u64::from(length) {
+        return fail(ctx, ERROR_MORE_DATA);
+    }
+    ctx.engine
+        .mem_write(out_va, &crate::guest_string::utf16_units_to_le(&list))?;
+    ctx.finish(1)
+}
+
+/// `GetSystemTimes(lpIdleTime, lpKernelTime, lpUserTime)`: the time since the
+/// start, all of it idle.
+///
+/// shortcut: the processor is never busy. .NET's thread pool reads this to stop
+/// adding threads at full load; measure the host when a guest shows the number.
+pub fn handle_get_system_times(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let idle_va = ctx.engine.read_rcx()?;
+    let kernel_va = ctx.engine.read_rdx()?;
+    let user_va = ctx.engine.read_r8()?;
+    let uptime = crate::kernel32::clock::tick_count_64().saturating_mul(10_000);
+    // Kernel time includes idle time.
+    for (va, time) in [(idle_va, uptime), (kernel_va, uptime), (user_va, 0)] {
+        if va != 0 {
+            write_u64(ctx.engine, va, time)?;
+        }
+    }
+    ctx.finish(1)
+}
+
+/// `GetProcessWorkingSetSizeEx(hProcess, lpMin, lpMax, lpFlags)`: the limits
+/// Windows starts a process with, which are not enforced.
+pub fn handle_get_process_working_set_size(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const PAGE: u64 = 0x1000;
+    let minimum_va = ctx.engine.read_rdx()?;
+    let maximum_va = ctx.engine.read_r8()?;
+    let flags_va = ctx.engine.read_r9()?;
+    write_u64(ctx.engine, minimum_va, 50 * PAGE)?;
+    write_u64(ctx.engine, maximum_va, 345 * PAGE)?;
+    if flags_va != 0 {
+        write_guest_u32(ctx.engine, flags_va, 0)?;
+    }
+    ctx.finish(1)
+}
+
+/// `IsValidLocale` and `EnumSystemLocales*`: any locale will do, and there is
+/// none to name beyond the user's own.
+pub fn handle_accepted_locale(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(1)
+}
 
 /// `int LCIDToLocaleName(LCID, LPWSTR, int cch, DWORD)`: the one user locale and
 /// the invariant one. A zero `cch` asks for the length.

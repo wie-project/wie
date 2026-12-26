@@ -345,6 +345,7 @@ pub fn handle_write_private_profile_string_w(
 fn get_private_profile_string(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
+    win_ini: bool,
     api: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -354,7 +355,7 @@ fn get_private_profile_string(
     let default_va = engine.read_r8()?;
     let buffer_va = engine.read_r9()?;
     let size = arg(engine, 4)?;
-    let file_va = arg(engine, 5)?;
+    let file_va = if win_ini { 0 } else { arg(engine, 5)? };
 
     let app = read_arg_string(engine, app_va, wide)
         .with_context(|| format!("{api} failed to read lpAppName"))?;
@@ -362,7 +363,9 @@ fn get_private_profile_string(
         .with_context(|| format!("{api} failed to read lpKeyName"))?;
     let default = read_arg_string(engine, default_va, wide)
         .with_context(|| format!("{api} failed to read lpDefault"))?;
-    let file = if file_va == 0 {
+    let file = if win_ini {
+        "C:\\Windows\\win.ini".to_owned()
+    } else if file_va == 0 {
         String::new()
     } else {
         read_arg_string(engine, file_va, wide)
@@ -381,14 +384,24 @@ fn get_private_profile_string(
 pub fn handle_get_private_profile_string_w(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    get_private_profile_string(ctx, true, "GetPrivateProfileStringW")
+    get_private_profile_string(ctx, true, false, "GetPrivateProfileStringW")
 }
 
 /// Handles `KERNEL32.dll!GetPrivateProfileStringA`.
 pub fn handle_get_private_profile_string_a(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    get_private_profile_string(ctx, false, "GetPrivateProfileStringA")
+    get_private_profile_string(ctx, false, false, "GetPrivateProfileStringA")
+}
+
+/// Handles `KERNEL32.dll!GetProfileStringW`: the same on `win.ini`.
+pub fn handle_get_profile_string_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_private_profile_string(ctx, true, true, "GetProfileStringW")
+}
+
+/// Handles `KERNEL32.dll!GetProfileStringA`.
+pub fn handle_get_profile_string_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_private_profile_string(ctx, false, true, "GetProfileStringA")
 }
 
 #[cfg(test)]
