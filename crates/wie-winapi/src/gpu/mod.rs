@@ -54,6 +54,7 @@ pub(crate) mod d3d9;
 /// DXBC/DXIL shader front ends and their Metal shading language translation
 /// (`CreateVertexShader`/`CreatePixelShader`/`CreateComputeShader`). Pure Rust
 /// and target-independent: it produces source, it never talks to Metal.
+pub(crate) mod libraries;
 pub(crate) mod shader;
 mod solid;
 mod target;
