@@ -1326,6 +1326,16 @@ impl ControlClassKind {
                 Ok(Some(count))
             }
             (_, WinMsg::WM_COMMAND) => deliver_command(state, hwnd, word_parameter),
+            (_, WinMsg::WM_CONTEXTMENU | WinMsg::WM_MOUSEWHEEL | WinMsg::WM_MOUSEHWHEEL) => {
+                super::popup_menu::pass_to_parent(
+                    state,
+                    hwnd,
+                    message,
+                    word_parameter,
+                    long_parameter,
+                )
+                .map(Some)
+            }
             // Status-bar messages are WM_USER+ offsets (commctrl.h) that
             // `WinMsg` cannot name, so the whole StatusBar kind dispatches
             // here on the raw value. The generic arms above (WM_PAINT,

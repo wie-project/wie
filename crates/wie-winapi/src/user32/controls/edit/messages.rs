@@ -122,6 +122,10 @@ pub(crate) fn dispatch_edit_message(
             invalidate(state, hwnd);
             Ok(Some(0))
         }
+        WinMsg::WM_RBUTTONUP => {
+            crate::user32::popup_menu::edit_menu(state, hwnd, long_parameter, edit_can_run)?;
+            Ok(Some(0))
+        }
         // While the edit holds the mouse capture, a move extends the drag
         // selection from the click anchor to the current position (the caret
         // tracks the pointer). Hover moves without capture are no-ops.
@@ -317,8 +321,7 @@ pub(crate) fn dispatch_edit_message(
             edit_notify_scroll(state, hwnd, EN_HSCROLL)
         }
         // WM_MOUSEWHEEL: the signed delta in the wParam high word scrolls the
-        // multiline EDIT (3 lines per notch). The gui layer routes the wheel
-        // to the FOCUS window, matching Windows.
+        // multiline EDIT (3 lines per notch).
         WinMsg::WM_MOUSEWHEEL => {
             if edit_mouse_wheel(state, hwnd, word_parameter) {
                 invalidate(state, hwnd);
@@ -596,6 +599,20 @@ fn selected_text(state: &WinApiState, hwnd: u64) -> String {
         let end = byte_index_of_char(text, sel_end);
         text.get(start..end).unwrap_or("").to_owned()
     })
+}
+
+/// Whether a command of the control's context menu has anything to act on.
+fn edit_can_run(state: &mut WinApiState, hwnd: u64, message: WinMsg) -> bool {
+    const ES_READONLY: u32 = 0x0800;
+    let read_only = find_window(state, hwnd).is_none_or(|w| w.style & ES_READONLY != 0);
+    let selected = !selected_text(state, hwnd).is_empty();
+    match message {
+        WinMsg::WM_COPY => selected,
+        WinMsg::WM_CUT | WinMsg::WM_CLEAR => selected && !read_only,
+        WinMsg::WM_PASTE => !read_only && state.clipboard().text().is_some(),
+        WinMsg::WM_UNDO => !read_only && edit_can_undo(state, hwnd),
+        _ => edit_text(state, hwnd).is_some_and(|text| !text.is_empty()),
+    }
 }
 
 /// EDIT: WM_COPY — store the selected text on the host clipboard. No-op with
