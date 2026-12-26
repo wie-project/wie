@@ -402,32 +402,26 @@ pub const HEAP_CREATE_FLAGS: u64 =
 /// owns (the stack window is the one that bit) and the failure then looks like
 /// an unrelated thread-creation error.
 ///
-/// Placement: directly above the default shadow heap, which ends at
-/// `0x2_8000_0000` (the process heap's base, plus its 1 GiB shadow delta, plus
-/// the 512 MiB arena), so a private heap's blocks stay in the same
-/// neighbourhood as the process heap's — guests that truncate heap addresses
-/// are why the shadow heap exists at all. Reserved, not committed: this costs
-/// address space and no RSS.
-pub const HEAP_ARENA_WINDOW_BASE: u64 = 0x0000_0002_8000_0000;
+/// Placement: far above the process heap and the general `VirtualAlloc` search.
+/// Reserved, not committed: this costs address space and no RSS.
+pub const HEAP_ARENA_WINDOW_BASE: u64 = 0x0000_0080_0000_0000;
 
-/// Size of [`HEAP_ARENA_WINDOW_BASE`]: 2 GiB, sixteen growable heaps.
-pub const HEAP_ARENA_WINDOW_SIZE: u64 = 0x0000_0000_8000_0000;
+/// Size of [`HEAP_ARENA_WINDOW_BASE`]: a growable window for every control
+/// block, so a program runs out of handles before it runs out of windows.
+pub const HEAP_ARENA_WINDOW_SIZE: u64 = HEAP_CTL_BLOCK_COUNT as u64 * HEAP_GROWABLE_WINDOW;
 
 /// Bytes a growable heap reserves up front (never committed wholesale).
 ///
-/// Reserved, not committed: the host arena is demand-zero, so this costs
-/// address space and no RSS. It bounds how far one `HeapCreate(0, …)` heap can
-/// grow; Windows' own heaps grow without a documented cap, so this is a stated
-/// deviation — 128 MiB is above what any guest in the suite asks a private heap
-/// for, sixteen of them fit the arena window, and an exhaustion is reported the
-/// way Windows reports a full heap (`NULL` + `ERROR_NOT_ENOUGH_MEMORY`).
-pub const HEAP_GROWABLE_WINDOW: u64 = 0x0800_0000;
+/// It bounds how far one `HeapCreate(0, …)` heap can grow, where Windows has no
+/// documented cap. msvcrt's `malloc` heap is one of these, so the bound is that
+/// of the process heap: a big program's whole data goes in it.
+pub const HEAP_GROWABLE_WINDOW: u64 = 0x1_0000_0000;
 
 /// Smallest arena a fixed-size heap reserves (Windows rounds small heaps up to
 /// a page; a `HeapCreate(0, 0, 1)` is legal and must not divide by zero).
 pub const HEAP_FIXED_WINDOW_MIN: u64 = 0x1_0000;
 
-/// Bytes committed when a heap first grows, and on each subsequent growth.
+/// Least bytes committed when a heap grows; a big heap grows by an eighth.
 ///
 /// One host stop per chunk: at 1 MiB a chunk serves thousands of class-sized
 /// allocations, so growth is invisible next to the per-allocation cost it
@@ -602,9 +596,8 @@ const _: () = assert!(HEAP_ACCEL_CODE_BASE % 0x1000 == 0);
 const _: () = assert!(HEAP_STUB_MAX_BYTES == HEAP_ACCEL_CODE_STRIDE);
 const _: () = assert!(HEAP_ACCEL_CODE_SIZE == 4 * HEAP_ACCEL_CODE_STRIDE);
 const _: () = assert!(HEAP_GROWABLE_WINDOW % HEAP_SEGMENT_GROW == 0);
-// The arena window starts exactly where the default shadow heap ends and does
-// not reach into the 0x7000_… area WIE's hook window and stub tables live in.
-const _: () = assert!(HEAP_ARENA_WINDOW_BASE == 0x2_8000_0000);
+// The arena window does not reach into the 0x7000_… area WIE's hook window and
+// stub tables live in.
 const _: () = assert!(HEAP_ARENA_WINDOW_BASE + HEAP_ARENA_WINDOW_SIZE < 0x7000_0000_0000);
 const _: () = assert!(HEAP_ARENA_WINDOW_BASE % 0x1_0000 == 0);
 const _: () = assert!(HEAP_ARENA_WINDOW_SIZE % HEAP_GROWABLE_WINDOW == 0);
@@ -751,11 +744,7 @@ mod tests {
         assert!(HEAP_CTL_SEQ_OFFSET + 8 <= HEAP_CTL_BLOCK_SIZE);
         // Arena growth granularity: a growable window that is a whole number of
         // growth chunks, and chunks that are page multiples.
-        assert_eq!(HEAP_GROWABLE_WINDOW, 0x0800_0000);
-        assert_eq!(HEAP_ARENA_WINDOW_BASE, 0x0000_0002_8000_0000);
-        assert_eq!(HEAP_ARENA_WINDOW_SIZE, 0x8000_0000);
-        // Sixteen growable heaps fit, and the window sits above the shadow heap.
-        assert_eq!(HEAP_ARENA_WINDOW_SIZE / HEAP_GROWABLE_WINDOW, 16);
+        assert_eq!(HEAP_ARENA_WINDOW_SIZE, 0x80_0000_0000);
         assert!(HEAP_ARENA_WINDOW_BASE + HEAP_ARENA_WINDOW_SIZE < 0x7000_0000_0000);
         assert_eq!(HEAP_SEGMENT_GROW, 0x10_0000);
         assert!(HEAP_GROWABLE_WINDOW.is_multiple_of(HEAP_SEGMENT_GROW));

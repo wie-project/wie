@@ -21,7 +21,7 @@ use wie_cpu::activity;
 use wie_cpu::{CodeHookOutcome, CpuEngine, CpuError, InvalidMemoryAccess, RunUntilHook};
 use wie_winapi::port::{
     Attend, HandlerContext, HostParkReason, ThreadInbox, WakeHub, WinApiControlSignal, WinApiId,
-    WinApiState,
+    WinApiState, releasing,
 };
 
 /// Atomic SRWLock Try*/Release calls that skip the `shared_winapi` mutex.
@@ -351,18 +351,7 @@ pub(crate) fn dispatch_worker_policy(
             // report, stop every peer, and leave the guest at the raise site
             // instead of resuming a frame that no longer exists.
             if let Some(WinApiControlSignal::UnhandledException { code }) = e.downcast_ref() {
-                let recent = crate::api_ring::snapshot(core.soft_apis());
-                winapi_state.scheduler().set_exit_code(*code);
-                winapi_state.scheduler().mark_process_dying();
-                winapi_state.flush_console();
-                winapi_state.flush_files_at_exit(core.engine());
-                tracing::error!(
-                    code = format_args!("{code:#x}"),
-                    tid = winapi_state.active_tid(),
-                    last_apis = %recent.join(" <- "),
-                    "unhandled exception ends the process"
-                );
-                return Ok(Step::ExitThread(*code));
+                return Ok(core.end_unhandled(winapi_state, *code));
             }
             // `TerminateProcess` on this session's own process: the guest asked
             // to end the PROCESS and Windows does not resume it, so the code
@@ -475,6 +464,14 @@ pub(crate) fn dispatch_worker_policy(
                         stdio: stdio.clone(),
                         create_suspended: *create_suspended,
                     },
+                ));
+            }
+            if let Some(WinApiControlSignal::MessageBoxBridgeRequested { request }) =
+                e.downcast_ref()
+            {
+                let caller_tid = winapi_state.active_tid();
+                return Ok(crate::session::pump::run_message_box_bridge(
+                    core, guard, caller_tid, request,
                 ));
             }
             if let Some(WinApiControlSignal::TaskDialogBridgeRequested { request }) =
@@ -682,6 +679,22 @@ impl<'a> QuantumCore<'a> {
         f(self.engine, &mut winapi_state)
     }
 
+    /// An exception nobody handled: the whole process ends with its code.
+    fn end_unhandled(&mut self, state: &mut wie_winapi::port::WinApiState, code: u32) -> Step {
+        let recent = crate::api_ring::snapshot(self.soft_apis());
+        state.scheduler().set_exit_code(code);
+        state.scheduler().mark_process_dying();
+        state.flush_console();
+        state.flush_files_at_exit(self.engine());
+        tracing::error!(
+            code = format_args!("{code:#x}"),
+            tid = state.active_tid(),
+            last_apis = %recent.join(" <- "),
+            "unhandled exception ends the process"
+        );
+        Step::ExitThread(code)
+    }
+
     /// Shared dispatch mechanics: build a `HandlerContext` and invoke the
     /// dense or string dispatcher. Returns the raw handler outcome, and the
     /// guard: a handler may have given it back in between
@@ -696,13 +709,15 @@ impl<'a> QuantumCore<'a> {
     ) {
         let environment = self.config.environment;
         let mut ctx = HandlerContext::new(self.engine, environment, &mut guard).allow_unlock();
-        let mut outcome = if let Some(id) = resolved.winapi_id {
-            wie_winapi::port::dispatch_winapi_id(&mut ctx, id)
-        } else if let Some(handler) = resolved.handler {
-            handler(&mut ctx)
-        } else {
-            wie_winapi::port::dispatch_winapi(&mut ctx, &resolved.library, &resolved.name)
-        };
+        let mut outcome = releasing(|| {
+            if let Some(id) = resolved.winapi_id {
+                wie_winapi::port::dispatch_winapi_id(&mut ctx, id)
+            } else if let Some(handler) = resolved.handler {
+                handler(&mut ctx)
+            } else {
+                wie_winapi::port::dispatch_winapi(&mut ctx, &resolved.library, &resolved.name)
+            }
+        });
         let mut unlocked = ctx.take_unlocked();
         while let Some(work) = unlocked {
             let last_error = guard.pending_last_error();
@@ -711,7 +726,7 @@ impl<'a> QuantumCore<'a> {
             // that ends waits for it.
             let running = guard.scheduler().quantum_gate().enter();
             let mutex = guard.release();
-            let finish = work(self.engine);
+            let finish = releasing(|| work(self.engine));
             drop(running);
             guard = lock_wait(mutex, self.lock_wait_stats);
             drop(activity);
@@ -760,6 +775,10 @@ impl<'a> QuantumCore<'a> {
         const ERROR_INVALID_HANDLE: u32 = 6;
         let heap = Arc::clone(self.heap);
         let engine: &mut dyn wie_cpu::CpuEngine = &mut *self.engine;
+        // A `HeapCreate` heap has an arena of its own, which its handler grows.
+        if ![0, self.config.environment.process_heap_handle].contains(&engine.read_rcx()?) {
+            return Ok(None);
+        }
         let return_value = match id {
             WinApiId::Kernel32Heapalloc => {
                 let heap_handle = engine.read_rcx()?;
@@ -1355,6 +1374,11 @@ impl<'a> QuantumCore<'a> {
                     return Ok(Step::Next);
                 }
                 Err(error) => {
+                    if let Some(unhandled) =
+                        error.downcast_ref::<wie_winapi::port::NoHandlerFound>()
+                    {
+                        return Ok(self.end_unhandled(winapi_state, unhandled.code));
+                    }
                     return Ok(Step::Stop(EntryTraceTermination::RuntimeStop(format!(
                         "failed to continue SEH sequence: {error}"
                     ))));
