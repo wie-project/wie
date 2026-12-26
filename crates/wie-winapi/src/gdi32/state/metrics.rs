@@ -6,6 +6,7 @@ use crate::handles::Hdc;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 use super::objects::resolve_dc_font;
+use super::records::swap_colorref;
 use crate::kernel32::low_u32;
 use crate::win64_args::{ArgReg, read_arg};
 
@@ -240,14 +241,14 @@ pub fn handle_set_text_color(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let hdc = read_arg(engine, ArgReg::Rcx, "SetTextColor")?;
     let color_raw = read_arg(engine, ArgReg::Rdx, "SetTextColor")?;
 
-    let color = low_u32(color_raw, "SetTextColor color")?;
+    let color = swap_colorref(low_u32(color_raw, "SetTextColor color")?);
 
     let previous = state
         .gdi_state()
         .find_dc_mut(Hdc::from(hdc))
         .map_or(0, |dc| std::mem::replace(&mut dc.text_color, color));
 
-    ctx.finish(u64::from(previous))
+    ctx.finish(u64::from(swap_colorref(previous)))
 }
 
 /// Handles `GDI32.dll!SetBkColor` (stores on the DC, returns previous color).
@@ -257,21 +258,21 @@ pub fn handle_set_bk_color(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     let hdc = read_arg(engine, ArgReg::Rcx, "SetBkColor")?;
     let color_raw = read_arg(engine, ArgReg::Rdx, "SetBkColor")?;
 
-    let color = low_u32(color_raw, "SetBkColor color")?;
+    let color = swap_colorref(low_u32(color_raw, "SetBkColor color")?);
 
     let previous = state
         .gdi_state()
         .find_dc_mut(Hdc::from(hdc))
         .map_or(0x00ff_ffff, |dc| std::mem::replace(&mut dc.bk_color, color));
 
-    ctx.finish(u64::from(previous))
+    ctx.finish(u64::from(swap_colorref(previous)))
 }
 
 /// Handles `GDI32.dll!GetBkColor`: `CLR_INVALID` for what is no DC.
 pub fn handle_get_bk_color(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let hdc = read_arg(ctx.engine, ArgReg::Rcx, "GetBkColor")?;
     let dc = ctx.state.gdi_state().find_dc_mut(Hdc::from(hdc));
-    let color = dc.map_or(u32::MAX, |dc| dc.bk_color);
+    let color = dc.map_or(u32::MAX, |dc| swap_colorref(dc.bk_color));
     ctx.finish(u64::from(color))
 }
 

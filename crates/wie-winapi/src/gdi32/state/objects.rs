@@ -14,7 +14,7 @@ use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 use super::FAKE_GDI_BITMAP_HANDLE_BASE;
-use super::records::{DibSection, allocate_gdi_heap_block};
+use super::records::{DibSection, allocate_gdi_heap_block, swap_colorref};
 use crate::kernel32::low_u32;
 
 /// Handles `GDI32.dll!CreateSolidBrush`.
@@ -23,7 +23,7 @@ pub fn handle_create_solid_brush(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let state = &mut *ctx.state;
     let color_raw = read_arg(engine, ArgReg::Rcx, "CreateSolidBrush")?;
 
-    let color = low_u32(color_raw, "CreateSolidBrush color")?;
+    let color = swap_colorref(low_u32(color_raw, "CreateSolidBrush color")?);
 
     let handle = state.gdi_state().alloc_brush(color);
 
@@ -41,7 +41,7 @@ pub fn handle_create_brush_indirect(ctx: &mut HandlerContext<'_>) -> Result<WinA
     let brush_va = read_arg(ctx.engine, ArgReg::Rcx, "CreateBrushIndirect")?;
     let color = crate::guest_memory::read_u32(ctx.engine, brush_va.wrapping_add(4))
         .context("failed to read the CreateBrushIndirect LOGBRUSH color")?;
-    let handle = ctx.state.gdi_state().alloc_brush(color);
+    let handle = ctx.state.gdi_state().alloc_brush(swap_colorref(color));
     ctx.finish(handle.as_u64())
 }
 
@@ -71,7 +71,7 @@ pub fn handle_create_pen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let _width = read_arg(engine, ArgReg::Rdx, "CreatePen")?;
     let color_raw = read_arg(engine, ArgReg::R8, "CreatePen")?;
 
-    let color = low_u32(color_raw, "CreatePen color")?;
+    let color = swap_colorref(low_u32(color_raw, "CreatePen color")?);
 
     let handle = state.gdi_state().alloc_pen(color);
 
