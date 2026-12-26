@@ -65,6 +65,8 @@ pub enum ScriptWindow {
 ///
 /// Named by the [`menu_bar`] module in its event-loop proxy.
 pub enum WieEvent {
+    /// macOS went light or dark.
+    ColorsChanged,
     /// Text that comes from no key (the emoji panel, the accent menu), and how
     /// many typed characters it replaces.
     Typed {
@@ -1381,6 +1383,11 @@ impl ApplicationHandler<WieEvent> for WieApp {
             | WieEvent::Quit
             | WieEvent::ForceQuit
             | WieEvent::KeepWaiting => {}
+            WieEvent::ColorsChanged => {
+                if let Some(handle) = &self.handle {
+                    handle.post_colors_changed();
+                }
+            }
             WieEvent::Typed { text, replace } => self.type_text(&text, replace),
             WieEvent::HostInterrupt => {
                 // The guest thread already printed the profile report; record
