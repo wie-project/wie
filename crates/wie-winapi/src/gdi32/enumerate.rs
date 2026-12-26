@@ -480,6 +480,25 @@ pub fn advance_enumeration(
     Ok(Some(make_request(buffer_va, callback, lparam, unicode)))
 }
 
+/// What follows an enumeration callback that returned `answer`: the call for the
+/// next item, or `None` when the guest stopped or nothing is left.
+pub fn continue_enumeration(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    enumeration_id: u64,
+    answer: u64,
+) -> Result<Option<GuestCallbackRequest>> {
+    if let Some(next) =
+        crate::user32::continue_window_enumeration(state, enumeration_id, answer != 0)
+    {
+        return Ok(next);
+    }
+    if answer == 0 {
+        return Ok(None);
+    }
+    advance_enumeration(engine, state, enumeration_id)
+}
+
 /// Handles `GDI32.dll!EnumFontFamiliesExW`.
 pub(crate) fn handle_enum_font_families_ex_w(
     ctx: &mut HandlerContext<'_>,
