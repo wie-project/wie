@@ -583,3 +583,60 @@ fn srw_stubs_fall_back_to_their_own_entry() {
     let attempt = body("TryAcquireSRWLockExclusive");
     assert_eq!(attempt[20..28], [0x75, 6, 0xb8, 1, 0, 0, 0, 0xc3]);
 }
+
+/// Readers count themselves in and out in guest code; an owner or a waiter is
+/// the host's business.
+#[test]
+fn shared_srw_stubs_count_readers() {
+    use wie_cpu::CpuEngine as _;
+    use wie_winapi::port::encode_unresolved;
+    const CODE: u64 = 0x10_0000;
+    const LOCK: u64 = 0x20_0000;
+    const WAITED: u64 = 1 << 63;
+    let run = |name: &str, word: u64| {
+        let cfg = GuestStubConfig::CLASSIFY_ONLY;
+        let body = classify_guest_stub("KERNEL32.dll", name, &cfg)
+            .expect("classifies")
+            .at(encode_unresolved(7))
+            .encode(&cfg);
+        let mut engine = wie_cpu::IcedCpu::open_x86_64();
+        for at in [CODE, LOCK] {
+            engine
+                .mem_map(at, 0x1000, wie_cpu::RwxPerms::ALL)
+                .expect("map");
+        }
+        let stop = CODE + 0x800;
+        engine.mem_write(CODE, &body).expect("code");
+        engine.mem_write(LOCK, &word.to_le_bytes()).expect("lock");
+        engine
+            .mem_write(LOCK + 0x800, &stop.to_le_bytes())
+            .expect("return address");
+        engine.write_rsp(LOCK + 0x800).expect("rsp");
+        engine.write_rcx(LOCK).expect("rcx");
+        let mut at = CODE;
+        while (CODE..stop).contains(&at) {
+            let _stop = engine.run_until_stop(at, stop, 0, 1, 0, 0);
+            at = engine.read_rip().expect("rip");
+        }
+        let mut after = [0; 8];
+        engine.mem_read(LOCK, &mut after).expect("lock");
+        (at == stop).then_some(u64::from_le_bytes(after))
+    };
+    for (word, taken) in [
+        (0, Some(3)),
+        (3, Some(5)),
+        (0x1000, None),
+        (WAITED | 3, None),
+    ] {
+        assert_eq!(run("AcquireSRWLockShared", word), taken, "{word:#x}");
+        assert_eq!(run("TryAcquireSRWLockShared", word), taken, "{word:#x}");
+    }
+    for (word, left) in [
+        (3, Some(0)),
+        (5, Some(3)),
+        (0x1000, None),
+        (WAITED | 3, None),
+    ] {
+        assert_eq!(run("ReleaseSRWLockShared", word), left, "{word:#x}");
+    }
+}

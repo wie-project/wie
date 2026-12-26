@@ -75,10 +75,14 @@ pub(crate) struct GuestHeapAccelConfig {
     pub alloc_impl_va: u64,
     /// Guest VA of the in-guest `HeapFree` helper body.
     pub free_impl_va: u64,
+    /// Guest VA of the in-guest `HeapReAlloc` helper body.
+    pub realloc_impl_va: u64,
     /// Hooked fake VA the alloc helper jumps to for large/exotic requests.
     pub alloc_fallback_va: u64,
     /// Hooked fake VA the free helper jumps to for unhandled pointers.
     pub free_fallback_va: u64,
+    /// Hooked fake VA the realloc helper jumps to for what it does not do.
+    pub realloc_fallback_va: u64,
 }
 
 impl GuestHeapAccelConfig {
@@ -95,8 +99,10 @@ impl GuestHeapAccelConfig {
             process_heap_handle: layout.process_heap_handle,
             alloc_impl_va: HEAP_ACCEL_CODE_BASE,
             free_impl_va: HEAP_ACCEL_CODE_BASE + HEAP_ACCEL_CODE_STRIDE,
+            realloc_impl_va: HEAP_ACCEL_CODE_BASE + 2 * HEAP_ACCEL_CODE_STRIDE,
             alloc_fallback_va: encode_alias(WinApiId::Kernel32Heapalloc),
             free_fallback_va: encode_alias(WinApiId::Kernel32Heapfree),
+            realloc_fallback_va: encode_alias(WinApiId::Kernel32Heaprealloc),
         }
     }
 }
@@ -165,6 +171,7 @@ pub(crate) fn install_guest_heap_accel(
 
     emit_heap_alloc_stub(engine, &config)?;
     emit_heap_free_stub(engine, &config)?;
+    emit_heap_realloc_stub(engine, &config)?;
 
     // Default ON: one host stop per allocation is the expensive part, and
     // DOOM Retro gains a third of its frame rate from keeping it in guest code.
@@ -180,6 +187,7 @@ pub(crate) fn install_guest_heap_accel(
         };
         api.rewire("KERNEL32.dll", "HeapAlloc", config.alloc_impl_va)?;
         api.rewire("KERNEL32.dll", "HeapFree", config.free_impl_va)?;
+        api.rewire("KERNEL32.dll", "HeapReAlloc", config.realloc_impl_va)?;
     }
 
     tracing::debug!(
@@ -1003,6 +1011,90 @@ fn emit_heap_free_stub(
     Ok(())
 }
 
+// ── HeapReAlloc guest implementation ──────────────────────────────────
+
+/// `HeapReAlloc(heap, flags, block, size)`.
+///
+/// A block that is large enough stays: its header has the size it was given,
+/// not the size asked for. A small one moves to a block from the allocation
+/// helper. The host has the rest: large blocks, `size` 0, a freed block, and
+/// flags that ask for zeroes or forbid a move.
+fn emit_heap_realloc_stub(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    config: &GuestHeapAccelConfig,
+) -> Result<()> {
+    const TEST_RAX: [u8; 3] = [0x48, 0x85, 0xC0];
+    const CALL_RAX: [u8; 2] = [0xFF, 0xD0];
+    let mut code = Vec::new();
+    emit_push(&mut code);
+    emit_mov_reg(&mut code, R10, RCX); // r10 = hHeap
+    emit_mov_reg(&mut code, R11, RDX); // r11 = flags
+    let mut to_host = emit_heap_dispatch(&mut code, config);
+    // NULL is below every arena.
+    emit_cmp(&mut code, R8, R14);
+    to_host.push(emit_jcc32(&mut code, 0x82));
+    emit_cmp(&mut code, R8, R15);
+    to_host.push(emit_jcc32(&mut code, 0x83));
+    code.extend_from_slice(&[0x4D, 0x85, 0xC9]); // test r9, r9
+    to_host.push(emit_jcc32(&mut code, 0x84));
+    code.extend_from_slice(&[0x49, 0x8B, 0x40, 0xF8]); // mov rax, [r8-8]  block size
+    code.extend_from_slice(&TEST_RAX);
+    to_host.push(emit_jcc32(&mut code, 0x84));
+    emit_mov_reg(&mut code, RBX, R8);
+    emit_cmp(&mut code, R9, RAX);
+    let fits = emit_jcc32(&mut code, 0x86);
+
+    // HEAP_ZERO_MEMORY | HEAP_REALLOC_IN_PLACE_ONLY
+    code.extend_from_slice(&[0x41, 0xF6, 0xC3, 0x18]); // test r11b, 0x18
+    to_host.push(emit_jcc32(&mut code, 0x85));
+    code.extend_from_slice(&[0x49, 0x81, 0xF9]); // cmp r9, LARGE_THRESHOLD
+    code.extend_from_slice(&u32::try_from(LARGE_THRESHOLD)?.to_le_bytes());
+    to_host.push(emit_jcc32(&mut code, 0x87));
+    // Eight pushes, the callee's home space and one slot: an aligned stack.
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 40
+    emit_mov_reg(&mut code, RSI, R8);
+    emit_mov_reg(&mut code, R12, R10);
+    emit_mov_reg(&mut code, RCX, R10);
+    emit_mov_reg(&mut code, RDX, R11);
+    emit_mov_reg(&mut code, R8, R9);
+    emit_mov_imm64(&mut code, RAX, config.alloc_impl_va);
+    code.extend_from_slice(&CALL_RAX);
+    emit_mov_reg(&mut code, RBX, RAX);
+    code.extend_from_slice(&TEST_RAX);
+    let failed = emit_jcc32(&mut code, 0x84);
+    emit_mov_reg(&mut code, RDI, RAX);
+    emit_mov_reg(&mut code, R8, RSI); // the block to free, once copied
+    code.extend_from_slice(&[0x48, 0x8B, 0x4E, 0xF8]); // mov rcx, [rsi-8]
+    code.extend_from_slice(&[0x48, 0xC1, 0xE9, 0x03]); // shr rcx, 3
+    code.extend_from_slice(&[0xFC, 0xF3, 0x48, 0xA5]); // cld ; rep movsq
+    emit_mov_reg(&mut code, RCX, R12);
+    code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
+    emit_mov_imm64(&mut code, RAX, config.free_impl_va);
+    code.extend_from_slice(&CALL_RAX);
+    let moved = code.len();
+    patch_rel32(&mut code, failed, failed + 4, moved);
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 40
+    let done = code.len();
+    patch_rel32(&mut code, fits, fits + 4, done);
+    emit_mov_reg(&mut code, RAX, RBX);
+    emit_pop(&mut code);
+    code.push(0xC3); // ret
+
+    let host = code.len();
+    for site in to_host {
+        patch_rel32(&mut code, site, site + 4, host);
+    }
+    emit_pop(&mut code);
+    emit_mov_reg(&mut code, RCX, R10);
+    emit_mov_reg(&mut code, RDX, R11);
+    emit_mov_imm64(&mut code, RAX, config.realloc_fallback_va);
+    code.extend_from_slice(&[0xFF, 0xE0]); // jmp rax
+
+    engine
+        .mem_write(config.realloc_impl_va, &code)
+        .context("failed to write guest HeapReAlloc impl")
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
@@ -1012,6 +1104,7 @@ mod tests {
 
     const ALLOC_VA: u64 = HEAP_ACCEL_CODE_BASE;
     const FREE_VA: u64 = HEAP_ACCEL_CODE_BASE + HEAP_ACCEL_CODE_STRIDE;
+    const REALLOC_VA: u64 = FREE_VA + HEAP_ACCEL_CODE_STRIDE;
 
     /// A config with the real class ladder and recognisable addresses, so a
     /// wrong displacement shows up in a listing.
@@ -1025,6 +1118,8 @@ mod tests {
             free_impl_va: FREE_VA,
             alloc_fallback_va: 0x7000_0010_0000,
             free_fallback_va: 0x7000_0010_0010,
+            realloc_impl_va: REALLOC_VA,
+            realloc_fallback_va: 0x7000_0010_0020,
         }
     }
 
@@ -1040,7 +1135,7 @@ mod tests {
     ) -> Vec<u8> {
         let mut engine = wie_cpu::IcedCpu::open_x86_64();
         engine
-            .mem_map(HEAP_ACCEL_CODE_BASE, 0x2000, wie_cpu::RwxPerms::ALL)
+            .mem_map(HEAP_ACCEL_CODE_BASE, 0x3000, wie_cpu::RwxPerms::ALL)
             .expect("map stub page");
         emit(&mut engine, &test_config()).expect("emit helper");
         let mut bytes = vec![0_u8; 0x1000];
@@ -1077,6 +1172,11 @@ mod tests {
                 "HeapFree",
                 FREE_VA,
                 emit_bytes(emit_heap_free_stub, FREE_VA),
+            ),
+            (
+                "HeapReAlloc",
+                REALLOC_VA,
+                emit_bytes(emit_heap_realloc_stub, REALLOC_VA),
             ),
         ] {
             let listing = disassemble(&bytes, va);
@@ -1449,6 +1549,115 @@ mod tests {
                 })
                 .count();
             assert_eq!(bounds_loads, 2, "{name}: one load per arena bound");
+        }
+    }
+
+    /// Run the helper at `va` with `args`, and return RAX where it returned or
+    /// the address of the host entry it left for.
+    fn call(engine: &mut wie_cpu::IcedCpu, va: u64, args: [u64; 4]) -> Result<u64, u64> {
+        const STACK: u64 = 0x2000_0000;
+        const RETURN: u64 = 0x2001_0000;
+        let rsp = STACK + 0x8000 - 8;
+        engine
+            .mem_write(rsp, &RETURN.to_le_bytes())
+            .expect("return address");
+        engine.write_rsp(rsp).expect("rsp");
+        engine.write_rcx(args[0]).expect("rcx");
+        engine.write_rdx(args[1]).expect("rdx");
+        engine.write_r8(args[2]).expect("r8");
+        engine.write_r9(args[3]).expect("r9");
+        let mut at = va;
+        for _ in 0..4000 {
+            // One at a time, so a jump to a host entry is seen before it runs.
+            let _stop = engine.run_until_stop(at, RETURN, 0, 1, 0, 0);
+            at = engine.read_rip().expect("rip");
+            if at == RETURN {
+                assert_eq!(engine.read_rsp().expect("rsp"), rsp + 8, "balanced stack");
+                return Ok(engine.read_rax().expect("rax"));
+            }
+            if (0x7000_0010_0000..0x7000_0010_0100).contains(&at) {
+                return Err(at);
+            }
+        }
+        panic!("the helper did not return");
+    }
+
+    #[test]
+    fn a_realloc_stays_in_place_moves_or_leaves_for_the_host() {
+        let config = test_config();
+        let heap = config.process_heap_handle;
+        let mut engine = wie_cpu::IcedCpu::open_x86_64();
+        for (va, size) in [
+            (HEAP_ACCEL_CODE_BASE, 0x3000),
+            (config.ctrl_va, 0x1000),
+            (config.heap_base, 0x10_0000),
+            (0x2000_0000, 0x1_1000),
+            (0x3000_0000, 0x4000),
+            (HEAP_CTL_WINDOW_BASE, 0x1000),
+            (0x4000_0000, 0x1_0000),
+        ] {
+            engine
+                .mem_map(va, size, wie_cpu::RwxPerms::ALL)
+                .expect("map");
+        }
+        engine.set_gs_base(0x3000_0000);
+        let created = HEAP_CTL_WINDOW_BASE;
+        for (at, value) in [
+            (config.ctrl_va + HEAP_CTRL_BUMP_OFFSET, config.heap_base),
+            (
+                config.ctrl_va + HEAP_CTL_LIMIT_OFFSET,
+                config.heap_base + 0x10_0000,
+            ),
+            (config.ctrl_va + HEAP_CTL_LO_OFFSET, config.heap_base),
+            (created + HEAP_CTRL_BUMP_OFFSET, 0x4000_0000),
+            (created + HEAP_CTL_LIMIT_OFFSET, 0x4001_0000),
+            (created + HEAP_CTL_LO_OFFSET, 0x4000_0000),
+            (created + HEAP_CTL_MAGIC_OFFSET, HEAP_CTL_MAGIC),
+        ] {
+            engine
+                .mem_write(at, &value.to_le_bytes())
+                .expect("control block");
+        }
+        emit_heap_alloc_stub(&mut engine, &config).expect("alloc");
+        emit_heap_free_stub(&mut engine, &config).expect("free");
+        emit_heap_realloc_stub(&mut engine, &config).expect("realloc");
+
+        let block = call(&mut engine, ALLOC_VA, [heap, 0, 20, 0]).expect("a block");
+        engine.mem_write(block, &[7; 32]).expect("fill");
+        let same = call(&mut engine, REALLOC_VA, [heap, 0, block, 32]);
+        assert_eq!(same, Ok(block), "32 bytes fit the block of 20");
+        let moved = call(&mut engine, REALLOC_VA, [heap, 0, block, 33]).expect("a block");
+        assert_ne!(moved, block);
+        let mut bytes = [0; 32];
+        engine.mem_read(moved, &mut bytes).expect("read");
+        assert_eq!(bytes, [7; 32], "the contents moved along");
+        assert_eq!(
+            call(&mut engine, ALLOC_VA, [heap, 0, 32, 0]),
+            Ok(block),
+            "the old block is free again"
+        );
+
+        // A heap the program created keeps its blocks to itself.
+        let own = call(&mut engine, ALLOC_VA, [created, 0, 20, 0]).expect("a block");
+        engine.mem_write(own, &[9; 32]).expect("fill");
+        let grown = call(&mut engine, REALLOC_VA, [created, 0, own, 100]).expect("a block");
+        assert!((0x4000_0000..0x4001_0000).contains(&grown) && grown != own);
+        engine.mem_read(grown, &mut bytes).expect("read");
+        assert_eq!(bytes, [9; 32]);
+        assert_eq!(call(&mut engine, ALLOC_VA, [created, 0, 32, 0]), Ok(own));
+
+        let host = Err(config.realloc_fallback_va);
+        for args in [
+            [heap, 0, own, 8],
+            [created, 0, moved, 8],
+            [heap, 0, moved, 0],
+            [heap, 0, 0, 8],
+            [heap, 8, moved, 200],
+            [heap, 0, moved, LARGE_THRESHOLD + 1],
+            [heap + 1, 0, moved, 8],
+            [heap, 0, config.heap_base + 0x10_0000, 8],
+        ] {
+            assert_eq!(call(&mut engine, REALLOC_VA, args), host, "{args:x?}");
         }
     }
 }
