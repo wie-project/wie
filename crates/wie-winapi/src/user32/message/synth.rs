@@ -42,6 +42,35 @@ fn window_matches_filter(
             && descends_from_window(state, window_handle.as_u64(), window_filter))
 }
 
+/// The index of the message a GetMessage/PeekMessage with this filter returns.
+///
+/// Windows makes a character when its key press is translated, while the host
+/// queues both at once. A filter that skips a key press must not find the
+/// character behind it: Chromium collects the characters of each key that way,
+/// and lost the Enter typed right after another key.
+#[must_use]
+pub(super) fn first_matching_message(
+    state: &WinApiState,
+    window_filter: u64,
+    minimum_message: u32,
+    maximum_message: u32,
+    messages: &[QueuedWindowMessage],
+) -> Option<usize> {
+    let mut unread_press = false;
+    messages.iter().position(|queued| {
+        let early = unread_press && matches!(queued.message, WM_CHAR | WM_SYSCHAR);
+        unread_press |= matches!(queued.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+        !early
+            && message_matches_filter(
+                state,
+                window_filter,
+                minimum_message,
+                maximum_message,
+                queued,
+            )
+    })
+}
+
 /// Whether a queued message passes a GetMessage/PeekMessage filter.
 ///
 /// Callers only ever pass messages from ONE thread's sub-queue, so the
@@ -51,7 +80,7 @@ fn window_matches_filter(
 /// (Microsoft Learn: `GetMessage` / `PeekMessage` do not filter `WM_QUIT`) —
 /// a modal dialog's `GetMessage(dialog)` must still see the quit.
 #[must_use]
-pub(super) fn message_matches_filter(
+fn message_matches_filter(
     state: &WinApiState,
     window_filter: u64,
     minimum_message: u32,
