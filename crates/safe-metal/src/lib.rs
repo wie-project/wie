@@ -23,3 +23,11 @@ pub mod sync;
 pub mod texture;
 
 pub use error::{Error, Result};
+
+/// Run `work`, then release what macOS frameworks autoreleased during it.
+///
+/// Every thread this program started itself needs this around each piece of its
+/// work. Without it, objects such as command buffers live until the thread ends.
+pub fn releasing<R>(work: impl FnOnce() -> R) -> R {
+    objc2::rc::autoreleasepool(|_| work())
+}
