@@ -1056,12 +1056,12 @@ fn test_rtl_capture_context_writes_context() {
     write_regs(&mut engine, ctx_va, 0, 0, 0, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "RtlCaptureContext");
     assert_eq!(returned, 0);
-    // ContextFlags (CONTEXT_FULL | CONTEXT_XSTATE) at +0x30 pin the write.
+    // ContextFlags (CONTEXT_FULL) at +0x30 pin the write.
     let mut flags = [0_u8; 4];
     engine
         .mem_read(ctx_va + 0x30, &mut flags)
         .expect("read context flags");
-    assert_eq!(u32::from_le_bytes(flags), 0x0010_001F);
+    assert_eq!(u32::from_le_bytes(flags), 0x0010_000B);
     // A NULL target is a no-op that still returns success.
     write_regs(&mut engine, 0, 0, 0, 0, 0);
     let returned = dispatch_extra(&mut engine, &mut state, "RtlCaptureContext");
@@ -1210,4 +1210,86 @@ fn test_streaming_seek_to_high_offset_then_read() {
     );
 
     let _ = std::fs::remove_file(&stream_path).ok();
+}
+
+/// The `Ex` forms sit on the handlers of the calls they extend, so what they
+/// must get right is where each argument is.
+#[test]
+fn string_calls_that_name_a_locale_follow_their_flags() {
+    const NORM_IGNORECASE: u64 = 1;
+    const LCMAP_UPPERCASE: u64 = 0x200;
+    const CSTR_LESS_THAN: u64 = 1;
+    const CSTR_EQUAL: u64 = 2;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    write_guest_utf16(&mut engine, 0x5000, "ÉTÉ 1");
+    write_guest_utf16(&mut engine, 0x5100, "été 1");
+    for (slot, value) in [(0x28, 0x5100_u64), (0x30, 5)] {
+        engine
+            .mem_write(STACK_TOP + slot, &value.to_le_bytes())
+            .expect("stack argument");
+    }
+    for (flags, expected) in [(NORM_IGNORECASE, CSTR_EQUAL), (0, CSTR_LESS_THAN)] {
+        write_regs(&mut engine, 0, flags, 0x5000, 5, 0);
+        assert_eq!(
+            dispatch_extra(&mut engine, &mut state, "CompareStringEx"),
+            expected
+        );
+    }
+
+    for (slot, value) in [(0x28, 0x5200_u64), (0x30, 16)] {
+        engine
+            .mem_write(STACK_TOP + slot, &value.to_le_bytes())
+            .expect("stack argument");
+    }
+    write_regs(&mut engine, 0, LCMAP_UPPERCASE, 0x5100, u64::MAX, 0);
+    assert_eq!(
+        dispatch_extra(&mut engine, &mut state, "LCMapStringEx"),
+        6,
+        "five characters and the NUL"
+    );
+    assert_eq!(read_guest_utf16_raw(&mut engine, 0x5200, 6), "ÉTÉ 1");
+}
+
+/// A volume's name leads back to the drive it is mounted at.
+#[test]
+fn a_volume_name_leads_back_to_its_drive() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    write_guest_utf16(&mut engine, 0x5000, r"c:\");
+    write_regs(&mut engine, 0x5000, 0x5100, 50, 0, 0);
+    assert_eq!(
+        dispatch_extra(&mut engine, &mut state, "GetVolumeNameForVolumeMountPointW"),
+        1
+    );
+    let name = read_guest_utf16_raw(&mut engine, 0x5100, 50);
+    assert!(
+        name.starts_with(r"\\?\Volume{") && name.ends_with(r"}\"),
+        "{name}"
+    );
+
+    write_regs(&mut engine, 0x5100, 0x5200, 8, 0x5300, 0);
+    assert_eq!(
+        dispatch_extra(&mut engine, &mut state, "GetVolumePathNamesForVolumeNameW"),
+        1
+    );
+    assert_eq!(read_guest_utf16_raw(&mut engine, 0x5200, 8), r"C:\");
+    assert_eq!(read_test_i32(&mut engine, 0x5300), 5);
+}
+
+/// `CreateEventEx` takes in flags what `CreateEvent` takes as two arguments.
+#[test]
+fn create_event_ex_reads_its_flags() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    // 1 is manual reset, 2 is set from the start; two waits tell them apart.
+    for (flags, waits) in [(0, [false, false]), (2, [true, false]), (3, [true, true])] {
+        write_regs(&mut engine, 0, 0, flags, 0x1F_0003, 0);
+        let handle = dispatch_extra(&mut engine, &mut state, "CreateEventExW");
+        let Some(crate::sync_obj::KernelObject::Event(event)) = state.kernel.sync.object(handle)
+        else {
+            panic!("{handle:#x} is not an event");
+        };
+        assert_eq!([event.try_wait(), event.try_wait()], waits, "flags {flags}");
+    }
 }
