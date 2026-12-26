@@ -117,7 +117,7 @@ fn create_direct_input(engine: &mut IcedCpu, state: &mut WinApiState) -> u64 {
     engine
         .mem_write(0x5000, &0_u64.to_le_bytes())
         .expect("seed the DirectInput8Create out-pointer");
-    write_regs(engine, 0, 0x0800, 0x5000, 0, STACK_TOP);
+    write_regs(engine, 0, 0x0800, 0, 0x5000, STACK_TOP);
     assert_return_value!(
         dispatch_winapi(
             &mut HandlerContext::new(engine, test_environment(), state),
@@ -237,7 +237,7 @@ fn dinput8_dll_is_a_winapi_library_with_a_real_handler() {
     engine
         .mem_write(0x5000, &0_u64.to_le_bytes())
         .expect("seed the out-pointer");
-    write_regs(&mut engine, 0, 0x0800, 0x5000, 0, STACK_TOP);
+    write_regs(&mut engine, 0, 0x0800, 0, 0x5000, STACK_TOP);
     let result = dispatch_winapi(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         "dinput8.dll",
@@ -296,7 +296,7 @@ fn direct_input8_create_rejects_a_non_0800_version() {
     engine
         .mem_write(0x5000, &0_u64.to_le_bytes())
         .expect("seed the out-pointer");
-    write_regs(&mut engine, 0, 0x0500, 0x5000, 0, STACK_TOP);
+    write_regs(&mut engine, 0, 0x0500, 0, 0x5000, STACK_TOP);
     assert_return_value!(
         dispatch_winapi(
             &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
@@ -1634,7 +1634,7 @@ fn get_device_state_and_get_key_state_agree_on_every_mouse_button() {
             "DirectInput rgbButtons[{slot}] reads down for MK {mk:#06x}"
         );
         assert_eq!(
-            key_state, 0x8000,
+            key_state, 0xFF80,
             "GetKeyState(VK {vk:#04x}) reads down for the same MK {mk:#06x}"
         );
     }
@@ -1650,7 +1650,7 @@ fn get_device_state_and_get_key_state_agree_on_every_mouse_button() {
         &[0x80, 0x80, 0x80, 0x80, 0x80],
         "DirectInput reports all five down"
     );
-    assert_eq!(key_state, 0x8000, "VK_LBUTTON reports down with the rest");
+    assert_eq!(key_state, 0xFF80, "VK_LBUTTON reports down with the rest");
 
     state.present().channel.push_mouse_buttons(0);
     let (dinput_buttons, key_state) = read_both(&mut engine, &mut state, 0x01);

@@ -12,16 +12,27 @@ use crate::{HandlerContext, WinApiHandlerResult};
 crate::soft_dispatch::soft_exports! {
     // Phase-3 stub wave: the remaining IME surface reports "no IME".
     ("immassociatecontext", handle_imm_associate_context),
+    ("immassociatecontextex", handle_imm_associate_context_ex),
+    ("immcreatecontext", handle_imm_get_context),
+    ("immdisableime", handle_imm_disable_ime),
     ("immgetcandidatelistw", handle_imm_get_candidate_list_w),
     ("immgetcompositionstringw", handle_imm_get_composition_string_w),
     ("immgetcontext", handle_imm_get_context),
+    ("immgetdefaultimewnd", handle_imm_get_default_ime_wnd),
     ("immgetimefilenamea", handle_imm_get_ime_file_name_a),
     ("immgetopenstatus", handle_imm_get_open_status),
+    ("immgetvirtualkey", handle_imm_get_virtual_key),
+    ("immisime", handle_imm_set_false),
     ("immnotifyime", handle_imm_notify_ime),
     ("immreleasecontext", handle_imm_release_context),
+    ("immsetactivecontext", handle_imm_set_false),
     ("immsetcandidatewindow", handle_imm_set_false),
+    ("immsetcompositionfonta", handle_imm_set_false),
+    ("immsetcompositionfontw", handle_imm_set_false),
     ("immsetcompositionstringw", handle_imm_set_false),
     ("immsetcompositionwindow", handle_imm_set_false),
+    ("immsetopenstatus", handle_imm_set_false),
+    ("immsetstatuswindowpos", handle_imm_set_false),
 }
 
 /// Dispatch an `IMM32.dll` export by name (case-insensitive).
@@ -73,6 +84,29 @@ fn handle_imm_get_composition_string_w(
 /// succeeds conceptually but returns NULL (no default IME context exists).
 fn handle_imm_associate_context(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     finish_after_discarding(ctx, 2, 0)
+}
+
+/// `BOOL ImmAssociateContextEx(HWND, HIMC, DWORD)`: every window already has
+/// what each flag asks for, no context.
+fn handle_imm_associate_context_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    finish_after_discarding(ctx, 3, 1)
+}
+
+/// `BOOL ImmDisableIME(DWORD)`: there is none, so it is disabled.
+fn handle_imm_disable_ime(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    finish_after_discarding(ctx, 1, 1)
+}
+
+/// `HWND ImmGetDefaultIMEWnd(HWND)`: `NULL`, as on a system without an IME.
+fn handle_imm_get_default_ime_wnd(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    finish_after_discarding(ctx, 1, 0)
+}
+
+/// `UINT ImmGetVirtualKey(HWND)`: `VK_PROCESSKEY`, the answer for a key no IME
+/// took.
+fn handle_imm_get_virtual_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const VK_PROCESSKEY: u64 = 0xE5;
+    finish_after_discarding(ctx, 1, VK_PROCESSKEY)
 }
 
 /// `DWORD ImmGetCandidateListW(HIMC, DWORD, LPCANDIDATELIST, DWORD)` — no
