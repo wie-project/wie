@@ -30,7 +30,8 @@ pub(super) const IID_IDWRITE_FONT_FILE: [u8; 16] = [
 /// `IID_IDWriteFontFileLoader` = `{727CAD4E-D6AF-4C9E-8A08-D695B11CAA49}`.
 ///
 /// `IDWriteLocalFontFileLoader` is deliberately not answered: its whole point
-/// is a guest file path, and the host's font files have none.
+/// is a guest file path, and the host's font files have none. Its methods are
+/// there and fail all the same: Godot calls them without asking first.
 pub(super) const IID_IDWRITE_FONT_FILE_LOADER: [u8; 16] = [
     0x4E, 0xAD, 0x7C, 0x72, 0xAF, 0xD6, 0x9E, 0x4C, 0x8A, 0x08, 0xD6, 0x95, 0xB1, 0x1C, 0xAA, 0x49,
 ];
@@ -40,7 +41,7 @@ pub(super) const IID_IDWRITE_FONT_FILE_STREAM: [u8; 16] = [
 ];
 
 pub(super) const FONT_FILE_SLOTS: usize = 6;
-const FONT_FILE_LOADER_SLOTS: usize = 4;
+const FONT_FILE_LOADER_SLOTS: usize = 7;
 const FONT_FILE_STREAM_SLOTS: usize = 7;
 
 /// Size of the reference key, a little-endian `u32`.
