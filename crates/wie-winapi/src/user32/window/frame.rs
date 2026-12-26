@@ -104,7 +104,8 @@ pub(super) fn frame_answered(
     let client_top = with_typed_read::<WinRect, _, _>(engine, rect_va, |rect| Ok(rect.top))
         .context("failed to read the WM_NCCALCSIZE answer")?;
     if let Some(window) = find_window_mut(state, next.window_handle) {
-        let guest_frame = !system && client_top.saturating_sub(window.y) < CAPTION_INSET;
+        let guest_frame =
+            !system && client_top.saturating_sub(window.y) < crate::dpi::scaled(CAPTION_INSET);
         if guest_frame != window.flags.contains(WindowFlags::GUEST_FRAME) {
             if guest_frame {
                 window.flags.insert(WindowFlags::GUEST_FRAME);

@@ -107,7 +107,7 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
         if parent_handle != 0 {
             0
         } else {
-            CW_USEDEFAULT_ORIGIN
+            crate::dpi::scaled(CW_USEDEFAULT_ORIGIN)
         }
     } else {
         x_raw
@@ -116,18 +116,18 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
         if parent_handle != 0 {
             0
         } else {
-            CW_USEDEFAULT_ORIGIN
+            crate::dpi::scaled(CW_USEDEFAULT_ORIGIN)
         }
     } else {
         y_raw
     };
     let width = if width_raw == CW_USEDEFAULT {
-        CW_USEDEFAULT_WIDTH
+        crate::dpi::scaled(CW_USEDEFAULT_WIDTH)
     } else {
         width_raw
     };
     let height = if height_raw == CW_USEDEFAULT {
-        CW_USEDEFAULT_HEIGHT
+        crate::dpi::scaled(CW_USEDEFAULT_HEIGHT)
     } else {
         height_raw
     };

@@ -184,18 +184,12 @@ pub fn handle_get_window_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 
     ctx.finish(1)
 }
-/// `USER_DEFAULT_SCREEN_DPI` (shellscalingapi.h) — the DPI of a 100% display.
-const USER_DEFAULT_SCREEN_DPI: u64 = 96;
-
 /// Handles dynamic `USER32.dll!GetDpiForWindow`.
 pub fn handle_get_dpi_for_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let _window_handle = read_arg(engine, ArgReg::Rcx, "GetDpiForWindow")?;
 
-    // Standard 100% Windows DPI.
-    let return_value = USER_DEFAULT_SCREEN_DPI;
-
-    ctx.finish(return_value)
+    ctx.finish(u64::from(crate::dpi::dpi()))
 }
 /// Handles dynamic `USER32.dll!AdjustWindowRectExForDpi`.
 pub fn handle_adjust_window_rect_ex_for_dpi(
