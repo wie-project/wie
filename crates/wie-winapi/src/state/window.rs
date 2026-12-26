@@ -309,6 +309,8 @@ pub struct WindowState {
     pub pending_native_message_box: Option<PendingNativeMessageBox>,
     /// In-flight `TaskDialogIndirect`; see [`PendingTaskDialog`].
     pub pending_task_dialog: Option<PendingTaskDialog>,
+    /// Who waits for the host's light or dark setting to change.
+    pub colors: crate::dark_mode::ColorWatch,
     /// What the guest told the input method.
     pub ime: crate::imm32::ImeState,
     /// Context menus in progress, by thread.
@@ -664,6 +666,7 @@ impl Default for WindowState {
             control_states: foldhash::HashMap::new(),
             pending_native_message_box: None,
             pending_task_dialog: None,
+            colors: crate::dark_mode::ColorWatch::default(),
             ime: crate::imm32::ImeState::default(),
             pending_popup_menus: foldhash::HashMap::default(),
             pending_native_file_dialog: None,
