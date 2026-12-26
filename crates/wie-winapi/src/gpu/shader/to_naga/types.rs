@@ -11,7 +11,7 @@ use naga::{
     StorageFormat, Type, TypeInner, UniqueArena, VectorSize,
 };
 
-use super::super::ir::{LANES, TextureShape};
+use super::super::ir::{LANES, ShaderModule, TextureShape};
 
 use super::bindings::BindingPlan;
 
@@ -193,13 +193,18 @@ pub(super) fn declare_resources(
     plan: &BindingPlan,
     types: &Types,
     module: &mut Module,
-    uav_words: Option<u32>,
-    immediate_constants: &[[u32; LANES]],
+    source: &ShaderModule,
 ) -> Globals {
+    let uav_words = source.uav_words;
     let span = naga::Span::UNDEFINED;
     let mut globals = Globals {
         constant_buffers: Vec::new(),
-        immediate_constants: declare_immediate_constants(immediate_constants, types, module, span),
+        immediate_constants: declare_immediate_constants(
+            &source.immediate_constants,
+            types,
+            module,
+            span,
+        ),
         textures: Vec::new(),
         uav_buffers: Vec::new(),
         uav_atomics: Vec::new(),
@@ -386,9 +391,15 @@ pub(super) fn declare_resources(
                 inner: TypeInner::Image {
                     dim: image_dimension(*shape),
                     arrayed: *arrayed,
-                    class: ImageClass::Sampled {
-                        kind: ScalarKind::Float,
-                        multi: false,
+                    class: if source.textures.iter().any(|texture| {
+                        texture.depth && (texture.register, texture.space) == (*register, *space)
+                    }) {
+                        ImageClass::Depth { multi: false }
+                    } else {
+                        ImageClass::Sampled {
+                            kind: ScalarKind::Float,
+                            multi: false,
+                        }
                     },
                 },
             },
@@ -445,7 +456,12 @@ pub(super) fn declare_resources(
         let ty = module.types.insert(
             Type {
                 name: None,
-                inner: TypeInner::Sampler { comparison: false },
+                inner: TypeInner::Sampler {
+                    comparison: source.samplers.iter().any(|sampler| {
+                        sampler.comparison
+                            && (sampler.register, sampler.space) == (*register, *space)
+                    }),
+                },
             },
             span,
         );
