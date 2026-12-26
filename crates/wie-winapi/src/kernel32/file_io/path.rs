@@ -380,7 +380,7 @@ pub fn handle_get_full_path_name_w(ctx: &mut HandlerContext<'_>) -> Result<WinAp
         } else {
             let current_directory = state.file_io.cwd_utf8();
 
-            let full_path = resolve_full_windows_path(&current_directory, &input_path);
+            let full_path = full_path_name(&current_directory, &input_path);
 
             let path_units = full_path.encode_utf16().collect::<Vec<_>>();
 
@@ -462,7 +462,7 @@ pub fn handle_get_full_path_name_a(ctx: &mut HandlerContext<'_>) -> Result<WinAp
             0
         } else {
             let current_directory = state.file_io.cwd_utf8();
-            let full_path = resolve_full_windows_path(&current_directory, &input_path);
+            let full_path = full_path_name(&current_directory, &input_path);
             let path_bytes = crate::vfs::encode_acp(&full_path);
             let path_length = path_bytes.len();
             let required_with_null = path_length.saturating_add(1);
@@ -754,6 +754,89 @@ pub(crate) fn resolve_full_windows_path(current_directory: &str, input_path: &st
     crate::vfs::resolve_full_windows_path(current_directory, input_path)
 }
 
+/// What `GetFullPathName` answers. A device path (`\\.\pipe\name`,
+/// `\\?\C:\file`) is full already, and its prefix is part of the name; the
+/// file calls strip it instead.
+fn full_path_name(current_directory: &str, input_path: &str) -> String {
+    if input_path.starts_with(r"\\.\") || input_path.starts_with(r"\\?\") {
+        return combine_paths("", &input_path.replace('/', "\\"));
+    }
+    resolve_full_windows_path(current_directory, input_path)
+}
+
+/// `path` appended to `base`, without `.` and `..` parts. A path with a root of
+/// its own replaces `base`, or all of it but the drive.
+fn combine_paths(base: &str, path: &str) -> String {
+    let drive_len = |text: &str| {
+        if text.as_bytes().get(1) == Some(&b':') {
+            2
+        } else {
+            0
+        }
+    };
+    let joined = if drive_len(path) != 0 || path.starts_with("\\\\") || base.is_empty() {
+        path.to_owned()
+    } else if path.starts_with('\\') {
+        format!("{}{path}", base.get(..drive_len(base)).unwrap_or(""))
+    } else {
+        format!("{}\\{path}", base.trim_end_matches('\\'))
+    };
+    // A UNC path keeps its server and share.
+    let root_len = if joined.starts_with("\\\\") {
+        joined
+            .match_indices('\\')
+            .nth(3)
+            .map_or(joined.len(), |(at, _)| at.saturating_add(1))
+    } else {
+        let drive = drive_len(&joined);
+        drive.saturating_add(usize::from(joined.as_bytes().get(drive) == Some(&b'\\')))
+    };
+    let (root, rest) = joined.split_at_checked(root_len).unwrap_or((&joined, ""));
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "." => {}
+            ".." => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    format!("{root}{}", parts.join("\\"))
+}
+
+/// `HRESULT PathAllocCombine(PCWSTR In, PCWSTR More, ULONG Flags, PWSTR *Out)`.
+/// The caller frees the string with `LocalFree`.
+pub fn handle_path_alloc_combine(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const E_OUTOFMEMORY: u64 = 0x8007_000E;
+    const E_INVALIDARG: u64 = 0x8007_0057;
+    let engine = &mut *ctx.engine;
+    let base_va = engine.read_rcx()?;
+    let more_va = engine.read_rdx()?;
+    let out_va = engine.read_r9()?;
+    if out_va == 0 {
+        return ctx.finish(E_INVALIDARG);
+    }
+    write_guest_u64(engine, out_va, 0)?;
+    if base_va == 0 && more_va == 0 {
+        return ctx.finish(E_INVALIDARG);
+    }
+    let mut read = |va: u64| match va {
+        0 => Ok(String::new()),
+        va => read_guest_utf16_lossy(engine, va, PATH_ARG_MAX),
+    };
+    let combined = combine_paths(&read(base_va)?, &read(more_va)?);
+    let mut units: Vec<u16> = combined.encode_utf16().collect();
+    units.push(0);
+    let bytes = crate::guest_string::utf16_units_to_le(&units);
+    let size = u64::try_from(bytes.len()).unwrap_or(0);
+    let block = crate::kernel32::misc::allocate_fake_heap_block(&mut *ctx.engine, &ctx.heap, size);
+    if block == 0 {
+        return ctx.finish(E_OUTOFMEMORY);
+    }
+    ctx.engine.mem_write(block, &bytes)?;
+    write_guest_u64(ctx.engine, out_va, block)?;
+    ctx.finish(0)
+}
+
 // ── GetFinalPathNameByHandleW ───────────────────────────────────────────────
 
 /// `VOLUME_NAME_GUID` (1) — `\\?\Volume{…}\…`.
@@ -777,11 +860,10 @@ fn nt_device_for_drive(drive: Option<char>) -> &'static str {
 
 /// A stable fake volume GUID per drive letter.
 ///
-/// `GetFinalPathNameByHandleW` is the only source of a volume GUID in WIE (no
-/// `GetVolumeNameForVolumeMountPoint` companion), so the value only has to be
-/// well-formed and stable across calls: a guest that compares two results for
-/// the same file must see the same string.
-fn volume_guid_for_drive(drive: Option<char>) -> String {
+/// `GetFinalPathNameByHandleW` and `GetVolumeNameForVolumeMountPointW` both
+/// report it, so the value only has to be well-formed and stable across calls:
+/// a guest that compares two results must see the same string.
+pub(crate) fn volume_guid_for_drive(drive: Option<char>) -> String {
     let seed = drive.map_or(0x43, |letter| u32::from(letter as u16)) & 0xff;
     format!(
         "5c1f0000-0000-4000-8000-{:012x}",
@@ -881,7 +963,22 @@ pub(crate) fn normalize_windows_path_components(path: &str) -> String {
 
 #[cfg(test)]
 mod path_resolve_tests {
-    use super::{normalize_windows_path_components, resolve_full_windows_path};
+    use super::{full_path_name, normalize_windows_path_components, resolve_full_windows_path};
+
+    #[test]
+    fn a_device_path_stays_what_it_is() {
+        for (given, full) in [
+            (r"\\.\pipe\name", r"\\.\pipe\name"),
+            (r"\\?\C:\a\..\b", r"\\?\C:\b"),
+        ] {
+            assert_eq!(full_path_name(r"C:\App", given), full);
+        }
+        assert_eq!(
+            resolve_full_windows_path(r"C:\App", r"\\?\C:\b"),
+            r"C:\b",
+            "a file call opens the same file with and without the prefix"
+        );
+    }
 
     #[test]
     fn relative_dot_slash_against_cwd() {
