@@ -1,8 +1,8 @@
 //! One file, many windows onto it: keeping handles and mapped views coherent.
 //!
 //! Every handle on a host file reads and writes that file, so they agree by
-//! themselves. Two things are copies: a mapped view is a private guest copy of
-//! the file range, and each handle on a virtual file has its own bytes. On
+//! themselves. Two things are copies: a mapped view has its own copy of the file
+//! range (one for all the processes that only read it), and each handle on a virtual file has its own bytes. On
 //! Windows all of them are the same pages, and a guest may rely on it:
 //! Chromium's disk cache opens every block file twice (an async and a sync
 //! handle), writes blocks through one, and keeps the block header in a mapped
@@ -17,7 +17,7 @@
 
 use super::open::paths_match_guest;
 use crate::WinApiState;
-use crate::state::FileView;
+use crate::state::{FileView, ViewBytes};
 use anyhow::{Context, Result};
 use std::sync::Arc;
 use wie_cpu::CpuEngine;
@@ -184,10 +184,17 @@ fn refresh_views_except(
         let in_data = usize::try_from(start - offset)?..usize::try_from(end - offset)?;
         let in_view = usize::try_from(start - view.offset)?..usize::try_from(end - view.offset)?;
         let bytes = data.get(in_data).context("view refresh source range")?;
+        let at = u64::try_from(in_view.start)?;
+        if let ViewBytes::Shared(pages) = &view.bytes {
+            pages.write(at, bytes);
+            continue;
+        }
         engine
-            .mem_write(va.saturating_add(u64::try_from(in_view.start)?), bytes)
+            .mem_write(va.saturating_add(at), bytes)
             .context("failed to refresh a mapped view")?;
-        if let Some(dst) = view.snapshot.as_mut().and_then(|old| old.get_mut(in_view)) {
+        if let ViewBytes::Written(old) = &mut view.bytes
+            && let Some(dst) = old.get_mut(in_view)
+        {
             dst.copy_from_slice(bytes);
         }
     }
@@ -195,14 +202,13 @@ fn refresh_views_except(
 }
 
 /// Remember a view just mapped at `va` so it stays coherent with its file.
-/// `snapshot` holds its bytes when the guest may write through it.
 pub(crate) fn register_view(
     state: &mut WinApiState,
     va: u64,
     path: &str,
     offset: u64,
     len: u64,
-    snapshot: Option<Vec<u8>>,
+    bytes: ViewBytes,
 ) {
     let host_path = host_path_for(state, path);
     let host_id = host_path.as_deref().and_then(host_id_of);
@@ -214,7 +220,7 @@ pub(crate) fn register_view(
             host_id,
             offset,
             len,
-            snapshot,
+            bytes,
         },
     );
 }
@@ -267,7 +273,7 @@ pub(crate) fn write_back_view(
     let Some(view) = state.file_io.file_views.get(&va) else {
         return Ok(());
     };
-    let Some(snapshot) = &view.snapshot else {
+    let ViewBytes::Written(snapshot) = &view.bytes else {
         return Ok(());
     };
     let mut current = vec![0_u8; snapshot.len()];
@@ -310,7 +316,7 @@ pub(crate) fn write_back_view(
         refresh_views_except(engine, state, (host_id, &path), file_offset, data, Some(va))?;
     }
     if let Some(view) = state.file_io.file_views.get_mut(&va) {
-        view.snapshot = Some(current);
+        view.bytes = ViewBytes::Written(current);
     }
     Ok(())
 }
