@@ -65,11 +65,11 @@ pub use text::{
 // this path (geom.rs uses the const directly), so gate the re-export.
 #[cfg(test)]
 pub(crate) use geom::WINDOWPLACEMENT_LENGTH;
-pub(crate) use geom::sys_color;
+pub(crate) use geom::{sys_color, window_screen_origin};
 pub(crate) use mgr::{default_activate, deliver_focus_change, show_window};
 pub use pos::HOST_GEOMETRY_WPARAM;
 pub(crate) use pos::{default_pos_changed, host_move, host_resize, sys_command_show};
-pub(crate) use text::{set_window_font, window_font};
+pub(crate) use text::{default_set_text, set_window_font, window_font};
 
 /// Handles `USER32.dll!GetWindowRect`.
 pub fn handle_get_window_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

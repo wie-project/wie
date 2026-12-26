@@ -21,8 +21,8 @@ use crate::user32::{
     with_typed_write,
 };
 
-/// Height of the caption `DefWindowProc` reserves (Windows at 96 DPI). Used only
-/// to compare against the guest's answer: a WIE client area is the whole window.
+/// Height of a caption (Windows at 96 DPI): a guest that leaves this much above
+/// its client area wants the system's.
 const CAPTION_INSET: i32 = 31;
 
 /// `WM_NCHITTEST` results (winuser.h).
@@ -34,6 +34,8 @@ pub(crate) const HTCAPTION: u64 = 2;
 pub(crate) struct FrameQuery {
     rect_va: u64,
     next: GuestCallbackRequest,
+    /// The guest left the answer to `DefWindowProc`.
+    system: bool,
 }
 
 /// `next`, preceded by a `WM_NCCALCSIZE` when the window has a caption the guest
@@ -73,7 +75,11 @@ pub(super) fn ask_frame_first(
     let queries = &mut state.window_state().frame_queries;
     // An older entry on this buffer belongs to a callback the guest unwound.
     queries.retain(|query| query.rect_va != rect_va);
-    queries.push(FrameQuery { rect_va, next });
+    queries.push(FrameQuery {
+        rect_va,
+        next,
+        system: false,
+    });
     Ok(GuestCallbackRequest {
         message: WinMsg::WM_NCCALCSIZE.as_u32(),
         word_parameter: u64::from(all_params),
@@ -94,11 +100,11 @@ pub(super) fn frame_answered(
     let Some(index) = queries.iter().position(|query| query.rect_va == rect_va) else {
         return Ok(None);
     };
-    let next = queries.swap_remove(index).next;
+    let FrameQuery { next, system, .. } = queries.swap_remove(index);
     let client_top = with_typed_read::<WinRect, _, _>(engine, rect_va, |rect| Ok(rect.top))
         .context("failed to read the WM_NCCALCSIZE answer")?;
     if let Some(window) = find_window_mut(state, next.window_handle) {
-        let guest_frame = client_top.saturating_sub(window.y) < CAPTION_INSET;
+        let guest_frame = !system && client_top.saturating_sub(window.y) < CAPTION_INSET;
         if guest_frame != window.flags.contains(WindowFlags::GUEST_FRAME) {
             if guest_frame {
                 window.flags.insert(WindowFlags::GUEST_FRAME);
@@ -113,28 +119,16 @@ pub(super) fn frame_answered(
     Ok(Some(next))
 }
 
-/// `DefWindowProc(WM_NCCALCSIZE)`: the system draws the caption, so the client
-/// area starts below it.
-pub(crate) fn default_calc_size(
-    state: &mut WinApiState,
-    engine: &mut dyn wie_cpu::CpuEngine,
-    window_handle: u64,
-    rect_va: u64,
-) -> Result<()> {
-    let captioned = find_window(state, window_handle).is_some_and(|window| {
-        window.parent_handle == Hwnd::NULL && FrameStyle::from_guest_style(window.style).decorated
-    });
-    if captioned && rect_va != 0 {
-        let mut client = with_typed_read::<WinRect, _, _>(engine, rect_va, |rect| Ok(*rect))
-            .context("failed to read the proposed client area")?;
-        client.top = client.top.saturating_add(CAPTION_INSET);
-        with_typed_write::<WinRect, _, _>(engine, rect_va, |rect| {
-            *rect = client;
-            Ok(())
-        })
-        .context("failed to write the default client area")?;
+/// `DefWindowProc(WM_NCCALCSIZE)`: the system draws the caption. The client area
+/// stays the whole window, as `GetClientRect` says: Qt computes its size from the
+/// difference.
+///
+/// shortcut: a guest that calls this and then takes the caption area back keeps
+/// the system's caption; compare the rectangles if a program does so.
+pub(crate) fn default_calc_size(state: &mut WinApiState, window_handle: u64) {
+    for query in &mut state.window_state().frame_queries {
+        query.system |= query.next.window_handle == window_handle;
     }
-    Ok(())
 }
 
 /// The top-level window `window_handle` lives in.

@@ -125,7 +125,7 @@ pub fn handle_client_to_screen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 /// `WindowRecord::x`/`y` are parent-relative, so a window's screen origin is
 /// the sum of those offsets up the `parent_handle` chain. `FAKE_WINDOW_HANDLE`
 /// has no record: the host window's own placement is its origin.
-pub(super) fn window_screen_origin(
+pub(crate) fn window_screen_origin(
     state: &mut WinApiState,
     window_handle: u64,
 ) -> Option<(i32, i32)> {
