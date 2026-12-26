@@ -29,11 +29,15 @@ const METADATA_OFFSET: usize = COR20_OFFSET + COR20_SIZE;
 /// `MethodDef` table id (ECMA-335 II.22).
 const METHOD_DEF: u8 = 0x06;
 
-/// Column widths of the three tables the builder emits, with `HeapSizes = 0` and
+/// `ModuleRef` table id.
+const MODULE_REF: u8 = 0x1A;
+
+/// Column widths of the four tables the builder emits, with `HeapSizes = 0` and
 /// every table index two bytes (the "small" encoding).
 const MODULE_COLUMNS: &[usize] = &[2, 2, 2, 2, 2];
 const TYPE_DEF_COLUMNS: &[usize] = &[4, 2, 2, 2, 2, 2];
 const METHOD_DEF_COLUMNS: &[usize] = &[4, 2, 2, 2, 2, 2];
+const MODULE_REF_COLUMNS: &[usize] = &[2];
 
 /// One table's rows plus the column widths to serialize them with.
 type TableRows<'a> = (u8, &'a Vec<Vec<u32>>, &'a [usize]);
@@ -47,6 +51,7 @@ struct Meta {
     module_rows: Vec<Vec<u32>>,
     type_def_rows: Vec<Vec<u32>>,
     method_def_rows: Vec<Vec<u32>>,
+    module_ref_rows: Vec<Vec<u32>>,
 }
 
 impl Meta {
@@ -58,6 +63,7 @@ impl Meta {
             module_rows: Vec::new(),
             type_def_rows: Vec::new(),
             method_def_rows: Vec::new(),
+            module_ref_rows: Vec::new(),
         }
     }
 
@@ -170,10 +176,11 @@ impl Meta {
 
     /// Serialize the `#~` tables stream.
     fn tables_stream(&self, rvas: &[u32]) -> Vec<u8> {
-        let tables: [TableRows<'_>; 3] = [
+        let tables: [TableRows<'_>; 4] = [
             (0x00, &self.module_rows, MODULE_COLUMNS),
             (0x02, &self.type_def_rows, TYPE_DEF_COLUMNS),
             (METHOD_DEF, &self.method_def_rows, METHOD_DEF_COLUMNS),
+            (MODULE_REF, &self.module_ref_rows, MODULE_REF_COLUMNS),
         ];
 
         let mut valid = 0_u64;
@@ -396,6 +403,16 @@ pub(crate) fn library_assembly() -> Vec<u8> {
         .metadata
         .method_def(Some(body), "Run", &sig_i4_string_static(), 1);
     image.metadata.type_def("Entry", 1);
+    image.build()
+}
+
+/// An assembly that names two libraries it calls.
+pub(crate) fn assembly_calling(libraries: [&str; 2]) -> Vec<u8> {
+    let mut image = Image::new("Test.dll");
+    for library in libraries {
+        let name = image.metadata.string(library);
+        image.metadata.module_ref_rows.push(vec![name]);
+    }
     image.build()
 }
 
