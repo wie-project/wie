@@ -431,34 +431,29 @@ fn create_stroke_style(
     ctx.finish(S_OK)
 }
 
-/// The desktop DPI `GetDesktopDpi` reports.
-///
-/// The host window is created in logical points, so the guest's DIP and the
-/// host's point are the same unit and the honest answer is the 96-dpi baseline;
-/// the display's own pixel size is what `user32`'s metrics report, not a scale
-/// factor this factory could apply.
+/// The desktop DPI `GetDesktopDpi` reports, and the one a render target gets
+/// whose creator names none.
 fn desktop_dpi() -> (f32, f32) {
-    (DEFAULT_DPI, DEFAULT_DPI)
+    let dpi = crate::dpi::dpi() as f32;
+    (dpi, dpi)
 }
 
-/// The DPI Direct2D reports when nothing else is known.
-const DEFAULT_DPI: f32 = 96.0;
-
-/// Read a `D2D1_RENDER_TARGET_PROPERTIES`'s two DPIs, defaulting to 96.
+/// Read a `D2D1_RENDER_TARGET_PROPERTIES`'s two DPIs, defaulting to the desktop's.
 pub(crate) fn read_target_dpi(ctx: &mut HandlerContext<'_>, address: u64) -> Result<(f32, f32)> {
+    let default = desktop_dpi();
     if address == 0 {
-        return Ok((DEFAULT_DPI, DEFAULT_DPI));
+        return Ok(default);
     }
     let dpi = read_f32s::<2>(&mut *ctx.engine, address.saturating_add(16))?;
     let x = if dpi[0].is_finite() && dpi[0] > 0.0 {
         dpi[0]
     } else {
-        DEFAULT_DPI
+        default.0
     };
     let y = if dpi[1].is_finite() && dpi[1] > 0.0 {
         dpi[1]
     } else {
-        DEFAULT_DPI
+        default.1
     };
     Ok((x, y))
 }
