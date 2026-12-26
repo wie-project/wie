@@ -77,6 +77,7 @@ pub(crate) mod vex;
 mod x87_math;
 mod x87_ops;
 
+pub(crate) use int::stack_move;
 pub use translate::{
     FETCH_BYTES, Fetch, PRES, PTMP, Source, TranslateError, Unit, translate, translate_from,
     translate_shared,

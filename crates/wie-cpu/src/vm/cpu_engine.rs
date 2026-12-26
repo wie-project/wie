@@ -39,7 +39,7 @@ use super::counters::TranslationCounters;
 use crate::a64::{
     EXIT_DIVIDE, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_TRAP, EXIT_UNSUPPORTED, FETCH_BYTES,
     TRAP_BREAKPOINT, TRAP_STACK_BUFFER_OVERRUN, decode_divide, decode_invalid_access, decode_trap,
-    translate_shared,
+    stack_move, translate_shared,
 };
 use crate::activity::{self, Activity};
 use crate::exec::HookWindow;
@@ -602,6 +602,15 @@ impl VmCpu {
                 value: 0,
             },
         }
+    }
+
+    /// Whether the guest instruction at `guest` may be the first of several that
+    /// were translated as one ([`stack_move`]).
+    fn moves_stack(&self, guest: u64) -> bool {
+        let mut bytes = [0_u8; 15];
+        lock_rd(&self.mem).read(guest, &mut bytes).is_ok()
+            && stack_move(&Decoder::with_ip(64, &bytes, guest, DecoderOptions::NONE).decode())
+                .is_some()
     }
 
     /// The code-cache words around host address `pc` into `out`, and which of
@@ -1699,6 +1708,21 @@ impl VmCpu {
                                     if let Some(fault) = self.iced_step(guest)? {
                                         return Ok(fault);
                                     }
+                                }
+                                continue;
+                            }
+                            // Pushes and pops run several as one, and nothing
+                            // of that counts until all of it is done
+                            // (`Emitter::stack_run`). One at a time, the guest
+                            // faults at the one that does, with what the ones
+                            // before it changed.
+                            if let Some(guest) = self.origin(pc)
+                                && self.moves_stack(guest)
+                            {
+                                self.vm.restore_fault_flags().ok();
+                                if let Some(fault) = self.iced_step(guest)? {
+                                    self.legs.record(crate::vm::LegEnd::Violation);
+                                    return Ok(fault);
                                 }
                                 continue;
                             }
@@ -3256,6 +3280,65 @@ mod tests {
             out.invalid_memory.address
         );
         vm.read_rax().expect("rax")
+    }
+
+    /// Pushes and pops translated as one leave the guest as if each had run
+    /// alone: when any of them faults, when they cross a page, and when the guest
+    /// jumps into the middle of them.
+    #[test]
+    fn vm_runs_of_pushes_and_pops_fault_at_the_right_one() {
+        let Some(mut vm) = smc_setup() else { return };
+        let mut iced = IcedCpu::open_x86_64();
+        iced.mem_map(TEST_CODE, 0x4000, RwxPerms::ALL)
+            .expect("map code");
+        iced.mem_map(TEST_STACK, 0x4000, RwxPerms::READ_WRITE)
+            .expect("map stack");
+        // `push rbx; push rbp; push rsi; push rdi; push r12; jmp rax`, and the
+        // pops that undo it.
+        let push = [0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0xff, 0xe0];
+        let pop = [0x41, 0x5c, 0x5f, 0x5e, 0x5d, 0x5b, 0xff, 0xe0];
+        let (pushes, pops) = (TEST_CODE, TEST_CODE + 0x1000);
+        let filler: Vec<u8> = (0..0x4000_u32).map(|i| (i * 7 + i / 256) as u8).collect();
+        let mut run = |entry: u64, rsp: u64| {
+            let results = [&mut vm as &mut dyn CpuEngine, &mut iced].map(|cpu| {
+                cpu.mem_write(pushes, &push).expect("write pushes");
+                cpu.mem_write(pops, &pop).expect("write pops");
+                cpu.mem_write(TEST_STACK, &filler).expect("fill the stack");
+                let mut ctx = ThreadContext::new();
+                for (reg, value) in ctx.gpr.iter_mut().enumerate() {
+                    *value = 0x1111_1111_1111_1111 * reg as u64;
+                }
+                ctx.gpr[0] = TEST_SENTINEL;
+                ctx.gpr[4] = rsp;
+                ctx.rip = entry;
+                cpu.restore_thread_context(&ctx);
+                let end = TEST_SENTINEL + 0x1000;
+                let out = cpu
+                    .run_until_stop(entry, TEST_SENTINEL, 0, 0, TEST_SENTINEL, end)
+                    .expect("run");
+                let mut stack = vec![0; filler.len()];
+                cpu.mem_read(TEST_STACK, &mut stack).expect("read stack");
+                let fault = out.invalid_memory;
+                let after = cpu.snapshot_thread_context();
+                let fault = (fault.hit, fault.address, fault.access_type, fault.size);
+                (fault, after.rip, after.gpr, stack)
+            });
+            assert!(results[0] == results[1], "{entry:#x} with rsp {rsp:#x}");
+            results[0].0.0
+        };
+        let end = TEST_STACK + 0x4000;
+        // From the start, and from the second one on.
+        for (skip_push, skip_pop, count) in [(0, 0, 5), (1, 2, 4)] {
+            for room in 0..=count {
+                let faults = room < count;
+                assert_eq!(run(pushes + skip_push, TEST_STACK + 8 * room), faults);
+                assert_eq!(run(pops + skip_pop, end - 8 * room), faults);
+                assert!(!run(pushes + skip_push, TEST_STACK + 0x1000 + 8 * room));
+                assert!(!run(pops + skip_pop, TEST_STACK + 0x1000 - 8 * room));
+                // Neither aligned to a pair nor to a register.
+                assert!(!run(pushes + skip_push, TEST_STACK + 0x1003 + 8 * room));
+            }
+        }
     }
 
     /// Self-modifying code on an `RWX` page, with no `VirtualProtect` and no
