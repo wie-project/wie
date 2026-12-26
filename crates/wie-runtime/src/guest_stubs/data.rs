@@ -21,7 +21,7 @@ pub(crate) fn build_stub_data_page(display: wie_winapi::port::DisplayMetrics) ->
     // Colors at OFFSET_COLORS
     let color_base = OFFSET_COLORS as usize;
     for i in 0..COLOR_COUNT {
-        let color_value = fake_sys_color(i as u64) as u32;
+        let color_value = wie_winapi::port::sys_colorref(u32::try_from(i).unwrap_or(u32::MAX));
         let off = color_base + i * 4;
         page[off..off + 4].copy_from_slice(&color_value.to_le_bytes());
     }
@@ -71,21 +71,5 @@ fn fake_system_metric(metric_index: u64, display: &wie_winapi::port::DisplayMetr
         30 | 31 => 18,
         38 | 39 => 75,
         _ => 0,
-    }
-}
-
-/// Must match `wie_winapi::user32::handle_get_sys_color` COLORREF values.
-fn fake_sys_color(color_index: u64) -> u64 {
-    match color_index {
-        1 | 6 | 7..=9 | 18 => 0x0000_0000,
-        2 | 13 => 0x00d7_7830,
-        3 => 0x00bf_bfbf,
-        5 | 14 => 0x00ff_ffff,
-        10 | 11 => 0x00b4_b4b4,
-        12 => 0x00ab_abab,
-        16 => 0x00a0_a0a0,
-        17 => 0x006d_6d6d,
-        0 => 0x00c8_c8c8,
-        _ => 0x00f0_f0f0,
     }
 }
