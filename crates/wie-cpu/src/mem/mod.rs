@@ -23,17 +23,20 @@ pub mod protect;
 mod region;
 mod rw;
 mod shared;
+mod usage;
 mod va_history;
 mod vad;
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) use arena::{Apart, PagesApart};
 pub use backend::{GuestMemBackend, PAGE_SIZE, PAGE_SIZE_USIZE};
 pub use mmap_arena::MmapArenaBackend;
 pub use pagemap::{PageMap, PageRun, PageState};
 pub use region::{GuestRegion, RegionKind, RegionTable};
 pub use shared::SharedPages;
+pub use usage::{count_for, guest_bytes};
 pub use va_history::{
     VaEvent, VaOp, recent as va_history_recent, records_for_page as va_records_for_page,
 };
@@ -167,6 +170,15 @@ impl FastTlb {
     }
 }
 
+/// See [`GuestMemory::usage`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryUsage {
+    /// Bytes committed.
+    pub committed: u64,
+    /// Bytes of them in RAM, in whole host pages.
+    pub resident: u64,
+}
+
 /// Guest memory: mmap arenas + region registry + software page map (SPC).
 ///
 /// Storage is always [`MmapArenaBackend`]. Permission enforcement lives here
@@ -285,6 +297,16 @@ impl GuestMemory {
             .into_iter()
             .map(|(from, to)| (from << 12, to << 12))
             .collect()
+    }
+
+    /// How much memory the guest has committed, and how much of it is in RAM.
+    #[must_use]
+    pub fn usage(&self) -> MemoryUsage {
+        let committed = self.committed_ranges(0, u64::MAX);
+        MemoryUsage {
+            committed: committed.iter().map(|(from, to)| to - from).sum(),
+            resident: self.backend.resident_bytes(&committed),
+        }
     }
 
     /// Create guest memory with the sole mmap-arena storage backend.
