@@ -56,15 +56,16 @@ pub(crate) fn dispatch(
     };
     let wide = name.ends_with('W');
     let info = name.contains("Ex");
-    if info { execute_info(ctx, name, wide) } else { execute(ctx, name, wide) }.map(Some)
+    if info {
+        execute_info(ctx, name, wide)
+    } else {
+        execute(ctx, name, wide)
+    }
+    .map(Some)
 }
 
 /// `HINSTANCE ShellExecute(hwnd, verb, file, parameters, directory, show)`.
-fn execute(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-    wide: bool,
-) -> Result<WinApiHandlerResult> {
+fn execute(ctx: &mut HandlerContext<'_>, name: &str, wide: bool) -> Result<WinApiHandlerResult> {
     let verb = read_arg(ctx.engine, ArgReg::Rdx, name)?;
     let file = read_arg(ctx.engine, ArgReg::R8, name)?;
     if opened_by_the_mac(ctx, verb, file, wide)? {
@@ -134,7 +135,11 @@ fn target(verb: &str, file: &str, volumes: &VolumeConfig) -> Option<Target> {
         return Some(Target::WebPage(file.to_owned()));
     }
     // A name without a drive is searched for along the path, as a program.
-    if !file.as_bytes().get(1..3).is_some_and(|it| it == b":\\" || it == b":/") {
+    if !file
+        .as_bytes()
+        .get(1..3)
+        .is_some_and(|it| it == b":\\" || it == b":/")
+    {
         return None;
     }
     let host = crate::vfs::guest_path_to_host(volumes, file)?.host;
