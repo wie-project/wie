@@ -52,6 +52,9 @@ enum AlgKind {
     Sha384,
     Sha512,
     Rng,
+    /// shortcut: the provider opens and every key call is refused; add keys when
+    /// a program makes one. .NET opens it to learn that RSA exists.
+    Rsa,
 }
 
 impl AlgKind {
@@ -61,7 +64,7 @@ impl AlgKind {
             Self::Sha256 => 32,
             Self::Sha384 => 48,
             Self::Sha512 => 64,
-            Self::Rng => 0,
+            Self::Rng | Self::Rsa => 0,
         }
     }
 
@@ -69,7 +72,7 @@ impl AlgKind {
         match self {
             Self::Sha1 | Self::Sha256 => 64,
             Self::Sha384 | Self::Sha512 => 128,
-            Self::Rng => 0,
+            Self::Rng | Self::Rsa => 0,
         }
     }
 
@@ -79,7 +82,7 @@ impl AlgKind {
             Self::Sha256 => Sha256::digest(data).to_vec(),
             Self::Sha384 => Sha384::digest(data).to_vec(),
             Self::Sha512 => Sha512::digest(data).to_vec(),
-            Self::Rng => Vec::new(),
+            Self::Rng | Self::Rsa => Vec::new(),
         }
     }
 
@@ -183,7 +186,11 @@ crate::soft_dispatch::soft_exports! {
     ("bcryptdestroykey", handle_bcrypt_status_ok),
     ("bcryptduplicatehash", handle_bcrypt_duplicate_hash),
     ("bcryptencrypt", handle_bcrypt_not_supported),
+    ("bcryptenumcontextfunctions", handle_bcrypt_enum_context_functions),
     ("bcryptfinishhash", handle_bcrypt_finish_hash),
+    ("bcryptfinalizekeypair", handle_bcrypt_not_supported),
+    ("bcryptfreebuffer", handle_bcrypt_status_ok),
+    ("bcryptgeneratekeypair", handle_bcrypt_not_supported),
     ("bcryptgenrandom", handle_bcrypt_gen_random),
     ("bcryptgetfipsalgorithmmode", handle_bcrypt_get_fips_mode),
     ("bcryptgetproperty", handle_bcrypt_get_property),
@@ -193,7 +200,7 @@ crate::soft_dispatch::soft_exports! {
     ("bcryptsetproperty", handle_bcrypt_status_ok),
 }
 
-fn fill_random(len: usize) -> Result<Vec<u8>> {
+pub(crate) fn fill_random(len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     if len == 0 {
         return Ok(buf);
@@ -263,6 +270,7 @@ fn handle_bcrypt_open_algorithm_provider(
         "SHA256" => AlgKind::Sha256,
         "SHA384" => AlgKind::Sha384,
         "SHA512" => AlgKind::Sha512,
+        "RSA" => AlgKind::Rsa,
         "RNG" | "FIPS186DSARNG" | "DUALECRNG" => AlgKind::Rng,
         _ => return ctx.finish(STATUS_NOT_FOUND),
     };
@@ -339,7 +347,7 @@ fn handle_bcrypt_create_hash(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let Some(alg) = ctx.state.bcrypt().resolve_alg(alg_handle) else {
         return ctx.finish(STATUS_INVALID_HANDLE);
     };
-    if alg.kind == AlgKind::Rng {
+    if matches!(alg.kind, AlgKind::Rng | AlgKind::Rsa) {
         return ctx.finish(STATUS_NOT_SUPPORTED);
     }
     let hmac_key = if alg.hmac || (secret_va != 0 && secret_len > 0) {
@@ -529,6 +537,15 @@ fn handle_bcrypt_get_fips_mode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         ctx.engine.mem_write(out_ptr, &[0u8])?;
     }
     ctx.finish(STATUS_SUCCESS)
+}
+
+/// `BCryptEnumContextFunctions` lists the cipher suites of a TLS context. There
+/// is no Schannel here, so no context is configured. Nothing is ever allocated
+/// for the caller, which is why `BCryptFreeBuffer` has nothing to free.
+fn handle_bcrypt_enum_context_functions(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.finish(STATUS_NOT_FOUND)
 }
 
 fn handle_bcrypt_status_ok(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

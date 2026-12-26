@@ -49,6 +49,8 @@ crate::soft_dispatch::soft_exports! {
     ("pathfindfilenamew", handle_path_find_file_name_w),
     ("pathisdirectorya", handle_path_is_directory_a),
     ("pathisdirectoryw", handle_path_is_directory_w),
+    ("pathisfilespeca", handle_path_is_file_spec_a),
+    ("pathisfilespecw", handle_path_is_file_spec_w),
     ("pathisrelativea", handle_path_is_relative_a),
     ("pathisrelativew", handle_path_is_relative_w),
     ("pathisunca", handle_path_is_unc_a),
@@ -75,6 +77,8 @@ crate::soft_dispatch::soft_exports! {
     ("strcmpw", handle_str_cmp_w),
     ("strstria", handle_str_str_i_a),
     ("strstriw", handle_str_str_i_w),
+    ("urlisa", handle_url_is_a),
+    ("urlisw", handle_url_is_w),
 }
 
 /// Dispatch a `SHLWAPI.dll` export by name (case-insensitive).
@@ -84,6 +88,50 @@ pub fn dispatch_shlwapi(
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
     crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
+}
+
+/// Handles `SHLWAPI.dll!UrlIsA`.
+pub fn handle_url_is_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    url_is(ctx, false, "UrlIsA")
+}
+/// Handles `SHLWAPI.dll!UrlIsW`.
+pub fn handle_url_is_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    url_is(ctx, true, "UrlIsW")
+}
+
+/// `BOOL UrlIs(LPCTSTR pszUrl, URLIS UrlIs)`.
+fn url_is(ctx: &mut HandlerContext<'_>, wide: bool, api_name: &str) -> Result<WinApiHandlerResult> {
+    let url_va = read_arg(ctx.engine, ArgReg::Rcx, api_name)?;
+    let question = read_arg(ctx.engine, ArgReg::Rdx, api_name)?;
+    let url = String::from_utf16_lossy(&read_path(ctx.engine, url_va, wide, api_name)?);
+    ctx.finish(u64::from(url_answers(&url, question & 0xffff_ffff)))
+}
+
+/// What `UrlIs` says of `url` for one `URLIS` value.
+fn url_answers(url: &str, question: u64) -> bool {
+    // One letter before the colon is a drive.
+    let scheme = url
+        .split_once(':')
+        .map(|(scheme, _)| scheme.to_ascii_lowercase())
+        .filter(|scheme| {
+            let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte);
+            scheme.len() > 1 && scheme.bytes().all(allowed)
+        });
+    let scheme = scheme.as_deref();
+    match question {
+        // URLIS_URL, URLIS_APPLIABLE
+        0 | 4 => scheme.is_some(),
+        // URLIS_OPAQUE, URLIS_NOHISTORY
+        1 => matches!(
+            scheme,
+            Some("mailto" | "shell" | "javascript" | "vbscript" | "about")
+        ),
+        2 => matches!(scheme, Some("javascript" | "vbscript" | "about")),
+        3 => scheme == Some("file"),                 // URLIS_FILEURL
+        5 => scheme.is_some() && url.ends_with('/'), // URLIS_DIRECTORY
+        6 => scheme.is_some() && url.contains('?'),  // URLIS_HASQUERY
+        _ => false,
+    }
 }
 
 /// `\` or `/` — the two separators every `Path*` routine accepts.
@@ -645,6 +693,22 @@ fn path_is_relative(
     ctx.finish(u64::from(!absolute))
 }
 
+/// `BOOL PathIsFileSpec*` — a name alone, without a drive or a separator.
+fn path_is_file_spec(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api_name: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let path_va = read_arg(engine, ArgReg::Rcx, api_name)?;
+    if path_va == 0 {
+        return ctx.finish(0);
+    }
+    let units = read_path(engine, path_va, wide, api_name)?;
+    let elsewhere = |unit: &u16| *unit == u16::from(b'\\') || *unit == u16::from(b':');
+    ctx.finish(u64::from(!units.iter().any(elsewhere)))
+}
+
 /// Which of the `PathIsUNC*` predicates a call is.
 ///
 /// The family differs only in how much of the `\\server\share` form it
@@ -839,6 +903,14 @@ pub fn handle_path_is_directory_a(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 pub fn handle_path_is_directory_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     path_is_directory(ctx, true, "PathIsDirectoryW")
 }
+/// Handles `SHLWAPI.dll!PathIsFileSpecA`.
+pub fn handle_path_is_file_spec_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_file_spec(ctx, false, "PathIsFileSpecA")
+}
+/// Handles `SHLWAPI.dll!PathIsFileSpecW`.
+pub fn handle_path_is_file_spec_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_file_spec(ctx, true, "PathIsFileSpecW")
+}
 /// Handles `SHLWAPI.dll!PathIsRelativeA`.
 pub fn handle_path_is_relative_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     path_is_relative(ctx, false, "PathIsRelativeA")
@@ -884,7 +956,7 @@ pub fn handle_str_str_i_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 /// rest of the module needs.
 #[cfg(test)]
 mod match_spec_tests {
-    use super::{MAX_PATH, path_append, path_matches_spec, read_path, write_path};
+    use super::{MAX_PATH, path_append, path_matches_spec, read_path, url_answers, write_path};
     use crate::HandlerContext;
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
     use wie_cpu::CpuEngine;
@@ -998,5 +1070,19 @@ mod match_spec_tests {
                 "{path} + {more}"
             );
         }
+    }
+
+    #[test]
+    fn url_is_answers_by_scheme_and_shape() {
+        assert!(url_answers("https://a/b?c", 0));
+        assert!(url_answers("https://a/b?c", 6));
+        assert!(url_answers("https://a/", 5));
+        assert!(url_answers("file:///C:/a", 3));
+        assert!(url_answers("mailto:a", 1));
+        assert!(
+            !url_answers(r"C:\Windows\cmd.exe", 0),
+            "a drive is no scheme"
+        );
+        assert!(!url_answers("cmd", 0));
     }
 }
