@@ -595,6 +595,10 @@ pub(crate) fn handle_default_window_procedure(
         WinMsg::WM_CONTEXTMENU | WinMsg::WM_MOUSEWHEEL | WinMsg::WM_MOUSEHWHEEL => {
             crate::user32::popup_menu::pass_to_parent(state, hwnd, msg, wparam, lparam)?
         }
+        WinMsg::WM_IME_COMPOSITION => {
+            crate::imm32::default_composition(state, hwnd, lparam)?;
+            0
+        }
         WinMsg::WM_SETFONT => {
             // Store the HFONT on the window; a non-zero redraw flag (lparam)
             // invalidates it so the next repaint uses the new font.
@@ -950,6 +954,11 @@ fn read_message(
         let mut message = message.clone();
         message.word_parameter =
             crate::user32::dragdrop::guest_hdrop(engine, state, message.word_parameter)?;
+        return write_message_structure(engine, message_address, &message);
+    }
+    if message.message == WinMsg::WM_IME_COMPOSITION.as_u32() {
+        let mut message = message.clone();
+        message.long_parameter = crate::imm32::arrive(state, message.long_parameter);
         return write_message_structure(engine, message_address, &message);
     }
     write_message_structure(engine, message_address, message)

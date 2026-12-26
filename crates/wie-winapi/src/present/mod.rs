@@ -343,6 +343,8 @@ pub struct PresentChannel {
     pub(crate) window_mirror: Mutex<window_mirror::WindowMirror>,
     /// Minimize / maximize / restore requests the host has not applied yet.
     show_requests: Mutex<Vec<(crate::handles::Hwnd, HostShow)>>,
+    /// Text of the input method on its way to the guest.
+    pub(crate) compositions: Mutex<crate::imm32::PendingCompositions>,
     /// The `IDC_*` id of the cursor the guest last selected.
     cursor_id: std::sync::atomic::AtomicU32,
 }
@@ -436,6 +438,7 @@ impl PresentChannel {
             capture: stream::CapturePipeline::new(),
             window_mirror: Mutex::new(window_mirror::WindowMirror::default()),
             show_requests: Mutex::default(),
+            compositions: Mutex::default(),
             cursor_id: std::sync::atomic::AtomicU32::new(32512),
         }
     }
@@ -838,6 +841,12 @@ impl PresentChannel {
         inner.gpu_class.remove(&window);
         inner.translucent.remove(&window);
         inner.looks.remove(&window);
+    }
+
+    /// Keep the text of a `WM_IME_COMPOSITION`; returns the `lParam` to post.
+    #[must_use]
+    pub fn announce_composition(&self, composition: crate::imm32::Composition) -> u64 {
+        crate::imm32::announce(&self.compositions, composition)
     }
 
     /// Change what the title bar of `window` should look like.
