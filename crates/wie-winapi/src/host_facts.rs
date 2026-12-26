@@ -10,20 +10,28 @@
 //! first text paint of a Notepad run, and as a key press that cannot even be
 //! queued until the handler returns.
 //!
-//! [`prefetch_host_facts`] moves the one-time fill to session init, where the
-//! session is still single-threaded and the lock has no second contender. The
+//! [`prefetch_host_facts`] starts the one-time fill at session init, on a thread
+//! of its own that holds no lock: it is over before the guest has loaded its
+//! DLLs, and a handler that is faster waits for the rest of it only. The
 //! caches are unchanged and still fill exactly once, so a handler can never
 //! observe a half-filled or empty one; a guest that never triggers the
 //! prefetch simply fills them lazily, exactly as before.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Fill every process-wide host-fact cache now, on the calling thread.
+static FACTS: AtomicBool = AtomicBool::new(false);
+
+/// Start filling every process-wide host-fact cache.
 ///
 /// Call before the guest runs — `RuntimeSession::new_with_options` does, gated
-/// on the guest importing a GUI library — so the cost lands where nothing can
-/// be blocked behind it.
+/// on the guest importing a GUI library.
 pub fn prefetch_host_facts() {
+    if !FACTS.swap(true, Ordering::Relaxed) {
+        read_ahead(true, false);
+    }
+}
+
+fn fill() {
     // One font database for the whole process: the GDI and DirectWrite lanes
     // read the same cache (see `gdi32::font_system`), so this fill also keeps
     // `IDWriteFactory::GetSystemFontCollection` off the scan.
@@ -44,7 +52,6 @@ pub fn prefetch_host_facts() {
 /// 150 ms after the load, sooner than a scan takes. A handler that gets there
 /// first waits for what is left of the fill, never for a second one.
 pub(crate) fn warm_for_library(state: &crate::WinApiState, library: &str) {
-    static FACTS: AtomicBool = AtomicBool::new(false);
     static CERTIFICATES: AtomicBool = AtomicBool::new(false);
     if CERTIFICATES.load(Ordering::Relaxed) || !is_gui_library(library) {
         return;
@@ -58,15 +65,18 @@ pub(crate) fn warm_for_library(state: &crate::WinApiState, library: &str) {
         .keys()
         .any(|name| name.eq_ignore_ascii_case("crypt32.dll"))
         && !CERTIFICATES.swap(true, Ordering::Relaxed);
-    if !facts && !certificates {
-        return;
+    if facts || certificates {
+        read_ahead(facts, certificates);
     }
+}
+
+fn read_ahead(facts: bool, certificates: bool) {
     let spawned = std::thread::Builder::new()
         .name("wie-host-facts".to_owned())
         .spawn(move || {
             let started = std::time::Instant::now();
             if facts {
-                prefetch_host_facts();
+                fill();
             }
             if certificates {
                 crate::registry::prefetch_root_certificates();
