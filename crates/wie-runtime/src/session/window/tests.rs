@@ -916,7 +916,7 @@ fn set_drop_files_maps_host_paths_to_guest_paths() {
         (5, 6),
     );
     assert_eq!(
-        hdrop,
+        hdrop & 0xFFFF_FFFF,
         wie_winapi::port::FAKE_HDROP,
         "set_drop_files returns the fake HDROP"
     );
@@ -1274,7 +1274,8 @@ fn mirror_accessors_return_while_the_big_lock_is_held() {
             .map(|style| { wie_winapi::port::FrameStyle::from_guest_style(style) }),
         Some(wie_winapi::port::FrameStyle {
             decorated: true,
-            resizable: true
+            resizable: true,
+            own_caption: false,
         }),
         "window_style reads the mirror (and its frame bits) while the big lock is held"
     );

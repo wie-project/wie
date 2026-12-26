@@ -45,4 +45,11 @@ impl GuestHandle {
             );
         }
     }
+
+    /// Whether a thread still has `(message, wparam)` in its queue. After a mark posted behind other messages is gone, those were dispatched.
+    #[must_use]
+    pub fn is_queued(&self, message: u32, wparam: u64) -> bool {
+        let queue = self.queue.lock();
+        queue.is_ok_and(|queue| queue.queues.holds(message, wparam))
+    }
 }

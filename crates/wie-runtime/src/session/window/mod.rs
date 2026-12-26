@@ -610,10 +610,48 @@ impl GuestHandle {
         self.present_channel.mirror_windows(|windows| {
             windows.iter().find(|w| w.handle == target).map(|w| {
                 let mut frame = wie_winapi::port::FrameStyle::from_guest_style(w.style);
+                frame.own_caption = frame.decorated && w.guest_frame;
                 frame.decorated &= !w.guest_frame;
                 frame
             })
         })?
+    }
+
+    /// What the guest asked the title bar of `hwnd` to look like
+    /// (`DwmSetWindowAttribute`). Channel-only.
+    #[must_use]
+    pub fn window_look(&self, hwnd: u64) -> wie_winapi::port::WindowLook {
+        self.present_channel.window_look(Hwnd::from(hwnd))
+    }
+
+    /// The caption the guest gave the window `hwnd` last. Channel-only.
+    #[must_use]
+    pub fn window_title(&self, hwnd: u64) -> Option<String> {
+        self.present_channel.mirror_windows(|windows| {
+            let mut windows = windows.iter();
+            windows
+                .find(|w| w.handle == Hwnd::from(hwnd))
+                .map(|w| w.title.clone())
+        })?
+    }
+
+    /// The visible windows a quit has to close: not the dialogs and palettes
+    /// that follow their owner, nor menus and tooltips.
+    #[must_use]
+    pub fn windows_to_close(&self) -> Vec<u64> {
+        self.present_channel
+            .mirror_windows(|windows| {
+                windows
+                    .iter()
+                    .filter(|w| w.parent == Hwnd::NULL && w.visible && !w.owned)
+                    .filter(|w| {
+                        let frame = wie_winapi::port::FrameStyle::from_guest_style(w.style);
+                        frame.decorated || frame.resizable
+                    })
+                    .map(|w| w.handle.as_u64())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Whether the guest has asked for the host pointer to be hidden — its
@@ -749,6 +787,33 @@ impl GuestHandle {
             .flatten()
     }
 
+    /// The window whose menu [`Self::window_menu_items`] shows, and that menu:
+    /// what a command picked there has to name. The focused window's menu wins; a
+    /// child's menu slot holds its child id, so this climbs to its top level first.
+    #[must_use]
+    pub fn menu_window(&self) -> Option<(u64, u64)> {
+        let (focus, _, _) = self.present_channel.mirror_meta()?;
+        self.present_channel
+            .mirror_windows(|windows| {
+                let mut focus_top = focus;
+                while let Some(w) = windows.iter().find(|w| w.handle == focus_top)
+                    && w.parent != Hwnd::NULL
+                {
+                    focus_top = w.parent;
+                }
+                let with_menu = |w: &&wie_winapi::port::MirrorWindow| {
+                    w.parent == Hwnd::NULL && w.menu_handle != 0
+                };
+                windows
+                    .iter()
+                    .filter(with_menu)
+                    .find(|w| w.handle == focus_top)
+                    .or_else(|| windows.iter().find(with_menu))
+                    .map(|w| (w.handle.as_u64(), w.menu_handle))
+            })
+            .flatten()
+    }
+
     /// Snapshot of the menu the macOS bar should mirror, as a tree.
     ///
     /// macOS has ONE global menu bar; Windows has one menu per window, so the
@@ -777,41 +842,9 @@ impl GuestHandle {
     /// at.
     #[must_use]
     pub fn window_menu_items(&self) -> Arc<Vec<MenuNode>> {
-        if let Some((focus, _, menu_dirty)) = self.present_channel.mirror_meta()
-            && !menu_dirty
+        if let Some((_, _, false)) = self.present_channel.mirror_meta()
         {
-            let resolved: Option<wie_winapi::port::Hmenu> = self
-                .present_channel
-                .mirror_windows(|windows| {
-                    // The focused window's menu wins; a child window's
-                    // menu slot holds its child id, so ascend to the
-                    // focus's parentless top-level first.
-                    let mut focus_top = focus;
-                    if focus_top != wie_winapi::port::Hwnd::NULL {
-                        loop {
-                            let Some(w) = windows.iter().find(|w| w.handle == focus_top) else {
-                                focus_top = wie_winapi::port::Hwnd::NULL;
-                                break;
-                            };
-                            if w.parent == wie_winapi::port::Hwnd::NULL {
-                                break;
-                            }
-                            focus_top = w.parent;
-                        }
-                    }
-                    windows
-                        .iter()
-                        .find(|w| w.handle == focus_top && w.menu_handle != 0)
-                        .map(|w| w.menu_handle)
-                        .or_else(|| {
-                            windows.iter().find_map(|w| {
-                                (w.parent == wie_winapi::port::Hwnd::NULL && w.menu_handle != 0)
-                                    .then_some(w.menu_handle)
-                            })
-                        })
-                        .map(wie_winapi::port::Hmenu::from)
-                })
-                .flatten();
+            let resolved = self.menu_window().map(|(_, menu)| Hmenu::from(menu));
             let Some(menu_handle) = resolved else {
                 // Mirror-resolved: no menu anywhere — same answer the
                 // locked path returns, without the lock.
@@ -976,6 +1009,20 @@ impl GuestHandle {
         }
     }
 
+    /// Set the host context menu: it gets the items and a guest screen position,
+    /// blocks until the user is done, and returns the command picked.
+    pub fn set_popup_menu_bridge(
+        &self,
+        show: impl Fn(&[MenuNode], (i32, i32)) -> Option<u32> + Send + 'static,
+    ) {
+        if let Some(mut state) = self.lock_state() {
+            state.present().popup_menu_bridge = Some(Box::new(move |request| {
+                let items = build_menu_tree(&request.menus, request.menu.as_u64());
+                show(&items, request.point)
+            }));
+        }
+    }
+
     /// Set the host alert for `TaskDialogIndirect`; the same contract as
     /// [`Self::set_message_box_bridge`].
     pub fn set_task_dialog_bridge(&self, cb: wie_winapi::port::TaskDialogBridge) {
@@ -1036,8 +1083,7 @@ impl GuestHandle {
             return 0;
         }
         tracing::info!(target: "wiegui", guest_paths = ?guest_paths, "drop stored for WM_DROPFILES");
-        state.drag_drop().set_drop(guest_paths, point);
-        wie_winapi::port::FAKE_HDROP
+        state.drag_drop().set_drop(guest_paths, point)
     }
 
     /// Update the guest-visible window size (host window was resized).
