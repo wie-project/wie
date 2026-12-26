@@ -53,6 +53,15 @@ impl GuestHandle {
         self.post_message(hwnd, message, 0, text);
     }
 
+    /// Tell the guest's windows that the host went light or dark
+    /// ([`wie_winapi::port::set_host_dark`]).
+    pub fn post_colors_changed(&self) {
+        let message = wie_winapi::port::WinMsg::WM_SETTINGCHANGE.as_u32();
+        for (hwnd, ..) in self.visible_top_levels() {
+            self.post_message(hwnd, message, wie_winapi::port::HOST_COLORS_WPARAM, 0);
+        }
+    }
+
     /// Whether a thread still has `(message, wparam)` in its queue. After a mark posted behind other messages is gone, those were dispatched.
     #[must_use]
     pub fn is_queued(&self, message: u32, wparam: u64) -> bool {
