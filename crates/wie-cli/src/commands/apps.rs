@@ -361,21 +361,30 @@ pub fn install_command(
         write_preferred_exe(&dest_dir, &chosen)?;
     }
 
-    let preferred = read_preferred_exe(&dest_dir);
+    let chosen = read_preferred_exe(&dest_dir).or_else(|| match exes.as_slice() {
+        [single] => Some(single.clone()),
+        _ => None,
+    });
+    // Now, not at the first run: another program may be what starts this one.
+    if let Some(exe) = &chosen
+        && let Err(error) = super::ensure_guest_dlls(exe)
+    {
+        eprintln!("wie: {error:#}; the first run tries again");
+    }
     let mut out = std::io::stdout().lock();
-    if let Some(pref) = preferred {
-        let rel = pref.strip_prefix(&dest_dir).unwrap_or(&pref).display();
+    if let Some(exe) = chosen {
+        let rel = exe.strip_prefix(&dest_dir).unwrap_or(&exe).display();
+        let mode = if is_gui_subsystem_pe(&exe) {
+            ""
+        } else {
+            "--console "
+        };
         let _ = write_line(&mut out, &format!("  exe: {rel}"))?;
-        let _ = write_line(&mut out, &format!("  run: wie run {app_name}"))?;
+        let _ = write_line(&mut out, &format!("  run: wie run {mode}{app_name}"))?;
     } else {
         match exes.as_slice() {
             [] => {
                 let _ = write_line(&mut out, "  (no .exe files found in folder)")?;
-            }
-            [single] => {
-                let rel = single.strip_prefix(&dest_dir).unwrap_or(single).display();
-                let _ = write_line(&mut out, &format!("  exe: {rel}"))?;
-                let _ = write_line(&mut out, &format!("  run: wie run {app_name}"))?;
             }
             many => {
                 let names: Vec<String> = many

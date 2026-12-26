@@ -11,11 +11,11 @@
 use anyhow::{Context as _, Result, bail};
 use std::collections::BTreeSet;
 use std::io::{IsTerminal as _, Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use wie_runtime::host::{
-    GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, guest_dll_cache_dir,
+    GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, delayed_deps, guest_dll_cache_dir,
     guest_dll_override, guest_dll_url, managed_guest_dll, store_guest_dll,
 };
 
@@ -83,32 +83,74 @@ pub fn ensure_for_exe(exe: &Path) -> Result<()> {
     if guest_dll_override().is_some() {
         return Ok(());
     }
-    let missing: Vec<&GuestDll> = required_guest_dlls(exe)
-        .into_iter()
-        .filter(|dll| cached_guest_dll(dll).is_none())
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
+    let required = imported_dlls(exe, vec![exe.to_path_buf()], false);
+    let missing = not_cached(&required);
+    if !missing.is_empty() {
+        let name = exe
+            .file_name()
+            .map_or_else(|| exe.display().to_string(), |n| n.to_string_lossy().into());
+        eprintln!(
+            "wie: {name} needs {} runtime DLL{} not downloaded yet",
+            missing.len(),
+            if missing.len() == 1 { "" } else { "s" }
+        );
+        fetch(&missing).context("could not fetch the guest DLLs this program needs")?;
     }
-    let name = exe
-        .file_name()
-        .map_or_else(|| exe.display().to_string(), |n| n.to_string_lossy().into());
-    eprintln!(
-        "wie: {name} needs {} runtime DLL{} not downloaded yet",
-        missing.len(),
-        if missing.len() == 1 { "" } else { "s" }
-    );
-    fetch(&missing).context("could not fetch the guest DLLs this program needs")
+    // A program starts without these, so a failed download is only reported.
+    let missing = not_cached(&optional_dlls(exe, &required));
+    if !missing.is_empty()
+        && let Err(error) = fetch(&missing)
+    {
+        eprintln!("wie: going on without some DLLs: {error:#}");
+    }
+    Ok(())
 }
 
-/// The pinned DLLs `exe` loads: its imports, those of DLLs beside it (the
-/// loader searches the application folder first), and the pins' own
-/// dependencies.
-fn required_guest_dlls(exe: &Path) -> Vec<&'static GuestDll> {
+fn not_cached(dlls: &[&'static GuestDll]) -> Vec<&'static GuestDll> {
+    dlls.iter()
+        .copied()
+        .filter(|dll| cached_guest_dll(dll).is_none())
+        .collect()
+}
+
+/// What no import table of `exe` names, but it may load: `cmd.exe` and its tools
+/// for a program that can open a shell or start one, which is anything on
+/// `shell32.dll`; for one with .NET beside it, what any DLL there calls; and
+/// what all of these load late.
+fn optional_dlls(exe: &Path, required: &[&'static GuestDll]) -> Vec<&'static GuestDll> {
+    let mut all = required.to_vec();
+    let dotnet = exe
+        .parent()
+        .filter(|dir| dir.join("coreclr.dll").is_file())
+        .and_then(|dir| dir.read_dir().ok());
+    if let Some(files) = dotnet {
+        let dlls = files.flatten().map(|file| file.path()).filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"))
+        });
+        for dll in imported_dlls(exe, dlls.collect(), true) {
+            add_with_deps(dll, &mut all);
+        }
+    }
+    let mut at = 0;
+    while let Some(dll) = all.get(at).copied() {
+        delayed_deps(dll).for_each(|late| add_with_deps(late, &mut all));
+        at += 1;
+    }
+    if all.iter().any(|dll| dll.name == "shell32.dll") {
+        all.extend(GUEST_DLLS.iter().filter(|dll| dll.is_program()));
+    }
+    all.split_off(required.len())
+}
+
+/// The pinned DLLs the PE files in `queue` load: their imports, those of DLLs
+/// beside `exe` (the loader searches the application folder first), and the
+/// pins' own dependencies. With `managed`, also what a .NET file calls: its
+/// metadata names that, not an import table.
+fn imported_dlls(exe: &Path, mut queue: Vec<PathBuf>, managed: bool) -> Vec<&'static GuestDll> {
     let app_dir = exe.parent();
     let mut seen_libraries = BTreeSet::new();
     let mut seen_files = BTreeSet::new();
-    let mut queue = vec![exe.to_path_buf()];
     let mut needed: Vec<&'static GuestDll> = Vec::new();
     while let Some(pe) = queue.pop() {
         if !seen_files.insert(pe.clone()) {
@@ -116,12 +158,18 @@ fn required_guest_dlls(exe: &Path) -> Vec<&'static GuestDll> {
         }
         // Mapped if it is large: this runs before every program, and what is read
         // whole stays with the allocator (228 MB for an Electron app).
-        let image = wie_runtime::host::ImageFile::open(&pe);
-        let Ok(imports) = image.and_then(|image| wie_pe::inspect_pe_imports_bytes(&image)) else {
+        let Ok(image) = wie_runtime::host::ImageFile::open(&pe) else {
             continue;
         };
-        for import in imports {
-            let library = import.library.to_ascii_lowercase();
+        let mut libraries = Vec::new();
+        if managed {
+            libraries = wie_runtime::host::called_libraries(&image).unwrap_or_default();
+        }
+        if let Ok(imports) = wie_pe::inspect_pe_imports_bytes(&image) {
+            libraries.extend(imports.into_iter().map(|import| import.library));
+        }
+        for library in libraries {
+            let library = library.to_ascii_lowercase();
             if !seen_libraries.insert(library.clone()) {
                 continue;
             }
@@ -149,7 +197,8 @@ fn add_with_deps(dll: &'static GuestDll, needed: &mut Vec<&'static GuestDll>) {
     }
 }
 
-/// Download, verify and cache each DLL, one progress line apiece.
+/// Download, verify and cache each DLL, one progress line apiece. One that
+/// fails does not keep the others from being fetched.
 fn fetch(dlls: &[&GuestDll]) -> Result<()> {
     let total: u64 = dlls.iter().map(|dll| dll.size).sum();
     eprintln!(
@@ -160,14 +209,25 @@ fn fetch(dlls: &[&GuestDll]) -> Result<()> {
     );
     let width = dlls.iter().map(|dll| dll.name.len()).max().unwrap_or(0);
     let started = Instant::now();
+    let mut failed = Vec::new();
     for (index, dll) in dlls.iter().enumerate() {
         let mut progress = Progress::new(dll, index + 1, dlls.len(), width);
-        let bytes = download(dll, &mut progress)?;
+        let bytes = match download(dll, &mut progress) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                failed.push(error);
+                continue;
+            }
+        };
         if let Err(error) = store_guest_dll(dll, &bytes) {
             progress.fail();
             return Err(error).with_context(|| format!("could not cache {}", dll.name));
         }
         progress.finish();
+    }
+    let failures = failed.len();
+    if let Some(first) = failed.into_iter().next() {
+        return Err(first.context(format!("{failures} of {} failed", dlls.len())));
     }
     eprintln!(
         "wie: {} ready ({:.1}s)",
@@ -340,7 +400,6 @@ fn human_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn micro_exe(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -368,15 +427,27 @@ mod tests {
     }
 
     #[test]
+    fn what_a_pin_loads_late_is_optional() {
+        let required = [managed_guest_dll("wintrust.dll").expect("pinned")];
+        let optional = names(&optional_dlls(Path::new("/nonexistent/app.exe"), &required));
+        // `imagehlp` is its own late import, `dbghelp` that one's.
+        assert!(optional.contains(&"imagehlp.dll") && optional.contains(&"dbghelp.dll"));
+        assert!(!optional.contains(&"wintrust.dll"));
+    }
+
+    #[test]
     fn an_unreadable_exe_needs_nothing() {
-        assert!(required_guest_dlls(Path::new("/nonexistent/app.exe")).is_empty());
+        let exe = Path::new("/nonexistent/app.exe");
+        assert!(imported_dlls(exe, vec![exe.to_path_buf()], false).is_empty());
+        assert!(optional_dlls(exe, &[]).is_empty());
     }
 
     #[test]
     fn api_set_imports_need_ucrtbase() {
         // Its CRT imports are all `api-ms-win-crt-*` sets: they land on ucrtbase.
-        let needed = names(&required_guest_dlls(&micro_exe("crt_hello.exe")));
-        assert_eq!(needed, ["ucrtbase.dll"]);
+        let exe = micro_exe("crt_hello.exe");
+        let needed = imported_dlls(&exe, vec![exe.clone()], false);
+        assert_eq!(names(&needed), ["ucrtbase.dll"]);
     }
 
     #[test]

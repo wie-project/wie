@@ -478,7 +478,7 @@ pub fn run_micro(path: &Path, options: MicroRunOptions<'_>) -> Result<()> {
     const HEAD: usize = 32;
     const TAIL: usize = 32;
     let events = &summary.run.events;
-    let force_full = false;
+    let force_full = std::env::var_os("WIE_API_TRACE").is_some_and(|value| value == "1");
     if force_full || events.len() <= HEAD + TAIL {
         for event in events {
             tracing::debug!(
