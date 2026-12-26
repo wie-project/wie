@@ -1,5 +1,7 @@
 use super::dwarf::{LandingPadMatch, dw_eh_pe};
-use super::{RuntimeFunction, UnwindCode, UnwindContext, UnwindInfo, UnwindResult, uwop};
+use super::{
+    RuntimeFunction, SavedRegisters, UnwindCode, UnwindContext, UnwindInfo, UnwindResult, uwop,
+};
 
 // ── Virtual unwinding ──────────────────────────────────────────────────
 
@@ -29,7 +31,19 @@ pub fn virtual_unwind(
     read_mem: &mut MemRead<'_>,
     image_base: u64,
     entry: &RuntimeFunction,
+    ctx: UnwindContext,
+) -> Result<UnwindResult, ReadError> {
+    unwind_entry(read_mem, image_base, entry, ctx, SavedRegisters::default())
+}
+
+/// [`virtual_unwind`] for one entry of a chain, whose earlier entries saved the
+/// registers in `saved_so_far`.
+fn unwind_entry(
+    read_mem: &mut MemRead<'_>,
+    image_base: u64,
+    entry: &RuntimeFunction,
     mut ctx: UnwindContext,
+    saved_so_far: SavedRegisters,
 ) -> Result<UnwindResult, ReadError> {
     let unwind_rva = entry.unwind_data;
     if unwind_rva == 0 {
@@ -46,39 +60,6 @@ pub fn virtual_unwind(
 
     let data_off = unwind_va.saturating_add(info.header_size() as u64);
 
-    // Chain info: the data after the codes is a whole `RUNTIME_FUNCTION`
-    // (begin, end, unwind RVA) naming the function whose prologue description
-    // this entry reuses — CTF/COMDAT folding shares one description between
-    // duplicates. `CountOfCodes` is informational there (it is the chained
-    // function's count, and the code bytes are not this function's), so the
-    // chained description, applied to this frame as it stands, is the whole
-    // unwind: no codes to undo and no return address popped here.
-    if info.flags & UnwindInfo::FLAG_CHAININFO != 0 {
-        let mut chain_buf = [0_u8; 12];
-        read_mem(data_off, &mut chain_buf)?;
-        let chain_rva =
-            u32::from_le_bytes([chain_buf[8], chain_buf[9], chain_buf[10], chain_buf[11]]);
-        if chain_rva != 0 {
-            let chain_entry = RuntimeFunction {
-                begin_address: u32::from_le_bytes([
-                    chain_buf[0],
-                    chain_buf[1],
-                    chain_buf[2],
-                    chain_buf[3],
-                ]),
-                end_address: u32::from_le_bytes([
-                    chain_buf[4],
-                    chain_buf[5],
-                    chain_buf[6],
-                    chain_buf[7],
-                ]),
-                unwind_data: chain_rva,
-            };
-            return virtual_unwind(read_mem, image_base, &chain_entry, ctx);
-        }
-        // Chain RVA is 0 — no chain, fall through to the local description.
-    }
-
     let codes_size = code_count * UnwindCode::SIZE;
     let mut codes_buf = vec![0_u8; codes_size];
     read_mem(unwind_va.saturating_add(4), &mut codes_buf)?;
@@ -93,29 +74,49 @@ pub fn virtual_unwind(
         .filter_map(|i| UnwindCode::from_bytes(&codes_buf, i * 2))
         .collect();
 
+    // Stopped inside the prologue, only the operations before RIP have run.
+    // Past it, or in a chained entry's parent, all of them have.
+    // shortcut: an epilogue is not recognised; add it if a caller samples
+    // running threads rather than walking return addresses.
+    let into_function = ctx.rip.checked_sub(entry.begin_va(image_base));
+    let done = match into_function {
+        Some(offset) if offset < u64::from(info.size_of_prolog) => offset,
+        _ => u64::MAX,
+    };
+
     // `SAVE_NONVOL`/`SAVE_XMM128` offsets are from the frame base: the
     // established frame register minus its offset, or else RSP as the prologue
     // left it, which is the RSP being unwound (`RtlVirtualUnwind`'s rule).
     let fp_reg = usize::from(info.frame_register);
-    let fp_rsp = if fp_reg != 0 {
+    let fp_set = codes
+        .iter()
+        .find(|code| code.unwind_op == uwop::SET_FPREG)
+        .is_none_or(|code| u64::from(code.code_offset) <= done);
+    let fp_rsp = if fp_reg != 0 && fp_set {
         ctx.gpr[fp_reg].saturating_sub(u64::from(info.frame_offset) * 16)
     } else {
         ctx.rsp
     };
 
     let mut rsp = ctx.rsp;
+    let mut saved = saved_so_far;
 
     // Process codes in forward order (stored in reverse prologue order;
     // we process them backwards which undoes the prologue correctly).
     let mut code_idx = 0;
     while code_idx < codes.len() {
         let code = &codes[code_idx];
+        if u64::from(code.code_offset) > done {
+            code_idx += code.slots();
+            continue;
+        }
         match code.unwind_op {
             uwop::PUSH_NONVOL => {
                 let register_index = usize::from(code.op_info);
                 let mut val_buf = [0_u8; 8];
                 read_mem(rsp, &mut val_buf)?;
                 ctx.gpr[register_index] = u64::from_le_bytes(val_buf);
+                saved.gpr[register_index] = rsp;
                 rsp = rsp.saturating_add(8);
                 code_idx += 1;
             }
@@ -144,6 +145,7 @@ pub fn virtual_unwind(
                 code_idx += 1;
             }
             uwop::SET_FPREG => {
+                rsp = fp_rsp;
                 code_idx += 1;
             }
             uwop::SAVE_NONVOL => {
@@ -154,6 +156,7 @@ pub fn virtual_unwind(
                 let mut val_buf = [0_u8; 8];
                 read_mem(va, &mut val_buf)?;
                 ctx.gpr[register_index] = u64::from_le_bytes(val_buf);
+                saved.gpr[register_index] = va;
                 code_idx += 2;
             }
             uwop::SAVE_NONVOL_FAR => {
@@ -170,6 +173,7 @@ pub fn virtual_unwind(
                 let mut val_buf = [0_u8; 8];
                 read_mem(va, &mut val_buf)?;
                 ctx.gpr[register_index] = u64::from_le_bytes(val_buf);
+                saved.gpr[register_index] = va;
                 code_idx += 3;
             }
             uwop::SAVE_XMM128 => {
@@ -180,6 +184,7 @@ pub fn virtual_unwind(
                 let mut val_buf = [0_u8; 16];
                 read_mem(va, &mut val_buf)?;
                 ctx.xmm[register_index] = u128::from_le_bytes(val_buf);
+                saved.xmm[register_index] = va;
                 code_idx += 2;
             }
             uwop::SAVE_XMM128_FAR => {
@@ -196,6 +201,7 @@ pub fn virtual_unwind(
                 let mut val_buf = [0_u8; 16];
                 read_mem(va, &mut val_buf)?;
                 ctx.xmm[register_index] = u128::from_le_bytes(val_buf);
+                saved.xmm[register_index] = va;
                 code_idx += 3;
             }
             uwop::PUSH_MACHFRAME => {
@@ -207,6 +213,42 @@ pub fn virtual_unwind(
                 code_idx += 1;
             }
         }
+    }
+
+    // Chain info: the data after the codes is a whole `RUNTIME_FUNCTION`
+    // (begin, end, unwind RVA). The compiler splits a function so that one part
+    // saves registers the rest does not touch: this entry's codes, undone above,
+    // are those extra saves, and the chained entry describes the prologue all
+    // the parts share. The return address is popped once, by the last entry.
+    if info.flags & UnwindInfo::FLAG_CHAININFO != 0 {
+        let mut chain_buf = [0_u8; 12];
+        read_mem(data_off, &mut chain_buf)?;
+        let chain_rva =
+            u32::from_le_bytes([chain_buf[8], chain_buf[9], chain_buf[10], chain_buf[11]]);
+        if chain_rva != 0 {
+            let chain_entry = RuntimeFunction {
+                begin_address: u32::from_le_bytes([
+                    chain_buf[0],
+                    chain_buf[1],
+                    chain_buf[2],
+                    chain_buf[3],
+                ]),
+                end_address: u32::from_le_bytes([
+                    chain_buf[4],
+                    chain_buf[5],
+                    chain_buf[6],
+                    chain_buf[7],
+                ]),
+                unwind_data: chain_rva,
+            };
+            ctx.rsp = rsp;
+            let parent = unwind_entry(read_mem, image_base, &chain_entry, ctx, saved)?;
+            return Ok(UnwindResult {
+                establisher: fp_rsp,
+                ..parent
+            });
+        }
+        // Chain RVA is 0 — no chain: this entry was the whole description.
     }
 
     // Pop return address.
@@ -231,15 +273,21 @@ pub fn virtual_unwind(
         Ok(UnwindResult {
             ctx,
             handler_rva: Some(hrva),
+            handler_flags: info.flags & handler_flags,
             handler_data: Some(hdata),
             exception_data_va: Some(exception_data_va),
+            establisher: fp_rsp,
+            saved,
         })
     } else {
         Ok(UnwindResult {
             ctx,
             handler_rva: None,
+            handler_flags: 0,
             handler_data: None,
             exception_data_va: None,
+            establisher: fp_rsp,
+            saved,
         })
     }
 }
@@ -752,12 +800,16 @@ fn unwind_leaf(
 ) -> Result<UnwindResult, ReadError> {
     let mut rip_buf = [0_u8; 8];
     read_mem(ctx.rsp, &mut rip_buf)?;
+    let establisher = ctx.rsp;
     ctx.rip = u64::from_le_bytes(rip_buf);
     ctx.rsp = ctx.rsp.saturating_add(8);
     Ok(UnwindResult {
         ctx,
         handler_rva: None,
+        handler_flags: 0,
         handler_data: None,
         exception_data_va: None,
+        establisher,
+        saved: SavedRegisters::default(),
     })
 }
