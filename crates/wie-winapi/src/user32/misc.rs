@@ -702,6 +702,24 @@ fn handle_load_string_impl(
     // address a parsed block).
     let string_id = u16::try_from(string_id_raw & u64::from(u16::MAX)).unwrap_or(0);
 
+    // No room at all asks for a pointer to the text in the module itself.
+    if wide && max_characters_raw & u64::from(u32::MAX) == 0 {
+        let image_base = if instance_handle == 0 {
+            ctx.environment.image_base
+        } else {
+            instance_handle
+        };
+        let found = crate::kernel32::module::string_resource(
+            engine,
+            image_base,
+            string_id,
+            state.ui_language(),
+        );
+        let (text_va, length) = found.unwrap_or((0, 0));
+        engine.mem_write(buffer_va, &text_va.to_le_bytes())?;
+        return ctx.finish(u64::from(length));
+    }
+
     let text = resolve_string_text(
         state,
         ctx.environment.image_base,
@@ -746,7 +764,7 @@ fn resolve_string_text(
     }
     let block_id = (string_id >> 4).saturating_add(1);
     let slot = usize::from(string_id & 0xF);
-    let ui_language = super::lang::ui_language();
+    let ui_language = state.ui_language();
     let block = super::lang::resolve_block(
         state
             .process
