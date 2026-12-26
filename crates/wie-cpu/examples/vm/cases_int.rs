@@ -365,6 +365,26 @@ pub(crate) const INT_CASES: &[(&str, &[u8], u64)] = &[
     ("rcr qword ptr [rsi],1", &[0x48, 0xd1, 0x1e], ALL),
     ("push rsp; pop rax", &[0x54, 0x58], ALL),
     (
+        "push rax; push rcx; push rdx; pop r8; pop r9; pop r10",
+        &[0x50, 0x51, 0x52, 0x41, 0x58, 0x41, 0x59, 0x41, 0x5a],
+        ALL,
+    ),
+    (
+        "push rax; push rcx; push rdx; push rbx; pop rax; pop rcx; pop rdx; pop rbx",
+        &[0x50, 0x51, 0x52, 0x53, 0x58, 0x59, 0x5a, 0x5b],
+        ALL,
+    ),
+    (
+        "push rax; push rax; push rcx; pop rdx; pop rdx; pop r8",
+        &[0x50, 0x50, 0x51, 0x5a, 0x5a, 0x41, 0x58],
+        ALL,
+    ),
+    (
+        "push rcx; push rsp; push rdx; pop rax; pop rbx; pop rcx",
+        &[0x51, 0x54, 0x52, 0x58, 0x5b, 0x59],
+        ALL,
+    ),
+    (
         "mov rax,rsp; push rax; pop rsp",
         &[0x48, 0x89, 0xe0, 0x50, 0x5c],
         ALL,

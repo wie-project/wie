@@ -63,6 +63,10 @@ const UNIT_LIMIT: usize = 512;
 /// reaches its stubs, and the fall-through past the cap becomes a lookup.
 const UNIT_WORDS: usize = 1024;
 
+/// Pushes or pops translated as one, at most: every register but `rsp`, and
+/// within reach of an unscaled access.
+const STACK_RUN: usize = 15;
+
 /// Software bounds guard is always off; EL0 `AP[1]` protects translator memory.
 pub(crate) fn guard_enabled() -> bool {
     false
@@ -1173,6 +1177,34 @@ fn emit_unit(
             }
             continue;
         }
+        if let Some((push, reg)) = super::int::stack_move(instr) {
+            let mut regs: SmallVec<[u32; STACK_RUN]> = smallvec![reg];
+            let mut next = instr.next_ip();
+            while regs.len() < STACK_RUN
+                && let Some(&at) = ordered.peek()
+                && !is_target[at]
+                && insns[at].ip() == next
+                && let Some((same, reg)) = super::int::stack_move(&insns[at].instr)
+                && same == push
+                // `ldp` cannot load one register twice.
+                && (push || !regs.contains(&reg))
+            {
+                regs.push(reg);
+                next = insns[at].instr.next_ip();
+                ordered.next();
+            }
+            if regs.len() > 1 {
+                span.1 = span.1.max(next);
+                e.stack_run(push, &regs);
+                if ordered
+                    .peek()
+                    .is_none_or(|&following| insns[following].ip() != next)
+                {
+                    e.branch(asm::B, next);
+                }
+                continue;
+            }
+        }
         let start = (
             e.code.len(),
             e.fixups.len(),
@@ -1509,6 +1541,48 @@ mod tests {
     fn pop_word_to_memory_still_falls_back() {
         let code = unit(&[0x66, 0x8f, 0x84, 0x24, 0xa0, 0x00, 0x00, 0x00, 0xc3]);
         assert!(code.contains(&crate::a64::trap(EXIT_UNSUPPORTED)));
+    }
+
+    /// Pushes in a row store in pairs and move `rsp` once, at the end; the pops
+    /// load the pairs that were stored, also when the number is odd.
+    #[test]
+    fn pushes_and_pops_in_a_row_are_paired() {
+        use asm::{Pair, x_pair};
+        const RBX: u32 = 3;
+        const RSI: u32 = 6;
+        const RDI: u32 = 7;
+        // `push rbx; push rsi; push rdi; pop rdi; pop rsi; pop rbx; ret`
+        let code = unit(&[0x53, 0x56, 0x57, 0x5f, 0x5e, 0x5b, 0xc3]);
+        let expected = [
+            asm::mem_unscaled(Size::X, false, RDI, RSP, -24),
+            x_pair(Pair::Offset, false, RSI, RBX, RSP, -16),
+            asm::add_sub_imm(true, true, false, RSP, RSP, 24),
+            asm::mem_unscaled(Size::X, true, RDI, RSP, 0),
+            x_pair(Pair::Offset, true, RSI, RBX, RSP, 8),
+            asm::add_sub_imm(true, false, false, RSP, RSP, 24),
+        ];
+        assert_eq!(code[..expected.len()], expected);
+        // `push rbx; push rsi; pop rsi; pop rbx; ret`
+        let code = unit(&[0x53, 0x56, 0x5e, 0x5b, 0xc3]);
+        let expected = [
+            x_pair(Pair::Pre, false, RSI, RBX, RSP, -16),
+            x_pair(Pair::Post, true, RSI, RBX, RSP, 16),
+        ];
+        assert_eq!(code[..expected.len()], expected);
+    }
+
+    /// What `ldp` cannot do, and an address something jumps to, end a run.
+    #[test]
+    fn a_run_of_pops_ends_where_it_must() {
+        // `pop rcx; pop rcx; ret`
+        let twice = unit(&[0x59, 0x59, 0xc3]);
+        let pop = asm::mem_post(Size::X, true, RCX, RSP, 8);
+        assert_eq!(twice[..2], [pop, pop]);
+        // `test ecx,ecx; je +1; pop rbx; pop rsi; ret`: the branch goes to the
+        // second pop, which needs an address of its own.
+        let code = [0x85, 0xc9, 0x74, 0x01, 0x5b, 0x5e, 0xc3];
+        let unit = translate(&code, 0, 0, 0, &|_| None).expect("translates");
+        assert!(unit.entries.iter().any(|&(ip, _)| ip == 5));
     }
 
     #[test]
