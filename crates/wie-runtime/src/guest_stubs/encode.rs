@@ -304,6 +304,9 @@ pub(super) fn encode_or_host(fast: FastPath, fallback_va: u64) -> Vec<u8> {
         FastPath::SrwAcquire => encode_srw_acquire(false),
         FastPath::SrwTryAcquire => encode_srw_acquire(true),
         FastPath::SrwRelease => encode_srw_release(),
+        FastPath::SrwAcquireShared => encode_srw_acquire_shared(false),
+        FastPath::SrwTryAcquireShared => encode_srw_acquire_shared(true),
+        FastPath::SrwReleaseShared => encode_srw_release_shared(),
         FastPath::CsEnter => encode_cs_enter(false),
         FastPath::CsTryEnter => encode_cs_enter(true),
         FastPath::CsLeave => encode_cs_leave(),
@@ -369,6 +372,63 @@ fn encode_srw_release() -> FastBody {
     );
     buf.push(0xc3);
     (buf, vec![null, marked])
+}
+
+/// `[Try]AcquireSRWLockShared(lock)` of a word that is free or held by readers
+/// (`readers << 1 | 1`), with nobody waiting; else the host.
+///
+/// ```text
+///   test rcx, rcx ; jz .host ; mov rax, [rcx]
+/// .retry:
+///   mov edx, 3 ; test rax, rax ; js .host ; jz .take
+///   test al, 1 ; jz .host ; lea rdx, [rax+2]
+/// .take:
+///   lock cmpxchg [rcx], rdx ; jne .retry ; ret
+/// ```
+fn encode_srw_acquire_shared(returns_true: bool) -> FastBody {
+    let mut buf = Vec::with_capacity(64);
+    let null = branch(&mut buf, &[0x48, 0x85, 0xc9, 0x74, 0]);
+    buf.extend_from_slice(&[0x48, 0x8b, 0x01]);
+    let retry = buf.len();
+    let waited = branch(&mut buf, &[0xba, 3, 0, 0, 0, 0x48, 0x85, 0xc0, 0x78, 0]);
+    let free = branch(&mut buf, &[0x74, 0]);
+    let owned = branch(&mut buf, &[0xa8, 1, 0x74, 0]);
+    buf.extend_from_slice(&[0x48, 0x8d, 0x50, 0x02]);
+    land(&mut buf, free);
+    let lost = branch(&mut buf, &[0xf0, 0x48, 0x0f, 0xb1, 0x11, 0x75, 0]);
+    patch_rel8(&mut buf, lost, lost + 1, retry);
+    if returns_true {
+        buf.extend_from_slice(&RETURN_TRUE);
+    }
+    buf.push(0xc3);
+    (buf, vec![null, waited, owned])
+}
+
+/// `ReleaseSRWLockShared(lock)`: one reader less, and a free word after the
+/// last. The host releases a word somebody waits for, and wakes them.
+///
+/// ```text
+///   test rcx, rcx ; jz .host ; mov rax, [rcx]
+/// .retry:
+///   test rax, rax ; js .host ; test al, 1 ; jz .host
+///   xor edx, edx ; cmp rax, 3 ; jbe .take ; lea rdx, [rax-2]
+/// .take:
+///   lock cmpxchg [rcx], rdx ; jne .retry ; ret
+/// ```
+fn encode_srw_release_shared() -> FastBody {
+    let mut buf = Vec::with_capacity(64);
+    let null = branch(&mut buf, &[0x48, 0x85, 0xc9, 0x74, 0]);
+    buf.extend_from_slice(&[0x48, 0x8b, 0x01]);
+    let retry = buf.len();
+    let waited = branch(&mut buf, &[0x48, 0x85, 0xc0, 0x78, 0]);
+    let owned = branch(&mut buf, &[0xa8, 1, 0x74, 0]);
+    let last = branch(&mut buf, &[0x31, 0xd2, 0x48, 0x83, 0xf8, 3, 0x76, 0]);
+    buf.extend_from_slice(&[0x48, 0x8d, 0x50, 0xfe]);
+    land(&mut buf, last);
+    let lost = branch(&mut buf, &[0xf0, 0x48, 0x0f, 0xb1, 0x11, 0x75, 0]);
+    patch_rel8(&mut buf, lost, lost + 1, retry);
+    buf.push(0xc3);
+    (buf, vec![null, waited, owned])
 }
 
 /// `[Try]EnterCriticalSection(cs)`: `LockCount` -1 → 0 makes this thread the
