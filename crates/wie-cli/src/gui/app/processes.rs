@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -16,6 +16,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::WindowId;
 
 use wie_runtime::GuestHandle;
+#[cfg(target_os = "macos")]
+use wie_runtime::host::owner_across_processes;
 
 use super::{ParentWindowSlots, WieApp, WieEvent, menu_bar};
 
@@ -34,6 +36,7 @@ pub enum ChildEvent {
 
 struct Child {
     handle: GuestHandle,
+    started: Instant,
     path: PathBuf,
     slots: ParentWindowSlots,
     /// Made at its first visible window: most children of a browser have none.
@@ -49,7 +52,16 @@ pub(super) struct GuestApps {
     front: Option<u32>,
     front_handle: FrontHandle,
     proxy: EventLoopProxy<WieEvent>,
+    /// The root has ended and left the screen to a child that has no window yet:
+    /// how long the run waits for one.
+    awaiting_heir: Option<Instant>,
 }
+
+/// A program that starts another one and ends means it to take over; an older
+/// child without a window is a helper.
+const JUST_STARTED: Duration = Duration::from_secs(2);
+/// How long such a program may take to show its first window.
+const FIRST_WINDOW: Duration = Duration::from_secs(20);
 
 /// Whether the process has, or is about to show, a window of its own: helper
 /// windows are hidden and have no caption.
@@ -77,6 +89,7 @@ impl GuestApps {
             front: None,
             front_handle,
             proxy,
+            awaiting_heir: None,
         }
     }
 
@@ -129,6 +142,7 @@ impl GuestApps {
                     pid,
                     Child {
                         handle: *handle,
+                        started: Instant::now(),
                         path,
                         slots,
                         app: None,
@@ -159,8 +173,11 @@ impl GuestApps {
                 });
                 app.user_event(event_loop, WieEvent::Frame { published_at });
                 if first {
+                    self.awaiting_heir = None;
                     self.bring_front(Some(pid));
                 }
+                #[cfg(target_os = "macos")]
+                self.attach_owned_windows(pid);
             }
             ChildEvent::Ended => {
                 drop(self.children.remove(&pid));
@@ -173,14 +190,56 @@ impl GuestApps {
         }
     }
 
+    /// Put the windows of `pid` above the windows of other processes that own
+    /// them: an editor shows the game it runs this way.
+    #[cfg(target_os = "macos")]
+    fn attach_owned_windows(&mut self, pid: u32) {
+        let owned = |app: &WieApp| -> Vec<_> {
+            app.windows
+                .values()
+                .filter(|rt| rt.shown)
+                .filter_map(|rt| {
+                    let owner = owner_across_processes(rt.hwnd.as_u64())?;
+                    Some((Arc::clone(&rt.window), owner))
+                })
+                .collect()
+        };
+        let app = self.children.get(&pid).and_then(|it| it.app.as_ref());
+        for (window, owner) in app.map_or_else(Vec::new, owned) {
+            let owner = self.apps().find_map(|app| {
+                let mut windows = app.windows.values();
+                windows
+                    .find(|rt| rt.shown && rt.hwnd.as_u64() == owner)
+                    .map(|rt| Arc::clone(&rt.window))
+            });
+            if let Some(owner) = owner {
+                super::native_dialog::attach_to_owner(&window, &owner);
+            }
+        }
+    }
+
     /// The root has ended: the run goes on for as long as a child has windows.
     fn leave_to_heir(&mut self, event_loop: &ActiveEventLoop) {
         match self.heir() {
-            Some(pid) if !self.root.quit_requested => {
+            _ if self.root.quit_requested => event_loop.exit(),
+            Some(pid) => {
+                self.awaiting_heir = None;
                 self.root.end();
                 self.bring_front(Some(pid));
             }
-            _ => event_loop.exit(),
+            None => {
+                let mut children = self.children.values();
+                let now = Instant::now();
+                if self.awaiting_heir.is_none()
+                    && children.any(|it| now.duration_since(it.started) < JUST_STARTED)
+                {
+                    self.awaiting_heir = now.checked_add(FIRST_WINDOW);
+                    self.root.end();
+                }
+                if self.children.is_empty() || self.awaiting_heir.is_none_or(|end| end <= now) {
+                    event_loop.exit();
+                }
+            }
         }
     }
 }
@@ -210,7 +269,11 @@ impl ApplicationHandler<WieEvent> for GuestApps {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.awaiting_heir.is_some_and(|end| end <= Instant::now()) {
+            self.leave_to_heir(event_loop);
+        }
         let retry = self.apps().filter_map(WieApp::rearm_parked_presents).min();
+        let retry = retry.into_iter().chain(self.awaiting_heir).min();
         // Always set: a deadline left in place after it passed would make the
         // event loop spin.
         event_loop.set_control_flow(retry.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
