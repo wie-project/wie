@@ -75,7 +75,7 @@ impl DragDropState {
 
 /// The `DROPFILES` block of a drop: the header, then each path and an empty one,
 /// all NUL-terminated UTF-16.
-fn drop_block(files: &[String], (x, y): (i32, i32)) -> Vec<u8> {
+pub(crate) fn drop_block(files: &[String], (x, y): (i32, i32)) -> Vec<u8> {
     let mut block = Vec::new();
     block.extend_from_slice(&HEADER.to_le_bytes()); // pFiles
     block.extend_from_slice(&x.to_le_bytes());
@@ -87,6 +87,27 @@ fn drop_block(files: &[String], (x, y): (i32, i32)) -> Vec<u8> {
     }
     block.extend_from_slice(&0_u16.to_le_bytes());
     block
+}
+
+/// The paths in a `DROPFILES` block, wide or not.
+pub(crate) fn files_of_drop(block: &[u8]) -> Vec<String> {
+    let dword = |at: usize| {
+        let bytes = block.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let start = dword(0).and_then(|at| usize::try_from(at).ok());
+    let list = start.and_then(|at| block.get(at..)).unwrap_or_default();
+    let text = if dword(16).unwrap_or(0) != 0 {
+        let units = list.as_chunks::<2>().0.iter();
+        String::from_utf16_lossy(&units.map(|b| u16::from_le_bytes(*b)).collect::<Vec<_>>())
+    } else {
+        list.split(|&byte| byte == 0)
+            .map(crate::guest_string::decode_ansi_lossy)
+            .collect::<Vec<_>>()
+            .join("\0")
+    };
+    let files = text.split('\0').take_while(|file| !file.is_empty());
+    files.map(str::to_owned).collect()
 }
 
 /// The real `HDROP` for a stand-in; 0 for a drop that is no longer kept.
@@ -129,6 +150,8 @@ mod tests {
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
             .collect();
         assert_eq!(String::from_utf16_lossy(&units), "C:\\a\0D:\\é\0\0");
+        assert_eq!(files_of_drop(&block), ["C:\\a", "D:\\é"]);
+        assert_eq!(files_of_drop(&block[..18]), [String::new(); 0]);
     }
 
     #[test]

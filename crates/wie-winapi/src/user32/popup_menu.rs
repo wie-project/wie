@@ -53,11 +53,7 @@ pub fn handle_track_popup_menu_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     track(ctx, owner, "TrackPopupMenuEx")
 }
 
-fn track(
-    ctx: &mut HandlerContext<'_>,
-    owner: u64,
-    api_name: &str,
-) -> Result<WinApiHandlerResult> {
+fn track(ctx: &mut HandlerContext<'_>, owner: u64, api_name: &str) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let menu = Hmenu::from(read_arg(engine, ArgReg::Rcx, api_name)?);
@@ -81,16 +77,33 @@ fn track(
         Some(PendingPopupMenu::Announced(told)) => told,
         None => Vec::new(),
     };
-    if !has_bridge(state) || !state.window_state().menus.iter().any(|it| it.handle == menu) {
+    if !has_bridge(state)
+        || !state
+            .window_state()
+            .menus
+            .iter()
+            .any(|it| it.handle == menu)
+    {
         return ctx.finish(0);
     }
     if flags & TPM_NONOTIFY == 0
         && let Some((next, index)) = next_menu(&state.window_state().menus, menu, &told)
-        && let Some(request) = init_menu_popup(engine, state, owner, next, index)?
+        && let Some(request) = call_window_then_again(
+            engine,
+            state,
+            owner,
+            WinMsg::WM_INITMENUPOPUP.as_u32(),
+            (next.as_u64(), u64::try_from(index).unwrap_or(0)),
+        )?
     {
         told.push(next);
         let pending = PendingPopupMenu::Announced(told);
-        drop(state.window_state().pending_popup_menus.insert(tid, pending));
+        drop(
+            state
+                .window_state()
+                .pending_popup_menus
+                .insert(tid, pending),
+        );
         return Err(WinApiControlSignal::GuestCallbackRequested { request }.into());
     }
     Err(show(state, menu, point).into())
@@ -137,16 +150,16 @@ fn next_menu(menus: &[MenuRecord], root: Hmenu, told: &[Hmenu]) -> Option<(Hmenu
     })
 }
 
-/// `WM_INITMENUPOPUP` to the window procedure of `owner`, after which the API
-/// call that is running starts over.
-fn init_menu_popup(
+/// `message` to the window procedure of `window`, after which the API call that is
+/// running starts over. `None` when the guest has no procedure for the window.
+pub(crate) fn call_window_then_again(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
-    owner: u64,
-    menu: Hmenu,
-    index: usize,
+    window_handle: u64,
+    message: u32,
+    (word_parameter, long_parameter): (u64, u64),
 ) -> Result<Option<GuestCallbackRequest>> {
-    let Some(window) = find_window(state, owner) else {
+    let Some(window) = find_window(state, window_handle) else {
         return Ok(None);
     };
     let (callback_address, unicode) = if window.window_proc != 0 {
@@ -159,10 +172,10 @@ fn init_menu_popup(
     }
     Ok(Some(GuestCallbackRequest {
         callback_address,
-        window_handle: owner,
-        message: WinMsg::WM_INITMENUPOPUP.as_u32(),
-        word_parameter: menu.as_u64(),
-        long_parameter: u64::try_from(index).unwrap_or(0),
+        window_handle,
+        message,
+        word_parameter,
+        long_parameter,
         unicode,
         outer_return: OuterReturn::CallAgain {
             api: engine.read_rip()?,
@@ -295,7 +308,12 @@ mod tests {
     /// Each menu once, also in a tree that leads back to itself.
     #[test]
     fn every_menu_is_announced_once() {
-        let menus = [popup(1, &[2, 3]), popup(2, &[4]), popup(3, &[1]), popup(4, &[])];
+        let menus = [
+            popup(1, &[2, 3]),
+            popup(2, &[4]),
+            popup(3, &[1]),
+            popup(4, &[]),
+        ];
         let mut told = Vec::new();
         while let Some((menu, _)) = next_menu(&menus, Hmenu::from(1), &told) {
             told.push(menu);
