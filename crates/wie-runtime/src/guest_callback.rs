@@ -195,10 +195,11 @@ pub(crate) fn create_window_return_value(lresult: u64, outer_return: OuterReturn
         OuterReturn::Fixed(value) | OuterReturn::Showing { result: value, .. } => value,
         OuterReturn::Destroying(_) | OuterReturn::MovedThenShow { .. } => 1,
         OuterReturn::FileOk(_) => wie_winapi::port::file_dialog_show_result(lresult),
-        // The last two always owe a follow-up, so they complete no API.
-        OuterReturn::Passthrough | OuterReturn::FrameQuery(_) | OuterReturn::HitTest { .. } => {
-            lresult
-        }
+        // The last three complete no API: two owe a follow-up, one starts over.
+        OuterReturn::Passthrough
+        | OuterReturn::FrameQuery(_)
+        | OuterReturn::HitTest { .. }
+        | OuterReturn::CallAgain { .. } => lresult,
     }
 }
 
@@ -213,6 +214,16 @@ pub(crate) fn finish_guest_callback(
     let lresult = engine
         .read_rax()
         .context("failed to read LRESULT from guest callback")?;
+    if let OuterReturn::CallAgain { api, arguments } = outer_return {
+        engine.write_rsp(dispatch_rsp)?;
+        let [rcx, rdx, r8, r9] = arguments;
+        engine.write_rcx(rcx)?;
+        engine.write_rdx(rdx)?;
+        engine.write_r8(r8)?;
+        engine.write_r9(r9)?;
+        engine.write_rip(api)?;
+        return Ok((lresult, api));
+    }
     let return_value = create_window_return_value(lresult, outer_return);
 
     engine

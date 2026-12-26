@@ -482,6 +482,14 @@ pub(crate) fn dispatch_worker_policy(
                     core, guard, caller_tid, request,
                 ));
             }
+            if let Some(WinApiControlSignal::PopupMenuBridgeRequested { request }) =
+                e.downcast_ref()
+            {
+                let caller_tid = winapi_state.active_tid();
+                return Ok(crate::session::pump::run_popup_menu_bridge(
+                    core, guard, caller_tid, request,
+                ));
+            }
             if let Some(WinApiControlSignal::FileDialogBridgeRequested { request }) =
                 e.downcast_ref()
             {
