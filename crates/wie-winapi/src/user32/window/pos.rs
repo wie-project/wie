@@ -26,8 +26,8 @@ pub(super) const WS_MAXIMIZE: u32 = 0x0100_0000;
 /// `WINDOWPOS.flags` (`SetWindowPos`) bits this module reads or sets.
 pub(super) const SWP_NOSIZE: u32 = 0x0001;
 pub(super) const SWP_NOMOVE: u32 = 0x0002;
-const SWP_NOZORDER: u32 = 0x0004;
-const SWP_NOACTIVATE: u32 = 0x0010;
+pub(crate) const SWP_NOZORDER: u32 = 0x0004;
+pub(crate) const SWP_NOACTIVATE: u32 = 0x0010;
 /// The frame may have changed: the size is announced even when it did not, and
 /// the guest is asked again who draws the caption.
 pub(super) const SWP_FRAMECHANGED: u32 = 0x0020;
@@ -90,7 +90,7 @@ pub(crate) fn pos_changed(
     window_handle: u64,
     flags: u32,
     outer_return: OuterReturn,
-) -> Result<Option<WinApiControlSignal>> {
+) -> Result<Option<GuestCallbackRequest>> {
     let Some(window) = find_window(state, window_handle) else {
         return Ok(None);
     };
@@ -140,9 +140,7 @@ pub(crate) fn pos_changed(
     if flags & SWP_FRAMECHANGED != 0 {
         request = super::frame::ask_frame_first(state, engine, request, true)?;
     }
-    Ok(Some(WinApiControlSignal::GuestCallbackRequested {
-        request,
-    }))
+    Ok(Some(request))
 }
 
 /// `DefWindowProc(WM_WINDOWPOSCHANGED)`: `WM_SIZE` and `WM_MOVE`, as the flags
@@ -219,6 +217,7 @@ pub(crate) fn host_resize(
         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         OuterReturn::Fixed(0),
     )
+    .map(|request| request.map(Into::into))
 }
 
 /// Dispatch of a `WM_MOVE` the host queued: the user or the window manager put
@@ -247,6 +246,7 @@ pub(crate) fn host_move(
         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         OuterReturn::Fixed(0),
     )
+    .map(|request| request.map(Into::into))
 }
 
 fn set_geometry(window: &mut crate::WindowRecord, rect: (i32, i32, i32, i32)) {

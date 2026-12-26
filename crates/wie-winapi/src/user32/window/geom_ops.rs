@@ -3,13 +3,14 @@
 //! former `window.rs`.
 
 use super::class::{find_window, find_window_mut};
-use super::pos::{SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, pos_changed};
+use super::pos::{SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, pos_changed};
 use crate::OuterReturn;
 use crate::capability::PresentAccess;
 use crate::kernel32::low_u32;
 use crate::state::WindowFlags;
 use crate::user32::{
-    Context, FAKE_WINDOW_HANDLE, HandlerContext, Result, WinApiHandlerResult, low_i32,
+    Context, FAKE_WINDOW_HANDLE, GuestCallbackRequest, HandlerContext, Result, WinApiControlSignal,
+    WinApiHandlerResult, WinApiState, low_i32,
 };
 use crate::win64_args::{ArgReg, arg, read_arg};
 
@@ -108,7 +109,7 @@ pub fn handle_move_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     }
 
     if unchanged != SWP_NOMOVE | SWP_NOSIZE
-        && let Some(signal) = pos_changed(
+        && let Some(request) = pos_changed(
             state,
             engine,
             window_handle,
@@ -117,7 +118,7 @@ pub fn handle_move_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
         )?
     {
         state.sync_window_mirror();
-        return Err(signal.into());
+        return Err(WinApiControlSignal::from(request).into());
     }
 
     let return_value = u64::from(success);
@@ -169,6 +170,34 @@ pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let cx = low_i32(cx_raw, "SetWindowPos cx")?;
     let cy = low_i32(cy_raw, "SetWindowPos cy")?;
 
+    let outer_return = OuterReturn::Fixed(1);
+    let known = window_handle == FAKE_WINDOW_HANDLE || find_window(state, window_handle).is_some();
+    if let Some(request) = place_window(
+        state,
+        engine,
+        window_handle,
+        insert_after,
+        (x, y, cx, cy),
+        flags,
+        outer_return,
+    )? {
+        return Err(WinApiControlSignal::from(request).into());
+    }
+    ctx.finish(u64::from(known))
+}
+
+/// The `SetWindowPos` body, shared with `SetWindowPlacement`. The returned
+/// callback tells the guest of the change and completes the calling API with
+/// `outer_return`.
+pub(super) fn place_window(
+    state: &mut WinApiState,
+    engine: &mut dyn wie_cpu::CpuEngine,
+    window_handle: u64,
+    insert_after: u64,
+    (x, y, cx, cy): (i32, i32, i32, i32),
+    flags: u32,
+    outer_return: OuterReturn,
+) -> Result<Option<GuestCallbackRequest>> {
     // The current geometry: SWP_NOSIZE / SWP_NOMOVE keep these components, and
     // the diff against them decides whether the window actually moved (the
     // host-forwarding and invalidation gate). An unknown handle has no entry
@@ -187,7 +216,7 @@ pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     };
 
     let Some((old_x, old_y, old_width, old_height)) = current else {
-        return ctx.finish(0);
+        return Ok(None);
     };
 
     let new_x = if flags & SWP_NOMOVE == 0 { x } else { old_x };
@@ -219,7 +248,7 @@ pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 
     // SWP_NOZORDER (0x0004): the caller explicitly leaves the z-order alone.
     if flags & SWP_NOZORDER == 0 {
-        apply_z_order(&mut *state, window_handle, insert_after);
+        apply_z_order(state, window_handle, insert_after);
     }
 
     let mut top_level = window_handle == FAKE_WINDOW_HANDLE;
@@ -291,17 +320,12 @@ pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
             (new_x, new_y, new_width, new_height),
         );
         let changed = (flags & !(SWP_NOMOVE | SWP_NOSIZE)) | unchanged;
-        if let Some(signal) =
-            pos_changed(state, engine, window_handle, changed, OuterReturn::Fixed(1))?
-        {
-            // The callback leaves without `finish`, whose mirror sync the host
-            // hit-test depends on.
-            state.sync_window_mirror();
-            return Err(signal.into());
-        }
+        // The callback leaves without `finish`, whose mirror sync the host
+        // hit-test depends on.
+        state.sync_window_mirror();
+        return pos_changed(state, engine, window_handle, changed, outer_return);
     }
-
-    ctx.finish(1)
+    Ok(None)
 }
 
 /// Map `hWndInsertAfter` onto a presenter z-order move.
@@ -319,18 +343,17 @@ fn apply_z_order(state: &mut dyn PresentAccess, window_handle: u64, insert_after
         0 | HWND_TOPMOST => {
             state.z_order_to_top(hwnd);
         }
-        1 | HWND_NOTOPMOST => {
+        1 => {
             state.z_order_to_bottom(hwnd);
         }
+        // Among them HWND_NOTOPMOST (-2), which leaves an ordinary window
+        // where it is; whether a window was topmost is not tracked.
         _ => {}
     }
 }
 
-/// `SetWindowPos` flag bit that leaves the z-order untouched.
-const SWP_NOZORDER: u32 = 0x0004;
-
 /// `SetWindowPos` flag bit: do not invalidate the window for a repaint.
-const SWP_NOREDRAW: u32 = 0x0008;
+pub(super) const SWP_NOREDRAW: u32 = 0x0008;
 
 /// `SetWindowPos` flag bit: show the window.
 const SWP_SHOWWINDOW: u32 = 0x0040;
@@ -341,6 +364,3 @@ const SWP_HIDEWINDOW: u32 = 0x0080;
 /// `hWndInsertAfter` sentinel: place the window above all non-topmost
 /// windows (`(HWND)-1` as u64).
 const HWND_TOPMOST: u64 = 0xFFFF_FFFF_FFFF_FFFF;
-
-/// `hWndInsertAfter` sentinel: remove the topmost style (`(HWND)-2` as u64).
-const HWND_NOTOPMOST: u64 = 0xFFFF_FFFF_FFFF_FFFE;
