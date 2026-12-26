@@ -61,7 +61,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use wie_cpu::{GuestMemory, IcedCpu};
-use wie_winapi::port::{RemoteMemoryOp, WinApiState};
+use wie_winapi::port::{ProcessFacts, ProcessObject, RemoteMemoryOp, WinApiState};
 
 use crate::mt_runtime::{LockWaitStats, OrderedState, lock_wait};
 use crate::quantum::{QuantumCore, Step};
@@ -211,6 +211,22 @@ pub(crate) fn register_session(session: &crate::RuntimeSession) {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         vm.as_ref(),
     );
+}
+
+/// Make `process` the object of `session`, with what a process list says of it.
+pub(crate) fn attach_process(session: &mut crate::RuntimeSession, process: Arc<ProcessObject>) {
+    let memory = session.process.guest_mem_arc();
+    let image_base = session.process.config.environment.image_base;
+    session.process.with_mut(|_, state| {
+        let facts = ProcessFacts {
+            image_path: state.main_module_path().to_owned(),
+            image_base,
+            parent_pid: state.process.parent_process_id,
+            created: wie_winapi::port::system_time_filetime(),
+            memory: memory.as_ref().map(Arc::downgrade).unwrap_or_default(),
+        };
+        state.scheduler().attach_own_process(process, facts);
+    });
 }
 
 /// Forget a session being dropped.

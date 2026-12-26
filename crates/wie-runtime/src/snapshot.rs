@@ -308,8 +308,9 @@ fn write_report(
         samples.looks,
         100.0 * samples.cpu_seconds / samples.seconds.max(1e-9),
     )?;
-    write_memory(out)?;
-    write_processes(out, samples)?;
+    let memory = wie_cpu::guest_bytes().into_iter().collect();
+    write_memory(out, &memory)?;
+    write_processes(out, samples, &memory)?;
     write_threads(out, samples)?;
     write_calls(out, samples)?;
     write_lock(out, samples)?;
@@ -334,7 +335,7 @@ fn busiest(samples: &Samples) -> Vec<&Seen> {
     threads
 }
 
-fn write_processes(out: &mut String, samples: &Samples) -> std::fmt::Result {
+fn write_processes(out: &mut String, samples: &Samples, memory: &GuestBytes) -> std::fmt::Result {
     let names = PROCESSES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut processes: BTreeMap<u32, (u32, Spent, Totals)> = BTreeMap::new();
     for seen in &samples.threads {
@@ -364,6 +365,16 @@ fn write_processes(out: &mut String, samples: &Samples) -> std::fmt::Result {
             sum.reused,
             sum.translate_ns as f64 / 1e6,
         )?;
+        if let Some(uses) = memory.get(pid) {
+            let mut uses: Vec<_> = uses.iter().collect();
+            uses.sort_by_key(|(_, bytes)| std::cmp::Reverse(**bytes));
+            let all: u64 = uses.iter().map(|(_, bytes)| **bytes).sum();
+            write!(out, "    {:.0} MB of memory:", all as f64 / MB)?;
+            for (purpose, bytes) in uses.into_iter().take(4) {
+                write!(out, " {purpose} {:.0}", *bytes as f64 / MB)?;
+            }
+            writeln!(out)?;
+        }
     }
     writeln!(out)
 }
@@ -472,7 +483,10 @@ fn write_timeline(out: &mut String, samples: &Samples) -> std::fmt::Result {
 
 const MB: f64 = (1 << 20) as f64;
 
-fn write_memory(out: &mut String) -> std::fmt::Result {
+/// Guest process → what its memory is for → bytes.
+type GuestBytes = BTreeMap<u32, BTreeMap<String, u64>>;
+
+fn write_memory(out: &mut String, memory: &GuestBytes) -> std::fmt::Result {
     let (code, maps) = wie_cpu::vm::code_cache_bytes();
     let (code, maps) = (code as f64 / MB, maps as f64 / MB);
     let store = wie_cpu::vm::translation_store_bytes() as f64 / MB;
@@ -487,7 +501,14 @@ fn write_memory(out: &mut String) -> std::fmt::Result {
         let name = format!("{:indent$}{name}", "");
         writeln!(out, "{name:<40}{mb:>8.0}")
     };
-    row(0, "Memory (MB)", footprint.total)?;
+    let guest: u64 = memory.values().flat_map(BTreeMap::values).sum();
+    let guest = guest as f64 / MB;
+    // `footprint` has only the guest pages that WIE touched too, among the
+    // anonymous ones; they count here once, with the others of the guest.
+    let named = footprint.heap + footprint.anonymous + footprint.graphics;
+    let other = (footprint.total - named).max(0.0);
+    let total = footprint.heap + code + guest + footprint.graphics + other;
+    row(0, "Memory (MB)", total)?;
     row(2, "WIE's own heap", footprint.heap)?;
     row(4, "maps of the code caches", maps)?;
     row(4, "translation store", store)?;
@@ -497,10 +518,9 @@ fn write_memory(out: &mut String) -> std::fmt::Result {
         (footprint.heap - maps - store).max(0.0),
     )?;
     row(2, "code caches", code)?;
-    row(2, "guest memory", (footprint.anonymous - code).max(0.0))?;
+    row(2, "guest memory", guest)?;
     row(2, "graphics", footprint.graphics)?;
-    let other = footprint.total - footprint.heap - footprint.anonymous - footprint.graphics;
-    row(2, "stacks, page tables, libraries", other.max(0.0))?;
+    row(2, "stacks, page tables, libraries", other)?;
     writeln!(out)
 }
 
