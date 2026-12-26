@@ -209,8 +209,10 @@ This is the complete list. There is no shortlist anywhere else, and a switch not
 | `WIE_UI_LANGID` | Pin the guest Windows UI language, for example `0x409`, `en-US` or `fr` |
 | `WIE_D3D9=cpu` \| `gpu` | D3D9 frame path, default **cpu**. The two paths are described below. |
 | `WIE_D3D9_SCALE=2\|4\|8` | D3D9 render-resolution divisor, upscaled on `Present` |
+| `WIE_VULKAN=1` | Offer the Vulkan device to programs (default **off**: `vkEnumeratePhysicalDevices` finds none, and programs use Direct3D or OpenGL instead). The implementation is incomplete; use it to work on it. |
 | `WIE_PRESENT_PACING_HZ` | Frame-rate cap for `Present`, for example `60`. Unset means uncapped. |
 | `WIE_PRINT_TO=<dir>` | Redirect GDI `EndDoc` printed pages to `<dir>/page-N.bmp` |
+| `WIE_API_TRACE=1` | With `RUST_LOG=debug`, print every API call of the run at its end instead of the first and last ones |
 | `WIE_AUDIO=null` | Audio output to the in-memory sink instead of CoreAudio (`none`, `0` and `off` are synonyms). Without it, a host device that fails to open falls back to the same sink silently. |
 | `WIE_MAIL=capture` | Do not launch the host mail client from `MAPISendMail`/`MAPISendMailW`; the composed `mailto:` URL is only logged. Anything else, including unset, opens it through `/usr/bin/open`. |
 | `WIE_RUNTIME_PROFILE=1` | Runtime profile report to stderr on exit: `mem_backend`, wall and CPU%, host stops, and `winapi_lock_wait:` when guest threads contend. While it is armed, Ctrl+C stops the session cleanly at the next quantum or API-stop boundary, dumps the report and exits 130; guest Ctrl+C delivery is suppressed while profiling. |
