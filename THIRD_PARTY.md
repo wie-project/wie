@@ -8,7 +8,8 @@
 `propsys`, `oleaut32`, `ole32`), the URL layer (`urlmon`), the theme
 library (`uxtheme`), the shell (`shell32`), the common controls
 (`comctl32`), the common dialogs (`comdlg32`), the certificate and
-base64 layer (`crypt32`) and the debug helpers (`dbghelp`, `imagehlp`). They
+base64 layer (`crypt32`) and the debug helpers (`dbghelp`, `imagehlp`). The
+command interpreter (`cmd.exe`) and the small tools beside it are Wine's too. They
 are not in the binary: `wie` downloads
 the ones a program needs from the project's GitHub release on first use (or
 with `wie dlls fetch`), verifies each against a pinned sha256, and caches them
