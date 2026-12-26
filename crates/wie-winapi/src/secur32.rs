@@ -21,6 +21,7 @@ use crate::auth_packages::sspi;
 use crate::auth_packages::sspi::{Credential, SecurityContext};
 use crate::guest_memory::{read_u32, write_u16, write_u32, write_u64};
 use crate::kernel32::low_u32;
+use crate::kernel32::misc::netbios_name;
 use crate::{HandlerContext, WinApiHandlerResult};
 
 const SEC_E_OK: u64 = 0;
@@ -148,8 +149,8 @@ fn current_user_name() -> String {
 fn formatted_user_name(name_format: u32) -> String {
     let user = current_user_name();
     match name_format {
-        2 => format!("WORKGROUP\\{user}"), // NameSamCompatible
-        8 => format!("{user}@local"),      // NameUserPrincipal
+        2 => format!("{}\\{user}", netbios_name()), // NameSamCompatible
+        8 => format!("{user}@local"),               // NameUserPrincipal
         _ => user,
     }
 }
@@ -226,11 +227,15 @@ fn handle_get_user_name_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     ctx.finish(ok)
 }
 
+fn computer_object_name() -> String {
+    format!("WORKGROUP\\{}$", netbios_name())
+}
+
 fn handle_get_computer_object_name_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _fmt = ctx.engine.read_rcx()?;
     let buf = ctx.engine.read_rdx()?;
     let size_ptr = ctx.engine.read_r8()?;
-    let ok = write_wide_sized(ctx, "WORKGROUP\\WIE-HOST$", buf, size_ptr)?;
+    let ok = write_wide_sized(ctx, &computer_object_name(), buf, size_ptr)?;
     ctx.finish(ok)
 }
 
@@ -238,7 +243,7 @@ fn handle_get_computer_object_name_a(ctx: &mut HandlerContext<'_>) -> Result<Win
     let _fmt = ctx.engine.read_rcx()?;
     let buf = ctx.engine.read_rdx()?;
     let size_ptr = ctx.engine.read_r8()?;
-    let ok = write_ansi_sized(ctx, "WORKGROUP\\WIE-HOST$", buf, size_ptr)?;
+    let ok = write_ansi_sized(ctx, &computer_object_name(), buf, size_ptr)?;
     ctx.finish(ok)
 }
 
