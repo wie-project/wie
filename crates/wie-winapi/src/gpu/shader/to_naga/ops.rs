@@ -5,12 +5,13 @@
 //! select between all-ones and zero before the same bitcast.
 
 use naga::{
-    BinaryOperator, Expression, Handle, ImageQuery, Literal, MathFunction, SampleLevel, ScalarKind,
-    UnaryOperator,
+    BinaryOperator, DerivativeAxis, DerivativeControl, Expression, Handle, ImageQuery, Literal,
+    MathFunction, SampleLevel, ScalarKind, UnaryOperator,
 };
 
 use super::super::ir::{
-    BinOp, ConvertOp, InfoKind, IrExpr, LANES, Level, TerOp, TextureShape, ThreadSpace, UnOp,
+    BinOp, ConvertOp, InfoKind, IrExpr, LANES, Level, TerOp, Texture, TextureShape, ThreadSpace,
+    UnOp,
 };
 use super::super::{BuiltinSlot, ComponentType, ShaderError, SignatureSlot};
 
@@ -22,6 +23,16 @@ impl<'a> Builder<'a> {
     /// Lower one expression to a four-lane value.
     pub(super) fn value(&mut self, expression: &IrExpr) -> Result<Val, ShaderError> {
         match expression {
+            // An integer is written as the float with its bits. Naga refuses the
+            // ones that read as NaN, and Metal rounds the tiny ones (1, 2, 3…)
+            // and negative zero to zero, so these go in as integers.
+            IrExpr::Float(lanes)
+                if lanes
+                    .iter()
+                    .any(|lane| !lane.is_normal() && lane.to_bits() != 0) =>
+            {
+                self.value(&IrExpr::Uint(lanes.map(f32::to_bits)))
+            }
             IrExpr::Float(lanes) => {
                 let mut parts = Vec::with_capacity(LANES);
                 for lane in lanes {
@@ -83,6 +94,13 @@ impl<'a> Builder<'a> {
                 })
             }
             IrExpr::ImmediateConstantBuffer { index } => self.immediate_constant(index),
+            IrExpr::IndexableTemp { row } => {
+                let pointer = self.indexable_pointer(row)?;
+                Ok(Val {
+                    handle: self.emit(Expression::Load { pointer }),
+                    kind: LaneKind::Float,
+                })
+            }
             IrExpr::Swizzle { value, lanes } => {
                 let value = self.value(value)?;
                 let kind = value.kind;
@@ -157,6 +175,7 @@ impl<'a> Builder<'a> {
                 level,
                 lod,
                 offset,
+                compare,
             } => {
                 if offset.is_some_and(|offset| offset != [0; LANES]) {
                     return Err(ShaderError::Unsupported {
@@ -196,6 +215,13 @@ impl<'a> Builder<'a> {
                         }
                     }
                 };
+                let depth_ref = match compare {
+                    Some(compare) => {
+                        let value = self.value(compare)?;
+                        Some(self.scalar_f32(value))
+                    }
+                    None => None,
+                };
                 let handle = self.emit(Expression::ImageSample {
                     image,
                     sampler,
@@ -204,9 +230,10 @@ impl<'a> Builder<'a> {
                     array_index: None,
                     offset: None,
                     level: sample_level,
-                    depth_ref: None,
+                    depth_ref,
                     clamp_to_edge: false,
                 });
+                let handle = self.texel(*resource, handle);
                 Ok(Val {
                     handle,
                     kind: LaneKind::Float,
@@ -235,6 +262,7 @@ impl<'a> Builder<'a> {
                     sample: None,
                     level: Some(level),
                 });
+                let handle = self.texel(*resource, handle);
                 Ok(Val {
                     handle,
                     kind: LaneKind::Float,
@@ -265,6 +293,19 @@ impl<'a> Builder<'a> {
                 what: format!("`{}` outside a write", op.name()),
             }),
         }
+    }
+
+    /// The pointer to one row of the `x#` arrays.
+    pub(super) fn indexable_pointer(
+        &mut self,
+        row: &IrExpr,
+    ) -> Result<Handle<Expression>, ShaderError> {
+        let base = self.indexable.ok_or_else(|| ShaderError::Lowering {
+            what: "an `x#` register but the module declares none".to_string(),
+        })?;
+        let index = self.value(row)?;
+        let index = self.scalar_u32(index);
+        Ok(self.emit(Expression::Access { base, index }))
     }
 
     /// One vec4 of the `dcl_immediateConstantBuffer` payload, at a possibly
@@ -349,7 +390,7 @@ impl<'a> Builder<'a> {
                 what: format!("input register v{register} has no signature entry"),
             });
         };
-        let param = param.clone();
+        let param = self.varying(param, false);
         let argument = self.argument(index)?;
         match param.slot {
             SignatureSlot::Location(_) => {
@@ -545,6 +586,18 @@ impl<'a> Builder<'a> {
         let x = self.lane(signed, 0);
         let y = self.lane(signed, 1);
         self.compose(self.types.vec2i, vec![x, y])
+    }
+
+    /// What a read of texture `register` gave, as four lanes: a depth texture
+    /// gives one value, which D3D's single-channel formats return as `(d, 0, 0, 1)`.
+    fn texel(&mut self, register: u32, read: Handle<Expression>) -> Handle<Expression> {
+        let depth = |texture: &Texture| texture.register == register && texture.depth;
+        if !self.module.textures.iter().any(depth) {
+            return read;
+        }
+        let zero = self.literal_f32(0.0);
+        let one = self.literal_f32(1.0);
+        self.compose(self.types.vec4f, vec![read, zero, zero, one])
     }
 
     /// The declared shape of texture `register`.
@@ -789,34 +842,43 @@ impl<'a> Builder<'a> {
 
     /// A one-operand operation.
     pub(super) fn unary(&mut self, op: UnOp, value: Val) -> Result<Val, ShaderError> {
-        if op == UnOp::SinCos {
-            // `sincos dst, src` writes cos to `.x` and sin to `.y`.
-            let source = self.scalar_f32(value);
-            let cos = self.emit(Expression::Math {
-                fun: MathFunction::Cos,
-                arg: source,
+        if let Some(fun) = bit_math(op) {
+            let bits = self.as_kind(value, LaneKind::Uint);
+            let counted = self.emit(Expression::Math {
+                fun,
+                arg: bits,
                 arg1: None,
                 arg2: None,
                 arg3: None,
             });
-            let sin = self.emit(Expression::Math {
-                fun: MathFunction::Sin,
-                arg: source,
-                arg1: None,
-                arg2: None,
-                arg3: None,
-            });
-            let zero = self.literal_f32(0.0);
-            let handle = self.compose(self.types.vec4f, vec![cos, sin, zero, zero]);
             return Ok(Val {
-                handle,
+                handle: self.bitcast(counted, ScalarKind::Float),
                 kind: LaneKind::Float,
             });
+        }
+        if let UnOp::F32ToF16 | UnOp::F16ToF32 = op {
+            return Ok(self.halves(op == UnOp::F32ToF16, value));
         }
         let value = self.as_float(value);
         if op == UnOp::Negate {
             let handle = self.emit(Expression::Unary {
                 op: UnaryOperator::Negate,
+                expr: value,
+            });
+            return Ok(Val {
+                handle,
+                kind: LaneKind::Float,
+            });
+        }
+        if let UnOp::DerivX | UnOp::DerivY = op {
+            let axis = if op == UnOp::DerivX {
+                DerivativeAxis::X
+            } else {
+                DerivativeAxis::Y
+            };
+            let handle = self.emit(Expression::Derivative {
+                axis,
+                ctrl: DerivativeControl::None,
                 expr: value,
             });
             return Ok(Val {
@@ -836,7 +898,9 @@ impl<'a> Builder<'a> {
             UnOp::Exp2 => MathFunction::Exp2,
             UnOp::Log2 => MathFunction::Log2,
             UnOp::Saturate => MathFunction::Saturate,
-            UnOp::SinCos | UnOp::Negate => {
+            UnOp::Sin => MathFunction::Sin,
+            UnOp::Cos => MathFunction::Cos,
+            _ => {
                 return Err(ShaderError::Lowering {
                     what: "unhandled unary operation".to_string(),
                 });
@@ -855,6 +919,46 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// Each lane to a half in the low bits of an integer, or back.
+    fn halves(&mut self, pack: bool, value: Val) -> Val {
+        let source = if pack {
+            self.as_float(value)
+        } else {
+            self.as_kind(value, LaneKind::Uint)
+        };
+        let mut lanes = Vec::with_capacity(LANES);
+        for lane in 0..LANES as u32 {
+            let lane = self.lane(source, lane);
+            let (fun, arg) = if pack {
+                let zero = self.literal_f32(0.0);
+                let pair = self.compose(self.types.vec2f, vec![lane, zero]);
+                (MathFunction::Pack2x16float, pair)
+            } else {
+                (MathFunction::Unpack2x16float, lane)
+            };
+            let result = self.emit(Expression::Math {
+                fun,
+                arg,
+                arg1: None,
+                arg2: None,
+                arg3: None,
+            });
+            lanes.push(if pack { result } else { self.lane(result, 0) });
+        }
+        if pack {
+            let bits = self.compose(self.types.vec4u, lanes);
+            let handle = self.bitcast(bits, ScalarKind::Float);
+            return Val {
+                handle,
+                kind: LaneKind::Float,
+            };
+        }
+        Val {
+            handle: self.compose(self.types.vec4f, lanes),
+            kind: LaneKind::Float,
+        }
+    }
+
     /// A three-operand operation.
     pub(super) fn ternary(
         &mut self,
@@ -864,17 +968,12 @@ impl<'a> Builder<'a> {
         c: Val,
     ) -> Result<Val, ShaderError> {
         match op {
-            TerOp::Mad | TerOp::IMad => {
-                let (first, second, third) = if op == TerOp::Mad {
-                    (self.as_float(a), self.as_float(b), self.as_float(c))
-                } else {
-                    let kind = LaneKind::Sint;
-                    (
-                        self.as_kind(a, kind),
-                        self.as_kind(b, kind),
-                        self.as_kind(c, kind),
-                    )
-                };
+            TerOp::IMad => {
+                let product = self.binary(BinOp::IMul, a, b)?;
+                self.binary(BinOp::IAdd, product, c)
+            }
+            TerOp::Mad => {
+                let (first, second, third) = (self.as_float(a), self.as_float(b), self.as_float(c));
                 let fused = self.emit(Expression::Math {
                     fun: MathFunction::Fma,
                     arg: first,
@@ -947,6 +1046,17 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// The Naga function of an operation on the bits of a lane.
+const fn bit_math(op: UnOp) -> Option<MathFunction> {
+    match op {
+        UnOp::CountBits => Some(MathFunction::CountOneBits),
+        UnOp::ReverseBits => Some(MathFunction::ReverseBits),
+        UnOp::FirstBitLow => Some(MathFunction::FirstTrailingBit),
+        UnOp::LeadingZeros => Some(MathFunction::CountLeadingZeros),
+        _ => None,
+    }
+}
+
 /// The Naga operator for a float binary operation.
 pub(super) fn float_operator(op: BinOp) -> Result<BinaryOperator, ShaderError> {
     Ok(match op {
@@ -965,7 +1075,9 @@ pub(super) fn float_operator(op: BinOp) -> Result<BinaryOperator, ShaderError> {
 /// The interpretation integer operations use.
 pub(super) const fn integer_lane_kind(op: BinOp) -> LaneKind {
     match op {
-        BinOp::IAdd | BinOp::ISub | BinOp::IMul | BinOp::ShrI => LaneKind::Sint,
+        BinOp::IAdd | BinOp::ISub | BinOp::IMul | BinOp::ShrI | BinOp::IMin | BinOp::IMax => {
+            LaneKind::Sint
+        }
         _ => LaneKind::Uint,
     }
 }
@@ -986,6 +1098,7 @@ pub(super) fn integer_operator(op: BinOp) -> Result<BinaryOperator, ShaderError>
         BinOp::ISub => BinaryOperator::Subtract,
         BinOp::IMul => BinaryOperator::Multiply,
         BinOp::UDiv => BinaryOperator::Divide,
+        BinOp::URem => BinaryOperator::Modulo,
         BinOp::And => BinaryOperator::And,
         BinOp::Or => BinaryOperator::InclusiveOr,
         BinOp::Xor => BinaryOperator::ExclusiveOr,
