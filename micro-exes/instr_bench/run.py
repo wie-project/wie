@@ -71,6 +71,17 @@ CASES = {
     "movdqu_store": ("movl $77, %eax\n movd %eax, %xmm0", "movdqu %xmm0, {i}*16(%r10)", 1),
     "movdqu_rip": ("", "movdqu {const}(%rip), %xmm0", 1),
     "call_leaf2": ("", "callq {leaf2}", 3),
+    # A callee that saves registers, as most do: Windows x64 has eight to save.
+    "call_save2": ("", "callq {save2}", 6),
+    "call_save4": ("", "callq {save4}", 10),
+    "call_save8": ("", "callq {save8}", 18),
+    # Calls to 8192 small functions with code between them that ran once, as in a
+    # large program: the TLB reach of the code cache, and its lookup table.
+    "call_far": ("leaq {far}(%rip), %r8\n movl $1, %edx\n xorl %r9d, %r9d\n"
+                 "7: leaq (%r8, %r9), %rcx\n callq *%rcx\n addl $1024, %r9d\n"
+                 " cmpl $0x800000, %r9d\n jne 7b\n xorl %edx, %edx",
+                 "imull $1664525, %r9d, %r9d\n addl $1013904223, %r9d\n movl %r9d, %ecx\n"
+                 " shrl $9, %ecx\n andl $0x7ffc00, %ecx\n addq %r8, %rcx\n callq *%rcx", 11),
     "paddd": ("movl $3, %eax\n movd %eax, %xmm1", "paddd %xmm1, %xmm0", 1),
 }
 
@@ -89,13 +100,29 @@ def assembly(prefix):
     leaf2, const = prefix + "bench_leaf2", prefix + "bench_const"
     out += [f".globl {leaf2}", f"{leaf2}:", " leaq 1(%rax), %rax", " retq",
             ".p2align 4", f"{const}:", " .quad 0x0123456789abcdef, 0x1122334455667788"]
+    callees = {"leaf2": leaf2, "leaf": leaf, "const": const, "far": prefix + "bench_far"}
+    saved = ("rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15")
+    for count in (2, 4, 8):
+        sym = callees[f"save{count}"] = f"{prefix}bench_save{count}"
+        regs = saved[:count]
+        out += [".p2align 4", f"{sym}:"] + [f" pushq %{r}" for r in regs]
+        out += [f" popq %{r}" for r in reversed(regs)] + [" retq"]
+    out += [".p2align 10", f"{callees['far']}:", ".rept 8192", ".p2align 10",
+            " testl %edx, %edx", " jnz 6f", " leaq 1(%rax), %rax", " retq",
+            "6:"] + [" addq $77, %rax"] * 200 + [" retq", ".endr"]
+
+    def named(text):
+        for key, value in callees.items():
+            text = text.replace("{" + key + "}", value)
+        return text
+
     for name, (setup, body, _) in CASES.items():
         sym = f"{prefix}k_{name}"
         out += [f".globl {sym}", ".p2align 4", f"{sym}:",
                 " movq %rcx, %r11", " movq %rdx, %r10",
                 " movl $1, %eax", " movl $3, %r8d",
                 " pxor %xmm0, %xmm0", " pxor %xmm1, %xmm1",
-                " " + setup.replace("{leaf}", leaf),
+                " " + named(setup),
                 " subq $168, %rsp"]
         # Deterministic inputs for the result checksum.
         out += [f" movq $0, -{k * 8 + 8}(%rsp)" for k in range(UNROLL)]
@@ -103,8 +130,7 @@ def assembly(prefix):
         for i in range(UNROLL):
             if name.endswith("_rgn") and i == UNROLL // 2:
                 out += [" jmp 8f", " nop", "8:"]
-            out.append(" " + body.replace("{i}", str(i)).replace("{leaf2}", leaf2)
-                       .replace("{leaf}", leaf).replace("{const}", const))
+            out.append(" " + named(body.replace("{i}", str(i))))
         out += [" subq $1, %r11", " jnz 1b",
                 " movq %rax, 4000(%r10)", " movdqu %xmm0, 4008(%r10)",
                 " addq $168, %rsp", " retq"]
