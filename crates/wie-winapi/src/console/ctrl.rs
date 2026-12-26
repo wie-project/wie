@@ -14,11 +14,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use anyhow::Result;
 use wie_cpu::CpuEngine;
 
+use super::PseudoConsole;
 use crate::kernel32::process_thread::{GuestEntryArgs, create_guest_callback_thread};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 /// `CTRL_C_EVENT`.
 const CTRL_C_EVENT: u64 = 0;
+/// `CTRL_CLOSE_EVENT`: the terminal is gone, and the process ends whatever its
+/// handlers answer.
+const CTRL_CLOSE_EVENT: u64 = 2;
 /// `STATUS_CONTROL_C_EXIT`, the exit code the default handler ends with.
 const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
 
@@ -41,6 +45,11 @@ pub(crate) fn deliver() -> bool {
     true
 }
 
+/// Events so far of a pseudo console, or of the host terminal.
+fn events(console: Option<&PseudoConsole>) -> u64 {
+    console.map_or_else(|| EVENTS.load(Ordering::Acquire), PseudoConsole::events)
+}
+
 /// Counts its process in [`LISTENERS`] while it lives.
 #[derive(Debug)]
 struct Listening;
@@ -58,9 +67,10 @@ impl Drop for Listening {
     }
 }
 
-/// One Ctrl+C on its way through the handlers.
+/// One event on its way through the handlers.
 #[derive(Debug, Clone)]
 struct Run {
+    event: u64,
     /// The thread that runs a handler now.
     tid: u32,
     /// The handlers that come after it, the next one last.
@@ -70,13 +80,15 @@ struct Run {
 /// The Ctrl+C side of a process.
 #[derive(Debug, Clone)]
 pub struct CtrlState {
-    /// The process shares the host terminal.
+    /// The process has a terminal: `console`, or the host's.
     on_terminal: bool,
+    /// Its pseudo console, which counts its own events.
+    console: Option<Arc<PseudoConsole>>,
     /// `SetConsoleCtrlHandler(NULL, TRUE)`; children inherit it.
     ignored: bool,
     /// Oldest first.
     handlers: Vec<u64>,
-    /// [`EVENTS`] as of the last [`poll`].
+    /// [`Self::events`] as of the last [`poll`].
     seen: u64,
     runs: Vec<Run>,
     listening: Option<Arc<Listening>>,
@@ -86,6 +98,7 @@ impl Default for CtrlState {
     fn default() -> Self {
         Self {
             on_terminal: false,
+            console: None,
             ignored: false,
             handlers: Vec::new(),
             seen: EVENTS.load(Ordering::Acquire),
@@ -103,12 +116,44 @@ impl CtrlState {
         self.update_listening();
     }
 
+    /// Connect the process to a pseudo console.
+    pub(crate) fn join_pseudo_console(&mut self, console: &Arc<PseudoConsole>) {
+        self.on_terminal = true;
+        self.seen = console.events();
+        if console.is_closed() {
+            self.seen = self.seen.wrapping_sub(1);
+        }
+        self.console = Some(Arc::clone(console));
+        self.update_listening();
+    }
+
+    pub(crate) fn leave_pseudo_console(&mut self) {
+        if self.console.take().is_some() {
+            self.on_terminal = false;
+            self.seen = self.events();
+        }
+    }
+
+    pub(crate) fn pseudo_console(&self) -> Option<Arc<PseudoConsole>> {
+        self.console.clone()
+    }
+
+    /// Events of its console so far.
+    fn events(&self) -> u64 {
+        events(self.console.as_deref())
+    }
+
     pub(crate) fn on_terminal(&self) -> bool {
         self.on_terminal
     }
 
     pub(crate) fn ignored(&self) -> bool {
         self.ignored
+    }
+
+    /// Whether an event is still with a handler.
+    pub(crate) fn is_running(&self) -> bool {
+        !self.runs.is_empty()
     }
 
     /// Whether `tid` runs a handler, so that its end matters to [`poll`].
@@ -120,11 +165,13 @@ impl CtrlState {
     pub(crate) fn watch(&self) -> Watch {
         Watch {
             seen: self.on_terminal.then_some(self.seen),
+            console: self.console.clone(),
         }
     }
 
     fn update_listening(&mut self) {
-        let listens = self.on_terminal && (self.ignored || !self.handlers.is_empty());
+        let on_host = self.on_terminal && self.console.is_none();
+        let listens = on_host && (self.ignored || !self.handlers.is_empty());
         if !listens {
             self.listening = None;
         } else if self.listening.is_none() {
@@ -134,16 +181,17 @@ impl CtrlState {
 }
 
 /// See [`CtrlState::watch`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Watch {
     seen: Option<u64>,
+    console: Option<Arc<PseudoConsole>>,
 }
 
 impl Watch {
     /// A Ctrl+C this process has not handled yet, or the end of the run.
-    pub(crate) fn fired(self) -> bool {
+    pub(crate) fn fired(&self) -> bool {
         self.seen
-            .is_some_and(|seen| seen != EVENTS.load(Ordering::Acquire))
+            .is_some_and(|seen| seen != events(self.console.as_deref()))
             || super::session_stop_pending()
     }
 }
@@ -174,22 +222,37 @@ pub(crate) fn handle_set_console_ctrl_handler(
 /// Start the handlers for a Ctrl+C that arrived, and go on with those that have
 /// answered. Two compares when there is nothing to do.
 pub(crate) fn poll(engine: &mut dyn CpuEngine, state: &mut WinApiState) {
-    let events = EVENTS.load(Ordering::Acquire);
     let ctrl = &mut state.process.ctrl;
+    let events = ctrl.events();
     if ctrl.seen == events && ctrl.runs.is_empty() {
         return;
     }
-    TAKEN.store(events, Ordering::Release);
+    let closed = match &ctrl.console {
+        Some(console) => console.is_closed(),
+        None => {
+            TAKEN.store(events, Ordering::Release);
+            false
+        }
+    };
     let runs = std::mem::take(&mut ctrl.runs);
     // Presses since the last look count as one.
-    if std::mem::replace(&mut ctrl.seen, events) != events && ctrl.on_terminal && !ctrl.ignored {
+    if std::mem::replace(&mut ctrl.seen, events) != events
+        && ctrl.on_terminal
+        && (closed || !ctrl.ignored)
+    {
         let handlers = ctrl.handlers.clone();
-        call_next(engine, state, handlers);
+        let event = if closed {
+            CTRL_CLOSE_EVENT
+        } else {
+            CTRL_C_EVENT
+        };
+        call_next(engine, state, event, handlers);
     }
     for run in runs {
         match take_answer(state, run.tid) {
             None => state.process.ctrl.runs.push(run),
-            Some(0) => call_next(engine, state, run.left),
+            Some(0) => call_next(engine, state, run.event, run.left),
+            Some(_) if run.event == CTRL_CLOSE_EVENT => default_handler(engine, state),
             Some(_) => {}
         }
     }
@@ -214,12 +277,18 @@ fn take_answer(state: &mut WinApiState, tid: u32) -> Option<u32> {
 }
 
 /// Call the last of `handlers`, or end the process when there is none left.
-fn call_next(engine: &mut dyn CpuEngine, state: &mut WinApiState, mut handlers: Vec<u64>) {
+fn call_next(
+    engine: &mut dyn CpuEngine,
+    state: &mut WinApiState,
+    event: u64,
+    mut handlers: Vec<u64>,
+) {
     let Some(handler) = handlers.pop() else {
         return default_handler(engine, state);
     };
-    if let Some(tid) = start_thread(engine, state, handler, CTRL_C_EVENT) {
+    if let Some(tid) = start_thread(engine, state, handler, event) {
         state.process.ctrl.runs.push(Run {
+            event,
             tid,
             left: handlers,
         });

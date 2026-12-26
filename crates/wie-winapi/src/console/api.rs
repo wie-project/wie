@@ -16,6 +16,7 @@ use anyhow::Context;
 
 use crate::HandlerContext;
 use crate::capability::{ConsoleAccess, ConsoleCall};
+use crate::console::line_edit::Request;
 use crate::console::stdin::{self, HostInput};
 use crate::console::{
     self, CP_OEM_437, CP_UTF8, CP_WINDOWS_1252, ConsoleState, PRIMARY_BUFFER_HANDLE,
@@ -28,6 +29,7 @@ use crate::kernel32::{
     STD_ERROR_HANDLE_ID, STD_INPUT_HANDLE_ID, STD_OUTPUT_HANDLE_ID, WinApiHandlerResult, low_u32,
     read_guest_utf16_lossy, ret_bool_true, ret_u64, write_guest_u32,
 };
+use crate::win64_args::arg;
 
 /// `ERROR_INVALID_HANDLE` — returned for console calls on a non-console handle.
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -105,7 +107,7 @@ pub fn handle_get_console_mode(cx: &mut ConsoleCall<'_>) -> Result<WinApiHandler
         return ret_invalid_handle(cx, "GetConsoleMode");
     }
     let mode = if handle == FAKE_STDIN_HANDLE {
-        cx.state.console().input_mode
+        cx.state.console().input_mode()
     } else if let Some(buffer) = buffer_handle_for(cx.state.console(), handle) {
         cx.state.console().output_mode(buffer)
     } else {
@@ -131,12 +133,15 @@ pub fn handle_set_console_mode(cx: &mut ConsoleCall<'_>) -> Result<WinApiHandler
                 .set_process_last_error(crate::kernel32::ERROR_INVALID_PARAMETER);
             return ret_u64(cx.engine, 0, "SetConsoleMode");
         }
-        let prev_mode = cx.state.console().input_mode;
-        cx.state.console().input_mode = requested;
+        let prev_mode = cx.state.console().input_mode();
+        cx.state.console().set_input_mode(requested);
         apply_input_mode_to_host(cx.state.console());
         // Toggle xterm mouse reporting when the guest changes ENABLE_MOUSE_INPUT
         if (prev_mode ^ requested) & console::ENABLE_MOUSE_INPUT != 0 {
-            crate::console::pump::set_mouse_reporting(requested & console::ENABLE_MOUSE_INPUT != 0);
+            crate::console::pump::set_mouse_reporting(
+                cx.state.console(),
+                requested & console::ENABLE_MOUSE_INPUT != 0,
+            );
         }
         return ret_bool_true(cx.engine, "SetConsoleMode");
     }
@@ -160,15 +165,18 @@ pub fn handle_set_console_mode(cx: &mut ConsoleCall<'_>) -> Result<WinApiHandler
 /// `ENABLE_PROCESSED_INPUT` decides whether Ctrl+C stays a signal or arrives as
 /// a key event.
 pub fn apply_input_mode_to_host(state: &ConsoleState) {
-    let line_mode = state.input_mode & console::ENABLE_LINE_INPUT != 0;
-    let echo = state.input_mode & console::ENABLE_ECHO_INPUT != 0;
+    if state.pty.is_some() {
+        return;
+    }
+    let line_mode = state.input_mode() & console::ENABLE_LINE_INPUT != 0;
+    let echo = state.input_mode() & console::ENABLE_ECHO_INPUT != 0;
     if line_mode && echo {
         // Cooked mode is applied by the next line read instead. Wine's `_getch`
         // flips the mode around every key, and keys typed in between must not
         // echo over the guest's screen.
         return;
     }
-    let processed = state.input_mode & console::ENABLE_PROCESSED_INPUT != 0;
+    let processed = state.input_mode() & console::ENABLE_PROCESSED_INPUT != 0;
     host_term::enter_raw(processed);
 }
 
@@ -211,14 +219,15 @@ pub fn handle_get_console_screen_buffer_info(
     };
     // Adopt any terminal resize that happened since the last call, so a guest
     // that sizes its playfield from this struct tracks the real window.
-    let _ = cx.state.console().sync_window_size();
+    cx.state.console().sync_window_size();
+    let shared_cursor = cx.state.console().pty.as_ref().map(|pty| pty.cursor());
 
     let Some(buffer) = cx.state.console().buffer(buffer_handle) else {
         return ret_invalid_handle(cx, "GetConsoleScreenBufferInfo");
     };
     let columns = buffer.width;
     let rows = buffer.height;
-    let cursor = buffer.cursor;
+    let cursor = shared_cursor.unwrap_or(buffer.cursor);
     let attributes = buffer.attributes;
 
     // CONSOLE_SCREEN_BUFFER_INFO is 22 bytes; pad to 24 so short stacks stay safe.
@@ -339,6 +348,11 @@ fn emit_console_text(cx: &mut ConsoleCall<'_>, handle: u64, units: &[u16]) {
             .extend_from_slice(String::from_utf16_lossy(units).as_bytes());
     }
     console.needs_flush = true;
+    if console.pty.is_some() {
+        // The terminal draws frames itself, and the other programs of the
+        // console write to it too.
+        console.flush_stream_output();
+    }
 }
 
 #[cfg(unix)]
@@ -577,16 +591,56 @@ fn read_console(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandle
     // handle stay in step — a program may mix them across its lifetime.
     if cx.state.stdin_available() == 0 {
         cx.state.flush_console();
+        let console = cx.state.console();
+        // The host terminal's reads are by the line whatever the mode.
+        let raw = console.pty.is_some() && console.input_mode() & console::ENABLE_LINE_INPUT == 0;
+        let control_va = arg(cx.engine, 4)?;
+        let request = if wide && control_va != 0 {
+            read_control(cx.engine, control_va, buffer_va, capacity)?
+        } else {
+            Request::default()
+        };
         return stdin::refill(
             ctx,
-            false,
+            raw,
+            request,
             if wide { after_refill_w } else { after_refill_a },
         );
     }
     take_console_chars(ctx, wide)
 }
 
+/// `CONSOLE_READCONSOLE_CONTROL`: `ULONG nLength, nInitialChars,
+/// dwCtrlWakeupMask, dwControlKeyState`. The initial characters are in the
+/// caller's buffer.
+fn read_control(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    control_va: u64,
+    buffer_va: u64,
+    capacity: u32,
+) -> Result<Request> {
+    let mut control = [0_u8; 12];
+    engine.mem_read(control_va, &mut control)?;
+    let (fields, _) = control.as_chunks::<4>();
+    let field = |at: usize| fields.get(at).map_or(0, |bytes| u32::from_le_bytes(*bytes));
+    let initial = usize::try_from(field(1).min(capacity))?;
+    let mut bytes = vec![0_u8; initial.saturating_mul(2)];
+    engine.mem_read(buffer_va, &mut bytes)?;
+    let (units, _) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = units.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+    Ok(Request {
+        initial: String::from_utf16_lossy(&units),
+        wakeup: field(2),
+        ..Request::default()
+    })
+}
+
 fn after_refill_w(ctx: &mut HandlerContext<'_>, input: HostInput) -> Result<WinApiHandlerResult> {
+    let control_va = arg(ctx.engine, 4)?;
+    if control_va != 0 {
+        let keys = ctx.state.console().control_keys;
+        write_guest_u32(ctx.engine, control_va.wrapping_add(12), keys)?;
+    }
     after_refill(ctx, &input, true)
 }
 
@@ -624,13 +678,22 @@ fn take_console_chars(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApi
     )?;
     let capacity_usize = usize::try_from(capacity).unwrap_or(0);
     let read_va = cx.engine.read_r9().context("ReadConsole R9")?;
-    let chunk = cx.state.stdin_take(capacity_usize);
 
     let written = if wide {
-        let units = codepage::decode_to_units(cx.state.console().input_code_page, &chunk);
-        let units = units.get(..units.len().min(capacity_usize)).unwrap_or(&[]);
+        let mut units: Vec<u16> = Vec::new();
+        // Whole characters: the terminal's text is UTF-8.
+        while units.len() < capacity_usize {
+            let mut character = cx.state.stdin_take(1);
+            let Some(&first) = character.first() else {
+                break;
+            };
+            let more = console::input::utf8_width(first).saturating_sub(1);
+            character.extend(cx.state.stdin_take(more));
+            units.extend(String::from_utf8_lossy(&character).encode_utf16());
+        }
+        units.truncate(capacity_usize);
         let mut bytes = Vec::with_capacity(units.len().saturating_mul(2));
-        for unit in units {
+        for unit in &units {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
         cx.engine
@@ -638,6 +701,7 @@ fn take_console_chars(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApi
             .context("ReadConsoleW guest buffer")?;
         u32::try_from(units.len()).unwrap_or(0)
     } else {
+        let chunk = cx.state.stdin_take(capacity_usize);
         cx.engine
             .mem_write(buffer_va, &chunk)
             .context("ReadConsoleA guest buffer")?;
@@ -702,6 +766,29 @@ pub fn handle_set_console_output_cp(cx: &mut ConsoleCall<'_>) -> Result<WinApiHa
     ret_bool_true(cx.engine, "SetConsoleOutputCP")
 }
 
+/// `GetCurrentConsoleFontEx(hConsoleOutput, bMaximumWindow, lpConsoleCurrentFontEx)`:
+/// the TrueType font a new Windows console has. The host's terminal draws the
+/// text, in a font of its own.
+pub fn handle_get_current_console_font_ex(cx: &mut ConsoleCall<'_>) -> Result<WinApiHandlerResult> {
+    /// `sizeof(CONSOLE_FONT_INFOEX)`: `cbSize`, `nFont`, `dwFontSize`,
+    /// `FontFamily`, `FontWeight`, `FaceName[32]`.
+    const SIZE: u32 = 84;
+    /// `TMPF_TRUETYPE | TMPF_VECTOR | FF_MODERN`.
+    const FAMILY: u32 = 0x36;
+    const WEIGHT: u32 = 400;
+    let info_va = cx.engine.read_r8()?;
+    let mut info = Vec::new();
+    for field in [SIZE, 0, 16 << 16 | 8, FAMILY, WEIGHT] {
+        info.extend_from_slice(&field.to_le_bytes());
+    }
+    info.extend("Consolas\0".encode_utf16().flat_map(u16::to_le_bytes));
+    info.resize(usize::try_from(SIZE)?, 0);
+    cx.engine
+        .mem_write(info_va, &info)
+        .context("failed to write CONSOLE_FONT_INFOEX")?;
+    ret_bool_true(cx.engine, "GetCurrentConsoleFontEx")
+}
+
 /// `SetConsoleTitleA` / `SetConsoleTitleW`.
 ///
 /// Forwarded to the terminal as `OSC 2` so the window title actually changes,
@@ -726,10 +813,9 @@ fn set_console_title(cx: &mut ConsoleCall<'_>, wide: bool) -> Result<WinApiHandl
     // Strip control characters: an OSC string is terminated by BEL, so a title
     // containing one would leave the rest of the sequence on screen as text.
     let sanitised: String = title.chars().filter(|ch| !ch.is_control()).collect();
-    if host_term::is_tty() {
-        host_term::write_stdout(format!("\u{1b}]2;{sanitised}\u{7}").as_bytes());
-    }
-    cx.state.console().title = title;
+    let console = cx.state.console();
+    console.write_sequence(&format!("\u{1b}]2;{sanitised}\u{7}"));
+    console.title = title;
     ret_bool_true(cx.engine, api)
 }
 
@@ -801,19 +887,6 @@ pub fn handle_alloc_console(cx: &mut ConsoleCall<'_>) -> Result<WinApiHandlerRes
     ret_bool_true(cx.engine, "AllocConsole")
 }
 
-/// `FreeConsole` — detaching would orphan the terminal WIE itself runs on, so
-/// this reports success and keeps the console attached.
-pub fn handle_free_console(cx: &mut ConsoleCall<'_>) -> Result<WinApiHandlerResult> {
-    ret_bool_true(cx.engine, "FreeConsole")
-}
-
-/// `AttachConsole` — succeeds for `ATTACH_PARENT_PROCESS` and the emulated PID,
-/// which is the only console that exists.
-pub fn handle_attach_console(cx: &mut ConsoleCall<'_>) -> Result<WinApiHandlerResult> {
-    let _pid = cx.engine.read_rcx().context("AttachConsole RCX")?;
-    ret_bool_true(cx.engine, "AttachConsole")
-}
-
 /// `GetConsoleWindow` — a non-NULL pseudo-`HWND`.
 ///
 /// Returning NULL would tell the guest it has no console at all, which sends
@@ -830,7 +903,7 @@ pub fn handle_get_largest_console_window_size(
         .engine
         .read_rcx()
         .context("GetLargestConsoleWindowSize RCX")?;
-    let (columns, rows) = host_term::window_size();
+    let (columns, rows) = cx.state.console().window_size();
     let packed = console::Coord::new(
         i16::try_from(columns).unwrap_or(i16::MAX),
         i16::try_from(rows).unwrap_or(i16::MAX),
