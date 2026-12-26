@@ -19,6 +19,7 @@
 //!   `IAudioClient::Start` starts the host device and every
 //!   `IAudioRenderClient::ReleaseBuffer` hands its frames to the same sink.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -30,8 +31,9 @@ use crate::audio_out::{
 use crate::fake_va::HostComIface;
 use crate::guest_memory::{read_bytes, read_u32, write_bytes, write_u16, write_u32, write_u64};
 use crate::host_com::{IID_ICLASSFACTORY, IID_IUNKNOWN, alloc_host_com_object, parse_com_slot};
+use crate::sync_obj::EventObject;
 use crate::win64_args::arg;
-use crate::{HandlerContext, WinApiHandlerResult};
+use crate::{HandlerContext, KernelObject, WinApiHandlerResult};
 
 const S_OK: u64 = 0;
 const S_FALSE: u64 = 1;
@@ -145,6 +147,8 @@ struct WasapiClient {
     bits_per_sample: u16,
     started: bool,
     event_handle: u64,
+    /// Keeps the thread that sets `event_handle` going, while the stream plays.
+    pulse: Option<Arc<()>>,
     render_buf_va: u64,
     frames_rendered: u64,
     /// Frames written and not played yet, as of `counted_at`.
@@ -174,6 +178,29 @@ impl WasapiClient {
         }
         self.queued_frames
     }
+}
+
+/// Set `event` once per 10 ms device period, from one period after `started`,
+/// until the returned token or the event is dropped.
+fn pulse(event: &Arc<EventObject>, started: Instant) -> std::io::Result<Arc<()>> {
+    let token = Arc::new(());
+    let (playing, event) = (Arc::downgrade(&token), Arc::downgrade(event));
+    drop(
+        std::thread::Builder::new()
+            .name("wie-audio-pulse".into())
+            .spawn(move || {
+                let mut due = started;
+                loop {
+                    due += Duration::from_millis(10);
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    let (Some(_), Some(event)) = (playing.upgrade(), event.upgrade()) else {
+                        return;
+                    };
+                    event.set();
+                }
+            })?,
+    );
+    Ok(token)
 }
 
 /// Live handle and COM object tables for `avrt.dll`, `mmdevapi.dll`,
@@ -1284,6 +1311,7 @@ fn dispatch_mmdev_device(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
                     bits_per_sample: DEFAULT_BITS_PER_SAMPLE,
                     started: false,
                     event_handle: 0,
+                    pulse: None,
                     render_buf_va: 0,
                     frames_rendered: 0,
                     queued_frames: 0,
@@ -1643,9 +1671,25 @@ fn dispatch_audio_client(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
         }
         // 10: Start
         10 => {
-            if let Some(c) = ctx.state.audio().wasapi_clients.get_mut(&this) {
-                let _ = c.padding(Instant::now());
+            let now = Instant::now();
+            let handle = ctx.state.audio().wasapi_clients.get_mut(&this).map(|c| {
+                let _ = c.padding(now);
                 c.started = true;
+                c.event_handle
+            });
+            if let Some(KernelObject::Event(event)) =
+                handle.and_then(|handle| ctx.state.kernel.sync.object(handle))
+            {
+                let token = match pulse(event, now) {
+                    Ok(token) => token,
+                    Err(error) => {
+                        tracing::warn!(%error, "IAudioClient::Start: no thread for the event");
+                        return ctx.finish(E_OUTOFMEMORY);
+                    }
+                };
+                if let Some(c) = ctx.state.audio().wasapi_clients.get_mut(&this) {
+                    c.pulse = Some(token);
+                }
             }
             // The guest has said "play": open the host device now rather than
             // on the first released buffer, so the first buffer is not late.
@@ -1657,6 +1701,7 @@ fn dispatch_audio_client(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
             if let Some(c) = ctx.state.audio().wasapi_clients.get_mut(&this) {
                 let _ = c.padding(Instant::now());
                 c.started = false;
+                c.pulse = None;
             }
             ctx.finish(S_OK)
         }
@@ -1664,6 +1709,7 @@ fn dispatch_audio_client(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
         12 => {
             if let Some(c) = ctx.state.audio().wasapi_clients.get_mut(&this) {
                 c.started = false;
+                c.pulse = None;
                 c.frames_rendered = 0;
                 c.queued_frames = 0;
             }

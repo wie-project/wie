@@ -295,6 +295,10 @@ fn test_wasapi_release_buffer_plays_through_the_host_sink() {
     );
     let render = read_guest_u64(&mut engine, 0x5040);
 
+    // SetEventHandle(event): set for each period, until Stop.
+    let (handle, event) = state.kernel.sync.register_event(false, false);
+    write_regs(&mut engine, client, handle, 0, 0, 0);
+    let _ = dispatch_audio(&mut engine, &mut state, "IAudioClient::Slot13");
     write_regs(&mut engine, client, 0, 0, 0, 0);
     assert_eq!(
         dispatch_audio(&mut engine, &mut state, "IAudioClient::Slot10"),
@@ -333,6 +337,21 @@ fn test_wasapi_release_buffer_plays_through_the_host_sink() {
         0x8889_0006,
         "AUDCLNT_E_BUFFER_TOO_LARGE"
     );
+
+    let tick = std::time::Duration::from_millis(5);
+    for _ in 0..2 {
+        let set = (0..400).any(|_| {
+            std::thread::sleep(tick);
+            event.try_wait()
+        });
+        assert!(set, "a period ends every 10 ms");
+    }
+    write_regs(&mut engine, client, 0, 0, 0, 0);
+    let _ = dispatch_audio(&mut engine, &mut state, "IAudioClient::Slot11");
+    std::thread::sleep(tick * 4);
+    event.reset();
+    std::thread::sleep(tick * 4);
+    assert!(!event.is_signaled(), "Stop ends the periods");
 
     let captured = state.audio().sink().drain_capture();
     assert_eq!(
