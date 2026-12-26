@@ -2233,3 +2233,112 @@ fn a_view_format_from_the_backbuffer_family_still_binds_a_pipeline() {
     );
     fixture.state.d3d11().restore_renderer(renderer);
 }
+
+/// Map a dynamic buffer, write `contents` at `at`, and unmap it; the block.
+fn write_dynamic(fixture: &mut Fixture, buffer: u64, map: u64, at: u64, contents: &[u8]) -> u64 {
+    let context = fixture.read_u64(SCRATCH + 16);
+    let out = SCRATCH + 0x600;
+    let status = fixture.call("ID3D11_0101::Slot014", &[context, buffer, 0, map, 0, out]);
+    assert_eq!(status, S_OK, "Map must succeed");
+    let block = fixture.read_u64(out);
+    fixture
+        .engine
+        .mem_write(block + at, contents)
+        .expect("write through the mapped pointer");
+    fixture.call("ID3D11_0101::Slot015", &[context, buffer, 0]);
+    block
+}
+
+/// A draw copies the bytes it reads out of a mapped dynamic buffer, a map that
+/// does not overwrite adds to them, and a copy sees all of them.
+#[test]
+fn a_dynamic_buffer_gives_each_command_the_bytes_it_reads() {
+    const STRIDE: u64 = 32;
+    let element = |offset| TexcoordElement {
+        format: FORMAT_R32G32B32A32_FLOAT,
+        slot: 0,
+        offset,
+    };
+    let mut fixture = draw_texcoord_layout(&[element(0), element(16)], &[32]);
+    let context = fixture.read_u64(SCRATCH + 16);
+    let buffer = fixture.create_buffer(1 << 10, 1, None);
+    fixture
+        .state
+        .d3d11()
+        .resource_mut(buffer)
+        .expect("the buffer record")
+        .usage = 2;
+    let (discard, no_overwrite) = (4, 5);
+    let block = write_dynamic(&mut fixture, buffer, discard, 0, &[7; 96]);
+    let list = SCRATCH + 0xF00;
+    fixture.write_u64(list + 0x20, buffer);
+    fixture.write_u32(list, 32);
+    fixture.write_u32(list + 0x10, 0);
+    fixture.call(
+        "ID3D11_0101::Slot018",
+        &[context, 0, 1, list + 0x20, list, list + 0x10],
+    );
+    fixture.call("ID3D11_0101::Slot013", &[context, 3, 0]);
+    let copied = |fixture: &mut Fixture| {
+        let record = fixture.state.d3d11().resource(buffer);
+        record.expect("the buffer record").block.copied.clone()
+    };
+    let has_gpu = crate::gpu::gpu_device_created();
+    if has_gpu {
+        assert_eq!(copied(&mut fixture), 0..96, "three vertices are read");
+    }
+    let again = write_dynamic(&mut fixture, buffer, no_overwrite, STRIDE * 8, &[9; 96]);
+    assert_eq!(again, block, "the maps share one block");
+    fixture.call("ID3D11_0101::Slot013", &[context, 3, 8]);
+    if has_gpu {
+        assert_eq!(copied(&mut fixture), 256..352, "vertices 8 to 10 are read");
+    }
+
+    let whole = fixture.create_buffer(1 << 10, 0, None);
+    fixture.call("ID3D11_0101::Slot047", &[context, whole, buffer]);
+    let bytes = &fixture
+        .state
+        .d3d11()
+        .resource(whole)
+        .expect("the copy")
+        .bytes;
+    assert_eq!(bytes[..96], [7; 96], "the discard's bytes are kept");
+    assert_eq!(bytes[256..352], [9; 96], "beside the later ones");
+}
+
+/// The 11.1 blend state differs from the base one by the logic-op fields:
+/// the same state in both forms reads the same, and a logic op is refused.
+#[test]
+fn a_blend_state_of_11_1_is_read_with_its_own_layout() {
+    let mut fixture = Fixture::new();
+    let (device, _) = fixture.create_device();
+    let (base, extended) = (SCRATCH + 0x200, SCRATCH + 0x400);
+    // Enabled: source alpha, inverse source alpha, add; alpha one, zero, add.
+    let blend = [1, 5, 6, 1, 2, 1, 1];
+    for (at, words) in [
+        (base, [&blend[..], &[0xF]].concat()),
+        (extended, [&[1, 0], &blend[1..], &[4, 0xF]].concat()),
+    ] {
+        for (index, word) in (0u64..).zip([0, 0].into_iter().chain(words)) {
+            fixture.write_u32(at + index * 4, word);
+        }
+    }
+    let out = SCRATCH + 0x18;
+    let status = fixture.call("ID3D11_0100::Slot020", &[device, base, out]);
+    assert_eq!(status, 0);
+    let expected = fixture.read_u64(out);
+    let status = fixture.call("ID3D11_0100::Slot045", &[device, extended, out]);
+    assert_eq!(status, 0);
+    let made = fixture.read_u64(out);
+    let states = fixture.state.d3d11();
+    let expected = states.state(expected).map(|state| format!("{state:?}"));
+    assert!(expected.is_some());
+    assert_eq!(
+        states.state(made).map(|state| format!("{state:?}")),
+        expected
+    );
+
+    fixture.write_u32(extended + 12, 1); // LogicOpEnable
+    let status = fixture.call("ID3D11_0100::Slot045", &[device, extended, out]);
+    assert_eq!(status, 0x8007_0057);
+}
