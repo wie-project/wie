@@ -25,6 +25,7 @@ impl WinMsg {
     }
 
     // ── Handled WM_* values (winuser.h) — the only place the literals live ──
+    pub const WM_NULL: Self = Self(0x0000);
     pub const WM_CREATE: Self = Self(0x0001);
     pub const WM_DESTROY: Self = Self(0x0002);
     pub const WM_MOVE: Self = Self(0x0003);
@@ -65,6 +66,8 @@ impl WinMsg {
     pub const WM_SYSDEADCHAR: Self = Self(0x0107);
     pub const WM_INITDIALOG: Self = Self(0x0110);
     pub const WM_COMMAND: Self = Self(0x0111);
+    pub const WM_INITMENU: Self = Self(0x0116);
+    pub const WM_INITMENUPOPUP: Self = Self(0x0117);
     pub const WM_SYSCOMMAND: Self = Self(0x0112);
     pub const WM_TIMER: Self = Self(0x0113);
     /// Horizontal scroll-bar notification (wParam = SB_* code in the low word).
