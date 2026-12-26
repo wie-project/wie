@@ -65,7 +65,9 @@ pub enum ScriptWindow {
 pub enum WieEvent {
     /// A frame was published and the wake callback fired. `published_at` is
     /// the wake timestamp — the event loop measures wake→redraw latency.
-    Frame { published_at: Instant },
+    Frame {
+        published_at: Instant,
+    },
     GuestExited {
         #[allow(dead_code)]
         code: i32,
@@ -79,7 +81,10 @@ pub enum WieEvent {
     /// error, so the CLI exits non-zero instead of reporting success.
     GuestFailed(String),
     /// Something about a process the guest started.
-    Child { pid: u32, event: ChildEvent },
+    Child {
+        pid: u32,
+        event: ChildEvent,
+    },
     /// An input-script step that acts on the main host window itself.
     ScriptWindow(ScriptWindow),
     /// The user wants to quit: ⌘Q, the Dock, a logout.
@@ -1577,6 +1582,8 @@ pub fn run_gui_windowed(
     };
     #[cfg(target_os = "macos")]
     chrome::set_app_name(&identity.name);
+    #[cfg(target_os = "macos")]
+    crate::gui::clipboard::connect();
     let event_loop = EventLoop::<WieEvent>::with_user_event()
         .build()
         .context("build event loop")?;
@@ -1734,13 +1741,7 @@ pub fn run_gui_windowed(
 
     // Windows are created lazily when frames arrive (in user_event):
     // reconciliation creates a winit window per guest top-level.
-    let mut root = WieApp::new(
-        handle,
-        window_slots,
-        identity,
-        desktop,
-        scripted,
-    );
+    let mut root = WieApp::new(handle, window_slots, identity, desktop, scripted);
     root.capture = capture;
     let mut app = GuestApps::new(root, front, proxy);
 
@@ -1770,8 +1771,8 @@ mod tests {
 
     use super::{
         OCCLUDED_RETRY_MAX, OCCLUDED_RETRY_MS, PARKED_RETRY_MS, WHEEL_DELTA,
-        native_dialog::{default_button, message_box_buttons}, retry_delay, should_rebuild_menu_bar, wheel_steps,
-        window_attributes,
+        native_dialog::{default_button, message_box_buttons},
+        retry_delay, should_rebuild_menu_bar, wheel_steps, window_attributes,
     };
 
     /// The first sync must install the bar **even with no guest menu**: the host's
