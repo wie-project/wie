@@ -54,22 +54,57 @@ const GCC_ADJUSTED_PTR_FROM_UNWIND_HDR: u64 = 8;
 /// this libstdc++ (`__cxa_throw` uses `lea -0x40(%object)` for the header).
 const GCC_OBJECT_FROM_UNWIND_HDR: u64 = 0x40;
 
+/// A frame whose own handler has to be called to know what it does: WIE reads
+/// the tables of the C++ compilers itself, but not those of .NET's.
+#[derive(Debug, Clone, Copy)]
+pub struct HandlerFrame {
+    /// The handler, a `PEXCEPTION_ROUTINE`.
+    handler: u64,
+    /// Whether it takes part in the search, and whether in the unwind.
+    searches: bool,
+    unwinds: bool,
+    /// The rest is what its `DISPATCHER_CONTEXT` says.
+    handler_data_va: u64,
+    image_base: u64,
+    function_va: u64,
+    establisher: u64,
+    /// The frame, stopped where it called into the throw.
+    frame: UnwindContext,
+    /// The frame that called it.
+    caller: UnwindContext,
+}
+
 /// One step of the SEH continuation machine (guest-callable).
 #[derive(Debug, Clone)]
 pub enum SehStep {
-    /// Call a guest UnwindMap action with `RDX = establisher`.
-    Action { target: u64, establisher: u64 },
+    /// Call a guest UnwindMap action with `RDX = establisher`, or a destructor
+    /// with `RCX = object`.
+    Action {
+        target: u64,
+        establisher: u64,
+        object: Option<u64>,
+    },
     /// Call an MSVC catch funclet; on return, jump to RAX (continuation).
     MsvcCatch {
         handler: u64,
-        establisher: u64,
-        frame_rsp: u64,
-        gpr: [u64; 16],
-        xmm: [u128; 16],
+        /// The frame that catches, stopped where it called into the throw.
+        frame: UnwindContext,
         catch: MsvcCatch,
         exception_object: u64,
         image_base: u64,
         throw_info: u64,
+    },
+    /// Call a frame's own handler for the exception that unwinds past it.
+    Handler {
+        at: HandlerFrame,
+        throw: TebThrow,
+        /// Set for the frame the unwind stops at.
+        target: Option<UnwindTarget>,
+    },
+    /// The unwind reached its target: go on there.
+    Resume {
+        frame: UnwindContext,
+        target: UnwindTarget,
     },
     /// Direct transfer (Mingw / Itanium landing pad).
     Jump {
@@ -84,8 +119,15 @@ pub enum SehStep {
     },
 }
 
+/// Where `RtlUnwindEx` goes on, and what is in RAX there.
+#[derive(Debug, Clone, Copy)]
+pub struct UnwindTarget {
+    ip: u64,
+    return_value: u64,
+}
+
 /// In-progress SEH cleanup / catch sequence stored on [`WinApiState`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SehPending {
     /// Remaining steps (front = next).
     pub steps: Vec<SehStep>,
@@ -94,12 +136,58 @@ pub struct SehPending {
     /// FH4 continuation table of the running catch: a funclet RAX below 2
     /// indexes it rather than naming an address.
     pub catch_continuation: [u64; 2],
+    /// The frame the running catch belongs to, where it continues.
+    pub catch_frame: Option<UnwindContext>,
+    /// What the running catch caught, which `throw;` throws again.
+    pub caught: ThrowPayload,
+    /// The catch or handler call this sequence interrupted: code called from
+    /// either may throw and catch on its own.
+    pub outer: Option<Box<SehPending>>,
     /// After an Itanium cleanup landing pad, guest calls `_Unwind_Resume` /
     /// `RtlUnwindEx` — continue with the next pending step.
     pub expect_cleanup_resume: bool,
     /// A Wine TEB handler (see [`TebSearchState`]) is mid-call; `steps` is
     /// empty and [`continue_pending`] resumes the chain search instead.
     pub teb_handler_return: Option<TebSearchState>,
+    /// The frame that called `RtlUnwindEx`, when that is what this carries out.
+    /// Every step runs below it.
+    pub unwinding_from: Option<UnwindContext>,
+    /// RSP once the guest call in flight has returned to the trampoline, which
+    /// tells it from one that never will: a guest may resume elsewhere.
+    pub returns_at: u64,
+}
+
+impl SehPending {
+    /// Whether the guest call this waits for still runs once the stack is cut
+    /// back to `rsp`.
+    fn is_below(&self, engine: &mut dyn wie_cpu::CpuEngine, rsp: u64) -> bool {
+        let slot = self.returns_at.saturating_sub(8);
+        self.interrupted().is_some_and(|frame| rsp < frame.rsp)
+            && rsp <= slot
+            && read_arg_slot(engine, slot, 0) == Some(seh_continue_trampoline_va())
+    }
+
+    /// The frame a guest call this waits for was made on top of.
+    fn interrupted(&self) -> Option<UnwindContext> {
+        if let Some(teb) = &self.teb_handler_return {
+            return Some(new_ctx(teb.throw.address, teb.throw_rsp, &teb.throw_ctx));
+        }
+        self.catch_frame
+            .filter(|_frame| self.expect_catch_return)
+            .or(self.unwinding_from)
+    }
+
+    /// The innermost interrupted call that outlives cutting the stack to `rsp`.
+    fn outliving(self, engine: &mut dyn wie_cpu::CpuEngine, rsp: u64) -> Option<Box<Self>> {
+        let mut pending = Some(Box::new(self));
+        while let Some(call) = pending {
+            if call.is_below(engine, rsp) {
+                return Some(call);
+            }
+            pending = call.outer;
+        }
+        None
+    }
 }
 
 /// The first handle `AddVectoredExceptionHandler` issues.
@@ -122,17 +210,17 @@ pub struct VectoredHandler {
 
 /// The process's vectored exception handlers, in registration order.
 ///
-/// Recorded, never dispatched: a fault that no guest SEH frame claims ends the
-/// session with the `FAULT` dump (`wie_runtime::session`), and that dump is the
-/// diagnosis a registered handler would otherwise replace. The records exist so
-/// `RemoveVectoredExceptionHandler` answers about the handle it issued instead
-/// of accepting every value.
+/// Called before any frame's handler, as on Windows. .NET depends on it: a null
+/// reference in compiled managed code is an access violation its vectored
+/// handler turns into a `NullReferenceException`.
 #[derive(Debug, Clone)]
 pub struct VectoredHandlers {
     /// Registrations in the order they were added.
     pub entries: Vec<VectoredHandler>,
     /// The next handle to issue; a removed handle is never reissued.
     next_handle: u64,
+    /// `SetUnhandledExceptionFilter`'s filter, asked last; 0 for none.
+    pub unhandled_filter: u64,
 }
 
 impl Default for VectoredHandlers {
@@ -140,6 +228,7 @@ impl Default for VectoredHandlers {
         Self {
             entries: Vec::new(),
             next_handle: VECTORED_HANDLER_HANDLE_BASE,
+            unhandled_filter: 0,
         }
     }
 }
@@ -155,6 +244,14 @@ impl VectoredHandlers {
             first,
         });
         handle
+    }
+
+    /// The handlers in the order an exception visits them: the ones registered
+    /// as first, latest before earliest, then the others as they came.
+    fn call_order(&self) -> Vec<u64> {
+        let first = self.entries.iter().rev().filter(|entry| entry.first);
+        let last = self.entries.iter().filter(|entry| !entry.first);
+        first.chain(last).map(|entry| entry.handler).collect()
     }
 
     /// Remove the registration `handle` names; false when it was never issued.
@@ -275,6 +372,24 @@ fn read_raise_exception_payload(engine: &mut dyn wie_cpu::CpuEngine) -> Result<T
     Ok(ThrowPayload::default())
 }
 
+/// What a `throw;` throws: it raises with neither object nor `ThrowInfo`, and
+/// means the exception of the innermost catch block that runs.
+fn caught_again(state: &WinApiState, throw: &TebThrow) -> Option<ThrowPayload> {
+    let [_magic, object, throw_info, ..] = throw.parameters;
+    if throw.code != MSVC_EXCEPTION_CODE || object != 0 || throw_info != 0 {
+        return None;
+    }
+    let tid = state.kernel.threads.current_tid();
+    let mut pending = state.kernel.seh_pending.get(&tid);
+    while let Some(call) = pending {
+        if call.expect_catch_return {
+            return Some(call.caught);
+        }
+        pending = call.outer.as_deref();
+    }
+    None
+}
+
 fn read_arg_slot(engine: &mut dyn wie_cpu::CpuEngine, args_base: u64, index: u64) -> Option<u64> {
     if args_base == 0 {
         return None;
@@ -320,6 +435,7 @@ pub fn dispatch_exception_with_payload(
     let throw_rip = u64::from_le_bytes(ra_buf);
     let throw_rsp = rsp.saturating_add(8);
     let throw = read_raise_throw(engine, throw_rip)?;
+    let payload = caught_again(state, &throw).unwrap_or(payload);
 
     dispatch_through_teb_frames(engine, state, tctx, throw, throw_rsp, payload)
 }
@@ -396,6 +512,7 @@ pub fn continue_pending(
         .ok_or_else(|| anyhow::anyhow!("SEH continue trampoline with no pending work"))?;
 
     if let Some(teb) = pending.teb_handler_return.take() {
+        resume_outer(state, tid, pending.outer.take());
         return resume_teb_handler(engine, state, teb);
     }
 
@@ -421,9 +538,11 @@ pub fn continue_pending(
             cont = format_args!("{cont:#x}"),
             "seh catch funclet continuation"
         );
-        // RSP after catch ret is already the frame RSP (funclet epilogue + ret).
+        let frame_rsp = pending.catch_frame.map_or(0, |frame| frame.rsp);
+        engine.write_rsp(frame_rsp)?;
         engine.write_rip(cont)?;
         if pending.steps.is_empty() {
+            resume_outer(state, tid, pending.outer.take());
             return Ok(WinApiHandlerResult {
                 return_address: cont,
                 return_value: 0,
@@ -448,6 +567,13 @@ pub fn continue_pending(
     run_next_step(engine, state)
 }
 
+/// Put back the catch a finished sequence interrupted.
+fn resume_outer(state: &mut WinApiState, tid: u32, outer: Option<Box<SehPending>>) {
+    if let Some(outer) = outer {
+        drop(state.kernel.seh_pending.insert(tid, *outer));
+    }
+}
+
 /// True when a cleanup landing pad is in progress and `_Unwind_Resume`/`RtlUnwindEx`
 /// should drain the next [`SehPending`] step instead of a generic forced unwind.
 #[must_use]
@@ -469,8 +595,15 @@ pub fn forced_unwind_to(
     state: &mut WinApiState,
     target_ip: u64,
     target_frame_rsp: Option<u64>,
+    exception_record: u64,
     return_value: u64,
 ) -> Result<WinApiHandlerResult> {
+    if let Some(buffer) = crate::ntdll::rtl::longjump_buffer(engine, exception_record)
+        && let Some(result) =
+            crate::ntdll::rtl::resume_at_jump_buffer(engine, buffer, return_value)?
+    {
+        return Ok(result);
+    }
     // Wine's `__wine_rtl_unwind` unwinds its own TEB frame, not a native one:
     // the target is a member of the thread's `EXCEPTION_REGISTRATION_RECORD`
     // chain, so pop the chain to it and resume at the target IP instead of
@@ -500,41 +633,137 @@ pub fn forced_unwind_to(
     let start_rip = u64::from_le_bytes(ra_buf);
     let start_rsp = rsp.saturating_add(8);
 
-    let mut frame = new_ctx(start_rip, start_rsp, &tctx);
+    let throw = read_exception_record(engine, exception_record).unwrap_or(TebThrow {
+        code: STATUS_UNWIND,
+        address: start_rip,
+        ..TebThrow::default()
+    });
+    let caller = new_ctx(start_rip, start_rsp, &tctx);
+    let (frame, steps) = plan_forced_unwind(
+        engine,
+        state,
+        caller,
+        &throw,
+        target_frame_rsp,
+        UnwindTarget {
+            ip: target_ip,
+            return_value,
+        },
+    )?;
+    if steps.is_empty() {
+        return resume_unwound(
+            engine,
+            state,
+            &frame,
+            UnwindTarget {
+                ip: target_ip,
+                return_value,
+            },
+        );
+    }
+    let tid = state.kernel.threads.current_tid();
+    let outer = state.kernel.seh_pending.remove(&tid).map(Box::new);
+    let pending = SehPending {
+        steps,
+        outer,
+        unwinding_from: Some(caller),
+        ..SehPending::default()
+    };
+    drop(state.kernel.seh_pending.insert(tid, pending));
+    run_next_step(engine, state)
+}
+
+/// The frame an `RtlUnwindEx` ends in, and what to call on the way there.
+///
+/// shortcut: Mingw cleanup pads are left out; run them when a guest unwinds past
+/// such a frame with something other than a C++ exception.
+fn plan_forced_unwind(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &WinApiState,
+    caller: UnwindContext,
+    throw: &TebThrow,
+    target_frame: Option<u64>,
+    target: UnwindTarget,
+) -> Result<(UnwindContext, Vec<SehStep>)> {
+    let mut read = |va: u64, scratch: &mut [u8]| {
+        engine
+            .mem_read(va, scratch)
+            .map_err(|_e| exception::ReadError::Unmapped)
+    };
+    let mut steps = Vec::new();
+    let mut frame = caller;
+    let mut interrupted = state
+        .kernel
+        .seh_pending
+        .get(&state.kernel.threads.current_tid());
     for _ in 0..MAX_FRAMES {
-        if target_frame_rsp.is_some_and(|r| frame.rsp == r) {
+        if target_frame.is_some_and(|at| frame.rsp == at)
+            && exception::lookup_function_entry(&state.kernel.sync, frame.rip).is_none()
+        {
             break;
         }
-        let mut read = |va: u64, scratch: &mut [u8]| {
-            engine
-                .mem_read(va, scratch)
-                .map_err(|_e| exception::ReadError::Unmapped)
-        };
-        let (unwound, _) = unwind_one(&mut read, state, &frame)?;
+        let (unwound, handler_data) =
+            unwind_through_calls(&mut read, state, &mut frame, &mut interrupted)?;
+        if target_frame.is_some_and(|at| frame.rsp == at || unwound.establisher == at) {
+            if let Some(at) = unwound.handler.filter(|at| at.unwinds) {
+                steps.push(SehStep::Handler {
+                    at,
+                    throw: *throw,
+                    target: Some(target),
+                });
+            }
+            break;
+        }
         if unwound.ctx.rip == 0 {
             break;
         }
+        plan_frame_cleanup(
+            &mut read,
+            &mut steps,
+            &frame,
+            &unwound,
+            handler_data,
+            throw,
+            ThrowPayload::default(),
+        );
         frame = unwound.ctx;
-        if target_frame_rsp.is_some_and(|r| frame.rsp == r) {
-            break;
-        }
-        if target_ip != 0 && frame.rip == target_ip {
+        if target.ip != 0 && frame.rip == target.ip {
             break;
         }
     }
+    steps.retain(|step| !matches!(step, SehStep::Jump { .. }));
+    if !steps.is_empty() {
+        steps.push(SehStep::Resume { frame, target });
+    }
+    Ok((frame, steps))
+}
 
-    let mut final_ctx = tctx;
-    final_ctx.gpr = frame.gpr;
-    final_ctx.xmm = frame.xmm;
-    final_ctx.rip = if target_ip != 0 { target_ip } else { frame.rip };
-    final_ctx.gpr[4] = frame.rsp;
-    engine.restore_thread_context(&final_ctx);
-    engine.write_rip(final_ctx.rip)?;
+/// Go on in the frame an unwind ended in.
+fn resume_unwound(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    frame: &UnwindContext,
+    target: UnwindTarget,
+) -> Result<WinApiHandlerResult> {
+    let tid = state.kernel.threads.current_tid();
+    let outer = state
+        .kernel
+        .seh_pending
+        .remove(&tid)
+        .and_then(|pending| pending.outliving(engine, frame.rsp));
+    resume_outer(state, tid, outer);
+    let mut ctx = engine.snapshot_thread_context();
+    ctx.gpr = frame.gpr;
+    ctx.xmm = frame.xmm;
+    ctx.rip = if target.ip != 0 { target.ip } else { frame.rip };
+    ctx.gpr[4] = frame.rsp;
+    engine.restore_thread_context(&ctx);
+    engine.write_rip(ctx.rip)?;
     engine.write_rsp(frame.rsp)?;
-    engine.write_rax(return_value)?;
+    engine.write_rax(target.return_value)?;
     Ok(WinApiHandlerResult {
-        return_address: final_ctx.rip,
-        return_value,
+        return_address: ctx.rip,
+        return_value: target.return_value,
     })
 }
 
@@ -552,9 +781,17 @@ struct HandlerFound {
     switch_value: Option<u64>,
 }
 
+/// What the walk over the native frames found.
+struct NativeSearch {
+    /// The frame that catches, and the cleanups on the way there.
+    found: Option<(HandlerFound, Vec<SehStep>)>,
+    /// The frames before it whose own handler may still take the exception.
+    asked: Vec<HandlerFrame>,
+}
+
 /// Pass 1: walk the native frames and plan pass 2.
 ///
-/// `Ok(None)` is "no native frame claims it", which is *not* the end of the
+/// No frame `found` is "no native frame claims it", which is *not* the end of the
 /// search on Windows: a Wine TEB frame may still be waiting above the throw
 /// (see [`dispatch_through_teb_frames`]). Only the fall-through
 /// ([`finish_native`]) turns it into the unhandled-exception error.
@@ -562,16 +799,17 @@ fn search_and_plan_opt(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &WinApiState,
     tctx: &ThreadContext,
-    throw_rip: u64,
     throw_rsp: u64,
+    throw: &TebThrow,
     payload: ThrowPayload,
-) -> Result<Option<(HandlerFound, Vec<SehStep>)>> {
+) -> Result<NativeSearch> {
+    let mut asked: Vec<HandlerFrame> = Vec::new();
     let mut read = |va: u64, scratch: &mut [u8]| {
         engine
             .mem_read(va, scratch)
             .map_err(|_e| exception::ReadError::Unmapped)
     };
-    let mut frame = new_ctx(throw_rip, throw_rsp, tctx);
+    let mut frame = new_ctx(throw.address, throw_rsp, tctx);
     let mut action_steps: Vec<SehStep> = Vec::new();
     let thrown_typeinfo = if payload.gcc_throw {
         gcc_thrown_typeinfo_from_mem(&mut read, payload.exception_object)
@@ -579,13 +817,21 @@ fn search_and_plan_opt(
         None
     };
 
+    // The guest calls WIE made and waits for, innermost first. The stack goes on
+    // below them, in the frame each one interrupted.
+    let mut interrupted = state
+        .kernel
+        .seh_pending
+        .get(&state.kernel.threads.current_tid());
+
     for i in 0..MAX_FRAMES {
         tracing::debug!(
             frame = i,
             rip = format_args!("{:#x}", frame.rip),
             "seh search frame"
         );
-        let (unwound, handler_data) = unwind_one(&mut read, state, &frame)?;
+        let (unwound, handler_data) =
+            unwind_through_calls(&mut read, state, &mut frame, &mut interrupted)?;
 
         if let Some(hdata) = handler_data
             && let Some(resolved) = resolve_landing_pad(
@@ -619,8 +865,17 @@ fn search_and_plan_opt(
                     action_steps.push(SehStep::Action {
                         target: unwound.image_base.saturating_add(u64::from(a)),
                         establisher: frame.rsp,
+                        object: None,
                     });
                 }
+                push_fh4_unwind(
+                    &mut read,
+                    &mut action_steps,
+                    unwound.image_base,
+                    frame.rsp,
+                    msvc.fh4_unwind_map_rva,
+                    (msvc.state, msvc.try_low),
+                );
             }
 
             let handler = HandlerFound {
@@ -635,77 +890,198 @@ fn search_and_plan_opt(
                 image_base: unwound.image_base,
                 switch_value: resolved.switch_value,
             };
-            return Ok(Some((handler, action_steps)));
+            return Ok(NativeSearch {
+                found: Some((handler, action_steps)),
+                asked,
+            });
         }
 
-        // Intermediate frame: MSVC UnwindMap actions and/or Mingw cleanup pads.
-        if let Some(hdata) = handler_data {
-            let candidates = exception::language_data_candidates(
-                unwound.image_base,
-                unwound.unwind_va,
-                hdata,
-                unwound.exception_data_va,
-            );
-            let mut saw_msvc = false;
-            for &fi_va in &candidates {
-                if let Some(info) = msvc_eh::parse_func_info(&mut read, fi_va) {
-                    if let Some(st) =
-                        msvc_eh::state_for_ip(&mut read, unwound.image_base, &info, frame.rip)
-                    {
-                        let acts = msvc_eh::collect_unwind_actions(
-                            &mut read,
-                            unwound.image_base,
-                            info.unwind_map_rva,
-                            info.max_state,
-                            st,
-                            -1,
-                        );
-                        for a in acts {
-                            action_steps.push(SehStep::Action {
-                                target: unwound.image_base.saturating_add(u64::from(a)),
-                                establisher: frame.rsp,
-                            });
-                        }
-                    }
-                    saw_msvc = true;
-                    break;
-                }
-            }
-            if !saw_msvc {
-                // Mingw intermediate cleanup landing pad (action_index == 0).
-                let func_start = unwound.entry.begin_va(unwound.image_base);
-                for &lsda_va in &candidates {
-                    if let Some(c) = exception::find_cleanup_landing_pad(
-                        &mut read,
-                        lsda_va,
-                        unwound.image_base,
-                        func_start,
-                        frame.rip,
-                    ) {
-                        action_steps.push(SehStep::Jump {
-                            rip: c.landing_pad,
-                            rsp: frame.rsp,
-                            gpr: frame.gpr,
-                            xmm: frame.xmm,
-                            rax: if payload.exception_object != 0 {
-                                Some(payload.exception_object)
-                            } else {
-                                None
-                            },
-                            rdx: Some(0),
-                        });
-                        break;
-                    }
-                }
-            }
-        }
+        plan_frame_cleanup(
+            &mut read,
+            &mut action_steps,
+            &frame,
+            &unwound,
+            handler_data,
+            throw,
+            payload,
+        );
+        asked.extend(unwound.handler.filter(|at| at.searches));
 
         frame = unwound.ctx;
         if frame.rip == 0 || frame.rsp == 0 {
             break;
         }
     }
-    Ok(None)
+    Ok(NativeSearch { found: None, asked })
+}
+
+/// [`unwind_one`], also across the guest calls WIE made and waits for, innermost
+/// first in `interrupted`: the stack goes on below such a call in the frame it
+/// interrupted.
+fn unwind_through_calls(
+    read: &mut MemRead<'_>,
+    state: &WinApiState,
+    frame: &mut UnwindContext,
+    interrupted: &mut Option<&SehPending>,
+) -> Result<(Unwound, Option<u32>)> {
+    let (mut unwound, handler_data) = unwind_one(read, state, frame)?;
+    if unwound.ctx.rip != seh_continue_trampoline_va() {
+        return Ok((unwound, handler_data));
+    }
+    while let Some(call) = *interrupted {
+        *interrupted = call.outer.as_deref();
+        let Some(below) = call
+            .interrupted()
+            .filter(|_frame| call.returns_at == unwound.ctx.rsp)
+        else {
+            continue;
+        };
+        if call.expect_catch_return {
+            // A catch block is part of the function it belongs to: its position
+            // there says what is still to be destroyed or caught, in that
+            // function's frame, and the caller of both comes next.
+            unwound.ctx = unwind_one(read, state, &below)?.0.ctx;
+            *frame = UnwindContext {
+                rip: frame.rip,
+                ..below
+            };
+        } else {
+            unwound.ctx = below;
+        }
+        break;
+    }
+    Ok((unwound, handler_data))
+}
+
+/// Plan what an exception does to a frame it passes: MSVC destructor calls, a
+/// Mingw cleanup pad, or a call of the frame's own handler.
+fn plan_frame_cleanup(
+    read: &mut MemRead<'_>,
+    action_steps: &mut Vec<SehStep>,
+    frame: &UnwindContext,
+    unwound: &Unwound,
+    handler_data: Option<u32>,
+    throw: &TebThrow,
+    payload: ThrowPayload,
+) {
+    if let Some(at) = unwound.handler
+        && at.unwinds
+    {
+        action_steps.push(SehStep::Handler {
+            at,
+            throw: *throw,
+            target: None,
+        });
+    }
+    let Some(hdata) = handler_data else {
+        return;
+    };
+    let candidates = exception::language_data_candidates(
+        unwound.image_base,
+        unwound.unwind_va,
+        hdata,
+        unwound.exception_data_va,
+    );
+    let mut saw_msvc = false;
+    for &fi_va in &candidates {
+        if let Some(info) = msvc_eh::parse_func_info(read, fi_va) {
+            if let Some(st) = msvc_eh::state_for_ip(read, unwound.image_base, &info, frame.rip) {
+                let acts = msvc_eh::collect_unwind_actions(
+                    read,
+                    unwound.image_base,
+                    info.unwind_map_rva,
+                    info.max_state,
+                    st,
+                    -1,
+                );
+                for a in acts {
+                    action_steps.push(SehStep::Action {
+                        target: unwound.image_base.saturating_add(u64::from(a)),
+                        establisher: frame.rsp,
+                        object: None,
+                    });
+                }
+            }
+            saw_msvc = true;
+            break;
+        }
+        if let Some((unwind_map_rva, st)) = msvc_eh::fh4_frame_state(
+            read,
+            unwound.image_base,
+            fi_va,
+            unwound.entry.begin_va(unwound.image_base),
+            unwound.entry.end_va(unwound.image_base),
+            frame.rip,
+        ) {
+            push_fh4_unwind(
+                read,
+                action_steps,
+                unwound.image_base,
+                frame.rsp,
+                unwind_map_rva,
+                (st, -1),
+            );
+            saw_msvc = true;
+            break;
+        }
+    }
+    if !saw_msvc {
+        // Mingw intermediate cleanup landing pad (action_index == 0).
+        let func_start = unwound.entry.begin_va(unwound.image_base);
+        for &lsda_va in &candidates {
+            // An `FuncInfo4` can pass for a GCC table, whose first byte
+            // is always `DW_EH_PE_omit` in what GCC and Clang emit.
+            let mut first = [0u8; 1];
+            if payload.throw_info != 0 && (read(lsda_va, &mut first).is_err() || first != [0xff]) {
+                continue;
+            }
+            if let Some(c) = exception::find_cleanup_landing_pad(
+                read,
+                lsda_va,
+                unwound.image_base,
+                func_start,
+                frame.rip,
+            ) {
+                action_steps.push(SehStep::Jump {
+                    rip: c.landing_pad,
+                    rsp: frame.rsp,
+                    gpr: frame.gpr,
+                    xmm: frame.xmm,
+                    rax: if payload.exception_object != 0 {
+                        Some(payload.exception_object)
+                    } else {
+                        None
+                    },
+                    rdx: Some(0),
+                });
+                break;
+            }
+        }
+    }
+}
+
+/// Plan the destructor calls of one FH4 frame, from its state down to another.
+fn push_fh4_unwind(
+    read_mem: &mut MemRead<'_>,
+    steps: &mut Vec<SehStep>,
+    image_base: u64,
+    establisher: u64,
+    unwind_map_rva: u32,
+    (from_state, to_state): (i32, i32),
+) {
+    let calls = msvc_eh::fh4_unwind_calls(
+        read_mem,
+        image_base,
+        unwind_map_rva,
+        establisher,
+        from_state,
+        to_state,
+    );
+    steps.extend(calls.into_iter().map(|call| SehStep::Action {
+        target: call.target,
+        establisher,
+        object: call.object,
+    }));
 }
 
 /// The search pass walked every frame and none takes the exception: Windows'
@@ -713,6 +1089,7 @@ fn search_and_plan_opt(
 /// failing an API. Typed so `RaiseException` can tell it from a broken walk.
 #[derive(Debug)]
 pub struct NoHandlerFound {
+    pub code: u32,
     pub throw_rip: u64,
     pub exception_object: u64,
 }
@@ -747,10 +1124,7 @@ fn begin_or_finish(
         let object_va = handler.exception_object.unwrap_or(0);
         action_steps.push(SehStep::MsvcCatch {
             handler: handler.landing_pad,
-            establisher: handler.catch_ctx.rsp,
-            frame_rsp: handler.catch_ctx.rsp,
-            gpr: handler.catch_ctx.gpr,
-            xmm: handler.catch_ctx.xmm,
+            frame: handler.catch_ctx,
             catch: msvc,
             exception_object: object_va,
             image_base: handler.image_base,
@@ -768,14 +1142,19 @@ fn begin_or_finish(
     }
 
     let tid = state.kernel.threads.current_tid();
+    // A catch block still running further up the stack goes on afterwards; one
+    // this exception unwinds past is over.
+    let outer = state
+        .kernel
+        .seh_pending
+        .remove(&tid)
+        .and_then(|pending| pending.outliving(engine, handler.catch_ctx.rsp));
     state.kernel.seh_pending.insert(
         tid,
         SehPending {
             steps: action_steps,
-            expect_catch_return: false,
-            catch_continuation: [0; 2],
-            expect_cleanup_resume: false,
-            teb_handler_return: None,
+            outer,
+            ..SehPending::default()
         },
     );
     run_next_step(engine, state)
@@ -798,16 +1177,50 @@ fn run_next_step(
     }
 
     let step = pending.steps.remove(0);
+    if let Some(caller) = pending.unwinding_from {
+        engine.write_rsp(caller.rsp.saturating_sub(8))?;
+    }
     match step {
+        SehStep::Handler { at, throw, target } => {
+            let mut registers = engine.snapshot_thread_context();
+            registers.gpr = at.frame.gpr;
+            registers.xmm = at.frame.xmm;
+            let target_flag = target.map_or(0, |target| {
+                registers.gpr[0] = target.return_value;
+                EXCEPTION_TARGET_UNWIND
+            });
+            let record_va = engine
+                .read_rsp()?
+                .saturating_sub(TEB_SCRATCH_GAP)
+                .saturating_sub(span(EXCEPTION_RECORD_SIZE))
+                & !0xf;
+            let throw = TebThrow {
+                flags: throw.flags | EXCEPTION_UNWINDING | target_flag,
+                ..throw
+            };
+            write_exception_record(engine, record_va, &throw)?;
+            let target_ip = target.map_or(0, |target| target.ip);
+            let called = call_frame_handler(
+                engine, &at, record_va, None, &registers, &at.frame, target_ip,
+            )?;
+            note_call(engine, state)?;
+            Ok(called)
+        }
+        SehStep::Resume { frame, target } => resume_unwound(engine, state, &frame, target),
         SehStep::Action {
             target,
             establisher,
+            object,
         } => {
             tracing::debug!(
                 target = format_args!("{target:#x}"),
                 establisher = format_args!("{establisher:#x}"),
+                object = format_args!("{:#x}", object.unwrap_or(0)),
                 "seh UnwindMap action call"
             );
+            if let Some(object) = object {
+                engine.write_rcx(object)?;
+            }
             setup_guest_call(engine, target, establisher)?;
             Ok(WinApiHandlerResult {
                 return_address: target,
@@ -816,23 +1229,24 @@ fn run_next_step(
         }
         SehStep::MsvcCatch {
             handler,
-            establisher,
-            frame_rsp,
-            gpr,
-            xmm,
+            frame,
             catch,
             exception_object,
             image_base,
             throw_info,
         } => {
-            // Restore catch-frame nonvolatiles, place object, CALL funclet.
+            // Restore catch-frame nonvolatiles, place object, CALL funclet. The
+            // funclet runs below the throw, not on its own frame: the exception
+            // object is a local of the thrower and would be overwritten.
+            let establisher = frame.rsp;
             let mut tctx = engine.snapshot_thread_context();
-            tctx.gpr = gpr;
-            tctx.xmm = xmm;
-            tctx.gpr[4] = frame_rsp;
+            let rsp = tctx.gpr[4];
+            tctx.gpr = frame.gpr;
+            tctx.xmm = frame.xmm;
+            tctx.gpr[4] = rsp;
             tctx.rip = handler;
             engine.restore_thread_context(&tctx);
-            engine.write_rsp(frame_rsp)?;
+            engine.write_rsp(rsp)?;
             engine.write_rdx(establisher)?;
             if exception_object != 0 {
                 place_msvc_catch_object(
@@ -846,12 +1260,19 @@ fn run_next_step(
             }
             pending.expect_catch_return = true;
             pending.catch_continuation = catch.continuation;
+            pending.catch_frame = Some(frame);
+            pending.caught = ThrowPayload {
+                exception_object,
+                throw_info,
+                gcc_throw: false,
+            };
             tracing::debug!(
                 handler = format_args!("{handler:#x}"),
                 establisher = format_args!("{establisher:#x}"),
                 "seh MSVC catch funclet call"
             );
             setup_guest_call(engine, handler, establisher)?;
+            note_call(engine, state)?;
             Ok(WinApiHandlerResult {
                 return_address: handler,
                 return_value: exception_object,
@@ -874,7 +1295,9 @@ fn run_next_step(
             // Drop the borrow before clearing pending on the terminal jump.
             let cleanup_resume = more;
             if !more {
+                let outer = pending.outer.take();
                 state.kernel.seh_pending.remove(&tid);
+                resume_outer(state, tid, outer);
             }
             let mut tctx = engine.snapshot_thread_context();
             tctx.gpr = gpr;
@@ -999,6 +1422,10 @@ fn place_msvc_catch_object(
 // ═══════════════════════════════════════════════════════════════════════
 
 struct Unwound {
+    /// The frame's own handler, when only calling it tells what it does.
+    handler: Option<HandlerFrame>,
+    /// What the target of an `RtlUnwindEx` names the frame by.
+    establisher: u64,
     ctx: UnwindContext,
     image_base: u64,
     entry: exception::RuntimeFunction,
@@ -1027,6 +1454,8 @@ fn unwind_one(
         };
         return Ok((
             Unwound {
+                handler: None,
+                establisher: current.rsp,
                 ctx: caller,
                 image_base: 0,
                 entry: dummy_entry(),
@@ -1041,15 +1470,33 @@ fn unwind_one(
         .saturating_add(u64::from(entry.entry.unwind_data));
     let result = exception::virtual_unwind(read_mem, entry.image_base, entry.entry, *current)
         .map_err(|e| anyhow::anyhow!("virtual_unwind failed at rip={:#x} ({e:?})", current.rip))?;
+    let handler = result
+        .handler_rva
+        .filter(|_rva| state.kernel.sync.is_runtime_code(entry.image_base))
+        .map(|rva| HandlerFrame {
+            handler: entry.image_base.saturating_add(u64::from(rva)),
+            searches: result.handler_flags & exception::UnwindInfo::FLAG_EHANDLER != 0,
+            unwinds: result.handler_flags & exception::UnwindInfo::FLAG_UHANDLER != 0,
+            handler_data_va: result.exception_data_va.unwrap_or(0),
+            image_base: entry.image_base,
+            function_va: state.kernel.sync.function_entry_va(&entry),
+            establisher: result.establisher,
+            frame: *current,
+            caller: result.ctx,
+        });
+    // Its tables would only be misread as a C++ compiler's.
+    let handler_data = result.handler_data.filter(|_data| handler.is_none());
     Ok((
         Unwound {
+            handler,
+            establisher: result.establisher,
             ctx: result.ctx,
             image_base: entry.image_base,
             entry: *entry.entry,
             unwind_va,
             exception_data_va: result.exception_data_va,
         },
-        result.handler_data,
+        handler_data,
     ))
 }
 
@@ -1332,14 +1779,19 @@ const EXCEPTION_RECORD_INFORMATION: usize = 0x20;
 const EXCEPTION_CONTINUE_EXECUTION: u64 = 0;
 /// `ExceptionContinueSearch` — the handler declined the exception.
 const EXCEPTION_CONTINUE_SEARCH: u64 = 1;
+/// The record `RtlUnwindEx` makes when it is given none.
+const STATUS_UNWIND: u32 = 0xC000_0027;
+/// `ExceptionFlags` of a handler call in the unwind, and in the frame it ends in.
+const EXCEPTION_UNWINDING: u32 = 0x02;
+const EXCEPTION_TARGET_UNWIND: u32 = 0x20;
 
 // `_CONTEXT` (AMD64) offsets, read off `winnt.h`'s
 // `struct DECLSPEC_ALIGN(16) _CONTEXT` and checked by compiling static
 // assertions against mingw-w64's copy (the whole struct is 0x4D0 bytes).
 /// `sizeof(CONTEXT)` on AMD64.
-const CONTEXT_SIZE: usize = 0x4D0;
+pub(crate) const CONTEXT_SIZE: usize = 0x4D0;
 /// `ContextFlags`.
-const CONTEXT_FLAGS: usize = 0x30;
+pub(crate) const CONTEXT_FLAGS: usize = 0x30;
 /// `MxCsr`.
 const CONTEXT_MXCSR: usize = 0x34;
 /// `EFlags`.
@@ -1351,8 +1803,15 @@ const CONTEXT_GPRS: usize = 0x78;
 const CONTEXT_RSP: usize = CONTEXT_GPRS + 4 * 8;
 /// `Rip`.
 const CONTEXT_RIP: usize = 0xF8;
+/// `SegCs` and `SegSs`, and what 64-bit Windows has in them.
+const CONTEXT_SEG_CS: usize = 0x38;
+const CONTEXT_SEG_SS: usize = 0x42;
+const USER_CS: u16 = 0x33;
+const USER_SS: u16 = 0x2B;
+/// `FltSave`, an `XSAVE_FORMAT`: `ControlWord` first, `MxCsr` at 0x18.
+const CONTEXT_FLTSAVE: usize = 0x100;
 /// `Xmm0..Xmm15`, inside the `FltSave` arm that starts at `0x100`.
-const CONTEXT_XMMS: usize = 0x1A0;
+pub(crate) const CONTEXT_XMMS: usize = 0x1A0;
 /// `CONTEXT_AMD64 | CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT`
 /// — what `winnt.h` calls `CONTEXT_FULL`, and what ntdll hands a dispatcher.
 ///
@@ -1375,6 +1834,25 @@ pub struct TebFrame {
     pub frame: u64,
     /// Address of the frame's handler (`__wine_exception_handler`).
     pub handler: u64,
+}
+
+/// A frame whose handler is called in the search.
+#[derive(Debug, Clone, Copy)]
+pub enum AskedFrame {
+    /// On Wine's own chain.
+    Teb(TebFrame),
+    /// On the stack.
+    Native(HandlerFrame),
+}
+
+impl AskedFrame {
+    /// Where on the stack it is.
+    fn position(&self) -> u64 {
+        match self {
+            Self::Teb(frame) => frame.frame,
+            Self::Native(at) => at.frame.rsp,
+        }
+    }
 }
 
 /// The raise as a guest handler sees it in its `EXCEPTION_RECORD`.
@@ -1400,8 +1878,15 @@ pub struct TebThrow {
 /// pending state.
 #[derive(Debug, Clone)]
 pub struct TebSearchState {
+    /// Vectored handlers still to call; they come before every frame.
+    pub vectored: Vec<u64>,
+    /// The call in flight is a vectored handler's, not a frame's.
+    pub calling_vectored: bool,
+    /// The call in flight is the unhandled-exception filter's: nobody is left
+    /// to ask after it.
+    pub calling_filter: bool,
     /// Frames still to try, innermost first.
-    pub remaining: Vec<TebFrame>,
+    pub remaining: Vec<AskedFrame>,
     /// Guest VA of the `CONTEXT` the handlers read and may edit.
     pub context_va: u64,
     /// The raise, so every frame in the chain sees the same record.
@@ -1434,7 +1919,7 @@ fn le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
 }
 
 /// Copy `src` into `dst` at `offset`, ignoring a window that does not fit.
-fn copy_into(dst: &mut [u8], offset: usize, src: &[u8]) {
+pub(crate) fn copy_into(dst: &mut [u8], offset: usize, src: &[u8]) {
     if let Some(slot) = dst.get_mut(offset..offset.saturating_add(src.len())) {
         slot.copy_from_slice(src);
     }
@@ -1499,6 +1984,27 @@ fn teb_frame_is_registered(engine: &mut dyn wie_cpu::CpuEngine, frame: u64) -> b
         .any(|candidate| candidate.frame == frame)
 }
 
+/// The contents of an `EXCEPTION_RECORD` the guest built.
+fn read_exception_record(engine: &mut dyn wie_cpu::CpuEngine, va: u64) -> Option<TebThrow> {
+    let mut raw = vec![0_u8; EXCEPTION_RECORD_SIZE];
+    engine.mem_read(va, &mut raw).ok()?;
+    let limit = u32::try_from(MAX_EXCEPTION_PARAMETERS).unwrap_or(0);
+    let parameter_count = le_u32(&raw, 0x18)?.min(limit);
+    let mut parameters = [0_u64; MAX_EXCEPTION_PARAMETERS];
+    let given = usize::try_from(parameter_count).unwrap_or(0);
+    for (index, slot) in parameters.iter_mut().enumerate().take(given) {
+        let offset = EXCEPTION_RECORD_INFORMATION.saturating_add(index.saturating_mul(8));
+        *slot = le_u64(&raw, offset).unwrap_or(0);
+    }
+    Some(TebThrow {
+        code: le_u32(&raw, 0)?,
+        flags: le_u32(&raw, 4)?,
+        address: le_u64(&raw, 0x10)?,
+        parameter_count,
+        parameters,
+    })
+}
+
 /// The `EXCEPTION_RECORD` contents the raise was made with.
 ///
 /// `RCX` is either `dwExceptionCode` (`<= u32::MAX`) or, for the internal throw
@@ -1514,33 +2020,12 @@ fn read_raise_throw(engine: &mut dyn wie_cpu::CpuEngine, address: u64) -> Result
     let r9 = engine.read_r9()?;
 
     if rcx > u64::from(u32::MAX) {
-        let mut raw = vec![0_u8; EXCEPTION_RECORD_SIZE];
-        // A record the guest built for an internal throw: keep its code, flags
-        // and parameters. A record that cannot be read is not fatal — the
-        // dispatch only needs *something* self-consistent.
-        if engine.mem_read(rcx, &mut raw).is_ok() {
-            let limit = u32::try_from(MAX_EXCEPTION_PARAMETERS).unwrap_or(0);
-            let count = le_u32(&raw, 0x18).unwrap_or(0).min(limit);
-            let mut parameters = [0_u64; MAX_EXCEPTION_PARAMETERS];
-            for (index, slot) in parameters.iter_mut().enumerate() {
-                if u32::try_from(index).unwrap_or(0) >= count {
-                    break;
-                }
-                let offset = EXCEPTION_RECORD_INFORMATION.saturating_add(index.saturating_mul(8));
-                *slot = le_u64(&raw, offset).unwrap_or(0);
-            }
-            return Ok(TebThrow {
-                code: le_u32(&raw, 0).unwrap_or(0),
-                flags: le_u32(&raw, 4).unwrap_or(0),
-                address: le_u64(&raw, 0x10).unwrap_or(address),
-                parameter_count: count,
-                parameters,
-            });
-        }
-        return Ok(TebThrow {
+        // A record the guest built for an internal throw. One that cannot be
+        // read is not fatal: the dispatch only needs *something* consistent.
+        return Ok(read_exception_record(engine, rcx).unwrap_or(TebThrow {
             address,
             ..TebThrow::default()
-        });
+        }));
     }
 
     let limit = u64::try_from(MAX_EXCEPTION_PARAMETERS).unwrap_or(0);
@@ -1577,45 +2062,76 @@ fn dispatch_through_teb_frames(
     throw_rsp: u64,
     payload: ThrowPayload,
 ) -> Result<WinApiHandlerResult> {
-    let tid = state.kernel.threads.current_tid();
-    if state
-        .kernel
-        .seh_pending
-        .get(&tid)
-        .is_some_and(|pending| pending.teb_handler_return.is_some())
-    {
-        // A TEB handler raised with our call still in flight. The continue
-        // trampoline reads one `RAX` for one call, so a nested search would
-        // make one verdict stand for two handlers. Refuse instead of guessing
-        // which call the guest returns into.
-        return Err(anyhow::anyhow!(
-            "seh: exception raised inside a Wine TEB handler \
-             (nested raises during a TEB handler call are not supported)"
-        ));
+    let vectored = state.kernel.vectored_handlers.call_order();
+    if vectored.is_empty() {
+        return dispatch_through_frames(engine, state, tctx, throw, throw_rsp, payload);
     }
+    call_next_teb_handler(
+        engine,
+        state,
+        TebSearchState {
+            vectored,
+            calling_vectored: true,
+            calling_filter: false,
+            remaining: Vec::new(),
+            context_va: 0,
+            throw,
+            throw_ctx: tctx,
+            throw_rsp,
+            payload,
+        },
+    )
+}
 
-    let native = search_and_plan_opt(engine, state, &tctx, throw.address, throw_rsp, payload)?;
+/// The part of the search after the vectored handlers.
+fn dispatch_through_frames(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    tctx: ThreadContext,
+    throw: TebThrow,
+    throw_rsp: u64,
+    payload: ThrowPayload,
+) -> Result<WinApiHandlerResult> {
+    let NativeSearch { found, asked } =
+        search_and_plan_opt(engine, state, &tctx, throw_rsp, &throw, payload)?;
     // `catch_ctx.rsp` is the frame that owns the native handler: a TEB frame at
     // or below it belongs to a frame the handler's own unwind will handle.
-    let bound = native.as_ref().map(|(handler, _)| handler.catch_ctx.rsp);
-    let remaining: Vec<TebFrame> = teb_frames(engine)
+    let bound = found.as_ref().map(|(handler, _)| handler.catch_ctx.rsp);
+    let mut remaining: Vec<AskedFrame> = teb_frames(engine)
         .into_iter()
         .filter(|candidate| {
             candidate.frame > throw_rsp && bound.is_none_or(|b| candidate.frame < b)
         })
+        .map(AskedFrame::Teb)
+        .chain(asked.into_iter().map(AskedFrame::Native))
         .collect();
     if remaining.is_empty() {
-        return finish_native(engine, state, native, payload, throw.address);
+        let unasked = TebSearchState {
+            vectored: Vec::new(),
+            calling_vectored: false,
+            calling_filter: false,
+            remaining,
+            context_va: 0,
+            throw,
+            throw_ctx: tctx,
+            throw_rsp,
+            payload,
+        };
+        return finish_native(engine, state, found, unasked);
     }
+    remaining.sort_by_key(AskedFrame::position);
     tracing::debug!(
         frames = remaining.len(),
         code = format_args!("{:#x}", throw.code),
-        "seh: wine TEB frames own this exception"
+        "seh: frames to ask about this exception"
     );
     call_next_teb_handler(
         engine,
         state,
         TebSearchState {
+            vectored: Vec::new(),
+            calling_vectored: false,
+            calling_filter: false,
             remaining,
             // Filled in by the first call: the layout is anchored on the throw.
             context_va: 0,
@@ -1627,28 +2143,47 @@ fn dispatch_through_teb_frames(
     )
 }
 
-/// Call the next Wine TEB frame's handler, or fall through to the native plan
+/// Call the next vectored or Wine TEB frame's handler, or fall through to the native plan
 /// when the chain is exhausted.
 fn call_next_teb_handler(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
     mut teb: TebSearchState,
 ) -> Result<WinApiHandlerResult> {
+    if !teb.vectored.is_empty() {
+        return call_vectored_handler(engine, state, teb);
+    }
     let Some(frame) = teb.remaining.first().copied() else {
-        let native = search_and_plan_opt(
+        let NativeSearch { found, .. } = search_and_plan_opt(
             engine,
             state,
             &teb.throw_ctx,
-            teb.throw.address,
             teb.throw_rsp,
+            &teb.throw,
             teb.payload,
         )?;
-        return finish_native(engine, state, native, teb.payload, teb.throw.address);
+        return finish_native(engine, state, found, teb);
     };
     teb.remaining.remove(0);
 
     let (record_va, context_va, dispatcher_va) = build_teb_handler_arguments(engine, &teb)?;
     teb.context_va = context_va;
+    let frame = match frame {
+        AskedFrame::Teb(frame) => frame,
+        AskedFrame::Native(at) => {
+            let caller = ThreadContext {
+                gpr: at.caller.gpr,
+                xmm: at.caller.xmm,
+                ..teb.throw_ctx.clone()
+            };
+            expect_handler_return(engine, state, teb);
+            let context_va = Some(context_va);
+            let called =
+                call_frame_handler(engine, &at, record_va, context_va, &caller, &at.caller, 0)?;
+            note_call(engine, state)?;
+            return Ok(called);
+        }
+    };
     tracing::debug!(
         frame = format_args!("{:#x}", frame.frame),
         handler = format_args!("{:#x}", frame.handler),
@@ -1657,40 +2192,159 @@ fn call_next_teb_handler(
         "seh: wine TEB handler call"
     );
 
-    let tid = state.kernel.threads.current_tid();
-    state.kernel.seh_pending.insert(
-        tid,
-        SehPending {
-            steps: Vec::new(),
-            expect_catch_return: false,
-            catch_continuation: [0; 2],
-            expect_cleanup_resume: false,
-            teb_handler_return: Some(teb),
-        },
-    );
-    setup_teb_handler_call(engine, frame, record_va, context_va, dispatcher_va)?;
-    Ok(WinApiHandlerResult {
-        return_address: frame.handler,
-        return_value: 0,
-    })
+    expect_handler_return(engine, state, teb);
+    let arguments = [record_va, frame.frame, context_va, dispatcher_va];
+    let called = setup_handler_call(engine, frame.handler, dispatcher_va, arguments)?;
+    note_call(engine, state)?;
+    Ok(called)
 }
 
-/// A frame took the exception: run the planned steps, or report it unhandled.
+/// Remember where the guest call just set up returns to.
+fn note_call(engine: &mut dyn wie_cpu::CpuEngine, state: &mut WinApiState) -> Result<()> {
+    let returns_at = engine.read_rsp()?.saturating_add(8);
+    let tid = state.kernel.threads.current_tid();
+    if let Some(pending) = state.kernel.seh_pending.get_mut(&tid) {
+        pending.returns_at = returns_at;
+    }
+    Ok(())
+}
+
+/// Call a frame's own handler, as `RtlDispatchException` and `RtlUnwindEx` do.
+///
+/// The `CONTEXT` for `position`, which `registers` complete, goes below the
+/// record, and the `DISPATCHER_CONTEXT` below that. In the search the handler
+/// also gets the throw's `CONTEXT`, at `context_va`.
+fn call_frame_handler(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    at: &HandlerFrame,
+    record_va: u64,
+    context_va: Option<u64>,
+    registers: &ThreadContext,
+    position: &UnwindContext,
+    target_ip: u64,
+) -> Result<WinApiHandlerResult> {
+    let own_context_va = record_va.saturating_sub(span(CONTEXT_SIZE)) & !0xf;
+    write_context(
+        engine,
+        own_context_va,
+        registers,
+        position.rip,
+        position.rsp,
+    )?;
+    // `DISPATCHER_CONTEXT` (winnt.h), without a history table.
+    let fields = [
+        at.frame.rip,
+        at.image_base,
+        at.function_va,
+        at.establisher,
+        target_ip,
+        own_context_va,
+        at.handler,
+        at.handler_data_va,
+        0,
+        0,
+    ];
+    let dispatcher_va = own_context_va.saturating_sub(span(fields.len() * 8));
+    let bytes: Vec<u8> = fields
+        .iter()
+        .flat_map(|field| field.to_le_bytes())
+        .collect();
+    engine
+        .mem_write(dispatcher_va, &bytes)
+        .map_err(|e| anyhow::anyhow!("DISPATCHER_CONTEXT write at {dispatcher_va:#x}: {e}"))?;
+    tracing::debug!(
+        handler = format_args!("{:#x}", at.handler),
+        rip = format_args!("{:#x}", at.frame.rip),
+        establisher = format_args!("{:#x}", at.establisher),
+        target_ip = format_args!("{target_ip:#x}"),
+        "seh frame handler call"
+    );
+    let context_va = context_va.unwrap_or(own_context_va);
+    let arguments = [record_va, at.establisher, context_va, dispatcher_va];
+    setup_handler_call(engine, at.handler, dispatcher_va, arguments)
+}
+
+/// Remember the search across the guest call that comes next, on top of the
+/// call the exception interrupted.
+fn expect_handler_return(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    teb: TebSearchState,
+) {
+    let tid = state.kernel.threads.current_tid();
+    let outer = state
+        .kernel
+        .seh_pending
+        .remove(&tid)
+        .and_then(|pending| pending.outliving(engine, teb.throw_rsp));
+    let pending = SehPending {
+        teb_handler_return: Some(teb),
+        outer,
+        ..SehPending::default()
+    };
+    drop(state.kernel.seh_pending.insert(tid, pending));
+}
+
+/// Call the next `PVECTORED_EXCEPTION_HANDLER` with its `EXCEPTION_POINTERS`.
+fn call_vectored_handler(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    mut teb: TebSearchState,
+) -> Result<WinApiHandlerResult> {
+    let handler = teb.vectored.remove(0);
+    call_with_exception_pointers(engine, state, teb, handler)
+}
+
+/// Call a handler that takes an `EXCEPTION_POINTERS` and answers with a `LONG`.
+fn call_with_exception_pointers(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    mut teb: TebSearchState,
+    handler: u64,
+) -> Result<WinApiHandlerResult> {
+    let (record_va, context_va, dispatcher_va) = build_teb_handler_arguments(engine, &teb)?;
+    teb.context_va = context_va;
+    let pointers_va = dispatcher_va.saturating_sub(16);
+    let mut pointers = [0_u8; 16];
+    copy_into(&mut pointers, 0, &record_va.to_le_bytes());
+    copy_into(&mut pointers, 8, &context_va.to_le_bytes());
+    engine
+        .mem_write(pointers_va, &pointers)
+        .map_err(|e| anyhow::anyhow!("EXCEPTION_POINTERS write at {pointers_va:#x}: {e}"))?;
+    expect_handler_return(engine, state, teb);
+    let called = setup_handler_call(engine, handler, pointers_va, [pointers_va, 0, 0, 0])?;
+    note_call(engine, state)?;
+    Ok(called)
+}
+
+/// A frame took the exception: run the planned steps. Else the process's
+/// unhandled-exception filter has the last word, when there is one.
 fn finish_native(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
     native: Option<(HandlerFound, Vec<SehStep>)>,
-    payload: ThrowPayload,
-    throw_rip: u64,
+    mut search: TebSearchState,
 ) -> Result<WinApiHandlerResult> {
+    let payload = search.payload;
+    let throw_rip = search.throw.address;
     let Some((handler, steps)) = native else {
+        let filter = state.kernel.vectored_handlers.unhandled_filter;
+        if filter != 0 && !search.calling_filter {
+            search.calling_filter = true;
+            return call_with_exception_pointers(engine, state, search, filter);
+        }
+        let count = usize::try_from(search.throw.parameter_count).unwrap_or(0);
+        let parameters = search.throw.parameters.get(..count).unwrap_or_default();
         tracing::warn!(
+            code = format_args!("{:#x}", search.throw.code),
+            parameters = format_args!("{parameters:x?}"),
             throw_rip,
             object_va = payload.exception_object,
             gcc = payload.gcc_throw,
             "seh: no handler found"
         );
         return Err(anyhow::Error::new(NoHandlerFound {
+            code: search.throw.code,
             throw_rip,
             exception_object: payload.exception_object,
         }));
@@ -1714,7 +2368,7 @@ fn build_teb_handler_arguments(
         engine,
         context_va,
         &teb.throw_ctx,
-        &teb.throw,
+        teb.throw.address,
         teb.throw_rsp,
     )?;
     engine
@@ -1752,18 +2406,27 @@ fn write_exception_record(
 
 /// Write the `CONTEXT` a handler reads the faulting state from and may edit.
 ///
-/// Segment registers stay zero: they are not part of [`ThreadContext`], and a
-/// handler that only follows the frame pointer never reads them.
-fn write_context(
+/// `rip` and `rsp` stand in for the ones in `throw_ctx`, which are those of the
+/// API stub when a call captured it. Of the segment registers only the two
+/// `CONTEXT_CONTROL` covers are set.
+pub(crate) fn write_context(
     engine: &mut dyn wie_cpu::CpuEngine,
     va: u64,
     throw_ctx: &ThreadContext,
-    throw: &TebThrow,
-    throw_rsp: u64,
+    rip: u64,
+    rsp: u64,
 ) -> Result<()> {
     let mut raw = vec![0_u8; CONTEXT_SIZE];
     copy_into(&mut raw, CONTEXT_FLAGS, &CONTEXT_FULL.to_le_bytes());
     copy_into(&mut raw, CONTEXT_MXCSR, &throw_ctx.mxcsr.to_le_bytes());
+    copy_into(&mut raw, CONTEXT_FLTSAVE, &throw_ctx.x87_cw.to_le_bytes());
+    copy_into(
+        &mut raw,
+        CONTEXT_FLTSAVE + 0x18,
+        &throw_ctx.mxcsr.to_le_bytes(),
+    );
+    copy_into(&mut raw, CONTEXT_SEG_CS, &USER_CS.to_le_bytes());
+    copy_into(&mut raw, CONTEXT_SEG_SS, &USER_SS.to_le_bytes());
     let eflags = u32::try_from(u64::from(throw_ctx.rflags) & 0xffff_ffff).unwrap_or(0);
     copy_into(&mut raw, CONTEXT_EFLAGS, &eflags.to_le_bytes());
     for (index, value) in throw_ctx.gpr.iter().enumerate() {
@@ -1773,8 +2436,8 @@ fn write_context(
             &value.to_le_bytes(),
         );
     }
-    copy_into(&mut raw, CONTEXT_RSP, &throw_rsp.to_le_bytes());
-    copy_into(&mut raw, CONTEXT_RIP, &throw.address.to_le_bytes());
+    copy_into(&mut raw, CONTEXT_RSP, &rsp.to_le_bytes());
+    copy_into(&mut raw, CONTEXT_RIP, &rip.to_le_bytes());
     for (index, value) in throw_ctx.xmm.iter().enumerate() {
         copy_into(
             &mut raw,
@@ -1784,7 +2447,7 @@ fn write_context(
     }
     engine
         .mem_write(va, &raw)
-        .map_err(|e| anyhow::anyhow!("seh TEB CONTEXT write at {va:#x}: {e}"))
+        .map_err(|e| anyhow::anyhow!("CONTEXT write at {va:#x}: {e}"))
 }
 
 /// The thread's `Rsp` as the throw recorded it.
@@ -1792,13 +2455,16 @@ fn throw_ctx_rsp(throw_ctx: &ThreadContext) -> u64 {
     throw_ctx.gpr.get(4).copied().unwrap_or(0)
 }
 
-/// Read back a `CONTEXT` the handler may have edited, over the live registers.
-fn read_edited_context(engine: &mut dyn wie_cpu::CpuEngine, va: u64) -> Result<ThreadContext> {
+/// Read a `CONTEXT` a guest wrote or edited, over the live registers.
+pub(crate) fn read_edited_context(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    va: u64,
+) -> Result<ThreadContext> {
     let mut ctx = engine.snapshot_thread_context();
     let mut raw = vec![0_u8; CONTEXT_SIZE];
     engine
         .mem_read(va, &mut raw)
-        .map_err(|e| anyhow::anyhow!("seh TEB CONTEXT read at {va:#x}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("CONTEXT read at {va:#x}: {e}"))?;
     for (index, slot) in ctx.gpr.iter_mut().enumerate() {
         if let Some(value) = le_u64(&raw, CONTEXT_GPRS + index.saturating_mul(8)) {
             *slot = value;
@@ -1825,40 +2491,56 @@ fn read_edited_context(engine: &mut dyn wie_cpu::CpuEngine, va: u64) -> Result<T
     Ok(ctx)
 }
 
-/// `__wine_exception_handler(rec, frame, context, dispatcher)` — four register
-/// arguments, 32 bytes of shadow space, return address back on the SEH
-/// trampoline.
-fn setup_teb_handler_call(
+/// Call an exception handler: four register arguments, 32 bytes of shadow
+/// space, return address back on the SEH trampoline. `lowest_va` is the lowest
+/// structure the arguments point at.
+fn setup_handler_call(
     engine: &mut dyn wie_cpu::CpuEngine,
-    frame: TebFrame,
-    record_va: u64,
-    context_va: u64,
-    dispatcher_va: u64,
-) -> Result<()> {
-    // The return-address slot sits one shadow space below the dispatcher slot,
+    handler: u64,
+    lowest_va: u64,
+    [rcx, rdx, r8, r9]: [u64; 4],
+) -> Result<WinApiHandlerResult> {
+    // The return-address slot sits one shadow space below those structures,
     // and `[slot+8, slot+0x28)` is that shadow space — so the structures above
     // it cannot be clobbered by the handler's own spills.
-    let ra_slot = (dispatcher_va.saturating_sub(TEB_CALL_GAP) & !0xf) | 0x8;
+    let ra_slot = (lowest_va.saturating_sub(TEB_CALL_GAP) & !0xf) | 0x8;
     engine
         .mem_write(ra_slot, &seh_continue_trampoline_va().to_le_bytes())
         .map_err(|e| {
             anyhow::anyhow!("seh TEB handler return address write at {ra_slot:#x}: {e}")
         })?;
     engine.write_rsp(ra_slot)?;
-    engine.write_rcx(record_va)?;
-    engine.write_rdx(frame.frame)?;
-    engine.write_r8(context_va)?;
-    engine.write_r9(dispatcher_va)?;
-    engine.write_rip(frame.handler)?;
-    Ok(())
+    engine.write_rcx(rcx)?;
+    engine.write_rdx(rdx)?;
+    engine.write_r8(r8)?;
+    engine.write_r9(r9)?;
+    engine.write_rip(handler)?;
+    Ok(WinApiHandlerResult {
+        return_address: handler,
+        return_value: 0,
+    })
 }
 
-/// The TEB handler returned: follow its verdict.
+/// The handler returned: follow its verdict.
 fn resume_teb_handler(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
     teb: TebSearchState,
 ) -> Result<WinApiHandlerResult> {
+    if teb.calling_vectored || teb.calling_filter {
+        // A `LONG`: `EXCEPTION_CONTINUE_EXECUTION` is -1, all else goes on.
+        if engine.read_rax()? & 0xffff_ffff == 0xffff_ffff {
+            return continue_execution(engine, &teb);
+        }
+        if teb.calling_filter {
+            return finish_native(engine, state, None, teb);
+        }
+        if teb.vectored.is_empty() {
+            let (ctx, rsp, payload) = (teb.throw_ctx, teb.throw_rsp, teb.payload);
+            return dispatch_through_frames(engine, state, ctx, teb.throw, rsp, payload);
+        }
+        return call_next_teb_handler(engine, state, teb);
+    }
     match engine.read_rax()? {
         EXCEPTION_CONTINUE_SEARCH => call_next_teb_handler(engine, state, teb),
         EXCEPTION_CONTINUE_EXECUTION => continue_execution(engine, &teb),

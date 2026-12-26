@@ -56,8 +56,7 @@ fn test_loaded_dll_registers_unwind_table() {
         "C:\\windows\\system32\\msvcrt.dll",
         &mut |_, _, _| Ok(0x1000),
     )
-    .expect("the pinned msvcrt.dll loads")
-    .module;
+    .expect("the pinned msvcrt.dll loads");
 
     let throw_site = module.image_base + MSVCRT_THROW_SITE_RVA;
     let entry = crate::exception::lookup_function_entry(&state.kernel.sync, throw_site)
@@ -297,17 +296,19 @@ fn test_rtl_unwind_to_a_teb_frame_pops_the_chain_and_resumes() {
     state.kernel.seh_pending.insert(
         tid,
         crate::seh::SehPending {
-            steps: Vec::new(),
-            expect_catch_return: false,
-            catch_continuation: [0; 2],
-            expect_cleanup_resume: false,
-            teb_handler_return: None,
+            ..Default::default()
         },
     );
 
-    let result =
-        crate::seh::forced_unwind_to(&mut engine, &mut state, TARGET_IP, Some(OUTER_FRAME_VA), 0)
-            .expect("the unwind to a TEB frame");
+    let result = crate::seh::forced_unwind_to(
+        &mut engine,
+        &mut state,
+        TARGET_IP,
+        Some(OUTER_FRAME_VA),
+        0,
+        0,
+    )
+    .expect("the unwind to a TEB frame");
 
     assert_eq!(
         read_guest_u64(&mut engine, wie_cpu::GS_BASE),
@@ -335,8 +336,15 @@ fn test_rtl_unwind_to_a_native_frame_leaves_the_chain_alone() {
         .mem_write(STACK_TOP, &TARGET_IP.to_le_bytes())
         .expect("api return address");
 
-    crate::seh::forced_unwind_to(&mut engine, &mut state, TARGET_IP, Some(NATIVE_FRAME_VA), 0)
-        .expect("the native unwind path");
+    crate::seh::forced_unwind_to(
+        &mut engine,
+        &mut state,
+        TARGET_IP,
+        Some(NATIVE_FRAME_VA),
+        0,
+        0,
+    )
+    .expect("the native unwind path");
 
     assert_eq!(
         read_guest_u64(&mut engine, wie_cpu::GS_BASE),
@@ -344,4 +352,42 @@ fn test_rtl_unwind_to_a_native_frame_leaves_the_chain_alone() {
         "the chain is untouched"
     );
     assert_eq!(engine.read_rip().expect("rip"), TARGET_IP);
+}
+
+/// Microsoft's `longjmp` unwinds with a `STATUS_LONGJUMP` record: the registers
+/// come from its jump buffer, not from the frames in between.
+#[test]
+fn test_rtl_unwind_with_a_longjump_record_restores_the_jump_buffer() {
+    const RECORD_VA: u64 = 0x7000;
+    const BUFFER_VA: u64 = 0x7800;
+    const RESUME_IP: u64 = 0x5000;
+    const RSI: usize = 6;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let mut write = |va: u64, value: u64| {
+        engine
+            .mem_write(va, &value.to_le_bytes())
+            .expect("guest write");
+    };
+    write(RECORD_VA, 0x8000_0026);
+    write(RECORD_VA + 0x18, 1);
+    write(RECORD_VA + 0x20, BUFFER_VA);
+    write(BUFFER_VA + 0x10, STACK_TOP + 0x40);
+    write(BUFFER_VA + 0x20, 0xBEEF);
+    write(BUFFER_VA + 0x50, RESUME_IP);
+
+    let result = crate::seh::forced_unwind_to(
+        &mut engine,
+        &mut state,
+        RESUME_IP,
+        Some(STACK_TOP + 0x40),
+        RECORD_VA,
+        7,
+    )
+    .expect("the longjmp");
+
+    assert_eq!(result.return_address, RESUME_IP);
+    assert_eq!(engine.read_rax().expect("rax"), 7);
+    assert_eq!(engine.read_rsp().expect("rsp"), STACK_TOP + 0x40);
+    assert_eq!(engine.snapshot_thread_context().gpr[RSI], 0xBEEF);
 }

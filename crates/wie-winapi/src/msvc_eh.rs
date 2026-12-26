@@ -84,6 +84,9 @@ pub struct MsvcCatch {
     /// `tryLow` of the matched try block — UnwindMap target before entering catch.
     pub try_low: i32,
     pub func_info: FuncInfoHeader,
+    /// FH4 unwind map of the catching function, 0 for an FH3 one (its map is
+    /// in `func_info`).
+    pub fh4_unwind_map_rva: u32,
     /// See [`HandlerType::continuation`].
     pub continuation: [u64; 2],
 }
@@ -331,6 +334,7 @@ fn msvc_catch_from(
         state,
         try_low,
         func_info,
+        fh4_unwind_map_rva: 0,
         continuation: handler.continuation,
     }
 }
@@ -348,30 +352,38 @@ fn msvc_catch_from(
 /// Decode the `FuncInfo4` header fields this module needs.
 ///
 /// Returns `None` for anything that is not a `FuncInfo4` (an FH3 table starts
-/// with the `0x1993052x` magic, which the caller tries first) and for the two
-/// forms this module does not follow: separated code segments and catch
-/// funclets.
-fn parse_func_info4(read_mem: &mut MemRead<'_>, func_info_va: u64) -> Option<FuncInfo4Header> {
+/// with the `0x1993052x` magic, which the caller tries first). A function whose
+/// cold part is placed elsewhere has one address map for each part; the one of
+/// the part at `func_start` is returned.
+fn parse_func_info4(
+    read_mem: &mut MemRead<'_>,
+    image_base: u64,
+    func_info_va: u64,
+    func_start: u64,
+) -> Option<FuncInfo4Header> {
     let magic = read_u32(read_mem, func_info_va)?;
     if magic == FUNCINFO_MAGIC_V1 || magic == FUNCINFO_MAGIC_V2 || magic == FUNCINFO_MAGIC_V3 {
         return None;
     }
     let header = read_u8(read_mem, func_info_va)?;
     let is_separated = header & 0b0000_0010 != 0;
-    let is_catch = header & 0b0000_0001 != 0;
     let has_bbt = header & 0b0000_0100 != 0;
     let has_unwind_map = header & 0b0000_1000 != 0;
     let has_try_block_map = header & 0b0001_0000 != 0;
-    if header & 0b1000_0000 != 0 || is_separated || is_catch {
+    if header & 0b1000_0000 != 0 {
         return None;
     }
     let mut cursor = func_info_va.saturating_add(1);
     if has_bbt {
         read_varint(read_mem, &mut cursor)?;
     }
-    if has_unwind_map {
+    let unwind_map_rva = if has_unwind_map {
+        let rva = read_u32(read_mem, cursor)?;
         cursor = cursor.saturating_add(4);
-    }
+        rva
+    } else {
+        0
+    };
     let try_block_map_rva = if has_try_block_map {
         let rva = read_u32(read_mem, cursor)?;
         cursor = cursor.saturating_add(4);
@@ -379,17 +391,27 @@ fn parse_func_info4(read_mem: &mut MemRead<'_>, func_info_va: u64) -> Option<Fun
     } else {
         0
     };
-    let ip_to_state_map_rva = read_u32(read_mem, cursor)?;
+    let mut ip_to_state_map_rva = read_u32(read_mem, cursor)?;
+    if is_separated {
+        let part_rva = u32::try_from(func_start.checked_sub(image_base)?).ok()?;
+        let mut parts = image_base.saturating_add(u64::from(ip_to_state_map_rva));
+        let part_count = read_varint(read_mem, &mut parts)?;
+        ip_to_state_map_rva = (0..u64::from(part_count.min(64))).find_map(|index| {
+            let part = parts.saturating_add(index * 8);
+            (read_u32(read_mem, part)? == part_rva).then(|| read_u32(read_mem, part + 4))?
+        })?;
+    }
     Some(FuncInfo4Header {
+        unwind_map_rva,
         try_block_map_rva,
         ip_to_state_map_rva,
     })
 }
 
-/// The `FuncInfo4` fields this module reads: the two table displacements it
-/// follows. The unwind map is FH4's own format and is not decoded here.
+/// The `FuncInfo4` fields this module reads: the table displacements it follows.
 #[derive(Debug, Clone, Copy)]
 struct FuncInfo4Header {
+    unwind_map_rva: u32,
     try_block_map_rva: u32,
     ip_to_state_map_rva: u32,
 }
@@ -496,7 +518,7 @@ pub fn find_fh4_catch(
     throw_info_va: u64,
     func_start: u64,
 ) -> Option<MsvcCatch> {
-    let info = parse_func_info4(read_mem, func_info_va)?;
+    let info = parse_func_info4(read_mem, image_base, func_info_va, func_start)?;
     if info.try_block_map_rva == 0 {
         return None;
     }
@@ -511,9 +533,8 @@ pub fn find_fh4_catch(
         return None;
     }
     let thrown_types = throw_catchable_type_rvas(read_mem, image_base, throw_info_va);
-    // `FuncInfo4` has no FH3 unwind map: the destructor walk is not reproduced,
-    // so the synthesised header keeps it empty rather than pointing at a table
-    // the FH3 reader would misread.
+    // `FuncInfo4` has no FH3 unwind map: the synthesised header keeps it empty
+    // rather than pointing at a table the FH3 reader would misread.
     let func_info = FuncInfoHeader {
         magic: FUNCINFO_MAGIC_V3,
         max_state: 0,
@@ -528,9 +549,9 @@ pub fn find_fh4_catch(
     let try_count = read_varint(read_mem, &mut cursor)?;
     let mut catch_all: Option<MsvcCatch> = None;
     for _ in 0..try_count.min(64) {
-        // States are stored as `state + 1`; a try covers [tryLow, tryHigh].
-        let try_low = i32::try_from(read_varint(read_mem, &mut cursor)?).unwrap_or(i32::MAX) - 1;
-        let try_high = i32::try_from(read_varint(read_mem, &mut cursor)?).unwrap_or(i32::MAX) - 1;
+        // Plain states, unlike the IP map's `state + 1`: a try is never at -1.
+        let try_low = i32::try_from(read_varint(read_mem, &mut cursor)?).unwrap_or(i32::MAX);
+        let try_high = i32::try_from(read_varint(read_mem, &mut cursor)?).unwrap_or(i32::MAX);
         let _catch_high = read_varint(read_mem, &mut cursor)?;
         let handler_array_rva = read_u32(read_mem, cursor)?;
         cursor = cursor.saturating_add(4);
@@ -545,18 +566,145 @@ pub fn find_fh4_catch(
                 || (handler.adjectives & HT_IS_STD_DOT_DOT) != 0;
             if !is_catch_all {
                 if handler_matches(&handler, thrown_types.as_deref()) {
-                    return Some(msvc_catch_from(
-                        image_base, handler, state, try_low, func_info,
-                    ));
+                    return Some(MsvcCatch {
+                        fh4_unwind_map_rva: info.unwind_map_rva,
+                        ..msvc_catch_from(image_base, handler, state, try_low, func_info)
+                    });
                 }
             } else if catch_all.is_none() {
-                catch_all = Some(msvc_catch_from(
-                    image_base, handler, state, try_low, func_info,
-                ));
+                catch_all = Some(MsvcCatch {
+                    fh4_unwind_map_rva: info.unwind_map_rva,
+                    ..msvc_catch_from(image_base, handler, state, try_low, func_info)
+                });
             }
         }
     }
     catch_all
+}
+
+/// One destructor call of an FH4 unwind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fh4UnwindCall {
+    pub target: u64,
+    /// The object, for a destructor the map names directly; `None` for a
+    /// cleanup funclet, which takes the establisher frame.
+    pub object: Option<u64>,
+}
+
+/// The unwind map and state of a frame the exception passes through, or `None`
+/// when `func_info_va` is not a `FuncInfo4`.
+///
+/// The format has no magic number, so the address map has to make sense for
+/// this very function before a table is believed: a wrong guess calls garbage.
+pub fn fh4_frame_state(
+    read_mem: &mut MemRead<'_>,
+    image_base: u64,
+    func_info_va: u64,
+    func_start: u64,
+    func_end: u64,
+    control_pc: u64,
+) -> Option<(u32, i32)> {
+    let info = parse_func_info4(read_mem, image_base, func_info_va, func_start)?;
+    if info.unwind_map_rva == 0 || info.ip_to_state_map_rva == 0 {
+        return None;
+    }
+    let mut unwind_cursor = image_base.saturating_add(u64::from(info.unwind_map_rva));
+    let states = read_varint(read_mem, &mut unwind_cursor)?;
+    let mut cursor = image_base.saturating_add(u64::from(info.ip_to_state_map_rva));
+    let count = read_varint(read_mem, &mut cursor)?;
+    let mut ip = func_start;
+    for _ in 0..count.min(4096) {
+        ip = ip.saturating_add(u64::from(read_varint(read_mem, &mut cursor)?));
+        if ip > func_end || read_varint(read_mem, &mut cursor)? > states {
+            return None;
+        }
+    }
+    let state = func_info4_state_for_ip(
+        read_mem,
+        image_base,
+        info.ip_to_state_map_rva,
+        func_start,
+        control_pc,
+    )?;
+    (count > 0).then_some((info.unwind_map_rva, state))
+}
+
+/// Walk an `UWMap4` from `from_state` down to `to_state` (exclusive), like
+/// [`collect_unwind_actions`] does for FH3.
+///
+/// An entry links to its parent state by the distance in bytes back to that
+/// state's own entry; a distance reaching before the first one means state -1.
+pub fn fh4_unwind_calls(
+    read_mem: &mut MemRead<'_>,
+    image_base: u64,
+    unwind_map_rva: u32,
+    establisher: u64,
+    from_state: i32,
+    to_state: i32,
+) -> Vec<Fh4UnwindCall> {
+    let mut calls = Vec::new();
+    let Ok(last) = usize::try_from(from_state) else {
+        return calls;
+    };
+    if unwind_map_rva == 0 {
+        return calls;
+    }
+    let mut cursor = image_base.saturating_add(u64::from(unwind_map_rva));
+    let Some(count) = read_varint(read_mem, &mut cursor) else {
+        return calls;
+    };
+    if from_state.cast_unsigned() >= count {
+        return calls;
+    }
+    let mut entries: Vec<(u64, u64, Option<Fh4UnwindCall>)> = Vec::new();
+    for _ in 0..=last {
+        let start = cursor;
+        let Some(entry) = read_unwind_entry4(read_mem, &mut cursor, image_base, establisher) else {
+            return calls;
+        };
+        entries.push((start, start.saturating_sub(u64::from(entry.0)), entry.1));
+    }
+    let mut state = last;
+    while i32::try_from(state).is_ok_and(|state| state > to_state)
+        && let Some(&(_, parent, call)) = entries.get(state)
+    {
+        calls.extend(call);
+        // Entries are sorted by address, and a parent always comes first.
+        match entries.binary_search_by_key(&parent, |entry| entry.0) {
+            Ok(next) if next < state => state = next,
+            _ => break,
+        }
+    }
+    calls
+}
+
+/// Read one `UnwindMapEntry4`: the distance to its parent and its call.
+fn read_unwind_entry4(
+    read_mem: &mut MemRead<'_>,
+    cursor: &mut u64,
+    image_base: u64,
+    establisher: u64,
+) -> Option<(u32, Option<Fh4UnwindCall>)> {
+    let head = read_varint(read_mem, cursor)?;
+    let kind = head & 0b11;
+    if kind == 0 {
+        return Some((head >> 2, None));
+    }
+    let target = image_base.saturating_add(u64::from(read_u32(read_mem, *cursor)?));
+    *cursor = cursor.saturating_add(4);
+    let object = if kind == 0b11 {
+        None
+    } else {
+        let slot = establisher.saturating_add(u64::from(read_varint(read_mem, cursor)?));
+        if kind == 0b01 {
+            Some(slot)
+        } else {
+            let mut pointer = [0u8; 8];
+            read_mem(slot, &mut pointer).ok()?;
+            Some(u64::from_le_bytes(pointer))
+        }
+    };
+    Some((head >> 2, Some(Fh4UnwindCall { target, object })))
 }
 
 /// Search `FuncInfo` for a catch covering `control_pc`.
@@ -821,6 +969,103 @@ mod tests {
         assert!(find_msvc_catch(&mut reader, image, func_info_va, image + 0x1000, 0).is_none());
     }
 
+    /// Tables of the same shape as node-pty's `Napi` callback wrapper: a try over states
+    /// 0 to 1, thrown through from a call in state 1.
+    #[test]
+    fn fh4_try_covers_its_last_state() {
+        let mut mem = MemSim::new();
+        let image = 0x14000_0000u64;
+        mem.map(image + 0x2000, 0x100);
+        // Header: try blocks and handlers, then the two table addresses.
+        mem.write_bytes(image + 0x2000, &[0x30, 0x10, 0x20, 0, 0, 0x40, 0x20, 0, 0]);
+        // One try [0, 1], catch high 2, handlers at 0x2020.
+        mem.write_bytes(image + 0x2010, &[0x02, 0x00, 0x02, 0x04, 0x20, 0x20, 0, 0]);
+        // One `catch (...)` at 0x5000.
+        mem.write_bytes(image + 0x2020, &[0x02, 0x01, 0x80, 0x00, 0x50, 0, 0]);
+        // IP map: +0x10 state 0, +0x20 state 1, +0x30 state -1.
+        mem.write_bytes(image + 0x2040, &[0x06, 0x20, 0x02, 0x20, 0x04, 0x20, 0x00]);
+        let func_start = image + 0x1000;
+        let state_at = |offset: u64| {
+            find_fh4_catch(
+                &mut mem.reader(),
+                image,
+                image + 0x2000,
+                func_start + offset,
+                0,
+                func_start,
+            )
+            .map(|found| (found.landing_pad - image, found.state, found.try_low))
+        };
+        assert_eq!(state_at(0x08), None);
+        assert_eq!(state_at(0x18), Some((0x5000, 0, 0)));
+        assert_eq!(state_at(0x28), Some((0x5000, 1, 0)));
+        assert_eq!(state_at(0x38), None);
+    }
+
+    /// A function in two parts: each part's own address map gives its states.
+    #[test]
+    fn fh4_reads_the_address_map_of_the_part() {
+        let mut mem = MemSim::new();
+        let image = 0x14000_0000u64;
+        mem.map(image + 0x2000, 0x100);
+        // Header: separated, unwind map; then the two table addresses.
+        mem.write_bytes(image + 0x2000, &[0x0a, 0x10, 0x20, 0, 0, 0x20, 0x20, 0, 0]);
+        // Two states without a call.
+        mem.write_bytes(image + 0x2010, &[0x04, 0x08, 0x10]);
+        // Parts at 0x1000 and 0x5000, with their address maps.
+        mem.write_bytes(image + 0x2020, &[0x04, 0, 0x10, 0, 0, 0x40, 0x20, 0, 0]);
+        mem.write_bytes(image + 0x2029, &[0, 0x50, 0, 0, 0x50, 0x20, 0, 0]);
+        mem.write_bytes(image + 0x2040, &[0x02, 0x20, 0x02]);
+        mem.write_bytes(image + 0x2050, &[0x02, 0x00, 0x04]);
+        let state = |start: u64, offset: u64| {
+            let start = image + start;
+            fh4_frame_state(
+                &mut mem.reader(),
+                image,
+                image + 0x2000,
+                start,
+                start + 0x100,
+                start + offset,
+            )
+        };
+        assert_eq!(state(0x1000, 0x08), Some((0x2010, -1)));
+        assert_eq!(state(0x1000, 0x18), Some((0x2010, 0)));
+        assert_eq!(state(0x5000, 0x08), Some((0x2010, 1)));
+        assert_eq!(state(0x6000, 0x08), None, "not a part of this function");
+    }
+
+    /// The unwind map of node-pty's wrapper: state 1 destroys the object at
+    /// frame + 0xF0 and falls back to state 0, state 2 goes straight to -1.
+    #[test]
+    fn fh4_unwind_follows_the_links_between_states() {
+        let mut mem = MemSim::new();
+        let image = 0x14000_0000u64;
+        mem.map(image + 0x2000, 0x100);
+        mem.write_bytes(
+            image + 0x2000,
+            &[
+                0x06, 0x08, 0x0a, 0xc0, 0x2d, 0, 0, 0xc1, 0x03, 0x4e, 0x00, 0x30, 0, 0,
+            ],
+        );
+        let calls = |from, to| fh4_unwind_calls(&mut mem.reader(), image, 0x2000, 0x8000, from, to);
+        let destructor = Fh4UnwindCall {
+            target: image + 0x2dc0,
+            object: Some(0x80F0),
+        };
+        assert_eq!(calls(1, -1), [destructor]);
+        assert_eq!(calls(1, 0), [destructor]);
+        assert_eq!(calls(1, 1), []);
+        assert_eq!(calls(0, -1), []);
+        assert_eq!(
+            calls(2, -1),
+            [Fh4UnwindCall {
+                target: image + 0x3000,
+                object: None
+            }]
+        );
+        assert_eq!(calls(3, -1), [], "no such state");
+    }
+
     #[test]
     fn typed_match_prefers_correct_handler_not_first() {
         let mut mem = MemSim::new();
@@ -988,6 +1233,7 @@ mod tests {
                 n_ip_map: 0,
                 ip_to_state_map_rva: 0,
             },
+            fh4_unwind_map_rva: 0,
             continuation: [0; 2],
         };
         assert_eq!(
