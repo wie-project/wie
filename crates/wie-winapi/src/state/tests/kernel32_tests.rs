@@ -1647,16 +1647,15 @@ fn test_map_view_of_file_copies_bytes_into_guest_memory() {
     let _cleanup = std::fs::remove_file(&host);
 }
 
-/// `MapViewOfFileEx` is `MapViewOfFile` with a base hint WIE cannot honour: the
-/// bytes land in the same kind of guest region and the hint is ignored rather
-/// than refused.
+/// `MapViewOfFileEx` is `MapViewOfFile` at the base the program chose, or
+/// nowhere.
 #[test]
-fn test_map_view_of_file_ex_ignores_the_base_hint() {
+fn test_map_view_of_file_ex_maps_at_the_base() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
 
     let host = std::env::temp_dir().join(format!("wie-mapviewex-unit-{}.txt", std::process::id()));
-    std::fs::write(&host, b"hint-ignored").expect("write host file");
+    std::fs::write(&host, b"at-this-base").expect("write host file");
     let bottle =
         std::env::temp_dir().join(format!("wie-mapviewex-unit-bottle-{}", std::process::id()));
     std::fs::create_dir_all(bottle.join("drive_c")).expect("create bottle");
@@ -1694,14 +1693,12 @@ fn test_map_view_of_file_ex_ignores_the_base_hint() {
     .return_value;
 
     // MapViewOfFileEx(mapping, FILE_MAP_READ=4, 0, 0, 0, address 0x40000000).
-    const BASE_HINT: u64 = 0x4000_0000;
+    const BASE: u64 = 0x4000_0000;
     write_regs(&mut engine, mapping_handle, 4, 0, 0, STACK_TOP);
     engine
         .mem_write(STACK_TOP + 0x28, &0_u64.to_le_bytes())
         .ok(); // dwNumberOfBytesToMap
-    engine
-        .mem_write(STACK_TOP + 0x30, &BASE_HINT.to_le_bytes())
-        .ok(); // lpBaseAddress
+    engine.mem_write(STACK_TOP + 0x30, &BASE.to_le_bytes()).ok(); // lpBaseAddress
     let view_va = kernel32::handle_map_view_of_file_ex(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
@@ -1709,17 +1706,27 @@ fn test_map_view_of_file_ex_ignores_the_base_hint() {
     ))
     .expect("MapViewOfFileEx")
     .return_value;
-    assert_ne!(view_va, 0, "view must be a guest VA");
-    assert_ne!(view_va, BASE_HINT, "the base hint is not honoured");
+    assert_eq!(view_va, BASE);
 
     let mut read_back = [0_u8; 12];
     engine
         .mem_read(view_va, &mut read_back)
         .expect("read mapped view");
     assert_eq!(
-        &read_back, b"hint-ignored",
+        &read_back, b"at-this-base",
         "bytes copied into guest memory"
     );
+
+    // The base is taken now.
+    write_regs(&mut engine, mapping_handle, 4, 0, 0, STACK_TOP);
+    engine.mem_write(STACK_TOP + 0x30, &BASE.to_le_bytes()).ok();
+    let taken = kernel32::handle_map_view_of_file_ex(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("MapViewOfFileEx");
+    assert_eq!((taken.return_value, state.process.last_error), (0, 487));
 
     write_regs(&mut engine, view_va, 0, 0, 0, STACK_TOP);
     kernel32::handle_unmap_view_of_file(&mut HandlerContext::new(

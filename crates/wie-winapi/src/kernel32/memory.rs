@@ -28,6 +28,8 @@ const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 const FILE_MAP_COPY: u64 = 0x1;
 /// `FILE_MAP_WRITE` (`MapViewOfFile` access bit; `FILE_MAP_ALL_ACCESS` has it).
 const FILE_MAP_WRITE: u64 = 0x2;
+/// `ERROR_MAPPED_ALIGNMENT`: a view's base is not at a 64 KiB boundary.
+const ERROR_MAPPED_ALIGNMENT: u32 = 1132;
 /// Byte size of `MEMORY_BASIC_INFORMATION` (winnt.h, Win64).
 const MEMORY_BASIC_INFORMATION_SIZE: u64 = 48;
 
@@ -203,15 +205,15 @@ pub fn handle_map_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         offset_high,
         offset_low,
         num_bytes,
+        0,
     )
 }
 
 /// Handles `KERNEL32.dll!MapViewOfFileEx`.
 ///
-/// The same view as [`handle_map_view_of_file`]. `lpBaseAddress` is only a hint
-/// on Windows, and WIE cannot honour it either: the view is a host copy in a
-/// guest region `virtual_alloc` picked, so the requested base is ignored rather
-/// than refusing to map.
+/// The same view as [`handle_map_view_of_file`], at `lpBaseAddress` if that is
+/// not NULL. No view elsewhere if the address is taken, as on Windows: an
+/// emulator maps one section at several distances from its base.
 pub fn handle_map_view_of_file_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let mapping_handle = engine
@@ -228,6 +230,7 @@ pub fn handle_map_view_of_file_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApi
         .context("failed to read R9 for MapViewOfFileEx")?;
     let num_bytes =
         arg(engine, 4).context("failed to read dwNumberOfBytesToMap for MapViewOfFileEx")?;
+    let base = arg(engine, 5).context("failed to read lpBaseAddress for MapViewOfFileEx")?;
     map_view_of_file(
         ctx,
         mapping_handle,
@@ -235,11 +238,13 @@ pub fn handle_map_view_of_file_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApi
         offset_high,
         offset_low,
         num_bytes,
+        base,
     )
 }
 
 /// Shared `MapViewOfFile`/`MapViewOfFileEx` body: copy the mapping's bytes at
-/// `offset_high:offset_low` into a fresh guest region and return its VA.
+/// `offset_high:offset_low` into a guest region, at `base` if that is not 0, and
+/// return its VA.
 fn map_view_of_file(
     ctx: &mut HandlerContext<'_>,
     mapping_handle: u64,
@@ -247,6 +252,7 @@ fn map_view_of_file(
     offset_high: u64,
     offset_low: u64,
     num_bytes: u64,
+    base: u64,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -262,6 +268,7 @@ fn map_view_of_file(
             mapping_handle,
             offset,
             num_bytes,
+            base,
         )?
         else {
             state.process.last_error = ERROR_INVALID_HANDLE;
@@ -309,7 +316,13 @@ fn map_view_of_file(
         && let Some(file) = &mapping.file
         && let Some(pages) = shared_file_pages(file, offset, view_len_usize)
     {
-        let va = engine.map_shared(&pages, 0, view_len_usize, PAGE_READONLY)?;
+        let va = match engine.map_shared(base, &pages, 0, view_len_usize, PAGE_READONLY) {
+            Ok(va) => va,
+            Err(error) => {
+                state.process.last_error = memory_error(&error);
+                return ret_u64(engine, 0, "MapViewOfFile");
+            }
+        };
         crate::kernel32::file_io::coherence::register_view(
             state,
             va,
@@ -324,9 +337,22 @@ fn map_view_of_file(
     }
 
     // Allocate a private guest region and copy the file's bytes into it.
-    let va = engine
-        .virtual_alloc(0, view_len_usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
-        .map_err(|e| anyhow::anyhow!("MapViewOfFile guest allocation failed: {e}"))?;
+    if !base.is_multiple_of(wie_cpu::GUEST_ALLOC_GRANULARITY) {
+        state.process.last_error = ERROR_MAPPED_ALIGNMENT;
+        return ret_u64(engine, 0, "MapViewOfFile");
+    }
+    let va = match engine.virtual_alloc(
+        base,
+        view_len_usize,
+        MEM_RESERVE | MEM_COMMIT,
+        PAGE_READWRITE,
+    ) {
+        Ok(va) => va,
+        Err(error) => {
+            state.process.last_error = memory_error(&error);
+            return ret_u64(engine, 0, "MapViewOfFile");
+        }
+    };
     let read = match (&mapping.file, engine.host_slice_mut(va, view_len_usize)) {
         (Some(file), Some(view)) => crate::vfs::read_file_at(file, offset, view),
         (Some(file), None) => {
@@ -572,7 +598,7 @@ fn done(value: u64) -> Answer {
     }
 }
 
-fn memory_error(error: &wie_cpu::CpuError) -> u32 {
+pub(super) fn memory_error(error: &wie_cpu::CpuError) -> u32 {
     wie_cpu::win32_from_cpu_error(error).unwrap_or(ERROR_INVALID_PARAMETER)
 }
 
