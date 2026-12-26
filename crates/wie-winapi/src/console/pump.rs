@@ -40,17 +40,13 @@ pub fn pump(console: &mut ConsoleState, timeout_ms: i32) -> usize {
     let before = console.pending_input.len();
 
     // A resize is reported by signal, so check it even when no bytes arrive.
-    if host_term::resize_pending()
-        && let Some(size) = console.sync_window_size()
-        && console.input_mode & super::ENABLE_WINDOW_INPUT != 0
-    {
-        console
-            .pending_input
-            .push_back(InputRecord::WindowBufferSize(size));
+    // A pseudo console's size is there to look at.
+    if console.pty.is_some() || host_term::resize_pending() {
+        console.sync_window_size();
     }
 
     // SIGINT → Ctrl+C key event, delivered even when no bytes are pending.
-    if host_term::drain_ctrlc() {
+    if console.pty.is_none() && host_term::drain_ctrlc() {
         console.pending_input.push_back(InputRecord::Key(KeyEvent {
             key_down: true,
             repeat_count: 1,
@@ -61,9 +57,16 @@ pub fn pump(console: &mut ConsoleState, timeout_ms: i32) -> usize {
         }));
     }
 
-    if host_term::is_tty() && host_term::poll_stdin_ready(timeout_ms) {
+    let ready = match &console.pty {
+        Some(pty) => pty.poll(timeout_ms),
+        None => host_term::is_tty() && host_term::poll_stdin_ready(timeout_ms),
+    };
+    if ready {
         let mut chunk = [0_u8; READ_CHUNK];
-        let got = host_term::read_stdin(&mut chunk);
+        let got = match &console.pty {
+            Some(pty) => pty.read(&mut chunk),
+            None => host_term::read_stdin(&mut chunk),
+        };
         if got > 0
             && let Some(bytes) = chunk.get(..got)
             && console.input_bytes.len() < MAX_PENDING_BYTES
@@ -80,13 +83,13 @@ pub fn pump(console: &mut ConsoleState, timeout_ms: i32) -> usize {
         if used > 0 {
             console.input_bytes.drain(..used);
         }
-        let mouse_enabled = console.input_mode & super::ENABLE_MOUSE_INPUT != 0;
+        let mouse_enabled = console.input_mode() & super::ENABLE_MOUSE_INPUT != 0;
         for record in records {
             // Windows filters by mode at the queue, not at ReadConsoleInput.
             let keep = match record {
                 InputRecord::Mouse(_) => mouse_enabled,
                 InputRecord::WindowBufferSize(_) => {
-                    console.input_mode & super::ENABLE_WINDOW_INPUT != 0
+                    console.input_mode() & super::ENABLE_WINDOW_INPUT != 0
                 }
                 InputRecord::Key(_) => true,
             };
@@ -105,15 +108,12 @@ pub fn pump(console: &mut ConsoleState, timeout_ms: i32) -> usize {
 /// no mouse bytes at all until asked. Mode 1000 reports button events, 1002
 /// adds drag motion, and 1006 switches to the SGR encoding that survives
 /// terminals wider than 223 columns.
-pub fn set_mouse_reporting(enabled: bool) {
-    if !host_term::is_tty() {
-        return;
-    }
-    if enabled {
-        host_term::write_stdout(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+pub fn set_mouse_reporting(console: &ConsoleState, enabled: bool) {
+    console.write_sequence(if enabled {
+        "\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1006h"
     } else {
-        host_term::write_stdout(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l");
-    }
+        "\u{1b}[?1006l\u{1b}[?1002l\u{1b}[?1000l"
+    });
 }
 
 /// Serialise one record into the 20-byte `INPUT_RECORD` layout.
@@ -194,7 +194,7 @@ pub fn next_key_press(console: &mut ConsoleState, block: bool) -> Option<super::
         if added == 0 && !block {
             return None;
         }
-        if added == 0 && block && !host_term::is_tty() {
+        if added == 0 && block && !console.is_tty() {
             // No terminal to block on; refusing to spin is better than hanging.
             return None;
         }
@@ -207,10 +207,10 @@ pub fn next_key_press(console: &mut ConsoleState, block: bool) -> Option<super::
 /// program that calls `ReadConsoleInput` without first clearing
 /// `ENABLE_LINE_INPUT` still needs cbreak mode to get per-key delivery.
 pub fn ensure_input_ready(console: &ConsoleState) {
-    if host_term::raw_active() {
+    if console.pty.is_some() || host_term::raw_active() {
         return;
     }
-    let processed = console.input_mode & super::ENABLE_PROCESSED_INPUT != 0;
+    let processed = console.input_mode() & super::ENABLE_PROCESSED_INPUT != 0;
     host_term::enter_raw(processed);
 }
 
