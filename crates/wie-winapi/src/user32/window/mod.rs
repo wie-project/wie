@@ -66,9 +66,10 @@ pub use text::{
 #[cfg(test)]
 pub(crate) use geom::WINDOWPLACEMENT_LENGTH;
 pub(crate) use geom::sys_color;
+pub use geom::sys_colorref;
 pub(crate) use mgr::{default_activate, deliver_focus_change, show_window};
 pub use pos::HOST_GEOMETRY_WPARAM;
-pub(crate) use pos::{default_pos_changed, host_move, host_resize, sys_command_show};
+pub(crate) use pos::{default_pos_changed, host_move, host_resize, peer_request, sys_command_show};
 pub(crate) use text::{set_window_font, window_font};
 
 /// Handles `USER32.dll!GetWindowRect`.
@@ -79,25 +80,29 @@ pub fn handle_get_window_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 
     let rect_va = read_arg(engine, ArgReg::Rdx, "GetWindowRect")?;
 
-    let window = find_window(state, window_handle);
-    let success = window.is_some() && rect_va != 0;
+    let caller = state.process.process_id;
+    let rect = find_window(state, window_handle)
+        .map(|window| (window.x, window.y, window.width, window.height))
+        .or_else(|| {
+            crate::present::peer_windows::foreign_window(window_handle, caller)
+                .map(|window| (window.x, window.y, window.width, window.height))
+        });
+    let success = rect.is_some() && rect_va != 0;
 
-    if let Some(window) = window.filter(|_| rect_va != 0) {
-        let right = window
-            .x
-            .checked_add(window.width)
+    if let Some((x, y, width, height)) = rect.filter(|_| rect_va != 0) {
+        let right = x
+            .checked_add(width)
             .context("GetWindowRect right coordinate overflow")?;
 
-        let bottom = window
-            .y
-            .checked_add(window.height)
+        let bottom = y
+            .checked_add(height)
             .context("GetWindowRect bottom coordinate overflow")?;
 
         // One shared-lock borrow instead of four per-field writes; the RECT
         // layout + pinned offsets live in `crate::guest_layout::WinRect`.
         with_typed_write::<WinRect, _, _>(engine, rect_va, |rect| {
-            rect.left = window.x;
-            rect.top = window.y;
+            rect.left = x;
+            rect.top = y;
             rect.right = right;
             rect.bottom = bottom;
             Ok(())
