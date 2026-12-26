@@ -46,7 +46,9 @@ pub use memory::{
     DEFAULT_LAYOUT, FAKE_API_BASE, FAKE_API_SIZE, PROCESS_HEAP_BASE, PROCESS_HEAP_HANDLE,
     PROCESS_HEAP_SIZE, RuntimeMemoryLayout,
 };
-pub use session::{GuestHandle, MenuNode, RuntimeProfile, RuntimeSession, SessionOptions};
+pub use session::{
+    ChildFrame, GuestHandle, MenuNode, RuntimeProfile, RuntimeSession, SessionOptions,
+};
 pub use trace::{
     EntryTraceEvent, EntryTraceSummary, EntryTraceTermination, MicroRunOptions, MicroRunSummary,
     RuntimeRunSummary, entry_trace, run_micro_exe, run_micro_exe_with_options,

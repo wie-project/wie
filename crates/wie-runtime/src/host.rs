@@ -54,9 +54,9 @@ pub use wie_winapi::port::{
     Dimension, DisplayMetrics, FileDialogFilter, FileDialogPick, FileDialogRequest, FrameStyle,
     HOST_GEOMETRY_WPARAM, HostShow, Hwnd, IRect, ImageFile, MessageQueueIdlePolicy, RawInputPost,
     RawMouseButton, RawMouseReport, SurfaceFrame, TaskDialogPick, TaskDialogRequest, VolumeConfig,
-    WinMsg, bottle_root_from_env, drive_d_from_env, guest_path_to_host, host_path_to_guest,
-    is_legacy_keyboard_input_excluded, is_legacy_mouse_input_excluded, is_winapi_implemented,
-    post_raw_keyboard_event, post_raw_mouse_event, seed_default_skeleton,
+    WakeCallback, WinMsg, bottle_root_from_env, drive_d_from_env, guest_path_to_host,
+    host_path_to_guest, is_legacy_keyboard_input_excluded, is_legacy_mouse_input_excluded,
+    is_winapi_implemented, post_raw_keyboard_event, post_raw_mouse_event, seed_default_skeleton,
 };
 
 // The process-wide GPU device and the guest render targets, published for the
@@ -68,9 +68,12 @@ pub use wie_winapi::port::{GpuDevice, RenderTarget, gpu_device_created, shared_g
 // owns the download and its progress display; what it may store, and where,
 // is decided here.
 pub use wie_winapi::port::{
-    GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, guest_dll_cache_dir,
+    GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, delayed_deps, guest_dll_cache_dir,
     guest_dll_override, guest_dll_url, managed_guest_dll, store_guest_dll,
 };
+
+// What a .NET image calls, for the host to fetch: no import table says so.
+pub use wie_winapi::port::called_libraries;
 
 // The print-job bridge hands the host a plain-data payload (a Rust type with no
 // guest-visible layout), so the host callback signature — not the emulator —
@@ -94,7 +97,9 @@ pub use wie_winapi::console::{
 };
 pub use wie_winapi::vfs::path::{drive_letter, normalize_windows_path_separators};
 
+pub use crate::ChildFrame;
 use crate::GuestHandle;
+pub use crate::session::on_child_process;
 
 /// Which mouse button a host raw-input report describes.
 ///
