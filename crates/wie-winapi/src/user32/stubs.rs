@@ -10,7 +10,7 @@ use crate::guest_layout::{
     WinPoint, default_ui_log_font_a, default_ui_log_font_w,
 };
 use crate::guest_memory::write_u32;
-use crate::win64_args::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, arg, read_arg};
 use zerocopy::IntoBytes;
 
 /// Win32 `ERROR_INVALID_PARAMETER` (raw-input probes return it).
@@ -919,6 +919,7 @@ pub fn handle_set_window_rgn(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 pub fn handle_system_parameters_info_impl(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
+    dpi: u32,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let display = ctx.state.display;
@@ -986,11 +987,11 @@ pub fn handle_system_parameters_info_impl(
             ctx.finish(1)
         }
         SPI_GETNONCLIENTMETRICS if value_va != 0 => {
-            let answered = write_non_client_metrics(engine, value_va, param, wide)?;
+            let answered = write_non_client_metrics(engine, value_va, param, wide, dpi)?;
             ctx.finish(answered)
         }
         SPI_GETICONTITLELOGFONT if value_va != 0 => {
-            let answered = write_icon_title_log_font(engine, value_va, param, wide)?;
+            let answered = write_icon_title_log_font(engine, value_va, param, wide, dpi)?;
             ctx.finish(answered)
         }
         _ => {
@@ -1000,7 +1001,7 @@ pub fn handle_system_parameters_info_impl(
     }
 }
 
-/// Writes the `NONCLIENTMETRICSA`/`NONCLIENTMETRICSW` 96-DPI defaults and
+/// Writes the default `NONCLIENTMETRICSA`/`NONCLIENTMETRICSW` for `dpi` and
 /// returns the API result (1 written, 0 refused).
 ///
 /// `cbSize` decides how much is written, and the caller may state it in either
@@ -1017,6 +1018,7 @@ fn write_non_client_metrics(
     value_va: u64,
     param: u64,
     wide: bool,
+    dpi: u32,
 ) -> Result<u64> {
     let (xp_size, vista_size) = if wide {
         (NONCLIENTMETRICS_W_XP_SIZE, NONCLIENTMETRICS_W_SIZE)
@@ -1036,10 +1038,10 @@ fn write_non_client_metrics(
     }
     let write_len = usize::try_from(cb_size).context("NONCLIENTMETRICS cbSize must fit usize")?;
     if wide {
-        let metrics = NonClientMetricsW::at_96_dpi(cb_size);
+        let metrics = NonClientMetricsW::at_dpi(cb_size, dpi);
         super::write_guest_bytes(engine, value_va, &metrics.as_bytes()[..write_len])?;
     } else {
-        let metrics = NonClientMetricsA::at_96_dpi(cb_size);
+        let metrics = NonClientMetricsA::at_dpi(cb_size, dpi);
         super::write_guest_bytes(engine, value_va, &metrics.as_bytes()[..write_len])?;
     }
     Ok(1)
@@ -1057,19 +1059,20 @@ fn write_icon_title_log_font(
     value_va: u64,
     param: u64,
     wide: bool,
+    dpi: u32,
 ) -> Result<u64> {
     if wide {
         let size = core::mem::size_of::<LogFontW>() as u64;
         if param != 0 && param < size {
             return Ok(0);
         }
-        super::write_guest_bytes(engine, value_va, default_ui_log_font_w().as_bytes())?;
+        super::write_guest_bytes(engine, value_va, default_ui_log_font_w(dpi).as_bytes())?;
     } else {
         let size = core::mem::size_of::<LogFontA>() as u64;
         if param != 0 && param < size {
             return Ok(0);
         }
-        super::write_guest_bytes(engine, value_va, default_ui_log_font_a().as_bytes())?;
+        super::write_guest_bytes(engine, value_va, default_ui_log_font_a(dpi).as_bytes())?;
     }
     Ok(1)
 }
@@ -1078,25 +1081,28 @@ fn write_icon_title_log_font(
 pub fn handle_system_parameters_info_a(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    handle_system_parameters_info_impl(ctx, false)
+    handle_system_parameters_info_impl(ctx, false, crate::dpi::dpi())
 }
 /// Handles `USER32.dll!SystemParametersInfoW`.
 pub fn handle_system_parameters_info_w(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    handle_system_parameters_info_impl(ctx, true)
+    handle_system_parameters_info_impl(ctx, true, crate::dpi::dpi())
 }
 /// Handles `USER32.dll!SystemParametersInfoForDpi`.
 ///
-/// The `dpi` argument is the fifth, so it arrives in a stack slot rather than a
-/// register: nothing here reads it, because the metrics this session reports
-/// are already the ones the window is drawn at. The action table is
+/// The action table is
 /// [`handle_system_parameters_info_impl`]'s, in its `W` (Unicode) form —
 /// `SystemParametersInfoForDpi` has no ANSI variant.
 pub fn handle_system_parameters_info_for_dpi(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    handle_system_parameters_info_impl(ctx, true)
+    // The fifth argument.
+    let dpi = arg(ctx.engine, 4)?;
+    let dpi = u32::try_from(dpi & 0xFFFF_FFFF)
+        .ok()
+        .filter(|&dpi| dpi != 0);
+    handle_system_parameters_info_impl(ctx, true, dpi.unwrap_or_else(crate::dpi::dpi))
 }
 /// Handles `USER32.dll!UnregisterDeviceNotification` — no notifications.
 pub fn handle_unregister_device_notification(
@@ -1144,10 +1150,10 @@ pub fn handle_set_sys_colors(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     ctx.finish(1)
 }
 
-/// Handles `USER32.dll!GetDpiForSystem` — the 100% DPI
-/// (`USER_DEFAULT_SCREEN_DPI`), matching `GetDpiForWindow`.
+/// Handles `USER32.dll!GetDpiForSystem` — [`crate::dpi`], matching
+/// `GetDpiForWindow`.
 pub fn handle_get_dpi_for_system(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    ctx.finish(96)
+    ctx.finish(u64::from(crate::dpi::dpi()))
 }
 
 /// Handles `USER32.dll!SetThreadDpiAwarenessContext` — no per-thread DPI
@@ -1188,7 +1194,7 @@ pub fn handle_is_valid_dpi_awareness_context(
 /// Handles `USER32.dll!GetThreadDpiAwarenessContext` — the same system-aware
 /// context [`crate::win32u::nt_user`] answers for the process.
 ///
-/// One desktop at 96 dpi is the whole model (see
+/// One desktop with one DPI is the whole model (see
 /// `DPI_AWARENESS_CONTEXT_SYSTEM_AWARE`), and a thread cannot be more aware
 /// than its process here, so the two answers agree by construction.
 pub fn handle_get_thread_dpi_awareness_context(
@@ -1209,15 +1215,15 @@ pub fn handle_get_awareness_from_dpi_awareness_context(
     ctx.finish(if context == 0 { 0 } else { SYSTEM_AWARE })
 }
 
-/// Handles `USER32.dll!GetDpiFromDpiAwarenessContext` — the one 96 dpi
+/// Handles `USER32.dll!GetDpiFromDpiAwarenessContext` — the one DPI
 /// [`handle_get_dpi_for_system`] reports.
 pub fn handle_get_dpi_from_dpi_awareness_context(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    ctx.finish(96)
+    ctx.finish(u64::from(crate::dpi::dpi()))
 }
 
-/// Handles `USER32.dll!GetDpiForMonitorInternal` — S_OK with the one 96 dpi
+/// Handles `USER32.dll!GetDpiForMonitorInternal` — S_OK with the one DPI
 /// [`handle_get_dpi_for_system`] reports, for whichever monitor is asked.
 ///
 /// This is the behind-`shcore!GetDpiForMonitor` entry point, not a documented
@@ -1232,10 +1238,10 @@ pub fn handle_get_dpi_for_monitor_internal(
     let dpi_x_va = ctx.engine.read_r8()?;
     let dpi_y_va = ctx.engine.read_r9()?;
     if dpi_x_va != 0 {
-        write_u32(ctx.engine, dpi_x_va, 96)?;
+        write_u32(ctx.engine, dpi_x_va, crate::dpi::dpi())?;
     }
     if dpi_y_va != 0 {
-        write_u32(ctx.engine, dpi_y_va, 96)?;
+        write_u32(ctx.engine, dpi_y_va, crate::dpi::dpi())?;
     }
     ctx.finish(0)
 }

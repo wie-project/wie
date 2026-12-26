@@ -1,8 +1,7 @@
 use super::{
-    Context, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE,
-    FAKE_DEVICE_CONTEXT_HANDLE, FAKE_MONITOR_HANDLE, HandlerContext, Result, WinApiHandlerResult,
-    checked_address, write_guest_fixed_ansi, write_guest_fixed_utf16, write_guest_i32,
-    write_guest_u32,
+    DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE, FAKE_DEVICE_CONTEXT_HANDLE,
+    FAKE_MONITOR_HANDLE, HandlerContext, Result, WinApiHandlerResult, checked_address,
+    write_guest_fixed_ansi, write_guest_fixed_utf16, write_guest_i32, write_guest_u32,
 };
 use crate::state::DisplayMetrics;
 use crate::win64_args::{ArgReg, read_arg};
@@ -79,7 +78,26 @@ pub(crate) fn write_monitor_info(
 
     Ok(())
 }
-pub(crate) fn fake_system_metric(metric_index: u64, display: &DisplayMetrics) -> u64 {
+/// `SM_*` lengths that grow with the DPI: scroll bars, icons, cursors, captions,
+/// menus and the sizes made of them. Borders, the slop of a drag and counts do
+/// not, and the desktop has its own size.
+const fn grows_with_dpi(metric_index: u64) -> bool {
+    matches!(
+        metric_index,
+        2..=4 | 9..=15 | 20 | 21 | 28..=31 | 34 | 35 | 38 | 39 | 49..=55 | 57 | 58 | 71 | 72
+    )
+}
+
+pub(crate) fn system_metric(metric_index: u64, display: &DisplayMetrics, dpi: u32) -> u64 {
+    let base = fake_system_metric(metric_index, display);
+    if !grows_with_dpi(metric_index) {
+        return base;
+    }
+    let length = i32::try_from(base).unwrap_or(i32::MAX);
+    u64::try_from(crate::dpi::scaled_to(length, dpi)).unwrap_or(base)
+}
+
+fn fake_system_metric(metric_index: u64, display: &DisplayMetrics) -> u64 {
     // Standard SM_* values for the session's DisplayMetrics desktop (matches
     // GetDeviceCaps HORZRES/VERTRES). Identical return values are merged into
     // one arm (clippy match_same_arms); every metric whose real value is 0
@@ -168,7 +186,7 @@ pub fn handle_get_system_metrics(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let metric_index = read_arg(engine, ArgReg::Rcx, "GetSystemMetrics")?;
 
     let display = ctx.state.display;
-    let return_value = fake_system_metric(metric_index, &display);
+    let return_value = system_metric(metric_index, &display, crate::dpi::dpi());
 
     ctx.finish(return_value)
 }
@@ -428,17 +446,6 @@ pub fn handle_enum_display_devices_w(ctx: &mut HandlerContext<'_>) -> Result<Win
 
     ctx.finish(return_value)
 }
-pub(crate) fn scale_system_metric_for_dpi(base_value: u64, dpi: u64) -> Result<u64> {
-    if dpi == 0 {
-        return Ok(base_value);
-    }
-
-    // Floor-scale: base * dpi / 96 (Win32 DPI convention).
-    let product = base_value
-        .checked_mul(dpi)
-        .context("GetSystemMetricsForDpi multiplication overflow")?;
-    Ok(product.checked_div(96).unwrap_or(0))
-}
 /// Handles dynamic `USER32.dll!GetSystemMetricsForDpi`.
 pub fn handle_get_system_metrics_for_dpi(
     ctx: &mut HandlerContext<'_>,
@@ -449,8 +456,9 @@ pub fn handle_get_system_metrics_for_dpi(
     let dpi = read_arg(engine, ArgReg::Rdx, "GetSystemMetricsForDpi")?;
 
     let display = ctx.state.display;
-    let base_value = fake_system_metric(metric_index, &display);
-    let return_value = scale_system_metric_for_dpi(base_value, dpi)?;
+    let dpi = u32::try_from(dpi & 0xFFFF_FFFF).unwrap_or(0);
+    let dpi = if dpi == 0 { crate::dpi::dpi() } else { dpi };
+    let return_value = system_metric(metric_index, &display, dpi);
 
     ctx.finish(return_value)
 }
