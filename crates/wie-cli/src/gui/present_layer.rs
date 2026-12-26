@@ -49,7 +49,7 @@ use objc2_quartz_core::{
 };
 use safe_metal::iosurface::IoSurface;
 use safe_metal::texture::PixelFormat;
-use wie_runtime::host::{IRect, SurfaceFrame};
+use wie_runtime::host::{ChildFrame, IRect, SurfaceFrame};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -82,6 +82,14 @@ struct FrameSurface {
     synced: Option<u64>,
 }
 
+/// The layer of a child window that presents frames of its own.
+struct ChildLayer {
+    hwnd: u64,
+    layer: Retained<CALayer>,
+    /// Generation of the frame it shows.
+    shown: Option<u64>,
+}
+
 /// Core Animation present backend for one winit window.
 pub(crate) struct LayerPresenter {
     /// The winit window, kept so the presenter can re-read its NSView (bounds,
@@ -110,6 +118,8 @@ pub(crate) struct LayerPresenter {
     /// PUBLISH; if that publish did not reach the surfaces (an error, a size
     /// recreation) a region-limited write would lose the difference for good.
     force_full: bool,
+    /// Sublayers of `layer`, back to front.
+    children: Vec<ChildLayer>,
 }
 
 impl LayerPresenter {
@@ -118,8 +128,8 @@ impl LayerPresenter {
     /// `wantsLayer` is what makes AppKit create the view's backing layer; the
     /// guest frame then goes into a sublayer of it, which keeps AppKit's own
     /// layer contents untouched (nothing on this path draws through the view).
-    pub(crate) fn init(window: &Arc<Window>) -> Result<Self> {
-        let layer = attach_frame_layer(window)?;
+    pub(crate) fn init(window: &Arc<Window>, translucent: bool) -> Result<Self> {
+        let layer = attach_frame_layer(window, translucent)?;
         let mut presenter = Self {
             window: Arc::clone(window),
             layer,
@@ -131,9 +141,70 @@ impl LayerPresenter {
             front: None,
             last_published: None,
             force_full: true,
+            children: Vec::new(),
         };
         presenter.fit_layer()?;
         Ok(presenter)
+    }
+
+    /// Show `children`, back to front, over the window's own frame.
+    pub(crate) fn present_children(&mut self, children: &[ChildFrame]) {
+        if !self
+            .children
+            .iter()
+            .map(|old| old.hwnd)
+            .eq(children.iter().map(|child| child.hwnd))
+        {
+            let mut old = std::mem::take(&mut self.children);
+            self.children = children
+                .iter()
+                .map(|child| {
+                    let known = old.iter().position(|layer| layer.hwnd == child.hwnd);
+                    known.map_or_else(
+                        || ChildLayer {
+                            hwnd: child.hwnd,
+                            layer: frame_layer(false),
+                            shown: None,
+                        },
+                        |index| old.swap_remove(index),
+                    )
+                })
+                .collect();
+            for gone in old {
+                gone.layer.removeFromSuperlayer();
+            }
+            for child in &self.children {
+                // Adding a layer again moves it to the front.
+                self.layer.addSublayer(&child.layer);
+            }
+        }
+        for (slot, child) in self.children.iter_mut().zip(children) {
+            let (width, height) = (f64::from(child.width), f64::from(child.height));
+            let y = if self.layer.contentsAreFlipped() {
+                f64::from(child.y)
+            } else {
+                self.layer_size.1 - f64::from(child.y) - height
+            };
+            let place = CGRect::new(
+                CGPoint::new(f64::from(child.x), y),
+                CGSize::new(width, height),
+            );
+            if slot.layer.frame() != place {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                slot.layer.setFrame(place);
+                CATransaction::commit();
+            }
+            if slot.shown != Some(child.frame.generation)
+                && let Some(target) = &child.frame.gpu
+                && matches!(
+                    publish_surface(&slot.layer, target, false),
+                    Ok(PresentOutcome::Drawn)
+                )
+            {
+                slot.shown = Some(child.frame.generation);
+            }
+        }
     }
 
     /// The window changed size: re-fit the layer to the view.
@@ -178,6 +249,7 @@ impl LayerPresenter {
             region,
             generation,
             gpu,
+            clipped,
         } = frame;
         // A GPU frame already lives in an `IOSurface` the guest renderer drew
         // into, and the target only hands one over once its command buffer
@@ -187,7 +259,7 @@ impl LayerPresenter {
         if let Some(target) = gpu {
             self.force_full = true;
             self.front = None;
-            let outcome = publish_surface(&self.layer, &target);
+            let outcome = publish_surface(&self.layer, &target, clipped);
             if matches!(outcome, Ok(PresentOutcome::Drawn)) {
                 self.last_published = Some(generation);
             }
@@ -393,7 +465,7 @@ impl LayerPresenter {
         let Some(slot) = self.surfaces.get(index) else {
             bail!("layer present: surface {index} does not exist");
         };
-        set_contents(&self.layer, &slot.surface);
+        set_contents(&self.layer, &slot.surface, CGSize::new(1.0, 1.0));
         Ok(())
     }
 
@@ -433,23 +505,50 @@ impl LayerPresenter {
 fn publish_surface(
     layer: &CALayer,
     target: &wie_runtime::host::RenderTarget,
+    clipped: bool,
 ) -> Result<PresentOutcome> {
     let Some(surface) = target.presented_surface() else {
         // No frame has ever finished on the GPU (or the last one failed): keep
         // whatever is on screen rather than publishing a blank surface.
         return Ok(PresentOutcome::NotDrawn { retry: true });
     };
-    set_contents(layer, surface);
+    let part = if clipped { opaque_part(surface) } else { None };
+    let part = part.map_or(CGSize::new(1.0, 1.0), |(width, height)| {
+        CGSize::new(
+            f64::from(width) / f64::from(target.width()),
+            f64::from(height) / f64::from(target.height()),
+        )
+    });
+    set_contents(layer, surface, part);
     Ok(PresentOutcome::Drawn)
 }
 
-/// Set a CALayer's `contents` to an IOSurface, inside a transaction with implicit
+/// The size of the part of `surface` that was drawn, from its top left corner.
+///
+/// While its window is resized, Chromium draws into a surface larger than the
+/// window, whose edge cuts it off on Windows. The rest of it stays transparent.
+fn opaque_part(surface: &IoSurface) -> Option<(u32, u32)> {
+    let opaque = |texel: &[u8]| texel.get(3).is_some_and(|&alpha| alpha != 0);
+    let guard = surface.lock_read().ok()?;
+    let width = guard
+        .row(0)?
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .rposition(|texel| opaque(texel))?;
+    let height = (0..surface.height())
+        .rev()
+        .find(|&y| guard.row(y).is_some_and(opaque))?;
+    Some((u32::try_from(width).ok()? + 1, height + 1))
+}
+
+/// Set a CALayer's `contents` to the top left `part` of an IOSurface, inside a transaction with implicit
 /// actions disabled so the swap never animates.
 #[expect(
     unsafe_code,
     reason = "CALayer::setContents takes an untyped object pointer, and the IOSurface it must be given is a CoreFoundation object rather than an objc2 type"
 )]
-fn set_contents(layer: &CALayer, surface: &IoSurface) {
+fn set_contents(layer: &CALayer, surface: &IoSurface, part: CGSize) {
     // SAFETY: an IOSurfaceRef is a CoreFoundation object and a pointer to it is
     // what `contents` documents for a CoreVideo/IOSurface image. The caller
     // keeps `surface` alive (the render target or presenter owns it, and this
@@ -460,6 +559,7 @@ fn set_contents(layer: &CALayer, surface: &IoSurface) {
     // SAFETY: `contents` is the live IOSurface above; `setContents` is the
     // documented way to publish a surface-backed image on a CALayer.
     unsafe { layer.setContents(Some(contents)) };
+    layer.setContentsRect(CGRect::new(CGPoint::ZERO, part));
     CATransaction::commit();
 }
 
@@ -511,13 +611,12 @@ fn view_of(window: &Window) -> Result<&objc2_app_kit::NSView> {
     Ok(unsafe { &*appkit.ns_view.as_ptr().cast::<NSView>() })
 }
 
-/// Give `window`'s view a layer-backed sublayer for the guest frame and return
-/// it.
+/// A layer that shows a guest frame.
 #[expect(
     unsafe_code,
     reason = "the CALayer content gravity and filter constants are extern statics, so reaching them is unsafe"
 )]
-fn attach_frame_layer(window: &Arc<Window>) -> Result<Retained<CALayer>> {
+fn frame_layer(translucent: bool) -> Retained<CALayer> {
     let layer = CALayer::new();
     // The layer shows a stretched image of the guest surface: fill it rather
     // than letterbox it.
@@ -528,8 +627,15 @@ fn attach_frame_layer(window: &Arc<Window>) -> Result<Retained<CALayer>> {
     layer.setMinificationFilter(unsafe { kCAFilterNearest });
     // SAFETY: as above.
     layer.setMagnificationFilter(unsafe { kCAFilterNearest });
-    // A guest frame is opaque; saying so lets Core Animation skip the blend.
-    layer.setOpaque(true);
+    // Saying that a frame is opaque lets Core Animation skip the blend.
+    layer.setOpaque(!translucent);
+    layer
+}
+
+/// Give `window`'s view a layer-backed sublayer for the guest frame and return
+/// it.
+fn attach_frame_layer(window: &Arc<Window>, translucent: bool) -> Result<Retained<CALayer>> {
+    let layer = frame_layer(translucent);
     // Follow the view through a live resize instead of waiting for the next
     // present to re-fit the frame.
     layer.setAutoresizingMask(
@@ -601,7 +707,22 @@ fn copy_into_surface(
 mod tests {
     use wie_runtime::host::IRect;
 
-    use super::clip_region;
+    use super::{IoSurface, clip_region, opaque_part};
+
+    /// The part Chromium drew of a surface larger than its window.
+    #[test]
+    fn opaque_part_ends_at_the_last_drawn_pixel() {
+        let surface = IoSurface::new(8, 6, safe_metal::texture::PixelFormat::Bgra8Unorm)
+            .expect("a small surface");
+        assert_eq!(opaque_part(&surface), None, "nothing drawn");
+        {
+            let mut guard = surface.lock_write().expect("lock");
+            for y in 0..4 {
+                guard.row_mut(y).expect("row")[..5 * 4].fill(0xFF);
+            }
+        }
+        assert_eq!(opaque_part(&surface), Some((5, 4)));
+    }
 
     /// A region running past the frame edge is clipped to the frame.
     #[test]
