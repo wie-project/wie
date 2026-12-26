@@ -44,6 +44,8 @@ pub mod app;
 pub mod arg_preflight;
 pub mod capture;
 #[cfg(target_os = "macos")]
+mod clipboard;
+#[cfg(target_os = "macos")]
 pub mod file_dialog;
 pub mod headless;
 #[cfg(target_os = "macos")]
