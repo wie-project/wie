@@ -67,6 +67,8 @@ const KERNELBASE_BUILTINS: &[&str] = &[
     "version.dll",
     "shlwapi.dll",
     "ntdll.dll",
+    // `LoadString` and `CharUpper` and their like.
+    "user32.dll",
 ];
 
 /// Extended search order for `api-ms-win-*` / `ext-ms-win-*` sets that also
@@ -192,6 +194,7 @@ pub fn is_winapi_library(library: &str) -> bool {
             | "winscard.dll"
             | "odbc32.dll"
             | "ctapi32.dll"
+            | "conpty.dll"
             | "dxcore.dll"
             | "msv1_0.dll"
             | "kerberos.dll"
@@ -476,6 +479,7 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
             crate::device_stubs::EXPORTS.contains(&n)
         }
         "ctapi32.dll" => crate::ctapi32::EXPORTS.contains(&n),
+        "conpty.dll" => crate::console::conpty::EXPORTS.contains(&n),
         "dxcore.dll" => crate::dxcore::EXPORTS.contains(&n),
         "msv1_0.dll" | "kerberos.dll" => crate::auth_packages::EXPORTS.contains(&n),
         "qcap.dll" => crate::qcap::EXPORTS.contains(&n),
@@ -593,6 +597,7 @@ pub(crate) const SOFT_EXPORTS: &[(&str, &[&str])] = &[
     ("winspool.drv", crate::winspool::EXPORTS),
     ("wlanapi.dll", crate::device_stubs::EXPORTS),
     ("ctapi32.dll", crate::ctapi32::EXPORTS),
+    ("conpty.dll", crate::console::conpty::EXPORTS),
     ("dxcore.dll", crate::dxcore::EXPORTS),
     ("msv1_0.dll", crate::auth_packages::EXPORTS),
     ("qcap.dll", crate::qcap::EXPORTS),
