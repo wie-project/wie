@@ -13,6 +13,7 @@
 )]
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::backend::{PAGE_SIZE, PAGE_SIZE_USIZE};
@@ -263,6 +264,17 @@ pub(crate) struct HostExtent {
     pub(crate) serial: u64,
 }
 
+/// Host pages about to be replaced: where the guest has them, their first host
+/// address, and the [`HostExtent::serial`] of their arena.
+pub(crate) struct PagesApart {
+    pub(crate) guest: Range<u64>,
+    pub(crate) host: usize,
+    pub(crate) arena: u64,
+}
+
+/// Runs its second argument while nothing but this process maps the pages.
+pub(crate) type Apart<'a> = &'a mut dyn FnMut(PagesApart, &mut dyn FnMut());
+
 /// Sorted set of non-overlapping arenas (by guest base).
 #[derive(Default)]
 pub(super) struct ArenaSet {
@@ -301,6 +313,8 @@ pub(super) struct ArenaView {
     borrowed: bool,
     /// See [`MmapArena::from_file`].
     from_file: bool,
+    /// See [`MmapArena::serial`].
+    serial: u64,
 }
 
 impl ArenaView {
@@ -354,6 +368,21 @@ impl ArenaSet {
             removed: 0,
             lately_removed: VecDeque::new(),
         }
+    }
+
+    /// Every arena: guest base, host base, length, and whether it is a view of
+    /// pages it does not own.
+    pub(super) fn spans(&self) -> Vec<(u64, usize, usize, bool)> {
+        let arenas = self.read_arenas();
+        let span = |one: &MmapArena| {
+            (
+                one.guest_base,
+                one.host as usize,
+                one.size,
+                one.is_borrowed(),
+            )
+        };
+        arenas.iter().map(span).collect()
     }
 
     /// Arenas dropped so far.
@@ -415,6 +444,7 @@ impl ArenaSet {
             host: arena.host(),
             borrowed: arena.is_borrowed(),
             from_file: arena.from_file,
+            serial: arena.serial,
         })
     }
 
@@ -621,6 +651,47 @@ impl ArenaSet {
             size: a.size,
             serial: a.serial,
         })
+    }
+
+    /// How many bytes of `ranges` (sorted) are in RAM, in whole host pages.
+    pub(super) fn resident_bytes(&self, ranges: &[(u64, u64)]) -> u64 {
+        let arenas = self.read_arenas();
+        let page = crate::mem::alloc::host_page_size();
+        let mut pages = 0;
+        // Host address the pages below which are counted: two ranges can share
+        // a host page.
+        let mut counted = 0_usize;
+        for &(from, to) in ranges {
+            let mut at = from;
+            while at < to {
+                let found = Self::candidate_index(&arenas, at).and_then(|index| arenas.get(index));
+                let Some(arena) = found.filter(|arena| arena.contains_va(at)) else {
+                    break;
+                };
+                let end = to.min(arena.guest_end());
+                let host = |va: u64| {
+                    let offset = usize::try_from(va - arena.guest_base()).unwrap_or(0);
+                    arena.host().addr() + offset
+                };
+                // An arena starts and ends on a host page.
+                let first = (host(at) / page * page).max(counted);
+                let last = host(end).next_multiple_of(page);
+                if !arena.host().is_null() && first < last {
+                    let base = arena.host().with_addr(first);
+                    // SAFETY: the pages are inside the arena, which stays mapped
+                    // while the set is borrowed.
+                    let states = unsafe { resident_pages(base, last - first) };
+                    pages += states
+                        .iter()
+                        .flatten()
+                        .filter(|state| **state & INCORE != 0)
+                        .count();
+                }
+                counted = last;
+                at = end;
+            }
+        }
+        u64::try_from(pages * page).unwrap_or(0)
     }
 
     /// Guest base of the arena containing `va`, if any.
@@ -964,39 +1035,96 @@ impl ArenaSet {
 
     /// Give the memory of a range back to the system. With `keep_zero` it reads
     /// as zero afterwards, without it as anything.
+    ///
+    /// Advice is not enough: `madvise` leaves pages that the VM maps too where
+    /// they are, and says it worked. So the pages are replaced by new ones, which
+    /// `apart` does at a moment when nothing else maps them. The caller has the
+    /// set to itself.
     pub(super) fn discard_range(
         &self,
         address: u64,
         size: usize,
         keep_zero: bool,
+        apart: Apart<'_>,
     ) -> Result<(), CpuError> {
         if size == 0 {
             return Ok(());
         }
-        // The kernel's page, not the guest's 4 KiB granule: `madvise` on Darwin
-        // rejects (EINVAL) a range that is not host-page aligned.
+        // The kernel's page, not the guest's 4 KiB granule.
         let host_page = u64::try_from(crate::mem::alloc::host_page_size())
             .unwrap_or(PAGE_SIZE)
             .max(PAGE_SIZE);
         let end = address
             .checked_add(u64::try_from(size).unwrap_or(0))
             .ok_or_else(|| CpuError::Message("decommit range overflow".into()))?;
-        if keep_zero {
+        let whole = address.next_multiple_of(host_page)..(end & !(host_page - 1));
+        let replaced = !whole.is_empty() && self.replace_pages(whole.clone(), host_page, apart);
+        if keep_zero && replaced {
+            self.zero_run(address, whole.start);
+            self.zero_run(whole.end, end);
+        } else if keep_zero {
             self.zero_run(address, end);
         }
-        // The advice only covers whole host pages; the partial edges keep their
-        // resident pages, which costs at most two.
-        let aligned_start = address
-            .checked_add(host_page - 1)
-            .map_or(end, |v| v & !(host_page - 1));
-        let aligned_end = end & !(host_page - 1);
-        if aligned_end > aligned_start {
-            self.hint_release(
-                aligned_start,
-                usize::try_from(aligned_end - aligned_start).unwrap_or(0),
-            );
-        }
         Ok(())
+    }
+
+    /// Put new, untouched pages in the place of the ones of `range` that hold
+    /// memory. `false` when that is not possible or not worth it, and then the
+    /// bytes are as they were.
+    fn replace_pages(&self, range: Range<u64>, host_page: u64, apart: Apart<'_>) -> bool {
+        /// Fewer pages in core than this cost less than replacing them.
+        const WORTH_IT: usize = 4;
+        let Some(arena) = self.find_va(range.start) else {
+            return false;
+        };
+        if range.end > arena.guest_end() || arena.is_borrowed() || arena.from_file {
+            return false;
+        }
+        let (Ok(offset), Ok(len)) = (
+            usize::try_from(range.start - arena.guest_base()),
+            usize::try_from(range.end - range.start),
+        ) else {
+            return false;
+        };
+        // SAFETY: the range is inside the arena, and both are host-page aligned.
+        let Some(states) = (unsafe { resident_pages(arena.host().add(offset), len) }) else {
+            return false;
+        };
+        let held = |state: &u8| state & (INCORE | PAGED_OUT) != 0;
+        let (Some(first), Some(last)) =
+            (states.iter().position(held), states.iter().rposition(held))
+        else {
+            return false;
+        };
+        if states.iter().filter(|state| held(state)).count() < WORTH_IT {
+            return false;
+        }
+        let page = crate::mem::alloc::host_page_size();
+        let (from, len) = (offset + first * page, (last + 1 - first) * page);
+        let guest = range.start + first as u64 * host_page;
+        let mut replaced = false;
+        let pages = PagesApart {
+            guest: guest..guest + len as u64,
+            host: arena.host() as usize + from,
+            arena: arena.serial,
+        };
+        apart(pages, &mut || {
+            // SAFETY: the range is inside this arena, which is alive while the
+            // set is borrowed; the caller lets nobody else into it, and nothing
+            // keeps a reference to the bytes of guest memory.
+            let new = unsafe {
+                libc::mmap(
+                    arena.host().add(from).cast(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            replaced = new != libc::MAP_FAILED;
+        });
+        replaced
     }
 
     /// Zero `[address, end)` in bulk.
@@ -1049,73 +1177,13 @@ impl ArenaSet {
             }
         }
     }
-
-    /// Hint the OS to release physical pages for `[address, address+size)`.
-    ///
-    /// Best-effort: falls silently through when the range spans arenas or the
-    /// host base can't be resolved. Only page-aligned sub-ranges are advised
-    /// (madvise on unaligned addresses is per-page rounded on Linux but errors
-    /// on Darwin; we align conservatively).
-    fn hint_release(&self, address: u64, size: usize) {
-        // Compute page-aligned inner range.
-        let Some(end) = address.checked_add(u64::try_from(size).unwrap_or(0)) else {
-            return;
-        };
-        let page_size = PAGE_SIZE;
-        let aligned_start = address
-            .checked_add(page_size - 1)
-            .map_or(0, |v| v & !(page_size - 1));
-        let aligned_end = end & !(page_size - 1);
-        if aligned_end <= aligned_start {
-            return;
-        }
-        let Ok(aligned_len) = usize::try_from(aligned_end.saturating_sub(aligned_start)) else {
-            return;
-        };
-        let Some(arena) = self.find_va(aligned_start) else {
-            return;
-        };
-        // Only advise when the whole aligned range stays inside this one arena
-        // (arenas are contiguous host mmap regions; crossing arenas would need
-        // a per-arena split, and it's rare in practice).
-        if aligned_end > arena.guest_end() {
-            return;
-        }
-        let host_base = arena.host();
-        if host_base.is_null() || arena.is_borrowed() || arena.from_file {
-            return;
-        }
-        let offset = aligned_start.saturating_sub(arena.guest_base());
-        let Ok(offset_usize) = usize::try_from(offset) else {
-            return;
-        };
-        // SAFETY: `host_base` is a live mmap base owned by `arena`; the aligned
-        // range fits inside the arena's mmap region (checked above); madvise
-        // is documented to be safe on any subrange of a live mmap. Errors are
-        // intentionally ignored (best-effort hint).
-        #[allow(unsafe_code)]
-        unsafe {
-            let host = host_base.add(offset_usize).cast::<libc::c_void>();
-            #[cfg(target_os = "macos")]
-            {
-                // Darwin's MADV_FREE_REUSABLE marks the pages reclaimable and
-                // drops them from the footprint accounting; the contents are
-                // undefined, which is why `discard_range` zeroes a range that has
-                // to read as zero first. (MADV_DONTNEED here would only
-                // deactivate them: the footprint stays and the bytes survive.)
-                let _ = libc::madvise(host, aligned_len, libc::MADV_FREE_REUSABLE);
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                let _ = libc::madvise(host, aligned_len, libc::MADV_DONTNEED);
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = (host, aligned_len);
-            }
-        }
-    }
 }
+
+/// What [`resident_pages`] says of a page: in core, or (Darwin only, and libc
+/// lacks it) compressed or swapped.
+const INCORE: u8 = 0x1;
+const PAGED_OUT: u8 = 0x20;
+
 /// Zero `[ptr, ptr + len)` without touching pages that are still untouched
 /// demand-zero memory.
 ///
@@ -1167,11 +1235,8 @@ unsafe fn zero_span(ptr: *mut u8, len: usize) {
             return;
         };
         for (index, &flags) in resident.iter().enumerate() {
-            // Darwin reports a compressed or swapped dirty page as not INCORE
-            // but MINCORE_PAGED_OUT (0x20, `sys/mman.h`; libc lacks it); its old
-            // bytes would survive the decommit if INCORE alone decided.
-            const INCORE: u8 = 0x1;
-            const PAGED_OUT: u8 = 0x20;
+            // The old bytes of a compressed page would survive the decommit if
+            // INCORE alone decided.
             if flags & (INCORE | PAGED_OUT) == 0 {
                 continue;
             }
@@ -1332,14 +1397,24 @@ mod tests {
         let mut set = ArenaSet::new();
         let (addr, end) = check_map_args(0x60_0000, 0x40_0000).expect("args");
         set.map_range(addr, end, 0x40_0000, 7).expect("map");
-        set.write(0x60_0000, &[0xAB; 0x20_0000])
+        set.write(0x60_0000, &[0xAB; 0x40_0000])
             .expect("dirty pages");
 
         // Deliberately NOT host-page aligned at either end.
         let start: u64 = 0x60_1234;
         let size: u64 = 0x30_0000;
-        set.discard_range(start, usize::try_from(size).expect("size"), true)
-            .expect("decommit");
+        set.discard_range(
+            start,
+            usize::try_from(size).expect("size"),
+            true,
+            &mut |_, replace| replace(),
+        )
+        .expect("decommit");
+        // Nothing left but the pages the range shares with its neighbours.
+        let ps = usize::try_from(test_host_page_size()).expect("ps");
+        let kept = resident_pages(&set, 0x60_0000, 0x40_0000);
+        let gone = kept.iter().filter(|held| !**held).count();
+        assert_eq!(gone, 0x30_0000 / ps - 1);
 
         let mut buf = [0_u8; 16];
         for probe in [start, start + 0x1000, start + (size / 2), start + size - 16] {

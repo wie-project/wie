@@ -4,7 +4,7 @@
 //! [`super::arena::ArenaSet`]. Radix page tables are not used: page host
 //! pointers are computed as `host + (va - guest_base)`.
 
-use super::arena::ArenaSet;
+use super::arena::{Apart, ArenaSet};
 use super::backend::{GuestMemBackend, check_map_args};
 use crate::CpuError;
 
@@ -81,8 +81,9 @@ impl MmapArenaBackend {
         address: u64,
         size: usize,
         keep_zero: bool,
+        apart: Apart<'_>,
     ) -> Result<(), CpuError> {
-        self.arenas.discard_range(address, size, keep_zero)
+        self.arenas.discard_range(address, size, keep_zero, apart)
     }
 
     /// Map a file privately (see [`ArenaSet::map_file`]).
@@ -123,6 +124,16 @@ impl MmapArenaBackend {
     /// See [`ArenaSet::host_extent`].
     pub(crate) fn host_extent(&self, va: u64) -> Option<HostExtent> {
         self.arenas.host_extent(va)
+    }
+
+    /// See [`ArenaSet::resident_bytes`].
+    pub(super) fn resident_bytes(&self, ranges: &[(u64, u64)]) -> u64 {
+        self.arenas.resident_bytes(ranges)
+    }
+
+    /// See [`ArenaSet::spans`].
+    pub(super) fn arenas(&self) -> Vec<(u64, usize, usize, bool)> {
+        self.arenas.spans()
     }
 
     /// See [`ArenaSet::removed`].

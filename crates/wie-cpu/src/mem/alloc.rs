@@ -4,7 +4,7 @@
 
 use super::backend::PAGE_SHIFT;
 use super::{
-    ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
+    Apart, ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
     GUEST_ALLOC_GRANULARITY, GuestMemBackend, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_RELEASE,
     MEM_RESERVE, MemType, MemoryBasicInformation, PAGE_SIZE, PageState, VadNode, align_down,
     align_up, protect, va_error,
@@ -736,12 +736,14 @@ impl super::GuestMemory {
         result
     }
 
-    /// `VirtualFree` — decommit pages or release a whole allocation.
+    /// `VirtualFree` — decommit pages or release a whole allocation. `apart` is
+    /// for whoever else maps the pages.
     pub(crate) fn virtual_free(
         &mut self,
         addr: u64,
         size: usize,
         free_type: u32,
+        apart: Apart<'_>,
     ) -> Result<(), crate::CpuError> {
         let decommit = (free_type & MEM_DECOMMIT) != 0;
         let release = (free_type & MEM_RELEASE) != 0;
@@ -769,7 +771,7 @@ impl super::GuestMemory {
             );
             return result;
         }
-        let result = self.va_decommit(addr, size);
+        let result = self.va_decommit(addr, size, apart);
         super::va_history::record(
             super::va_history::VaOp::Decommit,
             addr,
@@ -927,7 +929,12 @@ impl super::GuestMemory {
         Ok(page_base)
     }
 
-    fn va_decommit(&mut self, addr: u64, size: usize) -> Result<(), crate::CpuError> {
+    fn va_decommit(
+        &mut self,
+        addr: u64,
+        size: usize,
+        apart: Apart<'_>,
+    ) -> Result<(), crate::CpuError> {
         if size == 0 {
             return Err(va_error(
                 ERROR_INVALID_PARAMETER,
@@ -1001,7 +1008,8 @@ impl super::GuestMemory {
             self.restore_protect_runs(&previous)?;
             return Err(error);
         }
-        self.backend.discard_range(page_base, size_usize, true)?;
+        self.backend
+            .discard_range(page_base, size_usize, true, apart)?;
         self.bump_generation();
         Ok(())
     }
