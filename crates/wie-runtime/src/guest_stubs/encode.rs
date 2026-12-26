@@ -8,7 +8,7 @@ use crate::asm_utils::patch_rel8;
 /// the output buffer they append to, so they live as methods on a
 /// [`StubCtx`] instead of free functions that each thread `buf`/`config`
 /// through their signatures. The config carries the callee VAs the bodies
-/// embed (modal-loop callees, FLS table, cwd blob); genuinely per-call VAs
+/// embed (modal-loop callees, FLS table); genuinely per-call VAs
 /// (the resolved `CreateDialogParamA/W` choice) stay as method parameters.
 pub(crate) struct StubCtx<'a> {
     buf: &'a mut Vec<u8>,
@@ -609,68 +609,4 @@ pub(super) fn encode_copy_u64_to_ptr(slot_va: u64, ret_one: bool) -> Vec<u8> {
     buf.push(0xc3);
     patch_rel8(&mut buf, jz_imm, jz_imm + 1, skip_at);
     buf
-}
-
-impl<'a> StubCtx<'a> {
-    /// `GetCurrentDirectoryW` per Microsoft Learn:
-    /// - success: return chars written **excluding** NUL
-    /// - buffer too small / size query: return required size **including** NUL
-    /// - size query: `nBufferLength == 0` and `lpBuffer == NULL` (we also treat
-    ///   null buffer as size query, matching common app patterns and host)
-    pub(super) fn encode_get_current_directory_w(&mut self) {
-        // Layout: [u32 char_count][u16 path...][u16 0]
-        // RCX = nBufferLength, RDX = lpBuffer
-        //
-        // mov r8, cwd_blob
-        // mov eax, [r8]              ; char_count
-        // lea r9d, [eax+1]           ; required_with_nul
-        // test rdx, rdx
-        // jz .need_size
-        // test rcx, rcx
-        // jz .need_size
-        // cmp rcx, rax               ; need length > char_count (room for NUL)
-        // jbe .need_size
-        // ; copy (char_count+1) UTF-16 units to [rdx]
-        // push rsi / rdi
-        // lea rsi, [r8+4]
-        // mov rdi, rdx
-        // lea ecx, [eax+1]
-        // rep movsw
-        // pop rdi / rsi
-        // ; eax still char_count (rep uses ecx only)
-        // ret
-        // .need_size: mov eax, r9d ; ret
-        self.buf.reserve(80);
-        self.buf.extend_from_slice(&[0x49, 0xb8]); // mov r8, imm64
-        self.buf
-            .extend_from_slice(&self.config.cwd_blob_va.to_le_bytes());
-        self.buf.extend_from_slice(&[0x41, 0x8b, 0x00]); // mov eax, [r8]
-        self.buf.extend_from_slice(&[0x44, 0x8d, 0x48, 0x01]); // lea r9d, [rax+1]
-        self.buf.extend_from_slice(&[0x48, 0x85, 0xd2]); // test rdx, rdx
-        let jz1 = self.buf.len() + 1;
-        self.buf.extend_from_slice(&[0x74, 0x00]); // jz .need_size
-        self.buf.extend_from_slice(&[0x48, 0x85, 0xc9]); // test rcx, rcx
-        let jz2 = self.buf.len() + 1;
-        self.buf.extend_from_slice(&[0x74, 0x00]);
-        self.buf.extend_from_slice(&[0x48, 0x39, 0xc1]); // cmp rcx, rax
-        let jbe = self.buf.len() + 1;
-        self.buf.extend_from_slice(&[0x76, 0x00]); // jbe .need_size
-        // preserve RSI/RDI (Win64 non-volatiles)
-        self.buf.extend_from_slice(&[0x56, 0x57]); // push rsi, rdi
-        self.buf.extend_from_slice(&[0x49, 0x8d, 0x70, 0x04]); // lea rsi, [r8+4]
-        self.buf.extend_from_slice(&[0x48, 0x89, 0xd7]); // mov rdi, rdx
-        self.buf.extend_from_slice(&[0x8d, 0x48, 0x01]); // lea ecx, [rax+1]
-        // `66` makes it word-sized: a bare `f3 a5` is `rep movsd` and copies
-        // twice the bytes, past the end of a buffer sized to the path.
-        self.buf.extend_from_slice(&[0x66, 0xf3, 0xa5]); // rep movsw
-        self.buf.extend_from_slice(&[0x5f, 0x5e]); // pop rdi, rsi
-        // restore eax = char_count (destroyed by lea ecx if we only used eax — eax intact)
-        self.buf.push(0xc3);
-        let need_size = self.buf.len();
-        self.buf.extend_from_slice(&[0x44, 0x89, 0xc8]); // mov eax, r9d
-        self.buf.push(0xc3);
-        patch_rel8(self.buf, jz1, jz1 + 1, need_size);
-        patch_rel8(self.buf, jz2, jz2 + 1, need_size);
-        patch_rel8(self.buf, jbe, jbe + 1, need_size);
-    }
 }
