@@ -786,3 +786,55 @@ fn com_open_dialog_reports_a_cancel() {
     );
     std::fs::remove_dir_all(root).ok();
 }
+
+/// Qt takes the picked files in `OnFileOk` and never asks after `Show`, so the
+/// guest's listener must be called with the pick already in the dialog.
+#[test]
+fn com_open_dialog_tells_its_listener_about_the_pick() {
+    const EVENTS_VA: u64 = 0xD200;
+    const ON_FILE_OK: u64 = 0x1_4000_3000;
+    let (root, _volumes, mut state) = state_with_bottle("com-events");
+    let mut engine = test_engine();
+    let file = root.join("drive_c").join("Games").join("doom.wad");
+    std::fs::write(&file, b"wad").expect("create the picked file");
+    let pick = Some(vec![file]);
+    let (_, dialog, _) = show_open_dialog(&mut engine, &mut state, 0, pick.clone());
+
+    // The object, then its vtable: QueryInterface, AddRef, Release, OnFileOk.
+    for (index, value) in (0_u64..).zip([EVENTS_VA + 8, 0, 0x1_4000_1000, 0, ON_FILE_OK]) {
+        engine
+            .mem_write(EVENTS_VA + index * 8, &value.to_le_bytes())
+            .expect("listener");
+    }
+    let advised = call_com(&mut engine, &mut state, dialog, 7, [EVENTS_VA, OUT_VA, 0]);
+    assert!(advised.is_err(), "Advise takes a reference first");
+
+    call_com(&mut engine, &mut state, dialog, 3, [0; 3]).expect_err("Show parks the guest");
+    state
+        .window_state()
+        .pending_native_file_dialog
+        .as_mut()
+        .expect("pending panel recorded")
+        .pick = pick.map(|host_paths| crate::state::FileDialogPick { host_paths });
+    let told = call_com(&mut engine, &mut state, dialog, 3, [0; 3]).expect_err("OnFileOk runs");
+    let Some(WinApiControlSignal::EnumerationCallbackRequested { request, .. }) =
+        told.downcast_ref()
+    else {
+        panic!("expected a call into the guest");
+    };
+    assert_eq!(request.callback_address, ON_FILE_OK);
+    assert_eq!(
+        (request.window_handle, request.word_parameter),
+        (EVENTS_VA, dialog)
+    );
+    let outer_return = request.outer_return;
+    assert_eq!(
+        picked_path(&mut engine, &mut state, dialog),
+        r"C:\Games\doom.wad"
+    );
+
+    crate::port::callback_follow_up(&mut state, &mut engine, outer_return, 0).expect("closes");
+    assert_eq!(crate::port::file_dialog_show_result(0), 0);
+    assert_eq!(crate::port::file_dialog_show_result(1), 0x8007_04C7);
+    std::fs::remove_dir_all(root).ok();
+}

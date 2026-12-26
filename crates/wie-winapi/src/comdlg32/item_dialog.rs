@@ -19,8 +19,8 @@ use crate::fake_va::EXT_COM_COMDLG_BASE;
 use crate::guest_memory::{read_bytes, read_u64, write_u32, write_u64};
 use crate::guest_string::read_utf16_lossy;
 use crate::host_com::{IID_ICLASSFACTORY, IID_IUNKNOWN, alloc_ext_com_object, parse_com_slot};
-use crate::state::{FileDialogRequest, PendingNativeFileDialog};
-use crate::user32::dialog::{ModalResult, NativePanelCtx, NativePanelKind};
+use crate::state::{FileDialogRequest, GuestCallbackRequest, OuterReturn, PendingNativeFileDialog};
+use crate::user32::dialog::{ModalFrame, ModalResult, NativePanelCtx, NativePanelKind};
 use crate::{HandlerContext, WinApiControlSignal, WinApiHandlerResult, WinApiState};
 
 const S_OK: u64 = 0;
@@ -93,6 +93,10 @@ struct Dialog {
     /// `[name, patterns, name, patterns, …]`, the `lpstrFilter` order.
     filters: Vec<String>,
     picked: Vec<Item>,
+    /// The guest's `IFileDialogEvents`, or 0.
+    events: u64,
+    /// The modal frame of a panel whose `OnFileOk` is running.
+    closing: Option<ModalFrame>,
 }
 
 #[derive(Debug)]
@@ -333,6 +337,7 @@ fn dispatch_dialog(
     } else {
         Vec::new()
     };
+    let cookie = if slot == 7 { ctx_arg(ctx, 2)? } else { 0 };
     let Some(dialog) = ctx.state.item_dialogs().dialog(this) else {
         return ctx.finish(E_UNEXPECTED);
     };
@@ -353,13 +358,21 @@ fn dispatch_dialog(
             }
             write_u32(&mut *ctx.engine, argument, value)?;
         }
-        // Advise(events, *cookie): the native panel raises no events.
+        // Advise(events, *cookie), for one listener: nobody has had two.
         7 => {
-            let cookie = ctx_arg(ctx, 2)?;
-            if cookie == 0 {
+            if cookie == 0 || argument == 0 {
                 return ctx.finish(E_POINTER);
             }
+            dialog.events = argument;
             write_u32(&mut *ctx.engine, cookie, 1)?;
+            return call_events(ctx, argument, EVENTS_ADD_REF, 0, OuterReturn::Fixed(S_OK));
+        }
+        // Unadvise(cookie).
+        8 => {
+            let events = std::mem::take(&mut dialog.events);
+            if events != 0 {
+                return call_events(ctx, events, EVENTS_RELEASE, 0, OuterReturn::Fixed(S_OK));
+            }
         }
         9 => dialog.options = low,
         15 => dialog.file_name = text,
@@ -384,10 +397,10 @@ fn dispatch_dialog(
             return hand_out(ctx, argument, Object::Items(items));
         }
         22 => dialog.default_extension = text,
-        // Unadvise, SetDefaultFolder, SetFolder, SetOkButtonLabel,
+        // SetDefaultFolder, SetFolder, SetOkButtonLabel,
         // SetFileNameLabel, AddPlace, Close, SetClientGuid, ClearClientData,
         // SetFilter, SetSaveAsItem: hints the native panel has no use for.
-        8 | 11 | 12 | 18 | 19 | 21 | 23..=27 => {}
+        11 | 12 | 18 | 19 | 21 | 23..=27 => {}
         _ => return ctx.finish(E_NOTIMPL),
     }
     ctx.finish(S_OK)
@@ -518,12 +531,95 @@ fn finish_show(
         }
         _ => E_CANCELLED,
     };
+    // The listener hears of the pick while the dialog is still up. Qt takes the
+    // files there and never asks for them after `Show`.
+    if answer == S_OK
+        && let Some(dialog) = ctx.state.item_dialogs().dialog(this)
+        && dialog.events != 0
+    {
+        dialog.closing = pending.frame;
+        let events = dialog.events;
+        return call_events(
+            ctx,
+            events,
+            EVENTS_ON_FILE_OK,
+            this,
+            OuterReturn::FileOk(this),
+        );
+    }
     let signal = NativePanelCtx::new(ctx.state, ctx.engine, panel_kind(pending.save))
         .finish(pending.frame, ModalResult::Ok(answer))?;
     if let Some(signal) = signal {
         return Err(signal.into());
     }
     ctx.finish(answer)
+}
+
+/// What `Show` returns once `OnFileOk` answered `verdict`.
+///
+/// Anything but `S_OK` refuses the pick. Windows then keeps the dialog open; the
+/// native panel is gone by now, so that reads as a cancel.
+#[must_use]
+pub fn show_result(verdict: u64) -> u64 {
+    if verdict & u64::from(u32::MAX) == S_OK {
+        S_OK
+    } else {
+        E_CANCELLED
+    }
+}
+
+/// Close the panel of the dialog `this` after its `OnFileOk` answered `verdict`:
+/// the message the reactivated owner is owed, if any.
+pub(crate) fn file_ok_answered(
+    state: &mut WinApiState,
+    engine: &mut dyn wie_cpu::CpuEngine,
+    this: u64,
+    verdict: u64,
+) -> Result<Option<GuestCallbackRequest>> {
+    let Some(dialog) = state.item_dialogs().dialog(this) else {
+        return Ok(None);
+    };
+    let frame = dialog.closing.take();
+    let kind = panel_kind(dialog.save);
+    let answer = show_result(verdict);
+    let signal = NativePanelCtx::new(state, engine, kind).finish(frame, ModalResult::Ok(answer))?;
+    Ok(match signal {
+        Some(WinApiControlSignal::GuestCallbackRequested { request }) => Some(request),
+        _ => None,
+    })
+}
+
+/// Vtable slots of the guest's `IFileDialogEvents`.
+const EVENTS_ADD_REF: u64 = 1;
+const EVENTS_RELEASE: u64 = 2;
+const EVENTS_ON_FILE_OK: u64 = 3;
+
+/// Call a method of the guest's listener with one argument; the API the guest is
+/// in then returns `outer_return`.
+fn call_events(
+    ctx: &mut HandlerContext<'_>,
+    events: u64,
+    slot: u64,
+    argument: u64,
+    outer_return: OuterReturn,
+) -> Result<WinApiHandlerResult> {
+    let vtable = read_u64(&mut *ctx.engine, events)?;
+    let method = read_u64(&mut *ctx.engine, vtable.saturating_add(slot * 8))?;
+    // The enumeration bridge, for its 64-bit second argument. No enumeration
+    // has the id 0, so it calls once.
+    Err(WinApiControlSignal::EnumerationCallbackRequested {
+        request: GuestCallbackRequest {
+            callback_address: method,
+            window_handle: events,
+            word_parameter: argument,
+            message: 0,
+            long_parameter: 0,
+            unicode: true,
+            outer_return,
+        },
+        enumeration_id: 0,
+    }
+    .into())
 }
 
 /// The guest path of a picked folder.
