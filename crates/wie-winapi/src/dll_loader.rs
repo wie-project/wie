@@ -7,7 +7,7 @@
 //! (above the fake handle range `0x6100_xxxx`). Fake modules (kernel32,
 //! user32, etc.) keep their existing handles — the loader skips them.
 
-use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use foldhash::{HashSet, HashSetExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -15,17 +15,86 @@ use anyhow::{Context, Result, bail};
 use wie_cpu::CpuEngine;
 use wie_pe::rva_to_file_offset;
 
-/// Parsed export directory contents.
+/// The named exports of a DLL, by lower-case name: offsets from its image base.
+///
+/// One string and one sorted list, because a program loads tens of thousands.
 #[derive(Debug, Clone, Default)]
+pub struct ExportNames {
+    text: String,
+    /// Where each name is in `text`, and the offset.
+    names: Vec<(std::ops::Range<u32>, u64)>,
+}
+
+impl ExportNames {
+    fn text<'a>(text: &'a str, at: &std::ops::Range<u32>) -> &'a str {
+        text.get(at.start as usize..at.end as usize).unwrap_or("")
+    }
+
+    fn append(&mut self, name: &str) -> std::ops::Range<u32> {
+        let start = self.text.len() as u32;
+        self.text.push_str(name);
+        let end = self.text.len() as u32;
+        if let Some(added) = self.text.get_mut(start as usize..) {
+            added.make_ascii_lowercase();
+        }
+        start..end
+    }
+
+    /// Of two names that differ in case only, the later one counts.
+    fn from_unsorted<'a>(exports: impl Iterator<Item = (&'a str, u64)>) -> Self {
+        let mut all = Self::default();
+        for (name, offset) in exports {
+            let at = all.append(name);
+            all.names.push((at, offset));
+        }
+        let Self { text, names } = &mut all;
+        names.reverse();
+        names.sort_by(|(a, _), (b, _)| Self::text(text, a).cmp(Self::text(text, b)));
+        names.dedup_by(|(a, _), (b, _)| Self::text(text, a) == Self::text(text, b));
+        all.text.shrink_to_fit();
+        all.names.shrink_to_fit();
+        all
+    }
+
+    fn find(&self, name: &str) -> std::result::Result<usize, usize> {
+        self.names
+            .binary_search_by(|(at, _)| Self::text(&self.text, at).cmp(name))
+    }
+
+    /// The offset of the export with this lower-case name.
+    fn get(&self, name: &str) -> Option<u64> {
+        self.names.get(self.find(name).ok()?).map(|&(_, at)| at)
+    }
+
+    fn insert(&mut self, name: &str, offset: u64) {
+        match self.find(&name.to_ascii_lowercase()) {
+            Ok(found) => {
+                if let Some(export) = self.names.get_mut(found) {
+                    export.1 = offset;
+                }
+            }
+            Err(place) => {
+                let at = self.append(name);
+                self.names.insert(place, (at, offset));
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&str, u64)> {
+        let names = self.names.iter();
+        names.map(|(at, offset)| (Self::text(&self.text, at), *offset))
+    }
+}
+
+/// Parsed export directory contents.
+#[derive(Debug, Default)]
 pub struct DllExports {
     /// Name → RVA (relative to image_base).
-    pub by_name: HashMap<String, u64>,
-    /// Ordinal → RVA.
-    pub by_ordinal: HashMap<u16, u64>,
+    pub by_name: ExportNames,
+    /// RVA by ordinal, from `ordinal_base` on; 0 for none.
+    pub by_ordinal: Vec<u64>,
     /// Ordinal base from the export directory.
     pub ordinal_base: u16,
-    /// Total number of export entries.
-    pub export_count: u16,
     /// Exports that another module serves.
     pub forwards: Vec<ExportForward>,
 }
@@ -84,13 +153,11 @@ pub struct LoadedModule {
     /// unloads such a module.
     pub static_dependency: bool,
     /// Parsed export directory: name → RVA (relative to image_base).
-    pub exports_by_name: HashMap<String, u64>,
-    /// Parsed export directory: ordinal → RVA.
-    pub exports_by_ordinal: HashMap<u16, u64>,
+    exports_by_name: ExportNames,
+    /// RVA by ordinal, from `ordinal_base` on; 0 for none.
+    exports_by_ordinal: Vec<u64>,
     /// Ordinal base from the export directory.
-    pub ordinal_base: u16,
-    /// Number of export entries.
-    pub export_count: u16,
+    ordinal_base: u16,
     /// Parsed `RT_DIALOG` templates from the module's `.rsrc` section
     /// (best-effort; empty when the module has none). Dialog machinery
     /// (DialogBoxParam) resolves an `hInstance`+id against this list.
@@ -116,11 +183,9 @@ impl LoadedModule {
                 *dst = src.to_ascii_lowercase();
             }
             let key = core::str::from_utf8(&buf[..name.len()]).ok()?;
-            self.exports_by_name.get(key).copied()?
+            self.exports_by_name.get(key)?
         } else {
-            self.exports_by_name
-                .get(&name.to_ascii_lowercase())
-                .copied()?
+            self.exports_by_name.get(&name.to_ascii_lowercase())?
         };
         // RVA 0 indicates a forwarder or unsupported export.
         if rva == 0 {
@@ -131,7 +196,8 @@ impl LoadedModule {
 
     /// Look up an export by ordinal, returning the absolute guest VA.
     pub fn get_export_va_by_ordinal(&self, ordinal: u16) -> Option<u64> {
-        let rva = self.exports_by_ordinal.get(&ordinal).copied()?;
+        let index = usize::from(ordinal.wrapping_sub(self.ordinal_base));
+        let rva = self.exports_by_ordinal.get(index).copied()?;
         if rva == 0 {
             return None;
         }
@@ -145,8 +211,8 @@ impl LoadedModule {
     pub(crate) fn host_export_at(&self, va: u64) -> Option<&str> {
         self.exports_by_name
             .iter()
-            .filter(|(_, rva)| self.image_base.wrapping_add(**rva) == va)
-            .map(|(name, _)| name.as_str())
+            .filter(|(_, rva)| self.image_base.wrapping_add(*rva) == va)
+            .map(|(name, _)| name)
             .find(|name| crate::host_exports::is_host_export(&self.name, name))
     }
 }
@@ -230,9 +296,9 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
         .as_ref()
         .context("no optional header")?;
     let data_dirs = &header.data_directories;
-    let export_dir = data_dirs
-        .get_export_table()
-        .context("no export directory")?;
+    let Some(export_dir) = data_dirs.get_export_table() else {
+        return Ok(DllExports::default());
+    };
 
     if export_dir.virtual_address == 0 {
         return Ok(DllExports::default());
@@ -274,8 +340,7 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
     let num_functions = usize::try_from(number_of_functions).unwrap_or(0);
     let num_names = usize::try_from(number_of_names).unwrap_or(0);
 
-    let mut by_name = HashMap::with_capacity(num_names);
-    let mut by_ordinal = HashMap::with_capacity(num_functions);
+    let mut names = Vec::with_capacity(num_names);
 
     // Compute the export directory's RVA range to detect forwarders.
     // A forwarder has an RVA that points into the export directory itself
@@ -366,33 +431,27 @@ pub fn parse_dll_exports(pe: &goblin::pe::PE<'_>, pe_bytes: &[u8]) -> Result<Dll
                     }
                     // Forwarders and unused slots are 0 and excluded here.
                     if function_rva != 0 {
-                        by_name.insert(name.to_ascii_lowercase(), function_rva);
+                        names.push((name, function_rva));
                     }
                 }
             }
         }
     }
 
-    // The ordinal map covers EVERY ordinal, not just the named ones: Wine's
+    // The ordinals cover EVERY export, not just the named ones: Wine's
     // `comctl32.dll` exports its MRU entry points (`#151`–`#157`, the ones
     // `SHAddToRecentDocs` delay-loads) by ordinal alone, and an ordinal import
     // must resolve against them. Forwarders are stored with RVA 0 and handled
-    // separately, so only real addresses are inserted.
-    for (index, address) in address_table.iter().enumerate() {
-        if *address == 0 || is_forward(*address) {
-            continue;
-        }
-        let ordinal = u16::try_from(ordinal_base)
-            .unwrap_or(0)
-            .wrapping_add(u16::try_from(index).unwrap_or(0));
-        by_ordinal.insert(ordinal, *address);
-    }
+    // separately.
+    let by_ordinal = address_table
+        .iter()
+        .map(|&address| if is_forward(address) { 0 } else { address })
+        .collect();
 
     Ok(DllExports {
-        by_name,
+        by_name: ExportNames::from_unsorted(names.into_iter()),
         by_ordinal,
         ordinal_base: u16::try_from(ordinal_base).unwrap_or(0),
-        export_count: u16::try_from(num_functions).unwrap_or(0),
         forwards,
     })
 }
@@ -609,7 +668,12 @@ pub fn resolve_process_dll_path(
             return Some(host);
         }
     }
-    search(dll_name)
+    search(dll_name).or_else(|| {
+        let added = state.module_state.dll_directories.iter().flatten();
+        added
+            .filter(|_| !dll_name.contains(['\\', '/', ':']))
+            .find_map(|directory| search(&format!("{directory}\\{dll_name}")))
+    })
 }
 
 /// Search for a DLL file across standard Windows search locations.
@@ -869,11 +933,59 @@ pub fn apply_relocations(
     Ok(())
 }
 
+/// The guest page the last fixups were on, patched here and written back whole:
+/// a page has up to 512 of them, one behind the other.
+#[derive(Default)]
+struct PatchedPage {
+    start: u64,
+    /// Empty until the first fixup.
+    bytes: Vec<u8>,
+}
+
+impl PatchedPage {
+    fn patch(
+        &mut self,
+        engine: &mut dyn CpuEngine,
+        va: u64,
+        slot: &[u8],
+    ) -> std::result::Result<(), wie_cpu::CpuError> {
+        let at = (va % PAGE_SIZE) as usize;
+        if self.bytes.is_empty() || self.start != va - at as u64 {
+            self.write_back(engine)?;
+            self.start = va - at as u64;
+            self.bytes.resize(PAGE_SIZE as usize, 0);
+            engine.mem_read(self.start, &mut self.bytes)?;
+        }
+        if let Some(place) = self.bytes.get_mut(at..at + slot.len()) {
+            place.copy_from_slice(slot);
+            return Ok(());
+        }
+        // It goes on behind the page.
+        self.write_back(engine)?;
+        engine.mem_write(va, slot)
+    }
+
+    fn write_back(
+        &mut self,
+        engine: &mut dyn CpuEngine,
+    ) -> std::result::Result<(), wie_cpu::CpuError> {
+        if !self.bytes.is_empty() {
+            engine.mem_write(self.start, &self.bytes)?;
+            self.bytes.clear();
+        }
+        Ok(())
+    }
+}
+
 /// Result of loading a DLL into guest memory.
 #[derive(Debug)]
 pub struct DllLoadResult {
-    /// The loaded module descriptor.
-    pub module: LoadedModule,
+    /// The name the module is registered under, in `loaded_modules`.
+    pub name: String,
+    /// Module handle.
+    pub handle: u64,
+    /// Entry point RVA (zero for DLLs with no entry point).
+    pub entry_rva: u64,
     /// Guest image base where the DLL was mapped.
     pub image_base: u64,
     /// Names of DLLs this module depends on (for recursive loading).
@@ -1129,8 +1241,12 @@ pub fn load_dll(
     // Step 1: Map and parse. The mapping is dropped when this function
     // returns, after the last read of the bytes (the unwind-table install):
     // nothing else keeps the file's contents alive.
-    let pe_mapping = crate::image_file::map_pe_file(host_path)?;
-    let pe_bytes: &[u8] = &pe_mapping;
+    let mut pe_file = crate::image_file::ImageFile::map(host_path)?;
+    let widened = wie_pe::assembly_as_pe64(&pe_file);
+    if let Some(widened) = widened {
+        pe_file = widened.into();
+    }
+    let pe_bytes: &[u8] = &pe_file;
     let pe = goblin::pe::PE::parse(pe_bytes).context("failed to parse PE DLL")?;
 
     if !pe.is_64 {
@@ -1155,20 +1271,34 @@ pub fn load_dll(
         .context("size_of_image does not fit u64")?
         .max(1)
         .next_multiple_of(ALLOCATION_GRANULARITY);
-    let preferred_free =
-        preferred_base >= ALLOCATION_GRANULARITY && is_va_range_free(engine, preferred_base, span);
-    let image_base = if preferred_free
-        && engine
-            .mem_map_image(preferred_base, size_of_image, wie_cpu::RwxPerms::ALL)
-            .is_ok()
-    {
-        preferred_base
-    } else {
-        let alt_base = allocate_dll_va(engine, state, span)?;
-        engine
-            .mem_map_image(alt_base, size_of_image, wie_cpu::RwxPerms::ALL)
-            .context("failed to map DLL image memory at dedicated DLL arena base")?;
-        alt_base
+    // .NET reads an assembly at its handle, and only the arena makes the two one.
+    let is_assembly = wie_pe::clr_header_from_parsed(&pe, pe_bytes).is_ok_and(|clr| clr.is_some());
+    let preferred_free = !is_assembly
+        && preferred_base >= ALLOCATION_GRANULARITY
+        && is_va_range_free(engine, preferred_base, span);
+    let laid_out = crate::image_layout::find(host_path, &pe_file, size_of_image);
+    // Whether the memory has the headers and sections already.
+    let map = |engine: &mut dyn CpuEngine, base| -> Result<bool, wie_cpu::CpuError> {
+        const ALL: wie_cpu::RwxPerms = wie_cpu::RwxPerms::ALL;
+        if let Some(file) = &laid_out
+            && engine.mem_map_image_file(base, size_of_image, ALL, file)?
+        {
+            return Ok(true);
+        }
+        engine.mem_map_image(base, size_of_image, ALL)?;
+        Ok(false)
+    };
+    let at_preferred = preferred_free
+        .then(|| map(engine, preferred_base).ok())
+        .flatten();
+    let (image_base, filled) = match at_preferred {
+        Some(filled) => (preferred_base, filled),
+        None => {
+            let alt_base = allocate_dll_va(engine, state, span)?;
+            let filled = map(engine, alt_base)
+                .context("failed to map DLL image memory at dedicated DLL arena base")?;
+            (alt_base, filled)
+        }
     };
     // Module handle: when relocated into the DLL arena, `handle == image_base`
     // (matching Windows HMODULE semantics); when loaded at a low preferred
@@ -1191,14 +1321,14 @@ pub fn load_dll(
     let header_size = usize::try_from(identity.size_of_headers)
         .context("size_of_headers")?
         .min(pe_bytes.len());
-    if header_size > 0 {
+    if header_size > 0 && !filled {
         engine
             .mem_write(image_base, pe_bytes.get(..header_size).unwrap_or(&[]))
             .context("failed to write DLL headers")?;
     }
 
     // Write sections directly into guest memory.
-    for section in &pe.sections {
+    for section in pe.sections.iter().filter(|_| !filled) {
         let virtual_address = u64::from(section.virtual_address);
         let raw_offset =
             usize::try_from(section.pointer_to_raw_data).context("section raw offset")?;
@@ -1244,17 +1374,19 @@ pub fn load_dll(
     // allocation plus a full read-back and write-back (9.2 MiB for
     // `shell32.dll`) to patch a couple of thousand slots.
     if delta != 0 {
+        let mut page = PatchedPage::default();
         apply_relocations(
             &pe,
             pe_bytes,
             size_of_image,
             delta,
             &mut |image_off, patched| {
-                engine
-                    .mem_write(image_base.wrapping_add(image_off as u64), patched)
+                page.patch(engine, image_base.wrapping_add(image_off as u64), patched)
                     .context("failed to write relocated DLL slot")
             },
         )?;
+        page.write_back(engine)
+            .context("failed to write relocated DLL slot")?;
     }
 
     // Step 6: Resolve imports.
@@ -1309,14 +1441,13 @@ pub fn load_dll(
         exports_by_name: exports.by_name,
         exports_by_ordinal: exports.by_ordinal,
         ordinal_base: exports.ordinal_base,
-        export_count: exports.export_count,
         dialogs: wie_pe::resources::parse_dialogs(pe_bytes, &map_plan.sections),
     };
 
     state
         .module_state
         .loaded_modules
-        .insert(module_name, module.clone());
+        .insert(module_name.clone(), module);
 
     // Step 8: Apply section protections.
     apply_pe_section_protects(engine, &map_plan, image_base)
@@ -1325,7 +1456,11 @@ pub fn load_dll(
     // Register this module's unwind table: a C++ throw raised inside the DLL
     // (the CRT's `_CxxThrowException`) has to unwind through its own frames
     // before it can reach the guest's catch handler.
-    crate::exception::install_image_unwind_table(state, image_base, &map_plan.sections, pe_bytes);
+    crate::exception::install_image_unwind_table(state, image_base, &map_plan, pe_bytes);
+    let clr = wie_pe::clr_header_from_parsed(&pe, pe_bytes).ok().flatten();
+    if clr.is_some_and(|clr| clr.flags & wie_pe::ClrHeader::FLAG_IL_LIBRARY != 0) {
+        state.kernel.sync.note_dotnet_image(image_base);
+    }
 
     // Static TLS: a DLL that declares `__declspec(thread)` data is reached
     // through `gs:[0x58]` from its own code, so the loader owes it a process
@@ -1341,7 +1476,9 @@ pub fn load_dll(
     }
 
     Ok(DllLoadResult {
-        module,
+        name: module_name,
+        handle,
+        entry_rva,
         image_base,
         dependencies,
         forwards: exports.forwards,
@@ -1452,22 +1589,19 @@ pub(crate) fn bind_forwards(
         let Some(address) = address else {
             continue;
         };
-        let Some(loaded) = state
-            .module_state
-            .loaded_modules
-            .get_mut(&result.module.name)
-        else {
+        let Some(loaded) = state.module_state.loaded_modules.get_mut(&result.name) else {
             continue;
         };
         // Export maps hold offsets from the module base; a target in another
         // module is one that wraps.
         let offset = address.wrapping_sub(loaded.image_base);
         if let Some(name) = &forward.name {
-            loaded
-                .exports_by_name
-                .insert(name.to_ascii_lowercase(), offset);
+            loaded.exports_by_name.insert(name, offset);
         }
-        loaded.exports_by_ordinal.insert(forward.ordinal, offset);
+        let index = usize::from(forward.ordinal.wrapping_sub(loaded.ordinal_base));
+        if let Some(export) = loaded.exports_by_ordinal.get_mut(index) {
+            *export = offset;
+        }
     }
     Ok(())
 }
@@ -1477,7 +1611,7 @@ pub(crate) fn bind_forwards(
 ///
 /// `slots` spans the IAT entries of `imports`. `load_dll` has already applied
 /// the section protects (the IAT is READONLY), so the span is relaxed, patched
-/// and re-protected. A failed nested load keeps that slot's placeholder: the
+/// and re-protected. A failed nested load leaves a placeholder in that slot: the
 /// parent still loads and its own exports remain usable.
 pub(crate) fn bind_guest_imports(
     engine: &mut dyn CpuEngine,
@@ -1499,29 +1633,30 @@ pub(crate) fn bind_guest_imports(
 
     let patch_result = (|| -> Result<()> {
         for (lib, imp, slot) in nested {
-            match resolve_static_guest_import(
+            let bound = resolve_static_guest_import(
                 engine,
                 state,
                 &lib,
                 &imp,
                 fake_resolve,
                 static_dll_mains,
-            ) {
-                Ok(Some(va)) => {
-                    engine.mem_write(slot, &va.to_le_bytes()).with_context(|| {
-                        format!("failed to patch nested static import {lib}!{imp}")
-                    })?;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        target: "wiegui",
-                        lib, imp,
-                        error = %format!("{e:#}"),
-                        "nested static guest import load failed; keeping placeholder"
-                    );
-                }
-            }
+            );
+            let bound = bound.unwrap_or_else(|e| {
+                tracing::warn!(
+                    target: "wiegui",
+                    lib, imp,
+                    error = %format!("{e:#}"),
+                    "nested static guest import load failed; using a placeholder"
+                );
+                None
+            });
+            let va = match bound {
+                Some(va) => va,
+                None => fake_resolve(&lib, &imp, slot)?,
+            };
+            engine
+                .mem_write(slot, &va.to_le_bytes())
+                .with_context(|| format!("failed to patch nested static import {lib}!{imp}"))?;
         }
         Ok(())
     })();
@@ -1612,8 +1747,8 @@ pub fn resolve_static_guest_import(
         let slot_end = slot.saturating_add(8);
         nested_first = Some(nested_first.map_or(slot, |first| first.min(slot)));
         nested_last = Some(nested_last.map_or(slot_end, |last| last.max(slot_end)));
-        // Placeholder for now; patched with the real export VA below.
-        fake_resolve(lib, imp, slot)
+        // Bound below, or given a placeholder there.
+        Ok(0)
     })
     .with_context(|| format!("failed to load guest DLL {}", host.display()))?;
 
@@ -1646,11 +1781,11 @@ pub fn resolve_static_guest_import(
     if let Some(fake_va) = host_export_override(engine, state, library, name, fake_resolve)? {
         return Ok(Some(fake_va));
     }
-    // The registered module, not `result.module`: forwards were bound into it.
+    // The registered module, after forwards were bound into it.
     Ok(state
         .module_state
         .loaded_modules
-        .get(&result.module.name)
+        .get(&result.name)
         .and_then(|module| module.get_export_va(name)))
 }
 
@@ -1925,7 +2060,21 @@ mod export_name_tests {
     //! spelling have to resolve through the ordinal table instead of the name
     //! table. Wine's `comdlg32` imports the shell32 PIDL helpers this way.
 
-    use super::ordinal_export_name;
+    use super::{ExportNames, ordinal_export_name};
+
+    #[test]
+    fn exports_are_found_by_lower_case_name() {
+        let listed = [("Zeta", 1), ("alpha", 2), ("Beta", 3), ("ALPHA", 4)];
+        let mut names = ExportNames::from_unsorted(listed.into_iter());
+        assert_eq!(names.get("alpha"), Some(4), "the later of two");
+        assert_eq!((names.get("zeta"), names.get("beta")), (Some(1), Some(3)));
+        assert_eq!((names.get("Beta"), names.get("gamma")), (None, None));
+
+        names.insert("Gamma", 5);
+        names.insert("BETA", 6);
+        let all: Vec<_> = names.iter().collect();
+        assert_eq!(all, [("alpha", 4), ("beta", 6), ("gamma", 5), ("zeta", 1)]);
+    }
 
     #[test]
     fn both_spellings_resolve_to_the_ordinal() {
@@ -2000,6 +2149,7 @@ mod protect_run_tests {
                     IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
                 ),
             ],
+            exception_table: None,
         }
     }
 
@@ -2064,5 +2214,43 @@ mod protect_run_tests {
             span_page_range(&plan(), BASE, BASE + 0x4000..BASE + 0x9000),
             (4, 5)
         );
+    }
+}
+
+#[cfg(test)]
+mod patched_page_tests {
+    use super::PatchedPage;
+    use wie_cpu::CpuEngine as _;
+
+    #[test]
+    fn fixups_reach_memory_on_and_across_pages() {
+        let mut engine = wie_cpu::IcedCpu::open_x86_64();
+        let rw = wie_cpu::RwxPerms::READ_WRITE;
+        engine.mem_map(0x1_0000, 0x3000, rw).expect("map");
+        engine.mem_write(0x1_0000, &[7; 0x3000]).expect("fill");
+
+        let mut page = PatchedPage::default();
+        let slots = [
+            0x1_0008_u64,
+            0x1_0010,
+            0x1_0ffc,
+            0x1_1010,
+            0x1_0020,
+            0x1_2ff8,
+        ];
+        for (value, va) in (1_u64..).zip(slots) {
+            page.patch(&mut engine, va, &value.to_le_bytes())
+                .expect("patch");
+        }
+        page.write_back(&mut engine).expect("write back");
+
+        let mut all = [0_u8; 0x3000];
+        engine.mem_read(0x1_0000, &mut all).expect("read");
+        let mut expected = [7_u8; 0x3000];
+        for (value, va) in (1_u64..).zip(slots) {
+            let at = (va - 0x1_0000) as usize;
+            expected[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        assert!(all == expected);
     }
 }
