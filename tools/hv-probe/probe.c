@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #define EXT(n) extern char g_##n[], g_##n##_end[];
-EXT(exit) EXT(call) EXT(post) EXT(chase) EXT(write) EXT(read) EXT(park)
+EXT(exit) EXT(call) EXT(post) EXT(chase) EXT(write) EXT(read) EXT(park) EXT(tlbi)
 #define CHECK(x) do { hv_return_t r_ = (x); if (r_) { printf("%s -> 0x%x\n", #x, r_); exit(1); } } while (0)
 
 enum { MEM = 128u << 20, CODE = 0x10000, CODE2 = 0x14000, REQ = 0x40000, RESP = 0x40100,
@@ -33,8 +33,9 @@ static double to_ns(uint64_t ticks) {
 }
 static _Atomic uint64_t *word(uint64_t at) { return (void *)(mem + at); }
 
-// Identity map of the first 128 MiB as 4 KiB pages through four levels.
-static void build_tables(void) {
+// Identity map of the first 128 MiB through four levels: 4 KiB pages, or 2 MiB
+// blocks from DATA on.
+static void build_tables(int blocks) {
   uint64_t *l0 = (void *)(mem + TABLES), *l1 = l0 + 512, *l2 = l1 + 512, *l3 = l2 + 512;
   memset(l0, 0, 4096 * (3 + 64));
   l0[0] = (uint64_t)(TABLES + 0x1000) | 3;
@@ -42,6 +43,8 @@ static void build_tables(void) {
   for (int i = 0; i < 64; i++) l2[i] = (uint64_t)(TABLES + 0x3000 + i * 0x1000) | 3;
   for (uint64_t page = 0; page < MEM / 4096; page++)
     l3[page] = page * 4096 | 3 | (3ull << 8) | (1ull << 10);  // page, inner shareable, AF
+  for (uint64_t i = DATA >> 21; blocks && i < MEM >> 21; i++)
+    l2[i] = i << 21 | 1 | (3ull << 8) | (1ull << 10);
 }
 
 typedef struct { hv_vcpu_t cpu; hv_vcpu_exit_t *exit; } Vcpu;
@@ -193,7 +196,6 @@ int main(int argc, char **argv) {
   printf("IPA granule %s, max IPA size %u bits\n", small ? "4 KiB" : "16 KiB (default)", max_ipa);
   mem = mmap(0, MEM, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
   CHECK(hv_vm_map(mem, 0, MEM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
-  build_tables();
 
   // One random cycle over 64 B nodes: every load depends on the previous one.
   uint64_t nodes = DATA_SIZE / 64, *order = malloc(nodes * sizeof *order), seed = 12345;
@@ -203,13 +205,17 @@ int main(int argc, char **argv) {
     uint64_t j = seed % i, t = order[i]; order[i] = order[j]; order[j] = t;
   }
   for (uint64_t i = 0; i < nodes; i++) *word(DATA + order[i] * 64) = order[(i + 1) % nodes] * 64;
-  for (int round = 0; round < 3; round++) {
+  for (int round = 0; round < 6; round++) {
     uint64_t steps = 4000000;
+    int blocks = round % 2;
+    build_tables(blocks);
+    timed(g_tlbi, g_tlbi_end, 0, 0, 0, 0);
     double in_vm = timed(g_chase, g_chase_end, steps, DATA, 0, 0) / steps;
     uint64_t n = steps, p = 0, base = (uint64_t)(mem + DATA), start = mach_absolute_time();
     __asm__ volatile("1: ldr %1, [%2, %1]\n subs %0, %0, #1\n b.ne 1b" : "+r"(n), "+r"(p) : "r"(base) : "cc", "memory");
     double native = to_ns(mach_absolute_time() - start) / steps;
-    printf("  64 MiB random chase: in VM %.1f ns per load, native %.1f ns\n", in_vm, native);
+    printf("  64 MiB random chase: in VM %.1f ns per load with %s, native %.1f ns\n", in_vm,
+           blocks ? "2M blocks" : "4K pages", native);
   }
   printf("  exit and re-enter:        %6.0f ns\n", timed(g_exit, g_exit_end, 200000, 0, 0, 0) / 200000);
   printf("  call, server spinning:    %6.0f ns\n", timed(g_call, g_call_end, 1000000, REQ, RESP, serve_call) / 1000000);
