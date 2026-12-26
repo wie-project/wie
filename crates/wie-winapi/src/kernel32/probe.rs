@@ -85,13 +85,18 @@ pub fn handle_is_bad_read_ptr(ctx: &mut HandlerContext<'_>) -> anyhow::Result<Wi
     }
 }
 
-/// `VerifyConsoleIoHandle`: always false, which makes Wine's CRT use
-/// `WriteFile`/`ReadFile`. Its console path widens "C" locale text byte by byte,
-/// garbling the UTF-8 the host terminal would otherwise show.
+/// `VerifyConsoleIoHandle`: false for output, which makes Wine's CRT use
+/// `WriteFile`. Its console path widens "C" locale text byte by byte, garbling
+/// the UTF-8 the terminal would otherwise show. True for the input of a pseudo
+/// console: a shell completes names only on a console that has `ReadConsole`'s
+/// wake-up keys, which the host terminal has not.
 pub fn handle_verify_console_io_handle(
     ctx: &mut HandlerContext<'_>,
 ) -> anyhow::Result<WinApiHandlerResult> {
-    ctx.finish(0)
+    let handle = ctx.engine.read_rcx()?;
+    let is_input = handle == crate::kernel32::FAKE_STDIN_HANDLE;
+    let completes = is_input && ctx.state.console().pty.is_some();
+    ctx.finish(u64::from(completes))
 }
 
 /// `DisableThreadLibraryCalls(hLibModule)`.

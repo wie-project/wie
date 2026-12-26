@@ -103,6 +103,7 @@ const FILE_ATTRIBUTE_ARCHIVE: u64 = 0x0000_0020;
 pub(crate) const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 /// Win32 `ERROR_NO_MORE_FILES` — the enumeration is exhausted.
 const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_BAD_LENGTH: u32 = 24;
 
 /// Win32 `ERROR_INVALID_FUNCTION` — the operation is not supported on this handle.
 pub(crate) const ERROR_INVALID_FUNCTION: u32 = 1;
@@ -155,6 +156,7 @@ const ERROR_INVALID_DRIVE: u32 = 15;
 const ERROR_FILE_EXISTS: u32 = 80;
 /// Win32 `ERROR_MOD_NOT_FOUND` — the requested module is not loaded.
 const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_BAD_EXE_FORMAT: u32 = 193;
 /// Win32 `ERROR_PROC_NOT_FOUND` — the requested export is not present.
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 /// Win32 `ERROR_ALREADY_EXISTS` — the object already exists.
@@ -334,8 +336,10 @@ const LOGICAL_DRIVE_TCHARS: u32 = 4;
 pub mod actctx;
 mod apc;
 pub mod clock;
+pub(crate) mod context;
 pub mod environment;
 pub mod file_io;
+pub mod format_message;
 pub mod heap;
 pub mod init_once;
 pub mod ipc;
@@ -348,6 +352,7 @@ pub mod normaliz;
 pub mod os_floor;
 pub mod probe;
 pub mod proc_attributes;
+pub(crate) mod process_list;
 pub mod process_thread;
 pub mod stack_alloc;
 pub mod string;
@@ -367,6 +372,7 @@ pub use actctx::*;
 pub use clock::*;
 pub use environment::*;
 pub use file_io::*;
+pub use format_message::*;
 pub use heap::*;
 pub use init_once::*;
 pub use ipc::*;
@@ -377,6 +383,7 @@ pub use module::*;
 pub use normaliz::*;
 pub use probe::*;
 pub use proc_attributes::*;
+pub use process_list::*;
 pub use process_thread::*;
 pub use stack_alloc::*;
 pub use string::*;
@@ -437,6 +444,20 @@ pub(crate) const EXPORTS: &[&str] = &[
     "cancelsynchronousio",
     "comparefiletime",
     "comparestringordinal",
+    "comparestringex",
+    "createeventexw",
+    "createmutexexw",
+    "createsemaphoreexw",
+    "enumsystemlocalesex",
+    "enumsystemlocalesw",
+    "getdiskfreespacea",
+    "getvolumenameforvolumemountpointw",
+    "getvolumepathnamesforvolumenamew",
+    "isvalidlocale",
+    "lcmapstringex",
+    "tzspecificlocaltimetosystemtime",
+    "waitformultipleobjectsex",
+    "wtsgetactiveconsolesessionid",
     "comparestringa",
     "comparestringw",
     "createactctxa",
@@ -453,6 +474,9 @@ pub(crate) const EXPORTS: &[&str] = &[
     "createsemaphorea",
     "createsemaphorew",
     "createpipe",
+    "createpseudoconsole",
+    "closepseudoconsole",
+    "resizepseudoconsole",
     "createthread",
     "deactivateactctx",
     "debugbreak",
@@ -496,11 +520,14 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getcomputernamew",
     "getprivateprofilestringa",
     "getprivateprofilestringw",
+    "getprofilestringa",
+    "getprofilestringw",
     "getprocessheaps",
     "getconsolecp",
     "getconsolecursorinfo",
     "getconsolemode",
     "getconsoleoutputcp",
+    "getconsoleprocesslist",
     "getconsolescreenbufferinfo",
     "getconsoletitlea",
     "getconsoletitlew",
@@ -519,6 +546,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getlocaleinfoa",
     "getlocaleinfoex",
     "getlocaleinfow",
+    "getnumberformatex",
+    "getnumberformatw",
     "getcurrentactctx",
     "getthreadpreferreduilanguages",
     "getuserpreferreduilanguages",
@@ -775,6 +804,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "queryprocesscycletime",
     "querythreadcycletime",
     "getthreadpriorityboost",
+    "getthreadiopendingflag",
     "setthreadpriorityboost",
     "setprocessinformation",
     "powersetrequest",
@@ -787,7 +817,20 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getpackagesbypackagefamily",
     "getpackagepathbyfullname",
     "createtoolhelp32snapshot",
+    "module32firstw",
+    "module32nextw",
+    "adddlldirectory",
+    "removedlldirectory",
+    "movefileexa",
+    "isdbcsleadbyteex",
+    "setthreadidealprocessor",
+    "__c_specific_handler",
+    "getsystemwow64directoryw",
+    "openprocesstoken",
+    "openthreadtoken",
+    "process32first",
     "process32firstw",
+    "process32next",
     "process32nextw",
     "createsymboliclinkw",
     "compareobjecthandles",
@@ -796,6 +839,43 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getusergeoid",
     "getgeoinfow",
     "getthreadgroupaffinity",
+    "getprocessgroupaffinity",
+    "getcurrentprocessornumberex",
+    "getsystemtimes",
+    "getcpinfoexw",
+    "getcurrentconsolefontex",
+    "resolvelocalename",
+    "getcalendarinfoex",
+    "enumcalendarinfoexex",
+    "enumtimeformatsex",
+    "findnlsstringex",
+    "findstringordinal",
+    "localrealloc",
+    "copyfileexw",
+    "getprocessworkingsetsizeex",
+    "setprocessworkingsetsizeex",
+    "getprocesspriorityboost",
+    "setprocesspriorityboost",
+    "beep",
+    "getnumahighestnodenumber",
+    "getnumaprocessornodeex",
+    "setthreadgroupaffinity",
+    "getthreadidealprocessorex",
+    "setthreadidealprocessorex",
+    "creatememoryresourcenotification",
+    "virtualallocexnuma",
+    "raisefailfastexception",
+    "createfilemappinga",
+    "getenabledxstatefeatures",
+    "initializecontext",
+    "copycontext",
+    "locatexstatefeature",
+    "setxstatefeaturesmask",
+    "getthreadcontext",
+    "setthreadcontext",
+    "rtlrestorecontext",
+    "rtlinstallfunctiontablecallback",
+    "werregisterruntimeexceptionmodule",
     "registerapplicationrestart",
     "reopenfile",
     "sleepex",
@@ -876,6 +956,11 @@ pub(crate) const EXPORTS: &[&str] = &[
     "openjobobjecta",
     "openjobobjectw",
     "postqueuedcompletionstatus",
+    "pathalloccombine",
+    "setvolumelabelw",
+    "getbinarytypew",
+    "wow64disablewow64fsredirection",
+    "wow64revertwow64fsredirection",
     "queryinformationjobobject",
     "queueuserapc",
     "queueuserworkitem",
@@ -1000,7 +1085,9 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "queryprocesscycletime" | "querythreadcycletime" => handle_query_cycle_time,
 
-        "getthreadpriorityboost" => handle_get_thread_priority_boost,
+        "getthreadpriorityboost" | "getprocesspriorityboost" | "getthreadiopendingflag" => {
+            handle_get_thread_flag
+        }
 
         "setthreadpriorityboost"
         | "setprocessinformation"
@@ -1022,9 +1109,40 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "getpackagepathbyfullname" => handle_get_package_path_by_full_name,
 
+        // KERNEL32 exports the token calls of ADVAPI32 too; .NET asks here.
+        "openprocesstoken" => crate::advapi32::handle_open_process_token,
+
+        "openthreadtoken" => crate::advapi32::security::handle_open_thread_token,
+
+        "getsystemwow64directoryw" => handle_get_system_wow64_directory_w,
+
+        "module32firstw" => |ctx| handle_module32_w(ctx, true),
+
+        "module32nextw" => |ctx| handle_module32_w(ctx, false),
+
+        "adddlldirectory" => handle_add_dll_directory,
+
+        "removedlldirectory" => handle_remove_dll_directory,
+
+        "movefileexa" => handle_move_file_ex_a,
+
+        // No code page WIE serves has lead bytes, and every thread runs on the
+        // one processor its caller sees as ideal: both answer 0.
+        "isdbcsleadbyteex" | "setthreadidealprocessor" => |ctx| ctx.finish(0),
+
+        // The unwinder reads the scope tables itself and never calls this;
+        // 1 is `ExceptionContinueSearch`.
+        "__c_specific_handler" => |ctx| ctx.finish(1),
+
         "createtoolhelp32snapshot" => handle_create_toolhelp32_snapshot,
 
-        "process32firstw" | "process32nextw" => handle_process32_next,
+        "process32first" => |ctx| handle_process32_first(ctx, false),
+
+        "process32firstw" => |ctx| handle_process32_first(ctx, true),
+
+        "process32next" => |ctx| handle_process32_next(ctx, false),
+
+        "process32nextw" => |ctx| handle_process32_next(ctx, true),
 
         "createsymboliclinkw" => handle_create_symbolic_link_w,
 
@@ -1039,6 +1157,66 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "getgeoinfow" => handle_get_geo_info_w,
 
         "getthreadgroupaffinity" => handle_get_thread_group_affinity,
+
+        "getprocessgroupaffinity" => handle_get_process_group_affinity,
+
+        "getsystemtimes" => handle_get_system_times,
+        "getcpinfoexw" => handle_get_cp_info_ex_w,
+        "getcurrentconsolefontex" => |ctx| handle_get_current_console_font_ex(&mut ctx.console()),
+        "resolvelocalename" => handle_resolve_locale_name,
+        "getcalendarinfoex" => handle_get_calendar_info_ex,
+        "enumcalendarinfoexex" | "enumtimeformatsex" => handle_enumerate_no_formats,
+        "findnlsstringex" => handle_find_nls_string_ex,
+        "findstringordinal" => handle_find_string_ordinal,
+        "localrealloc" => handle_global_realloc,
+        "copyfileexw" => handle_copy_file_ex_w,
+        "getprocessworkingsetsizeex" => handle_get_process_working_set_size,
+        "setprocessworkingsetsizeex" | "setprocesspriorityboost" | "beep" => handle_accepted_hint,
+        "getcurrentprocessornumberex" => handle_get_current_processor_number_ex,
+
+        "getnumahighestnodenumber" => handle_get_numa_highest_node_number,
+
+        "getnumaprocessornodeex" => handle_get_numa_processor_node_ex,
+
+        "setthreadgroupaffinity" => handle_set_thread_group_affinity,
+
+        "getthreadidealprocessorex" => |ctx| {
+            let number_va = ctx.engine.read_rdx()?;
+            handle_thread_ideal_processor_ex(ctx, number_va)
+        },
+
+        "setthreadidealprocessorex" => |ctx| {
+            let previous_va = ctx.engine.read_r8()?;
+            handle_thread_ideal_processor_ex(ctx, previous_va)
+        },
+
+        "creatememoryresourcenotification" => handle_create_memory_resource_notification,
+
+        "virtualallocexnuma" => handle_virtual_alloc_ex,
+
+        "raisefailfastexception" => handle_raise_fail_fast_exception,
+
+        "createfilemappinga" => handle_create_file_mapping_a,
+
+        "getenabledxstatefeatures" => context::handle_get_enabled_xstate_features,
+
+        "initializecontext" => context::handle_initialize_context,
+
+        "copycontext" => context::handle_copy_context,
+
+        "locatexstatefeature" => context::handle_locate_xstate_feature,
+
+        "setxstatefeaturesmask" => context::handle_set_xstate_features_mask,
+
+        "getthreadcontext" => context::handle_get_thread_context,
+
+        "setthreadcontext" => context::handle_set_thread_context,
+
+        "rtlrestorecontext" => context::handle_rtl_restore_context,
+
+        "rtlinstallfunctiontablecallback" => context::handle_rtl_install_function_table_callback,
+
+        "werregisterruntimeexceptionmodule" => handle_wer_hint,
 
         "registerapplicationrestart" => handle_register_application_restart,
 
@@ -1203,7 +1381,11 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         // Console / process identity
         "allocconsole" => |ctx| handle_alloc_console(&mut ctx.console()),
 
-        "attachconsole" => |ctx| handle_attach_console(&mut ctx.console()),
+        "attachconsole" => crate::console::pty::handle_attach_console,
+
+        "closepseudoconsole" => crate::console::pty::handle_close_pseudo_console,
+
+        "createpseudoconsole" => crate::console::pty::handle_create_pseudo_console,
 
         "createconsolescreenbuffer" => {
             |ctx| handle_create_console_screen_buffer(&mut ctx.console())
@@ -1223,11 +1405,13 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "flushconsoleinputbuffer" => |ctx| handle_flush_console_input_buffer(&mut ctx.console()),
 
-        "freeconsole" => |ctx| handle_free_console(&mut ctx.console()),
+        "freeconsole" => crate::console::pty::handle_free_console,
 
         "getconsolecp" => |ctx| handle_get_console_cp(&mut ctx.console()),
 
         "getconsolecursorinfo" => |ctx| handle_get_console_cursor_info(&mut ctx.console()),
+
+        "getconsoleprocesslist" => crate::console::pty::handle_get_console_process_list,
 
         "getconsoleoutputcp" => |ctx| handle_get_console_output_cp(&mut ctx.console()),
 
@@ -1395,7 +1579,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "getdiskfreespaceexw" => handle_get_disk_free_space_ex_w,
 
-        "getdiskfreespacew" => handle_get_disk_free_space_w,
+        "getdiskfreespacew" | "getdiskfreespacea" => handle_get_disk_free_space_w,
 
         "getlogicaldrivestringsw" => handle_get_logical_drive_strings_w,
 
@@ -1411,11 +1595,14 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "formatmessagew" => handle_format_message_w,
 
+        "resizepseudoconsole" => crate::console::pty::handle_resize_pseudo_console,
+
         "resumethread" => handle_resume_thread,
 
         "resolvedelayloadedapi" => handle_resolve_delay_loaded_api,
 
-        "createsemaphorew" => ipc::handle_create_semaphore_w,
+        // The flags of the `Ex` form are reserved.
+        "createsemaphorew" | "createsemaphoreexw" => ipc::handle_create_semaphore_w,
 
         "createsemaphorea" => ipc::handle_create_semaphore_a,
 
@@ -1455,7 +1642,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "raiseexception" => handle_raise_exception,
 
-        "rtlcapturecontext" => handle_rtl_capture_context,
+        "rtlcapturecontext" => context::handle_rtl_capture_context,
 
         "rtlunwindex" => handle_rtl_unwind_ex,
 
@@ -1518,6 +1705,16 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "getvolumeinformationa" => handle_get_volume_information_a,
 
+        "setvolumelabelw" => handle_set_volume_label_w,
+
+        "getbinarytypew" => handle_get_binary_type_w,
+
+        "wow64disablewow64fsredirection" | "wow64revertwow64fsredirection" => {
+            handle_wow64_fs_redirection
+        }
+
+        "pathalloccombine" => handle_path_alloc_combine,
+
         "lockfile" => handle_lock_file,
 
         "unlockfile" => handle_unlock_file,
@@ -1549,6 +1746,10 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "getcomputernameexw" => handle_get_computer_name_ex_w,
 
         "getprivateprofilestringw" => handle_get_private_profile_string_w,
+
+        "getprofilestringa" => handle_get_profile_string_a,
+
+        "getprofilestringw" => handle_get_profile_string_w,
 
         "getprocessheaps" => handle_get_process_heaps,
 
@@ -1660,11 +1861,29 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "rtlunwind" => handle_rtl_unwind,
 
-        "rtlvirtualunwind" => handle_rtl_virtual_unwind,
+        "rtlvirtualunwind" => context::handle_rtl_virtual_unwind,
 
         "comparestringa" => handle_compare_string_a,
 
-        "comparestringw" => handle_compare_string_w,
+        // The `Ex` forms take a locale name where these take an id; WIE has one
+        // locale, so neither is looked at.
+        "comparestringw" | "comparestringex" => handle_compare_string_w,
+
+        "lcmapstringex" => handle_lc_map_string_w,
+
+        "isvalidlocale" | "enumsystemlocalesw" | "enumsystemlocalesex" => handle_accepted_locale,
+
+        "waitformultipleobjectsex" => handle_wait_for_multiple_objects,
+
+        "createeventexw" => ipc::handle_create_event_ex_w,
+
+        "createmutexexw" => ipc::handle_create_mutex_ex_w,
+
+        "wtsgetactiveconsolesessionid" => handle_wts_get_active_console_session_id,
+
+        "getvolumenameforvolumemountpointw" => handle_get_volume_name_for_volume_mount_point_w,
+
+        "getvolumepathnamesforvolumenamew" => handle_get_volume_path_names_for_volume_name_w,
 
         "findfirstfileexw" => handle_find_first_file_ex_w,
 
@@ -1700,7 +1919,10 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "removevectoredexceptionhandler" => handle_remove_vectored_exception_handler,
 
-        "systemtimetotzspecificlocaltime" => handle_system_time_to_tz_specific_local_time,
+        // Local time is UTC here, so both directions are the same copy.
+        "systemtimetotzspecificlocaltime" | "tzspecificlocaltimetosystemtime" => {
+            handle_system_time_to_tz_specific_local_time
+        }
 
         "getlocaleinfoa" => handle_get_locale_info_a,
 
@@ -1809,6 +2031,8 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "globalrealloc" => handle_global_realloc,
 
         "getlocaleinfow" => handle_get_locale_info_w,
+
+        "getnumberformatw" | "getnumberformatex" => handle_get_number_format,
 
         // Host OS floor hardening: IOCP, named pipes, Vista+ threadpool, job objects.
         "createiocompletionport" => os_floor::handle_create_io_completion_port,
