@@ -499,7 +499,7 @@ pub(crate) struct ShaderRecord {
     /// The translated program, or `None` when the front end refused it — which
     /// is logged once at creation and makes every draw using this shader a
     /// no-op rather than a wrong picture.
-    pub(crate) program: Option<crate::gpu::shader::TranslatedShader>,
+    pub(crate) program: Option<std::sync::Arc<crate::gpu::shader::TranslatedShader>>,
     /// A geometry, hull or domain shader's decoded module, which is `None` for
     /// the stages Metal can run directly and for a pre-pass stage the front end
     /// cannot lower.
@@ -558,6 +558,23 @@ pub(crate) struct BlendDesc {
     /// One entry per render target; without `IndependentBlendEnable` they are
     /// all copies of the first.
     pub(crate) targets: [TargetBlend; MAX_RENDER_TARGETS],
+}
+
+impl BlendDesc {
+    /// Whether the first target blends with the pixel shader's second output,
+    /// which only a one-target draw may.
+    pub(crate) fn is_dual_source(&self) -> bool {
+        self.targets.first().is_some_and(|target| {
+            let factors = [
+                target.src_blend,
+                target.dst_blend,
+                target.src_blend_alpha,
+                target.dst_blend_alpha,
+            ];
+            // `D3D11_BLEND_SRC1_COLOR` to `D3D11_BLEND_INV_SRC1_ALPHA`.
+            target.enable && factors.iter().any(|factor| (16..=19).contains(factor))
+        })
+    }
 }
 
 /// One face's stencil test and updates.

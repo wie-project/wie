@@ -14,14 +14,16 @@ use safe_metal::buffer::{Buffer, StorageMode as BufferStorage};
 use safe_metal::command::CommandBuffer;
 use safe_metal::compute::ComputeEncoder;
 use safe_metal::render::{
-    ColorAttachment as PassColorAttachment, ColorLoad, DepthAttachment, DepthLoad, RenderEncoder,
-    RenderPassDescriptor, StencilAttachment, StencilLoad, StoreAction, begin,
+    ColorAttachment as PassColorAttachment, ColorLoad, DepthAttachment, DepthLoad, IndexType,
+    PrimitiveType, RenderEncoder, RenderPassDescriptor, StencilAttachment, StencilLoad,
+    StoreAction, begin,
 };
 use safe_metal::texture::{PixelFormat, TextureType};
 
 use super::formats::{
     cull_mode, fill_mode, index_size, index_type, pixel_format, primitive, winding,
 };
+use super::geometry::ReorderedDraw;
 use super::render::{Renderer, depth_stencil_state, stream_index};
 use super::state::{
     Bindings, BlendDesc, Command, D3d11State, DrawArgs, MAX_RENDER_TARGETS, ResourceRecord,
@@ -154,7 +156,8 @@ impl Renderer {
                         }
                         continue;
                     }
-                    if bindings.geometry.shader.is_some() {
+                    let reordered = self.reordered.get(index).and_then(Option::as_ref);
+                    if bindings.geometry.shader.is_some() && reordered.is_none() {
                         // A geometry draw is its pre-pass and the pass-through
                         // draw that consumes it; `warm` built the buffers, and
                         // an absent pre-pass is a refusal it already logged.
@@ -174,7 +177,7 @@ impl Renderer {
                         &mut pass,
                         command_buffer,
                         bindings,
-                        *args,
+                        (*args, reordered),
                         state,
                         &mut presentation,
                     )?;
@@ -410,7 +413,7 @@ impl Renderer {
         pass: &mut Option<OpenPass<'a>>,
         command_buffer: &'a CommandBuffer,
         bindings: &Bindings,
-        args: DrawArgs,
+        (args, reordered): (DrawArgs, Option<&ReorderedDraw>),
         state: &'a D3d11State,
         presentation: &mut Presentation,
     ) -> Result<(), String> {
@@ -440,7 +443,20 @@ impl Renderer {
         self.bind_stage(encoder, bindings, state, 0)?;
         self.bind_stage(encoder, bindings, state, 1)?;
         let topology = primitive(bindings.topology);
-        if args.indexed {
+        if let Some(draw) = reordered {
+            encoder
+                .draw_indexed_primitives_scan(
+                    PrimitiveType::Triangle,
+                    draw.count,
+                    IndexType::U32,
+                    &draw.indices,
+                    0,
+                    args.instance_count,
+                    args.vertex_start.cast_signed(),
+                    args.first_instance,
+                )
+                .map_err(|error| format!("draw reordered: {error}"))?;
+        } else if args.indexed {
             let Some((index_buffer, format, offset)) = bindings.index_buffer else {
                 return Ok(());
             };
