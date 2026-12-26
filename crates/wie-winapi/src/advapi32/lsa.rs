@@ -1,8 +1,8 @@
 //! The account names of SIDs, as `LsaLookupSids` answers them. .NET asks here
 //! for the user it runs as.
 //!
-//! shortcut: names to SIDs (`LsaLookupNames2`) is not served; add it when a
-//! program resolves an account by name.
+//! shortcut: names to SIDs is served by `LookupAccountNameW` alone, and for the
+//! user alone; add `LsaLookupNames2` or the groups when a program asks.
 
 use super::security::{read_sid, store_block};
 use super::{Context, HandlerContext, Result, WinApiHandlerResult, write_guest_u64};
@@ -48,6 +48,66 @@ fn account_of(sid: &[u8]) -> Option<(String, &'static str, u32)> {
         _ => return None,
     };
     Some((domain.to_owned(), name, kind))
+}
+
+/// `BOOL LookupAccountNameW(LPCWSTR lpSystemName, LPCWSTR lpAccountName, PSID
+/// Sid, LPDWORD cbSid, LPWSTR ReferencedDomainName, LPDWORD
+/// cchReferencedDomainName, PSID_NAME_USE peUse)`.
+pub(super) fn handle_lookup_account_name_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_NONE_MAPPED: u32 = 1332;
+    let engine = &mut *ctx.engine;
+    let name_va = engine.read_rdx()?;
+    let sid_va = engine.read_r8()?;
+    let sid_size_va = engine.read_r9()?;
+    let [domain_va, domain_size_va, use_va] = [
+        crate::win64_args::arg(engine, 4)?,
+        crate::win64_args::arg(engine, 5)?,
+        crate::win64_args::arg(engine, 6)?,
+    ];
+    if name_va == 0 || sid_size_va == 0 || domain_size_va == 0 || use_va == 0 {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    let account = crate::guest_string::read_utf16_lossy(engine, name_va, 512)?;
+    let computer = crate::kernel32::misc::netbios_name();
+    let (domain, name) = account
+        .rsplit_once('\\')
+        .unwrap_or((computer.as_str(), &account));
+    if !name.eq_ignore_ascii_case(crate::state::GUEST_USER_NAME)
+        || !(domain == "." || domain.eq_ignore_ascii_case(&computer))
+    {
+        ctx.last_error().set_process_last_error(ERROR_NONE_MAPPED);
+        return ctx.finish(0);
+    }
+
+    let mut domain_bytes: Vec<u8> = computer.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    domain_bytes.extend([0, 0]);
+    let sid_size = u32::try_from(USER_SID.len())?;
+    let domain_size = u32::try_from(domain_bytes.len() / 2)?;
+    let sid_room = crate::guest_memory::read_u32(engine, sid_size_va)?;
+    let domain_room = crate::guest_memory::read_u32(engine, domain_size_va)?;
+    super::write_guest_u32(engine, sid_size_va, sid_size)?;
+    if sid_room < sid_size || domain_room < domain_size {
+        super::write_guest_u32(engine, domain_size_va, domain_size)?;
+        ctx.last_error()
+            .set_process_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return ctx.finish(0);
+    }
+    if sid_va != 0 {
+        engine.mem_write(sid_va, &USER_SID)?;
+    }
+    if domain_va != 0 {
+        engine.mem_write(domain_va, &domain_bytes)?;
+    }
+    // The count comes back without the terminator.
+    super::write_guest_u32(engine, domain_size_va, domain_size.saturating_sub(1))?;
+    super::write_guest_u32(engine, use_va, SID_TYPE_USER)?;
+    ctx.finish(1)
 }
 
 /// `NTSTATUS LsaOpenPolicy(PLSA_UNICODE_STRING, PLSA_OBJECT_ATTRIBUTES,

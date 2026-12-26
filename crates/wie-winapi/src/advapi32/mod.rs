@@ -261,6 +261,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getusernamea",
     "getusernamew",
     "getcurrenthwprofilea",
+    "lookupaccountnamew",
     "lookupaccountsidw",
     "lsaclose",
     "lsafreememory",
@@ -500,6 +501,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "gettokeninformation" => handle_get_token_information,
 
+        "lookupaccountnamew" => lsa::handle_lookup_account_name_w,
         "lookupaccountsidw" => handle_lookup_account_sid_w,
 
         "lsaclose" => lsa::handle_close,
