@@ -337,6 +337,7 @@ pub use lang::*;
 pub use menu::*;
 pub use message::*;
 pub use misc::*;
+pub(crate) use popup_menu::call_window_then_again;
 pub use popup_menu::{handle_track_popup_menu, handle_track_popup_menu_ex};
 pub use raw_input::*;
 pub use rect::*;
@@ -1263,6 +1264,9 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setscrollrange",
     "setwindowshookexa",
     "showownedpopups",
+    "countclipboardformats",
+    "getclipboardowner",
+    "getopenclipboardwindow",
 ];
 
 /// Soft dispatch for USER32 exports beyond the dense table (enumeration,
@@ -1277,8 +1281,6 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         return part;
     }
     let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
-        "addclipboardformatlistener" => stubs::handle_add_clipboard_format_listener,
-
         "aredpiawarenesscontextsequal" => stubs::handle_are_dpi_awareness_contexts_equal,
 
         "attachthreadinput" => stubs::handle_attach_thread_input,
@@ -1340,8 +1342,6 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "realgetwindowclassw" => {
             |ctx| window::handle_get_class_name(ctx, "RealGetWindowClassW", true)
         }
-
-        "getclipboardsequencenumber" => stubs::handle_get_clipboard_sequence_number,
 
         "getdoubleclicktime" => stubs::handle_get_double_click_time,
 
@@ -1444,8 +1444,6 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "registerpowersettingnotification" => stubs::handle_register_power_setting_notification,
 
         "registersuspendresumenotification" => stubs::handle_register_suspend_resume_notification,
-
-        "removeclipboardformatlistener" => stubs::handle_remove_clipboard_format_listener,
 
         "removepropa" => stubs::handle_remove_prop_a,
 

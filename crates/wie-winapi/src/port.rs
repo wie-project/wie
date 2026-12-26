@@ -259,8 +259,7 @@ pub use crate::handles::{Hmenu, Hwnd};
 pub use crate::present::{
     CaptureStreamerHandle, FileDialogBridge, HostShow, MessageBoxBridge, MessageQueue,
     MirrorWindow, PopupMenuBridge, PresentChannel, SurfaceFrame, TaskDialogBridge, WakeCallback,
-    WindowLook,
-    frame_timing_enabled, peer_windows::forget_process as forget_process_windows,
+    WindowLook, frame_timing_enabled, peer_windows::forget_process as forget_process_windows,
     set_frame_timing_enabled, spawn_capture_streamer,
 };
 // The GPU device and the offscreen render targets guest renderers draw into
@@ -269,6 +268,7 @@ pub use crate::present::{
 // IOSurface the layer presenter sets as layer contents directly, with no CPU
 // readback. The types the host names (`RenderTarget`, `GpuDevice`) are plain
 // `safe-metal` wrappers, so naming them adds no dependency to the host.
+pub use crate::clipboard::host::{ClipItem, ClipKind, HostClipboard, set_host_clipboard};
 pub use crate::comdlg32::item_dialog::show_result as file_dialog_show_result;
 pub use crate::gpu::{GpuDevice, RenderTarget, gpu_device_created, shared_gpu};
 pub use crate::state::{
