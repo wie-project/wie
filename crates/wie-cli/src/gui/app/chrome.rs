@@ -15,8 +15,8 @@ use objc2_app_kit::{
     NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    NSMutableDictionary, NSNotification, NSNotificationCenter, NSNotificationName, NSPoint,
-    NSString,
+    NSDistributedNotificationCenter, NSMutableDictionary, NSNotification, NSNotificationCenter,
+    NSNotificationName, NSPoint, NSString, NSUserDefaults,
 };
 use wie_runtime::host::{FrameStyle, WindowLook};
 use winit::event_loop::EventLoopProxy;
@@ -82,6 +82,33 @@ fn add_method(class: &AnyClass, name: Sel, method: Imp, types: &CStr) {
     let _ = unsafe { objc2::ffi::class_addMethod(class.cast_mut(), name, method, types.as_ptr()) };
 }
 
+/// Tell the guests whether macOS is dark, now and at every change.
+#[expect(unsafe_code)]
+fn follow_system_colors(proxy: EventLoopProxy<WieEvent>) {
+    let update = || {
+        let style = NSUserDefaults::standardUserDefaults()
+            .stringForKey(&NSString::from_str("AppleInterfaceStyle"));
+        wie_runtime::host::set_host_dark(style.is_some_and(|style| style.to_string() == "Dark"));
+    };
+    update();
+    let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
+        update();
+        drop(proxy.send_event(WieEvent::ColorsChanged));
+    });
+    // SAFETY: as in `on_menu_tracking`; this centre posts on the main thread too.
+    let token = unsafe {
+        NSDistributedNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(&NSString::from_str(
+                "AppleInterfaceThemeChangedNotification",
+            )),
+            None,
+            None,
+            &block,
+        )
+    };
+    drop(token);
+}
+
 /// Set up what holds for the whole process. The event loop exists by now, and
 /// with it winit's app delegate.
 #[expect(unsafe_code)]
@@ -110,6 +137,7 @@ pub(super) fn install(proxy: &EventLoopProxy<WieEvent>) {
             c"Q@:@",
         );
     }
+    follow_system_colors(proxy.clone());
     crate::gui::menu_bar::connect(proxy.clone());
 }
 
