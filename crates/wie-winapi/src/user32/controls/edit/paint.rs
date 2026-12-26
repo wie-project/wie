@@ -912,6 +912,12 @@ pub(crate) fn paint_edit(
                 IRect::from_xywh(caret_x, y, 1, line_h),
                 0x0000_0000,
             );
+            ctx.state.window_state().ime.caret = Some(crate::imm32::TextCaret {
+                window: info.dc_window,
+                x: caret_x.saturating_sub(info.offset_x),
+                y: y.saturating_sub(info.offset_y),
+                height: line_h,
+            });
             caret_drawn = true;
             drawn_row = Some(first_row.saturating_add(i));
         }
