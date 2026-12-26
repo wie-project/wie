@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{
-    CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+    CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem,
+    Submenu,
 };
 use wie_runtime::{GuestHandle, MenuNode};
 use winit::event_loop::EventLoopProxy;
@@ -204,9 +205,9 @@ fn append_nodes(
 /// Whether two menus differ in nothing but the enabled and checked states.
 fn same_items(a: &[MenuNode], b: &[MenuNode]) -> bool {
     a.len() == b.len()
-        && a.iter().zip(b).all(|(a, b)| {
-            same_entry(a, b) && a.id == b.id && same_items(&a.children, &b.children)
-        })
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| same_entry(a, b) && a.id == b.id && same_items(&a.children, &b.children))
 }
 
 /// Whether two entries look the same in the bar itself, whatever they contain.
@@ -245,11 +246,20 @@ impl Installed {
     /// `false` when the bar itself needs other entries.
     fn update(&mut self, nodes: &Arc<Vec<MenuNode>>) -> bool {
         if self.nodes.len() != nodes.len()
-            || !self.nodes.iter().zip(nodes.iter()).all(|(a, b)| same_entry(a, b))
+            || !self
+                .nodes
+                .iter()
+                .zip(nodes.iter())
+                .all(|(a, b)| same_entry(a, b))
         {
             return false;
         }
-        for ((entry, old), new) in self.entries.iter_mut().zip(self.nodes.iter()).zip(nodes.iter()) {
+        for ((entry, old), new) in self
+            .entries
+            .iter_mut()
+            .zip(self.nodes.iter())
+            .zip(nodes.iter())
+        {
             if let Some(submenu) = &entry.submenu
                 && !same_items(&old.children, &new.children)
             {
@@ -345,7 +355,8 @@ pub fn connect(proxy: EventLoopProxy<WieEvent>) {
         }
     }));
     super::app::on_menu_tracking(|menu, begins| {
-        let ours = BAR.with_borrow(|bar| bar.as_ref().is_some_and(|bar| bar.menu.ns_menu() == menu));
+        let ours =
+            BAR.with_borrow(|bar| bar.as_ref().is_some_and(|bar| bar.menu.ns_menu() == menu));
         if !ours {
             return;
         }

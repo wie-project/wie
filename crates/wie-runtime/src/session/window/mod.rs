@@ -842,8 +842,7 @@ impl GuestHandle {
     /// at.
     #[must_use]
     pub fn window_menu_items(&self) -> Arc<Vec<MenuNode>> {
-        if let Some((_, _, false)) = self.present_channel.mirror_meta()
-        {
+        if let Some((_, _, false)) = self.present_channel.mirror_meta() {
             let resolved = self.menu_window().map(|(_, menu)| Hmenu::from(menu));
             let Some(menu_handle) = resolved else {
                 // Mirror-resolved: no menu anywhere — same answer the
