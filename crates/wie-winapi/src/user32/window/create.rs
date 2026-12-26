@@ -161,6 +161,18 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
     }
     .with_context(|| format!("failed to read window class identifier for {api_name}"))?;
 
+    let menu_handle = if menu_handle == 0 && style & WS_CHILD == 0 {
+        crate::user32::menu::load_named_class_menu(
+            engine,
+            state,
+            ctx.environment,
+            &class_identifier,
+            wide,
+        )?
+    } else {
+        menu_handle
+    };
+
     let (hwnd, window_proc, class_unicode) = create_window_record(
         state,
         CreateWindowRequest {
