@@ -73,7 +73,7 @@ pub(crate) fn resolve_template(
     };
 
     template_id
-        .and_then(|id| find_template(&dialogs, id, lang::ui_language()))
+        .and_then(|id| find_template(&dialogs, id, state.ui_language()))
         .cloned()
         .unwrap_or_else(synthesized_default)
 }
