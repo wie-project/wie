@@ -1478,6 +1478,73 @@ fn test_allocate_and_initialize_sid_round_trips_to_text() {
     assert_eq!(read_utf16_string(&mut engine, text), "S-1-5-32-545");
 }
 
+/// .NET's `DeleteSubKeyTree`: empty the key, then delete it, both through its
+/// own handle and with an empty name.
+#[test]
+fn test_reg_delete_tree_empties_a_key_that_an_empty_name_then_deletes() {
+    const HKCU: u64 = 0xFFFF_FFFF_8000_0001;
+    const PATH: u64 = 0x3400;
+    const OUT: u64 = 0x3490;
+    type Handler = fn(&mut HandlerContext<'_>) -> anyhow::Result<crate::WinApiHandlerResult>;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let mut call = |handler: Handler, key: u64, name: &str| {
+        let units: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let bytes = crate::guest_string::utf16_units_to_le(&units);
+        engine.mem_write(PATH, &bytes).expect("name");
+        write_regs(&mut engine, key, PATH, OUT, 0);
+        let mut ctx = HandlerContext::new(&mut engine, test_env(), &mut state);
+        let status = handler(&mut ctx).expect("handler").return_value;
+        (status, read_guest_ptr(&mut engine, OUT))
+    };
+    assert_eq!(call(handle_reg_create_key_w, HKCU, r"T\A\B").0, 0);
+    let (status, key) = call(handle_reg_open_key_w, HKCU, r"t\a");
+    assert_eq!(status, 0, "a parent without values is a key");
+
+    assert_eq!(call(handle_reg_delete_tree_w, key, "").0, 0);
+    assert_ne!(call(handle_reg_open_key_w, HKCU, r"T\A\B").0, 0);
+    assert_eq!(call(handle_reg_open_key_w, HKCU, r"T\A").0, 0);
+
+    assert_eq!(call(handle_reg_delete_key_w, key, "").0, 0);
+    assert_ne!(call(handle_reg_open_key_w, HKCU, r"T\A").0, 0);
+}
+
+/// A descriptor with an owner and one inherited "allow" entry, as text.
+#[test]
+fn test_a_security_descriptor_has_a_length_and_a_text() {
+    const SD: u64 = 0x3400;
+    const TEXT_OUT: u64 = 0x3500;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    engine
+        .mem_write(0x2000, &0x4000_u64.to_le_bytes())
+        .expect("seed heap cursor");
+    let users = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0];
+    // Self-relative, DACL present and protected; owner at 20, DACL at 36.
+    let mut sd = vec![1, 0, 0x04, 0x90, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sd.extend([36, 0, 0, 0]);
+    sd.extend(users);
+    sd.extend([2, 0, 32, 0, 1, 0, 0, 0]);
+    sd.extend([0, 0x13, 24, 0, 0xFF, 0x01, 0x1F, 0]);
+    sd.extend(users);
+    engine.mem_write(SD, &sd).expect("write descriptor");
+
+    write_regs(&mut engine, SD, 0, 0, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "GetSecurityDescriptorLength"),
+        u64::try_from(sd.len()).expect("length")
+    );
+    write_regs(&mut engine, SD, 1, 0b1111, TEXT_OUT);
+    write_stack_arg(&mut engine, 4, 0);
+    let api = "ConvertSecurityDescriptorToStringSecurityDescriptorW";
+    assert_eq!(dispatch_advapi32(&mut engine, &mut state, api), 1);
+    let text = read_guest_ptr(&mut engine, TEXT_OUT);
+    assert_eq!(
+        read_utf16_string(&mut engine, text),
+        "O:S-1-5-32-545D:P(A;OICIID;0x1f01ff;;;S-1-5-32-545)"
+    );
+}
+
 /// `ConvertStringSidToSidW("BU")` builds the same SID
 /// `AllocateAndInitializeSid(5; 32, 545)` does, and `EqualSid` says so; a string
 /// that is not a SID is `ERROR_INVALID_SID`.
@@ -2671,4 +2738,27 @@ fn test_create_process_as_user_w_forwards_without_process_information() {
         0
     );
     assert_eq!(state.process.last_error, ERROR_INVALID_PARAMETER);
+}
+
+/// Every GUID a guest makes comes from here: two alike break pipe names.
+#[test]
+fn rtl_gen_random_never_repeats_itself() {
+    const BUFFER: u64 = 0x1000;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let mut draw = || {
+        engine.write_rcx(BUFFER).expect("rcx");
+        engine.write_rdx(16).expect("rdx");
+        let mut ctx = HandlerContext::new(
+            &mut engine,
+            crate::test_support::test_environment(),
+            &mut state,
+        );
+        let result = super::handle_system_function036(&mut ctx).expect("SystemFunction036");
+        assert_eq!(result.return_value, 1);
+        let mut bytes = [0_u8; 16];
+        engine.mem_read(BUFFER, &mut bytes).expect("read");
+        bytes
+    };
+    assert_ne!(draw(), draw());
 }

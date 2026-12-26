@@ -27,9 +27,10 @@ use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 use super::{
-    EMPTY_SD_BYTES, EXPLICIT_ACCESS_W_BYTES, FAKE_PROCESS_TOKEN, FAKE_THREAD_TOKEN,
-    SE_SELF_RELATIVE, SID_HEADER_BYTES, SID_MAX_SUB_AUTHORITIES, TOKEN_GROUP_SIDS,
-    TRUSTEE_IS_UNKNOWN, return_bool, return_status, sid_sub_authority_count,
+    EMPTY_SD_BYTES, EXPLICIT_ACCESS_W_BYTES, FAKE_PROCESS_TOKEN, FAKE_THREAD_TOKEN, SD_CONTROL,
+    SD_DACL, SD_GROUP, SD_OWNER, SD_SACL, SE_SELF_RELATIVE, SID_HEADER_BYTES,
+    SID_MAX_SUB_AUTHORITIES, TOKEN_GROUP_SIDS, TRUSTEE_IS_UNKNOWN, return_bool, return_status,
+    sd_section, sid_sub_authority_count,
 };
 
 const ERROR_SUCCESS: u64 = 0;
@@ -59,6 +60,8 @@ const ACL_COUNT_OFFSET: u64 = 4;
 /// An ACE header is `AceType`, `AceFlags`, `AceSize`, then the access mask.
 const ACE_HEADER_BYTES: u64 = 8;
 const ACE_SIZE_OFFSET: usize = 2;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 /// `SYSTEM_MANDATORY_LABEL_ACE_TYPE`.
 const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
 
@@ -93,7 +96,7 @@ struct ParsedSid {
 ///
 /// `None` when the pointer is not a SID this emulator can read; every caller
 /// turns that into the FALSE/no-answer the real API gives for a bad pointer.
-fn read_sid(engine: &mut dyn wie_cpu::CpuEngine, sid: u64) -> Option<Vec<u8>> {
+pub(super) fn read_sid(engine: &mut dyn wie_cpu::CpuEngine, sid: u64) -> Option<Vec<u8>> {
     let count = sid_sub_authority_count(engine, sid)?;
     if count > SID_MAX_SUB_AUTHORITIES {
         return None;
@@ -118,7 +121,7 @@ fn build_sid(authority: &[u8; 6], sub_authorities: &[u32]) -> Vec<u8> {
 }
 
 /// Copy `bytes` into a fresh guest-heap block; 0 on allocation failure.
-fn store_block(
+pub(super) fn store_block(
     engine: &mut dyn wie_cpu::CpuEngine,
     heap: &std::sync::Arc<std::sync::Mutex<crate::GuestHeap>>,
     bytes: &[u8],
@@ -254,24 +257,9 @@ pub(crate) fn handle_equal_sid(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     return_bool(engine, equal)
 }
 
-/// `BOOL ConvertSidToStringSidW(PSID, LPWSTR *)`.
-///
-/// The text is `S-` revision `-` authority, then one `-` and one decimal per
-/// sub-authority. Windows prints the 48-bit authority in decimal while it fits
-/// in 32 bits and in hex otherwise, and callers do compare the string.
-pub(crate) fn handle_convert_sid_to_string_sid_w(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let sid_va = arg(engine, 0).context("ConvertSidToStringSidW SID")?;
-    let out_va = arg(engine, 1).context("ConvertSidToStringSidW out")?;
-    if out_va == 0 {
-        return fail_bool(engine, &mut *ctx.state, ERROR_INVALID_PARAMETER);
-    }
-    let Some(sid) = read_sid(engine, sid_va) else {
-        return fail_bool(engine, &mut *ctx.state, ERROR_INVALID_PARAMETER);
-    };
-
+/// The text of a SID: `S-` revision `-` authority, then one `-` and one decimal
+/// per sub-authority.
+fn sid_text(sid: &[u8]) -> String {
     let revision = sid.first().copied().unwrap_or(SID_REVISION);
     let mut authority: u64 = 0;
     for byte in sid.get(2..8).unwrap_or_default() {
@@ -290,7 +278,28 @@ pub(crate) fn handle_convert_sid_to_string_sid_w(
         word.copy_from_slice(chunk);
         text.push_str(&format!("-{}", u32::from_le_bytes(word)));
     }
+    text
+}
 
+/// `BOOL ConvertSidToStringSidW(PSID, LPWSTR *)`.
+///
+/// The text is `S-` revision `-` authority, then one `-` and one decimal per
+/// sub-authority. Windows prints the 48-bit authority in decimal while it fits
+/// in 32 bits and in hex otherwise, and callers do compare the string.
+pub(crate) fn handle_convert_sid_to_string_sid_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let sid_va = arg(engine, 0).context("ConvertSidToStringSidW SID")?;
+    let out_va = arg(engine, 1).context("ConvertSidToStringSidW out")?;
+    if out_va == 0 {
+        return fail_bool(engine, &mut *ctx.state, ERROR_INVALID_PARAMETER);
+    }
+    let Some(sid) = read_sid(engine, sid_va) else {
+        return fail_bool(engine, &mut *ctx.state, ERROR_INVALID_PARAMETER);
+    };
+
+    let text = sid_text(&sid);
     let mut bytes = Vec::with_capacity(text.len().saturating_mul(2).saturating_add(2));
     for unit in text.encode_utf16() {
         bytes.extend_from_slice(&unit.to_le_bytes());
@@ -333,6 +342,98 @@ pub(crate) fn handle_convert_string_sid_to_sid_w(
     }
     write_guest_u64(engine, out_va, sid)?;
     return_bool(engine, true)
+}
+
+/// The SID of a `WELL_KNOWN_SID_TYPE`, for those that name no domain.
+fn well_known_sid(kind: u32) -> Option<Vec<u8>> {
+    const NT: u8 = 5;
+    const MANDATORY_LABEL: u8 = 16;
+    const BUILTIN: u32 = 32;
+    let (authority, sub_authorities): (u8, &[u32]) = match kind {
+        // Null, World, Local, then the four "creator" ones.
+        0 => (0, &[0]),
+        1 => (1, &[0]),
+        2 => (2, &[0]),
+        3..=6 => (3, &[kind - 3]),
+        7 => (NT, &[]),
+        // Dialup, Network, Batch, Interactive; there is no S-1-5-5 among them.
+        8..=11 => (NT, &[kind - 7]),
+        // Service up to RemoteLogonId.
+        12..=20 => (NT, &[kind - 6]),
+        // LocalSystem, LocalService, NetworkService.
+        22..=24 => (NT, &[kind - 4]),
+        25 => (NT, &[BUILTIN]),
+        // Administrators up to Replicator, then the three after a gap.
+        26..=34 => (NT, &[BUILTIN, kind + 518]),
+        35..=37 => (NT, &[BUILTIN, kind + 519]),
+        // Untrusted, Low, Medium, High, System.
+        65..=69 => (MANDATORY_LABEL, &[(kind - 65) * 0x1000]),
+        _ => return None,
+    };
+    Some(build_sid(&[0, 0, 0, 0, 0, authority], sub_authorities))
+}
+
+/// `BOOL CreateWellKnownSid(WELL_KNOWN_SID_TYPE type, PSID domain, PSID sid,
+/// DWORD *size)`.
+pub(crate) fn handle_create_well_known_sid(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let kind = low_u32(arg(ctx.engine, 0)?, "CreateWellKnownSid type")?;
+    let sid_va = arg(ctx.engine, 2).context("CreateWellKnownSid SID")?;
+    let size_va = arg(ctx.engine, 3).context("CreateWellKnownSid size")?;
+    let Some(sid) = well_known_sid(kind).filter(|_sid| size_va != 0) else {
+        return fail_bool(ctx.engine, ctx.state, ERROR_INVALID_PARAMETER);
+    };
+    let needed = u32::try_from(sid.len())?;
+    let given = read_u32(ctx.engine, size_va)?;
+    write_guest_u32(ctx.engine, size_va, needed)?;
+    if sid_va == 0 || given < needed {
+        return fail_bool(ctx.engine, ctx.state, ERROR_INSUFFICIENT_BUFFER);
+    }
+    ctx.engine
+        .mem_write(sid_va, &sid)
+        .context("failed to write the well-known SID")?;
+    return_bool(ctx.engine, true)
+}
+
+/// A `SAFER_LEVEL_HANDLE`: any non-null value, only the two calls below take it
+/// back.
+const SAFER_FULLY_TRUSTED: u64 = 0x6A00_0002;
+
+/// `BOOL SaferIdentifyLevel(DWORD count, PSAFER_CODE_PROPERTIES properties,
+/// SAFER_LEVEL_HANDLE *level, LPVOID reserved)`: no software restriction policy
+/// is set, so every file is fully trusted.
+pub(crate) fn handle_safer_identify_level(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let level_va = arg(ctx.engine, 2).context("SaferIdentifyLevel level")?;
+    if level_va == 0 {
+        return fail_bool(ctx.engine, ctx.state, ERROR_INVALID_PARAMETER);
+    }
+    write_guest_u64(ctx.engine, level_va, SAFER_FULLY_TRUSTED)?;
+    return_bool(ctx.engine, true)
+}
+
+/// `BOOL SaferComputeTokenFromLevel(SAFER_LEVEL_HANDLE level, HANDLE in_token,
+/// PHANDLE out_token, DWORD flags, LPVOID reserved)`: full trust takes no right
+/// away, so the token stays the one it was.
+pub(crate) fn handle_safer_compute_token(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// The caller wants NULL when the new token would equal the old one.
+    const SAFER_TOKEN_NULL_IF_EQUAL: u64 = 1;
+    let in_token = arg(ctx.engine, 1).context("SaferComputeTokenFromLevel token")?;
+    let out_va = arg(ctx.engine, 2).context("SaferComputeTokenFromLevel out")?;
+    let flags = arg(ctx.engine, 3).context("SaferComputeTokenFromLevel flags")?;
+    let token = match in_token {
+        _ if flags & SAFER_TOKEN_NULL_IF_EQUAL != 0 => 0,
+        0 => FAKE_PROCESS_TOKEN,
+        token => token,
+    };
+    if out_va != 0 {
+        write_guest_u64(ctx.engine, out_va, token)?;
+    }
+    return_bool(ctx.engine, true)
 }
 
 /// `BOOL CheckTokenMembership(HANDLE, PSID, PBOOL)`.
@@ -544,32 +645,61 @@ fn append_ace(
 pub(crate) fn handle_add_mandatory_ace(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
+    add_ace(ctx, SYSTEM_MANDATORY_LABEL_ACE_TYPE, "AddMandatoryAce")
+}
+
+/// `BOOL AddAccessAllowedAceEx(PACL, DWORD, DWORD, DWORD, PSID)`.
+pub(crate) fn handle_add_access_allowed_ace_ex(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    add_ace(ctx, ACCESS_ALLOWED_ACE_TYPE, "AddAccessAllowedAceEx")
+}
+
+/// `BOOL AddAccessDeniedAceEx(PACL, DWORD, DWORD, DWORD, PSID)`.
+pub(crate) fn handle_add_access_denied_ace_ex(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    add_ace(ctx, ACCESS_DENIED_ACE_TYPE, "AddAccessDeniedAceEx")
+}
+
+/// `BOOL AddAccessAllowedAce(PACL, DWORD, DWORD mask, PSID)` — no flags.
+pub(crate) fn handle_add_access_allowed_ace(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let mask = low_u32(arg(ctx.engine, 2)?, "AddAccessAllowedAce mask")?;
+    let sid_va = arg(ctx.engine, 3)?;
+    add_ace_with(ctx, ACCESS_ALLOWED_ACE_TYPE, 0, mask, sid_va)
+}
+
+/// Shared body of the calls that take `(acl, revision, flags, mask, sid)`.
+fn add_ace(
+    ctx: &mut HandlerContext<'_>,
+    ace_type: u8,
+    api: &'static str,
+) -> Result<WinApiHandlerResult> {
+    let ace_flags = low_u32(arg(ctx.engine, 2).context(api)?, api)?;
+    let mask = low_u32(arg(ctx.engine, 3).context(api)?, api)?;
+    let sid_va = arg(ctx.engine, 4).context(api)?;
+    add_ace_with(ctx, ace_type, ace_flags, mask, sid_va)
+}
+
+/// Append one ACE to the ACL in the first argument.
+fn add_ace_with(
+    ctx: &mut HandlerContext<'_>,
+    ace_type: u8,
+    ace_flags: u32,
+    mask: u32,
+    sid_va: u64,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let acl_va = arg(engine, 0).context("AddMandatoryAce ACL")?;
-    let _revision = arg(engine, 1).context("AddMandatoryAce revision")?;
-    let ace_flags = low_u32(
-        arg(engine, 2).context("AddMandatoryAce flags")?,
-        "AddMandatoryAce flags",
-    )?;
-    let policy = low_u32(
-        arg(engine, 3).context("AddMandatoryAce policy")?,
-        "AddMandatoryAce policy",
-    )?;
-    let sid_va = arg(engine, 4).context("AddMandatoryAce label SID")?;
+    let acl_va = arg(engine, 0).context("ACL")?;
     if acl_va == 0 || sid_va == 0 {
         return fail_bool(engine, &mut *ctx.state, ERROR_INVALID_PARAMETER);
     }
     let Some(sid) = read_sid(engine, sid_va) else {
         return fail_bool(engine, &mut *ctx.state, ERROR_INVALID_PARAMETER);
     };
-    match append_ace(
-        engine,
-        acl_va,
-        SYSTEM_MANDATORY_LABEL_ACE_TYPE,
-        ace_flags,
-        policy,
-        &sid,
-    )? {
+    match append_ace(engine, acl_va, ace_type, ace_flags, mask, &sid)? {
         AppendOutcome::Written(_) => return_bool(engine, true),
         AppendOutcome::InvalidAcl => fail_bool(engine, &mut *ctx.state, ERROR_INVALID_PARAMETER),
         AppendOutcome::NotEnoughRoom => {
@@ -807,6 +937,128 @@ pub(crate) fn handle_convert_string_sd_to_sd_w(
         write_guest_u32(engine, size_va, EMPTY_SD_BYTES)?;
     }
     write_guest_u64(engine, sd_va, sd)?;
+    return_bool(engine, true)
+}
+
+/// `DWORD GetSecurityDescriptorLength(PSECURITY_DESCRIPTOR)`: the header and
+/// each part it names, all of which a descriptor lays out in 4-byte steps.
+pub(crate) fn handle_get_security_descriptor_length(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let sd = arg(engine, 0).context("GetSecurityDescriptorLength descriptor")?;
+    let mut length = u64::from(EMPTY_SD_BYTES);
+    for offset in [SD_OWNER, SD_GROUP] {
+        let sid = sd_section(engine, sd, offset)?;
+        let bytes = read_sid(engine, sid).map_or(0, |sid| sid.len());
+        length = length.saturating_add(u64::try_from(bytes)?);
+    }
+    for offset in [SD_SACL, SD_DACL] {
+        let acl = sd_section(engine, sd, offset)?;
+        let bytes = read_acl_layout(engine, acl).map_or(0, |acl| acl.size);
+        length = length.saturating_add(bytes.next_multiple_of(4));
+    }
+    return_value(engine, length)
+}
+
+/// The access entries of an ACL as SDDL, or `None` for an entry of a kind that
+/// is not a plain allow, deny, audit or integrity label.
+fn acl_text(engine: &mut dyn wie_cpu::CpuEngine, acl: u64) -> Option<String> {
+    const FLAGS: [(u8, &str); 7] = [
+        (0x01, "OI"),
+        (0x02, "CI"),
+        (0x04, "NP"),
+        (0x08, "IO"),
+        (0x10, "ID"),
+        (0x40, "SA"),
+        (0x80, "FA"),
+    ];
+    let layout = read_acl_layout(engine, acl)?;
+    let mut text = String::new();
+    let mut at = acl.checked_add(ACL_HEADER_BYTES)?;
+    for _ in 0..layout.count {
+        // Type, flags, size, mask; the SID follows.
+        let mut ace = [0_u8; 8];
+        read_bytes(engine, at, &mut ace).ok()?;
+        let [kind, flags, size_low, size_high, mask @ ..] = ace;
+        let kind = match kind {
+            0x00 => "A",
+            0x01 => "D",
+            0x02 => "AU",
+            0x11 => "ML",
+            _ => return None,
+        };
+        let sid = read_sid(engine, at.checked_add(8)?)?;
+        let flags: String = FLAGS
+            .iter()
+            .filter(|(bit, _)| flags & bit != 0)
+            .map(|(_, name)| *name)
+            .collect();
+        let mask = u32::from_le_bytes(mask);
+        text.push_str(&format!("({kind};{flags};{mask:#x};;;{})", sid_text(&sid)));
+        at = at.checked_add(u64::from(u16::from_le_bytes([size_low, size_high])))?;
+    }
+    Some(text)
+}
+
+/// `BOOL ConvertSecurityDescriptorToStringSecurityDescriptorW(
+/// PSECURITY_DESCRIPTOR, DWORD, SECURITY_INFORMATION, LPWSTR *, PULONG)`.
+pub(crate) fn handle_convert_sd_to_string_sd_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let sd = arg(engine, 0).context("descriptor to text: descriptor")?;
+    let parts = arg(engine, 2).context("descriptor to text: parts")?;
+    let text_out = arg(engine, 3).context("descriptor to text: text out")?;
+    let length_out = arg(engine, 4).context("descriptor to text: length out")?;
+    if sd == 0 || text_out == 0 {
+        return fail_bool(engine, &mut *ctx.state, ERROR_INVALID_PARAMETER);
+    }
+    let mut control = [0_u8; 2];
+    read_bytes(engine, sd.saturating_add(SD_CONTROL), &mut control)?;
+    let control = u16::from_le_bytes(control);
+
+    let mut text = String::new();
+    // OWNER_ and GROUP_SECURITY_INFORMATION, then DACL_ and SACL_ with their
+    // "present", "protected" and "auto-inherited" control bits.
+    for (part, name, offset) in [(1, "O:", SD_OWNER), (2, "G:", SD_GROUP)] {
+        let sid = sd_section(engine, sd, offset)?;
+        if let Some(sid) = read_sid(engine, sid).filter(|_| parts & part != 0) {
+            text.push_str(name);
+            text.push_str(&sid_text(&sid));
+        }
+    }
+    for (part, name, offset, present, protected, inherited) in [
+        (4, "D:", SD_DACL, SE_DACL_PRESENT, 0x1000, 0x0400),
+        (8, "S:", SD_SACL, 0x0010, 0x2000, 0x0800),
+    ] {
+        if parts & part == 0 || control & present == 0 {
+            continue;
+        }
+        text.push_str(name);
+        let acl = sd_section(engine, sd, offset)?;
+        if acl == 0 {
+            text.push_str("NO_ACCESS_CONTROL");
+            continue;
+        }
+        text.push_str(if control & protected != 0 { "P" } else { "" });
+        text.push_str(if control & inherited != 0 { "AI" } else { "" });
+        let Some(entries) = acl_text(engine, acl) else {
+            return fail_bool(engine, &mut *ctx.state, ERROR_INVALID_PARAMETER);
+        };
+        text.push_str(&entries);
+    }
+
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let bytes = crate::guest_string::utf16_units_to_le(&units);
+    let block = store_block(engine, &ctx.heap, &bytes);
+    if block == 0 {
+        return fail_bool(engine, &mut *ctx.state, ERROR_NOT_ENOUGH_MEMORY);
+    }
+    write_guest_u64(engine, text_out, block)?;
+    if length_out != 0 {
+        write_guest_u32(engine, length_out, u32::try_from(units.len())?)?;
+    }
     return_bool(engine, true)
 }
 
