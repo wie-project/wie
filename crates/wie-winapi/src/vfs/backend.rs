@@ -388,8 +388,9 @@ fn stat_host_path_uncached(host: &Path) -> PathStat {
     }
 }
 
-/// List directory entries for a guest path (not pattern-filtered).
-pub fn list_dir(ctx: &ResolveCtx, dir_path: &str) -> Vec<DirEntry> {
+/// Directory entries for a guest path. Host files that `mask` rules out are left
+/// out unread, the other entries are not filtered.
+fn list_dir(ctx: &ResolveCtx, dir_path: &str, mask: &str) -> Vec<DirEntry> {
     let mut entries = Vec::new();
 
     // Always include . and .. for real/synthetic dirs that exist.
@@ -417,6 +418,9 @@ pub fn list_dir(ctx: &ResolveCtx, dir_path: &str) -> Vec<DirEntry> {
     {
         for ent in rd.flatten() {
             let name = ent.file_name().to_string_lossy().into_owned();
+            if !wildcard_match(mask, &name) {
+                continue;
+            }
             let meta = ent.metadata().ok();
             let is_dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
             let size = meta.as_ref().map_or(0, std::fs::Metadata::len);
@@ -512,7 +516,7 @@ pub fn list_dir_filtered(ctx: &ResolveCtx, dir_path: &str, mask: &str) -> Vec<Di
     } else {
         mask
     };
-    list_dir(ctx, dir_path)
+    list_dir(ctx, dir_path, mask)
         .into_iter()
         .filter(|e| wildcard_match(mask, &e.name))
         .collect()
@@ -678,3 +682,45 @@ pub const DEFAULT_SYNTHETIC_DIRS: &[&str] = &[
     r"C:\Users\WIE\Contacts",
     r"C:\Temp",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_finds_what_its_mask_names() {
+        let root = std::env::temp_dir().join(format!("wie-find-{}", std::process::id()));
+        let dir = root.join("drive_c").join("Find");
+        fs::create_dir_all(dir.join("Sub")).expect("create");
+        fs::write(dir.join("One.txt"), b"12345").expect("write");
+        fs::write(dir.join("two.dat"), b"").expect("write");
+        let ctx = ResolveCtx {
+            volumes: super::super::volume::VolumeConfig {
+                bottle_root: Some(root.clone()),
+                drive_d_root: None,
+            },
+            main_module_path: String::new(),
+            main_module_file_name: String::new(),
+            host_file_mounts: Vec::new(),
+            virtual_files: Vec::new(),
+            synthetic_dirs: &[],
+        };
+        let found = |mask: &str| {
+            let mut names: Vec<_> = list_dir_filtered(&ctx, r"C:\Find", mask)
+                .into_iter()
+                .map(|entry| (entry.name, entry.size, entry.attributes))
+                .collect();
+            names.sort();
+            names
+        };
+        let one = ("One.txt".to_owned(), 5, FILE_ATTRIBUTE_ARCHIVE);
+        assert_eq!(found("ONE.TXT"), [one.clone()], "with its name on disk");
+        assert_eq!(found("*.txt"), [one]);
+        let sub = found("sub");
+        assert_eq!(sub.len(), 1);
+        assert_eq!((&*sub[0].0, sub[0].2), ("Sub", FILE_ATTRIBUTE_DIRECTORY));
+        assert!(found("three").is_empty());
+        assert_eq!(found("*.*").len(), 5, "with the two dot entries");
+        fs::remove_dir_all(&root).expect("clean up");
+    }
+}
