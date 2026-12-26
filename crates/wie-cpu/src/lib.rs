@@ -611,15 +611,18 @@ pub trait CpuEngine: Send {
     /// another — reads back, live. Released with `UnmapViewOfFile`, which is
     /// `VirtualFree(MEM_RELEASE)` on the returned base.
     ///
-    /// `offset` must be host-page aligned; `len` is rounded up to whole host
+    /// `at` is the base the caller wants, 0 for any; it must be free and at the
+    /// allocation granularity, like `offset`. `len` is rounded up to whole host
     /// pages, and the caller checks the range fits the section.
     ///
     /// # Errors
-    /// Unsupported protect, unaligned or out-of-section range, no free guest VA.
+    /// Unsupported protect, unaligned or out-of-section range, no free guest VA
+    /// or an occupied `at`.
     ///
     /// Default: not implemented (a backend that cannot share memory).
     fn map_shared(
         &mut self,
+        _at: u64,
         _pages: &Arc<SharedPages>,
         _offset: u64,
         _len: usize,
@@ -903,12 +906,13 @@ impl CpuEngine for Box<dyn CpuEngine> {
     }
     fn map_shared(
         &mut self,
+        at: u64,
         pages: &Arc<SharedPages>,
         offset: u64,
         len: usize,
         protect: u32,
     ) -> Result<u64, CpuError> {
-        (**self).map_shared(pages, offset, len, protect)
+        (**self).map_shared(at, pages, offset, len, protect)
     }
     fn flush_process_write_buffers(&mut self) {
         (**self).flush_process_write_buffers();

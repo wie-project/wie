@@ -318,12 +318,13 @@ impl CpuEngine for IcedCpu {
 
     fn map_shared(
         &mut self,
+        at: u64,
         pages: &std::sync::Arc<crate::SharedPages>,
         offset: u64,
         len: usize,
         protect: u32,
     ) -> Result<u64, CpuError> {
-        lock_wr(&self.mem).map_shared(pages, offset, len, protect)
+        lock_wr(&self.mem).map_shared(at, pages, offset, len, protect)
     }
 
     fn mem_map_image(
