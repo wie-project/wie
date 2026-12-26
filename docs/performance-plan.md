@@ -25,7 +25,9 @@ Measured on `56685e29` with and without the change, at optimisation level 1.
 
 **Next candidate:** a denser table, or the last target kept at each indirect call. Measure first how many indirect calls and returns of a real program reach the table.
 
-**Not done:** the test for zeroed pages under memory pressure (step 0.3) and the split of the renderer's guest time (step 0.4). No large program was run with these changes.
+**Memory pressure (step 0.3): no fault found.** [run.sh](../tools/memory-pressure/run.sh) ran the builds with and without the change side by side for 150 s, each with a guest that fills 1.5 GB and 8 MB of code, while another program took up to 8 GB. macOS reported its "warn" level throughout. Up to 1.64 GB of each process was compressed at a time, and came back in each of 38 rounds: no wrong page and no wrong code pass in either build. One page cleared on purpose is reported. This is one Mac and one macOS release, private memory only (not shared sections or mapped files), and it cannot rule out a rarer fault.
+
+**Not done:** the split of the renderer's guest time (step 0.4). No large program was run with these changes.
 
 ## Verdict
 
@@ -112,7 +114,7 @@ Two relevant papers were behind a paywall and only their abstracts were read: [f
 
 1. **Add the two benchmarks** to `micro-exes/`, and the page-size probe to `tools/hv-probe/`, so that each step has a number to move.
 2. **Read `EnTSO` back.** `Vm::configure` writes `ACTLR_EL1` and does not check it. If a macOS release ignored the write, threads would fail at random with no message. Read it back and refuse the VM if it is not set. It reads back correctly here today.
-3. **Test for zeroed pages under memory pressure.** Three other projects report guest memory that reads as zeros when macOS compresses memory, with 4K guest pages on a 16K hypervisor granule, which is WIE's setup: [ArcBox](https://github.com/arcboxlabs/arcbox/pull/785), [msl](https://github.com/onexay/msl/issues/42), [OrbStack](https://github.com/orbstack/orbstack/issues/2815). All three run Linux kernels, and the cause is not established. **WIE is not known to be affected.** Write a guest that fills and re-checks memory while the host is short of it. Run it before steps 1 and 5, and again after.
+3. **Test for zeroed pages under memory pressure.** Three other projects report guest memory that reads as zeros when macOS compresses memory, with 4K guest pages on a 16K hypervisor granule, which is WIE's setup: [ArcBox](https://github.com/arcboxlabs/arcbox/pull/785), [msl](https://github.com/onexay/msl/issues/42), [OrbStack](https://github.com/orbstack/orbstack/issues/2815). All three run Linux kernels, and the cause is not established. **WIE is not known to be affected.** Write a guest that fills and re-checks memory while the host is short of it. Run it before steps 1 and 5, and again after. **Done for step 1**; see [Results](#results).
 4. **Split the renderer's guest time.** The audit gives 1.6 s of guest code on the renderer's main thread at launch, and not what it waits for. Use CPU counters for instruction and data TLB misses. This says how much of steps 1 and 5 a launch can show.
 
 ### 1. Map the code cache in 2M blocks
