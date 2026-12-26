@@ -2565,7 +2565,6 @@ fn continue_execution(
     engine.restore_thread_context(&ctx);
     engine.write_rip(rip)?;
     engine.write_rsp(rsp)?;
-    engine.write_rax(0)?;
     tracing::debug!(
         rip = format_args!("{rip:#x}"),
         rsp = format_args!("{rsp:#x}"),
