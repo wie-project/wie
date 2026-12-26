@@ -53,6 +53,15 @@ impl GuestHandle {
     }
 }
 
+/// See [`GuestHandle::text_input`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextInput {
+    /// Whether the guest wants an input method; `None` when it never said.
+    pub wanted: Option<bool>,
+    /// The text caret, `(x, y, height)` in the client area of the top-level window.
+    pub caret: Option<(i32, i32, i32)>,
+}
+
 /// Descend the child hierarchy of `root` with z-order hit-testing: at each
 /// level pick the topmost visible child containing `(rel_x, rel_y)`, then
 /// recurse into it. Coordinates stay child-relative at every step, so the
@@ -622,6 +631,38 @@ impl GuestHandle {
     #[must_use]
     pub fn window_look(&self, hwnd: u64) -> wie_winapi::port::WindowLook {
         self.present_channel.window_look(Hwnd::from(hwnd))
+    }
+
+    /// What the input method needs to know while the top-level window `hwnd` has
+    /// the focus; `None` while the guest holds the state, so ask again.
+    #[must_use]
+    pub fn text_input(&self, hwnd: u64) -> Option<TextInput> {
+        let (focus, wanted, caret) = {
+            let mut state = self.state.try_lock().ok()?;
+            let windows = state.window_state();
+            let focus = windows.focus_window_handle;
+            let caret = windows.ime.caret_in(focus);
+            (focus, windows.ime.wanted(focus), caret)
+        };
+        let caret = caret.and_then(|caret| {
+            let top = Hwnd::from(hwnd);
+            let (x, y) = self.present_channel.mirror_windows(|windows| {
+                let (mut at, mut x, mut y) = (focus, caret.x, caret.y);
+                // Bounded, so a corrupt parent cycle cannot spin the event loop.
+                for _ in 0..windows.len() {
+                    if at == top {
+                        return Some((x, y));
+                    }
+                    let window = windows.iter().find(|window| window.handle == at)?;
+                    x = x.saturating_add(window.x);
+                    y = y.saturating_add(window.y);
+                    at = window.parent;
+                }
+                None
+            })??;
+            Some((x, y, caret.height))
+        });
+        Some(TextInput { wanted, caret })
     }
 
     /// The caption the guest gave the window `hwnd` last. Channel-only.

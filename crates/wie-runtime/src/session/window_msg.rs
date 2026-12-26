@@ -46,6 +46,13 @@ impl GuestHandle {
         }
     }
 
+    /// Post what the input method did as a `WM_IME_COMPOSITION`.
+    pub fn post_composition(&self, hwnd: u64, composition: wie_winapi::port::Composition) {
+        let message = wie_winapi::port::WinMsg::WM_IME_COMPOSITION.as_u32();
+        let text = self.present_channel.announce_composition(composition);
+        self.post_message(hwnd, message, 0, text);
+    }
+
     /// Whether a thread still has `(message, wparam)` in its queue. After a mark posted behind other messages is gone, those were dispatched.
     #[must_use]
     pub fn is_queued(&self, message: u32, wparam: u64) -> bool {

@@ -51,7 +51,7 @@
 // pass-through: the CLI named it as `wie_winapi::…`, it now names it as
 // `wie_runtime::host::…`.
 pub use wie_winapi::port::{
-    ClipItem, ClipKind, Dimension, DisplayMetrics, FileDialogFilter, FileDialogPick,
+    ClipItem, ClipKind, Composition, Dimension, DisplayMetrics, FileDialogFilter, FileDialogPick,
     FileDialogRequest, FrameStyle, HOST_GEOMETRY_WPARAM, HostClipboard, HostShow, Hwnd, IRect,
     ImageFile, MessageQueueIdlePolicy, RawInputPost, RawMouseButton, RawMouseReport, SurfaceFrame,
     TaskDialogPick, TaskDialogRequest, VolumeConfig, WakeCallback, WinMsg, WindowLook,
