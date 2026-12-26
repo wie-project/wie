@@ -57,6 +57,7 @@ pub(crate) enum BinOp {
     UMin,
     UMax,
     UDiv,
+    URem,
     And,
     Or,
     Xor,
@@ -94,6 +95,7 @@ impl BinOp {
                 | Self::UMin
                 | Self::UMax
                 | Self::UDiv
+                | Self::URem
                 | Self::And
                 | Self::Or
                 | Self::Xor
@@ -149,11 +151,27 @@ pub(crate) enum UnOp {
     Exp2,
     /// `log`: `log2`, as in SM4.
     Log2,
-    /// `sincos`: `(cos(x), sin(x), 0, 0)`, the register layout SM4 writes.
-    SinCos,
+    Sin,
+    Cos,
+    /// `f32tof16`: the bits of the half in the low 16.
+    F32ToF16,
+    /// `f16tof32`, from the low 16 bits.
+    F16ToF32,
+    /// `countbits`.
+    CountBits,
+    /// `bfrev`.
+    ReverseBits,
+    /// `firstbit_lo`: the lowest set bit's place, all ones for none.
+    FirstBitLow,
+    /// The zeros above the highest set bit.
+    LeadingZeros,
     Negate,
     /// `abs`: the absolute value an operand modifier asks for.
     Abs,
+    /// `deriv_rtx`: the change to the next pixel on the right.
+    DerivX,
+    /// `deriv_rty`: the change to the next pixel down.
+    DerivY,
 }
 
 /// The three-operand operations: `mad` and `movc`.
@@ -375,6 +393,11 @@ pub(crate) enum IrExpr {
     ImmediateConstantBuffer {
         index: Box<IrExpr>,
     },
+    /// One row of the `x#` arrays, which all share one array of
+    /// [`ShaderModule::indexable_rows`].
+    IndexableTemp {
+        row: Box<IrExpr>,
+    },
     /// Reorder/splat lanes.
     Swizzle {
         value: Box<IrExpr>,
@@ -405,8 +428,7 @@ pub(crate) enum IrExpr {
         op: ConvertOp,
         value: Box<IrExpr>,
     },
-    /// `sample`, `sample_l`, `sample_b`, `sample_c` (depth compare included as
-    /// a plain sample, since Metal's compare sampler is bound by the pipeline).
+    /// `sample`, `sample_l`, `sample_b`, `sample_c`.
     Sample {
         resource: u32,
         sampler: u32,
@@ -414,6 +436,8 @@ pub(crate) enum IrExpr {
         level: Level,
         lod: Option<Box<IrExpr>>,
         offset: Option<Lanes4<i8>>,
+        /// The depth `sample_c` compares each texel with.
+        compare: Option<Box<IrExpr>>,
     },
     /// `ld`: a texel fetch at an explicit integer coordinate and mip.
     Fetch {
@@ -497,6 +521,8 @@ pub(crate) enum Dest {
         base: u32,
         index: Box<IrExpr>,
     },
+    /// One row of the `x#` arrays.
+    IndexableTemp { row: Box<IrExpr> },
 }
 
 /// A flow-control condition: `if_z`/`if_nz` on a register.
@@ -676,6 +702,8 @@ pub(crate) struct Texture {
     pub space: u32,
     pub shape: TextureShape,
     pub arrayed: bool,
+    /// `sample_c` reads it: Metal wants the type of a depth texture for that.
+    pub depth: bool,
 }
 
 /// A UAV (`u#`): a typed texture, a raw buffer, or a structured buffer.
@@ -703,6 +731,8 @@ pub(crate) enum UavKind {
 pub(crate) struct Sampler {
     pub register: u32,
     pub space: u32,
+    /// `sample_c` compares through it.
+    pub comparison: bool,
 }
 
 /// A UAV the body operates on with an atomic, and the interpretations the
@@ -809,6 +839,10 @@ impl OutputTopology {
         }
     }
 }
+
+/// The register a signature gives `SV_PrimitiveID` in a geometry shader, which
+/// reads it from `vPrim` and not from a `v#`.
+pub(crate) const PRIMITIVE_ID_REGISTER: u32 = u32::MAX;
 
 /// What a geometry shader declares about its primitive streams.
 ///
@@ -957,6 +991,8 @@ pub(crate) struct ShaderModule {
     pub samplers: Vec<Sampler>,
     /// `dcl_temps`.
     pub temps: u32,
+    /// The rows of every `dcl_indexableTemp`, together.
+    pub indexable_rows: u32,
     /// `dcl_thread_group`, defaulting to `1,1,1`.
     pub thread_group: [u32; 3],
     /// Which compute system values the body reads.
@@ -984,6 +1020,12 @@ pub(crate) struct ShaderModule {
     /// by the caller, so a fixed count is both possible and cheaper: it turns
     /// every access into a bounds-checked load against a known length.
     pub uav_words: Option<u32>,
+    /// A pixel shader whose first two outputs are the two sources of one
+    /// render target's blending, not two render targets.
+    pub dual_source: bool,
+    /// One bit per `v#` a pixel shader declares `nointerpolation`, or never
+    /// reads.
+    pub flat_inputs: u32,
     pub body: Vec<IrStmt>,
 }
 
@@ -1000,6 +1042,7 @@ impl ShaderModule {
             uavs: Vec::new(),
             samplers: Vec::new(),
             temps: 0,
+            indexable_rows: 0,
             thread_group: [1, 1, 1],
             builtins: ComputeBuiltins::default(),
             atomic_uavs: Vec::new(),
@@ -1009,6 +1052,8 @@ impl ShaderModule {
             patch_constants: Vec::new(),
             immediate_constants: Vec::new(),
             uav_words: None,
+            dual_source: false,
+            flat_inputs: 0,
             body: Vec::new(),
         }
     }
@@ -1047,6 +1092,18 @@ impl ShaderModule {
     /// A signature entry for `register` among `inputs`.
     pub(crate) fn input(&self, register: u32) -> Option<&crate::gpu::shader::SignatureParam> {
         self.inputs.iter().find(|param| param.register == register)
+    }
+
+    /// Whether a pixel shader takes `v<register>` from one corner of the
+    /// primitive. Integers always are, whatever shares their register.
+    pub(crate) fn is_flat_input(&self, register: u32) -> bool {
+        1_u32
+            .checked_shl(register)
+            .is_some_and(|bit| self.flat_inputs & bit != 0)
+            || self
+                .inputs
+                .iter()
+                .any(|input| input.register == register && input.component.is_integer())
     }
 
     /// The highest constant-buffer register `buffer` reads, so a buffer `RDEF`
@@ -1128,10 +1185,15 @@ impl ShaderModule {
                     expr(lhs, buffer, space, out);
                     expr(rhs, buffer, space, out);
                 }
-                IrExpr::Sample { coord, lod, .. } => {
+                IrExpr::Sample {
+                    coord,
+                    lod,
+                    compare,
+                    ..
+                } => {
                     expr(coord, buffer, space, out);
-                    if let Some(lod) = lod {
-                        expr(lod, buffer, space, out);
+                    for value in [lod, compare].into_iter().flatten() {
+                        expr(value, buffer, space, out);
                     }
                 }
                 IrExpr::Fetch { coord, lod, .. } => {
@@ -1158,7 +1220,8 @@ impl ShaderModule {
                 // it cannot widen the buffer's known extent; only the index
                 // expression's own reads are walked.
                 IrExpr::ConstRegisterIndexed { index, .. }
-                | IrExpr::ImmediateConstantBuffer { index } => expr(index, buffer, space, out),
+                | IrExpr::ImmediateConstantBuffer { index }
+                | IrExpr::IndexableTemp { row: index } => expr(index, buffer, space, out),
                 IrExpr::ConstRegister { .. } => {}
                 IrExpr::Float(_)
                 | IrExpr::Uint(_)

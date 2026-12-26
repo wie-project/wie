@@ -350,6 +350,11 @@ fn lower_statement(
                         value,
                     });
                 }
+                Dest::IndexableTemp { .. } => {
+                    return Err(ShaderError::Unsupported {
+                        what: "an `x#` register in a tessellation shader".to_string(),
+                    });
+                }
                 Dest::Temp(register) => out.push(IrStmt::Write {
                     dest: Dest::Temp(*register),
                     mask: *mask,
@@ -533,6 +538,7 @@ fn lower_value(value: &IrExpr, registers: &Registers) -> Result<IrExpr, ShaderEr
             level,
             lod,
             offset,
+            compare,
         } => IrExpr::Sample {
             resource: *resource,
             sampler: *sampler,
@@ -543,6 +549,10 @@ fn lower_value(value: &IrExpr, registers: &Registers) -> Result<IrExpr, ShaderEr
                 None => None,
             },
             offset: *offset,
+            compare: match compare {
+                Some(compare) => Some(Box::new(lower_value(compare, registers)?)),
+                None => None,
+            },
         },
         IrExpr::Fetch {
             resource,
@@ -581,6 +591,11 @@ fn lower_value(value: &IrExpr, registers: &Registers) -> Result<IrExpr, ShaderEr
         IrExpr::ImmediateConstantBuffer { index } => IrExpr::ImmediateConstantBuffer {
             index: Box::new(lower_value(index, registers)?),
         },
+        IrExpr::IndexableTemp { .. } => {
+            return Err(ShaderError::Unsupported {
+                what: "an `x#` register in a tessellation shader".to_string(),
+            });
+        }
         IrExpr::Float(_)
         | IrExpr::Uint(_)
         | IrExpr::Temp(_)
