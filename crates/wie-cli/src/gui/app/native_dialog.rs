@@ -197,7 +197,9 @@ pub(super) fn fill_screen(window: &Arc<Window>) {
 
 #[cfg(target_os = "macos")]
 #[expect(unsafe_code)]
-pub(super) fn ns_window_of(window: &Arc<Window>) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+pub(super) fn ns_window_of(
+    window: &Arc<Window>,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
     use objc2_app_kit::NSView;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = window.window_handle().ok()?;

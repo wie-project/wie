@@ -82,7 +82,12 @@ impl GuiIdentity {
     /// the name when it wrote nothing. The menu bar shows the name anyway.
     pub fn title_for(&self, guest_caption: &str) -> String {
         let caption = guest_caption.trim();
-        if caption.is_empty() { self.name.trim() } else { caption }.to_owned()
+        if caption.is_empty() {
+            self.name.trim()
+        } else {
+            caption
+        }
+        .to_owned()
     }
 
     /// Set the Dock tile image from the executable's icon.

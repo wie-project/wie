@@ -30,8 +30,8 @@ use super::native_dialog::ns_window_of;
 /// comes before the event loop. The Dock keeps the name of the binary.
 #[expect(unsafe_code)]
 pub(super) fn set_app_name(name: &str) {
-    let info = objc2_core_foundation::CFBundle::main_bundle()
-        .and_then(|bundle| bundle.info_dictionary());
+    let info =
+        objc2_core_foundation::CFBundle::main_bundle().and_then(|bundle| bundle.info_dictionary());
     let Some(info) = info else {
         return;
     };
@@ -116,28 +116,26 @@ pub(super) fn install(proxy: &EventLoopProxy<WieEvent>) {
 /// Call `changed` with the menu when the user opens (`true`) or leaves a menu.
 #[expect(unsafe_code)]
 pub(crate) fn on_menu_tracking(changed: impl Fn(*mut c_void, bool) + Clone + 'static) {
-    let observe = |name: &NSNotificationName, begins: bool| {
-        let changed = changed.clone();
-        let block = RcBlock::new(move |note: std::ptr::NonNull<NSNotification>| {
-            // SAFETY: AppKit passes a live notification.
-            let menu = unsafe { note.as_ref() }.object();
-            if let Some(menu) = menu {
-                changed(Retained::as_ptr(&menu).cast_mut().cast(), begins);
-            }
-        });
-        // SAFETY: with no queue the block runs where AppKit posts, which is the
-        // main thread this is called on, so it need not be `Send`.
-        let token = unsafe {
-            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
-                Some(name),
-                None,
-                None,
-                &block,
-            )
+    let observe =
+        |name: &NSNotificationName, begins: bool| {
+            let changed = changed.clone();
+            let block = RcBlock::new(move |note: std::ptr::NonNull<NSNotification>| {
+                // SAFETY: AppKit passes a live notification.
+                let menu = unsafe { note.as_ref() }.object();
+                if let Some(menu) = menu {
+                    changed(Retained::as_ptr(&menu).cast_mut().cast(), begins);
+                }
+            });
+            // SAFETY: with no queue the block runs where AppKit posts, which is the
+            // main thread this is called on, so it need not be `Send`.
+            let token =
+                unsafe {
+                    NSNotificationCenter::defaultCenter()
+                        .addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+                };
+            // The centre retains it until it is removed, which never happens.
+            drop(token);
         };
-        // The centre retains it until it is removed, which never happens.
-        drop(token);
-    };
     // SAFETY: AppKit's own notification names.
     unsafe {
         observe(NSMenuDidBeginTrackingNotification, true);
@@ -163,8 +161,11 @@ pub(crate) fn pop_up_menu(menu: *mut c_void, (x, y): (i32, i32)) {
 
 /// Whether a panel or an alert waits for the user.
 pub(super) fn asks_the_user() -> bool {
-    MainThreadMarker::new()
-        .is_some_and(|marker| NSApplication::sharedApplication(marker).modalWindow().is_some())
+    MainThreadMarker::new().is_some_and(|marker| {
+        NSApplication::sharedApplication(marker)
+            .modalWindow()
+            .is_some()
+    })
 }
 
 /// The program did not react to a quit: offer to stop it. Runs after the event
