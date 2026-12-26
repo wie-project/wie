@@ -255,6 +255,16 @@ impl ComponentType {
     }
 }
 
+/// Whether `semantic` is `SV_ClipDistance`, also as `d3dcompiler` renames it.
+///
+/// It stays a varying as well: the pixel shader can read it.
+// shortcut: `SV_CullDistance` culls nothing, only more is drawn; add it when a
+// program relies on it (Metal has no such output).
+pub(crate) fn is_clip_distance(semantic: &str) -> bool {
+    semantic.eq_ignore_ascii_case("SV_ClipDistance")
+        || semantic.eq_ignore_ascii_case("WI_ClipDistance")
+}
+
 /// How a signature parameter is bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SignatureSlot {

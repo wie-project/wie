@@ -12,7 +12,9 @@ use naga::{
 };
 
 use super::super::ir::{AtomicOp, ComputeBuiltins, Dest, IrStmt, LANES, ShaderModule, ThreadSpace};
-use super::super::{BuiltinSlot, ComponentType, ShaderError, SignatureParam, SignatureSlot};
+use super::super::{
+    BuiltinSlot, ComponentType, ShaderError, SignatureParam, SignatureSlot, is_clip_distance,
+};
 
 use super::double::Helpers;
 use super::types::{Globals, Types, align_up, builtin_name, sanitize};
@@ -89,6 +91,7 @@ pub(super) fn build_entry_point(
         input_args: Vec::new(),
         builtin_args: Vec::new(),
         members: Vec::new(),
+        clip_lanes: Vec::new(),
         global_exprs: Vec::new(),
         argument_exprs: Vec::new(),
     };
@@ -136,6 +139,8 @@ pub(super) struct Builder<'a> {
     /// Compute builtins → argument index.
     pub(super) builtin_args: Vec<(ThreadSpace, u32)>,
     pub(super) members: Vec<Member>,
+    /// `(o#, lane)` of each clip distance a vertex shader writes.
+    pub(super) clip_lanes: Vec<(u32, u32)>,
     /// `GlobalVariable` expressions, created in the prelude because Naga treats
     /// them as evaluated on entry and refuses to see one inside an `Emit`.
     pub(super) global_exprs: Vec<(Handle<GlobalVariable>, Handle<Expression>)>,
@@ -225,6 +230,18 @@ impl<'a> Builder<'a> {
                 ty,
             });
         }
+        if self.stage == naga::ShaderStage::Vertex {
+            let mut clip: Vec<_> = self.module.outputs.iter().collect();
+            clip.retain(|param| is_clip_distance(&param.semantic));
+            clip.sort_by_key(|param| param.semantic_index);
+            for param in clip {
+                let lanes = (0..4).filter(|lane| param.mask & (1 << lane) != 0);
+                self.clip_lanes
+                    .extend(lanes.map(|lane| (param.register, lane)));
+            }
+            // As many as Direct3D and Metal have.
+            self.clip_lanes.truncate(8);
+        }
         let members = std::mem::take(&mut self.members);
         if members.len() == 1 {
             // A single output needs no structure: Naga accepts a plain result
@@ -264,6 +281,15 @@ impl<'a> Builder<'a> {
             });
             offset = offset.saturating_add(size);
         }
+        if let Some((ty, count)) = self.clip_array() {
+            naga_members.push(naga::StructMember {
+                name: Some("clip".to_string()),
+                ty,
+                binding: Some(Binding::BuiltIn(BuiltIn::ClipDistances)),
+                offset,
+            });
+            offset = offset.saturating_add(count.saturating_mul(4));
+        }
         let handle = self.naga_types.insert(
             Type {
                 name: Some("Output".to_string()),
@@ -280,6 +306,21 @@ impl<'a> Builder<'a> {
         });
         self.members = members;
         Ok(())
+    }
+
+    /// The type of the clip distances and their number, if there are any.
+    fn clip_array(&mut self) -> Option<(Handle<Type>, u32)> {
+        let count = u32::try_from(self.clip_lanes.len()).ok()?;
+        let size = naga::ArraySize::Constant(std::num::NonZeroU32::new(count)?);
+        let inner = TypeInner::Array {
+            base: self.types.f32,
+            size,
+            stride: 4,
+        };
+        let ty = self
+            .naga_types
+            .insert(Type { name: None, inner }, naga::Span::UNDEFINED);
+        Some((ty, count))
     }
 
     /// `param` as it travels between the vertex and the pixel stage.
@@ -1189,6 +1230,14 @@ impl<'a> Builder<'a> {
         self.members = members;
         if self.members.len() <= 1 {
             return Ok(values.into_iter().next());
+        }
+        if let Some((ty, _)) = self.clip_array() {
+            let mut distances = Vec::new();
+            for (register, lane) in self.clip_lanes.clone() {
+                let value = self.output_value(register);
+                distances.push(self.lane(value, lane));
+            }
+            values.push(self.compose(ty, distances));
         }
         let composed = self.compose(result.ty, values);
         Ok(Some(composed))
