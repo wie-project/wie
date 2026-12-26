@@ -102,6 +102,8 @@ pub(crate) struct MappedRange {
     pub(crate) len: usize,
     /// Whether the guest may have written it, so `Unmap` copies it back.
     pub(crate) write: bool,
+    /// The block outlives the map ([`super::dynamic`]); whether it was a discard.
+    pub(crate) kept: Option<bool>,
 }
 
 /// One buffer or texture object.
@@ -143,6 +145,11 @@ pub(crate) struct ResourceRecord {
     pub(crate) gpu_newer: bool,
     /// Bumped by every CPU write, so the GPU copy is re-uploaded exactly once.
     pub(crate) version: u64,
+    /// The version whose write replaced the contents instead of adding to them:
+    /// until it moves, the GPU copy may be written beside what draws still read.
+    pub(crate) generation: u64,
+    /// The block a dynamic buffer's maps share.
+    pub(crate) block: super::dynamic::DynamicBlock,
     /// The swap chain backing this texture, when it is a backbuffer.
     pub(crate) swap_chain: Option<SwapChainBacking>,
     /// The maps currently handed out, one per subresource.
@@ -170,6 +177,8 @@ impl ResourceRecord {
             bytes: Vec::new(),
             gpu_newer: false,
             version: 1,
+            generation: 1,
+            block: super::dynamic::DynamicBlock::default(),
             swap_chain: None,
             mapped: Vec::new(),
         }
@@ -404,6 +413,7 @@ impl ResourceRecord {
     /// Bump the version after a CPU write, so the GPU copy is refreshed.
     pub(crate) fn touch(&mut self) {
         self.version = self.version.wrapping_add(1);
+        self.generation = self.version;
     }
 }
 
@@ -1088,6 +1098,8 @@ pub struct D3d11State {
     /// this before each submission, so an address the guest heap reuses never
     /// finds the previous object's GPU copy.
     retired: Vec<u64>,
+    /// The guest blocks of released dynamic buffers, for `Release` to free.
+    loose_blocks: Vec<u64>,
     /// References the runtime itself holds on a resource, one per view of it.
     internal_refs: HashMap<u64, u32>,
     /// The description a view or state object was created from, which its
@@ -1119,6 +1131,7 @@ impl D3d11State {
             contexts: HashMap::default(),
             command_lists: HashMap::default(),
             retired: Vec::new(),
+            loose_blocks: Vec::new(),
             internal_refs: HashMap::default(),
             descriptions: HashMap::default(),
             renderer: None,
@@ -1140,6 +1153,11 @@ impl D3d11State {
     /// The objects released since the last call.
     pub(crate) fn take_retired(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.retired)
+    }
+
+    /// The guest blocks no resource uses any more.
+    pub(crate) fn take_loose_blocks(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.loose_blocks)
     }
 
     /// Whether `object` has a texture on the GPU, whose contents are then
@@ -1194,7 +1212,13 @@ impl D3d11State {
     /// Drop every record of `object`, and the reference a view held.
     fn forget(&mut self, object: u64) {
         self.refs.remove(&object);
-        self.resources.remove(&object);
+        let block = self
+            .resources
+            .remove(&object)
+            .map_or(0, |record| record.block.guest);
+        if block != 0 {
+            self.loose_blocks.push(block);
+        }
         let view = self.views.remove(&object);
         self.input_layouts.remove(&object);
         self.shaders.remove(&object);

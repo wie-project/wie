@@ -66,7 +66,19 @@ pub(super) fn handle_map(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
         return ctx.finish(E_INVALIDARG);
     }
     let discard = map_type == MAP_WRITE_DISCARD;
-    if !discard {
+    let keeps = map_type >= MAP_WRITE_DISCARD
+        && ctx
+            .state
+            .d3d11()
+            .resource(resource)
+            .is_some_and(ResourceRecord::keeps_block);
+    let kept = ctx
+        .state
+        .d3d11()
+        .resource(resource)
+        .filter(|record| keeps && record.block.guest != 0 && (discard || record.block.newer))
+        .map(|record| record.block.guest);
+    if !discard && kept.is_none() {
         sync_mirror(ctx, resource);
     }
     let Some((region, row, plane, seed)) =
@@ -74,7 +86,7 @@ pub(super) fn handle_map(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
             let region = record.region(subresource, None)?;
             let (row, plane) = record.region_pitches(&region);
             // Everything but a discard starts from the current contents.
-            let seed = if discard {
+            let seed = if discard || kept.is_some() {
                 None
             } else {
                 record.read_region(&region)
@@ -84,13 +96,16 @@ pub(super) fn handle_map(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     else {
         return ctx.finish(E_INVALIDARG);
     };
-    let block = ctx
-        .state
-        .heap_state
-        .heap
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .alloc_coherent(&mut *ctx.engine, u64::try_from(region).unwrap_or(0).max(16));
+    let block = match kept {
+        Some(block) => block,
+        None => ctx
+            .state
+            .heap_state
+            .heap
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .alloc_coherent(&mut *ctx.engine, u64::try_from(region).unwrap_or(0).max(16)),
+    };
     if block == 0 {
         return ctx.finish(E_OUTOFMEMORY);
     }
@@ -103,7 +118,12 @@ pub(super) fn handle_map(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
             guest: block,
             len: region,
             write: map_type != MAP_READ,
+            kept: keeps.then_some(discard),
         });
+        let previous = keeps.then(|| std::mem::replace(&mut record.block.guest, block));
+        if let Some(previous) = previous.filter(|previous| *previous != 0 && *previous != block) {
+            super::free_block(ctx, previous);
+        }
     }
     write_u64(&mut *ctx.engine, mapped + MAPPED_POINTER, block)?;
     write_u32(&mut *ctx.engine, mapped + MAPPED_ROW_PITCH, row)?;
@@ -122,19 +142,20 @@ pub(super) fn handle_unmap(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
             .iter()
             .position(|range| range.subresource == subresource)?;
         let mapped = record.mapped.swap_remove(index);
+        if let Some(discard) = mapped.kept {
+            record.block_written(discard);
+        }
         Some((mapped, record.region(subresource, None)?))
     }) else {
         // Unmapping a resource that was never mapped is a guest bug D3D ignores.
         return ctx.finish(S_OK);
     };
+    if mapped.kept.is_some() {
+        return ctx.finish(S_OK);
+    }
     let mut texels = vec![0_u8; if mapped.write { mapped.len } else { 0 }];
     let read = crate::guest_memory::read_bytes(&mut *ctx.engine, mapped.guest, &mut texels);
-    ctx.state
-        .heap_state
-        .heap
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .free_coherent(&mut *ctx.engine, mapped.guest);
+    super::free_block(ctx, mapped.guest);
     read?;
     if mapped.write {
         write_texels(ctx, this, resource, region, texels)?;
