@@ -49,7 +49,7 @@ pub(super) fn set_app_name(name: &str) {
 }
 
 /// Where a request to quit that did not come from the menu bar goes.
-static QUIT: OnceLock<EventLoopProxy<WieEvent>> = OnceLock::new();
+pub(super) static QUIT: OnceLock<EventLoopProxy<WieEvent>> = OnceLock::new();
 
 /// `-applicationShouldTerminate:`: "Quit" in the Dock, a logout, another app.
 /// AppKit would end the process here, with whatever the guest had not saved.

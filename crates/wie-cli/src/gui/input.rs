@@ -58,6 +58,9 @@ pub(crate) const WM_KILLFOCUS: u32 = WinMsg::WM_KILLFOCUS.as_u32();
 pub(crate) const WM_MOUSEHOVER: u32 = WinMsg::WM_MOUSEHOVER.as_u32();
 pub(crate) const WM_MOUSELEAVE: u32 = WinMsg::WM_MOUSELEAVE.as_u32();
 
+/// The input method starts and ends (`WM_IME_COMPOSITION` lies between).
+pub(crate) const WM_IME_STARTCOMPOSITION: u32 = WinMsg::WM_IME_STARTCOMPOSITION.as_u32();
+pub(crate) const WM_IME_ENDCOMPOSITION: u32 = WinMsg::WM_IME_ENDCOMPOSITION.as_u32();
 /// `WM_DROPFILES` — wParam is the fake HDROP; lParam is the drop point.
 pub(crate) const WM_DROPFILES: u32 = WinMsg::WM_DROPFILES.as_u32();
 
