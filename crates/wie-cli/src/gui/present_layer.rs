@@ -45,7 +45,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_quartz_core::{
-    CAAutoresizingMask, CALayer, CATransaction, kCAFilterNearest, kCAGravityResize,
+    CAAutoresizingMask, CALayer, CATransaction, kCAFilterLinear, kCAFilterNearest, kCAGravityResize,
 };
 use safe_metal::iosurface::IoSurface;
 use safe_metal::texture::PixelFormat;
@@ -118,6 +118,8 @@ pub(crate) struct LayerPresenter {
     /// PUBLISH; if that publish did not reach the surfaces (an error, a size
     /// recreation) a region-limited write would lose the difference for good.
     force_full: bool,
+    /// The layer blends pixels it stretches, instead of repeating them.
+    smooth: bool,
     /// Sublayers of `layer`, back to front.
     children: Vec<ChildLayer>,
 }
@@ -141,6 +143,7 @@ impl LayerPresenter {
             front: None,
             last_published: None,
             force_full: true,
+            smooth: false,
             children: Vec::new(),
         };
         presenter.fit_layer()?;
@@ -179,16 +182,14 @@ impl LayerPresenter {
             }
         }
         for (slot, child) in self.children.iter_mut().zip(children) {
-            let (width, height) = (f64::from(child.width), f64::from(child.height));
+            let points = |length: i32| f64::from(length) / wie_runtime::host::host_scale();
+            let (width, height) = (points(child.width), points(child.height));
             let y = if self.layer.contentsAreFlipped() {
-                f64::from(child.y)
+                points(child.y)
             } else {
-                self.layer_size.1 - f64::from(child.y) - height
+                self.layer_size.1 - points(child.y) - height
             };
-            let place = CGRect::new(
-                CGPoint::new(f64::from(child.x), y),
-                CGSize::new(width, height),
-            );
+            let place = CGRect::new(CGPoint::new(points(child.x), y), CGSize::new(width, height));
             if slot.layer.frame() != place {
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
@@ -259,6 +260,7 @@ impl LayerPresenter {
         if let Some(target) = gpu {
             self.force_full = true;
             self.front = None;
+            self.stretch_smoothly(false);
             let outcome = publish_surface(&self.layer, &target, clipped);
             if matches!(outcome, Ok(PresentOutcome::Drawn)) {
                 self.last_published = Some(generation);
@@ -275,6 +277,9 @@ impl LayerPresenter {
             self.force_full = true;
         }
         self.fit_layer()?;
+        let scale = self.window.scale_factor();
+        let shown = (self.layer_size.0 * scale, self.layer_size.1 * scale);
+        self.stretch_smoothly(!is_whole_multiple(shown, (frame_w, frame_h)));
 
         let previous = self.last_published;
         let target = self.pick_target();
@@ -323,6 +328,30 @@ impl LayerPresenter {
             self.force_full = false;
         }
         Ok(PresentOutcome::Drawn)
+    }
+
+    /// Repeated pixels are sharp as long as each is repeated equally often. At any
+    /// other scale, as in the middle of a resize, text gets uneven strokes. A GPU
+    /// frame is most often a game's, which picked its own resolution.
+    #[expect(
+        unsafe_code,
+        reason = "the CALayer filter constants are extern statics"
+    )]
+    fn stretch_smoothly(&mut self, smooth: bool) {
+        if self.smooth == smooth {
+            return;
+        }
+        self.smooth = smooth;
+        // SAFETY: Core Animation's own immutable NSString constants.
+        let filter = unsafe {
+            if smooth {
+                kCAFilterLinear
+            } else {
+                kCAFilterNearest
+            }
+        };
+        self.layer.setMinificationFilter(filter);
+        self.layer.setMagnificationFilter(filter);
     }
 
     /// Create a full set of surfaces at `width`×`height`, replacing any
@@ -493,6 +522,12 @@ impl LayerPresenter {
         let size = view_of(&self.window)?.bounds().size;
         Ok((size.width, size.height))
     }
+}
+
+/// Whether `shown` (physical pixels) holds every pixel of a frame equally often.
+fn is_whole_multiple(shown: (f64, f64), frame: (u32, u32)) -> bool {
+    let times = (shown.0 / f64::from(frame.0), shown.1 / f64::from(frame.1));
+    times.0 == times.1 && times.0 >= 1.0 && times.0.fract() == 0.0
 }
 
 /// Point `layer.contents` at a GPU render target's newest finished surface.
@@ -744,6 +779,15 @@ mod tests {
     }
 
     /// A degenerate region stays empty, so the write it drives is a no-op.
+    #[test]
+    fn only_whole_multiples_repeat_pixels() {
+        assert!(super::is_whole_multiple((1280.0, 960.0), (640, 480)));
+        assert!(super::is_whole_multiple((640.0, 480.0), (640, 480)));
+        assert!(!super::is_whole_multiple((1290.0, 960.0), (640, 480)));
+        assert!(!super::is_whole_multiple((1280.0, 480.0), (640, 480)));
+        assert!(!super::is_whole_multiple((320.0, 240.0), (640, 480)));
+    }
+
     #[test]
     fn degenerate_region_is_empty() {
         let region = clip_region(IRect::empty(), 50, 50);

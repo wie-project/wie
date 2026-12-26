@@ -181,7 +181,8 @@ pub(crate) fn pop_up_menu(menu: *mut c_void, (x, y): (i32, i32)) {
     let height = NSScreen::screens(marker)
         .firstObject()
         .map_or(0.0, |screen| screen.frame().size.height);
-    let location = NSPoint::new(f64::from(x), height - f64::from(y));
+    let at = super::host_position(x, y);
+    let location = NSPoint::new(at.x, height - at.y);
     // SAFETY: the caller's live `NSMenu`, on the main thread.
     let menu: &NSMenu = unsafe { &*menu.cast::<NSMenu>() };
     let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, location, None);
@@ -230,7 +231,8 @@ pub(super) fn pointer_in(window: &Arc<Window>) -> Option<(i32, i32)> {
     let ns_window = ns_window_of(window)?;
     let at = ns_window.mouseLocationOutsideOfEventStream();
     let height = ns_window.contentView()?.frame().size.height;
-    Some((at.x as i32, (height - at.y) as i32))
+    let scale = wie_runtime::host::host_scale();
+    Some(((at.x * scale) as i32, ((height - at.y) * scale) as i32))
 }
 
 /// Give a host window the title bar its guest asked for.
