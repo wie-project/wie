@@ -111,6 +111,15 @@ pub fn decode(bytes: &[u8], more_coming: bool) -> (Vec<InputRecord>, usize) {
     (decoded, offset)
 }
 
+/// The records of the first event in `bytes`, and its length. `None` until it is
+/// complete.
+pub(crate) fn decode_first(bytes: &[u8]) -> Option<(Vec<InputRecord>, usize)> {
+    match decode_one(bytes, false) {
+        Step::Emit { used, records } if used > 0 => Some((records, used)),
+        Step::Emit { .. } | Step::Incomplete => None,
+    }
+}
+
 /// Decode the single event at the head of `bytes`.
 fn decode_one(bytes: &[u8], more_coming: bool) -> Step {
     let Some(&first) = bytes.first() else {
@@ -180,29 +189,55 @@ fn decode_plain(bytes: &[u8]) -> Step {
         };
     };
 
+    let (virtual_key, shifted) = us_key(ch);
+    let modifiers = if shifted { SHIFT_PRESSED } else { 0 };
+    // Beyond the BMP a character is two keys, one for each half.
     let mut units = [0_u16; 2];
-    let encoded = ch.encode_utf16(&mut units);
-    let unit = encoded.first().copied().unwrap_or(0);
-    // Windows reports the virtual key of the *unshifted* key, which for the
-    // Latin alphabet is the uppercase letter.
-    let virtual_key = if ch.to_ascii_uppercase().is_ascii() {
-        u16::from(u8::try_from(u32::from(ch.to_ascii_uppercase())).unwrap_or(0))
-    } else {
-        0
-    };
-    let modifiers = if ch.is_ascii_uppercase() {
-        SHIFT_PRESSED
-    } else {
-        0
-    };
+    let units = ch.encode_utf16(&mut units).iter();
     Step::Emit {
         used: width,
-        records: key_pair(virtual_key, unit, modifiers),
+        records: units
+            .flat_map(|&unit| key_pair(virtual_key, unit, modifiers))
+            .collect(),
     }
 }
 
+/// The key that types `character` on a US keyboard, and whether with Shift; key
+/// 0 when there is none. Punctuation has keys of its own (`VK_OEM_*`): the
+/// character codes there belong to the arrows and Delete.
+fn us_key(character: char) -> (u16, bool) {
+    const DIGITS: &str = ")!@#$%^&*(";
+    /// The plain and the shifted character of each key.
+    const OEM: [(u16, char, char); 11] = [
+        (0xBA, ';', ':'),
+        (0xBB, '=', '+'),
+        (0xBC, ',', '<'),
+        (0xBD, '-', '_'),
+        (0xBE, '.', '>'),
+        (0xBF, '/', '?'),
+        (0xC0, '`', '~'),
+        (0xDB, '[', '{'),
+        (0xDC, '\\', '|'),
+        (0xDD, ']', '}'),
+        (0xDE, '\'', '"'),
+    ];
+    if character.is_ascii_alphanumeric() {
+        let mut key = [0; 1];
+        character.to_ascii_uppercase().encode_utf16(&mut key);
+        return (key[0], character.is_ascii_uppercase());
+    }
+    if let Some(digit) = DIGITS.find(character) {
+        let digit = u16::try_from(digit).unwrap_or(0);
+        return (u16::from(b'0').saturating_add(digit), true);
+    }
+    let key = OEM
+        .iter()
+        .find(|(_, plain, shifted)| character == *plain || character == *shifted);
+    key.map_or((0, false), |&(key, plain, _)| (key, character != plain))
+}
+
 /// Byte length of the UTF-8 sequence introduced by `first`.
-fn utf8_width(first: u8) -> usize {
+pub(crate) fn utf8_width(first: u8) -> usize {
     match first {
         0x00..=0x7F => 1,
         0xC0..=0xDF => 2,
@@ -547,6 +582,17 @@ fn add_modifier(record: InputRecord, modifier: u32) -> InputRecord {
 #[allow(clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn punctuation_has_the_key_of_a_us_keyboard() {
+        assert_eq!(us_key('a'), (0x41, false));
+        assert_eq!(us_key('A'), (0x41, true));
+        assert_eq!(us_key('7'), (0x37, false));
+        assert_eq!(us_key('&'), (0x37, true));
+        assert_eq!(us_key('.'), (0xBE, false));
+        assert_eq!(us_key('|'), (0xDC, true));
+        assert_eq!(us_key('\u{e9}'), (0, false));
+    }
 
     fn keys(bytes: &[u8]) -> Vec<KeyEvent> {
         let (records, used) = decode(bytes, false);
