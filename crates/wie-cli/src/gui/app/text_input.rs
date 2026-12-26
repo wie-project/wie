@@ -13,14 +13,13 @@ use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSEventType};
 use objc2_foundation::{NSNotFound, NSRange, NSString};
 use wie_runtime::host::Composition;
-use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{Ime, KeyEvent};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::WindowId;
 
 use super::chrome::QUIT;
 use super::native_dialog::ns_window_of;
-use super::{WieApp, WieEvent};
+use super::{WieApp, WieEvent, host_position, host_size};
 use crate::gui::input;
 
 const VK_BACK: u16 = 0x08;
@@ -70,7 +69,7 @@ impl WieApp {
             && (new_window || self.text_input.caret != input.caret)
         {
             rt.window
-                .set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(1, height));
+                .set_ime_cursor_area(host_position(x, y), host_size(1, height));
         }
         ACCENTS.store(allowed && input.caret.is_some(), Ordering::Relaxed);
         self.text_input = TextInputState {

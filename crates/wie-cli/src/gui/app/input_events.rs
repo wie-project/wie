@@ -560,6 +560,7 @@ impl WieApp {
                 handle.post_message_at(target, msg, u64::from(mk), lparam, rx, ry);
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                let point = event_sf * wie_runtime::host::host_scale();
                 // Keep the deltas in float units so no part of a slow trackpad
                 // gesture is lost (see `wheel_steps`).
                 let (delta_x, delta_y) = match delta {
@@ -574,11 +575,12 @@ impl WieApp {
                     // accumulates twice as many notches. The delta helper
                     // keeps fractional precision for slow scrolling,
                     // unlike the rounded coordinate conversion. Windows apps
-                    // scroll about 100 pixels per 120-unit notch, so the
-                    // content keeps up with the fingers at 1.2 per pixel.
+                    // scroll about 100 pixels per 120-unit notch, more at a
+                    // higher DPI, so the content keeps up with the fingers at
+                    // 1.2 per point.
                     winit::event::MouseScrollDelta::PixelDelta(pos) => (
-                        input::physical_delta_to_logical(pos.x, event_sf) as f32 * 1.2,
-                        input::physical_delta_to_logical(pos.y, event_sf) as f32 * 1.2,
+                        input::physical_delta_to_logical(pos.x, point) as f32 * 1.2,
+                        input::physical_delta_to_logical(pos.y, point) as f32 * 1.2,
                     ),
                 };
                 // winit's positive x reveals content on the left, a positive
@@ -686,7 +688,7 @@ impl WieApp {
                 // then request a fresh render at the new scale — the next
                 // frame covers it.
                 if let Some(rt) = self.windows.get_mut(&window_id) {
-                    rt.scale_factor = scale_factor;
+                    rt.scale_factor = scale_factor / wie_runtime::host::host_scale();
                     rt.window.request_redraw();
                 }
             }

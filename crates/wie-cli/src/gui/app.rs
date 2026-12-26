@@ -403,7 +403,7 @@ impl WieApp {
             // the settle.
             let _ = rt
                 .window
-                .request_inner_size(LogicalSize::new(width.max(least), height.max(least)));
+                .request_inner_size(host_size(width.max(least), height.max(least)));
         }
     }
 
@@ -774,7 +774,7 @@ impl WieApp {
             // winit reports the device scale factor (physical px per logical
             // px); the input and resize paths divide winit's physical
             // coordinates by it.
-            let scale_factor = window.scale_factor();
+            let scale_factor = guest_scale_factor(&window);
             if !popup {
                 window.focus_window();
             }
@@ -971,23 +971,41 @@ struct WindowRuntime {
     origin: Option<(i32, i32)>,
 }
 
+/// Physical pixels per guest pixel. A guest pixel is a point of macOS, unless
+/// `WIE_DPI` made it smaller.
+fn guest_scale_factor(window: &Window) -> f64 {
+    window.scale_factor() / wie_runtime::host::host_scale()
+}
+
+/// A guest size, in points.
+fn host_size(width: impl Into<f64>, height: impl Into<f64>) -> LogicalSize<f64> {
+    let scale = wie_runtime::host::host_scale();
+    LogicalSize::new(width.into() / scale, height.into() / scale)
+}
+
+/// A guest screen position, in points.
+fn host_position(x: impl Into<f64>, y: impl Into<f64>) -> LogicalPosition<f64> {
+    let scale = wie_runtime::host::host_scale();
+    LogicalPosition::new(x.into() / scale, y.into() / scale)
+}
+
 /// The guest's screen position of a host window. A guest record has no caption
 /// of its own, so its origin is that of the client area, below a host title bar.
 fn client_origin(window: &Window) -> Option<(i32, i32)> {
     let origin = window
         .inner_position()
         .ok()?
-        .to_logical::<i32>(window.scale_factor());
+        .to_logical::<i32>(guest_scale_factor(window));
     Some((origin.x, origin.y))
 }
 
 /// Move the client area of a host window to the guest screen position (x, y),
 /// and return that position when it could be asked for.
 fn place_window(window: &Window, x: i32, y: i32) -> Option<(i32, i32)> {
-    let scale = window.scale_factor();
+    let scale = guest_scale_factor(window);
     let outer = window.outer_position().ok()?.to_logical::<i32>(scale);
     let (inner_x, inner_y) = client_origin(window)?;
-    window.set_outer_position(LogicalPosition::new(
+    window.set_outer_position(host_position(
         x.saturating_sub(inner_x.saturating_sub(outer.x)),
         y.saturating_sub(inner_y.saturating_sub(outer.y)),
     ));
@@ -1082,7 +1100,7 @@ impl WindowRuntime {
 
 /// Build the winit window attributes for the guest's first window.
 ///
-/// The guest reports LOGICAL 96-DPI pixels; winit multiplies the
+/// The guest reports its own pixels ([`host_size`]); winit multiplies the
 /// `LogicalSize` by the display's device scale factor, so on a Retina (2×)
 /// display the guest's 640×480 window becomes a 1280×960 physical surface.
 /// Host window attributes for a guest top-level.
@@ -1100,7 +1118,7 @@ fn window_attributes(
 ) -> winit::window::WindowAttributes {
     Window::default_attributes()
         .with_title(title)
-        .with_inner_size(LogicalSize::new(width, height))
+        .with_inner_size(host_size(width, height))
         .with_decorations(frame.is_titled())
         .with_resizable(frame.resizable)
 }
@@ -1345,12 +1363,10 @@ impl ApplicationHandler<WieEvent> for WieApp {
                     // The result comes back through `Resized` and `Moved`.
                     match change {
                         ScriptWindow::Resize { width, height } => {
-                            let _ = rt
-                                .window
-                                .request_inner_size(LogicalSize::new(width, height));
+                            let _ = rt.window.request_inner_size(host_size(width, height));
                         }
                         ScriptWindow::MoveTo { x, y } => {
-                            rt.window.set_outer_position(LogicalPosition::new(x, y));
+                            rt.window.set_outer_position(host_position(x, y));
                         }
                         ScriptWindow::Restore => {
                             rt.window.set_minimized(false);
@@ -1438,7 +1454,8 @@ fn primary_display_metrics() -> Option<DisplayMetrics> {
         return None;
     }
     // Clamp before converting so the f64→i32 step cannot saturate.
-    let point = |value: f64| value.round().clamp(0.0, f64::from(i32::MAX)) as i32;
+    let scale = wie_runtime::host::host_scale();
+    let point = |value: f64| (value * scale).round().clamp(0.0, f64::from(i32::MAX)) as i32;
     let mut display = DisplayMetrics::new(point(width), point(height));
     // AppKit counts from the bottom left corner, Windows from the top left.
     let visible = screen.visibleFrame();
