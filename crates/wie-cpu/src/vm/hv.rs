@@ -82,16 +82,21 @@ const SHADOW_GUARD: u64 = 0x1000;
 /// The session's code cache: as far as a `b` reaches, so that every unit can
 /// branch straight into every other one. Memory is only behind what was used.
 const CODE_SIZE: u64 = 128 << 20;
+/// What one level-2 descriptor maps. The lookup table and the code cache are
+/// mapped with these: they have one permission throughout, and a large program
+/// runs code on more 4 KiB pages than the TLB holds.
+const BLOCK: u64 = 2 << 20;
 
 /// Where each region starts, in the upper window. The vectors page, the lookup
 /// table and the code cache are the session's, the others have one part a slot.
 const VECTOR_BASE: u64 = 0x1000;
 const TABLE_BASE: u64 = crate::a64::LOOKUP_TABLE - UPPER;
 const SHADOW_BASE: u64 = TABLE_BASE + TABLE_SIZE;
-/// One unmapped page before the code cache: a `ret` past the last slot's
-/// sentinel walks *up*, and without it that walk reads instruction words as
-/// saved pairs (`recursion past the shadow stack` caught it).
-const CODE_BASE: u64 = SHADOW_BASE + SLOTS as u64 * SHADOW_STRIDE + 0x1000;
+/// At least one unmapped page before the code cache: a `ret` past the last
+/// slot's sentinel walks *up*, and without it that walk reads instruction words
+/// as saved pairs (`recursion past the shadow stack` caught it).
+const CODE_BASE: u64 =
+    (SHADOW_BASE + SLOTS as u64 * SHADOW_STRIDE + 0x1000).next_multiple_of(BLOCK);
 /// One page per slot holding the upper 128 bits of `ymm0`..`ymm15` (16 bytes
 /// each, in register order). Unlike the vector area it is mapped EL0 read-write:
 /// translated code loads and stores it directly, because NEON registers are 128
@@ -100,6 +105,11 @@ const YMM_BASE: u64 = VECTOR_BASE + SLOTS as u64 * 0x1000;
 const YMM_STRIDE: u64 = 0x1000;
 const _: () = assert!(YMM_BASE + SLOTS as u64 * YMM_STRIDE <= TABLE_BASE);
 const _: () = assert!(CODE_BASE + CODE_SIZE <= UPPER_SIZE);
+// A block's guest-physical address is aligned as its virtual one is: the arena
+// starts `MEM_SIZE` into the session's span.
+const _: () = assert!(TABLE_BASE.is_multiple_of(BLOCK) && TABLE_SIZE.is_multiple_of(BLOCK));
+const _: () = assert!(MEM_SIZE.is_multiple_of(BLOCK) && CODE_SIZE.is_multiple_of(BLOCK));
+const _: () = assert!(space::SESSION_SPAN.is_multiple_of(BLOCK));
 const _: () = assert!(MEM_SIZE + PHYSICAL_SIZE <= IMAGE_IPA);
 const _: () = assert!(IMAGE_IPA + IMAGE_WINDOW <= HOST_IPA);
 const _: () = assert!(HOST_IPA + HOST_WINDOW <= 1 << 40);
@@ -1079,6 +1089,21 @@ struct PagePerm {
     el0: bool,
 }
 
+impl PagePerm {
+    /// The attribute bits of a descriptor, for a page and a block alike: normal
+    /// memory, inner shareable, access flag set.
+    fn attributes(self) -> u64 {
+        // `AP[1]` is the EL0 permission: clear means EL1-only, which is what
+        // refuses a translated access to the translator's own memory (see
+        // [`el0`]).
+        (3 << 8)
+            | (1 << 10)
+            | (u64::from(self.read_only) << 7)
+            | (u64::from(self.el0) << 6)
+            | (u64::from(!self.exec) << 54)
+    }
+}
+
 impl Vm {
     /// Open a guest *session* on the process's one VM, and bring its first vCPU
     /// up on the calling thread.
@@ -1518,8 +1543,14 @@ impl Vm {
     /// The last-level (page) table covering `va`, creating the levels above it
     /// as needed.
     fn page_table(&mut self, root: u64, va: u64) -> u64 {
+        self.table_below(root, va, 3)
+    }
+
+    /// The table `levels` below `root` that covers `va`, creating what is
+    /// missing on the way.
+    fn table_below(&mut self, root: u64, va: u64, levels: u32) -> u64 {
         let mut table = root;
-        for level in 0..3 {
+        for level in 0..levels {
             let slot = table + ((va >> (39 - 9 * level)) & 0x1ff) * 8;
             let mut entry = [0; 8];
             entry.copy_from_slice(self.upper_bytes(slot, 8));
@@ -1546,16 +1577,21 @@ impl Vm {
     /// whatever lives at that address, which is why `ret` no longer pays for an
     /// explicit range check.
     fn set_page(&mut self, table: u64, va: u64, pa: u64, perm: PagePerm) {
-        // `AP[1]` is the EL0 permission: clear means EL1-only, which is what
-        // refuses a translated access to the translator's own memory (see
-        // [`el0`]).
-        let attributes = 3
-            | (3 << 8)
-            | (1 << 10)
-            | (u64::from(perm.read_only) << 7)
-            | (u64::from(perm.el0) << 6)
-            | (u64::from(!perm.exec) << 54);
-        self.write_upper(table + ((va >> 12) & 0x1ff) * 8, pa | attributes);
+        self.write_upper(
+            table + ((va >> 12) & 0x1ff) * 8,
+            pa | perm.attributes() | 0b11,
+        );
+    }
+
+    /// Map `[va, va + len)` of the translator's half to `pa` in [`BLOCK`]s.
+    fn map_blocks(&mut self, va: u64, pa: u64, len: u64, perm: PagePerm) {
+        for at in (0..len).step_by(BLOCK as usize) {
+            let table = self.table_below(UPPER_TABLES, va + at, 2);
+            self.write_upper(
+                table + (((va + at) >> 21) & 0x1ff) * 8,
+                (pa + at) | perm.attributes() | 0b01,
+            );
+        }
     }
 
     /// Map one guest page at `va` onto guest-physical `pa`, or unmap it.
@@ -1731,23 +1767,25 @@ impl Vm {
     }
 
     fn build_tables(&mut self) {
-        for (from, len, exec, el0) in [
-            // The vectors must execute: the host runs its register stubs there.
-            (VECTORS, 0x1000, true, false),
-            (TABLE_BASE, TABLE_SIZE, false, el0()),
-            (CODE_BASE, CODE_SIZE, true, el0()),
+        let perm = |exec, el0| PagePerm {
+            read_only: true,
+            exec,
+            el0,
+        };
+        // The vectors must execute: the host runs its register stubs there.
+        self.map_pages_attr(
+            UPPER_TABLES,
+            UPPER + VECTORS,
+            self.shared.upper_ipa(VECTORS),
+            0x1000,
+            perm(true, false),
+        );
+        for (from, len, exec) in [
+            (TABLE_BASE, TABLE_SIZE, false),
+            (CODE_BASE, CODE_SIZE, true),
         ] {
-            self.map_pages_attr(
-                UPPER_TABLES,
-                UPPER + from,
-                self.shared.upper_ipa(from),
-                len,
-                PagePerm {
-                    read_only: true,
-                    exec,
-                    el0,
-                },
-            );
+            let pa = self.shared.upper_ipa(from);
+            self.map_blocks(UPPER + from, pa, len, perm(exec, el0()));
         }
     }
 
