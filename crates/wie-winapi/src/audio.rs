@@ -19,6 +19,8 @@
 //!   `IAudioClient::Start` starts the host device and every
 //!   `IAudioRenderClient::ReleaseBuffer` hands its frames to the same sink.
 
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use foldhash::{HashMap, HashMapExt};
 
@@ -91,6 +93,8 @@ const WIE_DEFAULT_AUDIO_GUID: [u8; 16] = [
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 const DEFAULT_CHANNELS: u16 = 2;
 const DEFAULT_BITS_PER_SAMPLE: u16 = 32;
+/// More frames asked for than the buffer has free (audioclient.h).
+const AUDCLNT_E_BUFFER_TOO_LARGE: u64 = 0x8889_0006;
 const DEFAULT_WASAPI_BUFFER_FRAMES: u32 = 4800; // 100 ms @ 48 kHz
 /// `WAVE_FORMAT_EXTENSIBLE` — `GetMixFormat`'s tag, which `Initialize` may be
 /// handed straight back.
@@ -143,6 +147,33 @@ struct WasapiClient {
     event_handle: u64,
     render_buf_va: u64,
     frames_rendered: u64,
+    /// Frames written and not played yet, as of `counted_at`.
+    queued_frames: u32,
+    counted_at: Instant,
+}
+
+impl WasapiClient {
+    /// `GetCurrentPadding`: what is still queued at `now`. The clock plays the
+    /// frames, not the device, so that a run without a device paces the same.
+    fn padding(&mut self, now: Instant) -> u32 {
+        let elapsed = now.saturating_duration_since(self.counted_at);
+        if !self.started {
+            self.counted_at = now;
+            return self.queued_frames;
+        }
+        // The device takes the frames of one 10 ms period at a time, as on
+        // Windows: a program that polls would else write them one by one.
+        let periods = u32::try_from(elapsed.as_millis() / 10).unwrap_or(u32::MAX);
+        let played = periods.saturating_mul(self.sample_rate / 100);
+        if played < self.queued_frames {
+            self.queued_frames -= played;
+            self.counted_at += Duration::from_millis(10) * periods;
+        } else {
+            self.queued_frames = 0;
+            self.counted_at = now;
+        }
+        self.queued_frames
+    }
 }
 
 /// Live handle and COM object tables for `avrt.dll`, `mmdevapi.dll`,
@@ -1255,6 +1286,8 @@ fn dispatch_mmdev_device(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
                     event_handle: 0,
                     render_buf_va: 0,
                     frames_rendered: 0,
+                    queued_frames: 0,
+                    counted_at: Instant::now(),
                 },
             );
             write_u64(&mut *ctx.engine, pp_iface, client)?;
@@ -1556,8 +1589,14 @@ fn dispatch_audio_client(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
         // 6: GetCurrentPadding(this, pNumPaddingFrames)
         6 => {
             let out = ctx.engine.read_rdx()?;
+            let padding = ctx
+                .state
+                .audio()
+                .wasapi_clients
+                .get_mut(&this)
+                .map_or(0, |c| c.padding(Instant::now()));
             if out != 0 {
-                write_u32(&mut *ctx.engine, out, 0)?;
+                write_u32(&mut *ctx.engine, out, padding)?;
             }
             ctx.finish(S_OK)
         }
@@ -1605,6 +1644,7 @@ fn dispatch_audio_client(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
         // 10: Start
         10 => {
             if let Some(c) = ctx.state.audio().wasapi_clients.get_mut(&this) {
+                let _ = c.padding(Instant::now());
                 c.started = true;
             }
             // The guest has said "play": open the host device now rather than
@@ -1615,6 +1655,7 @@ fn dispatch_audio_client(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
         // 11: Stop
         11 => {
             if let Some(c) = ctx.state.audio().wasapi_clients.get_mut(&this) {
+                let _ = c.padding(Instant::now());
                 c.started = false;
             }
             ctx.finish(S_OK)
@@ -1624,6 +1665,7 @@ fn dispatch_audio_client(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
             if let Some(c) = ctx.state.audio().wasapi_clients.get_mut(&this) {
                 c.started = false;
                 c.frames_rendered = 0;
+                c.queued_frames = 0;
             }
             ctx.finish(S_OK)
         }
@@ -1695,12 +1737,13 @@ fn dispatch_audio_render_client(
                 .get(&this)
                 .copied();
             let (existing_va, needed_bytes) = if let Some(cv) = client_va
-                && let Some(c) = ctx.state.audio().wasapi_clients.get(&cv)
+                && let Some(c) = ctx.state.audio().wasapi_clients.get_mut(&cv)
             {
-                let total = c
-                    .buffer_frames
-                    .max(num_frames)
-                    .saturating_mul(c.bytes_per_frame.max(4));
+                if num_frames > c.buffer_frames.saturating_sub(c.padding(Instant::now())) {
+                    write_u64(&mut *ctx.engine, pp_data, 0)?;
+                    return ctx.finish(AUDCLNT_E_BUFFER_TOO_LARGE);
+                }
+                let total = c.buffer_frames.saturating_mul(c.bytes_per_frame.max(4));
                 (c.render_buf_va, total as usize)
             } else {
                 (0, (num_frames as usize).saturating_mul(8).max(64))
@@ -1753,6 +1796,7 @@ fn dispatch_audio_render_client(
                 && let Some(c) = ctx.state.audio().wasapi_clients.get_mut(&cv)
             {
                 c.frames_rendered = c.frames_rendered.saturating_add(u64::from(written));
+                c.queued_frames = c.padding(Instant::now()).saturating_add(written);
             }
             ctx.finish(S_OK)
         }
