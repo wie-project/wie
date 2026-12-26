@@ -665,6 +665,14 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
                     color,
                 );
             }
+        } else {
+            super::text::fill_bitmap(
+                engine,
+                state,
+                hdc_dst,
+                IRect::from_xywh(x, y, cx, cy),
+                color,
+            )?;
         }
         return ctx.finish(1);
     }
@@ -899,6 +907,7 @@ pub fn handle_pat_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
         ));
 
     if let Some(color) = brush_color(state, selected_brush)
+        && !super::text::fill_bitmap(engine, state, hdc, IRect::from_xywh(x, y, cx, cy), color)?
         && let Some(dest_window) = resolve_dest_info(state, hdc)
     {
         for rect in dest_rects(state, &dest_window, x, y, cx, cy) {
@@ -935,7 +944,18 @@ pub fn handle_fill_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
         })
         .context("failed to read RECT")?;
 
-        if let Some(color) = brush_color(state, crate::handles::Hbrush::from(brush))
+        let color = brush_color(state, crate::handles::Hbrush::from(brush));
+        let area = IRect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        if let Some(color) = color
+            && super::text::fill_bitmap(engine, state, hdc, area, color)?
+        {
+            filled = true;
+        } else if let Some(color) = color
             && let Some(dest_window) = resolve_dest_info(state, hdc)
         {
             for rect in dest_rects(
