@@ -497,6 +497,30 @@ pub(super) fn pop_pair(rt: u32, rt2: u32) -> u32 {
     0xA8C1_0000 | (rt2 << 10) | (ZR << 5) | rt
 }
 
+/// How an [`x_pair`] uses its displacement.
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub(super) enum Pair {
+    /// `[rn], #disp`
+    Post = 0xA880_0000,
+    /// `[rn, #disp]`
+    Offset = 0xA900_0000,
+    /// `[rn, #disp]!`
+    Pre = 0xA980_0000,
+}
+
+/// `ldp`/`stp` of the X registers `rt` and `rt2`, `rt` at the lower address.
+/// `disp` is a multiple of 8 in `-512..=504`.
+pub(super) fn x_pair(mode: Pair, load: bool, rt: u32, rt2: u32, rn: u32, disp: i32) -> u32 {
+    debug_assert!(disp % 8 == 0 && (-512..=504).contains(&disp));
+    mode as u32
+        | (u32::from(load) << 22)
+        | ((disp / 8) as u32 & 0x7f) << 15
+        | (rt2 << 10)
+        | (rn << 5)
+        | rt
+}
+
 /// `ldp rt, rt2, [rn]`
 pub(super) fn load_pair(rt: u32, rt2: u32, rn: u32) -> u32 {
     0xA940_0000 | (rt2 << 10) | (rn << 5) | rt
@@ -883,7 +907,20 @@ pub(super) fn patch(word: u32, offset: i64) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::vector_indexed;
+    use super::{Pair, vector_indexed, x_pair};
+
+    /// Against what clang assembles.
+    #[test]
+    fn pairs_encode_as_the_assembler_has_them() {
+        for (word, expected) in [
+            (x_pair(Pair::Pre, false, 1, 0, 4, -16), 0xA9BF_0081),
+            (x_pair(Pair::Post, true, 0, 1, 4, 16), 0xA8C1_0480),
+            (x_pair(Pair::Offset, false, 1, 0, 4, -32), 0xA93E_0081),
+            (x_pair(Pair::Offset, true, 5, 6, 4, 24), 0xA941_9885),
+        ] {
+            assert_eq!(word, expected, "{word:#x} {expected:#x}");
+        }
+    }
 
     /// 128-bit `LDR/STR Qt, [Xn, Xm{, LSL #4}]` must set `opc[1]` (bit 23):
     /// without it, ARM64 decodes the word as 8-bit `LDR/STR Bt`.
