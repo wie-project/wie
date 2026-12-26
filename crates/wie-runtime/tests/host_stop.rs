@@ -106,3 +106,32 @@ fn a_host_stop_does_not_leak_into_the_next_session() {
         summary.run.termination
     );
 }
+
+/// A child process ends on a stop too, but leaves the request for the program:
+/// Cmd+Q did nothing when a child of VSCodium saw it first.
+#[test]
+fn a_child_process_leaves_the_host_stop_for_the_program() {
+    let Some(path) = micro_exe("snake.exe") else {
+        return; // fixture absent: already reported (see tests/common/mod.rs)
+    };
+    let mut session = wie_runtime::RuntimeSession::new_with_options(
+        &path,
+        wie_winapi::MessageQueueIdlePolicy::YieldOnIdle,
+        wie_runtime::DEFAULT_LAYOUT,
+        wie_runtime::SessionOptions {
+            parent_process_id: 1,
+            ..Default::default()
+        },
+    )
+    .expect("session");
+    wie_winapi::port::request_host_stop();
+    let outcome = run_windowed(&mut session, &GuiControl::new()).expect("run");
+    assert!(
+        matches!(outcome, GuiOutcome::HostInterrupt),
+        "the child ends: {outcome:?}"
+    );
+    assert!(
+        wie_winapi::port::take_host_stop(),
+        "the request is still there for the program"
+    );
+}

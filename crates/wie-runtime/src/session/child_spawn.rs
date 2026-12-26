@@ -18,18 +18,29 @@
 //! also why the session is built inside the child's host thread rather than
 //! here — a vCPU belongs to the thread that created it.
 
-use super::{MAX_API_QUANTUM, RuntimeSession};
+use super::{GuestHandle, MAX_API_QUANTUM, RuntimeSession};
 use crate::mt_runtime::OrderedState;
 use crate::quantum::{QuantumCore, Step};
 use crate::trace::EntryTraceTermination;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use wie_winapi::port::{InheritedHandle, StartGate};
 
 /// Run a child to its exit code.
 ///
 /// One `run_until_stop` is a quantum, not a lifetime: a child that used up its
 /// API-stop budget or went idle in `GetMessage` is still running.
+/// Told of each child process: its handle and the host path of its program
+/// before it runs, then `None` once it ended.
+pub(crate) type ChildHook = Box<dyn Fn(u32, Option<(GuestHandle, PathBuf)>) + Send + Sync>;
+
+static CHILD_HOOK: OnceLock<ChildHook> = OnceLock::new();
+
+/// Let the host show the windows of child processes. The first hook stays.
+pub fn on_child_process(hook: ChildHook) {
+    drop(CHILD_HOOK.set(hook));
+}
+
 fn run_child(child: &mut RuntimeSession, pid: u32) -> u32 {
     loop {
         let summary = match child.run_until_stop(MAX_API_QUANTUM) {
@@ -117,7 +128,7 @@ pub(crate) fn spawn_child_process(
     // waits where the parent waits, and the PARENT's pid, which the
     // child reports as `InheritedFromUniqueProcessId` and which a child of a
     // child must state as the spawning session, not the root.
-    let (bottle_root, drive_d_root, idle_policy, parent_pid) = {
+    let (bottle_root, drive_d_root, idle_policy, parent_pid, display) = {
         let winapi_state = &mut *guard;
         (
             winapi_state.volumes().bottle_root.clone(),
@@ -132,6 +143,7 @@ pub(crate) fn spawn_child_process(
             // trace paths and the regression tests) hands that policy down.
             winapi_state.window_state().message_queue_idle_policy,
             winapi_state.process.process_id,
+            winapi_state.display,
         )
     };
     drop(guard);
@@ -198,6 +210,7 @@ pub(crate) fn spawn_child_process(
                     command_line: Some(command_line),
                     current_directory: Some(current_directory),
                     process_id: Some(pid),
+                    display_metrics: Some(display),
                     parent_process_id: parent_pid,
                     // `bInheritHandles`: objects re-register under the parent's
                     // handle values, and `STARTF_USESTDHANDLES` redirects the
@@ -221,8 +234,8 @@ pub(crate) fn spawn_child_process(
             };
             child.process.with_mut(|_, state| {
                 *state.environment_mut() = environment;
-                state.scheduler().attach_own_process(Arc::clone(&proc_obj));
             });
+            crate::session::xproc::attach_process(&mut child, Arc::clone(&proc_obj));
             // Built: the image is mapped, the PEB/TEB and the handle table
             // exist, and the parent's cross-process memory ops can already
             // reach this address space. Report that BEFORE parking, because the
@@ -274,6 +287,9 @@ pub(crate) fn spawn_child_process(
                 args = %child_args,
                 "child guest process started"
             );
+            if let Some(hook) = CHILD_HOOK.get() {
+                hook(pid, Some((child.guest_handle(), host_path)));
+            }
             let code = run_child(&mut child, pid);
             tracing::info!(
                 target: "wiegui",
@@ -287,6 +303,9 @@ pub(crate) fn spawn_child_process(
                 .with_mut(|_, state| wie_winapi::port::close_process_pipes(state));
             proc_obj.finish(code);
             thread_obj.finish(code);
+            if let Some(hook) = CHILD_HOOK.get() {
+                hook(pid, None);
+            }
         });
 
     // (hProcess, hThread, dwProcessId, dwThreadId).

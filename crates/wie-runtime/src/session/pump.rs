@@ -106,6 +106,7 @@ impl<'a> SessionPumpHooks<'a> {
     /// callback event, and a vanished device delivers nothing — all three
     /// return `None` and the caller falls through to normal dispatch.
     fn due_callback_request(
+        engine: &mut dyn CpuEngine,
         guard: &mut OrderedState<'_>,
         due: DueTimer,
     ) -> Result<Option<GuestCallbackRequest>> {
@@ -116,6 +117,7 @@ impl<'a> SessionPumpHooks<'a> {
                 due.user_data,
             ))),
             DueTimerKind::WaveOutDone => {
+                wie_winapi::port::finish_wave_header(engine, due.header_va);
                 // Re-query the device record: the due timer's callback_va is
                 // the `dwCallback` the device was opened with, but the
                 // *delivery* depends on its callback kind.
@@ -606,9 +608,15 @@ impl QuantumHooks for SessionPumpHooks<'_> {
     fn between_quanta(&mut self, core: &mut QuantumCore<'_>, busy: bool) -> Result<Option<Step>> {
         /// The resolution of a Windows timer.
         const TIMER_PERIOD: Duration = Duration::from_millis(1);
+        const UNREAD_EVENTS: usize = 256;
 
         if self.charged_api >= self.max_api || self.noisy_api >= self.max_noisy_api {
             return Ok(Some(Step::Stop(EntryTraceTermination::ApiLimit)));
+        }
+        // Nobody reads the events of a run without a budget of its own, which
+        // would grow to a million of them in each guest process.
+        if self.max_api == super::MAX_API_QUANTUM && self.events.len() >= UNREAD_EVENTS {
+            self.events.clear();
         }
         // Another thread, or another process, ended this one.
         if core.process_is_over() {
@@ -624,12 +632,20 @@ impl QuantumHooks for SessionPumpHooks<'_> {
         // presenter closing the run (not tied to a diagnostics knob). Here,
         // because a busy guest never returns to its message loop. The signal is
         // for every session, so nobody consumes it.
-        if wie_winapi::port::take_ctrlc_for_profile_stop() || wie_winapi::port::terminating() {
+        if wie_winapi::port::terminating() {
             return Ok(Some(Step::Stop(EntryTraceTermination::HostInterrupt)));
         }
-        if wie_winapi::port::take_host_stop() {
-            tracing::info!(target: "wiegui", "host stop requested; unwinding the session");
-            return Ok(Some(Step::Stop(EntryTraceTermination::HostInterrupt)));
+        // A child process ends too, but leaves the request for the program: one
+        // that consumed it would keep the program running.
+        if wie_winapi::port::session_stop_pending() {
+            let is_child = core.with_locked(|_, state| state.process.parent_process_id != 0);
+            if is_child
+                || wie_winapi::port::take_ctrlc_for_profile_stop()
+                || wie_winapi::port::take_host_stop()
+            {
+                tracing::info!(target: "wiegui", is_child, "host stop requested; unwinding the session");
+                return Ok(Some(Step::Stop(EntryTraceTermination::HostInterrupt)));
+            }
         }
         // Headless capture: stop once the armed number of frames is published.
         // `WaitingForMessage` hands control back to the GUI loop, whose caller
@@ -1050,7 +1066,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                 // `CALLBACK_EVENT` completions set the callback event —
                 // neither begins a guest callback, so both fall through to
                 // the regular dispatch body below.
-                let request = Self::due_callback_request(&mut guard, due)?;
+                let request = Self::due_callback_request(core.engine(), &mut guard, due)?;
                 if let Some(request) = request {
                     self.charged_api = self.charged_api.saturating_add(1);
                     let outer_library = self.intern_api_name(resolved.library.as_str());
@@ -1253,7 +1269,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                             };
                             let due = guard.pop_next_due_timer(now);
                             if let Some(due) = due {
-                                let request = Self::due_callback_request(&mut guard, due)?;
+                                let request =
+                                    Self::due_callback_request(core.engine(), &mut guard, due)?;
                                 if let Some(request) = request {
                                     self.charged_api = self.charged_api.saturating_add(1);
                                     let outer_library =
@@ -1418,27 +1435,9 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         }
                         Ok(Step::Next)
                     }
-                    Ok(WinApiControlSignal::MessageBoxBridgeRequested { request }) => Ok(self
-                        .dispatch_native_bridge(
-                            core,
-                            guard,
-                            |winapi_state| winapi_state.present().message_box_bridge.take(),
-                            |bridge| {
-                                bridge.map(|hook| {
-                                    hook(&request.caption, &request.text, request.message_box_type)
-                                })
-                            },
-                            |winapi_state, bridge, picked| {
-                                winapi_state.present().message_box_bridge = bridge;
-                                if let Some(pending) = winapi_state
-                                    .window_state()
-                                    .pending_native_message_box
-                                    .as_mut()
-                                {
-                                    pending.pick = picked;
-                                }
-                            },
-                        )),
+                    Ok(WinApiControlSignal::MessageBoxBridgeRequested { request }) => Ok(
+                        run_message_box_bridge(core, guard, self.primary_tid, &request),
+                    ),
                     Ok(WinApiControlSignal::TaskDialogBridgeRequested { request }) => Ok(
                         run_task_dialog_bridge(core, guard, self.primary_tid, &request),
                     ),
@@ -1890,6 +1889,30 @@ fn run_native_bridge<B, P>(
         finish(winapi_state, bridge, outcome);
     });
     Step::Next
+}
+
+/// Show the `MessageBox` alert for guest thread `tid`; for workers too, like
+/// [`run_file_dialog_bridge`].
+pub(crate) fn run_message_box_bridge(
+    core: &mut QuantumCore<'_>,
+    guard: OrderedState<'_>,
+    tid: u32,
+    request: &wie_winapi::port::MessageBoxRequest,
+) -> Step {
+    run_native_bridge(
+        core,
+        guard,
+        tid,
+        |winapi_state| winapi_state.present().message_box_bridge.take(),
+        |bridge| bridge.map(|hook| hook(&request.caption, &request.text, request.message_box_type)),
+        |winapi_state, bridge, picked| {
+            winapi_state.present().message_box_bridge = bridge;
+            let window_state = winapi_state.window_state();
+            if let Some(pending) = window_state.pending_native_message_box.as_mut() {
+                pending.pick = picked;
+            }
+        },
+    )
 }
 
 /// Show the `TaskDialogIndirect` alert for guest thread `tid`; for workers too,
