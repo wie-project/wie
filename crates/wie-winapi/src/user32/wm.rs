@@ -48,6 +48,9 @@ impl WinMsg {
     /// WM_GETFONT — the stored HFONT (0 when never set).
     pub const WM_GETFONT: Self = Self(0x0031);
     pub const WM_WINDOWPOSCHANGED: Self = Self(0x0047);
+    pub const WM_IME_STARTCOMPOSITION: Self = Self(0x010D);
+    pub const WM_IME_ENDCOMPOSITION: Self = Self(0x010E);
+    pub const WM_IME_COMPOSITION: Self = Self(0x010F);
     pub const WM_RENDERFORMAT: Self = Self(0x0305);
     pub const WM_CLIPBOARDUPDATE: Self = Self(0x031D);
     pub const WM_CONTEXTMENU: Self = Self(0x007B);

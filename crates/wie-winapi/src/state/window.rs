@@ -309,6 +309,8 @@ pub struct WindowState {
     pub pending_native_message_box: Option<PendingNativeMessageBox>,
     /// In-flight `TaskDialogIndirect`; see [`PendingTaskDialog`].
     pub pending_task_dialog: Option<PendingTaskDialog>,
+    /// What the guest told the input method.
+    pub ime: crate::imm32::ImeState,
     /// Context menus in progress, by thread.
     pub pending_popup_menus: foldhash::HashMap<u32, crate::user32::popup_menu::PendingPopupMenu>,
     /// In-flight native file panel: the guest is parked in
@@ -662,6 +664,7 @@ impl Default for WindowState {
             control_states: foldhash::HashMap::new(),
             pending_native_message_box: None,
             pending_task_dialog: None,
+            ime: crate::imm32::ImeState::default(),
             pending_popup_menus: foldhash::HashMap::default(),
             pending_native_file_dialog: None,
             comm_dlg_extended_error: 0,
