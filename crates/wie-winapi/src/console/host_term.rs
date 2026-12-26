@@ -400,7 +400,9 @@ mod imp {
         // Clear the screen and show the cursor so no gameboard content
         // remains visible after the emulated process terminates.
         crate::console::host_term::write_stdout(b"\x1b[2J\x1b[H");
-        crate::console::screen::set_cursor_visible(true);
+        if is_tty() {
+            crate::console::host_term::write_stdout(b"\x1b[?25h");
+        }
         leave_raw();
     }
 

@@ -272,6 +272,17 @@ impl PipeObject {
         Some(data.len())
     }
 
+    /// Append `data` whatever the capacity: for a writer that cannot park.
+    pub(crate) fn push(&self, data: &[u8]) {
+        let mut inner = self.lock_inner();
+        if inner.read_handles == 0 {
+            return;
+        }
+        inner.data.extend(data);
+        drop(inner);
+        self.wake.wake();
+    }
+
     /// Pop up to `dst.len()` bytes.
     #[must_use]
     pub fn read(&self, dst: &mut [u8]) -> PipeRead {
@@ -616,6 +627,8 @@ pub struct SpawnStdio {
     pub off_terminal: bool,
     /// The parent ignores Ctrl+C, and so does the child from the start.
     pub ignores_ctrl_c: bool,
+    /// The pseudo console the child's terminal is, instead of the host's.
+    pub pseudo_console: Option<Arc<crate::console::PseudoConsole>>,
 }
 
 #[derive(Debug, Default)]

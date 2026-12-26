@@ -95,9 +95,14 @@ pub(crate) fn attribute_name(attribute: u64) -> &'static str {
         PROC_THREAD_ATTRIBUTE_JOB_LIST => "JobList",
         PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY => "ChildProcessPolicy",
         PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY => "DesktopAppPolicy",
+        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE => "PseudoConsole",
         _ => "Unknown",
     }
 }
+
+/// `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`: the console the child runs on. Its
+/// value is the `HPCON` itself, not a pointer to one.
+pub(crate) const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: u64 = 0x0002_0016;
 
 /// `EXTENDED_STARTUPINFO_PRESENT` (`dwCreationFlags` bit 19).
 ///
@@ -193,7 +198,11 @@ pub fn handle_update_proc_thread_attribute(
     }
 
     let record_va = list_va + LIST_HEADER + used.saturating_mul(ATTRIBUTE_RECORD);
-    let inline_len = cb_size.min(INLINE_CAPACITY);
+    let inline_len = if attribute == PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE {
+        0
+    } else {
+        cb_size.min(INLINE_CAPACITY)
+    };
     if inline_len > 0 && value_va != 0 {
         let mut value = vec![0_u8; usize::try_from(inline_len).unwrap_or(0)];
         engine.mem_read(value_va, &mut value)?;
@@ -261,6 +270,25 @@ pub(crate) fn startup_info_handle_list(
     engine: &mut dyn wie_cpu::CpuEngine,
     startup_info_va: u64,
 ) -> Option<Vec<u64>> {
+    let list_va = startup_info_attribute_list(engine, startup_info_va)?;
+    handle_list_from_attributes(engine, list_va)
+}
+
+/// The `HPCON` a `STARTUPINFOEXW` carries, when it has one.
+pub(crate) fn startup_info_pseudo_console(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    startup_info_va: u64,
+) -> Option<u64> {
+    let list_va = startup_info_attribute_list(engine, startup_info_va)?;
+    let record_va = find_attribute(engine, list_va, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE)?;
+    read_u64(engine, record_va + RECORD_VALUE_VA).ok()
+}
+
+/// `lpAttributeList`, unless the block is a plain `STARTUPINFOW`.
+fn startup_info_attribute_list(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    startup_info_va: u64,
+) -> Option<u64> {
     if startup_info_va == 0 {
         return None;
     }
@@ -268,15 +296,11 @@ pub(crate) fn startup_info_handle_list(
     if cb < STARTUPINFOEX_CB {
         return None;
     }
-    let list_va = read_u64(engine, startup_info_va + STARTUPINFOEX_ATTRIBUTE_LIST).ok()?;
-    handle_list_from_attributes(engine, list_va)
+    read_u64(engine, startup_info_va + STARTUPINFOEX_ATTRIBUTE_LIST).ok()
 }
 
-/// The handle list stored in an initialized attribute list at `list_va`.
-pub(crate) fn handle_list_from_attributes(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    list_va: u64,
-) -> Option<Vec<u64>> {
+/// The record of `wanted` in the attribute list at `list_va`.
+fn find_attribute(engine: &mut dyn wie_cpu::CpuEngine, list_va: u64, wanted: u64) -> Option<u64> {
     if list_va == 0 {
         return None;
     }
@@ -284,38 +308,43 @@ pub(crate) fn handle_list_from_attributes(
     if !initialized {
         return None;
     }
-    for index in 0..used.min(capacity) {
-        let record_va = list_va + LIST_HEADER + index.saturating_mul(ATTRIBUTE_RECORD);
-        let attribute = read_u64(engine, record_va + RECORD_ATTRIBUTE).ok()?;
-        if attribute != PROC_THREAD_ATTRIBUTE_HANDLE_LIST {
-            continue;
-        }
-        let cb_size = read_u64(engine, record_va + RECORD_CB_SIZE)
-            .ok()?
-            .min(VALUE_MAX);
-        let inline_len = read_u64(engine, record_va + RECORD_INLINE_LEN)
-            .ok()?
-            .min(cb_size);
-        let value_va = read_u64(engine, record_va + RECORD_VALUE_VA).ok()?;
-        let mut value = vec![0_u8; usize::try_from(cb_size).unwrap_or(0)];
-        if inline_len >= cb_size {
-            engine
-                .mem_read(record_va + RECORD_INLINE, &mut value)
-                .ok()?;
-        } else if value_va != 0 {
-            engine.mem_read(value_va, &mut value).ok()?;
-        } else {
-            return None;
-        }
-        let (words, _remainder) = value.as_chunks::<8>();
-        let handles = words
-            .iter()
-            .map(|word| u64::from_le_bytes(*word))
-            .filter(|handle| *handle != 0)
-            .collect();
-        return Some(handles);
+    (0..used.min(capacity))
+        .map(|index| list_va + LIST_HEADER + index.saturating_mul(ATTRIBUTE_RECORD))
+        .find(|&record_va| {
+            read_u64(engine, record_va + RECORD_ATTRIBUTE).is_ok_and(|found| found == wanted)
+        })
+}
+
+/// The handle list stored in an initialized attribute list at `list_va`.
+pub(crate) fn handle_list_from_attributes(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    list_va: u64,
+) -> Option<Vec<u64>> {
+    let record_va = find_attribute(engine, list_va, PROC_THREAD_ATTRIBUTE_HANDLE_LIST)?;
+    let cb_size = read_u64(engine, record_va + RECORD_CB_SIZE)
+        .ok()?
+        .min(VALUE_MAX);
+    let inline_len = read_u64(engine, record_va + RECORD_INLINE_LEN)
+        .ok()?
+        .min(cb_size);
+    let value_va = read_u64(engine, record_va + RECORD_VALUE_VA).ok()?;
+    let mut value = vec![0_u8; usize::try_from(cb_size).unwrap_or(0)];
+    if inline_len >= cb_size {
+        engine
+            .mem_read(record_va + RECORD_INLINE, &mut value)
+            .ok()?;
+    } else if value_va != 0 {
+        engine.mem_read(value_va, &mut value).ok()?;
+    } else {
+        return None;
     }
-    None
+    let (words, _remainder) = value.as_chunks::<8>();
+    let handles = words
+        .iter()
+        .map(|word| u64::from_le_bytes(*word))
+        .filter(|handle| *handle != 0)
+        .collect();
+    Some(handles)
 }
 
 #[cfg(test)]
