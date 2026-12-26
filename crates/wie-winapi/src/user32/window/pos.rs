@@ -10,7 +10,7 @@ use super::class::{find_window, find_window_mut};
 use crate::OuterReturn;
 use crate::capability::PresentAccess;
 use crate::guest_layout::WinWindowPos;
-use crate::present::HostShow;
+use crate::present::{HostShow, peer_windows};
 use crate::state::WindowFlags;
 use crate::user32::wm::WinMsg;
 use crate::user32::{
@@ -35,6 +35,64 @@ pub(super) const SWP_FRAMECHANGED: u32 = 0x0020;
 /// Marks a `WM_SIZE` / `WM_MOVE` the host queued for its native window. `wParam`
 /// is at most a 32-bit value for these, so the bit cannot be a guest's own.
 pub const HOST_GEOMETRY_WPARAM: u64 = 1 << 32;
+
+/// What another process asked of a window with `SetWindowPos`, `ShowWindow` and
+/// `SetForegroundWindow`: only the thread that owns it can do it. Past the 16-bit
+/// range of Windows messages, so a guest cannot mean one of its own.
+const WM_PEER_POSITION: u32 = 0xFFFF_0001;
+const WM_PEER_SHOW: u32 = 0xFFFF_0002;
+const WM_PEER_ACTIVATE: u32 = 0xFFFF_0003;
+
+/// Ask the process that owns `window` to place it; `false` when none does.
+pub(super) fn place_foreign_window(
+    window: u64,
+    caller: u32,
+    (x, y, width, height): (i32, i32, i32, i32),
+    flags: u32,
+) -> bool {
+    let rect = pack(x, y) | (pack(width, height) << 32);
+    peer_windows::post(window, caller, WM_PEER_POSITION, u64::from(flags), rect)
+}
+
+/// `ShowWindow` on another process's window; `false` when it is not one.
+pub(super) fn show_foreign_window(window: u64, caller: u32, command: u64) -> bool {
+    peer_windows::post(window, caller, WM_PEER_SHOW, command, 0)
+}
+
+/// `SetForegroundWindow` on another process's window; `false` when it is not one.
+pub(super) fn activate_foreign_window(window: u64, caller: u32) -> bool {
+    peer_windows::post(window, caller, WM_PEER_ACTIVATE, 0, 0)
+}
+
+/// Dispatch of a request another process queued. `None` when `message` is not
+/// one, else the callback it owes the guest, if any.
+pub(crate) fn peer_request(
+    state: &mut WinApiState,
+    engine: &mut dyn wie_cpu::CpuEngine,
+    window_handle: u64,
+    message: u32,
+    word_parameter: u64,
+    long_parameter: u64,
+) -> Result<Option<Option<WinApiControlSignal>>> {
+    let done = OuterReturn::Fixed(0);
+    let request = match message {
+        WM_PEER_POSITION => {
+            let half = |shift: u32| i32::from((long_parameter >> shift) as i16);
+            // The stacking order is the host's, which keeps an owned window
+            // above its owner.
+            let flags = word_parameter as u32 | SWP_NOZORDER;
+            let rect = (half(0), half(16), half(32), half(48));
+            super::geom_ops::place_window(state, engine, window_handle, 0, rect, flags, done)?
+        }
+        WM_PEER_SHOW => super::show_window(state, engine, window_handle, word_parameter, 0)?,
+        WM_PEER_ACTIVATE => {
+            let _known = super::mgr::activate_window(state, window_handle)?;
+            None
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(request.map(Into::into)))
+}
 
 /// Guest `WINDOWPOS` / `NCCALCSIZE_PARAMS` buffers, used in turn. The struct only has to outlive its
 /// own message, and nesting (a `SetWindowPos` inside `WM_WINDOWPOSCHANGED`)

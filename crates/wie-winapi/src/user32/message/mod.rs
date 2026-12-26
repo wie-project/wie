@@ -189,11 +189,18 @@ pub fn handle_post_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
             word_parameter,
             long_parameter,
         )?;
+        return ctx.finish(1);
     }
 
-    let return_value = u64::from(valid_window);
-
-    ctx.finish(return_value)
+    let caller = state.process.process_id;
+    let posted = crate::present::peer_windows::post(
+        window_handle,
+        caller,
+        message,
+        word_parameter,
+        long_parameter,
+    );
+    ctx.finish(u64::from(posted))
 }
 /// Handles `USER32.dll!SendMessageA`.
 pub fn handle_send_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -790,6 +797,17 @@ pub fn handle_dispatch_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         "DispatchMessage"
     );
 
+    if let Some(signal) = super::window::peer_request(
+        state,
+        engine,
+        window_handle,
+        message,
+        word_parameter,
+        long_parameter,
+    )? {
+        return signal.map_or_else(|| ctx.finish(0), |signal| Err(signal.into()));
+    }
+
     let mut word_parameter = word_parameter;
     if word_parameter == super::window::HOST_GEOMETRY_WPARAM {
         let signal = if message == WinMsg::WM_SIZE.as_u32() {
@@ -1237,5 +1255,117 @@ mod tests {
             frame.pixels.iter().all(|&px| px == 0x0000_0000),
             "a black-brush window is legitimately black"
         );
+    }
+
+    /// Every window is visited until the guest stops, and its parameter arrives
+    /// whole: programs pass a pointer.
+    #[test]
+    fn enum_windows_visits_each_window_until_told_to_stop() {
+        const PARAMETER: u64 = 0x1_2345_6789;
+        const CALLBACK: u64 = 0x7100_0000;
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let first = push_brush_window(&mut state, "EnumFirst", 6, 8, 8);
+        let second = push_brush_window(&mut state, "EnumSecond", 6, 8, 8);
+        for sees_all in [true, false] {
+            write_regs(&mut engine, CALLBACK, PARAMETER, 0, 0);
+            let mut ctx = HandlerContext::new(&mut engine, test_env(), &mut state);
+            let signal = crate::user32::enum_caret::handle_enum_windows(&mut ctx)
+                .expect_err("calls the guest")
+                .downcast()
+                .expect("a control signal");
+            let crate::WinApiControlSignal::EnumerationCallbackRequested {
+                request,
+                enumeration_id,
+            } = signal
+            else {
+                panic!("not an enumeration: {signal:?}");
+            };
+            assert_eq!(
+                (request.window_handle, request.word_parameter),
+                (first, PARAMETER)
+            );
+            let mut answer = |state: &mut WinApiState, wanted: u64| {
+                crate::gdi32::enumerate::continue_enumeration(
+                    &mut engine,
+                    state,
+                    enumeration_id,
+                    wanted,
+                )
+                .expect("continues")
+            };
+            if sees_all {
+                let next = answer(&mut state, 1).expect("the second window");
+                assert_eq!(
+                    (next.window_handle, next.word_parameter),
+                    (second, PARAMETER)
+                );
+                assert_eq!(answer(&mut state, 1), None, "no third one");
+            } else {
+                assert_eq!(answer(&mut state, 0), None, "the guest stopped");
+            }
+            assert_eq!(answer(&mut state, 1), None, "and it is forgotten");
+        }
+    }
+
+    /// An editor finds the window of the game it started, reads its owner and
+    /// places it; the game's own thread does the work.
+    #[test]
+    fn a_window_of_another_process_can_be_found_and_placed() {
+        use crate::present::peer_windows;
+        let mut engine = test_engine();
+        let mut editor = test_state();
+        let mut game = test_state();
+        game.process.process_id = editor.process.process_id + 1;
+        let editor_window = push_brush_window(&mut editor, "Editor", 6, 64, 64);
+        game.window_state().next_window_handle = Hwnd::from(editor_window + 0x1000);
+        let window = push_brush_window(&mut game, "Game", 6, 8, 8);
+        crate::user32::set_window_long_ptr_value(
+            window,
+            crate::user32::GWLP_HWNDPARENT,
+            editor_window,
+            &mut game,
+            "test",
+        )
+        .expect("owner");
+        game.sync_window_mirror();
+
+        let caller = editor.process.process_id;
+        assert_eq!(peer_windows::foreign_top_levels(caller), [window]);
+        assert_eq!(
+            peer_windows::owner_across_processes(window),
+            Some(editor_window)
+        );
+        assert_eq!(peer_windows::owner_across_processes(editor_window), None);
+
+        // SetWindowPos(window, 0, -5, 20, 300, 200, SWP_NOACTIVATE).
+        write_regs(&mut engine, window, 0, (-5_i32) as u32 as u64, 20);
+        for (index, value) in [300_u64, 200, 0x10].into_iter().enumerate() {
+            let slot = STACK_TOP + 0x28 + 8 * index as u64;
+            engine.mem_write(slot, &value.to_le_bytes()).expect("args");
+        }
+        let mut ctx = HandlerContext::new(&mut engine, test_env(), &mut editor);
+        let placed = crate::user32::window::handle_set_window_pos(&mut ctx).expect("placed");
+        assert_eq!(placed.return_value, 1);
+
+        let tid = game.window_owner_tid(Hwnd::from(window)).expect("owner");
+        let asked = game.lock_message_queue().queues.messages(tid)[0].clone();
+        let signal = crate::user32::window::peer_request(
+            &mut game,
+            &mut engine,
+            asked.window_handle.as_u64(),
+            asked.message,
+            asked.word_parameter,
+            asked.long_parameter,
+        )
+        .expect("dispatches");
+        assert!(signal.is_some(), "it is a request between processes");
+        let record = find_window_mut(&mut game, window).expect("window");
+        assert_eq!(
+            (record.x, record.y, record.width, record.height),
+            (-5, 20, 300, 200)
+        );
+        peer_windows::forget_process(caller + 1);
+        assert!(peer_windows::foreign_top_levels(caller).is_empty());
     }
 }
