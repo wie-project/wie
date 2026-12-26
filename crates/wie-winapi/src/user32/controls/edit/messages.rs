@@ -609,7 +609,7 @@ fn edit_can_run(state: &mut WinApiState, hwnd: u64, message: WinMsg) -> bool {
     match message {
         WinMsg::WM_COPY => selected,
         WinMsg::WM_CUT | WinMsg::WM_CLEAR => selected && !read_only,
-        WinMsg::WM_PASTE => !read_only && state.clipboard().text().is_some(),
+        WinMsg::WM_PASTE => !read_only && crate::clipboard::has_text(state),
         WinMsg::WM_UNDO => !read_only && edit_can_undo(state, hwnd),
         _ => edit_text(state, hwnd).is_some_and(|text| !text.is_empty()),
     }
@@ -623,7 +623,7 @@ pub(super) fn edit_copy(state: &mut WinApiState, hwnd: u64) -> bool {
     if selected.is_empty() {
         return false;
     }
-    state.clipboard().set_text(selected);
+    crate::clipboard::copy_text(state, &selected);
     true
 }
 
@@ -640,7 +640,7 @@ pub(super) fn edit_cut(state: &mut WinApiState, hwnd: u64) -> bool {
 /// EDIT: WM_PASTE — insert the clipboard text at the caret, replacing the
 /// selection (honoring the limit). An empty clipboard is a no-op.
 pub(super) fn edit_paste(state: &mut WinApiState, hwnd: u64) -> bool {
-    let Some(clipboard_text) = state.clipboard().text().map(str::to_owned) else {
+    let Some(clipboard_text) = crate::clipboard::text_to_paste(state) else {
         return false;
     };
     if clipboard_text.is_empty() {
@@ -649,18 +649,13 @@ pub(super) fn edit_paste(state: &mut WinApiState, hwnd: u64) -> bool {
     edit_replace_selection_with(state, hwnd, &clipboard_text)
 }
 
-/// EDIT: WM_CLEAR — delete the selection WITHOUT writing it to the clipboard.
-///
-/// Like Windows' edit control, the clipboard is EMPTIED (the deleted text is
-/// never placed on it — that is what distinguishes CLEAR from CUT), so
-/// `IsClipboardFormatAvailable(CF_TEXT)` goes false. No-op with an empty
-/// selection (the clipboard is untouched then).
+/// EDIT: WM_CLEAR — delete the selection; the clipboard keeps what it holds. No-op
+/// with an empty selection.
 pub(super) fn edit_clear(state: &mut WinApiState, hwnd: u64) -> bool {
     let (sel_start, sel_end) = edit_get_selection(state, hwnd);
     if sel_start == sel_end {
         return false;
     }
-    state.clipboard().clear();
     edit_delete_at_caret(state, hwnd)
 }
 /// EDIT: WM_VSCROLL — apply one vertical scroll-bar request. `code` is the

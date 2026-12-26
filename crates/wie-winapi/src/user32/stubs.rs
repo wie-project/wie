@@ -255,28 +255,6 @@ pub fn handle_enum_display_settings_a(ctx: &mut HandlerContext<'_>) -> Result<Wi
         .context("failed to write DEVMODEA")?;
     ctx.finish(1)
 }
-/// Handles `USER32.dll!AddClipboardFormatListener` — success, and nothing is
-/// ever posted back.
-///
-/// A listener window receives `WM_CLIPBOARDUPDATE`; WIE's clipboard has a
-/// single owner and no cross-process writer, so the notification never exists to
-/// send. Reporting the registration is what lets a guest that waits for the
-/// first update at least start.
-pub fn handle_add_clipboard_format_listener(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    let _hwnd = ctx.engine.read_rcx()?;
-    ctx.finish(1)
-}
-
-/// Handles `USER32.dll!RemoveClipboardFormatListener` — success, symmetric
-/// with [`handle_add_clipboard_format_listener`].
-pub fn handle_remove_clipboard_format_listener(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    let _hwnd = ctx.engine.read_rcx()?;
-    ctx.finish(1)
-}
 /// Handles `USER32.dll!FlashWindowEx` — no-op success.
 pub fn handle_flash_window_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _flash_info = ctx.engine.read_rcx()?;
@@ -366,12 +344,6 @@ pub fn handle_get_class_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     } else {
         u64::from(record.atom)
     })
-}
-/// Handles `USER32.dll!GetClipboardSequenceNumber` — no clipboard changes.
-pub fn handle_get_clipboard_sequence_number(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    ctx.finish(0)
 }
 /// Handles `USER32.dll!GetDoubleClickTime` — the Windows default (500 ms).
 pub fn handle_get_double_click_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
