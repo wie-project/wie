@@ -175,7 +175,7 @@ pub enum DllId {
     Pthread,
     Gdi,
     Present,
-    /// The process clipboard: the CF_TEXT mirror plus the full format store.
+    /// The process clipboard: its formats and who has it open.
     Clipboard,
     /// The host-side registry hive (HKCU value storage; Task 5.1).
     Registry,
@@ -521,54 +521,6 @@ impl DllStateMap {
     }
 }
 
-/// The process clipboard.
-///
-/// The clipboard is process-global but MUTABLE (`WM_COPY`/`WM_CUT` write it,
-/// `WM_CLEAR` empties it), so it lives in a shared state slot — the
-/// [`DllStateMap`] — behind [`WinApiState::clipboard`], not an immutable
-/// process-wide `OnceLock`. macOS NSPasteboard integration is explicitly
-/// YAGNI for the notepad milestone: the host `String` satisfies the
-/// guest-visible contract (WM_COPY → WM_PASTE / `IsClipboardFormatAvailable`
-/// within the process) and cross-app paste can follow.
-///
-/// Two halves: `text` is the CF_TEXT mirror the edit control writes, and
-/// [`Self::store`] is the full USER32 format store (registered formats, raw
-/// payloads, OpenClipboard control state).
-#[derive(Debug, Clone, Default)]
-pub struct ClipboardState {
-    text: Option<String>,
-    store: ClipboardStore,
-}
-
-impl ClipboardState {
-    /// The clipboard text, when the clipboard holds any (CF_TEXT-available).
-    #[must_use]
-    pub fn text(&self) -> Option<&str> {
-        self.text.as_deref()
-    }
-
-    /// Whether the clipboard holds text (`IsClipboardFormatAvailable`).
-    #[must_use]
-    pub fn has_text(&self) -> bool {
-        self.text.is_some()
-    }
-
-    /// Store text on the clipboard (`WM_CUT` / `WM_COPY`).
-    pub fn set_text(&mut self, text: String) {
-        self.text = Some(text);
-    }
-
-    /// Empty the clipboard (`WM_CLEAR` empties it like Windows' edit control).
-    pub fn clear(&mut self) {
-        self.text = None;
-    }
-
-    /// The format store behind the USER32 clipboard API family.
-    pub fn store(&mut self) -> &mut ClipboardStore {
-        &mut self.store
-    }
-}
-
 /// Guest-visible primary-display dimensions.
 ///
 /// The host window is created by winit in LOGICAL points on macOS (Retina),
@@ -907,10 +859,10 @@ impl WinApiState {
             .get_or_init::<present::PresentState>(DllId::Present)
     }
 
-    /// Mutable access to the process clipboard (CF_TEXT mirror + format store).
-    pub fn clipboard(&mut self) -> &mut ClipboardState {
+    /// Mutable access to the process clipboard.
+    pub fn clipboard(&mut self) -> &mut ClipboardStore {
         self.dll_states
-            .get_or_init::<ClipboardState>(DllId::Clipboard)
+            .get_or_init::<ClipboardStore>(DllId::Clipboard)
     }
 
     /// Mutable access to the DDEML handle tables (`user32.dll` `Dde*`).

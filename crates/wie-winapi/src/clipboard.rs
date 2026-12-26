@@ -1,40 +1,39 @@
 //! USER32 classic clipboard + the guest-side clipboard data store.
 //!
-//! The clipboard DATA lives in [`ClipboardStore`], a field of
-//! [`ClipboardState`](crate::state::ClipboardState) — the process clipboard
-//! slot. That store is authoritative for the classic USER32 API family below.
-//! Wine's own `ole32.dll` / `oleaut32.dll` run as guest PE code, so there is
-//! no builtin OLE clipboard lane sharing the store any more.
-//!
-//! macOS NSPasteboard bridging is a future lane: the store is purely
-//! guest-side, exactly like a single-process QClipboard that Qt widgets share
-//! — cross-app paste requires a host bridge that is out of scope here.
-//!
-//! # Dispatch note
-//!
-//! [`dispatch_clipboard`] is the string dispatch lane for the USER32 surface.
-//! It is NOT wired into `dispatch_winapi` yet: the only USER32 soft-dispatch
-//! entry (user32/mod.rs `dispatch_user32_extra`) and the dense `WinApiId`
-//! table are both frozen files, so a guest import of e.g.
-//! `user32.dll!SetClipboardData` currently stops with "unsupported WinAPI
-//! call". The handlers are reachable directly in tests; wiring the lane is a
-//! one-line addition to `dispatch_user32_extra` once that file is editable.
+//! The data lives in [`ClipboardStore`], one per process, and is shared with the
+//! Mac's clipboard through [`host`].
 
-use anyhow::{Context, Result};
+pub mod host;
+
+use anyhow::Result;
+use wie_cpu::CpuEngine;
 
 use foldhash::HashMap;
 use foldhash::HashMapExt;
 
 use crate::HandlerContext;
 use crate::WinApiHandlerResult;
+use crate::handles::Hwnd;
 use crate::state::WinApiState;
+use crate::user32::WinMsg;
 use crate::win64_args::{ArgReg, read_arg};
+use host::{ClipItem, ClipKind};
 
 /// `CF_TEXT` — plain ANSI text (winuser.h). The edit-control clipboard
 /// contract (`WM_COPY` → `WM_PASTE`) and the OLE round-trip micro both use it.
 pub const CF_TEXT: u32 = 1;
+/// `CF_OEMTEXT` — text in the console's code page.
+const CF_OEMTEXT: u32 = 7;
+/// `CF_DIB` — a packed device-independent bitmap.
+const CF_DIB: u32 = 8;
+/// `CF_HDROP` — a list of files.
+const CF_HDROP: u32 = 15;
+/// `CF_DIBV5` — [`CF_DIB`] with the longer header.
+const CF_DIBV5: u32 = 17;
 /// `CF_UNICODETEXT` — UTF-16LE text (winuser.h).
 pub const CF_UNICODETEXT: u32 = 13;
+/// The registered format every browser and word processor uses.
+const HTML_FORMAT: &str = "HTML Format";
 /// First registered-format id (`RegisterClipboardFormat` hands out 0xC000+).
 const FIRST_REGISTERED_FORMAT: u16 = 0xC000;
 
@@ -44,17 +43,12 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 /// `ERROR_OUTOFMEMORY` — GetClipboardData allocation failure.
 const ERROR_OUTOFMEMORY: u32 = 8;
 
-/// Cap for reading an HGLOBAL payload that is not a live heap block (a static
-/// guest buffer): a text format is NUL-scanned, raw formats fall back to this.
-const HGLOBAL_READ_CAP: usize = 64 * 1024;
+/// Cap for reading an HGLOBAL payload that is not a live heap block: a static
+/// guest buffer has no size.
+const HGLOBAL_READ_CAP: u64 = 64 * 1024;
 
-/// The guest-side clipboard: registered-format registry + CF_* data +
-/// OpenClipboard control state.
-///
-/// Lives inside [`ClipboardState`](crate::state::ClipboardState) (see the
-/// module header); that struct's text slot stays as the edit-control mirror
-/// (WM_COPY writes only that slot), so the two are kept in sync at the handler
-/// boundary.
+/// The process clipboard: registered-format registry, the data by format and who
+/// has it open.
 #[derive(Debug, Clone)]
 pub struct ClipboardStore {
     /// Registered format names (ASCII-lowercased) → registered id.
@@ -71,7 +65,21 @@ pub struct ClipboardStore {
     /// Whether the clipboard is currently open (OpenClipboard … CloseClipboard).
     open: bool,
     /// The window that opened the clipboard (`OpenClipboard(hwnd)`).
+    opener: u64,
+    /// The window that emptied it last: it renders the promised formats.
     owner: u64,
+    /// Formats the guest promised (`SetClipboardData` without data).
+    promised: Vec<u32>,
+    /// Formats the Mac's clipboard has and nobody has read yet.
+    offered: Vec<(u32, ClipKind)>,
+    /// The Mac's change count this content belongs to.
+    host_count: Option<i64>,
+    /// The guest changed the content since it last went to the Mac.
+    changed: bool,
+    /// `GetClipboardSequenceNumber`.
+    sequence: u32,
+    /// Windows that asked for `WM_CLIPBOARDUPDATE`.
+    listeners: Vec<u64>,
 }
 
 impl Default for ClipboardStore {
@@ -82,7 +90,14 @@ impl Default for ClipboardStore {
             next_registered_id: FIRST_REGISTERED_FORMAT,
             formats: HashMap::new(),
             open: false,
+            opener: 0,
             owner: 0,
+            promised: Vec::new(),
+            offered: Vec::new(),
+            host_count: None,
+            changed: false,
+            sequence: 1,
+            listeners: Vec::new(),
         }
     }
 }
@@ -130,7 +145,7 @@ impl ClipboardStore {
             return false;
         }
         self.open = true;
-        self.owner = hwnd;
+        self.opener = hwnd;
         true
     }
 
@@ -141,7 +156,7 @@ impl ClipboardStore {
             return false;
         }
         self.open = false;
-        self.owner = 0;
+        self.opener = 0;
         true
     }
 
@@ -153,7 +168,14 @@ impl ClipboardStore {
 
     /// Store `bytes` under `format` (replacing any previous payload).
     pub fn set_data(&mut self, format: u32, bytes: Vec<u8>) {
+        self.promised.retain(|&promised| promised != format);
         self.formats.insert(format, bytes);
+        self.touch();
+    }
+
+    fn touch(&mut self) {
+        self.changed = true;
+        self.sequence = self.sequence.wrapping_add(1);
     }
 
     /// The payload stored under `format`, if any.
@@ -162,56 +184,232 @@ impl ClipboardStore {
         self.formats.get(&format).map(Vec::as_slice)
     }
 
-    /// Whether any payload is stored under `format`.
+    /// Whether `format` can be had, read or not. Text in any encoding counts for
+    /// the others, as Windows converts between them.
     #[must_use]
     pub fn has_format(&self, format: u32) -> bool {
-        self.formats.contains_key(&format)
-    }
-
-    /// Remove one format's payload (registered names survive).
-    pub fn remove_format(&mut self, format: u32) {
-        self.formats.remove(&format);
+        let held = |format: u32| {
+            self.formats.contains_key(&format)
+                || self.promised.contains(&format)
+                || self.offered.iter().any(|&(offered, _)| offered == format)
+        };
+        held(format) || (is_text(format) && TEXT_FORMATS.into_iter().any(held))
     }
 
     /// `EmptyClipboard`: clear every payload; the format-name registry keeps
     /// its ids.
     pub fn clear_data(&mut self) {
         self.formats.clear();
+        self.promised.clear();
+        self.offered.clear();
+        self.touch();
     }
 
-    /// The stored formats in ascending id order — the `EnumClipboardFormats`
-    /// iteration order (0 → first, else next-greater, 0 at the end).
-    #[must_use]
-    pub fn formats_sorted(&self) -> Vec<u32> {
-        let mut formats: Vec<u32> = self.formats.keys().copied().collect();
-        formats.sort_unstable();
-        formats
-    }
-
-    /// The format that follows `format` in enumeration order (0 = start).
+    /// The format that follows `format` in `EnumClipboardFormats` (0 = start);
+    /// 0 at the end.
     #[must_use]
     pub fn next_format(&self, format: u32) -> u32 {
-        self.formats_sorted()
-            .into_iter()
-            .find(|&candidate| candidate > format)
+        let held = self.formats.keys().chain(&self.promised).copied();
+        held.chain(self.offered.iter().map(|&(offered, _)| offered))
+            .chain(TEXT_FORMATS)
+            .filter(|&next| next > format && self.has_format(next))
+            .min()
             .unwrap_or(0)
+    }
+
+    /// The text, from whichever text format is there.
+    #[must_use]
+    pub fn text(&self) -> Option<String> {
+        if let Some(bytes) = self.data(CF_UNICODETEXT) {
+            let units = bytes.as_chunks::<2>().0.iter();
+            let units: Vec<u16> = units
+                .map(|pair| u16::from_le_bytes(*pair))
+                .take_while(|&unit| unit != 0)
+                .collect();
+            return Some(String::from_utf16_lossy(&units));
+        }
+        let bytes = self.data(CF_TEXT).or_else(|| self.data(CF_OEMTEXT))?;
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        Some(crate::guest_string::decode_ansi_lossy(
+            bytes.get(..end).unwrap_or_default(),
+        ))
     }
 }
 
+const TEXT_FORMATS: [u32; 3] = [CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT];
+
+fn is_text(format: u32) -> bool {
+    TEXT_FORMATS.contains(&format)
+}
+
+fn unicode_text(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+/// Take note of what other programs of the Mac copied. Not while the guest has
+/// the clipboard open: it may be half way through writing to it.
+pub(crate) fn follow_host(state: &mut WinApiState) {
+    let Some(host) = host::host() else {
+        return;
+    };
+    let store = state.clipboard();
+    let count = host.change_count();
+    if store.open || store.host_count == Some(count) {
+        return;
+    }
+    store.clear_data();
+    store.owner = 0;
+    store.host_count = Some(count);
+    store.changed = false;
+    for kind in host.kinds() {
+        let format = match kind {
+            ClipKind::Text => CF_UNICODETEXT,
+            ClipKind::Html => u32::from(store.register_format(HTML_FORMAT)),
+            ClipKind::Image => CF_DIB,
+            ClipKind::Files => CF_HDROP,
+        };
+        store.offered.push((format, kind));
+    }
+    tell_listeners(state);
+}
+
+/// The guest finished changing the clipboard: the Mac gets what it can hold.
+fn share(state: &mut WinApiState) {
+    if !std::mem::take(&mut state.clipboard().changed) {
+        return;
+    }
+    if let Some(host) = host::host() {
+        let items = shared_items(state);
+        state.clipboard().host_count = Some(host.write(items));
+    }
+    tell_listeners(state);
+}
+
+fn shared_items(state: &mut WinApiState) -> Vec<ClipItem> {
+    let volumes = state.volumes().clone();
+    let store = state.clipboard();
+    let html = store.registered_format_id(HTML_FORMAT).map(u32::from);
+    let html = html.and_then(|format| host::from_cf_html(store.data(format)?));
+    let image = store.data(CF_DIB).or_else(|| store.data(CF_DIBV5));
+    let files = store.data(CF_HDROP).map(|block| {
+        let files = crate::user32::files_of_drop(block).into_iter();
+        files
+            .filter_map(|file| crate::vfs::volume::guest_path_to_host(&volumes, &file))
+            .map(|map| map.host)
+            .collect::<Vec<_>>()
+    });
+    [
+        store.text().map(|text| ClipItem::Text(host::to_lf(&text))),
+        html.map(ClipItem::Html),
+        image.map(|dib| ClipItem::Image(dib.to_vec())),
+        files.filter(|files| !files.is_empty()).map(ClipItem::Files),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn tell_listeners(state: &mut WinApiState) {
+    for window in state.clipboard().listeners.clone() {
+        let message = WinMsg::WM_CLIPBOARDUPDATE.as_u32();
+        // A listener that is gone is not told.
+        drop(state.post_message(Hwnd::from(window), message, 0, 0));
+    }
+}
+
+/// `WM_COPY` in an edit control.
+pub(crate) fn copy_text(state: &mut WinApiState, text: &str) {
+    let store = state.clipboard();
+    store.clear_data();
+    store.set_data(CF_UNICODETEXT, unicode_text(&host::to_crlf(text)));
+    share(state);
+}
+
+/// `WM_PASTE` in an edit control: the text with `\n` line ends.
+pub(crate) fn text_to_paste(state: &mut WinApiState) -> Option<String> {
+    follow_host(state);
+    drop(clipboard_format_bytes(state, CF_UNICODETEXT)?);
+    state.clipboard().text().map(|text| host::to_lf(&text))
+}
+
+/// Whether there is text to paste.
+pub(crate) fn has_text(state: &mut WinApiState) -> bool {
+    follow_host(state);
+    state.clipboard().has_format(CF_UNICODETEXT)
+}
+
 /// Handles `USER32.dll!IsClipboardFormatAvailable`.
-///
-/// Win64 ABI: `rcx` = the clipboard format. Returns TRUE when the clipboard
-/// store holds `fmt`, or when `fmt` is `CF_TEXT` and the legacy edit-control
-/// mirror holds text (WM_COPY writes that slot).
 pub fn handle_is_clipboard_format_available(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let format = read_arg(engine, ArgReg::Rcx, "IsClipboardFormatAvailable")?;
-    let format = u32::try_from(format & 0xffff_ffff).unwrap_or(0);
-    let stored = { ctx.state.clipboard().store().has_format(format) };
-    let legacy_text = format == CF_TEXT && ctx.state.clipboard().has_text();
-    ctx.finish(u64::from(stored || legacy_text))
+    let format = read_format(ctx, "IsClipboardFormatAvailable")?;
+    follow_host(ctx.state);
+    let available = ctx.state.clipboard().has_format(format);
+    ctx.finish(u64::from(available))
+}
+
+fn read_format(ctx: &mut HandlerContext<'_>, api_name: &str) -> Result<u32> {
+    let format = read_arg(ctx.engine, ArgReg::Rcx, api_name)?;
+    Ok(u32::try_from(format & 0xffff_ffff).unwrap_or(0))
+}
+
+/// Handles `USER32.dll!CountClipboardFormats`.
+pub fn handle_count_clipboard_formats(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    follow_host(ctx.state);
+    let store = ctx.state.clipboard();
+    let formats = std::iter::successors(Some(store.next_format(0)), |&format| {
+        Some(store.next_format(format))
+    });
+    let count = formats.take_while(|&format| format != 0).count();
+    ctx.finish(u64::try_from(count).unwrap_or(0))
+}
+
+/// Handles `USER32.dll!GetClipboardSequenceNumber`.
+pub fn handle_get_clipboard_sequence_number(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    follow_host(ctx.state);
+    let sequence = ctx.state.clipboard().sequence;
+    ctx.finish(u64::from(sequence))
+}
+
+/// Handles `USER32.dll!GetClipboardOwner`: 0 when the content is the Mac's.
+pub fn handle_get_clipboard_owner(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    follow_host(ctx.state);
+    let owner = ctx.state.clipboard().owner;
+    ctx.finish(owner)
+}
+
+/// Handles `USER32.dll!GetOpenClipboardWindow`.
+pub fn handle_get_open_clipboard_window(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let opener = ctx.state.clipboard().opener;
+    ctx.finish(opener)
+}
+
+/// Handles `USER32.dll!AddClipboardFormatListener`.
+pub fn handle_add_clipboard_format_listener(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let window = read_arg(ctx.engine, ArgReg::Rcx, "AddClipboardFormatListener")?;
+    let listeners = &mut ctx.state.clipboard().listeners;
+    if !listeners.contains(&window) {
+        listeners.push(window);
+    }
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!RemoveClipboardFormatListener`.
+pub fn handle_remove_clipboard_format_listener(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let window = read_arg(ctx.engine, ArgReg::Rcx, "RemoveClipboardFormatListener")?;
+    ctx.state.clipboard().listeners.retain(|&it| it != window);
+    ctx.finish(1)
 }
 
 /// Handles `USER32.dll!RegisterClipboardFormatW`.
@@ -248,7 +446,7 @@ fn register_format_name(ctx: &mut HandlerContext<'_>, name: &str) -> u16 {
     if name.is_empty() {
         return 0;
     }
-    ctx.state.clipboard().store().register_format(name)
+    ctx.state.clipboard().register_format(name)
 }
 
 /// `GetClipboardFormatNameA/W` argument decode + name lookup.
@@ -272,7 +470,6 @@ fn clipboard_format_name(
     } else {
         ctx.state
             .clipboard()
-            .store()
             .registered_format_name(id)
             .map(str::to_owned)
     };
@@ -322,7 +519,8 @@ pub fn handle_get_clipboard_format_name_a(
 pub fn handle_open_clipboard(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let hwnd = read_arg(engine, ArgReg::Rcx, "OpenClipboard")?;
-    let opened = ctx.state.clipboard().store().open_with(hwnd);
+    follow_host(ctx.state);
+    let opened = ctx.state.clipboard().open_with(hwnd);
     if !opened {
         ctx.state.process.last_error = ERROR_ACCESS_DENIED;
     }
@@ -332,8 +530,21 @@ pub fn handle_open_clipboard(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 /// Handles `USER32.dll!CloseClipboard`.
 ///
 /// Returns TRUE; FALSE + `ERROR_ACCESS_DENIED` when the clipboard was not open.
+/// What the guest promised for the Mac's clipboard is rendered first: another
+/// program may ask for it when the guest is gone.
 pub fn handle_close_clipboard(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let closed = ctx.state.clipboard().store().close();
+    let store = ctx.state.clipboard();
+    if store.changed && host::host().is_some() {
+        let html = store.registered_format_id(HTML_FORMAT).map(u32::from);
+        let wanted = [Some(CF_UNICODETEXT), html, Some(CF_DIB), Some(CF_HDROP)];
+        for format in wanted.into_iter().flatten() {
+            render_promised(ctx, format)?;
+        }
+    }
+    let closed = ctx.state.clipboard().close();
+    if closed {
+        share(ctx.state);
+    }
     if !closed {
         ctx.state.process.last_error = ERROR_ACCESS_DENIED;
     }
@@ -343,16 +554,40 @@ pub fn handle_close_clipboard(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 /// Handles `USER32.dll!EmptyClipboard`.
 ///
 /// Clears every stored payload (registered format names keep their ids) and
-/// the legacy text mirror. FALSE + `ERROR_ACCESS_DENIED` when not open.
+/// makes the window that opened the clipboard its owner. FALSE +
+/// `ERROR_ACCESS_DENIED` when not open.
 pub fn handle_empty_clipboard(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let open = ctx.state.clipboard().store().is_open();
+    let open = ctx.state.clipboard().is_open();
     if !open {
         ctx.state.process.last_error = ERROR_ACCESS_DENIED;
         return ctx.finish(0);
     }
-    ctx.state.clipboard().store().clear_data();
-    ctx.state.clipboard().clear();
+    let store = ctx.state.clipboard();
+    store.clear_data();
+    store.owner = store.opener;
     ctx.finish(1)
+}
+
+/// Have the clipboard's owner put a format there that it promised.
+///
+/// # Errors
+///
+/// The request to send it `WM_RENDERFORMAT`: the API call starts over after it.
+fn render_promised(ctx: &mut HandlerContext<'_>, format: u32) -> Result<()> {
+    let store = ctx.state.clipboard();
+    let Some(at) = store.promised.iter().position(|&it| it == format) else {
+        return Ok(());
+    };
+    // Asked for once: an owner that does not answer has broken its promise.
+    let _ = store.promised.swap_remove(at);
+    let owner = store.owner;
+    let message = WinMsg::WM_RENDERFORMAT.as_u32();
+    let parameters = (u64::from(format), 0);
+    match crate::user32::call_window_then_again(ctx.engine, ctx.state, owner, message, parameters)?
+    {
+        Some(request) => Err(crate::WinApiControlSignal::GuestCallbackRequested { request }.into()),
+        None => Ok(()),
+    }
 }
 
 /// Handles `USER32.dll!SetClipboardData`.
@@ -360,23 +595,29 @@ pub fn handle_empty_clipboard(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 /// Win64 ABI: `rcx` = `UINT uFormat`, `rdx` = `HANDLE hMem`. Reads the payload
 /// from the guest heap block (or, for text formats, a NUL-scanned static
 /// buffer), stores it under `uFormat`, and returns `hMem` — NULL with
-/// `ERROR_ACCESS_DENIED` when the clipboard is not open.
+/// `ERROR_ACCESS_DENIED` when the clipboard is not open. Without `hMem` the
+/// window promises the format, and renders it when it is asked for.
 pub fn handle_set_clipboard_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let format = read_arg(engine, ArgReg::Rcx, "SetClipboardData")?;
     let hmem = read_arg(engine, ArgReg::Rdx, "SetClipboardData")?;
     let format = u32::try_from(format & 0xffff_ffff).unwrap_or(0);
 
-    let open = ctx.state.clipboard().store().is_open();
+    let open = ctx.state.clipboard().is_open();
     if !open {
         ctx.state.process.last_error = ERROR_ACCESS_DENIED;
         return ctx.finish(0);
     }
     if hmem == 0 {
+        let store = ctx.state.clipboard();
+        if !store.promised.contains(&format) {
+            store.promised.push(format);
+        }
+        store.touch();
         return ctx.finish(0);
     }
-    let bytes = read_hglobal_bytes(engine, ctx.state, hmem, format)?;
-    store_clipboard_format_bytes(ctx.state, format, bytes);
+    let bytes = read_hglobal_bytes(engine, ctx.state, hmem, format);
+    ctx.state.clipboard().set_data(format, bytes);
     ctx.finish(hmem)
 }
 
@@ -386,19 +627,23 @@ pub fn handle_set_clipboard_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
 /// stored bytes and returns its VA (the HGLOBAL), or NULL when the format is
 /// absent / the clipboard is not open (`ERROR_ACCESS_DENIED`).
 pub fn handle_get_clipboard_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let format = read_arg(engine, ArgReg::Rcx, "GetClipboardData")?;
-    let format = u32::try_from(format & 0xffff_ffff).unwrap_or(0);
+    let format = read_format(ctx, "GetClipboardData")?;
 
-    let open = ctx.state.clipboard().store().is_open();
+    let open = ctx.state.clipboard().is_open();
     if !open {
         ctx.state.process.last_error = ERROR_ACCESS_DENIED;
         return ctx.finish(0);
     }
+    render_promised(ctx, format)?;
+    if is_text(format) {
+        for other in TEXT_FORMATS {
+            render_promised(ctx, other)?;
+        }
+    }
     let Some(bytes) = clipboard_format_bytes(ctx.state, format) else {
         return ctx.finish(0);
     };
-    let va = crate::guest_heap::alloc_bytes(engine, ctx.state, &bytes)?;
+    let va = crate::guest_heap::alloc_bytes(ctx.engine, ctx.state, &bytes)?;
     if va == 0 {
         ctx.state.process.last_error = ERROR_OUTOFMEMORY;
     }
@@ -415,20 +660,16 @@ pub fn handle_enum_clipboard_formats(ctx: &mut HandlerContext<'_>) -> Result<Win
     let format = read_arg(engine, ArgReg::Rcx, "EnumClipboardFormats")?;
     let format = u32::try_from(format & 0xffff_ffff).unwrap_or(0);
 
-    let open = ctx.state.clipboard().store().is_open();
+    let open = ctx.state.clipboard().is_open();
     if !open {
         ctx.state.process.last_error = ERROR_ACCESS_DENIED;
         return ctx.finish(0);
     }
-    let next = ctx.state.clipboard().store().next_format(format);
+    let next = ctx.state.clipboard().next_format(format);
     ctx.finish(u64::from(next))
 }
 
-/// String dispatch lane for the USER32 classic-clipboard surface.
-///
-/// Currently reachable only from tests (see the module header for the
-/// routing note); once `dispatch_user32_extra` is editable, this is the
-/// one-call wiring point.
+/// The clipboard functions of `user32.dll` by name.
 pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandler> {
     let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
         "registerclipboardformatw" => handle_register_clipboard_format_w,
@@ -449,6 +690,18 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "getclipboarddata" => handle_get_clipboard_data,
 
+        "countclipboardformats" => handle_count_clipboard_formats,
+
+        "getclipboardsequencenumber" => handle_get_clipboard_sequence_number,
+
+        "getclipboardowner" => handle_get_clipboard_owner,
+
+        "getopenclipboardwindow" => handle_get_open_clipboard_window,
+
+        "addclipboardformatlistener" => handle_add_clipboard_format_listener,
+
+        "removeclipboardformatlistener" => handle_remove_clipboard_format_listener,
+
         "enumclipboardformats" => handle_enum_clipboard_formats,
 
         _ => return None,
@@ -456,123 +709,119 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
     Some(handler)
 }
 
-/// Read the bytes behind an HGLOBAL / hGlobal pointer.
-///
-/// Text formats (CF_TEXT / CF_UNICODETEXT) are NUL-scanned so a static guest
-/// buffer works; raw formats read the live heap block's allocated size, or
-/// fall back to a bounded NUL-scan for non-heap pointers.
-pub(crate) fn read_hglobal_bytes(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    state: &mut WinApiState,
+/// The bytes behind an `HGLOBAL`, which is a pointer to a block of the process
+/// heap or, for a careless guest, to a static buffer. Text ends at its NUL.
+fn read_hglobal_bytes(
+    engine: &mut dyn CpuEngine,
+    state: &WinApiState,
     hglobal: u64,
     format: u32,
-) -> Result<Vec<u8>> {
-    if hglobal == 0 {
-        return Ok(Vec::new());
+) -> Vec<u8> {
+    const PAGE: u64 = 0x1000;
+    let size = state
+        .heap_state
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .size_of(hglobal)
+        .unwrap_or(HGLOBAL_READ_CAP);
+    let end = hglobal.saturating_add(size);
+    let mut bytes = Vec::new();
+    let mut at = hglobal;
+    // Page by page, as only part of a static buffer's surroundings is mapped.
+    while at < end {
+        let next = end.min((at | (PAGE - 1)).saturating_add(1));
+        let mut page = vec![0_u8; usize::try_from(next.saturating_sub(at)).unwrap_or(0)];
+        if engine.mem_read(at, &mut page).is_err() {
+            break;
+        }
+        bytes.extend_from_slice(&page);
+        at = next;
     }
-    match format {
-        CF_TEXT => read_ansi_bytes_until_nul(engine, hglobal, HGLOBAL_READ_CAP),
+    let text = match format {
         CF_UNICODETEXT => {
-            // Lossy decode is fine for a text format; re-encode + NUL so the
-            // stored payload round-trips as a proper UTF-16 C string.
-            let text = crate::guest_string::read_utf16_lossy(engine, hglobal, 32 * 1024)?;
-            let mut bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            bytes.extend_from_slice(&0_u16.to_le_bytes());
-            Ok(bytes)
+            let units = bytes.as_chunks::<2>().0;
+            let end = units.iter().position(|unit| *unit == [0, 0]);
+            end.map(|end| end.saturating_add(1).saturating_mul(2))
         }
-        _ => {
-            if let Some(size) = state
-                .heap_state
-                .heap
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .size_of(hglobal)
-            {
-                let size = usize::try_from(size)
-                    .unwrap_or(HGLOBAL_READ_CAP)
-                    .min(HGLOBAL_READ_CAP);
-                let mut bytes = vec![0_u8; size];
-                engine.mem_read(hglobal, &mut bytes)?;
-                Ok(bytes)
-            } else {
-                read_ansi_bytes_until_nul(engine, hglobal, HGLOBAL_READ_CAP)
-            }
+        CF_TEXT | CF_OEMTEXT => {
+            let end = bytes.iter().position(|&byte| byte == 0);
+            end.map(|end| end.saturating_add(1))
         }
-    }
+        _ => None,
+    };
+    bytes.truncate(text.unwrap_or(bytes.len()));
+    bytes
 }
 
-/// The bytes the clipboard currently holds for `format` (store first, legacy
-/// text mirror second for CF_TEXT / CF_UNICODETEXT).
-pub(crate) fn clipboard_format_bytes(state: &mut WinApiState, format: u32) -> Option<Vec<u8>> {
-    let stored = state.clipboard().store().data(format).map(<[u8]>::to_vec);
-    if stored.is_some() {
-        return stored;
+/// The bytes of `format`, read from the Mac's clipboard or converted from another
+/// text format when that is where they are.
+fn clipboard_format_bytes(state: &mut WinApiState, format: u32) -> Option<Vec<u8>> {
+    let wanted = if is_text(format) && state.clipboard().data(format).is_none() {
+        CF_UNICODETEXT
+    } else {
+        format
+    };
+    let offered = &mut state.clipboard().offered;
+    if let Some(at) = offered.iter().position(|&(it, _)| it == wanted) {
+        let (_, kind) = offered.swap_remove(at);
+        let bytes = host::host()
+            .and_then(|host| host.read(kind))
+            .and_then(|item| guest_bytes(state, item));
+        if let Some(bytes) = bytes {
+            drop(state.clipboard().formats.insert(wanted, bytes));
+        }
+    }
+    let store = state.clipboard();
+    if let Some(bytes) = store.data(format) {
+        return Some(bytes.to_vec());
     }
     match format {
-        CF_TEXT => {
-            let text = state.clipboard().text()?;
-            let mut bytes = crate::guest_string::encode_cp1252(text);
+        CF_UNICODETEXT => Some(unicode_text(&store.text()?)),
+        CF_TEXT | CF_OEMTEXT => {
+            let mut bytes = crate::guest_string::encode_cp1252(&store.text()?);
             bytes.push(0);
-            Some(bytes)
-        }
-        CF_UNICODETEXT => {
-            let text = state.clipboard().text()?;
-            let mut bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            bytes.extend_from_slice(&0_u16.to_le_bytes());
             Some(bytes)
         }
         _ => None,
     }
 }
 
-/// Store `bytes` under `format`, mirroring text formats into the legacy
-/// edit-control clipboard slot (so WM_PASTE sees them).
-pub(crate) fn store_clipboard_format_bytes(state: &mut WinApiState, format: u32, bytes: Vec<u8>) {
-    state.clipboard().store().set_data(format, bytes.clone());
-    match format {
-        CF_TEXT => {
-            let text = crate::guest_string::decode_ansi_lossy(&bytes);
-            state.clipboard().set_text(text);
-        }
-        CF_UNICODETEXT => {
-            let units: Vec<u16> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| u16::from_le_bytes(*pair))
-                .take_while(|&unit| unit != 0)
+/// What the Mac had, as the block Windows programs expect.
+fn guest_bytes(state: &WinApiState, item: ClipItem) -> Option<Vec<u8>> {
+    match item {
+        ClipItem::Text(text) => Some(unicode_text(&host::to_crlf(&text))),
+        ClipItem::Html(html) => Some(host::to_cf_html(&html)),
+        ClipItem::Image(dib) => Some(dib),
+        ClipItem::Files(paths) => {
+            let volumes = state.volumes();
+            let paths = paths.iter();
+            let files: Vec<String> = paths
+                .filter_map(|path| crate::vfs::volume::host_path_to_guest(volumes, path))
                 .collect();
-            state.clipboard().set_text(String::from_utf16_lossy(&units));
+            (!files.is_empty()).then(|| crate::user32::drop_block(&files, (0, 0)))
         }
-        _ => {}
     }
 }
 
-/// Read up to `max` NUL-terminated bytes from guest memory (NUL included).
-fn read_ansi_bytes_until_nul(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    address: u64,
-    max: usize,
-) -> Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(max.min(4096));
-    let mut scratch = [0_u8; 4096];
-    let mut remaining = max;
-    let mut cursor = address;
-    while remaining > 0 {
-        let want = remaining.min(scratch.len());
-        let slice = scratch.get_mut(..want).context("clipboard slice bounds")?;
-        engine
-            .mem_read(cursor, slice)
-            .context("failed to read clipboard HGLOBAL")?;
-        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-        let taken = end.saturating_add(usize::from(end < slice.len()));
-        let head = slice.get(..taken).context("clipboard head bounds")?;
-        bytes.extend_from_slice(head);
-        if end < slice.len() {
-            break;
-        }
-        cursor = cursor.wrapping_add(u64::try_from(slice.len()).unwrap_or(0));
-        remaining = remaining.saturating_sub(slice.len());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Any text format answers for the others; a promise counts as held.
+    #[test]
+    fn text_is_offered_in_every_encoding() {
+        let mut store = ClipboardStore::default();
+        assert_eq!(store.next_format(0), 0);
+        store.set_data(CF_TEXT, b"caf\xE9\0".to_vec());
+        store.promised.push(CF_DIB);
+        assert_eq!(store.next_format(0), CF_TEXT);
+        assert_eq!(store.next_format(CF_TEXT), CF_OEMTEXT);
+        assert_eq!(store.next_format(CF_OEMTEXT), CF_DIB);
+        assert_eq!(store.next_format(CF_DIB), CF_UNICODETEXT);
+        assert_eq!(store.next_format(CF_UNICODETEXT), 0);
+        assert_eq!(store.text().as_deref(), Some("café"));
+        store.set_data(CF_UNICODETEXT, unicode_text("日本"));
+        assert_eq!(store.text().as_deref(), Some("日本"));
     }
-    Ok(bytes)
 }
