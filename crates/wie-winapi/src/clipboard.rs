@@ -398,17 +398,10 @@ pub fn handle_get_clipboard_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let Some(bytes) = clipboard_format_bytes(ctx.state, format) else {
         return ctx.finish(0);
     };
-    let size = u64::try_from(bytes.len()).context("clipboard payload length overflow")?;
-    let va = ctx
-        .heap
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .alloc_coherent(engine, size.max(16));
+    let va = crate::guest_heap::alloc_bytes(engine, ctx.state, &bytes)?;
     if va == 0 {
         ctx.state.process.last_error = ERROR_OUTOFMEMORY;
-        return ctx.finish(0);
     }
-    engine.mem_write(va, &bytes)?;
     ctx.finish(va)
 }
 

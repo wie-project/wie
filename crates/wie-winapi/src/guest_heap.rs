@@ -1586,6 +1586,26 @@ fn size_class_index(size: u64) -> usize {
     HEAP_SIZE_CLASS_COUNT - 1
 }
 
+/// Put `bytes` in a new block of the process heap, where the guest frees it like
+/// one of its own. 0 when the heap is full.
+pub(crate) fn alloc_bytes(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &crate::WinApiState,
+    bytes: &[u8],
+) -> anyhow::Result<u64> {
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX).max(16);
+    let block = state
+        .heap_state
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .alloc_coherent(engine, size);
+    if block != 0 {
+        engine.mem_write(block, bytes)?;
+    }
+    Ok(block)
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
