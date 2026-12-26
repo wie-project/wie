@@ -52,6 +52,10 @@ fn every_reported_export_dispatches() {
         .expect("seed heap bump cursor");
     let mut state = test_state();
     for name in NTDL_EXPORTS {
+        // These read a context, and there is none at address zero.
+        if name == &"RtlRestoreContext" || name.starts_with("RtlVirtualUnwind") {
+            continue;
+        }
         write_regs(&mut engine, 0, 0, 0, 0);
         engine
             .mem_write(STACK_TOP + 0x28, &0_u64.to_le_bytes())
@@ -163,7 +167,7 @@ fn nt_query_information_process_writes_pbi() {
     );
     assert_eq!(
         u64::from_le_bytes(buf[16..24].try_into().unwrap()),
-        1,
+        crate::kernel32::processor_mask(),
         "AffinityMask"
     );
     assert_eq!(
@@ -194,14 +198,18 @@ fn nt_query_system_information_writes_sbi() {
     let result = dispatch(&mut engine, &mut state, "ntquerysysteminformation");
     assert_eq!(result.return_value, STATUS_SUCCESS);
     assert_eq!(read_guest_u32(&mut engine, out_va + 8), PAGE_SIZE);
-    assert_eq!(read_guest_u64(&mut engine, out_va + 44), 1, "affinity mask");
+    assert_eq!(
+        read_guest_u64(&mut engine, out_va + 44),
+        crate::kernel32::processor_mask(),
+        "affinity mask"
+    );
     assert_eq!(
         read_guest_u64(&mut engine, 0x5300),
         SBI_SIZE,
         "ReturnLength"
     );
 
-    write_regs(&mut engine, 5, out_va, 56, 0);
+    write_regs(&mut engine, 0xFFFF, out_va, 56, 0);
     let result = dispatch(&mut engine, &mut state, "ntquerysysteminformation");
     assert_eq!(result.return_value, STATUS_INVALID_INFO_CLASS);
 }

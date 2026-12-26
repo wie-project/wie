@@ -502,13 +502,31 @@ fn write_host_c_string(ctx: &mut HandlerContext<'_>, bytes: &[u8]) -> Result<u64
 pub(super) fn handle_rtl_dos_path_name_to_nt_path_name_u(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
+    let converted = dos_path_name_to_nt_path_name(ctx)?;
+    ctx.finish(u64::from(converted))
+}
+
+/// The same, answering an `NTSTATUS`.
+pub(super) fn handle_rtl_dos_path_name_to_nt_path_name_u_with_status(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const STATUS_OBJECT_NAME_INVALID: u64 = 0xC000_0033;
+    let converted = dos_path_name_to_nt_path_name(ctx)?;
+    ctx.finish(if converted {
+        0
+    } else {
+        STATUS_OBJECT_NAME_INVALID
+    })
+}
+
+fn dos_path_name_to_nt_path_name(ctx: &mut HandlerContext<'_>) -> Result<bool> {
     let engine = &mut *ctx.engine;
     let dos_va = engine.read_rcx()?;
     let nt_name_va = engine.read_rdx()?;
     let part_name_va = engine.read_r8()?;
 
     if dos_va == 0 || nt_name_va == 0 {
-        return ctx.finish(0);
+        return Ok(false);
     }
     let dos_path = read_utf16_lossy(engine, dos_va, MAX_DOS_PATH_UNITS)
         .context("failed to read RtlDosPathNameToNtPathName_U DosName")?;
@@ -520,7 +538,7 @@ pub(super) fn handle_rtl_dos_path_name_to_nt_path_name_u(
     let size = u64::try_from(bytes.len()).context("RtlDosPathNameToNtPathName_U length")?;
     let buffer = allocate_fake_heap_block(engine, &ctx.heap, size);
     if buffer == 0 {
-        return ctx.finish(0);
+        return Ok(false);
     }
     engine
         .mem_write(buffer, &bytes)
@@ -538,7 +556,7 @@ pub(super) fn handle_rtl_dos_path_name_to_nt_path_name_u(
     if part_name_va != 0 {
         write_guest_u64(engine, part_name_va, 0)?;
     }
-    ctx.finish(1)
+    Ok(true)
 }
 
 /// Handles `RtlIsTextUnicode(PVOID Buffer, INT Size, PINT Result)` — the RTL
@@ -866,21 +884,50 @@ pub(super) fn handle_setjmp(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 /// buffer's `Rip` as the resume address instead of popping a return address, so
 /// the guest continues at the instruction after the original `_setjmp`.
 pub(super) fn handle_longjmp(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let buffer = engine.read_rcx()?;
-    let value = engine.read_rdx()? & u64::from(u32::MAX);
-    if buffer == 0 {
-        // Nothing to resume at. Returning keeps a corrupt buffer from
-        // continuing at an arbitrary address.
-        return ctx.finish(0);
+    let buffer = ctx.engine.read_rcx()?;
+    let value = ctx.engine.read_rdx()? & u64::from(u32::MAX);
+    if buffer != 0
+        && let Some(result) = resume_at_jump_buffer(ctx.engine, buffer, value.max(1))?
+    {
+        return Ok(result);
     }
+    // Nothing to resume at. Returning keeps a corrupt buffer from continuing at
+    // an arbitrary address.
+    ctx.finish(0)
+}
+
+/// The `_JUMP_BUFFER` a `STATUS_LONGJUMP` exception record names. Microsoft's
+/// `longjmp` is an `RtlUnwind` with such a record, and the unwind must end with
+/// the buffer's registers rather than the ones the stack walk recovers.
+pub(crate) fn longjump_buffer(engine: &mut dyn wie_cpu::CpuEngine, record: u64) -> Option<u64> {
+    const STATUS_LONGJUMP: u32 = 0x8000_0026;
+    const NUMBER_PARAMETERS: u64 = 0x18;
+    const EXCEPTION_INFORMATION: u64 = 0x20;
+    if record == 0
+        || crate::guest_memory::read_u32(engine, record).ok()? != STATUS_LONGJUMP
+        || crate::guest_memory::read_u32(engine, record + NUMBER_PARAMETERS).ok()? == 0
+    {
+        return None;
+    }
+    read_u64(engine, record + EXCEPTION_INFORMATION)
+        .ok()
+        .filter(|&buffer| buffer != 0)
+}
+
+/// Restore the callee-saved state of `buffer` and resume at its `Rip` with
+/// `value` in `RAX`; `None`, with nothing changed, when it holds no `Rip`.
+pub(crate) fn resume_at_jump_buffer(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    buffer: u64,
+    value: u64,
+) -> Result<Option<WinApiHandlerResult>> {
     let mut frame = [0_u8; JUMP_BUFFER_SIZE];
     engine
         .mem_read(buffer, &mut frame)
         .context("failed to read the _JUMP_BUFFER")?;
     let rip = read_jump_field(&frame, JMP_RIP);
     if rip == 0 {
-        return ctx.finish(0);
+        return Ok(None);
     }
 
     let mut restore = engine.snapshot_thread_context();
@@ -900,7 +947,7 @@ pub(super) fn handle_longjmp(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         }
     }
     if let Some(slot) = restore.gpr.get_mut(GPR_RAX) {
-        *slot = if value == 0 { 1 } else { value };
+        *slot = value;
     }
     restore.rip = rip;
     if let Some(bytes) = read_jump_field_bytes::<4>(&frame, JMP_MXCSR) {
@@ -917,15 +964,14 @@ pub(super) fn handle_longjmp(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
             *destination = u128::from_le_bytes(bytes);
         }
     }
-    let return_value = if value == 0 { 1 } else { value };
     engine.restore_thread_context(&restore);
     engine
         .write_rip(rip)
         .context("failed to resume at the longjmp target")?;
-    Ok(WinApiHandlerResult {
+    Ok(Some(WinApiHandlerResult {
         return_address: rip,
-        return_value,
-    })
+        return_value: value,
+    }))
 }
 
 /// Write one little-endian field of the `_JUMP_BUFFER`; an offset that does not
