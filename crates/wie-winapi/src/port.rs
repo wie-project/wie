@@ -260,7 +260,7 @@ pub use crate::present::{
     CaptureStreamerHandle, FileDialogBridge, HostShow, MessageBoxBridge, MessageQueue,
     MirrorWindow, PresentChannel, SurfaceFrame, TaskDialogBridge, WakeCallback,
     frame_timing_enabled, peer_windows::forget_process as forget_process_windows,
-    set_frame_timing_enabled, spawn_capture_streamer,
+    peer_windows::owner_across_processes, set_frame_timing_enabled, spawn_capture_streamer,
 };
 // The GPU device and the offscreen render targets guest renderers draw into
 // (`WIE_D3D9=gpu`). Published because the device is process-wide and the host
@@ -282,6 +282,7 @@ pub use crate::user32::raw_input::{
     is_legacy_mouse_input_excluded, post_raw_keyboard_event, post_raw_mouse_event,
 };
 pub use crate::user32::scancodes::{ScanCode, Side, scan_code, scan_code_for_side, virtual_key};
+pub use crate::user32::sys_colorref;
 pub use crate::user32::wm::WinMsg;
 pub use crate::user32::{Dimension, MenuEntry, MenuRecord};
 pub use crate::user32::{HOST_GEOMETRY_WPARAM, callback_follow_up};
@@ -298,7 +299,7 @@ pub use crate::console::{
     terminating, wait_for_sessions_flushed,
 };
 pub use crate::exception::{RuntimeFunction, install_image_unwind_table, parse_pdata};
-pub use crate::gdi32::enumerate::advance_enumeration;
+pub use crate::gdi32::enumerate::continue_enumeration;
 pub use crate::handle_table::InheritedHandle;
 pub use crate::host_facts::prefetch_host_facts;
 pub use crate::ipc::SpawnStdio;
@@ -358,6 +359,7 @@ pub use crate::xproc_mem::{self, RemoteMemoryOp};
 // is to move static-import resolution behind a named `wie-winapi` API (or into
 // `wie-pe`), which is a separate change. Until then they are the only names in
 // this module whose doc comment says "do not add more like this".
+pub use crate::d3dcompiler::keep_shaders_in;
 pub use crate::image_file::ImageFile;
 pub use crate::image_layout;
 
