@@ -120,6 +120,9 @@ if [[ "$SHORT" == 1 || -n "${WIE_SUITE_SHORT:-}" ]]; then
   esac
 fi
 
+# shell_open_url.exe opens web addresses: log them, leave the browser alone.
+export WIE_MAIL="${WIE_MAIL:-capture}"
+
 # The per-run summary (path, events, exit) is a `wie::commands::run`-target
 # debug log; show it by default so the suite reports what each exe did.
 # (Note: EnvFilter matches string prefixes, so `wie` alone would also enable
