@@ -270,6 +270,7 @@ pub use crate::present::{
 // `safe-metal` wrappers, so naming them adds no dependency to the host.
 pub use crate::clipboard::host::{ClipItem, ClipKind, HostClipboard, set_host_clipboard};
 pub use crate::comdlg32::item_dialog::show_result as file_dialog_show_result;
+pub use crate::dark_mode::{HOST_COLORS_WPARAM, set_host_dark};
 pub use crate::gpu::{GpuDevice, RenderTarget, gpu_device_created, shared_gpu};
 pub use crate::imm32::{Composition, TextCaret};
 pub use crate::state::{

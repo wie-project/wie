@@ -956,6 +956,15 @@ fn read_message(
             crate::user32::dragdrop::guest_hdrop(engine, state, message.word_parameter)?;
         return write_message_structure(engine, message_address, &message);
     }
+    if message.message == WinMsg::WM_SETTINGCHANGE.as_u32()
+        && message.word_parameter == crate::dark_mode::HOST_COLORS_WPARAM
+    {
+        let mut message = message.clone();
+        message.word_parameter = 0;
+        let window = message.window_handle.as_u64();
+        message.long_parameter = crate::dark_mode::arrive(engine, state, window)?;
+        return write_message_structure(engine, message_address, &message);
+    }
     if message.message == WinMsg::WM_IME_COMPOSITION.as_u32() {
         let mut message = message.clone();
         message.long_parameter = crate::imm32::arrive(state, message.long_parameter);

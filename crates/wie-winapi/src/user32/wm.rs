@@ -63,6 +63,8 @@ impl WinMsg {
     pub const WM_GETDLGCODE: Self = Self(0x0087);
     pub const WM_KEYDOWN: Self = Self(0x0100);
     pub const WM_KEYUP: Self = Self(0x0101);
+    /// A system setting changed; `lParam` names it.
+    pub const WM_SETTINGCHANGE: Self = Self(0x001A);
     pub const WM_CHAR: Self = Self(0x0102);
     pub const WM_DEADCHAR: Self = Self(0x0103);
     pub const WM_SYSKEYDOWN: Self = Self(0x0104);
