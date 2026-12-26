@@ -44,7 +44,7 @@ use crate::a64::{
 use crate::activity::{self, Activity};
 use crate::exec::HookWindow;
 use crate::iced_cpu::IcedCpu;
-use crate::mem::{GuestMemory, GuestRegion, MemoryBasicInformation};
+use crate::mem::{GuestMemory, GuestRegion, MemoryBasicInformation, PagesApart};
 use crate::{
     CodeHookOutcome, CpuEngine, CpuError, CpuStats, InvalidMemoryAccess, RunUntilHook, RwxPerms,
     ThreadContext, VmStats, exception_code,
@@ -505,6 +505,19 @@ impl VmCpu {
 
     fn sync_usize(&mut self, va: u64, len: usize) -> Result<(), CpuError> {
         self.sync(va, u64::try_from(len).unwrap_or(u64::MAX))
+    }
+
+    /// Takes host pages out of the VM while they are replaced. For a caller that
+    /// holds the lock of guest memory, so that an access of another thread to one
+    /// of them waits in [`Self::fault_in`].
+    fn pages_apart(&mut self) -> impl FnMut(PagesApart, &mut dyn FnMut()) {
+        let shared = self.vm.shared_arc();
+        let vm = &mut self.vm;
+        move |pages, replace| {
+            if let Err(error) = shared.mirror().replace(vm, &pages, replace) {
+                tracing::error!(%error, "freed pages are lost to the VM");
+            }
+        }
     }
 
     /// The guest instruction whose translation holds the host address `pc`.
@@ -1862,7 +1875,8 @@ impl CpuEngine for VmCpu {
     }
 
     fn mem_discard(&mut self, address: u64, len: usize) -> bool {
-        let discarded = lock_rd(&self.mem).mem_discard(address, len);
+        let mem = Arc::clone(&self.mem);
+        let discarded = lock_wr(&mem).mem_discard(address, len, &mut self.pages_apart());
         if discarded {
             self.host_wrote(address, len);
         }
@@ -1967,7 +1981,7 @@ impl CpuEngine for VmCpu {
         let freed = self.free_span(addr, size, free_type);
         {
             let mem = Arc::clone(&self.mem);
-            lock_wr(&mem).virtual_free(addr, size, free_type)?;
+            lock_wr(&mem).virtual_free(addr, size, free_type, &mut self.pages_apart())?;
         }
         self.sync_usize(addr, extent.max(0x1000))?;
         // The bytes are gone, so every translation of them is a translation of
@@ -2017,6 +2031,10 @@ impl CpuEngine for VmCpu {
 
     fn find_region(&self, va: u64) -> Option<GuestRegion> {
         lock_rd(&self.mem).find_region(va).cloned()
+    }
+
+    fn flush_process_write_buffers(&mut self) {
+        self.vm.flush_write_buffers();
     }
 
     fn flush_instruction_cache(&mut self, addr: u64, size: usize) -> Result<(), CpuError> {
@@ -3723,6 +3741,56 @@ mod tests {
         let generation = vm.vm.code_generation();
         vm.virtual_free(data, 0, MEM_RELEASE).expect("free data");
         assert_eq!(vm.vm.code_generation(), generation, "a data page's drop");
+    }
+
+    /// Memory the guest wrote and gave back is free, reads as zero when it is
+    /// committed again, and is the same for the guest and the host.
+    #[test]
+    fn vm_frees_the_pages_the_guest_decommits() {
+        use crate::mem::{MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE};
+        const LEN: usize = 0x20_0000;
+        let Some(mut vm) = smc_setup() else { return };
+        let at = vm
+            .virtual_alloc(0, LEN + 0x1_0000, MEM_RESERVE | MEM_COMMIT, 0x04)
+            .expect("alloc");
+        // `mov rdi, at; mov ecx, LEN + 0x1_0000; mov al, value; rep stosb`
+        let fill = |value: u8| {
+            let mut code = vec![0x48, 0xbf];
+            code.extend_from_slice(&at.to_le_bytes());
+            code.push(0xb9);
+            code.extend_from_slice(&(LEN as u32 + 0x1_0000).to_le_bytes());
+            code.extend_from_slice(&[0xb0, value, 0xf3, 0xaa]);
+            code.extend(stub_code(1));
+            code
+        };
+        let held = |vm: &VmCpu| {
+            let uses = lock_rd(&vm.mem).bytes_in_use(&mut std::collections::HashSet::new());
+            uses.get("VirtualAlloc").copied().unwrap_or(0) as usize
+        };
+        let byte = |vm: &mut VmCpu, offset: usize| {
+            let mut out = [0];
+            vm.mem_read(at + offset as u64, &mut out).expect("read");
+            out[0]
+        };
+        for (round, code) in [(5, TEST_CODE), (6, TEST_CODE + 0x1000)] {
+            vm.mem_write(code, &fill(round)).expect("write the code");
+            assert_eq!(run_guest(&mut vm, code), 1);
+            assert_eq!(byte(&mut vm, LEN - 1), round);
+            let before = held(&vm);
+            assert!(before >= LEN + 0x1_0000, "{before:#x}");
+            // Not on a host page's edge at either end.
+            vm.virtual_free(at + 0x1000, LEN - 0x2000, MEM_DECOMMIT)
+                .expect("decommit");
+            assert_eq!(before - held(&vm), LEN - 0x8000);
+            let again = vm.virtual_alloc(at + 0x1000, LEN - 0x2000, MEM_COMMIT, 0x04);
+            assert_eq!(again.expect("commit"), at + 0x1000);
+            for offset in [0x1000, 0x5000, LEN / 2, LEN - 0x1001] {
+                assert_eq!(byte(&mut vm, offset), 0, "{offset:#x}");
+            }
+            for offset in [0, 0xfff, LEN - 0x1000, LEN + 0xffff] {
+                assert_eq!(byte(&mut vm, offset), round, "{offset:#x}");
+            }
+        }
     }
 
     /// A callee that patches the code its caller returns to: the return runs the

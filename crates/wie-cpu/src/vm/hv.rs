@@ -1917,7 +1917,20 @@ impl Vm {
     /// to flush at its next exit — what every stage-1 change outside this path
     /// settles for — with a warning, because that reopens the race.
     pub fn shoot_down_peers(&self) {
-        let generation = self.stage1_seen;
+        self.wait_until_flushed(self.stage1_seen);
+    }
+
+    /// Make every other vCPU leave guest code once: what each of them stored
+    /// before is then visible to this thread, and what each of them loads next
+    /// sees what this thread stored.
+    pub fn flush_write_buffers(&self) {
+        // The way out and back in is what counts; a new stage-1 generation is
+        // how a peer proves that it took it.
+        self.publish_stage1();
+        self.wait_until_flushed(self.shared.stage1.load(Ordering::SeqCst));
+    }
+
+    fn wait_until_flushed(&self, generation: u64) {
         let _answered = self.wait_for_peers("stage-1 shoot-down", SHOOT_DOWN_WAIT, |slot| {
             // SeqCst: the load half of the pair `publish_stage1` stores.
             let at = self.running_word(slot);
