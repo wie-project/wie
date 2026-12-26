@@ -290,7 +290,7 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
         .into());
     }
 
-    // Two kinds of handle are in no table, and their copy is the same value.
+    // Three kinds of handle are in no table, and their copy is the same value.
     //
     // The process token: WIE has exactly one, and `OpenProcessToken`,
     // `CreateRestrictedToken` and `DuplicateTokenEx` all hand it out as one fake
@@ -300,7 +300,16 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
     // The console std handles: libuv's `uv_tty_init` duplicates one to own its
     // copy; `CloseHandle` is a no-op on it and the console APIs match it by
     // constant.
-    if source_handle == crate::advapi32::FAKE_PROCESS_TOKEN
+    //
+    // A registry key: every open of one key has one handle, which `RegCloseKey`
+    // leaves valid. crypt32 copies the key of each certificate store it opens.
+    let registry_key = state
+        .process
+        .registry_keys
+        .iter()
+        .any(|key| key.handle == source_handle);
+    if registry_key
+        || source_handle == crate::advapi32::FAKE_PROCESS_TOKEN
         || matches!(
             source_handle,
             FAKE_STDIN_HANDLE | FAKE_STDOUT_HANDLE | FAKE_STDERR_HANDLE
