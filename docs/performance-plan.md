@@ -2,13 +2,38 @@
 
 26 December 2026, on `ce28aaa5` plus the uncommitted work on `feat/wine-primordial-dlls`. Apple M3, macOS 26.5.2. This follows [architecture-audit.md](architecture-audit.md), whose plan is mostly carried out.
 
+**Status:** steps 1 and 2 are done, and step 0 in part, on `perf/code-mapping`. [Results](#results) gives the measured gains. Step 1 gained less than this plan expected, and the reason is a cost it had missed.
+
+## Results
+
+Measured on `56685e29` with and without the change, at optimisation level 1.
+
+| Test | Before | After | |
+|---|---|---|---|
+| Call to a function that saves 4 registers (`call_save4`) | 2.7 ns | 1.6 ns | 0.59x |
+| Call to a function that saves 8 registers (`call_save8`) | 4.8 ns | 1.6 ns | 0.34x |
+| Recursive walk of a tree, 5 runs | 119.5 ms | 72.9 ms | 0.61x; Rosetta 49.5, native 43.1 |
+| Recursive Fibonacci, 5 runs | 41.0 ms | 29.4 ms | 0.72x |
+| Direct calls over 4,096 functions with cold code between them, 10 runs | 5.3 ns | 4.3 ns | 0.81x; native 3.0 |
+| The same over 16,384 functions | 16.4 ns | 12.3 ns | 0.75x; native 9.5 |
+| Indirect calls over 8,192 functions with cold code between them (`call_far`) | 19.7 ns | 18.3 ns | 0.93x |
+| Indirect calls over 4,096 to 16,384 very small functions | 13.1 to 20.4 ns | 12.8 to 19.7 ns | within the noise; measured on `ce28aaa5` |
+
+`long_loop` stayed at 0.10 s, and loads, single pushes and simple calls did not move.
+
+**What the plan had wrong.** It put the whole gap on calls over 4,096 functions down to the page size. Most of it is the **lookup table** that turns a guest address into translated code. Native code that goes through a table of the same size and hash loses 3 ns per call at 4,096 functions and more, and nothing up to 1,024. Each target has a 64-byte cache line of the 2 MB table to itself, so the likely cause is cache misses; no counter was read. Direct calls are linked and skip the table: in the test with very small functions they cost 7.7 ns at any count.
+
+**Next candidate:** a denser table, or the last target kept at each indirect call. Measure first how many indirect calls and returns of a real program reach the table.
+
+**Not done:** the test for zeroed pages under memory pressure (step 0.3) and the split of the renderer's guest time (step 0.4). No large program was run with these changes.
+
 ## Verdict
 
 **Keep the architecture.** Translated code in a Hypervisor.framework VM, with hardware TSO, x86 registers held in ARM registers, host-predicted returns, one code cache per process and a store on disk, is what the literature recommends or better. No paper found describes a design that would replace it.
 
 **Change how code is mapped, and how function entries and exits are translated.** Two costs were not in the audit, and both have a small fix:
 
-1. The code cache is mapped in 4K pages. Programs with a lot of code run at 1.85x native instead of 1.17x.
+1. The code cache is mapped in 4K pages. Programs with a lot of code run at 1.85x native instead of 1.17x. (Only part of this is the page size; see [Results](#results).)
 2. Each `push` and `pop` becomes its own ARM instruction, and each waits for the one before. A call that saves 8 registers takes 4.5 ns instead of 1.6.
 
 ## Measurements
@@ -30,7 +55,7 @@ The same C source, built with clang for all three targets. Median of five altern
 
 Each load is on another 4K page, so the data rows are close to a worst case.
 
-### The cause is the page size
+### The effect of the page size
 
 A standalone probe ran the same pointer chase and branch chase in a bare VM, and changed only the page tables. Values are ns per step, from two passes.
 
@@ -76,9 +101,9 @@ Two relevant papers were behind a paywall and only their abstracts were read: [f
 
 | # | Change | Gain | Effort | Risk | Do it |
 |---|---|---|---|---|---|
-| 0 | Baseline and two safety checks | none by itself | small | low | first |
-| 1 | Map the code cache in 2M blocks | high for large programs | small | low | yes |
-| 2 | Save and restore registers in pairs | high for small functions | medium | medium | yes |
+| 0 | Baseline and two safety checks | none by itself | small | low | in part |
+| 1 | Map the code cache in 2M blocks | 20 to 25% on calls over much code | small | low | done |
+| 2 | Save and restore registers in pairs | up to 3x on such calls | medium | medium | done |
 | 3 | Keep translations when a JIT writes nearby | unknown | medium | medium | if measured |
 | 4 | One translated file per image, mapped whole | memory; some launch time | large | high | if measured |
 | 5 | Map guest data in 2M blocks | up to 2 to 4x on scattered loads | large | high | if measured |
@@ -99,9 +124,7 @@ Two relevant papers were behind a paywall and only their abstracts were read: [f
 - Write block entries for both ranges in `build_tables`. Every other region keeps its 4K pages and guard pages.
 - Assert that a session's guest-physical span is a multiple of 2 MB, which it is today.
 
-**Expected.** Calls over many functions from 1.85x to about 1.3x native, ahead of Rosetta. This is an estimate from the probe; it has not been tried in WIE. Every indirect jump also reads the lookup table, so those should gain as well.
-
-**Done when** the 4,096-function row is under 1.4x and `long_loop` has not moved. If the row does not move, stop and find out why before step 5.
+**Expected** was 1.3x native on the 4,096-function row. **That was not reached**: the row is still at 2.0x, because of the lookup table. Direct calls over much code gained 20 to 25%. Step 5 rests on the same probe, so its estimate needs a trial inside WIE first.
 
 ### 2. Save and restore registers in pairs
 
@@ -114,9 +137,7 @@ Two relevant papers were behind a paywall and only their abstracts were read: [f
 - **Entry points.** Only the first instruction of a run has an address in the code map. A jump to a later one gets its own unit, as already happens for a joined compare and branch.
 - **Unwinding.** A thread stopped inside a run must report an address and `rsp` that match.
 
-**Expected.** The audit's "many small calls" test from 440 ms toward Rosetta's 287.
-
-**Done when** that test is under 330 ms, and new checker cases pass for a run that crosses a page, one that hits the guard page, and one entered in the middle.
+**Checked.** The checker has new cases for runs, and a unit test compares the VM with the interpreter for a fault at each position, a page crossing, an unaligned stack and an entry in the middle. The audit's "many small calls" program was not kept, so its 440 ms could not be measured again; the tree walk above stands in for it.
 
 ### 3. Keep translations when a JIT writes nearby
 
@@ -162,11 +183,11 @@ Steps 1 and 2 do not touch the same code and can be done in either order. Commit
 
 - **A second, optimising translator (LLVM or an own IR).** ElevatorII uses LLVM across whole paths and is at 2.5x native. The benchmarks differ, but WIE's tests are between 0.9x and 1.9x. Steps 1 and 2 address known causes with far less code.
 - **Translating everything ahead of time.** ElevatorII's output is 51 times the size of native code, and V8 needs a runtime translator anyway.
-- **Caching the target at each indirect call.** WIE is at 1.2x native there, about 1 ns per call.
+- **Caching the target at each indirect call**, for calls with few targets: WIE is at 1.2x native there, about 1 ns per call. With thousands of targets it is different; see [Results](#results).
 - **More work on flags.** They already live in ARM's flags. The audit found nothing to gain from dropping the rest across calls.
 - **Running threads without TSO.** At most a few percent, and unsafe as soon as memory is shared.
 - **Wine's DLLs built for ARM64EC.** Wine's code would run without translation, but one developer measured [about 22 ns for each call into it](https://github.com/athei/mtld3d/pull/880) under another translator. Look at it again if a profile shows over 15% of guest time inside Wine DLLs.
 
 ## Not covered
 
-GPU cost, the network, and any large program other than VSCodium. No step has been tried inside WIE; the gains are estimates from the tests above. The launch figures come from the audit, which used a build at optimisation level 1, so the host's share would be smaller in a release build.
+GPU cost, the network, and any large program other than VSCodium. The gains given for steps 3 to 5 are estimates from the tests above. The launch figures come from the audit, which used a build at optimisation level 1, so the host's share would be smaller in a release build.
