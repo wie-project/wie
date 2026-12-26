@@ -333,6 +333,7 @@ fn capture_thread(channel: Arc<super::PresentChannel>, wake: Box<dyn Fn() + Send
             generation: crate::present::next_stream_generation(),
             // The capture replay is a CPU rasterizer: its frame is pixels.
             gpu: None,
+            clipped: false,
         };
         let (displaced, should_wake) = channel.publish_frame(flush.hwnd, frame);
         // The displaced channel slot's buffer is the next frame's canvas for

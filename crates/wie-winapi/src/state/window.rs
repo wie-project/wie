@@ -251,6 +251,9 @@ pub struct WindowState {
     pub host_geometry_requests: Vec<(u64, HostRect)>,
     /// `GetMessageTime` per thread: the stamp of the last message it read.
     pub(crate) last_message_time: foldhash::HashMap<u32, u32>,
+    /// What the EDIT and LISTBOX wheel scrolling has not turned into a whole
+    /// row yet, in `WHEEL_DELTA`ths of a row.
+    pub(crate) wheel_rest: i32,
     /// Guest `WINDOWPOS` buffers: `(base address, next slot)`, base 0 until the
     /// first use (see `user32::window::pos`).
     pub(crate) window_pos_ring: (u64, u64),
@@ -604,6 +607,7 @@ impl WindowState {
     /// Ask the host to give a top-level window this geometry. A newer request
     /// for the same window replaces the pending one.
     pub(crate) fn request_host_geometry(&mut self, window_handle: u64, rect: HostRect) {
+        tracing::debug!(target: "wiegui", hwnd = window_handle, ?rect, "guest set the window geometry");
         self.host_geometry_requests
             .retain(|(pending, _)| *pending != window_handle);
         self.host_geometry_requests.push((window_handle, rect));
@@ -640,6 +644,7 @@ impl Default for WindowState {
             window_height: 0,
             host_geometry_requests: Vec::new(),
             last_message_time: foldhash::HashMap::new(),
+            wheel_rest: 0,
             window_pos_ring: (0, 0),
             destructions: Vec::new(),
             frame_queries: Vec::new(),
@@ -745,6 +750,8 @@ impl WindowFlags {
     pub const UPDATE_PENDING: Self = Self(1 << 7);
     /// The guest draws the caption itself (see `user32::window::frame`).
     pub const GUEST_FRAME: Self = Self(1 << 8);
+    /// `ShowOwnedPopups` hid the window, and may show it again.
+    pub const HIDDEN_BY_OWNER: Self = Self(1 << 9);
     /// Whether `flag` is set.
     pub const fn contains(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -906,6 +913,9 @@ pub enum OuterReturn {
     /// `DestroyWindow` of this window: more messages may follow (see
     /// `user32::callback_follow_up`), then it returns TRUE.
     Destroying(u64),
+    /// `IFileDialog::Show` of this dialog, whose listener's `OnFileOk` is running
+    /// (see `comdlg32::item_dialog`).
+    FileOk(u64),
     /// A `WM_NCCALCSIZE` on this guest buffer is running; the message it delayed
     /// follows (see `user32::window::frame`).
     FrameQuery(u64),
@@ -926,6 +936,24 @@ pub enum OuterReturn {
         screen: u64,
         /// Whether the window class uses the Unicode contract.
         unicode: bool,
+    },
+    /// `ShowWindow`: `WM_SHOWWINDOW` is running; the activation of another window
+    /// or the new geometry follows (see `user32::window::mgr`).
+    Showing {
+        /// The window being shown or hidden.
+        window_handle: u64,
+        /// What the outer API returns.
+        result: u64,
+        /// The window went to, or came back from, maximized or minimized.
+        state_changed: bool,
+    },
+    /// `SetWindowPlacement`: the window learns its new geometry, then this
+    /// `ShowWindow` command applies.
+    MovedThenShow {
+        /// The window that was placed.
+        window_handle: u64,
+        /// The `showCmd` of its placement.
+        command: u64,
     },
     /// `CreateWindowExA/W`: `WM_NCCREATE` is running and `WM_CREATE` follows
     /// when it returns TRUE (see [`OuterReturn::nc_create_follow_up`]). A FALSE
@@ -1497,6 +1525,12 @@ pub enum WinApiControlSignal {
         /// The operation, with every caller-side VA already resolved.
         op: crate::xproc_mem::RemoteMemoryOp,
     },
+}
+
+impl From<GuestCallbackRequest> for WinApiControlSignal {
+    fn from(request: GuestCallbackRequest) -> Self {
+        Self::GuestCallbackRequested { request }
+    }
 }
 
 /// Reason for [`WinApiControlSignal::HostPark`].
