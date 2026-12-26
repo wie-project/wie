@@ -1290,6 +1290,14 @@ impl WinApiState {
                 mouse_tracking: window.mouse_tracking,
                 style: window.style,
                 guest_frame: window.flags.contains(window::WindowFlags::GUEST_FRAME),
+                owned: window_state
+                    .window_long_ptr_values
+                    .iter()
+                    .any(|&(handle, index, owner)| {
+                        handle == window.handle.as_u64()
+                            && index == crate::user32::GWLP_HWNDPARENT_INDEX
+                            && owner != 0
+                    }),
             })
             .collect();
         let (focus, capture, menu_dirty) = (
