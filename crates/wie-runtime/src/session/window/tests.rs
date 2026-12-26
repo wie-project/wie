@@ -1312,7 +1312,7 @@ fn mirror_accessors_return_while_the_big_lock_is_held() {
 /// comes from the mirror (`mirror_meta`).
 #[test]
 fn capture_target_resolves_while_the_big_lock_is_held() {
-    let (handle, _a, a_button) = handle_with_seeded_mirror();
+    let (handle, a, a_button) = handle_with_seeded_mirror();
     {
         let mut state = handle.state.lock().expect("lock state");
         state.window_state().capture_window_handle = wie_winapi::port::Hwnd::from(a_button);
@@ -1321,10 +1321,42 @@ fn capture_target_resolves_while_the_big_lock_is_held() {
     // The button sits at (10, 10) inside A: a (15, 20) point in capture
     // space is (5, 10) relative to the button.
     assert_eq!(
-        probe_without_big_lock(&handle, "capture_target", move |h| h.capture_target(15, 20)),
+        probe_without_big_lock(&handle, "capture_target", move |h| h
+            .capture_target(a, 15, 20)),
         Some((a_button, 5, 10)),
         "capture_target resolves the mirror while the big lock is held"
     );
+}
+
+/// An open menu is a top-level of its own that captures the mouse. A point over
+/// the window behind it is translated between the two, and stays outside.
+#[test]
+fn capture_target_translates_between_top_levels() {
+    let (handle, a, _) = handle_with_seeded_mirror();
+    let menu = 0x900_u64;
+    {
+        let mut state = handle.state.lock().expect("lock state");
+        let windows = state.window_state();
+        for window in &mut windows.windows {
+            if window.handle.as_u64() == a {
+                (window.x, window.y) = (100, 50);
+            }
+        }
+        windows.windows.push(wie_winapi::port::WindowRecord {
+            handle: wie_winapi::port::Hwnd::from(menu),
+            visible: true,
+            x: 130,
+            y: 90,
+            width: 200,
+            height: 300,
+            ..Default::default()
+        });
+        windows.capture_window_handle = wie_winapi::port::Hwnd::from(menu);
+        state.sync_window_mirror();
+    }
+    assert_eq!(handle.capture_target(menu, 7, 8), Some((menu, 7, 8)));
+    assert_eq!(handle.capture_target(a, 40, 60), Some((menu, 10, 20)));
+    assert_eq!(handle.capture_target(a, 5, 5), Some((menu, -25, -35)));
 }
 
 /// `set_key_state` pushes a (vk, pressed) event onto the mirror — no big
@@ -1507,4 +1539,41 @@ fn push_wheel_notches_without_the_big_lock_and_guest_drains_them() {
             "only the movement since the last read is reported"
         );
     }
+}
+
+/// Frames of child windows are placed relative to the top-level, a parent before
+/// its children, and nothing inside a hidden window shows.
+#[test]
+fn visible_descendants_are_placed_in_the_top_level() {
+    let (handle, a, a_button) = handle_with_seeded_mirror();
+    {
+        let mut state = handle.state.lock().expect("state");
+        for (hwnd, parent, visible) in [
+            (0x102, a_button, true),
+            (0x103, a, false),
+            (0x104, 0x103, true),
+        ] {
+            state
+                .window_state()
+                .windows
+                .push(wie_winapi::port::WindowRecord {
+                    handle: Hwnd::from(hwnd),
+                    parent_handle: Hwnd::from(parent),
+                    x: 3,
+                    y: 4,
+                    visible,
+                    ..Default::default()
+                });
+        }
+        state.sync_window_mirror();
+    }
+    let mut found = Vec::new();
+    handle.present_channel.mirror_windows(|windows| {
+        super::visible_descendants(windows, a.into(), 0, 0, &mut found);
+    });
+    let placed: Vec<_> = found
+        .iter()
+        .map(|(window, x, y)| (window.handle.as_u64(), *x, *y))
+        .collect();
+    assert_eq!(placed, [(a_button, 10, 10), (0x102, 13, 14)]);
 }

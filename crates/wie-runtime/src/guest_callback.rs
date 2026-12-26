@@ -192,8 +192,9 @@ pub(crate) fn create_window_return_value(lresult: u64, outer_return: OuterReturn
         // WM_NCCREATE said FALSE: the runtime installed no WM_CREATE, so the
         // creation fails and CreateWindowEx returns NULL.
         OuterReturn::NcCreateThenCreate { .. } => 0,
-        OuterReturn::Fixed(value) => value,
-        OuterReturn::Destroying(_) => 1,
+        OuterReturn::Fixed(value) | OuterReturn::Showing { result: value, .. } => value,
+        OuterReturn::Destroying(_) | OuterReturn::MovedThenShow { .. } => 1,
+        OuterReturn::FileOk(_) => wie_winapi::port::file_dialog_show_result(lresult),
         // The last two always owe a follow-up, so they complete no API.
         OuterReturn::Passthrough | OuterReturn::FrameQuery(_) | OuterReturn::HitTest { .. } => {
             lresult
