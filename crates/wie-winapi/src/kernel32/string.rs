@@ -112,6 +112,12 @@ pub fn handle_lstrcat_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     }
     ctx.finish(dest)
 }
+/// A 32-bit argument from the stack. The caller writes only the low half of the
+/// 8-byte slot, so the rest is whatever was there before.
+fn int_arg(engine: &mut dyn wie_cpu::CpuEngine, index: usize) -> Result<u64> {
+    Ok(arg(engine, index)? & 0xffff_ffff)
+}
+
 pub(crate) fn read_utf16_units(
     engine: &mut dyn wie_cpu::CpuEngine,
     wide_va: u64,
@@ -307,7 +313,7 @@ pub fn handle_wide_char_to_multi_byte(ctx: &mut HandlerContext<'_>) -> Result<Wi
         .context("failed to read R9 for WideCharToMultiByte")?;
 
     let out_va = arg(engine, 4).context("failed to read WideCharToMultiByte lpMultiByteStr")?;
-    let out_len = arg(engine, 5).context("failed to read WideCharToMultiByte cbMultiByte")?;
+    let out_len = int_arg(engine, 5).context("failed to read WideCharToMultiByte cbMultiByte")?;
 
     let units = read_utf16_units(engine, wide_va, wide_len_raw)?;
     let cp = u32::try_from(code_page & 0xffff_ffff).unwrap_or(crate::vfs::CP_ACP);
@@ -324,6 +330,8 @@ pub fn handle_wide_char_to_multi_byte(ctx: &mut HandlerContext<'_>) -> Result<Wi
             .context("WideCharToMultiByte output size does not fit usize")?;
 
         if out_len_usize < bytes.len() {
+            ctx.last_error()
+                .set_process_last_error(ERROR_INSUFFICIENT_BUFFER);
             0
         } else {
             engine
@@ -369,6 +377,49 @@ pub fn handle_get_cp_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
             .context("failed to write CPINFO LeadByte")?;
     }
 
+    ctx.finish(1)
+}
+/// `GetCPInfoExW(CodePage, dwFlags, lpCPInfoEx)`.
+pub fn handle_get_cp_info_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    /// `CP_ACP`, `CP_OEMCP`, `CP_THREAD_ACP`: whichever is current.
+    const ALIASES: [u32; 3] = [0, 1, 3];
+    const UNICODE_DEFAULT_AT: usize = 18;
+    const CODE_PAGE_AT: usize = 20;
+    const NAME_AT: usize = 24;
+    /// `sizeof(CPINFOEXW)`: the name is `WCHAR[MAX_PATH]`.
+    const SIZE: usize = NAME_AT + 260 * 2;
+    let requested = super::low_u32(ctx.engine.read_rcx()?, "GetCPInfoExW CodePage")?;
+    let info_va = ctx.engine.read_r8()?;
+    let (code_page, longest, name) = match requested {
+        page if ALIASES.contains(&page) => (ANSI_CODE_PAGE, 1, "1252  (ANSI - Latin I)"),
+        65001 => (65001, 4, "65001 (UTF-8)"),
+        437 => (437, 1, "437   (OEM - United States)"),
+        page if u64::from(page) == u64::from(ANSI_CODE_PAGE) => {
+            (ANSI_CODE_PAGE, 1, "1252  (ANSI - Latin I)")
+        }
+        _ => {
+            ctx.state.process.last_error = super::ERROR_INVALID_PARAMETER;
+            return ctx.finish(0);
+        }
+    };
+    let mut info = [0_u8; SIZE];
+    let mut put = |at: usize, bytes: &[u8]| {
+        if let Some(field) = info.get_mut(at..at.saturating_add(bytes.len())) {
+            field.copy_from_slice(bytes);
+        }
+    };
+    put(0, &u32::to_le_bytes(longest));
+    put(4, b"?");
+    put(UNICODE_DEFAULT_AT, &u16::from(b'?').to_le_bytes());
+    put(
+        CODE_PAGE_AT,
+        &super::low_u32(u64::from(code_page), "code page")?.to_le_bytes(),
+    );
+    let name: Vec<u16> = name.encode_utf16().collect();
+    put(NAME_AT, &crate::guest_string::utf16_units_to_le(&name));
+    ctx.engine
+        .mem_write(info_va, &info)
+        .context("failed to write CPINFOEXW")?;
     ctx.finish(1)
 }
 /// Handles `KERNEL32.dll!IsValidCodePage`.
@@ -447,7 +498,8 @@ pub fn handle_multi_byte_to_wide_char(ctx: &mut HandlerContext<'_>) -> Result<Wi
     let input_len_raw = engine.read_r9()?;
 
     let output_va = arg(engine, 4).context("failed to read MultiByteToWideChar lpWideCharStr")?;
-    let output_len = arg(engine, 5).context("failed to read MultiByteToWideChar cchWideChar")?;
+    let output_len =
+        int_arg(engine, 5).context("failed to read MultiByteToWideChar cchWideChar")?;
 
     let input_bytes = read_multibyte_bytes(engine, input_va, input_len_raw)?;
     let cp = u32::try_from(code_page & 0xffff_ffff).unwrap_or(0);
@@ -485,7 +537,7 @@ pub fn handle_lc_map_string_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
         .read_rcx()
         .context("failed to read RCX for LCMapStringW")?;
 
-    let _map_flags = engine
+    let map_flags = engine
         .read_rdx()
         .context("failed to read RDX for LCMapStringW")?;
 
@@ -498,9 +550,46 @@ pub fn handle_lc_map_string_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
         .context("failed to read R9 for LCMapStringW")?;
 
     let dest_va = arg(engine, 4).context("failed to read LCMapStringW lpDestStr")?;
-    let dest_len = arg(engine, 5).context("failed to read LCMapStringW cchDest")?;
+    let dest_len = int_arg(engine, 5).context("failed to read LCMapStringW cchDest")?;
 
-    let source_units = read_utf16_units(engine, source_va, source_len_raw)?;
+    let mut source_units = read_utf16_units(engine, source_va, source_len_raw)?;
+    if map_flags & (LCMAP_SORTKEY | LCMAP_HASH) != 0 {
+        // Two texts that compare equal have the same key and hash, and keys
+        // are in the order the texts compare in.
+        if map_flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE) != 0 {
+            source_units = map_case(&source_units, char::to_lowercase);
+        }
+        let mut key: Vec<u8> = source_units
+            .iter()
+            .flat_map(|unit| unit.to_be_bytes())
+            .collect();
+        if map_flags & LCMAP_HASH != 0 {
+            // FNV-1a.
+            let hash = key.iter().fold(0x811C_9DC5_u32, |hash, &byte| {
+                (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+            });
+            key = hash.to_le_bytes().to_vec();
+        } else {
+            key.push(0);
+        }
+        // Both are counted in bytes.
+        let needed = u64::try_from(key.len()).context("sort key length")?;
+        if dest_va != 0 && dest_len != 0 {
+            if dest_len < needed {
+                ctx.state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
+                return ctx.finish(0);
+            }
+            engine
+                .mem_write(dest_va, &key)
+                .context("failed to write LCMapStringW sort key")?;
+        }
+        return ctx.finish(needed);
+    }
+    if map_flags & LCMAP_LOWERCASE != 0 {
+        source_units = map_case(&source_units, char::to_lowercase);
+    } else if map_flags & LCMAP_UPPERCASE != 0 {
+        source_units = map_case(&source_units, char::to_uppercase);
+    }
     let required_units =
         u64::try_from(source_units.len()).context("LCMapStringW result length does not fit u64")?;
 
@@ -547,12 +636,12 @@ pub fn handle_compare_string_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let second_va = arg(engine, 4)?;
     let second_len = arg(engine, 5)?;
     let mut read = |va: u64, len: u64| -> Result<Vec<u8>> {
-        let count = usize::try_from(len).unwrap_or(0);
-        let mut out = vec![0_u8; count];
-        if count > 0 {
-            crate::guest_memory::read_bytes(engine, va, &mut out)?;
+        let mut bytes = read_multibyte_bytes(engine, va, len)?;
+        // -1 asks for the text up to its NUL, which is not compared.
+        if low_i32(len, "CompareStringA count")? == -1 {
+            bytes.pop_if(|last| *last == 0);
         }
-        Ok(out)
+        Ok(bytes)
     };
     let first = read(first_va, first_len)?;
     let second = read(second_va, second_len)?;
@@ -562,23 +651,97 @@ pub fn handle_compare_string_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 pub fn handle_compare_string_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let _locale = engine.read_rcx()?;
-    let _flags = engine.read_rdx()?;
+    let flags = engine.read_rdx()?;
     let first_va = engine.read_r8()?;
     let first_len = engine.read_r9()?;
     let second_va = arg(engine, 4)?;
     let second_len = arg(engine, 5)?;
-    let mut read_units = |va: u64, len: u64| -> Result<Vec<u16>> {
-        let count = usize::try_from(len).unwrap_or(0);
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let byte_off = u64::try_from(i).unwrap_or(0).wrapping_mul(2);
-            out.push(read_utf16_unit_at(engine, va, byte_off)?);
+    let first_count = low_i32(first_len, "CompareStringW cchCount1")?;
+    let second_count = low_i32(second_len, "CompareStringW cchCount2")?;
+    let first = read_counted_units(engine, first_va, first_count)?;
+    let second = read_counted_units(engine, second_va, second_count)?;
+    let ignore_case = flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE) != 0;
+    ctx.finish(compare_result(compare_units(&first, &second, ignore_case)))
+}
+
+const NORM_IGNORECASE: u64 = 0x1;
+const LINGUISTIC_IGNORECASE: u64 = 0x10;
+const LCMAP_LOWERCASE: u64 = 0x100;
+const LCMAP_UPPERCASE: u64 = 0x200;
+const LCMAP_SORTKEY: u64 = 0x400;
+const LCMAP_HASH: u64 = 0x4_0000;
+const FIND_STARTSWITH: u64 = 0x10_0000;
+const FIND_ENDSWITH: u64 = 0x20_0000;
+const FIND_FROMEND: u64 = 0x80_0000;
+
+/// `FindNLSStringEx(lpLocaleName, dwFlags, lpSource, cchSource, lpValue,
+/// cchValue, pcchFound, …)`: where the value is, or -1.
+pub fn handle_find_nls_string_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let flags = engine.read_rdx()?;
+    let source_va = engine.read_r8()?;
+    let source_count = low_i32(engine.read_r9()?, "FindNLSStringEx cchSource")?;
+    let value_va = arg(engine, 4)?;
+    let value_count = low_i32(arg(engine, 5)?, "FindNLSStringEx cchValue")?;
+    let found_va = arg(engine, 6)?;
+    let source = read_counted_units(engine, source_va, source_count)?;
+    let value = read_counted_units(engine, value_va, value_count)?;
+    let ignore_case = flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE) != 0;
+    let at = find_units(&source, &value, flags, ignore_case);
+    if at.is_some() && found_va != 0 {
+        let length = u32::try_from(value.len()).unwrap_or(u32::MAX);
+        write_guest_u32(engine, found_va, length)?;
+    }
+    finish_position(ctx, at)
+}
+
+/// `FindStringOrdinal(dwFindStringOrdinalFlags, lpStringSource, cchSource,
+/// lpStringValue, cchValue, bIgnoreCase)`.
+pub fn handle_find_string_ordinal(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let flags = engine.read_rcx()?;
+    let source_va = engine.read_rdx()?;
+    let source_count = low_i32(engine.read_r8()?, "FindStringOrdinal cchSource")?;
+    let value_va = engine.read_r9()?;
+    let value_count = low_i32(arg(engine, 4)?, "FindStringOrdinal cchValue")?;
+    let ignore_case = int_arg(engine, 5)? != 0;
+    let source = read_counted_units(engine, source_va, source_count)?;
+    let value = read_counted_units(engine, value_va, value_count)?;
+    let at = find_units(&source, &value, flags, ignore_case);
+    finish_position(ctx, at)
+}
+
+fn finish_position(ctx: &mut HandlerContext<'_>, at: Option<usize>) -> Result<WinApiHandlerResult> {
+    ctx.state.process.last_error = 0;
+    // -1 as the `int` it is returned as.
+    ctx.finish(at.map_or(u64::from(u32::MAX), |at| at as u64))
+}
+
+/// Where `value` is in `source`, searched the way the `FIND_*` flags say.
+fn find_units(source: &[u16], value: &[u16], flags: u64, ignore_case: bool) -> Option<usize> {
+    let fold = |units: &[u16]| {
+        if ignore_case {
+            map_case(units, char::to_lowercase)
+        } else {
+            units.to_vec()
         }
-        Ok(out)
     };
-    let first = read_units(first_va, first_len)?;
-    let second = read_units(second_va, second_len)?;
-    ctx.finish(compare_result(first.cmp(&second)))
+    let (source, value) = (fold(source), fold(value));
+    let last = source.len().checked_sub(value.len())?;
+    let is_at = |at: &usize| {
+        source
+            .get(*at..)
+            .is_some_and(|rest| rest.starts_with(&value))
+    };
+    if flags & FIND_STARTSWITH != 0 {
+        Some(0).filter(is_at)
+    } else if flags & FIND_ENDSWITH != 0 {
+        Some(last).filter(is_at)
+    } else if flags & FIND_FROMEND != 0 {
+        (0..=last).rev().find(is_at)
+    } else {
+        (0..=last).find(is_at)
+    }
 }
 
 /// Three-way result as the signed `int` `lstrcmp*` returns.
@@ -636,31 +799,29 @@ fn read_counted_units(
     Ok(units)
 }
 
+/// `units` with each character that has a one-unit counterpart replaced by it,
+/// so the length never changes, as Windows does.
+fn map_case<I: Iterator<Item = char>>(units: &[u16], to_case: impl Fn(char) -> I) -> Vec<u16> {
+    units
+        .iter()
+        .map(|&unit| {
+            let mut mapped = char::from_u32(u32::from(unit))
+                .into_iter()
+                .flat_map(&to_case);
+            match (mapped.next(), mapped.next()) {
+                (Some(single), None) => u16::try_from(u32::from(single)).unwrap_or(unit),
+                _ => unit,
+            }
+        })
+        .collect()
+}
+
 /// `lstrcmp`/`lstrcmpi` and `CompareStringOrdinal` share one comparison:
 /// code-unit ordinal, optionally with simple case folding (WIE has no collation
 /// tables, so ordinal is the whole model).
 fn compare_units(first: &[u16], second: &[u16], ignore_case: bool) -> std::cmp::Ordering {
     if ignore_case {
-        let fold = |units: &[u16]| -> Vec<u16> {
-            units
-                .iter()
-                .map(|&unit| {
-                    char::from_u32(u32::from(unit))
-                        .map(|c| {
-                            let mut lower = c.to_lowercase();
-                            match (lower.next(), lower.next()) {
-                                (Some(single), None)
-                                    if u32::from(single) <= u32::from(u16::MAX) =>
-                                {
-                                    u16::try_from(u32::from(single)).unwrap_or(unit)
-                                }
-                                _ => unit,
-                            }
-                        })
-                        .unwrap_or(unit)
-                })
-                .collect()
-        };
+        let fold = |units| map_case(units, char::to_lowercase);
         fold(first).cmp(&fold(second))
     } else {
         first.cmp(second)
@@ -739,7 +900,7 @@ pub fn handle_compare_string_ordinal(ctx: &mut HandlerContext<'_>) -> Result<Win
     let first_count = low_i32(engine.read_rdx()?, "CompareStringOrdinal cchCount1")?;
     let second_va = engine.read_r8()?;
     let second_count = low_i32(engine.read_r9()?, "CompareStringOrdinal cchCount2")?;
-    let ignore_case = arg(engine, 4)? != 0;
+    let ignore_case = int_arg(engine, 4)? != 0;
     let first = read_counted_units(engine, first_va, first_count)?;
     let second = read_counted_units(engine, second_va, second_count)?;
     ctx.finish(cstr_result(compare_units(&first, &second, ignore_case)))

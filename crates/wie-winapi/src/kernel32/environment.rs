@@ -160,8 +160,9 @@ fn set_environment_variable(
         read_guest_ansi_lossy(ctx.engine, name_va, MAX_ENV_CHARS)?
     };
     // A name containing '=' would produce an environment block that cannot be
-    // parsed back, so Windows rejects it.
-    if name.is_empty() || name.contains('=') {
+    // parsed back, so Windows rejects it. One at the start is fine: `=C:` is
+    // the current directory of drive C.
+    if name.is_empty() || name.get(1..).is_some_and(|rest| rest.contains('=')) {
         ctx.state.process.last_error = super::ERROR_INVALID_PARAMETER;
         return ret_u64(ctx.engine, 0, api);
     }
