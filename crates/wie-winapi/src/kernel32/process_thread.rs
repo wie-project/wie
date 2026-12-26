@@ -5,8 +5,8 @@ use super::{
     EXTENDED_STARTUPINFO_PRESENT, FIXED_SYSTEM_FILETIME, HandlerContext, MEM_COMMIT, MEM_RESERVE,
     OTHER_CONSOLE, PAGE_READWRITE, Result, STACK_SIZE_PARAM_IS_A_RESERVATION,
     THREAD_ENTRY_HOME_AND_RET, WinApiHandlerResult, WinApiState, allocate_fake_heap_block,
-    checked_address, low_u32, read_guest_utf16_lossy, startup_info_handle_list, write_guest_u16,
-    write_guest_u32, write_guest_u64,
+    checked_address, low_u32, processor_count, processor_mask, read_guest_utf16_lossy,
+    startup_info_handle_list, write_guest_u16, write_guest_u32, write_guest_u64,
 };
 
 use crate::guest_layout::{ProcessInformation, StartupInfo};
@@ -171,12 +171,18 @@ pub fn handle_get_current_process(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     ctx.finish(return_value)
 }
 /// Session id WIE reports: one interactive session, the console.
-const FAKE_SESSION_ID: u32 = 1;
+pub(super) const FAKE_SESSION_ID: u32 = 1;
 
 /// Handles `KERNEL32.dll!ProcessIdToSessionId`.
 ///
 /// WIE runs a single guest process in a single session, so any PID it hands out
 /// maps to session 1. The NT service session (0) is never the caller's.
+pub fn handle_wts_get_active_console_session_id(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.finish(u64::from(FAKE_SESSION_ID))
+}
+
 pub fn handle_process_id_to_session_id(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -232,12 +238,12 @@ pub fn handle_get_current_processor_number(
 }
 /// Handles `KERNEL32.dll!GetActiveProcessorCount` / `GetMaximumProcessorCount`.
 ///
-/// One processor in group 0, matching the `dwNumberOfProcessors = 1` topology
-/// `GetSystemInfo` reports; `ALL_PROCESSOR_GROUPS` (0xFFFF) counts the same
-/// one, and any other group does not exist (0).
+/// Every processor `GetSystemInfo` reports is in group 0; `ALL_PROCESSOR_GROUPS`
+/// (0xFFFF) counts the same ones, and any other group does not exist (0).
 pub fn handle_get_processor_count(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let group = ctx.engine.read_rcx()? & 0xFFFF;
-    ctx.finish(u64::from(group == 0 || group == 0xFFFF))
+    let known = group == 0 || group == 0xFFFF;
+    ctx.finish(if known { processor_count().into() } else { 0 })
 }
 /// Handles `KERNEL32.dll!GetActiveProcessorGroupCount` /
 /// `GetMaximumProcessorGroupCount`: a single processor group.
@@ -248,12 +254,12 @@ pub fn handle_get_processor_group_count(
 }
 /// Handles `KERNEL32.dll!FlushProcessWriteBuffers`.
 ///
-/// Guest memory is shared host memory, so there is no write buffer to flush and
-/// nothing to wait for; the call is the documented no-op it is on a
-/// single-processor machine.
+/// A garbage collector calls it so that the other threads can go without a
+/// barrier of their own when they enter and leave managed code.
 pub fn handle_flush_process_write_buffers(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
+    ctx.engine.flush_process_write_buffers();
     ctx.finish(0)
 }
 pub(crate) fn ret_bool_true(
@@ -283,14 +289,16 @@ pub(crate) fn ret_u64(
 }
 pub fn handle_get_process_times(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _process = engine.read_rcx().context("GetProcessTimes RCX")?;
+    let process = engine.read_rcx().context("GetProcessTimes RCX")?;
     let creation = engine.read_rdx().context("GetProcessTimes RDX")?;
     let exit_t = engine.read_r8().context("GetProcessTimes R8")?;
     let kernel = engine.read_r9().context("GetProcessTimes R9")?;
     let user = arg(engine, 4).context("failed to read GetProcessTimes lpUserTime")?;
-    // Fixed synthetic times (100-ns ticks).
+    // The start is real, the processor times are synthetic (100-ns ticks).
     if creation != 0 {
-        write_guest_u64(engine, creation, FIXED_SYSTEM_FILETIME)?;
+        let created = super::with_process_facts(ctx.state, process, |facts| facts.created)
+            .unwrap_or(FIXED_SYSTEM_FILETIME);
+        write_guest_u64(engine, creation, created)?;
     }
     if exit_t != 0 {
         write_guest_u64(engine, exit_t, 0)?;
@@ -311,10 +319,10 @@ pub fn handle_get_process_affinity_mask(
     let proc_mask = engine.read_rdx()?;
     let sys_mask = engine.read_r8()?;
     if proc_mask != 0 {
-        write_guest_u64(engine, proc_mask, 1)?;
+        write_guest_u64(engine, proc_mask, processor_mask())?;
     }
     if sys_mask != 0 {
-        write_guest_u64(engine, sys_mask, 1)?;
+        write_guest_u64(engine, sys_mask, processor_mask())?;
     }
     ret_bool_true(engine, "GetProcessAffinityMask")
 }
@@ -388,7 +396,7 @@ pub fn handle_set_thread_affinity_mask(
     let engine = &mut *ctx.engine;
     let _thread = engine.read_rcx()?;
     let _mask = engine.read_rdx()?;
-    ret_u64(engine, 1, "SetThreadAffinityMask")
+    ret_u64(engine, processor_mask(), "SetThreadAffinityMask")
 }
 /// Handles `KERNEL32.dll!ResumeThread`.
 ///
@@ -488,12 +496,24 @@ pub fn handle_create_job_object_a(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     ctx.state.process.last_error = 0;
     ctx.finish(handle)
 }
-/// Handles `KERNEL32.dll!AssignProcessToJobObject` — return TRUE (tracked in state).
+/// Handles `KERNEL32.dll!AssignProcessToJobObject`.
+///
+/// A process the caller holds no object of is in no job, and the call still
+/// succeeds: a job limits nothing here.
 pub fn handle_assign_process_to_job_object(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let _job = ctx.engine.read_rcx()?;
-    let _proc = ctx.engine.read_rdx()?;
+    let job = ctx.engine.read_rcx()?;
+    let process = ctx.engine.read_rdx()?;
+    let sync = &ctx.state.kernel.sync;
+    let process = if process == u64::MAX {
+        sync.own_process()
+    } else {
+        sync.process_by_handle(process)
+    };
+    if let (Some(job), Some(process)) = (sync.job(job), process) {
+        let _joined = process.join_job(&job);
+    }
     ctx.last_error().set_process_last_error(0);
     ctx.finish(1)
 }
@@ -1099,8 +1119,8 @@ fn split_command_line(line: &str) -> Vec<String> {
 
 /// Turn a CreateProcess app/module name into a guest path the volume mapper
 /// understands: `C:\child.exe` stays drive-qualified, a bare `child.exe` or
-/// `\child.exe` gets the `C:` prefix (Windows searches PATH + cwd; WIE
-/// resolves the C: volume root).
+/// `\child.exe` gets the `C:` prefix, for a name [`find_program`] did not
+/// find or was not asked for.
 fn qualify_child_guest_path(raw: &str) -> String {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() {
@@ -1113,6 +1133,33 @@ fn qualify_child_guest_path(raw: &str) -> String {
     } else {
         format!(r"C:\{trimmed}")
     }
+}
+
+/// The program the first word of a command line names, as `CreateProcess` looks
+/// for it: `.exe` goes to a name without an extension, and a name without a
+/// folder is searched for in the folders of `SearchPath`.
+fn find_program(state: &WinApiState, name: &str) -> Option<String> {
+    let base = name.rsplit(['\\', '/']).next()?;
+    let file = if base.contains('.') {
+        name.to_owned()
+    } else {
+        format!("{name}.exe")
+    };
+    let candidates = if base.len() == name.len() && !name.contains(':') {
+        super::module::default_search_dirs(state)
+            .iter()
+            .map(|dir| format!("{}\\{file}", dir.trim_end_matches(['\\', '/'])))
+            .collect()
+    } else {
+        vec![crate::vfs::resolve_full_windows_path(
+            &state.file_io.cwd_utf8(),
+            &file,
+        )]
+    };
+    candidates.into_iter().find(|path| {
+        crate::vfs::guest_path_to_host(&state.file_io.volumes, path)
+            .is_some_and(|mapped| mapped.host.is_file())
+    })
 }
 
 /// Write the four `PROCESS_INFORMATION` fields into the guest buffer. The
@@ -1138,7 +1185,7 @@ fn write_process_information(
 
 /// Whether this spawn is `cmd /c cls`, which a CRT's `system("cls")` runs.
 ///
-/// WIE ships no `cmd.exe`, so this one command runs on the host.
+/// A console game does so before every frame, so it does not start a process.
 fn is_cmd_cls(module: &str, args: &[String]) -> bool {
     let base = module.rsplit(['\\', '/']).next().unwrap_or(module);
     (base.eq_ignore_ascii_case("cmd") || base.eq_ignore_ascii_case("cmd.exe"))
@@ -1274,7 +1321,12 @@ pub(crate) fn create_process(
         return finish_cmd_cls(ctx, process_information_va);
     }
 
-    let qualified = qualify_child_guest_path(&app_guest_path);
+    let qualified = if app_name_va == 0 {
+        find_program(state, &app_guest_path)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| qualify_child_guest_path(&app_guest_path));
     // A NULL command line makes the application name the whole of it.
     let command_line = if command_line.is_empty() {
         app_guest_path
@@ -1336,8 +1388,11 @@ pub(crate) fn create_process(
         startup_info_va,
         inherit_handle_list.as_deref(),
     )?;
+    let own_console = creation_flags & u64::from(OTHER_CONSOLE) != 0;
+    let named = extended_startup_pseudo_console(engine, creation_flags, startup_info_va);
     inherited.stdio.off_terminal =
-        !state.process.ctrl.on_terminal() || creation_flags & u64::from(OTHER_CONSOLE) != 0;
+        named.is_none() && (own_console || !state.process.ctrl.on_terminal());
+    inherited.stdio.pseudo_console = named.or_else(|| state.process.ctrl.pseudo_console());
     inherited.stdio.ignores_ctrl_c =
         state.process.ctrl.ignored() || creation_flags & u64::from(CREATE_NEW_PROCESS_GROUP) != 0;
     if !state
@@ -1372,8 +1427,8 @@ pub fn handle_create_process_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     // @0x30, lpEnvironment @0x38, lpCurrentDirectory @0x40, lpStartupInfo
     // @0x48, lpProcessInformation @0x50. The security attributes are accepted
     // and ignored (documented emulator scope).
-    let inherit_handles = arg(engine, 4).unwrap_or(0) != 0;
-    let creation_flags = arg(engine, 5).unwrap_or(0);
+    let inherit_handles = arg(engine, 4).unwrap_or(0) & 0xffff_ffff != 0;
+    let creation_flags = arg(engine, 5).unwrap_or(0) & 0xffff_ffff;
     let environment_va = arg(engine, 6)?;
     let current_directory_va = arg(engine, 7)?;
     let startup_info_va = arg(engine, 8).unwrap_or(0);
@@ -1402,8 +1457,8 @@ pub fn handle_create_process_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let command_line_va = engine.read_rdx()?;
     let _proc_attrs = engine.read_r8()?;
     let _thread_attrs = engine.read_r9()?;
-    let inherit_handles = arg(engine, 4).unwrap_or(0) != 0;
-    let creation_flags = arg(engine, 5).unwrap_or(0);
+    let inherit_handles = arg(engine, 4).unwrap_or(0) & 0xffff_ffff != 0;
+    let creation_flags = arg(engine, 5).unwrap_or(0) & 0xffff_ffff;
     let environment_va = arg(engine, 6)?;
     let current_directory_va = arg(engine, 7)?;
     let startup_info_va = arg(engine, 8).unwrap_or(0);
@@ -1464,6 +1519,19 @@ fn extended_startup_handle_list(
         return None;
     }
     startup_info_handle_list(engine, startup_info_va)
+}
+
+/// The pseudo console a `STARTUPINFOEXW` puts the child on.
+fn extended_startup_pseudo_console(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    creation_flags: u64,
+    startup_info_va: u64,
+) -> Option<std::sync::Arc<crate::console::PseudoConsole>> {
+    if creation_flags & EXTENDED_STARTUPINFO_PRESENT == 0 {
+        return None;
+    }
+    let handle = super::proc_attributes::startup_info_pseudo_console(engine, startup_info_va)?;
+    crate::console::pty::find(handle)
 }
 
 /// Handles `KERNEL32.dll!OpenProcess` — a handle of the caller's own to any

@@ -1129,7 +1129,7 @@ pub(super) fn handle_nt_query_information_thread(
     // carries — `thread_info` describes the thread, whose process is this one.
     thread_info[16..24].copy_from_slice(&u64::from(ctx.state.process.process_id).to_le_bytes());
     thread_info[24..32].copy_from_slice(&tid.to_le_bytes());
-    thread_info[32..40].copy_from_slice(&1_u64.to_le_bytes()); // AffinityMask
+    thread_info[32..40].copy_from_slice(&crate::kernel32::processor_mask().to_le_bytes()); // AffinityMask
     // Priority stays 0 (NORMAL_PRIORITY_CLASS relative); BasePriority matches
     // what PROCESS_BASIC_INFORMATION reports.
     thread_info[44] = BASE_PRIORITY_NORMAL;
@@ -1231,6 +1231,8 @@ fn object_facts(state: &crate::WinApiState, handle: u64) -> Option<ObjectFacts> 
         }
         KernelObject::Port(_) => facts("IoCompletion", 0x001F_0003),
         KernelObject::Job(_) => facts("Job", 0x001F_003F),
+        // Toolhelp keeps its snapshot in a section.
+        KernelObject::ProcessSnapshot(_) => facts("Section", SECTION_ALL_ACCESS),
     })
 }
 
@@ -1327,13 +1329,9 @@ pub(super) fn handle_nt_query_object(ctx: &mut HandlerContext<'_>) -> Result<Win
 
 /// Handles `RtlVirtualUnwind2` — the unwind step `msvcr110`/`msvcr120` import.
 ///
-/// It returns an exception handler pointer or NULL, so there is no NTSTATUS to
-/// report; WIE's existing `RtlVirtualUnwind` answers "no unwind info, no
-/// handler" (NULL, with the frame out-parameter zeroed), which is the same
-/// contract and the honest answer for frames no module has registered with
-/// WIE's table-driven unwinder.
+/// The arguments `RtlVirtualUnwind` takes, with some of its own after them.
 pub(super) fn handle_rtl_virtual_unwind2(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    crate::kernel32::handle_rtl_virtual_unwind(ctx)
+    crate::kernel32::context::handle_rtl_virtual_unwind(ctx)
 }
