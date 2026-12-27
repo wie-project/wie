@@ -1,6 +1,29 @@
 # UX plan: make Windows apps behave like Mac apps
 
-26 December 2026, on `857a710b` plus uncommitted work. macOS 26.5, Retina display, dark mode, French system. Nothing in this plan is implemented yet.
+26 December 2026, on `857a710b` plus uncommitted work. macOS 26.5, Retina display, dark mode, French system.
+
+## Status
+
+27 December 2026: all six steps are implemented on `feat/mac-ux`. The findings below describe the state before that work.
+
+| Step | Seen in a real run | Covered by unit tests only, or not checked |
+|---|---|---|
+| 1. Losing work | Notepad asks before it quits; Force Quit; message box buttons | Links and folders that open on the Mac; a real drag of files from Finder |
+| 2. Menus | Qt menu in the macOS bar; Notepad's right-click menu pastes; app and Window menus | |
+| 3. Title bars | VSCodium, Audacity and Notepad windows; the title follows Save As | Dragging and resizing by hand along the top edge |
+| 4. Clipboard and typing | Text, HTML, pictures and files both ways through a private pasteboard; composition with a test program | A real Japanese input method, the accent menu, the emoji panel |
+| 5. Dark mode and Retina | Dark start-up; Notepad, Qt and VSCodium at 192 DPI | Switching light and dark while an app runs |
+| 6. System integration | Tray icon, its tooltip, click and menu; an application per installed program | Several displays (one was at hand), Dock bar and bounce, the pointer on screen, a notification from start to end |
+
+Frame times at 96 and 192 DPI: DOOM Retro 16.7 ms and 16.7 ms (median), VSCodium scrolling 19.4 ms and 20.2 ms.
+
+Known limits:
+
+- Programs are told 96 DPI unless `WIE_DPI=192` is set, so text is still soft by default on a Retina display.
+- Notifications go through `osascript`, so macOS shows them as coming from Script Editor.
+- Programs installed before this change get their application when they are installed again with `--force`.
+- The applications in `~/Applications` start the `wie` that made them. If it moves, they say so and ask for a new install.
+- Icons from `.ico` files (`LR_LOADFROMFILE`) are not loaded, and `DrawIcon` still draws nothing.
 
 ## Verdict
 
