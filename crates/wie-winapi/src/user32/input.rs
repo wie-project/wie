@@ -152,10 +152,11 @@ pub fn handle_set_cursor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let hidden = state.cursor_hidden();
     state.window_state().touch_window_mirror();
     if cursor_handle != 0 {
+        let image = state.window_state().icons.get(cursor_handle);
         state
             .present()
             .channel
-            .set_cursor_id(super::stock_cursor_id(cursor_handle));
+            .set_cursor(super::stock_cursor_id(cursor_handle), image);
     }
     // Hovering changes the cursor without a repaint, so nothing else would
     // bring the host around to apply it.
@@ -450,34 +451,6 @@ pub fn handle_to_unicode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 /// on this layout is ASCII either way.
 pub fn handle_to_ascii(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     translate_key(ctx, 1)
-}
-
-/// Handles `USER32.dll!CreateCursor(instance, x, y, width, height, and, xor)`.
-///
-/// Only whether it shows anything matters: every cursor that is not one of the
-/// system's appears as the arrow.
-pub fn handle_create_cursor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let width = engine.read_r9()? & 0xffff_ffff;
-    let height = crate::win64_args::arg(engine, 4)? & 0xffff_ffff;
-    let and_va = crate::win64_args::arg(engine, 5)?;
-    let xor_va = crate::win64_args::arg(engine, 6)?;
-    if width == 0 || height == 0 || width > 256 || height > 256 || and_va == 0 || xor_va == 0 {
-        return ctx.finish(0);
-    }
-    // Two 1-bit planes with rows of whole words. A pixel whose AND bit is set
-    // and whose XOR bit is not leaves the screen as it is.
-    let length = usize::try_from(width.div_ceil(16) * 2 * height)?;
-    let mut and = vec![0_u8; length];
-    let mut xor = vec![0_u8; length];
-    engine.mem_read(and_va, &mut and)?;
-    engine.mem_read(xor_va, &mut xor)?;
-    let blank = and.iter().all(|&bits| bits == 0xFF) && xor.iter().all(|&bits| bits == 0);
-    ctx.finish(if blank {
-        super::BLANK_CURSOR_HANDLE
-    } else {
-        super::FAKE_CURSOR_HANDLE
-    })
 }
 
 /// Handles the calls whose answer is always `FALSE` or `NULL`.

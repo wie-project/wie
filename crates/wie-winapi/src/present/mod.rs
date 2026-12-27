@@ -347,6 +347,10 @@ pub struct PresentChannel {
     pub(crate) compositions: Mutex<crate::imm32::PendingCompositions>,
     /// The `IDC_*` id of the cursor the guest last selected.
     cursor_id: std::sync::atomic::AtomicU32,
+    /// What the guest asked of the menu bar and the Dock, oldest first.
+    desktop_requests: Mutex<Vec<crate::desktop::DesktopRequest>>,
+    /// The picture of the selected cursor, when it is not one of the system's.
+    cursor_image: Mutex<Option<Arc<crate::user32::icons::Icon>>>,
 }
 
 /// A show state the guest gave one of its top-level windows.
@@ -440,6 +444,8 @@ impl PresentChannel {
             show_requests: Mutex::default(),
             compositions: Mutex::default(),
             cursor_id: std::sync::atomic::AtomicU32::new(32512),
+            desktop_requests: Mutex::new(Vec::new()),
+            cursor_image: Mutex::new(None),
         }
     }
 
@@ -517,14 +523,46 @@ impl PresentChannel {
         )
     }
 
-    pub(crate) fn set_cursor_id(&self, id: u32) {
+    pub(crate) fn push_desktop_request(&self, request: crate::desktop::DesktopRequest) {
+        self.desktop_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request);
+    }
+
+    /// Take what the guest asked of the desktop, oldest first (host side).
+    #[must_use]
+    pub fn take_desktop_requests(&self) -> Vec<crate::desktop::DesktopRequest> {
+        std::mem::take(
+            &mut *self
+                .desktop_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    pub(crate) fn set_cursor(&self, id: u32, image: Option<Arc<crate::user32::icons::Icon>>) {
         self.cursor_id.store(id, Ordering::Relaxed);
+        *self
+            .cursor_image
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = image;
     }
 
     /// The `IDC_*` id of the cursor the guest last selected (host read).
     #[must_use]
     pub fn cursor_id(&self) -> u32 {
         self.cursor_id.load(Ordering::Relaxed)
+    }
+
+    /// The picture of the cursor the guest last selected, unless it is one of
+    /// the system's (host read).
+    #[must_use]
+    pub fn cursor_image(&self) -> Option<Arc<crate::user32::icons::Icon>> {
+        self.cursor_image
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The guest's composed "hide the pointer" flag — host read only, a copy

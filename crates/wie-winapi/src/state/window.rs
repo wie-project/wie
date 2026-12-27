@@ -218,6 +218,8 @@ pub struct PendingNativePrintJob {
 /// caller snapshots the whole window state.
 pub struct WindowState {
     pub(crate) window_long_ptr_values: Vec<(u64, i64, u64)>,
+    pub(crate) icons: crate::user32::icons::IconStore,
+    pub(crate) desktop: crate::desktop::DesktopState,
     /// Per-window property list (`SetPropW`/`GetPropW`/`RemovePropW`):
     /// `(hwnd, name, value)`.
     pub(crate) window_props: Vec<(u64, String, u64)>,
@@ -623,6 +625,8 @@ impl WindowState {
 impl Default for WindowState {
     fn default() -> Self {
         Self {
+            icons: crate::user32::icons::IconStore::default(),
+            desktop: crate::desktop::DesktopState::default(),
             dialog_result_va: 0,
             modal_frames: foldhash::HashMap::new(),
             next_window_class_atom: 0xC000,
