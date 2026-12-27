@@ -929,6 +929,38 @@ pub fn handle_pat_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     ctx.finish(1)
 }
 
+/// Fill `area` of the bitmap or window a DC draws on; `false` for a DC that has
+/// neither.
+pub(super) fn fill_area(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    hdc: u64,
+    area: IRect,
+    color: u32,
+) -> Result<bool> {
+    if super::text::fill_bitmap(engine, state, hdc, area, color)? {
+        return Ok(true);
+    }
+    let Some(target) = resolve_dest_info(state, hdc) else {
+        return Ok(false);
+    };
+    let (width, height) = (area.width(), area.height());
+    for rect in dest_rects(state, &target, area.left, area.top, width, height) {
+        fill_rect_surface(
+            state,
+            target.hwnd,
+            target.width,
+            target.height,
+            rect.left.saturating_add(target.offset_x),
+            rect.top.saturating_add(target.offset_y),
+            rect.width(),
+            rect.height(),
+            color,
+        );
+    }
+    Ok(true)
+}
+
 /// Handles `GDI32.dll!FillRect` — fills the RECT with the given brush.
 pub fn handle_fill_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -944,41 +976,14 @@ pub fn handle_fill_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
         })
         .context("failed to read RECT")?;
 
-        let color = brush_color(state, crate::handles::Hbrush::from(brush));
-        let area = IRect {
-            left,
-            top,
-            right,
-            bottom,
-        };
-        if let Some(color) = color
-            && super::text::fill_bitmap(engine, state, hdc, area, color)?
-        {
-            filled = true;
-        } else if let Some(color) = color
-            && let Some(dest_window) = resolve_dest_info(state, hdc)
-        {
-            for rect in dest_rects(
-                state,
-                &dest_window,
+        if let Some(color) = brush_color(state, crate::handles::Hbrush::from(brush)) {
+            let area = IRect {
                 left,
                 top,
-                right.saturating_sub(left),
-                bottom.saturating_sub(top),
-            ) {
-                fill_rect_surface(
-                    state,
-                    dest_window.hwnd,
-                    dest_window.width,
-                    dest_window.height,
-                    rect.left.saturating_add(dest_window.offset_x),
-                    rect.top.saturating_add(dest_window.offset_y),
-                    rect.width(),
-                    rect.height(),
-                    color,
-                );
-            }
-            filled = true;
+                right,
+                bottom,
+            };
+            filled = fill_area(engine, state, hdc, area, color)?;
         }
     }
 

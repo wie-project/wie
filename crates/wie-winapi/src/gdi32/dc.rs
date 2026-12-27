@@ -13,11 +13,12 @@ use anyhow::{Context, Result};
 use crate::guest_layout::Rect;
 use crate::guest_memory::{read_u32, with_typed_write};
 use crate::handles::{Hbitmap, Hbrush, Hdc, Hfont, Hpen};
+use crate::user32::low_i32;
 use crate::win64_args::{ArgReg, arg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
-use super::finish_after_discarding;
 use super::state::{DcKind, GdiObject, StockSelectKind, stock_select_kind, swap_colorref};
+use super::{IRect, finish_after_discarding};
 
 /// `SIMPLEREGION` (wingdi.h) — what every clip operation that reports a region
 /// kind answers: WIE keeps no clip region, so a DC's clip is exactly the
@@ -291,22 +292,78 @@ pub fn handle_modify_world_transform(ctx: &mut HandlerContext<'_>) -> Result<Win
 
 // ── Paths and drawing ───────────────────────────────────────────────────
 
-/// Handles `GDI32.dll!MoveToEx` — writes the untracked previous position as
-/// the `(0, 0)` `POINT` and reports success.
+/// Handles `GDI32.dll!MoveToEx` — sets the current position and reports the
+/// previous one.
 pub fn handle_move_to_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _hdc = read_arg(engine, ArgReg::Rcx, "MoveToEx")?;
-    let _x = read_arg(engine, ArgReg::Rdx, "MoveToEx")?;
-    let _y = read_arg(engine, ArgReg::R8, "MoveToEx")?;
+    let hdc = read_arg(engine, ArgReg::Rcx, "MoveToEx")?;
+    let x = low_i32(read_arg(engine, ArgReg::Rdx, "MoveToEx")?, "MoveToEx x")?;
+    let y = low_i32(read_arg(engine, ArgReg::R8, "MoveToEx")?, "MoveToEx y")?;
     let point_va = read_arg(engine, ArgReg::R9, "MoveToEx")?;
-    write_point(engine, point_va, 0, 0, "MoveToEx")?;
+    let (old_x, old_y) = move_position(ctx.state, hdc, (x, y));
+    write_point(engine, point_va, old_x, old_y, "MoveToEx")?;
     ctx.finish(TRUE)
 }
 
-/// Handles `GDI32.dll!LineTo` — accepted; strokes are rasterised by the
-/// guest's own code, not here.
+/// Set the current position of a DC; returns the one it had.
+fn move_position(state: &mut WinApiState, hdc: u64, to: (i32, i32)) -> (i32, i32) {
+    let dc = state.gdi_state().find_dc_mut(Hdc::from(hdc));
+    dc.map_or((0, 0), |dc| std::mem::replace(&mut dc.position, to))
+}
+
+/// Handles `GDI32.dll!LineTo` on a window or a bitmap.
+// shortcut: one pixel wide, solid and not on a printed page, until an installed
+// app draws other lines.
 pub fn handle_line_to(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    finish_after_discarding(ctx, 3, TRUE)
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let hdc = read_arg(engine, ArgReg::Rcx, "LineTo")?;
+    let x = low_i32(read_arg(engine, ArgReg::Rdx, "LineTo")?, "LineTo x")?;
+    let y = low_i32(read_arg(engine, ArgReg::R8, "LineTo")?, "LineTo y")?;
+    let from = move_position(state, hdc, (x, y));
+    let pen = state.gdi_state().find_dc(Hdc::from(hdc));
+    let pen = pen.and_then(|dc| dc.selected_pen);
+    let pen = pen.unwrap_or(Hpen::from(super::state::STOCK_BLACK_PEN_HANDLE));
+    if let Some(color) = super::state::pen_color(state, pen) {
+        for run in line_runs(from, (x, y)) {
+            super::blit::fill_area(engine, state, hdc, run, color)?;
+        }
+    }
+    ctx.finish(TRUE)
+}
+
+/// The pixels of a line as rectangles, without its last point, as GDI draws it.
+fn line_runs(from: (i32, i32), to: (i32, i32)) -> Vec<IRect> {
+    // No surface is larger: a wild coordinate must not take forever.
+    let near = |(x, y): (i32, i32)| {
+        let limit = 32_767;
+        (x.clamp(-limit, limit), y.clamp(-limit, limit))
+    };
+    let ((x0, y0), (x1, y1)) = (near(from), near(to));
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let steps = dx.abs().max(dy.abs());
+    let at = |delta: i32, step: i32| {
+        let (delta, step, steps) = (i64::from(delta), i64::from(step), i64::from(steps));
+        // Rounded half away from zero, so that both directions agree.
+        let twice = 2 * delta * step + delta.signum() * steps;
+        i32::try_from(twice / (2 * steps)).unwrap_or(0)
+    };
+    let mut runs: Vec<IRect> = Vec::new();
+    for step in 0..steps {
+        let pixel = IRect::from_xywh(x0 + at(dx, step), y0 + at(dy, step), 1, 1);
+        match runs.last_mut() {
+            Some(run) if run.top == pixel.top && run.bottom == pixel.bottom => {
+                run.left = run.left.min(pixel.left);
+                run.right = run.right.max(pixel.right);
+            }
+            Some(run) if run.left == pixel.left && run.right == pixel.right => {
+                run.top = run.top.min(pixel.top);
+                run.bottom = run.bottom.max(pixel.bottom);
+            }
+            _ => runs.push(pixel),
+        }
+    }
+    runs
 }
 
 /// Handles `GDI32.dll!PolyBezierTo` — accepted, see [`handle_line_to`].
@@ -404,6 +461,19 @@ fn write_point(
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_leaves_out_its_last_point() {
+        let rect = |x, y, width, height| IRect::from_xywh(x, y, width, height);
+        assert_eq!(line_runs((2, 3), (7, 3)), [rect(2, 3, 5, 1)]);
+        assert_eq!(line_runs((2, 7), (2, 3)), [rect(2, 4, 1, 4)]);
+        let diagonal = line_runs((0, 0), (3, 3));
+        assert_eq!(
+            diagonal,
+            [rect(0, 0, 1, 1), rect(1, 1, 1, 1), rect(2, 2, 1, 1)]
+        );
+        assert!(line_runs((5, 5), (5, 5)).is_empty());
+    }
     use crate::gdi32::state::{DibSection, STOCK_BLACK_PEN_HANDLE, STOCK_WHITE_BRUSH_HANDLE};
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
     use wie_cpu::{CpuEngine, IcedCpu};

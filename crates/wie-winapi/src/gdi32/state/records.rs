@@ -100,6 +100,8 @@ pub struct DcRecord {
     pub text_align: u32,
     /// `SetLayout` flags (0 = left-to-right); recorded, never mirrored.
     pub layout: u32,
+    /// The current position: where `LineTo` starts.
+    pub position: (i32, i32),
 }
 
 /// A DIBSECTION allocated by CreateDIBSection (or a compatible bitmap).
@@ -407,6 +409,7 @@ impl GdiState {
             map_mode: 1,           // MM_TEXT
             text_align: 0,
             layout: 0,
+            position: (0, 0),
         }
     }
 
@@ -667,12 +670,20 @@ impl GdiObject {
 
 /// Resolve a brush handle to its 0RGB color.
 ///
-/// Recognizes the stock brushes returned by `GetStockObject`; anything else
-/// must be a live [`BrushRecord`]. Returns `None` for the NULL_BRUSH (no
+/// Recognizes the stock brushes returned by `GetStockObject`, the system ones
+/// of `GetSysColorBrush`, and the `COLOR_x + 1` a class or `FillRect` may name
+/// instead of a brush; anything else must be a live [`BrushRecord`]. Returns `None` for the NULL_BRUSH (no
 /// pixels change) and for unknown handles.
 #[must_use]
 pub fn brush_color(state: &mut WinApiState, brush_handle: Hbrush) -> Option<u32> {
+    use crate::user32::{FAKE_SYSTEM_COLOR_BRUSH_BASE as SYSTEM_BRUSHES, window::sys_color};
     match brush_handle.as_u64() {
+        index @ 1..=32 => Some(sys_color(
+            u32::try_from(index).unwrap_or(1).saturating_sub(1),
+        )),
+        brush @ SYSTEM_BRUSHES.. if brush - SYSTEM_BRUSHES <= 32 => Some(sys_color(
+            u32::try_from(brush - SYSTEM_BRUSHES).unwrap_or(0),
+        )),
         STOCK_WHITE_BRUSH_HANDLE => Some(0x00FF_FFFF),
         STOCK_BLACK_BRUSH_HANDLE => Some(0),
         STOCK_GRAY_BRUSH_HANDLE => Some(0x0080_8080),
