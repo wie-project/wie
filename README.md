@@ -15,6 +15,16 @@ WIE runs 64-bit Windows PE binaries on Apple Silicon macOS without a Windows ins
 
 Only 64-bit user-mode PE64 binaries are supported; 32-bit binaries and full Windows compatibility are out of scope. See [Status](https://github.com/wie-project/wie/wiki/status) for the full capability matrix, benchmarks, and roadmap.
 
+## Screenshots
+
+Unmodified Windows programs, each in its own macOS window:
+
+| | |
+| --- | --- |
+| ![VSCodium editing a Python file](docs/images/vscodium.png)<br>VSCodium | ![The Godot editor with a 3D scene](docs/images/godot.png)<br>Godot, on Vulkan |
+| ![Audacity with a stereo track](docs/images/audacity.png)<br>Audacity 4 | ![ILSpy showing a decompiled .NET library](docs/images/ilspy.png)<br>ILSpy, on .NET 10 |
+| ![DOOM Retro playing a Freedoom level](docs/images/doom-retro.png)<br>DOOM Retro, with Freedoom | ![The PPSSPP main screen](docs/images/ppsspp.png)<br>PPSSPP |
+
 ## Quick start
 
 Download a prebuilt Apple Silicon binary from [GitHub Releases](https://github.com/wie-project/wie/releases), or build from source on Apple Silicon macOS with Rust 1.97 or newer:
