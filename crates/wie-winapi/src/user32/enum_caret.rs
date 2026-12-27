@@ -84,8 +84,8 @@ struct WindowEnumeration {
 }
 
 static ENUMERATIONS: Mutex<Vec<WindowEnumeration>> = Mutex::new(Vec::new());
-/// Far from the ids of the font and DirectInput enumerations, which the runtime
-/// continues through the same entry point.
+/// Far from the ids of the font and DirectInput enumerations, and without the bit
+/// of the display walks: the runtime continues them all through one entry point.
 static NEXT_ENUMERATION: AtomicU64 = AtomicU64::new(1 << 62);
 
 fn enumerations() -> MutexGuard<'static, Vec<WindowEnumeration>> {
