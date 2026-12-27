@@ -664,6 +664,11 @@ fn frame_layer(translucent: bool) -> Retained<CALayer> {
     layer.setMagnificationFilter(unsafe { kCAFilterNearest });
     // Saying that a frame is opaque lets Core Animation skip the blend.
     layer.setOpaque(!translucent);
+    // It is blended all the same. A guest may leave any alpha in a frame whose
+    // alpha Windows ignores, and over black only its colours are left.
+    if !translucent {
+        layer.setBackgroundColor(Some(&objc2_app_kit::NSColor::blackColor().CGColor()));
+    }
     layer
 }
 

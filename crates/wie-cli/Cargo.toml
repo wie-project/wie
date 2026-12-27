@@ -112,12 +112,12 @@ rfd = { version = "0.17", default-features = false }
 # default-features off: app-kit 0.3 makes `default` = every AppKit feature (and
 # its optional framework deps), which would drag in CloudKit/CoreData/CoreImage
 # bindings this crate never names.
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSView", "NSWindow", "NSPrintInfo", "NSPrintPanel", "NSPageLayout", "NSImage", "NSImageRep", "NSImageView", "NSBox", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSBitmapImageRep", "NSPrintOperation", "NSGraphics", "NSAlert", "NSButton", "NSScreen", "NSApplication", "NSDockTile", "NSAppearance", "NSColor", "NSControl", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "objc2-quartz-core"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSView", "NSWindow", "NSPrintInfo", "NSPrintPanel", "NSPageLayout", "NSImage", "NSImageRep", "NSImageView", "NSBox", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSBitmapImageRep", "NSPrintOperation", "NSGraphics", "NSAlert", "NSButton", "NSScreen", "NSApplication", "NSDockTile", "NSAppearance", "NSColor", "NSControl", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "objc2-quartz-core", "objc2-core-graphics"] }
 # Core Animation for the IOSurface present path (`gui/present_layer.rs`): the
 # CALayer whose `contents` is the guest frame, plus CATransaction to publish it
 # without an implicit animation. Must be the same 0.3 line as objc2-app-kit
 # 0.3, or NSView::layer() would hand back a CALayer of the other type.
-objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CATransaction", "objc2-core-foundation"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics"] }
 # Safe IOSurface wrapper for `gui/present_layer.rs`: all GPU and IOSurface
 # FFI (`objc2-metal`, `objc2-io-surface`, `objc2-core-foundation`) lives
 # exclusively inside `safe-metal`.
