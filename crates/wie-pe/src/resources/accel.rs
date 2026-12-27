@@ -1,22 +1,20 @@
 //! `RT_ACCELERATOR` table parsing.
 //!
-//! Layout (winuser.h `ACCEL`, as stored in the resource): a sequence of
-//! 6-byte entries, each `WORD fFlags`, `WORD wAnsi`, `WORD wId` — little
-//! endian, no count, no terminator.
+//! Layout (`ACCELTABLEENTRY`): a sequence of 8-byte entries, each
+//! `WORD fFlags`, `WORD wAnsi`, `WORD wId`, `WORD padding` — little endian,
+//! no count. The in-memory `ACCEL` of winuser.h has no padding.
 
 use crate::PeSectionMap;
 
 use super::common::{RT_ACCELERATOR, parse_resource_type, read_u16_at};
 
-/// Byte size of one `ACCEL` entry (three `WORD`s: `fFlags`, `wAnsi`, `wId`).
-const ACCEL_ENTRY_SIZE: usize = 6;
+/// Byte size of one `ACCELTABLEENTRY` (four `WORD`s: `fFlags`, `wAnsi`, `wId`,
+/// padding).
+const ACCEL_ENTRY_SIZE: usize = 8;
 
 /// One parsed `RT_ACCELERATOR` table.
 ///
-/// Layout (winuser.h `ACCEL`, as stored in the resource): a sequence of
-/// 6-byte entries, each `WORD fFlags`, `WORD wAnsi`, `WORD wId` — little
-/// endian, no count, no terminator. `LoadAcceleratorsW` resolves a table by
-/// id; `TranslateAccelerator` walks these entries per keystroke.
+/// `LoadAcceleratorsW` resolves a table by id; `TranslateAccelerator` walks these entries per keystroke.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccelTemplate {
     /// Table id (the resource name at the second directory level); named
@@ -48,15 +46,15 @@ pub fn parse_accelerators(image: &[u8], sections: &[PeSectionMap]) -> Vec<AccelT
 
 /// Parse one `RT_ACCELERATOR` table from its resource bytes.
 ///
-/// Layout: 6 bytes per entry (`WORD fFlags`, `WORD wAnsi`, `WORD wId`), no
-/// count and no terminator. A trailing partial entry (fewer than 6 bytes) is
+/// Layout: 8 bytes per entry (`WORD fFlags`, `WORD wAnsi`, `WORD wId`, `WORD`
+/// padding), no count. A trailing partial entry (fewer than 8 bytes) is
 /// dropped; a table with no full entry at all is treated as absent — the same
 /// lenient contract as the other resource parsers.
 pub(crate) fn parse_accel_table(table_id: u16, lang: u16, bytes: &[u8]) -> Option<AccelTemplate> {
     // The table has no count field, but its byte length bounds the entries.
     let mut entries = Vec::with_capacity(bytes.len() / ACCEL_ENTRY_SIZE);
     let mut pos = 0usize;
-    // A partial trailing entry (fewer than 6 bytes) ends the walk; the table
+    // A partial trailing entry (fewer than 8 bytes) ends the walk; the table
     // has no count field.
     while let Some(entry) = bytes.get(pos..pos.checked_add(ACCEL_ENTRY_SIZE)?) {
         // `entry` is exactly `ACCEL_ENTRY_SIZE` bytes, so every field read
@@ -88,12 +86,13 @@ mod tests {
     use super::super::common::test_util::*;
     use super::*;
 
-    /// Emit one `ACCEL` resource entry: `WORD fFlags`, `WORD wAnsi`, `WORD wId`.
+    /// Emit one `ACCELTABLEENTRY`: flags, key, command id, padding.
     fn accel_entry(flags: u16, key: u16, id: u16) -> Vec<u8> {
         let mut bytes = Vec::new();
         put_u16(&mut bytes, flags);
         put_u16(&mut bytes, key);
         put_u16(&mut bytes, id);
+        put_u16(&mut bytes, 0);
         bytes
     }
 
@@ -129,7 +128,7 @@ mod tests {
 
     #[test]
     fn truncated_accel_table_is_lenient() {
-        // A trailing partial entry (fewer than 6 bytes) is dropped, not fatal.
+        // A trailing partial entry (fewer than 8 bytes) is dropped, not fatal.
         let mut block_bytes = Vec::new();
         block_bytes.extend(accel_entry(0x0001, 0x4E, 0x0100));
         put_u16(&mut block_bytes, 0x0009);
