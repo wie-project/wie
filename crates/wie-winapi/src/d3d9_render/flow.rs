@@ -14,7 +14,7 @@
 //! comparisons, `D3DSPC_*`) lives here too — it is identical in both stages.
 
 use crate::d3d9_shader::{PsInstruction, PsOp};
-use ahash::HashMapExt;
+use foldhash::HashMapExt;
 
 /// The vs_2_0 subroutine call-stack depth limit (`call`/`callnz` nesting).
 pub(super) const CALL_DEPTH_LIMIT: usize = 32;
@@ -79,7 +79,7 @@ pub(super) struct FlowMap {
     /// `rep` pc → the matching `endrep` pc.
     rep_end: Vec<Option<usize>>,
     /// `label l#` regnum → the label instruction's pc (`call` targets).
-    label_pc: ahash::HashMap<u16, usize>,
+    label_pc: foldhash::HashMap<u16, usize>,
 }
 
 impl FlowMap {
@@ -96,7 +96,7 @@ impl FlowMap {
             else_endif: vec![None; instruction_count],
             loop_end: vec![None; instruction_count],
             rep_end: vec![None; instruction_count],
-            label_pc: ahash::HashMap::new(),
+            label_pc: foldhash::HashMap::new(),
         };
         // A branch entry tracks (if_pc, else_pc) so an `endif` can resolve
         // both the if's target and the else's target.

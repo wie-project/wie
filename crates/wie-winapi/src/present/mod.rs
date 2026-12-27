@@ -3,7 +3,7 @@
 //! Manages per-window compositing surfaces and frame publishing so
 //! CreateDIBSection → SelectObject → BitBlt actually renders pixels.
 
-use ahash::{HashMapExt, HashSetExt};
+use foldhash::{HashMapExt, HashSetExt};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -281,10 +281,10 @@ pub struct ContentRev(pub u64);
 #[derive(Debug)]
 pub struct WindowRevisions {
     /// Current content revision per top-level window (absent = untouched).
-    pub content_rev: ahash::HashMap<crate::handles::Hwnd, ContentRev>,
+    pub content_rev: foldhash::HashMap<crate::handles::Hwnd, ContentRev>,
     /// The content revision the last publish of each top-level carried
     /// (absent = never published).
-    pub last_published_rev: ahash::HashMap<crate::handles::Hwnd, ContentRev>,
+    pub last_published_rev: foldhash::HashMap<crate::handles::Hwnd, ContentRev>,
 }
 
 /// The host-presenter side of the publish pipeline, behind its OWN lock.
@@ -357,7 +357,7 @@ struct LatestFrame {
 struct ChannelInner {
     /// The latest published frame per HWND (latest-wins slot; the host takes
     /// a cheap `Arc` clone of the pixels).
-    latest: ahash::HashMap<crate::handles::Hwnd, LatestFrame>,
+    latest: foldhash::HashMap<crate::handles::Hwnd, LatestFrame>,
     /// Spare buffers recycled by the presenter after a frame is superseded,
     /// handed back to the guest paint side so `ensure_surface` reuses the
     /// allocation instead of cloning/memset (ADR-0001's zero-alloc loop).
@@ -366,7 +366,7 @@ struct ChannelInner {
     /// previous life, the other is still pinned by the host's
     /// last-presented keep-alive — so a single slot dropped one of the two
     /// returns and pushed the next hand-back to a fresh `vec![0; needed]`.
-    spare_buffers: ahash::HashMap<crate::handles::Hwnd, Vec<Vec<u32>>>,
+    spare_buffers: foldhash::HashMap<crate::handles::Hwnd, Vec<Vec<u32>>>,
     /// Mirror of `PresentState::z_order` (read side for the host reorder).
     z_order: Vec<crate::handles::Hwnd>,
     /// Mirror of `PresentState::z_rev`.
@@ -377,7 +377,7 @@ struct ChannelInner {
     /// is bound to them (see [`PresentChannel::mark_gpu_class`]). Written by
     /// the guest thread, read by the host presenter to pick that window's
     /// present backend; dropped with the window.
-    gpu_class: ahash::HashSet<crate::handles::Hwnd>,
+    gpu_class: foldhash::HashSet<crate::handles::Hwnd>,
     /// Presenter-side present wall-time accumulators (written by the host
     /// presenter, read by the profile dump).
     present_ns: u128,
@@ -389,12 +389,12 @@ impl PresentChannel {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(ChannelInner {
-                latest: ahash::HashMap::new(),
-                spare_buffers: ahash::HashMap::new(),
+                latest: foldhash::HashMap::new(),
+                spare_buffers: foldhash::HashMap::new(),
                 z_order: Vec::new(),
                 z_rev: 0,
                 windows_rev: 0,
-                gpu_class: ahash::HashSet::new(),
+                gpu_class: foldhash::HashSet::new(),
                 present_ns: 0,
                 present_ns_last: 0,
             }),
@@ -813,14 +813,14 @@ pub struct PresentState {
     ///
     /// `pub(crate)`: the host reads published frames (`published`) and wake
     /// hooks; the scratch surfaces are internal to the blit pipeline.
-    pub(crate) surfaces: ahash::HashMap<crate::handles::Hwnd, WindowSurface>,
+    pub(crate) surfaces: foldhash::HashMap<crate::handles::Hwnd, WindowSurface>,
     /// Last published snapshot per HWND — the guest-side hand-back source.
     ///
     /// The HOST presenter never reads this map: its per-frame view is the
     /// [`PresentChannel`] (`channel`), which `publish` mirrors into. This map
     /// exists for the zero-copy hand-back protocol (`ensure_surface` reclaims
     /// the buffer when the surface is empty) and tests.
-    pub published: ahash::HashMap<crate::handles::Hwnd, SurfaceFrame>,
+    pub published: foldhash::HashMap<crate::handles::Hwnd, SurfaceFrame>,
     /// Monotonically increasing generation counter.
     pub generation: u64,
     /// The host-presenter channel: latest-wins frame slot, spare pool, z/window
@@ -833,7 +833,7 @@ pub struct PresentState {
     /// class-brush color, recorded by the erase machinery so the presenter
     /// can clear its surface with it (see [`SurfaceFrame::background_color`]).
     /// Absent HWNDs default to [`DEFAULT_BACKGROUND_COLOR`].
-    pub(crate) background_colors: ahash::HashMap<crate::handles::Hwnd, u32>,
+    pub(crate) background_colors: foldhash::HashMap<crate::handles::Hwnd, u32>,
     /// Optional host MessageBox bridge, registered by the GUI presenter.
     ///
     /// When set, the `MessageBoxA/W` handlers call it with
@@ -891,7 +891,7 @@ pub struct PresentState {
     /// already unions every write, and the pixel buffer stays in the surface
     /// until the drain, so the published frame is byte-identical to the
     /// per-call publishes it replaces.
-    pub(crate) pending_publishes: ahash::HashSet<crate::handles::Hwnd>,
+    pub(crate) pending_publishes: foldhash::HashSet<crate::handles::Hwnd>,
     /// Monotonic fingerprint of the guest's top-level window SET: bumped on
     /// every create/destroy of a parentless window (see
     /// [`Self::register_top_level`] / [`Self::unregister_top_level`]).
@@ -964,12 +964,12 @@ impl PresentState {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            surfaces: ahash::HashMap::new(),
-            published: ahash::HashMap::new(),
+            surfaces: foldhash::HashMap::new(),
+            published: foldhash::HashMap::new(),
             generation: 0,
             channel: Arc::new(PresentChannel::new()),
             wake: None,
-            background_colors: ahash::HashMap::new(),
+            background_colors: foldhash::HashMap::new(),
             message_box_bridge: None,
             file_dialog_bridge: None,
             record: None,
@@ -981,13 +981,13 @@ impl PresentState {
             publish_ns_last: 0,
             blit_copy_ns: 0,
             blit_copy_ns_last: 0,
-            pending_publishes: ahash::HashSet::new(),
+            pending_publishes: foldhash::HashSet::new(),
             windows_rev: 0,
             z_order: Vec::new(),
             z_rev: 0,
             revisions: WindowRevisions {
-                content_rev: ahash::HashMap::new(),
-                last_published_rev: ahash::HashMap::new(),
+                content_rev: foldhash::HashMap::new(),
+                last_published_rev: foldhash::HashMap::new(),
             },
         }
     }

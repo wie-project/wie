@@ -82,14 +82,14 @@ pub struct DllLifecycle {
     /// Modules that called `DisableThreadLibraryCalls`.
     silent: HashSet<String>,
     /// Worker threads still owed their thread detach.
-    live_threads: ahash::HashSet<u32>,
+    live_threads: foldhash::HashSet<u32>,
     /// Guest address of the loader lock, created on first use.
     lock_va: u64,
     /// Loads whose attach calls are running, by token.
-    loads: ahash::HashMap<u64, PendingLoad>,
+    loads: foldhash::HashMap<u64, PendingLoad>,
     next_token: u64,
     /// Threads whose `ExitProcess` was already sent through the routine.
-    exit_requests: ahash::HashSet<u32>,
+    exit_requests: foldhash::HashSet<u32>,
     /// Outstanding `LoadLibrary` count of every host-served (`BuiltinOnly`) DLL
     /// a guest loaded by name, keyed by the fake module handle the loader
     /// answered.
@@ -104,7 +104,7 @@ pub struct DllLifecycle {
     /// by handle rather than by name because `FreeLibrary` is given the handle,
     /// and because several names alias one handle (`kernelbase`/`kernel32`,
     /// `d3dcompiler_33`/…/`_47`, `winspool.dll`/`winspool.drv`).
-    builtin_loads: ahash::HashMap<u64, u32>,
+    builtin_loads: foldhash::HashMap<u64, u32>,
 }
 
 impl DllLifecycle {
@@ -273,8 +273,35 @@ fn release_loader_lock(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> R
     Ok(())
 }
 
+/// Byte offset of `PEB.LoaderLock` (x64).
+const PEB_LOADER_LOCK_OFFSET: u64 = 0x110;
+
+/// A guest u64, or 0 when it cannot be read.
+fn read_u64_at(engine: &mut dyn CpuEngine, va: u64) -> u64 {
+    let mut bytes = [0_u8; 8];
+    match engine.mem_read(va, &mut bytes) {
+        Ok(()) => u64::from_le_bytes(bytes),
+        Err(_) => 0,
+    }
+}
+
 fn loader_lock_va(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<u64> {
     if state.module_state.lifecycle.lock_va == 0 {
+        // The session points `PEB.LoaderLock` at a section it initialised;
+        // taking that one keeps the guest's view of the lock owner true.
+        let teb_peb = engine
+            .gs_base()
+            .wrapping_add(wie_cpu::guest_layout::TEB_PEB_OFFSET);
+        let peb_va = read_u64_at(engine, teb_peb);
+        let peb_lock = if peb_va == 0 {
+            0
+        } else {
+            read_u64_at(engine, peb_va.wrapping_add(PEB_LOADER_LOCK_OFFSET))
+        };
+        if peb_lock != 0 {
+            state.module_state.lifecycle.lock_va = peb_lock;
+            return Ok(peb_lock);
+        }
         let loader_guard = engine
             .virtual_alloc(0, 0x1000, MEM_COMMIT_RESERVE, PAGE_READWRITE)
             .context("failed to allocate the loader lock")?;

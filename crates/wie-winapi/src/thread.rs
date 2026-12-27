@@ -18,8 +18,8 @@
 
 use std::cell::Cell;
 
-use ahash::HashMap;
-use ahash::HashMapExt;
+use foldhash::HashMap;
+use foldhash::HashMapExt;
 
 /// Documented primary (bootstrap) guest thread id.
 ///

@@ -1345,6 +1345,7 @@ fn test_lock_file_ex_reports_conflicts_and_releases() {
         host_dirty: false,
         delete_on_close: false,
         null_device: false,
+        host_id: None,
     };
     let second = crate::OpenGuestFile {
         handle: lock_second,
@@ -2281,7 +2282,9 @@ fn open_process_resolves_pid_map_pseudohandle_and_unknown() {
     assert_eq!(engine.read_rax().expect("rax"), 0, "unknown pid → NULL");
     assert_eq!(state.process.last_error, 87, "ERROR_INVALID_PARAMETER");
 
-    // The current process's own fixed pid → the (HANDLE)-1 pseudohandle.
+    // The current process's own pid → a real handle naming this process, not
+    // the (HANDLE)-1 pseudohandle: Crashpad passes it to its handler on the
+    // command line, where -1 is rejected as INVALID_HANDLE_VALUE.
     write_regs(&mut engine, 0x1f0fff, 0, 0x1234, 0, STACK_TOP);
     kernel32::handle_open_process(&mut HandlerContext::new(
         &mut engine,
@@ -2289,7 +2292,13 @@ fn open_process_resolves_pid_map_pseudohandle_and_unknown() {
         &mut state,
     ))
     .expect("open process self pid");
-    assert_eq!(engine.read_rax().expect("rax"), u64::MAX);
+    let own = engine.read_rax().expect("rax");
+    assert_ne!(own, u64::MAX, "a real handle, not the pseudohandle");
+    assert_eq!(
+        state.kernel.sync.process_by_handle(own).map(|p| p.pid),
+        Some(0x1234),
+        "the handle names this process"
+    );
 }
 
 /// A failed MultiByteToWideChar (output buffer too small) returns 0 and

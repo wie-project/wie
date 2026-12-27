@@ -12,22 +12,36 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use clap::Parser;
 use std::io::Write as _;
+use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::{fmt, prelude::*};
 use wie_cli::{Cli, run_command, version_text_from_argv};
 
 fn main() -> Result<()> {
     let rust_log = std::env::var("RUST_LOG").ok();
     let init_result = match rust_log {
         // Explicit `RUST_LOG`: keep timestamps and module targets for triage.
-        Some(filter) => tracing_subscriber::fmt().with_env_filter(filter).try_init(),
+        // A bad directive is an error so the user sees it instead of silently
+        // getting no log output.
+        Some(filter) => {
+            let targets = filter
+                .parse::<Targets>()
+                .map_err(|error| anyhow!("invalid RUST_LOG filter: {error}"))?;
+            tracing_subscriber::registry()
+                .with(fmt::layer().with_filter(targets))
+                .try_init()
+        }
         // Default user runs: clean, scannable warnings without ISO timestamps
         // or Rust module paths.
-        None => tracing_subscriber::fmt()
-            .with_env_filter("warn")
-            .without_time()
-            .with_target(false)
+        None => tracing_subscriber::registry()
+            .with(
+                fmt::layer()
+                    .without_time()
+                    .with_target(false)
+                    .with_filter(Targets::new().with_default(LevelFilter::WARN)),
+            )
             .try_init(),
     };
     if let Err(error) = init_result {

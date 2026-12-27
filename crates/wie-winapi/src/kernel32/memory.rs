@@ -15,6 +15,11 @@ const MEM_RESERVE: u32 = 0x2000;
 const MEM_RELEASE: u32 = 0x8000;
 /// `PAGE_READWRITE` (page protection).
 const PAGE_READWRITE: u32 = 0x04;
+/// The other protections that make a section writable, and so let it extend
+/// its file (`winnt.h`).
+const PAGE_WRITECOPY: u32 = 0x08;
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 /// Byte size of `MEMORY_BASIC_INFORMATION` (winnt.h, Win64).
 const MEMORY_BASIC_INFORMATION_SIZE: u64 = 48;
 
@@ -136,6 +141,20 @@ fn create_file_mapping(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinAp
     } else {
         (size_high << 32) | (size_low & 0xffff_ffff)
     };
+
+    // A writable section larger than its file extends the file, zero-filled,
+    // as `NtCreateSection` does. Chromium's disk cache maps the 8 KiB block
+    // header over a block file that may still be empty and relies on it.
+    let writable = fl_protect
+        & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+        != 0;
+    if writable && size > file_size {
+        if crate::kernel32::file_io::resize_open_file(ctx, file_handle, size)? == 0 {
+            return ret_u64(&mut *ctx.engine, 0, "CreateFileMappingW");
+        }
+    }
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
 
     let (handle, _mapping) = state.kernel.sync.register_file_mapping(guest_path, size);
     state.process.last_error = 0;
@@ -265,6 +284,14 @@ fn map_view_of_file(
     engine
         .mem_write(va, slice)
         .context("failed to copy mapped file bytes into guest memory")?;
+    let snapshot = slice.to_vec();
+    crate::kernel32::file_io::coherence::register_view(
+        state,
+        va,
+        &mapping.guest_path,
+        offset,
+        snapshot,
+    );
     state.process.last_error = 0;
     tracing::info!(mapping_handle, va, view_len, "MapViewOfFile");
     ret_u64(engine, va, "MapViewOfFile")
@@ -272,19 +299,45 @@ fn map_view_of_file(
 
 /// Handles `KERNEL32.dll!UnmapViewOfFile`.
 ///
-/// Frees the guest region `MapViewOfFile` returned. Nothing is written back: a
-/// section view is the section's own pages (see
-/// [`crate::kernel32::ipc::try_map_section_view`]), so the bytes were visible to
-/// every other view all along and dropping this one changes nothing for them.
-/// Best-effort: an unknown base address is not an error (the guest-visible
-/// return is always TRUE).
+/// Frees the guest region `MapViewOfFile` returned. A view of a *file* is a
+/// private guest copy, so the bytes the guest changed in it are written back to
+/// the file first (Windows' lazy writer would persist them). A named-section
+/// view is the section's own pages (see
+/// [`crate::kernel32::ipc::try_map_section_view`]) and needs nothing. Best-effort:
+/// an unknown base address is not an error (the guest-visible return is always
+/// TRUE).
 pub fn handle_unmap_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
     let base = engine
         .read_rcx()
         .context("failed to read RCX for UnmapViewOfFile")?;
+    if state.file_io.file_views.contains_key(&base) {
+        crate::kernel32::file_io::coherence::write_back_view(engine, state, base)?;
+        state.file_io.file_views.remove(&base);
+    }
     let _unused = engine.virtual_free(base, 0, MEM_RELEASE);
     ret_bool_true(engine, "UnmapViewOfFile")
+}
+
+/// Handles `KERNEL32.dll!FlushViewOfFile(lpBaseAddress, dwNumberOfBytesToFlush)`.
+///
+/// Writes the guest's changes in the file view containing `lpBaseAddress` back
+/// to the file. The whole view is flushed, not just the requested range: only
+/// changed bytes are written, so the extra range costs a compare and nothing
+/// else. An address in no file view (a named-section view, whose pages are
+/// already shared) has nothing to flush and succeeds, as on Windows.
+pub fn handle_flush_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let address = engine
+        .read_rcx()
+        .context("failed to read RCX for FlushViewOfFile")?;
+    if let Some(view) = crate::kernel32::file_io::coherence::view_containing(state, address) {
+        crate::kernel32::file_io::coherence::write_back_view(engine, state, view)?;
+    }
+    state.process.last_error = 0;
+    ret_bool_true(engine, "FlushViewOfFile")
 }
 pub(crate) fn handle_virtual_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let addr = ctx.engine.read_rcx()?;

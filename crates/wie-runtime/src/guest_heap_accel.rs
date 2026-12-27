@@ -1080,7 +1080,7 @@ mod tests {
             ),
         ] {
             let listing = disassemble(&bytes, va);
-            let boundaries: ahash::HashSet<u64> = listing.iter().map(Instruction::ip).collect();
+            let boundaries: foldhash::HashSet<u64> = listing.iter().map(Instruction::ip).collect();
             for instruction in &listing {
                 let flow = instruction.flow_control();
                 let relative = matches!(

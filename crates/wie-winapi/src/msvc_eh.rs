@@ -57,6 +57,9 @@ pub struct HandlerType {
     pub handler_rva: u32,
     /// Nested-frame displacement (x64); 0 when unused.
     pub disp_frame: i32,
+    /// FH4 continuation VAs (0 = absent): a catch funclet may return an index
+    /// into this table instead of an address.
+    pub continuation: [u64; 2],
 }
 
 /// Unwind-map entry: transition + optional destructor action.
@@ -81,6 +84,8 @@ pub struct MsvcCatch {
     /// `tryLow` of the matched try block — UnwindMap target before entering catch.
     pub try_low: i32,
     pub func_info: FuncInfoHeader,
+    /// See [`HandlerType::continuation`].
+    pub continuation: [u64; 2],
 }
 
 fn read_u32(read_mem: &mut MemRead<'_>, va: u64) -> Option<u32> {
@@ -219,6 +224,7 @@ fn read_handler_type(
         disp_catch_obj: read_i32(read_mem, entry_va + 8)?,
         handler_rva,
         disp_frame: read_i32(read_mem, entry_va + 16).unwrap_or(0),
+        continuation: [0; 2],
     })
 }
 
@@ -325,6 +331,7 @@ fn msvc_catch_from(
         state,
         try_low,
         func_info,
+        continuation: handler.continuation,
     }
 }
 
@@ -421,7 +428,12 @@ fn func_info4_state_for_ip(
 }
 
 /// Read one `HandlerType4` entry, advancing `cursor` past it.
-fn read_handler_type4(read_mem: &mut MemRead<'_>, cursor: &mut u64) -> Option<HandlerType> {
+fn read_handler_type4(
+    read_mem: &mut MemRead<'_>,
+    cursor: &mut u64,
+    image_base: u64,
+    func_start: u64,
+) -> Option<HandlerType> {
     let header = read_u8(read_mem, *cursor)?;
     *cursor = cursor.saturating_add(1);
     let adjectives = if header & 0b0000_0001 != 0 {
@@ -447,15 +459,18 @@ fn read_handler_type4(read_mem: &mut MemRead<'_>, cursor: &mut u64) -> Option<Ha
         return None;
     }
     // Continuation addresses: 0, 1 or 2, function-relative unless the header
-    // says they are RVAs. Only the length matters for skipping them.
-    let continuation = (header >> 4) & 0b11;
+    // says they are RVAs.
+    let count = (header >> 4) & 0b11;
     let continuation_is_rva = header & 0b0000_1000 != 0;
-    for _ in 0..continuation.min(2) {
-        if continuation_is_rva {
+    let mut continuation = [0u64; 2];
+    for slot in continuation.iter_mut().take(usize::from(count.min(2))) {
+        *slot = if continuation_is_rva {
+            let rva = read_u32(read_mem, *cursor)?;
             *cursor = cursor.saturating_add(4);
+            image_base.saturating_add(u64::from(rva))
         } else {
-            read_varint(read_mem, cursor)?;
-        }
+            func_start.saturating_add(u64::from(read_varint(read_mem, cursor)?))
+        };
     }
     Some(HandlerType {
         adjectives,
@@ -465,6 +480,7 @@ fn read_handler_type4(read_mem: &mut MemRead<'_>, cursor: &mut u64) -> Option<Ha
         // `HandlerType4` keeps the nested-frame displacement in the `FuncInfo4`
         // header, not per handler.
         disp_frame: 0,
+        continuation,
     })
 }
 
@@ -524,7 +540,7 @@ pub fn find_fh4_catch(
         let mut handlers = image_base.saturating_add(u64::from(handler_array_rva));
         let handler_count = read_varint(read_mem, &mut handlers)?;
         for _ in 0..handler_count.min(32) {
-            let handler = read_handler_type4(read_mem, &mut handlers)?;
+            let handler = read_handler_type4(read_mem, &mut handlers, image_base, func_start)?;
             let is_catch_all = handler.type_rva == HT_CATCH_ALL_TYPE
                 || (handler.adjectives & HT_IS_STD_DOT_DOT) != 0;
             if !is_catch_all {
@@ -972,6 +988,7 @@ mod tests {
                 n_ip_map: 0,
                 ip_to_state_map_rva: 0,
             },
+            continuation: [0; 2],
         };
         assert_eq!(
             catch_object_address(0x207f_e000, &catch_match),

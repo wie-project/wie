@@ -18,7 +18,7 @@ fn dll_slot_round_trip_covers_every_variant() {
     let mut map = DllStateMap::new();
     let mut seen_indices = [false; DllId::COUNT];
 
-    for id in DllId::iter() {
+    for id in DllId::ALL {
         let (index, label) = dll_slot(id);
         // The index must address the COUNT-sized array…
         assert!(
@@ -66,7 +66,7 @@ fn dll_slot_round_trip_covers_every_variant() {
     // Loaded slots appear in Debug output under their own label — this pins
     // the `Winhttp` slot (index 14), which the old `slot_of` left as "?".
     let debug = format!("{map:?}");
-    for (_, label) in DllId::iter().map(dll_slot) {
+    for (_, label) in DllId::ALL.into_iter().map(dll_slot) {
         assert!(
             debug.contains(label),
             "Debug output missing {label}: {debug}"

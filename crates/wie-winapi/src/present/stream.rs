@@ -284,9 +284,9 @@ fn capture_thread(channel: Arc<super::PresentChannel>, wake: Box<dyn Fn() + Send
     let mut targets = ReplayTargets::default();
     // Next publish buffer per hwnd: a recycled (displaced) frame buffer, so
     // the steady-state loop is alloc-free (the commit thread's pattern).
-    let mut next_buffer: ahash::HashMap<crate::handles::Hwnd, Vec<u32>> = {
-        use ahash::HashMapExt;
-        ahash::HashMap::new()
+    let mut next_buffer: foldhash::HashMap<crate::handles::Hwnd, Vec<u32>> = {
+        use foldhash::HashMapExt;
+        foldhash::HashMap::new()
     };
     while let Some(flush) = channel.capture.wait_flush() {
         let flush_seq = flush.seq;

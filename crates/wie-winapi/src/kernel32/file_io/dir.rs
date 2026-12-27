@@ -187,7 +187,14 @@ pub(crate) fn finish_move_file(state: &mut WinApiState, from: &str, to: &str) ->
         state.process.last_error = ERROR_PATH_NOT_FOUND;
         return 0;
     };
+    let renamed_id = super::coherence::host_id_of(&src.host);
     if crate::vfs::rename_host(&src.host, &dst.host).is_ok() {
+        // The name moved, the open file did not: every handle and view on the
+        // file follows it, or a dirty handle's persist would find its host
+        // path gone and drop its bytes instead of writing them at the new name.
+        if let Some(id) = renamed_id {
+            super::coherence::repoint_renamed(state, id, &full_to, &dst.host);
+        }
         state.process.last_error = 0;
         1
     } else {
@@ -407,18 +414,31 @@ pub(crate) fn finish_replace_file(
         if mapped_backup.host.exists() {
             drop(crate::vfs::remove_file_host(&mapped_backup.host));
         }
+        let replaced_id = super::coherence::host_id_of(&target.host);
         if crate::vfs::rename_host(&target.host, &mapped_backup.host).is_err() {
             state.process.last_error = ERROR_UNABLE_TO_REMOVE_REPLACED;
             return 0;
+        }
+        // The replaced file lives on as the backup; its handles follow it there
+        // (the host rename moved the file they are open on).
+        if let Some(id) = replaced_id {
+            super::coherence::repoint_renamed(state, id, &full_backup, &mapped_backup.host);
         }
     } else if crate::vfs::remove_file_host(&target.host).is_err() {
         state.process.last_error = ERROR_UNABLE_TO_REMOVE_REPLACED;
         return 0;
     }
 
+    let replacement_id = super::coherence::host_id_of(&source.host);
     if crate::vfs::rename_host(&source.host, &target.host).is_err() {
         state.process.last_error = ERROR_UNABLE_TO_MOVE_REPLACEMENT;
         return 0;
+    }
+    // The write-temp-then-swap idiom keeps the temp file's handle open across
+    // the swap: it now names the replaced path, and its next flush must land
+    // there instead of resurrecting the temp name.
+    if let Some(id) = replacement_id {
+        super::coherence::repoint_renamed(state, id, &full_replaced, &target.host);
     }
     state.process.last_error = 0;
     1

@@ -66,6 +66,11 @@ fn non_crt_api_sets_route_to_host_floor_and_unknowns_fail_gracefully() {
         ("api-ms-win-core-file-l1-1-0.dll", "createfilew"),
         ("api-ms-win-core-heap-l1-1-0.dll", "heapalloc"),
         ("api-ms-win-core-synch-l1-1-0.dll", "waitforsingleobject"),
+        // The l1-2-0 synch set carries the futex family; Audacity imports
+        // WaitOnAddress from it directly.
+        ("api-ms-win-core-synch-l1-2-0.dll", "waitonaddress"),
+        ("api-ms-win-core-synch-l1-2-0.dll", "wakebyaddresssingle"),
+        ("api-ms-win-core-synch-l1-2-0.dll", "wakebyaddressall"),
         ("api-ms-win-security-base-l1-1-0.dll", "openprocesstoken"),
         ("api-ms-win-core-registry-l1-1-0.dll", "regopenkeyexw"),
         // The WinRT core API set is hosted by `combase.dll`, whose flat `Ro*`

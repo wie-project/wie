@@ -4,8 +4,8 @@
 //! the shared CPU engine. Guest data races are still the application's problem;
 //! engine metadata is serialized by the runtime process lock.
 
-use ahash::HashMap;
-use ahash::HashMapExt;
+use foldhash::HashMap;
+use foldhash::HashMapExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -80,6 +80,17 @@ pub const WAIT_FAILED: u32 = 0xffff_ffff;
 /// `INFINITE` timeout.
 pub const INFINITE: u32 = 0xffff_ffff;
 
+/// First kernel-object handle. Windows handles are multiples of four that fit
+/// a signed 32-bit int (`HandleToLong` is lossless, and Chromium-derived code
+/// `checked_cast<int>`s them), with the low two bits free for callers' tags
+/// (`OVERLAPPED.hEvent | 1`). Above the token (`0x7000_xxxx`) and
+/// power-notify (`0x7200_xxxx`) values, below the TEB page.
+pub(crate) const FIRST_KERNEL_HANDLE: u64 = 0x0000_0000_7400_0004;
+/// Kernel handles step by four (see [`FIRST_KERNEL_HANDLE`]).
+const KERNEL_HANDLE_STRIDE: u64 = 4;
+/// Exclusive end of the kernel-handle range; the allocator wraps there.
+const LAST_KERNEL_HANDLE: u64 = 0x0000_0000_7EF0_0000;
+
 /// Handle table + wait infrastructure owned by [`crate::WinApiState`].
 #[derive(Debug, Clone, Default)]
 pub struct SyncState {
@@ -114,6 +125,12 @@ pub struct SyncState {
     pub(crate) suspended_spawns: HashMap<u64, PendingSpawn>,
     /// Pending `WaitForMultipleObjects` args, keyed by guest TID of the waiter.
     pub multi_wait: HashMap<u32, MultiWaitRequest>,
+    /// Pending `MsgWaitForMultipleObjects(Ex)` args, keyed by guest TID of the
+    /// waiter (same stash rule as [`Self::multi_wait`]).
+    pub msg_wait: HashMap<u32, MsgWaitRequest>,
+    /// Waitable-timer handles → arm generation (see
+    /// [`crate::kernel32::waitable_timer`]); the timer body is the handle's event.
+    pub waitable_timers: HashMap<u64, Arc<std::sync::atomic::AtomicU64>>,
     /// `ReadDirectoryChangesW` anchors keyed by the guest file handle that
     /// `CreateFileW(FILE_LIST_DIRECTORY)` returned for a directory.
     ///
@@ -180,12 +197,30 @@ pub struct MultiWaitRequest {
     pub timeout_ms: u32,
 }
 
+/// Detached args for one `MsgWaitForMultipleObjects(Ex)` host park.
+///
+/// The handle list may be empty (`nCount == 0`, a pure message wait) — that is
+/// the shape Qt's event dispatcher parks in.
+#[derive(Debug, Clone)]
+pub struct MsgWaitRequest {
+    /// Kernel handles to wait on (possibly empty).
+    pub handles: Vec<u64>,
+    /// Wait for all handles (`MWMO_WAITALL` / non-Ex `fWaitAll`).
+    pub wait_all: bool,
+    /// Timeout in ms (`INFINITE` = forever).
+    pub timeout_ms: u32,
+    /// Requested wake mask (`QS_*`), carried for diagnostics only: WIE treats
+    /// any pending input as qualifying (see
+    /// [`crate::WinApiState::thread_has_pending_message`]).
+    pub wake_mask: u32,
+}
+
 impl SyncState {
     /// Bootstrap empty sync state (primary thread is not a kernel object until needed).
     #[must_use]
     pub fn new() -> Self {
         Self {
-            next_handle: KernelHandle::from(0x0000_0000_8000_0001),
+            next_handle: KernelHandle::from(FIRST_KERNEL_HANDLE),
             objects: HashMap::new(),
             thread_cpu: HashMap::new(),
             cs_waiters: SrwWaitersHandle::default(),
@@ -195,6 +230,8 @@ impl SyncState {
             pending_spawns: Vec::new(),
             suspended_spawns: HashMap::new(),
             multi_wait: HashMap::new(),
+            msg_wait: HashMap::new(),
+            waitable_timers: HashMap::new(),
             watch_handles: HashMap::new(),
             process_dying: false,
             exit_owner: None,
@@ -210,9 +247,9 @@ impl SyncState {
 
     fn alloc_handle(&mut self) -> KernelHandle {
         let h = self.next_handle;
-        let next = h.as_u64().saturating_add(1);
-        self.next_handle = if next == 0 || next == u64::MAX {
-            KernelHandle::from(0x0000_0000_8000_0001)
+        let next = h.as_u64().saturating_add(KERNEL_HANDLE_STRIDE);
+        self.next_handle = if next >= LAST_KERNEL_HANDLE {
+            KernelHandle::from(FIRST_KERNEL_HANDLE)
         } else {
             KernelHandle::from(next)
         };
@@ -278,9 +315,18 @@ impl SyncState {
     /// Keep the allocator ahead of an inherited handle value.
     fn reserve_handle(&mut self, handle: u64) {
         if handle >= self.next_handle.as_u64() {
-            let next = handle.saturating_add(1);
+            // The next multiple of the stride above `handle`.
+            let next = (handle | (KERNEL_HANDLE_STRIDE - 1)).saturating_add(1);
             self.next_handle = KernelHandle::from(next);
         }
+    }
+
+    /// Insert an inherited process object under the parent's handle value.
+    pub fn insert_process(&mut self, handle: u64, object: Arc<ProcessObject>) {
+        self.reserve_handle(handle);
+        self.process_by_pid.entry(object.pid).or_insert(handle);
+        self.objects
+            .insert(KernelHandle::from(handle), KernelObject::Process(object));
     }
 
     /// Register a Win32 semaphore (`CreateSemaphore*`).
@@ -677,6 +723,11 @@ impl SyncState {
     /// Take the pending `WaitForMultipleObjects` request for `tid`.
     pub fn take_multi_wait(&mut self, tid: u32) -> Option<MultiWaitRequest> {
         self.multi_wait.remove(&tid)
+    }
+
+    /// Take the pending `MsgWaitForMultipleObjects(Ex)` request for `tid`.
+    pub fn take_msg_wait(&mut self, tid: u32) -> Option<MsgWaitRequest> {
+        self.msg_wait.remove(&tid)
     }
 
     /// Signal the event object at `handle`, if that handle is an event.

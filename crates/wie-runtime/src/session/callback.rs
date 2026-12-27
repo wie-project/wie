@@ -71,6 +71,12 @@ pub(super) struct PendingGuestCallback {
     pub(super) outer_fake_va: u64,
     /// The callback that is running, and how it completes.
     pub(super) kind: CallbackKind,
+    /// Set for an asynchronous callback (a due WINMM timer) that interrupted
+    /// the API stop at `outer_fake_va`: the thread's registers at that stop.
+    /// Completion restores them and re-executes the stop, so the interrupted
+    /// API runs as if the callback had never happened, instead of returning
+    /// the callback's value as its own.
+    pub(super) resume: Option<Box<wie_cpu::ThreadContext>>,
 }
 
 /// Result of finishing one bridged guest callback.

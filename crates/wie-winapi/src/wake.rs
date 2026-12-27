@@ -16,7 +16,7 @@
 //! [`WaiterRegistry`] is touched ONLY at wait-enter, wait-exit, and signal —
 //! never held across a park.
 
-use ahash::HashMap;
+use foldhash::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

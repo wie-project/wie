@@ -11,8 +11,8 @@ use crate::memory::{
     default_winapi_environment, default_winapi_state, write_process_identity_strings,
 };
 use crate::mt_runtime::{ProcessConfig, ProcessResources};
-use ahash::{HashMap, HashMapExt};
 use anyhow::{Context, Result};
+use foldhash::{HashMap, HashMapExt};
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -416,11 +416,15 @@ impl super::RuntimeSession {
             st.wake_hub()
         });
         let heap = Arc::clone(&process.shared_heap);
+        // A `kill` of the host must not drop the file data a session holds:
+        // the hooks make every session unwind and flush first.
+        wie_winapi::port::install_termination_hooks();
         Ok(Self {
             process,
             backend,
             heap,
             wake_hub,
+            live: wie_winapi::port::LiveSession::register(),
             entry_point_va,
             initial_rsp,
             next_api_index: 0,
@@ -1003,6 +1007,23 @@ impl super::RuntimeSession {
         engine
             .mem_write(fake_peb_va.wrapping_add(0x18), &fake_ldr_va.to_le_bytes())
             .context("failed to write fake PEB Ldr")?;
+        // PEB.LoaderLock (0x110) → an unlocked `RTL_CRITICAL_SECTION` at +0x860,
+        // between `PEB_LDR_DATA` (ends 0x858) and the process parameters.
+        // Guests test `LoaderLock->OwningThread == TEB.ClientId.UniqueThread`
+        // to learn whether they run under the loader lock (Chromium-derived
+        // code does); the WinAPI loader adopts this section as its own lock.
+        let loader_lock_va = fake_peb_va.wrapping_add(0x860);
+        let mut loader_lock = [0_u8; 40];
+        loader_lock[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        engine
+            .mem_write(loader_lock_va, &loader_lock)
+            .context("failed to write the PEB loader lock")?;
+        engine
+            .mem_write(
+                fake_peb_va.wrapping_add(0x110),
+                &loader_lock_va.to_le_bytes(),
+            )
+            .context("failed to write fake PEB LoaderLock")?;
         // RTL_USER_PROCESS_PARAMETERS.Flags (0x8) = 0: the UCRT app-type
         // check reads bit 31 and takes the normal (desktop) path.
         engine

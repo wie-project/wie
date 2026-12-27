@@ -54,7 +54,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use anyhow::Result;
 
 use crate::guest_memory::{read_u32, read_u64, write_u32, write_u64};
@@ -112,6 +112,9 @@ const FIRST_OS_FLOOR_HANDLE: u64 = 0x5700_0001;
 
 // Named-pipe request bits (winbase.h).
 const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001;
+/// `FILE_FLAG_OVERLAPPED`, in `CreateNamedPipe`'s open mode and `CreateFile`'s
+/// flags alike.
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const PIPE_ACCESS_OUTBOUND: u32 = 0x0000_0002;
 const PIPE_TYPE_MESSAGE: u32 = 0x0000_0004;
 const PIPE_READMODE_MESSAGE: u32 = 0x0000_0002;
@@ -200,6 +203,10 @@ struct PendingDirRead {
     /// `ERROR_OPERATION_ABORTED` even when records are pending.
     cancelled: bool,
 }
+
+/// The `port` of an overlapped pipe operation on a handle with no completion
+/// port: it completes through its `OVERLAPPED` event only.
+const NO_PORT: u64 = 0;
 
 /// One overlapped `ConnectNamedPipe` in flight on a server end.
 ///
@@ -453,6 +460,9 @@ struct PipeHandleRecord {
     end: PipeEnd,
     nowait: bool,
     read_mode_byte: bool,
+    /// Opened `FILE_FLAG_OVERLAPPED`: only then does an `OVERLAPPED` argument
+    /// make a connect or read asynchronous; on a synchronous handle it blocks.
+    overlapped: bool,
 }
 
 /// Progress of a `TransactNamedPipe` / `CallNamedPipe` call.
@@ -1044,7 +1054,7 @@ impl OsFloorState {
     /// pipe without an `Arc` crossing the session boundary.
     pub(crate) fn inheritable_pipe_ends(
         &self,
-        inheritable: &ahash::HashSet<u64>,
+        inheritable: &foldhash::HashSet<u64>,
     ) -> Vec<crate::ipc::InheritedHandle> {
         let mut ends: Vec<crate::ipc::InheritedHandle> = self
             .pipe_handles
@@ -1096,6 +1106,9 @@ impl OsFloorState {
                     end,
                     nowait: *nowait,
                     read_mode_byte: *read_mode_byte,
+                    // Inheritance carries no open flags; the ends guests hand
+                    // to children (Mojo, Crashpad) are overlapped ones.
+                    overlapped: true,
                 },
             );
             // The child's handle is a handle to the same end, so the parent
@@ -1398,10 +1411,36 @@ pub(crate) fn handle_get_overlapped_result(
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
+    let wait = ctx.engine.read_r9()? & 0xffff_ffff != 0;
+    service_port_reads(&mut *ctx.engine, ctx.state, NO_PORT);
     let status = read_u64(&mut *ctx.engine, ovl + OVERLAPPED_INTERNAL).unwrap_or(0);
     let transferred = read_u64(&mut *ctx.engine, ovl + OVERLAPPED_INTERNAL_HIGH).unwrap_or(0);
     let in_flight = ctx.state.os_floor().pending_dir_reads.contains_key(&file)
-        || ctx.state.os_floor().pending_pipe_reads.contains_key(&file);
+        || ctx.state.os_floor().pending_pipe_reads.contains_key(&file)
+        || ctx
+            .state
+            .os_floor()
+            .pending_pipe_connects
+            .contains_key(&file);
+    // A port-less operation has nobody else to finish it, so `bWait` blocks
+    // here until the poll above does.
+    let port_less = ctx
+        .state
+        .os_floor()
+        .pending_pipe_reads
+        .get(&file)
+        .map(|read| read.port)
+        .or_else(|| {
+            ctx.state
+                .os_floor()
+                .pending_pipe_connects
+                .get(&file)
+                .map(|c| c.port)
+        })
+        == Some(NO_PORT);
+    if status == STATUS_PENDING && in_flight && wait && port_less {
+        return park_for_retry();
+    }
     if status == STATUS_PENDING && in_flight {
         ctx.state.set_last_error(ERROR_IO_INCOMPLETE);
         return ctx.finish(0);
@@ -1808,10 +1847,9 @@ pub(crate) fn write_overlapped(
 /// Set `OVERLAPPED.hEvent`, if the value names an event object.
 ///
 /// Bit 0 of `hEvent` is reserved on Windows and a set bit is the "no event"
-/// marker, but WIE's kernel handles are allocated from `0x8000_0001` upwards
-/// one at a time, so half of them carry that bit and a bit test would drop
-/// those completions silently. The handle table is the real oracle: a marker
-/// value names no object and is left alone, and a live event is signalled.
+/// marker. WIE's kernel handles are multiples of four, but other handle
+/// tables are not, so the handle table stays the oracle: a marker value names
+/// no object and is left alone, and a live event is signalled.
 pub(crate) fn signal_overlapped_event(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
@@ -1989,6 +2027,7 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
             end: PipeEnd::Server,
             nowait,
             read_mode_byte,
+            overlapped: open_mode & FILE_FLAG_OVERLAPPED != 0,
         },
     );
     if inherit {
@@ -2037,16 +2076,24 @@ pub(crate) fn handle_connect_named_pipe(
         ctx.state.set_last_error(ERROR_PIPE_CONNECTED);
         return ctx.finish(0);
     }
-    // An overlapped connect on a port-associated handle returns at once and
-    // completes through the port when a client attaches.
+    // An overlapped connect returns at once and completes when a client
+    // attaches: through the port on an associated handle, else through the
+    // OVERLAPPED's event alone (port 0), which Qt's QLocalServer waits on.
     if overlapped != 0
-        && let Some((port, key)) = ctx.state.os_floor().iocp_associations.get(&handle).copied()
         && let Some(instance) = ctx
             .state
             .os_floor()
             .pipe_handle(handle)
+            .filter(|record| record.overlapped)
             .map(|record| record.instance)
     {
+        let (port, key) = ctx
+            .state
+            .os_floor()
+            .iocp_associations
+            .get(&handle)
+            .copied()
+            .unwrap_or((NO_PORT, 0));
         write_overlapped(&mut *ctx.engine, overlapped, STATUS_PENDING, 0);
         let _replaced = ctx.state.os_floor().pending_pipe_connects.insert(
             handle,
@@ -2371,7 +2418,8 @@ pub(crate) fn handle_create_pipe_client(
     // hands the child inheritable here, before `CreateProcessW` ever runs.
     let security_attributes = arg(&mut *ctx.engine, 3).unwrap_or(0);
     let inherit = security_attributes_inherit(&mut *ctx.engine, security_attributes);
-    match open_pipe_client(ctx.state, raw_name) {
+    let flags = low_u32(arg(&mut *ctx.engine, 5).unwrap_or(0), "CreateFile flags").unwrap_or(0);
+    match open_pipe_client(ctx.state, raw_name, flags & FILE_FLAG_OVERLAPPED != 0) {
         Some(handle) => {
             tracing::debug!(name = %raw_name, handle, "pipe client opened");
             if inherit {
@@ -2396,7 +2444,11 @@ pub(crate) fn handle_create_pipe_client(
 
 /// Attach a client end to a free instance of `raw_name`, or fail with the
 /// documented last-error (`ERROR_FILE_NOT_FOUND` / `ERROR_PIPE_BUSY`).
-fn open_pipe_client(state: &mut crate::WinApiState, raw_name: &str) -> Option<u64> {
+fn open_pipe_client(
+    state: &mut crate::WinApiState,
+    raw_name: &str,
+    overlapped: bool,
+) -> Option<u64> {
     let Some(name) = normalize_pipe_name(raw_name) else {
         state.process.last_error = ERROR_FILE_NOT_FOUND;
         return None;
@@ -2426,6 +2478,7 @@ fn open_pipe_client(state: &mut crate::WinApiState, raw_name: &str) -> Option<u6
             end: PipeEnd::Client,
             nowait: false,
             read_mode_byte,
+            overlapped,
         },
     );
     Some(handle)
@@ -2456,6 +2509,7 @@ pub struct NamedPipeTicket {
     pub(crate) end: PipeEnd,
     pub(crate) nowait: bool,
     pub(crate) read_mode_byte: bool,
+    pub(crate) overlapped: bool,
 }
 
 /// Detach the pipe end `source` names in this session ([`NamedPipeTicket`]).
@@ -2469,6 +2523,7 @@ pub(crate) fn export_pipe_end(
         end: record.end,
         nowait: record.nowait,
         read_mode_byte: record.read_mode_byte,
+        overlapped: record.overlapped,
     })
 }
 
@@ -2483,6 +2538,7 @@ pub(crate) fn import_pipe_end(state: &mut crate::WinApiState, ticket: NamedPipeT
             end: ticket.end,
             nowait: ticket.nowait,
             read_mode_byte: ticket.read_mode_byte,
+            overlapped: ticket.overlapped,
         },
     );
     if let Some(shared) = lock_pipes().pipes.get(&ticket.instance).cloned() {
@@ -2497,6 +2553,20 @@ pub(crate) fn import_pipe_end(state: &mut crate::WinApiState, ticket: NamedPipeT
 /// Whether `handle` is a pipe end (so the file I/O handlers must route to it).
 pub(crate) fn is_pipe_handle(state: &mut crate::WinApiState, handle: u64) -> bool {
     state.os_floor().is_pipe_handle(handle)
+}
+
+/// The name a named-pipe handle's instance was created under, as the pipe
+/// file system reports it (`FileNameInformation`): `\name`, relative to the
+/// `\\.\pipe` device. `None` when `handle` is no named-pipe end.
+pub(crate) fn pipe_file_name(state: &mut crate::WinApiState, handle: u64) -> Option<String> {
+    let name = state
+        .os_floor()
+        .with_pipe(handle, |_, pipe| pipe.name.clone())?;
+    // Instance names are normalized to `\\.\pipe\name`.
+    Some(
+        name.strip_prefix(r"\\.\pipe")
+            .map_or_else(|| name.clone(), str::to_owned),
+    )
 }
 
 /// Whether `handle` names one of THIS module's guest-visible objects: a named
@@ -2554,10 +2624,10 @@ pub(crate) fn handle_pipe_read(
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
-    if overlapped != 0 {
-        if let Some(association) = ctx.state.os_floor().iocp_associations.get(&handle).copied() {
-            return arm_pipe_read(ctx, handle, buffer_va, requested, overlapped, association);
-        }
+    if overlapped != 0
+        && let Some(association) = ctx.state.os_floor().iocp_associations.get(&handle).copied()
+    {
+        return arm_pipe_read(ctx, handle, buffer_va, requested, overlapped, association);
     }
     let Some(outcome) = ctx.state.os_floor().with_pipe(handle, |record, pipe| {
         let message_mode = !record.read_mode_byte && !pipe.byte_mode;
@@ -2595,6 +2665,18 @@ pub(crate) fn handle_pipe_read(
                     ctx.state.process.last_error = 0;
                     return ctx.finish(1);
                 }
+                // An overlapped read cannot block: it stays in flight and
+                // completes through its event (no port to post to).
+                None if overlapped != 0 && record_overlapped(ctx.state, handle) => {
+                    return arm_pipe_read(
+                        ctx,
+                        handle,
+                        buffer_va,
+                        requested,
+                        overlapped,
+                        (NO_PORT, 0),
+                    );
+                }
                 None => {
                     tracing::debug!(handle, "pipe read: empty, parking");
                     return park_for_retry();
@@ -2631,6 +2713,14 @@ pub(crate) fn handle_pipe_read(
     }
     ctx.state.process.last_error = 0;
     ctx.finish(1)
+}
+
+/// Whether `handle` was opened `FILE_FLAG_OVERLAPPED`.
+fn record_overlapped(state: &mut crate::WinApiState, handle: u64) -> bool {
+    state
+        .os_floor()
+        .pipe_handle(handle)
+        .is_some_and(|record| record.overlapped)
 }
 
 /// Whether `handle` was opened `PIPE_NOWAIT` (reads never block).
@@ -2931,7 +3021,7 @@ fn call_named_pipe(
     let existing = ctx.state.os_floor().pending_transacts.get(&tid).copied();
     let handle = match existing {
         Some(pending) if pending.owned => pending.handle,
-        _ => match open_pipe_client(ctx.state, &name) {
+        _ => match open_pipe_client(ctx.state, &name, false) {
             Some(handle) => {
                 ctx.state.os_floor().pending_transacts.insert(
                     tid,
@@ -3097,6 +3187,9 @@ fn park_for_retry() -> Result<WinApiHandlerResult> {
 /// `TpRuntime` borrow.
 pub fn poll_threadpool(engine: &mut dyn CpuEngine, state: &mut crate::WinApiState) {
     reap_finished_callback_threads(state);
+    // Port-less overlapped pipe operations complete by setting their event;
+    // do it before resolving the waits below so a wait on that event fires.
+    service_port_reads(engine, state, NO_PORT);
     let runtime = Arc::clone(state.os_floor().threadpool());
 
     // Resolve the handles armed waits watch before touching the runtime: both

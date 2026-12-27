@@ -17,8 +17,8 @@
 //! for everything else — the point being that a guest application's APDU parser,
 //! retry logic and error handling all run against real responses.
 
-use ahash::HashMap;
 use anyhow::Result;
+use foldhash::HashMap;
 
 use crate::guest_memory::{read_bytes, read_u8, read_u16, write_bytes, write_u8, write_u16};
 use crate::win64_args::arg;

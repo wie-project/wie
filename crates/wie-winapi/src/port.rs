@@ -203,9 +203,9 @@ pub use crate::state::{
 // state.
 pub use crate::state::pthread_return_trampoline_va;
 pub use crate::sync_obj::{
-    INFINITE, KernelHandle, KernelObject, MultiWaitRequest, PendingSpawn, ProcessObject,
-    SrwWaitersHandle, StartGate, ThreadObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-    WaitTarget, release_srw_exclusive_fast, release_srw_shared_fast,
+    INFINITE, KernelHandle, KernelObject, MsgWaitRequest, MultiWaitRequest, PendingSpawn,
+    ProcessObject, SrwWaitersHandle, StartGate, ThreadObject, WAIT_FAILED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WaitTarget, release_srw_exclusive_fast, release_srw_shared_fast,
     try_acquire_srw_exclusive_fast, try_acquire_srw_shared_fast, wait_multiple, wait_multiple_step,
 };
 pub use crate::thread::{
@@ -273,8 +273,9 @@ pub use crate::user32::{Dimension, MenuEntry, MenuRecord};
 // `wie_winapi::<module>::` path that the winapi-port gate now forbids.
 pub use crate::bottle::{bottle_root_from_env, drive_d_from_env};
 pub use crate::console::{
-    request_host_stop, request_profile_stop, session_stop_pending, take_ctrlc_for_profile_stop,
-    take_host_stop,
+    LiveSession, finish_termination, install_termination_hooks, request_host_stop,
+    request_profile_stop, session_stop_pending, take_ctrlc_for_profile_stop, take_host_stop,
+    terminating, wait_for_sessions_flushed,
 };
 pub use crate::exception::{RuntimeFunction, install_image_unwind_table, parse_pdata};
 pub use crate::gdi32::enumerate::advance_enumeration;
@@ -397,6 +398,11 @@ impl<'a> Scheduler<'a> {
     /// Take the pending `WaitForMultipleObjects` request for `tid`.
     pub fn take_multi_wait(&mut self, tid: u32) -> Option<MultiWaitRequest> {
         self.inner.take_multi_wait(tid)
+    }
+
+    /// Take the pending `MsgWaitForMultipleObjects(Ex)` request for `tid`.
+    pub fn take_msg_wait(&mut self, tid: u32) -> Option<crate::sync_obj::MsgWaitRequest> {
+        self.inner.take_msg_wait(tid)
     }
 
     /// Signal the event object at `handle`, if that handle is an event.

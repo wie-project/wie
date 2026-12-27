@@ -1,6 +1,6 @@
 //! `RuntimeProfile` collection, getters, and report formatting.
 
-use ahash::HashMap;
+use foldhash::HashMap;
 
 /// Host-side timing breakdown for one session (enabled via `WIE_RUNTIME_PROFILE=1`).
 ///
@@ -1253,7 +1253,7 @@ mod tests {
             "no worker handler runs → no block"
         );
 
-        let mut worker_by_export = ahash::HashMap::default();
+        let mut worker_by_export = foldhash::HashMap::default();
         for index in 0..12_u64 {
             worker_by_export.insert(format!("lib{index}.dll!Api{index}"), (1, u128::from(index)));
         }

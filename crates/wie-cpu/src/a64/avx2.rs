@@ -139,8 +139,11 @@ impl Emitter {
                 self.variable_shift(instr, wide)
             }
             M::Vblendvps | M::Vblendvpd | M::Vpblendvb => self.blend_by_register(instr, wide),
-            M::Vpmaskmovd | M::Vpmaskmovq => self.masked_load(instr, wide),
+            M::Vpmaskmovd | M::Vpmaskmovq | M::Vmaskmovps | M::Vmaskmovpd => {
+                self.masked_load(instr, wide)
+            }
             M::Vperm2i128 | M::Vperm2f128 => self.permute_lanes(instr),
+            M::Vpermq | M::Vpermpd => self.permute_qwords(instr),
             M::Vpmovzxbw
             | M::Vpmovsxbw
             | M::Vpmovzxbd
@@ -245,6 +248,46 @@ impl Emitter {
         Ok(())
     }
 
+    /// `vpermq` and `vpermpd`: the destination's four qwords are the source's,
+    /// picked by `imm8` two bits at a time — `dest.q[i] = src.q[(imm >> 2i) & 3]`.
+    /// The two only differ in what the qwords are taken to hold, which no
+    /// 64-bit element move cares about.
+    fn permute_qwords(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
+        if instr.op_count() < 3 {
+            return Err(unsupported(instr));
+        }
+        let dest = vector_register(instr, 0)?;
+        // Both halves of a memory operand are read before anything is written:
+        // hardware reads the whole 32 bytes whatever `imm8` selects.
+        let (low, high) = if instr.op1_kind() == OpKind::Memory {
+            let mut upper = *instr;
+            super::vex::next_sixteen(&mut upper);
+            self.vector_access(instr, 16, true, S0)?;
+            self.vector_access(&upper, 16, true, S1)?;
+            (S0, S1)
+        } else {
+            let source = vector_register(instr, 1)?;
+            self.ymm_page();
+            self.ymm_slot(true, S0, source);
+            (source, S0)
+        };
+        // All four moves go into `WORK` and `HI_DST`, so `dest == source` is
+        // safe: nothing of `dest` is written before `commit`.
+        let imm = instr.immediate8();
+        for i in 0..4 {
+            let (result, lane) = if i < 2 { (WORK, i) } else { (HI_DST, i - 2) };
+            let pick = u32::from((imm >> (2 * i)) & 3);
+            let (source, index) = if pick < 2 {
+                (low, pick)
+            } else {
+                (high, pick - 2)
+            };
+            self.op(asm::ins_element(3, result, lane, source, index));
+        }
+        self.commit(dest, WORK, Some(HI_DST));
+        Ok(())
+    }
+
     fn variable_shift(&mut self, instr: &Instruction, wide: bool) -> Result<(), TranslateError> {
         use Mnemonic as M;
         let mnemonic = instr.mnemonic();
@@ -322,7 +365,7 @@ impl Emitter {
         Ok(())
     }
 
-    /// `vpmaskmovd`/`vpmaskmovq` load form: read only lanes whose mask sign bit
+    /// `vpmaskmovd`/`vpmaskmovq`/`vmaskmovps`/`vmaskmovpd` load form: read only lanes whose mask sign bit
     /// is set (suppressing faults on masked-out lanes) and zero the rest.
     fn masked_load(&mut self, instr: &Instruction, wide: bool) -> Result<(), TranslateError> {
         if instr.op0_kind() != OpKind::Register
@@ -333,7 +376,10 @@ impl Emitter {
         }
         let dest = vector_register(instr, 0)?;
         let mask_reg = vector_register(instr, 1)?;
-        let qword = instr.mnemonic() == Mnemonic::Vpmaskmovq;
+        let qword = matches!(
+            instr.mnemonic(),
+            Mnemonic::Vpmaskmovq | Mnemonic::Vmaskmovpd
+        );
         let lane_bytes: u32 = if qword { 8 } else { 4 };
         let lanes_per_half: u32 = if qword { 2 } else { 4 };
         let elem_size: u32 = if qword { 3 } else { 2 };

@@ -732,6 +732,30 @@ pub(super) fn handle_rtl_ipv6_address_to_string_ex_w(
     ctx.finish(0)
 }
 
+/// The compare half of `RtlWaitOnAddress` / `WaitOnAddress`: read the `width`
+/// bytes at both guest VAs and report whether they are equal. The caller
+/// validates the width first — NT allows 1..=8 here, Win32 only 1/2/4/8 —
+/// which is why the buffer is a full 8 bytes on the host stack.
+pub(crate) fn wait_address_bytes_equal(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    address_va: u64,
+    compare_va: u64,
+    width: u64,
+) -> Result<bool> {
+    let width = usize::try_from(width).unwrap_or(0);
+    let mut current = [0_u8; 8];
+    let mut expected = [0_u8; 8];
+    let current_slice = current.get_mut(..width).context("wait address width")?;
+    let expected_slice = expected.get_mut(..width).context("wait address width")?;
+    engine
+        .mem_read(address_va, current_slice)
+        .context("failed to read the wait address value")?;
+    engine
+        .mem_read(compare_va, expected_slice)
+        .context("failed to read the wait address compare value")?;
+    Ok(current_slice == expected_slice)
+}
+
 /// Handles `RtlWaitOnAddress(void const *Address, void const *CompareAddress,
 /// SIZE_T AddressSize, LARGE_INTEGER const *Timeout)`.
 ///
@@ -752,23 +776,10 @@ pub(super) fn handle_rtl_wait_on_address(
     if address_va == 0 || compare_va == 0 || size == 0 || size > 8 {
         return ctx.finish(STATUS_INVALID_PARAMETER);
     }
-    let mut current = [0_u8; 8];
-    let mut expected = [0_u8; 8];
-    let width = usize::try_from(size).unwrap_or(0);
-    let current_slice = current.get_mut(..width).context("RtlWaitOnAddress width")?;
-    let expected_slice = expected
-        .get_mut(..width)
-        .context("RtlWaitOnAddress width")?;
-    engine
-        .mem_read(address_va, current_slice)
-        .context("failed to read RtlWaitOnAddress value")?;
-    engine
-        .mem_read(compare_va, expected_slice)
-        .context("failed to read RtlWaitOnAddress compare value")?;
-    if current_slice != expected_slice {
-        return ctx.finish(STATUS_SUCCESS);
+    if wait_address_bytes_equal(engine, address_va, compare_va, size)? {
+        return ctx.finish(STATUS_TIMEOUT);
     }
-    ctx.finish(STATUS_TIMEOUT)
+    ctx.finish(STATUS_SUCCESS)
 }
 
 /// Handles `RtlWakeAddressSingle(void const *Address)` — the wake half of a

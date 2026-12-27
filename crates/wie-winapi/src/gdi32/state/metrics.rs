@@ -286,6 +286,42 @@ pub fn handle_set_bk_mode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     ctx.finish(u64::from(previous))
 }
 
+/// Handles `GDI32.dll!SetTextAlign` — stores the flags on the DC and returns the
+/// previous ones, `GDI_ERROR` for a handle that names no DC.
+pub fn handle_set_text_align(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let hdc = read_arg(&mut *ctx.engine, ArgReg::Rcx, "SetTextAlign")?;
+    let align = low_u32(
+        read_arg(&mut *ctx.engine, ArgReg::Rdx, "SetTextAlign")?,
+        "align",
+    )?;
+    let previous = ctx
+        .state
+        .gdi_state()
+        .find_dc_mut(Hdc::from(hdc))
+        .map_or(GDI_ERROR, |dc| {
+            u64::from(std::mem::replace(&mut dc.text_align, align))
+        });
+    ctx.finish(previous)
+}
+
+/// Handles `GDI32.dll!SetLayout` — stores the flags on the DC and returns the
+/// previous ones, `GDI_ERROR` for a handle that names no DC.
+pub fn handle_set_layout(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let hdc = read_arg(&mut *ctx.engine, ArgReg::Rcx, "SetLayout")?;
+    let layout = low_u32(
+        read_arg(&mut *ctx.engine, ArgReg::Rdx, "SetLayout")?,
+        "layout",
+    )?;
+    let previous = ctx
+        .state
+        .gdi_state()
+        .find_dc_mut(Hdc::from(hdc))
+        .map_or(GDI_ERROR, |dc| {
+            u64::from(std::mem::replace(&mut dc.layout, layout))
+        });
+    ctx.finish(previous)
+}
+
 /// `GDI_ERROR` — the `DWORD` a GDI query returns when it has no data to hand
 /// back (wingdi.h).
 const GDI_ERROR: u64 = 0xFFFF_FFFF;
@@ -383,6 +419,32 @@ pub fn handle_get_text_face_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     crate::guest_memory::write_bytes(engine, name_va, &bytes)
         .context("failed to write the GetTextFaceA name")?;
     ctx.finish(u64::try_from(bytes.len()).unwrap_or(0))
+}
+
+/// Handles `GDI32.dll!GetTextFaceW` — [`handle_get_text_face_a`] in UTF-16:
+/// the characters copied (NUL included), or the length needed for a NULL buffer.
+pub fn handle_get_text_face_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let hdc = read_arg(engine, ArgReg::Rcx, "GetTextFaceW")?;
+    let buffer_chars = read_arg(engine, ArgReg::Rdx, "GetTextFaceW")?;
+    let name_va = read_arg(engine, ArgReg::R8, "GetTextFaceW")?;
+
+    let face: Vec<u16> = dc_face_name(state, hdc).encode_utf16().collect();
+    if name_va == 0 {
+        return ctx.finish(u64::try_from(face.len()).unwrap_or(0).saturating_add(1));
+    }
+    let capacity = usize::try_from(buffer_chars & 0xFFFF_FFFF).unwrap_or(0);
+    if capacity == 0 {
+        return ctx.finish(0);
+    }
+    let copied = face.len().min(capacity.saturating_sub(1));
+    let mut units = face.get(..copied).unwrap_or_default().to_vec();
+    units.push(0);
+    let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    crate::guest_memory::write_bytes(engine, name_va, &bytes)
+        .context("failed to write the GetTextFaceW name")?;
+    ctx.finish(u64::try_from(units.len()).unwrap_or(0))
 }
 
 /// The ANSI face name of the DC's selected font, or [`DEFAULT_FACE_NAME`] when

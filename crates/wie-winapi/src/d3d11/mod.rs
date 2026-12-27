@@ -302,6 +302,11 @@ pub(crate) const IFACE_SLOTS: &[(u16, u8)] = &[
     (IFACE_COMMAND_LIST, COMMAND_LIST_SLOTS),
     (IFACE_CLASS_LINKAGE, CLASS_LINKAGE_SLOTS),
     (device::IFACE_DXGI_DEVICE, device::DXGI_DEVICE_SLOTS),
+    (device::IFACE_VIDEO_DEVICE, device::VIDEO_DEVICE_SLOTS),
+    (
+        device::IFACE_VIDEO_PROCESSOR_ENUMERATOR,
+        device::VIDEO_PROCESSOR_ENUMERATOR_SLOTS,
+    ),
 ];
 
 // ── Interface identities ────────────────────────────────────────────────
@@ -340,6 +345,23 @@ pub(crate) const IID_ID3D11_DEVICE_CONTEXT: [u8; 16] = [
 /// out as a shorter table a guest would call past.
 pub(crate) const IID_ID3D11_DEVICE_CONTEXT1: [u8; 16] = [
     0xAA, 0x6F, 0x2C, 0xBB, 0xFB, 0xB5, 0x82, 0x40, 0x8E, 0x6B, 0x38, 0x8B, 0x8C, 0xFA, 0x90, 0xE1,
+];
+
+/// `IID_ID3D11VideoDevice` = `{10EC4D5B-975A-4689-B9E4-D0AAC30FE333}` (d3d11.h).
+///
+/// Chromium's DirectComposition support `As`es every device for its
+/// `ID3D11VideoDevice1` ladder (`GetGpuDriverOverlayInfo`,
+/// `CheckVideoProcessorFormatSupport`) and logs an error when the query fails,
+/// so the device hands out [`device::IFACE_VIDEO_DEVICE`] instead.
+pub(crate) const IID_ID3D11_VIDEO_DEVICE: [u8; 16] = [
+    0x5B, 0x4D, 0xEC, 0x10, 0x5A, 0x97, 0x89, 0x46, 0xB9, 0xE4, 0xD0, 0xAA, 0xC3, 0x0F, 0xE3, 0x33,
+];
+
+/// `IID_ID3D11VideoDevice1` = `{29DA1D51-1321-4454-804B-F5FC9F861F0F}`
+/// (d3d11_1.h). Answerable because [`device::VIDEO_DEVICE_SLOTS`] covers the
+/// four methods `…VideoDevice1` adds.
+pub(crate) const IID_ID3D11_VIDEO_DEVICE1: [u8; 16] = [
+    0x51, 0x1D, 0xDA, 0x29, 0x21, 0x13, 0x54, 0x44, 0x80, 0x4B, 0xF5, 0xFC, 0x9F, 0x86, 0x1F, 0x0F,
 ];
 
 /// The IIDs each object answers as *its own* interface, keyed by interface id.
@@ -475,6 +497,21 @@ pub(crate) fn dispatch_child_slots(
                 crate::guest_memory::write_u64(&mut *ctx.engine, ppv, this)?;
                 return Ok(Some(ctx.finish(S_OK)?));
             }
+            // Chromium's DirectComposition support `As`es the device for the
+            // `ID3D11VideoDevice` … `…VideoDevice1` ladder on every startup and
+            // logs an error when the query fails, so a device hands out a
+            // video-device façade and the façade itself answers the upgrade.
+            if iid == IID_ID3D11_VIDEO_DEVICE || iid == IID_ID3D11_VIDEO_DEVICE1 {
+                if interface == IFACE_DEVICE {
+                    let object = device::create_video_device(ctx, this)?;
+                    return Ok(Some(hand_out(ctx, object, ppv)?));
+                }
+                if interface == device::IFACE_VIDEO_DEVICE {
+                    ctx.state.d3d11().add_ref(this);
+                    crate::guest_memory::write_u64(&mut *ctx.engine, ppv, this)?;
+                    return Ok(Some(ctx.finish(S_OK)?));
+                }
+            }
             // A swap chain back buffer's texels are the chain's, so the texture
             // is also an `IDXGISurface`: Direct2D takes that surface to draw the
             // frame the same `Present` publishes. A texture that is not a back
@@ -521,6 +558,11 @@ pub(crate) fn dispatch_child_slots(
                 return Ok(Some(ctx.finish(E_POINTER)?));
             }
             let device = ctx.state.d3d11().device_of(this);
+            // COM: an interface pointer handed out is AddRef'ed; callers
+            // Release it, so skipping this would drain the device's count.
+            if device != 0 {
+                ctx.state.d3d11().add_ref(device);
+            }
             crate::guest_memory::write_u64(&mut *ctx.engine, ppv, device)?;
             Ok(Some(ctx.finish(S_OK)?))
         }
@@ -553,6 +595,10 @@ pub fn dispatch_d3d11(
         IFACE_DEVICE => device::dispatch_device(ctx, slot)?,
         IFACE_DEVICE_CONTEXT => context::dispatch_context(ctx, slot)?,
         IFACE_COMMAND_LIST => context::dispatch_command_list(ctx, slot)?,
+        device::IFACE_VIDEO_DEVICE => device::dispatch_video_device(ctx, slot)?,
+        device::IFACE_VIDEO_PROCESSOR_ENUMERATOR => {
+            device::dispatch_video_processor_enumerator(ctx, slot)?
+        }
         _ if device::IFACE_DXGI_DEVICE == iface => device::dispatch_dxgi_device(ctx, slot)?,
         _ => {
             let Some(result) = dispatch_child_slots(ctx, slot, iface)? else {

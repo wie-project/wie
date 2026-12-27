@@ -23,7 +23,7 @@
 //! garbage or trapping. Anything a caller does after a successful dispatch is
 //! therefore out of reach; anything it does on the failure path is not.
 
-use ahash::HashMap;
+use foldhash::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::guest_string::read_arg_string;

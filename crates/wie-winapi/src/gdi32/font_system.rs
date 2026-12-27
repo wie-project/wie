@@ -12,7 +12,7 @@
 //! faces, resolved metrics, per-codepoint fallbacks) stay in the session-owned
 //! [`FontEngine`] on `GdiState`, matching the codebase's session-state style.
 
-use ahash::HashMap;
+use foldhash::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use ab_glyph::{

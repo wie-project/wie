@@ -23,7 +23,7 @@
 //! and stops with [`crate::a64::EXIT_LOOKUP`]. Re-entering the target costs one
 //! extra branch, and the caller keeps working.
 
-use ahash::AHashMap;
+use foldhash::{HashMap, HashMapExt};
 use smallvec::{SmallVec, smallvec};
 
 use crate::a64::{Unit, branch_word, lookup_trampoline};
@@ -98,7 +98,7 @@ struct Tramp {
 /// Where every translation lives, and every direct branch into one.
 pub(super) struct CodeMap {
     /// Guest address → `(first word of its translation, instructions)`.
-    translated: AHashMap<u64, (usize, usize)>,
+    translated: HashMap<u64, (usize, usize)>,
     /// Guest page → the ids of the units whose span touches it: what makes a
     /// range drop take every unit that translated a byte of it.
     ///
@@ -109,15 +109,15 @@ pub(super) struct CodeMap {
     /// drop it; the entry alone says only where it starts. Each page lists the
     /// units whose bytes are on it, so a drop visits the units of the pages its
     /// range names instead of every unit the cache holds.
-    pages: AHashMap<u64, SmallVec<[u64; 4]>>,
+    pages: HashMap<u64, SmallVec<[u64; 4]>>,
     /// The units the cache holds, by id, each with every address it translated
     /// and the bytes those translations were read from: what makes a drop take
     /// a unit whole.
-    placed: AHashMap<u64, Placed>,
+    placed: HashMap<u64, Placed>,
     /// Guest address → the id of the placement that owns it now. A later
     /// placement of one address owns it, so the unit that translated it first
     /// may no longer take it down.
-    owner: AHashMap<u64, u64>,
+    owner: HashMap<u64, u64>,
     /// Id of the next placement. Two placements of one address are told apart
     /// by it, and it never repeats.
     next_unit: u64,
@@ -137,13 +137,13 @@ pub(super) struct CodeMap {
     /// Lookup stubs waiting for a target, keyed by it:
     /// `target_ip -> [(stub word, the stub's segment)]`. Back-patched to
     /// `b target_word` as soon as the target is translated.
-    patch_sites: AHashMap<u64, SmallVec<[(usize, usize); 4]>>,
+    patch_sites: HashMap<u64, SmallVec<[(usize, usize); 4]>>,
     /// The inverse: `target_ip -> [(branch word, the segment that owns it)]`.
     /// Taking a target's words away means visiting exactly its callers.
-    sites: AHashMap<u64, SmallVec<[(usize, usize); 4]>>,
+    sites: HashMap<u64, SmallVec<[(usize, usize); 4]>>,
     /// Re-lookup trampolines, one per target whose words went away while a
     /// caller still branched into them.
-    tramps: AHashMap<u64, Tramp>,
+    tramps: HashMap<u64, Tramp>,
     /// Trampoline words handed out.
     tramp_used: usize,
     /// First word of the trampoline region, and its length.
@@ -171,17 +171,17 @@ impl CodeMap {
     /// trampolines above them.
     fn with_parts(segment_words: usize, segments: usize, tramp: usize) -> Self {
         Self {
-            translated: AHashMap::new(),
-            pages: AHashMap::new(),
-            placed: AHashMap::new(),
-            owner: AHashMap::new(),
+            translated: HashMap::new(),
+            pages: HashMap::new(),
+            placed: HashMap::new(),
+            owner: HashMap::new(),
             next_unit: 0,
             origins: vec![Vec::new(); segments],
             segment_units: vec![Vec::new(); segments],
             cross_targets: vec![Vec::new(); segments],
-            patch_sites: AHashMap::new(),
-            sites: AHashMap::new(),
-            tramps: AHashMap::new(),
+            patch_sites: HashMap::new(),
+            sites: HashMap::new(),
+            tramps: HashMap::new(),
             tramp_used: 0,
             tramp_base: segment_words * segments,
             tramp_limit: tramp,

@@ -3,8 +3,8 @@
 //! All fields are `pub(crate)`: D3D9 state is reachable from handlers through
 //! `WinApiState::d3d9()`, and no external crate reads these fields directly.
 
-use ahash::HashMap;
-use ahash::HashMapExt;
+use foldhash::HashMap;
+use foldhash::HashMapExt;
 
 /// Whether a D3D9 scene is in progress (`BeginScene` … `EndScene`).
 ///
@@ -150,12 +150,12 @@ pub struct D3D9State {
     /// Render targets the emu thread mutated since the last flush (the
     /// `UnlockRect` copy-back) — their current texels must be sent to the
     /// render thread as authoritative inputs at the next flush.
-    pub(crate) d3d9_capture_emu_dirty_rt: ahash::HashSet<u64>,
+    pub(crate) d3d9_capture_emu_dirty_rt: foldhash::HashSet<u64>,
     /// Render targets the render thread holds a copy of (its input protocol:
     /// send a target's texels when never-sent or emu-dirty).
-    pub(crate) d3d9_capture_rt_seen: ahash::HashSet<u64>,
+    pub(crate) d3d9_capture_rt_seen: foldhash::HashSet<u64>,
     /// Depth-stencil surfaces the render thread holds a copy of.
-    pub(crate) d3d9_capture_depth_seen: ahash::HashSet<u64>,
+    pub(crate) d3d9_capture_depth_seen: foldhash::HashSet<u64>,
     // ── GPU render path (`WIE_D3D9=gpu`, `crate::gpu`) ────────────────────
     /// This device's offscreen render target, when the GPU path is armed.
     ///
@@ -236,9 +236,9 @@ impl Default for D3D9State {
             d3d9_vertex_scratch: Vec::new(),
             d3d9_last_present: None,
             d3d9_capture_stream: Vec::new(),
-            d3d9_capture_emu_dirty_rt: ahash::HashSet::default(),
-            d3d9_capture_rt_seen: ahash::HashSet::default(),
-            d3d9_capture_depth_seen: ahash::HashSet::default(),
+            d3d9_capture_emu_dirty_rt: foldhash::HashSet::default(),
+            d3d9_capture_rt_seen: foldhash::HashSet::default(),
+            d3d9_capture_depth_seen: foldhash::HashSet::default(),
             d3d9_gpu_target: None,
             d3d9_gpu_renderer: None,
             d3d9_gpu_disabled: false,

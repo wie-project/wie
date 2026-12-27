@@ -28,11 +28,11 @@ use anyhow::{Result, bail};
 /// Number of dense [`WinApiId`] discriminants, i.e. one past the highest one.
 ///
 /// This is the size every discriminant-indexed array (`WINAPI_TRAITS`) needs,
-/// and it is NOT the same as strum's variant count: the enum has twelve
-/// discriminant holes (109/110 from APIs removed before the appends began, 146
-/// from the builtin `uxtheme` stub Wine's PE DLL replaced, and nine more from
-/// the builtin `comctl32` handlers Wine's PE DLL replaced), so `WinApiId::COUNT`
-/// is lower. Deriving from the final variant keeps the
+/// and it is NOT the same as the variant count (`WinApiId::COUNT`): the enum
+/// has twelve discriminant holes (109/110 from APIs removed before the appends
+/// began, 146 from the builtin `uxtheme` stub Wine's PE DLL replaced, and nine
+/// more from the builtin `comctl32` handlers Wine's PE DLL replaced), so
+/// `WinApiId::COUNT` is lower. Deriving from the final variant keeps the
 /// alias correct by construction: appending a variant with a higher
 /// discriminant updates this constant with it.
 pub const WINAPI_ID_COUNT: usize =
@@ -50,7 +50,7 @@ impl WinApiId {
 
     /// Reconstruct from the discriminant.
     ///
-    /// Delegates to strum's generated `from_repr` match. This is strictly
+    /// Delegates to the macro-generated `from_repr` match. This is strictly
     /// tighter than the old transmute: the discriminant holes (109/110/146 and
     /// the nine `comctl32` rows) now return `None` instead of fabricating a
     /// value that has no variant — previously latent UB that no name resolution
@@ -551,7 +551,6 @@ impl WinApiId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use strum::EnumCount;
 
     /// Reject anything outside the valid discriminant domain: one past the
     /// highest variant, the `u16` ceiling, and the three holes left by removed
@@ -565,13 +564,14 @@ mod tests {
         assert!(WinApiId::from_u16(109).is_none());
         assert!(WinApiId::from_u16(110).is_none());
         assert!(WinApiId::from_u16(146).is_none());
-        // The strum derive must agree with the wrapper's bounds semantics.
+        // The macro-generated `from_repr` must agree with the wrapper's
+        // bounds semantics.
         assert!(WinApiId::from_repr(count).is_none());
         assert!(WinApiId::from_repr(u16::MAX).is_none());
     }
 
     /// The alias is one past the highest discriminant (the size every
-    /// discriminant-indexed array needs) — not the strum variant count, which
+    /// discriminant-indexed array needs) — not the variant count, which
     /// is lower because of the holes. Both quantities are pinned here so an
     /// append/renumber/backfill shows up as a test diff.
     #[test]

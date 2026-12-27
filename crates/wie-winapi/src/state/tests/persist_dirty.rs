@@ -41,6 +41,7 @@ fn handle_for(
             host_dirty: dirty,
             delete_on_close: false,
             null_device: false,
+            host_id: None,
         },
     );
     handle

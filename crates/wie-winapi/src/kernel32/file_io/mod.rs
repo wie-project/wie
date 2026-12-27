@@ -32,6 +32,7 @@ pub use time::*;
 pub use vol::*;
 pub use watch::*;
 
+pub(crate) mod coherence;
 mod dir;
 pub(crate) mod open;
 mod path;
@@ -81,6 +82,13 @@ pub fn handle_get_file_attributes_a(ctx: &mut HandlerContext<'_>) -> Result<WinA
 
     let path = read_ansi_string_from_cpu(engine, path_va, 1024)?;
     let cwd = state.file_io.cwd_utf8();
+    // An empty name never resolves (kernelbase fails it in
+    // `RtlDosPathNameToNtPathName_U`); it must not become the working
+    // directory, or wx's `wxDir::Exists("")` holds and Audacity enumerates `\*.*`.
+    if path.is_empty() {
+        state.process.last_error = ERROR_PATH_NOT_FOUND;
+        return ctx.finish(INVALID_FILE_ATTRIBUTES);
+    }
     let full_path = resolve_full_windows_path(&cwd, &path);
     let return_value = file_attributes_for_path(state, &full_path);
     if return_value == INVALID_FILE_ATTRIBUTES {
@@ -101,6 +109,11 @@ pub fn handle_get_file_attributes_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
 
     let path = read_wide_string_from_cpu(engine, path_va, 1024)?;
     let cwd = state.file_io.cwd_utf8();
+    // Empty names fail; see GetFileAttributesA.
+    if path.is_empty() {
+        state.process.last_error = ERROR_PATH_NOT_FOUND;
+        return ctx.finish(INVALID_FILE_ATTRIBUTES);
+    }
     let full_path = resolve_full_windows_path(&cwd, &path);
     let return_value = file_attributes_for_path(state, &full_path);
     if return_value == INVALID_FILE_ATTRIBUTES {
@@ -375,6 +388,29 @@ pub fn handle_get_file_information_by_handle_ex(
             return ctx.finish(0);
         }
     };
+    // A named-pipe end has no open file behind it, but its name is real:
+    // Crashpad's handler recovers its pipe's name this way.
+    if class == 2
+        && let Some(name) = crate::kernel32::os_floor::pipe_file_name(ctx.state, handle)
+    {
+        let name_bytes: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        if info_len < 4 {
+            ctx.state.process.last_error = ERROR_BAD_LENGTH;
+            return ctx.finish(0);
+        }
+        let room = info_len - 4;
+        let length = u32::try_from(name_bytes.len()).unwrap_or(u32::MAX);
+        let mut out = length.to_le_bytes().to_vec();
+        out.extend(name_bytes.iter().take(room));
+        ctx.engine.mem_write(info_va, &out)?;
+        let error = if name_bytes.len() > room {
+            ERROR_MORE_DATA
+        } else {
+            0
+        };
+        ctx.state.process.last_error = error;
+        return ctx.finish(u64::from(error == 0));
+    }
     let (status, _written) = crate::ntdll::query_information_file(
         &mut *ctx.engine,
         ctx.state,
@@ -862,6 +898,9 @@ fn set_end_of_file_info(
 /// Handles `KERNEL32.dll!SetEndOfFile` — truncate (or extend) at the cursor.
 pub fn handle_set_end_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
+    // `SetFilePointerEx` runs as an in-guest stub; truncating at the stale host
+    // cursor cut Chromium's block files to 0 bytes.
+    let _ = crate::guest_io_host::sync_host_cursor_from_guest(ctx.engine, ctx.state, handle).ok();
     let cursor = match find_open_file(ctx.state, handle) {
         Some(open_file) => open_file.cursor,
         None => {
@@ -878,7 +917,11 @@ pub fn handle_set_end_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 /// The body `SetEndOfFile` (at the handle's cursor) and `SetFileInformationByHandle`'s
 /// `FileEndOfFileInfo` (at an explicit length) share — one implementation so a
 /// streaming host file and a buffered guest file cannot diverge between them.
-fn resize_open_file(ctx: &mut HandlerContext<'_>, handle: u64, length: u64) -> Result<u64> {
+pub(crate) fn resize_open_file(
+    ctx: &mut HandlerContext<'_>,
+    handle: u64,
+    length: u64,
+) -> Result<u64> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     if !is_open_file_handle(state, handle) {
@@ -916,6 +959,9 @@ fn resize_open_file(ctx: &mut HandlerContext<'_>, handle: u64, length: u64) -> R
             // Buffered bytes mutated: the host file no longer matches them.
             open_file.host_dirty = true;
         }
+        // Every handle on the file sees the new length, as on Windows.
+        coherence::mirror_to_siblings(state, handle, None);
+        coherence::publish_sibling_sizes(engine, state, handle);
         sync_open_bytes_to_virtual(state, &path, handle);
         persist_open_file_to_host(state, handle);
         // Publish the resized size into the guest handle table.
@@ -1342,6 +1388,11 @@ pub(crate) fn finish_create_file(
         let _ = crate::kernel32::file_stages::timed_register(|| {
             crate::guest_io_host::register_open_file(engine, state, return_value).ok()
         });
+        // A truncating open emptied the file for every other handle on it
+        // (`mirror_to_siblings`); their in-guest `GetFileSize` must agree.
+        if creation_disposition == CREATE_ALWAYS || creation_disposition == TRUNCATE_EXISTING {
+            coherence::publish_sibling_sizes(engine, state, return_value);
+        }
     }
 
     return_value

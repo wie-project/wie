@@ -23,8 +23,8 @@
 
 use std::collections::VecDeque;
 
-use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use anyhow::Result;
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::guest_memory::{read_bytes, read_u32, read_u64, write_bytes, write_u32, write_u64};
 use crate::guest_string::{encode_cp1252, read_arg_string, write_ansi_c_string};

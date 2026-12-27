@@ -6,7 +6,7 @@
 // is [`GlslVal`]; locals live in a scope stack allocated per invocation
 // (simple + correct; heavy shaders are slow — documented).
 
-use ahash::HashMap;
+use foldhash::HashMap;
 
 use super::TextureObject;
 use super::glsl::{

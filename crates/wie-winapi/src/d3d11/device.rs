@@ -108,6 +108,29 @@ pub(crate) const DXGI_DEVICE_SLOTS: u8 = 20;
 /// rather than building a second adapter table.
 const DXGI_DEVICE_GET_ADAPTER: u8 = 7;
 
+/// The interface id of the `ID3D11VideoDevice`-answering object a device's
+/// `QueryInterface` hands out, right after the `IDXGIDevice` façade it
+/// accompanies.
+///
+/// Chromium's DirectComposition support logs an error when the query fails, so
+/// the façade exists — but every factory it exposes either answers "no support"
+/// or is refused, which is what keeps the video paths off.
+pub(crate) const IFACE_VIDEO_DEVICE: u16 = IFACE_DXGI_DEVICE + 1;
+
+/// `ID3D11VideoDevice`'s vtable size: `IUnknown` + the seventeen
+/// `ID3D11VideoDevice` methods (its trailing `SetPrivateData` pair included),
+/// then the four `ID3D11VideoDevice1` additions.
+pub(crate) const VIDEO_DEVICE_SLOTS: u8 = 24;
+
+/// The interface id of the `ID3D11VideoProcessorEnumerator` a
+/// `CreateVideoProcessorEnumerator` call hands out.
+pub(crate) const IFACE_VIDEO_PROCESSOR_ENUMERATOR: u16 = IFACE_VIDEO_DEVICE + 1;
+
+/// `ID3D11VideoProcessorEnumerator`'s vtable size: `IUnknown` + the four
+/// `ID3D11DeviceChild` slots it inherits (an enumerator *is* a device child),
+/// then the six enumeration methods, `CheckVideoProcessorFormat` at slot 8.
+pub(crate) const VIDEO_PROCESSOR_ENUMERATOR_SLOTS: u8 = 13;
+
 // ── Device creation ─────────────────────────────────────────────────────
 
 /// `HRESULT D3D11CreateDevice(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
@@ -646,6 +669,17 @@ fn format_support(format: u32) -> u32 {
     if format == FORMAT_UNKNOWN {
         return 0;
     }
+    // The planar video formats are not renderable in WIE, but they are the
+    // formats Chromium's video paths probe with `CheckFormatSupport` once the
+    // video-device query succeeds; zero support reads as `E_INVALIDARG` and
+    // would only move its error. They answer the video-processor bit alone —
+    // `CheckVideoProcessorFormat` still reports none, which is what keeps the
+    // video path off.
+    // (`DXGI_FORMAT_NV12` = 103, `DXGI_FORMAT_P010` = 104;
+    // `D3D11_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT` = 0x1000_0000.)
+    if format == 103 || format == 104 {
+        return 0x1000_0000;
+    }
     let Some(bytes) = ResourceRecord::bytes_per_pixel(format) else {
         return 0;
     };
@@ -881,6 +915,97 @@ impl super::state::D3d11State {
     pub(crate) fn insert_device_alias(&mut self, object: u64) {
         self.insert(object);
         self.alias_device(object, object);
+    }
+}
+
+// ── ID3D11VideoDevice façade ────────────────────────────────────────────
+
+/// Allocate the `ID3D11VideoDevice`-answering object `device`'s
+/// `QueryInterface` hands out. It records `device` as its owner so children it
+/// creates answer `GetDevice` with the real `ID3D11Device`.
+pub(crate) fn create_video_device(
+    ctx: &mut HandlerContext<'_>,
+    device: u64,
+) -> Result<Option<u64>> {
+    let Some(object) = alloc_object(ctx, IFACE_VIDEO_DEVICE)? else {
+        return Ok(None);
+    };
+    ctx.state.d3d11().insert(object);
+    ctx.state.d3d11().alias_device(object, device);
+    Ok(Some(object))
+}
+
+/// Dispatch the video-device façade's slots.
+///
+/// `ID3D11VideoDevice` derives from `IUnknown` directly — its slot 3 is
+/// `CreateVideoDecoder`, not `GetDevice` — so only the three `IUnknown` slots go
+/// through [`dispatch_child_slots`]. WIE has no video processor: the enumerator
+/// the one factory Chromium reaches (`CreateVideoProcessorEnumerator`) hands out
+/// answers every format probe with "no support", and the decode/DRM factories
+/// are refused outright.
+pub(crate) fn dispatch_video_device(
+    ctx: &mut HandlerContext<'_>,
+    slot: u8,
+) -> Result<WinApiHandlerResult> {
+    if slot <= 2
+        && let Some(result) = dispatch_child_slots(ctx, slot, IFACE_VIDEO_DEVICE)?
+    {
+        return Ok(result);
+    }
+    match slot {
+        // 10: CreateVideoProcessorEnumerator(this, pDesc, ppVPEnum)
+        10 => {
+            let this = ctx.engine.read_rcx()?;
+            let out = ctx.engine.read_r8()?;
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let Some(object) = alloc_object(ctx, IFACE_VIDEO_PROCESSOR_ENUMERATOR)? else {
+                return ctx.finish(E_OUTOFMEMORY);
+            };
+            ctx.state.d3d11().insert(object);
+            // The enumerator is an `ID3D11DeviceChild`: its `GetDevice` must
+            // answer the `ID3D11Device`, not the video-device façade.
+            let device = ctx.state.d3d11().device_of(this);
+            ctx.state.d3d11().alias_device(object, device);
+            crate::guest_memory::write_u64(&mut *ctx.engine, out, object)?;
+            ctx.finish(S_OK)
+        }
+        // 18: SetPrivateData, 19: SetPrivateDataInterface — accepted and
+        //     dropped, the answer every other private-data setter gives.
+        18 | 19 => Ok(ctx.finish(S_OK)?),
+        _ => Ok(ctx.finish(E_NOTIMPL)?),
+    }
+}
+
+/// Dispatch a `ID3D11VideoProcessorEnumerator`'s slots.
+///
+/// The enumerator is an `ID3D11DeviceChild`, so its slots 3–6 are the shared
+/// device-child block and its first own slot (`GetVideoProcessorContentDesc`)
+/// sits at 7. The one method a probe caller needs is `CheckVideoProcessorFormat`
+/// at 8, and the answer "this format is not supported at all" (`S_OK` with
+/// cleared flags) is what keeps Chromium on its CPU path: a refusal there would
+/// only name WIE in its log without changing the outcome.
+pub(crate) fn dispatch_video_processor_enumerator(
+    ctx: &mut HandlerContext<'_>,
+    slot: u8,
+) -> Result<WinApiHandlerResult> {
+    if slot <= 6
+        && let Some(result) = dispatch_child_slots(ctx, slot, IFACE_VIDEO_PROCESSOR_ENUMERATOR)?
+    {
+        return Ok(result);
+    }
+    match slot {
+        // 8: CheckVideoProcessorFormat(this, Format, pFlags)
+        8 => {
+            let out = ctx.engine.read_r8()?;
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            crate::guest_memory::write_u32(&mut *ctx.engine, out, 0)?;
+            ctx.finish(S_OK)
+        }
+        _ => Ok(ctx.finish(E_NOTIMPL)?),
     }
 }
 

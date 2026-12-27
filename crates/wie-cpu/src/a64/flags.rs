@@ -1,6 +1,6 @@
 //! Which flags are needed where, and how x86 conditions map to AArch64.
 
-use ahash::AHashMap;
+use foldhash::HashMap;
 use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind};
 use smallvec::{SmallVec, smallvec};
 
@@ -161,7 +161,7 @@ const NONE: u32 = u32::MAX - 1;
 /// flags are live at every unit boundary.
 pub(super) fn analyze_flags(
     code: &[(u64, Instruction)],
-    index: &AHashMap<u64, u32>,
+    index: &HashMap<u64, u32>,
 ) -> SmallVec<[u8; 128]> {
     // iced's `RflagsBits` are *not* `RFLAGS` bit positions: `PF` is 0x20 and
     // `AF` is 0x8 (0x4 is `ZF`).
@@ -231,8 +231,8 @@ pub(super) fn analyze_flags(
 #[cfg(test)]
 pub(super) fn live_shadow_flags(
     code: &[(u64, Instruction)],
-    index: &AHashMap<u64, u32>,
-) -> ahash::AHashSet<u64> {
+    index: &HashMap<u64, u32>,
+) -> foldhash::HashSet<u64> {
     let live_out = analyze_flags(code, index);
     code.iter()
         .zip(live_out)

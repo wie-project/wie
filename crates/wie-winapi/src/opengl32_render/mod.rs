@@ -11,7 +11,7 @@
 //! z ∈ [-1, 1] to the [0, 1] viewport depth range (near = 0), which matches
 //! GL's default `GL_LESS` depth test against a 1.0 clear.
 
-use ahash::HashMap;
+use foldhash::HashMap;
 
 pub(super) mod arrays;
 pub(crate) mod fbo;

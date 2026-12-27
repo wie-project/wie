@@ -764,6 +764,82 @@ pub fn handle_sleep_condition_variable_srw(
     .into())
 }
 
+// ── Address waits ───────────────────────────────────────────────────────────
+//
+// `WaitOnAddress` / `WakeByAddressSingle` / `WakeByAddressAll`: the Win32
+// futex family. WIE keeps no waiter table keyed by guest address, and the
+// shared WinAPI lock must not be held across a park, so the compare half of
+// `WaitOnAddress` is real (a value that already differs returns `TRUE`
+// immediately) and the block half parks briefly with no lock held and returns
+// `TRUE` — a spurious wake Windows explicitly permits, so the guest re-checks
+// the value and loops rather than losing a wakeup.
+
+/// Handles `KERNEL32.dll!WaitOnAddress(void *Address, void *CompareAddress,
+/// SIZE_T AddressSize, DWORD dwMilliseconds)`.
+///
+/// Returns `TRUE` as soon as `*Address` differs from `*CompareAddress`
+/// (`AddressSize` bytes). A matching value parks for a short slice
+/// ([`crate::HostParkReason::WaitOnAddress`]) and returns `TRUE` as a
+/// permitted spurious wake; the guest re-checks and re-parks if it still
+/// matches. `dwMilliseconds == 0` reports `FALSE` + `ERROR_TIMEOUT` like an
+/// expired timeout.
+pub fn handle_wait_on_address(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let address_va = engine
+        .read_rcx()
+        .context("failed to read RCX for WaitOnAddress")?;
+    let compare_va = engine
+        .read_rdx()
+        .context("failed to read RDX for WaitOnAddress")?;
+    let size = engine
+        .read_r8()
+        .context("failed to read R8 for WaitOnAddress")?;
+    let timeout_ms = low_u32(
+        engine
+            .read_r9()
+            .context("failed to read R9 for WaitOnAddress")?,
+        "WaitOnAddress timeout",
+    )?;
+
+    if address_va == 0 || compare_va == 0 || !matches!(size, 1 | 2 | 4 | 8) {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    if !crate::ntdll::wait_address_bytes_equal(engine, address_va, compare_va, size)? {
+        return ctx.finish(1);
+    }
+    if timeout_ms == 0 {
+        ctx.state.process.last_error = ERROR_TIMEOUT;
+        return ctx.finish(0);
+    }
+    Err(crate::WinApiControlSignal::HostPark {
+        reason: crate::HostParkReason::WaitOnAddress { timeout_ms },
+    }
+    .into())
+}
+
+/// Handles `KERNEL32.dll!WakeByAddressSingle(void *Address)` — void.
+///
+/// With no waiter table keyed by guest address there is nobody to release;
+/// parked waiters leave their short spurious-wake slice on their own.
+pub fn handle_wake_by_address_single(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _ = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for WakeByAddressSingle")?;
+    ctx.finish(0)
+}
+
+/// Handles `KERNEL32.dll!WakeByAddressAll(void *Address)` — void; see
+/// [`handle_wake_by_address_single`].
+pub fn handle_wake_by_address_all(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _ = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for WakeByAddressAll")?;
+    ctx.finish(0)
+}
+
 pub fn handle_initialize_critical_section_and_spin_count(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -1897,5 +1973,98 @@ mod tests {
         .expect("0ms timeout");
         assert_eq!(timed.return_value, 0);
         assert_eq!(state.process.last_error, 1460);
+    }
+
+    fn write_wait_regs(engine: &mut wie_cpu::IcedCpu, rcx: u64, rdx: u64, r8: u64, r9: u64) {
+        write_regs(engine, rcx, rdx, r8);
+        engine.write_r9(r9).ok();
+    }
+
+    /// `WaitOnAddress`'s compare half is real: a differing value is `TRUE`
+    /// immediately, a matching one with a zero timeout is `FALSE` +
+    /// `ERROR_TIMEOUT`, a bad width is `FALSE` + `ERROR_INVALID_PARAMETER`,
+    /// and a matching one with a finite timeout parks for a spurious-wake
+    /// re-check. The wake halves are void no-ops.
+    #[test]
+    fn wait_on_address_compares_parks_and_wakes_are_noops() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let value_va: u64 = 0x5000;
+        let compare_va: u64 = 0x5010;
+        engine
+            .mem_write(value_va, &7_u32.to_le_bytes())
+            .expect("write value");
+        engine
+            .mem_write(compare_va, &9_u32.to_le_bytes())
+            .expect("write compare");
+
+        // Differing values: TRUE immediately, no park.
+        write_wait_regs(&mut engine, value_va, compare_va, 4, 100);
+        let differing = handle_wait_on_address(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("WaitOnAddress on a differing value");
+        assert_eq!(differing.return_value, 1);
+
+        // Matching values with a zero timeout: FALSE + ERROR_TIMEOUT (1460).
+        engine
+            .mem_write(compare_va, &7_u32.to_le_bytes())
+            .expect("write matching compare");
+        write_wait_regs(&mut engine, value_va, compare_va, 4, 0);
+        let timed = handle_wait_on_address(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("WaitOnAddress with a zero timeout");
+        assert_eq!(timed.return_value, 0);
+        assert_eq!(state.process.last_error, ERROR_TIMEOUT);
+
+        // Invalid width: FALSE + ERROR_INVALID_PARAMETER (87).
+        write_wait_regs(&mut engine, value_va, compare_va, 3, 100);
+        let invalid = handle_wait_on_address(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("WaitOnAddress with a bad width");
+        assert_eq!(invalid.return_value, 0);
+        assert_eq!(state.process.last_error, ERROR_INVALID_PARAMETER);
+
+        // Matching values with a finite timeout: the handler parks with no
+        // lock held; the runtime answers TRUE (a permitted spurious wake).
+        write_wait_regs(&mut engine, value_va, compare_va, 4, 250);
+        let park_err = handle_wait_on_address(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect_err("matching value with a timeout must park");
+        let Some(crate::WinApiControlSignal::HostPark {
+            reason: crate::HostParkReason::WaitOnAddress { timeout_ms },
+        }) = park_err.downcast_ref()
+        else {
+            panic!("expected HostParkReason::WaitOnAddress, got {park_err:?}");
+        };
+        assert_eq!(*timeout_ms, 250);
+
+        // The wake halves are void no-ops with nothing queued.
+        write_wait_regs(&mut engine, value_va, 0, 0, 0);
+        let wake_single = handle_wake_by_address_single(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("WakeByAddressSingle");
+        assert_eq!(wake_single.return_value, 0);
+        let wake_all = handle_wake_by_address_all(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("WakeByAddressAll");
+        assert_eq!(wake_all.return_value, 0);
     }
 }

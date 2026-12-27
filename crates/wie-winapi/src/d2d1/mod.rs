@@ -61,8 +61,8 @@ mod wic;
 #[cfg(test)]
 mod tests;
 
-use ahash::HashMap;
 use anyhow::{Context as _, Result};
+use foldhash::HashMap;
 
 use crate::fake_va::EXT_COM_D2D1_BASE;
 use crate::guest_memory::read_bytes;

@@ -1,12 +1,13 @@
 use super::{
     Context, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    FAKE_DISK_CLUSTERS, FAKE_DISK_GIB, FAKE_STDIN_HANDLE, FIXED_SYSTEM_FILETIME, HandlerContext,
-    INVALID_FILE_ATTRIBUTES, INVALID_HANDLE_VALUE, LOGICAL_DRIVE_TCHARS, PATH_ARG_MAX, Result,
-    WinApiHandlerResult, WinApiState, finish_create_file_create_only, handle_move_file_w,
-    is_open_file_handle, low_u32, read_ansi_string_from_cpu, read_wide_string_from_cpu,
-    resolve_full_windows_path, ret_bool_true, ret_u64, stat_guest_path, temp_name_id_u32,
-    write_capped_string_a, write_capped_string_w, write_fixed_dir_a, write_fixed_dir_w,
-    write_guest_u32, write_guest_u64, write_guest_utf16_units,
+    ERROR_PATH_NOT_FOUND, FAKE_DISK_CLUSTERS, FAKE_DISK_GIB, FAKE_STDIN_HANDLE,
+    FIXED_SYSTEM_FILETIME, HandlerContext, INVALID_FILE_ATTRIBUTES, INVALID_HANDLE_VALUE,
+    LOGICAL_DRIVE_TCHARS, PATH_ARG_MAX, Result, WinApiHandlerResult, WinApiState,
+    finish_create_file_create_only, handle_move_file_w, is_open_file_handle, low_u32,
+    read_ansi_string_from_cpu, read_wide_string_from_cpu, resolve_full_windows_path, ret_bool_true,
+    ret_u64, stat_guest_path, temp_name_id_u32, write_capped_string_a, write_capped_string_w,
+    write_fixed_dir_a, write_fixed_dir_w, write_guest_u32, write_guest_u64,
+    write_guest_utf16_units,
 };
 use crate::FileByteLock;
 use crate::guest_layout::FileAttributeData;
@@ -512,6 +513,11 @@ pub fn handle_get_file_attributes_ex_w(
     let info_va = engine.read_r8()?;
     let path = read_wide_string_from_cpu(engine, path_va, 1024)?;
     let cwd = state.file_io.cwd_utf8();
+    if path.is_empty() {
+        // Empty names fail like GetFileAttributes (see there).
+        state.process.last_error = ERROR_PATH_NOT_FOUND;
+        return ctx.finish(0);
+    }
     let full = resolve_full_windows_path(&cwd, &path);
     let stat = stat_guest_path(state, &full);
     if stat.kind == crate::vfs::PathKind::NotFound {
@@ -549,6 +555,11 @@ pub fn handle_get_file_attributes_ex_a(
     let info_va = engine.read_r8()?;
     let path = read_ansi_string_from_cpu(engine, path_va, 1024)?;
     let cwd = state.file_io.cwd_utf8();
+    if path.is_empty() {
+        // Empty names fail like GetFileAttributes (see there).
+        state.process.last_error = ERROR_PATH_NOT_FOUND;
+        return ctx.finish(0);
+    }
     let full = resolve_full_windows_path(&cwd, &path);
     let stat = stat_guest_path(state, &full);
     if stat.kind == crate::vfs::PathKind::NotFound {

@@ -1079,6 +1079,7 @@ fn file_state() -> WinApiState {
             host_dirty: false,
             delete_on_close: false,
             null_device: false,
+            host_id: None,
         },
     );
     state
@@ -2187,6 +2188,7 @@ fn directory_state(tag: &str, files: &[&str]) -> (WinApiState, u64) {
             host_dirty: false,
             delete_on_close: false,
             null_device: false,
+            host_id: None,
         },
     );
     (state, DIR_HANDLE)

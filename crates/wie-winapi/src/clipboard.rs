@@ -22,8 +22,8 @@
 
 use anyhow::{Context, Result};
 
-use ahash::HashMap;
-use ahash::HashMapExt;
+use foldhash::HashMap;
+use foldhash::HashMapExt;
 
 use crate::HandlerContext;
 use crate::WinApiHandlerResult;

@@ -11,8 +11,8 @@
 //! one exception is [`WakeQueue`], which is the host primitive a guest thread
 //! parks on *after* dropping that mutex.
 
-use ahash::HashMap;
-use ahash::HashMapExt;
+use foldhash::HashMap;
+use foldhash::HashMapExt;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 

@@ -10,7 +10,8 @@
 use crate::hooks::{ResolvedFakeApi, SoftApiTable};
 use crate::memory::RuntimeMemoryLayout;
 use crate::quantum::{
-    FastStop, QuantumCore, QuantumHooks, Step, dispatch_worker_policy, finish_tid,
+    FastStop, QuantumCore, QuantumHooks, Reclaim, Step, dispatch_worker_policy, finish_tid,
+    reclaim_after_park, release_before_park,
 };
 use crate::session::GuestTid;
 use anyhow::{Context, Result};
@@ -1916,10 +1917,33 @@ fn run_worker(
                 // worker-side idle residency for the `WIE_RUNTIME_PROFILE`
                 // workers line.
                 let park_t0 = worker_time.enabled().then(Instant::now);
+                // Under vCPU pressure a blocked thread lends its vCPU to a
+                // starved one and takes a fresh one back when it wakes.
+                let released = release_before_park(core.engine(), &reason);
                 let api_result = core.park(reason, &mut || {}, &mut || {
                     let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
                     finish_tid(&winapi_state, tid, 1);
                 });
+                if released {
+                    let reclaimed = reclaim_after_park(core.engine(), tid, &mut || {
+                        let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                        winapi_state.is_process_dying() || winapi_state.is_thread_stopping(tid)
+                    });
+                    match reclaimed {
+                        Ok(Reclaim::Ready) => {}
+                        Ok(Reclaim::Stop) => {
+                            let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                            finish_tid(&winapi_state, tid, 1);
+                            return engine;
+                        }
+                        Err(e) => {
+                            tracing::warn!(tid, error = %e, "worker lost its vCPU");
+                            let winapi_state = lock_wait(&shared_winapi, &lock_wait_stats);
+                            finish_tid(&winapi_state, tid, 1);
+                            return engine;
+                        }
+                    }
+                }
                 if let Some(t0) = park_t0 {
                     worker_time.add_park(t0.elapsed().as_nanos());
                 }

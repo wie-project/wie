@@ -6,8 +6,8 @@
 //! `DllUnregisterServer`) plus `IClassFactory` and `ICaptureGraphBuilder2`
 //! guest COM objects.
 
-use ahash::HashMap;
 use anyhow::Result;
+use foldhash::HashMap;
 
 use crate::fake_va::HostComIface;
 use crate::guest_memory::{read_bytes, write_u64};

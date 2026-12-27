@@ -17,7 +17,7 @@
 //! dispatcher returns `Ok(None)` so the caller reports an unsupported API
 //! loudly.
 
-use ahash::{HashMap, HashMapExt};
+use foldhash::{HashMap, HashMapExt};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};

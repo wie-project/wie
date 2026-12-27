@@ -91,8 +91,8 @@
 //! either side: OpenCL handle types are pointers in the Windows headers, so the
 //! guest only ever stores, compares, and passes them back.
 
-use ahash::{HashMap, HashMapExt};
 use anyhow::Result;
+use foldhash::{HashMap, HashMapExt};
 
 use crate::guest_memory::{
     read_bytes, read_u32, read_u64, write_bytes, write_i32, write_u32, write_u64,

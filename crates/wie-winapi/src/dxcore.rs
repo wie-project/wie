@@ -5,8 +5,8 @@
 //! `IDXCoreAdapterList`, and `IDXCoreAdapter`. Reports a single hardware
 //! graphics/compute adapter (`"WIE Apple Silicon Metal Adapter"`).
 
-use ahash::HashMap;
 use anyhow::Result;
+use foldhash::HashMap;
 
 use crate::fake_va::HostComIface;
 use crate::guest_memory::{read_bytes, write_bytes, write_u8, write_u32, write_u64};

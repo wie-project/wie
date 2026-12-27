@@ -340,6 +340,36 @@ pub fn handle_call_next_hook_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 
     ctx.finish(return_value)
 }
+/// How long a worker thread's empty `GetMessage` sleeps before re-checking.
+const WORKER_MESSAGE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The signal for an empty `GetMessage` queue on the calling thread.
+///
+/// The primary thread yields to the runtime pump (`WaitingForMessage`), which
+/// also runs due timers. A worker thread has no pump to yield to — that
+/// signal used to end the thread — so it parks for a short slice and then
+/// re-enters `GetMessage`, which re-checks its own queue.
+fn wait_for_message(state: &mut WinApiState) -> anyhow::Error {
+    let tid = state.kernel.threads.current_tid();
+    if tid == state.lock_message_queue().primary_tid {
+        return WinApiControlSignal::WaitingForMessage.into();
+    }
+    let queue = crate::pthread::WakeQueue::new();
+    let observed = queue.observe();
+    state.pthread().parks.insert(
+        tid,
+        crate::pthread::PtPark {
+            queue,
+            observed,
+            slice: WORKER_MESSAGE_POLL,
+        },
+    );
+    WinApiControlSignal::HostPark {
+        reason: crate::HostParkReason::PthreadWait,
+    }
+    .into()
+}
+
 /// Handle an empty message queue in `GetMessageA/W`.
 ///
 /// `ExitOnIdle` synthesizes a `WM_QUIT` so the guest performs its normal
@@ -354,7 +384,7 @@ fn empty_queue_result(
     // it would close the dialog the instant it opens. Yield so the runtime can
     // keep the guest alive (the dialog's own EndDialog posts the real quit).
     if state.lock_message_queue().dialog_depth > 0 {
-        return Err(WinApiControlSignal::WaitingForMessage.into());
+        return Err(wait_for_message(state));
     }
 
     let return_value = match state.window_state().message_queue_idle_policy {
@@ -380,7 +410,7 @@ fn empty_queue_result(
         }
 
         MessageQueueIdlePolicy::YieldOnIdle => {
-            return Err(WinApiControlSignal::WaitingForMessage.into());
+            return Err(wait_for_message(state));
         }
     };
 

@@ -4,12 +4,11 @@
 //! Per-domain submodules below hold the definitions; `lib.rs` re-exports
 //! every name at the crate root so the public surface is unchanged.
 
-use ahash::HashMapExt as _;
+use foldhash::HashMapExt as _;
 use std::any::Any;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, anyhow};
-use strum::IntoEnumIterator;
 use wie_cpu::CpuEngine;
 use wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET;
 
@@ -134,7 +133,7 @@ pub struct KernelState {
     /// shared WinAPI mutex second overwrote the first thread's payload, and
     /// the second thread later found nothing in the slot and unwound past its
     /// own catch (see `cpp_threads` micro). Per-TID storage isolates them.
-    pub seh_pending: ahash::HashMap<u32, seh::SehPending>,
+    pub seh_pending: foldhash::HashMap<u32, seh::SehPending>,
     /// Per-thread `__wine_dbg_header` prefix awaiting its message body, keyed
     /// by guest TID.
     ///
@@ -142,7 +141,7 @@ pub struct KernelState {
     /// channel, function) and then the body — so the text has to survive
     /// between them. Keyed by TID for the same reason [`Self::seh_pending`]
     /// is: two guest threads logging at once would otherwise swap prefixes.
-    pub wine_dbg_prefix: ahash::HashMap<u32, String>,
+    pub wine_dbg_prefix: foldhash::HashMap<u32, String>,
     /// Guest vectored exception handlers (`AddVectoredExceptionHandler`).
     pub vectored_handlers: seh::VectoredHandlers,
 }
@@ -157,10 +156,9 @@ pub struct KernelState {
 /// 3. Add an accessor on [`WinApiState`].
 ///
 /// That is the entire change. The slot array length derives from
-/// [`DllId::COUNT`] (see the struct definition and `new()`), so a variant
-/// without a slot is a compile error; [`DllId::COUNT`] itself derives from
-/// the number of variants.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, strum::EnumCount, strum::EnumIter)]
+/// [`DllId::COUNT`] (see the struct definition and `new()`), which derives
+/// from the hand-kept [`DllId::ALL`]: append the new variant there too.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DllId {
     Console,
     Window,
@@ -267,10 +265,64 @@ pub enum DllId {
 }
 
 impl DllId {
-    /// Number of variants (strum-derived) — the slot-array length, so a new
-    /// variant automatically grows [`DllStateMap`] and a mismatch is a
-    /// compile error.
-    pub const COUNT: usize = <Self as strum::EnumCount>::COUNT;
+    /// Every variant, in declaration order (not slot order — see `dll_slot`).
+    ///
+    /// Hand-kept since `strum` was dropped: a new variant must be appended
+    /// here too. The assertion after this impl catches a duplicate; a
+    /// missing entry is not a compile error (its slot falls outside
+    /// [`DllStateMap`] and `set`/`get` report it at runtime instead).
+    pub const ALL: [Self; 47] = [
+        Self::Console,
+        Self::Window,
+        Self::D3D9,
+        Self::Pthread,
+        Self::Gdi,
+        Self::Present,
+        Self::Clipboard,
+        Self::Registry,
+        Self::DragDrop,
+        Self::Ws2,
+        Self::Advapi32,
+        Self::Winmm,
+        Self::Wininet,
+        Self::Winhttp,
+        Self::DInput8,
+        Self::Secur32,
+        Self::Bcrypt,
+        Self::Audio,
+        Self::OsFloor,
+        Self::DeviceStubs,
+        Self::Winspool,
+        Self::CtApi,
+        Self::DxCore,
+        Self::Qcap,
+        Self::GraphicsCapture,
+        Self::LocalSpl,
+        Self::Wpcap,
+        Self::DComp,
+        Self::OpenCl,
+        Self::D2D1,
+        Self::D3DCompiler,
+        Self::Dxgi,
+        Self::DWrite,
+        Self::XAudio2,
+        Self::Mf,
+        Self::Vulkan,
+        Self::Clr,
+        Self::Winrt,
+        Self::D3D12,
+        Self::D3D11,
+        Self::D3D10,
+        Self::Ipc,
+        Self::Services,
+        Self::Mapi,
+        Self::Dde,
+        Self::WebView2,
+        Self::Iphlpapi,
+    ];
+
+    /// Number of variants — the slot-array length.
+    pub const COUNT: usize = Self::ALL.len();
 }
 
 /// Lazy DLL state storage. Fixed-size array, zero per-call overhead.
@@ -300,6 +352,20 @@ impl Default for DllStateMap {
         Self::new()
     }
 }
+
+// `DllId::ALL` must map onto every slot exactly once: catches a duplicated
+// entry at compile time.
+const _: () = {
+    let mut seen = [false; DllId::COUNT];
+    let mut i = 0;
+    while i < DllId::COUNT {
+        let slot = dll_slot(DllId::ALL[i]).0;
+        assert!(slot < DllId::COUNT, "DllId slot outside DllId::ALL");
+        assert!(!seen[slot], "DllId listed twice in DllId::ALL");
+        seen[slot] = true;
+        i += 1;
+    }
+};
 
 /// Map a [`DllId`] to its slot: the index into [`DllStateMap::slots`] and the
 /// debug label, both from one match arm so they can never disagree.
@@ -367,7 +433,8 @@ impl std::fmt::Debug for DllStateMap {
         // Iterate the enum (declaration order equals slot order) so every
         // loaded slot is labelled by its own `dll_slot` arm — one source of
         // truth for both index and name.
-        let loaded: Vec<&str> = DllId::iter()
+        let loaded: Vec<&str> = DllId::ALL
+            .into_iter()
             .filter_map(|id| {
                 let (index, label) = dll_slot(id);
                 self.slots
@@ -672,6 +739,12 @@ impl WinApiState {
         // get_or_init is fine — if the console state hasn't been allocated
         // yet there's nothing to flush, and allocating an empty state is cheap.
         self.console().flush_stream_output();
+    }
+
+    /// Drain file data the session still holds (mapped views, buffered
+    /// handles never closed) to the host at process exit.
+    pub fn flush_files_at_exit(&mut self, engine: &mut dyn CpuEngine) {
+        crate::kernel32::file_io::coherence::flush_all_at_exit(engine, self);
     }
 
     /// Mutable access — lazy-initialises on first call.
@@ -1529,7 +1602,7 @@ impl WinApiState {
 
     /// Every open guest file, for a diagnostic snapshot.
     #[must_use]
-    pub fn open_guest_files(&self) -> &ahash::HashMap<u64, OpenGuestFile> {
+    pub fn open_guest_files(&self) -> &foldhash::HashMap<u64, OpenGuestFile> {
         &self.file_io.open_files
     }
 
@@ -1593,6 +1666,60 @@ impl WinApiState {
     #[must_use]
     pub fn wait_targets(&self, handles: &[u64]) -> Option<Vec<crate::sync_obj::WaitTarget>> {
         self.kernel.sync.wait_targets(handles)
+    }
+
+    /// Whether `PeekMessage(PM_NOREMOVE)` on `tid` would return a message now.
+    ///
+    /// Read-only predicate for `MsgWaitForMultipleObjects(Ex)` wait loops: a
+    /// posted message in the thread's sub-queue, a due `SetTimer` timer whose
+    /// `WM_TIMER` synthesis would land in this thread's queue (a window the
+    /// thread owns, or a thread timer — `SetTimer(NULL)` fires into whoever
+    /// peeks), or a pending paint on a visible window the thread owns. It
+    /// deliberately does not fire anything: the guest's next Peek/GetMessage
+    /// does the synthesis, exactly as it would have without the wait.
+    ///
+    /// `QS_*` wake masks are not filtered — any input qualifies (documented
+    /// simplification; Qt passes `QS_ALLINPUT` anyway).
+    #[must_use]
+    pub fn thread_has_pending_message(&self, tid: u32) -> bool {
+        if !self.lock_message_queue().queues.messages(tid).is_empty() {
+            return true;
+        }
+        let Some(window_state) = self.try_window_state() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        let timer_fires_here = |window_handle: crate::handles::Hwnd| {
+            window_handle == crate::handles::Hwnd::NULL
+                || self.window_owner_tid(window_handle) == Some(tid)
+        };
+        window_state
+            .timers
+            .iter()
+            .any(|timer| timer.next_fire <= now && timer_fires_here(timer.window_handle))
+            || window_state
+                .windows
+                .iter()
+                .any(|window| window.owner_tid == tid && window.visible && window.invalidated)
+    }
+
+    /// The earliest `SetTimer` deadline that can produce a message for `tid`
+    /// (same visibility rule as [`Self::thread_has_pending_message`]), if any.
+    ///
+    /// Read under the state lock to bound a MsgWait park slice; never held
+    /// across the park itself.
+    #[must_use]
+    pub fn next_message_timer_deadline(&self, tid: u32) -> Option<std::time::Instant> {
+        let window_state = self.try_window_state()?;
+        window_state
+            .timers
+            .iter()
+            .filter(|timer| {
+                timer.window_handle == crate::handles::Hwnd::NULL
+                    || self.window_owner_tid(timer.window_handle) == Some(tid)
+            })
+            .map(|timer| timer.next_fire)
+            .min()
     }
 
     /// The saved CPU context for `tid`, while it is not running on the engine.
@@ -1746,21 +1873,21 @@ impl WinApiState {
             kernel: KernelState {
                 threads: ThreadState::with_tid_base(tid_base),
                 sync: SyncState::new(),
-                seh_pending: ahash::HashMap::new(),
-                wine_dbg_prefix: ahash::HashMap::new(),
+                seh_pending: foldhash::HashMap::new(),
+                wine_dbg_prefix: foldhash::HashMap::new(),
                 vectored_handlers: seh::VectoredHandlers::default(),
             },
             file_io: FileIoState {
                 executable_file_size,
                 executable_file_bytes: init.executable_file_bytes,
-                version_blocks: ahash::HashMap::default(),
+                version_blocks: foldhash::HashMap::default(),
                 executable_file_cursor: 0,
                 next_find_handle: FindFileHandle::from(0x0000_0000_6200_0000),
                 find_handles: Vec::new(),
                 host_file_mounts: Vec::new(),
                 virtual_files: Vec::new(),
-                open_files: ahash::HashMap::new(),
-                dir_scans: ahash::HashMap::new(),
+                open_files: foldhash::HashMap::new(),
+                dir_scans: foldhash::HashMap::new(),
                 file_locks: Vec::new(),
                 next_file_handle: FileHandle::from(0x0000_0000_6700_0001),
                 next_resource_handle: ResourceHandle::from(0x0000_0000_6300_0000),
@@ -1773,7 +1900,8 @@ impl WinApiState {
                 stdin_bytes: Vec::new(),
                 stdin_cursor: 0,
                 stdin_mode: GuestStdinMode::InjectOnly,
-                cached_streams: ahash::HashMap::new(),
+                cached_streams: foldhash::HashMap::new(),
+                file_views: foldhash::HashMap::new(),
             },
             dll_states: DllStateMap::new(),
             guest_calls: crate::guest_call::GuestCallStack::default(),
@@ -1781,11 +1909,11 @@ impl WinApiState {
                 crate::session_primary_tid(init.process_id),
             ))),
             module_state: ModuleState {
-                loaded_modules: ahash::HashMap::new(),
+                loaded_modules: foldhash::HashMap::new(),
                 import_resolver: None,
-                get_proc_address_cache: ahash::HashMap::with_capacity(64),
+                get_proc_address_cache: foldhash::HashMap::with_capacity(64),
                 next_module_handle: ModuleHandle::from(crate::dll_loader::REAL_MODULE_HANDLE_BASE),
-                host_exports: ahash::HashMap::new(),
+                host_exports: foldhash::HashMap::new(),
                 lifecycle: Default::default(),
                 tls: crate::tls::TlsRegistry::new(init.tls_arena_base, init.tls_arena_size),
             },
@@ -1831,21 +1959,21 @@ impl WinApiState {
             kernel: KernelState {
                 threads: ThreadState::primary(),
                 sync: SyncState::new(),
-                seh_pending: ahash::HashMap::new(),
-                wine_dbg_prefix: ahash::HashMap::new(),
+                seh_pending: foldhash::HashMap::new(),
+                wine_dbg_prefix: foldhash::HashMap::new(),
                 vectored_handlers: seh::VectoredHandlers::default(),
             },
             file_io: FileIoState {
                 executable_file_size: 0,
                 executable_file_bytes: Arc::new(Vec::new()),
-                version_blocks: ahash::HashMap::default(),
+                version_blocks: foldhash::HashMap::default(),
                 executable_file_cursor: 0,
                 next_find_handle: FindFileHandle::from(0),
                 find_handles: Vec::new(),
                 host_file_mounts: Vec::new(),
                 virtual_files: Vec::new(),
-                open_files: ahash::HashMap::new(),
-                dir_scans: ahash::HashMap::new(),
+                open_files: foldhash::HashMap::new(),
+                dir_scans: foldhash::HashMap::new(),
                 file_locks: Vec::new(),
                 next_file_handle: FileHandle::from(0),
                 next_resource_handle: ResourceHandle::from(0),
@@ -1858,17 +1986,18 @@ impl WinApiState {
                 stdin_bytes: Vec::new(),
                 stdin_cursor: 0,
                 stdin_mode: GuestStdinMode::InjectOnly,
-                cached_streams: ahash::HashMap::new(),
+                cached_streams: foldhash::HashMap::new(),
+                file_views: foldhash::HashMap::new(),
             },
             dll_states: DllStateMap::new(),
             guest_calls: crate::guest_call::GuestCallStack::default(),
             message_queue: Arc::new(Mutex::new(present::MessageQueue::default())),
             module_state: ModuleState {
-                loaded_modules: ahash::HashMap::new(),
+                loaded_modules: foldhash::HashMap::new(),
                 import_resolver: None,
-                get_proc_address_cache: ahash::HashMap::new(),
+                get_proc_address_cache: foldhash::HashMap::new(),
                 next_module_handle: ModuleHandle::from(crate::dll_loader::REAL_MODULE_HANDLE_BASE),
-                host_exports: ahash::HashMap::new(),
+                host_exports: foldhash::HashMap::new(),
                 lifecycle: Default::default(),
                 tls: Default::default(),
             },

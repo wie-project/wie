@@ -30,9 +30,9 @@
 //! TLS *callbacks* (`AddressOfCallbacks`) are not invoked here: no fixture has
 //! needed them yet, and an image without them behaves identically.
 
-use ahash::HashMap;
-use ahash::HashMapExt;
 use anyhow::{Context, Result};
+use foldhash::HashMap;
+use foldhash::HashMapExt;
 use wie_cpu::guest_layout::{TEB_TLS_SLOT_COUNT, TEB_TLS_SLOTS_OFFSET};
 use wie_cpu::{CpuEngine, PerThreadTeb};
 

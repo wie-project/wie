@@ -30,7 +30,7 @@
 
 use std::sync::Arc;
 
-use ahash::HashMap;
+use foldhash::HashMap;
 
 use crate::gpu::RenderTarget;
 

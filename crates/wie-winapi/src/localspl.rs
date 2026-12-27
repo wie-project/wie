@@ -29,8 +29,8 @@
 
 use std::collections::hash_map::Entry;
 
-use ahash::{HashMap, HashMapExt};
 use anyhow::Result;
+use foldhash::{HashMap, HashMapExt};
 
 use crate::guest_memory::{read_bytes, read_u32, read_u64, write_bytes, write_u32, write_u64};
 use crate::kernel32::{low_u32, read_wide_string_from_cpu};

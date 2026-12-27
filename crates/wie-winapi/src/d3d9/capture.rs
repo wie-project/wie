@@ -826,9 +826,9 @@ pub(crate) struct ReplayTargets {
     bb_w: u32,
     bb_h: u32,
     /// Render-target copies keyed by surface VA: `(width, height, texels)`.
-    rts: ahash::HashMap<u64, (u32, u32, Vec<u32>)>,
+    rts: foldhash::HashMap<u64, (u32, u32, Vec<u32>)>,
     /// Depth-stencil copies keyed by surface VA: `(width, height, depth)`.
-    depths: ahash::HashMap<u64, (u32, u32, Vec<f32>)>,
+    depths: foldhash::HashMap<u64, (u32, u32, Vec<f32>)>,
     /// Targets referenced by the current flush (the handback's contents).
     touched_rts: Vec<u64>,
 }

@@ -12,12 +12,16 @@ use super::journal_api_return;
 use crate::hooks::ResolvedFakeApi;
 use crate::quantum::{FastStop, QuantumCore, QuantumHooks, Step};
 use crate::trace::{EntryTraceEvent, EntryTraceTermination, RuntimeRunSummary};
-use ahash::HashMap;
+use foldhash::HashMap;
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
 use crate::mt_runtime::OrderedState;
 use std::time::Instant;
+
+/// How long a session that flushed for a termination signal waits for its
+/// in-process peers; the signal watcher's own deadline bounds the whole exit.
+const TERMINATION_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 use wie_cpu::CpuError;
 use wie_winapi::port::{
     DLL_PROCESS_ATTACH, DueTimer, DueTimerKind, GuestCallbackRequest, HostParkReason,
@@ -299,6 +303,40 @@ impl<'a> SessionPumpHooks<'a> {
             outer_name,
             outer_fake_va,
             kind: CallbackKind::OneShot { request },
+            resume: None,
+        });
+
+        Ok(())
+    }
+
+    /// Begins a due WINMM timer callback at the API stop `outer_fake_va`.
+    ///
+    /// On Windows the timer fires on its own thread; WIE runs it on the
+    /// primary at the next stop, so the stop it lands on is not its caller.
+    /// The registers are saved here and [`Self::complete_guest_callback`]
+    /// restores them and re-executes the stop.
+    fn begin_timer_interrupt(
+        &mut self,
+        core: &mut QuantumCore<'_>,
+        request: GuestCallbackRequest,
+        outer_library: Arc<str>,
+        outer_name: Arc<str>,
+        outer_fake_va: u64,
+    ) -> Result<()> {
+        let trampoline = core.layout().callback_return_trampoline_va;
+        let (dispatch_rsp, saved) = core.with_locked(|engine, _| {
+            let saved = Box::new(engine.snapshot_thread_context());
+            crate::guest_callback::install_guest_callback_frame(engine, &request, trampoline)
+                .map(|rsp| (rsp, saved))
+        })?;
+
+        self.pending_callbacks.push(PendingGuestCallback {
+            dispatch_rsp,
+            outer_library,
+            outer_name,
+            outer_fake_va,
+            kind: CallbackKind::OneShot { request },
+            resume: Some(saved),
         });
 
         Ok(())
@@ -341,6 +379,7 @@ impl<'a> SessionPumpHooks<'a> {
                 request,
                 id: enumeration_id,
             },
+            resume: None,
         });
 
         Ok(())
@@ -369,6 +408,7 @@ impl<'a> SessionPumpHooks<'a> {
             outer_name,
             outer_fake_va,
             kind: CallbackKind::InitOnce(request),
+            resume: None,
         });
 
         Ok(())
@@ -449,6 +489,7 @@ impl<'a> SessionPumpHooks<'a> {
                 outer_name: Arc::clone(&pending.outer_name),
                 outer_fake_va: pending.outer_fake_va,
                 kind: CallbackKind::OneShot { request },
+                resume: None,
             });
             return Ok(GuestCallbackCompletion {
                 outer_library: pending.outer_library,
@@ -458,6 +499,28 @@ impl<'a> SessionPumpHooks<'a> {
                 // Not used for a continuation: the pump re-enters the loop and
                 // `WM_CREATE` runs on the following iteration.
                 return_address: 0,
+            });
+        }
+
+        // An interrupting timer callback completes nothing: the interrupted
+        // stop runs again with the registers it had.
+        if let Some(saved) = pending.resume {
+            core.with_locked(|engine, _| -> Result<()> {
+                engine.restore_thread_context(&saved);
+                engine
+                    .write_rsp(pending.dispatch_rsp)
+                    .context("failed to restore RSP after timer callback")?;
+                engine
+                    .write_rip(pending.outer_fake_va)
+                    .context("failed to resume the interrupted API stop")?;
+                Ok(())
+            })?;
+            return Ok(GuestCallbackCompletion {
+                outer_library: pending.outer_library,
+                outer_name: pending.outer_name,
+                outer_fake_va: pending.outer_fake_va,
+                return_value: lresult,
+                return_address: pending.outer_fake_va,
             });
         }
 
@@ -882,7 +945,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         return_address: None,
                     });
                     drop(guard);
-                    if let Err(error) = self.begin_guest_callback(
+                    if let Err(error) = self.begin_timer_interrupt(
                         core,
                         request,
                         outer_library,
@@ -961,6 +1024,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
             // process exit — without this, trailing printf output is silently
             // lost.
             guard.flush_console();
+            guard.flush_files_at_exit(core.engine());
             // A non-zero exit code is a failure signal — log it so a live run
             // shows WHY the guest stopped, not just the bare code (micro
             // self-tests exit with the failing stage's code and trace the
@@ -1088,7 +1152,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                                         return_address: None,
                                     });
                                     drop(guard);
-                                    if let Err(error) = self.begin_guest_callback(
+                                    if let Err(error) = self.begin_timer_interrupt(
                                         core,
                                         request,
                                         outer_library,
@@ -1409,6 +1473,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                             guard.present().drain_pending_publishes();
                         }
                         guard.flush_console();
+                        guard.flush_files_at_exit(core.engine());
                         tracing::error!(
                             code = format_args!("{code:#x}"),
                             thread = guard.active_tid(),
@@ -1431,6 +1496,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                             guard.present().drain_pending_publishes();
                         }
                         guard.flush_console();
+                        guard.flush_files_at_exit(core.engine());
                         // The same one-line context the unhandled-exception arm
                         // carries: a process that ends itself through this call
                         // names its reason in the API that answered just before,
@@ -1627,6 +1693,13 @@ impl super::RuntimeSession {
             // between-quanta flag. `HostInterrupt` is the right termination: the
             // document's meaning is "the HOST stopped the session", not "a guest
             // exit code".
+            // A termination signal: every session (in-process children too)
+            // stops here, so none can be relied on to consume a one-shot flag.
+            if wie_winapi::port::terminating() {
+                termination = EntryTraceTermination::HostInterrupt;
+                break 'outer;
+            }
+
             if wie_winapi::port::take_host_stop() {
                 tracing::info!(target: "wiegui", "host stop requested; unwinding the session");
                 termination = EntryTraceTermination::HostInterrupt;
@@ -1675,6 +1748,10 @@ impl super::RuntimeSession {
                     break 'outer;
                 }
                 Step::Park(reason) => {
+                    // Under vCPU pressure the primary lends its vCPU while it
+                    // blocks, as a worker does (`mt_runtime`'s park arm).
+                    let lent =
+                        crate::quantum::release_before_park(&mut *self.process.engine, &reason);
                     if crate::knobs::mt_debug() {
                         match reason {
                             HostParkReason::WaitObject { handle, timeout_ms } => {
@@ -1688,8 +1765,14 @@ impl super::RuntimeSession {
                             HostParkReason::WaitMultiple => {
                                 tracing::error!("[mt] primary park WaitMultiple");
                             }
+                            HostParkReason::MsgWaitMultiple => {
+                                tracing::error!("[mt] primary park MsgWaitMultiple");
+                            }
                             HostParkReason::Sleep { milliseconds } => {
                                 tracing::error!("[mt] primary park Sleep {milliseconds}ms");
+                            }
+                            HostParkReason::WaitOnAddress { timeout_ms } => {
+                                tracing::error!("[mt] primary park WaitOnAddress {timeout_ms}ms");
                             }
                             HostParkReason::CriticalSection { .. }
                             | HostParkReason::ConditionVariable { .. } => {}
@@ -1909,9 +1992,15 @@ impl super::RuntimeSession {
                             // park, not after it: sleep is the guest giving up
                             // the CPU, so a spawn waiting on it may as well run.
                             drop(self.process.drain_spawns());
+                            // A host stop or termination signal cuts the sleep
+                            // short so the pump's boundary check can take it;
+                            // `Sleep(INFINITE)` would otherwise hold it forever.
                             crate::quantum::sleep_unless(
                                 wie_winapi::port::sleep_park_duration(milliseconds),
-                                || self.process.with_winapi_ref(winapi_is_dying),
+                                || {
+                                    wie_winapi::port::session_stop_pending()
+                                        || self.process.with_winapi_ref(winapi_is_dying)
+                                },
                             );
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
@@ -1925,6 +2014,38 @@ impl super::RuntimeSession {
                             // The in-handler path billed this stop as noisy
                             // (Sleep's trait); keep the run-loop budget honest
                             // so a guest that only sleeps still terminates.
+                            hooks.noisy_api = hooks.noisy_api.saturating_add(1);
+                        }
+                        HostParkReason::WaitOnAddress { .. } => {
+                            // `WaitOnAddress` parked with the value still
+                            // matching: WIE keeps no waiter table keyed by
+                            // guest address, so park a short slice with no
+                            // process lock held and complete the call with
+                            // `TRUE` — a permitted spurious wake — so the
+                            // guest re-checks the value and re-parks if it
+                            // still matches.
+                            let t0 = Instant::now();
+                            drop(self.process.drain_spawns());
+                            crate::quantum::sleep_unless(
+                                std::time::Duration::from_millis(1),
+                                || {
+                                    wie_winapi::port::session_stop_pending()
+                                        || self.process.with_winapi_ref(winapi_is_dying)
+                                },
+                            );
+                            park_residency_ns =
+                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
+                            self.process.with_mut(|eng, winapi_state| {
+                                winapi_state.activate_thread(primary_tid);
+                                wie_winapi::port::bind_current_tid(primary_tid);
+                                let _ = eng.return_from_win64_api(1).map_err(|e| {
+                                    tracing::error!(
+                                        "guest stack corrupted on wait-on-address park: {e}"
+                                    )
+                                });
+                            });
+                            // Billed noisy like the Sleep park: a guest that
+                            // only waits still terminates.
                             hooks.noisy_api = hooks.noisy_api.saturating_add(1);
                         }
                         HostParkReason::WaitMultiple => {
@@ -2001,6 +2122,156 @@ impl super::RuntimeSession {
                             });
                             hooks.charged_api = hooks.charged_api.saturating_add(1);
                         }
+                        HostParkReason::MsgWaitMultiple => {
+                            // Same re-check loop as the worker arm: handles,
+                            // then message availability for the primary, then
+                            // the deadline. The guest session runs on its own
+                            // host thread here, so the blocking slices do NOT
+                            // starve host input: the winit/AppKit loop lives
+                            // on the main thread and `GuestHandle::post_message`
+                            // locks only the queue mutex and broadcasts a
+                            // `MessagePosted` wake token into this inbox.
+                            drop(self.process.drain_spawns());
+                            let req = self.process.with_mut(|_, winapi_state| {
+                                winapi_state.scheduler().take_msg_wait(primary_tid)
+                            });
+                            let t0 = Instant::now();
+                            let result = match req {
+                                Some(req) => {
+                                    let targets = self.process.with_mut(|_, winapi_state| {
+                                        winapi_state.wait_targets(&req.handles)
+                                    });
+                                    match targets {
+                                        Some(targets) => {
+                                            for target in &targets {
+                                                target.enter_wait(&inbox);
+                                            }
+                                            let deadline = (req.timeout_ms
+                                                != wie_winapi::port::INFINITE)
+                                                .then(|| {
+                                                    std::time::Instant::now()
+                                                        .checked_add(
+                                                            std::time::Duration::from_millis(
+                                                                u64::from(req.timeout_ms),
+                                                            ),
+                                                        )
+                                                        .unwrap_or_else(std::time::Instant::now)
+                                                });
+                                            let message_ready = u32::try_from(
+                                                u64::from(wie_winapi::port::WAIT_OBJECT_0)
+                                                    + req.handles.len() as u64,
+                                            )
+                                            .unwrap_or(wie_winapi::port::WAIT_FAILED);
+                                            let mut result = wie_winapi::port::WAIT_FAILED;
+                                            loop {
+                                                if !targets.is_empty()
+                                                    && let Some(code) =
+                                                        wie_winapi::port::wait_multiple_step(
+                                                            &targets,
+                                                            req.wait_all,
+                                                        )
+                                                {
+                                                    result = code;
+                                                    break;
+                                                }
+                                                let has_message =
+                                                    self.process.with_winapi_ref(|winapi_state| {
+                                                        winapi_state
+                                                            .thread_has_pending_message(primary_tid)
+                                                    });
+                                                if has_message {
+                                                    result = message_ready;
+                                                    break;
+                                                }
+                                                if deadline
+                                                    .is_some_and(|d| std::time::Instant::now() >= d)
+                                                {
+                                                    result = wie_winapi::port::WAIT_TIMEOUT;
+                                                    break;
+                                                }
+                                                drop(self.process.drain_spawns());
+                                                let dying =
+                                                    self.process.with_winapi_ref(winapi_is_dying);
+                                                if dying {
+                                                    break;
+                                                }
+                                                if wie_winapi::port::session_stop_pending() {
+                                                    // A profiling Ctrl+C / host
+                                                    // stop: return so the pump
+                                                    // loop's boundary check
+                                                    // takes it instead of
+                                                    // parking through it.
+                                                    break;
+                                                }
+                                                let timer_bound =
+                                                    self.process.with_winapi_ref(|winapi_state| {
+                                                        winapi_state
+                                                            .next_message_timer_deadline(
+                                                                primary_tid,
+                                                            )
+                                                            .map(|d| {
+                                                                d.saturating_duration_since(
+                                                                    std::time::Instant::now(),
+                                                                )
+                                                            })
+                                                    });
+                                                let slice = timer_bound.unwrap_or(
+                                                    std::time::Duration::from_millis(50),
+                                                );
+                                                inbox.wait_bounded(deadline, slice);
+                                            }
+                                            for target in &targets {
+                                                target.exit_wait(&inbox);
+                                            }
+                                            result
+                                        }
+                                        None => wie_winapi::port::WAIT_FAILED,
+                                    }
+                                }
+                                None => wie_winapi::port::WAIT_FAILED,
+                            };
+                            park_residency_ns =
+                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
+                            self.process.with_mut(|eng, winapi_state| {
+                                winapi_state.activate_thread(primary_tid);
+                                wie_winapi::port::bind_current_tid(primary_tid);
+                                let _ = eng.return_from_win64_api(u64::from(result)).map_err(|e| {
+                                    tracing::error!("guest stack corrupted on msg-wait park: {e}")
+                                });
+                            });
+                            hooks.charged_api = hooks.charged_api.saturating_add(1);
+                        }
+                    }
+                    // Lent above: take a vCPU back before guest code runs.
+                    // None will come if the process is ending; the session
+                    // ends with it instead.
+                    if lent {
+                        let process = &mut self.process;
+                        let winapi = &process.shared_winapi;
+                        let stats = &process.lock_wait_stats;
+                        let reclaimed = crate::quantum::reclaim_after_park(
+                            &mut *process.engine,
+                            primary_tid,
+                            &mut || {
+                                wie_winapi::port::session_stop_pending()
+                                    || crate::mt_runtime::lock_wait(winapi, stats)
+                                        .is_process_dying()
+                            },
+                        );
+                        if !matches!(reclaimed, Ok(crate::quantum::Reclaim::Ready)) {
+                            if let Err(error) = &reclaimed {
+                                tracing::warn!(%error, "primary thread lost its vCPU");
+                            }
+                            let code = crate::mt_runtime::lock_wait(winapi, stats)
+                                .worker_exit_code()
+                                .unwrap_or(1);
+                            termination = if wie_winapi::port::session_stop_pending() {
+                                EntryTraceTermination::HostInterrupt
+                            } else {
+                                EntryTraceTermination::ExitProcess { code }
+                            };
+                            break 'outer;
+                        }
                     }
                 }
             }
@@ -2014,6 +2285,17 @@ impl super::RuntimeSession {
         // loop; only after dropping it can we write.
         if self.profile_enabled {
             self.profile.add_idle_residency_ns(park_residency_ns);
+        }
+
+        // A termination signal ends the host process once every session has
+        // flushed: write this one's views and buffered files now, wait for the
+        // others, then die by the signal itself.
+        if wie_winapi::port::terminating() {
+            self.process
+                .with_mut(|engine, state| state.flush_files_at_exit(engine));
+            self.live.release();
+            wie_winapi::port::wait_for_sessions_flushed(TERMINATION_FLUSH_WAIT);
+            wie_winapi::port::finish_termination();
         }
 
         // Terminal session stops (guest exit / host interrupt / diagnostics)

@@ -1,7 +1,7 @@
 //! Fake API registration and dense VA decode for the runtime hook range.
 
-use ahash::{HashMap, HashSet, HashSetExt};
 use anyhow::Result;
+use foldhash::{HashMap, HashSet, HashSetExt};
 use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 use wie_winapi::port::{

@@ -360,6 +360,7 @@ pub mod process_thread;
 pub mod stack_alloc;
 pub mod string;
 pub mod sync;
+pub mod waitable_timer;
 
 // The console API surface's owner is `crate::console` (`DllId::Console`), so the
 // handlers are imported rather than defined here (ADR-0005 stage 1). A glob
@@ -388,6 +389,35 @@ pub use process_thread::*;
 pub use stack_alloc::*;
 pub use string::*;
 pub use sync::*;
+
+/// Names `dispatch_kernel32_extra` serves that stay out of [`EXPORTS`] (the
+/// census test cannot drive them with empty arguments). Listed so
+/// [`crate::is_winapi_implemented`] still reports them, which is what routes an
+/// `api-ms-win-*` import (e.g. `api-ms-win-core-processthreads-l1-1-1.dll!
+/// OpenProcess`) to `kernel32.dll` instead of stopping on the set's name.
+pub(crate) const EXTRA_EXPORTS: &[&str] = &[
+    "createprocessa",
+    "createprocessw",
+    "openprocess",
+    "getexitcodeprocess",
+    "readdirectorychangesw",
+    "findfirstchangenotificationa",
+    "findfirstchangenotificationw",
+    "findnextchangenotification",
+    "findclosechangenotification",
+    "getdynamictimezoneinformation",
+    "getnamedpipehandlestatew",
+    "getpackagefamilyname",
+    "getcurrentpackagefamilyname",
+    "callbackmayrunlong",
+    "disassociatecurrentthreadfromcallback",
+    "freelibrarywhencallbackreturns",
+    "leavecriticalsectionwhencallbackreturns",
+    "releasemutexwhencallbackreturns",
+    "releasesemaphorewhencallbackreturns",
+    "seteventwhencallbackreturns",
+    "waitforthreadpooliocallbacks",
+];
 
 /// The `kernel32.dll` soft export census — the single list behind
 /// [`crate::is_winapi_implemented`] and `names::SOFT_EXPORT_CENSUS`.
@@ -497,6 +527,13 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getlocaleinfow",
     "getcurrentactctx",
     "getthreadpreferreduilanguages",
+    "getuserpreferreduilanguages",
+    "createwaitabletimerw",
+    "createwaitabletimerexw",
+    "setwaitabletimer",
+    "setwaitabletimerex",
+    "cancelwaitabletimer",
+    "getsystempreferreduilanguages",
     "getuserdefaultlangid",
     "getuserdefaultlcid",
     "getuserdefaultlocalename",
@@ -687,6 +724,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "unlockfile",
     "unlockfileex",
     "unmapviewoffile",
+    "flushviewoffile",
     "versetconditionmask",
     "verifyversioninfow",
     "prefetchvirtualmemory",
@@ -702,6 +740,9 @@ pub(crate) const EXPORTS: &[&str] = &[
     "waitformultipleobjects",
     "waitforsingleobject",
     "waitforsingleobjectex",
+    "waitonaddress",
+    "wakebyaddressall",
+    "wakebyaddresssingle",
     "writeconsolea",
     "writeconsoleoutputattribute",
     "writeconsoleoutputcharactera",
@@ -933,6 +974,9 @@ pub fn dispatch_kernel32_extra(
         "sleepconditionvariablecs" => Ok(Some(handle_sleep_condition_variable_cs(ctx)?)),
         "sleepconditionvariablesrw" => Ok(Some(handle_sleep_condition_variable_srw(ctx)?)),
         "wakeconditionvariable" => Ok(Some(handle_wake_condition_variable(ctx)?)),
+        "waitonaddress" => Ok(Some(handle_wait_on_address(ctx)?)),
+        "wakebyaddresssingle" => Ok(Some(handle_wake_by_address_single(ctx)?)),
+        "wakebyaddressall" => Ok(Some(handle_wake_by_address_all(ctx)?)),
         "flushinstructioncache" => Ok(Some(handle_flush_instruction_cache(ctx)?)),
         "initonceinitialize" => Ok(Some(handle_init_once_initialize(ctx)?)),
         "initoncebegininitialize" => Ok(Some(handle_init_once_begin_initialize(ctx)?)),
@@ -1123,6 +1167,7 @@ pub fn dispatch_kernel32_extra(
         "mapviewoffile" => Ok(Some(handle_map_view_of_file(ctx)?)),
         "mapviewoffileex" => Ok(Some(handle_map_view_of_file_ex(ctx)?)),
         "unmapviewoffile" => Ok(Some(handle_unmap_view_of_file(ctx)?)),
+        "flushviewoffile" => Ok(Some(handle_flush_view_of_file(ctx)?)),
         "createfilemappingw" => Ok(Some(handle_create_file_mapping_w(ctx)?)),
         "openfilemappingw" => Ok(Some(ipc::handle_open_file_mapping_w(ctx)?)),
         "openfilemappinga" => Ok(Some(ipc::handle_open_file_mapping_a(ctx)?)),
@@ -1269,7 +1314,20 @@ pub fn dispatch_kernel32_extra(
         )?)),
         "__wie_dll_loaded" => Ok(Some(crate::dll_lifecycle::handle_loaded(ctx)?)),
         "__wie_dll_load_failed" => Ok(Some(crate::dll_lifecycle::handle_load_failed(ctx)?)),
-        "getthreadpreferreduilanguages" => Ok(Some(handle_get_thread_preferred_ui_languages(ctx)?)),
+        // One UI language: the thread, user and system lists are the same list.
+        "getthreadpreferreduilanguages"
+        | "getuserpreferreduilanguages"
+        | "getsystempreferreduilanguages" => {
+            Ok(Some(handle_get_thread_preferred_ui_languages(ctx)?))
+        }
+        "createwaitabletimerw" => Ok(Some(waitable_timer::handle_create_waitable_timer_w(ctx)?)),
+        "createwaitabletimerexw" => Ok(Some(waitable_timer::handle_create_waitable_timer_ex_w(
+            ctx,
+        )?)),
+        "setwaitabletimer" | "setwaitabletimerex" => {
+            Ok(Some(waitable_timer::handle_set_waitable_timer(ctx)?))
+        }
+        "cancelwaitabletimer" => Ok(Some(waitable_timer::handle_cancel_waitable_timer(ctx)?)),
         "getuserdefaultlocalename" => Ok(Some(handle_get_user_default_locale_name(ctx)?)),
         "getuserdefaultlcid"
         | "getsystemdefaultlcid"

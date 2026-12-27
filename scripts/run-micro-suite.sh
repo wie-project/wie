@@ -381,6 +381,71 @@ run_suite() {
         rm -rf "$MEM_ROOT"
         return "$mem_rc"
         ;;
+      vcpu_yield.exe)
+        # Two children of 45 threads each outnumber the VM's 64 vCPUs; the
+        # parent re-spawns its own image from `C:\vcpu_yield.exe`. A thread
+        # that fell back to the interpreter still exits 0, so the log is gated.
+        YIELD_ROOT="$(mktemp -d)"
+        mkdir -p "$YIELD_ROOT/drive_c"
+        cp "$OUT/vcpu_yield.exe" "$YIELD_ROOT/drive_c/vcpu_yield.exe"
+        yield_log="$(mktemp)"
+        yield_rc=0
+        "$CLI" run "$exe" --root "$YIELD_ROOT" </dev/null >"$yield_log" 2>&1 || yield_rc=$?
+        cat "$yield_log"
+        rm -rf "$YIELD_ROOT"
+        if [[ "$yield_rc" -eq 0 ]] && grep -q 'running it interpreted' "$yield_log"; then
+          echo "FAIL: a guest thread ran interpreted — parked threads did not lend their vCPUs" >&2
+          yield_rc=1
+        fi
+        rm -f "$yield_log"
+        return "$yield_rc"
+        ;;
+      vcpu_primary_lend.exe)
+        # The parent re-spawns its own image from `C:\vcpu_primary_lend.exe`
+        # as a vCPU hog; its workers only all run once the primary lends.
+        LEND_ROOT="$(mktemp -d)"
+        mkdir -p "$LEND_ROOT/drive_c"
+        cp "$OUT/vcpu_primary_lend.exe" "$LEND_ROOT/drive_c/vcpu_primary_lend.exe"
+        lend_rc=0
+        "$CLI" run "$LEND_ROOT/drive_c/vcpu_primary_lend.exe" --root "$LEND_ROOT" </dev/null || lend_rc=$?
+        rm -rf "$LEND_ROOT"
+        return "$lend_rc"
+        ;;
+      exit_flush.exe)
+        # The parent re-spawns its own image from `C:\exit_flush.exe`.
+        FLUSH_ROOT="$(mktemp -d)"
+        mkdir -p "$FLUSH_ROOT/drive_c"
+        cp "$OUT/exit_flush.exe" "$FLUSH_ROOT/drive_c/exit_flush.exe"
+        flush_rc=0
+        "$CLI" run "$exe" --root "$FLUSH_ROOT" </dev/null || flush_rc=$?
+        if [[ "$flush_rc" -eq 0 ]]; then
+          # SIGTERM to the host: a parent and an in-process child each hold a
+          # view write and a buffered handle write; both must reach the disk.
+          "$CLI" run "$exe" --root "$FLUSH_ROOT" -- hang </dev/null &
+          hang_pid=$!
+          for _ in $(seq 1 600); do
+            [[ -e "$FLUSH_ROOT/drive_c/exit_flush.ready" ]] && break
+            sleep 0.1
+          done
+          kill -TERM "$hang_pid" 2>/dev/null
+          hang_rc=0
+          wait "$hang_pid" || hang_rc=$?
+          for f in exit_flush_parent.bin exit_flush_child.bin; do
+            got="$(head -c 1 "$FLUSH_ROOT/drive_c/$f" 2>/dev/null)$(dd if="$FLUSH_ROOT/drive_c/$f" bs=1 skip=4096 count=1 2>/dev/null)"
+            if [[ "$got" != "VW" ]]; then
+              echo "FAIL: $f lost writes across SIGTERM (got '$got')" >&2
+              flush_rc=1
+            fi
+          done
+          if [[ "$flush_rc" -eq 0 && "$hang_rc" -ne 143 ]]; then
+            echo "FAIL: SIGTERM'd host exited $hang_rc, expected 143" >&2
+            flush_rc=1
+          fi
+          [[ "$flush_rc" -eq 0 ]] && echo "exit_flush: SIGTERM flush ok"
+        fi
+        rm -rf "$FLUSH_ROOT"
+        return "$flush_rc"
+        ;;
       suspended_spawn_fs.exe)
         # `CREATE_SUSPENDED`: the child half sits at drive_c's root because the
         # spawn path is a compile-time `C:\suspended_spawn_child_fs.exe`. It
@@ -674,6 +739,11 @@ run_suite() {
       local share_rc=$?
       rm -rf "$share_root"
       return "$share_rc"
+    fi
+
+    if [[ "${ONLY_EXE}" == "vcpu_yield" || "${ONLY_EXE}" == "vcpu_primary_lend" || "${ONLY_EXE}" == "exit_flush" ]]; then
+      run_one_all_exe "$target"
+      return $?
     fi
 
     if [[ "${ONLY_EXE}" == "spawn_child" || "${ONLY_EXE}" == "worker_spawn" ]]; then

@@ -9,7 +9,7 @@
 use crate::commands::util::write_line;
 use anyhow::{Context, Result, bail};
 use std::fs;
-use std::io::{IsTerminal, Read, Seek, SeekFrom};
+use std::io::{BufRead as _, IsTerminal, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use wie_runtime::host::{
     VolumeConfig, bottle_guest_path_to_host, bottle_root_from_env, drive_letter,
@@ -113,9 +113,9 @@ fn resolve_explicit_app_exe(app_dir: &Path, exe_arg: &str) -> Result<PathBuf> {
     }
 }
 
-/// Interactive `dialoguer::Select` picker for choosing a default executable
-/// when an installed folder has multiple `.exe`s. Returns `None` if stdin is
-/// not a TTY or the user cancels.
+/// Interactive picker for choosing a default executable when an installed
+/// folder has multiple `.exe`s. Returns `None` if stdin is not a TTY or the
+/// user cancels (`q` / EOF).
 fn prompt_select_exe(
     app_name: &str,
     app_dir: &Path,
@@ -133,13 +133,33 @@ fn prompt_select_exe(
                 .to_string()
         })
         .collect();
-    let selection = dialoguer::Select::with_theme(&dialoguer::theme::ColorfulTheme::default())
-        .with_prompt(format!("Select default executable for '{app_name}'"))
-        .items(&labels)
-        .default(0)
-        .interact_opt()
-        .context("failed to read executable selection")?;
-    Ok(selection.and_then(|idx| candidates.get(idx).cloned()))
+    eprintln!("Select default executable for '{app_name}':");
+    for (idx, label) in labels.iter().enumerate() {
+        let default = if idx == 0 { " (default)" } else { "" };
+        eprintln!("  {}. {label}{default}", idx + 1);
+    }
+    eprintln!("Enter a number, or 'q' to cancel:");
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let line = line.context("failed to read executable selection")?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Ok(candidates.first().cloned());
+        }
+        if trimmed.eq_ignore_ascii_case("q") {
+            return Ok(None);
+        }
+        match trimmed.parse::<usize>() {
+            Ok(number) if (1..=candidates.len()).contains(&number) => {
+                return Ok(candidates.get(number - 1).cloned());
+            }
+            _ => eprintln!(
+                "Invalid selection '{trimmed}': enter 1-{}, 'q' to cancel, or press Enter for the default",
+                candidates.len()
+            ),
+        }
+    }
+    Ok(None)
 }
 
 /// Return `true` if `exe` is a Windows GUI PE (`IMAGE_SUBSYSTEM_WINDOWS_GUI` = 2).

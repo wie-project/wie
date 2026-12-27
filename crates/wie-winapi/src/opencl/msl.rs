@@ -47,7 +47,7 @@
 
 use std::collections::BTreeSet;
 
-use ahash::{HashMap, HashMapExt};
+use foldhash::{HashMap, HashMapExt};
 
 /// How one kernel parameter reaches Metal.
 ///

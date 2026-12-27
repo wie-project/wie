@@ -2035,13 +2035,8 @@ pub fn guest_dll_override() -> Option<PathBuf> {
 /// Where the pinned DLLs are cached: `~/Library/Caches/WIE/guest-dlls/<release>`.
 #[must_use]
 pub fn guest_dll_cache_dir() -> PathBuf {
-    let base = dirs::cache_dir().unwrap_or_else(|| {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Library")
-            .join("Caches")
-    });
+    // Last-resort fallback when HOME is unset: the working dir.
+    let base = crate::vfs::volume::home_library_dir("Caches").unwrap_or_else(|| PathBuf::from("."));
     base.join("WIE").join("guest-dlls").join(GUEST_DLL_RELEASE)
 }
 

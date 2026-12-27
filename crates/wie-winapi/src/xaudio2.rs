@@ -52,8 +52,8 @@
 
 use std::collections::VecDeque;
 
-use ahash::HashMap;
 use anyhow::Result;
+use foldhash::HashMap;
 
 use crate::fake_va::HostComIface;
 use crate::guest_memory::{

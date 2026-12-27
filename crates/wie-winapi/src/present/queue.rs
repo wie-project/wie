@@ -3,8 +3,8 @@
 //! thread) can post input without locking the big state mutex (split from
 //! `mod.rs`).
 
-use ahash::HashMap;
 use anyhow::Context;
+use foldhash::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Debug)]

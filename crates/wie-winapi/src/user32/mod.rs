@@ -1026,6 +1026,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getsubmenu",
     "getthreaddpiawarenesscontext",
     "getupdaterect",
+    "getwindowdpiawarenesscontext",
     "getwindowinfo",
     "getwindowlonga",
     "getwindowlongw",
@@ -1055,6 +1056,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "removepropa",
     "removepropw",
     "setcaretpos",
+    "setcoalescabletimer",
     "setcursorpos",
     "setlayeredwindowattributes",
     "setprocessdefaultlayout",
@@ -1091,6 +1093,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     // aborts the guest, so this block exists as one list a reader can compare
     // against the delay-import directory.
     "allowsetforegroundwindow",
+    "changewindowmessagefilter",
     "changewindowmessagefilterex",
     "charuppera",
     "closeclipboard",
@@ -1145,7 +1148,20 @@ pub(crate) const EXPORTS: &[&str] = &[
     "tounicodeex",
     "unhookwinevent",
     "updatelayeredwindow",
+    "updatelayeredwindowindirect",
     "windowfrompoint",
+    // Touch and pointer input (Qt resolves them at startup) and two opt-ins.
+    "enablenonclientdpiscaling",
+    "getpointerdevicerects",
+    "getpointerframetouchinfo",
+    "getpointerframetouchinfohistory",
+    "getpointerinfo",
+    "getpointerpeninfohistory",
+    "istouchwindow",
+    "registertouchwindow",
+    "setdisplayautorotationpreferences",
+    "skippointerframemessages",
+    "unregistertouchwindow",
 ];
 
 /// Soft dispatch for USER32 exports beyond the dense table (enumeration,
@@ -1237,7 +1253,9 @@ pub fn dispatch_user32_extra(
         }
         "getkeyboardlayout" => Ok(Some(stubs::handle_get_keyboard_layout(ctx)?)),
         "activatekeyboardlayout" => Ok(Some(stubs::handle_activate_keyboard_layout(ctx)?)),
-        "getthreaddpiawarenesscontext" => {
+        // Every window carries the creating thread's context, and every
+        // thread has the same one.
+        "getthreaddpiawarenesscontext" | "getwindowdpiawarenesscontext" => {
             Ok(Some(stubs::handle_get_thread_dpi_awareness_context(ctx)?))
         }
         "getawarenessfromdpiawarenesscontext" => Ok(Some(
@@ -1292,6 +1310,20 @@ pub fn dispatch_user32_extra(
         }
         "removepropa" => Ok(Some(stubs::handle_remove_prop_a(ctx)?)),
         "removepropw" => Ok(Some(stubs::handle_remove_prop_w(ctx)?)),
+        // SetTimer plus a coalescing tolerance (the fifth argument), which
+        // only lets Windows delay the tick; firing on time is within it.
+        "setcoalescabletimer" => Ok(Some(handle_set_timer(ctx)?)),
+        "istouchwindow" => Ok(Some(stubs::handle_is_touch_window(ctx)?)),
+        "registertouchwindow"
+        | "unregistertouchwindow"
+        | "skippointerframemessages"
+        | "enablenonclientdpiscaling"
+        | "setdisplayautorotationpreferences" => Ok(Some(stubs::handle_accept_true(ctx)?)),
+        "getpointerinfo"
+        | "getpointerframetouchinfo"
+        | "getpointerframetouchinfohistory"
+        | "getpointerpeninfohistory"
+        | "getpointerdevicerects" => Ok(Some(stubs::handle_get_pointer_no_pointer(ctx)?)),
         "setcursorpos" => Ok(Some(stubs::handle_set_cursor_pos(ctx)?)),
         "setlayeredwindowattributes" => Ok(Some(stubs::handle_set_layered_window_attributes(ctx)?)),
         "senddlgitemmessagea" => Ok(Some(dialog::handle_send_dlg_item_message_a(ctx)?)),
@@ -1323,7 +1355,8 @@ pub fn dispatch_user32_extra(
         // are NOT here — `charfmt`, `enum_caret` and `clipboard` are consulted
         // before this match and already own them.
         "allowsetforegroundwindow" => Ok(Some(stubs::handle_allow_set_foreground_window(ctx)?)),
-        "changewindowmessagefilterex" => {
+        // There is no UIPI to filter for, so both forms succeed unchanged.
+        "changewindowmessagefilter" | "changewindowmessagefilterex" => {
             Ok(Some(stubs::handle_change_window_message_filter_ex(ctx)?))
         }
         "closetouchinputhandle" => Ok(Some(stubs::handle_close_touch_input_handle(ctx)?)),
@@ -1372,7 +1405,9 @@ pub fn dispatch_user32_extra(
         "setwineventhook" => Ok(Some(stubs::handle_set_win_event_hook(ctx)?)),
         "tounicodeex" => Ok(Some(stubs::handle_to_unicode_ex(ctx)?)),
         "unhookwinevent" => Ok(Some(stubs::handle_unhook_win_event(ctx)?)),
-        "updatelayeredwindow" => Ok(Some(stubs::handle_update_layered_window(ctx)?)),
+        "updatelayeredwindow" | "updatelayeredwindowindirect" => {
+            Ok(Some(stubs::handle_update_layered_window(ctx)?))
+        }
         "windowfrompoint" => Ok(Some(stubs::handle_window_from_point(ctx)?)),
         _ => charfmt::dispatch_charfmt(ctx, name),
     }

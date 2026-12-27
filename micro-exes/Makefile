@@ -14,9 +14,9 @@ LDFLAGS  := -nostdlib -Wl,--subsystem,console -Wl,--entry,entry
 # Ordinary CRT-linked apps (independent-style): full toolchain defaults.
 CRT_CFLAGS := -O2
 
-.PHONY: all clean heap_alloc process_ids heap_core heap_stress heap_create_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup xproc_mem xproc_share ntdll_syscall suspended_spawn tp_wait_connect tp_wait_crt srw_two_threads interlocked_mixed load_extended_path exe_exports pipe_connect_overlapped file_info_ex hostname_w smc_two_threads exit_spinning_worker
+.PHONY: all clean heap_alloc process_ids heap_core heap_stress heap_create_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup xproc_mem xproc_share ntdll_syscall suspended_spawn tp_wait_connect tp_wait_crt srw_two_threads interlocked_mixed load_extended_path exe_exports pipe_connect_overlapped file_info_ex hostname_w blockfile_seq smc_two_threads exit_spinning_worker vmaskmov_tail com_mmdevice com_tf_threadmgr d3d11_video_device vcpu_yield tls_hello file_coherence ws2_addr_sort exit_flush backup_write_coherence udp_peek vcpu_primary_lend rename_coherence
 
-all: heap_alloc process_ids heap_core heap_stress heap_create_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault stack_churn terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup xproc_mem xproc_share suspended_spawn tp_wait_connect tp_wait_crt srw_two_threads interlocked_mixed load_extended_path exe_exports pipe_connect_overlapped file_info_ex hostname_w smc_two_threads exit_spinning_worker
+all: heap_alloc process_ids heap_core heap_stress heap_create_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault stack_churn terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup xproc_mem xproc_share suspended_spawn tp_wait_connect tp_wait_crt srw_two_threads interlocked_mixed load_extended_path exe_exports pipe_connect_overlapped file_info_ex hostname_w blockfile_seq smc_two_threads exit_spinning_worker vmaskmov_tail com_mmdevice com_tf_threadmgr d3d11_video_device vcpu_yield tls_hello file_coherence ws2_addr_sort exit_flush backup_write_coherence udp_peek vcpu_primary_lend rename_coherence
 
 $(OUT):
 	mkdir -p $(OUT)
@@ -620,6 +620,61 @@ $(OUT)/http_get.exe: http_get/main.c | $(OUT)
 	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lws2_32
 	@echo "built $@"
 
+# WS2_32 TLS (tls_hello): a Chromium-shaped TLS handshake (TCPSocketWin):
+# FIONBIO socket, WSAEventSelect(FD_CONNECT) connect, then the one-time
+# WSAEventSelect(FD_READ|FD_CLOSE) + plain recv read loop, sending a real
+# ClientHello for example.com and requiring a ServerHello back.
+tls_hello: $(OUT)/tls_hello.exe
+
+$(OUT)/tls_hello.exe: tls_hello/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lws2_32 -lkernel32
+	@echo "built $@"
+
+# WS2_32 (ws2_addr_sort): WSAIoctl(SIO_ADDRESS_LIST_SORT) in place, as
+# Chromium's DNS address sorter issues it.
+ws2_addr_sort: $(OUT)/ws2_addr_sort.exe
+
+$(OUT)/ws2_addr_sort.exe: ws2_addr_sort/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lws2_32
+	@echo "built $@"
+
+# KERNEL32 (exit_flush): a child that ends with a mapped view and a buffered
+# handle still open must leave both writes on disk. Re-spawns itself from
+# `C:\exit_flush.exe`, so the suite stages it into a bottle.
+exit_flush: $(OUT)/exit_flush.exe
+
+$(OUT)/exit_flush.exe: exit_flush/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# KERNEL32 (backup_write_coherence): a BackupWrite restore's stream data, not
+# its WIN32_STREAM_ID header, lands at the file pointer and is seen by a
+# second handle on the same file.
+backup_write_coherence: $(OUT)/backup_write_coherence.exe
+
+$(OUT)/backup_write_coherence.exe: backup_write_coherence/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# KERNEL32 (rename_coherence): handles left open across a rename follow the
+# file to its new name — MoveFileExW and SetFileInformationByHandle(FileRenameInfo)
+# both — so a sibling sees the writes, reports the new name and its flush lands
+# there instead of resurrecting the old one.
+rename_coherence: $(OUT)/rename_coherence.exe
+
+$(OUT)/rename_coherence.exe: rename_coherence/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# WS2_32 (udp_peek): MSG_PEEK on a datagram socket (recvfrom and WSARecvFrom)
+# leaves the datagram queued; a non-blocking socket stays non-blocking after a
+# select() probe.
+udp_peek: $(OUT)/udp_peek.exe
+
+$(OUT)/udp_peek.exe: udp_peek/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lws2_32
+	@echo "built $@"
+
 clean:
 	rm -rf $(OUT)
 
@@ -923,6 +978,47 @@ $(OUT)/file_info_ex.exe: file_info_ex/main.c | $(OUT)
 	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
 	@echo "built $@"
 
+# AVX masked tail stores (vmaskmov_tail): enabled lanes end at a guard page,
+# so touching a disabled lane faults. Skia's tail loops store this way.
+vmaskmov_tail: $(OUT)/vmaskmov_tail.exe
+
+$(OUT)/vmaskmov_tail.exe: vmaskmov_tail/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# CoCreateInstance(MMDeviceEnumerator) through Wine combase (com_mmdevice):
+# Chromium's Core Audio device enumerator.
+com_mmdevice: $(OUT)/com_mmdevice.exe
+
+$(OUT)/com_mmdevice.exe: com_mmdevice/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lole32
+	@echo "built $@"
+
+# More guest threads than vCPUs (vcpu_yield): parked threads lend their vCPU
+# to starved ones and keep callee-saved register state across the swap.
+vcpu_yield: $(OUT)/vcpu_yield.exe
+
+$(OUT)/vcpu_yield.exe: vcpu_yield/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# The ID3D11VideoDevice ladder (d3d11_video_device): Chromium's
+# DirectComposition support As()es the device for ID3D11VideoDevice(1) and then
+# probes the video processor; every step must be S_OK with no support.
+d3d11_video_device: $(OUT)/d3d11_video_device.exe
+
+$(OUT)/d3d11_video_device.exe: d3d11_video_device/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -ld3d11
+	@echo "built $@"
+
+# vscode native-keymap's ITfThreadMgr + ITfSource::AdviseSink through Wine
+# combase and msctf (com_tf_threadmgr).
+com_tf_threadmgr: $(OUT)/com_tf_threadmgr.exe
+
+$(OUT)/com_tf_threadmgr.exe: com_tf_threadmgr/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lole32 -luuid
+	@echo "built $@"
+
 # ws2_32!GetHostNameW looked up at run time (hostname_w): node's os.hostname().
 hostname_w: $(OUT)/hostname_w.exe
 
@@ -945,4 +1041,31 @@ exit_spinning_worker: $(OUT)/exit_spinning_worker.exe
 
 $(OUT)/exit_spinning_worker.exe: exit_spinning_worker/main.c | $(OUT)
 	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# One file through two handles and a mapped view (file_coherence): Chromium's
+# disk cache needs every write visible through every window, and the view's
+# changes on disk after FlushViewOfFile / UnmapViewOfFile.
+file_coherence: $(OUT)/file_coherence.exe
+
+$(OUT)/file_coherence.exe: file_coherence/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# Chromium disk_cache BlockFiles::Init sequence (blockfile_seq): create
+# data_0..3 (CREATE_ALWAYS + 8192-byte overlapped header write), then open
+# each (async + sync handles, IOCP registration, 8192-byte section + view +
+# sync read) with every handle left open — the shape MappedFile::Init needs.
+blockfile_seq: $(OUT)/blockfile_seq.exe
+
+$(OUT)/blockfile_seq.exe: blockfile_seq/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# The primary thread lends its vCPU while parked (vcpu_primary_lend): a hog
+# child holds one vCPU, so the parent's workers need the primary's.
+vcpu_primary_lend: $(OUT)/vcpu_primary_lend.exe
+
+$(OUT)/vcpu_primary_lend.exe: vcpu_primary_lend/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lkernel32
 	@echo "built $@"

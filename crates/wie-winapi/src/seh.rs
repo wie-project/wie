@@ -91,6 +91,9 @@ pub struct SehPending {
     pub steps: Vec<SehStep>,
     /// After a catch funclet returns, treat RAX as continuation IP.
     pub expect_catch_return: bool,
+    /// FH4 continuation table of the running catch: a funclet RAX below 2
+    /// indexes it rather than naming an address.
+    pub catch_continuation: [u64; 2],
     /// After an Itanium cleanup landing pad, guest calls `_Unwind_Resume` /
     /// `RtlUnwindEx` — continue with the next pending step.
     pub expect_cleanup_resume: bool,
@@ -398,8 +401,16 @@ pub fn continue_pending(
 
     if pending.expect_catch_return {
         // MSVC catch funclet returned: RAX = continuation IP inside the catching function.
-        let cont = engine.read_rax()?;
+        let mut cont = engine.read_rax()?;
         pending.expect_catch_return = false;
+        // FH4 funclets may return an index into the handler's continuation table.
+        if let Some(&mapped) = usize::try_from(cont)
+            .ok()
+            .and_then(|i| pending.catch_continuation.get(i))
+            && mapped != 0
+        {
+            cont = mapped;
+        }
         if cont == 0 || cont >= 0x8000_0000_0000 {
             state.kernel.seh_pending.insert(tid, pending);
             return Err(anyhow::anyhow!(
@@ -762,6 +773,7 @@ fn begin_or_finish(
         SehPending {
             steps: action_steps,
             expect_catch_return: false,
+            catch_continuation: [0; 2],
             expect_cleanup_resume: false,
             teb_handler_return: None,
         },
@@ -833,6 +845,7 @@ fn run_next_step(
                 )?;
             }
             pending.expect_catch_return = true;
+            pending.catch_continuation = catch.continuation;
             tracing::debug!(
                 handler = format_args!("{handler:#x}"),
                 establisher = format_args!("{establisher:#x}"),
@@ -1650,6 +1663,7 @@ fn call_next_teb_handler(
         SehPending {
             steps: Vec::new(),
             expect_catch_return: false,
+            catch_continuation: [0; 2],
             expect_cleanup_resume: false,
             teb_handler_return: Some(teb),
         },

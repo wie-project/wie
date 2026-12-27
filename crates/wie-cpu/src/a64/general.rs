@@ -554,8 +554,15 @@ impl Emitter {
                 self.op(asm::bitfield(true, Bitfield::Insert, RDX, A, 0, 15));
                 Ok(())
             }
+            // CET shadow-stack reads/bumps sit in the hint-NOP space: without
+            // CET they leave their register as is (vcruntime zeroes it first
+            // and reads 0 as "no shadow stack").
             M::Endbr64
             | M::Endbr32
+            | M::Rdsspd
+            | M::Rdsspq
+            | M::Incsspd
+            | M::Incsspq
             | M::Prefetchnta
             | M::Prefetcht0
             | M::Prefetcht1

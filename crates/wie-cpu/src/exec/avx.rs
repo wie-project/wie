@@ -406,16 +406,20 @@ fn exec_vex(
         M::Vmovlhps => apply_binary(mem, regs, instr, false, |a, b| {
             (a & u128::from(u64::MAX)) | ((b & u128::from(u64::MAX)) << 64)
         }),
-        // `VPMASKMOVD` / `VPMASKMOVQ`: a lane moves only where the top bit of its
+        // `VPMASKMOVD/Q`, `VMASKMOVPS/PD`: a lane moves only where the top bit of its
         // mask element is set — the load form zeroes the rest, the store form
         // leaves those bytes of memory alone. MSVC's AVX2 copy loops use it, so
         // a guest that reaches it must not stop the run.
-        M::Vpmaskmovd | M::Vpmaskmovq => exec_vmaskmov(
+        M::Vpmaskmovd | M::Vpmaskmovq | M::Vmaskmovps | M::Vmaskmovpd => exec_vmaskmov(
             mem,
             regs,
             instr,
             wide,
-            if mnemonic == M::Vpmaskmovq { 8 } else { 4 },
+            if matches!(mnemonic, M::Vpmaskmovq | M::Vmaskmovpd) {
+                8
+            } else {
+                4
+            },
         ),
         M::Vmovlps | M::Vmovlpd => {
             if instr.op0_kind() == OpKind::Memory {
@@ -1789,13 +1793,18 @@ fn apply_binary(
     write_vec(mem, regs, instr, 0, map_lanes128(wide, a, b, f), wide)
 }
 
-/// `VPMASKMOVD` / `VPMASKMOVQ`: a masked move between a vector and memory.
+/// `VPMASKMOVD` / `VPMASKMOVQ` / `VMASKMOVPS` / `VMASKMOVPD`: a masked move
+/// between a vector and memory.
 ///
-/// `lane_bytes` is one lane's width (4 for the `d` form, 8 for the `q` form).
-/// A lane is enabled when the top bit of its mask element is set; an enabled
-/// lane is copied and a disabled one is zeroed (load) or left untouched in
-/// memory (store). The memory side is always the operand the instruction names
-/// as memory, so the same code serves both idioms.
+/// `lane_bytes` is one lane's width (4 for the `d`/`ps` forms, 8 for the
+/// `q`/`pd` forms). A lane is enabled when the top bit of its mask element is
+/// set; an enabled lane is copied and a disabled one is zeroed (load) or left
+/// untouched in memory (store). The memory side is always the operand the
+/// instruction names as memory, so the same code serves both idioms.
+///
+/// Memory is touched one enabled lane at a time: a disabled lane must not
+/// fault (tail stores end at a page boundary), and a store must not write back
+/// bytes another thread may be storing concurrently.
 fn exec_vmaskmov(
     mem: &GuestMemory,
     regs: &mut RegFile,
@@ -1806,48 +1815,36 @@ fn exec_vmaskmov(
     let byte_len = if wide { 32 } else { 16 };
     let addr = effective_address(regs, instr)?;
     let store = instr.op0_kind() == OpKind::Memory;
-    // Data and mask are `(operand of the data, operand of the mask)`: the load
-    // form is `dst, mask, mem` and the store form `mem, data, mask`.
-    let (data_op, mask_op) = if store { (1, 2) } else { (2, 1) };
-    let mask = vec_bytes(read_vec(mem, regs, instr, mask_op, wide)?);
-
-    let enabled = |byte: usize| {
-        let lane = byte / lane_bytes;
-        mask[lane * lane_bytes + lane_bytes - 1] & 0x80 != 0
-    };
-
-    // Both forms touch memory; the store keeps the disabled lanes' bytes.
-    let mut staged = [0_u8; 32];
-    mem.read(addr, &mut staged[..byte_len]).map_err(|_| {
+    // The mask is operand 1 in both forms: the load is `dst, mask, mem` and
+    // the store `mem, mask, data` (Intel SDM `VMASKMOVPS m256, ymm1, ymm2`).
+    let mask = vec_bytes(read_vec(mem, regs, instr, 1, wide)?);
+    let enabled = |lane: usize| mask[lane * lane_bytes + lane_bytes - 1] & 0x80 != 0;
+    let fault = |lane_addr: u64, access_type| {
         StepExecError::InvalidMemory(super::InvalidMem {
-            address: addr,
-            size: byte_len as i32,
-            access_type: super::AccessType::Read,
+            address: lane_addr,
+            size: lane_bytes as i32,
+            access_type,
             value: 0,
         })
-    })?;
+    };
 
     if store {
-        let data = vec_bytes(read_vec(mem, regs, instr, data_op, wide)?);
-        for (byte, staged_byte) in staged.iter_mut().enumerate().take(byte_len) {
-            if enabled(byte) {
-                *staged_byte = data[byte];
-            }
+        let data = vec_bytes(read_vec(mem, regs, instr, 2, wide)?);
+        for lane in (0..byte_len / lane_bytes).filter(|&lane| enabled(lane)) {
+            let off = lane * lane_bytes;
+            let lane_addr = addr.wrapping_add(off as u64);
+            mem.write(lane_addr, &data[off..off + lane_bytes])
+                .map_err(|_| fault(lane_addr, super::AccessType::Write))?;
         }
-        mem.write(addr, &staged[..byte_len]).map_err(|_| {
-            StepExecError::InvalidMemory(super::InvalidMem {
-                address: addr,
-                size: byte_len as i32,
-                access_type: super::AccessType::Write,
-                value: i64::from_le_bytes(staged[0..8].try_into().unwrap_or([0; 8])),
-            })
-        })
+        Ok(())
     } else {
         // A disabled lane reads as zero, not as the memory it did not touch.
-        for (byte, staged_byte) in staged.iter_mut().enumerate().take(byte_len) {
-            if !enabled(byte) {
-                *staged_byte = 0;
-            }
+        let mut staged = [0_u8; 32];
+        for lane in (0..byte_len / lane_bytes).filter(|&lane| enabled(lane)) {
+            let off = lane * lane_bytes;
+            let lane_addr = addr.wrapping_add(off as u64);
+            mem.read(lane_addr, &mut staged[off..off + lane_bytes])
+                .map_err(|_| fault(lane_addr, super::AccessType::Read))?;
         }
         write_vec(
             mem,

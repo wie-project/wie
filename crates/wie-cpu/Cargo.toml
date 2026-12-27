@@ -8,7 +8,7 @@ description = "WIE CPU engine trait and backends (Hypervisor VM default on Apple
 
 [dependencies]
 thiserror.workspace = true
-ahash.workspace = true
+foldhash.workspace = true
 smallvec = "1.15"
 tracing.workspace = true
 libc = "0.2"
