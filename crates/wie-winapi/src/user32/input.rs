@@ -213,12 +213,20 @@ pub fn handle_set_keyboard_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let success = keyboard_state_va != 0;
 
     if success {
-        read_guest_bytes(
-            engine,
-            keyboard_state_va,
-            &mut state.window_state().keyboard_state,
-        )
-        .context("failed to read SetKeyboardState buffer")?;
+        let mut keys = [0_u8; 256];
+        read_guest_bytes(engine, keyboard_state_va, &mut keys)
+            .context("failed to read SetKeyboardState buffer")?;
+        state.drain_key_writes();
+        let unread = unread_keys(state);
+        let stored = &mut state.window_state().keyboard_state;
+        for (virtual_key, (slot, byte)) in stored.iter_mut().zip(keys).enumerate() {
+            // The array is ahead of the messages: it has what the unread ones
+            // are yet to change. Chromium reads the state and writes it back
+            // on a shortcut, which would hold Ctrl down for good.
+            if held_before(&unread, virtual_key).is_none() {
+                *slot = byte;
+            }
+        }
     }
 
     let return_value = u64::from(success);
