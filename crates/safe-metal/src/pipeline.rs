@@ -917,7 +917,7 @@ impl BlendState {
 }
 
 /// Which of a colour attachment's channels a fragment may write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ColorWriteMask(u8);
 
 impl ColorWriteMask {

@@ -43,7 +43,7 @@ use bytemuck::Pod;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCullMode,
+    MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCullMode, MTLDepthClipMode,
     MTLDrawIndexedPrimitivesIndirectArguments, MTLDrawPrimitivesIndirectArguments, MTLIndexType,
     MTLLoadAction, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderStages, MTLResource, MTLScissorRect, MTLStorageMode, MTLStoreAction,
@@ -1203,8 +1203,9 @@ impl RenderEncoder<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] when a value is not finite, the extent is not
-    /// positive, or the depth range is not `0 <= znear <= zfar <= 1`.
+    /// [`Error::InvalidArgument`] when a value is not finite, the extent is empty,
+    /// or the depth range leaves `0..=1`. A negative height flips the picture, and
+    /// a near depth above the far one reverses it, as Metal and Vulkan both allow.
     pub fn set_viewport(
         &mut self,
         origin_x: f64,
@@ -1220,12 +1221,12 @@ impl RenderEncoder<'_> {
         {
             return Err(Error::InvalidArgument("viewport values must be finite"));
         }
-        if width <= 0.0 || height <= 0.0 {
+        if width <= 0.0 || height == 0.0 {
             return Err(Error::InvalidArgument("viewport must have a positive size"));
         }
-        if !(0.0..=1.0).contains(&znear) || !(0.0..=1.0).contains(&zfar) || znear > zfar {
+        if !(0.0..=1.0).contains(&znear) || !(0.0..=1.0).contains(&zfar) {
             return Err(Error::InvalidArgument(
-                "viewport depth range must satisfy 0 <= znear <= zfar <= 1",
+                "viewport depth range must lie in 0..=1",
             ));
         }
         let viewport = MTLViewport {
@@ -1302,6 +1303,17 @@ impl RenderEncoder<'_> {
         }
         encoder.setTriangleFillMode(mode.to_mtl());
         state.fill = mode;
+        Ok(())
+    }
+
+    /// Clamp depths outside the viewport's range instead of clipping there.
+    pub fn set_depth_clamp(&mut self, clamp: bool) -> Result<()> {
+        let encoder = self.raw_encoder()?;
+        encoder.setDepthClipMode(if clamp {
+            MTLDepthClipMode::Clamp
+        } else {
+            MTLDepthClipMode::Clip
+        });
         Ok(())
     }
 
@@ -1532,7 +1544,12 @@ impl RenderEncoder<'_> {
             return Ok(());
         }
         check_index_buffer(index_count, index_type, index_buffer, index_offset)?;
-        let vertex_range = scan_indices(index_count, index_type, index_buffer, index_offset)?;
+        let strip = matches!(
+            primitive,
+            PrimitiveType::LineStrip | PrimitiveType::TriangleStrip
+        );
+        let vertex_range =
+            scan_indices(index_count, index_type, index_buffer, index_offset, strip)?;
         self.draw_indexed_primitives(
             primitive,
             index_count,
@@ -1608,6 +1625,56 @@ impl RenderEncoder<'_> {
             base_vertex,
             base_instance,
         )
+    }
+
+    /// Draw with indices the CPU cannot scan, because the GPU writes them.
+    ///
+    /// As with an indirect draw, an index past the bound vertex buffers reaches
+    /// past them on the GPU; only the index range itself is checked.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MissingBinding`] when no pipeline is bound, and
+    /// [`Error::OutOfBounds`] when the indices reach past their buffer.
+    #[expect(
+        unsafe_code,
+        clippy::too_many_arguments,
+        reason = "drawIndexedPrimitives is an unsafe call and the parameters mirror it"
+    )]
+    pub fn draw_indexed_primitives_unscanned(
+        &mut self,
+        primitive: PrimitiveType,
+        index_count: u32,
+        index_type: IndexType,
+        index_buffer: &Buffer,
+        index_offset: u64,
+        instance_count: u32,
+        base_vertex: i32,
+        base_instance: u32,
+    ) -> Result<()> {
+        if index_count == 0 || instance_count == 0 {
+            return Ok(());
+        }
+        let (encoder, state) = self.parts()?;
+        ready_pipeline(&state.pipeline)?;
+        check_index_buffer(index_count, index_type, index_buffer, index_offset)?;
+        let base_vertex = isize::try_from(base_vertex)
+            .map_err(|_| Error::InvalidArgument("base vertex does not fit Metal's index type"))?;
+        // SAFETY: a pipeline is bound and the index range lies inside its buffer.
+        unsafe {
+            encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+                primitive.to_mtl(),
+                nsu(index_count),
+                index_type.to_mtl(),
+                index_buffer.raw(),
+                nsu_u64(index_offset),
+                nsu(instance_count),
+                base_vertex,
+                nsu(base_instance),
+            );
+        }
+        bump(&mut state.stats.draws);
+        Ok(())
     }
 
     /// Draw, reading the vertex and instance counts from `indirect_buffer`.
@@ -2017,6 +2084,7 @@ fn scan_indices(
     index_type: IndexType,
     index_buffer: &Buffer,
     index_offset: u64,
+    restarts: bool,
 ) -> Result<IndexRange> {
     if index_buffer.raw().storageMode() != MTLStorageMode::Shared {
         return Err(Error::InvalidArgument(
@@ -2049,16 +2117,21 @@ fn scan_indices(
             let indices: &[u16] = bytemuck::try_cast_slice(region).map_err(|_| {
                 Error::InvalidArgument("index buffer contents are not 16-bit aligned")
             })?;
-            (
-                indices.iter().copied().min().map(u32::from),
-                indices.iter().copied().max().map(u32::from),
-            )
+            let used = || {
+                let indices = indices.iter().copied();
+                indices.filter(|index| !restarts || *index != u16::MAX)
+            };
+            (used().min().map(u32::from), used().max().map(u32::from))
         }
         IndexType::U32 => {
             let indices: &[u32] = bytemuck::try_cast_slice(region).map_err(|_| {
                 Error::InvalidArgument("index buffer contents are not 32-bit aligned")
             })?;
-            (indices.iter().copied().min(), indices.iter().copied().max())
+            let used = || {
+                let indices = indices.iter().copied();
+                indices.filter(|index| !restarts || *index != u32::MAX)
+            };
+            (used().min(), used().max())
         }
     };
     match (min, max) {
