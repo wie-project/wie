@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use super::memory::WHOLE_SIZE;
-use super::spirv::SAMPLER_HALF;
+use super::spirv::{DEPTH_HALF, SAMPLER_HALF};
 use super::{
     Fields, HandlerContext, VK_ERROR_INITIALIZATION_FAILED, WinApiHandlerResult, arg,
     finish_result, finish_success, finish_with_id, offset_of, u32_arg, u64_at, write_u64,
@@ -112,14 +112,18 @@ impl DescriptorSet {
         }
     }
 
-    /// The descriptor a shader reads at `binding`, and which of the set's
-    /// dynamic offsets applies to it.
-    pub(crate) fn read(&self, binding: u32) -> Option<(Descriptor, Option<u32>)> {
-        // The sampler half of a combined image sampler.
-        let binding = binding.checked_sub(SAMPLER_HALF).unwrap_or(binding);
+    /// The descriptor a shader reads at `element` of `binding`, and which of the
+    /// set's dynamic offsets applies to it.
+    pub(crate) fn read(&self, binding: u32, element: u32) -> Option<(Descriptor, Option<u32>)> {
+        // One half of a combined image sampler, or of an image.
+        let binding = binding & !(SAMPLER_HALF | DEPTH_HALF);
         let entry = self.layout.find(binding)?;
-        let index = usize::try_from(entry.first).ok()?;
-        let dynamic = is_dynamic(entry.descriptor_type).then_some(entry.first_dynamic);
+        if element >= entry.count {
+            return None;
+        }
+        let index = usize::try_from(entry.first.checked_add(element)?).ok()?;
+        let dynamic =
+            is_dynamic(entry.descriptor_type).then(|| entry.first_dynamic.saturating_add(element));
         Some((*self.descriptors.get(index)?, dynamic))
     }
 
@@ -373,10 +377,10 @@ mod tests {
         ]));
         assert_eq!(layout.dynamic_offsets, 2);
         let set = DescriptorSet::new(layout);
-        assert_eq!(set.read(3), Some((Descriptor::Empty, Some(0))));
-        assert_eq!(set.read(5), Some((Descriptor::Empty, Some(1))));
-        assert_eq!(set.read(0), Some((Descriptor::Empty, None)));
-        assert_eq!(set.read(1), None);
+        assert_eq!(set.read(3, 0), Some((Descriptor::Empty, Some(0))));
+        assert_eq!(set.read(5, 0), Some((Descriptor::Empty, Some(1))));
+        assert_eq!(set.read(0, 0), Some((Descriptor::Empty, None)));
+        assert_eq!(set.read(1, 0), None);
     }
 
     /// A shader reads both halves of a combined image sampler from the one
@@ -391,13 +395,13 @@ mod tests {
             sampler: 20,
         };
         set.write(1, 0, value);
-        assert_eq!(set.read(1), Some((value, None)));
-        assert_eq!(set.read(1 + SAMPLER_HALF), Some((value, None)));
+        assert_eq!(set.read(1, 0), Some((value, None)));
+        assert_eq!(set.read(1 + SAMPLER_HALF, 0), Some((value, None)));
         set.write(2, 0, value);
         let kept = Descriptor::Image {
             view: 10,
             sampler: 77,
         };
-        assert_eq!(set.read(2), Some((kept, None)));
+        assert_eq!(set.read(2, 0), Some((kept, None)));
     }
 }

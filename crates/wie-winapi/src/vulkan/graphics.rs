@@ -51,6 +51,7 @@ pub(crate) struct ComputeProgram {
     pub(crate) state: ComputePipeline,
     pub(crate) bindings: StageBindings,
     pub(crate) workgroup: [u32; 3],
+    pub(crate) workgroup_memory: Vec<usize>,
 }
 
 pub(crate) struct GraphicsPipeline {
@@ -756,6 +757,7 @@ fn compile_compute(stage: &GuestStage) -> Result<ComputeProgram, String> {
     Ok(ComputeProgram {
         state,
         workgroup: translated.workgroup,
+        workgroup_memory: translated.workgroup_memory.clone(),
         bindings: translated.into(),
     })
 }
@@ -816,6 +818,11 @@ mod tests {
             },
             fixed: FixedState {
                 viewport: Some([0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0]),
+                // Without an attachment to test against, everything passes.
+                depth: DepthState {
+                    compare: CompareFunction::Never,
+                    ..DepthState::default()
+                },
                 ..FixedState::default()
             },
         };

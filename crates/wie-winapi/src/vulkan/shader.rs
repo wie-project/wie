@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use foldhash::{HashMap, HashSet};
 use naga::back::msl;
 use naga::valid::{ModuleInfo, ValidationFlags, Validator};
 use safe_metal::library::Function;
@@ -23,7 +24,7 @@ pub(crate) const PUSH_CONSTANT_SLOT: u32 = 30;
 pub(crate) const SIZES_SLOT: u32 = 29;
 /// The slots below are for vertex buffers, then for descriptors.
 const BUFFER_SLOTS: u32 = SIZES_SLOT;
-const TEXTURE_SLOTS: u32 = 31;
+const TEXTURE_SLOTS: u32 = safe_metal::render::MAX_TEXTURE_SLOTS;
 const SAMPLER_SLOTS: u32 = 16;
 
 /// Which of Metal's argument tables a binding is in.
@@ -32,6 +33,11 @@ pub(crate) enum SlotKind {
     Buffer,
     Texture,
     Sampler,
+    /// An array of textures, whose Metal ids are in a buffer.
+    Textures {
+        count: u32,
+        writable: bool,
+    },
 }
 
 /// One descriptor a stage reads, and the Metal slot it reads it from.
@@ -80,6 +86,514 @@ pub(crate) struct Stage {
     pub(crate) sizes: Vec<(u32, u32)>,
     pub(crate) push_constants: bool,
     pub(crate) workgroup: [u32; 3],
+    /// The length of every variable a workgroup shares, in order: Metal wants
+    /// each set on the encoder.
+    pub(crate) workgroup_memory: Vec<usize>,
+}
+
+/// Change what naga reads from SPIR-V but does not take from there: the rules of
+/// WGSL are stricter.
+fn repair(module: &mut naga::Module) -> Result<(), String> {
+    use naga::{AddressSpace, Expression, Literal, MathFunction, PredeclaredType, StorageAccess};
+    for (_, global) in module.global_variables.iter_mut() {
+        if let AddressSpace::Storage { access } = &mut global.space {
+            *access |= StorageAccess::LOAD;
+        } else {
+            // For buffers only; every access to a texture is coherent.
+            global.memory_decorations = naga::MemoryDecorations::empty();
+        }
+    }
+    let finite = |expression: &mut Expression| {
+        if let Expression::Literal(Literal::F32(value)) = expression
+            && !value.is_finite()
+        {
+            // The largest number stands for infinity in every comparison.
+            *value = if value.is_nan() {
+                0.0
+            } else {
+                f32::MAX.copysign(*value)
+            };
+        }
+    };
+    for (_, expression) in module.global_expressions.iter_mut() {
+        finite(expression);
+    }
+    let mut takes_apart = false;
+    for function in functions(module) {
+        for (_, expression) in function.expressions.iter_mut() {
+            finite(expression);
+            takes_apart |= matches!(
+                expression,
+                Expression::Math {
+                    fun: MathFunction::Modf | MathFunction::Frexp,
+                    ..
+                }
+            );
+        }
+    }
+    if takes_apart {
+        // The types of their results, which the front end of WGSL adds.
+        use naga::VectorSize::{Bi, Quad, Tri};
+        let scalar = naga::Scalar::F32;
+        for size in [None, Some(Bi), Some(Tri), Some(Quad)] {
+            for result in [
+                PredeclaredType::ModfResult { size, scalar },
+                PredeclaredType::FrexpResult { size, scalar },
+            ] {
+                let _type = module.generate_predeclared_type(result);
+            }
+        }
+    }
+    compare_parameters(module);
+    spread_arrays(module);
+    restore_atomics(module);
+    return_elements(module)
+}
+
+/// Every function of a module, those of the entry points last.
+fn functions(module: &mut naga::Module) -> impl Iterator<Item = &mut naga::Function> {
+    let functions = module.functions.iter_mut().map(|(_, function)| function);
+    let entries = module.entry_points.iter_mut();
+    functions.chain(entries.map(|entry| &mut entry.function))
+}
+
+/// Call `visit` with each statement of `block` and of the blocks in it.
+fn each_statement(block: &mut naga::Block, visit: &mut impl FnMut(&mut naga::Statement)) {
+    use naga::Statement;
+    for statement in block.iter_mut() {
+        match statement {
+            Statement::Block(block) => each_statement(block, visit),
+            Statement::If { accept, reject, .. } => {
+                each_statement(accept, visit);
+                each_statement(reject, visit);
+            }
+            Statement::Switch { cases, .. } => {
+                for case in cases {
+                    each_statement(&mut case.body, visit);
+                }
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } => {
+                each_statement(body, visit);
+                each_statement(continuing, visit);
+            }
+            _ => visit(statement),
+        }
+    }
+}
+
+/// Turn the marked writes of [`super::rewrite`] back into atomic operations.
+fn restore_atomics(module: &mut naga::Module) {
+    use naga::{Expression, ImageClass, Literal, Statement, StorageAccess, TypeInner};
+    // The constants that are marks.
+    let mut marks = HashMap::default();
+    for (handle, constant) in module.constants.iter() {
+        let mark = match module.global_expressions[constant.init] {
+            Expression::Literal(Literal::U32(mark)) => mark,
+            Expression::Literal(Literal::I32(mark)) => mark.cast_unsigned(),
+            _ => continue,
+        };
+        if let Some(fun) = super::rewrite::atomic_function(mark) {
+            marks.insert(handle, fun);
+        }
+    }
+    let mut images = HashSet::default();
+    for function in functions(module) {
+        let expressions = &function.expressions;
+        each_statement(&mut function.body, &mut |statement| {
+            if let Statement::ImageStore {
+                image,
+                coordinate,
+                array_index,
+                value,
+            } = *statement
+                && let Expression::Compose { components, .. } = &expressions[value]
+                && let [value, mark, ..] = components[..]
+                && let Expression::Constant(mark) = expressions[mark]
+                && let Some(fun) = marks.get(&mark)
+                && let Expression::GlobalVariable(global) = expressions[image]
+            {
+                images.insert(global);
+                *statement = Statement::ImageAtomic {
+                    image,
+                    coordinate,
+                    array_index,
+                    fun: *fun,
+                    value,
+                };
+            }
+        });
+    }
+    for image in images {
+        let global = module.global_variables.get_mut(image);
+        let mut inner = module.types[global.ty].inner.clone();
+        if let TypeInner::Image {
+            class: ImageClass::Storage { access, .. },
+            ..
+        } = &mut inner
+        {
+            *access |= StorageAccess::LOAD | StorageAccess::STORE | StorageAccess::ATOMIC;
+        }
+        let ty = naga::Type { name: None, inner };
+        global.ty = module.types.insert(ty, naga::Span::UNDEFINED);
+    }
+}
+
+/// Put the accesses to storage images in arrays, which [`super::rewrite`] moved
+/// to functions, back where they were: naga writes no Metal function that takes
+/// such an image. It also takes from the variable what is done with an image,
+/// but not when the variable is an array.
+///
+/// shortcut: images with layers are left out; copy the function's expressions
+/// too when a program has an array of those.
+fn return_elements(module: &mut naga::Module) -> Result<(), String> {
+    use naga::{Expression, ImageClass, Statement, StorageAccess, TypeInner};
+    let is_storage = |ty: &TypeInner| {
+        matches!(
+            ty,
+            TypeInner::Image {
+                class: ImageClass::Storage { .. },
+                ..
+            }
+        )
+    };
+    // Whether each such function reads, and what is done with each type.
+    let mut reads = HashMap::default();
+    let mut accesses: HashMap<_, StorageAccess> = HashMap::default();
+    for (handle, function) in module.functions.iter_mut() {
+        let storage =
+            |argument: &naga::FunctionArgument| is_storage(&module.types[argument.ty].inner);
+        if !function.arguments.iter().any(storage) {
+            continue;
+        }
+        let expressions = &function.expressions;
+        let is_argument = |value: naga::Handle<Expression>, index| matches!(expressions[value], Expression::FunctionArgument(own) if own == index);
+        let mut found = None;
+        each_statement(&mut function.body, &mut |statement| match *statement {
+            Statement::ImageStore {
+                image,
+                coordinate,
+                array_index: None,
+                value,
+            } if is_argument(image, 0) && is_argument(coordinate, 1) && is_argument(value, 2) => {
+                found = Some(false);
+            }
+            Statement::Return { value: Some(value) } => {
+                if let Expression::ImageLoad {
+                    image,
+                    coordinate,
+                    array_index: None,
+                    sample: None,
+                    level: None,
+                } = expressions[value]
+                    && is_argument(image, 0)
+                    && is_argument(coordinate, 1)
+                {
+                    found = Some(true);
+                }
+            }
+            _ => {}
+        });
+        let (Some(is_read), Some(image)) = (found, function.arguments.first()) else {
+            return Err("a storage image as an argument is not implemented".to_owned());
+        };
+        reads.insert(handle, is_read);
+        *accesses.entry(image.ty).or_insert(StorageAccess::empty()) |= if is_read {
+            StorageAccess::LOAD
+        } else {
+            StorageAccess::STORE
+        };
+        // An arena lets nothing go: an empty function takes its place.
+        *function = naga::Function::default();
+    }
+    if reads.is_empty() {
+        return Ok(());
+    }
+    for function in functions(module) {
+        let expressions = &mut function.expressions;
+        each_statement(&mut function.body, &mut |statement| {
+            let Statement::Call {
+                function,
+                arguments,
+                result,
+            } = statement
+            else {
+                return;
+            };
+            match (reads.get(function), &arguments[..], *result) {
+                (Some(false), [image, coordinate, value], _) => {
+                    *statement = Statement::ImageStore {
+                        image: *image,
+                        coordinate: *coordinate,
+                        array_index: None,
+                        value: *value,
+                    };
+                }
+                (Some(true), [image, coordinate], Some(result)) => {
+                    *expressions.get_mut(result) = Expression::ImageLoad {
+                        image: *image,
+                        coordinate: *coordinate,
+                        array_index: None,
+                        sample: None,
+                        level: None,
+                    };
+                    let range = naga::Range::new_from_bounds(result, result);
+                    *statement = Statement::Emit(range);
+                }
+                _ => {}
+            }
+        });
+    }
+    for (handle, done) in accesses {
+        let mut inner = module.types[handle].inner.clone();
+        if let TypeInner::Image {
+            class: ImageClass::Storage { access, .. },
+            ..
+        } = &mut inner
+        {
+            *access = done;
+        }
+        // The name keeps it apart from the same type of a variable: an arena
+        // holds nothing twice.
+        let name = Some(format!("element_{}", handle.index()));
+        module.types.replace(handle, naga::Type { name, inner });
+    }
+    Ok(())
+}
+
+/// Give each element of an array that goes from one stage to the next a location
+/// of its own, as SPIR-V numbers them: naga takes no array there.
+fn spread_arrays(module: &mut naga::Module) {
+    use naga::{Binding, Expression, Span, Statement, TypeInner};
+    /// The element type of an array at a location, and the elements' bindings.
+    fn spread(
+        types: &naga::UniqueArena<naga::Type>,
+        ty: naga::Handle<naga::Type>,
+        binding: Option<&Binding>,
+    ) -> Option<(naga::Handle<naga::Type>, Vec<Binding>)> {
+        let TypeInner::Array {
+            base,
+            size: naga::ArraySize::Constant(count),
+            ..
+        } = types[ty].inner
+        else {
+            return None;
+        };
+        let Some(Binding::Location { location: from, .. }) = binding else {
+            return None;
+        };
+        let bindings = (0..count.get()).filter_map(|index| {
+            let mut binding = binding.cloned()?;
+            if let Binding::Location {
+                location,
+                interpolation,
+                ..
+            } = &mut binding
+            {
+                *location = from.saturating_add(index);
+                let float = types[base].inner.scalar_kind() == Some(naga::ScalarKind::Float);
+                interpolation.get_or_insert(if float {
+                    naga::Interpolation::Perspective
+                } else {
+                    naga::Interpolation::Flat
+                });
+            }
+            Some(binding)
+        });
+        Some((base, bindings.collect()))
+    }
+
+    for entry in &mut module.entry_points {
+        let function = &mut entry.function;
+        // Inputs: the first element takes the array's place, the others come last.
+        for index in 0..function.arguments.len() {
+            let Some(argument) = function.arguments.get_mut(index) else {
+                continue;
+            };
+            let array = argument.ty;
+            let found = spread(&module.types, array, argument.binding.as_ref());
+            let Some((base, bindings)) = found else {
+                continue;
+            };
+            let mut places = Vec::with_capacity(bindings.len());
+            for (element, binding) in bindings.into_iter().enumerate() {
+                let new = naga::FunctionArgument {
+                    name: None,
+                    ty: base,
+                    binding: Some(binding),
+                };
+                if element == 0
+                    && let Some(argument) = function.arguments.get_mut(index)
+                {
+                    *argument = new;
+                    places.push(index);
+                } else {
+                    places.push(function.arguments.len());
+                    function.arguments.push(new);
+                }
+            }
+            let mut components = Vec::with_capacity(places.len());
+            for place in places {
+                let place = Expression::FunctionArgument(u32::try_from(place).unwrap_or(u32::MAX));
+                components.push(function.expressions.append(place, Span::UNDEFINED));
+            }
+            let whole = Expression::Compose {
+                ty: array,
+                components,
+            };
+            let whole = function.expressions.append(whole, Span::UNDEFINED);
+            let mut body = naga::Block::new();
+            let range = naga::Range::new_from_bounds(whole, whole);
+            body.push(Statement::Emit(range), Span::UNDEFINED);
+            // The front end copies the inputs first, outside of any block.
+            for statement in function.body.iter_mut() {
+                if let Statement::Store { value, .. } = statement
+                    && let Expression::FunctionArgument(from) = function.expressions[*value]
+                    && usize::try_from(from) == Ok(index)
+                {
+                    *value = whole;
+                }
+            }
+            body.extend_block(std::mem::take(&mut function.body));
+            function.body = body;
+        }
+
+        // Outputs: another struct, made of the elements of the first.
+        let Some(result) = &mut function.result else {
+            continue;
+        };
+        let TypeInner::Struct { members, span } = module.types[result.ty].inner.clone() else {
+            continue;
+        };
+        let Some(Statement::Return { value: Some(value) }) = function.body.last().cloned() else {
+            continue;
+        };
+        let Expression::Compose { components, .. } = function.expressions[value].clone() else {
+            continue;
+        };
+        let (mut parts, mut values, mut first) = (Vec::new(), Vec::new(), None);
+        for (member, component) in members.into_iter().zip(components) {
+            let found = spread(&module.types, member.ty, member.binding.as_ref());
+            let Some((base, bindings)) = found else {
+                parts.push(member);
+                values.push(component);
+                continue;
+            };
+            for (index, binding) in (0_u32..).zip(bindings) {
+                let element = Expression::AccessIndex {
+                    base: component,
+                    index,
+                };
+                let element = function.expressions.append(element, Span::UNDEFINED);
+                first = first.or(Some(element));
+                values.push(element);
+                parts.push(naga::StructMember {
+                    name: None,
+                    ty: base,
+                    binding: Some(binding),
+                    offset: member.offset,
+                });
+            }
+        }
+        let Some(first) = first else {
+            continue;
+        };
+        for part in &mut parts {
+            // Nothing reads them, and naga refuses members that overlap.
+            part.offset = 0;
+        }
+        let inner = TypeInner::Struct {
+            members: parts,
+            span,
+        };
+        let ty = naga::Type { name: None, inner };
+        result.ty = module.types.insert(ty, Span::UNDEFINED);
+        let whole = Expression::Compose {
+            ty: result.ty,
+            components: values,
+        };
+        let whole = function.expressions.append(whole, Span::UNDEFINED);
+        let end = function.body.len().saturating_sub(1);
+        function.body.cull(end..);
+        let range = naga::Range::new_from_bounds(first, whole);
+        function.body.push(Statement::Emit(range), Span::UNDEFINED);
+        let done = Statement::Return { value: Some(whole) };
+        function.body.push(done, Span::UNDEFINED);
+    }
+}
+
+/// Give the images and samplers that functions compare depths with the types for
+/// it. naga does so for variables, not for parameters.
+fn compare_parameters(module: &mut naga::Module) {
+    use naga::{Expression, ImageClass, Statement, TypeInner};
+    // Callees come before their callers.
+    let mut known: HashMap<_, HashSet<usize>> = HashMap::default();
+    for (handle, function) in module.functions.iter_mut() {
+        let mut found = HashSet::default();
+        for (_, expression) in function.expressions.iter() {
+            if let Expression::ImageSample {
+                image,
+                sampler,
+                depth_ref: Some(_),
+                ..
+            } = expression
+            {
+                for used in [image, sampler] {
+                    if let Expression::FunctionArgument(index) = function.expressions[*used]
+                        && let Ok(index) = usize::try_from(index)
+                    {
+                        found.insert(index);
+                    }
+                }
+            }
+        }
+        // And what it hands to a function that compares.
+        let expressions = &function.expressions;
+        each_statement(&mut function.body, &mut |statement| {
+            let Statement::Call {
+                function,
+                arguments,
+                ..
+            } = statement
+            else {
+                return;
+            };
+            let Some(callee) = known.get(function) else {
+                return;
+            };
+            for (index, argument) in arguments.iter().enumerate() {
+                if HashSet::contains(callee, &index)
+                    && let Expression::FunctionArgument(own) = expressions[*argument]
+                    && let Ok(own) = usize::try_from(own)
+                {
+                    found.insert(own);
+                }
+            }
+        });
+        for index in &found {
+            let Some(argument) = function.arguments.get_mut(*index) else {
+                continue;
+            };
+            let inner = match module.types[argument.ty].inner {
+                TypeInner::Image {
+                    dim,
+                    arrayed,
+                    class: ImageClass::Sampled { multi, .. },
+                } => TypeInner::Image {
+                    dim,
+                    arrayed,
+                    class: ImageClass::Depth { multi },
+                },
+                TypeInner::Sampler { .. } => TypeInner::Sampler { comparison: true },
+                _ => continue,
+            };
+            let name = module.types[argument.ty].name.clone();
+            let ty = naga::Type { name, inner };
+            argument.ty = module.types.insert(ty, naga::Span::UNDEFINED);
+        }
+        known.insert(handle, found);
+    }
 }
 
 impl ShaderModule {
@@ -94,9 +608,10 @@ impl ShaderModule {
             strict_capabilities: false,
             ..naga::front::spv::Options::default()
         };
-        let module = naga::front::spv::Frontend::new(words.into_iter(), &options)
+        let mut module = naga::front::spv::Frontend::new(words.into_iter(), &options)
             .parse()
             .map_err(|error| format!("SPIR-V parse: {error}"))?;
+        repair(&mut module)?;
         Self::new(module)
     }
 
@@ -168,6 +683,19 @@ impl ShaderModule {
             })
             .collect();
 
+        let workgroup_memory = module
+            .global_variables
+            .iter()
+            .filter(|(handle, global)| {
+                global.space == naga::AddressSpace::WorkGroup && is_used(*handle)
+            })
+            .map(|(_, global)| {
+                let size = module.types[global.ty].inner.size(module.to_ctx());
+                // Metal takes multiples of 16.
+                usize::try_from(size).unwrap_or(0).next_multiple_of(16)
+            })
+            .collect();
+
         let resources = msl::EntryPointResources {
             resources: bind_targets(&slots)?,
             immediates_buffer: Some(slot_number(PUSH_CONSTANT_SLOT)?),
@@ -175,8 +703,15 @@ impl ShaderModule {
         };
         // An index outside its array reads zero, as `robustBufferAccess` says.
         let checked = naga::proc::BoundsCheckPolicy::ReadZeroSkipWrite;
+        let has_atomics = module.types.iter().any(|(_, ty)| {
+            matches!(ty.inner, naga::TypeInner::Image {
+                class: naga::ImageClass::Storage { access, .. },
+                ..
+            } if access.contains(naga::StorageAccess::ATOMIC))
+        });
         let options = msl::Options {
-            lang_version: (3, 0),
+            // The first with atomic operations on textures, from macOS 14 on.
+            lang_version: if has_atomics { (3, 1) } else { (3, 0) },
             per_entry_point_map: [(entry.name.clone(), resources)].into_iter().collect(),
             fake_missing_bindings: false,
             bounds_check_policies: naga::proc::BoundsCheckPolicies {
@@ -202,12 +737,13 @@ impl ShaderModule {
             .ok_or("Metal output has no entry point")?
             .map_err(|error| format!("entry point {}: {error}", request.entry))?;
         Ok(Stage {
-            source,
+            source: super::rewrite::with_helpers(source),
             function,
             slots,
             sizes,
             push_constants,
             workgroup: entry.workgroup_size,
+            workgroup_memory,
         })
     }
 }
@@ -240,10 +776,20 @@ fn assign_slots(
         let (kind, next, limit) = match module.types[global.ty].inner {
             naga::TypeInner::Image { .. } => (SlotKind::Texture, &mut textures, TEXTURE_SLOTS),
             naga::TypeInner::Sampler { .. } => (SlotKind::Sampler, &mut samplers, SAMPLER_SLOTS),
-            // shortcut: Metal takes these through an argument buffer; write one
-            // when a program that indexes its descriptors comes up.
+            // shortcut: neither samplers nor buffers, and no array without a
+            // size; `encode` can write them the same way when a program has one.
+            naga::TypeInner::BindingArray {
+                base,
+                size: naga::ArraySize::Constant(count),
+            } if let naga::TypeInner::Image { class, .. } = module.types[base].inner => {
+                let kind = SlotKind::Textures {
+                    count: count.get(),
+                    writable: matches!(class, naga::ImageClass::Storage { .. }),
+                };
+                (kind, &mut buffers, BUFFER_SLOTS)
+            }
             naga::TypeInner::BindingArray { .. } => {
-                return Err("arrays of descriptors are not implemented".to_owned());
+                return Err("an array of this kind of descriptor is not implemented".to_owned());
             }
             _ => (SlotKind::Buffer, &mut buffers, BUFFER_SLOTS),
         };
@@ -271,7 +817,7 @@ fn bind_targets(slots: &[Slot]) -> Result<msl::BindingMap, String> {
         let number = slot_number(slot.index)?;
         let mut target = msl::BindTarget::default();
         match slot.kind {
-            SlotKind::Buffer => {
+            SlotKind::Buffer | SlotKind::Textures { .. } => {
                 target.buffer = Some(number);
                 target.mutable = true;
             }
@@ -384,6 +930,62 @@ mod tests {
             let mut back = [0.0_f32; 4];
             buffer.read(0, &mut back).expect("in range");
             assert_eq!(back, values.map(|value| value + added));
+        }
+    }
+
+    /// What naga lacks still computes: a matrix inverse, a modulo, the bits of a
+    /// 16-bit float, and memory a workgroup shares.
+    #[test]
+    fn instructions_naga_lacks_run_on_the_gpu() {
+        let Some(gpu) = crate::gpu::shared_gpu() else {
+            return;
+        };
+        let device = gpu.device();
+        let stage = stage(
+            &fixtures::uncommon_kernel(),
+            naga::ShaderStage::Compute,
+            None,
+        );
+        assert_eq!(stage.workgroup_memory, [16]);
+        let function = stage.compile().expect("Metal takes it");
+        let pipeline = safe_metal::compute::ComputePipeline::new(device, &function);
+        let pipeline = pipeline.expect("a pipeline");
+        let shared = safe_metal::buffer::StorageMode::Shared;
+        let buffer = safe_metal::buffer::Buffer::with_data(device, &[0.0_f32; 4], shared);
+        let buffer = buffer.expect("a buffer");
+        let commands = gpu.queue().command_buffer().expect("commands");
+        {
+            let mut encoder = commands.compute_encoder().expect("an encoder");
+            encoder.set_pipeline(&pipeline);
+            encoder.set_buffer(0, &buffer, 0).expect("slot 0");
+            encoder
+                .set_bytes(SIZES_SLOT, &16_u32.to_le_bytes())
+                .expect("the lengths");
+            encoder
+                .set_threadgroup_memory_length(0, 16)
+                .expect("the shared memory");
+            encoder
+                .dispatch_threadgroups((1, 1, 1), (1, 1, 1))
+                .expect("dispatch");
+        }
+        let committed = commands.commit();
+        let _status = committed.wait_until_completed();
+        assert!(committed.error().is_none(), "{:?}", committed.error());
+        let mut back = [0.0_f32; 4];
+        buffer.read(0, &mut back).expect("in range");
+        assert_eq!(back, [0.25, 2.0, 15872.0, 5.0]);
+    }
+
+    #[test]
+    fn a_shader_can_tell_a_helper_invocation() {
+        let stage = stage(
+            &fixtures::helper_fragment(),
+            naga::ShaderStage::Fragment,
+            None,
+        );
+        assert!(stage.source.contains("simd_is_helper_thread"));
+        if crate::gpu::shared_gpu().is_some() {
+            stage.compile().expect("Metal takes it");
         }
     }
 
