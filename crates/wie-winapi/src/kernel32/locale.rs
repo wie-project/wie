@@ -36,21 +36,26 @@ pub fn handle_get_user_default_locale_name(
 /// `LocaleNameToLCID(lpName, dwFlags)`: knows the user locale, which NULL also
 /// names, and the empty invariant name.
 pub fn handle_locale_name_to_lcid(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let name_va = ctx.engine.read_rcx()?;
+    let lcid = lcid_of_name(ctx.engine, name_va)?;
+    ctx.finish(lcid)
+}
+
+/// The LCID of the locale name at `name_va`, 0 for one WIE does not know.
+pub(crate) fn lcid_of_name(engine: &mut dyn wie_cpu::CpuEngine, name_va: u64) -> Result<u64> {
     /// `LOCALE_INVARIANT` (winnls.h).
     const INVARIANT_LCID: u64 = 0x007f;
-    let name_va = ctx.engine.read_rcx()?;
     if name_va == 0 {
-        return ctx.finish(USER_LCID);
+        return Ok(USER_LCID);
     }
-    let name = crate::guest_string::read_utf16_lossy(ctx.engine, name_va, LOCALE_NAME_MAX)?;
-    let lcid = if name.is_empty() {
+    let name = crate::guest_string::read_utf16_lossy(engine, name_va, LOCALE_NAME_MAX)?;
+    Ok(if name.is_empty() {
         INVARIANT_LCID
     } else if name.eq_ignore_ascii_case(USER_LOCALE_NAME) {
         USER_LCID
     } else {
         0
-    };
-    ctx.finish(lcid)
+    })
 }
 
 /// `GetUserDefaultLCID` / `GetSystemDefaultLCID` / `GetThreadLocale` and their
@@ -67,6 +72,12 @@ pub fn handle_locale_name_to_lcid(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 /// and [`USER_LOCALE_NAME`] names it.
 pub fn handle_fixed_locale_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(USER_LCID)
+}
+
+/// `SetThreadLocale(Locale)`: accepted, and without effect like the other
+/// locales a program may ask for.
+pub fn handle_set_thread_locale(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(1)
 }
 
 /// `GetThreadPreferredUILanguages(dwFlags, pulNumLanguages,

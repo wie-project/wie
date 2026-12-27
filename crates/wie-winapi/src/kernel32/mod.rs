@@ -327,9 +327,8 @@ const FIXED_PERFORMANCE_FREQUENCY: u64 = 10_000_000;
 // Console mode bits and their defaults now live in `crate::console`, which owns
 // the mode words themselves rather than reporting a fixed constant.
 
+/// Half a disk of 100 GiB is free when there is no bottle to ask about.
 const FAKE_DISK_GIB: u64 = 1024 * 1024 * 1024;
-/// ~100 GiB of 4 KiB clusters (8 sectors × 512).
-const FAKE_DISK_CLUSTERS: u32 = 26_214_400;
 /// Drive string payload: `C:\` + NUL + final NUL (TCHARs).
 const LOGICAL_DRIVE_TCHARS: u32 = 4;
 
@@ -357,6 +356,7 @@ pub mod process_thread;
 pub mod stack_alloc;
 pub mod string;
 pub mod sync;
+pub(crate) mod time_zone;
 pub mod waitable_timer;
 
 // The console API surface's owner is `crate::console` (`DllId::Console`), so the
@@ -543,6 +543,11 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getfinalpathnamebyhandlew",
     "getlargepageminimum",
     "getlargestconsolewindowsize",
+    "getdateformata",
+    "getdateformatex",
+    "gettimeformata",
+    "gettimeformatex",
+    "setthreadlocale",
     "getlocaleinfoa",
     "getlocaleinfoex",
     "getlocaleinfow",
@@ -749,6 +754,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "unlockfileex",
     "unmapviewoffile",
     "flushviewoffile",
+    "verlanguagenamea",
+    "verlanguagenamew",
     "versetconditionmask",
     "verifyversioninfow",
     "prefetchvirtualmemory",
@@ -1919,12 +1926,21 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "removevectoredexceptionhandler" => handle_remove_vectored_exception_handler,
 
-        // Local time is UTC here, so both directions are the same copy.
-        "systemtimetotzspecificlocaltime" | "tzspecificlocaltimetosystemtime" => {
-            handle_system_time_to_tz_specific_local_time
-        }
+        "systemtimetotzspecificlocaltime" => handle_system_time_to_tz_specific_local_time,
+
+        "tzspecificlocaltimetosystemtime" => handle_tz_specific_local_time_to_system_time,
 
         "getlocaleinfoa" => handle_get_locale_info_a,
+
+        "getdateformata" => handle_get_date_format_a,
+
+        "getdateformatex" => handle_get_date_format_ex,
+
+        "gettimeformata" => handle_get_time_format_a,
+
+        "gettimeformatex" => handle_get_time_format_ex,
+
+        "setthreadlocale" => handle_set_thread_locale,
 
         "getlocaleinfoex" => handle_get_locale_info_ex,
 
@@ -1988,6 +2004,8 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         | "getuserdefaultuilanguage"
         | "getsystemdefaultuilanguage" => handle_fixed_locale_id,
 
+        "verlanguagenamea" => crate::version::handle_ver_language_name_a,
+        "verlanguagenamew" => crate::version::handle_ver_language_name_w,
         "versetconditionmask" => handle_ver_set_condition_mask,
 
         "verifyversioninfow" => handle_verify_version_info_w,
@@ -2043,7 +2061,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "getqueuedcompletionstatusex" => os_floor::handle_get_queued_completion_status_ex,
 
-        "cancelioex" => os_floor::handle_cancel_io,
+        "cancelioex" => os_floor::handle_cancel_io_ex,
 
         "getoverlappedresultex" => os_floor::handle_get_overlapped_result,
 
