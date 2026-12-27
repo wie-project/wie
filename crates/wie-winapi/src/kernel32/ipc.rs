@@ -51,7 +51,10 @@ fn security_attributes_inherit(engine: &mut dyn wie_cpu::CpuEngine, sa_va: u64) 
     }
     let mut raw = [0_u8; 4];
     if engine
-        .mem_read(sa_va.saturating_add(SECURITY_ATTRIBUTES_INHERIT_OFFSET), &mut raw)
+        .mem_read(
+            sa_va.saturating_add(SECURITY_ATTRIBUTES_INHERIT_OFFSET),
+            &mut raw,
+        )
         .is_err()
     {
         return false;
@@ -108,13 +111,7 @@ pub fn handle_create_pipe(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     write_guest_u64(engine, read_out, read_handle)?;
     write_guest_u64(engine, write_out, write_handle)?;
     state.process.last_error = 0;
-    tracing::debug!(
-        read_handle,
-        write_handle,
-        capacity,
-        inherit,
-        "CreatePipe"
-    );
+    tracing::debug!(read_handle, write_handle, capacity, inherit, "CreatePipe");
     ret_u64(engine, 1, "CreatePipe")
 }
 
@@ -670,8 +667,7 @@ pub(crate) fn handle_anonymous_pipe_write(
             ret_u64(ctx.engine, 1, "WriteFile")
         }
         None if end.pipe.is_peer_closed(end.direction) => {
-            ctx.last_error()
-                .set_process_last_error(ERROR_BROKEN_PIPE);
+            ctx.last_error().set_process_last_error(ERROR_BROKEN_PIPE);
             ret_u64(ctx.engine, 0, "WriteFile")
         }
         // Full ring: wait for the reader to drain, then re-enter and write it
@@ -681,10 +677,7 @@ pub(crate) fn handle_anonymous_pipe_write(
 }
 
 /// `CloseHandle` on an anonymous pipe end.
-pub(crate) fn close_anonymous_pipe(
-    state: &mut crate::WinApiState,
-    handle: u64,
-) -> Option<PipeEnd> {
+pub(crate) fn close_anonymous_pipe(state: &mut crate::WinApiState, handle: u64) -> Option<PipeEnd> {
     state.ipc().close_pipe_end(handle)
 }
 
@@ -723,12 +716,10 @@ pub(crate) fn startup_info_std_handles(
     if startup_info_va == 0 {
         return Ok(None);
     }
-    let Ok(info) =
-        crate::guest_memory::read_typed_copy::<crate::guest_layout::StartupInfo>(
-            engine,
-            startup_info_va,
-        )
-    else {
+    let Ok(info) = crate::guest_memory::read_typed_copy::<crate::guest_layout::StartupInfo>(
+        engine,
+        startup_info_va,
+    ) else {
         return Ok(None);
     };
     if (info.dw_flags & STARTF_USESTDHANDLES) == 0 {

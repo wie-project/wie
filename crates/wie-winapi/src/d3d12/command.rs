@@ -64,6 +64,13 @@ use super::replay::{Replay, snapshot};
 
 /// `D3D12_COMMAND_LIST_TYPE_DIRECT`.
 pub(crate) const LIST_TYPE_DIRECT: u32 = 0;
+/// `D3D12_COMMAND_LIST_TYPE_BUNDLE`.
+///
+/// A bundle records like any other list and is executed by
+/// `ID3D12GraphicsCommandList::ExecuteBundle` from a direct list (or from another
+/// bundle) rather than by the queue: `ExecuteCommandLists` refuses one, because a
+/// bundle carries no render-pass boundary of its own.
+pub(crate) const LIST_TYPE_BUNDLE: u32 = 3;
 
 /// Guest bytes of `D3D12_COMMAND_QUEUE_DESC`: `Type`, `Priority`, `Flags`,
 /// `NodeMask`.
@@ -226,16 +233,22 @@ pub(crate) enum RecordedCommand {
         /// Source resource object.
         source: u64,
     },
-    /// `BeginQuery` / `EndQuery` / `ResolveQueryData`, recorded for trace only.
+    /// `BeginQuery` / `EndQuery` / `ResolveQueryData`.
     Query {
         /// Which verb it was.
         verb: QueryVerb,
         /// The query heap object.
         heap: u64,
-        /// The query type.
+        /// `D3D12_QUERY_TYPE`.
         kind: u32,
-        /// The index inside the heap.
+        /// The first index inside the heap.
         index: u32,
+        /// `ResolveQueryData`'s query count (0 for a begin or an end).
+        count: u32,
+        /// `ResolveQueryData`'s destination buffer object, or 0.
+        dest: u64,
+        /// `ResolveQueryData`'s byte offset inside the destination.
+        dest_offset: u64,
     },
     /// `ExecuteBundle`.
     ExecuteBundle {
@@ -538,7 +551,32 @@ fn write_bytes_command(
     crate::guest_memory::write_bytes(engine, address, bytes)
 }
 
+/// One `ResolveQueryData` a submission carries.
+///
+/// Applied after the submission completes rather than while it records: an
+/// occlusion query's answer only exists once the GPU has counted it, and the
+/// destination is a readback buffer a guest maps *after* `ExecuteCommandLists`
+/// returns.
+pub(crate) struct ResolveRequest {
+    /// The query heap the results come from.
+    pub(crate) heap: u64,
+    /// `D3D12_QUERY_TYPE` of the results.
+    pub(crate) kind: u32,
+    /// The first index resolved.
+    pub(crate) index: u32,
+    /// How many results to copy.
+    pub(crate) count: u32,
+    /// The destination buffer object.
+    pub(crate) dest: u64,
+    /// The byte offset inside the destination.
+    pub(crate) dest_offset: u64,
+}
+
 /// `ExecuteCommandLists`: lower every recorded list into one Metal submission.
+///
+/// A bundle in the array is dropped with a log rather than executed: D3D12 only
+/// runs a bundle through `ExecuteBundle`, and running one here would replay a
+/// stream that was recorded against another list's state.
 fn execute_command_lists(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let count = arg(&mut *ctx.engine, 1)?;
     let lists = arg(&mut *ctx.engine, 2)?;
@@ -556,32 +594,166 @@ fn execute_command_lists(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
             objects.push(object);
         }
     }
-    let Some(gpu) = crate::gpu::shared_gpu() else {
-        // No Metal device: recording already validated everything a guest can
-        // observe, so executing is a no-op rather than a failure.
-        return ctx.finish(S_OK);
-    };
-    let command_buffer = match gpu.queue().command_buffer() {
-        Ok(buffer) => buffer,
-        Err(error) => {
-            tracing::debug!(target: "wied3d12", %error, "command buffer creation failed");
-            return ctx.finish(E_FAIL);
-        }
-    };
+    let mut recorded = Vec::with_capacity(objects.len());
+    let mut resolves = Vec::new();
+    let mut occlusion_heaps: Vec<u64> = Vec::new();
     for object in objects {
+        let kind = match ctx.state.d3d12().payload(object) {
+            Some(ObjectPayload::CommandList(list)) => list.kind,
+            _ => continue,
+        };
+        if kind == LIST_TYPE_BUNDLE {
+            tracing::debug!(
+                target: "wied3d12",
+                "a bundle in ExecuteCommandLists is dropped: only ExecuteBundle runs one"
+            );
+            continue;
+        }
         let Some((commands, list)) = snapshot(ctx.state.d3d12(), object) else {
             continue;
         };
-        let mut replay = Replay::new(ctx.state.d3d12(), &command_buffer, list);
         for command in &commands {
-            replay.step(command);
+            match command {
+                RecordedCommand::Query {
+                    verb: QueryVerb::Resolve,
+                    heap,
+                    kind,
+                    index,
+                    count,
+                    dest,
+                    dest_offset,
+                } => resolves.push(ResolveRequest {
+                    heap: *heap,
+                    kind: *kind,
+                    index: *index,
+                    count: *count,
+                    dest: *dest,
+                    dest_offset: *dest_offset,
+                }),
+                RecordedCommand::Query {
+                    verb: QueryVerb::End,
+                    heap,
+                    kind,
+                    ..
+                } if is_occlusion_type(*kind) && !occlusion_heaps.contains(heap) => {
+                    occlusion_heaps.push(*heap);
+                }
+                _ => {}
+            }
         }
-        replay.close();
+        recorded.push((commands, list));
     }
-    let committed = command_buffer.commit();
-    if let Some(error) = committed.error() {
-        tracing::debug!(target: "wied3d12", %error, "command buffer finished with an error");
-        return ctx.finish(E_FAIL);
+    if let Some(gpu) = crate::gpu::shared_gpu() {
+        let command_buffer = match gpu.queue().command_buffer() {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                tracing::debug!(target: "wied3d12", %error, "command buffer creation failed");
+                return ctx.finish(E_FAIL);
+            }
+        };
+        for (commands, list) in &recorded {
+            let mut replay = Replay::new(ctx.state.d3d12(), &command_buffer, list.clone());
+            for command in commands {
+                replay.step(command);
+            }
+            replay.close();
+        }
+        let committed = command_buffer.commit();
+        // Metal publishes a visibility counter when the pass that counted it
+        // finishes, so the readback below needs the submission to complete. That
+        // is a bound the GPU does reach; the alternative is a guest reading a
+        // counter nobody has written yet.
+        if !occlusion_heaps.is_empty() {
+            let _status = committed.wait_until_completed();
+        }
+        if let Some(error) = committed.error() {
+            tracing::debug!(target: "wied3d12", %error, "command buffer finished with an error");
+            return ctx.finish(E_FAIL);
+        }
+        read_visibility_counters(ctx, &occlusion_heaps);
     }
+    apply_resolves(ctx, &resolves)?;
     ctx.finish(S_OK)
+}
+
+/// Whether `kind` is one of the two query types an occlusion heap counts.
+pub(crate) const fn is_occlusion_type(kind: u32) -> bool {
+    matches!(
+        kind,
+        crate::d3d12::pso::QUERY_TYPE_OCCLUSION | crate::d3d12::pso::QUERY_TYPE_BINARY_OCCLUSION
+    )
+}
+
+/// Take the samples Metal counted into the slots of every heap named.
+fn read_visibility_counters(ctx: &mut HandlerContext<'_>, heaps: &[u64]) {
+    for heap in heaps {
+        let values = match ctx.state.d3d12().query_heap(*heap) {
+            Some(record) => match record.visibility() {
+                Some(buffer) => {
+                    let mut bytes =
+                        vec![
+                            0_u8;
+                            usize::try_from(record.count()).unwrap_or(0).saturating_mul(
+                                usize::try_from(safe_metal::query::VISIBILITY_SLOT_LEN)
+                                    .unwrap_or(8)
+                            )
+                        ];
+                    match buffer.read_bytes(0, &mut bytes) {
+                        Ok(()) => bytes
+                            .as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|word| u64::from_le_bytes(*word))
+                            .collect::<Vec<u64>>(),
+                        Err(error) => {
+                            tracing::debug!(target: "wied3d12", %error, "visibility readback failed");
+                            continue;
+                        }
+                    }
+                }
+                None => continue,
+            },
+            None => continue,
+        };
+        if let Some(record) = ctx.state.d3d12().query_heap_mut(*heap) {
+            record.absorb_visibility(&values);
+        }
+    }
+}
+
+/// Copy every recorded `ResolveQueryData` into its destination buffer.
+fn apply_resolves(ctx: &mut HandlerContext<'_>, resolves: &[ResolveRequest]) -> Result<()> {
+    for request in resolves {
+        let Some(heap) = ctx.state.d3d12().query_heap(request.heap) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        for offset in 0..request.count {
+            let index = request.index.saturating_add(offset);
+            match heap.resolved_bytes(index, request.kind) {
+                Some(result) => bytes.extend_from_slice(&result),
+                None => break,
+            }
+        }
+        if bytes.is_empty() {
+            continue;
+        }
+        let written = match ctx.state.d3d12().payload_mut(request.dest) {
+            Some(ObjectPayload::Resource(record)) => {
+                crate::d3d12::heap::write_buffer_bytes(record, request.dest_offset, &bytes)
+            }
+            _ => false,
+        };
+        if !written {
+            tracing::debug!(
+                target: "wied3d12",
+                heap = request.heap,
+                dest = request.dest,
+                offset = request.dest_offset,
+                bytes = bytes.len(),
+                "query resolve destination cannot hold the results"
+            );
+        }
+    }
+    Ok(())
 }

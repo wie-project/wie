@@ -466,14 +466,19 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_seeds_only_the_profile_folders() {
+    fn missing_file_seeds_only_the_fresh_profile_defaults() {
         let root = std::env::temp_dir().join("wie_registry_test_missing");
         std::fs::remove_dir_all(&root).ok();
         let mut store = RegistryState::default();
         store.ensure_loaded(Some(&root));
         // A missing hive file is not an error: the bottle starts with the
-        // profile folders a fresh Windows profile has, and nothing else.
-        assert_eq!(store.values.len(), 1);
+        // profile folders and system metadata a fresh Windows install has,
+        // and nothing else.
+        let mut keys: Vec<&str> = store.values.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut expected = [USER_SHELL_FOLDERS, NT_CURRENT_VERSION, CPU_DESCRIPTION_KEY];
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
         let folders = store
             .values
             .get(USER_SHELL_FOLDERS)

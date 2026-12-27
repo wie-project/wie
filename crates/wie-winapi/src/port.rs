@@ -267,8 +267,8 @@ pub use crate::console::{
 };
 pub use crate::exception::{RuntimeFunction, install_image_unwind_table, parse_pdata};
 pub use crate::gdi32::enumerate::advance_enumeration;
-pub use crate::ipc::InheritedHandle;
 pub use crate::host_facts::prefetch_host_facts;
+pub use crate::ipc::InheritedHandle;
 pub use crate::kernel32::ERROR_INVALID_HANDLE;
 pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tick_count_32};
 pub use crate::kernel32::complete_init_once;

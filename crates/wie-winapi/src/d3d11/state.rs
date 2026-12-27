@@ -157,11 +157,23 @@ impl ResourceRecord {
         })
     }
 
+    /// Samples per texel: `SampleDesc.Count` for a multisample texture, else 1.
+    pub(crate) fn samples(&self) -> u32 {
+        if self.kind == ResourceKind::Buffer {
+            1
+        } else {
+            self.sample_count.max(1)
+        }
+    }
+
     /// Width of one mip row in bytes, at `mip`.
+    ///
+    /// A multisample row holds every sample of every texel, in texel order, which
+    /// is the layout [`Self::subresource_len`] and the resolve both assume.
     pub(crate) fn row_pitch(&self, mip: u32) -> u32 {
         let width = (self.width >> mip.min(31)).max(1);
         let texel = Self::bytes_per_pixel(self.format).unwrap_or(4);
-        width.saturating_mul(texel)
+        width.saturating_mul(texel).saturating_mul(self.samples())
     }
 
     /// Row pitch a `Map` reports: a buffer's pitch is its whole byte width, a
@@ -710,6 +722,21 @@ pub(crate) enum Command {
     GenerateMips {
         /// The shader resource view to build the chain for.
         view: u64,
+    },
+    /// `ResolveSubresource`.
+    ///
+    /// The CPU mirror is already resolved when this is recorded; the command is
+    /// what makes Metal resolve the *GPU* copy, which is the one a draw of a
+    /// multisampled target wrote.
+    ResolveSubresource {
+        /// The single-sample destination resource.
+        dest: u64,
+        /// The destination subresource.
+        dest_subresource: u32,
+        /// The multisampled source resource.
+        source: u64,
+        /// The source subresource.
+        source_subresource: u32,
     },
 }
 

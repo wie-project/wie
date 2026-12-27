@@ -57,9 +57,7 @@ pub(crate) fn dispatch<H: HostBridge>(
     // with an answer.
     let runtime = match args.first() {
         Some(ClrValue::ObjectRef(id)) => vm.object_type_name(*id).ok(),
-        Some(ClrValue::Struct { type_id, .. }) => {
-            vm.types.name_of(*type_id).map(str::to_owned)
-        }
+        Some(ClrValue::Struct { type_id, .. }) => vm.types.name_of(*type_id).map(str::to_owned),
         _ => None,
     };
     if let Some(runtime) = runtime
@@ -114,10 +112,11 @@ fn dispatch_typed<H: HostBridge>(
         "System.Object" => objects::object(vm, site, args)?,
         "System.String" => strings::string(vm, site, args)?,
         "System.Text.StringBuilder" => strings::string_builder(vm, site, args)?,
-        "System.Text.Encoding" | "System.Text.UTF8Encoding" | "System.Text.UnicodeEncoding"
-        | "System.Text.ASCIIEncoding" | "System.Text.UTF32Encoding" => {
-            strings::encoding(vm, site, args)?
-        }
+        "System.Text.Encoding"
+        | "System.Text.UTF8Encoding"
+        | "System.Text.UnicodeEncoding"
+        | "System.Text.ASCIIEncoding"
+        | "System.Text.UTF32Encoding" => strings::encoding(vm, site, args)?,
         "System.Array" => arrays::array(vm, site, args)?,
         // A collection's enumerator is a nested struct type: `List`1+Enumerator`.
         name if name.ends_with("+Enumerator") || name.ends_with("Enumerator") => {
@@ -148,7 +147,9 @@ fn dispatch_typed<H: HostBridge>(
         }
         "System.Type" => objects::type_object(vm, site, args)?,
         "System.Activator" => objects::activator(vm, site, args)?,
-        "System.Runtime.CompilerServices.RuntimeHelpers" => objects::runtime_helpers(vm, site, args)?,
+        "System.Runtime.CompilerServices.RuntimeHelpers" => {
+            objects::runtime_helpers(vm, site, args)?
+        }
         "System.GC" => objects::gc(vm, site, args)?,
         "System.MemoryExtensions" => None,
         "System.Delegate" | "System.MulticastDelegate" => objects::delegate(vm, site, args)?,
@@ -187,9 +188,10 @@ pub(crate) fn construct<H: HostBridge>(
         && vm.is_delegate_type(type_id)
     {
         let target = args.first().and_then(ClrValue::as_object);
-        let method = args.get(1).and_then(method_pointer).ok_or_else(|| {
-            ClrError::type_error("a delegate constructor needs a method pointer")
-        })?;
+        let method = args
+            .get(1)
+            .and_then(method_pointer)
+            .ok_or_else(|| ClrError::type_error("a delegate constructor needs a method pointer"))?;
         return vm.create_delegate(type_id, target, method).map(Some);
     }
     let base = base_name(&site.type_name);
@@ -205,8 +207,7 @@ pub(crate) fn construct<H: HostBridge>(
                 .and_then(|id| vm.string_value(id))
                 .unwrap_or_default()
                 .to_owned();
-            vm.heap_mut()
-                .allocate(ClrObject::StringBuilder(initial))
+            vm.heap_mut().allocate(ClrObject::StringBuilder(initial))
         }
         "System.IO.MemoryStream" => vm.heap_mut().allocate(ClrObject::Buffer {
             bytes: Vec::new(),
@@ -219,9 +220,12 @@ pub(crate) fn construct<H: HostBridge>(
                 .and_then(|id| vm.string_value(id))
                 .unwrap_or_default()
                 .to_owned();
-            let text = vm.host_mut().read_file(&path).map_or_else(String::new, |bytes| {
-                String::from_utf8_lossy(&bytes).into_owned()
-            });
+            let text = vm
+                .host_mut()
+                .read_file(&path)
+                .map_or_else(String::new, |bytes| {
+                    String::from_utf8_lossy(&bytes).into_owned()
+                });
             vm.heap_mut().allocate(ClrObject::TextReader {
                 path,
                 text,
@@ -235,28 +239,36 @@ pub(crate) fn construct<H: HostBridge>(
                 .and_then(|id| vm.string_value(id))
                 .unwrap_or_default()
                 .to_owned();
-            vm.heap_mut()
-                .allocate(ClrObject::TextWriter { path, text: String::new() })
+            vm.heap_mut().allocate(ClrObject::TextWriter {
+                path,
+                text: String::new(),
+            })
         }
         "System.Collections.Generic.List`1"
         | "System.Collections.Generic.Queue`1"
         | "System.Collections.Generic.Stack`1"
         | "System.Collections.Generic.LinkedList`1" => {
-            let type_id = site.type_id.unwrap_or_else(|| vm.type_id_for(&site.type_name));
+            let type_id = site
+                .type_id
+                .unwrap_or_else(|| vm.type_id_for(&site.type_name));
             vm.heap_mut().allocate(ClrObject::Sequence {
                 type_id,
                 items: Vec::new(),
             })
         }
         "System.Collections.Generic.HashSet`1" => {
-            let type_id = site.type_id.unwrap_or_else(|| vm.type_id_for(&site.type_name));
+            let type_id = site
+                .type_id
+                .unwrap_or_else(|| vm.type_id_for(&site.type_name));
             vm.heap_mut().allocate(ClrObject::Set {
                 type_id,
                 items: Vec::new(),
             })
         }
         "System.Collections.Generic.Dictionary`2" => {
-            let type_id = site.type_id.unwrap_or_else(|| vm.type_id_for(&site.type_name));
+            let type_id = site
+                .type_id
+                .unwrap_or_else(|| vm.type_id_for(&site.type_name));
             vm.heap_mut().allocate(ClrObject::Map {
                 type_id,
                 entries: Vec::new(),
@@ -323,7 +335,11 @@ pub(crate) fn object_at(args: &[ClrValue], index: usize) -> Option<GcId> {
 }
 
 /// The text of the string argument at `index`.
-pub(crate) fn string_at<H: HostBridge>(vm: &ClrVm<H>, args: &[ClrValue], index: usize) -> Option<String> {
+pub(crate) fn string_at<H: HostBridge>(
+    vm: &ClrVm<H>,
+    args: &[ClrValue],
+    index: usize,
+) -> Option<String> {
     object_at(args, index)
         .and_then(|id| vm.string_value(id))
         .map(str::to_owned)
@@ -358,10 +374,7 @@ pub(crate) fn pointed<H: HostBridge>(vm: &mut ClrVm<H>, value: &ClrValue) -> Clr
 }
 
 /// The receiver of an intrinsic, read through a managed pointer.
-pub(crate) fn receiver<H: HostBridge>(
-    vm: &mut ClrVm<H>,
-    args: &[ClrValue],
-) -> ClrResult<ClrValue> {
+pub(crate) fn receiver<H: HostBridge>(vm: &mut ClrVm<H>, args: &[ClrValue]) -> ClrResult<ClrValue> {
     match args.first() {
         Some(value) => pointed(vm, value),
         None => Ok(ClrValue::Null),
@@ -370,9 +383,7 @@ pub(crate) fn receiver<H: HostBridge>(
 
 pub(crate) fn display<H: HostBridge>(vm: &mut ClrVm<H>, value: &ClrValue) -> String {
     match value {
-        ClrValue::ObjectRef(id) => {
-            intrinsic_text(vm, *id).unwrap_or_else(|| "<object>".to_owned())
-        }
+        ClrValue::ObjectRef(id) => intrinsic_text(vm, *id).unwrap_or_else(|| "<object>".to_owned()),
         ClrValue::Null => String::new(),
         ClrValue::I4(value) => value.to_string(),
         ClrValue::I8(value) => value.to_string(),
@@ -422,11 +433,19 @@ pub(crate) fn intrinsic_text<H: HostBridge>(vm: &mut ClrVm<H>, id: GcId) -> Opti
             .types
             .name_of(type_id)
             .map_or_else(|| "System.Type".to_owned(), str::to_owned),
-        ClrObject::Sequence { items, .. } => format!("System.Collections.Generic.List`1[{}]", items.len()),
-        ClrObject::Set { items, .. } => format!("System.Collections.Generic.HashSet`1[{}]", items.len()),
-        ClrObject::Map { entries, .. } => format!("System.Collections.Generic.Dictionary`2[{}]", entries.len()),
+        ClrObject::Sequence { items, .. } => {
+            format!("System.Collections.Generic.List`1[{}]", items.len())
+        }
+        ClrObject::Set { items, .. } => {
+            format!("System.Collections.Generic.HashSet`1[{}]", items.len())
+        }
+        ClrObject::Map { entries, .. } => {
+            format!("System.Collections.Generic.Dictionary`2[{}]", entries.len())
+        }
         ClrObject::Buffer { bytes, .. } => format!("System.IO.MemoryStream[{}]", bytes.len()),
-        ClrObject::TextWriter { .. } | ClrObject::TextReader { .. } => "System.IO.Stream".to_owned(),
+        ClrObject::TextWriter { .. } | ClrObject::TextReader { .. } => {
+            "System.IO.Stream".to_owned()
+        }
         ClrObject::Instance { type_id, fields } => exception_message(vm, type_id, &fields),
     })
 }

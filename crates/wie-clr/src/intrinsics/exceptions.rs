@@ -47,9 +47,7 @@ pub(crate) fn exception<H: HostBridge>(
             ClrValue::ObjectRef(id)
         }
         "get_InnerException" => fields.get(INNER).cloned().unwrap_or(ClrValue::Null),
-        "get_HResult" | "get_ErrorCode" => {
-            fields.get(HRESULT).cloned().unwrap_or(ClrValue::I4(0))
-        }
+        "get_HResult" | "get_ErrorCode" => fields.get(HRESULT).cloned().unwrap_or(ClrValue::I4(0)),
         "set_HResult" | "set_Source" | "set_HelpLink" | "set_StackTrace" => ClrValue::Null,
         "get_Source" | "get_HelpLink" => ClrValue::ObjectRef(vm.allocate_string(String::new())),
         "get_StackTrace" => fields
@@ -112,11 +110,6 @@ pub(crate) fn construct<H: HostBridge>(
     };
     vm.heap_mut().allocate(ClrObject::Instance {
         type_id,
-        fields: vec![
-            message,
-            inner,
-            ClrValue::I4(-2_147_024_676),
-            ClrValue::Null,
-        ],
+        fields: vec![message, inner, ClrValue::I4(-2_147_024_676), ClrValue::Null],
     })
 }

@@ -42,6 +42,7 @@ mod effects;
 mod factory;
 mod geometry;
 mod gpu_backend;
+mod mesh;
 mod path;
 mod prim;
 mod render_target;
@@ -69,7 +70,7 @@ use brush::BrushRecord;
 use effects::EffectRecord;
 use factory::{DeviceRecord, FactoryRecord};
 use geometry::{GeometryRecord, SinkRecord};
-use render_target::RenderTargetRecord;
+use render_target::{DIP_BASELINE_DPI, RenderTargetRecord};
 use tessellate::StrokeStyleRecord;
 
 // ── HRESULTs ───────────────────────────────────────────────────────────────
@@ -148,6 +149,12 @@ pub(crate) const IFACE_DEVICE_CONTEXT: u16 = EXT_COM_D2D1_BASE + 24;
 pub(crate) const IFACE_EFFECT: u16 = EXT_COM_D2D1_BASE + 25;
 /// `ID2D1Image`.
 pub(crate) const IFACE_IMAGE: u16 = EXT_COM_D2D1_BASE + 26;
+/// `ID2D1Mesh`.
+pub(crate) const IFACE_MESH: u16 = EXT_COM_D2D1_BASE + 28;
+/// `ID2D1TessellationSink`.
+pub(crate) const IFACE_TESSELLATION_SINK: u16 = EXT_COM_D2D1_BASE + 29;
+/// `ID2D1Multithread` — the guard `QueryInterface` off `ID2D1Factory`.
+pub(crate) const IFACE_MULTITHREAD: u16 = EXT_COM_D2D1_BASE + 30;
 
 // ── vtable lengths (`IUnknown` included) ───────────────────────────────────
 //
@@ -184,6 +191,9 @@ pub(crate) const BITMAP_RENDER_TARGET_SLOTS: u8 = 58;
 pub(crate) const DEVICE_CONTEXT_SLOTS: u8 = 88;
 pub(crate) const EFFECT_SLOTS: u8 = 19;
 pub(crate) const IMAGE_SLOTS: u8 = 4;
+pub(crate) const MESH_SLOTS: u8 = 4;
+pub(crate) const TESSELLATION_SINK_SLOTS: u8 = 5;
+pub(crate) const MULTITHREAD_SLOTS: u8 = 6;
 
 /// The vtable length one interface id allocates.
 #[must_use]
@@ -216,6 +226,9 @@ pub(crate) const fn slots_for(iface: u16) -> u8 {
         IFACE_DEVICE_CONTEXT => DEVICE_CONTEXT_SLOTS,
         IFACE_EFFECT => EFFECT_SLOTS,
         IFACE_IMAGE => IMAGE_SLOTS,
+        IFACE_MESH => MESH_SLOTS,
+        IFACE_TESSELLATION_SINK => TESSELLATION_SINK_SLOTS,
+        IFACE_MULTITHREAD => MULTITHREAD_SLOTS,
         IFACE_GEOMETRY => 0,
         _ => 0,
     }
@@ -244,6 +257,9 @@ pub(crate) enum D2DObject {
     RenderTarget(Box<RenderTargetRecord>),
     Effect(Box<EffectRecord>),
     Image(effects::ImageRecord),
+    Mesh(mesh::MeshRecord),
+    TessellationSink(mesh::TessellationSinkRecord),
+    Multithread,
 }
 
 impl D2DObject {
@@ -262,6 +278,9 @@ impl D2DObject {
             Self::RenderTarget(record) => record.iface(),
             Self::Effect(_) => IFACE_EFFECT,
             Self::Image(_) => IFACE_IMAGE,
+            Self::Mesh(_) => IFACE_MESH,
+            Self::TessellationSink(_) => IFACE_TESSELLATION_SINK,
+            Self::Multithread => IFACE_MULTITHREAD,
         }
     }
 }
@@ -445,6 +464,41 @@ pub(crate) fn alloc_object(
     Ok(address)
 }
 
+/// An offscreen `ID2D1RenderTarget` of `width`×`height` pixels, for a host
+/// object that owns the pixels (a DirectComposition surface's update target).
+///
+/// The guest draws into it through the ordinary `ID2D1RenderTarget` slots; its
+/// pixels are collected by [`take_target_pixels`].
+pub(crate) fn create_offscreen_target(
+    ctx: &mut HandlerContext<'_>,
+    width: u32,
+    height: u32,
+) -> Result<u64> {
+    let mut record = RenderTargetRecord::bitmap(width, height, DIP_BASELINE_DPI, DIP_BASELINE_DPI);
+    record.set_in_draw(true);
+    alloc_object(
+        ctx,
+        IFACE_RENDER_TARGET,
+        D2DObject::RenderTarget(Box::new(record)),
+    )
+}
+
+/// Replay `address`'s draw list and hand back its pixels, top-down
+/// `0xAARRGGBB`.
+///
+/// `None` when `address` is not a live render target. The target stays live:
+/// a compositor surface reuses one target across its `BeginDraw`/`EndDraw`
+/// pairs, and only the pixels are copied out.
+pub(crate) fn take_target_pixels(
+    state: &mut crate::WinApiState,
+    address: u64,
+) -> Option<(u32, u32, Vec<u32>)> {
+    let record = state.d2d1().render_target_mut(address)?;
+    record.set_in_draw(false);
+    record.flush();
+    Some((record.width, record.height, record.pixel_snapshot()))
+}
+
 /// `QueryInterface`/`AddRef`/`Release` — the three `IUnknown` slots every
 /// Direct2D interface starts with, answered centrally so no interface handler
 /// repeats them.
@@ -472,11 +526,24 @@ pub(crate) fn dispatch_unknown(
             if answers {
                 crate::guest_memory::write_u64(&mut *ctx.engine, out, this)?;
                 ctx.state.d2d1().add_ref(this);
-                Ok(Some(ctx.finish(S_OK)?))
-            } else {
-                crate::guest_memory::write_u64(&mut *ctx.engine, out, 0)?;
-                Ok(Some(ctx.finish(E_NOINTERFACE)?))
+                return Ok(Some(ctx.finish(S_OK)?));
             }
+            // The one interface reached only by querying: a factory hands back
+            // the process-wide `ID2D1Multithread` guard.
+            let multithread_wanted = iid_of(IFACE_MULTITHREAD).is_some_and(|iid| iid == wanted);
+            if multithread_wanted
+                && own.is_some_and(|iface| iface == IFACE_FACTORY || iface == IFACE_FACTORY1)
+            {
+                let guard = alloc_object(ctx, IFACE_MULTITHREAD, D2DObject::Multithread)?;
+                crate::guest_memory::write_u64(&mut *ctx.engine, out, guard)?;
+                return Ok(Some(ctx.finish(if guard == 0 {
+                    E_OUTOFMEMORY
+                } else {
+                    S_OK
+                })?));
+            }
+            crate::guest_memory::write_u64(&mut *ctx.engine, out, 0)?;
+            Ok(Some(ctx.finish(E_NOINTERFACE)?))
         }
         // 1: AddRef(this)
         1 => {
@@ -528,6 +595,18 @@ pub(crate) const fn iid_of(iface: u16) -> Option<[u8; 16]> {
         IFACE_EFFECT => Some([
             0x1B, 0x64, 0xB6, 0xC9, 0x39, 0xDA, 0x3B, 0x4C, 0x84, 0xC8, 0x8F, 0xF6, 0xEA, 0xE2,
             0xE1, 0xFE,
+        ]),
+        IFACE_MESH => Some([
+            0xC2, 0x06, 0xD9, 0x2C, 0xE2, 0x12, 0xDC, 0x11, 0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0,
+            0x55, 0xF9,
+        ]),
+        IFACE_TESSELLATION_SINK => Some([
+            0xC3, 0x06, 0xD9, 0x2C, 0xE2, 0x12, 0xDC, 0x11, 0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0,
+            0x55, 0xF9,
+        ]),
+        IFACE_MULTITHREAD => Some([
+            0xBC, 0xE7, 0xE6, 0x31, 0xFF, 0xE0, 0x46, 0x4D, 0x8C, 0x64, 0xA0, 0xA8, 0xC4, 0x1F,
+            0xA9, 0xFE,
         ]),
         IFACE_BITMAP => Some([
             0x57, 0x60, 0x29, 0xA2, 0x42, 0xEA, 0x99, 0x40, 0x98, 0x3B, 0x53, 0x9F, 0xB6, 0x50,
@@ -939,6 +1018,9 @@ pub fn dispatch_d2d1(
             | IFACE_BITMAP_RENDER_TARGET
             | IFACE_DEVICE_CONTEXT => render_target::dispatch(ctx, iface, this, slot)?,
             IFACE_EFFECT | IFACE_IMAGE => effects::dispatch(ctx, iface, this, slot)?,
+            IFACE_MESH | IFACE_TESSELLATION_SINK | IFACE_MULTITHREAD => {
+                mesh::dispatch(ctx, iface, this, slot)?
+            }
             _ => return Ok(None),
         };
         return Ok(Some(result));

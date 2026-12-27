@@ -32,62 +32,79 @@ pub(crate) fn path<H: HostBridge>(
                     text = part;
                 } else {
                     let separator = if text.contains('\\') { '\\' } else { '/' };
-                    text = format!("{}{separator}{}", text.trim_end_matches(['\\', '/']), part.trim_start_matches(['\\', '/']));
+                    text = format!(
+                        "{}{separator}{}",
+                        text.trim_end_matches(['\\', '/']),
+                        part.trim_start_matches(['\\', '/'])
+                    );
                 }
             }
             ClrValue::ObjectRef(vm.allocate_string(text))
         }
-        "GetFileName" => ClrValue::ObjectRef(vm.allocate_string(
-            string_at(vm, args, 0)
-                .as_deref()
-                .map(|path| path.rsplit(['\\', '/']).next().unwrap_or("").to_owned())
-                .unwrap_or_default(),
-        )),
-        "GetFileNameWithoutExtension" => ClrValue::ObjectRef(vm.allocate_string(
-            string_at(vm, args, 0)
-                .as_deref()
-                .map(|path| {
-                    let file = path.rsplit(['\\', '/']).next().unwrap_or("");
-                    file.split('.').next().unwrap_or("").to_owned()
-                })
-                .unwrap_or_default(),
-        )),
-        "GetExtension" => ClrValue::ObjectRef(vm.allocate_string(
-            string_at(vm, args, 0)
-                .as_deref()
-                .and_then(|path| path.rsplit(['\\', '/']).next())
-                .and_then(|file| file.rfind('.').map(|index| file[index..].to_owned()))
-                .unwrap_or_default(),
-        )),
-        "GetDirectoryName" => ClrValue::ObjectRef(vm.allocate_string(
-            string_at(vm, args, 0)
-                .as_deref()
-                .map(|path| match path.rfind(['\\', '/']) {
-                    Some(index) => path[..index].to_owned(),
-                    None => String::new(),
-                })
-                .unwrap_or_default(),
-        )),
-        "GetPathRoot" => ClrValue::ObjectRef(vm.allocate_string(
-            string_at(vm, args, 0)
-                .as_deref()
-                .map(|path| match path.find(['\\', '/']) {
-                    Some(index) => path[..=index].to_owned(),
-                    None => String::new(),
-                })
-                .unwrap_or_default(),
-        )),
+        "GetFileName" => ClrValue::ObjectRef(
+            vm.allocate_string(
+                string_at(vm, args, 0)
+                    .as_deref()
+                    .map(|path| path.rsplit(['\\', '/']).next().unwrap_or("").to_owned())
+                    .unwrap_or_default(),
+            ),
+        ),
+        "GetFileNameWithoutExtension" => ClrValue::ObjectRef(
+            vm.allocate_string(
+                string_at(vm, args, 0)
+                    .as_deref()
+                    .map(|path| {
+                        let file = path.rsplit(['\\', '/']).next().unwrap_or("");
+                        file.split('.').next().unwrap_or("").to_owned()
+                    })
+                    .unwrap_or_default(),
+            ),
+        ),
+        "GetExtension" => ClrValue::ObjectRef(
+            vm.allocate_string(
+                string_at(vm, args, 0)
+                    .as_deref()
+                    .and_then(|path| path.rsplit(['\\', '/']).next())
+                    .and_then(|file| file.rfind('.').map(|index| file[index..].to_owned()))
+                    .unwrap_or_default(),
+            ),
+        ),
+        "GetDirectoryName" => ClrValue::ObjectRef(
+            vm.allocate_string(
+                string_at(vm, args, 0)
+                    .as_deref()
+                    .map(|path| match path.rfind(['\\', '/']) {
+                        Some(index) => path[..index].to_owned(),
+                        None => String::new(),
+                    })
+                    .unwrap_or_default(),
+            ),
+        ),
+        "GetPathRoot" => ClrValue::ObjectRef(
+            vm.allocate_string(
+                string_at(vm, args, 0)
+                    .as_deref()
+                    .map(|path| match path.find(['\\', '/']) {
+                        Some(index) => path[..=index].to_owned(),
+                        None => String::new(),
+                    })
+                    .unwrap_or_default(),
+            ),
+        ),
         "GetTempPath" => {
-            let directory = vm.host_mut().current_directory().unwrap_or_else(|| ".".to_owned());
+            let directory = vm
+                .host_mut()
+                .current_directory()
+                .unwrap_or_else(|| ".".to_owned());
             ClrValue::ObjectRef(vm.allocate_string(directory))
         }
         "GetTempFileName" => ClrValue::ObjectRef(vm.allocate_string("wie.tmp")),
-        "GetFullPath" => ClrValue::ObjectRef(vm.allocate_string(
-            string_at(vm, args, 0).unwrap_or_default(),
-        )),
-        "ChangeExtension" => ClrValue::ObjectRef(vm.allocate_string(
-            string_at(vm, args, 0).unwrap_or_default(),
-        )),
+        "GetFullPath" => {
+            ClrValue::ObjectRef(vm.allocate_string(string_at(vm, args, 0).unwrap_or_default()))
+        }
+        "ChangeExtension" => {
+            ClrValue::ObjectRef(vm.allocate_string(string_at(vm, args, 0).unwrap_or_default()))
+        }
         "get_DirectorySeparatorChar" => ClrValue::Char('\\'),
         "get_AltDirectorySeparatorChar" => ClrValue::Char('/'),
         "get_PathSeparator" => ClrValue::Char(';'),
@@ -214,7 +231,9 @@ pub(crate) fn file<H: HostBridge>(
                 let text = vm
                     .host_mut()
                     .read_file(&path)
-                    .map_or_else(String::new, |bytes| String::from_utf8_lossy(&bytes).into_owned());
+                    .map_or_else(String::new, |bytes| {
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    });
                 ClrValue::ObjectRef(vm.heap_mut().allocate(ClrObject::TextReader {
                     path,
                     text,
@@ -245,7 +264,10 @@ pub(crate) fn directory<H: HostBridge>(
             ClrValue::Bool(path.is_empty() || vm.host_mut().current_directory().is_some())
         }
         "GetCurrentDirectory" => {
-            let directory = vm.host_mut().current_directory().unwrap_or_else(|| ".".to_owned());
+            let directory = vm
+                .host_mut()
+                .current_directory()
+                .unwrap_or_else(|| ".".to_owned());
             ClrValue::ObjectRef(vm.allocate_string(directory))
         }
         "SetCurrentDirectory" => ClrValue::Null,
@@ -259,7 +281,10 @@ pub(crate) fn directory<H: HostBridge>(
             }))
         }
         "Delete" | "Move" => ClrValue::Null,
-        "GetFiles" | "GetDirectories" | "GetFileSystemEntries" | "EnumerateFiles"
+        "GetFiles"
+        | "GetDirectories"
+        | "GetFileSystemEntries"
+        | "EnumerateFiles"
         | "EnumerateDirectories" => {
             let element = vm.type_id_by_name("System.String");
             ClrValue::ObjectRef(vm.heap_mut().allocate(ClrObject::Array {
@@ -438,10 +463,12 @@ pub(crate) fn reader<H: HostBridge>(
             ClrValue::I4(next.map_or(-1, i32::from))
         }
         "get_EndOfStream" => ClrValue::Bool(position >= text.len()),
-        "ReadLineAsync" => ClrValue::ObjectRef(match text.get(position..).and_then(|rest| rest.lines().next()) {
-            Some(line) => vm.allocate_string(line),
-            None => vm.allocate_string(String::new()),
-        }),
+        "ReadLineAsync" => ClrValue::ObjectRef(
+            match text.get(position..).and_then(|rest| rest.lines().next()) {
+                Some(line) => vm.allocate_string(line),
+                None => vm.allocate_string(String::new()),
+            },
+        ),
         "Close" | "Dispose" => ClrValue::Null,
         "get_BaseStream" => ClrValue::Null,
         _ => return Ok(None),

@@ -17,6 +17,23 @@
 //! every API keeps its semantics and only the physical location of the bytes
 //! changes.
 //!
+//! # Kernels really run
+//!
+//! `clBuildProgram` translates the program's OpenCL C into the Metal shading
+//! language (`opencl::msl`) and hands the result to Metal's compiler; a kernel
+//! created from a built program is then dispatched by
+//! `clEnqueueNDRangeKernel`/`clEnqueueTask` as a real compute pass
+//! (`opencl::execute`) over those same `Shared` buffers. Because the buffers are
+//! the memory the CPU reads through, `clEnqueueReadBuffer` after a dispatch
+//! returns what the kernel computed — there is no copy back to forget.
+//!
+//! A dispatch binds every argument the kernel's signature declares: `cl_mem`
+//! handles to their `[[buffer(n)]]` slots, scalars and vectors as inline bytes
+//! (an unset scalar reads as zero, like a driver's zeroed argument buffer), and
+//! `__local` arguments as threadgroup memory sized by the `clSetKernelArg` that
+//! passed no value. A pointer argument the guest never set is
+//! `CL_INVALID_KERNEL_ARGS` rather than a kernel reading guest addresses.
+//!
 //! Device queries follow the same split: `CL_DEVICE_NAME`,
 //! `CL_DEVICE_MAX_MEM_ALLOC_SIZE`, the image limits and
 //! `CL_DEVICE_HOST_UNIFIED_MEMORY` report what the Metal device answers when
@@ -40,19 +57,22 @@
 //! - `clEnqueueMapBuffer` stages the region into real guest memory (through the
 //!   process heap) and `clEnqueueUnmapMemObject` copies it back, so a map/write/
 //!   unmap cycle is visible to the next read.
-//! - Events carry a command type, a status, and nanosecond-shaped profiling
-//!   stamps; a user event's `clSetUserEventStatus` failure surfaces as
+//! - Events carry a command type, a status, and nanosecond profiling stamps; a
+//!   dispatch's stamps span the time the compute pass really took. A user
+//!   event's `clSetUserEventStatus` failure surfaces as
 //!   `CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST` from `clWaitForEvents`.
 //!
 //! # What is deliberately not modelled
 //!
-//! - **No kernel execution.** `clEnqueueNDRangeKernel` validates its arguments
-//!   and completes immediately; it does not evaluate the kernel body, so buffer
-//!   contents are unchanged by a dispatch. A guest that reads back a computed
-//!   buffer sees what it wrote. `clBuildProgram` does translate the program's
-//!   kernels to the Metal shading language and hand them to Metal's compiler
-//!   when a device exists, so the source is really compiled; the entry points are
-//!   then available for a later dispatch rather than being run today.
+//! - **No images or samplers inside a kernel.** The translation keeps their
+//!   parameters out of the MSL signature (`msl::ParamKind::Unbound`), because WIE
+//!   binds no textures to a compute kernel, so a kernel that reads an
+//!   `image2d_t` builds and creates but cannot be dispatched.
+//! - **No OpenCL C front end.** The translation is a token rewrite covering the
+//!   vocabulary kernels use — address spaces, work-item builtins, barriers,
+//!   atomics, math builtins, vector types. A construct it cannot map fails
+//!   Metal's compile, which the build log reports, and the program stays built
+//!   (`gate_source` decides that, not the translation).
 //! - **No CL/GL sharing.** The `clCreateFromGL*`, `clEnqueue*GLObjects`,
 //!   `clGetGLObjectInfo`, and `clGetGLTextureInfo` exports report
 //!   `CL_INVALID_GL_OBJECT`: WIE has no CL/GL share group, and returning a
@@ -81,11 +101,22 @@ use crate::guest_string::read_ansi_lossy;
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
+/// Argument binding, the compute-pipeline cache, and the dispatch itself.
+mod execute;
+/// OpenCL C → Metal Shading Language, and the per-kernel argument description a
+/// dispatch binds against.
+mod msl;
+#[cfg(test)]
+mod tests;
+
+use msl::ParamKind;
+
 // ── cl_int error codes ──────────────────────────────────────────────────
 
 const CL_SUCCESS: i32 = 0;
 const CL_DEVICE_NOT_FOUND: i32 = -1;
 const CL_MEM_OBJECT_ALLOCATION_FAILURE: i32 = -4;
+const CL_OUT_OF_RESOURCES: i32 = -5;
 const CL_MEM_COPY_OVERLAP: i32 = -8;
 const CL_BUILD_PROGRAM_FAILURE: i32 = -11;
 const CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST: i32 = -14;
@@ -109,6 +140,7 @@ const CL_KERNEL_ARG_INFO_NOT_AVAILABLE: i32 = -19;
 const CL_INVALID_KERNEL: i32 = -48;
 const CL_INVALID_ARG_INDEX: i32 = -49;
 const CL_INVALID_ARG_SIZE: i32 = -51;
+const CL_INVALID_KERNEL_ARGS: i32 = -52;
 const CL_INVALID_WORK_DIMENSION: i32 = -53;
 const CL_INVALID_WORK_GROUP_SIZE: i32 = -54;
 const CL_INVALID_EVENT: i32 = -58;
@@ -664,20 +696,19 @@ struct CompiledLibrary {
 }
 
 impl CompiledLibrary {
-    /// Translate `source` to the Metal shading language and let Metal compile it.
+    /// Let Metal compile `msl`, the program's translated source.
     ///
     /// Best effort by design: no Metal device, a construct the rewrite cannot
     /// map, and Metal's own rejection all leave the program built and merely
-    /// un-translated.
+    /// without a library.
     #[cfg(target_os = "macos")]
-    fn compile(source: &str) -> Self {
+    fn compile(msl: &str) -> Self {
         use safe_metal::library::{CompileOptions, Library};
 
         let Some(gpu) = crate::gpu::shared_gpu() else {
             return Self::default();
         };
-        let msl = translate_to_msl(source);
-        match Library::from_source(gpu.device(), &msl, &CompileOptions::default()) {
+        match Library::from_source(gpu.device(), msl, &CompileOptions::default()) {
             Ok(library) => Self {
                 msl: Some(std::sync::Arc::new(library)),
             },
@@ -692,7 +723,7 @@ impl CompiledLibrary {
 
     /// Off macOS no MSL can be compiled at all, so there is nothing to try.
     #[cfg(not(target_os = "macos"))]
-    fn compile(_source: &str) -> Self {
+    fn compile(_msl: &str) -> Self {
         Self::default()
     }
 
@@ -715,79 +746,34 @@ impl CompiledLibrary {
     }
 }
 
-/// Rewrite an OpenCL C program into the Metal shading language.
+/// Everything a build produces: the Metal library, the argument description every
+/// dispatch binds against, and the pipelines compiled from it.
 ///
-/// The rewrite is deliberately vocabulary-sized: the address-space and function
-/// qualifiers OpenCL C spells with a leading `__` are the ones MSL names
-/// differently but means the same, so those are the ones translated. Everything
-/// past that — `[[buffer(n)]]` bindings, `barrier`, the `get_*_id` builtins,
-/// vector literal rules — is beyond a text rewrite, and Metal's own diagnostic
-/// (logged when the compile fails) is what says the translation fell short.
-fn translate_to_msl(source: &str) -> String {
-    let mut msl = String::from("#include <metal_stdlib>\nusing namespace metal;\n");
-    for line in source.lines() {
-        msl.push_str(&translate_line(line));
-        msl.push('\n');
-    }
-    msl
+/// The signatures come from [`msl::translate`] on every target, because binding a
+/// kernel's arguments is an OpenCL rule rather than a Metal fact; only the library
+/// and the pipelines need macOS.
+#[derive(Debug, Clone, Default)]
+struct Built {
+    /// The kernels as Metal compiled them, when the build reached a library.
+    library: CompiledLibrary,
+    /// How each kernel's parameters reach Metal, by kernel name.
+    signatures: HashMap<String, Vec<ParamKind>>,
+    /// Compute pipelines Metal compiled, one per kernel, so a program that
+    /// dispatches in a loop compiles each entry point once.
+    #[cfg(target_os = "macos")]
+    pipelines: HashMap<String, execute::Pipeline>,
 }
 
-/// Keyword map for [`translate_to_msl`], longest first so `__kernel` is not
-/// matched as `kernel` inside a longer token.
-const MSL_KEYWORDS: [(&str, &str); 7] = [
-    ("__kernel", "kernel"),
-    ("__global", "device"),
-    ("__local", "threadgroup"),
-    ("__constant", "constant"),
-    ("__private", "thread"),
-    ("__read_only", ""),
-    ("__write_only", ""),
-];
-
-/// Replace whole OpenCL C keywords with their MSL spelling in one source line.
-///
-/// Token-aware rather than `str::replace`, so `my__global_index` keeps its name
-/// and only a keyword standing on its own becomes an address space.
-fn translate_line(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    let mut previous: Option<char> = None;
-    while !rest.is_empty() {
-        let at_token_start = previous.is_none_or(|c| !c.is_alphanumeric() && c != '_');
-        let keyword = MSL_KEYWORDS.iter().copied().find(|(opencl, _)| {
-            at_token_start
-                && rest.starts_with(opencl)
-                && ends_token(rest.get(opencl.len()..).unwrap_or(""))
-        });
-        let Some((opencl, msl)) = keyword else {
-            let Some(ch) = rest.chars().next() else {
-                break;
-            };
-            out.push(ch);
-            previous = Some(ch);
-            rest = rest.get(ch.len_utf8()..).unwrap_or("");
-            continue;
-        };
-        let tail = rest.get(opencl.len()..).unwrap_or("");
-        out.push_str(msl);
-        // A qualifier translated to nothing (`__read_only`) must not leave the
-        // space that followed it behind.
-        rest = if msl.is_empty() {
-            tail.get(tail.len().saturating_sub(tail.trim_start().len())..)
-                .unwrap_or("")
-        } else {
-            tail
-        };
-        previous = msl.chars().next_back().or(previous);
+impl Built {
+    /// Translate and compile, keeping both halves.
+    fn new(source: &str) -> Self {
+        let translation = msl::translate(source);
+        Self {
+            library: CompiledLibrary::compile(&translation.msl),
+            signatures: translation.signatures,
+            ..Self::default()
+        }
     }
-    out
-}
-
-/// Whether `tail` begins at a token boundary, i.e. the keyword ended here.
-fn ends_token(tail: &str) -> bool {
-    tail.chars()
-        .next()
-        .is_none_or(|c| !c.is_alphanumeric() && c != '_')
 }
 
 /// A live `cl_program`: source text plus the last build result.
@@ -802,8 +788,9 @@ struct ProgramRecord {
     /// Kernel names the program declares (`__kernel` scan, or the built-in list
     /// `clCreateProgramWithBuiltInKernels` was given).
     kernels: Vec<String>,
-    /// The kernels as Metal compiled them, when the build reached a library.
-    library: CompiledLibrary,
+    /// What the build produced: the Metal library and each kernel's argument
+    /// description.
+    built: Built,
     refcount: u32,
 }
 
@@ -884,6 +871,21 @@ impl OpenClState {
     fn tick(&mut self) -> u64 {
         self.clock = self.clock.saturating_add(1_000_000);
         self.clock
+    }
+
+    /// The four `clGetEventProfilingInfo` stamps of one command, in the order
+    /// `CL_PROFILING_COMMAND_{QUEUED,SUBMIT,START,END}` requires them.
+    ///
+    /// A synchronous enqueue queues, submits and starts at the same instant, so
+    /// the first three share a stamp and only `END` carries `nanos`. The clock
+    /// then resumes *after* `END`, which keeps every later event's stamps
+    /// monotonic even when a dispatch took longer than the tick.
+    fn event_stamps(&mut self, nanos: u64) -> [u64; 4] {
+        let queued = self.tick();
+        let start = queued.saturating_add(1);
+        let end = start.saturating_add(nanos.max(1));
+        self.clock = self.clock.max(end);
+        [queued, start, start, end]
     }
 
     fn has_context(&self, handle: u64) -> bool {
@@ -1221,12 +1223,22 @@ fn emit_event(
     command_type: u32,
     event_out: u64,
 ) -> Result<()> {
+    emit_event_timed(ctx, queue, command_type, event_out, 0)
+}
+
+/// [`emit_event`] for a command that really took `nanos` on the GPU, so
+/// `clGetEventProfilingInfo` reports the time the work occupied rather than a
+/// shaped constant.
+fn emit_event_timed(
+    ctx: &mut HandlerContext<'_>,
+    queue: u64,
+    command_type: u32,
+    event_out: u64,
+    nanos: u64,
+) -> Result<()> {
     let handle = ctx.state.opencl().alloc_handle();
     let context = ctx.state.opencl().queue_context(queue).unwrap_or(0);
-    let queued = ctx.state.opencl().tick();
-    let submit = ctx.state.opencl().tick();
-    let start = ctx.state.opencl().tick();
-    let end = ctx.state.opencl().tick();
+    let profiling = ctx.state.opencl().event_stamps(nanos);
     ctx.state.opencl().events.insert(
         handle,
         EventRecord {
@@ -1236,7 +1248,7 @@ fn emit_event(
             status: CL_COMPLETE,
             refcount: 1,
             user: false,
-            profiling: [queued, submit, start, end],
+            profiling,
             callbacks: Vec::new(),
         },
     );
@@ -3438,7 +3450,7 @@ fn handle_cl_create_program_with_source(
             build_status: CL_BUILD_NONE,
             build_log: String::new(),
             kernels: Vec::new(),
-            library: CompiledLibrary::default(),
+            built: Built::default(),
             refcount: 1,
         },
     );
@@ -3491,7 +3503,7 @@ fn handle_cl_create_program_with_binary(
             kernels: Vec::new(),
             // A binary program is already compiled: there is nothing to
             // translate, so no library is produced for it here.
-            library: CompiledLibrary::default(),
+            built: Built::default(),
             refcount: 1,
         },
     );
@@ -3529,7 +3541,7 @@ fn handle_cl_create_program_with_builtin_kernels(
             build_status: CL_BUILD_SUCCESS,
             build_log: String::new(),
             kernels,
-            library: CompiledLibrary::default(),
+            built: Built::default(),
             refcount: 1,
         },
     );
@@ -3548,17 +3560,17 @@ fn handle_cl_build_program(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         read_c_string(ctx, options_ptr)?
     };
     let (status, log, kernels) = gate_source(&record.source);
-    let library = if status == CL_BUILD_SUCCESS {
-        CompiledLibrary::compile(&record.source)
+    let built = if status == CL_BUILD_SUCCESS {
+        Built::new(&record.source)
     } else {
-        CompiledLibrary::default()
+        Built::default()
     };
     if let Some(entry) = ctx.state.opencl().programs.get_mut(&program) {
         entry.options = options;
         entry.build_status = status;
         entry.build_log = log;
         entry.kernels = kernels;
-        entry.library = library;
+        entry.built = built;
     }
     // A failed build is CL_BUILD_PROGRAM_FAILURE from clBuildProgram *and* a
     // recorded status/log, so a guest that reads either sees the failure.
@@ -3580,17 +3592,17 @@ fn handle_cl_compile_program(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         read_c_string(ctx, options_ptr)?
     };
     let (status, log, kernels) = gate_source(&record.source);
-    let library = if status == CL_BUILD_SUCCESS {
-        CompiledLibrary::compile(&record.source)
+    let built = if status == CL_BUILD_SUCCESS {
+        Built::new(&record.source)
     } else {
-        CompiledLibrary::default()
+        Built::default()
     };
     if let Some(entry) = ctx.state.opencl().programs.get_mut(&program) {
         entry.options = options;
         entry.build_status = status;
         entry.build_log = log;
         entry.kernels = kernels;
-        entry.library = library;
+        entry.built = built;
     }
     if status == CL_BUILD_SUCCESS {
         return finish_code(ctx, CL_SUCCESS);
@@ -3621,10 +3633,10 @@ fn handle_cl_link_program(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     let (status, log, kernels) = gate_source(&source);
     // The linked program is built by this call, so it is the one place outside
     // `clBuildProgram` where a Metal library can come into existence.
-    let library = if status == CL_BUILD_SUCCESS {
-        CompiledLibrary::compile(&source)
+    let built = if status == CL_BUILD_SUCCESS {
+        Built::new(&source)
     } else {
-        CompiledLibrary::default()
+        Built::default()
     };
     let handle = ctx.state.opencl().alloc_handle();
     ctx.state.opencl().programs.insert(
@@ -3637,7 +3649,7 @@ fn handle_cl_link_program(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
             build_status: status,
             build_log: log,
             kernels,
-            library,
+            built,
             refcount: 1,
         },
     );
@@ -3763,7 +3775,10 @@ fn handle_cl_create_kernel(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     // compiled library, when there is one, only ever adds names — it is Metal's
     // own list of what the program kept, so it cannot invent a kernel either.
     let declared = !record.kernels.is_empty();
-    if declared && !record.kernels.contains(&name) && record.library.declares(&name) != Some(true) {
+    if declared
+        && !record.kernels.contains(&name)
+        && record.built.library.declares(&name) != Some(true)
+    {
         return fail_create(ctx, errcode_ret, CL_INVALID_KERNEL_NAME);
     }
     let handle = ctx.state.opencl().alloc_handle();
@@ -3825,6 +3840,27 @@ fn handle_cl_create_kernels_in_program(
     finish_code(ctx, CL_SUCCESS)
 }
 
+/// Whether argument `index` of `kernel` is declared `__local` in the program's
+/// source.
+///
+/// It is the one argument a guest sizes rather than fills: `clSetKernelArg`
+/// passes the byte count and a null pointer, and the host allocates that much
+/// threadgroup memory for the dispatch.
+fn is_local_argument(state: &OpenClState, kernel: u64, index: usize) -> bool {
+    let Some(record) = state.kernels.get(&kernel) else {
+        return false;
+    };
+    let Some(program) = state.programs.get(&record.program) else {
+        return false;
+    };
+    program
+        .built
+        .signatures
+        .get(&record.name)
+        .and_then(|params| params.get(index))
+        .is_some_and(|kind| *kind == ParamKind::Local)
+}
+
 fn handle_cl_set_kernel_arg(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let kernel = ctx.engine.read_rcx()?;
     let index = ctx.engine.read_rdx()?;
@@ -3836,19 +3872,23 @@ fn handle_cl_set_kernel_arg(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     if index >= MAX_KERNEL_ARGS {
         return finish_code(ctx, CL_INVALID_ARG_INDEX);
     }
-    if size > MAX_KERNEL_ARG_BYTES || (size != 0 && value == 0) {
+    let Ok(slot) = usize::try_from(index) else {
+        return finish_code(ctx, CL_INVALID_ARG_INDEX);
+    };
+    // A `__local` argument is the only one that arrives without a value: its
+    // size is what the dispatch has to reserve. Any other argument with a null
+    // pointer is a size error, which is what the guest hears.
+    let sized_not_filled = value == 0 && is_local_argument(ctx.state.opencl(), kernel, slot);
+    if size > MAX_KERNEL_ARG_BYTES || (size != 0 && value == 0 && !sized_not_filled) {
         return finish_code(ctx, CL_INVALID_ARG_SIZE);
     }
     let Ok(len) = usize::try_from(size) else {
         return finish_code(ctx, CL_INVALID_ARG_SIZE);
     };
     let mut data = vec![0_u8; len];
-    if len > 0 {
+    if len > 0 && value != 0 {
         read_bytes(&mut *ctx.engine, value, &mut data)?;
     }
-    let Ok(slot) = usize::try_from(index) else {
-        return finish_code(ctx, CL_INVALID_ARG_INDEX);
-    };
     if let Some(record) = ctx.state.opencl().kernels.get_mut(&kernel) {
         while record.args.len() <= slot {
             record.args.push(None);
@@ -3989,74 +4029,63 @@ fn check_work_geometry(
     Ok(None)
 }
 
-#[cfg(target_os = "macos")]
-fn dispatch_kernel_on_metal(
-    state: &OpenClState,
-    kernel_handle: u64,
-    global_dims: [u32; 3],
-    local_dims: Option<[u32; 3]>,
-) {
-    use safe_metal::compute::ComputePipeline;
+/// Read a `work_dim`-long `size_t` array — a global or local work size — as the
+/// three dimensions Metal always takes.
+fn read_work_size(ctx: &mut HandlerContext<'_>, address: u64, work_dim: u64) -> Result<[u32; 3]> {
+    let mut size = [1_u32; 3];
+    let dims = usize::try_from(work_dim).unwrap_or(1).clamp(1, 3);
+    for (index, slot) in size.iter_mut().take(dims).enumerate() {
+        let offset = u64::try_from(index)
+            .unwrap_or(0)
+            .saturating_mul(8)
+            .saturating_add(address);
+        let value = read_u64(&mut *ctx.engine, offset)?;
+        *slot = u32::try_from(value).unwrap_or(1).max(1);
+    }
+    Ok(size)
+}
 
-    let Some(gpu) = crate::gpu::shared_gpu() else {
-        return;
-    };
-    let Some(kernel) = state.kernels.get(&kernel_handle) else {
-        return;
-    };
-    let Some(program) = state.programs.get(&kernel.program) else {
-        return;
-    };
-    let Some(lib) = &program.library.msl else {
-        return;
-    };
-    let Ok(func) = lib.function(&kernel.name) else {
-        return;
-    };
-    let Ok(pipeline) = ComputePipeline::new(gpu.device(), &func) else {
-        return;
-    };
-    let Ok(cmd) = gpu.queue().command_buffer() else {
-        return;
-    };
-    let Ok(mut enc) = cmd.compute_encoder() else {
-        return;
-    };
-    enc.set_pipeline(&pipeline);
-    for (idx, maybe_arg) in kernel.args.iter().enumerate() {
-        let Some(raw) = maybe_arg else {
-            continue;
+/// Run `kernel` over the grid and record the event, or report why it cannot run.
+///
+/// The arguments are bound before the dispatch, so a kernel whose pointer
+/// argument the guest never set is `CL_INVALID_KERNEL_ARGS` — the code a real
+/// driver returns — rather than a kernel reading whatever the last dispatch left
+/// in the slot. The event's profiling stamps then span the time the compute pass
+/// really took.
+fn dispatch_kernel(
+    ctx: &mut HandlerContext<'_>,
+    queue: u64,
+    kernel: u64,
+    global: [u32; 3],
+    local: Option<[u32; 3]>,
+    command_type: u32,
+    event_out: u64,
+) -> Result<WinApiHandlerResult> {
+    let signature = {
+        let state = ctx.state.opencl();
+        let Some(record) = state.kernels.get(&kernel) else {
+            return finish_code(ctx, CL_INVALID_KERNEL);
         };
-        let slot = idx as u32;
-        if raw.len() == 8 {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(raw);
-            let h = u64::from_le_bytes(b);
-            if let Some(buf_rec) = state.buffers.get(&h)
-                && let BufferStorage::Gpu(mtl_buf) = &buf_rec.data
-            {
-                drop(enc.set_buffer(slot, mtl_buf.as_ref(), buf_rec.parent_offset));
-                continue;
-            }
-        }
-        drop(enc.set_bytes(slot, raw));
-    }
-    let max_tpg = pipeline.max_total_threads_per_threadgroup().max(1);
-    let group = local_dims.unwrap_or_else(|| {
-        let gx = global_dims[0].min(max_tpg).max(1);
-        [gx, 1, 1]
-    });
-    if enc
-        .dispatch_threads(
-            (global_dims[0], global_dims[1], global_dims[2]),
-            (group[0], group[1], group[2]),
-        )
-        .is_ok()
-    {
-        enc.end();
-        let committed = cmd.commit();
-        committed.wait_until_completed();
-    }
+        state
+            .programs
+            .get(&record.program)
+            .and_then(|program| program.built.signatures.get(&record.name).cloned())
+            .unwrap_or_default()
+    };
+    let bindings = match execute::bind_arguments(ctx.state.opencl(), kernel, &signature) {
+        Ok(bindings) => bindings,
+        Err(code) => return finish_code(ctx, code),
+    };
+    let nanos = match execute::dispatch(ctx.state.opencl(), kernel, &bindings, global, local) {
+        execute::Dispatched::Ran(nanos) => nanos,
+        // No GPU, no library, or a buffer that is not GPU-backed: the enqueue is
+        // accepted and computes nothing, the same fallback a `cl_mem` takes when
+        // it cannot live in GPU memory.
+        execute::Dispatched::Skipped => 0,
+        execute::Dispatched::Failed => return finish_code(ctx, CL_OUT_OF_RESOURCES),
+    };
+    emit_event_timed(ctx, queue, command_type, event_out, nanos)?;
+    finish_code(ctx, CL_SUCCESS)
 }
 
 fn handle_cl_enqueue_ndrange_kernel(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -4080,34 +4109,23 @@ fn handle_cl_enqueue_ndrange_kernel(ctx: &mut HandlerContext<'_>) -> Result<WinA
     if let Some(code) = check_wait_list(ctx, num_events, wait_list)? {
         return finish_code(ctx, code);
     }
-    #[cfg(target_os = "macos")]
-    {
-        let dims = (work_dim as usize).min(3);
-        let mut g = [1u32; 3];
-        for (i, slot) in g.iter_mut().take(dims).enumerate() {
-            let v = read_u64(
-                &mut *ctx.engine,
-                global_work_size.saturating_add((i * 8) as u64),
-            )?;
-            *slot = u32::try_from(v).unwrap_or(1).max(1);
-        }
-        let local = if local_work_size != 0 {
-            let mut l = [1u32; 3];
-            for (i, slot) in l.iter_mut().take(dims).enumerate() {
-                let v = read_u64(
-                    &mut *ctx.engine,
-                    local_work_size.saturating_add((i * 8) as u64),
-                )?;
-                *slot = u32::try_from(v).unwrap_or(1).max(1);
-            }
-            Some(l)
-        } else {
-            None
-        };
-        dispatch_kernel_on_metal(ctx.state.opencl(), kernel, g, local);
-    }
-    emit_event(ctx, queue, CL_COMMAND_NDRANGE_KERNEL, event_out)?;
-    finish_code(ctx, CL_SUCCESS)
+    let global = read_work_size(ctx, global_work_size, work_dim)?;
+    // A null local size means "the host chooses": `clEnqueueNDRangeKernel` is
+    // allowed to pick the work-group shape, and the dispatch does.
+    let local = if local_work_size == 0 {
+        None
+    } else {
+        Some(read_work_size(ctx, local_work_size, work_dim)?)
+    };
+    dispatch_kernel(
+        ctx,
+        queue,
+        kernel,
+        global,
+        local,
+        CL_COMMAND_NDRANGE_KERNEL,
+        event_out,
+    )
 }
 
 fn handle_cl_enqueue_task(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -4125,8 +4143,17 @@ fn handle_cl_enqueue_task(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     if let Some(code) = check_wait_list(ctx, num_events, wait_list)? {
         return finish_code(ctx, code);
     }
-    emit_event(ctx, queue, CL_COMMAND_TASK, event_out)?;
-    finish_code(ctx, CL_SUCCESS)
+    // A task is one work-item in one work-group, which is exactly what
+    // `clEnqueueNDRangeKernel` would run for a 1×1×1 grid.
+    dispatch_kernel(
+        ctx,
+        queue,
+        kernel,
+        [1, 1, 1],
+        Some([1, 1, 1]),
+        CL_COMMAND_TASK,
+        event_out,
+    )
 }
 
 fn handle_cl_enqueue_native_kernel(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -4579,93 +4606,4 @@ fn handle_cl_get_gl_object_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 
 fn handle_cl_get_gl_texture_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     handle_cl_get_gl_object_info(ctx)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// These exercise whichever backing store this host has: on macOS with Metal
-    /// that is real GPU memory, everywhere else the `Vec<u8>` fallback, and the
-    /// assertions are the ones both must satisfy.
-
-    #[test]
-    fn a_new_buffer_reads_back_zeros() {
-        let storage = BufferStorage::allocate(64, None);
-        assert_eq!(storage.len(), 64);
-        assert_eq!(storage.read_range(0, 64), Some(vec![0_u8; 64]));
-    }
-
-    /// The backing store is the GPU wherever the host has one. Skipped rather than
-    /// faked on a host without Metal, which is exactly the fallback the tests
-    /// above already cover.
-    #[test]
-    fn buffers_live_in_gpu_memory_when_there_is_a_device() {
-        if crate::gpu::shared_gpu().is_none() {
-            return;
-        }
-        let storage = BufferStorage::allocate(256, None);
-        #[cfg(target_os = "macos")]
-        assert!(
-            matches!(storage, BufferStorage::Gpu(_)),
-            "a host with a Metal device must back buffers with GPU memory"
-        );
-    }
-
-    #[test]
-    fn a_buffer_round_trips_a_range() {
-        let mut storage = BufferStorage::allocate(64, None);
-        assert!(storage.write_range(8, &[1, 2, 3, 4]));
-        assert_eq!(storage.read_range(8, 12), Some(vec![1, 2, 3, 4]));
-        // Ranges past the end are refused, never clamped into the store.
-        assert!(!storage.write_range(62, &[1, 2, 3, 4]));
-        assert_eq!(storage.read_range(60, 72), None);
-    }
-
-    #[test]
-    fn host_bytes_become_the_initial_contents() {
-        let initial = [9_u8, 8, 7, 6];
-        let storage = BufferStorage::allocate(4, Some(&initial));
-        assert_eq!(storage.read_range(0, 4), Some(initial.to_vec()));
-    }
-
-    #[test]
-    fn fill_repeats_the_pattern_over_the_range() {
-        let mut storage = BufferStorage::allocate(16, None);
-        assert!(storage.fill_range(4, 8, &[0xAA, 0xBB]));
-        assert_eq!(
-            storage.read_range(0, 16),
-            Some(vec![
-                0, 0, 0, 0, 0xAA, 0xBB, 0xAA, 0xBB, 0xAA, 0xBB, 0xAA, 0xBB, 0, 0, 0, 0
-            ])
-        );
-        // An empty pattern is not a fill.
-        assert!(!storage.fill_range(0, 4, &[]));
-    }
-
-    #[test]
-    fn translate_maps_keywords_and_keeps_identifiers() {
-        assert_eq!(
-            translate_line("__kernel void add(__global float* out) {"),
-            "kernel void add(device float* out) {"
-        );
-        assert_eq!(
-            translate_line("__local int tile[4];"),
-            "threadgroup int tile[4];"
-        );
-        // A keyword inside an identifier belongs to the identifier.
-        assert_eq!(
-            translate_line("int my__global_count;"),
-            "int my__global_count;"
-        );
-        // A qualifier with no MSL spelling leaves no gap behind it.
-        assert_eq!(translate_line("__read_only int x;"), "int x;");
-    }
-
-    #[test]
-    fn translate_prefixes_the_metal_headers() {
-        let msl = translate_to_msl("__kernel void k(__global int* p) {}");
-        assert!(msl.starts_with("#include <metal_stdlib>"));
-        assert!(msl.contains("kernel void k(device int* p)"));
-    }
 }

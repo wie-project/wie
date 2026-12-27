@@ -47,9 +47,9 @@ impl<H: HostBridge> ClrVm<H> {
         let module = self.current_module()?;
         let target = self.resolve_call(module, token_value)?;
         let site = target.site().clone();
-        let type_id = site.type_id.or_else(|| {
-            Some(self.type_id_by_name(site.type_name.clone().as_str()))
-        });
+        let type_id = site
+            .type_id
+            .or_else(|| Some(self.type_id_by_name(site.type_name.clone().as_str())));
         let Some(type_id) = type_id else {
             return Err(Control::Error(ClrError::type_error(
                 "newobj without a declaring type",
@@ -73,7 +73,12 @@ impl<H: HostBridge> ClrVm<H> {
                 ctor_args.extend(args);
                 match target {
                     CallTarget::Method(site) => {
-                        self.push_frame_with(site, ctor_args, false, Some(ReturnAction::CopySlot(slot)))?;
+                        self.push_frame_with(
+                            site,
+                            ctor_args,
+                            false,
+                            Some(ReturnAction::CopySlot(slot)),
+                        )?;
                     }
                     other => {
                         // A struct with only an intrinsic constructor: the
@@ -127,23 +132,19 @@ impl<H: HostBridge> ClrVm<H> {
         let token_value = crate::vm::token(operand)?;
         let module = self.current_module()?;
         let (type_args, method_args) = self.frame_generic_args()?;
-        let element =
-            self.resolve_type_token(module, token_value, &type_args, &method_args)?;
+        let element = self.resolve_type_token(module, token_value, &type_args, &method_args)?;
         let element_type = self.clr_type_of(element)?;
         let length = self.pop()?.to_i8()?;
-        let length = usize::try_from(length)
-            .map_err(|_| Control::Guest(self.allocate_exception(
-                "System.OverflowException",
-                "array length is negative",
-            )))?;
+        let length = usize::try_from(length).map_err(|_| {
+            Control::Guest(
+                self.allocate_exception("System.OverflowException", "array length is negative"),
+            )
+        })?;
         let mut items = Vec::with_capacity(length.min(1 << 16));
         for _ in 0..length {
             items.push(self.default_value(&element_type)?);
         }
-        let id = self.heap.allocate(ClrObject::Array {
-            element,
-            items,
-        });
+        let id = self.heap.allocate(ClrObject::Array { element, items });
         self.push(ClrValue::ObjectRef(id))?;
         Ok(())
     }
@@ -185,12 +186,10 @@ impl<H: HostBridge> ClrVm<H> {
             .types
             .name_of(target)
             .map_or_else(String::new, str::to_owned);
-        Err(Control::Guest(
-            self.allocate_exception(
-                "System.InvalidCastException",
-                &format!("cannot cast an object to {name}"),
-            ),
-        ))
+        Err(Control::Guest(self.allocate_exception(
+            "System.InvalidCastException",
+            &format!("cannot cast an object to {name}"),
+        )))
     }
 
     pub(crate) fn is_instance(&mut self, operand: &Operand) -> Result<(), Control> {
@@ -240,9 +239,10 @@ impl<H: HostBridge> ClrVm<H> {
             ClrValue::ManagedPtr(handle) => self.read_address(handle)?,
             other => other,
         };
-        let id = self
-            .heap
-            .allocate(ClrObject::Boxed { type_id: target, value: inner });
+        let id = self.heap.allocate(ClrObject::Boxed {
+            type_id: target,
+            value: inner,
+        });
         self.push(ClrValue::ObjectRef(id))?;
         Ok(())
     }
@@ -268,12 +268,10 @@ impl<H: HostBridge> ClrVm<H> {
                     return Ok(());
                 }
             }
-            return Err(Control::Guest(
-                self.allocate_exception(
-                    "System.NullReferenceException",
-                    "unbox of a null reference",
-                ),
-            ));
+            return Err(Control::Guest(self.allocate_exception(
+                "System.NullReferenceException",
+                "unbox of a null reference",
+            )));
         };
         let object = self.heap.get(id)?.clone();
         match object {
@@ -359,11 +357,7 @@ impl<H: HostBridge> ClrVm<H> {
                 let (name, class, signature) = {
                     let metadata = self.metadata(module)?;
                     let member = metadata.member_ref(row)?;
-                    (
-                        member.name.clone(),
-                        member.class,
-                        member.signature.to_vec(),
-                    )
+                    (member.name.clone(), member.class, member.signature.to_vec())
                 };
                 if signature.first().copied() == Some(0x06) {
                     let field = self.resolve_field_ref(module, token_value)?;
@@ -529,7 +523,12 @@ impl<H: HostBridge> ClrVm<H> {
                     });
                 }
                 let runtime = object.type_id().unwrap_or(TypeId(0));
-                eprintln!("DBG ldfld obj kind={} runtime={:?} name={:?}", object.kind_name(), runtime, self.types.name_of(runtime));
+                eprintln!(
+                    "DBG ldfld obj kind={} runtime={:?} name={:?}",
+                    object.kind_name(),
+                    runtime,
+                    self.types.name_of(runtime)
+                );
                 let index = self.field_index_raw(module, row, Some(runtime))?;
                 object
                     .fields()
@@ -549,7 +548,9 @@ impl<H: HostBridge> ClrVm<H> {
                 };
                 let index = self.field_index_raw(module, row, Some(type_id))?;
                 fields.get(index).cloned().ok_or_else(|| {
-                    Control::Error(ClrError::Heap(format!("field {index} is outside the struct")))
+                    Control::Error(ClrError::Heap(format!(
+                        "field {index} is outside the struct"
+                    )))
                 })
             }
             // `ldloc` pushes a struct local as a value, and Roslyn reads its
@@ -557,13 +558,16 @@ impl<H: HostBridge> ClrVm<H> {
             ClrValue::Struct { type_id, fields } => {
                 let index = self.field_index_raw(module, row, Some(type_id))?;
                 fields.get(index).cloned().ok_or_else(|| {
-                    Control::Error(ClrError::Heap(format!("field {index} is outside the struct")))
+                    Control::Error(ClrError::Heap(format!(
+                        "field {index} is outside the struct"
+                    )))
                 })
             }
             ClrValue::ValueType(inner) => self.field_value(module, row, *inner),
-            ClrValue::Null => Err(Control::Guest(
-                self.allocate_exception("System.NullReferenceException", "ldfld on a null reference"),
-            )),
+            ClrValue::Null => Err(Control::Guest(self.allocate_exception(
+                "System.NullReferenceException",
+                "ldfld on a null reference",
+            ))),
             other => Err(Control::Error(ClrError::type_error(format!(
                 "ldfld on a {}",
                 other.type_name()
@@ -618,7 +622,11 @@ impl<H: HostBridge> ClrVm<H> {
             }
             ClrValue::ManagedPtr(handle) => {
                 let container = self.read_address(handle)?;
-                let ClrValue::Struct { type_id, mut fields } = container else {
+                let ClrValue::Struct {
+                    type_id,
+                    mut fields,
+                } = container
+                else {
                     return Err(Control::Error(ClrError::type_error(
                         "stfld through a pointer to a non-struct",
                     )));
@@ -640,7 +648,10 @@ impl<H: HostBridge> ClrVm<H> {
             // A struct pushed by value: the write lands in the copy the IL is
             // holding, which is what the CLI specifies for a non-addressable
             // receiver.
-            ClrValue::Struct { type_id, mut fields } => {
+            ClrValue::Struct {
+                type_id,
+                mut fields,
+            } => {
                 let index = self.field_index_raw(module, field.row, Some(type_id))?;
                 match fields.get_mut(index) {
                     Some(slot) => {
@@ -1062,7 +1073,9 @@ impl<H: HostBridge> ClrVm<H> {
         let size = self.pop_block_size()?;
         let element = self.type_id_by_name("System.Byte");
         let items = vec![ClrValue::I4(0); size];
-        let array = self.heap_mut().allocate(ClrObject::Array { element, items });
+        let array = self
+            .heap_mut()
+            .allocate(ClrObject::Array { element, items });
         let handle = self.address(Addr::Element { array, index: 0 })?;
         self.push(ClrValue::ManagedPtr(handle))?;
         Ok(())
@@ -1071,9 +1084,8 @@ impl<H: HostBridge> ClrVm<H> {
     /// Pop a block size, rejecting the negative values the CLI leaves undefined.
     fn pop_block_size(&mut self) -> Result<usize, Control> {
         let size = self.pop()?.to_i8()?;
-        usize::try_from(size).map_err(|_| {
-            Control::Error(ClrError::cil(format!("block size {size} is negative")))
-        })
+        usize::try_from(size)
+            .map_err(|_| Control::Error(ClrError::cil(format!("block size {size} is negative"))))
     }
 
     /// Pop a managed pointer, naming it in the error when it is not one.
@@ -1161,16 +1173,14 @@ fn bytes_to_cell(bytes: &[u8], template: &ClrValue) -> Option<ClrValue> {
         *slot = *byte;
     }
     match template {
-        ClrValue::I4(_) => Some(ClrValue::I4(i32::from_le_bytes(
-            wide[..4].try_into().ok()?,
-        ))),
+        ClrValue::I4(_) => Some(ClrValue::I4(i32::from_le_bytes(wide[..4].try_into().ok()?))),
         ClrValue::I8(_) => Some(ClrValue::I8(i64::from_le_bytes(wide))),
         ClrValue::R4(_) => Some(ClrValue::R4(f32::from_le_bytes(wide[..4].try_into().ok()?))),
         ClrValue::R8(_) => Some(ClrValue::R8(f64::from_le_bytes(wide))),
         ClrValue::Bool(_) => Some(ClrValue::Bool(wide[0] != 0)),
-        ClrValue::Char(_) => Some(ClrValue::Char(char::from_u32(u32::from(u16::from_le_bytes(
-            wide[..2].try_into().ok()?,
-        )))?)),
+        ClrValue::Char(_) => Some(ClrValue::Char(char::from_u32(u32::from(
+            u16::from_le_bytes(wide[..2].try_into().ok()?),
+        ))?)),
         ClrValue::ManagedPtr(_) => Some(ClrValue::ManagedPtr(u32::from_le_bytes(
             wide[..4].try_into().ok()?,
         ))),
@@ -1232,4 +1242,3 @@ fn denormalize_element(value: ClrValue, opcode: Opcode) -> ClrValue {
         _ => value,
     }
 }
-

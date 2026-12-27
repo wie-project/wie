@@ -110,7 +110,11 @@ impl<H: HostBridge> ClrVm<H> {
 
         if matches!(
             operator,
-            Arith::AddOvf | Arith::AddOvfUn | Arith::SubOvf | Arith::SubOvfUn | Arith::MulOvf
+            Arith::AddOvf
+                | Arith::AddOvfUn
+                | Arith::SubOvf
+                | Arith::SubOvfUn
+                | Arith::MulOvf
                 | Arith::MulOvfUn
         ) {
             return self.arith_overflow(operator, left, right);
@@ -247,7 +251,9 @@ impl<H: HostBridge> ClrVm<H> {
         );
         let wide = matches!(left, ClrValue::I8(_)) || matches!(right, ClrValue::I8(_));
         let mut overflow = || {
-            Control::Guest(self.allocate_exception("System.OverflowException", "arithmetic overflow"))
+            Control::Guest(
+                self.allocate_exception("System.OverflowException", "arithmetic overflow"),
+            )
         };
         if wide {
             let a = left.to_i8()?;
@@ -346,13 +352,19 @@ impl<H: HostBridge> ClrVm<H> {
             u64::from(integral as u32)
         };
         let overflow = |vm: &mut Self| -> Control {
-            Control::Guest(
-                vm.allocate_exception("System.OverflowException", "conversion overflow"),
-            )
+            Control::Guest(vm.allocate_exception("System.OverflowException", "conversion overflow"))
         };
         let converted = match target {
-            ClrType::I1 | ClrType::U1 | ClrType::I2 | ClrType::U2 | ClrType::I4 | ClrType::U4
-            | ClrType::I8 | ClrType::U8 | ClrType::NativeInt | ClrType::NativeUInt => {
+            ClrType::I1
+            | ClrType::U1
+            | ClrType::I2
+            | ClrType::U2
+            | ClrType::I4
+            | ClrType::U4
+            | ClrType::I8
+            | ClrType::U8
+            | ClrType::NativeInt
+            | ClrType::NativeUInt => {
                 let (min, max) = integer_range(&target);
                 let candidate = if unsigned_source {
                     i128::from(as_unsigned)
@@ -580,8 +592,7 @@ impl<H: HostBridge> ClrVm<H> {
                         .type_info(declaring)
                         .map(|info| info.kind == crate::typesystem::TypeKind::Interface)
                         .unwrap_or(false)
-                    && let Some(handle) =
-                        self.interface_target(constrained_id, declaring, &key)?
+                    && let Some(handle) = self.interface_target(constrained_id, declaring, &key)?
                 {
                     return self
                         .site_for_override(handle, constrained_id, site.method_args.clone())
@@ -775,10 +786,10 @@ impl<H: HostBridge> ClrVm<H> {
 
 /// The module a call site's tokens belong to.
 fn site_module<H: HostBridge>(site: &CallSite, vm: &ClrVm<H>) -> usize {
-    site.handle
-        .map_or_else(|| vm.frames.last().map_or(0, |frame| frame.method.module), |handle| {
-            handle.module
-        })
+    site.handle.map_or_else(
+        || vm.frames.last().map_or(0, |frame| frame.method.module),
+        |handle| handle.module,
+    )
 }
 
 /// The inclusive integer range a conversion target admits.
@@ -841,8 +852,16 @@ fn compare_values(left: &ClrValue, right: &ClrValue, operator: Compare) -> Resul
             ))),
         };
     }
-    if let (ClrValue::MethodPtr { module: am, row: ar }, ClrValue::MethodPtr { module: bm, row: br }) =
-        (left, right)
+    if let (
+        ClrValue::MethodPtr {
+            module: am,
+            row: ar,
+        },
+        ClrValue::MethodPtr {
+            module: bm,
+            row: br,
+        },
+    ) = (left, right)
     {
         let equal = am == bm && ar == br;
         return match operator {

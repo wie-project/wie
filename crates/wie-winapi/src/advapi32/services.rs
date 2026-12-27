@@ -478,11 +478,7 @@ impl ServicesState {
 // ── Handlers ────────────────────────────────────────────────────────────────
 
 /// Read an optional name argument from a register-value.
-fn name_arg(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    va: u64,
-    wide: bool,
-) -> Result<String> {
+fn name_arg(engine: &mut dyn wie_cpu::CpuEngine, va: u64, wide: bool) -> Result<String> {
     if va == 0 {
         return Ok(String::new());
     }
@@ -709,9 +705,7 @@ pub fn handle_query_service_status(ctx: &mut HandlerContext<'_>) -> Result<WinAp
 const SERVICE_STATUS_PROCESS_SIZE: u32 = 36;
 
 /// Handles `ADVAPI32.dll!QueryServiceStatusEx`.
-pub fn handle_query_service_status_ex(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
+pub fn handle_query_service_status_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let handle = engine.read_rcx()?;
     let _level = engine.read_rdx()?;
@@ -864,16 +858,10 @@ fn enum_services_status_ex(
     let engine = &mut *ctx.engine;
     let manager = engine.read_rcx()?;
     let _level = engine.read_rdx()?;
-    let type_mask = arg(engine, 4).map_or(0, |raw| {
-        u32::try_from(raw & 0xffff_ffff).unwrap_or(0)
-    });
-    let state_mask = arg(engine, 5).map_or(0, |raw| {
-        u32::try_from(raw & 0xffff_ffff).unwrap_or(0)
-    });
+    let type_mask = arg(engine, 4).map_or(0, |raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0));
+    let state_mask = arg(engine, 5).map_or(0, |raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0));
     let buffer_va = arg(engine, 6).unwrap_or(0);
-    let buffer_size = arg(engine, 7).map_or(0, |raw| {
-        u32::try_from(raw & 0xffff_ffff).unwrap_or(0)
-    });
+    let buffer_size = arg(engine, 7).map_or(0, |raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0));
     let needed_va = arg(engine, 8).unwrap_or(0);
     let returned_va = arg(engine, 9).unwrap_or(0);
 
@@ -901,7 +889,8 @@ fn enum_services_status_ex(
             .map_err(|error| anyhow::anyhow!("failed to write ENUM_SERVICE_STATUS: {error}"))?;
         let status = ServiceStatus::from_record(&record);
         write_service_status(engine, row.saturating_add(16), &status)?;
-        let pid = u32::try_from(crate::kernel32::FAKE_CURRENT_PROCESS_ID & 0xffff_ffff).unwrap_or(0);
+        let pid =
+            u32::try_from(crate::kernel32::FAKE_CURRENT_PROCESS_ID & 0xffff_ffff).unwrap_or(0);
         write_guest_u32(engine, row.saturating_add(44), pid)?;
         write_guest_u32(engine, row.saturating_add(48), 0)?;
         offset = offset.saturating_add(u64::from(ENUM_ROW_SIZE));
@@ -940,7 +929,8 @@ pub fn handle_close_service_handle(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let engine = &mut *ctx.engine;
     let handle = engine.read_rcx()?;
     let state = &mut *ctx.state;
-    let known = lock_scm().close(handle) || state.services().status_handles.remove(&handle).is_some();
+    let known =
+        lock_scm().close(handle) || state.services().status_handles.remove(&handle).is_some();
     if known {
         state.process.last_error = 0;
         return ctx.finish(1);

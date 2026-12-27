@@ -184,9 +184,14 @@ fn copy<H: HostBridge>(vm: &mut ClrVm<H>, args: &[ClrValue]) -> ClrResult<Option
     };
     if let Ok(ClrObject::Array { items, .. }) = vm.heap_mut().get_mut(destination) {
         let available = items.len().saturating_sub(destination_start);
-        let count = length.min(available).min(source_items.len().saturating_sub(source_start));
+        let count = length
+            .min(available)
+            .min(source_items.len().saturating_sub(source_start));
         for index in 0..count {
-            let Some(value) = source_items.get(source_start.saturating_add(index)).cloned() else {
+            let Some(value) = source_items
+                .get(source_start.saturating_add(index))
+                .cloned()
+            else {
                 break;
             };
             if let Some(slot) = items.get_mut(destination_start.saturating_add(index)) {
@@ -237,9 +242,9 @@ pub(crate) fn buffer<H: HostBridge>(
             object_at(args, 0)
                 .map(|id| items_of(vm, id).unwrap_or_default())
                 .and_then(|items| items.get(index).cloned())
-                .map_or(ClrValue::I4(0), |value| ClrValue::I4(
-                    i32::try_from(value.as_i8().unwrap_or(0)).unwrap_or(0),
-                ))
+                .map_or(ClrValue::I4(0), |value| {
+                    ClrValue::I4(i32::try_from(value.as_i8().unwrap_or(0)).unwrap_or(0))
+                })
         }
         _ => return Ok(None),
     };
@@ -253,7 +258,9 @@ pub(crate) fn collection<H: HostBridge>(
     args: &[ClrValue],
 ) -> ClrResult<Option<ClrValue>> {
     let method = site.method.as_str();
-    let type_id = site.type_id.unwrap_or_else(|| vm.type_id_for(&site.type_name));
+    let type_id = site
+        .type_id
+        .unwrap_or_else(|| vm.type_id_for(&site.type_name));
     let Some(id) = object_at(args, 0) else {
         return Ok(Some(ClrValue::Null));
     };
@@ -265,10 +272,15 @@ pub(crate) fn collection<H: HostBridge>(
 
     let kind = vm.heap().get(id)?.kind_name();
     let value = match (kind, method) {
-        ("Collection", "get_Count" | "get_Length") => ClrValue::I4(i32::try_from(sequence(vm, id)?.len()).unwrap_or(i32::MAX)),
+        ("Collection", "get_Count" | "get_Length") => {
+            ClrValue::I4(i32::try_from(sequence(vm, id)?.len()).unwrap_or(i32::MAX))
+        }
         ("Collection", "get_Item") => {
             let index = usize::try_from(int_at(args, 1)).unwrap_or(usize::MAX);
-            sequence(vm, id)?.get(index).cloned().unwrap_or(ClrValue::Null)
+            sequence(vm, id)?
+                .get(index)
+                .cloned()
+                .unwrap_or(ClrValue::Null)
         }
         ("Collection", "set_Item") => {
             let index = usize::try_from(int_at(args, 1)).unwrap_or(usize::MAX);
@@ -493,10 +505,7 @@ pub(crate) fn collection<H: HostBridge>(
                 .first()
                 .copied()
                 .unwrap_or_else(|| vm.type_id_by_name("System.Object"));
-            let items: Vec<ClrValue> = map(vm, id)?
-                .iter()
-                .map(|(key, _)| key.clone())
-                .collect();
+            let items: Vec<ClrValue> = map(vm, id)?.iter().map(|(key, _)| key.clone()).collect();
             ClrValue::ObjectRef(vm.heap_mut().allocate(ClrObject::Array { element, items }))
         }
         ("Map", "get_Values") => {
@@ -604,7 +613,9 @@ fn enumerator_members<H: HostBridge>(
                 .map(|id| sequence(vm, id).map(|items| items.len()).unwrap_or(0))
                 .unwrap_or(0);
             let next = position.saturating_add(1);
-            let advanced = usize::try_from(next).map(|next| next < length).unwrap_or(false);
+            let advanced = usize::try_from(next)
+                .map(|next| next < length)
+                .unwrap_or(false);
             if let Some(slot) = fields.get_mut(1) {
                 *slot = ClrValue::I4(next);
             }

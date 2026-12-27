@@ -42,6 +42,7 @@
 //! |--------------------|---------------------------------------|
 //! | CBV `b#`           | `[[buffer(8 + n)]]`, by `(space, reg)` |
 //! | UAV buffer `u#`    | `[[buffer(8 + n_cbv + n)]]`            |
+//! | atomic view of `u#`| `[[buffer(8 + n_cbv + n_uav + n)]]`    |
 //! | SRV `t#`           | `[[texture(n)]]`, by `(space, reg)`    |
 //! | typed UAV `u#`     | `[[texture(n_srv + n)]]`               |
 //! | Sampler `s#`       | `[[sampler(n)]]`                       |
@@ -58,15 +59,31 @@
 //! answer for an unbound register is zero. See [`to_naga`] for the exact
 //! policies and why `Restrict` would be wrong.
 //!
+//! # Atomics, `switch` and double precision
+//!
+//! `switch`/`case`/`default` lower straight onto Metal's `switch`: an arm falls
+//! through into the next unless it `break`s, and a shader with no `default` gets
+//! an empty one because Naga requires an arm for every value.
+//!
+//! A `u#` the body updates atomically is declared to Metal as an array of
+//! `atomic<…>` *in addition to* its plain `u32` view, and the read-modify-write
+//! becomes an `atomic_*_explicit`. The two views take separate buffer slots, so
+//! the caller binds the same `MTLBuffer` at each; [`ResourceBindingMap::uav_atomic`]
+//! is where it reads them. A register whose atomics need both `i32` ordering
+//! (`imin`/`imax`) and `u32` (`umin`/`umax`) gets one view per interpretation.
+//!
+//! Double-precision arithmetic is not lowered: naga's Metal backend advertises
+//! no `f64` (see `msl::supported_capabilities`), so there is no Metal type for
+//! the IR's lanes to become. A shader that issues `dadd`/`dmul`/… is refused by
+//! name rather than quietly computed at single precision.
+//!
 //! # What is not translated
 //!
 //! Geometry, hull and domain shaders have no Metal counterpart on macOS
 //! (tessellation is emulated on the CPU by the D3D11 layer), and the front ends
-//! refuse rather than emit something that would silently draw nothing. So do the
-//! instructions that need features Metal's shading language cannot express at
-//! MSL 3.0 (double-precision ALU, UAV atomics, `switch`). Each refusal names
-//! itself in [`ShaderError`], so the caller can log one line and take the CPU
-//! path.
+//! refuse rather than emit something that would silently draw nothing. Each
+//! refusal names itself in [`ShaderError`], so the caller can log one line and
+//! take the CPU path.
 
 // Its consumers — `CreateVertexShader`/`CreatePixelShader`/
 // `CreateComputeShader` in the D3D10/11/12 front ends — are wired in a separate
@@ -199,6 +216,24 @@ pub(crate) struct BindingEntry {
     pub metal_index: u32,
 }
 
+/// An atomic view of a UAV buffer and the Metal slot it became.
+///
+/// A `u#` the shader atomically updates is declared to Metal as an array of
+/// `atomic<…>`, and one buffer can need two such views (`i32` for `imin`/`imax`
+/// and `u32` for `umin`/`umax`). Each view takes its own Metal buffer slot, and
+/// the caller binds the same `MTLBuffer` at every slot the register maps to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AtomicBindingEntry {
+    /// The `u#` register.
+    pub register: u32,
+    /// The register space.
+    pub space: u32,
+    /// Whether the view reads the words as `i32`; `false` is `u32`.
+    pub signed: bool,
+    /// The Metal buffer slot.
+    pub metal_index: u32,
+}
+
 /// The D3D register → Metal slot map for one translated shader.
 ///
 /// Computed from the shader's declarations in `(space, register)` order, so the
@@ -214,6 +249,8 @@ pub(crate) struct ResourceBindingMap {
     pub uav_textures: Vec<BindingEntry>,
     /// Buffer UAV `u#` → `[[buffer(n)]]`.
     pub uav_buffers: Vec<BindingEntry>,
+    /// Atomic views of buffer UAVs → `[[buffer(n)]]`.
+    pub uav_atomics: Vec<AtomicBindingEntry>,
     /// Sampler `s#` → `[[sampler(n)]]`.
     pub samplers: Vec<BindingEntry>,
 }
@@ -239,7 +276,19 @@ impl ResourceBindingMap {
         lookup(&self.samplers, register, space)
     }
 
-    /// Every entry, in the order the map was built.
+    /// The Metal buffer slot of the atomic view of UAV `register` in `space`,
+    /// read as `i32` when `signed`.
+    pub(crate) fn uav_atomic(&self, register: u32, space: u32, signed: bool) -> Option<u32> {
+        self.uav_atomics
+            .iter()
+            .find(|entry| {
+                entry.register == register && entry.space == space && entry.signed == signed
+            })
+            .map(|entry| entry.metal_index)
+    }
+
+    /// Every plain `(register, space, slot)` binding, in the order the map was
+    /// built.
     pub(crate) fn entries(&self) -> impl Iterator<Item = &BindingEntry> {
         self.constant_buffers
             .iter()

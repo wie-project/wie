@@ -1,8 +1,10 @@
-// ── Fragment stage (depth test, texture, blend) ─────────────────────────
+// ── Fragment stage (stencil, depth test, texture, blend) ────────────────
 //
 // The per-pixel pipeline shared by the point / line / triangle rasterizers
-// (in the parent module): bounds → depth test+write → texture sample and env
-// combine → alpha blend → backbuffer store.
+// (in the parent module): bounds → stencil test+op → depth test+write →
+// texture sample and env combine → alpha blend → backbuffer store. The
+// stencil and depth stages run in GL order, so a fragment that fails the
+// stencil compare applies its `sfail` op and never touches depth or colour.
 
 use super::*;
 use crate::d3d9_render::is_top_or_left_edge;
@@ -85,6 +87,7 @@ pub(super) fn write_fragment(
     v: f32,
     linear: bool,
     varyings: &[f32],
+    front: bool,
 ) {
     if px < 0 || py < 0 {
         return;
@@ -98,6 +101,10 @@ pub(super) fn write_fragment(
         .unwrap_or(0)
         .saturating_mul(usize::try_from(ctx.width).unwrap_or(0))
         .saturating_add(usize::try_from(px).unwrap_or(0));
+    if ctx.stencil_test && !fbo::stencil_pass(ctx, front, index) {
+        fbo::stencil_apply(ctx, front, index, fbo::StencilStage::Fail);
+        return;
+    }
     let depth_ok = if ctx.depth_test {
         let existing = ctx.depth.get(index).copied().unwrap_or(1.0);
         depth_pass(z, existing, ctx.depth_func)
@@ -105,7 +112,13 @@ pub(super) fn write_fragment(
         true
     };
     if !depth_ok {
+        if ctx.stencil_test {
+            fbo::stencil_apply(ctx, front, index, fbo::StencilStage::DepthFail);
+        }
         return;
+    }
+    if ctx.stencil_test {
+        fbo::stencil_apply(ctx, front, index, fbo::StencilStage::Pass);
     }
     if ctx.depth_mask
         && let Some(slot) = ctx.depth.get_mut(index)
@@ -137,6 +150,11 @@ pub(super) fn shade_and_store(
     linear: bool,
     varyings: &[f32],
 ) {
+    if !ctx.color_writes {
+        // `glDrawBuffers(GL_NONE)`: the fragment is dropped at the colour
+        // stage (depth/stencil already ran).
+        return;
+    }
     // Field-level borrows: the shader/texture lookups borrow `programs` /
     // `textures` while the writes borrow `backbuffer` — disjoint fields.
     let (fr, fg, fb, fa) =

@@ -18,14 +18,18 @@ pub(crate) fn console<H: HostBridge>(
         "Write" | "WriteLine" => {
             let mut text = String::new();
             match args.first() {
-                Some(ClrValue::ObjectRef(id)) if args.len() == 1 && vm.string_value(*id).is_none() => {
+                Some(ClrValue::ObjectRef(id))
+                    if args.len() == 1 && vm.string_value(*id).is_none() =>
+                {
                     // `WriteLine(object)` or `WriteLine(char[])`.
                     text.push_str(&display(vm, args.first().unwrap_or(&ClrValue::Null)));
                 }
                 Some(ClrValue::ObjectRef(id))
                     if args.len() == 2
                         && vm.string_value(*id).is_some()
-                        && vm.string_value(*id).is_some_and(|format| format.contains('{')) =>
+                        && vm
+                            .string_value(*id)
+                            .is_some_and(|format| format.contains('{')) =>
                 {
                     let format = vm.string_value(*id).unwrap_or_default().to_owned();
                     text.push_str(&super::strings::format_arguments(&format, &args[1..], vm));
@@ -82,7 +86,10 @@ pub(crate) fn environment<H: HostBridge>(
         "get_OSVersion" | "get_Version" => ClrValue::ObjectRef(vm.allocate_string("10.0.0.0")),
         "get_MachineName" | "get_UserName" => ClrValue::ObjectRef(vm.allocate_string("wie")),
         "get_CurrentDirectory" => {
-            let directory = vm.host_mut().current_directory().unwrap_or_else(|| ".".to_owned());
+            let directory = vm
+                .host_mut()
+                .current_directory()
+                .unwrap_or_else(|| ".".to_owned());
             ClrValue::ObjectRef(vm.allocate_string(directory))
         }
         "set_CurrentDirectory" => ClrValue::Null,

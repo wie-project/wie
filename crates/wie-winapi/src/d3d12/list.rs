@@ -12,6 +12,10 @@ use crate::d3d12::command::{
     CommandListRecord, LIST_TYPE_DIRECT, QueryVerb, RECT_BYTES, RecordedCommand, RootArgument,
     RootValue, Scissor, VERTEX_BUFFER_VIEW_BYTES, VIEWPORT_BYTES, Viewport,
 };
+use crate::d3d12::pso::{
+    PIPELINE_STATISTICS_WORDS, QUERY_TYPE_PIPELINE_STATISTICS, QUERY_TYPE_TIMESTAMP,
+    query_fits_heap, query_result_bytes,
+};
 use crate::d3d12::u32_of;
 use crate::d3d12::{E_INVALIDARG, E_NOTIMPL, ObjectPayload, S_OK};
 use crate::guest_memory::{read_bytes, read_u32, read_u64};
@@ -719,6 +723,11 @@ fn resource_of_location(ctx: &mut HandlerContext<'_>, address: u64) -> Result<Op
 }
 
 /// `BeginQuery` / `EndQuery`.
+///
+/// The two verbs answer their query here, not at resolve time: a timestamp is the
+/// GPU clock at the call, pipeline statistics are the counts the stream has asked
+/// for since the matching begin, and an occlusion query is left to the GPU, which
+/// writes its counter when the pass that counted it finishes.
 fn handle_query(
     ctx: &mut HandlerContext<'_>,
     this: u64,
@@ -726,11 +735,51 @@ fn handle_query(
 ) -> Result<WinApiHandlerResult> {
     let heap_object = arg(&mut *ctx.engine, 1)?;
     let kind = u32_of(arg(&mut *ctx.engine, 2)?);
-    let index = if begin {
-        0
-    } else {
-        u32_of(arg(&mut *ctx.engine, 3)?)
+    let index = u32_of(arg(&mut *ctx.engine, 3)?);
+    let (heap_kind, count) = match ctx.state.d3d12().query_heap(heap_object) {
+        Some(heap) => (heap.kind(), heap.count()),
+        None => return ctx.finish(E_INVALIDARG),
     };
+    if !query_fits_heap(heap_kind, kind) {
+        tracing::debug!(
+            target: "wied3d12",
+            heap_kind,
+            kind,
+            "query type does not fit its heap"
+        );
+        return ctx.finish(E_INVALIDARG);
+    }
+    if index >= count {
+        return ctx.finish(E_INVALIDARG);
+    }
+    if begin {
+        let ticks = host_ticks();
+        if let Some(heap) = ctx.state.d3d12().query_heap_mut(heap_object) {
+            heap.begin(index, kind, ticks);
+        }
+    } else {
+        match kind {
+            QUERY_TYPE_TIMESTAMP => {
+                let value = timestamp_ticks();
+                if let Some(heap) = ctx.state.d3d12().query_heap_mut(heap_object) {
+                    heap.end_value(index, value);
+                }
+            }
+            QUERY_TYPE_PIPELINE_STATISTICS => {
+                let stats = statistics_since(ctx.state.d3d12(), this, heap_object, index);
+                if let Some(heap) = ctx.state.d3d12().query_heap_mut(heap_object) {
+                    heap.end_stats(index, stats);
+                }
+            }
+            // Occlusion (and the stream-out types): the GPU counts it, or
+            // nothing does, and the slot keeps its zero until a readback.
+            _ => {
+                if let Some(heap) = ctx.state.d3d12().query_heap_mut(heap_object) {
+                    heap.end_value(index, 0);
+                }
+            }
+        }
+    }
     let command = RecordedCommand::Query {
         verb: if begin {
             QueryVerb::Begin
@@ -740,6 +789,9 @@ fn handle_query(
         heap: heap_object,
         kind,
         index,
+        count: 0,
+        dest: 0,
+        dest_offset: 0,
     };
     let recorded = match ctx.state.d3d12().payload_mut(this) {
         Some(ObjectPayload::CommandList(list)) => list.record(command),
@@ -752,16 +804,55 @@ fn handle_query(
     }
 }
 
-/// `ResolveQueryData`.
+/// `ResolveQueryData(pQueryHeap, Type, StartIndex, NumQueries, pDestinationBuffer,
+/// AlignedDestinationBufferOffset)`.
 fn handle_resolve_query(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerResult> {
     let heap_object = arg(&mut *ctx.engine, 1)?;
     let kind = u32_of(arg(&mut *ctx.engine, 2)?);
     let start = u32_of(arg(&mut *ctx.engine, 3)?);
+    let count = u32_of(arg(&mut *ctx.engine, 4)?);
+    let dest = arg(&mut *ctx.engine, 5)?;
+    let dest_offset = arg(&mut *ctx.engine, 6)?;
+    let (heap_kind, heap_count) = match ctx.state.d3d12().query_heap(heap_object) {
+        Some(heap) => (heap.kind(), heap.count()),
+        None => return ctx.finish(E_INVALIDARG),
+    };
+    if !query_fits_heap(heap_kind, kind) {
+        return ctx.finish(E_INVALIDARG);
+    }
+    if count == 0 || start.saturating_add(count) > heap_count {
+        return ctx.finish(E_INVALIDARG);
+    }
+    // The destination is a buffer a guest reads back through `Map`, and D3D12
+    // requires the offset to be 8-byte aligned: a result is one `UINT64` wide.
+    if !dest_offset.is_multiple_of(8) {
+        return ctx.finish(E_INVALIDARG);
+    }
+    let Some(element) = query_result_bytes(kind) else {
+        return ctx.finish(E_INVALIDARG);
+    };
+    let (dimension, width) = match ctx.state.d3d12().payload(dest) {
+        Some(ObjectPayload::Resource(resource)) => (resource.dimension(), resource.width()),
+        _ => return ctx.finish(E_INVALIDARG),
+    };
+    // A resolve writes `count` results of `element` bytes each: a destination
+    // that cannot hold them is the guest's mistake, reported rather than written
+    // past.
+    let end = u64::try_from(element)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(u64::from(count))
+        .saturating_add(dest_offset);
+    if dimension != crate::d3d12::heap::DIMENSION_BUFFER || end > width {
+        return ctx.finish(E_INVALIDARG);
+    }
     let command = RecordedCommand::Query {
         verb: QueryVerb::Resolve,
         heap: heap_object,
         kind,
         index: start,
+        count,
+        dest,
+        dest_offset,
     };
     let recorded = match ctx.state.d3d12().payload_mut(this) {
         Some(ObjectPayload::CommandList(list)) => list.record(command),
@@ -774,13 +865,125 @@ fn handle_resolve_query(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinAp
     }
 }
 
+/// The pipeline statistics the stream asked for since `BeginQuery(heap, index)`.
+///
+/// The counters are read off the *recording*, which is the only place they exist
+/// before a submission: D3D12's `IAVertices` and `IAPrimitives` are what the draw
+/// calls named, and WIE's lowering draws every one of them. An indexed draw is
+/// recorded as a skip (its index buffer is GPU-side), so its vertices are not in
+/// these numbers — a statics query on an indexed stream therefore reports the
+/// non-indexed draws only rather than a number invented for the gap.
+fn statistics_since(
+    state: &crate::d3d12::D3D12State,
+    list_object: u64,
+    heap: u64,
+    index: u32,
+) -> [u64; PIPELINE_STATISTICS_WORDS] {
+    let mut stats = [0_u64; PIPELINE_STATISTICS_WORDS];
+    let Some(list) = (match state.payload(list_object) {
+        Some(ObjectPayload::CommandList(list)) => Some(list.as_ref()),
+        _ => None,
+    }) else {
+        return stats;
+    };
+    // Only the commands since this query's own begin count: a statics query
+    // measures the work between its begin and its end, not the whole list.
+    let start = list
+        .commands
+        .iter()
+        .rposition(|command| {
+            matches!(
+                command,
+                RecordedCommand::Query {
+                    verb: QueryVerb::Begin,
+                    heap: bounded,
+                    index: bounded_index,
+                    ..
+                } if *bounded == heap && *bounded_index == index
+            )
+        })
+        .map_or(0, |at| at.saturating_add(1));
+    for command in list.commands.get(start..).unwrap_or(&[]) {
+        match command {
+            RecordedCommand::DrawInstanced {
+                vertex_count,
+                instance_count,
+                ..
+            } => {
+                let instances = u64::from(*instance_count);
+                let vertices = u64::from(*vertex_count).saturating_mul(instances);
+                // Three vertices per triangle, which is what a
+                // `D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE` pipeline consumes.
+                let primitives = u64::from(*vertex_count / 3).saturating_mul(instances);
+                stats[0] = stats[0].saturating_add(vertices); // IAVertices
+                stats[1] = stats[1].saturating_add(primitives); // IAPrimitives
+                stats[2] = stats[2].saturating_add(vertices); // VSInvocations
+                stats[5] = stats[5].saturating_add(primitives); // CInvocations
+                stats[6] = stats[6].saturating_add(primitives); // CPrimitives
+                stats[7] = stats[7].saturating_add(primitives); // PSInvocations
+            }
+            RecordedCommand::Dispatch { x, y, z } => {
+                let groups = u64::from(*x)
+                    .saturating_mul(u64::from(*y))
+                    .saturating_mul(u64::from(*z));
+                stats[10] = stats[10].saturating_add(groups); // CSInvocations
+            }
+            _ => {}
+        }
+    }
+    stats
+}
+
+/// The host's monotonic tick count in nanoseconds — the unit
+/// `ID3D12CommandQueue::GetTimestampFrequency` reports.
+fn host_ticks() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+        Err(_) => 0,
+    }
+}
+
+/// The GPU clock at this call, in nanoseconds.
+///
+/// Metal samples the GPU and CPU counters together; on a device without a
+/// timestamp counter set — or with no device at all — the host clock stands in,
+/// which is the same frequency even though it is not the same clock.
+fn timestamp_ticks() -> u64 {
+    let Some(gpu) = crate::gpu::shared_gpu() else {
+        return host_ticks();
+    };
+    match gpu.device().sample_timestamps() {
+        Ok(timestamps) => timestamps.gpu(),
+        Err(error) => {
+            tracing::debug!(target: "wied3d12", %error, "GPU timestamp unavailable; using the host clock");
+            host_ticks()
+        }
+    }
+}
+
 /// `ExecuteBundle(pCommandList)`.
+///
+/// The bundle has to be a closed `D3D12_COMMAND_LIST_TYPE_BUNDLE` — D3D12 refuses
+/// anything else, and running an open bundle's half-recorded stream would draw
+/// work the guest has not finished describing.
 fn handle_execute_bundle(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerResult> {
     let bundle = arg(&mut *ctx.engine, 1)?;
-    if !matches!(
-        ctx.state.d3d12().payload(bundle),
-        Some(ObjectPayload::CommandList(_))
-    ) {
+    if bundle == this {
+        // A list that executes itself would recurse for the life of the process.
+        tracing::debug!(target: "wied3d12", "a list cannot execute itself as a bundle");
+        return ctx.finish(E_INVALIDARG);
+    }
+    let (kind, closed) = match ctx.state.d3d12().payload(bundle) {
+        Some(ObjectPayload::CommandList(list)) => (list.kind, list.closed),
+        _ => return ctx.finish(E_INVALIDARG),
+    };
+    if kind != crate::d3d12::command::LIST_TYPE_BUNDLE {
+        tracing::debug!(target: "wied3d12", kind, "ExecuteBundle needs a bundle, not a list");
+        return ctx.finish(E_INVALIDARG);
+    }
+    if !closed {
+        tracing::debug!(target: "wied3d12", "ExecuteBundle needs a closed bundle");
         return ctx.finish(E_INVALIDARG);
     }
     let recorded = match ctx.state.d3d12().payload_mut(this) {

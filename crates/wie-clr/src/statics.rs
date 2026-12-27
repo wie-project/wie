@@ -24,10 +24,7 @@ use crate::vm::{ClrVm, Control, HostBridge};
 impl<H: HostBridge> ClrVm<H> {
     /// The value of a static field, defaulted when nothing has written it.
     pub(crate) fn static_value(&self, key: StaticKey) -> ClrValue {
-        self.statics
-            .get(&key)
-            .cloned()
-            .unwrap_or(ClrValue::Null)
+        self.statics.get(&key).cloned().unwrap_or(ClrValue::Null)
     }
 
     /// Read a static field, materializing its default on first use.

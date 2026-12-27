@@ -93,11 +93,44 @@ const FAKE_MONITOR_HANDLE: u64 = 0x0000_0000_6600_0010;
 pub(crate) const D3D_OK: u64 = 0;
 pub(crate) const D3DERR_INVALIDCALL: u64 = 0x8876_086c;
 
-/// `D3DPS_VERSION(2, 0)` — the pixel-shader version reported in D3DCAPS9.
-const D3DPS_VERSION_2_0: u32 = 0xFFFF_0200;
-/// `D3DVS_VERSION(2, 0)` — the vertex-shader version reported in D3DCAPS9
+// The programmable-pipeline caps report Shader Model 3.0: both the vertex and
+// the pixel interpreter execute `vs_3_0` / `ps_3_0` bytecode (the extended
+// register files, the `dcl_*` semantics, `vPos`/`vFace`, dynamic flow control,
+// predication, `texldl` and `dsx`/`dsy`).
+/// `D3DPS_VERSION(3, 0)` — the pixel-shader version reported in D3DCAPS9.
+const D3DPS_VERSION_3_0: u32 = crate::d3d9_shader::D3DPS_VERSION_3_0;
+/// `D3DVS_VERSION(3, 0)` — the vertex-shader version reported in D3DCAPS9
 /// (the vs tag is `0xFFFE0000`, unlike the ps tag's `0xFFFF0000`).
-const D3DVS_VERSION_2_0: u32 = 0xFFFE_0200;
+const D3DVS_VERSION_3_0: u32 = crate::d3d9_shader::D3DVS_VERSION_3_0;
+
+/// `D3DVS20CAPS_PREDICATION` — the vs_2_0+ predicate register is implemented
+/// (`setp` / predicated instructions / `breakp`).
+const D3DVS20CAPS_PREDICATION: u32 = 0x0000_0001;
+/// `D3DPS20CAPS_*` — every ps_2_0+ capability the interpreter provides:
+/// arbitrary swizzles, gradient (`dsx`/`dsy`) instructions, predication, and
+/// the absence of the ps_1_x dependent-read and tex-instruction limits.
+const D3DPS20CAPS: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0008 | 0x0000_0010;
+/// `D3DPS20_MAX_DYNAMICFLOWCONTROLDEPTH` — the caps' dynamic-flow-control
+/// nesting limit (the interpreter's block nesting is bounded by its step
+/// budget and call-depth limit, not by this number).
+const D3D20_DYNAMIC_FLOW_CONTROL_DEPTH: u32 = 24;
+/// `D3DPS20_MAX_NUMTEMPS` / `D3DVS20_MAX_NUMTEMPS` — `r0..r31`.
+const D3D20_NUM_TEMPS: u32 = 32;
+/// `D3DVS20_MAX_STATICFLOWCONTROLDEPTH`.
+const D3DVS20_STATIC_FLOW_CONTROL_DEPTH: u32 = 1;
+/// `D3DPS20_MAX_STATICFLOWCONTROLDEPTH`.
+const D3DPS20_STATIC_FLOW_CONTROL_DEPTH: u32 = 4;
+/// `D3DPS20_MAX_NUMINSTRUCTIONSLOTS` — the ps_3_0 slot count the caps claim.
+const D3DPS20_NUM_INSTRUCTION_SLOTS: u32 = 512;
+/// The `D3DVS3_0` / `D3DPS3_0` instruction-slot claim
+/// (`MaxVertexShader30InstructionSlots` / `MaxPixelShader30InstructionSlots`).
+const D3D30_INSTRUCTION_SLOTS: u32 = 512;
+/// `D3DPTFILTERCAPS_MINFPOINT | MINFLINEAR | MAGFPOINT | MAGFLINEAR` — the
+/// vertex-texture filters a `texldl` vertex fetch can apply.
+const D3DPTFILTERCAPS_VERTEX: u32 = 0x0000_0100 | 0x0000_0200 | 0x0001_0000 | 0x0002_0000;
+/// The executed-instruction ceiling D3DCAPS9 advertises (a `DWORD` "unlimited"
+/// value; the interpreter's own budget is `flow::MAX_SHADER_STEPS`).
+const MAX_SHADER_INSTRUCTIONS_EXECUTED: u32 = 65_535;
 
 const D3DDEVTYPE_HAL: u64 = 1;
 const D3DDEVTYPE_REF: u64 = 2;
@@ -299,155 +332,288 @@ pub fn handle_get_device_caps(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let return_value = if adapter != 0 || !valid_device_type || caps_address == 0 {
         D3DERR_INVALIDCALL
     } else {
-        let zeroed_caps = [0_u8; D3DCAPS9_SIZE];
+        write_device_caps(engine, caps_address, device_type)?;
+        D3D_OK
+    };
 
-        engine
-            .mem_write(caps_address, &zeroed_caps)
-            .context("failed to clear D3DCAPS9 structure")?;
+    ctx.finish(return_value)
+}
 
-        let device_type_u32 =
-            u32::try_from(device_type).context("D3D device type does not fit u32")?;
+/// Write the full `D3DCAPS9` the device reports, at Shader Model 3.0.
+///
+/// Shared by `IDirect3D9::GetDeviceCaps` and `IDirect3DDevice9::GetDeviceCaps`
+/// so the two surfaces cannot report different hardware. Every field is a claim
+/// the renderers honour: the programmable versions are the ones
+/// [`crate::d3d9_shader`] tokenizes and `d3d9_render` executes, and the
+/// `VS20Caps`/`PS20Caps`/`Max*Shader30InstructionSlots` block advertises the
+/// Shader Model 3.0 limits that come with them.
+fn write_device_caps(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    caps_address: u64,
+    device_type: u64,
+) -> Result<()> {
+    let device_type_u32 = u32::try_from(device_type).context("D3D device type does not fit u32")?;
+    let zeroed_caps = [0_u8; D3DCAPS9_SIZE];
 
-        // D3DDEVTYPE DeviceType
-        write_caps_u32(engine, caps_address, 0, device_type_u32, "DeviceType")?;
+    engine
+        .mem_write(caps_address, &zeroed_caps)
+        .context("failed to clear D3DCAPS9 structure")?;
 
-        // UINT AdapterOrdinal
-        write_caps_u32(engine, caps_address, 4, 0, "AdapterOrdinal")?;
+    // D3DDEVTYPE DeviceType
+    write_caps_u32(engine, caps_address, 0, device_type_u32, "DeviceType")?;
 
-        // MaxTextureWidth / MaxTextureHeight
-        write_caps_u32(
-            engine,
-            caps_address,
-            88,
-            MAX_TEXTURE_DIMENSION,
-            "MaxTextureWidth",
-        )?;
-        write_caps_u32(
-            engine,
-            caps_address,
-            92,
-            MAX_TEXTURE_DIMENSION,
-            "MaxTextureHeight",
-        )?;
+    // UINT AdapterOrdinal
+    write_caps_u32(engine, caps_address, 4, 0, "AdapterOrdinal")?;
 
-        // TextureCaps — P4b: the sampler handles non-power-of-two sizes with
-        // wrap/clamp address modes, so claim NONPOW2CONDITIONAL.
-        // POW2 is trivially a subset and needs no separate claim.
-        write_caps_u32(
-            engine,
-            caps_address,
-            60,
-            D3DPTEXTURECAPS_NONPOW2CONDITIONAL,
-            "TextureCaps",
-        )?;
+    // MaxTextureWidth / MaxTextureHeight
+    write_caps_u32(
+        engine,
+        caps_address,
+        88,
+        MAX_TEXTURE_DIMENSION,
+        "MaxTextureWidth",
+    )?;
+    write_caps_u32(
+        engine,
+        caps_address,
+        92,
+        MAX_TEXTURE_DIMENSION,
+        "MaxTextureHeight",
+    )?;
 
-        // MaxVolumeExtent
-        write_caps_u32(engine, caps_address, 96, 256, "MaxVolumeExtent")?;
+    // TextureCaps — P4b: the sampler handles non-power-of-two sizes with
+    // wrap/clamp address modes, so claim NONPOW2CONDITIONAL.
+    // POW2 is trivially a subset and needs no separate claim.
+    write_caps_u32(
+        engine,
+        caps_address,
+        60,
+        D3DPTEXTURECAPS_NONPOW2CONDITIONAL,
+        "TextureCaps",
+    )?;
 
-        // MaxTextureRepeat
-        write_caps_u32(engine, caps_address, 100, 8192, "MaxTextureRepeat")?;
+    // MaxVolumeExtent
+    write_caps_u32(engine, caps_address, 96, 256, "MaxVolumeExtent")?;
 
-        // MaxTextureAspectRatio
-        write_caps_u32(
-            engine,
-            caps_address,
-            104,
-            MAX_TEXTURE_DIMENSION,
-            "MaxTextureAspectRatio",
-        )?;
+    // MaxTextureRepeat
+    write_caps_u32(engine, caps_address, 100, 8192, "MaxTextureRepeat")?;
 
-        // MaxAnisotropy
-        write_caps_u32(engine, caps_address, 108, 1, "MaxAnisotropy")?;
+    // MaxTextureAspectRatio
+    write_caps_u32(
+        engine,
+        caps_address,
+        104,
+        MAX_TEXTURE_DIMENSION,
+        "MaxTextureAspectRatio",
+    )?;
 
-        // MaxVertexW = 1.0f
-        write_caps_u32(engine, caps_address, 112, 1.0_f32.to_bits(), "MaxVertexW")?;
+    // MaxAnisotropy
+    write_caps_u32(engine, caps_address, 108, 1, "MaxAnisotropy")?;
 
-        // MaxTextureBlendStages
-        write_caps_u32(engine, caps_address, 148, 8, "MaxTextureBlendStages")?;
+    // MaxVertexW = 1.0f
+    write_caps_u32(engine, caps_address, 112, 1.0_f32.to_bits(), "MaxVertexW")?;
 
-        // MaxSimultaneousTextures
-        write_caps_u32(engine, caps_address, 152, 8, "MaxSimultaneousTextures")?;
+    // MaxTextureBlendStages
+    write_caps_u32(engine, caps_address, 148, 8, "MaxTextureBlendStages")?;
 
-        // MaxActiveLights
-        write_caps_u32(engine, caps_address, 160, 8, "MaxActiveLights")?;
+    // MaxSimultaneousTextures
+    write_caps_u32(engine, caps_address, 152, 8, "MaxSimultaneousTextures")?;
 
-        // MaxUserClipPlanes
-        write_caps_u32(engine, caps_address, 164, 6, "MaxUserClipPlanes")?;
+    // MaxActiveLights
+    write_caps_u32(engine, caps_address, 160, 8, "MaxActiveLights")?;
 
-        // MaxVertexBlendMatrices
-        write_caps_u32(engine, caps_address, 168, 4, "MaxVertexBlendMatrices")?;
+    // MaxUserClipPlanes
+    write_caps_u32(engine, caps_address, 164, 6, "MaxUserClipPlanes")?;
 
-        // MaxPointSize = 64.0f
-        write_caps_u32(
-            engine,
-            caps_address,
-            176,
-            64.0_f32.to_bits(),
-            "MaxPointSize",
-        )?;
+    // MaxVertexBlendMatrices
+    write_caps_u32(engine, caps_address, 168, 4, "MaxVertexBlendMatrices")?;
 
-        // MaxPrimitiveCount
-        write_caps_u32(engine, caps_address, 180, 1_048_575, "MaxPrimitiveCount")?;
+    // MaxPointSize = 64.0f
+    write_caps_u32(
+        engine,
+        caps_address,
+        176,
+        64.0_f32.to_bits(),
+        "MaxPointSize",
+    )?;
 
-        // MaxVertexIndex
-        write_caps_u32(engine, caps_address, 184, 1_048_575, "MaxVertexIndex")?;
+    // MaxPrimitiveCount
+    write_caps_u32(engine, caps_address, 180, 1_048_575, "MaxPrimitiveCount")?;
 
-        // MaxStreams
-        write_caps_u32(engine, caps_address, 188, 16, "MaxStreams")?;
+    // MaxVertexIndex
+    write_caps_u32(engine, caps_address, 184, 1_048_575, "MaxVertexIndex")?;
 
-        // MaxStreamStride
-        write_caps_u32(engine, caps_address, 192, 255, "MaxStreamStride")?;
+    // MaxStreams
+    write_caps_u32(engine, caps_address, 188, 16, "MaxStreams")?;
 
-        // VertexShaderVersion — the vs_2_0 interpreter runs in the vertex
-        // stage (FVF decode → v0..v15 → the VS → oPos → viewport transform),
-        // so the caps honestly report D3DVS_VERSION(2,0) = 0xFFFE0200
-        // (D3DVS_VERSION's tag is 0xFFFE0000 — the 0xFFFF tag is the pixel
-        // shader's). Games branching on `VertexShaderVersion != 0` now take
-        // the programmable path we actually implement.
-        write_caps_u32(
-            engine,
-            caps_address,
-            196,
-            D3DVS_VERSION_2_0,
-            "VertexShaderVersion",
-        )?;
+    // MaxStreamStride
+    write_caps_u32(engine, caps_address, 192, 255, "MaxStreamStride")?;
 
-        // MaxVertexShaderConst — the vs_2_0 constant file is implemented
-        // (256 float4s; the size the caps report).
-        write_caps_u32(engine, caps_address, 200, 256, "MaxVertexShaderConst")?;
+    // VertexShaderVersion — the vs_3_0 interpreter runs in the vertex
+    // stage (FVF decode → v0..v15 → the VS → its declared position output
+    // → viewport transform), so the caps report D3DVS_VERSION(3,0) =
+    // 0xFFFE0300 (D3DVS_VERSION's tag is 0xFFFE0000 — the 0xFFFF tag is
+    // the pixel shader's).
+    write_caps_u32(
+        engine,
+        caps_address,
+        196,
+        D3DVS_VERSION_3_0,
+        "VertexShaderVersion",
+    )?;
 
-        // PixelShaderVersion — the ps_2_0 interpreter runs in the
-        // fragment stage, so the caps honestly report D3DPS_VERSION(2,0) =
-        // 0xFFFF0200. (PS20Caps stays zeroed — games gate on the version.)
-        write_caps_u32(
-            engine,
-            caps_address,
-            204,
-            D3DPS_VERSION_2_0,
-            "PixelShaderVersion",
-        )?;
+    // MaxVertexShaderConst — the vs_3_0 constant file (c0..c255).
+    write_caps_u32(engine, caps_address, 200, 256, "MaxVertexShaderConst")?;
 
-        // PixelShader1xMaxValue — the ps_1_x color scale (1.0 for ps_2_0).
-        write_caps_u32(
-            engine,
-            caps_address,
-            208,
-            1.0_f32.to_bits(),
-            "PixelShader1xMaxValue",
-        )?;
+    // PixelShaderVersion — the ps_3_0 interpreter runs in the fragment
+    // stage, so the caps report D3DPS_VERSION(3,0) = 0xFFFF0300.
+    write_caps_u32(
+        engine,
+        caps_address,
+        204,
+        D3DPS_VERSION_3_0,
+        "PixelShaderVersion",
+    )?;
 
-        // MasterAdapterOrdinal
-        write_caps_u32(engine, caps_address, 224, 0, "MasterAdapterOrdinal")?;
+    // PixelShader1xMaxValue — the ps_1_x color scale (1.0 for ps_2_0).
+    write_caps_u32(
+        engine,
+        caps_address,
+        208,
+        1.0_f32.to_bits(),
+        "PixelShader1xMaxValue",
+    )?;
 
-        // AdapterOrdinalInGroup
-        write_caps_u32(engine, caps_address, 228, 0, "AdapterOrdinalInGroup")?;
+    // MasterAdapterOrdinal
+    write_caps_u32(engine, caps_address, 224, 0, "MasterAdapterOrdinal")?;
 
-        // NumberOfAdaptersInGroup
-        write_caps_u32(engine, caps_address, 232, 1, "NumberOfAdaptersInGroup")?;
+    // AdapterOrdinalInGroup
+    write_caps_u32(engine, caps_address, 228, 0, "AdapterOrdinalInGroup")?;
 
-        // NumSimultaneousRTs
-        write_caps_u32(engine, caps_address, 240, 4, "NumSimultaneousRTs")?;
+    // NumberOfAdaptersInGroup
+    write_caps_u32(engine, caps_address, 232, 1, "NumberOfAdaptersInGroup")?;
 
+    // NumSimultaneousRTs
+    write_caps_u32(engine, caps_address, 240, 4, "NumSimultaneousRTs")?;
+
+    // ── Shader Model 3.0 caps ──────────────────────────────────────
+    // D3DVSHADERCAPS2_0 at 248: the predicate register is implemented,
+    // flow control nests to the documented depth, and the temporary file
+    // is the full `r0..r31`.
+    write_caps_u32(
+        engine,
+        caps_address,
+        248,
+        D3DVS20CAPS_PREDICATION,
+        "VS20Caps.Caps",
+    )?;
+    write_caps_u32(
+        engine,
+        caps_address,
+        252,
+        D3D20_DYNAMIC_FLOW_CONTROL_DEPTH,
+        "VS20Caps.DynamicFlowControlDepth",
+    )?;
+    write_caps_u32(
+        engine,
+        caps_address,
+        256,
+        D3D20_NUM_TEMPS,
+        "VS20Caps.NumTemps",
+    )?;
+    write_caps_u32(
+        engine,
+        caps_address,
+        260,
+        D3DVS20_STATIC_FLOW_CONTROL_DEPTH,
+        "VS20Caps.StaticFlowControlDepth",
+    )?;
+    // D3DPSHADERCAPS2_0 at 264: arbitrary swizzles, `dsx`/`dsy`,
+    // predication, no dependent-read/tex limits, and the ps_3_0 slot
+    // count.
+    write_caps_u32(engine, caps_address, 264, D3DPS20CAPS, "PS20Caps.Caps")?;
+    write_caps_u32(
+        engine,
+        caps_address,
+        268,
+        D3D20_DYNAMIC_FLOW_CONTROL_DEPTH,
+        "PS20Caps.DynamicFlowControlDepth",
+    )?;
+    write_caps_u32(
+        engine,
+        caps_address,
+        272,
+        D3D20_NUM_TEMPS,
+        "PS20Caps.NumTemps",
+    )?;
+    write_caps_u32(
+        engine,
+        caps_address,
+        276,
+        D3DPS20_STATIC_FLOW_CONTROL_DEPTH,
+        "PS20Caps.StaticFlowControlDepth",
+    )?;
+    write_caps_u32(
+        engine,
+        caps_address,
+        280,
+        D3DPS20_NUM_INSTRUCTION_SLOTS,
+        "PS20Caps.NumInstructionSlots",
+    )?;
+    // VertexTextureFilterCaps — the `texldl` vertex fetch filters point
+    // and linear.
+    write_caps_u32(
+        engine,
+        caps_address,
+        284,
+        D3DPTFILTERCAPS_VERTEX,
+        "VertexTextureFilterCaps",
+    )?;
+    write_caps_u32(
+        engine,
+        caps_address,
+        288,
+        MAX_SHADER_INSTRUCTIONS_EXECUTED,
+        "MaxVShaderInstructionsExecuted",
+    )?;
+    write_caps_u32(
+        engine,
+        caps_address,
+        292,
+        MAX_SHADER_INSTRUCTIONS_EXECUTED,
+        "MaxPShaderInstructionsExecuted",
+    )?;
+    write_caps_u32(
+        engine,
+        caps_address,
+        296,
+        D3D30_INSTRUCTION_SLOTS,
+        "MaxVertexShader30InstructionSlots",
+    )?;
+    write_caps_u32(
+        engine,
+        caps_address,
+        300,
+        D3D30_INSTRUCTION_SLOTS,
+        "MaxPixelShader30InstructionSlots",
+    )?;
+
+    Ok(())
+}
+
+/// Handles `IDirect3DDevice9::GetDeviceCaps` (vtable slot 20).
+///
+/// The device-level twin of `IDirect3D9::GetDeviceCaps`: same `D3DCAPS9`, no
+/// adapter/device-type arguments (a device already knows both).
+pub fn handle_device_get_device_caps(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _this_pointer = read_arg(engine, ArgReg::Rcx, "IDirect3DDevice9::GetDeviceCaps")?;
+    let caps_address = read_arg(engine, ArgReg::Rdx, "IDirect3DDevice9::GetDeviceCaps")?;
+
+    let return_value = if caps_address == 0 {
+        D3DERR_INVALIDCALL
+    } else {
+        write_device_caps(engine, caps_address, D3DDEVTYPE_HAL)?;
         D3D_OK
     };
 

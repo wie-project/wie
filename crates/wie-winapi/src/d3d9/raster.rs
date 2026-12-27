@@ -363,6 +363,7 @@ fn resolve_vs_program<'a>(
     constants: [[f32; 4]; crate::d3d9_shader::VS_CONST_COUNT],
     int_constants: [[i32; 4]; VS_INT_CONST_COUNT],
     bool_constants: [bool; VS_BOOL_CONST_COUNT],
+    samplers: [Option<&'a TextureStage<'a>>; PS_SAMPLER_COUNT],
 ) -> Option<VsProgram<'a>> {
     if shader_handle == 0 {
         return None;
@@ -373,6 +374,10 @@ fn resolve_vs_program<'a>(
             constants,
             int_constants,
             bool_constants,
+            // A vs_3_0 shader names its outputs by semantic; a vs_2_x shader
+            // leaves every field `None` and writes `oPos`/`oD0`/`oT0`.
+            outputs: record.parsed.vertex_outputs(),
+            samplers,
         })
     })
 }
@@ -800,6 +805,11 @@ pub(crate) fn rasterize_vertex_stream(
         &d3d.d3d9_texture_bindings,
         &d3d.d3d9_textures,
     );
+    // The vertex stage's `texldl` fetch reads the same four stages (D3D9 puts
+    // vertex samplers in their own index space; this pipeline shares the
+    // device's eight texture stages between the two stages).
+    let vs_sampler_refs: [Option<&TextureStage<'_>>; PS_SAMPLER_COUNT] =
+        std::array::from_fn(|index| ps_samplers.get(index).and_then(|s| s.as_ref()));
     let ps = if d3d.d3d9_pixel_shader == 0 {
         None
     } else {
@@ -815,6 +825,7 @@ pub(crate) fn rasterize_vertex_stream(
                         instructions: &record.parsed.instructions,
                         constants: d3d.d3d9_ps_constants,
                         samplers: sampler_refs,
+                        inputs: record.parsed.pixel_inputs(),
                     }
                 })
             })
@@ -828,6 +839,7 @@ pub(crate) fn rasterize_vertex_stream(
         d3d.d3d9_vs_constants,
         d3d.d3d9_vs_int_constants,
         d3d.d3d9_vs_bool_constants,
+        vs_sampler_refs,
     );
     // Resolve the blend + depth fragment state (mutably borrows the bound
     // depth buffer — a different field than the backbuffer).

@@ -5,10 +5,17 @@
 //! the rendered backbuffer into the present surface (the same `PresentState`
 //! path GDI and D3D9 use), so legacy immediate-mode apps actually draw.
 //!
-//! Still stubbed (see `docs/missing-winapi-handlers.md`): VBOs, GLSL,
-//! GL_LIGHTING, display lists, stencil, framebuffer objects, multisample.
-//! Unknown exports are NOT silently succeeded — the dispatcher returns
-//! `Ok(None)` so the caller reports an unsupported API loudly.
+//! Stage 2 adds VBOs, GLSL shaders/programs (GLSL 1.10 through 3.30 core
+//! syntax), GL_LIGHTING and display lists; stage 3 adds the GL 3.x
+//! core-profile surface: framebuffer objects + renderbuffers (offscreen
+//! colour/depth/stencil targets), vertex array objects, instanced draws,
+//! uniform buffers and the stencil test in the rasterizer.
+//!
+//! Still documented-missing: mipmaps, multisample rasterization (the sample
+//! count is recorded, the rasterizer is single-sample), occlusion queries and
+//! texture compression. Unknown exports are NOT silently succeeded — the
+//! dispatcher returns `Ok(None)` so the caller reports an unsupported API
+//! loudly.
 
 use ahash::{HashMap, HashMapExt};
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -48,6 +55,11 @@ mod gl2;
 /// The GLSL shader/program handlers.
 #[path = "opengl32_glsl_handlers.rs"]
 mod glsl_handlers;
+
+/// The GL 3.x core-profile handlers (FBOs, renderbuffers, stencil, VAOs,
+/// instancing, uniform buffers).
+#[path = "opengl32_gl3.rs"]
+mod gl3;
 
 /// Host side of the WGL/GL state: fake `HGLRC` handles (each owning a
 /// [`render::GlCtx`] pipeline), per-HDC pixel formats, and the
@@ -356,6 +368,39 @@ opengl32_exports! {
     ("gluniform1i", glsl_handlers::handle_gl_uniform1i),
     ("gluniformmatrix4fv", glsl_handlers::handle_gl_uniform_matrix4fv),
     ("glactivetexture", glsl_handlers::handle_gl_active_texture),
+    // ── gl* GL 3.x core — framebuffer objects + renderbuffers ───────────
+    ("glgenframebuffers", gl3::handle_gl_gen_framebuffers),
+    ("gldeleteframebuffers", gl3::handle_gl_delete_framebuffers),
+    ("glbindframebuffer", gl3::handle_gl_bind_framebuffer),
+    ("glframebuffertexture2d", gl3::handle_gl_framebuffer_texture_2d),
+    ("glframebufferrenderbuffer", gl3::handle_gl_framebuffer_renderbuffer),
+    ("glcheckframebufferstatus", gl3::handle_gl_check_framebuffer_status),
+    ("glblitframebuffer", gl3::handle_gl_blit_framebuffer),
+    ("gldrawbuffers", gl3::handle_gl_draw_buffers),
+    ("glgenrenderbuffers", gl3::handle_gl_gen_renderbuffers),
+    ("gldeleterenderbuffers", gl3::handle_gl_delete_renderbuffers),
+    ("glbindrenderbuffer", gl3::handle_gl_bind_renderbuffer),
+    ("glrenderbufferstorage", gl3::handle_gl_renderbuffer_storage),
+    ("glrenderbufferstoragemultisample", gl3::handle_gl_renderbuffer_storage_multisample),
+    // ── gl* GL 3.x core — stencil state ────────────────────────────────
+    ("glstencilfunc", gl3::handle_gl_stencil_func),
+    ("glstencilfuncseparate", gl3::handle_gl_stencil_func_separate),
+    ("glstencilop", gl3::handle_gl_stencil_op),
+    ("glstencilopseparate", gl3::handle_gl_stencil_op_separate),
+    ("glstencilmask", gl3::handle_gl_stencil_mask),
+    ("glstencilmaskseparate", gl3::handle_gl_stencil_mask_separate),
+    ("glclearstencil", gl3::handle_gl_clear_stencil),
+    // ── gl* GL 3.x core — vertex arrays, instancing, uniform buffers ────
+    ("glgenvertexarrays", gl3::handle_gl_gen_vertex_arrays),
+    ("gldeletevertexarrays", gl3::handle_gl_delete_vertex_arrays),
+    ("glbindvertexarray", gl3::handle_gl_bind_vertex_array),
+    ("glvertexattribdivisor", gl3::handle_gl_vertex_attrib_divisor),
+    ("gldrawarraysinstanced", gl3::handle_gl_draw_arrays_instanced),
+    ("gldrawelementsinstanced", gl3::handle_gl_draw_elements_instanced),
+    ("glbindbufferbase", gl3::handle_gl_bind_buffer_base),
+    ("glbindbufferrange", gl3::handle_gl_bind_buffer_range),
+    ("glgetuniformblockindex", gl3::handle_gl_get_uniform_block_index),
+    ("gluniformblockbinding", gl3::handle_gl_uniform_block_binding),
 }
 
 /// Cold-path string dispatch for `opengl32.dll` exports (case-insensitive).
@@ -1106,7 +1151,12 @@ fn handle_gl_get_error(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
 
 /// `const GLubyte *glGetString(GLenum name)` — a NUL-terminated ASCII string
 /// from a module-owned guest-heap buffer (allocated on first use, never
-/// freed). The version now honestly reports "1.1".
+/// freed).
+///
+/// `GL_VERSION` reports the core-profile level whose entry points this
+/// renderer implements: FBOs, VAOs, instancing, uniform buffers, the stencil
+/// test and GLSL up to 3.30 core. Mipmaps, multisample rasterization and
+/// occlusion queries remain documented-missing.
 ///
 /// Unknown enum values (including `GL_EXTENSIONS`) return the empty string —
 /// no extensions are claimed.
@@ -1117,7 +1167,7 @@ fn handle_gl_get_string(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     let text: &[u8] = match name {
         GL_VENDOR => b"WIE",
         GL_RENDERER => b"WIE Software Rasterizer",
-        GL_VERSION => b"1.1",
+        GL_VERSION => b"3.3",
         _ => b"",
     };
     let mut va = lock_gl_state().map_or(0, |gl| gl.gl_string_buf);

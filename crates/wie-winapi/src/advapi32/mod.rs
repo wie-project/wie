@@ -300,12 +300,12 @@ pub fn dispatch_advapi32_extra(
         "registerservicectrlhandlerw" => {
             Ok(Some(services::handle_register_service_ctrl_handler_w(ctx)?))
         }
-        "registerservicectrlhandlerexa" => {
-            Ok(Some(services::handle_register_service_ctrl_handler_ex_a(ctx)?))
-        }
-        "registerservicectrlhandlerexw" => {
-            Ok(Some(services::handle_register_service_ctrl_handler_ex_w(ctx)?))
-        }
+        "registerservicectrlhandlerexa" => Ok(Some(
+            services::handle_register_service_ctrl_handler_ex_a(ctx)?,
+        )),
+        "registerservicectrlhandlerexw" => Ok(Some(
+            services::handle_register_service_ctrl_handler_ex_w(ctx)?,
+        )),
         "setservicestatus" => Ok(Some(services::handle_set_service_status(ctx)?)),
         "closeservicehandle" => Ok(Some(services::handle_close_service_handle(ctx)?)),
         "regopenkeyexw" => Ok(Some(handle_reg_open_key_ex_w(ctx)?)),

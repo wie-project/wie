@@ -11,7 +11,7 @@ use naga::{
     Type, TypeInner, UniqueArena, VectorSize,
 };
 
-use super::super::ir::{ComputeBuiltins, Dest, IrStmt, LANES, ShaderModule, ThreadSpace};
+use super::super::ir::{AtomicOp, ComputeBuiltins, Dest, IrStmt, LANES, ShaderModule, ThreadSpace};
 use super::super::{BuiltinSlot, ShaderError, SignatureParam, SignatureSlot};
 
 use super::types::{Globals, Types, align_up, builtin_name, sanitize};
@@ -657,6 +657,50 @@ impl<'a> Builder<'a> {
                     naga::Span::UNDEFINED,
                 );
             }
+            IrStmt::Switch { selector, cases } => {
+                let selector = self.switch_selector(selector)?;
+                self.flush(block);
+                let mut naga_cases = Vec::with_capacity(cases.len().saturating_add(1));
+                let mut has_default = false;
+                for (index, case) in cases.iter().enumerate() {
+                    let mut body = Block::new();
+                    self.block(&case.body, &mut body)?;
+                    let value = match case.value {
+                        Some(value) => naga::SwitchValue::U32(value),
+                        None => {
+                            has_default = true;
+                            naga::SwitchValue::Default
+                        }
+                    };
+                    // A DXBC arm runs into the next one unless it breaks, which
+                    // is C's fall-through. Naga rejects a falling last arm, so
+                    // that one is closed whatever its body does.
+                    let last = index.saturating_add(1) == cases.len();
+                    let fall_through = !last && !ends_control_flow(&case.body);
+                    naga_cases.push(naga::SwitchCase {
+                        value,
+                        body,
+                        fall_through,
+                    });
+                }
+                if !has_default {
+                    // Naga requires a default arm; an empty one is what a
+                    // selector that matches no label must do.
+                    naga_cases.push(naga::SwitchCase {
+                        value: naga::SwitchValue::Default,
+                        body: Block::new(),
+                        fall_through: false,
+                    });
+                }
+                block.push(
+                    Statement::Switch {
+                        selector,
+                        cases: naga_cases,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+            }
+            IrStmt::Atomic { .. } => self.atomic(statement, block)?,
             IrStmt::Break => {
                 self.flush(block);
                 block.push(Statement::Break, naga::Span::UNDEFINED);
@@ -825,6 +869,179 @@ impl<'a> Builder<'a> {
         }))
     }
 
+    /// The scalar a `switch` selects on: DXBC tests one 32-bit integer
+    /// component, `x` of the selector.
+    pub(super) fn switch_selector(
+        &mut self,
+        selector: &super::super::ir::IrExpr,
+    ) -> Result<Handle<Expression>, ShaderError> {
+        let value = self.value(selector)?;
+        let bits = self.as_kind(value, LaneKind::Uint);
+        Ok(self.lane(bits, 0))
+    }
+
+    /// Lower a UAV read-modify-write to Naga's `Atomic` statement.
+    ///
+    /// The atomic view of the buffer is picked by interpretation: `imin`/`imax`
+    /// need the `i32` view for the ordering to be signed, and every other
+    /// operation uses the `u32` one. When a register only ever needs one view,
+    /// the other falls back to it, which is the same bits.
+    pub(super) fn atomic(
+        &mut self,
+        statement: &IrStmt,
+        block: &mut Block,
+    ) -> Result<(), ShaderError> {
+        let IrStmt::Atomic {
+            register,
+            word,
+            op,
+            value,
+            compare,
+            result,
+        } = statement
+        else {
+            return Err(ShaderError::Lowering {
+                what: "atomic lowering was handed a statement that is not an atomic".to_string(),
+            });
+        };
+        let (register, op, result) = (*register, *op, *result);
+        let signed = op.is_signed();
+        let handle = match self.globals.uav_atomic(register, 0, signed) {
+            Some(handle) => handle,
+            None => self
+                .globals
+                .uav_atomic(register, 0, !signed)
+                .ok_or_else(|| ShaderError::Lowering {
+                    what: format!("UAV u{register} has no atomic view"),
+                })?,
+        };
+        let kind = if signed {
+            LaneKind::Sint
+        } else {
+            LaneKind::Uint
+        };
+        let global = self.global(handle);
+        let array = self.emit(Expression::AccessIndex {
+            base: global,
+            index: 0,
+        });
+        let word = self.value(word)?;
+        let index = self.scalar_u32(word);
+        let pointer = self.emit(Expression::Access { base: array, index });
+        let operand = self.value(value)?;
+        let bits = self.as_kind(operand, kind);
+        let operand = self.lane(bits, 0);
+        let comparison = match compare {
+            Some(compare) => {
+                let value = self.value(compare)?;
+                let bits = self.as_kind(value, kind);
+                Some(self.lane(bits, 0))
+            }
+            None => None,
+        };
+        let fun = match op {
+            AtomicOp::Add => naga::AtomicFunction::Add,
+            AtomicOp::And => naga::AtomicFunction::And,
+            AtomicOp::Or => naga::AtomicFunction::InclusiveOr,
+            AtomicOp::Xor => naga::AtomicFunction::ExclusiveOr,
+            AtomicOp::IMin | AtomicOp::UMin => naga::AtomicFunction::Min,
+            AtomicOp::IMax | AtomicOp::UMax => naga::AtomicFunction::Max,
+            AtomicOp::Exchange => naga::AtomicFunction::Exchange { compare: None },
+            AtomicOp::CompareExchange => naga::AtomicFunction::Exchange {
+                compare: comparison,
+            },
+        };
+        if result.is_none() && op == AtomicOp::Exchange {
+            return Err(ShaderError::Lowering {
+                what: format!("{} without a destination register", op.name()),
+            });
+        }
+        let scalar = if signed {
+            self.types.i32
+        } else {
+            self.types.u32
+        };
+        self.flush(block);
+        let atomic_result = result.map(|_| {
+            let ty = if op == AtomicOp::CompareExchange {
+                self.compare_exchange_type(scalar)
+            } else {
+                scalar
+            };
+            self.emit(Expression::AtomicResult {
+                ty,
+                comparison: op == AtomicOp::CompareExchange,
+            })
+        });
+        // An `AtomicResult` is evaluated by its statement, so it must not fall
+        // inside an `Emit` range.
+        self.emitted = self.function.expressions.len();
+        block.push(
+            Statement::Atomic {
+                pointer,
+                fun,
+                value: operand,
+                result: atomic_result,
+            },
+            naga::Span::UNDEFINED,
+        );
+        let Some((dest, mask)) = result else {
+            return Ok(());
+        };
+        let Some(atomic_result) = atomic_result else {
+            return Ok(());
+        };
+        // A compare-exchange hands back its `old_value` member; every other
+        // atomic's result is the pre-operation value itself.
+        let old = if op == AtomicOp::CompareExchange {
+            self.emit(Expression::AccessIndex {
+                base: atomic_result,
+                index: 0,
+            })
+        } else {
+            atomic_result
+        };
+        let old = self.bitcast(old, ScalarKind::Uint);
+        let lanes = self.splat(self.types.vec4u, old);
+        let value = self.bitcast(lanes, ScalarKind::Float);
+        let pointer = match dest {
+            Dest::Temp(register) => self.temp_pointer(register),
+            Dest::Output(register) => self.output_pointer(register),
+        };
+        self.store_masked(pointer, mask, value, block);
+        Ok(())
+    }
+
+    /// The struct a compare-exchange result has, as Naga spells it: an
+    /// `old_value` member of the storage's scalar type and an `exchanged` flag.
+    pub(super) fn compare_exchange_type(&mut self, scalar: Handle<Type>) -> Handle<Type> {
+        let bool_ty = self.bool_type();
+        let span = naga::Span::UNDEFINED;
+        self.naga_types.insert(
+            Type {
+                name: Some("atomic_compare_exchange_result".to_string()),
+                inner: TypeInner::Struct {
+                    members: vec![
+                        naga::StructMember {
+                            name: Some("old_value".to_string()),
+                            ty: scalar,
+                            binding: None,
+                            offset: 0,
+                        },
+                        naga::StructMember {
+                            name: Some("exchanged".to_string()),
+                            ty: bool_ty,
+                            binding: None,
+                            offset: 4,
+                        },
+                    ],
+                    span: 8,
+                },
+            },
+            span,
+        )
+    }
+
     /// Assemble the entry point's result from the output accumulators.
     pub(super) fn compose_result(&mut self) -> Result<Option<Handle<Expression>>, ShaderError> {
         let Some(result) = self.function.result.clone() else {
@@ -876,4 +1093,12 @@ impl<'a> Builder<'a> {
             _ => value,
         }
     }
+}
+
+/// Whether a block's statements always leave the enclosing `switch` arm.
+///
+/// A DXBC arm falls through into the next one unless it ends in `break` (or
+/// leaves the shader outright, which makes the fall-through unreachable).
+fn ends_control_flow(body: &[IrStmt]) -> bool {
+    matches!(body.last(), Some(IrStmt::Break | IrStmt::Return))
 }

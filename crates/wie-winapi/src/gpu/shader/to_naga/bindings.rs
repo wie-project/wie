@@ -11,7 +11,8 @@ use naga::back::msl;
 
 use super::super::ir::{ShaderModule, TextureShape, UavKind};
 use super::super::{
-    BindingEntry, CBV_BUFFER_BASE, ResourceBindingMap, SAMPLER_BASE, SRV_TEXTURE_BASE, ShaderError,
+    AtomicBindingEntry, BindingEntry, CBV_BUFFER_BASE, ResourceBindingMap, SAMPLER_BASE,
+    SRV_TEXTURE_BASE, ShaderError,
 };
 
 // ── Binding plan ─────────────────────────────────────────────────────────────
@@ -32,6 +33,8 @@ pub(super) struct BindingPlan {
     pub(super) textures: Vec<(u32, u32, TextureShape, bool, u32)>,
     /// `(register, space, stride, slot)`, stride in bytes.
     pub(super) uav_buffers: Vec<(u32, u32, u32, u32)>,
+    /// `(register, space, signed, slot)`: the atomic views of buffer UAVs.
+    pub(super) uav_atomics: Vec<(u32, u32, bool, u32)>,
     /// `(register, space, shape, slot)`.
     pub(super) uav_textures: Vec<(u32, u32, TextureShape, u32)>,
     /// `(register, space, slot)`.
@@ -90,6 +93,37 @@ pub(super) fn plan_bindings(module: &ShaderModule) -> BindingPlan {
             space: *space,
             metal_index: CBV_BUFFER_BASE
                 .saturating_add(cbv_slots)
+                .saturating_add(index as u32),
+        });
+    }
+
+    let uav_slots = uav_buffers.len() as u32;
+
+    // The atomic views of those same buffers follow them, so a buffer keeps one
+    // slot for its plain reads and one per atomic interpretation.
+    let mut uav_atomics: Vec<(u32, u32, bool)> = module
+        .atomic_uavs
+        .iter()
+        .flat_map(|atomic| {
+            let mut views = Vec::new();
+            if atomic.signed {
+                views.push((atomic.register, atomic.space, true));
+            }
+            if atomic.unsigned {
+                views.push((atomic.register, atomic.space, false));
+            }
+            views
+        })
+        .collect();
+    uav_atomics.sort_by_key(|(register, space, signed)| (*space, *register, *signed));
+    for (index, (register, space, signed)) in uav_atomics.iter().enumerate() {
+        map.uav_atomics.push(AtomicBindingEntry {
+            register: *register,
+            space: *space,
+            signed: *signed,
+            metal_index: CBV_BUFFER_BASE
+                .saturating_add(cbv_slots)
+                .saturating_add(uav_slots)
                 .saturating_add(index as u32),
         });
     }
@@ -159,6 +193,21 @@ pub(super) fn plan_bindings(module: &ShaderModule) -> BindingPlan {
                     *space,
                     *registers,
                     CBV_BUFFER_BASE.saturating_add(index as u32),
+                )
+            })
+            .collect(),
+        uav_atomics: uav_atomics
+            .iter()
+            .enumerate()
+            .map(|(index, (register, space, signed))| {
+                (
+                    *register,
+                    *space,
+                    *signed,
+                    CBV_BUFFER_BASE
+                        .saturating_add(cbv_slots)
+                        .saturating_add(uav_slots)
+                        .saturating_add(index as u32),
                 )
             })
             .collect(),
@@ -249,6 +298,12 @@ pub(super) fn entry_point_map(
         });
     }
     for (_, _, _, metal) in &plan.uav_buffers {
+        insert(msl::BindTarget {
+            buffer: Some(slot(*metal)?),
+            ..msl::BindTarget::default()
+        });
+    }
+    for (_, _, _, metal) in &plan.uav_atomics {
         insert(msl::BindTarget {
             buffer: Some(slot(*metal)?),
             ..msl::BindTarget::default()

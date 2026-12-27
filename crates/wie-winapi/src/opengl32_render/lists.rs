@@ -92,6 +92,19 @@ pub(crate) enum ListOp {
         index_type: u32,
         indices_va: u64,
     },
+    DrawArraysInstanced {
+        mode: u32,
+        first: u32,
+        count: u32,
+        instance_count: u32,
+    },
+    DrawElementsInstanced {
+        mode: u32,
+        count: u32,
+        index_type: u32,
+        indices_va: u64,
+        instance_count: u32,
+    },
     CallList(u32),
 }
 
@@ -319,6 +332,27 @@ fn replay_op(ctx: &mut GlCtx, op: &ListOp, read: GuestRead<'_>) {
             index_type,
             indices_va,
         } => a::gl_draw_elements(ctx, *mode, *count, *index_type, *indices_va, read),
+        ListOp::DrawArraysInstanced {
+            mode,
+            first,
+            count,
+            instance_count,
+        } => a::gl_draw_arrays_instanced(ctx, *mode, *first, *count, *instance_count, read),
+        ListOp::DrawElementsInstanced {
+            mode,
+            count,
+            index_type,
+            indices_va,
+            instance_count,
+        } => a::gl_draw_elements_instanced(
+            ctx,
+            *mode,
+            *count,
+            *index_type,
+            *indices_va,
+            *instance_count,
+            read,
+        ),
         ListOp::CallList(id) => gl_call_list(ctx, *id, read),
     }
 }

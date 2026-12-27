@@ -20,17 +20,13 @@ fn set_arg(engine: &mut IcedCpu, index: usize, value: u64) {
 
 fn read_guest_u32(engine: &mut IcedCpu, address: u64) -> u32 {
     let mut raw = [0_u8; 4];
-    engine
-        .mem_read(address, &mut raw)
-        .expect("read guest u32");
+    engine.mem_read(address, &mut raw).expect("read guest u32");
     u32::from_le_bytes(raw)
 }
 
 fn read_guest_u64(engine: &mut IcedCpu, address: u64) -> u64 {
     let mut raw = [0_u8; 8];
-    engine
-        .mem_read(address, &mut raw)
-        .expect("read guest u64");
+    engine.mem_read(address, &mut raw).expect("read guest u64");
     u64::from_le_bytes(raw)
 }
 
@@ -257,7 +253,10 @@ fn ipc_create_pipe_inherit_stdio_redirection_across_sessions() {
     );
     let mut received = vec![0_u8; child_text.len()];
     engine.mem_read(parent_buffer, &mut received).ok();
-    assert_eq!(received, child_text, "the child's stdout reached the parent");
+    assert_eq!(
+        received, child_text,
+        "the child's stdout reached the parent"
+    );
 
     // Closing the last write end turns the parent's read into EOF (0 bytes).
     assert!(crate::kernel32::ipc::close_anonymous_pipe(&mut child, write_handle).is_some());
@@ -395,7 +394,14 @@ fn mapping_named_section_is_shared_between_sessions() {
     let (mut child_engine, mut child) = engine_and_state();
     let child_name_va = 0x5200_u64;
     write_guest_utf16(&mut child_engine, child_name_va, &name);
-    write_regs(&mut child_engine, 0x000f_0003, 0, child_name_va, 0, STACK_TOP);
+    write_regs(
+        &mut child_engine,
+        0x000f_0003,
+        0,
+        child_name_va,
+        0,
+        STACK_TOP,
+    );
     let opened = kernel32::handle_open_file_mapping_w(&mut HandlerContext::new(
         &mut child_engine,
         test_environment(),
@@ -616,7 +622,14 @@ fn scm_service_lifecycle_create_start_stop_delete() {
     write_guest_utf16(&mut engine, name_va, &service_name);
     write_guest_utf16(&mut engine, display_va, display_name);
     write_guest_utf16(&mut engine, binary_va, binary);
-    write_regs(&mut engine, manager_handle, name_va, display_va, 0xf01ff, STACK_TOP);
+    write_regs(
+        &mut engine,
+        manager_handle,
+        name_va,
+        display_va,
+        0xf01ff,
+        STACK_TOP,
+    );
     set_arg(&mut engine, 4, 0x10); // SERVICE_WIN32_OWN_PROCESS
     set_arg(&mut engine, 5, 3); // SERVICE_DEMAND_START
     set_arg(&mut engine, 6, 1); // SERVICE_ERROR_NORMAL
@@ -632,7 +645,14 @@ fn scm_service_lifecycle_create_start_stop_delete() {
     assert_eq!(state.process.last_error, 0);
 
     // A second CreateServiceW with the same name is ERROR_SERVICE_EXISTS.
-    write_regs(&mut engine, manager_handle, name_va, display_va, 0xf01ff, STACK_TOP);
+    write_regs(
+        &mut engine,
+        manager_handle,
+        name_va,
+        display_va,
+        0xf01ff,
+        STACK_TOP,
+    );
     set_arg(&mut engine, 4, 0x10);
     set_arg(&mut engine, 5, 3);
     set_arg(&mut engine, 6, 1);
@@ -725,7 +745,14 @@ fn scm_service_lifecycle_create_start_stop_delete() {
     // Well past the 72-byte body: `pcbBytesNeeded` must not land on the
     // `lpBinaryPathName` slot the assertions read.
     let config_needed = 0x74c0_u64;
-    write_regs(&mut engine, opened_handle, config_buffer, 72, config_needed, STACK_TOP);
+    write_regs(
+        &mut engine,
+        opened_handle,
+        config_buffer,
+        72,
+        config_needed,
+        STACK_TOP,
+    );
     let config = advapi32::services::handle_query_service_config_w(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
@@ -734,7 +761,11 @@ fn scm_service_lifecycle_create_start_stop_delete() {
     .expect("QueryServiceConfigW");
     assert_eq!(config.return_value, 1);
     assert_eq!(read_guest_u32(&mut engine, config_buffer), 0x10, "type");
-    assert_eq!(read_guest_u32(&mut engine, config_buffer + 4), 3, "demand start");
+    assert_eq!(
+        read_guest_u32(&mut engine, config_buffer + 4),
+        3,
+        "demand start"
+    );
     let binary_pointer = read_guest_u64(&mut engine, config_buffer + 16);
     assert_ne!(binary_pointer, 0, "lpBinaryPathName was materialized");
     assert_eq!(
@@ -760,7 +791,14 @@ fn scm_service_lifecycle_create_start_stop_delete() {
     // A second session sees the same database (the SCM is process-wide).
     let (mut other_engine, mut other) = engine_and_state();
     write_guest_utf16(&mut other_engine, name_va, &service_name);
-    write_regs(&mut other_engine, manager_handle, name_va, 0xf01ff, 0, STACK_TOP);
+    write_regs(
+        &mut other_engine,
+        manager_handle,
+        name_va,
+        0xf01ff,
+        0,
+        STACK_TOP,
+    );
     let cross_session = advapi32::services::handle_open_service_w(&mut HandlerContext::new(
         &mut other_engine,
         test_environment(),
@@ -780,11 +818,9 @@ fn scm_service_lifecycle_create_start_stop_delete() {
     set_arg(&mut engine, 7, 52 * 8);
     set_arg(&mut engine, 8, enum_needed);
     set_arg(&mut engine, 9, enum_returned);
-    let enumerated = advapi32::services::handle_enum_services_status_ex_w(&mut HandlerContext::new(
-        &mut engine,
-        test_environment(),
-        &mut state,
-    ))
+    let enumerated = advapi32::services::handle_enum_services_status_ex_w(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+    )
     .expect("EnumServicesStatusExW");
     assert_eq!(enumerated.return_value, 1);
     assert!(
@@ -809,7 +845,10 @@ fn scm_service_lifecycle_create_start_stop_delete() {
     ))
     .expect("OpenServiceW after delete");
     assert_eq!(gone.return_value, 0);
-    assert_eq!(state.process.last_error, 1060, "ERROR_SERVICE_DOES_NOT_EXIST");
+    assert_eq!(
+        state.process.last_error, 1060,
+        "ERROR_SERVICE_DOES_NOT_EXIST"
+    );
 
     // CloseServiceHandle retires the manager handle.
     write_regs(&mut engine, manager_handle, 0, 0, 0, STACK_TOP);
@@ -896,7 +935,14 @@ fn service_ctrl_handler_status_and_dispatcher_run() {
     // A different session queries the status the service reported.
     let (mut other_engine, mut other) = engine_and_state();
     write_guest_utf16(&mut other_engine, name_va, &service_name);
-    write_regs(&mut other_engine, manager_handle, name_va, 0x20000, 0, STACK_TOP);
+    write_regs(
+        &mut other_engine,
+        manager_handle,
+        name_va,
+        0x20000,
+        0,
+        STACK_TOP,
+    );
     let opened = advapi32::services::handle_open_service_w(&mut HandlerContext::new(
         &mut other_engine,
         test_environment(),
@@ -905,7 +951,14 @@ fn service_ctrl_handler_status_and_dispatcher_run() {
     .expect("OpenServiceW");
     assert_ne!(opened.return_value, 0);
     let query_va = 0x8300_u64;
-    write_regs(&mut other_engine, opened.return_value, query_va, 0, 0, STACK_TOP);
+    write_regs(
+        &mut other_engine,
+        opened.return_value,
+        query_va,
+        0,
+        0,
+        STACK_TOP,
+    );
     let queried = advapi32::services::handle_query_service_status(&mut HandlerContext::new(
         &mut other_engine,
         test_environment(),
@@ -1008,7 +1061,10 @@ fn rpc_lrpc_endpoint_binding_and_dispatch_status() {
         &mut server,
     ))
     .expect("RpcServerUseProtseqEpW unsupported");
-    assert_eq!(unsupported.return_value, 1703, "RPC_S_PROTSEQ_NOT_SUPPORTED");
+    assert_eq!(
+        unsupported.return_value, 1703,
+        "RPC_S_PROTSEQ_NOT_SUPPORTED"
+    );
     write_guest_utf16(&mut engine, protseq_va, "ncalrpc");
 
     // RpcStringBindingComposeW(NULL, "ncalrpc", NULL, endpoint, NULL, &binding)
@@ -1033,7 +1089,14 @@ fn rpc_lrpc_endpoint_binding_and_dispatch_status() {
     let client_binding_va = 0x9300_u64;
     write_guest_utf16(&mut client_engine, client_binding_va, &binding_text);
     let handle_out = 0x9400_u64;
-    write_regs(&mut client_engine, client_binding_va, handle_out, 0, 0, STACK_TOP);
+    write_regs(
+        &mut client_engine,
+        client_binding_va,
+        handle_out,
+        0,
+        0,
+        STACK_TOP,
+    );
     let bound = crate::rpcrt4::handle_binding_from_string_binding_w(&mut HandlerContext::new(
         &mut client_engine,
         test_environment(),

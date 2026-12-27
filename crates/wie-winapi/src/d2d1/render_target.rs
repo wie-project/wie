@@ -485,8 +485,10 @@ pub(crate) fn dispatch(
         slots::FILL_ELLIPSE => super::draw::draw_ellipse(ctx, this, true),
         slots::DRAW_GEOMETRY => super::draw::draw_geometry(ctx, this, false),
         slots::FILL_GEOMETRY => super::draw::draw_geometry(ctx, this, true),
-        // 24: FillMesh, 25: FillOpacityMask
-        24 | 25 => ctx.finish(E_NOTIMPL),
+        // 24: FillMesh(this, mesh, brush)
+        24 => super::mesh::fill_mesh(ctx, this),
+        // 25: FillOpacityMask
+        25 => ctx.finish(E_NOTIMPL),
         slots::DRAW_BITMAP => super::draw::draw_bitmap(ctx, this),
         slots::DRAW_TEXT => super::text::draw_text(ctx, this),
         slots::DRAW_TEXT_LAYOUT => super::text::draw_text_layout(ctx, this),

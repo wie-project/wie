@@ -296,6 +296,8 @@ pub enum HostComIface {
     DCompDevice = 230,
     DCompTarget = 231,
     DCompVisual = 232,
+    DCompSurface = 233,
+    DCompTransform = 234,
     D3dBlob = 235,
 }
 
@@ -351,6 +353,8 @@ impl HostComIface {
             230 => Some(Self::DCompDevice),
             231 => Some(Self::DCompTarget),
             232 => Some(Self::DCompVisual),
+            233 => Some(Self::DCompSurface),
+            234 => Some(Self::DCompTransform),
             235 => Some(Self::D3dBlob),
             _ => None,
         }
@@ -406,7 +410,11 @@ impl HostComIface {
             }
             Self::QcapClassFactory | Self::CaptureGraphBuilder2 => "qcap.dll",
             Self::GraphicsCaptureFactory => "graphicscapture.dll",
-            Self::DCompDevice | Self::DCompTarget | Self::DCompVisual => "dcomp.dll",
+            Self::DCompDevice
+            | Self::DCompTarget
+            | Self::DCompVisual
+            | Self::DCompSurface
+            | Self::DCompTransform => "dcomp.dll",
             Self::D3dBlob => "d3dcompiler_47.dll",
         }
     }
@@ -462,6 +470,8 @@ impl HostComIface {
             Self::DCompDevice => "IDCompositionDevice",
             Self::DCompTarget => "IDCompositionTarget",
             Self::DCompVisual => "IDCompositionVisual",
+            Self::DCompSurface => "IDCompositionSurface",
+            Self::DCompTransform => "IDCompositionTransform",
             Self::D3dBlob => "ID3DBlob",
         }
     }
@@ -882,6 +892,7 @@ impl Direct3D9Method {
 pub enum Device9Method {
     Release = 2,
     Present = 17,
+    GetDeviceCaps = 20,
     CreateTexture = 23,
     CreateVertexBuffer = 26,
     CreateIndexBuffer = 27,
@@ -944,6 +955,7 @@ impl Device9Method {
         match v {
             2 => Some(Self::Release),
             17 => Some(Self::Present),
+            20 => Some(Self::GetDeviceCaps),
             23 => Some(Self::CreateTexture),
             26 => Some(Self::CreateVertexBuffer),
             27 => Some(Self::CreateIndexBuffer),
@@ -1010,6 +1022,7 @@ impl Device9Method {
         match self {
             Self::Release => Cow::Borrowed("IDirect3DDevice9::Release"),
             Self::Present => Cow::Borrowed("IDirect3DDevice9::Present"),
+            Self::GetDeviceCaps => Cow::Borrowed("IDirect3DDevice9::GetDeviceCaps"),
             Self::CreateTexture => Cow::Borrowed("IDirect3DDevice9::CreateTexture"),
             Self::CreateRenderTarget => Cow::Borrowed("IDirect3DDevice9::CreateRenderTarget"),
             Self::CreateVertexBuffer => Cow::Borrowed("IDirect3DDevice9::CreateVertexBuffer"),

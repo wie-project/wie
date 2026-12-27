@@ -14,6 +14,7 @@
 use ahash::HashMap;
 
 pub(super) mod arrays;
+pub(crate) mod fbo;
 mod fragment;
 pub(super) mod glsl;
 pub(super) mod glsl_exec;
@@ -24,6 +25,7 @@ mod matrix;
 mod neon;
 mod raster;
 mod sample;
+pub(crate) mod vao;
 
 use crate::d3d9_render::{
     IDENTITY, Mat4, NEAR_CLIP_W, ScreenVertex, Viewport, clip_to_viewport, mat4_mul,
@@ -117,6 +119,20 @@ const GL_PROJECTION_MATRIX: u32 = 0x0BA7;
 const GL_TEXTURE_MATRIX: u32 = 0x0BA8;
 const GL_CURRENT_COLOR: u32 = 0x0B00;
 const GL_CURRENT_TEXTURE_COORDS: u32 = 0x0B03;
+/// `GL_STENCIL_BITS` (glGetIntegerv).
+pub(crate) const GL_STENCIL_BITS: u32 = 0x0D57;
+/// `GL_DEPTH_BITS`.
+pub(crate) const GL_DEPTH_BITS: u32 = 0x0D56;
+/// `GL_MAX_SAMPLES`.
+pub(crate) const GL_MAX_SAMPLES: u32 = 0x8D57;
+/// `GL_MAX_VERTEX_ATTRIBS`.
+pub(crate) const GL_MAX_VERTEX_ATTRIBS: u32 = 0x8869;
+/// Advertised multisample count (`glRenderbufferStorageMultisample`).
+pub(crate) const MAX_SAMPLES: u32 = 4;
+/// Advertised `GL_DEPTH_BITS` value.
+const DEPTH_BITS: u32 = 24;
+/// Advertised `GL_STENCIL_BITS` value.
+const STENCIL_BITS: u32 = 8;
 /// Maximum matrix-stack depth (GL guarantees ≥ 32 for MODELVIEW).
 const MAX_MATRIX_DEPTH: usize = 32;
 /// Advertised `GL_MAX_TEXTURE_SIZE` (the sampler handles any size).
@@ -137,6 +153,10 @@ pub(crate) struct GlVertex {
     tex: [f32; 4],
     /// Current normal (lighting + vertex-shader input).
     normal: [f32; 3],
+    /// `gl_VertexID` the vertex shader sees (immediate mode reports 0).
+    vertex_id: u32,
+    /// `gl_InstanceID` the vertex shader sees (0 outside instanced draws).
+    instance_id: u32,
 }
 
 /// A guest texture object (`glGenTextures`/`glBindTexture`).
@@ -262,6 +282,47 @@ pub(crate) struct GlCtx {
     material_shininess: f32,
     /// Current normal (immediate mode + lighting).
     current_normal: [f32; 3],
+    // ── Stencil buffer (GL 1.0 state, GL 3.0 draw-buffer integration) ───
+    /// Stencil buffer of the active target (8 bits per pixel, 0 = clear).
+    pub(crate) stencil: Vec<u8>,
+    /// `glClearStencil` value.
+    clear_stencil: u8,
+    /// `GL_STENCIL_TEST` enabled.
+    pub(crate) stencil_test: bool,
+    /// Front-face stencil state.
+    pub(crate) stencil_front: fbo::StencilFace,
+    /// Back-face stencil state.
+    pub(crate) stencil_back: fbo::StencilFace,
+    // ── Framebuffer objects (GL 3.0) ────────────────────────────────────
+    /// `glGenFramebuffers` objects.
+    pub(crate) framebuffers: Vec<fbo::FramebufferObject>,
+    /// Next `glGenFramebuffers` name.
+    next_framebuffer_id: u32,
+    /// The DRAW framebuffer binding (0 = the window framebuffer).
+    pub(crate) bound_draw_fbo: u32,
+    /// The READ framebuffer binding (`glReadPixels` / blit source).
+    pub(crate) bound_read_fbo: u32,
+    /// `glGenRenderbuffers` objects.
+    pub(crate) renderbuffers: Vec<fbo::RenderbufferObject>,
+    /// Next `glGenRenderbuffers` name.
+    next_renderbuffer_id: u32,
+    /// `glBindRenderbuffer` binding.
+    pub(crate) bound_renderbuffer: u32,
+    /// The window framebuffer's buffers, parked while a user FBO is bound.
+    default_target: Option<fbo::TargetBuffers>,
+    /// Whether the draw target's draw-buffer list keeps colour writes.
+    pub(crate) color_writes: bool,
+    // ── Vertex array objects + uniform buffers (GL 3.0) ─────────────────
+    /// `glGenVertexArrays` objects.
+    pub(crate) vertex_arrays: Vec<vao::VertexArrayObject>,
+    /// Next `glGenVertexArrays` name.
+    next_vertex_array_id: u32,
+    /// `glBindVertexArray` binding (0 = the legacy current-state path).
+    pub(crate) bound_vertex_array: u32,
+    /// Uniform-buffer binding points (`glBindBufferBase` / `glBindBufferRange`).
+    pub(crate) uniform_buffer_bindings: Vec<vao::UniformBufferBinding>,
+    /// `glBindBuffer(GL_UNIFORM_BUFFER, …)` binding.
+    pub(crate) bound_uniform_buffer: u32,
     /// `glShadeModel` — `GL_SMOOTH` (default) or `GL_FLAT`.
     shade_model: u32,
     // ── Display lists ───────────────────────────────────────────────────
@@ -349,6 +410,25 @@ impl GlCtx {
             material_emission: [0.0, 0.0, 0.0, 1.0],
             material_shininess: 0.0,
             current_normal: [0.0, 0.0, 1.0],
+            stencil: Vec::new(),
+            clear_stencil: 0,
+            stencil_test: false,
+            stencil_front: fbo::StencilFace::default(),
+            stencil_back: fbo::StencilFace::default(),
+            framebuffers: Vec::new(),
+            next_framebuffer_id: 1,
+            bound_draw_fbo: 0,
+            bound_read_fbo: 0,
+            renderbuffers: Vec::new(),
+            next_renderbuffer_id: 1,
+            bound_renderbuffer: 0,
+            default_target: None,
+            color_writes: true,
+            vertex_arrays: Vec::new(),
+            next_vertex_array_id: 1,
+            bound_vertex_array: 0,
+            uniform_buffer_bindings: Vec::new(),
+            bound_uniform_buffer: 0,
             shade_model: GL_SMOOTH,
             lists: Vec::new(),
             list_compile: None,
@@ -445,6 +525,8 @@ fn clip_vertex(ctx: &GlCtx, v: &GlVertex) -> GlClipVertex {
                     normal: v.normal,
                     texcoord: v.tex,
                     mvp: mat4_mul(&mv, &proj),
+                    vertex_id: v.vertex_id,
+                    instance_id: v.instance_id,
                 },
             );
             let color = if out.wrote_front_color {
@@ -745,6 +827,9 @@ pub(crate) fn gl_vertex(ctx: &mut GlCtx, x: f32, y: f32, z: f32, w: f32) {
         color,
         tex: ctx.current_texcoord,
         normal: ctx.current_normal,
+        // Immediate mode has no vertex/instance index (GL reports 0).
+        vertex_id: 0,
+        instance_id: 0,
     });
 }
 
@@ -910,6 +995,9 @@ pub(crate) fn gl_clear(ctx: &mut GlCtx, mask: u32) {
     }
     if mask & GL_DEPTH_BUFFER_BIT != 0 {
         ctx.depth.fill(ctx.clear_depth);
+    }
+    if mask & fbo::GL_STENCIL_BUFFER_BIT != 0 {
+        ctx.stencil.fill(ctx.clear_stencil);
     }
 }
 
@@ -1089,6 +1177,7 @@ pub(crate) fn gl_enable(ctx: &mut GlCtx, cap: u32) {
         GL_BLEND => ctx.blend = true,
         GL_TEXTURE_2D => ctx.texture_2d = true,
         GL_LIGHTING => ctx.lighting = true,
+        fbo::GL_STENCIL_TEST => ctx.stencil_test = true,
         GL_LIGHT0..=0x4007 => ctx.set_light_enabled(cap, true),
         _ => {
             // Legacy apps enable many caps this renderer does not model
@@ -1108,6 +1197,7 @@ pub(crate) fn gl_disable(ctx: &mut GlCtx, cap: u32) {
         GL_BLEND => ctx.blend = false,
         GL_TEXTURE_2D => ctx.texture_2d = false,
         GL_LIGHTING => ctx.lighting = false,
+        fbo::GL_STENCIL_TEST => ctx.stencil_test = false,
         GL_LIGHT0..=0x4007 => ctx.set_light_enabled(cap, false),
         _ => {
             tracing::debug!(target: "wiegui", cap, "glDisable: accepted-and-ignored cap");
@@ -1426,6 +1516,16 @@ pub(crate) fn gl_integerv(ctx: &mut GlCtx, pname: u32) -> Vec<u32> {
         }
         GL_MAX_LIGHTS => vec![8],
         GL_MAX_LIST_NESTING => vec![64],
+        fbo::GL_FRAMEBUFFER_BINDING => vec![ctx.bound_draw_fbo],
+        fbo::GL_READ_FRAMEBUFFER_BINDING => vec![ctx.bound_read_fbo],
+        fbo::GL_RENDERBUFFER_BINDING => vec![ctx.bound_renderbuffer],
+        vao::GL_VERTEX_ARRAY_BINDING => vec![ctx.bound_vertex_array],
+        vao::GL_UNIFORM_BUFFER_BINDING => vec![ctx.bound_uniform_buffer],
+        GL_MAX_SAMPLES => vec![MAX_SAMPLES],
+        GL_MAX_VERTEX_ATTRIBS => vec![vao::MAX_VERTEX_ATTRIBS],
+        vao::GL_MAX_UNIFORM_BUFFER_BINDINGS_PNAME => vec![vao::MAX_UNIFORM_BUFFER_BINDINGS],
+        GL_DEPTH_BITS => vec![DEPTH_BITS],
+        GL_STENCIL_BITS => vec![STENCIL_BITS],
         _ => Vec::new(),
     }
 }
@@ -1457,9 +1557,13 @@ pub(crate) fn gl_floatv(ctx: &mut GlCtx, pname: u32) -> Vec<f32> {
     }
 }
 
-/// `glReadPixels` — GL_RGBA / GL_UNSIGNED_BYTE reads of the backbuffer
-/// (GL y from the bottom; rows outside the framebuffer read as zero).
-/// Unsupported formats return an empty buffer (the caller writes nothing).
+/// `glReadPixels` — formats: `GL_RGBA`/`GL_UNSIGNED_BYTE` (colour),
+/// `GL_DEPTH_COMPONENT`/`GL_FLOAT`, `GL_STENCIL_INDEX`/`GL_UNSIGNED_BYTE`.
+///
+/// Reads the READ framebuffer (`glBindFramebuffer(GL_READ_FRAMEBUFFER, …)`),
+/// which is the DRAW framebuffer unless an app split them. GL y counts from
+/// the bottom; rows outside the framebuffer read as zero. Unsupported
+/// formats return an empty buffer (the caller writes nothing).
 pub(crate) fn gl_read_pixels(
     ctx: &GlCtx,
     x: i32,
@@ -1469,36 +1573,93 @@ pub(crate) fn gl_read_pixels(
     format: u32,
     pixel_type: u32,
 ) -> Vec<u8> {
-    if format != GL_RGBA || pixel_type != GL_UNSIGNED_BYTE || width <= 0 || height <= 0 {
+    let supported = matches!(
+        (format, pixel_type),
+        (GL_RGBA, GL_UNSIGNED_BYTE)
+            | (fbo::GL_DEPTH_COMPONENT, fbo::GL_FLOAT)
+            | (fbo::GL_STENCIL_INDEX, GL_UNSIGNED_BYTE)
+    );
+    if !supported || width <= 0 || height <= 0 {
         return Vec::new();
     }
-    let fb_w = i32::try_from(ctx.width).unwrap_or(0);
-    let fb_h = i32::try_from(ctx.height).unwrap_or(0);
-    let mut rgba_bytes = Vec::with_capacity(
+    if ctx.bound_read_fbo != ctx.bound_draw_fbo {
+        let snapshot = fbo::snapshot_read_target(ctx);
+        return read_pixels_from(
+            snapshot.width,
+            snapshot.height,
+            &snapshot.color,
+            &snapshot.depth,
+            &snapshot.stencil,
+            [x, y, width, height],
+            format,
+        );
+    }
+    read_pixels_from(
+        ctx.width,
+        ctx.height,
+        &ctx.backbuffer,
+        &ctx.depth,
+        &ctx.stencil,
+        [x, y, width, height],
+        format,
+    )
+}
+
+/// The per-pixel readback loop (GL y from the bottom, top-down storage).
+fn read_pixels_from(
+    fb_width: u32,
+    fb_height: u32,
+    color: &[u32],
+    depth: &[f32],
+    stencil: &[u8],
+    rect: [i32; 4],
+    format: u32,
+) -> Vec<u8> {
+    let [x, y, width, height] = rect;
+    let fb_w = i32::try_from(fb_width).unwrap_or(0);
+    let fb_h = i32::try_from(fb_height).unwrap_or(0);
+    let bytes_per_pixel = if format == fbo::GL_STENCIL_INDEX {
+        1
+    } else {
+        4
+    };
+    let mut out = Vec::with_capacity(
         usize::try_from(width.saturating_mul(height))
             .unwrap_or(0)
-            .saturating_mul(4),
+            .saturating_mul(bytes_per_pixel),
     );
     for row in 0..height {
-        // GL y is from the bottom; the backbuffer is top-down.
+        // GL y is from the bottom; the buffers are top-down.
         let src_row = fb_h.saturating_sub(y.saturating_add(row)).saturating_sub(1);
         for col in 0..width {
             let src_x = x.saturating_add(col);
-            let pixel = if src_x >= 0 && src_x < fb_w && src_row >= 0 && src_row < fb_h {
-                let index = usize::try_from(src_row)
-                    .unwrap_or(0)
-                    .saturating_mul(usize::try_from(ctx.width).unwrap_or(0))
-                    .saturating_add(usize::try_from(src_x).unwrap_or(0));
-                ctx.backbuffer.get(index).copied().unwrap_or(0)
+            let index = if src_x >= 0 && src_x < fb_w && src_row >= 0 && src_row < fb_h {
+                Some(
+                    usize::try_from(src_row)
+                        .unwrap_or(0)
+                        .saturating_mul(usize::try_from(fb_width).unwrap_or(0))
+                        .saturating_add(usize::try_from(src_x).unwrap_or(0)),
+                )
             } else {
-                0
+                None
             };
-            // glReadPixels hands back RGBA byte order, which is the unpack
-            // order directly.
-            rgba_bytes.extend_from_slice(&unpack_rgba(pixel));
+            match format {
+                GL_RGBA => {
+                    let pixel = index.and_then(|i| color.get(i)).copied().unwrap_or(0);
+                    out.extend_from_slice(&unpack_rgba(pixel));
+                }
+                fbo::GL_DEPTH_COMPONENT => {
+                    let value = index.and_then(|i| depth.get(i)).copied().unwrap_or(0.0);
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                _ => {
+                    let value = index.and_then(|i| stencil.get(i)).copied().unwrap_or(0);
+                    out.push(value);
+                }
+            }
         }
     }
-    rgba_bytes
+    out
 }
 
 /// Size the context's framebuffer (backbuffer + depth) to `width` × `height`,
@@ -1506,6 +1667,11 @@ pub(crate) fn gl_read_pixels(
 /// content — the GL behavior for a default-framebuffer size change.
 pub(crate) fn gl_ensure_framebuffer(ctx: &mut GlCtx, width: u32, height: u32) {
     if width == 0 || height == 0 {
+        return;
+    }
+    // A bound user FBO owns the working buffers; the window size is the
+    // DEFAULT framebuffer's (parked in `default_target` meanwhile).
+    if ctx.bound_draw_fbo != 0 {
         return;
     }
     if ctx.width == width && ctx.height == height {
@@ -1516,6 +1682,43 @@ pub(crate) fn gl_ensure_framebuffer(ctx: &mut GlCtx, width: u32, height: u32) {
     let pixel_count = usize::try_from(width.checked_mul(height).unwrap_or(0)).unwrap_or(0);
     ctx.backbuffer = vec![0; pixel_count];
     ctx.depth = vec![ctx.clear_depth; pixel_count];
+    ctx.stencil = vec![ctx.clear_stencil; pixel_count];
+}
+
+/// Size the framebuffer the present path publishes (the WINDOW framebuffer)
+/// to the surface and return its dimensions.
+///
+/// A user FBO that is still bound at swap time does NOT become the presented
+/// frame — GL presents the window framebuffer — so the parked default target
+/// is resized instead of the FBO's working buffers.
+fn ensure_present_target(ctx: &mut GlCtx, surface_w: u32, surface_h: u32) -> (u32, u32) {
+    if ctx.bound_draw_fbo == 0 {
+        gl_ensure_framebuffer(ctx, surface_w, surface_h);
+        return (ctx.width, ctx.height);
+    }
+    let Some(default) = ctx.default_target.as_mut() else {
+        return (0, 0);
+    };
+    if default.width != surface_w || default.height != surface_h {
+        let pixel_count = usize::try_from(surface_w.saturating_mul(surface_h)).unwrap_or(0);
+        default.width = surface_w;
+        default.height = surface_h;
+        default.color = vec![0; pixel_count];
+        default.depth = vec![ctx.clear_depth; pixel_count];
+        default.stencil = vec![ctx.clear_stencil; pixel_count];
+    }
+    (default.width, default.height)
+}
+
+/// The pixels the present path publishes — the window framebuffer's, even
+/// with a user FBO bound.
+fn present_pixels(ctx: &GlCtx) -> &[u32] {
+    if ctx.bound_draw_fbo == 0 {
+        return &ctx.backbuffer;
+    }
+    ctx.default_target
+        .as_ref()
+        .map_or(&[], |default| default.color.as_slice())
 }
 
 /// Snapshot the rendered backbuffer as a 0RGB frame for the present path,
@@ -1525,12 +1728,13 @@ pub(crate) fn gl_frame_0rgb(
     surface_w: u32,
     surface_h: u32,
 ) -> (u32, u32, Vec<u32>) {
-    gl_ensure_framebuffer(ctx, surface_w, surface_h);
-    let mut frame = Vec::with_capacity(ctx.backbuffer.len());
-    for pixel in &ctx.backbuffer {
+    let (width, height) = ensure_present_target(ctx, surface_w, surface_h);
+    let source = present_pixels(ctx);
+    let mut frame = Vec::with_capacity(source.len());
+    for pixel in source {
         frame.push(pixel & 0x00FF_FFFF);
     }
-    (ctx.width, ctx.height, frame)
+    (width, height, frame)
 }
 
 /// Q9/C: raster directly into the pooled WindowSurface slice (the one
@@ -1549,12 +1753,11 @@ pub(crate) fn gl_frame_into(
     if logical_w == 0 || height == 0 || padded_w == 0 {
         return false;
     }
-    gl_ensure_framebuffer(ctx, surface_w, surface_h);
-    let framebuffer_w = ctx.width;
-    let framebuffer_h = ctx.height;
+    let (framebuffer_w, framebuffer_h) = ensure_present_target(ctx, surface_w, surface_h);
     if framebuffer_w == 0 || framebuffer_h == 0 {
         return false;
     }
+    let source = present_pixels(ctx);
     if framebuffer_w == logical_w && framebuffer_h == height {
         // 1:1 — one NEON mask pass per row, straight into the padded stride.
         // This is the same conversion `mask_bgra_to_0rgb` does for the software
@@ -1565,8 +1768,7 @@ pub(crate) fn gl_frame_into(
         let row_len = usize::try_from(logical_w).unwrap_or(0);
         for y in 0..usize::try_from(height).unwrap_or(0) {
             let (Some(src_row), Some(dst_row)) = (
-                ctx.backbuffer
-                    .get(y * src_stride..(y * src_stride).saturating_add(row_len)),
+                source.get(y * src_stride..(y * src_stride).saturating_add(row_len)),
                 dst.get_mut(y * dst_stride..(y * dst_stride).saturating_add(row_len)),
             ) else {
                 continue;
@@ -1581,7 +1783,7 @@ pub(crate) fn gl_frame_into(
         wie_cpu::stretch_nearest_masked_strided(
             dst,
             padded_w,
-            &ctx.backbuffer,
+            source,
             framebuffer_w,
             framebuffer_h,
             logical_w,
@@ -1599,3 +1801,15 @@ pub(crate) fn gl_frame_into(
     clippy::cast_precision_loss
 )]
 mod tests;
+
+// The GL 3.x core-profile suite: FBOs, blit, readback, stencil, VAOs,
+// instancing, uniform buffers and the 1.30–3.30 GLSL front end.
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::as_conversions,
+    clippy::float_cmp,
+    clippy::cast_precision_loss,
+    clippy::too_many_lines
+)]
+mod tests_gl3;

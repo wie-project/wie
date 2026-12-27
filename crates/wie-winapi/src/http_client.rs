@@ -239,9 +239,9 @@ fn hex_value(byte: u8) -> Option<u8> {
 /// Split `host[:port]`, honouring `[v6]:port` and a bare IPv6 literal.
 fn split_host_port(text: &str, default_port: u16) -> Result<(String, u16)> {
     if let Some(rest) = text.strip_prefix('[') {
-        let (host, tail) = rest.split_once(']').ok_or_else(|| {
-            HttpError::InvalidUrl(format!("unterminated IPv6 literal {text:?}"))
-        })?;
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| HttpError::InvalidUrl(format!("unterminated IPv6 literal {text:?}")))?;
         let port = match tail.strip_prefix(':') {
             Some(port_text) => parse_port(port_text, default_port)?,
             None if tail.is_empty() => default_port,
@@ -378,8 +378,7 @@ impl Proxy {
     /// what makes a guest that configures nothing still work behind a proxy.
     pub(crate) fn from_environment() -> Self {
         let http = proxy_from_env(&["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]);
-        let https = proxy_from_env(&["https_proxy", "HTTPS_PROXY"])
-            .or_else(|| http.clone());
+        let https = proxy_from_env(&["https_proxy", "HTTPS_PROXY"]).or_else(|| http.clone());
         let mut bypass = Vec::new();
         for name in ["no_proxy", "NO_PROXY"] {
             if let Ok(raw) = std::env::var(name) {
@@ -601,10 +600,9 @@ fn establish_tunnel(tcp: &mut TcpStream, authority: &str) -> Result<()> {
         .and_then(|token| token.parse::<u16>().ok())
         .unwrap_or(0);
     if !(200..300).contains(&status) {
-        return Err(HttpError::Protocol(format!(
-            "proxy CONNECT to {authority} answered {status}"
-        ))
-        .into());
+        return Err(
+            HttpError::Protocol(format!("proxy CONNECT to {authority} answered {status}")).into(),
+        );
     }
     Ok(())
 }
@@ -614,7 +612,8 @@ fn establish_tunnel(tcp: &mut TcpStream, authority: &str) -> Result<()> {
 /// Built once: assembling the root store and validating the provider's cipher
 /// suites is the expensive part, and every connection shares the result.
 fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
-    static CONFIG: OnceLock<std::result::Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    static CONFIG: OnceLock<std::result::Result<Arc<rustls::ClientConfig>, String>> =
+        OnceLock::new();
     let built = CONFIG.get_or_init(|| {
         build_tls_config()
             .map(Arc::new)
@@ -651,13 +650,19 @@ fn build_tls_config() -> Result<rustls::ClientConfig> {
 }
 
 /// Wrap `tcp` in a TLS client session for `server_name`.
-fn tls_wrap(tcp: TcpStream, server_name: &str) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+fn tls_wrap(
+    tcp: TcpStream,
+    server_name: &str,
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
     let config = tls_config()?;
     // rustls wants a server name without a zone id. It accepts a DNS name or an
     // address: an address is verified against the certificate's IP SAN, and a
     // name that is neither is refused rather than silently verifying nothing.
     let name = rustls::pki_types::ServerName::try_from(server_name.to_owned()).map_err(|_| {
-        HttpError::Tls(server_name.to_owned(), "not a DNS name usable for SNI".to_owned())
+        HttpError::Tls(
+            server_name.to_owned(),
+            "not a DNS name usable for SNI".to_owned(),
+        )
     })?;
     let connection = rustls::ClientConnection::new(config, name)
         .map_err(|e| HttpError::Tls(server_name.to_owned(), e.to_string()))?;
@@ -768,13 +773,7 @@ fn is_redirect(status: u16) -> bool {
 }
 
 /// One request/response round trip, no redirect handling.
-fn exchange(
-    url: &Url,
-    verb: &str,
-    headers: &[u8],
-    body: &[u8],
-    proxy: &Proxy,
-) -> Result<Response> {
+fn exchange(url: &Url, verb: &str, headers: &[u8], body: &[u8], proxy: &Proxy) -> Result<Response> {
     let endpoint = proxy.endpoint_for(url);
     let target = match endpoint {
         // A proxy fetching a plain-HTTP URL is given the absolute URI; inside a
@@ -826,9 +825,9 @@ fn read_response(stream: Box<dyn Stream>) -> Result<Response> {
     }
 
     let headers = header_map(&head);
-    let chunked = headers
-        .iter()
-        .any(|(name, value)| name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked"));
+    let chunked = headers.iter().any(|(name, value)| {
+        name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked")
+    });
     let content_length = headers
         .iter()
         .find(|(name, _)| name == "content-length")
@@ -935,10 +934,9 @@ fn read_head_bytewise(stream: &mut impl Read) -> Result<Vec<u8>> {
             return Ok(head);
         }
         if head.len() > MAX_RESPONSE_HEAD {
-            return Err(HttpError::Protocol(
-                "proxy CONNECT response head too large".to_owned(),
-            )
-            .into());
+            return Err(
+                HttpError::Protocol("proxy CONNECT response head too large".to_owned()).into(),
+            );
         }
     }
 }
@@ -1144,7 +1142,10 @@ mod tests {
     fn test_parse_url_rejects_garbage() {
         assert!(parse_url("example.com/no-scheme").is_err());
         assert!(parse_url("http://").is_err(), "no host");
-        assert!(parse_url("gopher://example.com/").is_err(), "unsupported scheme");
+        assert!(
+            parse_url("gopher://example.com/").is_err(),
+            "unsupported scheme"
+        );
         assert!(parse_url("http://example.com:notaport/").is_err());
     }
 
@@ -1164,11 +1165,7 @@ mod tests {
             "a proxy wants the absolute URI"
         );
         let v6 = parse_url("http://[::1]:8080/x").expect("parse");
-        assert_eq!(
-            v6.authority(),
-            "[::1]:8080",
-            "an IPv6 host stays bracketed"
-        );
+        assert_eq!(v6.authority(), "[::1]:8080", "an IPv6 host stays bracketed");
     }
 
     // --- redirect resolution ---
@@ -1183,10 +1180,7 @@ mod tests {
         let scheme_relative = base.join("//other.example/x").expect("scheme relative");
         assert_eq!(scheme_relative.scheme, Scheme::Http);
         assert_eq!(scheme_relative.host, "other.example");
-        assert_eq!(
-            base.join("/root").expect("absolute path").path,
-            "/root"
-        );
+        assert_eq!(base.join("/root").expect("absolute path").path, "/root");
         assert_eq!(
             base.join("sibling").expect("relative path").path,
             "/dir/sibling"
@@ -1209,13 +1203,25 @@ mod tests {
     #[test]
     fn test_proxy_endpoint_parsing() {
         let bare = ProxyEndpoint::parse("proxy.example:3128").expect("bare");
-        assert_eq!(bare, ProxyEndpoint { host: "proxy.example".into(), port: 3128 });
+        assert_eq!(
+            bare,
+            ProxyEndpoint {
+                host: "proxy.example".into(),
+                port: 3128
+            }
+        );
         let with_scheme = ProxyEndpoint::parse("http://proxy.example:3128/").expect("scheme");
-        assert_eq!(with_scheme, ProxyEndpoint { host: "proxy.example".into(), port: 3128 });
+        assert_eq!(
+            with_scheme,
+            ProxyEndpoint {
+                host: "proxy.example".into(),
+                port: 3128
+            }
+        );
         let defaulted = ProxyEndpoint::parse("proxy.example").expect("default port");
         assert_eq!(defaulted.port, 8080);
-        let with_credentials = ProxyEndpoint::parse("http://user:pw@proxy.example:8080")
-            .expect("credentials");
+        let with_credentials =
+            ProxyEndpoint::parse("http://user:pw@proxy.example:8080").expect("credentials");
         assert_eq!(
             with_credentials.host, "proxy.example",
             "credentials are not part of the endpoint"
@@ -1226,7 +1232,10 @@ mod tests {
     #[test]
     fn test_proxy_bypass_matching() {
         let proxy = Proxy {
-            explicit_http: Some(ProxyEndpoint { host: "p".into(), port: 8080 }),
+            explicit_http: Some(ProxyEndpoint {
+                host: "p".into(),
+                port: 8080,
+            }),
             explicit_https: None,
             explicit_bypass: vec!["localhost".into(), ".internal.example".into()],
         };
@@ -1236,7 +1245,9 @@ mod tests {
             "an exact bypass entry matches"
         );
         assert!(
-            proxy.endpoint_for(&http("http://api.internal.example/x")).is_none(),
+            proxy
+                .endpoint_for(&http("http://api.internal.example/x"))
+                .is_none(),
             "a dotted entry covers subdomains"
         );
         assert!(
@@ -1253,9 +1264,7 @@ mod tests {
 
     #[test]
     fn test_read_response_content_length() {
-        let response = parse_response(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
-        );
+        let response = parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
         assert_eq!(response.status_code, 200);
         assert_eq!(response.status_line, "HTTP/1.1 200 OK");
         assert_eq!(response.body, b"hello");
@@ -1280,17 +1289,14 @@ mod tests {
 
     #[test]
     fn test_read_response_close_delimited_body() {
-        let response = parse_response(
-            b"HTTP/1.1 200 OK\r\n\r\nuntil-eof",
-        );
+        let response = parse_response(b"HTTP/1.1 200 OK\r\n\r\nuntil-eof");
         assert_eq!(response.body, b"until-eof");
     }
 
     #[test]
     fn test_read_response_skips_interim_1xx() {
-        let response = parse_response(
-            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",
-        );
+        let response =
+            parse_response(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n");
         assert_eq!(
             response.status_code, 204,
             "an interim 100 is not the answer"

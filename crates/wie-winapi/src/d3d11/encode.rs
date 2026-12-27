@@ -144,6 +144,22 @@ impl Renderer {
                     end_pass(&mut pass);
                     self.generate_mips(command_buffer, *view, state)?;
                 }
+                Command::ResolveSubresource {
+                    dest,
+                    dest_subresource,
+                    source,
+                    source_subresource,
+                } => {
+                    let mut open = pass.take();
+                    end_pass(&mut open);
+                    let request = ResolveRequest {
+                        dest: *dest,
+                        dest_subresource: *dest_subresource,
+                        source: *source,
+                        source_subresource: *source_subresource,
+                    };
+                    self.resolve_subresource(command_buffer, &request, state)?;
+                }
             }
         }
         end_pass(&mut pass);
@@ -766,6 +782,52 @@ impl Renderer {
         Ok(())
     }
 
+    /// `ResolveSubresource` as a Metal multisample resolve.
+    ///
+    /// One pass with the multisampled texture as its colour attachment and the
+    /// destination as its resolve target, and no draws: the store action is the
+    /// resolve. Metal validates the pair — the destination must be single-sample,
+    /// the same size and format, and created with `RENDER_TARGET` usage — so a
+    /// destination that cannot receive the resolve is reported rather than
+    /// written into.
+    fn resolve_subresource(
+        &self,
+        command_buffer: &CommandBuffer,
+        request: &ResolveRequest,
+        state: &D3d11State,
+    ) -> Result<(), String> {
+        let (Some(source), Some(dest)) = (
+            self.textures.get(&request.source),
+            self.textures.get(&request.dest),
+        ) else {
+            return Ok(());
+        };
+        if source.sample_count <= 1 || dest.sample_count != 1 {
+            return Ok(());
+        }
+        let mut descriptor = RenderPassDescriptor::new();
+        descriptor
+            .push_color(
+                PassColorAttachment::new(&source.texture)
+                    .with_resolve_texture(&dest.texture)
+                    .with_load(ColorLoad::Load)
+                    .with_store(StoreAction::MultisampleResolve),
+            )
+            .map_err(|error| format!("resolve attachment: {error}"))?;
+        let encoder =
+            begin(command_buffer, &descriptor).map_err(|error| format!("resolve pass: {error}"))?;
+        let statistics = encoder.end();
+        stats::add_encoder(
+            u64::from(statistics.draws),
+            u64::from(statistics.pipeline_switches),
+            u64::from(statistics.redundant_skipped),
+        );
+        // The mirror was resolved when the call was recorded; the metadata here
+        // only says which pair reached Metal.
+        let _ = (request.dest_subresource, request.source_subresource, state);
+        Ok(())
+    }
+
     /// `GenerateMips` through a blit encoder.
     fn generate_mips(
         &self,
@@ -789,6 +851,18 @@ impl Renderer {
             .map_err(|error| format!("generate mips: {error}"))?;
         Ok(())
     }
+}
+
+/// One `ResolveSubresource` the replay has to lower.
+pub(crate) struct ResolveRequest {
+    /// The single-sample destination resource.
+    pub(crate) dest: u64,
+    /// The destination subresource.
+    pub(crate) dest_subresource: u32,
+    /// The multisampled source resource.
+    pub(crate) source: u64,
+    /// The source subresource.
+    pub(crate) source_subresource: u32,
 }
 
 /// The swap chain frame a colour view draws into, if it is a backbuffer.

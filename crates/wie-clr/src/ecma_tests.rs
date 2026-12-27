@@ -92,7 +92,9 @@ struct Harness<H: HostBridge> {
 impl<H: HostBridge> Harness<H> {
     fn load(vm: ClrVm<H>, image: Vec<u8>) -> Self {
         let mut vm = vm;
-        let module = vm.load_module_bytes("test.exe", image).expect("image loads");
+        let module = vm
+            .load_module_bytes("test.exe", image)
+            .expect("image loads");
         Self { vm, module }
     }
 
@@ -242,9 +244,23 @@ fn build_vtable() -> Vec<u8> {
     assert_eq!((animal, dog, program), (2, 3, 4));
 
     // virtual + newslot on the base, virtual (override) on the derived type.
-    md.method_def(Some(animal_speak), 0, 0x0146, "Speak", &sig_instance(0x08), 1);
+    md.method_def(
+        Some(animal_speak),
+        0,
+        0x0146,
+        "Speak",
+        &sig_instance(0x08),
+        1,
+    );
     md.method_def(Some(dog_speak), 0, 0x0046, "Speak", &sig_instance(0x08), 1);
-    md.method_def(Some(call), 0, 0x0016, "Call", &[0x00, 0x01, 0x08, 0x12, coded_type_def(animal)], 1);
+    md.method_def(
+        Some(call),
+        0,
+        0x0016,
+        "Call",
+        &[0x00, 0x01, 0x08, 0x12, coded_type_def(animal)],
+        1,
+    );
 
     let speak = md.member_ref(Ref::TypeDef(animal), "Speak", &sig_instance(0x08));
     assert_eq!(speak, 1);
@@ -256,10 +272,13 @@ fn build_vtable() -> Vec<u8> {
 fn callvirt_dispatches_to_the_override() {
     let mut fixture = harness(build_vtable());
     let dog = fixture.type_id("Test.Dog");
-    let instance = fixture.vm.heap_mut().allocate(crate::heap::ClrObject::Instance {
-        type_id: dog,
-        fields: Vec::new(),
-    });
+    let instance = fixture
+        .vm
+        .heap_mut()
+        .allocate(crate::heap::ClrObject::Instance {
+            type_id: dog,
+            fields: Vec::new(),
+        });
     assert_eq!(
         fixture.call("Test.Program", "Call", &[ClrValue::ObjectRef(instance)]),
         ClrValue::I4(2),
@@ -373,7 +392,11 @@ fn build_explicit_override() -> Vec<u8> {
 
     // call Pair.Get (non-virtual, resolved to its own row)
     let mut direct = Code::new();
-    direct.op(Opcode::LDARG_0).op(Opcode::CALL).token(method_token(2)).op(Opcode::RET);
+    direct
+        .op(Opcode::LDARG_0)
+        .op(Opcode::CALL)
+        .token(method_token(2))
+        .op(Opcode::RET);
     let direct = tiny_body(&direct.finish());
 
     let mut builder = ImageBuilder::new();
@@ -396,9 +419,30 @@ fn build_explicit_override() -> Vec<u8> {
     md.interface_impl(pair, Ref::TypeDef(pair_iface));
     md.method_def(None, 0, 0x0446, "Get", &sig_instance(0x08), 1);
     md.method_def(Some(public_get), 0, 0x0006, "Get", &sig_instance(0x08), 1);
-    md.method_def(Some(explicit_get), 0, 0x0006, "Test.IPair.Get", &sig_instance(0x08), 1);
-    md.method_def(Some(ask), 0, 0x0016, "Ask", &[0x00, 0x01, 0x08, 0x12, coded_type_def(pair_iface)], 1);
-    md.method_def(Some(direct), 0, 0x0016, "Direct", &[0x00, 0x01, 0x08, 0x12, coded_type_def(pair)], 1);
+    md.method_def(
+        Some(explicit_get),
+        0,
+        0x0006,
+        "Test.IPair.Get",
+        &sig_instance(0x08),
+        1,
+    );
+    md.method_def(
+        Some(ask),
+        0,
+        0x0016,
+        "Ask",
+        &[0x00, 0x01, 0x08, 0x12, coded_type_def(pair_iface)],
+        1,
+    );
+    md.method_def(
+        Some(direct),
+        0,
+        0x0016,
+        "Direct",
+        &[0x00, 0x01, 0x08, 0x12, coded_type_def(pair)],
+        1,
+    );
 
     let declaration = md.member_ref(Ref::TypeDef(pair_iface), "Get", &sig_instance(0x08));
     assert_eq!(declaration, 1);
@@ -513,10 +557,24 @@ fn build_generic_statics() -> Vec<u8> {
     md.field(0x0016, "Cell", &[0x06, 0x13, 0x00]);
 
     // static void Put(!0) / static !0 Take()
-    md.method_def(Some(put), 0, 0x0016, "Put", &[0x00, 0x01, 0x01, 0x13, 0x00], 1);
+    md.method_def(
+        Some(put),
+        0,
+        0x0016,
+        "Put",
+        &[0x00, 0x01, 0x01, 0x13, 0x00],
+        1,
+    );
     md.method_def(Some(take), 0, 0x0016, "Take", &[0x00, 0x00, 0x13, 0x00], 1);
     md.method_def(Some(put_int), 0, 0x0016, "PutInt", &sig_static(0x08), 1);
-    md.method_def(Some(put_string), 0, 0x0016, "PutString", &sig_static(0x0E), 1);
+    md.method_def(
+        Some(put_string),
+        0,
+        0x0016,
+        "PutString",
+        &sig_static(0x0E),
+        1,
+    );
 
     // Slot<!0> is a value type, so the generic instantiation names it with
     // ELEMENT_TYPE_VALUETYPE.
@@ -524,10 +582,26 @@ fn build_generic_statics() -> Vec<u8> {
     let string_instance = md.type_spec(&[0x15, 0x11, coded_type_def(slot), 0x01, 0x0E]);
     assert_eq!((int_instance, string_instance), (1, 2));
 
-    let put_int_method = md.member_ref(Ref::TypeSpec(int_instance), "Put", &[0x00, 0x01, 0x01, 0x13, 0x00]);
-    let take_int_method = md.member_ref(Ref::TypeSpec(int_instance), "Take", &[0x00, 0x00, 0x13, 0x00]);
-    let put_string_method = md.member_ref(Ref::TypeSpec(string_instance), "Put", &[0x00, 0x01, 0x01, 0x13, 0x00]);
-    let take_string_method = md.member_ref(Ref::TypeSpec(string_instance), "Take", &[0x00, 0x00, 0x13, 0x00]);
+    let put_int_method = md.member_ref(
+        Ref::TypeSpec(int_instance),
+        "Put",
+        &[0x00, 0x01, 0x01, 0x13, 0x00],
+    );
+    let take_int_method = md.member_ref(
+        Ref::TypeSpec(int_instance),
+        "Take",
+        &[0x00, 0x00, 0x13, 0x00],
+    );
+    let put_string_method = md.member_ref(
+        Ref::TypeSpec(string_instance),
+        "Put",
+        &[0x00, 0x01, 0x01, 0x13, 0x00],
+    );
+    let take_string_method = md.member_ref(
+        Ref::TypeSpec(string_instance),
+        "Take",
+        &[0x00, 0x00, 0x13, 0x00],
+    );
     assert_eq!(
         (
             put_int_method,
@@ -751,7 +825,14 @@ fn build_tail_call() -> Vec<u8> {
     md.assembly("test");
     md.type_def(0, "", "<Module>", Ref::Null, 1, 1);
     md.type_def(0x0001_0001, "Test", "Program", Ref::Null, 1, 1);
-    md.method_def(Some(count), 0, 0x0016, "Count", &[0x00, 0x01, 0x08, 0x08], 1);
+    md.method_def(
+        Some(count),
+        0,
+        0x0016,
+        "Count",
+        &[0x00, 0x01, 0x08, 0x08],
+        1,
+    );
     builder.build()
 }
 
@@ -796,8 +877,22 @@ fn build_jmp() -> Vec<u8> {
     md.assembly("test");
     md.type_def(0, "", "<Module>", Ref::Null, 1, 1);
     md.type_def(0x0001_0001, "Test", "Program", Ref::Null, 1, 1);
-    md.method_def(Some(target), 0, 0x0016, "Target", &[0x00, 0x01, 0x08, 0x08], 1);
-    md.method_def(Some(source), 0, 0x0016, "Source", &[0x00, 0x01, 0x08, 0x08], 1);
+    md.method_def(
+        Some(target),
+        0,
+        0x0016,
+        "Target",
+        &[0x00, 0x01, 0x08, 0x08],
+        1,
+    );
+    md.method_def(
+        Some(source),
+        0,
+        0x0016,
+        "Source",
+        &[0x00, 0x01, 0x08, 0x08],
+        1,
+    );
     builder.build()
 }
 
@@ -1171,7 +1266,11 @@ fn build_delegate() -> Vec<u8> {
     md.method_def(Some(five), 0, 0x0016, "Five", &sig_static(0x08), 1);
     md.method_def(Some(run), 0, 0x0016, "Run", &sig_static(0x08), 1);
 
-    md.member_ref(Ref::TypeDef(delegate), ".ctor", &[0x20, 0x02, 0x01, 0x1C, 0x18]);
+    md.member_ref(
+        Ref::TypeDef(delegate),
+        ".ctor",
+        &[0x20, 0x02, 0x01, 0x1C, 0x18],
+    );
     md.member_ref(Ref::TypeDef(delegate), "Invoke", &sig_instance(0x08));
     builder.build()
 }

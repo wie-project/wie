@@ -69,6 +69,9 @@ pub(super) struct SpanParams {
     pub ic: f32,
     /// Mag-vs-min filter decision for the bound texture (per triangle).
     pub linear: bool,
+    /// Whether the triangle's original winding was front-facing (the stencil
+    /// state is per-face, so the facing has to survive the winding fix-up).
+    pub front: bool,
 }
 
 pub(super) fn rasterize_point(ctx: &mut GlCtx, vertex: GlScreenVertex) {
@@ -91,6 +94,7 @@ pub(super) fn rasterize_point(ctx: &mut GlCtx, vertex: GlScreenVertex) {
         vertex.v,
         linear,
         &vertex.varyings,
+        true,
     );
 }
 
@@ -132,6 +136,7 @@ pub(super) fn rasterize_line(ctx: &mut GlCtx, start: GlScreenVertex, end: GlScre
             start.v + (end.v - start.v) * t,
             linear,
             &varyings,
+            true,
         );
     }
 }
@@ -150,6 +155,9 @@ pub(super) fn rasterize_triangle(
     if double_area == 0.0 {
         return;
     }
+    // GL's default front face is counter-clockwise in window coords, i.e. a
+    // positive area here; record it before the winding fix-up below.
+    let front = double_area > 0.0;
     // Normalize the winding so the interior lies on the left of every edge.
     let (a, b, c) = if double_area < 0.0 {
         (a, c, b)
@@ -169,7 +177,7 @@ pub(super) fn rasterize_triangle(
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    let params = span_params(ctx, a, b, c);
+    let params = span_params(ctx, a, b, c, front);
     #[cfg(target_arch = "aarch64")]
     {
         spans_neon(ctx, &params, x0, x1, y0, y1);
@@ -183,7 +191,13 @@ pub(super) fn rasterize_triangle(
 /// Freeze the per-triangle invariants the span walkers read. The linear
 /// filter decision is the old per-triangle `texel_footprint` check.
 #[must_use]
-fn span_params(ctx: &GlCtx, a: GlScreenVertex, b: GlScreenVertex, c: GlScreenVertex) -> SpanParams {
+fn span_params(
+    ctx: &GlCtx,
+    a: GlScreenVertex,
+    b: GlScreenVertex,
+    c: GlScreenVertex,
+    front: bool,
+) -> SpanParams {
     let linear = if ctx.texture_2d {
         ctx.textures
             .iter()
@@ -220,6 +234,7 @@ fn span_params(ctx: &GlCtx, a: GlScreenVertex, b: GlScreenVertex, c: GlScreenVer
         ib: if b.w > 0.0 { 1.0 / b.w } else { 1.0 },
         ic: if c.w > 0.0 { 1.0 / c.w } else { 1.0 },
         linear,
+        front,
         a,
         b,
         c,
@@ -292,6 +307,7 @@ fn span_pixel_scalar(ctx: &mut GlCtx, span: &SpanParams, px: i32, py: i32) {
         interp(a.v, b.v, c.v),
         span.linear,
         &varyings,
+        span.front,
     );
 }
 
@@ -308,8 +324,13 @@ fn spans_neon(ctx: &mut GlCtx, span: &SpanParams, x0: i32, x1: i32, y0: i32, y1:
     use neon::{interp_attr4, pack_colors4, span_chunk};
     let width = ctx.width;
     let shader_active = ctx.program_active != 0;
+    // The stencil test carries per-fragment state (the stencil buffer + the
+    // applied op), so it takes the scalar fragment path with the rest of the
+    // per-pixel state.
+    let stencil_active = ctx.stencil_test;
     // The fully-vectorized tail needs no per-pixel fragment decisions.
-    let ffp_fast_path = !shader_active && !ctx.texture_2d && !ctx.blend;
+    let ffp_fast_path =
+        !shader_active && !ctx.texture_2d && !ctx.blend && !stencil_active && ctx.color_writes;
     for py in y0..y1 {
         let cy = py as f32 + 0.5;
         let row_start = usize::try_from(py)
@@ -327,6 +348,88 @@ fn spans_neon(ctx: &mut GlCtx, span: &SpanParams, x0: i32, x1: i32, y0: i32, y1:
             // in-bounds by the span clamp.
             let chunk =
                 unsafe { span_chunk(span, px, cy, &existing, ctx.depth_test, ctx.depth_func) };
+            if chunk.inside == 0 {
+                px += 4;
+                continue;
+            }
+            // Interpolated fragment inputs, one pass per chunk: the varying
+            // slots (only when a shader reads them) and the colour/uv the
+            // texture and blend stages consume.
+            let mut varyings = [[0.0_f32; MAX_VARYING_FLOATS]; 4];
+            if shader_active {
+                for (slot, varying_triple) in span
+                    .a
+                    .varyings
+                    .iter()
+                    .zip(span.b.varyings.iter())
+                    .zip(span.c.varyings.iter())
+                    .map(|((&va, &vb), &vc)| (va, vb, vc))
+                    .enumerate()
+                {
+                    // SAFETY: pure-value NEON arithmetic.
+                    let v4 = unsafe {
+                        interp_attr4(
+                            span,
+                            &chunk,
+                            varying_triple.0,
+                            varying_triple.1,
+                            varying_triple.2,
+                        )
+                    };
+                    for (k, lane) in v4.iter().enumerate() {
+                        varyings[k][slot] = *lane;
+                    }
+                }
+            }
+            // SAFETY: pure-value NEON arithmetic.
+            let (r4, g4, b4, a4) = unsafe {
+                (
+                    interp_attr4(span, &chunk, span.col_a[0], span.col_b[0], span.col_c[0]),
+                    interp_attr4(span, &chunk, span.col_a[1], span.col_b[1], span.col_c[1]),
+                    interp_attr4(span, &chunk, span.col_a[2], span.col_b[2], span.col_c[2]),
+                    interp_attr4(span, &chunk, span.col_a[3], span.col_b[3], span.col_c[3]),
+                )
+            };
+            // The uv attributes only feed the texture sample and the blend
+            // stage's fixed-function fallback; the pure-FFP store skips them.
+            // SAFETY: pure-value NEON arithmetic.
+            let (u4, v4) = if shader_active || ctx.texture_2d || ctx.blend {
+                unsafe {
+                    (
+                        interp_attr4(span, &chunk, span.a.u, span.b.u, span.c.u),
+                        interp_attr4(span, &chunk, span.a.v, span.b.v, span.c.v),
+                    )
+                }
+            } else {
+                ([0.0_f32; 4], [0.0_f32; 4])
+            };
+            if stencil_active {
+                // The stencil buffer carries per-fragment state (the compare,
+                // the op, the write mask), so these lanes run the full scalar
+                // fragment path — it owns stencil, depth, and shading in GL
+                // order, and the depth write cannot be vectorized past it.
+                for k in 0..4 {
+                    if chunk.inside & (1 << k) != 0 {
+                        write_fragment(
+                            ctx,
+                            px + k as i32,
+                            py,
+                            chunk.z[k],
+                            r4[k],
+                            g4[k],
+                            b4[k],
+                            a4[k],
+                            u4[k],
+                            v4[k],
+                            span.linear,
+                            &varyings[k],
+                            span.front,
+                        );
+                    }
+                }
+                px += 4;
+                continue;
+            }
             // A fragment reaches the depth write only when inside AND
             // passing (the scalar path returns before the write otherwise).
             let active_mask = chunk.inside & chunk.depth_pass;
@@ -345,15 +448,6 @@ fn spans_neon(ctx: &mut GlCtx, span: &SpanParams, x0: i32, x1: i32, y0: i32, y1:
             }
             if ffp_fast_path {
                 // SAFETY: pure-value NEON arithmetic.
-                let (r4, g4, b4, a4) = unsafe {
-                    (
-                        interp_attr4(span, &chunk, span.col_a[0], span.col_b[0], span.col_c[0]),
-                        interp_attr4(span, &chunk, span.col_a[1], span.col_b[1], span.col_c[1]),
-                        interp_attr4(span, &chunk, span.col_a[2], span.col_b[2], span.col_c[2]),
-                        interp_attr4(span, &chunk, span.col_a[3], span.col_b[3], span.col_c[3]),
-                    )
-                };
-                // SAFETY: pure-value NEON arithmetic.
                 let colors = unsafe { pack_colors4(&r4, &g4, &b4, &a4) };
                 for (k, color) in colors.iter().enumerate() {
                     if active_mask & (1 << k) != 0
@@ -364,47 +458,9 @@ fn spans_neon(ctx: &mut GlCtx, span: &SpanParams, x0: i32, x1: i32, y0: i32, y1:
                 }
             } else {
                 // Per-lane fragment tail: the fragment shader consumes the
-                // varying slots (plus frag_coord's z); the color/uv
-                // attributes only matter when the linked program has no
-                // fragment shader (the FFP fallback inside shade_and_store)
-                // or when texture/blend stages run.
-                let mut varyings = [[0.0_f32; MAX_VARYING_FLOATS]; 4];
-                if shader_active {
-                    for (slot, varying_triple) in span
-                        .a
-                        .varyings
-                        .iter()
-                        .zip(span.b.varyings.iter())
-                        .zip(span.c.varyings.iter())
-                        .map(|((&va, &vb), &vc)| (va, vb, vc))
-                        .enumerate()
-                    {
-                        // SAFETY: pure-value NEON arithmetic.
-                        let v4 = unsafe {
-                            interp_attr4(
-                                span,
-                                &chunk,
-                                varying_triple.0,
-                                varying_triple.1,
-                                varying_triple.2,
-                            )
-                        };
-                        for (k, lane) in v4.iter().enumerate() {
-                            varyings[k][slot] = *lane;
-                        }
-                    }
-                }
-                // SAFETY: pure-value NEON arithmetic.
-                let (r4, g4, b4, a4, u4, v4) = unsafe {
-                    (
-                        interp_attr4(span, &chunk, span.col_a[0], span.col_b[0], span.col_c[0]),
-                        interp_attr4(span, &chunk, span.col_a[1], span.col_b[1], span.col_c[1]),
-                        interp_attr4(span, &chunk, span.col_a[2], span.col_b[2], span.col_c[2]),
-                        interp_attr4(span, &chunk, span.col_a[3], span.col_b[3], span.col_c[3]),
-                        interp_attr4(span, &chunk, span.a.u, span.b.u, span.c.u),
-                        interp_attr4(span, &chunk, span.a.v, span.b.v, span.c.v),
-                    )
-                };
+                // varying slots, and the color/uv attributes feed the texture
+                // and blend stages (or the FFP fallback when the linked
+                // program has no fragment shader).
                 for k in 0..4 {
                     if active_mask & (1 << k) != 0 {
                         shade_and_store(
@@ -467,7 +523,7 @@ mod span_tests {
         rasterize_triangle(&mut neon_ctx, a, b, c);
         let mut scalar_ctx = GlCtx::new();
         gl_ensure_framebuffer(&mut scalar_ctx, 48, 40);
-        let params = span_params(&scalar_ctx, a, b, c);
+        let params = span_params(&scalar_ctx, a, b, c, true);
         spans_scalar(&mut scalar_ctx, &params, 0, 48, 0, 40);
         (neon_ctx.backbuffer.clone(), scalar_ctx.backbuffer.clone())
     }
@@ -565,7 +621,7 @@ mod span_tests {
         let mut scalar_ctx = GlCtx::new();
         gl_ensure_framebuffer(&mut scalar_ctx, 48, 40);
         gl_enable(&mut scalar_ctx, GL_DEPTH_TEST);
-        let params = span_params(&scalar_ctx, a, b, c);
+        let params = span_params(&scalar_ctx, a, b, c, true);
         spans_scalar(&mut scalar_ctx, &params, 0, 48, 0, 40);
         assert_eq!(neon_ctx.backbuffer, scalar_ctx.backbuffer);
         assert_eq!(neon_ctx.depth, scalar_ctx.depth, "depth buffers identical");

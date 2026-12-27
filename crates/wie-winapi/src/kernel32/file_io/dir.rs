@@ -260,33 +260,45 @@ pub(crate) fn finish_copy_file(
         return 0;
     };
 
-    if let Some(map) = crate::vfs::guest_path_to_host(&state.file_io.volumes, &full_to) {
-        if crate::vfs::create_host_file(&map.host).is_err()
-            || crate::vfs::host_write_at(&map.host, 0, &bytes).is_err()
-        {
-            state.process.last_error = ERROR_PATH_NOT_FOUND;
-            return 0;
-        }
+    if write_guest_file_bytes(state, full_to, bytes) {
         state.process.last_error = 0;
-        return 1;
+        1
+    } else {
+        state.process.last_error = ERROR_PATH_NOT_FOUND;
+        0
+    }
+}
+
+/// Create or overwrite the guest file at the already-resolved `full_path`.
+///
+/// A path on a mapped volume is written through to the host; anything else
+/// becomes (or replaces) a virtual file the session keeps — the same split
+/// every whole-file writer (`CopyFile`, `FtpGetFile`) needs. Returns `false`
+/// only when a host write fails; the caller owns the last-error code.
+pub(crate) fn write_guest_file_bytes(
+    state: &mut WinApiState,
+    full_path: String,
+    bytes: Vec<u8>,
+) -> bool {
+    if let Some(map) = crate::vfs::guest_path_to_host(&state.file_io.volumes, &full_path) {
+        return crate::vfs::create_host_file(&map.host).is_ok()
+            && crate::vfs::host_write_at(&map.host, 0, &bytes).is_ok();
     }
     // No volume mapping: the destination is a virtual file the session keeps.
     if let Some(existing) = state
         .file_io
         .virtual_files
         .iter_mut()
-        .find(|entry| paths_match_guest(&full_to, &entry.guest_path))
+        .find(|entry| paths_match_guest(&full_path, &entry.guest_path))
     {
         existing.bytes = bytes;
-        state.process.last_error = 0;
-        return 1;
+        return true;
     }
     state.file_io.virtual_files.push(crate::VirtualGuestFile {
-        guest_path: full_to,
+        guest_path: full_path,
         bytes,
     });
-    state.process.last_error = 0;
-    1
+    true
 }
 
 #[cfg(test)]

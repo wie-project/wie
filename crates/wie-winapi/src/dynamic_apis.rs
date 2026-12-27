@@ -201,6 +201,45 @@ pub const PREPLANTED_SOFT_APIS: &[DynamicFakeApi] = fake_api_table![
     ("ntdll.dll", "__wine_dbg_header"),
     ("ntdll.dll", "__wine_dbg_output"),
     ("ntdll.dll", "__wine_dbg_strdup"),
+    // GL 3.x core-profile exports (the same names as
+    // `opengl32::OPENGL32_EXPORT_NAMES`; appended, never reordered — the
+    // position IS the soft-VA the `wglGetProcAddress` encoding carries).
+    ("opengl32.dll", "glgenframebuffers"),
+    ("opengl32.dll", "gldeleteframebuffers"),
+    ("opengl32.dll", "glbindframebuffer"),
+    ("opengl32.dll", "glframebuffertexture2d"),
+    ("opengl32.dll", "glframebufferrenderbuffer"),
+    ("opengl32.dll", "glcheckframebufferstatus"),
+    ("opengl32.dll", "glblitframebuffer"),
+    ("opengl32.dll", "gldrawbuffers"),
+    ("opengl32.dll", "glgenrenderbuffers"),
+    ("opengl32.dll", "gldeleterenderbuffers"),
+    ("opengl32.dll", "glbindrenderbuffer"),
+    ("opengl32.dll", "glrenderbufferstorage"),
+    ("opengl32.dll", "glrenderbufferstoragemultisample"),
+    ("opengl32.dll", "glstencilfunc"),
+    ("opengl32.dll", "glstencilfuncseparate"),
+    ("opengl32.dll", "glstencilop"),
+    ("opengl32.dll", "glstencilopseparate"),
+    ("opengl32.dll", "glstencilmask"),
+    ("opengl32.dll", "glstencilmaskseparate"),
+    ("opengl32.dll", "glclearstencil"),
+    ("opengl32.dll", "glgenvertexarrays"),
+    ("opengl32.dll", "gldeletevertexarrays"),
+    ("opengl32.dll", "glbindvertexarray"),
+    ("opengl32.dll", "glvertexattribdivisor"),
+    ("opengl32.dll", "gldrawarraysinstanced"),
+    ("opengl32.dll", "gldrawelementsinstanced"),
+    ("opengl32.dll", "glbindbufferbase"),
+    ("opengl32.dll", "glbindbufferrange"),
+    ("opengl32.dll", "glgetuniformblockindex"),
+    ("opengl32.dll", "gluniformblockbinding"),
+    // GL 1.x exports that were dispatched but never planted (the census test
+    // in `dynamic_apis::tests` catches the drift; appended, never reordered).
+    ("opengl32.dll", "glmultmatrixd"),
+    ("opengl32.dll", "gltranslated"),
+    ("opengl32.dll", "glteximage1d"),
+    ("opengl32.dll", "glgettexlevelparameteriv"),
 ];
 
 /// Dynamic exports resolvable via `GetProcAddress` (generic PE64 + legacy apps).

@@ -160,6 +160,14 @@ pub(crate) struct ResourceRecord {
     buffer: Option<Buffer>,
     /// The Metal texture, for a texture resource.
     texture: Option<Texture>,
+    /// The CPU-side shadow of a CPU-visible buffer's bytes, allocated on first
+    /// use.
+    ///
+    /// It is what `Map` hands out on a host with no Metal buffer, and where an
+    /// operation that writes a buffer without a guest mapping — a query resolve,
+    /// for one — leaves its bytes. All three (Metal, shadow, guest mirror) hold
+    /// the same values after a synchronisation, so any of them can be read.
+    shadow: Option<Vec<u8>>,
 }
 
 impl ResourceRecord {
@@ -191,6 +199,37 @@ impl ResourceRecord {
     /// `D3D12_HEAP_PROPERTIES::Type` of the heap this resource was created on.
     pub(crate) const fn heap_type(&self) -> u32 {
         self.heap_type
+    }
+
+    /// `D3D12_RESOURCE_DIMENSION`.
+    pub(crate) const fn dimension(&self) -> u32 {
+        self.dimension
+    }
+
+    /// `Width` — bytes for a buffer, texels for a texture.
+    pub(crate) const fn width(&self) -> u64 {
+        self.width
+    }
+
+    /// The CPU shadow, allocated at the resource's own length on first use.
+    ///
+    /// `None` for a texture (its texels live in the Metal texture) and for a
+    /// `DEFAULT` buffer (which is not CPU-visible at all), so the caller never
+    /// has to ask twice whether a shadow exists.
+    pub(crate) fn shadow_mut(&mut self) -> Option<&mut Vec<u8>> {
+        if self.dimension != DIMENSION_BUFFER || self.heap_type == HEAP_TYPE_DEFAULT {
+            return None;
+        }
+        if self.shadow.is_none() {
+            let len = usize::try_from(self.width).ok()?;
+            self.shadow = Some(vec![0_u8; len]);
+        }
+        self.shadow.as_mut()
+    }
+
+    /// The CPU shadow's current bytes, when one has been allocated.
+    pub(crate) fn shadow(&self) -> Option<&[u8]> {
+        self.shadow.as_deref()
     }
 
     /// The bytes a GPU-VA range check covers: a buffer's whole length, or 1 for
@@ -401,6 +440,7 @@ pub(crate) fn new_resource_record(
         mapped: false,
         buffer: None,
         texture: None,
+        shadow: None,
     };
 
     match dimension {
@@ -610,29 +650,91 @@ fn metal_texture(descriptor: &TextureDescriptor) -> Option<Texture> {
 /// borrow of `ctx.state` while this borrows `ctx.engine`: the two are disjoint
 /// fields, and threading a `&mut HandlerContext` through here would re-borrow the
 /// whole struct.
-pub(crate) fn flush_to_metal(engine: &mut dyn CpuEngine, record: &ResourceRecord) -> Result<()> {
-    let Some(buffer) = record.buffer() else {
-        return Ok(());
-    };
+pub(crate) fn flush_to_metal(
+    engine: &mut dyn CpuEngine,
+    record: &mut ResourceRecord,
+) -> Result<()> {
     let len = usize::try_from(record.width).context("upload size")?;
     let mut bytes = vec![0_u8; len];
     read_bytes(engine, record.mapped_va, &mut bytes)?;
-    buffer.write_bytes(0, &bytes).context("upload to Metal")?;
+    if let Some(shadow) = record.shadow_mut() {
+        copy_prefix(shadow, &bytes);
+    }
+    let Some(buffer) = record.buffer() else {
+        return Ok(());
+    };
+    let bytes = record.shadow().unwrap_or(&bytes);
+    buffer.write_bytes(0, bytes).context("upload to Metal")?;
     Ok(())
 }
 
 /// Copy the Metal buffer out to the guest mirror — the `READBACK` direction.
-pub(crate) fn fetch_from_metal(engine: &mut dyn CpuEngine, record: &ResourceRecord) -> Result<()> {
-    let Some(buffer) = record.buffer() else {
-        return Ok(());
-    };
+pub(crate) fn fetch_from_metal(
+    engine: &mut dyn CpuEngine,
+    record: &mut ResourceRecord,
+) -> Result<()> {
     let len = usize::try_from(record.width).context("readback size")?;
-    let mut bytes = vec![0_u8; len];
-    buffer
-        .read_bytes(0, &mut bytes)
-        .context("readback from Metal")?;
-    write_bytes(engine, record.mapped_va, &bytes)?;
+    let staged = match record.buffer() {
+        Some(buffer) => {
+            let mut bytes = vec![0_u8; len];
+            buffer
+                .read_bytes(0, &mut bytes)
+                .context("readback from Metal")?;
+            bytes
+        }
+        // No Metal buffer: the shadow is the last thing that wrote this resource,
+        // which is where a query resolve or an earlier `Unmap` left it.
+        None => match record.shadow() {
+            Some(shadow) => shadow.to_vec(),
+            None => return Ok(()),
+        },
+    };
+    if let Some(shadow) = record.shadow_mut() {
+        copy_prefix(shadow, &staged);
+    }
+    write_bytes(engine, record.mapped_va, &staged)?;
     Ok(())
+}
+
+/// Copy the overlapping prefix of `source` into `target`.
+///
+/// Every synchronisation here moves between blocks of the same resource, but the
+/// lengths can disagree by an entry that was resized around a shadow, and a
+/// `break` on the first unconvertible range is what the callers did before.
+fn copy_prefix(target: &mut [u8], source: &[u8]) {
+    let limit = target.len().min(source.len());
+    if let (Some(target), Some(source)) = (target.get_mut(..limit), source.get(..limit)) {
+        target.copy_from_slice(source);
+    }
+}
+
+/// Write `bytes` at `offset` of a buffer resource.
+///
+/// The write lands in the CPU shadow and in the Metal buffer, so a guest that maps
+/// the resource and a GPU that reads it see the same values. Reports `false` for a
+/// range outside the buffer, which the caller turns into `E_INVALIDARG` rather than
+/// writing into a neighbouring allocation.
+pub(crate) fn write_buffer_bytes(record: &mut ResourceRecord, offset: u64, bytes: &[u8]) -> bool {
+    if record.dimension != DIMENSION_BUFFER {
+        return false;
+    }
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let end = offset.saturating_add(len);
+    if end > record.width {
+        return false;
+    }
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    if let Some(shadow) = record.shadow_mut()
+        && let Some(slice) = shadow.get_mut(start..start.saturating_add(bytes.len()))
+    {
+        slice.copy_from_slice(bytes);
+    }
+    if let Some(buffer) = record.buffer()
+        && let Err(error) = buffer.write_bytes(offset, bytes)
+    {
+        tracing::debug!(target: "wied3d12", %error, "buffer write refused by Metal");
+    }
+    true
 }
 
 // ── ID3D12Heap ─────────────────────────────────────────────────────────────
@@ -749,13 +851,9 @@ fn handle_map(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerRe
     if let Some(ObjectPayload::Resource(resource)) = ctx.state.d3d12().payload_mut(this) {
         resource.mapped_va = mapped;
         resource.mapped = true;
-    }
-    if heap_type == HEAP_TYPE_READBACK {
-        let fetched = match ctx.state.d3d12().payload(this) {
-            Some(ObjectPayload::Resource(resource)) => fetch_from_metal(&mut *ctx.engine, resource),
-            _ => Ok(()),
-        };
-        if let Err(error) = fetched {
+        if heap_type == HEAP_TYPE_READBACK
+            && let Err(error) = fetch_from_metal(&mut *ctx.engine, resource)
+        {
             tracing::debug!(target: "wied3d12", %error, "readback map could not fetch");
         }
     }
@@ -774,16 +872,12 @@ fn handle_unmap(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandler
         Some(ObjectPayload::Resource(resource)) => resource.heap_type(),
         _ => return ctx.finish(E_INVALIDARG),
     };
-    if heap_type == HEAP_TYPE_UPLOAD {
-        let flushed = match ctx.state.d3d12().payload(this) {
-            Some(ObjectPayload::Resource(resource)) => flush_to_metal(&mut *ctx.engine, resource),
-            _ => Ok(()),
-        };
-        if let Err(error) = flushed {
+    if let Some(ObjectPayload::Resource(resource)) = ctx.state.d3d12().payload_mut(this) {
+        if heap_type == HEAP_TYPE_UPLOAD
+            && let Err(error) = flush_to_metal(&mut *ctx.engine, resource)
+        {
             tracing::debug!(target: "wied3d12", %error, "upload unmap could not flush");
         }
-    }
-    if let Some(ObjectPayload::Resource(resource)) = ctx.state.d3d12().payload_mut(this) {
         resource.mapped = false;
     }
     ctx.finish(S_OK)
@@ -826,7 +920,7 @@ fn handle_subresource_copy(
     if write {
         read_bytes(&mut *ctx.engine, data, &mut bytes)?;
         write_bytes(&mut *ctx.engine, mapped, &bytes)?;
-        if let Some(ObjectPayload::Resource(resource)) = ctx.state.d3d12().payload(this) {
+        if let Some(ObjectPayload::Resource(resource)) = ctx.state.d3d12().payload_mut(this) {
             flush_to_metal(&mut *ctx.engine, resource)?;
         }
     } else {

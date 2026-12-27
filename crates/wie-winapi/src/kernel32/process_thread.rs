@@ -618,7 +618,12 @@ fn spawn_guest_thread(
     // Win64 argument registers, RSP = entry, RIP = start. `CreateThread` only
     // fills RCX; a threadpool callback gets the rest from `args`.
     // `gpr` is indexed by register encoding: RCX=1, RDX=2, R8=8, R9=9, RSP=4.
-    for (slot_index, value) in [(1_usize, args.rcx), (2, args.rdx), (8, args.r8), (9, args.r9)] {
+    for (slot_index, value) in [
+        (1_usize, args.rcx),
+        (2, args.rdx),
+        (8, args.r8),
+        (9, args.r9),
+    ] {
         if let Some(slot) = ctx.gpr.get_mut(slot_index) {
             *slot = value;
         }

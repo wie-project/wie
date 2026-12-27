@@ -37,12 +37,19 @@
 //!
 //! A root signature is the parsed [`crate::d3d12::root_sig::RootSignatureDesc`] and
 //! nothing else: Metal has no root signature, so the object exists to be bound and
-//! queried. A query heap records its description; queries themselves are recorded
-//! by the command list and resolve as zero, because Metal timestamp counters are a
-//! different clock and a guest comparing them to D3D12's frequency would be
-//! measuring WIE, not the GPU.
+//! queried. A query heap is its slots plus the Metal visibility-result buffer an
+//! occlusion query counts samples into, so `ResolveQueryData` copies a measurement
+//! the GPU actually took rather than a zero. What each heap type measures:
+//!
+//! | `D3D12_QUERY_HEAP_TYPE` | answer |
+//! |---|---|
+//! | `OCCLUSION` | samples that passed the depth and stencil tests, from Metal's visibility counter |
+//! | `TIMESTAMP` | the GPU clock at `EndQuery`, in the nanoseconds `GetTimestampFrequency` reports |
+//! | `PIPELINE_STATISTICS` | the vertices, primitives and invocations the recorded stream asked for |
+//! | `SO_STATISTICS` | zeroes: WIE lowers no stream-out, so there is no overflow to report |
 
 use anyhow::{Context as _, Result};
+use safe_metal::buffer::{Buffer, StorageMode as BufferStorage};
 use safe_metal::compute::ComputePipeline;
 use safe_metal::library::{CompileOptions, Library};
 use safe_metal::pipeline::{
@@ -89,6 +96,43 @@ pub(crate) enum PipelineKind {
     Compute,
 }
 
+/// The fields of a pipeline-state description the Metal pipeline is built from,
+/// in the guest's own enum values.
+///
+/// Kept as the guest's numbers rather than as Metal enums because a
+/// [`PipelineStateRecord`] is also what an `ID3D12PipelineLibrary` stores: a
+/// cached pipeline has to survive a round trip through a byte container, and a
+/// `DXGI_FORMAT` is a `u32` at both ends of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct PsoShape {
+    /// `D3D12_PRIMITIVE_TOPOLOGY_TYPE`.
+    pub(crate) topology: u32,
+    /// `DXGI_FORMAT` of every colour attachment, in slot order.
+    pub(crate) render_targets: Vec<u32>,
+    /// `DXGI_FORMAT` of the depth-stencil attachment, or 0 for none.
+    pub(crate) depth_format: u32,
+    /// `DXGI_SAMPLE_DESC::Count`.
+    pub(crate) sample_count: u32,
+}
+
+/// The guest bytecode a pipeline state was built from.
+///
+/// A PSO is created from bytecode and then has no way to hand it back; keeping
+/// the bytes is what makes `ID3D12PipelineLibrary::StorePipeline` able to
+/// serialize a pipeline at all, and what lets a library reload one in a session
+/// where the guest's original allocation is long gone.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PipelineShaders {
+    /// The vertex stage, for a graphics pipeline.
+    pub(crate) vertex: Option<Vec<u8>>,
+    /// The pixel stage, for a graphics pipeline.
+    pub(crate) pixel: Option<Vec<u8>>,
+    /// The compute stage, for a compute pipeline.
+    pub(crate) compute: Option<Vec<u8>>,
+    /// The description fields the pipeline state bakes in.
+    pub(crate) shape: PsoShape,
+}
+
 /// One live `ID3D12PipelineState`.
 pub(crate) struct PipelineStateRecord {
     /// Graphics or compute.
@@ -101,6 +145,8 @@ pub(crate) struct PipelineStateRecord {
     /// Whether the guest's bytecode translated at all — a pipeline whose shaders
     /// WIE refused is still a valid object, but its draws are skipped.
     translated: bool,
+    /// The bytecode and description the object was built from.
+    shaders: PipelineShaders,
 }
 
 impl PipelineStateRecord {
@@ -117,6 +163,16 @@ impl PipelineStateRecord {
     /// Whether the guest's shaders translated.
     pub(crate) const fn translated(&self) -> bool {
         self.translated
+    }
+
+    /// Graphics or compute.
+    pub(crate) const fn kind(&self) -> PipelineKind {
+        self.kind
+    }
+
+    /// The bytecode and description this object was built from.
+    pub(crate) const fn shaders(&self) -> &PipelineShaders {
+        &self.shaders
     }
 }
 
@@ -148,6 +204,251 @@ impl std::fmt::Debug for CommandSignatureRecord {
 pub(crate) const COMMAND_SIGNATURE_DESC_BYTES: usize = 24;
 /// Guest bytes of `D3D12_QUERY_HEAP_DESC`: `Type`, `Count`, `NodeMask`.
 pub(crate) const QUERY_HEAP_DESC_BYTES: usize = 16;
+
+// ── Query heaps ────────────────────────────────────────────────────────────
+
+/// `D3D12_QUERY_HEAP_TYPE_OCCLUSION`.
+pub(crate) const QUERY_HEAP_OCCLUSION: u32 = 0;
+/// `D3D12_QUERY_HEAP_TYPE_TIMESTAMP`.
+pub(crate) const QUERY_HEAP_TIMESTAMP: u32 = 1;
+/// `D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS`.
+pub(crate) const QUERY_HEAP_PIPELINE_STATISTICS: u32 = 2;
+/// `D3D12_QUERY_HEAP_TYPE_SO_STATISTICS`.
+pub(crate) const QUERY_HEAP_SO_STATISTICS: u32 = 3;
+
+/// `D3D12_QUERY_TYPE_OCCLUSION`.
+pub(crate) const QUERY_TYPE_OCCLUSION: u32 = 0;
+/// `D3D12_QUERY_TYPE_BINARY_OCCLUSION`.
+pub(crate) const QUERY_TYPE_BINARY_OCCLUSION: u32 = 1;
+/// `D3D12_QUERY_TYPE_TIMESTAMP`.
+pub(crate) const QUERY_TYPE_TIMESTAMP: u32 = 2;
+/// `D3D12_QUERY_TYPE_PIPELINE_STATISTICS`.
+pub(crate) const QUERY_TYPE_PIPELINE_STATISTICS: u32 = 3;
+
+/// Words in `D3D12_QUERY_DATA_PIPELINE_STATISTICS` (eleven `UINT64`s).
+pub(crate) const PIPELINE_STATISTICS_WORDS: usize = 11;
+/// Bytes one resolved `D3D12_QUERY_DATA_PIPELINE_STATISTICS` occupies.
+pub(crate) const PIPELINE_STATISTICS_BYTES: usize = PIPELINE_STATISTICS_WORDS * 8;
+/// Bytes one occlusion or timestamp result occupies.
+pub(crate) const QUERY_RESULT_BYTES: usize = 8;
+/// Bytes one `D3D12_QUERY_DATA_SO_STATISTICS` occupies: two `UINT64`s.
+pub(crate) const SO_STATISTICS_BYTES: usize = 16;
+
+/// The byte size one resolved result of `resolution` occupies, or `None` for a
+/// `D3D12_QUERY_TYPE` WIE does not model.
+///
+/// The size is what `ResolveQueryData` advances by per query, so it has to be
+/// the API's own number: a guest sizes its readback buffer from it.
+pub(crate) const fn query_result_bytes(resolution: u32) -> Option<usize> {
+    Some(match resolution {
+        QUERY_TYPE_OCCLUSION | QUERY_TYPE_BINARY_OCCLUSION | QUERY_TYPE_TIMESTAMP => {
+            QUERY_RESULT_BYTES
+        }
+        QUERY_TYPE_PIPELINE_STATISTICS => PIPELINE_STATISTICS_BYTES,
+        // SO_STATISTICS_STREAM0 … STREAM3 and SO_OVERFLOW.
+        4..=7 => SO_STATISTICS_BYTES,
+        _ => return None,
+    })
+}
+
+/// Whether `resolution` may be recorded against a heap of `kind`.
+///
+/// D3D12 fixes one query type per heap type, and a guest that crosses them reads
+/// a result its heap never measured — so the mismatch is refused at the call.
+pub(crate) const fn query_fits_heap(kind: u32, resolution: u32) -> bool {
+    match resolution {
+        QUERY_TYPE_OCCLUSION | QUERY_TYPE_BINARY_OCCLUSION => kind == QUERY_HEAP_OCCLUSION,
+        QUERY_TYPE_TIMESTAMP => kind == QUERY_HEAP_TIMESTAMP,
+        QUERY_TYPE_PIPELINE_STATISTICS => kind == QUERY_HEAP_PIPELINE_STATISTICS,
+        4..=7 => kind == QUERY_HEAP_SO_STATISTICS,
+        _ => false,
+    }
+}
+
+/// One slot of a query heap: what was asked, and what it answered.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct QuerySlot {
+    /// The host tick `BeginQuery` recorded, while the query is open.
+    begun: Option<u64>,
+    /// The `D3D12_QUERY_TYPE` the slot was last written with.
+    resolution: u32,
+    /// The 64-bit answer: a GPU timestamp, or the samples that passed.
+    value: u64,
+    /// The pipeline-statistics answer, in `D3D12_QUERY_DATA_PIPELINE_STATISTICS`
+    /// field order.
+    stats: [u64; PIPELINE_STATISTICS_WORDS],
+}
+
+/// One live `ID3D12QueryHeap`.
+///
+/// The slots are the whole state: `BeginQuery` opens one, `EndQuery` fills it,
+/// and `ResolveQueryData` copies the results into the destination buffer. An
+/// occlusion slot is filled *after* the submission that counted it completes,
+/// because Metal writes the visibility counter when the draw reaches it.
+pub(crate) struct QueryHeapRecord {
+    /// `D3D12_QUERY_HEAP_TYPE`.
+    kind: u32,
+    /// `D3D12_QUERY_HEAP_DESC::Count`.
+    count: u32,
+    /// One slot per query.
+    slots: Vec<QuerySlot>,
+    /// The Metal buffer Metal counts occlusion samples into, when there is a
+    /// device to count on.
+    visibility: Option<Buffer>,
+}
+
+impl QueryHeapRecord {
+    /// A heap of `count` slots of `kind`, with a visibility buffer when the kind
+    /// counts samples and a Metal device exists to count them.
+    pub(crate) fn new(kind: u32, count: u32) -> Self {
+        let slots = vec![QuerySlot::default(); usize::try_from(count).unwrap_or(0)];
+        Self {
+            kind,
+            count,
+            slots,
+            visibility: visibility_buffer(kind, count),
+        }
+    }
+
+    /// `D3D12_QUERY_HEAP_TYPE`.
+    pub(crate) const fn kind(&self) -> u32 {
+        self.kind
+    }
+
+    /// `D3D12_QUERY_HEAP_DESC::Count`.
+    pub(crate) const fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// The Metal visibility-result buffer, when this heap counts samples.
+    pub(crate) const fn visibility(&self) -> Option<&Buffer> {
+        self.visibility.as_ref()
+    }
+
+    /// One slot, when `index` is inside the heap.
+    pub(crate) fn slot(&self, index: u32) -> Option<&QuerySlot> {
+        self.slots.get(usize::try_from(index).ok()?)
+    }
+
+    /// One slot, mutably, when `index` is inside the heap.
+    pub(crate) fn slot_mut(&mut self, index: u32) -> Option<&mut QuerySlot> {
+        self.slots.get_mut(usize::try_from(index).ok()?)
+    }
+
+    /// Open slot `index` for `resolution`, returning whether it exists.
+    ///
+    /// The result a previous pass wrote is cleared: D3D12 leaves the value
+    /// undefined until the query closes, and stale bytes read as a measurement
+    /// nobody made.
+    pub(crate) fn begin(&mut self, index: u32, resolution: u32, ticks: u64) -> bool {
+        match self.slot_mut(index) {
+            Some(slot) => {
+                slot.begun = Some(ticks);
+                slot.resolution = resolution;
+                slot.value = 0;
+                slot.stats = [0; PIPELINE_STATISTICS_WORDS];
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Close slot `index` with the 64-bit `value` a timestamp query measured.
+    pub(crate) fn end_value(&mut self, index: u32, value: u64) -> bool {
+        match self.slot_mut(index) {
+            Some(slot) => {
+                slot.begun = None;
+                slot.value = value;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Close slot `index` with the pipeline statistics the stream asked for.
+    pub(crate) fn end_stats(
+        &mut self,
+        index: u32,
+        stats: [u64; PIPELINE_STATISTICS_WORDS],
+    ) -> bool {
+        match self.slot_mut(index) {
+            Some(slot) => {
+                slot.begun = None;
+                slot.stats = stats;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Take `values` — the samples Metal counted — into the open slots.
+    ///
+    /// Called after the submission that counted them completes, since that is
+    /// when Metal publishes the counter.
+    pub(crate) fn absorb_visibility(&mut self, values: &[u64]) {
+        for (slot, value) in self.slots.iter_mut().zip(values) {
+            if matches!(
+                slot.resolution,
+                QUERY_TYPE_OCCLUSION | QUERY_TYPE_BINARY_OCCLUSION
+            ) {
+                slot.value = if slot.resolution == QUERY_TYPE_BINARY_OCCLUSION {
+                    u64::from(*value != 0)
+                } else {
+                    *value
+                };
+            }
+        }
+    }
+
+    /// The bytes one resolved result of `resolution` occupies in a destination
+    /// buffer, or `None` when the slot was never written.
+    pub(crate) fn resolved_bytes(&self, index: u32, resolution: u32) -> Option<Vec<u8>> {
+        let slot = self.slot(index)?;
+        Some(match resolution {
+            QUERY_TYPE_OCCLUSION | QUERY_TYPE_BINARY_OCCLUSION | QUERY_TYPE_TIMESTAMP => {
+                slot.value.to_le_bytes().to_vec()
+            }
+            QUERY_TYPE_PIPELINE_STATISTICS => {
+                let mut bytes = Vec::with_capacity(PIPELINE_STATISTICS_BYTES);
+                for word in slot.stats {
+                    bytes.extend_from_slice(&word.to_le_bytes());
+                }
+                bytes
+            }
+            4..=7 => vec![0_u8; SO_STATISTICS_BYTES],
+            _ => return None,
+        })
+    }
+}
+
+impl std::fmt::Debug for QueryHeapRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryHeapRecord")
+            .field("kind", &self.kind)
+            .field("count", &self.count)
+            .field("visibility", &self.visibility.is_some())
+            .finish()
+    }
+}
+
+/// A shared-storage buffer Metal writes one `u64` per sample into.
+///
+/// `None` without a Metal device, or for a heap that measures something other
+/// than samples: a timestamp query reads the GPU clock, not this buffer.
+fn visibility_buffer(kind: u32, count: u32) -> Option<Buffer> {
+    if kind != QUERY_HEAP_OCCLUSION || count == 0 {
+        return None;
+    }
+    let gpu = crate::gpu::shared_gpu()?;
+    let len = u64::from(count).checked_mul(safe_metal::query::VISIBILITY_SLOT_LEN)?;
+    match Buffer::new(gpu.device(), len, BufferStorage::Shared) {
+        Ok(buffer) => Some(buffer),
+        Err(error) => {
+            tracing::debug!(target: "wied3d12", %error, "visibility buffer creation failed");
+            None
+        }
+    }
+}
 
 // ── `D3D12_GRAPHICS_PIPELINE_STATE_DESC` field offsets ─────────────────────
 //
@@ -326,7 +627,8 @@ pub(crate) fn create_graphics(
     let Some(vertex) = vertex else {
         return ctx.finish(E_INVALIDARG);
     };
-    let record = build_graphics_record(ctx, &vertex, pixel.as_deref(), descriptor);
+    let shape = shape_of(&mut *ctx.engine, descriptor);
+    let record = build_graphics_record(&vertex, pixel.as_deref(), &shape);
     let object = alloc_object(
         ctx,
         IFACE_PIPELINE_STATE,
@@ -379,16 +681,21 @@ pub(crate) fn create_compute(
 /// `false`; the record still answers `GetCachedBlob` and can be bound, and the
 /// command list skips the draws.
 fn build_graphics_record(
-    ctx: &mut HandlerContext<'_>,
     vertex: &[u8],
     pixel: Option<&[u8]>,
-    descriptor: u64,
+    shape: &PsoShape,
 ) -> PipelineStateRecord {
     let mut record = PipelineStateRecord {
         kind: PipelineKind::Graphics,
         graphics: None,
         compute: None,
         translated: false,
+        shaders: PipelineShaders {
+            vertex: Some(vertex.to_vec()),
+            pixel: pixel.map(<[u8]>::to_vec),
+            compute: None,
+            shape: shape.clone(),
+        },
     };
     let vertex_compiled = match compile_stage(vertex, ShaderStage::Vertex) {
         Ok(compiled) => compiled,
@@ -415,8 +722,8 @@ fn build_graphics_record(
         return record;
     };
     let mut description = RenderPipelineDescriptor::new(vertex_function)
-        .with_primitive_topology(topology_of(ctx, descriptor))
-        .with_sample_count(sample_count_of(ctx, descriptor));
+        .with_primitive_topology(topology_of(shape.topology))
+        .with_sample_count(sample_count_of(shape.sample_count));
     if let Some(pixel_compiled) = pixel_compiled.as_ref() {
         let Ok(fragment_function) = pixel_compiled.library.function(&pixel_compiled.entry_point)
         else {
@@ -424,13 +731,10 @@ fn build_graphics_record(
         };
         description = description.with_fragment_function(fragment_function);
     }
-    for (index, format) in render_target_formats(ctx, descriptor)
-        .into_iter()
-        .enumerate()
-    {
+    for (index, format) in render_target_formats(shape).into_iter().enumerate() {
         description = description.with_color_attachment(index, ColorAttachment::new(format));
     }
-    if let Some(depth) = depth_format(ctx, descriptor) {
+    if let Some(depth) = depth_format_of(shape.depth_format) {
         description = description.with_depth_format(depth);
     }
     let Some(gpu) = crate::gpu::shared_gpu() else {
@@ -452,6 +756,12 @@ fn build_compute_record(compute: &[u8]) -> PipelineStateRecord {
         graphics: None,
         compute: None,
         translated: false,
+        shaders: PipelineShaders {
+            vertex: None,
+            pixel: None,
+            compute: Some(compute.to_vec()),
+            shape: PsoShape::default(),
+        },
     };
     let compiled = match compile_stage(compute, ShaderStage::Compute) {
         Ok(compiled) => compiled,
@@ -476,22 +786,53 @@ fn build_compute_record(compute: &[u8]) -> PipelineStateRecord {
     record
 }
 
+/// Build a graphics pipeline state from cached bytecode, for
+/// `ID3D12PipelineLibrary::LoadGraphicsPipeline`.
+pub(crate) fn build_graphics_from_cache(
+    vertex: &[u8],
+    pixel: Option<&[u8]>,
+    shape: &PsoShape,
+) -> PipelineStateRecord {
+    build_graphics_record(vertex, pixel, shape)
+}
+
+/// Build a compute pipeline state from cached bytecode, for
+/// `ID3D12PipelineLibrary::LoadComputePipeline`.
+pub(crate) fn build_compute_from_cache(compute: &[u8]) -> PipelineStateRecord {
+    build_compute_record(compute)
+}
+
+/// The `PsoShape` a `D3D12_GRAPHICS_PIPELINE_STATE_DESC` at `descriptor`
+/// declares.
+pub(crate) fn shape_of(engine: &mut dyn wie_cpu::CpuEngine, descriptor: u64) -> PsoShape {
+    let count = match read_u32(engine, descriptor + PSO_NUM_RENDER_TARGETS) {
+        Ok(count) if count <= 8 => count,
+        _ => 1,
+    };
+    let mut render_targets = Vec::with_capacity(usize::try_from(count).unwrap_or(1));
+    for index in 0..count {
+        let offset = PSO_RTV_FORMATS + u64::from(index) * 4;
+        render_targets.push(read_u32(engine, descriptor + offset).unwrap_or(0));
+    }
+    PsoShape {
+        topology: read_u32(engine, descriptor + PSO_TOPOLOGY_TYPE).unwrap_or(3),
+        render_targets,
+        depth_format: read_u32(engine, descriptor + PSO_DSV_FORMAT).unwrap_or(0),
+        sample_count: read_u32(engine, descriptor + PSO_SAMPLE_DESC).unwrap_or(1),
+    }
+}
+
 /// The colour attachment formats a graphics PSO declares.
 ///
 /// An unmapped `DXGI_FORMAT` becomes `Bgra8Unorm`, which is what WIE's own render
 /// targets use; a wrong-but-plausible format is far better here than no attachment
 /// at all, because Metal refuses a pipeline with zero attachments.
-fn render_target_formats(ctx: &mut HandlerContext<'_>, descriptor: u64) -> Vec<ColorFormat> {
-    let count = match read_u32(&mut *ctx.engine, descriptor + PSO_NUM_RENDER_TARGETS) {
-        Ok(count) if count <= 8 => count,
-        _ => 1,
-    };
-    let mut formats = Vec::with_capacity(usize::try_from(count).unwrap_or(1));
-    for index in 0..count {
-        let offset = PSO_RTV_FORMATS + u64::from(index) * 4;
-        let format = read_u32(&mut *ctx.engine, descriptor + offset).unwrap_or(0);
-        formats.push(color_format(format).unwrap_or(ColorFormat::Bgra8Unorm));
-    }
+fn render_target_formats(shape: &PsoShape) -> Vec<ColorFormat> {
+    let mut formats: Vec<ColorFormat> = shape
+        .render_targets
+        .iter()
+        .map(|format| color_format(*format).unwrap_or(ColorFormat::Bgra8Unorm))
+        .collect();
     if formats.is_empty() {
         formats.push(ColorFormat::Bgra8Unorm);
     }
@@ -499,7 +840,7 @@ fn render_target_formats(ctx: &mut HandlerContext<'_>, descriptor: u64) -> Vec<C
 }
 
 /// `DXGI_FORMAT` → Metal colour attachment format.
-fn color_format(format: u32) -> Option<ColorFormat> {
+pub(crate) fn color_format(format: u32) -> Option<ColorFormat> {
     Some(match format {
         // DXGI_FORMAT_R32G32B32A32_FLOAT
         2 => ColorFormat::Rgba32Float,
@@ -524,8 +865,7 @@ fn color_format(format: u32) -> Option<ColorFormat> {
 }
 
 /// The depth attachment format, when the PSO declares one.
-fn depth_format(ctx: &mut HandlerContext<'_>, descriptor: u64) -> Option<ColorFormat> {
-    let format = read_u32(&mut *ctx.engine, descriptor + PSO_DSV_FORMAT).ok()?;
+fn depth_format_of(format: u32) -> Option<ColorFormat> {
     Some(match format {
         // DXGI_FORMAT_D32_FLOAT
         40 => ColorFormat::Depth32Float,
@@ -538,8 +878,11 @@ fn depth_format(ctx: &mut HandlerContext<'_>, descriptor: u64) -> Option<ColorFo
 }
 
 /// The PSO's sample count, clamped to what Metal supports.
-fn sample_count_of(ctx: &mut HandlerContext<'_>, descriptor: u64) -> u32 {
-    let count = read_u32(&mut *ctx.engine, descriptor + PSO_SAMPLE_DESC).unwrap_or(1);
+///
+/// Metal accepts 1, 2, 4 and 8 samples; any other count is a description WIE
+/// cannot build, and one sample is the honest floor rather than a pipeline whose
+/// attachment mismatch would fail at the first draw.
+pub(crate) fn sample_count_of(count: u32) -> u32 {
     if matches!(count, 1 | 2 | 4 | 8) {
         count
     } else {
@@ -548,8 +891,8 @@ fn sample_count_of(ctx: &mut HandlerContext<'_>, descriptor: u64) -> u32 {
 }
 
 /// `D3D12_PRIMITIVE_TOPOLOGY_TYPE` → Metal topology.
-fn topology_of(ctx: &mut HandlerContext<'_>, descriptor: u64) -> PrimitiveTopology {
-    match read_u32(&mut *ctx.engine, descriptor + PSO_TOPOLOGY_TYPE).unwrap_or(3) {
+pub(crate) fn topology_of(topology: u32) -> PrimitiveTopology {
+    match topology {
         // D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
         1 => PrimitiveTopology::Point,
         // D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
@@ -717,9 +1060,6 @@ pub(crate) fn create_query_heap(
     if !iid_ok(ctx, riid, QUERY_HEAP_IIDS)? {
         return ctx.finish(crate::d3d12::E_NOINTERFACE);
     }
-    // The description is read (so a bad pointer is refused here rather than at the
-    // first `EndQuery`) and then dropped: `ID3D12QueryHeap` has no `GetDesc`, and no
-    // method of it reads the description back.
     let mut desc = [0_u8; QUERY_HEAP_DESC_BYTES];
     read_bytes(&mut *ctx.engine, descriptor, &mut desc)?;
     let kind = read_u32(&mut *ctx.engine, descriptor)?;
@@ -727,12 +1067,24 @@ pub(crate) fn create_query_heap(
     if count == 0 {
         return ctx.finish(E_INVALIDARG);
     }
+    // The four heap types WIE measures. Anything else — a video-decode statics
+    // heap, a type a newer SDK added — has no counter WIE can read, so the object
+    // is refused rather than handed out with every query answering zero.
+    if !matches!(
+        kind,
+        QUERY_HEAP_OCCLUSION
+            | QUERY_HEAP_TIMESTAMP
+            | QUERY_HEAP_PIPELINE_STATISTICS
+            | QUERY_HEAP_SO_STATISTICS
+    ) {
+        return ctx.finish(E_INVALIDARG);
+    }
     tracing::trace!(target: "wied3d12", kind, count, "query heap created");
     let object = alloc_object(
         ctx,
         IFACE_QUERY_HEAP,
         QUERY_HEAP_SLOTS,
-        ObjectPayload::QueryHeap,
+        ObjectPayload::QueryHeap(Box::new(QueryHeapRecord::new(kind, count))),
     )?;
     hand_out(ctx, object, out)
 }
@@ -758,6 +1110,22 @@ impl D3D12State {
     pub(crate) fn pipeline(&self, object: u64) -> Option<&PipelineStateRecord> {
         match self.payload(object) {
             Some(ObjectPayload::PipelineState(record)) => Some(record),
+            _ => None,
+        }
+    }
+
+    /// The query heap at `object`, when it is one.
+    pub(crate) fn query_heap(&self, object: u64) -> Option<&QueryHeapRecord> {
+        match self.payload(object) {
+            Some(ObjectPayload::QueryHeap(record)) => Some(record),
+            _ => None,
+        }
+    }
+
+    /// The query heap at `object`, for mutation.
+    pub(crate) fn query_heap_mut(&mut self, object: u64) -> Option<&mut QueryHeapRecord> {
+        match self.payload_mut(object) {
+            Some(ObjectPayload::QueryHeap(record)) => Some(record),
             _ => None,
         }
     }

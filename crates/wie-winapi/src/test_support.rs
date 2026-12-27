@@ -106,10 +106,7 @@ pub(crate) fn local_http_server(
     responses: Vec<Vec<u8>>,
 ) -> (u16, std::thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind the loopback fixture");
-    let port = listener
-        .local_addr()
-        .expect("fixture local address")
-        .port();
+    let port = listener.local_addr().expect("fixture local address").port();
     let handle = std::thread::spawn(move || {
         let mut seen = Vec::with_capacity(responses.len());
         for response in responses {

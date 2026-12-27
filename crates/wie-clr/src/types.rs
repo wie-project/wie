@@ -537,10 +537,9 @@ impl ClrType {
                 .ok()
                 .and_then(|index| method_args.get(index).cloned())
                 .unwrap_or_else(|| self.clone()),
-            Self::SzArray(element) => Self::SzArray(Box::new(element.substitute(
-                type_args,
-                method_args,
-            ))),
+            Self::SzArray(element) => {
+                Self::SzArray(Box::new(element.substitute(type_args, method_args)))
+            }
             Self::ByRef(element) => {
                 Self::ByRef(Box::new(element.substitute(type_args, method_args)))
             }
@@ -556,10 +555,9 @@ impl ClrType {
                     .map(|arg| arg.substitute(type_args, method_args))
                     .collect(),
             },
-            Self::FnPtr(signature) => Self::FnPtr(Box::new(signature.substitute(
-                type_args,
-                method_args,
-            ))),
+            Self::FnPtr(signature) => {
+                Self::FnPtr(Box::new(signature.substitute(type_args, method_args)))
+            }
             _ => self.clone(),
         }
     }

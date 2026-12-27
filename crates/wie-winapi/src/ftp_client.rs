@@ -18,7 +18,7 @@ use std::time::Duration;
 use anyhow::Result;
 use thiserror::Error;
 
-use crate::http_client::{DEFAULT_FTP_PORT, MAX_RESPONSE_BODY, HttpError};
+use crate::http_client::{DEFAULT_FTP_PORT, HttpError, MAX_RESPONSE_BODY};
 
 /// Control-channel read/write timeout.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -122,7 +122,9 @@ impl FtpSession {
             )
             .into());
         }
-        let user = user.filter(|name| !name.is_empty()).unwrap_or(ANONYMOUS_USER);
+        let user = user
+            .filter(|name| !name.is_empty())
+            .unwrap_or(ANONYMOUS_USER);
         let password = password.unwrap_or(ANONYMOUS_PASSWORD);
         let user_reply = session.command(&format!("USER {user}"))?;
         let logged_in = match user_reply.code {
@@ -275,7 +277,9 @@ impl FtpSession {
             .and_then(|start| reply.text.get(start.saturating_add(1)..))
             .and_then(|rest| rest.split(')').next());
         let Some(numbers) = open else {
-            return Err(FtpError::Protocol(format!("227 without endpoint: {:?}", reply.text)).into());
+            return Err(
+                FtpError::Protocol(format!("227 without endpoint: {:?}", reply.text)).into(),
+            );
         };
         let octets: Vec<u16> = numbers
             .split(',')
@@ -347,7 +351,10 @@ impl FtpSession {
         let reply = self.expect_ok("PWD")?;
         // `257 "/pub" is the current directory`.
         if let Some(start) = reply.text.find('"')
-            && let Some(end) = reply.text.get(start.saturating_add(1)..).and_then(|rest| rest.find('"'))
+            && let Some(end) = reply
+                .text
+                .get(start.saturating_add(1)..)
+                .and_then(|rest| rest.find('"'))
         {
             return Ok(reply
                 .text
@@ -401,10 +408,9 @@ fn read_capped(reader: &mut impl Read) -> Result<Vec<u8>> {
         let chunk = scratch.get(..read_len).unwrap_or(&scratch);
         collected.extend_from_slice(chunk);
         if collected.len() > MAX_RESPONSE_BODY {
-            return Err(FtpError::Protocol(format!(
-                "transfer exceeds {MAX_RESPONSE_BODY} bytes"
-            ))
-            .into());
+            return Err(
+                FtpError::Protocol(format!("transfer exceeds {MAX_RESPONSE_BODY} bytes")).into(),
+            );
         }
     }
 }

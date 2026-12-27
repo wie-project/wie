@@ -671,3 +671,168 @@ fn a_device_query_interfaces_idxgidevice() {
     assert_eq!(status, E_NOINTERFACE);
     assert_eq!(fixture.read_u64(SCRATCH + 0x98), 0);
 }
+
+/// A multisample 2D texture: `samples` samples per texel, one mip, one slice.
+fn create_multisample_texture(fixture: &mut Fixture, width: u32, height: u32, samples: u32) -> u64 {
+    let device = fixture.read_u64(SCRATCH);
+    let desc = SCRATCH + 0x1200;
+    fixture.write_u32(desc, width);
+    fixture.write_u32(desc + 4, height);
+    fixture.write_u32(desc + 8, 1);
+    fixture.write_u32(desc + 12, 1);
+    fixture.write_u32(desc + 16, FORMAT_R8G8B8A8_UNORM);
+    fixture.write_u32(desc + 20, samples);
+    fixture.write_u32(desc + 24, 0);
+    fixture.write_u32(desc + 28, USAGE_DEFAULT);
+    fixture.write_u32(desc + 32, 0x20);
+    fixture.write_u32(desc + 36, 0);
+    fixture.write_u32(desc + 40, 0);
+    fixture.call("ID3D11_0100::Slot005", &[device, desc, 0, SCRATCH + 0x18])
+}
+
+#[test]
+fn a_multisample_texture_keeps_every_sample_and_resolves_by_averaging() {
+    use super::state::ResourceKind;
+
+    let mut fixture = Fixture::new();
+    let (device, context) = fixture.create_device();
+
+    // CreateTexture2D with SampleDesc.Count = 4: a real multisample texture.
+    let status = create_multisample_texture(&mut fixture, 2, 1, 4);
+    assert_eq!(status, S_OK, "a multisample texture is created");
+    let source = fixture.read_u64(SCRATCH + 0x18);
+    let record = fixture
+        .state
+        .d3d11()
+        .resource(source)
+        .expect("the texture record");
+    assert_eq!(record.sample_count, 4);
+    assert_eq!(record.kind, ResourceKind::Texture2D);
+    assert_eq!(
+        record.row_pitch(0),
+        2 * 4 * 4,
+        "a multisample row holds every sample of every texel"
+    );
+    assert_eq!(
+        record.bytes.len(),
+        2 * 4 * 4,
+        "two texels, four samples each"
+    );
+    // GetDesc reports the sample count the guest asked for.
+    let status = fixture.call("ID3D11_0104::Slot010", &[source, SCRATCH + 0x1400]);
+    assert_eq!(status, S_OK);
+    let mut desc = [0_u8; 4];
+    fixture
+        .engine
+        .mem_read(SCRATCH + 0x1400 + 20, &mut desc)
+        .expect("read the sample count");
+    assert_eq!(u32::from_le_bytes(desc), 4);
+
+    // Samples the guest never asks for are refused: D3D11 allows 2, 4 and 8.
+    assert_eq!(
+        create_multisample_texture(&mut fixture, 2, 1, 3),
+        E_INVALIDARG,
+        "three samples is not a multisample count"
+    );
+
+    // A single-sample destination of the same shape.
+    let status = create_multisample_texture(&mut fixture, 2, 1, 1);
+    assert_eq!(status, S_OK);
+    let destination = fixture.read_u64(SCRATCH + 0x18);
+
+    // Two texels of four 8-bit RGBA samples each, written into the source's
+    // mirror: (0,0,0,255), (255,255,255,255), (0,0,0,255), (255,255,255,255)
+    // resolves to (128,128,128,255).
+    let mut samples = Vec::new();
+    for texel in 0..2 {
+        for sample in 0..4 {
+            if (texel + sample) % 2 == 0 {
+                samples.extend_from_slice(&[0, 0, 0, 255]);
+            } else {
+                samples.extend_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+    }
+    let block = SCRATCH + 0x1600;
+    fixture
+        .engine
+        .mem_write(block, &samples)
+        .expect("write the samples");
+    // UpdateSubresource(source, 0, block, row pitch, 0).
+    let status = fixture.call(
+        "ID3D11_0101::Slot048",
+        &[context, source, 0, block, (2 * 4 * 4) as u64, 0],
+    );
+    assert_eq!(status, S_OK, "UpdateSubresource");
+    assert_eq!(
+        fixture
+            .state
+            .d3d11()
+            .resource(source)
+            .map(|record| record.bytes.clone()),
+        Some(samples),
+        "the mirror holds one texel's samples contiguously"
+    );
+
+    // ResolveSubresource(destination, 0, source, 0, R8G8B8A8_UNORM).
+    let status = fixture.call(
+        "ID3D11_0101::Slot057",
+        &[
+            context,
+            destination,
+            0,
+            source,
+            0,
+            u64::from(FORMAT_R8G8B8A8_UNORM),
+        ],
+    );
+    assert_eq!(status, S_OK, "ResolveSubresource");
+    let resolved = fixture
+        .state
+        .d3d11()
+        .resource(destination)
+        .map(|record| record.bytes.clone())
+        .expect("the destination record");
+    assert_eq!(
+        resolved,
+        vec![128, 128, 128, 255, 128, 128, 128, 255],
+        "the resolve averages each texel's samples"
+    );
+
+    // A resolve between two single-sample textures is not a copy.
+    let status = create_multisample_texture(&mut fixture, 2, 1, 1);
+    assert_eq!(status, S_OK);
+    let second = fixture.read_u64(SCRATCH + 0x18);
+    assert_eq!(
+        fixture.call(
+            "ID3D11_0101::Slot057",
+            &[
+                context,
+                second,
+                0,
+                destination,
+                0,
+                u64::from(FORMAT_R8G8B8A8_UNORM)
+            ]
+        ),
+        E_INVALIDARG,
+        "the source of a resolve must be multisampled"
+    );
+    // …and the destination must not be.
+    assert_eq!(
+        fixture.call(
+            "ID3D11_0101::Slot057",
+            &[
+                context,
+                source,
+                0,
+                source,
+                0,
+                u64::from(FORMAT_R8G8B8A8_UNORM)
+            ]
+        ),
+        E_INVALIDARG,
+        "the destination of a resolve must be single-sample"
+    );
+    let _ = device;
+}

@@ -62,11 +62,11 @@ struct Uniforms {
 /// They are continuous values, so they ride the uniform block and cost a write,
 /// never a pipeline. They follow the 128-byte prefix, which is where
 /// `render::uniform_bytes` puts them.
-const UNIFORM_CONSTANTS: &str = "    // vs_c0..255 / ps_c0..31 — the float constant registers.
+const UNIFORM_CONSTANTS: &str = "    // vs_c0..255 / ps_c0..255 — the float constant registers.
     vs_c: array<vec4<f32>, 256>,
-    ps_c: array<vec4<f32>, 32>,
-    // i0..i3 — the integer constant registers (`loops` read them as their spec).
-    vs_i: array<vec4<i32>, 4>,
+    ps_c: array<vec4<f32>, 256>,
+    // i0..i15 — the integer constant registers (`loops` read them as their spec).
+    vs_i: array<vec4<i32>, 16>,
     // b0..b15 — the boolean constant registers, four to a `vec4<u32>` because a
     // uniform array's element stride must be a multiple of 16 (`render.rs`
     // writes lane `b % 4` of quad `b / 4`).
@@ -197,6 +197,20 @@ fn push_io_structs(src: &mut String, key: &PipelineKey, layout: &VertexLayout) {
          \x20   @location(3) @interpolate(linear) fog: f32,\n\
          };\n\n",
     );
+    // The fragment stage's input mirrors the varyings and adds the two builtins
+    // a `ps_3_0` shader can declare: `dcl vPos` reads the pixel's device-space
+    // position (`@builtin(position)`, whose `w` is `1/w`) and `dcl vFace` the
+    // winding (`@builtin(front_facing)` → +1, back → -1).
+    src.push_str(
+        "struct FsIn {\n\
+         \x20   @builtin(position) position: vec4<f32>,\n\
+         \x20   @builtin(front_facing) front_face: bool,\n\
+         \x20   @location(0) @interpolate(linear) color: vec4<f32>,\n\
+         \x20   @location(1) uv: vec2<f32>,\n\
+         \x20   @location(2) depth: f32,\n\
+         \x20   @location(3) @interpolate(linear) fog: f32,\n\
+         };\n\n",
+    );
 }
 
 /// The fog-factor function for the key's mode, with the CPU renderer's
@@ -278,7 +292,7 @@ fn push_vertex_fog(src: &mut String, key: &PipelineKey) {
 /// The fragment stage: the color/alpha combiner, alpha test, fog, and the blend
 /// input.
 fn push_fragment(src: &mut String, key: &PipelineKey) {
-    src.push_str("@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n");
+    src.push_str("@fragment\nfn fs_main(in: FsIn) -> @location(0) vec4<f32> {\n");
     src.push_str("    let diffuse = in.color;\n");
     match key.stage {
         Some(stage) => {
@@ -371,9 +385,13 @@ fn push_program_vertex(src: &mut String, key: &PipelineKey, layout: &VertexLayou
 /// fixed-function alpha test and fog exactly as the CPU renderer applies them to
 /// `oC0` (`pixel_shader_color_to_0rgb` / `pixel_shader_alpha_to_u8`).
 fn push_program_fragment(src: &mut String, key: &PipelineKey) {
-    src.push_str("@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n");
+    src.push_str("@fragment\nfn fs_main(in: FsIn) -> @location(0) vec4<f32> {\n");
+    // `vPos` is the interpolated fragment position (`w` is `1/w`) and `vFace`
+    // the winding sign, exactly the values the CPU rasterizer hands the
+    // interpreter.
     src.push_str(
-        "    let oc0 = ps_program(in.color, vec4<f32>(0.0), vec4<f32>(in.uv, 0.0, 1.0));\n",
+        "    let face = select(-1.0, 1.0, in.front_face);\n\
+         \x20   let oc0 = ps_program(in.color, vec4<f32>(0.0), vec4<f32>(in.uv, 0.0, 1.0), in.position, face);\n",
     );
     src.push_str(
         "    let color = round(clamp(oc0.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0) / 255.0;\n",

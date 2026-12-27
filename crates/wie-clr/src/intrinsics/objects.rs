@@ -43,9 +43,9 @@ pub(crate) fn object<H: HostBridge>(
                 _ => None,
             };
             match type_id {
-                Some(type_id) => ClrValue::ObjectRef(
-                    vm.heap_mut().allocate(ClrObject::TypeObject(type_id)),
-                ),
+                Some(type_id) => {
+                    ClrValue::ObjectRef(vm.heap_mut().allocate(ClrObject::TypeObject(type_id)))
+                }
                 None => ClrValue::Null,
             }
         }
@@ -95,9 +95,9 @@ pub(crate) fn type_object<H: HostBridge>(
                 _ => None,
             };
             return Ok(Some(match type_id {
-                Some(type_id) => ClrValue::ObjectRef(
-                    vm.heap_mut().allocate(ClrObject::TypeObject(type_id)),
-                ),
+                Some(type_id) => {
+                    ClrValue::ObjectRef(vm.heap_mut().allocate(ClrObject::TypeObject(type_id)))
+                }
                 None => ClrValue::Null,
             }));
         }
@@ -125,16 +125,16 @@ pub(crate) fn type_object<H: HostBridge>(
         }
         "get_Namespace" => {
             let namespace = match simple_type_name(&name).len() {
-                length if length < name.len() => {
-                    name[..name.len() - length - 1].to_owned()
-                }
+                length if length < name.len() => name[..name.len() - length - 1].to_owned(),
                 _ => String::new(),
             };
             ClrValue::ObjectRef(vm.allocate_string(namespace))
         }
-        "get_IsValueType" => {
-            ClrValue::Bool(vm.type_info(type_id).map(|info| info.kind.is_value()).unwrap_or(false))
-        }
+        "get_IsValueType" => ClrValue::Bool(
+            vm.type_info(type_id)
+                .map(|info| info.kind.is_value())
+                .unwrap_or(false),
+        ),
         "get_IsEnum" => ClrValue::Bool(
             vm.type_info(type_id)
                 .map(|info| info.kind == crate::typesystem::TypeKind::Enum)
@@ -157,7 +157,9 @@ pub(crate) fn type_object<H: HostBridge>(
                 .unwrap_or(false),
         ),
         "get_BaseType" => match vm.type_info(type_id).map(|info| info.base) {
-            Ok(Some(base)) => ClrValue::ObjectRef(vm.heap_mut().allocate(ClrObject::TypeObject(base))),
+            Ok(Some(base)) => {
+                ClrValue::ObjectRef(vm.heap_mut().allocate(ClrObject::TypeObject(base)))
+            }
             _ => ClrValue::Null,
         },
         "get_IsAssignableFrom" => {
@@ -185,7 +187,11 @@ pub(crate) fn type_object<H: HostBridge>(
         "GetConstructor" | "GetMethod" | "GetProperty" | "GetField" | "InvokeMember" => {
             ClrValue::Null
         }
-        "GetMethods" | "GetProperties" | "GetFields" | "GetConstructors" | "GetInterfaces"
+        "GetMethods"
+        | "GetProperties"
+        | "GetFields"
+        | "GetConstructors"
+        | "GetInterfaces"
         | "GetCustomAttributes" => {
             let element = vm.type_id_by_name("System.Object");
             ClrValue::ObjectRef(vm.heap_mut().allocate(ClrObject::Array {
@@ -437,17 +443,24 @@ pub(crate) fn tuple<H: HostBridge>(
                 .map(|argument| type_of_value(vm, argument))
                 .collect();
             let type_id = vm.type_id_of(&crate::types::ClrType::GenericInst {
-                base: Box::new(vm.clr_type_of(base).unwrap_or(crate::types::ClrType::Class(type_name))),
+                base: Box::new(
+                    vm.clr_type_of(base)
+                        .unwrap_or(crate::types::ClrType::Class(type_name)),
+                ),
                 args: args_clr,
             });
             let fields: Vec<ClrValue> = args.to_vec();
-            if vm.type_info(type_id).map(|info| info.kind.is_value()).unwrap_or(false) {
+            if vm
+                .type_info(type_id)
+                .map(|info| info.kind.is_value())
+                .unwrap_or(false)
+            {
                 ClrValue::Struct { type_id, fields }
             } else {
-                ClrValue::ObjectRef(vm.heap_mut().allocate(ClrObject::Instance {
-                    type_id,
-                    fields,
-                }))
+                ClrValue::ObjectRef(
+                    vm.heap_mut()
+                        .allocate(ClrObject::Instance { type_id, fields }),
+                )
             }
         }
         "ToString" => {
@@ -512,7 +525,9 @@ pub(crate) fn tuple<H: HostBridge>(
 fn type_of_value<H: HostBridge>(vm: &mut ClrVm<H>, value: &ClrValue) -> crate::types::ClrType {
     match value {
         ClrValue::ObjectRef(id) => match vm.object_type_id(*id) {
-            Ok(type_id) => vm.clr_type_of(type_id).unwrap_or(crate::types::ClrType::Object),
+            Ok(type_id) => vm
+                .clr_type_of(type_id)
+                .unwrap_or(crate::types::ClrType::Object),
             Err(_) => crate::types::ClrType::Object,
         },
         ClrValue::I4(_) => crate::types::ClrType::I4,

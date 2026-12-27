@@ -86,8 +86,8 @@ pub mod handles;
 // (rustls + the RustCrypto provider, so no C dependency enters the tree),
 // redirect following and proxy selection. Crate-internal: the two API layers
 // are the surface, this is their shared implementation.
-mod http_client;// Host-fact prefetch (fonts / UI language / host names) for session init.
 mod host_facts;
+mod http_client; // Host-fact prefetch (fonts / UI language / host names) for session init.
 pub mod idle;
 pub mod imm32;
 pub mod ipc;
@@ -100,14 +100,14 @@ pub mod mingw_dispatch;
 pub mod msimg32;
 pub mod msvc_eh;
 pub mod netapi32;
-pub mod ole32;
 pub mod ntdll;
+pub mod ole32;
 pub mod opencl;
 pub mod opengl32;
 pub mod present;
 pub mod qcap;
-pub mod rpcrt4;
 mod registry;
+pub mod rpcrt4;
 pub mod secur32;
 pub mod seh;
 pub mod setupapi;

@@ -27,8 +27,9 @@
 //! `WARN` line says which shader feature the GPU path does not have.
 
 use super::super::ir::{
-    BinOp, Condition, ConstantBuffer, ConvertOp, Dest, InfoKind, IrExpr, IrStmt, LANES, Level,
-    MASK_ALL, Sampler, ShaderModule, TerOp, Texture, TextureShape, Uav, UavKind, UnOp, WriteMask,
+    AtomicOp, BinOp, Condition, ConstantBuffer, ConvertOp, Dest, InfoKind, IrExpr, IrStmt, LANES,
+    Level, MASK_ALL, Sampler, ShaderModule, SwitchCase, TerOp, Texture, TextureShape, Uav, UavKind,
+    UnOp, WriteMask,
 };
 use super::super::{ShaderError, ShaderStage, SignatureParam};
 use super::opcodes::*;
@@ -43,6 +44,15 @@ enum FrameKind {
     If(Condition),
     /// A `loop`/`endloop`.
     Loop,
+    /// A `switch`/`endswitch`, with the selector the `switch` read.
+    Switch {
+        selector: IrExpr,
+        /// Arms already closed by a later `case`/`default`/`endswitch`.
+        arms: Vec<SwitchCase>,
+        /// The label the open arm carries: `None` before the first `case`,
+        /// `Some(None)` for `default`, `Some(Some(value))` for `case value`.
+        open: Option<Option<u32>>,
+    },
 }
 
 /// One open block.
@@ -277,6 +287,25 @@ fn close_frame(frame: Frame, tail: Vec<IrStmt>) -> Vec<IrStmt> {
             });
         }
         FrameKind::Loop => outer.push(IrStmt::Loop { body: frame.body }),
+        FrameKind::Switch {
+            selector,
+            mut arms,
+            open,
+        } => {
+            // The statements collected after the last `case` are that arm's
+            // body; the ones of a `switch` that never opened an arm are dead
+            // code the compiler does not emit, so they are dropped.
+            if let Some(label) = open {
+                arms.push(SwitchCase {
+                    value: label,
+                    body: frame.body,
+                });
+            }
+            outer.push(IrStmt::Switch {
+                selector,
+                cases: arms,
+            });
+        }
     }
     outer
 }
@@ -461,6 +490,43 @@ impl Tokenizer {
                 });
             }
 
+            OP_SWITCH => {
+                let selector = self.source()?;
+                self.frames.push(Frame {
+                    kind: FrameKind::Switch {
+                        selector,
+                        arms: Vec::new(),
+                        open: None,
+                    },
+                    then_body: None,
+                    body: Vec::new(),
+                });
+            }
+            OP_CASE => {
+                let label = self.case_label()?;
+                self.open_switch_arm(Some(label))?;
+            }
+            OP_DEFAULT => {
+                // `default` names no label; some assemblers still emit one
+                // operand for it, so a longer instruction is drained rather
+                // than left to desynchronise the next instruction.
+                if length > 1 {
+                    drop(self.operand()?);
+                }
+                self.open_switch_arm(None)?;
+            }
+            OP_ENDSWITCH => {
+                let Some(frame) = self.frames.pop() else {
+                    return Err(malformed("`endswitch` without a `switch`"));
+                };
+                if !matches!(frame.kind, FrameKind::Switch { .. }) {
+                    return Err(malformed(
+                        "`endswitch` closed a block that was not a `switch`",
+                    ));
+                }
+                self.clone_into_parent(close_frame(frame, Vec::new()));
+            }
+
             OP_DCL_TEMPS => {
                 let count = (token & TEMP_COUNT_MASK) >> TEMP_COUNT_SHIFT;
                 self.module.temps = self.module.temps.max(count);
@@ -546,6 +612,30 @@ impl Tokenizer {
             OP_LD_STRUCTURED => self.buffer_read(false)?,
             OP_STORE_RAW => self.buffer_store(true)?,
             OP_STORE_STRUCTURED => self.buffer_store(false)?,
+            OP_ATOMIC_AND
+            | OP_ATOMIC_OR
+            | OP_ATOMIC_XOR
+            | OP_ATOMIC_CMP_STORE
+            | OP_ATOMIC_IADD
+            | OP_ATOMIC_IMAX
+            | OP_ATOMIC_IMIN
+            | OP_ATOMIC_UMAX
+            | OP_ATOMIC_UMIN
+            | OP_IMM_ATOMIC_IADD
+            | OP_IMM_ATOMIC_AND
+            | OP_IMM_ATOMIC_OR
+            | OP_IMM_ATOMIC_XOR
+            | OP_IMM_ATOMIC_EXCH
+            | OP_IMM_ATOMIC_CMP_EXCH
+            | OP_IMM_ATOMIC_IMAX
+            | OP_IMM_ATOMIC_IMIN
+            | OP_IMM_ATOMIC_UMAX
+            | OP_IMM_ATOMIC_UMIN => self.atomic(opcode)?,
+            OP_IMM_ATOMIC_ALLOC | OP_IMM_ATOMIC_CONSUME => {
+                // An append/consume counter is state Metal keeps on the
+                // buffer's hidden counter, which this front end does not model.
+                return Err(unsupported("`imm_atomic_alloc`/`imm_atomic_consume`"));
+            }
             OP_SYNC => {
                 // `sync_uglobal`/`sync_ugroup` order UAV memory; a plain
                 // thread-group barrier is what Metal's `threadgroup_barrier`
@@ -557,6 +647,39 @@ impl Tokenizer {
             }
         }
         Ok(false)
+    }
+
+    /// The label a `case` names: a 32-bit immediate constant.
+    fn case_label(&mut self) -> Result<u32, ShaderError> {
+        let operand = self.operand()?;
+        if operand.kind != register::IMMEDIATE32 {
+            return Err(unsupported(format!(
+                "`case` with register kind {} where an immediate label was expected",
+                operand.kind
+            )));
+        }
+        operand
+            .immediate
+            .first()
+            .copied()
+            .ok_or_else(|| malformed("`case` without a label"))
+    }
+
+    /// Open the arm `label` names, closing the one being collected.
+    fn open_switch_arm(&mut self, label: Option<u32>) -> Result<(), ShaderError> {
+        let Some(frame) = self.frames.last_mut() else {
+            return Err(malformed("`case` outside a `switch`"));
+        };
+        let FrameKind::Switch { arms, open, .. } = &mut frame.kind else {
+            return Err(malformed("`case` inside a block that is not a `switch`"));
+        };
+        if let Some(previous) = open.replace(label) {
+            arms.push(SwitchCase {
+                value: previous,
+                body: std::mem::take(&mut frame.body),
+            });
+        }
+        Ok(())
     }
 
     /// Move a closed block's statements into the parent frame.
@@ -903,6 +1026,102 @@ impl Tokenizer {
             value,
         });
         Ok(())
+    }
+
+    /// A UAV read-modify-write: `atomic_*` or `imm_atomic_*`.
+    ///
+    /// The operand order is the tokenized format's: an optional destination
+    /// register that receives the *pre-operation* value, the `u#` register, the
+    /// address, the comparison operand for the compare forms, then the value.
+    /// `imm_atomic_alloc`/`imm_atomic_consume` are refused by the dispatcher,
+    /// because they address a counter rather than an element.
+    fn atomic(&mut self, opcode: u32) -> Result<(), ShaderError> {
+        let op = match opcode {
+            OP_ATOMIC_AND | OP_IMM_ATOMIC_AND => AtomicOp::And,
+            OP_ATOMIC_OR | OP_IMM_ATOMIC_OR => AtomicOp::Or,
+            OP_ATOMIC_XOR | OP_IMM_ATOMIC_XOR => AtomicOp::Xor,
+            OP_ATOMIC_IADD | OP_IMM_ATOMIC_IADD => AtomicOp::Add,
+            OP_ATOMIC_IMAX | OP_IMM_ATOMIC_IMAX => AtomicOp::IMax,
+            OP_ATOMIC_IMIN | OP_IMM_ATOMIC_IMIN => AtomicOp::IMin,
+            OP_ATOMIC_UMAX | OP_IMM_ATOMIC_UMAX => AtomicOp::UMax,
+            OP_ATOMIC_UMIN | OP_IMM_ATOMIC_UMIN => AtomicOp::UMin,
+            OP_ATOMIC_CMP_STORE | OP_IMM_ATOMIC_CMP_EXCH => AtomicOp::CompareExchange,
+            OP_IMM_ATOMIC_EXCH => AtomicOp::Exchange,
+            other => return Err(unsupported(format!("atomic opcode {other}"))),
+        };
+        let destination = self.operand()?;
+        let (dest, mask) = self.operand_destination(&destination)?;
+        let register = self.binding_register(&[register::UAV])?;
+        if self.uav_is_typed(register) {
+            // A typed UAV is addressed by texel coordinate, and the word
+            // arithmetic below would pick a different element.
+            return Err(unsupported(format!("an atomic on typed UAV u{register}")));
+        }
+        let raw = self.uav_is_raw(register);
+        let element = self.source()?;
+        let compare = if op.takes_compare() {
+            Some(self.source()?)
+        } else {
+            None
+        };
+        let value = self.source()?;
+        let word = self.word_address(register, element, raw, None)?;
+        self.declare_buffer_uav(register);
+        self.module.note_atomic_uav(register, op.is_signed());
+        let result = match dest {
+            // `imm_atomic_exch` must name a register: the exchange's whole
+            // point is the value it hands back.
+            None if op == AtomicOp::Exchange => {
+                return Err(unsupported("`imm_atomic_exch` without a destination"));
+            }
+            None => None,
+            Some(dest) => Some((dest, mask)),
+        };
+        self.push(IrStmt::Atomic {
+            register,
+            word,
+            op,
+            value,
+            compare,
+            result,
+        });
+        Ok(())
+    }
+
+    /// Whether UAV `register` is declared as a raw (byte-addressed) buffer.
+    fn uav_is_raw(&self, register: u32) -> bool {
+        self.module
+            .uavs
+            .iter()
+            .find(|uav| uav.register == register && uav.space == 0)
+            .is_some_and(|uav| matches!(uav.kind, UavKind::Raw { .. }))
+    }
+
+    /// Whether UAV `register` is declared as a typed texture view.
+    fn uav_is_typed(&self, register: u32) -> bool {
+        self.module
+            .uavs
+            .iter()
+            .find(|uav| uav.register == register && uav.space == 0)
+            .is_some_and(|uav| matches!(uav.kind, UavKind::Texture(_)))
+    }
+
+    /// Declare UAV `register` as a structured buffer when the bytecode uses it
+    /// without declaring it, so the binding and the address math still hold.
+    fn declare_buffer_uav(&mut self, register: u32) {
+        if self
+            .module
+            .uavs
+            .iter()
+            .any(|uav| uav.register == register && uav.space == 0)
+        {
+            return;
+        }
+        self.module.uavs.push(Uav {
+            register,
+            space: 0,
+            kind: UavKind::Structured { stride: 16 },
+        });
     }
 
     /// Convert a buffer address into a 32-bit word index.
