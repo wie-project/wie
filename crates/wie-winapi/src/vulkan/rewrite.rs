@@ -13,6 +13,8 @@ use super::spirv::{
 pub(super) fn prepare(mut words: Vec<u32>) -> Vec<u32> {
     for pass in [
         widen_halves,
+        fetch_attachments,
+        part_fragments,
         expand_inverses,
         simplify_images,
         replace_instructions,
@@ -282,6 +284,192 @@ fn simplify_images(words: &[u32]) -> Option<Vec<u32>> {
             }
         }
         out.emit(inst.opcode, &operands);
+    }
+    finished(out)
+}
+
+/// The module with its input attachments as textures, read where the pixel is.
+/// Each subpass is a Metal pass of its own, so what the one before drew is there
+/// to read.
+/// shortcut: a subpass that reads what it draws itself gets what was there when
+/// it began, use Metal's framebuffer fetch once a program does that.
+fn fetch_attachments(words: &[u32]) -> Option<Vec<u32>> {
+    const TYPE_FLOAT: u32 = 22;
+    const CONSTANT: u32 = 43;
+    const IMAGE_FETCH: u32 = 95;
+    const IMAGE_READ: u32 = 98;
+    const FLOAT_TO_INT: u32 = 110;
+    const ADD_INT: u32 = 128;
+    const SUBPASS_DATA: u32 = 6;
+    const FLAT_IMAGE: u32 = 1;
+    const SAMPLED: u32 = 1;
+    const LOD: u32 = 2;
+    const INPUT: u32 = 1;
+    const BUILT_IN: u32 = 11;
+    const FRAG_COORD: u32 = 15;
+    const INPUT_ATTACHMENT_INDEX: u32 = 43;
+    let source = instructions(words)?;
+    let attachments: HashSet<u32> = source
+        .iter()
+        .filter(|inst| inst.opcode == op::TYPE_IMAGE && inst.operand(2) == SUBPASS_DATA)
+        .map(|inst| inst.operand(0))
+        .collect();
+    if attachments.is_empty() {
+        return None;
+    }
+    let vectors: HashMap<u32, (u32, u32)> = source
+        .iter()
+        .filter(|inst| inst.opcode == op::TYPE_VECTOR)
+        .map(|inst| (inst.operand(0), (inst.operand(1), inst.operand(2))))
+        .collect();
+    let float = source.iter().find(|inst| inst.opcode == TYPE_FLOAT)?;
+    let float = float.operand(0);
+    let four = vectors.iter().find(|(_, shape)| **shape == (float, 4));
+    let four = *four?.0;
+    let made = value_types(&source);
+    let reads = |inst: &Instruction<'_>| {
+        let image = made.get(&inst.operand(2));
+        inst.opcode == IMAGE_READ && image.is_some_and(|image| attachments.contains(image))
+    };
+    let first = source.iter().find(|inst| reads(inst))?;
+    let (integer, _) = *vectors.get(made.get(&first.operand(3))?)?;
+    let declared = source.iter().find(|inst| {
+        inst.opcode == op::DECORATE && inst.operand(1) == BUILT_IN && inst.operand(2) == FRAG_COORD
+    });
+
+    let mut out = writer(words)?;
+    let position = declared.map_or_else(|| out.id(), |inst| inst.operand(0));
+    let (pointer, zero) = (out.id(), out.id());
+    let (mut decorated, mut in_functions) = (declared.is_some(), false);
+    for inst in &source {
+        match inst.opcode {
+            op::ENTRY_POINT if declared.is_none() => {
+                out.emit(inst.opcode, &[inst.words, &[position]].concat());
+            }
+            op::DECORATE => {
+                if !std::mem::replace(&mut decorated, true) {
+                    out.emit(op::DECORATE, &[position, BUILT_IN, FRAG_COORD]);
+                }
+                if inst.operand(1) != INPUT_ATTACHMENT_INDEX {
+                    out.emit(inst.opcode, inst.words);
+                }
+            }
+            op::TYPE_IMAGE if attachments.contains(&inst.operand(0)) => {
+                let mut operands = inst.words.to_vec();
+                *operands.get_mut(2)? = FLAT_IMAGE;
+                *operands.get_mut(6)? = SAMPLED;
+                out.emit(inst.opcode, &operands);
+            }
+            op::FUNCTION if !std::mem::replace(&mut in_functions, true) => {
+                out.emit(CONSTANT, &[integer, zero, 0]);
+                if declared.is_none() {
+                    out.emit(op::TYPE_POINTER, &[pointer, INPUT, four]);
+                    out.emit(op::VARIABLE, &[pointer, position, INPUT]);
+                }
+                out.emit(inst.opcode, inst.words);
+            }
+            IMAGE_READ if reads(inst) => {
+                let place = *made.get(&inst.operand(3))?;
+                let here = out.value(op::LOAD, four, &[position]);
+                let mut corner = [0; 2];
+                for (index, side) in (0..).zip(&mut corner) {
+                    let side_float = out.value(op::COMPOSITE_EXTRACT, float, &[here, index]);
+                    *side = out.value(FLOAT_TO_INT, integer, &[side_float]);
+                }
+                let corner = out.value(op::COMPOSITE_CONSTRUCT, place, &corner);
+                let mut operands = inst.words.to_vec();
+                *operands.get_mut(3)? = out.value(ADD_INT, place, &[corner, inst.operand(3)]);
+                // A multisampled one names its sample here, and has no levels.
+                if operands.len() == 4 {
+                    operands.extend([LOD, zero]);
+                }
+                out.emit(IMAGE_FETCH, &operands);
+            }
+            _ => out.emit(inst.opcode, inst.words),
+        }
+    }
+    finished(out)
+}
+
+/// A fragment shader with each invocation a subgroup of its own. Apple's GPUs
+/// put fragments of several triangles, instances and draws in one, and a shader
+/// that picks one of them to write for all loses what the others had to say.
+fn part_fragments(words: &[u32]) -> Option<Vec<u32>> {
+    const FRAGMENT: u32 = 4;
+    const TYPE_BOOL: u32 = 20;
+    const CONSTANT_TRUE: u32 = 41;
+    const CONSTANT: u32 = 43;
+    const COPY_OBJECT: u32 = 83;
+    const SELECT: u32 = 169;
+    const BUILT_IN: u32 = 11;
+    const SUBGROUP_SIZE: u32 = 36;
+    const SUBGROUP_LOCAL_INVOCATION: u32 = 41;
+    const ELECT: u32 = 333;
+    const ALL_EQUAL: u32 = 336;
+    const BALLOT: u32 = 339;
+    const BALLOT_BIT_COUNT: u32 = 342;
+    const EXCLUSIVE: u32 = 2;
+    let source = instructions(words)?;
+    let mut entries = source.iter().filter(|inst| inst.opcode == op::ENTRY_POINT);
+    if !entries.all(|inst| inst.operand(0) == FRAGMENT)
+        || !source.iter().any(|inst| (333..=364).contains(&inst.opcode))
+        // One that counts by itself has to find the numbers the GPU gives.
+        || source.iter().any(|inst| {
+            inst.opcode == op::DECORATE
+                && inst.operand(1) == BUILT_IN
+                && matches!(inst.operand(2), SUBGROUP_SIZE | SUBGROUP_LOCAL_INVOCATION)
+        })
+    {
+        return None;
+    }
+    let boolean = source.iter().find(|inst| inst.opcode == TYPE_BOOL)?;
+    let boolean = boolean.operand(0);
+    let ballot = source.iter().find(|inst| inst.opcode == BALLOT);
+    let word = ballot.and_then(|ballot| {
+        let is_type = |inst: &&Instruction<'_>| {
+            inst.opcode == op::TYPE_VECTOR && inst.operand(0) == ballot.operand(0)
+        };
+        Some(source.iter().find(is_type)?.operand(1))
+    });
+    let mut out = writer(words)?;
+    let (yes, zero, one) = (out.id(), out.id(), out.id());
+    let mut in_functions = false;
+    for inst in &source {
+        let (ty, result, value) = (inst.operand(0), inst.operand(1), inst.operand(3));
+        match inst.opcode {
+            op::FUNCTION if !std::mem::replace(&mut in_functions, true) => {
+                out.emit(CONSTANT_TRUE, &[boolean, yes]);
+                if let Some(word) = word {
+                    out.emit(CONSTANT, &[word, zero, 0]);
+                    out.emit(CONSTANT, &[word, one, 1]);
+                }
+                out.emit(inst.opcode, inst.words);
+            }
+            ELECT | ALL_EQUAL => out.emit(COPY_OBJECT, &[ty, result, yes]),
+            BALLOT => {
+                let bit = out.value(SELECT, word?, &[value, one, zero]);
+                out.emit(
+                    op::COMPOSITE_CONSTRUCT,
+                    &[ty, result, bit, zero, zero, zero],
+                );
+            }
+            BALLOT_BIT_COUNT if value == EXCLUSIVE => {
+                out.emit(COPY_OBJECT, &[ty, result, zero]);
+            }
+            BALLOT_BIT_COUNT => {
+                out.emit(op::COMPOSITE_EXTRACT, &[ty, result, inst.operand(4), 0]);
+            }
+            // All, any, broadcasts and shuffles: of one value.
+            334 | 335 | 337 | 338 | 345..=348 => {
+                out.emit(COPY_OBJECT, &[ty, result, value]);
+            }
+            // Arithmetic, with the invocation itself or without.
+            349..=364 if value != EXCLUSIVE => {
+                out.emit(COPY_OBJECT, &[ty, result, inst.operand(4)]);
+            }
+            340..=364 => return None,
+            _ => out.emit(inst.opcode, inst.words),
+        }
     }
     finished(out)
 }

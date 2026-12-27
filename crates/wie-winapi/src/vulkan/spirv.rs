@@ -403,6 +403,54 @@ pub(crate) mod fixtures {
         )
     }
 
+    /// `colour = subpassLoad(attachment) * subgroupElect()`, as one picture reads
+    /// what the last one drew.
+    pub(crate) fn subpass_fragment() -> Vec<u8> {
+        module(
+            40,
+            &[
+                (17, &[1]),                          // Capability Shader
+                (17, &[40]),                         // Capability InputAttachment
+                (17, &[61]),                         // Capability GroupNonUniform
+                (14, &[0, 1]),                       // Logical, GLSL450
+                (15, &[4, 4, MAIN[0], MAIN[1], 11]), // Fragment
+                (16, &[4, 7]),                       // OriginUpperLeft
+                (71, &[10, 34, 0]),                  // DescriptorSet 0
+                (71, &[10, 33, 0]),                  // Binding 0
+                (71, &[10, 43, 0]),                  // InputAttachmentIndex 0
+                (71, &[11, 30, 0]),                  // Location 0
+                (19, &[1]),                          // void
+                (33, &[2, 1]),                       // void()
+                (20, &[3]),                          // bool
+                (22, &[5, 32]),                      // float
+                (23, &[6, 5, 4]),                    // vec4
+                (21, &[7, 32, 1]),                   // int
+                (21, &[17, 32, 0]),                  // uint
+                (23, &[8, 7, 2]),                    // ivec2
+                (25, &[9, 5, 6, 0, 0, 0, 2, 0]),     // the attachment's type
+                (32, &[12, 0, 9]),
+                (32, &[13, 3, 6]), // out vec4
+                (59, &[12, 10, 0]),
+                (59, &[13, 11, 3]),
+                (43, &[7, 14, 0]),
+                (44, &[8, 15, 14, 14]),
+                (43, &[17, 18, 3]), // the subgroup scope
+                (43, &[5, 19, 0]),
+                (54, &[1, 4, 0, 2]),
+                (248, &[20]),
+                (61, &[9, 21, 10]),
+                (98, &[6, 22, 21, 15]), // ImageRead
+                (333, &[3, 23, 18]),    // Elect
+                (81, &[5, 24, 22, 0]),
+                (169, &[5, 25, 23, 24, 19]), // Select
+                (80, &[6, 26, 25, 25, 25, 25]),
+                (62, &[11, 26]),
+                (253, &[]),
+                (56, &[]),
+            ],
+        )
+    }
+
     /// `colour = vec4(gl_HelperInvocation ? 1.0 : 0.0)`.
     pub(crate) fn helper_fragment() -> Vec<u8> {
         module(

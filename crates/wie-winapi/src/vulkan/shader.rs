@@ -891,6 +891,43 @@ mod tests {
             .expect("a stage")
     }
 
+    /// One workgroup over a buffer; `false` where there is no GPU.
+    fn run(stage: &Stage, data: &mut [u32]) -> bool {
+        let Some(gpu) = crate::gpu::shared_gpu() else {
+            return false;
+        };
+        let device = gpu.device();
+        let function = stage.compile().expect("Metal takes it");
+        let pipeline = safe_metal::compute::ComputePipeline::new(device, &function);
+        let pipeline = pipeline.expect("a pipeline");
+        let shared = safe_metal::buffer::StorageMode::Shared;
+        let buffer = safe_metal::buffer::Buffer::with_data(device, data, shared);
+        let buffer = buffer.expect("a buffer");
+        let commands = gpu.queue().command_buffer().expect("commands");
+        {
+            let mut encoder = commands.compute_encoder().expect("an encoder");
+            encoder.set_pipeline(&pipeline);
+            encoder.set_buffer(0, &buffer, 0).expect("slot 0");
+            let size = u32::try_from(size_of_val(data)).expect("small");
+            encoder
+                .set_bytes(SIZES_SLOT, &size.to_le_bytes())
+                .expect("the lengths");
+            for (index, length) in (0..).zip(&stage.workgroup_memory) {
+                encoder
+                    .set_threadgroup_memory_length(index, *length)
+                    .expect("the shared memory");
+            }
+            encoder
+                .dispatch_threadgroups((1, 1, 1), (1, 1, 1))
+                .expect("dispatch");
+        }
+        let committed = commands.commit();
+        let _status = committed.wait_until_completed();
+        assert!(committed.error().is_none(), "{:?}", committed.error());
+        buffer.read(0, data).expect("in range");
+        true
+    }
+
     /// What the guest's shader does, the GPU does: SPIR-V to a real dispatch,
     /// with the specialization constant the pipeline gives.
     #[test]
@@ -937,43 +974,28 @@ mod tests {
     /// 16-bit float, and memory a workgroup shares.
     #[test]
     fn instructions_naga_lacks_run_on_the_gpu() {
-        let Some(gpu) = crate::gpu::shared_gpu() else {
-            return;
-        };
-        let device = gpu.device();
+        let compute = naga::ShaderStage::Compute;
+        let stage = stage(&fixtures::uncommon_kernel(), compute, None);
+        assert_eq!(stage.workgroup_memory, [16]);
+        let mut back = [0; 4];
+        if run(&stage, &mut back) {
+            assert_eq!(back.map(f32::from_bits), [0.25, 2.0, 15872.0, 5.0]);
+        }
+    }
+
+    /// An input attachment is a texture, and a fragment its own subgroup.
+    #[test]
+    fn a_subpass_reads_what_the_last_one_drew() {
         let stage = stage(
-            &fixtures::uncommon_kernel(),
-            naga::ShaderStage::Compute,
+            &fixtures::subpass_fragment(),
+            naga::ShaderStage::Fragment,
             None,
         );
-        assert_eq!(stage.workgroup_memory, [16]);
-        let function = stage.compile().expect("Metal takes it");
-        let pipeline = safe_metal::compute::ComputePipeline::new(device, &function);
-        let pipeline = pipeline.expect("a pipeline");
-        let shared = safe_metal::buffer::StorageMode::Shared;
-        let buffer = safe_metal::buffer::Buffer::with_data(device, &[0.0_f32; 4], shared);
-        let buffer = buffer.expect("a buffer");
-        let commands = gpu.queue().command_buffer().expect("commands");
-        {
-            let mut encoder = commands.compute_encoder().expect("an encoder");
-            encoder.set_pipeline(&pipeline);
-            encoder.set_buffer(0, &buffer, 0).expect("slot 0");
-            encoder
-                .set_bytes(SIZES_SLOT, &16_u32.to_le_bytes())
-                .expect("the lengths");
-            encoder
-                .set_threadgroup_memory_length(0, 16)
-                .expect("the shared memory");
-            encoder
-                .dispatch_threadgroups((1, 1, 1), (1, 1, 1))
-                .expect("dispatch");
+        assert!(stage.source.contains(".read("), "{}", stage.source);
+        assert!(!stage.source.contains("simd_is_first"), "{}", stage.source);
+        if crate::gpu::shared_gpu().is_some() {
+            stage.compile().expect("Metal takes it");
         }
-        let committed = commands.commit();
-        let _status = committed.wait_until_completed();
-        assert!(committed.error().is_none(), "{:?}", committed.error());
-        let mut back = [0.0_f32; 4];
-        buffer.read(0, &mut back).expect("in range");
-        assert_eq!(back, [0.25, 2.0, 15872.0, 5.0]);
     }
 
     #[test]
