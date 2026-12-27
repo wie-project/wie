@@ -15,7 +15,8 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::{
     MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLSize, MTLStorageMode, MTLTexture,
-    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+    MTLTextureDescriptor, MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureType,
+    MTLTextureUsage,
 };
 
 use crate::device::Device;
@@ -101,6 +102,12 @@ pub enum PixelFormat {
     Rg8Uint,
     Rg8Sint,
     Bgr5a1Unorm,
+    /// 16-bit `ABGR` with alpha in the low bits, 4 bits each.
+    Abgr4Unorm,
+    /// 16-bit `ABGR` with a 1-bit alpha in the low bit.
+    A1bgr5Unorm,
+    /// The stencil plane of a `Depth32FloatStencil8` texture, for views only.
+    X32Stencil8,
     Rg16Unorm,
     Rg16Snorm,
     Rg16Uint,
@@ -171,6 +178,9 @@ impl PixelFormat {
             Self::Rg8Uint => MTLPixelFormat::RG8Uint,
             Self::Rg8Sint => MTLPixelFormat::RG8Sint,
             Self::Bgr5a1Unorm => MTLPixelFormat::BGR5A1Unorm,
+            Self::Abgr4Unorm => MTLPixelFormat::ABGR4Unorm,
+            Self::A1bgr5Unorm => MTLPixelFormat::A1BGR5Unorm,
+            Self::X32Stencil8 => MTLPixelFormat::X32_Stencil8,
             Self::Rg16Unorm => MTLPixelFormat::RG16Unorm,
             Self::Rg16Snorm => MTLPixelFormat::RG16Snorm,
             Self::Rg16Uint => MTLPixelFormat::RG16Uint,
@@ -229,7 +239,9 @@ impl PixelFormat {
             | Self::Rg8Snorm
             | Self::Rg8Uint
             | Self::Rg8Sint
-            | Self::Bgr5a1Unorm => Some(2),
+            | Self::Bgr5a1Unorm
+            | Self::Abgr4Unorm
+            | Self::A1bgr5Unorm => Some(2),
             Self::Rg16Unorm
             | Self::Rg16Snorm
             | Self::Rg16Uint
@@ -251,7 +263,8 @@ impl PixelFormat {
             | Self::R32Sint
             | Self::Rg16Float
             | Self::Depth32Float
-            | Self::Depth32FloatStencil8 => Some(4),
+            | Self::Depth32FloatStencil8
+            | Self::X32Stencil8 => Some(4),
             Self::Rg32Float | Self::Rg32Uint | Self::Rg32Sint | Self::Rgba16Float => Some(8),
             Self::Rgba32Float | Self::Rgba32Uint | Self::Rgba32Sint => Some(16),
             Self::B5G6R5Unorm | Self::R16Float | Self::R16Uint | Self::R16Sint => Some(2),
@@ -389,6 +402,33 @@ pub enum StorageMode {
 /// Hand-written rather than pulled from a bitflags crate: the four combinations
 /// a D3D9/OpenGL-style renderer needs are all this crate will ever pass to
 /// Metal. The bit values match `MTLTextureUsage` so the conversion is a widen.
+/// What one channel of a texture view reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Swizzle {
+    Zero,
+    One,
+    Red,
+    Green,
+    Blue,
+    Alpha,
+}
+
+impl Swizzle {
+    /// Every channel reads itself.
+    pub const IDENTITY: [Self; 4] = [Self::Red, Self::Green, Self::Blue, Self::Alpha];
+
+    fn to_mtl(self) -> MTLTextureSwizzle {
+        match self {
+            Self::Zero => MTLTextureSwizzle::Zero,
+            Self::One => MTLTextureSwizzle::One,
+            Self::Red => MTLTextureSwizzle::Red,
+            Self::Green => MTLTextureSwizzle::Green,
+            Self::Blue => MTLTextureSwizzle::Blue,
+            Self::Alpha => MTLTextureSwizzle::Alpha,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct TextureUsage(u16);
 
@@ -1016,15 +1056,11 @@ impl Texture {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] when the texture was not created with
-    /// [`TextureUsage::PIXEL_FORMAT_VIEW`], either range is empty or out of
+    /// [`Error::InvalidArgument`] when `format` is not the texture's and it was
+    /// not created with [`TextureUsage::PIXEL_FORMAT_VIEW`], either range is empty or out of
     /// bounds, the slice count is not a whole number of cubes for a cube type,
     /// or the multisample type does not match the texture's sample count; and
     /// [`Error::Creation`] when Metal rejects the combination.
-    #[expect(
-        unsafe_code,
-        reason = "MTLTexture::newTextureViewWithPixelFormat:textureType:levels:slices: is unsafe in objc2-metal; both ranges are validated before the call"
-    )]
     pub fn new_texture_view_range(
         &self,
         format: PixelFormat,
@@ -1032,7 +1068,34 @@ impl Texture {
         mip_range: Range<u32>,
         slice_range: Range<u32>,
     ) -> Result<Self> {
-        if !self.usage.contains(TextureUsage::PIXEL_FORMAT_VIEW) {
+        self.new_swizzled_view(
+            format,
+            texture_type,
+            mip_range,
+            slice_range,
+            Swizzle::IDENTITY,
+        )
+    }
+
+    /// [`Self::new_texture_view_range`], with what each channel of the view
+    /// reads. A render pass ignores the swizzle.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new_texture_view_range`].
+    #[expect(
+        unsafe_code,
+        reason = "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle: is unsafe in objc2-metal; both ranges are validated before the call"
+    )]
+    pub fn new_swizzled_view(
+        &self,
+        format: PixelFormat,
+        texture_type: TextureType,
+        mip_range: Range<u32>,
+        slice_range: Range<u32>,
+        swizzle: [Swizzle; 4],
+    ) -> Result<Self> {
+        if format != self.format && !self.usage.contains(TextureUsage::PIXEL_FORMAT_VIEW) {
             return Err(Error::InvalidArgument(
                 "texture was not created with PIXEL_FORMAT_VIEW usage",
             ));
@@ -1072,18 +1135,25 @@ impl Texture {
             location: ns(slice_range.start)?,
             length: ns(slices)?,
         };
-        // SAFETY: `MTLTexture::newTextureViewWithPixelFormat:textureType:levels:slices:`
+        let [red, green, blue, alpha] = swizzle.map(Swizzle::to_mtl);
+        // SAFETY: `newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:`
         // is unsafe in objc2-metal. Both ranges were checked to be non-empty and
         // inside this texture's level count and array length, which is exactly
         // what Metal requires of them, and the type/format pair came from the
         // caller rather than from a raw integer.
         let raw = unsafe {
             self.raw
-                .newTextureViewWithPixelFormat_textureType_levels_slices(
+                .newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(
                     format.to_mtl(),
                     texture_type.to_mtl(),
                     level_range,
                     slice_ns_range,
+                    MTLTextureSwizzleChannels {
+                        red,
+                        green,
+                        blue,
+                        alpha,
+                    },
                 )
         }
         .ok_or(Error::Creation("texture view"))?;
