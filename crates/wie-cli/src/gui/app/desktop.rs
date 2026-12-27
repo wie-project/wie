@@ -151,7 +151,7 @@ impl Item {
         let image = icon
             .icon
             .as_ref()
-            .and_then(|icon| crate::gui::cursor::pixels(icon))
+            .and_then(|icon| icon.pixels())
             .and_then(|pixels| crate::gui::identity::ns_image(&pixels))
             .or_else(|| application_icon(marker));
         if let Some(image) = &image {

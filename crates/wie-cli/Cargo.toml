@@ -150,9 +150,6 @@ block2 = "0.6"
 # it finishes — every AppKit panel and print operation here needs it. It moved
 # out of objc2-foundation into dispatch2 in the objc2 0.6 line.
 dispatch2 = "0.3"
-# PNG decode for the executable's own icon (gui/identity.rs): Windows icons
-# above 48 px ship a PNG-compressed RT_ICON entry, and wie-pe hands that payload
-# through undecoded so the shared PE crate needs no inflate implementation.
-# Already in Cargo.lock at this exact version — muda 0.19.3 (also macOS-only)
-# depends on it — so this edge adds no package and no new download.
+# Writes the Dock icon of an installed app as an `.icns` (gui/identity.rs).
+# Already in Cargo.lock at this exact version: muda 0.19.3 depends on it.
 png = "0.18"
