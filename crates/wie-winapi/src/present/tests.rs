@@ -913,8 +913,14 @@ fn re_taking_a_presented_frame_leaves_the_next_publish_woken() {
 /// per-frame allocations" item on the Notepad page.
 #[test]
 fn spare_pool_rotates_two_buffers_per_hwnd() {
-    let channel = super::PresentChannel::new();
+    let mut state = PresentState::new();
     let hwnd = Hwnd::from(0x78);
+    // Only a window with a frame has buffers to return.
+    for hwnd in [hwnd, Hwnd::from(0x79)] {
+        state.ensure_surface(hwnd, 4, 2);
+        state.publish(hwnd);
+    }
+    let channel = state.channel_arc();
 
     // Two returns before the guest's next paint: the displaced published
     // frame (stored by `publish`) and the buffer the host released after
@@ -1004,4 +1010,28 @@ fn an_untaken_frame_does_not_gate_another_window() {
     assert!(wake, "the live window's own slot was drained");
     let (_, wake) = channel.publish_frame(live, frame);
     assert!(!wake, "its pending frame already woke the host");
+}
+
+/// A closed window keeps nothing, and a buffer the host still had on screen is
+/// not kept for it either.
+#[test]
+fn a_closed_window_leaves_no_pictures_behind() {
+    let mut state = PresentState::new();
+    let (closed, open) = (Hwnd::from(1), Hwnd::from(2));
+    for hwnd in [closed, open] {
+        state.ensure_surface(hwnd, 100, 100);
+        state.publish(hwnd);
+    }
+    let channel = state.channel_arc();
+    channel.store_spare(closed, vec![0; 8]);
+    state.publish_deferred(closed);
+
+    state.forget_window(closed);
+    channel.store_spare(closed, vec![0; 8]);
+
+    assert_eq!(state.drain_pending_publishes(), 0);
+    assert!(channel.take_frame(closed).is_none());
+    assert!(channel.take_spare(closed).is_none());
+    assert!(!state.surfaces.contains_key(&closed) && !state.published.contains_key(&closed));
+    assert!(channel.take_frame(open).is_some());
 }
