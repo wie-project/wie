@@ -259,6 +259,14 @@ fn key_state_bytes(state: &mut WinApiState) -> [u8; 256] {
         .deref()
         .try_into()
         .unwrap_or([0_u8; 256]);
+    let unread = unread_keys(state);
+    if !unread.is_empty() {
+        for (virtual_key, byte) in array.iter_mut().enumerate() {
+            if let Some(held) = held_before(&unread, virtual_key) {
+                *byte = (*byte & 1) | (u8::from(held) << 7);
+            }
+        }
+    }
     let mouse_buttons = state.mouse_buttons();
     for (vk, bit, _) in MOUSE_BUTTON_SLOTS {
         let slot = usize::from(vk);
@@ -278,8 +286,8 @@ pub fn handle_get_key_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     let virtual_key = usize::try_from(virtual_key_raw & 0xff)
         .context("GetKeyState virtual key does not fit usize")?;
 
-    let key_state = match unread_key_edge(state, virtual_key) {
-        Some(pressed) => u8::from(!pressed) << 7,
+    let key_state = match held_before(&unread_keys(state), virtual_key) {
+        Some(held) => u8::from(held) << 7,
         None => key_state_byte(state, virtual_key),
     };
 
@@ -289,31 +297,43 @@ pub fn handle_get_key_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 
     ctx.finish(return_value)
 }
-/// The edge (`true` = press) of the first message about `virtual_key` the
-/// calling thread has not read yet.
+/// The key messages the calling thread has not read yet, oldest first: the key,
+/// and whether it was held before that message.
 ///
-/// `GetKeyState` answers as of the last message read, so while one is still
-/// queued the key is in the state that message will change. Without this a
-/// guest that lags behind sees Ctrl already released when it reads the `S` of a
-/// quick Ctrl+S.
-fn unread_key_edge(state: &mut WinApiState, virtual_key: usize) -> Option<bool> {
+/// `GetKeyState` and `GetKeyboardState` answer as of the last message read.
+/// Without this a guest that lags behind sees Ctrl already released when it
+/// reads the `S` of a quick Ctrl+S.
+fn unread_keys(state: &mut WinApiState) -> Vec<(u64, bool)> {
+    /// `lParam` bit of a press that repeats: the key was already down.
+    const PREVIOUS_DOWN: u64 = 1 << 30;
+    let tid = state.kernel.threads.current_tid();
+    let queue = state.lock_message_queue();
+    let messages = queue.queues.messages(tid).iter();
+    messages
+        .filter_map(|message| {
+            let held = match WinMsg::from(message.message) {
+                WinMsg::WM_KEYDOWN | WinMsg::WM_SYSKEYDOWN => {
+                    message.long_parameter & PREVIOUS_DOWN != 0
+                }
+                WinMsg::WM_KEYUP | WinMsg::WM_SYSKEYUP => true,
+                _ => return None,
+            };
+            Some((message.word_parameter, held))
+        })
+        .collect()
+}
+/// Whether `virtual_key` was held before the first of the `unread` messages
+/// about it; `None` when there is none.
+fn held_before(unread: &[(u64, bool)], virtual_key: usize) -> Option<bool> {
     // Key messages name Shift, Ctrl and Alt without their side.
     let virtual_key = match virtual_key {
         0xA0 => 0x10,
         0xA2 => 0x11,
         0xA4 => 0x12,
-        other => other,
+        other => u64::try_from(other).ok()?,
     };
-    let tid = state.kernel.threads.current_tid();
-    let queue = state.lock_message_queue();
-    queue.queues.messages(tid).iter().find_map(|message| {
-        let pressed = match WinMsg::from(message.message) {
-            WinMsg::WM_KEYDOWN | WinMsg::WM_SYSKEYDOWN => true,
-            WinMsg::WM_KEYUP | WinMsg::WM_SYSKEYUP => false,
-            _ => return None,
-        };
-        (usize::try_from(message.word_parameter).ok()? == virtual_key).then_some(pressed)
-    })
+    let first = unread.iter().find(|(key, _)| *key == virtual_key);
+    first.map(|(_, held)| *held)
 }
 /// The Windows semantics WIE implements for the three key-state readers that
 /// carry mouse virtual-key slots — `GetKeyState`, `GetAsyncKeyState` and
