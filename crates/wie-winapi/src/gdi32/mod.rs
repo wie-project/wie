@@ -479,7 +479,7 @@ pub fn handle_describe_pixel_format(
 pub fn handle_swap_buffers(
     ctx: &mut crate::HandlerContext<'_>,
 ) -> anyhow::Result<crate::WinApiHandlerResult> {
-    crate::opengl32::wgl::handle_wgl_swap_buffers(ctx)
+    crate::gl::swap_buffers(ctx)
 }
 /// Handles `GDI32.dll!CreateBitmap` — a fake HBITMAP handle like
 /// `CreateCompatibleBitmap`; zero dimensions return NULL.

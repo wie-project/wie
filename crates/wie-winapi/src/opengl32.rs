@@ -140,7 +140,7 @@ fn with_current_gl<T>(f: impl FnOnce(&mut render::GlCtx) -> T) -> Option<T> {
 
 /// Read one `f32` argument from an XMM register slot (Win64: the first four
 /// float args ride XMM0..XMM3).
-fn read_xmm_f32(engine: &mut dyn wie_cpu::CpuEngine, slot: usize) -> Result<f32> {
+pub(crate) fn read_xmm_f32(engine: &mut dyn wie_cpu::CpuEngine, slot: usize) -> Result<f32> {
     let snapshot = engine.snapshot_thread_context();
     let raw = snapshot.xmm.get(slot).copied().unwrap_or(0);
     let bits = u32::try_from(raw & u128::from(u32::MAX)).unwrap_or(0);
@@ -425,9 +425,19 @@ pub fn dispatch_opengl32(
 /// the dispatch match.
 pub fn is_export(name: &str) -> bool {
     let lower_name = name.to_ascii_lowercase();
-    OPENGL32_DISPATCH
-        .iter()
-        .any(|(key, _)| *key == lower_name.as_str())
+    is_legacy(&lower_name) || crate::soft_dispatch::find(crate::gl::DISPATCH, name).is_some()
+}
+
+/// Whether the contexts of this rasterizer have the function.
+pub(crate) fn is_legacy(name: &str) -> bool {
+    OPENGL32_DISPATCH.iter().any(|(key, _)| *key == name)
+}
+
+/// Let go of the current context: another kind of context takes its place.
+pub(crate) fn release_current() {
+    if let Some(mut gl) = lock_gl_state() {
+        gl.current = None;
+    }
 }
 
 // The WGL handlers live in the `wgl` submodule.
