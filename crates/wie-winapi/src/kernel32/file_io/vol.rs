@@ -1,12 +1,11 @@
 use super::{
-    Context, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    FAKE_DISK_CLUSTERS, FAKE_DISK_GIB, FAKE_STDIN_HANDLE, HandlerContext, INVALID_FILE_ATTRIBUTES,
-    INVALID_HANDLE_VALUE, LOGICAL_DRIVE_TCHARS, PATH_ARG_MAX, Result, WinApiHandlerResult,
-    WinApiState, filetime_parts, finish_create_file_create_only, handle_move_file_w,
-    is_open_file_handle, low_u32, read_ansi_string_from_cpu, read_full_path,
-    read_wide_string_from_cpu, ret_bool_true, ret_u64, temp_name_id_u32, write_capped_string_a,
-    write_capped_string_w, write_fixed_dir_a, write_fixed_dir_w, write_guest_u32, write_guest_u64,
-    write_guest_utf16_units,
+    Context, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, FAKE_DISK_GIB,
+    FAKE_STDIN_HANDLE, HandlerContext, INVALID_FILE_ATTRIBUTES, INVALID_HANDLE_VALUE,
+    LOGICAL_DRIVE_TCHARS, PATH_ARG_MAX, Result, WinApiHandlerResult, WinApiState, filetime_parts,
+    finish_create_file_create_only, handle_move_file_w, is_open_file_handle, low_u32,
+    read_ansi_string_from_cpu, read_full_path, read_wide_string_from_cpu, ret_bool_true, ret_u64,
+    temp_name_id_u32, write_capped_string_a, write_capped_string_w, write_fixed_dir_a,
+    write_fixed_dir_w, write_guest_u32, write_guest_u64, write_guest_utf16_units,
 };
 use crate::FileByteLock;
 use crate::guest_layout::FileAttributeData;
@@ -14,26 +13,40 @@ use crate::guest_memory::with_typed_write;
 use crate::kernel32::{ERROR_BAD_EXE_FORMAT, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION};
 use crate::win64_args::arg;
 
+/// The free bytes and the size of the disk the bottle is on.
+///
+/// shortcut: drive D: answers for the same disk; look at the path when its
+/// folder is on another one.
+fn disk_space(ctx: &HandlerContext<'_>) -> (u64, u64) {
+    let root = ctx.state.file_io.bottle_root.as_deref();
+    root.and_then(crate::vfs::disk_space)
+        .unwrap_or((50 * FAKE_DISK_GIB, 100 * FAKE_DISK_GIB))
+}
+
 pub fn handle_get_disk_free_space_ex_w(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
+    let (free, size) = disk_space(ctx);
     let engine = &mut *ctx.engine;
     let _path = engine.read_rcx()?;
     let free_caller = engine.read_rdx()?;
     let total = engine.read_r8()?;
     let free_total = engine.read_r9()?;
     if free_caller != 0 {
-        write_guest_u64(engine, free_caller, 50 * FAKE_DISK_GIB)?;
+        write_guest_u64(engine, free_caller, free)?;
     }
     if total != 0 {
-        write_guest_u64(engine, total, 100 * FAKE_DISK_GIB)?;
+        write_guest_u64(engine, total, size)?;
     }
     if free_total != 0 {
-        write_guest_u64(engine, free_total, 50 * FAKE_DISK_GIB)?;
+        write_guest_u64(engine, free_total, free)?;
     }
     ret_bool_true(engine, "GetDiskFreeSpaceExW")
 }
 pub fn handle_get_disk_free_space_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const CLUSTER: u64 = 8 * 512;
+    let (free, size) = disk_space(ctx);
+    let clusters = |bytes: u64| u32::try_from(bytes / CLUSTER).unwrap_or(u32::MAX);
     let engine = &mut *ctx.engine;
     let _path = engine.read_rcx()?;
     let spc = engine.read_rdx()?; // sectors per cluster
@@ -46,12 +59,11 @@ pub fn handle_get_disk_free_space_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
     if bps != 0 {
         write_guest_u32(engine, bps, 512)?;
     }
-    let half = FAKE_DISK_CLUSTERS.wrapping_shr(1);
     if free_clusters != 0 {
-        write_guest_u32(engine, free_clusters, half)?;
+        write_guest_u32(engine, free_clusters, clusters(free))?;
     }
     if total_clusters != 0 {
-        write_guest_u32(engine, total_clusters, FAKE_DISK_CLUSTERS)?;
+        write_guest_u32(engine, total_clusters, clusters(size))?;
     }
     ret_bool_true(engine, "GetDiskFreeSpaceW")
 }
