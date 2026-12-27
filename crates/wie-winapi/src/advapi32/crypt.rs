@@ -23,16 +23,22 @@ use anyhow::{Context, Result};
 use des::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use des::{TdesEde2, TdesEde3};
 use foldhash::{HashMap, HashMapExt};
-use sha1::{Digest, Sha1};
-use sha2::Sha256;
+use sha1::{Digest as _, Sha1};
+use sha2::{Sha256, Sha384, Sha512};
 use wie_cpu::CpuEngine;
 
+use crate::signature::{Digest, PublicKey};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// `CALG_SHA1` — SHA-1 hash algorithm id.
 const CALG_SHA1: u64 = 0x8004;
 /// `CALG_SHA_256` — SHA-256 hash algorithm id.
 const CALG_SHA_256: u64 = 0x800c;
+/// `CALG_MD5`, `CALG_SHA_384`, `CALG_SHA_512` — for the certificates signed over
+/// one of them.
+const CALG_MD5: u64 = 0x8003;
+const CALG_SHA_384: u64 = 0x800d;
+const CALG_SHA_512: u64 = 0x800e;
 /// `CALG_3DES` — three-key 3DES, 24-byte key.
 const CALG_3DES: u64 = 0x6603;
 /// `CALG_3DES_112` — two-key 3DES, 16-byte key.
@@ -259,17 +265,10 @@ fn default_provider_for(prov_type: u32) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
-/// Hash algorithms `CryptCreateHash` can instantiate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HashAlgorithm {
-    Sha1,
-    Sha256,
-}
-
 /// A guest-visible hash object: algorithm + all data fed via `CryptHashData`.
 #[derive(Debug)]
 struct HashCtx {
-    algorithm: HashAlgorithm,
+    algorithm: Digest,
     data: Vec<u8>,
 }
 
@@ -325,6 +324,8 @@ pub struct CryptState {
     hashes: HashMap<u64, HashCtx>,
     /// Fake `HCRYPTKEY` handles → derived key material.
     keys: HashMap<u64, KeyCtx>,
+    /// Fake `HCRYPTKEY` handles → imported public keys.
+    public_keys: HashMap<u64, PublicKey>,
     /// Next handle value in the private crypto namespace.
     next_handle: u64,
 }
@@ -335,6 +336,7 @@ impl Default for CryptState {
             providers: HashMap::new(),
             hashes: HashMap::new(),
             keys: HashMap::new(),
+            public_keys: HashMap::new(),
             next_handle: FIRST_CRYPTO_HANDLE,
         }
     }
@@ -350,7 +352,7 @@ impl CryptState {
     }
 
     /// Allocate a fresh fake hash handle for `algorithm`.
-    fn alloc_hash(&mut self, algorithm: HashAlgorithm) -> u64 {
+    fn alloc_hash(&mut self, algorithm: Digest) -> u64 {
         self.next_handle += 1;
         let handle = self.next_handle;
         self.hashes.insert(
@@ -546,8 +548,11 @@ pub(crate) fn handle_crypt_create_hash(
     let ph_hash = arg(engine, 4)?;
 
     let algorithm = match algid {
-        CALG_SHA1 => HashAlgorithm::Sha1,
-        CALG_SHA_256 => HashAlgorithm::Sha256,
+        CALG_MD5 => Digest::Md5,
+        CALG_SHA1 => Digest::Sha1,
+        CALG_SHA_256 => Digest::Sha256,
+        CALG_SHA_384 => Digest::Sha384,
+        CALG_SHA_512 => Digest::Sha512,
         _ => {
             ctx.state.process.last_error = NTE_BAD_ALGID;
             return ctx.finish(0);
@@ -654,8 +659,11 @@ pub(crate) fn handle_crypt_get_hash_param(
     let value = match dw_param {
         HP_ALGID => {
             let algid = match algorithm {
-                Some(HashAlgorithm::Sha256) => CALG_SHA_256,
-                _ => CALG_SHA1,
+                Some(Digest::Md5) => CALG_MD5,
+                Some(Digest::Sha256) => CALG_SHA_256,
+                Some(Digest::Sha384) => CALG_SHA_384,
+                Some(Digest::Sha512) => CALG_SHA_512,
+                Some(Digest::Sha1) | None => CALG_SHA1,
             };
             u32::try_from(algid)
                 .context("ALG_ID exceeds a DWORD")?
@@ -1028,13 +1036,92 @@ pub(crate) fn handle_crypt_derive_key(ctx: &mut HandlerContext<'_>) -> Result<Wi
     ctx.finish(1)
 }
 
+/// The RSA key in a `PUBLICKEYBLOB`: `BLOBHEADER` (type, version, algorithm),
+/// `RSAPUBKEY` (magic, bits, exponent), then the modulus, little-endian.
+fn public_key_blob(blob: &[u8]) -> Option<PublicKey> {
+    const PUBLICKEYBLOB: u8 = 6;
+    let dword = |at: usize| {
+        let bytes = blob.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    if blob.first() != Some(&PUBLICKEYBLOB) || blob.get(8..12) != Some(b"RSA1") {
+        return None;
+    }
+    let size = usize::try_from(dword(12)?.div_ceil(8)).ok()?;
+    let mut modulus = blob.get(20..size.checked_add(20)?)?.to_vec();
+    modulus.reverse();
+    PublicKey::rsa(&modulus, &dword(16)?.to_be_bytes())
+}
+
+/// `BOOL CryptImportKey(HCRYPTPROV hProv, const BYTE *pbData, DWORD dwDataLen,
+/// HCRYPTKEY hPubKey, DWORD dwFlags, HCRYPTKEY *phKey)`
+///
+/// shortcut: RSA public keys only, what `crypt32` checks a certificate with; add
+/// the other blobs when a program keeps its keys in one.
+pub(crate) fn handle_crypt_import_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const MAX_BLOB: u64 = 4096;
+    let engine = &mut *ctx.engine;
+    let data = engine.read_rdx()?;
+    let length = engine.read_r8()? & u64::from(u32::MAX);
+    let ph_key = arg(engine, 5)?;
+    let mut blob = vec![0; usize::try_from(length.min(MAX_BLOB))?];
+    engine.mem_read(data, &mut blob)?;
+    let Some(key) = public_key_blob(&blob) else {
+        tracing::warn!(
+            kind = blob.first(),
+            "CryptImportKey: key blob not supported"
+        );
+        ctx.state.process.last_error = NTE_BAD_TYPE;
+        return ctx.finish(0);
+    };
+    let crypto = ctx.state.crypto();
+    crypto.next_handle += 1;
+    let handle = crypto.next_handle;
+    crypto.public_keys.insert(handle, key);
+    ctx.engine.mem_write(ph_key, &handle.to_le_bytes())?;
+    ctx.finish(1)
+}
+
+/// `BOOL CryptVerifySignatureA/W(HCRYPTHASH hHash, const BYTE *pbSignature,
+/// DWORD dwSigLen, HCRYPTKEY hPubKey, LPCTSTR szDescription, DWORD dwFlags)`
+pub(crate) fn handle_crypt_verify_signature(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const NTE_BAD_SIGNATURE: u32 = 0x8009_0006;
+    const MAX_SIGNATURE: u64 = 4096;
+    let engine = &mut *ctx.engine;
+    let h_hash = engine.read_rcx()?;
+    let data = engine.read_rdx()?;
+    let length = engine.read_r8()? & u64::from(u32::MAX);
+    let h_key = engine.read_r9()?;
+    let mut signature = vec![0; usize::try_from(length.min(MAX_SIGNATURE))?];
+    engine.mem_read(data, &mut signature)?;
+    // The CryptoAPI keeps its numbers little-endian.
+    signature.reverse();
+    let crypto = ctx.state.crypto();
+    let error = match (crypto.hashes.get(&h_hash), crypto.public_keys.get(&h_key)) {
+        (None, _) => NTE_BAD_HASH,
+        (_, None) => NTE_BAD_KEY,
+        (Some(hash), Some(key)) => {
+            let digest = compute_digest(hash)?;
+            if key.verify(Some(hash.algorithm), &digest, &signature) {
+                return ctx.finish(1);
+            }
+            NTE_BAD_SIGNATURE
+        }
+    };
+    ctx.state.process.last_error = error;
+    ctx.finish(0)
+}
+
 /// `BOOL CryptDestroyKey(HCRYPTKEY hKey)`
 pub(crate) fn handle_crypt_destroy_key(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let h_key = engine.read_rcx()?;
-    if ctx.state.crypto().keys.remove(&h_key).is_none() {
+    let crypto = ctx.state.crypto();
+    if crypto.keys.remove(&h_key).is_none() && crypto.public_keys.remove(&h_key).is_none() {
         ctx.state.process.last_error = NTE_BAD_KEY;
         return ctx.finish(0);
     }
@@ -1419,8 +1506,11 @@ fn apply_odd_parity(key: &mut [u8]) {
 /// Compute the real digest of a hash context's accumulated data.
 fn compute_digest(hash_ctx: &HashCtx) -> Result<Vec<u8>> {
     let digest = match hash_ctx.algorithm {
-        HashAlgorithm::Sha1 => Sha1::digest(&hash_ctx.data).to_vec(),
-        HashAlgorithm::Sha256 => Sha256::digest(&hash_ctx.data).to_vec(),
+        Digest::Md5 => crate::auth_packages::md5(&hash_ctx.data).to_vec(),
+        Digest::Sha1 => Sha1::digest(&hash_ctx.data).to_vec(),
+        Digest::Sha256 => Sha256::digest(&hash_ctx.data).to_vec(),
+        Digest::Sha384 => Sha384::digest(&hash_ctx.data).to_vec(),
+        Digest::Sha512 => Sha512::digest(&hash_ctx.data).to_vec(),
     };
     Ok(digest)
 }
