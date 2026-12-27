@@ -138,13 +138,24 @@ fn hstring_at(engine: &mut IcedCpu, pointer_slot: u64) -> String {
     hstring::read(engine, value).expect("HSTRING")
 }
 
-/// The statics object of `class`, through `RoGetActivationFactory` with an IID
-/// that is not one of the base factory IIDs — which is how a guest asks for the
-/// class's statics interface.
+/// The first statics object of `class`, through `RoGetActivationFactory` with
+/// its documented IID.
 fn statics_object(engine: &mut IcedCpu, state: &mut WinApiState, class: &str) -> u64 {
+    let spec = registry::find_class(class).expect("class is registered");
+    let iid = super::iid(spec.statics.first().expect("class has statics").0);
+    statics_object_iid(engine, state, class, iid)
+}
+
+/// The statics object of `class` for a specific SDK IID.
+fn statics_object_iid(
+    engine: &mut IcedCpu,
+    state: &mut WinApiState,
+    class: &str,
+    iid: [u8; 16],
+) -> u64 {
     let class_hstring = hstr(engine, state, class);
     engine
-        .mem_write(BUF + 0x300, &[0x11_u8; 16])
+        .mem_write(BUF + 0x300, &iid)
         .expect("write statics iid");
     assert_eq!(
         call(
@@ -399,6 +410,9 @@ fn tables_are_as_long_as_the_sdks() {
         (super::IFACE_STORAGE_FILE, 18),
         (super::IFACE_APPLICATION_DATA, 19),
         (super::IFACE_URI, 23),
+        (super::IFACE_PROPERTY_VALUE, 45),
+        (super::IFACE_HOST_NAME, 12),
+        (super::IFACE_CONNECTION_PROFILE, 15),
         (super::IFACE_GAMEPAD, 9),
         (super::IFACE_LANGUAGE, 10),
         (super::IFACE_GEOGRAPHIC_REGION, 13),
@@ -409,6 +423,13 @@ fn tables_are_as_long_as_the_sdks() {
         (super::IFACE_CORE_WINDOW, 58),
         (super::IFACE_DISPLAY_INFORMATION, 22),
         (super::IFACE_APPLICATION_VIEW, 18),
+        (super::IFACE_DEPENDENCY_OBJECT, 12),
+        (super::IFACE_UI_ELEMENT, 102),
+        (super::IFACE_FRAMEWORK_ELEMENT, 53),
+        (super::IFACE_PANEL, 12),
+        (super::IFACE_ELEMENT_COLLECTION, 18),
+        (super::IFACE_XAML_APPLICATION, 18),
+        (super::IFACE_XAML_WINDOW, 22),
     ] {
         assert_eq!(super::vtable_len(iface).unwrap(), slots, "{iface:#06X}");
     }
@@ -706,7 +727,7 @@ fn every_library_serves_an_activation_factory() {
         // The factory is a live host object with the recorded class name.
         let object = state.winrt().object(factory).expect("factory is recorded");
         assert_eq!(object.class, spec.name);
-        assert!(matches!(object.payload, Payload::Factory));
+        assert!(matches!(object.payload, Payload::Factory(None)));
         served += 1;
     }
     assert_eq!(served, 39, "29 windows.*.dll servers plus 10 companions");
@@ -879,15 +900,23 @@ fn the_class_registry_is_consistent() {
             spec.name,
             spec.library
         );
-        // Its statics must fit the vtable the allocator hands out: slot 6 plus
-        // one slot per method, inside `STATICS_LAST_SLOT`.
-        let last = 6 + u8::try_from(spec.statics.len()).expect("method count fits u8");
-        assert!(
-            last <= registry::STATICS_LAST_SLOT,
-            "{} has {} statics methods, which overflow the statics vtable",
-            spec.name,
-            spec.statics.len()
-        );
+        // Every statics method sits inside its interface's declared vtable.
+        for statics in spec.statics {
+            assert!(
+                statics.1 >= 6,
+                "{} has a statics table shorter than IInspectable",
+                spec.name
+            );
+            for (slot, method, _) in statics.2 {
+                assert!(
+                    *slot >= 6 && *slot < statics.1,
+                    "{}::{} slot {slot} outside vtable len {}",
+                    spec.name,
+                    method,
+                    statics.1
+                );
+            }
+        }
         assert!(
             spec.name.starts_with("Windows."),
             "{} is not a WinRT runtime class name",
@@ -1160,7 +1189,10 @@ fn storage_folder_enumerates_the_bottle() {
 
 #[test]
 fn application_data_hangs_off_the_profile() {
+    let bottle = Bottle::new();
     let (mut engine, mut state) = setup();
+    state.set_bottle_root(Some(bottle.root.clone()));
+    state.set_volumes(bottle.volumes());
     // `DllGetActivationFactory` reaches the class's factory through its own
     // server, and `RoGetActivationFactory` reaches the same class through
     // `combase`; both produce a statics object for slot 6 (`get_Current`).
@@ -1181,7 +1213,8 @@ fn application_data_hangs_off_the_profile() {
         state.winrt().object(data).expect("app data").payload,
         Payload::ApplicationData
     ));
-    // get_LocalFolder names the guest path, not a host one.
+    // get_LocalFolder names a per-app folder under Packages, not the shared
+    // AppData\Local.
     assert_eq!(
         call_slot(
             &mut engine,
@@ -1193,10 +1226,55 @@ fn application_data_hangs_off_the_profile() {
         0
     );
     let folder = read_u64_at(&mut engine, BUF + 8);
-    assert!(matches!(
-        &state.winrt().object(folder).expect("a folder").payload,
-        Payload::StorageItem { path, is_folder: true } if path == r"C:\Users\WIE\AppData\Local"
-    ));
+    let local_path = match &state.winrt().object(folder).expect("a folder").payload {
+        Payload::StorageItem {
+            path,
+            is_folder: true,
+        } => path.clone(),
+        other => panic!("expected folder payload, got {other:?}"),
+    };
+    assert!(
+        local_path.starts_with(r"C:\Users\WIE\AppData\Local\Packages\")
+            && local_path.ends_with(r"\LocalState"),
+        "unexpected local folder path: {local_path}"
+    );
+    // Creating a file inside LocalFolder and calling ClearAsync(Local) removes it.
+    let file_name = hstr(&mut engine, &mut state, "state.dat");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STORAGE_FOLDER,
+            6,
+            &[folder, file_name, BUF + 0x20]
+        ),
+        0
+    );
+    let file_path = format!(r"{local_path}\state.dat");
+    assert!(
+        super::storage::kind_at(&state, &file_path) == Some(false),
+        "file should exist before ClearAsync"
+    );
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_APPLICATION_DATA,
+            9,
+            &[data, 0, BUF + 0x28]
+        ),
+        0
+    );
+    assert_eq!(
+        super::storage::kind_at(&state, &file_path),
+        None,
+        "ClearAsync(Local) should remove the file"
+    );
+    assert_eq!(
+        super::storage::kind_at(&state, &local_path),
+        Some(true),
+        "LocalState folder should still exist after ClearAsync"
+    );
     // get_Version is a number.
     engine
         .mem_write(BUF + 0x10, &[0xAA; 8])
@@ -1219,14 +1297,14 @@ fn application_data_hangs_off_the_profile() {
 #[test]
 fn gamepad_statics_report_one_idle_controller() {
     let (mut engine, mut state) = setup();
-    // Gamepad.get_Gamepads(&vector)
+    // Gamepad.get_Gamepads(&vector) sits at slot 10 of IGamepadStatics.
     let statics = statics_object(&mut engine, &mut state, "Windows.Gaming.Input.Gamepad");
     assert_eq!(
         call_slot(
             &mut engine,
             &mut state,
             super::IFACE_STATICS,
-            6,
+            10,
             &[statics, BUF]
         ),
         0
@@ -1596,25 +1674,33 @@ fn xaml_reader_load_reaches_the_engine_through_the_statics() {
     );
     let root = read_u64_at(&mut engine, BUF);
     assert_ne!(root, 0);
-    // get_TypeName / get_ChildrenCount / GetChildAt / get_Name.
+    // Root is a StackPanel: QueryInterface for IPanel, get_Children, get_Size, GetAt(0).
+    let panel = query(
+        &mut engine,
+        &mut state,
+        super::IFACE_DEPENDENCY_OBJECT,
+        root,
+        super::IID_IPANEL,
+    );
     assert_eq!(
         call_slot(
             &mut engine,
             &mut state,
-            super::IFACE_XAML_ELEMENT,
-            24,
-            &[root, BUF + 8]
+            super::IFACE_PANEL,
+            6,
+            &[panel, BUF + 8]
         ),
         0
     );
-    assert_eq!(hstring_at(&mut engine, BUF + 8), "StackPanel");
+    let children = read_u64_at(&mut engine, BUF + 8);
+    assert_ne!(children, 0);
     assert_eq!(
         call_slot(
             &mut engine,
             &mut state,
-            super::IFACE_XAML_ELEMENT,
-            18,
-            &[root, BUF + 0x10]
+            super::IFACE_ELEMENT_COLLECTION,
+            7,
+            &[children, BUF + 0x10]
         ),
         0
     );
@@ -1623,31 +1709,56 @@ fn xaml_reader_load_reaches_the_engine_through_the_statics() {
         call_slot(
             &mut engine,
             &mut state,
-            super::IFACE_XAML_ELEMENT,
-            19,
-            &[root, 0, BUF + 0x18]
+            super::IFACE_ELEMENT_COLLECTION,
+            6,
+            &[children, 0, BUF + 0x18]
         ),
         0
     );
     let child = read_u64_at(&mut engine, BUF + 0x18);
     assert_ne!(child, 0);
-    // Measure(available, &desired) reports the text block's size.
+    // TextBlock is not a Panel: QueryInterface for IPanel must return E_NOINTERFACE.
+    engine
+        .mem_write(BUF + 0x3F0, &super::IID_IPANEL)
+        .expect("write ipanel iid");
     assert_eq!(
         call_slot(
             &mut engine,
             &mut state,
-            super::IFACE_XAML_ELEMENT,
-            14,
-            &[child, f64_bits(300.0), f64_bits(200.0), BUF + 0x20]
+            super::IFACE_UI_ELEMENT,
+            0,
+            &[child, BUF + 0x3F0, BUF + 0x18]
+        ),
+        super::E_NOINTERFACE
+    );
+    // IUIElement::Measure(Size{300.0, 200.0}) at slot 91, then get_DesiredSize at slot 6.
+    let size_arg = u64::from(300.0_f32.to_bits()) | (u64::from(200.0_f32.to_bits()) << 32);
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_UI_ELEMENT,
+            91,
+            &[child, size_arg]
         ),
         0
     );
-    let mut desired = [0_u8; 16];
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_UI_ELEMENT,
+            6,
+            &[child, BUF + 0x20]
+        ),
+        0
+    );
+    let mut desired = [0_u8; 8];
     engine
         .mem_read(BUF + 0x20, &mut desired)
         .expect("read desired");
-    let width = f64::from_le_bytes(desired[0..8].try_into().expect("width"));
-    assert_eq!(width, 2.0 * xaml::CHAR_WIDTH);
+    let width = f32::from_le_bytes(desired[0..4].try_into().expect("width"));
+    assert_eq!(f64::from(width), 2.0 * xaml::CHAR_WIDTH);
     // Malformed markup is E_INVALIDARG, not a half-built tree.
     let broken = hstr(&mut engine, &mut state, "<Grid>");
     assert_eq!(
@@ -1660,11 +1771,6 @@ fn xaml_reader_load_reaches_the_engine_through_the_statics() {
         ),
         super::E_INVALIDARG
     );
-}
-
-/// The `f64` bit pattern the ABI passes by value.
-fn f64_bits(value: f64) -> u64 {
-    value.to_bits()
 }
 
 // ── Async operations ───────────────────────────────────────────────────
@@ -1740,5 +1846,563 @@ fn async_operation_reports_status_result_and_info() {
     assert_eq!(
         call_slot(&mut engine, &mut state, super::IFACE_ASYNC_INFO, 10, &[op]),
         0
+    );
+}
+
+#[test]
+fn put_completed_invokes_delegate_slot_3() {
+    let (mut engine, mut state) = setup();
+    let op = super::async_op::alloc_async(
+        &mut engine,
+        &mut state,
+        super::IFACE_ASYNC_ACTION,
+        super::async_op::AsyncOp::completed(0, false, super::Value::Empty),
+    )
+    .expect("alloc async action");
+    // Build a guest COM delegate whose vtable slot 3 (Invoke) is 0xDEAD_BEEF.
+    let handler_obj = BUF + 0x400;
+    let handler_vtable = BUF + 0x420;
+    let invoke_addr = 0xDEAD_BEEF_u64;
+    engine
+        .mem_write(handler_obj, &handler_vtable.to_le_bytes())
+        .expect("vtable ptr");
+    engine
+        .mem_write(handler_vtable + 3 * 8, &invoke_addr.to_le_bytes())
+        .expect("slot 3");
+
+    let export_va = 0x7FFF_0000_u64;
+    let caller_ret = 0x1111_2222_u64;
+    engine.write_rip(export_va).expect("rip");
+    engine.write_rsp(STACK_TOP).expect("reset stack");
+    engine
+        .mem_write(STACK_TOP, &caller_ret.to_le_bytes())
+        .expect("return address");
+    engine.write_rcx(op).expect("rcx");
+    engine.write_rdx(handler_obj).expect("rdx");
+    let environment = test_environment();
+    let name = slot_name(super::IFACE_ASYNC_ACTION, 6);
+    let result = {
+        let mut ctx = HandlerContext::new(&mut engine, environment, &mut state);
+        crate::dispatch_table::dispatch_winapi(&mut ctx, "combase.dll", &name)
+            .expect("put_Completed dispatch")
+    };
+    assert_eq!(
+        result.return_address, invoke_addr,
+        "must enter slot 3 Invoke"
+    );
+    assert_eq!(
+        engine.read_rcx().expect("rcx"),
+        handler_obj,
+        "rcx = delegate"
+    );
+    assert_eq!(engine.read_rdx().expect("rdx"), op, "rdx = async action");
+    assert_eq!(
+        engine.read_r8().expect("r8"),
+        u64::from(super::async_op::STATUS_COMPLETED),
+        "r8 = AsyncStatus::Completed"
+    );
+    // Simulate the delegate executing `ret` back into the export VA.
+    let planted_rsp = engine.read_rsp().expect("planted rsp");
+    let planted_ret = read_u64_at(&mut engine, planted_rsp);
+    assert_eq!(planted_ret, export_va, "delegate returns to put_Completed");
+    engine.write_rsp(planted_rsp + 8).expect("pop return addr");
+    engine.write_rip(export_va).expect("re-enter export");
+    engine.write_rax(0).expect("delegate return");
+    let done = {
+        let mut ctx = HandlerContext::new(&mut engine, environment, &mut state);
+        crate::dispatch_table::dispatch_winapi(&mut ctx, "combase.dll", &name)
+            .expect("put_Completed completion")
+    };
+    assert_eq!(done.return_address, caller_ret);
+    assert_eq!(done.return_value, super::S_OK);
+}
+
+#[test]
+fn storage_mutations_create_rename_delete_and_protect_roots() {
+    let bottle = Bottle::new();
+    let (mut engine, mut state) = setup();
+    state.set_bottle_root(Some(bottle.root.clone()));
+    state.set_volumes(bottle.volumes());
+    let docs =
+        super::services::storage_object(&mut engine, &mut state, r"C:\Users\WIE\Documents", true)
+            .expect("docs folder");
+
+    // CreateFileAsync("hello.txt") creates a real file in the bottle.
+    let hello = hstr(&mut engine, &mut state, "hello.txt");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STORAGE_FOLDER,
+            6,
+            &[docs, hello, BUF]
+        ),
+        0
+    );
+    let op = read_u64_at(&mut engine, BUF);
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_ASYNC_OPERATION,
+            8,
+            &[op, BUF + 8]
+        ),
+        0
+    );
+    let file = read_u64_at(&mut engine, BUF + 8);
+    assert_eq!(
+        super::storage::kind_at(&state, r"C:\Users\WIE\Documents\hello.txt"),
+        Some(false)
+    );
+
+    // RenameAsync("world.txt") moves it on disk and updates get_Name.
+    let item = query(
+        &mut engine,
+        &mut state,
+        super::IFACE_STORAGE_FILE,
+        file,
+        super::IID_ISTORAGE_ITEM,
+    );
+    let world = hstr(&mut engine, &mut state, "world.txt");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STORAGE_ITEM,
+            6,
+            &[item, world, BUF + 0x10]
+        ),
+        0
+    );
+    let rename_op = read_u64_at(&mut engine, BUF + 0x10);
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_ASYNC_ACTION,
+            8,
+            &[rename_op]
+        ),
+        0
+    );
+    assert_eq!(
+        super::storage::kind_at(&state, r"C:\Users\WIE\Documents\hello.txt"),
+        None
+    );
+    assert_eq!(
+        super::storage::kind_at(&state, r"C:\Users\WIE\Documents\world.txt"),
+        Some(false)
+    );
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STORAGE_ITEM,
+            11,
+            &[item, BUF + 0x18]
+        ),
+        0
+    );
+    assert_eq!(hstring_at(&mut engine, BUF + 0x18), "world.txt");
+
+    // DeleteAsync() deletes the file on disk.
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STORAGE_ITEM,
+            8,
+            &[item, BUF + 0x20]
+        ),
+        0
+    );
+    let del_op = read_u64_at(&mut engine, BUF + 0x20);
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_ASYNC_ACTION,
+            8,
+            &[del_op]
+        ),
+        0
+    );
+    assert_eq!(
+        super::storage::kind_at(&state, r"C:\Users\WIE\Documents\world.txt"),
+        None
+    );
+
+    // Deleting a drive root or synthetic Windows folder must fail.
+    let root = super::services::storage_object(&mut engine, &mut state, r"C:\", true)
+        .expect("root folder");
+    let root_item = query(
+        &mut engine,
+        &mut state,
+        super::IFACE_STORAGE_FOLDER,
+        root,
+        super::IID_ISTORAGE_ITEM,
+    );
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STORAGE_ITEM,
+            8,
+            &[root_item, BUF + 0x28]
+        ),
+        0
+    );
+    let root_del_op = read_u64_at(&mut engine, BUF + 0x28);
+    assert_ne!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_ASYNC_ACTION,
+            8,
+            &[root_del_op]
+        ),
+        0,
+        "deleting drive root must fail"
+    );
+}
+
+#[test]
+fn statics_read_sdk_arguments_and_refuse_unknown_iids() {
+    let (mut engine, mut state) = setup();
+
+    // Unknown statics IID returns E_NOINTERFACE.
+    let class_hstring = hstr(&mut engine, &mut state, "Windows.UI.Colors");
+    engine
+        .mem_write(BUF + 0x300, &[0x99_u8; 16])
+        .expect("write unknown iid");
+    assert_eq!(
+        call(
+            &mut engine,
+            &mut state,
+            "combase.dll",
+            "RoGetActivationFactory",
+            &[class_hstring, BUF + 0x300, BUF + 0x320]
+        ),
+        super::E_NOINTERFACE
+    );
+
+    // Colors.Black (slot 13 of IColorsStatics): { A=0xFF, R=0, G=0, B=0 }.
+    let colors = statics_object(&mut engine, &mut state, "Windows.UI.Colors");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STATICS,
+            13,
+            &[colors, BUF]
+        ),
+        0
+    );
+    let mut black = [0_u8; 4];
+    engine.mem_read(BUF, &mut black).expect("read black");
+    assert_eq!(black, [0xFF, 0x00, 0x00, 0x00]);
+
+    // ColorHelper.FromArgb (slot 6): (this, a, r, g, b, out).
+    let helper = statics_object(&mut engine, &mut state, "Windows.UI.ColorHelper");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STATICS,
+            6,
+            &[helper, 0x80, 0x11, 0x22, 0x33, BUF + 8]
+        ),
+        0
+    );
+    let mut argb = [0_u8; 4];
+    engine.mem_read(BUF + 8, &mut argb).expect("read argb");
+    assert_eq!(argb, [0x80, 0x11, 0x22, 0x33]);
+
+    // PropertyValue.CreateUInt32 (slot 11) reads arg 1, not arg 0.
+    let pv_statics = statics_object(&mut engine, &mut state, "Windows.Foundation.PropertyValue");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STATICS,
+            11,
+            &[pv_statics, 42, BUF + 0x10]
+        ),
+        0
+    );
+    let pv = read_u64_at(&mut engine, BUF + 0x10);
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_PROPERTY_VALUE,
+            12,
+            &[pv, BUF + 0x18]
+        ),
+        0
+    );
+    assert_eq!(read_u32_at(&mut engine, BUF + 0x18), 42);
+
+    // PropertyValue.CreateDouble (slot 15) reads XMM1.
+    let mut ctx = engine.snapshot_thread_context();
+    ctx.xmm[1] = u128::from(3.5_f64.to_bits());
+    engine.restore_thread_context(&ctx);
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STATICS,
+            15,
+            &[pv_statics, 0, BUF + 0x20]
+        ),
+        0
+    );
+    let pv_f64 = read_u64_at(&mut engine, BUF + 0x20);
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_PROPERTY_VALUE,
+            16,
+            &[pv_f64, BUF + 0x28]
+        ),
+        0
+    );
+    assert_eq!(f64::from_bits(read_u64_at(&mut engine, BUF + 0x28)), 3.5);
+
+    // CryptographicBuffer.CreateFromByteArray (slot 9): (this, len, ptr, out).
+    let crypto = statics_object(
+        &mut engine,
+        &mut state,
+        "Windows.Security.Cryptography.CryptographicBuffer",
+    );
+    engine
+        .mem_write(BUF + 0x40, &[1, 2, 3, 4, 5])
+        .expect("write input bytes");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STATICS,
+            9,
+            &[crypto, 5, BUF + 0x40, BUF + 0x50]
+        ),
+        0
+    );
+    let buf = read_u64_at(&mut engine, BUF + 0x50);
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_BUFFER,
+            7,
+            &[buf, BUF + 0x58]
+        ),
+        0
+    );
+    assert_eq!(read_u32_at(&mut engine, BUF + 0x58), 5);
+
+    // HostName.CreateHostName (slot 6) writes to arg 2 and exposes IHostName.
+    let hn_factory = statics_object(&mut engine, &mut state, "Windows.Networking.HostName");
+    let ip = hstr(&mut engine, &mut state, "127.0.0.1");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STATICS,
+            6,
+            &[hn_factory, ip, BUF + 0x60]
+        ),
+        0
+    );
+    let hn = read_u64_at(&mut engine, BUF + 0x60);
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_HOST_NAME,
+            9,
+            &[hn, BUF + 0x68]
+        ),
+        0
+    );
+    assert_eq!(hstring_at(&mut engine, BUF + 0x68), "127.0.0.1");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_HOST_NAME,
+            10,
+            &[hn, BUF + 0x70]
+        ),
+        0
+    );
+    assert_eq!(
+        read_u32_at(&mut engine, BUF + 0x70),
+        1,
+        "HostNameType::Ipv4"
+    );
+
+    // Package.Current returns APPMODEL_ERROR_NO_PACKAGE.
+    let pkg = statics_object(&mut engine, &mut state, "Windows.ApplicationModel.Package");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STATICS,
+            6,
+            &[pkg, BUF + 0x78]
+        ),
+        super::E_NO_PACKAGE
+    );
+    assert_eq!(read_u64_at(&mut engine, BUF + 0x78), 0);
+
+    // Geolocator.RequestAccessAsync returns GeolocationAccessStatus::Denied (2).
+    let geo = statics_object(
+        &mut engine,
+        &mut state,
+        "Windows.Devices.Geolocation.Geolocator",
+    );
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STATICS,
+            6,
+            &[geo, BUF + 0x80]
+        ),
+        0
+    );
+    let geo_op = read_u64_at(&mut engine, BUF + 0x80);
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_ASYNC_OPERATION,
+            8,
+            &[geo_op, BUF + 0x88]
+        ),
+        0
+    );
+    assert_eq!(read_u32_at(&mut engine, BUF + 0x88), 2);
+}
+
+#[test]
+fn xaml_framework_element_and_window_follow_sdk_slots() {
+    let (mut engine, mut state) = setup();
+    let markup = hstr(&mut engine, &mut state, "<TextBlock Text=\"ok\" />");
+    let reader = statics_object(&mut engine, &mut state, "Windows.UI.Xaml.Markup.XamlReader");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STATICS,
+            6,
+            &[reader, markup, BUF]
+        ),
+        0
+    );
+    let dep = read_u64_at(&mut engine, BUF);
+    let fe = query(
+        &mut engine,
+        &mut state,
+        super::IFACE_DEPENDENCY_OBJECT,
+        dep,
+        super::IID_IFRAMEWORK_ELEMENT,
+    );
+    let ui = query(
+        &mut engine,
+        &mut state,
+        super::IFACE_DEPENDENCY_OBJECT,
+        dep,
+        super::IID_IUI_ELEMENT,
+    );
+
+    // put_Width(120.0) in XMM1 (slot 16), then get_Width (slot 15).
+    let mut ctx = engine.snapshot_thread_context();
+    ctx.xmm[1] = u128::from(120.0_f64.to_bits());
+    engine.restore_thread_context(&ctx);
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_FRAMEWORK_ELEMENT,
+            16,
+            &[fe, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_FRAMEWORK_ELEMENT,
+            15,
+            &[fe, BUF + 8]
+        ),
+        0
+    );
+    assert_eq!(f64::from_bits(read_u64_at(&mut engine, BUF + 8)), 120.0);
+
+    // IUIElement::Arrange(Rect{0, 0, 120, 40}) at slot 92, then get_ActualWidth/Height (13/14).
+    let mut rect = [0_u8; 16];
+    rect[8..12].copy_from_slice(&120.0_f32.to_le_bytes());
+    rect[12..16].copy_from_slice(&40.0_f32.to_le_bytes());
+    engine.mem_write(BUF + 0x10, &rect).expect("write rect");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_UI_ELEMENT,
+            92,
+            &[ui, BUF + 0x10]
+        ),
+        0
+    );
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_FRAMEWORK_ELEMENT,
+            13,
+            &[fe, BUF + 0x20]
+        ),
+        0
+    );
+    assert_eq!(f64::from_bits(read_u64_at(&mut engine, BUF + 0x20)), 120.0);
+
+    // Window.Current.get_Bounds returns floats, not integers.
+    let win_statics = statics_object(&mut engine, &mut state, "Windows.UI.Xaml.Window");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STATICS,
+            6,
+            &[win_statics, BUF + 0x30]
+        ),
+        0
+    );
+    let win = read_u64_at(&mut engine, BUF + 0x30);
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_XAML_WINDOW,
+            6,
+            &[win, BUF + 0x40]
+        ),
+        0
+    );
+    let mut bounds = [0_u8; 16];
+    engine
+        .mem_read(BUF + 0x40, &mut bounds)
+        .expect("read bounds");
+    let w = f32::from_le_bytes(bounds[8..12].try_into().expect("w"));
+    let h = f32::from_le_bytes(bounds[12..16].try_into().expect("h"));
+    assert!(
+        w > 100.0 && h > 100.0,
+        "expected float display bounds, got {w}x{h}"
     );
 }
