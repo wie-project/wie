@@ -210,10 +210,12 @@ pub(crate) const IFACE_DISPATCHER_QUEUE: u16 = EXT_COM_WINRT_BASE + 0x14;
 pub(crate) const IFACE_DISPATCHER_QUEUE_CONTROLLER: u16 = EXT_COM_WINRT_BASE + 0x15;
 
 /// `ICoreWindow`: 6 `get_AutomationHostProvider`, 7 `get_Bounds`,
-/// 8 `get_CoreWindow`, 9 `get_Dispatcher`, 10 `get_FlowDirection`,
-/// 11 `get_IsInputEnabled`, 12 `put_IsInputEnabled`, 13 `get_PointerCursor`,
-/// 14 `put_PointerCursor`, 15 `get_Visible`, 16 `Activate`,
-/// 17 `Close`, 18 `GetKeyState`.
+/// 8 `get_CustomProperties`, 9 `get_Dispatcher`, 10 `get_FlowDirection`,
+/// 11 `put_FlowDirection`, 12 `get_IsInputEnabled`, 13 `put_IsInputEnabled`,
+/// 14 `get_PointerCursor`, 15 `put_PointerCursor`, 16 `get_PointerPosition`,
+/// 17 `get_Visible`, 18 `Activate`, 19 `Close`, 20 `GetAsyncKeyState`,
+/// 21 `GetKeyState`, 22 `ReleasePointerCapture`, 23 `SetPointerCapture`, then
+/// 24–57 the `add_` and `remove_` of 17 events, `add_` at the even slots.
 pub(crate) const IFACE_CORE_WINDOW: u16 = EXT_COM_WINRT_BASE + 0x16;
 
 /// `IDisplayInformation`: 6 `get_CurrentOrientation`, 7 `get_NativeOrientation`,
@@ -683,7 +685,7 @@ pub(crate) fn vtable_len(iface: u16) -> Result<u8> {
         IFACE_UI_SETTINGS3 => 9,
         IFACE_DISPATCHER_QUEUE => 14,
         IFACE_DISPATCHER_QUEUE_CONTROLLER => 8,
-        IFACE_CORE_WINDOW => 19,
+        IFACE_CORE_WINDOW => 58,
         IFACE_DISPLAY_INFORMATION => 22,
         IFACE_APPLICATION_VIEW => 19,
         IFACE_XAML_ELEMENT => 25,

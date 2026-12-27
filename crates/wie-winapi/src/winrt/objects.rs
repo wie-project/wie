@@ -450,50 +450,56 @@ pub(crate) fn dispatch_dispatcher_statics(
 
 // ── System window and display ──────────────────────────────────────────
 
-/// `ICoreWindow`: 6–18.
+/// `ICoreWindow`: 6–57.
 fn dispatch_core_window(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let out = arg(ctx, 1)?;
+    // Lengths cross this interface in pixels of 96 DPI.
+    let length = |pixels: i32| (f64::from(pixels) / crate::dpi::host_scale()) as f32;
     match slot {
-        // 6: get_AutomationHostProvider — no provider object.
-        6 | 9 | 13 => {
+        // 6/9/14: get_AutomationHostProvider, get_Dispatcher, get_PointerCursor
+        // — no such object.
+        6 | 9 | 14 => {
             if out != 0 {
                 write_u64(&mut *ctx.engine, out, 0)?;
             }
             ctx.finish(S_OK)
         }
         // 7: get_Bounds(Rect *out) — the guest display, anchored at 0,0: four
-        // `float`s, in pixels of 96 DPI.
+        // `float`s.
         7 => {
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
             let display = ctx.state.display;
-            let length = |pixels: i32| (f64::from(pixels) / crate::dpi::host_scale()) as f32;
             let mut rect = [0_u8; 16];
             rect[8..12].copy_from_slice(&length(display.width).to_le_bytes());
             rect[12..16].copy_from_slice(&length(display.height).to_le_bytes());
             write_bytes(&mut *ctx.engine, out, &rect)?;
             ctx.finish(S_OK)
         }
-        // 8: get_CoreWindow(ICoreWindow **out) — itself.
-        8 => {
-            let this = ctx.engine.read_rcx()?;
-            if out != 0 {
-                write_u64(&mut *ctx.engine, out, this)?;
-            }
-            ctx.finish(S_OK)
-        }
         10 => write_u32_out(ctx, out, 0), // FlowDirection::LeftToRight
-        11 | 12 => write_bool_out(ctx, out, true),
-        14 => ctx.finish(S_OK),
-        15 => write_bool_out(ctx, out, true),
-        16 | 17 => ctx.finish(S_OK),
-        // 18: GetKeyState(VirtualKey, CoreVirtualKeyStates *out) — nothing is
-        // held down between calls.
-        18 => {
+        // 12/17: get_IsInputEnabled, get_Visible.
+        12 | 17 => write_bool_out(ctx, out, true),
+        // 16: get_PointerPosition(Point *out) — two `float`s, like a `Size`.
+        16 => {
+            let (x, y) = ctx.state.cursor_pos().unwrap_or((0, 0));
+            write_size_out(ctx, out, length(x), length(y))
+        }
+        // The setters, Activate, Close, and the pointer capture.
+        11 | 13 | 15 | 18 | 19 | 22 | 23 => ctx.finish(S_OK),
+        // 20/21: Get(Async)KeyState(VirtualKey, CoreVirtualKeyStates *out) —
+        // nothing is held down between calls.
+        20 | 21 => {
             let out_arg = arg(ctx, 2)?;
             write_u32_out(ctx, out_arg, 0)
         }
+        // add_*(handler, token *out) and remove_*(token): no event ever fires.
+        24..=57 if slot % 2 == 0 => {
+            let token_out = arg(ctx, 2)?;
+            write_u64_out(ctx, token_out, 0)
+        }
+        24..=57 => ctx.finish(S_OK),
+        // 8: get_CustomProperties — there is no property set to hand out.
         _ => ctx.finish(E_NOTIMPL),
     }
 }

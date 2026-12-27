@@ -370,8 +370,9 @@ fn ui_settings_sibling_shapes_answer_their_own_methods() {
     );
 }
 
+/// The slots of the SDK's `windows.ui.core.h`; lengths are `float`s.
 #[test]
-fn core_window_bounds_are_floats() {
+fn core_window_answers_at_the_sdk_slots() {
     let (mut engine, mut state) = setup();
     (state.display.width, state.display.height) = (1710, 1107);
     let class = hstr(&mut engine, &mut state, "Windows.UI.Core.CoreWindow");
@@ -384,16 +385,38 @@ fn core_window_bounds_are_floats() {
     );
     assert_eq!(activated, 0);
     let window = read_u64_at(&mut engine, BUF + 0x320);
-    let result = call_slot(
-        &mut engine,
-        &mut state,
-        super::IFACE_CORE_WINDOW,
-        7,
-        &[window, BUF + 0x340],
-    );
-    assert_eq!(result, 0);
-    let bounds = [0, 4, 8, 12].map(|at| f32::from_bits(read_u32_at(&mut engine, BUF + 0x340 + at)));
+    assert_eq!(super::vtable_len(super::IFACE_CORE_WINDOW).unwrap(), 58);
+    let mut method = |slot, args: [u64; 2]| {
+        engine
+            .mem_write(BUF + 0x340, &[0xAA; 16])
+            .expect("fill the out-parameters");
+        let result = call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_CORE_WINDOW,
+            slot,
+            &[window, args[0], args[1]],
+        );
+        assert_eq!(result, 0, "slot {slot}");
+        [0, 4, 8, 12].map(|at| read_u32_at(&mut engine, BUF + 0x340 + at))
+    };
+    const UNTOUCHED: u32 = 0xAAAA_AAAA;
+    let out = BUF + 0x340;
+    let bounds = method(7, [out, 0]).map(f32::from_bits);
     assert_eq!(bounds, [0.0, 0.0, 1710.0, 1107.0]);
+    // get_PointerPosition: two floats.
+    assert_eq!(method(16, [out, 0]), [0, 0, UNTOUCHED, UNTOUCHED]);
+    // get_Visible: one byte.
+    assert_eq!(method(17, [out, 0])[0], 0xAAAA_AA01);
+    // Activate takes nothing, so what the register holds is left alone.
+    assert_eq!(method(18, [out, out]), [UNTOUCHED; 4]);
+    // GetKeyState(key, state *).
+    assert_eq!(method(21, [0x41, out])[..2], [0, UNTOUCHED]);
+    // The first and the last event: add_*(handler, token *), remove_*(token).
+    for add in [24, 56] {
+        assert_eq!(method(add, [out, out + 8]), [UNTOUCHED, UNTOUCHED, 0, 0]);
+        assert_eq!(method(add + 1, [out, out]), [UNTOUCHED; 4]);
+    }
 }
 
 /// The slots of the SDK's `windows.graphics.display.h`.
