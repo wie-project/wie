@@ -18,8 +18,9 @@
 //! loader may read their first word. Every other handle is a number.
 //!
 //! Not there: triangle fans, geometry and tessellation shaders, arrays of
-//! descriptors, texel buffers, multisampling and sparse memory. The features and
-//! limits say so, except for the fans, which Vulkan does not let a device refuse.
+//! descriptors other than images, input attachments, texel buffers and sparse
+//! memory. The features and limits say so, except for the fans and the input
+//! attachments, which Vulkan does not let a device refuse.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -43,6 +44,7 @@ mod memory;
 pub(crate) mod meta;
 mod pass;
 mod query;
+mod rewrite;
 pub(crate) mod shader;
 mod spirv;
 pub(crate) mod sync;
@@ -74,6 +76,9 @@ const API_VERSION: u32 = (1 << 22) | (1 << 12);
 const DRIVER_VERSION: u32 = 1 << 22;
 /// Apple's PCI vendor number, which is what programs know its GPUs by.
 const VENDOR_APPLE: u32 = 0x106B;
+const DEVICE_ID: u32 = 1;
+/// The identity a pipeline cache is checked against. No cache has data.
+const CACHE_ID: &[u8; 16] = b"WIE Vulkan cache";
 
 /// `maxPushConstantsSize`. Metal is always given this much, so that a shader
 /// that reads more than was pushed reads zeros.
@@ -497,11 +502,10 @@ fn properties(name: &str) -> Fields<824> {
     out.put_u32(0, API_VERSION);
     out.put_u32(4, DRIVER_VERSION);
     out.put_u32(8, VENDOR_APPLE);
-    out.put_u32(12, 1);
+    out.put_u32(12, DEVICE_ID);
     out.put_u32(16, INTEGRATED_GPU);
     out.put(20, &fixed_name::<256>(name));
-    // The identity a pipeline cache is checked against. No cache has data.
-    out.put(276, b"WIE Vulkan cache");
+    out.put(276, CACHE_ID);
     put_limits(&mut out, 296, largest_image());
     out
 }
@@ -511,7 +515,8 @@ fn properties(name: &str) -> Fields<824> {
 fn put_limits(out: &mut Fields<824>, base: usize, image: u32) {
     // What one stage and one pipeline can bind: Metal's argument tables, less
     // the slots that vertex buffers and WIE itself take.
-    let (buffers, textures, samplers, storage_images) = (12, 31, 16, 8);
+    let (buffers, textures, samplers, storage_images) =
+        (12, safe_metal::render::MAX_TEXTURE_SLOTS, 16, 8);
     for (offset, value) in [
         (0, image),       // maxImageDimension1D
         (4, image),       // maxImageDimension2D
@@ -530,8 +535,8 @@ fn put_limits(out: &mut Fields<824>, base: usize, image: u32) {
         (76, buffers),
         (80, textures),
         (84, storage_images),
-        (88, 8),  // maxPerStageDescriptorInputAttachments
-        (92, 64), // maxPerStageResources
+        (88, 8),   // maxPerStageDescriptorInputAttachments
+        (92, 160), // maxPerStageResources
         (96, samplers * 3),
         (100, buffers * 3),
         (104, 8), // maxDescriptorSetUniformBuffersDynamic
@@ -627,6 +632,7 @@ fn features() -> Fields<220> {
     for index in [
         0,  // robustBufferAccess
         1,  // fullDrawIndexUint32
+        2,  // imageCubeArray
         3,  // independentBlend
         7,  // dualSrcBlend
         9,  // multiDrawIndirect
@@ -997,10 +1003,26 @@ fn handle_vk_create_name(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     finish_with_id(ctx, out, id)
 }
 
-/// Handles `vulkan-1.dll!vkGetPipelineCacheData`.
+/// Handles `vulkan-1.dll!vkGetPipelineCacheData`: the header that every cache
+/// starts with, and nothing after it.
 fn handle_vk_get_pipeline_cache_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let size = arg(ctx.engine, 2)?;
-    write_u64(ctx.engine, size, 0)?;
+    const LENGTH: u32 = 32;
+    const VERSION_ONE: u32 = 1;
+    let (size, data) = (arg(ctx.engine, 2)?, arg(ctx.engine, 3)?);
+    if data != 0 {
+        if u64_at(ctx.engine, size, 0)? < u64::from(LENGTH) {
+            write_u64(ctx.engine, size, 0)?;
+            return finish_result(ctx, VK_INCOMPLETE);
+        }
+        let mut header = Fields([0_u8; 32]);
+        header.put_u32(0, LENGTH);
+        header.put_u32(4, VERSION_ONE);
+        header.put_u32(8, VENDOR_APPLE);
+        header.put_u32(12, DEVICE_ID);
+        header.put(16, CACHE_ID);
+        header.write(ctx.engine, data)?;
+    }
+    write_u64(ctx.engine, size, LENGTH.into())?;
     finish_success(ctx)
 }
 
@@ -1206,7 +1228,7 @@ crate::soft_dispatch::soft_exports! {
     ("vkcmdcopyimage", command::handle_vk_cmd_copy_image),
     ("vkcmdblitimage", command::handle_vk_cmd_blit_image),
     // It takes a multisampled image, and there are none.
-    ("vkcmdresolveimage", handle_vk_nothing),
+    ("vkcmdresolveimage", command::handle_vk_cmd_copy_image),
     ("vkcmdclearcolorimage", command::handle_vk_cmd_clear_image),
     ("vkcmdcleardepthstencilimage", command::handle_vk_cmd_clear_image),
     ("vkcmdclearattachments", command::handle_vk_cmd_clear_attachments),

@@ -12,48 +12,67 @@ use foldhash::HashMap;
 /// Added to a binding's number to name its sampler half. Far past what a
 /// descriptor set layout uses.
 pub(crate) const SAMPLER_HALF: u32 = 0x1000_0000;
+/// The same for the half of an image that is compared against a depth.
+pub(crate) const DEPTH_HALF: u32 = 0x2000_0000;
 
 const MAGIC: u32 = 0x0723_0203;
-const HEADER: usize = 5;
+pub(super) const HEADER: usize = 5;
 
 /// `StorageClass UniformConstant`.
-const UNIFORM_CONSTANT: u32 = 0;
+pub(super) const UNIFORM_CONSTANT: u32 = 0;
 
-mod op {
-    pub(super) const NAME: u32 = 5;
-    pub(super) const ENTRY_POINT: u32 = 15;
-    pub(super) const TYPE_SAMPLER: u32 = 26;
-    pub(super) const TYPE_SAMPLED_IMAGE: u32 = 27;
-    pub(super) const TYPE_POINTER: u32 = 32;
-    pub(super) const TYPE_FUNCTION: u32 = 33;
-    pub(super) const FUNCTION_PARAMETER: u32 = 55;
-    pub(super) const FUNCTION_CALL: u32 = 57;
-    pub(super) const VARIABLE: u32 = 59;
-    pub(super) const LOAD: u32 = 61;
-    pub(super) const DECORATE: u32 = 71;
-    pub(super) const MEMBER_DECORATE: u32 = 72;
-    pub(super) const SAMPLED_IMAGE: u32 = 86;
+pub(super) mod op {
+    pub(in super::super) const NAME: u32 = 5;
+    pub(in super::super) const ENTRY_POINT: u32 = 15;
+    pub(in super::super) const EXT_INST: u32 = 12;
+    pub(in super::super) const TYPE_VECTOR: u32 = 23;
+    pub(in super::super) const TYPE_MATRIX: u32 = 24;
+    pub(in super::super) const TYPE_IMAGE: u32 = 25;
+    pub(in super::super) const TYPE_SAMPLER: u32 = 26;
+    pub(in super::super) const TYPE_SAMPLED_IMAGE: u32 = 27;
+    pub(in super::super) const TYPE_POINTER: u32 = 32;
+    pub(in super::super) const TYPE_FUNCTION: u32 = 33;
+    pub(in super::super) const SPEC_CONSTANT_OP: u32 = 52;
+    pub(in super::super) const FUNCTION: u32 = 54;
+    pub(in super::super) const FUNCTION_PARAMETER: u32 = 55;
+    pub(in super::super) const FUNCTION_CALL: u32 = 57;
+    pub(in super::super) const VARIABLE: u32 = 59;
+    pub(in super::super) const LOAD: u32 = 61;
+    pub(in super::super) const STORE: u32 = 62;
+    pub(in super::super) const ACCESS_CHAIN: u32 = 65;
+    pub(in super::super) const DECORATE: u32 = 71;
+    pub(in super::super) const MEMBER_DECORATE: u32 = 72;
+    pub(in super::super) const COMPOSITE_CONSTRUCT: u32 = 80;
+    pub(in super::super) const COMPOSITE_EXTRACT: u32 = 81;
+    pub(in super::super) const SAMPLED_IMAGE: u32 = 86;
+    pub(in super::super) const IMAGE_WRITE: u32 = 99;
+    pub(in super::super) const NEGATE: u32 = 127;
+    pub(in super::super) const ADD: u32 = 129;
+    pub(in super::super) const MULTIPLY: u32 = 133;
+    pub(in super::super) const DIVIDE: u32 = 136;
+    pub(in super::super) const LABEL: u32 = 248;
 }
 
-mod decoration {
-    pub(super) const RELAXED_PRECISION: u32 = 0;
-    pub(super) const INDEX: u32 = 32;
-    pub(super) const BINDING: u32 = 33;
+pub(super) mod decoration {
+    pub(in super::super) const RELAXED_PRECISION: u32 = 0;
+    pub(in super::super) const RESTRICT: u32 = 19;
+    pub(in super::super) const INDEX: u32 = 32;
+    pub(in super::super) const BINDING: u32 = 33;
 }
 
-struct Instruction<'a> {
-    opcode: u32,
-    words: &'a [u32],
+pub(super) struct Instruction<'a> {
+    pub(super) opcode: u32,
+    pub(super) words: &'a [u32],
 }
 
 impl Instruction<'_> {
-    fn operand(&self, index: usize) -> u32 {
+    pub(super) fn operand(&self, index: usize) -> u32 {
         self.words.get(index).copied().unwrap_or(0)
     }
 }
 
 /// The instructions of a module, `None` when its word counts do not add up.
-fn instructions(words: &[u32]) -> Option<Vec<Instruction<'_>>> {
+pub(super) fn instructions(words: &[u32]) -> Option<Vec<Instruction<'_>>> {
     if words.first() != Some(&MAGIC) {
         return None;
     }
@@ -70,21 +89,28 @@ fn instructions(words: &[u32]) -> Option<Vec<Instruction<'_>>> {
     Some(found)
 }
 
-struct Writer {
-    words: Vec<u32>,
-    next: u32,
+pub(super) struct Writer {
+    pub(super) words: Vec<u32>,
+    pub(super) next: u32,
 }
 
 impl Writer {
-    fn emit(&mut self, opcode: u32, operands: &[u32]) {
+    pub(super) fn emit(&mut self, opcode: u32, operands: &[u32]) {
         let count = u32::try_from(operands.len()).unwrap_or(0).saturating_add(1);
         self.words.push((count << 16) | opcode);
         self.words.extend_from_slice(operands);
     }
 
-    fn id(&mut self) -> u32 {
+    pub(super) fn id(&mut self) -> u32 {
         let id = self.next;
         self.next = self.next.saturating_add(1);
+        id
+    }
+
+    /// Emit an instruction that makes a value of type `ty`, and return its id.
+    pub(super) fn value(&mut self, opcode: u32, ty: u32, operands: &[u32]) -> u32 {
+        let id = self.id();
+        self.emit(opcode, &[&[ty, id], operands].concat());
         id
     }
 }
@@ -92,11 +118,12 @@ impl Writer {
 /// The module as naga takes it.
 pub(crate) fn prepare(words: Vec<u32>) -> Vec<u32> {
     let words = drop_decorations(&words).unwrap_or(words);
-    split_samplers(&words).unwrap_or(words)
+    let words = split_samplers(&words).unwrap_or(words);
+    super::rewrite::prepare(words)
 }
 
-/// The module without the decorations that say nothing here: a precision, which
-/// Metal has no use for, and the blend index of an output that has no second
+/// The module without the decorations that say nothing here: a precision or a
+/// promise not to alias, which Metal has no use for, and the blend index of an output that has no second
 /// one beside it, which naga refuses.
 fn drop_decorations(words: &[u32]) -> Option<Vec<u32>> {
     let source = instructions(words)?;
@@ -110,8 +137,10 @@ fn drop_decorations(words: &[u32]) -> Option<Vec<u32>> {
     for inst in &source {
         let dropped = match inst.opcode {
             op::DECORATE => {
-                inst.operand(1) == decoration::RELAXED_PRECISION
-                    || (inst.operand(1) == decoration::INDEX && !dual)
+                matches!(
+                    inst.operand(1),
+                    decoration::RELAXED_PRECISION | decoration::RESTRICT
+                ) || (inst.operand(1) == decoration::INDEX && !dual)
             }
             op::MEMBER_DECORATE => inst.operand(2) == decoration::RELAXED_PRECISION,
             _ => false,
@@ -296,6 +325,116 @@ pub(crate) mod fixtures {
             writer.emit(*opcode, operands);
         }
         writer.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// Writes what naga cannot compute by itself to a `float[4]`: an element of
+    /// `inverse(mat2(2, 0, 0, 4))`, `-7 mod 3`, the bits of a 16-bit 1.5, and
+    /// 5.0 through a variable the workgroup shares.
+    pub(crate) fn uncommon_kernel() -> Vec<u8> {
+        const GLSL: [u32; 4] = [0x4C53_4C47, 0x6474_732E, 0x3035_342E, 0];
+        module(
+            70,
+            &[
+                (17, &[1]),  // Capability Shader
+                (17, &[9]),  // Capability Float16
+                (17, &[22]), // Capability Int16
+                (11, &[19, GLSL[0], GLSL[1], GLSL[2], GLSL[3]]),
+                (14, &[0, 1]),                           // Logical, GLSL450
+                (15, &[5, 4, MAIN[0], MAIN[1], 14, 17]), // GLCompute
+                (16, &[4, 17, 1, 1, 1]),                 // LocalSize 1 1 1
+                (71, &[14, 34, 0]),                      // DescriptorSet 0
+                (71, &[14, 33, 0]),                      // Binding 0
+                (71, &[7, 2]),                           // Block
+                (72, &[7, 0, 35, 0]),                    // Offset 0
+                (71, &[6, 6, 4]),                        // ArrayStride 4
+                (19, &[1]),                              // void
+                (33, &[2, 1]),                           // void()
+                (21, &[3, 32, 0]),                       // uint
+                (22, &[5, 32]),                          // float
+                (29, &[6, 5]),                           // float[]
+                (30, &[7, 6]),                           // struct
+                (32, &[8, 12, 7]),                       // its pointer
+                (32, &[9, 12, 5]),                       // an element's pointer
+                (21, &[10, 32, 1]),                      // int
+                (21, &[11, 16, 0]),                      // uint16_t
+                (22, &[12, 16]),                         // float16_t
+                (23, &[13, 5, 2]),                       // vec2
+                (24, &[15, 13, 2]),                      // mat2
+                (32, &[16, 4, 5]),                       // a shared float's pointer
+                (59, &[8, 14, 12]),                      // the buffer
+                (59, &[16, 17, 4]),                      // the shared float
+                (43, &[3, 20, 0]),                       // 0
+                (43, &[3, 21, 1]),                       // 1
+                (43, &[3, 22, 2]),                       // 2, and the workgroup scope
+                (43, &[3, 23, 3]),                       // 3
+                (43, &[5, 24, 0]),                       // 0.0
+                (43, &[5, 25, 0x4000_0000]),             // 2.0
+                (43, &[5, 26, 0x4080_0000]),             // 4.0
+                (43, &[10, 27, 0xFFFF_FFF9]),            // -7
+                (43, &[10, 28, 3]),                      // 3
+                (43, &[12, 29, 0x3E00]),                 // 1.5
+                (43, &[3, 31, 0x108]),                   // AcquireRelease, Workgroup
+                (43, &[5, 32, 0x40A0_0000]),             // 5.0
+                (54, &[1, 4, 0, 2]),
+                (248, &[40]),
+                (80, &[13, 41, 25, 24]),
+                (80, &[13, 42, 24, 26]),
+                (80, &[15, 43, 41, 42]),
+                (12, &[15, 44, 19, 34, 43]), // MatrixInverse
+                (81, &[5, 45, 44, 1, 1]),
+                (65, &[9, 46, 14, 20, 20]),
+                (62, &[46, 45]),
+                (139, &[10, 47, 27, 28]), // SMod
+                (111, &[5, 48, 47]),
+                (65, &[9, 49, 14, 20, 21]),
+                (62, &[49, 48]),
+                (124, &[11, 50, 29]), // Bitcast
+                (112, &[5, 51, 50]),
+                (65, &[9, 52, 14, 20, 22]),
+                (62, &[52, 51]),
+                (62, &[17, 32]),
+                (224, &[22, 22, 31]), // ControlBarrier
+                (61, &[5, 53, 17]),
+                (65, &[9, 54, 14, 20, 23]),
+                (62, &[54, 53]),
+                (253, &[]),
+                (56, &[]),
+            ],
+        )
+    }
+
+    /// `colour = vec4(gl_HelperInvocation ? 1.0 : 0.0)`.
+    pub(crate) fn helper_fragment() -> Vec<u8> {
+        module(
+            30,
+            &[
+                (17, &[1]),                              // Capability Shader
+                (14, &[0, 1]),                           // Logical, GLSL450
+                (15, &[4, 4, MAIN[0], MAIN[1], 10, 11]), // Fragment
+                (16, &[4, 7]),                           // OriginUpperLeft
+                (71, &[10, 11, 23]),                     // HelperInvocation
+                (71, &[11, 30, 0]),                      // Location 0
+                (19, &[1]),                              // void
+                (33, &[2, 1]),                           // void()
+                (20, &[3]),                              // bool
+                (22, &[5, 32]),                          // float
+                (23, &[6, 5, 4]),                        // vec4
+                (32, &[7, 1, 3]),                        // in bool
+                (32, &[8, 3, 6]),                        // out vec4
+                (59, &[7, 10, 1]),
+                (59, &[8, 11, 3]),
+                (43, &[5, 12, 0]),           // 0.0
+                (43, &[5, 13, 0x3F80_0000]), // 1.0
+                (54, &[1, 4, 0, 2]),
+                (248, &[20]),
+                (61, &[3, 21, 10]),
+                (169, &[5, 22, 21, 13, 12]), // Select
+                (80, &[6, 23, 22, 22, 22, 22]),
+                (62, &[11, 23]),
+                (253, &[]),
+                (56, &[]),
+            ],
+        )
     }
 
     /// `values[gl_GlobalInvocationID.x] += amount`, where `amount` is
