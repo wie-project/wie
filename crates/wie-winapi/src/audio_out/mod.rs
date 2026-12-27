@@ -40,6 +40,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(target_os = "macos")]
 mod coreaudio;
+mod microphone;
+
+pub use microphone::Microphone;
 
 /// No host audio API to reach on this target: [`coreaudio::open`] always
 /// answers `None`, so the sink keeps the frames in memory exactly like
@@ -56,6 +59,18 @@ mod coreaudio {
 
     /// No host audio API on this target.
     pub(super) fn open(_inner: Arc<Mutex<Inner>>) -> Option<Device> {
+        None
+    }
+
+    /// Never constructed either.
+    #[derive(Debug)]
+    pub(super) struct Input;
+
+    /// No host audio API on this target.
+    pub(super) fn open_input(
+        _format: super::PcmFormat,
+        _captured: Arc<Mutex<super::microphone::Captured>>,
+    ) -> Option<Input> {
         None
     }
 }
