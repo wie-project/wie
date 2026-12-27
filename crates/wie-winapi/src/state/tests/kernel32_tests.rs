@@ -1331,30 +1331,16 @@ fn test_lock_file_validates_handle() {
 fn test_lock_file_ex_reports_conflicts_and_releases() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let lock_first = 0x1234_u64;
-    let lock_second = 0x5678_u64;
     let overlapped_va = 0x8000_u64;
-    let first = crate::OpenGuestFile {
-        handle: lock_first,
+    let file = crate::OpenGuestFile {
         path: Arc::from(r"C:\lockme.dat"),
-        bytes: Vec::new(),
-        cursor: 0,
-        host_path: None,
-        streaming: false,
-        guest_slot_index: None,
-        host_dirty: false,
-        delete_on_close: false,
-        granted_access: 0,
-        null_device: false,
-        append_only: false,
-        host_id: None,
+        ..Default::default()
     };
-    let second = crate::OpenGuestFile {
-        handle: lock_second,
-        ..first.clone()
+    let mut open = || {
+        let file = crate::KernelObject::File(Box::new(file.clone()));
+        state.kernel.sync.insert(file)
     };
-    state.file_io.open_files.insert(lock_first, first);
-    state.file_io.open_files.insert(lock_second, second);
+    let (lock_first, lock_second) = (open(), open());
     // OVERLAPPED at 0x8000: offset 0, no high half.
     engine
         .mem_write(overlapped_va + 0x10, &0_u32.to_le_bytes())
@@ -1841,7 +1827,6 @@ fn test_create_file_delete_on_close_unlinks_at_close() {
     let mut state = default_winapi_state();
     // Production seeds file handles at 0x6700_0001 (state/mod.rs); the bare test
     // state starts at 0, and CloseHandle rejects 0 as an invalid handle.
-    state.file_io.next_file_handle = crate::FileHandle::from(0x6700_0001);
 
     let unique = format!("delete-on-close-{}.tmp", std::process::id());
     let guest_path = format!(r"C:\wie-delete-on-close\{unique}");
@@ -1866,9 +1851,9 @@ fn test_create_file_delete_on_close_unlinks_at_close() {
     assert_ne!(file_handle, u64::MAX, "handle created");
     assert!(
         state
-            .file_io
-            .open_files
-            .get(&file_handle)
+            .kernel
+            .sync
+            .file(file_handle)
             .is_some_and(|f| f.delete_on_close),
         "flag recorded on the open record"
     );
@@ -1924,7 +1909,6 @@ fn test_create_file_delete_on_close_unlinks_at_close() {
 fn test_create_file_backup_semantics_opens_a_directory() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    state.file_io.next_file_handle = crate::FileHandle::from(0x6700_0001);
 
     let name_va = 0x3000;
     write_guest_utf16(&mut engine, name_va, r"\\?\C:\");
@@ -1950,9 +1934,9 @@ fn test_create_file_backup_semantics_opens_a_directory() {
         "the drive root opens as a directory handle"
     );
     let attributes = state
-        .file_io
-        .open_files
-        .get(&handle)
+        .kernel
+        .sync
+        .file(handle)
         .map(OpenGuestFile::attributes);
     assert_eq!(attributes, Some(crate::vfs::FILE_ATTRIBUTE_DIRECTORY));
 }
@@ -2431,7 +2415,6 @@ fn test_write_file_appends() {
     const OVERLAPPED_VA: u64 = 0x7000;
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    state.file_io.next_file_handle = crate::FileHandle::from(0x6700_0001);
     let unique = format!("append-{}.txt", std::process::id());
     write_guest_utf16(&mut engine, 0x3000, &format!(r"C:\wie-append\{unique}"));
     engine

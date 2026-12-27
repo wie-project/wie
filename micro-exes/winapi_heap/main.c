@@ -14,6 +14,8 @@ void entry(void) {
   // 1. Получение кучи процесса
   heap = GetProcessHeap();
   CHECK(heap != NULL, 1);
+  // The CRT takes its heap from PEB->ProcessHeap: it must be the same handle.
+  CHECK(*(HANDLE *)(__readgsqword(0x60) + 0x30) == heap, 90);
 
   // 2. HeapAlloc: выделить 64 байта
   p = HeapAlloc(heap, 0, 64);

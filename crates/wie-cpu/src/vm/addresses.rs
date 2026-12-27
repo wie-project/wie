@@ -1,16 +1,14 @@
-//! Which guest addresses a vCPU has translated, and where.
+//! Which guest addresses a guest process has translated, and where.
 //!
 //! Every instruction of a unit has an entry, because the guest may come back in
 //! at any of them. Placing or dropping a unit therefore touches about a hundred
 //! entries, nearly all of them neighbours, so they are kept in chunks of
 //! [`BYTES`] guest bytes: one hash per chunk and not one per instruction.
 
-use std::cell::Cell;
-
 use foldhash::{HashMap, HashMapExt};
 
 /// Guest bytes one chunk covers: a bit of a `u64` each.
-const BYTES: usize = 64;
+pub(super) const BYTES: usize = 64;
 
 /// The chunk `ip` is in, and its place there.
 fn split(ip: u64) -> (u64, usize) {
@@ -106,17 +104,9 @@ impl Addresses {
         self.chunks.get(&chunk)?.word(at)
     }
 
-    /// Whether an address is translated, for a caller that asks about one
-    /// neighbour after the other.
-    pub(super) fn probe(&self) -> impl Fn(u64) -> bool + '_ {
-        let last = Cell::new((u64::MAX, 0));
-        move |ip| {
-            let (chunk, at) = split(ip);
-            if last.get().0 != chunk {
-                last.set((chunk, self.chunks.get(&chunk).map_or(0, |c| c.live)));
-            }
-            last.get().1 >> at & 1 == 1
-        }
+    /// Which addresses of the chunk around `ip` are translated, as a bit each.
+    pub(super) fn neighbours(&self, ip: u64) -> u64 {
+        self.chunks.get(&split(ip).0).map_or(0, |chunk| chunk.live)
     }
 
     /// Record the translation of each of `unit`: guest address, first word.
@@ -202,6 +192,7 @@ impl Addresses {
     }
 
     /// Addresses that have a translation.
+    #[cfg(test)]
     pub(super) fn resident(&self) -> usize {
         let live = self.chunks.values().map(|c| c.live.count_ones() as usize);
         live.sum()
@@ -232,7 +223,6 @@ mod tests {
     fn a_unit_across_chunks_is_found_at_every_address_and_nowhere_else() {
         let mut map = Addresses::default();
         place(&mut map, &[(0x103f, 7), (0x1040, 8), (0x2000, 9)]);
-        let translated = map.probe();
         for (ip, word) in [
             (0x103f, Some(7)),
             (0x1040, Some(8)),
@@ -242,9 +232,8 @@ mod tests {
             (0x3000, None),
         ] {
             assert_eq!(map.word(ip), word, "{ip:#x}");
-            assert_eq!(translated(ip), word.is_some(), "{ip:#x}");
+            assert_eq!(map.neighbours(ip) >> (ip % 64) & 1 == 1, word.is_some());
         }
-        drop(translated);
         assert_eq!(map.resident(), 3);
     }
 

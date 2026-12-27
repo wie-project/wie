@@ -108,11 +108,13 @@
 // of the boundary that was never in doubt.
 pub use crate::dispatch_table::{
     DllLoadPolicy, WINAPI_ID_COUNT, WinApiId, WinApiTraits, builtin_export_library,
-    dispatch_winapi, dispatch_winapi_id, dll_load_policy, is_hybrid_user_mode_library,
-    is_winapi_implemented, is_winapi_library, parse_dll_overrides, prefers_native_dll,
-    resolve_ordinal_export, resolve_winapi_id, winapi_id_export,
+    dispatch_winapi, dispatch_winapi_id, dll_load_policy, find_free_handler, find_handler,
+    is_hybrid_user_mode_library, is_winapi_implemented, is_winapi_library, parse_dll_overrides,
+    prefers_native_dll, resolve_ordinal_export, resolve_winapi_id, winapi_id_export,
 };
 pub use crate::dynamic_apis::PREPLANTED_SOFT_APIS;
+pub use crate::soft_dispatch::SoftHandler as ApiHandler;
+pub use crate::state::{Answer, FreeHandler};
 // Guest-DLL host-export counters, rendered as `WIE_RUNTIME_PROFILE` report
 // lines. Published because the report is assembled in `wie-runtime` and these
 // numbers are the only way to tell "the interception never fired" from "it
@@ -150,7 +152,6 @@ pub fn gpu_stats_report_lines() -> Vec<String> {
 pub fn handler_stage_report_lines() -> Vec<String> {
     let mut lines = crate::kernel32::load_stages::report_lines();
     lines.extend(crate::gdi32::blit_stages::report_lines());
-    lines.extend(crate::kernel32::file_stages::report_lines());
     lines
 }
 
@@ -189,7 +190,7 @@ pub use crate::state::{
 // accessor *signatures* mention, so they must be nameable — but the fields
 // stay behind the accessors.
 pub use crate::state::{
-    DEFAULT_ENVIRONMENT, DisplayMetrics, DllStateMap, FileHandle, FileIoState, FindFileHandle,
+    DEFAULT_ENVIRONMENT, DisplayMetrics, DllStateMap, FileIoState, FindFileHandle,
     GuestIoRuntimeConfig, GuestStdinMode, HeapState, HostFileMount, ImportResolver, KernelState,
     ModuleHandle, ModuleState, ProcessState, RegistryKeyHandle, ResourceHandle, SessionInit,
 };
@@ -206,10 +207,11 @@ pub use crate::state::{
 // state.
 pub use crate::state::pthread_return_trampoline_va;
 pub use crate::sync_obj::{
-    INFINITE, KernelHandle, KernelObject, MsgWaitRequest, MultiWaitRequest, PendingSpawn,
-    ProcessObject, SrwWaitersHandle, StartGate, ThreadObject, WAIT_FAILED, WAIT_OBJECT_0,
-    WAIT_TIMEOUT, WaitTarget, release_srw_exclusive_fast, release_srw_shared_fast,
-    try_acquire_srw_exclusive_fast, try_acquire_srw_shared_fast, wait_multiple, wait_multiple_step,
+    CsWaitQueue, INFINITE, KernelHandle, KernelObject, MsgWaitRequest, MultiWaitRequest,
+    PendingSpawn, ProcessObject, QuantumGate, QuantumPass, SrwWaitersHandle, StartGate,
+    ThreadObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitTarget, release_srw_exclusive_fast,
+    release_srw_shared_fast, try_acquire_srw_exclusive_fast, try_acquire_srw_shared_fast,
+    wait_multiple, wait_multiple_step,
 };
 pub use crate::thread::{
     GuestThread, PRIMARY_THREAD_ID, ThreadState, bind_current_tid, session_primary_tid,
@@ -284,8 +286,9 @@ pub use crate::console::{
 };
 pub use crate::exception::{RuntimeFunction, install_image_unwind_table, parse_pdata};
 pub use crate::gdi32::enumerate::advance_enumeration;
+pub use crate::handle_table::InheritedHandle;
 pub use crate::host_facts::prefetch_host_facts;
-pub use crate::ipc::{InheritedHandle, SpawnStdio};
+pub use crate::ipc::SpawnStdio;
 pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tick_count_32};
 pub use crate::kernel32::complete_init_once;
 pub use crate::kernel32::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
@@ -314,7 +317,7 @@ pub use crate::vfs::{
     seed_default_skeleton,
 };
 pub use crate::winmm::{DueTimer, DueTimerKind, WOM_DONE, WaveOutCallbackKind};
-pub use crate::xproc::{self, Duplicable};
+pub use crate::xproc;
 // Cross-process memory: the operation description and the one function the
 // runtime runs against a peer session's memory. Everything caller-side (the
 // out-parameters, the buffer, the last error) stays in `wie-winapi`, so the
@@ -378,10 +381,10 @@ impl<'a> Scheduler<'a> {
         self.inner.set_exit_code(code);
     }
 
-    /// Counter of threads inside a guest quantum.
+    /// The gate every guest quantum passes.
     #[must_use]
-    pub fn guest_running(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
-        self.inner.guest_running()
+    pub fn quantum_gate(&self) -> std::sync::Arc<crate::sync_obj::QuantumGate> {
+        self.inner.quantum_gate()
     }
 
     /// Wake every blocked waiter — CS queues and every waitable kernel object.
@@ -412,6 +415,14 @@ impl<'a> Scheduler<'a> {
     /// Take the pending `MsgWaitForMultipleObjects(Ex)` request for `tid`.
     pub fn take_msg_wait(&mut self, tid: u32) -> Option<crate::sync_obj::MsgWaitRequest> {
         self.inner.take_msg_wait(tid)
+    }
+
+    /// Take the `WaitOnAddress` registration `tid` parks on.
+    pub fn take_address_wait(
+        &mut self,
+        tid: u32,
+    ) -> Option<std::sync::Arc<crate::sync_obj::AddressWait>> {
+        self.inner.take_address_wait(tid)
     }
 
     /// Signal the event object at `handle`, if that handle is an event.
@@ -514,38 +525,22 @@ pub fn apply_inherited_spawn(
     handles: &[InheritedHandle],
     stdio: &SpawnStdio,
 ) {
-    {
-        let ipc = state
-            .dll_states
-            .get_or_init::<crate::ipc::IpcState>(crate::state::DllId::Ipc);
-        ipc.apply_inherited(&mut state.kernel.sync, handles);
-        if let Some(std) = stdio.std_handles {
-            ipc.apply_std_handles(std);
-        }
-        ipc.crt_files.clone_from(&stdio.crt_files);
+    for entry in handles {
+        state
+            .kernel
+            .sync
+            .insert_inherited(entry.handle, entry.object.clone());
     }
-    // Named-pipe ends are the OS floor's table, and they are the ones a
-    // multi-process guest passes by value: the instance is in the process-wide
-    // pipe namespace, so the child only has to learn its id. The handles come
-    // back so the mark stays in one place (`IpcState.inheritable`, which is what
-    // `SetHandleInformation` writes).
-    let inheritable = state.os_floor().apply_inherited_pipe_ends(handles);
-    if !inheritable.is_empty() {
-        let ipc = state
-            .dll_states
-            .get_or_init::<crate::ipc::IpcState>(crate::state::DllId::Ipc);
-        for handle in inheritable {
-            ipc.set_inheritable(handle, true);
-        }
+    let ipc = state.ipc();
+    if let Some(std) = stdio.std_handles {
+        ipc.apply_std_handles(std);
     }
+    ipc.crt_files.clone_from(&stdio.crt_files);
     if !handles.is_empty() {
         // The values, not just the count: a child's command line names the
         // handles it was given (`--field-trial-handle`, `--mojo-…`), so a
         // disagreement here is invisible from the count alone.
-        let values: Vec<u64> = handles
-            .iter()
-            .map(crate::port::InheritedHandle::handle)
-            .collect();
+        let values: Vec<u64> = handles.iter().map(|entry| entry.handle).collect();
         tracing::debug!(
             handles = ?values,
             std_redirected = stdio.std_handles.is_some(),

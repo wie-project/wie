@@ -317,14 +317,6 @@ crate::soft_dispatch::soft_exports! {
     ("ct_init", handle_ct_init),
 }
 
-/// Dispatch a `CTAPI32.dll` export by name.
-pub fn dispatch_ctapi32(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
-}
-
 /// `char CT_init(unsigned short ctn, unsigned short pn)`
 ///
 /// Registers the terminal and resets the card in it — the state a card is in when

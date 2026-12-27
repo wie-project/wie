@@ -659,14 +659,6 @@ crate::soft_dispatch::soft_exports! {
     ("pcap_wsockinit", handle_void),
 }
 
-/// Dispatch a `WPCAP.dll` export by name.
-pub fn dispatch_wpcap(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
-}
-
 // ── Shared answers ───────────────────────────────────────────────────────────
 
 /// `void` / "nothing observable happened" — the answer for the exports whose

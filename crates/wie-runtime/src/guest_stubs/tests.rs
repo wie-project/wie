@@ -311,10 +311,36 @@ fn classify_langid_and_not_virtual_protect() {
     assert!(classify_guest_stub("KERNEL32.dll", "VirtualProtect", &cfg).is_none());
     assert!(classify_guest_stub("KERNEL32.dll", "VirtualQuery", &cfg).is_none());
     assert!(classify_guest_stub("KERNEL32.dll", "LocalAlloc", &cfg).is_none());
-    // Critical sections must not be VoidRet guest stubs.
-    assert!(classify_guest_stub("KERNEL32.dll", "EnterCriticalSection", &cfg).is_none());
-    assert!(classify_guest_stub("KERNEL32.dll", "LeaveCriticalSection", &cfg).is_none());
     assert!(classify_guest_stub("KERNEL32.dll", "DeleteCriticalSection", &cfg).is_none());
+}
+
+/// A name resolved after the stubs are planted has to find a slot that has one:
+/// what a session interns up front covers the name in every library it stubs.
+#[test]
+fn a_late_lookup_of_a_stubbed_name_finds_a_planted_slot() {
+    let mut soft = crate::hooks::SoftApiTable::default();
+    let stubbed: Vec<_> = stubbed_exports()
+        .map(|(library, name)| {
+            crate::hooks::resolve_import_fake_va(library, name, 0, &mut soft)
+                .expect("intern")
+                .1
+        })
+        .collect();
+    let planted = crate::hooks::collect_stub_entries(&[], stubbed, &soft);
+    for (library, name) in [
+        ("user32.dll", "CharUpperW"),
+        ("ntdll.dll", "RtlEnterCriticalSection"),
+        ("kernel32.dll", "InitOnceExecuteOnce"),
+    ] {
+        let (va, _) =
+            crate::hooks::resolve_import_fake_va(library, name, 0, &mut soft).expect("resolve");
+        assert!(
+            planted
+                .iter()
+                .any(|entry| entry.fake_target_va == va && entry.stub_kind.is_some()),
+            "{library}!{name} would stop the guest"
+        );
+    }
 }
 
 /// The monotonic clock APIs classify to counter-reading stubs; the wall-clock

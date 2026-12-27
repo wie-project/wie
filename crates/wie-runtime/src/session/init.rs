@@ -487,6 +487,7 @@ impl super::RuntimeSession {
             worker_time: Arc::new(crate::mt_runtime::WorkerTimeStats::new()),
             shared_message_queue,
             worker_joins: Vec::new(),
+            primary_link: crate::quantum::ThreadLink::default(),
             frame_stop_target: std::sync::atomic::AtomicU64::new(0),
             worker_teb_pool,
             spawns_waiting,
@@ -515,6 +516,7 @@ impl super::RuntimeSession {
         // that has a recorded worker fault into a `RuntimeStop`, so a stale record
         // would fail an innocent run.
         crate::mt_runtime::reset_worker_faults();
+        wie_cpu::host::raise_open_file_limit();
         let t_init = Instant::now();
         // Per-phase wall times, reported as one `init_phases:` line under
         // `WIE_RUNTIME_PROFILE` (the `debug!` alone is invisible in a normal
@@ -693,7 +695,14 @@ impl super::RuntimeSession {
         }
         t_phase = phase("host-facts", t_phase);
 
-        let fake_api_entries = collect_stub_entries(&iat_entries, &soft_apis);
+        // Stubs are planted once, here. A guest that resolves such a name later
+        // (`GetProcAddress`, a delay load, a guest DLL's import) has to find a
+        // slot with its stub in it, not one the host answers.
+        let mut stubbed = Vec::new();
+        for (library, name) in crate::guest_stubs::stubbed_exports() {
+            stubbed.push(resolve_import_fake_va(library, name, 0, &mut soft_apis)?.1);
+        }
+        let fake_api_entries = collect_stub_entries(&iat_entries, stubbed, &soft_apis);
 
         wie_winapi::port::apply_pe_section_protects(
             engine.as_mut(),
@@ -971,7 +980,9 @@ impl super::RuntimeSession {
             .context("failed to initialize fake low TEB page")?;
         // PEB.ImageBaseAddress (0x10), ProcessParameters (0x20), ProcessHeap
         // (0x30) — the fields guests probe most. BeingDebugged (0x02) stays 0
-        // (the mapped page is zero-filled).
+        // (the mapped page is zero-filled). ProcessHeap is the handle
+        // `GetProcessHeap` returns: Wine's CRT allocates from it, and any other
+        // value sends every `malloc` past the in-guest allocator to the host.
         engine
             .mem_write(
                 fake_peb_va.wrapping_add(0x10),
@@ -984,7 +995,7 @@ impl super::RuntimeSession {
         engine
             .mem_write(
                 fake_peb_va.wrapping_add(0x30),
-                &layout.process_heap.base.to_le_bytes(),
+                &layout.process_heap_handle.to_le_bytes(),
             )
             .context("failed to write fake PEB ProcessHeap")?;
         // PEB.CloudFileFlags (0x7a8) — the last field of the x64 PEB, and the
@@ -1308,6 +1319,7 @@ impl super::RuntimeSession {
                 table_va: guest_io_config.table_va,
                 file_data_base: guest_io_config.file_data_base,
                 file_data_size: guest_io_config.file_data_size,
+                used_slots: 0,
             },
             layout.guest_file_data.base,
         );

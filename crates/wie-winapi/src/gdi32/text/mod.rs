@@ -1082,10 +1082,7 @@ mod tests {
                 find_handles: Vec::new(),
                 host_file_mounts: Vec::new(),
                 virtual_files: Vec::new(),
-                open_files: foldhash::HashMap::default(),
-                dir_scans: foldhash::HashMap::default(),
                 file_locks: Vec::new(),
-                next_file_handle: crate::FileHandle::from(0),
                 next_resource_handle: crate::ResourceHandle::from(0),
                 resources: Vec::new(),
                 current_directory_wide: Vec::new(),
@@ -1096,7 +1093,6 @@ mod tests {
                 stdin_bytes: Vec::new(),
                 stdin_cursor: 0,
                 stdin_mode: GuestStdinMode::InjectOnly,
-                cached_streams: foldhash::HashMap::default(),
                 file_views: foldhash::HashMap::default(),
             },
             process: ProcessState {

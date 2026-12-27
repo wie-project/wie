@@ -18,6 +18,7 @@ use sha2::{Sha256, Sha384, Sha512};
 
 use crate::guest_memory::{write_u32, write_u64};
 use crate::kernel32::{low_u32, read_wide_string_from_cpu};
+use crate::state::{Answer, FreeHandler};
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
@@ -190,15 +191,6 @@ crate::soft_dispatch::soft_exports! {
     ("bcrypthashdata", handle_bcrypt_hash_data),
     ("bcryptopenalgorithmprovider", handle_bcrypt_open_algorithm_provider),
     ("bcryptsetproperty", handle_bcrypt_status_ok),
-    ("processprng", handle_process_prng),
-}
-
-/// Dispatch a `BCRYPT.dll` or `BCRYPTPRIMITIVES.dll` export by name.
-pub fn dispatch_bcrypt(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
 }
 
 fn fill_random(len: usize) -> Result<Vec<u8>> {
@@ -206,21 +198,36 @@ fn fill_random(len: usize) -> Result<Vec<u8>> {
     if len == 0 {
         return Ok(buf);
     }
-    let mut urandom = File::open("/dev/urandom")?;
+    static URANDOM: std::sync::OnceLock<File> = std::sync::OnceLock::new();
+    let mut urandom = match URANDOM.get() {
+        Some(urandom) => urandom,
+        None => {
+            let opened = File::open("/dev/urandom")?;
+            URANDOM.get_or_init(|| opened)
+        }
+    };
     urandom.read_exact(&mut buf)?;
     Ok(buf)
 }
 
 /// `BOOL ProcessPrng(PBYTE pbData, SIZE_T cbData)` (`bcryptprimitives.dll`)
-fn handle_process_prng(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let ptr = ctx.engine.read_rcx()?;
-    let len = usize::try_from(ctx.engine.read_rdx()?).unwrap_or(usize::MAX);
-    if ptr == 0 || len > MAX_CRYPTO_BUF {
-        return ctx.finish(0);
+fn process_prng(engine: &mut dyn wie_cpu::CpuEngine) -> Result<Answer> {
+    let ptr = engine.read_rcx()?;
+    let len = usize::try_from(engine.read_rdx()?).unwrap_or(usize::MAX);
+    let fits = ptr != 0 && len <= MAX_CRYPTO_BUF;
+    if fits {
+        engine.mem_write(ptr, &fill_random(len)?)?;
     }
-    let bytes = fill_random(len)?;
-    ctx.engine.mem_write(ptr, &bytes)?;
-    ctx.finish(1)
+    Ok(Answer {
+        value: u64::from(fits),
+        last_error: None,
+    })
+}
+
+/// The exports that need only guest memory (see [`FreeHandler`]).
+pub(crate) fn free_handler(name: &str) -> Option<FreeHandler> {
+    name.eq_ignore_ascii_case("ProcessPrng")
+        .then_some(process_prng as FreeHandler)
 }
 
 /// `NTSTATUS BCryptGenRandom(BCRYPT_ALG_HANDLE hAlgorithm, PUCHAR pbBuffer,

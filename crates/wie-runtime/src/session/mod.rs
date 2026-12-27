@@ -296,6 +296,7 @@ impl RuntimeSession {
         let mut queue = wie_winapi::lock_order::Ordered::wrap(
             scope,
             queue_arc.lock().unwrap_or_else(|e| e.into_inner()),
+            &queue_arc,
         );
         let tid = queue.queues.resolve_tid(hwnd, queue.primary_tid);
         // Direct push (the caller owns the full record shape) still owes
@@ -418,7 +419,7 @@ impl RuntimeSession {
             let file = winapi_state
                 .open_guest_file(handle)
                 .with_context(|| format!("unknown guest file handle {handle:#018x}"))?;
-            u64::try_from(file.bytes.len()).context("guest file size does not fit u64")
+            Ok(file.size())
         })
     }
 
@@ -431,7 +432,7 @@ impl RuntimeSession {
             let end = offset
                 .checked_add(len)
                 .context("guest file peek range overflow")?;
-            file.bytes
+            file.contents()?
                 .get(offset..end)
                 .map(<[u8]>::to_vec)
                 .with_context(|| {
@@ -448,11 +449,7 @@ impl RuntimeSession {
         self.process.with_winapi_ref(|winapi_state| {
             winapi_state
                 .open_guest_files()
-                .iter()
-                .filter_map(|(&handle, file)| {
-                    let size = u64::try_from(file.bytes.len()).ok()?;
-                    Some((handle, file.path.to_string(), size))
-                })
+                .map(|(handle, file)| (handle, file.path.to_string(), file.size()))
                 .collect()
         })
     }

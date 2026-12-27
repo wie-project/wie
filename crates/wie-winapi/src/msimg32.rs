@@ -211,14 +211,6 @@ crate::soft_dispatch::soft_exports! {
     ("transparentblt", handle_transparent_blt),
 }
 
-/// Dispatch an `MSIMG32.dll` export by name (case-insensitive).
-pub fn dispatch_msimg32(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
-}
-
 /// Handles `MSIMG32.dll!TransparentBlt` — color-keyed copy.
 ///
 /// `BOOL TransparentBlt(hdcDst, xDst, yDst, wDst, hDst, hdcSrc, xSrc, ySrc,

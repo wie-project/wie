@@ -70,14 +70,6 @@ crate::soft_dispatch::soft_exports! {
     ("kerberos", handle_status_no_logon_servers),
 }
 
-/// Dispatch an `MSV1_0.dll` or `KERBEROS.dll` export by name.
-pub fn dispatch_auth_packages(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
-}
-
 fn handle_dll_main(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(1)
 }

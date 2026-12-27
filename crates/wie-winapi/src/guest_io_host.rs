@@ -9,7 +9,7 @@
 
 use crate::WinApiState;
 use crate::guest_memory::write_u64;
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 /// Maximum simultaneously accelerated open files (must match guest helper).
 pub const GUEST_IO_MAX_SLOTS: usize = 128;
@@ -17,96 +17,54 @@ pub const GUEST_IO_MAX_SLOTS: usize = 128;
 /// Bytes per slot (must match guest helper).
 pub const GUEST_IO_SLOT_SIZE: usize = 40;
 
+/// `FILE_WRITE_DATA | FILE_APPEND_DATA`.
+const FILE_WRITE_ANY: u32 = 0x2 | 0x4;
+
 /// Slot flag: valid for guest fast path.
 pub const GUEST_IO_FLAG_VALID: u64 = 1;
 
-/// Publishes an open file into the guest handle table and file-data arena.
+/// Publishes an open file into the guest handle table.
 ///
-/// Looks up the file content inside `state` to avoid the caller having to clone
-/// the (potentially large) byte Vec across a borrow boundary.
+/// Only one nothing can be written through: the table's size is the file's as
+/// of the last host call on the handle, and a file that is being written, maybe
+/// by another process too, needs the real one.
 pub fn register_open_file(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
     handle: u64,
 ) -> Result<()> {
-    let lookup_start = crate::kernel32::file_stages::reg_lookup_start();
-    let Some(cfg) = state.file_io.guest_io.clone() else {
-        crate::kernel32::file_stages::reg_lookup_done(lookup_start);
+    let (Some(cfg), Some(file)) = (
+        &mut state.file_io.guest_io,
+        state.kernel.sync.file_mut(handle),
+    ) else {
         return Ok(());
     };
-
-    let size = match state.file_io.open_files.get(&handle) {
-        Some(f) if f.streaming => {
-            // Large host streams stay on the host path.
-            crate::kernel32::file_stages::reg_lookup_done(lookup_start);
-            return Ok(());
-        }
-        Some(f) => f.bytes.len(),
-        None => {
-            crate::kernel32::file_stages::reg_lookup_done(lookup_start);
-            return Ok(());
-        }
-    };
-
-    if size == 0 {
-        crate::kernel32::file_stages::reg_lookup_done(lookup_start);
+    if file.granted_access & FILE_WRITE_ANY != 0 {
         return Ok(());
     }
-
-    let size_u64 = u64::try_from(size).context("file size does not fit u64")?;
-    // No bytes are copied into the guest file arena. It used to hold a mirror of
-    // the file, which only the short-read branch of the guest ReadFile helper
-    // could ever serve (`cmp r8d, 64` -> `jae` host fallback for anything
-    // larger), and that branch is no longer reachable: `guest_io_rewire` never
-    // rewires ReadFile. Measured before removing it, straight off the profile line
-    // `readfile_mirror calls=3872 mirrored=232 (6.0%)`: 3 640 of 3 872 calls
-    // (94.0 %) were on handles with **no** mirror, and the 232 that did own one
-    // crossed into the host anyway. Under `WIE_GUEST_IO=all` those counters came
-    // back byte-identical (`calls=3872 mirrored=232 mirrored_bytes=8083968
-    // host_bytes=28876800` in both arms), i.e. zero reads were served from the
-    // arena even in the configuration built to use it. The copy cost 5 199.62 us
-    // per call over 3 calls (first-touch page faults, not memcpy) for bytes
-    // nothing read.
-    crate::kernel32::file_stages::reg_lookup_done(lookup_start);
-
-    let slot_index =
-        crate::kernel32::file_stages::timed_reg_slot_scan(|| -> Result<Option<usize>> {
-            for i in 0..GUEST_IO_MAX_SLOTS {
-                let Some(slot_va) = slot_va_at(cfg.table_va, i) else {
-                    continue;
-                };
-                let mut handle_bytes = [0_u8; 8];
-                engine.mem_read(slot_va, &mut handle_bytes)?;
-                let existing = u64::from_le_bytes(handle_bytes);
-                if existing == 0 || existing == handle {
-                    return Ok(Some(i));
-                }
-            }
-            Ok(None)
-        })?;
-    let Some(i) = slot_index else {
+    let size = file.size();
+    if size == 0 {
+        return Ok(());
+    }
+    let slot = cfg.used_slots.trailing_ones();
+    let Some(slot_va) = usize::try_from(slot)
+        .ok()
+        .filter(|&slot| slot < GUEST_IO_MAX_SLOTS)
+        .and_then(|slot| slot_va_at(cfg.table_va, slot))
+    else {
         tracing::debug!(handle, "guest I/O handle table full; host path only");
         return Ok(());
     };
-
-    crate::kernel32::file_stages::timed_reg_slot_store(|| -> Result<()> {
-        let Some(slot_va) = slot_va_at(cfg.table_va, i) else {
-            return Ok(());
-        };
-        write_u64(engine, slot_va, handle)?;
-        // +8 is the data pointer the (now unreachable) short-read branch would
-        // load with `mov rsi, [rbp+8]`. Written as 0 rather than left stale, so
-        // a slot can never point at arena memory that holds no file any more.
-        write_u64(engine, slot_va.wrapping_add(8), 0)?;
-        write_u64(engine, slot_va.wrapping_add(16), size_u64)?;
-        write_u64(engine, slot_va.wrapping_add(24), 0)?;
-        write_u64(engine, slot_va.wrapping_add(32), GUEST_IO_FLAG_VALID)?;
-
-        if let Some(file) = state.file_io.open_files.get_mut(&handle) {
-            file.guest_slot_index = Some(u32::try_from(i).unwrap_or(u32::MAX));
-        }
-        Ok(())
-    })
+    // The unused data pointer at +8 is 0.
+    let fields = [handle, 0, size, file.cursor, GUEST_IO_FLAG_VALID];
+    let mut bytes = [0_u8; GUEST_IO_SLOT_SIZE];
+    for (to, field) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
+        *to = field.to_le_bytes();
+    }
+    engine.mem_write(slot_va, &bytes)?;
+    cfg.used_slots |= 1 << slot;
+    file.guest_slot_index = Some(slot);
+    Ok(())
 }
 
 /// Clears a handle from the guest table.
@@ -115,25 +73,26 @@ pub fn unregister_open_file(
     state: &mut WinApiState,
     handle: u64,
 ) -> Result<()> {
-    let Some(cfg) = state.file_io.guest_io.as_ref() else {
+    let (Some(cfg), Some(slot)) = (
+        &mut state.file_io.guest_io,
+        state
+            .kernel
+            .sync
+            .file_mut(handle)
+            .and_then(|file| file.guest_slot_index.take()),
+    ) else {
         return Ok(());
     };
-    let table_va = cfg.table_va;
-    for i in 0..GUEST_IO_MAX_SLOTS {
-        let Some(slot_va) = slot_va_at(table_va, i) else {
-            continue;
-        };
-        let mut handle_bytes = [0_u8; 8];
-        engine.mem_read(slot_va, &mut handle_bytes)?;
-        if u64::from_le_bytes(handle_bytes) == handle {
-            engine.mem_write(slot_va, &[0_u8; GUEST_IO_SLOT_SIZE])?;
-            break;
-        }
-    }
-    if let Some(file) = state.file_io.open_files.get_mut(&handle) {
-        file.guest_slot_index = None;
-    }
-    Ok(())
+    cfg.used_slots &= !(1 << slot);
+    let Some(slot_va) = usize::try_from(slot)
+        .ok()
+        .and_then(|slot| slot_va_at(cfg.table_va, slot))
+    else {
+        return Ok(());
+    };
+    engine
+        .mem_write(slot_va, &[0_u8; GUEST_IO_SLOT_SIZE])
+        .map_err(Into::into)
 }
 
 /// Publishes only the size of `handle` into the guest table. For a sibling
@@ -144,7 +103,7 @@ pub fn sync_slot_size_from_host(
     state: &WinApiState,
     handle: u64,
 ) -> Result<()> {
-    let Some(file) = state.file_io.open_files.get(&handle) else {
+    let Some(file) = state.kernel.sync.file(handle) else {
         return Ok(());
     };
     let (Some(slot_i), Some(cfg)) = (file.guest_slot_index, state.file_io.guest_io.as_ref()) else {
@@ -170,7 +129,7 @@ pub fn sync_slot_from_host(
     state: &mut WinApiState,
     handle: u64,
 ) -> Result<()> {
-    let Some(file) = state.file_io.open_files.get_mut(&handle) else {
+    let Some(file) = state.kernel.sync.file_mut(handle) else {
         return Ok(());
     };
     let Some(slot_i) = file.guest_slot_index else {
@@ -185,8 +144,7 @@ pub fn sync_slot_from_host(
     let Some(slot_va) = slot_va_at(cfg.table_va, slot_usize) else {
         return Ok(());
     };
-    let size = u64::try_from(file.bytes.len()).unwrap_or(0);
-    write_u64(engine, slot_va.wrapping_add(16), size)?;
+    write_u64(engine, slot_va.wrapping_add(16), file.size())?;
     write_u64(engine, slot_va.wrapping_add(24), file.cursor)?;
     Ok(())
 }
@@ -203,12 +161,10 @@ pub fn sync_host_cursor_from_guest(
     state: &mut WinApiState,
     handle: u64,
 ) -> Result<()> {
-    let lookup_start = crate::kernel32::file_stages::reg_lookup_start();
-    let Some(cfg) = state.file_io.guest_io.clone() else {
-        crate::kernel32::file_stages::reg_lookup_done(lookup_start);
+    let Some(cfg) = state.file_io.guest_io.as_ref() else {
         return Ok(());
     };
-    let Some(file) = state.file_io.open_files.get_mut(&handle) else {
+    let Some(file) = state.kernel.sync.file_mut(handle) else {
         return Ok(());
     };
     let Some(slot_i) = file.guest_slot_index else {

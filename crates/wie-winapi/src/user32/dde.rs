@@ -814,30 +814,51 @@ pub fn handle_get_last_error(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 
 /// Soft dispatch for the `DDEML` exports (`DispatchDde*` names live here so
 /// `user32/mod.rs` stays a table of arms).
+pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandler> {
+    let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
+        "ddeclienttransaction" => handle_client_transaction,
+
+        "ddecmpstringhandles" => handle_cmp_string_handles,
+
+        "ddeconnect" => handle_connect,
+
+        "ddecreatedatahandle" => handle_create_data_handle,
+
+        "ddecreatestringhandlea" => handle_create_string_handle_a,
+
+        "ddecreatestringhandlew" => handle_create_string_handle_w,
+
+        "ddedisconnect" => handle_disconnect,
+
+        "ddefreedatahandle" => handle_free_data_handle,
+
+        "ddefreestringhandle" => handle_free_string_handle,
+
+        "ddegetlasterror" => handle_get_last_error,
+
+        "ddeinitializea" => handle_initialize_a,
+
+        "ddeinitializew" => handle_initialize_w,
+
+        "ddenameservice" => handle_name_service,
+
+        "ddequerystringa" => handle_query_string_a,
+
+        "ddequerystringw" => handle_query_string_w,
+
+        "ddeuninitialize" => handle_uninitialize,
+
+        _ => return None,
+    };
+    Some(handler)
+}
+
+#[cfg(test)]
 pub(crate) fn dispatch_dde(
     ctx: &mut HandlerContext<'_>,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let result = match name.to_ascii_lowercase().as_str() {
-        "ddeclienttransaction" => handle_client_transaction(ctx)?,
-        "ddecmpstringhandles" => handle_cmp_string_handles(ctx)?,
-        "ddeconnect" => handle_connect(ctx)?,
-        "ddecreatedatahandle" => handle_create_data_handle(ctx)?,
-        "ddecreatestringhandlea" => handle_create_string_handle_a(ctx)?,
-        "ddecreatestringhandlew" => handle_create_string_handle_w(ctx)?,
-        "ddedisconnect" => handle_disconnect(ctx)?,
-        "ddefreedatahandle" => handle_free_data_handle(ctx)?,
-        "ddefreestringhandle" => handle_free_string_handle(ctx)?,
-        "ddegetlasterror" => handle_get_last_error(ctx)?,
-        "ddeinitializea" => handle_initialize_a(ctx)?,
-        "ddeinitializew" => handle_initialize_w(ctx)?,
-        "ddenameservice" => handle_name_service(ctx)?,
-        "ddequerystringa" => handle_query_string_a(ctx)?,
-        "ddequerystringw" => handle_query_string_w(ctx)?,
-        "ddeuninitialize" => handle_uninitialize(ctx)?,
-        _ => return Ok(None),
-    };
-    Ok(Some(result))
+    crate::soft_dispatch::run(ctx, soft_handler(name))
 }
 
 #[cfg(test)]

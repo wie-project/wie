@@ -511,6 +511,7 @@ crate::soft_dispatch::soft_exports! {
 
 /// Dispatch a `WINMM.dll` export by name (case-insensitive) — the string
 /// path for APIs beyond the dense `timeGetTime` row.
+#[cfg(test)]
 pub fn dispatch_winmm_extra(
     ctx: &mut HandlerContext<'_>,
     name: &str,

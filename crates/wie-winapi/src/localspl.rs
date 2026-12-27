@@ -277,14 +277,6 @@ crate::soft_dispatch::soft_exports! {
     ("splxcvdata", handle_spl_xcv_data),
 }
 
-/// Dispatch a `localspl.dll` export by name (case-insensitive).
-pub fn dispatch_localspl(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
-}
-
 // ── Shared helpers ────────────────────────────────────────────────────────────
 
 /// Case-folded table key: form, port, monitor, key and value names are all

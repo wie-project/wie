@@ -76,7 +76,7 @@ impl MmapArenaBackend {
     }
 
     /// MEM_DECOMMIT: zero host bytes, keep mapping.
-    pub(super) fn discard_range(&mut self, address: u64, size: usize) -> Result<(), CpuError> {
+    pub(super) fn discard_range(&self, address: u64, size: usize) -> Result<(), CpuError> {
         self.arenas.discard_range(address, size)
     }
 

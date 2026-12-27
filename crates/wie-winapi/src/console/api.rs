@@ -822,31 +822,6 @@ pub fn handle_get_number_of_console_mouse_buttons(
     ret_bool_true(cx.engine, "GetNumberOfConsoleMouseButtons")
 }
 
-/// Dispatch console APIs that are cold enough not to warrant a dense id.
-pub fn dispatch_console_extra(
-    cx: &mut ConsoleCall<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    let result = match name {
-        "getconsolecp" => handle_get_console_cp(cx)?,
-        "getconsoleoutputcp" => handle_get_console_output_cp(cx)?,
-        "setconsolecp" => handle_set_console_cp(cx)?,
-        "setconsoleoutputcp" => handle_set_console_output_cp(cx)?,
-        "setconsoletitlew" => handle_set_console_title_w(cx)?,
-        "setconsoletitlea" => handle_set_console_title_a(cx)?,
-        "getconsoletitlew" => handle_get_console_title_w(cx)?,
-        "getconsoletitlea" => handle_get_console_title_a(cx)?,
-        "allocconsole" => handle_alloc_console(cx)?,
-        "freeconsole" => handle_free_console(cx)?,
-        "attachconsole" => handle_attach_console(cx)?,
-        "getconsolewindow" => handle_get_console_window(cx)?,
-        "getlargestconsolewindowsize" => handle_get_largest_console_window_size(cx)?,
-        "getnumberofconsolemousebuttons" => handle_get_number_of_console_mouse_buttons(cx)?,
-        _ => return Ok(None),
-    };
-    Ok(Some(result))
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {

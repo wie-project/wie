@@ -15,7 +15,6 @@
 //! Reachability rather than per-edge counts keeps import cycles unloadable.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -26,8 +25,7 @@ use crate::dll_loader::{
     StaticDllMain, crt_alias_target, normalize_dll_name,
 };
 use crate::kernel32::{
-    EnterCsResult, leave_critical_section_guest, lock_acquired, park_on_lock,
-    try_enter_critical_section_guest, write_critical_section_unlocked,
+    enter_critical_section_or_park, leave_critical_section_guest, write_critical_section_unlocked,
 };
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
@@ -253,23 +251,13 @@ pub(crate) fn disable_thread_calls(state: &mut WinApiState, value: u64) -> bool 
 /// handler parks and is run again, so call this before any side effect.
 pub(crate) fn acquire_loader_lock(ctx: &mut HandlerContext<'_>) -> Result<()> {
     let loader_guard = loader_lock_va(ctx.engine, ctx.state)?;
-    let tid = ctx.state.kernel.threads.current_tid();
-    match try_enter_critical_section_guest(ctx.engine, loader_guard, tid)? {
-        EnterCsResult::Acquired => {
-            lock_acquired(ctx.state, tid);
-            Ok(())
-        }
-        EnterCsResult::NeedPark => Err(park_on_lock(ctx.engine, ctx.state, tid, loader_guard)),
-    }
+    enter_critical_section_or_park(ctx.engine, ctx.state, loader_guard)
 }
 
 /// Give back one hold of the loader lock.
 fn release_loader_lock(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<()> {
     let loader_guard = loader_lock_va(engine, state)?;
-    let tid = state.kernel.threads.current_tid();
-    if leave_critical_section_guest(engine, loader_guard, tid)? {
-        state.kernel.sync.cs_waiters.notify_one(loader_guard);
-    }
+    let _unlocked = leave_critical_section_guest(engine, state, loader_guard)?;
     Ok(())
 }
 
@@ -695,15 +683,7 @@ pub fn process_exiting(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> R
 pub(crate) fn handle_process_detach(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let tid = ctx.state.kernel.threads.current_tid();
     let waited = ctx.state.kernel.sync.claim_exit(tid);
-    if ctx
-        .state
-        .kernel
-        .sync
-        .guest_running()
-        .load(Ordering::Acquire)
-        > 0
-        && waited < STOP_TIMEOUT
-    {
+    if ctx.state.kernel.sync.quantum_gate.running() > 0 && waited < STOP_TIMEOUT {
         // Tell every engine to leave guest code, then run again once the quanta
         // in flight have ended. Raising the signal is what makes that "once"
         // soon: without it this wait only ends when a peer's quantum does, i.e.

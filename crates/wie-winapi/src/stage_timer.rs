@@ -35,14 +35,6 @@ impl Stage {
         let _time = self.ns.fetch_add(elapsed, Ordering::Relaxed);
     }
 
-    /// Record one completed call whose elapsed time the caller measured itself.
-    ///
-    /// For a stage that is a *region* of a handler (with early returns inside)
-    /// rather than a closure call.
-    pub(crate) fn record_since(&self, start: Instant) {
-        self.record(start);
-    }
-
     /// `(calls, ns)`.
     pub(crate) fn read(&self) -> (u64, u128) {
         (
@@ -56,35 +48,6 @@ impl Stage {
     pub(crate) fn reset(&self) {
         self.calls.store(0, Ordering::Relaxed);
         self.ns.store(0, Ordering::Relaxed);
-    }
-}
-
-/// A bare counter for questions that are about *how often*, not how long.
-///
-/// `Stage` always accumulates nanoseconds; asking "were these reads served from
-/// the mirrored arena or from the host path" wants counts and byte totals, and a
-/// duration there would be noise around zero.
-#[derive(Debug, Default)]
-pub(crate) struct Counter(AtomicU64);
-
-impl Counter {
-    #[must_use]
-    pub(crate) const fn new() -> Self {
-        Self(AtomicU64::new(0))
-    }
-
-    pub(crate) fn add(&self, ticks: u64) {
-        let _previous = self.0.fetch_add(ticks, Ordering::Relaxed);
-    }
-
-    pub(crate) fn get(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-
-    /// Zero the counter — tests only.
-    #[cfg(all(test, debug_assertions))]
-    pub(crate) fn reset(&self) {
-        self.0.store(0, Ordering::Relaxed);
     }
 }
 

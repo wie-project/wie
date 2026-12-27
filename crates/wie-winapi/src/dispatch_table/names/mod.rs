@@ -433,7 +433,9 @@ pub fn resolve_ordinal_export(library: &str, ordinal: u16) -> Option<&'static st
 
 pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
     let library = builtin_export_library(library, name);
-    if resolve_winapi_id(library, name).is_some() {
+    if resolve_winapi_id(library, name).is_some()
+        || super::find_free_handler(library, name).is_some()
+    {
         return true;
     }
     let n = name.to_ascii_lowercase();

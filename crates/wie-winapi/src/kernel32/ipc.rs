@@ -22,8 +22,7 @@ use super::{
 };
 use crate::guest_string::read_arg_string;
 use crate::ipc::{
-    BlockedPipeIo, DEFAULT_PIPE_CAPACITY, PipeDirection, PipeEnd, PipeObject, PipeRead,
-    SharedSection,
+    BlockedPipeIo, DEFAULT_PIPE_CAPACITY, PipeDirection, PipeObject, PipeRead, SharedSection,
 };
 use crate::pthread::PtPark;
 
@@ -106,15 +105,16 @@ pub fn handle_create_pipe(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 
     let state = &mut *ctx.state;
     let read_handle = state
-        .ipc()
+        .kernel
+        .sync
         .open_pipe_end(std::sync::Arc::clone(&pipe), PipeDirection::Read);
     let write_handle = state
-        .ipc()
+        .kernel
+        .sync
         .open_pipe_end(std::sync::Arc::clone(&pipe), PipeDirection::Write);
     if inherit {
-        let ipc = state.ipc();
-        ipc.set_inheritable(read_handle, true);
-        ipc.set_inheritable(write_handle, true);
+        state.kernel.sync.set_inheritable(read_handle, true);
+        state.kernel.sync.set_inheritable(write_handle, true);
     }
 
     let engine = &mut *ctx.engine;
@@ -136,20 +136,8 @@ fn is_known_handle(state: &mut crate::WinApiState, handle: u64) -> bool {
     ) {
         return true;
     }
-    if state.ipc().is_pipe_handle(handle) || state.ipc().section(handle).is_some() {
-        return true;
-    }
-    // Named pipes, completion ports, threadpool objects and jobs live in the
-    // OS-floor tables, not the kernel object table.
-    if crate::kernel32::os_floor::is_guest_handle(state, handle) {
-        return true;
-    }
-    state.file_io.open_files.contains_key(&handle)
-        || state
-            .kernel
-            .sync
-            .objects
-            .contains_key(&crate::KernelHandle::from(handle))
+    state.kernel.sync.object(handle).is_some()
+        || crate::kernel32::os_floor::is_guest_handle(state, handle)
 }
 
 /// Handles `KERNEL32.dll!SetHandleInformation`.
@@ -181,7 +169,7 @@ pub fn handle_set_handle_information(ctx: &mut HandlerContext<'_>) -> Result<Win
     }
     if (mask & HANDLE_FLAG_INHERIT) != 0 {
         let inherit = (flags & HANDLE_FLAG_INHERIT) != 0;
-        state.ipc().set_inheritable(handle, inherit);
+        state.kernel.sync.set_inheritable(handle, inherit);
     }
     // HANDLE_FLAG_PROTECT_FROM_CLOSE is accepted: WIE never closes a handle the
     // guest did not ask it to close.
@@ -203,7 +191,7 @@ pub fn handle_get_handle_information(ctx: &mut HandlerContext<'_>) -> Result<Win
         state.process.last_error = ERROR_INVALID_HANDLE;
         return ret_u64(engine, 0, "GetHandleInformation");
     }
-    let inherit = state.ipc().is_inheritable(handle);
+    let inherit = state.kernel.sync.is_inheritable(handle);
     if flags_out != 0 {
         write_guest_u32(engine, flags_out, u32::from(inherit))?;
     }
@@ -249,7 +237,7 @@ fn create_event(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandle
         }
     };
     if inherit {
-        state.ipc().set_inheritable(handle, true);
+        state.kernel.sync.set_inheritable(handle, true);
     }
     state.process.last_error = if already_existed {
         ERROR_ALREADY_EXISTS
@@ -331,7 +319,7 @@ fn create_mutex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandle
         }
     };
     if inherit {
-        state.ipc().set_inheritable(handle, true);
+        state.kernel.sync.set_inheritable(handle, true);
     }
     state.process.last_error = if already_existed {
         ERROR_ALREADY_EXISTS
@@ -412,7 +400,7 @@ fn create_semaphore(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
         }
     };
     if inherit {
-        state.ipc().set_inheritable(handle, true);
+        state.kernel.sync.set_inheritable(handle, true);
     }
     state.process.last_error = if already_existed {
         ERROR_ALREADY_EXISTS
@@ -513,7 +501,8 @@ pub(crate) fn create_named_section_mapping(
             return ret_u64(engine, 0, "CreateFileMapping");
         };
         let handle = state
-            .ipc()
+            .kernel
+            .sync
             .open_section(std::sync::Arc::new(section), access);
         state.process.last_error = 0;
         tracing::debug!(
@@ -540,7 +529,7 @@ pub(crate) fn create_named_section_mapping(
         tracing::warn!(%name, size = request, "CreateFileMappingW: section pages refused");
         return ret_u64(engine, 0, "CreateFileMapping");
     };
-    let handle = state.ipc().open_section(section, access);
+    let handle = state.kernel.sync.open_section(section, access);
     state.process.last_error = if already_existed {
         ERROR_ALREADY_EXISTS
     } else {
@@ -573,7 +562,7 @@ fn open_file_mapping(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiH
         .ok()
         .filter(|access| *access != 0)
         .unwrap_or(crate::ipc::SECTION_ALL_ACCESS);
-    let handle = state.ipc().open_section(section, access);
+    let handle = state.kernel.sync.open_section(section, access);
     state.process.last_error = 0;
     ret_u64(engine, handle, "OpenFileMapping")
 }
@@ -609,7 +598,7 @@ pub(crate) fn try_map_section_view(
     offset: u64,
     num_bytes: u64,
 ) -> Result<Option<u64>> {
-    let Some(section) = state.ipc().section(mapping_handle) else {
+    let Some(section) = state.kernel.sync.section(mapping_handle) else {
         return Ok(None);
     };
     let section_size = section.size();
@@ -737,7 +726,7 @@ pub(crate) fn handle_anonymous_pipe_read(
         return ret_u64(&mut *ctx.engine, 0, "ReadFile");
     }
     let state = &mut *ctx.state;
-    let Some(end) = state.ipc().pipe_end(handle) else {
+    let Some(end) = state.kernel.sync.pipe_end(handle).cloned() else {
         state.process.last_error = ERROR_INVALID_HANDLE;
         return ret_u64(&mut *ctx.engine, 0, "ReadFile");
     };
@@ -799,7 +788,7 @@ pub(crate) fn handle_anonymous_pipe_write(
             .context("failed to read pipe write buffer")?;
     }
     let state = &mut *ctx.state;
-    let Some(end) = state.ipc().pipe_end(handle) else {
+    let Some(end) = state.kernel.sync.pipe_end(handle).cloned() else {
         state.process.last_error = ERROR_INVALID_HANDLE;
         return ret_u64(&mut *ctx.engine, 0, "WriteFile");
     };
@@ -828,42 +817,12 @@ pub(crate) fn handle_anonymous_pipe_write(
     }
 }
 
-/// `CloseHandle` on an anonymous pipe end.
-pub(crate) fn close_anonymous_pipe(state: &mut crate::WinApiState, handle: u64) -> Option<PipeEnd> {
-    state.ipc().close_pipe_end(handle)
-}
-
 /// The section a handle names, for handlers that need it without the view.
 pub(crate) fn section_for_handle(
     state: &mut crate::WinApiState,
     handle: u64,
 ) -> Option<std::sync::Arc<SharedSection>> {
-    state.ipc().section(handle)
-}
-
-/// The inherited-handle list a parent passes to `CreateProcessA/W`.
-///
-/// Empty unless the caller requested `bInheritHandles`, and then only the
-/// objects this session marked `HANDLE_FLAG_INHERIT`. Two tables answer,
-/// because the objects live in two: `IpcState` owns anonymous pipe ends,
-/// sections, events and semaphores, and the OS floor owns named-pipe ends — the
-/// class a multi-process guest actually passes (a Mojo channel handle).
-pub(crate) fn inherited_handles(
-    state: &mut crate::WinApiState,
-) -> Vec<crate::ipc::InheritedHandle> {
-    let (mut handles, inheritable) = match state
-        .dll_states
-        .get::<crate::ipc::IpcState>(crate::state::DllId::Ipc)
-    {
-        Some(ipc) => (
-            ipc.inherited_handles(&state.kernel.sync),
-            ipc.inheritable.clone(),
-        ),
-        None => (Vec::new(), foldhash::HashSet::default()),
-    };
-    handles.extend(state.os_floor().inheritable_pipe_ends(&inheritable));
-    handles.sort_by_key(crate::ipc::InheritedHandle::handle);
-    handles
+    state.kernel.sync.section(handle)
 }
 
 /// `STARTF_USESTDHANDLES` — `STARTUPINFO` std handles are real handles.
@@ -907,7 +866,7 @@ pub(crate) fn startup_info_stdio(
 #[derive(Debug, Clone, Default)]
 pub struct InheritedSpawnState {
     /// Objects the child re-registers under the parent's handle values.
-    pub handles: Vec<crate::ipc::InheritedHandle>,
+    pub handles: Vec<crate::handle_table::InheritedHandle>,
     /// The child's std handles and CRT files.
     pub stdio: crate::ipc::SpawnStdio,
 }
@@ -931,9 +890,9 @@ impl InheritedSpawnState {
         if !inherit_handles {
             return Ok(Self::default());
         }
-        let mut handles = inherited_handles(state);
+        let mut handles = state.kernel.sync.inherited_handles();
         if let Some(listed) = handle_list {
-            handles.retain(|handle| listed.contains(&handle.handle()));
+            handles.retain(|handle| listed.contains(&handle.handle));
         }
         Ok(Self {
             handles,

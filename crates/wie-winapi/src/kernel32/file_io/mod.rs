@@ -20,9 +20,6 @@ use crate::guest_layout::{
 use crate::guest_memory::with_typed_write;
 use crate::win64_args::arg;
 
-/// `CreateFileW` flag that lets a directory be opened as a handle.
-const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-
 pub use dir::*;
 pub use open::*;
 pub use path::*;
@@ -59,8 +56,10 @@ pub fn handle_get_file_type(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         // deciding whether the handle can be seeked: answering UNKNOWN sends
         // Chromium's channel setup down a `GetFileInformationByHandle` probe
         // that a pipe cannot satisfy.
-        _ if crate::kernel32::os_floor::is_pipe_handle(state, handle)
-            || state.ipc().is_pipe_handle(handle) =>
+        _ if matches!(
+            state.kernel.sync.object(handle),
+            Some(crate::KernelObject::PipeEnd(_) | crate::KernelObject::NamedPipe(_))
+        ) =>
         {
             state.process.last_error = 0;
             FILE_TYPE_PIPE
@@ -73,89 +72,63 @@ pub fn handle_get_file_type(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 }
 /// Handles `KERNEL32.dll!GetFileAttributesA`.
 pub fn handle_get_file_attributes_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let path_va = engine
-        .read_rcx()
-        .context("failed to read RCX for GetFileAttributesA")?;
-
-    let path = read_ansi_string_from_cpu(engine, path_va, 1024)?;
-    let cwd = state.file_io.cwd_utf8();
-    // An empty name never resolves (kernelbase fails it in
-    // `RtlDosPathNameToNtPathName_U`); it must not become the working
-    // directory, or wx's `wxDir::Exists("")` holds and Audacity enumerates `\*.*`.
-    if path.is_empty() {
-        state.process.last_error = ERROR_PATH_NOT_FOUND;
-        return ctx.finish(INVALID_FILE_ATTRIBUTES);
-    }
-    let full_path = resolve_full_windows_path(&cwd, &path);
-    let return_value = file_attributes_for_path(state, &full_path);
-    if return_value == INVALID_FILE_ATTRIBUTES {
-        state.process.last_error = ERROR_FILE_NOT_FOUND;
-    } else {
-        state.process.last_error = 0;
-    }
-
-    ctx.finish(return_value)
+    get_file_attributes(ctx, false)
 }
 /// Handles `KERNEL32.dll!GetFileAttributesW`.
 pub fn handle_get_file_attributes_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let path_va = engine
-        .read_rcx()
-        .context("failed to read RCX for GetFileAttributesW")?;
-
-    let path = read_wide_string_from_cpu(engine, path_va, 1024)?;
-    let cwd = state.file_io.cwd_utf8();
-    // Empty names fail; see GetFileAttributesA.
-    if path.is_empty() {
-        state.process.last_error = ERROR_PATH_NOT_FOUND;
+    get_file_attributes(ctx, true)
+}
+fn get_file_attributes(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+    let path_va = ctx.engine.read_rcx()?;
+    let Some(full_path) = read_full_path(ctx, path_va, wide)? else {
         return ctx.finish(INVALID_FILE_ATTRIBUTES);
-    }
-    let full_path = resolve_full_windows_path(&cwd, &path);
-    let return_value = file_attributes_for_path(state, &full_path);
-    if return_value == INVALID_FILE_ATTRIBUTES {
-        state.process.last_error = ERROR_FILE_NOT_FOUND;
-    } else {
-        state.process.last_error = 0;
-    }
+    };
+    let paths = crate::vfs::ResolveCtx::of(ctx.state);
+    ctx.unlocked(
+        move |_| attributes_of_path(&paths, &full_path),
+        |ctx, attributes| {
+            ctx.state.process.last_error = if attributes == INVALID_FILE_ATTRIBUTES {
+                ERROR_FILE_NOT_FOUND
+            } else {
+                0
+            };
+            ctx.finish(attributes)
+        },
+    )
+}
 
-    ctx.finish(return_value)
+/// Read a path argument and make it absolute. `None`, with the last error set,
+/// for an empty one.
+///
+/// An empty name never resolves (kernelbase fails it in
+/// `RtlDosPathNameToNtPathName_U`); it must not become the working directory, or
+/// wx's `wxDir::Exists("")` holds and Audacity enumerates `\*.*`.
+pub(crate) fn read_full_path(
+    ctx: &mut HandlerContext<'_>,
+    path_va: u64,
+    wide: bool,
+) -> Result<Option<String>> {
+    let path = if wide {
+        read_wide_string_from_cpu(ctx.engine, path_va, 1024)?
+    } else {
+        read_ansi_string_from_cpu(ctx.engine, path_va, 1024)?
+    };
+    if path.is_empty() {
+        ctx.state.process.last_error = ERROR_PATH_NOT_FOUND;
+        return Ok(None);
+    }
+    let cwd = ctx.state.file_io.cwd_utf8();
+    Ok(Some(resolve_full_windows_path(&cwd, &path)))
 }
 /// Handles `KERNEL32.dll!FindFirstFileW`.
 pub fn handle_find_first_file_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let pattern_va = engine
-        .read_rcx()
-        .context("failed to read RCX for FindFirstFileW")?;
-
-    let find_data_va = engine
-        .read_rdx()
-        .context("failed to read RDX for FindFirstFileW")?;
-
-    let pattern = read_wide_string_from_cpu(engine, pattern_va, 1024)?;
-    let return_value = finish_find_first(engine, state, &pattern, find_data_va, true)?;
-
-    ctx.finish(return_value)
+    let find_data_va = ctx.engine.read_rdx()?;
+    find_first(ctx, find_data_va, true)
 }
 /// Handles `KERNEL32.dll!FindFirstFileA`.
 pub fn handle_find_first_file_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let pattern_va = engine
-        .read_rcx()
-        .context("failed to read RCX for FindFirstFileA")?;
-
-    let find_data_va = engine
-        .read_rdx()
-        .context("failed to read RDX for FindFirstFileA")?;
-
-    let pattern = read_ansi_string_from_cpu(engine, pattern_va, 1024)?;
-    let return_value = finish_find_first(engine, state, &pattern, find_data_va, false)?;
-
-    ctx.finish(return_value)
+    let find_data_va = ctx.engine.read_rdx()?;
+    find_first(ctx, find_data_va, false)
 }
 /// Handles `KERNEL32.dll!FindNextFileW`.
 pub fn handle_find_next_file_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -259,17 +232,39 @@ fn create_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandler
         return crate::kernel32::os_floor::handle_create_pipe_client(ctx, &file_name);
     }
 
-    let return_value = finish_create_file(
-        ctx.engine,
-        &mut *ctx.state,
-        &file_name,
+    let opened = Opened {
+        file_name,
         desired_access,
         creation_disposition,
         flags_and_attributes,
         api,
+    };
+    let request = OpenRequest::new(
+        ctx.state,
+        &opened.file_name,
+        desired_access,
+        creation_disposition,
+        flags_and_attributes,
     );
+    match request {
+        Ok(request) => ctx.unlocked(
+            move |_| (request.open_on_host(), request),
+            move |ctx, (found, request)| {
+                let outcome = found.and_then(|found| request.finish(ctx.state, found));
+                finish_create_file(ctx, &opened, outcome)
+            },
+        ),
+        Err(error) => finish_create_file(ctx, &opened, Err(error)),
+    }
+}
 
-    ctx.finish(return_value)
+/// What a `CreateFile*` call asked for.
+struct Opened {
+    file_name: String,
+    desired_access: u64,
+    creation_disposition: u64,
+    flags_and_attributes: u32,
+    api: &'static str,
 }
 /// Handles `KERNEL32.dll!CreateFileW`.
 pub fn handle_create_file_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -279,79 +274,57 @@ pub fn handle_create_file_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 pub fn handle_create_file_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     create_file(ctx, false)
 }
+/// What closing a file or directory handle does while the handle still exists.
+pub(crate) fn before_close(
+    mut engine: Option<&mut dyn wie_cpu::CpuEngine>,
+    state: &mut WinApiState,
+    handle: u64,
+) {
+    if let Some(engine) = engine.as_deref_mut() {
+        let _ = crate::guest_io_host::unregister_open_file(engine, state, handle).ok();
+    }
+    if let Some(open_file) = find_open_file(state, handle) {
+        let path = open_file.path.clone();
+        sync_open_bytes_to_virtual(state, &path, handle);
+    }
+    // An overlapped `ReadDirectoryChangesW` still in flight completes with
+    // `ERROR_OPERATION_ABORTED`, so a thread blocked in
+    // `GetQueuedCompletionStatus` sees the close instead of hanging.
+    if let Some(engine) = engine {
+        crate::kernel32::os_floor::abort_pending_read(engine, state, handle);
+    }
+}
+
+/// What it does after the handle is gone.
+pub(crate) fn after_close(state: &mut WinApiState, closed: &OpenGuestFile) {
+    if let Some(watch) = &closed.watch {
+        watch.deactivate();
+    }
+    // A lock dies with the handle it was taken through.
+    state
+        .file_io
+        .file_locks
+        .retain(|held| held.handle != closed.handle);
+    if closed.delete_on_close {
+        // The delete sets last-error; the caller has its own.
+        let last_error = state.process.last_error;
+        let _ = finish_delete_on_close(state, &closed.path, closed.is_directory());
+        state.process.last_error = last_error;
+    }
+}
+
 /// Handles `KERNEL32.dll!CloseHandle`.
 pub fn handle_close_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let handle = engine
-        .read_rcx()
-        .context("failed to read RCX for CloseHandle")?;
-
-    let return_value = if handle == 0 || handle == INVALID_HANDLE_VALUE {
-        state.process.last_error = ERROR_INVALID_HANDLE;
-        0
-    } else if crate::kernel32::ipc::close_anonymous_pipe(state, handle).is_some() {
-        // A `CreatePipe` end: closing it tells the shared ring which side went
-        // away, so the peer's next read is EOF (or its write is broken pipe).
-        state.process.last_error = 0;
-        1
-    } else if crate::kernel32::os_floor::is_pipe_handle(state, handle) {
-        return crate::kernel32::os_floor::handle_pipe_close(ctx, handle);
-    } else if is_open_file_handle(state, handle) {
-        // `FILE_FLAG_DELETE_ON_CLOSE` is resolved after the last write is
-        // persisted, or the write-back would recreate the file we just unlinked.
-        let close_path = find_open_file(state, handle)
-            .filter(|open_file| open_file.delete_on_close)
-            .map(|open_file| (open_file.path.clone(), open_file.is_directory()));
-        // Flush written bytes to virtual store and/or bottle host path.
-        if let Some(open_file) = find_open_file(state, handle) {
-            let path = open_file.path.clone();
-            crate::kernel32::file_stages::timed_close_sync_virtual(|| {
-                sync_open_bytes_to_virtual(state, &path, handle);
-            });
-        }
-        crate::kernel32::file_stages::timed_close_persist(|| {
-            persist_open_file_to_host(state, handle);
-        });
-        // Best-effort teardown: failure to sync is not fatal.
-        let _ = crate::kernel32::file_stages::timed_close_unregister(|| {
-            crate::guest_io_host::unregister_open_file(engine, state, handle).ok()
-        });
-        state.file_io.open_files.remove(&handle);
-        // Drop the NT directory-enumeration cursor: the scan belongs to the
-        // handle, and a handle value must not resume another directory's walk.
-        state.file_io.dir_scans.remove(&handle);
-        // Drop any directory-watch anchor for this handle (stops the watcher).
-        // An overlapped `ReadDirectoryChangesW` still in flight on it completes
-        // first, with `ERROR_OPERATION_ABORTED`, so a thread blocked in
-        // `GetQueuedCompletionStatus` sees the close instead of hanging.
-        crate::kernel32::os_floor::abort_pending_read(engine, state, handle);
-        if let Some(watch) = state.kernel.sync.watch_handles.remove(&handle) {
-            watch.deactivate();
-        }
-        // Drop the cached streaming `File` (if any) so the host fd is released.
-        state.file_io.cached_streams.remove(&handle);
-        if let Some((path, directory)) = close_path {
-            // The delete sets last-error; the close below clears it.
-            let _ = finish_delete_on_close(state, &path, directory);
-        }
-        state.process.last_error = 0;
-        1
-    } else if state.kernel.sync.remove_object(handle) {
-        // Thread / event / process kernel handles (object may still be live via
-        // Arc). Through `remove_object` rather than a raw map removal: closing
-        // the last handle to a child process also drops its pid, so
-        // `OpenProcess` and `K32EnumProcesses` stop naming it.
-        state.process.last_error = 0;
-        1
-    } else {
-        // Console / module / other fake kernel objects: accept and no-op so
-        // CRT and UI stubs that close non-file handles keep working.
-        state.process.last_error = 0;
-        1
-    };
-
-    ctx.finish(return_value)
+    let handle = ctx.engine.read_rcx()?;
+    if handle == 0 || handle == INVALID_HANDLE_VALUE {
+        ctx.state.process.last_error = ERROR_INVALID_HANDLE;
+        return ctx.finish(0);
+    }
+    // Console, module and other fake handles are in no table. Accept them, so
+    // that CRT and UI code that closes one keeps working.
+    let _known = crate::handle_table::close(Some(&mut *ctx.engine), ctx.state, handle);
+    ctx.state.process.last_error = 0;
+    ctx.finish(1)
 }
 /// Handles `KERNEL32.dll!GetFileInformationByHandleEx(HANDLE, FILE_INFO_BY_HANDLE_CLASS,
 /// LPVOID, DWORD)`.
@@ -721,9 +694,6 @@ pub(crate) fn set_open_file_times(
     access: u64,
     write: u64,
 ) -> u64 {
-    // Buffered bytes go to the host first, or the close would write them later
-    // and overwrite the time set here.
-    persist_open_file_to_host(state, handle);
     let Some(open_file) = find_open_file(state, handle) else {
         state.process.last_error = ERROR_INVALID_HANDLE;
         return 0;
@@ -977,8 +947,7 @@ pub fn handle_set_end_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 /// Truncate or extend the open file `handle` to `length` bytes.
 ///
 /// The body `SetEndOfFile` (at the handle's cursor) and `SetFileInformationByHandle`'s
-/// `FileEndOfFileInfo` (at an explicit length) share — one implementation so a
-/// streaming host file and a buffered guest file cannot diverge between them.
+/// `FileEndOfFileInfo` (at an explicit length) share.
 pub(crate) fn resize_open_file(
     ctx: &mut HandlerContext<'_>,
     handle: u64,
@@ -990,14 +959,9 @@ pub(crate) fn resize_open_file(
         state.process.last_error = ERROR_INVALID_HANDLE;
         return Ok(0);
     }
-    let (streaming, host, path, null_device) = {
+    let (path, null_device) = {
         let open_file = find_open_file(state, handle).context("open file vanished")?;
-        (
-            open_file.streaming,
-            open_file.host_path.clone(),
-            open_file.path.clone(),
-            open_file.null_device,
-        )
+        (open_file.path.clone(), open_file.null_device)
     };
     if null_device {
         // The device holds nothing, so a resize at any length leaves it empty.
@@ -1010,22 +974,16 @@ pub(crate) fn resize_open_file(
         // `DuplicateHandle`) off the host image as well.
         state.process.last_error = ERROR_SHARING_VIOLATION;
         return Ok(0);
-    } else if streaming {
-        if let Some(host) = host {
-            drop(crate::vfs::host_set_len(&host, length));
-        }
     } else {
-        if let Some(open_file) = find_open_file_mut(state, handle) {
-            let len = usize::try_from(length).unwrap_or(0);
-            open_file.bytes.resize(len, 0);
-            // Buffered bytes mutated: the host file no longer matches them.
-            open_file.host_dirty = true;
+        let resized = find_open_file_mut(state, handle).map(|open_file| open_file.set_len(length));
+        if let Some(Err(error)) = resized {
+            state.process.last_error = write_error(&error);
+            return Ok(0);
         }
         // Every handle on the file sees the new length, as on Windows.
         coherence::mirror_to_siblings(state, handle, None);
         coherence::publish_sibling_sizes(engine, state, handle);
         sync_open_bytes_to_virtual(state, &path, handle);
-        persist_open_file_to_host(state, handle);
         // Publish the resized size into the guest handle table.
         let _ = crate::guest_io_host::sync_slot_from_host(engine, state, handle).ok();
     }
@@ -1040,80 +998,23 @@ pub(crate) fn file_attributes_for_path(state: &WinApiState, path: &str) -> u64 {
         return INVALID_FILE_ATTRIBUTES;
     }
 
-    let mounts_ref: Vec<(String, std::path::PathBuf)> = state
-        .file_io
-        .host_file_mounts
-        .iter()
-        .map(|m| (m.guest_path.clone(), m.host_path.clone()))
-        .collect();
-    let virtuals_ref: Vec<(String, usize)> = state
-        .file_io
-        .virtual_files
-        .iter()
-        .map(|v| (v.guest_path.clone(), v.bytes.len()))
-        .collect();
-    let ctx = crate::vfs::ResolveCtx {
-        volumes: &state.file_io.volumes,
-        main_module_path: &state.process.main_module_path,
-        main_module_file_name: &state.process.main_module_file_name,
-        host_file_mounts: &mounts_ref,
-        virtual_files: &virtuals_ref,
-        synthetic_dirs: crate::vfs::DEFAULT_SYNTHETIC_DIRS,
-    };
+    attributes_of_path(&crate::vfs::ResolveCtx::of(state), normalized)
+}
 
-    let stat = crate::vfs::stat_path(&ctx, normalized);
+/// What `GetFileAttributes` answers for an absolute path.
+fn attributes_of_path(paths: &crate::vfs::ResolveCtx, path: &str) -> u64 {
+    let stat = crate::vfs::stat_path(paths, path.trim());
     match stat.kind {
         crate::vfs::PathKind::NotFound => INVALID_FILE_ATTRIBUTES,
         crate::vfs::PathKind::Directory => u64::from(stat.attributes),
         crate::vfs::PathKind::File => {
-            if ctx.path_is_main_module(normalized) {
+            if paths.path_is_main_module(path.trim()) {
                 FILE_ATTRIBUTE_ARCHIVE
             } else {
                 u64::from(stat.attributes).max(FILE_ATTRIBUTE_ARCHIVE)
             }
         }
     }
-}
-
-/// Collect dir entries for a Find pattern (dir + mask).
-pub(crate) fn collect_find_entries(
-    state: &WinApiState,
-    full_pattern: &str,
-) -> Vec<crate::vfs::DirEntry> {
-    let (dir, mask) = crate::vfs::split_find_pattern(full_pattern);
-    collect_dir_entries(state, &dir, &mask)
-}
-
-/// List one directory (`dir`, an already-split guest path) filtered by `mask`.
-///
-/// The `NtQueryDirectoryFile` walk calls this directly: its `FileName` is a
-/// mask relative to an open handle, with no pattern to split.
-pub(crate) fn collect_dir_entries(
-    state: &WinApiState,
-    dir: &str,
-    mask: &str,
-) -> Vec<crate::vfs::DirEntry> {
-    let mounts_ref: Vec<(String, std::path::PathBuf)> = state
-        .file_io
-        .host_file_mounts
-        .iter()
-        .map(|m| (m.guest_path.clone(), m.host_path.clone()))
-        .collect();
-    let virtuals_ref: Vec<(String, usize)> = state
-        .file_io
-        .virtual_files
-        .iter()
-        .map(|v| (v.guest_path.clone(), v.bytes.len()))
-        .collect();
-    let ctx = crate::vfs::ResolveCtx {
-        volumes: &state.file_io.volumes,
-        main_module_path: &state.process.main_module_path,
-        main_module_file_name: &state.process.main_module_file_name,
-        host_file_mounts: &mounts_ref,
-        virtual_files: &virtuals_ref,
-        synthetic_dirs: crate::vfs::DEFAULT_SYNTHETIC_DIRS,
-    };
-    crate::vfs::list_dir_filtered(&ctx, dir, mask)
 }
 
 /// The (low, high) `DWORD` pair the Win32 structs keep a `FILETIME` in.
@@ -1248,63 +1149,72 @@ pub(crate) fn write_find_data_a(
     Ok(())
 }
 
-pub(crate) fn finish_find_first(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    state: &mut WinApiState,
-    pattern: &str,
+/// The body of the `FindFirstFile` family, whose pattern is in RCX.
+fn find_first(
+    ctx: &mut HandlerContext<'_>,
+    find_data_va: u64,
+    unicode: bool,
+) -> Result<WinApiHandlerResult> {
+    let pattern_va = ctx.engine.read_rcx()?;
+    let pattern = if unicode {
+        read_wide_string_from_cpu(ctx.engine, pattern_va, 1024)?
+    } else {
+        read_ansi_string_from_cpu(ctx.engine, pattern_va, 1024)?
+    };
+    if pattern.trim().is_empty() {
+        ctx.state.process.last_error = ERROR_FILE_NOT_FOUND;
+        return ctx.finish(INVALID_HANDLE_VALUE);
+    }
+    let full_pattern = resolve_full_windows_path(&ctx.state.file_io.cwd_utf8(), &pattern);
+    let paths = crate::vfs::ResolveCtx::of(ctx.state);
+    ctx.unlocked(
+        move |_| {
+            let (dir, mask) = crate::vfs::split_find_pattern(&full_pattern);
+            let entries = crate::vfs::list_dir_filtered(&paths, &dir, &mask);
+            (full_pattern, entries)
+        },
+        move |ctx, (pattern, entries)| {
+            let handle = open_find(ctx, pattern, entries, find_data_va, unicode)?;
+            ctx.finish(handle)
+        },
+    )
+}
+
+/// Report the first match and keep the others under a new find handle.
+fn open_find(
+    ctx: &mut HandlerContext<'_>,
+    pattern: String,
+    entries: Vec<crate::vfs::DirEntry>,
     find_data_va: u64,
     unicode: bool,
 ) -> Result<u64> {
-    if pattern.trim().is_empty() {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let mut entries: std::collections::VecDeque<_> = entries.into();
+    let Some(first) = entries.pop_front() else {
         state.process.last_error = ERROR_FILE_NOT_FOUND;
         return Ok(INVALID_HANDLE_VALUE);
-    }
-
-    let cwd = state.file_io.cwd_utf8();
-    let full_pattern = resolve_full_windows_path(&cwd, pattern);
-    let entries_vec = collect_find_entries(state, &full_pattern);
-    if entries_vec.is_empty() {
-        state.process.last_error = ERROR_FILE_NOT_FOUND;
-        return Ok(INVALID_HANDLE_VALUE);
-    }
-
-    let mut entries: std::collections::VecDeque<_> = entries_vec.into();
-    let first = entries
-        .pop_front()
-        .context("find entries went empty after non-empty check")?;
-    if unicode {
-        write_find_data_w(
-            engine,
-            find_data_va,
-            &first.name,
-            first.attributes,
-            first.size,
-            first.times,
-        )?;
+    };
+    let write = if unicode {
+        write_find_data_w
     } else {
-        write_find_data_a(
-            engine,
-            find_data_va,
-            &first.name,
-            first.attributes,
-            first.size,
-            first.times,
-        )?;
-    }
+        write_find_data_a
+    };
+    write(
+        engine,
+        find_data_va,
+        &first.name,
+        first.attributes,
+        first.size,
+        first.times,
+    )?;
 
     let handle = state.file_io.next_find_handle.as_u64();
-    state.file_io.next_find_handle = crate::FindFileHandle::from(
-        state
-            .file_io
-            .next_find_handle
-            .as_u64()
-            .checked_add(1)
-            .context("find handle overflow")?,
-    );
-
+    state.file_io.next_find_handle =
+        crate::FindFileHandle::from(handle.checked_add(1).context("find handle overflow")?);
     state.file_io.find_handles.push(FindHandle {
         handle,
-        pattern: full_pattern,
+        pattern,
         remaining: entries,
     });
     state.process.last_error = 0;
@@ -1355,57 +1265,27 @@ pub(crate) fn finish_find_next(
     Ok(1)
 }
 
-pub(crate) fn finish_create_file(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    state: &mut WinApiState,
-    file_name: &str,
-    desired_access: u64,
-    creation_disposition: u64,
-    flags_and_attributes: u32,
-    api_name: &str,
-) -> u64 {
-    // Directories are not regular files. Opening one with FILE_LIST_DIRECTORY
-    // (0x1 — the FILE_READ_DATA value aliased for directory handles) succeeds
-    // as a ReadDirectoryChangesW anchor; anything else falls through to the
-    // regular open, which cannot load a directory's bytes.
-    if (desired_access & FILE_LIST_DIRECTORY) != 0
-        && let Some(handle) = crate::kernel32::file_stages::timed_dir_probe(|| {
-            open_directory_for_watch(state, file_name)
-        })
-    {
-        state.process.last_error = 0;
-        tracing::info!(
-            path = %file_name,
-            desired_access,
-            creation_disposition,
-            handle,
-            "{api_name} (directory watch anchor)"
-        );
-        return handle;
-    }
-
-    // `FILE_FLAG_BACKUP_SEMANTICS` is how Win32 opens a directory at all:
-    // libuv's `stat`/`lstat` (and so Node's `realpath`, which walks every
-    // component from the drive root) open each directory this way and query
-    // the handle. Only an existing directory qualifies, and only for a
-    // disposition that opens rather than creates.
-    if (flags_and_attributes & FILE_FLAG_BACKUP_SEMANTICS) != 0
-        && matches!(creation_disposition, OPEN_EXISTING | OPEN_ALWAYS)
-        && let Some((handle, _, _)) = open_directory_handle(state, file_name)
-    {
-        state.process.last_error = 0;
-        tracing::debug!(
-            path = %file_name,
-            desired_access,
-            handle,
-            "{api_name} (directory)"
-        );
-        return handle;
-    }
-
-    let return_value = match crate::kernel32::file_stages::timed_open(|| {
-        open_or_create_guest_path(state, file_name, desired_access, creation_disposition)
-    }) {
+/// Turn the outcome of the open into the call's return value and last error.
+fn finish_create_file(
+    ctx: &mut HandlerContext<'_>,
+    opened: &Opened,
+    outcome: std::result::Result<OpenFileOutcome, u32>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let Opened {
+        file_name,
+        desired_access,
+        creation_disposition,
+        flags_and_attributes,
+        api: api_name,
+    } = opened;
+    let (desired_access, creation_disposition, flags_and_attributes) = (
+        *desired_access,
+        *creation_disposition,
+        *flags_and_attributes,
+    );
+    let return_value = match outcome {
         Ok(OpenFileOutcome::Handle(handle)) => {
             state.process.last_error = 0;
             handle
@@ -1482,11 +1362,8 @@ pub(crate) fn finish_create_file(
             handle = return_value,
             "{api_name}"
         );
-        // Best-effort teardown: failure to register the mirror is not fatal —
-        // the guest I/O accelerator simply falls back to the host path.
-        let _ = crate::kernel32::file_stages::timed_register(|| {
-            crate::guest_io_host::register_open_file(engine, state, return_value).ok()
-        });
+        // Best effort: without a slot the guest asks the host.
+        let _ = crate::guest_io_host::register_open_file(engine, state, return_value).ok();
         // A truncating open emptied the file for every other handle on it
         // (`mirror_to_siblings`); their in-guest `GetFileSize` must agree.
         if creation_disposition == CREATE_ALWAYS || creation_disposition == TRUNCATE_EXISTING {
@@ -1494,86 +1371,7 @@ pub(crate) fn finish_create_file(
         }
     }
 
-    return_value
-}
-
-/// `FILE_LIST_DIRECTORY` — the `CreateFileW` access right that real Windows
-/// requires to read directory change notifications. Aliases `FILE_READ_DATA`
-/// (0x1) for directory handles.
-const FILE_LIST_DIRECTORY: u64 = 0x1;
-
-/// Open an existing mapped directory as a `ReadDirectoryChangesW` anchor.
-///
-/// Real Windows returns a directory handle for `CreateFileW(path,
-/// FILE_LIST_DIRECTORY, ...)`. We have no host handle for directories, so the
-/// "handle" is an [`OpenGuestFile`] with empty bytes whose `host_path` is the
-/// directory; `ReadDirectoryChangesW` resolves handle → host path. A watch
-/// object is pre-created (watcher not started) so the read can find it
-/// without touching the kernel-object table.
-///
-/// Returns `None` when the path is not an existing mapped directory — the
-/// caller falls through to the regular file-open path, which reports the
-/// normal error.
-/// Open an existing guest directory as a handle with no contents: the
-/// handle's host path is the directory, which is what makes it report
-/// `FILE_ATTRIBUTE_DIRECTORY`. Returns the handle, its full guest path and
-/// its host path.
-fn open_directory_handle(
-    state: &mut WinApiState,
-    file_name: &str,
-) -> Option<(u64, String, std::path::PathBuf)> {
-    if file_name.is_empty() {
-        return None;
-    }
-    state.file_io.sync_volumes();
-    let cwd = state.file_io.cwd_utf8();
-    let full_path = resolve_full_windows_path(&cwd, file_name);
-    let host_path = crate::kernel32::file_io::watch::resolve_watch_host_path(state, &full_path)?;
-    let handle = allocate_open_file_ex(
-        state,
-        &full_path,
-        Vec::new(),
-        Some(host_path.clone()),
-        false,
-    )
-    .ok()?;
-    Some((handle, full_path, host_path))
-}
-
-fn open_directory_for_watch(state: &mut WinApiState, file_name: &str) -> Option<u64> {
-    let (handle, full_path, host_path) = open_directory_handle(state, file_name)?;
-    state.kernel.sync.watch_handles.insert(
-        handle,
-        std::sync::Arc::new(crate::sync_obj::DirectoryWatchObject::new(
-            &full_path, host_path,
-        )),
-    );
-    Some(handle)
-}
-
-/// Stat a guest path using the VFS, building the resolve context from state.
-pub(crate) fn stat_guest_path(state: &WinApiState, full_path: &str) -> crate::vfs::PathStat {
-    let mounts_ref: Vec<(String, std::path::PathBuf)> = state
-        .file_io
-        .host_file_mounts
-        .iter()
-        .map(|m| (m.guest_path.clone(), m.host_path.clone()))
-        .collect();
-    let virtuals_ref: Vec<(String, usize)> = state
-        .file_io
-        .virtual_files
-        .iter()
-        .map(|v| (v.guest_path.clone(), v.bytes.len()))
-        .collect();
-    let ctx = crate::vfs::ResolveCtx {
-        volumes: &state.file_io.volumes,
-        main_module_path: &state.process.main_module_path,
-        main_module_file_name: &state.process.main_module_file_name,
-        host_file_mounts: &mounts_ref,
-        virtual_files: &virtuals_ref,
-        synthetic_dirs: crate::vfs::DEFAULT_SYNTHETIC_DIRS,
-    };
-    crate::vfs::stat_path(&ctx, full_path)
+    ctx.finish(return_value)
 }
 
 pub(crate) fn temp_name_id_u32(id: u64) -> u32 {
@@ -1640,19 +1438,10 @@ pub(crate) fn write_fixed_dir_a(
 /// the extended argument list (info level / search op / filter / flags are
 /// accepted; the basic info level writes the same `WIN32_FIND_DATAW`).
 pub fn handle_find_first_file_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let pattern_va = engine
-        .read_rcx()
-        .context("failed to read RCX for FindFirstFileExW")?;
-    let _info_level = engine.read_rdx()?;
-    let find_data_va = engine
-        .read_r8()
-        .context("failed to read R8 for FindFirstFileExW")?;
-    let _search_op = engine.read_r9()?;
-    let pattern = read_wide_string_from_cpu(engine, pattern_va, 1024)?;
-    let return_value = finish_find_first(engine, state, &pattern, find_data_va, true)?;
-    ctx.finish(return_value)
+    let _info_level = ctx.engine.read_rdx()?;
+    let find_data_va = ctx.engine.read_r8()?;
+    let _search_op = ctx.engine.read_r9()?;
+    find_first(ctx, find_data_va, true)
 }
 
 #[cfg(test)]
@@ -1730,6 +1519,38 @@ mod tests {
         }
     }
 
+    /// A handle is on the file, not on its name: what is written through one is
+    /// there for the others at once, and a rename or a delete loses nothing.
+    #[test]
+    fn handles_share_the_host_file_and_outlive_its_name() {
+        let (mut state, root) = bottle_state("shared", "a.txt", b"0123456789");
+        let one = open_file(&mut state, "a.txt");
+        let two = open_file(&mut state, "a.txt");
+        let write = |state: &mut WinApiState, at, data: &[u8]| {
+            find_open_file_mut(state, one)
+                .expect("open file")
+                .write_at(at, data)
+                .expect("write");
+        };
+        let read = |state: &WinApiState| {
+            let file = find_open_file(state, two).expect("open file");
+            file.contents().expect("read")
+        };
+        write(&mut state, 8, b"xyz");
+        assert_eq!(read(&state), b"01234567xyz");
+
+        assert_eq!(finish_move_file(&mut state, r"C:\a.txt", r"C:\b.txt"), 1);
+        write(&mut state, 0, b"-");
+        let host = root.join("drive_c").join("b.txt");
+        assert_eq!(std::fs::read(&host).expect("read host"), b"-1234567xyz");
+
+        std::fs::remove_file(&host).expect("delete");
+        write(&mut state, 1, b"-");
+        assert_eq!(read(&state), b"--234567xyz");
+        assert!(!host.exists(), "a write must not bring the name back");
+        drop(std::fs::remove_dir_all(&root));
+    }
+
     /// `FileEndOfFileInfo` truncates and extends through the same resize the
     /// cursor-based `SetEndOfFile` uses, without moving the cursor.
     #[test]
@@ -1743,7 +1564,7 @@ mod tests {
         assert_eq!(dispatch(&mut engine, &mut state, handle, 6, 8), 1);
         let file = find_open_file(&state, handle).expect("open file");
         assert_eq!(file.size(), 4);
-        assert_eq!(&file.bytes, b"0123");
+        assert_eq!(file.contents().expect("read"), b"0123");
         assert_eq!(state.process.last_error, 0);
 
         // Extending zero-fills, as Windows does.
@@ -1752,7 +1573,10 @@ mod tests {
             .expect("write length");
         assert_eq!(dispatch(&mut engine, &mut state, handle, 6, 8), 1);
         assert_eq!(
-            &find_open_file(&state, handle).expect("open file").bytes,
+            find_open_file(&state, handle)
+                .expect("open file")
+                .contents()
+                .expect("read"),
             b"0123\0\0"
         );
     }
@@ -1864,7 +1688,7 @@ mod tests {
         assert_eq!(dispatch(&mut engine, &mut state, handle, 5, 8), 1);
         let file = find_open_file(&state, handle).expect("open file");
         assert_eq!(file.size(), 4);
-        assert_eq!(&file.bytes, b"body");
+        assert_eq!(file.contents().expect("read"), b"body");
     }
 
     /// `FileDispositionInfo` sets and clears the delete-on-close flag the close
@@ -1939,11 +1763,16 @@ mod tests {
     fn a_directory_is_deleted_only_when_empty() {
         let (mut state, root) = bottle_state("rmdir", "data.bin", b"body");
         // The fixture counts from 0, which `CloseHandle` refuses.
-        state.file_io.next_file_handle = crate::FileHandle::from(0x6700_0001);
         let host = root.join("drive_c").join("dir");
         std::fs::create_dir(&host).expect("mkdir");
         std::fs::write(host.join("inner"), b"x").expect("seed inner");
-        let (handle, _, _) = open_directory_handle(&mut state, r"C:\dir").expect("open dir");
+        // FILE_FLAG_BACKUP_SEMANTICS.
+        let request = OpenRequest::new(&mut state, r"C:\dir", 0, OPEN_EXISTING, 0x0200_0000)
+            .expect("request");
+        let found = request.open_on_host().expect("find dir");
+        let Ok(OpenFileOutcome::Handle(handle)) = request.finish(&mut state, found) else {
+            panic!("the directory opens");
+        };
         let mut engine = test_engine();
         engine.mem_write(INFO_VA, &[1_u8]).expect("write flag");
         assert_eq!(dispatch(&mut engine, &mut state, handle, 4, 1), 0);

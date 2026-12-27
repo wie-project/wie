@@ -19,6 +19,7 @@ pub mod clock;
 mod consts;
 mod exec;
 pub mod guest_layout;
+pub mod host;
 mod iced_cpu;
 mod lock;
 mod mem;
@@ -480,6 +481,12 @@ pub trait CpuEngine: Send {
         false
     }
 
+    /// Drop the contents of a committed range, which reads as zero afterwards.
+    /// `false` when it is not one writable span.
+    fn mem_discard(&mut self, _address: u64, _len: usize) -> bool {
+        false
+    }
+
     /// Drop the host-side page mappings that host reads/writes of guest memory
     /// left behind, returning how many bytes of address space were cycled.
     ///
@@ -852,6 +859,9 @@ impl CpuEngine for Box<dyn CpuEngine> {
     }
     fn mem_fill(&mut self, address: u64, byte: u8, len: usize) -> bool {
         (**self).mem_fill(address, byte, len)
+    }
+    fn mem_discard(&mut self, address: u64, len: usize) -> bool {
+        (**self).mem_discard(address, len)
     }
     fn mem_reclaim_host_maps(&mut self) -> usize {
         (**self).mem_reclaim_host_maps()

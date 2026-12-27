@@ -121,6 +121,7 @@ crate::soft_dispatch::soft_exports! {
 }
 
 /// Dispatch a `WINHTTP.dll` export by name (case-insensitive).
+#[cfg(test)]
 pub fn dispatch_winhttp(
     ctx: &mut HandlerContext<'_>,
     name: &str,

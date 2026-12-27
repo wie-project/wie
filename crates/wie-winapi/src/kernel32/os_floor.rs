@@ -52,7 +52,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -64,7 +64,7 @@ use crate::pthread::{PtPark, WakeQueue};
 use crate::sync_obj::DirectoryWatchObject;
 use crate::wake::{ThreadInbox, Wake};
 use crate::win64_args::arg;
-use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
+use crate::{HandlerContext, KernelObject, WinApiHandlerResult, WinApiState};
 use wie_cpu::CpuEngine;
 
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
@@ -76,6 +76,7 @@ const ERROR_SHARING_VIOLATION: u32 = 32;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_DIR_NOT_EMPTY: u32 = 145;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_ABANDONED_WAIT_0: u32 = 735;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_PIPE_BUSY: u32 = 231;
 const ERROR_NO_DATA: u32 = 232;
@@ -170,7 +171,7 @@ struct CompletionPacket {
 /// One I/O completion port: the packet queue and the wake queue its blocked
 /// getters park on.
 #[derive(Debug, Default)]
-struct IocpPort {
+pub struct IocpPort {
     packets: Mutex<VecDeque<CompletionPacket>>,
     /// Park/wake queue shared with `GetQueuedCompletionStatus`. Wakes are hints
     /// only: every woken getter re-checks `packets`.
@@ -183,6 +184,11 @@ impl IocpPort {
         if let Ok(mut packets) = self.packets.lock() {
             packets.push_back(packet);
         }
+        self.wake.wake();
+    }
+
+    /// Its last handle closed: blocked getters look again, and find no port.
+    pub(crate) fn wake_getters(&self) {
         self.wake.wake();
     }
 
@@ -297,10 +303,18 @@ struct PendingPipeWrite {
     bytes: u32,
 }
 
+/// A job. WIE enforces no limits; the guest reads back what it set.
 #[derive(Debug, Default)]
-struct JobObject {
-    processes: HashSet<u64>,
-    limit_info: Vec<u8>,
+pub struct JobObject {
+    limit_info: Mutex<Vec<u8>>,
+}
+
+impl JobObject {
+    fn limits(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.limit_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 // ── Named-pipe model ────────────────────────────────────────────────────────
@@ -676,7 +690,7 @@ impl PipeEnd {
 /// What a pipe handle is: which instance, which end, and the per-handle state
 /// `SetNamedPipeHandleState` writes.
 #[derive(Debug, Clone, Copy)]
-struct PipeHandleRecord {
+pub struct NamedPipeEnd {
     instance: u64,
     end: PipeEnd,
     nowait: bool,
@@ -1132,7 +1146,7 @@ pub(super) fn arm_deadline(timeout_ms: u32) -> Option<Instant> {
 /// line, `--mojo-platform-channel-handle`). The two handles therefore live in
 /// two sessions while the two rings are one pipe, so the instance has to sit
 /// outside both: it lives here rather than in [`OsFloorState`], which is per
-/// session. Handle values stay per session (`pipe_handles`), because a handle
+/// session. Handle values stay per session, because a handle
 /// belongs to one process.
 #[derive(Debug, Default)]
 struct NamedPipeRegistry {
@@ -1163,8 +1177,6 @@ fn lock_pipes() -> MutexGuard<'static, NamedPipeRegistry> {
 /// session — a handle belongs to one process.
 #[derive(Debug)]
 pub struct OsFloorState {
-    /// Completion ports: port handle → queue + wake queue.
-    iocps: HashMap<u64, Arc<IocpPort>>,
     /// File/directory handle → `(port, completion key)` from
     /// `CreateIoCompletionPort`.
     iocp_associations: HashMap<u64, (u64, u64)>,
@@ -1186,8 +1198,6 @@ pub struct OsFloorState {
     /// How a peer reaches this session's port-less pipe operations; made when
     /// the first one is armed.
     portless_waker: Option<Arc<PortlessWaker>>,
-    /// Pipe handle value (this session) → which instance/end it is.
-    pipe_handles: HashMap<u64, PipeHandleRecord>,
     /// Per-thread progress for the write-then-read pipe calls.
     pending_transacts: HashMap<u32, PendingTransact>,
     /// Threadpool objects, callbacks and counters.
@@ -1195,15 +1205,13 @@ pub struct OsFloorState {
     /// `CreateThreadpool` / `CreateThreadpoolCleanupGroup` handles. WIE keeps no
     /// per-pool state: every callback runs on the one process-wide pool.
     pools: HashSet<u64>,
-    jobs: HashMap<u64, JobObject>,
-    jobs_by_name: HashMap<String, u64>,
+    jobs_by_name: HashMap<String, Weak<JobObject>>,
     next_handle: u64,
 }
 
 impl Default for OsFloorState {
     fn default() -> Self {
         Self {
-            iocps: HashMap::new(),
             iocp_associations: HashMap::new(),
             pending_dir_reads: HashMap::new(),
             pending_pipe_reads: HashMap::new(),
@@ -1212,11 +1220,9 @@ impl Default for OsFloorState {
             gqcs_waits: HashMap::new(),
             apcs: super::apc::ApcQueues::default(),
             portless_waker: None,
-            pipe_handles: HashMap::new(),
             pending_transacts: HashMap::new(),
             threadpool: Arc::new(Mutex::new(TpRuntime::default())),
             pools: HashSet::new(),
-            jobs: HashMap::new(),
             jobs_by_name: HashMap::new(),
             next_handle: FIRST_OS_FLOOR_HANDLE,
         }
@@ -1255,34 +1261,6 @@ impl OsFloorState {
         tp_lock(&self.threadpool).complete(tid);
     }
 
-    fn pipe_handle(&self, handle: u64) -> Option<PipeHandleRecord> {
-        self.pipe_handles.get(&handle).copied()
-    }
-
-    /// Run `f` against the shared instance `handle` names, or `None` when the
-    /// handle is not a pipe end of this session.
-    ///
-    /// The instance is the crossing point between two sessions: the handle →
-    /// instance mapping is this session's, the instance itself is the
-    /// namespace's. The registry lock is released before the instance lock is
-    /// taken, so the two never nest.
-    fn with_pipe<R>(
-        &self,
-        handle: u64,
-        f: impl FnOnce(PipeHandleRecord, &mut PipeInstance) -> R,
-    ) -> Option<R> {
-        let record = self.pipe_handle(handle)?;
-        let shared = lock_pipes().pipes.get(&record.instance).cloned()?;
-        let mut pipe = shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(f(record, &mut pipe))
-    }
-
-    fn is_pipe_handle(&self, handle: u64) -> bool {
-        self.pipe_handles.contains_key(&handle)
-    }
-
     /// First instance of `name` still listening for a client.
     fn free_instance(&self, name: &str) -> Option<u64> {
         let candidates: Vec<u64> = lock_pipes().by_name.get(name).cloned().unwrap_or_default();
@@ -1303,94 +1281,46 @@ impl OsFloorState {
             .is_some_and(|ids| !ids.is_empty())
     }
 
-    /// Every pipe end this session marked `HANDLE_FLAG_INHERIT`, as the child
-    /// needs it.
-    ///
-    /// Only the instance id travels, not the instance: the namespace is
-    /// process-wide, so the child's handle and the parent's handle reach one
-    /// pipe without an `Arc` crossing the session boundary.
-    pub(crate) fn inheritable_pipe_ends(
-        &self,
-        inheritable: &foldhash::HashSet<u64>,
-    ) -> Vec<crate::ipc::InheritedHandle> {
-        let mut ends: Vec<crate::ipc::InheritedHandle> = self
-            .pipe_handles
-            .iter()
-            .filter(|(handle, _)| inheritable.contains(*handle))
-            .map(|(handle, record)| crate::ipc::InheritedHandle::NamedPipe {
-                handle: *handle,
-                instance: record.instance,
-                server_end: record.end == PipeEnd::Server,
-                nowait: record.nowait,
-                read_mode_byte: record.read_mode_byte,
-            })
-            .collect();
-        ends.sort_by_key(crate::ipc::InheritedHandle::handle);
-        ends
-    }
-
-    /// Re-register a parent's inherited pipe ends under the parent's handle
-    /// values, in the child's session.
-    ///
-    /// Returns the handle values, which the caller marks inheritable: the
-    /// inheritance flag lives in `IpcState`, and taking both tables at once
-    /// from one `DllStateMap` is not possible.
-    pub(crate) fn apply_inherited_pipe_ends(
-        &mut self,
-        inherited: &[crate::ipc::InheritedHandle],
-    ) -> Vec<u64> {
-        let mut handles = Vec::new();
-        for entry in inherited {
-            let crate::ipc::InheritedHandle::NamedPipe {
-                handle,
-                instance,
-                server_end,
-                nowait,
-                read_mode_byte,
-            } = entry
-            else {
-                continue;
-            };
-            let end = if *server_end {
-                PipeEnd::Server
-            } else {
-                PipeEnd::Client
-            };
-            self.pipe_handles.insert(
-                *handle,
-                PipeHandleRecord {
-                    instance: *instance,
-                    end,
-                    nowait: *nowait,
-                    read_mode_byte: *read_mode_byte,
-                    // Inheritance carries no open flags; the ends guests hand
-                    // to children (Mojo, Crashpad) are overlapped ones.
-                    overlapped: true,
-                },
-            );
-            // The value is the parent's: left alone, this session's own counter
-            // reaches it later and hands it out a second time.
-            if *handle >= self.next_handle {
-                self.next_handle = handle.saturating_add(1);
-            }
-            // The child's handle is a handle to the same end, so the parent
-            // closing its own does not tear the pipe down under the child.
-            if let Some(shared) = lock_pipes().pipes.get(instance).cloned() {
-                shared
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .acquire_end(end);
-            }
-            handles.push(*handle);
-        }
-        handles
-    }
-
     /// Whether `handle` still has an overlapped `ReadDirectoryChangesW` in
     /// flight (used by the read itself to report `ERROR_IO_PENDING`).
     pub(crate) fn has_pending_dir_read(&self, handle: u64) -> bool {
         self.pending_dir_reads.contains_key(&handle)
     }
+}
+
+impl NamedPipeEnd {
+    /// Run `f` against the shared instance. `None` once it is gone.
+    ///
+    /// The registry lock is released before the instance lock is taken, so the
+    /// two never nest.
+    fn with<R>(self, f: impl FnOnce(Self, &mut PipeInstance) -> R) -> Option<R> {
+        let shared = lock_pipes().pipes.get(&self.instance).cloned()?;
+        let mut pipe = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(f(self, &mut pipe))
+    }
+
+    /// One more handle on this end.
+    pub(crate) fn acquire(self) {
+        self.with(|end, pipe| pipe.acquire_end(end.end));
+    }
+
+    /// One handle fewer on this end. The last one tells the instance which side
+    /// went away, and frees the name when that is the server.
+    pub(crate) fn release(self) {
+        detach_pipe_end(self);
+    }
+}
+
+/// Run `f` against the shared instance `handle` names, or `None` when it is no
+/// named-pipe end of this session.
+fn with_pipe<R>(
+    state: &WinApiState,
+    handle: u64,
+    f: impl FnOnce(NamedPipeEnd, &mut PipeInstance) -> R,
+) -> Option<R> {
+    state.kernel.sync.named_pipe(handle)?.with(f)
 }
 
 // ── IOCP & Overlapped I/O ───────────────────────────────────────────────────
@@ -1408,19 +1338,16 @@ pub(crate) fn handle_create_io_completion_port(
     let existing = ctx.engine.read_rdx()?;
     let key = ctx.engine.read_r8()?;
     let _threads = ctx.engine.read_r9()?;
-    let port = {
-        let os = ctx.state.os_floor();
-        match existing {
-            0 => {
-                let handle = os.alloc_handle();
-                os.iocps.insert(handle, Arc::new(IocpPort::default()));
-                handle
-            }
-            port if os.iocps.contains_key(&port) => port,
-            _ => {
-                ctx.state.set_last_error(ERROR_INVALID_HANDLE);
-                return ctx.finish(0);
-            }
+    let port = match existing {
+        0 => ctx
+            .state
+            .kernel
+            .sync
+            .insert(KernelObject::Port(Arc::default())),
+        port if ctx.state.kernel.sync.port(port).is_some() => port,
+        _ => {
+            ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+            return ctx.finish(0);
         }
     };
     // `INVALID_HANDLE_VALUE` is the pure-port form: there is no file to bind.
@@ -1445,7 +1372,7 @@ pub(crate) fn handle_post_queued_completion_status(
     let bytes = low_u32(ctx.engine.read_rdx()?, "PostQueuedCompletionStatus bytes")?;
     let key = ctx.engine.read_r8()?;
     let overlapped = ctx.engine.read_r9()?;
-    let Some(port) = ctx.state.os_floor().iocps.get(&port).cloned() else {
+    let Some(port) = ctx.state.kernel.sync.port(port).cloned() else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
@@ -1463,6 +1390,22 @@ pub(crate) fn handle_post_queued_completion_status(
 enum PacketWait {
     Packet(CompletionPacket),
     TimedOut,
+}
+
+/// The port a getter names. `None`, with the last error set, when there is none:
+/// it was closed under a getter that was already waiting, or never existed.
+fn port_to_wait_on(state: &mut WinApiState, handle: u64) -> Option<Arc<IocpPort>> {
+    let port = state.kernel.sync.port(handle).cloned();
+    if port.is_none() {
+        let tid = state.kernel.threads.current_tid();
+        let waited = state.os_floor().gqcs_waits.remove(&tid);
+        state.set_last_error(if waited.is_some_and(|(port, _)| port == handle) {
+            ERROR_ABANDONED_WAIT_0
+        } else {
+            ERROR_INVALID_HANDLE
+        });
+    }
+    port
 }
 
 /// Pop the next packet on `port`, parking the host thread (with the WinAPI
@@ -1557,8 +1500,7 @@ pub(crate) fn handle_get_queued_completion_status(
         arg(&mut *ctx.engine, 4)?,
         "GetQueuedCompletionStatus timeout",
     )?;
-    let Some(port) = ctx.state.os_floor().iocps.get(&port_handle).cloned() else {
-        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+    let Some(port) = port_to_wait_on(ctx.state, port_handle) else {
         return ctx.finish(0);
     };
     // Overlapped directory reads on this port's handles complete here: this is
@@ -1606,8 +1548,7 @@ pub(crate) fn handle_get_queued_completion_status_ex(
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
-    let Some(port) = ctx.state.os_floor().iocps.get(&port_handle).cloned() else {
-        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+    let Some(port) = port_to_wait_on(ctx.state, port_handle) else {
         return ctx.finish(0);
     };
     let observed = port.wake.observe();
@@ -1704,10 +1645,9 @@ pub(crate) fn handle_get_overlapped_result(
     }
     let wait = ctx.engine.read_r9()? & 0xffff_ffff != 0;
     // Sampled before the look at the pipe, so a change after it ends the park.
-    let park = ctx
-        .state
-        .os_floor()
-        .with_pipe(file, |record, pipe| pipe.blocked_park(record.end));
+    let park = with_pipe(ctx.state, file, |record, pipe| {
+        pipe.blocked_park(record.end)
+    });
     service_port_reads(&mut *ctx.engine, ctx.state, NO_PORT);
     let status = read_u64(&mut *ctx.engine, ovl + OVERLAPPED_INTERNAL).unwrap_or(0);
     let transferred = read_u64(&mut *ctx.engine, ovl + OVERLAPPED_INTERNAL_HIGH).unwrap_or(0);
@@ -1799,7 +1739,7 @@ pub(crate) fn arm_pending_dir_read(
         let Some((port, key)) = state.os_floor().iocp_associations.get(&handle).copied() else {
             return false;
         };
-        let Some(port_object) = state.os_floor().iocps.get(&port) else {
+        let Some(port_object) = state.kernel.sync.port(port) else {
             return false;
         };
         (port, key, None, Arc::clone(&port_object.wake))
@@ -1906,7 +1846,7 @@ fn complete_drained_pipe_writes(
     for write in done {
         write_overlapped(engine, write.overlapped, 0, write.bytes);
         signal_overlapped_event(engine, state, write.overlapped);
-        if let Some(port) = state.os_floor().iocps.get(&write.port).cloned() {
+        if let Some(port) = state.kernel.sync.port(write.port).cloned() {
             port.push(CompletionPacket {
                 bytes: write.bytes,
                 key: write.key,
@@ -1967,7 +1907,7 @@ fn arm_pipe_waker(state: &mut WinApiState, instance: u64, end: PipeEnd, port_han
     let waker = if port_handle == NO_PORT {
         PipeWaker::Portless(portless_waker(state))
     } else {
-        let Some(port) = state.os_floor().iocps.get(&port_handle) else {
+        let Some(port) = state.kernel.sync.port(port_handle) else {
             return;
         };
         PipeWaker::Queue(Arc::clone(&port.wake))
@@ -2021,7 +1961,7 @@ fn complete_pending_pipe_connect(engine: &mut dyn CpuEngine, state: &mut WinApiS
     );
     write_overlapped(engine, connect.overlapped, internal, 0);
     signal_overlapped_event(engine, state, connect.overlapped);
-    if let Some(port) = state.os_floor().iocps.get(&connect.port).cloned() {
+    if let Some(port) = state.kernel.sync.port(connect.port).cloned() {
         port.push(CompletionPacket {
             bytes: 0,
             key: connect.key,
@@ -2157,7 +2097,7 @@ fn complete_pending_pipe_read(engine: &mut dyn CpuEngine, state: &mut WinApiStat
 
 /// Queue a pipe read's completion packet on its port, if the port still exists.
 fn push_pipe_packet(state: &mut WinApiState, read: &PendingPipeRead, packet: CompletionPacket) {
-    if let Some(port) = state.os_floor().iocps.get(&read.port).cloned() {
+    if let Some(port) = state.kernel.sync.port(read.port).cloned() {
         port.push(packet);
     }
 }
@@ -2234,11 +2174,11 @@ fn complete_pending_read(engine: &mut dyn CpuEngine, state: &mut WinApiState, ha
         );
         return;
     }
-    if let Some(port) = state.os_floor().iocps.get(&read.port) {
+    if let Some(port) = state.kernel.sync.port(read.port) {
         read.object.unregister_io_wake(&port.wake);
     }
     signal_overlapped_event(engine, state, read.overlapped);
-    if let Some(port) = state.os_floor().iocps.get(&read.port).cloned() {
+    if let Some(port) = state.kernel.sync.port(read.port).cloned() {
         port.push(CompletionPacket {
             bytes,
             key: read.key,
@@ -2345,7 +2285,7 @@ pub(crate) fn finish_file_overlapped(
     write_overlapped(engine, overlapped, 0, bytes);
     signal_overlapped_event(engine, state, overlapped);
     if let Some((port, key)) = completion_port_for(engine, state, handle, overlapped)
-        && let Some(port) = state.os_floor().iocps.get(&port).cloned()
+        && let Some(port) = state.kernel.sync.port(port).cloned()
     {
         port.push(CompletionPacket {
             bytes,
@@ -2515,7 +2455,7 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
                 server_closed: false,
                 byte_mode,
                 max_instances,
-                server_handles: 1,
+                server_handles: 0,
                 client_handles: 0,
                 server_waiters: EndWaiters::default(),
                 client_waiters: EndWaiters::default(),
@@ -2524,19 +2464,18 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
         registry.by_name.entry(name).or_default().push(instance_id);
         instance_id
     };
-    let handle = state.os_floor().alloc_handle();
-    state.os_floor().pipe_handles.insert(
-        handle,
-        PipeHandleRecord {
+    let handle = state
+        .kernel
+        .sync
+        .insert(KernelObject::NamedPipe(NamedPipeEnd {
             instance: instance_id,
             end: PipeEnd::Server,
             nowait,
             read_mode_byte,
             overlapped: open_mode & FILE_FLAG_OVERLAPPED != 0,
-        },
-    );
+        }));
     if inherit {
-        state.ipc().set_inheritable(handle, true);
+        state.kernel.sync.set_inheritable(handle, true);
     }
     tracing::debug!(
         name = %name_disp,
@@ -2554,22 +2493,19 @@ pub(crate) fn handle_connect_named_pipe(
 ) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
     let overlapped = ctx.engine.read_rdx()?;
-    let state = ctx
-        .state
-        .os_floor()
-        .with_pipe(handle, |record, pipe| {
-            if record.end != PipeEnd::Server {
-                return None;
-            }
-            // A disconnected instance accepts no client; the connect is what
-            // puts it back into the listening state it left after
-            // `DisconnectNamedPipe`.
-            if pipe.state == PipeState::Disconnected {
-                pipe.state = PipeState::Listening;
-            }
-            Some((pipe.state, pipe.blocked_park(PipeEnd::Server)))
-        })
-        .flatten();
+    let state = with_pipe(ctx.state, handle, |record, pipe| {
+        if record.end != PipeEnd::Server {
+            return None;
+        }
+        // A disconnected instance accepts no client; the connect is what
+        // puts it back into the listening state it left after
+        // `DisconnectNamedPipe`.
+        if pipe.state == PipeState::Disconnected {
+            pipe.state = PipeState::Listening;
+        }
+        Some((pipe.state, pipe.blocked_park(PipeEnd::Server)))
+    })
+    .flatten();
     let Some((state, park)) = state else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
@@ -2592,8 +2528,10 @@ pub(crate) fn handle_connect_named_pipe(
     if overlapped != 0
         && let Some(instance) = ctx
             .state
-            .os_floor()
-            .pipe_handle(handle)
+            .kernel
+            .sync
+            .named_pipe(handle)
+            .copied()
             .filter(|record| record.overlapped)
             .map(|record| record.instance)
     {
@@ -2624,7 +2562,7 @@ pub(crate) fn handle_disconnect_named_pipe(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
-    let outcome = ctx.state.os_floor().with_pipe(handle, |record, pipe| {
+    let outcome = with_pipe(ctx.state, handle, |record, pipe| {
         if record.end != PipeEnd::Server {
             return Err(ERROR_INVALID_HANDLE);
         }
@@ -2710,7 +2648,7 @@ pub(crate) fn handle_get_named_pipe_info(
     let out_buf = ctx.engine.read_r8()?;
     let in_buf = ctx.engine.read_r9()?;
     let max_inst = arg(&mut *ctx.engine, 4)?;
-    if let Some(end) = ctx.state.ipc().pipe_end(handle) {
+    if let Some(end) = ctx.state.kernel.sync.pipe_end(handle).cloned() {
         // An anonymous pipe is a byte-type named pipe with one instance, whose
         // read end is the server end.
         let server = u32::from(end.direction == crate::ipc::PipeDirection::Read);
@@ -2729,12 +2667,12 @@ pub(crate) fn handle_get_named_pipe_info(
         ctx.state.process.last_error = 0;
         return ctx.finish(1);
     }
-    let Some(record) = ctx.state.os_floor().pipe_handle(handle) else {
+    let Some(record) = ctx.state.kernel.sync.named_pipe(handle).copied() else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
     let Some((byte_mode, out_capacity, in_capacity, max_instances)) =
-        ctx.state.os_floor().with_pipe(handle, |_, pipe| {
+        with_pipe(ctx.state, handle, |_, pipe| {
             (
                 pipe.byte_mode,
                 pipe.to_client.capacity,
@@ -2778,7 +2716,7 @@ pub(crate) fn handle_get_named_pipe_handle_state_w(
     let handle = ctx.engine.read_rcx()?;
     let state_out = ctx.engine.read_rdx()?;
     let instances_out = ctx.engine.read_r8()?;
-    if ctx.state.ipc().is_pipe_handle(handle) {
+    if ctx.state.kernel.sync.pipe_end(handle).is_some() {
         // Always PIPE_READMODE_BYTE | PIPE_WAIT (see the setter).
         let engine = &mut *ctx.engine;
         if state_out != 0 {
@@ -2790,7 +2728,7 @@ pub(crate) fn handle_get_named_pipe_handle_state_w(
         ctx.state.process.last_error = 0;
         return ctx.finish(1);
     }
-    let Some(record) = ctx.state.os_floor().pipe_handle(handle) else {
+    let Some(record) = ctx.state.kernel.sync.named_pipe(handle).copied() else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
@@ -2822,35 +2760,31 @@ pub(crate) fn handle_set_named_pipe_handle_state(
         return ctx.finish(0);
     }
     let mode = read_u32(&mut *ctx.engine, mode_va)?;
-    if ctx.state.ipc().is_pipe_handle(handle) {
+    if ctx.state.kernel.sync.pipe_end(handle).is_some() {
         // Anonymous pipes are byte-type and always block: the mode they have is
         // the only one they accept.
         let accepted = mode & (PIPE_READMODE_MESSAGE | PIPE_NOWAIT) == 0;
         ctx.state.process.last_error = if accepted { 0 } else { ERROR_INVALID_PARAMETER };
         return ctx.finish(u64::from(accepted));
     }
-    let Some(record) = ctx.state.os_floor().pipe_handle(handle) else {
+    let Some(record) = ctx.state.kernel.sync.named_pipe(handle).copied() else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
-    let Some(byte_mode) = ctx
-        .state
-        .os_floor()
-        .with_pipe(handle, |_, pipe| pipe.byte_mode)
-    else {
+    let Some(byte_mode) = with_pipe(ctx.state, handle, |_, pipe| pipe.byte_mode) else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
-    let mut record = record;
     // A byte-mode pipe cannot be switched to message reads (Windows rejects the
     // request with ERROR_INVALID_PARAMETER).
     if !record.read_mode_byte && byte_mode {
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
-    record.read_mode_byte = (mode & PIPE_READMODE_MESSAGE) == 0;
-    record.nowait = (mode & PIPE_NOWAIT) != 0;
-    let _previous = ctx.state.os_floor().pipe_handles.insert(handle, record);
+    if let Some(record) = ctx.state.kernel.sync.named_pipe_mut(handle) {
+        record.read_mode_byte = (mode & PIPE_READMODE_MESSAGE) == 0;
+        record.nowait = (mode & PIPE_NOWAIT) != 0;
+    }
     ctx.state.process.last_error = 0;
     ctx.finish(1)
 }
@@ -2864,7 +2798,7 @@ pub(crate) fn handle_peek_named_pipe(ctx: &mut HandlerContext<'_>) -> Result<Win
     let left_out = arg(&mut *ctx.engine, 5)?;
 
     let requested = usize::try_from(buffer_len).unwrap_or(0);
-    if let Some(end) = ctx.state.ipc().pipe_end(handle) {
+    if let Some(end) = ctx.state.kernel.sync.pipe_end(handle).cloned() {
         if end.direction != crate::ipc::PipeDirection::Read {
             ctx.state.set_last_error(ERROR_ACCESS_DENIED);
             return ctx.finish(0);
@@ -2890,7 +2824,7 @@ pub(crate) fn handle_peek_named_pipe(ctx: &mut HandlerContext<'_>) -> Result<Win
         ctx.state.process.last_error = 0;
         return ctx.finish(1);
     }
-    let Some(peeked) = ctx.state.os_floor().with_pipe(handle, |record, pipe| {
+    let Some(peeked) = with_pipe(ctx.state, handle, |record, pipe| {
         let message_mode = !record.read_mode_byte && !pipe.byte_mode;
         let ring = match record.end {
             PipeEnd::Server => &pipe.to_server,
@@ -3011,7 +2945,7 @@ pub(crate) fn handle_create_pipe_client(
         Some(handle) => {
             tracing::debug!(name = %raw_name, handle, "pipe client opened");
             if inherit {
-                ctx.state.ipc().set_inheritable(handle, true);
+                ctx.state.kernel.sync.set_inheritable(handle, true);
             }
             ctx.state.process.last_error = 0;
             ctx.finish(handle)
@@ -3049,113 +2983,40 @@ fn open_pipe_client(
         };
         return None;
     };
-    let handle = state.os_floor().alloc_handle();
     let shared = lock_pipes().pipes.get(&instance_id).cloned()?;
     let (read_mode_byte, connected) = {
         let mut pipe = shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pipe.state = PipeState::Connected;
-        pipe.acquire_end(PipeEnd::Client);
         (pipe.byte_mode, pipe.wake_end(PipeEnd::Server))
     };
-    connected.send();
-    state.os_floor().pipe_handles.insert(
-        handle,
-        PipeHandleRecord {
+    let handle = state
+        .kernel
+        .sync
+        .insert(KernelObject::NamedPipe(NamedPipeEnd {
             instance: instance_id,
             end: PipeEnd::Client,
             nowait: false,
             read_mode_byte,
             overlapped,
-        },
-    );
+        }));
+    connected.send();
     Some(handle)
-}
-
-/// Duplicate a pipe end inside this session: a second handle over the same
-/// namespace instance, with the same end and flags.
-///
-/// `DuplicateHandle` is how a guest that hands a channel to a child twice (once
-/// inherited, once by duplication) keeps the two copies independent: closing one
-/// copy must not tear down the other.
-pub(crate) fn duplicate_pipe_end(state: &mut crate::WinApiState, source: u64) -> Option<u64> {
-    let ticket = export_pipe_end(state, source)?;
-    Some(import_pipe_end(state, ticket))
-}
-
-/// A named-pipe end detached from one session's handle table.
-///
-/// The handle itself is per-session (`OsFloorState::pipe_handles`), the
-/// *instance* is namespace-wide ([`lock_pipes`]) — so carrying the instance id
-/// and the per-handle flags is enough for a second session to attach the same
-/// end. That is what makes a cross-process `DuplicateHandle` of a Mojo channel
-/// (parent → child) a second handle over one conversation instead of a new
-/// pipe. Fields are crate-private: a guest never sees one.
-#[derive(Debug, Clone, Copy)]
-pub struct NamedPipeTicket {
-    pub(crate) instance: u64,
-    pub(crate) end: PipeEnd,
-    pub(crate) nowait: bool,
-    pub(crate) read_mode_byte: bool,
-    pub(crate) overlapped: bool,
-}
-
-/// Detach the pipe end `source` names in this session ([`NamedPipeTicket`]).
-pub(crate) fn export_pipe_end(
-    state: &mut crate::WinApiState,
-    source: u64,
-) -> Option<NamedPipeTicket> {
-    let record = state.os_floor().pipe_handle(source)?;
-    Some(NamedPipeTicket {
-        instance: record.instance,
-        end: record.end,
-        nowait: record.nowait,
-        read_mode_byte: record.read_mode_byte,
-        overlapped: record.overlapped,
-    })
-}
-
-/// Attach `ticket`'s end to this session under a fresh handle, counting the
-/// handle on the shared instance the way a local open does.
-pub(crate) fn import_pipe_end(state: &mut crate::WinApiState, ticket: NamedPipeTicket) -> u64 {
-    let handle = state.os_floor().alloc_handle();
-    state.os_floor().pipe_handles.insert(
-        handle,
-        PipeHandleRecord {
-            instance: ticket.instance,
-            end: ticket.end,
-            nowait: ticket.nowait,
-            read_mode_byte: ticket.read_mode_byte,
-            overlapped: ticket.overlapped,
-        },
-    );
-    if let Some(shared) = lock_pipes().pipes.get(&ticket.instance).cloned() {
-        shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .acquire_end(ticket.end);
-    }
-    handle
-}
-
-/// Whether `handle` is a pipe end (so the file I/O handlers must route to it).
-pub(crate) fn is_pipe_handle(state: &mut crate::WinApiState, handle: u64) -> bool {
-    state.os_floor().is_pipe_handle(handle)
 }
 
 /// Whether `handle` is a named-pipe end opened `FILE_FLAG_OVERLAPPED`; `None`
 /// when it is no named-pipe end.
-pub(crate) fn pipe_is_overlapped(state: &mut crate::WinApiState, handle: u64) -> Option<bool> {
-    let record = state.os_floor().pipe_handle(handle)?;
+pub(crate) fn pipe_is_overlapped(state: &crate::WinApiState, handle: u64) -> Option<bool> {
+    let record = state.kernel.sync.named_pipe(handle).copied()?;
     Some(record.overlapped)
 }
 
 /// `FILE_PIPE_LOCAL_INFORMATION` of a named-pipe end, field by field; `None`
 /// when `handle` is no named-pipe end. libuv compares the outbound quota with
 /// what is free of it to know whether the peer has read everything.
-pub(crate) fn pipe_local_info(state: &mut crate::WinApiState, handle: u64) -> Option<[u32; 10]> {
-    state.os_floor().with_pipe(handle, |record, pipe| {
+pub(crate) fn pipe_local_info(state: &crate::WinApiState, handle: u64) -> Option<[u32; 10]> {
+    with_pipe(state, handle, |record, pipe| {
         let quota = |size: usize| u32::try_from(size).unwrap_or(u32::MAX);
         let (inbound, outbound, server) = match record.end {
             PipeEnd::Server => (&pipe.to_server, &pipe.to_client, 1),
@@ -3185,9 +3046,7 @@ pub(crate) fn pipe_local_info(state: &mut crate::WinApiState, handle: u64) -> Op
 /// file system reports it (`FileNameInformation`): `\name`, relative to the
 /// `\\.\pipe` device. `None` when `handle` is no named-pipe end.
 pub(crate) fn pipe_file_name(state: &mut crate::WinApiState, handle: u64) -> Option<String> {
-    let name = state
-        .os_floor()
-        .with_pipe(handle, |_, pipe| pipe.name.clone())?;
+    let name = with_pipe(state, handle, |_, pipe| pipe.name.clone())?;
     // Instance names are normalized to `\\.\pipe\name`.
     Some(
         name.strip_prefix(r"\\.\pipe")
@@ -3195,8 +3054,8 @@ pub(crate) fn pipe_file_name(state: &mut crate::WinApiState, handle: u64) -> Opt
     )
 }
 
-/// Whether `handle` names one of THIS module's guest-visible objects: a named
-/// pipe end, a completion port, a threadpool object or pool, or a job.
+/// Whether `handle` names a threadpool object or pool, which are no handles of
+/// the handle table.
 ///
 /// `SetHandleInformation` / `GetHandleInformation` validate their handle
 /// against the process handle table, and these objects live here rather than in
@@ -3205,18 +3064,7 @@ pub(crate) fn pipe_file_name(state: &mut crate::WinApiState, handle: u64) -> Opt
 /// and treats a refusal as fatal (`Check failed: ... Error (0x6)`).
 pub(crate) fn is_guest_handle(state: &mut crate::WinApiState, handle: u64) -> bool {
     let floor = state.os_floor();
-    if floor.is_pipe_handle(handle)
-        || floor.iocps.contains_key(&handle)
-        || floor.pools.contains(&handle)
-        || floor.jobs.contains_key(&handle)
-    {
-        return true;
-    }
-    floor
-        .threadpool
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .owns_handle(handle)
+    floor.pools.contains(&handle) || tp_lock(&floor.threadpool).owns_handle(handle)
 }
 
 /// `ReadFile` on a pipe end.
@@ -3240,9 +3088,7 @@ pub(crate) fn handle_pipe_read(
         requested,
         overlapped,
         end = ?ctx
-            .state
-            .os_floor()
-            .pipe_handle(handle)
+            .state.kernel.sync.named_pipe(handle).copied()
             .map(|record| (record.instance, record.end)),
         "pipe read"
     );
@@ -3256,7 +3102,7 @@ pub(crate) fn handle_pipe_read(
     {
         return arm_pipe_read(ctx, handle, buffer_va, requested, overlapped, association);
     }
-    let Some(outcome) = ctx.state.os_floor().with_pipe(handle, |record, pipe| {
+    let Some(outcome) = with_pipe(ctx.state, handle, |record, pipe| {
         let message_mode = !record.read_mode_byte && !pipe.byte_mode;
         let peer_failure = peer_read_failure(record.end, pipe);
         let ring = match record.end {
@@ -3350,16 +3196,20 @@ pub(crate) fn handle_pipe_read(
 /// Whether `handle` was opened `FILE_FLAG_OVERLAPPED`.
 fn record_overlapped(state: &mut crate::WinApiState, handle: u64) -> bool {
     state
-        .os_floor()
-        .pipe_handle(handle)
+        .kernel
+        .sync
+        .named_pipe(handle)
+        .copied()
         .is_some_and(|record| record.overlapped)
 }
 
 /// Whether `handle` was opened `PIPE_NOWAIT` (reads never block).
 fn record_nowait(state: &mut crate::WinApiState, handle: u64) -> bool {
     state
-        .os_floor()
-        .pipe_handle(handle)
+        .kernel
+        .sync
+        .named_pipe(handle)
+        .copied()
         .is_some_and(|record| record.nowait)
 }
 
@@ -3379,7 +3229,7 @@ fn arm_pipe_read(
     association: (u64, u64),
 ) -> Result<WinApiHandlerResult> {
     let (port, key) = association;
-    let Some(record) = ctx.state.os_floor().pipe_handle(handle) else {
+    let Some(record) = ctx.state.kernel.sync.named_pipe(handle).copied() else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
@@ -3430,7 +3280,7 @@ pub(crate) fn handle_pipe_write(
     }
 
     let association = completion_port_for(&mut *ctx.engine, ctx.state, handle, overlapped);
-    let Some(written) = ctx.state.os_floor().with_pipe(handle, |record, pipe| {
+    let Some(written) = with_pipe(ctx.state, handle, |record, pipe| {
         let peer_failure = peer_write_failure(record.end, pipe);
         let ring = match record.end {
             PipeEnd::Server => &mut pipe.to_client,
@@ -3517,7 +3367,7 @@ pub(crate) fn handle_pipe_write(
         // completion packet is what tells this guest the write finished.
         write_overlapped(&mut *ctx.engine, overlapped, 0, written);
         signal_overlapped_event(&mut *ctx.engine, ctx.state, overlapped);
-        if let Some(port) = ctx.state.os_floor().iocps.get(&port).cloned() {
+        if let Some(port) = ctx.state.kernel.sync.port(port).cloned() {
             port.push(CompletionPacket {
                 bytes: written,
                 key,
@@ -3543,50 +3393,35 @@ pub(crate) fn handle_pipe_flush(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     ctx.finish(1)
 }
 
-/// `CloseHandle` on a pipe end: detach the end and drop undelivered data.
-pub(crate) fn handle_pipe_close(
-    ctx: &mut HandlerContext<'_>,
-    handle: u64,
-) -> Result<WinApiHandlerResult> {
-    let Some(record) = ctx.state.os_floor().pipe_handles.remove(&handle) else {
-        return ctx.finish(0);
-    };
-    // An overlapped read still in flight on this handle completes as aborted
-    // before the handle goes away, which is the last moment it can: the guest
-    // is entitled to the packet for an operation it started.
-    abort_pending_pipe_read(&mut *ctx.engine, ctx.state, handle);
-    detach_pipe_end(record);
-    ctx.state.process.last_error = 0;
-    ctx.finish(1)
-}
-
-/// Close a pipe end without a handler context (`DuplicateHandle`'s
-/// `DUPLICATE_CLOSE_SOURCE`, and `CloseHandle`'s own bookkeeping).
-pub(crate) fn close_pipe_end(state: &mut crate::WinApiState, handle: u64) -> bool {
-    let Some(record) = state.os_floor().pipe_handles.remove(&handle) else {
-        return false;
-    };
-    detach_pipe_end(record);
-    true
-}
-
 /// A process ended: close the pipe ends it still holds. A guest that calls
 /// `TerminateProcess` on itself (every Chromium process does) closes nothing,
 /// and its peers learn that it is gone from the broken pipe alone.
 pub fn close_process_pipes(state: &mut crate::WinApiState) {
-    let named: Vec<PipeHandleRecord> = state
-        .os_floor()
-        .pipe_handles
-        .drain()
-        .map(|(_, record)| record)
+    let sync = &mut state.kernel.sync;
+    let ends: Vec<u64> = sync
+        .objects
+        .iter()
+        .filter(|(_, object)| {
+            matches!(
+                object,
+                KernelObject::PipeEnd(_) | KernelObject::NamedPipe(_)
+            )
+        })
+        .map(|(handle, _)| handle.as_u64())
         .collect();
-    named.into_iter().for_each(detach_pipe_end);
-    state.ipc().close_all_pipe_ends();
+    for handle in ends {
+        sync.release(handle);
+    }
+}
+
+/// `handle` closed: nothing it does completes on a port any more.
+pub(crate) fn forget_port_of(state: &mut crate::WinApiState, handle: u64) {
+    state.os_floor().iocp_associations.remove(&handle);
 }
 
 /// Drop one end of an instance: tell the shared instance which side went away,
 /// and free the name when the server end closes.
-fn detach_pipe_end(record: PipeHandleRecord) {
+fn detach_pipe_end(record: NamedPipeEnd) {
     let Some(shared) = lock_pipes().pipes.get(&record.instance).cloned() else {
         return;
     };
@@ -3729,17 +3564,9 @@ fn call_named_pipe(
     // A completed call releases its temporary client end; a parked one keeps it
     // so the re-entry reads the reply from the same instance.
     if !ctx.state.os_floor().pending_transacts.contains_key(&tid) {
-        close_client_end(ctx.state, handle);
+        ctx.state.kernel.sync.release(handle);
     }
     result
-}
-
-/// Detach a client end without going through `CloseHandle`.
-fn close_client_end(state: &mut crate::WinApiState, handle: u64) {
-    let Some(record) = state.os_floor().pipe_handles.remove(&handle) else {
-        return;
-    };
-    detach_pipe_end(record);
 }
 
 #[expect(
@@ -3767,7 +3594,7 @@ fn transact(
         if length > 0 && in_buffer != 0 {
             ctx.engine.mem_read(in_buffer, &mut data)?;
         }
-        let Some(pushed) = ctx.state.os_floor().with_pipe(handle, |record, pipe| {
+        let Some(pushed) = with_pipe(ctx.state, handle, |record, pipe| {
             if let Some(error) = peer_write_failure(record.end, pipe) {
                 return Err(PipeStall::Failed(error));
             }
@@ -3809,7 +3636,7 @@ fn transact(
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
-    let Some(taken) = ctx.state.os_floor().with_pipe(handle, |record, pipe| {
+    let Some(taken) = with_pipe(ctx.state, handle, |record, pipe| {
         let message_mode = force_message_mode || (!record.read_mode_byte && !pipe.byte_mode);
         let peer_failure = peer_read_failure(record.end, pipe);
         let ring = match record.end {
@@ -4639,13 +4466,24 @@ pub(crate) fn create_job_object(
     } else {
         Some(read_ansi_string_from_cpu(engine, name_va, 256)?.to_ascii_lowercase())
     };
-    let handle = state.kernel.sync.next_handle.as_u64();
-    state.kernel.sync.next_handle = crate::KernelHandle::from(handle.wrapping_add(4));
-    state.os_floor().jobs.insert(handle, JobObject::default());
+    let job = Arc::new(JobObject::default());
     if let Some(name) = name.filter(|name| !name.is_empty()) {
-        state.os_floor().jobs_by_name.insert(name, handle);
+        let by_name = &mut state.os_floor().jobs_by_name;
+        by_name.insert(name, Arc::downgrade(&job));
     }
-    Ok(handle)
+    Ok(state.kernel.sync.insert(KernelObject::Job(job)))
+}
+
+/// The end of `OpenJobObject*`: a new handle to the job named `key`.
+fn open_job(ctx: &mut HandlerContext<'_>, key: &str) -> Result<WinApiHandlerResult> {
+    let job = ctx.state.os_floor().jobs_by_name.get(key);
+    if let Some(job) = job.and_then(Weak::upgrade) {
+        let handle = ctx.state.kernel.sync.insert(KernelObject::Job(job));
+        ctx.finish(handle)
+    } else {
+        ctx.state.set_last_error(ERROR_FILE_NOT_FOUND);
+        ctx.finish(0)
+    }
 }
 
 pub(crate) fn handle_open_job_object_w(
@@ -4657,12 +4495,7 @@ pub(crate) fn handle_open_job_object_w(
         return ctx.finish(0);
     }
     let key = read_wide_string_from_cpu(&mut *ctx.engine, name_va, 256)?.to_ascii_lowercase();
-    if let Some(&handle) = ctx.state.os_floor().jobs_by_name.get(&key) {
-        ctx.finish(handle)
-    } else {
-        ctx.state.set_last_error(ERROR_FILE_NOT_FOUND);
-        ctx.finish(0)
-    }
+    open_job(ctx, &key)
 }
 
 pub(crate) fn handle_open_job_object_a(
@@ -4674,12 +4507,7 @@ pub(crate) fn handle_open_job_object_a(
         return ctx.finish(0);
     }
     let key = read_ansi_string_from_cpu(&mut *ctx.engine, name_va, 256)?.to_ascii_lowercase();
-    if let Some(&handle) = ctx.state.os_floor().jobs_by_name.get(&key) {
-        ctx.finish(handle)
-    } else {
-        ctx.state.set_last_error(ERROR_FILE_NOT_FOUND);
-        ctx.finish(0)
-    }
+    open_job(ctx, &key)
 }
 
 pub(crate) fn handle_set_information_job_object(
@@ -4697,11 +4525,11 @@ pub(crate) fn handle_set_information_job_object(
     if !data.is_empty() && info_va != 0 {
         ctx.engine.mem_read(info_va, &mut data)?;
     }
-    let Some(job) = ctx.state.os_floor().jobs.get_mut(&job_handle) else {
+    let Some(job) = ctx.state.kernel.sync.job(job_handle) else {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
-    job.limit_info = data;
+    *job.limits() = data;
     ctx.finish(1)
 }
 
@@ -4718,11 +4546,11 @@ pub(crate) fn handle_query_information_job_object(
     .unwrap_or(0);
     let ret_len_ptr = arg(&mut *ctx.engine, 4)?;
     let stored = {
-        let Some(job) = ctx.state.os_floor().jobs.get(&job_handle) else {
+        let Some(job) = ctx.state.kernel.sync.job(job_handle) else {
             ctx.state.set_last_error(ERROR_INVALID_HANDLE);
             return ctx.finish(0);
         };
-        job.limit_info.clone()
+        job.limits().clone()
     };
     let copy_len = stored.len().min(info_len);
     if info_va != 0 && info_len > 0 {
@@ -4744,38 +4572,25 @@ pub(crate) fn handle_terminate_job_object(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let job_handle = ctx.engine.read_rcx()?;
-    let Some(job) = ctx.state.os_floor().jobs.get_mut(&job_handle) else {
+    if ctx.state.kernel.sync.job(job_handle).is_none() {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
-    };
-    job.processes.clear();
+    }
     ctx.finish(1)
 }
 
 pub(crate) fn handle_is_process_in_job(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let proc_handle = ctx.engine.read_rcx()?;
-    let job_handle = ctx.engine.read_rdx()?;
+    let _process = ctx.engine.read_rcx()?;
+    let _job = ctx.engine.read_rdx()?;
     let result_ptr = ctx.engine.read_r8()?;
     if result_ptr == 0 {
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
-    let in_job = if job_handle == 0 {
-        ctx.state
-            .os_floor()
-            .jobs
-            .values()
-            .any(|j| j.processes.contains(&proc_handle))
-    } else {
-        ctx.state
-            .os_floor()
-            .jobs
-            .get(&job_handle)
-            .is_some_and(|j| j.processes.contains(&proc_handle))
-    };
-    write_u32(&mut *ctx.engine, result_ptr, u32::from(in_job))?;
+    // `AssignProcessToJobObject` only says yes: no process is ever in a job.
+    write_u32(&mut *ctx.engine, result_ptr, 0)?;
     ctx.finish(1)
 }
 
@@ -4979,7 +4794,7 @@ mod tests {
         fn collect_inherited(
             &mut self,
             listed: Option<&[u64]>,
-        ) -> Vec<crate::ipc::InheritedHandle> {
+        ) -> Vec<crate::handle_table::InheritedHandle> {
             crate::kernel32::ipc::InheritedSpawnState::collect(
                 &mut self.state,
                 &mut self.engine,
@@ -5933,15 +5748,20 @@ mod tests {
         /// A guest directory-watch anchor on a fresh host temp directory,
         /// associated with `port` under `key`.
         fn watch_anchor(&mut self, port: u64, key: u64) -> (u64, std::path::PathBuf) {
-            // A fresh handle value, so two anchors in one test never collide.
-            let handle = self.state.os_floor().alloc_handle();
-            let host =
-                std::env::temp_dir().join(format!("wie-iocp-{}-{handle:#x}", std::process::id()));
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let host = std::env::temp_dir().join(format!("wie-iocp-{}-{id}", std::process::id()));
             std::fs::create_dir_all(&host).expect("create watch directory");
-            self.state.kernel.sync.watch_handles.insert(
-                handle,
-                Arc::new(DirectoryWatchObject::new("C:\\watch", host.clone())),
-            );
+            let handle = crate::kernel32::file_io::allocate_open_file(
+                &mut self.state,
+                "C:\\watch",
+                Vec::new(),
+                Some(host.clone()),
+            )
+            .expect("open the watched directory");
+            self.state.kernel.sync.file_mut(handle).expect("file").watch = Some(Arc::new(
+                DirectoryWatchObject::new("C:\\watch", host.clone()),
+            ));
             self.associate(handle, port, key);
             (handle, host)
         }
@@ -5995,9 +5815,9 @@ mod tests {
         let mut h = Harness::new();
         let port = h.create_port();
         h.state
-            .os_floor()
-            .iocps
-            .get(&port)
+            .kernel
+            .sync
+            .port(port)
             .expect("port")
             .push(CompletionPacket {
                 bytes: 0,
@@ -6104,9 +5924,8 @@ mod tests {
             .state
             .kernel
             .sync
-            .watch_handles
-            .get(&handle)
-            .cloned()
+            .file(handle)
+            .and_then(|file| file.watch.clone())
             .expect("watch anchor");
         object.push(crate::sync_obj::FileNotifyRecord {
             action: crate::sync_obj::FILE_ACTION_ADDED,
@@ -6236,9 +6055,8 @@ mod tests {
             .state
             .kernel
             .sync
-            .watch_handles
-            .get(&handle)
-            .cloned()
+            .file(handle)
+            .and_then(|file| file.watch.clone())
             .expect("watch anchor");
         object.push(crate::sync_obj::FileNotifyRecord {
             action: crate::sync_obj::FILE_ACTION_ADDED,
@@ -6300,12 +6118,9 @@ mod tests {
 
         // Chromium's shape: the client end is what the child gets, and it is
         // marked inheritable before `CreateProcessW`.
-        parent.state.ipc().set_inheritable(client, true);
-        let inherited = crate::kernel32::ipc::inherited_handles(&mut parent.state);
-        let values: Vec<u64> = inherited
-            .iter()
-            .map(crate::ipc::InheritedHandle::handle)
-            .collect();
+        parent.state.kernel.sync.set_inheritable(client, true);
+        let inherited = parent.state.kernel.sync.inherited_handles();
+        let values: Vec<u64> = inherited.iter().map(|entry| entry.handle).collect();
         assert_eq!(values, vec![client], "only the marked end travels");
 
         // The invitation the browser sends first, before the child exists.
@@ -6318,7 +6133,13 @@ mod tests {
             &crate::ipc::SpawnStdio::default(),
         );
         assert!(
-            child.state.os_floor().pipe_handle(client).is_some(),
+            child
+                .state
+                .kernel
+                .sync
+                .named_pipe(client)
+                .copied()
+                .is_some(),
             "the child must know the parent's handle value"
         );
 
@@ -6359,30 +6180,21 @@ mod tests {
         let mut parent = Harness::new();
         let server = parent.create_server_named(&name, 0);
         let client = parent.open_client_named(&name, 0);
-        parent.state.ipc().set_inheritable(client, true);
+        parent.state.kernel.sync.set_inheritable(client, true);
 
         let listed = parent.collect_inherited(Some(&[client]));
-        let values: Vec<u64> = listed
-            .iter()
-            .map(crate::ipc::InheritedHandle::handle)
-            .collect();
+        let values: Vec<u64> = listed.iter().map(|entry| entry.handle).collect();
         assert_eq!(values, vec![client], "the listed end travels");
 
         // A list naming something else drops it: the documented meaning of the
         // attribute is "only these", not "at least these".
         let unlisted = parent.collect_inherited(Some(&[server]));
-        let values: Vec<u64> = unlisted
-            .iter()
-            .map(crate::ipc::InheritedHandle::handle)
-            .collect();
+        let values: Vec<u64> = unlisted.iter().map(|entry| entry.handle).collect();
         assert!(!values.contains(&client), "an unlisted end must not travel");
 
         // Without a list, every marked end travels.
         let all = parent.collect_inherited(None);
-        let values: Vec<u64> = all
-            .iter()
-            .map(crate::ipc::InheritedHandle::handle)
-            .collect();
+        let values: Vec<u64> = all.iter().map(|entry| entry.handle).collect();
         assert_eq!(values, vec![client]);
     }
 
@@ -6523,7 +6335,7 @@ mod tests {
             if step < 2 {
                 writer.pipe_write(server, b"piece");
             } else {
-                assert!(close_pipe_end(&mut writer.state, server));
+                assert!(crate::xproc::close_source(&mut writer.state, server));
             }
             assert_ne!(
                 park.queue.observe(),
@@ -6539,15 +6351,13 @@ mod tests {
         // Re-arming the same port must not grow the list, and an end that is
         // gone wakes nobody.
         let armed = |h: &mut Harness, handle| {
-            h.state
-                .os_floor()
-                .with_pipe(handle, |_, pipe| {
-                    (
-                        pipe.client_waiters.armed.len(),
-                        pipe.server_waiters.armed.len(),
-                    )
-                })
-                .expect("pipe")
+            with_pipe(&h.state, handle, |_, pipe| {
+                (
+                    pipe.client_waiters.armed.len(),
+                    pipe.server_waiters.armed.len(),
+                )
+            })
+            .expect("pipe")
         };
         assert_eq!(armed(&mut reader, client), (1, 0));
     }
@@ -6559,7 +6369,7 @@ mod tests {
         let mut h = Harness::new();
         h.set_regs(0, 0, 0, 1);
         let handle = h.call_ok(handle_create_io_completion_port);
-        let port = Arc::clone(h.state.os_floor().iocps.get(&handle).expect("port"));
+        let port = Arc::clone(h.state.kernel.sync.port(handle).expect("port"));
         let observed = port.wake.observe();
         port.wake.wake();
         let waited = wait_for_packet(&mut h.state, handle, &port, crate::INFINITE, observed);
@@ -6579,9 +6389,9 @@ mod tests {
         let client = reader.open_client_named(&name, 0);
         reader
             .state
-            .os_floor()
-            .pipe_handles
-            .get_mut(&client)
+            .kernel
+            .sync
+            .named_pipe_mut(client)
             .expect("client end")
             .overlapped = true;
         let (event_handle, event) = reader.state.kernel.sync.register_event(true, false);
@@ -6698,7 +6508,7 @@ mod tests {
         h.set_regs(client, DATA_SCRATCH, 5, 0);
         h.stack_args(&[overlapped]);
         assert_eq!(h.call_ok(crate::kernel32::file_io::handle_write_file), 1);
-        let queue = h.state.os_floor().iocps.get(&port).cloned().expect("port");
+        let queue = h.state.kernel.sync.port(port).cloned().expect("port");
         assert!(queue.pop().is_none(), "no packet for a marked event");
     }
 
@@ -6710,20 +6520,17 @@ mod tests {
         let mut h = Harness::new();
         let server = h.create_server_named(&name, 0);
         let client = h.open_client_named(&name, 0);
-        if let Some(record) = h.state.os_floor().pipe_handles.get_mut(&client) {
+        if let Some(record) = h.state.kernel.sync.named_pipe_mut(client) {
             record.overlapped = true;
         }
         h.set_regs(0, 0, 0, 1);
         let port = h.call_ok(handle_create_io_completion_port);
         h.set_regs(client, port, 9, 1);
         assert_eq!(h.call_ok(handle_create_io_completion_port), port);
-        let queue = h.state.os_floor().iocps.get(&port).cloned().expect("port");
+        let queue = h.state.kernel.sync.port(port).cloned().expect("port");
 
-        let capacity = h
-            .state
-            .os_floor()
-            .with_pipe(client, |_, pipe| pipe.to_server.capacity)
-            .expect("pipe");
+        let capacity =
+            with_pipe(&h.state, client, |_, pipe| pipe.to_server.capacity).expect("pipe");
         let fill = u64::try_from(capacity).expect("fits");
         let mut overlapped = 0xB200_u64;
         for _ in 0..2 {
@@ -6731,7 +6538,7 @@ mod tests {
             h.set_regs(client, DATA_SCRATCH, fill.min(256), 0);
             h.stack_args(&[overlapped]);
             // Shrink the buffer to one write, so the second does not fit.
-            h.state.os_floor().with_pipe(client, |_, pipe| {
+            with_pipe(&h.state, client, |_, pipe| {
                 pipe.to_server.capacity = 256;
             });
             assert_eq!(h.call_ok(crate::kernel32::file_io::handle_write_file), 0);
@@ -6758,7 +6565,7 @@ mod tests {
         let client = h.open_client_named(&name, attributes);
         assert_ne!(client, INVALID_HANDLE_VALUE);
         assert!(
-            h.state.ipc().is_inheritable(client),
+            h.state.kernel.sync.is_inheritable(client),
             "bInheritHandle must reach the inheritance table"
         );
     }
@@ -6771,15 +6578,21 @@ mod tests {
         let name = unique_pipe_name("xproc");
         let mut server_session = Harness::new();
         let server = server_session.create_server_named(&name, 0);
-        let ticket =
-            export_pipe_end(&mut server_session.state, server).expect("export the server end");
+        let ticket = crate::xproc::describe(&mut server_session.state, server)
+            .expect("export the server end");
 
         let mut child_session = Harness::with_state(test_state());
-        let imported = import_pipe_end(&mut child_session.state, ticket);
+        let imported = crate::xproc::insert(&mut child_session.state, ticket, 0, false)
+            .expect("import the server end");
         // Handle values are per-process namespaces; what matters is that the
         // CHILD's table resolves the value it was handed.
         assert!(
-            child_session.state.os_floor().is_pipe_handle(imported),
+            child_session
+                .state
+                .kernel
+                .sync
+                .named_pipe(imported)
+                .is_some(),
             "the child's handle names the same instance"
         );
 
@@ -6787,11 +6600,16 @@ mod tests {
         // working. This is the property Chromium's channel depends on after a
         // `DuplicateHandle` + `CloseHandle` of its own copy.
         assert!(
-            close_pipe_end(&mut server_session.state, server),
+            crate::xproc::close_source(&mut server_session.state, server),
             "the parent's handle closes"
         );
         assert!(
-            child_session.state.os_floor().is_pipe_handle(imported),
+            child_session
+                .state
+                .kernel
+                .sync
+                .named_pipe(imported)
+                .is_some(),
             "the child's copy survives"
         );
     }
@@ -6804,15 +6622,41 @@ mod tests {
         let mut child = Harness::with_state(test_state());
         let server = parent.create_server_named(&name, 0);
         let _client = child.open_client_named(&name, 0);
-        let state = |h: &mut Harness| {
-            h.state
-                .os_floor()
-                .with_pipe(server, |_, pipe| pipe.state)
-                .expect("pipe")
-        };
+        let state =
+            |h: &mut Harness| with_pipe(&h.state, server, |_, pipe| pipe.state).expect("pipe");
         assert_eq!(state(&mut parent), PipeState::Connected);
         close_process_pipes(&mut child.state);
         assert_eq!(state(&mut parent), PipeState::Closing);
+    }
+
+    /// Whatever call closes a pipe end, the peer learns of it.
+    #[test]
+    fn a_closed_handle_breaks_its_pipe() {
+        let mut h = Harness::new();
+        let server = h.create_server(0);
+        let client = h.open_client();
+        assert!(crate::handle_table::close(
+            Some(&mut h.engine),
+            &mut h.state,
+            client
+        ));
+        assert_eq!(h.pipe_read(server, 32, 0xA070).expect("end of file"), 0);
+        assert_eq!(h.state.process.last_error, ERROR_BROKEN_PIPE);
+    }
+
+    /// A getter that waits on a port when its handle closes returns, as Windows
+    /// documents; a later one names no port at all.
+    #[test]
+    fn closing_a_port_ends_the_wait_on_it() {
+        let mut h = Harness::new();
+        let port = h.create_port();
+        assert!(h.gqcs(port, 0xFFFF_FFFF).is_err(), "nothing queued: parks");
+        h.set_regs(port, 0, 0, 0);
+        assert_eq!(h.call_ok(crate::kernel32::file_io::handle_close_handle), 1);
+        assert_eq!(h.gqcs(port, 0xFFFF_FFFF).expect("abandoned"), 0);
+        assert_eq!(h.state.process.last_error, ERROR_ABANDONED_WAIT_0);
+        assert_eq!(h.gqcs(port, 0xFFFF_FFFF).expect("no port"), 0);
+        assert_eq!(h.state.process.last_error, ERROR_INVALID_HANDLE);
     }
 
     /// How libuv reads a child's output: a zero-byte read waits for data and

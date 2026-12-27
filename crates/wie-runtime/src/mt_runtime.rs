@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use wie_cpu::activity::{self, Activity};
 use wie_cpu::{CpuEngine, GuestMemory, IcedCpu, RunUntilHook};
 use wie_winapi::port::{GuestHeap, PendingSpawn, WinApiState};
 
@@ -635,7 +636,7 @@ fn elapsed_ns(t0: Instant) -> u64 {
 /// `lock`, so a channel→state cycle panics rather than parking the thread.
 pub(crate) fn lock_wait<'a>(m: &'a Mutex<WinApiState>, stats: &LockWaitStats) -> OrderedState<'a> {
     let scope = wie_winapi::lock_order::enter(wie_winapi::lock_order::Lock::State);
-    wie_winapi::lock_order::Ordered::wrap(scope, lock_timed(m, stats))
+    wie_winapi::lock_order::Ordered::wrap(scope, lock_timed(m, stats), m)
 }
 
 /// [`lock_wait`] without the lock-order record: the timing half, generic over
@@ -671,6 +672,7 @@ pub(crate) fn lock_timed<'a, T>(m: &'a Mutex<T>, stats: &LockWaitStats) -> Mutex
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
+            let _waiting = activity::enter(Activity::StateLock);
             // Contended: spin before parking. A handler holds this lock for
             // microseconds (`mt_stress` worst case 32 µs), while a park/wake
             // pair costs several syscalls — so a bounded spin absorbs the hold
@@ -922,6 +924,9 @@ pub(crate) struct ProcessResources {
     /// would never fire — the stop has to unwind inside the pump, like a
     /// host stop.
     pub(crate) frame_stop_target: std::sync::atomic::AtomicU64,
+    /// What the primary thread keeps between two quanta. Here and not in the
+    /// pump, which returns in between.
+    pub(crate) primary_link: crate::quantum::ThreadLink,
     /// Distinct per-thread TEB pages for guest workers, shared with the
     /// worker threads (they return their page on exit).
     pub(crate) worker_teb_pool: Arc<Mutex<WorkerTebPool>>,
@@ -1398,6 +1403,11 @@ impl QuantumHooks for WorkerHooks {
         self.timing.enabled()
     }
 
+    /// [`crate::thread_rips`] is sampled in [`Self::on_activated`].
+    fn needs_activation(&self) -> bool {
+        wie_winapi::port::frame_timing_enabled()
+    }
+
     fn on_emu_time(&mut self, _core: &mut QuantumCore<'_>, ns: u128) {
         self.timing.add_emu(ns);
     }
@@ -1496,7 +1506,7 @@ impl QuantumHooks for WorkerHooks {
             pending.dispatch_rsp,
             outer_return,
         )?;
-        winapi_state.publish_last_error_to_guest(core.engine());
+        core.publish_last_error(winapi_state);
         Ok(Step::Next)
     }
 
@@ -1887,6 +1897,7 @@ fn run_worker(
         }
     }
 
+    let mut link = crate::quantum::ThreadLink::default();
     let mut core = match QuantumCore::new(
         &mut *engine,
         &config,
@@ -1894,6 +1905,7 @@ fn run_worker(
         &shared_heap,
         tid,
         &lock_wait_stats,
+        &mut link,
     ) {
         Ok(core) => core,
         Err(e) => {
@@ -2157,6 +2169,7 @@ mod tests {
             shared_message_queue: Arc::new(Mutex::new(wie_winapi::port::MessageQueue::default())),
             worker_joins: Vec::new(),
             frame_stop_target: std::sync::atomic::AtomicU64::new(0),
+            primary_link: crate::quantum::ThreadLink::default(),
             worker_teb_pool: Arc::new(Mutex::new(test_pool())),
         };
 

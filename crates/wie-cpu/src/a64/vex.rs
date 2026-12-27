@@ -30,7 +30,7 @@ use iced_x86::{Code, EncodingKind, Instruction, Mnemonic, OpKind, Register};
 
 use super::asm;
 use super::flags::LiveFlags;
-use super::translate::{ADDR, Constant, Emitter, TranslateError, XmmAlias, unsupported};
+use super::translate::{ADDR, Emitter, TranslateError, XmmAlias, unsupported};
 
 /// Scratch NEON registers for the upper-half pass: the destination (preloaded
 /// with the first source) and the second source. The legacy lowerings own
@@ -538,6 +538,8 @@ fn is_vector(reg: Register) -> bool {
     reg.is_xmm() || reg.is_ymm()
 }
 
+const MRS_TPIDR_EL0: u32 = 0xD53B_D040;
+
 /// Which half a pass works on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Half {
@@ -546,9 +548,10 @@ enum Half {
 }
 
 impl Emitter {
-    /// `ymm_hi` page address into [`ADDR`].
+    /// Address of the vCPU's page of `ymm` upper halves into [`ADDR`]:
+    /// `TPIDR_EL0`, which the engine sets, so that the unit names no vCPU.
     pub(super) fn ymm_page(&mut self) {
-        self.constant(Constant::YmmHi, ADDR);
+        self.op(MRS_TPIDR_EL0 | ADDR);
     }
 
     /// `ldr`/`str q<reg>, [ADDR, #16 * index]`, the page's slot for `ymm<index>`.

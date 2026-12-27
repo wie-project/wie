@@ -1431,7 +1431,7 @@ pub enum WinApiControlSignal {
         ///
         /// `bInheritHandles = TRUE` copies every `HANDLE_FLAG_INHERIT` handle
         /// into the child's tables; the list is empty otherwise.
-        inherited: Vec<crate::ipc::InheritedHandle>,
+        inherited: Vec<crate::handle_table::InheritedHandle>,
         /// The child's std handles and CRT files, from `STARTUPINFO`.
         stdio: crate::ipc::SpawnStdio,
         /// `CREATE_SUSPENDED`: build the child session, then hold its primary
@@ -1548,28 +1548,27 @@ pub enum HostParkReason {
     ///
     /// Same lock rule as [`HostParkReason::Sleep`]: the handler runs with the
     /// shared WinAPI state lock held, so the wait happens in the runtime with
-    /// no lock held. WIE keeps no waiter table keyed by guest address, so the
-    /// park is a short spurious-wake slice and the call completes with `TRUE`
-    /// — Windows explicitly permits spurious wakes, and the guest re-checks
-    /// the value and loops.
+    /// no lock held, on the registration the handler left in
+    /// `SyncState::address_wait`.
     WaitOnAddress {
-        /// Requested timeout in ms (`INFINITE` = forever), carried for
-        /// diagnostics; the park slices to a short wake slice either way.
+        /// Requested timeout in ms (`INFINITE` = forever).
         timeout_ms: u32,
+        /// `RtlWaitOnAddress`, which returns an `NTSTATUS` instead of a `BOOL`.
+        nt_status: bool,
     },
     /// Waiting on a Windows `CONDITION_VARIABLE` (`SleepConditionVariableCS` /
     /// `SleepConditionVariableSRW`).
     ///
     /// The handler atomically released the associated lock, registered this
-    /// thread on the CV's wait queue (sampling `observed_gen`), and recorded
+    /// thread on the CV's wait queue (as `ticket`), and recorded
     /// the lock to re-acquire in [`crate::SyncState::cv_pending`]. The runtime
     /// parks outside the WinAPI lock, records whether the wait timed out, and
     /// re-enters the handler to re-acquire the lock and return `BOOL`.
     ConditionVariable {
         /// Guest `CONDITION_VARIABLE*` VA.
         cv: u64,
-        /// Broadcast generation observed before releasing the WinAPI lock.
-        observed_gen: u64,
+        /// This wait on the queue, registered before the lock was released.
+        ticket: u64,
         /// Timeout in ms (`INFINITE` = forever).
         timeout_ms: u32,
     },

@@ -342,174 +342,288 @@ pub(crate) const EXPORTS: &[&str] = &[
 ];
 
 /// Soft-dispatch path for ADVAPI32 exports not yet in the dense `WinApiId` table.
+pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandler> {
+    let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
+        // Service Control Manager: create/open/query/control/enumerate services
+        // and run a service main through StartServiceCtrlDispatcher.
+        "openscmanagera" => services::handle_open_sc_manager_a,
+
+        "openscmanagerw" => services::handle_open_sc_manager_w,
+
+        "createservicea" => services::handle_create_service_a,
+
+        "createservicew" => services::handle_create_service_w,
+
+        "openservicea" => services::handle_open_service_a,
+
+        "openservicew" => services::handle_open_service_w,
+
+        "deleteservice" => services::handle_delete_service,
+
+        "startservicea" => services::handle_start_service_a,
+
+        "startservicew" => services::handle_start_service_w,
+
+        "controlservice" => services::handle_control_service,
+
+        "queryservicestatus" => services::handle_query_service_status,
+
+        "queryservicestatusex" => services::handle_query_service_status_ex,
+
+        "queryserviceconfiga" => services::handle_query_service_config_a,
+
+        "queryserviceconfigw" => services::handle_query_service_config_w,
+
+        "enumservicesstatusexa" => services::handle_enum_services_status_ex_a,
+
+        "enumservicesstatusexw" => services::handle_enum_services_status_ex_w,
+
+        "startservicectrldispatchera" => services::handle_start_service_ctrl_dispatcher_a,
+
+        "startservicectrldispatcherw" => services::handle_start_service_ctrl_dispatcher_w,
+
+        "registerservicectrlhandlera" => services::handle_register_service_ctrl_handler_a,
+
+        "registerservicectrlhandlerw" => services::handle_register_service_ctrl_handler_w,
+
+        "registerservicectrlhandlerexa" => services::handle_register_service_ctrl_handler_ex_a,
+
+        "registerservicectrlhandlerexw" => services::handle_register_service_ctrl_handler_ex_w,
+
+        "setservicestatus" => services::handle_set_service_status,
+
+        "closeservicehandle" => services::handle_close_service_handle,
+
+        "regopencurrentuser" => handle_reg_open_current_user,
+
+        "regopenkeyexw" => handle_reg_open_key_ex_w,
+
+        "regqueryinfokeyw" | "regqueryinfokeya" => handle_reg_query_info_key,
+
+        // The legacy pair Wine's PE shell32 reaches for the explorer settings.
+        "reggetvaluew" => handle_reg_get_value_w,
+
+        "regqueryvaluew" => handle_reg_query_value_w,
+
+        "regqueryvaluea" => handle_reg_query_value_a,
+
+        "regcreatekeyexw" => handle_reg_create_key_ex_w,
+
+        // The legacy pair Wine's PE code reaches from `kernelbase`.
+        "regcreatekeyw" => handle_reg_create_key_w,
+
+        "regcreatekeya" => handle_reg_create_key_a,
+
+        "regenumkeyexw" => |ctx| handle_reg_enum_key_ex(ctx, true),
+
+        "regenumkeyexa" => |ctx| handle_reg_enum_key_ex(ctx, false),
+
+        "regenumvaluew" | "regenumvaluea" => handle_reg_enum_value,
+
+        "regdeletevaluew" => handle_reg_delete_value_w,
+
+        "regdeletekeyw" => handle_reg_delete_key_w,
+
+        "regdeletekeya" => handle_reg_delete_key_a,
+
+        "regflushkey" => handle_reg_flush_key,
+
+        "regsavekeyw" | "regsavekeya" => handle_reg_save_key,
+
+        // The CryptoAPI CSP surface: Windows exports these from `advapi32.dll`,
+        // and Wine's `crypt32.dll` forwards them here, so the handlers live
+        // beside the registry ones in `crypt.rs`.
+        "cryptacquirecontexta" => crypt::handle_crypt_acquire_context_a,
+
+        "cryptacquirecontextw" => crypt::handle_crypt_acquire_context_w,
+
+        "cryptcontextaddref" => crypt::handle_crypt_context_add_ref,
+
+        "cryptenumprovidersa" => |ctx| crypt::handle_crypt_enum_providers(ctx, false),
+
+        "cryptenumprovidersw" => |ctx| crypt::handle_crypt_enum_providers(ctx, true),
+
+        "cryptenumprovidertypesa" => |ctx| crypt::handle_crypt_enum_provider_types(ctx, false),
+
+        "cryptenumprovidertypesw" => |ctx| crypt::handle_crypt_enum_provider_types(ctx, true),
+
+        "cryptreleasecontext" => crypt::handle_crypt_release_context,
+
+        "cryptgenrandom" => crypt::handle_crypt_gen_random,
+
+        "cryptcreatehash" => crypt::handle_crypt_create_hash,
+
+        "cryptderivekey" => crypt::handle_crypt_derive_key,
+
+        "cryptdestroyhash" => crypt::handle_crypt_destroy_hash,
+
+        "cryptdestroykey" => crypt::handle_crypt_destroy_key,
+
+        "cryptencrypt" => crypt::handle_crypt_encrypt,
+
+        "cryptdecrypt" => crypt::handle_crypt_decrypt,
+
+        "crypthashdata" => crypt::handle_crypt_hash_data,
+
+        "cryptgethashparam" => crypt::handle_crypt_get_hash_param,
+
+        "openprocesstoken" => handle_open_process_token,
+
+        "adjusttokenprivileges" => handle_adjust_token_privileges,
+
+        "gettokeninformation" => handle_get_token_information,
+
+        "lookupaccountsidw" => handle_lookup_account_sid_w,
+
+        "lookupprivilegevaluew" | "lookupprivilegevaluea" => handle_lookup_privilege_value,
+
+        "systemfunction036" => handle_system_function036,
+
+        // `advapi32` only re-exports the identity getters; kernel32 serves them.
+        "getusernamew" => crate::kernel32::handle_get_user_name_w,
+
+        "getusernamea" => crate::kernel32::handle_get_user_name_a,
+
+        "getfilesecurityw" | "getfilesecuritya" => handle_get_file_security,
+
+        "setfilesecurityw" | "setfilesecuritya" => handle_set_file_security,
+
+        "getsecurityinfo" => handle_get_security_info,
+
+        "isvalidsid" => handle_is_valid_sid,
+
+        "getlengthsid" => handle_get_length_sid,
+
+        "copysid" => handle_copy_sid,
+
+        "getsidsubauthoritycount" => handle_get_sid_sub_authority_count,
+
+        "getsidsubauthority" => handle_get_sid_sub_authority,
+
+        "isvalidsecuritydescriptor" => handle_is_valid_security_descriptor,
+
+        "getsecuritydescriptorcontrol" => handle_get_security_descriptor_control,
+
+        "getsecuritydescriptorowner" => handle_get_security_descriptor_owner,
+
+        "getsecuritydescriptorgroup" => handle_get_security_descriptor_group,
+
+        "getsecuritydescriptorsacl" => handle_get_security_descriptor_sacl,
+
+        "getsecuritydescriptordacl" => handle_get_security_descriptor_dacl,
+
+        "buildtrusteewithsidw" => handle_build_trustee_with_sid_w,
+
+        "eventregister" => etw::handle_event_register,
+
+        "eventunregister" => etw::handle_event_unregister,
+
+        "eventsetinformation" => etw::handle_event_set_information,
+
+        "eventwrite" => etw::handle_event_write,
+
+        "eventwritetransfer" => etw::handle_event_write_transfer,
+
+        "eventenabled" => etw::handle_event_enabled,
+
+        "setentriesinaclw" => handle_set_entries_in_acl_w,
+
+        "istextunicode" => handle_istextunicode,
+
+        // The security surface Chromium's delay-load covers: SIDs, ACLs,
+        // descriptors and the token / impersonation calls live in `security.rs`.
+        "allocateandinitializesid" => security::handle_allocate_and_initialize_sid,
+
+        "freesid" => security::handle_free_sid,
+
+        "equalsid" => security::handle_equal_sid,
+
+        "convertsidtostringsidw" => security::handle_convert_sid_to_string_sid_w,
+
+        "convertstringsidtosidw" => security::handle_convert_string_sid_to_sid_w,
+
+        "checktokenmembership" => security::handle_check_token_membership,
+
+        "initializeacl" => security::handle_initialize_acl,
+
+        "isvalidacl" => security::handle_is_valid_acl,
+
+        "getace" => security::handle_get_ace,
+
+        "addmandatoryace" => security::handle_add_mandatory_ace,
+
+        "addconditionalace" => security::handle_add_conditional_ace,
+
+        "mapgenericmask" => security::handle_map_generic_mask,
+
+        "buildexplicitaccesswithnamew" => security::handle_build_explicit_access_with_name_w,
+
+        "buildsecuritydescriptorw" => security::handle_build_security_descriptor_w,
+
+        "convertstringsecuritydescriptortosecuritydescriptorw" => {
+            security::handle_convert_string_sd_to_sd_w
+        }
+
+        "getnamedsecurityinfow" => security::handle_get_named_security_info_w,
+
+        "setnamedsecurityinfow" => security::handle_set_named_security_info_w,
+
+        "setsecurityinfo" => security::handle_set_security_info,
+
+        "accesscheck" => security::handle_access_check,
+
+        "openthreadtoken" => security::handle_open_thread_token,
+
+        "duplicatetoken" => security::handle_duplicate_token,
+
+        "duplicatetokenex" => security::handle_duplicate_token_ex,
+
+        "createrestrictedtoken" => security::handle_create_restricted_token,
+
+        "settokeninformation" => security::handle_set_token_information,
+
+        "setthreadtoken" => security::handle_set_thread_token,
+
+        "reverttoself" => security::handle_revert_to_self,
+
+        "impersonateanonymoustoken" => security::handle_impersonate_anonymous_token,
+
+        "impersonateloggedonuser" => security::handle_impersonate_logged_on_user,
+
+        "impersonateself" => security::handle_impersonate_self,
+
+        "impersonatenamedpipeclient" => security::handle_impersonate_named_pipe_client,
+
+        // `CreateProcessAsUserW` is `CreateProcessW` with the token dropped.
+        "createprocessasuserw" => security::handle_create_process_as_user_w,
+
+        // The CSP calls WIE cannot answer: each reports its documented
+        // `NTE_*` instead of a plausible-looking success.
+        "cryptgetprovparam" => crypt::handle_crypt_get_prov_param,
+
+        "cryptsethashparam" => crypt::handle_crypt_set_hash_param,
+
+        "cryptsignhashw" => crypt::handle_crypt_sign_hash_w,
+
+        "regdeletekeyexw" => handle_reg_delete_key_ex_w,
+
+        "regrenamekey" => handle_reg_rename_key,
+
+        "regdisablepredefinedcache" => handle_reg_disable_predefined_cache,
+
+        "regnotifychangekeyvalue" => handle_reg_notify_change_key_value,
+
+        _ => return None,
+    };
+    Some(handler)
+}
+
+#[cfg(test)]
 pub fn dispatch_advapi32_extra(
     ctx: &mut HandlerContext<'_>,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let lowercase_name = name.to_ascii_lowercase();
-    match lowercase_name.as_str() {
-        // Service Control Manager: create/open/query/control/enumerate services
-        // and run a service main through StartServiceCtrlDispatcher.
-        "openscmanagera" => Ok(Some(services::handle_open_sc_manager_a(ctx)?)),
-        "openscmanagerw" => Ok(Some(services::handle_open_sc_manager_w(ctx)?)),
-        "createservicea" => Ok(Some(services::handle_create_service_a(ctx)?)),
-        "createservicew" => Ok(Some(services::handle_create_service_w(ctx)?)),
-        "openservicea" => Ok(Some(services::handle_open_service_a(ctx)?)),
-        "openservicew" => Ok(Some(services::handle_open_service_w(ctx)?)),
-        "deleteservice" => Ok(Some(services::handle_delete_service(ctx)?)),
-        "startservicea" => Ok(Some(services::handle_start_service_a(ctx)?)),
-        "startservicew" => Ok(Some(services::handle_start_service_w(ctx)?)),
-        "controlservice" => Ok(Some(services::handle_control_service(ctx)?)),
-        "queryservicestatus" => Ok(Some(services::handle_query_service_status(ctx)?)),
-        "queryservicestatusex" => Ok(Some(services::handle_query_service_status_ex(ctx)?)),
-        "queryserviceconfiga" => Ok(Some(services::handle_query_service_config_a(ctx)?)),
-        "queryserviceconfigw" => Ok(Some(services::handle_query_service_config_w(ctx)?)),
-        "enumservicesstatusexa" => Ok(Some(services::handle_enum_services_status_ex_a(ctx)?)),
-        "enumservicesstatusexw" => Ok(Some(services::handle_enum_services_status_ex_w(ctx)?)),
-        "startservicectrldispatchera" => {
-            Ok(Some(services::handle_start_service_ctrl_dispatcher_a(ctx)?))
-        }
-        "startservicectrldispatcherw" => {
-            Ok(Some(services::handle_start_service_ctrl_dispatcher_w(ctx)?))
-        }
-        "registerservicectrlhandlera" => {
-            Ok(Some(services::handle_register_service_ctrl_handler_a(ctx)?))
-        }
-        "registerservicectrlhandlerw" => {
-            Ok(Some(services::handle_register_service_ctrl_handler_w(ctx)?))
-        }
-        "registerservicectrlhandlerexa" => Ok(Some(
-            services::handle_register_service_ctrl_handler_ex_a(ctx)?,
-        )),
-        "registerservicectrlhandlerexw" => Ok(Some(
-            services::handle_register_service_ctrl_handler_ex_w(ctx)?,
-        )),
-        "setservicestatus" => Ok(Some(services::handle_set_service_status(ctx)?)),
-        "closeservicehandle" => Ok(Some(services::handle_close_service_handle(ctx)?)),
-        "regopencurrentuser" => Ok(Some(handle_reg_open_current_user(ctx)?)),
-        "regopenkeyexw" => Ok(Some(handle_reg_open_key_ex_w(ctx)?)),
-        "regqueryinfokeyw" | "regqueryinfokeya" => Ok(Some(handle_reg_query_info_key(ctx)?)),
-        // The legacy pair Wine's PE shell32 reaches for the explorer settings.
-        "reggetvaluew" => Ok(Some(handle_reg_get_value_w(ctx)?)),
-        "regqueryvaluew" => Ok(Some(handle_reg_query_value_w(ctx)?)),
-        "regqueryvaluea" => Ok(Some(handle_reg_query_value_a(ctx)?)),
-        "regcreatekeyexw" => Ok(Some(handle_reg_create_key_ex_w(ctx)?)),
-        // The legacy pair Wine's PE code reaches from `kernelbase`.
-        "regcreatekeyw" => Ok(Some(handle_reg_create_key_w(ctx)?)),
-        "regcreatekeya" => Ok(Some(handle_reg_create_key_a(ctx)?)),
-        "regenumkeyexw" => Ok(Some(handle_reg_enum_key_ex(ctx, true)?)),
-        "regenumkeyexa" => Ok(Some(handle_reg_enum_key_ex(ctx, false)?)),
-        "regenumvaluew" | "regenumvaluea" => Ok(Some(handle_reg_enum_value(ctx)?)),
-        "regdeletevaluew" => Ok(Some(handle_reg_delete_value_w(ctx)?)),
-        "regdeletekeyw" => Ok(Some(handle_reg_delete_key_w(ctx)?)),
-        "regdeletekeya" => Ok(Some(handle_reg_delete_key_a(ctx)?)),
-        "regflushkey" => Ok(Some(handle_reg_flush_key(ctx)?)),
-        "regsavekeyw" | "regsavekeya" => Ok(Some(handle_reg_save_key(ctx)?)),
-        // The CryptoAPI CSP surface: Windows exports these from `advapi32.dll`,
-        // and Wine's `crypt32.dll` forwards them here, so the handlers live
-        // beside the registry ones in `crypt.rs`.
-        "cryptacquirecontexta" => Ok(Some(crypt::handle_crypt_acquire_context_a(ctx)?)),
-        "cryptacquirecontextw" => Ok(Some(crypt::handle_crypt_acquire_context_w(ctx)?)),
-        "cryptcontextaddref" => Ok(Some(crypt::handle_crypt_context_add_ref(ctx)?)),
-        "cryptenumprovidersa" => Ok(Some(crypt::handle_crypt_enum_providers(ctx, false)?)),
-        "cryptenumprovidersw" => Ok(Some(crypt::handle_crypt_enum_providers(ctx, true)?)),
-        "cryptenumprovidertypesa" => Ok(Some(crypt::handle_crypt_enum_provider_types(ctx, false)?)),
-        "cryptenumprovidertypesw" => Ok(Some(crypt::handle_crypt_enum_provider_types(ctx, true)?)),
-        "cryptreleasecontext" => Ok(Some(crypt::handle_crypt_release_context(ctx)?)),
-        "cryptgenrandom" => Ok(Some(crypt::handle_crypt_gen_random(ctx)?)),
-        "cryptcreatehash" => Ok(Some(crypt::handle_crypt_create_hash(ctx)?)),
-        "cryptderivekey" => Ok(Some(crypt::handle_crypt_derive_key(ctx)?)),
-        "cryptdestroyhash" => Ok(Some(crypt::handle_crypt_destroy_hash(ctx)?)),
-        "cryptdestroykey" => Ok(Some(crypt::handle_crypt_destroy_key(ctx)?)),
-        "cryptencrypt" => Ok(Some(crypt::handle_crypt_encrypt(ctx)?)),
-        "cryptdecrypt" => Ok(Some(crypt::handle_crypt_decrypt(ctx)?)),
-        "crypthashdata" => Ok(Some(crypt::handle_crypt_hash_data(ctx)?)),
-        "cryptgethashparam" => Ok(Some(crypt::handle_crypt_get_hash_param(ctx)?)),
-        "openprocesstoken" => Ok(Some(handle_open_process_token(ctx)?)),
-        "adjusttokenprivileges" => Ok(Some(handle_adjust_token_privileges(ctx)?)),
-        "gettokeninformation" => Ok(Some(handle_get_token_information(ctx)?)),
-        "lookupaccountsidw" => Ok(Some(handle_lookup_account_sid_w(ctx)?)),
-        "lookupprivilegevaluew" | "lookupprivilegevaluea" => {
-            Ok(Some(handle_lookup_privilege_value(ctx)?))
-        }
-        "systemfunction036" => Ok(Some(handle_system_function036(ctx)?)),
-        // `advapi32` only re-exports the identity getters; kernel32 serves them.
-        "getusernamew" => Ok(Some(crate::kernel32::handle_get_user_name_w(ctx)?)),
-        "getusernamea" => Ok(Some(crate::kernel32::handle_get_user_name_a(ctx)?)),
-        "getfilesecurityw" | "getfilesecuritya" => Ok(Some(handle_get_file_security(ctx)?)),
-        "setfilesecurityw" | "setfilesecuritya" => Ok(Some(handle_set_file_security(ctx)?)),
-        "getsecurityinfo" => Ok(Some(handle_get_security_info(ctx)?)),
-        "isvalidsid" => Ok(Some(handle_is_valid_sid(ctx)?)),
-        "getlengthsid" => Ok(Some(handle_get_length_sid(ctx)?)),
-        "copysid" => Ok(Some(handle_copy_sid(ctx)?)),
-        "getsidsubauthoritycount" => Ok(Some(handle_get_sid_sub_authority_count(ctx)?)),
-        "getsidsubauthority" => Ok(Some(handle_get_sid_sub_authority(ctx)?)),
-        "isvalidsecuritydescriptor" => Ok(Some(handle_is_valid_security_descriptor(ctx)?)),
-        "getsecuritydescriptorcontrol" => Ok(Some(handle_get_security_descriptor_control(ctx)?)),
-        "getsecuritydescriptorowner" => Ok(Some(handle_get_security_descriptor_owner(ctx)?)),
-        "getsecuritydescriptorgroup" => Ok(Some(handle_get_security_descriptor_group(ctx)?)),
-        "getsecuritydescriptorsacl" => Ok(Some(handle_get_security_descriptor_sacl(ctx)?)),
-        "getsecuritydescriptordacl" => Ok(Some(handle_get_security_descriptor_dacl(ctx)?)),
-        "buildtrusteewithsidw" => Ok(Some(handle_build_trustee_with_sid_w(ctx)?)),
-        "eventregister" => Ok(Some(etw::handle_event_register(ctx)?)),
-        "eventunregister" => Ok(Some(etw::handle_event_unregister(ctx)?)),
-        "eventsetinformation" => Ok(Some(etw::handle_event_set_information(ctx)?)),
-        "eventwrite" => Ok(Some(etw::handle_event_write(ctx)?)),
-        "eventwritetransfer" => Ok(Some(etw::handle_event_write_transfer(ctx)?)),
-        "eventenabled" => Ok(Some(etw::handle_event_enabled(ctx)?)),
-        "setentriesinaclw" => Ok(Some(handle_set_entries_in_acl_w(ctx)?)),
-        "istextunicode" => Ok(Some(handle_istextunicode(ctx)?)),
-        // The security surface Chromium's delay-load covers: SIDs, ACLs,
-        // descriptors and the token / impersonation calls live in `security.rs`.
-        "allocateandinitializesid" => Ok(Some(security::handle_allocate_and_initialize_sid(ctx)?)),
-        "freesid" => Ok(Some(security::handle_free_sid(ctx)?)),
-        "equalsid" => Ok(Some(security::handle_equal_sid(ctx)?)),
-        "convertsidtostringsidw" => Ok(Some(security::handle_convert_sid_to_string_sid_w(ctx)?)),
-        "convertstringsidtosidw" => Ok(Some(security::handle_convert_string_sid_to_sid_w(ctx)?)),
-        "checktokenmembership" => Ok(Some(security::handle_check_token_membership(ctx)?)),
-        "initializeacl" => Ok(Some(security::handle_initialize_acl(ctx)?)),
-        "isvalidacl" => Ok(Some(security::handle_is_valid_acl(ctx)?)),
-        "getace" => Ok(Some(security::handle_get_ace(ctx)?)),
-        "addmandatoryace" => Ok(Some(security::handle_add_mandatory_ace(ctx)?)),
-        "addconditionalace" => Ok(Some(security::handle_add_conditional_ace(ctx)?)),
-        "mapgenericmask" => Ok(Some(security::handle_map_generic_mask(ctx)?)),
-        "buildexplicitaccesswithnamew" => Ok(Some(
-            security::handle_build_explicit_access_with_name_w(ctx)?,
-        )),
-        "buildsecuritydescriptorw" => Ok(Some(security::handle_build_security_descriptor_w(ctx)?)),
-        "convertstringsecuritydescriptortosecuritydescriptorw" => {
-            Ok(Some(security::handle_convert_string_sd_to_sd_w(ctx)?))
-        }
-        "getnamedsecurityinfow" => Ok(Some(security::handle_get_named_security_info_w(ctx)?)),
-        "setnamedsecurityinfow" => Ok(Some(security::handle_set_named_security_info_w(ctx)?)),
-        "setsecurityinfo" => Ok(Some(security::handle_set_security_info(ctx)?)),
-        "accesscheck" => Ok(Some(security::handle_access_check(ctx)?)),
-        "openthreadtoken" => Ok(Some(security::handle_open_thread_token(ctx)?)),
-        "duplicatetoken" => Ok(Some(security::handle_duplicate_token(ctx)?)),
-        "duplicatetokenex" => Ok(Some(security::handle_duplicate_token_ex(ctx)?)),
-        "createrestrictedtoken" => Ok(Some(security::handle_create_restricted_token(ctx)?)),
-        "settokeninformation" => Ok(Some(security::handle_set_token_information(ctx)?)),
-        "setthreadtoken" => Ok(Some(security::handle_set_thread_token(ctx)?)),
-        "reverttoself" => Ok(Some(security::handle_revert_to_self(ctx)?)),
-        "impersonateanonymoustoken" => Ok(Some(security::handle_impersonate_anonymous_token(ctx)?)),
-        "impersonateloggedonuser" => Ok(Some(security::handle_impersonate_logged_on_user(ctx)?)),
-        "impersonateself" => Ok(Some(security::handle_impersonate_self(ctx)?)),
-        "impersonatenamedpipeclient" => {
-            Ok(Some(security::handle_impersonate_named_pipe_client(ctx)?))
-        }
-        // `CreateProcessAsUserW` is `CreateProcessW` with the token dropped.
-        "createprocessasuserw" => Ok(Some(security::handle_create_process_as_user_w(ctx)?)),
-        // The CSP calls WIE cannot answer: each reports its documented
-        // `NTE_*` instead of a plausible-looking success.
-        "cryptgetprovparam" => Ok(Some(crypt::handle_crypt_get_prov_param(ctx)?)),
-        "cryptsethashparam" => Ok(Some(crypt::handle_crypt_set_hash_param(ctx)?)),
-        "cryptsignhashw" => Ok(Some(crypt::handle_crypt_sign_hash_w(ctx)?)),
-        "regdeletekeyexw" => Ok(Some(handle_reg_delete_key_ex_w(ctx)?)),
-        "regrenamekey" => Ok(Some(handle_reg_rename_key(ctx)?)),
-        "regdisablepredefinedcache" => Ok(Some(handle_reg_disable_predefined_cache(ctx)?)),
-        "regnotifychangekeyvalue" => Ok(Some(handle_reg_notify_change_key_value(ctx)?)),
-        _ => Ok(None),
-    }
+    crate::soft_dispatch::run(ctx, soft_handler(name))
 }
 
 /// Handles `ADVAPI32.dll!IsTextUnicode` — KISS subset: BOM signatures

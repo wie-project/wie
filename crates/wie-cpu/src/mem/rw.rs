@@ -188,6 +188,12 @@ impl super::GuestMemory {
         true
     }
 
+    /// See [`crate::CpuEngine::mem_discard`].
+    pub(crate) fn mem_discard(&self, address: u64, len: usize) -> bool {
+        self.host_span(address, len, true).is_some()
+            && self.backend.discard_range(address, len).is_ok()
+    }
+
     /// Fill `len` guest bytes with `byte`. Returns `false` if not mappable.
     pub(crate) fn mem_fill(&self, address: u64, byte: u8, len: usize) -> bool {
         if len == 0 {
@@ -298,18 +304,8 @@ impl super::GuestMemory {
     /// (unmapped, not writable, or executable — a host store into guest code is
     /// the one write that must go through `write` and its invalidation).
     pub(crate) fn atomic_swap_u32(&self, address: u64, value: u32) -> Result<u32, crate::CpuError> {
-        const WORD: usize = 4;
-        if !address.is_multiple_of(WORD as u64) {
-            return Err(crate::CpuError::Message(format!(
-                "atomic guest access at {address:#x} is not 4-byte aligned"
-            )));
-        }
-        let ptr = self.host_span(address, WORD, true).ok_or_else(|| {
-            crate::CpuError::Message(format!(
-                "atomic guest access at {address:#x} has no writable host span"
-            ))
-        })?;
-        // SAFETY: `host_span` checked the alignment above and the software
+        let ptr = self.atomic_cell(address, 4)?;
+        // SAFETY: `atomic_cell` checked the alignment and the software
         // permission, and returns a pointer valid for four bytes in a live
         // arena; every access through it is this atomic exchange, which is what
         // makes it one lock with the guest's own `xchg`.
@@ -332,26 +328,15 @@ impl super::GuestMemory {
     /// same bytes to two allocators.
     ///
     /// # Errors
-    /// The word is misaligned, or [`Self::host_span`] refuses the span
-    /// (unmapped, not writable, or executable).
+    /// The word is misaligned, unmapped or not writable.
     pub(crate) fn atomic_cas_u64(
         &self,
         address: u64,
         expected: u64,
         new: u64,
     ) -> Result<(bool, u64), crate::CpuError> {
-        const WORD: usize = 8;
-        if !address.is_multiple_of(WORD as u64) {
-            return Err(crate::CpuError::Message(format!(
-                "atomic guest access at {address:#x} is not 8-byte aligned"
-            )));
-        }
-        let ptr = self.host_span(address, WORD, true).ok_or_else(|| {
-            crate::CpuError::Message(format!(
-                "atomic guest access at {address:#x} has no writable host span"
-            ))
-        })?;
-        // SAFETY: `host_span` checked the alignment above and the software
+        let ptr = self.atomic_cell(address, 8)?;
+        // SAFETY: `atomic_cell` checked the alignment and the software
         // permission, and returns a pointer valid for eight bytes in a live
         // arena; the atomic read-modify-write is what makes it one operation
         // with the guest's own locked compare-and-swap.
@@ -404,16 +389,21 @@ impl super::GuestMemory {
     }
 
     /// The writable, `width`-aligned host pointer behind a guest atomic cell.
+    ///
+    /// Asks for what [`Self::write`] asks for, not for a [`Self::host_span`],
+    /// which refuses executable pages: a packed program keeps its data, locks
+    /// included, on those.
     fn atomic_cell(&self, address: u64, width: usize) -> Result<*mut u8, crate::CpuError> {
         if !address.is_multiple_of(width as u64) {
             return Err(crate::CpuError::Message(format!(
                 "atomic guest access at {address:#x} is not {width}-byte aligned"
             )));
         }
-        self.host_span(address, width, true).ok_or_else(|| {
-            crate::CpuError::Message(format!(
-                "atomic guest access at {address:#x} has no writable host span"
-            ))
+        self.pages
+            .check_access(address, width, protect::AccessKind::Write)?;
+        // An aligned cell never crosses a page, so one pointer covers it.
+        self.backend.write_ptr(address).ok_or_else(|| {
+            crate::CpuError::Message(format!("atomic guest access at {address:#x} is unmapped"))
         })
     }
 

@@ -1652,17 +1652,6 @@ crate::soft_dispatch::soft_exports! {
     ("vkqueuepresentkhr", wsi::handle_vk_queue_present_khr),
 }
 
-/// Dispatch one `vulkan-1.dll` (or `winevulkan.dll`) export by name.
-///
-/// `Ok(None)` is the only "not here" answer, and it is exactly what
-/// `dispatch_winapi` turns into the unsupported-API bail.
-pub fn dispatch_vulkan(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
-}
-
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {

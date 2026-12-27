@@ -224,11 +224,10 @@ fn dispatch_soft(
     ) -> Result<Option<WinApiHandlerResult>, String> {
         r.map_err(|err| err.to_string())
     }
+    if let Some(handler) = crate::dispatch_table::find_handler(library, name) {
+        return e(handler(ctx).map(Some));
+    }
     match library {
-        "kernel32.dll" => e(crate::kernel32::dispatch_kernel32_extra(ctx, name)),
-        "shlwapi.dll" => e(crate::shlwapi::dispatch_shlwapi(ctx, name)),
-        "user32.dll" => e(crate::user32::dispatch_user32_extra(ctx, name)),
-        "gdi32.dll" => e(crate::gdi32::dispatch_gdi32_extra(ctx, name)),
         // `win32u` is a bridge onto the same handlers, with its own export
         // census — the sweep has to reach it through its own entry point.
         "win32u.dll" => e(crate::win32u::dispatch(ctx, name)),
@@ -245,21 +244,12 @@ fn dispatch_soft(
         // arrive here.
         "d3d11.dll" => e(crate::d3d11::dispatch_d3d11(ctx, name)),
         "d3d10.dll" | "d3d10_1.dll" | "d3d10core.dll" => e(crate::d3d10::dispatch_d3d10(ctx, name)),
-        "winmm.dll" => e(crate::winmm::dispatch_winmm_extra(ctx, name)),
-        "advapi32.dll" => e(crate::advapi32::dispatch_advapi32_extra(ctx, name)),
         "ws2_32.dll" => e(crate::ws2_32::dispatch_ws2(ctx, name)),
-        "msimg32.dll" => e(crate::msimg32::dispatch_msimg32(ctx, name)),
-        "imm32.dll" => e(crate::imm32::dispatch_imm32(ctx, name)),
-        "winhttp.dll" => e(crate::winhttp::dispatch_winhttp(ctx, name)),
-        "setupapi.dll" | "cfgmgr32.dll" => e(crate::setupapi::dispatch_setupapi(ctx, name)),
         "wininet.dll" => e(crate::wininet::dispatch_wininet(ctx, name)),
-        "ntdll.dll" => e(crate::ntdll::dispatch_ntdll(ctx, name)),
         "opengl32.dll" => e(crate::opengl32::dispatch_opengl32(ctx, name)),
         // Both Direct3D 12 libraries route to one dispatch, exactly as the
         // production `dispatch_winapi` arm does.
         "d3d12.dll" | "d3d12core.dll" => e(crate::d3d12::dispatch_d3d12(ctx, name)),
-        // Simple MAPI sessions and the `mailto:` send path.
-        "mapi32.dll" => e(crate::mapi32::dispatch_mapi32(ctx, name)),
         // The Edge WebView2 loader exports; the `ICoreWebView2*` vtable slots
         // are not in any census (they are not exports).
         "webview2loader.dll" => e(crate::webview2::dispatch_webview2(ctx, name)),

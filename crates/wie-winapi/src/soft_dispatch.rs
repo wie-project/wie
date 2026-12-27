@@ -11,14 +11,30 @@
 //! names that must stay out of the census (`ordinal N`, `enumfont*` aliases, …)
 //! keep a hand-written list instead, with the reason stated at that list.
 //!
-//! Cold path only. Lookup is a linear scan, which is what every soft dispatcher
-//! already did; the dense `WinApiId` table owns the hot APIs.
+//! Lookup is a linear scan, done once per import: `find_handler` answers with the
+//! function itself, which the runtime keeps beside the import.
 
 use crate::{HandlerContext, WinApiHandlerResult};
 use anyhow::Result;
 
-/// Handler signature for one row of a `soft_exports!` table.
-pub(crate) type SoftHandler = fn(&mut HandlerContext<'_>) -> Result<WinApiHandlerResult>;
+/// Handler of one export, called with nothing but the call's context.
+pub type SoftHandler = fn(&mut HandlerContext<'_>) -> Result<WinApiHandlerResult>;
+
+/// The handler of `name` (any case) in a soft dispatch `table`.
+pub(crate) fn find(table: &[(&str, SoftHandler)], name: &str) -> Option<SoftHandler> {
+    table
+        .iter()
+        .find(|(export, _)| export.eq_ignore_ascii_case(name))
+        .map(|&(_, handler)| handler)
+}
+
+/// Run `handler`, or answer `Ok(None)` when the name had none.
+pub(crate) fn run(
+    ctx: &mut HandlerContext<'_>,
+    handler: Option<SoftHandler>,
+) -> Result<Option<WinApiHandlerResult>> {
+    handler.map(|handler| handler(ctx)).transpose()
+}
 
 /// Resolve `name` (case-insensitive) against a soft dispatch `table` and run
 /// its handler.
@@ -31,14 +47,7 @@ pub(crate) fn dispatch_soft_table(
     table: &'static [(&'static str, SoftHandler)],
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    let folded_name = name.to_ascii_lowercase();
-    let Some((_, handler)) = table
-        .iter()
-        .find(|(export, _)| *export == folded_name.as_str())
-    else {
-        return Ok(None);
-    };
-    handler(ctx).map(Some)
+    run(ctx, find(table, name))
 }
 
 /// Declare a soft export table from one `("census name", handler)` row per
@@ -52,7 +61,7 @@ pub(crate) fn dispatch_soft_table(
 macro_rules! soft_exports {
     ($(($name:literal, $handler:path),)*) => {
         /// The dispatch table: `(export, handler)` rows in declaration order.
-        const DISPATCH: &[(&str, $crate::soft_dispatch::SoftHandler)] = &[$(($name, $handler),)*];
+        pub(crate) const DISPATCH: &[(&str, $crate::soft_dispatch::SoftHandler)] = &[$(($name, $handler),)*];
 
         /// The export census — generated from the same rows as `DISPATCH`.
         ///

@@ -1474,7 +1474,7 @@ pub fn handle_open_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     // A handle of the opener's own, not the creator's: see
     // `SyncState::open_process` for why one close must not drop the other.
     if let Some(handle) = state.kernel.sync.open_process(pid) {
-        state.ipc().set_inheritable(handle, inherit);
+        state.kernel.sync.set_inheritable(handle, inherit);
         state.process.last_error = 0;
         return ctx.finish(handle);
     }
@@ -1484,7 +1484,7 @@ pub fn handle_open_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     // handler rejects `-1`). The object lives as long as this session.
     if pid == state.process.process_id {
         let (handle, _object) = state.kernel.sync.register_process(pid);
-        state.ipc().set_inheritable(handle, inherit);
+        state.kernel.sync.set_inheritable(handle, inherit);
         state.process.last_error = 0;
         return ctx.finish(handle);
     }

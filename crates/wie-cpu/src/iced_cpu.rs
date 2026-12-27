@@ -257,12 +257,32 @@ impl CpuEngine for IcedCpu {
         lock_rd(&self.mem).atomic_cas_u128(address, expected, new)
     }
 
+    fn mem_atomic_i32(
+        &mut self,
+        address: u64,
+        op: &mut dyn FnMut(&std::sync::atomic::AtomicI32) -> i32,
+    ) -> Result<i32, CpuError> {
+        lock_rd(&self.mem).atomic_with_i32(address, op)
+    }
+
+    fn mem_atomic_i64(
+        &mut self,
+        address: u64,
+        op: &mut dyn FnMut(&std::sync::atomic::AtomicI64) -> i64,
+    ) -> Result<i64, CpuError> {
+        lock_rd(&self.mem).atomic_with_i64(address, op)
+    }
+
     fn mem_copy(&mut self, dst: u64, src: u64, len: usize) -> bool {
         lock_rd(&self.mem).mem_copy(dst, src, len)
     }
 
     fn mem_fill(&mut self, address: u64, byte: u8, len: usize) -> bool {
         lock_rd(&self.mem).mem_fill(address, byte, len)
+    }
+
+    fn mem_discard(&mut self, address: u64, len: usize) -> bool {
+        lock_rd(&self.mem).mem_discard(address, len)
     }
 
     fn mem_generation(&self) -> u64 {

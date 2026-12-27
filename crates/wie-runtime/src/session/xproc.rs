@@ -399,7 +399,7 @@ fn duplicate(
             let mut target_state = lock_wait(target, stats);
             wie_winapi::port::xproc::insert(
                 &mut target_state,
-                &object,
+                object,
                 request.desired_access,
                 request.inherit,
             )

@@ -13,7 +13,7 @@
 
 use super::{
     Context, HandlerContext, InitOnceCallbackRequest, Result, WinApiHandlerResult, read_u64,
-    write_guest_u64,
+    write_guest_u32, write_guest_u64,
 };
 
 /// Low two bits of the `INIT_ONCE` word.
@@ -203,7 +203,7 @@ pub(crate) fn handle_init_once_begin_initialize(
     if state == INIT_ONCE_COMPLETE {
         store_context(engine, word & !INIT_ONCE_STATE_MASK)?;
         if pending_out_va != 0 {
-            write_guest_u64(engine, pending_out_va, 0)
+            write_guest_u32(engine, pending_out_va, 0)
                 .context("failed to clear the INIT_ONCE pending flag")?;
         }
         return ctx.finish(1);
@@ -220,7 +220,7 @@ pub(crate) fn handle_init_once_begin_initialize(
         .context("failed to claim the INIT_ONCE word")?;
     store_context(engine, 0)?;
     if pending_out_va != 0 {
-        write_guest_u64(engine, pending_out_va, 1)
+        write_guest_u32(engine, pending_out_va, 1)
             .context("failed to set the INIT_ONCE pending flag")?;
     }
     ctx.finish(1)

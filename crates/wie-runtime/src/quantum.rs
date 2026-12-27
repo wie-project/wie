@@ -15,8 +15,6 @@ use crate::memory::RuntimeMemoryLayout;
 use crate::mt_runtime::{LockWaitStats, OrderedState, ProcessConfig, lock_wait};
 use crate::trace::EntryTraceTermination;
 use anyhow::{Context, Result};
-use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wie_cpu::activity::{self, Activity, Wait};
@@ -25,17 +23,6 @@ use wie_winapi::port::{
     HandlerContext, HostParkReason, WinApiControlSignal, WinApiId, WinApiState, resolve_cs_queue,
     resolve_wait_target, sleep_park_duration,
 };
-
-/// Engine-only `KERNEL32` VA calls that skip the `shared_winapi` mutex.
-#[derive(Debug, Clone, Copy)]
-enum VaFastOp {
-    /// `VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect)`.
-    Alloc,
-    /// `VirtualFree(lpAddress, dwSize, dwFreeType)`.
-    Free,
-    /// `VirtualProtect(lpAddress, dwSize, flNewProtect, lpflOldProtect)`.
-    Protect,
-}
 
 /// Atomic SRWLock Try*/Release calls that skip the `shared_winapi` mutex.
 #[derive(Debug, Clone, Copy)]
@@ -70,29 +57,23 @@ pub(crate) struct FastStop<'a> {
     pub(crate) handler_ns: Option<u128>,
 }
 
-thread_local! {
-    /// Last-error value a fast path wrote straight into THIS host thread's
-    /// engine TEB slot, waiting to be folded into the shared state.
-    ///
-    /// The guest-visible slot is authoritative between stops (in-guest
-    /// `SetLastError` stubs write it with no host stop), but the activation
-    /// seam publishes the *shared* per-thread slot back into it. A fast path
-    /// that finds no reason to take the mutex therefore records what it wrote
-    /// here, and the seam absorbs it instead of clobbering it. Keyed by TID so a
-    /// reused host thread can never publish a dead thread's value.
-    static PENDING_TEB_LAST_ERROR: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+/// What a thread that drives guest code keeps between two quanta, so that most
+/// of them start without the WinAPI lock.
+#[derive(Default)]
+pub(crate) struct ThreadLink {
+    /// The thread's TEB holds its last error. Between stops that slot is the
+    /// only copy that counts, because the guest writes it with no stop. While a
+    /// handler runs, the shared state holds the value instead: it is absorbed
+    /// when the stop takes the lock, and published when the handler is done.
+    teb_current: bool,
+    /// Taken from the shared state by the first quantum.
+    shared: Option<ProcessLink>,
 }
 
-/// Keep the last error now in `engine`'s TEB slot across the next activation
-/// (see [`PENDING_TEB_LAST_ERROR`]).
-fn keep_teb_last_error(engine: &mut dyn CpuEngine, tid: u32) {
-    let slot_va = engine
-        .gs_base()
-        .saturating_add(wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET);
-    let mut raw = [0_u8; 4];
-    if engine.mem_read(slot_va, &mut raw).is_ok() {
-        PENDING_TEB_LAST_ERROR.with(|slot| slot.set(Some((tid, u32::from_le_bytes(raw)))));
-    }
+/// The parts of the shared WinAPI state that work without its lock.
+struct ProcessLink {
+    gate: Arc<wie_winapi::port::QuantumGate>,
+    lock_queues: wie_winapi::port::SrwWaitersHandle,
 }
 
 /// Next action for the caller after one shared quantum.
@@ -154,6 +135,59 @@ const WORKER_WAKE_CAP: Duration = Duration::from_millis(500);
 /// [`WORKER_WAKE_CAP`] for a wait that takes milliseconds.
 const WORKER_WAKE_CAP_MS: u32 = 500;
 
+/// How long a thread waits for a guest lock before it offers its vCPU to others.
+const LOCK_PARK_KEEPS_VCPU: Duration = Duration::from_millis(RELEASE_MIN_WAIT_MS);
+
+/// Wait for a release of the guest lock `queue` belongs to; the caller then
+/// retries the lock.
+pub(crate) fn park_on_lock_queue(
+    engine: &mut dyn CpuEngine,
+    queue: &wie_winapi::port::CsWaitQueue,
+) {
+    if queue.spin() || queue.park(LOCK_PARK_KEEPS_VCPU) {
+        return;
+    }
+    engine.release_hw_context_if_scarce();
+    let _released = queue.park(WORKER_WAKE_CAP);
+}
+
+/// `ERROR_TIMEOUT` (winerror.h).
+const ERROR_TIMEOUT: u32 = 1460;
+/// `STATUS_TIMEOUT` (ntstatus.h).
+const STATUS_TIMEOUT: u32 = 0x102;
+
+/// Block in `WaitOnAddress` on the registration the handler left for `tid`, and
+/// return what the call returns. `stop` is asked at least every `cap`; a wait it
+/// ends counts as a wake-up, which the guest checks for itself.
+pub(crate) fn park_on_address(
+    winapi: &Arc<Mutex<WinApiState>>,
+    stats: &LockWaitStats,
+    tid: u32,
+    (timeout_ms, nt_status): (u32, bool),
+    cap: Duration,
+    mut stop: impl FnMut() -> bool,
+) -> u32 {
+    let wait = lock_wait(winapi, stats).scheduler().take_address_wait(tid);
+    let mut stopped = false;
+    let woken = wait.is_none_or(|wait| {
+        wait.wait(timeout_ms, cap, || {
+            stopped = stop();
+            stopped
+        })
+    });
+    match (woken || stopped, nt_status) {
+        (true, false) => 1,
+        (true, true) => 0,
+        (false, true) => STATUS_TIMEOUT,
+        (false, false) => {
+            let mut winapi_state = lock_wait(winapi, stats);
+            winapi_state.activate_thread(tid);
+            winapi_state.set_last_error(ERROR_TIMEOUT);
+            0
+        }
+    }
+}
+
 /// Block on the host park the handler queued for `tid`, outside the WinAPI
 /// lock, then let the caller re-enter that handler — which re-checks its own
 /// condition with whatever guest timeout is left.
@@ -207,22 +241,6 @@ pub(crate) fn park_on_queued_wake(
     park.queue.exit_wait(&inbox);
 }
 
-/// One thread counted as inside guest code, for as long as this lives.
-struct RunningQuantum(Arc<AtomicUsize>);
-
-impl RunningQuantum {
-    fn enter(counter: Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self(counter)
-    }
-}
-
-impl Drop for RunningQuantum {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// Primary-specific behaviors injected into the shared quantum loop.
 ///
 /// The default implementations are the worker behavior: no session tracing,
@@ -252,6 +270,12 @@ pub(crate) trait QuantumHooks {
         _st: &mut WinApiState,
     ) -> Result<Option<Step>> {
         Ok(None)
+    }
+
+    /// Whether [`Self::on_activated`] must run before every quantum, and not only
+    /// before those that take the lock anyway.
+    fn needs_activation(&self) -> bool {
+        false
     }
 
     /// RIP was 0 at quantum start. `Some(va)` resumes from `va` (the primary
@@ -438,12 +462,14 @@ pub(crate) fn dispatch_worker_policy(
         winapi_state.scheduler().set_exit_code(code);
         return Ok(Step::ExitThread(code));
     }
-    match core.run_handler(winapi_state, resolved) {
+    let (mut guard, outcome) = core.run_handler(guard, resolved);
+    let winapi_state = &mut *guard;
+    match outcome {
         Ok(_) => {
             // Publish handler writes (`process.last_error`) back to this
             // thread's per-thread slot and its engine's GS-relative TEB
             // slot before the next quantum.
-            winapi_state.publish_last_error_to_guest(core.engine());
+            core.publish_last_error(winapi_state);
             Ok(Step::Next)
         }
         Err(e) => {
@@ -672,8 +698,8 @@ pub(crate) struct QuantumCore<'a> {
     heap: &'a Arc<Mutex<wie_winapi::port::GuestHeap>>,
     /// Lock-free `shared_winapi` wait accumulators (guest-side timing).
     lock_wait_stats: &'a LockWaitStats,
-    /// Detached SRWLock waiter registry for lock-free Try*/Release fast paths.
-    srw_waiters: Option<wie_winapi::port::SrwWaitersHandle>,
+    /// What this thread kept from its last quantum.
+    link: &'a mut ThreadLink,
     /// Guest TID this executor drives.
     tid: u32,
     /// Inclusive end of the fake-API stop window (precomputed).
@@ -688,6 +714,7 @@ impl<'a> QuantumCore<'a> {
         heap: &'a Arc<Mutex<wie_winapi::port::GuestHeap>>,
         tid: u32,
         lock_wait_stats: &'a LockWaitStats,
+        link: &'a mut ThreadLink,
     ) -> Result<Self> {
         activity::bind(config.process_id);
         Ok(Self {
@@ -696,7 +723,7 @@ impl<'a> QuantumCore<'a> {
             winapi,
             heap,
             lock_wait_stats,
-            srw_waiters: None,
+            link,
             tid,
             fake_api_end: config.layout.fake_api_end(),
         })
@@ -742,18 +769,49 @@ impl<'a> QuantumCore<'a> {
     }
 
     /// Shared dispatch mechanics: build a `HandlerContext` and invoke the
-    /// dense or string dispatcher. Returns the raw handler outcome.
-    pub(crate) fn run_handler(
+    /// dense or string dispatcher. Returns the raw handler outcome, and the
+    /// guard: a handler may have given it back in between
+    /// ([`HandlerContext::unlocked`]).
+    pub(crate) fn run_handler<'g>(
         &mut self,
-        winapi_state: &mut WinApiState,
+        mut guard: OrderedState<'g>,
         resolved: &ResolvedFakeApi,
-    ) -> Result<wie_winapi::port::WinApiHandlerResult> {
-        let mut ctx = HandlerContext::new(self.engine, self.config.environment, winapi_state);
-        if let Some(id) = resolved.winapi_id {
+    ) -> (
+        OrderedState<'g>,
+        Result<wie_winapi::port::WinApiHandlerResult>,
+    ) {
+        let environment = self.config.environment;
+        let mut ctx = HandlerContext::new(self.engine, environment, &mut guard).allow_unlock();
+        let mut outcome = if let Some(id) = resolved.winapi_id {
             wie_winapi::port::dispatch_winapi_id(&mut ctx, id)
+        } else if let Some(handler) = resolved.handler {
+            handler(&mut ctx)
         } else {
             wie_winapi::port::dispatch_winapi(&mut ctx, &resolved.library, &resolved.name)
+        };
+        let mut unlocked = ctx.take_unlocked();
+        while let Some(work) = unlocked {
+            let last_error = guard.pending_last_error();
+            let activity = wie_cpu::activity::enter_unlocked();
+            // Counts as running until it is done with guest memory: a process
+            // that ends waits for it.
+            let running = guard.scheduler().quantum_gate().enter();
+            let mutex = guard.release();
+            let finish = work(self.engine);
+            drop(running);
+            guard = lock_wait(mutex, self.lock_wait_stats);
+            drop(activity);
+            // Another thread's handlers ran meanwhile.
+            if guard.active_tid() != self.tid {
+                guard.activate_thread(self.tid);
+            }
+            guard.set_last_error(last_error);
+            let mut ctx = HandlerContext::new(self.engine, environment, &mut guard).allow_unlock();
+            outcome = finish(&mut ctx)
+                .map_err(|error| error.context(format!("{}!{}", resolved.library, resolved.name)));
+            unlocked = ctx.take_unlocked();
         }
+        (guard, outcome)
     }
 
     /// Whether `id` is in the heap fast set (`HeapAlloc`/`HeapFree`/`HeapSize`/`HeapReAlloc`).
@@ -776,15 +834,7 @@ impl<'a> QuantumCore<'a> {
     /// Returns `Some(step)` when `address` resolves to a heap fast id and the
     /// operation was handled with only the heap shard + engine. `None` means
     /// the caller should take the global guard and run the normal dispatch.
-    fn try_heap_fast<H: QuantumHooks>(
-        &mut self,
-        address: u64,
-        api_index: usize,
-        hooks: &mut H,
-    ) -> Result<Option<Step>> {
-        let Some(resolved) = resolve_fake_api_at(address, self.soft_apis()) else {
-            return Ok(None);
-        };
+    fn try_heap_fast(&mut self, resolved: &ResolvedFakeApi) -> Result<Option<Step>> {
         let Some(id) = resolved.winapi_id else {
             return Ok(None);
         };
@@ -842,7 +892,6 @@ impl<'a> QuantumCore<'a> {
                         .gs_base()
                         .saturating_add(wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET);
                     drop(engine.mem_write(slot_va, &ERROR_INVALID_HANDLE.to_le_bytes()));
-                    keep_teb_last_error(engine, self.tid);
                     engine.return_from_win64_api(0)?;
                     return Ok(Some(Step::Next));
                 }
@@ -897,184 +946,40 @@ impl<'a> QuantumCore<'a> {
             _ => return Ok(None),
         };
         engine.return_from_win64_api(return_value)?;
-        // This thread is not the active one here. Publishing through the shared
-        // state copied `process.last_error` into whichever peer was, and that
-        // peer's next activation handed it to its guest: a `WriteFile` that
-        // pended could read back as failed.
-        keep_teb_last_error(engine, self.tid);
-        let _ = api_index;
-        let _ = hooks;
         Ok(Some(Step::Next))
     }
 
-    /// Which engine-only `KERNEL32` VA call `resolved` is, if any.
-    ///
-    /// All three handlers in `wie_winapi::kernel32::memory` are engine-only:
-    /// they read their Win64 arguments from registers, run one `virtual_*` op
-    /// and report through the last-error slot. None of them reads or writes
-    /// `WinApiState` (the sole state touch is the process last-error alias,
-    /// which the dispatch boundary folds into the guest TEB — reproduced here),
-    /// none of them can park or raise a control signal, and none of them bumps
-    /// the window mirror `HandlerContext::finish` reconciles. So the same work
-    /// can run without the global mutex, and any future change on that side
-    /// that *does* need the lock must delete its row here.
-    fn va_fast_op(resolved: &ResolvedFakeApi) -> Option<VaFastOp> {
-        // A dense id or an exit-process/guest-stub classification means the
-        // stop is not the string-dispatched `KERNEL32!Virtual*` shape below.
-        if resolved.winapi_id.is_some()
-            || resolved.traits.exit_process()
-            || resolved.traits.guest_stub()
-        {
-            return None;
-        }
-        if !resolved.library.eq_ignore_ascii_case("KERNEL32.dll") {
-            return None;
-        }
-        let name = resolved.name.as_str();
-        if name.eq_ignore_ascii_case("VirtualAlloc") {
-            Some(VaFastOp::Alloc)
-        } else if name.eq_ignore_ascii_case("VirtualFree") {
-            Some(VaFastOp::Free)
-        } else if name.eq_ignore_ascii_case("VirtualProtect") {
-            Some(VaFastOp::Protect)
-        } else {
-            None
-        }
-    }
-
-    /// Try the engine-only VA fast path for `address` (`VirtualAlloc` /
-    /// `VirtualFree` / `VirtualProtect`).
-    ///
-    /// Returns `Some(step)` when the stop was handled with only the engine, the
-    /// same contract as [`Self::try_heap_fast`]. The bodies mirror
-    /// `handle_virtual_alloc` / `handle_virtual_free` / `handle_virtual_protect`
-    /// argument for argument, including the `usize` conversions and the
-    /// `win32_from_cpu_error` mapping, so the guest cannot tell which path ran.
-    fn try_va_fast<H: QuantumHooks>(
+    /// Run the stop when its export needs no state
+    /// ([`wie_winapi::port::FreeHandler`]).
+    fn try_free<H: QuantumHooks>(
         &mut self,
+        resolved: &ResolvedFakeApi,
         address: u64,
         api_index: usize,
         hooks: &mut H,
     ) -> Result<Option<Step>> {
-        // The three are string-dispatched soft entries, so a dense export /
-        // alias / COM address is rejected on the bit-decode alone — the table
-        // lookup and entry clone only happen for the stop that can match.
-        if !matches!(
-            wie_winapi::port::decode_fake_va(address),
-            Some(wie_winapi::port::FakeVa::Unresolved(_))
-        ) {
-            return Ok(None);
-        }
-        let Some(resolved) = resolve_fake_api_at(address, self.soft_apis()) else {
+        let Some(handler) = resolved.free else {
             return Ok(None);
         };
-        let Some(op) = Self::va_fast_op(&resolved) else {
-            return Ok(None);
-        };
-        const ERROR_INVALID_PARAMETER: u32 = 87;
         let timed = hooks.wants_timing().then(Instant::now);
-        let engine: &mut dyn CpuEngine = &mut *self.engine;
-        let (return_value, last_error) = match op {
-            VaFastOp::Alloc => {
-                let addr = engine.read_rcx()?;
-                let size = engine.read_rdx()?;
-                let alloc_type = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
-                let protect = u32::try_from(engine.read_r9()? & 0xffff_ffff).unwrap_or(0);
-                let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
-                if size_usize == usize::MAX {
-                    (0, ERROR_INVALID_PARAMETER)
-                } else {
-                    match engine.virtual_alloc(addr, size_usize, alloc_type, protect) {
-                        Ok(base) => {
-                            tracing::debug!(
-                                addr,
-                                size,
-                                alloc_type,
-                                protect,
-                                base,
-                                "VirtualAlloc ok"
-                            );
-                            (base, 0)
-                        }
-                        Err(error) => {
-                            let last_error = wie_cpu::win32_from_cpu_error(&error)
-                                .unwrap_or(ERROR_INVALID_PARAMETER);
-                            tracing::debug!(
-                                addr,
-                                size,
-                                alloc_type,
-                                protect,
-                                error = %error,
-                                last_error,
-                                "VirtualAlloc failed"
-                            );
-                            (0, last_error)
-                        }
-                    }
-                }
-            }
-            VaFastOp::Free => {
-                let addr = engine.read_rcx()?;
-                let size = engine.read_rdx()?;
-                let free_type = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
-                let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
-                if size_usize == usize::MAX {
-                    (0, ERROR_INVALID_PARAMETER)
-                } else {
-                    match engine.virtual_free(addr, size_usize, free_type) {
-                        Ok(()) => (1, 0),
-                        Err(error) => {
-                            let last_error = wie_cpu::win32_from_cpu_error(&error)
-                                .unwrap_or(ERROR_INVALID_PARAMETER);
-                            (0, last_error)
-                        }
-                    }
-                }
-            }
-            VaFastOp::Protect => {
-                let addr = engine.read_rcx()?;
-                let size = engine.read_rdx()?;
-                let new_protect = u32::try_from(engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
-                let old_prot = engine.read_r9()?;
-                // Microsoft Learn: a NULL or invalid lpflOldProtect fails.
-                if old_prot == 0 {
-                    (0, ERROR_INVALID_PARAMETER)
-                } else {
-                    let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
-                    if size_usize == 0 || size_usize == usize::MAX {
-                        (0, ERROR_INVALID_PARAMETER)
-                    } else {
-                        match engine.virtual_protect(addr, size_usize, new_protect) {
-                            Ok(old) => {
-                                engine.mem_write(old_prot, &old.to_le_bytes())?;
-                                (1, 0)
-                            }
-                            Err(error) => {
-                                let last_error = wie_cpu::win32_from_cpu_error(&error)
-                                    .unwrap_or(ERROR_INVALID_PARAMETER);
-                                (0, last_error)
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        // The guest-visible last error is the engine's GS-relative TEB word.
-        // Writing it here is what keeps the fast path lock-free: the value is
-        // stashed for the next activation seam, which folds it into the shared
-        // state before its own publish, so the value survives into the guest's
-        // caller instead of being overwritten by a stale thread slot.
-        let slot_va = engine
-            .gs_base()
-            .saturating_add(wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET);
-        drop(engine.mem_write(slot_va, &last_error.to_le_bytes()));
-        PENDING_TEB_LAST_ERROR.with(|slot| slot.set(Some((self.tid, last_error))));
-        let return_address = engine.return_from_win64_api(return_value)?;
+        let _handler = activity::enter_handler(&resolved.name);
+        let _unlocked = activity::enter_unlocked();
+        let answer = handler(self.engine)
+            .with_context(|| format!("{}!{}", resolved.library, resolved.name))?;
+        if let Some(last_error) = answer.last_error {
+            // Between stops the TEB holds the thread's last error.
+            let slot_va = self
+                .engine
+                .gs_base()
+                .saturating_add(wie_cpu::guest_layout::TEB_LAST_ERROR_OFFSET);
+            drop(self.engine.mem_write(slot_va, &last_error.to_le_bytes()));
+        }
+        let return_address = self.engine.return_from_win64_api(answer.value)?;
         hooks.on_fast_stop(FastStop {
-            resolved: &resolved,
+            resolved,
             api_index,
             hook_address: address,
-            return_value,
+            return_value: answer.value,
             return_address,
             handler_ns: timed.map(|t0| t0.elapsed().as_nanos()),
         });
@@ -1124,26 +1029,15 @@ impl<'a> QuantumCore<'a> {
     /// `shared_winapi` completely on high-frequency Try*/Release stops.
     fn try_srw_fast<H: QuantumHooks>(
         &mut self,
+        resolved: &ResolvedFakeApi,
         address: u64,
         api_index: usize,
         hooks: &mut H,
     ) -> Result<Option<Step>> {
-        if !matches!(
-            wie_winapi::port::decode_fake_va(address),
-            Some(
-                wie_winapi::port::FakeVa::Unresolved(_)
-                    | wie_winapi::port::FakeVa::UnresolvedAlias(_)
-            )
-        ) {
-            return Ok(None);
-        }
-        let Some(waiters) = self.srw_waiters.as_ref() else {
+        let Some(op) = Self::srw_fast_op(resolved) else {
             return Ok(None);
         };
-        let Some(resolved) = resolve_fake_api_at(address, self.soft_apis()) else {
-            return Ok(None);
-        };
-        let Some(op) = Self::srw_fast_op(&resolved) else {
+        let Some(waiters) = self.link.shared.as_ref().map(|shared| &shared.lock_queues) else {
             return Ok(None);
         };
         let timed = hooks.wants_timing().then(Instant::now);
@@ -1169,7 +1063,7 @@ impl<'a> QuantumCore<'a> {
         };
         let return_address = engine.return_from_win64_api(return_value)?;
         hooks.on_fast_stop(FastStop {
-            resolved: &resolved,
+            resolved,
             api_index,
             hook_address: address,
             return_value,
@@ -1177,6 +1071,64 @@ impl<'a> QuantumCore<'a> {
             handler_ns: timed.map(|t0| t0.elapsed().as_nanos()),
         });
         Ok(Some(Step::Next))
+    }
+
+    /// Start a quantum without the WinAPI lock, when this thread's TEB holds its
+    /// last error and nobody is exiting the process.
+    fn enter_without_lock<H: QuantumHooks>(
+        &mut self,
+        hooks: &H,
+    ) -> Option<wie_winapi::port::QuantumPass> {
+        if !self.link.teb_current || hooks.needs_activation() {
+            return None;
+        }
+        let gate = &self.link.shared.as_ref()?.gate;
+        let pass = Arc::clone(gate).enter();
+        (!pass.is_closed()).then_some(pass)
+    }
+
+    /// Start a quantum under the WinAPI lock: make this thread the active one,
+    /// let the delegate stop it (`Err`), and publish its last error.
+    fn activate<H: QuantumHooks>(
+        &mut self,
+        hooks: &mut H,
+    ) -> Result<Result<wie_winapi::port::QuantumPass, Step>> {
+        let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
+        if winapi_state.active_tid() != self.tid {
+            winapi_state.activate_thread(self.tid);
+        }
+        // Bind the identity to THIS host thread, not to the shared `active`
+        // slot: the mutex is about to be released for the guest quantum, so a
+        // peer thread's activation must not change what `current_tid()` reports
+        // here.
+        wie_winapi::port::bind_current_tid(self.tid);
+        if let Some(step) = hooks.on_activated(self, &mut winapi_state)? {
+            return Ok(Err(step));
+        }
+        let gate = winapi_state.scheduler().quantum_gate();
+        if self.link.shared.is_none() {
+            self.link.shared = Some(ProcessLink {
+                gate: Arc::clone(&gate),
+                lock_queues: winapi_state.srw_waiters_handle(),
+            });
+        }
+        // Counted under the lock that a process exit is claimed under, so the
+        // exiting thread sees every quantum that can still run.
+        let pass = gate.enter();
+        if !self.link.teb_current {
+            let last_error = winapi_state.active_last_error();
+            winapi_state.set_last_error(last_error);
+            self.publish_last_error(&mut winapi_state);
+        }
+        Ok(Ok(pass))
+    }
+
+    /// Hand the last error a handler left in the shared state to the guest. After
+    /// this the state's copy no longer counts, so nothing may change it until the
+    /// next stop.
+    pub(crate) fn publish_last_error(&mut self, winapi_state: &mut WinApiState) {
+        winapi_state.publish_last_error_to_guest(self.engine);
+        self.link.teb_current = true;
     }
 
     /// One iteration of the shared quantum state machine.
@@ -1187,51 +1139,13 @@ impl<'a> QuantumCore<'a> {
     pub(crate) fn step<H: QuantumHooks>(&mut self, hooks: &mut H) -> Result<Step> {
         let api_index = hooks.prepare_quantum(self)?;
 
-        // Activate this thread under the WinAPI lock — pure guest run must
-        // not hold `shared_winapi` so peer quanta can overlap (per-thread
-        // engines). Publish the ACTIVE thread's last-error into the ACTIVE
-        // engine's GS-relative TEB slot so in-guest GetLastError /
-        // SetLastError stubs observe this thread's value during the upcoming
-        // quantum — the engine's GS base binds the slot to this thread's own
-        // TEB page (the primary's fixed `GS_BASE`; a worker's `PerThreadTeb`).
-        let running;
-        {
-            let mut winapi_state = {
-                let _lock = activity::enter(Activity::StateLock);
-                lock_wait(self.winapi, self.lock_wait_stats)
-            };
-            if self.srw_waiters.is_none() {
-                self.srw_waiters = Some(winapi_state.srw_waiters_handle());
-            }
-            if winapi_state.active_tid() != self.tid {
-                winapi_state.activate_thread(self.tid);
-            }
-            // Bind the identity to THIS host thread, not to the shared
-            // `active` slot: the mutex is about to be released for the guest
-            // quantum, so a peer thread's activation must not change what
-            // `current_tid()` reports here.
-            wie_winapi::port::bind_current_tid(self.tid);
-            if let Some(step) = hooks.on_activated(self, &mut winapi_state)? {
-                return Ok(step);
-            }
-            // Counted under the lock that a process exit is claimed under, so
-            // the exiting thread sees every quantum that can still run.
-            running = RunningQuantum::enter(winapi_state.scheduler().guest_running());
-            // A fast path may have written this thread's last error straight
-            // into the engine's TEB slot; fold it into the shared state first,
-            // or the publish below restores the stale slot value instead.
-            let pending_last_error = PENDING_TEB_LAST_ERROR
-                .with(Cell::take)
-                .filter(|(tid, _)| *tid == self.tid)
-                .map(|(_, error)| error);
-            if pending_last_error.is_some() {
-                winapi_state.absorb_guest_last_error(self.engine);
-            }
-            let active_last_error =
-                pending_last_error.unwrap_or_else(|| winapi_state.active_last_error());
-            winapi_state.set_last_error(active_last_error);
-            winapi_state.publish_last_error_to_guest(self.engine);
-        }
+        let running = match self.enter_without_lock(hooks) {
+            Some(pass) => pass,
+            None => match self.activate(hooks)? {
+                Ok(pass) => pass,
+                Err(step) => return Ok(step),
+            },
+        };
 
         // Determine the run VA. RIP 0 means entry-not-yet-reached (primary)
         // or ThreadProc returned (worker).
@@ -1306,35 +1220,23 @@ impl<'a> QuantumCore<'a> {
             hooks.on_hook_stop(self);
         }
 
-        // Lock-free fast paths, before the global WinApiState mutex:
-        // - heap ids (HeapAlloc/Free/Size/ReAlloc) run with only the heap
-        //   shard + engine (order `global -> heap` when both are taken, but the
-        //   fast path takes only heap) and reuse the fast_sync noisy
-        //   accounting;
-        // - the engine-only VA ops (VirtualAlloc/Free/Protect) need nothing
-        //   but the engine.
-        // Anything either path declines falls through to the locked dispatch.
-        if let Ok(result) = &run {
-            let outcome = RunUntilHook {
-                code: result.code,
-                invalid_memory: result.invalid_memory,
+        // What needs no `WinApiState` runs before its lock is taken: heap calls
+        // (heap shard and engine), handlers that need only the engine, and the
+        // SRW lock calls. Anything they decline goes to the locked dispatch.
+        if let Ok(result) = &run
+            && result.code.hit
+            && !result.invalid_memory.hit
+            && let address = result.code.address
+            && let Some(resolved) = resolve_fake_api_at(address, self.soft_apis())
+        {
+            let step = match self.try_heap_fast(&resolved)? {
+                Some(step) => Some(step),
+                None => match self.try_free(&resolved, address, api_index, hooks)? {
+                    Some(step) => Some(step),
+                    None => self.try_srw_fast(&resolved, address, api_index, hooks)?,
+                },
             };
-            if outcome.code.hit
-                && !outcome.invalid_memory.hit
-                && let Some(step) = self.try_heap_fast(outcome.code.address, api_index, hooks)?
-            {
-                return Ok(step);
-            }
-            if outcome.code.hit
-                && !outcome.invalid_memory.hit
-                && let Some(step) = self.try_va_fast(outcome.code.address, api_index, hooks)?
-            {
-                return Ok(step);
-            }
-            if outcome.code.hit
-                && !outcome.invalid_memory.hit
-                && let Some(step) = self.try_srw_fast(outcome.code.address, api_index, hooks)?
-            {
+            if let Some(step) = step {
                 return Ok(step);
             }
         }
@@ -1348,6 +1250,11 @@ impl<'a> QuantumCore<'a> {
             guard.activate_thread(self.tid);
         }
         wie_winapi::port::bind_current_tid(self.tid);
+        guard.absorb_guest_last_error(self.engine);
+        // Until a handler finishes, the next quantum starts under the lock. That
+        // also covers a slice that made no call: a thread that only computes
+        // must keep asking whether it has to stop.
+        self.link.teb_current = false;
 
         match run {
             Ok(result) => {
@@ -1518,10 +1425,6 @@ impl<'a> QuantumCore<'a> {
         let winapi_state = &mut *guard;
         // SEH / C++ EH continuation (UnwindMap actions, MSVC catch funclets).
         if address == wie_winapi::port::seh_continue_trampoline_va() {
-            // Uniform last-error discipline for every host stop: absorb the
-            // ACTIVE engine's GS-relative TEB slot into the active thread
-            // before host handling, publish back afterwards.
-            winapi_state.absorb_guest_last_error(self.engine);
             match wie_winapi::port::continue_pending(self.engine, winapi_state) {
                 Ok(result) => {
                     hooks.on_seh_continue(
@@ -1531,7 +1434,7 @@ impl<'a> QuantumCore<'a> {
                         result.return_value,
                         result.return_address,
                     );
-                    winapi_state.publish_last_error_to_guest(self.engine);
+                    self.publish_last_error(winapi_state);
                     return Ok(Step::Next);
                 }
                 Err(error) => {
@@ -1553,11 +1456,6 @@ impl<'a> QuantumCore<'a> {
         if let Some(t0) = resolve_t0 {
             hooks.on_resolved(self, t0.elapsed().as_nanos());
         }
-        // Absorb the ACTIVE engine's GS-relative TEB slot into the ACTIVE
-        // thread's per-thread slot before host dispatch — the in-guest
-        // SetLastError stub may have advanced the engine's TEB slot since this
-        // thread last published.
-        winapi_state.absorb_guest_last_error(self.engine);
         // Publish WHO is holding `shared_winapi` for as long as this handler
         // runs under it, so a peer that blocks in `lock_timed` right now records
         // the API it was waiting on, not just how long it waited. Copied out of
@@ -1595,8 +1493,8 @@ impl<'a> QuantumCore<'a> {
     /// primary just returns `WAIT_FAILED`).
     ///
     /// Returns `Some(wait_result)` for the reasons that complete the parked API
-    /// — the wait-carrying `WaitObject` / `WaitMultiple`, plus `Sleep`, whose
-    /// result is always 0, and `WaitOnAddress`, always 1 (a spurious wake) —
+    /// — the wait-carrying `WaitObject` / `WaitMultiple` / `WaitOnAddress`, plus
+    /// `Sleep`, whose result is always 0 —
     /// so the caller writes it back into RAX via
     /// `return_from_win64_api` after its own post-wait policy, and `None` for
     /// the retry reasons (`CriticalSection` / `PthreadWait`), where the handler
@@ -1625,7 +1523,7 @@ impl<'a> QuantumCore<'a> {
                     let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
                     resolve_cs_queue(&mut winapi_state, cs)
                 };
-                queue.park_brief();
+                park_on_lock_queue(&mut *self.engine, &queue);
                 None
             }
             HostParkReason::WaitObject { handle, timeout_ms } => {
@@ -1670,18 +1568,24 @@ impl<'a> QuantumCore<'a> {
                 sleep_unless(sleep_of(&reason), || Self::is_process_dying(winapi, stats));
                 Some(0)
             }
-            HostParkReason::WaitOnAddress { .. } => {
-                // The value still matched and WIE keeps no waiter table keyed
-                // by guest address: park a short slice (no lock held), then
-                // complete with `TRUE` — a permitted spurious wake the caller
-                // re-checks and loops on.
+            HostParkReason::WaitOnAddress {
+                timeout_ms,
+                nt_status,
+            } => {
                 drain();
                 let winapi = self.winapi;
                 let stats = self.lock_wait_stats;
-                sleep_unless(Duration::from_millis(1), || {
-                    Self::is_process_dying(winapi, stats)
-                });
-                Some(1)
+                Some(park_on_address(
+                    winapi,
+                    stats,
+                    self.tid,
+                    (timeout_ms, nt_status),
+                    WORKER_WAKE_CAP,
+                    || {
+                        drain();
+                        Self::is_process_dying(winapi, stats)
+                    },
+                ))
             }
             HostParkReason::WaitMultiple => {
                 drain();
@@ -1720,7 +1624,7 @@ impl<'a> QuantumCore<'a> {
             }
             HostParkReason::ConditionVariable {
                 cv,
-                observed_gen,
+                ticket,
                 timeout_ms,
             } => {
                 drain();
@@ -1730,7 +1634,7 @@ impl<'a> QuantumCore<'a> {
                 };
                 let winapi = self.winapi;
                 let stats = self.lock_wait_stats;
-                let woken = queue.wait(observed_gen, timeout_ms, WORKER_WAKE_CAP, || {
+                let woken = queue.wait(ticket, timeout_ms, WORKER_WAKE_CAP, || {
                     drain();
                     Self::is_process_dying(winapi, stats)
                 });
@@ -1958,12 +1862,12 @@ fn park_may_release(reason: &HostParkReason) -> bool {
         HostParkReason::CriticalSection { .. } => false,
         HostParkReason::Sleep { milliseconds } => milliseconds >= RELEASE_MIN_WAIT_MS,
         HostParkReason::WaitObject { timeout_ms, .. }
-        | HostParkReason::ConditionVariable { timeout_ms, .. } => {
+        | HostParkReason::ConditionVariable { timeout_ms, .. }
+        | HostParkReason::WaitOnAddress { timeout_ms, .. } => {
             u64::from(timeout_ms) >= RELEASE_MIN_WAIT_MS
         }
-        // A WaitOnAddress park is a fixed one-millisecond spurious-wake slice,
-        // and a frame starts when a refresh wait ends.
-        HostParkReason::WaitOnAddress { .. } | HostParkReason::VBlank => false,
+        // A frame starts when a refresh wait ends.
+        HostParkReason::VBlank => false,
         HostParkReason::PthreadWait
         | HostParkReason::WaitMultiple
         | HostParkReason::MsgWaitMultiple => true,
@@ -2316,7 +2220,9 @@ mod tests {
         heap: &'a Arc<Mutex<wie_winapi::port::GuestHeap>>,
         stats: &'a crate::mt_runtime::LockWaitStats,
     ) -> QuantumCore<'a> {
-        QuantumCore::new(engine, config, winapi, heap, config.primary_tid.0, stats).expect("core")
+        let link = Box::leak(Box::default());
+        let tid = config.primary_tid.0;
+        QuantumCore::new(engine, config, winapi, heap, tid, stats, link).expect("core")
     }
 
     /// Hooks that use the default (worker) behavior everywhere — for tests of
@@ -3195,40 +3101,72 @@ mod tests {
         engine.script.push_back(compute_run());
         let primary = config.primary_tid.0;
         let mut hooks = TestHooks::default();
-        let step = {
-            let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
+        // One thread keeps its link from one quantum to the next.
+        let mut link = ThreadLink::default();
+        let mut step = |engine: &mut MockEngine| {
+            let mut core =
+                QuantumCore::new(engine, &config, &winapi, &heap, primary, &stats, &mut link)
+                    .expect("core");
             core.step(&mut hooks).expect("step")
         };
 
-        assert!(matches!(step, Step::Next));
+        assert!(matches!(step(&mut engine), Step::Next));
         assert_eq!(
             engine.virtual_protect_calls,
             vec![(0x1000_0000, 0x1000, 0x40)]
         );
         assert_eq!(engine.rax, 0, "a failed VirtualProtect returns FALSE");
-        assert!(
-            hooks.dispatch_calls.is_empty(),
-            "the fast path must not dispatch under the WinAPI lock"
-        );
         assert_eq!(
             engine.last_error_writes.last(),
             Some(&ERROR_INVALID_PARAMETER),
             "the failure code reached the guest TEB slot directly"
         );
 
-        // The next quantum's activation seam must fold that value into the
-        // shared slot, or its own publish would put the stale value back.
-        let step = {
-            let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
-            core.step(&mut hooks).expect("step")
-        };
-        assert!(matches!(step, Step::PureCompute));
+        // The next stop that takes the lock must absorb that value, and no start
+        // of a quantum may put the state's stale one back.
+        assert!(matches!(step(&mut engine), Step::PureCompute));
+        assert!(
+            hooks.dispatch_calls.is_empty(),
+            "the fast path must not dispatch under the WinAPI lock"
+        );
         let winapi_state = lock(&winapi);
         assert_eq!(winapi_state.active_tid(), primary);
         assert_eq!(
             winapi_state.active_last_error(),
             ERROR_INVALID_PARAMETER,
             "the fast path's last error survived the activation publish"
+        );
+    }
+
+    /// After a finished call the thread enters guest code without the lock. It
+    /// needs the lock again when the call did not finish, and as soon as the
+    /// process is ending.
+    #[test]
+    fn a_finished_call_makes_the_next_quantum_start_without_the_lock() {
+        let (config, winapi, heap, stats) = test_env();
+        let mut engine = mock_engine();
+        let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
+        assert!(
+            core.enter_without_lock(&DefaultHooks).is_none(),
+            "first quantum"
+        );
+
+        assert!(core.activate(&mut DefaultHooks).expect("activate").is_ok());
+        {
+            let _held = lock(&winapi);
+            assert!(core.enter_without_lock(&DefaultHooks).is_some());
+        }
+        core.link.teb_current = false;
+        assert!(
+            core.enter_without_lock(&DefaultHooks).is_none(),
+            "a parked call"
+        );
+
+        core.link.teb_current = true;
+        lock(&winapi).scheduler().set_exit_code(3);
+        assert!(
+            core.enter_without_lock(&DefaultHooks).is_none(),
+            "process ending"
         );
     }
 }

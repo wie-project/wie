@@ -6,11 +6,14 @@ use super::{
     is_main_module_path, resolve_full_windows_path,
 };
 use crate::vfs::is_null_device;
+use std::path::PathBuf;
 
 /// `FILE_FLAG_DELETE_ON_CLOSE` (`dwFlagsAndAttributes` bit 26). Microsoft
 /// Learn: "The file is to be deleted immediately after all of its handles are
 /// closed". Requires `DELETE` access, which the CRT's `tmpfile()` asks for.
 pub(crate) const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+/// `CreateFileW` flag that lets a directory be opened as a handle.
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
 pub(crate) fn guest_basename(path: &str) -> &str {
     crate::vfs::guest_basename(path)
@@ -19,16 +22,16 @@ pub(crate) fn paths_match_guest(requested: &str, candidate: &str) -> bool {
     crate::vfs::paths_equal_ci(requested, candidate)
 }
 pub(crate) fn find_open_file(state: &WinApiState, handle: u64) -> Option<&OpenGuestFile> {
-    state.file_io.open_files.get(&handle)
+    state.kernel.sync.file(handle)
 }
 pub(crate) fn find_open_file_mut(
     state: &mut WinApiState,
     handle: u64,
 ) -> Option<&mut OpenGuestFile> {
-    state.file_io.open_files.get_mut(&handle)
+    state.kernel.sync.file_mut(handle)
 }
 pub(crate) fn is_open_file_handle(state: &WinApiState, handle: u64) -> bool {
-    state.file_io.open_files.contains_key(&handle)
+    state.kernel.sync.file(handle).is_some()
 }
 pub fn open_guest_path(state: &mut WinApiState, guest_path: &str) -> Result<u64> {
     match open_or_create_guest_path(state, guest_path, 0, OPEN_EXISTING) {
@@ -46,101 +49,239 @@ pub(crate) fn open_or_create_guest_path(
     desired_access: u64,
     creation_disposition: u64,
 ) -> std::result::Result<OpenFileOutcome, u32> {
-    if guest_path.is_empty() {
-        return Err(ERROR_PATH_NOT_FOUND);
-    }
+    let request = OpenRequest::new(state, guest_path, desired_access, creation_disposition, 0)?;
+    let found = request.open_on_host();
+    request.finish(state, found?)
+}
 
-    if is_null_device(guest_path) {
-        // The bit bucket always exists and holds nothing, so every disposition
-        // but CREATE_NEW opens it — CREATE_NEW is the one that reports the
-        // existing "file". The handle carries `null_device`, which is what
-        // discards its writes and keeps its size at zero.
-        if creation_disposition == CREATE_NEW {
-            return Err(ERROR_FILE_EXISTS);
+/// One `CreateFile` in three steps: [`Self::new`] takes what it needs from the
+/// state, [`Self::open_on_host`] does everything that touches the disk and needs
+/// no state, and [`Self::finish`] makes the handle.
+pub(crate) struct OpenRequest {
+    full_path: String,
+    disposition: u64,
+    must_write: bool,
+    /// `FILE_LIST_DIRECTORY`, which a directory opened for its change
+    /// notifications is asked for. For a file it is `FILE_READ_DATA`.
+    list_directory: bool,
+    /// `FILE_FLAG_BACKUP_SEMANTICS`, the way Win32 opens a directory at all.
+    backup_semantics: bool,
+    /// The path means something without a host file: the main module or a
+    /// virtual file.
+    in_memory: bool,
+    null_device: bool,
+    /// A host file bound to exactly this path.
+    mount: Option<PathBuf>,
+    volumes: crate::vfs::VolumeConfig,
+}
+
+/// What [`OpenRequest::open_on_host`] found.
+pub(crate) enum OnHost {
+    File {
+        file: std::fs::File,
+        host: PathBuf,
+        existed: bool,
+    },
+    Directory {
+        host: PathBuf,
+    },
+    /// Nothing, and nothing was created: the path is on no volume, or
+    /// [`OpenRequest::in_memory`].
+    Nowhere,
+}
+
+impl OpenRequest {
+    pub(crate) fn new(
+        state: &mut WinApiState,
+        guest_path: &str,
+        desired_access: u64,
+        disposition: u64,
+        flags_and_attributes: u32,
+    ) -> std::result::Result<Self, u32> {
+        if guest_path.is_empty() {
+            return Err(ERROR_PATH_NOT_FOUND);
         }
-        let handle = open_null_device(state, guest_path)?;
-        return Ok(OpenFileOutcome::Handle(handle));
+        // Keep volumes.bottle_root in sync with legacy field.
+        state.file_io.sync_volumes();
+        let null_device = is_null_device(guest_path);
+        let full_path = if null_device {
+            guest_path.to_owned()
+        } else {
+            resolve_full_windows_path(&state.file_io.cwd_utf8(), guest_path)
+        };
+
+        // Windows maps every loaded image as a section whose file the loader holds
+        // open with `FILE_SHARE_READ` only, so a write-access open of the running
+        // image fails with `ERROR_SHARING_VIOLATION`. WIE loads images into guest
+        // memory instead of mapping them, so nothing else stops a truncating open
+        // (CREATE_ALWAYS / TRUNCATE_EXISTING) from landing on the real host file —
+        // which zeroes a running binary on disk while the guest keeps reading it
+        // from memory and never notices.
+        let must_write = wants_write_access(desired_access);
+        if (must_write || matches!(disposition, CREATE_ALWAYS | TRUNCATE_EXISTING))
+            && !null_device
+            && is_loaded_image_path(state, &full_path)
+        {
+            return Err(ERROR_SHARING_VIOLATION);
+        }
+        let mount = state
+            .file_io
+            .host_file_mounts
+            .iter()
+            .find(|mount| paths_match_guest(&full_path, &mount.guest_path))
+            .map(|mount| mount.host_path.clone());
+        let in_memory = is_main_module_path(state, &full_path)
+            || state
+                .file_io
+                .virtual_files
+                .iter()
+                .any(|entry| paths_match_guest(&full_path, &entry.guest_path));
+        Ok(Self {
+            disposition,
+            must_write,
+            list_directory: desired_access & FILE_LIST_DIRECTORY != 0,
+            backup_semantics: flags_and_attributes & FILE_FLAG_BACKUP_SEMANTICS != 0,
+            in_memory,
+            null_device,
+            mount,
+            volumes: state.file_io.volumes.clone(),
+            full_path,
+        })
     }
 
-    // Keep volumes.bottle_root in sync with legacy field.
-    state.file_io.sync_volumes();
-
-    let cwd = state.file_io.cwd_utf8();
-    let full_path = resolve_full_windows_path(&cwd, guest_path);
-
-    let bottle_dir =
-        crate::vfs::guest_path_to_host(&state.file_io.volumes, &full_path).map(|m| m.host);
-
-    let existed = guest_path_exists(state, &full_path);
-
-    // Windows maps every loaded image as a section whose file the loader holds
-    // open with `FILE_SHARE_READ` only, so a write-access open of the running
-    // image fails with `ERROR_SHARING_VIOLATION`. WIE loads images into guest
-    // memory instead of mapping them, so nothing else stops a truncating open
-    // (CREATE_ALWAYS / TRUNCATE_EXISTING) from landing on the real host file —
-    // which zeroes a running binary on disk while the guest keeps reading it
-    // from memory and never notices.
-    let writes = wants_write_access(desired_access)
-        || matches!(creation_disposition, CREATE_ALWAYS | TRUNCATE_EXISTING);
-    if writes && is_loaded_image_path(state, &full_path) {
-        return Err(ERROR_SHARING_VIOLATION);
+    /// Find the path on the host and open it, or create it when the request says
+    /// so.
+    pub(crate) fn open_on_host(&self) -> std::result::Result<OnHost, u32> {
+        if self.null_device {
+            return Ok(OnHost::Nowhere);
+        }
+        let Some(host) = self.mount.clone().or_else(|| {
+            crate::vfs::guest_path_to_host(&self.volumes, &self.full_path).map(|map| map.host)
+        }) else {
+            return Ok(OnHost::Nowhere);
+        };
+        let found = std::fs::metadata(&host).ok();
+        if found.as_ref().is_some_and(std::fs::Metadata::is_dir)
+            && (self.list_directory
+                || (self.backup_semantics
+                    && matches!(self.disposition, OPEN_EXISTING | OPEN_ALWAYS)))
+        {
+            return Ok(OnHost::Directory { host });
+        }
+        let existed = found.is_some_and(|found| found.is_file());
+        if !existed && self.in_memory {
+            return Ok(OnHost::Nowhere);
+        }
+        self.check_disposition(existed)?;
+        let file = if existed {
+            let refused = |error: std::io::Error| match error.kind() {
+                std::io::ErrorKind::NotFound => ERROR_FILE_NOT_FOUND,
+                _ => ERROR_ACCESS_DENIED,
+            };
+            let truncate = self.truncates();
+            let file =
+                crate::vfs::open_host_file(&host, self.must_write || truncate).map_err(refused)?;
+            if truncate {
+                crate::vfs::set_file_len(&file, 0).map_err(refused)?;
+            }
+            file
+        } else {
+            if let Some(parent) = host.parent() {
+                std::fs::create_dir_all(parent).map_err(|_| ERROR_PATH_NOT_FOUND)?;
+            }
+            crate::vfs::create_open_host_file(&host).map_err(|_| ERROR_PATH_NOT_FOUND)?
+        };
+        Ok(OnHost::File {
+            file,
+            host,
+            existed,
+        })
     }
 
-    match creation_disposition {
-        CREATE_NEW => {
-            if existed {
+    /// Whether the disposition allows the open, given that the file is there.
+    fn check_disposition(&self, existed: bool) -> std::result::Result<(), u32> {
+        match self.disposition {
+            CREATE_NEW if existed => Err(ERROR_FILE_EXISTS),
+            OPEN_EXISTING | TRUNCATE_EXISTING if !existed => Err(ERROR_FILE_NOT_FOUND),
+            CREATE_NEW | CREATE_ALWAYS | OPEN_EXISTING | OPEN_ALWAYS | TRUNCATE_EXISTING => Ok(()),
+            // Unknown disposition — fail closed.
+            _ => Err(ERROR_INVALID_PARAMETER),
+        }
+    }
+
+    fn truncates(&self) -> bool {
+        matches!(self.disposition, CREATE_ALWAYS | TRUNCATE_EXISTING)
+    }
+
+    /// Make the handle for what [`Self::open_on_host`] found.
+    pub(crate) fn finish(
+        self,
+        state: &mut WinApiState,
+        found: OnHost,
+    ) -> std::result::Result<OpenFileOutcome, u32> {
+        if self.null_device {
+            // The bit bucket always exists and holds nothing, so every disposition
+            // but CREATE_NEW opens it — CREATE_NEW is the one that reports the
+            // existing "file". The handle carries `null_device`, which is what
+            // discards its writes and keeps its size at zero.
+            if self.disposition == CREATE_NEW {
                 return Err(ERROR_FILE_EXISTS);
             }
-            let handle = create_new_guest_file(state, &full_path, bottle_dir.as_ref())?;
-            Ok(OpenFileOutcome::HandleCreated(handle))
+            return open_null_device(state, &self.full_path).map(OpenFileOutcome::Handle);
         }
-        CREATE_ALWAYS => {
-            let handle = if existed {
+        let (handle, existed) = match found {
+            OnHost::File {
+                file,
+                host,
+                existed,
+            } => (
+                allocate_host_file(state, &self.full_path, &host, file),
+                existed,
+            ),
+            OnHost::Directory { host } => {
                 let handle =
-                    open_existing_guest_file(state, &full_path, bottle_dir.as_ref(), true)?;
-                // The truncation empties the file for every handle on it.
-                super::coherence::mirror_to_siblings(state, handle, None);
-                handle
-            } else {
-                create_new_guest_file(state, &full_path, bottle_dir.as_ref())?
-            };
-            Ok(if existed {
-                OpenFileOutcome::HandleExists(handle)
-            } else {
-                OpenFileOutcome::HandleCreated(handle)
-            })
-        }
-        OPEN_EXISTING => {
-            if !existed {
-                return Err(ERROR_FILE_NOT_FOUND);
+                    allocate_open_file(state, &self.full_path, Vec::new(), Some(host.clone()));
+                if self.list_directory
+                    && let Ok(handle) = handle
+                {
+                    if let Some(directory) = state.kernel.sync.file_mut(handle) {
+                        directory.watch = Some(std::sync::Arc::new(
+                            crate::sync_obj::DirectoryWatchObject::new(&self.full_path, host),
+                        ));
+                    }
+                }
+                return handle
+                    .map(OpenFileOutcome::Handle)
+                    .map_err(|_| ERROR_FILE_NOT_FOUND);
             }
-            let handle = open_existing_guest_file(state, &full_path, bottle_dir.as_ref(), false)?;
-            Ok(OpenFileOutcome::Handle(handle))
-        }
-        OPEN_ALWAYS => {
-            if existed {
-                let handle =
-                    open_existing_guest_file(state, &full_path, bottle_dir.as_ref(), false)?;
-                Ok(OpenFileOutcome::HandleExists(handle))
-            } else {
-                let handle = create_new_guest_file(state, &full_path, bottle_dir.as_ref())?;
-                Ok(OpenFileOutcome::HandleCreated(handle))
+            OnHost::Nowhere => {
+                self.check_disposition(self.in_memory)?;
+                let bytes = if self.truncates() || !self.in_memory {
+                    ensure_virtual_file(state, &self.full_path);
+                    Vec::new()
+                } else {
+                    resolve_guest_file_bytes(state, &self.full_path)
+                        .map_err(|_| ERROR_FILE_NOT_FOUND)?
+                };
+                (
+                    allocate_open_file(state, &self.full_path, bytes, None),
+                    self.in_memory,
+                )
             }
-        }
-        TRUNCATE_EXISTING => {
-            if !existed {
-                return Err(ERROR_FILE_NOT_FOUND);
-            }
-            let handle = open_existing_guest_file(state, &full_path, bottle_dir.as_ref(), true)?;
+        };
+        let handle = handle.map_err(|_| ERROR_FILE_NOT_FOUND)?;
+        if existed && self.truncates() {
+            // The truncation empties the file for every handle on it.
             super::coherence::mirror_to_siblings(state, handle, None);
-            Ok(OpenFileOutcome::Handle(handle))
         }
-        _ => {
-            // Unknown disposition — fail closed.
-            Err(ERROR_INVALID_PARAMETER)
-        }
+        Ok(match (self.disposition, existed) {
+            (CREATE_ALWAYS | OPEN_ALWAYS, true) => OpenFileOutcome::HandleExists(handle),
+            (CREATE_NEW | CREATE_ALWAYS | OPEN_ALWAYS, _) => OpenFileOutcome::HandleCreated(handle),
+            _ => OpenFileOutcome::Handle(handle),
+        })
     }
 }
+
 /// Whether `desired_access` asks for write access to the file's data. Both the
 /// generic rights and their file-specific aliases count; `0` (WIE's own
 /// internal opens) and read/execute-only masks do not.
@@ -158,6 +299,7 @@ pub(super) fn is_append_only(desired_access: u64) -> bool {
 /// `GENERIC_WRITE` and `FILE_WRITE_DATA`.
 const WRITE_ANYWHERE: u64 = 0x1000_0000 | 0x4000_0000 | 0x2;
 const FILE_APPEND_DATA: u64 = 0x4;
+const FILE_LIST_DIRECTORY: u64 = 0x1;
 /// Every right a file handle can carry.
 pub(crate) const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
 
@@ -186,68 +328,6 @@ fn open_null_device(state: &mut WinApiState, guest_path: &str) -> std::result::R
         open_file.null_device = true;
     }
     Ok(handle)
-}
-pub(crate) fn open_existing_guest_file(
-    state: &mut WinApiState,
-    guest_path: &str,
-    bottle_dir: Option<&std::path::PathBuf>,
-    truncate: bool,
-) -> std::result::Result<u64, u32> {
-    let host_path = bottle_dir.cloned().or_else(|| {
-        state
-            .file_io
-            .host_file_mounts
-            .iter()
-            .find(|m| paths_match_guest(guest_path, &m.guest_path))
-            .map(|m| m.host_path.clone())
-    });
-
-    // Large host files: stream without loading into RAM.
-    if let Some(ref host) = host_path
-        && !is_main_module_path(state, guest_path)
-        && let Ok(meta) = std::fs::metadata(host)
-        && meta.is_file()
-        && meta.len() > crate::vfs::BUFFER_SIZE_THRESHOLD
-    {
-        if truncate {
-            drop(crate::vfs::host_set_len(host, 0));
-        }
-        return allocate_open_file_ex(state, guest_path, Vec::new(), Some(host.clone()), true)
-            .map_err(|_| ERROR_FILE_NOT_FOUND);
-    }
-
-    let bytes = if truncate {
-        // The file is empty from now on, even when the guest writes nothing:
-        // closing the handle only persists a buffer that was written to.
-        if let Some(host) = host_path.as_deref().filter(|host| host.is_file()) {
-            crate::vfs::host_set_len(host, 0).map_err(|_| ERROR_ACCESS_DENIED)?;
-        }
-        Vec::new()
-    } else {
-        resolve_guest_file_bytes(state, guest_path).map_err(|_| ERROR_FILE_NOT_FOUND)?
-    };
-    allocate_open_file(state, guest_path, bytes, host_path).map_err(|_| ERROR_FILE_NOT_FOUND)
-}
-pub(crate) fn create_new_guest_file(
-    state: &mut WinApiState,
-    guest_path: &str,
-    bottle_dir: Option<&std::path::PathBuf>,
-) -> std::result::Result<u64, u32> {
-    if let Some(host) = bottle_dir {
-        if let Some(parent) = host.parent() {
-            std::fs::create_dir_all(parent).map_err(|_| ERROR_PATH_NOT_FOUND)?;
-        }
-        std::fs::write(host, []).map_err(|_| ERROR_PATH_NOT_FOUND)?;
-        // Host-backed creates always stream: a new archive starts at size 0, so the
-        // size-threshold check would otherwise keep the entire growing file in RAM
-        // (7za compression of hundreds of MiB was a classic progressive host-RSS leak).
-        return allocate_open_file_ex(state, guest_path, Vec::new(), Some(host.clone()), true)
-            .map_err(|_| ERROR_PATH_NOT_FOUND);
-    }
-
-    // No bottle: keep an in-memory virtual file (session-only).
-    ensure_virtual_file(state, guest_path);
-    allocate_open_file(state, guest_path, Vec::new(), None).map_err(|_| ERROR_PATH_NOT_FOUND)
 }
 pub(crate) fn ensure_virtual_file(state: &mut WinApiState, guest_path: &str) {
     if state
@@ -282,14 +362,10 @@ fn resolve_guest_file_bytes_inner(state: &WinApiState, guest_path: &str) -> Resu
         return Ok(state.file_io.executable_file_bytes.to_vec());
     }
 
-    // A handle already open on the file holds its current bytes: buffered
-    // writes reach the host file only on flush or close, so the disk copy may
-    // be stale. A new handle or view must see what the open one sees.
-    if let Some(open) = state.file_io.open_files.values().find(|file| {
-        !file.streaming
-            && !file.null_device
-            && paths_match_guest(&file.path, guest_path)
-            && super::coherence::still_at_host_path(file)
+    // A handle already open on a virtual file holds its current bytes, which
+    // reach the file only when it closes.
+    if let Some((_, open)) = state.kernel.sync.files().find(|(_, file)| {
+        file.host_path.is_none() && !file.null_device && paths_match_guest(&file.path, guest_path)
     }) {
         return Ok(open.bytes.clone());
     }
@@ -338,66 +414,52 @@ fn resolve_guest_file_bytes_inner(state: &WinApiState, guest_path: &str) -> Resu
 
     anyhow::bail!("guest file not found: {guest_path}")
 }
+/// A handle on an open host file.
+pub(crate) fn allocate_host_file(
+    state: &mut WinApiState,
+    path: &str,
+    host: &Path,
+    file: std::fs::File,
+) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let handle = allocate_open_file(state, path, Vec::new(), None)?;
+    if let Some(open_file) = find_open_file_mut(state, handle) {
+        open_file.host_path = Some(std::sync::Arc::from(host));
+        open_file.host_id = file.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
+        open_file.file = Some(std::sync::Arc::new(file));
+    }
+    Ok(handle)
+}
+/// A handle on something with no open host file: `bytes` of a virtual file, or
+/// the directory at `host_path`.
 pub(crate) fn allocate_open_file(
     state: &mut WinApiState,
     path: &str,
     bytes: Vec<u8>,
-    host_path: Option<std::path::PathBuf>,
+    host_path: Option<PathBuf>,
 ) -> Result<u64> {
-    allocate_open_file_ex(state, path, bytes, host_path, false)
-}
-pub(crate) fn allocate_open_file_ex(
-    state: &mut WinApiState,
-    path: &str,
-    bytes: Vec<u8>,
-    host_path: Option<std::path::PathBuf>,
-    force_stream: bool,
-) -> Result<u64> {
-    let handle = state.file_io.next_file_handle.as_u64();
-
-    state.file_io.next_file_handle = crate::FileHandle::from(
-        state
-            .file_io
-            .next_file_handle
-            .as_u64()
-            .checked_add(1)
-            .context("guest file handle allocator overflow")?,
-    );
-
-    let size_u64 = if force_stream {
-        host_path
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map_or(0, |m| m.len())
-    } else {
-        u64::try_from(bytes.len()).unwrap_or(0)
-    };
-    // Stream large host-backed files; keep small files fully buffered for guest I/O accel.
-    let streaming = force_stream
-        || (host_path.is_some()
-            && size_u64 > crate::vfs::BUFFER_SIZE_THRESHOLD
-            && !is_main_module_path(state, path));
-    let bytes = if streaming { Vec::new() } else { bytes };
     let host_id = host_path.as_deref().and_then(super::coherence::host_id_of);
-
-    state.file_io.open_files.insert(
-        handle,
-        OpenGuestFile {
-            handle,
-            path: std::sync::Arc::from(path),
-            bytes,
-            cursor: 0,
-            host_path: host_path.map(|p| std::sync::Arc::from(p.as_path())),
-            streaming,
-            guest_slot_index: None,
-            host_dirty: false,
-            delete_on_close: false,
-            granted_access: FILE_ALL_ACCESS,
-            null_device: false,
-            append_only: false,
-            host_id,
-        },
-    );
+    let file = OpenGuestFile {
+        // The table fills it in.
+        handle: 0,
+        path: std::sync::Arc::from(path),
+        file: None,
+        bytes,
+        cursor: 0,
+        host_path: host_path.map(|p| std::sync::Arc::from(p.as_path())),
+        guest_slot_index: None,
+        delete_on_close: false,
+        granted_access: FILE_ALL_ACCESS,
+        null_device: false,
+        append_only: false,
+        host_id,
+        scan: None,
+        watch: None,
+    };
+    let handle = state
+        .kernel
+        .sync
+        .insert(crate::KernelObject::File(Box::new(file)));
 
     // Keep legacy single-handle fields in sync when opening the main executable.
     if is_main_module_path(state, path) {
@@ -405,110 +467,6 @@ pub(crate) fn allocate_open_file_ex(
     }
 
     Ok(handle)
-}
-/// Write a handle's buffered bytes back to its host path, if they changed.
-///
-/// `host_dirty` is what makes this cheap: a handle opened read-only, or one
-/// already written back after its last `WriteFile`, has nothing to persist and
-/// the O(size) copy is skipped. Measured in DOOM Retro startup before the gate:
-/// **1 499 µs per call over 6 closes (9.0 ms)**, every one of them rewriting
-/// bytes that already matched the file on disk.
-///
-/// The flag is cleared only on a successful write, so a failed write-back is
-/// retried by the next `WriteFile` / `SetEndOfFile` / close instead of being
-/// remembered as done.
-pub(crate) fn persist_open_file_to_host(state: &mut WinApiState, handle: u64) {
-    let wrote = {
-        let Some(open_file) = find_open_file(state, handle) else {
-            return;
-        };
-        if open_file.streaming {
-            return;
-        }
-        let Some(host_path) = open_file.host_path.as_ref() else {
-            return;
-        };
-        // Nothing was written through this handle and the host file is still
-        // there, so a write-back would rewrite bytes that already match.
-        //
-        // The `.exists()` half keeps creation working: a handle that created a
-        // file the host has never seen must still produce it.
-        if !open_file.host_dirty && host_path.exists() {
-            return;
-        }
-        // The file was deleted, renamed away or replaced since this handle
-        // opened it: its bytes belong to the orphaned file, not to whatever
-        // now lives at the path.
-        if !super::coherence::still_at_host_path(open_file) {
-            return;
-        }
-        if let Some(parent) = host_path.parent() {
-            drop(std::fs::create_dir_all(parent));
-        }
-        match std::fs::write(host_path, &open_file.bytes) {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::debug!(
-                    handle,
-                    path = %host_path.display(),
-                    error = %error,
-                    "failed to persist open file to host"
-                );
-                false
-            }
-        }
-    };
-    if wrote && let Some(open_file) = find_open_file_mut(state, handle) {
-        open_file.host_dirty = false;
-    }
-}
-
-pub(crate) fn maybe_promote_open_file_to_streaming(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    state: &mut WinApiState,
-    handle: u64,
-) {
-    let host_path = {
-        let Some(open_file) = find_open_file(state, handle) else {
-            return;
-        };
-        if open_file.streaming {
-            return;
-        }
-        let size_u64 = u64::try_from(open_file.bytes.len()).unwrap_or(0);
-        if size_u64 <= crate::vfs::BUFFER_SIZE_THRESHOLD {
-            return;
-        }
-        let Some(host) = open_file.host_path.as_ref() else {
-            return;
-        };
-        host.clone()
-    };
-    if let Some(parent) = host_path.parent() {
-        drop(std::fs::create_dir_all(parent));
-    }
-    {
-        let Some(open_file) = find_open_file(state, handle) else {
-            return;
-        };
-        if let Err(error) = std::fs::write(&host_path, &open_file.bytes) {
-            tracing::debug!(
-                handle,
-                path = %host_path.display(),
-                error = %error,
-                "failed to spill buffered file to host for streaming promote"
-            );
-            return;
-        }
-    }
-    // Drop any guest I/O mirror (streaming stays on host path only).
-    // Best-effort teardown: failure to sync is not fatal.
-    let _ = crate::guest_io_host::unregister_open_file(engine, state, handle).ok();
-    if let Some(open_file) = find_open_file_mut(state, handle) {
-        open_file.bytes.clear();
-        open_file.bytes.shrink_to_fit();
-        open_file.streaming = true;
-    }
 }
 pub fn mount_host_file(
     state: &mut WinApiState,
@@ -577,7 +535,7 @@ pub(crate) enum OpenFileOutcome {
 }
 /// Copies the open handle's buffer into `virtual_files` for the same path.
 ///
-/// **Host-backed / streaming files are never mirrored.** Bottle volume paths
+/// **Host-backed files are never mirrored.** Bottle volume paths
 /// (WIE_ROOT / drive-D) used to land here on every CloseHandle because they are
 /// not `host_file_mounts` entries — so opening+closing every source file during
 /// a 7za scan permanently retained full contents in `virtual_files` (session-long
@@ -586,8 +544,8 @@ pub(crate) fn sync_open_bytes_to_virtual(state: &mut WinApiState, path: &str, ha
     let Some(open_file) = find_open_file(state, handle) else {
         return;
     };
-    // Host path or streaming ⇒ content lives on disk; never retain a second copy.
-    if open_file.host_path.is_some() || open_file.streaming {
+    // Host path ⇒ content lives on disk; never retain a second copy.
+    if open_file.host_path.is_some() {
         return;
     }
     if is_main_module_path(state, path) {

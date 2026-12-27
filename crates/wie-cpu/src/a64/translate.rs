@@ -82,16 +82,6 @@ pub enum TranslateError {
     OutOfRange(u64),
 }
 
-/// A 64-bit constant in a unit's literal pool.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Constant {
-    Value(u64),
-    /// Virtual address of the vCPU's lookup table.
-    Table,
-    /// Virtual address of the vCPU's page of `ymm` upper halves.
-    YmmHi,
-}
-
 /// The guest bytes a unit was decoded from: every discovered instruction's, the
 /// ones past the word budget too, because the flag analysis read those.
 #[derive(Default)]
@@ -188,9 +178,6 @@ pub struct Unit {
     /// overwriting `stub_abs_word` with `b target_word` turns the lookup into a
     /// single direct branch.
     pub patch_sites: SmallVec<[(u64, usize); 8]>,
-    /// Word offset in `code` of each pool constant that belongs to the vCPU:
-    /// what placing the unit on another one rewrites.
-    pub slot_words: SmallVec<[(usize, Constant); 2]>,
     /// What the unit was decoded from.
     pub source: Source,
 }
@@ -214,7 +201,7 @@ pub(super) struct Emitter {
     pub(super) exits: SmallVec<[(usize, (u16, u64)); 4]>,
     /// Constants to load from the pool at the end of the unit: the `ldr` site
     /// and the value. One pool word pair per distinct value, never executed.
-    literals: SmallVec<[(usize, Constant); 16]>,
+    literals: SmallVec<[(usize, u64); 16]>,
     /// Whether the instruction currently being emitted has live `PF`/`AF`
     /// shadow flags (set per instruction from `analyze_flags`).
     shadow_is_live: bool,
@@ -378,10 +365,6 @@ impl Emitter {
     }
 
     pub(super) fn literal(&mut self, value: u64, rd: u32) {
-        self.constant(Constant::Value(value), rd);
-    }
-
-    pub(super) fn constant(&mut self, value: Constant, rd: u32) {
         let site = self.code.len();
         self.op(asm::ldr_literal(rd));
         self.literals.push((site, value));
@@ -446,7 +429,7 @@ impl Emitter {
             0,
             TABLE_BITS - 1,
         ));
-        self.constant(Constant::Table, IMM);
+        self.literal(super::LOOKUP_TABLE, IMM);
         self.op(asm::add_sub(true, false, false, VALUE, IMM, VALUE, 4));
         self.op(asm::load_pair(IMM, VALUE, VALUE));
         // `eor` + `cbnz` compares without touching the guest flags.
@@ -812,20 +795,16 @@ fn falls_through(instr: &Instruction) -> bool {
 }
 
 /// Translate the unit at guest address `entry`, to be placed `at` words into
-/// the cache. `code` holds the guest bytes from address `base`, `table` is the
-/// lookup table's virtual address, `ymm_hi` is the virtual address of this
-/// vCPU's page of `ymm` upper halves, and `known` gives the cache offset of
-/// instructions translated earlier.
+/// the cache. `code` holds the guest bytes from address `base`, and `known` gives
+/// the cache offset of instructions translated earlier.
 ///
-/// The cache, table and shadow stack are per-vCPU, so this unit only ever runs
-/// on the vCPU that translated it; [`translate_shared`] is the other kind.
+/// The unit may branch straight into those, so it belongs to that place in that
+/// cache; [`translate_shared`] is the other kind.
 pub fn translate(
     code: &[u8],
     base: u64,
     entry: u64,
     at: usize,
-    table: u64,
-    ymm_hi: u64,
     known: &dyn Fn(u64) -> Option<usize>,
 ) -> Result<Unit, TranslateError> {
     translate_from(
@@ -843,8 +822,6 @@ pub fn translate(
         },
         entry,
         at,
-        table,
-        ymm_hi,
         known,
     )
 }
@@ -858,10 +835,6 @@ struct Spec<'a> {
     shared: bool,
     /// Cache word offset the unit is placed at.
     at: usize,
-    /// Virtual address of the direct-mapped lookup table.
-    table: u64,
-    /// Virtual address of this vCPU's `ymm` upper-half page.
-    ymm_hi: u64,
     /// Cache word offset of a guest address translated earlier, if it was.
     known: &'a dyn Fn(u64) -> Option<usize>,
 }
@@ -871,8 +844,6 @@ pub fn translate_from(
     fetch: &Fetch<'_>,
     entry: u64,
     at: usize,
-    table: u64,
-    ymm_hi: u64,
     known: &dyn Fn(u64) -> Option<usize>,
 ) -> Result<Unit, TranslateError> {
     let discovered = discover(fetch, entry, false, known)?;
@@ -880,21 +851,18 @@ pub fn translate_from(
         entry,
         shared: false,
         at,
-        table,
-        ymm_hi,
         known,
     };
     emit(discovered, &spec)
 }
 
-/// [`translate_from`] for a unit that any vCPU can place anywhere: it names no
-/// other translation, its word offsets count from its own start, its
-/// [`Unit::slot_words`] are still to be filled in, and it is an even number of
-/// words long, so units placed back to back keep their pools aligned.
+/// [`translate_from`] for a unit that can be placed anywhere: it names no other
+/// translation, its word offsets count from its own start, and it is an even
+/// number of words long, so units placed back to back keep their pools aligned.
 ///
 /// Discovery ends at the addresses `stop` holds for, the ones the caller has
 /// translated: without that, units repeat each other, which cost three times
-/// what sharing them saves. Another vCPU has other translations, but which
+/// what sharing them saves. Another guest process has other translations, but which
 /// addresses were left out only shapes the unit: each has a stub, and the
 /// engine must link the stub whenever its target has a translation.
 pub fn translate_shared(
@@ -907,8 +875,6 @@ pub fn translate_shared(
         entry,
         shared: true,
         at: 0,
-        table: 0,
-        ymm_hi: 0,
         known: &|_| None,
     };
     let mut unit = emit(discovered, &spec)?;
@@ -1186,6 +1152,12 @@ fn emit_unit(
         } else {
             let stub = *stubs.entry(target).or_insert_with(|| {
                 let stub = e.code.len();
+                if spec.shared {
+                    // The word the engine turns into a `b`, while other vCPUs
+                    // may be fetching it: the architecture allows that for a
+                    // `nop` and not for a `movz`.
+                    e.op(asm::NOP);
+                }
                 asm::mov_imm(&mut e.code, ADDR, target);
                 if spec.shared {
                     // The engine links this stub as soon as the target has a
@@ -1252,31 +1224,20 @@ fn emit_unit(
 
     // The pool, last and never fallen into: a literal load is PC-relative and
     // must be 8-byte aligned, so the pool starts on an even word.
-    let mut slot_words = SmallVec::new();
     if !e.literals.is_empty() {
         if e.code.len() % 2 == 1 {
             e.op(asm::NOP);
         }
-        let mut pool: HashMap<Constant, usize> = HashMap::new();
+        let mut pool: HashMap<u64, usize> = HashMap::new();
         for (site, value) in std::mem::take(&mut e.literals) {
             let slot = *pool.entry(value).or_insert_with(|| {
                 let slot = e.code.len();
-                let value = match value {
-                    Constant::Value(value) => value,
-                    Constant::Table => spec.table,
-                    Constant::YmmHi => spec.ymm_hi,
-                };
                 e.op(value as u32);
                 e.op((value >> 32) as u32);
                 slot
             });
             e.patch(site, slot as i64, spec.entry)?;
         }
-        slot_words.extend(
-            [Constant::Table, Constant::YmmHi]
-                .into_iter()
-                .filter_map(|of| pool.get(&of).map(|&slot| (slot, of))),
-        );
     }
 
     let mut entries: Vec<(u64, usize)> = bodies
@@ -1297,7 +1258,6 @@ fn emit_unit(
             code: e.code,
             cross_sites,
             patch_sites,
-            slot_words,
             source: Source::default(),
         },
         refused,
@@ -1321,7 +1281,7 @@ mod tests {
     use super::*;
 
     fn unit(code: &[u8]) -> Vec<u32> {
-        translate(code, 0, 0, 0, 0, 0, &|_| None)
+        translate(code, 0, 0, 0, &|_| None)
             .expect("translates")
             .code
     }
@@ -1520,7 +1480,7 @@ mod tests {
         let mut code = vec![0x01, 0xc8, 0xeb, 0x0c];
         code.resize(0x11, 0xc3);
         let unit =
-            translate(&code, 0, 0, 100, 0, 0, &|ip| (ip == 0x10).then_some(7)).expect("translates");
+            translate(&code, 0, 0, 100, &|ip| (ip == 0x10).then_some(7)).expect("translates");
         assert!(unit.code.contains(&asm::CFINV));
         assert_eq!(unit.entries.len(), 2);
     }
@@ -1536,9 +1496,8 @@ mod tests {
         code.resize(0x11, 0xc3);
         // Counted, not measured as a length: the literal pool pads the unit to
         // an even word, so the total grows by two when the veneer makes it odd.
-        let branches = |at| {
-            translate(&code, 0, 0, at, 0, 0, &|ip| (ip == 0x10).then_some(0)).expect("translates")
-        };
+        let branches =
+            |at| translate(&code, 0, 0, at, &|ip| (ip == 0x10).then_some(0)).expect("translates");
         for at in [16, 1 << 21] {
             let unit = branches(at);
             // The condition stays on the `b.cond`, and what it reaches is a
@@ -1561,8 +1520,7 @@ mod tests {
         // `jmp 0x10; ret`, with 0x10 translated earlier.
         let mut code = vec![0xeb, 0x0e];
         code.resize(0x11, 0xc3);
-        let unit =
-            translate(&code, 0, 0, 16, 0, 0, &|ip| (ip == 0x10).then_some(0)).expect("translates");
+        let unit = translate(&code, 0, 0, 16, &|ip| (ip == 0x10).then_some(0)).expect("translates");
         assert_eq!(unit.cross_sites.len(), 1);
         let (target, site) = unit.cross_sites[0];
         assert_eq!(target, 0x10);
@@ -1601,7 +1559,7 @@ mod tests {
         code.push(0xe8); // `call 0`
         code.extend_from_slice(&(-0x805_i32).to_le_bytes());
         code.push(0xc3);
-        let unit = translate(&code, 0, 0x800, 0, 0, 0, &|_| None).expect("translates");
+        let unit = translate(&code, 0, 0x800, 0, &|_| None).expect("translates");
         assert!(unit.entries.iter().any(|&(ip, _)| ip == 0x800));
     }
 
@@ -1618,8 +1576,8 @@ mod tests {
         // with the straddle.
         let mut code = vec![0xcc_u8; 0x1010];
         code[0xffe..0x1003].copy_from_slice(&[0xb8, 0, 0, 0, 0]);
-        let unit = translate(&code, 0, 0xffe, 0, 0, 0, &|ip| (ip == 0x1003).then_some(0))
-            .expect("translates");
+        let unit =
+            translate(&code, 0, 0xffe, 0, &|ip| (ip == 0x1003).then_some(0)).expect("translates");
         assert_eq!(unit.entries.len(), 1, "the straddle is the whole unit");
         assert_eq!(unit.span, (0xffe, 0x1003));
         assert!(
@@ -1656,7 +1614,7 @@ mod tests {
     fn a_unit_stops_at_its_limit() {
         let mut code = vec![0x90; UNIT_LIMIT + 10]; // `nop`s
         code.push(0xc3);
-        let unit = translate(&code, 0, 0, 0, 0, 0, &|_| None).expect("translates");
+        let unit = translate(&code, 0, 0, 0, &|_| None).expect("translates");
         assert_eq!(unit.entries.len(), UNIT_LIMIT);
     }
 

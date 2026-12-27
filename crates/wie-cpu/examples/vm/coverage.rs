@@ -17,7 +17,7 @@ fn takes(instr: &Instruction, bytes: &[u8]) -> bool {
     code.push(0xc3);
     // The shadow-stack top never matters here: nothing runs, and a `ret` takes
     // the lookup either way.
-    translate(&code, instr.ip(), instr.ip(), 0, 0, 0, &|_| None)
+    translate(&code, instr.ip(), instr.ip(), 0, &|_| None)
         .is_ok_and(|unit| !unit.code.contains(&trap(EXIT_UNSUPPORTED)))
 }
 

@@ -40,14 +40,6 @@ crate::soft_dispatch::soft_exports! {
     ("dnsvalidatename_w", handle_dns_validate_name),
 }
 
-/// Dispatch a `DNSAPI.dll` export by name (case-insensitive).
-pub fn dispatch_dnsapi(
-    ctx: &mut HandlerContext<'_>,
-    name: &str,
-) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
-}
-
 fn resolve_and_write_records(
     ctx: &mut HandlerContext<'_>,
     host: &str,

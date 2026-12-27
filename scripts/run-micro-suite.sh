@@ -251,6 +251,8 @@ run_suite() {
     "mbwc_lasterror.exe:"
     # Exits with the code its worker passed to TerminateProcess(self, 7).
     "terminate_self.exe:--expect-code 7"
+    # Its contended half sleeps and wakes a few thousand times.
+    "sync_in_guest.exe:--max-api 20000"
   )
 
   extra_args_for() {

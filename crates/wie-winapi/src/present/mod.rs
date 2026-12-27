@@ -430,7 +430,7 @@ impl PresentChannel {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::lock_order::Ordered::wrap(scope, guard)
+        crate::lock_order::Ordered::wrap(scope, guard, &self.inner)
     }
 
     /// Replace the window-mirror projection wholesale (the sync point —

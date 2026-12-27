@@ -987,7 +987,7 @@ fn test_backup_read_copies_bytes_and_advances_cursor() {
         4,
         "bytes-read count written"
     );
-    let file = state.file_io.open_files.get(&handle).expect("open file");
+    let file = state.kernel.sync.file(handle).expect("open file");
     assert_eq!(file.cursor, 4, "the read cursor advances");
     assert_eq!(state.process.last_error, 0);
 }
@@ -1008,7 +1008,7 @@ fn test_backup_seek_moves_cursor() {
         5,
         "low 32 bits written back"
     );
-    let file = state.file_io.open_files.get(&handle).expect("open file");
+    let file = state.kernel.sync.file(handle).expect("open file");
     assert_eq!(file.cursor, 5, "the seek lands on the requested offset");
     assert_eq!(state.process.last_error, 0);
 }
@@ -1026,7 +1026,7 @@ fn test_backup_write_stores_bytes_and_advances_cursor() {
     let returned = dispatch_extra(&mut engine, &mut state, "BackupWrite");
     assert_eq!(returned, 1, "TRUE");
     assert_eq!(read_test_i32(&mut engine, written_va), 4, "written count");
-    let file = state.file_io.open_files.get(&handle).expect("open file");
+    let file = state.kernel.sync.file(handle).expect("open file");
     assert_eq!(file.cursor, 4, "the write cursor advances");
     assert_eq!(
         file.bytes.get(..4),
@@ -1129,7 +1129,7 @@ fn test_raise_exception_reads_the_argument_array() {
     );
 }
 
-/// Streaming (host-backed, >BUFFER_SIZE_THRESHOLD) files must honor
+/// Large host files must honor
 /// SetFilePointerEx to a high offset followed by ReadFile — the DOOM Retro
 /// WAD load seeks to the lump directory at ~28 MiB and reads it back.
 #[test]
@@ -1157,22 +1157,8 @@ fn test_streaming_seek_to_high_offset_then_read() {
         host_file.flush().expect("flush");
     }
 
-    let handle = kernel32::allocate_open_file_ex(
-        &mut state,
-        r"C:\big.bin",
-        Vec::new(),
-        Some(stream_path.clone()),
-        true,
-    )
-    .expect("open streaming file");
-    assert!(
-        state
-            .file_io
-            .open_files
-            .get(&handle)
-            .expect("file")
-            .streaming
-    );
+    kernel32::mount_host_file(&mut state, r"C:\big.bin", &stream_path).expect("mount");
+    let handle = kernel32::open_guest_path(&mut state, r"C:\big.bin").expect("open");
 
     // SetFilePointerEx(hFile, liDistanceToMove, lpNewFilePointer, dwMoveMethod):
     // R8 = lpNewFilePointer (output pointer), R9 = dwMoveMethod (FILE_BEGIN=0).
@@ -1191,7 +1177,7 @@ fn test_streaming_seek_to_high_offset_then_read() {
         .expect("read pos");
     assert_eq!(u64::from_le_bytes(pos_bytes), marker_off, "new position");
     assert_eq!(
-        state.file_io.open_files.get(&handle).expect("file").cursor,
+        state.kernel.sync.file(handle).expect("file").cursor,
         marker_off,
         "cursor lands at the high offset"
     );

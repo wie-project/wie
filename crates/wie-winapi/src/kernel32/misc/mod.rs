@@ -741,9 +741,7 @@ pub fn handle_get_process_handle_count(
         ctx.state.process.last_error = crate::kernel32::ERROR_INVALID_PARAMETER;
         return ret_u64(engine, 0, "GetProcessHandleCount");
     }
-    let count = ctx.state.kernel.sync.objects.len()
-        + ctx.state.file_io.open_files.len()
-        + ctx.state.module_state.loaded_modules.len();
+    let count = ctx.state.kernel.sync.objects.len() + ctx.state.module_state.loaded_modules.len();
     crate::guest_memory::write_u32(
         engine,
         count_out_va,

@@ -63,6 +63,8 @@ pub enum Activity {
     /// A WinAPI handler; the number is an index into [`calls`], when a snapshot
     /// was sampling as the call began.
     Handler(Option<u32>),
+    /// The same handler, in a part that has given the WinAPI state lock back.
+    Unlocked(Option<u32>),
     /// Waiting for the WinAPI state lock.
     StateLock,
     Wait(Wait),
@@ -70,11 +72,13 @@ pub enum Activity {
 
 impl Activity {
     fn encode(self) -> u64 {
+        let named = |name: Option<u32>| name.map_or(0, |name| u64::from(name) + 1);
         let (kind, arg) = match self {
             Self::Host => (0, 0),
             Self::Guest => (1, 0),
             Self::Translate => (2, 0),
-            Self::Handler(name) => (3, name.map_or(0, |name| u64::from(name) + 1)),
+            Self::Handler(name) => (3, named(name)),
+            Self::Unlocked(name) => (6, named(name)),
             Self::StateLock => (4, 0),
             Self::Wait(wait) => (5, wait as u64),
         };
@@ -83,10 +87,12 @@ impl Activity {
 
     fn decode(state: u64) -> Self {
         let arg = state >> 8;
+        let name = || arg.checked_sub(1).and_then(|name| u32::try_from(name).ok());
         match state & 0xff {
             1 => Self::Guest,
             2 => Self::Translate,
-            3 => Self::Handler(arg.checked_sub(1).and_then(|name| u32::try_from(name).ok())),
+            3 => Self::Handler(name()),
+            6 => Self::Unlocked(name()),
             4 => Self::StateLock,
             5 => Self::Wait(
                 *Wait::ALL
@@ -103,14 +109,11 @@ impl Activity {
 pub struct Totals {
     /// Times it entered guest code.
     pub entries: u64,
-    /// Units it placed in its code cache, the ones of them another translation
+    /// Units it placed in the code cache, the ones of them another translation
     /// was reused for, and the time all of them took.
     pub units: u64,
     pub reused: u64,
     pub translate_ns: u64,
-    /// Bytes of its code cache in use, and of the maps that describe it.
-    pub code_bytes: u64,
-    pub map_bytes: u64,
 }
 
 /// One host thread that runs guest code.
@@ -123,8 +126,6 @@ pub struct Thread {
     units: AtomicU64,
     reused: AtomicU64,
     translate_ns: AtomicU64,
-    code_bytes: AtomicU64,
-    map_bytes: AtomicU64,
 }
 
 impl Thread {
@@ -152,8 +153,6 @@ impl Thread {
             units: get(&self.units),
             reused: get(&self.reused),
             translate_ns: get(&self.translate_ns),
-            code_bytes: get(&self.code_bytes),
-            map_bytes: get(&self.map_bytes),
         }
     }
 }
@@ -171,8 +170,6 @@ thread_local! {
             units: AtomicU64::new(0),
             reused: AtomicU64::new(0),
             translate_ns: AtomicU64::new(0),
-            code_bytes: AtomicU64::new(0),
-            map_bytes: AtomicU64::new(0),
         });
         let mut threads = lock_unpoisoned(&THREADS);
         threads.retain(|thread| thread.strong_count() > 0);
@@ -243,15 +240,6 @@ pub(crate) fn placed(reused: bool, ns: u64) {
     });
 }
 
-/// Say how much memory the calling thread's code cache takes.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn cache_size(code: usize, maps: usize) {
-    let _ = CURRENT.try_with(|thread| {
-        thread.code_bytes.store(code as u64, Ordering::Relaxed);
-        thread.map_bytes.store(maps as u64, Ordering::Relaxed);
-    });
-}
-
 #[derive(Default)]
 struct Calls {
     ids: HashMap<Box<str>, u32>,
@@ -304,6 +292,16 @@ pub fn enter_handler(name: &str) -> Entered {
     enter(Activity::Handler(id))
 }
 
+/// [`enter`] for a part of the current handler that runs without the state lock.
+#[must_use]
+pub fn enter_unlocked() -> Entered {
+    let name = CURRENT.try_with(|thread| match thread.activity() {
+        Activity::Handler(name) | Activity::Unlocked(name) => name,
+        _ => None,
+    });
+    enter(Activity::Unlocked(name.unwrap_or(None)))
+}
+
 /// Every API called since the last [`Sampling::begin`], and how often.
 #[must_use]
 pub fn calls() -> Vec<(Box<str>, u64)> {
@@ -326,6 +324,7 @@ mod tests {
             Activity::Handler(None),
             Activity::Handler(Some(0)),
             Activity::Handler(Some(u32::MAX)),
+            Activity::Unlocked(Some(3)),
             Activity::StateLock,
         ];
         for activity in waits.into_iter().chain(rest) {

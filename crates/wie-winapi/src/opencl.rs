@@ -1046,6 +1046,7 @@ crate::soft_dispatch::soft_exports! {
 /// Soft dispatch: the export name the loader resolved *is* the key, so this is
 /// the same linear scan every soft DLL uses (cold path — an OpenCL guest reaches
 /// the host through `GetProcAddress` once per entry point).
+#[cfg(test)]
 pub fn dispatch_opencl(
     ctx: &mut HandlerContext<'_>,
     name: &str,

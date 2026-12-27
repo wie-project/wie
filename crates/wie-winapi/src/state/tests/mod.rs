@@ -108,10 +108,7 @@ pub(crate) fn winapi_state_default() -> WinApiState {
             find_handles: Vec::new(),
             host_file_mounts: Vec::new(),
             virtual_files: Vec::new(),
-            open_files: HashMap::new(),
-            dir_scans: HashMap::new(),
             file_locks: Vec::new(),
-            next_file_handle: crate::FileHandle::from(0),
             next_resource_handle: crate::ResourceHandle::from(0),
             resources: Vec::new(),
             current_directory_wide: Vec::new(),
@@ -122,7 +119,6 @@ pub(crate) fn winapi_state_default() -> WinApiState {
             stdin_bytes: Vec::new(),
             stdin_cursor: 0,
             stdin_mode: GuestStdinMode::InjectOnly,
-            cached_streams: HashMap::new(),
             file_views: HashMap::new(),
         },
         process: ProcessState {
@@ -715,7 +711,6 @@ mod listbox;
 mod menu;
 mod message_box;
 mod modal_frame;
-mod persist_dirty;
 mod phase2_stubs;
 mod phase3_stubs;
 mod registry;

@@ -82,6 +82,7 @@ pub mod guest_io_host;
 mod guest_layout;
 mod guest_memory;
 mod guest_string;
+pub mod handle_table;
 pub mod handles;
 // The HTTP/1.1 client behind `wininet` and `winhttp`: the wire exchange, TLS
 // (rustls + the RustCrypto provider, so no C dependency enters the tree),
@@ -223,7 +224,7 @@ pub use state::{DisplayMetrics, MessageQueueIdlePolicy, PrintJobRequest};
 // names this crate's own modules reach through the root are listed; everything
 // else `state` defines stays inside `state`.
 pub(crate) use state::{
-    DllId, FileByteLock, FileHandle, FindFileHandle, FindHandle, FlsSlot, GetProcAddressCacheEntry,
+    DllId, FileByteLock, FindFileHandle, FindHandle, FlsSlot, GetProcAddressCacheEntry,
     GlobalAtomRecord, GuestCallbackRequest, GuestStdinMode, HandlerContext, HostFileMount,
     HostParkReason, InitOnceCallbackRequest, ModuleHandle, OpenGuestFile, OuterReturn,
     QueuedWindowMessage, RegistryKey, RegistryKeyHandle, ResourceHandle, ResourceRecord,
