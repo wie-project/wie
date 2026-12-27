@@ -370,6 +370,32 @@ fn ui_settings_sibling_shapes_answer_their_own_methods() {
     );
 }
 
+#[test]
+fn core_window_bounds_are_floats() {
+    let (mut engine, mut state) = setup();
+    (state.display.width, state.display.height) = (1710, 1107);
+    let class = hstr(&mut engine, &mut state, "Windows.UI.Core.CoreWindow");
+    let activated = call(
+        &mut engine,
+        &mut state,
+        "combase.dll",
+        "RoActivateInstance",
+        &[class, BUF + 0x320],
+    );
+    assert_eq!(activated, 0);
+    let window = read_u64_at(&mut engine, BUF + 0x320);
+    let result = call_slot(
+        &mut engine,
+        &mut state,
+        super::IFACE_CORE_WINDOW,
+        7,
+        &[window, BUF + 0x340],
+    );
+    assert_eq!(result, 0);
+    let bounds = [0, 4, 8, 12].map(|at| f32::from_bits(read_u32_at(&mut engine, BUF + 0x340 + at)));
+    assert_eq!(bounds, [0.0, 0.0, 1710.0, 1107.0]);
+}
+
 /// The slots of the SDK's `windows.graphics.display.h`.
 #[test]
 fn display_information_answers_at_the_sdk_slots() {

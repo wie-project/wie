@@ -461,17 +461,17 @@ fn dispatch_core_window(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApi
             }
             ctx.finish(S_OK)
         }
-        // 7: get_Bounds(Rect *out) — the guest display, anchored at 0,0.
+        // 7: get_Bounds(Rect *out) — the guest display, anchored at 0,0: four
+        // `float`s, in pixels of 96 DPI.
         7 => {
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
             let display = ctx.state.display;
+            let length = |pixels: i32| (f64::from(pixels) / crate::dpi::host_scale()) as f32;
             let mut rect = [0_u8; 16];
-            rect[0..4].copy_from_slice(&0.0_f32.to_le_bytes());
-            rect[4..8].copy_from_slice(&0.0_f32.to_le_bytes());
-            rect[8..12].copy_from_slice(&display.width.to_le_bytes());
-            rect[12..16].copy_from_slice(&display.height.to_le_bytes());
+            rect[8..12].copy_from_slice(&length(display.width).to_le_bytes());
+            rect[12..16].copy_from_slice(&length(display.height).to_le_bytes());
             write_bytes(&mut *ctx.engine, out, &rect)?;
             ctx.finish(S_OK)
         }
