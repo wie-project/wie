@@ -71,6 +71,16 @@ pub use pos::HOST_GEOMETRY_WPARAM;
 pub(crate) use pos::{default_pos_changed, host_move, host_resize, sys_command_show};
 pub(crate) use text::{default_set_text, set_window_font, window_font};
 
+/// Where a window is on the screen; `None` for a handle that is no window.
+pub(crate) fn screen_rect(
+    state: &mut crate::WinApiState,
+    hwnd: u64,
+) -> Option<crate::monitors::Rect> {
+    let (width, height) = find_window(state, hwnd).map(|it| (it.width, it.height))?;
+    let (x, y) = window_screen_origin(state, hwnd)?;
+    Some(crate::monitors::rect_of(x, y, width, height))
+}
+
 /// Handles `USER32.dll!GetWindowRect`.
 pub fn handle_get_window_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;

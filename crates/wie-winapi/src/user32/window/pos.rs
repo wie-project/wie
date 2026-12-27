@@ -260,7 +260,8 @@ fn set_geometry(window: &mut crate::WindowRecord, rect: (i32, i32, i32, i32)) {
 /// window, and tell the host. Returns whether anything changed; the caller owes
 /// the guest a [`pos_changed`].
 pub(crate) fn apply_show_state(state: &mut WinApiState, window_handle: u64, command: u64) -> bool {
-    let (left, top, right, bottom) = state.display.work_area;
+    let rect = super::screen_rect(state, window_handle).unwrap_or_default();
+    let (left, top, right, bottom) = state.display.nearest_monitor(rect).1.work;
     let maximized = (
         left,
         top,
