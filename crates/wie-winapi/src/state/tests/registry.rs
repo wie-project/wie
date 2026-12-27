@@ -71,6 +71,51 @@ fn test_reg_enum_key_ex() {
         .mem_read(name_len_va, &mut name_char_count_bytes)
         .ok();
     assert_eq!(u32::from_le_bytes(name_char_count_bytes), 6); // "Nested" length
+
+    // The older call takes the size by value, and wants room for the NUL.
+    for (capacity, status) in [(6, 234), (7, 0)] {
+        write_regs(&mut engine, 0x100, 0, name_va, capacity, STACK_TOP);
+        let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
+        let answer = advapi32::dispatch_advapi32_extra(&mut ctx, "RegEnumKeyA")
+            .expect("dispatch")
+            .expect("handled");
+        assert_eq!(answer.return_value, status, "capacity {capacity}");
+    }
+    let mut name = [0_u8; 7];
+    engine.mem_read(name_va, &mut name).expect("the name");
+    assert_eq!(&name, b"Nested\0");
+}
+
+/// `GetDateFormatA` with a buffer of `capacity` characters.
+#[test]
+fn date_format_counts_the_nul() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let (time_va, format_va, buffer_va) = (0x4000, 0x4100, 0x4200);
+    let time: Vec<u8> = [2026_u16, 7, 4, 9, 14, 5, 3, 0]
+        .iter()
+        .flat_map(|field| field.to_le_bytes())
+        .collect();
+    engine.mem_write(time_va, &time).expect("a SYSTEMTIME");
+    engine
+        .mem_write(format_va, b"yyyy-MM-dd\0")
+        .expect("a format");
+    for (buffer, capacity, written) in [(0, 0, 11), (buffer_va, 10, 0), (buffer_va, 11, 11)] {
+        write_regs(&mut engine, 0x409, 0, time_va, format_va, STACK_TOP);
+        for (offset, value) in [(0x28, buffer), (0x30, capacity)] {
+            engine
+                .mem_write(STACK_TOP + offset, &u64::to_le_bytes(value))
+                .expect("a stack argument");
+        }
+        let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
+        let answer = crate::kernel32::dispatch_kernel32_extra(&mut ctx, "GetDateFormatA")
+            .expect("dispatch")
+            .expect("handled");
+        assert_eq!(answer.return_value, written, "capacity {capacity}");
+    }
+    let mut text = [0_u8; 11];
+    engine.mem_read(buffer_va, &mut text).expect("the date");
+    assert_eq!(&text, b"2026-07-09\0");
 }
 
 /// Run `RegEnumValueW` on `hkey` at `index`, with `name_va`/`name_len_va` and
