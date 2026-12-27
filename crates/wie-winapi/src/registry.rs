@@ -581,6 +581,12 @@ const SEEDED_COM_CLASSES: &[(&str, &str, &str)] = &[
         "comdlg32.dll",
         "Both",
     ),
+    // CLSID_TaskbarList -> WIE host builtin (crate::desktop)
+    (
+        "{56FDF344-FD6D-11D0-958A-006097C9A090}",
+        "shell32.dll",
+        "Both",
+    ),
 ];
 
 /// Seed the `InprocServer32` keys of [`SEEDED_COM_CLASSES`], virtually: they

@@ -1,4 +1,5 @@
-//! `ShellExecute` for what the Mac opens: web pages and folders.
+//! `ShellExecute` for what the Mac opens: web pages and folders. The
+//! notification area and the taskbar are in [`crate::desktop`].
 //!
 //! `shell32.dll` is Wine's PE build. Its `ShellExecute` starts Windows programs,
 //! which is right for a document or an `.exe`, but there is no Windows browser or
@@ -19,11 +20,14 @@ use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 const LIBRARY: &str = "shell32.dll";
-const EXPORTS: [&str; 4] = [
+const EXPORTS: [&str; 7] = [
     "ShellExecuteA",
     "ShellExecuteW",
     "ShellExecuteExA",
     "ShellExecuteExW",
+    "Shell_NotifyIconA",
+    "Shell_NotifyIconW",
+    "DllGetClassObject",
 ];
 
 /// Any value above 32 is success.
@@ -52,14 +56,17 @@ pub(crate) fn dispatch(
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
     let Some(name) = export(name) else {
-        return Ok(None);
+        return crate::desktop::dispatch_com(ctx, name);
     };
     let wide = name.ends_with('W');
-    let info = name.contains("Ex");
-    if info {
-        execute_info(ctx, name, wide)
-    } else {
-        execute(ctx, name, wide)
+    match name {
+        "DllGetClassObject" => match crate::desktop::get_class_object(ctx)? {
+            Some(answer) => Ok(answer),
+            None => crate::host_exports::fall_through(ctx, LIBRARY, name),
+        },
+        "Shell_NotifyIconA" | "Shell_NotifyIconW" => crate::desktop::handle_notify_icon(ctx, wide),
+        "ShellExecuteA" | "ShellExecuteW" => execute(ctx, name, wide),
+        _ => execute_info(ctx, name, wide),
     }
     .map(Some)
 }
