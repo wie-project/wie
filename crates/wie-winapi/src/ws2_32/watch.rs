@@ -1,5 +1,6 @@
 //! Host readiness: what wakes the calls that wait for a socket, and what is
-//! behind `WSAEventSelect` (`FD_READ`, `FD_WRITE`, `FD_ACCEPT`, `FD_CLOSE`).
+//! behind `WSAEventSelect` and `WSAAsyncSelect` (`FD_READ`, `FD_WRITE`,
+//! `FD_ACCEPT`, `FD_CLOSE`).
 //!
 //! A guest that waits for a socket makes no Winsock call meanwhile, so something
 //! on the host has to watch it. One thread does it for every session, through
@@ -19,13 +20,55 @@ pub(super) use mio::Interest;
 use mio::unix::SourceFd;
 use mio::{Events, Poll, Registry, Token};
 
-use super::{FD_ACCEPT_BIT, FD_CLOSE_BIT, FD_READ_BIT, FD_WRITE_BIT, WSAECONNRESET};
+use super::{FD_ACCEPT_BIT, FD_CLOSE_BIT, FD_MAX_EVENTS, FD_READ_BIT, FD_WRITE_BIT, WSAECONNRESET};
+use crate::handles::Hwnd;
+use crate::present::MessageQueue;
 use crate::pthread::WakeQueue;
 use crate::sync_obj::EventObject;
 
 /// The events a watch can report.
 pub(super) const WATCHED_EVENTS: u32 =
     1 << FD_READ_BIT | 1 << FD_WRITE_BIT | 1 << FD_ACCEPT_BIT | 1 << FD_CLOSE_BIT;
+
+/// How the guest hears of a socket's network events.
+#[derive(Debug, Clone)]
+pub(super) enum Announce {
+    /// `WSAEventSelect`: the object is signalled, and the guest asks what for.
+    Event(Arc<EventObject>),
+    /// `WSAAsyncSelect`: one window message per network event.
+    Window {
+        queue: Arc<Mutex<MessageQueue>>,
+        window: Hwnd,
+        message: u32,
+        socket: u64,
+    },
+}
+
+impl Announce {
+    /// Tell the guest that the `FD_*` event at `bit` occurred with `code`.
+    pub(super) fn tell(&self, bit: usize, code: u32) {
+        match self {
+            Self::Event(event) => event.set(),
+            Self::Window {
+                queue,
+                window,
+                message,
+                socket,
+            } => queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                // WSAMAKESELECTREPLY(event, error)
+                .push_host(
+                    *window,
+                    *message,
+                    *socket,
+                    1 << bit | u64::from(code) << 16,
+                    0,
+                    0,
+                ),
+        }
+    }
+}
 
 /// What a watch hands to `WSAEnumNetworkEvents`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -52,7 +95,7 @@ impl Listener for WakeQueue {
 /// The side of a [`SocketWatch`] the host thread reaches.
 struct Signal {
     mask: u32,
-    event: Arc<EventObject>,
+    announce: Announce,
     /// Whether the socket is a listener: readable then means `FD_ACCEPT`.
     listener: bool,
     state: Mutex<SignalState>,
@@ -99,11 +142,16 @@ impl Listener for Signal {
                 state.occurred.close_code = code;
             }
             bits &= self.mask;
+            // A window gets no second message for what it has not dealt with.
+            if matches!(self.announce, Announce::Window { .. }) {
+                bits &= !state.occurred.bits;
+            }
             state.occurred.bits |= bits;
-            bits != 0
+            bits
         };
-        if fresh {
-            self.event.set();
+        for bit in (0..FD_MAX_EVENTS).filter(|bit| fresh & 1 << bit != 0) {
+            let code = if bit == FD_CLOSE_BIT { closed } else { None };
+            self.announce.tell(bit, code.unwrap_or(0));
         }
     }
 }
@@ -200,11 +248,11 @@ impl SocketWatch {
         fd: OwnedFd,
         listener: bool,
         mask: u32,
-        event: Arc<EventObject>,
+        announce: Announce,
     ) -> io::Result<Self> {
         let signal = Arc::new(Signal {
             mask,
-            event,
+            announce,
             listener,
             state: Mutex::default(),
         });
@@ -219,12 +267,20 @@ impl SocketWatch {
 
     /// The guest consumed something: report the event again if there is more.
     pub(super) fn rearm(&self) {
+        self.reenable();
         self.host.rearm();
+    }
+
+    fn reenable(&self) {
+        if matches!(self.signal.announce, Announce::Window { .. }) {
+            self.signal.state().occurred.bits &= !(1 << FD_READ_BIT | 1 << FD_ACCEPT_BIT);
+        }
     }
 
     /// Report the socket as readable although the host queue is empty: a
     /// readiness probe already moved what was there into WIE's own queue.
     pub(super) fn report_readable(&self) {
+        self.reenable();
         self.signal.report(true, false, None);
     }
 
