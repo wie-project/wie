@@ -135,8 +135,19 @@ pub(crate) fn find_window(state: &mut WinApiState, handle: u64) -> Option<&Windo
         .find(|window| window.handle == crate::handles::Hwnd::from(handle))
 }
 
-/// The owner of a window that is not a child, or 0. A dialog box WIE built
-/// itself keeps its owner in the parent link.
+/// What a window that is not a child gets as its owner when it is created with
+/// `requested` as its parent: the top-level window that one is in.
+pub(crate) fn owner_to_be(state: &mut WinApiState, requested: u64) -> Option<u64> {
+    let caller = state.process.process_id;
+    crate::gdi32::resolve_window_ancestor(state, requested)
+        .map(|ancestor| ancestor.hwnd.as_u64())
+        // Another process's window: a game started inside its editor.
+        .or_else(|| {
+            crate::present::peer_windows::foreign_owner(requested, caller).map(|_| requested)
+        })
+}
+
+/// The owner of a window that is not a child, or 0.
 pub(crate) fn owner_of(state: &mut WinApiState, handle: u64) -> u64 {
     let Some((style, parent)) = find_window(state, handle).map(|w| (w.style, w.parent_handle))
     else {

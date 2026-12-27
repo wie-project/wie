@@ -26,7 +26,9 @@ mod mgr;
 mod pos;
 mod text;
 
-pub(crate) use class::{find_window, find_window_mut, handle_set_window_long_ptr_impl};
+pub(crate) use class::{
+    find_window, find_window_mut, handle_set_window_long_ptr_impl, owner_of, owner_to_be,
+};
 pub use class::{
     handle_get_capture, handle_get_class_long_ptr_a, handle_get_class_long_ptr_w,
     handle_get_window_long_ptr_a, handle_get_window_long_ptr_w, handle_release_capture,
@@ -67,7 +69,7 @@ pub use text::{
 pub(crate) use geom::WINDOWPLACEMENT_LENGTH;
 pub use geom::sys_colorref;
 pub(crate) use geom::{sys_color, window_screen_origin};
-pub(crate) use mgr::{default_activate, deliver_focus_change, show_window};
+pub(crate) use mgr::{WA_INACTIVE, default_activate, deliver_focus_change, show_window};
 pub use pos::HOST_GEOMETRY_WPARAM;
 pub(crate) use pos::{default_pos_changed, host_move, host_resize, peer_request, sys_command_show};
 pub(crate) use text::{default_set_text, set_window_font, window_font};
@@ -91,8 +93,9 @@ pub fn handle_get_window_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let rect_va = read_arg(engine, ArgReg::Rdx, "GetWindowRect")?;
 
     let caller = state.process.process_id;
-    let rect = find_window(state, window_handle)
-        .map(|window| (window.x, window.y, window.width, window.height))
+    // On the screen, for a child window too.
+    let rect = screen_rect(state, window_handle)
+        .map(|(x, y, right, bottom)| (x, y, right.saturating_sub(x), bottom.saturating_sub(y)))
         .or_else(|| {
             crate::present::peer_windows::foreign_window(window_handle, caller)
                 .map(|window| (window.x, window.y, window.width, window.height))
@@ -150,12 +153,12 @@ pub fn handle_get_window_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     }
     // Copy the record out: the window borrow ends here, so the activation
     // read below can take the state again.
-    let Some((handle, window_x, window_y, window_w, window_h, client_w, client_h, style, ex_style)) =
+    let origin = window_screen_origin(state, window_handle);
+    let (window_x, window_y) = origin.unwrap_or_default();
+    let Some((handle, window_w, window_h, client_w, client_h, style, ex_style)) =
         find_window(state, window_handle).map(|window| {
             (
                 window.handle,
-                window.x,
-                window.y,
                 window.width,
                 window.height,
                 window.client_rect.2,
