@@ -16,8 +16,9 @@ use foldhash::{HashMap, HashMapExt};
 use sha1::{Digest as _, Sha1};
 use sha2::{Sha256, Sha384, Sha512};
 
-use crate::guest_memory::{write_u32, write_u64};
+use crate::guest_memory::{read_u64, write_u32, write_u64};
 use crate::kernel32::{low_u32, read_wide_string_from_cpu};
+use crate::signature::{Digest, PublicKey};
 use crate::state::{Answer, FreeHandler};
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
@@ -41,8 +42,14 @@ const BCRYPT_HMAC_SHA256_ALG_HANDLE: u64 = 0x0000_00B1;
 const BCRYPT_HMAC_SHA384_ALG_HANDLE: u64 = 0x0000_00C1;
 const BCRYPT_HMAC_SHA512_ALG_HANDLE: u64 = 0x0000_00D1;
 const BCRYPT_RNG_ALG_HANDLE: u64 = 0x0000_0081;
+const BCRYPT_RSA_ALG_HANDLE: u64 = 0x0000_00E1;
+const BCRYPT_ECDSA_ALG_HANDLE: u64 = 0x0000_00F1;
+const BCRYPT_ECDSA_P256_ALG_HANDLE: u64 = 0x0000_02E1;
+const BCRYPT_ECDSA_P384_ALG_HANDLE: u64 = 0x0000_02F1;
 
 const FIRST_BCRYPT_HANDLE: u64 = 0x5400_0001;
+/// More than the blob of any key, or a signature.
+const MAX_KEY_BLOB: u32 = 1 << 16;
 const MAX_CRYPTO_BUF: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,9 +59,10 @@ enum AlgKind {
     Sha384,
     Sha512,
     Rng,
-    /// shortcut: the provider opens and every key call is refused; add keys when
-    /// a program makes one. .NET opens it to learn that RSA exists.
+    /// shortcut: keys check signatures and do nothing else; add the rest when a
+    /// program signs or encrypts. .NET opens it to learn that RSA exists.
     Rsa,
+    Ecdsa,
 }
 
 impl AlgKind {
@@ -64,7 +72,7 @@ impl AlgKind {
             Self::Sha256 => 32,
             Self::Sha384 => 48,
             Self::Sha512 => 64,
-            Self::Rng | Self::Rsa => 0,
+            Self::Rng | Self::Rsa | Self::Ecdsa => 0,
         }
     }
 
@@ -72,7 +80,7 @@ impl AlgKind {
         match self {
             Self::Sha1 | Self::Sha256 => 64,
             Self::Sha384 | Self::Sha512 => 128,
-            Self::Rng | Self::Rsa => 0,
+            Self::Rng | Self::Rsa | Self::Ecdsa => 0,
         }
     }
 
@@ -82,7 +90,7 @@ impl AlgKind {
             Self::Sha256 => Sha256::digest(data).to_vec(),
             Self::Sha384 => Sha384::digest(data).to_vec(),
             Self::Sha512 => Sha512::digest(data).to_vec(),
-            Self::Rng | Self::Rsa => Vec::new(),
+            Self::Rng | Self::Rsa | Self::Ecdsa => Vec::new(),
         }
     }
 
@@ -129,6 +137,7 @@ struct HashEntry {
 pub struct BcryptState {
     algs: HashMap<u64, AlgEntry>,
     hashes: HashMap<u64, HashEntry>,
+    keys: HashMap<u64, PublicKey>,
     next_handle: u64,
 }
 
@@ -137,6 +146,7 @@ impl Default for BcryptState {
         Self {
             algs: HashMap::new(),
             hashes: HashMap::new(),
+            keys: HashMap::new(),
             next_handle: FIRST_BCRYPT_HANDLE,
         }
     }
@@ -164,6 +174,10 @@ impl BcryptState {
             BCRYPT_HMAC_SHA384_ALG_HANDLE => (AlgKind::Sha384, true),
             BCRYPT_HMAC_SHA512_ALG_HANDLE => (AlgKind::Sha512, true),
             BCRYPT_RNG_ALG_HANDLE => (AlgKind::Rng, false),
+            BCRYPT_RSA_ALG_HANDLE => (AlgKind::Rsa, false),
+            BCRYPT_ECDSA_ALG_HANDLE
+            | BCRYPT_ECDSA_P256_ALG_HANDLE
+            | BCRYPT_ECDSA_P384_ALG_HANDLE => (AlgKind::Ecdsa, false),
             _ => return None,
         };
         Some(AlgEntry { kind, hmac })
@@ -183,7 +197,7 @@ crate::soft_dispatch::soft_exports! {
     ("bcryptdecrypt", handle_bcrypt_not_supported),
     ("bcryptderivekeypbkdf2", handle_bcrypt_derive_key_pbkdf2),
     ("bcryptdestroyhash", handle_bcrypt_destroy_hash),
-    ("bcryptdestroykey", handle_bcrypt_status_ok),
+    ("bcryptdestroykey", handle_bcrypt_destroy_key),
     ("bcryptduplicatehash", handle_bcrypt_duplicate_hash),
     ("bcryptencrypt", handle_bcrypt_not_supported),
     ("bcryptenumcontextfunctions", handle_bcrypt_enum_context_functions),
@@ -196,8 +210,10 @@ crate::soft_dispatch::soft_exports! {
     ("bcryptgetproperty", handle_bcrypt_get_property),
     ("bcrypthash", handle_bcrypt_hash),
     ("bcrypthashdata", handle_bcrypt_hash_data),
+    ("bcryptimportkeypair", handle_bcrypt_import_key_pair),
     ("bcryptopenalgorithmprovider", handle_bcrypt_open_algorithm_provider),
     ("bcryptsetproperty", handle_bcrypt_status_ok),
+    ("bcryptverifysignature", handle_bcrypt_verify_signature),
 }
 
 pub(crate) fn fill_random(len: usize) -> Result<Vec<u8>> {
@@ -271,6 +287,8 @@ fn handle_bcrypt_open_algorithm_provider(
         "SHA384" => AlgKind::Sha384,
         "SHA512" => AlgKind::Sha512,
         "RSA" => AlgKind::Rsa,
+        // The curve comes with the key.
+        "ECDSA" | "ECDSA_P256" | "ECDSA_P384" => AlgKind::Ecdsa,
         "RNG" | "FIPS186DSARNG" | "DUALECRNG" => AlgKind::Rng,
         _ => return ctx.finish(STATUS_NOT_FOUND),
     };
@@ -539,13 +557,126 @@ fn handle_bcrypt_get_fips_mode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     ctx.finish(STATUS_SUCCESS)
 }
 
-/// `BCryptEnumContextFunctions` lists the cipher suites of a TLS context. There
-/// is no Schannel here, so no context is configured. Nothing is ever allocated
+/// `BCryptEnumContextFunctions` lists the cipher suites of a TLS context. The
+/// ones of Schannel here are fixed, so no context is configured. Nothing is ever allocated
 /// for the caller, which is why `BCryptFreeBuffer` has nothing to free.
 fn handle_bcrypt_enum_context_functions(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     ctx.finish(STATUS_NOT_FOUND)
+}
+
+fn read_guest(ctx: &mut HandlerContext<'_>, address: u64, length: u32) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; usize::try_from(length)?];
+    ctx.engine.mem_read(address, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// The key in a `BCRYPT_ECCKEY_BLOB` (magic, size of a number, `x`, `y`) or a
+/// `BCRYPT_RSAKEY_BLOB` (magic, bits, three sizes, exponent, modulus). A private
+/// key starts the same way.
+fn key_blob(kind: AlgKind, blob: &[u8]) -> Option<PublicKey> {
+    let dword = |at: usize| {
+        let bytes = blob.get(at..at.checked_add(4)?)?;
+        usize::try_from(u32::from_le_bytes(bytes.try_into().ok()?)).ok()
+    };
+    match kind {
+        AlgKind::Ecdsa => {
+            let end = dword(4)?.checked_mul(2)?.checked_add(8)?;
+            PublicKey::ecdsa(blob.get(8..end)?)
+        }
+        AlgKind::Rsa => {
+            let modulus = dword(8)?.checked_add(24)?;
+            let end = modulus.checked_add(dword(12)?)?;
+            PublicKey::rsa(blob.get(modulus..end)?, blob.get(24..modulus)?)
+        }
+        _ => None,
+    }
+}
+
+/// `NTSTATUS BCryptImportKeyPair(BCRYPT_ALG_HANDLE hAlgorithm, BCRYPT_KEY_HANDLE
+/// hImportKey, LPCWSTR pszBlobType, BCRYPT_KEY_HANDLE *phKey, PUCHAR pbInput,
+/// ULONG cbInput, ULONG dwFlags)`
+fn handle_bcrypt_import_key_pair(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let algorithm = ctx.engine.read_rcx()?;
+    let out = ctx.engine.read_r9()?;
+    let input = arg(&mut *ctx.engine, 4)?;
+    let length = low_u32(arg(&mut *ctx.engine, 5)?, "BCryptImportKeyPair cbInput")?;
+    let Some(algorithm) = ctx.state.bcrypt().resolve_alg(algorithm) else {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+    if length > MAX_KEY_BLOB {
+        return ctx.finish(STATUS_INVALID_PARAMETER);
+    }
+    let blob = read_guest(ctx, input, length)?;
+    let Some(key) = key_blob(algorithm.kind, &blob) else {
+        return ctx.finish(STATUS_NOT_SUPPORTED);
+    };
+    let state = ctx.state.bcrypt();
+    let handle = state.next_handle;
+    state.next_handle = handle.saturating_add(1);
+    state.keys.insert(handle, key);
+    write_u64(&mut *ctx.engine, out, handle)?;
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// `NTSTATUS BCryptVerifySignature(BCRYPT_KEY_HANDLE hKey, VOID *pPaddingInfo,
+/// PUCHAR pbHash, ULONG cbHash, PUCHAR pbSignature, ULONG cbSignature, ULONG
+/// dwFlags)`
+fn handle_bcrypt_verify_signature(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const STATUS_INVALID_SIGNATURE: u64 = 0xC000_A000;
+    const BCRYPT_PAD_PKCS1: u64 = 2;
+    let handle = ctx.engine.read_rcx()?;
+    let padding = ctx.engine.read_rdx()?;
+    let hash = ctx.engine.read_r8()?;
+    let hash_length = low_u32(ctx.engine.read_r9()?, "BCryptVerifySignature cbHash")?;
+    let signature = arg(&mut *ctx.engine, 4)?;
+    let length = low_u32(
+        arg(&mut *ctx.engine, 5)?,
+        "BCryptVerifySignature cbSignature",
+    )?;
+    let flags = arg(&mut *ctx.engine, 6)?;
+    let Some(key) = ctx.state.bcrypt().keys.get(&handle).cloned() else {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+    if hash_length > 64 || length > MAX_KEY_BLOB {
+        return ctx.finish(STATUS_INVALID_PARAMETER);
+    }
+    let digest = if flags & BCRYPT_PAD_PKCS1 != 0 && padding != 0 {
+        // BCRYPT_PKCS1_PADDING_INFO is the name of the hash.
+        let name = read_u64(&mut *ctx.engine, padding)?;
+        match read_wide_string_from_cpu(&mut *ctx.engine, name, 16)?.as_str() {
+            "MD5" => Some(Digest::Md5),
+            "SHA1" => Some(Digest::Sha1),
+            "SHA256" => Some(Digest::Sha256),
+            "SHA384" => Some(Digest::Sha384),
+            "SHA512" => Some(Digest::Sha512),
+            _ => return ctx.finish(STATUS_NOT_SUPPORTED),
+        }
+    } else {
+        None
+    };
+    if matches!(key, PublicKey::Rsa(_)) && digest.is_none() {
+        return ctx.finish(STATUS_NOT_SUPPORTED);
+    }
+    let hash = read_guest(ctx, hash, hash_length)?;
+    let signature = read_guest(ctx, signature, length)?;
+    ctx.finish(if key.verify(digest, &hash, &signature) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_SIGNATURE
+    })
+}
+
+/// `NTSTATUS BCryptDestroyKey(BCRYPT_KEY_HANDLE hKey)`
+fn handle_bcrypt_destroy_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let known = ctx.state.bcrypt().keys.remove(&handle).is_some();
+    ctx.finish(if known {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_HANDLE
+    })
 }
 
 fn handle_bcrypt_status_ok(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

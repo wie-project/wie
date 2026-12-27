@@ -125,6 +125,7 @@ pub mod seh;
 pub mod setupapi;
 mod shell32;
 pub mod shlwapi;
+mod signature;
 pub mod vulkan;
 /// `WebView2Loader.dll` — the Edge WebView2 loader exports and the
 /// `ICoreWebView2*` object graph they create, over `safe-webkit`'s `WKWebView`.
