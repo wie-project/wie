@@ -254,6 +254,8 @@ pub use crate::idle::{IdleContext, IdlePolicy, sleep_park_duration, until_vblank
 pub use crate::desktop::{DesktopRequest, Progress, TrayIcon};
 pub use crate::gdi32::IRect;
 pub use crate::handles::{Hmenu, Hwnd};
+pub use crate::monitors::{MAX_OTHERS, Monitor, display_changes, rect_of};
+pub use crate::user32::display::system_metric;
 pub use crate::user32::icons::Icon;
 // The frame decisions a guest's `GWL_STYLE` bits imply (`WS_CAPTION` →
 // `decorated`, `WS_THICKFRAME` → `resizable`). Published so the presenter can
@@ -273,7 +275,7 @@ pub use crate::present::{
 pub use crate::clipboard::host::{ClipItem, ClipKind, HostClipboard, set_host_clipboard};
 pub use crate::comdlg32::item_dialog::show_result as file_dialog_show_result;
 pub use crate::dark_mode::{HOST_COLORS_WPARAM, set_host_dark};
-pub use crate::dpi::host_scale;
+pub use crate::dpi::{dpi, host_scale};
 pub use crate::gpu::{GpuDevice, RenderTarget, gpu_device_created, shared_gpu};
 pub use crate::imm32::{Composition, TextCaret};
 pub use crate::state::{

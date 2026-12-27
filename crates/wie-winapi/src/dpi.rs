@@ -10,7 +10,8 @@ use std::sync::OnceLock;
 /// The DPI of a 100% display (`USER_DEFAULT_SCREEN_DPI`).
 pub(crate) const BASE: u32 = 96;
 
-pub(crate) fn dpi() -> u32 {
+#[must_use]
+pub fn dpi() -> u32 {
     static DPI: OnceLock<u32> = OnceLock::new();
     *DPI.get_or_init(|| chosen(std::env::var("WIE_DPI").ok().as_deref()))
 }
