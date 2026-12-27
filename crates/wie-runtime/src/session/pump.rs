@@ -385,6 +385,7 @@ impl<'a> SessionPumpHooks<'a> {
             crate::guest_callback::install_guest_enum_callback_frame(
                 engine,
                 &request,
+                enumeration_id,
                 trampoline,
                 dispatch_rsp,
             )

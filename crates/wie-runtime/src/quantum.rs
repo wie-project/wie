@@ -422,6 +422,7 @@ pub(crate) fn dispatch_worker_policy(
                 crate::guest_callback::install_guest_enum_callback_frame(
                     core.engine(),
                     request,
+                    *enumeration_id,
                     trampoline,
                     dispatch_rsp,
                 )?;
