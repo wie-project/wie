@@ -1981,7 +1981,13 @@ impl Drop for AddressWait {
     fn drop(&mut self) {
         let mut by_va = self.waiters.table();
         let _woken = self.queue.leave(self.ticket);
-        if self.queue.is_idle() {
+        // The address may have a new queue by now, if this wait was the only one
+        // on the old one and ended before it is dropped.
+        if self.queue.is_idle()
+            && by_va
+                .get(&self.va)
+                .is_some_and(|queue| Arc::ptr_eq(queue, &self.queue))
+        {
             by_va.remove(&self.va);
         }
     }
@@ -3073,6 +3079,21 @@ mod srw_lock_tests {
             &waiters
         )));
         assert_eq!(read_word(&mut engine), 0);
+    }
+
+    /// A wait that has ended but is not dropped yet leaves the next waiter on the
+    /// same address alone: that one has a queue of its own.
+    #[test]
+    fn a_finished_address_wait_does_not_take_a_later_one_off_the_table() {
+        let waiters = AddressWaiters::default();
+        let enter = || waiters.enter(LOCK_VA, crate::wake::ThreadInbox::new());
+        let first = enter();
+        assert!(!first.finish());
+        drop(enter());
+        let last = enter();
+        drop(first);
+        waiters.wake(LOCK_VA, false);
+        assert!(last.is_woken());
     }
 
     /// A release that frees the word wakes the peer parked on that address —
