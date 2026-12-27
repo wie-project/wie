@@ -117,6 +117,7 @@ fn info_plist(name: &str, folder: &str) -> String {
 	<key>CFBundleName</key><string>{name}</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>NSHighResolutionCapable</key><true/>
+	<key>NSMicrophoneUsageDescription</key><string>{name} records sound.</string>
 </dict>
 </plist>
 "#
