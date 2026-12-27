@@ -374,6 +374,12 @@ pub fn handle_enum_display_monitors(ctx: &mut HandlerContext<'_>) -> Result<WinA
 /// enumerations, which the runtime continues through the same door.
 const WALK_IDS: u64 = 1 << 62;
 
+/// Whether the enumeration `id` walks the displays. Its callback takes a
+/// pointer in R8, where a font callback takes 32 bits.
+pub fn walks_displays(id: u64) -> bool {
+    id & WALK_IDS != 0
+}
+
 /// The next callback of the walk `id`, or `None` at its end.
 ///
 /// shortcut: a walk whose callback said "stop" stays in the list, some bytes
@@ -383,7 +389,7 @@ pub(crate) fn advance_enumeration(
     state: &mut crate::WinApiState,
     id: u64,
 ) -> Result<Option<super::GuestCallbackRequest>> {
-    if id & WALK_IDS == 0 {
+    if !walks_displays(id) {
         return Ok(None);
     }
     let walks = &mut state.window_state().monitor_walks;

@@ -314,6 +314,7 @@ pub use crate::ipc::SpawnStdio;
 pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tick_count_32};
 pub use crate::kernel32::complete_init_once;
 pub use crate::kernel32::processor_count;
+pub use crate::user32::display::walks_displays;
 /// What `GetComputerNameW` answers.
 #[must_use]
 pub fn computer_name() -> String {
