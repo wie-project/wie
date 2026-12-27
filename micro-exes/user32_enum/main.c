@@ -5,8 +5,8 @@
  *
  * CRT-linked console program. Flow:
  *   1. RegisterClassExW("WIEEnumTest") + CreateWindowExW a top-level window.
- *   2. EnumWindows(cb, 0): cb counts every enumerated window into a static
- *      and returns TRUE; the window from step 1 must be enumerated (>= 1).
+ *   2. EnumWindows(cb, &seen): cb counts every enumerated window through its
+ *      lParam and returns TRUE; the window from step 1 must be enumerated.
  *   3. FindWindowW("WIEEnumTest", NULL) must return that hwnd.
  *   4. CreateCaret(hwnd, 0, 2, 2) / SetCaretPos(10, 20) / GetCaretPos(&pt)
  *      must round-trip (10, 20); DestroyCaret succeeds.
@@ -32,12 +32,9 @@
 #include <stdio.h>
 #include <string.h>
 
-static int g_windows_seen;
-
 static BOOL CALLBACK cb(HWND hwnd, LPARAM lParam) {
     (void)hwnd;
-    (void)lParam;
-    g_windows_seen++;
+    ++*(int *)lParam;
     return TRUE;
 }
 
@@ -49,6 +46,7 @@ int main(void) {
     WNDCLASSEXW wc;
     HWND hwnd;
     POINT pt;
+    int windows_seen = 0;
 
     printf("user32_enum: RegisterClassExW(WIEEnumTest)...\n");
     memset(&wc, 0, sizeof(wc));
@@ -70,14 +68,13 @@ int main(void) {
     }
     printf("  hwnd=%p\n", (void *)hwnd);
 
-    printf("user32_enum: EnumWindows(cb, 0)...\n");
-    g_windows_seen = 0;
-    if (!EnumWindows(cb, 0)) {
+    printf("user32_enum: EnumWindows(cb, &seen)...\n");
+    if (!EnumWindows(cb, (LPARAM)&windows_seen)) {
         printf("  FAILED (EnumWindows returned FALSE)\n");
         return 2;
     }
-    printf("  enumerated %d window(s)\n", g_windows_seen);
-    if (g_windows_seen < 1) {
+    printf("  enumerated %d window(s)\n", windows_seen);
+    if (windows_seen < 1) {
         printf("  FAILED (the top-level window was not enumerated)\n");
         return 2;
     }
