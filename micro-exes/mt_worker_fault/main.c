@@ -20,6 +20,9 @@
  * once took any access at 0 for that return, so a null store ended the thread as
  * if it had finished: no fault recorded, locks it held never released.
  *
+ * With the guest argument `fast` the primary fails fast instead, below a handler
+ * that asks to continue.
+ *
  * Exit codes (the guest's own verdict, which must be *masked* by the fault):
  *   0 — the primary did its whole job
  *   1 — CreateThread failed
@@ -36,15 +39,21 @@
 
 static volatile LONG g_ready = 0;
 
-/* Whether the command line carries the word `null` (no CRT: scan it by hand). */
-static int wants_null_store(void) {
+/* Whether the command line carries `word`, of four letters (no CRT: scan it by
+ * hand). */
+static int wants(const char *word) {
     const char *p = GetCommandLineA();
     for (; *p; p++) {
-        if (p[0] == 'n' && p[1] == 'u' && p[2] == 'l' && p[3] == 'l') {
+        if (p[0] == word[0] && p[1] == word[1] && p[2] == word[2] && p[3] == word[3]) {
             return 1;
         }
     }
     return 0;
+}
+
+static LONG CALLBACK try_again(EXCEPTION_POINTERS *info) {
+    (void)info;
+    return EXCEPTION_CONTINUE_EXECUTION;
 }
 
 static DWORD WINAPI worker(LPVOID param) {
@@ -64,7 +73,13 @@ void entry(void) {
     DWORD wait;
     DWORD code = 0;
 
-    h = CreateThread(NULL, 0, worker, (LPVOID)(ULONG_PTR)wants_null_store(), 0, &tid);
+    if (wants("fast")) {
+        /* No handler sees a fail-fast; if this one did, it would never end. */
+        AddVectoredExceptionHandler(1, try_again);
+        __fastfail(7);
+    }
+
+    h = CreateThread(NULL, 0, worker, (LPVOID)(ULONG_PTR)wants("null"), 0, &tid);
     if (h == NULL || h == INVALID_HANDLE_VALUE) {
         ExitProcess(1);
     }
