@@ -9,7 +9,7 @@ use super::{
     PF_XMMI64_INSTRUCTIONS_AVAILABLE, PF_XSAVE_ENABLED, Result, TIME_ZONE_ID_INVALID,
     TIME_ZONE_ID_UNKNOWN, WinApiHandlerResult, WinApiState, checked_address, low_u32,
     read_guest_ansi_lossy, read_guest_utf16_lossy, ret_bool_true, ret_u64, write_capped_string_a,
-    write_capped_string_w, write_guest_u16, write_guest_u32, write_guest_u64,
+    write_capped_string_w, write_guest_u32, write_guest_u64,
 };
 use crate::user32::low_i32;
 
@@ -1204,29 +1204,6 @@ pub fn handle_unhandled_exception_filter(
 ) -> Result<WinApiHandlerResult> {
     let _exception_ptrs = ctx.engine.read_rcx()?;
     ctx.finish(0)
-}
-/// Handles `KERNEL32.dll!SystemTimeToTzSpecificLocalTime`.
-///
-/// The guest has no timezone state; UTC and "local" are treated as identical
-/// (the input SYSTEMTIME is copied to the output).
-pub fn handle_system_time_to_tz_specific_local_time(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let _tz = engine.read_rcx()?; // TIME_ZONE_INFORMATION*: ignored
-    let utc_time_va = engine.read_rdx()?;
-    let local_time_va = engine.read_r8()?;
-    if utc_time_va == 0 || local_time_va == 0 {
-        return ctx.finish(0);
-    }
-    let mut buf = [0_u8; 16];
-    engine
-        .mem_read(utc_time_va, &mut buf)
-        .context("failed to read SYSTEMTIME")?;
-    engine
-        .mem_write(local_time_va, &buf)
-        .context("failed to write SYSTEMTIME")?;
-    ctx.finish(1)
 }
 /// Handles `KERNEL32.dll!SetThreadPriority` — no-op success (the guest thread
 /// priority is not mapped to host scheduling).
