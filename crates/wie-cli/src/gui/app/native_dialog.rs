@@ -2,73 +2,41 @@
 //!
 //! The MessageBoxA/W handlers return `MessageBoxBridgeRequested`; the runtime
 //! drops the shared state lock and the registered bridge runs on the guest
-//! thread. This module owns the bridge's host-side pieces: the Win32
-//! `MB_*`/`ID*` constant mapping, the rfd dialog shape, the parent-window
-//! resolution, and the no-parent fallback (a bare NSAlert — rfd's unparented
-//! path prints a legacy `CFUserNotificationDisplayAlert` line on the main
-//! thread).
+//! thread. This module owns the host side: the Win32 button sets, and a bare
+//! NSAlert (rfd's unparented path prints a legacy
+//! `CFUserNotificationDisplayAlert` line on the main thread).
 
 use std::sync::Arc;
 
 use winit::window::Window;
 
-/// Win32 `MB_*` flag bits (the low nibble of `MB_ICONMASK`/`MB_TYPEMASK` picks
-/// the button set; the next nibble the icon). The rfd bridge receives the raw
-/// flag word from the guest's MessageBoxA/W call.
-#[cfg(target_os = "macos")]
-const MB_TYPEMASK: u32 = 0x0000_000F;
-#[cfg(target_os = "macos")]
-const MB_ICONMASK: u32 = 0x0000_00F0;
-#[cfg(target_os = "macos")]
-const MB_OK: u32 = 0x0000_0000;
-#[cfg(target_os = "macos")]
-const MB_OKCANCEL: u32 = 0x0000_0001;
-#[cfg(target_os = "macos")]
-const MB_YESNOCANCEL: u32 = 0x0000_0003;
-#[cfg(target_os = "macos")]
-const MB_YESNO: u32 = 0x0000_0004;
-#[cfg(target_os = "macos")]
-const MB_ICONERROR: u32 = 0x0000_0010;
-#[cfg(target_os = "macos")]
-const MB_ICONQUESTION: u32 = 0x0000_0020;
-#[cfg(target_os = "macos")]
-const MB_ICONWARNING: u32 = 0x0000_0030;
-#[cfg(target_os = "macos")]
-const MB_ICONINFORMATION: u32 = 0x0000_0040;
-
 /// Win32 standard dialog-command ids (`WM_COMMAND` wParam lows).
 #[cfg(target_os = "macos")]
-const IDOK: i32 = 1;
-#[cfg(target_os = "macos")]
 const IDCANCEL: i32 = 2;
-#[cfg(target_os = "macos")]
-const IDYES: i32 = 6;
-#[cfg(target_os = "macos")]
-const IDNO: i32 = 7;
 
-/// Map Win32 `MB_*` flag bits to rfd's dialog shape.
-///
-/// The low nibble selects the button set, the next nibble the icon. rfd has no
-/// `Question` level, so `MB_ICONQUESTION` falls back to `Info`. Unknown bits
-/// fall back to the MB_OK / no-icon defaults, matching real MessageBox.
+/// The buttons of a `MessageBox` (`MB_TYPEMASK`), as `(id, label)`. A value
+/// Windows does not define gets a plain OK.
 #[cfg(target_os = "macos")]
-pub(super) fn map_message_box_buttons(mb_type: u32) -> (rfd::MessageButtons, rfd::MessageLevel) {
-    let buttons = match mb_type & MB_TYPEMASK {
-        MB_OK => rfd::MessageButtons::Ok,
-        MB_OKCANCEL => rfd::MessageButtons::OkCancel,
-        MB_YESNOCANCEL => rfd::MessageButtons::YesNoCancel,
-        MB_YESNO => rfd::MessageButtons::YesNo,
-        // Unknown button bits fall back to Ok (matching real MessageBox).
-        _ => rfd::MessageButtons::Ok,
-    };
-    let level = match mb_type & MB_ICONMASK {
-        MB_ICONERROR => rfd::MessageLevel::Error,
-        MB_ICONWARNING => rfd::MessageLevel::Warning,
-        MB_ICONINFORMATION | MB_ICONQUESTION => rfd::MessageLevel::Info,
-        // No icon bits (plain MB_OK) also read as Info.
-        _ => rfd::MessageLevel::Info,
-    };
-    (buttons, level)
+pub(super) fn message_box_buttons(mb_type: u32) -> &'static [(i32, &'static str)] {
+    match mb_type & 0xF {
+        1 => &[(1, "OK"), (IDCANCEL, "Cancel")],
+        2 => &[(3, "Abort"), (4, "Retry"), (5, "Ignore")],
+        3 => &[(6, "Yes"), (7, "No"), (IDCANCEL, "Cancel")],
+        4 => &[(6, "Yes"), (7, "No")],
+        5 => &[(4, "Retry"), (IDCANCEL, "Cancel")],
+        6 => &[(IDCANCEL, "Cancel"), (10, "Try Again"), (11, "Continue")],
+        _ => &[(1, "OK")],
+    }
+}
+
+/// Which of those buttons Return presses (`MB_DEFBUTTON1` to `4`); Windows takes
+/// the first when the box has no such button.
+#[cfg(target_os = "macos")]
+pub(super) fn default_button(mb_type: u32, count: usize) -> usize {
+    usize::try_from((mb_type >> 8) & 0xF)
+        .ok()
+        .filter(|&index| index < count)
+        .unwrap_or(0)
 }
 
 /// Show a MessageBox as a bare NSAlert, on the main thread.
@@ -85,57 +53,48 @@ pub(super) fn map_message_box_buttons(mb_type: u32) -> (rfd::MessageButtons, rfd
 #[cfg(target_os = "macos")]
 pub(super) fn show_ns_alert(caption: &str, text: &str, mb_type: u32) -> i32 {
     use dispatch2::run_on_main;
-    use objc2_app_kit::{
-        NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
-    };
+    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertStyle};
     use objc2_foundation::NSString;
 
-    let (buttons, level) = map_message_box_buttons(mb_type);
+    let buttons = message_box_buttons(mb_type);
+    if let Some(label) = crate::gui::file_dialog::next_scripted_answer() {
+        let button = buttons.iter().find(|(_, it)| *it == label);
+        tracing::info!(target: "wiegui", %label, ?button, "message box answered by the script");
+        return button.map_or(IDCANCEL, |(id, _)| *id);
+    }
     run_on_main(|mtm| {
         // `new(mtm)` is the main-thread-only constructor (NSAlert is a
         // MainThreadOnly class); the returned Retained owns the alert.
         let alert = NSAlert::new(mtm);
         alert.setMessageText(&NSString::from_str(caption));
         alert.setInformativeText(&NSString::from_str(text));
-        let style = match level {
-            rfd::MessageLevel::Error => NSAlertStyle::Critical,
-            rfd::MessageLevel::Warning => NSAlertStyle::Warning,
-            rfd::MessageLevel::Info => NSAlertStyle::Informational,
-        };
-        alert.setAlertStyle(style);
-        // First added button is the default (rightmost, Enter). The order
-        // mirrors the Win32 button set so the response index maps to the id.
-        let titles: &[&str] = match buttons {
-            rfd::MessageButtons::Ok => &["OK"],
-            rfd::MessageButtons::OkCancel => &["OK", "Cancel"],
-            rfd::MessageButtons::YesNoCancel => &["Yes", "No", "Cancel"],
-            rfd::MessageButtons::YesNo => &["Yes", "No"],
-            // Unknown button bits fall back to Ok (matching real MessageBox).
-            _ => &["OK"],
-        };
-        for title in titles {
-            // Appends a button to the owned alert; the returned NSButton is
-            // dropped (the alert retains it).
-            drop(alert.addButtonWithTitle(&NSString::from_str(title)));
+        // `MB_ICONMASK`: error, warning, and everything AppKit has no icon for.
+        alert.setAlertStyle(match mb_type & 0xF0 {
+            0x10 => NSAlertStyle::Critical,
+            0x30 => NSAlertStyle::Warning,
+            _ => NSAlertStyle::Informational,
+        });
+        let default = default_button(mb_type, buttons.len());
+        for (index, (id, title)) in buttons.iter().enumerate() {
+            let button = alert.addButtonWithTitle(&NSString::from_str(title));
+            // AppKit gives Return to the first button and Escape to one named
+            // "Cancel"; the guest may want another default.
+            button.setKeyEquivalent(&NSString::from_str(if index == default {
+                "\r"
+            } else if *id == IDCANCEL {
+                "\u{1b}"
+            } else {
+                ""
+            }));
         }
         // `runModal` on the main thread (we are inside run_on_main) blocks
         // until the user clicks — MessageBox semantics; the guest thread is
-        // blocked in the bridge.
+        // blocked in the bridge. Button responses count up from the first.
         let response = alert.runModal();
-        if response == NSAlertFirstButtonReturn {
-            match buttons {
-                rfd::MessageButtons::YesNo | rfd::MessageButtons::YesNoCancel => IDYES,
-                _ => IDOK,
-            }
-        } else if response == NSAlertSecondButtonReturn {
-            match buttons {
-                rfd::MessageButtons::YesNo | rfd::MessageButtons::YesNoCancel => IDNO,
-                _ => IDCANCEL,
-            }
-        } else {
-            // Third button (and any unknown response) is the Cancel slot.
-            IDCANCEL
-        }
+        usize::try_from(response.saturating_sub(NSAlertFirstButtonReturn))
+            .ok()
+            .and_then(|index| buttons.get(index))
+            .map_or(IDCANCEL, |(id, _)| *id)
     })
 }
 
@@ -200,6 +159,17 @@ pub(super) fn show_task_dialog(
     })
 }
 
+/// Show a guest's context menu and wait for the pick.
+#[cfg(target_os = "macos")]
+pub(super) fn show_context_menu(items: &[wie_runtime::MenuNode], point: (i32, i32)) -> Option<u32> {
+    if let Some(title) = crate::gui::file_dialog::next_scripted_answer() {
+        let id = crate::gui::menu_bar::find_item(items, &title);
+        tracing::info!(target: "wiegui", %title, ?id, "context menu answered by the script");
+        return id;
+    }
+    dispatch2::run_on_main(|_| crate::gui::menu_bar::show_context_menu(items, point))
+}
+
 /// Bring `window`'s NSWindow to the front of its window level.
 ///
 /// winit 0.30 exposes no window-ordering API, so the guest z-order is
@@ -247,7 +217,9 @@ pub(super) fn fill_screen(window: &Arc<Window>) {
 
 #[cfg(target_os = "macos")]
 #[expect(unsafe_code)]
-fn ns_window_of(window: &Arc<Window>) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+pub(super) fn ns_window_of(
+    window: &Arc<Window>,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
     use objc2_app_kit::NSView;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = window.window_handle().ok()?;

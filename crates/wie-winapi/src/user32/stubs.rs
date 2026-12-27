@@ -10,7 +10,7 @@ use crate::guest_layout::{
     WinPoint, default_ui_log_font_a, default_ui_log_font_w,
 };
 use crate::guest_memory::write_u32;
-use crate::win64_args::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, arg, read_arg};
 use zerocopy::IntoBytes;
 
 /// Win32 `ERROR_INVALID_PARAMETER` (raw-input probes return it).
@@ -50,22 +50,6 @@ pub fn handle_change_display_settings_ex_w(
     let _flags = ctx.engine.read_r9()?;
     ctx.finish(0) // DISP_CHANGE_SUCCESSFUL
 }
-/// Handles `USER32.dll!DestroyCursor` — TRUE for a cursor handle.
-///
-/// WIE's cursors are one shared fake handle
-/// ([`super::FAKE_CURSOR_HANDLE`]): `LoadCursorA/W` hands the same value to
-/// every caller and nothing is per-cursor, so there is nothing to free. That
-/// matches the Windows contract for a cursor the caller does not own —
-/// `DestroyCursor` must not destroy a shared cursor and still reports success —
-/// and a NULL handle is the failure Windows reports for it.
-pub fn handle_destroy_cursor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let cursor = ctx.engine.read_rcx()?;
-    if cursor == 0 {
-        return ctx.finish(0);
-    }
-    tracing::debug!(target: "wiegui", cursor, "DestroyCursor");
-    ctx.finish(1)
-}
 /// Handles `USER32.dll!CopyImage` — no image copying; returns NULL.
 pub fn handle_copy_image(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _image = ctx.engine.read_rcx()?;
@@ -73,28 +57,6 @@ pub fn handle_copy_image(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let _cx = ctx.engine.read_r8()?;
     let _cy = ctx.engine.read_r9()?;
     ctx.finish(0)
-}
-/// Handles `USER32.dll!CreateIconFromResource`.
-///
-/// shortcut: every icon is the one shared handle, as for `LoadIcon`; keep the
-/// pixels once something draws an icon.
-pub fn handle_create_icon_from_resource(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    let bits = ctx.engine.read_rcx()?;
-    let bytes = ctx.engine.read_rdx()? & 0xffff_ffff;
-    let made = bits != 0 && bytes != 0;
-    ctx.finish(if made { super::FAKE_CURSOR_HANDLE } else { 0 })
-}
-/// Handles `USER32.dll!CreateIconIndirect`: the shared handle, for an `ICONINFO`
-/// that has the mask Windows requires.
-pub fn handle_create_icon_indirect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    /// `ICONINFO.hbmMask`.
-    const MASK: u64 = 16;
-    let info = ctx.engine.read_rcx()?;
-    let made =
-        info != 0 && crate::guest_memory::read_u64(ctx.engine, info.saturating_add(MASK))? != 0;
-    ctx.finish(if made { super::FAKE_CURSOR_HANDLE } else { 0 })
 }
 /// Write the session's single DEVMODEW at `mode_va`.
 ///
@@ -104,7 +66,7 @@ pub fn handle_create_icon_indirect(ctx: &mut HandlerContext<'_>) -> Result<WinAp
 fn write_devmode_w(
     engine: &mut dyn wie_cpu::CpuEngine,
     mode_va: u64,
-    display: crate::state::DisplayMetrics,
+    monitor: crate::monitors::Monitor,
 ) -> Result<()> {
     // DEVMODEW layout (Win64; SDL's WIN_GetDisplayModeFromDevMode / WIN_InitModes
     // reads these compiled offsets — the struct is 220 = 0xDC bytes):
@@ -121,6 +83,7 @@ fn write_devmode_w(
     const DM_PELSWIDTH: u32 = 0x0008_0000;
     const DM_PELSHEIGHT: u32 = 0x0010_0000;
     const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+    let (left, top, right, bottom) = monitor.rect;
     let mut buf = [0_u8; DMSIZE as usize];
     buf[0x40..0x42].copy_from_slice(&DMSPECVERSION.to_le_bytes());
     buf[0x42..0x44].copy_from_slice(&DMSPECVERSION.to_le_bytes());
@@ -133,10 +96,12 @@ fn write_devmode_w(
         | DM_DISPLAYFLAGS
         | DM_DISPLAYFREQUENCY;
     buf[0x48..0x4C].copy_from_slice(&fields.to_le_bytes()); // dmFields
-    // dmPosition = {0,0} (already zeroed), dmDisplayOrientation = DMDO_DEFAULT (0).
+    buf[0x4C..0x50].copy_from_slice(&left.to_le_bytes()); // dmPosition
+    buf[0x50..0x54].copy_from_slice(&top.to_le_bytes());
+    // dmDisplayOrientation = DMDO_DEFAULT (0).
     buf[0xA8..0xAC].copy_from_slice(&32_u32.to_le_bytes()); // dmBitsPerPel
-    let pels_width = u32::try_from(display.width).unwrap_or(0);
-    let pels_height = u32::try_from(display.height).unwrap_or(0);
+    let pels_width = right.abs_diff(left);
+    let pels_height = bottom.abs_diff(top);
     buf[0xAC..0xB0].copy_from_slice(&pels_width.to_le_bytes()); // dmPelsWidth
     buf[0xB0..0xB4].copy_from_slice(&pels_height.to_le_bytes()); // dmPelsHeight
     buf[0xB8..0xBC].copy_from_slice(&60_u32.to_le_bytes()); // dmDisplayFrequency
@@ -162,13 +127,17 @@ fn is_reported_mode(mode_index: u64) -> bool {
 pub fn handle_enum_display_settings_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let display = ctx.state.display;
-    let _device = engine.read_rcx()?;
+    let device = engine.read_rcx()?;
     let mode_index = read_arg(engine, ArgReg::Rdx, "EnumDisplaySettingsW")?;
     let mode_va = read_arg(engine, ArgReg::R8, "EnumDisplaySettingsW")?;
     if !is_reported_mode(mode_index) || mode_va == 0 {
         return ctx.finish(0);
     }
-    write_devmode_w(engine, mode_va, display)?;
+    let monitor = super::display::named_monitor(engine, &display, device, true)?;
+    let Some(monitor) = monitor else {
+        return ctx.finish(0);
+    };
+    write_devmode_w(engine, mode_va, monitor)?;
     ctx.finish(1)
 }
 
@@ -187,14 +156,18 @@ pub fn handle_enum_display_settings_ex_w(
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let display = ctx.state.display;
-    let _device = engine.read_rcx()?;
+    let device = engine.read_rcx()?;
     let mode_index = read_arg(engine, ArgReg::Rdx, "EnumDisplaySettingsExW")?;
     let mode_va = read_arg(engine, ArgReg::R8, "EnumDisplaySettingsExW")?;
     let _flags = read_arg(engine, ArgReg::R9, "EnumDisplaySettingsExW")?;
     if !is_reported_mode(mode_index) || mode_va == 0 {
         return ctx.finish(0);
     }
-    write_devmode_w(engine, mode_va, display)?;
+    let monitor = super::display::named_monitor(engine, &display, device, true)?;
+    let Some(monitor) = monitor else {
+        return ctx.finish(0);
+    };
+    write_devmode_w(engine, mode_va, monitor)?;
     ctx.finish(1)
 }
 /// Handles `USER32.dll!EnumDisplaySettingsA` — the ANSI spelling of
@@ -208,13 +181,17 @@ pub fn handle_enum_display_settings_ex_w(
 pub fn handle_enum_display_settings_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let display = ctx.state.display;
-    let _device = engine.read_rcx()?;
+    let device = engine.read_rcx()?;
     let mode_index = read_arg(engine, ArgReg::Rdx, "EnumDisplaySettingsA")?;
     let mode_va = read_arg(engine, ArgReg::R8, "EnumDisplaySettingsA")?;
     // ENUM_CURRENT_SETTINGS is -1 (0xFFFFFFFF); ENUM_REGISTRY_SETTINGS is -2.
     if (mode_index != 0 && mode_index != 0xFFFF_FFFF) || mode_va == 0 {
         return ctx.finish(0);
     }
+    let monitor = super::display::named_monitor(engine, &display, device, false)?;
+    let Some(monitor) = monitor else {
+        return ctx.finish(0);
+    };
     // DEVMODEA layout (Win64; the ANSI struct's CHAR name fields are half the
     // W width, so every offset after dmDeviceName is 0x20 less than DEVMODEW;
     // the struct is 156 = 0x9C bytes):
@@ -231,6 +208,7 @@ pub fn handle_enum_display_settings_a(ctx: &mut HandlerContext<'_>) -> Result<Wi
     const DM_PELSWIDTH: u32 = 0x0008_0000;
     const DM_PELSHEIGHT: u32 = 0x0010_0000;
     const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+    let (left, top, right, bottom) = monitor.rect;
     let mut buf = [0_u8; DMSIZE as usize];
     buf[0x20..0x22].copy_from_slice(&DMSPECVERSION.to_le_bytes());
     buf[0x22..0x24].copy_from_slice(&DMSPECVERSION.to_le_bytes());
@@ -243,43 +221,18 @@ pub fn handle_enum_display_settings_a(ctx: &mut HandlerContext<'_>) -> Result<Wi
         | DM_DISPLAYFLAGS
         | DM_DISPLAYFREQUENCY;
     buf[0x28..0x2C].copy_from_slice(&fields.to_le_bytes()); // dmFields
-    // dmPosition = {0,0} (zeroed), dmDisplayOrientation = DMDO_DEFAULT (0).
+    buf[0x2C..0x30].copy_from_slice(&left.to_le_bytes()); // dmPosition
+    buf[0x30..0x34].copy_from_slice(&top.to_le_bytes());
+    // dmDisplayOrientation = DMDO_DEFAULT (0).
     buf[0x68..0x6C].copy_from_slice(&32_u32.to_le_bytes()); // dmBitsPerPel
-    let pels_width = u32::try_from(display.width).unwrap_or(0);
-    let pels_height = u32::try_from(display.height).unwrap_or(0);
+    let pels_width = right.abs_diff(left);
+    let pels_height = bottom.abs_diff(top);
     buf[0x6C..0x70].copy_from_slice(&pels_width.to_le_bytes()); // dmPelsWidth
     buf[0x70..0x74].copy_from_slice(&pels_height.to_le_bytes()); // dmPelsHeight
     buf[0x78..0x7C].copy_from_slice(&60_u32.to_le_bytes()); // dmDisplayFrequency
     engine
         .mem_write(mode_va, &buf)
         .context("failed to write DEVMODEA")?;
-    ctx.finish(1)
-}
-/// Handles `USER32.dll!AddClipboardFormatListener` — success, and nothing is
-/// ever posted back.
-///
-/// A listener window receives `WM_CLIPBOARDUPDATE`; WIE's clipboard has a
-/// single owner and no cross-process writer, so the notification never exists to
-/// send. Reporting the registration is what lets a guest that waits for the
-/// first update at least start.
-pub fn handle_add_clipboard_format_listener(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    let _hwnd = ctx.engine.read_rcx()?;
-    ctx.finish(1)
-}
-
-/// Handles `USER32.dll!RemoveClipboardFormatListener` — success, symmetric
-/// with [`handle_add_clipboard_format_listener`].
-pub fn handle_remove_clipboard_format_listener(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    let _hwnd = ctx.engine.read_rcx()?;
-    ctx.finish(1)
-}
-/// Handles `USER32.dll!FlashWindowEx` — no-op success.
-pub fn handle_flash_window_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _flash_info = ctx.engine.read_rcx()?;
     ctx.finish(1)
 }
 /// Handles `USER32.dll!GetClassInfoExW` — resolves the registered class and
@@ -366,12 +319,6 @@ pub fn handle_get_class_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     } else {
         u64::from(record.atom)
     })
-}
-/// Handles `USER32.dll!GetClipboardSequenceNumber` — no clipboard changes.
-pub fn handle_get_clipboard_sequence_number(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    ctx.finish(0)
 }
 /// Handles `USER32.dll!GetDoubleClickTime` — the Windows default (500 ms).
 pub fn handle_get_double_click_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -947,6 +894,7 @@ pub fn handle_set_window_rgn(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 pub fn handle_system_parameters_info_impl(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
+    dpi: u32,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let display = ctx.state.display;
@@ -1014,11 +962,11 @@ pub fn handle_system_parameters_info_impl(
             ctx.finish(1)
         }
         SPI_GETNONCLIENTMETRICS if value_va != 0 => {
-            let answered = write_non_client_metrics(engine, value_va, param, wide)?;
+            let answered = write_non_client_metrics(engine, value_va, param, wide, dpi)?;
             ctx.finish(answered)
         }
         SPI_GETICONTITLELOGFONT if value_va != 0 => {
-            let answered = write_icon_title_log_font(engine, value_va, param, wide)?;
+            let answered = write_icon_title_log_font(engine, value_va, param, wide, dpi)?;
             ctx.finish(answered)
         }
         _ => {
@@ -1028,7 +976,7 @@ pub fn handle_system_parameters_info_impl(
     }
 }
 
-/// Writes the `NONCLIENTMETRICSA`/`NONCLIENTMETRICSW` 96-DPI defaults and
+/// Writes the default `NONCLIENTMETRICSA`/`NONCLIENTMETRICSW` for `dpi` and
 /// returns the API result (1 written, 0 refused).
 ///
 /// `cbSize` decides how much is written, and the caller may state it in either
@@ -1045,6 +993,7 @@ fn write_non_client_metrics(
     value_va: u64,
     param: u64,
     wide: bool,
+    dpi: u32,
 ) -> Result<u64> {
     let (xp_size, vista_size) = if wide {
         (NONCLIENTMETRICS_W_XP_SIZE, NONCLIENTMETRICS_W_SIZE)
@@ -1064,10 +1013,10 @@ fn write_non_client_metrics(
     }
     let write_len = usize::try_from(cb_size).context("NONCLIENTMETRICS cbSize must fit usize")?;
     if wide {
-        let metrics = NonClientMetricsW::at_96_dpi(cb_size);
+        let metrics = NonClientMetricsW::at_dpi(cb_size, dpi);
         super::write_guest_bytes(engine, value_va, &metrics.as_bytes()[..write_len])?;
     } else {
-        let metrics = NonClientMetricsA::at_96_dpi(cb_size);
+        let metrics = NonClientMetricsA::at_dpi(cb_size, dpi);
         super::write_guest_bytes(engine, value_va, &metrics.as_bytes()[..write_len])?;
     }
     Ok(1)
@@ -1085,19 +1034,20 @@ fn write_icon_title_log_font(
     value_va: u64,
     param: u64,
     wide: bool,
+    dpi: u32,
 ) -> Result<u64> {
     if wide {
         let size = core::mem::size_of::<LogFontW>() as u64;
         if param != 0 && param < size {
             return Ok(0);
         }
-        super::write_guest_bytes(engine, value_va, default_ui_log_font_w().as_bytes())?;
+        super::write_guest_bytes(engine, value_va, default_ui_log_font_w(dpi).as_bytes())?;
     } else {
         let size = core::mem::size_of::<LogFontA>() as u64;
         if param != 0 && param < size {
             return Ok(0);
         }
-        super::write_guest_bytes(engine, value_va, default_ui_log_font_a().as_bytes())?;
+        super::write_guest_bytes(engine, value_va, default_ui_log_font_a(dpi).as_bytes())?;
     }
     Ok(1)
 }
@@ -1106,25 +1056,28 @@ fn write_icon_title_log_font(
 pub fn handle_system_parameters_info_a(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    handle_system_parameters_info_impl(ctx, false)
+    handle_system_parameters_info_impl(ctx, false, crate::dpi::dpi())
 }
 /// Handles `USER32.dll!SystemParametersInfoW`.
 pub fn handle_system_parameters_info_w(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    handle_system_parameters_info_impl(ctx, true)
+    handle_system_parameters_info_impl(ctx, true, crate::dpi::dpi())
 }
 /// Handles `USER32.dll!SystemParametersInfoForDpi`.
 ///
-/// The `dpi` argument is the fifth, so it arrives in a stack slot rather than a
-/// register: nothing here reads it, because the metrics this session reports
-/// are already the ones the window is drawn at. The action table is
+/// The action table is
 /// [`handle_system_parameters_info_impl`]'s, in its `W` (Unicode) form —
 /// `SystemParametersInfoForDpi` has no ANSI variant.
 pub fn handle_system_parameters_info_for_dpi(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    handle_system_parameters_info_impl(ctx, true)
+    // The fifth argument.
+    let dpi = arg(ctx.engine, 4)?;
+    let dpi = u32::try_from(dpi & 0xFFFF_FFFF)
+        .ok()
+        .filter(|&dpi| dpi != 0);
+    handle_system_parameters_info_impl(ctx, true, dpi.unwrap_or_else(crate::dpi::dpi))
 }
 /// Handles `USER32.dll!UnregisterDeviceNotification` — no notifications.
 pub fn handle_unregister_device_notification(
@@ -1172,10 +1125,10 @@ pub fn handle_set_sys_colors(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     ctx.finish(1)
 }
 
-/// Handles `USER32.dll!GetDpiForSystem` — the 100% DPI
-/// (`USER_DEFAULT_SCREEN_DPI`), matching `GetDpiForWindow`.
+/// Handles `USER32.dll!GetDpiForSystem` — [`crate::dpi`], matching
+/// `GetDpiForWindow`.
 pub fn handle_get_dpi_for_system(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    ctx.finish(96)
+    ctx.finish(u64::from(crate::dpi::dpi()))
 }
 
 /// Handles `USER32.dll!SetThreadDpiAwarenessContext` — no per-thread DPI
@@ -1216,7 +1169,7 @@ pub fn handle_is_valid_dpi_awareness_context(
 /// Handles `USER32.dll!GetThreadDpiAwarenessContext` — the same system-aware
 /// context [`crate::win32u::nt_user`] answers for the process.
 ///
-/// One desktop at 96 dpi is the whole model (see
+/// One desktop with one DPI is the whole model (see
 /// `DPI_AWARENESS_CONTEXT_SYSTEM_AWARE`), and a thread cannot be more aware
 /// than its process here, so the two answers agree by construction.
 pub fn handle_get_thread_dpi_awareness_context(
@@ -1237,15 +1190,15 @@ pub fn handle_get_awareness_from_dpi_awareness_context(
     ctx.finish(if context == 0 { 0 } else { SYSTEM_AWARE })
 }
 
-/// Handles `USER32.dll!GetDpiFromDpiAwarenessContext` — the one 96 dpi
+/// Handles `USER32.dll!GetDpiFromDpiAwarenessContext` — the one DPI
 /// [`handle_get_dpi_for_system`] reports.
 pub fn handle_get_dpi_from_dpi_awareness_context(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    ctx.finish(96)
+    ctx.finish(u64::from(crate::dpi::dpi()))
 }
 
-/// Handles `USER32.dll!GetDpiForMonitorInternal` — S_OK with the one 96 dpi
+/// Handles `USER32.dll!GetDpiForMonitorInternal` — S_OK with the one DPI
 /// [`handle_get_dpi_for_system`] reports, for whichever monitor is asked.
 ///
 /// This is the behind-`shcore!GetDpiForMonitor` entry point, not a documented
@@ -1260,10 +1213,10 @@ pub fn handle_get_dpi_for_monitor_internal(
     let dpi_x_va = ctx.engine.read_r8()?;
     let dpi_y_va = ctx.engine.read_r9()?;
     if dpi_x_va != 0 {
-        write_u32(ctx.engine, dpi_x_va, 96)?;
+        write_u32(ctx.engine, dpi_x_va, crate::dpi::dpi())?;
     }
     if dpi_y_va != 0 {
-        write_u32(ctx.engine, dpi_y_va, 96)?;
+        write_u32(ctx.engine, dpi_y_va, crate::dpi::dpi())?;
     }
     ctx.finish(0)
 }
@@ -2024,14 +1977,19 @@ mod display_settings_tests {
             call(
                 &mut engine,
                 &mut state,
-                handle_destroy_cursor,
+                crate::user32::icons::handle_destroy_icon,
                 &[crate::user32::FAKE_CURSOR_HANDLE]
             ),
             1,
             "the shared cursor is left alone and the call succeeds"
         );
         assert_eq!(
-            call(&mut engine, &mut state, handle_destroy_cursor, &[0]),
+            call(
+                &mut engine,
+                &mut state,
+                crate::user32::icons::handle_destroy_icon,
+                &[0]
+            ),
             0,
             "a NULL cursor fails"
         );
@@ -2547,12 +2505,6 @@ pub fn handle_send_input(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     ctx.finish(count)
 }
 
-/// Handles `USER32.dll!MessageBeep` — sound is the host's business; success.
-pub fn handle_message_beep(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _type = ctx.engine.read_rcx()?;
-    ctx.finish(1)
-}
-
 /// Handles `USER32.dll!AllowSetForegroundWindow` — the foreground lock is not
 /// modelled, so any caller may set the foreground window.
 pub fn handle_allow_set_foreground_window(
@@ -2781,13 +2733,6 @@ pub fn handle_set_menu_default_item(ctx: &mut HandlerContext<'_>) -> Result<WinA
     let _item = ctx.engine.read_rdx()?;
     let _position = ctx.engine.read_r8()?;
     ctx.finish(1)
-}
-
-/// Handles `USER32.dll!CopyIcon` — cursors and icons are one shared fake handle
-/// ([`super::FAKE_CURSOR_HANDLE`]), so a copy is the same handle back.
-pub fn handle_copy_icon(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let icon = ctx.engine.read_rcx()?;
-    ctx.finish(icon)
 }
 
 /// Handles `USER32.dll!GetIconInfo` — no icon bitmap masks exist to report.

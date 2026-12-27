@@ -498,16 +498,17 @@ fn test_load_menu_w_unknown_id_returns_zero() {
 }
 
 #[test]
-fn test_load_menu_w_named_menu_returns_zero() {
+fn test_load_menu_w_unknown_name_returns_zero() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     push_menu_templates(&mut state);
     let image_base = default_env().image_base;
-    // A string-named menu (high word set) has no parsed name→template
-    // mapping yet; WIE returns NULL just like an unknown id.
-    write_regs(&mut engine, image_base, 0x0000_0000_4000_0000, 0, 0, 0);
+    // A name is looked up in the module's image, and none is mapped here.
+    const NAME: u64 = 0x2_0000;
+    engine.mem_write(NAME, b"M\0\0\0").expect("write the name");
+    write_regs(&mut engine, image_base, NAME, 0, 0, 0);
     let handle = dispatch_user32(&mut engine, &mut state, "LoadMenuW");
-    assert_eq!(handle, 0, "string-named menus must return NULL");
+    assert_eq!(handle, 0, "an unknown name must return NULL");
 }
 
 #[test]

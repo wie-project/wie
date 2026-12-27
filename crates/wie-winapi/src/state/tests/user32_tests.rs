@@ -634,6 +634,12 @@ fn test_enum_display_settings_a_returns_a_single_default_mode() {
 fn test_enum_display_monitors_bridges_to_guest_callback() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
+    let second = crate::monitors::Monitor {
+        rect: (-800, 0, 0, 600),
+        work: (-800, 0, 0, 600),
+    };
+    state.display.others[0] = Some(second);
+    let walk;
     // Seed the guest-control bump cursor (ctrl_va 0x2000, bump offset 0) so the
     // handler's coherent heap alloc for the fake RECT returns a valid address in
     // this thin harness; the real runtime seeds the same cursor at startup.
@@ -652,7 +658,11 @@ fn test_enum_display_monitors_bridges_to_guest_callback() {
         .downcast_ref::<crate::WinApiControlSignal>()
         .expect("control signal");
     match signal {
-        crate::WinApiControlSignal::GuestCallbackRequested { request } => {
+        crate::WinApiControlSignal::EnumerationCallbackRequested {
+            request,
+            enumeration_id,
+        } => {
+            walk = *enumeration_id;
             assert_eq!(
                 request.callback_address, 0x9000,
                 "the guest MONITORENUMPROC"
@@ -692,6 +702,18 @@ fn test_enum_display_monitors_bridges_to_guest_callback() {
         }
         other => panic!("unexpected signal: {other:?}"),
     }
+
+    // The callback answered TRUE: the second display follows, then the end.
+    let mut next = || crate::gdi32::enumerate::advance_enumeration(&mut engine, &mut state, walk);
+    let request = next().expect("advance").expect("a second display");
+    assert_eq!(request.window_handle, user32::FAKE_MONITOR_HANDLE + 1);
+    assert!(next().expect("advance").is_none());
+    let mut left = [0_u8; 4];
+    engine
+        .mem_read(request.word_parameter, &mut left)
+        .expect("lprcMonitor.left");
+    assert_eq!(i32::from_le_bytes(left), -800);
+    assert!(state.window_state().monitor_walks.is_empty());
 }
 
 /// A NULL `MONITORENUMPROC` (invalid per Win32) bails out with success rather

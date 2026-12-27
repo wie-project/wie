@@ -346,7 +346,7 @@ fn test_edit_wm_copy_stores_selection_on_clipboard() {
     let (_, edit) = push_edit_pair(&mut state);
 
     // A fresh session has an empty clipboard.
-    assert!(!state.clipboard().has_text());
+    assert!(state.clipboard().text().is_none());
 
     // WM_COPY without a selection is a no-op.
     let control_result = crate::user32::controls::dispatch_control_proc(
@@ -360,7 +360,7 @@ fn test_edit_wm_copy_stores_selection_on_clipboard() {
     .expect("copy ok")
     .expect("some result");
     assert_eq!(control_result, 0);
-    assert!(!state.clipboard().has_text());
+    assert!(state.clipboard().text().is_none());
 
     // Select "ell" [1,4) and copy → the clipboard holds "ell".
     crate::user32::controls::dispatch_control_proc(
@@ -384,7 +384,7 @@ fn test_edit_wm_copy_stores_selection_on_clipboard() {
     .expect("copy ok")
     .expect("some result");
     assert_eq!(control_result, 0);
-    assert_eq!(state.clipboard().text(), Some("ell"));
+    assert_eq!(state.clipboard().text().as_deref(), Some("ell"));
 
     // Copy does not change the text or the selection.
     assert_eq!(control_text(&state, edit), "hello");
@@ -516,7 +516,7 @@ fn test_edit_wm_cut_copies_and_deletes() {
         0,
     )
     .expect_err("cut delivers EN_CHANGE");
-    assert_eq!(state.clipboard().text(), Some("ell"));
+    assert_eq!(state.clipboard().text().as_deref(), Some("ell"));
     assert_eq!(control_text(&state, edit), "ho");
     let control = control_ui(&state, edit);
     assert_eq!(
@@ -564,12 +564,10 @@ fn test_edit_wm_clear_deletes_without_writing_clipboard() {
     )
     .expect("copy ok")
     .expect("some result");
-    assert!(state.clipboard().has_text());
+    assert!(state.clipboard().text().is_some());
 
     // Select "ell" [1,4) and clear → the text loses it ("ho") and the
-    // clipboard is EMPTIED — Windows' edit control calls EmptyClipboard, so
-    // the deleted text is never written to the clipboard (that is what
-    // distinguishes CLEAR from CUT) and IsClipboardFormatAvailable goes false.
+    // clipboard keeps what was copied.
     crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
@@ -591,8 +589,8 @@ fn test_edit_wm_clear_deletes_without_writing_clipboard() {
     .expect_err("clear delivers EN_CHANGE");
     assert_eq!(control_text(&state, edit), "ho");
     assert!(
-        !state.clipboard().has_text(),
-        "WM_CLEAR must empty the clipboard"
+        state.clipboard().text().is_some(),
+        "WM_CLEAR leaves the clipboard alone"
     );
 
     // Clearing with no selection is a no-op (no text change, no notify).
@@ -642,7 +640,7 @@ fn test_is_clipboard_format_available_tracks_clipboard_text() {
     .expect("some result");
     assert_eq!(clipboard_available(&mut engine, &mut state), 1);
 
-    // WM_CLEAR empties the clipboard → FALSE again.
+    // WM_CLEAR does not touch the clipboard.
     crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
@@ -652,5 +650,5 @@ fn test_is_clipboard_format_available_tracks_clipboard_text() {
         0,
     )
     .expect_err("clear delivers EN_CHANGE");
-    assert_eq!(clipboard_available(&mut engine, &mut state), 0);
+    assert_eq!(clipboard_available(&mut engine, &mut state), 1);
 }

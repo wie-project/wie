@@ -212,6 +212,8 @@ This is the complete list. There is no shortlist anywhere else, and a switch not
 | `WIE_D3D9_SCALE=2\|4\|8` | D3D9 render-resolution divisor, upscaled on `Present` |
 | `WIE_VULKAN=1` | Offer the Vulkan device to programs (default **off**: `vkEnumeratePhysicalDevices` finds none, and programs use Direct3D or OpenGL instead). The implementation is incomplete; use it to work on it. |
 | `WIE_PRESENT_PACING_HZ` | Frame-rate cap for `Present`, for example `60`. Unset means uncapped. |
+| `WIE_DPI=<96..384>` | The DPI every program of the run is told (default **96**). With `192`, a guest pixel is one physical pixel of a Retina display instead of four: text is as sharp as in a Mac app, for four times the pixels to draw. A program that does not scale itself comes out half as large. |
+| `WIE_PASTEBOARD=<name>` | Share the guest clipboard with the named macOS pasteboard instead of the general one, so a test leaves the user's copy alone |
 | `WIE_PRINT_TO=<dir>` | Redirect GDI `EndDoc` printed pages to `<dir>/page-N.bmp` |
 | `WIE_API_TRACE=1` | With `RUST_LOG=debug`, print every API call of the run at its end instead of the first and last ones |
 | `WIE_AUDIO=null` | Audio output to the in-memory sink instead of CoreAudio (`none`, `0` and `off` are synonyms). Without it, a host device that fails to open falls back to the same sink silently. |

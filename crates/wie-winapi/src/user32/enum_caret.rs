@@ -345,6 +345,14 @@ pub(crate) fn handle_create_caret(ctx: &mut HandlerContext<'_>) -> Result<WinApi
         sizes.push((window_handle, (width, height)));
     }
 
+    drop(sizes);
+    state.window_state().ime.caret = Some(crate::imm32::TextCaret {
+        window: crate::handles::Hwnd::from(window_handle),
+        x: 0,
+        y: 0,
+        height: i32::try_from(height & 0xFFFF).unwrap_or(0),
+    });
+
     ctx.finish(1)
 }
 
@@ -361,6 +369,9 @@ pub(crate) fn handle_set_caret_pos(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     *CARET_POSITION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((x, y));
+    if let Some(caret) = &mut ctx.state.window_state().ime.caret {
+        (caret.x, caret.y) = (x, y);
+    }
 
     ctx.finish(1)
 }
@@ -414,6 +425,7 @@ pub(crate) fn handle_destroy_caret(ctx: &mut HandlerContext<'_>) -> Result<WinAp
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     sizes.retain(|(hwnd, _)| *hwnd != window_handle);
+    ctx.state.window_state().ime.caret = None;
 
     ctx.finish(1)
 }

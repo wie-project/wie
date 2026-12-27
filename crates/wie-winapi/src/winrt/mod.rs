@@ -55,6 +55,7 @@ pub(crate) mod hstring;
 pub(crate) mod objects;
 pub(crate) mod registry;
 pub(crate) mod services;
+pub(crate) mod storage;
 pub(crate) mod xaml;
 
 #[cfg(test)]
@@ -96,6 +97,11 @@ pub(crate) const E_ILLEGAL_STATE: u64 = 0x8000_0011;
 /// `HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)` — the "call again with a
 /// bigger buffer" answer the wide-string protocols are built on.
 pub(crate) const E_INSUFFICIENT_BUFFER: u64 = 0x8007_007A;
+/// `HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_PACKAGE)` — what a class of the package
+/// model answers a program that is not installed as a package.
+pub(crate) const E_NO_PACKAGE: u64 = 0x8007_3D54;
+/// `TYPE_E_TYPEMISMATCH` — an `IPropertyValue` read as a type it does not fit.
+pub(crate) const E_TYPE_MISMATCH: u64 = 0x8002_8CA0;
 /// `CLASS_E_CLASSNOTAVAILABLE` — no factory for that runtime class name.
 pub(crate) const CLASS_E_CLASSNOTAVAILABLE: u64 = 0x8004_0111;
 
@@ -109,8 +115,8 @@ pub(crate) const CLASS_E_CLASSNOTAVAILABLE: u64 = 0x8004_0111;
 /// `IActivationFactory`: `IInspectable` (slots 0–5) plus `ActivateInstance` (6).
 pub(crate) const IFACE_ACTIVATION_FACTORY: u16 = EXT_COM_WINRT_BASE;
 
-/// A class's statics interface: `IInspectable` (0–5) then its methods from 6
-/// in [`registry::ClassSpec::statics`] order.
+/// One of a class's statics interfaces: `IInspectable` (0–5), then the methods
+/// at the slots its [`registry::Statics`] gives them.
 pub(crate) const IFACE_STATICS: u16 = EXT_COM_WINRT_BASE + 1;
 
 /// `IAsyncAction`: 6 `put_Completed`, 7 `get_Completed`, 8 `GetResults`.
@@ -123,30 +129,31 @@ pub(crate) const IFACE_ASYNC_OPERATION: u16 = EXT_COM_WINRT_BASE + 3;
 /// 10 `Close`.
 pub(crate) const IFACE_ASYNC_INFO: u16 = EXT_COM_WINRT_BASE + 4;
 
-/// `IVectorView<T>`: 6 `First`, 7 `GetAt`, 8 `get_Size`, 9 `IndexOf`,
-/// 10 `GetMany`.
+/// `IVectorView<T>`: 6 `GetAt`, 7 `get_Size`, 8 `IndexOf`, 9 `GetMany`.
 pub(crate) const IFACE_VECTOR_VIEW: u16 = EXT_COM_WINRT_BASE + 5;
 
-/// `IMapView<K,V>`: 6 `First`, 7 `Lookup`, 8 `get_Size`, 9 `HasKey`, 10 `Split`.
+/// `IMapView<K,V>`: 6 `Lookup`, 7 `get_Size`, 8 `HasKey`, 9 `Split`.
 pub(crate) const IFACE_MAP_VIEW: u16 = EXT_COM_WINRT_BASE + 6;
 
 /// A bare `IInspectable`: the shape of an object whose only contract is
 /// identity (`IPropertyValue` results, session-style tokens, …).
 pub(crate) const IFACE_INSPECTABLE: u16 = EXT_COM_WINRT_BASE + 7;
 
-/// `IStorageItem`: 6 `RenameAsync`, 7 `DeleteAsync`, 8 `get_IsOfType`,
-/// 9 `get_FileAttributes`, 10 `get_DateCreated`, 11 `get_Path`, 12 `get_Name`.
+/// `IStorageItem`: 6/7 `RenameAsync` (7 with an option), 8/9 `DeleteAsync` (9
+/// with an option), 10 `GetBasicPropertiesAsync`, 11 `get_Name`, 12 `get_Path`,
+/// 13 `get_Attributes`, 14 `get_DateCreated`, 15 `IsOfType`.
 pub(crate) const IFACE_STORAGE_ITEM: u16 = EXT_COM_WINRT_BASE + 8;
 
-/// `IStorageFolder`: the `IStorageItem` slots, then 13 `CreateFileAsync`,
-/// 14 `CreateFolderAsync`, 15 `GetFileAsync`, 16 `GetFolderAsync`,
-/// 17 `GetItemAsync`, 18 `GetFilesAsync`, 19 `GetFoldersAsync`,
-/// 20 `GetItemsAsync`.
+/// `IStorageFolder`: 6/7 `CreateFileAsync` (7 with an option),
+/// 8/9 `CreateFolderAsync` (9 with an option), 10 `GetFileAsync`,
+/// 11 `GetFolderAsync`, 12 `GetItemAsync`, 13 `GetFilesAsync`,
+/// 14 `GetFoldersAsync`, 15 `GetItemsAsync`. Its `IStorageItem` is another
+/// interface, through `QueryInterface`.
 pub(crate) const IFACE_STORAGE_FOLDER: u16 = EXT_COM_WINRT_BASE + 9;
 
-/// `IStorageFile`: the `IStorageItem` slots, then 13 `get_ContentType`,
-/// 14 `get_FileType`, 15 `OpenAsync`, 16 `OpenReadAsync`,
-/// 17 `OpenSequentialReadAsync`.
+/// `IStorageFile`: 6 `get_FileType`, 7 `get_ContentType`, 8 `OpenAsync`,
+/// 9 `OpenTransactedWriteAsync`, 10–12 `CopyAsync`, 13 `CopyAndReplaceAsync`,
+/// 14–16 `MoveAsync`, 17 `MoveAndReplaceAsync`.
 pub(crate) const IFACE_STORAGE_FILE: u16 = EXT_COM_WINRT_BASE + 0x0A;
 
 /// `IBuffer`: 6 `get_Capacity`, 7 `get_Length`, 8 `put_Length`.
@@ -155,37 +162,38 @@ pub(crate) const IFACE_BUFFER: u16 = EXT_COM_WINRT_BASE + 0x0B;
 /// `IMemoryBuffer`: 6 `CreateReference`.
 pub(crate) const IFACE_MEMORY_BUFFER: u16 = EXT_COM_WINRT_BASE + 0x0C;
 
-/// `IApplicationData`: 6 `get_LocalFolder`, 7 `get_RoamingFolder`,
-/// 8 `get_TemporaryFolder`, 9 `get_LocalPath`, 10 `get_Version`,
-/// 11 `ClearAsync`.
+/// `IApplicationData`: 6 `get_Version`, 7 `SetVersionAsync`, 8 `ClearAllAsync`,
+/// 9 `ClearAsync`, 10 `get_LocalSettings`, 11 `get_RoamingSettings`,
+/// 12 `get_LocalFolder`, 13 `get_RoamingFolder`, 14 `get_TemporaryFolder`,
+/// 15 `add_DataChanged`, 16 `remove_DataChanged`, 17 `SignalDataChanged`,
+/// 18 `get_RoamingStorageQuota`.
 pub(crate) const IFACE_APPLICATION_DATA: u16 = EXT_COM_WINRT_BASE + 0x0D;
 
 /// `IUriRuntimeClass`: 6 `get_AbsoluteUri`, 7 `get_DisplayUri`,
 /// 8 `get_Domain`, 9 `get_Extension`, 10 `get_Fragment`, 11 `get_Host`,
 /// 12 `get_Password`, 13 `get_Path`, 14 `get_Query`, 15 `get_QueryParsed`,
-/// 16 `get_RawUri`, 17 `get_SchemeName`, 18 `get_UserName`, 19 `Equals`,
-/// 20 `CombineUri`.
+/// 16 `get_RawUri`, 17 `get_SchemeName`, 18 `get_UserName`, 19 `get_Port`,
+/// 20 `get_Suspicious`, 21 `Equals`, 22 `CombineUri`.
 pub(crate) const IFACE_URI: u16 = EXT_COM_WINRT_BASE + 0x0E;
 
 /// `IPropertyValue`: 6 `get_Type`, 7 `get_IsNumericScalar`, 8 `GetUInt8`,
 /// 9 `GetInt16`, 10 `GetUInt16`, 11 `GetInt32`, 12 `GetUInt32`, 13 `GetInt64`,
 /// 14 `GetUInt64`, 15 `GetSingle`, 16 `GetDouble`, 17 `GetChar16`,
 /// 18 `GetBoolean`, 19 `GetString`, 20 `GetGuid`, 21 `GetDateTime`,
-/// 22 `GetTimeSpan`, 23 `GetPoint`, 24 `GetSize`, 25 `GetRect`.
+/// 22 `GetTimeSpan`, 23 `GetPoint`, 24 `GetSize`, 25 `GetRect`, 26–44 the same
+/// types as arrays.
 pub(crate) const IFACE_PROPERTY_VALUE: u16 = EXT_COM_WINRT_BASE + 0x0F;
 
-/// `IGamepad`: 6 `get_VendorId`, 7 `get_ProductId`, 8 `get_DisplayName`,
-/// 9 `get_Headset`, 10 `get_IsWireless`, 11 `get_User`, 12 `get_Gamepad`,
-/// 13 `add_HeadsetConnected`, 14 `remove_HeadsetConnected`,
-/// 15 `add_UserChanged`, 16 `remove_UserChanged`.
+/// `IGamepad`: 6 `get_Vibration`, 7 `put_Vibration`, 8 `GetCurrentReading`.
 pub(crate) const IFACE_GAMEPAD: u16 = EXT_COM_WINRT_BASE + 0x10;
 
 /// `ILanguage`: 6 `get_LanguageTag`, 7 `get_DisplayName`,
 /// 8 `get_NativeName`, 9 `get_ScriptName`.
 pub(crate) const IFACE_LANGUAGE: u16 = EXT_COM_WINRT_BASE + 0x11;
 
-/// `IGeographicRegion`: 6 `get_Code`, 7 `get_DisplayName`, 8 `get_NativeName`,
-/// 9 `get_Currencies`, 10 `get_IsSupported`.
+/// `IGeographicRegion`: 6 `get_Code`, 7 `get_CodeTwoLetter`,
+/// 8 `get_CodeThreeLetter`, 9 `get_CodeThreeDigit`, 10 `get_DisplayName`,
+/// 11 `get_NativeName`, 12 `get_CurrenciesInUse`.
 pub(crate) const IFACE_GEOGRAPHIC_REGION: u16 = EXT_COM_WINRT_BASE + 0x12;
 
 /// `IUISettings`: 6 `get_HandPreference`, 7 `get_CursorSize`, 8
@@ -200,56 +208,85 @@ pub(crate) const IFACE_UI_SETTINGS: u16 = EXT_COM_WINRT_BASE + 0x13;
 /// 8 `remove_TextScaleFactorChanged`.
 pub(crate) const IFACE_UI_SETTINGS2: u16 = EXT_COM_WINRT_BASE + 0x1E;
 
-/// `IDispatcherQueue`: 6 `CreateTimer`, 7 `TryEnqueue`, 8 `TryEnqueueNextTick`,
-/// 9 `get_HasThreadAccess`, 10 `add_ShutdownCompleted`,
-/// 11 `remove_ShutdownCompleted`, 12 `add_ShutdownStarting`,
-/// 13 `remove_ShutdownStarting`.
+/// `IDispatcherQueue`: 6 `CreateTimer`, 7 `TryEnqueue`,
+/// 8 `TryEnqueueWithPriority`, 9 `add_ShutdownStarting`,
+/// 10 `remove_ShutdownStarting`, 11 `add_ShutdownCompleted`,
+/// 12 `remove_ShutdownCompleted`.
 pub(crate) const IFACE_DISPATCHER_QUEUE: u16 = EXT_COM_WINRT_BASE + 0x14;
+
+/// `IDispatcherQueue2`: 6 `get_HasThreadAccess`.
+pub(crate) const IFACE_DISPATCHER_QUEUE2: u16 = EXT_COM_WINRT_BASE + 0x1F;
 
 /// `IDispatcherQueueController`: 6 `get_DispatcherQueue`, 7 `ShutdownQueueAsync`.
 pub(crate) const IFACE_DISPATCHER_QUEUE_CONTROLLER: u16 = EXT_COM_WINRT_BASE + 0x15;
 
 /// `ICoreWindow`: 6 `get_AutomationHostProvider`, 7 `get_Bounds`,
-/// 8 `get_CoreWindow`, 9 `get_Dispatcher`, 10 `get_FlowDirection`,
-/// 11 `get_IsInputEnabled`, 12 `put_IsInputEnabled`, 13 `get_PointerCursor`,
-/// 14 `put_PointerCursor`, 15 `get_Visible`, 16 `Activate`,
-/// 17 `Close`, 18 `GetKeyState`.
+/// 8 `get_CustomProperties`, 9 `get_Dispatcher`, 10 `get_FlowDirection`,
+/// 11 `put_FlowDirection`, 12 `get_IsInputEnabled`, 13 `put_IsInputEnabled`,
+/// 14 `get_PointerCursor`, 15 `put_PointerCursor`, 16 `get_PointerPosition`,
+/// 17 `get_Visible`, 18 `Activate`, 19 `Close`, 20 `GetAsyncKeyState`,
+/// 21 `GetKeyState`, 22 `ReleasePointerCapture`, 23 `SetPointerCapture`, then
+/// 24–57 the `add_` and `remove_` of 17 events, `add_` at the even slots.
 pub(crate) const IFACE_CORE_WINDOW: u16 = EXT_COM_WINRT_BASE + 0x16;
 
 /// `IDisplayInformation`: 6 `get_CurrentOrientation`, 7 `get_NativeOrientation`,
-/// 8 `get_ResolutionScale`, 9 `get_LogicalDpi`, 10 `get_RawDpiX`,
-/// 11 `get_RawDpiY`, 12 `add_OrientationChanged`, 13 `remove_OrientationChanged`,
-/// 14 `add_DpiChanged`, 15 `remove_DpiChanged`, 16 `GetForCurrentView`.
+/// 8 `add_OrientationChanged`, 9 `remove_OrientationChanged`,
+/// 10 `get_ResolutionScale`, 11 `get_LogicalDpi`, 12 `get_RawDpiX`,
+/// 13 `get_RawDpiY`, 14 `add_DpiChanged`, 15 `remove_DpiChanged`,
+/// 16 `get_StereoEnabled`, 17/18 its event, 19 `GetColorProfileAsync`,
+/// 20/21 its event.
 pub(crate) const IFACE_DISPLAY_INFORMATION: u16 = EXT_COM_WINRT_BASE + 0x17;
 
-/// `IApplicationView`: 6 `get_AdjacentToLeftDisplayEdge`,
-/// 7 `get_AdjacentToRightDisplayEdge`, 8 `get_DesiredBoundsMode`,
-/// 9 `put_DesiredBoundsMode`, 10 `get_IsFullScreen`,
-/// 11 `get_IsOnLockScreen`, 12 `get_IsScreenCaptureEnabled`,
-/// 13 `put_IsScreenCaptureEnabled`, 14 `get_Title`, 15 `put_Title`,
-/// 16 `get_Id`, 17 `TryEnterFullScreenMode`, 18 `ExitFullScreenMode`.
+/// `IApplicationView`: 6 `get_Orientation`, 7 `get_AdjacentToLeftDisplayEdge`,
+/// 8 `get_AdjacentToRightDisplayEdge`, 9 `get_IsFullScreen`,
+/// 10 `get_IsOnLockScreen`, 11 `get_IsScreenCaptureEnabled`,
+/// 12 `put_IsScreenCaptureEnabled`, 13 `put_Title`, 14 `get_Title`,
+/// 15 `get_Id`, 16 `add_Consolidated`, 17 `remove_Consolidated`.
 pub(crate) const IFACE_APPLICATION_VIEW: u16 = EXT_COM_WINRT_BASE + 0x18;
 
-/// A class whose guest-visible state is one string (a `HostName`'s canonical
-/// name, a package's family name, a JSON scalar): 6 `get_Name`, 7 `get_Id`.
-pub(crate) const IFACE_NAMED: u16 = EXT_COM_WINRT_BASE + 0x1C;
+/// `IHostName`: 6 `get_IPInformation`, 7 `get_RawName`, 8 `get_DisplayName`,
+/// 9 `get_CanonicalName`, 10 `get_Type`, 11 `IsEqual`.
+pub(crate) const IFACE_HOST_NAME: u16 = EXT_COM_WINRT_BASE + 0x1C;
 
-/// A XAML element (every `DependencyObject` in the tree shares this shape):
-/// 6 `get_Name`, 7 `put_Name`, 8 `get_Width`, 9 `put_Width`, 10 `get_Height`,
-/// 11 `put_Height`, 12 `get_Margin`, 13 `put_Margin`, 14 `Measure`,
-/// 15 `Arrange`, 16 `get_ActualWidth`, 17 `get_ActualHeight`,
-/// 18 `get_ChildrenCount`, 19 `GetChildAt`, 20 `AppendChild`,
-/// 21 `get_Parent`, 22 `GetValue`, 23 `SetValue`, 24 `GetTypeName`.
-pub(crate) const IFACE_XAML_ELEMENT: u16 = EXT_COM_WINRT_BASE + 0x19;
+/// `IConnectionProfile`: 6 `get_ProfileName`, 7 `GetNetworkConnectivityLevel`,
+/// 8 `GetNetworkNames`, 9 `GetConnectionCost`, 10 `GetDataPlanStatus`,
+/// 11 `get_NetworkAdapter`, 12/13 `GetLocalUsage`,
+/// 14 `get_NetworkSecuritySettings`.
+pub(crate) const IFACE_CONNECTION_PROFILE: u16 = EXT_COM_WINRT_BASE + 0x20;
 
-/// `IApplication` (`Windows.UI.Xaml.Application`): 6 `get_Resources`,
-/// 7 `get_RequestedTheme`, 8 `Exit`, 9 `add_UnhandledException`,
-/// 10 `remove_UnhandledException`.
+/// `IDependencyObject`, the interface every XAML element is handed out as:
+/// 6 `GetValue`, 7 `SetValue`, 8 `ClearValue`, 9 `ReadLocalValue`,
+/// 10 `GetAnimationBaseValue`, 11 `get_Dispatcher`. The others are a
+/// `QueryInterface` away.
+pub(crate) const IFACE_DEPENDENCY_OBJECT: u16 = EXT_COM_WINRT_BASE + 0x19;
+
+/// `IUIElement`, 102 slots. The ones that answer: 6 `get_DesiredSize`,
+/// 23 `get_RenderSize`, 41–90 the `add_` and `remove_` of 25 events, `add_` at
+/// the odd slots, 91 `Measure`, 92 `Arrange`.
+pub(crate) const IFACE_UI_ELEMENT: u16 = EXT_COM_WINRT_BASE + 0x21;
+
+/// `IFrameworkElement`, 53 slots. The ones that answer: 13 `get_ActualWidth`,
+/// 14 `get_ActualHeight`, 15–18 `Width` and `Height`, 31/32 `Margin`,
+/// 33/34 `Name`, 40 `get_Parent`, 43–50 four events, `add_` at the odd slots.
+pub(crate) const IFACE_FRAMEWORK_ELEMENT: u16 = EXT_COM_WINRT_BASE + 0x22;
+
+/// `IPanel`: 6 `get_Children`, 7/8 `Background`, 9 `get_IsItemsHost`,
+/// 10/11 `ChildrenTransitions`.
+pub(crate) const IFACE_PANEL: u16 = EXT_COM_WINRT_BASE + 0x23;
+
+/// `IVector<UIElement>`, a panel's children: 6 `GetAt`, 7 `get_Size`,
+/// 8 `GetView`, 9 `IndexOf`, 10 `SetAt`, 11 `InsertAt`, 12 `RemoveAt`,
+/// 13 `Append`, 14 `RemoveAtEnd`, 15 `Clear`, 16 `GetMany`, 17 `ReplaceAll`.
+pub(crate) const IFACE_ELEMENT_COLLECTION: u16 = EXT_COM_WINRT_BASE + 0x24;
+
+/// `IApplication` (`Windows.UI.Xaml.Application`): 6/7 `Resources`,
+/// 8 `get_DebugSettings`, 9/10 `RequestedTheme`, 11–16 the `add_` and `remove_`
+/// of 3 events, `add_` at the odd slots, 17 `Exit`.
 pub(crate) const IFACE_XAML_APPLICATION: u16 = EXT_COM_WINRT_BASE + 0x1A;
 
 /// `IWindow` (`Windows.UI.Xaml.Window`): 6 `get_Bounds`, 7 `get_Visible`,
-/// 8 `get_Content`, 9 `put_Content`, 10 `get_CoreWindow`, 11 `Activate`,
-/// 12 `Close`.
+/// 8/9 `Content`, 10 `get_CoreWindow`, 11 `get_Dispatcher`, 12–19 the `add_` and
+/// `remove_` of 4 events, `add_` at the even slots, 20 `Activate`, 21 `Close`.
 pub(crate) const IFACE_XAML_WINDOW: u16 = EXT_COM_WINRT_BASE + 0x1B;
 
 /// `IUISettings3`: 6 `GetColorValue` (`UIColorType`, `Color *`),
@@ -269,6 +306,32 @@ pub(crate) const ACTIVATION_FACTORY_SLOTS: u8 = 7;
 //
 // A `GUID` in guest memory is `{ u32, u16, u16, u8[8] }` little-endian, so each
 // array is the wire form of the documented `{…}` spelling.
+
+/// The wire form of the `{…}` spelling written as one number.
+#[must_use]
+pub(crate) const fn iid(spelling: u128) -> [u8; 16] {
+    let [
+        a3,
+        a2,
+        a1,
+        a0,
+        b1,
+        b0,
+        c1,
+        c0,
+        d0,
+        d1,
+        d2,
+        d3,
+        d4,
+        d5,
+        d6,
+        d7,
+    ] = spelling.to_be_bytes();
+    [
+        a0, a1, a2, a3, b0, b1, c0, c1, d0, d1, d2, d3, d4, d5, d6, d7,
+    ]
+}
 
 /// `IID_IInspectable` = `{AF86E2E0-B12D-4C6A-9C5A-D7AA65101E90}`.
 pub(crate) const IID_IINSPECTABLE: [u8; 16] = [
@@ -300,20 +363,29 @@ pub(crate) const IID_ISTORAGE_ITEM: [u8; 16] = [
     0x96, 0xA9, 0x07, 0x42, 0x2F, 0xCA, 0xF7, 0x42, 0xBD, 0xE8, 0x8B, 0x10, 0x45, 0x7A, 0x7F, 0x30,
 ];
 
-/// `IID_IStorageFolder` = `{72D1CB78-B3EF-4F75-A80B-204A90BFABBA}`.
-pub(crate) const IID_ISTORAGE_FOLDER: [u8; 16] = [
-    0x78, 0xCB, 0xD1, 0x72, 0xEF, 0xB3, 0x75, 0x4F, 0xA8, 0x0B, 0x20, 0x4A, 0x90, 0xBF, 0xAB, 0xBA,
-];
+/// `IID_IStorageFolder`.
+pub(crate) const IID_ISTORAGE_FOLDER: [u8; 16] = iid(0x72D1CB78_B3EF_4F75_A80B_6FD9DAE2944B);
 
-/// `IID_IStorageFile` = `{FA3F6186-4214-428C-A4AE-C66F9CAE4376}`.
-pub(crate) const IID_ISTORAGE_FILE: [u8; 16] = [
-    0x86, 0x61, 0x3F, 0xFA, 0x14, 0x42, 0x8C, 0x42, 0xA4, 0xAE, 0xC6, 0x6F, 0x9C, 0xAE, 0x43, 0x76,
-];
+/// `IID_IStorageFile`.
+pub(crate) const IID_ISTORAGE_FILE: [u8; 16] = iid(0xFA3F6186_4214_428C_A64C_14C9AC7315EA);
 
-/// `IID_IUriRuntimeClass` = `{9E365E57-48B8-4160-956F-C7385120BBFC}`.
-pub(crate) const IID_IURI: [u8; 16] = [
-    0x57, 0x5E, 0x36, 0x9E, 0xB8, 0x48, 0x60, 0x41, 0x95, 0x6F, 0xC7, 0x38, 0x51, 0x20, 0xBB, 0xFC,
-];
+/// `IID_IUriRuntimeClass`.
+pub(crate) const IID_IURI: [u8; 16] = iid(0x9E365E57_48B2_4160_956F_C7385120BBFC);
+
+/// `IID_IGeographicRegion`.
+pub(crate) const IID_IGEOGRAPHIC_REGION: [u8; 16] = iid(0x01E9A621_4A64_4ED9_954F_9EDEB07BD903);
+
+/// `IID_IDependencyObject`.
+pub(crate) const IID_IDEPENDENCY_OBJECT: [u8; 16] = iid(0x5C526665_F60E_4912_AF59_5FE0680F089D);
+
+/// `IID_IUIElement`.
+pub(crate) const IID_IUI_ELEMENT: [u8; 16] = iid(0x676D0BE9_B65C_41C6_BA40_58CF87F201C1);
+
+/// `IID_IFrameworkElement`.
+pub(crate) const IID_IFRAMEWORK_ELEMENT: [u8; 16] = iid(0xA391D09B_4A99_4B7C_9D8D_6FA5D01F6FBF);
+
+/// `IID_IPanel`.
+pub(crate) const IID_IPANEL: [u8; 16] = iid(0xA50A4BBD_8361_469C_90DA_E9A40C7474DF);
 
 /// `IID_IPropertyValue` = `{4BD682DD-7554-40E9-9A9B-82654EDE7E62}`.
 pub(crate) const IID_IPROPERTY_VALUE: [u8; 16] = [
@@ -346,6 +418,16 @@ pub(crate) const IID_IUISETTINGS3: [u8; 16] = [
     0xE4, 0x1B, 0x02, 0x03, 0x54, 0x52, 0x81, 0x47, 0x81, 0x94, 0x51, 0x68, 0xF7, 0xD0, 0x6D, 0x7B,
 ];
 
+/// `IID_IDispatcherQueue` = `{603E88E4-A338-4FFE-A457-A5CFB9CEB899}`.
+pub(crate) const IID_IDISPATCHER_QUEUE: [u8; 16] = [
+    0xE4, 0x88, 0x3E, 0x60, 0x38, 0xA3, 0xFE, 0x4F, 0xA4, 0x57, 0xA5, 0xCF, 0xB9, 0xCE, 0xB8, 0x99,
+];
+
+/// `IID_IDispatcherQueue2` = `{C822C647-30EF-506E-BD1E-A647AE6675FF}`.
+pub(crate) const IID_IDISPATCHER_QUEUE2: [u8; 16] = [
+    0x47, 0xC6, 0x22, 0xC8, 0xEF, 0x30, 0x6E, 0x50, 0xBD, 0x1E, 0xA6, 0x47, 0xAE, 0x66, 0x75, 0xFF,
+];
+
 /// The IIDs an object of interface shape `iface` answers besides `IUnknown`.
 ///
 /// This is the whole of `QueryInterface`'s knowledge: an IID outside it is
@@ -356,13 +438,20 @@ pub(crate) const IID_IUISETTINGS3: [u8; 16] = [
 pub(crate) const fn answer_iids(iface: u16) -> &'static [[u8; 16]] {
     match iface {
         IFACE_ACTIVATION_FACTORY => &[IID_IACTIVATION_FACTORY],
-        IFACE_ASYNC_ACTION => &[IID_IASYNC_ACTION, IID_IASYNC_INFO],
-        IFACE_ASYNC_OPERATION => &[IID_IASYNC_INFO],
+        IFACE_ASYNC_ACTION => &[IID_IASYNC_ACTION],
         IFACE_ASYNC_INFO => &[IID_IASYNC_INFO],
-        IFACE_STORAGE_FOLDER => &[IID_ISTORAGE_FOLDER, IID_ISTORAGE_ITEM],
-        IFACE_STORAGE_FILE => &[IID_ISTORAGE_FILE, IID_ISTORAGE_ITEM],
+        IFACE_STORAGE_ITEM => &[IID_ISTORAGE_ITEM],
+        IFACE_STORAGE_FOLDER => &[IID_ISTORAGE_FOLDER],
+        IFACE_STORAGE_FILE => &[IID_ISTORAGE_FILE],
+        IFACE_DISPATCHER_QUEUE => &[IID_IDISPATCHER_QUEUE],
+        IFACE_DISPATCHER_QUEUE2 => &[IID_IDISPATCHER_QUEUE2],
         IFACE_BUFFER | IFACE_MEMORY_BUFFER => &[IID_IBUFFER],
         IFACE_URI => &[IID_IURI],
+        IFACE_GEOGRAPHIC_REGION => &[IID_IGEOGRAPHIC_REGION],
+        IFACE_DEPENDENCY_OBJECT => &[IID_IDEPENDENCY_OBJECT],
+        IFACE_UI_ELEMENT => &[IID_IUI_ELEMENT],
+        IFACE_FRAMEWORK_ELEMENT => &[IID_IFRAMEWORK_ELEMENT],
+        IFACE_PANEL => &[IID_IPANEL],
         IFACE_PROPERTY_VALUE => &[IID_IPROPERTY_VALUE],
         IFACE_UI_SETTINGS => &[IID_IUISETTINGS],
         IFACE_UI_SETTINGS2 => &[IID_IUISETTINGS2],
@@ -407,9 +496,9 @@ pub(crate) enum Value {
 /// the vtable layout and this names what the slots answer.
 #[derive(Debug, Clone)]
 pub(crate) enum Payload {
-    /// An `IActivationFactory` or the statics half of one, for a runtime class
-    /// named by its [`WinrtObject::class`].
-    Factory,
+    /// The `IActivationFactory` of the runtime class [`WinrtObject::class`]
+    /// names, or one of its statics interfaces.
+    Factory(Option<&'static registry::Statics>),
     /// An `IAsyncAction` / `IAsyncOperation<T>` body, shared with its
     /// `IAsyncInfo` twin through the id.
     Async(async_op::AsyncOpId),
@@ -435,14 +524,16 @@ pub(crate) enum Payload {
     },
     /// An `IPropertyValue`-shaped wrapper around one [`Value`].
     Property(Value),
-    /// A `Gamepad` and its last reading.
-    Gamepad(objects::GamepadSnapshot),
+    /// A `Gamepad`: present and idle.
+    Gamepad,
     /// A `Language` (BCP-47 tag).
     Language(String),
     /// A `GeographicRegion` (ISO 3166 code).
     Region(String),
-    /// A one-string identity object (`HostName`, `Package`, `JsonValue`).
-    Named(String),
+    /// A `HostName`: a name or an IP address.
+    HostName(String),
+    /// The `ConnectionProfile` of the host's network.
+    ConnectionProfile,
     /// A `UISettings` singleton.
     UISettings,
     /// A `DispatcherQueue`.
@@ -457,6 +548,8 @@ pub(crate) enum Payload {
     ApplicationView,
     /// A XAML `DependencyObject`, by its node id in the tree.
     Xaml(xaml::NodeId),
+    /// The children of a XAML panel, by the panel's node id.
+    XamlChildren(xaml::NodeId),
     /// A `XamlApplication` / `XamlWindow` singleton.
     XamlHost,
     /// An object whose only contract is identity.
@@ -556,6 +649,20 @@ impl WinrtState {
         0
     }
 
+    /// Follow the file or folder `from` to `to` in every object that names it or
+    /// something in it. A `StorageFile` and its `IStorageItem` are two objects.
+    pub(crate) fn storage_renamed(&mut self, from: &str, to: &str) {
+        for object in self.objects.values_mut() {
+            if let Payload::StorageItem { path, .. } = &mut object.payload
+                && let Some((head, tail)) = path.split_at_checked(from.len())
+                && head.eq_ignore_ascii_case(from)
+                && (tail.is_empty() || tail.starts_with('\\'))
+            {
+                *path = format!("{to}{tail}");
+            }
+        }
+    }
+
     /// How many objects are live (tests and diagnostics).
     #[must_use]
     pub fn live_objects(&self) -> usize {
@@ -639,7 +746,10 @@ pub(crate) fn alloc_object(
     class: &str,
     payload: Payload,
 ) -> Result<u64> {
-    let slots = vtable_len(iface)?;
+    let slots = match &payload {
+        Payload::Factory(Some(statics)) => statics.1,
+        _ => vtable_len(iface)?,
+    };
     let address = alloc_ext_com_object(engine, state, iface, slots)?;
     if address == 0 {
         return Ok(0);
@@ -656,37 +766,43 @@ pub(crate) fn alloc_object(
     Ok(address)
 }
 
-/// Vtable length of interface shape `iface`.
+/// Vtable length of interface shape `iface`. [`IFACE_STATICS`] has none: it is
+/// each [`registry::Statics`]' own.
 pub(crate) fn vtable_len(iface: u16) -> Result<u8> {
     let slots = match iface {
         IFACE_ACTIVATION_FACTORY => ACTIVATION_FACTORY_SLOTS,
-        IFACE_STATICS => registry::STATICS_LAST_SLOT,
         IFACE_ASYNC_ACTION | IFACE_ASYNC_OPERATION => 9,
         IFACE_ASYNC_INFO => 11,
-        IFACE_VECTOR_VIEW | IFACE_MAP_VIEW => 11,
+        IFACE_VECTOR_VIEW | IFACE_MAP_VIEW => 10,
         IFACE_INSPECTABLE => 6,
-        IFACE_NAMED => 8,
-        IFACE_STORAGE_ITEM => 13,
-        IFACE_STORAGE_FOLDER => 21,
+        IFACE_HOST_NAME => 12,
+        IFACE_CONNECTION_PROFILE => 15,
+        IFACE_STORAGE_ITEM => 16,
+        IFACE_STORAGE_FOLDER => 16,
         IFACE_STORAGE_FILE => 18,
         IFACE_BUFFER | IFACE_MEMORY_BUFFER => 9,
-        IFACE_APPLICATION_DATA => 12,
-        IFACE_URI => 21,
-        IFACE_PROPERTY_VALUE => 26,
-        IFACE_GAMEPAD => 17,
+        IFACE_APPLICATION_DATA => 19,
+        IFACE_URI => 23,
+        IFACE_PROPERTY_VALUE => 45,
+        IFACE_GAMEPAD => 9,
         IFACE_LANGUAGE => 10,
-        IFACE_GEOGRAPHIC_REGION => 11,
+        IFACE_GEOGRAPHIC_REGION => 13,
         IFACE_UI_SETTINGS => 19,
         IFACE_UI_SETTINGS2 => 9,
         IFACE_UI_SETTINGS3 => 9,
-        IFACE_DISPATCHER_QUEUE => 14,
+        IFACE_DISPATCHER_QUEUE => 13,
+        IFACE_DISPATCHER_QUEUE2 => 7,
         IFACE_DISPATCHER_QUEUE_CONTROLLER => 8,
-        IFACE_CORE_WINDOW => 19,
-        IFACE_DISPLAY_INFORMATION => 17,
-        IFACE_APPLICATION_VIEW => 19,
-        IFACE_XAML_ELEMENT => 25,
-        IFACE_XAML_APPLICATION => 11,
-        IFACE_XAML_WINDOW => 13,
+        IFACE_CORE_WINDOW => 58,
+        IFACE_DISPLAY_INFORMATION => 22,
+        IFACE_APPLICATION_VIEW => 18,
+        IFACE_DEPENDENCY_OBJECT => 12,
+        IFACE_UI_ELEMENT => 102,
+        IFACE_FRAMEWORK_ELEMENT => 53,
+        IFACE_PANEL => 12,
+        IFACE_ELEMENT_COLLECTION => 18,
+        IFACE_XAML_APPLICATION => 18,
+        IFACE_XAML_WINDOW => 22,
         other => {
             anyhow::bail!("no vtable shape for WinRT interface {other:#06X}");
         }
@@ -708,17 +824,26 @@ pub(crate) fn write_object_out(engine: &mut dyn CpuEngine, out: u64, object: u64
 /// cannot answer for both IIDs. The real class hands out a second pointer whose
 /// vtable matches the IID asked for; so does this, rather than answering an IID
 /// with a vtable whose slots mean something else.
-fn sibling_shape(iface: u16, iid: &[u8; 16]) -> Option<u16> {
-    if !matches!(
-        iface,
-        IFACE_UI_SETTINGS | IFACE_UI_SETTINGS2 | IFACE_UI_SETTINGS3
-    ) {
-        return None;
-    }
-    match *iid {
-        IID_IUISETTINGS => Some(IFACE_UI_SETTINGS),
-        IID_IUISETTINGS2 => Some(IFACE_UI_SETTINGS2),
-        IID_IUISETTINGS3 => Some(IFACE_UI_SETTINGS3),
+fn sibling_shape(payload: &Payload, iid: &[u8; 16]) -> Option<u16> {
+    match (payload, *iid) {
+        (Payload::UISettings, IID_IUISETTINGS) => Some(IFACE_UI_SETTINGS),
+        (Payload::UISettings, IID_IUISETTINGS2) => Some(IFACE_UI_SETTINGS2),
+        (Payload::UISettings, IID_IUISETTINGS3) => Some(IFACE_UI_SETTINGS3),
+        (Payload::Async(_), IID_IASYNC_INFO) => Some(IFACE_ASYNC_INFO),
+        (Payload::StorageItem { .. }, IID_ISTORAGE_ITEM) => Some(IFACE_STORAGE_ITEM),
+        (Payload::StorageItem { is_folder, .. }, IID_ISTORAGE_FOLDER) if *is_folder => {
+            Some(IFACE_STORAGE_FOLDER)
+        }
+        (Payload::StorageItem { is_folder, .. }, IID_ISTORAGE_FILE) if !*is_folder => {
+            Some(IFACE_STORAGE_FILE)
+        }
+        (Payload::DispatcherQueue, IID_IDISPATCHER_QUEUE) => Some(IFACE_DISPATCHER_QUEUE),
+        (Payload::DispatcherQueue, IID_IDISPATCHER_QUEUE2) => Some(IFACE_DISPATCHER_QUEUE2),
+        (Payload::Xaml(_), IID_IDEPENDENCY_OBJECT) => Some(IFACE_DEPENDENCY_OBJECT),
+        (Payload::Xaml(_), IID_IUI_ELEMENT) => Some(IFACE_UI_ELEMENT),
+        (Payload::Xaml(_), IID_IFRAMEWORK_ELEMENT) => Some(IFACE_FRAMEWORK_ELEMENT),
+        // Whether the element is a panel is the caller's to check.
+        (Payload::Xaml(_), IID_IPANEL) => Some(IFACE_PANEL),
         _ => None,
     }
 }
@@ -730,24 +855,22 @@ fn allocate_sibling(
     this: u64,
     iid: &[u8; 16],
 ) -> Result<Option<u64>> {
-    let Some((iface, class)) = ctx
-        .state
-        .winrt()
-        .object(this)
-        .map(|object| (object.iface, object.class.clone()))
-    else {
+    let winrt = ctx.state.winrt();
+    let Some(object) = winrt.object(this) else {
         return Ok(None);
     };
-    let Some(target) = sibling_shape(iface, iid) else {
+    let shape = match &object.payload {
+        // The factory of a class and its statics are one object on Windows.
+        Payload::Factory(_) => registry::factory_shape(&object.class, iid)
+            .map(|(target, statics)| (target, Payload::Factory(statics))),
+        Payload::Xaml(node) if *iid == IID_IPANEL && !winrt.xaml.is_panel(*node) => None,
+        payload => sibling_shape(payload, iid).map(|target| (target, payload.clone())),
+    };
+    let Some((target, payload)) = shape else {
         return Ok(None);
     };
-    let sibling = alloc_object(
-        &mut *ctx.engine,
-        ctx.state,
-        target,
-        &class,
-        Payload::UISettings,
-    )?;
+    let class = object.class.clone();
+    let sibling = alloc_object(&mut *ctx.engine, ctx.state, target, &class, payload)?;
     Ok((sibling != 0).then_some(sibling))
 }
 
@@ -1076,7 +1199,11 @@ fn dispatch_slot(
         }
         IFACE_VECTOR_VIEW => collections::dispatch_vector_slot(ctx, slot)?,
         IFACE_MAP_VIEW => collections::dispatch_map_slot(ctx, slot)?,
-        IFACE_XAML_ELEMENT => xaml::dispatch_element_slot(ctx, slot)?,
+        IFACE_DEPENDENCY_OBJECT
+        | IFACE_UI_ELEMENT
+        | IFACE_FRAMEWORK_ELEMENT
+        | IFACE_PANEL
+        | IFACE_ELEMENT_COLLECTION => xaml::dispatch_element_slot(ctx, iface, slot)?,
         IFACE_XAML_APPLICATION | IFACE_XAML_WINDOW => xaml::dispatch_host_slot(ctx, iface, slot)?,
         _ => services::dispatch_object_slot(ctx, iface, slot)?,
     };

@@ -65,12 +65,22 @@ pub use text::{
 // this path (geom.rs uses the const directly), so gate the re-export.
 #[cfg(test)]
 pub(crate) use geom::WINDOWPLACEMENT_LENGTH;
-pub(crate) use geom::sys_color;
 pub use geom::sys_colorref;
+pub(crate) use geom::{sys_color, window_screen_origin};
 pub(crate) use mgr::{default_activate, deliver_focus_change, show_window};
 pub use pos::HOST_GEOMETRY_WPARAM;
 pub(crate) use pos::{default_pos_changed, host_move, host_resize, peer_request, sys_command_show};
-pub(crate) use text::{set_window_font, window_font};
+pub(crate) use text::{default_set_text, set_window_font, window_font};
+
+/// Where a window is on the screen; `None` for a handle that is no window.
+pub(crate) fn screen_rect(
+    state: &mut crate::WinApiState,
+    hwnd: u64,
+) -> Option<crate::monitors::Rect> {
+    let (width, height) = find_window(state, hwnd).map(|it| (it.width, it.height))?;
+    let (x, y) = window_screen_origin(state, hwnd)?;
+    Some(crate::monitors::rect_of(x, y, width, height))
+}
 
 /// Handles `USER32.dll!GetWindowRect`.
 pub fn handle_get_window_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -189,18 +199,12 @@ pub fn handle_get_window_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 
     ctx.finish(1)
 }
-/// `USER_DEFAULT_SCREEN_DPI` (shellscalingapi.h) — the DPI of a 100% display.
-const USER_DEFAULT_SCREEN_DPI: u64 = 96;
-
 /// Handles dynamic `USER32.dll!GetDpiForWindow`.
 pub fn handle_get_dpi_for_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let _window_handle = read_arg(engine, ArgReg::Rcx, "GetDpiForWindow")?;
 
-    // Standard 100% Windows DPI.
-    let return_value = USER_DEFAULT_SCREEN_DPI;
-
-    ctx.finish(return_value)
+    ctx.finish(u64::from(crate::dpi::dpi()))
 }
 /// Handles dynamic `USER32.dll!AdjustWindowRectExForDpi`.
 pub fn handle_adjust_window_rect_ex_for_dpi(

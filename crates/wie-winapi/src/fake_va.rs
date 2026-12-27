@@ -87,6 +87,8 @@ pub const EXT_COM_CLR_BASE: u16 = 0x0600;
 pub const EXT_COM_WEBVIEW2_BASE: u16 = 0x0B00;
 /// The COM file dialogs of `comdlg32.dll` and the shell items they return.
 pub const EXT_COM_COMDLG_BASE: u16 = 0x0C00;
+/// The taskbar's `ITaskbarList` of `shell32.dll`.
+pub const EXT_COM_SHELL_BASE: u16 = 0x0D00;
 
 const ALIGN_SHIFT: u32 = 4;
 const PAYLOAD_BITS: u32 = 16;
@@ -1699,6 +1701,7 @@ pub const fn ext_com_library_and_prefix(iface: u16) -> Option<(&'static str, &'s
         EXT_COM_CLR_BASE..=0x06FF => Some(("mscoree.dll", "ICLR")),
         EXT_COM_WEBVIEW2_BASE..=0x0BFF => Some(("webview2loader.dll", "IWebView2")),
         EXT_COM_COMDLG_BASE..=0x0CFF => Some(("comdlg32.dll", "ICommDlg")),
+        EXT_COM_SHELL_BASE..=0x0DFF => Some(("shell32.dll", "IShell")),
         _ => None,
     }
 }

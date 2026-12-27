@@ -148,6 +148,13 @@ impl RegistryState {
                 entry.push(reg_sz(name, module));
             }
         }
+        if path_touches(crate::dark_mode::PERSONALIZE_KEY, path) {
+            // Read afresh: the user may change it at any time.
+            drop(self.virtual_values.insert(
+                crate::dark_mode::PERSONALIZE_KEY.to_owned(),
+                crate::dark_mode::registry_values(),
+            ));
+        }
         if self.root_certs_loaded || !path_touches(SYSTEM_ROOT_CERTS_KEY, path) {
             return;
         }
@@ -576,6 +583,12 @@ const SEEDED_COM_CLASSES: &[(&str, &str, &str)] = &[
         "comdlg32.dll",
         "Both",
     ),
+    // CLSID_TaskbarList -> WIE host builtin (crate::desktop)
+    (
+        "{56FDF344-FD6D-11D0-958A-006097C9A090}",
+        "shell32.dll",
+        "Both",
+    ),
 ];
 
 /// What opens the web and mail addresses of a guest: `CreateProcess` answers
@@ -641,7 +654,7 @@ fn reg_sz(name: &str, text: &str) -> RegistryValue {
     RegistryValue::new(name.to_owned(), REG_SZ, data)
 }
 
-fn reg_dword(name: &str, value: u32) -> RegistryValue {
+pub(crate) fn reg_dword(name: &str, value: u32) -> RegistryValue {
     RegistryValue::new(name.to_owned(), REG_DWORD, value.to_le_bytes().to_vec())
 }
 

@@ -53,8 +53,10 @@ pub(crate) fn install_guest_callback_continuation_frame(
     )
 }
 
-/// Set up a Win64 frame + args for a guest `FONTENUMPROC` callback.
+/// Set up a Win64 frame + args for one callback of the enumeration `id`.
 ///
+/// A `MONITORENUMPROC` takes its arguments in the order of a WndProc. The
+/// others are packed for a `FONTENUMPROC`:
 /// The enumeration callback ABI is `(lpelfe, lpntme, FontType, lParam)` in
 /// RCX/RDX/R8/R9 — the `lpntme` pointer must cross RDX in full 64 bits, which
 /// the WndProc bridge (RDX = 32-bit message) cannot. The request packs the
@@ -68,9 +70,18 @@ pub(crate) fn install_guest_callback_continuation_frame(
 pub(crate) fn install_guest_enum_callback_frame(
     engine: &mut dyn CpuEngine,
     request: &GuestCallbackRequest,
+    id: u64,
     trampoline: u64,
     dispatch_rsp: u64,
 ) -> Result<()> {
+    if wie_winapi::port::walks_displays(id) {
+        return install_guest_callback_continuation_frame(
+            engine,
+            request,
+            trampoline,
+            dispatch_rsp,
+        );
+    }
     write_callback_frame(
         engine,
         trampoline,
@@ -195,10 +206,11 @@ pub(crate) fn create_window_return_value(lresult: u64, outer_return: OuterReturn
         OuterReturn::Fixed(value) | OuterReturn::Showing { result: value, .. } => value,
         OuterReturn::Destroying(_) | OuterReturn::MovedThenShow { .. } => 1,
         OuterReturn::FileOk(_) => wie_winapi::port::file_dialog_show_result(lresult),
-        // The last two always owe a follow-up, so they complete no API.
-        OuterReturn::Passthrough | OuterReturn::FrameQuery(_) | OuterReturn::HitTest { .. } => {
-            lresult
-        }
+        // The last three complete no API: two owe a follow-up, one starts over.
+        OuterReturn::Passthrough
+        | OuterReturn::FrameQuery(_)
+        | OuterReturn::HitTest { .. }
+        | OuterReturn::CallAgain { .. } => lresult,
     }
 }
 
@@ -213,6 +225,16 @@ pub(crate) fn finish_guest_callback(
     let lresult = engine
         .read_rax()
         .context("failed to read LRESULT from guest callback")?;
+    if let OuterReturn::CallAgain { api, arguments } = outer_return {
+        engine.write_rsp(dispatch_rsp)?;
+        let [rcx, rdx, r8, r9] = arguments;
+        engine.write_rcx(rcx)?;
+        engine.write_rdx(rdx)?;
+        engine.write_r8(r8)?;
+        engine.write_r9(r9)?;
+        engine.write_rip(api)?;
+        return Ok((lresult, api));
+    }
     let return_value = create_window_return_value(lresult, outer_return);
 
     engine
@@ -228,10 +250,13 @@ pub(crate) fn finish_guest_callback(
 
 #[cfg(test)]
 mod tests {
-    use super::{create_window_return_value, install_guest_callback_continuation_frame};
+    use super::{
+        create_window_return_value, install_guest_callback_continuation_frame,
+        install_guest_enum_callback_frame,
+    };
     use std::collections::HashMap;
     use wie_cpu::{CpuEngine, CpuError, RwxPerms};
-    use wie_winapi::port::OuterReturn;
+    use wie_winapi::port::{GuestCallbackRequest, OuterReturn};
 
     /// `WM_CREATE` (winuser.h) — the wie-winapi alias is crate-private, so the
     /// runtime tests name the message themselves.
@@ -319,6 +344,29 @@ mod tests {
         assert_eq!(engine.rdx, u64::from(WM_CREATE), "message");
         assert_eq!(engine.r8, 0, "wParam");
         assert_eq!(engine.r9, CS_VA, "lParam");
+    }
+
+    /// The pointer a `MONITORENUMPROC` takes in R8 arrives whole, and a
+    /// `FONTENUMPROC` keeps its own order.
+    #[test]
+    fn a_display_walk_and_a_font_enumeration_order_their_arguments() {
+        let request = GuestCallbackRequest {
+            callback_address: WNDPROC,
+            window_handle: 1,
+            message: 2,
+            word_parameter: 0x4_0000_0003,
+            long_parameter: 4,
+            unicode: true,
+            outer_return: OuterReturn::Passthrough,
+        };
+        let arguments = |id| {
+            let mut engine = FrameEngine::default();
+            install_guest_enum_callback_frame(&mut engine, &request, id, TRAMPOLINE, DISPATCH_RSP)
+                .expect("frame install");
+            [engine.rcx, engine.rdx, engine.r8, engine.r9]
+        };
+        assert_eq!(arguments(1 << 62), [1, 2, 0x4_0000_0003, 4]);
+        assert_eq!(arguments(1), [1, 0x4_0000_0003, 2, 4]);
     }
 
     /// Minimal `CpuEngine` recording guest memory and the frame registers.

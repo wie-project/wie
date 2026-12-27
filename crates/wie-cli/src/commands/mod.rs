@@ -3,6 +3,8 @@
 mod apps;
 mod dlls;
 mod inspect;
+#[cfg(target_os = "macos")]
+mod launcher;
 mod run;
 mod snapshot;
 mod trace;

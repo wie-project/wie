@@ -84,11 +84,8 @@ pub fn parse_menus(image: &[u8], sections: &[PeSectionMap]) -> Vec<MenuTemplate>
 /// option carries `MF_END` (0x80) is the last of its level. Entries are NOT
 /// DWORD-aligned in this format (unlike dialog items): each entry starts
 /// immediately after the previous string's terminator.
-pub(crate) fn parse_menu_template(
-    template_id: u16,
-    lang: u16,
-    bytes: &[u8],
-) -> Option<MenuTemplate> {
+#[must_use]
+pub fn parse_menu_template(template_id: u16, lang: u16, bytes: &[u8]) -> Option<MenuTemplate> {
     // `windres` prefixes the entry list with a zero version/header DWORD.
     let header = u32::from(read_u16_at(bytes, 0)?) | (u32::from(read_u16_at(bytes, 2)?) << 16);
     let mut pos = if header == 0 { 4 } else { 0 };

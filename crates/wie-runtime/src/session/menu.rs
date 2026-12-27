@@ -7,7 +7,8 @@ use wie_winapi::port::{MenuEntry, MenuRecord};
 /// One node of the guest window's menu tree, as mirrored into the macOS bar.
 ///
 /// A leaf item (`MF_STRING`) has empty `children`; a popup item (`MF_POPUP`)
-/// carries its submenu handle in `id` and its submenu's items in `children`;
+/// sets `popup`, carries its submenu handle in `id` and its submenu's items in
+/// `children` (none for a menu the guest fills when it opens);
 /// a separator (`MF_SEPARATOR`) sets `separator` and carries no other state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuNode {
@@ -22,6 +23,8 @@ pub struct MenuNode {
     pub checked: bool,
     /// `MF_SEPARATOR` — the bar renders a separator line instead of a leaf.
     pub separator: bool,
+    /// `MF_POPUP` — opens a submenu, which may still be empty.
+    pub popup: bool,
     /// The raw Windows-style shortcut suffix split off `title` at its first
     /// tab (e.g. `"Ctrl+N"`, `"Del"`, `"F5"`); `None` when the item has none.
     ///
@@ -85,6 +88,7 @@ pub(super) fn build_menu_tree(menus: &[MenuRecord], menu_handle: u64) -> Vec<Men
                     enabled: *enabled,
                     checked: *checked,
                     separator: false,
+                    popup: false,
                     accelerator,
                     children: Vec::new(),
                 }
@@ -99,6 +103,7 @@ pub(super) fn build_menu_tree(menus: &[MenuRecord], menu_handle: u64) -> Vec<Men
                     enabled: true,
                     checked: false,
                     separator: false,
+                    popup: true,
                     // macOS top-level menus render no key equivalent, so the
                     // suffix (if any) is stripped from the title and dropped.
                     accelerator: None,
@@ -111,6 +116,7 @@ pub(super) fn build_menu_tree(menus: &[MenuRecord], menu_handle: u64) -> Vec<Men
                 enabled: true,
                 checked: false,
                 separator: true,
+                popup: false,
                 accelerator: None,
                 children: Vec::new(),
             },

@@ -1466,6 +1466,7 @@ impl QuantumHooks for WorkerHooks {
             crate::guest_callback::install_guest_enum_callback_frame(
                 core.engine(),
                 &next_request,
+                id,
                 trampoline,
                 pending.dispatch_rsp,
             )?;

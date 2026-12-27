@@ -5,19 +5,15 @@
 //! `wie run` presents a guest app in macOS chrome instead of a Windows shell,
 //! so this module carries that identity across the same way:
 //!
-//! * **window title** — [`GuiIdentity::title_for`] prefixes the guest's
-//!   own caption with the extracted name (`DOOM Retro — <caption>`), because
-//!   the caption is the guest's document/window text and dropping it would
-//!   lose information the guest deliberately published;
+//! * **menu bar** — the app menu carries the extracted name (`app/chrome.rs`);
+//! * **window title** — the guest's own caption, or the name for a window
+//!   without one ([`GuiIdentity::title_for`]);
 //! * **Dock tile** — [`GuiIdentity::apply_dock_icon`] hands the decoded icon to
 //!   `-[NSApplication setApplicationIconImage:]`, the AppKit API for that
 //!   chrome. It works for an unbundled CLI: the process has a Dock tile (winit
 //!   runs a Regular-policy application), and the call replaces that tile's
-//!   image for the lifetime of the process. Nothing is persisted — there is no
-//!   bundle to write to — and the **menu-bar application name is not
-//!   controllable**: AppKit takes it from `CFBundleName`/the process name, and
-//!   `NSProcessInfo` has no setter. Renaming the first main-menu item is the
-//!   only lever and it belongs to `muda`, not here.
+//!   image for the lifetime of the process. Nothing is persisted: there is no
+//!   bundle to write to.
 //!
 //! `wie-pe` does the resource reading and DIB decoding. A PNG-compressed icon
 //! payload arrives still compressed and [`decode_png`] expands it here, in the
@@ -82,15 +78,16 @@ impl GuiIdentity {
         }
     }
 
-    /// The native title for a guest top-level window.
-    ///
-    /// The extracted name prefixes the guest caption — `DOOM Retro — <caption>`
-    /// — so the binary's identity is visible without hiding what the guest
-    /// wrote there. A caption that already contains the name (case-insensitive)
-    /// is left alone, which avoids `DOOM Retro — DOOM Retro` for apps that set
-    /// their own name as the title; an empty caption yields the name alone.
+    /// The native title for a guest top-level window: what the guest wrote, or
+    /// the name when it wrote nothing. The menu bar shows the name anyway.
     pub fn title_for(&self, guest_caption: &str) -> String {
-        window_title(&self.name, guest_caption)
+        let caption = guest_caption.trim();
+        if caption.is_empty() {
+            self.name.trim()
+        } else {
+            caption
+        }
+        .to_owned()
     }
 
     /// Set the Dock tile image from the executable's icon.
@@ -172,28 +169,16 @@ impl GuiIdentity {
     }
 }
 
-/// The title rule for a guest window: see [`GuiIdentity::title_for`].
-#[must_use]
-pub fn window_title(app_name: &str, guest_caption: &str) -> String {
-    let name = app_name.trim();
-    let caption = guest_caption.trim();
-    if name.is_empty() {
-        return caption.to_owned();
-    }
-    if caption.is_empty() {
-        return name.to_owned();
-    }
-    if caption.to_lowercase().contains(&name.to_lowercase()) {
-        return caption.to_owned();
-    }
-    format!("{name} — {caption}")
-}
-
 /// An `NSImage` built from the decoded icon, with its backing rep kept so the
 /// pixels can be probed (the tests and the read-back in `apply_dock_icon`).
 struct DockIcon {
     image: Retained<NSImage>,
     rep: Retained<NSBitmapImageRep>,
+}
+
+/// `image` for AppKit, one pixel to a point.
+pub(crate) fn ns_image(image: &RgbaImage) -> Option<Retained<NSImage>> {
+    dock_icon(image).map(|icon| icon.image)
 }
 
 /// Build an `NSImage` from non-premultiplied RGBA8 pixels.
@@ -265,6 +250,28 @@ fn icon_geometry(image: &NSImage) -> Option<(f64, f64, isize, isize)> {
     Some((size.width, size.height, wide, high))
 }
 
+/// `image` as an icon file for Finder: one picture of 256 pixels, the size
+/// Windows icons stop at.
+pub(crate) fn icns(image: &RgbaImage) -> Option<Vec<u8>> {
+    const SIDE: u32 = 256;
+    let image = super::cursor::resized(image, SIDE, SIDE);
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, SIDE, SIDE);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(&image.pixels).ok()?;
+    writer.finish().ok()?;
+    // Two nested headers: a tag, and a length that counts the header itself.
+    let picture = u32::try_from(png.len()).ok()?.checked_add(8)?;
+    let mut file = b"icns".to_vec();
+    file.extend(picture.checked_add(8)?.to_be_bytes());
+    file.extend(b"ic08");
+    file.extend(picture.to_be_bytes());
+    file.append(&mut png);
+    Some(file)
+}
+
 /// Decode a PNG stream to non-premultiplied RGBA8.
 ///
 /// `EXPAND` turns palette and sub-byte grayscale images into plain RGB(A)
@@ -272,7 +279,7 @@ fn icon_geometry(image: &NSImage) -> Option<(f64, f64, isize, isize)> {
 /// types are widened here — so the caller always gets the one layout AppKit's
 /// `NSBitmapImageRep` is told to expect.
 #[must_use]
-fn decode_png(bytes: &[u8]) -> Option<RgbaImage> {
+pub(crate) fn decode_png(bytes: &[u8]) -> Option<RgbaImage> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
@@ -350,25 +357,30 @@ mod tests {
     }
 
     #[test]
-    fn window_title_prefixes_the_guest_caption() {
+    fn appkit_reads_the_icon_file() {
+        let red = RgbaImage {
+            width: 32,
+            height: 32,
+            pixels: [255, 0, 0, 255].repeat(32 * 32),
+        };
+        let file = icns(&red).expect("an icon file");
+        let data = objc2_foundation::NSData::with_bytes(&file);
+        let image = NSImage::initWithData(NSImage::alloc(), &data).expect("a picture");
         assert_eq!(
-            window_title("DOOM Retro", "Doom Retro - E1M1"),
-            "Doom Retro - E1M1",
-            "a caption that already names the app is left alone"
+            icon_geometry(&image).map(|(_, _, wide, high)| (wide, high)),
+            Some((256, 256))
         );
-        assert_eq!(
-            window_title("ReactOS Notepad", "Untitled - Notepad"),
-            "ReactOS Notepad — Untitled - Notepad"
-        );
-        assert_eq!(window_title("DOOM Retro", ""), "DOOM Retro");
-        assert_eq!(window_title("DOOM Retro", "   "), "DOOM Retro");
-        assert_eq!(window_title("", "Untitled"), "Untitled");
-        assert_eq!(window_title("  ", ""), "");
-        assert_eq!(
-            window_title("Editor", "editor — README.txt"),
-            "editor — README.txt",
-            "the name match is case-insensitive"
-        );
+    }
+
+    #[test]
+    fn a_window_without_a_caption_shows_the_name() {
+        let identity = GuiIdentity {
+            name: "Notepad".to_owned(),
+            name_source: NameSource::ExeStem,
+            icon: None,
+        };
+        assert_eq!(identity.title_for("a.txt - Notepad"), "a.txt - Notepad");
+        assert_eq!(identity.title_for("  "), "Notepad");
     }
 
     #[test]
@@ -448,7 +460,7 @@ mod tests {
         assert_eq!(identity.name, "ReactOS Notepad");
         assert_eq!(
             identity.title_for("Untitled - Notepad"),
-            "ReactOS Notepad — Untitled - Notepad"
+            "Untitled - Notepad"
         );
         let icon = identity.icon.as_ref().expect("a DIB icon");
         assert_eq!((icon.width, icon.height), (48, 48));

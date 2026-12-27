@@ -313,11 +313,13 @@ pub mod dragdrop;
 pub mod draw;
 mod enum_caret;
 pub(crate) use enum_caret::continue_window_enumeration;
+pub mod icons;
 pub mod input;
 pub mod lang;
 pub mod menu;
 pub mod message;
 pub mod misc;
+pub mod popup_menu;
 pub mod raw_input;
 pub mod rect;
 pub mod scancodes;
@@ -337,6 +339,8 @@ pub use lang::*;
 pub use menu::*;
 pub use message::*;
 pub use misc::*;
+pub(crate) use popup_menu::call_window_then_again;
+pub use popup_menu::{handle_track_popup_menu, handle_track_popup_menu_ex};
 pub use raw_input::*;
 pub use rect::*;
 pub use stubs::*;
@@ -382,6 +386,8 @@ pub(crate) const GWLP_WNDPROC: i64 = -4;
 
 /// `GWLP_HWNDPARENT` (-8) — the owner of a top-level window.
 pub(crate) const GWLP_HWNDPARENT: u64 = 0xFFFF_FFF8;
+/// The same index as [`window_long_ptr_index`] stores it.
+pub(crate) const GWLP_HWNDPARENT_INDEX: i64 = -8;
 
 /// `GWL_STYLE` (-16) — `Get/SetWindowLong( Ptr )` index of the window style.
 pub(crate) const GWL_STYLE: i64 = -16;
@@ -397,15 +403,24 @@ pub(crate) const GWL_EXSTYLE: i64 = -20;
 /// `WS_CAPTION` / `WS_THICKFRAME` answer, so the guest's style is reduced to
 /// them here — the one place that knows the bit values — and the CLI never
 /// needs a winuser.h constant of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FrameStyle {
     /// The guest wants a title bar (`WS_CAPTION`).
     pub decorated: bool,
     /// The guest wants a resize border (`WS_THICKFRAME`).
     pub resizable: bool,
+    /// The guest wants a title bar and draws it itself, in its client area.
+    pub own_caption: bool,
 }
 
 impl FrameStyle {
+    /// Whether this is a window of its own, with a title bar somebody draws,
+    /// and not a menu, a tooltip or a fullscreen surface.
+    #[must_use]
+    pub fn is_titled(self) -> bool {
+        self.decorated || self.own_caption
+    }
+
     /// Reduce a guest window style (the `GWL_STYLE` value) to the two frame
     /// decisions the host can act on.
     #[must_use]
@@ -413,6 +428,7 @@ impl FrameStyle {
         Self {
             decorated: style & WS_CAPTION != 0,
             resizable: style & WS_THICKFRAME != 0,
+            own_caption: false,
         }
     }
 }
@@ -1064,6 +1080,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "enumwindows",
     "findwindowa",
     "findwindoww",
+    "flashwindow",
     "flashwindowex",
     "getancestor",
     "getawarenessfromdpiawarenesscontext",
@@ -1266,6 +1283,9 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setscrollrange",
     "setwindowshookexa",
     "showownedpopups",
+    "countclipboardformats",
+    "getclipboardowner",
+    "getopenclipboardwindow",
 ];
 
 /// Soft dispatch for USER32 exports beyond the dense table (enumeration,
@@ -1280,8 +1300,6 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         return part;
     }
     let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
-        "addclipboardformatlistener" => stubs::handle_add_clipboard_format_listener,
-
         "aredpiawarenesscontextsequal" => stubs::handle_are_dpi_awareness_contexts_equal,
 
         "attachthreadinput" => stubs::handle_attach_thread_input,
@@ -1296,7 +1314,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "copyimage" => stubs::handle_copy_image,
 
-        "createiconfromresource" => stubs::handle_create_icon_from_resource,
+        "createiconfromresource" => icons::handle_create_icon_from_resource,
 
         "createdesktopa" | "createdesktopw" => stubs::handle_create_desktop,
 
@@ -1310,13 +1328,13 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "setthreaddesktop" => stubs::handle_set_thread_desktop,
 
-        "createiconindirect" => stubs::handle_create_icon_indirect,
+        "createiconindirect" => icons::handle_create_icon_indirect,
 
         "dialogboxindirectparama" => dialog::handle_dialog_box_indirect_param_a,
 
         "dialogboxindirectparamw" => dialog::handle_dialog_box_indirect_param_w,
 
-        "destroycursor" => stubs::handle_destroy_cursor,
+        "destroycursor" => icons::handle_destroy_icon,
 
         "drawedge" => draw::handle_draw_edge,
 
@@ -1326,7 +1344,8 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "enumdisplaysettingsw" => stubs::handle_enum_display_settings_w,
 
-        "flashwindowex" => stubs::handle_flash_window_ex,
+        "flashwindow" => crate::desktop::handle_flash_window,
+        "flashwindowex" => crate::desktop::handle_flash_window_ex,
 
         "getancestor" => window::handle_get_ancestor,
 
@@ -1343,8 +1362,6 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "realgetwindowclassw" => {
             |ctx| window::handle_get_class_name(ctx, "RealGetWindowClassW", true)
         }
-
-        "getclipboardsequencenumber" => stubs::handle_get_clipboard_sequence_number,
 
         "getdoubleclicktime" => stubs::handle_get_double_click_time,
 
@@ -1448,8 +1465,6 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "registersuspendresumenotification" => stubs::handle_register_suspend_resume_notification,
 
-        "removeclipboardformatlistener" => stubs::handle_remove_clipboard_format_listener,
-
         "removepropa" => stubs::handle_remove_prop_a,
 
         "removepropw" => stubs::handle_remove_prop_w,
@@ -1499,13 +1514,13 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "tounicode" => input::handle_to_unicode,
         "toascii" => input::handle_to_ascii,
-        "createcursor" => input::handle_create_cursor,
+        "createcursor" => icons::handle_create_cursor,
         // No window hangs, and nobody else watches the clipboard.
         "ishungappwindow" | "setclipboardviewer" | "changeclipboardchain" => {
             input::handle_answer_zero
         }
 
-        "trackpopupmenuex" => menu::handle_track_popup_menu_ex,
+        "trackpopupmenuex" => popup_menu::handle_track_popup_menu_ex,
 
         "unionrect" => rect::handle_union_rect,
 
@@ -1534,7 +1549,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "closetouchinputhandle" => stubs::handle_close_touch_input_handle,
 
-        "copyicon" => stubs::handle_copy_icon,
+        "copyicon" => icons::handle_copy_icon,
 
         "displayconfiggetdeviceinfo" => stubs::handle_display_config_get_device_info,
 
@@ -1586,7 +1601,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "mapvirtualkeyexw" => stubs::handle_map_virtual_key_ex_w,
 
-        "messagebeep" => stubs::handle_message_beep,
+        "messagebeep" => crate::desktop::handle_message_beep,
 
         "notifywinevent" => stubs::handle_notify_win_event,
 
@@ -1624,7 +1639,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "windowfrompoint" => stubs::handle_window_from_point,
 
         // The icon pictures themselves are not kept, as for the older form.
-        "createiconfromresourceex" => stubs::handle_create_icon_from_resource,
+        "createiconfromresourceex" => icons::handle_create_icon_from_resource,
 
         // Both spellings of a class value share one table.
         "getclasslongw" => window::handle_get_class_long_ptr_w,

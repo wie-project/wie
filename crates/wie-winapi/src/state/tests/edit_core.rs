@@ -166,6 +166,22 @@ fn test_edit_wm_char_inserts_at_caret() {
 }
 
 #[test]
+fn test_edit_wm_char_joins_the_halves_of_an_emoji() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let (_, edit) = push_edit_pair(&mut state);
+    let changed = "\u{1F600}".encode_utf16().map(|unit| {
+        let wparam = u64::from(unit);
+        let char_message = crate::user32::WM_CHAR;
+        let (engine, state) = (&mut engine, &mut state);
+        crate::user32::controls::dispatch_control_proc(engine, state, edit, char_message, wparam, 0)
+            .is_err()
+    });
+    assert_eq!(changed.collect::<Vec<_>>(), [false, true]);
+    assert_eq!(control_text(&state, edit), "\u{1F600}hello");
+}
+
+#[test]
 fn test_edit_char_replaces_selection_and_delivers_en_change() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();

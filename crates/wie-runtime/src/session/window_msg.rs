@@ -45,4 +45,40 @@ impl GuestHandle {
             );
         }
     }
+
+    /// Post what the input method did as a `WM_IME_COMPOSITION`.
+    pub fn post_composition(&self, hwnd: u64, composition: wie_winapi::port::Composition) {
+        let message = wie_winapi::port::WinMsg::WM_IME_COMPOSITION.as_u32();
+        let text = self.present_channel.announce_composition(composition);
+        self.post_message(hwnd, message, 0, text);
+    }
+
+    /// Tell the guest's windows that the host went light or dark
+    /// ([`wie_winapi::port::set_host_dark`]).
+    pub fn post_colors_changed(&self) {
+        let message = wie_winapi::port::WinMsg::WM_SETTINGCHANGE.as_u32();
+        for (hwnd, ..) in self.visible_top_levels() {
+            self.post_message(hwnd, message, wie_winapi::port::HOST_COLORS_WPARAM, 0);
+        }
+    }
+
+    /// Tell the guest about the displays the Mac has now.
+    pub fn set_displays(&self, display: wie_winapi::port::DisplayMetrics) {
+        if let Ok(mut state) = self.state.lock() {
+            state.set_display_metrics(display);
+        }
+        let message = wie_winapi::port::WinMsg::WM_DISPLAYCHANGE.as_u32();
+        let half = |side: i32| u64::from(side as u16);
+        let size = half(display.width) | half(display.height) << 16;
+        for (hwnd, ..) in self.guest_top_level_windows() {
+            self.post_message(hwnd, message, 32, size);
+        }
+    }
+
+    /// Whether a thread still has `(message, wparam)` in its queue. After a mark posted behind other messages is gone, those were dispatched.
+    #[must_use]
+    pub fn is_queued(&self, message: u32, wparam: u64) -> bool {
+        let queue = self.queue.lock();
+        queue.is_ok_and(|queue| queue.queues.holds(message, wparam))
+    }
 }

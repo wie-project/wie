@@ -5,30 +5,26 @@
 //! `IVectorView<HSTRING>` and the rest all reach [`dispatch_vector_slot`] and
 //! differ only in the [`Value`](super::Value)s their payload holds.
 //!
-//! # `First` is not implemented, on purpose
+//! # There is no `IIterable<T>`
 //!
-//! `IIterable<T>::First` (slot 6) returns an `IIterator<T>`, and WIE has no
-//! iterator object: it would need a cursor that `MoveNext`/`GetCurrent` walk,
-//! and a partially-correct `IIterator` that reports a stale current item is
-//! worse for a caller than an honest `E_NOTIMPL`. Guests iterate with
-//! `get_Size` + `GetAt` — the pair every host-side caller in this crate uses
-//! too — and `GetMany` covers the bulk case.
+//! It is an interface of its own, through `QueryInterface`, and its `First`
+//! returns an `IIterator<T>` that WIE does not have. Guests iterate with
+//! `get_Size` + `GetAt`, and `GetMany` covers the bulk case.
 
 use anyhow::Result;
 
-use crate::guest_memory::write_u32;
+use crate::guest_memory::{write_u8, write_u32, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
 
-use super::services::{arg, arg_u32, write_bool_out, write_u32_out, write_u64_out};
+use super::services::{arg, arg_u32, write_bool_out, write_u32_out};
 use super::{
-    E_BOUNDS, E_NOINTERFACE, E_NOTIMPL, E_POINTER, Payload, Value, bounds_check, inspectable_slot,
-    read_hstring, write_hstring_out,
+    E_BOUNDS, E_NOINTERFACE, E_NOTIMPL, E_POINTER, Payload, S_OK, Value, bounds_check,
+    inspectable_slot, read_hstring, write_hstring_out,
 };
 
 // ── IVectorView<T> ─────────────────────────────────────────────────────
 
-/// `IVectorView<T>`: 6 `First`, 7 `GetAt`, 8 `get_Size`, 9 `IndexOf`,
-/// 10 `GetMany`.
+/// `IVectorView<T>`: 6 `GetAt`, 7 `get_Size`, 8 `IndexOf`, 9 `GetMany`.
 pub(crate) fn dispatch_vector_slot(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
@@ -41,24 +37,24 @@ pub(crate) fn dispatch_vector_slot(
         return ctx.finish(E_NOINTERFACE);
     };
     match slot {
-        6 => ctx.finish(E_NOTIMPL),
-        // 7: GetAt(UINT32 index, T *item).
-        7 => {
+        // 6: GetAt(UINT32 index, T *item).
+        6 => {
             let index = arg_u32(ctx, 1)?;
             let out = arg(ctx, 2)?;
             if let Some(code) = bounds_check(index, size) {
                 return ctx.finish(code);
             }
             let value = vector_item(ctx, this, index).unwrap_or(Value::Empty);
-            write_value_out(ctx, out, &value)
+            let code = store_value(ctx, out, &value)?;
+            ctx.finish(code)
         }
-        // 8: get_Size(UINT32 *out).
-        8 => {
+        // 7: get_Size(UINT32 *out).
+        7 => {
             let out_arg = arg(ctx, 1)?;
             write_u32_out(ctx, out_arg, u32::try_from(size).unwrap_or(u32::MAX))
         }
-        // 9: IndexOf(T value, UINT32 *index, BOOLEAN *found).
-        9 => {
+        // 8: IndexOf(T value, UINT32 *index, BOOLEAN *found).
+        8 => {
             let wanted = read_element_argument(ctx)?;
             let index_out = arg(ctx, 2)?;
             let found_out = arg(ctx, 3)?;
@@ -72,22 +68,26 @@ pub(crate) fn dispatch_vector_slot(
             }
             write_bool_out(ctx, found_out, position.is_some())
         }
-        // 10: GetMany(UINT32 start, T *items, UINT32 capacity, UINT32 *written).
-        10 => {
+        // 9: GetMany(UINT32 start, UINT32 capacity, T *items, UINT32 *written).
+        9 => {
             let start = usize::try_from(arg_u32(ctx, 1)?).unwrap_or(0);
-            let buffer = arg(ctx, 2)?;
-            let capacity = usize::try_from(arg_u32(ctx, 3)?).unwrap_or(0);
+            let capacity = usize::try_from(arg_u32(ctx, 2)?).unwrap_or(0);
+            let buffer = arg(ctx, 3)?;
             let written_out = arg(ctx, 4)?;
             if buffer == 0 {
                 return ctx.finish(E_POINTER);
             }
             let count = size.saturating_sub(start).min(capacity);
+            let mut slot_va = buffer;
             for offset in 0..count {
                 let source = start.saturating_add(offset);
                 let value = vector_item(ctx, this, u32::try_from(source).unwrap_or(u32::MAX))
                     .unwrap_or(Value::Empty);
-                let slot_va = buffer.saturating_add(u64::try_from(offset).unwrap_or(0) * 8);
-                write_value_out(ctx, slot_va, &value)?;
+                let code = store_value(ctx, slot_va, &value)?;
+                if code != S_OK {
+                    return ctx.finish(code);
+                }
+                slot_va = slot_va.saturating_add(element_size(&value));
             }
             write_u32_out(ctx, written_out, u32::try_from(count).unwrap_or(u32::MAX))
         }
@@ -122,8 +122,7 @@ fn vector_position(ctx: &mut HandlerContext<'_>, this: u64, wanted: &Value) -> O
 
 // ── IMapView<K, V> ─────────────────────────────────────────────────────
 
-/// `IMapView<K, V>`: 6 `First`, 7 `Lookup`, 8 `get_Size`, 9 `HasKey`,
-/// 10 `Split`.
+/// `IMapView<K, V>`: 6 `Lookup`, 7 `get_Size`, 8 `HasKey`, 9 `Split`.
 pub(crate) fn dispatch_map_slot(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
@@ -136,24 +135,26 @@ pub(crate) fn dispatch_map_slot(
         return ctx.finish(E_NOINTERFACE);
     };
     match slot {
-        6 | 10 => ctx.finish(E_NOTIMPL),
-        // 7: Lookup(K key, V *out) — `E_BOUNDS` for a missing key, which is
+        // 6: Lookup(K key, V *out) — `E_BOUNDS` for a missing key, which is
         // what a map's `Lookup` reports.
-        7 => {
+        6 => {
             let key = read_element_argument(ctx)?;
             let out = arg(ctx, 2)?;
             match map_lookup(ctx, this, &key) {
-                Some(value) => write_value_out(ctx, out, &value),
+                Some(value) => {
+                    let code = store_value(ctx, out, &value)?;
+                    ctx.finish(code)
+                }
                 None => ctx.finish(E_BOUNDS),
             }
         }
-        // 8: get_Size(UINT32 *out).
-        8 => {
+        // 7: get_Size(UINT32 *out).
+        7 => {
             let out_arg = arg(ctx, 1)?;
             write_u32_out(ctx, out_arg, u32::try_from(size).unwrap_or(u32::MAX))
         }
-        // 9: HasKey(K key, BOOLEAN *out).
-        9 => {
+        // 8: HasKey(K key, BOOLEAN *out).
+        8 => {
             let key = read_element_argument(ctx)?;
             let out = arg(ctx, 2)?;
             let present = map_lookup(ctx, this, &key).is_some();
@@ -184,40 +185,43 @@ fn map_lookup(ctx: &mut HandlerContext<'_>, this: u64, key: &Value) -> Option<Va
 
 // ── Element marshalling ────────────────────────────────────────────────
 
-/// Marshal one [`Value`] into a guest element slot.
-///
-/// An element is 8 bytes: a scalar by bits, an object by address, and a string
-/// as an `HSTRING` handle — which is what `IVectorView<HSTRING>::GetAt`
-/// stores.
-pub(crate) fn write_value_out(
-    ctx: &mut HandlerContext<'_>,
-    out: u64,
-    value: &Value,
-) -> Result<WinApiHandlerResult> {
-    if out == 0 {
-        return ctx.finish(E_POINTER);
-    }
+/// Bytes one element takes in a guest array.
+fn element_size(value: &Value) -> u64 {
     match value {
-        Value::Str(text) => {
-            let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, text)?;
-            ctx.finish(code)
-        }
-        Value::Object(object) => write_u64_out(ctx, out, *object),
-        Value::Bool(flag) => write_bool_out(ctx, out, *flag),
-        Value::I32(number) => write_u32_out(ctx, out, u32::from_le_bytes(number.to_le_bytes())),
-        Value::U32(number) => write_u32_out(ctx, out, *number),
-        Value::U64(number) => write_u64_out(ctx, out, *number),
-        Value::F64(number) => write_u64_out(ctx, out, number.to_bits()),
+        Value::Bool(_) => 1,
+        Value::I32(_) | Value::U32(_) => 4,
+        _ => 8,
+    }
+}
+
+/// Marshal one [`Value`] into a guest element slot, and answer the `HRESULT`.
+///
+/// A scalar goes by its bits, an object by address, and a string as an `HSTRING`
+/// handle — which is what `IVectorView<HSTRING>::GetAt` stores. The caller
+/// completes the call: `GetMany` stores several.
+fn store_value(ctx: &mut HandlerContext<'_>, out: u64, value: &Value) -> Result<u64> {
+    if out == 0 {
+        return Ok(E_POINTER);
+    }
+    let engine = &mut *ctx.engine;
+    match value {
+        Value::Str(text) => return write_hstring_out(engine, ctx.state, out, text),
+        Value::Object(number) | Value::U64(number) => write_u64(engine, out, *number)?,
+        Value::Bool(flag) => write_u8(engine, out, u8::from(*flag))?,
+        Value::I32(number) => write_u32(engine, out, u32::from_le_bytes(number.to_le_bytes()))?,
+        Value::U32(number) => write_u32(engine, out, *number)?,
+        Value::F64(number) => write_u64(engine, out, number.to_bits())?,
         // `Value::Empty` never appears as a collection element: an absent item
         // is `E_BOUNDS` from `GetAt`, not a stored empty value.
-        Value::Empty => ctx.finish(E_NOTIMPL),
+        Value::Empty => return Ok(E_NOTIMPL),
     }
+    Ok(S_OK)
 }
 
 /// The comparison value an `IndexOf`/`Lookup`/`HasKey` argument names.
 ///
 /// A guest passes an element of the interface's own type, so the encoding
-/// follows the same three cases as [`write_value_out`] read backwards: an
+/// follows the same three cases as [`store_value`] read backwards: an
 /// `HSTRING` for a string map, an object pointer for an object collection, and
 /// a raw scalar otherwise. WIE tells them apart by what it already knows about
 /// the address — a live host object is an object, everything else is a scalar

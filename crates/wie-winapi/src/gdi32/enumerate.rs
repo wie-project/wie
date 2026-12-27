@@ -458,6 +458,10 @@ pub fn advance_enumeration(
     if let Some(next) = crate::dinput::advance_enumeration(engine, state, enumeration_id)? {
         return Ok(Some(next));
     }
+    if let Some(next) = crate::user32::display::advance_enumeration(engine, state, enumeration_id)?
+    {
+        return Ok(Some(next));
+    }
     let mut enums = ENUMERATIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

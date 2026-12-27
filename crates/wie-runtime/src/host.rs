@@ -51,13 +51,15 @@
 // pass-through: the CLI named it as `wie_winapi::…`, it now names it as
 // `wie_runtime::host::…`.
 pub use wie_winapi::port::{
-    Dimension, DisplayMetrics, FileDialogFilter, FileDialogPick, FileDialogRequest, FrameStyle,
-    HOST_GEOMETRY_WPARAM, HostShow, Hwnd, IRect, ImageFile, MessageQueueIdlePolicy, RawInputPost,
-    RawMouseButton, RawMouseReport, SurfaceFrame, TaskDialogPick, TaskDialogRequest, VolumeConfig,
-    WakeCallback, WinMsg, bottle_root_from_env, drive_d_from_env, guest_path_to_host,
-    host_path_to_guest, is_legacy_keyboard_input_excluded, is_legacy_mouse_input_excluded,
-    is_winapi_implemented, owner_across_processes, post_raw_keyboard_event, post_raw_mouse_event,
-    seed_default_skeleton,
+    ClipItem, ClipKind, Composition, DesktopRequest, Dimension, DisplayMetrics, FileDialogFilter,
+    FileDialogPick, FileDialogRequest, FrameStyle, HOST_GEOMETRY_WPARAM, HostClipboard, HostShow,
+    Hwnd, IRect, Icon, ImageFile, MAX_OTHERS, MessageQueueIdlePolicy, Monitor, Progress,
+    RawInputPost, RawMouseButton, RawMouseReport, SurfaceFrame, TaskDialogPick, TaskDialogRequest,
+    TrayIcon, VolumeConfig, WakeCallback, WinMsg, WindowLook, bottle_root_from_env,
+    drive_d_from_env, guest_path_to_host, host_path_to_guest, host_scale,
+    is_legacy_keyboard_input_excluded, is_legacy_mouse_input_excluded, is_winapi_implemented,
+    owner_across_processes, post_raw_keyboard_event, post_raw_mouse_event, rect_of,
+    seed_default_skeleton, set_host_clipboard, set_host_dark,
 };
 
 // The process-wide GPU device and the guest render targets, published for the

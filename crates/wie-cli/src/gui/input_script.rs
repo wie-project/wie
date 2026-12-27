@@ -21,7 +21,7 @@
 //!   move <x> <y>                move the pointer
 //!   wheel <x> <y> <notches>     turn the wheel over (x, y); positive is up
 //!   resize <w> <h>              give the main window this logical client size
-//!   pick <host path or button>  answer the next native file panel or alert
+//!   pick <host path or button>  answer the next native file panel, alert or menu
 //!   winmove <x> <y>             move the main window to this logical position
 //!   restore                     bring the main window back from the Dock
 //!   menu <id>                   post WM_COMMAND with the item id (hex or decimal)
@@ -350,10 +350,7 @@ fn execute_real_steps(
                 handle.post_message(target, input::WM_CLOSE, 0, 0);
             }
             ScriptStep::Quit => {
-                #[cfg(target_os = "macos")]
-                drop(proxy.send_event(WieEvent::MenuEvent(muda::MenuEvent {
-                    id: muda::MenuId::new(super::menu_bar::QUIT_MENU_ID),
-                })));
+                drop(proxy.send_event(WieEvent::Quit));
             }
             ScriptStep::Click { x, y } => post_click(handle, *x, *y, false),
             ScriptStep::DoubleClick { x, y } => {
@@ -567,12 +564,11 @@ fn post_drag(handle: &GuestHandle, from: (u32, u32), to: (u32, u32)) {
 }
 
 /// Turn the wheel over client (x, y). Like the winit path: one message per
-/// notch to the focus window, with the pointer in screen coordinates.
+/// notch to the window there, with the pointer in screen coordinates.
 fn post_wheel(handle: &GuestHandle, x: u32, y: u32, notches: i16) {
-    let Some((under, ..)) = pointer_target(handle, x, y) else {
+    let Some((target, ..)) = pointer_target(handle, x, y) else {
         return;
     };
-    let target = handle.focus_window().unwrap_or(under);
     let (screen_x, screen_y) = screen_point(handle, x, y);
     let delta: i16 = if notches < 0 { -120 } else { 120 };
     for _ in 0..notches.unsigned_abs() {

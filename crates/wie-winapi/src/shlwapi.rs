@@ -101,32 +101,35 @@ pub fn handle_url_is_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
     url_is(ctx, true, "UrlIsW")
 }
 
-/// Handles `SHLWAPI.dll!PathIsURLA`.
-pub fn handle_path_is_url_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    path_is_url(ctx, false, "PathIsURLA")
-}
-/// Handles `SHLWAPI.dll!PathIsURLW`.
-pub fn handle_path_is_url_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    path_is_url(ctx, true, "PathIsURLW")
-}
-
-/// `BOOL PathIsURL(LPCTSTR pszPath)`.
-fn path_is_url(
-    ctx: &mut HandlerContext<'_>,
-    wide: bool,
-    api_name: &str,
-) -> Result<WinApiHandlerResult> {
-    let path_va = read_arg(ctx.engine, ArgReg::Rcx, api_name)?;
-    let path = String::from_utf16_lossy(&read_path(ctx.engine, path_va, wide, api_name)?);
-    ctx.finish(u64::from(url_answers(&path, 0)))
-}
-
 /// `BOOL UrlIs(LPCTSTR pszUrl, URLIS UrlIs)`.
 fn url_is(ctx: &mut HandlerContext<'_>, wide: bool, api_name: &str) -> Result<WinApiHandlerResult> {
     let url_va = read_arg(ctx.engine, ArgReg::Rcx, api_name)?;
     let question = read_arg(ctx.engine, ArgReg::Rdx, api_name)?;
     let url = String::from_utf16_lossy(&read_path(ctx.engine, url_va, wide, api_name)?);
     ctx.finish(u64::from(url_answers(&url, question & 0xffff_ffff)))
+}
+
+/// Handles `SHLWAPI.dll!PathIsURLA`.
+fn handle_path_is_url_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_url(ctx, false, "PathIsURLA")
+}
+/// Handles `SHLWAPI.dll!PathIsURLW`.
+fn handle_path_is_url_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_is_url(ctx, true, "PathIsURLW")
+}
+
+/// `BOOL PathIsURL(LPCTSTR pszPath)`; a NULL path is not one.
+fn path_is_url(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api_name: &str,
+) -> Result<WinApiHandlerResult> {
+    let path_va = read_arg(ctx.engine, ArgReg::Rcx, api_name)?;
+    if path_va == 0 {
+        return ctx.finish(0);
+    }
+    let path = String::from_utf16_lossy(&read_path(ctx.engine, path_va, wide, api_name)?);
+    ctx.finish(u64::from(url_answers(&path, 0)))
 }
 
 /// What `UrlIs` says of `url` for one `URLIS` value.

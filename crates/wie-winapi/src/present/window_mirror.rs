@@ -59,6 +59,8 @@ pub struct MirrorWindow {
     pub style: u32,
     /// The guest draws the caption itself, whatever `style` says.
     pub guest_frame: bool,
+    /// Another window owns it (a dialog, a palette).
+    pub owned: bool,
 }
 
 /// The mirrored window state + the pending host→guest keyboard writes.
