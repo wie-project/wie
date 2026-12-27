@@ -1272,7 +1272,91 @@ fn test_map_view_of_file_copies_bytes_into_guest_memory() {
     let _cleanup = std::fs::remove_file(&host);
 }
 
-/// The global-bottle policy, end to end at the handler level: a file op with
+/// `MapViewOfFileEx` is `MapViewOfFile` with a base hint WIE cannot honour: the
+/// bytes land in the same kind of guest region and the hint is ignored rather
+/// than refused.
+#[test]
+fn test_map_view_of_file_ex_ignores_the_base_hint() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    let host = std::env::temp_dir().join(format!("wie-mapviewex-unit-{}.txt", std::process::id()));
+    std::fs::write(&host, b"hint-ignored").expect("write host file");
+    let bottle =
+        std::env::temp_dir().join(format!("wie-mapviewex-unit-bottle-{}", std::process::id()));
+    std::fs::create_dir_all(bottle.join("drive_c")).expect("create bottle");
+    state.file_io.bottle_root = Some(bottle.clone());
+    state.file_io.volumes = VolumeConfig {
+        bottle_root: Some(bottle),
+        drive_d_root: None,
+    };
+    kernel32::mount_host_file(&mut state, r"C:\mappedex.txt", &host).expect("mount");
+
+    let name_va = 0x3000;
+    write_guest_utf16(&mut engine, name_va, r"C:\mappedex.txt");
+    write_regs(&mut engine, name_va, 0x8000_0000, 0, 0, STACK_TOP);
+    engine
+        .mem_write(STACK_TOP + 0x28, &3_u32.to_le_bytes())
+        .ok();
+    let file_handle = kernel32::handle_create_file_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreateFileW")
+    .return_value;
+
+    write_regs(&mut engine, file_handle, 0, 2, 0, STACK_TOP);
+    engine
+        .mem_write(STACK_TOP + 0x28, &0_u64.to_le_bytes())
+        .ok();
+    let mapping_handle = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreateFileMappingW")
+    .return_value;
+
+    // MapViewOfFileEx(mapping, FILE_MAP_READ=4, 0, 0, 0, address 0x40000000).
+    const BASE_HINT: u64 = 0x4000_0000;
+    write_regs(&mut engine, mapping_handle, 4, 0, 0, STACK_TOP);
+    engine
+        .mem_write(STACK_TOP + 0x28, &0_u64.to_le_bytes())
+        .ok(); // dwNumberOfBytesToMap
+    engine
+        .mem_write(STACK_TOP + 0x30, &BASE_HINT.to_le_bytes())
+        .ok(); // lpBaseAddress
+    let view_va = kernel32::handle_map_view_of_file_ex(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("MapViewOfFileEx")
+    .return_value;
+    assert_ne!(view_va, 0, "view must be a guest VA");
+    assert_ne!(view_va, BASE_HINT, "the base hint is not honoured");
+
+    let mut read_back = [0_u8; 12];
+    engine
+        .mem_read(view_va, &mut read_back)
+        .expect("read mapped view");
+    assert_eq!(
+        &read_back, b"hint-ignored",
+        "bytes copied into guest memory"
+    );
+
+    write_regs(&mut engine, view_va, 0, 0, 0, STACK_TOP);
+    kernel32::handle_unmap_view_of_file(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("UnmapViewOfFile");
+
+    let _cleanup = std::fs::remove_file(&host);
+}
+
 /// NO `--root` and NO `WIE_ROOT` succeeds — guest `C:\…` maps to the default
 /// app-data bottle, which the op creates on demand.
 #[test]

@@ -1,9 +1,12 @@
-//! GDI32 DIB round-trip handlers — `GetDIBits` / `SetDIBits`.
+//! GDI32 DIB round-trip handlers — `GetDIBits` / `SetDIBits` /
+//! `SetDIBColorTable`.
 //!
-//! Both APIs resolve the `HBITMAP` straight to its `DibSection` record (the
-//! pixel buffer `CreateDIBSection` allocated on the guest heap), so the HDC
-//! parameter is ignored — matching real GDI, which ignores the DC for DIB
-//! sections, and the micro-exes, which pass NULL.
+//! The `GetDIBits` / `SetDIBits` pair resolves the `HBITMAP` straight to its
+//! `DibSection` record (the pixel buffer `CreateDIBSection` allocated on the
+//! guest heap), so the HDC parameter is ignored — matching real GDI, which
+//! ignores the DC for DIB sections, and the micro-exes, which pass NULL.
+//! `SetDIBColorTable` is the exception: its handle is the HDC, and the table it
+//! edits belongs to whatever bitmap that DC has selected.
 
 use crate::capability::PresentAccess;
 use crate::win64_args::arg;
@@ -12,7 +15,7 @@ use anyhow::{Context, Result};
 
 use crate::gdi32::blit::{IRect, resolve_dest_info};
 use crate::guest_layout::BitmapInfoHeader;
-use crate::guest_memory::{read_typed_copy, with_typed_write};
+use crate::guest_memory::{checked_address, read_typed_copy, read_u32, with_typed_write};
 use crate::handles::Hbitmap;
 use crate::kernel32::low_u32;
 use crate::user32::low_i32;
@@ -668,4 +671,196 @@ pub fn handle_stretch_dib_bits(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         n_src_height,
     )?;
     ctx.finish(u64::try_from(n_src_height.max(0)).unwrap_or(0))
+}
+
+/// Handles `GDI32.dll!SetDIBColorTable` — replace entries of the color table
+/// belonging to the DIB section selected into `hdc`.
+///
+/// `UINT SetDIBColorTable(HDC hdc, UINT iStart, UINT cEntries, const RGBQUAD *prgbq)`
+/// answers the number of entries it replaced: `min(cEntries, biClrUsed -
+/// iStart)` when `iStart` is inside the table, and 0 when it is past it or the
+/// DC's bitmap has no table at all (a 16-, 24- or 32-bpp surface). That is
+/// GDI's rule, and Wine's `set_dib_dc_color_table` implements exactly it.
+///
+/// A guest `RGBQUAD` is `{ rgbBlue, rgbGreen, rgbRed, rgbReserved }`, so a
+/// little-endian `u32` read of one is `0x00RRGGBB` once the reserved byte is
+/// dropped — the packing the record keeps.
+pub fn handle_set_dib_color_table(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let dc_handle = read_arg(engine, ArgReg::Rcx, "SetDIBColorTable")?;
+    let start = read_arg(engine, ArgReg::Rdx, "SetDIBColorTable")?;
+    let count = read_arg(engine, ArgReg::R8, "SetDIBColorTable")?;
+    let colors = read_arg(engine, ArgReg::R9, "SetDIBColorTable")?;
+
+    let start = u32::try_from(start & u64::from(u32::MAX)).unwrap_or(u32::MAX);
+    let count = u32::try_from(count & u64::from(u32::MAX)).unwrap_or(u32::MAX);
+
+    let Some(bitmap) = state
+        .gdi_state()
+        .find_dc(crate::handles::Hdc::from(dc_handle))
+        .and_then(|record| record.selected_bitmap)
+    else {
+        return ctx.finish(0);
+    };
+    let Some(table_len) = state
+        .gdi_state()
+        .find_dib(bitmap)
+        .map(|dib| dib.color_table.len())
+    else {
+        return ctx.finish(0);
+    };
+    if colors == 0 || count == 0 || usize::try_from(start).unwrap_or(usize::MAX) >= table_len {
+        return ctx.finish(0);
+    }
+    let writable = usize::try_from(count)
+        .unwrap_or(usize::MAX)
+        .min(table_len.saturating_sub(usize::try_from(start).unwrap_or(0)));
+
+    let mut entries = Vec::with_capacity(writable);
+    for index in 0..writable {
+        let entry_va = checked_address(
+            colors,
+            u64::try_from(index).unwrap_or(0).saturating_mul(4),
+            "SetDIBColorTable RGBQUAD",
+        );
+        let packed = read_u32(engine, entry_va)
+            .context("failed to read SetDIBColorTable RGBQUAD")?
+            & 0x00FF_FFFF;
+        entries.push(packed);
+    }
+    let start = usize::try_from(start).unwrap_or(0);
+    if let Some(dib) = state.gdi_state().find_dib_mut(bitmap) {
+        for (offset, entry) in entries.iter().enumerate() {
+            if let Some(slot) = dib.color_table.get_mut(start.saturating_add(offset)) {
+                *slot = *entry;
+            }
+        }
+    }
+    tracing::debug!(start, writable, "SetDIBColorTable");
+    ctx.finish(u64::try_from(writable).unwrap_or(0))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::gdi32::state::{DibSection, default_dib_color_table};
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use crate::{WinApiHandlerResult, WinApiState};
+    use wie_cpu::{CpuEngine, IcedCpu};
+
+    const COLORS: u64 = 0x8000;
+    const STACK_TOP: u64 = 0x100_FF00;
+
+    fn call(engine: &mut IcedCpu, state: &mut WinApiState, args: &[u64]) -> u64 {
+        engine
+            .write_rcx(args.first().copied().unwrap_or(0))
+            .expect("rcx");
+        engine
+            .write_rdx(args.get(1).copied().unwrap_or(0))
+            .expect("rdx");
+        engine
+            .write_r8(args.get(2).copied().unwrap_or(0))
+            .expect("r8");
+        engine
+            .write_r9(args.get(3).copied().unwrap_or(0))
+            .expect("r9");
+        engine.write_rsp(STACK_TOP).expect("rsp");
+        let result: WinApiHandlerResult =
+            handle_set_dib_color_table(&mut HandlerContext::new(engine, test_environment(), state))
+                .expect("SetDIBColorTable should succeed");
+        result.return_value
+    }
+
+    /// A memory DC with an `bit_count`-bpp DIB section selected into it.
+    fn state_with_dib(bit_count: u16) -> (WinApiState, u64, u64) {
+        let mut state = test_state_with_bump_heap();
+        let bitmap = state.gdi_state().alloc_bitmap_handle();
+        state.gdi_state().dibs.push(DibSection {
+            handle: bitmap,
+            width: 4,
+            height: -4,
+            bit_count,
+            stride: 16,
+            bits_va: 0x10_0000,
+            byte_len: 64,
+            color_table: default_dib_color_table(bit_count),
+        });
+        let dc = state
+            .gdi_state()
+            .alloc_dc(crate::gdi32::state::DcKind::Memory);
+        if let Some(record) = state.gdi_state().find_dc_mut(dc) {
+            record.selected_bitmap = Some(bitmap);
+        }
+        (state, dc.as_u64(), bitmap.as_u64())
+    }
+
+    /// Write `count` `RGBQUAD`s (`{ blue, green, red, reserved }`) at `COLORS`.
+    fn write_rgb_quads(engine: &mut IcedCpu, count: usize) {
+        for index in 0..count {
+            let red = u8::try_from(index + 1).expect("red");
+            let bytes = [0x11_u8, 0x22, red, 0];
+            engine
+                .mem_write(COLORS + u64::try_from(index).expect("index") * 4, &bytes)
+                .expect("write RGBQUAD");
+        }
+    }
+
+    #[test]
+    fn set_dib_color_table_replaces_the_requested_entries() {
+        let mut engine = test_engine();
+        let (mut state, dc, bitmap) = state_with_dib(8);
+        write_rgb_quads(&mut engine, 2);
+
+        assert_eq!(
+            call(&mut engine, &mut state, &[dc, 3, 2, COLORS]),
+            2,
+            "both entries are inside a 256-entry table"
+        );
+        let dib = state
+            .gdi_state()
+            .find_dib(crate::handles::Hbitmap::from(bitmap))
+            .expect("the DIB record");
+        assert_eq!(dib.color_table.len(), 256);
+        // A guest RGBQUAD read little-endian is 0x00RRGGBB after the reserved
+        // byte is dropped: { 0x11, 0x22, 0x01, 0 } is 0x00012211.
+        assert_eq!(dib.color_table[3], 0x0001_2211);
+        assert_eq!(dib.color_table[4], 0x0002_2211);
+        assert_ne!(
+            dib.color_table[2], 0x0001_2211,
+            "the entry before the start is untouched"
+        );
+    }
+
+    #[test]
+    fn set_dib_color_table_clamps_to_the_table_and_rejects_palette_less_dibs() {
+        let mut engine = test_engine();
+        let (mut state, dc, _bitmap) = state_with_dib(8);
+        write_rgb_quads(&mut engine, 4);
+
+        // Starting inside but asking past the end clamps to what is left.
+        assert_eq!(call(&mut engine, &mut state, &[dc, 254, 4, COLORS]), 2);
+        // Starting at or past the end sets nothing.
+        assert_eq!(call(&mut engine, &mut state, &[dc, 256, 1, COLORS]), 0);
+        // No entries at all is 0, as is a NULL table.
+        assert_eq!(call(&mut engine, &mut state, &[dc, 0, 0, COLORS]), 0);
+        assert_eq!(call(&mut engine, &mut state, &[dc, 0, 1, 0]), 0);
+
+        // A 32-bpp surface has no color table for GDI to fill.
+        let (mut rgb_state, rgb_dc, _) = state_with_dib(32);
+        assert_eq!(
+            call(&mut engine, &mut rgb_state, &[rgb_dc, 0, 1, COLORS]),
+            0
+        );
+        // An unknown DC, and a DC with no bitmap selected, are 0 too.
+        assert_eq!(call(&mut engine, &mut state, &[0xDEAD, 0, 1, COLORS]), 0);
+        let bare = state
+            .gdi_state()
+            .alloc_dc(crate::gdi32::state::DcKind::Memory);
+        assert_eq!(
+            call(&mut engine, &mut state, &[bare.as_u64(), 0, 1, COLORS]),
+            0
+        );
+    }
 }

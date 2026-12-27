@@ -46,6 +46,22 @@ pub fn handle_change_display_settings_ex_w(
     let _flags = ctx.engine.read_r9()?;
     ctx.finish(0) // DISP_CHANGE_SUCCESSFUL
 }
+/// Handles `USER32.dll!DestroyCursor` — TRUE for a cursor handle.
+///
+/// WIE's cursors are one shared fake handle
+/// ([`super::FAKE_CURSOR_HANDLE`]): `LoadCursorA/W` hands the same value to
+/// every caller and nothing is per-cursor, so there is nothing to free. That
+/// matches the Windows contract for a cursor the caller does not own —
+/// `DestroyCursor` must not destroy a shared cursor and still reports success —
+/// and a NULL handle is the failure Windows reports for it.
+pub fn handle_destroy_cursor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let cursor = ctx.engine.read_rcx()?;
+    if cursor == 0 {
+        return ctx.finish(0);
+    }
+    tracing::debug!(target: "wiegui", cursor, "DestroyCursor");
+    ctx.finish(1)
+}
 /// Handles `USER32.dll!CopyImage` — no image copying; returns NULL.
 pub fn handle_copy_image(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _image = ctx.engine.read_rcx()?;
@@ -69,21 +85,16 @@ pub fn handle_create_icon_indirect(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let _icon_info = ctx.engine.read_rcx()?;
     ctx.finish(0)
 }
-/// Handles `USER32.dll!EnumDisplaySettingsW`.
+/// Write the session's single DEVMODEW at `mode_va`.
 ///
-/// Reports a single DEVMODE at the session's DisplayMetrics resolution @60 Hz
-/// for mode 0 and `ENUM_CURRENT_SETTINGS` (-1); any other mode returns FALSE
-/// (the enumeration is exhausted).
-pub fn handle_enum_display_settings_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let display = ctx.state.display;
-    let _device = engine.read_rcx()?;
-    let mode_index = read_arg(engine, ArgReg::Rdx, "EnumDisplaySettingsW")?;
-    let mode_va = read_arg(engine, ArgReg::R8, "EnumDisplaySettingsW")?;
-    // ENUM_CURRENT_SETTINGS is -1 (0xFFFFFFFF); ENUM_REGISTRY_SETTINGS is -2.
-    if (mode_index != 0 && mode_index != 0xFFFF_FFFF) || mode_va == 0 {
-        return ctx.finish(0);
-    }
+/// Shared by `EnumDisplaySettingsW` and `EnumDisplaySettingsExW`, which differ
+/// only in the flags word the second one takes (and WIE's one mode reports the
+/// same way with or without `EDS_RAWMODE`).
+fn write_devmode_w(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    mode_va: u64,
+    display: crate::state::DisplayMetrics,
+) -> Result<()> {
     // DEVMODEW layout (Win64; SDL's WIN_GetDisplayModeFromDevMode / WIN_InitModes
     // reads these compiled offsets — the struct is 220 = 0xDC bytes):
     //   dmSpecVersion @0x40 (WORD), dmDriverVersion @0x42, dmSize @0x44 (WORD),
@@ -120,7 +131,59 @@ pub fn handle_enum_display_settings_w(ctx: &mut HandlerContext<'_>) -> Result<Wi
     buf[0xB8..0xBC].copy_from_slice(&60_u32.to_le_bytes()); // dmDisplayFrequency
     engine
         .mem_write(mode_va, &buf)
-        .context("failed to write DEVMODEW")?;
+        .context("failed to write DEVMODEW")
+}
+
+/// Whether `mode_index` names the one mode WIE reports.
+///
+/// `ENUM_CURRENT_SETTINGS` is -1 (0xFFFFFFFF) and mode 0 is the first (and only)
+/// mode; `ENUM_REGISTRY_SETTINGS` (-2) and every higher index are past the end
+/// of the enumeration.
+fn is_reported_mode(mode_index: u64) -> bool {
+    mode_index == 0 || mode_index == 0xFFFF_FFFF
+}
+
+/// Handles `USER32.dll!EnumDisplaySettingsW`.
+///
+/// Reports a single DEVMODE at the session's DisplayMetrics resolution @60 Hz
+/// for mode 0 and `ENUM_CURRENT_SETTINGS` (-1); any other mode returns FALSE
+/// (the enumeration is exhausted).
+pub fn handle_enum_display_settings_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let display = ctx.state.display;
+    let _device = engine.read_rcx()?;
+    let mode_index = read_arg(engine, ArgReg::Rdx, "EnumDisplaySettingsW")?;
+    let mode_va = read_arg(engine, ArgReg::R8, "EnumDisplaySettingsW")?;
+    if !is_reported_mode(mode_index) || mode_va == 0 {
+        return ctx.finish(0);
+    }
+    write_devmode_w(engine, mode_va, display)?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!EnumDisplaySettingsExW` — the flags-taking spelling of
+/// `EnumDisplaySettingsW`.
+///
+/// `BOOL EnumDisplaySettingsExW(LPCWSTR lpszDeviceName, DWORD iModeNum,
+/// DEVMODEW *lpDevMode, DWORD dwFlags)`: `dwFlags` picks between the registry
+/// mode set and the raw mode list (`EDS_RAWMODE`) or asks for the rotated mode
+/// (`EDS_ROTATEDMODE`). A display that reports one unrotated mode has nothing
+/// for either flag to change, so WIE answers `EnumDisplaySettingsW`'s single
+/// DEVMODEW for both — the delegation `wined3d` relies on when it reads the
+/// current desktop mode through this spelling.
+pub fn handle_enum_display_settings_ex_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let display = ctx.state.display;
+    let _device = engine.read_rcx()?;
+    let mode_index = read_arg(engine, ArgReg::Rdx, "EnumDisplaySettingsExW")?;
+    let mode_va = read_arg(engine, ArgReg::R8, "EnumDisplaySettingsExW")?;
+    let _flags = read_arg(engine, ArgReg::R9, "EnumDisplaySettingsExW")?;
+    if !is_reported_mode(mode_index) || mode_va == 0 {
+        return ctx.finish(0);
+    }
+    write_devmode_w(engine, mode_va, display)?;
     ctx.finish(1)
 }
 /// Handles `USER32.dll!EnumDisplaySettingsA` — the ANSI spelling of
@@ -804,5 +867,172 @@ mod tests {
             WAIT_TIMEOUT,
             "a zero timeout on an unsignaled event is WAIT_TIMEOUT"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod display_settings_tests {
+    use super::*;
+    use crate::guest_memory::read_u32;
+    use crate::state::DisplayMetrics;
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use crate::{WinApiHandlerResult, WinApiState};
+    use wie_cpu::{CpuEngine, IcedCpu};
+
+    /// A guest scratch page for the DEVMODEW the display handlers write.
+    const MODE: u64 = 0x8000;
+    const STACK_TOP: u64 = 0x100_FF00;
+
+    /// `DEVMODEW` offsets the display handlers fill (`wingdi.h`, x64).
+    const DM_SIZE: u64 = 0x44;
+    const DM_PELSWIDTH: u64 = 0xAC;
+    const DM_PELSHEIGHT: u64 = 0xB0;
+    const DM_DISPLAYFREQUENCY: u64 = 0xB8;
+
+    fn call(
+        engine: &mut IcedCpu,
+        state: &mut WinApiState,
+        handler: fn(&mut HandlerContext<'_>) -> Result<WinApiHandlerResult>,
+        args: &[u64],
+    ) -> u64 {
+        engine
+            .write_rcx(args.first().copied().unwrap_or(0))
+            .expect("rcx");
+        engine
+            .write_rdx(args.get(1).copied().unwrap_or(0))
+            .expect("rdx");
+        engine
+            .write_r8(args.get(2).copied().unwrap_or(0))
+            .expect("r8");
+        engine
+            .write_r9(args.get(3).copied().unwrap_or(0))
+            .expect("r9");
+        engine.write_rsp(STACK_TOP).expect("rsp");
+        handler(&mut HandlerContext::new(engine, test_environment(), state))
+            .expect("handler should succeed")
+            .return_value
+    }
+
+    #[test]
+    fn destroy_cursor_accepts_every_shared_cursor_handle() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_destroy_cursor,
+                &[crate::user32::FAKE_CURSOR_HANDLE]
+            ),
+            1,
+            "the shared cursor is left alone and the call succeeds"
+        );
+        assert_eq!(
+            call(&mut engine, &mut state, handle_destroy_cursor, &[0]),
+            0,
+            "a NULL cursor fails"
+        );
+    }
+
+    #[test]
+    fn enum_display_settings_ex_w_reports_the_session_mode() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        state.display = DisplayMetrics::new(1024, 768);
+
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_enum_display_settings_ex_w,
+                &[0, 0, MODE, 0]
+            ),
+            1
+        );
+        assert_eq!(read_u32(&mut engine, MODE + DM_SIZE).expect("dmSize"), 220);
+        assert_eq!(
+            read_u32(&mut engine, MODE + DM_PELSWIDTH).expect("dmPelsWidth"),
+            1024
+        );
+        assert_eq!(
+            read_u32(&mut engine, MODE + DM_PELSHEIGHT).expect("dmPelsHeight"),
+            768
+        );
+        assert_eq!(
+            read_u32(&mut engine, MODE + DM_DISPLAYFREQUENCY).expect("dmDisplayFrequency"),
+            60
+        );
+
+        // ENUM_CURRENT_SETTINGS (-1) is the same mode; EDS_RAWMODE (0x2) and
+        // EDS_ROTATEDMODE (0x4) change nothing for a display with one mode.
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_enum_display_settings_ex_w,
+                &[0, 0xFFFF_FFFF, MODE, 0x2 | 0x4]
+            ),
+            1
+        );
+        assert_eq!(
+            read_u32(&mut engine, MODE + DM_PELSWIDTH).expect("dmPelsWidth"),
+            1024
+        );
+        // A second mode is past the end of the enumeration, and so is a NULL
+        // output buffer.
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_enum_display_settings_ex_w,
+                &[0, 1, MODE, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_enum_display_settings_ex_w,
+                &[0, 0, 0, 0]
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn enum_display_settings_ex_w_agrees_with_the_plain_spelling() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_enum_display_settings_w,
+                &[0, 0, MODE]
+            ),
+            1
+        );
+        let mut plain = [0_u8; 220];
+        engine
+            .mem_read(MODE, &mut plain)
+            .expect("read the DEVMODEW EnumDisplaySettingsW wrote");
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_enum_display_settings_ex_w,
+                &[0, 0, MODE, 0]
+            ),
+            1
+        );
+        let mut with_flags = [0_u8; 220];
+        engine
+            .mem_read(MODE, &mut with_flags)
+            .expect("read the DEVMODEW EnumDisplaySettingsExW wrote");
+        assert_eq!(plain, with_flags, "one mode, one DEVMODEW, either spelling");
     }
 }

@@ -1,0 +1,47 @@
+[package]
+name = "safe-webkit"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Safe, higher-level Rust bindings over objc2-web-kit for embedding a WKWebView on macOS"
+keywords = ["webkit", "wkwebview", "webview", "macos", "apple"]
+categories = ["api-bindings", "gui", "os::macos-apis", "web-programming"]
+publish = false
+
+[lints]
+workspace = true
+
+# `default-features = false` everywhere and an explicit feature list: the
+# umbrella defaults of these crates pull every class in their framework, and
+# this crate needs exactly one view, its configuration and one block type.
+# `cargo tree --workspace -i cc` must stay empty, so no feature may reach a
+# crate that compiles C.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSError",
+    "NSObject",
+    "NSString",
+    "NSURL",
+    "NSURLRequest",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSResponder",
+    "NSView",
+] }
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-app-kit",
+    "objc2-core-foundation",
+    "WKNavigation",
+    "WKPreferences",
+    "WKWebView",
+    "WKWebViewConfiguration",
+] }
+block2 = "0.6"

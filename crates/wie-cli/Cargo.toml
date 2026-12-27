@@ -40,11 +40,13 @@ wie-pe = { path = "../wie-pe" }
 wie-runtime = { path = "../wie-runtime" }
 
 # macOS application menu bar (guest window menu -> top bar). muda is a safe
-# wrapper over AppKit — no hand-written objc2 lives in this crate anymore.
+# wrapper over AppKit — the hand-written objc2 in this crate is limited to the
+# print view, the Dock tile and the window-ordering cast.
 # macOS-only dep: muda 0.19.3 with default-features disabled has no Linux
 # backend (the gtk feature is required there, and it needs GTK3 system libs),
-# so gating keeps non-macOS builds clean. Its internal objc2 0.6.x line is
-# separate from winit's 0.5.2 and muda does not re-export objc2 types.
+# so gating keeps non-macOS builds clean. Its internal objc2 0.6.x line is the
+# SAME line this crate now uses (see below), and muda does not re-export objc2
+# types.
 #
 # There is no GPU dependency here on purpose: the guest renderers draw through
 # `safe-metal` inside `wie-winapi`, and this crate only ever hands an
@@ -82,10 +84,14 @@ rfd = { version = "0.17", default-features = false }
 # print-operation glue (gui/print.rs) turns the rasterized page canvases into
 # NSImages (NSBitmapImageRep from the RGBA pixels) and drives a real
 # NSPrintOperation with the panel's NSPrintInfo.
-# objc2 + objc2-foundation are already transitive via winit 0.30 / app-kit 0.2
-# (same 0.5 / 0.2 lines — no new lockfile versions); the direct edges make
-# the uses in gui/print.rs explicit. The foundation features mirror what
-# winit's macos backend already enables, plus NSNumber for the copies value.
+# objc2 + objc2-foundation are already transitive via safe-metal / muda (the
+# objc2 0.6 line); the direct edges make the uses in gui/print.rs explicit.
+# The foundation features mirror what the AppKit modules below already enable,
+# plus NSRange for the print view's `knowsPageRange:` override. winit 0.30's
+# macos backend pins the OLDER objc2 0.5 line, so the lockfile carries both —
+# the raw-pointer window-handle casts in gui/present_layer.rs and
+# gui/app/native_dialog.rs are what bridge them. NSValue is the feature that
+# carries NSNumber (the print copies value).
 # NSPageLayout: the P4 page-setup panel (gui/print.rs) — the macOS
 # OS-equivalent of Windows' PageSetupDlg, edits paper size + orientation.
 # NSAlert/NSButton: the pre-window MessageBox fallback (gui/app.rs) — a
@@ -98,32 +104,42 @@ rfd = { version = "0.17", default-features = false }
 # exposes monitors only from inside the running loop via ActiveEventLoop).
 # NSApplication: gui/identity.rs sets the Dock tile from the executable's own
 # RT_GROUP_ICON (`setApplicationIconImage:`) — the AppKit API for that chrome.
-# The feature is already on transitively (winit 0.30 lists it); naming it here
-# keeps this crate's direct edge explicit and does not add a package.
+# winit 0.30 cannot provide it here: its backend is the other objc2 line, so
+# every AppKit feature this crate uses is named in the list below.
 # `objc2-quartz-core` (not a feature flag of ours — it turns on NSView's
 # `layer`/`setLayer` accessors, which is how the IOSurface presenter in
 # `gui/present_layer.rs` reaches the view's CALayer).
-objc2-app-kit = { version = "0.2", features = ["NSView", "NSWindow", "NSPrintInfo", "NSPrintPanel", "NSPageLayout", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSPrintOperation", "NSGraphics", "NSAlert", "NSButton", "NSScreen", "NSApplication", "NSDockTile", "objc2-quartz-core"] }
+# default-features off: app-kit 0.3 makes `default` = every AppKit feature (and
+# its optional framework deps), which would drag in CloudKit/CoreData/CoreImage
+# bindings this crate never names.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSView", "NSWindow", "NSPrintInfo", "NSPrintPanel", "NSPageLayout", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSPrintOperation", "NSGraphics", "NSAlert", "NSButton", "NSScreen", "NSApplication", "NSDockTile", "objc2-quartz-core"] }
 # Core Animation for the IOSurface present path (`gui/present_layer.rs`): the
 # CALayer whose `contents` is the guest frame, plus CATransaction to publish it
-# without an implicit animation. Already in Cargo.lock at 0.2.2 through
-# objc2-app-kit 0.2 — the same objc2 0.5 line, so NSView::layer() hands back
-# exactly this CALayer type.
-objc2-quartz-core = { version = "0.2", features = ["CALayer", "CATransaction"] }
+# without an implicit animation. Must be the same 0.3 line as objc2-app-kit
+# 0.3, or NSView::layer() would hand back a CALayer of the other type.
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CATransaction", "objc2-core-foundation"] }
 # Safe IOSurface wrapper for `gui/present_layer.rs`: all GPU and IOSurface
 # FFI (`objc2-metal`, `objc2-io-surface`, `objc2-core-foundation`) lives
 # exclusively inside `safe-metal`.
 safe-metal = { path = "../safe-metal" }
-objc2 = { version = "0.5", default-features = false, features = ["std", "alloc"] }
-objc2-foundation = { version = "0.2", default-features = false, features = [
-    "dispatch",
+objc2 = { version = "0.6", default-features = false, features = ["std", "alloc"] }
+# CFCGTypes: CGPoint/CGSize/CGRect. They used to be re-exported by
+# objc2-foundation; since 0.3 they live in Core Foundation only, and that is
+# the CALayer frame type the presenter builds.
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFCGTypes"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSDictionary",
     "NSGeometry",
     "NSObject",
+    "NSRange",
     "NSString",
-    "NSThread",
     "NSValue",
+    "objc2-core-foundation",
 ] }
+# `run_on_main`: runs a closure on the main thread's runloop and blocks until
+# it finishes — every AppKit panel and print operation here needs it. It moved
+# out of objc2-foundation into dispatch2 in the objc2 0.6 line.
+dispatch2 = "0.3"
 # PNG decode for the executable's own icon (gui/identity.rs): Windows icons
 # above 48 px ship a PNG-compressed RT_ICON entry, and wie-pe hands that payload
 # through undecoded so the shared PE crate needs no inflate implementation.

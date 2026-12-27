@@ -153,16 +153,20 @@ pub fn handle_create_dib_section(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     // the cursor moving — but the real handle is what we return to the guest.)
     let _old_handle = next_gdi_bitmap_handle(state)?;
 
+    let dib_bit_count = u16::try_from(bit_count).unwrap_or(0);
     state.gdi_state().dibs.push(DibSection {
         handle: dib_handle,
         // 32-bpp DIBs are bounded well below i32::MAX by guest memory limits;
         // saturate rather than wrap if a pathological header is supplied.
         width: i32::try_from(width_abs).unwrap_or(i32::MAX),
         height: height_signed, // preserved sign
-        bit_count: u16::try_from(bit_count).unwrap_or(0),
+        bit_count: dib_bit_count,
         stride: i32::try_from(stride).unwrap_or(i32::MAX),
         bits_va,
         byte_len: image_byte_len,
+        // Palettised depths start at the default ramp; a guest's real colors
+        // arrive through `SetDIBColorTable`.
+        color_table: super::default_dib_color_table(dib_bit_count),
     });
 
     tracing::debug!(

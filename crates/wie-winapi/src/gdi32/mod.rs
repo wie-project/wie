@@ -4,6 +4,7 @@
 
 mod blit;
 pub(crate) mod blit_stages;
+mod d3dkmt;
 mod dib;
 pub mod enumerate;
 mod font_system;
@@ -16,6 +17,7 @@ mod text;
 
 // Re-export every public handler function from the submodules.
 pub use blit::*;
+pub use d3dkmt::*;
 pub use dib::*;
 pub use enumerate::*;
 pub use font_system::*;
@@ -70,20 +72,37 @@ pub(crate) const EXPORTS: &[&str] = &[
     "createpatternbrush",
     "createpolygonrgn",
     "createrectrgn",
+    "createrectrgnindirect",
+    "d3dkmtcloseadapter",
+    "d3dkmtcreatedcfrommemory",
+    "d3dkmtcreatedevice",
+    "d3dkmtdestroydcfrommemory",
+    "d3dkmtdestroydevice",
+    "d3dkmtescape",
+    "d3dkmtopenadapterfromgdidisplayname",
+    "d3dkmtopenadapterfromluid",
+    "d3dkmtqueryvideomemoryinfo",
+    "d3dkmtsetvidpnsourceowner",
     "describepixelformat",
     "enumfontfamiliesexa",
     "enumfontfamiliesexw",
+    "extcreateregion",
     "gdialphablend",
     "gdigradientfill",
     "gditransparentblt",
     "getdevicegammaramp",
+    "getdcorgex",
     "getdibits",
     "geticmprofilew",
     "getpixelformat",
+    "getrandomrgn",
+    "getregiondata",
     "getrgnbox",
     "getsystempaletteentries",
+    "offsetrgn",
     "realizepalette",
     "setdevicegammaramp",
+    "setdibcolortable",
     "setdibits",
     "setdibitstodevice",
     "setpixel",
@@ -129,6 +148,27 @@ pub fn dispatch_gdi32_extra(
         "removefontresourcew" => Ok(Some(enumerate::handle_remove_font_resource_w(ctx)?)),
         "removefontresourcea" => Ok(Some(enumerate::handle_remove_font_resource_a(ctx)?)),
         "setpixel" => Ok(Some(ctx.finish(1)?)),
+        // Region round-trips and the DC's system region (ddraw's clipper).
+        "createrectrgnindirect" => Ok(Some(regions::handle_create_rect_rgn_indirect(ctx)?)),
+        "offsetrgn" => Ok(Some(regions::handle_offset_rgn(ctx)?)),
+        "getregiondata" => Ok(Some(regions::handle_get_region_data(ctx)?)),
+        "extcreateregion" => Ok(Some(regions::handle_ext_create_region(ctx)?)),
+        "getrandomrgn" => Ok(Some(regions::handle_get_random_rgn(ctx)?)),
+        "getdcorgex" => Ok(Some(regions::handle_get_dc_org_ex(ctx)?)),
+        "setdibcolortable" => Ok(Some(dib::handle_set_dib_color_table(ctx)?)),
+        // The D3DKMT kernel thunks wined3d/ddraw/d3d8 reach through gdi32.
+        "d3dkmtopenadapterfromgdidisplayname" => {
+            Ok(Some(handle_open_adapter_from_gdi_display_name(ctx)?))
+        }
+        "d3dkmtopenadapterfromluid" => Ok(Some(handle_open_adapter_from_luid(ctx)?)),
+        "d3dkmtcloseadapter" => Ok(Some(handle_close_adapter(ctx)?)),
+        "d3dkmtcreatedevice" => Ok(Some(handle_create_device(ctx)?)),
+        "d3dkmtdestroydevice" => Ok(Some(handle_destroy_device(ctx)?)),
+        "d3dkmtqueryvideomemoryinfo" => Ok(Some(handle_query_video_memory_info(ctx)?)),
+        "d3dkmtsetvidpnsourceowner" => Ok(Some(handle_set_vidpn_source_owner(ctx)?)),
+        "d3dkmtescape" => Ok(Some(handle_escape(ctx)?)),
+        "d3dkmtcreatedcfrommemory" => Ok(Some(handle_create_dc_from_memory(ctx)?)),
+        "d3dkmtdestroydcfrommemory" => Ok(Some(handle_destroy_dc_from_memory(ctx)?)),
         // Phase-3 stub wave: pixel-format delegation + gamma/bitmap/ICM.
         "choosepixelformat" => Ok(Some(handle_choose_pixel_format(ctx)?)),
         "setpixelformat" => Ok(Some(handle_set_pixel_format(ctx)?)),

@@ -81,6 +81,10 @@ pub const EXT_COM_D2D1_BASE: u16 = 0x0400;
 pub const EXT_COM_WINRT_BASE: u16 = 0x0500;
 /// CLR (`_IUnknown`-rooted metadata/interop) interfaces.
 pub const EXT_COM_CLR_BASE: u16 = 0x0600;
+/// Edge WebView2 (`ICoreWebView2*`) interfaces — the sixth Tier 5 stack, and
+/// deliberately not the free block below `0x0100`: those ids stay reserved for
+/// the next stack, and the blocks are a family layout, not an allocation order.
+pub const EXT_COM_WEBVIEW2_BASE: u16 = 0x0B00;
 
 const ALIGN_SHIFT: u32 = 4;
 const PAYLOAD_BITS: u32 = 16;
@@ -1639,6 +1643,7 @@ pub const fn ext_com_library_and_prefix(iface: u16) -> Option<(&'static str, &'s
         EXT_COM_D2D1_BASE..=0x04FF => Some(("d2d1.dll", "ID2D1")),
         EXT_COM_WINRT_BASE..=0x05FF => Some(("combase.dll", "IWinRT")),
         EXT_COM_CLR_BASE..=0x06FF => Some(("mscoree.dll", "ICLR")),
+        EXT_COM_WEBVIEW2_BASE..=0x0BFF => Some(("webview2loader.dll", "IWebView2")),
         _ => None,
     }
 }
@@ -2061,6 +2066,7 @@ mod tests {
             (EXT_COM_D2D1_BASE, "d2d1.dll", "ID2D1"),
             (EXT_COM_WINRT_BASE, "combase.dll", "IWinRT"),
             (EXT_COM_CLR_BASE, "mscoree.dll", "ICLR"),
+            (EXT_COM_WEBVIEW2_BASE, "webview2loader.dll", "IWebView2"),
         ] {
             assert_eq!(
                 ext_com_library_and_prefix(base),

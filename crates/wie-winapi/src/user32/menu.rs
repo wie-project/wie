@@ -1,7 +1,7 @@
 use super::{
     Context, Result, WinApiHandlerResult, WinApiState, WindowClassRecord, allocate_menu_handle,
-    read_guest_ansi_lossy, read_guest_utf16_lossy, read_typed_copy, write_guest_ansi_c_string,
-    write_guest_utf16_c_string, write_typed_copy,
+    low_i32, read_guest_ansi_lossy, read_guest_utf16_lossy, read_typed_copy,
+    write_guest_ansi_c_string, write_guest_utf16_c_string, write_typed_copy,
 };
 use crate::HandlerContext;
 use crate::guest_layout::MenuItemInfo;
@@ -59,10 +59,18 @@ const MF_GRAYED: u32 = 0x0001;
 /// `MENUITEMINFO` `fMask` bits.
 const MIIM_STATE: u32 = 0x0001;
 const MIIM_ID: u32 = 0x0002;
+const MIIM_SUBMENU: u32 = 0x0004;
 const MIIM_TYPE: u32 = 0x0010;
+/// `MIIM_STRING` — `dwTypeData`/`cch` carry the item text (the modern alias of
+/// `MIIM_TYPE` for the string half; either bit makes the text authoritative).
+const MIIM_STRING: u32 = 0x0040;
+/// `MIIM_FTYPE` — `fType` carries the item type (`MFT_SEPARATOR`, …).
+const MIIM_FTYPE: u32 = 0x0100;
 
 /// `MENUITEMINFO` `fType` for a string item.
 const MFT_STRING: u32 = 0x0000;
+/// `MENUITEMINFO` `fType` for a separator (`MFT_SEPARATOR`).
+const MFT_SEPARATOR: u32 = 0x0800;
 
 /// Handles `USER32.dll!EnableMenuItem`.
 pub fn handle_enable_menu_item(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -159,7 +167,41 @@ pub fn handle_get_menu(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
         .map_or(0, |w| w.menu_handle);
     ctx.finish(menu_handle)
 }
-/// Handles `USER32.dll!CreateMenu`.
+/// Handles `USER32.dll!GetSubMenu` — the `HMENU` behind an `MF_POPUP` item.
+///
+/// `nPos` is a POSITION, always: `GetSubMenu` has no `MF_BYCOMMAND` form, so a
+/// non-popup entry at that position (a command item or a separator) answers 0
+/// the way an out-of-range position does.
+pub fn handle_get_sub_menu(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let menu_handle = Hmenu::from(read_arg(engine, ArgReg::Rcx, "GetSubMenu")?);
+
+    let position = low_i32(
+        read_arg(engine, ArgReg::Rdx, "GetSubMenu")?,
+        "GetSubMenu nPos",
+    )?;
+
+    let submenu = usize::try_from(position)
+        .ok()
+        .and_then(|position| {
+            state
+                .window_state()
+                .menus
+                .iter()
+                .find(|menu| menu.handle == menu_handle)?
+                .items
+                .get(position)
+                .and_then(|entry| match entry {
+                    MenuEntry::Popup { submenu, .. } => Some(submenu.as_u64()),
+                    _ => None,
+                })
+        })
+        .unwrap_or(0);
+
+    ctx.finish(submenu)
+}
+
 pub fn handle_create_menu(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let state = &mut *ctx.state;
     let handle = allocate_menu_handle(state)?;
@@ -463,6 +505,132 @@ fn handle_append_menu_impl(
 
     ctx.finish(1)
 }
+/// Handles `USER32.dll!InsertMenuItemA`.
+pub fn handle_insert_menu_item_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_insert_menu_item_impl(ctx, "InsertMenuItemA", false)
+}
+/// Handles `USER32.dll!InsertMenuItemW`.
+pub fn handle_insert_menu_item_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_insert_menu_item_impl(ctx, "InsertMenuItemW", true)
+}
+fn handle_insert_menu_item_impl(
+    ctx: &mut HandlerContext<'_>,
+    api_name: &str,
+    unicode: bool,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let menu_handle = Hmenu::from(read_arg(engine, ArgReg::Rcx, api_name)?);
+
+    let item_value = read_arg(engine, ArgReg::Rdx, api_name)?;
+
+    let by_position = read_arg(engine, ArgReg::R8, api_name)? != 0;
+
+    let info_va = read_arg(engine, ArgReg::R9, api_name)?;
+
+    if info_va == 0 {
+        // The MENUITEMINFO *is* the item; without it there is nothing to insert.
+        return ctx.finish(0);
+    }
+
+    let info = read_typed_copy::<MenuItemInfo>(engine, info_va)
+        .with_context(|| format!("failed to read {api_name} MENUITEMINFO"))?;
+
+    let text = read_menu_item_info_text(engine, &info, unicode)
+        .with_context(|| format!("failed to read {api_name} item text"))?;
+
+    let entry = menu_entry_from_info(&info, text);
+    let item_id = low_u32(item_value, api_name)?;
+
+    let window_state = state.window_state();
+    if !window_state.menus.iter().any(|m| m.handle == menu_handle) {
+        // A handle that bypassed CreateMenu/CreatePopupMenu (GetSystemMenu)
+        // gets its record on first use, exactly as AppendMenu does.
+        window_state.menus.push(MenuRecord {
+            handle: menu_handle,
+            items: Vec::new(),
+        });
+    }
+    let record = window_state
+        .menus
+        .iter_mut()
+        .find(|m| m.handle == menu_handle)
+        .with_context(|| {
+            format!(
+                "{api_name}: menu {:#x} record missing",
+                menu_handle.as_u64()
+            )
+        })?;
+    // `fByPosition` inserts AT the index; otherwise at the item whose command
+    // id matches, and at the end when no item carries that id (Windows appends
+    // in that case too).
+    let index = if by_position {
+        usize::try_from(item_value)
+            .unwrap_or(usize::MAX)
+            .min(record.items.len())
+    } else {
+        record
+            .items
+            .iter()
+            .position(|entry| entry_id(entry) == item_id)
+            .unwrap_or(record.items.len())
+    };
+    record.items.insert(index, entry);
+    window_state.menu_dirty = true;
+    window_state.touch_window_mirror();
+
+    ctx.finish(1)
+}
+
+/// Build the menu entry a guest `MENUITEMINFO` describes.
+///
+/// The `fMask` bits select which fields are meaningful; an unset bit leaves the
+/// corresponding default (`wID` 0, enabled, unchecked, string type).
+fn menu_entry_from_info(info: &MenuItemInfo, text: String) -> MenuEntry {
+    let typed = info.f_mask & (MIIM_TYPE | MIIM_FTYPE) != 0;
+    if typed && info.f_type & MFT_SEPARATOR != 0 {
+        return MenuEntry::Separator;
+    }
+    if info.f_mask & MIIM_SUBMENU != 0 && info.submenu_handle != 0 {
+        return MenuEntry::Popup {
+            text,
+            submenu: Hmenu::from(info.submenu_handle),
+        };
+    }
+    MenuEntry::Item {
+        id: info.w_id,
+        text,
+        enabled: info.f_state & (MF_GRAYED | MF_DISABLED) == 0,
+        checked: info.f_state & MF_CHECKED != 0,
+    }
+}
+
+/// The item text a `MENUITEMINFO` carries, or "" when this `fMask` has no text
+/// half.
+///
+/// `cch` is the caller's length when it is nonzero (a menu item string is not
+/// required to be NUL-terminated); a zero `cch` falls back to the
+/// NUL-terminated read.
+fn read_menu_item_info_text(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    info: &MenuItemInfo,
+    unicode: bool,
+) -> Result<String> {
+    if info.f_mask & (MIIM_TYPE | MIIM_STRING) == 0 || info.type_data_ptr == 0 {
+        return Ok(String::new());
+    }
+    let max_characters = if info.cch == 0 {
+        1024
+    } else {
+        usize::try_from(info.cch).context("MENUITEMINFO.cch does not fit usize")?
+    };
+    if unicode {
+        read_guest_utf16_lossy(engine, info.type_data_ptr, max_characters)
+    } else {
+        read_guest_ansi_lossy(engine, info.type_data_ptr, max_characters)
+    }
+}
+
 /// Handles `USER32.dll!SetMenu` — stores the handle on the window record.
 ///
 /// The host reads `WindowRecord.menu_handle` (via `GetMenu`) to surface the
@@ -525,7 +693,16 @@ pub fn handle_track_popup_menu(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     // No item selected.
     ctx.finish(0)
 }
-/// Handles `USER32.dll!GetMenuItemInfoA`.
+/// Handles `USER32.dll!TrackPopupMenuEx`.
+///
+/// Same answer as [`handle_track_popup_menu`]: the popup is host-rendered from
+/// the menu tree, so the synchronous "which item did the user pick" return is
+/// 0 (nothing selected). `lptpm` (TPMPARAMS) only positions the popup and has
+/// no reader here.
+pub fn handle_track_popup_menu_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(0)
+}
+
 pub fn handle_get_menu_item_info_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     handle_get_menu_item_info_impl(ctx, "GetMenuItemInfoA", false)
 }
@@ -820,11 +997,90 @@ pub fn handle_draw_menu_bar(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 }
 /// Handles `USER32.dll!SetMenuItemInfoA`.
 pub fn handle_set_menu_item_info_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    handle_menu_success(ctx)
+    handle_set_menu_item_info_impl(ctx, "SetMenuItemInfoA", false)
 }
 /// Handles `USER32.dll!SetMenuItemInfoW`.
 pub fn handle_set_menu_item_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    handle_menu_success(ctx)
+    handle_set_menu_item_info_impl(ctx, "SetMenuItemInfoW", true)
+}
+fn handle_set_menu_item_info_impl(
+    ctx: &mut HandlerContext<'_>,
+    api_name: &str,
+    unicode: bool,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let menu_handle = Hmenu::from(read_arg(engine, ArgReg::Rcx, api_name)?);
+
+    let item_value = read_arg(engine, ArgReg::Rdx, api_name)?;
+
+    let by_position = read_arg(engine, ArgReg::R8, api_name)? != 0;
+
+    let info_va = read_arg(engine, ArgReg::R9, api_name)?;
+
+    if info_va == 0 {
+        return ctx.finish(0);
+    }
+
+    let info = read_typed_copy::<MenuItemInfo>(engine, info_va)
+        .with_context(|| format!("failed to read {api_name} MENUITEMINFO"))?;
+
+    // Only a mask bit that carries text makes the text authoritative; a caller
+    // that asks about state alone must not blank the item's label.
+    let text = (info.f_mask & (MIIM_TYPE | MIIM_STRING) != 0)
+        .then(|| read_menu_item_info_text(engine, &info, unicode))
+        .transpose()
+        .with_context(|| format!("failed to read {api_name} item text"))?;
+
+    let window_state = state.window_state();
+    let Some(pos) = resolve_entry_pos(&window_state.menus, menu_handle, item_value, by_position)
+    else {
+        return ctx.finish(0);
+    };
+    let Some(entry) = window_state
+        .menus
+        .get_mut(pos.record)
+        .and_then(|menu| menu.items.get_mut(pos.item))
+    else {
+        return ctx.finish(0);
+    };
+
+    if info.f_mask & MIIM_STATE != 0
+        && let MenuEntry::Item {
+            enabled, checked, ..
+        } = entry
+    {
+        *enabled = info.f_state & (MF_GRAYED | MF_DISABLED) == 0;
+        *checked = info.f_state & MF_CHECKED != 0;
+    }
+    if info.f_mask & MIIM_ID != 0
+        && let MenuEntry::Item { id, .. } = entry
+    {
+        *id = info.w_id;
+    }
+    if info.f_mask & MIIM_SUBMENU != 0
+        && let MenuEntry::Popup { submenu, .. } = entry
+    {
+        *submenu = Hmenu::from(info.submenu_handle);
+    }
+    if let Some(text) = text {
+        match entry {
+            MenuEntry::Item {
+                text: item_text, ..
+            }
+            | MenuEntry::Popup {
+                text: item_text, ..
+            } => {
+                *item_text = text;
+            }
+            // A separator has no label to set; the call still succeeded.
+            MenuEntry::Separator => {}
+        }
+    }
+    window_state.menu_dirty = true;
+    window_state.touch_window_mirror();
+
+    ctx.finish(1)
 }
 /// Handles `USER32.dll!CheckMenuRadioItem`.
 pub fn handle_check_menu_radio_item(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

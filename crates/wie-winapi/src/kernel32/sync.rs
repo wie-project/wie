@@ -504,6 +504,19 @@ pub fn handle_wake_all_condition_variable(
     ctx.finish(0)
 }
 
+/// Handles `KERNEL32.dll!WakeConditionVariable`.
+///
+/// Wakes one sleeper in the Windows contract; there is none, for the reason
+/// [`handle_wake_all_condition_variable`] gives, so the single-wake spelling is
+/// the same no-op.
+pub fn handle_wake_condition_variable(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _variable = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for WakeConditionVariable")?;
+    ctx.finish(0)
+}
+
 /// Handles `KERNEL32.dll!SleepConditionVariableCS`.
 ///
 /// The wait is the zero-length one: `WAIT_OBJECT_0`, the code for "woken by a
@@ -523,6 +536,31 @@ pub fn handle_sleep_condition_variable_cs(
     let _timeout_ms = engine
         .read_r8()
         .context("failed to read R8 for SleepConditionVariableCS")?;
+    ctx.finish(u64::from(crate::WAIT_OBJECT_0))
+}
+
+/// Handles `KERNEL32.dll!SleepConditionVariableSRW`.
+///
+/// The same zero-length wait as [`handle_sleep_condition_variable_cs`], spelled
+/// for a slim reader/writer lock: `Flags` (`CONDITION_VARIABLE_LOCKMODE_SHARED`)
+/// only decides how the lock would be re-acquired after blocking, which never
+/// happens here.
+pub fn handle_sleep_condition_variable_srw(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _variable = engine
+        .read_rcx()
+        .context("failed to read RCX for SleepConditionVariableSRW")?;
+    let _srw_lock = engine
+        .read_rdx()
+        .context("failed to read RDX for SleepConditionVariableSRW")?;
+    let _timeout_ms = engine
+        .read_r8()
+        .context("failed to read R8 for SleepConditionVariableSRW")?;
+    let _flags = engine
+        .read_r9()
+        .context("failed to read R9 for SleepConditionVariableSRW")?;
     ctx.finish(u64::from(crate::WAIT_OBJECT_0))
 }
 
@@ -1316,5 +1354,40 @@ mod tests {
             &mut state,
         ))
         .expect("WakeAllConditionVariable");
+    }
+
+    /// The slim-reader/writer wait is the same zero-length wait as the critical
+    /// section spelling, `Flags` included, and the single-sleeper wake has
+    /// nobody to pick.
+    #[test]
+    fn srw_condition_variable_wait_and_wake_complete_immediately() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+
+        // SleepConditionVariableSRW(cv, srw, INFINITE, 0) returns "signaled".
+        write_regs(&mut engine, LOCK_VA, LOCK_VA + 8, 0xffff_ffff);
+        engine.write_r9(0).ok();
+        let waited = crate::kernel32::handle_sleep_condition_variable_srw(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
+        .expect("SleepConditionVariableSRW");
+        assert_eq!(waited.return_value, u64::from(crate::WAIT_OBJECT_0));
+
+        // The shared-lock flag does not change that: nothing ever blocks.
+        engine.write_r9(1).ok();
+        let shared = crate::kernel32::handle_sleep_condition_variable_srw(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
+        .expect("SleepConditionVariableSRW shared");
+        assert_eq!(shared.return_value, u64::from(crate::WAIT_OBJECT_0));
+
+        write_regs(&mut engine, LOCK_VA, 0, 0);
+        let woken = crate::kernel32::handle_wake_condition_variable(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("WakeConditionVariable");
+        assert_eq!(woken.return_value, 0, "a void win32 call leaves RAX zero");
     }
 }

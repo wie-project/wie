@@ -579,3 +579,546 @@ fn test_wave_out_callback_kind_classification() {
         );
     }
 }
+
+// ── mmio: the RIFF file I/O the MCI codecs parse media with ──────────────
+
+/// Guest buffer layout for the `mmio` tests: the file name, the `MMIOINFO`,
+/// the two `MMCKINFO`s (parent + child) and the read buffer, all inside the
+/// fixture's guest pages.
+const MMIO_PATH_VA: u64 = 0x6000;
+const MMIO_INFO_VA: u64 = 0x7000;
+const MMIO_PARENT_VA: u64 = 0x7100;
+const MMIO_CHILD_VA: u64 = 0x7200;
+const MMIO_BUFFER_VA: u64 = 0x8000;
+
+/// `mmioFOURCC` for a four-character id.
+fn fourcc(tag: &[u8; 4]) -> u32 {
+    u32::from_le_bytes(*tag)
+}
+
+/// A `WinApiState` whose volumes point at a fresh temp bottle, with the guest
+/// current directory at `C:\` — the shape every `mmio` path resolution takes.
+fn state_with_bottle(tag: &str) -> (std::path::PathBuf, WinApiState) {
+    let root = std::env::temp_dir().join(format!("wie-winmm-{tag}-{}", std::process::id()));
+    let _unused = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("drive_c")).expect("create bottle drive_c");
+    let mut state = default_winapi_state();
+    state.file_io.bottle_root = Some(root.clone());
+    state.file_io.volumes = VolumeConfig {
+        bottle_root: Some(root.clone()),
+        drive_d_root: None,
+    };
+    state.file_io.current_directory_wide = r"C:\".encode_utf16().collect();
+    (root, state)
+}
+
+/// Write an `MMCKINFO` (`ckid`, `cksize`, `fccType`, `dwDataOffset`,
+/// `dwFlags`) at `va`.
+fn write_mmckinfo(engine: &mut IcedCpu, va: u64, words: [u32; 5]) {
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    engine.mem_write(va, &bytes).expect("write MMCKINFO");
+}
+
+/// Read one `u32` field out of a guest structure.
+fn read_guest_u32(engine: &mut IcedCpu, va: u64) -> u32 {
+    let mut bytes = [0_u8; 4];
+    engine.mem_read(va, &mut bytes).expect("read guest u32");
+    u32::from_le_bytes(bytes)
+}
+
+/// Read one `u64` field out of a guest structure.
+fn read_guest_u64(engine: &mut IcedCpu, va: u64) -> u64 {
+    let mut bytes = [0_u8; 8];
+    engine.mem_read(va, &mut bytes).expect("read guest u64");
+    u64::from_le_bytes(bytes)
+}
+
+/// `mmioOpenW(name, info, flags)` through the dispatch table.
+fn mmio_open(engine: &mut IcedCpu, state: &mut WinApiState, name: &str, flags: u32) -> u64 {
+    write_guest_utf16(engine, MMIO_PATH_VA, name);
+    let flags = u64::from(flags);
+    write_regs(engine, MMIO_PATH_VA, MMIO_INFO_VA, flags, 0, 0);
+    dispatch_winmm(engine, state, "mmioOpenW")
+}
+
+/// A 48-byte RIFF/WAVE file: a `fmt ` chunk (16 bytes) and a `data` chunk
+/// (4 bytes), the two chunks every AVI/WAV parser descends into.
+fn riff_wave_bytes() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    // RIFF header: id, size (file length - 8), form type.
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&40_u32.to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    // fmt chunk: PCM, mono, 8000 Hz, 1 byte/frame, 8-bit.
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes()); // wFormatTag = PCM
+    bytes.extend_from_slice(&1_u16.to_le_bytes()); // nChannels
+    bytes.extend_from_slice(&8000_u32.to_le_bytes()); // nSamplesPerSec
+    bytes.extend_from_slice(&8000_u32.to_le_bytes()); // nAvgBytesPerSec
+    bytes.extend_from_slice(&1_u16.to_le_bytes()); // nBlockAlign
+    bytes.extend_from_slice(&8_u16.to_le_bytes()); // wBitsPerSample
+    // data chunk.
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&4_u32.to_le_bytes());
+    bytes.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    bytes
+}
+
+/// The `mmio` round trip an MCI codec performs: open through the bottle,
+/// `MMIO_FINDRIFF` into the form, `MMIO_FINDCHUNK` for each child, read it,
+/// ascend out, and seek back to the top — every position and every `MMCKINFO`
+/// field checked against the Windows contract.
+#[test]
+fn test_mmio_riff_round_trip() {
+    let (root, mut state) = state_with_bottle("mmio-riff");
+    let mut engine = test_engine();
+    let media = root.join("drive_c").join("clip.wav");
+    std::fs::write(&media, riff_wave_bytes()).expect("write the RIFF fixture");
+
+    // Open for reading: the MMIOINFO comes back carrying the handle.
+    let handle = mmio_open(&mut engine, &mut state, r"C:\clip.wav", 0);
+    assert!(handle >= 0x5500_1001, "a nonzero HMMIO: {handle:#x}");
+    assert_eq!(
+        read_guest_u64(&mut engine, MMIO_INFO_VA + 104),
+        handle,
+        "MMIOINFO.hmmio carries the handle"
+    );
+    assert_eq!(
+        read_guest_u32(&mut engine, MMIO_INFO_VA + 16),
+        0,
+        "MMIOINFO.wErrorRet is clean on success"
+    );
+
+    // MMIO_FINDRIFF into the form: the walk starts at the file top.
+    write_mmckinfo(&mut engine, MMIO_PARENT_VA, [0, 0, fourcc(b"WAVE"), 0, 0]);
+    write_regs(
+        &mut engine,
+        handle,
+        MMIO_PARENT_VA,
+        0,
+        u64::from(crate::winmm::mmio::MMIO_FINDRIFF),
+        0,
+    );
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "mmioDescend"), 0);
+    assert_eq!(
+        read_guest_u32(&mut engine, MMIO_PARENT_VA),
+        fourcc(b"RIFF"),
+        "ckid is the chunk id"
+    );
+    assert_eq!(
+        read_guest_u32(&mut engine, MMIO_PARENT_VA + 4),
+        40,
+        "cksize excludes the 8-byte header"
+    );
+    assert_eq!(
+        read_guest_u32(&mut engine, MMIO_PARENT_VA + 8),
+        fourcc(b"WAVE"),
+        "fccType is the form type"
+    );
+    assert_eq!(
+        read_guest_u32(&mut engine, MMIO_PARENT_VA + 12),
+        8,
+        "a RIFF chunk's data offset is the form type's offset"
+    );
+
+    // The position is now 12 (past the form type), so the child search finds
+    // `fmt ` at 12.
+    write_mmckinfo(&mut engine, MMIO_CHILD_VA, [fourcc(b"fmt "), 0, 0, 0, 0]);
+    write_regs(
+        &mut engine,
+        handle,
+        MMIO_CHILD_VA,
+        MMIO_PARENT_VA,
+        u64::from(crate::winmm::mmio::MMIO_FINDCHUNK),
+        0,
+    );
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "mmioDescend"), 0);
+    assert_eq!(read_guest_u32(&mut engine, MMIO_CHILD_VA + 4), 16, "cksize");
+    assert_eq!(read_guest_u32(&mut engine, MMIO_CHILD_VA + 12), 20);
+    assert_eq!(
+        read_guest_u32(&mut engine, MMIO_CHILD_VA + 8),
+        0,
+        "a non-RIFF chunk has no form type"
+    );
+
+    // Read the chunk's data: PCM, mono.
+    write_regs(&mut engine, handle, MMIO_BUFFER_VA, 16, 0, 0);
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "mmioRead"), 16);
+    assert_eq!(
+        read_guest_u32(&mut engine, MMIO_BUFFER_VA) & 0xFFFF,
+        1,
+        "wFormatTag = PCM"
+    );
+
+    // Ascend out of `fmt ` (16 bytes, so no pad) and find `data` at 36.
+    write_regs(&mut engine, handle, MMIO_CHILD_VA, 0, 0, 0);
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "mmioAscend"), 0);
+    write_mmckinfo(&mut engine, MMIO_CHILD_VA, [fourcc(b"data"), 0, 0, 0, 0]);
+    write_regs(
+        &mut engine,
+        handle,
+        MMIO_CHILD_VA,
+        MMIO_PARENT_VA,
+        u64::from(crate::winmm::mmio::MMIO_FINDCHUNK),
+        0,
+    );
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "mmioDescend"), 0);
+    assert_eq!(read_guest_u32(&mut engine, MMIO_CHILD_VA + 4), 4, "cksize");
+    assert_eq!(read_guest_u32(&mut engine, MMIO_CHILD_VA + 12), 44);
+    write_regs(&mut engine, handle, MMIO_BUFFER_VA, 4, 0, 0);
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "mmioRead"), 4);
+    assert_eq!(
+        read_guest_u32(&mut engine, MMIO_BUFFER_VA),
+        0x4433_2211,
+        "the chunk's bytes, in file order"
+    );
+
+    // Seek back to the top (SEEK_SET, 0) and re-read the form id.
+    write_regs(&mut engine, handle, 0, 0, 0, 0);
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "mmioSeek"), 0);
+
+    // A chunk that is not in the file: the walk runs out of file.
+    write_mmckinfo(&mut engine, MMIO_CHILD_VA, [fourcc(b"junk"), 0, 0, 0, 0]);
+    write_regs(
+        &mut engine,
+        handle,
+        MMIO_CHILD_VA,
+        0,
+        u64::from(crate::winmm::mmio::MMIO_FINDCHUNK),
+        0,
+    );
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "mmioDescend"),
+        265,
+        "MMIOERR_CHUNKNOTFOUND"
+    );
+
+    // Close releases the handle; a second close reports it.
+    write_regs(&mut engine, handle, 0, 0, 0, 0);
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "mmioClose"), 0);
+    assert_eq!(state.winmm().open_mmio_count(), 0);
+    write_regs(&mut engine, handle, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "mmioClose"),
+        272,
+        "MMIOERR_INVALIDFILE"
+    );
+    let _unused = std::fs::remove_dir_all(&root);
+}
+
+/// `mmioOpenW` on a file the bottle does not hold: NULL with
+/// `MMIOERR_FILENOTFOUND`, unless `MMIO_CREATE` asks for the file, which is
+/// created under the bottle's `drive_c` — never at a host path.
+#[test]
+fn test_mmio_open_w_missing_and_create() {
+    let (root, mut state) = state_with_bottle("mmio-create");
+    let mut engine = test_engine();
+
+    let missing = mmio_open(&mut engine, &mut state, r"C:\new.bin", 0);
+    assert_eq!(missing, 0, "a missing file opens as NULL");
+    assert_eq!(
+        read_guest_u32(&mut engine, MMIO_INFO_VA + 16),
+        257,
+        "MMIOERR_FILENOTFOUND"
+    );
+    assert_eq!(state.winmm().open_mmio_count(), 0);
+
+    let created = mmio_open(
+        &mut engine,
+        &mut state,
+        r"C:\new.bin",
+        crate::winmm::mmio::MMIO_CREATE | crate::winmm::mmio::MMIO_WRITE,
+    );
+    assert!(created >= 0x5500_1001, "MMIO_CREATE opens: {created:#x}");
+    assert!(
+        root.join("drive_c").join("new.bin").is_file(),
+        "the file was created inside the bottle, not at a host path"
+    );
+    write_regs(&mut engine, created, 0, 0, 0, 0);
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "mmioClose"), 0);
+    let _unused = std::fs::remove_dir_all(&root);
+}
+
+/// `mmioOpenW` with a NULL name is the memory file the buffered RIFF path
+/// uses: it opens, reads nothing, and closes like any other handle.
+#[test]
+fn test_mmio_open_w_memory_file() {
+    let (_root, mut state) = state_with_bottle("mmio-memory");
+    let mut engine = test_engine();
+    write_regs(&mut engine, 0, MMIO_INFO_VA, 0, 0, 0);
+    let handle = dispatch_winmm(&mut engine, &mut state, "mmioOpenW");
+    assert!(handle >= 0x5500_1001, "a memory file gets a handle");
+    write_regs(&mut engine, handle, MMIO_BUFFER_VA, 16, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "mmioRead"),
+        0,
+        "an empty memory file reads nothing"
+    );
+    write_regs(&mut engine, handle, 0, 0, 0, 0);
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "mmioClose"), 0);
+}
+
+// ── mci: the driver services `mciavi32`/`mciqtz32` call back into winmm ──
+
+/// `mciSetDriverData` / `mciGetDriverData` are the per-device slot the MCI
+/// drivers park their private struct in.
+#[test]
+fn test_mci_driver_data_round_trip() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let device = 3_u64;
+    let private = 0x1234_5678_9ABC_u64;
+
+    // Nothing stored yet.
+    write_regs(&mut engine, device, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "mciGetDriverData"),
+        0
+    );
+
+    write_regs(&mut engine, device, private, 0, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "mciSetDriverData"),
+        1,
+        "TRUE for a real device id"
+    );
+    write_regs(&mut engine, device, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "mciGetDriverData"),
+        private,
+        "the pointer comes back unchanged"
+    );
+
+    // A different device has its own slot.
+    write_regs(&mut engine, 4, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "mciGetDriverData"),
+        0
+    );
+
+    // Id 0 and MCI_ALL_DEVICE_ID name no single device.
+    write_regs(&mut engine, 0, private, 0, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "mciSetDriverData"),
+        0
+    );
+    write_regs(&mut engine, 0xFFFF, private, 0, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "mciSetDriverData"),
+        0
+    );
+}
+
+/// `mciLoadCommandResource` hands out a live table handle that
+/// `mciFreeCommandResource` releases exactly once.
+#[test]
+fn test_mci_command_resource_load_and_free() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    // mciLoadCommandResource(hInstance = 0x1400_0000, L"MCIAVI", 0).
+    write_guest_utf16(&mut engine, 0x6000, "MCIAVI");
+    write_regs(&mut engine, 0x1400_0000, 0x6000, 0, 0, 0);
+    let table = dispatch_winmm(&mut engine, &mut state, "mciLoadCommandResource");
+    assert!(table >= 0x5500_2001, "a nonzero command table: {table:#x}");
+    assert_eq!(state.winmm().live_mci_command_resources(), 1);
+
+    write_regs(&mut engine, table, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "mciFreeCommandResource"),
+        1,
+        "the live table frees"
+    );
+    assert_eq!(state.winmm().live_mci_command_resources(), 0);
+    write_regs(&mut engine, table, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "mciFreeCommandResource"),
+        0,
+        "a second free reports the table is gone"
+    );
+
+    // A load naming neither a module nor a resource has nothing to load.
+    write_regs(&mut engine, 0, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "mciLoadCommandResource"),
+        0
+    );
+}
+
+/// `mciDriverNotify` posts `MM_MCINOTIFY` to the callback window with the
+/// notification code and the device id, and delivers nothing for a NULL window.
+#[test]
+fn test_mci_driver_notify_posts_mci_notify() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let tid = state.kernel.threads.current_tid();
+
+    // A NULL callback window: Windows delivers nothing and reports failure.
+    write_regs(&mut engine, 0, 7, 1, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "mciDriverNotify"),
+        0
+    );
+    assert!(
+        state.lock_message_queue().queues.messages(tid).is_empty(),
+        "nothing was queued for a NULL window"
+    );
+
+    // An unowned window handle: the message lands on the calling thread's
+    // queue (there is no window record to route it elsewhere).
+    write_regs(&mut engine, 0x6610_00A1, 7, 1, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "mciDriverNotify"),
+        1,
+        "the notification was delivered"
+    );
+    let queued = state.lock_message_queue().queues.messages(tid).to_vec();
+    assert_eq!(queued.len(), 1, "one message queued: {queued:?}");
+    assert_eq!(queued.first().map(|message| message.message), Some(0x3B9));
+    assert_eq!(
+        queued.first().map(|message| message.word_parameter),
+        Some(1),
+        "wParam is MCI_NOTIFY_SUCCESSFUL"
+    );
+    assert_eq!(
+        queued.first().map(|message| message.long_parameter),
+        Some(7),
+        "lParam is the device id"
+    );
+}
+
+// ── waveOut transport + MIDI enumeration ────────────────────────────────
+
+/// `waveOutPause`/`waveOutRestart` acknowledge an open device and reject a
+/// handle that was never opened.
+#[test]
+fn test_wave_out_pause_restart_validate_handle() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    write_regs(&mut engine, 0x9999, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "waveOutPause"),
+        5,
+        "MMSYSERR_INVALHANDLE for an unopened device"
+    );
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "waveOutRestart"),
+        5,
+        "MMSYSERR_INVALHANDLE for an unopened device"
+    );
+
+    write_regs(&mut engine, 0x5000, 0, 0, 0, 0);
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "waveOutOpen"), 0);
+    write_regs(&mut engine, 0x5500_0101, 0, 0, 0, 0);
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "waveOutPause"), 0);
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "waveOutRestart"), 0);
+}
+
+/// `midiIn`/`midiOut` report no devices, and `GetDevCaps` answers in the
+/// documented order: `MMSYSERR_INVALPARAM` for a bad output buffer,
+/// `MMSYSERR_BADDEVICEID` for an id past the (zero) device count.
+#[test]
+fn test_midi_enumerates_no_devices() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "midiInGetNumDevs"),
+        0
+    );
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "midiOutGetNumDevs"),
+        0
+    );
+
+    // A full-size MIDIOUTCAPSW buffer (84 bytes) for an id past the count.
+    write_regs(&mut engine, 0, MMIO_BUFFER_VA, 84, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "midiOutGetDevCapsW"),
+        2,
+        "MMSYSERR_BADDEVICEID"
+    );
+    // A short buffer (and a NULL one) is rejected first.
+    write_regs(&mut engine, 0, MMIO_BUFFER_VA, 40, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "midiOutGetDevCapsW"),
+        11,
+        "MMSYSERR_INVALPARAM"
+    );
+    write_regs(&mut engine, 0, 0, 84, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "midiOutGetDevCapsW"),
+        11,
+        "MMSYSERR_INVALPARAM"
+    );
+
+    // MIDIINCAPSW is 76 bytes.
+    write_regs(&mut engine, 0, MMIO_BUFFER_VA, 76, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "midiInGetDevCapsW"),
+        2,
+        "MMSYSERR_BADDEVICEID"
+    );
+    write_regs(&mut engine, 0, MMIO_BUFFER_VA, 75, 0, 0);
+    assert_eq!(
+        dispatch_winmm(&mut engine, &mut state, "midiInGetDevCapsW"),
+        11,
+        "MMSYSERR_INVALPARAM"
+    );
+}
+
+/// Every `winmm.dll` import of Wine 11.0's `quartz`, `amstream`, `qedit`,
+/// `qasf`, `wmvcore`, `mciqtz32`, `mciavi32`, the DirectMusic DLLs, `dplayx`,
+/// `dpnet` and `xactengine3_7` — read out of their import tables with
+/// `x86_64-w64-mingw32-objdump -p` — is reported by
+/// [`crate::is_winapi_implemented`].
+///
+/// This is the drift guard the census cannot provide: a row spelled
+/// differently from the import (the table entry is matched against a
+/// lowercased export name, so a typo is invisible to the census and to every
+/// dispatch test that uses the same spelling) still makes `wie inspect` report
+/// the wrong surface, and the guest hard-fails on the real name. The names here
+/// are the import tables' spellings, not the table's.
+#[test]
+fn test_every_imported_winmm_export_is_reported_implemented() {
+    // Already covered before this slice.
+    let existing = [
+        "DefDriverProc",
+        "timeGetTime",
+        "waveOutClose",
+        "waveOutOpen",
+        "waveOutPrepareHeader",
+        "waveOutReset",
+        "waveOutUnprepareHeader",
+        "waveOutWrite",
+    ];
+    // The gap this slice closed.
+    let added = [
+        "mciDriverNotify",
+        "mciFreeCommandResource",
+        "mciGetDriverData",
+        "mciLoadCommandResource",
+        "mciSetDriverData",
+        "midiInGetDevCapsW",
+        "midiInGetNumDevs",
+        "midiOutGetDevCapsW",
+        "midiOutGetNumDevs",
+        "mmioAscend",
+        "mmioClose",
+        "mmioDescend",
+        "mmioOpenW",
+        "mmioRead",
+        "mmioSeek",
+        "waveOutPause",
+        "waveOutRestart",
+    ];
+    for name in existing.into_iter().chain(added) {
+        assert!(
+            crate::is_winapi_implemented("winmm.dll", name),
+            "winmm.dll!{name} is imported by the MCI/DirectMusic/DirectPlay \
+             guest DLLs but not reported as implemented"
+        );
+    }
+}

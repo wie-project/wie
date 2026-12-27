@@ -384,6 +384,16 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    if library.eq_ignore_ascii_case("avicap32.dll")
+        && let Some(r) = crate::avicap32::dispatch(ctx, name)?
+    {
+        return Ok(r);
+    }
+    if library.eq_ignore_ascii_case("crypt32.dll")
+        && let Some(r) = crate::crypt32::dispatch(ctx, name)?
+    {
+        return Ok(r);
+    }
     // RPCRT4 — local (LRPC) endpoints, string bindings and binding handles.
     // Claims the binding surface and the `NdrClientCall*` reachability answer;
     // `wine`'s own `rpcrt4.dll` is a guest module, so the module's other exports
@@ -398,6 +408,20 @@ pub fn dispatch_winapi(
     // Every other `ole32` export stays with the guest module.
     if library.eq_ignore_ascii_case("ole32.dll")
         && let Some(r) = crate::ole32::dispatch_ole32(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // MAPI32 — Simple MAPI sessions, the extended-MAPI probes, and the send
+    // path that composes a `mailto:` URL for the host mail client.
+    if library.eq_ignore_ascii_case("mapi32.dll")
+        && let Some(r) = crate::mapi32::dispatch_mapi32(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // WEBVIEW2 — the Edge WebView2 loader exports and the `ICoreWebView2*`
+    // vtable slots `fake_va` routes here (the `0x0B00` extended-COM block).
+    if library.eq_ignore_ascii_case("webview2loader.dll")
+        && let Some(r) = crate::webview2::dispatch_webview2(ctx, name)?
     {
         return Ok(r);
     }

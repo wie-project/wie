@@ -96,6 +96,9 @@ pub mod iphlpapi;
 pub mod kernel32;
 pub mod localspl;
 pub mod lock_order;
+/// `mapi32.dll` — Simple MAPI sessions and the extended-MAPI probes; a send is
+/// composed into a `mailto:` URL for the host mail client.
+pub mod mapi32;
 pub mod mf;
 pub mod mingw_dispatch;
 pub mod msimg32;
@@ -114,16 +117,20 @@ pub mod seh;
 pub mod setupapi;
 pub mod shlwapi;
 pub mod vulkan;
+/// `WebView2Loader.dll` — the Edge WebView2 loader exports and the
+/// `ICoreWebView2*` object graph they create, over `safe-webkit`'s `WKWebView`.
+pub mod webview2;
 pub mod xaudio2;
 // Guest-DLL export override mechanism (host handlers for a guest module's
 // exports) and the SDL2 pixel movers it serves. Both are crate-internal: the
 // only public surface stays `port` (ADR-0006).
 mod host_exports;
 mod sdl2;
-// Host handlers for the two `comdlg32` exports that are native panels
-// (`GetOpenFileName`/`GetSaveFileName`, plus `CommDlgExtendedError`); the rest
-// of the module stays Wine's PE code.
+// Host handlers for guest-module exports that must reach native host services
+// (`comdlg32` open/save panels, `avicap32` camera enumeration, `crypt32` PFX).
+mod avicap32;
 mod comdlg32;
+mod crypt32;
 mod soft_dispatch;
 pub mod sync_obj;
 pub mod thread;

@@ -23,13 +23,23 @@
 //!   [`source`]: `symphonia` demuxes WAV/ADPCM, MP1/2/3, AAC, FLAC, OGG/Vorbis
 //!   and MP4/M4A and decodes to interleaved PCM16, so `ReadSample` returns
 //!   samples with real timestamps, `SetCurrentPosition` seeks the demuxer, and
-//!   `GetCurrentMediaType` reports what the decoder actually produces. Video
-//!   goes through [`iso`] and [`h264`]: an MP4 visual track's sample table is
-//!   parsed for real, its H.264 samples are decoded to NV12, and the reader
-//!   reports the coded type as native (`MFVideoFormat_H264`) and the decoded one
-//!   as current (`MFVideoFormat_NV12`) — the shape `mfreadwrite` has. A
-//!   container or codec outside that set reports
-//!   `MF_E_UNSUPPORTED_BYTESTREAM_TYPE` — no invented frames.
+//!   `GetCurrentMediaType` reports what the decoder actually produces. The two
+//!   G.711 codecs a WAVE file announces (u-law, A-law) are not in that set and go
+//!   through [`law`], AudioToolbox's converter, decoded to the same PCM16.
+//!   Video goes through [`iso`] and a decoder: an MP4 visual track's sample table
+//!   is parsed for real, its H.264 samples are decoded by the portable Rust
+//!   decoder in [`h264`] to NV12, and the reader reports the coded type as native
+//!   (`MFVideoFormat_H264`) and the decoded one as current
+//!   (`MFVideoFormat_NV12`) — the shape `mfreadwrite` has. A track of any other
+//!   codec is handed to `safe_media::video` (VideoToolbox), which decodes HEVC,
+//!   MPEG-4 Part 2, MJPEG and ProRes to packed BGRA — reported as
+//!   `MFVideoFormat_RGB32` — where macOS has a decoder for it.
+//!
+//!   A refusal is as precise as the answer gets: a codec WIE knows and has no
+//!   decoder for (WMV/VC-1 in an AVI or an MP4, WMA in a WAVE or an ASF
+//!   container) reports `MF_E_TOPO_CODEC_NOT_FOUND` with a trace line naming it,
+//!   and everything else reports `MF_E_UNSUPPORTED_BYTESTREAM_TYPE`. Either way,
+//!   no invented frames.
 //! * `IMFSinkWriter` writes a real RIFF/WAVE file: `AddStream` +
 //!   `SetInputMediaType` fix the format, `WriteSample` appends the sample bytes
 //!   it is handed, and `Finalize` stamps the header. Samples are written in the
@@ -67,9 +77,15 @@ use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
 // The reader's decoding half: demuxing and audio decoding in `source`, the MP4
-// visual track's sample table in `iso`, and its H.264 bitstream in `h264`.
+// visual track's sample table in `iso`, its H.264 bitstream in `h264`, the
+// codecs only the platform decodes in `law` (AudioToolbox) and
+// `safe_media::video` (VideoToolbox), and the identification of the Windows
+// Media codecs WIE has no decoder for in `codecs`.
+mod codecs;
 mod h264;
 mod iso;
+#[cfg(target_os = "macos")]
+mod law;
 mod source;
 
 // ── HRESULTs ────────────────────────────────────────────────────────────────
@@ -330,6 +346,47 @@ const MF_VIDEO_FORMAT_H264: [u8; 16] = [
 const MF_VIDEO_FORMAT_NV12: [u8; 16] = [
     0x4E, 0x56, 0x31, 0x32, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
 ];
+
+/// `MFVideoFormat_RGB32` = `{00000016-0000-0010-8000-00AA00389B71}` — `0x16` is
+/// `D3DFMT_X8R8G8B8`, so this one GUID is a Direct3D format number rather than a
+/// fourcc. It is the packed layout VideoToolbox hands back.
+const MF_VIDEO_FORMAT_RGB32: [u8; 16] = [
+    0x16, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
+/// The `MF_MT_SUBTYPE` GUID a fourcc names: `MFVideoFormat_*` GUIDs carry the
+/// codec's fourcc in their first four bytes, so one construction covers every
+/// codec, including the ones `mfapi.h` has no constant for (ProRes).
+const fn fourcc_guid(fourcc: [u8; 4]) -> [u8; 16] {
+    [
+        fourcc[0], fourcc[1], fourcc[2], fourcc[3], 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA,
+        0x00, 0x38, 0x9B, 0x71,
+    ]
+}
+
+/// The `MF_MT_SUBTYPE` a coded track is reported as.
+///
+/// Media Foundation names H.264 with a constant of its own; every other codec is
+/// its fourcc, which is how the `MFVideoFormat_*` GUIDs are built anyway.
+const fn coded_subtype(sample_entry: [u8; 4]) -> [u8; 16] {
+    match &sample_entry {
+        b"avc1" | b"avc3" => MF_VIDEO_FORMAT_H264,
+        _ => fourcc_guid(mf_fourcc(sample_entry)),
+    }
+}
+
+/// The fourcc `MFVideoFormat_*` names a sample entry by, where the two differ: a
+/// track says `hvc1`, Media Foundation says `HEVC`. A codec with no Media
+/// Foundation name of its own keeps its sample-entry fourcc.
+const fn mf_fourcc(fourcc: [u8; 4]) -> [u8; 4] {
+    match &fourcc {
+        b"avc1" | b"avc3" => *b"H264",
+        b"hvc1" | b"hev1" => *b"HEVC",
+        b"mp4v" => *b"MP4V",
+        b"jpeg" | b"mjpa" | b"mjpb" => *b"MJPG",
+        _ => fourcc,
+    }
+}
 
 /// `MF_MT_FRAME_SIZE` = `{1652C33D-D6B2-4012-B834-72030849A37D}` — a `UINT64`
 /// packing width in the high half and height in the low one.
@@ -620,11 +677,142 @@ impl PcmFormat {
 /// One frame a video stream can hand out.
 #[derive(Debug, Clone)]
 struct VideoFrame {
-    /// NV12, `width * height * 3 / 2` bytes.
+    /// Pixel bytes in the stream's [`VideoLayout`], packed at the layout's
+    /// stride: `width * height * 3 / 2` for NV12, `width * height * 4` for BGRA.
     bytes: Vec<u8>,
     /// Presentation time in 100 ns units.
     time: i64,
     duration: i64,
+}
+
+/// The pixel layout a video stream hands out.
+///
+/// The decoder decides it, and it is a property of the stream rather than of a
+/// frame: a reader's `GetCurrentMediaType` is fixed once it is open, so the
+/// layout — and the stride it implies — is checked once, here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoLayout {
+    /// Planar YUV 4:2:0, `width * height * 3 / 2` bytes, from [`h264`].
+    Nv12,
+    /// Packed BGRA, `width * height * 4` bytes, from VideoToolbox.
+    Rgb32,
+}
+
+impl VideoLayout {
+    /// Whether the decoder emits frames in presentation order, which is what
+    /// makes the reordering buffer unnecessary.
+    const fn is_display_ordered(self) -> bool {
+        matches!(self, Self::Rgb32)
+    }
+
+    /// The `MF_MT_SUBTYPE` a decoded frame of this layout is reported as.
+    const fn media_type(self) -> [u8; 16] {
+        match self {
+            Self::Nv12 => MF_VIDEO_FORMAT_NV12,
+            Self::Rgb32 => MF_VIDEO_FORMAT_RGB32,
+        }
+    }
+
+    /// `MF_MT_DEFAULT_STRIDE` for a picture `width` pixels wide.
+    const fn stride(self, width: u32) -> u32 {
+        match self {
+            Self::Nv12 => width,
+            Self::Rgb32 => width.saturating_mul(4),
+        }
+    }
+}
+
+/// How a video stream turns coded samples into pictures.
+#[derive(Debug)]
+enum VideoDecoder {
+    /// The portable Rust H.264 decoder ([`h264`]): NV12, in decode order, so the
+    /// stream reorders its own GOPs.
+    H264(Box<h264::H264Stream>),
+    /// VideoToolbox through [`safe_media::video`], for the codecs macOS ships a
+    /// decoder for. It emits packed BGRA in display order.
+    #[cfg(target_os = "macos")]
+    Platform(Box<PlatformDecoder>),
+}
+
+/// A VideoToolbox decoder plus what it takes to rebuild one.
+///
+/// A decompression session holds reference-frame and reorder state that a seek
+/// invalidates, and VideoToolbox has no reset for it: dropping the session and
+/// building the next one from the same track parameters is the reset.
+#[cfg(target_os = "macos")]
+struct PlatformDecoder {
+    decoder: safe_media::video::Decoder,
+    codec: safe_media::video::Codec,
+    width: u32,
+    height: u32,
+    /// The track's configuration record, reused by the rebuild after a seek.
+    extradata: Vec<u8>,
+}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Debug for PlatformDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlatformDecoder")
+            .field("codec", &self.codec)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VideoDecoder {
+    /// The layout this decoder's frames are in.
+    const fn layout(&self) -> VideoLayout {
+        match self {
+            Self::H264(_) => VideoLayout::Nv12,
+            #[cfg(target_os = "macos")]
+            Self::Platform(_) => VideoLayout::Rgb32,
+        }
+    }
+
+    /// Whether `coded` opens a new group of pictures.
+    ///
+    /// A decoder that already emits display order has no group to close, so
+    /// nothing reports itself as a keyframe there.
+    fn is_keyframe(&self, coded: &[u8]) -> bool {
+        match self {
+            Self::H264(stream) => stream.is_keyframe(coded),
+            #[cfg(target_os = "macos")]
+            Self::Platform(_) => false,
+        }
+    }
+
+    /// Decode one coded sample, or `None` when it holds no complete picture.
+    fn decode(&mut self, coded: &[u8], keyframe: bool) -> Option<Vec<u8>> {
+        match self {
+            Self::H264(stream) => stream.decode(coded, keyframe),
+            #[cfg(target_os = "macos")]
+            Self::Platform(platform) => {
+                // The reader copies these bytes straight into an `IMFSample`, and
+                // the frame is already packed at `width * 4` per row.
+                let frame = platform.decoder.decode(coded).ok()??;
+                Some(frame.pixels)
+            }
+        }
+    }
+
+    /// Drop any buffered picture and start again at the next keyframe.
+    fn reset(&mut self) {
+        match self {
+            Self::H264(stream) => stream.reset(),
+            #[cfg(target_os = "macos")]
+            Self::Platform(platform) => {
+                if let Ok(decoder) = safe_media::video::Decoder::new(
+                    platform.codec,
+                    platform.width,
+                    platform.height,
+                    &platform.extradata,
+                ) {
+                    platform.decoder = decoder;
+                }
+            }
+        }
+    }
 }
 
 /// One video stream: an MP4 visual track, its sample cursor, and the frames
@@ -635,8 +823,10 @@ struct VideoStream {
     /// The container, shared with the audio half: a sample is addressed by
     /// offset into it.
     bytes: Arc<[u8]>,
-    /// The track's H.264 bitstream, re-framed and decoded.
-    decoder: h264::H264Stream,
+    /// The track's coded samples, decoded.
+    decoder: VideoDecoder,
+    /// What that decoder emits; published as the current media type.
+    layout: VideoLayout,
     /// Index of the next sample to feed the decoder.
     next_sample: usize,
     /// Decoded frames not yet in display order.
@@ -716,7 +906,7 @@ impl VideoStream {
                 time,
                 duration,
             });
-            if self.gop.len() >= MAX_REORDER_FRAMES {
+            if self.gop.len() >= MAX_REORDER_FRAMES || self.layout.is_display_ordered() {
                 self.close_gop();
             }
             return true;
@@ -770,10 +960,63 @@ struct StreamRecord {
 
 #[derive(Debug)]
 enum StreamMedia {
-    Audio(Box<source::AudioStream>),
+    Audio(AudioMedia),
     // Boxed: a decoder plus a sample table is two orders of magnitude larger
     // than a demuxer, and a reader usually has only one of them.
     Video(Box<VideoStream>),
+}
+
+/// The audio half of a stream.
+///
+/// Both variants produce interleaved PCM16 — that is why they can share one
+/// media type — but they get there differently: `symphonia` demuxes and decodes a
+/// container track, and AudioToolbox decodes the two G.711 codecs a WAVE file
+/// announces, which `symphonia` has no decoder for.
+#[derive(Debug)]
+enum AudioMedia {
+    /// A demuxed container track ([`source`]).
+    Source(Box<source::AudioStream>),
+    /// A u-law or A-law WAVE stream ([`law`]).
+    #[cfg(target_os = "macos")]
+    Law(Box<law::LawStream>),
+}
+
+impl AudioMedia {
+    /// The decoded format: interleaved PCM16, in both cases.
+    fn format(&self) -> PcmFormat {
+        match self {
+            Self::Source(stream) => stream.format(),
+            #[cfg(target_os = "macos")]
+            Self::Law(stream) => stream.format(),
+        }
+    }
+
+    /// Timestamp the next chunk will carry, in 100 ns units.
+    fn next_time(&self) -> i64 {
+        match self {
+            Self::Source(stream) => stream.next_time(),
+            #[cfg(target_os = "macos")]
+            Self::Law(stream) => stream.next_time(),
+        }
+    }
+
+    /// Seek to `units` of 100 ns, reporting whether the stream could.
+    fn seek(&mut self, units: i64) -> bool {
+        match self {
+            Self::Source(stream) => stream.seek(units),
+            #[cfg(target_os = "macos")]
+            Self::Law(stream) => stream.seek(units),
+        }
+    }
+
+    /// Decode the next chunk, or `None` at the end of the stream.
+    fn read(&mut self, max_frames: u64) -> Option<source::AudioChunk> {
+        match self {
+            Self::Source(stream) => stream.read(max_frames),
+            #[cfg(target_os = "macos")]
+            Self::Law(stream) => stream.read(max_frames),
+        }
+    }
 }
 
 /// One live `IMFSourceReader` over a demuxed container.
@@ -4066,10 +4309,12 @@ fn open_source_reader(
     // One allocation, two borrowers: `symphonia` reads the container through an
     // `Arc`, and a video sample is an offset into the same bytes.
     let container: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
-    let audio = source::AudioStream::open(Arc::clone(&container));
+    let audio = audio_stream(&container);
     let video = video_stream(&container);
     if audio.is_none() && video.is_none() {
-        return ctx.finish(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        // A codec WIE knows and has no decoder for is a different failure from a
+        // byte stream it cannot read, and `codecs` is what tells them apart.
+        return ctx.finish(codecs::refused(&container));
     }
 
     let reader = create_object(ctx, HostComIface::MfSourceReader, SOURCE_READER_SLOTS)?;
@@ -4120,6 +4365,27 @@ fn open_source_reader(
     ctx.finish(S_OK)
 }
 
+/// The audio stream of a container: its own track when `symphonia` can decode
+/// it, and the AudioToolbox path for the G.711 WAVE streams it cannot.
+fn audio_stream(container: &Arc<[u8]>) -> Option<AudioMedia> {
+    if let Some(stream) = source::AudioStream::open(Arc::clone(container)) {
+        return Some(AudioMedia::Source(Box::new(stream)));
+    }
+    law_audio(container)
+}
+
+/// The u-law / A-law half of the audio path, which only macOS has: it is
+/// AudioToolbox's decoder.
+#[cfg(target_os = "macos")]
+fn law_audio(container: &Arc<[u8]>) -> Option<AudioMedia> {
+    law::LawStream::open(Arc::clone(container)).map(|stream| AudioMedia::Law(Box::new(stream)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn law_audio(_container: &Arc<[u8]>) -> Option<AudioMedia> {
+    None
+}
+
 /// Demux the MP4 visual track, when it is one WIE can decode.
 ///
 /// A track of any other codec is refused rather than exposed as an opaque byte
@@ -4128,14 +4394,8 @@ fn open_source_reader(
 /// stream is unsupported.
 fn video_stream(container: &Arc<[u8]>) -> Option<VideoStream> {
     let track = iso::open(container)?;
-    if track.codec != CODEC_AVC1 && track.codec != CODEC_AVC3 {
-        tracing::debug!(
-            codec = %String::from_utf8_lossy(&track.codec),
-            "Media Foundation has no decoder for this MP4 video codec"
-        );
-        return None;
-    }
-    let decoder = h264::H264Stream::open(&track.avcc)?;
+    let decoder = video_decoder(&track)?;
+    let layout = decoder.layout();
     let cursor = track
         .samples
         .first()
@@ -4144,6 +4404,7 @@ fn video_stream(container: &Arc<[u8]>) -> Option<VideoStream> {
         track,
         bytes: Arc::clone(container),
         decoder,
+        layout,
         next_sample: 0,
         gop: Vec::new(),
         ready: VecDeque::new(),
@@ -4152,12 +4413,52 @@ fn video_stream(container: &Arc<[u8]>) -> Option<VideoStream> {
     })
 }
 
+/// The decoder for a track's codec.
+///
+/// H.264 always goes through the portable Rust decoder: it is the one codec WIE
+/// decodes without the platform, so the same file plays on every host. Every
+/// other codec is a question for [`safe_media::video`], which answers with the
+/// decoders VideoToolbox has (HEVC, MPEG-4 Part 2, MJPEG, ProRes) and `None`
+/// where it has none.
+fn video_decoder(track: &iso::IsoVideoTrack) -> Option<VideoDecoder> {
+    if track.codec == CODEC_AVC1 || track.codec == CODEC_AVC3 {
+        return h264::H264Stream::open(&track.extradata)
+            .map(|stream| VideoDecoder::H264(Box::new(stream)));
+    }
+    platform_video_decoder(track)
+}
+
+/// A VideoToolbox decoder for an MP4 track, when the platform has one.
+#[cfg(target_os = "macos")]
+fn platform_video_decoder(track: &iso::IsoVideoTrack) -> Option<VideoDecoder> {
+    let codec = safe_media::video::Codec::from_fourcc(track.codec)?;
+    let width = u32::from(track.width);
+    let height = u32::from(track.height);
+    let decoder = safe_media::video::Decoder::new(codec, width, height, &track.extradata).ok()?;
+    tracing::debug!(codec = %codec, "decoding this MP4 video track with VideoToolbox");
+    Some(VideoDecoder::Platform(Box::new(PlatformDecoder {
+        decoder,
+        codec,
+        width,
+        height,
+        extradata: track.extradata.clone(),
+    })))
+}
+
+/// Without VideoToolbox there is no decoder for these codecs, and the trace line
+/// says which one was asked for.
+#[cfg(not(target_os = "macos"))]
+fn platform_video_decoder(track: &iso::IsoVideoTrack) -> Option<VideoDecoder> {
+    tracing::debug!(
+        codec = %String::from_utf8_lossy(&track.codec),
+        "Media Foundation has no decoder for this MP4 video codec"
+    );
+    None
+}
+
 /// Build one audio stream: its decoded type, reported as both native and
 /// current.
-fn build_audio_stream(
-    ctx: &mut HandlerContext<'_>,
-    stream: source::AudioStream,
-) -> Option<StreamRecord> {
+fn build_audio_stream(ctx: &mut HandlerContext<'_>, stream: AudioMedia) -> Option<StreamRecord> {
     let format = stream.format();
     let native = create_media_type(ctx).ok().filter(|va| *va != 0)?;
     publish_media_type(ctx, native, format);
@@ -4170,7 +4471,7 @@ fn build_audio_stream(
     // handed out with its own reference and `Release` must not free the other.
     publish_media_type(ctx, current, format);
     Some(StreamRecord {
-        media: StreamMedia::Audio(Box::new(stream)),
+        media: StreamMedia::Audio(stream),
         native,
         current,
         selected: true,
@@ -4187,7 +4488,10 @@ fn build_video_stream(ctx: &mut HandlerContext<'_>, stream: VideoStream) -> Opti
         ctx,
         native,
         VideoType {
-            subtype: MF_VIDEO_FORMAT_H264,
+            // What the container carries, by its own fourcc: `H264` for an
+            // `avc1` track, `HEVC` for `hvc1`, the sample-entry fourcc for a
+            // codec Media Foundation has no name of its own for.
+            subtype: coded_subtype(stream.track.codec),
             width,
             height,
             frame_rate,
@@ -4201,7 +4505,9 @@ fn build_video_stream(ctx: &mut HandlerContext<'_>, stream: VideoStream) -> Opti
         ctx,
         current,
         VideoType {
-            subtype: MF_VIDEO_FORMAT_NV12,
+            // What `ReadSample` produces: NV12 out of the portable decoder,
+            // packed BGRA out of VideoToolbox.
+            subtype: stream.layout.media_type(),
             width,
             height,
             frame_rate,
@@ -4293,10 +4599,18 @@ fn publish_video_media_type(ctx: &mut HandlerContext<'_>, media_type: u64, spec:
             MfValue::U64(u64::from(numerator) << 32 | u64::from(denominator)),
         );
     }
-    if spec.subtype == MF_VIDEO_FORMAT_NV12 {
-        // NV12's rows are `width` bytes — one luma sample each — so the stride
-        // is the width with no padding.
-        store.set(MF_MT_DEFAULT_STRIDE, MfValue::U32(spec.width));
+    // The stride is a fact about the frames the reader hands out, not a
+    // preference: NV12's rows are `width` bytes (one luma sample each) and a
+    // packed BGRA row is four per pixel.
+    let stride = if spec.subtype == MF_VIDEO_FORMAT_NV12 {
+        VideoLayout::Nv12.stride(spec.width)
+    } else if spec.subtype == MF_VIDEO_FORMAT_RGB32 {
+        VideoLayout::Rgb32.stride(spec.width)
+    } else {
+        0
+    };
+    if stride != 0 {
+        store.set(MF_MT_DEFAULT_STRIDE, MfValue::U32(stride));
     }
 }
 
@@ -5858,5 +6172,149 @@ mod tests {
             E_INVALIDARG,
             "a closed handle is stale"
         );
+    }
+
+    // ── platform codecs ────────────────────────────────────────────────────
+
+    /// A RIFF/WAVE file whose `fmt ` chunk carries `tag` and whose `data` chunk
+    /// holds `samples` verbatim.
+    fn wave_file(tag: u16, channels: u16, rate: u32, samples: &[u8]) -> Vec<u8> {
+        let byte_rate = rate * u32::from(channels) * 2;
+        let mut file = b"RIFF".to_vec();
+        file.extend_from_slice(
+            &(36 + u32::try_from(samples.len()).expect("sample count")).to_le_bytes(),
+        );
+        file.extend_from_slice(b"WAVE");
+        file.extend_from_slice(b"fmt ");
+        file.extend_from_slice(&16_u32.to_le_bytes());
+        file.extend_from_slice(&tag.to_le_bytes());
+        file.extend_from_slice(&channels.to_le_bytes());
+        file.extend_from_slice(&rate.to_le_bytes());
+        file.extend_from_slice(&byte_rate.to_le_bytes());
+        file.extend_from_slice(&(channels * 2).to_le_bytes());
+        file.extend_from_slice(&16_u16.to_le_bytes());
+        file.extend_from_slice(b"data");
+        file.extend_from_slice(
+            &u32::try_from(samples.len())
+                .expect("sample count")
+                .to_le_bytes(),
+        );
+        file.extend_from_slice(samples);
+        file
+    }
+
+    #[test]
+    fn a_fourcc_guid_is_the_constant_media_foundation_names_that_codec_by() {
+        // One construction covers every codec: the named constants are what it
+        // produces for the codecs `mfapi.h` has a constant for.
+        // `MFVideoFormat_H264` = `{34363248-0000-0010-8000-00AA00389B71}`: the
+        // first four bytes are the fourcc Media Foundation names the codec by.
+        assert_eq!(coded_subtype(*b"avc1"), MF_VIDEO_FORMAT_H264);
+        assert_eq!(fourcc_guid(mf_fourcc(*b"avc1")), MF_VIDEO_FORMAT_H264);
+        assert_eq!(fourcc_guid(*b"NV12"), MF_VIDEO_FORMAT_NV12);
+        assert_eq!(fourcc_guid(mf_fourcc(*b"hvc1")), fourcc_guid(*b"HEVC"));
+        assert_eq!(fourcc_guid(mf_fourcc(*b"mp4v")), fourcc_guid(*b"MP4V"));
+        // A codec Media Foundation has no name of its own for says what it is.
+        assert_eq!(mf_fourcc(*b"apch"), *b"apch");
+    }
+
+    #[test]
+    fn a_layouts_stride_is_its_width_in_bytes() {
+        assert_eq!(VideoLayout::Nv12.stride(640), 640);
+        assert_eq!(VideoLayout::Rgb32.stride(640), 2560);
+        assert_eq!(VideoLayout::Nv12.media_type(), MF_VIDEO_FORMAT_NV12);
+        assert_eq!(VideoLayout::Rgb32.media_type(), MF_VIDEO_FORMAT_RGB32);
+        // VideoToolbox reorders internally; the portable decoder does not.
+        assert!(VideoLayout::Rgb32.is_display_ordered());
+        assert!(!VideoLayout::Nv12.is_display_ordered());
+    }
+
+    #[test]
+    fn a_wma_wave_file_reports_that_the_codec_is_missing() {
+        let root = temp_root("wma");
+        let mut state = state_with_bottle(&root);
+        // 0x0161 is Windows Media Audio 2: a codec WIE knows and AudioToolbox
+        // does not decode either.
+        std::fs::write(
+            root.join("drive_c").join("song.wav"),
+            wave_file(0x0161, 2, 44_100, &[0u8; 128]),
+        )
+        .expect("write song.wav");
+
+        let mut engine = test_engine();
+        put_utf16(&mut engine, SCRATCH + 0x1000, r"C:\song.wav");
+        set_args(&mut engine, SCRATCH + 0x1000, 0, SCRATCH + 0x2000, 0);
+        assert_eq!(
+            run(&mut engine, &mut state, "MFCreateSourceReaderFromURL"),
+            codecs::MF_E_TOPO_CODEC_NOT_FOUND,
+            "a known codec with no decoder is not an unreadable byte stream"
+        );
+        assert_eq!(get_u64(&mut engine, SCRATCH + 0x2000), 0);
+
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn an_asf_file_reports_that_the_codec_is_missing() {
+        let root = temp_root("asf");
+        let mut state = state_with_bottle(&root);
+        let mut asf = vec![
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ];
+        asf.extend_from_slice(&[0u8; 64]);
+        std::fs::write(root.join("drive_c").join("movie.wmv"), &asf).expect("write movie.wmv");
+
+        let mut engine = test_engine();
+        put_utf16(&mut engine, SCRATCH + 0x1000, r"C:\movie.wmv");
+        set_args(&mut engine, SCRATCH + 0x1000, 0, SCRATCH + 0x2000, 0);
+        assert_eq!(
+            run(&mut engine, &mut state, "MFCreateSourceReaderFromURL"),
+            codecs::MF_E_TOPO_CODEC_NOT_FOUND
+        );
+        assert_eq!(get_u64(&mut engine, SCRATCH + 0x2000), 0);
+
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_u_law_wave_file_is_decoded_to_pcm16_by_audiotoolbox() {
+        let root = temp_root("ulaw");
+        let mut state = state_with_bottle(&root);
+        // 200 stereo frames of u-law silence: one byte per channel per frame.
+        std::fs::write(
+            root.join("drive_c").join("phone.wav"),
+            wave_file(0x0007, 2, 8000, &[0xFFu8; 400]),
+        )
+        .expect("write phone.wav");
+
+        let mut engine = test_engine();
+        let reader = open_reader(&mut engine, &mut state, r"C:\phone.wav", SCRATCH + 0x2000);
+
+        // The current type describes the converter's output, not the file's
+        // 8-bit format: PCM16 at 8 kHz, two channels.
+        set_args(&mut engine, reader, 0, SCRATCH + 0x2100, 0);
+        assert_eq!(run(&mut engine, &mut state, "IMFSourceReader::Slot6"), S_OK);
+        let media_type = get_u64(&mut engine, SCRATCH + 0x2100);
+        assert_eq!(
+            state.mf().format_of(media_type),
+            Some(source::pcm_format(8000, 2))
+        );
+        assert_eq!(
+            type_attribute(&mut state, media_type, &MF_MT_SUBTYPE),
+            Some(MfValue::Guid(MF_AUDIO_FORMAT_PCM))
+        );
+        set_args(&mut engine, media_type, 0, 0, 0);
+        assert_eq!(run(&mut engine, &mut state, "IMFMediaType::Slot2"), 1);
+
+        let (actual, flags, timestamp, sample) =
+            read_one(&mut engine, &mut state, reader, 0, SCRATCH + 0x2400);
+        assert_eq!(actual, 0);
+        assert_ne!(sample, 0, "the first chunk is a sample");
+        assert_eq!(timestamp, 0);
+        assert_eq!(flags, READER_F_ENDOFSTREAM, "200 frames fit one chunk");
+
+        drop(std::fs::remove_dir_all(&root));
     }
 }

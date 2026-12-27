@@ -90,7 +90,6 @@ fn create_file_mapping(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinAp
 /// reads the file content from; `UnmapViewOfFile` frees it.
 pub fn handle_map_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
     let mapping_handle = engine
         .read_rcx()
         .context("failed to read RCX for MapViewOfFile")?;
@@ -105,6 +104,45 @@ pub fn handle_map_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         .context("failed to read R9 for MapViewOfFile")?;
     let num_bytes =
         arg(engine, 4).context("failed to read dwNumberOfBytesToMap for MapViewOfFile")?;
+    map_view_of_file(ctx, mapping_handle, offset_high, offset_low, num_bytes)
+}
+
+/// Handles `KERNEL32.dll!MapViewOfFileEx`.
+///
+/// The same view as [`handle_map_view_of_file`]. `lpBaseAddress` is only a hint
+/// on Windows, and WIE cannot honour it either: the view is a host copy in a
+/// guest region `virtual_alloc` picked, so the requested base is ignored rather
+/// than refusing to map.
+pub fn handle_map_view_of_file_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let mapping_handle = engine
+        .read_rcx()
+        .context("failed to read RCX for MapViewOfFileEx")?;
+    let _desired_access = engine
+        .read_rdx()
+        .context("failed to read RDX for MapViewOfFileEx")?;
+    let offset_high = engine
+        .read_r8()
+        .context("failed to read R8 for MapViewOfFileEx")?;
+    let offset_low = engine
+        .read_r9()
+        .context("failed to read R9 for MapViewOfFileEx")?;
+    let num_bytes =
+        arg(engine, 4).context("failed to read dwNumberOfBytesToMap for MapViewOfFileEx")?;
+    map_view_of_file(ctx, mapping_handle, offset_high, offset_low, num_bytes)
+}
+
+/// Shared `MapViewOfFile`/`MapViewOfFileEx` body: copy the mapping's bytes at
+/// `offset_high:offset_low` into a fresh guest region and return its VA.
+fn map_view_of_file(
+    ctx: &mut HandlerContext<'_>,
+    mapping_handle: u64,
+    offset_high: u64,
+    offset_low: u64,
+    num_bytes: u64,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
 
     let offset = (offset_high << 32) | (offset_low & 0xffff_ffff);
     // A named section is a registry object, not a file snapshot: map a private

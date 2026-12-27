@@ -114,6 +114,35 @@ pub struct DibSection {
     pub bits_va: u64,
     /// Size of the pixel buffer in bytes.
     pub byte_len: u64,
+    /// The DIB's color table (`SetDIBColorTable` / `CreateDIBSection`'s
+    /// `biClrUsed` entries), one packed 0RGB `COLORREF` per entry. Empty for a
+    /// DIB with no palette (`biClrUsed` 0), which is every surface the blit lane
+    /// rasterises today.
+    pub color_table: Vec<u32>,
+}
+
+/// The color table a freshly created DIB carries: a linear grey ramp for a
+/// palettised depth (1, 4 or 8 bpp), empty for 16 bpp and up.
+///
+/// `CreateDIBSection` fills its record from this rather than from the caller's
+/// `BITMAPINFO`: a 40-byte `BITMAPINFOHEADER` for a palettised DIB may legally
+/// carry no entries at all, so reading `1 << biBitCount` of them past the header
+/// is a fault, not a value. The table is mutable through `SetDIBColorTable`,
+/// which is where a guest's real palette arrives.
+#[must_use]
+pub fn default_dib_color_table(bit_count: u16) -> Vec<u32> {
+    if bit_count > 8 {
+        return Vec::new();
+    }
+    let entries = 1_usize << bit_count;
+    let span = u32::try_from(entries.saturating_sub(1)).unwrap_or(0).max(1);
+    (0..entries)
+        .map(|index| {
+            let step = u32::try_from(index).unwrap_or(0);
+            let level = step.saturating_mul(255) / span;
+            level | (level << 8) | (level << 16)
+        })
+        .collect()
 }
 
 /// A brush allocated by `CreateSolidBrush` (or a future `CreateBrushIndirect`).
@@ -497,6 +526,11 @@ impl GdiState {
     /// Find a DIB section by handle.
     pub fn find_dib(&self, handle: Hbitmap) -> Option<&DibSection> {
         self.dibs.iter().find(|dib| dib.handle == handle)
+    }
+
+    /// Find a mutable DIB section by handle.
+    pub fn find_dib_mut(&mut self, handle: Hbitmap) -> Option<&mut DibSection> {
+        self.dibs.iter_mut().find(|dib| dib.handle == handle)
     }
 
     /// Find a brush record by handle.

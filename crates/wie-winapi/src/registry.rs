@@ -13,8 +13,11 @@
 //! write is logged rather than failing the guest's `RegSetValueEx`.
 
 use anyhow::{Context, Result, bail};
+use sha1::{Digest as _, Sha1};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// One named value under a registry key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,8 +50,16 @@ impl RegistryValue {
 pub struct RegistryState {
     /// Values keyed by full hive path (`HKCU\Software\...`).
     values: HashMap<String, Vec<RegistryValue>>,
+    /// Session-only virtual values (e.g. host root certificates) never written
+    /// to `hive.dat`.
+    virtual_values: HashMap<String, Vec<RegistryValue>>,
     /// Whether the hive file has been loaded for this session.
     loaded: bool,
+    /// Whether host root certificates have been populated into `virtual_values`.
+    root_certs_loaded: bool,
+    /// Whether the ACM/ICM codec table has been populated into
+    /// `virtual_values`.
+    drivers32_loaded: bool,
 }
 
 impl RegistryState {
@@ -64,6 +75,11 @@ impl RegistryState {
             return;
         }
         self.loaded = true;
+        // Virtual, not persisted: the Edge WebView2 runtime key describes *this
+        // host*, so writing it into a bottle would make a stale version durable
+        // across a WIE upgrade. It is seeded before the early return below
+        // because a session with no bottle root still has to answer it.
+        seed_virtual_edge_webview2(&mut self.virtual_values);
         let Some(root) = root else { return };
         let path = hive_file_path(root);
         match std::fs::read(&path) {
@@ -103,11 +119,105 @@ impl RegistryState {
         }
     }
 
-    /// The stored value, when the key and value both exist.
+    /// Populate a virtual host subtree if `path` touches one of them.
+    ///
+    /// Virtual values live outside `values`, so they are never written to
+    /// `hive.dat`: they describe the host (its root certificates, the codecs
+    /// WIE ships), not guest state that a bottle should remember.
+    pub fn ensure_virtual_subtree(&mut self, path: &str) {
+        if !self.drivers32_loaded && path_touches(DRIVERS32_KEY, path) {
+            self.drivers32_loaded = true;
+            let entry = self
+                .virtual_values
+                .entry(DRIVERS32_KEY.to_owned())
+                .or_default();
+            for (name, module) in DRIVERS32_VALUES {
+                entry.push(reg_sz(name, module));
+            }
+        }
+        if self.root_certs_loaded || !path_touches(SYSTEM_ROOT_CERTS_KEY, path) {
+            return;
+        }
+        self.root_certs_loaded = true;
+        for (thumbprint, blob) in host_root_certs() {
+            let key_path = format!(r"{SYSTEM_ROOT_CERTS_KEY}\{thumbprint}");
+            self.virtual_values
+                .entry(key_path)
+                .or_default()
+                .push(RegistryValue::new(
+                    "Blob".to_owned(),
+                    REG_BINARY,
+                    blob.clone(),
+                ));
+        }
+    }
+
+    /// The stored value, when the key and value both exist (case-insensitive
+    /// fallback matching Windows registry semantics).
     #[must_use]
     pub fn get_value(&self, path: &str, name: &str) -> Option<&RegistryValue> {
-        let entry = self.values.get(path)?;
-        entry.iter().find(|v| v.name == name)
+        find_value_in_map(&self.values, path, name)
+            .or_else(|| find_value_in_map(&self.virtual_values, path, name))
+    }
+
+    /// Every value of the key at `path`, in enumeration order: persisted values
+    /// first, then the virtual ones whose names the persisted set does not
+    /// already carry.
+    ///
+    /// This is `RegEnumValue`'s view of a key, and it is why a seeded subtree is
+    /// readable at all: a caller walks the values instead of naming them.
+    #[must_use]
+    pub fn values_at(&self, path: &str) -> Vec<&RegistryValue> {
+        let mut out: Vec<&RegistryValue> = Vec::new();
+        for map in [&self.values, &self.virtual_values] {
+            for (key, entry) in map {
+                if !key.eq_ignore_ascii_case(path) {
+                    continue;
+                }
+                for value in entry {
+                    if !out.iter().any(|v| v.name.eq_ignore_ascii_case(&value.name)) {
+                        out.push(value);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the key at `path` exists: it holds values, or another key sits
+    /// below it.
+    ///
+    /// A key that exists only in the store (a seeded subtree, or one written in
+    /// an earlier session) has no handle record, which is what makes this the
+    /// question `RegOpenKeyEx` has to ask.
+    #[must_use]
+    pub fn has_key(&self, path: &str) -> bool {
+        self.values
+            .keys()
+            .chain(self.virtual_values.keys())
+            .any(|key| key.eq_ignore_ascii_case(path) || is_descendant_of(key, path))
+    }
+
+    /// Direct child subkey names under `parent_path`, sorted and deduplicated
+    /// case-insensitively.
+    #[must_use]
+    pub fn subkeys(&self, parent_path: &str) -> Vec<String> {
+        let prefix_len = parent_path.len().saturating_add(1);
+        let mut seen = HashMap::<String, String>::new();
+        for key in self.values.keys().chain(self.virtual_values.keys()) {
+            if !is_descendant_of(key, parent_path) {
+                continue;
+            }
+            let rest = &key[prefix_len..];
+            let child = rest.split('\\').next().unwrap_or("");
+            if !child.is_empty() {
+                seen.entry(child.to_ascii_lowercase())
+                    .or_insert_with(|| child.to_owned());
+            }
+        }
+        let mut out: Vec<String> = seen.into_values().collect();
+        out.sort();
+        out
     }
 
     /// Remove one value; returns `true` when it existed.
@@ -223,8 +333,134 @@ const PROFILE_FOLDERS: &[(&str, &str)] = &[
     ("Templates", r"C:\Users\WIE\Templates"),
 ];
 
+/// `REG_BINARY` (winnt.h).
+const REG_BINARY: u32 = 3;
+
 /// `REG_DWORD` (winnt.h).
 const REG_DWORD: u32 = 4;
+
+/// Standard Windows system Root certificate store key read by `crypt32.dll`.
+const SYSTEM_ROOT_CERTS_KEY: &str = r"HKLM\SOFTWARE\Microsoft\SystemCertificates\Root\Certificates";
+
+/// The ACM/ICM codec table `msacm32.dll` and `msvfw32.dll` load their drivers
+/// from: a value name per driver id, its data the file that implements it.
+const DRIVERS32_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Drivers32";
+
+/// The codecs and video drivers every Windows install registers here.
+///
+/// The files are Wine's build of the same codecs, which WIE ships as guest
+/// modules ([`crate::vfs::GUEST_DLLS`]): `LoadLibrary` on a value finds the
+/// guest PE, so a seeded row is a real driver rather than a name that resolves
+/// nowhere.
+const DRIVERS32_VALUES: &[(&str, &str)] = &[
+    ("msacm.l3acm", "l3codeca.acm"),
+    ("msacm.msadpcm", "msadp32.acm"),
+    ("msacm.imaadpcm", "imaadp32.acm"),
+    ("msacm.msg711", "msg711.acm"),
+    ("msacm.msgsm610", "msgsm32.acm"),
+    ("vidc.cvid", "iccvid.dll"),
+    ("vidc.mrle", "msrle32.dll"),
+    ("vidc.msvc", "msvidc32.dll"),
+    ("vidc.iv50", "ir50_32.dll"),
+];
+
+/// `CERT_CERT_PROP_ID` (`wincrypt.h`): raw DER certificate bytes in a
+/// serialized certificate store registry `Blob`.
+const CERT_CERT_PROP_ID: u32 = 32;
+
+fn find_value_in_map<'a>(
+    map: &'a HashMap<String, Vec<RegistryValue>>,
+    path: &str,
+    name: &str,
+) -> Option<&'a RegistryValue> {
+    if let Some(entry) = map.get(path)
+        && let Some(val) = entry.iter().find(|v| v.name.eq_ignore_ascii_case(name))
+    {
+        return Some(val);
+    }
+    map.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(path))
+        .and_then(|(_, entry)| entry.iter().find(|v| v.name.eq_ignore_ascii_case(name)))
+}
+
+/// Whether `path` is `target`, a child of it, or an ancestor of it.
+///
+/// A subtree is seeded once, when a guest first reaches it from either side:
+/// naming the key itself, querying one of its values, or enumerating its
+/// parent's subkeys.
+fn path_touches(target: &str, path: &str) -> bool {
+    if path.eq_ignore_ascii_case(target) {
+        return true;
+    }
+    let is_child = path.len() > target.len()
+        && path
+            .get(..target.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(target))
+        && path.as_bytes().get(target.len()) == Some(&b'\\');
+    let is_ancestor = target.len() > path.len()
+        && target
+            .get(..path.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(path))
+        && target.as_bytes().get(path.len()) == Some(&b'\\');
+    is_child || is_ancestor
+}
+
+/// Whether the key `key` sits somewhere below `path`.
+fn is_descendant_of(key: &str, path: &str) -> bool {
+    key.len() > path.len()
+        && key
+            .get(..path.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(path))
+        && key.as_bytes().get(path.len()) == Some(&b'\\')
+}
+
+/// Encode a DER X.509 certificate in the Windows serialized certificate store
+/// registry `Blob` format (`[prop_id: u32, reserved(1): u32, len: u32, der]`).
+fn serialize_cert_store_blob(der: &[u8]) -> Vec<u8> {
+    let mut blob = Vec::with_capacity(12 + der.len());
+    blob.extend_from_slice(&CERT_CERT_PROP_ID.to_le_bytes());
+    blob.extend_from_slice(&1_u32.to_le_bytes());
+    blob.extend_from_slice(&u32::try_from(der.len()).unwrap_or(u32::MAX).to_le_bytes());
+    blob.extend_from_slice(der);
+    blob
+}
+
+fn cert_sha1_thumbprint(der: &[u8]) -> String {
+    let digest = Sha1::digest(der);
+    let mut hex = String::with_capacity(40);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02X}");
+    }
+    hex
+}
+
+fn host_root_certs() -> &'static Vec<(String, Vec<u8>)> {
+    static ROOTS: OnceLock<Vec<(String, Vec<u8>)>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let result = rustls_native_certs::load_native_certs();
+            if !result.errors.is_empty() {
+                tracing::debug!(
+                    errors = result.errors.len(),
+                    "some host root certificates could not be read"
+                );
+            }
+            result
+                .certs
+                .into_iter()
+                .map(|cert| {
+                    let der = cert.as_ref();
+                    (cert_sha1_thumbprint(der), serialize_cert_store_blob(der))
+                })
+                .collect()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Vec::new()
+        }
+    })
+}
 
 /// Standard Windows NT version key read by installers, `wbemprox`, `msi`, and
 /// runtime OS probes.
@@ -233,7 +469,45 @@ const NT_CURRENT_VERSION: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVer
 /// Standard CPU description key read by WMI (`wbemprox`) and sysinfo crates.
 const CPU_DESCRIPTION_KEY: &str = r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0";
 
+/// The default-mail-client key a shell reads before it hands a message to MAPI
+/// (`mapi32.dll`).
+const CLIENTS_MAIL: &str = r"HKLM\SOFTWARE\Clients\Mail";
+
+/// The client name [`CLIENTS_MAIL`]'s default value carries.
+///
+/// WIE composes the message itself (`crate::mapi32`), so the name satisfies the
+/// lookup rather than naming a registered client: there is no per-client subkey,
+/// and an application that enumerates clients finds none — which is the truth
+/// here.
+const CLIENTS_MAIL_CLIENT: &str = "WIE Mail";
+
 /// Install [`PROFILE_FOLDERS`] under [`USER_SHELL_FOLDERS`].
+/// The key the Edge WebView2 runtime registers itself under, as the loader reads
+/// it (`WebView2Loader` looks at both the 64-bit and the `WOW6432Node` view).
+///
+/// `F3017226-FE2A-4295-8BDF-00C3A9A7E4C5` is Edge's own fixed client GUID — the
+/// same value on every Windows install — so a guest that probes for the runtime
+/// finds it under the name it already knows.
+const EDGE_WEBVIEW2_CLIENT_KEY: &str = r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+
+/// The client name Edge registers beside the runtime.
+const EDGE_WEBVIEW2_CLIENT_NAME: &str = "Microsoft Edge WebView2 Runtime";
+
+/// Seed the Edge WebView2 runtime client key, virtually.
+///
+/// `pv` is the same string `crate::webview2` reports from
+/// `GetAvailableCoreWebView2BrowserVersionString`, deliberately: a guest that
+/// reads the key and one that calls the export must agree about which engine it
+/// is talking to, and one constant is the only way to guarantee that.
+fn seed_virtual_edge_webview2(values: &mut HashMap<String, Vec<RegistryValue>>) {
+    let entry = values
+        .entry(EDGE_WEBVIEW2_CLIENT_KEY.to_owned())
+        .or_default();
+    entry.push(reg_sz("pv", crate::webview2::EDGE_RUNTIME_VERSION));
+    entry.push(reg_sz("name", EDGE_WEBVIEW2_CLIENT_NAME));
+    entry.push(reg_dword("isWebView2Runtime", 1));
+}
+
 fn seed_user_shell_folders(values: &mut HashMap<String, Vec<RegistryValue>>) {
     let entry = values.entry(USER_SHELL_FOLDERS.to_owned()).or_default();
     for (name, path) in PROFILE_FOLDERS {
@@ -264,6 +538,9 @@ fn seed_system_metadata(values: &mut HashMap<String, Vec<RegistryValue>>) {
     cv.push(reg_sz("SystemRoot", r"C:\Windows"));
     cv.push(reg_dword("CurrentMajorVersionNumber", 10));
     cv.push(reg_dword("CurrentMinorVersionNumber", 0));
+
+    let mail = values.entry(CLIENTS_MAIL.to_owned()).or_default();
+    mail.push(reg_sz("", CLIENTS_MAIL_CLIENT));
 
     let cpu = values.entry(CPU_DESCRIPTION_KEY.to_owned()).or_default();
     cpu.push(reg_sz("ProcessorNameString", "WIE Virtual x86-64 CPU"));
@@ -476,7 +753,12 @@ mod tests {
         // and nothing else.
         let mut keys: Vec<&str> = store.values.keys().map(String::as_str).collect();
         keys.sort_unstable();
-        let mut expected = [USER_SHELL_FOLDERS, NT_CURRENT_VERSION, CPU_DESCRIPTION_KEY];
+        let mut expected = [
+            USER_SHELL_FOLDERS,
+            NT_CURRENT_VERSION,
+            CPU_DESCRIPTION_KEY,
+            CLIENTS_MAIL,
+        ];
         expected.sort_unstable();
         assert_eq!(keys, expected);
         let folders = store
@@ -491,10 +773,173 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// Decode a `REG_SZ` value's data as text, dropping the NUL terminator.
+    fn reg_sz_text(value: &RegistryValue) -> String {
+        let units: Vec<u16> = value
+            .data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect();
+        let text = units.split(|unit| *unit == 0).next().unwrap_or(&[]);
+        String::from_utf16_lossy(text)
+    }
+
+    #[test]
+    fn the_edge_webview2_client_key_is_seeded_virtually() {
+        let root = std::env::temp_dir().join("wie_registry_test_edge_webview2");
+        std::fs::remove_dir_all(&root).ok();
+        let mut store = RegistryState::default();
+        store.ensure_loaded(Some(&root));
+
+        let value = store
+            .get_value(EDGE_WEBVIEW2_CLIENT_KEY, "pv")
+            .expect("the runtime key is seeded");
+        assert_eq!(value.value_type, REG_SZ);
+        assert_eq!(reg_sz_text(value), crate::webview2::EDGE_RUNTIME_VERSION);
+        // The loader's own probe (`pv` present under the client GUID) is what a
+        // guest checks for; the name beside it is informational.
+        assert_eq!(
+            reg_sz_text(
+                store
+                    .get_value(EDGE_WEBVIEW2_CLIENT_KEY, "name")
+                    .expect("the client name is seeded")
+            ),
+            EDGE_WEBVIEW2_CLIENT_NAME
+        );
+
+        // Virtual: the persisted hive holds the profile keys only, so a bottle
+        // written today cannot pin yesterday's runtime version.
+        let persisted = deserialize_hive(
+            &std::fs::read(hive_file_path(&root)).expect("the seeded hive exists"),
+        )
+        .expect("the hive decodes");
+        assert!(
+            !persisted
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(EDGE_WEBVIEW2_CLIENT_KEY)),
+            "the runtime key must not be persisted"
+        );
+
+        // …and it is still visible to an enumeration, which is what a guest's
+        // `RegEnumKey` under `EdgeUpdate\Clients` reads.
+        assert_eq!(
+            store.subkeys(r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients"),
+            vec!["{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"]
+        );
+
+        // A session with no bottle root still answers it.
+        let mut bare = RegistryState::default();
+        bare.ensure_loaded(None);
+        assert!(bare.get_value(EDGE_WEBVIEW2_CLIENT_KEY, "pv").is_some());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn root_prefix_maps_standard_hives() {
         assert_eq!(root_prefix(HKEY_CURRENT_USER), Some("HKCU"));
         assert_eq!(root_prefix(HKEY_LOCAL_MACHINE), Some("HKLM"));
         assert_eq!(root_prefix(0x7000_0000), None);
+    }
+
+    #[test]
+    fn subkeys_and_case_insensitive_lookup_work() {
+        let mut store = RegistryState::default();
+        store.set_value(
+            r"HKLM\SOFTWARE\Microsoft\SystemCertificates\Root\Certificates\AABBCC",
+            RegistryValue::new("Blob".into(), REG_BINARY, vec![1, 2, 3]),
+        );
+        store.set_value(
+            r"HKLM\SOFTWARE\Microsoft\SystemCertificates\Root\Certificates\DDEEFF",
+            RegistryValue::new("Blob".into(), REG_BINARY, vec![4, 5]),
+        );
+        let subkeys =
+            store.subkeys(r"hklm\software\microsoft\systemcertificates\root\certificates");
+        assert_eq!(subkeys, vec!["AABBCC", "DDEEFF"]);
+        let val = store
+            .get_value(
+                r"hklm\software\microsoft\systemcertificates\root\certificates\aabbcc",
+                "blob",
+            )
+            .expect("case-insensitive value lookup");
+        assert_eq!(val.data, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn cert_store_blob_and_thumbprint_match_windows_format() {
+        let der = b"\x30\x03\x02\x01\x01";
+        let blob = serialize_cert_store_blob(der);
+        assert_eq!(&blob[0..4], &32_u32.to_le_bytes());
+        assert_eq!(&blob[4..8], &1_u32.to_le_bytes());
+        assert_eq!(&blob[8..12], &5_u32.to_le_bytes());
+        assert_eq!(&blob[12..], der);
+        assert_eq!(cert_sha1_thumbprint(der).len(), 40);
+    }
+
+    #[test]
+    fn drivers32_seeds_the_pinned_codec_table() {
+        let mut store = RegistryState::default();
+        // The guest reaches the subtree by opening the key...
+        store.ensure_virtual_subtree(DRIVERS32_KEY);
+        for (name, module) in DRIVERS32_VALUES {
+            let value = store
+                .get_value(DRIVERS32_KEY, name)
+                .unwrap_or_else(|| panic!("{name} seeded"));
+            assert_eq!(value.value_type, REG_SZ);
+            assert_eq!(reg_sz_text(value), *module);
+        }
+        assert_eq!(store.values_at(DRIVERS32_KEY).len(), DRIVERS32_VALUES.len());
+        assert!(store.has_key(DRIVERS32_KEY));
+    }
+
+    #[test]
+    fn drivers32_lookup_is_case_insensitive() {
+        let mut store = RegistryState::default();
+        // ...or by asking for one of its values directly, in any spelling.
+        store
+            .ensure_virtual_subtree(r"hklm\software\microsoft\windows nt\currentversion\drivers32");
+        let value = store
+            .get_value(
+                r"HKLM\SOFTWARE\MICROSOFT\Windows NT\CurrentVersion\DRIVERS32",
+                "MSACM.L3ACM",
+            )
+            .expect("case-insensitive Drivers32 lookup");
+        assert_eq!(reg_sz_text(value), "l3codeca.acm");
+        // Enumerating the values (what msacm32 does) sees the same table, in
+        // the order it was seeded.
+        let found: Vec<String> = store
+            .values_at(r"hklm\software\microsoft\windows nt\currentversion\drivers32")
+            .iter()
+            .map(|value| value.name.clone())
+            .collect();
+        let seeded: Vec<String> = DRIVERS32_VALUES
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        assert_eq!(found, seeded);
+        // A name outside the table is absent, not a panic.
+        assert!(store.get_value(DRIVERS32_KEY, "msacm.notacodec").is_none());
+    }
+
+    #[test]
+    fn drivers32_stays_out_of_the_hive() {
+        // Virtual values are host facts, so a bottle's `hive.dat` must not grow
+        // a Drivers32 row just because a guest read it.
+        let root = std::env::temp_dir().join("wie_registry_test_drivers32");
+        std::fs::remove_dir_all(&root).ok();
+        let mut store = RegistryState::default();
+        store.ensure_loaded(Some(&root));
+        store.ensure_virtual_subtree(DRIVERS32_KEY);
+        store.persist(Some(&root));
+        assert!(
+            !store.values.contains_key(DRIVERS32_KEY),
+            "seeded codecs are virtual, not persisted"
+        );
+        let reloaded = deserialize_hive(&std::fs::read(hive_file_path(&root)).expect("hive"))
+            .expect("hive decodes");
+        assert!(!reloaded.keys().any(|key| key.contains("Drivers32")));
+        std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -710,3 +710,390 @@ fn test_register_class_ex_w_class_menu_end_to_end() {
         "attaching a menu must dirty"
     );
 }
+
+// ── GetSubMenu / InsertMenuItem / SetMenuItemInfo / TrackPopupMenuEx ──
+
+/// Guest VA the item text of a test `MENUITEMINFO` lives at.
+const MII_TEXT: u64 = 0x4000;
+/// Guest VA the test `MENUITEMINFO` itself lives at (80 bytes on Win64).
+const MII: u64 = 0x4100;
+
+/// The `MENUITEMINFO` fields a test sets; every other field stays zero.
+#[derive(Default, Clone, Copy)]
+struct TestMenuItemInfo {
+    f_mask: u32,
+    f_type: u32,
+    f_state: u32,
+    id: u32,
+    submenu: u64,
+    text_va: u64,
+}
+
+/// Write a Win64 `MENUITEMINFO` at `va` from `info`.
+///
+/// Offsets are the pinned ones from `crate::guest_layout::MenuItemInfo`:
+/// `cbSize` @0, `fMask` @4, `fType` @8, `fState` @12, `wID` @16, `hSubMenu`
+/// @24, `dwTypeData` @56, `cch` @64.
+fn write_menu_item_info(engine: &mut IcedCpu, va: u64, info: TestMenuItemInfo) {
+    let mut bytes = [0_u8; 80];
+    bytes[0..4].copy_from_slice(&80_u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&info.f_mask.to_le_bytes());
+    bytes[8..12].copy_from_slice(&info.f_type.to_le_bytes());
+    bytes[12..16].copy_from_slice(&info.f_state.to_le_bytes());
+    bytes[16..20].copy_from_slice(&info.id.to_le_bytes());
+    bytes[24..32].copy_from_slice(&info.submenu.to_le_bytes());
+    bytes[56..64].copy_from_slice(&info.text_va.to_le_bytes());
+    engine.mem_write(va, &bytes).expect("write MENUITEMINFO");
+}
+
+/// The `MENUITEMINFO` `fMask` bits the tests name.
+const MIIM_STATE: u32 = 0x0001;
+const MIIM_ID: u32 = 0x0002;
+const MIIM_SUBMENU: u32 = 0x0004;
+const MIIM_TYPE: u32 = 0x0010;
+
+#[test]
+fn test_get_sub_menu_returns_the_popup_handle() {
+    let mut state = default_winapi_state();
+    let mut engine = test_engine();
+    let parent = create_menu(&mut state);
+    let popup = create_menu(&mut state);
+    append_menu_a(
+        &mut engine,
+        &mut state,
+        parent,
+        crate::user32::MF_POPUP,
+        u32::try_from(popup).expect("popup handle fits u32"),
+        "File",
+    );
+    append_menu_a(&mut engine, &mut state, parent, 0, 100, "Exit");
+
+    write_regs(&mut engine, parent, 0, 0, 0, 0);
+    assert_return_value!(
+        user32::handle_get_sub_menu(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        popup
+    );
+
+    // Position 1 is the command item, not a popup.
+    write_regs(&mut engine, parent, 1, 0, 0, 0);
+    assert_return_value!(
+        user32::handle_get_sub_menu(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+
+    // Past the end.
+    write_regs(&mut engine, parent, 9, 0, 0, 0);
+    assert_return_value!(
+        user32::handle_get_sub_menu(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+}
+
+#[test]
+fn test_insert_menu_item_a_inserts_at_a_position() {
+    let mut state = default_winapi_state();
+    let mut engine = test_engine();
+    let menu = push_two_item_menu(&mut state);
+
+    write_guest_ansi(&mut engine, MII_TEXT, "Paste");
+    write_menu_item_info(
+        &mut engine,
+        MII,
+        TestMenuItemInfo {
+            f_mask: MIIM_ID | MIIM_TYPE,
+            id: 300,
+            text_va: MII_TEXT,
+            ..Default::default()
+        },
+    );
+    write_regs(&mut engine, menu, 1, 1, MII, 0);
+    assert_return_value!(
+        user32::handle_insert_menu_item_a(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        1
+    );
+
+    let items = &state
+        .window_state()
+        .menus
+        .iter()
+        .find(|record| record.handle == crate::handles::Hmenu::from(menu))
+        .expect("menu record")
+        .items;
+    assert_eq!(items.len(), 4, "one item was inserted");
+    let Some(user32::MenuEntry::Item { id, text, .. }) = items.get(1) else {
+        panic!("position 1 must be the inserted command item");
+    };
+    assert_eq!(*id, 300);
+    assert_eq!(text, "Paste");
+    assert!(
+        state.window_state().menu_dirty,
+        "an insert must dirty the menu tree"
+    );
+}
+
+#[test]
+fn test_insert_menu_item_w_reads_a_wide_label() {
+    let mut state = default_winapi_state();
+    let mut engine = test_engine();
+    let menu = create_menu(&mut state);
+
+    write_guest_utf16(&mut engine, MII_TEXT, "Öffnen");
+    write_menu_item_info(
+        &mut engine,
+        MII,
+        TestMenuItemInfo {
+            f_mask: MIIM_ID | MIIM_TYPE,
+            id: 400,
+            text_va: MII_TEXT,
+            ..Default::default()
+        },
+    );
+    write_regs(&mut engine, menu, 0, 1, MII, 0);
+    assert_return_value!(
+        user32::handle_insert_menu_item_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        1
+    );
+
+    let record = state
+        .window_state()
+        .menus
+        .iter()
+        .find(|record| record.handle == crate::handles::Hmenu::from(menu))
+        .expect("menu record");
+    let Some(crate::user32::MenuEntry::Item { text, .. }) = record.items.first() else {
+        panic!("the wide insert created a command item");
+    };
+    assert_eq!(text, "Öffnen");
+}
+
+#[test]
+fn test_insert_menu_item_by_id_lands_before_the_matching_item() {
+    let mut state = default_winapi_state();
+    let mut engine = test_engine();
+    let menu = push_two_item_menu(&mut state);
+
+    write_guest_ansi(&mut engine, MII_TEXT, "Before about");
+    write_menu_item_info(
+        &mut engine,
+        MII,
+        TestMenuItemInfo {
+            f_mask: MIIM_ID | MIIM_TYPE,
+            id: 250,
+            text_va: MII_TEXT,
+            ..Default::default()
+        },
+    );
+    // fByPosition = 0, uItem = 200 (the "About" command id).
+    write_regs(&mut engine, menu, 200, 0, MII, 0);
+    assert_return_value!(
+        user32::handle_insert_menu_item_a(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        1
+    );
+
+    let items = &state
+        .window_state()
+        .menus
+        .iter()
+        .find(|record| record.handle == crate::handles::Hmenu::from(menu))
+        .expect("menu record")
+        .items;
+    let Some(crate::user32::MenuEntry::Item { id, .. }) = items.get(2) else {
+        panic!("the item before the separator's follow-up is the insert");
+    };
+    assert_eq!(*id, 250, "inserted directly before the id-200 item");
+}
+
+#[test]
+fn test_insert_menu_item_with_a_submenu_builds_a_popup() {
+    let mut state = default_winapi_state();
+    let mut engine = test_engine();
+    let menu = create_menu(&mut state);
+    let submenu = create_menu(&mut state);
+
+    write_guest_ansi(&mut engine, MII_TEXT, "Edit");
+    write_menu_item_info(
+        &mut engine,
+        MII,
+        TestMenuItemInfo {
+            f_mask: MIIM_SUBMENU | MIIM_TYPE,
+            submenu,
+            text_va: MII_TEXT,
+            ..Default::default()
+        },
+    );
+    write_regs(&mut engine, menu, 0, 1, MII, 0);
+    assert_return_value!(
+        user32::handle_insert_menu_item_a(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        1
+    );
+
+    // The tree and the reader agree: GetSubMenu finds what InsertMenuItem built.
+    write_regs(&mut engine, menu, 0, 0, 0, 0);
+    assert_return_value!(
+        user32::handle_get_sub_menu(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        submenu
+    );
+}
+
+#[test]
+fn test_set_menu_item_info_mutates_state_and_label() {
+    let mut state = default_winapi_state();
+    let mut engine = test_engine();
+    let menu = push_two_item_menu(&mut state);
+
+    write_guest_ansi(&mut engine, MII_TEXT, "Renamed");
+    // MF_CHECKED | MF_GRAYED in MENUITEMINFO.fState, plus a new label.
+    write_menu_item_info(
+        &mut engine,
+        MII,
+        TestMenuItemInfo {
+            f_mask: MIIM_STATE | MIIM_TYPE,
+            // MF_CHECKED | MF_GRAYED
+            f_state: 0x0008 | 0x0001,
+            text_va: MII_TEXT,
+            ..Default::default()
+        },
+    );
+    // fByPosition = 0, uItem = 100 (the "Exit" command id).
+    write_regs(&mut engine, menu, 100, 0, MII, 0);
+    assert_return_value!(
+        user32::handle_set_menu_item_info_a(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        1
+    );
+
+    let Some(crate::user32::MenuEntry::Item {
+        text,
+        enabled,
+        checked,
+        ..
+    }) = state
+        .window_state()
+        .menus
+        .iter()
+        .find(|record| record.handle == crate::handles::Hmenu::from(menu))
+        .and_then(|record| record.items.first())
+    else {
+        panic!("the first item is the command item");
+    };
+    assert_eq!(text, "Renamed");
+    assert!(!enabled, "MF_GRAYED clears the enabled flag");
+    assert!(*checked, "MF_CHECKED sets the checked flag");
+    assert!(state.window_state().menu_dirty);
+}
+
+#[test]
+fn test_set_menu_item_info_w_keeps_the_label_when_the_mask_has_no_text() {
+    let mut state = default_winapi_state();
+    let mut engine = test_engine();
+    let menu = push_two_item_menu(&mut state);
+
+    // fMask = MIIM_STATE only: the label must survive untouched.
+    write_menu_item_info(
+        &mut engine,
+        MII,
+        TestMenuItemInfo {
+            f_mask: MIIM_STATE,
+            f_state: 0x0008, // MF_CHECKED
+            ..Default::default()
+        },
+    );
+    write_regs(&mut engine, menu, 0, 1, MII, 0);
+    assert_return_value!(
+        user32::handle_set_menu_item_info_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        1
+    );
+
+    let Some(crate::user32::MenuEntry::Item { text, checked, .. }) = state
+        .window_state()
+        .menus
+        .iter()
+        .find(|record| record.handle == crate::handles::Hmenu::from(menu))
+        .and_then(|record| record.items.first())
+    else {
+        panic!("the first item is the command item");
+    };
+    assert_eq!(text, "Exit", "a state-only update must not blank the label");
+    assert!(*checked);
+}
+
+#[test]
+fn test_set_menu_item_info_unknown_item_answers_zero() {
+    let mut state = default_winapi_state();
+    let mut engine = test_engine();
+    let menu = push_two_item_menu(&mut state);
+
+    write_menu_item_info(
+        &mut engine,
+        MII,
+        TestMenuItemInfo {
+            f_mask: MIIM_STATE,
+            ..Default::default()
+        },
+    );
+    write_regs(&mut engine, menu, 999, 0, MII, 0);
+    assert_return_value!(
+        user32::handle_set_menu_item_info_a(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+}
+
+#[test]
+fn test_track_popup_menu_ex_selects_nothing() {
+    let mut state = default_winapi_state();
+    let mut engine = test_engine();
+    let menu = push_two_item_menu(&mut state);
+
+    write_regs(&mut engine, menu, 0x0100, 10, 10, 0);
+    assert_return_value!(
+        user32::handle_track_popup_menu_ex(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0
+    );
+}
