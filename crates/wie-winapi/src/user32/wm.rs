@@ -65,6 +65,8 @@ impl WinMsg {
     pub const WM_KEYUP: Self = Self(0x0101);
     /// A system setting changed; `lParam` names it.
     pub const WM_SETTINGCHANGE: Self = Self(0x001A);
+    /// `wParam` is the colour depth, `lParam` the size of the primary display.
+    pub const WM_DISPLAYCHANGE: Self = Self(0x007E);
     pub const WM_CHAR: Self = Self(0x0102);
     pub const WM_DEADCHAR: Self = Self(0x0103);
     pub const WM_SYSKEYDOWN: Self = Self(0x0104);
