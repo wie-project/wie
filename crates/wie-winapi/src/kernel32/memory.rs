@@ -20,6 +20,8 @@ const PAGE_READWRITE: u32 = 0x04;
 const PAGE_WRITECOPY: u32 = 0x08;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+/// `FILE_MAP_WRITE` (`MapViewOfFile` access bit; `FILE_MAP_ALL_ACCESS` has it).
+const FILE_MAP_WRITE: u64 = 0x2;
 /// Byte size of `MEMORY_BASIC_INFORMATION` (winnt.h, Win64).
 const MEMORY_BASIC_INFORMATION_SIZE: u64 = 48;
 
@@ -173,7 +175,7 @@ pub fn handle_map_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let mapping_handle = engine
         .read_rcx()
         .context("failed to read RCX for MapViewOfFile")?;
-    let _desired_access = engine
+    let desired_access = engine
         .read_rdx()
         .context("failed to read RDX for MapViewOfFile")?;
     let offset_high = engine
@@ -184,7 +186,14 @@ pub fn handle_map_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         .context("failed to read R9 for MapViewOfFile")?;
     let num_bytes =
         arg(engine, 4).context("failed to read dwNumberOfBytesToMap for MapViewOfFile")?;
-    map_view_of_file(ctx, mapping_handle, offset_high, offset_low, num_bytes)
+    map_view_of_file(
+        ctx,
+        mapping_handle,
+        desired_access,
+        offset_high,
+        offset_low,
+        num_bytes,
+    )
 }
 
 /// Handles `KERNEL32.dll!MapViewOfFileEx`.
@@ -198,7 +207,7 @@ pub fn handle_map_view_of_file_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     let mapping_handle = engine
         .read_rcx()
         .context("failed to read RCX for MapViewOfFileEx")?;
-    let _desired_access = engine
+    let desired_access = engine
         .read_rdx()
         .context("failed to read RDX for MapViewOfFileEx")?;
     let offset_high = engine
@@ -209,7 +218,14 @@ pub fn handle_map_view_of_file_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApi
         .context("failed to read R9 for MapViewOfFileEx")?;
     let num_bytes =
         arg(engine, 4).context("failed to read dwNumberOfBytesToMap for MapViewOfFileEx")?;
-    map_view_of_file(ctx, mapping_handle, offset_high, offset_low, num_bytes)
+    map_view_of_file(
+        ctx,
+        mapping_handle,
+        desired_access,
+        offset_high,
+        offset_low,
+        num_bytes,
+    )
 }
 
 /// Shared `MapViewOfFile`/`MapViewOfFileEx` body: copy the mapping's bytes at
@@ -217,6 +233,7 @@ pub fn handle_map_view_of_file_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 fn map_view_of_file(
     ctx: &mut HandlerContext<'_>,
     mapping_handle: u64,
+    desired_access: u64,
     offset_high: u64,
     offset_low: u64,
     num_bytes: u64,
@@ -284,12 +301,15 @@ fn map_view_of_file(
     engine
         .mem_write(va, slice)
         .context("failed to copy mapped file bytes into guest memory")?;
-    let snapshot = slice.to_vec();
+    // Only a view mapped for writing has changes to find later: the others keep
+    // no second copy (`FILE_MAP_COPY` changes stay private to the view).
+    let snapshot = (desired_access & FILE_MAP_WRITE != 0).then(|| slice.to_vec());
     crate::kernel32::file_io::coherence::register_view(
         state,
         va,
         &mapping.guest_path,
         offset,
+        view_len,
         snapshot,
     );
     state.process.last_error = 0;

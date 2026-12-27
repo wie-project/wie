@@ -132,6 +132,9 @@ pub struct Mirror {
     /// recycle knows nothing about the pages a peer still holds, and the entry
     /// costs only the next store's fault, which takes it out anyway.
     code_pages: BTreeSet<u64>,
+    /// Pages just taken out of `code_pages` whose drop is not published yet
+    /// ([`Self::drop_published`]).
+    leaving: Vec<u64>,
 }
 
 impl Mirror {
@@ -242,6 +245,26 @@ impl Mirror {
         Ok(changed)
     }
 
+    /// Whether a vCPU may have a translation of a page of `[va, va + len)` that
+    /// no published drop names. Pages stay registered when their translations
+    /// are dropped, so `true` may be out of date and `false` never is.
+    #[must_use]
+    pub fn holds_code(&self, va: u64, len: u64) -> bool {
+        let (first, end) = pages_of(va, len);
+        first < end
+            && (self.code_pages.range(first..end).next().is_some()
+                || self.leaving.iter().any(|at| (first..end).contains(at)))
+    }
+
+    /// The drop of a page [`Self::fault_in`] or [`Self::reclaim_code`] took the
+    /// mark from is published. Until then a peer still holds its translations,
+    /// though the mark is gone.
+    pub fn drop_published(&mut self, page: u64) {
+        if let Some(at) = self.leaving.iter().position(|&left| left == page) {
+            self.leaving.swap_remove(at);
+        }
+    }
+
     /// Undo a [`Self::mark_code`] a peer made of `page` while this vCPU was
     /// storing to it from the host, outside stage 1.
     ///
@@ -258,6 +281,7 @@ impl Mirror {
         if !self.code_pages.remove(&page) {
             return Ok(false);
         }
+        self.leaving.push(page);
         if let Some(entry) = self.pages.get_mut(&page) {
             entry.read_only = false;
             vm.set_page_pa(page, Some(entry.pa), false);
@@ -293,6 +317,7 @@ impl Mirror {
         // page, and the caller drops what the store invalidates. One fault per
         // patch, and no page left writable for a peer to stumble through.
         if write && self.code_pages.remove(&page) {
+            self.leaving.push(page);
             if let Some(entry) = self.pages.get_mut(&page) {
                 entry.read_only = false;
                 vm.set_page_pa(page, Some(entry.pa), false);

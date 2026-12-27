@@ -13,19 +13,19 @@ use crate::regs::{RegFile, Rflags};
 use super::sse::{x86_nan32, x86_nan64};
 use super::{StepExecError, effective_address, read_mem_value, read_op, write_mem_value, write_op};
 
-type Vec256 = (u128, u128);
+pub(super) type Vec256 = (u128, u128);
 
 fn is_ymm_op(instr: &Instruction, op: u32) -> bool {
     instr.op_kind(op) == OpKind::Register && instr.op_register(op).is_ymm()
 }
 
-fn is_256(instr: &Instruction) -> bool {
+pub(super) fn is_256(instr: &Instruction) -> bool {
     (0..instr.op_count()).any(|i| is_ymm_op(instr, i))
         || (0..instr.op_count())
             .any(|i| instr.op_kind(i) == OpKind::Memory && instr.memory_size().size() == 32)
 }
 
-fn read_vec(
+pub(super) fn read_vec(
     mem: &GuestMemory,
     regs: &RegFile,
     instr: &Instruction,
@@ -85,7 +85,7 @@ fn read_mem_u128(mem: &GuestMemory, addr: u64, nbytes: usize) -> Result<u128, St
     Ok(u128::from_le_bytes(buf))
 }
 
-fn write_vec(
+pub(super) fn write_vec(
     mem: &GuestMemory,
     regs: &mut RegFile,
     instr: &Instruction,
@@ -148,7 +148,7 @@ fn from_f64x2(lanes: [f64; 2]) -> u128 {
 }
 
 /// A `(lo, hi)` pair as its 32 little-endian bytes.
-fn vec_bytes(value: Vec256) -> [u8; 32] {
+pub(super) fn vec_bytes(value: Vec256) -> [u8; 32] {
     let mut out = [0_u8; 32];
     out[0..16].copy_from_slice(&value.0.to_le_bytes());
     out[16..32].copy_from_slice(&value.1.to_le_bytes());
@@ -1009,7 +1009,19 @@ fn exec_vex(
         }
 
         // ── FMA3 ──────────────────────────────────────────────────────────
-        M::Vfmadd132ps
+        M::Vfmaddsub132ps
+        | M::Vfmaddsub213ps
+        | M::Vfmaddsub231ps
+        | M::Vfmaddsub132pd
+        | M::Vfmaddsub213pd
+        | M::Vfmaddsub231pd
+        | M::Vfmsubadd132ps
+        | M::Vfmsubadd213ps
+        | M::Vfmsubadd231ps
+        | M::Vfmsubadd132pd
+        | M::Vfmsubadd213pd
+        | M::Vfmsubadd231pd
+        | M::Vfmadd132ps
         | M::Vfmadd213ps
         | M::Vfmadd231ps
         | M::Vfmsub132ps
@@ -1769,7 +1781,7 @@ fn exec_vpextr(
     }
 }
 
-fn apply_unary(
+pub(super) fn apply_unary(
     mem: &GuestMemory,
     regs: &mut RegFile,
     instr: &Instruction,
@@ -2099,7 +2111,23 @@ fn exec_fma3(
     wide: bool,
 ) -> Result<(), StepExecError> {
     use Mnemonic as M;
-    let m = instr.mnemonic();
+    // The alternating forms are the plain one with the addend's sign flipped on
+    // the even lanes (`fmaddsub`) or the odd ones (`fmsubadd`).
+    let (m, subtracts) = match instr.mnemonic() {
+        M::Vfmaddsub132ps => (M::Vfmadd132ps, Some(0)),
+        M::Vfmaddsub213ps => (M::Vfmadd213ps, Some(0)),
+        M::Vfmaddsub231ps => (M::Vfmadd231ps, Some(0)),
+        M::Vfmaddsub132pd => (M::Vfmadd132pd, Some(0)),
+        M::Vfmaddsub213pd => (M::Vfmadd213pd, Some(0)),
+        M::Vfmaddsub231pd => (M::Vfmadd231pd, Some(0)),
+        M::Vfmsubadd132ps => (M::Vfmadd132ps, Some(1)),
+        M::Vfmsubadd213ps => (M::Vfmadd213ps, Some(1)),
+        M::Vfmsubadd231ps => (M::Vfmadd231ps, Some(1)),
+        M::Vfmsubadd132pd => (M::Vfmadd132pd, Some(1)),
+        M::Vfmsubadd213pd => (M::Vfmadd213pd, Some(1)),
+        M::Vfmsubadd231pd => (M::Vfmadd231pd, Some(1)),
+        plain => (plain, None),
+    };
     let is_double = matches!(
         m,
         M::Vfmadd132pd
@@ -2267,29 +2295,31 @@ fn exec_fma3(
         _ => (op2, op3, op1),
     };
 
+    let subtracts = |lane: usize| subtracts.map_or(sub_c, |parity| lane % 2 == parity);
     // x86 picks the first NaN in formula order (multiplicand, multiplier,
     // addend) and never negates it; one made from ordinary inputs is the
     // default NaN. See `x86_f32`.
-    let fma32 = |x: f32, y: f32, z: f32| -> f32 {
+    let fma32 = |lane: usize, x: f32, y: f32, z: f32| -> f32 {
         if let Some(nan) = [x, y, z].into_iter().find(|v| v.is_nan()) {
             return f32::from_bits(nan.to_bits() | 0x0040_0000);
         }
         let x = if neg_prod { -x } else { x };
-        let z = if sub_c { -z } else { z };
+        let z = if subtracts(lane) { -z } else { z };
         x86_nan32(x.mul_add(y, z), false)
     };
-    let fma64 = |x: f64, y: f64, z: f64| -> f64 {
+    let fma64 = |lane: usize, x: f64, y: f64, z: f64| -> f64 {
         if let Some(nan) = [x, y, z].into_iter().find(|v| v.is_nan()) {
             return f64::from_bits(nan.to_bits() | 0x0008_0000_0000_0000);
         }
         let x = if neg_prod { -x } else { x };
-        let z = if sub_c { -z } else { z };
+        let z = if subtracts(lane) { -z } else { z };
         x86_nan64(x.mul_add(y, z), false)
     };
 
     if is_scalar {
         let packed = if is_double {
             let r = fma64(
+                0,
                 f64::from_bits(a.0 as u64),
                 f64::from_bits(b.0 as u64),
                 f64::from_bits(c.0 as u64),
@@ -2297,6 +2327,7 @@ fn exec_fma3(
             (op1.0 & !u128::from(u64::MAX)) | u128::from(r.to_bits())
         } else {
             let r = fma32(
+                0,
                 f32::from_bits(a.0 as u32),
                 f32::from_bits(b.0 as u32),
                 f32::from_bits(c.0 as u32),
@@ -2309,14 +2340,14 @@ fn exec_fma3(
     let lane = |x: u128, y: u128, z: u128| {
         if is_double {
             let (xl, yl, zl) = (as_f64x2(x), as_f64x2(y), as_f64x2(z));
-            from_f64x2([fma64(xl[0], yl[0], zl[0]), fma64(xl[1], yl[1], zl[1])])
+            from_f64x2([fma64(0, xl[0], yl[0], zl[0]), fma64(1, xl[1], yl[1], zl[1])])
         } else {
             let (xl, yl, zl) = (as_f32x4(x), as_f32x4(y), as_f32x4(z));
             from_f32x4([
-                fma32(xl[0], yl[0], zl[0]),
-                fma32(xl[1], yl[1], zl[1]),
-                fma32(xl[2], yl[2], zl[2]),
-                fma32(xl[3], yl[3], zl[3]),
+                fma32(0, xl[0], yl[0], zl[0]),
+                fma32(1, xl[1], yl[1], zl[1]),
+                fma32(2, xl[2], yl[2], zl[2]),
+                fma32(3, xl[3], yl[3], zl[3]),
             ])
         }
     };
@@ -2495,7 +2526,7 @@ mod tests {
         // and the data on the store, so the store puts its payload in `ymm2`.
         let code = [
             0xc4, 0xe2, 0x75, 0x8c, 0x00, // vpmaskmovd ymm0, ymm1, [rax]
-            0xc4, 0xe2, 0x6d, 0x8e, 0x08, // vpmaskmovd [rax], ymm2, ymm1
+            0xc4, 0xe2, 0x75, 0x8e, 0x10, // vpmaskmovd [rax], ymm1, ymm2
         ];
         let mut mem = GuestMemory::new();
         let base = 0x10000_u64;

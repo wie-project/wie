@@ -57,6 +57,8 @@ pub struct MirrorWindow {
     /// guest wants a title bar (`WS_CAPTION`) — see
     /// [`crate::user32::FrameStyle::from_guest_style`].
     pub style: u32,
+    /// The guest draws the caption itself, whatever `style` says.
+    pub guest_frame: bool,
 }
 
 /// The mirrored window state + the pending host→guest keyboard writes.

@@ -23,6 +23,103 @@ use crate::error::{Error, Result, check_range};
 use crate::sync::Fence;
 use crate::texture::{PixelFormat, Texture};
 
+/// A box of texels in one mip level of one array slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureRegion {
+    /// Array slice, or cube face; `0` for a 3D texture.
+    pub slice: u32,
+    /// Mip level.
+    pub mip: u32,
+    /// First texel, `z` being the depth plane of a 3D texture.
+    pub origin: [u32; 3],
+    /// Extent in texels; the depth is 1 unless the texture is 3D.
+    pub size: [u32; 3],
+}
+
+impl TextureRegion {
+    /// Check the box against `texture`, and convert it for Metal.
+    ///
+    /// A block-compressed box must start on a block boundary; it may end short
+    /// of one only at the level's own edge, which is what Metal allows.
+    fn check(&self, what: &'static str, texture: &Texture) -> Result<(MTLOrigin, MTLSize)> {
+        check_range(
+            what,
+            u64::from(self.slice),
+            1,
+            u64::from(texture.array_length()),
+        )?;
+        check_range(
+            what,
+            u64::from(self.mip),
+            1,
+            u64::from(texture.mip_levels()),
+        )?;
+        if self.size.contains(&0) {
+            return Err(Error::InvalidArgument("blit region must be non-empty"));
+        }
+        let (width, height) = level_size(texture, self.mip);
+        let depth = (u64::from(texture.depth()) >> self.mip.min(63)).max(1);
+        for (axis, limit) in [width, height, depth].into_iter().enumerate() {
+            let origin = u64::from(self.origin.get(axis).copied().unwrap_or(0));
+            let size = u64::from(self.size.get(axis).copied().unwrap_or(0));
+            check_range(what, origin, size, limit)?;
+            let Some((edge, _)) = texture.pixel_format().block_dimensions() else {
+                continue;
+            };
+            let edge = u64::from(edge);
+            if axis < 2
+                && (!origin.is_multiple_of(edge)
+                    || (!size.is_multiple_of(edge) && origin.saturating_add(size) != limit))
+            {
+                return Err(Error::InvalidArgument(
+                    "compressed blit regions must be block-aligned",
+                ));
+            }
+        }
+        let [x, y, z] = self.origin.map(u64::from);
+        let [w, h, d] = self.size.map(u64::from);
+        Ok((
+            MTLOrigin {
+                x: to_ns(x)?,
+                y: to_ns(y)?,
+                z: to_ns(z)?,
+            },
+            MTLSize {
+                width: to_ns(w)?,
+                height: to_ns(h)?,
+                depth: to_ns(d)?,
+            },
+        ))
+    }
+
+    /// Check `pitches` (bytes per row, bytes per image) at `offset` of `buffer`
+    /// against the texels this box moves.
+    fn check_buffer(
+        &self,
+        what: &'static str,
+        format: PixelFormat,
+        buffer: &Buffer,
+        offset: u64,
+        pitches: (u64, u64),
+    ) -> Result<()> {
+        let (row, image) = pitches;
+        let [width, height, depth] = self.size;
+        let row_bytes = u64::from(format.min_bytes_per_row(width));
+        let rows = u64::from(format.row_count(height));
+        if row < row_bytes || image < row.saturating_mul(rows.saturating_sub(1)) {
+            return Err(Error::InvalidArgument(
+                "blit pitch is smaller than the region it covers",
+            ));
+        }
+        // The last row of the last plane needs only its own texels.
+        let needed = image
+            .saturating_mul(u64::from(depth.saturating_sub(1)))
+            .saturating_add(row.saturating_mul(rows.saturating_sub(1)))
+            .saturating_add(row_bytes);
+        check_range(what, offset, needed, buffer.len())
+    }
+}
+
 /// An open blit encoder. Every copy is recorded immediately; nothing runs until
 /// the command buffer is committed.
 pub struct BlitEncoder<'a> {
@@ -192,6 +289,134 @@ impl BlitEncoder<'_> {
             size,
         )?;
         self.encode_texture_to_texture(src, src_mip, src_origin, dst, dst_mip, dst_origin, size)
+    }
+
+    /// Copy pitched bytes of `src` into a box of texels of `dst`, in any slice or
+    /// depth plane.
+    ///
+    /// `pitches` is `(bytes per row, bytes per image)`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfBounds`] when the box leaves the texture or the buffer, and
+    /// [`Error::InvalidArgument`] for a pitch below one row or a combined
+    /// depth-stencil format, whose planes have no single buffer layout.
+    #[expect(unsafe_code, reason = "Metal's copy is unchecked on the GPU side")]
+    pub fn upload_region(
+        &self,
+        src: &Buffer,
+        src_offset: u64,
+        pitches: (u64, u64),
+        dst: &Texture,
+        region: &TextureRegion,
+    ) -> Result<()> {
+        let (origin, size) = region.check("blit texture region", dst)?;
+        reject_combined_depth(dst)?;
+        region.check_buffer(
+            "blit source buffer",
+            dst.pixel_format(),
+            src,
+            src_offset,
+            pitches,
+        )?;
+        let (offset, row, image) = (to_ns(src_offset)?, to_ns(pitches.0)?, to_ns(pitches.1)?);
+        let (slice, mip) = (
+            to_ns(u64::from(region.slice))?,
+            to_ns(u64::from(region.mip))?,
+        );
+        // SAFETY: the box was checked against `dst`'s slice, level and extent,
+        // and the pitched range it reads against `src`'s length.
+        unsafe {
+            self.raw
+                .copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    src.raw(), offset, row, image, size, dst.raw(), slice, mip, origin,
+                );
+        }
+        Ok(())
+    }
+
+    /// The reverse of [`Self::upload_region`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::upload_region`].
+    #[expect(unsafe_code, reason = "Metal's copy is unchecked on the GPU side")]
+    pub fn download_region(
+        &self,
+        src: &Texture,
+        region: &TextureRegion,
+        dst: &Buffer,
+        dst_offset: u64,
+        pitches: (u64, u64),
+    ) -> Result<()> {
+        let (origin, size) = region.check("blit texture region", src)?;
+        reject_combined_depth(src)?;
+        region.check_buffer(
+            "blit destination buffer",
+            src.pixel_format(),
+            dst,
+            dst_offset,
+            pitches,
+        )?;
+        let (offset, row, image) = (to_ns(dst_offset)?, to_ns(pitches.0)?, to_ns(pitches.1)?);
+        let (slice, mip) = (
+            to_ns(u64::from(region.slice))?,
+            to_ns(u64::from(region.mip))?,
+        );
+        // SAFETY: the box was checked against `src`'s slice, level and extent,
+        // and the pitched range it writes against `dst`'s length.
+        unsafe {
+            self.raw
+                .copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                    src.raw(), slice, mip, origin, size, dst.raw(), offset, row, image,
+                );
+        }
+        Ok(())
+    }
+
+    /// Copy `region` of `src` to `(slice, mip, origin)` of `dst`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when the two differ in pixel format or sample
+    /// count, and [`Error::OutOfBounds`] when either box leaves its texture.
+    #[expect(unsafe_code, reason = "Metal's copy is unchecked on the GPU side")]
+    pub fn copy_region(
+        &self,
+        src: &Texture,
+        region: &TextureRegion,
+        dst: &Texture,
+        dst_slice: u32,
+        dst_mip: u32,
+        dst_origin: [u32; 3],
+    ) -> Result<()> {
+        if src.pixel_format() != dst.pixel_format() || src.sample_count() != dst.sample_count() {
+            return Err(Error::InvalidArgument(
+                "blit textures must share a pixel format and sample count",
+            ));
+        }
+        let (src_origin, size) = region.check("blit source texture region", src)?;
+        let (origin, _) = TextureRegion {
+            slice: dst_slice,
+            mip: dst_mip,
+            origin: dst_origin,
+            size: region.size,
+        }
+        .check("blit destination texture region", dst)?;
+        let (src_slice, src_mip) = (
+            to_ns(u64::from(region.slice))?,
+            to_ns(u64::from(region.mip))?,
+        );
+        let (slice, mip) = (to_ns(u64::from(dst_slice))?, to_ns(u64::from(dst_mip))?);
+        // SAFETY: both boxes were checked against their own texture's slice,
+        // level and extent, and the formats and sample counts match.
+        unsafe {
+            self.raw
+                .copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    src.raw(), src_slice, src_mip, src_origin, size, dst.raw(), slice, mip, origin,
+                );
+        }
+        Ok(())
     }
 
     /// Fill `texture`'s mip chain down to level 0 from level 0.
@@ -472,6 +697,18 @@ fn check_region(
                 "compressed blit regions must be block-aligned",
             ));
         }
+    }
+    Ok(())
+}
+
+/// Refuse a combined depth-stencil texture on one side of a buffer copy: Metal
+/// needs the plane named, and this crate has no caller that wants one plane.
+fn reject_combined_depth(texture: &Texture) -> Result<()> {
+    let format = texture.pixel_format();
+    if format.is_depth() && format.has_stencil() {
+        return Err(Error::InvalidArgument(
+            "a combined depth-stencil texture has no single buffer layout",
+        ));
     }
     Ok(())
 }

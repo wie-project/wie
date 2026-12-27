@@ -1,4 +1,5 @@
 use super::scancodes::{ScanCode, Side, scan_code, virtual_key};
+use super::wm::WinMsg;
 use super::{
     Context, HandlerContext, Result, TME_CANCEL, TME_HOVER, TME_LEAVE, WinApiHandlerResult,
     read_guest_bytes, with_typed_read, with_typed_write, write_guest_bytes,
@@ -18,10 +19,7 @@ pub fn handle_get_async_key_state(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 
     // Bit 15: key is currently down.  Bit 0: key was pressed since last call.
     let key_state = key_state_byte(state, virtual_key);
-    let mut result = u64::from(key_state & 0x80);
-    if result != 0 {
-        result |= 1; // most-significant bit set → key down
-    }
+    let result = if key_state & 0x80 != 0 { 0x8001 } else { 0 };
 
     ctx.finish(result)
 }
@@ -153,6 +151,17 @@ pub fn handle_set_cursor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let previous_cursor = state.set_active_cursor(cursor_handle);
     let hidden = state.cursor_hidden();
     state.window_state().touch_window_mirror();
+    if cursor_handle != 0 {
+        state
+            .present()
+            .channel
+            .set_cursor_id(super::stock_cursor_id(cursor_handle));
+    }
+    // Hovering changes the cursor without a repaint, so nothing else would
+    // bring the host around to apply it.
+    if cursor_handle != previous_cursor {
+        crate::capability::PresentAccess::wake_presenter(state);
+    }
 
     // The one place the guest's cursor intent becomes observable: a NULL
     // handle is SDL2 hiding the pointer (its `SDL_ShowCursor(0)` path) and a
@@ -268,7 +277,10 @@ pub fn handle_get_key_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     let virtual_key = usize::try_from(virtual_key_raw & 0xff)
         .context("GetKeyState virtual key does not fit usize")?;
 
-    let key_state = key_state_byte(state, virtual_key);
+    let key_state = match unread_key_edge(state, virtual_key) {
+        Some(pressed) => u8::from(!pressed) << 7,
+        None => key_state_byte(state, virtual_key),
+    };
 
     // window gains focus, so a call right after a WM_SETFOCUS is the guest's
     // own acknowledgement that SDL handed it a focus-gain event.
@@ -280,6 +292,25 @@ pub fn handle_get_key_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     };
 
     ctx.finish(return_value)
+}
+/// The edge (`true` = press) of the first message about `virtual_key` the
+/// calling thread has not read yet.
+///
+/// `GetKeyState` answers as of the last message read, so while one is still
+/// queued the key is in the state that message will change. Without this a
+/// guest that lags behind sees Ctrl already released when it reads the `S` of a
+/// quick Ctrl+S.
+fn unread_key_edge(state: &mut WinApiState, virtual_key: usize) -> Option<bool> {
+    let tid = state.kernel.threads.current_tid();
+    let queue = state.lock_message_queue();
+    queue.queues.messages(tid).iter().find_map(|message| {
+        let pressed = match WinMsg::from(message.message) {
+            WinMsg::WM_KEYDOWN | WinMsg::WM_SYSKEYDOWN => true,
+            WinMsg::WM_KEYUP | WinMsg::WM_SYSKEYUP => false,
+            _ => return None,
+        };
+        (usize::try_from(message.word_parameter).ok()? == virtual_key).then_some(pressed)
+    })
 }
 /// The Windows semantics WIE implements for the three key-state readers that
 /// carry mouse virtual-key slots — `GetKeyState`, `GetAsyncKeyState` and
@@ -402,6 +433,94 @@ fn scan_code_virtual_key(code: u64, extended: bool) -> u64 {
     virtual_key(make, extended, Side::Left).map_or(0, u64::from)
 }
 
+/// Handles `USER32.dll!ToUnicode` and `ToUnicodeEx`: the character a key
+/// produces under the key state the caller passes, on the en-US layout every
+/// other keyboard API reports.
+///
+/// Chromium builds `KeyboardEvent.key` from this call; answering 0 makes every
+/// key "Unidentified".
+pub fn handle_to_unicode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let virtual_key = read_arg(engine, ArgReg::Rcx, "ToUnicode")? & 0xffff_ffff;
+    let state_va = read_arg(engine, ArgReg::R8, "ToUnicode")?;
+    let buffer_va = read_arg(engine, ArgReg::R9, "ToUnicode")?;
+    let capacity = crate::win64_args::arg(engine, 4)? & 0xffff_ffff;
+    let mut keys = [0_u8; 256];
+    if state_va != 0 {
+        engine
+            .mem_read(state_va, &mut keys)
+            .context("failed to read the ToUnicode key state")?;
+    }
+    let key = |vk: usize| keys.get(vk).copied().unwrap_or(0);
+    let character = us_layout_char(
+        virtual_key,
+        key(VK_SHIFT) & 0x80 != 0,
+        key(VK_CAPITAL) & 1 != 0,
+        key(VK_CONTROL) & 0x80 != 0,
+        key(VK_MENU) & 0x80 != 0,
+    );
+    let Some(character) = character.filter(|_| buffer_va != 0 && capacity != 0) else {
+        return ctx.finish(0);
+    };
+    engine
+        .mem_write(buffer_va, &u16::from(character).to_le_bytes())
+        .context("failed to write the ToUnicode buffer")?;
+    ctx.finish(1)
+}
+
+const VK_SHIFT: usize = 0x10;
+const VK_CONTROL: usize = 0x11;
+const VK_MENU: usize = 0x12;
+const VK_CAPITAL: usize = 0x14;
+
+/// The character `virtual_key` produces on the en-US layout, all of which are
+/// ASCII, or `None` when it produces none.
+fn us_layout_char(
+    virtual_key: u64,
+    shift: bool,
+    caps: bool,
+    control: bool,
+    alt: bool,
+) -> Option<u8> {
+    let vk = u8::try_from(virtual_key).ok()?;
+    if control {
+        // Ctrl+letter is the control code; en-US has no AltGr characters.
+        return (vk.is_ascii_uppercase() && !alt).then_some(vk & 0x1f);
+    }
+    let (plain, shifted) = match vk {
+        // Backspace, Tab, Enter, Escape, Space.
+        0x08 | 0x09 | 0x0D | 0x1B | b' ' => (vk, vk),
+        b'A'..=b'Z' => {
+            let lower = vk.to_ascii_lowercase();
+            if caps { (vk, lower) } else { (lower, vk) }
+        }
+        b'0'..=b'9' => (
+            vk,
+            *b")!@#$%^&*(".get(usize::from(vk.saturating_sub(b'0')))?,
+        ),
+        // VK_NUMPAD0..=VK_NUMPAD9; with Shift they are the navigation keys.
+        0x60..=0x69 => (vk.saturating_sub(0x30), vk.saturating_sub(0x30)),
+        0x6A => (b'*', b'*'),
+        0x6B => (b'+', b'+'),
+        0x6D => (b'-', b'-'),
+        0x6E => (b'.', b'.'),
+        0x6F => (b'/', b'/'),
+        0xBA => (b';', b':'),
+        0xBB => (b'=', b'+'),
+        0xBC => (b',', b'<'),
+        0xBD => (b'-', b'_'),
+        0xBE => (b'.', b'>'),
+        0xBF => (b'/', b'?'),
+        0xC0 => (b'`', b'~'),
+        0xDB => (b'[', b'{'),
+        0xDC | 0xE2 => (b'\\', b'|'),
+        0xDD => (b']', b'}'),
+        0xDE => (b'\'', b'"'),
+        _ => return None,
+    };
+    Some(if shift { shifted } else { plain })
+}
+
 /// `MAPVK_VK_TO_CHAR`: the character the key produces with no modifier held, or
 /// 0 when it produces none.
 ///
@@ -421,7 +540,19 @@ fn vk_to_char(code: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::map_virtual_key;
+    use super::{map_virtual_key, us_layout_char};
+
+    #[test]
+    fn us_layout_follows_the_modifiers() {
+        let plain = |vk| us_layout_char(vk, false, false, false, false);
+        let shifted = |vk| us_layout_char(vk, true, false, false, false);
+        assert_eq!((plain(0x41), shifted(0x41)), (Some(b'a'), Some(b'A')));
+        assert_eq!((plain(0x32), shifted(0x32)), (Some(b'2'), Some(b'@')));
+        assert_eq!((plain(0xBF), shifted(0xBF)), (Some(b'/'), Some(b'?')));
+        assert_eq!(us_layout_char(0x41, true, true, false, false), Some(b'a'));
+        assert_eq!(us_layout_char(0x53, false, false, true, false), Some(0x13));
+        assert_eq!(plain(0x25), None, "VK_LEFT is not '%'");
+    }
 
     /// `MAPVK_*` type codes, spelled as a guest spells them.
     const VK_TO_VSC: u64 = 0;

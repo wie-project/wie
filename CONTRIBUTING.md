@@ -47,11 +47,11 @@ Treat a jump in that pin as a real regression. Measure on a quiet host and compa
 
 ## Code quality and lints
 
-Two mechanisms are machine-enforced, and the split is by crate. Do not quote either as a gate without checking that the crate you are touching is behind it. The lint-policy table in [`CLAUDE.md`](CLAUDE.md) is the source of truth for which row is which.
+Two mechanisms are machine-enforced, and the split is by crate. Do not quote either as a gate without checking that the crate you are touching is behind it. The attributes at the top of each crate's `lib.rs` are the source of truth.
 
 **Workspace table, every crate.** `[workspace.lints.clippy]` denies `todo`, `unimplemented`, `dbg_macro` and `print_stdout`. All workspace crates opt in with `[lints] workspace = true`, so the rustc denies bind everywhere as well: `unsafe_code`, unused imports, `unused_must_use`, `let_underscore_drop`, the 2018 idioms and the 2021 prelude collisions.
 
-**Per crate, in source.** Each `lib.rs` carries a `#![cfg_attr(not(test), deny(...))]` block for the panic family: `unwrap_used`, `expect_used`, `panic`. `wie-pe`, `wie-winapi`, `wie-runtime` and `wie-cli` carry it; `wie-cpu` is the exception, because its CPU and memory subtrees assert on instruction and memory invariants that the lint table in [`CLAUDE.md`](CLAUDE.md) counts. `indexing_slicing` is denied the same way in `wie-pe` and `wie-cli`, and `as_conversions` in `wie-pe`.
+**Per crate, in source.** Each `lib.rs` carries a `#![cfg_attr(not(test), deny(...))]` block for the panic family: `unwrap_used`, `expect_used`, `panic`. `wie-pe`, `wie-winapi`, `wie-runtime` and `wie-cli` carry it; `wie-cpu` is the exception, because its CPU and memory subtrees assert on instruction and memory invariants. `indexing_slicing` is denied the same way in `wie-pe` and `wie-cli`, and `as_conversions` in `wie-pe`.
 
 These are `deny`, not `warn`, so they fail the build even though `check.sh` and CI run clippy without `-D warnings`. Everything else clippy knows is advisory: write natural Rust, and prefer fixing the code over silencing the lint.
 
@@ -61,16 +61,16 @@ Clippy is clean across the workspace today, which is what makes this affordable:
 
 ## `unsafe`
 
-`unsafe` is allowed only in critical places, and it stays at the minimum a working change needs. In practice it is confined to four crates:
+`unsafe` is allowed only in critical places, and it stays at the minimum a working change needs. In practice it is confined to these crates:
 
-| Crate | Code sites | Where |
-| --- | --- | --- |
-| `wie-cpu` | 145 in 23 files, counted before the block JIT was removed | CPU and memory FFI: `vm/hv.rs` (the Hypervisor.framework calls), `mem/arena.rs`, `simd.rs`. Recount with the loop in [`CLAUDE.md`](CLAUDE.md) |
-| `safe-metal` | 62 in 10 files | objc2 calls behind a CPU-side check, plus the `unsafe impl Send`/`Sync` pairs a `Retained`-holding wrapper needs |
-| `wie-cli` | 43 in 3 files | macOS AppKit FFI for the print and page-setup panels |
-| `wie-winapi` | 33 in 6 files | the console host terminal, the NEON and raster paths, kernel32 sync |
+| Crate | Where |
+| --- | --- |
+| `wie-cpu` | CPU and memory FFI: `vm/hv.rs` (the Hypervisor.framework calls), `mem/arena.rs`, `simd.rs` |
+| `safe-metal`, `safe-media`, `safe-webkit` | objc2 calls behind a CPU-side check, plus the `unsafe impl Send`/`Sync` pairs a `Retained`-holding wrapper needs |
+| `wie-cli` | macOS AppKit FFI for the print and page-setup panels |
+| `wie-winapi` | the console host terminal, the NEON and raster paths, kernel32 sync |
 
-`wie-pe` and `wie-runtime` contain none.
+`wie-pe`, `wie-clr` and `wie-runtime` contain none.
 
 `unsafe_code = "deny"` is in the workspace table, so the permission has to be restated where the code is: a per-file `#![allow(unsafe_code)]` fence in the `wie-cpu` files that need it (the VM and memory subtrees), or an item-level `#[expect(unsafe_code)]` everywhere else. Every `unsafe` block carries a `// SAFETY:` comment naming the invariants the caller must uphold. That comment is a review rule, not a lint, which makes it the one thing on this page a machine will not catch for you.
 

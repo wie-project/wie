@@ -18,13 +18,63 @@
 //! also why the session is built inside the child's host thread rather than
 //! here — a vCPU belongs to the thread that created it.
 
-use super::MAX_API_QUANTUM;
+use super::{MAX_API_QUANTUM, RuntimeSession};
 use crate::mt_runtime::OrderedState;
 use crate::quantum::{QuantumCore, Step};
 use crate::trace::EntryTraceTermination;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use wie_cpu::activity::{self, Activity, Wait};
 use wie_winapi::port::{InheritedHandle, StartGate};
+
+/// Run a child to its exit code.
+///
+/// One `run_until_stop` is a quantum, not a lifetime: a child that used up its
+/// API-stop budget or went idle in `GetMessage` is still running.
+fn run_child(child: &mut RuntimeSession, pid: u32) -> u32 {
+    /// Longest park on an idle message queue, so a missed wake costs one pass.
+    const PARK_CAP: Duration = Duration::from_millis(50);
+    loop {
+        let summary = match child.run_until_stop(MAX_API_QUANTUM) {
+            Ok(summary) => summary,
+            Err(error) => {
+                tracing::error!(pid, error = %error, "child session stopped with an error");
+                return 1;
+            }
+        };
+        match summary.termination {
+            EntryTraceTermination::ExitProcess { code } => return code,
+            EntryTraceTermination::ApiLimit
+            | EntryTraceTermination::GuestCallbackRequested { .. } => {}
+            EntryTraceTermination::WaitingForMessage => {
+                let wait = child.next_timer_deadline().map_or(PARK_CAP, |deadline| {
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(PARK_CAP)
+                });
+                let _wait = activity::enter(Activity::Wait(Wait::Message));
+                let Some(signal) = child.guest_handle().message_signal() else {
+                    std::thread::sleep(wait);
+                    continue;
+                };
+                let mut triggered = signal.triggered.lock().unwrap_or_else(|e| e.into_inner());
+                if !*triggered {
+                    triggered = signal
+                        .cvar
+                        .wait_timeout(triggered, wait)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                *triggered = false;
+            }
+            other => {
+                tracing::error!(pid, termination = ?other, "child session stopped");
+                return 1;
+            }
+        }
+    }
+}
 
 /// The guest-visible bits of one pending child spawn, moved out of the control
 /// signal so this module never names the signal type.
@@ -32,12 +82,16 @@ use wie_winapi::port::{InheritedHandle, StartGate};
 pub(crate) struct ChildSpawnRequest {
     /// Child PE already resolved guest→host through the parent's volumes.
     pub(crate) host_path: PathBuf,
-    /// Command-line args after argv[0].
-    pub(crate) guest_args: Vec<String>,
+    /// The child's whole command line, as `CreateProcess` was given it.
+    pub(crate) command_line: String,
+    /// The child's whole environment, already resolved by the handler.
+    pub(crate) environment: Vec<(String, String)>,
+    /// Guest path of the child's current directory.
+    pub(crate) current_directory: String,
     /// Objects the child re-registers under the parent's handle values.
     pub(crate) inherited: Vec<InheritedHandle>,
-    /// `STARTF_USESTDHANDLES` handles, when requested.
-    pub(crate) std_handles: Option<[u64; 3]>,
+    /// The child's std handles and CRT files.
+    pub(crate) stdio: wie_winapi::port::SpawnStdio,
     /// `CREATE_SUSPENDED`: build the child, then park its primary thread on a
     /// [`StartGate`] at suspend count 1 instead of running it.
     pub(crate) create_suspended: bool,
@@ -72,9 +126,11 @@ pub(crate) fn spawn_child_process(
 ) -> Step {
     let ChildSpawnRequest {
         host_path,
-        guest_args,
+        command_line,
+        environment,
+        current_directory,
         inherited,
-        std_handles,
+        stdio,
         create_suspended,
     } = request;
 
@@ -149,7 +205,7 @@ pub(crate) fn spawn_child_process(
     // The command line is what tells a multi-process guest's children apart:
     // Chromium's `--type=…` is the only thing that says which child this is,
     // and every other child log line is unmatchable without it.
-    let child_args = guest_args.join(" ");
+    let child_args = command_line.clone();
     let spawned = std::thread::Builder::new()
         .name(format!("wie-child-{pid}"))
         .stack_size(8 * 1024 * 1024)
@@ -161,14 +217,15 @@ pub(crate) fn spawn_child_process(
                 crate::SessionOptions {
                     bottle_root,
                     drive_d_root,
-                    guest_args,
+                    command_line: Some(command_line),
+                    current_directory: Some(current_directory),
                     process_id: Some(pid),
                     parent_process_id: parent_pid,
                     // `bInheritHandles`: objects re-register under the parent's
                     // handle values, and `STARTF_USESTDHANDLES` redirects the
                     // child's stdin/stdout/stderr onto them.
                     inherited_handles: inherited,
-                    std_handles,
+                    stdio,
                     ..crate::SessionOptions::default()
                 },
             ) {
@@ -184,6 +241,10 @@ pub(crate) fn spawn_child_process(
                     return;
                 }
             };
+            child.process.with_mut(|_, state| {
+                *state.environment_mut() = environment;
+                state.scheduler().attach_own_process(Arc::clone(&proc_obj));
+            });
             // Built: the image is mapped, the PEB/TEB and the handle table
             // exist, and the parent's cross-process memory ops can already
             // reach this address space. Report that BEFORE parking, because the
@@ -235,27 +296,17 @@ pub(crate) fn spawn_child_process(
                 args = %child_args,
                 "child guest process started"
             );
-            let summary = child.run_until_stop(MAX_API_QUANTUM);
-            let code = match &summary {
-                Ok(s) => match &s.termination {
-                    EntryTraceTermination::ExitProcess { code } => *code,
-                    _ => 1,
-                },
-                Err(error) => {
-                    tracing::error!(
-                        pid,
-                        error = %error,
-                        "child session stopped with an error"
-                    );
-                    1
-                }
-            };
+            let code = run_child(&mut child, pid);
             tracing::info!(
                 target: "wiegui",
                 pid,
                 code,
                 "child guest process exited"
             );
+            wie_winapi::port::forget_process_windows(pid);
+            child
+                .process
+                .with_mut(|_, state| wie_winapi::port::close_process_pipes(state));
             proc_obj.finish(code);
             thread_obj.finish(code);
         });

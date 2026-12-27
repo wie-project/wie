@@ -330,6 +330,42 @@ const _: () = {
     assert!(core::mem::offset_of!(WinRect, bottom) == 12, "bottom @12");
 };
 
+/// Win64 `WINDOWPOS` (winuser.h): `HWND hwnd` @0x00, `HWND hwndInsertAfter`
+/// @0x08, `int x, y, cx, cy` @0x10, `UINT flags` @0x20 — 40 bytes, align 8.
+#[derive(Debug, Clone, Copy, KnownLayout, Immutable, FromBytes, IntoBytes)]
+#[repr(C)]
+pub(crate) struct WinWindowPos {
+    pub(crate) hwnd: u64,
+    pub(crate) insert_after: u64,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) cx: i32,
+    pub(crate) cy: i32,
+    pub(crate) flags: u32,
+    pub(crate) _pad: u32,
+}
+
+/// Compile-time layout check for [`WinWindowPos`].
+const _: () = {
+    assert!(size_of::<WinWindowPos>() == 40);
+    assert!(core::mem::offset_of!(WinWindowPos, flags) == 0x20);
+};
+
+/// Win64 `NCCALCSIZE_PARAMS` (winuser.h): `RECT rgrc[3]` @0x00, `PWINDOWPOS
+/// lppos` @0x30 — 56 bytes, align 8.
+#[derive(Debug, Clone, Copy, KnownLayout, Immutable, FromBytes, IntoBytes)]
+#[repr(C)]
+pub(crate) struct WinNcCalcSizeParams {
+    pub(crate) rects: [WinRect; 3],
+    pub(crate) window_pos_va: u64,
+}
+
+/// Compile-time layout check for [`WinNcCalcSizeParams`].
+const _: () = {
+    assert!(size_of::<WinNcCalcSizeParams>() == 56);
+    assert!(core::mem::offset_of!(WinNcCalcSizeParams, window_pos_va) == 0x30);
+};
+
 /// Win64 `POINT` (windef.h): `LONG x` @0x00, `LONG y` @0x04 — 8 bytes,
 /// align 4.
 #[derive(Debug, Clone, Copy, KnownLayout, Immutable, FromBytes, IntoBytes)]

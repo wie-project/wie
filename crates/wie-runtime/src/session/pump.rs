@@ -12,8 +12,8 @@ use super::journal_api_return;
 use crate::hooks::ResolvedFakeApi;
 use crate::quantum::{FastStop, QuantumCore, QuantumHooks, Step};
 use crate::trace::{EntryTraceEvent, EntryTraceTermination, RuntimeRunSummary};
-use foldhash::HashMap;
 use anyhow::{Context, Result};
+use foldhash::HashMap;
 use std::sync::Arc;
 
 use crate::mt_runtime::OrderedState;
@@ -33,6 +33,43 @@ use wie_winapi::port::{
 /// can hand it to `with_winapi_ref` without restating the closure.
 fn winapi_is_dying(state: &WinApiState) -> bool {
     state.is_process_dying()
+}
+
+/// Whether a parked primary has to leave its wait: the process is over, or a
+/// Ctrl+C / host stop waits for the pump's boundary check.
+fn park_is_over(process: &crate::mt_runtime::ProcessResources) -> bool {
+    wie_winapi::port::session_stop_pending() || process.with_winapi_ref(winapi_is_dying)
+}
+
+/// Take the primary's lent vCPU back after a park, BEFORE guest registers are
+/// touched (`return_from_win64_api` reads/writes `rsp`/`rax`) or guest code
+/// runs again. Idempotent: a vCPU that was never lent (or already reclaimed)
+/// reclaims instantly. `Some(termination)` means the reclaim starved on a host
+/// stop or a dying process and the session must finish.
+fn reclaim_parked_vcpu(
+    process: &mut crate::mt_runtime::ProcessResources,
+    tid: u32,
+) -> Option<EntryTraceTermination> {
+    let winapi = &process.shared_winapi;
+    let stats = &process.lock_wait_stats;
+    let reclaimed = crate::quantum::reclaim_after_park(&mut *process.engine, tid, &mut || {
+        wie_winapi::port::session_stop_pending()
+            || crate::mt_runtime::lock_wait(winapi, stats).is_process_dying()
+    });
+    if matches!(reclaimed, Ok(crate::quantum::Reclaim::Ready)) {
+        return None;
+    }
+    if let Err(error) = &reclaimed {
+        tracing::warn!(%error, "primary thread lost its vCPU");
+    }
+    let code = crate::mt_runtime::lock_wait(&process.shared_winapi, &process.lock_wait_stats)
+        .worker_exit_code()
+        .unwrap_or(1);
+    Some(if wie_winapi::port::session_stop_pending() {
+        EntryTraceTermination::HostInterrupt
+    } else {
+        EntryTraceTermination::ExitProcess { code }
+    })
 }
 
 /// Primary-thread hook state for one `run_until_stop` segment.
@@ -152,22 +189,12 @@ impl<'a> SessionPumpHooks<'a> {
     fn dispatch_native_bridge<B, P>(
         &self,
         core: &mut QuantumCore<'_>,
-        mut guard: OrderedState<'_>,
+        guard: OrderedState<'_>,
         take_bridge: impl FnOnce(&mut WinApiState) -> Option<B>,
         invoke: impl FnOnce(Option<&B>) -> P,
         finish: impl FnOnce(&mut WinApiState, Option<B>, P),
     ) -> Step {
-        let bridge = take_bridge(&mut guard);
-        drop(guard);
-        let outcome = invoke(bridge.as_ref());
-        core.with_locked(|_, winapi_state| {
-            if winapi_state.active_tid() != self.primary_tid {
-                winapi_state.activate_thread(self.primary_tid);
-            }
-            wie_winapi::port::bind_current_tid(self.primary_tid);
-            finish(winapi_state, bridge, outcome);
-        });
-        Step::Next
+        run_native_bridge(core, guard, self.primary_tid, take_bridge, invoke, finish)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -472,8 +499,13 @@ impl<'a> SessionPumpHooks<'a> {
         // frame: a TRUE `WM_NCCREATE` installs the follow-up here, so the guest
         // runs `WM_CREATE` next and THAT return value completes the creation. A
         // FALSE one owes no follow-up and falls through to the completion,
-        // which returns NULL for the aborted window.
-        if let Some(request) = pending.kind.outer_return().nc_create_follow_up(lresult) {
+        // which returns NULL for the aborted window. `DestroyWindow` chains its
+        // messages the same way.
+        let outer_return = pending.kind.outer_return();
+        let follow_up = core.with_locked(|engine, winapi_state| {
+            wie_winapi::port::callback_follow_up(winapi_state, engine, outer_return, lresult)
+        })?;
+        if let Some(request) = follow_up {
             let trampoline = core.layout().callback_return_trampoline_va;
             core.with_locked(|engine, _| {
                 crate::guest_callback::install_guest_callback_continuation_frame(
@@ -1322,28 +1354,12 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                                 }
                             },
                         )),
-                    Ok(WinApiControlSignal::FileDialogBridgeRequested { request }) => {
-                        // The request is plain data (paths, a name, filters);
-                        // the pick comes back through the pending record the
-                        // handler left behind, exactly like the MessageBox
-                        // alert's chosen id.
-                        Ok(self.dispatch_native_bridge(
-                            core,
-                            guard,
-                            |winapi_state| winapi_state.present().file_dialog_bridge.take(),
-                            |bridge| bridge.and_then(|hook| hook(&request)),
-                            |winapi_state, bridge, picked| {
-                                winapi_state.present().file_dialog_bridge = bridge;
-                                if let Some(pending) = winapi_state
-                                    .window_state()
-                                    .pending_native_file_dialog
-                                    .as_mut()
-                                {
-                                    pending.pick = picked;
-                                }
-                            },
-                        ))
-                    }
+                    Ok(WinApiControlSignal::TaskDialogBridgeRequested { request }) => Ok(
+                        run_task_dialog_bridge(core, guard, self.primary_tid, &request),
+                    ),
+                    Ok(WinApiControlSignal::FileDialogBridgeRequested { request }) => Ok(
+                        run_file_dialog_bridge(core, guard, self.primary_tid, &request),
+                    ),
                     Ok(WinApiControlSignal::PrintJobBridgeRequested { request }) => {
                         // The request is moved in BY VALUE (the ~34 MB page
                         // canvases travel straight into the native pipeline —
@@ -1366,12 +1382,11 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                     }
                     Ok(WinApiControlSignal::ChildProcessSpawnRequested {
                         host_path,
-                        guest_args,
-                        // Informational today: the child always builds the
-                        // standard WIE guest env.
-                        inherit_environment: _,
+                        command_line,
+                        environment,
+                        current_directory,
                         inherited,
-                        std_handles,
+                        stdio,
                         create_suspended,
                     }) => {
                         // Shared with the worker policy (Chromium spawns its
@@ -1386,9 +1401,11 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                             caller_tid,
                             super::child_spawn::ChildSpawnRequest {
                                 host_path,
-                                guest_args,
+                                command_line,
+                                environment,
+                                current_directory,
                                 inherited,
-                                std_handles,
+                                stdio,
                                 create_suspended,
                             },
                         ))
@@ -1668,6 +1685,9 @@ impl super::RuntimeSession {
             hooks.prepare_first_quantum(&mut core)?;
         }
 
+        // Whether the last quantum ended on a plain stop. After a wait the
+        // threadpool is always polled: the guest may be about to wait again.
+        let mut busy = false;
         'outer: while hooks.charged_api < max_api {
             if hooks.noisy_api >= max_noisy_api {
                 termination = EntryTraceTermination::ApiLimit;
@@ -1706,8 +1726,40 @@ impl super::RuntimeSession {
                 break 'outer;
             }
 
+            // Headless capture: stop once the armed number of frames has been
+            // published (default 1). Armed per session (a global would also
+            // stop in-process children, which read any non-ExitProcess
+            // termination as a failure), checked at the same boundary as a
+            // host stop — the publish happens inside a quantum, so a
+            // GUI-loop-level flag would miss it on a guest that runs for
+            // minutes between quanta (Audacity does). The count is the
+            // channel's publish counter, so the stop lands at the first
+            // quantum boundary at which the target is reached — a guest
+            // publishing several frames per quantum overshoots it.
+            // `WaitingForMessage` is the capture-point termination: the GUI
+            // loop hands control back at it and the caller takes the frame.
+            let frame_stop_target = self
+                .process
+                .frame_stop_target
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if frame_stop_target != 0 {
+                let published = self.process.with_winapi_ref(|state| {
+                    state
+                        .try_present()
+                        .is_some_and(|p| p.channel_arc().published_frames() >= frame_stop_target)
+                });
+                if published {
+                    termination = EntryTraceTermination::WaitingForMessage;
+                    break 'outer;
+                }
+            }
+
             // Start any CreateThread workers before the next quantum.
-            self.process.drain_spawns()?;
+            if std::mem::take(&mut busy) {
+                self.process.drain_spawns_if_due()?;
+            } else {
+                self.process.drain_spawns()?;
+            }
 
             // Host-map reclamation (VM backend only; a no-op elsewhere). It
             // used to run inside `dispatch`, under the WinAPI state lock; it
@@ -1737,7 +1789,7 @@ impl super::RuntimeSession {
             };
 
             match step {
-                Step::Next | Step::PureCompute => {}
+                Step::Next | Step::PureCompute => busy = true,
                 Step::Stop(term) => {
                     termination = term;
                     break 'outer;
@@ -1748,10 +1800,10 @@ impl super::RuntimeSession {
                     break 'outer;
                 }
                 Step::Park(reason) => {
+                    let _wait = wie_cpu::activity::enter(crate::quantum::waiting_for(&reason));
                     // Under vCPU pressure the primary lends its vCPU while it
                     // blocks, as a worker does (`mt_runtime`'s park arm).
-                    let lent =
-                        crate::quantum::release_before_park(&mut *self.process.engine, &reason);
+                    crate::quantum::release_before_park(&mut *self.process.engine, &reason);
                     if crate::knobs::mt_debug() {
                         match reason {
                             HostParkReason::WaitObject { handle, timeout_ms } => {
@@ -1770,6 +1822,9 @@ impl super::RuntimeSession {
                             }
                             HostParkReason::Sleep { milliseconds } => {
                                 tracing::error!("[mt] primary park Sleep {milliseconds}ms");
+                            }
+                            HostParkReason::VBlank => {
+                                tracing::error!("[mt] primary park VBlank");
                             }
                             HostParkReason::WaitOnAddress { timeout_ms } => {
                                 tracing::error!("[mt] primary park WaitOnAddress {timeout_ms}ms");
@@ -1808,10 +1863,15 @@ impl super::RuntimeSession {
                             let queue = self
                                 .process
                                 .with_mut(|_, winapi_state| winapi_state.scheduler().cv_queue(cv));
-                            let woken = queue.wait(observed_gen, timeout_ms, || {
-                                drop(self.process.drain_spawns());
-                                self.process.with_winapi_ref(winapi_is_dying)
-                            });
+                            let woken = queue.wait(
+                                observed_gen,
+                                timeout_ms,
+                                crate::quantum::PARK_WAKE_CAP,
+                                || {
+                                    drop(self.process.drain_spawns());
+                                    self.process.with_winapi_ref(winapi_is_dying)
+                                },
+                            );
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
                             self.process.with_mut(|_, winapi_state| {
@@ -1891,6 +1951,10 @@ impl super::RuntimeSession {
                                                 base.min(if period > 0 { period } else { 50 })
                                                     .max(1)
                                             };
+                                            crate::quantum::release_before_park(
+                                                &mut *self.process.engine,
+                                                &reason,
+                                            );
                                             let _ = inbox.wait_bounded(
                                                 None,
                                                 std::time::Duration::from_millis(u64::from(bound)),
@@ -1937,6 +2001,9 @@ impl super::RuntimeSession {
                                             if remaining == 0 {
                                                 break bounded;
                                             }
+                                            if park_is_over(&self.process) {
+                                                break wie_winapi::port::WAIT_FAILED;
+                                            }
                                         }
                                     }
                                 }
@@ -1945,6 +2012,12 @@ impl super::RuntimeSession {
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
                             if !timer_wake {
+                                if let Some(term) =
+                                    reclaim_parked_vcpu(&mut self.process, primary_tid)
+                                {
+                                    termination = term;
+                                    break 'outer;
+                                }
                                 self.process.with_mut(|eng, winapi_state| {
                                     winapi_state.activate_thread(primary_tid);
                                     wie_winapi::port::bind_current_tid(primary_tid);
@@ -1974,12 +2047,13 @@ impl super::RuntimeSession {
                                 &winapi,
                                 &stats,
                                 primary_tid,
+                                crate::quantum::PARK_WAKE_CAP,
                                 &mut || drop(self.process.drain_spawns()),
                             );
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
                         }
-                        HostParkReason::Sleep { milliseconds } => {
+                        HostParkReason::Sleep { .. } | HostParkReason::VBlank => {
                             // A guest `Sleep` used to sleep INSIDE its handler,
                             // i.e. with the shared state lock held, so the
                             // presenter and every input handler waited out the
@@ -1995,15 +2069,17 @@ impl super::RuntimeSession {
                             // A host stop or termination signal cuts the sleep
                             // short so the pump's boundary check can take it;
                             // `Sleep(INFINITE)` would otherwise hold it forever.
-                            crate::quantum::sleep_unless(
-                                wie_winapi::port::sleep_park_duration(milliseconds),
-                                || {
-                                    wie_winapi::port::session_stop_pending()
-                                        || self.process.with_winapi_ref(winapi_is_dying)
-                                },
-                            );
+                            crate::quantum::sleep_unless(crate::quantum::sleep_of(&reason), || {
+                                wie_winapi::port::session_stop_pending()
+                                    || self.process.with_winapi_ref(winapi_is_dying)
+                            });
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
+                            if let Some(term) = reclaim_parked_vcpu(&mut self.process, primary_tid)
+                            {
+                                termination = term;
+                                break 'outer;
+                            }
                             self.process.with_mut(|eng, winapi_state| {
                                 winapi_state.activate_thread(primary_tid);
                                 wie_winapi::port::bind_current_tid(primary_tid);
@@ -2081,12 +2157,13 @@ impl super::RuntimeSession {
                                                         break;
                                                     }
                                                     drop(self.process.drain_spawns());
-                                                    let dying = self
-                                                        .process
-                                                        .with_winapi_ref(winapi_is_dying);
-                                                    if dying {
+                                                    if park_is_over(&self.process) {
                                                         break;
                                                     }
+                                                    crate::quantum::release_before_park(
+                                                        &mut *self.process.engine,
+                                                        &reason,
+                                                    );
                                                     // INFINITE wait: no deadline,
                                                     // tokens + 50 ms liveness cap.
                                                     inbox.wait_bounded(
@@ -2099,11 +2176,28 @@ impl super::RuntimeSession {
                                                 }
                                                 result
                                             } else {
-                                                wie_winapi::port::wait_multiple(
-                                                    &targets,
-                                                    req.wait_all,
-                                                    req.timeout_ms,
-                                                )
+                                                // Sliced like the bounded
+                                                // single wait above.
+                                                let mut remaining = req.timeout_ms;
+                                                loop {
+                                                    let slice = remaining.min(50);
+                                                    let bounded = wie_winapi::port::wait_multiple(
+                                                        &targets,
+                                                        req.wait_all,
+                                                        slice,
+                                                    );
+                                                    if bounded != wie_winapi::port::WAIT_TIMEOUT {
+                                                        break bounded;
+                                                    }
+                                                    drop(self.process.drain_spawns());
+                                                    remaining = remaining.saturating_sub(slice);
+                                                    if remaining == 0 {
+                                                        break bounded;
+                                                    }
+                                                    if park_is_over(&self.process) {
+                                                        break wie_winapi::port::WAIT_FAILED;
+                                                    }
+                                                }
                                             }
                                         }
                                         None => wie_winapi::port::WAIT_FAILED,
@@ -2113,6 +2207,11 @@ impl super::RuntimeSession {
                             };
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
+                            if let Some(term) = reclaim_parked_vcpu(&mut self.process, primary_tid)
+                            {
+                                termination = term;
+                                break 'outer;
+                            }
                             self.process.with_mut(|eng, winapi_state| {
                                 winapi_state.activate_thread(primary_tid);
                                 wie_winapi::port::bind_current_tid(primary_tid);
@@ -2218,6 +2317,10 @@ impl super::RuntimeSession {
                                                 let slice = timer_bound.unwrap_or(
                                                     std::time::Duration::from_millis(50),
                                                 );
+                                                crate::quantum::release_before_park(
+                                                    &mut *self.process.engine,
+                                                    &reason,
+                                                );
                                                 inbox.wait_bounded(deadline, slice);
                                             }
                                             for target in &targets {
@@ -2232,6 +2335,11 @@ impl super::RuntimeSession {
                             };
                             park_residency_ns =
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
+                            if let Some(term) = reclaim_parked_vcpu(&mut self.process, primary_tid)
+                            {
+                                termination = term;
+                                break 'outer;
+                            }
                             self.process.with_mut(|eng, winapi_state| {
                                 winapi_state.activate_thread(primary_tid);
                                 wie_winapi::port::bind_current_tid(primary_tid);
@@ -2242,36 +2350,14 @@ impl super::RuntimeSession {
                             hooks.charged_api = hooks.charged_api.saturating_add(1);
                         }
                     }
-                    // Lent above: take a vCPU back before guest code runs.
-                    // None will come if the process is ending; the session
-                    // ends with it instead.
-                    if lent {
-                        let process = &mut self.process;
-                        let winapi = &process.shared_winapi;
-                        let stats = &process.lock_wait_stats;
-                        let reclaimed = crate::quantum::reclaim_after_park(
-                            &mut *process.engine,
-                            primary_tid,
-                            &mut || {
-                                wie_winapi::port::session_stop_pending()
-                                    || crate::mt_runtime::lock_wait(winapi, stats)
-                                        .is_process_dying()
-                            },
-                        );
-                        if !matches!(reclaimed, Ok(crate::quantum::Reclaim::Ready)) {
-                            if let Err(error) = &reclaimed {
-                                tracing::warn!(%error, "primary thread lost its vCPU");
-                            }
-                            let code = crate::mt_runtime::lock_wait(winapi, stats)
-                                .worker_exit_code()
-                                .unwrap_or(1);
-                            termination = if wie_winapi::port::session_stop_pending() {
-                                EntryTraceTermination::HostInterrupt
-                            } else {
-                                EntryTraceTermination::ExitProcess { code }
-                            };
-                            break 'outer;
-                        }
+                    // Re-entry arms (CS, condvar, pthread wait, a timer-cut
+                    // wait) resume guest code by re-executing the API stop:
+                    // their vCPU must be back before the next `core.step`.
+                    // The return arms already reclaimed inside the arm, so
+                    // this is an instant no-op for them.
+                    if let Some(term) = reclaim_parked_vcpu(&mut self.process, primary_tid) {
+                        termination = term;
+                        break 'outer;
                     }
                 }
             }
@@ -2321,6 +2407,14 @@ impl super::RuntimeSession {
         // Join workers if process exited.
         if matches!(termination, EntryTraceTermination::ExitProcess { .. }) {
             self.process.join_workers();
+            // Killed from outside, so no guest exit path flushed: what the
+            // guest wrote is in its files even so.
+            self.process.with_mut(|engine, state| {
+                if state.scheduler().killed_with().is_some() {
+                    state.flush_console();
+                    state.flush_files_at_exit(engine);
+                }
+            });
         }
 
         mask_a_silent_worker_fault(&mut termination);
@@ -2365,4 +2459,82 @@ impl super::RuntimeSession {
             final_rsp,
         })
     }
+}
+
+/// Run one native panel for guest thread `tid` with the state lock dropped.
+///
+/// See `PrimaryPolicy::dispatch_native_bridge` for the contract.
+fn run_native_bridge<B, P>(
+    core: &mut QuantumCore<'_>,
+    mut guard: OrderedState<'_>,
+    tid: u32,
+    take_bridge: impl FnOnce(&mut WinApiState) -> Option<B>,
+    invoke: impl FnOnce(Option<&B>) -> P,
+    finish: impl FnOnce(&mut WinApiState, Option<B>, P),
+) -> Step {
+    let bridge = take_bridge(&mut guard);
+    drop(guard);
+    let outcome = invoke(bridge.as_ref());
+    core.with_locked(|_, winapi_state| {
+        if winapi_state.active_tid() != tid {
+            winapi_state.activate_thread(tid);
+        }
+        wie_winapi::port::bind_current_tid(tid);
+        finish(winapi_state, bridge, outcome);
+    });
+    Step::Next
+}
+
+/// Show the `TaskDialogIndirect` alert for guest thread `tid`; for workers too,
+/// like [`run_file_dialog_bridge`].
+pub(crate) fn run_task_dialog_bridge(
+    core: &mut QuantumCore<'_>,
+    guard: OrderedState<'_>,
+    tid: u32,
+    request: &wie_winapi::port::TaskDialogRequest,
+) -> Step {
+    run_native_bridge(
+        core,
+        guard,
+        tid,
+        |winapi_state| winapi_state.present().task_dialog_bridge.take(),
+        |bridge| bridge.map(|hook| hook(request)),
+        |winapi_state, bridge, picked| {
+            winapi_state.present().task_dialog_bridge = bridge;
+            if let Some(pending) = winapi_state.window_state().pending_task_dialog.as_mut() {
+                pending.pick = picked;
+            }
+        },
+    )
+}
+
+/// Show the open/save panel for guest thread `tid`.
+///
+/// The request is plain data (paths, a name, filters); the pick comes back
+/// through the pending record the handler left behind, exactly like the
+/// MessageBox alert's chosen id. Workers come here too: Chromium opens its file
+/// dialogs from a thread of their own.
+pub(crate) fn run_file_dialog_bridge(
+    core: &mut QuantumCore<'_>,
+    guard: OrderedState<'_>,
+    tid: u32,
+    request: &wie_winapi::port::FileDialogRequest,
+) -> Step {
+    run_native_bridge(
+        core,
+        guard,
+        tid,
+        |winapi_state| winapi_state.present().file_dialog_bridge.take(),
+        |bridge| bridge.and_then(|hook| hook(request)),
+        |winapi_state, bridge, picked| {
+            winapi_state.present().file_dialog_bridge = bridge;
+            if let Some(pending) = winapi_state
+                .window_state()
+                .pending_native_file_dialog
+                .as_mut()
+            {
+                pending.pick = picked;
+            }
+        },
+    )
 }

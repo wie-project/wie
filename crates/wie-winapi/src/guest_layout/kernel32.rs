@@ -543,6 +543,7 @@ mod kernel32_lane_tests {
             "test.txt",
             0x20,
             0x1_0000_0042,
+            crate::vfs::FileTimes::default(),
         )
         .expect("write_find_data_w");
         let bytes = raw_bytes(&mut engine, 0x9100, 592);

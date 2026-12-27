@@ -5,9 +5,11 @@
 //! a read) and one index per declared index dimension; a relative index is a
 //! *nested operand token*, so [`Tokenizer::operand`] recurses.
 
-use super::super::ir::{BinOp, ConvertOp, Dest, IrExpr, LANES, MASK_ALL, ThreadSpace, WriteMask};
+use super::super::ir::{
+    BinOp, ConvertOp, Dest, IrExpr, LANES, MASK_ALL, TerOp, ThreadSpace, UnOp, WriteMask,
+};
 use super::super::{ShaderError, ShaderStage};
-use super::opcodes::register;
+use super::opcodes::{integer_operands, register};
 use super::stream::Tokenizer;
 use super::{malformed, unsupported};
 
@@ -32,6 +34,24 @@ pub(super) struct Operand {
     pub(super) mask: WriteMask,
     /// `IMMEDIATE32` lanes, or the two DWORDs of each `IMMEDIATE64` value.
     pub(super) immediate: [u32; LANES],
+    /// The `_abs`/`_neg` modifier an extended operand token carried. Only
+    /// meaningful for a source operand; a destination never carries one.
+    pub(super) modifier: Modifier,
+}
+
+/// The source-operand modifiers an extended operand token carries
+/// (`D3D10_SB_OPERAND_MODIFIER`, in the token's bits 6–13).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Modifier {
+    /// No modifier.
+    #[default]
+    None,
+    /// `_neg`: the value negated.
+    Neg,
+    /// `_abs`: the value made absolute.
+    Abs,
+    /// `_absneg`: absolute first, then negated (`-|x|`).
+    AbsNeg,
 }
 
 impl Operand {
@@ -108,10 +128,40 @@ impl Tokenizer {
         }
         let kind = (token0 >> 12) & 0xFF;
         let dimensions = (token0 >> 20) & 0x3;
+        // The extended operand tokens that follow the first carry the
+        // `_abs`/`_neg` modifiers (type 1) and the min-precision and
+        // `precise` extensions this front end can ignore. Each token's bit 31
+        // says whether another one follows.
+        let mut modifier = Modifier::None;
         if token0 & 0x8000_0000 != 0 {
-            // The modifier token carries `_abs`/`_neg`: skipping it would
-            // compute a different value, so refuse rather than mis-compute.
-            return Err(unsupported("operand modifiers (`_abs`, `_neg`)"));
+            let mut more = true;
+            let mut seen = 0;
+            while more {
+                seen += 1;
+                if seen > 8 {
+                    return Err(malformed("more than eight chained extended operand tokens"));
+                }
+                let word = self.word()?;
+                match word & 0x3F {
+                    // `D3D10_SB_EXTENDED_OPERAND_MODIFIER`: the modifier in
+                    // bits 6–13.
+                    1 => {
+                        modifier = match (word >> 6) & 0xF {
+                            0 => Modifier::None,
+                            1 => Modifier::Neg,
+                            2 => Modifier::Abs,
+                            3 => Modifier::AbsNeg,
+                            other => {
+                                return Err(unsupported(format!("operand modifier {other}")));
+                            }
+                        };
+                    }
+                    // Min-precision and other extensions: skipping them does
+                    // not change what the operand computes.
+                    _ => {}
+                }
+                more = word & 0x8000_0000 != 0;
+            }
         }
         let mut indices = Vec::new();
         for dimension in 0..dimensions {
@@ -151,6 +201,11 @@ impl Tokenizer {
                 for slot in immediate.iter_mut().take(literal_lanes) {
                     *slot = self.word()?;
                 }
+                // A one-component literal is a scalar every lane reads, and the
+                // compiler emits it that way: `mov r0.w, l(1.0)`.
+                if literal_lanes == 1 {
+                    immediate = [immediate[0]; LANES];
+                }
             }
             register::IMMEDIATE64 => {
                 // A 64-bit immediate is one double (two DWORDs, low first) per
@@ -166,6 +221,10 @@ impl Tokenizer {
                     if let Some(slot) = immediate.get_mut(index * 2 + 1) {
                         *slot = high;
                     }
+                }
+                if doubles == 1 {
+                    let [low, high, ..] = immediate;
+                    immediate = [low, high, low, high];
                 }
             }
             _ => {}
@@ -186,6 +245,7 @@ impl Tokenizer {
             swizzle,
             mask,
             immediate,
+            modifier,
         })
     }
 
@@ -306,7 +366,13 @@ impl Tokenizer {
             register::INPUT_FORK_INSTANCE_ID => IrExpr::PhaseInstance { fork: true },
             register::INPUT_JOIN_INSTANCE_ID => IrExpr::PhaseInstance { fork: false },
             register::IMMEDIATE_CONSTANT_BUFFER => {
-                return Err(unsupported("`icb` operands"));
+                // `icb[r0.x + 1]`: one vec4 of the `dcl_immediateConstantBuffer`
+                // payload, at an index that may be computed. The index follows
+                // the same bit-pattern rule as a relative cbuffer index.
+                let index = self.index_value(operand.index(0))?;
+                IrExpr::ImmediateConstantBuffer {
+                    index: Box::new(index),
+                }
             }
             other => {
                 return Err(unsupported(format!(
@@ -314,7 +380,75 @@ impl Tokenizer {
                 )));
             }
         };
-        Ok(swizzle(value, operand.swizzle))
+        let value = swizzle(value, operand.swizzle);
+        Ok(self.apply_modifier(value, operand.modifier))
+    }
+
+    /// Fold an operand's modifier into its value.
+    ///
+    /// `_neg` follows the instruction that consumes the operand: an integer
+    /// instruction negates in two's complement (on the bit pattern), a float
+    /// one flips the sign bit. `_abs` makes the value absolute, and `_absneg`
+    /// applies absolute first — `-|x|`, not `|-x|`.
+    fn apply_modifier(&self, value: IrExpr, modifier: Modifier) -> IrExpr {
+        match modifier {
+            Modifier::None => value,
+            Modifier::Neg => self.negate(value),
+            Modifier::Abs => self.absolute(value),
+            Modifier::AbsNeg => self.negate(self.absolute(value)),
+        }
+    }
+
+    /// The negation an operand modifier asks for.
+    fn negate(&self, value: IrExpr) -> IrExpr {
+        if integer_operands(self.opcode) {
+            // Two's complement: `0 - x` on the bit pattern, as `ineg` lowers.
+            let bits = IrExpr::Convert {
+                op: ConvertOp::Bitcast,
+                value: Box::new(value),
+            };
+            return IrExpr::Binary {
+                op: BinOp::ISub,
+                lhs: Box::new(IrExpr::Uint([0; LANES])),
+                rhs: Box::new(bits),
+            };
+        }
+        IrExpr::Unary {
+            op: UnOp::Negate,
+            value: Box::new(value),
+        }
+    }
+
+    /// The absolute value an operand modifier asks for.
+    fn absolute(&self, value: IrExpr) -> IrExpr {
+        if integer_operands(self.opcode) {
+            // Integer absolute: the bits where they are non-negative, their
+            // two's-complement negate where the sign bit is set.
+            let bits = IrExpr::Convert {
+                op: ConvertOp::Bitcast,
+                value: Box::new(value),
+            };
+            let negative = IrExpr::Binary {
+                op: BinOp::ILt,
+                lhs: Box::new(bits.clone()),
+                rhs: Box::new(IrExpr::Uint([0; LANES])),
+            };
+            let negated = IrExpr::Binary {
+                op: BinOp::ISub,
+                lhs: Box::new(IrExpr::Uint([0; LANES])),
+                rhs: Box::new(bits.clone()),
+            };
+            return IrExpr::Ternary {
+                op: TerOp::Select,
+                a: Box::new(negative),
+                b: Box::new(negated),
+                c: Box::new(bits),
+            };
+        }
+        IrExpr::Unary {
+            op: UnOp::Abs,
+            value: Box::new(value),
+        }
     }
 
     /// One register index as an integer expression: its literal value, or the

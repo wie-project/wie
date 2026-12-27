@@ -12,25 +12,20 @@
 //! target context. There is no second replay path: an immediate draw and a
 //! command-list draw are the same command through the same encoder.
 //!
-//! # CPU-side traffic
+//! # Who holds the texels
 //!
-//! `Map`/`Unmap`, `UpdateSubresource` and the three copy calls write the
-//! resource's CPU mirror ([`super::state::ResourceRecord::bytes`]), which is what
-//! the GPU copy is uploaded from. That is the *only* place the mirror is
-//! authoritative: everything the GPU renders reads the uploaded copy, and every
-//! read a guest maps back out comes from the mirror. A graphics copy through a
-//! Metal blit encoder would be a second source of truth for the same bytes, and
-//! `safe-metal`'s texture-to-texture copy needs `objc2-metal` value types this
-//! crate cannot name without a `unsafe` or a new dependency.
+//! A resource the GPU has written ([`super::state::ResourceRecord::gpu_newer`])
+//! has no CPU mirror any more: [`submit`] drops it when the commands go out, and
+//! [`sync_mirror`] reads it back when the guest maps or copies it on the CPU.
 
 use anyhow::Result;
 
 use super::commands::{
     copy_resource, copy_subresource_region, execute_command_list, finish_async,
-    finish_command_list, get_data, handle_map, handle_unmap, resolve_subresource,
-    update_subresource,
+    finish_command_list, get_data, handle_map, handle_unmap, resolve_subresource, shape_of,
+    update_subresource, write_texels,
 };
-use super::state::{Bindings, Command, DrawArgs, Scissor, ViewKind, Viewport};
+use super::state::{Bindings, Command, DrawArgs, ResourceKind, Scissor, ViewKind, Viewport};
 use super::{E_INVALIDARG, E_NOTIMPL, E_POINTER, IFACE_COMMAND_LIST, dispatch_child_slots};
 use crate::guest_memory::{read_u32, read_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
@@ -48,7 +43,9 @@ const VIEWPORT_MAX_DEPTH: u64 = 20;
 /// A `D3D11_RECT`: `left`, `top`, `right`, `bottom`.
 const RECT_SIZE: u64 = 16;
 
-/// `ID3D11DeviceContext` (108 slots).
+/// `ID3D11DeviceContext` and `ID3D11DeviceContext1`, numbered as `d3d11_1.h`
+/// lays out the vtable: 115 slots (`IUnknown`, `ID3D11DeviceChild`, then 108
+/// methods), then the 19 `…Context1` additions.
 pub(crate) fn dispatch_context(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
@@ -62,43 +59,47 @@ pub(crate) fn dispatch_context(
         7 => set_buffers(ctx, Stage::Of(0), BindKind::ConstantBuffer),
         // 8: PSSetShaderResources, 25: VSSetShaderResources,
         // 31: GSSetShaderResources, 59: HSSetShaderResources,
-        // 62: DSSetShaderResources, 65: CSSetShaderResources
+        // 63: DSSetShaderResources, 67: CSSetShaderResources
         8 => set_resources(ctx, Stage::Of(1), BindKind::ShaderResource),
         25 => set_resources(ctx, Stage::Of(0), BindKind::ShaderResource),
         31 => set_resources(ctx, Stage::Geometry, BindKind::ShaderResource),
         59 => set_resources(ctx, Stage::Hull, BindKind::ShaderResource),
-        62 => set_resources(ctx, Stage::Domain, BindKind::ShaderResource),
-        65 => set_resources(ctx, Stage::Of(2), BindKind::ShaderResource),
+        63 => set_resources(ctx, Stage::Domain, BindKind::ShaderResource),
+        67 => set_resources(ctx, Stage::Of(2), BindKind::ShaderResource),
         // 9: PSSetShader, 11: VSSetShader, 23: GSSetShader, 60: HSSetShader,
-        // 63: DSSetShader, 67: CSSetShader
+        // 64: DSSetShader, 69: CSSetShader
         9 => set_shader(ctx, Stage::Of(1)),
         11 => set_shader(ctx, Stage::Of(0)),
         23 => set_shader(ctx, Stage::Geometry),
         60 => set_shader(ctx, Stage::Hull),
-        63 => set_shader(ctx, Stage::Domain),
-        67 => set_shader(ctx, Stage::Of(2)),
+        64 => set_shader(ctx, Stage::Domain),
+        69 => set_shader(ctx, Stage::Of(2)),
         // 10: PSSetSamplers, 26: VSSetSamplers, 32: GSSetSamplers,
-        // 69: CSSetSamplers
+        // 61: HSSetSamplers, 65: DSSetSamplers, 70: CSSetSamplers
         10 => set_samplers(ctx, Stage::Of(1)),
         26 => set_samplers(ctx, Stage::Of(0)),
         32 => set_samplers(ctx, Stage::Geometry),
-        69 => set_samplers(ctx, Stage::Of(2)),
+        61 => set_samplers(ctx, Stage::Hull),
+        65 => set_samplers(ctx, Stage::Domain),
+        70 => set_samplers(ctx, Stage::Of(2)),
         // 12: DrawIndexed, 13: Draw, 20: DrawIndexedInstanced, 21: DrawInstanced
-        12 | 20 => draw(ctx, true),
-        13 | 21 => draw(ctx, false),
+        12 => draw(ctx, true, false),
+        20 => draw(ctx, true, true),
+        13 => draw(ctx, false, false),
+        21 => draw(ctx, false, true),
         // 14: Map(this, pResource, Subresource, MapType, MapFlags,
         //     pMappedResource)
         14 => handle_map(ctx),
         // 15: Unmap(this, pResource, Subresource)
         15 => handle_unmap(ctx),
         // 16: PSSetConstantBuffers, 22: GSSetConstantBuffers,
-        // 61: HSSetConstantBuffers, 64: DSSetConstantBuffers,
-        // 68: CSSetConstantBuffers
+        // 62: HSSetConstantBuffers, 66: DSSetConstantBuffers,
+        // 71: CSSetConstantBuffers
         16 => set_buffers(ctx, Stage::Of(1), BindKind::ConstantBuffer),
         22 => set_buffers(ctx, Stage::Geometry, BindKind::ConstantBuffer),
-        61 => set_buffers(ctx, Stage::Hull, BindKind::ConstantBuffer),
-        64 => set_buffers(ctx, Stage::Domain, BindKind::ConstantBuffer),
-        68 => set_buffers(ctx, Stage::Of(2), BindKind::ConstantBuffer),
+        62 => set_buffers(ctx, Stage::Hull, BindKind::ConstantBuffer),
+        66 => set_buffers(ctx, Stage::Domain, BindKind::ConstantBuffer),
+        71 => set_buffers(ctx, Stage::Of(2), BindKind::ConstantBuffer),
         // 17: IASetInputLayout
         17 => {
             let layout = ctx.engine.read_rdx()?;
@@ -161,8 +162,10 @@ pub(crate) fn dispatch_context(
         // 36: OMSetDepthStencilState(this, pDepthStencilState, StencilRef)
         36 => {
             let state = ctx.engine.read_rdx()?;
+            let reference = low(ctx.engine.read_r8()?);
             if let Some(context) = ctx.state.d3d11().context_mut(this) {
                 context.bindings.depth_stencil_state = (state != 0).then_some(state);
+                context.bindings.stencil_ref = reference;
             }
             ctx.finish(0)
         }
@@ -223,69 +226,69 @@ pub(crate) fn dispatch_context(
         57 => resolve_subresource(ctx),
         // 58: ExecuteCommandList(this, pCommandList, RestoreContextState)
         58 => execute_command_list(ctx),
-        // 66: CSSetUnorderedAccessViews
-        66 => set_unordered_access(ctx),
-        // 102: ClearState, 103: Flush
-        102 => {
+        // 68: CSSetUnorderedAccessViews
+        68 => set_unordered_access(ctx),
+        // 72–109: the `*Get*` mirrors, which WIE does not answer.
+        // 110: ClearState, 111: Flush
+        110 => {
             if let Some(context) = ctx.state.d3d11().context_mut(this) {
                 context.bindings = Bindings::default();
             }
             ctx.finish(0)
         }
-        103 => {
+        111 => {
             submit_pending(ctx, this)?;
             ctx.finish(0)
         }
-        // 104: GetType, 105: GetContextFlags
-        104 => ctx.finish(0),
-        105 => ctx.finish(0),
-        // 106: FinishCommandList(this, RestoreDeferredContextState,
+        // 112: GetType, 113: GetContextFlags
+        112 => ctx.finish(0),
+        113 => ctx.finish(0),
+        // 114: FinishCommandList(this, RestoreDeferredContextState,
         //      ppCommandList)
-        106 => finish_command_list(ctx),
-        // The fourteen `ID3D11DeviceContext1` slots. A guest that
+        114 => finish_command_list(ctx),
+        // The nineteen `ID3D11DeviceContext1` slots. A guest that
         // `QueryInterface`s for `…Context1` gets this same object, so the
         // methods it adds have to exist: ANGLE's device-context1 upload path
-        // calls `UpdateSubresource1` (110) and `DiscardResource` (111) before
+        // calls `UpdateSubresource1` and `DiscardResource` before
         // `eglInitialize` returns, and a vtable that stopped at `…Context` made
         // those a call through NULL.
         //
-        // 108: CopySubresourceRegion1 — the eight leading arguments are
+        // 115: CopySubresourceRegion1 — the eight leading arguments are
         //      `CopySubresourceRegion`'s; `CopyFlags` only selects a faster
         //      copy for a region the caller promises to overwrite whole, which
         //      the plain copy already produces.
-        108 => copy_subresource_region(ctx),
-        // 109: CopyResource1(this, pDstResource, pSrcResource)
-        109 => copy_resource(ctx),
-        // 110: UpdateSubresource1(this, pDstResource, DstSubresource,
+        115 => copy_subresource_region(ctx),
+        // 116: UpdateSubresource1(this, pDstResource, DstSubresource,
         //      pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags)
-        110 => update_subresource(ctx),
-        // 111: DiscardResource(this, pResource), 112: DiscardView(this, pView),
-        // 121: DiscardView1(this, pView, pRects, NumRects)
+        116 => update_subresource(ctx),
+        // 117: DiscardResource(this, pResource), 118: DiscardView(this, pView),
+        // 133: DiscardView1(this, pView, pRects, NumRects)
         //
         // A discard is a promise that the previous contents are unwanted, not a
         // request to erase them: keeping the CPU mirror is one of the two
         // outcomes D3D11 allows, and the only one a later read can act on.
-        111 | 112 | 121 => ctx.finish(0),
-        // 113–118: `{VS,HS,DS,GS,PS,CS}SetConstantBuffers1(this, StartSlot,
+        117 | 118 | 133 => ctx.finish(0),
+        // 119–124: `{VS,HS,DS,GS,PS,CS}SetConstantBuffers1(this, StartSlot,
         //      NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants)`
         //
-        // The same first four arguments as the `…SetConstantBuffers` slot, so
-        // the handler forwards unchanged. The two trailing arrays describe a
-        // *sub-range* of each buffer; `first_constant`'s only effect is on the
-        // shader's view of a buffer that WIE binds whole, which is what the
-        // base slot does and what a guest reading the range from offset 0 sees.
-        113 => set_buffers(ctx, Stage::Of(0), BindKind::ConstantBuffer),
-        114 => set_buffers(ctx, Stage::Hull, BindKind::ConstantBuffer),
-        115 => set_buffers(ctx, Stage::Domain, BindKind::ConstantBuffer),
-        116 => set_buffers(ctx, Stage::Geometry, BindKind::ConstantBuffer),
-        117 => set_buffers(ctx, Stage::Of(1), BindKind::ConstantBuffer),
-        118 => set_buffers(ctx, Stage::Of(2), BindKind::ConstantBuffer),
-        // 119: SwapDeviceContextState — there are no `ID3DDeviceContextState`
+        // The same first four arguments as the `…SetConstantBuffers` slot, plus
+        // a window into each buffer. The window's start is honoured as a bind
+        // offset (Qt's RHI packs many uniform blocks into one buffer and
+        // `CheckFeatureSupport` advertises `ConstantBufferOffsetting`); its
+        // length only bounds what the shader may read, which it never exceeds.
+        119 => set_constant_buffers1(ctx, Stage::Of(0)),
+        120 => set_constant_buffers1(ctx, Stage::Hull),
+        121 => set_constant_buffers1(ctx, Stage::Domain),
+        122 => set_constant_buffers1(ctx, Stage::Geometry),
+        123 => set_constant_buffers1(ctx, Stage::Of(1)),
+        124 => set_constant_buffers1(ctx, Stage::Of(2)),
+        // 125–130: the `*GetConstantBuffers1` mirrors, unanswered like 72–109.
+        // 131: SwapDeviceContextState — there are no `ID3DDeviceContextState`
         // objects because `CreateDeviceContextState` has no handler, so a guest
         // never holds one to swap in.
-        119 => ctx.finish(E_NOTIMPL),
-        // 120: ClearView(this, pView, ColorRGBA[4], pRects, NumRects)
-        120 => clear_view(ctx),
+        131 => ctx.finish(E_NOTIMPL),
+        // 132: ClearView(this, pView, ColorRGBA[4], pRects, NumRects)
+        132 => clear_view(ctx),
         _ => Ok(ctx.finish(E_NOTIMPL)?),
     }
 }
@@ -331,7 +334,8 @@ fn clear_view(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
                     depth: Some(depth),
                     stencil: Some(0),
                 },
-            )
+            )?;
+            ctx.finish(0)
         }
         ViewKind::ShaderResource => ctx.finish(E_INVALIDARG),
     }
@@ -387,7 +391,67 @@ fn set_buffers(
     stage: Stage,
     kind: BindKind,
 ) -> Result<WinApiHandlerResult> {
+    // The plain form binds each buffer whole, so it clears any offset a
+    // `…SetConstantBuffers1` call left in the slots it writes.
+    record_constant_offsets(ctx, stage, 0)?;
     set_resources(ctx, stage, kind)
+}
+
+/// `*SetConstantBuffers1`: `*SetConstantBuffers` plus a per-buffer start.
+fn set_constant_buffers1(
+    ctx: &mut HandlerContext<'_>,
+    stage: Stage,
+) -> Result<WinApiHandlerResult> {
+    let first_constants = super::argument(ctx, 4)?;
+    record_constant_offsets(ctx, stage, first_constants)?;
+    set_resources(ctx, stage, BindKind::ConstantBuffer)
+}
+
+/// Store the byte offset of each slot a constant-buffer call writes.
+///
+/// `first_constants` is the guest's `pFirstConstant` array, or 0 for "start of
+/// the buffer", which is also what NULL means to D3D11.
+fn record_constant_offsets(
+    ctx: &mut HandlerContext<'_>,
+    stage: Stage,
+    first_constants: u64,
+) -> Result<()> {
+    let this = ctx.engine.read_rcx()?;
+    let start = u32::try_from(ctx.engine.read_rdx()? & 0xffff_ffff).unwrap_or(0);
+    let count = u32::try_from(ctx.engine.read_r8()? & 0xffff_ffff).unwrap_or(0);
+    let mut offsets = Vec::with_capacity(usize::try_from(count.min(32)).unwrap_or(0));
+    for index in 0..count.min(32) {
+        let first = if first_constants == 0 {
+            0
+        } else {
+            let address = first_constants.saturating_add(u64::from(index).saturating_mul(4));
+            read_u32(&mut *ctx.engine, address).unwrap_or(0)
+        };
+        // A constant is one 16-byte shader register.
+        offsets.push(first.saturating_mul(16));
+    }
+    let Some(context) = ctx.state.d3d11().context_mut(this) else {
+        return Ok(());
+    };
+    let array = match stage {
+        Stage::Of(index) => &mut context.bindings.constant_offsets[index],
+        Stage::Geometry => &mut context.bindings.geometry.constant_offsets,
+        Stage::Hull => &mut context.bindings.hull.constant_offsets,
+        Stage::Domain => &mut context.bindings.domain.constant_offsets,
+    };
+    let base = usize::try_from(start).unwrap_or(0);
+    if array.len() < base {
+        array.resize(base, 0);
+    }
+    for (offset, value) in offsets.into_iter().enumerate() {
+        let index = base.saturating_add(offset);
+        if let Some(slot) = array.get_mut(index) {
+            *slot = value;
+        } else {
+            array.push(value);
+        }
+    }
+    Ok(())
 }
 
 /// The shared body of every `*Set*` call.
@@ -674,43 +738,76 @@ fn read_i32(engine: &mut dyn wie_cpu::CpuEngine, address: u64) -> Result<i32> {
     crate::guest_memory::read_i32(engine, address)
 }
 
+/// `f32` passed in an XMM register.
+///
+/// Win64 hands floating-point arguments the XMM register matching their
+/// position (`XMM0..XMM3`), so a call's fourth argument, when it is a `float`,
+/// is in `XMM3` — the same convention `crate::xaudio2` reads its float
+/// arguments with.
+fn read_xmm_f32(engine: &mut dyn wie_cpu::CpuEngine, slot: usize) -> f32 {
+    let raw = engine
+        .snapshot_thread_context()
+        .xmm
+        .get(slot)
+        .copied()
+        .unwrap_or(0);
+    f32::from_bits(u32::try_from(raw & u128::from(u32::MAX)).unwrap_or(0))
+}
+
 /// `Draw`, `DrawIndexed`, and their instanced forms.
-fn draw(ctx: &mut HandlerContext<'_>, indexed: bool) -> Result<WinApiHandlerResult> {
+fn draw(
+    ctx: &mut HandlerContext<'_>,
+    indexed: bool,
+    instanced: bool,
+) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
-    let (first, second, third, fourth) = if indexed {
-        // DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation) /
-        // DrawIndexedInstanced(…, StartInstanceLocation)
-        (
-            ctx.engine.read_rdx()?,
-            ctx.engine.read_r8()?,
-            ctx.engine.read_r9()?,
-            super::argument(ctx, 4)?,
-        )
+    // DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation)
+    // DrawIndexedInstanced(IndexCountPerInstance, InstanceCount,
+    //                      StartIndexLocation, BaseVertexLocation)
+    // Draw(VertexCount, StartVertexLocation)
+    // DrawInstanced(VertexCountPerInstance, InstanceCount,
+    //               StartVertexLocation, StartInstanceLocation)
+    let (first, second, third, fourth) = (
+        ctx.engine.read_rdx()?,
+        ctx.engine.read_r8()?,
+        ctx.engine.read_r9()?,
+        super::argument(ctx, 4)?,
+    );
+    let args = if instanced {
+        DrawArgs {
+            vertex_count: low(first),
+            instance_count: low(second),
+            vertex_start: if indexed { low(fourth) } else { low(third) },
+            start_index: if indexed { low(third) } else { 0 },
+            first_instance: if indexed {
+                low(super::argument(ctx, 5)?)
+            } else {
+                low(fourth)
+            },
+            index_count: low(first),
+            indexed,
+        }
     } else {
-        // Draw(VertexCount, StartVertexLocation) /
-        // DrawInstanced(VertexCountPerInstance, InstanceCount,
-        // StartVertexLocation, StartInstanceLocation)
-        (
-            ctx.engine.read_rdx()?,
-            ctx.engine.read_r8()?,
-            ctx.engine.read_r9()?,
-            super::argument(ctx, 4)?,
-        )
+        DrawArgs {
+            vertex_count: low(first),
+            instance_count: 1,
+            vertex_start: if indexed { low(third) } else { low(second) },
+            start_index: if indexed { low(second) } else { 0 },
+            first_instance: 0,
+            index_count: low(first),
+            indexed,
+        }
     };
-    let args = DrawArgs {
-        vertex_count: low(first),
-        vertex_start: low(third),
-        index_count: low(first),
-        instance_count: low(second).max(1),
-        indexed,
-    };
-    let _ = fourth;
+    if args.vertex_count == 0 || args.instance_count == 0 {
+        return ctx.finish(0);
+    }
     let bindings = bound(ctx, this);
     let command = Command::Draw {
         bindings: Box::new(bindings),
         args,
     };
-    record(ctx, this, command)
+    record(ctx, this, command)?;
+    ctx.finish(0)
 }
 
 /// `Draw*Indirect`.
@@ -725,7 +822,8 @@ fn draw_indirect(ctx: &mut HandlerContext<'_>, indexed: bool) -> Result<WinApiHa
         offset,
         indexed,
     };
-    record(ctx, this, command)
+    record(ctx, this, command)?;
+    ctx.finish(0)
 }
 
 /// `Dispatch`.
@@ -744,7 +842,8 @@ fn dispatch(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
         bindings: Box::new(bindings),
         groups,
     };
-    record(ctx, this, command)
+    record(ctx, this, command)?;
+    ctx.finish(0)
 }
 
 /// `DispatchIndirect`.
@@ -758,7 +857,8 @@ fn dispatch_indirect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
         buffer,
         offset,
     };
-    record(ctx, this, command)
+    record(ctx, this, command)?;
+    ctx.finish(0)
 }
 
 /// `ClearRenderTargetView`.
@@ -774,7 +874,8 @@ fn clear_render_target(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
         let address = color.saturating_add(u64::try_from(index).unwrap_or(0) * 4);
         *slot = f32::from_bits(read_u32(&mut *ctx.engine, address)?);
     }
-    record(ctx, this, Command::ClearRenderTarget { view, color: rgba })
+    record(ctx, this, Command::ClearRenderTarget { view, color: rgba })?;
+    ctx.finish(0)
 }
 
 /// `ClearDepthStencilView`.
@@ -782,7 +883,11 @@ fn clear_depth_stencil(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
     let this = ctx.engine.read_rcx()?;
     let view = ctx.engine.read_rdx()?;
     let flags = low(ctx.engine.read_r8()?);
-    let depth = f32::from_bits(low(ctx.engine.read_r9()?));
+    // `Depth` is the call's third argument, a `FLOAT`: Win64 puts it in XMM3,
+    // the register slot matching its position, not in R9 (which the caller is
+    // free to leave holding anything — reading it cleared depth to 0.0, and
+    // with the usual `LESS` test every fragment then failed silently).
+    let depth = read_xmm_f32(&mut *ctx.engine, 3);
     let stencil = low(super::argument(ctx, 4)?);
     if view == 0 {
         return ctx.finish(E_INVALIDARG);
@@ -796,42 +901,47 @@ fn clear_depth_stencil(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
             depth: (flags & 1 != 0).then_some(depth),
             stencil: (flags & 2 != 0).then(|| u8::try_from(stencil & 0xFF).unwrap_or(0)),
         },
-    )
+    )?;
+    ctx.finish(0)
 }
 
 /// `ClearUnorderedAccessViewUint` / `…Float`.
 ///
-/// A UAV clear is a fill of the view's CPU mirror (the GPU copy is refreshed
-/// from it), so it needs no command: the value is written where the guest's own
-/// readback will look for it.
+/// A UAV clear is a CPU write of one repeated texel, so it takes the path every
+/// other CPU write does. The four values are the texel's channels; only 32-bit
+/// channels are modelled, which is what a raw or structured buffer has.
 fn clear_unordered_access(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let this = ctx.engine.read_rcx()?;
     let view = ctx.engine.read_rdx()?;
     let values = ctx.engine.read_r8()?;
-    if view == 0 {
+    let mut pattern = [0_u8; 16];
+    crate::guest_memory::read_bytes(&mut *ctx.engine, values, &mut pattern)?;
+    let state = ctx.state.d3d11();
+    let Some((view, shape)) = state
+        .view(view)
+        .copied()
+        .and_then(|view| Some((view, shape_of(state.resource(view.resource)?))))
+    else {
         return ctx.finish(E_INVALIDARG);
-    }
-    let mut words = [0_u32; 4];
-    for (index, slot) in words.iter_mut().enumerate() {
-        let address = values.saturating_add(u64::try_from(index).unwrap_or(0) * 4);
-        *slot = read_u32(&mut *ctx.engine, address)?;
-    }
-    let resource = ctx.state.d3d11().view(view).map(|record| record.resource);
-    if let Some(resource) = resource
-        && let Some(record) = ctx.state.d3d11().resource_mut(resource)
-    {
-        let pattern = words
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect::<Vec<u8>>();
-        if !pattern.is_empty() {
-            let empty = record.bytes.is_empty();
-            let len = record.bytes.len();
-            for (index, byte) in record.bytes.iter_mut().enumerate() {
-                *byte = pattern.get(index % pattern.len()).copied().unwrap_or(0);
-            }
-            let _ = (empty, len);
+    };
+    // A raw or structured view has no format: every word takes the first value.
+    let texel = super::state::ResourceRecord::bytes_per_pixel(view.format).unwrap_or(4);
+    let texel = usize::try_from(texel).unwrap_or(4).clamp(1, pattern.len());
+    let sub = view
+        .slice
+        .saturating_mul(shape.mip_levels)
+        .saturating_add(view.mip);
+    let sub = if shape.kind == ResourceKind::Buffer {
+        0
+    } else {
+        sub
+    };
+    if let Some(region) = shape.region(sub, None) {
+        let mut texels = vec![0_u8; shape.region_len(&region)];
+        for (byte, value) in texels.iter_mut().zip(pattern.iter().take(texel).cycle()) {
+            *byte = *value;
         }
-        record.touch();
+        write_texels(ctx, this, view.resource, region, texels)?;
     }
     ctx.finish(0)
 }
@@ -843,7 +953,8 @@ fn generate_mips(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     if view == 0 {
         return ctx.finish(E_INVALIDARG);
     }
-    record(ctx, this, Command::GenerateMips { view })
+    record(ctx, this, Command::GenerateMips { view })?;
+    ctx.finish(0)
 }
 
 // ── Command recording ───────────────────────────────────────────────────
@@ -857,11 +968,7 @@ fn bound(ctx: &mut HandlerContext<'_>, context: u64) -> Bindings {
 }
 
 /// Record a command on a context, submitting it when the context is immediate.
-pub(super) fn record(
-    ctx: &mut HandlerContext<'_>,
-    context: u64,
-    command: Command,
-) -> Result<WinApiHandlerResult> {
+pub(super) fn record(ctx: &mut HandlerContext<'_>, context: u64, command: Command) -> Result<()> {
     let deferred = ctx
         .state
         .d3d11()
@@ -871,10 +978,9 @@ pub(super) fn record(
         if let Some(record) = ctx.state.d3d11().context_mut(context) {
             record.recorded.push(command);
         }
-        return ctx.finish(0);
+        return Ok(());
     }
-    submit(ctx, &[command])?;
-    ctx.finish(0)
+    submit(ctx, &[command])
 }
 
 /// Submit any commands a context still holds (the `Flush` path).
@@ -921,14 +1027,83 @@ pub(super) fn submit(ctx: &mut HandlerContext<'_>, commands: &[Command]) -> Resu
             }
         },
     };
+    renderer.evict(&state.take_retired());
     let outcome = renderer.submit(commands, state);
+    let written: Vec<u64> = commands
+        .iter()
+        .flat_map(|command| written_resources(command, state))
+        .filter(|resource| renderer.holds(*resource))
+        .collect();
     state.restore_renderer(renderer);
+    for resource in written {
+        if let Some(record) = state.resource_mut(resource) {
+            // The mirror no longer describes the texels, so its memory goes too.
+            record.gpu_newer = true;
+            record.bytes = Vec::new();
+        }
+    }
     if let Err(error) = outcome {
         // A refused submission is reported once and the frame keeps whatever it
         // had: a wrong picture is worse than a stale one.
         tracing::warn!(target: "wiegui", %error, "D3D11 submission failed");
     }
     Ok(())
+}
+
+/// The resources `command` writes on the GPU.
+fn written_resources(command: &Command, state: &super::state::D3d11State) -> Vec<u64> {
+    let views = match command {
+        Command::ClearRenderTarget { view, .. }
+        | Command::ClearDepthStencil { view, .. }
+        | Command::GenerateMips { view } => vec![*view],
+        Command::Draw { bindings, .. } | Command::DrawIndirect { bindings, .. } => bindings
+            .render_targets
+            .iter()
+            .copied()
+            .chain(bindings.depth_stencil)
+            .collect(),
+        Command::Dispatch { bindings, .. } | Command::DispatchIndirect { bindings, .. } => {
+            bindings.unordered_access.clone()
+        }
+        Command::Upload { dest, .. }
+        | Command::CopyTexture { dest, .. }
+        | Command::ResolveSubresource { dest, .. } => return vec![*dest],
+    };
+    views
+        .into_iter()
+        .filter_map(|view| state.view(view).map(|record| record.resource))
+        .collect()
+}
+
+/// Bring `resource`'s CPU mirror up to date with what the GPU wrote, waiting for
+/// the GPU to finish. A resource whose mirror is current costs nothing.
+pub(super) fn sync_mirror(ctx: &mut HandlerContext<'_>, resource: u64) {
+    let state = ctx.state.d3d11();
+    if !state
+        .resource(resource)
+        .is_some_and(|record| record.gpu_newer)
+    {
+        return;
+    }
+    let Some(renderer) = state.take_renderer() else {
+        return;
+    };
+    let bytes = state
+        .resource(resource)
+        .map(|record| renderer.read_back(resource, record));
+    state.restore_renderer(renderer);
+    let Some(record) = state.resource_mut(resource) else {
+        return;
+    };
+    match bytes {
+        Some(Ok(bytes)) => record.bytes = bytes,
+        Some(Err(error)) => {
+            tracing::warn!(target: "wiegui", %error, resource, "D3D11 readback failed");
+        }
+        None => {}
+    }
+    record.ensure_mirror();
+    record.gpu_newer = false;
 }
 
 /// `ID3D11CommandList` (10 slots).

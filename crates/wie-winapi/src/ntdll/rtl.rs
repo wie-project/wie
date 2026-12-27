@@ -92,9 +92,27 @@ pub(super) fn handle_rtl_nt_status_to_dos_error(
 /// The status → error table. Codes with no Win32 equivalent answer
 /// `ERROR_MR_MID_NOT_FOUND` (317), which is what Windows does for a status the
 /// message-table lookup cannot map.
-fn nt_status_to_dos_error(status: u64) -> u64 {
-    match status {
+pub(crate) fn nt_status_to_dos_error(status: u64) -> u64 {
+    // NTSTATUS is 32 bits; the upper half of the register is undefined.
+    match status & u64::from(u32::MAX) {
         0 => 0,
+        // A wrapped Win32 error: the code is the low half. libuv stores every
+        // error in an `OVERLAPPED` as 0x8007xxxx, end-of-pipe included.
+        wrapped if matches!(wrapped >> 16, 0x8007 | 0xC001 | 0xC007) => wrapped & 0xFFFF,
+        // STATUS_PENDING
+        0x0000_0103 => 997,
+        // STATUS_UNSUCCESSFUL
+        0xC000_0001 => 31,
+        // STATUS_PIPE_DISCONNECTED
+        0xC000_00B0 => 233,
+        // STATUS_PIPE_CLOSING
+        0xC000_00B1 => 232,
+        // STATUS_PIPE_LISTENING
+        0xC000_00B3 => 536,
+        // STATUS_CANCELLED
+        0xC000_0120 => 995,
+        // STATUS_PIPE_BROKEN
+        0xC000_014B => 109,
         // STATUS_OBJECT_NAME_NOT_FOUND
         0xC000_0034 => 2,
         // STATUS_INVALID_HANDLE
@@ -105,6 +123,12 @@ fn nt_status_to_dos_error(status: u64) -> u64 {
         0xC000_0017 => 8,
         // STATUS_ACCESS_DENIED
         0xC000_0022 => 5,
+        // STATUS_SHARING_VIOLATION
+        0xC000_0043 => 32,
+        // STATUS_DIRECTORY_NOT_EMPTY
+        0xC000_0101 => 145,
+        // STATUS_INVALID_INFO_CLASS
+        0xC000_0003 => 87,
         // STATUS_OBJECT_PATH_NOT_FOUND
         0xC000_003A => 3,
         // STATUS_OBJECT_NAME_COLLISION

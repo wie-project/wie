@@ -11,6 +11,7 @@ Work down this ladder and stop at the first step that changes the symptom. Narro
 1. **Reproduce it small.** The single test that names the behaviour, or `./target/debug/wie run --console <exe>` for a guest fixture. A guest that fails on `--console` too is not a windowing bug.
 2. **Change the CPU backend.** `WIE_CPU=iced`, then unset it. If `iced` is right and the default `vm` backend is wrong, it is a translation bug. If both are wrong, the bug is above the CPU.
 3. **Arm the profile.** `WIE_RUNTIME_PROFILE=1` prints the report to stderr at exit, and Ctrl+C dumps it mid-run.
+   For a run that is already going, `wie snapshot` needs no flag: see [Looking at a running WIE](#looking-at-a-running-wie).
 4. **Turn on only the logs you need.** `RUST_LOG=error,wie_cpu=debug` for CPU-backend detail; `RUST_LOG=wiegui=info` for the window and D3D9 path.
 5. **Then open the symptom table**, which is organized by what you are looking at rather than by subsystem.
 
@@ -69,6 +70,22 @@ WIE_CPU=iced ./scripts/run-micro-suite.sh    # interpreter only: rule out the vm
 ```
 
 `--matrix` is the same pair in one command. There is no third backend and no JIT memory-mode arm left: an arm that sets a variable nobody reads is a silent no-op rather than an error, which is why the dead arms were dropped instead of kept.
+
+## Looking at a running WIE
+
+```bash
+wie ps                                    # the WIEs that run now, with their host pids
+wie snapshot                              # what the only one does over the next 2 s
+wie snapshot 1234 --seconds 5             # one of several
+wie snapshot --wait --seconds 6 --timeline   # start this first, then the app: its launch
+```
+
+The run needs no flag and no special build. It publishes what each guest thread does, and only samples it (once per millisecond) and counts API calls while a snapshot is taken.
+
+- **Memory** splits the footprint by owner. "Everything else" in WIE's own heap is what no row above it accounts for.
+- **Guest processes, busiest threads and the timeline** give milliseconds per state: `guest` runs translated code, `translate` translates or places it, `handler` is inside a WinAPI call, `lock` waits for the WinAPI state lock, `host` is the run loop between those (faults, exits, dispatch), and `wait` waits for something the guest asked for.
+- **WinAPI handlers** counts only calls that stopped the guest. An API with an in-guest stub does not show, and neither do the SRW releases and `Try*` calls the run loop answers itself.
+- To find the longest wait in a scenario, take a snapshot during it, read the busiest thread's row, and follow its largest column.
 
 ## Profile snapshot
 
@@ -187,6 +204,7 @@ This is the complete list. There is no shortlist anywhere else, and a switch not
 | `WIE_DLL_OVERRIDES="name=policy;..."` | Hybrid DLL boundary overrides, Wine syntax: `native`/`n`, `builtin`/`b`, `native,builtin`/`n,b`, `builtin,native`/`b,n`, and `*` as a wildcard |
 | `WIE_GUEST_ENV="NAME=VALUE;..."` | Environment variable pairs injected into the guest process |
 | `WIE_HEAP_TCACHE=0` | Turn off the per-thread process-heap caches (default **on**). Each guest thread keeps a small thread-local free list per size class in a block its TEB points at, so the common `HeapAlloc`/`HeapFree` in guest code takes no atomics; `0` leaves every TEB slot clear and the helpers use the shared lock-free free lists instead — same allocator, no caches. A heap symptom that disappears with `0` is a thread-cache bug (a block stranded in a cache, or a cache entry the host mis-read while flushing); one that survives is in the shared lists. |
+| `WIE_TRANSLATION_CACHE=0` | Neither read nor write the translations kept between runs (`~/Library/Caches/WIE/translations`, one file per program; default **on**). A kept unit runs only after its guest bytes compare equal, and only in the build of WIE that wrote it. The same switch covers `~/Library/Caches/WIE/images`: large program files laid out as in memory, which guest processes map instead of copying. Deleting the files is always safe. A symptom that disappears with `0` is a bug in one of these caches. |
 | `WIE_UI_LANGID` | Pin the guest Windows UI language, for example `0x409`, `en-US` or `fr` |
 | `WIE_D3D9=cpu` \| `gpu` | D3D9 frame path, default **cpu**. The two paths are described below. |
 | `WIE_D3D9_SCALE=2\|4\|8` | D3D9 render-resolution divisor, upscaled on `Present` |

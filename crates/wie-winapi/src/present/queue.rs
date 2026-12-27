@@ -3,7 +3,6 @@
 //! thread) can post input without locking the big state mutex (split from
 //! `mod.rs`).
 
-use anyhow::Context;
 use foldhash::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -58,6 +57,9 @@ pub struct MessageQueues {
     /// never re-used. Removing entries would mean mirroring two removal paths
     /// for zero behavioural gain.
     window_owner_tids: HashMap<u64, u32>,
+    /// What a worker thread's empty `GetMessage` sleeps on, per TID. Created on
+    /// the worker's first call, so a thread that never pumps costs nothing.
+    posted: HashMap<u32, Arc<crate::pthread::WakeQueue>>,
 }
 
 impl MessageQueues {
@@ -123,6 +125,14 @@ impl MessageQueues {
     /// `RuntimeSession::post_message`) must broadcast explicitly.
     pub fn push_message(&mut self, tid: u32, message: crate::QueuedWindowMessage) {
         self.queue_for(tid).push(message);
+        if let Some(posted) = self.posted.get(&tid) {
+            posted.wake();
+        }
+    }
+
+    /// The queue every [`Self::push_message`] to `tid` wakes.
+    pub(crate) fn posted_queue(&mut self, tid: u32) -> Arc<crate::pthread::WakeQueue> {
+        Arc::clone(self.posted.entry(tid).or_default())
     }
 }
 
@@ -136,13 +146,6 @@ impl MessageQueues {
 pub struct MessageQueue {
     /// Per-thread sub-queues (the pump's actual storage).
     pub queues: MessageQueues,
-    /// Deterministic fake message timestamp source.
-    ///
-    /// Deliberately PROCESS-GLOBAL, not per thread: the values are only ever
-    /// compared for relative order (`GetMessageTime`), and a single counter
-    /// keeps cross-thread posted messages totally ordered the way Windows'
-    /// `GetMessage` "0x0000FFFF since boot" stamps are.
-    pub next_message_time: u32,
     /// TID a HOST-side post falls back to when its window has no recorded
     /// owner (host posts know no "current thread"; the primary thread owns
     /// the windowing loop, so its queue is the correct catch-all).
@@ -184,7 +187,6 @@ impl MessageQueue {
     pub fn with_primary_tid(primary_tid: u32) -> Self {
         Self {
             queues: MessageQueues::default(),
-            next_message_time: 0,
             primary_tid,
             signal: Arc::new(MessageSignal::new()),
             wake: crate::wake::WakeHub::default(),
@@ -195,9 +197,8 @@ impl MessageQueue {
     /// Push one message into `tid`'s sub-queue with a fresh timestamp and a
     /// zero cursor point.
     ///
-    /// Bumps `next_message_time` (overflow is an error) and appends the
-    /// `PostMessage`-style payload: word/long parameters as given, point
-    /// `(0, 0)`. The single overflow message covers every posting site.
+    /// Appends the `PostMessage`-style payload: word/long parameters as given,
+    /// point `(0, 0)`.
     ///
     /// `tid` names the destination thread explicitly — `PostThreadMessageW`
     /// and the host post path use this directly.
@@ -209,11 +210,7 @@ impl MessageQueue {
         word_parameter: u64,
         long_parameter: u64,
     ) -> anyhow::Result<()> {
-        let time = self.next_message_time;
-        self.next_message_time = self
-            .next_message_time
-            .checked_add(1)
-            .context("message timestamp overflow")?;
+        let time = message_time();
         self.queues.push_message(
             tid,
             crate::QueuedWindowMessage {
@@ -260,8 +257,7 @@ impl MessageQueue {
         point_y: i32,
     ) {
         let tid = self.queues.resolve_tid(window_handle, self.primary_tid);
-        let time = self.next_message_time;
-        self.next_message_time = time.wrapping_add(1);
+        let time = message_time();
         self.queues.push_message(
             tid,
             crate::QueuedWindowMessage {
@@ -276,6 +272,12 @@ impl MessageQueue {
         );
         self.wake.broadcast(crate::wake::Wake::MessagePosted);
     }
+}
+
+/// `MSG.time`: the `GetTickCount` clock, which guests subtract it from to get
+/// the age of an input event.
+fn message_time() -> u32 {
+    u32::try_from(crate::kernel32::tick_count_32()).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -318,6 +320,22 @@ mod tests {
         assert_eq!(worker_inbox.drain(), 1, "the owner is woken too");
     }
 
+    /// A post moves the count its own thread sleeps on, and no other thread's.
+    #[test]
+    fn a_post_wakes_only_the_thread_it_was_posted_to() {
+        let mut queue = MessageQueue::default();
+        let posted = queue.queues.posted_queue(WORKER_TID);
+        let other = queue.queues.posted_queue(WORKER_TID + 2);
+        let (before, other_before) = (posted.observe(), other.observe());
+
+        queue
+            .push_to(WORKER_TID, Hwnd::NULL, 0x0400, 0, 0)
+            .expect("post to the worker");
+
+        assert_ne!(posted.observe(), before, "the worker's park ends");
+        assert_eq!(other.observe(), other_before, "nobody else is woken");
+    }
+
     /// A host post for a window with no mirrored owner falls back to the
     /// primary thread's queue, so it can never become invisible (a dropped
     /// post would hang the pump that should have seen it).
@@ -331,7 +349,7 @@ mod tests {
     }
 
     /// `push_to` targets a queue by tid with no owner lookup at all, and each
-    /// push stamps a strictly increasing (process-global) timestamp.
+    /// push is stamped with the one tick clock of the process.
     #[test]
     fn push_to_targets_the_named_thread_with_monotonic_timestamps() {
         let mut queue = MessageQueue::default();
@@ -352,7 +370,8 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect();
-        assert_eq!(times, vec![0, 1], "one global clock, per-thread order kept");
+        assert_eq!(times.len(), 2);
+        assert!(times.is_sorted(), "one global clock: {times:?}");
     }
 
     /// A wake token is delivered to a thread parked on ITS OWN inbox, which is

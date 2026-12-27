@@ -14,7 +14,7 @@
 //! | 0 Export | `WinApiId` as u16 |
 //! | 1 Com | `(iface << 8) \| method` |
 //! | 2 Special | runtime special id |
-//! | 3 Soft | `0x0000..0x7FFF` = alias of `WinApiId`; `0x8000..` = unresolved index |
+//! | 3 Soft | `0x0000..0x7FFF` = alias of `WinApiId`; `0x8000..0xBFFF` = unresolved index; `0xC000..` = alias of an unresolved index |
 //!
 //! ## Extended COM window
 //!
@@ -85,6 +85,8 @@ pub const EXT_COM_CLR_BASE: u16 = 0x0600;
 /// deliberately not the free block below `0x0100`: those ids stay reserved for
 /// the next stack, and the blocks are a family layout, not an allocation order.
 pub const EXT_COM_WEBVIEW2_BASE: u16 = 0x0B00;
+/// The COM file dialogs of `comdlg32.dll` and the shell items they return.
+pub const EXT_COM_COMDLG_BASE: u16 = 0x0C00;
 
 const ALIGN_SHIFT: u32 = 4;
 const PAYLOAD_BITS: u32 = 16;
@@ -103,6 +105,12 @@ pub const KIND_SOFT: u8 = 3;
 
 /// Soft payloads below this: `WinApiId` aliases; at/above: unresolved indices.
 pub const SOFT_UNRESOLVED_BASE: u16 = 0x8000;
+
+/// Soft payloads from here on: aliases of the unresolved indices.
+const SOFT_UNRESOLVED_ALIAS_BASE: u16 = 0xC000;
+
+/// Unresolved indices there is room for.
+pub const SOFT_UNRESOLVED_COUNT: u16 = SOFT_UNRESOLVED_ALIAS_BASE - SOFT_UNRESOLVED_BASE;
 
 /// `kind=Special` payload: USER32 guest WndProc return trampoline.
 pub const SPECIAL_CALLBACK_RETURN: u16 = 0;
@@ -269,6 +277,10 @@ pub enum HostComIface {
     DWriteRenderingParams = 158,
     DWriteGlyphRunAnalysis = 159,
     DWriteLocalizedStrings = 160,
+    DWriteGdiInterop = 161,
+    DWriteFontList = 162,
+    DWriteFontFallback = 163,
+    DWriteFontFile = 164,
     XAudio2 = 165,
     XAudio2MasteringVoice = 166,
     XAudio2SourceVoice = 167,
@@ -282,6 +294,9 @@ pub enum HostComIface {
     MfDxgiDeviceManager = 176,
     MfByteStream = 177,
     MfMediaObject = 178,
+    DWriteFontFileLoader = 180,
+    DWriteFontFileStream = 181,
+    DWriteNumberSubstitution = 182,
     DirectSound8 = 200,
     DirectSoundBuffer8 = 201,
     MMDeviceEnumerator = 202,
@@ -329,6 +344,13 @@ impl HostComIface {
             158 => Some(Self::DWriteRenderingParams),
             159 => Some(Self::DWriteGlyphRunAnalysis),
             160 => Some(Self::DWriteLocalizedStrings),
+            161 => Some(Self::DWriteGdiInterop),
+            162 => Some(Self::DWriteFontList),
+            163 => Some(Self::DWriteFontFallback),
+            164 => Some(Self::DWriteFontFile),
+            180 => Some(Self::DWriteFontFileLoader),
+            181 => Some(Self::DWriteFontFileStream),
+            182 => Some(Self::DWriteNumberSubstitution),
             165 => Some(Self::XAudio2),
             166 => Some(Self::XAudio2MasteringVoice),
             167 => Some(Self::XAudio2SourceVoice),
@@ -395,7 +417,14 @@ impl HostComIface {
             | Self::DWriteTypography
             | Self::DWriteRenderingParams
             | Self::DWriteGlyphRunAnalysis
-            | Self::DWriteLocalizedStrings => "dwrite.dll",
+            | Self::DWriteLocalizedStrings
+            | Self::DWriteGdiInterop
+            | Self::DWriteFontList
+            | Self::DWriteFontFallback
+            | Self::DWriteFontFile
+            | Self::DWriteFontFileLoader
+            | Self::DWriteFontFileStream
+            | Self::DWriteNumberSubstitution => "dwrite.dll",
             Self::XAudio2
             | Self::XAudio2MasteringVoice
             | Self::XAudio2SourceVoice
@@ -452,6 +481,13 @@ impl HostComIface {
             Self::DWriteRenderingParams => "IDWriteRenderingParams",
             Self::DWriteGlyphRunAnalysis => "IDWriteGlyphRunAnalysis",
             Self::DWriteLocalizedStrings => "IDWriteLocalizedStrings",
+            Self::DWriteGdiInterop => "IDWriteGdiInterop",
+            Self::DWriteFontList => "IDWriteFontList",
+            Self::DWriteFontFallback => "IDWriteFontFallback",
+            Self::DWriteFontFile => "IDWriteFontFile",
+            Self::DWriteFontFileLoader => "IDWriteFontFileLoader",
+            Self::DWriteFontFileStream => "IDWriteFontFileStream",
+            Self::DWriteNumberSubstitution => "IDWriteNumberSubstitution",
             Self::XAudio2 => "IXAudio2",
             Self::XAudio2MasteringVoice => "IXAudio2MasteringVoice",
             Self::XAudio2SourceVoice => "IXAudio2SourceVoice",
@@ -1528,6 +1564,9 @@ pub enum FakeVa {
     Alias(WinApiId),
     /// Import without a dense id (UCRT, ordinals, …); index into soft table.
     Unresolved(u16),
+    /// Host-fallback VA of the same soft-table entry, for an in-guest stub that
+    /// was planted over the entry's own address.
+    UnresolvedAlias(u16),
     /// COM vtable slot.
     Com { iface: ComIface, method: ComMethod },
     /// Runtime special.
@@ -1553,7 +1592,10 @@ impl FakeVa {
             Self::Export(id) => encode_parts(KIND_EXPORT, id.to_u16()),
             Self::Alias(id) => encode_parts(KIND_SOFT, id.to_u16()),
             Self::Unresolved(index) => {
-                encode_parts(KIND_SOFT, SOFT_UNRESOLVED_BASE | (index & 0x7fff))
+                encode_parts(KIND_SOFT, SOFT_UNRESOLVED_BASE | (index & 0x3fff))
+            }
+            Self::UnresolvedAlias(index) => {
+                encode_parts(KIND_SOFT, SOFT_UNRESOLVED_ALIAS_BASE | (index & 0x3fff))
             }
             Self::Com { iface, method } => encode_parts(
                 KIND_COM,
@@ -1576,7 +1618,7 @@ pub const fn encode_alias(id: WinApiId) -> u64 {
     FakeVa::Alias(id).encode()
 }
 
-/// Encode a soft/unresolved slot (`index` must be `< 0x8000`).
+/// Encode a soft/unresolved slot (`index` must be below [`SOFT_UNRESOLVED_COUNT`]).
 #[must_use]
 pub const fn encode_unresolved(index: u16) -> u64 {
     FakeVa::Unresolved(index).encode()
@@ -1656,6 +1698,7 @@ pub const fn ext_com_library_and_prefix(iface: u16) -> Option<(&'static str, &'s
         EXT_COM_WINRT_BASE..=0x05FF => Some(("combase.dll", "IWinRT")),
         EXT_COM_CLR_BASE..=0x06FF => Some(("mscoree.dll", "ICLR")),
         EXT_COM_WEBVIEW2_BASE..=0x0BFF => Some(("webview2loader.dll", "IWebView2")),
+        EXT_COM_COMDLG_BASE..=0x0CFF => Some(("comdlg32.dll", "ICommDlg")),
         _ => None,
     }
 }
@@ -1737,9 +1780,11 @@ pub fn decode(va: u64) -> Option<FakeVa> {
             if payload < SOFT_UNRESOLVED_BASE {
                 let id = WinApiId::from_u16(payload)?;
                 Some(FakeVa::Alias(id))
+            } else if payload < SOFT_UNRESOLVED_ALIAS_BASE {
+                Some(FakeVa::Unresolved(payload - SOFT_UNRESOLVED_BASE))
             } else {
-                Some(FakeVa::Unresolved(
-                    payload.wrapping_sub(SOFT_UNRESOLVED_BASE),
+                Some(FakeVa::UnresolvedAlias(
+                    payload - SOFT_UNRESOLVED_ALIAS_BASE,
                 ))
             }
         }
@@ -1770,6 +1815,8 @@ mod tests {
         assert_ne!(a, u);
         assert_eq!(decode(a), Some(FakeVa::Alias(id)));
         assert_eq!(decode(u), Some(FakeVa::Unresolved(3)));
+        let last = FakeVa::UnresolvedAlias(SOFT_UNRESOLVED_COUNT - 1);
+        assert_eq!(decode(last.encode()), Some(last));
     }
 
     #[test]

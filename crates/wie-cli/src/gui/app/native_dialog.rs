@@ -139,6 +139,67 @@ pub(super) fn show_ns_alert(caption: &str, text: &str, mb_type: u32) -> i32 {
     })
 }
 
+/// Show a task dialog as an NSAlert, on the main thread.
+///
+/// The same bare app-modal alert as [`show_ns_alert`], with the guest's own
+/// button labels and its "don't ask again" checkbox.
+#[cfg(target_os = "macos")]
+pub(super) fn show_task_dialog(
+    request: &wie_runtime::host::TaskDialogRequest,
+) -> wie_runtime::host::TaskDialogPick {
+    use dispatch2::run_on_main;
+    use objc2_app_kit::{
+        NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSControlStateValueOff,
+        NSControlStateValueOn,
+    };
+    use objc2_foundation::NSString;
+
+    if let Some(label) = crate::gui::file_dialog::next_scripted_answer() {
+        let button = request.buttons.iter().find(|(_, it)| *it == label);
+        tracing::info!(target: "wiegui", %label, ?button, "task dialog answered by the script");
+        return wie_runtime::host::TaskDialogPick {
+            id: button.map_or(IDCANCEL, |(id, _)| *id),
+            checked: false,
+        };
+    }
+    run_on_main(|mtm| {
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(&request.message));
+        alert.setInformativeText(&NSString::from_str(&request.detail));
+        if request.warning {
+            alert.setAlertStyle(NSAlertStyle::Warning);
+        }
+        for (id, label) in &request.buttons {
+            let button = alert.addButtonWithTitle(&NSString::from_str(label));
+            // AppKit gives Escape only to a button named "Cancel" in English.
+            if *id == IDCANCEL {
+                button.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+            }
+        }
+        let checkbox = request.checkbox.as_ref().and_then(|(label, checked)| {
+            alert.setShowsSuppressionButton(true);
+            let button = alert.suppressionButton()?;
+            button.setTitle(&NSString::from_str(label));
+            button.setState(if *checked {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            Some(button)
+        });
+        // Button responses count up from the first; anything else is an alert
+        // the system closed.
+        let response = alert.runModal();
+        let index = usize::try_from(response.saturating_sub(NSAlertFirstButtonReturn)).ok();
+        wie_runtime::host::TaskDialogPick {
+            id: index
+                .and_then(|index| request.buttons.get(index))
+                .map_or(IDCANCEL, |(id, _)| *id),
+            checked: checkbox.is_some_and(|button| button.state() == NSControlStateValueOn),
+        }
+    })
+}
+
 /// Bring `window`'s NSWindow to the front of its window level.
 ///
 /// winit 0.30 exposes no window-ordering API, so the guest z-order is

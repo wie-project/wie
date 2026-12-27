@@ -1,5 +1,6 @@
 use super::{
-    CREATE_SUSPENDED, Context, DEFAULT_MT_MAX_THREADS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, Context, DEFAULT_MT_MAX_THREADS,
+    ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE,
     ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED_MT,
     EXTENDED_STARTUPINFO_PRESENT, FIXED_SYSTEM_FILETIME, HandlerContext, MEM_COMMIT, MEM_RESERVE,
     PAGE_READWRITE, Result, STACK_SIZE_PARAM_IS_A_RESERVATION, THREAD_ENTRY_HOME_AND_RET,
@@ -21,16 +22,36 @@ const STARTUPINFO_CB: u32 = 104;
 ///
 /// Windows zero-fills the whole struct before setting the three documented
 /// fields, so caller garbage never leaks into the reserved/stdio-handle
-/// region — the typed view starts zeroed and only `cb`, `dwFlags`, and
-/// `wShowWindow` are touched.
-fn write_startup_info(engine: &mut dyn wie_cpu::CpuEngine, startup_info_va: u64) -> Result<()> {
+/// region — the typed view starts zeroed and only `cb`, `dwFlags`,
+/// `wShowWindow` and the parent's `lpReserved2` block are set.
+fn write_startup_info(ctx: &mut HandlerContext<'_>, startup_info_va: u64) -> Result<()> {
     if startup_info_va == 0 {
         return Ok(());
     }
+    let engine = &mut *ctx.engine;
+    let heap = ctx.state.heap_arc();
+    let ipc = ctx.state.ipc();
+    let crt_files = std::mem::take(&mut ipc.crt_files);
+    if !crt_files.is_empty() && ipc.crt_files_va.is_none() {
+        let size = u64::try_from(crt_files.len()).context("CRT file table size")?;
+        let va = allocate_fake_heap_block(engine, &heap, size);
+        if va != 0 {
+            engine.mem_write(va, &crt_files)?;
+            ctx.state.ipc().crt_files_va = Some(va);
+        }
+    }
+    let ipc = ctx.state.ipc();
+    let crt_files_len = u16::try_from(crt_files.len()).unwrap_or(0);
+    ipc.crt_files = crt_files;
+    let crt_files_va = ipc.crt_files_va;
     with_typed_write::<StartupInfo, _, _>(engine, startup_info_va, |info| {
         info.cb = STARTUPINFO_CB;
         info.dw_flags = 0;
         info.w_show_window = 1;
+        if let Some(va) = crt_files_va {
+            info.cb_reserved2 = crt_files_len;
+            info.lp_reserved2 = va;
+        }
         Ok(())
     })
     .context("failed to write STARTUPINFO")
@@ -38,23 +59,23 @@ fn write_startup_info(engine: &mut dyn wie_cpu::CpuEngine, startup_info_va: u64)
 
 /// Handles `KERNEL32.dll!GetStartupInfoA`.
 pub fn handle_get_startup_info_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let startup_info_va = engine
+    let startup_info_va = ctx
+        .engine
         .read_rcx()
         .context("failed to read RCX for GetStartupInfoA")?;
 
-    write_startup_info(engine, startup_info_va)?;
+    write_startup_info(ctx, startup_info_va)?;
 
     ctx.finish(0)
 }
 /// Handles `KERNEL32.dll!GetStartupInfoW`.
 pub fn handle_get_startup_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let startup_info_va = engine
+    let startup_info_va = ctx
+        .engine
         .read_rcx()
         .context("failed to read RCX for GetStartupInfoW")?;
 
-    write_startup_info(engine, startup_info_va)?;
+    write_startup_info(ctx, startup_info_va)?;
 
     ctx.finish(0)
 }
@@ -387,7 +408,7 @@ pub fn handle_resume_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
     if let Some(spawn) = state.kernel.sync.suspended_spawns.remove(&handle) {
-        state.kernel.sync.pending_spawns.push(spawn);
+        state.kernel.sync.queue_spawn(spawn);
         state.process.last_error = 0;
         return ret_u64(engine, 1, "ResumeThread");
     }
@@ -399,6 +420,16 @@ pub fn handle_resume_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     state.process.last_error = ERROR_INVALID_HANDLE;
     // `(DWORD)-1`
     ret_u64(engine, u64::from(u32::MAX), "ResumeThread")
+}
+/// Handles `KERNEL32.dll!CreateRemoteThread`: always refused.
+///
+/// Its one known caller is node's `process._debugProcess`, which starts a
+/// debugger in another process and reports the error.
+pub(crate) fn handle_create_remote_thread(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.state.set_last_error(ERROR_ACCESS_DENIED);
+    ctx.finish(0)
 }
 /// Handles `KERNEL32.dll!OpenThread` — look up a thread by TID and return a handle.
 pub fn handle_open_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -478,19 +509,10 @@ pub fn handle_assign_process_to_job_object(
 ///   a backstop — returning into it turns a clean exit into a fault. The
 ///   handler therefore raises [`crate::WinApiControlSignal::TerminateProcess`],
 ///   which both dispatch policies turn into a session exit with `code`.
-/// * **A child process** (a `Process` object `CreateProcessW/A` registered):
-///   ends that child for the parent's purposes by finishing its kernel object,
-///   so `GetExitCodeProcess` and `WaitForSingleObject` report `code`. The
-///   child's own session is not pre-empted from here — it is a separate
-///   session with its own engines and no stop channel back into it (Windows
-///   would have it die mid-instruction; WIE lets it reach its own exit).
-///
-///   The one exception is a `CREATE_SUSPENDED` child that has not started: its
-///   host thread is parked on the process's start gate, and `finish` aborts that
-///   gate, so the child drops its session without executing an instruction.
-///   That is the shape Chromium's sandbox is built on — a failed setup kills the
-///   suspended child — and the reason a failed launch no longer leaves orphan
-///   GPU processes running.
+/// * **Another process**: its session is told to stop and reports `code` when
+///   it has (see [`crate::sync_obj::ProcessObject::terminate`]). A
+///   `CREATE_SUSPENDED` child that has not started ends without executing an
+///   instruction, which is what Chromium's sandbox does after a failed setup.
 pub fn handle_terminate_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -507,7 +529,7 @@ pub fn handle_terminate_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
         if child.pid == state.process.process_id {
             return Err(crate::WinApiControlSignal::TerminateProcess { code }.into());
         }
-        child.finish(code);
+        child.terminate(code);
         state.process.last_error = 0;
         return ctx.finish(1);
     }
@@ -821,7 +843,7 @@ fn spawn_guest_thread(
     if (flags & CREATE_SUSPENDED) != 0 {
         state.kernel.sync.suspended_spawns.insert(handle, spawn);
     } else {
-        state.kernel.sync.pending_spawns.push(spawn);
+        state.kernel.sync.queue_spawn(spawn);
     }
 
     if tid_out != 0 {
@@ -1173,13 +1195,11 @@ pub(crate) fn create_process(
     app_name_va: u64,
     command_line_va: u64,
     environment_va: u64,
+    current_directory_va: u64,
     process_information_va: u64,
     api_name: &str,
     inherit_handles: bool,
-    // `dwCreationFlags & CREATE_SUSPENDED`: the child is fully created, but its
-    // primary thread executes nothing until `ResumeThread` on the thread handle
-    // `PROCESS_INFORMATION` returned.
-    create_suspended: bool,
+    creation_flags: u64,
     startup_info_va: u64,
     inherit_handle_list: Option<Vec<u64>>,
 ) -> Result<WinApiHandlerResult> {
@@ -1239,8 +1259,6 @@ pub(crate) fn create_process(
             .first()
             .is_some_and(|t| t.eq_ignore_ascii_case(&app_name))
         {
-            // The command line repeats the module as argv[0]; drop it so the
-            // child session's own argv materialization does not duplicate it.
             tokens.remove(0);
         }
         app_name
@@ -1257,6 +1275,12 @@ pub(crate) fn create_process(
     }
 
     let qualified = qualify_child_guest_path(&app_guest_path);
+    // A NULL command line makes the application name the whole of it.
+    let command_line = if command_line.is_empty() {
+        app_guest_path
+    } else {
+        command_line
+    };
     let Some(mapped) = crate::vfs::guest_path_to_host(&state.file_io.volumes, &qualified) else {
         state.process.last_error = ERROR_FILE_NOT_FOUND;
         return ctx.finish(0);
@@ -1266,11 +1290,36 @@ pub(crate) fn create_process(
         return ctx.finish(0);
     }
 
+    // NULL hands the child the parent's current directory.
+    let parent_directory = state.file_io.cwd_utf8();
+    let current_directory = if current_directory_va == 0 {
+        parent_directory
+    } else {
+        let requested = read_arg_string(engine, current_directory_va, wide)?;
+        let full = crate::vfs::resolve_full_windows_path(&parent_directory, &requested);
+        if !super::file_io::open::guest_dir_exists(state, &full) {
+            state.process.last_error = ERROR_DIRECTORY;
+            return ctx.finish(0);
+        }
+        full
+    };
+
+    // The child is fully created, but its primary thread executes nothing until
+    // `ResumeThread` on the thread handle `PROCESS_INFORMATION` returned.
+    let create_suspended = creation_flags & u64::from(CREATE_SUSPENDED) != 0;
+    // A caller's block replaces the parent's environment, it does not extend it.
+    let environment = if environment_va == 0 {
+        state.process.environment.clone()
+    } else {
+        let wide_block = creation_flags & u64::from(CREATE_UNICODE_ENVIRONMENT) != 0;
+        crate::ntdll::env::read_env_block(engine, environment_va, wide_block)?
+    };
+
     tracing::info!(
         api = api_name,
         app = %qualified,
         host = %mapped.host.display(),
-        args = ?tokens,
+        command_line = %command_line,
         inherit_env = environment_va == 0,
         create_suspended,
         "CreateProcess: spawning child guest session"
@@ -1298,10 +1347,11 @@ pub(crate) fn create_process(
     }
     Err(crate::WinApiControlSignal::ChildProcessSpawnRequested {
         host_path: mapped.host,
-        guest_args: tokens,
-        inherit_environment: environment_va == 0,
+        command_line,
+        environment,
+        current_directory,
         inherited: inherited.handles,
-        std_handles: inherited.std_handles,
+        stdio: inherited.stdio,
         create_suspended,
     }
     .into())
@@ -1316,11 +1366,12 @@ pub fn handle_create_process_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let _thread_attrs = engine.read_r9()?;
     // Stack args (Win64 home space): bInheritHandles @0x28, dwCreationFlags
     // @0x30, lpEnvironment @0x38, lpCurrentDirectory @0x40, lpStartupInfo
-    // @0x48, lpProcessInformation @0x50. Attributes/flags/current-directory
-    // semantics are accepted and ignored (documented emulator scope).
+    // @0x48, lpProcessInformation @0x50. The security attributes are accepted
+    // and ignored (documented emulator scope).
     let inherit_handles = arg(engine, 4).unwrap_or(0) != 0;
     let creation_flags = arg(engine, 5).unwrap_or(0);
     let environment_va = arg(engine, 6)?;
+    let current_directory_va = arg(engine, 7)?;
     let startup_info_va = arg(engine, 8).unwrap_or(0);
     let process_information_va = arg(engine, 9)?;
     let inherit_handle_list = extended_startup_handle_list(engine, creation_flags, startup_info_va);
@@ -1330,10 +1381,11 @@ pub fn handle_create_process_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         app_name_va,
         command_line_va,
         environment_va,
+        current_directory_va,
         process_information_va,
         "CreateProcessW",
         inherit_handles,
-        (creation_flags & u64::from(CREATE_SUSPENDED)) != 0,
+        creation_flags,
         startup_info_va,
         inherit_handle_list,
     )
@@ -1349,6 +1401,7 @@ pub fn handle_create_process_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let inherit_handles = arg(engine, 4).unwrap_or(0) != 0;
     let creation_flags = arg(engine, 5).unwrap_or(0);
     let environment_va = arg(engine, 6)?;
+    let current_directory_va = arg(engine, 7)?;
     let startup_info_va = arg(engine, 8).unwrap_or(0);
     let process_information_va = arg(engine, 9)?;
     let inherit_handle_list = extended_startup_handle_list(engine, creation_flags, startup_info_va);
@@ -1358,10 +1411,11 @@ pub fn handle_create_process_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         app_name_va,
         command_line_va,
         environment_va,
+        current_directory_va,
         process_information_va,
         "CreateProcessA",
         inherit_handles,
-        (creation_flags & u64::from(CREATE_SUSPENDED)) != 0,
+        creation_flags,
         startup_info_va,
         inherit_handle_list,
     )
@@ -1408,8 +1462,8 @@ fn extended_startup_handle_list(
     startup_info_handle_list(engine, startup_info_va)
 }
 
-/// Handles `KERNEL32.dll!OpenProcess` — look up a child pid and return its
-/// kernel handle (same handle value the creator received).
+/// Handles `KERNEL32.dll!OpenProcess` — a handle of the caller's own to any
+/// running guest process, or to an ended one it still holds a handle to.
 pub fn handle_open_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -1434,20 +1488,6 @@ pub fn handle_open_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         state.process.last_error = 0;
         return ctx.finish(handle);
     }
-    // A child naming its PARENT. This session registers only the children it
-    // spawned, so the process that spawned *it* has no object here — and a
-    // sandboxed child needs one: Chromium's renderer duplicates handles FROM
-    // the browser (`DuplicateHandle(browser, …)`), and `OpenProcess(parent_pid)`
-    // is the only handle it can name it by. The registered object never
-    // finishes, which is the honest approximation: the parent may outlive the
-    // child, and nothing in the emulator runs the parent's exit path on the
-    // child's behalf.
-    if state.process.parent_process_id != 0 && pid == state.process.parent_process_id {
-        let (handle, _object) = state.kernel.sync.register_process(pid);
-        state.ipc().set_inheritable(handle, inherit);
-        state.process.last_error = 0;
-        return ctx.finish(handle);
-    }
     state.process.last_error = ERROR_INVALID_PARAMETER;
     ctx.finish(0)
 }
@@ -1461,7 +1501,7 @@ const THREAD_DESCRIPTION_E_INVALIDARG: u64 = 0x8007_0057;
 
 /// The thread object `handle` names, mapping the `CURRENT_THREAD` pseudo-handle
 /// (`-2`) to the calling thread.
-fn thread_object_for_handle(
+pub(crate) fn thread_object_for_handle(
     state: &WinApiState,
     handle: u64,
 ) -> Option<std::sync::Arc<crate::sync_obj::ThreadObject>> {

@@ -45,6 +45,7 @@ pub(crate) fn plant_guest_stubs(
             Some(kind) => *kind,
             None => continue,
         };
+        let kind = kind.at(entry.fake_target_va);
         if seen_kinds.insert(kind) {
             tracing::debug!(name = %entry.name, kind = ?kind, "planted new guest stub kind");
         }

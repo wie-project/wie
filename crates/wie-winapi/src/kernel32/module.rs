@@ -276,10 +276,7 @@ fn builtin_fake_handle_for_name(name: &str) -> Option<u64> {
             .find(|(lib, _)| *lib == library)
             .map(|(_, h)| *h)
     };
-    lookup(&norm).or_else(|| {
-        let alias = dll_loader::crt_alias_target(&norm)?;
-        lookup(alias)
-    })
+    lookup(&norm).or_else(|| lookup(host_api_set_target(&norm)?))
 }
 
 /// Record the main image's static imports of host-served DLLs as loads.
@@ -306,13 +303,22 @@ pub fn note_static_builtin_imports<'a>(
     }
 }
 
+/// The module an API set forwards to. The `core` sets without an alias of their
+/// own are `kernelbase.dll` on Windows, which WIE serves as `kernel32.dll`.
+fn host_api_set_target(norm: &str) -> Option<&'static str> {
+    dll_loader::crt_alias_target(norm).or_else(|| {
+        norm.starts_with("api-ms-win-core-")
+            .then_some("kernel32.dll")
+    })
+}
+
 /// True when `name` is an API set that forwards to a host-served builtin.
 ///
 /// [`builtin_fake_handle_for_name`] answers such a name through its alias, so
 /// the load policy has to agree that the name is host-served rather than a guest
 /// module to search the disk for.
 pub(crate) fn is_host_builtin_api_set(name: &str) -> bool {
-    dll_loader::crt_alias_target(&dll_loader::normalize_dll_name(name))
+    host_api_set_target(&dll_loader::normalize_dll_name(name))
         .is_some_and(|alias| builtin_fake_handle_for_name(alias).is_some())
 }
 
@@ -978,6 +984,8 @@ pub(crate) fn resolve_or_load_dll(
         return 0;
     }
 
+    crate::host_facts::warm_for_library(state, clean);
+
     // 1. Check if it's the main module.
     if crate::kernel32::load_stages::timed_main(|| is_main_module_name(state, name)) {
         return environment.image_base;
@@ -1409,14 +1417,21 @@ fn lookup_export(
             // imports got the host's, and the two paths would disagree about
             // what the process looks like.
             let module_name = module.name.clone();
+            let served = match ordinal {
+                Some(_) => va
+                    .and_then(|va| module.host_export_at(va))
+                    .map(str::to_owned),
+                None => crate::host_exports::is_host_export(&module_name, proc_name)
+                    .then(|| proc_name.to_owned()),
+            };
 
             if let Some(address) = va {
-                let address = if crate::host_exports::is_host_export(&module_name, proc_name) {
+                let address = if let Some(served) = served {
                     match crate::host_exports::resolve_fake_va(
                         engine,
                         state,
                         &module_name,
-                        proc_name,
+                        &served,
                     )? {
                         Some(fake_va) => fake_va,
                         None => address,
@@ -3342,7 +3357,7 @@ mod tests {
             .collect();
         engine.mem_write(NAME_VA, &name).expect("write the name");
 
-        let mut get = |engine: &mut IcedCpu, state: &mut crate::WinApiState| {
+        let get = |engine: &mut IcedCpu, state: &mut crate::WinApiState| {
             engine.write_rcx(NAME_VA).ok();
             crate::kernel32::handle_get_module_handle_w(&mut crate::HandlerContext::new(
                 engine,

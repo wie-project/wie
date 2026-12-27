@@ -1,6 +1,6 @@
 use super::{
-    CREATE_ALWAYS, CREATE_NEW, Context, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    CREATE_ALWAYS, CREATE_NEW, Context, ERROR_ACCESS_DENIED, ERROR_FILE_EXISTS,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
     FILE_ATTRIBUTE_DIRECTORY, INVALID_FILE_ATTRIBUTES, OPEN_ALWAYS, OPEN_EXISTING, OpenGuestFile,
     Path, Result, TRUNCATE_EXISTING, WinApiState, file_attributes_for_path, is_loaded_image_path,
     is_main_module_path, resolve_full_windows_path,
@@ -80,7 +80,9 @@ pub(crate) fn open_or_create_guest_path(
     // (CREATE_ALWAYS / TRUNCATE_EXISTING) from landing on the real host file —
     // which zeroes a running binary on disk while the guest keeps reading it
     // from memory and never notices.
-    if wants_write_access(desired_access) && is_loaded_image_path(state, &full_path) {
+    let writes = wants_write_access(desired_access)
+        || matches!(creation_disposition, CREATE_ALWAYS | TRUNCATE_EXISTING);
+    if writes && is_loaded_image_path(state, &full_path) {
         return Err(ERROR_SHARING_VIOLATION);
     }
 
@@ -143,12 +145,39 @@ pub(crate) fn open_or_create_guest_path(
 /// generic rights and their file-specific aliases count; `0` (WIE's own
 /// internal opens) and read/execute-only masks do not.
 fn wants_write_access(desired_access: u64) -> bool {
-    const GENERIC_ALL: u64 = 0x1000_0000;
-    const GENERIC_WRITE: u64 = 0x4000_0000;
-    const FILE_WRITE_DATA: u64 = 0x2;
-    const FILE_APPEND_DATA: u64 = 0x4;
-    desired_access & (GENERIC_ALL | GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA) != 0
+    desired_access & (WRITE_ANYWHERE | FILE_APPEND_DATA) != 0
 }
+
+/// Whether `desired_access` grants appending and nothing more, so that writes
+/// ignore the file pointer.
+pub(super) fn is_append_only(desired_access: u64) -> bool {
+    desired_access & (WRITE_ANYWHERE | FILE_APPEND_DATA) == FILE_APPEND_DATA
+}
+
+/// The access rights that let a handle write at any offset: `GENERIC_ALL`,
+/// `GENERIC_WRITE` and `FILE_WRITE_DATA`.
+const WRITE_ANYWHERE: u64 = 0x1000_0000 | 0x4000_0000 | 0x2;
+const FILE_APPEND_DATA: u64 = 0x4;
+/// Every right a file handle can carry.
+pub(crate) const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+
+/// The rights a handle opened with `desired_access` carries: generic rights
+/// become the file rights they stand for, and `CreateFile` always adds
+/// `SYNCHRONIZE | FILE_READ_ATTRIBUTES`.
+pub(crate) fn granted_file_access(desired_access: u32) -> u32 {
+    const GENERIC: [(u32, u32); 4] = [
+        (0x8000_0000, 0x0012_0089),     // GENERIC_READ → FILE_GENERIC_READ
+        (0x4000_0000, 0x0012_0116),     // GENERIC_WRITE → FILE_GENERIC_WRITE
+        (0x2000_0000, 0x0012_00A0),     // GENERIC_EXECUTE → FILE_GENERIC_EXECUTE
+        (0x1000_0000, FILE_ALL_ACCESS), // GENERIC_ALL
+    ];
+    let specific = (desired_access & FILE_ALL_ACCESS) | 0x0010_0080;
+    GENERIC
+        .iter()
+        .filter(|(generic, _)| desired_access & generic != 0)
+        .fold(specific, |granted, (_, rights)| granted | rights)
+}
+
 /// Open the `NUL` device: a real handle over nothing.
 fn open_null_device(state: &mut WinApiState, guest_path: &str) -> std::result::Result<u64, u32> {
     let handle = allocate_open_file(state, guest_path, Vec::new(), None)
@@ -187,11 +216,16 @@ pub(crate) fn open_existing_guest_file(
             .map_err(|_| ERROR_FILE_NOT_FOUND);
     }
 
-    let mut bytes =
-        resolve_guest_file_bytes(state, guest_path).map_err(|_| ERROR_FILE_NOT_FOUND)?;
-    if truncate {
-        bytes.clear();
-    }
+    let bytes = if truncate {
+        // The file is empty from now on, even when the guest writes nothing:
+        // closing the handle only persists a buffer that was written to.
+        if let Some(host) = host_path.as_deref().filter(|host| host.is_file()) {
+            crate::vfs::host_set_len(host, 0).map_err(|_| ERROR_ACCESS_DENIED)?;
+        }
+        Vec::new()
+    } else {
+        resolve_guest_file_bytes(state, guest_path).map_err(|_| ERROR_FILE_NOT_FOUND)?
+    };
     allocate_open_file(state, guest_path, bytes, host_path).map_err(|_| ERROR_FILE_NOT_FOUND)
 }
 pub(crate) fn create_new_guest_file(
@@ -245,7 +279,7 @@ pub(crate) fn resolve_guest_file_bytes(state: &WinApiState, guest_path: &str) ->
 /// point instead of at every return site.
 fn resolve_guest_file_bytes_inner(state: &WinApiState, guest_path: &str) -> Result<Vec<u8>> {
     if is_main_module_path(state, guest_path) {
-        return Ok((*state.file_io.executable_file_bytes).clone());
+        return Ok(state.file_io.executable_file_bytes.to_vec());
     }
 
     // A handle already open on the file holds its current bytes: buffered
@@ -358,7 +392,9 @@ pub(crate) fn allocate_open_file_ex(
             guest_slot_index: None,
             host_dirty: false,
             delete_on_close: false,
+            granted_access: FILE_ALL_ACCESS,
             null_device: false,
+            append_only: false,
             host_id,
         },
     );

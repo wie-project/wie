@@ -90,6 +90,15 @@ pub fn idirect3d9_method_va(slot: usize) -> u64 {
 
 const FAKE_MONITOR_HANDLE: u64 = 0x0000_0000_6600_0010;
 
+// The adapter identity `GetAdapterIdentifier` reports mirrors the DXGI
+// adapter's (`dxgi::APPLE_VENDOR_ID` and neighbours): one synthetic Apple GPU.
+/// Apple's PCI vendor id.
+const APPLE_VENDOR_ID: u32 = 0x106B;
+/// Device id 1 — no PCI part number exists behind a synthetic adapter.
+const APPLE_DEVICE_ID: u32 = 0x0001;
+/// Reported revision, non-zero so a guest that prints it sees something.
+const APPLE_REVISION: u32 = 1;
+
 pub(crate) const D3D_OK: u64 = 0;
 pub(crate) const D3DERR_INVALIDCALL: u64 = 0x8876_086c;
 
@@ -287,6 +296,132 @@ pub fn handle_get_adapter_count(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     let return_value = 1;
 
     ctx.finish(return_value)
+}
+
+/// `D3DADAPTER_IDENTIFIER9::Driver` / `Description` length (`MAX_DEVICE_IDENTIFIER_STRING`).
+const D3DADAPTER_IDENTIFIER_STRING: usize = 512;
+/// `D3DADAPTER_IDENTIFIER9::DeviceName` length.
+const D3DADAPTER_IDENTIFIER_DEVICE_NAME: usize = 32;
+
+/// `D3DADAPTER_IDENTIFIER9` field offsets (d3d9.h; x64 matches x86 here because
+/// every member is a byte array or a 4-byte scalar — `LARGE_INTEGER` lands on
+/// its natural alignment at 1056).
+const ADAPTER_IDENTIFIER_DRIVER: u64 = 0;
+const ADAPTER_IDENTIFIER_DESCRIPTION: u64 = 512;
+const ADAPTER_IDENTIFIER_DEVICE_NAME: u64 = 1024;
+const ADAPTER_IDENTIFIER_DRIVER_VERSION: u64 = 1056;
+const ADAPTER_IDENTIFIER_VENDOR_ID: u64 = 1064;
+const ADAPTER_IDENTIFIER_DEVICE_ID: u64 = 1068;
+const ADAPTER_IDENTIFIER_SUBSYS_ID: u64 = 1072;
+const ADAPTER_IDENTIFIER_REVISION: u64 = 1076;
+
+/// Handles `IDirect3D9::GetAdapterIdentifier`.
+///
+/// The GPU probe every Qt Windows app runs at startup
+/// (`QWindowsOpenGLTester::GpuDescription::detect`) — a hard stop here kills the
+/// session before the first window paints. The identity mirrors the DXGI
+/// adapter's: one synthetic Apple GPU (same vendor/device/revision as
+/// `dxgi::APPLE_VENDOR_ID`).
+pub fn handle_get_adapter_identifier(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _this_pointer = read_arg(engine, ArgReg::Rcx, "IDirect3D9::GetAdapterIdentifier")?;
+
+    let adapter = read_arg(engine, ArgReg::Rdx, "IDirect3D9::GetAdapterIdentifier")?;
+    let _flags = read_arg(engine, ArgReg::R8, "IDirect3D9::GetAdapterIdentifier")?;
+    let identifier_address = read_arg(engine, ArgReg::R9, "IDirect3D9::GetAdapterIdentifier")?;
+
+    let return_value = if adapter != 0 || identifier_address == 0 {
+        D3DERR_INVALIDCALL
+    } else {
+        // `DriverVersion` as `LARGE_INTEGER`: major in `HIWORD(HighPart)` — the
+        // split `QWindowsOpenGLTester` feeds into `QVersionNumber`.
+        const DRIVER_VERSION: u64 = 0x0001_0000_0000_0000;
+
+        write_identifier_string(
+            engine,
+            identifier_address + ADAPTER_IDENTIFIER_DRIVER,
+            D3DADAPTER_IDENTIFIER_STRING,
+            "wieumdshim.dll",
+        )?;
+        write_identifier_string(
+            engine,
+            identifier_address + ADAPTER_IDENTIFIER_DESCRIPTION,
+            D3DADAPTER_IDENTIFIER_STRING,
+            "WIE Apple Silicon Metal Adapter",
+        )?;
+        write_identifier_string(
+            engine,
+            identifier_address + ADAPTER_IDENTIFIER_DEVICE_NAME,
+            D3DADAPTER_IDENTIFIER_DEVICE_NAME,
+            r"\\.\DISPLAY1",
+        )?;
+
+        write_guest_u64(
+            engine,
+            identifier_address + ADAPTER_IDENTIFIER_DRIVER_VERSION,
+            DRIVER_VERSION,
+        )
+        .context("failed to write D3DADAPTER_IDENTIFIER9.DriverVersion")?;
+
+        write_guest_u32(
+            engine,
+            identifier_address + ADAPTER_IDENTIFIER_VENDOR_ID,
+            APPLE_VENDOR_ID,
+        )
+        .context("failed to write D3DADAPTER_IDENTIFIER9.VendorId")?;
+
+        write_guest_u32(
+            engine,
+            identifier_address + ADAPTER_IDENTIFIER_DEVICE_ID,
+            APPLE_DEVICE_ID,
+        )
+        .context("failed to write D3DADAPTER_IDENTIFIER9.DeviceId")?;
+
+        write_guest_u32(engine, identifier_address + ADAPTER_IDENTIFIER_SUBSYS_ID, 0)
+            .context("failed to write D3DADAPTER_IDENTIFIER9.SubSysId")?;
+
+        write_guest_u32(
+            engine,
+            identifier_address + ADAPTER_IDENTIFIER_REVISION,
+            APPLE_REVISION,
+        )
+        .context("failed to write D3DADAPTER_IDENTIFIER9.Revision")?;
+
+        // `DeviceIdentifier` (a GUID) and `WHQLLevel` stay zero: no PCI part
+        // number exists to copy, and an unset WHQL level is the honest answer.
+
+        D3D_OK
+    };
+
+    ctx.finish(return_value)
+}
+
+/// Write a NUL-padded fixed-width ANSI field of a `D3DADAPTER_IDENTIFIER9`.
+fn write_identifier_string(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    address: u64,
+    field_units: usize,
+    value: &str,
+) -> Result<()> {
+    let bytes = value.as_bytes();
+    let text_units = bytes
+        .len()
+        .checked_add(1)
+        .context("D3DADAPTER_IDENTIFIER9 string length overflow")?;
+    anyhow::ensure!(
+        text_units <= field_units,
+        "D3DADAPTER_IDENTIFIER9 string does not fit its {field_units}-byte field: {value}"
+    );
+
+    crate::guest_memory::write_bytes(engine, address, bytes)
+        .context("failed to write D3DADAPTER_IDENTIFIER9 string")?;
+
+    // The rest of the field must be NUL, not stale guest memory.
+    let pad_start = address
+        .checked_add(bytes.len() as u64)
+        .context("D3DADAPTER_IDENTIFIER9 string padding address overflow")?;
+    crate::guest_memory::write_bytes(engine, pad_start, &vec![0_u8; field_units - bytes.len()])
+        .context("failed to zero D3DADAPTER_IDENTIFIER9 string padding")
 }
 
 /// Handles `IDirect3D9::GetAdapterMonitor`.

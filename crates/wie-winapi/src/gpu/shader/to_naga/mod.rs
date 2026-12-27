@@ -79,7 +79,13 @@ pub(crate) fn translate(
     let plan = plan_bindings(module);
     let mut naga_module = Module::default();
     let types = Types::new(&mut naga_module.types);
-    let globals = declare_resources(&plan, &types, &mut naga_module, module.uav_words);
+    let globals = declare_resources(
+        &plan,
+        &types,
+        &mut naga_module,
+        module.uav_words,
+        &module.immediate_constants,
+    );
     let function = build_entry_point(
         module,
         &types,

@@ -11,6 +11,7 @@ pub(crate) fn write_monitor_info(
     engine: &mut dyn wie_cpu::CpuEngine,
     monitor_info_va: u64,
     display: &DisplayMetrics,
+    wide: bool,
 ) -> Result<()> {
     if monitor_info_va == 0 {
         return Ok(());
@@ -22,8 +23,9 @@ pub(crate) fn write_monitor_info(
     // RECT  rcWork;    offset 20
     // DWORD dwFlags;   offset 36
     //
-    // MONITORINFOEXA/W has the same prefix plus device name after offset 40.
-    write_guest_u32(engine, monitor_info_va, 40)?;
+    // MONITORINFOEXA/W has the same prefix plus szDevice[32] at offset 40.
+    // cbSize is the caller's input, never rewritten: it selects the variant.
+    let cb_size = super::read_u32(engine, monitor_info_va)?;
 
     // rcMonitor = { left: 0, top: 0, right: display.width, bottom: display.height }
     // Matches GetDeviceCaps HORZRES/VERTRES and GetSystemMetrics SM_CXSCREEN/
@@ -49,31 +51,31 @@ pub(crate) fn write_monitor_info(
         display.height,
     )?;
 
-    // rcWork == rcMonitor: WIE emulates no taskbar strip, so the work area is
-    // the full monitor (nothing asserts the old 40-px taskbar heuristic).
-    write_guest_i32(
-        engine,
-        checked_address(monitor_info_va, 20, "rcWork.left"),
-        0,
-    )?;
-    write_guest_i32(
-        engine,
-        checked_address(monitor_info_va, 24, "rcWork.top"),
-        0,
-    )?;
-    write_guest_i32(
-        engine,
-        checked_address(monitor_info_va, 28, "rcWork.right"),
-        display.width,
-    )?;
-    write_guest_i32(
-        engine,
-        checked_address(monitor_info_va, 32, "rcWork.bottom"),
-        display.height,
-    )?;
+    let (left, top, right, bottom) = display.work_area;
+    for (offset, edge, value) in [
+        (20, "rcWork.left", left),
+        (24, "rcWork.top", top),
+        (28, "rcWork.right", right),
+        (32, "rcWork.bottom", bottom),
+    ] {
+        write_guest_i32(
+            engine,
+            checked_address(monitor_info_va, offset, edge),
+            value,
+        )?;
+    }
 
     // MONITORINFOF_PRIMARY
     write_guest_u32(engine, checked_address(monitor_info_va, 36, "dwFlags"), 1)?;
+
+    // Qt passes szDevice to CreateDC to get the screen's DPI; an empty name
+    // used to hand it a print DC (300 DPI).
+    let device = checked_address(monitor_info_va, 40, "szDevice");
+    if wide && cb_size >= 104 {
+        write_guest_fixed_utf16(engine, device, 32, r"\\.\DISPLAY1")?;
+    } else if !wide && cb_size >= 72 {
+        write_guest_fixed_ansi(engine, device, 32, br"\\.\DISPLAY1")?;
+    }
 
     Ok(())
 }
@@ -189,7 +191,7 @@ pub fn handle_get_monitor_info_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let success = monitor_handle == FAKE_MONITOR_HANDLE && monitor_info_va != 0;
 
     if success {
-        write_monitor_info(engine, monitor_info_va, &ctx.state.display)?;
+        write_monitor_info(engine, monitor_info_va, &ctx.state.display, false)?;
     }
 
     let return_value = u64::from(success);
@@ -206,7 +208,7 @@ pub fn handle_get_monitor_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let success = monitor_handle == FAKE_MONITOR_HANDLE && monitor_info_va != 0;
 
     if success {
-        write_monitor_info(engine, monitor_info_va, &ctx.state.display)?;
+        write_monitor_info(engine, monitor_info_va, &ctx.state.display, true)?;
     }
 
     let return_value = u64::from(success);

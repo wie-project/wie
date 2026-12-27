@@ -150,9 +150,7 @@ pub fn dispatch_secur32(
 }
 
 fn current_user_name() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "user".to_owned())
+    crate::state::GUEST_USER_NAME.to_owned()
 }
 
 fn formatted_user_name(name_format: u32) -> String {

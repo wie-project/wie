@@ -25,6 +25,30 @@ pub(crate) use anyhow::{Context, Result};
 
 pub(crate) const FAKE_ICON_HANDLE: u64 = 0x0000_0000_6600_0001;
 pub(crate) const FAKE_CURSOR_HANDLE: u64 = 0x0000_0000_6600_0002;
+/// A stock cursor other than the arrow is this plus its `IDC_*` id, so the
+/// handle `SetCursor` gets still names the shape.
+const STOCK_CURSOR_BASE: u64 = 0x0000_0000_6600_0000;
+/// `IDC_ARROW` and the last `IDC_*` id (winuser.h).
+const IDC_FIRST: u64 = 32512;
+const IDC_LAST: u64 = 32671;
+
+/// The handle `LoadCursor(NULL, id)` answers.
+pub(crate) fn stock_cursor_handle(id: u64) -> u64 {
+    if id > IDC_FIRST && id <= IDC_LAST {
+        STOCK_CURSOR_BASE + id
+    } else {
+        FAKE_CURSOR_HANDLE
+    }
+}
+
+/// The `IDC_*` id a cursor handle stands for; the arrow when it names none.
+pub(crate) fn stock_cursor_id(handle: u64) -> u32 {
+    handle
+        .checked_sub(STOCK_CURSOR_BASE)
+        .filter(|id| (IDC_FIRST..=IDC_LAST).contains(id))
+        .and_then(|id| u32::try_from(id).ok())
+        .unwrap_or(32512)
+}
 pub(crate) const IDOK: u64 = 1;
 pub(crate) const IDCANCEL: u64 = 2;
 // MessageBox return constants used only by the cfg(test) MB_YESNO bridge tests
@@ -138,6 +162,7 @@ pub(crate) const WM_CLEAR: u32 = wm::WinMsg::WM_CLEAR.as_u32();
 #[cfg(test)]
 pub(crate) const WM_UNDO: u32 = wm::WinMsg::WM_UNDO.as_u32();
 pub(crate) const SC_CLOSE: u64 = 0xF060;
+pub(crate) const SC_MOVE: u64 = 0xF010;
 
 // List-box messages (winuser.h); the LISTBOX/COMBOBOX dispatch matches these
 // via `WinMsg` — the `u32` aliases survive only for the lib tests.
@@ -789,6 +814,7 @@ pub(crate) fn create_window_record(
     // of its life: `PostMessage(hwnd)` routes there. `current_tid()` is the
     // ACTIVE thread because every window is created inside a host API stop.
     let owner_tid = state.kernel.threads.current_tid();
+    crate::present::peer_windows::register(handle, state.process.process_id, owner_tid);
     state.window_state().windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(handle),
         class_atom,
@@ -817,6 +843,7 @@ pub(crate) fn create_window_record(
         dialog_proc: 0,
         dialog_unicode: false,
         subclass_original_wndproc: 0,
+        restore_rect: None,
     });
     state.window_state().touch_window_mirror();
     // Mirror the owner into the message queue's routing index so a HOST post
@@ -1338,7 +1365,7 @@ pub fn dispatch_user32_extra(
             Ok(Some(stubs::handle_system_parameters_info_for_dpi(ctx)?))
         }
         "systemparametersinfow" => Ok(Some(stubs::handle_system_parameters_info_w(ctx)?)),
-        "tounicode" => Ok(Some(stubs::handle_to_unicode(ctx)?)),
+        "tounicode" => Ok(Some(input::handle_to_unicode(ctx)?)),
         "trackpopupmenuex" => Ok(Some(menu::handle_track_popup_menu_ex(ctx)?)),
         "unionrect" => Ok(Some(rect::handle_union_rect(ctx)?)),
         "unregisterdevicenotification" => {
@@ -1403,7 +1430,7 @@ pub fn dispatch_user32_extra(
         "setrectempty" => Ok(Some(rect::handle_set_rect_empty(ctx)?)),
         "setwindowdisplayaffinity" => Ok(Some(stubs::handle_set_window_display_affinity(ctx)?)),
         "setwineventhook" => Ok(Some(stubs::handle_set_win_event_hook(ctx)?)),
-        "tounicodeex" => Ok(Some(stubs::handle_to_unicode_ex(ctx)?)),
+        "tounicodeex" => Ok(Some(input::handle_to_unicode(ctx)?)),
         "unhookwinevent" => Ok(Some(stubs::handle_unhook_win_event(ctx)?)),
         "updatelayeredwindow" | "updatelayeredwindowindirect" => {
             Ok(Some(stubs::handle_update_layered_window(ctx)?))

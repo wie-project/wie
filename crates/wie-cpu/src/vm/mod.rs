@@ -12,7 +12,11 @@
 //!   memory.
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod addresses;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod codemap;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod counters;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod cpu_engine;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -25,6 +29,8 @@ pub mod mirror;
 mod report;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod space;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod store;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use cpu_engine::VmCpu;
@@ -44,6 +50,44 @@ pub use mirror::Mirror;
 #[must_use]
 pub fn machine_opened() -> bool {
     space::machine_opened()
+}
+
+/// Heap bytes of the units kept for every vCPU of this process to place.
+#[must_use]
+pub fn translation_store_bytes() -> usize {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return store::TranslationStore::shared().footprint();
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    0
+}
+
+/// Start from the translations an earlier run of the same program left in the
+/// file at `path`, and keep it up to date while this process runs. Call it once,
+/// before the first session.
+///
+/// A file that is missing, damaged, or from another build of WIE counts as
+/// empty.
+///
+/// # Errors
+/// The thread that writes the file did not start.
+pub fn keep_translations(path: std::path::PathBuf) -> std::io::Result<()> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return store::TranslationStore::shared().keep_in(path);
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// What translating cost each guest session of this process, one line each,
+/// guest children included. Empty unless `WIE_RUNTIME_PROFILE` is set.
+#[must_use]
+pub fn translation_report_lines() -> Vec<String> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return counters::report_lines();
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    Vec::new()
 }
 
 /// One [`VmCpu`] engine's boundary counters, the shape the `WIE_VM_STATS`

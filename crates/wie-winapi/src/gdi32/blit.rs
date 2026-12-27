@@ -246,7 +246,12 @@ pub(crate) fn resolve_window_ancestor(
     state: &mut WinApiState,
     hwnd: u64,
 ) -> Option<ResolvedWindow> {
-    let (top_hwnd, offset_x, offset_y) = ancestor_offset(&state.window_state().windows, hwnd)?;
+    let (mut top_hwnd, mut offset_x, mut offset_y) =
+        ancestor_offset(&state.window_state().windows, hwnd)?;
+    // An adopted window left this process's tree for another process's.
+    if top_hwnd.as_u64() != hwnd && crate::present::peer_windows::is_adopted(hwnd) {
+        (top_hwnd, offset_x, offset_y) = (crate::handles::Hwnd::from(hwnd), 0, 0);
+    }
     let (w, h) = crate::user32::window_client_size(state, top_hwnd.as_u64());
     let (dc_w, dc_h) = crate::user32::window_client_size(state, hwnd);
     Some(ResolvedWindow {

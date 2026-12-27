@@ -542,3 +542,44 @@ fn every_stub_needing_real_addresses_is_listed() {
         }
     }
 }
+
+/// An uncontended exclusive SRW lock is the guest's own compare-and-swap; every
+/// other state goes to the alias of the entry the stub is planted over.
+#[test]
+fn srw_stubs_fall_back_to_their_own_entry() {
+    use wie_winapi::port::{FakeVa, encode_unresolved};
+    let cfg = GuestStubConfig::CLASSIFY_ONLY;
+    let alias = FakeVa::UnresolvedAlias(7).encode();
+    let body = |name: &str| {
+        classify_guest_stub("KERNEL32.dll", name, &cfg)
+            .expect("classifies")
+            .at(encode_unresolved(7))
+            .encode(&cfg)
+    };
+    let fallback = |code: &mut Vec<u8>| {
+        code.extend_from_slice(&[0x48, 0xb8]);
+        code.extend_from_slice(&alias.to_le_bytes());
+        code.extend_from_slice(&[0xff, 0xe0]);
+    };
+
+    let mut acquire = vec![
+        0x48, 0x85, 0xc9, 0x74, 18, // test rcx, rcx ; jz .host
+        0x65, 0x8b, 0x14, 0x25, 0x48, 0, 0, 0, // mov edx, gs:[0x48]
+        0x31, 0xc0, 0xf0, 0x48, 0x0f, 0xb1, 0x11, // xor eax, eax ; lock cmpxchg [rcx], rdx
+        0x75, 1, 0xc3, // jne .host ; ret
+    ];
+    fallback(&mut acquire);
+    assert_eq!(body("AcquireSRWLockExclusive"), acquire);
+
+    let mut release = vec![
+        0x48, 0x85, 0xc9, 0x74, 18, // test rcx, rcx ; jz .host
+        0x65, 0x8b, 0x04, 0x25, 0x48, 0, 0, 0, // mov eax, gs:[0x48]
+        0x31, 0xd2, 0xf0, 0x48, 0x0f, 0xb1, 0x11, // xor edx, edx ; lock cmpxchg [rcx], rdx
+        0x75, 1, 0xc3, // jne .host ; ret
+    ];
+    fallback(&mut release);
+    assert_eq!(body("ReleaseSRWLockExclusive"), release);
+
+    let attempt = body("TryAcquireSRWLockExclusive");
+    assert_eq!(attempt[20..28], [0x75, 6, 0xb8, 1, 0, 0, 0, 0xc3]);
+}

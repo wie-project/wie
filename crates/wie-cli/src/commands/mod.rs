@@ -4,6 +4,7 @@ mod apps;
 mod dlls;
 mod inspect;
 mod run;
+mod snapshot;
 mod trace;
 mod util;
 
@@ -20,4 +21,5 @@ pub use run::{
     MicroRunOptions, PreparedRun, RunSetup, StageMode, StagedRunSource, prepare_run,
     resolve_volume_config, run_console_interactive, run_micro, run_until_yield, stage_run_source,
 };
+pub use snapshot::{ps_command, snapshot_command};
 pub use trace::entry_trace;

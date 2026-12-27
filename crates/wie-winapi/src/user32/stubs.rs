@@ -462,9 +462,19 @@ pub fn handle_get_keyboard_layout_list(
 pub fn handle_get_message_extra_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(0)
 }
-/// Handles `USER32.dll!GetMessageTime` — no message timestamps kept.
+/// Handles `USER32.dll!GetMessageTime`: the stamp of the last message this
+/// thread read. Not a constant: Chromium turns a vertical wheel into a
+/// horizontal one when its time equals that of the last horizontal one.
 pub fn handle_get_message_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    ctx.finish(0)
+    let tid = ctx.state.kernel.threads.current_tid();
+    let time = ctx
+        .state
+        .window_state()
+        .last_message_time
+        .get(&tid)
+        .copied()
+        .unwrap_or(0);
+    ctx.finish(u64::from(time))
 }
 /// Resolve a `SetProp` / `GetProp` / `RemoveProp` property name.
 ///
@@ -533,10 +543,29 @@ fn get_prop(
 }
 /// Handles `USER32.dll!GetUpdateRect` — no dirty region tracked; FALSE.
 pub fn handle_get_update_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _hwnd = ctx.engine.read_rcx()?;
-    let _rect = ctx.engine.read_rdx()?;
-    let _erase = ctx.engine.read_r8()?;
-    ctx.finish(0)
+    // Qt's handleWmPaint drops any WM_PAINT for which this returns FALSE.
+    let hwnd = ctx.engine.read_rcx()?;
+    let rect_va = ctx.engine.read_rdx()?;
+    let pending = crate::user32::find_window(ctx.state, hwnd).is_some_and(|window| {
+        window.invalidated
+            || window
+                .flags
+                .contains(crate::state::WindowFlags::UPDATE_PENDING)
+    });
+    // Only whole-client invalidation is tracked, so the update rect is the
+    // client rect; an empty rect when nothing is pending, as on Windows.
+    let (width, height) = if pending {
+        crate::user32::window_client_size(ctx.state, hwnd)
+    } else {
+        (0, 0)
+    };
+    if rect_va != 0 {
+        let rect = [0, 0, width, height];
+        for (offset, value) in (0u64..).step_by(4).zip(rect) {
+            write_u32(&mut *ctx.engine, rect_va + offset, value.cast_unsigned())?;
+        }
+    }
+    ctx.finish(u64::from(pending))
 }
 /// Handles `USER32.dll!GetWindowLongA` — same value as `GetWindowLongPtrA`.
 ///
@@ -926,17 +955,43 @@ pub fn handle_system_parameters_info_impl(
     const SPI_GETMOUSE: u64 = 0x0003;
     const SPI_GETICONTITLELOGFONT: u64 = 0x001F;
     const SPI_GETNONCLIENTMETRICS: u64 = 0x0029;
+    const SPI_GETFONTSMOOTHING: u64 = 0x004A;
+    const SPI_GETFONTSMOOTHINGTYPE: u64 = 0x200A;
+    const SPI_GETFONTSMOOTHINGCONTRAST: u64 = 0x200C;
+    const SPI_GETFONTSMOOTHINGORIENTATION: u64 = 0x2012;
+    const SPI_GETWHEELSCROLLLINES: u64 = 0x0068;
+    const SPI_GETWHEELSCROLLCHARS: u64 = 0x006C;
     match action {
+        SPI_GETWHEELSCROLLLINES | SPI_GETWHEELSCROLLCHARS if value_va != 0 => {
+            // The Windows default for both.
+            write_u32(engine, value_va, 3)?;
+            ctx.finish(1)
+        }
+        SPI_GETFONTSMOOTHING if value_va != 0 => {
+            // Refused, Chromium draws every glyph aliased.
+            write_u32(engine, value_va, 1)?;
+            ctx.finish(1)
+        }
+        SPI_GETFONTSMOOTHINGTYPE if value_va != 0 => {
+            // FE_FONTSMOOTHINGSTANDARD: the host rasterizer has no subpixel
+            // coverage, so ClearType would only triple every mask.
+            write_u32(engine, value_va, 1)?;
+            ctx.finish(1)
+        }
+        SPI_GETFONTSMOOTHINGCONTRAST if value_va != 0 => {
+            write_u32(engine, value_va, 1400)?;
+            ctx.finish(1)
+        }
+        SPI_GETFONTSMOOTHINGORIENTATION if value_va != 0 => {
+            // FE_FONTSMOOTHINGORIENTATIONRGB.
+            write_u32(engine, value_va, 1)?;
+            ctx.finish(1)
+        }
         SPI_GETWORKAREA if value_va != 0 => {
-            // Full-monitor work area (no emulated taskbar).
-            let mut rect_bytes = [0_u8; 16];
-            rect_bytes[0..4].copy_from_slice(&0_i32.to_le_bytes());
-            rect_bytes[4..8].copy_from_slice(&0_i32.to_le_bytes());
-            rect_bytes[8..12].copy_from_slice(&display.width.to_le_bytes());
-            rect_bytes[12..16].copy_from_slice(&display.height.to_le_bytes());
-            engine
-                .mem_write(value_va, &rect_bytes)
-                .context("failed to write SPI work area")?;
+            let (left, top, right, bottom) = display.work_area;
+            for (offset, value) in [(0, left), (4, top), (8, right), (12, bottom)] {
+                super::write_guest_i32(engine, value_va.wrapping_add(offset), value)?;
+            }
             ctx.finish(1)
         }
         SPI_GETSCREENSAVEACTIVE | SPI_GETPOWEROFFACTIVE | SPI_GETSCREENSAVERTIMEOUT
@@ -1064,14 +1119,6 @@ pub fn handle_system_parameters_info_for_dpi(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     handle_system_parameters_info_impl(ctx, true)
-}
-/// Handles `USER32.dll!ToUnicode` — no keyboard translation; returns 0.
-pub fn handle_to_unicode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _vk = ctx.engine.read_rcx()?;
-    let _scan = ctx.engine.read_rdx()?;
-    let _keys = ctx.engine.read_r8()?;
-    let _buffer = ctx.engine.read_r9()?;
-    ctx.finish(0)
 }
 /// Handles `USER32.dll!UnregisterDeviceNotification` — no notifications.
 pub fn handle_unregister_device_notification(
@@ -2341,7 +2388,9 @@ pub fn handle_get_caret_blink_time(ctx: &mut HandlerContext<'_>) -> Result<WinAp
 /// the callers that read it only format a point for logging; 0 is the value a
 /// guest already has to tolerate for the first message in a queue.
 pub fn handle_get_message_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    ctx.finish(0)
+    let (x, y) = ctx.state.cursor_pos().unwrap_or((0, 0));
+    // MAKELONG keeps the low 16 bits of each half, sign included.
+    ctx.finish(u64::from(x as u16) | (u64::from(y as u16) << 16))
 }
 
 /// Handles `USER32.dll!GetQueueStatus` — no queue-class flags are pending.
@@ -2458,12 +2507,6 @@ pub fn handle_map_virtual_key_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     crate::user32::input::handle_map_virtual_key_a(ctx)
 }
 
-/// Handles `USER32.dll!ToUnicodeEx` — no keyboard translation, same as
-/// [`handle_to_unicode`] (the `HKL`-taking spelling).
-pub fn handle_to_unicode_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    handle_to_unicode(ctx)
-}
-
 /// Handles `USER32.dll!SendMessageTimeoutW` — a synchronous send that reports
 /// success with a NULL result.
 ///
@@ -2539,14 +2582,37 @@ pub fn handle_enum_thread_windows(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     ctx.finish(1)
 }
 
-/// Handles `USER32.dll!WindowFromPoint` — no window is hit-tested at a point.
-///
-/// Hit testing is host-side, and the caller that receives NULL falls back to
-/// its own top-level window, which is the only window it can see anyway.
+/// Handles `USER32.dll!WindowFromPoint` — the deepest visible window at a
+/// screen point, or NULL. The 8-byte `POINT` arrives by value in RCX.
 pub fn handle_window_from_point(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _x = ctx.engine.read_rcx()?;
-    let _y = ctx.engine.read_rdx()?;
-    ctx.finish(0)
+    let point = ctx.engine.read_rcx()?;
+    // Two signed 32-bit halves, `x` in the low one.
+    let (mut x, mut y) = (point as i32, (point >> 32) as i32);
+    let (_, z_order) = ctx.state.present().channel.z_snapshot();
+    let windows = &ctx.state.window_state().windows;
+    let contains = |window: &crate::WindowRecord, x: i32, y: i32| {
+        window.visible
+            && x >= window.x
+            && y >= window.y
+            && x < window.x.saturating_add(window.width)
+            && y < window.y.saturating_add(window.height)
+    };
+    let mut hit = z_order.iter().rev().find_map(|top| {
+        windows
+            .iter()
+            .find(|window| window.handle.as_u64() == *top && contains(window, x, y))
+    });
+    let mut deepest = 0;
+    while let Some(window) = hit {
+        deepest = window.handle.as_u64();
+        x = x.saturating_sub(window.x);
+        y = y.saturating_sub(window.y);
+        hit = windows
+            .iter()
+            .rev()
+            .find(|child| child.parent_handle == window.handle && contains(child, x, y));
+    }
+    ctx.finish(deepest)
 }
 
 /// Handles `USER32.dll!GetWindowRgn` — the window has no region.

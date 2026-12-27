@@ -51,19 +51,23 @@ use std::sync::Arc;
 use safe_metal::buffer::{Buffer, StorageMode as BufferStorage};
 use safe_metal::command::CommandBuffer;
 use safe_metal::compute::{ComputeEncoder, ComputePipeline};
-use safe_metal::render::{ColorLoad, DepthLoad, IndexType};
+use safe_metal::render::IndexType;
 
-use super::encode::{OpenPass, PassKey, PipelineKey, end_pass};
-use super::formats::{pixel_format, primitive, topology_class};
+use super::encode::{OpenPass, PassKey, PassLoads, PipelineKey, Presentation, end_pass, note_pass};
+use super::formats::{primitive, topology_class};
 use super::geometry::{MAX_PREPASS_WORDS, MIN_PREPASS_WORDS, ROW_BUFFER_SLOT, compile_kernel};
 use super::geometry::{compile_pass_through, groups, tuple, zeroed};
-use super::render::Renderer;
+use super::render::{Renderer, blend_state};
+
+/// One pre-pass stage's bindings: constant buffers with their byte offsets,
+/// shader resources, samplers.
+type KernelStage<'a> = ((&'a Vec<u64>, &'a Vec<u32>), &'a [u64], &'a [u64]);
 use super::state::{Bindings, D3d11State, DrawArgs};
 use crate::gpu::shader::hull::{self, HullPrefix, Rows};
 use crate::gpu::shader::ir::ShaderModule;
 use crate::gpu::shader::tessellator::{self, Request};
 use crate::gpu::shader::{TranslateOptions, TranslatedShader};
-use crate::gpu::{GpuDevice, RenderTarget, stats};
+use crate::gpu::{GpuDevice, stats};
 
 /// What identifies a lowered tessellation pre-pass.
 ///
@@ -77,6 +81,15 @@ pub(crate) struct TessellationKey {
     domain_shader: u64,
     /// The buffer length the kernels are declared with, in 32-bit words.
     words: u32,
+}
+
+impl TessellationKey {
+    /// Whether the pre-pass was lowered from one of `objects`.
+    pub(super) fn names(&self, objects: &[u64]) -> bool {
+        [self.vertex_shader, self.hull_shader, self.domain_shader]
+            .iter()
+            .any(|shader| objects.contains(shader))
+    }
 }
 
 /// The four compute kernels that run before the tessellator.
@@ -399,7 +412,7 @@ impl Renderer {
         draw: &TessellationDraw,
         bindings: &Bindings,
         state: &'a D3d11State,
-        presentation: &mut Option<(Arc<RenderTarget>, usize)>,
+        presentation: &mut Presentation,
     ) -> Result<(), String> {
         let (Some(plan), Some(stage), Some(kernel)) = (
             self.tessellation_plans.get(&draw.key),
@@ -419,7 +432,10 @@ impl Renderer {
         encoder.set_pipeline(kernel);
         self.bind_kernel_stage(
             &mut encoder,
-            &bindings.domain.constant_buffers,
+            (
+                &bindings.domain.constant_buffers,
+                &bindings.domain.constant_offsets,
+            ),
             &bindings.domain.shader_resources,
             &bindings.domain.samplers,
             state,
@@ -450,26 +466,21 @@ impl Renderer {
             return Ok(());
         };
         let pass_key = PassKey::of(bindings);
-        self.open_pass(
-            pass,
-            command_buffer,
-            pass_key,
-            ColorLoad::Load,
-            DepthLoad::Load,
-            state,
-        )?;
+        self.open_pass(pass, command_buffer, pass_key, PassLoads::default(), state)?;
         let Some(open) = pass.as_mut() else {
             return Ok(());
         };
         if open.key != pass_key {
             return Ok(());
         }
-        self.note_presentation(pass_key.color(), state, presentation);
+        note_pass(&pass_key, state, presentation);
         let encoder = &mut open.encoder;
         encoder
             .set_pipeline(pipeline)
             .map_err(|error| format!("bind tessellation pipeline: {error}"))?;
-        self.bind_states(encoder, bindings, state)?;
+        if !self.bind_states(encoder, bindings, state)? {
+            return Ok(());
+        }
         encoder
             .set_vertex_buffer(ROW_BUFFER_SLOT, &draw.domain_rows, 0)
             .map_err(|error| format!("bind tessellated rows: {error}"))?;
@@ -670,7 +681,7 @@ impl Renderer {
             &kernels.vertex,
             self,
             (
-                &bindings.constant_buffers[0],
+                (&bindings.constant_buffers[0], &bindings.constant_offsets[0]),
                 &bindings.shader_resources[0],
                 &bindings.samplers[0],
             ),
@@ -686,8 +697,11 @@ impl Renderer {
         {
             return false;
         }
-        let hull_stage: (&[u64], &[u64], &[u64]) = (
-            &bindings.hull.constant_buffers,
+        let hull_stage: KernelStage<'_> = (
+            (
+                &bindings.hull.constant_buffers,
+                &bindings.hull.constant_offsets,
+            ),
             &bindings.hull.shader_resources,
             &bindings.hull.samplers,
         );
@@ -890,9 +904,6 @@ impl Renderer {
         {
             return true;
         }
-        let Some(format) = pixel_format(render.color_format) else {
-            return false;
-        };
         let built = {
             let (Some(stage), Some(pixel_program)) = (
                 self.tessellation_domain_plans.get(&domain_key),
@@ -913,7 +924,6 @@ impl Renderer {
                     stage.rows,
                     pixel_program,
                     render,
-                    format,
                 )
                 .map(|pipeline| (kernel, pipeline))
             })
@@ -943,7 +953,6 @@ impl Renderer {
         state: &D3d11State,
     ) -> Option<PipelineKey> {
         let stage = self.tessellation_domain_plans.get(&domain_key)?;
-        let attachments = self.pipeline_facts(bindings, state)?;
         let topology = self.tessellation_topology(key)?;
         Some(PipelineKey {
             // The hull shader object stands in for the vertex shader: the
@@ -953,13 +962,9 @@ impl Renderer {
             vertex_shader: domain_key.hull_shader,
             pixel_shader,
             input_layout: 0,
-            color_format: attachments.color_format,
-            depth_format: attachments.depth_format,
-            blend: attachments.blend,
-            depth_stencil: attachments.depth_stencil,
-            rasterizer: attachments.rasterizer,
+            attachments: self.attachments(bindings, state)?,
+            blend: blend_state(bindings, state),
             topology: topology_class(topology),
-            sample_count: attachments.sample_count,
             strides: vec![(ROW_BUFFER_SLOT, stage.rows.saturating_mul(16))],
         })
     }
@@ -1034,7 +1039,7 @@ fn dispatch(
     command_buffer: &CommandBuffer,
     kernel: &ComputePipeline,
     renderer: &Renderer,
-    stage: (&[u64], &[u64], &[u64]),
+    stage: KernelStage<'_>,
     state: &D3d11State,
     program: &TranslatedShader,
     rows: &[(u32, &Buffer)],

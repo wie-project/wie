@@ -60,7 +60,7 @@ use super::ir::{
     BinOp, ConstantBuffer, ConvertOp, Dest, IrExpr, IrStmt, LANES, Level, Sampler, ShaderModule,
     Texture, TextureShape, ThreadSpace, Uav, UavKind,
 };
-use super::{ShaderError, ShaderStage, SignatureParam, SignatureSlot};
+use super::{ComponentType, ShaderError, ShaderStage, SignatureParam, SignatureSlot};
 
 mod bitcode;
 
@@ -433,6 +433,11 @@ impl<'a> Body<'a> {
             let mask = u8::try_from(numbers.last().copied().unwrap_or(0xF)).unwrap_or(0xF);
             let components = (0..LANES).filter(|bit| mask & (1 << bit) != 0).count() as u8;
             params.push(SignatureParam {
+                // The DXIL metadata decoder does not resolve the element's
+                // component type yet, so the DXIL path keeps every input
+                // float-typed, as it was before the field existed.
+                component: ComponentType::Float,
+                buffer: ComponentType::Float,
                 slot: slot_for(
                     &semantic,
                     semantic_index,

@@ -39,9 +39,18 @@ pub(crate) const WM_MOUSEWHEEL: u32 = WinMsg::WM_MOUSEWHEEL.as_u32();
 pub(crate) const WM_MOUSEHWHEEL: u32 = WinMsg::WM_MOUSEHWHEEL.as_u32();
 
 pub(crate) const WM_SIZE: u32 = WinMsg::WM_SIZE.as_u32();
+pub(crate) const WM_SYSCOMMAND: u32 = WinMsg::WM_SYSCOMMAND.as_u32();
+/// `WM_SYSCOMMAND` wParam: restore a minimized or maximized window.
+pub(crate) const SC_RESTORE: u64 = 0xF120;
+/// `GWL_STYLE` bit of a minimized window.
+pub(crate) const WS_MINIMIZE: u32 = 0x2000_0000;
 pub(crate) const WM_MOVE: u32 = WinMsg::WM_MOVE.as_u32();
 pub(crate) const WM_PAINT: u32 = WinMsg::WM_PAINT.as_u32();
 pub(crate) const WM_CLOSE: u32 = WinMsg::WM_CLOSE.as_u32();
+pub(crate) const WM_ACTIVATE: u32 = WinMsg::WM_ACTIVATE.as_u32();
+/// `WM_ACTIVATE` wParam: the window lost / gained activation.
+pub(crate) const WA_INACTIVE: u64 = 0;
+pub(crate) const WA_ACTIVE: u64 = 1;
 pub(crate) const WM_SETFOCUS: u32 = WinMsg::WM_SETFOCUS.as_u32();
 pub(crate) const WM_KILLFOCUS: u32 = WinMsg::WM_KILLFOCUS.as_u32();
 pub(crate) const WM_MOUSEHOVER: u32 = WinMsg::WM_MOUSEHOVER.as_u32();
@@ -119,13 +128,6 @@ pub(crate) fn physical_to_logical(physical: f64, scale_factor: f64) -> f64 {
     (physical / scale_factor).round()
 }
 
-/// Convert a guest LOGICAL (96-DPI) pixel value to winit PHYSICAL pixels:
-/// `logical × scale_factor`, rounded half away from zero.
-#[must_use]
-pub(crate) fn logical_to_physical(logical: f64, scale_factor: f64) -> f64 {
-    (logical * scale_factor).round()
-}
-
 /// Convert a winit PHYSICAL window extent to the guest LOGICAL (96-DPI)
 /// [`Dimension`] — the size the window record and WM_SIZE carry. One
 /// conversion point for the resize path; callers never re-derive the pair.
@@ -169,8 +171,7 @@ pub(crate) fn physical_delta_to_logical(delta: f64, scale_factor: f64) -> f64 {
 }
 
 /// Convert a LOGICAL pixel DELTA to PHYSICAL units, WITHOUT rounding (the
-/// unrounded counterpart of [`logical_to_physical`]; see
-/// [`physical_delta_to_logical`]).
+/// counterpart of [`physical_delta_to_logical`]).
 #[must_use]
 pub(crate) fn logical_delta_to_physical(delta: f64, scale_factor: f64) -> f64 {
     delta * scale_factor
@@ -356,8 +357,7 @@ pub(crate) fn key_lparam(vk: u16, side: Side, pressed: bool) -> u64 {
 mod tests {
     use super::{
         DOUBLE_CLICK_SLOP_PX, double_click_slop, key_lparam, logical_delta_to_physical,
-        logical_to_physical, physical_delta_to_logical, physical_to_logical,
-        virt_key_and_side_from_physical,
+        physical_delta_to_logical, physical_to_logical, virt_key_and_side_from_physical,
     };
     use wie_runtime::Side;
     use winit::keyboard::{KeyCode, PhysicalKey};
@@ -437,7 +437,6 @@ mod tests {
     fn unit_scale_factor_is_identity() {
         for p in [0.0, 1.0, 4.0, 100.0, 480.0, 640.0, 1280.0] {
             assert_eq!(physical_to_logical(p, 1.0), p);
-            assert_eq!(logical_to_physical(p, 1.0), p);
         }
         assert_eq!(double_click_slop(1.0), DOUBLE_CLICK_SLOP_PX);
     }
@@ -448,8 +447,6 @@ mod tests {
         assert_eq!(physical_to_logical(1280.0, 2.0), 640.0);
         assert_eq!(physical_to_logical(960.0, 2.0), 480.0);
         assert_eq!(physical_to_logical(300.0, 1.5), 200.0);
-        assert_eq!(logical_to_physical(640.0, 2.0), 1280.0);
-        assert_eq!(logical_to_physical(480.0, 2.0), 960.0);
     }
 
     /// Ties round half away from zero (320.5 → 321, not 320).
@@ -458,16 +455,6 @@ mod tests {
         assert_eq!(physical_to_logical(641.0, 2.0), 321.0);
         assert_eq!(physical_to_logical(643.0, 2.0), 322.0);
         assert_eq!(physical_to_logical(5.0, 2.0), 3.0);
-    }
-
-    /// Round-tripping logical → physical → logical at a 2× factor restores
-    /// the original value.
-    #[test]
-    fn round_trip_at_retina_scale() {
-        for l in [0.0, 1.0, 100.0, 479.0, 480.0, 640.0] {
-            let physical = logical_to_physical(l, 2.0);
-            assert_eq!(physical_to_logical(physical, 2.0), l);
-        }
     }
 
     /// The slop scales linearly with the device scale factor.

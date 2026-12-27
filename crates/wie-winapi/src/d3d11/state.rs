@@ -31,10 +31,15 @@
 use std::sync::Arc;
 
 use foldhash::HashMap;
+use safe_metal::blit::TextureRegion;
 
 use crate::gpu::RenderTarget;
 
+use super::formats::{block_edge, texel_bytes};
 use super::render::Renderer;
+
+/// `D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT`.
+pub(crate) const MAX_RENDER_TARGETS: usize = 8;
 
 /// Context stages the binding arrays are indexed by (`VS`, `PS`, `CS`).
 ///
@@ -86,13 +91,17 @@ pub(crate) struct SwapChainBacking {
     pub(crate) target: Arc<RenderTarget>,
 }
 
-/// Where a `Map` handed the guest a writable block.
+/// The guest block one `Map` handed out, until its `Unmap`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MappedRange {
-    /// Guest VA of the coherent block, reused across maps of this resource.
+    /// The mapped subresource.
+    pub(crate) subresource: u32,
+    /// Guest VA of the block.
     pub(crate) guest: u64,
     /// Byte length of the block.
-    pub(crate) len: u64,
+    pub(crate) len: usize,
+    /// Whether the guest may have written it, so `Unmap` copies it back.
+    pub(crate) write: bool,
 }
 
 /// One buffer or texture object.
@@ -122,41 +131,196 @@ pub(crate) struct ResourceRecord {
     pub(crate) sample_count: u32,
     /// `StructureByteStride` for a structured buffer, else `0`.
     pub(crate) byte_stride: u32,
-    /// The CPU mirror the GPU copy is uploaded from: tightly packed mip rows,
-    /// slice after slice.
+    /// `D3D11_RESOURCE_MISC_*` flags, which only `GetDesc` reports back.
+    pub(crate) misc: u32,
+    /// The CPU mirror: tightly packed mip rows, slice after slice.
+    ///
+    /// Empty while [`Self::gpu_newer`] holds, and for a swap chain backbuffer.
     pub(crate) bytes: Vec<u8>,
+    /// The GPU copy holds texels the mirror does not: something drew, dispatched
+    /// or blitted into it. The mirror is rebuilt by a readback before the CPU
+    /// may look at it again.
+    pub(crate) gpu_newer: bool,
     /// Bumped by every CPU write, so the GPU copy is re-uploaded exactly once.
     pub(crate) version: u64,
     /// The swap chain backing this texture, when it is a backbuffer.
     pub(crate) swap_chain: Option<SwapChainBacking>,
-    /// The map currently handed out, if any.
-    pub(crate) mapped: Option<MappedRange>,
+    /// The maps currently handed out, one per subresource.
+    pub(crate) mapped: Vec<MappedRange>,
 }
 
 impl ResourceRecord {
-    /// Bytes per texel of `format`, or `None` for a format WIE does not size.
-    ///
-    /// Only the formats a guest can render to or sample matter here; an
-    /// unsupported one makes the resource's CPU mirror empty rather than
-    /// mis-sized, which the GPU path reports when it refuses the draw.
+    /// A resource of `kind` with one texel, no flags and no contents: what each
+    /// factory fills in from its own description.
+    pub(crate) fn new(kind: ResourceKind) -> Self {
+        Self {
+            kind,
+            format: super::FORMAT_UNKNOWN,
+            bind: 0,
+            usage: super::USAGE_DEFAULT,
+            cpu_access: 0,
+            width: 1,
+            height: 1,
+            depth: 1,
+            mip_levels: 1,
+            array_size: 1,
+            sample_count: 1,
+            byte_stride: 0,
+            misc: 0,
+            bytes: Vec::new(),
+            gpu_newer: false,
+            version: 1,
+            swap_chain: None,
+            mapped: Vec::new(),
+        }
+    }
+
+    /// Bytes per texel of `format` (per 4x4 block of a compressed one), or
+    /// `None` for a format WIE does not size.
     pub(crate) fn bytes_per_pixel(format: u32) -> Option<u32> {
-        Some(match format {
-            // R32G32B32A32_*.
-            2..=4 => 16,
-            // R32G32B32_*.
-            6..=8 => 12,
-            // R16G16B16A16_*, R32G32_*, D32_FLOAT_S8X24_UINT.
-            10..=13 | 15..=17 | 19 => 8,
-            // R32_FLOAT_X8X24, R10G10B10A2_*, R11G11B10_FLOAT, R8G8B8A8_*,
-            // R16G16_*, R32_*, D32/D24 families, B8G8R8A8/B8G8R8X8.
-            20..=25 | 27..=31 | 33..=46 | 87..=91 => 4,
-            // R16G16B16A16 already covered; R8G8_* and R16_*/D16_UNORM.
-            48..=51 | 53..=57 => 2,
-            // R8_UNORM/SNORM/UINT and A8_UNORM.
-            59..=62 => 1,
-            // Anything else is a format whose texel size WIE does not model.
-            _ => return None,
+        texel_bytes(format)
+    }
+
+    /// `(mip, slice)` of subresource `sub`, or `None` past the last one.
+    pub(crate) fn subresource(&self, sub: u32) -> Option<(u32, u32)> {
+        let mips = self.mip_levels.max(1);
+        let (mip, slice) = (sub % mips, sub / mips);
+        (slice < self.array_size.max(1)).then_some((mip, slice))
+    }
+
+    /// Extent in texels of mip `mip`.
+    pub(crate) fn mip_extent(&self, mip: u32) -> [u32; 3] {
+        let shift = mip.min(31);
+        let height = match self.kind {
+            ResourceKind::Buffer | ResourceKind::Texture1D => 1,
+            _ => (self.height >> shift).max(1),
+        };
+        let depth = if self.kind == ResourceKind::Texture3D {
+            (self.depth >> shift).max(1)
+        } else {
+            1
+        };
+        [(self.width >> shift).max(1), height, depth]
+    }
+
+    /// Bytes one row of `width` texels takes; a row of a compressed format is a
+    /// row of blocks.
+    pub(crate) fn row_bytes(&self, width: u32) -> u32 {
+        if self.kind == ResourceKind::Buffer {
+            return width;
+        }
+        width
+            .div_ceil(block_edge(self.format))
+            .saturating_mul(Self::bytes_per_pixel(self.format).unwrap_or(4))
+            .saturating_mul(self.samples())
+    }
+
+    /// Rows `height` texels take: one per texel row, or one per block row.
+    pub(crate) fn rows(&self, height: u32) -> u32 {
+        height.div_ceil(block_edge(self.format))
+    }
+
+    /// The region of `sub` the box `[left, top, front, right, bottom, back]`
+    /// names, clamped to the subresource; `None` for a bad subresource or an
+    /// empty box. A buffer's box is its `left..right` byte range alone.
+    pub(crate) fn region(&self, sub: u32, bounds: Option<[u32; 6]>) -> Option<TextureRegion> {
+        let (mip, slice) = self.subresource(sub)?;
+        let extent = self.mip_extent(mip);
+        let (origin, size) = match bounds {
+            None => ([0; 3], extent),
+            Some([left, _, _, right, _, _]) if self.kind == ResourceKind::Buffer => (
+                [left, 0, 0],
+                [right.min(extent[0]).checked_sub(left)?, 1, 1],
+            ),
+            Some([left, top, front, right, bottom, back]) => (
+                [left, top, front],
+                [
+                    right.min(extent[0]).checked_sub(left)?,
+                    bottom.min(extent[1]).checked_sub(top)?,
+                    back.min(extent[2]).checked_sub(front)?,
+                ],
+            ),
+        };
+        (!size.contains(&0)).then_some(TextureRegion {
+            slice,
+            mip,
+            origin,
+            size,
         })
+    }
+
+    /// Bytes per row and per depth plane of `region`, packed tightly.
+    pub(crate) fn region_pitches(&self, region: &TextureRegion) -> (u32, u32) {
+        let row = self.row_bytes(region.size[0]);
+        (row, row.saturating_mul(self.rows(region.size[1])))
+    }
+
+    /// Byte length of `region`, packed tightly.
+    pub(crate) fn region_len(&self, region: &TextureRegion) -> usize {
+        let plane = usize::try_from(self.region_pitches(region).1).unwrap_or(0);
+        plane.saturating_mul(usize::try_from(region.size[2]).unwrap_or(0))
+    }
+
+    /// `(mirror offset, packed offset, length)` of every row of `region`.
+    fn region_rows(&self, region: &TextureRegion) -> Option<Vec<(usize, usize, usize)>> {
+        let sub = region
+            .slice
+            .checked_mul(self.mip_levels.max(1))?
+            .checked_add(region.mip)?;
+        let (start, _) = self.subresource_range(sub)?;
+        let pitch = u64::from(self.row_pitch(region.mip));
+        let plane = pitch.saturating_mul(u64::from(self.row_count(region.mip)));
+        let [x, y, z] = region.origin;
+        let (row, _) = self.region_pitches(region);
+        let mut rows = Vec::new();
+        let mut packed = 0_usize;
+        let len = usize::try_from(row).ok()?;
+        for depth in 0..region.size[2] {
+            for line in 0..self.rows(region.size[1]) {
+                let offset = u64::from(z.checked_add(depth)?)
+                    .checked_mul(plane)?
+                    .checked_add(u64::from(self.rows(y).checked_add(line)?).checked_mul(pitch)?)?
+                    .checked_add(u64::from(self.row_bytes(x)))?;
+                rows.push((
+                    start.checked_add(usize::try_from(offset).ok()?)?,
+                    packed,
+                    len,
+                ));
+                packed = packed.checked_add(len)?;
+            }
+        }
+        Some(rows)
+    }
+
+    /// `region`'s texels out of the mirror, packed tightly.
+    pub(crate) fn read_region(&self, region: &TextureRegion) -> Option<Vec<u8>> {
+        let mut out = vec![0_u8; self.region_len(region)];
+        for (mirror, packed, len) in self.region_rows(region)? {
+            let source = self.bytes.get(mirror..mirror.checked_add(len)?)?;
+            out.get_mut(packed..packed.checked_add(len)?)?
+                .copy_from_slice(source);
+        }
+        Some(out)
+    }
+
+    /// Write tightly packed `texels` over `region` of the mirror.
+    pub(crate) fn write_region(&mut self, region: &TextureRegion, texels: &[u8]) -> Option<()> {
+        self.ensure_mirror();
+        for (mirror, packed, len) in self.region_rows(region)? {
+            let source = texels.get(packed..packed.checked_add(len)?)?;
+            self.bytes
+                .get_mut(mirror..mirror.checked_add(len)?)?
+                .copy_from_slice(source);
+        }
+        self.touch();
+        Some(())
+    }
+
+    /// Give an empty mirror its storage back, zero-filled.
+    pub(crate) fn ensure_mirror(&mut self) {
+        if self.bytes.is_empty() {
+            self.bytes = vec![0; self.total_bytes()];
+        }
     }
 
     /// Samples per texel: `SampleDesc.Count` for a multisample texture, else 1.
@@ -173,33 +337,18 @@ impl ResourceRecord {
     /// A multisample row holds every sample of every texel, in texel order, which
     /// is the layout [`Self::subresource_len`] and the resolve both assume.
     pub(crate) fn row_pitch(&self, mip: u32) -> u32 {
-        let width = (self.width >> mip.min(31)).max(1);
-        let texel = Self::bytes_per_pixel(self.format).unwrap_or(4);
-        width.saturating_mul(texel).saturating_mul(self.samples())
-    }
-
-    /// Row pitch a `Map` reports: a buffer's pitch is its whole byte width, a
-    /// texture's is one texel row.
-    pub(crate) fn map_row_pitch(&self) -> u32 {
-        if self.kind == ResourceKind::Buffer {
-            self.width
-        } else {
-            self.row_pitch(0)
-        }
+        self.row_bytes(self.mip_extent(mip)[0])
     }
 
     /// Rows in mip `mip`.
     pub(crate) fn row_count(&self, mip: u32) -> u32 {
-        match self.kind {
-            ResourceKind::Buffer | ResourceKind::Texture1D => 1,
-            _ => (self.height >> mip.min(31)).max(1),
-        }
+        self.rows(self.mip_extent(mip)[1])
     }
 
     /// Byte offset and length of subresource `sub` inside [`Self::bytes`].
     ///
-    /// Subresources are `(slice, mip)`: mip 0 of every slice first, then mip 1
-    /// of every slice, which is D3D11's own layout.
+    /// `sub = mip + slice * mip_levels`, D3D11's own numbering, so a slice's
+    /// whole mip chain is contiguous.
     pub(crate) fn subresource_range(&self, sub: u32) -> Option<(usize, usize)> {
         if self.kind == ResourceKind::Buffer {
             // A buffer is one subresource: mip 0, slice 0.
@@ -252,21 +401,6 @@ impl ResourceRecord {
         total.saturating_mul(usize::try_from(self.array_size.max(1)).unwrap_or(1))
     }
 
-    /// The mutable byte range of subresource `sub` inside the CPU mirror.
-    pub(crate) fn mirror_mut(&mut self, sub: u32) -> Option<&mut [u8]> {
-        let (start, len) = self.subresource_range(sub)?;
-        self.bytes.get_mut(start..start.checked_add(len)?)
-    }
-
-    /// The CPU mirror as the guest's own row-pitched bytes for mip `mip`.
-    ///
-    /// The mirror is tightly packed; the GPU upload needs `width * 4`-aligned
-    /// rows, which is the same thing for every format whose texel divides 4.
-    pub(crate) fn mip_bytes(&self, sub: u32) -> Option<&[u8]> {
-        let (start, len) = self.subresource_range(sub)?;
-        self.bytes.get(start..start.checked_add(len)?)
-    }
-
     /// Bump the version after a CPU write, so the GPU copy is refreshed.
     pub(crate) fn touch(&mut self) {
         self.version = self.version.wrapping_add(1);
@@ -297,6 +431,28 @@ pub(crate) struct ViewRecord {
     pub(crate) format: u32,
     /// The first mip the view names.
     pub(crate) mip: u32,
+    /// Mips the view spans, already clamped to the resource.
+    pub(crate) mip_count: u32,
+    /// The first array slice (or 3D depth plane) the view names.
+    pub(crate) slice: u32,
+    /// Slices the view spans, already clamped to the resource.
+    pub(crate) slice_count: u32,
+    /// The shape a shader sees through the view.
+    pub(crate) shape: ViewShape,
+}
+
+/// The shape of a view, in the terms Metal's texture types split on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ViewShape {
+    Buffer,
+    D1,
+    D1Array,
+    D2,
+    D2Array,
+    D2Multisample,
+    D3,
+    Cube,
+    CubeArray,
 }
 
 /// The shader stage a program object is for.
@@ -357,10 +513,10 @@ pub(crate) struct ShaderRecord {
     pub(crate) threads_per_group: Option<(u32, u32, u32)>,
 }
 
-/// A blend state's parameters, in the guest's own terms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub(crate) struct BlendDesc {
-    /// `D3D11_BLEND_DESC::RenderTarget[0].BlendEnable`.
+/// One render target's half of a blend state, in the guest's own terms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TargetBlend {
+    /// `BlendEnable`.
     pub(crate) enable: bool,
     /// `SrcBlend`.
     pub(crate) src_blend: u32,
@@ -378,8 +534,59 @@ pub(crate) struct BlendDesc {
     pub(crate) write_mask: u8,
 }
 
-/// A depth-stencil state's parameters.
+impl Default for TargetBlend {
+    /// D3D11's default: no blending, every channel written.
+    fn default() -> Self {
+        Self {
+            enable: false,
+            src_blend: 2,
+            dst_blend: 1,
+            blend_op: 1,
+            src_blend_alpha: 2,
+            dst_blend_alpha: 1,
+            blend_op_alpha: 1,
+            write_mask: 0xF,
+        }
+    }
+}
+
+/// A blend state's parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) struct BlendDesc {
+    /// `AlphaToCoverageEnable`.
+    pub(crate) alpha_to_coverage: bool,
+    /// One entry per render target; without `IndependentBlendEnable` they are
+    /// all copies of the first.
+    pub(crate) targets: [TargetBlend; MAX_RENDER_TARGETS],
+}
+
+/// One face's stencil test and updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct StencilFace {
+    /// `StencilFailOp`.
+    pub(crate) fail: u32,
+    /// `StencilDepthFailOp`.
+    pub(crate) depth_fail: u32,
+    /// `StencilPassOp`.
+    pub(crate) pass: u32,
+    /// `StencilFunc`.
+    pub(crate) compare: u32,
+}
+
+impl Default for StencilFace {
+    /// Keep on every outcome, compare always.
+    fn default() -> Self {
+        Self {
+            fail: 1,
+            depth_fail: 1,
+            pass: 1,
+            compare: 8,
+        }
+    }
+}
+
+/// A depth-stencil state's parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DepthStencilDesc {
     /// `DepthEnable`.
     pub(crate) depth_enable: bool,
@@ -389,12 +596,33 @@ pub(crate) struct DepthStencilDesc {
     pub(crate) depth_func: u32,
     /// `StencilEnable`.
     pub(crate) stencil_enable: bool,
+    /// `StencilReadMask` and `StencilWriteMask`.
+    pub(crate) stencil_masks: (u8, u8),
+    /// `FrontFace`.
+    pub(crate) front: StencilFace,
+    /// `BackFace`.
+    pub(crate) back: StencilFace,
+}
+
+impl Default for DepthStencilDesc {
+    /// D3D11's default: a `LESS` depth test that writes, no stencil.
+    fn default() -> Self {
+        Self {
+            depth_enable: true,
+            depth_write: true,
+            depth_func: 2,
+            stencil_enable: false,
+            stencil_masks: (0xFF, 0xFF),
+            front: StencilFace::default(),
+            back: StencilFace::default(),
+        }
+    }
 }
 
 /// A rasterizer state's parameters.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct RasterizerDesc {
-    /// `FillMode` (`2` = solid, `3` = wireframe).
+    /// `FillMode` (`2` = wireframe, `3` = solid).
     pub(crate) fill_mode: u32,
     /// `CullMode` (`1` = none, `2` = front, `3` = back).
     pub(crate) cull_mode: u32,
@@ -463,6 +691,8 @@ pub(crate) struct SamplerDesc {
     pub(crate) max_lod: f32,
     /// `MaxAnisotropy`.
     pub(crate) max_anisotropy: u32,
+    /// `BorderColor`.
+    pub(crate) border_color: [f32; 4],
 }
 
 impl Eq for SamplerDesc {}
@@ -477,21 +707,23 @@ impl std::hash::Hash for SamplerDesc {
         self.min_lod.to_bits().hash(state);
         self.max_lod.to_bits().hash(state);
         self.max_anisotropy.hash(state);
+        self.border_color.map(f32::to_bits).hash(state);
     }
 }
 
 impl SamplerDesc {
-    /// D3D11's default sampler: point filtering, clamp, no comparison.
+    /// D3D11's default sampler: linear filtering, clamp, no comparison.
     pub(crate) const fn new() -> Self {
         Self {
-            filter: 0,
-            address_u: 1,
-            address_v: 1,
-            address_w: 1,
+            filter: 0x15,
+            address_u: 3,
+            address_v: 3,
+            address_w: 3,
             comparison: 1,
             min_lod: 0.0,
             max_lod: f32::MAX,
             max_anisotropy: 1,
+            border_color: [1.0; 4],
         }
     }
 }
@@ -606,6 +838,9 @@ pub(crate) struct StageBindings {
     pub(crate) shader: Option<u64>,
     /// `GSSetConstantBuffers`, slot-indexed.
     pub(crate) constant_buffers: Vec<u64>,
+    /// Byte offset into each constant buffer, from `*SetConstantBuffers1`'s
+    /// `pFirstConstant`; parallel to `constant_buffers`, 0 when absent.
+    pub(crate) constant_offsets: Vec<u32>,
     /// `GSSetShaderResources`, slot-indexed.
     pub(crate) shader_resources: Vec<u64>,
     /// `GSSetSamplers`, slot-indexed.
@@ -639,6 +874,9 @@ pub(crate) struct Bindings {
     pub(crate) domain: StageBindings,
     /// Constant buffers per stage, slot-indexed.
     pub(crate) constant_buffers: [Vec<u64>; STAGES],
+    /// Byte offset into each constant buffer, from `*SetConstantBuffers1`'s
+    /// `pFirstConstant`; parallel to `constant_buffers`, 0 when absent.
+    pub(crate) constant_offsets: [Vec<u32>; STAGES],
     /// Shader resource views per stage, slot-indexed.
     pub(crate) shader_resources: [Vec<u64>; STAGES],
     /// Samplers per stage, slot-indexed.
@@ -655,6 +893,8 @@ pub(crate) struct Bindings {
     pub(crate) blend_factor: [f32; 4],
     /// `OMSetDepthStencilState`'s object.
     pub(crate) depth_stencil_state: Option<u64>,
+    /// `OMSetDepthStencilState`'s `StencilRef`.
+    pub(crate) stencil_ref: u32,
     /// `RSSetState`'s object.
     pub(crate) rasterizer_state: Option<u64>,
     /// `IASetPrimitiveTopology`.
@@ -674,6 +914,7 @@ impl Default for Bindings {
             hull: StageBindings::default(),
             domain: StageBindings::default(),
             constant_buffers: std::array::from_fn(|_| Vec::new()),
+            constant_offsets: std::array::from_fn(|_| Vec::new()),
             shader_resources: std::array::from_fn(|_| Vec::new()),
             samplers: std::array::from_fn(|_| Vec::new()),
             unordered_access: Vec::new(),
@@ -682,6 +923,7 @@ impl Default for Bindings {
             blend_state: None,
             blend_factor: [1.0; 4],
             depth_stencil_state: None,
+            stencil_ref: 0,
             rasterizer_state: None,
             topology: 4,
         }
@@ -697,6 +939,10 @@ pub(crate) struct DrawArgs {
     pub(crate) instance_count: u32,
     /// `StartVertexLocation` / `BaseVertexLocation` for an indexed draw.
     pub(crate) vertex_start: u32,
+    /// `StartIndexLocation` for an indexed draw.
+    pub(crate) start_index: u32,
+    /// `StartInstanceLocation`.
+    pub(crate) first_instance: u32,
     /// Indices to draw, for an indexed draw.
     pub(crate) index_count: u32,
     /// Whether the draw reads the index buffer.
@@ -706,10 +952,9 @@ pub(crate) struct DrawArgs {
 /// One recorded GPU command.
 ///
 /// Every variant carries the state it consumed, so replay needs nothing but the
-/// command list and the resources it names. Copies, `UpdateSubresource` and
-/// `Map`/`Unmap` are *not* commands: they write the resource's CPU mirror
-/// ([`ResourceRecord::bytes`]), which is the source of truth the GPU copy is
-/// uploaded from, so they need no GPU command of their own.
+/// command list and the resources it names. A CPU write or a copy is a command
+/// only once its destination lives on the GPU; until then it lands in the
+/// resource's mirror ([`ResourceRecord::bytes`]), which the first use uploads.
 #[derive(Debug, Clone)]
 pub(crate) enum Command {
     /// `ClearRenderTargetView`.
@@ -767,11 +1012,29 @@ pub(crate) enum Command {
         /// The shader resource view to build the chain for.
         view: u64,
     },
-    /// `ResolveSubresource`.
-    ///
-    /// The CPU mirror is already resolved when this is recorded; the command is
-    /// what makes Metal resolve the *GPU* copy, which is the one a draw of a
-    /// multisampled target wrote.
+    /// A CPU write into a texture that already lives on the GPU.
+    Upload {
+        /// The destination texture.
+        dest: u64,
+        /// Where the texels go.
+        region: TextureRegion,
+        /// The texels, `pitches` apart.
+        bytes: Vec<u8>,
+        /// Bytes per row and per depth plane of `bytes`.
+        pitches: (u32, u32),
+    },
+    /// `CopySubresourceRegion` between two textures.
+    CopyTexture {
+        /// The destination texture.
+        dest: u64,
+        /// Destination `(slice, mip, origin)`.
+        target: (u32, u32, [u32; 3]),
+        /// The source texture.
+        source: u64,
+        /// The source box.
+        region: TextureRegion,
+    },
+    /// `ResolveSubresource` of a texture the GPU rendered.
     ResolveSubresource {
         /// The single-sample destination resource.
         dest: u64,
@@ -781,6 +1044,8 @@ pub(crate) enum Command {
         source: u64,
         /// The source subresource.
         source_subresource: u32,
+        /// The `DXGI_FORMAT` both are interpreted as.
+        format: u32,
     },
 }
 
@@ -802,6 +1067,15 @@ pub struct D3d11State {
     owners: HashMap<u64, u64>,
     contexts: HashMap<u64, ContextRecord>,
     command_lists: HashMap<u64, Vec<Command>>,
+    /// Released objects the GPU caches have not dropped yet. The replay drains
+    /// this before each submission, so an address the guest heap reuses never
+    /// finds the previous object's GPU copy.
+    retired: Vec<u64>,
+    /// References the runtime itself holds on a resource, one per view of it.
+    internal_refs: HashMap<u64, u32>,
+    /// The description a view or state object was created from, which its
+    /// `GetDesc` hands back.
+    descriptions: HashMap<u64, Vec<u8>>,
     /// The GPU replay, created by the first command that reaches Metal.
     renderer: Option<Renderer>,
 }
@@ -827,6 +1101,9 @@ impl D3d11State {
             owners: HashMap::default(),
             contexts: HashMap::default(),
             command_lists: HashMap::default(),
+            retired: Vec::new(),
+            internal_refs: HashMap::default(),
+            descriptions: HashMap::default(),
             renderer: None,
         }
     }
@@ -835,7 +1112,35 @@ impl D3d11State {
 
     /// Record a freshly allocated object: one reference.
     pub(crate) fn insert(&mut self, object: u64) {
+        self.register(object);
+    }
+
+    /// Give a new object its first reference.
+    fn register(&mut self, object: u64) {
         self.refs.insert(object, 1);
+    }
+
+    /// The objects released since the last call.
+    pub(crate) fn take_retired(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.retired)
+    }
+
+    /// Whether `object` has a texture on the GPU, whose contents are then
+    /// changed by commands rather than through the mirror.
+    pub(crate) fn is_resident(&self, object: u64) -> bool {
+        self.renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.holds_texture(object))
+    }
+
+    /// Remember the bytes an object was described with.
+    pub(crate) fn describe(&mut self, object: u64, description: Vec<u8>) {
+        self.descriptions.insert(object, description);
+    }
+
+    /// The bytes an object was described with.
+    pub(crate) fn description(&self, object: u64) -> Option<&[u8]> {
+        self.descriptions.get(&object).map(Vec::as_slice)
     }
 
     /// `AddRef`: the new reference count.
@@ -845,35 +1150,62 @@ impl D3d11State {
         *refcount
     }
 
+    /// Take a guest reference on `object` if it is a device of this module.
+    pub(crate) fn add_device_ref(&mut self, object: u64) {
+        if self.devices.contains_key(&object) {
+            self.add_ref(object);
+        }
+    }
+
     /// `Release`: the remaining count, dropping the object's record at zero.
     ///
-    /// A released object takes its record with it, so no later call can read a
-    /// resource the guest no longer holds. The GPU-side copy is *not* dropped
-    /// here: the replay owns it and reclaims a cache entry the next time it
-    /// looks up an object that no longer resolves.
+    /// A resource a view still names outlives its last guest reference, as it
+    /// does in D3D11: a guest routinely releases a texture once it has the view.
+    /// The GPU-side copy is dropped by the replay, from [`Self::take_retired`].
     pub(crate) fn release(&mut self, object: u64) -> u32 {
         let Some(refcount) = self.refs.get_mut(&object) else {
             return 0;
         };
         *refcount = refcount.saturating_sub(1);
         let remaining = *refcount;
-        if remaining == 0 {
-            self.refs.remove(&object);
-            self.resources.remove(&object);
-            self.views.remove(&object);
-            self.input_layouts.remove(&object);
-            self.shaders.remove(&object);
-            self.states.remove(&object);
-            self.queries.remove(&object);
-            self.devices.remove(&object);
-            self.owners.remove(&object);
-            self.contexts.remove(&object);
-            self.command_lists.remove(&object);
+        if remaining == 0 && self.internal_refs.get(&object).copied().unwrap_or(0) == 0 {
+            self.forget(object);
         }
         remaining
     }
 
+    /// Drop every record of `object`, and the reference a view held.
+    fn forget(&mut self, object: u64) {
+        self.refs.remove(&object);
+        self.resources.remove(&object);
+        let view = self.views.remove(&object);
+        self.input_layouts.remove(&object);
+        self.shaders.remove(&object);
+        self.states.remove(&object);
+        self.queries.remove(&object);
+        self.devices.remove(&object);
+        self.owners.remove(&object);
+        self.contexts.remove(&object);
+        self.command_lists.remove(&object);
+        self.descriptions.remove(&object);
+        self.retired.push(object);
+        let Some(resource) = view.map(|view| view.resource) else {
+            return;
+        };
+        let Some(held) = self.internal_refs.get_mut(&resource) else {
+            return;
+        };
+        *held = held.saturating_sub(1);
+        if *held == 0 {
+            self.internal_refs.remove(&resource);
+            if self.refs.get(&resource).copied().unwrap_or(0) == 0 {
+                self.forget(resource);
+            }
+        }
+    }
+
     /// Whether `object` is one this table handed out and the guest still holds.
+    #[cfg(test)]
     pub(crate) fn is_live(&self, object: u64) -> bool {
         self.refs.contains_key(&object)
     }
@@ -892,7 +1224,7 @@ impl D3d11State {
 
     /// Record a new resource object.
     pub(crate) fn insert_resource(&mut self, object: u64, record: ResourceRecord) {
-        self.refs.insert(object, 1);
+        self.register(object);
         self.resources.insert(object, record);
     }
 
@@ -905,7 +1237,9 @@ impl D3d11State {
 
     /// Record a new view object.
     pub(crate) fn insert_view(&mut self, object: u64, record: ViewRecord) {
-        self.refs.insert(object, 1);
+        self.register(object);
+        let held = self.internal_refs.entry(record.resource).or_insert(0);
+        *held = held.saturating_add(1);
         self.views.insert(object, record);
     }
 
@@ -918,7 +1252,7 @@ impl D3d11State {
 
     /// Record a new input-layout object.
     pub(crate) fn insert_input_layout(&mut self, object: u64, elements: Vec<InputElement>) {
-        self.refs.insert(object, 1);
+        self.register(object);
         self.input_layouts.insert(object, elements);
     }
 
@@ -931,7 +1265,7 @@ impl D3d11State {
 
     /// Record a new shader object.
     pub(crate) fn insert_shader(&mut self, object: u64, record: ShaderRecord) {
-        self.refs.insert(object, 1);
+        self.register(object);
         self.shaders.insert(object, record);
     }
 
@@ -944,7 +1278,7 @@ impl D3d11State {
 
     /// Record a new state object.
     pub(crate) fn insert_state(&mut self, object: u64, record: StateDesc) {
-        self.refs.insert(object, 1);
+        self.register(object);
         self.states.insert(object, record);
     }
 
@@ -962,7 +1296,7 @@ impl D3d11State {
 
     /// Record a new query object.
     pub(crate) fn insert_query(&mut self, object: u64, record: QueryRecord) {
-        self.refs.insert(object, 1);
+        self.register(object);
         self.queries.insert(object, record);
     }
 
@@ -975,7 +1309,7 @@ impl D3d11State {
 
     /// Record a new device object.
     pub(crate) fn insert_device(&mut self, object: u64, record: DeviceRecord) {
-        self.refs.insert(object, 1);
+        self.register(object);
         self.devices.insert(object, record);
     }
 
@@ -991,7 +1325,7 @@ impl D3d11State {
 
     /// Record a new context object.
     pub(crate) fn insert_context(&mut self, object: u64, record: ContextRecord) {
-        self.refs.insert(object, 1);
+        self.register(object);
         self.contexts.insert(object, record);
     }
 
@@ -1018,7 +1352,7 @@ impl D3d11State {
 
     /// Record a new command list object.
     pub(crate) fn insert_command_list(&mut self, object: u64, commands: Vec<Command>) {
-        self.refs.insert(object, 1);
+        self.register(object);
         self.command_lists.insert(object, commands);
     }
 

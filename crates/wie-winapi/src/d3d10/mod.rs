@@ -131,7 +131,7 @@ const FORWARDED: &[(u8, u8, bool)] = &[
     (52, 54, true),
     (53, 57, true),
     // Flush.
-    (116, 103, true),
+    (116, 111, true),
 ];
 
 /// One live `d3d10.dll` device: the D3D11 device and context it stands for.
@@ -168,6 +168,13 @@ impl D3d10State {
         let refcount = self.refs.entry(object).or_insert(1);
         *refcount = refcount.saturating_add(1);
         *refcount
+    }
+
+    /// Take a guest reference on `object` if it is a device of this module.
+    pub(crate) fn add_device_ref(&mut self, object: u64) {
+        if self.devices.contains_key(&object) {
+            self.add_ref(object);
+        }
     }
 
     /// `Release`: the remaining count, dropping the object's record at zero.

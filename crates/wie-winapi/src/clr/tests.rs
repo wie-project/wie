@@ -598,7 +598,7 @@ fn cor_dll_main_returns_true_and_cor_exit_process_reports_its_code() {
 #[test]
 fn cor_exe_main_runs_the_main_module_and_reports_its_exit_code() {
     let (mut engine, mut state) = setup();
-    state.file_io.executable_file_bytes = std::sync::Arc::new(exe_with_main_returning_7());
+    state.file_io.executable_file_bytes = std::sync::Arc::new(exe_with_main_returning_7().into());
     state.process.main_module_file_name = "Main.exe".to_owned();
     let code = call(&mut engine, &mut state, "_corexemain", &[]);
     assert_eq!(code, 7, "Main's return value is the exit code");
@@ -612,7 +612,7 @@ fn cor_exe_main_runs_the_main_module_and_reports_its_exit_code() {
 fn cor_exe_main_accepts_both_main_shapes() {
     for image in [exe_with_bare_main(), exe_with_string_array_main()] {
         let (mut engine, mut state) = setup();
-        state.file_io.executable_file_bytes = std::sync::Arc::new(image);
+        state.file_io.executable_file_bytes = std::sync::Arc::new(image.into());
         assert_eq!(call(&mut engine, &mut state, "_corexemain", &[]), 0);
         assert!(state.clr().entry_executed());
     }
@@ -623,7 +623,8 @@ fn cor_exe_main_rejects_a_native_image() {
     let (mut engine, mut state) = setup();
     // A PE with no CLR header: the loader would never call `_CorExeMain`, and a
     // guest that calls it anyway must get a diagnosable error, not silent 0.
-    state.file_io.executable_file_bytes = std::sync::Arc::new(super::synthetic::native_image());
+    state.file_io.executable_file_bytes =
+        std::sync::Arc::new(super::synthetic::native_image().into());
     let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
     let error = super::dispatch_mscoree(&mut ctx, "_corexemain")
         .expect_err("a native image has no managed entry point");
@@ -637,7 +638,7 @@ fn cor_exe_main_rejects_a_native_image() {
 fn cor_exe_main_rejects_an_entry_point_it_cannot_start() {
     let (mut engine, mut state) = setup();
     state.file_io.executable_file_bytes =
-        std::sync::Arc::new(super::synthetic::exe_with_unsupported_main());
+        std::sync::Arc::new(super::synthetic::exe_with_unsupported_main().into());
     let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
     let error = super::dispatch_mscoree(&mut ctx, "_corexemain")
         .expect_err("Main(int) is not a supported entry point");

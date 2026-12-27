@@ -14,11 +14,13 @@ use super::{
 use crate::user32::lang::ui_language;
 use crate::user32::low_i32;
 
+pub use host_facts::*;
 pub use identity::*;
 pub use profile::*;
 pub use time::*;
 pub use topology::*;
 
+mod host_facts;
 mod identity;
 mod profile;
 mod time;
@@ -136,6 +138,20 @@ pub fn handle_query_performance_counter(
     }
 
     ctx.finish(1)
+}
+/// Handles `QueryUnbiasedInterruptTime[Precise]`: time since boot in 100 ns
+/// units. Chromium delay-loads the precise one and aborts when it is missing.
+pub fn handle_query_unbiased_interrupt_time(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let time_va = engine
+        .read_rcx()
+        .context("failed to read RCX for QueryUnbiasedInterruptTime")?;
+    if time_va != 0 {
+        write_guest_u64(engine, time_va, super::clock::performance_counter())?;
+    }
+    ctx.finish(u64::from(time_va != 0))
 }
 /// Guest VA of `index` in the calling thread's own FLS block, or `None` past
 /// the last slot the TEB holds.
@@ -259,22 +275,54 @@ pub fn handle_set_handle_count(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 
     ctx.finish(handle_count)
 }
-/// Handles `KERNEL32.dll!GetEnvironmentStringsW`.
+/// Handles `KERNEL32.dll!GetEnvironmentStringsW`: a fresh `NAME=value\0…\0`
+/// block of the live environment, released with `FreeEnvironmentStringsW`.
+///
+/// Never the startup block: the CRT's `_putenv` calls `SetEnvironmentVariable`
+/// and then rebuilds `_environ`/`_wenviron` from this call, so a stale block
+/// silently drops every variable the guest set (Qt's `QT_STYLE_OVERRIDE`).
 pub fn handle_get_environment_strings_w(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let environment_strings_w_ptr = ctx.environment.environment_strings_w_ptr;
-    ctx.finish(environment_strings_w_ptr)
+    let mut units: Vec<u16> = Vec::new();
+    for (name, value) in &ctx.state.process.environment {
+        units.extend(name.encode_utf16());
+        units.push(u16::from(b'='));
+        units.extend(value.encode_utf16());
+        units.push(0);
+    }
+    if units.is_empty() {
+        units.push(0);
+    }
+    units.push(0);
+    let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    let size = u64::try_from(bytes.len()).context("environment block length")?;
+    let address = ctx
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .alloc_coherent(ctx.engine, size);
+    if address != 0 {
+        ctx.engine.mem_write(address, &bytes)?;
+    }
+    ctx.finish(address)
 }
 /// Handles `KERNEL32.dll!FreeEnvironmentStringsW`.
 pub fn handle_free_environment_strings_w(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let _environment_block = engine
+    let block = ctx
+        .engine
         .read_rcx()
         .context("failed to read RCX for FreeEnvironmentStringsW")?;
-
+    // The startup block (the PEB's copy) is not a heap block.
+    if block != 0 && block != ctx.environment.environment_strings_w_ptr {
+        let _freed = ctx
+            .heap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .free_coherent(ctx.engine, block);
+    }
     ctx.finish(1)
 }
 /// Handles `KERNEL32.dll!GetLastError`.
@@ -573,6 +621,23 @@ pub fn handle_get_error_mode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 /// another guest thread is parked at a stop.
 pub fn handle_switch_to_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     std::thread::yield_now();
+    ctx.finish(1)
+}
+
+/// Handles `KERNEL32.dll!SetThreadStackGuarantee`.
+///
+/// `BOOL SetThreadStackGuarantee(PULONG)` reserves stack for a stack-overflow
+/// handler and hands back the previous reserve. Every Rust program calls it
+/// before `main`. WIE keeps no reserve, so the previous one is always 0.
+pub fn handle_set_thread_stack_guarantee(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let size_ptr = ctx.engine.read_rcx()?;
+    if size_ptr == 0 {
+        ctx.state.set_last_error(super::ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    write_guest_u32(&mut *ctx.engine, size_ptr, 0)?;
     ctx.finish(1)
 }
 
@@ -1264,36 +1329,10 @@ pub fn handle_get_locale_info_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     ctx.finish(u64::try_from(copied.saturating_add(1)).unwrap_or(0))
 }
 
-/// Handles `KERNEL32.dll!GetLocaleInfoW` — the UTF-16 spelling of
-/// [`handle_get_locale_info_a`], answering the same two `LCType` queries.
+/// Handles `KERNEL32.dll!GetLocaleInfoW`: [`handle_get_locale_info_ex`] with an
+/// LCID in place of the name, and WIE has one locale.
 pub fn handle_get_locale_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let _locale = engine.read_rcx()?; // LCID: 0 = user default
-    let lc_type_raw = engine.read_rdx()?;
-    let buffer_va = engine.read_r8()?;
-    let buffer_len = low_u32(engine.read_r9()?, "GetLocaleInfoW buffer size")?;
-
-    let lc_type = lc_type_raw & 0xFFFF;
-    const LOCALE_SISO639LANGNAME: u64 = 0x0059;
-    const LOCALE_SISO3166CTRYNAME: u64 = 0x005A;
-    let answer: &str = match lc_type {
-        LOCALE_SISO639LANGNAME => "en",
-        LOCALE_SISO3166CTRYNAME => "US",
-        _ => "",
-    };
-    if buffer_va == 0 {
-        // The size probe form: report the required length in WCHARs, NUL included.
-        return ctx
-            .finish(u64::try_from(answer.encode_utf16().count().saturating_add(1)).unwrap_or(0));
-    }
-    let copied = crate::guest_string::write_utf16_c_string(
-        engine,
-        buffer_va,
-        usize::try_from(buffer_len).unwrap_or(0),
-        answer,
-    )
-    .context("failed to write GetLocaleInfoW buffer")?;
-    ctx.finish(u64::try_from(copied.saturating_add(1)).unwrap_or(0))
+    handle_get_locale_info_ex(ctx)
 }
 
 /// Handles `KERNEL32.dll!GetLocaleInfoEx`.
@@ -1340,15 +1379,17 @@ pub fn handle_get_locale_info_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     }
 
     let answer: &str = match lc_type {
-        0x0001 => "0409",               // LOCALE_ILANGUAGE
-        0x0002 | 0x005C => "en-US",     // LOCALE_SLOCALIZEDDISPLAYNAME / LOCALE_SNAME
-        0x000B => "437",                // LOCALE_IDEFAULTCODEPAGE
-        0x000D => "1",                  // LOCALE_IMEASURE
-        0x000E => ".",                  // LOCALE_SDECIMAL
-        0x000F => ",",                  // LOCALE_STHOUSAND
-        0x0010 => "3;0",                // LOCALE_SGROUPING
-        0x0011 => "2",                  // LOCALE_IDIGITS
-        0x0012 => "1",                  // LOCALE_ILZERO
+        0x0001 => "0409",           // LOCALE_ILANGUAGE
+        0x0002 | 0x005C => "en-US", // LOCALE_SLOCALIZEDDISPLAYNAME / LOCALE_SNAME
+        0x000B => "437",            // LOCALE_IDEFAULTCODEPAGE
+        0x000D => "1",              // LOCALE_IMEASURE
+        0x000E => ".",              // LOCALE_SDECIMAL
+        0x000F => ",",              // LOCALE_STHOUSAND
+        0x0010 => "3;0",            // LOCALE_SGROUPING
+        0x0011 => "2",              // LOCALE_IDIGITS
+        0x0012 => "1",              // LOCALE_ILZERO
+        // LOCALE_SNATIVEDIGITS: Blink takes its ten characters unchecked.
+        0x0013 => "0123456789",
         0x0014 => "$",                  // LOCALE_SCURRENCY
         0x001D => "/",                  // LOCALE_SDATE
         0x001E => ":",                  // LOCALE_STIME
@@ -1357,6 +1398,7 @@ pub fn handle_get_locale_info_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         0x0023 => "0",                  // LOCALE_ITIME
         0x0028 => "AM",                 // LOCALE_S1159
         0x0029 => "PM",                 // LOCALE_S2359
+        0x0051 => "-",                  // LOCALE_SNEGATIVESIGN
         0x0059 => "en",                 // LOCALE_SISO639LANGNAME
         0x005A => "US",                 // LOCALE_SISO3166CTRYNAME
         0x0079 => "h:mm tt",            // LOCALE_SSHORTTIME
@@ -1713,5 +1755,33 @@ mod tests {
         let mut cp = [0_u8; 4];
         engine.mem_read(BUF, &mut cp).expect("read codepage");
         assert_eq!(u32::from_le_bytes(cp), 1252);
+    }
+
+    /// `GetEnvironmentStringsW` reflects a variable set after startup: the
+    /// CRT rebuilds `_environ` from it after every `_putenv`.
+    #[test]
+    fn get_environment_strings_w_sees_later_sets() {
+        let mut engine = test_engine();
+        let mut state = crate::test_support::test_state_with_bump_heap();
+        state
+            .process
+            .environment
+            .push(("QT_STYLE_OVERRIDE".to_owned(), "Fusion".to_owned()));
+        let block = handle_get_environment_strings_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("GetEnvironmentStringsW")
+        .return_value;
+        assert_ne!(block, 0);
+        let mut bytes = vec![0_u8; 4096];
+        engine.mem_read(block, &mut bytes).expect("read the block");
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let text = String::from_utf16_lossy(&units);
+        assert!(text.contains("QT_STYLE_OVERRIDE=Fusion\0"), "{text:?}");
     }
 }

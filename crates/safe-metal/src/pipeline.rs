@@ -256,6 +256,62 @@ pub enum VertexFormat {
     Half4,
     /// One `u32`.
     UInt1,
+    /// `MTLVertexFormatUChar4`.
+    UChar4,
+    /// `MTLVertexFormatChar4`.
+    Char4,
+    /// `MTLVertexFormatChar4Normalized`.
+    Char4Normalized,
+    /// `MTLVertexFormatUChar2`.
+    UChar2,
+    /// `MTLVertexFormatChar2`.
+    Char2,
+    /// `MTLVertexFormatUChar2Normalized`.
+    UChar2Normalized,
+    /// `MTLVertexFormatChar2Normalized`.
+    Char2Normalized,
+    /// `MTLVertexFormatUChar`.
+    UChar1,
+    /// `MTLVertexFormatChar`.
+    Char1,
+    /// `MTLVertexFormatUCharNormalized`.
+    UChar1Normalized,
+    /// `MTLVertexFormatCharNormalized`.
+    Char1Normalized,
+    /// `MTLVertexFormatUShort`.
+    UShort1,
+    /// `MTLVertexFormatShort`.
+    Short1,
+    /// `MTLVertexFormatUShortNormalized`.
+    UShort1Normalized,
+    /// `MTLVertexFormatShortNormalized`.
+    Short1Normalized,
+    /// `MTLVertexFormatUShort2`.
+    UShort2,
+    /// `MTLVertexFormatUShort2Normalized`.
+    UShort2Normalized,
+    /// `MTLVertexFormatUShort4`.
+    UShort4,
+    /// `MTLVertexFormatUShort4Normalized`.
+    UShort4Normalized,
+    /// `MTLVertexFormatHalf`.
+    Half1,
+    /// `MTLVertexFormatUInt2`.
+    UInt2,
+    /// `MTLVertexFormatUInt3`.
+    UInt3,
+    /// `MTLVertexFormatUInt4`.
+    UInt4,
+    /// `MTLVertexFormatInt`.
+    Int1,
+    /// `MTLVertexFormatInt2`.
+    Int2,
+    /// `MTLVertexFormatInt3`.
+    Int3,
+    /// `MTLVertexFormatInt4`.
+    Int4,
+    /// `MTLVertexFormatUInt1010102Normalized`.
+    UInt1010102Normalized,
 }
 
 impl VertexFormat {
@@ -263,6 +319,26 @@ impl VertexFormat {
     pub fn size(self) -> u64 {
         match self {
             Self::Float1 | Self::UInt1 => 4,
+            Self::UChar4
+            | Self::Char4
+            | Self::Char4Normalized
+            | Self::UShort2
+            | Self::UShort2Normalized
+            | Self::Int1
+            | Self::UInt1010102Normalized => 4,
+            Self::UChar2
+            | Self::Char2
+            | Self::UChar2Normalized
+            | Self::Char2Normalized
+            | Self::UShort1
+            | Self::Short1
+            | Self::UShort1Normalized
+            | Self::Short1Normalized
+            | Self::Half1 => 2,
+            Self::UChar1 | Self::Char1 | Self::UChar1Normalized | Self::Char1Normalized => 1,
+            Self::UShort4 | Self::UShort4Normalized | Self::UInt2 | Self::Int2 => 8,
+            Self::UInt3 | Self::Int3 => 12,
+            Self::UInt4 | Self::Int4 => 16,
             Self::Float2 => 8,
             Self::Float3 => 12,
             Self::Float4 => 16,
@@ -288,6 +364,34 @@ impl VertexFormat {
             Self::Half2 => MTLVertexFormat::Half2,
             Self::Half4 => MTLVertexFormat::Half4,
             Self::UInt1 => MTLVertexFormat::UInt,
+            Self::UChar4 => MTLVertexFormat::UChar4,
+            Self::Char4 => MTLVertexFormat::Char4,
+            Self::Char4Normalized => MTLVertexFormat::Char4Normalized,
+            Self::UChar2 => MTLVertexFormat::UChar2,
+            Self::Char2 => MTLVertexFormat::Char2,
+            Self::UChar2Normalized => MTLVertexFormat::UChar2Normalized,
+            Self::Char2Normalized => MTLVertexFormat::Char2Normalized,
+            Self::UChar1 => MTLVertexFormat::UChar,
+            Self::Char1 => MTLVertexFormat::Char,
+            Self::UChar1Normalized => MTLVertexFormat::UCharNormalized,
+            Self::Char1Normalized => MTLVertexFormat::CharNormalized,
+            Self::UShort1 => MTLVertexFormat::UShort,
+            Self::Short1 => MTLVertexFormat::Short,
+            Self::UShort1Normalized => MTLVertexFormat::UShortNormalized,
+            Self::Short1Normalized => MTLVertexFormat::ShortNormalized,
+            Self::UShort2 => MTLVertexFormat::UShort2,
+            Self::UShort2Normalized => MTLVertexFormat::UShort2Normalized,
+            Self::UShort4 => MTLVertexFormat::UShort4,
+            Self::UShort4Normalized => MTLVertexFormat::UShort4Normalized,
+            Self::Half1 => MTLVertexFormat::Half,
+            Self::UInt2 => MTLVertexFormat::UInt2,
+            Self::UInt3 => MTLVertexFormat::UInt3,
+            Self::UInt4 => MTLVertexFormat::UInt4,
+            Self::Int1 => MTLVertexFormat::Int,
+            Self::Int2 => MTLVertexFormat::Int2,
+            Self::Int3 => MTLVertexFormat::Int3,
+            Self::Int4 => MTLVertexFormat::Int4,
+            Self::UInt1010102Normalized => MTLVertexFormat::UInt1010102Normalized,
         }
     }
 }
@@ -517,8 +621,37 @@ impl VertexFormat {
             | Self::UChar4NormalizedBgra
             | Self::Short2Normalized
             | Self::Short4Normalized => VertexComponent::Floating,
-            Self::Short2 | Self::Short4 => VertexComponent::Signed,
-            Self::UInt1 => VertexComponent::Unsigned,
+            Self::Short2
+            | Self::Short4
+            | Self::Char4
+            | Self::Char2
+            | Self::Char1
+            | Self::Short1
+            | Self::Int1
+            | Self::Int2
+            | Self::Int3
+            | Self::Int4 => VertexComponent::Signed,
+            Self::UInt1
+            | Self::UChar4
+            | Self::UChar2
+            | Self::UChar1
+            | Self::UShort1
+            | Self::UShort2
+            | Self::UShort4
+            | Self::UInt2
+            | Self::UInt3
+            | Self::UInt4 => VertexComponent::Unsigned,
+            Self::Char4Normalized
+            | Self::UChar2Normalized
+            | Self::Char2Normalized
+            | Self::UChar1Normalized
+            | Self::Char1Normalized
+            | Self::UShort1Normalized
+            | Self::Short1Normalized
+            | Self::UShort2Normalized
+            | Self::UShort4Normalized
+            | Self::Half1
+            | Self::UInt1010102Normalized => VertexComponent::Floating,
         }
     }
 }

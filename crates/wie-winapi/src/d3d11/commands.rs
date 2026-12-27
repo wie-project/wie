@@ -2,19 +2,21 @@
 //! `UpdateSubresource`, the three copies, `ResolveSubresource`, the query
 //! `GetData`, and the command-list pair.
 //!
-//! These are the calls whose answer is bytes rather than a draw. A resource
-//! keeps one CPU mirror ([`super::state::ResourceRecord::bytes`]) and these
-//! calls are the only writers the guest can reach; the GPU copy a draw reads is
-//! uploaded from that same mirror, so a mapped write, an `UpdateSubresource` and
-//! a copy all compose without a second source of truth.
+//! These are the calls whose answer is bytes rather than a draw. Until a
+//! texture is used on the GPU its texels live in the CPU mirror
+//! ([`super::state::ResourceRecord::bytes`]) and a write here is a plain copy;
+//! from then on a write is a [`Command`] ordered with the draws around it, and a
+//! read brings the mirror back up to date first. Buffers stay in the mirror: a
+//! write gives the next draw a fresh Metal buffer.
 
 use anyhow::Result;
+use safe_metal::blit::TextureRegion;
 
-use super::context::{low, record, submit};
+use super::context::{low, record, submit, sync_mirror};
+use super::resources::read_texels;
 use super::state::{Command, MappedRange, ResourceKind, ResourceRecord};
 use super::{
-    E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IFACE_COMMAND_LIST, MAP_READ, MAP_WRITE,
-    S_OK, USAGE_DYNAMIC, USAGE_STAGING, alloc_object,
+    E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, IFACE_COMMAND_LIST, MAP_READ, S_OK, alloc_object,
 };
 use crate::guest_memory::{read_u32, write_u32, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
@@ -30,46 +32,54 @@ const MAPPED_POINTER: u64 = 0;
 const MAPPED_ROW_PITCH: u64 = 8;
 const MAPPED_DEPTH_PITCH: u64 = 12;
 
-/// A `D3D11_BOX`: `left`, `top`, `front`, `right`, `bottom`, `back`.
-const BOX_LEFT: u64 = 0;
-const BOX_TOP: u64 = 4;
-const BOX_RIGHT: u64 = 12;
-const BOX_BOTTOM: u64 = 16;
+/// `D3D11_QUERY` values [`get_data`] answers with more than zeros.
+const QUERY_EVENT: u32 = 0;
+const QUERY_OCCLUSION: u32 = 1;
+const QUERY_TIMESTAMP: u32 = 2;
+const QUERY_TIMESTAMP_DISJOINT: u32 = 3;
+const QUERY_OCCLUSION_PREDICATE: u32 = 5;
 
-/// `Map`.
+/// Read an optional `D3D11_BOX`: `left, top, front, right, bottom, back`.
+fn read_box(ctx: &mut HandlerContext<'_>, address: u64) -> Result<Option<[u32; 6]>> {
+    if address == 0 {
+        return Ok(None);
+    }
+    let mut bounds = [0_u32; 6];
+    for (field, offset) in bounds.iter_mut().zip((0_u64..).step_by(4)) {
+        *field = read_u32(&mut *ctx.engine, address.saturating_add(offset))?;
+    }
+    Ok(Some(bounds))
+}
+
+/// `Map(this, pResource, Subresource, MapType, MapFlags, pMappedResource)`.
 pub(super) fn handle_map(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let resource = ctx.engine.read_rdx()?;
     let subresource = low(ctx.engine.read_r8()?);
     let map_type = low(ctx.engine.read_r9()?);
-    let mapped = super::argument(ctx, 4)?;
+    // Argument 4 is `MapFlags`: `DO_NOT_WAIT` is ignored, the readback a map may
+    // need is waited for.
+    let mapped = super::argument(ctx, 5)?;
     if resource == 0 || mapped == 0 {
         return ctx.finish(E_POINTER);
     }
-    let usage = ctx
-        .state
-        .d3d11()
-        .resource(resource)
-        .map_or(0, |record| record.usage);
-    let acceptable = usage == USAGE_DYNAMIC
-        || usage == USAGE_STAGING
-        || map_type == MAP_READ
-        || map_type == MAP_WRITE
-        || map_type == MAP_WRITE_DISCARD
-        || map_type == MAP_WRITE_NO_OVERWRITE;
-    if !acceptable {
+    if !(MAP_READ..=MAP_WRITE_NO_OVERWRITE).contains(&map_type) {
         return ctx.finish(E_INVALIDARG);
     }
-    // The guest writes through a guest block; the mirror is what `Unmap` copies
-    // back out of it, so the block is the guest's own working copy.
-    let Some((length, pitch, depth_pitch)) =
+    let discard = map_type == MAP_WRITE_DISCARD;
+    if !discard {
+        sync_mirror(ctx, resource);
+    }
+    let Some((region, row, plane, seed)) =
         ctx.state.d3d11().resource(resource).and_then(|record| {
-            let (start, len) = record.subresource_range(subresource)?;
-            let _ = start;
-            Some((
-                len,
-                record.map_row_pitch(),
-                record.map_row_pitch().saturating_mul(record.row_count(0)),
-            ))
+            let region = record.region(subresource, None)?;
+            let (row, plane) = record.region_pitches(&region);
+            // Everything but a discard starts from the current contents.
+            let seed = if discard {
+                None
+            } else {
+                record.read_region(&region)
+            };
+            Some((record.region_len(&region), row, plane, seed))
         })
     else {
         return ctx.finish(E_INVALIDARG);
@@ -80,334 +90,339 @@ pub(super) fn handle_map(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
         .heap
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
-        .alloc_coherent(&mut *ctx.engine, u64::try_from(length).unwrap_or(0).max(16));
+        .alloc_coherent(&mut *ctx.engine, u64::try_from(region).unwrap_or(0).max(16));
     if block == 0 {
         return ctx.finish(E_OUTOFMEMORY);
     }
-    // Seed the block from the mirror so a `MAP_WRITE` that patches a few bytes
-    // starts from the resource's current contents, which is what D3D's
-    // non-discard map does.
-    let mut current = vec![0_u8; length];
-    if let Some(record) = ctx.state.d3d11().resource(resource)
-        && let Some(mirror) = record.mip_bytes(subresource)
-    {
-        let limit = current.len().min(mirror.len());
-        if let Some(target) = current.get_mut(..limit)
-            && let Some(source) = mirror.get(..limit)
-        {
-            target.copy_from_slice(source);
-        }
+    if let Some(seed) = seed {
+        crate::guest_memory::write_bytes(&mut *ctx.engine, block, &seed)?;
     }
-    crate::guest_memory::write_bytes(&mut *ctx.engine, block, &current)?;
-    let Some(record) = ctx.state.d3d11().resource_mut(resource) else {
-        return ctx.finish(E_INVALIDARG);
-    };
-    record.mapped = Some(MappedRange {
-        guest: block,
-        len: u64::try_from(length).unwrap_or(0),
-    });
+    if let Some(record) = ctx.state.d3d11().resource_mut(resource) {
+        record.mapped.push(MappedRange {
+            subresource,
+            guest: block,
+            len: region,
+            write: map_type != MAP_READ,
+        });
+    }
     write_u64(&mut *ctx.engine, mapped + MAPPED_POINTER, block)?;
-    write_u32(&mut *ctx.engine, mapped + MAPPED_ROW_PITCH, pitch)?;
-    write_u32(&mut *ctx.engine, mapped + MAPPED_DEPTH_PITCH, depth_pitch)?;
-    ctx.finish(0)
+    write_u32(&mut *ctx.engine, mapped + MAPPED_ROW_PITCH, row)?;
+    write_u32(&mut *ctx.engine, mapped + MAPPED_DEPTH_PITCH, plane)?;
+    ctx.finish(S_OK)
 }
 
 /// `Unmap`.
 pub(super) fn handle_unmap(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let this = ctx.engine.read_rcx()?;
     let resource = ctx.engine.read_rdx()?;
     let subresource = low(ctx.engine.read_r8()?);
-    let Some(mapped) = ctx
-        .state
-        .d3d11()
-        .resource(resource)
-        .and_then(|record| record.mapped)
-    else {
+    let Some((mapped, region)) = ctx.state.d3d11().resource_mut(resource).and_then(|record| {
+        let index = record
+            .mapped
+            .iter()
+            .position(|range| range.subresource == subresource)?;
+        let mapped = record.mapped.swap_remove(index);
+        Some((mapped, record.region(subresource, None)?))
+    }) else {
         // Unmapping a resource that was never mapped is a guest bug D3D ignores.
-        return ctx.finish(0);
+        return ctx.finish(S_OK);
     };
-    let length = usize::try_from(mapped.len).unwrap_or(0);
-    let mut bytes = vec![0_u8; length];
-    crate::guest_memory::read_bytes(&mut *ctx.engine, mapped.guest, &mut bytes)?;
-    if let Some(record) = ctx.state.d3d11().resource_mut(resource) {
-        if let Some(mirror) = record.mirror_mut(subresource) {
-            let limit = mirror.len().min(bytes.len());
-            if let Some(target) = mirror.get_mut(..limit)
-                && let Some(source) = bytes.get(..limit)
-            {
-                target.copy_from_slice(source);
-            }
-        }
-        record.mapped = None;
-        record.touch();
+    let mut texels = vec![0_u8; if mapped.write { mapped.len } else { 0 }];
+    let read = crate::guest_memory::read_bytes(&mut *ctx.engine, mapped.guest, &mut texels);
+    ctx.state
+        .heap_state
+        .heap
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .free_coherent(&mut *ctx.engine, mapped.guest);
+    read?;
+    if mapped.write {
+        write_texels(ctx, this, resource, region, texels)?;
     }
-    ctx.finish(0)
+    ctx.finish(S_OK)
+}
+
+/// Write tightly packed `texels` over `region` of `resource`: into the mirror
+/// while that is what the GPU copy will be made from, else as an ordered upload.
+pub(super) fn write_texels(
+    ctx: &mut HandlerContext<'_>,
+    context: u64,
+    resource: u64,
+    region: TextureRegion,
+    texels: Vec<u8>,
+) -> Result<()> {
+    let state = ctx.state.d3d11();
+    let deferred = state.context(context).is_some_and(|record| record.deferred);
+    let resident = state.is_resident(resource);
+    let Some(target) = state.resource(resource) else {
+        return Ok(());
+    };
+    let is_buffer = target.kind == ResourceKind::Buffer;
+    if !is_buffer && (deferred || resident || target.swap_chain.is_some()) {
+        let pitches = target.region_pitches(&region);
+        let command = Command::Upload {
+            dest: resource,
+            region,
+            bytes: texels,
+            pitches,
+        };
+        return record(ctx, context, command);
+    }
+    if is_buffer {
+        // A partial write keeps what the GPU wrote around it.
+        sync_mirror(ctx, resource);
+    }
+    if let Some(target) = ctx.state.d3d11().resource_mut(resource) {
+        target.write_region(&region, &texels);
+    }
+    Ok(())
 }
 
 /// `UpdateSubresource(this, pDstResource, DstSubresource, pDstBox, pSrcData,
 /// SrcRowPitch, SrcDepthPitch)`.
 ///
-/// `UpdateSubresource1` (vtable slot 110) takes these same arguments with
-/// `CopyFlags` appended, so both slots decode identically.
+/// `UpdateSubresource1` takes these same arguments with `CopyFlags` appended, so
+/// both slots decode identically. `pSrcData` is the box's own first texel.
 pub(super) fn update_subresource(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let this = ctx.engine.read_rcx()?;
     let resource = ctx.engine.read_rdx()?;
     let subresource = low(ctx.engine.read_r8()?);
-    let destination_box = ctx.engine.read_r9()?;
+    let bounds = ctx.engine.read_r9()?;
     let data = super::argument(ctx, 4)?;
-    let row_pitch = low(super::argument(ctx, 5)?);
+    let pitches = (low(super::argument(ctx, 5)?), low(super::argument(ctx, 6)?));
     if resource == 0 || data == 0 {
         return ctx.finish(E_INVALIDARG);
     }
-    // A box names the sub-rectangle of the subresource to replace, and the
-    // whole-subresource copy below would overwrite the texels around it. It is
-    // refused rather than widened; every uploader WIE runs passes `NULL`.
-    if destination_box != 0 {
-        return ctx.finish(E_NOTIMPL);
-    }
-    let Some((rows, row_bytes)) = ctx.state.d3d11().resource(resource).map(|record| {
-        (
-            usize::try_from(record.row_count(0)).unwrap_or(0),
-            usize::try_from(record.row_pitch(0)).unwrap_or(0),
-        )
-    }) else {
+    let bounds = read_box(ctx, bounds)?;
+    let Some(shape) = ctx.state.d3d11().resource(resource).map(shape_of) else {
         return ctx.finish(E_INVALIDARG);
     };
-    let source_pitch = usize::try_from(row_pitch).unwrap_or(0).max(row_bytes);
-    let mut staged = vec![0_u8; rows.saturating_mul(row_bytes)];
-    for row in 0..rows {
-        let source =
-            data.saturating_add(u64::try_from(row.saturating_mul(source_pitch)).unwrap_or(0));
-        let target = row.saturating_mul(row_bytes);
-        let Some(slice) = staged.get_mut(target..target.saturating_add(row_bytes)) else {
-            break;
-        };
-        crate::guest_memory::read_bytes(&mut *ctx.engine, source, slice)?;
-    }
-    let Some(record) = ctx.state.d3d11().resource_mut(resource) else {
+    if shape.subresource(subresource).is_none() {
         return ctx.finish(E_INVALIDARG);
-    };
-    if let Some(mirror) = record.mirror_mut(subresource) {
-        let limit = mirror.len().min(staged.len());
-        if let Some(target) = mirror.get_mut(..limit)
-            && let Some(source) = staged.get(..limit)
-        {
-            target.copy_from_slice(source);
-        }
     }
-    record.touch();
-    ctx.finish(0)
+    let Some(region) = shape.region(subresource, bounds) else {
+        // An empty box updates nothing.
+        return ctx.finish(S_OK);
+    };
+    let texels = read_texels(ctx, &shape, &region, data, pitches)?;
+    write_texels(ctx, this, resource, region, texels)?;
+    ctx.finish(S_OK)
 }
 
-/// `CopyResource`.
+/// `record`'s description without its contents, for sizing a copy while the
+/// state table is not borrowed.
+pub(super) fn shape_of(record: &ResourceRecord) -> ResourceRecord {
+    ResourceRecord {
+        format: record.format,
+        width: record.width,
+        height: record.height,
+        depth: record.depth,
+        mip_levels: record.mip_levels,
+        array_size: record.array_size,
+        sample_count: record.sample_count,
+        ..ResourceRecord::new(record.kind)
+    }
+}
+
+/// `CopyResource`: every subresource, whole.
 pub(super) fn copy_resource(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let this = ctx.engine.read_rcx()?;
     let destination = ctx.engine.read_rdx()?;
     let source = ctx.engine.read_r8()?;
-    copy_mirror(ctx, (destination, 0), (source, 0), None)
+    let state = ctx.state.d3d11();
+    let (Some(shape), true) = (
+        state.resource(source).map(shape_of),
+        state.resource(destination).is_some() && source != destination,
+    ) else {
+        return ctx.finish(E_INVALIDARG);
+    };
+    for sub in 0..shape.mip_levels.saturating_mul(shape.array_size) {
+        if let Some(region) = shape.region(sub, None) {
+            copy_region(ctx, this, (destination, sub, [0; 3]), source, region)?;
+        }
+    }
+    ctx.finish(S_OK)
 }
 
-/// `CopySubresourceRegion`.
+/// `CopySubresourceRegion(this, pDstResource, DstSubresource, DstX, DstY, DstZ,
+/// pSrcResource, SrcSubresource, pSrcBox)`.
 pub(super) fn copy_subresource_region(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let this = ctx.engine.read_rcx()?;
     let destination = ctx.engine.read_rdx()?;
     let destination_subresource = low(ctx.engine.read_r8()?);
-    // The argument order is (dst, dstSubresource, dstX, dstY, dstZ, src,
-    // srcSubresource, pSrcBox): arguments 2..4 are the destination origin and
-    // 6 and 7 are the source resource and its subresource.
+    let origin = [
+        low(ctx.engine.read_r9()?),
+        low(super::argument(ctx, 4)?),
+        low(super::argument(ctx, 5)?),
+    ];
     let source = super::argument(ctx, 6)?;
     let source_subresource = low(super::argument(ctx, 7)?);
-    let box_pointer = super::argument(ctx, 8)?;
-    let region = if box_pointer == 0 {
-        None
-    } else {
-        Some((
-            read_u32(&mut *ctx.engine, box_pointer + BOX_LEFT)?,
-            read_u32(&mut *ctx.engine, box_pointer + BOX_TOP)?,
-            read_u32(&mut *ctx.engine, box_pointer + BOX_RIGHT)?,
-            read_u32(&mut *ctx.engine, box_pointer + BOX_BOTTOM)?,
-        ))
+    let bounds = super::argument(ctx, 8)?;
+    let bounds = read_box(ctx, bounds)?;
+    let state = ctx.state.d3d11();
+    let (Some(shape), true) = (
+        state.resource(source).map(shape_of),
+        state.resource(destination).is_some(),
+    ) else {
+        return ctx.finish(E_INVALIDARG);
     };
-    copy_mirror(
-        ctx,
-        (destination, destination_subresource),
-        (source, source_subresource),
-        region,
-    )
-}
-
-/// Copy one resource's mirror into another's, optionally a sub-rectangle.
-pub(super) fn copy_mirror(
-    ctx: &mut HandlerContext<'_>,
-    destination: (u64, u32),
-    source: (u64, u32),
-    region: Option<(u32, u32, u32, u32)>,
-) -> Result<WinApiHandlerResult> {
-    let (destination, destination_subresource) = destination;
-    let (source, source_subresource) = source;
-    if destination == 0 || source == 0 {
+    if shape.subresource(source_subresource).is_none() {
         return ctx.finish(E_INVALIDARG);
     }
-    let Some(source_bytes) = ctx
+    if let Some(region) = shape.region(source_subresource, bounds) {
+        copy_region(
+            ctx,
+            this,
+            (destination, destination_subresource, origin),
+            source,
+            region,
+        )?;
+    }
+    ctx.finish(S_OK)
+}
+
+/// Copy `region` of `source` to `(resource, subresource, origin)`.
+///
+/// A source whose mirror is current is copied as bytes, like any other CPU
+/// write; one the GPU drew into, or a swap chain buffer, is copied on the GPU.
+fn copy_region(
+    ctx: &mut HandlerContext<'_>,
+    context: u64,
+    (destination, subresource, origin): (u64, u32, [u32; 3]),
+    source: u64,
+    mut region: TextureRegion,
+) -> Result<()> {
+    let state = ctx.state.d3d11();
+    let deferred = state.context(context).is_some_and(|record| record.deferred);
+    let (Some(from), Some(to)) = (state.resource(source), state.resource(destination)) else {
+        return Ok(());
+    };
+    let Some((mip, slice)) = to.subresource(subresource) else {
+        return Ok(());
+    };
+    if (from.kind == ResourceKind::Buffer) != (to.kind == ResourceKind::Buffer) {
+        return Ok(());
+    }
+    // D3D11 drops a copy that leaves the destination; Metal would refuse it, so
+    // what does fit is copied. A compressed level's last block may reach past
+    // the texels it has.
+    let extent = to.mip_extent(mip);
+    for axis in 0..3 {
+        let room = extent[axis].saturating_sub(origin[axis]);
+        region.size[axis] = region.size[axis].min(room);
+    }
+    if region.size.contains(&0) {
+        return Ok(());
+    }
+    let is_buffer = from.kind == ResourceKind::Buffer;
+    let on_gpu = from.gpu_newer
+        || from.swap_chain.is_some()
+        || deferred
+        || from.samples() > 1
+        || from.region_len(&region) != to.region_len(&region);
+    if !is_buffer && on_gpu {
+        let command = Command::CopyTexture {
+            dest: destination,
+            target: (slice, mip, origin),
+            source,
+            region,
+        };
+        return record(ctx, context, command);
+    }
+    sync_mirror(ctx, source);
+    let texels = ctx
         .state
         .d3d11()
         .resource(source)
-        .and_then(|record| record.mip_bytes(source_subresource).map(<[u8]>::to_vec))
-    else {
-        return ctx.finish(E_INVALIDARG);
+        .and_then(|from| from.read_region(&region));
+    let Some(texels) = texels else {
+        return Ok(());
     };
-    let Some((width, height, pitch, rows)) =
-        ctx.state.d3d11().resource(destination).map(|record| {
-            (
-                record.width,
-                record.height,
-                record.row_pitch(0),
-                record.row_count(0),
-            )
-        })
-    else {
-        return ctx.finish(E_INVALIDARG);
+    let target = TextureRegion {
+        slice,
+        mip,
+        origin,
+        size: region.size,
     };
-    let (left, top, right, bottom) = region.unwrap_or((0, 0, width, height));
-    let bytes_per_texel = usize::try_from(pitch / width.max(1)).unwrap_or(4).max(1);
-    let source_pitch = usize::try_from(pitch).unwrap_or(0);
-    let mut staged =
-        vec![0_u8; usize::try_from(pitch).unwrap_or(0) * usize::try_from(rows).unwrap_or(0)];
-    for row in top..bottom.min(rows) {
-        for column in left..right.min(width) {
-            let source_index = usize::try_from(row)
-                .unwrap_or(0)
-                .saturating_mul(source_pitch)
-                .saturating_add(
-                    usize::try_from(column)
-                        .unwrap_or(0)
-                        .saturating_mul(bytes_per_texel),
-                );
-            let target_index = usize::try_from(row)
-                .unwrap_or(0)
-                .saturating_mul(source_pitch)
-                .saturating_add(
-                    usize::try_from(column)
-                        .unwrap_or(0)
-                        .saturating_mul(bytes_per_texel),
-                );
-            let Some(source_texel) =
-                source_bytes.get(source_index..source_index.saturating_add(bytes_per_texel))
-            else {
-                continue;
-            };
-            if let Some(target) =
-                staged.get_mut(target_index..target_index.saturating_add(bytes_per_texel))
-            {
-                target.copy_from_slice(source_texel);
-            }
-        }
-    }
-    let Some(record) = ctx.state.d3d11().resource_mut(destination) else {
-        return ctx.finish(E_INVALIDARG);
-    };
-    if let Some(mirror) = record.mirror_mut(destination_subresource) {
-        let limit = mirror.len().min(staged.len());
-        if let Some(target) = mirror.get_mut(..limit)
-            && let Some(source) = staged.get(..limit)
-        {
-            target.copy_from_slice(source);
-        }
-    }
-    record.touch();
-    ctx.finish(0)
+    write_texels(ctx, context, destination, target, texels)
 }
 
 /// `ResolveSubresource`.
 ///
 /// The source must be multisampled and the destination must not be: that is
 /// D3D11's contract, and a resolve between two single-sample textures is an
-/// argument error rather than a copy. The CPU mirror is resolved here by
-/// averaging each texel's samples — which is what a resolve *is* for every
-/// resolvable format — and the same resolve is recorded for the GPU, so a target
-/// the guest actually rendered into resolves on Metal too.
+/// argument error rather than a copy. A source the GPU rendered is resolved by
+/// Metal. One the guest only wrote from the CPU has no GPU samples (Metal cannot
+/// upload them), so its mirror is averaged here instead — which is what a
+/// resolve *is* for every resolvable format.
 pub(super) fn resolve_subresource(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
     let destination = ctx.engine.read_rdx()?;
     let destination_subresource = low(ctx.engine.read_r8()?);
     let source = ctx.engine.read_r9()?;
     let source_subresource = low(super::argument(ctx, 4)?);
-    let _format = low(super::argument(ctx, 5)?);
+    let format = low(super::argument(ctx, 5)?);
     if destination == 0 || source == 0 || destination == source {
         return ctx.finish(E_INVALIDARG);
     }
-    let Some(source_shape) = ctx.state.d3d11().resource(source).map(|record| {
-        (
-            record.width,
-            record.height,
-            record.samples(),
-            record.format,
-            record.kind,
-            record.mip_bytes(source_subresource).map(<[u8]>::to_vec),
-        )
-    }) else {
+    let state = ctx.state.d3d11();
+    let deferred = state.context(this).is_some_and(|record| record.deferred);
+    let (Some(from), Some(to)) = (state.resource(source), state.resource(destination)) else {
         return ctx.finish(E_INVALIDARG);
     };
-    let Some(destination_shape) = ctx.state.d3d11().resource(destination).map(|record| {
-        (
-            record.width,
-            record.height,
-            record.samples(),
-            record.format,
-            record.kind,
-        )
-    }) else {
-        return ctx.finish(E_INVALIDARG);
-    };
-    let (source_width, source_height, source_samples, source_format, source_kind, source_bytes) =
-        source_shape;
-    let (dest_width, dest_height, dest_samples, _dest_format, dest_kind) = destination_shape;
-    if source_samples <= 1 || dest_samples != 1 {
+    if from.samples() <= 1
+        || to.samples() != 1
+        || from.kind == ResourceKind::Buffer
+        || to.kind == ResourceKind::Buffer
+    {
         tracing::debug!(
             target: "wiegui",
-            source_samples,
-            dest_samples,
+            source_samples = from.samples(),
+            dest_samples = to.samples(),
             "D3D11: ResolveSubresource needs one multisampled source and one single-sample destination"
         );
         return ctx.finish(E_INVALIDARG);
     }
-    if source_kind == ResourceKind::Buffer
-        || dest_kind == ResourceKind::Buffer
-        || (source_width, source_height) != (dest_width, dest_height)
-    {
-        return ctx.finish(E_INVALIDARG);
-    }
-    let Some(source_bytes) = source_bytes else {
+    let (Some(region), Some(target)) = (
+        from.region(source_subresource, None),
+        to.region(destination_subresource, None),
+    ) else {
         return ctx.finish(E_INVALIDARG);
     };
+    if region.size != target.size {
+        return ctx.finish(E_INVALIDARG);
+    }
+    if from.gpu_newer || deferred {
+        record(
+            ctx,
+            this,
+            Command::ResolveSubresource {
+                dest: destination,
+                dest_subresource: destination_subresource,
+                source,
+                source_subresource,
+                format,
+            },
+        )?;
+        return ctx.finish(S_OK);
+    }
     // The mirror holds one texel's samples contiguously, so the resolved image is
     // the source with its sample axis collapsed. A format whose components cannot
     // be averaged takes sample 0, which is what D3D does for integer and depth
     // formats.
-    let samples = usize::try_from(source_samples).unwrap_or(1).max(1);
-    let texel = usize::try_from(ResourceRecord::bytes_per_pixel(source_format).unwrap_or(4))
+    let samples = usize::try_from(from.samples()).unwrap_or(1).max(1);
+    let texel = usize::try_from(ResourceRecord::bytes_per_pixel(from.format).unwrap_or(4))
         .unwrap_or(4)
         .max(1);
-    let resolved = resolve_samples(&source_bytes, texel, samples, resolve_rule(source_format));
+    let resolved = from
+        .read_region(&region)
+        .map(|source| resolve_samples(&source, texel, samples, resolve_rule(from.format)))
+        .unwrap_or_default();
     if resolved.is_empty() {
         return ctx.finish(E_INVALIDARG);
     }
-    let Some(destination_record) = ctx.state.d3d11().resource_mut(destination) else {
-        return ctx.finish(E_INVALIDARG);
-    };
-    if let Some(mirror) = destination_record.mirror_mut(destination_subresource) {
-        let limit = mirror.len().min(resolved.len());
-        if let (Some(target), Some(source)) = (mirror.get_mut(..limit), resolved.get(..limit)) {
-            target.copy_from_slice(source);
-        }
-    }
-    destination_record.touch();
-    record(
-        ctx,
-        this,
-        Command::ResolveSubresource {
-            dest: destination,
-            dest_subresource: destination_subresource,
-            source,
-            source_subresource,
-        },
-    )
+    write_texels(ctx, this, destination, target, resolved)?;
+    ctx.finish(S_OK)
 }
 
 /// How one texel's components are averaged by a resolve.
@@ -656,13 +671,35 @@ pub(super) fn get_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
     if query == 0 {
         return ctx.finish(E_INVALIDARG);
     }
+    let kind = ctx
+        .state
+        .d3d11()
+        .query(query)
+        .map_or(0, |record| record.kind);
     if data != 0 && size > 0 {
-        // A zeroed answer: every query WIE models reports "no samples" rather
-        // than a plausible-looking number.
-        let zeros = vec![0_u8; usize::try_from(size.min(64)).unwrap_or(0)];
-        crate::guest_memory::write_bytes(&mut *ctx.engine, data, &zeros)?;
+        // Nothing is counted on the GPU. An occlusion query answers "visible",
+        // the one answer that makes no guest skip a draw; the statistics
+        // queries answer zeros.
+        let mut answer = [0_u8; 64];
+        let first = match kind {
+            QUERY_EVENT | QUERY_OCCLUSION | QUERY_OCCLUSION_PREDICATE => 1,
+            QUERY_TIMESTAMP => timestamp(),
+            // The frequency of those timestamps; `Disjoint` stays FALSE.
+            QUERY_TIMESTAMP_DISJOINT => 1_000_000_000,
+            _ => 0,
+        };
+        answer[..8].copy_from_slice(&first.to_le_bytes());
+        let length = usize::try_from(size).unwrap_or(0).min(answer.len());
+        crate::guest_memory::write_bytes(&mut *ctx.engine, data, &answer[..length])?;
     }
     ctx.finish(S_OK)
+}
+
+/// Nanoseconds since the first timestamp query.
+fn timestamp() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

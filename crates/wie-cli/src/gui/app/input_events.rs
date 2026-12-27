@@ -39,7 +39,7 @@ use winit::window::WindowId;
 
 use wie_runtime::host::{ClientPoint, HostMouseButton};
 
-use super::{RESIZE_SETTLE_MS, WHEEL_DELTA, WieApp, wheel_notches};
+use super::{RESIZE_SETTLE_MS, WHEEL_DELTA, WieApp, client_origin, post_host_move, wheel_notches};
 use crate::gui::input;
 
 // Whether a present actually drew its frame — the RedrawRequested arm records
@@ -231,14 +231,6 @@ impl WieApp {
                     return;
                 };
                 let frame = handle.take_frame(rt.hwnd.as_u64());
-                // The wake gate fires only when the host had drained every
-                // earlier publish — a publish landing while frames were still
-                // pending (this in-flight redraw) suppresses its wake. This
-                // take drained the gate, so re-check and re-arm the redraw
-                // loop; winit coalesces the extra request.
-                if handle.pending_frames() > 0 {
-                    rt.window.request_redraw();
-                }
                 // Frame-indexed capture (`--screenshot-on-frame`): this is
                 // the frame the presenter is about to draw, taken from the
                 // same per-window slot the present below consumes — the only
@@ -379,6 +371,17 @@ impl WieApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x.max(0.0), position.y.max(0.0));
+                // AppKit drags with the event being handled, so the drag the
+                // guest asked for starts here, on a real pointer event.
+                if self.window_move.take() == Some(window_id)
+                    && let Some(rt) = self.windows.get(&window_id)
+                    && rt.window.drag_window().is_ok()
+                {
+                    // AppKit keeps the release that ends the drag.
+                    self.mouse_buttons &= !input::MK_LBUTTON;
+                    handle.set_mouse_buttons(self.mouse_buttons);
+                    return;
+                }
                 let mk = self.mouse_key_flags();
                 // Route to the topmost child of the EVENT window under the
                 // cursor (window_at_in roots at the event window's hwnd).
@@ -455,6 +458,7 @@ impl WieApp {
                     }
                     _ => return,
                 };
+                self.window_move = None;
                 if pressed {
                     self.mouse_buttons |= bit;
                 } else {
@@ -578,6 +582,17 @@ impl WieApp {
                 // the mouse class replaces the legacy WM_MOUSEWHEEL messages
                 // with these, so the two are gated by the same flag.
                 let excluded = handle.legacy_mouse_input_excluded(target);
+                // Unlike every other mouse message, the wheel carries SCREEN
+                // coordinates — of the pointer, not of the focus window.
+                // Chromium drops a wheel whose point is over no window.
+                let (origin_x, origin_y) = handle
+                    .top_level_origin(event_hwnd.unwrap_or(primary_hwnd))
+                    .unwrap_or((0, 0));
+                let (cx, cy) = self.cursor_pos;
+                let screen_x =
+                    origin_x.saturating_add(input::physical_to_logical(cx, event_sf) as i32);
+                let screen_y =
+                    origin_y.saturating_add(input::physical_to_logical(cy, event_sf) as i32);
                 for (horizontal, notches) in [(false, notch_y), (true, notch_x)] {
                     if notches == 0 {
                         continue;
@@ -606,27 +621,22 @@ impl WieApp {
                             input::WM_MOUSEWHEEL
                         },
                         wparam,
-                        input::make_lparam(rx, ry),
-                        i32::from(rx),
-                        i32::from(ry),
+                        input::make_lparam(screen_x as u16, screen_y as u16),
+                        screen_x,
+                        screen_y,
                     );
                 }
             }
-            WindowEvent::Moved(position) => {
-                // WM_MOVE: lParam = MAKELPARAM(x, y) screen coords — guest
-                // LOGICAL 96-DPI pixels, so divide winit's physical position
-                // by the event window's device scale factor.
-                let Some(rt) = self.windows.get(&window_id) else {
+            WindowEvent::Moved(_) => {
+                let Some(rt) = self.windows.get_mut(&window_id) else {
                     return;
                 };
-                let (px, py) = (
-                    input::physical_to_logical(f64::from(position.x.max(0)), rt.scale_factor)
-                        as u16,
-                    input::physical_to_logical(f64::from(position.y.max(0)), rt.scale_factor)
-                        as u16,
-                );
-                let lparam = input::make_lparam(px, py);
-                handle.post_message(rt.hwnd.as_u64(), input::WM_MOVE, 0, lparam);
+                let Some(origin) = client_origin(&rt.window) else {
+                    return;
+                };
+                if rt.origin.replace(origin) != Some(origin) {
+                    post_host_move(handle, rt.hwnd.as_u64(), origin);
+                }
             }
             WindowEvent::CursorEntered { .. } => {
                 // Windows sends WM_MOUSEHOVER only for windows that requested
@@ -662,7 +672,15 @@ impl WieApp {
             WindowEvent::Focused(true) => {
                 // WM_SETFOCUS to the window that gained macOS focus.
                 let target = event_hwnd.unwrap_or(primary_hwnd);
+                handle.post_message(target, input::WM_ACTIVATE, input::WA_ACTIVE, 0);
                 handle.post_message(target, input::WM_SETFOCUS, 0, 0);
+                // The user brought a minimized window back from the Dock.
+                if handle
+                    .window_style(target)
+                    .is_some_and(|style| style & input::WS_MINIMIZE != 0)
+                {
+                    handle.post_message(target, input::WM_SYSCOMMAND, input::SC_RESTORE, 0);
+                }
                 // Focus is back: restore the guest's pointer wish (it may have
                 // been forced visible by the focus loss below).
                 self.focused_window = Some(window_id);
@@ -685,6 +703,7 @@ impl WieApp {
             }
             WindowEvent::Focused(false) => {
                 let target = event_hwnd.unwrap_or(primary_hwnd);
+                handle.post_message(target, input::WM_ACTIVATE, input::WA_INACTIVE, 0);
                 handle.post_message(target, input::WM_KILLFOCUS, 0, 0);
                 // Force the pointer visible: a hidden system pointer over an
                 // unfocused window is a macOS usability trap (nothing on

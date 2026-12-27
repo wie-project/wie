@@ -94,17 +94,17 @@ macro_rules! winapi_ids {
 }
 
 /// Compile-time coverage: the declaration must keep emitting exactly the
-/// configured surface — 486 variants, 517 discriminants (thirty-one holes), 487
-/// name rows (486 variants + the `getdlgitem`/`getdlgitema` alias pair).
+/// configured surface — 487 variants, 518 discriminants (thirty-one holes), 488
+/// name rows (487 variants + the `getdlgitem`/`getdlgitema` alias pair).
 /// Dispatch coverage is exhaustive by construction: the match is generated with
 /// one arm per declaration row, so the compiler rejects any variant without a
 /// handler.
 const _: () = {
-    assert!(WinApiId::COUNT == 486, "variant count drifted");
-    assert!(super::WINAPI_ID_COUNT == 517, "discriminant span drifted");
+    assert!(WinApiId::COUNT == 487, "variant count drifted");
+    assert!(super::WINAPI_ID_COUNT == 518, "discriminant span drifted");
     assert!(
-        WINAPI_NAME_ROWS.len() == 487,
-        "name-row count drifted (486 variants + 1 alias)"
+        WINAPI_NAME_ROWS.len() == 488,
+        "name-row count drifted (487 variants + 1 alias)"
     );
 };
 
@@ -598,4 +598,5 @@ winapi_ids! {
     514 User32Createdialogindirectparama "user32.dll" "createdialogindirectparama" => user32::handle_create_dialog_indirect_param_a(ctx);
     515 User32Createdialogindirectparamw "user32.dll" "createdialogindirectparamw" => user32::handle_create_dialog_indirect_param_w(ctx);
     516 D3d9Idirect3ddevice9Getdevicecaps "d3d9.dll" "idirect3ddevice9::getdevicecaps" => d3d9::handle_device_get_device_caps(ctx);
+    517 D3d9Idirect3d9Getadapteridentifier "d3d9.dll" "idirect3d9::getadapteridentifier" => d3d9::handle_get_adapter_identifier(ctx);
 }

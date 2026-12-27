@@ -628,12 +628,13 @@ impl RuntimeProfile {
         if let Some(vm) = &self.vm {
             let ms = |ns: u64| ns as f64 / 1e6;
             lines.push(format!(
-                "vm: open_ms={:.2} entries={} runs={} run_ms={:.2} units={} translate_ms={:.2} syncs={} steps={} faults={} guard_faults={} wild_returns={} rmw_emulated={} insns={} evictions={} slices={}",
+                "vm: open_ms={:.2} entries={} runs={} run_ms={:.2} units={} translations={} translate_ms={:.2} syncs={} steps={} faults={} guard_faults={} wild_returns={} rmw_emulated={} insns={} evictions={} slices={}",
                 ms(vm.open_ns),
                 vm.entries,
                 vm.runs,
                 ms(vm.run_ns),
                 vm.units,
+                vm.translations,
                 ms(vm.translate_ns),
                 vm.syncs,
                 vm.steps,
@@ -649,6 +650,10 @@ impl RuntimeProfile {
             // `[vm]` printout states; per-engine walls overlap on a
             // multithreaded guest, so the summed run/translate/sync walls are
             // an upper bound on busy wall.
+            //
+            // A guest child is a session of its own and never gets a report, so
+            // its translation work is listed here with the others'.
+            lines.extend(wie_cpu::vm::translation_report_lines());
         }
         if self.cpu_stats().is_some() {
             // Wave 4 instruction coverage. Deliberately outside the

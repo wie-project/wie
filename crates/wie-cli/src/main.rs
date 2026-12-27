@@ -100,7 +100,9 @@ mod tests {
                 && e == "VSCodium.exe"
         ));
         assert!(matches!(
-            Cli::try_parse_from(["wie", "apps"]).expect("parse apps").command,
+            Cli::try_parse_from(["wie", "apps"])
+                .expect("parse apps")
+                .command,
             Command::Apps
         ));
         assert!(matches!(
@@ -109,6 +111,31 @@ mod tests {
                 .command,
             Command::Uninstall { ref name } if name == "vscodium"
         ));
+    }
+
+    #[test]
+    fn snapshot_takes_a_pid_or_waits_for_the_next_run() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["wie", "snapshot"].iter().chain(args)).map(|cli| cli.command)
+        };
+        assert!(matches!(
+            parse(&["1234", "--seconds", "0.5", "--timeline"]).expect("parse"),
+            Command::Snapshot {
+                pid: Some(1234),
+                seconds: 0.5,
+                timeline: true,
+                wait: false
+            }
+        ));
+        assert!(matches!(
+            parse(&["--wait"]).expect("parse"),
+            Command::Snapshot {
+                pid: None,
+                wait: true,
+                ..
+            }
+        ));
+        assert!(parse(&["1234", "--wait"]).is_err());
     }
 
     #[test]

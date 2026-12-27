@@ -109,6 +109,15 @@ pub fn handle_unregister_class_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
 
 /// Handles `USER32.dll!ValidateRect`.
 pub fn handle_validate_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    // No partial regions are tracked: any ValidateRect validates the whole
+    // client area (a NULL rect does exactly that on Windows).
+    let hwnd = ctx.engine.read_rcx()?;
+    if let Some(window) = crate::user32::find_window_mut(ctx.state, hwnd) {
+        window.invalidated = false;
+        window
+            .flags
+            .remove(crate::state::WindowFlags::UPDATE_PENDING);
+    }
     ctx.finish(1)
 }
 

@@ -159,7 +159,8 @@ pub fn process_identity_from_host_path_with_args(
 ///
 /// Clean-room subset of CommandLineToArgvW / CreateProcess quoting (Microsoft Learn):
 /// wrap in double quotes when empty or when the token contains space/tab/`"`;
-/// escape `"` as `\"` inside a quoted token.
+/// escape `"` as `\"` inside a quoted token, and double the backslashes that
+/// would otherwise escape the quote after them.
 #[must_use]
 pub fn build_windows_command_line(argv0: &str, extra_args: &[String]) -> String {
     let mut out = quote_windows_arg(argv0);
@@ -179,12 +180,19 @@ pub fn quote_windows_arg(arg: &str) -> String {
     }
     let mut quoted = String::with_capacity(arg.len() + 2);
     quoted.push('"');
+    let mut backslashes = 0_usize;
     for c in arg.chars() {
         if c == '"' {
-            quoted.push('\\');
+            quoted.extend(std::iter::repeat_n('\\', backslashes.saturating_add(1)));
         }
+        backslashes = if c == '\\' {
+            backslashes.saturating_add(1)
+        } else {
+            0
+        };
         quoted.push(c);
     }
+    quoted.extend(std::iter::repeat_n('\\', backslashes));
     quoted.push('"');
     quoted
 }
@@ -964,26 +972,12 @@ where
     load_pe_direct_from_bytes(&bytes, image_base, image_size, mem_write, fake_target)
 }
 
-/// Like [`load_pe_direct_from_bytes`] but take a pre-parsed [`PE`] reference,
-/// avoiding a redundant parse when the caller already parsed the PE bytes
-/// (e.g., to extract identity before mapping guest memory).
-pub fn load_pe_direct_from_parsed<F, W>(
-    pe: &PE<'_>,
-    bytes: &[u8],
-    image_base: u64,
-    image_size: usize,
-    mut mem_write: W,
-    mut fake_target: F,
-) -> Result<(PeLoadedImageSummary, PeMapPlan, Vec<PePatchedImport>)>
+/// Write a PE's headers and sections to where they go in memory.
+pub fn write_image<W>(pe: &PE<'_>, bytes: &[u8], image_base: u64, mem_write: &mut W) -> Result<()>
 where
-    F: FnMut(&PeImportSummary) -> Result<u64>,
     W: FnMut(u64, &[u8]) -> Result<()>,
 {
-    ensure_pe64(pe)?;
-
     let identity = pe_identity_from_parsed(pe, Path::new("<memory>"), bytes)?;
-    let map_plan = pe_map_plan_from_parsed(pe, bytes)?;
-
     let header_size =
         usize::try_from(identity.size_of_headers).context("size_of_headers does not fit usize")?;
 
@@ -1026,6 +1020,36 @@ where
             )
         })?;
     }
+    Ok(())
+}
+
+/// Like [`load_pe_direct_from_bytes`] but take a pre-parsed [`PE`] reference,
+/// avoiding a redundant parse when the caller already parsed the PE bytes
+/// (e.g., to extract identity before mapping guest memory).
+///
+/// With `laid_out`, memory holds what [`write_image`] writes already, and only
+/// the imports are patched.
+pub fn load_pe_direct_from_parsed<F, W>(
+    pe: &PE<'_>,
+    bytes: &[u8],
+    image_base: u64,
+    image_size: usize,
+    laid_out: bool,
+    mut mem_write: W,
+    mut fake_target: F,
+) -> Result<(PeLoadedImageSummary, PeMapPlan, Vec<PePatchedImport>)>
+where
+    F: FnMut(&PeImportSummary) -> Result<u64>,
+    W: FnMut(u64, &[u8]) -> Result<()>,
+{
+    ensure_pe64(pe)?;
+
+    let identity = pe_identity_from_parsed(pe, Path::new("<memory>"), bytes)?;
+    let map_plan = pe_map_plan_from_parsed(pe, bytes)?;
+
+    if !laid_out {
+        write_image(pe, bytes, image_base, &mut mem_write)?;
+    }
 
     // Parse imports from the same bytes (no re-parse).
     let imports = inspect_pe_imports_from_parsed(pe, bytes)?;
@@ -1039,7 +1063,8 @@ where
         entry_rva: identity.entry_rva,
         entry_point_va: identity.entry_va,
         image_size,
-        header_size,
+        header_size: usize::try_from(identity.size_of_headers)
+            .context("size_of_headers does not fit usize")?,
         section_count: identity.section_count,
     };
 
@@ -1060,7 +1085,15 @@ where
     W: FnMut(u64, &[u8]) -> Result<()>,
 {
     let pe = PE::parse(bytes).context("failed to parse PE image")?;
-    load_pe_direct_from_parsed(&pe, bytes, image_base, image_size, mem_write, fake_target)
+    load_pe_direct_from_parsed(
+        &pe,
+        bytes,
+        image_base,
+        image_size,
+        false,
+        mem_write,
+        fake_target,
+    )
 }
 
 /// Build a [`PePatchedImport`] entry, labeling ordinal imports as `ORDINAL n`.
@@ -1276,6 +1309,9 @@ mod tests {
         assert_eq!(quote_windows_arg(""), r#""""#);
         assert_eq!(quote_windows_arg("a b"), r#""a b""#);
         assert_eq!(quote_windows_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        // Backslashes escape only in front of a quote, the closing one included.
+        assert_eq!(quote_windows_arg(r"C:\my dir\"), r#""C:\my dir\\""#);
+        assert_eq!(quote_windows_arg(r#"a \"b"#), r#""a \\\"b""#);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use super::{
     Context, Result, WinApiHandlerResult, WinApiState, WindowClassRecord, allocate_menu_handle,
-    low_i32, read_guest_ansi_lossy, read_guest_utf16_lossy, read_typed_copy,
+    is_known_window, low_i32, read_guest_ansi_lossy, read_guest_utf16_lossy, read_typed_copy,
     write_guest_ansi_c_string, write_guest_utf16_c_string, write_typed_copy,
 };
 use crate::HandlerContext;
@@ -682,11 +682,63 @@ pub fn handle_modify_menu_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 pub fn handle_modify_menu_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     handle_menu_success(ctx)
 }
-/// Handles `USER32.dll!GetSystemMenu`.
+/// Handles `USER32.dll!GetSystemMenu`: the window's own menu, with the standard
+/// commands. Guests read and set the state of a title bar button there: Electron
+/// ignores a click on its close button unless `SC_CLOSE` is there and enabled.
 pub fn handle_get_system_menu(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const COMMANDS: [(u32, &str); 7] = [
+        (0xF120, "&Restore"),
+        (0xF010, "&Move"),
+        (0xF000, "&Size"),
+        (0xF020, "Mi&nimize"),
+        (0xF030, "Ma&ximize"),
+        (0, ""),
+        (0xF060, "&Close\tAlt+F4"),
+    ];
+    let window_handle = read_arg(&mut *ctx.engine, ArgReg::Rcx, "GetSystemMenu")?;
+    let revert = read_arg(&mut *ctx.engine, ArgReg::Rdx, "GetSystemMenu")? as u32 != 0;
     let state = &mut *ctx.state;
+    if !is_known_window(state, window_handle) {
+        return ctx.finish(0);
+    }
+    if revert {
+        forget_system_menu(state, window_handle);
+        return ctx.finish(0);
+    }
+    if let Some(menu) = state.window_state().system_menus.get(&window_handle) {
+        let menu = menu.as_u64();
+        return ctx.finish(menu);
+    }
     let handle = allocate_menu_handle(state)?;
+    let items = COMMANDS
+        .iter()
+        .map(|&(id, text)| match id {
+            0 => MenuEntry::Separator,
+            _ => MenuEntry::Item {
+                id,
+                text: text.to_owned(),
+                enabled: true,
+                checked: false,
+            },
+        })
+        .collect();
+    let menu = Hmenu::from(handle);
+    let window_state = state.window_state();
+    window_state.menus.push(MenuRecord {
+        handle: menu,
+        items,
+    });
+    window_state.system_menus.insert(window_handle, menu);
     ctx.finish(handle)
+}
+
+/// Drop the system menu of a window: `GetSystemMenu` with `bRevert`, and the end
+/// of the window.
+pub(crate) fn forget_system_menu(state: &mut WinApiState, window_handle: u64) {
+    let window_state = state.window_state();
+    if let Some(menu) = window_state.system_menus.remove(&window_handle) {
+        window_state.menus.retain(|record| record.handle != menu);
+    }
 }
 /// Handles `USER32.dll!TrackPopupMenu`.
 pub fn handle_track_popup_menu(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

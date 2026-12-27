@@ -6,6 +6,7 @@ use foldhash::HashMapExt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// Win32-ish file attributes we surface.
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -106,11 +107,101 @@ pub enum PathKind {
     Directory,
 }
 
+/// The three times Windows keeps for a file, as `FILETIME` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileTimes {
+    pub creation: u64,
+    pub access: u64,
+    pub write: u64,
+}
+
+impl Default for FileTimes {
+    /// What a file with no host backing (synthetic directory, virtual file)
+    /// reports: a fixed date, so it never looks changed.
+    fn default() -> Self {
+        let fixed = crate::kernel32::FIXED_SYSTEM_FILETIME;
+        Self {
+            creation: fixed,
+            access: fixed,
+            write: fixed,
+        }
+    }
+}
+
+impl From<&fs::Metadata> for FileTimes {
+    fn from(meta: &fs::Metadata) -> Self {
+        let fixed = Self::default();
+        let filetime = |time: std::io::Result<SystemTime>, fallback| {
+            time.ok()
+                .and_then(system_time_to_filetime)
+                .unwrap_or(fallback)
+        };
+        Self {
+            creation: filetime(meta.created(), fixed.creation),
+            access: filetime(meta.accessed(), fixed.access),
+            write: filetime(meta.modified(), fixed.write),
+        }
+    }
+}
+
+/// 1601-01-01 to 1970-01-01, in the 100 ns units of a `FILETIME`.
+const UNIX_EPOCH_FILETIME: i128 = 116_444_736_000_000_000;
+
+fn system_time_to_filetime(time: SystemTime) -> Option<u64> {
+    let nanos = match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => i128::try_from(after.as_nanos()).ok()?,
+        Err(before) => -i128::try_from(before.duration().as_nanos()).ok()?,
+    };
+    u64::try_from(nanos.div_euclid(100) + UNIX_EPOCH_FILETIME).ok()
+}
+
+fn filetime_to_system_time(filetime: u64) -> Option<SystemTime> {
+    let ticks = i128::from(filetime) - UNIX_EPOCH_FILETIME;
+    let magnitude = u64::try_from(ticks.unsigned_abs()).ok()?;
+    let offset = Duration::new(
+        magnitude / 10_000_000,
+        u32::try_from(magnitude % 10_000_000).ok()? * 100,
+    );
+    if ticks < 0 {
+        SystemTime::UNIX_EPOCH.checked_sub(offset)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_add(offset)
+    }
+}
+
+/// The times of a host-backed file, through the stat cache.
+pub fn host_file_times(host: &Path) -> FileTimes {
+    stat_host_path(host).times
+}
+
+/// Set the times of a host file; `None` leaves that one as it is.
+pub fn set_host_file_times(
+    host: &Path,
+    creation: Option<u64>,
+    access: Option<u64>,
+    write: Option<u64>,
+) -> std::io::Result<()> {
+    use std::os::darwin::fs::FileTimesExt;
+    let mut times = fs::FileTimes::new();
+    if let Some(time) = creation.and_then(filetime_to_system_time) {
+        times = times.set_created(time);
+    }
+    if let Some(time) = access.and_then(filetime_to_system_time) {
+        times = times.set_accessed(time);
+    }
+    if let Some(time) = write.and_then(filetime_to_system_time) {
+        times = times.set_modified(time);
+    }
+    bump_fs_epoch();
+    File::open(host)?.set_times(times)
+}
+
 #[derive(Debug, Clone)]
 pub struct PathStat {
     pub kind: PathKind,
     pub size: u64,
     pub attributes: u32,
+    pub times: FileTimes,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +209,7 @@ pub struct DirEntry {
     pub name: String,
     pub attributes: u32,
     pub size: u64,
+    pub times: FileTimes,
 }
 
 /// Context for resolving existence across bottle/D/mounts/virtual/main PE.
@@ -151,6 +243,7 @@ pub fn stat_path(ctx: &ResolveCtx<'_>, full_path: &str) -> PathStat {
             kind: PathKind::Directory,
             size: 0,
             attributes: FILE_ATTRIBUTE_DIRECTORY,
+            times: mapped_times(ctx, full_path),
         };
     }
 
@@ -159,6 +252,7 @@ pub fn stat_path(ctx: &ResolveCtx<'_>, full_path: &str) -> PathStat {
             kind: PathKind::File,
             size: 0, // caller may fill from executable bytes
             attributes: FILE_ATTRIBUTE_ARCHIVE,
+            times: mapped_times(ctx, full_path),
         };
     }
 
@@ -174,6 +268,7 @@ pub fn stat_path(ctx: &ResolveCtx<'_>, full_path: &str) -> PathStat {
                 kind: PathKind::File,
                 size: u64::try_from(*size).unwrap_or(0),
                 attributes: FILE_ATTRIBUTE_ARCHIVE,
+                times: FileTimes::default(),
             };
         }
     }
@@ -191,6 +286,7 @@ pub fn stat_path(ctx: &ResolveCtx<'_>, full_path: &str) -> PathStat {
                 kind: PathKind::Directory,
                 size: 0,
                 attributes: FILE_ATTRIBUTE_DIRECTORY,
+                times: FileTimes::default(),
             };
         }
     }
@@ -198,11 +294,19 @@ pub fn stat_path(ctx: &ResolveCtx<'_>, full_path: &str) -> PathStat {
     not_found()
 }
 
+/// Times for a path answered without a host stat, so a query by path and one
+/// by handle agree when the bottle does hold the file.
+fn mapped_times(ctx: &ResolveCtx<'_>, full_path: &str) -> FileTimes {
+    guest_path_to_host(ctx.volumes, full_path)
+        .map_or_else(FileTimes::default, |map| host_file_times(&map.host))
+}
+
 fn not_found() -> PathStat {
     PathStat {
         kind: PathKind::NotFound,
         size: 0,
         attributes: 0,
+        times: FileTimes::default(),
     }
 }
 
@@ -251,11 +355,13 @@ fn stat_host_path_uncached(host: &Path) -> PathStat {
             kind: PathKind::Directory,
             size: 0,
             attributes: FILE_ATTRIBUTE_DIRECTORY,
+            times: FileTimes::from(&meta),
         },
         Ok(meta) if meta.is_file() => PathStat {
             kind: PathKind::File,
             size: meta.len(),
             attributes: FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL,
+            times: FileTimes::from(&meta),
         },
         _ => not_found(),
     }
@@ -275,11 +381,13 @@ pub fn list_dir(ctx: &ResolveCtx<'_>, dir_path: &str) -> Vec<DirEntry> {
         name: ".".to_owned(),
         attributes: FILE_ATTRIBUTE_DIRECTORY,
         size: 0,
+        times: FileTimes::default(),
     });
     entries.push(DirEntry {
         name: "..".to_owned(),
         attributes: FILE_ATTRIBUTE_DIRECTORY,
         size: 0,
+        times: FileTimes::default(),
     });
 
     if let Some(map) = guest_path_to_host(ctx.volumes, dir_path)
@@ -299,6 +407,7 @@ pub fn list_dir(ctx: &ResolveCtx<'_>, dir_path: &str) -> Vec<DirEntry> {
                     FILE_ATTRIBUTE_ARCHIVE
                 },
                 size,
+                times: meta.as_ref().map(FileTimes::from).unwrap_or_default(),
             });
         }
     }
@@ -312,6 +421,7 @@ pub fn list_dir(ctx: &ResolveCtx<'_>, dir_path: &str) -> Vec<DirEntry> {
                 name: guest_basename(guest).to_owned(),
                 attributes: FILE_ATTRIBUTE_ARCHIVE,
                 size: u64::try_from(*size).unwrap_or(0),
+                times: FileTimes::default(),
             });
         }
     }
@@ -320,11 +430,14 @@ pub fn list_dir(ctx: &ResolveCtx<'_>, dir_path: &str) -> Vec<DirEntry> {
     for (guest, host) in ctx.host_file_mounts {
         let parent = super::path::guest_parent(guest);
         if paths_equal_ci(&parent, dir_norm) || paths_equal_ci(&parent, dir_path) {
-            let size = fs::metadata(host).map_or(0, |m| m.len());
+            let (size, times) = fs::metadata(host).map_or((0, FileTimes::default()), |m| {
+                (m.len(), FileTimes::from(&m))
+            });
             entries.push(DirEntry {
                 name: guest_basename(guest).to_owned(),
                 attributes: FILE_ATTRIBUTE_ARCHIVE,
                 size,
+                times,
             });
         }
     }
@@ -339,6 +452,7 @@ pub fn list_dir(ctx: &ResolveCtx<'_>, dir_path: &str) -> Vec<DirEntry> {
                     name,
                     attributes: FILE_ATTRIBUTE_ARCHIVE,
                     size: 0,
+                    times: FileTimes::default(),
                 });
             }
         }
@@ -360,6 +474,7 @@ pub fn list_dir(ctx: &ResolveCtx<'_>, dir_path: &str) -> Vec<DirEntry> {
                         name,
                         attributes: FILE_ATTRIBUTE_DIRECTORY,
                         size: 0,
+                        times: FileTimes::default(),
                     });
                 }
             }

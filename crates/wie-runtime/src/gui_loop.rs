@@ -4,7 +4,7 @@
 //! with `--gui` or `--screenshot`) calls into this loop and reads frames from
 //! [`wie_winapi::present::PresentState`] via the [`GuestHandle`] seam.
 
-use std::sync::atomic::{AtomicBool, AtomicI32};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64};
 
 use anyhow::{Context, Result};
 
@@ -17,14 +17,18 @@ pub struct GuiControl {
     pub finished: AtomicBool,
     /// Exit code set by the guest.
     pub exit_code: AtomicI32,
-    /// When `false`, [`run_windowed`] returns `WaitingForMessage` after the
-    /// initial paint so a headless caller (e.g. `--screenshot`) can capture
-    /// the frame.  When `true` (interactive GUI), it keeps waiting on the
-    /// message signal until the guest exits.
+    /// When `false`, [`run_windowed`] returns `WaitingForMessage` at the
+    /// first published frame or the initial paint so a headless caller
+    /// (e.g. `--screenshot`) can capture the frame.  When `true` (interactive
+    /// GUI), it keeps waiting on the message signal until the guest exits.
     ///
     /// Atomic: the host presenter may flip it from another thread; the GUI
     /// loop only loads it (Relaxed — a control flag, ordering irrelevant).
     pub wait_for_input: AtomicBool,
+    /// Headless capture: the 1-based published-frame index to capture at
+    /// (`--screenshot-on-frame N`; 0 or absent = the first frame). Only read
+    /// when `wait_for_input` is `false`.
+    pub screenshot_frame: AtomicU64,
 }
 
 impl GuiControl {
@@ -34,6 +38,7 @@ impl GuiControl {
             finished: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
             wait_for_input: AtomicBool::new(true),
+            screenshot_frame: AtomicU64::new(0),
         }
     }
 }
@@ -74,10 +79,36 @@ pub fn run_windowed(session: &mut RuntimeSession, control: &GuiControl) -> Resul
     // time-to-first-frame field.
     let t_first_frame = std::time::Instant::now();
     let mut paint_posted = false;
+    // Headless capture: the pump unwinds once the target frame index has been
+    // published (see `arm_frame_stop`), so this loop's WaitingForMessage
+    // branch — the initial-paint path for guests that block in GetMessage —
+    // is only the fallback for a guest that publishes nothing yet goes idle.
+    let frame_target = control
+        .screenshot_frame
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .max(1);
+    if !control
+        .wait_for_input
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        session.arm_frame_stop(frame_target);
+    }
     loop {
         let summary = session
             .run_until_stop(crate::session::MAX_API_QUANTUM)
             .context("GUI loop run_until_stop failed")?;
+
+        // Headless capture: stop once the guest has published `frame_target`
+        // frames. A full GUI guest (Qt) drains its queue with PeekMessage and
+        // never blocks in GetMessage, so the WaitingForMessage return below
+        // never fires and the caller could never take the frame.
+        if !control
+            .wait_for_input
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && session.guest_handle().published_frames() >= frame_target
+        {
+            return Ok(GuiOutcome::WaitingForMessage);
+        }
 
         match summary.termination {
             EntryTraceTermination::ExitProcess { code } => {
@@ -100,10 +131,13 @@ pub fn run_windowed(session: &mut RuntimeSession, control: &GuiControl) -> Resul
                 if !control
                     .wait_for_input
                     .load(std::sync::atomic::Ordering::Relaxed)
+                    && session.guest_handle().published_frames() >= frame_target
                 {
                     // Headless capture mode: the guest has painted its
                     // initial frame and gone idle; return so the caller can
-                    // take the frame.
+                    // take the frame. Below the target, keep the loop (and
+                    // its bounded park) running so timer-driven repaints can
+                    // reach the requested frame index.
                     if session.profile_enabled() {
                         tracing::error!(
                             "wie_startup: first_frame_ms={:.2} frames_published={}",
@@ -134,6 +168,9 @@ pub fn run_windowed(session: &mut RuntimeSession, control: &GuiControl) -> Resul
                     .map(|remaining| remaining.min(PARK_CAP))
                     .unwrap_or(PARK_CAP);
                 let signal = session.guest_handle().message_signal();
+                let _wait = wie_cpu::activity::enter(wie_cpu::activity::Activity::Wait(
+                    wie_cpu::activity::Wait::Message,
+                ));
                 if let Some(signal) = signal {
                     let mut triggered = signal.triggered.lock().unwrap_or_else(|e| e.into_inner());
                     if !*triggered {

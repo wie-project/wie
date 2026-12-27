@@ -36,7 +36,7 @@ use anyhow::{Result, bail};
 /// alias correct by construction: appending a variant with a higher
 /// discriminant updates this constant with it.
 pub const WINAPI_ID_COUNT: usize =
-    WinApiId::D3d9Idirect3ddevice9Getdevicecaps.to_u16() as usize + 1;
+    WinApiId::D3d9Idirect3d9Getadapteridentifier.to_u16() as usize + 1;
 
 impl WinApiId {
     /// Discriminant as `u16` (`#[repr(u16)]`).
@@ -385,6 +385,12 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    // COMCTL32 — the one export of Wine's module that is a native alert here.
+    if library.eq_ignore_ascii_case("comctl32.dll")
+        && let Some(r) = crate::task_dialog::dispatch(ctx, name)?
+    {
+        return Ok(r);
+    }
     if library.eq_ignore_ascii_case("avicap32.dll")
         && let Some(r) = crate::avicap32::dispatch(ctx, name)?
     {
@@ -576,10 +582,10 @@ mod tests {
     /// append/renumber/backfill shows up as a test diff.
     #[test]
     fn count_is_pinned_to_enum() {
-        let last_plus_one = usize::from(WinApiId::D3d9Idirect3ddevice9Getdevicecaps.to_u16()) + 1;
+        let last_plus_one = usize::from(WinApiId::D3d9Idirect3d9Getadapteridentifier.to_u16()) + 1;
         assert_eq!(WINAPI_ID_COUNT, last_plus_one);
-        assert_eq!(WINAPI_ID_COUNT, 517);
-        assert_eq!(WinApiId::COUNT, 486); // 486 variants, thirty-one discriminant holes
+        assert_eq!(WINAPI_ID_COUNT, 518);
+        assert_eq!(WinApiId::COUNT, 487); // 487 variants, thirty-one discriminant holes
     }
 
     /// Every discriminant is either a round-trippable variant (its `to_u16`
@@ -608,7 +614,7 @@ mod tests {
         }
         // The final variant is exactly the highest discriminant.
         let last = u16::try_from(WINAPI_ID_COUNT - 1).expect("count fits u16");
-        assert_eq!(WinApiId::D3d9Idirect3ddevice9Getdevicecaps.to_u16(), last);
+        assert_eq!(WinApiId::D3d9Idirect3d9Getadapteridentifier.to_u16(), last);
     }
 
     /// Coverage: every variant resolves to a name row (id → export), and every

@@ -137,6 +137,18 @@ impl LoadedModule {
         }
         Some(self.image_base.wrapping_add(rva))
     }
+
+    /// The name of the export at `va` when a host handler serves it.
+    ///
+    /// Host exports are keyed by name, but import libraries may bind by ordinal
+    /// (`comctl32.lib` does for `TaskDialogIndirect`).
+    pub(crate) fn host_export_at(&self, va: u64) -> Option<&str> {
+        self.exports_by_name
+            .iter()
+            .filter(|(_, rva)| self.image_base.wrapping_add(**rva) == va)
+            .map(|(name, _)| name.as_str())
+            .find(|name| crate::host_exports::is_host_export(&self.name, name))
+    }
 }
 
 /// The ordinal an `ORDINAL <n>` export-lookup name spells, in either
@@ -1039,35 +1051,6 @@ fn span_page_range(
     (first.min(last), last)
 }
 
-/// Map a guest PE file read-only.
-///
-/// Reading the file into a `Vec` and freeing it after the sections are copied
-/// looks free but is not: macOS keeps the freed pages dirty in the malloc zone
-/// for the life of the process, and `shell32.dll` alone is 10 MB — the whole
-/// measured `MALLOC_SMALL` footprint. A mapping's pages stay clean and
-/// file-backed, and the kernel can drop them under pressure.
-///
-/// The caller parses and copies sections out of the bytes and then drops the
-/// mapping; nothing outlives the load (unwind tables and resource lookups read
-/// guest memory, not the file).
-#[expect(
-    unsafe_code,
-    reason = "one `Mmap::map` call, which the compiler requires to vouch for: \
-              the mapping aliases the file, so a concurrent truncation leaves \
-              the tail unmapped and touching it raises SIGBUS. Guest DLLs are \
-              written only by seeding, before any load, so the emulator has no \
-              such concurrent writer"
-)]
-fn map_pe_file(path: &std::path::Path) -> Result<memmap2::Mmap> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("failed to open DLL: {}", path.display()))?;
-    // SAFETY: `file` is opened read-only and stays open across the call; the
-    // mapping is read-only (`Mmap`, not `MmapMut`), and no guest DLL is
-    // truncated while a session is loading it (see the reason above).
-    unsafe { memmap2::Mmap::map(&file) }
-        .with_context(|| format!("failed to map DLL: {}", path.display()))
-}
-
 /// Load a PE DLL file from the host path into guest memory.
 ///
 /// ## Steps performed
@@ -1146,7 +1129,7 @@ pub fn load_dll(
     // Step 1: Map and parse. The mapping is dropped when this function
     // returns, after the last read of the bytes (the unwind-table install):
     // nothing else keeps the file's contents alive.
-    let pe_mapping = map_pe_file(host_path)?;
+    let pe_mapping = crate::image_file::map_pe_file(host_path)?;
     let pe_bytes: &[u8] = &pe_mapping;
     let pe = goblin::pe::PE::parse(pe_bytes).context("failed to parse PE DLL")?;
 
@@ -1176,14 +1159,14 @@ pub fn load_dll(
         preferred_base >= ALLOCATION_GRANULARITY && is_va_range_free(engine, preferred_base, span);
     let image_base = if preferred_free
         && engine
-            .mem_map(preferred_base, size_of_image, wie_cpu::RwxPerms::ALL)
+            .mem_map_image(preferred_base, size_of_image, wie_cpu::RwxPerms::ALL)
             .is_ok()
     {
         preferred_base
     } else {
         let alt_base = allocate_dll_va(engine, state, span)?;
         engine
-            .mem_map(alt_base, size_of_image, wie_cpu::RwxPerms::ALL)
+            .mem_map_image(alt_base, size_of_image, wie_cpu::RwxPerms::ALL)
             .context("failed to map DLL image memory at dedicated DLL arena base")?;
         alt_base
     };
@@ -1409,10 +1392,16 @@ fn host_export_override(
     name: &str,
     fake_resolve: &mut dyn FnMut(&str, &str, u64) -> anyhow::Result<u64>,
 ) -> Result<Option<u64>> {
+    let norm = normalize_dll_name(library);
+    let by_ordinal = ordinal_export_name(name).and_then(|ordinal| {
+        let module = state.module_state.loaded_modules.get(&norm)?;
+        let va = module.get_export_va_by_ordinal(ordinal)?;
+        module.host_export_at(va).map(str::to_owned)
+    });
+    let name = by_ordinal.as_deref().unwrap_or(name);
     if !crate::host_exports::is_host_export(library, name) {
         return Ok(None);
     }
-    let norm = normalize_dll_name(library);
     let exports = state
         .module_state
         .loaded_modules

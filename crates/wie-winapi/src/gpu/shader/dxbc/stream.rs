@@ -19,9 +19,9 @@
 //!
 //! # What this refuses, and why refusing is the right answer
 //!
-//! Operand modifiers (`_neg`, `_abs`, `_sat` as an operand), indexable temps
-//! (`x#`), `dcl_immediateConstantBuffer`, the atomic family, `switch`, and the
-//! 16-bit packing ops are not modeled. A translation that guessed would compute a
+//! Indexable temps (`x#`) and the append/consume counters (`imm_atomic_alloc`)
+//! are not modeled, and `sample`'s immediate texel offsets are dropped to a
+//! refusal as well. A translation that guessed would compute a
 //! different number than the guest's own CPU path, which is worse than the
 //! caller falling back: [`ShaderError::Unsupported`] names the construct so the
 //! `WARN` line says which shader feature the GPU path does not have.
@@ -33,7 +33,7 @@ use super::super::ir::{
     Uav, UavKind, UnOp, WriteMask,
 };
 use super::super::tessellator::{Domain, OutputPrimitive, Partitioning};
-use super::super::{ShaderError, ShaderStage, SignatureParam};
+use super::super::{ComponentType, ShaderError, ShaderStage, SignatureParam};
 use super::opcodes::*;
 use super::operand::Extended;
 use super::{malformed, unsupported};
@@ -111,6 +111,7 @@ pub(super) fn decode_program(
         words: stream,
         position: 2,
         module: ShaderModule::new(stage, (major, minor)),
+        opcode: OP_ADD,
         frames: vec![Frame {
             kind: FrameKind::Root,
             then_body: None,
@@ -149,6 +150,9 @@ pub(super) struct Tokenizer {
     pub(super) words: Vec<u32>,
     pub(super) position: usize,
     pub(super) module: ShaderModule,
+    /// The opcode whose operands are being decoded, which decides how an
+    /// operand modifier's `_neg` negates (float sign bit or two's complement).
+    pub(super) opcode: u32,
     frames: Vec<Frame>,
     /// Input registers `dcl_input` declared, for a container with no `ISGN`.
     declared_inputs: Vec<(u32, WriteMask)>,
@@ -213,13 +217,32 @@ impl Tokenizer {
                 // A custom-data block carries its own DWORD count in the second
                 // word; the opcode token's length field is not used here.
                 let count = self.word()? as usize;
-                if token >> 11 == CUSTOMDATA_DCL_IMMEDIATE_CONSTANT_BUFFER {
-                    return Err(unsupported("`dcl_immediateConstantBuffer`"));
+                if count < 2 {
+                    return Err(malformed("custom-data block without its two header words"));
                 }
-                let end = start.saturating_add(count.max(2));
+                let end = start.saturating_add(count);
                 if end > self.words.len() {
                     return Err(malformed("custom-data block runs past the program"));
                 }
+                if token >> 11 == CUSTOMDATA_DCL_IMMEDIATE_CONSTANT_BUFFER {
+                    // `dcl_immediateConstantBuffer`: the payload is raw 32-bit
+                    // words, four per vec4 entry, indexed by `icb[...]` reads.
+                    let payload = self
+                        .words
+                        .get(start + 2..end)
+                        .ok_or_else(|| malformed("custom-data payload lost"))?;
+                    let mut rows = Vec::new();
+                    for row in payload.chunks_exact(LANES) {
+                        let mut lanes = [0u32; LANES];
+                        let bytes: Vec<_> = row.iter().copied().collect();
+                        lanes.copy_from_slice(&bytes);
+                        rows.push(lanes);
+                    }
+                    self.module.immediate_constants = rows;
+                }
+                // Every other class (comments, debug info, shader messages) is
+                // skipped by length: nothing in it changes what the shader
+                // computes.
                 self.position = end;
                 continue;
             }
@@ -346,6 +369,9 @@ impl Tokenizer {
     }
 
     /// A signature entry synthesized from a `dcl_*` operand.
+    ///
+    /// A `dcl_*` operand carries no component type, and a register the signature
+    /// chunk did not name was never typed either: float, as before.
     fn synthetic(&self, register: u32, mask: WriteMask) -> SignatureParam {
         let components = (0..LANES).filter(|bit| mask & (1 << bit) != 0).count() as u8;
         SignatureParam {
@@ -354,6 +380,8 @@ impl Tokenizer {
             register,
             components: components.max(1),
             mask,
+            component: ComponentType::Float,
+            buffer: ComponentType::Float,
             slot: super::signature_slot(&format!("REG{register}"), 0, register),
         }
     }
@@ -476,6 +504,9 @@ impl Tokenizer {
         length: usize,
         extended: Extended,
     ) -> Result<bool, ShaderError> {
+        // The operands about to be decoded read their modifiers in this
+        // instruction's interpretation.
+        self.opcode = opcode;
         match opcode {
             OP_ADD => self.binary(BinOp::Add, token)?,
             OP_AND => self.binary(BinOp::And, token)?,
@@ -824,6 +855,9 @@ impl Tokenizer {
                 }
                 self.max_output_vertices = self.max_output_vertices.max(count);
             }
+            // `refactoringAllowed`, `enableDoublePrecision`, … are compiler
+            // hints; none changes what the lowered program computes.
+            OP_DCL_GLOBAL_FLAGS => {}
             OP_DCL_TEMPS => {
                 let count = (token & TEMP_COUNT_MASK) >> TEMP_COUNT_SHIFT;
                 self.module.temps = self.module.temps.max(count);

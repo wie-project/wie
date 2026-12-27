@@ -12,9 +12,10 @@
 //! lets one guest handle describe a socket whose host shape is not known yet.
 //!
 //! Blocking semantics: handlers run synchronously on the guest thread, so a
-//! blocking `recv`/`accept`/`connect` blocks the guest thread exactly like a
-//! parked wait (`WaitForSingleObject`). The WinAPI mutex stays held — the same
-//! model the spec prescribes for this lane.
+//! blocking `recv`/`accept` blocks the guest thread exactly like a parked wait
+//! (`WaitForSingleObject`). The WinAPI mutex stays held — the same model the
+//! spec prescribes for this lane. A stream `connect` is the exception: it runs
+//! on a host thread of its own ([`connect`]) and never holds the mutex.
 //!
 //! Readiness: `select` and `WSAPoll` share one non-consuming probe
 //! ([`probe_events`]). A queued TCP connection and a queued datagram cannot be
@@ -29,16 +30,15 @@
 //! returns 0 is load-bearing — Chromium's `TCPSocketWin::DoConnect` asserts it
 //! with `NOTREACHED`, inside a `CHECK` that stops the process — so a
 //! non-blocking `connect` answers `SOCKET_ERROR`/`WSAEWOULDBLOCK` and hands its
-//! outcome to the atomically settled `FD_CONNECT` event (read back with
-//! `WSAEnumNetworkEvents`) and to `getsockopt(SO_ERROR)`: the pair Windows
-//! completes the attempt with, observed in one step instead of two.
+//! outcome to the `FD_CONNECT` event (read back with `WSAEnumNetworkEvents`)
+//! and to `getsockopt(SO_ERROR)` once the attempt settles: the pair Windows
+//! completes it with.
 //!
 //! Known limits (documented, never fake success):
 //! * `connect` on an already-`bind`-ed TCP socket fails with `WSAEINVAL` —
 //!   `std::net` cannot connect a socket that was materialised as a listener.
-//! * only `connect` acts on non-blocking mode: `recv`/`send` keep their
-//!   synchronous contract, so a guest that expects `WSAEWOULDBLOCK` from them
-//!   waits for the data instead of spinning on the socket.
+//! * `send` and the overlapped receives keep their synchronous contract even on
+//!   a non-blocking socket: they wait instead of answering `WSAEWOULDBLOCK`.
 //! * `exceptfds` in `select` and `POLLPRI` in `WSAPoll` are never reported
 //!   ready: out-of-band data needs `sockatmark`, which is host FFI.
 //! * `getaddrinfo` resolves through the host resolver with `ToSocketAddrs`;
@@ -61,6 +61,8 @@ use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener,
     TcpStream, ToSocketAddrs, UdpSocket,
 };
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -72,6 +74,12 @@ use crate::guest_memory::{
 use crate::kernel32::{low_u32, read_ansi_string_from_cpu, read_wide_string_from_cpu};
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
+
+mod connect;
+mod watch;
+
+use connect::ConnectAttempt;
+use watch::{SocketWatch, WATCHED_EVENTS};
 
 /// `AF_UNSPEC` (ws2def.h) — "any family" in `getaddrinfo` hints.
 const AF_UNSPEC: u16 = 0;
@@ -158,11 +166,19 @@ const POLLRDBAND: u16 = 0x0200;
 const POLLIN: u16 = POLLRDNORM | POLLRDBAND;
 
 // `WSAEventSelect` / `WSAEnumNetworkEvents` (winsock2.h, ws2def.h).
+/// `FD_*` indexes in `WSANETWORKEVENTS::iErrorCode`; each event's flag in
+/// `lNetworkEvents` is `1 << bit`.
+const FD_READ_BIT: usize = 0;
+const FD_WRITE_BIT: usize = 1;
+const FD_ACCEPT_BIT: usize = 3;
+const FD_CLOSE_BIT: usize = 5;
 /// `FD_CONNECT_BIT` — `FD_CONNECT`'s index in `WSANETWORKEVENTS::iErrorCode`,
 /// and the bit `FD_CONNECT` (`0x10`) occupies in `lNetworkEvents`.
 const FD_CONNECT_BIT: usize = 4;
 /// `FD_MAX_EVENTS` — the width of `WSANETWORKEVENTS::iErrorCode`.
 const FD_MAX_EVENTS: usize = 10;
+/// Upper bound on one park of a blocking `connect`; the wake ends it early.
+const CONNECT_PARK_SLICE: Duration = Duration::from_millis(50);
 /// `WSANETWORKEVENTS` size on x64: `long lNetworkEvents` + one `int` per event.
 const WSANETWORKEVENTS_SIZE: u64 = 4 + 4 * 10;
 
@@ -181,6 +197,7 @@ const WSAEACCES: u32 = 10013;
 const WSAEFAULT: u32 = 10014;
 const WSAEINVAL: u32 = 10022;
 const WSAEWOULDBLOCK: u32 = 10035;
+const WSAEALREADY: u32 = 10037;
 const WSAEISCONN: u32 = 10056;
 const WSAENOTSOCK: u32 = 10038;
 const WSAEOPNOTSUPP: u32 = 10045;
@@ -217,6 +234,9 @@ pub struct Ws2State {
     modes: foldhash::HashMap<u64, SocketMode>,
     /// Per-socket `WSAEventSelect` association, keyed by handle.
     event_selections: foldhash::HashMap<u64, EventSelection>,
+    /// Stream connections in flight, keyed by handle. The socket itself stays
+    /// [`HostSocket::Unbound`] until its attempt settles.
+    connects: foldhash::HashMap<u64, Arc<ConnectAttempt>>,
     /// Bytes the socket's last `WSASend*`/`WSARecv*` moved, keyed by handle.
     /// That is what `WSAGetOverlappedResult` reports: the operations here
     /// complete synchronously, so the count has to be kept for the query that
@@ -249,8 +269,8 @@ struct NlaLookup {
 #[derive(Debug, Default)]
 struct SocketMode {
     /// Set by `ioctlsocket`/`WSAIoctl` with `FIONBIO` and, as on Windows, as a
-    /// side effect of `WSAEventSelect`. Only `connect` acts on it: the read and
-    /// write calls keep their synchronous contract.
+    /// side effect of `WSAEventSelect`. `connect` and the plain receives act on
+    /// it; `send` keeps its synchronous contract.
     nonblocking: bool,
     /// The Winsock code the last non-blocking `connect` left for
     /// `FD_CONNECT`/`getsockopt(SO_ERROR)` — `0` for a connection that
@@ -271,6 +291,8 @@ struct EventSelection {
     occurred: u32,
     /// `WSANETWORKEVENTS::iErrorCode`, indexed by `FD_*` bit.
     codes: [u32; FD_MAX_EVENTS],
+    /// The host side of the selection, once the socket has a host object.
+    watch: Option<SocketWatch>,
 }
 
 impl EventSelection {
@@ -281,6 +303,7 @@ impl EventSelection {
             mask,
             occurred: 0,
             codes: [0; FD_MAX_EVENTS],
+            watch: None,
         }
     }
 
@@ -311,6 +334,7 @@ impl Default for Ws2State {
             options: foldhash::HashMap::new(),
             modes: foldhash::HashMap::new(),
             event_selections: foldhash::HashMap::new(),
+            connects: foldhash::HashMap::new(),
             transfers: foldhash::HashMap::new(),
             next_handle: SOCKET_HANDLE_BASE,
             lookups: foldhash::HashMap::new(),
@@ -385,14 +409,17 @@ impl Ws2State {
     }
 
     /// Drop every trace of `handle`: the host object, a parked connection, a
-    /// parked datagram, its option record, its mode and event association, and
-    /// its last transfer count.
+    /// parked datagram, its option record, its mode and event association, its
+    /// connection attempt, and its last transfer count.
     fn remove_socket(&mut self, handle: u64) -> bool {
         self.pending_accepts.remove(&handle);
         self.pending_datagrams.remove(&handle);
         self.options.remove(&handle);
         self.modes.remove(&handle);
         self.event_selections.remove(&handle);
+        if let Some(attempt) = self.connects.remove(&handle) {
+            attempt.set_event(None);
+        }
         self.transfers.remove(&handle);
         self.sockets.remove(&handle).is_some()
     }
@@ -424,6 +451,9 @@ impl Ws2State {
     /// `WSAEventSelect` with an empty mask does.
     fn clear_event_selection(&mut self, handle: u64) {
         self.event_selections.remove(&handle);
+        if let Some(attempt) = self.connects.get(&handle) {
+            attempt.set_event(None);
+        }
         self.set_nonblocking(handle, false);
     }
 
@@ -444,6 +474,44 @@ impl Ws2State {
             .then_some(selection.event)
     }
 
+    /// Give `handle` the stream its attempt produced, or leave it unbound for
+    /// another try. Returns the Winsock code: 0 for a connection.
+    fn install_connect(&mut self, handle: u64, outcome: std::io::Result<TcpStream>) -> u32 {
+        match (outcome, self.sockets.get_mut(&handle)) {
+            (Ok(stream), Some(slot @ HostSocket::Unbound { .. })) => {
+                *slot = HostSocket::TcpStream(stream);
+                0
+            }
+            // A `bind` replaced the socket while the attempt ran.
+            (Ok(_), Some(_)) => WSAEINVAL,
+            (Ok(_), None) => WSAENOTSOCK,
+            (Err(e), _) => wsa_error_from_io(&e),
+        }
+    }
+
+    /// Settle every non-blocking attempt whose host connect ended, handing back
+    /// the `FD_CONNECT` events that still have to be signalled. A blocking one
+    /// is left for the `connect` call that waits for it.
+    fn settle_connects(&mut self) -> Vec<u64> {
+        let settled: Vec<_> = self
+            .connects
+            .iter()
+            .filter(|(_, attempt)| attempt.waiter.is_none())
+            .filter_map(|(handle, attempt)| Some((*handle, attempt.take_settled()?)))
+            .collect();
+        let mut events = Vec::new();
+        for (handle, attempt) in settled {
+            self.connects.remove(&handle);
+            let code = self.install_connect(handle, attempt.outcome);
+            if let Some(event) = self.record_connect_outcome(handle, code)
+                && !attempt.signaled
+            {
+                events.push(event);
+            }
+        }
+        events
+    }
+
     /// Take the pending `connect` outcome: `getsockopt(SO_ERROR)` clears it by
     /// reading it, so the second read sees nothing pending. The same attempt is
     /// also reported once through `FD_CONNECT`; the two records are separate
@@ -457,8 +525,39 @@ impl Ws2State {
     /// the event object that carries them.
     fn take_network_events(&mut self, handle: u64) -> Option<(u32, [u32; FD_MAX_EVENTS], u64)> {
         let selection = self.event_selections.get_mut(&handle)?;
-        let occurred = std::mem::take(&mut selection.occurred);
-        Some((occurred, selection.codes, selection.event))
+        let mut occurred = std::mem::take(&mut selection.occurred);
+        let mut codes = selection.codes;
+        if let Some(watch) = &selection.watch {
+            let watched = watch.take();
+            occurred |= watched.bits;
+            if let Some(slot) = codes.get_mut(FD_CLOSE_BIT) {
+                *slot = watched.close_code;
+            }
+        }
+        Some((occurred, codes, selection.event))
+    }
+
+    /// Re-enable the event the guest's `recv`/`accept` on `handle` consumed.
+    fn rearm_watch(&mut self, handle: u64) {
+        let parked = self
+            .pending_datagrams
+            .get(&handle)
+            .is_some_and(|queue| !queue.is_empty())
+            || self
+                .pending_accepts
+                .get(&handle)
+                .is_some_and(|queue| !queue.is_empty());
+        if let Some(watch) = self
+            .event_selections
+            .get(&handle)
+            .and_then(|selection| selection.watch.as_ref())
+        {
+            if parked {
+                watch.report_readable();
+            } else {
+                watch.rearm();
+            }
+        }
     }
 }
 
@@ -1191,7 +1290,83 @@ pub fn dispatch_ws2(
     ctx: &mut HandlerContext<'_>,
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
-    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
+    settle_connects(ctx.engine, ctx.state);
+    let socket = ctx.engine.read_rcx()?;
+    let result = crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name);
+    if ctx.state.ws2().event_selections.contains_key(&socket) {
+        // The call may have been the one that gave the socket its host object.
+        start_watch(ctx.state, socket);
+        if RE_ENABLING_CALLS
+            .iter()
+            .any(|call| name.eq_ignore_ascii_case(call))
+        {
+            ctx.state.ws2().rearm_watch(socket);
+        }
+    }
+    result
+}
+
+/// The calls after which Winsock reports `FD_READ` / `FD_ACCEPT` again.
+const RE_ENABLING_CALLS: [&str; 5] = ["recv", "recvfrom", "wsarecv", "wsarecvfrom", "accept"];
+
+/// Start the host watch behind `socket`'s `WSAEventSelect`, once the socket has
+/// a host object to watch.
+fn start_watch(state: &mut WinApiState, socket: u64) {
+    let winsock = state.ws2();
+    let Some((event, mask)) = winsock
+        .event_selections
+        .get(&socket)
+        .filter(|selection| selection.watch.is_none() && selection.mask & WATCHED_EVENTS != 0)
+        .map(|selection| (selection.event, selection.mask))
+    else {
+        return;
+    };
+    let (descriptor, listener) = match winsock.sockets.get(&socket) {
+        Some(HostSocket::TcpStream(stream)) => (stream.try_clone().map(OwnedFd::from), false),
+        Some(HostSocket::TcpListener(listener)) => (listener.try_clone().map(OwnedFd::from), true),
+        Some(HostSocket::Udp(datagram)) => (datagram.try_clone().map(OwnedFd::from), false),
+        Some(HostSocket::Unbound { .. }) | None => return,
+    };
+    let Some(object) = event_object(state, event) else {
+        return;
+    };
+    let pool_wake = crate::kernel32::os_floor::threadpool_waker(state);
+    let started =
+        descriptor.and_then(|fd| SocketWatch::start(fd, listener, mask, object, pool_wake));
+    match started {
+        Ok(watch) => {
+            if let Some(selection) = state.ws2().event_selections.get_mut(&socket) {
+                selection.watch = Some(watch);
+            }
+        }
+        Err(error) => tracing::warn!(socket, %error, "socket events cannot be watched"),
+    }
+}
+
+/// Publish the connection attempts that ended since the last Winsock call.
+fn settle_connects(engine: &mut dyn wie_cpu::CpuEngine, state: &mut WinApiState) {
+    if state.ws2().connects.is_empty() {
+        return;
+    }
+    for event in state.ws2().settle_connects() {
+        state.kernel.sync.signal_event(event);
+        // FD_CONNECT is the signal `base::win::ObjectWatcher` registers its
+        // callback on, so the callback has to be queued by this signal —
+        // not by whichever guest thread next happens to poll.
+        crate::kernel32::os_floor::poll_threadpool_for_signal(engine, state, event);
+    }
+    let selected: Vec<u64> = state.ws2().event_selections.keys().copied().collect();
+    for socket in selected {
+        start_watch(state, socket);
+    }
+}
+
+/// The kernel event object behind `handle`.
+fn event_object(state: &WinApiState, handle: u64) -> Option<Arc<crate::sync_obj::EventObject>> {
+    match state.kernel.sync.object(handle) {
+        Some(crate::sync_obj::KernelObject::Event(event)) => Some(Arc::clone(event)),
+        _ => None,
+    }
 }
 
 /// `int WSAStartup(WORD wVersionRequested, LPWSADATA lpWSAData)`
@@ -1395,6 +1570,7 @@ fn handle_accept(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let addrlen_va = engine.read_r8()?;
     let (value, err) = {
         let winsock = state.ws2();
+        let nonblocking = winsock.is_nonblocking(socket);
         match winsock.sockets.get_mut(&socket) {
             Some(HostSocket::TcpListener(listener)) => {
                 let pending = winsock
@@ -1416,7 +1592,12 @@ fn handle_accept(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
                         }
                         (handle, 0)
                     }
-                    None => match listener.accept() {
+                    // The mode is applied per call, as in [`stream_recv`]: a
+                    // blocking `accept` parks with the WinAPI lock held.
+                    None => match listener
+                        .set_nonblocking(nonblocking)
+                        .and_then(|()| listener.accept())
+                    {
                         Ok((stream, peer)) => {
                             let handle = winsock.insert_socket(HostSocket::TcpStream(stream));
                             write_guest_sockaddr(
@@ -1447,15 +1628,9 @@ fn handle_accept(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
 
 /// `int connect(SOCKET s, const struct sockaddr *name, int namelen)`
 ///
-/// Materialises the host stream, or — for a datagram socket — records the
-/// default peer that a later `send`/`recv` addresses. A refused loopback
-/// connect surfaces `WSAECONNREFUSED` through the last-error slot.
-///
-/// A non-blocking socket is the exception: Windows completes such an attempt
-/// through the socket's `FD_CONNECT` event and `SO_ERROR` instead of the return
-/// value, and MSDN is explicit that `connect` cannot report 0 there. WIE settles
-/// the host connection in the call either way, so it records that outcome and
-/// answers `WSAEWOULDBLOCK` — the same two-step completion, observed at once.
+/// Starts the host connection of a stream socket ([`connect_stream`]), or — for
+/// a datagram socket — records the default peer that a later `send`/`recv`
+/// addresses.
 fn handle_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -1466,30 +1641,14 @@ fn handle_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
         return finish_wsa_error(engine, state, WSAEINVAL);
     };
     let guest_addr = addr.to_socket_addr();
-    let nonblocking = state.ws2().is_nonblocking(socket);
-    // The code a non-blocking attempt defers: 0 for a completed connection.
-    let mut settled = None;
     let (value, err) = {
         let winsock = state.ws2();
         match winsock.sockets.get_mut(&socket) {
             Some(slot) => match slot {
                 HostSocket::Unbound { kind, family } => match kind {
                     SocketKind::Stream => {
-                        let outcome = match TcpStream::connect(guest_addr) {
-                            Ok(stream) => {
-                                *slot = HostSocket::TcpStream(stream);
-                                0
-                            }
-                            Err(e) => wsa_error_from_io(&e),
-                        };
-                        if nonblocking {
-                            settled = Some(outcome);
-                            (SOCKET_ERROR, WSAEWOULDBLOCK)
-                        } else if outcome == 0 {
-                            (0, 0)
-                        } else {
-                            (SOCKET_ERROR, outcome)
-                        }
+                        let code = connect_stream(state, socket, guest_addr)?;
+                        (if code == 0 { 0 } else { SOCKET_ERROR }, code)
                     }
                     SocketKind::Dgram => {
                         let create = UdpSocket::bind(HostSocket::wildcard(*family))
@@ -1519,19 +1678,64 @@ fn handle_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
             None => (SOCKET_ERROR, WSAENOTSOCK),
         }
     };
-    if let Some(outcome) = settled {
-        if let Some(event) = state.ws2().record_connect_outcome(socket, outcome) {
-            state.kernel.sync.signal_event(event);
-            // FD_CONNECT is the signal `base::win::ObjectWatcher` registers its
-            // callback on, so the callback has to be queued by this signal —
-            // not by whichever guest thread next happens to poll.
-            crate::kernel32::os_floor::poll_threadpool_for_signal(engine, state, event);
-        }
-    }
     if err != 0 {
         return finish_wsa_error(engine, state, err);
     }
     finish(engine, value)
+}
+
+/// Connect the unbound stream `socket` to `peer`, returning the Winsock code.
+///
+/// A blocking call parks its thread until the attempt settles and comes back
+/// here for the outcome; a refused loopback connect surfaces as
+/// `WSAECONNREFUSED`. A non-blocking one answers `WSAEWOULDBLOCK` at once: MSDN
+/// is explicit that `connect` cannot report 0 there, and [`settle_connects`]
+/// publishes the outcome.
+fn connect_stream(state: &mut WinApiState, socket: u64, peer: SocketAddr) -> Result<u32> {
+    let tid = state.current_tid();
+    let attempt = match state.ws2().connects.get(&socket).map(Arc::clone) {
+        Some(attempt) if attempt.waiter == Some(tid) => attempt,
+        Some(_) => return Ok(WSAEALREADY),
+        None => {
+            let nonblocking = state.ws2().is_nonblocking(socket);
+            let selected = state
+                .ws2()
+                .event_selections
+                .get(&socket)
+                .filter(|selection| selection.mask & (1 << FD_CONNECT_BIT) != 0)
+                .map(|selection| selection.event);
+            let event = selected.and_then(|event| event_object(state, event));
+            let waiter = (!nonblocking).then_some(tid);
+            let started = ConnectAttempt::start(waiter, event, move || TcpStream::connect(peer));
+            let attempt = match started {
+                Ok(attempt) => attempt,
+                Err(e) => return Ok(wsa_error_from_io(&e)),
+            };
+            state.ws2().connects.insert(socket, Arc::clone(&attempt));
+            if nonblocking {
+                return Ok(WSAEWOULDBLOCK);
+            }
+            attempt
+        }
+    };
+    // Sampled before the outcome is looked at, so a wake in between is seen.
+    let observed = attempt.wake.observe();
+    if let Some(settled) = attempt.take_settled() {
+        state.ws2().connects.remove(&socket);
+        return Ok(state.ws2().install_connect(socket, settled.outcome));
+    }
+    state.pthread().parks.insert(
+        tid,
+        crate::pthread::PtPark {
+            queue: Arc::clone(&attempt.wake),
+            observed,
+            slice: CONNECT_PARK_SLICE,
+        },
+    );
+    Err(crate::WinApiControlSignal::HostPark {
+        reason: crate::HostParkReason::PthreadWait,
+    }
+    .into())
 }
 
 /// Read the guest buffer of a `send`-family call.
@@ -2017,8 +2221,8 @@ fn handle_setsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
     let socket = engine.read_rcx()?;
     let level = i32::try_from(low_u32(engine.read_rdx()?, "setsockopt level")?)
         .context("setsockopt level")?;
-    let optname =
-        i32::try_from(low_u32(engine.read_r8()?, "setsockopt optname")?).context("optname")?;
+    // Signed: `SO_EXCLUSIVEADDRUSE` is -5.
+    let optname = low_u32(engine.read_r8()?, "setsockopt optname")?.cast_signed();
     let optval_va = engine.read_r9()?;
     let optlen = low_u32(arg(engine, 4)?, "setsockopt optlen")?;
     let optlen_usize = usize::try_from(optlen).context("optlen does not fit usize")?;
@@ -2067,8 +2271,7 @@ fn handle_getsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
     let socket = engine.read_rcx()?;
     let level = i32::try_from(low_u32(engine.read_rdx()?, "getsockopt level")?)
         .context("getsockopt level")?;
-    let optname =
-        i32::try_from(low_u32(engine.read_r8()?, "getsockopt optname")?).context("optname")?;
+    let optname = low_u32(engine.read_r8()?, "getsockopt optname")?.cast_signed();
     let optval_va = engine.read_r9()?;
     let optlen_va = arg(engine, 4)?;
     if optlen_va == 0 {
@@ -2221,6 +2424,7 @@ fn handle_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
 
     let mut period = SELECT_POLL_PERIOD;
     let (ready_reads, ready_writes) = loop {
+        settle_connects(engine, state);
         let (read_ready, write_ready) = {
             let winsock = state.ws2();
             (
@@ -2313,6 +2517,7 @@ fn handle_wsa_poll(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
 
     let mut period = SELECT_POLL_PERIOD;
     let revents = loop {
+        settle_connects(engine, state);
         let observed = {
             let winsock = state.ws2();
             entries
@@ -3878,10 +4083,8 @@ fn handle_wsa_reset_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 /// `WSAEWOULDBLOCK`. An empty `lNetworkEvents` clears the association and
 /// restores blocking mode, the documented way to undo the call.
 ///
-/// `FD_CONNECT` is the one selected event this lane reports: the accept path
-/// instead satisfies the guest's blocking `accept` call, and the read/write
-/// events would have nothing to wait on while `recv`/`send` complete
-/// synchronously.
+/// `FD_CONNECT` comes from the settled `connect`; `FD_READ`, `FD_WRITE`,
+/// `FD_ACCEPT` and `FD_CLOSE` come from the host socket ([`watch`]).
 fn handle_wsa_event_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -3896,13 +4099,16 @@ fn handle_wsa_event_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         state.process.last_error = 0;
         return finish(engine, 0);
     }
-    if !matches!(
-        state.kernel.sync.object(event),
-        Some(crate::sync_obj::KernelObject::Event(_))
-    ) {
+    let Some(object) = event_object(state, event) else {
         return finish_wsa_error(engine, state, WSAENOTSOCK);
-    }
+    };
     state.ws2().select_events(socket, event, mask);
+    if let Some(attempt) = state.ws2().connects.get(&socket) {
+        attempt.set_event((mask & (1 << FD_CONNECT_BIT) != 0).then_some(object));
+    }
+    // An attempt that settled just before it learned of the event did not
+    // signal it, and the guest may not call Winsock again before it is.
+    settle_connects(engine, state);
     state.process.last_error = 0;
     finish(engine, 0)
 }
@@ -3913,9 +4119,6 @@ fn handle_wsa_event_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 /// Hands back the events that occurred since the previous call — `FD_CONNECT`
 /// with the settled `connect` outcome in `iErrorCode[FD_CONNECT_BIT]` — and
 /// resets the event, which is what Windows does as part of the enumeration.
-/// Both are one step here because the attempt settled inside the `connect` call
-/// rather than on a separate thread: the guest sees the same pair of values it
-/// would read from a real completion, just without the wait in between.
 fn handle_wsa_enum_network_events(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -3927,7 +4130,12 @@ fn handle_wsa_enum_network_events(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     if events_va == 0 {
         return finish_wsa_error(engine, state, WSAEFAULT);
     }
-    let Some((occurred, codes, associated_event)) = state.ws2().take_network_events(socket) else {
+    let Some(associated_event) = state
+        .ws2()
+        .event_selections
+        .get(&socket)
+        .map(|selection| selection.event)
+    else {
         // No event association: Windows fails here rather than inventing one.
         return finish_wsa_error(engine, state, WSAEINVAL);
     };
@@ -3941,6 +4149,11 @@ fn handle_wsa_enum_network_events(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     if let Some(crate::sync_obj::KernelObject::Event(event)) = state.kernel.sync.object(to_reset) {
         event.reset();
     }
+    // Taken after the reset: an event that lands in between signals again
+    // instead of being cleared unseen.
+    let Some((occurred, codes, _)) = state.ws2().take_network_events(socket) else {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    };
     let mut blob = Vec::with_capacity(usize::try_from(WSANETWORKEVENTS_SIZE).unwrap_or(0));
     blob.extend_from_slice(&occurred.to_le_bytes());
     for code in codes {
@@ -4127,13 +4340,68 @@ mod tests {
     /// Second scratch address (a second `sockaddr`, or a length cell).
     const SCRATCH_ALT: u64 = 0x8_2000;
 
-    /// Dispatch one `WS2_32.dll` export through the real table.
+    /// Dispatch one `WS2_32.dll` export through the real table, re-entering a
+    /// call that parked as the runtime does.
     fn dispatch(engine: &mut IcedCpu, state: &mut WinApiState, name: &str) -> u64 {
+        loop {
+            match dispatch_once(engine, state, name) {
+                Ok(value) => return value,
+                Err(error) => assert!(parked(&error), "dispatch must succeed: {error:#}"),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// One pass through the handler, parks included.
+    fn dispatch_once(
+        engine: &mut IcedCpu,
+        state: &mut WinApiState,
+        name: &str,
+    ) -> anyhow::Result<u64> {
         let mut ctx = HandlerContext::new(engine, crate::test_support::test_environment(), state);
-        crate::ws2_32::dispatch_ws2(&mut ctx, name)
-            .expect("dispatch must succeed")
+        Ok(crate::ws2_32::dispatch_ws2(&mut ctx, name)?
             .expect("export must be implemented")
-            .return_value
+            .return_value)
+    }
+
+    /// Whether a handler asked the runtime to park its thread.
+    fn parked(error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref::<crate::WinApiControlSignal>(),
+            Some(crate::WinApiControlSignal::HostPark { .. })
+        )
+    }
+
+    /// Wait, bounded, for something a connection thread does on its own.
+    fn eventually(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        false
+    }
+
+    /// Put a connection attempt on `socket` that lasts until the returned
+    /// sender is used, then connects to `port`.
+    fn held_connect(
+        state: &mut WinApiState,
+        socket: u64,
+        waiter: Option<u32>,
+        event: Option<u64>,
+        port: u16,
+    ) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let event = event.and_then(|handle| event_object(state, handle));
+        let attempt = ConnectAttempt::start(waiter, event, move || {
+            let _released = held.recv();
+            TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        })
+        .expect("connection thread");
+        state.ws2().connects.insert(socket, attempt);
+        release
     }
 
     /// Set the four register arguments for the next dispatch.
@@ -4573,13 +4841,21 @@ mod tests {
 
     // --- socket options ---
 
-    /// `setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, SCRATCH, 4)` with `1` in
-    /// the value slot.
-    fn set_reuseaddr(engine: &mut IcedCpu, state: &mut WinApiState, socket: u64) -> u64 {
+    /// `SO_REUSEADDR` and its complement `SO_EXCLUSIVEADDRUSE`, a negative `int`.
+    const ADDRESS_OPTIONS: [i32; 2] = [0x0004, !0x0004];
+
+    /// `setsockopt(socket, SOL_SOCKET, option, SCRATCH, 4)` with `1` in the
+    /// value slot.
+    fn set_flag(engine: &mut IcedCpu, state: &mut WinApiState, socket: u64, option: i32) -> u64 {
         drop(write_u32(engine, SCRATCH, 1));
         write_args(
             engine,
-            [socket, u64::from(SOL_SOCKET as u32), 0x0004, SCRATCH],
+            [
+                socket,
+                u64::from(SOL_SOCKET as u32),
+                u64::from(option as u32),
+                SCRATCH,
+            ],
         );
         write_stack_args(engine, &[4]);
         dispatch(engine, state, "setsockopt")
@@ -4589,27 +4865,34 @@ mod tests {
     fn test_setsockopt_round_trips_through_getsockopt() {
         let mut engine = test_engine();
         let mut state = test_state();
-        let handle = new_socket(&mut engine, &mut state, 2, 1);
-        assert_eq!(set_reuseaddr(&mut engine, &mut state, handle), 0);
+        for option in ADDRESS_OPTIONS {
+            let handle = new_socket(&mut engine, &mut state, 2, 1);
+            assert_eq!(set_flag(&mut engine, &mut state, handle, option), 0);
 
-        drop(write_u32(&mut engine, SCRATCH_ALT, 4));
-        drop(write_u32(&mut engine, SCRATCH, 0));
-        write_args(
-            &mut engine,
-            [handle, u64::from(SOL_SOCKET as u32), 0x0004, SCRATCH],
-        );
-        write_stack_args(&mut engine, &[SCRATCH_ALT]);
-        assert_eq!(dispatch(&mut engine, &mut state, "getsockopt"), 0);
-        assert_eq!(
-            read_u32(&mut engine, SCRATCH).expect("option value"),
-            1,
-            "getsockopt must report what setsockopt stored"
-        );
-        assert_eq!(
-            read_u32(&mut engine, SCRATCH_ALT).expect("option length"),
-            4,
-            "the reported length is the stored value's"
-        );
+            drop(write_u32(&mut engine, SCRATCH_ALT, 4));
+            drop(write_u32(&mut engine, SCRATCH, 0));
+            write_args(
+                &mut engine,
+                [
+                    handle,
+                    u64::from(SOL_SOCKET as u32),
+                    u64::from(option as u32),
+                    SCRATCH,
+                ],
+            );
+            write_stack_args(&mut engine, &[SCRATCH_ALT]);
+            assert_eq!(dispatch(&mut engine, &mut state, "getsockopt"), 0);
+            assert_eq!(
+                read_u32(&mut engine, SCRATCH).expect("option value"),
+                1,
+                "getsockopt must report what setsockopt stored"
+            );
+            assert_eq!(
+                read_u32(&mut engine, SCRATCH_ALT).expect("option length"),
+                4,
+                "the reported length is the stored value's"
+            );
+        }
     }
 
     #[test]
@@ -4841,8 +5124,8 @@ mod tests {
         );
         assert_eq!(state.process.last_error, WSAEWOULDBLOCK);
         assert!(
-            event_signaled(&state, event),
-            "FD_CONNECT signals the associated event"
+            eventually(|| event_signaled(&state, event)),
+            "FD_CONNECT signals the associated event with no further call"
         );
 
         assert_eq!(
@@ -4876,6 +5159,82 @@ mod tests {
         );
     }
 
+    /// The mode is set before `bind` makes the host socket, as Chromium does.
+    #[test]
+    fn test_accept_does_not_wait_on_a_nonblocking_listener() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let handle = new_socket(&mut engine, &mut state, 2, 1);
+        let event = new_event(&mut engine, &mut state);
+        write_args(&mut engine, [handle, event, 1 << FD_ACCEPT_BIT, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "wsaeventselect"), 0);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("host listener");
+        let address = listener.local_addr().expect("listener address");
+        drop(
+            state
+                .ws2()
+                .sockets
+                .insert(handle, HostSocket::TcpListener(listener)),
+        );
+        write_args(&mut engine, [handle, 0, 0, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "accept"), INVALID_SOCKET);
+        assert_eq!(state.process.last_error, WSAEWOULDBLOCK);
+
+        let _peer = TcpStream::connect(address).expect("host connect");
+        write_args(&mut engine, [handle, 0, 0, 0]);
+        assert_ne!(dispatch(&mut engine, &mut state, "accept"), INVALID_SOCKET);
+    }
+
+    #[test]
+    fn test_selected_events_follow_the_host_socket() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("host listener");
+        let address = listener.local_addr().expect("listener address");
+        let stream = TcpStream::connect(address).expect("host connect");
+        let (mut peer, _) = listener.accept().expect("host accept");
+        let client = state.ws2().insert_socket(HostSocket::TcpStream(stream));
+        let event = new_event(&mut engine, &mut state);
+        let (fd_read, fd_close) = (1_u64 << FD_READ_BIT, 1_u64 << FD_CLOSE_BIT);
+
+        write_args(&mut engine, [client, event, fd_read | fd_close, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "wsaeventselect"), 0);
+        write_args(&mut engine, [client, SCRATCH, 4, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "recv"), SOCKET_ERROR);
+        assert_eq!(state.process.last_error, WSAEWOULDBLOCK);
+        assert!(!event_signaled(&state, event), "nothing has arrived yet");
+
+        peer.write_all(b"data").expect("host write");
+        assert!(
+            eventually(|| event_signaled(&state, event)),
+            "arriving data signals the event with no Winsock call"
+        );
+        assert_eq!(
+            enum_network_events(&mut engine, &mut state, client, event),
+            fd_read
+        );
+
+        write_args(&mut engine, [client, SCRATCH, 2, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "recv"), 2);
+        assert!(
+            eventually(|| event_signaled(&state, event)),
+            "a recv that leaves data behind reports FD_READ again"
+        );
+        write_args(&mut engine, [client, SCRATCH, 4, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "recv"), 2);
+        let _read = enum_network_events(&mut engine, &mut state, client, event);
+
+        drop(peer);
+        assert!(
+            eventually(|| event_signaled(&state, event)),
+            "the peer closing signals the event"
+        );
+        assert_ne!(
+            enum_network_events(&mut engine, &mut state, client, event) & fd_close,
+            0
+        );
+    }
+
     #[test]
     fn test_non_blocking_connect_refusal_arrives_through_fd_connect() {
         let mut engine = test_engine();
@@ -4896,6 +5255,7 @@ mod tests {
             "a refused attempt is pending first, not a failure of the call"
         );
         assert_eq!(state.process.last_error, WSAEWOULDBLOCK);
+        assert!(eventually(|| event_signaled(&state, event)));
         assert_eq!(
             enum_network_events(&mut engine, &mut state, client, event),
             u64::from(0x10_u32)
@@ -4946,10 +5306,100 @@ mod tests {
             state.process.last_error, WSAEWOULDBLOCK,
             "the non-blocking flag alone defers the connect"
         );
+        assert!(
+            eventually(|| {
+                settle_connects(&mut engine, &mut state);
+                state.ws2().connects.is_empty()
+            }),
+            "the attempt settles with no event to signal"
+        );
         assert_eq!(
             socket_error(&mut engine, &mut state, client),
             0,
-            "and the settled outcome waits in SO_ERROR with no event to signal"
+            "and its outcome waits in SO_ERROR"
+        );
+    }
+
+    #[test]
+    fn test_a_blocking_connect_parks_instead_of_holding_the_process() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (_listener, port) = loopback_listener(&mut engine, &mut state);
+        let client = new_socket(&mut engine, &mut state, 2, 1);
+        let tid = state.current_tid();
+        let release = held_connect(&mut state, client, Some(tid), None, port);
+
+        write_sockaddr_in(&mut engine, SCRATCH, port, [127, 0, 0, 1]);
+        write_args(&mut engine, [client, SCRATCH, SOCKADDR_IN_SIZE, 0]);
+        let error = dispatch_once(&mut engine, &mut state, "connect")
+            .expect_err("the host has not answered yet");
+        assert!(parked(&error), "the thread waits outside the handler");
+        assert!(state.pthread().parks.contains_key(&tid));
+
+        release.send(()).expect("the attempt is still held");
+        write_args(&mut engine, [client, SCRATCH, SOCKADDR_IN_SIZE, 0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "connect"),
+            0,
+            "the re-entered call reports its own connection"
+        );
+        assert_eq!(
+            connect_loopback(&mut engine, &mut state, client, port),
+            SOCKET_ERROR
+        );
+        assert_eq!(state.process.last_error, WSAEISCONN);
+    }
+
+    #[test]
+    fn test_a_pending_connect_reports_nothing_until_it_settles() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (_listener, port) = loopback_listener(&mut engine, &mut state);
+        let event = new_event(&mut engine, &mut state);
+        let client = new_socket(&mut engine, &mut state, 2, 1);
+        write_args(&mut engine, [client, event, 0x10, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "wsaeventselect"), 0);
+        let release = held_connect(&mut state, client, None, Some(event), port);
+
+        assert_eq!(
+            connect_loopback(&mut engine, &mut state, client, port),
+            SOCKET_ERROR
+        );
+        assert_eq!(state.process.last_error, WSAEALREADY);
+        assert_eq!(
+            enum_network_events(&mut engine, &mut state, client, event),
+            0
+        );
+
+        release.send(()).expect("the attempt is still held");
+        assert!(eventually(|| event_signaled(&state, event)));
+        assert_eq!(
+            enum_network_events(&mut engine, &mut state, client, event),
+            u64::from(0x10_u32)
+        );
+        assert!(
+            !event_signaled(&state, event),
+            "one attempt signals once, or the guest enumerates an empty record"
+        );
+    }
+
+    #[test]
+    fn test_a_closed_socket_drops_its_pending_connect() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (_listener, port) = loopback_listener(&mut engine, &mut state);
+        let event = new_event(&mut engine, &mut state);
+        let client = new_socket(&mut engine, &mut state, 2, 1);
+        let release = held_connect(&mut state, client, None, Some(event), port);
+        let attempt = Arc::clone(state.ws2().connects.get(&client).expect("attempt"));
+
+        write_args(&mut engine, [client, 0, 0, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "closesocket"), 0);
+        release.send(()).expect("the attempt is still held");
+        assert!(eventually(|| attempt.take_settled().is_some()));
+        assert!(
+            !event_signaled(&state, event),
+            "the guest may have given the event to another socket"
         );
     }
 
@@ -5405,7 +5855,7 @@ mod tests {
         let mut engine = test_engine();
         let mut state = test_state();
         let handle = bind_udp_loopback(&mut engine, &mut state);
-        assert_eq!(set_reuseaddr(&mut engine, &mut state, handle), 0);
+        assert_eq!(set_flag(&mut engine, &mut state, handle, 0x0004), 0);
         drop(engine.write_rcx(handle));
         assert_eq!(dispatch(&mut engine, &mut state, "closesocket"), 0);
         // A second close reports the handle as unknown.

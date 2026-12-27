@@ -6,15 +6,16 @@
 
 use foldhash::HashMap;
 use foldhash::HashMapExt;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use wie_cpu::ThreadContext;
 
 use crate::state::handle_newtype;
-use crate::wake::{ThreadInbox, WaiterRegistry, Wake};
+use crate::wake::{ThreadInbox, WaiterRegistry, Wake, WakeHub};
 
 /// `STILL_ACTIVE` — thread has not terminated (`GetExitCodeThread`).
 pub const STILL_ACTIVE: u32 = 259;
@@ -35,6 +36,23 @@ pub(crate) const FIRST_CHILD_PID: u32 = 0x1235;
 /// names, `OpenProcess(pid)` against a sibling). One counter for the process
 /// keeps every pid in a run distinct.
 static NEXT_CHILD_PID: AtomicU32 = AtomicU32::new(FIRST_CHILD_PID);
+
+/// pid → the one object of every process that runs in this emulator.
+///
+/// `OpenProcess` names any process of the machine, not only the caller's own
+/// children: VS Code's file watcher and extension host probe the process that
+/// asked for them, which is a sibling, and end themselves when the probe fails.
+/// `Weak`, so a pid leaves the namespace with the process and its last handle.
+static PROCESSES: Mutex<BTreeMap<u32, Weak<ProcessObject>>> = Mutex::new(BTreeMap::new());
+
+/// The object of the running guest process `pid`, whichever session owns it.
+fn running_process(pid: u32) -> Option<Arc<ProcessObject>> {
+    PROCESSES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&pid)?
+        .upgrade()
+}
 
 // ── Directory change notifications (FindFirstChangeNotification* / ReadDirectoryChangesW) ──
 
@@ -109,6 +127,8 @@ pub struct SyncState {
     /// wake a parked peer: reaching the table through `shared_winapi` would put
     /// every release behind the one mutex the read-modify-write no longer needs.
     pub cs_waiters: SrwWaitersHandle,
+    /// The guest lock each blocked thread (keyed by TID) is waiting for.
+    pub(crate) lock_waits: HashMap<u32, LockWait>,
     /// Condition-variable wait queues keyed by guest `CONDITION_VARIABLE*` VA.
     pub cv_waiters: HashMap<u64, Arc<CvWaitQueue>>,
     /// Per-thread pending condition-variable re-entry state (keyed by TID).
@@ -121,6 +141,9 @@ pub struct SyncState {
     pub stacks: crate::kernel32::stack_alloc::StackArena,
     /// Threads waiting to be spawned by the session after `CreateThread`.
     pub pending_spawns: Vec<PendingSpawn>,
+    /// Whether [`Self::pending_spawns`] holds any, readable without the state
+    /// lock. Set by [`Self::queue_spawn`], cleared by [`Self::take_pending_spawns`].
+    pub(crate) spawns_waiting: Arc<AtomicBool>,
     /// `CREATE_SUSPENDED` threads awaiting `ResumeThread` (keyed by handle).
     pub(crate) suspended_spawns: HashMap<u64, PendingSpawn>,
     /// Pending `WaitForMultipleObjects` args, keyed by guest TID of the waiter.
@@ -142,6 +165,9 @@ pub struct SyncState {
     pub watch_handles: HashMap<u64, Arc<DirectoryWatchObject>>,
     /// Process is dying (`ExitProcess`); workers should stop.
     pub process_dying: bool,
+    /// The object other processes know this one by; `None` in a bare state no
+    /// session runs.
+    own_process: Option<Arc<ProcessObject>>,
     /// The thread running the process exit, and when it claimed it. Every
     /// other thread stops before its next quantum or API call.
     pub(crate) exit_owner: Option<(u32, Instant)>,
@@ -171,6 +197,16 @@ pub struct SyncState {
     /// through poll quanta. Cloned out as an [`Arc`] so producers never need
     /// the big WinAPI mutex.
     pub wake_hub: crate::wake::WakeHub,
+}
+
+/// One thread's wait for a critical section or SRW lock, across the park and
+/// re-entry cycles it is made of.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LockWait {
+    pub(crate) lock_va: u64,
+    pub(crate) since: Instant,
+    /// The long-wait warning went out.
+    pub(crate) reported: bool,
 }
 
 /// One table registered by `RtlAddFunctionTable`.
@@ -224,16 +260,19 @@ impl SyncState {
             objects: HashMap::new(),
             thread_cpu: HashMap::new(),
             cs_waiters: SrwWaitersHandle::default(),
+            lock_waits: HashMap::new(),
             cv_waiters: HashMap::new(),
             cv_pending: HashMap::new(),
             stacks: crate::kernel32::stack_alloc::StackArena::default(),
             pending_spawns: Vec::new(),
+            spawns_waiting: Arc::default(),
             suspended_spawns: HashMap::new(),
             multi_wait: HashMap::new(),
             msg_wait: HashMap::new(),
             waitable_timers: HashMap::new(),
             watch_handles: HashMap::new(),
             process_dying: false,
+            own_process: None,
             exit_owner: None,
             exit_code: None,
             guest_running: Arc::new(AtomicUsize::new(0)),
@@ -421,15 +460,7 @@ impl SyncState {
     ) -> (u64, Arc<ProcessObject>) {
         let handle = self.alloc_handle();
         let handle_u64 = handle.as_u64();
-        let object = Arc::new(ProcessObject {
-            handle: handle_u64,
-            pid,
-            exit_code: std::sync::atomic::AtomicU32::new(STILL_ACTIVE),
-            finished: Mutex::new(false),
-            finished_cv: Condvar::new(),
-            waiters: WaiterRegistry::default(),
-            start_gate: gate,
-        });
+        let object = Arc::new(ProcessObject::new(handle_u64, pid, gate));
         self.process_by_pid.insert(pid, handle_u64);
         self.objects
             .insert(handle, KernelObject::Process(Arc::clone(&object)));
@@ -533,7 +564,26 @@ impl SyncState {
         self.process_by_pid.get(&pid).copied()
     }
 
-    /// Open a SECOND handle to the child process `pid` (`OpenProcess`).
+    /// Make `process` the object every other process opens this one by, and
+    /// the channel a `TerminateProcess` from outside arrives on.
+    pub fn attach_own_process(&mut self, process: Arc<ProcessObject>) {
+        // The first attach wins; a session only ever has one.
+        process
+            .session
+            .get_or_init(|| (self.wake_hub.clone(), self.stop_signal.clone()));
+        let mut processes = PROCESSES.lock().unwrap_or_else(PoisonError::into_inner);
+        processes.retain(|_, known| known.strong_count() > 0);
+        processes.insert(process.pid, Arc::downgrade(&process));
+        self.own_process = Some(process);
+    }
+
+    /// The exit code another process gave this one with `TerminateProcess`.
+    #[must_use]
+    pub fn killed_with(&self) -> Option<u32> {
+        self.own_process.as_ref()?.kill_code.get().copied()
+    }
+
+    /// Open a SECOND handle to the process `pid` (`OpenProcess`).
     ///
     /// Distinct from [`Self::pid_to_handle`], which names the creator's handle:
     /// Windows gives every opener its own handle to the same process object, so
@@ -541,7 +591,9 @@ impl SyncState {
     /// it can still read, and the pid) intact. Returning the creator's value
     /// instead made one close destroy the other side's handle.
     pub fn open_process(&mut self, pid: u32) -> Option<u64> {
-        let existing = self.pid_to_handle(pid)?;
+        let Some(existing) = self.pid_to_handle(pid) else {
+            return Some(self.register_process_object(running_process(pid)?));
+        };
         let object = match self.objects.get(&KernelHandle::from(existing))? {
             KernelObject::Process(process) => Arc::clone(process),
             KernelObject::Thread(_)
@@ -633,10 +685,11 @@ impl SyncState {
         self.exit_code.get_or_insert(code);
     }
 
-    /// The exit code a worker passed to `ExitProcess`, if one did.
+    /// The exit code a worker passed to `ExitProcess`, or another process to
+    /// `TerminateProcess`, if one did.
     #[must_use]
     pub fn exit_code(&self) -> Option<u32> {
-        self.exit_code
+        self.exit_code.or_else(|| self.killed_with())
     }
 
     /// Counter of threads inside a guest quantum.
@@ -672,8 +725,10 @@ impl SyncState {
     /// that can hold one.
     ///
     /// File mappings hold no waiters; a directory watch is deactivated rather
-    /// than signalled; thread and process objects are finished so a parked
-    /// `WaitForSingleObject` returns instead of outliving the teardown.
+    /// than signalled; thread objects are finished so a parked
+    /// `WaitForSingleObject` returns instead of outliving the teardown. A
+    /// process object belongs to another process, which outlives this one: its
+    /// waiters are only woken, to notice that they are dying.
     pub fn wake_all_waiters(&mut self) {
         self.cs_waiters.notify_all();
         for queue in self.cv_waiters.values() {
@@ -691,9 +746,11 @@ impl SyncState {
                 KernelObject::FileMapping(_) => {}
                 KernelObject::DirectoryWatch(watch) => watch.deactivate(),
                 KernelObject::Process(process) => {
-                    if !process.is_finished() {
+                    // Nobody is left to resume a child that never started.
+                    if process.start_gate.abort(1) {
                         process.finish(1);
                     }
+                    process.waiters.wake_all(Wake::Shutdown);
                 }
             }
         }
@@ -805,12 +862,20 @@ impl SyncState {
 
     /// Take the spawns queued by `CreateThread` since the last call.
     pub fn take_pending_spawns(&mut self) -> Vec<PendingSpawn> {
+        self.spawns_waiting.store(false, Ordering::Release);
         std::mem::take(&mut self.pending_spawns)
     }
 
     /// Queue one `CreateThread` spawn for the session to start.
     pub fn queue_spawn(&mut self, spawn: PendingSpawn) {
         self.pending_spawns.push(spawn);
+        self.spawns_waiting.store(true, Ordering::Release);
+    }
+
+    /// Whether a spawn is queued, for a session that does not hold the lock.
+    #[must_use]
+    pub fn spawns_waiting(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.spawns_waiting)
     }
 
     /// The saved CPU context for `tid`, while it is not running on the engine.
@@ -966,16 +1031,19 @@ impl StartGate {
     }
 
     /// The process this gate belongs to ended: a thread still waiting here must
-    /// never run. A thread that already started is unaffected (its gate is open,
-    /// and `TerminateProcess` has never pre-empted a running child in WIE).
-    pub fn abort(&self, code: u32) {
-        {
+    /// never run. A thread that already started is unaffected (its gate is
+    /// open). Returns whether the gate was still closed.
+    pub fn abort(&self, code: u32) -> bool {
+        let closed = {
             let mut state = self.lock();
-            if state.suspend_count > 0 && state.abort_code.is_none() {
+            let closed = state.suspend_count > 0;
+            if closed && state.abort_code.is_none() {
                 state.abort_code = Some(code);
             }
-        }
+            closed
+        };
         self.cv.notify_all();
+        closed
     }
 
     /// The current kernel suspend count.
@@ -1148,9 +1216,50 @@ pub struct ProcessObject {
     /// what `TerminateProcess` on this handle calls — aborts a gate that is
     /// still closed, so the child never runs.
     pub start_gate: Arc<StartGate>,
+    /// Exit code of a `TerminateProcess` from outside; the first one counts.
+    pub kill_code: OnceLock<u32>,
+    /// How to reach the session that runs this process: its parked threads and
+    /// its engines. Empty until the session is built.
+    pub session: OnceLock<(WakeHub, wie_cpu::StopSignal)>,
 }
 
 impl ProcessObject {
+    /// An object for the running process `pid`, whose primary thread starts
+    /// through `start_gate`.
+    #[must_use]
+    pub fn new(handle: u64, pid: u32, start_gate: Arc<StartGate>) -> Self {
+        Self {
+            handle,
+            pid,
+            exit_code: std::sync::atomic::AtomicU32::new(STILL_ACTIVE),
+            finished: Mutex::new(false),
+            finished_cv: Condvar::new(),
+            waiters: WaiterRegistry::default(),
+            start_gate,
+            kill_code: OnceLock::new(),
+            session: OnceLock::new(),
+        }
+    }
+
+    /// `TerminateProcess` from another process.
+    ///
+    /// A running process is asked to stop and becomes signaled once it has, as
+    /// on Windows, where the call only starts the termination. One that never
+    /// started, or that no session runs, is over at once.
+    pub fn terminate(&self, code: u32) {
+        let never_started = self.start_gate.abort(code);
+        match self.session.get() {
+            Some((wake_hub, stop_signal)) if !never_started => {
+                if self.kill_code.set(code).is_ok() {
+                    tracing::info!(target: "wiegui", pid = self.pid, code, "terminated by another process");
+                    stop_signal.request();
+                    wake_hub.broadcast(Wake::Shutdown);
+                }
+            }
+            _ => self.finish(code),
+        }
+    }
+
     /// Mark finished with `code` and wake waiters.
     ///
     /// A child that had not started yet must not start: the gate carries the
@@ -1778,13 +1887,15 @@ impl CvWaitQueue {
     }
 
     /// Block outside the WinAPI lock until woken by `Wake[All]ConditionVariable`,
-    /// `timeout_ms` elapses, or `poll_dying()` returns `true`.
+    /// `timeout_ms` elapses, or `poll_dying()` returns `true`; it is asked at
+    /// least every `slice`.
     ///
     /// Returns `true` if woken by a signal, `false` on timeout or teardown.
     pub fn wait(
         &self,
         observed_gen: u64,
         timeout_ms: u32,
+        slice: Duration,
         mut poll_dying: impl FnMut() -> bool,
     ) -> bool {
         let deadline = (timeout_ms != INFINITE)
@@ -1808,7 +1919,7 @@ impl CvWaitQueue {
                 g.waiters = g.waiters.saturating_sub(1);
                 return false;
             }
-            let slice = match deadline {
+            let left = match deadline {
                 Some(end) => {
                     let now = Instant::now();
                     if now >= end {
@@ -1816,9 +1927,9 @@ impl CvWaitQueue {
                         g.waiters = g.waiters.saturating_sub(1);
                         return false;
                     }
-                    (end - now).min(Duration::from_millis(50))
+                    (end - now).min(slice)
                 }
-                None => Duration::from_millis(50),
+                None => slice,
             };
             g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if g.broadcast_gen != observed_gen || g.pending_single_wakes > 0 {
@@ -1826,7 +1937,7 @@ impl CvWaitQueue {
             }
             let (next_g, _) = self
                 .cv
-                .wait_timeout(g, slice)
+                .wait_timeout(g, left)
                 .unwrap_or_else(|e| e.into_inner());
             g = next_g;
         }
@@ -1972,6 +2083,46 @@ impl SrwWaitersHandle {
 /// reserved bit or second word in the guest's `SRWLOCK`.
 pub const SRW_SHARED_BIT: u64 = 1;
 
+/// High bit of a held owner word: a thread is parked for the lock.
+///
+/// The guest takes and frees an uncontended lock with its own compare-and-swap
+/// (`guest_stubs`: a free word is 0, a hold is the bare TID) and the host never
+/// hears of it. This bit is what makes the owner's release come to the host,
+/// where the parked thread is woken: the guest's swap expects the bare TID, so
+/// it fails on a marked word. A free word never carries it.
+pub const SRW_WAITERS_BIT: u64 = 1 << 63;
+
+/// What a thread does when it does not get an SRW lock at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SrwAttempt {
+    /// It gives up (`TryAcquire*`), and leaves the word as it was.
+    Once,
+    /// It parks, so a refusal marks the word with [`SRW_WAITERS_BIT`].
+    ///
+    /// `waited`: it has parked for this lock already. The release that woke it
+    /// woke nobody else, so it takes the lock with the mark on, and its own
+    /// release wakes the next.
+    Park { waited: bool },
+}
+
+impl SrwAttempt {
+    /// The mark a word gets when this attempt takes the lock.
+    const fn taken(self) -> u64 {
+        match self {
+            Self::Park { waited: true } => SRW_WAITERS_BIT,
+            Self::Once | Self::Park { waited: false } => 0,
+        }
+    }
+
+    /// The word to store when `current` refuses this attempt.
+    const fn refused(self, current: u64) -> Option<u64> {
+        match self {
+            Self::Park { .. } if current & SRW_WAITERS_BIT == 0 => Some(current | SRW_WAITERS_BIT),
+            Self::Once | Self::Park { .. } => None,
+        }
+    }
+}
+
 /// One guest `SRWLOCK` word, read without an atomic.
 fn srw_word(engine: &mut dyn wie_cpu::CpuEngine, lock_va: u64) -> anyhow::Result<u64> {
     crate::guest_memory::read_u64(engine, lock_va)
@@ -2027,7 +2178,9 @@ enum SharedStep {
 }
 
 /// Classify one observed owner word for a shared acquisition by `owner`.
-fn shared_acquire_step(current: u64, owner: u64) -> SharedStep {
+fn shared_acquire_step(word: u64, owner: u64) -> SharedStep {
+    let mark = word & SRW_WAITERS_BIT;
+    let current = word & !SRW_WAITERS_BIT;
     if current & SRW_SHARED_BIT == 0 {
         // Free, or an exclusive holder. Only the caller's own exclusive hold
         // counts as acquired.
@@ -2040,10 +2193,10 @@ fn shared_acquire_step(current: u64, owner: u64) -> SharedStep {
             SharedStep::Blocked
         };
     }
-    // `readers << 1` must not wrap into the free word or past the shared bit.
-    match (current >> 1).checked_add(1).and_then(|r| r.checked_mul(2)) {
-        Some(bits) => SharedStep::Write(SRW_SHARED_BIT | bits),
-        None => SharedStep::Blocked,
+    // One more reader (`readers << 1`), which must not reach the waiters bit.
+    match current.checked_add(2) {
+        Some(next) if next & SRW_WAITERS_BIT == 0 => SharedStep::Write(next | mark),
+        _ => SharedStep::Blocked,
     }
 }
 
@@ -2057,6 +2210,7 @@ pub(crate) fn srw_try_acquire_exclusive(
     engine: &mut dyn wie_cpu::CpuEngine,
     lock_va: u64,
     owner: u64,
+    attempt: SrwAttempt,
 ) -> anyhow::Result<bool> {
     // The word stores `owner` verbatim, so an odd owner would be read back as a
     // shared hold by [`srw_try_acquire_shared`] and by the release paths. TIDs
@@ -2071,9 +2225,11 @@ pub(crate) fn srw_try_acquire_exclusive(
     }
     srw_rmw(engine, lock_va, |current| {
         if current == 0 {
-            (Some(owner), true)
+            (Some(owner | attempt.taken()), true)
+        } else if current & !SRW_WAITERS_BIT == owner {
+            (None, true)
         } else {
-            (None, current == owner)
+            (attempt.refused(current), false)
         }
     })
 }
@@ -2088,6 +2244,7 @@ pub(crate) fn srw_try_acquire_shared(
     engine: &mut dyn wie_cpu::CpuEngine,
     lock_va: u64,
     owner: u64,
+    attempt: SrwAttempt,
 ) -> anyhow::Result<bool> {
     if lock_va == 0 {
         return Ok(true);
@@ -2098,8 +2255,8 @@ pub(crate) fn srw_try_acquire_shared(
     srw_rmw(engine, lock_va, |current| {
         match shared_acquire_step(current, owner) {
             SharedStep::Held => (None, true),
-            SharedStep::Blocked => (None, false),
-            SharedStep::Write(next) => (Some(next), true),
+            SharedStep::Blocked => (attempt.refused(current), false),
+            SharedStep::Write(next) => (Some(next | attempt.taken()), true),
         }
     })
 }
@@ -2119,7 +2276,7 @@ pub(crate) fn srw_release_exclusive(
         return Ok(false);
     }
     srw_rmw(engine, lock_va, |current| {
-        if current == owner {
+        if current & !SRW_WAITERS_BIT == owner {
             (Some(0), true)
         } else {
             (None, false)
@@ -2157,12 +2314,9 @@ pub(crate) fn srw_release_shared(
             // it still exclusively held, and parks again.
             return (None, false);
         }
-        let readers = current >> 1;
-        let next = if readers <= 1 {
-            0
-        } else {
-            SRW_SHARED_BIT | ((readers - 1) << 1)
-        };
+        let readers = (current & !SRW_WAITERS_BIT) >> 1;
+        // Readers that stay keep the mark: the last one out wakes the waiter.
+        let next = if readers <= 1 { 0 } else { current - 2 };
         // Freeing the word is what wakes a waiter; a remaining reader keeps it
         // shared and wakes nobody.
         (Some(next), next == 0)
@@ -2188,7 +2342,7 @@ pub fn try_acquire_srw_exclusive_fast(
     lock_va: u64,
     _waiters: &SrwWaitersHandle,
 ) -> anyhow::Result<bool> {
-    srw_try_acquire_exclusive(engine, lock_va, u64::from(tid))
+    srw_try_acquire_exclusive(engine, lock_va, u64::from(tid), SrwAttempt::Once)
 }
 
 /// Acquire the SRW word at `lock_va` shared for guest thread `tid`, without the
@@ -2200,7 +2354,7 @@ pub fn try_acquire_srw_shared_fast(
     lock_va: u64,
     _waiters: &SrwWaitersHandle,
 ) -> anyhow::Result<bool> {
-    srw_try_acquire_shared(engine, lock_va, u64::from(tid))
+    srw_try_acquire_shared(engine, lock_va, u64::from(tid), SrwAttempt::Once)
 }
 
 /// Release the SRW word at `lock_va` from `tid`, waking one queued waiter.
@@ -2817,15 +2971,11 @@ mod directory_watch_tests {
 
     #[test]
     fn process_object_wait_semantics() {
-        let obj = Arc::new(ProcessObject {
-            handle: 0x1234,
-            pid: FIRST_CHILD_PID,
-            exit_code: std::sync::atomic::AtomicU32::new(STILL_ACTIVE),
-            finished: Mutex::new(false),
-            finished_cv: Condvar::new(),
-            waiters: WaiterRegistry::default(),
-            start_gate: Arc::new(StartGate::running()),
-        });
+        let obj = Arc::new(ProcessObject::new(
+            0x1234,
+            FIRST_CHILD_PID,
+            Arc::new(StartGate::running()),
+        ));
         assert!(!obj.is_finished(), "a fresh child is running");
         assert_eq!(
             obj.exit_code.load(std::sync::atomic::Ordering::Acquire),
@@ -2853,15 +3003,11 @@ mod directory_watch_tests {
         );
 
         // Parked waiter is woken by finish from another thread.
-        let waiter_obj = Arc::new(ProcessObject {
-            handle: 0x1235,
-            pid: FIRST_CHILD_PID + 1,
-            exit_code: std::sync::atomic::AtomicU32::new(STILL_ACTIVE),
-            finished: Mutex::new(false),
-            finished_cv: Condvar::new(),
-            waiters: WaiterRegistry::default(),
-            start_gate: Arc::new(StartGate::running()),
-        });
+        let waiter_obj = Arc::new(ProcessObject::new(
+            0x1235,
+            FIRST_CHILD_PID + 1,
+            Arc::new(StartGate::running()),
+        ));
         let waiter_clone = Arc::clone(&waiter_obj);
         let waiter = std::thread::spawn(move || waiter_clone.wait_until_finished(5_000));
         std::thread::sleep(Duration::from_millis(20));
@@ -2917,6 +3063,31 @@ mod directory_watch_tests {
         assert_eq!(sync.pid_to_handle(0x1235), None);
         assert_eq!(sync.open_process(0x1235), None);
         child.finish(0);
+    }
+
+    /// A process outside the opener's family tree is openable while it runs,
+    /// and `TerminateProcess` on it asks its session to stop.
+    #[test]
+    fn a_running_process_is_openable_and_stoppable_from_any_session() {
+        const PID: u32 = 0xA11CE;
+        let mut running = SyncState::new();
+        let gate = Arc::new(StartGate::running());
+        let own = Arc::new(ProcessObject::new(0, PID, gate));
+        running.attach_own_process(Arc::clone(&own));
+
+        let mut other = SyncState::new();
+        let handle = other.open_process(PID).expect("a live pid opens");
+        let seen = other.process_by_handle(handle).expect("process object");
+        assert!(!seen.is_finished());
+        seen.terminate(15);
+        assert_eq!(running.killed_with(), Some(15));
+        assert!(!own.is_finished(), "over once its session has stopped");
+
+        own.finish(15);
+        assert!(seen.is_finished());
+        drop((running, own, seen));
+        assert!(other.remove_object(handle));
+        assert_eq!(other.open_process(PID), None, "gone with its last handle");
     }
 
     #[test]
@@ -3216,6 +3387,54 @@ mod srw_lock_tests {
             waited < Duration::from_secs(2),
             "the release must wake the queued waiter, but it slept {waited:?}"
         );
+    }
+
+    /// The mark a parking thread leaves is what brings the owner's release to
+    /// the host: it survives readers coming and going, the thread that had to
+    /// wait takes the lock with it, and a free word never has it.
+    #[test]
+    fn a_parked_thread_marks_the_srw_word_until_its_turn() {
+        const FIRST: SrwAttempt = SrwAttempt::Park { waited: false };
+        const AGAIN: SrwAttempt = SrwAttempt::Park { waited: true };
+        let (a, b) = (u64::from(OWNER_A), u64::from(OWNER_B));
+        let mut engine = rw_engine();
+        let engine = &mut engine;
+
+        assert!(acquired(srw_try_acquire_exclusive(
+            engine, LOCK_VA, a, FIRST
+        )));
+        assert_eq!(read_word(engine), a, "nobody waits yet");
+        assert!(!acquired(srw_try_acquire_exclusive(
+            engine,
+            LOCK_VA,
+            b,
+            SrwAttempt::Once
+        )));
+        assert_eq!(read_word(engine), a, "a Try leaves no mark");
+        assert!(!acquired(srw_try_acquire_shared(engine, LOCK_VA, b, FIRST)));
+        assert_eq!(read_word(engine), a | SRW_WAITERS_BIT);
+        assert!(
+            acquired(srw_try_acquire_exclusive(engine, LOCK_VA, a, FIRST)),
+            "the owner still knows its own marked lock"
+        );
+        assert!(!acquired(srw_release_exclusive(engine, LOCK_VA, b)));
+        assert!(acquired(srw_release_exclusive(engine, LOCK_VA, a)));
+        assert_eq!(read_word(engine), 0);
+
+        assert!(acquired(srw_try_acquire_shared(engine, LOCK_VA, b, AGAIN)));
+        assert!(acquired(srw_try_acquire_shared(engine, LOCK_VA, a, FIRST)));
+        assert_eq!(
+            read_word(engine),
+            SRW_WAITERS_BIT | SRW_SHARED_BIT | (2 << 1),
+            "two readers and the mark"
+        );
+        assert!(!acquired(srw_release_shared(engine, LOCK_VA, a)));
+        assert_eq!(
+            read_word(engine),
+            SRW_WAITERS_BIT | SRW_SHARED_BIT | (1 << 1)
+        );
+        assert!(acquired(srw_release_shared(engine, LOCK_VA, b)));
+        assert_eq!(read_word(engine), 0);
     }
 
     /// Two guest threads on two host threads, one shared guest memory: the word

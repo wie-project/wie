@@ -10,7 +10,8 @@
 //! `SetTimer`, teardown) or the nearest due timer — no sleep-poll quanta and
 //! no park-count cap. See `crate::wake`.
 
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// How aggressively the host may sleep while the guest is waiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -81,6 +82,28 @@ pub fn idle_sleep_cap_ms() -> u64 {
 pub fn sleep_park_duration(requested_ms: u64) -> Duration {
     let sleep_ms = requested_ms.min(idle_sleep_cap_ms());
     Duration::from_millis(sleep_ms)
+}
+
+/// How long from now to the display's next refresh.
+///
+/// Refreshes are at fixed times rather than one period after the last wait: a
+/// thread woken late then loses nothing, where one that sleeps a period each time
+/// falls behind by every wake-up. The display is the 60 Hz one DXGI describes.
+#[must_use]
+pub fn until_vblank() -> Duration {
+    static FIRST: OnceLock<Instant> = OnceLock::new();
+    until_refresh(FIRST.get_or_init(Instant::now).elapsed())
+}
+
+/// [`until_vblank`], `running` after some refresh.
+fn until_refresh(running: Duration) -> Duration {
+    const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 60);
+    /// Chromium takes a shorter wait for that of a display that is off, and
+    /// sleeps on its own instead.
+    const SHORTEST: Duration = Duration::from_millis(2);
+    let into = running.as_nanos() % PERIOD.as_nanos();
+    let left = PERIOD.saturating_sub(Duration::from_nanos(u64::try_from(into).unwrap_or(0)));
+    if left < SHORTEST { left + PERIOD } else { left }
 }
 
 /// Park the host thread for a Sleep request when policy allows.
@@ -161,5 +184,18 @@ mod tests {
         assert!(IdlePolicy::Park.should_park_sleep());
         assert!(!IdlePolicy::Yield.should_park_message());
         assert!(IdlePolicy::Park.should_park_message());
+    }
+
+    #[test]
+    fn a_vblank_wait_ends_on_a_refresh_and_is_never_too_short() {
+        let period = 1_000_000_000_u64 / 60;
+        for into in [0, 1, 5_000_000, 14_600_000, 14_700_000, period - 1] {
+            let running = 1000 * period + into;
+            let wait = until_refresh(Duration::from_nanos(running));
+            assert!(wait >= Duration::from_millis(2), "{into}: {wait:?}");
+            assert!(wait < Duration::from_millis(19), "{into}: {wait:?}");
+            let end = u128::from(running) + wait.as_nanos();
+            assert_eq!(end % u128::from(period), 0, "{into}");
+        }
     }
 }

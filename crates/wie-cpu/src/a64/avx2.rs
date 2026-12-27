@@ -140,7 +140,11 @@ impl Emitter {
             }
             M::Vblendvps | M::Vblendvpd | M::Vpblendvb => self.blend_by_register(instr, wide),
             M::Vpmaskmovd | M::Vpmaskmovq | M::Vmaskmovps | M::Vmaskmovpd => {
-                self.masked_load(instr, wide)
+                if instr.op0_kind() == OpKind::Memory {
+                    self.masked_store(instr)
+                } else {
+                    self.masked_load(instr, wide)
+                }
             }
             M::Vperm2i128 | M::Vperm2f128 => self.permute_lanes(instr),
             M::Vpermq | M::Vpermpd => self.permute_qwords(instr),
@@ -419,6 +423,54 @@ impl Emitter {
             }
         }
         self.commit(dest, WORK, wide.then_some(HI_DST));
+        Ok(())
+    }
+
+    /// The store form of the same four: write only the lanes whose mask sign bit
+    /// is set. One store per enabled lane, so a masked-out lane neither faults
+    /// nor writes back bytes another thread may own.
+    fn masked_store(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
+        if instr.op1_kind() != OpKind::Register || instr.op2_kind() != OpKind::Register {
+            return Err(unsupported(instr));
+        }
+        let mask_reg = vector_register(instr, 1)?;
+        let data_reg = vector_register(instr, 2)?;
+        let wide = instr.op1_register().is_ymm();
+        let qword = matches!(
+            instr.mnemonic(),
+            Mnemonic::Vpmaskmovq | Mnemonic::Vmaskmovpd
+        );
+        let (elem_size, lanes, mem_size, sign_bit) = if qword {
+            (3_u32, 2_u32, Size::X, 63)
+        } else {
+            (2, 4, Size::W, 31)
+        };
+        self.point(instr)?;
+        let q = u32::from(qword) << 30;
+        for high in [false, true] {
+            if high && !wide {
+                continue;
+            }
+            let (mask, data) = if high {
+                self.ymm_page();
+                self.ymm_slot(true, S0, mask_reg);
+                self.ymm_slot(true, S1, data_reg);
+                (S0, S1)
+            } else {
+                (mask_reg, data_reg)
+            };
+            for lane in 0..lanes {
+                // `umov aux, v<n>.<s|d>[lane]`: the mask, then the data.
+                let imm5 = ((lane << 1) | 1) << elem_size;
+                let umov = |n: u32| 0x0E00_3C00 | q | (imm5 << 16) | (n << 5) | AUX;
+                self.op(umov(mask));
+                let skip = self.forward(asm::tbz(AUX, sign_bit));
+                self.op(umov(data));
+                let offset = (u32::from(high) * 16 + (lane << elem_size)) as i32;
+                self.op(asm::mem_unscaled(mem_size, false, AUX, PTR, offset));
+                self.land(instr, skip)?;
+            }
+        }
         Ok(())
     }
 }

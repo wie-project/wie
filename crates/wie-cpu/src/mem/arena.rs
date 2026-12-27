@@ -49,6 +49,9 @@ pub(super) struct MmapArena {
     /// belong to every other view of the same section, in every other session
     /// (so no `munmap`, `mprotect`, `madvise` or decommit zeroing).
     borrowed: Option<Arc<SharedPages>>,
+    /// A private mapping of a file: a page the kernel is told it may drop comes
+    /// back with the file's bytes, not with zeros.
+    from_file: bool,
 }
 
 /// The next [`MmapArena::serial`].
@@ -125,6 +128,41 @@ impl MmapArena {
             host_prot: foldhash::HashMap::new(),
             serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             borrowed: None,
+            from_file: false,
+        })
+    }
+
+    /// Map the first `size` bytes of `file` at `guest_base`, privately: pages
+    /// are the file's until this address space writes to them.
+    pub(super) fn new_from_file(
+        guest_base: u64,
+        size: usize,
+        file: &std::fs::File,
+    ) -> Result<Self, CpuError> {
+        // SAFETY: a new private mapping; its length and result are checked.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                std::os::fd::AsRawFd::as_raw_fd(file),
+                0,
+            )
+        };
+        if size == 0 || ptr == libc::MAP_FAILED {
+            return Err(CpuError::Message(format!(
+                "mapping a file failed for guest {guest_base:#x}+{size:#x}"
+            )));
+        }
+        Ok(Self {
+            guest_base,
+            size,
+            host: ptr.cast(),
+            host_prot: foldhash::HashMap::new(),
+            serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            borrowed: None,
+            from_file: true,
         })
     }
 
@@ -163,6 +201,7 @@ impl MmapArena {
             host_prot: foldhash::HashMap::new(),
             serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             borrowed: Some(Arc::clone(pages)),
+            from_file: false,
         })
     }
 
@@ -250,6 +289,8 @@ pub(super) struct ArenaView {
     /// A section view: the pages belong to other views too, so nothing may
     /// touch them at the host level (see [`MmapArena::borrowed`]).
     borrowed: bool,
+    /// See [`MmapArena::from_file`].
+    from_file: bool,
 }
 
 impl ArenaView {
@@ -348,6 +389,7 @@ impl ArenaSet {
             size: arena.size(),
             host: arena.host(),
             borrowed: arena.is_borrowed(),
+            from_file: arena.from_file,
         })
     }
 
@@ -387,6 +429,17 @@ impl ArenaSet {
             .unwrap_or(arenas.len());
         arenas.insert(pos, arena);
         Ok(())
+    }
+
+    /// Map `[address, address + size)` from `file` (see
+    /// [`MmapArena::new_from_file`]).
+    pub(super) fn map_file(
+        &mut self,
+        address: u64,
+        size: usize,
+        file: &std::fs::File,
+    ) -> Result<(), CpuError> {
+        self.insert(MmapArena::new_from_file(address, size, file)?)
     }
 
     /// Map `[address, address + size)` as a borrowed view of `pages` at
@@ -989,7 +1042,7 @@ impl ArenaSet {
             return;
         }
         let host_base = arena.host();
-        if host_base.is_null() || arena.is_borrowed() {
+        if host_base.is_null() || arena.is_borrowed() || arena.from_file {
             return;
         }
         let offset = aligned_start.saturating_sub(arena.guest_base());

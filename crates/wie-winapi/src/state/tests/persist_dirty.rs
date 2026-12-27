@@ -40,7 +40,9 @@ fn handle_for(
             guest_slot_index: None,
             host_dirty: dirty,
             delete_on_close: false,
+            granted_access: 0,
             null_device: false,
+            append_only: false,
             host_id: None,
         },
     );

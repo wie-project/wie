@@ -1312,3 +1312,87 @@ fn test_d3d9_clear_sets_dirty_and_present_clears() {
     // Present publishes and clears the dirty flag.
     assert_eq!(state.d3d9().d3d9_dirty, None, "Present clears dirty flag");
 }
+
+/// `IDirect3D9::GetAdapterIdentifier` — the GPU probe every Qt Windows app runs
+/// at startup (`QWindowsOpenGLTester::GpuDescription::detect`) — must report the
+/// one synthetic Apple adapter the DXGI surface describes, with the ANSI fields
+/// NUL-padded and `DriverVersion` split as Qt reads it.
+#[test]
+fn test_d3d9_adapter_identifier_reports_the_apple_gpu() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let identifier_va = 0x7000_u64;
+    // GetAdapterIdentifier(this, adapter=0, flags=0, pIdentifier).
+    write_regs(&mut engine, 1, 0, 0, identifier_va, 0);
+    assert_return_value!(
+        d3d9::handle_get_adapter_identifier(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0 // D3D_OK
+    );
+
+    {
+        let mut read_c_string_at = |offset: u64| -> String {
+            let mut bytes = [0_u8; 512];
+            engine
+                .mem_read(identifier_va + offset, &mut bytes)
+                .expect("read identifier string");
+            let end = bytes.iter().position(|b| *b == 0).expect("NUL terminator");
+            String::from_utf8(bytes[..end].to_vec()).expect("ANSI string")
+        };
+        assert_eq!(
+            read_c_string_at(0),
+            "wieumdshim.dll",
+            "Driver must be a NUL-terminated ANSI name"
+        );
+        assert_eq!(read_c_string_at(512), "WIE Apple Silicon Metal Adapter");
+        assert_eq!(read_c_string_at(1024), r"\\.\DISPLAY1");
+    }
+    {
+        let mut bytes = [0_u8; 8];
+        engine
+            .mem_read(identifier_va + 1056, &mut bytes)
+            .expect("read DriverVersion");
+        // `DriverVersion` major in HIWORD(HighPart) — the split
+        // QWindowsOpenGLTester feeds into QVersionNumber.
+        assert_eq!(u64::from_le_bytes(bytes), 0x0001_0000_0000_0000);
+    }
+    {
+        let mut read_u32_at = |offset: u64| -> u32 {
+            let mut bytes = [0_u8; 4];
+            engine
+                .mem_read(identifier_va + offset, &mut bytes)
+                .expect("read identifier field");
+            u32::from_le_bytes(bytes)
+        };
+        assert_eq!(read_u32_at(1064), 0x106B, "VendorId must be Apple's");
+        assert_eq!(read_u32_at(1068), 0x0001, "DeviceId is synthetic");
+        assert_eq!(read_u32_at(1072), 0, "SubSysId");
+        assert_eq!(read_u32_at(1076), 1, "Revision must be non-zero");
+        // Padded fields must read zero, not stale guest memory.
+        assert_eq!(read_u32_at(1096), 0, "WHQLLevel unset");
+    }
+
+    // Adapter 1 does not exist (GetAdapterCount reports one adapter), and a
+    // null identifier pointer is D3DERR_INVALIDCALL, not a write.
+    write_regs(&mut engine, 1, 1, 0, identifier_va, 0);
+    assert_return_value!(
+        d3d9::handle_get_adapter_identifier(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0x8876_086c // D3DERR_INVALIDCALL
+    );
+    write_regs(&mut engine, 1, 0, 0, 0, 0);
+    assert_return_value!(
+        d3d9::handle_get_adapter_identifier(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        0x8876_086c
+    );
+}

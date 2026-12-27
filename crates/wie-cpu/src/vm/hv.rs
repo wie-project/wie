@@ -30,8 +30,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use super::counters::TranslationCounters;
 use super::mirror::Mirror;
 use super::space;
+use super::store::TranslationStore;
 
 pub const MEM_SIZE: u64 = 128 << 20;
 /// Free for guest data from here up to [`MEM_SIZE`].
@@ -44,7 +46,7 @@ pub const GUEST_STACK_TOP: u64 = 0x90_0000;
 ///
 /// An offset into a session's span, like [`MEM_SIZE`] and [`PHYSICAL_SIZE`]: the
 /// session's own start is added by [`VmShared::ipa`].
-pub(crate) const IMAGE_IPA: u64 = 1280 << 20;
+pub(crate) const IMAGE_IPA: u64 = 2304 << 20;
 pub(crate) const IMAGE_WINDOW: u64 = 64 << 20;
 
 /// Where guest pages that belong to a [`crate::GuestMemory`] get their
@@ -52,7 +54,7 @@ pub(crate) const IMAGE_WINDOW: u64 = 64 << 20;
 /// session: a page belongs to one session's memory, so only the addresses are
 /// shared, never the bytes. `TCR_EL1.IPS` is 40-bit (1 TiB), so 64 GiB fits with
 /// room to spare and costs nothing until attached.
-pub(crate) const HOST_IPA: u64 = 2 << 30;
+pub(crate) const HOST_IPA: u64 = 3 << 30;
 pub(crate) const HOST_WINDOW: u64 = 64 << 30;
 
 /// Virtual base of the translator's half.
@@ -81,8 +83,9 @@ const SHADOW_STRIDE: u64 = 0x4_0000;
 const SHADOW_GUARD: u64 = 0x1000;
 /// One vCPU's code cache. Sized for a working set that does not have to be
 /// flushed at every overflow: a segment is a 64th of it, so a recycle costs
-/// what fits in L2 rather than the whole cache.
-const CODE_STRIDE: u64 = 0x100_0000;
+/// what fits in L2 rather than the whole cache. A VSCodium renderer translated
+/// its units five times over in half of this; twice this saved it little more.
+const CODE_STRIDE: u64 = 32 << 20;
 
 /// Where each per-slot region starts, in the upper window. The vectors page
 /// stays shared: it is read-only and identical for every vCPU.
@@ -158,7 +161,7 @@ const V0_LOADED: u16 = 0x13;
 const UPPER_TABLES: u64 = UPPER_SIZE;
 const LOWER_TABLES: u64 = UPPER_SIZE + (1 << 20);
 /// Table pages come from one pool, which a large sparse guest draws on.
-pub(crate) const PHYSICAL_SIZE: u64 = UPPER_SIZE + (33 << 20);
+pub(crate) const PHYSICAL_SIZE: u64 = UPPER_SIZE + (35 << 20);
 
 /// `hvc` immediate of the stub that flushes the TLB.
 const TLBI_HVC: u16 = 0x11;
@@ -276,6 +279,12 @@ unsafe extern "C" {
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
 }
 
+/// Let every other thread go before this one.
+pub(super) fn run_in_background() {
+    // SAFETY: FFI to libSystem. Utility: the efficiency cores, throttled disk.
+    let _status = unsafe { pthread_set_qos_class_self_np(0x11, 0) };
+}
+
 /// Counter ticks for `ns` nanoseconds.
 ///
 /// The virtual counter runs at exactly the `mach_absolute_time` rate — only the
@@ -371,10 +380,14 @@ static VCPU_FREED_CV: Condvar = Condvar::new();
 static VCPU_WAITERS: AtomicU32 = AtomicU32::new(0);
 
 /// vCPUs kept free for a thread that starts or wakes: once fewer remain, a
-/// thread about to block gives its vCPU back ([`vcpu_pressure`]).
-const VCPU_RESERVE: u32 = 4;
+/// blocked thread gives its vCPU back ([`vcpu_pressure`]).
+///
+/// Sized for a burst: one message through a Chromium session wakes several
+/// threads of several processes at once, and each that finds no vCPU free waits
+/// for a parked one to notice.
+const VCPU_RESERVE: u32 = 16;
 
-/// Whether a guest thread about to block should give its vCPU back: a thread
+/// Whether a blocked guest thread should give its vCPU back: a thread
 /// is waiting for one, or the VM is within [`VCPU_RESERVE`] of its limit.
 ///
 /// One Chromium session (browser, GPU, network, renderer, utilities sharing
@@ -489,7 +502,7 @@ fn ipa_config() -> Option<IpaConfig> {
 /// `hv_vm_create` with no configuration sizes the IPA space to the framework's
 /// *default* — 36 bits, 64 GiB — where [`Vm::bring_up`]'s `TCR_EL1.IPS` says 40
 /// and the layouts here assume it. Two things need the room: a 64 GiB
-/// `GuestMemory` window ([`HOST_IPA`]), and one 1.3 GiB span per guest session
+/// `GuestMemory` window ([`HOST_IPA`]), and one 2.3 GiB span per guest session
 /// ([`space`]). A map above the configured size is refused with
 /// `HV_BAD_ARGUMENT`, which is how a guest child came to fall back to the
 /// interpreter under the *default* configuration.
@@ -587,9 +600,9 @@ pub(crate) type CodeDrops = Vec<(u64, CodeDrop)>;
 /// How many invalidation events the log keeps. A peer that falls further
 /// behind than this — it would have to stall across this many drops — gives
 /// up the log and drops its whole cache, which is what it did before the log
-/// existed. DOOM Retro, the guest with the most drops measured, makes 21 in
-/// twelve seconds.
-const CODE_DROP_LOG: usize = 64;
+/// existed. VSCodium's renderer makes about a thousand in half a minute, in
+/// bursts, and a thread asleep through one falls far behind.
+const CODE_DROP_LOG: usize = 1024;
 
 /// The parts of the machine that belong to the process rather than to a thread:
 /// the stage-2 mappings, the stage-1 tables inside them, the per-slot regions,
@@ -669,6 +682,10 @@ pub struct VmShared {
     /// holds. Appended under the lock before the bump, so a peer that observes
     /// the bump observes the event that goes with it.
     drops: Mutex<Vec<(u64, CodeDrop)>>,
+    /// What translating costs this session; `None` without a profile.
+    pub(super) counters: Option<Arc<TranslationCounters>>,
+    /// The units the process's vCPUs translated, for each other to place.
+    pub(super) store: &'static TranslationStore,
 }
 
 /// One region of a session's guest-physical span: the host mapping, which the
@@ -757,6 +774,8 @@ impl VmShared {
             code_entered: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             code: AtomicU64::new(0),
             drops: Mutex::new(Vec::new()),
+            counters: TranslationCounters::open(),
+            store: TranslationStore::shared(),
         })
     }
 
@@ -789,6 +808,9 @@ impl VmShared {
     /// [`Vm::code_generation`]: a thread that observes it must also observe the
     /// bytes the event is about.
     fn publish_drop(&self, drop: CodeDrop, kick_mask: u64) -> u64 {
+        if let Some(counters) = &self.counters {
+            counters.code_drop();
+        }
         let generation = {
             let mut log = crate::lock::lock_unpoisoned(&self.drops);
             let generation = self.code.load(Ordering::Relaxed) + 1;
@@ -1401,6 +1423,22 @@ impl Vm {
         }
     }
 
+    /// [`Self::write_code`], with other values for the 64-bit `constants` at
+    /// these words of it.
+    pub(super) fn write_unit(
+        &mut self,
+        at: u64,
+        words: &[u32],
+        constants: impl Iterator<Item = (usize, u64)>,
+    ) {
+        self.write_code(at, words);
+        // Data, so the instruction cache does not have them.
+        for (word, value) in constants {
+            self.upper_bytes(at + word as u64 * 4, 8)
+                .copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
     /// Virtual address of offset `at` in the upper half.
     pub fn upper_address(at: u64) -> u64 {
         UPPER + at
@@ -1884,6 +1922,11 @@ impl Vm {
     /// another guest thread's TLB by that thread's next exit.
     pub fn invalidate_stage1(&mut self) -> Result<(), String> {
         self.publish_stage1();
+        if self.is_released() {
+            // No vCPU to flush while it is lent. `stage1_seen` stays behind, so
+            // the reclaimed one flushes at its first [`Vm::resume`].
+            return Ok(());
+        }
         self.stage1_seen = self.shared.stage1.load(Ordering::Acquire);
         // Not `tlbi_all`: a demand fault gets here between the abort and the
         // retry, and the address being retried is in `x16`.
@@ -2092,6 +2135,21 @@ impl Vm {
         self.write_upper(sentinel, 0);
         self.write_upper(sentinel + 8, u64::MAX);
         self.set_sys(if el0() { SP_EL0 } else { SP_EL1 }, UPPER + sentinel)
+    }
+
+    /// Make every pair on the shadow return stack mismatch, so each pending
+    /// `ret` looks its target up.
+    ///
+    /// The stack keeps its depth, unlike in [`Self::reset_shadow_stack`]: the
+    /// vCPU may stand inside a unit, between reading a pair and popping it.
+    pub fn void_shadow_pairs(&mut self) -> Result<(), String> {
+        let (low, _) = self.shadow_stack_range();
+        let sentinel = UPPER + self.shadow_sentinel();
+        let sp = self.shadow_pointer()?.max(low);
+        for pair in (sp..sentinel).step_by(16) {
+            self.write_upper(pair - UPPER + 8, u64::MAX);
+        }
+        Ok(())
     }
 
     /// Pop the top shadow return pair if its guest address equals

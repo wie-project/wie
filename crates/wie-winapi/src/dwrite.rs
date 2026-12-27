@@ -4,9 +4,12 @@
 //! Pure Rust (zero `unsafe`): font identity comes from `fontdb`'s system-font
 //! scan and every metric and advance comes from `ab_glyph`'s tables, so a guest
 //! that measures text here and draws it through its own rasterizer measures and
-//! draws the same font. Eleven COM interfaces are implemented — factory, font
-//! collection, family, font, font face, text format, text layout, typography,
-//! rendering params, glyph-run analysis and localized strings — over the
+//! draws the same font. Eighteen COM interfaces are implemented — factory (up
+//! to `IDWriteFactory6`), GDI interop, font collection (up to
+//! `IDWriteFontCollection2`), font list, family, font, font face (up to
+//! `IDWriteFontFace5`), text format, text layout, typography, rendering
+//! params, glyph-run analysis, localized strings, font fallback
+//! ([`fallback`]) and font files ([`font_file`]) — over the
 //! `DWriteCreateFactory` export.
 //!
 //! ## What is real, and what is honest
@@ -22,12 +25,25 @@
 //! What DirectWrite does through tables `ab_glyph` does not expose is stated
 //! rather than guessed: underline and strikethrough positions are derived from
 //! the em square (`POST` table metrics are not in `ab_glyph`'s surface) and
-//! marked as such at [`font_metrics_for`]. Everything that needs a rasterizer,
-//! a font-file loader, or a bidi/script analyzer — `CreateCustomFontCollection`,
-//! `CreateFontFileReference`, `CreateGdiInterop`, `CreateTextAnalyzer`,
-//! `GetGlyphRunOutline`, `HitTestTextRange` — answers `E_NOTIMPL` with its
+//! marked as such at [`font_metrics_for`]. Glyph-run analysis rasterizes for
+//! real: `CreateGlyphRunAnalysis` composes every glyph of the run into one
+//! coverage buffer (see [`analyze_glyph_run`]) that `CreateAlphaTexture` hands
+//! the guest, and `TryGetFontTable` serves the font file's own sfnt table
+//! bytes. `GetGlyphRunOutline` traces each glyph with `ab_glyph`'s outlines
+//! and calls the guest's geometry sink back through a [`guest_call`] script
+//! (see [`font_face_get_glyph_run_outline`]). Fonts the guest
+//! supplies the bytes of are [`custom_font`]'s. What still needs a
+//! path-based font file or a bidi/script analyzer —
+//! `CreateFontFileReference`,
+//! `CreateTextAnalyzer`, `HitTestTextRange` — answers `E_NOTIMPL` with its
 //! out-parameters nulled, so a caller sees "unsupported" and not a plausible
 //! lie.
+
+mod custom_font;
+mod fallback;
+mod font_file;
+
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use ab_glyph::{Font, FontArc, FontVec, ScaleFont as _};
 use anyhow::{Context as _, Result};
@@ -35,6 +51,7 @@ use foldhash::{HashMap, HashSet};
 use fontdb::{Family, Query, Stretch, Style, Weight};
 
 use crate::fake_va::HostComIface;
+use crate::guest_call::{self, Arg, Check, Outcome, Step};
 use crate::guest_memory::{read_bytes, write_bytes, write_u32, write_u64};
 use crate::guest_string::{read_utf16_lossy, write_utf16_c_string};
 use crate::host_com::{IID_IUNKNOWN, alloc_host_com_object, parse_com_slot};
@@ -48,6 +65,8 @@ const E_POINTER: u64 = 0x8000_4003;
 const E_OUTOFMEMORY: u64 = 0x8007_000E;
 const E_INVALIDARG: u64 = 0x8007_0057;
 const E_FAIL: u64 = 0x8000_4005;
+/// `DWRITE_E_NOCOLOR`: the run has no color layers, draw it as plain glyphs.
+const DWRITE_E_NOCOLOR: u64 = 0x8898_500C;
 
 // ── interface ids ──────────────────────────────────────────────────────────
 
@@ -106,19 +125,144 @@ const IID_IDWRITE_LOCALIZED_STRINGS: [u8; 16] = [
     0x09, 0x62, 0x25, 0x08, 0x9A, 0x09, 0x34, 0x4B, 0xB8, 0x6D, 0xC2, 0x2B, 0x11, 0x0E, 0x77, 0x71,
 ];
 
+/// `IID_IDWriteFactory1` = `{30572F99-DAC6-41DB-A16E-0486307E606A}`.
+const IID_IDWRITE_FACTORY1: [u8; 16] = [
+    0x99, 0x2F, 0x57, 0x30, 0xC6, 0xDA, 0xDB, 0x41, 0xA1, 0x6E, 0x04, 0x86, 0x30, 0x7E, 0x60, 0x6A,
+];
+
+/// `IID_IDWriteFactory2` = `{0439FC60-CA44-4994-8DEE-3A9AF7B732EC}`.
+const IID_IDWRITE_FACTORY2: [u8; 16] = [
+    0x60, 0xFC, 0x39, 0x04, 0x44, 0xCA, 0x94, 0x49, 0x8D, 0xEE, 0x3A, 0x9A, 0xF7, 0xB7, 0x32, 0xEC,
+];
+
+/// `IID_IDWriteFactory3` = `{9A1B41C3-D3BB-466A-87FC-FE67556A3B65}`.
+const IID_IDWRITE_FACTORY3: [u8; 16] = [
+    0xC3, 0x41, 0x1B, 0x9A, 0xBB, 0xD3, 0x6A, 0x46, 0x87, 0xFC, 0xFE, 0x67, 0x55, 0x6A, 0x3B, 0x65,
+];
+
+/// `IID_IDWriteFactory4` = `{4B0B5BD3-0797-4549-8AC5-FE915CC53856}`.
+const IID_IDWRITE_FACTORY4: [u8; 16] = [
+    0xD3, 0x5B, 0x0B, 0x4B, 0x97, 0x07, 0x49, 0x45, 0x8A, 0xC5, 0xFE, 0x91, 0x5C, 0xC5, 0x38, 0x56,
+];
+
+/// `IID_IDWriteFactory5` = `{958DB99A-BE2A-4F09-AF7D-65189803D1D3}`.
+const IID_IDWRITE_FACTORY5: [u8; 16] = [
+    0x9A, 0xB9, 0x8D, 0x95, 0x2A, 0xBE, 0x09, 0x4F, 0xAF, 0x7D, 0x65, 0x18, 0x98, 0x03, 0xD1, 0xD3,
+];
+
+/// `IID_IDWriteFactory6` = `{F3744D80-21F7-42EB-B35D-995BC72FC223}`.
+const IID_IDWRITE_FACTORY6: [u8; 16] = [
+    0x80, 0x4D, 0x74, 0xF3, 0xF7, 0x21, 0xEB, 0x42, 0xB3, 0x5D, 0x99, 0x5B, 0xC7, 0x2F, 0xC2, 0x23,
+];
+
+/// `IID_IDWriteFontCollection1` = `{53585141-D9F8-4095-8321-D73CF6BD116C}`.
+const IID_IDWRITE_FONT_COLLECTION1: [u8; 16] = [
+    0x41, 0x51, 0x58, 0x53, 0xF8, 0xD9, 0x95, 0x40, 0x83, 0x21, 0xD7, 0x3C, 0xF6, 0xBD, 0x11, 0x6C,
+];
+
+/// `IID_IDWriteFontCollection2` = `{514039C6-4617-4064-BF8B-92EA83E506E0}`.
+const IID_IDWRITE_FONT_COLLECTION2: [u8; 16] = [
+    0xC6, 0x39, 0x40, 0x51, 0x17, 0x46, 0x64, 0x40, 0xBF, 0x8B, 0x92, 0xEA, 0x83, 0xE5, 0x06, 0xE0,
+];
+
+/// `IID_IDWriteFontList` = `{1A0D8438-1D97-4EC1-AEF9-A2FB86ED6ACB}`.
+const IID_IDWRITE_FONT_LIST: [u8; 16] = [
+    0x38, 0x84, 0x0D, 0x1A, 0x97, 0x1D, 0xC1, 0x4E, 0xAE, 0xF9, 0xA2, 0xFB, 0x86, 0xED, 0x6A, 0xCB,
+];
+
+/// `IID_IDWriteFontList1` = `{DA20D8EF-812A-4C43-9802-62EC4ABD7ADE}`.
+const IID_IDWRITE_FONT_LIST1: [u8; 16] = [
+    0xEF, 0xD8, 0x20, 0xDA, 0x2A, 0x81, 0x43, 0x4C, 0x98, 0x02, 0x62, 0xEC, 0x4A, 0xBD, 0x7A, 0xDE,
+];
+
+/// `IID_IDWriteFontList2` = `{C0763A34-77AF-445A-B735-08C37B0A5BF5}`.
+const IID_IDWRITE_FONT_LIST2: [u8; 16] = [
+    0x34, 0x3A, 0x76, 0xC0, 0xAF, 0x77, 0x5A, 0x44, 0xB7, 0x35, 0x08, 0xC3, 0x7B, 0x0A, 0x5B, 0xF5,
+];
+
+/// `IID_IDWriteFontFamily1` = `{DA20D8EF-812A-4C43-9802-62EC4ABD7ADF}`.
+const IID_IDWRITE_FONT_FAMILY1: [u8; 16] = [
+    0xEF, 0xD8, 0x20, 0xDA, 0x2A, 0x81, 0x43, 0x4C, 0x98, 0x02, 0x62, 0xEC, 0x4A, 0xBD, 0x7A, 0xDF,
+];
+
+/// `IID_IDWriteFontFamily2` = `{3ED49E77-A398-4261-B9CF-C126C2131EF3}`.
+const IID_IDWRITE_FONT_FAMILY2: [u8; 16] = [
+    0x77, 0x9E, 0xD4, 0x3E, 0x98, 0xA3, 0x61, 0x42, 0xB9, 0xCF, 0xC1, 0x26, 0xC2, 0x13, 0x1E, 0xF3,
+];
+
+/// `IID_IDWriteFont1` = `{ACD16696-8C14-4F5D-877E-FE3FC1D32738}`.
+const IID_IDWRITE_FONT1: [u8; 16] = [
+    0x96, 0x66, 0xD1, 0xAC, 0x14, 0x8C, 0x5D, 0x4F, 0x87, 0x7E, 0xFE, 0x3F, 0xC1, 0xD3, 0x27, 0x38,
+];
+
+/// `IID_IDWriteFont2` = `{29748ED6-8C9C-4A6A-BE0B-D912E8538944}` — which the
+/// Wine IDL also assigns to `IDWriteFont3` (the two interfaces share the GUID).
+const IID_IDWRITE_FONT2: [u8; 16] = [
+    0xD6, 0x8E, 0x74, 0x29, 0x9C, 0x8C, 0x6A, 0x4A, 0xBE, 0x0B, 0xD9, 0x12, 0xE8, 0x53, 0x89, 0x44,
+];
+
+/// `IID_IDWriteFontFace1` = `{A71EFDB4-9FDB-4838-AD90-CFC3BE8C3DAF}`.
+const IID_IDWRITE_FONT_FACE1: [u8; 16] = [
+    0xB4, 0xFD, 0x1E, 0xA7, 0xDB, 0x9F, 0x38, 0x48, 0xAD, 0x90, 0xCF, 0xC3, 0xBE, 0x8C, 0x3D, 0xAF,
+];
+
+/// `IID_IDWriteFontFace2` = `{D8B768FF-64BC-4E66-982B-EC8E87F693F7}`.
+const IID_IDWRITE_FONT_FACE2: [u8; 16] = [
+    0xFF, 0x68, 0xB7, 0xD8, 0xBC, 0x64, 0x66, 0x4E, 0x98, 0x2B, 0xEC, 0x8E, 0x87, 0xF6, 0x93, 0xF7,
+];
+
+/// `IID_IDWriteFontFace3` = `{D37D7598-09BE-4222-A236-2081341CC1F2}`.
+const IID_IDWRITE_FONT_FACE3: [u8; 16] = [
+    0x98, 0x75, 0x7D, 0xD3, 0xBE, 0x09, 0x22, 0x42, 0xA2, 0x36, 0x20, 0x81, 0x34, 0x1C, 0xC1, 0xF2,
+];
+
+/// `IID_IDWriteFontFace4` = `{27F2A904-4EB8-441D-9678-0563F53E3E2F}`.
+const IID_IDWRITE_FONT_FACE4: [u8; 16] = [
+    0x04, 0xA9, 0xF2, 0x27, 0xB8, 0x4E, 0x1D, 0x44, 0x96, 0x78, 0x05, 0x63, 0xF5, 0x3E, 0x3E, 0x2F,
+];
+
+/// `IID_IDWriteFontFace5` = `{98EFF3A5-B667-479A-B145-E2FA5B9FDC29}`.
+const IID_IDWRITE_FONT_FACE5: [u8; 16] = [
+    0xA5, 0xF3, 0xEF, 0x98, 0x67, 0xB6, 0x9A, 0x47, 0xB1, 0x45, 0xE2, 0xFA, 0x5B, 0x9F, 0xDC, 0x29,
+];
+
+/// `IID_IDWriteGdiInterop` = `{1EDD9491-9853-4299-898F-6432983B6F3A}`.
+const IID_IDWRITE_GDI_INTEROP: [u8; 16] = [
+    0x91, 0x94, 0xD9, 0x1E, 0x53, 0x98, 0x99, 0x42, 0x89, 0x8F, 0x64, 0x32, 0x98, 0x3B, 0x6F, 0x3A,
+];
+
+/// `IID_IDWriteNumberSubstitution` = `{14885CC9-BAB0-4F90-B6ED-5C366A2CD03D}`.
+const IID_IDWRITE_NUMBER_SUBSTITUTION: [u8; 16] = [
+    0xC9, 0x5C, 0x88, 0x14, 0xB0, 0xBA, 0x90, 0x4F, 0xB6, 0xED, 0x5C, 0x36, 0x6A, 0x2C, 0xD0, 0x3D,
+];
+
 // ── vtable sizes (`IUnknown` included) ─────────────────────────────────────
 
-const FACTORY_SLOTS: usize = 24;
-const COLLECTION_SLOTS: usize = 7;
-const FAMILY_SLOTS: usize = 9;
-const FONT_SLOTS: usize = 14;
-const FONT_FACE_SLOTS: usize = 18;
+/// `IDWriteFactory` up to `IDWriteFactory6`: 24 + 2 + 5 + 9 + 3 + 5 + 7 slots.
+const FACTORY_SLOTS: usize = 55;
+/// `IDWriteFontCollection` up to `IDWriteFontCollection2`: 7 + 2 + 4 slots.
+const COLLECTION_SLOTS: usize = 13;
+/// `IDWriteFontList` up to `IDWriteFontList2`: 6 + 3 + 1 slots.
+const FONT_LIST_SLOTS: usize = 10;
+/// `IDWriteFontFamily` up to `IDWriteFontFamily2`: 6 + 3 + 3 + 2 slots.
+const FAMILY_SLOTS: usize = 14;
+/// `IDWriteFont` up to `IDWriteFont3`: 14 + 4 + 1 + 5 slots.
+const FONT_SLOTS: usize = 24;
+/// `IDWriteFontFace` up to `IDWriteFontFace5`: 15 + 12 + 5 + 14 + 4 + 5 slots
+/// (plus `IUnknown`). Face4's `GetGlyphImageFormats` overloads follow the
+/// current SDK order (4-arg at slot 49, no-arg at slot 50); the old SDK copy
+/// under real_exes/msvc has them swapped and must not be trusted here.
+const FONT_FACE_SLOTS: usize = 58;
+/// `IDWriteGdiInterop`.
+const GDI_INTEROP_SLOTS: usize = 8;
 const TEXT_FORMAT_SLOTS: usize = 45;
 const TEXT_LAYOUT_SLOTS: usize = 84;
 const TYPOGRAPHY_SLOTS: usize = 6;
 const RENDERING_PARAMS_SLOTS: usize = 8;
 const GLYPH_RUN_ANALYSIS_SLOTS: usize = 5;
 const LOCALIZED_STRINGS_SLOTS: usize = 9;
+/// `IDWriteNumberSubstitution` is `IUnknown` alone.
+const NUMBER_SUBSTITUTION_SLOTS: usize = 3;
 
 // ── DirectWrite enum values, as the ABI numbers them ───────────────────────
 
@@ -130,6 +274,8 @@ const FONT_STRETCH_MEDIUM: u32 = 5;
 const FONT_FACE_CFF: u32 = 0;
 const FONT_FACE_TRUETYPE: u32 = 1;
 const TEXT_ALIGNMENT_LEADING: u32 = 0;
+/// The last `DWRITE_NUMBER_SUBSTITUTION_METHOD`.
+const NUMBER_SUBSTITUTION_TRADITIONAL: u32 = 4;
 const PARAGRAPH_ALIGNMENT_NEAR: u32 = 0;
 const WORD_WRAPPING_WRAP: u32 = 0;
 const WORD_WRAPPING_NO_WRAP: u32 = 1;
@@ -141,6 +287,42 @@ const LINE_SPACING_UNIFORM: u32 = 1;
 const LINE_SPACING_PROPORTIONAL: u32 = 2;
 const PIXEL_GEOMETRY_FLAT: u32 = 0;
 const RENDERING_MODE_DEFAULT: u32 = 0;
+/// `DWRITE_RENDERING_MODE_ALIASED`.
+const RENDERING_MODE_ALIASED: u32 = 1;
+/// `DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE`.
+const TEXT_ANTIALIAS_MODE_CLEARTYPE: u32 = 0;
+/// `DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE`.
+const TEXT_ANTIALIAS_MODE_GRAYSCALE: u32 = 1;
+/// `DWRITE_TEXTURE_ALIASED_1x1`.
+const TEXTURE_ALIASED_1X1: u32 = 0;
+/// `DWRITE_TEXTURE_CLEARTYPE_3x1`.
+const TEXTURE_CLEARTYPE_3X1: u32 = 1;
+/// `DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE | DWRITE_GLYPH_IMAGE_FORMATS_CFF` —
+/// the outline-only formats a plain TrueType/CFF face reports.
+const GLYPH_IMAGE_FORMATS_OUTLINE: u32 = 0x1 | 0x2;
+/// Upper bound on a guest glyph run's glyph count.
+const MAX_RUN_GLYPHS: usize = 1 << 20;
+/// Upper bound on one analysis's coverage area, in pixels.
+const MAX_ANALYSIS_PIXELS: i64 = 1 << 24;
+/// `DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC`.
+const FONT_FAMILY_MODEL_TYPOGRAPHIC: u32 = 1;
+/// `DEFAULT_CHARSET` (`wingdi.h`) — the charset a `LOGFONTW` bridge reports.
+const DEFAULT_CHARSET: u8 = 1;
+/// `LOGFONTW::lfFaceName` capacity, in `WCHAR`s.
+const LF_FACESIZE: usize = 32;
+/// Size of the `LOGFONTW` struct the GDI interop fills: five `LONG`s, weight,
+/// five bytes, charset, three bytes, and `LF_FACESIZE` `WCHAR`s.
+const LOGFONTW_SIZE: usize = 92;
+/// `LOGFONTW::lfWeight` offset.
+const LOGFONTW_WEIGHT: usize = 16;
+/// `LOGFONTW::lfItalic` offset.
+const LOGFONTW_ITALIC: usize = 20;
+/// `LOGFONTW::lfCharSet` offset.
+const LOGFONTW_CHARSET: usize = 23;
+/// `LOGFONTW::lfFaceName` offset.
+const LOGFONTW_FACENAME: usize = 28;
+/// `DWRITE_LOCALITY_REMOTE`'s opposite: a face WIE has loaded is local.
+const DWRITE_LOCALITY_LOCAL: u32 = 0;
 
 /// Default `FLOAT` advances are reported in when no system font resolves at
 /// all: 0.5 em per character is the average advance of a humanist sans face.
@@ -272,8 +454,12 @@ fn canonical_family<'a>(db: &'a fontdb::Database, name: &str) -> Option<&'a str>
 /// collection's shape valid. Face lookup then falls back to the database's
 /// generic sans-serif, so text still measures against a real font whenever one
 /// is installed.
-fn system_family_list() -> Vec<String> {
-    let db = font_db();
+fn system_family_list() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| family_names(font_db()))
+}
+
+fn family_names(db: &fontdb::Database) -> Vec<String> {
     let mut names = Vec::new();
     let mut seen: HashSet<String> = HashSet::default();
     for face in db.faces() {
@@ -329,15 +515,109 @@ fn resolve_face(family: &str, axes: FaceAxes) -> Option<fontdb::ID> {
     db.query(&axes.query(&generic))
 }
 
+/// Whether two family + axes pairs name the same font, which is what `Equals`
+/// answers. Object identity is not enough: every `CreateFontFace` forges a new
+/// object, and Skia keys its typeface cache on this comparison, so a pointer
+/// test makes it load one more copy of the file per lookup.
+fn same_face(a: (&str, FaceAxes), b: (&str, FaceAxes)) -> bool {
+    a.1 == b.1 && (a.0 == b.0 || resolve_face(a.0, a.1) == resolve_face(b.0, b.1))
+}
+
+/// The subfamily name the axes spell, such as `Semibold Italic`: the database
+/// drops the name-table entry, so it is rebuilt from the values it kept.
+fn style_name(axes: FaceAxes) -> String {
+    let weight = match axes.weight {
+        0..=149 => "Thin",
+        150..=249 => "ExtraLight",
+        250..=349 => "Light",
+        350..=449 => "",
+        450..=549 => "Medium",
+        550..=649 => "Semibold",
+        650..=749 => "Bold",
+        750..=849 => "ExtraBold",
+        _ => "Black",
+    };
+    // DWRITE_FONT_STYLE: 1 oblique, 2 italic.
+    let slant = match axes.style {
+        1 => "Oblique",
+        2 => "Italic",
+        _ => "",
+    };
+    match (weight, slant) {
+        ("", "") => "Regular".to_owned(),
+        ("", only) | (only, "") => only.to_owned(),
+        (weight, slant) => format!("{weight} {slant}"),
+    }
+}
+
+/// The `DWRITE_INFORMATIONAL_STRING_ID` strings the font database carries.
+fn informational_string(face: &FontFaceRecord, id: u32) -> Option<String> {
+    let (family, axes) = (&face.family, face.axes);
+    match id {
+        // WIN32_FAMILY_NAMES, TYPOGRAPHIC_FAMILY_NAMES
+        11 | 13 => Some(family.clone()),
+        // WIN32_SUBFAMILY_NAMES, TYPOGRAPHIC_SUBFAMILY_NAMES
+        12 | 14 => Some(style_name(axes)),
+        // FULL_NAME
+        16 => Some(match style_name(axes).as_str() {
+            "Regular" => family.clone(),
+            style => format!("{family} {style}"),
+        }),
+        // POSTSCRIPT_NAME
+        17 => face.post_script_name(),
+        _ => None,
+    }
+}
+
+/// `GetInformationalStrings(id, ppStrings, exists)`: an absent string is a
+/// success with `exists` cleared, not an error.
+fn finish_informational_strings(
+    ctx: &mut HandlerContext<'_>,
+    face: &FontFaceRecord,
+) -> Result<WinApiHandlerResult> {
+    let id = read_u32_arg(ctx, 1)?;
+    let strings_out = arg(&mut *ctx.engine, 2)?;
+    let exists_out = arg(&mut *ctx.engine, 3)?;
+    if strings_out == 0 || exists_out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let text = informational_string(face, id);
+    write_u32(&mut *ctx.engine, exists_out, u32::from(text.is_some()))?;
+    let Some(text) = text else {
+        write_u64(&mut *ctx.engine, strings_out, 0)?;
+        return ctx.finish(S_OK);
+    };
+    finish_object(
+        ctx,
+        2,
+        HostComIface::DWriteLocalizedStrings,
+        LOCALIZED_STRINGS_SLOTS,
+        ObjectRecord::LocalizedStrings(LocalizedStringsRecord::single(text)),
+    )
+}
+
 /// Load a face into an owned font (honoring the collection index of a `.ttc`).
+///
+/// Loading copies and parses the whole file, and every metrics call asks for
+/// it, so a loaded face stays loaded for the process.
 fn load_face(id: fontdb::ID) -> Option<FontArc> {
-    let db = font_db();
-    db.with_face_data(id, |data, index| {
-        FontVec::try_from_vec_and_index(data.to_vec(), index)
-            .ok()
-            .map(FontArc::from)
-    })
-    .flatten()
+    static LOADED: OnceLock<Mutex<HashMap<fontdb::ID, FontArc>>> = OnceLock::new();
+    let mut loaded = LOADED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(font) = loaded.get(&id) {
+        return Some(font.clone());
+    }
+    let font = font_db()
+        .with_face_data(id, |data, index| {
+            FontVec::try_from_vec_and_index(data.to_vec(), index)
+                .ok()
+                .map(FontArc::from)
+        })
+        .flatten()?;
+    loaded.insert(id, font.clone());
+    Some(font)
 }
 
 /// The loaded font for `family` + axes, or `None` on a host with no fonts.
@@ -353,23 +633,25 @@ fn face_index(id: fontdb::ID) -> u32 {
 /// Whether the face's outlines are CFF (`OTTO`) rather than TrueType glyf.
 fn face_type(id: fontdb::ID) -> u32 {
     font_db()
-        .with_face_data(id, |data, _index| {
-            if data.starts_with(b"OTTO") {
-                FONT_FACE_CFF
-            } else {
-                FONT_FACE_TRUETYPE
-            }
-        })
+        .with_face_data(id, |data, _index| outline_type(data))
         .unwrap_or(FONT_FACE_TRUETYPE)
 }
 
-/// The face's PostScript name, or its family name when it has none.
-fn face_name(id: fontdb::ID, family: &str) -> String {
+/// The `DWRITE_FONT_FACE_TYPE` a font file's magic number implies.
+fn outline_type(data: &[u8]) -> u32 {
+    if data.starts_with(b"OTTO") {
+        FONT_FACE_CFF
+    } else {
+        FONT_FACE_TRUETYPE
+    }
+}
+
+/// The face's PostScript name, when it has one.
+fn post_script_name(id: fontdb::ID) -> Option<String> {
     font_db()
         .face(id)
         .map(|info| info.post_script_name.clone())
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| family.to_owned())
 }
 
 // ── design-unit metrics ────────────────────────────────────────────────────
@@ -488,21 +770,21 @@ fn glyph_metrics_for(font: &FontArc, metrics: &FontMetrics, glyph: u16) -> Vec<u
     let top = bounds.map_or(0.0, |rect| rect.max.y);
     let advance_height = u32::from(metrics.ascent) + u32::from(metrics.descent);
     let top_side_bearing = design_i16(f32::from(metrics.ascent) - top);
-    let mut bytes = Vec::with_capacity(28);
-    bytes.extend_from_slice(&left_side_bearing.to_le_bytes());
-    bytes.extend_from_slice(&advance_width.to_le_bytes());
+    // `DWRITE_GLYPH_METRICS` is seven 4-byte fields (leftSideBearing,
+    // advanceWidth, rightSideBearing, topSideBearing, advanceHeight,
+    // bottomSideBearing, verticalOriginY); narrower encodings shift every
+    // field the guest reads after the first.
     let right_side_bearing = i32::from(advance_width)
         .saturating_sub(i32::from(left_side_bearing))
-        .saturating_sub(design_i16(width).into());
-    bytes.extend_from_slice(
-        &u32::try_from(right_side_bearing.max(0))
-            .unwrap_or(0)
-            .to_le_bytes(),
-    );
+        .saturating_sub(i32::from(design_i16(width)));
+    let mut bytes = Vec::with_capacity(28);
+    bytes.extend_from_slice(&i32::from(left_side_bearing).to_le_bytes());
+    bytes.extend_from_slice(&u32::from(advance_width).to_le_bytes());
+    bytes.extend_from_slice(&right_side_bearing.max(0).to_le_bytes());
     bytes.extend_from_slice(&i32::from(top_side_bearing).to_le_bytes());
     bytes.extend_from_slice(&advance_height.to_le_bytes());
-    bytes.extend_from_slice(&0_u32.to_le_bytes());
-    bytes.extend_from_slice(&u32::from(metrics.ascent).to_le_bytes());
+    bytes.extend_from_slice(&0_i32.to_le_bytes());
+    bytes.extend_from_slice(&i32::from(metrics.ascent).to_le_bytes());
     bytes
 }
 
@@ -843,7 +1125,61 @@ fn measure(units: &[u16], format: &TextFormatRecord, max_width: f32) -> LaidOut 
 /// One `IDWriteFontCollection`: the family names it enumerated.
 #[derive(Debug, Clone, Default)]
 struct CollectionRecord {
-    families: Vec<String>,
+    /// `None` for the system collection, whose names are read when first asked
+    /// for: a guest fetches the collection at startup, holding up every other
+    /// guest thread for as long as the call takes, and looks into it later.
+    families: Option<Vec<String>>,
+    /// The faces of a custom collection; empty for the system one, whose faces
+    /// the font database enumerates.
+    custom: Vec<FontFaceRecord>,
+}
+
+impl CollectionRecord {
+    /// The family names, sorted.
+    fn families(&self) -> &[String] {
+        self.families
+            .as_deref()
+            .unwrap_or_else(|| system_family_list())
+    }
+
+    /// The family at `index` of the collection object `this`.
+    fn family(&self, this: u64, index: u32) -> Option<FamilyRecord> {
+        let name = self.families().get(usize::try_from(index).ok()?)?;
+        let faces = if self.custom.is_empty() {
+            system_faces(name)
+        } else {
+            self.custom
+                .iter()
+                .filter(|face| face.family == *name)
+                .cloned()
+                .collect()
+        };
+        Some(FamilyRecord {
+            collection: this,
+            name: name.clone(),
+            faces,
+        })
+    }
+}
+
+/// The installed faces of `family`.
+fn system_faces(family: &str) -> Vec<FontFaceRecord> {
+    family_faces(family)
+        .into_iter()
+        .map(|axes| FontFaceRecord {
+            family: family.to_owned(),
+            axes,
+            custom: None,
+        })
+        .collect()
+}
+
+/// One `IDWriteFontList`: the fonts a `GetMatchingFonts` returned.
+#[derive(Debug, Clone, Default)]
+struct ListRecord {
+    /// Collection the list came from (its `GetFontCollection` answer).
+    collection: u64,
+    fonts: Vec<FontFaceRecord>,
 }
 
 /// One `IDWriteFontFamily`.
@@ -853,21 +1189,81 @@ struct FamilyRecord {
     collection: u64,
     name: String,
     /// The faces the family enumerates, in `GetFont(index)` order.
-    faces: Vec<FaceAxes>,
+    faces: Vec<FontFaceRecord>,
 }
 
-/// One `IDWriteFont`.
-#[derive(Debug, Clone, Default)]
-struct FontRecord {
-    family: String,
-    axes: FaceAxes,
-}
-
-/// One `IDWriteFontFace`.
+/// One `IDWriteFont` or `IDWriteFontFace`: which face it is.
 #[derive(Debug, Clone, Default)]
 struct FontFaceRecord {
     family: String,
     axes: FaceAxes,
+    /// Set when the face comes from bytes the guest supplied; `family` and
+    /// `axes` then describe it instead of selecting it.
+    custom: Option<CustomFace>,
+}
+
+/// One face of a guest-supplied font file.
+#[derive(Debug, Clone)]
+struct CustomFace {
+    file: Arc<custom_font::CustomFile>,
+    index: u32,
+}
+
+impl CustomFace {
+    fn loaded(&self) -> Option<&custom_font::LoadedFace> {
+        self.file.face(self.index)
+    }
+}
+
+impl FontFaceRecord {
+    fn font(&self) -> Option<FontArc> {
+        match &self.custom {
+            Some(custom) => custom.loaded().map(|face| face.font.clone()),
+            None => font_for(&self.family, self.axes),
+        }
+    }
+
+    /// `DWRITE_FONT_FACE_TYPE`.
+    fn kind(&self) -> u32 {
+        match &self.custom {
+            Some(custom) => outline_type(custom.file.data()),
+            None => resolve_face(&self.family, self.axes).map_or(FONT_FACE_TRUETYPE, face_type),
+        }
+    }
+
+    /// The face's index inside its font file.
+    fn index(&self) -> u32 {
+        match &self.custom {
+            Some(custom) => custom.index,
+            None => resolve_face(&self.family, self.axes).map_or(0, face_index),
+        }
+    }
+
+    fn table(&self, tag: &[u8; 4]) -> Option<Vec<u8>> {
+        match &self.custom {
+            Some(custom) => sfnt_table_bytes(custom.file.data(), custom.index, tag),
+            None => sfnt_table(resolve_face(&self.family, self.axes)?, tag),
+        }
+    }
+
+    fn post_script_name(&self) -> Option<String> {
+        match &self.custom {
+            Some(custom) => custom
+                .loaded()
+                .map(|face| face.post_script_name.clone())
+                .filter(|name| !name.is_empty()),
+            None => post_script_name(resolve_face(&self.family, self.axes)?),
+        }
+    }
+
+    /// `IDWriteFontFace5::Equals`.
+    fn same(&self, other: &Self) -> bool {
+        match (&self.custom, &other.custom) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.file, &b.file) && a.index == b.index,
+            (None, None) => same_face((&self.family, self.axes), (&other.family, other.axes)),
+            _ => false,
+        }
+    }
 }
 
 /// The formatting parameters `IDWriteTextFormat` and `IDWriteTextLayout` share.
@@ -989,12 +1385,27 @@ impl Default for RenderingParamsRecord {
     }
 }
 
-/// One `IDWriteGlyphRunAnalysis`.
-#[derive(Debug, Clone, Copy, Default)]
+/// One `IDWriteGlyphRunAnalysis`: the rasterized coverage of a glyph run.
+///
+/// The texture exists as host bytes at creation time; `CreateAlphaTexture`
+/// copies the requested sub-rect out of it, so a guest cannot observe later
+/// changes to the run's arrays (DirectWrite snapshots the run too).
+#[derive(Debug, Clone, Default)]
 struct GlyphRunAnalysisRecord {
-    /// Glyphs in the analyzed run.
-    glyph_count: u32,
-    pixels_per_dip: f32,
+    /// The only `DWRITE_TEXTURE_TYPE` answered, from [`texture_type_for`]; the
+    /// mismatched type sees the empty rect / `E_INVALIDARG` real DirectWrite
+    /// reports.
+    texture_type: u32,
+    /// Texture bounds `{left, top, right, bottom}` — the integer pixel rect
+    /// `coverage` spans, in the same space as the run's baseline origin
+    /// (`right`/`bottom` exclusive). All zero when the run has no ink.
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    /// Row-major 1-byte-per-pixel coverage, `(right - left) * (bottom - top)`
+    /// bytes.
+    coverage: Vec<u8>,
 }
 
 /// One `IDWriteLocalizedStrings`.
@@ -1030,31 +1441,76 @@ enum ObjectRecord {
     Factory,
     Collection(CollectionRecord),
     Family(FamilyRecord),
-    Font(FontRecord),
+    List(ListRecord),
+    Font(FontFaceRecord),
     Face(FontFaceRecord),
+    GdiInterop,
     TextFormat(Box<TextFormatRecord>),
     TextLayout(Box<TextLayoutRecord>),
     Typography(TypographyRecord),
     RenderingParams(RenderingParamsRecord),
     GlyphRunAnalysis(GlyphRunAnalysisRecord),
     LocalizedStrings(LocalizedStringsRecord),
+    /// Opaque by design: the interface adds no method to `IUnknown`, and WIE's
+    /// layout draws digits as they are written.
+    NumberSubstitution,
+    FontFallback,
+    FontFile(font_file::FontFileRecord),
+    FontFileLoader,
+    FontFileStream(font_file::FileSource),
 }
 
 impl ObjectRecord {
-    /// The interface this object answers `QueryInterface` for.
-    fn iid(&self) -> &'static [u8; 16] {
+    /// The interfaces this object answers `QueryInterface` for (besides
+    /// `IUnknown`). A versioned interface (`IDWriteFactory6`) may only be
+    /// listed once the object's vtable has every slot up to that version.
+    fn iids(&self) -> &'static [[u8; 16]] {
         match self {
-            Self::Factory => &IID_IDWRITE_FACTORY,
-            Self::Collection(_) => &IID_IDWRITE_FONT_COLLECTION,
-            Self::Family(_) => &IID_IDWRITE_FONT_FAMILY,
-            Self::Font(_) => &IID_IDWRITE_FONT,
-            Self::Face(_) => &IID_IDWRITE_FONT_FACE,
-            Self::TextFormat(_) => &IID_IDWRITE_TEXT_FORMAT,
-            Self::TextLayout(_) => &IID_IDWRITE_TEXT_LAYOUT,
-            Self::Typography(_) => &IID_IDWRITE_TYPOGRAPHY,
-            Self::RenderingParams(_) => &IID_IDWRITE_RENDERING_PARAMS,
-            Self::GlyphRunAnalysis(_) => &IID_IDWRITE_GLYPH_RUN_ANALYSIS,
-            Self::LocalizedStrings(_) => &IID_IDWRITE_LOCALIZED_STRINGS,
+            Self::Factory => &[
+                IID_IDWRITE_FACTORY,
+                IID_IDWRITE_FACTORY1,
+                IID_IDWRITE_FACTORY2,
+                IID_IDWRITE_FACTORY3,
+                IID_IDWRITE_FACTORY4,
+                IID_IDWRITE_FACTORY5,
+                IID_IDWRITE_FACTORY6,
+            ],
+            Self::Collection(_) => &[
+                IID_IDWRITE_FONT_COLLECTION,
+                IID_IDWRITE_FONT_COLLECTION1,
+                IID_IDWRITE_FONT_COLLECTION2,
+            ],
+            Self::Family(_) => &[
+                IID_IDWRITE_FONT_FAMILY,
+                IID_IDWRITE_FONT_FAMILY1,
+                IID_IDWRITE_FONT_FAMILY2,
+            ],
+            Self::List(_) => &[
+                IID_IDWRITE_FONT_LIST,
+                IID_IDWRITE_FONT_LIST1,
+                IID_IDWRITE_FONT_LIST2,
+            ],
+            Self::Font(_) => &[IID_IDWRITE_FONT, IID_IDWRITE_FONT1, IID_IDWRITE_FONT2],
+            Self::Face(_) => &[
+                IID_IDWRITE_FONT_FACE,
+                IID_IDWRITE_FONT_FACE1,
+                IID_IDWRITE_FONT_FACE2,
+                IID_IDWRITE_FONT_FACE3,
+                IID_IDWRITE_FONT_FACE4,
+                IID_IDWRITE_FONT_FACE5,
+            ],
+            Self::GdiInterop => &[IID_IDWRITE_GDI_INTEROP],
+            Self::TextFormat(_) => &[IID_IDWRITE_TEXT_FORMAT],
+            Self::TextLayout(_) => &[IID_IDWRITE_TEXT_LAYOUT],
+            Self::Typography(_) => &[IID_IDWRITE_TYPOGRAPHY],
+            Self::RenderingParams(_) => &[IID_IDWRITE_RENDERING_PARAMS],
+            Self::GlyphRunAnalysis(_) => &[IID_IDWRITE_GLYPH_RUN_ANALYSIS],
+            Self::LocalizedStrings(_) => &[IID_IDWRITE_LOCALIZED_STRINGS],
+            Self::NumberSubstitution => &[IID_IDWRITE_NUMBER_SUBSTITUTION],
+            Self::FontFallback => &[fallback::IID_IDWRITE_FONT_FALLBACK],
+            Self::FontFile(_) => &[font_file::IID_IDWRITE_FONT_FILE],
+            Self::FontFileLoader => &[font_file::IID_IDWRITE_FONT_FILE_LOADER],
+            Self::FontFileStream(_) => &[font_file::IID_IDWRITE_FONT_FILE_STREAM],
         }
     }
 }
@@ -1070,6 +1526,27 @@ struct LiveObject {
 #[derive(Debug, Default)]
 pub struct DWriteState {
     objects: HashMap<u64, LiveObject>,
+    /// The `GetGlyphRunOutline` sequences in flight, keyed by the token the
+    /// guest-call frame's seeds carry: a re-entry arrives with the callee's
+    /// registers, so the script — which bakes the sink call addresses — has to
+    /// live in host state the token can find again.
+    outline_runs: HashMap<u64, OutlineRunState>,
+    /// The next `outline_runs` token.
+    outline_token: u64,
+    /// The `IDWriteFontFile` of each system face handed out so far, by its
+    /// index in the font database.
+    font_files: HashMap<u32, u64>,
+    /// The one `IDWriteFontFileLoader`; 0 until a guest asks for it.
+    font_file_loader: u64,
+    /// The guest-supplied font files still in use, by reference key.
+    custom_files: HashMap<u32, Weak<custom_font::CustomFile>>,
+    /// Numbers the custom reference keys.
+    next_custom_file: u32,
+    /// Font bytes read out of a guest stream whose call sequence is still
+    /// running, by that sequence's scratch address.
+    incoming_font: HashMap<u64, Vec<u8>>,
+    /// Likewise, the faces a running collection enumeration has found so far.
+    incoming_faces: HashMap<u64, Vec<FontFaceRecord>>,
 }
 
 impl DWriteState {
@@ -1112,8 +1589,8 @@ impl DWriteState {
     }
 
     /// The one `[u8; 16]` this object answers `QueryInterface` with.
-    fn iid(&self, object: u64) -> Option<&'static [u8; 16]> {
-        self.record(object).map(ObjectRecord::iid)
+    fn iids(&self, object: u64) -> &'static [[u8; 16]] {
+        self.record(object).map_or(&[], ObjectRecord::iids)
     }
 
     fn collection(&self, object: u64) -> Option<&CollectionRecord> {
@@ -1130,9 +1607,16 @@ impl DWriteState {
         }
     }
 
-    fn font(&self, object: u64) -> Option<&FontRecord> {
+    fn font(&self, object: u64) -> Option<&FontFaceRecord> {
         match self.record(object)? {
             ObjectRecord::Font(record) => Some(record),
+            _ => None,
+        }
+    }
+
+    fn list(&self, object: u64) -> Option<&ListRecord> {
+        match self.record(object)? {
+            ObjectRecord::List(record) => Some(record),
             _ => None,
         }
     }
@@ -1200,7 +1684,7 @@ impl DWriteState {
 
     fn glyph_run_analysis(&self, object: u64) -> Option<GlyphRunAnalysisRecord> {
         match self.record(object)? {
-            ObjectRecord::GlyphRunAnalysis(record) => Some(*record),
+            ObjectRecord::GlyphRunAnalysis(record) => Some(record.clone()),
             _ => None,
         }
     }
@@ -1292,7 +1776,7 @@ pub(crate) fn glyph_mask(
         stretch,
     };
     let font = font_for(family, axes)?;
-    let scaled = font.as_scaled(ab_glyph::PxScale::from(font_size));
+    let scaled = font.as_scaled(em_px_scale(&font, font_size, font_size));
     let id = ab_glyph::GlyphId(glyph);
     let advance = scaled.h_advance(id);
     let positioned = scaled.outline_glyph(ab_glyph::Glyph {
@@ -1377,8 +1861,924 @@ pub(crate) fn glyph_advance(
     let Some(font) = font_for(family, axes) else {
         return font_size * FALLBACK_ADVANCE_RATIO;
     };
-    font.as_scaled(ab_glyph::PxScale::from(font_size))
+    font.as_scaled(em_px_scale(&font, font_size, font_size))
         .h_advance(ab_glyph::GlyphId(glyph))
+}
+
+// ── glyph-run analysis (`IDWriteFactory::CreateGlyphRunAnalysis`) ──────────
+
+/// One glyph of a guest run at its resolved pen position in analysis space.
+struct AnalysisGlyph {
+    id: u16,
+    x: f32,
+    y: f32,
+}
+
+/// The texture type an analysis produces, and the only type
+/// `GetAlphaTextureBounds` / `CreateAlphaTexture` accept for it: aliased mode
+/// and greyscale antialiasing rasterize one coverage byte per pixel, everything
+/// else the ClearType three-channel texture.
+fn texture_type_for(rendering_mode: u32, antialias_mode: u32) -> u32 {
+    if rendering_mode == RENDERING_MODE_ALIASED || antialias_mode == TEXT_ANTIALIAS_MODE_GRAYSCALE {
+        TEXTURE_ALIASED_1X1
+    } else {
+        TEXTURE_CLEARTYPE_3X1
+    }
+}
+
+/// Rasterize a resolved glyph run into one shared coverage buffer.
+///
+/// Glyph outlines are scaled to `scale_x`/`scale_y` pixels per em (the run's
+/// `fontEmSize` times the transform, times `pixelsPerDip` on the v1 overload)
+/// and placed at their pen positions; the union of their integer pixel rects
+/// becomes the analysis's texture bounds. A run with no ink — whitespace, an
+/// empty run, or a texture past [`MAX_ANALYSIS_PIXELS`] — reports the empty
+/// rect rather than a fake one.
+fn analyze_glyph_run(
+    font: &FontArc,
+    glyphs: &[AnalysisGlyph],
+    scale_x: f32,
+    scale_y: f32,
+    rendering_mode: u32,
+) -> GlyphRunAnalysisRecord {
+    let mut record = GlyphRunAnalysisRecord::default();
+    if !scale_x.is_finite() || !scale_y.is_finite() || scale_x <= 0.0 || scale_y <= 0.0 {
+        return record;
+    }
+    let (snap_x, snap_y) = pixel_snapping(rendering_mode);
+    let scaled = font.as_scaled(em_px_scale(font, scale_x, scale_y));
+    let mut placed: Vec<(ab_glyph::OutlinedGlyph, i32, i32)> = Vec::new();
+    let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for glyph in glyphs {
+        let x = if snap_x { glyph.x.round() } else { glyph.x };
+        let y = if snap_y { glyph.y.round() } else { glyph.y };
+        let Some(positioned) = scaled.outline_glyph(ab_glyph::Glyph {
+            id: ab_glyph::GlyphId(glyph.id),
+            scale: scaled.scale(),
+            position: ab_glyph::point(x, y),
+        }) else {
+            continue;
+        };
+        let bounds = positioned.px_bounds();
+        let g_left = bounds.min.x.floor() as i32;
+        let g_top = bounds.min.y.floor() as i32;
+        left = left.min(g_left);
+        top = top.min(g_top);
+        right = right.max(bounds.max.x.ceil() as i32);
+        bottom = bottom.max(bounds.max.y.ceil() as i32);
+        placed.push((positioned, g_left, g_top));
+    }
+    if left >= right || top >= bottom {
+        return record;
+    }
+    let width = right.saturating_sub(left);
+    let height = bottom.saturating_sub(top);
+    if i64::from(width) * i64::from(height) > MAX_ANALYSIS_PIXELS {
+        return record;
+    }
+    let mut coverage = vec![0_u8; (width as usize).saturating_mul(height as usize)];
+    for (positioned, g_left, g_top) in placed {
+        positioned.draw(|x, y, value| {
+            let px = g_left + i32::try_from(x).unwrap_or(i32::MAX) - left;
+            let py = g_top + i32::try_from(y).unwrap_or(i32::MAX) - top;
+            if px < 0 || py < 0 || px >= width || py >= height {
+                return;
+            }
+            let index = (py as usize).saturating_mul(width as usize) + (px as usize);
+            if let Some(slot) = coverage.get_mut(index) {
+                let alpha = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                *slot = alpha.max(*slot);
+            }
+        });
+    }
+    record.left = left;
+    record.top = top;
+    record.right = right;
+    record.bottom = bottom;
+    record.coverage = coverage;
+    record
+}
+
+/// The `ab_glyph` scale for a font size given in pixels per em.
+///
+/// `PxScale` is not pixels per em: it is the pixel height of `ascent -
+/// descent`, so passing an em size straight in drew every glyph smaller than
+/// DirectWrite (and the layout, which measures per em) by `height / upem`,
+/// typically 15-20 %.
+fn em_px_scale(font: &FontArc, em_x: f32, em_y: f32) -> ab_glyph::PxScale {
+    let upem = font
+        .units_per_em()
+        .filter(|upem| *upem > 0.0)
+        .unwrap_or(1000.0);
+    let height_per_em = font.height_unscaled() / upem;
+    ab_glyph::PxScale {
+        x: em_x * height_per_em,
+        y: em_y * height_per_em,
+    }
+}
+
+/// Which pen-position axes a `DWRITE_RENDERING_MODE` snaps to whole pixels.
+///
+/// Hinted DirectWrite grid-fits ALIASED (1), GDI_CLASSIC (2) and GDI_NATURAL
+/// (3) on both axes and NATURAL (4) vertically only; NATURAL_SYMMETRIC,
+/// OUTLINE and the DEFAULT/unknown modes keep subpixel positions. Without a
+/// bytecode hinter, snapping the pen is what keeps a 1-px stem on one pixel
+/// column instead of smearing it grey across two.
+fn pixel_snapping(rendering_mode: u32) -> (bool, bool) {
+    match rendering_mode {
+        RENDERING_MODE_ALIASED | 2 | 3 => (true, true),
+        4 => (false, true),
+        _ => (false, false),
+    }
+}
+
+/// Read one little-endian `float` from guest memory.
+fn read_guest_f32(ctx: &mut HandlerContext<'_>, address: u64) -> Result<f32> {
+    Ok(f32::from_bits(crate::guest_memory::read_u32(
+        &mut *ctx.engine,
+        address,
+    )?))
+}
+
+/// The arguments one `CreateGlyphRunAnalysis` version passes through, read
+/// from the caller's positional slots.
+struct GlyphRunRequest {
+    run_ptr: u64,
+    transform_ptr: u64,
+    pixels_per_dip: f32,
+    rendering_mode: u32,
+    antialias_mode: u32,
+    origin_x: f32,
+    origin_y: f32,
+    out_index: usize,
+}
+
+/// `IDWriteFactory::CreateGlyphRunAnalysis` (slot 23): the v1 overload, with
+/// `pixelsPerDip` and no grid-fit / antialias parameters. Its out-parameter
+/// sits at argument 8, after the two stack floats.
+fn factory_create_glyph_run_analysis_v1(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let run_ptr = arg(&mut *ctx.engine, 1)?;
+    let transform_ptr = arg(&mut *ctx.engine, 3)?;
+    let pixels_per_dip = read_f32_arg(ctx, 2)?;
+    let rendering_mode = read_u32_arg(ctx, 4)?;
+    let origin_x = read_f32_arg(ctx, 6)?;
+    let origin_y = read_f32_arg(ctx, 7)?;
+    create_glyph_run_analysis(
+        ctx,
+        GlyphRunRequest {
+            run_ptr,
+            transform_ptr,
+            pixels_per_dip,
+            rendering_mode,
+            antialias_mode: TEXT_ANTIALIAS_MODE_CLEARTYPE,
+            origin_x,
+            origin_y,
+            out_index: 8,
+        },
+    )
+}
+
+/// `IDWriteFactory2/3::CreateGlyphRunAnalysis` (slots 30, 31 — the Factory3
+/// overload only widens the rendering-mode enum): no `pixelsPerDip`, out at
+/// argument 9.
+fn factory_create_glyph_run_analysis_v2(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let run_ptr = arg(&mut *ctx.engine, 1)?;
+    let transform_ptr = arg(&mut *ctx.engine, 2)?;
+    let rendering_mode = read_u32_arg(ctx, 3)?;
+    let antialias_mode = read_u32_arg(ctx, 6)?;
+    let origin_x = read_f32_arg(ctx, 7)?;
+    let origin_y = read_f32_arg(ctx, 8)?;
+    create_glyph_run_analysis(
+        ctx,
+        GlyphRunRequest {
+            run_ptr,
+            transform_ptr,
+            pixels_per_dip: 1.0,
+            rendering_mode,
+            antialias_mode,
+            origin_x,
+            origin_y,
+            out_index: 9,
+        },
+    )
+}
+
+/// Build the analysis record for one `CreateGlyphRunAnalysis` call.
+///
+/// `run_ptr` points at the guest's `DWRITE_GLYPH_RUN` (`fontFace`, `fontEmSize`
+/// at +8, `glyphCount` at +12, `glyphIndices` at +16, `glyphAdvances` at +24,
+/// `glyphOffsets` at +32); `transform_ptr` at a `DWRITE_MATRIX`, or 0 for
+/// identity. Glyphs are placed at `origin` + the transform's translation +
+/// cumulative advances + the run's own offsets; the transform's 2×2 part scales
+/// the outlines. The transform's skew terms (and any rotation a guest could
+/// smuggle through them) are ignored — WIE's guests scale and translate only.
+fn create_glyph_run_analysis(
+    ctx: &mut HandlerContext<'_>,
+    request: GlyphRunRequest,
+) -> Result<WinApiHandlerResult> {
+    let GlyphRunRequest {
+        run_ptr,
+        transform_ptr,
+        pixels_per_dip,
+        rendering_mode,
+        antialias_mode,
+        origin_x,
+        origin_y,
+        out_index,
+    } = request;
+    let mut record = if run_ptr == 0 {
+        GlyphRunAnalysisRecord::default()
+    } else {
+        let font_face = crate::guest_memory::read_u64(&mut *ctx.engine, run_ptr)?;
+        let Some(face) = ctx.state.dwrite().face(font_face).cloned() else {
+            return ctx.finish(E_INVALIDARG);
+        };
+        let Some(font) = face.font() else {
+            return ctx.finish(E_FAIL);
+        };
+        let (mut m11, mut m22, mut dx, mut dy) = (1.0_f32, 1.0_f32, 0.0_f32, 0.0_f32);
+        if transform_ptr != 0 {
+            m11 = read_guest_f32(ctx, transform_ptr)?;
+            // +4 and +8 are m12/m21, the skew terms (see above).
+            m22 = read_guest_f32(ctx, transform_ptr.saturating_add(12))?;
+            dx = read_guest_f32(ctx, transform_ptr.saturating_add(16))?;
+            dy = read_guest_f32(ctx, transform_ptr.saturating_add(20))?;
+        }
+        let em_size = read_guest_f32(ctx, run_ptr.saturating_add(8))?;
+        let glyph_count =
+            crate::guest_memory::read_u32(&mut *ctx.engine, run_ptr.saturating_add(12))?;
+        if usize::try_from(glyph_count).unwrap_or(usize::MAX) > MAX_RUN_GLYPHS {
+            return ctx.finish(E_INVALIDARG);
+        }
+        let indices_ptr =
+            crate::guest_memory::read_u64(&mut *ctx.engine, run_ptr.saturating_add(16))?;
+        let advances_ptr =
+            crate::guest_memory::read_u64(&mut *ctx.engine, run_ptr.saturating_add(24))?;
+        let offsets_ptr =
+            crate::guest_memory::read_u64(&mut *ctx.engine, run_ptr.saturating_add(32))?;
+        let mut glyphs = Vec::new();
+        let mut cumulative = 0.0_f32;
+        for index in 0..glyph_count {
+            let slot = u64::from(index);
+            let (advance_offset, ascender_offset) = if offsets_ptr != 0 {
+                let at = offsets_ptr.saturating_add(slot.saturating_mul(8));
+                (
+                    read_guest_f32(ctx, at)?,
+                    read_guest_f32(ctx, at.saturating_add(4))?,
+                )
+            } else {
+                (0.0_f32, 0.0_f32)
+            };
+            let id = if indices_ptr != 0 {
+                crate::guest_memory::read_u16(
+                    &mut *ctx.engine,
+                    indices_ptr.saturating_add(slot.saturating_mul(2)),
+                )?
+            } else {
+                NOTDEF_GLYPH
+            };
+            // `ascenderOffset` is positive above the baseline; analysis space
+            // is y-down, like the texture rect.
+            glyphs.push(AnalysisGlyph {
+                id,
+                x: origin_x + dx + cumulative + advance_offset,
+                y: origin_y + dy - ascender_offset,
+            });
+            if advances_ptr != 0 {
+                cumulative +=
+                    read_guest_f32(ctx, advances_ptr.saturating_add(slot.saturating_mul(4)))?;
+            }
+        }
+        analyze_glyph_run(
+            &font,
+            &glyphs,
+            em_size * m11 * pixels_per_dip,
+            em_size * m22 * pixels_per_dip,
+            rendering_mode,
+        )
+    };
+    record.texture_type = texture_type_for(rendering_mode, antialias_mode);
+    finish_object(
+        ctx,
+        out_index,
+        HostComIface::DWriteGlyphRunAnalysis,
+        GLYPH_RUN_ANALYSIS_SLOTS,
+        ObjectRecord::GlyphRunAnalysis(record),
+    )
+}
+
+/// `IDWriteGlyphRunAnalysis::CreateAlphaTexture`: copy the requested rect of
+/// the analysis's coverage into the guest buffer, ClearType-style (one
+/// coverage byte replicated to R, G, B) or aliased (one byte per pixel).
+fn create_alpha_texture(
+    ctx: &mut HandlerContext<'_>,
+    analysis: &GlyphRunAnalysisRecord,
+    rect_index: usize,
+    buffer_index: usize,
+    size_index: usize,
+) -> Result<WinApiHandlerResult> {
+    let bounds_ptr = arg(&mut *ctx.engine, rect_index)?;
+    let alpha_out = arg(&mut *ctx.engine, buffer_index)?;
+    let buffer_size = read_u32_arg(ctx, size_index)?;
+    if bounds_ptr == 0 || alpha_out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let left = crate::guest_memory::read_i32(&mut *ctx.engine, bounds_ptr)?;
+    let top = crate::guest_memory::read_i32(&mut *ctx.engine, bounds_ptr.saturating_add(4))?;
+    let right = crate::guest_memory::read_i32(&mut *ctx.engine, bounds_ptr.saturating_add(8))?;
+    let bottom = crate::guest_memory::read_i32(&mut *ctx.engine, bounds_ptr.saturating_add(12))?;
+    if right <= left || bottom <= top {
+        return ctx.finish(E_INVALIDARG);
+    }
+    let width = right - left;
+    let height = bottom - top;
+    let channels: i64 = if analysis.texture_type == TEXTURE_ALIASED_1X1 {
+        1
+    } else {
+        3
+    };
+    let required = i64::from(width) * i64::from(height) * channels;
+    if required > i64::from(buffer_size) {
+        return ctx.finish(E_NOT_SUFFICIENT_BUFFER);
+    }
+    let mut bytes = Vec::with_capacity(required as usize);
+    for y in top..bottom {
+        for x in left..right {
+            let value = analysis_coverage_at(analysis, x, y);
+            bytes.extend(std::iter::repeat_n(value, channels as usize));
+        }
+    }
+    write_bytes(&mut *ctx.engine, alpha_out, &bytes)?;
+    ctx.finish(S_OK)
+}
+
+/// One pixel of the analysis's coverage, 0 where the requested rect reaches
+/// past the texture — Qt pads its rect with a glyph margin.
+fn analysis_coverage_at(analysis: &GlyphRunAnalysisRecord, x: i32, y: i32) -> u8 {
+    let width = analysis.right.saturating_sub(analysis.left);
+    if width <= 0
+        || x < analysis.left
+        || x >= analysis.right
+        || y < analysis.top
+        || y >= analysis.bottom
+    {
+        return 0;
+    }
+    let index = ((y - analysis.top) as usize).saturating_mul(width as usize)
+        + ((x - analysis.left) as usize);
+    analysis.coverage.get(index).copied().unwrap_or(0)
+}
+
+/// `IDWriteFontFace::TryGetFontTable`: the raw sfnt table bytes of the face's
+/// font file, copied into freshly allocated coherent guest memory.
+///
+/// The tag DWORD packs its four ASCII bytes little-endian
+/// (`DWRITE_MAKE_OPENTYPE_TAG('O','S','/','2')` is `0x322F534F`), so
+/// `to_le_bytes` spells the sfnt directory's tag. No cache: Qt releases the
+/// table context right after reading it, and the heap's coherent free lists
+/// recycle a block faster than a cache keyed on `(face, tag)` would pay off.
+fn try_get_font_table(
+    ctx: &mut HandlerContext<'_>,
+    face: &FontFaceRecord,
+) -> Result<WinApiHandlerResult> {
+    let tag = read_u32_arg(ctx, 1)?;
+    let data_out = arg(&mut *ctx.engine, 2)?;
+    let size_out = arg(&mut *ctx.engine, 3)?;
+    let context_out = arg(&mut *ctx.engine, 4)?;
+    let exists_out = arg(&mut *ctx.engine, 5)?;
+    if data_out == 0 || size_out == 0 || context_out == 0 || exists_out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    for out in [data_out, context_out] {
+        write_u64(&mut *ctx.engine, out, 0)?;
+    }
+    for out in [size_out, exists_out] {
+        write_u32(&mut *ctx.engine, out, 0)?;
+    }
+    let tag_bytes = tag.to_le_bytes();
+    let Some(table) = face.table(&tag_bytes) else {
+        // No such table: the honest answer is "exists = FALSE".
+        return ctx.finish(S_OK);
+    };
+    let size = u64::try_from(table.len()).unwrap_or(0);
+    let address = ctx
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .alloc_coherent(ctx.engine, size.max(1));
+    if address == 0 {
+        return ctx.finish(E_OUTOFMEMORY);
+    }
+    write_bytes(&mut *ctx.engine, address, &table)?;
+    write_u64(&mut *ctx.engine, data_out, address)?;
+    write_u64(&mut *ctx.engine, context_out, address)?;
+    write_u32(&mut *ctx.engine, size_out, size as u32)?;
+    write_u32(&mut *ctx.engine, exists_out, 1)?;
+    ctx.finish(S_OK)
+}
+
+/// `IDWriteFontFace::ReleaseFontTable`: free the coherent block a
+/// `TryGetFontTable` handed out.
+fn release_font_table(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let context = arg(&mut *ctx.engine, 1)?;
+    if context != 0 {
+        ctx.heap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .free_coherent(ctx.engine, context);
+    }
+    ctx.finish(S_OK)
+}
+
+// ── GetGlyphRunOutline ─────────────────────────────────────────────────────
+
+/// The guest `IDWriteGeometrySink` — the same vtable as
+/// `ID2D1SimplifiedGeometrySink`: slots 0-2 are `IUnknown`, then
+/// `SetFillMode`, `SetSegmentFlags`, `BeginFigure`, `AddLines`, `AddBeziers`,
+/// `EndFigure`, `Close`.
+mod sink_slot {
+    pub(super) const SET_FILL_MODE: u64 = 3;
+    pub(super) const BEGIN_FIGURE: u64 = 5;
+    pub(super) const ADD_LINES: u64 = 6;
+    pub(super) const ADD_BEZIERS: u64 = 7;
+    pub(super) const END_FIGURE: u64 = 8;
+}
+
+/// `D2D1_FILL_MODE_WINDING` — what real DirectWrite passes to the sink.
+const FILL_MODE_WINDING: u64 = 1;
+/// `D2D1_FIGURE_END_CLOSED`.
+const FIGURE_END_CLOSED: u64 = 1;
+
+/// Scratch offset holding the sink pointer for the outline sequence.
+const OUTLINE_SINK: u64 = 0x00;
+
+/// A glyph run this handler still refuses to trace, beyond anything a text
+/// layout produces: the per-glyph loop and the script both scale with it.
+const MAX_OUTLINE_GLYPHS: u32 = 1 << 16;
+
+/// One `GetGlyphRunOutline` sequence in flight.
+#[derive(Debug, Clone)]
+struct OutlineRunState {
+    /// The sink-call script, replayed verbatim on every re-entry.
+    script: Vec<Step>,
+    /// The coherent guest block every point and bezier array lives in, freed
+    /// when the sequence finishes.
+    allocation: u64,
+}
+
+/// One command of a traced glyph outline, in y-down DIPs relative to the
+/// baseline origin.
+///
+/// `Lines` and `Beziers` are the batches one `AddLines`/`AddBeziers` call
+/// consumes: consecutive same-kind curves of a contour merge into one.
+#[derive(Debug, Clone, PartialEq)]
+enum OutlineCmd {
+    Begin([f32; 2]),
+    Lines(Vec<[f32; 2]>),
+    Beziers(Vec<[[f32; 2]; 3]>),
+    End,
+}
+
+/// The outline of one glyph as sink commands.
+///
+/// `scale` is DIPs per design unit (`emSize / units_per_em`); `pen` is the
+/// baseline origin the points are offset by. `ab_glyph` reports curves in
+/// y-up design units, so `y` is flipped, and a curve that starts away from
+/// the previous curve's end starts a new figure.
+fn glyph_outline_cmds(font: &FontArc, glyph: u16, scale: f32, pen: [f32; 2]) -> Vec<OutlineCmd> {
+    let Some(outline) = font.outline(ab_glyph::GlyphId(glyph)) else {
+        return Vec::new();
+    };
+    let to_dips = |point: ab_glyph::Point| [pen[0] + point.x * scale, pen[1] - point.y * scale];
+    let mut cmds: Vec<OutlineCmd> = Vec::new();
+    let mut open = false;
+    // The end of the previous curve, to detect a contour break.
+    let mut last = [0.0_f32; 2];
+    for curve in &outline.curves {
+        let (from, cmd) = match *curve {
+            ab_glyph::OutlineCurve::Line(p1, p2) => (to_dips(p1), OutlinePoint::Line(to_dips(p2))),
+            ab_glyph::OutlineCurve::Quad(p1, ctrl, to) => (
+                to_dips(p1),
+                OutlinePoint::Bezier(quadratic_to_cubic(
+                    &to_dips(p1),
+                    &to_dips(ctrl),
+                    &to_dips(to),
+                )),
+            ),
+            ab_glyph::OutlineCurve::Cubic(p1, ctrl1, ctrl2, to) => (
+                to_dips(p1),
+                OutlinePoint::Bezier([to_dips(ctrl1), to_dips(ctrl2), to_dips(to)]),
+            ),
+        };
+        if open && from != last {
+            cmds.push(OutlineCmd::End);
+            open = false;
+        }
+        if !open {
+            cmds.push(OutlineCmd::Begin(from));
+            open = true;
+        }
+        match cmd {
+            OutlinePoint::Line(to) => match cmds.last_mut() {
+                Some(OutlineCmd::Lines(points)) => points.push(to),
+                _ => cmds.push(OutlineCmd::Lines(vec![to])),
+            },
+            OutlinePoint::Bezier([c1, c2, to]) => match cmds.last_mut() {
+                Some(OutlineCmd::Beziers(segments)) => segments.push([c1, c2, to]),
+                _ => cmds.push(OutlineCmd::Beziers(vec![[c1, c2, to]])),
+            },
+        }
+        last = match cmd {
+            OutlinePoint::Line(to) => to,
+            OutlinePoint::Bezier([_c1, _c2, to]) => to,
+        };
+    }
+    if open {
+        cmds.push(OutlineCmd::End);
+    }
+    cmds
+}
+
+/// One curve's contribution to a figure: a line endpoint, or the three points
+/// of a cubic segment (two controls, then the end).
+enum OutlinePoint {
+    Line([f32; 2]),
+    Bezier([[f32; 2]; 3]),
+}
+
+/// A quadratic bezier's cubic form: the controls sit two thirds of the way
+/// from each endpoint toward the shared quadratic control.
+fn quadratic_to_cubic(from: &[f32; 2], ctrl: &[f32; 2], to: &[f32; 2]) -> [[f32; 2]; 3] {
+    let lerp = |a: f32, b: f32| a + (b - a) * (2.0 / 3.0);
+    [
+        [lerp(from[0], ctrl[0]), lerp(from[1], ctrl[1])],
+        [lerp(to[0], ctrl[0]), lerp(to[1], ctrl[1])],
+        *to,
+    ]
+}
+
+/// `D2D1_POINT_2F` packed the way Win64 passes an 8-byte struct by value: the
+/// two f32 bit patterns in one register, `x` in the low dword.
+fn pack_point(point: [f32; 2]) -> u64 {
+    u64::from(point[0].to_bits()) | (u64::from(point[1].to_bits()) << 32)
+}
+
+/// One sink call, with array addresses still relative to the run's allocation.
+#[derive(Debug, Clone, Copy)]
+enum SinkCall {
+    SetFillMode,
+    BeginFigure([f32; 2]),
+    AddLines { at: u64, count: u32 },
+    AddBeziers { at: u64, count: u32 },
+    EndFigure,
+}
+
+/// `IDWriteFontFace::GetGlyphRunOutline(emSize, glyphIndices, glyphAdvances,
+/// glyphOffsets, glyphCount, isSideways, isRtl, geometrySink)`.
+///
+/// The sink is a guest COM object (Qt's own class), so tracing a run means
+/// calling back into guest code: the contours are computed here into one
+/// coherent guest block, and [`guest_call`] drives a `SetFillMode` /
+/// per-figure `BeginFigure` / `AddLines` / `AddBeziers` / `EndFigure` script
+/// against it. The sink's void methods cannot fail, so no call is checked,
+/// and `Close` is the caller's (`Qt`'s sink `E_NOTIMPL`s it anyway).
+///
+/// A NULL `glyphAdvances` falls back to the face's own advances scaled to
+/// `emSize`; a non-NULL one is used as-is, zeros included — Qt's
+/// `addGlyphsToPath` passes zero advances and positions through
+/// `glyphOffsets`. Sideways runs are traced upright: WIE lays text out
+/// horizontally only, and the rotation a vertical run would need has no
+/// caller here.
+fn font_face_get_glyph_run_outline(
+    ctx: &mut HandlerContext<'_>,
+    face: &FontFaceRecord,
+) -> Result<WinApiHandlerResult> {
+    if let Some(frame) = guest_call::in_flight(ctx)? {
+        // The argument registers belong to the guest callee; the script and
+        // its allocation hang off the token the seeds carry.
+        let token = frame.seeds[0];
+        let Some(run) = ctx.state.dwrite().outline_runs.get(&token) else {
+            return ctx.finish(E_FAIL);
+        };
+        let script = run.script.clone();
+        let allocation = run.allocation;
+        let failed = match guest_call::drive(ctx, &script)? {
+            Outcome::Pending(result) => return Ok(result),
+            Outcome::Done { failed } => failed,
+        };
+        return finish_outline_run(ctx, token, allocation, failed.unwrap_or(S_OK));
+    }
+    let em_size = read_f32_arg(ctx, 1)?;
+    let indices_ptr = arg(&mut *ctx.engine, 2)?;
+    let advances_ptr = arg(&mut *ctx.engine, 3)?;
+    let offsets_ptr = arg(&mut *ctx.engine, 4)?;
+    let glyph_count = read_u32_arg(ctx, 5)?;
+    let is_rtl = read_u32_arg(ctx, 7)? != 0;
+    let sink = arg(&mut *ctx.engine, 8)?;
+    if sink == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    if glyph_count == 0 {
+        return ctx.finish(S_OK);
+    }
+    if indices_ptr == 0
+        || glyph_count > MAX_OUTLINE_GLYPHS
+        || em_size <= 0.0
+        || !em_size.is_finite()
+    {
+        return ctx.finish(E_INVALIDARG);
+    }
+    let Some(font) = face.font() else {
+        return ctx.finish(E_FAIL);
+    };
+    let upem = font
+        .units_per_em()
+        .filter(|upem| *upem > 0.0)
+        .unwrap_or(1000.0);
+    let scale = em_size / upem;
+    let count = usize::try_from(glyph_count).unwrap_or(0);
+
+    // Trace every glyph at its pen position: the run advances by each glyph's
+    // advance (the face's own when the caller passes none), and a glyph sits
+    // at the pen plus its offset — mirrored for a right-to-left run, where
+    // the pen moves left and the glyph hangs off the pen's left side.
+    let mut cmds: Vec<OutlineCmd> = Vec::new();
+    let mut pen_x = 0.0_f32;
+    for index in 0..count {
+        let at = u64::try_from(index).unwrap_or(u64::MAX);
+        let glyph =
+            crate::guest_memory::read_u16(&mut *ctx.engine, indices_ptr.saturating_add(at * 2))?;
+        let advance = if advances_ptr == 0 {
+            font.h_advance_unscaled(ab_glyph::GlyphId(glyph)) * scale
+        } else {
+            // A non-finite advance would poison the pen for the rest of the run.
+            let raw = read_guest_f32(ctx, advances_ptr.saturating_add(at * 4))?;
+            if raw.is_finite() { raw } else { 0.0 }
+        };
+        let (advance_offset, ascender_offset) = if offsets_ptr == 0 {
+            (0.0_f32, 0.0_f32)
+        } else {
+            (
+                read_guest_f32(ctx, offsets_ptr.saturating_add(at * 8))?,
+                read_guest_f32(ctx, offsets_ptr.saturating_add(at * 8 + 4))?,
+            )
+        };
+        let origin_x = if is_rtl {
+            pen_x - advance - advance_offset
+        } else {
+            pen_x + advance_offset
+        };
+        cmds.extend(glyph_outline_cmds(
+            &font,
+            glyph,
+            scale,
+            [origin_x, -ascender_offset],
+        ));
+        pen_x = if is_rtl {
+            pen_x - advance
+        } else {
+            pen_x + advance
+        };
+    }
+
+    // Pack every point and bezier array of the whole run into one coherent
+    // guest block — the arrays the sink calls point at must stay alive across
+    // the re-entries, and one block frees as one.
+    let mut blob: Vec<u8> = Vec::new();
+    let mut calls: Vec<SinkCall> = vec![SinkCall::SetFillMode];
+    for cmd in &cmds {
+        match *cmd {
+            OutlineCmd::Begin(start) => calls.push(SinkCall::BeginFigure(start)),
+            OutlineCmd::End => calls.push(SinkCall::EndFigure),
+            OutlineCmd::Lines(ref points) => {
+                let at = u64::try_from(blob.len()).unwrap_or(u64::MAX);
+                for point in points {
+                    blob.extend_from_slice(&pack_point(*point).to_le_bytes());
+                }
+                calls.push(SinkCall::AddLines {
+                    at,
+                    count: points.len() as u32,
+                });
+            }
+            OutlineCmd::Beziers(ref segments) => {
+                let at = u64::try_from(blob.len()).unwrap_or(u64::MAX);
+                for segment in segments {
+                    for point in segment {
+                        blob.extend_from_slice(&pack_point(*point).to_le_bytes());
+                    }
+                }
+                calls.push(SinkCall::AddBeziers {
+                    at,
+                    count: segments.len() as u32,
+                });
+            }
+        }
+    }
+    let size = u64::try_from(blob.len()).unwrap_or(0);
+    let allocation = ctx
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .alloc_coherent(ctx.engine, size.max(1));
+    if allocation == 0 {
+        return ctx.finish(E_OUTOFMEMORY);
+    }
+    if !blob.is_empty() {
+        write_bytes(&mut *ctx.engine, allocation, &blob)?;
+    }
+    let script: Vec<Step> = calls
+        .iter()
+        .map(|call| match *call {
+            SinkCall::SetFillMode => Step::Call {
+                object: OUTLINE_SINK,
+                slot: sink_slot::SET_FILL_MODE,
+                args: [
+                    Arg::Scratch(OUTLINE_SINK),
+                    Arg::Value(FILL_MODE_WINDING),
+                    Arg::Value(0),
+                    Arg::Value(0),
+                ],
+                check: Check::Ignore,
+            },
+            SinkCall::BeginFigure(start) => Step::Call {
+                object: OUTLINE_SINK,
+                slot: sink_slot::BEGIN_FIGURE,
+                args: [
+                    Arg::Scratch(OUTLINE_SINK),
+                    Arg::Value(pack_point(start)),
+                    Arg::Value(0),
+                    Arg::Value(0),
+                ],
+                check: Check::Ignore,
+            },
+            SinkCall::AddLines { at, count } => Step::Call {
+                object: OUTLINE_SINK,
+                slot: sink_slot::ADD_LINES,
+                args: [
+                    Arg::Scratch(OUTLINE_SINK),
+                    Arg::Value(allocation.saturating_add(at)),
+                    Arg::Value(u64::from(count)),
+                    Arg::Value(0),
+                ],
+                check: Check::Ignore,
+            },
+            SinkCall::AddBeziers { at, count } => Step::Call {
+                object: OUTLINE_SINK,
+                slot: sink_slot::ADD_BEZIERS,
+                args: [
+                    Arg::Scratch(OUTLINE_SINK),
+                    Arg::Value(allocation.saturating_add(at)),
+                    Arg::Value(u64::from(count)),
+                    Arg::Value(0),
+                ],
+                check: Check::Ignore,
+            },
+            SinkCall::EndFigure => Step::Call {
+                object: OUTLINE_SINK,
+                slot: sink_slot::END_FIGURE,
+                args: [
+                    Arg::Scratch(OUTLINE_SINK),
+                    Arg::Value(FIGURE_END_CLOSED),
+                    Arg::Value(0),
+                    Arg::Value(0),
+                ],
+                check: Check::Ignore,
+            },
+        })
+        .collect();
+    let token = {
+        let dwrite = ctx.state.dwrite();
+        dwrite.outline_token = dwrite.outline_token.wrapping_add(1);
+        dwrite.outline_token
+    };
+    ctx.state.dwrite().outline_runs.insert(
+        token,
+        OutlineRunState {
+            script: script.clone(),
+            allocation,
+        },
+    );
+    let frame = guest_call::open(ctx, [token, 0, 0, 0])?;
+    write_u64(&mut *ctx.engine, frame.scratch + OUTLINE_SINK, sink)?;
+    let failed = match guest_call::drive(ctx, &script)? {
+        Outcome::Pending(result) => return Ok(result),
+        Outcome::Done { failed } => failed,
+    };
+    finish_outline_run(ctx, token, allocation, failed.unwrap_or(S_OK))
+}
+
+/// Free the run's guest allocation and report `code` to the caller.
+fn finish_outline_run(
+    ctx: &mut HandlerContext<'_>,
+    token: u64,
+    allocation: u64,
+    code: u64,
+) -> Result<WinApiHandlerResult> {
+    ctx.state.dwrite().outline_runs.remove(&token);
+    ctx.heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .free_coherent(ctx.engine, allocation);
+    ctx.finish(code)
+}
+///
+/// `face_index` selects the offset in a `.ttc` collection; the table directory
+/// is parsed by hand from the file `fontdb` has mapped.
+fn sfnt_table(id: fontdb::ID, tag: &[u8; 4]) -> Option<Vec<u8>> {
+    font_db()
+        .with_face_data(id, |data, index| sfnt_table_bytes(data, index, tag))
+        .flatten()
+}
+
+/// The bytes of the table `tag` names in the sfnt directory at face `index`
+/// of a font file, or `None` when the file has no such table.
+fn sfnt_table_bytes(data: &[u8], index: u32, tag: &[u8; 4]) -> Option<Vec<u8>> {
+    let base = if data.get(0..4) == Some(b"ttcf") {
+        let count = u32::from_be_bytes(data.get(8..12)?.try_into().ok()?) as usize;
+        let index = usize::try_from(index).unwrap_or(usize::MAX);
+        if index >= count {
+            return None;
+        }
+        let at = 12usize.saturating_add(index.saturating_mul(4));
+        u32::from_be_bytes(data.get(at..at.saturating_add(4))?.try_into().ok()?) as usize
+    } else {
+        // A plain file serves one face; a nonzero index names nothing.
+        if index != 0 {
+            return None;
+        }
+        0
+    };
+    let table_count = u16::from_be_bytes(
+        data.get(base.saturating_add(4)..base.saturating_add(6))?
+            .try_into()
+            .ok()?,
+    ) as usize;
+    for record in 0..table_count {
+        let at = base
+            .saturating_add(12)
+            .saturating_add(record.saturating_mul(16));
+        if data.get(at..at.saturating_add(4))? == tag {
+            let offset = u32::from_be_bytes(
+                data.get(at.saturating_add(8)..at.saturating_add(12))?
+                    .try_into()
+                    .ok()?,
+            ) as usize;
+            let length = u32::from_be_bytes(
+                data.get(at.saturating_add(12)..at.saturating_add(16))?
+                    .try_into()
+                    .ok()?,
+            ) as usize;
+            return data
+                .get(
+                    base.saturating_add(offset)..base.saturating_add(offset).saturating_add(length),
+                )
+                .map(<[u8]>::to_vec);
+        }
+    }
+    None
+}
+
+/// The `DWRITE_GLYPH_METRICS` rows for the guest's glyph-index array.
+fn glyph_metrics_rows(
+    ctx: &mut HandlerContext<'_>,
+    font: &FontArc,
+    design: &FontMetrics,
+    indices_ptr: u64,
+    count: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(count.saturating_mul(28));
+    for slot_index in 0..count {
+        let address = indices_ptr.saturating_add(u64::try_from(slot_index).unwrap_or(0) * 2);
+        let glyph = crate::guest_memory::read_u16(&mut *ctx.engine, address)?;
+        out.extend_from_slice(&glyph_metrics_for(font, design, glyph));
+    }
+    Ok(out)
+}
+
+/// GDI-compatible metrics: each row's `advanceWidth` (offset 4 of the 28-byte
+/// `DWRITE_GLYPH_METRICS`) becomes the design-unit value of the advance
+/// rounded to whole pixels at `ppem`, which is what GDI-compatible layout
+/// promises. Unrounded advances put fractional gaps between glyphs that the
+/// pixel-snapped rasterizer then turns into visibly uneven spacing.
+fn round_advances_to_pixels(rows: &mut [u8], units_per_em: f32, ppem: f32) {
+    if !(units_per_em > 0.0 && ppem.is_finite() && ppem > 0.0) {
+        return;
+    }
+    for row in rows.chunks_exact_mut(28) {
+        let Some(field) = row.get_mut(4..8) else {
+            continue;
+        };
+        let mut bytes = [0_u8; 4];
+        bytes.copy_from_slice(field);
+        let design = u32::from_le_bytes(bytes) as f32;
+        let pixels = (design * ppem / units_per_em).round();
+        let rounded = (pixels * units_per_em / ppem).round().max(0.0) as u32;
+        field.copy_from_slice(&rounded.to_le_bytes());
+    }
 }
 
 /// Build a `IDWriteTextFormat`-shaped object directly, for `d2d1`'s text tests.
@@ -1512,18 +2912,32 @@ pub fn dispatch_dwrite(
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
     if let Some((prefix, slot)) = parse_com_slot(name) {
+        tracing::debug!(prefix, slot, "dwrite COM call");
         let result = match prefix {
             "IDWriteFactory" => dispatch_factory(ctx, slot)?,
             "IDWriteFontCollection" => dispatch_collection(ctx, slot)?,
             "IDWriteFontFamily" => dispatch_family(ctx, slot)?,
+            "IDWriteFontList" => dispatch_font_list(ctx, slot)?,
             "IDWriteFont" => dispatch_font(ctx, slot)?,
             "IDWriteFontFace" => dispatch_font_face(ctx, slot)?,
+            "IDWriteGdiInterop" => dispatch_gdi_interop(ctx, slot)?,
             "IDWriteTextFormat" => dispatch_text_format(ctx, slot)?,
             "IDWriteTextLayout" => dispatch_text_layout(ctx, slot)?,
             "IDWriteTypography" => dispatch_typography(ctx, slot)?,
             "IDWriteRenderingParams" => dispatch_rendering_params(ctx, slot)?,
             "IDWriteGlyphRunAnalysis" => dispatch_glyph_run_analysis(ctx, slot)?,
             "IDWriteLocalizedStrings" => dispatch_localized_strings(ctx, slot)?,
+            "IDWriteNumberSubstitution" => {
+                let this = ctx.engine.read_rcx()?;
+                match handle_iunknown(ctx, this, slot)? {
+                    Some(result) => result,
+                    None => ctx.finish(E_NOTIMPL)?,
+                }
+            }
+            "IDWriteFontFallback" => fallback::dispatch_font_fallback(ctx, slot)?,
+            "IDWriteFontFile" => font_file::dispatch_font_file(ctx, slot)?,
+            "IDWriteFontFileLoader" => font_file::dispatch_font_file_loader(ctx, slot)?,
+            "IDWriteFontFileStream" => font_file::dispatch_font_file_stream(ctx, slot)?,
             _ => return Ok(None),
         };
         return Ok(Some(result));
@@ -1618,22 +3032,6 @@ fn not_implemented(ctx: &mut HandlerContext<'_>, index: usize) -> Result<WinApiH
     ctx.finish(E_NOTIMPL)
 }
 
-/// Zero `length` guest bytes, in [`ZERO_PAGE`]-sized writes.
-const ZERO_PAGE: [u8; 256] = [0u8; 256];
-
-/// Zero-fill a guest buffer of `length` bytes.
-fn zero_fill(ctx: &mut HandlerContext<'_>, address: u64, length: usize) -> Result<()> {
-    let mut written = 0usize;
-    while written < length {
-        let take = (length - written).min(ZERO_PAGE.len());
-        let chunk = ZERO_PAGE.get(..take).context("zero-fill chunk")?;
-        let at = address.saturating_add(u64::try_from(written).unwrap_or(0));
-        write_bytes(&mut *ctx.engine, at, chunk)?;
-        written += take;
-    }
-    Ok(())
-}
-
 // ── object plumbing ────────────────────────────────────────────────────────
 
 /// Create a COM object for `iface` and record it; `Ok(0)` when the guest heap
@@ -1690,8 +3088,7 @@ fn handle_iunknown(
             if riid_ptr != 0 {
                 let mut iid = [0u8; 16];
                 read_bytes(&mut *ctx.engine, riid_ptr, &mut iid)?;
-                let own = ctx.state.dwrite().iid(this);
-                let answers = iid == IID_IUNKNOWN || own.is_some_and(|own| iid == *own);
+                let answers = iid == IID_IUNKNOWN || ctx.state.dwrite().iids(this).contains(&iid);
                 if answers {
                     ctx.state.dwrite().add_ref(this);
                     write_u64(&mut *ctx.engine, ppv, this)?;
@@ -1719,9 +3116,10 @@ fn handle_iunknown(
 /// `HRESULT DWriteCreateFactory(DWRITE_FACTORY_TYPE, REFIID, IUnknown **)`
 ///
 /// The shared/isolated distinction has no meaning here — WIE has no cross-lane
-/// font cache to isolate — so both values build the same factory. Anything else
-/// is `E_INVALIDARG`, which is what DirectWrite answers for an unknown enum
-/// value.
+/// font cache to isolate — so both values build the same factory. The factory's
+/// vtable spans every interface up to `IDWriteFactory6`, so each versioned IID
+/// is accepted for the same object. Anything else is `E_INVALIDARG`, which is
+/// what DirectWrite answers for an unknown enum value.
 fn handle_dwrite_create_factory(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let factory_type =
         crate::kernel32::low_u32(ctx.engine.read_rcx()?, "DWriteCreateFactory type")?;
@@ -1737,7 +3135,7 @@ fn handle_dwrite_create_factory(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     if iid_ptr != 0 {
         let mut iid = [0u8; 16];
         read_bytes(&mut *ctx.engine, iid_ptr, &mut iid)?;
-        if iid != IID_IDWRITE_FACTORY && iid != IID_IUNKNOWN {
+        if iid != IID_IUNKNOWN && !ObjectRecord::Factory.iids().contains(&iid) {
             return ctx.finish(E_NOINTERFACE);
         }
     }
@@ -1764,25 +3162,17 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
     }
     match slot {
         // 3: GetSystemFontCollection(ppCollection, checkForUpdates)
-        3 => finish_object(
-            ctx,
-            1,
-            HostComIface::DWriteFontCollection,
-            COLLECTION_SLOTS,
-            ObjectRecord::Collection(CollectionRecord {
-                families: system_family_list(),
-            }),
-        ),
+        3 => finish_system_font_collection(ctx, 1),
         // 4: CreateCustomFontCollection(loader, key, keySize, ppCollection)
-        4 => not_implemented(ctx, 3),
-        // 5, 6: Register/UnregisterFontCollectionLoader(loader)
-        5 | 6 => ctx.finish(E_NOTIMPL),
+        4 => custom_font::factory_create_custom_collection(ctx),
+        // 5, 6: Register/UnregisterFontCollectionLoader(loader) — see 13, 14.
+        5 | 6 => ctx.finish(S_OK),
         // 7: CreateFontFileReference(path, lastWriteTime, ppFile)
-        7 => not_implemented(ctx, 2),
+        7 => not_implemented(ctx, 3),
         // 8: CreateCustomFontFileReference(key, keySize, loader, ppFile)
-        8 => not_implemented(ctx, 3),
+        8 => custom_font::factory_create_custom_file(ctx),
         // 9: CreateFontFace(type, files, count, index, simulations, ppFace)
-        9 => not_implemented(ctx, 5),
+        9 => font_file::factory_create_font_face(ctx),
         // 10: CreateRenderingParams(ppParams)
         10 => finish_object(
             ctx,
@@ -1801,35 +3191,22 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
         ),
         // 12: CreateCustomRenderingParams(gamma, enhancedContrast, clearTypeLevel,
         //     pixelGeometry, renderingMode, ppParams)
-        12 => {
-            let params = RenderingParamsRecord {
-                gamma: read_f32_arg(ctx, 0)?,
-                enhanced_contrast: read_f32_arg(ctx, 1)?,
-                clear_type_level: read_f32_arg(ctx, 2)?,
-                pixel_geometry: read_u32_arg(ctx, 3)?,
-                rendering_mode: read_u32_arg(ctx, 4)?,
-            };
-            finish_object(
-                ctx,
-                5,
-                HostComIface::DWriteRenderingParams,
-                RENDERING_PARAMS_SLOTS,
-                ObjectRecord::RenderingParams(params),
-            )
-        }
-        // 13, 14: Register/UnregisterFontFileLoader(loader)
-        13 | 14 => ctx.finish(E_NOTIMPL),
+        12 => create_custom_rendering_params(ctx, false, 6),
+        // 13, 14: Register/UnregisterFontFileLoader(loader) — a registration
+        // only licenses a loader for slot 8, which takes the loader itself and
+        // is done with it when it returns.
+        13 | 14 => ctx.finish(S_OK),
         // 15: CreateTextFormat(family, collection, weight, style, stretch,
         //     fontSize, locale, ppFormat)
         15 => {
-            let family_ptr = arg(&mut *ctx.engine, 0)?;
+            let family_ptr = arg(&mut *ctx.engine, 1)?;
             let family = read_utf16_arg(ctx, family_ptr, u32::MAX)?;
-            let collection = arg(&mut *ctx.engine, 1)?;
-            let weight = read_u32_arg(ctx, 2)?;
-            let style = read_u32_arg(ctx, 3)?;
-            let stretch = read_u32_arg(ctx, 4)?;
-            let font_size = read_f32_arg(ctx, 5)?;
-            let locale_ptr = arg(&mut *ctx.engine, 6)?;
+            let collection = arg(&mut *ctx.engine, 2)?;
+            let weight = read_u32_arg(ctx, 3)?;
+            let style = read_u32_arg(ctx, 4)?;
+            let stretch = read_u32_arg(ctx, 5)?;
+            let font_size = read_f32_arg(ctx, 6)?;
+            let locale_ptr = arg(&mut *ctx.engine, 7)?;
             let locale = read_utf16_arg(ctx, locale_ptr, u32::MAX)?;
             if weight == 0 || weight > 999 || style > FONT_STYLE_ITALIC || stretch > 9 {
                 return ctx.finish(E_INVALIDARG);
@@ -1848,7 +3225,7 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
             };
             finish_object(
                 ctx,
-                7,
+                8,
                 HostComIface::DWriteTextFormat,
                 TEXT_FORMAT_SLOTS,
                 ObjectRecord::TextFormat(Box::new(format)),
@@ -1862,15 +3239,21 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
             TYPOGRAPHY_SLOTS,
             ObjectRecord::Typography(TypographyRecord::default()),
         ),
-        // 17: GetGdiInterop(ppGdiInterop) — a GDI bridge is a separate subsystem.
-        17 => not_implemented(ctx, 1),
+        // 17: GetGdiInterop(ppGdiInterop)
+        17 => finish_object(
+            ctx,
+            1,
+            HostComIface::DWriteGdiInterop,
+            GDI_INTEROP_SLOTS,
+            ObjectRecord::GdiInterop,
+        ),
         // 18: CreateTextLayout(string, length, format, maxWidth, maxHeight, ppLayout)
         18 => {
-            let string_ptr = arg(&mut *ctx.engine, 0)?;
-            let length = read_u32_arg(ctx, 1)?;
-            let format_ptr = arg(&mut *ctx.engine, 2)?;
-            let max_width = read_f32_arg(ctx, 3)?;
-            let max_height = read_f32_arg(ctx, 4)?;
+            let string_ptr = arg(&mut *ctx.engine, 1)?;
+            let length = read_u32_arg(ctx, 2)?;
+            let format_ptr = arg(&mut *ctx.engine, 3)?;
+            let max_width = read_f32_arg(ctx, 4)?;
+            let max_height = read_f32_arg(ctx, 5)?;
             let format = match ctx.state.dwrite().text_format(format_ptr) {
                 Some(format) => format.clone(),
                 None => return ctx.finish(E_INVALIDARG),
@@ -1885,49 +3268,180 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
             };
             finish_object(
                 ctx,
-                5,
+                6,
                 HostComIface::DWriteTextLayout,
                 TEXT_LAYOUT_SLOTS,
                 ObjectRecord::TextLayout(Box::new(layout)),
             )
         }
         // 19: CreateGdiCompatibleTextLayout(..., ppLayout)
-        19 => not_implemented(ctx, 8),
+        19 => not_implemented(ctx, 9),
         // 20: CreateEllipsisTrimmingSign(format, ppSign)
         20 => not_implemented(ctx, 2),
         // 21: CreateTextAnalyzer(ppAnalyzer)
         21 => not_implemented(ctx, 1),
         // 22: CreateNumberSubstitution(method, locale, ignoreUserOverride, ppSubstitution)
-        22 => not_implemented(ctx, 3),
-        // 23: CreateGlyphRunAnalysis(glyphRun, pixelsPerDip, transform, renderingMode,
-        //     measuringMode, baselineOriginX, baselineOriginY, ppAnalysis)
-        23 => {
-            let glyph_run = arg(&mut *ctx.engine, 0)?;
-            let pixels_per_dip = read_f32_arg(ctx, 1)?;
-            let glyph_count = if glyph_run == 0 {
-                0
-            } else {
-                // `DWRITE_GLYPH_RUN::glyphCount` sits at offset 12.
-                crate::guest_memory::read_u32(&mut *ctx.engine, glyph_run.saturating_add(12))?
-            };
-            let analysis = GlyphRunAnalysisRecord {
-                glyph_count,
-                pixels_per_dip: if pixels_per_dip > 0.0 {
-                    pixels_per_dip
-                } else {
-                    1.0
-                },
-            };
+        22 => {
+            if read_u32_arg(ctx, 1)? > NUMBER_SUBSTITUTION_TRADITIONAL {
+                return ctx.finish(E_INVALIDARG);
+            }
             finish_object(
                 ctx,
-                7,
-                HostComIface::DWriteGlyphRunAnalysis,
-                GLYPH_RUN_ANALYSIS_SLOTS,
-                ObjectRecord::GlyphRunAnalysis(analysis),
+                4,
+                HostComIface::DWriteNumberSubstitution,
+                NUMBER_SUBSTITUTION_SLOTS,
+                ObjectRecord::NumberSubstitution,
             )
         }
+        // 23: CreateGlyphRunAnalysis(glyphRun, pixelsPerDip, transform, renderingMode,
+        //     measuringMode, baselineOriginX, baselineOriginY, ppAnalysis)
+        23 => factory_create_glyph_run_analysis_v1(ctx),
+        // ── IDWriteFactory1 ────────────────────────────────────────────────
+        // 24: GetEudcFontCollection(ppCollection, checkForUpdates)
+        24 => not_implemented(ctx, 1),
+        // 25: CreateCustomRenderingParams(gamma, enhancedContrast,
+        //     grayscaleContrast, clearTypeLevel, pixelGeometry, renderingMode,
+        //     ppParams)
+        25 => create_custom_rendering_params(ctx, true, 7),
+        // ── IDWriteFactory2 ────────────────────────────────────────────────
+        // 26: GetSystemFontFallback(ppFallback)
+        26 => finish_object(
+            ctx,
+            1,
+            HostComIface::DWriteFontFallback,
+            fallback::FONT_FALLBACK_SLOTS,
+            ObjectRecord::FontFallback,
+        ),
+        // 27: CreateFontFallbackBuilder(ppBuilder)
+        27 => not_implemented(ctx, 1),
+        // 28: TranslateColorGlyphRun(originX, originY, run, description,
+        //     measuringMode, transform, palette, ppLayers)
+        28 => no_color_layers(ctx),
+        // 29: CreateCustomRenderingParams(..., renderingMode, gridFitMode, ppParams)
+        29 => create_custom_rendering_params(ctx, true, 8),
+        // 30: CreateGlyphRunAnalysis(glyphRun, transform, renderingMode, measuringMode,
+        //     gridFitMode, antialiasMode, originX, originY, ppAnalysis) — the
+        // Factory2/3 overload (no `pixelsPerDip`), the one Qt's font engine calls.
+        30 | 31 => factory_create_glyph_run_analysis_v2(ctx),
+        // ── IDWriteFactory3 ────────────────────────────────────────────────
+        // 31 shares slot 30's body (the Factory3 overload only widens the
+        // rendering-mode enum).
+        // 32: CreateCustomRenderingParams(...) — same signature as slot 29.
+        32 => create_custom_rendering_params(ctx, true, 8),
+        // 33: CreateFontFaceReference(file, index, simulations, ppReference)
+        33 => not_implemented(ctx, 4),
+        // 34: CreateFontFaceReference(filePath, lastWriteTime, index, simulations,
+        //     ppReference)
+        34 => not_implemented(ctx, 5),
+        // 35: GetSystemFontSet(ppFontSet)
+        35 => not_implemented(ctx, 1),
+        // 36: CreateFontSetBuilder(ppFontSetBuilder)
+        36 => not_implemented(ctx, 1),
+        // 37: CreateFontCollectionFromFontSet(fontSet, ppCollection)
+        37 => not_implemented(ctx, 2),
+        // 38: GetSystemFontCollection(includeDownloadable, ppCollection,
+        //     checkForUpdates)
+        38 => finish_system_font_collection(ctx, 2),
+        // 39: GetFontDownloadQueue(ppQueue)
+        39 => not_implemented(ctx, 1),
+        // ── IDWriteFactory4 ────────────────────────────────────────────────
+        // 40: TranslateColorGlyphRun(origin, run, description, formats,
+        //     measuringMode, transform, palette, ppLayers)
+        40 => no_color_layers(ctx),
+        // 41, 42: ComputeGlyphOrigins(...) — the out-parameter is a caller
+        // array, so there is no pointer to null.
+        41 | 42 => ctx.finish(E_NOTIMPL),
+        // ── IDWriteFactory5 ────────────────────────────────────────────────
+        // 43: CreateFontSetBuilder(ppBuilder)
+        43 => not_implemented(ctx, 1),
+        // 44: CreateInMemoryFontFileLoader(ppLoader)
+        44 => not_implemented(ctx, 1),
+        // 45: CreateHttpFontFileLoader(referrerUrl, fileListUrl, ppLoader)
+        45 => not_implemented(ctx, 3),
+        // 46: AnalyzeContainerType(data) — returns a `DWRITE_CONTAINER_TYPE`,
+        // not an `HRESULT`; `DWRITE_CONTAINER_TYPE_UNKNOWN` is 0.
+        46 => ctx.finish(0),
+        // 47: UnpackFontFile(containerType, data, dataSize, ppUnpackedFontFile)
+        47 => not_implemented(ctx, 4),
+        // ── IDWriteFactory6 ────────────────────────────────────────────────
+        // 48: CreateFontFaceReference(file, index, simulations, axisValues,
+        //     axisCount, ppFaceReference)
+        48 => not_implemented(ctx, 6),
+        // 49: CreateFontResource(file, index, ppFontResource)
+        49 => not_implemented(ctx, 3),
+        // 50: GetSystemFontSet(includeDownloadable, ppFontSet)
+        50 => not_implemented(ctx, 2),
+        // 51: GetSystemFontCollection(includeDownloadable, familyModel,
+        //     ppCollection)
+        51 => finish_system_font_collection(ctx, 3),
+        // 52: CreateFontCollectionFromFontSet(fontSet, familyModel, ppCollection)
+        52 => not_implemented(ctx, 3),
+        // 53: CreateFontSetBuilder(ppBuilder)
+        53 => not_implemented(ctx, 1),
+        // 54: CreateTextFormat(familyName, collection, weight, stretch, style,
+        //     fontSize, localeName, ppFormat)
+        54 => not_implemented(ctx, 7),
         _ => ctx.finish(E_NOTIMPL),
     }
+}
+
+/// Forge the system font collection and store it through the out-pointer at
+/// `out_index` — the collection every `GetSystemFontCollection` version
+/// (`IDWriteFactory` slot 3, `Factory3` slot 38, `Factory6` slot 51) hands out.
+///
+/// The family model (typographic vs. natural) has no effect: WIE enumerates
+/// one flat list of system families either way.
+fn finish_system_font_collection(
+    ctx: &mut HandlerContext<'_>,
+    out_index: usize,
+) -> Result<WinApiHandlerResult> {
+    finish_object(
+        ctx,
+        out_index,
+        HostComIface::DWriteFontCollection,
+        COLLECTION_SLOTS,
+        ObjectRecord::Collection(CollectionRecord {
+            families: None,
+            custom: Vec::new(),
+        }),
+    )
+}
+
+/// `IDWriteFactory::CreateCustomRenderingParams` (slots 12, 25, 29, 32).
+///
+/// The later versions insert a grayscale contrast after the enhanced one
+/// (`has_grayscale`) and, from `Factory2`, a grid-fit mode before the
+/// out-pointer at `out_index`; neither changes how WIE rasterizes.
+fn create_custom_rendering_params(
+    ctx: &mut HandlerContext<'_>,
+    has_grayscale: bool,
+    out_index: usize,
+) -> Result<WinApiHandlerResult> {
+    let rest = if has_grayscale { 4 } else { 3 };
+    let params = RenderingParamsRecord {
+        gamma: read_f32_arg(ctx, 1)?,
+        enhanced_contrast: read_f32_arg(ctx, 2)?,
+        clear_type_level: read_f32_arg(ctx, rest)?,
+        pixel_geometry: read_u32_arg(ctx, rest + 1)?,
+        rendering_mode: read_u32_arg(ctx, rest + 2)?,
+    };
+    finish_object(
+        ctx,
+        out_index,
+        HostComIface::DWriteRenderingParams,
+        RENDERING_PARAMS_SLOTS,
+        ObjectRecord::RenderingParams(params),
+    )
+}
+
+/// `TranslateColorGlyphRun` for a run with no color layers, which is every run:
+/// `IsColorFont` answers FALSE for all faces.
+fn no_color_layers(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let layers = arg(&mut *ctx.engine, 8)?;
+    if layers != 0 {
+        write_u64(&mut *ctx.engine, layers, 0)?;
+    }
+    ctx.finish(DWRITE_E_NOCOLOR)
 }
 
 /// `text` when it is non-empty, `fallback` otherwise.
@@ -1951,37 +3465,12 @@ fn dispatch_collection(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
         // 3: GetFontFamilyCount()
         3 => {
             let count = ctx.state.dwrite().collection(this).map_or(0, |record| {
-                u32::try_from(record.families.len()).unwrap_or(u32::MAX)
+                u32::try_from(record.families().len()).unwrap_or(u32::MAX)
             });
             ctx.finish(u64::from(count))
         }
         // 4: GetFontFamily(index, ppFamily)
-        4 => {
-            let index = read_u32_arg(ctx, 1)?;
-            let family = {
-                let state = ctx.state.dwrite();
-                state.collection(this).and_then(|record| {
-                    record
-                        .families
-                        .get(usize::try_from(index).unwrap_or(usize::MAX))
-                        .map(|name| FamilyRecord {
-                            collection: this,
-                            name: name.clone(),
-                            faces: family_faces(name),
-                        })
-                })
-            };
-            let Some(family) = family else {
-                return ctx.finish(E_INVALIDARG);
-            };
-            finish_object(
-                ctx,
-                2,
-                HostComIface::DWriteFontFamily,
-                FAMILY_SLOTS,
-                ObjectRecord::Family(family),
-            )
-        }
+        4 => collection_get_font_family(ctx, this),
         // 5: FindFamilyName(name, index, exists)
         5 => {
             let name_ptr = arg(&mut *ctx.engine, 1)?;
@@ -2004,8 +3493,47 @@ fn dispatch_collection(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
         }
         // 6: GetFontFromFontFace(fontFace, ppFont)
         6 => not_implemented(ctx, 2),
+        // ── IDWriteFontCollection1 ─────────────────────────────────────────
+        // 7: GetFontSet(ppFontSet)
+        7 => not_implemented(ctx, 1),
+        // 8: GetFontFamily(index, ppFamily) — the v1 overload.
+        8 => collection_get_font_family(ctx, this),
+        // ── IDWriteFontCollection2 ─────────────────────────────────────────
+        // 9: GetFontFamily(index, ppFamily) — the v2 overload.
+        9 => collection_get_font_family(ctx, this),
+        // 10: GetMatchingFonts(familyName, axisValues, axisCount, ppFontList)
+        10 => not_implemented(ctx, 4),
+        // 11: GetFontFamilyModel() — the model `Factory6::GetSystemFontCollection`
+        // was asked for; WIE builds the same flat list either way.
+        11 => ctx.finish(u64::from(FONT_FAMILY_MODEL_TYPOGRAPHIC)),
+        // 12: GetFontSet(ppFontSet)
+        12 => not_implemented(ctx, 1),
         _ => ctx.finish(E_NOTIMPL),
     }
+}
+
+/// `IDWriteFontCollection::GetFontFamily(index, ppFamily)` (slots 4, 8, 9 —
+/// every version redeclares it with the same signature).
+fn collection_get_font_family(
+    ctx: &mut HandlerContext<'_>,
+    this: u64,
+) -> Result<WinApiHandlerResult> {
+    let index = read_u32_arg(ctx, 1)?;
+    let family = ctx
+        .state
+        .dwrite()
+        .collection(this)
+        .and_then(|record| record.family(this, index));
+    let Some(family) = family else {
+        return ctx.finish(E_INVALIDARG);
+    };
+    finish_object(
+        ctx,
+        2,
+        HostComIface::DWriteFontFamily,
+        FAMILY_SLOTS,
+        ObjectRecord::Family(family),
+    )
 }
 
 /// The collection index of `name`: an exact case-insensitive match first, then
@@ -2013,7 +3541,7 @@ fn dispatch_collection(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
 /// finds `"Helvetica"`). `None` for a miss, or for an empty collection.
 fn find_family(record: &CollectionRecord, name: &str) -> Option<(u32, bool)> {
     if let Some((index, _)) = record
-        .families
+        .families()
         .iter()
         .enumerate()
         .find(|(_, family)| family.eq_ignore_ascii_case(name))
@@ -2022,7 +3550,7 @@ fn find_family(record: &CollectionRecord, name: &str) -> Option<(u32, bool)> {
     }
     let canonical = canonical_family(font_db(), name)?;
     let (index, _) = record
-        .families
+        .families()
         .iter()
         .enumerate()
         .find(|(_, family)| family.as_str() == canonical)?;
@@ -2068,31 +3596,7 @@ fn dispatch_family(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
             ctx.finish(u64::from(count))
         }
         // 5: GetFont(index, ppFont)
-        5 => {
-            let index = read_u32_arg(ctx, 1)?;
-            let font = {
-                let state = ctx.state.dwrite();
-                state.family(this).and_then(|record| {
-                    record
-                        .faces
-                        .get(usize::try_from(index).unwrap_or(usize::MAX))
-                        .map(|axes| FontRecord {
-                            family: record.name.clone(),
-                            axes: *axes,
-                        })
-                })
-            };
-            let Some(font) = font else {
-                return ctx.finish(E_INVALIDARG);
-            };
-            finish_object(
-                ctx,
-                2,
-                HostComIface::DWriteFont,
-                FONT_SLOTS,
-                ObjectRecord::Font(font),
-            )
-        }
+        5 | 10 => family_get_font(ctx, this),
         // 6: GetFamilyNames(ppNames)
         6 => {
             let name = ctx
@@ -2120,10 +3624,7 @@ fn dispatch_family(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
             };
             let font = {
                 let state = ctx.state.dwrite();
-                state.family(this).map(|record| FontRecord {
-                    family: record.name.clone(),
-                    axes: best_face(&record.name, axes),
-                })
+                state.family(this).map(|record| best_face(record, axes))
             };
             let Some(font) = font else {
                 return ctx.finish(E_INVALIDARG);
@@ -2137,33 +3638,74 @@ fn dispatch_family(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
             )
         }
         // 8: GetMatchingFonts(weight, stretch, style, ppFonts)
-        8 => {
-            let axes = FaceAxes {
-                weight: read_u32_arg(ctx, 1)?,
-                style: read_u32_arg(ctx, 3)?,
-                stretch: read_u32_arg(ctx, 2)?,
-            };
-            let family = {
-                let state = ctx.state.dwrite();
-                state.family(this).map(|record| FamilyRecord {
-                    collection: record.collection,
-                    name: record.name.clone(),
-                    faces: vec![best_face(&record.name, axes)],
-                })
-            };
-            let Some(family) = family else {
-                return ctx.finish(E_INVALIDARG);
-            };
-            finish_object(
-                ctx,
-                4,
-                HostComIface::DWriteFontFamily,
-                FAMILY_SLOTS,
-                ObjectRecord::Family(family),
-            )
-        }
+        8 => family_get_matching_fonts(ctx, this, 4),
+        // ── IDWriteFontFamily1 ─────────────────────────────────────────────
+        // 9: GetFontLocality() — every face WIE serves is already loaded.
+        9 => ctx.finish(u64::from(DWRITE_LOCALITY_LOCAL)),
+        // 10: GetFont(index, ppFont) — the v1 overload (shares slot 5).
+        // 11: GetFontFaceReference(ppFaceReference)
+        11 => not_implemented(ctx, 2),
+        // ── IDWriteFontFamily2 ─────────────────────────────────────────────
+        // 12: GetMatchingFonts(axisValues, axisCount, ppFontList)
+        12 => family_get_matching_fonts(ctx, this, 3),
+        // 13: GetFontSet(ppFontSet)
+        13 => not_implemented(ctx, 1),
         _ => ctx.finish(E_NOTIMPL),
     }
+}
+
+/// `IDWriteFontFamily::GetFont(index, ppFont)` (slots 5 and 10).
+fn family_get_font(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerResult> {
+    let index = read_u32_arg(ctx, 1)?;
+    let font = {
+        let state = ctx.state.dwrite();
+        state.family(this).and_then(|record| {
+            record
+                .faces
+                .get(usize::try_from(index).unwrap_or(usize::MAX))
+                .cloned()
+        })
+    };
+    let Some(font) = font else {
+        return ctx.finish(E_INVALIDARG);
+    };
+    finish_object(
+        ctx,
+        2,
+        HostComIface::DWriteFont,
+        FONT_SLOTS,
+        ObjectRecord::Font(font),
+    )
+}
+
+/// `IDWriteFontFamily::GetMatchingFonts` — slot 8 (weight/stretch/style, out at
+/// 4) and slot 12 (axis values, out at 3).
+///
+/// Both versions return the family's every face ranked against the requested
+/// axes; WIE's flat list carries no ranking of its own, so the family's face
+/// order is what the guest iterates.
+fn family_get_matching_fonts(
+    ctx: &mut HandlerContext<'_>,
+    this: u64,
+    out_index: usize,
+) -> Result<WinApiHandlerResult> {
+    let list = {
+        let state = ctx.state.dwrite();
+        state.family(this).map(|record| ListRecord {
+            collection: record.collection,
+            fonts: record.faces.clone(),
+        })
+    };
+    let Some(list) = list else {
+        return ctx.finish(E_INVALIDARG);
+    };
+    finish_object(
+        ctx,
+        out_index,
+        HostComIface::DWriteFontList,
+        FONT_LIST_SLOTS,
+        ObjectRecord::List(list),
+    )
 }
 
 /// Null the out-pointer at `address` and report that the object has no owner.
@@ -2174,7 +3716,27 @@ fn finish_object_failed(ctx: &mut HandlerContext<'_>, address: u64) -> Result<Wi
 
 /// The face `family` resolves to under the requested axes, or the default face
 /// when the host has no such family.
-fn best_face(family: &str, axes: FaceAxes) -> FaceAxes {
+fn best_face(family: &FamilyRecord, axes: FaceAxes) -> FontFaceRecord {
+    let custom = family
+        .faces
+        .iter()
+        .filter(|face| face.custom.is_some())
+        .min_by_key(|face| {
+            (
+                face.axes.style != axes.style,
+                face.axes.stretch.abs_diff(axes.stretch),
+                face.axes.weight.abs_diff(axes.weight),
+            )
+        });
+    custom.cloned().unwrap_or_else(|| FontFaceRecord {
+        family: family.name.clone(),
+        axes: best_system_axes(&family.name, axes),
+        custom: None,
+    })
+}
+
+/// The axes of the installed face `family` resolves to.
+fn best_system_axes(family: &str, axes: FaceAxes) -> FaceAxes {
     resolve_face(family, axes)
         .and_then(|id| font_db().face(id).map(FaceAxes::of))
         .unwrap_or_default()
@@ -2201,7 +3763,10 @@ fn dispatch_font(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandler
             FAMILY_SLOTS,
             ObjectRecord::Family(FamilyRecord {
                 collection: 0,
-                faces: family_faces(&font.family),
+                faces: match font.custom {
+                    Some(_) => vec![font.clone()],
+                    None => system_faces(&font.family),
+                },
                 name: font.family.clone(),
             }),
         ),
@@ -2219,8 +3784,8 @@ fn dispatch_font(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandler
         7 => ctx.finish(0),
         // 8: GetFaceNames(ppNames)
         8 => {
-            let name = resolve_face(&font.family, font.axes)
-                .map(|id| face_name(id, &font.family))
+            let name = font
+                .post_script_name()
                 .unwrap_or_else(|| font.family.clone());
             finish_object(
                 ctx,
@@ -2230,28 +3795,13 @@ fn dispatch_font(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandler
                 ObjectRecord::LocalizedStrings(LocalizedStringsRecord::single(name)),
             )
         }
-        // 9: GetInformationalStrings(id, ppStrings, exists) — WIE's face data
-        // has no informational strings, so the honest answer is "none", which
-        // the binding reports by clearing `exists`.
-        9 => {
-            let strings_out = arg(&mut *ctx.engine, 2)?;
-            let exists_out = arg(&mut *ctx.engine, 3)?;
-            if exists_out == 0 {
-                return ctx.finish(E_POINTER);
-            }
-            if strings_out != 0 {
-                write_u64(&mut *ctx.engine, strings_out, 0)?;
-            }
-            write_u32(&mut *ctx.engine, exists_out, 0)?;
-            ctx.finish(S_OK)
-        }
+        // 9: GetInformationalStrings(id, ppStrings, exists)
+        9 => finish_informational_strings(ctx, &font),
         // 10: GetSimulations()
         10 => ctx.finish(0),
         // 11: GetMetrics(metrics)
         11 => {
-            let Some(metrics) =
-                font_for(&font.family, font.axes).map(|font| font_metrics_for(&font))
-            else {
+            let Some(metrics) = font.font().map(|font| font_metrics_for(&font)) else {
                 return ctx.finish(E_FAIL);
             };
             finish_struct(ctx, 1, &metrics.to_bytes())
@@ -2264,30 +3814,147 @@ fn dispatch_font(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandler
                 return ctx.finish(E_POINTER);
             }
             let present = char::from_u32(codepoint)
-                .and_then(|ch| font_for(&font.family, font.axes).map(|font| font.glyph_id(ch)))
+                .and_then(|ch| font.font().map(|font| font.glyph_id(ch)))
                 .is_some_and(|glyph| glyph.0 != NOTDEF_GLYPH);
             write_u32(&mut *ctx.engine, exists_out, u32::from(present))?;
             ctx.finish(S_OK)
         }
         // 13: CreateFontFace(ppFontFace)
-        13 => finish_object(
+        13 | 19 => finish_object(
             ctx,
             1,
             HostComIface::DWriteFontFace,
             FONT_FACE_SLOTS,
-            ObjectRecord::Face(FontFaceRecord {
-                family: font.family.clone(),
-                axes: font.axes,
-            }),
+            ObjectRecord::Face(font),
         ),
+        // ── IDWriteFont1 ───────────────────────────────────────────────────
+        // 14: GetMetrics(metrics) — `DWRITE_FONT_METRICS1`, the base metrics
+        // extended with glyph and sub/superscript boxes WIE leaves at zero.
+        14 => {
+            let Some(metrics) = font.font().map(|font| font_metrics_for(&font)) else {
+                return ctx.finish(E_FAIL);
+            };
+            finish_struct(ctx, 1, &metrics1_bytes(&metrics))
+        }
+        // 15: GetPanose(panose) — `fontdb` carries no PANOSE; the all-zero
+        // record is the "no classification" answer.
+        15 => finish_struct(ctx, 1, &[0u8; 10]),
+        // 16: GetUnicodeRanges(maxRangeCount, ranges, actualRangeCount)
+        16 => finish_unicode_ranges(ctx, font.font()),
+        // 17: IsMonospacedFont()
+        17 => ctx.finish(0),
+        // ── IDWriteFont2 ───────────────────────────────────────────────────
+        // 18: IsColorFont()
+        18 => ctx.finish(0),
+        // ── IDWriteFont3 ───────────────────────────────────────────────────
+        // 19: CreateFontFace(ppFontFace) — shares slot 13's body.
+        // 20: Equals(font)
+        20 => {
+            let other = arg(&mut *ctx.engine, 1)?;
+            let equal = matches!(
+                ctx.state.dwrite().record(other),
+                Some(ObjectRecord::Font(other)) if font.same(other)
+            );
+            ctx.finish(u64::from(equal))
+        }
+        // 21: GetFontFaceReference(ppFaceReference)
+        21 => not_implemented(ctx, 2),
+        // 22: HasCharacter(unicodeValue, exists)
+        22 => {
+            let codepoint = read_u32_arg(ctx, 1)?;
+            let exists_out = arg(&mut *ctx.engine, 2)?;
+            if exists_out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let present = char::from_u32(codepoint)
+                .and_then(|ch| font.font().map(|font| font.glyph_id(ch)))
+                .is_some_and(|glyph| glyph.0 != NOTDEF_GLYPH);
+            write_u32(&mut *ctx.engine, exists_out, u32::from(present))?;
+            ctx.finish(S_OK)
+        }
+        // 23: GetLocality()
+        23 => ctx.finish(u64::from(DWRITE_LOCALITY_LOCAL)),
         _ => ctx.finish(E_NOTIMPL),
     }
+}
+
+/// Encode `DWRITE_FONT_METRICS1` (48 bytes): the base 20-byte metrics followed
+/// by the four glyph-box and eight sub/superscript `i16`s and the typographic
+/// flag, all of which WIE reports as zero.
+fn metrics1_bytes(metrics: &FontMetrics) -> Vec<u8> {
+    let mut bytes = metrics.to_bytes();
+    bytes.extend_from_slice(&[0u8; 28]);
+    bytes
+}
+
+/// `IDWriteFont1::GetUnicodeRanges` / `IDWriteFontFace1::GetUnicodeRanges`
+/// (font slot 16, face slot 21 — identical signatures).
+fn finish_unicode_ranges(
+    ctx: &mut HandlerContext<'_>,
+    font: Option<FontArc>,
+) -> Result<WinApiHandlerResult> {
+    let actual_out = arg(&mut *ctx.engine, 3)?;
+    if actual_out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let ranges = font.as_ref().map(unicode_ranges).unwrap_or_default();
+    write_u32(
+        &mut *ctx.engine,
+        actual_out,
+        u32::try_from(ranges.len()).unwrap_or(u32::MAX),
+    )?;
+    let max_range_count = read_u32_arg(ctx, 1)?;
+    let ranges_ptr = arg(&mut *ctx.engine, 2)?;
+    if ranges_ptr == 0 || ranges.is_empty() {
+        return ctx.finish(S_OK);
+    }
+    let capacity = usize::try_from(max_range_count).unwrap_or(0);
+    if capacity < ranges.len() {
+        return ctx.finish(E_NOT_SUFFICIENT_BUFFER);
+    }
+    let mut bytes = Vec::with_capacity(ranges.len() * 8);
+    for (first, last) in &ranges {
+        bytes.extend_from_slice(&first.to_le_bytes());
+        bytes.extend_from_slice(&last.to_le_bytes());
+    }
+    write_bytes(&mut *ctx.engine, ranges_ptr, &bytes)?;
+    ctx.finish(S_OK)
+}
+
+/// The cmap's Unicode coverage of one face, as merged `[first, last]` ranges.
+///
+/// Built from `ab_glyph`'s cmap iteration (`codepoint_ids`), so a face that
+/// covers exactly what its character map says is what the guest sees. A face
+/// with no mapped codepoints at all reports the Basic Latin block rather than
+/// an empty list, which callers treat as "one range" and not "no font".
+fn unicode_ranges(font: &FontArc) -> Vec<(u32, u32)> {
+    let mut codepoints: Vec<u32> = font.codepoint_ids().map(|(_, ch)| u32::from(ch)).collect();
+    codepoints.sort_unstable();
+    codepoints.dedup();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for codepoint in codepoints {
+        match ranges.last_mut() {
+            Some((_, last)) if codepoint == *last + 1 => *last = codepoint,
+            _ => ranges.push((codepoint, codepoint)),
+        }
+    }
+    if ranges.is_empty() {
+        ranges.push((0x0000, 0xFFFF));
+    }
+    ranges
 }
 
 // ── IDWriteFontFace (18 slots) ─────────────────────────────────────────────
 
 /// `IDWriteFontFace`.
 fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
+    // A `GetGlyphRunOutline` re-entry returns into this dispatch with the
+    // guest sink's `this` in RCX, so the in-flight check must precede the face
+    // lookup — the face's address exists only on the first entry. The handler
+    // ignores the record on that path.
+    if slot == 14 && guest_call::in_flight(ctx)?.is_some() {
+        return font_face_get_glyph_run_outline(ctx, &FontFaceRecord::default());
+    }
     let this = ctx.engine.read_rcx()?;
     if let Some(result) = handle_iunknown(ctx, this, slot)? {
         return Ok(result);
@@ -2299,26 +3966,14 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
     match slot {
         // 3: GetType()
         3 => {
-            let kind = resolve_face(&face.family, face.axes).map_or(FONT_FACE_TRUETYPE, face_type);
+            let kind = face.kind();
             ctx.finish(u64::from(kind))
         }
-        // 4: GetFiles(numberOfFiles, fontFiles) — a face WIE loaded from the
-        // system database has no `IDWriteFontFile` behind it. A real face
-        // always has at least one, so S_OK with a count of 0 is a lie a caller
-        // acts on: Skia's `FindByDWriteFont` then fetches "the" file and calls
-        // its `GetLoader` through a null pointer. Unsupported, like every
-        // other font-file path here.
-        4 => {
-            let count_out = arg(&mut *ctx.engine, 1)?;
-            if count_out == 0 {
-                return ctx.finish(E_POINTER);
-            }
-            write_u32(&mut *ctx.engine, count_out, 0)?;
-            not_implemented(ctx, 2)
-        }
+        // 4: GetFiles(numberOfFiles, fontFiles)
+        4 => font_file::face_get_files(ctx, &face),
         // 5: GetIndex()
         5 => {
-            let index = resolve_face(&face.family, face.axes).map_or(0, face_index);
+            let index = face.index();
             ctx.finish(u64::from(index))
         }
         // 6: GetSimulations()
@@ -2327,16 +3982,14 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
         7 => ctx.finish(0),
         // 8: GetMetrics(metrics)
         8 => {
-            let Some(metrics) =
-                font_for(&face.family, face.axes).map(|font| font_metrics_for(&font))
-            else {
+            let Some(metrics) = face.font().map(|font| font_metrics_for(&font)) else {
                 return ctx.finish(E_FAIL);
             };
             finish_struct(ctx, 1, &metrics.to_bytes())
         }
         // 9: GetGlyphCount()
         9 => {
-            let count = font_for(&face.family, face.axes).map_or(0, |font| {
+            let count = face.font().map_or(0, |font| {
                 u32::try_from(font.glyph_count()).unwrap_or(u32::MAX)
             });
             ctx.finish(u64::from(count))
@@ -2349,7 +4002,7 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
             if indices_ptr == 0 || metrics_ptr == 0 {
                 return ctx.finish(E_POINTER);
             }
-            let Some(font) = font_for(&face.family, face.axes) else {
+            let Some(font) = face.font() else {
                 return ctx.finish(E_FAIL);
             };
             let design = font_metrics_for(&font);
@@ -2372,7 +4025,7 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
             if codepoints_ptr == 0 || indices_ptr == 0 {
                 return ctx.finish(E_POINTER);
             }
-            let Some(font) = font_for(&face.family, face.axes) else {
+            let Some(font) = face.font() else {
                 return ctx.finish(E_FAIL);
             };
             let count = usize::try_from(glyph_count).unwrap_or(0);
@@ -2390,28 +4043,471 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
             ctx.finish(S_OK)
         }
         // 12: TryGetFontTable(openTypeTableTag, tableData, tableSize, tableContext, exists)
-        12 => {
-            let data_out = arg(&mut *ctx.engine, 2)?;
-            let size_out = arg(&mut *ctx.engine, 3)?;
-            let context_out = arg(&mut *ctx.engine, 4)?;
-            let exists_out = arg(&mut *ctx.engine, 5)?;
-            for out in [data_out, context_out] {
-                if out != 0 {
-                    write_u64(&mut *ctx.engine, out, 0)?;
-                }
+        12 => try_get_font_table(ctx, &face),
+        // 13: ReleaseFontTable(tableContext)
+        13 => release_font_table(ctx),
+        // 14: GetGlyphRunOutline(emSize, glyphIndices, glyphAdvances,
+        //     glyphOffsets, glyphCount, isSideways, isRtl, geometrySink) —
+        // traced with `ab_glyph` and fed to the guest's geometry sink through
+        // a guest_call script.
+        14 => font_face_get_glyph_run_outline(ctx, &face),
+        // 15: GetRecommendedRenderingMode.
+        15 => ctx.finish(E_NOTIMPL),
+        // 16: GetGdiCompatibleMetrics(emSize, pixelsPerDip, transform, fontMetrics)
+        // — the design-unit answer the base `GetMetrics` gives; the GDI
+        // rounding the parameters select is not required for WIE's callers.
+        16 => {
+            let Some(metrics) = face.font().map(|font| font_metrics_for(&font)) else {
+                return ctx.finish(E_FAIL);
+            };
+            finish_struct(ctx, 4, &metrics.to_bytes())
+        }
+        // 17: GetGdiCompatibleGlyphMetrics(emSize, pixelsPerDip, transform,
+        //     useGdiNatural, glyphIndices, glyphCount, glyphMetrics, isSideways)
+        // — the design-unit rows `GetDesignGlyphMetrics` gives (Qt's
+        // `recalcAdvances` calls this on the full-hinting path).
+        17 => {
+            let indices_ptr = arg(&mut *ctx.engine, 5)?;
+            let glyph_count = read_u32_arg(ctx, 6)?;
+            let metrics_ptr = arg(&mut *ctx.engine, 7)?;
+            if indices_ptr == 0 || metrics_ptr == 0 {
+                return ctx.finish(E_POINTER);
             }
-            for out in [size_out, exists_out] {
-                if out != 0 {
-                    write_u32(&mut *ctx.engine, out, 0)?;
-                }
-            }
+            let Some(font) = face.font() else {
+                return ctx.finish(E_FAIL);
+            };
+            let em_size = read_f32_arg(ctx, 1)?;
+            let pixels_per_dip = read_f32_arg(ctx, 2)?;
+            let transform_ptr = arg(&mut *ctx.engine, 3)?;
+            let m11 = if transform_ptr == 0 {
+                1.0
+            } else {
+                read_guest_f32(ctx, transform_ptr)?
+            };
+            let design = font_metrics_for(&font);
+            let count = usize::try_from(glyph_count).unwrap_or(0);
+            let mut out = glyph_metrics_rows(ctx, &font, &design, indices_ptr, count)?;
+            round_advances_to_pixels(
+                &mut out,
+                f32::from(design.design_units_per_em),
+                em_size * pixels_per_dip * m11.abs(),
+            );
+            write_bytes(&mut *ctx.engine, metrics_ptr, &out)?;
             ctx.finish(S_OK)
         }
-        // 13: ReleaseFontTable(tableContext)
-        13 => ctx.finish(S_OK),
-        // 14..17: glyph-run outlining, rendering-mode selection and the GDI
-        // compatible metric variants.
-        14..=17 => ctx.finish(E_NOTIMPL),
+        // ── IDWriteFontFace1 ───────────────────────────────────────────────
+        // 18: GetMetrics(metrics) — see the font slot 14 twin.
+        18 => {
+            let Some(metrics) = face.font().map(|font| font_metrics_for(&font)) else {
+                return ctx.finish(E_FAIL);
+            };
+            finish_struct(ctx, 1, &metrics1_bytes(&metrics))
+        }
+        // 19: GetGdiCompatibleMetrics(emSize, pixelsPerDip, transform, metrics) —
+        // the Face1 twin of slot 16, with the 48-byte `DWRITE_FONT_METRICS1`
+        // the v1 interface declares.
+        19 => {
+            let Some(metrics) = face.font().map(|font| font_metrics_for(&font)) else {
+                return ctx.finish(E_FAIL);
+            };
+            finish_struct(ctx, 4, &metrics1_bytes(&metrics))
+        }
+        // 20: GetCaretMetrics(caretMetrics) — slope/offset values the
+        // rasterizer lane does not consume; the zero record is "vertical".
+        20 => finish_struct(ctx, 1, &[0u8; 6]),
+        // 21: GetUnicodeRanges(maxRangeCount, ranges, actualRangeCount)
+        21 => finish_unicode_ranges(ctx, face.font()),
+        // 22: IsMonospacedFont()
+        22 => ctx.finish(0),
+        // 23, 24: GetDesignGlyphAdvances / GetGdiCompatibleGlyphAdvances
+        23 | 24 => ctx.finish(E_NOTIMPL),
+        // 25: GetKerningPairAdjustments(...)
+        25 => ctx.finish(E_NOTIMPL),
+        // 26: HasKerningPairs()
+        26 => ctx.finish(0),
+        // 27: GetRecommendedRenderingMode(...)
+        27 => ctx.finish(E_NOTIMPL),
+        // 28: GetVerticalGlyphVariants(...)
+        28 => ctx.finish(E_NOTIMPL),
+        // 29: HasVerticalGlyphVariants()
+        29 => ctx.finish(0),
+        // ── IDWriteFontFace2 ───────────────────────────────────────────────
+        // 30: IsColorFont()
+        30 => ctx.finish(0),
+        // 31: GetColorPaletteCount()
+        31 => ctx.finish(0),
+        // 32: GetPaletteEntryCount()
+        32 => ctx.finish(0),
+        // 33: GetPaletteEntries(...)
+        33 => ctx.finish(E_NOTIMPL),
+        // 34: GetRecommendedRenderingMode(...) — the v2 overload.
+        34 => ctx.finish(E_NOTIMPL),
+        // ── IDWriteFontFace3 ───────────────────────────────────────────────
+        // 35: GetFontFaceReference(ppFaceReference)
+        35 => not_implemented(ctx, 1),
+        // 36: GetPanose(panose)
+        36 => finish_struct(ctx, 1, &[0u8; 10]),
+        // 37: GetWeight()
+        37 => ctx.finish(u64::from(face.axes.weight)),
+        // 38: GetStretch()
+        38 => ctx.finish(u64::from(face.axes.stretch)),
+        // 39: GetStyle()
+        39 => ctx.finish(u64::from(face.axes.style)),
+        // 40: GetFamilyNames(ppNames)
+        40 => {
+            let name = face.family.clone();
+            finish_object(
+                ctx,
+                1,
+                HostComIface::DWriteLocalizedStrings,
+                LOCALIZED_STRINGS_SLOTS,
+                ObjectRecord::LocalizedStrings(LocalizedStringsRecord::single(name)),
+            )
+        }
+        // 41: GetFaceNames(ppNames)
+        41 => {
+            let name = face
+                .post_script_name()
+                .unwrap_or_else(|| face.family.clone());
+            finish_object(
+                ctx,
+                1,
+                HostComIface::DWriteLocalizedStrings,
+                LOCALIZED_STRINGS_SLOTS,
+                ObjectRecord::LocalizedStrings(LocalizedStringsRecord::single(name)),
+            )
+        }
+        // 42: GetInformationalStrings(id, ppStrings, exists)
+        42 => finish_informational_strings(ctx, &face),
+        // 43: HasCharacter(unicodeValue, exists)
+        43 => {
+            let codepoint = read_u32_arg(ctx, 1)?;
+            let exists_out = arg(&mut *ctx.engine, 2)?;
+            if exists_out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let present = char::from_u32(codepoint)
+                .and_then(|ch| face.font().map(|font| font.glyph_id(ch)))
+                .is_some_and(|glyph| glyph.0 != NOTDEF_GLYPH);
+            write_u32(&mut *ctx.engine, exists_out, u32::from(present))?;
+            ctx.finish(S_OK)
+        }
+        // 44: GetRecommendedRenderingMode(...) — the v3 overload.
+        44 => ctx.finish(E_NOTIMPL),
+        // 45: IsCharacterLocal(unicodeValue)
+        45 => ctx.finish(1),
+        // 46: IsGlyphLocal(glyphId)
+        46 => ctx.finish(1),
+        // 47: AreCharactersLocal(text, textLength, queueWaitMode, isLocal)
+        // 48: AreGlyphsLocal(glyphs, count, enqueueIfNot, isLocal)
+        47 | 48 => {
+            let local_out = arg(&mut *ctx.engine, 4)?;
+            if local_out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            write_u32(&mut *ctx.engine, local_out, 1)?;
+            ctx.finish(S_OK)
+        }
+        // ── IDWriteFontFace4 ───────────────────────────────────────────────
+        // Overload order here follows the current Windows SDK / mingw-w64
+        // headers (4-arg first, no-arg second) — NOT the older SDK copy under
+        // real_exes/msvc, which has them swapped. The guest's observed calls
+        // (no-arg at slot 50, GetFontResource at 56) pin this order.
+        // 49: GetGlyphImageFormats(glyph, pixelsPerEmSize, availableFormats,
+        // formats)
+        49 => finish_u32(ctx, 4, GLYPH_IMAGE_FORMATS_OUTLINE),
+        // 50: GetGlyphImageFormats() — the outline formats only, no color.
+        50 => ctx.finish(u64::from(GLYPH_IMAGE_FORMATS_OUTLINE)),
+        // 51: GetGlyphImageData(...) — no color-bitmap formats to serve.
+        51 => ctx.finish(E_NOTIMPL),
+        // 52: ReleaseGlyphImageData(context)
+        52 => ctx.finish(S_OK),
+        // ── IDWriteFontFace5 ───────────────────────────────────────────────
+        // 53: GetFontAxisValueCount() — the faces WIE serves expose no
+        // variation axes.
+        53 => ctx.finish(0),
+        // 54: GetFontAxisValues(values, valueCount) — a count of zero means
+        // nothing to fill.
+        54 => ctx.finish(S_OK),
+        // 55: HasVariations()
+        55 => ctx.finish(0),
+        // 56: GetFontResource(ppResource)
+        56 => not_implemented(ctx, 1),
+        // 57: Equals(fontFace)
+        57 => {
+            let other = arg(&mut *ctx.engine, 1)?;
+            let equal = matches!(
+                ctx.state.dwrite().record(other),
+                Some(ObjectRecord::Face(other)) if face.same(other)
+            );
+            ctx.finish(u64::from(equal))
+        }
+        _ => ctx.finish(E_NOTIMPL),
+    }
+}
+
+// ── IDWriteGdiInterop (8 slots) ────────────────────────────────────────────
+
+/// `IDWriteGdiInterop`.
+///
+/// The bridge a DirectWrite-side caller uses to move between `LOGFONTW`s and
+/// font objects, and to lift a DC's selected font into a font face. WIE has no
+/// real GDI-to-DirectWrite conversion, so both directions go through the same
+/// `family` + axes identity the whole module serves from.
+fn dispatch_gdi_interop(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
+    let this = ctx.engine.read_rcx()?;
+    if let Some(result) = handle_iunknown(ctx, this, slot)? {
+        return Ok(result);
+    }
+    match slot {
+        // 3: CreateFontFromLOGFONT(logfont, ppFont)
+        3 => {
+            let logfont = arg(&mut *ctx.engine, 1)?;
+            if logfont == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let record = font_record_from_logfont(ctx, logfont)?;
+            finish_object(
+                ctx,
+                2,
+                HostComIface::DWriteFont,
+                FONT_SLOTS,
+                ObjectRecord::Font(record),
+            )
+        }
+        // 4: ConvertFontToLOGFONT(font, logfont, isSystemFont)
+        4 => {
+            let font_object = arg(&mut *ctx.engine, 1)?;
+            let font_out = arg(&mut *ctx.engine, 2)?;
+            let system_out = arg(&mut *ctx.engine, 3)?;
+            if font_out == 0 || system_out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let Some(font) = ctx.state.dwrite().font(font_object).cloned() else {
+                return ctx.finish(E_INVALIDARG);
+            };
+            write_logfont(
+                ctx,
+                font_out,
+                &font.family,
+                font.axes.weight,
+                font.axes.style,
+            )?;
+            write_u32(&mut *ctx.engine, system_out, 1)?;
+            ctx.finish(S_OK)
+        }
+        // 5: ConvertFontFaceToLOGFONT(fontFace, logfont)
+        5 => {
+            let face_object = arg(&mut *ctx.engine, 1)?;
+            let logfont_out = arg(&mut *ctx.engine, 2)?;
+            if logfont_out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let Some(face) = ctx.state.dwrite().face(face_object).cloned() else {
+                return ctx.finish(E_INVALIDARG);
+            };
+            write_logfont(
+                ctx,
+                logfont_out,
+                &face.family,
+                face.axes.weight,
+                face.axes.style,
+            )?;
+            ctx.finish(S_OK)
+        }
+        // 6: CreateFontFaceFromHdc(hdc, ppFontFace)
+        6 => {
+            let hdc = arg(&mut *ctx.engine, 1)?;
+            let Some(record) = face_record_from_dc(ctx.state, hdc) else {
+                return ctx.finish(E_FAIL);
+            };
+            finish_object(
+                ctx,
+                2,
+                HostComIface::DWriteFontFace,
+                FONT_FACE_SLOTS,
+                ObjectRecord::Face(record),
+            )
+        }
+        // 7: CreateBitmapRenderTarget(hdc, width, height, ppTarget)
+        7 => not_implemented(ctx, 4),
+        _ => ctx.finish(E_NOTIMPL),
+    }
+}
+
+/// Read the face name, weight and italic flag out of a guest `LOGFONTW`.
+fn logfont_face_axes(ctx: &mut HandlerContext<'_>, logfont: u64) -> Result<(String, FaceAxes)> {
+    let name_ptr = logfont.saturating_add(LOGFONTW_FACENAME as u64);
+    let name = read_utf16_arg(ctx, name_ptr, LF_FACESIZE as u32)?;
+    let weight_raw = crate::guest_memory::read_u32(
+        &mut *ctx.engine,
+        logfont.saturating_add(LOGFONTW_WEIGHT as u64),
+    )?;
+    let italic = crate::guest_memory::read_u8(
+        &mut *ctx.engine,
+        logfont.saturating_add(LOGFONTW_ITALIC as u64),
+    )?;
+    // `FW_DONTCARE` (0) means "let the family's default speak", which for a
+    // `LOGFONTW` bridge is the regular weight.
+    let weight = match weight_raw {
+        0 => FONT_WEIGHT_NORMAL,
+        other => other.min(999),
+    };
+    let style = if italic != 0 {
+        FONT_STYLE_ITALIC
+    } else {
+        FONT_STYLE_NORMAL
+    };
+    Ok((
+        pick(name, DEFAULT_FAMILY),
+        FaceAxes {
+            weight,
+            style,
+            stretch: FONT_STRETCH_MEDIUM,
+        },
+    ))
+}
+
+/// The `IDWriteFont` a guest `LOGFONTW` names, resolving like any family
+/// lookup (unknown names fall back to the database's generic sans-serif).
+fn font_record_from_logfont(ctx: &mut HandlerContext<'_>, logfont: u64) -> Result<FontFaceRecord> {
+    let (family, axes) = logfont_face_axes(ctx, logfont)?;
+    Ok(FontFaceRecord {
+        axes: best_system_axes(&family, axes),
+        custom: None,
+        family,
+    })
+}
+
+/// Write a 92-byte `LOGFONTW` describing `family` at `weight`/`style`.
+///
+/// `lfHeight` stays 0 — the caller (`ConvertFontToLOGFONT`'s Qt consumer)
+/// overwrites it with its own pixel size — and the remaining precision and
+/// quality bytes carry DirectWrite's defaults.
+fn write_logfont(
+    ctx: &mut HandlerContext<'_>,
+    address: u64,
+    family: &str,
+    weight: u32,
+    style: u32,
+) -> Result<()> {
+    let mut logfont = vec![0u8; LOGFONTW_SIZE];
+    logfont
+        .get_mut(LOGFONTW_WEIGHT..LOGFONTW_WEIGHT + 4)
+        .context("LOGFONTW weight slot")?
+        .copy_from_slice(&weight.to_le_bytes());
+    if style != FONT_STYLE_NORMAL {
+        *logfont
+            .get_mut(LOGFONTW_ITALIC)
+            .context("LOGFONTW italic slot")? = 1;
+    }
+    *logfont
+        .get_mut(LOGFONTW_CHARSET)
+        .context("LOGFONTW charset slot")? = DEFAULT_CHARSET;
+    let mut units = family
+        .encode_utf16()
+        .take(LF_FACESIZE.saturating_sub(1))
+        .collect::<Vec<u16>>();
+    units.push(0);
+    for (offset, unit) in units.iter().enumerate() {
+        let at = LOGFONTW_FACENAME + offset * 2;
+        logfont
+            .get_mut(at..at + 2)
+            .context("LOGFONTW face-name slot")?
+            .copy_from_slice(&unit.to_le_bytes());
+    }
+    write_bytes(&mut *ctx.engine, address, &logfont)
+}
+
+/// The face the DC's selected GDI font names, or `None` when the DC has no
+/// font selected (which is what a caller whose GDI setup failed must see).
+fn face_record_from_dc(state: &crate::WinApiState, hdc: u64) -> Option<FontFaceRecord> {
+    use crate::handles::Hdc;
+    let gdi = state.try_gdi_state()?;
+    let font = gdi
+        .find_dc(Hdc::from(hdc))
+        .and_then(|dc| dc.selected_font)
+        .and_then(|handle| gdi.find_font(handle))?;
+    Some(FontFaceRecord {
+        family: font.family.clone(),
+        axes: FaceAxes {
+            weight: u32::from(font.weight),
+            style: if font.italic {
+                FONT_STYLE_ITALIC
+            } else {
+                FONT_STYLE_NORMAL
+            },
+            stretch: FONT_STRETCH_MEDIUM,
+        },
+        custom: None,
+    })
+}
+
+// ── IDWriteFontList (10 slots) ─────────────────────────────────────────────
+
+/// `IDWriteFontList`.
+fn dispatch_font_list(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
+    let this = ctx.engine.read_rcx()?;
+    if let Some(result) = handle_iunknown(ctx, this, slot)? {
+        return Ok(result);
+    }
+    match slot {
+        // 3: GetFontCollection(ppCollection)
+        3 => {
+            let collection = ctx
+                .state
+                .dwrite()
+                .list(this)
+                .map_or(0, |record| record.collection);
+            let out = arg(&mut *ctx.engine, 1)?;
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            if collection == 0 {
+                return finish_object_failed(ctx, out);
+            }
+            ctx.state.dwrite().add_ref(collection);
+            write_u64(&mut *ctx.engine, out, collection)?;
+            ctx.finish(S_OK)
+        }
+        // 4: GetFontCount()
+        4 => {
+            let count = ctx.state.dwrite().list(this).map_or(0, |record| {
+                u32::try_from(record.fonts.len()).unwrap_or(u32::MAX)
+            });
+            ctx.finish(u64::from(count))
+        }
+        // 5: GetFont(index, ppFont)
+        5 | 7 => {
+            let index = read_u32_arg(ctx, 1)?;
+            let font = {
+                let state = ctx.state.dwrite();
+                state
+                    .list(this)
+                    .and_then(|record| {
+                        record
+                            .fonts
+                            .get(usize::try_from(index).unwrap_or(usize::MAX))
+                    })
+                    .cloned()
+            };
+            let Some(font) = font else {
+                return ctx.finish(E_INVALIDARG);
+            };
+            finish_object(
+                ctx,
+                2,
+                HostComIface::DWriteFont,
+                FONT_SLOTS,
+                ObjectRecord::Font(font),
+            )
+        }
+        // 6: GetFontLocality()
+        6 => ctx.finish(u64::from(DWRITE_LOCALITY_LOCAL)),
+        // 8: GetFontFaceReference(ppFaceReference)
+        8 => not_implemented(ctx, 2),
+        // 9: GetFontSet(ppFontSet)
+        9 => not_implemented(ctx, 1),
         _ => ctx.finish(E_NOTIMPL),
     }
 }
@@ -3401,12 +5497,13 @@ fn dispatch_rendering_params(
 
 /// `IDWriteGlyphRunAnalysis`.
 ///
-/// The analysis is a measurement, not a rasterization: WIE's glyph rasterizer
-/// lives behind the GDI and D3D9 lanes, so a request for an antialiased alpha
-/// texture is answered with the bounds a glyph run of that size occupies and a
-/// texture of cleared pixels. A guest that reads the texture gets transparency
-/// rather than noise, and `GetAlphaTextureBounds` still reports the honest
-/// rectangle.
+/// The analysis holds the rasterized coverage `CreateGlyphRunAnalysis`
+/// composited (see [`analyze_glyph_run`]): `GetAlphaTextureBounds` reports the
+/// texture's own integer rect and `CreateAlphaTexture` copies the requested
+/// sub-rect of it into the guest buffer. Only the texture type the analysis's
+/// rendering mode produces is answered — the mismatched type sees the empty
+/// rect / `E_INVALIDARG` real DirectWrite reports, and Qt (which always asks
+/// for its own render mode's type) never takes that branch.
 fn dispatch_glyph_run_analysis(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
@@ -3421,34 +5518,27 @@ fn dispatch_glyph_run_analysis(
     match slot {
         // 3: GetAlphaTextureBounds(textureType, textureBounds)
         3 => {
-            // The run's box: one cleared pixel per glyph at the analysis's
-            // pixels-per-DIP, which is the rectangle a texture of this run
-            // occupies even though the texture itself is transparent.
-            let columns = i32::try_from(analysis.glyph_count).unwrap_or(i32::MAX);
-            let scale = if analysis.pixels_per_dip > 0.0 {
-                analysis.pixels_per_dip
+            let texture_type = read_u32_arg(ctx, 1)?;
+            let (left, top, right, bottom) = if texture_type == analysis.texture_type {
+                (analysis.left, analysis.top, analysis.right, analysis.bottom)
             } else {
-                1.0
+                (0, 0, 0, 0)
             };
-            let extent = (columns as f32 * scale).round() as i32;
             let bounds = FieldBytes::default()
-                .i32(0)
-                .i32(0)
-                .i32(extent)
-                .i32(if extent > 0 { 1 } else { 0 })
+                .i32(left)
+                .i32(top)
+                .i32(right)
+                .i32(bottom)
                 .take();
             finish_struct(ctx, 2, &bounds)
         }
         // 4: CreateAlphaTexture(textureType, textureBounds, alphaValues, bufferSize)
         4 => {
-            let alpha_out = arg(&mut *ctx.engine, 3)?;
-            let buffer_size = read_u32_arg(ctx, 4)?;
-            if alpha_out == 0 {
-                return ctx.finish(E_POINTER);
+            let texture_type = read_u32_arg(ctx, 1)?;
+            if texture_type != analysis.texture_type {
+                return ctx.finish(E_INVALIDARG);
             }
-            let length = usize::try_from(buffer_size).unwrap_or(0);
-            zero_fill(ctx, alpha_out, length)?;
-            ctx.finish(S_OK)
+            create_alpha_texture(ctx, &analysis, 2, 3, 4)
         }
         _ => ctx.finish(E_NOTIMPL),
     }
@@ -3570,6 +5660,26 @@ mod tests {
     use crate::HandlerContext;
     use crate::WinApiState;
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+
+    /// GDI-compatible advances land on whole pixels at the requested ppem
+    /// (1000 upem, 12 ppem: 556 units = 6.672 px → 7 px → 583 units), and only
+    /// the GDI and ALIASED modes snap pen positions on both axes.
+    #[test]
+    fn gdi_compatible_advances_round_to_whole_pixels() {
+        let mut row = vec![0_u8; 28];
+        row[4..8].copy_from_slice(&556_u32.to_le_bytes());
+        super::round_advances_to_pixels(&mut row, 1000.0, 12.0);
+        let advance = u32::from_le_bytes(row[4..8].try_into().unwrap());
+        assert_eq!(advance, 583);
+        assert_eq!((advance as f32 * 12.0 / 1000.0).round(), 7.0);
+        assert_eq!(super::pixel_snapping(2), (true, true), "GDI_CLASSIC");
+        assert_eq!(super::pixel_snapping(4), (false, true), "NATURAL");
+        assert_eq!(
+            super::pixel_snapping(5),
+            (false, false),
+            "NATURAL_SYMMETRIC"
+        );
+    }
     use wie_cpu::{CpuEngine, IcedCpu};
 
     /// Guest scratch page for names, out-pointers and buffers.
@@ -3715,7 +5825,7 @@ mod tests {
     #[test]
     fn text_format_round_trips_its_creation_parameters_and_returns_floats_in_xmm0() {
         let (mut engine, mut state) = setup();
-        factory(&mut engine, &mut state);
+        let factory = factory(&mut engine, &mut state);
         write_units(&mut engine, BUF, "Helvetica");
         write_units(&mut engine, BUF + 0x40, "en-us");
 
@@ -3726,7 +5836,17 @@ mod tests {
                 &mut engine,
                 &mut state,
                 "IDWriteFactory::Slot15",
-                &[BUF, 0, 600, 1, 5, size_bits, BUF + 0x40, BUF + 0x20],
+                &[
+                    factory,
+                    BUF,
+                    0,
+                    600,
+                    1,
+                    5,
+                    size_bits,
+                    BUF + 0x40,
+                    BUF + 0x20
+                ],
             ),
             0
         );
@@ -4000,6 +6120,231 @@ mod tests {
     }
 
     #[test]
+    fn factory_answers_query_interface_for_every_version_up_to_factory6() {
+        let (mut engine, mut state) = setup();
+        // DWriteCreateFactory itself accepts the versioned IIDs.
+        engine
+            .mem_write(BUF, &super::IID_IDWRITE_FACTORY6)
+            .expect("iid");
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "dwritecreatefactory",
+                &[0, BUF, BUF + 0x10]
+            ),
+            0
+        );
+        let factory = read_u64(&mut engine, BUF + 0x10);
+        assert_ne!(factory, 0);
+
+        // And the returned object answers QueryInterface for each of them.
+        for iid in [
+            super::IID_IDWRITE_FACTORY,
+            super::IID_IDWRITE_FACTORY1,
+            super::IID_IDWRITE_FACTORY2,
+            super::IID_IDWRITE_FACTORY3,
+            super::IID_IDWRITE_FACTORY4,
+            super::IID_IDWRITE_FACTORY5,
+            super::IID_IDWRITE_FACTORY6,
+        ] {
+            engine.mem_write(BUF + 0x100, &iid).expect("iid");
+            assert_eq!(
+                call(
+                    &mut engine,
+                    &mut state,
+                    "IDWriteFactory::Slot0",
+                    &[factory, BUF + 0x100, BUF + 0x120]
+                ),
+                0,
+                "QueryInterface for a versioned factory IID must succeed"
+            );
+            assert_eq!(read_u64(&mut engine, BUF + 0x120), factory);
+        }
+    }
+
+    #[test]
+    fn factory6_get_system_font_collection_enumerates_families() {
+        let (mut engine, mut state) = setup();
+        let factory = factory(&mut engine, &mut state);
+
+        // Factory6::GetSystemFontCollection(includeDownloadable=false,
+        // familyModel=typographic, ppCollection).
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFactory::Slot51",
+                &[
+                    factory,
+                    0,
+                    super::FONT_FAMILY_MODEL_TYPOGRAPHIC.into(),
+                    BUF + 0x20
+                ],
+            ),
+            0
+        );
+        let collection = read_u64(&mut engine, BUF + 0x20);
+        assert_ne!(collection, 0, "Factory6 must return a collection");
+
+        let count = call(
+            &mut engine,
+            &mut state,
+            "IDWriteFontCollection::Slot3",
+            &[collection],
+        );
+        assert!(count >= 1, "the collection has at least one family");
+
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFontCollection::Slot4",
+                &[collection, 0, BUF + 0x30],
+            ),
+            0
+        );
+        let family = read_u64(&mut engine, BUF + 0x30);
+        assert_ne!(family, 0, "GetFontFamily(0) must return a family");
+
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFontFamily::Slot6",
+                &[family, BUF + 0x40]
+            ),
+            0
+        );
+        let names = read_u64(&mut engine, BUF + 0x40);
+        assert_ne!(names, 0, "GetFamilyNames must return a string set");
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteLocalizedStrings::Slot3",
+                &[names]
+            ),
+            1
+        );
+        call(
+            &mut engine,
+            &mut state,
+            "IDWriteLocalizedStrings::Slot7",
+            &[names, 0, BUF + 0x60],
+        );
+        let units = read_u32(&mut engine, BUF + 0x60);
+        assert!(units >= 1, "a family name is at least one UTF-16 unit");
+
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteLocalizedStrings::Slot8",
+                &[names, 0, BUF + 0x80, u64::from(units) + 1],
+            ),
+            0
+        );
+        let mut written = vec![0_u8; usize::try_from(units).expect("units") * 2];
+        engine
+            .mem_read(BUF + 0x80, &mut written)
+            .expect("read name");
+        assert!(
+            written.iter().any(|byte| *byte != 0),
+            "the family name is non-empty"
+        );
+    }
+
+    #[test]
+    fn gdi_interop_converts_a_font_face_to_logfont() {
+        let (mut engine, mut state) = setup();
+        let factory = factory(&mut engine, &mut state);
+
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFactory::Slot17",
+                &[factory, BUF + 0x20]
+            ),
+            0
+        );
+        let interop = read_u64(&mut engine, BUF + 0x20);
+        assert_ne!(interop, 0, "GetGdiInterop must return an object");
+
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFactory::Slot3",
+                &[factory, BUF + 0x30]
+            ),
+            0
+        );
+        let collection = read_u64(&mut engine, BUF + 0x30);
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFontCollection::Slot4",
+                &[collection, 0, BUF + 0x40],
+            ),
+            0
+        );
+        let family = read_u64(&mut engine, BUF + 0x40);
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFontFamily::Slot5",
+                &[family, 0, BUF + 0x50],
+            ),
+            0
+        );
+        let font = read_u64(&mut engine, BUF + 0x50);
+        assert_ne!(font, 0);
+        let weight = call(&mut engine, &mut state, "IDWriteFont::Slot4", &[font]);
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFont::Slot13",
+                &[font, BUF + 0x60]
+            ),
+            0
+        );
+        let face = read_u64(&mut engine, BUF + 0x60);
+        assert_ne!(face, 0, "CreateFontFace must return a face");
+
+        // IDWriteGdiInterop::ConvertFontFaceToLOGFONT(face, logfont).
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteGdiInterop::Slot5",
+                &[interop, face, BUF + 0x70],
+            ),
+            0
+        );
+        let charset = read_u32(&mut engine, BUF + 0x70 + super::LOGFONTW_CHARSET as u64) & 0xFF;
+        assert_eq!(charset, u32::from(super::DEFAULT_CHARSET));
+        let weight_raw = read_u32(&mut engine, BUF + 0x70 + super::LOGFONTW_WEIGHT as u64);
+        assert_eq!(
+            u64::from(weight_raw),
+            weight,
+            "lfWeight must match the font's weight"
+        );
+        let mut name = vec![0_u8; 2 * super::LF_FACESIZE];
+        engine
+            .mem_read(BUF + 0x70 + super::LOGFONTW_FACENAME as u64, &mut name)
+            .expect("read face name");
+        assert!(
+            name.iter().any(|byte| *byte != 0),
+            "lfFaceName must carry the face name"
+        );
+    }
+
+    #[test]
     fn a_long_line_wraps_at_its_last_space() {
         let units: Vec<u16> = "aaa bbb".encode_utf16().collect();
         // Every character advances 10 DIPs, so "aaa bbb" is 70 wide and
@@ -4072,7 +6417,8 @@ mod tests {
     #[test]
     fn find_family_name_is_case_insensitive_and_reports_a_miss() {
         let record = CollectionRecord {
-            families: vec!["Helvetica".to_owned(), "Zapfino".to_owned()],
+            families: Some(vec!["Helvetica".to_owned(), "Zapfino".to_owned()]),
+            custom: Vec::new(),
         };
         assert_eq!(find_family(&record, "helvetica"), Some((0, true)));
         assert_eq!(find_family(&record, "ZAPFINO"), Some((1, true)));
@@ -4082,7 +6428,8 @@ mod tests {
     #[test]
     fn unknown_family_names_fall_back_to_the_synthetic_entry() {
         let record = CollectionRecord {
-            families: vec![super::DEFAULT_FAMILY.to_owned()],
+            families: Some(vec![super::DEFAULT_FAMILY.to_owned()]),
+            custom: Vec::new(),
         };
         assert_eq!(find_family(&record, "Segoe UI"), Some((0, true)));
         assert_eq!(find_family(&record, "segoe ui"), Some((0, true)));
@@ -4095,5 +6442,449 @@ mod tests {
         assert_eq!(bytes.get(0..4), Some(&1_u32.to_le_bytes()[..]));
         assert_eq!(bytes.get(4..8), Some(&2.0_f32.to_le_bytes()[..]));
         assert_eq!(bytes.get(8..12), Some(&3_u32.to_le_bytes()[..]));
+    }
+
+    /// A face object for one family whose font file really carries the `tag`
+    /// table, plus the factory, the family's index in the collection, its
+    /// name, axes and resolved database id.
+    fn face_with_table(
+        engine: &mut IcedCpu,
+        state: &mut WinApiState,
+        tag: &[u8; 4],
+    ) -> (u64, u64, usize, String, super::FaceAxes, fontdb::ID) {
+        let factory = factory(engine, state);
+        assert_eq!(
+            call(
+                engine,
+                state,
+                "IDWriteFactory::Slot3",
+                &[factory, BUF + 0x20]
+            ),
+            0
+        );
+        let collection = read_u64(engine, BUF + 0x20);
+        let count = call(engine, state, "IDWriteFontCollection::Slot3", &[collection]);
+        for index in 0..count {
+            assert_eq!(
+                call(
+                    engine,
+                    state,
+                    "IDWriteFontCollection::Slot4",
+                    &[collection, index, BUF + 0x30],
+                ),
+                0
+            );
+            let family = read_u64(engine, BUF + 0x30);
+            assert_eq!(
+                call(
+                    engine,
+                    state,
+                    "IDWriteFontFamily::Slot5",
+                    &[family, 0, BUF + 0x50],
+                ),
+                0
+            );
+            let font = read_u64(engine, BUF + 0x50);
+            assert_eq!(
+                call(engine, state, "IDWriteFont::Slot13", &[font, BUF + 0x60]),
+                0
+            );
+            let face = read_u64(engine, BUF + 0x60);
+            // Host side: the same family → first face → database id the COM
+            // path resolves, checked for the table.
+            let families = super::system_family_list();
+            let name = families
+                .get(usize::try_from(index).expect("index"))
+                .expect("family")
+                .clone();
+            let axes = super::family_faces(&name)[0];
+            let id = super::resolve_face(&name, axes).expect("face id");
+            let has_table = super::font_db()
+                .with_face_data(id, |data, file_index| {
+                    super::sfnt_table_bytes(data, file_index, tag).is_some()
+                })
+                .unwrap_or(false);
+            if has_table {
+                return (
+                    factory,
+                    face,
+                    usize::try_from(index).expect("index"),
+                    name,
+                    axes,
+                    id,
+                );
+            }
+        }
+        panic!("no system face carries the {tag:?} table");
+    }
+
+    #[test]
+    fn try_get_font_table_returns_the_real_sfnt_table_bytes() {
+        let (mut engine, mut state) = setup();
+        let (_factory, face, _index, _family, _axes, id) =
+            face_with_table(&mut engine, &mut state, b"OS/2");
+
+        // DWRITE_MAKE_OPENTYPE_TAG packs its ASCII bytes little-endian, so
+        // 'OS/2' arrives as 0x322F534F.
+        let tag = u32::from_le_bytes(*b"OS/2");
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFontFace::Slot12",
+                &[
+                    face,
+                    u64::from(tag),
+                    BUF + 0x80,
+                    BUF + 0x90,
+                    BUF + 0xA0,
+                    BUF + 0xB0
+                ],
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mut engine, BUF + 0xB0), 1, "OS/2 must exist");
+        let size = read_u32(&mut engine, BUF + 0x90);
+        assert!(size > 0, "the table has bytes");
+        let data = read_u64(&mut engine, BUF + 0x80);
+        let context = read_u64(&mut engine, BUF + 0xA0);
+        assert_ne!(data, 0, "the table data pointer is a guest block");
+        assert_eq!(data, context, "the table context is the same block");
+
+        // The bytes must be the file's own table, not a shaped substitute.
+        let expected = super::font_db()
+            .with_face_data(id, |file, file_index| {
+                super::sfnt_table_bytes(file, file_index, b"OS/2")
+            })
+            .expect("face file")
+            .expect("OS/2 table");
+        assert_eq!(usize::try_from(size).expect("size"), expected.len());
+        let mut bytes = vec![0_u8; expected.len()];
+        engine.mem_read(data, &mut bytes).expect("read table");
+        assert_eq!(bytes, expected);
+
+        // Releasing the context frees the guest block for the next table.
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFontFace::Slot13",
+                &[face, context]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFontFace::Slot12",
+                &[
+                    face,
+                    u64::from(u32::from_le_bytes(*b"zzzz")),
+                    BUF + 0x80,
+                    BUF + 0x90,
+                    BUF + 0xA0,
+                    BUF + 0xB0
+                ],
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mut engine, BUF + 0xB0), 0, "no such table");
+        assert_eq!(read_u64(&mut engine, BUF + 0x80), 0);
+    }
+
+    #[test]
+    fn glyph_outline_commands_shape_h_into_closed_finite_figures() {
+        let font =
+            super::font_for(super::DEFAULT_FAMILY, super::FaceAxes::default()).expect("font");
+        let upem = ab_glyph::Font::units_per_em(&font)
+            .filter(|upem| *upem > 0.0)
+            .unwrap_or(1000.0);
+        let em_size = 64.0_f32;
+        let scale = em_size / upem;
+        let glyph = ab_glyph::Font::glyph_id(&font, 'H');
+        let baseline = 120.0_f32;
+        let cmds = super::glyph_outline_cmds(&font, glyph.0, scale, [0.0, baseline]);
+
+        let begins = cmds
+            .iter()
+            .filter(|cmd| matches!(cmd, super::OutlineCmd::Begin(_)))
+            .count();
+        let ends = cmds
+            .iter()
+            .filter(|cmd| matches!(cmd, super::OutlineCmd::End))
+            .count();
+        assert!(begins >= 1, "the H traces at least one figure");
+        assert_eq!(begins, ends, "every BeginFigure has its EndFigure");
+
+        // Runs are never empty, and every point is finite.
+        let mut min = [f32::MAX; 2];
+        let mut max = [f32::MIN; 2];
+        let mut finite = true;
+        let mut nonempty = true;
+        let mut extend = |point: &[f32; 2]| {
+            finite &= point[0].is_finite() && point[1].is_finite();
+            min[0] = min[0].min(point[0]);
+            min[1] = min[1].min(point[1]);
+            max[0] = max[0].max(point[0]);
+            max[1] = max[1].max(point[1]);
+        };
+        for cmd in &cmds {
+            match cmd {
+                super::OutlineCmd::Begin(point) => extend(point),
+                super::OutlineCmd::Lines(points) => {
+                    nonempty &= !points.is_empty();
+                    for point in points {
+                        extend(point);
+                    }
+                }
+                super::OutlineCmd::Beziers(segments) => {
+                    nonempty &= !segments.is_empty();
+                    for segment in segments {
+                        for point in segment {
+                            extend(point);
+                        }
+                    }
+                }
+                super::OutlineCmd::End => {}
+            }
+        }
+        assert!(finite, "every point is finite");
+        assert!(nonempty, "every run carries at least one element");
+
+        // The traced bounds are the glyph's scaled outline bounds, flipped
+        // y-down and set on the pen's baseline.
+        let bounds = ab_glyph::Font::outline(&font, glyph)
+            .expect("outline")
+            .bounds;
+        // ab_glyph's `Rect` names its corners, not its numeric extremes: in
+        // the y-up outline space `min.y` is the glyph's top and `max.y` its
+        // bottom, which the flip exchanges.
+        let expected = [
+            (min[0], bounds.min.x * scale),
+            (max[0], bounds.max.x * scale),
+            (min[1], baseline - bounds.min.y * scale),
+            (max[1], baseline - bounds.max.y * scale),
+        ];
+        for (got, want) in expected {
+            assert!(
+                (got - want).abs() < 1.0,
+                "traced bound {got} should sit near {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn factory2_glyph_run_analysis_rasterizes_the_ink_of_h() {
+        let (mut engine, mut state) = setup();
+        let (factory, face, _index, family, axes, _id) =
+            face_with_table(&mut engine, &mut state, b"OS/2");
+        let glyph = ab_glyph::Font::glyph_id(&super::font_for(&family, axes).expect("font"), 'H').0;
+
+        // DWRITE_GLYPH_RUN { fontFace, fontEmSize = 32, glyphCount = 1,
+        // glyphIndices, glyphAdvances, glyphOffsets, isSideways, bidiLevel }.
+        let run = BUF + 0x100;
+        let write_u64_at = |engine: &mut IcedCpu, address: u64, value: u64| {
+            engine
+                .mem_write(address, &value.to_le_bytes())
+                .expect("write u64");
+        };
+        let write_u32_at = |engine: &mut IcedCpu, address: u64, value: u32| {
+            engine
+                .mem_write(address, &value.to_le_bytes())
+                .expect("write u32");
+        };
+        write_u64_at(&mut engine, run, face);
+        write_u32_at(&mut engine, run + 8, 32.0_f32.to_bits());
+        write_u32_at(&mut engine, run + 12, 1);
+        write_u64_at(&mut engine, run + 16, BUF + 0x140);
+        write_u64_at(&mut engine, run + 24, BUF + 0x148);
+        write_u64_at(&mut engine, run + 32, BUF + 0x150);
+        write_u32_at(&mut engine, run + 40, 0);
+        write_u32_at(&mut engine, run + 44, 0);
+        engine
+            .mem_write(BUF + 0x140, &glyph.to_le_bytes())
+            .expect("glyph index");
+        engine
+            .mem_write(BUF + 0x148, &0.0_f32.to_le_bytes())
+            .expect("advance");
+        engine
+            .mem_write(BUF + 0x150, &[0_u8; 8])
+            .expect("zero offset");
+
+        // Identity transform (DWRITE_MATRIX, 24 bytes).
+        let transform = BUF + 0x160;
+        engine
+            .mem_write(
+                transform,
+                &[
+                    1.0_f32.to_le_bytes(),
+                    0.0_f32.to_le_bytes(),
+                    0.0_f32.to_le_bytes(),
+                    1.0_f32.to_le_bytes(),
+                    0.0_f32.to_le_bytes(),
+                    0.0_f32.to_le_bytes(),
+                ]
+                .concat(),
+            )
+            .expect("transform");
+
+        // Factory2 overload: (run, transform, mode=5 NATURAL_SYMMETRIC,
+        // measure=0, gridFit=0, antialias=0 CLEARTYPE, originX=0, originY=0,
+        // out).
+        let zero_bits = u64::from(0.0_f32.to_bits());
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFactory::Slot30",
+                &[
+                    factory,
+                    run,
+                    transform,
+                    5,
+                    0,
+                    0,
+                    0,
+                    zero_bits,
+                    zero_bits,
+                    BUF + 0x180
+                ],
+            ),
+            0
+        );
+        let analysis = read_u64(&mut engine, BUF + 0x180);
+        assert_ne!(analysis, 0, "CreateGlyphRunAnalysis must return an object");
+
+        // The matching texture type (mode 5 → CLEARTYPE_3x1, value 1)
+        // reports ink; ALIASED_1x1 is 0, not the pre-SDK-guess 2.
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteGlyphRunAnalysis::Slot3",
+                &[analysis, 1, BUF + 0x1A0]
+            ),
+            0
+        );
+        let left = read_u32(&mut engine, BUF + 0x1A0) as i32;
+        let top = read_u32(&mut engine, BUF + 0x1A4) as i32;
+        let right = read_u32(&mut engine, BUF + 0x1A8) as i32;
+        let bottom = read_u32(&mut engine, BUF + 0x1AC) as i32;
+        assert!(
+            right > left && bottom > top,
+            "bounds {left}..{right} x {top}..{bottom} must be non-empty"
+        );
+
+        // The mismatched type (ALIASED_1x1 for a non-aliased mode) is empty.
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteGlyphRunAnalysis::Slot3",
+                &[analysis, 0, BUF + 0x1C0]
+            ),
+            0
+        );
+        assert_eq!(read_u64(&mut engine, BUF + 0x1C0), 0, "empty RECT is 0");
+
+        // CreateAlphaTexture fills the whole rect with real coverage.
+        let pixels = ((right - left) * (bottom - top)) as usize;
+        let buffer_size = pixels * 3;
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteGlyphRunAnalysis::Slot4",
+                &[
+                    analysis,
+                    1,
+                    BUF + 0x1A0,
+                    BUF + 0x200,
+                    u64::try_from(buffer_size).expect("size")
+                ],
+            ),
+            0
+        );
+        let mut texture = vec![0_u8; buffer_size];
+        engine
+            .mem_read(BUF + 0x200, &mut texture)
+            .expect("read texture");
+        assert!(
+            texture.iter().any(|byte| *byte > 0),
+            "the 'H' coverage must have ink"
+        );
+        // ClearType replicates coverage to all three channels.
+        for triple in texture.chunks_exact(3) {
+            assert_eq!(triple[0], triple[1]);
+            assert_eq!(triple[1], triple[2]);
+        }
+
+        // A too-small buffer is rejected, not truncated.
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteGlyphRunAnalysis::Slot4",
+                &[
+                    analysis,
+                    1,
+                    BUF + 0x1A0,
+                    BUF + 0x200,
+                    (buffer_size - 1) as u64
+                ],
+            ),
+            super::E_NOT_SUFFICIENT_BUFFER
+        );
+
+        // Greyscale antialiasing (antialias=1) and aliased rendering (mode=1)
+        // both answer ALIASED_1x1, one byte per pixel.
+        for (mode, antialias) in [(5, 1), (1, 0)] {
+            assert_eq!(
+                call(
+                    &mut engine,
+                    &mut state,
+                    "IDWriteFactory::Slot30",
+                    &[
+                        factory,
+                        run,
+                        transform,
+                        mode,
+                        0,
+                        0,
+                        antialias,
+                        zero_bits,
+                        zero_bits,
+                        BUF + 0x180
+                    ],
+                ),
+                0
+            );
+            let analysis = read_u64(&mut engine, BUF + 0x180);
+            assert_eq!(
+                call(
+                    &mut engine,
+                    &mut state,
+                    "IDWriteGlyphRunAnalysis::Slot4",
+                    &[
+                        analysis,
+                        0,
+                        BUF + 0x1A0,
+                        BUF + 0x200,
+                        u64::try_from(pixels).expect("size")
+                    ],
+                ),
+                0
+            );
+            let mut coverage = vec![0_u8; pixels];
+            engine
+                .mem_read(BUF + 0x200, &mut coverage)
+                .expect("read texture");
+            let expected: Vec<u8> = texture.iter().step_by(3).copied().collect();
+            if mode == 5 {
+                assert_eq!(coverage, expected);
+            }
+            assert!(coverage.iter().any(|byte| *byte > 0));
+        }
     }
 }

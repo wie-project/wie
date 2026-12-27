@@ -539,7 +539,9 @@ fn attach_frame_layer(window: &Arc<Window>) -> Result<Retained<CALayer>> {
     view.setWantsLayer(true);
     // `layer` is read right after `wantsLayer` made AppKit create the view's
     // backing layer.
-    let parent = view.layer().context("layer present: view has no backing layer")?;
+    let parent = view
+        .layer()
+        .context("layer present: view has no backing layer")?;
     parent.addSublayer(&layer);
     Ok(layer)
 }

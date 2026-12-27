@@ -1,13 +1,12 @@
 use super::{
     Context, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_PATH_NOT_FOUND, FAKE_DISK_CLUSTERS, FAKE_DISK_GIB, FAKE_STDIN_HANDLE,
-    FIXED_SYSTEM_FILETIME, HandlerContext, INVALID_FILE_ATTRIBUTES, INVALID_HANDLE_VALUE,
-    LOGICAL_DRIVE_TCHARS, PATH_ARG_MAX, Result, WinApiHandlerResult, WinApiState,
-    finish_create_file_create_only, handle_move_file_w, is_open_file_handle, low_u32,
-    read_ansi_string_from_cpu, read_wide_string_from_cpu, resolve_full_windows_path, ret_bool_true,
-    ret_u64, stat_guest_path, temp_name_id_u32, write_capped_string_a, write_capped_string_w,
-    write_fixed_dir_a, write_fixed_dir_w, write_guest_u32, write_guest_u64,
-    write_guest_utf16_units,
+    ERROR_PATH_NOT_FOUND, FAKE_DISK_CLUSTERS, FAKE_DISK_GIB, FAKE_STDIN_HANDLE, HandlerContext,
+    INVALID_FILE_ATTRIBUTES, INVALID_HANDLE_VALUE, LOGICAL_DRIVE_TCHARS, PATH_ARG_MAX, Result,
+    WinApiHandlerResult, WinApiState, filetime_parts, finish_create_file_create_only,
+    handle_move_file_w, is_open_file_handle, low_u32, read_ansi_string_from_cpu,
+    read_wide_string_from_cpu, resolve_full_windows_path, ret_bool_true, ret_u64, stat_guest_path,
+    temp_name_id_u32, write_capped_string_a, write_capped_string_w, write_fixed_dir_a,
+    write_fixed_dir_w, write_guest_u32, write_guest_u64, write_guest_utf16_units,
 };
 use crate::FileByteLock;
 use crate::guest_layout::FileAttributeData;
@@ -95,11 +94,19 @@ pub fn handle_set_file_attributes_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
 }
 pub fn handle_set_file_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _handle = engine.read_rcx()?;
-    let _creation = engine.read_rdx()?;
-    let _access = engine.read_r8()?;
-    let _write = engine.read_r9()?;
-    ret_bool_true(engine, "SetFileTime")
+    let handle = engine.read_rcx()?;
+    let mut times = [engine.read_rdx()?, engine.read_r8()?, engine.read_r9()?];
+    // Each argument points at a FILETIME; NULL leaves that time unchanged.
+    for slot in &mut times {
+        if *slot != 0 {
+            let mut bytes = [0_u8; 8];
+            engine.mem_read(*slot, &mut bytes)?;
+            *slot = u64::from_le_bytes(bytes);
+        }
+    }
+    let [creation, access, write] = times;
+    let set = super::set_open_file_times(ctx.state, handle, creation, access, write);
+    ctx.finish(set)
 }
 pub fn handle_move_file_with_progress_w(
     ctx: &mut HandlerContext<'_>,
@@ -309,6 +316,21 @@ fn overlapped_offset(engine: &mut dyn wie_cpu::CpuEngine, overlapped: u64) -> u6
     (high << 32) | low
 }
 
+/// Whether two handles are open on one file, which is what a lock guards.
+fn same_file(state: &WinApiState, one: u64, other: u64) -> bool {
+    if one == other {
+        return true;
+    }
+    let files = &state.file_io.open_files;
+    let (Some(one), Some(other)) = (files.get(&one), files.get(&other)) else {
+        return false;
+    };
+    match (one.host_id, other.host_id) {
+        (Some(one), Some(other)) => one == other,
+        _ => one.path.eq_ignore_ascii_case(&other.path),
+    }
+}
+
 /// Take one byte-range lock, honouring `LOCKFILE_*` semantics.
 ///
 /// A request that duplicates a lock this handle already holds succeeds without
@@ -329,6 +351,12 @@ fn take_file_lock(
         length: if length == 0 { u64::MAX } else { length },
         exclusive: flags & LOCKFILE_EXCLUSIVE_LOCK != 0,
     };
+    // A lock dies with the handle it was taken through, whichever call closed it.
+    let files = &state.file_io.open_files;
+    state
+        .file_io
+        .file_locks
+        .retain(|held| held.handle == FAKE_STDIN_HANDLE || files.contains_key(&held.handle));
     if state.file_io.file_locks.contains(&request) {
         state.process.last_error = 0;
         return LockReply::Immediate(1);
@@ -337,7 +365,7 @@ fn take_file_lock(
         .file_io
         .file_locks
         .iter()
-        .any(|held| held.conflicts_with(&request))
+        .any(|held| held.conflicts_with(&request) && same_file(state, held.handle, handle))
     {
         if flags & LOCKFILE_FAIL_IMMEDIATELY != 0 {
             state.process.last_error = ERROR_LOCK_VIOLATION;
@@ -527,14 +555,12 @@ pub fn handle_get_file_attributes_ex_w(
     if info_va != 0 {
         with_typed_write::<FileAttributeData, _, _>(engine, info_va, |data| {
             data.dw_file_attributes = stat.attributes;
-            let ft_low = u32::try_from(FIXED_SYSTEM_FILETIME & 0xffff_ffff).unwrap_or(0);
-            let ft_high = u32::try_from(FIXED_SYSTEM_FILETIME >> 32).unwrap_or(0);
-            data.ft_creation_time_low = ft_low;
-            data.ft_creation_time_high = ft_high;
-            data.ft_last_access_time_low = ft_low;
-            data.ft_last_access_time_high = ft_high;
-            data.ft_last_write_time_low = ft_low;
-            data.ft_last_write_time_high = ft_high;
+            (data.ft_creation_time_low, data.ft_creation_time_high) =
+                filetime_parts(stat.times.creation);
+            (data.ft_last_access_time_low, data.ft_last_access_time_high) =
+                filetime_parts(stat.times.access);
+            (data.ft_last_write_time_low, data.ft_last_write_time_high) =
+                filetime_parts(stat.times.write);
             data.n_file_size_high = u32::try_from(stat.size >> 32).unwrap_or(0);
             data.n_file_size_low = u32::try_from(stat.size & 0xFFFF_FFFF).unwrap_or(0);
             Ok(())
@@ -569,14 +595,12 @@ pub fn handle_get_file_attributes_ex_a(
     if info_va != 0 {
         with_typed_write::<FileAttributeData, _, _>(engine, info_va, |data| {
             data.dw_file_attributes = stat.attributes;
-            let ft_low = u32::try_from(FIXED_SYSTEM_FILETIME & 0xffff_ffff).unwrap_or(0);
-            let ft_high = u32::try_from(FIXED_SYSTEM_FILETIME >> 32).unwrap_or(0);
-            data.ft_creation_time_low = ft_low;
-            data.ft_creation_time_high = ft_high;
-            data.ft_last_access_time_low = ft_low;
-            data.ft_last_access_time_high = ft_high;
-            data.ft_last_write_time_low = ft_low;
-            data.ft_last_write_time_high = ft_high;
+            (data.ft_creation_time_low, data.ft_creation_time_high) =
+                filetime_parts(stat.times.creation);
+            (data.ft_last_access_time_low, data.ft_last_access_time_high) =
+                filetime_parts(stat.times.access);
+            (data.ft_last_write_time_low, data.ft_last_write_time_high) =
+                filetime_parts(stat.times.write);
             data.n_file_size_high = u32::try_from(stat.size >> 32).unwrap_or(0);
             data.n_file_size_low = u32::try_from(stat.size & 0xFFFF_FFFF).unwrap_or(0);
             Ok(())

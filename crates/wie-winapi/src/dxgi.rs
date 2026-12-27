@@ -409,7 +409,8 @@ pub struct SwapChainRecord {
     pub format: u32,
     /// How many backbuffers `GetBuffer` will hand out.
     pub buffer_count: u32,
-    /// `HWND` the chain presents into; 0 for a composition chain.
+    /// `HWND` the chain presents into; 0 for a composition chain until a
+    /// DirectComposition target binds it to its window.
     pub hwnd: u64,
     /// The device pointer the guest created the chain with, so `GetDevice` can
     /// hand it back unchanged.
@@ -491,6 +492,28 @@ pub struct DxgiState {
 }
 
 impl DxgiState {
+    /// The device pointer `chain` was created with, or `0`.
+    pub(crate) fn creator_of(&self, chain: u64) -> u64 {
+        self.swap_chains
+            .get(&chain)
+            .map_or(0, |record| record.device)
+    }
+
+    /// Point a composition swap chain at the window its composition target
+    /// shows in.
+    ///
+    /// `CreateSwapChainForComposition` records no `HWND`; on Windows the chain
+    /// reaches a window only through a DirectComposition tree, so the binding
+    /// is made when a visual whose content is the chain sits under a target's
+    /// root. Returns whether `object` is a live swap chain, which is how the
+    /// compositor tells chain content from surface content.
+    pub(crate) fn bind_swap_chain_hwnd(&mut self, object: u64, hwnd: u64) -> bool {
+        match self.swap_chains.get_mut(&object) {
+            Some(record) => std::mem::replace(&mut record.hwnd, hwnd) != hwnd,
+            None => false,
+        }
+    }
+
     fn add_ref(&mut self, object: u64) -> u32 {
         let refcount = self.refcounts.entry(object).or_insert(1);
         *refcount = refcount.saturating_add(1);
@@ -1154,7 +1177,8 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
         24 => {
             let device = ctx.engine.read_rdx()?;
             let desc = ctx.engine.read_r8()?;
-            let ppv = ctx.engine.read_r9()?;
+            // R9 is pRestrictToOutput; ppSwapChain is the first stack argument.
+            let ppv = arg(&mut *ctx.engine, 4)?;
             let mut record = if desc == 0 {
                 SwapChainRecord::default()
             } else {
@@ -1450,9 +1474,10 @@ fn dispatch_output(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
                 out + OUTPUT_DESC_ROTATION,
                 ROTATION_IDENTITY,
             )?;
-            // `HMONITOR` stays 0: WIE synthesizes no monitor handle, and a fake
-            // one would not match the handle the guest gets from `user32`.
-            write_u64(&mut *ctx.engine, out + OUTPUT_DESC_MONITOR, 0)?;
+            // The handle `user32` gives: Chromium looks for the output of the
+            // primary monitor, and without one sleeps between its frames.
+            let monitor = crate::user32::FAKE_MONITOR_HANDLE;
+            write_u64(&mut *ctx.engine, out + OUTPUT_DESC_MONITOR, monitor)?;
             ctx.finish(S_OK)
         }
         // 8: GetDisplayModeList(this, EnumFormat, Flags, pNumModes, pDesc)
@@ -1469,9 +1494,16 @@ fn dispatch_output(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
             let out = ctx.engine.read_r8()?;
             handle_find_closest_matching_mode(ctx, wanted, out, false)
         }
-        // 10: WaitForVBlank — nothing renders through a DXGI chain here, so no
-        //     guest ever waits on a scan-out that will not happen
-        10 => ctx.finish(S_OK),
+        // 10: WaitForVBlank — what paces Chromium's frames. An answer that comes
+        //     at once reads as a display that is off.
+        10 => {
+            let context = crate::idle::IdleContext::Persistent;
+            if crate::idle::IdlePolicy::from_env_for(context).should_park_sleep() {
+                let reason = crate::HostParkReason::VBlank;
+                return Err(crate::WinApiControlSignal::HostPark { reason }.into());
+            }
+            ctx.finish(S_OK)
+        }
         // 11: TakeOwnership, 12: ReleaseOwnership — exclusive fullscreen is a
         //     state WIE keeps nowhere, so the handover is already complete
         11 | 12 => ctx.finish(S_OK),
@@ -1594,45 +1626,23 @@ pub(crate) fn create_swap_chain_for_device(
 /// rendered yet publishes nothing — the presenter keeps the frame it had rather
 /// than showing a black one. The present counter still advances, because
 /// `GetLastPresentCount` is what a guest uses to pace itself.
-fn publish_swap_chain_frame(
-    ctx: &mut HandlerContext<'_>,
-    chain: u64,
-) -> Result<WinApiHandlerResult> {
-    let Some(target) = existing_target(ctx.state, chain) else {
-        return ctx.finish(S_OK);
+pub(crate) fn publish_swap_chain_frame(state: &mut WinApiState, chain: u64) {
+    let Some(target) = existing_target(state, chain) else {
+        return;
     };
-    let hwnd = ctx
-        .state
+    let hwnd = state
         .dxgi()
         .swap_chains
         .get(&chain)
         .map_or(0, |record| record.hwnd);
-    if hwnd == 0 {
-        return ctx.finish(S_OK);
+    // Without a presented surface nothing has been rendered into the chain yet.
+    if hwnd == 0 || target.presented_surface().is_none() {
+        tracing::trace!(target: "wiegui", chain, hwnd, "DXGI: no frame to publish");
+        return;
     }
-    if target.presented_surface().is_none() {
-        // Nothing has been rendered into the chain yet: there is no surface the
-        // GPU has finished with, so there is no frame to hand over.
-        tracing::trace!(
-            target: "wiegui",
-            chain,
-            "DXGI Present with no finished frame"
-        );
-        return ctx.finish(S_OK);
-    }
-    let hwnd = crate::handles::Hwnd::from(hwnd);
-    ctx.state
+    state
         .present()
-        .publish_gpu_frame(hwnd, std::sync::Arc::clone(&target));
-    tracing::debug!(
-        target: "wiegui",
-        chain,
-        hwnd = hwnd.as_u64(),
-        width = target.width(),
-        height = target.height(),
-        "DXGI Present published a GPU frame"
-    );
-    ctx.finish(S_OK)
+        .publish_gpu_frame(crate::handles::Hwnd::from(hwnd), target);
 }
 
 // ── IDXGISwapChain ─────────────────────────────────────────────────────────
@@ -1696,6 +1706,9 @@ fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
                 write_u64(&mut *ctx.engine, ppv, 0)?;
                 return ctx.finish(E_NOINTERFACE);
             }
+            // The caller releases what it gets back.
+            ctx.state.d3d11().add_device_ref(device);
+            ctx.state.d3d10().add_device_ref(device);
             write_u64(&mut *ctx.engine, ppv, device)?;
             ctx.finish(S_OK)
         }
@@ -1708,7 +1721,8 @@ fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
             chain.present_count = chain.present_count.saturating_add(1);
             ctx.state.dxgi().swap_chains.insert(this, chain);
             ctx.state.present().channel.record_d3d9_present();
-            publish_swap_chain_frame(ctx, this)
+            publish_swap_chain_frame(ctx.state, this);
+            ctx.finish(S_OK)
         }
         // 9: GetBuffer(this, Buffer, riid, ppSurface)
         9 => {
@@ -2206,6 +2220,161 @@ mod tests {
         read_u64_at(engine, SCRATCH + 0x70)
     }
 
+    /// `CreateSwapChainForComposition(this, pDevice, pDesc, pRestrictToOutput,
+    /// ppSwapChain)`: the chain comes back through the first stack argument,
+    /// with a NULL `pRestrictToOutput` in R9 as Qt's RHI passes it.
+    #[test]
+    fn create_swap_chain_for_composition_writes_the_fifth_argument() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let factory = open_factory(&mut engine, &mut state);
+        let desc = SCRATCH + 0x400;
+        for (offset, value) in [
+            (SWAP_CHAIN_DESC1_WIDTH, 64_u32),
+            (SWAP_CHAIN_DESC1_HEIGHT, 32),
+            (SWAP_CHAIN_DESC1_FORMAT, FORMAT_R8G8B8A8_UNORM),
+            (SWAP_CHAIN_DESC1_BUFFER_COUNT, 2),
+        ] {
+            engine
+                .mem_write(desc + offset, &value.to_le_bytes())
+                .expect("write DXGI_SWAP_CHAIN_DESC1");
+        }
+        let status = call(
+            &mut engine,
+            &mut state,
+            "IDXGIFactory::Slot024",
+            &[factory, 0xDEAD, desc, 0, SCRATCH + 0x70],
+        );
+        assert_eq!(status, S_OK, "CreateSwapChainForComposition must succeed");
+        assert_ne!(read_u64_at(&mut engine, SCRATCH + 0x70), 0);
+    }
+
+    /// Dispatch one `dcomp.dll` export or COM slot the way `call` dispatches
+    /// `dxgi.dll`, for the tests that drive both sides of one flow.
+    fn call_dcomp(engine: &mut IcedCpu, state: &mut WinApiState, name: &str, args: &[u64]) -> u64 {
+        let register = |index: usize| args.get(index).copied().unwrap_or(0);
+        engine.write_rcx(register(0)).expect("write rcx");
+        engine.write_rdx(register(1)).expect("write rdx");
+        engine.write_r8(register(2)).expect("write r8");
+        engine.write_r9(register(3)).expect("write r9");
+        engine.write_rsp(STACK_TOP).expect("reset rsp");
+        engine
+            .mem_write(STACK_TOP, &0_u64.to_le_bytes())
+            .expect("write return address");
+        for (spilled, value) in args.iter().skip(4).enumerate() {
+            let address = STACK_TOP + FIRST_STACK_ARG + (spilled as u64) * 8;
+            engine
+                .mem_write(address, &value.to_le_bytes())
+                .expect("write a spilled argument");
+        }
+        crate::dcomp::dispatch_dcomp(
+            &mut HandlerContext::new(engine, test_environment(), state),
+            name,
+        )
+        .expect("dispatch")
+        .expect("handler")
+        .return_value
+    }
+
+    /// Qt's path: `CreateSwapChainForComposition` records no `HWND`, and the
+    /// chain reaches its window only through DirectComposition. Wiring the
+    /// chain into a target for an `HWND` — target, root visual, `SetContent`,
+    /// `SetRoot` — must bind the record to that window so `Present` has
+    /// somewhere to publish; before the visual hangs under a target it must
+    /// not.
+    #[test]
+    fn a_composition_swapchain_under_a_target_binds_to_the_targets_hwnd() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let factory = open_factory(&mut engine, &mut state);
+        let desc = SCRATCH + 0x400;
+        for (offset, value) in [
+            (SWAP_CHAIN_DESC1_WIDTH, 64_u32),
+            (SWAP_CHAIN_DESC1_HEIGHT, 32),
+            (SWAP_CHAIN_DESC1_FORMAT, FORMAT_R8G8B8A8_UNORM),
+            (SWAP_CHAIN_DESC1_BUFFER_COUNT, 2),
+        ] {
+            engine
+                .mem_write(desc + offset, &value.to_le_bytes())
+                .expect("write DXGI_SWAP_CHAIN_DESC1");
+        }
+        let status = call(
+            &mut engine,
+            &mut state,
+            "IDXGIFactory::Slot024",
+            &[factory, 0xDEAD, desc, 0, SCRATCH + 0x70],
+        );
+        assert_eq!(status, S_OK, "CreateSwapChainForComposition must succeed");
+        let chain = read_u64_at(&mut engine, SCRATCH + 0x70);
+        assert_ne!(chain, 0);
+        assert_eq!(
+            state.dxgi().swap_chains.get(&chain).map(|r| r.hwnd),
+            Some(0),
+            "a fresh composition chain has no window"
+        );
+
+        // A target for the window, a root visual showing the chain.
+        let hwnd = 0xCAFE_u64;
+        let status = call_dcomp(
+            &mut engine,
+            &mut state,
+            "IDCompositionDevice::Slot6",
+            &[0x44, hwnd, 1, SCRATCH + 0x80],
+        );
+        assert_eq!(status, S_OK, "CreateTargetForHwnd must succeed");
+        let target = read_u64_at(&mut engine, SCRATCH + 0x80);
+        assert_ne!(target, 0);
+        let status = call_dcomp(
+            &mut engine,
+            &mut state,
+            "IDCompositionDevice::Slot7",
+            &[0x44, SCRATCH + 0x90],
+        );
+        assert_eq!(status, S_OK, "CreateVisual must succeed");
+        let visual = read_u64_at(&mut engine, SCRATCH + 0x90);
+        assert_ne!(visual, 0);
+        let status = call_dcomp(
+            &mut engine,
+            &mut state,
+            "IDCompositionVisual::Slot15",
+            &[visual, chain],
+        );
+        assert_eq!(status, S_OK, "SetContent must succeed");
+        assert_eq!(
+            state.dxgi().swap_chains.get(&chain).map(|r| r.hwnd),
+            Some(0),
+            "content alone reaches no window: the visual hangs under no target"
+        );
+
+        // Hanging the visual under the target binds the chain to its window.
+        let status = call_dcomp(
+            &mut engine,
+            &mut state,
+            "IDCompositionTarget::Slot3",
+            &[target, visual],
+        );
+        assert_eq!(status, S_OK, "SetRoot must succeed");
+        assert_eq!(
+            state.dxgi().swap_chains.get(&chain).map(|r| r.hwnd),
+            Some(hwnd),
+            "SetRoot binds the chain to the target's window"
+        );
+
+        // A commit re-affirms the binding without changing it.
+        let status = call_dcomp(
+            &mut engine,
+            &mut state,
+            "IDCompositionDevice::Slot3",
+            &[0x44],
+        );
+        assert_eq!(status, S_OK, "Commit must succeed");
+        assert_eq!(
+            state.dxgi().swap_chains.get(&chain).map(|r| r.hwnd),
+            Some(hwnd),
+            "Commit keeps the binding"
+        );
+    }
+
     #[test]
     fn exports_cover_all_six_dxgi_entry_points() {
         let expected: &[&str] = &[
@@ -2609,6 +2778,8 @@ mod tests {
             read_u32_at(&mut engine, desc + OUTPUT_DESC_ROTATION),
             ROTATION_IDENTITY
         );
+        let monitor = read_bytes_at(&mut engine, desc + OUTPUT_DESC_MONITOR, 8);
+        assert_eq!(monitor, crate::user32::FAKE_MONITOR_HANDLE.to_le_bytes());
     }
 
     #[test]
@@ -2734,14 +2905,18 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_vblank_and_ownership_are_free() {
+    fn wait_for_vblank_parks_and_ownership_is_free() {
         let mut engine = test_engine();
         let mut state = test_state();
-        for slot in [
-            "IDXGIOutput::Slot010",
-            "IDXGIOutput::Slot011",
-            "IDXGIOutput::Slot012",
-        ] {
+        let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
+        let parked = dispatch_dxgi(&mut ctx, "IDXGIOutput::Slot010").expect_err("a park");
+        assert!(matches!(
+            parked.downcast_ref(),
+            Some(crate::WinApiControlSignal::HostPark {
+                reason: crate::HostParkReason::VBlank
+            })
+        ));
+        for slot in ["IDXGIOutput::Slot011", "IDXGIOutput::Slot012"] {
             assert_eq!(call(&mut engine, &mut state, slot, &[0]), S_OK);
         }
     }

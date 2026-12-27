@@ -1344,7 +1344,9 @@ fn test_lock_file_ex_reports_conflicts_and_releases() {
         guest_slot_index: None,
         host_dirty: false,
         delete_on_close: false,
+        granted_access: 0,
         null_device: false,
+        append_only: false,
         host_id: None,
     };
     let second = crate::OpenGuestFile {
@@ -1602,6 +1604,10 @@ fn test_map_view_of_file_copies_bytes_into_guest_memory() {
         &read_back, b"0123456789ab",
         "bytes copied into guest memory"
     );
+    assert!(
+        state.file_io.file_views[&view_va].snapshot.is_none(),
+        "a read-only view keeps no second copy"
+    );
 
     // A partial map at an offset reads the tail.
     write_regs(&mut engine, mapping_handle, 4, 0, 4, STACK_TOP); // offset 4
@@ -1773,6 +1779,10 @@ fn test_file_op_without_root_creates_and_writes_the_global_bottle() {
     // WriteFile(h, buf, 5, &written, 0).
     const DATA: &[u8] = b"GLOBAL";
     engine.mem_write(0x5000, DATA).expect("stage write buffer");
+    // CreateFileW's fifth argument sits where WriteFile reads `lpOverlapped`.
+    engine
+        .mem_write(STACK_TOP + 0x28, &0_u64.to_le_bytes())
+        .expect("clear lpOverlapped");
     write_regs(
         &mut engine,
         file_handle,
@@ -1867,6 +1877,10 @@ fn test_create_file_delete_on_close_unlinks_at_close() {
     // so a wrong ordering would recreate the file it just unlinked.
     const DATA: &[u8] = b"TEMP";
     engine.mem_write(0x5000, DATA).expect("stage write buffer");
+    // CreateFileW's fifth argument sits where WriteFile reads `lpOverlapped`.
+    engine
+        .mem_write(STACK_TOP + 0x28, &0_u64.to_le_bytes())
+        .expect("clear lpOverlapped");
     write_regs(
         &mut engine,
         file_handle,
@@ -2404,4 +2418,71 @@ fn multi_byte_to_wide_char_size_query_keeps_last_error() {
         state.process.last_error, 99,
         "size query must not clobber last error"
     );
+}
+
+/// A handle opened with `FILE_APPEND_DATA` alone writes at the end of the file
+/// whatever its pointer says, and an `OVERLAPPED` offset of all ones means the
+/// same. Node's `fs.appendFile` opens this way; honouring the pointer made
+/// every append overwrite the start of the file.
+#[test]
+fn test_write_file_appends() {
+    const FILE_WRITE_DATA: u64 = 0x2;
+    const FILE_APPEND_DATA: u64 = 0x4;
+    const OVERLAPPED_VA: u64 = 0x7000;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    state.file_io.next_file_handle = crate::FileHandle::from(0x6700_0001);
+    let unique = format!("append-{}.txt", std::process::id());
+    write_guest_utf16(&mut engine, 0x3000, &format!(r"C:\wie-append\{unique}"));
+    engine
+        .mem_write(OVERLAPPED_VA, &[0xFF; 32])
+        .expect("OVERLAPPED");
+
+    for (access, overlapped, data) in [
+        (FILE_APPEND_DATA, 0, b"one"),
+        (FILE_APPEND_DATA, 0, b"two"),
+        (FILE_WRITE_DATA, OVERLAPPED_VA, b"end"),
+    ] {
+        // OPEN_ALWAYS = 4.
+        write_regs(&mut engine, 0x3000, access, 0, 0, STACK_TOP);
+        engine
+            .mem_write(STACK_TOP + 0x28, &4_u64.to_le_bytes())
+            .expect("disposition");
+        engine
+            .mem_write(STACK_TOP + 0x30, &0_u64.to_le_bytes())
+            .expect("flags");
+        let handle = kernel32::handle_create_file_w(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("CreateFileW")
+        .return_value;
+        engine.mem_write(0x5000, data).expect("data");
+        write_regs(&mut engine, handle, 0x5000, 3, 0x6000, STACK_TOP);
+        engine
+            .mem_write(STACK_TOP + 0x28, &overlapped.to_le_bytes())
+            .expect("lpOverlapped");
+        kernel32::handle_write_file(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("WriteFile");
+        write_regs(&mut engine, handle, 0, 0, 0, STACK_TOP);
+        kernel32::handle_close_handle(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("CloseHandle");
+    }
+
+    let host = crate::vfs::global_bottle_root()
+        .join("drive_c")
+        .join("wie-append")
+        .join(&unique);
+    let written = std::fs::read(&host).expect("read back");
+    let _cleanup = std::fs::remove_file(&host);
+    assert_eq!(written, b"onetwoend");
 }

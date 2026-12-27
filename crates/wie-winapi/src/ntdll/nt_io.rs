@@ -17,7 +17,7 @@ use crate::guest_memory::{
     read_u16 as read_guest_u16, read_u64 as read_guest_u64, write_u32 as write_guest_u32,
     write_u64 as write_guest_u64,
 };
-use crate::kernel32::{find_open_file, is_open_file_handle};
+use crate::kernel32::{find_open_file, find_open_file_mut, is_open_file_handle};
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
@@ -77,7 +77,8 @@ fn forward_file_io(ctx: &mut HandlerContext<'_>, operation: FileIo) -> Result<Wi
         .context("failed to read Nt*File FileHandle")?;
     let io_status_va = arg(engine, 4).context("failed to read Nt*File IoStatusBlock")?;
     let buffer = arg(engine, 5).context("failed to read Nt*File Buffer")?;
-    let length = arg(engine, 6).context("failed to read Nt*File Length")?;
+    // A ULONG stack slot: the caller leaves its upper half undefined.
+    let length = arg(engine, 6).context("failed to read Nt*File Length")? & u64::from(u32::MAX);
     let byte_offset_va = arg(engine, 7).context("failed to read Nt*File ByteOffset")?;
 
     // A null ByteOffset means "the current file position"; any other value asks
@@ -102,7 +103,7 @@ fn forward_file_io(ctx: &mut HandlerContext<'_>, operation: FileIo) -> Result<Wi
         .mem_write(io_status_va, &[0_u8; IO_STATUS_BLOCK_SIZE])
         .context("failed to zero IO_STATUS_BLOCK")?;
 
-    engine.write_rcx(handle)?;
+    let original = (engine.read_rdx()?, engine.read_r8()?, engine.read_r9()?);
     engine.write_rdx(buffer)?;
     engine.write_r8(length)?;
     // `*lpNumberOfBytesRead` → `IoStatusBlock->Information`.
@@ -114,14 +115,27 @@ fn forward_file_io(ctx: &mut HandlerContext<'_>, operation: FileIo) -> Result<Wi
         .mem_write(stack_arg, &0_u64.to_le_bytes())
         .context("failed to clear the forwarded lpOverlapped")?;
 
-    let result = match operation {
-        FileIo::Read => crate::kernel32::handle_read_file(ctx)?,
-        FileIo::Write => crate::kernel32::handle_write_file(ctx)?,
+    let forwarded = match operation {
+        FileIo::Read => crate::kernel32::handle_read_file(ctx),
+        FileIo::Write => crate::kernel32::handle_write_file(ctx),
+    };
+    let result = match forwarded {
+        Ok(result) => result,
+        // A blocking pipe parks by unwinding out of the handler, and the thread
+        // then runs this call again from the top: give it its arguments back.
+        Err(signal) => {
+            let engine = &mut *ctx.engine;
+            engine.write_rdx(original.0)?;
+            engine.write_r8(original.1)?;
+            engine.write_r9(original.2)?;
+            engine.mem_write(stack_arg, &io_status_va.to_le_bytes())?;
+            return Err(signal);
+        }
     };
     let status = if result.return_value != 0 {
         STATUS_SUCCESS
     } else {
-        STATUS_UNSUCCESSFUL
+        crate::kernel32::os_floor::packet_ntstatus(ctx.state.process.last_error)
     };
     fill_io_status(&mut *ctx.engine, io_status_va, status)?;
     // The forwarded handler already popped the return address; reuse it.
@@ -154,11 +168,21 @@ fn fill_io_status(
 const FILE_BASIC_INFORMATION: u64 = 4;
 const FILE_STANDARD_INFORMATION: u64 = 5;
 const FILE_INTERNAL_INFORMATION: u64 = 6;
+const FILE_ACCESS_INFORMATION: u64 = 8;
 const FILE_NAME_INFORMATION: u64 = 9;
 const FILE_POSITION_INFORMATION: u64 = 14;
 const FILE_MODE_INFORMATION: u64 = 16;
 const FILE_ALL_INFORMATION: u64 = 18;
 const FILE_NETWORK_OPEN_INFORMATION: u64 = 34;
+/// `FILE_PIPE_LOCAL_INFORMATION`, ten `ULONG`s: named-pipe ends only.
+const FILE_PIPE_LOCAL_INFORMATION: u64 = 24;
+/// Classes only [`handle_nt_set_information_file`] takes.
+const FILE_RENAME_INFORMATION: u64 = 10;
+const FILE_DISPOSITION_INFORMATION: u64 = 13;
+const FILE_ALLOCATION_INFORMATION: u64 = 19;
+const FILE_END_OF_FILE_INFORMATION: u64 = 20;
+const FILE_DISPOSITION_INFORMATION_EX: u64 = 64;
+const FILE_RENAME_INFORMATION_EX: u64 = 65;
 const FILE_ATTRIBUTE_TAG_INFORMATION: u64 = 35;
 
 /// `sizeof(FILE_BASIC_INFORMATION)`: four `LARGE_INTEGER` times, then
@@ -181,6 +205,12 @@ const FILE_ALL_MIN_SIZE: usize = 104;
 const FILE_NETWORK_OPEN_SIZE: usize = 56;
 /// `FILE_SYNCHRONOUS_IO_NONALERT`: every WIE file handle is synchronous.
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+/// `FILE_ALL_ACCESS`: what the file handles WIE hands out grant.
+const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+/// `FILE_GENERIC_READ`, which includes `FILE_READ_DATA`.
+const FILE_GENERIC_READ: u32 = 0x0012_0089;
+/// `FILE_GENERIC_WRITE`, which includes `FILE_WRITE_DATA`.
+const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
 /// The cluster size `AllocationSize` rounds up to.
 const CLUSTER_SIZE: u64 = 4096;
 /// `STATUS_BUFFER_OVERFLOW`: a warning, not an error — the fixed part was
@@ -203,6 +233,9 @@ struct FileFacts {
     cursor: u64,
     /// `FILE_ATTRIBUTE_*`: a directory handle must `stat` as a directory.
     attributes: u32,
+    times: crate::vfs::FileTimes,
+    /// Names the file on its volume (`IndexNumber`).
+    file_id: u64,
     /// The path without its drive, as `FileNameInformation` spells it.
     name_utf16: Vec<u8>,
 }
@@ -216,10 +249,7 @@ impl FileFacts {
 
     /// `FILE_BASIC_INFORMATION` into `out[0..40]`.
     fn write_basic(&self, dest: &mut [u8]) {
-        let time = crate::kernel32::FIXED_SYSTEM_FILETIME.to_le_bytes();
-        for slot in 0..4 {
-            put_bytes(dest, slot * 8, &time);
-        }
+        put_bytes(dest, 0, &time_fields(self.times));
         put_bytes(dest, 32, &self.attributes.to_le_bytes());
     }
 
@@ -242,6 +272,17 @@ impl FileFacts {
         put_bytes(dest, 4, self.name_utf16.get(..copied).unwrap_or_default());
         (4 + copied, copied == self.name_utf16.len())
     }
+}
+
+/// Creation, access, write and change time, as every NT file struct orders
+/// them. WIE keeps no separate change time, so the write time stands in.
+fn time_fields(times: crate::vfs::FileTimes) -> [u8; 32] {
+    let mut out = [0_u8; 32];
+    let fields = [times.creation, times.access, times.write, times.write];
+    for (slot, time) in out.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
+        *slot = time.to_le_bytes();
+    }
+    out
 }
 
 /// Copy `bytes` into `out` at `offset`, ignoring what does not fit; every
@@ -298,6 +339,25 @@ pub(super) fn handle_nt_query_information_file(
     ctx.finish(status)
 }
 
+/// Granted access and `FILE_MODE_INFORMATION` of a pipe handle, `None` when
+/// `handle` is no pipe end.
+fn pipe_access_and_mode(state: &mut crate::WinApiState, handle: u64) -> Option<(u32, u32)> {
+    if let Some(end) = state.ipc().pipe_end(handle) {
+        let access = match end.direction {
+            crate::ipc::PipeDirection::Read => FILE_GENERIC_READ,
+            crate::ipc::PipeDirection::Write => FILE_GENERIC_WRITE,
+        };
+        return Some((access, FILE_SYNCHRONOUS_IO_NONALERT));
+    }
+    let overlapped = crate::kernel32::os_floor::pipe_is_overlapped(state, handle)?;
+    let mode = if overlapped {
+        0
+    } else {
+        FILE_SYNCHRONOUS_IO_NONALERT
+    };
+    Some((FILE_GENERIC_READ | FILE_GENERIC_WRITE, mode))
+}
+
 /// The body of `NtQueryInformationFile`, shared with `GetFileInformationByHandleEx`
 /// (whose basic, standard, name and attribute-tag classes have the NT layouts):
 /// fill `info_va` with class `info_class` for `handle`, and answer the NTSTATUS
@@ -310,6 +370,33 @@ pub(crate) fn query_information_file(
     info_len: usize,
     info_class: u64,
 ) -> Result<(u64, usize)> {
+    if let Some((access, mode)) = pipe_access_and_mode(state, handle) {
+        if info_class == FILE_PIPE_LOCAL_INFORMATION
+            && let Some(fields) = crate::kernel32::os_floor::pipe_local_info(state, handle)
+        {
+            let bytes: Vec<u8> = fields
+                .iter()
+                .flat_map(|field| field.to_le_bytes())
+                .collect();
+            if info_va == 0 || info_len < bytes.len() {
+                return Ok((STATUS_INFO_LENGTH_MISMATCH, 0));
+            }
+            engine.mem_write(info_va, &bytes)?;
+            return Ok((STATUS_SUCCESS, bytes.len()));
+        }
+        // What libuv asks a stdio pipe: which directions it has, and whether it
+        // can go on a completion port.
+        let value = match info_class {
+            FILE_ACCESS_INFORMATION => access,
+            FILE_MODE_INFORMATION => mode,
+            _ => return Ok((STATUS_INVALID_INFO_CLASS, 0)),
+        };
+        if info_va == 0 || info_len < 4 {
+            return Ok((STATUS_INFO_LENGTH_MISMATCH, 0));
+        }
+        write_guest_u32(engine, info_va, value)?;
+        return Ok((STATUS_SUCCESS, 4));
+    }
     let Some(open_file) = find_open_file(state, handle) else {
         return Ok((STATUS_INVALID_HANDLE, 0));
     };
@@ -317,6 +404,8 @@ pub(crate) fn query_information_file(
         size: open_file.size(),
         cursor: open_file.cursor,
         attributes: open_file.attributes(),
+        times: open_file.times(),
+        file_id: open_file.file_id(),
         name_utf16: utf16_bytes(volume_relative(&open_file.path)),
     };
 
@@ -324,7 +413,7 @@ pub(crate) fn query_information_file(
         FILE_BASIC_INFORMATION => FILE_BASIC_SIZE,
         FILE_STANDARD_INFORMATION => FILE_STANDARD_SIZE,
         FILE_INTERNAL_INFORMATION | FILE_POSITION_INFORMATION | FILE_ATTRIBUTE_TAG_INFORMATION => 8,
-        FILE_MODE_INFORMATION => 4,
+        FILE_ACCESS_INFORMATION | FILE_MODE_INFORMATION => 4,
         FILE_NAME_INFORMATION => 4,
         FILE_ALL_INFORMATION => FILE_ALL_MIN_SIZE,
         FILE_NETWORK_OPEN_INFORMATION => FILE_NETWORK_OPEN_SIZE,
@@ -352,14 +441,19 @@ pub(crate) fn query_information_file(
             facts.write_standard(&mut dest);
             FILE_STANDARD_SIZE
         }
-        // IndexNumber: unique per open file, which the handle already is.
         FILE_INTERNAL_INFORMATION => {
-            put_bytes(&mut dest, 0, &handle.to_le_bytes());
+            put_bytes(&mut dest, 0, &facts.file_id.to_le_bytes());
             8
         }
         FILE_POSITION_INFORMATION => {
             put_bytes(&mut dest, 0, &facts.cursor.to_le_bytes());
             8
+        }
+        FILE_ACCESS_INFORMATION => {
+            let granted = find_open_file(state, handle)
+                .map_or(FILE_ALL_ACCESS, |open_file| open_file.granted_access);
+            put_bytes(&mut dest, 0, &granted.to_le_bytes());
+            4
         }
         FILE_MODE_INFORMATION => {
             put_bytes(&mut dest, 0, &FILE_SYNCHRONOUS_IO_NONALERT.to_le_bytes());
@@ -371,10 +465,7 @@ pub(crate) fn query_information_file(
             8
         }
         FILE_NETWORK_OPEN_INFORMATION => {
-            let time = crate::kernel32::FIXED_SYSTEM_FILETIME.to_le_bytes();
-            for slot in 0..4 {
-                put_bytes(&mut dest, slot * 8, &time);
-            }
+            put_bytes(&mut dest, 0, &time_fields(facts.times));
             put_bytes(&mut dest, 32, &facts.allocation_size().to_le_bytes());
             put_bytes(&mut dest, 40, &facts.size.to_le_bytes());
             put_bytes(&mut dest, 48, &facts.attributes.to_le_bytes());
@@ -392,7 +483,7 @@ pub(crate) fn query_information_file(
             if let Some(tail) = dest.get_mut(FILE_ALL_STANDARD..) {
                 facts.write_standard(tail);
             }
-            put_bytes(&mut dest, FILE_ALL_INTERNAL, &handle.to_le_bytes());
+            put_bytes(&mut dest, FILE_ALL_INTERNAL, &facts.file_id.to_le_bytes());
             // EaSize @72 and AccessFlags @76 stay 0: WIE keeps neither.
             put_bytes(&mut dest, FILE_ALL_POSITION, &facts.cursor.to_le_bytes());
             put_bytes(
@@ -828,10 +919,7 @@ fn write_directory_entry(
     if info_class == FILE_NAMES_INFORMATION {
         put_bytes(record, 8, &name_length.to_le_bytes());
     } else {
-        let time = crate::kernel32::FIXED_SYSTEM_FILETIME.to_le_bytes();
-        for slot in 0..4 {
-            put_bytes(record, 8 + slot * 8, &time);
-        }
+        put_bytes(record, 8, &time_fields(entry.times));
         put_bytes(record, 40, &entry.size.to_le_bytes());
         let allocation = entry
             .size
@@ -878,27 +966,58 @@ fn write_io_information(
 /// Handles `NtSetInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK,
 /// PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS)`.
 ///
-/// WIE's VFS has no settable file information yet — its timestamps are the
-/// fixed file clock and a truncate has its own Win32 spelling that nothing here
-/// forwards — so every class answers `STATUS_INVALID_INFO_CLASS` and an unknown
-/// handle `STATUS_INVALID_HANDLE`. Present because libuv resolves it once at
-/// startup next to [`handle_nt_device_io_control_file`]'s export and aborts the
-/// process when the lookup fails; a guest that reaches it at run time gets the
-/// failure it can report instead.
+/// The classes that also have a `SetFileInformationByHandle` spelling run the
+/// same code; libuv deletes, truncates and stamps files only through here. The
+/// file position is the one class of its own. Any other class answers
+/// `STATUS_INVALID_INFO_CLASS`.
 pub(super) fn handle_nt_set_information_file(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let handle = engine.read_rcx()?;
     let io_status_va = engine.read_rdx()?;
-    let _information_va = engine.read_r8()?;
-    let _length = engine.read_r9()?;
-    let _information_class = arg(engine, 4)? & u64::from(u32::MAX);
-    let status = if is_open_file_handle(ctx.state, handle) {
-        STATUS_INVALID_INFO_CLASS
-    } else {
-        STATUS_INVALID_HANDLE
+    let info_va = engine.read_r8()?;
+    let info_len = engine.read_r9()? & u64::from(u32::MAX);
+    let info_class = arg(engine, 4)? & u64::from(u32::MAX);
+    // `FILE_INFO_BY_HANDLE_CLASS` numbers the same structs differently.
+    let win32_class = match info_class {
+        FILE_BASIC_INFORMATION => Some(0),
+        FILE_RENAME_INFORMATION | FILE_RENAME_INFORMATION_EX => Some(3),
+        FILE_DISPOSITION_INFORMATION => Some(4),
+        FILE_ALLOCATION_INFORMATION => Some(5),
+        FILE_END_OF_FILE_INFORMATION => Some(6),
+        FILE_DISPOSITION_INFORMATION_EX => Some(21),
+        _ => None,
     };
+    let status = if !is_open_file_handle(ctx.state, handle) {
+        STATUS_INVALID_HANDLE
+    } else if let Some(class) = win32_class {
+        // An NT call reports through its status and leaves the last error alone.
+        let last_error = ctx.state.process.last_error;
+        let set =
+            crate::kernel32::file_io::set_file_information(ctx, handle, class, info_va, info_len)?;
+        let error = std::mem::replace(&mut ctx.state.process.last_error, last_error);
+        if set != 0 {
+            STATUS_SUCCESS
+        } else {
+            crate::kernel32::os_floor::packet_ntstatus(error)
+        }
+    } else if info_class == FILE_POSITION_INFORMATION {
+        if info_va == 0 || info_len < 8 {
+            STATUS_INFO_LENGTH_MISMATCH
+        } else {
+            let mut position = [0_u8; 8];
+            ctx.engine.mem_read(info_va, &mut position)?;
+            if let Some(open_file) = find_open_file_mut(ctx.state, handle) {
+                open_file.cursor = u64::from_le_bytes(position);
+            }
+            crate::guest_io_host::sync_slot_from_host(ctx.engine, ctx.state, handle)?;
+            STATUS_SUCCESS
+        }
+    } else {
+        STATUS_INVALID_INFO_CLASS
+    };
+    let engine = &mut *ctx.engine;
     if io_status_va != 0 {
         write_guest_u64(engine, io_status_va.wrapping_add(IO_STATUS_INFORMATION), 0)?;
     }
@@ -1019,7 +1138,6 @@ fn object_facts(state: &crate::WinApiState, handle: u64) -> Option<ObjectFacts> 
     use crate::sync_obj::KernelObject;
 
     // `*_ALL_ACCESS` of each type, which is what the handles WIE hands out grant.
-    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
     const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
     const THREAD_ALL_ACCESS: u32 = 0x001F_FFFF;
     const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
@@ -1037,7 +1155,7 @@ fn object_facts(state: &crate::WinApiState, handle: u64) -> Option<ObjectFacts> 
                 r"\Device\HarddiskVolume1{}",
                 volume_relative(&open_file.path)
             )),
-            ..facts("File", FILE_ALL_ACCESS)
+            ..facts("File", open_file.granted_access)
         });
     }
     match handle {

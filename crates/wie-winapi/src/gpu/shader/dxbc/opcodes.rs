@@ -107,6 +107,7 @@ pub(super) const OP_DCL_OUTPUT: u32 = 101;
 pub(super) const OP_DCL_OUTPUT_SGV: u32 = 102;
 pub(super) const OP_DCL_OUTPUT_SIV: u32 = 103;
 pub(super) const OP_DCL_TEMPS: u32 = 104;
+pub(super) const OP_DCL_GLOBAL_FLAGS: u32 = 106;
 // Hull shader structure: `dcl_tessellator_*` declarations inside `hs_decls`,
 // then one body per phase. The numbering continues the opcode table after the
 // DX10.1 range (`HS_DECLS` is 113, `HS_CONTROL_POINT_PHASE` 114,
@@ -184,6 +185,60 @@ pub(super) const OP_UTOD: u32 = 217;
 
 /// `D3D10_SB_OPCODE_CUSTOMDATA`'s class for an inline constant buffer.
 pub(super) const CUSTOMDATA_DCL_IMMEDIATE_CONSTANT_BUFFER: u32 = 3;
+
+/// Whether an instruction's source operands are read as integers, which is
+/// what decides an operand modifier's `_neg`: an integer negate is two's
+/// complement, a float one flips the sign bit.
+pub(super) const fn integer_operands(opcode: u32) -> bool {
+    matches!(
+        opcode,
+        OP_IADD
+            | OP_IEQ
+            | OP_IGE
+            | OP_ILT
+            | OP_IMAD
+            | OP_IMAX
+            | OP_IMIN
+            | OP_IMUL
+            | OP_INE
+            | OP_INEG
+            | OP_ISHL
+            | OP_ISHR
+            | OP_ITOF
+            | OP_UDIV
+            | OP_ULT
+            | OP_UGE
+            | OP_UMUL
+            | OP_UMAD
+            | OP_UMAX
+            | OP_UMIN
+            | OP_USHR
+            | OP_AND
+            | OP_NOT
+            | OP_OR
+            | OP_XOR
+            // The whole atomic family operates on 32-bit words.
+            | OP_ATOMIC_AND
+            | OP_ATOMIC_OR
+            | OP_ATOMIC_XOR
+            | OP_ATOMIC_CMP_STORE
+            | OP_ATOMIC_IADD
+            | OP_ATOMIC_IMAX
+            | OP_ATOMIC_IMIN
+            | OP_ATOMIC_UMAX
+            | OP_ATOMIC_UMIN
+            | OP_IMM_ATOMIC_IADD
+            | OP_IMM_ATOMIC_AND
+            | OP_IMM_ATOMIC_OR
+            | OP_IMM_ATOMIC_XOR
+            | OP_IMM_ATOMIC_EXCH
+            | OP_IMM_ATOMIC_CMP_EXCH
+            | OP_IMM_ATOMIC_IMAX
+            | OP_IMM_ATOMIC_IMIN
+            | OP_IMM_ATOMIC_UMAX
+            | OP_IMM_ATOMIC_UMIN
+    )
+}
 
 /// `dcl_input_control_point_count` / `dcl_output_control_point_count`: the
 /// control point count, as the six-bit field the token carries at bit 11.

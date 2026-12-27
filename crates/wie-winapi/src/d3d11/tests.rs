@@ -192,6 +192,9 @@ const FORMAT_R32G32B32_FLOAT: u32 = 6;
 
 /// `DXGI_FORMAT_R32_UINT`.
 const FORMAT_R32_UINT: u32 = 42;
+
+/// `DXGI_FORMAT_R32_FLOAT`.
+const FORMAT_R32_FLOAT: u32 = 41;
 /// `D3D11_BIND_CONSTANT_BUFFER`.
 const BIND_CONSTANT_BUFFER: u32 = 0x04;
 
@@ -251,7 +254,7 @@ fn map_and_unmap_round_trip_through_the_guest_block() {
     // D3D11_MAP_WRITE (2): a writable mapping.
     let status = fixture.call(
         "ID3D11_0101::Slot014",
-        &[context, buffer, 0, 2, SCRATCH + 0x600],
+        &[context, buffer, 0, 2, 0, SCRATCH + 0x600],
     );
     assert_eq!(status, S_OK, "Map must succeed");
     let block = fixture.read_u64(SCRATCH + 0x600);
@@ -321,22 +324,28 @@ fn update_subresource_reads_its_arguments_past_the_box() {
 
     // `pDstBox` is the fourth argument, so a decode that skipped it would read
     // the box pointer as the source and the source as the row pitch. A boxed
-    // update names a sub-rectangle the whole-subresource copy would overwrite,
-    // so it is refused and the mirror keeps what it held.
+    // update copies only the box's byte range, leaving the rest of the mirror
+    // alone.
     let box_ptr = SCRATCH + 0x7C0;
+    fixture.write_u32(box_ptr, 2);
+    fixture.write_u32(box_ptr + 4, 0);
+    fixture.write_u32(box_ptr + 8, 0);
+    fixture.write_u32(box_ptr + 12, 6);
+    fixture.write_u32(box_ptr + 16, 0);
+    fixture.write_u32(box_ptr + 20, 0);
     let status = fixture.call(
         "ID3D11_0101::Slot048",
         &[context, buffer, 0, box_ptr, source, 8, 8],
     );
-    assert_eq!(status, E_NOTIMPL, "a boxed UpdateSubresource is refused");
+    assert_eq!(status, S_OK, "a boxed update copies the box's range");
     assert_eq!(
         fixture
             .state
             .d3d11()
             .resource(buffer)
             .map(|record| record.bytes.clone()),
-        Some(vec![0_u8; 8]),
-        "the refused update left the mirror alone"
+        Some(vec![0, 0, 9, 9, 9, 9, 0, 0]),
+        "the boxed update left the bytes outside the box alone"
     );
 }
 
@@ -353,7 +362,7 @@ fn a_dxbc_vertex_shader_is_translated_at_creation() {
     // CreateVertexShader(bytecode, length, linkage, out) — argument 3 is R9.
     let status = fixture.call(
         "ID3D11_0100::Slot012",
-        &[device, address, bytecode.len() as u64, 0, 0, SCRATCH + 0x18],
+        &[device, address, bytecode.len() as u64, 0, SCRATCH + 0x18],
     );
     assert_eq!(status, S_OK, "CreateVertexShader must succeed");
     let shader = fixture.read_u64(SCRATCH + 0x18);
@@ -391,7 +400,7 @@ fn a_refused_shader_still_creates_an_object() {
         .expect("write the garbage bytecode");
     let status = fixture.call(
         "ID3D11_0100::Slot012",
-        &[device, address, garbage.len() as u64, 0, 0, SCRATCH + 0x18],
+        &[device, address, garbage.len() as u64, 0, SCRATCH + 0x18],
     );
     assert_eq!(status, S_OK);
     let shader = fixture.read_u64(SCRATCH + 0x18);
@@ -435,21 +444,13 @@ fn clear_draw_and_dispatch_reach_the_gpu_replay() {
             vertex_address,
             vertex.len() as u64,
             0,
-            0,
             SCRATCH + 0x30,
         ],
     );
     assert_eq!(status, S_OK);
     let status = fixture.call(
         "ID3D11_0100::Slot015",
-        &[
-            device,
-            pixel_address,
-            pixel.len() as u64,
-            0,
-            0,
-            SCRATCH + 0x38,
-        ],
+        &[device, pixel_address, pixel.len() as u64, 0, SCRATCH + 0x38],
     );
     assert_eq!(status, S_OK);
     let vertex_shader = fixture.read_u64(SCRATCH + 0x30);
@@ -560,14 +561,13 @@ fn clear_draw_and_dispatch_reach_the_gpu_replay() {
             compute_address,
             compute.len() as u64,
             0,
-            0,
             SCRATCH + 0x48,
         ],
     );
     assert_eq!(status, S_OK, "CreateComputeShader must succeed");
     let compute_shader = fixture.read_u64(SCRATCH + 0x48);
     assert_eq!(
-        fixture.call("ID3D11_0101::Slot067", &[context, compute_shader]),
+        fixture.call("ID3D11_0101::Slot069", &[context, compute_shader]),
         0
     );
     // The `dcl_thread_group 8, 8, 1` size survives translation.
@@ -613,7 +613,7 @@ fn a_deferred_context_records_until_execute_command_list() {
     );
     // FinishCommandList(RestoreDeferredContextState, out).
     assert_eq!(
-        fixture.call("ID3D11_0101::Slot106", &[deferred, 0, SCRATCH + 0x58]),
+        fixture.call("ID3D11_0101::Slot114", &[deferred, 0, SCRATCH + 0x58]),
         0
     );
     let list = fixture.read_u64(SCRATCH + 0x58);
@@ -673,7 +673,7 @@ fn create_shader(
         .mem_write(address, bytecode)
         .expect("write the shader bytecode");
     let device = fixture.read_u64(SCRATCH);
-    let status = fixture.call(slot, &[device, address, bytecode.len() as u64, 0, 0, out]);
+    let status = fixture.call(slot, &[device, address, bytecode.len() as u64, 0, out]);
     assert_eq!(status, S_OK, "Create*Shader must succeed");
     fixture.read_u64(out)
 }
@@ -918,8 +918,7 @@ fn assert_a_point_becomes_a_quad(indexed: bool) {
     let texture = &renderer
         .textures
         .get(&target)
-        .expect("the target's texture")
-        .texture;
+        .expect("the target's texture");
     texture
         .get_bytes(0, 0, 0, 64, 64, &mut pixels, 64 * 4)
         .expect("read the target back");
@@ -1068,15 +1067,15 @@ fn the_context_answers_the_whole_device_context1_vtable() {
         "the context vtable must reach the last ID3D11DeviceContext1 method"
     );
 
-    // ANGLE's device-context1 upload path calls UpdateSubresource1 (110) before
-    // `eglInitialize` returns, and DiscardResource (111) right after it.
+    // ANGLE's device-context1 upload path calls UpdateSubresource1 (116) before
+    // `eglInitialize` returns, and DiscardResource (117) right after it.
     let buffer = fixture.create_buffer(64, 0x08, None);
     let source = SCRATCH + 0x1400;
     for index in 0..16 {
         fixture.write_u32(source + index * 4, 0x0102_0304 * (index as u32 + 1));
     }
     let status = fixture.call(
-        "ID3D11_0101::Slot110",
+        "ID3D11_0101::Slot116",
         &[context, buffer, 0, 0, source, 0, 0, 0],
     );
     assert_eq!(
@@ -1096,7 +1095,7 @@ fn the_context_answers_the_whole_device_context1_vtable() {
         "UpdateSubresource1 wrote through to the CPU mirror"
     );
 
-    let status = fixture.call("ID3D11_0101::Slot111", &[context, buffer]);
+    let status = fixture.call("ID3D11_0101::Slot117", &[context, buffer]);
     assert_eq!(status, S_OK, "DiscardResource is a hint, not an error");
     assert_eq!(
         fixture
@@ -1128,11 +1127,11 @@ fn a_context_clear_view_clears_the_whole_view_only() {
     // A rectangle request is refused rather than widened: clearing the whole
     // view would destroy pixels the guest asked to keep.
     let status = fixture.call(
-        "ID3D11_0101::Slot120",
+        "ID3D11_0101::Slot132",
         &[context, view, color, SCRATCH + 0x380, 1],
     );
     assert_eq!(status, E_NOTIMPL, "a partial ClearView is refused");
-    let status = fixture.call("ID3D11_0101::Slot120", &[context, view, color, 0, 0]);
+    let status = fixture.call("ID3D11_0101::Slot132", &[context, view, color, 0, 0]);
     assert_eq!(status, S_OK, "ClearView clears the whole view");
 }
 
@@ -1451,7 +1450,7 @@ fn assert_a_triangle_patch_tessellates(
     fixture.call("ID3D11_0101::Slot011", &[context, vertex_shader]);
     fixture.call("ID3D11_0101::Slot009", &[context, pixel_shader]);
     fixture.call("ID3D11_0101::Slot060", &[context, hull_shader, 0, 0]);
-    fixture.call("ID3D11_0101::Slot063", &[context, domain_shader, 0, 0]);
+    fixture.call("ID3D11_0101::Slot064", &[context, domain_shader, 0, 0]);
     fixture.write_u64(SCRATCH + 0xF30, view);
     fixture.call("ID3D11_0101::Slot033", &[context, 1, SCRATCH + 0xF30, 0]);
     let colour = SCRATCH + 0xF60;
@@ -1489,8 +1488,7 @@ fn assert_a_triangle_patch_tessellates(
     let texture = &renderer
         .textures
         .get(&target)
-        .expect("the target's texture")
-        .texture;
+        .expect("the target's texture");
     texture
         .get_bytes(0, 0, 0, 64, 64, &mut pixels, 64 * 4)
         .expect("read the target back");
@@ -1508,4 +1506,697 @@ fn assert_a_triangle_patch_tessellates(
         [0, 0, 0, 255],
         "corner stays at the clear colour"
     );
+}
+
+/// `CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS)` succeeds and reports
+/// `ConstantBufferOffsetting`, the capability Qt's RHI smoke test requires.
+#[test]
+fn d3d11_options_report_constant_buffer_offsetting() {
+    let mut fixture = Fixture::new();
+    let (device, _) = fixture.create_device();
+    let data = SCRATCH + 0xA00;
+    fixture
+        .engine
+        .mem_write(data, &[0xAA_u8; 56])
+        .expect("poison the output struct");
+    // CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS = 5, data, 56).
+    let status = fixture.call("ID3D11_0100::Slot033", &[device, 5, data, 56]);
+    assert_eq!(status, S_OK);
+    let options = fixture.read_bytes(data, 56);
+    let flags: Vec<u32> = options
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("4 bytes")))
+        .collect();
+    // Only the eighth BOOL, ConstantBufferOffsetting, is set.
+    let mut expected = [0_u32; 14];
+    expected[7] = 1;
+    assert_eq!(flags, expected);
+    let status = fixture.call("ID3D11_0100::Slot033", &[device, 5, data, 52]);
+    assert_eq!(status, E_INVALIDARG, "a short struct is refused");
+}
+
+/// `VSSetConstantBuffers1` records each window's start as a byte offset, and
+/// the plain `VSSetConstantBuffers` clears it again.
+#[test]
+fn set_constant_buffers1_records_byte_offsets() {
+    let mut fixture = Fixture::new();
+    let (_, context) = fixture.create_device();
+    let buffers = SCRATCH + 0xB00;
+    let first = SCRATCH + 0xB40;
+    let counts = SCRATCH + 0xB80;
+    fixture.write_u64(buffers, 0x1111);
+    fixture.write_u64(buffers + 8, 0x2222);
+    fixture.write_u32(first, 16);
+    fixture.write_u32(first + 4, 32);
+    fixture.write_u32(counts, 16);
+    fixture.write_u32(counts + 4, 16);
+    // VSSetConstantBuffers1(StartSlot 1, NumBuffers 2, pp, pFirst, pNum).
+    fixture.call(
+        "ID3D11_0101::Slot119",
+        &[context, 1, 2, buffers, first, counts],
+    );
+    let bindings = &fixture
+        .state
+        .d3d11()
+        .context(context)
+        .expect("context")
+        .bindings;
+    assert_eq!(bindings.constant_buffers[0], [0, 0x1111, 0x2222]);
+    assert_eq!(bindings.constant_offsets[0], [0, 256, 512]);
+    // VSSetConstantBuffers(StartSlot 2, NumBuffers 1, pp): slot 2 binds whole.
+    fixture.call("ID3D11_0101::Slot007", &[context, 2, 1, buffers]);
+    let bindings = &fixture
+        .state
+        .d3d11()
+        .context(context)
+        .expect("context")
+        .bindings;
+    assert_eq!(bindings.constant_offsets[0], [0, 256, 0]);
+}
+
+/// `CheckFeatureSupport(D3D11_FEATURE_THREADING)` fills both 4-byte BOOLs and
+/// refuses the old 4-byte size.
+#[test]
+fn threading_feature_writes_its_eight_byte_struct() {
+    let mut fixture = Fixture::new();
+    let (device, _) = fixture.create_device();
+    let data = SCRATCH + 0xA80;
+    fixture
+        .engine
+        .mem_write(data, &[0xAA_u8; 8])
+        .expect("poison the output struct");
+    let status = fixture.call("ID3D11_0100::Slot033", &[device, 0, data, 8]);
+    assert_eq!(status, S_OK);
+    assert_eq!(fixture.read_bytes(data, 8), [0_u8; 8]);
+    let status = fixture.call("ID3D11_0100::Slot033", &[device, 0, data, 4]);
+    assert_eq!(status, E_INVALIDARG);
+}
+
+/// `DXGI_FORMAT_R32G32B32A32_FLOAT`.
+const FORMAT_R32G32B32A32_FLOAT: u32 = 2;
+/// `DXGI_FORMAT_R32G32_FLOAT`.
+const FORMAT_R32G32_FLOAT: u32 = 16;
+
+/// A two-element `TEXCOORD` input layout, bound with a matching vertex buffer,
+/// then a draw through the Qt-Quick-style shader pair. `element` is one
+/// attribute's byte size: the two elements sit back to back in slot 0.
+/// One `D3D11_INPUT_ELEMENT_DESC` the harness writes for a `TEXCOORD` input.
+struct TexcoordElement {
+    format: u32,
+    slot: u32,
+    offset: u32,
+}
+
+/// Draw three vertices through the texcoord shader with the layout `elements`
+/// declares and one vertex buffer per `strides` entry, bound in slot order.
+fn draw_texcoord_layout(elements: &[TexcoordElement], strides: &[u32]) -> Fixture {
+    let mut fixture = Fixture::new();
+    let (device, context) = fixture.create_device();
+    let target = fixture.create_render_target_texture(64, 64);
+    let status = fixture.call("ID3D11_0100::Slot009", &[device, target, 0, SCRATCH + 0x28]);
+    assert_eq!(status, S_OK, "CreateRenderTargetView must succeed");
+    let view = fixture.read_u64(SCRATCH + 0x28);
+    let vertex = test_blob::texcoord_vertex_shader();
+    let vertex_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot012",
+        &vertex,
+        SCRATCH + 0xA00,
+        SCRATCH + 0x30,
+    );
+    let pixel = test_blob::pixel_shader();
+    let pixel_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot015",
+        &pixel,
+        SCRATCH + 0xC00,
+        SCRATCH + 0x38,
+    );
+    // Diagnostic: did the vertex blob translate at all?
+    let record = fixture.state.d3d11().shader(vertex_shader);
+    let program_ok = record
+        .map(|record| record.program.is_some())
+        .unwrap_or(false);
+    assert!(program_ok, "the vertex blob must translate to a program");
+    let descriptors = SCRATCH + 0xE00;
+    let semantic = SCRATCH + 0xE80;
+    fixture
+        .engine
+        .mem_write(semantic, b"TEXCOORD\0")
+        .expect("write the semantic");
+    let element_size = 32_u64;
+    for (index, element) in elements.iter().enumerate() {
+        let descriptor = descriptors + u64::try_from(index).unwrap_or(0) * element_size;
+        fixture.write_u64(descriptor, semantic);
+        fixture.write_u32(descriptor + 8, u32::try_from(index).unwrap_or(0));
+        fixture.write_u32(descriptor + 12, element.format);
+        fixture.write_u32(descriptor + 16, element.slot);
+        fixture.write_u32(descriptor + 20, element.offset);
+        fixture.write_u32(descriptor + 24, 0);
+        fixture.write_u32(descriptor + 28, 0);
+    }
+    let status = fixture.call(
+        "ID3D11_0100::Slot011",
+        &[
+            device,
+            descriptors,
+            u64::try_from(elements.len()).unwrap_or(0),
+            SCRATCH + 0xA00,
+            vertex.len() as u64,
+            SCRATCH + 0x40,
+        ],
+    );
+    assert_eq!(status, S_OK, "CreateInputLayout must succeed");
+    let layout = fixture.read_u64(SCRATCH + 0x40);
+    // Three vertices per buffer, every component `0.5`. The strides, offsets
+    // and buffer-pointer arrays sit above the regions `create_buffer` writes
+    // and below the view pointer.
+    let mut handles = Vec::new();
+    for stride in strides {
+        let vertex_bytes = (*stride).saturating_mul(3);
+        let values = vec![0.5_f32; usize::try_from(vertex_bytes / 4).unwrap_or(0)];
+        let mut bytes = Vec::new();
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let buffer = fixture.create_buffer(vertex_bytes, 0, Some(&bytes));
+        handles.push(buffer);
+    }
+    let strides_list = SCRATCH + 0xF00;
+    let offsets_list = SCRATCH + 0xF10;
+    let buffer_list = SCRATCH + 0xF20;
+    for (slot, stride) in strides.iter().enumerate() {
+        let slot = u64::try_from(slot).unwrap_or(0);
+        fixture.write_u32(strides_list + slot * 4, *stride);
+        fixture.write_u32(offsets_list + slot * 4, 0);
+        if let Some(buffer) = handles.get(usize::try_from(slot).unwrap_or(0)) {
+            fixture.write_u64(buffer_list + slot * 8, *buffer);
+        }
+    }
+    fixture.call("ID3D11_0101::Slot017", &[context, layout]);
+    fixture.call(
+        "ID3D11_0101::Slot018",
+        &[
+            context,
+            0,
+            u64::try_from(strides.len()).unwrap_or(0),
+            buffer_list,
+            strides_list,
+            offsets_list,
+        ],
+    );
+    fixture.call("ID3D11_0101::Slot024", &[context, 4]);
+    fixture.call("ID3D11_0101::Slot011", &[context, vertex_shader]);
+    fixture.call("ID3D11_0101::Slot009", &[context, pixel_shader]);
+    fixture.write_u64(SCRATCH + 0xF30, view);
+    fixture.call("ID3D11_0101::Slot033", &[context, 1, SCRATCH + 0xF30, 0]);
+    let viewport = SCRATCH + 0xF40;
+    fixture.write_u32(viewport, 0);
+    fixture.write_u32(viewport + 4, 0);
+    fixture.write_u32(viewport + 8, 64);
+    fixture.write_u32(viewport + 12, 64);
+    fixture.write_u32(viewport + 16, 0);
+    fixture.write_u32(viewport + 20, 0x3F80_0000);
+    fixture.call("ID3D11_0101::Slot044", &[context, 1, viewport]);
+    let status = fixture.call("ID3D11_0101::Slot013", &[context, 3, 0]);
+    assert_eq!(status, 0, "Draw must succeed");
+    // A refused pipeline creation is only logged on the submission path; replay
+    // the same draw through the renderer so the refusal surfaces as a value.
+    if crate::gpu::gpu_device_created() {
+        let mut renderer = fixture
+            .state
+            .d3d11()
+            .take_renderer()
+            .expect("the GPU replay exists after a draw");
+        let bindings = fixture
+            .state
+            .d3d11()
+            .context(context)
+            .expect("the context")
+            .bindings
+            .clone();
+        let args = super::state::DrawArgs {
+            vertex_count: 3,
+            vertex_start: 0,
+            start_index: 0,
+            index_count: 3,
+            instance_count: 1,
+            first_instance: 0,
+            indexed: false,
+        };
+        let command = super::state::Command::Draw {
+            bindings: Box::new(bindings),
+            args,
+        };
+        let outcome = renderer.submit(&[command], fixture.state.d3d11());
+        if let Err(error) = &outcome {
+            panic!("the draw's submission failed: {error}");
+        }
+        assert_eq!(
+            renderer.pipeline_count(),
+            1,
+            "the draw compiled a render pipeline"
+        );
+        fixture.state.d3d11().restore_renderer(renderer);
+    }
+    fixture
+}
+
+fn draw_two_texcoord_elements(format: u32, element: u32) -> Fixture {
+    draw_texcoord_layout(
+        &[
+            TexcoordElement {
+                format,
+                slot: 0,
+                offset: 0,
+            },
+            TexcoordElement {
+                format,
+                slot: 0,
+                offset: element,
+            },
+        ],
+        &[element * 2],
+    )
+}
+
+/// A `float4` shader input may be fed by an `R32G32B32A32_FLOAT` element: the
+/// pipeline carries the attribute the shader reads.
+#[test]
+fn a_float4_texcoord_layout_feeds_the_vertex_shader() {
+    draw_two_texcoord_elements(FORMAT_R32G32B32A32_FLOAT, 16);
+}
+
+/// Qt names every vertex input `TEXCOORD<n>` and feeds it from an
+/// `R32G32_FLOAT` element: Metal fills the missing components with 0,0,1, but
+/// the pipeline must still declare the attribute, so an unmapped `DXGI_FORMAT`
+/// may not cost the whole vertex descriptor.
+#[test]
+fn a_float2_texcoord_layout_feeds_a_float4_shader_input() {
+    draw_two_texcoord_elements(FORMAT_R32G32_FLOAT, 8);
+}
+
+/// A vertex buffer bound on a slot no input element uses has no fetch, so the
+/// Metal vertex descriptor may not keep a layout for it: Metal aborts a
+/// descriptor whose buffer layout carries a stride no attribute points at.
+/// Audacity binds a stride-4 second stream its layout never fetches from.
+#[test]
+fn a_buffer_bound_on_an_unused_slot_keeps_the_pipeline_compiling() {
+    draw_texcoord_layout(
+        &[
+            TexcoordElement {
+                format: FORMAT_R32G32B32A32_FLOAT,
+                slot: 0,
+                offset: 0,
+            },
+            TexcoordElement {
+                format: FORMAT_R32G32B32A32_FLOAT,
+                slot: 0,
+                offset: 16,
+            },
+        ],
+        // Slot 1 is bound with the stride-4 single `uint` Audacity binds, and
+        // no element names it.
+        &[32, 4],
+    );
+}
+
+/// A two-slot layout fetches each attribute from its own `InputSlot`:
+/// `TEXCOORD0` from the slot-0 buffer, `TEXCOORD1` from the slot-1 buffer.
+#[test]
+fn a_two_slot_layout_fetches_each_attribute_from_its_own_slot() {
+    draw_texcoord_layout(
+        &[
+            TexcoordElement {
+                format: FORMAT_R32G32B32A32_FLOAT,
+                slot: 0,
+                offset: 0,
+            },
+            TexcoordElement {
+                format: FORMAT_R32G32B32A32_FLOAT,
+                slot: 1,
+                offset: 0,
+            },
+        ],
+        &[16, 16],
+    );
+}
+
+/// A `float`-typed shader input fed by an `R32_UINT` element is legal D3D11:
+/// the fetched integer converts numerically to float (`5` reaches the shader
+/// as `5.0`). The Metal descriptor declares `UInt` because the layout alone
+/// decides, so the vertex shader is re-lowered to declare the fetch's type
+/// and convert in-shader.
+#[test]
+fn a_float_input_fed_by_a_uint_element_still_compiles_a_pipeline() {
+    let mut fixture = draw_texcoord_layout(
+        &[
+            TexcoordElement {
+                // `DXGI_FORMAT_R32_UINT`, which `formats::vertex_format` maps.
+                format: 42,
+                slot: 0,
+                offset: 0,
+            },
+            TexcoordElement {
+                format: FORMAT_R32G32B32A32_FLOAT,
+                slot: 0,
+                offset: 16,
+            },
+        ],
+        &[32],
+    );
+    if !crate::gpu::gpu_device_created() {
+        return;
+    }
+    let renderer = fixture
+        .state
+        .d3d11()
+        .take_renderer()
+        .expect("the GPU replay exists after a draw");
+    assert_eq!(
+        renderer.vertex_variants.len(),
+        1,
+        "the uint-fed draw re-lowered its vertex shader for its layout"
+    );
+    fixture.state.d3d11().restore_renderer(renderer);
+}
+
+/// Every float/uint vertex format a Qt 6 RHI layout declares maps to a Metal
+/// vertex format, so an unmapped member of the family can never again drop a
+/// whole descriptor.
+#[test]
+fn the_float_vertex_formats_qt_uses_all_map_to_metal() {
+    use super::formats::vertex_format;
+    // R32G32B32A32_FLOAT, R32G32B32_FLOAT, R32G32_FLOAT, R32_FLOAT, R32_UINT.
+    for format in [2, 6, 16, 41, 42] {
+        assert!(
+            vertex_format(format).is_some(),
+            "DXGI format {format} has no Metal vertex format"
+        );
+    }
+}
+
+/// A draw whose input layout is bound but whose vertex buffers are unbound is
+/// D3D11's zero-fetch shape, not a failed submission: the pipeline must declare
+/// the `float4` inputs the shader reads, fed from the zero pool, or Metal
+/// refuses it and every draw of the frame fails with it.
+#[test]
+fn a_draw_without_vertex_buffers_still_compiles_a_pipeline() {
+    let mut fixture = Fixture::new();
+    let (device, context) = fixture.create_device();
+    let target = fixture.create_render_target_texture(64, 64);
+    let status = fixture.call("ID3D11_0100::Slot009", &[device, target, 0, SCRATCH + 0x28]);
+    assert_eq!(status, S_OK, "CreateRenderTargetView must succeed");
+    let view = fixture.read_u64(SCRATCH + 0x28);
+    let vertex = test_blob::texcoord_vertex_shader();
+    let vertex_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot012",
+        &vertex,
+        SCRATCH + 0xA00,
+        SCRATCH + 0x30,
+    );
+    let pixel = test_blob::pixel_shader();
+    let pixel_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot015",
+        &pixel,
+        SCRATCH + 0xC00,
+        SCRATCH + 0x38,
+    );
+    // The layout the draw names, with the two `TEXCOORD` elements it declares.
+    let elements = SCRATCH + 0xE00;
+    let semantic = SCRATCH + 0xE80;
+    fixture
+        .engine
+        .mem_write(semantic, b"TEXCOORD\0")
+        .expect("write the semantic");
+    for index in 0..2_u64 {
+        let element = elements + index * 32;
+        fixture.write_u64(element, semantic);
+        fixture.write_u32(element + 8, u32::try_from(index).unwrap_or(0));
+        fixture.write_u32(element + 12, FORMAT_R32G32B32A32_FLOAT);
+        fixture.write_u32(element + 16, 0);
+        fixture.write_u32(element + 20, u32::try_from(index * 16).unwrap_or(0));
+        fixture.write_u32(element + 24, 0);
+        fixture.write_u32(element + 28, 0);
+    }
+    let status = fixture.call(
+        "ID3D11_0100::Slot011",
+        &[
+            device,
+            elements,
+            2,
+            SCRATCH + 0xA00,
+            vertex.len() as u64,
+            SCRATCH + 0x40,
+        ],
+    );
+    assert_eq!(status, S_OK, "CreateInputLayout must succeed");
+    let layout = fixture.read_u64(SCRATCH + 0x40);
+    fixture.call("ID3D11_0101::Slot017", &[context, layout]);
+    fixture.call("ID3D11_0101::Slot024", &[context, 4]);
+    fixture.call("ID3D11_0101::Slot011", &[context, vertex_shader]);
+    fixture.call("ID3D11_0101::Slot009", &[context, pixel_shader]);
+    fixture.write_u64(SCRATCH + 0xF30, view);
+    fixture.call("ID3D11_0101::Slot033", &[context, 1, SCRATCH + 0xF30, 0]);
+    let status = fixture.call("ID3D11_0101::Slot013", &[context, 3, 0]);
+    assert_eq!(status, 0, "Draw must succeed");
+    if !crate::gpu::gpu_device_created() {
+        return;
+    }
+    let mut renderer = fixture
+        .state
+        .d3d11()
+        .take_renderer()
+        .expect("the GPU replay exists after a draw");
+    let bindings = fixture
+        .state
+        .d3d11()
+        .context(context)
+        .expect("the context")
+        .bindings
+        .clone();
+    let command = super::state::Command::Draw {
+        bindings: Box::new(bindings),
+        args: super::state::DrawArgs {
+            vertex_count: 3,
+            vertex_start: 0,
+            start_index: 0,
+            index_count: 3,
+            instance_count: 1,
+            first_instance: 0,
+            indexed: false,
+        },
+    };
+    let outcome = renderer.submit(&[command], fixture.state.d3d11());
+    if let Err(error) = &outcome {
+        panic!("the draw's submission failed: {error}");
+    }
+    assert_eq!(
+        renderer.pipeline_count(),
+        1,
+        "the zero-fetch draw compiled a render pipeline"
+    );
+    fixture.state.d3d11().restore_renderer(renderer);
+}
+
+/// The mirror shape: a vertex buffer bound but no input layout. D3D11 answers
+/// such a draw with zero-filled fetches too, so the pipeline carries the
+/// shader's inputs the same way and the draw is not refused.
+#[test]
+fn a_draw_without_an_input_layout_still_compiles_a_pipeline() {
+    let mut fixture = Fixture::new();
+    let (device, context) = fixture.create_device();
+    let target = fixture.create_render_target_texture(64, 64);
+    let status = fixture.call("ID3D11_0100::Slot009", &[device, target, 0, SCRATCH + 0x28]);
+    assert_eq!(status, S_OK, "CreateRenderTargetView must succeed");
+    let view = fixture.read_u64(SCRATCH + 0x28);
+    let vertex = test_blob::texcoord_vertex_shader();
+    let vertex_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot012",
+        &vertex,
+        SCRATCH + 0xA00,
+        SCRATCH + 0x30,
+    );
+    let pixel = test_blob::pixel_shader();
+    let pixel_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot015",
+        &pixel,
+        SCRATCH + 0xC00,
+        SCRATCH + 0x38,
+    );
+    let stride = 32_u32;
+    let vertex_bytes = stride * 3;
+    let vertex_buffer =
+        fixture.create_buffer(vertex_bytes, 0, Some(&vec![0_u8; vertex_bytes as usize]));
+    fixture.write_u64(SCRATCH + 0xF10, vertex_buffer);
+    fixture.write_u32(SCRATCH + 0xF00, stride);
+    fixture.write_u32(SCRATCH + 0xF08, 0);
+    fixture.call(
+        "ID3D11_0101::Slot018",
+        &[
+            context,
+            0,
+            1,
+            SCRATCH + 0xF10,
+            SCRATCH + 0xF00,
+            SCRATCH + 0xF08,
+        ],
+    );
+    fixture.call("ID3D11_0101::Slot024", &[context, 4]);
+    fixture.call("ID3D11_0101::Slot011", &[context, vertex_shader]);
+    fixture.call("ID3D11_0101::Slot009", &[context, pixel_shader]);
+    fixture.write_u64(SCRATCH + 0xF30, view);
+    fixture.call("ID3D11_0101::Slot033", &[context, 1, SCRATCH + 0xF30, 0]);
+    let status = fixture.call("ID3D11_0101::Slot013", &[context, 3, 0]);
+    assert_eq!(status, 0, "Draw must succeed");
+    if !crate::gpu::gpu_device_created() {
+        return;
+    }
+    let mut renderer = fixture
+        .state
+        .d3d11()
+        .take_renderer()
+        .expect("the GPU replay exists after a draw");
+    let bindings = fixture
+        .state
+        .d3d11()
+        .context(context)
+        .expect("the context")
+        .bindings
+        .clone();
+    let command = super::state::Command::Draw {
+        bindings: Box::new(bindings),
+        args: super::state::DrawArgs {
+            vertex_count: 3,
+            vertex_start: 0,
+            start_index: 0,
+            index_count: 3,
+            instance_count: 1,
+            first_instance: 0,
+            indexed: false,
+        },
+    };
+    let outcome = renderer.submit(&[command], fixture.state.d3d11());
+    if let Err(error) = &outcome {
+        panic!("the draw's submission failed: {error}");
+    }
+    assert_eq!(
+        renderer.pipeline_count(),
+        1,
+        "the zero-fetch draw compiled a render pipeline"
+    );
+    fixture.state.d3d11().restore_renderer(renderer);
+}
+
+/// A view whose format is a family member of the backbuffer's but not its twin
+/// still binds and draws.
+///
+/// Qt Quick asks its swap chain for `R8G8B8A8_UNORM` and creates the
+/// render-target view for `GetBuffer`'s texture with that same format. WIE
+/// models every backbuffer's texels as the presenter's `Bgra8Unorm`, so the
+/// pipeline has to be compiled against the target's format — a pipeline built
+/// for the view's format would bind, and Metal would refuse it against the
+/// render pass opened on the backbuffer (`pipeline colour format does not
+/// match the render pass`).
+#[test]
+fn a_view_format_from_the_backbuffer_family_still_binds_a_pipeline() {
+    let mut fixture = Fixture::new();
+    let (device, context) = fixture.create_device();
+    // A host without Metal skips the GPU assertions; the handlers still ran.
+    let Some(gpu) = crate::gpu::shared_gpu() else {
+        return;
+    };
+    let target = std::sync::Arc::new(
+        crate::gpu::RenderTarget::new(gpu, 64, 64).expect("a swap chain target"),
+    );
+    // The texture `GetBuffer` hands out: a swap chain backbuffer whose texels
+    // are the presenter's `Bgra8Unorm` (`DXGI_FORMAT_B8G8R8A8_UNORM`).
+    let texture = 0xC0DE_0001;
+    fixture.state.d3d11().insert_resource(
+        texture,
+        super::state::ResourceRecord {
+            format: super::formats::DXGI_B8G8R8A8_UNORM,
+            bind: 0x20 | 0x8,
+            width: 64,
+            height: 64,
+            swap_chain: Some(super::state::SwapChainBacking {
+                chain: 0xC0DE,
+                buffer: 0,
+                target,
+            }),
+            ..super::state::ResourceRecord::new(ResourceKind::Texture2D)
+        },
+    );
+    // The view the guest creates on it names `R8G8B8A8_UNORM` — the same
+    // 8-bit-per-channel family, not the same format.
+    let desc = SCRATCH + 0x120;
+    fixture.write_u32(desc, FORMAT_R8G8B8A8_UNORM);
+    fixture.write_u32(desc + 4, 4); // D3D11_RTV_DIMENSION_TEXTURE2D
+    fixture.write_u32(desc + 8, 0);
+    let status = fixture.call(
+        "ID3D11_0100::Slot009",
+        &[device, texture, desc, SCRATCH + 0x28],
+    );
+    assert_eq!(status, S_OK, "CreateRenderTargetView must succeed");
+    let view = fixture.read_u64(SCRATCH + 0x28);
+    let vertex = test_blob::texcoord_vertex_shader();
+    let vertex_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot012",
+        &vertex,
+        SCRATCH + 0xA00,
+        SCRATCH + 0x30,
+    );
+    let pixel = test_blob::pixel_shader();
+    let pixel_shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot015",
+        &pixel,
+        SCRATCH + 0xC00,
+        SCRATCH + 0x38,
+    );
+    fixture.call("ID3D11_0101::Slot011", &[context, vertex_shader]);
+    fixture.call("ID3D11_0101::Slot009", &[context, pixel_shader]);
+    fixture.write_u64(SCRATCH + 0xF30, view);
+    fixture.call("ID3D11_0101::Slot033", &[context, 1, SCRATCH + 0xF30, 0]);
+    let status = fixture.call("ID3D11_0101::Slot013", &[context, 3, 0]);
+    assert_eq!(status, 0, "Draw must succeed");
+    let mut renderer = fixture
+        .state
+        .d3d11()
+        .take_renderer()
+        .expect("the GPU replay exists after a draw");
+    let bindings = fixture
+        .state
+        .d3d11()
+        .context(context)
+        .expect("the context")
+        .bindings
+        .clone();
+    let command = super::state::Command::Draw {
+        bindings: Box::new(bindings),
+        args: super::state::DrawArgs {
+            vertex_count: 3,
+            vertex_start: 0,
+            start_index: 0,
+            index_count: 3,
+            instance_count: 1,
+            first_instance: 0,
+            indexed: false,
+        },
+    };
+    let outcome = renderer.submit(&[command], fixture.state.d3d11());
+    if let Err(error) = &outcome {
+        panic!("the draw's submission failed: {error}");
+    }
+    assert_eq!(
+        renderer.pipeline_count(),
+        1,
+        "the draw compiled a render pipeline against the backbuffer's format"
+    );
+    fixture.state.d3d11().restore_renderer(renderer);
 }

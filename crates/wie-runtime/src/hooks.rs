@@ -5,9 +5,9 @@ use foldhash::{HashMap, HashSet, HashSetExt};
 use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 use wie_winapi::port::{
-    ComIface, ComMethod, FakeVa, WinApiId, WinApiTraits, builtin_export_library, decode_ext_com,
-    decode_fake_va, encode_export, encode_unresolved, ext_com_library_and_prefix,
-    ext_com_method_name, resolve_winapi_id, winapi_id_export,
+    ComIface, ComMethod, FakeVa, SOFT_UNRESOLVED_COUNT, WinApiId, WinApiTraits,
+    builtin_export_library, decode_ext_com, decode_fake_va, encode_export, encode_unresolved,
+    ext_com_library_and_prefix, ext_com_method_name, resolve_winapi_id, winapi_id_export,
 };
 
 /// Runtime fake API dispatch entry (IAT soft slots + trace metadata).
@@ -107,8 +107,8 @@ impl SoftApiTable {
 
         let idx = rows.entries.len();
         let idx_u16 =
-            u16::try_from(idx).map_err(|_| anyhow::anyhow!("soft API table exceeds 32767"))?;
-        if idx_u16 >= 0x8000 {
+            u16::try_from(idx).map_err(|_| anyhow::anyhow!("soft API table exceeds 65535"))?;
+        if idx_u16 >= SOFT_UNRESOLVED_COUNT {
             anyhow::bail!("soft API table exceeds encoding capacity");
         }
         let va = encode_unresolved(idx_u16);
@@ -300,7 +300,7 @@ pub(crate) fn resolve_fake_api_at(address: u64, soft: &SoftApiTable) -> Option<R
                 traits: id.traits(),
             })
         }
-        FakeVa::Unresolved(index) => {
+        FakeVa::Unresolved(index) | FakeVa::UnresolvedAlias(index) => {
             // The entry is handed out cloneable so the soft-table read guard can
             // drop; the two names travel as refcount bumps, not copies.
             let entry = soft.get(index)?;

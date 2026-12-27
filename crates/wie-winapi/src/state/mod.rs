@@ -81,6 +81,11 @@ macro_rules! handle_newtype {
 }
 pub(crate) use handle_newtype;
 
+/// The user every guest process runs as. The bottle's profile is
+/// `C:\Users\WIE`, and Wine's shell32 builds the known-folder paths from the
+/// user name, so the host's login name must not reach the guest.
+pub(crate) const GUEST_USER_NAME: &str = "WIE";
+
 /// Environment every guest process starts with.
 ///
 /// Single source of truth: `wie-runtime` builds the in-guest UTF-16 block from
@@ -105,8 +110,12 @@ pub const DEFAULT_ENVIRONMENT: &[(&str, &str)] = &[
     ("SystemDrive", "C:"),
     ("SystemRoot", "C:\\Windows"),
     ("windir", "C:\\Windows"),
+    // Node's `exec` and `spawn({shell: true})` find the shell and the
+    // executable extensions through these two.
+    ("ComSpec", "C:\\Windows\\System32\\cmd.exe"),
+    ("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
     ("COMPUTERNAME", "WIE"),
-    ("USERNAME", "WIE"),
+    ("USERNAME", GUEST_USER_NAME),
     ("OS", "Windows_NT"),
     ("PROCESSOR_ARCHITECTURE", "AMD64"),
     ("NUMBER_OF_PROCESSORS", "4"),
@@ -256,6 +265,8 @@ pub enum DllId {
     /// DDEML instance, string/data handles and conversations (`user32.dll`
     /// `Dde*` surface — `mshtml`/`ieframe`/`hhctrl` import it at load time).
     Dde,
+    /// COM file dialogs and their shell items (`comdlg32.dll`).
+    ItemDialogs,
     /// Edge WebView2 object graph (`WebView2Loader.dll` — environments,
     /// controllers, web views and their settings).
     WebView2,
@@ -271,7 +282,7 @@ impl DllId {
     /// here too. The assertion after this impl catches a duplicate; a
     /// missing entry is not a compile error (its slot falls outside
     /// [`DllStateMap`] and `set`/`get` report it at runtime instead).
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 48] = [
         Self::Console,
         Self::Window,
         Self::D3D9,
@@ -317,6 +328,7 @@ impl DllId {
         Self::Services,
         Self::Mapi,
         Self::Dde,
+        Self::ItemDialogs,
         Self::WebView2,
         Self::Iphlpapi,
     ];
@@ -423,6 +435,7 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::Services => (42, "services"),
         DllId::Mapi => (43, "mapi32"),
         DllId::Dde => (44, "dde"),
+        DllId::ItemDialogs => (47, "comdlg32"),
         DllId::WebView2 => (45, "webview2"),
         DllId::Iphlpapi => (46, "iphlpapi"),
     }
@@ -569,6 +582,9 @@ pub struct DisplayMetrics {
     pub width: i32,
     /// Primary-monitor height in logical points.
     pub height: i32,
+    /// `(left, top, right, bottom)` of the part of the monitor that a maximized
+    /// window covers: all of it but the host's menu bar and Dock.
+    pub work_area: (i32, i32, i32, i32),
 }
 
 impl DisplayMetrics {
@@ -578,7 +594,11 @@ impl DisplayMetrics {
     pub const DEFAULT: Self = Self::new(1920, 1080);
 
     pub const fn new(width: i32, height: i32) -> Self {
-        Self { width, height }
+        Self {
+            width,
+            height,
+            work_area: (0, 0, width, height),
+        }
     }
 
     /// Screen width as the unsigned value the SM_*/caps tables return
@@ -1166,6 +1186,12 @@ impl WinApiState {
             .get_or_init::<crate::dxcore::DxCoreState>(DllId::DxCore)
     }
 
+    /// Mutable access to the COM file dialogs of `comdlg32.dll`.
+    pub(crate) fn item_dialogs(&mut self) -> &mut crate::comdlg32::item_dialog::ItemDialogState {
+        self.dll_states
+            .get_or_init::<crate::comdlg32::item_dialog::ItemDialogState>(DllId::ItemDialogs)
+    }
+
     /// Mutable access to QCAP capture graph COM objects.
     pub fn qcap(&mut self) -> &mut crate::qcap::QcapState {
         self.dll_states
@@ -1265,6 +1291,7 @@ impl WinApiState {
                 menu_handle: window.menu_handle,
                 mouse_tracking: window.mouse_tracking,
                 style: window.style,
+                guest_frame: window.flags.contains(window::WindowFlags::GUEST_FRAME),
             })
             .collect();
         let (focus, capture, menu_dirty) = (
@@ -1653,13 +1680,21 @@ impl WinApiState {
         self.kernel.sync.stop_signal()
     }
 
-    /// Whether `ExitProcess` has been requested.
+    /// Whether a `CreateThread` spawn is queued, readable without this state's
+    /// lock.
+    #[must_use]
+    pub fn spawns_waiting(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.kernel.sync.spawns_waiting()
+    }
+
+    /// Whether `ExitProcess` has been requested, or another process terminated
+    /// this one.
     ///
     /// On `WinApiState` rather than on the [`Self::scheduler`] handle because
     /// several park loops hold only `&WinApiState`.
     #[must_use]
     pub fn is_process_dying(&self) -> bool {
-        self.kernel.sync.process_dying
+        self.kernel.sync.process_dying || self.kernel.sync.killed_with().is_some()
     }
 
     /// Resolve `handles` to live wait targets, or `None` if any is unknown.
@@ -1745,6 +1780,17 @@ impl WinApiState {
         }
     }
 
+    /// Give this process its own range of window handles.
+    ///
+    /// Handles are system-wide on Windows, and guest processes pass them to each
+    /// other. 256 processes of 4096 windows fill the range below the menus'.
+    pub fn set_window_handle_base(&mut self, process_id: u32) {
+        const WINDOWS_PER_PROCESS: u64 = 0x1000;
+        let index = process_id.wrapping_sub(wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID) & 0xFF;
+        let first = 0x6610_0000 + u64::from(index) * WINDOWS_PER_PROCESS;
+        self.window_state().next_window_handle = crate::handles::Hwnd::from(first);
+    }
+
     /// The session's wake hub (clone of the `Arc`-backed registry).
     #[must_use]
     pub fn wake_hub(&self) -> crate::wake::WakeHub {
@@ -1792,7 +1838,7 @@ pub struct SessionInit {
     /// Size of the process heap in bytes.
     pub heap_size: u64,
     /// Raw main-module file bytes, shared (`Arc`) — readers only slice them.
-    pub executable_file_bytes: Arc<Vec<u8>>,
+    pub executable_file_bytes: Arc<crate::image_file::ImageFile>,
     /// Main module's base file name (`GetModuleFileName` short form).
     pub module_file_name: String,
     /// Main module's full guest path.
@@ -1965,7 +2011,7 @@ impl WinApiState {
             },
             file_io: FileIoState {
                 executable_file_size: 0,
-                executable_file_bytes: Arc::new(Vec::new()),
+                executable_file_bytes: Arc::default(),
                 version_blocks: foldhash::HashMap::default(),
                 executable_file_cursor: 0,
                 next_find_handle: FindFileHandle::from(0),

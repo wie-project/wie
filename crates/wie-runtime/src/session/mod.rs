@@ -5,7 +5,7 @@ pub(crate) mod child_spawn;
 mod init;
 mod menu;
 mod profile;
-mod pump;
+pub(crate) mod pump;
 mod types;
 mod window;
 mod window_msg;
@@ -20,8 +20,8 @@ pub(crate) use self::types::{GuestStackPtr, GuestTid, GuestVa};
 use crate::memory::RuntimeMemoryLayout;
 use crate::mt_runtime::ProcessResources;
 use crate::trace::EntryTraceTermination;
-use foldhash::HashMap;
 use anyhow::{Context, Result};
+use foldhash::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use self::callback::PendingGuestCallback;
@@ -31,6 +31,9 @@ use self::callback::PendingGuestCallback;
 pub struct SessionOptions {
     /// Extra command-line arguments after argv[0] (module basename).
     pub guest_args: Vec<String>,
+    /// The whole command line, argv[0] included, in place of the one built
+    /// from `guest_args`: what a parent guest passed to `CreateProcess`.
+    pub command_line: Option<String>,
     /// Bytes for console `ReadFile(STD_INPUT_HANDLE)`.
     ///
     /// Non-empty: inject-only (no host block). Empty: live host stdin when the
@@ -62,9 +65,9 @@ pub struct SessionOptions {
     /// `ReadFile`/`WriteFile`/`GetStdHandle` see exactly what the parent wired
     /// up with `CreatePipe` + `STARTUPINFO`.
     pub inherited_handles: Vec<wie_winapi::port::InheritedHandle>,
-    /// `STARTUPINFO.hStdInput`/`hStdOutput`/`hStdError` from
-    /// `STARTF_USESTDHANDLES` (`None` keeps the console).
-    pub std_handles: Option<[u64; 3]>,
+    /// Std handles and CRT files from the parent's `STARTUPINFO` (the default
+    /// keeps the console).
+    pub stdio: wie_winapi::port::SpawnStdio,
     /// This process's guest pid (`None` = the root session's,
     /// `ROOT_GUEST_PROCESS_ID`). A guest child passes the pid its parent
     /// allocated for it, and every guest-visible identity — `GetCurrentProcessId`,
@@ -314,6 +317,17 @@ impl RuntimeSession {
                     .map(|window| window.handle.as_u64())
             })
         })
+    }
+
+    /// Arm the pump's stop-at-frame-N, for a headless capture driver
+    /// (`--screenshot`): it gets control back once the guest has published
+    /// `target` frames (1-based) instead of at the first GetMessage block,
+    /// which a PeekMessage guest (any Qt app) never reaches. `target` 0 is
+    /// treated as 1.
+    pub fn arm_frame_stop(&mut self, target: u64) {
+        self.process
+            .frame_stop_target
+            .store(target.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Return a cloneable handle for cross-thread WinAPI access.
@@ -891,7 +905,7 @@ mod tests {
         };
         let mut winapi_state = crate::memory::default_winapi_state(
             &DEFAULT_LAYOUT,
-            Arc::new(Vec::new()),
+            Arc::default(),
             &process,
             wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
             0,
@@ -1001,7 +1015,7 @@ mod tests {
         };
         let mut state = crate::memory::default_winapi_state(
             &DEFAULT_LAYOUT,
-            Arc::new(Vec::new()),
+            Arc::default(),
             &process,
             wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
             0,

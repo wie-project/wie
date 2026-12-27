@@ -1075,7 +1075,7 @@ mod tests {
             },
             file_io: FileIoState {
                 executable_file_size: 0,
-                executable_file_bytes: Arc::new(Vec::new()),
+                executable_file_bytes: Arc::default(),
                 version_blocks: foldhash::HashMap::default(),
                 executable_file_cursor: 0,
                 next_find_handle: crate::FindFileHandle::from(0),

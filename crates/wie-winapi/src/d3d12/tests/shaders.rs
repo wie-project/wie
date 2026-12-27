@@ -106,8 +106,8 @@ pub(super) fn dxbc_signature(elements: &[Element]) -> Vec<u8> {
         // Semantic name offset, semantic index, system value, component type.
         payload[base..base + 4].copy_from_slice(&offset.to_le_bytes());
         payload[base + 8..base + 12].copy_from_slice(&element.system_value.to_le_bytes());
-        // `R32_FLOAT` for every component.
-        payload[base + 12..base + 16].copy_from_slice(&1_u32.to_le_bytes());
+        // `D3D_REGISTER_COMPONENT_FLOAT32` for every component.
+        payload[base + 12..base + 16].copy_from_slice(&3_u32.to_le_bytes());
         // Register 0, then the read and write masks.
         payload[base + 20] = element.mask;
         payload[base + 21] = element.mask;

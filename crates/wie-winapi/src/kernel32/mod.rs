@@ -110,6 +110,8 @@ pub(crate) const ERROR_INVALID_FUNCTION: u32 = 1;
 pub(crate) const ERROR_HANDLE_EOF: u32 = 38;
 /// `DUPLICATE_CLOSE_SOURCE` (process.h) — DuplicateHandle flag: close the source.
 pub(crate) const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
+/// `DUPLICATE_SAME_ACCESS`: ignore `dwDesiredAccess`.
+pub(crate) const DUPLICATE_SAME_ACCESS: u64 = 0x2;
 
 const LANG_EN_US: u64 = 0x0409;
 
@@ -159,6 +161,8 @@ const ERROR_PROC_NOT_FOUND: u32 = 127;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 /// Win32 `ERROR_DIR_NOT_EMPTY` — the directory still holds entries.
 const ERROR_DIR_NOT_EMPTY: u32 = 145;
+/// Win32 `ERROR_DIRECTORY` — the directory name is invalid, or names a file.
+const ERROR_DIRECTORY: u32 = 267;
 
 // CreateFile disposition values (fileapi.h `CREATE_*` / `OPEN_*`).
 /// CreateFile `CREATE_NEW` — fail if the file already exists.
@@ -340,6 +344,7 @@ const FAKE_DISK_CLUSTERS: u32 = 26_214_400;
 const LOGICAL_DRIVE_TCHARS: u32 = 4;
 
 pub mod actctx;
+mod apc;
 pub mod clock;
 pub mod environment;
 pub mod file_io;
@@ -398,6 +403,7 @@ pub use sync::*;
 pub(crate) const EXTRA_EXPORTS: &[&str] = &[
     "createprocessa",
     "createprocessw",
+    "createremotethread",
     "openprocess",
     "getexitcodeprocess",
     "readdirectorychangesw",
@@ -441,6 +447,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "backupseek",
     "backupwrite",
     "cancelio",
+    "cancelsynchronousio",
     "comparefiletime",
     "comparestringordinal",
     "comparestringa",
@@ -710,6 +717,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "updateprocthreadattribute",
     "setthreadinformation",
     "setthreadpriority",
+    "setthreadstackguarantee",
     "signalobjectandwait",
     "suspendthread",
     "systemtimetotzspecificlocaltime",
@@ -774,7 +782,40 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getsystemtimeadjustment",
     "setpriorityclass",
     "switchtothread",
+    "isthreadafiber",
+    "k32queryworkingsetex",
+    "getprocessiocounters",
+    "queryprocesscycletime",
+    "querythreadcycletime",
+    "getthreadpriorityboost",
+    "setthreadpriorityboost",
+    "setprocessinformation",
+    "powersetrequest",
+    "powerclearrequest",
+    "powercreaterequest",
+    "setfilecompletionnotificationmodes",
+    "getnamedpipeclientprocessid",
+    "getnamedpipeserverprocessid",
+    "getcurrentpackagefullname",
+    "getpackagesbypackagefamily",
+    "getpackagepathbyfullname",
+    "createtoolhelp32snapshot",
+    "process32firstw",
+    "process32nextw",
+    "createsymboliclinkw",
+    "compareobjecthandles",
+    "getvolumepathnamew",
+    "lcidtolocalename",
+    "getusergeoid",
+    "getgeoinfow",
+    "getthreadgroupaffinity",
+    "registerapplicationrestart",
+    "reopenfile",
+    "sleepex",
+    "needcurrentdirectoryforexepathw",
     "getsystemtimepreciseasfiletime",
+    "queryunbiasedinterrupttime",
+    "queryunbiasedinterrupttimeprecise",
     "virtualunlock",
     "virtuallock",
     "getcurrentprocessornumber",
@@ -843,6 +884,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "openjobobjectw",
     "postqueuedcompletionstatus",
     "queryinformationjobobject",
+    "queueuserapc",
     "queueuserworkitem",
     "registerwaitforsingleobject",
     "setinformationjobobject",
@@ -933,9 +975,46 @@ pub fn dispatch_kernel32_extra(
         "getnativesysteminfo" => Ok(Some(handle_get_native_system_info(ctx)?)),
         "geterrormode" => Ok(Some(handle_get_error_mode(ctx)?)),
         "switchtothread" => Ok(Some(handle_switch_to_thread(ctx)?)),
+        // No fiber API exists here, so no thread was ever converted to one.
+        "isthreadafiber" => Ok(Some(ctx.finish(0)?)),
+        "k32queryworkingsetex" => Ok(Some(handle_k32_query_working_set_ex(ctx)?)),
+        "getprocessiocounters" => Ok(Some(handle_get_process_io_counters(ctx)?)),
+        "queryprocesscycletime" | "querythreadcycletime" => Ok(Some(handle_query_cycle_time(ctx)?)),
+        "getthreadpriorityboost" => Ok(Some(handle_get_thread_priority_boost(ctx)?)),
+        "setthreadpriorityboost"
+        | "setprocessinformation"
+        | "powersetrequest"
+        | "powerclearrequest"
+        | "needcurrentdirectoryforexepathw" => Ok(Some(handle_accepted_hint(ctx)?)),
+        "powercreaterequest" => Ok(Some(handle_power_create_request(ctx)?)),
+        "setfilecompletionnotificationmodes" => {
+            Ok(Some(handle_set_file_completion_notification_modes(ctx)?))
+        }
+        "getnamedpipeclientprocessid" | "getnamedpipeserverprocessid" => {
+            Ok(Some(handle_get_named_pipe_process_id(ctx)?))
+        }
+        "getcurrentpackagefullname" => Ok(Some(handle_get_current_package_family_name(ctx)?)),
+        "getpackagesbypackagefamily" => Ok(Some(handle_get_packages_by_package_family(ctx)?)),
+        "getpackagepathbyfullname" => Ok(Some(handle_get_package_path_by_full_name(ctx)?)),
+        "createtoolhelp32snapshot" => Ok(Some(handle_create_toolhelp32_snapshot(ctx)?)),
+        "process32firstw" | "process32nextw" => Ok(Some(handle_process32_next(ctx)?)),
+        "createsymboliclinkw" => Ok(Some(handle_create_symbolic_link_w(ctx)?)),
+        "compareobjecthandles" => Ok(Some(handle_compare_object_handles(ctx)?)),
+        "getvolumepathnamew" => Ok(Some(handle_get_volume_path_name_w(ctx)?)),
+        "lcidtolocalename" => Ok(Some(handle_lcid_to_locale_name(ctx)?)),
+        "getusergeoid" => Ok(Some(handle_get_user_geo_id(ctx)?)),
+        "getgeoinfow" => Ok(Some(handle_get_geo_info_w(ctx)?)),
+        "getthreadgroupaffinity" => Ok(Some(handle_get_thread_group_affinity(ctx)?)),
+        "registerapplicationrestart" => Ok(Some(handle_register_application_restart(ctx)?)),
+        "reopenfile" => Ok(Some(handle_reopen_file(ctx)?)),
+        "sleepex" => Ok(Some(apc::handle_sleep_ex(ctx)?)),
+        "queueuserapc" => Ok(Some(apc::handle_queue_user_apc(ctx)?)),
         // Host time is already sub-microsecond; the precise variant only
         // differs on Windows, where the plain one ticks at ~15 ms.
         "getsystemtimepreciseasfiletime" => Ok(Some(handle_get_system_time_as_file_time(ctx)?)),
+        "queryunbiasedinterrupttime" | "queryunbiasedinterrupttimeprecise" => {
+            Ok(Some(handle_query_unbiased_interrupt_time(ctx)?))
+        }
         "virtuallock" => Ok(Some(handle_virtual_lock(ctx)?)),
         "virtualunlock" => Ok(Some(handle_virtual_unlock(ctx)?)),
         "arefileapisansi" => Ok(Some(handle_are_file_apis_ansi(ctx)?)),
@@ -987,6 +1066,7 @@ pub fn dispatch_kernel32_extra(
         "tlsfree" => Ok(Some(handle_tls_free(ctx)?)),
         // MT.2 / MT.3
         "createthread" => Ok(Some(handle_create_thread(ctx)?)),
+        "createremotethread" => Ok(Some(handle_create_remote_thread(ctx)?)),
         "exitthread" => Ok(Some(handle_exit_thread(ctx)?)),
         "getexitcodethread" => Ok(Some(handle_get_exit_code_thread(ctx)?)),
         "waitforsingleobject" => Ok(Some(handle_wait_for_single_object(ctx)?)),
@@ -1274,14 +1354,16 @@ pub fn dispatch_kernel32_extra(
         "movefileexw" => Ok(Some(handle_move_file_ex_w(ctx)?)),
         "peeknamedpipe" => Ok(Some(os_floor::handle_peek_named_pipe(ctx)?)),
         "setnamedpipehandlestate" => Ok(Some(os_floor::handle_set_named_pipe_handle_state(ctx)?)),
-        "getoverlappedresult" => Ok(Some(handle_get_overlapped_result(ctx)?)),
+        "getoverlappedresult" => Ok(Some(os_floor::handle_get_overlapped_result(ctx)?)),
         "cancelio" => Ok(Some(handle_cancel_io(ctx)?)),
+        "cancelsynchronousio" => Ok(Some(ipc::handle_cancel_synchronous_io(ctx)?)),
         "getsystempowerstatus" => Ok(Some(handle_get_system_power_status(ctx)?)),
         "setthreadexecutionstate" => Ok(Some(handle_set_thread_execution_state(ctx)?)),
         "setthreadinformation" => Ok(Some(handle_set_thread_information(ctx)?)),
         "setthreaddescription" => Ok(Some(handle_set_thread_description(ctx)?)),
         "getthreaddescription" => Ok(Some(handle_get_thread_description(ctx)?)),
         "setthreadpriority" => Ok(Some(handle_set_thread_priority(ctx)?)),
+        "setthreadstackguarantee" => Ok(Some(handle_set_thread_stack_guarantee(ctx)?)),
         "setstdhandle" => Ok(Some(handle_set_std_handle(ctx)?)),
         "unhandledexceptionfilter" => Ok(Some(handle_unhandled_exception_filter(ctx)?)),
         "removevectoredexceptionhandler" => {
@@ -1470,6 +1552,9 @@ pub fn dispatch_kernel32_extra(
 const THREAD_ENTRY_HOME_AND_RET: usize = 0x28;
 
 pub(crate) const CREATE_SUSPENDED: u32 = 0x4;
+/// `lpEnvironment` is UTF-16; without it the block is ANSI, in `CreateProcessW`
+/// too.
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
 /// `CreateThread`'s `dwCreationFlags` bit: `dwStackSize` is the whole
 /// reservation rather than only the initial commit.
 const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;

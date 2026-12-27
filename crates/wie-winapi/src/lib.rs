@@ -90,6 +90,8 @@ pub mod handles;
 mod host_facts;
 mod http_client; // Host-fact prefetch (fonts / UI language / host names) for session init.
 pub mod idle;
+mod image_file;
+pub mod image_layout;
 pub mod imm32;
 pub mod ipc;
 pub mod iphlpapi;
@@ -133,6 +135,7 @@ mod comdlg32;
 mod crypt32;
 mod soft_dispatch;
 pub mod sync_obj;
+mod task_dialog;
 pub mod thread;
 pub mod tls;
 pub mod user32;

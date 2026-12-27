@@ -64,8 +64,12 @@ fn write_preferred_exe(app_dir: &Path, exe: &Path) -> Result<()> {
         .strip_prefix(app_dir)
         .with_context(|| format!("{} is not inside {}", exe.display(), app_dir.display()))?;
     let rel_str = rel.to_string_lossy().replace('\\', "/");
-    fs::write(app_dir.join(PREFERRED_EXE_FILE), format!("{rel_str}\n"))
-        .with_context(|| format!("failed to save default exe preference in {}", app_dir.display()))?;
+    fs::write(app_dir.join(PREFERRED_EXE_FILE), format!("{rel_str}\n")).with_context(|| {
+        format!(
+            "failed to save default exe preference in {}",
+            app_dir.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -82,10 +86,9 @@ fn resolve_explicit_app_exe(app_dir: &Path, exe_arg: &str) -> Result<PathBuf> {
     let matches: Vec<&PathBuf> = exes
         .iter()
         .filter(|p| {
-            let rel_match = p
-                .strip_prefix(app_dir)
-                .ok()
-                .is_some_and(|r| r.to_string_lossy().replace('\\', "/").to_ascii_lowercase() == needle);
+            let rel_match = p.strip_prefix(app_dir).ok().is_some_and(|r| {
+                r.to_string_lossy().replace('\\', "/").to_ascii_lowercase() == needle
+            });
             let name_match = p
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -105,10 +108,7 @@ fn resolve_explicit_app_exe(app_dir: &Path, exe_arg: &str) -> Result<PathBuf> {
                 .filter_map(|p| p.strip_prefix(app_dir).ok())
                 .map(|p| format!("    {}", p.display()))
                 .collect();
-            bail!(
-                "ambiguous --exe '{exe_arg}':\n{}",
-                listing.join("\n")
-            );
+            bail!("ambiguous --exe '{exe_arg}':\n{}", listing.join("\n"));
         }
     }
 }
@@ -546,9 +546,7 @@ pub fn resolve_run_target(
 
     // 2. Installed app name under `drive_c/Program Files/<target>/`.
     let has_sep = target_str.contains(['/', '\\']);
-    if !has_sep
-        && let Some(app_dir) = find_installed_app_dir(bottle_root, target_str)
-    {
+    if !has_sep && let Some(app_dir) = find_installed_app_dir(bottle_root, target_str) {
         let exe = resolve_exe_in_app_dir(bottle_root, target_str, &app_dir)?;
         return Ok(ResolvedTarget {
             path: exe,
@@ -648,13 +646,7 @@ fn find_installed_app_dir(bottle_root: &Path, name: &str) -> Option<PathBuf> {
     let entries = fs::read_dir(&pf).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir()
-            && entry
-                .file_name()
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                == needle
-        {
+        if path.is_dir() && entry.file_name().to_string_lossy().to_ascii_lowercase() == needle {
             return Some(path);
         }
     }
@@ -893,7 +885,10 @@ mod tests {
         let apps = list_installed_apps(&bottle).unwrap();
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "MyApp");
-        assert_eq!(apps[0].exes, vec![bottle.join("drive_c/Program Files/MyApp/MyApp.exe")]);
+        assert_eq!(
+            apps[0].exes,
+            vec![bottle.join("drive_c/Program Files/MyApp/MyApp.exe")]
+        );
 
         uninstall_from(&bottle, "myapp").unwrap();
         assert!(list_installed_apps(&bottle).unwrap().is_empty());
@@ -912,16 +907,25 @@ mod tests {
 
         let resolved = resolve_run_target(&bottle, Path::new("vscodium"), true).unwrap();
         assert!(resolved.in_bottle);
-        assert_eq!(resolved.path, bottle.join("drive_c/Program Files/vscodium/VSCodium.exe"));
+        assert_eq!(
+            resolved.path,
+            bottle.join("drive_c/Program Files/vscodium/VSCodium.exe")
+        );
 
         // Basename match inside drive_c also works.
         let by_exe = resolve_run_target(&bottle, Path::new("helper.exe"), true).unwrap();
-        assert_eq!(by_exe.path, bottle.join("drive_c/Program Files/vscodium/helper.exe"));
+        assert_eq!(
+            by_exe.path,
+            bottle.join("drive_c/Program Files/vscodium/helper.exe")
+        );
 
         // Explicit guest path works.
-        let by_guest =
-            resolve_run_target(&bottle, Path::new(r"C:\Program Files\vscodium\VSCodium.exe"), true)
-                .unwrap();
+        let by_guest = resolve_run_target(
+            &bottle,
+            Path::new(r"C:\Program Files\vscodium\VSCodium.exe"),
+            true,
+        )
+        .unwrap();
         assert_eq!(by_guest.path, resolved.path);
     }
 

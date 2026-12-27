@@ -251,6 +251,7 @@ fn build_request(
         default_file_name,
         title,
         is_save: save,
+        pick_folders: false,
         allow_multiple: ofn.flags & OFN_ALLOWMULTISELECT != 0,
         filters,
     })
@@ -366,7 +367,7 @@ fn resolve_pick(
 ///
 /// `None` when a pick cannot be served at all (Open of a file that is gone, or
 /// a directory).
-fn guest_paths_for_pick(
+pub(super) fn guest_paths_for_pick(
     state: &mut WinApiState,
     pick: &FileDialogPick,
     save: bool,
@@ -719,7 +720,7 @@ fn read_multi_string(
 /// wrong native filter greys out every file on macOS, which is worse than
 /// showing all files. Semicolon-separated simple globs (`*.rs;*.toml`) stay one
 /// group. An empty result means the panel shows everything.
-fn parse_ofn_filter(components: &[String]) -> Vec<FileDialogFilter> {
+pub(super) fn parse_ofn_filter(components: &[String]) -> Vec<FileDialogFilter> {
     let mut filters = Vec::new();
     for pair in components.chunks(2) {
         let [name, patterns] = pair else {
@@ -812,7 +813,7 @@ fn resolve_initial_dir(
 
 /// Append `def_ext` when the path's basename has no dot and the path is not a
 /// directory (no trailing separator).
-fn apply_default_extension(path: &str, def_ext: Option<&str>) -> String {
+pub(super) fn apply_default_extension(path: &str, def_ext: Option<&str>) -> String {
     let Some(def_ext) = def_ext else {
         return path.to_owned();
     };

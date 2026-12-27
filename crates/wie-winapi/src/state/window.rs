@@ -46,6 +46,39 @@ pub struct PendingNativeMessageBox {
     pub(crate) frame: Option<ModalFrame>,
 }
 
+/// One `TaskDialogIndirect` call as a native alert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskDialogRequest {
+    /// The bold first line.
+    pub message: String,
+    /// The text below it.
+    pub detail: String,
+    /// Show the warning style (the warning and error icons).
+    pub warning: bool,
+    /// `(id, label)` per button, the default one first.
+    pub buttons: Vec<(i32, String)>,
+    /// The "don't ask again" checkbox: its label and initial state.
+    pub checkbox: Option<(String, bool)>,
+}
+
+/// What the user answered to a [`TaskDialogRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskDialogPick {
+    /// The id of the pressed button.
+    pub id: i32,
+    /// The final state of the checkbox.
+    pub checked: bool,
+}
+
+/// One in-flight task dialog; the same contract as [`PendingNativeMessageBox`].
+#[derive(Debug, Clone)]
+pub struct PendingTaskDialog {
+    /// The answer; `None` when the bridge vanished before it gave one.
+    pub pick: Option<TaskDialogPick>,
+    /// The modal frame of the first entry, finished on the second.
+    pub(crate) frame: Option<ModalFrame>,
+}
+
 /// One filter group of an `OPENFILENAME.lpstrFilter` list, ready for a native
 /// panel: the guest's own display name plus its patterns.
 ///
@@ -76,6 +109,8 @@ pub struct FileDialogRequest {
     pub title: String,
     /// `GetSaveFileName` (a save panel) rather than `GetOpenFileName`.
     pub is_save: bool,
+    /// Pick an existing directory instead of a file (`FOS_PICKFOLDERS`).
+    pub pick_folders: bool,
     /// `OFN_ALLOWMULTISELECT`: the panel may return more than one path.
     pub allow_multiple: bool,
     /// `lpstrFilter` groups, in guest order; empty means "all files".
@@ -206,24 +241,23 @@ pub struct WindowState {
     pub(crate) window_y: i32,
     pub(crate) window_width: i32,
     pub(crate) window_height: i32,
-    /// Pending guest-requested host-window geometry change, for the winit
-    /// window.
+    /// Pending guest-requested host-window geometry, at most one per HWND
+    /// (see [`Self::request_host_geometry`]).
     ///
     /// `(x, y, width, height)` in screen coordinates (rcNormalPosition
-    /// semantics). Set by the `SetWindowPlacement` handler when the applied
-    /// rect differs from the current one; consumed and cleared by
-    /// `GuestHandle::take_host_geometry_request` (the wie-runtime session
-    /// window layer) so the host presenter can move the real window. `None`
-    /// when no geometry change is pending.
-    pub host_geometry_request: Option<(i32, i32, i32, i32)>,
-    /// The hwnd the pending [`Self::host_geometry_request`] was applied to.
-    ///
-    /// Kept as a sibling slot (not folded into the tuple) so the winapi
-    /// handler and its tests keep reading `host_geometry_request` unchanged;
-    /// the runtime's `take_host_geometry_request` returns both, letting the
-    /// host apply the move to the matching winit window when the guest has
-    /// more than one top-level.
-    pub host_geometry_hwnd: Option<u64>,
+    /// semantics). Consumed by `GuestHandle::take_host_geometry_requests` (the
+    /// wie-runtime session window layer) so the host presenter can move the
+    /// real windows.
+    pub host_geometry_requests: Vec<(u64, HostRect)>,
+    /// `GetMessageTime` per thread: the stamp of the last message it read.
+    pub(crate) last_message_time: foldhash::HashMap<u32, u32>,
+    /// Guest `WINDOWPOS` buffers: `(base address, next slot)`, base 0 until the
+    /// first use (see `user32::window::pos`).
+    pub(crate) window_pos_ring: (u64, u64),
+    /// `DestroyWindow` calls in progress (see `user32::window::destroy`).
+    pub(crate) destructions: Vec<crate::user32::Destruction>,
+    /// `WM_NCCALCSIZE` callbacks in progress (see `user32::window::frame`).
+    pub(crate) frame_queries: Vec<crate::user32::FrameQuery>,
     pub(crate) tick_count: u64,
     pub keyboard_state: KeyboardState,
     pub(crate) next_timer_id: u64,
@@ -243,6 +277,8 @@ pub struct WindowState {
     /// All fake USER32 menus; each owns its items as a tree via `Popup`
     /// submenu links (`menu.rs`). Read by the runtime for the host menu bar.
     pub menus: Vec<crate::user32::menu::MenuRecord>,
+    /// The `GetSystemMenu` menu of each window that asked for one.
+    pub(crate) system_menus: foldhash::HashMap<u64, crate::handles::Hmenu>,
     /// Set by any menu mutation so the host menu-bar sync rebuilds its cached
     /// tree instead of reconstructing it every frame. Read by the runtime.
     pub menu_dirty: bool,
@@ -268,6 +304,8 @@ pub struct WindowState {
     /// In-flight native MessageBox: the guest is parked in `MessageBoxA/W`
     /// while the host alert is up. See [`PendingNativeMessageBox`].
     pub pending_native_message_box: Option<PendingNativeMessageBox>,
+    /// In-flight `TaskDialogIndirect`; see [`PendingTaskDialog`].
+    pub pending_task_dialog: Option<PendingTaskDialog>,
     /// In-flight native file panel: the guest is parked in
     /// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` while the host panel is up.
     /// See [`PendingNativeFileDialog`].
@@ -570,6 +608,19 @@ impl WindowState {
     }
 }
 
+/// `(x, y, width, height)` of a host window, in guest screen coordinates.
+pub type HostRect = (i32, i32, i32, i32);
+
+impl WindowState {
+    /// Ask the host to give a top-level window this geometry. A newer request
+    /// for the same window replaces the pending one.
+    pub(crate) fn request_host_geometry(&mut self, window_handle: u64, rect: HostRect) {
+        self.host_geometry_requests
+            .retain(|(pending, _)| *pending != window_handle);
+        self.host_geometry_requests.push((window_handle, rect));
+    }
+}
+
 impl Default for WindowState {
     fn default() -> Self {
         Self {
@@ -598,8 +649,11 @@ impl Default for WindowState {
             window_y: 0,
             window_width: 0,
             window_height: 0,
-            host_geometry_request: None,
-            host_geometry_hwnd: None,
+            host_geometry_requests: Vec::new(),
+            last_message_time: foldhash::HashMap::new(),
+            window_pos_ring: (0, 0),
+            destructions: Vec::new(),
+            frame_queries: Vec::new(),
             tick_count: 0,
             keyboard_state: KeyboardState::default(),
             timers: Vec::new(),
@@ -611,11 +665,13 @@ impl Default for WindowState {
             windows: Vec::new(),
             control_states: foldhash::HashMap::new(),
             pending_native_message_box: None,
+            pending_task_dialog: None,
             pending_native_file_dialog: None,
             comm_dlg_extended_error: 0,
             print_job_bridge: None,
             pending_native_print_job: None,
             menus: Vec::new(),
+            system_menus: foldhash::HashMap::new(),
             menu_dirty: false,
             window_mirror_rev: 0,
             window_mirror_synced_rev: 0,
@@ -694,6 +750,12 @@ impl WindowFlags {
     pub const PRESSED: Self = Self(1 << 5);
     /// Keyboard focus tracking shared by every control kind.
     pub const FOCUSED: Self = Self(1 << 6);
+    /// A WM_PAINT was dispatched and its update region is not yet validated
+    /// (`BeginPaint` / `ValidateRect` / `DefWindowProc`). `invalidated` is
+    /// consumed when the paint is queued, so `GetUpdateRect` reads this.
+    pub const UPDATE_PENDING: Self = Self(1 << 7);
+    /// The guest draws the caption itself (see `user32::window::frame`).
+    pub const GUEST_FRAME: Self = Self(1 << 8);
     /// Whether `flag` is set.
     pub const fn contains(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -829,6 +891,9 @@ pub struct WindowRecord {
     /// handle. Re-subclassing never changes it (the class default stays the
     /// host marker), and it is not cleared when a subclass is removed.
     pub subclass_original_wndproc: u64,
+
+    /// The geometry `SW_RESTORE` returns to, while the window is maximized.
+    pub restore_rect: Option<(i32, i32, i32, i32)>,
 }
 
 /// Controls what value the outer API returns after a guest WndProc completes.
@@ -838,8 +903,32 @@ pub enum OuterReturn {
     Passthrough,
     /// Return the given HWND (used by CreateWindowExA/W — unless WM_CREATE returned -1).
     CreateWindow(u64),
-    /// Always return a fixed value (used by DestroyWindow after WM_DESTROY).
+    /// Always return a fixed value.
     Fixed(u64),
+    /// `DestroyWindow` of this window: more messages may follow (see
+    /// `user32::callback_follow_up`), then it returns TRUE.
+    Destroying(u64),
+    /// A `WM_NCCALCSIZE` on this guest buffer is running; the message it delayed
+    /// follows (see `user32::window::frame`).
+    FrameQuery(u64),
+    /// A `WM_NCHITTEST` is running for a left press that `DispatchMessage` holds
+    /// back; the press follows, on the caption or in the client area.
+    HitTest {
+        /// The press was a double click.
+        double: bool,
+        /// The WndProc both messages go to.
+        callback_address: u64,
+        /// The window that was pressed.
+        window_handle: u64,
+        /// `wParam` of the client press.
+        word_parameter: u64,
+        /// `lParam` of the client press.
+        long_parameter: u64,
+        /// The same point in screen coordinates.
+        screen: u64,
+        /// Whether the window class uses the Unicode contract.
+        unicode: bool,
+    },
     /// `CreateWindowExA/W`: `WM_NCCREATE` is running and `WM_CREATE` follows
     /// when it returns TRUE (see [`OuterReturn::nc_create_follow_up`]). A FALSE
     /// `WM_NCCREATE` aborts the creation: `CreateWindowEx` returns NULL.
@@ -1226,6 +1315,15 @@ pub enum WinApiControlSignal {
         request: MessageBoxRequest,
     },
 
+    /// `TaskDialogIndirect` wants the host alert shown; the counterpart of
+    /// [`Self::MessageBoxBridgeRequested`] for
+    /// [`crate::present::TaskDialogBridge`].
+    #[error("host task dialog bridge requested")]
+    TaskDialogBridgeRequested {
+        /// Everything the host alert starts from.
+        request: TaskDialogRequest,
+    },
+
     /// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` want the host file panel
     /// shown.
     ///
@@ -1320,23 +1418,22 @@ pub enum WinApiControlSignal {
     ChildProcessSpawnRequested {
         /// Resolved host path of the child PE (bottle-mapped by the handler).
         host_path: std::path::PathBuf,
-        /// Command-line args after argv[0] (the child session materializes
-        /// its argv from these, so `GetCommandLine`/`argv` stay coherent).
-        guest_args: Vec<String>,
-        /// `lpEnvironment == NULL` — inherit the parent's environment.
-        ///
-        /// Carried for the runtime to honour later; today the child session
-        /// always builds the standard WIE guest environment, so this is
-        /// informational.
-        inherit_environment: bool,
+        /// The child's `GetCommandLine`: the caller's string untouched, since
+        /// how it splits into arguments is the child's own business.
+        command_line: String,
+        /// The child's whole environment: `lpEnvironment`'s block, or the
+        /// parent's current variables when it was NULL.
+        environment: Vec<(String, String)>,
+        /// Guest path the child starts in: `lpCurrentDirectory`, or the
+        /// parent's own when it was NULL.
+        current_directory: String,
         /// Objects the child re-registers under the parent's handle values.
         ///
         /// `bInheritHandles = TRUE` copies every `HANDLE_FLAG_INHERIT` handle
         /// into the child's tables; the list is empty otherwise.
         inherited: Vec<crate::ipc::InheritedHandle>,
-        /// `STARTUPINFO.hStdInput`/`hStdOutput`/`hStdError` when
-        /// `STARTF_USESTDHANDLES` was requested — the child's std handles.
-        std_handles: Option<[u64; 3]>,
+        /// The child's std handles and CRT files, from `STARTUPINFO`.
+        stdio: crate::ipc::SpawnStdio,
         /// `CREATE_SUSPENDED`: build the child session, then hold its primary
         /// thread at suspend count 1 instead of running it.
         ///
@@ -1444,6 +1541,9 @@ pub enum HostParkReason {
         /// Requested sleep, already masked to the low 32 bits of RCX.
         milliseconds: u64,
     },
+    /// `IDXGIOutput::WaitForVBlank`: a sleep to the display's next refresh.
+    /// Same lock rule and same completion (`S_OK` is zero) as [`Self::Sleep`].
+    VBlank,
     /// `WaitOnAddress` parked with the value still matching the compare.
     ///
     /// Same lock rule as [`HostParkReason::Sleep`]: the handler runs with the

@@ -26,7 +26,9 @@ use crate::guest_memory::{
     read_u16, read_u64, write_u16 as write_guest_u16, write_u32 as write_guest_u32,
     write_u64 as write_guest_u64,
 };
-use crate::guest_string::{read_utf16_lossy, utf16_units_to_le};
+use crate::guest_string::{
+    decode_ansi_lossy, read_ansi_bytes, read_utf16_lossy, utf16_units_to_le,
+};
 use crate::kernel32::allocate_fake_heap_block;
 use crate::{HandlerContext, WinApiHandlerResult};
 
@@ -279,13 +281,15 @@ pub(super) fn handle_rtl_expand_environment_strings_u(
     ctx.finish(STATUS_SUCCESS)
 }
 
-/// Parse a `NAME=value\0…\0` block at `block` into name/value pairs.
+/// Parse a `NAME=value\0…\0` block at `block` into name/value pairs: UTF-16
+/// units when `wide`, ANSI bytes otherwise (`CreateProcess` accepts both).
 ///
 /// A string with no `=` is skipped: it is not something the block format
 /// defines, and carrying it would put an unparsable row back on the next write.
-fn read_env_block(
+pub(crate) fn read_env_block(
     engine: &mut dyn wie_cpu::CpuEngine,
     block: u64,
+    wide: bool,
 ) -> Result<Vec<(String, String)>> {
     let mut entries = Vec::new();
     if block == 0 {
@@ -293,23 +297,29 @@ fn read_env_block(
     }
     let mut consumed_units = 0_usize;
     while consumed_units < MAX_BLOCK_UNITS && entries.len() < MAX_VARIABLES {
-        let offset = u64::try_from(consumed_units.saturating_mul(2)).unwrap_or(u64::MAX);
-        let text = read_utf16_lossy(
-            engine,
-            block.wrapping_add(offset),
-            MAX_BLOCK_UNITS - consumed_units,
-        )
-        .context("failed to read an environment block entry")?;
+        let unit_bytes = if wide { 2 } else { 1 };
+        let offset = u64::try_from(consumed_units.saturating_mul(unit_bytes)).unwrap_or(u64::MAX);
+        let address = block.wrapping_add(offset);
+        let units_left = MAX_BLOCK_UNITS - consumed_units;
+        // The unit count is the cursor step: a lossy UTF-16 decode round-trips a
+        // valid block, while ANSI bytes have to be counted before decoding.
+        let (text, units) = if wide {
+            let text = read_utf16_lossy(engine, address, units_left)
+                .context("failed to read an environment block entry")?;
+            let units = text.encode_utf16().count();
+            (text, units)
+        } else {
+            let bytes = read_ansi_bytes(engine, address, units_left)
+                .context("failed to read an ANSI environment block entry")?;
+            (decode_ansi_lossy(&bytes), bytes.len())
+        };
         if text.is_empty() {
             // The terminator: a block ends with the empty string after the
             // last variable's NUL.
             break;
         }
-        // Lossy decode round-trips a valid block, so the unit count is the
-        // cursor step; the `+ 1` steps over the entry's NUL.
-        consumed_units = consumed_units
-            .saturating_add(text.encode_utf16().count())
-            .saturating_add(1);
+        // The `+ 1` steps over the entry's NUL.
+        consumed_units = consumed_units.saturating_add(units).saturating_add(1);
         if let Some((name, value)) = text.split_once('=') {
             entries.push((name.to_owned(), value.to_owned()));
         }
@@ -348,7 +358,7 @@ fn environment_entries(
     if block == 0 {
         return Ok(process_environment.to_vec());
     }
-    read_env_block(engine, block)
+    read_env_block(engine, block, true)
 }
 
 /// The value of `name`, matched case-insensitively as Windows does.

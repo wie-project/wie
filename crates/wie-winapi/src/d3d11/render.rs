@@ -28,7 +28,7 @@
 //! | `CreateGeometryShader` + a `Draw` | two compute kernels and a pass-through render pipeline ([`super::geometry`]) |
 //! | `Dispatch` | `dispatchThreadgroups` |
 //! | `CopyResource` / `CopySubresourceRegion` / `ResolveSubresource` | a `BlitEncoder` copy |
-//! | `UpdateSubresource` / `Unmap` | `replaceRegion` / `Buffer::with_data` |
+//! | `UpdateSubresource` / `Unmap` | a `BlitEncoder` upload / `Buffer::with_data` |
 //!
 //! # No `unsafe`, no `unwrap`
 //!
@@ -39,12 +39,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use safe_metal::blit::{self, TextureRegion};
 use safe_metal::buffer::{Buffer, StorageMode as BufferStorage};
 use safe_metal::compute::ComputePipeline;
-use safe_metal::depth_stencil::{DepthStencilDescriptor, DepthStencilState};
+use safe_metal::depth_stencil::{CompareFunction, DepthStencilDescriptor, DepthStencilState};
 use safe_metal::library::{CompileOptions, Function, FunctionKind, Library};
 use safe_metal::pipeline::{
     MAX_VERTEX_BUFFERS, RenderPipelineState, VertexAttribute, VertexBufferLayout, VertexDescriptor,
+    VertexFormat,
 };
 use safe_metal::sampler::{SamplerDescriptor, SamplerState};
 use safe_metal::texture::{
@@ -52,14 +54,18 @@ use safe_metal::texture::{
     TextureUsage,
 };
 
-use super::encode::PipelineKey;
+use super::encode::{Attachments, PipelineKey};
 use super::formats::{
-    blend_attachment, pixel_format, render_pipeline_descriptor, sampler_descriptor, texture_usage,
-    topology_class, vertex_format,
+    pixel_format, render_pipeline_descriptor, resource_format, sampler_descriptor,
+    stencil_descriptor, texture_usage, topology_class, vertex_component, vertex_format,
 };
 use super::geometry::{GeometryDraw, GeometryKernels, GeometryKey};
-use super::state::{Bindings, Command, D3d11State, ResourceKind, SamplerDesc, StateDesc};
+use super::state::{
+    Bindings, BlendDesc, Command, D3d11State, DepthStencilDesc, MAX_RENDER_TARGETS, ResourceKind,
+    ResourceRecord, SamplerDesc, StateDesc, SwapChainBacking, ViewShape,
+};
 use super::tessellation::{HullKernels, TessellationDraw, TessellationKey};
+use crate::gpu::shader::{ComponentType, SignatureSlot, TranslateOptions, TranslatedShader};
 use crate::gpu::{GpuDevice, stats};
 
 /// Vertex attribute indices Metal addresses: `0..=30`.
@@ -68,6 +74,10 @@ use crate::gpu::{GpuDevice, stats};
 /// because a shader's highest input register decides how many entries the
 /// positional list needs.
 const ATTRIBUTE_SLOTS: usize = MAX_VERTEX_BUFFERS as usize;
+
+/// The byte size of the zero pool a draw with incomplete input assembly state
+/// fetches from: 64 Ki vertices at the fallback descriptor's 16-byte stride.
+const ZERO_VERTEX_BYTES: usize = 1 << 20;
 
 /// The entry point of `library` that runs at `kind`.
 ///
@@ -92,15 +102,30 @@ pub(crate) struct CachedBuffer {
     pub(crate) version: u64,
 }
 
-/// A cached GPU texture, with the shape it was created at.
-pub(crate) struct CachedTexture {
-    pub(crate) texture: Arc<Texture>,
-    pub(crate) version: u64,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) format: u32,
-    pub(crate) mip_levels: u32,
-    pub(crate) sample_count: u32,
+/// The Metal texture type a view of `shape` is, or `None` for a buffer view.
+fn texture_type(shape: ViewShape) -> Option<TextureType> {
+    Some(match shape {
+        ViewShape::Buffer => return None,
+        ViewShape::D1 => TextureType::D1,
+        ViewShape::D1Array => TextureType::D1Array,
+        ViewShape::D2 => TextureType::D2,
+        ViewShape::D2Array => TextureType::D2Array,
+        ViewShape::D2Multisample => TextureType::D2Multisample,
+        ViewShape::D3 => TextureType::D3,
+        ViewShape::Cube => TextureType::Cube,
+        ViewShape::CubeArray => TextureType::CubeArray,
+    })
+}
+
+/// The Metal buffer index vertex stream `slot` is bound at.
+///
+/// Streams count down from the top of Metal's argument table while a shader's
+/// constant buffers count up from
+/// [`crate::gpu::shader::CBV_BUFFER_BASE`]: a guest may use all sixteen input
+/// slots, and numbering them from zero would run into the constants. The last
+/// index is the one the shader translation reserves.
+pub(super) const fn stream_index(slot: u32) -> u32 {
+    29_u32.saturating_sub(slot)
 }
 
 impl std::fmt::Debug for Renderer {
@@ -120,9 +145,17 @@ impl std::fmt::Debug for Renderer {
 pub(crate) struct Renderer {
     pub(crate) device: Arc<GpuDevice>,
     pub(crate) pipelines: HashMap<PipelineKey, RenderPipelineState>,
+    /// Vertex programs re-lowered for one input layout: keyed by the
+    /// `(shader, input layout)` pair, holding a translation whose inputs are
+    /// declared in the layout's element types. Only a layout whose element
+    /// types disagree with the shader's input signature gets one.
+    pub(crate) vertex_variants: HashMap<(u64, u64), TranslatedShader>,
     pub(crate) compute: HashMap<u64, ComputePipeline>,
     pub(crate) buffers: HashMap<u64, CachedBuffer>,
-    pub(crate) textures: HashMap<u64, CachedTexture>,
+    /// The GPU copy of each guest texture, by resource object.
+    pub(crate) textures: HashMap<u64, Arc<Texture>>,
+    /// The Metal texture view of each guest view, by view object.
+    pub(crate) views: HashMap<u64, Texture>,
     pub(crate) depth_states: HashMap<super::state::DepthStencilDesc, DepthStencilState>,
     pub(crate) samplers: HashMap<SamplerDesc, SamplerState>,
     /// The lowered geometry pre-passes, one per (shader pair, row-buffer size).
@@ -152,11 +185,14 @@ pub(crate) struct Renderer {
     pub(crate) tessellation_refusals: HashSet<&'static str>,
     /// The tessellation pre-pass of each command in the current submission.
     pub(crate) tessellations: Vec<Option<TessellationDraw>>,
-    /// A 1×1 opaque white texture and a 16-byte zero buffer, bound where the
+    /// A 1×1 opaque white texture and a zero constant buffer of D3D11's largest
+    /// size, bound where the
     /// guest left a slot empty: Metal requires every argument a shader declares
     /// to be bound, and D3D's answer for an unbound one is a zero read.
     pub(crate) white: Arc<Texture>,
     pub(crate) zero: Arc<Buffer>,
+    /// The zero pool a draw with incomplete input assembly state fetches from.
+    pub(crate) zero_vertices: Arc<Buffer>,
     /// The sampler bound where the guest left a sampler slot empty.
     pub(crate) default_sampler: SamplerState,
 }
@@ -191,6 +227,39 @@ fn positional_attributes(
     )
 }
 
+/// The input registers whose declared signature type differs from the type the
+/// input layout's element delivers, paired with the delivered type.
+///
+/// Only the registers a re-lowering overrides: an element the shader reads
+/// through a `float` signature while its `DXGI_FORMAT` fetches `uint` needs
+/// the MSL input declared `uint` (Metal pairs the descriptor's format with the
+/// declared type) with the numeric conversion done in-shader.
+fn input_type_overrides(
+    program: &TranslatedShader,
+    elements: &[super::state::InputElement],
+) -> Vec<(u32, ComponentType)> {
+    let mut overrides = Vec::new();
+    for input in &program.inputs {
+        if !matches!(input.slot, SignatureSlot::Location(_)) {
+            continue;
+        }
+        let Some(element) = elements.iter().find(|element| {
+            element.index == input.semantic_index
+                && element.semantic.eq_ignore_ascii_case(&input.semantic)
+        }) else {
+            continue;
+        };
+        if vertex_format(element.format).is_none() {
+            continue;
+        }
+        let component = vertex_component(element.format);
+        if component != input.component {
+            overrides.push((input.register, component));
+        }
+    }
+    overrides
+}
+
 impl Renderer {
     /// Build a replay on `device`, creating the placeholders every shader may
     /// fall back to.
@@ -205,8 +274,18 @@ impl Renderer {
         white
             .replace_region(0, 0, 0, 1, 1, &[255, 255, 255, 255], 4)
             .map_err(|error| format!("placeholder texture upload: {error}"))?;
-        let zero = Buffer::with_data(device.device(), &[0_u8; 16], BufferStorage::Shared)
+        let zero = Buffer::with_data(device.device(), &[0_u8; 1 << 16], BufferStorage::Shared)
             .map_err(|error| format!("placeholder buffer: {error}"))?;
+        // A draw whose input assembly state is incomplete fetches zeros from
+        // here (`vertex_descriptor`), and the fetch scan bounds the read by the
+        // buffer's size, so the pool must cover a realistic vertex count: 64 Ki
+        // vertices at the fallback's 16-byte stride.
+        let zero_vertices = Buffer::with_data(
+            device.device(),
+            &[0_u8; ZERO_VERTEX_BYTES],
+            BufferStorage::Shared,
+        )
+        .map_err(|error| format!("placeholder vertex pool: {error}"))?;
         let default_sampler = SamplerState::new(
             device.device(),
             &SamplerDescriptor::new().with_lod_range(0.0, f32::MAX),
@@ -215,9 +294,11 @@ impl Renderer {
         Ok(Self {
             device,
             pipelines: HashMap::new(),
+            vertex_variants: HashMap::new(),
             compute: HashMap::new(),
             buffers: HashMap::new(),
             textures: HashMap::new(),
+            views: HashMap::new(),
             depth_states: HashMap::new(),
             samplers: HashMap::new(),
             geometry_plans: HashMap::new(),
@@ -234,6 +315,7 @@ impl Renderer {
             tessellations: Vec::new(),
             white: Arc::new(white),
             zero: Arc::new(zero),
+            zero_vertices: Arc::new(zero_vertices),
             default_sampler,
         })
     }
@@ -326,11 +408,17 @@ impl Renderer {
                     );
                 }
                 Command::Draw { bindings, .. } | Command::DrawIndirect { bindings, .. } => {
+                    if let Command::DrawIndirect { buffer, .. } = command {
+                        self.upload_buffer(*buffer, state)?;
+                    }
                     self.upload_bindings(bindings, state)?;
                     self.pipeline_for(bindings, state)?;
                     self.warm_states(bindings, state);
                 }
                 Command::Dispatch { bindings, .. } | Command::DispatchIndirect { bindings, .. } => {
+                    if let Command::DispatchIndirect { buffer, .. } = command {
+                        self.upload_buffer(*buffer, state)?;
+                    }
                     self.upload_bindings(bindings, state)?;
                     self.warm_states(bindings, state);
                     if let Some(shader) = bindings.shaders[2] {
@@ -338,17 +426,11 @@ impl Renderer {
                     }
                 }
                 Command::ClearRenderTarget { view, .. }
-                | Command::ClearDepthStencil { view, .. } => {
-                    if let Some(record) = state.view(*view) {
-                        self.upload_attachment(record.resource, state)?;
-                    }
-                }
-                Command::GenerateMips { view } => {
-                    if let Some(record) = state.view(*view) {
-                        self.upload_texture(record.resource, state)?;
-                    }
-                }
-                Command::ResolveSubresource { dest, source, .. } => {
+                | Command::ClearDepthStencil { view, .. }
+                | Command::GenerateMips { view } => self.warm_view(*view, state)?,
+                Command::Upload { dest, .. } => self.upload_texture(*dest, state)?,
+                Command::CopyTexture { dest, source, .. }
+                | Command::ResolveSubresource { dest, source, .. } => {
                     self.upload_texture(*source, state)?;
                     self.upload_texture(*dest, state)?;
                 }
@@ -366,50 +448,187 @@ impl Renderer {
         if let Some((resource, _, _)) = bindings.index_buffer {
             self.upload_buffer(resource, state)?;
         }
-        for bindings_stage in &bindings.constant_buffers {
-            for resource in bindings_stage {
-                self.upload_buffer(*resource, state)?;
-            }
-        }
-        for bindings_stage in &bindings.shader_resources {
-            for resource in bindings_stage {
-                self.upload_texture(*resource, state)?;
-            }
-        }
-        for resource in &bindings.geometry.constant_buffers {
+        let prepass = [&bindings.geometry, &bindings.hull, &bindings.domain];
+        for resource in bindings
+            .constant_buffers
+            .iter()
+            .chain(prepass.map(|stage| &stage.constant_buffers))
+            .flatten()
+        {
             self.upload_buffer(*resource, state)?;
         }
-        for resource in &bindings.geometry.shader_resources {
-            self.upload_texture(*resource, state)?;
-        }
-        for view in &bindings.unordered_access {
-            if let Some(record) = state.view(*view) {
-                self.upload_texture(record.resource, state)?;
-            }
-        }
-        for view in &bindings.render_targets {
-            if let Some(record) = state.view(*view) {
-                self.upload_attachment(record.resource, state)?;
-            }
-        }
-        if let Some(view) = bindings.depth_stencil
-            && let Some(record) = state.view(view)
+        for view in bindings
+            .shader_resources
+            .iter()
+            .chain(prepass.map(|stage| &stage.shader_resources))
+            .chain([&bindings.unordered_access, &bindings.render_targets])
+            .flatten()
+            .chain(&bindings.depth_stencil)
         {
-            self.upload_attachment(record.resource, state)?;
+            self.warm_view(*view, state)?;
         }
         Ok(())
     }
 
-    /// Upload an attachment resource — skipped when it is a swap chain
-    /// backbuffer, whose texels live in the target's own textures.
-    fn upload_attachment(&mut self, resource: u64, state: &D3d11State) -> Result<(), String> {
-        if state
-            .resource(resource)
-            .is_some_and(|record| record.swap_chain.is_some())
-        {
+    /// Create the GPU copy of the resource `view` names, and the Metal texture
+    /// view of the part of it the guest described.
+    ///
+    /// A swap chain backbuffer needs neither: its texels are the target's own
+    /// texture, always read and written whole in the target's format.
+    fn warm_view(&mut self, view: u64, state: &D3d11State) -> Result<(), String> {
+        let Some(record) = state.view(view) else {
+            return Ok(());
+        };
+        let Some(kind) = texture_type(record.shape) else {
+            return self.upload_buffer(record.resource, state);
+        };
+        self.upload_texture(record.resource, state)?;
+        if self.views.contains_key(&view) {
             return Ok(());
         }
-        self.upload_texture(resource, state)
+        let Some(texture) = self.textures.get(&record.resource) else {
+            return Ok(());
+        };
+        // A depth texture is read through the format it has: Metal cannot
+        // reinterpret one, and its depth plane is the channel a shader expects.
+        let format = if texture.pixel_format().is_depth() {
+            texture.pixel_format()
+        } else {
+            pixel_format(record.format).unwrap_or(texture.pixel_format())
+        };
+        let mips = record.mip..record.mip.saturating_add(record.mip_count);
+        // The planes of a 3D texture are not slices to Metal.
+        let slices = if kind == TextureType::D3 {
+            0..1
+        } else {
+            record.slice..record.slice.saturating_add(record.slice_count)
+        };
+        let created = texture
+            .new_texture_view_range(format, kind, mips, slices)
+            .map_err(|error| {
+                format!(
+                    "view of a {:?} as {:?} {format:?}: {error}",
+                    texture.pixel_format(),
+                    record.shape
+                )
+            })?;
+        self.views.insert(view, created);
+        Ok(())
+    }
+
+    /// The Metal texture a view object reads or renders, once warmed.
+    pub(super) fn view_texture<'a>(
+        &'a self,
+        view: u64,
+        state: &'a D3d11State,
+    ) -> Option<&'a Texture> {
+        let resource = state.view(view)?.resource;
+        match &state.resource(resource)?.swap_chain {
+            Some(backing) => backing_texture(backing),
+            None => self.views.get(&view),
+        }
+    }
+
+    /// The Metal texture holding a resource's texels, once uploaded.
+    pub(super) fn resource_texture<'a>(
+        &'a self,
+        resource: u64,
+        state: &'a D3d11State,
+    ) -> Option<&'a Texture> {
+        match &state.resource(resource)?.swap_chain {
+            Some(backing) => backing_texture(backing),
+            None => self.textures.get(&resource).map(Arc::as_ref),
+        }
+    }
+
+    /// Whether `object` has a texture on the GPU.
+    pub(crate) fn holds_texture(&self, object: u64) -> bool {
+        self.textures.contains_key(&object)
+    }
+
+    /// Whether `object` has a buffer or texture on the GPU.
+    pub(crate) fn holds(&self, object: u64) -> bool {
+        self.holds_texture(object) || self.buffers.contains_key(&object)
+    }
+
+    /// Drop what was cached for released objects. Metal keeps whatever a
+    /// running command buffer still uses.
+    pub(crate) fn evict(&mut self, retired: &[u64]) {
+        if retired.is_empty() {
+            return;
+        }
+        for object in retired {
+            self.buffers.remove(object);
+            self.textures.remove(object);
+            self.views.remove(object);
+            self.compute.remove(object);
+        }
+        let gone = |object: &u64| retired.contains(object);
+        let live = |key: &PipelineKey| {
+            ![key.vertex_shader, key.pixel_shader, key.input_layout]
+                .iter()
+                .any(gone)
+        };
+        self.pipelines.retain(|key, _| live(key));
+        self.geometry_render.retain(|key, _| live(key));
+        self.tessellation_render.retain(|key, _| live(key));
+        self.vertex_variants
+            .retain(|(shader, layout), _| !gone(shader) && !gone(layout));
+        self.geometry_plans.retain(|key, _| !key.names(retired));
+        self.geometry_kernels.retain(|key, _| !key.names(retired));
+        self.tessellation_plans.retain(|key, _| !key.names(retired));
+        self.tessellation_domain_plans
+            .retain(|key, _| !key.names(retired));
+        self.tessellation_kernels
+            .retain(|key, _| !key.names(retired));
+        self.tessellation_compute
+            .retain(|key, _| !key.names(retired));
+    }
+
+    /// The bytes `record`'s mirror would hold, read back from the GPU.
+    ///
+    /// Waits for the copy, and through it for every submission that wrote the
+    /// resource: Metal orders command buffers of one queue by the resources they
+    /// share.
+    pub(crate) fn read_back(
+        &self,
+        object: u64,
+        record: &ResourceRecord,
+    ) -> Result<Vec<u8>, String> {
+        let mut bytes = vec![0_u8; record.total_bytes()];
+        let length = u64::try_from(bytes.len()).unwrap_or(0);
+        let staging = Buffer::new(self.device.device(), length.max(1), BufferStorage::Shared)
+            .map_err(|error| format!("readback buffer: {error}"))?;
+        let command_buffer = self
+            .device
+            .queue()
+            .command_buffer()
+            .map_err(|error| format!("readback command buffer: {error}"))?;
+        let encoder = blit::begin(&command_buffer).map_err(|error| format!("readback: {error}"))?;
+        if let Some(cached) = self.buffers.get(&object) {
+            encoder
+                .copy_buffer_to_buffer(&cached.buffer, 0, &staging, 0, length)
+                .map_err(|error| format!("buffer readback: {error}"))?;
+        } else if let Some(texture) = self.textures.get(&object) {
+            for (offset, pitches, region) in subresources(record) {
+                encoder
+                    .download_region(texture, &region, &staging, offset, pitches)
+                    .map_err(|error| format!("texture readback: {error}"))?;
+            }
+        } else {
+            return Err("the GPU copy is gone".to_string());
+        }
+        encoder.end();
+        let committed = command_buffer.commit();
+        stats::add_command_buffer();
+        committed.wait_until_completed();
+        if let Some(error) = committed.error() {
+            return Err(format!("readback: {error}"));
+        }
+        staging
+            .read_bytes(0, &mut bytes)
+            .map_err(|error| format!("readback: {error}"))?;
+        Ok(bytes)
     }
 
     /// The GPU buffer for a guest buffer, re-uploaded when its bytes moved.
@@ -421,7 +640,7 @@ impl Renderer {
             return Ok(());
         }
         if let Some(cached) = self.buffers.get(&object)
-            && cached.version == record.version
+            && (cached.version == record.version || record.gpu_newer)
         {
             return Ok(());
         }
@@ -444,187 +663,150 @@ impl Renderer {
         Ok(())
     }
 
-    /// The GPU texture for a guest texture, created or re-uploaded as needed.
+    /// Create the GPU copy of a guest texture, filled from its mirror.
+    ///
+    /// Only the first use does anything: from then on the GPU copy is what
+    /// commands read and write, and CPU writes reach it as commands.
     fn upload_texture(&mut self, object: u64, state: &D3d11State) -> Result<(), String> {
         let Some(record) = state.resource(object) else {
             return Ok(());
         };
-        if record.kind == ResourceKind::Buffer || record.swap_chain.is_some() {
+        if record.kind == ResourceKind::Buffer
+            || record.swap_chain.is_some()
+            || self.textures.contains_key(&object)
+        {
             // A backbuffer's texels are the target's; nothing to upload.
             return Ok(());
         }
-        let samples = record.samples();
-        let reusable = self.textures.get(&object).is_some_and(|cached| {
-            cached.width == record.width
-                && cached.height == record.height
-                && cached.format == record.format
-                && cached.mip_levels == record.mip_levels.max(1)
-                && cached.sample_count == samples
-        });
-        if !reusable {
-            let Some(format) = pixel_format(record.format) else {
-                return Ok(());
-            };
-            let descriptor =
-                TextureDescriptor::new(record.width.max(1), record.height.max(1), format)
-                    .with_mip_levels(record.mip_levels.max(1))
-                    .with_sample_count(samples);
-            // A multisampled texture is an attachment and nothing else: Metal
-            // refuses shared storage and shader reads on it, and its samples are
-            // written by the GPU, so there is no mirror to upload.
-            let descriptor = if samples > 1 {
-                descriptor
-                    .with_texture_type(TextureType::D2Multisample)
-                    .with_storage_mode(TextureStorage::Private)
-                    .with_usage(TextureUsage::RENDER_TARGET)
-            } else {
-                descriptor
-                    // Shared so `replace_region` can upload the CPU mirror; every
-                    // format WIE models here is uncompressed, which Shared accepts.
-                    .with_storage_mode(TextureStorage::Shared)
-                    .with_usage(texture_usage(record.bind))
-            };
-            let texture = Texture::new(self.device.device(), &descriptor)
-                .map_err(|error| format!("texture {object:#x} creation: {error}"))?;
-            self.textures.insert(
-                object,
-                CachedTexture {
-                    texture: Arc::new(texture),
-                    // A fresh texture holds nothing: force the upload below.
-                    version: u64::MAX,
-                    width: record.width,
-                    height: record.height,
-                    format: record.format,
-                    mip_levels: record.mip_levels.max(1),
-                    sample_count: samples,
-                },
-            );
-        }
-        let Some(cached) = self.textures.get_mut(&object) else {
+        let Some(format) = resource_format(record.format, record.bind) else {
             return Ok(());
         };
-        if cached.version == record.version {
-            return Ok(());
+        let samples = record.samples();
+        let kind = match record.kind {
+            ResourceKind::Texture1D if record.array_size > 1 => TextureType::D1Array,
+            ResourceKind::Texture1D => TextureType::D1,
+            ResourceKind::Texture3D => TextureType::D3,
+            _ if samples > 1 => TextureType::D2Multisample,
+            _ if record.array_size > 1 => TextureType::D2Array,
+            _ => TextureType::D2,
+        };
+        let one_dimensional = record.kind == ResourceKind::Texture1D;
+        // Metal's 1D textures have one mip and are never attachments.
+        let (mips, usage) = if one_dimensional {
+            (
+                1,
+                TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW,
+            )
+        } else {
+            (record.mip_levels, texture_usage(record.bind, format))
+        };
+        // Metal refuses shared storage for a multisample texture, and a depth
+        // texture gains nothing from it.
+        let storage = if samples > 1 || format.is_depth() {
+            TextureStorage::Private
+        } else {
+            TextureStorage::Shared
+        };
+        let descriptor = TextureDescriptor::new(record.width, record.height, format)
+            .with_texture_type(kind)
+            .with_depth(record.depth)
+            .with_array_length(record.array_size)
+            .with_mip_levels(mips)
+            .with_sample_count(samples)
+            .with_storage_mode(storage)
+            .with_usage(usage);
+        let texture = Texture::new(self.device.device(), &descriptor)
+            .map_err(|error| format!("texture {object:#x} creation: {error}"))?;
+        // The two planes of a depth-stencil texture have no buffer layout, and
+        // the samples of a multisample one cannot be written from the CPU.
+        if samples == 1 && !(format.is_depth() && format.has_stencil()) && !record.bytes.is_empty()
+        {
+            self.seed_texture(&texture, record)
+                .map_err(|error| format!("texture {object:#x} upload: {error}"))?;
         }
-        if samples > 1 {
-            // A private multisampled texture cannot be written from the CPU at
-            // all: its texels are the GPU's, and `replace_region` would be
-            // refused. The mirror stays the CPU's record of nothing.
-            cached.version = record.version;
-            return Ok(());
-        }
-        for mip in 0..record.mip_levels.max(1) {
-            let Some(bytes) = record.mip_bytes(mip) else {
-                continue;
-            };
-            let width = (record.width >> mip).max(1);
-            let height = (record.height >> mip).max(1);
-            if bytes.is_empty() {
-                continue;
-            }
-            // A refusal is a region/format mismatch the pipeline would reject
-            // anyway; report it and keep the previous texels.
-            if let Err(error) = cached.texture.replace_region(
-                mip,
-                0,
-                0,
-                width,
-                height,
-                bytes,
-                record.row_pitch(mip),
-            ) {
-                tracing::debug!(
-                    target: "wiegui",
-                    %error,
-                    object,
-                    mip,
-                    "D3D11 texture upload skipped"
-                );
-            }
-        }
-        cached.version = record.version;
+        self.textures.insert(object, Arc::new(texture));
         Ok(())
     }
 
-    /// The `DXGI_FORMAT` a view's attachment is created with.
-    pub(crate) fn attachment_format(&self, view: u64, state: &D3d11State) -> Option<u32> {
-        let record = state.view(view)?;
-        if record.format != 0 {
-            return Some(record.format);
+    /// Fill a new texture from `record`'s mirror, ahead of the commands that use
+    /// it.
+    fn seed_texture(&self, texture: &Texture, record: &ResourceRecord) -> Result<(), String> {
+        let source = Buffer::with_data(self.device.device(), &record.bytes, BufferStorage::Shared)
+            .map_err(|error| error.to_string())?;
+        let command_buffer = self
+            .device
+            .queue()
+            .command_buffer()
+            .map_err(|error| error.to_string())?;
+        let encoder = blit::begin(&command_buffer).map_err(|error| error.to_string())?;
+        for (offset, pitches, region) in subresources(record) {
+            if region.mip < texture.mip_levels() {
+                encoder
+                    .upload_region(&source, offset, pitches, texture, &region)
+                    .map_err(|error| error.to_string())?;
+            }
         }
-        let resource = state.resource(record.resource)?;
-        // A backbuffer is always the target's `Bgra8Unorm`, whatever the guest
-        // asked the view for: the texels are the presenter's.
-        if resource.swap_chain.is_some() {
-            return Some(super::encode::DXGI_B8G8R8A8_UNORM);
-        }
-        Some(resource.format)
+        encoder.end();
+        let _committed = command_buffer.commit();
+        stats::add_command_buffer();
+        Ok(())
     }
 
-    /// How many samples the colour attachment a draw renders into carries.
-    ///
-    /// Metal bakes the sample count into the pipeline, so a draw into a
-    /// multisampled target needs a pipeline built for it — one sample otherwise.
-    pub(crate) fn attachment_samples(&self, view: u64, state: &D3d11State) -> u32 {
-        let Some(record) = state.view(view) else {
-            return 1;
-        };
-        state
-            .resource(record.resource)
-            .map_or(1, super::state::ResourceRecord::samples)
+    /// The colour views a draw renders into: the bound ones up to the first gap,
+    /// because a Metal pass numbers its attachments without any.
+    pub(super) fn color_views<'a>(
+        &'a self,
+        bindings: &Bindings,
+        state: &'a D3d11State,
+    ) -> impl Iterator<Item = &'a Texture> {
+        bindings
+            .render_targets
+            .clone()
+            .into_iter()
+            .take(MAX_RENDER_TARGETS)
+            .map_while(move |view| self.view_texture(view, state))
+    }
+
+    /// The formats and sample count of what a draw renders into, or `None` when
+    /// it has no attachment at all.
+    pub(super) fn attachments(
+        &self,
+        bindings: &Bindings,
+        state: &D3d11State,
+    ) -> Option<Attachments> {
+        let mut attachments = Attachments::default();
+        let depth = bindings
+            .depth_stencil
+            .and_then(|view| self.view_texture(view, state));
+        for (slot, texture) in attachments
+            .colors
+            .iter_mut()
+            .zip(self.color_views(bindings, state))
+        {
+            *slot = Some(texture.pixel_format());
+            attachments.samples = texture.sample_count();
+        }
+        if let Some(depth) = depth {
+            attachments.depth = Some(depth.pixel_format());
+            attachments.samples = depth.sample_count();
+        }
+        (attachments.samples != 0).then_some(attachments)
     }
 
     /// The `PipelineKey` a draw resolves to, or `None` when the draw cannot
-    /// reach Metal (no shader pair, or no colour attachment).
+    /// reach Metal (no vertex shader, or nothing to render into).
     pub(crate) fn pipeline_key(
         &self,
         bindings: &Bindings,
         state: &D3d11State,
     ) -> Option<PipelineKey> {
-        let vertex_shader = bindings.shaders[0]?;
-        let pixel_shader = bindings.shaders[1]?;
-        let color_view = *bindings.render_targets.first()?;
-        let color_format = self.attachment_format(color_view, state)?;
-        let depth_format = bindings
-            .depth_stencil
-            .and_then(|view| state.view(view))
-            .map(|view| view.format)
-            .unwrap_or(0);
-        let blend = bindings
-            .blend_state
-            .and_then(|object| state.state(object))
-            .and_then(|desc| match desc {
-                StateDesc::Blend(desc) => Some(*desc),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let depth_stencil = bindings
-            .depth_stencil_state
-            .and_then(|object| state.state(object))
-            .and_then(|desc| match desc {
-                StateDesc::DepthStencil(desc) => Some(*desc),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let rasterizer = bindings
-            .rasterizer_state
-            .and_then(|object| state.state(object))
-            .and_then(|desc| match desc {
-                StateDesc::Rasterizer(desc) => Some(*desc),
-                _ => None,
-            })
-            .unwrap_or_default();
         Some(PipelineKey {
-            vertex_shader,
-            pixel_shader,
+            vertex_shader: bindings.shaders[0]?,
+            pixel_shader: bindings.shaders[1].unwrap_or(0),
             input_layout: bindings.input_layout.unwrap_or(0),
-            color_format,
-            depth_format,
-            blend,
-            depth_stencil,
-            rasterizer,
+            attachments: self.attachments(bindings, state)?,
+            blend: blend_state(bindings, state),
             topology: topology_class(bindings.topology),
-            sample_count: self.attachment_samples(color_view, state),
             strides: bindings
                 .vertex_buffers
                 .iter()
@@ -645,45 +827,92 @@ impl Renderer {
         let Some(vertex) = state.shader(key.vertex_shader) else {
             return Ok(());
         };
-        let Some(pixel) = state.shader(key.pixel_shader) else {
+        // A shader the front end refused makes the draw a no-op rather than a
+        // wrong picture; the refusal was logged where it happened. No pixel
+        // shader at all is a depth-only draw.
+        let Some(vertex_program) = &vertex.program else {
             return Ok(());
         };
-        let (Some(vertex_program), Some(pixel_program)) = (&vertex.program, &pixel.program) else {
-            // A shader the front end refused: the draw is a no-op rather than a
-            // wrong picture. The refusal was logged where it happened.
-            return Ok(());
-        };
-        let Some(color_format) = pixel_format(key.color_format) else {
-            return Ok(());
+        let pixel_program = match key.pixel_shader {
+            0 => None,
+            shader => match state
+                .shader(shader)
+                .and_then(|record| record.program.as_ref())
+            {
+                Some(program) => Some(program),
+                None => return Ok(()),
+            },
         };
         // One library per stage: each translated program carries its own copy of
         // the prelude, so handing both to one `MTLLibrary` would redefine its
         // helper types. A descriptor's functions may come from different
         // libraries, and each `MTLFunction` keeps its library alive.
-        let vertex_library = Library::from_source(
-            self.device.device(),
-            &vertex_program.msl_source,
-            &CompileOptions::default(),
-        )
-        .map_err(|error| format!("vertex shader compile: {error}"))?;
-        let pixel_library = Library::from_source(
-            self.device.device(),
-            &pixel_program.msl_source,
-            &CompileOptions::default(),
-        )
-        .map_err(|error| format!("pixel shader compile: {error}"))?;
+        let source = self.vertex_source(&key, vertex_program, state)?;
+        let vertex_library =
+            Library::from_source(self.device.device(), &source, &CompileOptions::default())
+                .map_err(|error| format!("vertex shader compile: {error}"))?;
         let vertex_function = stage_function(&vertex_library, FunctionKind::Vertex)?;
-        let pixel_function = stage_function(&pixel_library, FunctionKind::Fragment)?;
+        let pixel_function = pixel_program
+            .map(|program| {
+                let library = Library::from_source(
+                    self.device.device(),
+                    &program.msl_source,
+                    &CompileOptions::default(),
+                )
+                .map_err(|error| format!("pixel shader compile: {error}"))?;
+                stage_function(&library, FunctionKind::Fragment)
+            })
+            .transpose()?;
         let mut descriptor = render_pipeline_descriptor(vertex_function, pixel_function, &key);
-        if let Some(input) = self.vertex_descriptor(&key, state) {
+        if let Some(input) = self.vertex_descriptor(&key, state)? {
             descriptor = descriptor.with_vertex_descriptor(input);
         }
-        descriptor = descriptor.with_color_attachment(0, blend_attachment(key.blend, color_format));
         let pipeline = RenderPipelineState::new(self.device.device(), &descriptor)
             .map_err(|error| format!("render pipeline: {error}"))?;
         stats::add_pipeline();
         self.pipelines.insert(key, pipeline);
         Ok(())
+    }
+
+    /// The vertex MSL a draw compiles: the shader's own translation, or a
+    /// re-lowering whose inputs are declared in the input layout's element
+    /// types.
+    ///
+    /// D3D11 builds the Metal vertex descriptor from the input layout alone,
+    /// so the MSL input must be declared in the type a fetch produces — but
+    /// the shader's input signature may declare another type, which is legal:
+    /// a D3D11 GPU converts the fetched value numerically (`uint` 5 reaches a
+    /// `float` input as `5.0`). The re-lowering ([`super::state::ShaderRecord`]
+    /// keeps the IR it lowers from) declares the fetch's type and lets the
+    /// conversion happen in-shader, and is cached per `(shader, layout)` pair.
+    fn vertex_source(
+        &mut self,
+        key: &PipelineKey,
+        program: &TranslatedShader,
+        state: &D3d11State,
+    ) -> Result<String, String> {
+        let elements = state.input_layout(key.input_layout).unwrap_or(&[]);
+        let overrides = input_type_overrides(program, elements);
+        if overrides.is_empty() {
+            return Ok(program.msl_source.clone());
+        }
+        let cache_key = (key.vertex_shader, key.input_layout);
+        if let Some(variant) = self.vertex_variants.get(&cache_key) {
+            return Ok(variant.msl_source.clone());
+        }
+        let mut module = program.module.clone();
+        for (register, component) in overrides {
+            for input in module.inputs.iter_mut().filter(|input| {
+                input.register == register && matches!(input.slot, SignatureSlot::Location(_))
+            }) {
+                input.buffer = component;
+            }
+        }
+        let variant = crate::gpu::shader::to_naga::translate(&module, &TranslateOptions::default())
+            .map_err(|error| format!("vertex shader re-lowering for its input layout: {error}"))?;
+        let source = variant.msl_source.clone();
+        self.vertex_variants.insert(cache_key, variant);
+        Ok(source)
     }
 
     /// The vertex layout a draw's input layout and shader agree on.
@@ -696,20 +925,31 @@ impl Renderer {
     /// repeating an element the draw already feeds — Metal must see an
     /// attribute at every index below the shader's highest, and a repeated
     /// fetch of a value nothing reads costs one attribute, not a wrong draw.
-    fn vertex_descriptor(&self, key: &PipelineKey, state: &D3d11State) -> Option<VertexDescriptor> {
-        let elements = state.input_layout(key.input_layout)?;
-        if elements.is_empty() || key.strides.is_empty() {
-            return None;
-        }
-        let vertex = state.shader(key.vertex_shader)?;
-        let program = vertex.program.as_ref()?;
+    ///
+    /// A draw whose input layout or vertex buffers are unbound still draws in
+    /// D3D11 — the fetches read zeros — so the shader's inputs are declared on
+    /// the zero placeholder rather than left undeclared, which Metal refuses
+    /// the whole pipeline for.
+    fn vertex_descriptor(
+        &self,
+        key: &PipelineKey,
+        state: &D3d11State,
+    ) -> Result<Option<VertexDescriptor>, String> {
+        let Some(vertex) = state.shader(key.vertex_shader) else {
+            return Ok(None);
+        };
+        let Some(program) = vertex.program.as_ref() else {
+            return Ok(None);
+        };
         let mut inputs: Vec<&crate::gpu::shader::SignatureParam> = program
             .inputs
             .iter()
             .filter(|input| matches!(input.slot, crate::gpu::shader::SignatureSlot::Location(_)))
             .collect();
         inputs.sort_by_key(|input| input.register);
-        let highest = inputs.last().map(|input| input.register)?;
+        let Some(highest) = inputs.last().map(|input| input.register) else {
+            return Ok(None);
+        };
         // Metal addresses vertex attributes 0..30, so an input past that has no
         // slot to live in. The draw then binds no vertex stream rather than the
         // wrong one.
@@ -723,39 +963,109 @@ impl Renderer {
                 shader = key.vertex_shader,
                 "D3D11: a vertex shader reading v{highest} has no Metal attribute slot"
             );
-            return None;
+            return Ok(None);
         };
-        let mut descriptor = VertexDescriptor::new();
-        for (slot, stride) in &key.strides {
-            let element = elements.iter().find(|element| element.slot == *slot);
-            let per_instance = element.is_some_and(|element| element.per_instance);
-            let rate = element.map_or(1, |element| element.step_rate.max(1));
-            descriptor = descriptor.with_layout(if per_instance {
-                VertexBufferLayout::per_instance(
-                    u64::from(*slot),
-                    u64::from(*stride),
-                    u64::from(rate),
-                )
-            } else {
-                VertexBufferLayout::new(u64::from(*slot), u64::from(*stride))
+        let elements = state.input_layout(key.input_layout).unwrap_or(&[]);
+        if elements.is_empty() || key.strides.is_empty() {
+            let placeholder = u64::from(stream_index(0));
+            let mut descriptor =
+                VertexDescriptor::new().with_layout(VertexBufferLayout::new(placeholder, 16));
+            let bound = inputs.iter().map(|input| {
+                let format = match input.components {
+                    1 => VertexFormat::Float1,
+                    2 => VertexFormat::Float2,
+                    3 => VertexFormat::Float3,
+                    _ => VertexFormat::Float4,
+                };
+                (input.register, VertexAttribute::new(format, 0, placeholder))
             });
+            let Some(attributes) = positional_attributes(bound, count) else {
+                return Ok(None);
+            };
+            for attribute in attributes {
+                descriptor = descriptor.with_attribute(attribute);
+            }
+            return Ok(Some(descriptor));
         }
         let mut bound = Vec::with_capacity(inputs.len());
         for input in inputs {
-            let element = elements.iter().find(|element| {
+            let Some(element) = elements.iter().find(|element| {
                 element.index == input.semantic_index
                     && element.semantic.eq_ignore_ascii_case(&input.semantic)
-            })?;
-            let format = vertex_format(element.format)?;
+            }) else {
+                return Err(format!(
+                    "vertex input {}{}: the shader reads a register the input layout does not declare",
+                    input.semantic, input.semantic_index
+                ));
+            };
+            let Some(format) = vertex_format(element.format) else {
+                return Err(format!(
+                    "vertex input {}{}: DXGI format {} has no Metal vertex format",
+                    element.semantic, element.index, element.format
+                ));
+            };
             bound.push((
                 input.register,
-                VertexAttribute::new(format, u64::from(element.offset), u64::from(element.slot)),
+                element.slot,
+                VertexAttribute::new(
+                    format,
+                    u64::from(element.offset),
+                    u64::from(stream_index(element.slot)),
+                ),
             ));
         }
-        for attribute in positional_attributes(bound, count)? {
+        let Some(attributes) = positional_attributes(
+            bound
+                .iter()
+                .map(|(register, _, attribute)| (*register, *attribute)),
+            count,
+        ) else {
+            return Ok(None);
+        };
+        // A layout only for the buffers the attributes actually fetch from: a
+        // vertex buffer the guest bound on a slot no element uses has no
+        // fetch, and Metal aborts a descriptor that keeps a layout's stride
+        // with no attribute pointing at it.
+        let mut descriptor = VertexDescriptor::new();
+        let mut laid_out: Vec<u32> = Vec::new();
+        for (_, slot, _) in &bound {
+            if laid_out.contains(slot) {
+                continue;
+            }
+            laid_out.push(*slot);
+            let stride = key
+                .strides
+                .iter()
+                .find(|(bound_slot, _)| bound_slot == slot)
+                .map(|(_, stride)| *stride)
+                .unwrap_or(0);
+            let element = elements.iter().find(|element| element.slot == *slot);
+            let per_instance = element.is_some_and(|element| element.per_instance);
+            let rate = element.map_or(1, |element| element.step_rate.max(1));
+            let index = u64::from(stream_index(*slot));
+            descriptor = descriptor.with_layout(if stride == 0 {
+                // One value for the whole draw, which Metal still wants a
+                // stride for: any that covers the slot's elements.
+                let reach = elements
+                    .iter()
+                    .filter(|element| element.slot == *slot)
+                    .filter_map(|element| {
+                        let size = vertex_format(element.format)?.size();
+                        Some(u64::from(element.offset).saturating_add(size))
+                    })
+                    .max()
+                    .unwrap_or(16);
+                VertexBufferLayout::constant(index, reach.next_multiple_of(4))
+            } else if per_instance {
+                VertexBufferLayout::per_instance(index, u64::from(stride), u64::from(rate))
+            } else {
+                VertexBufferLayout::new(index, u64::from(stride))
+            });
+        }
+        for attribute in attributes {
             descriptor = descriptor.with_attribute(attribute);
         }
-        Some(descriptor)
+        Ok(Some(descriptor))
     }
 
     /// The compute pipeline for a shader object, creating it on first use.
@@ -792,11 +1102,8 @@ impl Renderer {
     }
 
     /// The GPU texture a bind site uses, or the white placeholder.
-    pub(crate) fn bound_texture(&self, object: u64) -> Arc<Texture> {
-        self.textures.get(&object).map_or_else(
-            || Arc::clone(&self.white),
-            |cached| Arc::clone(&cached.texture),
-        )
+    pub(crate) fn bound_texture<'a>(&'a self, view: u64, state: &'a D3d11State) -> &'a Texture {
+        self.view_texture(view, state).unwrap_or(&self.white)
     }
 
     /// Create and cache the sampler a bind site names.
@@ -825,9 +1132,20 @@ impl Renderer {
         desc: super::state::DepthStencilDesc,
     ) -> Option<&DepthStencilState> {
         if !self.depth_states.contains_key(&desc) {
-            let descriptor = DepthStencilDescriptor::new()
-                .with_depth_compare(super::formats::compare_function(desc.depth_func))
+            // A disabled test passes every fragment and writes none.
+            let compare = if desc.depth_enable {
+                super::formats::compare_function(desc.depth_func)
+            } else {
+                CompareFunction::Always
+            };
+            let mut descriptor = DepthStencilDescriptor::new()
+                .with_depth_compare(compare)
                 .with_depth_write(desc.depth_enable && desc.depth_write);
+            if desc.stencil_enable {
+                descriptor = descriptor
+                    .with_front_stencil(stencil_descriptor(desc.front, desc.stencil_masks))
+                    .with_back_stencil(stencil_descriptor(desc.back, desc.stencil_masks));
+            }
             match DepthStencilState::new(self.device.device(), &descriptor) {
                 Ok(state) => {
                     self.depth_states.insert(desc, state);
@@ -840,6 +1158,55 @@ impl Renderer {
         }
         self.depth_states.get(&desc)
     }
+}
+
+/// The blend state a draw uses, or D3D11's default.
+pub(super) fn blend_state(bindings: &Bindings, state: &D3d11State) -> BlendDesc {
+    match bindings.blend_state.and_then(|object| state.state(object)) {
+        Some(StateDesc::Blend(desc)) => *desc,
+        _ => BlendDesc::default(),
+    }
+}
+
+/// The depth-stencil state a draw uses: D3D11's default when none is bound, and
+/// no test at all without a depth view.
+pub(super) fn depth_stencil_state(bindings: &Bindings, state: &D3d11State) -> DepthStencilDesc {
+    if bindings.depth_stencil.is_none() {
+        return DepthStencilDesc {
+            depth_enable: false,
+            ..DepthStencilDesc::default()
+        };
+    }
+    match bindings
+        .depth_stencil_state
+        .and_then(|object| state.state(object))
+    {
+        Some(StateDesc::DepthStencil(desc)) => *desc,
+        _ => DepthStencilDesc::default(),
+    }
+}
+
+/// The texture behind a swap chain backbuffer.
+fn backing_texture(backing: &SwapChainBacking) -> Option<&Texture> {
+    backing
+        .target
+        .surface_texture(usize::try_from(backing.buffer).ok()?)
+}
+
+/// `(mirror offset, (row, plane) pitches, region)` of every subresource, in the
+/// layout a resource's mirror has.
+fn subresources(record: &ResourceRecord) -> impl Iterator<Item = (u64, (u64, u64), TextureRegion)> {
+    let count = record.mip_levels.saturating_mul(record.array_size);
+    (0..count).filter_map(move |sub| {
+        let region = record.region(sub, None)?;
+        let (offset, _) = record.subresource_range(sub)?;
+        let (row, plane) = record.region_pitches(&region);
+        Some((
+            u64::try_from(offset).ok()?,
+            (u64::from(row), u64::from(plane)),
+            region,
+        ))
+    })
 }
 
 impl Renderer {

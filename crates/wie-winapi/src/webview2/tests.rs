@@ -603,7 +603,7 @@ fn the_webview_block_does_not_bleed_into_its_neighbours() {
     }
     assert_eq!(
         crate::fake_va::ext_com_library_and_prefix(EXT_COM_WEBVIEW2_BASE + 0x0100),
-        None,
-        "one past the block belongs to no family"
+        Some(("comdlg32.dll", "ICommDlg")),
+        "one past the block belongs to the file dialogs"
     );
 }

@@ -5,14 +5,14 @@
 //! select between all-ones and zero before the same bitcast.
 
 use naga::{
-    BinaryOperator, Expression, Handle, ImageQuery, MathFunction, SampleLevel, ScalarKind,
+    BinaryOperator, Expression, Handle, ImageQuery, Literal, MathFunction, SampleLevel, ScalarKind,
     UnaryOperator,
 };
 
 use super::super::ir::{
     BinOp, ConvertOp, InfoKind, IrExpr, LANES, Level, TerOp, TextureShape, ThreadSpace, UnOp,
 };
-use super::super::{BuiltinSlot, ShaderError, SignatureSlot};
+use super::super::{BuiltinSlot, ComponentType, ShaderError, SignatureSlot};
 
 use super::builder::{Builder, LaneKind, Val};
 
@@ -82,6 +82,7 @@ impl<'a> Builder<'a> {
                     kind: LaneKind::Float,
                 })
             }
+            IrExpr::ImmediateConstantBuffer { index } => self.immediate_constant(index),
             IrExpr::Swizzle { value, lanes } => {
                 let value = self.value(value)?;
                 let kind = value.kind;
@@ -266,6 +267,42 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// One vec4 of the `dcl_immediateConstantBuffer` payload, at a possibly
+    /// computed index.
+    pub(super) fn immediate_constant(&mut self, index: &IrExpr) -> Result<Val, ShaderError> {
+        let Some(handle) = self.globals.immediate_constants else {
+            return Err(ShaderError::Lowering {
+                what: "an `icb` read but the module declares no immediate constant buffer"
+                    .to_string(),
+            });
+        };
+        let global = self.global(handle);
+        let index = self.value(index)?;
+        let index = self.scalar_u32(index);
+        // The payload has a fixed row count, and an out-of-range index is
+        // D3D-undefined; clamping keeps the read inside the array Metal
+        // allocated instead of relying on the index bounds check.
+        let rows = self.module.immediate_constants.len();
+        let last = self.literal_u32(u32::try_from(rows).unwrap_or(1).saturating_sub(1));
+        let index = self.emit(Expression::Math {
+            fun: MathFunction::Min,
+            arg: index,
+            arg1: Some(last),
+            arg2: None,
+            arg3: None,
+        });
+        let element = self.emit(Expression::Access {
+            base: global,
+            index,
+        });
+        let bits = self.emit(Expression::Load { pointer: element });
+        let handle = self.bitcast(bits, ScalarKind::Float);
+        Ok(Val {
+            handle,
+            kind: LaneKind::Float,
+        })
+    }
+
     /// The pointer to a constant buffer's register array, plus its declared size.
     pub(super) fn constant_register(
         &mut self,
@@ -316,30 +353,99 @@ impl<'a> Builder<'a> {
         let argument = self.argument(index)?;
         match param.slot {
             SignatureSlot::Location(_) => {
-                let widened = match param.components {
-                    1 => {
-                        let one = self.literal_f32(1.0);
-                        let zero = self.literal_f32(0.0);
-                        self.compose(self.types.vec4f, vec![argument, zero, zero, one])
+                // The argument is declared in the type the vertex buffer
+                // element delivers (`buffer`); the signature's declared type
+                // is what the shader reads, so the fetched value converts to
+                // it the way a D3D11 GPU does — numerically, a `uint` 5
+                // reaching a `float` input as `5.0` — never by reinterpreting
+                // bits.
+                let argument = match (param.buffer, param.component) {
+                    (ComponentType::Float, ComponentType::Float)
+                    | (ComponentType::Uint, ComponentType::Uint)
+                    | (ComponentType::Sint, ComponentType::Sint) => argument,
+                    (ComponentType::Uint, ComponentType::Sint) => {
+                        self.bitcast(argument, ScalarKind::Sint)
                     }
-                    2 => {
-                        let one = self.literal_f32(1.0);
-                        let zero = self.literal_f32(0.0);
-                        let x = self.lane(argument, 0);
-                        let y = self.lane(argument, 1);
-                        self.compose(self.types.vec4f, vec![x, y, zero, one])
+                    (ComponentType::Sint, ComponentType::Uint) => {
+                        self.bitcast(argument, ScalarKind::Uint)
                     }
-                    3 => {
-                        let one = self.literal_f32(1.0);
-                        let x = self.lane(argument, 0);
-                        let y = self.lane(argument, 1);
-                        let z = self.lane(argument, 2);
-                        self.compose(self.types.vec4f, vec![x, y, z, one])
+                    (ComponentType::Uint, ComponentType::Float)
+                    | (ComponentType::Sint, ComponentType::Float) => {
+                        self.convert(argument, ScalarKind::Float)
                     }
-                    _ => argument,
+                    (ComponentType::Float, ComponentType::Uint) => {
+                        self.convert(argument, ScalarKind::Uint)
+                    }
+                    (ComponentType::Float, ComponentType::Sint) => {
+                        self.convert(argument, ScalarKind::Sint)
+                    }
+                };
+                // Widen to four lanes in the signature's own space: D3D pads
+                // missing float components with zero and the fourth with one,
+                // missing integer components with zero.
+                let widened = match param.component {
+                    ComponentType::Float => match param.components {
+                        1 => {
+                            let one = self.literal_f32(1.0);
+                            let zero = self.literal_f32(0.0);
+                            self.compose(self.types.vec4f, vec![argument, zero, zero, one])
+                        }
+                        2 => {
+                            let one = self.literal_f32(1.0);
+                            let zero = self.literal_f32(0.0);
+                            let x = self.lane(argument, 0);
+                            let y = self.lane(argument, 1);
+                            self.compose(self.types.vec4f, vec![x, y, zero, one])
+                        }
+                        3 => {
+                            let one = self.literal_f32(1.0);
+                            let x = self.lane(argument, 0);
+                            let y = self.lane(argument, 1);
+                            let z = self.lane(argument, 2);
+                            self.compose(self.types.vec4f, vec![x, y, z, one])
+                        }
+                        _ => argument,
+                    },
+                    ComponentType::Uint | ComponentType::Sint => {
+                        let signed = param.component == ComponentType::Sint;
+                        let vec_ty = if signed {
+                            self.types.vec4i
+                        } else {
+                            self.types.vec4u
+                        };
+                        let zero = self.emit(Expression::Literal(if signed {
+                            Literal::I32(0)
+                        } else {
+                            Literal::U32(0)
+                        }));
+                        match param.components {
+                            1 => self.compose(vec_ty, vec![argument, zero, zero, zero]),
+                            2 => {
+                                let x = self.lane(argument, 0);
+                                let y = self.lane(argument, 1);
+                                self.compose(vec_ty, vec![x, y, zero, zero])
+                            }
+                            3 => {
+                                let x = self.lane(argument, 0);
+                                let y = self.lane(argument, 1);
+                                let z = self.lane(argument, 2);
+                                self.compose(vec_ty, vec![x, y, z, zero])
+                            }
+                            _ => argument,
+                        }
+                    }
+                };
+                // An integer signature value enters the IR the way an
+                // `IrExpr::Uint` constant does: bitcast into float lanes
+                // holding the same bits, so every later operation reads what
+                // the fetch delivered.
+                let handle = if param.component.is_integer() {
+                    self.bitcast(widened, ScalarKind::Float)
+                } else {
+                    widened
                 };
                 Ok(Val {
-                    handle: widened,
+                    handle,
                     kind: LaneKind::Float,
                 })
             }
@@ -719,6 +825,7 @@ impl<'a> Builder<'a> {
             });
         }
         let fun = match op {
+            UnOp::Abs => MathFunction::Abs,
             UnOp::Fract => MathFunction::Fract,
             UnOp::Floor => MathFunction::Floor,
             UnOp::RoundNearest => MathFunction::Round,

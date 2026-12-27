@@ -151,9 +151,7 @@ impl Credential {
 
 /// The current user name, matching `secur32`'s identity helpers.
 fn local_user() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "user".to_owned())
+    crate::state::GUEST_USER_NAME.to_owned()
 }
 
 /// One live security context.

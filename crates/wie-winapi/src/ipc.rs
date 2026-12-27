@@ -38,6 +38,7 @@ use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use crate::pthread::WakeQueue;
 use crate::sync_obj::{EventObject, ProcessObject, SemaphoreObject, SyncState};
 use wie_cpu::{CpuError, SharedPages};
 
@@ -185,7 +186,8 @@ pub enum PipeRead {
     Data(usize),
     /// Nothing queued yet — the caller parks and re-enters.
     Empty,
-    /// Every write end is closed: end of file (`ReadFile` succeeds with 0).
+    /// Every write end is closed and the ring is drained: end of file
+    /// (`ReadFile` fails with `ERROR_BROKEN_PIPE`).
     Closed,
 }
 
@@ -199,6 +201,8 @@ pub struct PipeObject {
     id: u64,
     capacity: usize,
     inner: Mutex<PipeInner>,
+    /// Woken on every change a blocked reader or writer could be waiting for.
+    wake: Arc<WakeQueue>,
 }
 
 #[derive(Debug)]
@@ -227,7 +231,14 @@ impl PipeObject {
                 read_handles: 0,
                 write_handles: 0,
             }),
+            wake: WakeQueue::new(),
         }
+    }
+
+    /// The queue a thread blocked on this pipe parks on.
+    #[must_use]
+    pub fn wake_queue(&self) -> &Arc<WakeQueue> {
+        &self.wake
     }
 
     /// Registry id (unique per host process).
@@ -256,6 +267,8 @@ impl PipeObject {
             return None;
         }
         inner.data.extend(data.iter().copied());
+        drop(inner);
+        self.wake.wake();
         Some(data.len())
     }
 
@@ -274,7 +287,31 @@ impl PipeObject {
         for (slot, byte) in dst.iter_mut().zip(inner.data.drain(..take)) {
             *slot = byte;
         }
+        drop(inner);
+        if take > 0 {
+            self.wake.wake();
+        }
         PipeRead::Data(take)
+    }
+
+    /// Copy up to `limit` queued bytes without consuming them, with the total
+    /// queued. `None` at end of file.
+    #[must_use]
+    pub fn peek(&self, limit: usize) -> Option<(Vec<u8>, usize)> {
+        let inner = self.lock_inner();
+        if inner.data.is_empty() && inner.write_handles == 0 {
+            return None;
+        }
+        Some((
+            inner.data.iter().take(limit).copied().collect(),
+            inner.data.len(),
+        ))
+    }
+
+    /// Ring size, as `GetNamedPipeInfo` reports it.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// One more handle on `direction`'s end — `CreatePipe`, an inherited end, or
@@ -311,6 +348,8 @@ impl PipeObject {
                 inner.write_handles = inner.write_handles.saturating_sub(1);
             }
         }
+        drop(inner);
+        self.wake.wake();
     }
 
     /// Whether the peer of `direction` has closed every handle of its end.
@@ -658,6 +697,16 @@ impl InheritedHandle {
 
 /// Per-session IPC handle table: the pipe ends, section handles, the
 /// inheritable set, and the `STARTF_USESTDHANDLES` override.
+/// What `STARTUPINFO` carries for the child's standard and CRT files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpawnStdio {
+    /// `hStdInput`/`hStdOutput`/`hStdError` when `STARTF_USESTDHANDLES` is set.
+    pub std_handles: Option<[u64; 3]>,
+    /// The `lpReserved2` block, by which one CRT hands its open file
+    /// descriptors to the next: node's IPC channel is descriptor 3 of a child.
+    pub crt_files: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub struct IpcState {
     /// Pipe ends this session owns, by handle.
@@ -669,7 +718,23 @@ pub struct IpcState {
     /// Std handles redirected by `SetStdHandle` / inherited through
     /// `STARTUPINFO.hStdInput`/`hStdOutput`/`hStdError`; index 0/1/2.
     pub std_handles: [Option<u64>; 3],
+    /// [`SpawnStdio::crt_files`] this process was started with.
+    pub(crate) crt_files: Vec<u8>,
+    /// Guest copy of `crt_files`, made by the first `GetStartupInfo`.
+    pub(crate) crt_files_va: Option<u64>,
+    /// Threads blocked in a synchronous pipe read or write, by TID, which is
+    /// what `CancelSynchronousIo` looks through.
+    pub blocked_io: HashMap<u32, BlockedPipeIo>,
     next_handle: u64,
+}
+
+/// A synchronous pipe operation a guest thread is blocked in.
+#[derive(Debug)]
+pub struct BlockedPipeIo {
+    /// The pipe whose queue the thread is parked on.
+    pub pipe: Arc<PipeObject>,
+    /// `CancelSynchronousIo` asked for the operation to end.
+    pub cancelled: bool,
 }
 
 impl Default for IpcState {
@@ -679,6 +744,9 @@ impl Default for IpcState {
             sections: HashMap::new(),
             inheritable: HashSet::new(),
             std_handles: [None; 3],
+            crt_files: Vec::new(),
+            crt_files_va: None,
+            blocked_io: HashMap::new(),
             next_handle: FIRST_IPC_HANDLE,
         }
     }
@@ -728,6 +796,13 @@ impl IpcState {
         let end = self.pipe_ends.remove(&handle)?;
         end.pipe.close(end.direction);
         Some(end)
+    }
+
+    /// Close every pipe end this session owns.
+    pub(crate) fn close_all_pipe_ends(&mut self) {
+        for (_, end) in self.pipe_ends.drain() {
+            end.pipe.close(end.direction);
+        }
     }
 
     /// Register a section under a fresh handle, granting `access`.

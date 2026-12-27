@@ -13,12 +13,18 @@ use crate::memory::{
 use crate::mt_runtime::{ProcessConfig, ProcessResources};
 use anyhow::{Context, Result};
 use foldhash::{HashMap, HashMapExt};
-use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use super::profile::RuntimeProfile;
+
+/// The pid the parent gave this session, or the root's.
+fn process_id_of(options: &SessionOptions) -> u32 {
+    options
+        .process_id
+        .unwrap_or(wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID)
+}
 
 /// Copy `.wad` game data from the host exe dir into the guest-visible exe
 /// dir (the bottle). DOOM Retro's bundle ships `doomretro.wad` (resource)
@@ -324,29 +330,6 @@ impl SessionInit {
     }
 }
 
-/// Read the PE image with an exact-capacity buffer.
-///
-/// `std::fs::read` starts at a 32-byte probe and grows the buffer
-/// geometrically — for the measured shapes that is ~12 reallocations plus
-/// copies for a 140 KB micro and ~16 for a 1.3 MB tool image, then a tail
-/// shrink — which was most of the 0.2-0.9 ms `pe-file-read` init phase on
-/// top of the unavoidable open/stat/fill/close. Stat-then-fill does one
-/// allocation and one fill read; a file whose metadata lies (shorter or
-/// longer than the actual bytes) still reads correctly, `read_to_end` just
-/// falls back to growth or leaves spare capacity.
-fn read_pe_bytes(path: &Path) -> Result<Vec<u8>> {
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("failed to read PE file: {}", path.display()))?;
-    let len = file
-        .metadata()
-        .with_context(|| format!("failed to stat PE file: {}", path.display()))?
-        .len();
-    let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-    file.read_to_end(&mut buf)
-        .with_context(|| format!("failed to read PE file: {}", path.display()))?;
-    Ok(buf)
-}
-
 /// Byte width of an x64 `PEB_LDR_DATA` (`Length`, as `LdrpInitializeProcess`
 /// reports it).
 const PEB_LDR_DATA_SIZE: usize = 0x58;
@@ -460,11 +443,12 @@ impl super::RuntimeSession {
         // process exit) and is installed on every engine: take it before the
         // state moves behind its mutex.
         let stop_signal = winapi_state.stop_signal();
+        let spawns_waiting = winapi_state.spawns_waiting();
         // The identity the state was built with, read back rather than
         // recomputed: `active.tid` is this session's primary thread whatever
         // `SessionOptions` said (a child's is offset into its own TID block), and
         // a bound-TID read would answer for whichever thread ran last.
-        let primary_tid = GuestTid(winapi_state.kernel.threads.active.tid);
+        let primary_tid = GuestTid(winapi_state.active_tid());
         let config = ProcessConfig {
             soft_apis,
             environment,
@@ -503,7 +487,10 @@ impl super::RuntimeSession {
             worker_time: Arc::new(crate::mt_runtime::WorkerTimeStats::new()),
             shared_message_queue,
             worker_joins: Vec::new(),
+            frame_stop_target: std::sync::atomic::AtomicU64::new(0),
             worker_teb_pool,
+            spawns_waiting,
+            drained_at: None,
         })
     }
 
@@ -564,7 +551,7 @@ impl super::RuntimeSession {
         // The bytes are shared (Arc) so the WinAPI state's main-module file
         // reader and the session's own .pdata/dialog parsing never copy the
         // whole image.
-        let pe_bytes = Arc::new(read_pe_bytes(path)?);
+        let pe_bytes = Arc::new(wie_winapi::port::ImageFile::open(path)?);
         // Split out of the old `pe-read-parse`: a ~5 KB exe cost 0.3 ms here, and
         // reading it off disk and parsing it are different failures (cold page
         // cache vs a pathological import table), so they get different numbers.
@@ -601,9 +588,22 @@ impl super::RuntimeSession {
 
         // One MEM_IMAGE arena, temporary RWX — headers/sections/IAT are written
         // directly into guest memory (no intermediate Vec<u8> buffer).
-        engine
-            .mem_map_image(identity.image_base, image_size, wie_cpu::RwxPerms::ALL)
-            .context("failed to map PE image memory")?;
+        let laid_out = match wie_winapi::port::image_layout::find(path, &pe_bytes, image_size) {
+            Some(file) => engine
+                .mem_map_image_file(
+                    identity.image_base,
+                    image_size,
+                    wie_cpu::RwxPerms::ALL,
+                    &file,
+                )
+                .context("failed to map the laid-out PE image")?,
+            None => false,
+        };
+        if !laid_out {
+            engine
+                .mem_map_image(identity.image_base, image_size, wie_cpu::RwxPerms::ALL)
+                .context("failed to map PE image memory")?;
+        }
         t_phase = phase("image-map", t_phase);
 
         // Load PE directly into guest memory: writes headers + sections + patches IAT
@@ -627,6 +627,7 @@ impl super::RuntimeSession {
                 &pe_bytes,
                 identity.image_base,
                 image_size,
+                laid_out,
                 |va, bytes| {
                     engine_ref
                         .mem_write(va, bytes)
@@ -952,9 +953,7 @@ impl super::RuntimeSession {
         // TEB here and into the WinAPI state below, so `GetCurrentProcessId`
         // (the handler and the in-guest stub), `TEB.ClientId`,
         // `PROCESS_BASIC_INFORMATION` and `GetProcessId` cannot disagree.
-        let process_id = options
-            .process_id
-            .unwrap_or(wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID);
+        let process_id = process_id_of(&options);
         let primary_thread_id = wie_winapi::port::session_primary_tid(process_id);
         let primary_teb = wie_cpu::PerThreadTeb::primary();
         let teb_init = wie_cpu::TebInit {
@@ -1066,6 +1065,9 @@ impl super::RuntimeSession {
 
         let mut process =
             wie_pe::process_identity_from_host_path_with_args(path, &options.guest_args);
+        if let Some(command_line) = &options.command_line {
+            process.command_line.clone_from(command_line);
+        }
         t_phase = phase("vfs-identity", t_phase);
         // The loader defaults the module path to `C:\{name}` (it has no volume
         // knowledge); remap through the volume config when the host path lives
@@ -1083,6 +1085,7 @@ impl super::RuntimeSession {
         if let Some(cwd) = options.current_directory.as_deref() {
             process.current_directory = cwd.to_owned();
         }
+        crate::snapshot::name_process(process_id_of(&options), &process.command_line);
         // Logged after the remap: the loader's `C:\{name}` default is not the
         // identity the guest sees, and a stale line here reads like a real one.
         tracing::debug!(
@@ -1167,7 +1170,7 @@ impl super::RuntimeSession {
             let (va, _entry) = soft_apis.intern(library, name, 0)?;
             Ok(va)
         };
-        wie_winapi::kernel32::module::map_builtin_module_images(engine.as_mut(), &mut export_va)
+        wie_winapi::port::map_builtin_module_images(engine.as_mut(), &mut export_va)
             .context("failed to map the synthetic images of host-served modules")?;
         t_phase = phase("builtin-module-images", t_phase);
 
@@ -1201,6 +1204,7 @@ impl super::RuntimeSession {
             process_id,
             options.parent_process_id,
         )?;
+        winapi_state.set_window_handle_base(process_id);
         // The image's `SizeOfStackReserve` is the stack a `CreateThread` that
         // passes `dwStackSize == 0` gets, exactly as on Windows — read here,
         // once, while the image is in hand.
@@ -1320,11 +1324,13 @@ impl super::RuntimeSession {
         // handle values, and its `STARTUPINFO` std handles become this
         // session's stdin/stdout/stderr. Applied before the guest entry runs, so
         // the child's first `GetStdHandle` is already the redirected one.
-        if !options.inherited_handles.is_empty() || options.std_handles.is_some() {
+        if !options.inherited_handles.is_empty()
+            || options.stdio != wie_winapi::port::SpawnStdio::default()
+        {
             wie_winapi::port::apply_inherited_spawn(
                 &mut winapi_state,
                 &options.inherited_handles,
-                options.std_handles,
+                &options.stdio,
             );
         }
         heap.lock()
@@ -1473,6 +1479,19 @@ impl super::RuntimeSession {
         // a parent that just spawned this session may duplicate into it before
         // its first instruction (see `session/xproc.rs`).
         crate::session::xproc::register_session(&session);
+        // A child's object is the one its parent holds, attached by the spawn;
+        // the root has no parent to make one.
+        if options.process_id.is_none() {
+            session.process.with_mut(|_, state| {
+                state.scheduler().attach_own_process(Arc::new(
+                    wie_winapi::port::ProcessObject::new(
+                        0,
+                        process_id,
+                        Arc::new(wie_winapi::port::StartGate::running()),
+                    ),
+                ));
+            });
+        }
         if session.profile_enabled {
             session.profile.set_init_ns(t_init.elapsed().as_nanos());
             session.profile.set_init_phases(init_phases);

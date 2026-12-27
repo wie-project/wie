@@ -635,6 +635,8 @@ pub(super) fn pass_through(
             register: index,
             components: param.components,
             mask: param.mask,
+            component: param.component,
+            buffer: param.buffer,
             slot: SignatureSlot::Location(index),
         });
         module.outputs.push(SignatureParam {
@@ -643,6 +645,8 @@ pub(super) fn pass_through(
             register: index,
             components: param.components,
             mask: param.mask,
+            component: param.component,
+            buffer: param.buffer,
             slot: param.slot,
         });
         body.push(IrStmt::Write {
@@ -1019,6 +1023,9 @@ fn lower_value(
                 what: "a hull or domain register file in a geometry pre-pass".to_string(),
             });
         }
+        IrExpr::ImmediateConstantBuffer { index } => IrExpr::ImmediateConstantBuffer {
+            index: Box::new(lower_value(index, input)?),
+        },
         IrExpr::Float(_)
         | IrExpr::Uint(_)
         | IrExpr::Temp(_)

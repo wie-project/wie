@@ -152,6 +152,8 @@ pub(crate) enum UnOp {
     /// `sincos`: `(cos(x), sin(x), 0, 0)`, the register layout SM4 writes.
     SinCos,
     Negate,
+    /// `abs`: the absolute value an operand modifier asks for.
+    Abs,
 }
 
 /// The three-operand operations: `mad` and `movc`.
@@ -366,6 +368,11 @@ pub(crate) enum IrExpr {
     ConstRegisterIndexed {
         buffer: u32,
         space: u32,
+        index: Box<IrExpr>,
+    },
+    /// `icb[index]`: one vec4 of the `dcl_immediateConstantBuffer` payload,
+    /// at an index that may be computed.
+    ImmediateConstantBuffer {
         index: Box<IrExpr>,
     },
     /// Reorder/splat lanes.
@@ -965,6 +972,10 @@ pub(crate) struct ShaderModule {
     pub domain: Option<DomainLayout>,
     /// A hull shader's patch-constant signature, from its `PCSG` chunk.
     pub patch_constants: Vec<PatchConstant>,
+    /// The `dcl_immediateConstantBuffer` payload, one vec4 of raw 32-bit words
+    /// per entry. The values are untyped bits: a read interprets them the way
+    /// the consuming instruction does.
+    pub immediate_constants: Vec<[u32; LANES]>,
     /// The element count every UAV buffer is declared with, when the module is
     /// one the D3D11 layer synthesised for a geometry pre-pass.
     ///
@@ -996,6 +1007,7 @@ impl ShaderModule {
             hull: None,
             domain: None,
             patch_constants: Vec::new(),
+            immediate_constants: Vec::new(),
             uav_words: None,
             body: Vec::new(),
         }
@@ -1145,7 +1157,8 @@ impl ShaderModule {
                 // A dynamically indexed read names no register statically, so
                 // it cannot widen the buffer's known extent; only the index
                 // expression's own reads are walked.
-                IrExpr::ConstRegisterIndexed { index, .. } => expr(index, buffer, space, out),
+                IrExpr::ConstRegisterIndexed { index, .. }
+                | IrExpr::ImmediateConstantBuffer { index } => expr(index, buffer, space, out),
                 IrExpr::ConstRegister { .. } => {}
                 IrExpr::Float(_)
                 | IrExpr::Uint(_)

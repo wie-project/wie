@@ -143,9 +143,7 @@ enum Target<'a> {
 /// mapping is returned whether or not the host file exists.
 fn locate_target<'a>(state: &'a WinApiState, full_path: &str) -> Option<Target<'a>> {
     if kernel32::is_main_module_path(state, full_path) {
-        return Some(Target::Memory(
-            state.file_io.executable_file_bytes.as_slice(),
-        ));
+        return Some(Target::Memory(&state.file_io.executable_file_bytes));
     }
     for mount in &state.file_io.host_file_mounts {
         if crate::vfs::paths_equal_ci(full_path, &mount.guest_path) {
@@ -191,7 +189,7 @@ fn load_version_block(state: &mut WinApiState, full_path: &str) -> Result<Versio
         if let Some(entry) = state.file_io.version_blocks.get(MAIN_MODULE_CACHE_KEY) {
             return Ok(entry.outcome());
         }
-        let block = version_block_of(state.file_io.executable_file_bytes.as_slice());
+        let block = version_block_of(&state.file_io.executable_file_bytes);
         let entry = CachedVersionBlock {
             source: None,
             len: 0,

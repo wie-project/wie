@@ -121,9 +121,9 @@ pub use crate::fake_va::{
     COM_EXT_BASE, COM_EXT_SIZE, ComIface, ComMethod, DInput8Iface, DirectInput8Method,
     DirectInputDevice8Method, EXT_COM_CLR_BASE, EXT_COM_D2D1_BASE, EXT_COM_D3D10_BASE,
     EXT_COM_D3D11_BASE, EXT_COM_D3D12_BASE, EXT_COM_WINRT_BASE, FAKE_API_BASE, FAKE_API_SIZE,
-    FakeVa, callback_return_trampoline_va, decode as decode_fake_va, decode_ext_com,
-    dll_main_return_trampoline_va, encode_alias, encode_export, encode_ext_com, encode_unresolved,
-    ext_com_library_and_prefix, ext_com_method_name, seh_continue_trampoline_va,
+    FakeVa, SOFT_UNRESOLVED_COUNT, callback_return_trampoline_va, decode as decode_fake_va,
+    decode_ext_com, dll_main_return_trampoline_va, encode_alias, encode_export, encode_ext_com,
+    encode_unresolved, ext_com_library_and_prefix, ext_com_method_name, seh_continue_trampoline_va,
 };
 pub use crate::sdl2::report_lines as sdl2_host_export_report_lines;
 
@@ -161,12 +161,15 @@ pub fn handler_stage_report_lines() -> Vec<String> {
 // handler can hand back (a value, or a control signal that unwinds to the
 // runtime for host work).
 pub use crate::kernel32::WinApiHandlerResult;
+/// The builtin DLL images a session maps at start, and the `ntdll` export behind
+/// a syscall number.
+pub use crate::kernel32::module::{map_builtin_module_images, ntdll_syscall_export};
 /// Fire due threadpool callbacks and reap the callback threads that returned.
 ///
 /// The session calls this from its spawn drain — once per primary quantum and
 /// inside every park — because a fired threadpool timer is a guest thread start,
 /// exactly like `CreateThread`.
-pub use crate::kernel32::os_floor::poll_threadpool;
+pub use crate::kernel32::os_floor::{close_process_pipes, poll_threadpool};
 /// Give a guest thread's stack back once its host thread has left guest code.
 ///
 /// The session calls this from the worker thread itself (and from the
@@ -175,8 +178,8 @@ pub use crate::kernel32::os_floor::poll_threadpool;
 /// allocator owns the VA an unmapped stack came from.
 pub use crate::kernel32::stack_alloc::{StackAllocation, release_thread_stack, retire_worker};
 pub use crate::state::{
-    GuestCallbackRequest, HandlerContext, HostParkReason, InitOnceCallbackRequest, OuterReturn,
-    WinApiControlSignal, WinApiEnvironment, WinApiState,
+    GuestCallbackRequest, HandlerContext, HostParkReason, HostRect, InitOnceCallbackRequest,
+    OuterReturn, WinApiControlSignal, WinApiEnvironment, WinApiState,
 };
 
 // ── §3 State types a session constructs or names ───────────────────────────
@@ -215,7 +218,7 @@ pub use crate::wake::{ThreadInbox, Wake, WakeHub};
 
 // ── §5 Heap and idle policy ────────────────────────────────────────────────
 pub use crate::guest_heap::{GuestHeap, HEAP_SIZE_CLASS_COUNT, LARGE_THRESHOLD, SIZE_CLASSES};
-pub use crate::idle::{IdleContext, IdlePolicy, sleep_park_duration};
+pub use crate::idle::{IdleContext, IdlePolicy, sleep_park_duration, until_vblank};
 
 // ── §6 Windows, menus, messages, and the presenter channel ─────────────────
 //
@@ -241,9 +244,10 @@ pub use crate::handles::{Hmenu, Hwnd};
 // `decorated`, `WS_THICKFRAME` → `resizable`). Published so the presenter can
 // mirror the guest's chrome without naming a winuser.h constant itself.
 pub use crate::present::{
-    CaptureStreamerHandle, FileDialogBridge, MessageBoxBridge, MessageQueue, MessageSignal,
-    MirrorWindow, PresentChannel, SurfaceFrame, frame_timing_enabled, set_frame_timing_enabled,
-    spawn_capture_streamer,
+    CaptureStreamerHandle, FileDialogBridge, HostShow, MessageBoxBridge, MessageQueue,
+    MessageSignal, MirrorWindow, PresentChannel, SurfaceFrame, TaskDialogBridge, WakeCallback,
+    frame_timing_enabled, peer_windows::forget_process as forget_process_windows,
+    set_frame_timing_enabled, spawn_capture_streamer,
 };
 // The GPU device and the offscreen render targets guest renderers draw into
 // (`WIE_D3D9=gpu`). Published because the device is process-wide and the host
@@ -254,7 +258,7 @@ pub use crate::present::{
 pub use crate::gpu::{GpuDevice, RenderTarget, gpu_device_created, shared_gpu};
 pub use crate::state::{
     FileDialogFilter, FileDialogPick, FileDialogRequest, MessageQueueIdlePolicy, PrintJobBridge,
-    QueuedWindowMessage, WindowFlags, WindowRecord,
+    QueuedWindowMessage, TaskDialogPick, TaskDialogRequest, WindowFlags, WindowRecord,
 };
 pub use crate::user32::FrameStyle;
 pub use crate::user32::dragdrop::FAKE_HDROP;
@@ -265,6 +269,7 @@ pub use crate::user32::raw_input::{
 pub use crate::user32::scancodes::{ScanCode, Side, scan_code, scan_code_for_side, virtual_key};
 pub use crate::user32::wm::WinMsg;
 pub use crate::user32::{Dimension, MenuEntry, MenuRecord};
+pub use crate::user32::{HOST_GEOMETRY_WPARAM, callback_follow_up};
 
 // ── §7 Platform services the runtime drives ────────────────────────────────
 //
@@ -280,7 +285,7 @@ pub use crate::console::{
 pub use crate::exception::{RuntimeFunction, install_image_unwind_table, parse_pdata};
 pub use crate::gdi32::enumerate::advance_enumeration;
 pub use crate::host_facts::prefetch_host_facts;
-pub use crate::ipc::InheritedHandle;
+pub use crate::ipc::{InheritedHandle, SpawnStdio};
 pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tick_count_32};
 pub use crate::kernel32::complete_init_once;
 pub use crate::kernel32::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
@@ -299,6 +304,7 @@ pub use crate::sync_obj::CvWaitQueue;
 // place that can drop a session's `WinApiState` lock to reach the peer, so the
 // lock discipline (never two session locks at once) lives there, in
 // `session/xproc.rs`, and this module stays a data operation.
+pub use crate::vfs::volume::home_library_dir;
 pub use crate::vfs::{
     GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, guest_dll_cache_dir,
     guest_dll_override, guest_dll_url, managed_guest_dll, store_guest_dll,
@@ -324,6 +330,9 @@ pub use crate::xproc_mem::{self, RemoteMemoryOp};
 // is to move static-import resolution behind a named `wie-winapi` API (or into
 // `wie-pe`), which is a separate change. Until then they are the only names in
 // this module whose doc comment says "do not add more like this".
+pub use crate::image_file::ImageFile;
+pub use crate::image_layout;
+
 pub use crate::dll_loader::{
     DLL_PROCESS_ATTACH, REAL_MODULE_HANDLE_BASE, StaticDllMain, apply_pe_section_protects,
     prepare_dll_main_call, resolve_static_guest_import,
@@ -446,6 +455,17 @@ impl<'a> Scheduler<'a> {
         self.inner.register_process(pid)
     }
 
+    /// Make `process` the object other processes open this session's one by.
+    pub fn attach_own_process(&mut self, process: std::sync::Arc<ProcessObject>) {
+        self.inner.attach_own_process(process);
+    }
+
+    /// The exit code another process gave this one with `TerminateProcess`.
+    #[must_use]
+    pub fn killed_with(&self) -> Option<u32> {
+        self.inner.killed_with()
+    }
+
     /// Register a `CREATE_SUSPENDED` child's kernel object, sharing `gate` with
     /// its primary-thread object: `TerminateProcess` on this handle has to be
     /// able to end the wait `ResumeThread` releases.
@@ -488,21 +508,21 @@ impl<'a> Scheduler<'a> {
 /// `handles` are the objects the parent marked `HANDLE_FLAG_INHERIT`: each one
 /// re-registers under the *parent's* handle value, because Windows keeps the
 /// value valid in the child and guests pass it on (`argv`, environment, a
-/// command line). `std_handles` is `STARTUPINFO.hStdInput`/`hStdOutput`/
-/// `hStdError` when the parent set `STARTF_USESTDHANDLES`.
+/// command line). `stdio` is what the parent's `STARTUPINFO` carried.
 pub fn apply_inherited_spawn(
     state: &mut WinApiState,
     handles: &[InheritedHandle],
-    std_handles: Option<[u64; 3]>,
+    stdio: &SpawnStdio,
 ) {
     {
         let ipc = state
             .dll_states
             .get_or_init::<crate::ipc::IpcState>(crate::state::DllId::Ipc);
         ipc.apply_inherited(&mut state.kernel.sync, handles);
-        if let Some(std) = std_handles {
+        if let Some(std) = stdio.std_handles {
             ipc.apply_std_handles(std);
         }
+        ipc.crt_files.clone_from(&stdio.crt_files);
     }
     // Named-pipe ends are the OS floor's table, and they are the ones a
     // multi-process guest passes by value: the instance is in the process-wide
@@ -528,7 +548,7 @@ pub fn apply_inherited_spawn(
             .collect();
         tracing::debug!(
             handles = ?values,
-            std_redirected = std_handles.is_some(),
+            std_redirected = stdio.std_handles.is_some(),
             "inherited handles applied to the child session"
         );
     }

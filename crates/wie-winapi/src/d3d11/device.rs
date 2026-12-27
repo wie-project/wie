@@ -23,9 +23,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
+use super::formats::format_support;
 use super::resources::{
-    VIEW_DESC_DIMENSION, VIEW_DESC_FORMAT, create_buffer, create_input_layout, create_query,
-    create_shader, create_state, create_texture, create_view, write_buffer_like_desc,
+    create_buffer, create_input_layout, create_query, create_shader, create_state, create_texture,
+    create_view, write_buffer_like_desc,
 };
 use super::state::{DeviceRecord, ResourceKind, ResourceRecord, ShaderKind, ViewKind};
 use super::{
@@ -33,14 +34,15 @@ use super::{
     DXGI_ERROR_INVALID_CALL, DXGI_ERROR_UNSUPPORTED, E_FAIL, E_INVALIDARG, E_NOTIMPL,
     E_OUTOFMEMORY, E_POINTER, FEATURE_LEVEL, FEATURE_LEVEL_9_1, FEATURE_LEVEL_9_2,
     FEATURE_LEVEL_9_3, FEATURE_LEVEL_10_0, FEATURE_LEVEL_10_1, FEATURE_LEVEL_11_0,
-    FEATURE_LEVEL_11_1, FORMAT_UNKNOWN, IFACE_BUFFER, IFACE_CLASS_LINKAGE,
-    IFACE_DEPTH_STENCIL_VIEW, IFACE_DEVICE, IFACE_PREDICATE, IFACE_QUERY, IFACE_RENDER_TARGET_VIEW,
+    FEATURE_LEVEL_11_1, FORMAT_UNKNOWN, IFACE_BLEND_STATE, IFACE_BUFFER, IFACE_CLASS_LINKAGE,
+    IFACE_DEPTH_STENCIL_STATE, IFACE_DEPTH_STENCIL_VIEW, IFACE_DEVICE, IFACE_PREDICATE,
+    IFACE_QUERY, IFACE_RASTERIZER_STATE, IFACE_RENDER_TARGET_VIEW, IFACE_SAMPLER_STATE,
     IFACE_SHADER_RESOURCE_VIEW, IFACE_TEXTURE_1D, IFACE_TEXTURE_2D, IFACE_TEXTURE_3D,
-    IFACE_UNORDERED_ACCESS_VIEW, S_OK, SDK_VERSION, USAGE_DEFAULT, alloc_object,
-    dispatch_child_slots, hand_out,
+    IFACE_UNORDERED_ACCESS_VIEW, S_OK, SDK_VERSION, alloc_object, dispatch_child_slots, hand_out,
+    iid,
 };
 use crate::gpu::RenderTarget;
-use crate::guest_memory::{read_u32, read_u64, write_u64};
+use crate::guest_memory::{read_u32, read_u64, write_bytes, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// `D3D11_CREATE_DEVICE_*` flags WIE accepts.
@@ -125,6 +127,37 @@ pub(crate) const VIDEO_DEVICE_SLOTS: u8 = 24;
 /// The interface id of the `ID3D11VideoProcessorEnumerator` a
 /// `CreateVideoProcessorEnumerator` call hands out.
 pub(crate) const IFACE_VIDEO_PROCESSOR_ENUMERATOR: u16 = IFACE_VIDEO_DEVICE + 1;
+
+/// The `IDXGIResource` … `IDXGIResource1` façade of a buffer or texture, whose
+/// owner is the resource. ANGLE asks a texture it wraps for its `GetUsage`.
+pub(crate) const IFACE_DXGI_RESOURCE: u16 = IFACE_VIDEO_PROCESSOR_ENUMERATOR + 1;
+
+/// `IUnknown` 3 + `IDXGIObject` 4 + `IDXGIDeviceSubObject` 1 + `IDXGIResource` 4
+/// + `IDXGIResource1` 2.
+pub(crate) const DXGI_RESOURCE_SLOTS: u8 = 14;
+
+/// `IDXGIObject`, `IDXGIDeviceSubObject`, `IDXGIResource`, `IDXGIResource1`.
+pub(super) const DXGI_RESOURCE_IIDS: &[[u8; 16]] = &[
+    crate::dxgi::IID_IDXGI_OBJECT,
+    iid(
+        0x3D3E_0379,
+        0xF9DE,
+        0x4D58,
+        [0xBB, 0x6C, 0x18, 0xD6, 0x29, 0x92, 0xF1, 0xA6],
+    ),
+    iid(
+        0x035F_3AB4,
+        0x482E,
+        0x4E50,
+        [0xB4, 0x1F, 0x8A, 0x7F, 0x8B, 0xD8, 0x96, 0x0B],
+    ),
+    iid(
+        0x3096_1379,
+        0x4609,
+        0x4A41,
+        [0x99, 0x8E, 0x54, 0xFE, 0x56, 0x7E, 0xE0, 0xC1],
+    ),
+];
 
 /// `ID3D11VideoProcessorEnumerator`'s vtable size: `IUnknown` + the four
 /// `ID3D11DeviceChild` slots it inherits (an enumerator *is* a device child),
@@ -483,7 +516,8 @@ pub(crate) fn dispatch_device(
             let bytecode = ctx.engine.read_rdx()?;
             let length = ctx.engine.read_r8()?;
             let linkage = ctx.engine.read_r9()?;
-            let out = super::argument(ctx, 5)?;
+            // ppShader is the fifth argument (index 4), the first on the stack.
+            let out = super::argument(ctx, 4)?;
             let kind = match slot {
                 12 => ShaderKind::Vertex,
                 13 => ShaderKind::Geometry,
@@ -565,7 +599,10 @@ pub(crate) fn dispatch_device(
             }
             // One quality level (0) for a supported sample count, none for an
             // unsupported one — the answer a guest uses to pick a count.
-            let levels = if samples == 1 { 1 } else { 0 };
+            // `0x20_0000` is `D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET`;
+            // eight samples are not on every Apple GPU.
+            let renderable = format_support(format) & 0x20_0000 != 0;
+            let levels = u32::from(samples == 1 || (renderable && matches!(samples, 2 | 4)));
             crate::guest_memory::write_u32(&mut *ctx.engine, out, levels)?;
             ctx.finish(S_OK)
         }
@@ -661,54 +698,43 @@ fn immediate_context(
     hand_out(ctx, Some(context), out)
 }
 
-/// The `D3D11_FORMAT_SUPPORT` bits a format has.
-///
-/// `0` for a format WIE does not model, which `CheckFormatSupport` reports as
-/// `E_INVALIDARG` — the answer a guest branches on before creating a texture.
-fn format_support(format: u32) -> u32 {
-    if format == FORMAT_UNKNOWN {
-        return 0;
-    }
-    // The planar video formats are not renderable in WIE, but they are the
-    // formats Chromium's video paths probe with `CheckFormatSupport` once the
-    // video-device query succeeds; zero support reads as `E_INVALIDARG` and
-    // would only move its error. They answer the video-processor bit alone —
-    // `CheckVideoProcessorFormat` still reports none, which is what keeps the
-    // video path off.
-    // (`DXGI_FORMAT_NV12` = 103, `DXGI_FORMAT_P010` = 104;
-    // `D3D11_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT` = 0x1000_0000.)
-    if format == 103 || format == 104 {
-        return 0x1000_0000;
-    }
-    let Some(bytes) = ResourceRecord::bytes_per_pixel(format) else {
-        return 0;
-    };
-    // D3D11_FORMAT_SUPPORT_BUFFER | _IA_VERTEX_BUFFER | _IA_INDEX_BUFFER |
-    // _TEXTURE1D | _TEXTURE2D | _TEXTURE3D | _SHADER_SAMPLE | _MIP |
-    // _MIP_AUTOGEN | _RENDER_TARGET | _BLENDABLE | _DEPTH_STENCIL.
-    let mut support = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x800 | 0x1000 | 0x1_0000;
-    if bytes == 4 {
-        support |= 0x8 | 0x10 | 0x20 | 0x200 | 0x400 | 0x8000;
-    }
-    if matches!(format, 39 | 44 | 54) {
-        support |= 0x40 | 0x2_0000;
-    }
-    support
-}
-
 /// `ID3D11Device::CheckFeatureSupport`.
 fn check_feature_support(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let feature = u32::try_from(ctx.engine.read_rdx()? & 0xffff_ffff).unwrap_or(0);
-    let _data = ctx.engine.read_r8()?;
+    let data = ctx.engine.read_r8()?;
     let size = u32::try_from(ctx.engine.read_r9()? & 0xffff_ffff).unwrap_or(0);
-    // 0 = D3D11_FEATURE_THREADING, which every device answers with a 4-byte
-    // struct of two supported flags; anything else is a feature WIE does not
-    // describe and reports as unsupported rather than filling in a guess.
-    if feature != 0 || size < 4 {
-        return ctx.finish(E_INVALIDARG);
+    match feature {
+        // 0 = D3D11_FEATURE_THREADING: two BOOLs, DriverConcurrentCreates and
+        // DriverCommandLists. Both FALSE: the runtime-emulated answer, which
+        // every guest must already handle.
+        0 if size == 8 && data != 0 => {
+            write_bytes(&mut *ctx.engine, data, &[0u8; 8])?;
+            ctx.finish(S_OK)
+        }
+        FEATURE_D3D11_OPTIONS if size == D3D11_OPTIONS_SIZE && data != 0 => {
+            // Fourteen BOOLs, all FALSE but the one WIE honours: Qt's RHI
+            // refuses a device without constant-buffer offsetting.
+            let mut options = [0u8; D3D11_OPTIONS_SIZE as usize];
+            if let Some(flag) =
+                options.get_mut(CONSTANT_BUFFER_OFFSETTING..CONSTANT_BUFFER_OFFSETTING + 4)
+            {
+                flag.copy_from_slice(&1u32.to_le_bytes());
+            }
+            write_bytes(&mut *ctx.engine, data, &options)?;
+            ctx.finish(S_OK)
+        }
+        // Anything else is a feature WIE does not describe and reports as
+        // unsupported rather than filling in a guess.
+        _ => ctx.finish(E_INVALIDARG),
     }
-    ctx.finish(S_OK)
 }
+
+/// `D3D11_FEATURE_D3D11_OPTIONS`.
+const FEATURE_D3D11_OPTIONS: u32 = 5;
+/// `sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS)`: fourteen 4-byte BOOLs.
+const D3D11_OPTIONS_SIZE: u32 = 56;
+/// Byte offset of `ConstantBufferOffsetting`, the eighth BOOL.
+const CONSTANT_BUFFER_OFFSETTING: usize = 28;
 
 // ── Device-child objects ────────────────────────────────────────────────
 
@@ -751,6 +777,13 @@ pub(crate) fn dispatch_object(
                 .map_or(0, |record| record.kind.dimension());
             ctx.finish(u64::from(dimension))?
         }
+        // 8: SetEvictionPriority, 9: GetEvictionPriority — nothing is evicted.
+        IFACE_BUFFER | IFACE_TEXTURE_1D | IFACE_TEXTURE_2D | IFACE_TEXTURE_3D
+            if slot == resource_base + 1 || slot == resource_base + 2 =>
+        {
+            ctx.finish(0)?
+        }
+        // `ID3D11View::GetResource(this, ppResource)`.
         IFACE_SHADER_RESOURCE_VIEW
         | IFACE_RENDER_TARGET_VIEW
         | IFACE_DEPTH_STENCIL_VIEW
@@ -758,21 +791,51 @@ pub(crate) fn dispatch_object(
             if slot == resource_base =>
         {
             let out = ctx.engine.read_rdx()?;
-            let record = ctx.state.d3d11().view(this).copied();
-            match record {
-                Some(record) if out != 0 => {
-                    crate::guest_memory::write_u32(
-                        &mut *ctx.engine,
-                        out + VIEW_DESC_FORMAT,
-                        record.format,
-                    )?;
-                    crate::guest_memory::write_u32(&mut *ctx.engine, out + VIEW_DESC_DIMENSION, 3)?;
-                    ctx.finish(S_OK)?
-                }
-                _ => ctx.finish(E_POINTER)?,
+            let state = ctx.state.d3d11();
+            let resource = state.view(this).map(|record| record.resource);
+            if let Some(resource) = resource {
+                state.add_ref(resource);
             }
+            crate::guest_memory::write_u64(&mut *ctx.engine, out, resource.unwrap_or(0))?;
+            ctx.finish(S_OK)?
         }
-        IFACE_QUERY | IFACE_PREDICATE if slot == resource_base + 3 => {
+        // The view and state objects' `GetDesc`.
+        IFACE_SHADER_RESOURCE_VIEW
+        | IFACE_RENDER_TARGET_VIEW
+        | IFACE_DEPTH_STENCIL_VIEW
+        | IFACE_UNORDERED_ACCESS_VIEW
+            if slot == resource_base + 1 =>
+        {
+            describe_object(ctx, this)?
+        }
+        IFACE_BLEND_STATE
+        | IFACE_DEPTH_STENCIL_STATE
+        | IFACE_RASTERIZER_STATE
+        | IFACE_SAMPLER_STATE
+            if slot == resource_base =>
+        {
+            describe_object(ctx, this)?
+        }
+        // `ID3D11Asynchronous::GetDataSize`.
+        IFACE_QUERY | IFACE_PREDICATE if slot == resource_base => {
+            let kind = ctx
+                .state
+                .d3d11()
+                .query(this)
+                .map_or(0, |record| record.kind);
+            let size = match kind {
+                // OCCLUSION, TIMESTAMP.
+                1 | 2 => 8,
+                // TIMESTAMP_DISJOINT and the SO_STATISTICS family.
+                3 | 6 | 8 | 10 | 12 | 14 => 16,
+                // PIPELINE_STATISTICS: eleven UINT64s.
+                4 => 88,
+                // The rest are one BOOL.
+                _ => 4,
+            };
+            ctx.finish(size)?
+        }
+        IFACE_QUERY | IFACE_PREDICATE if slot == resource_base + 1 => {
             let out = ctx.engine.read_rdx()?;
             let record = ctx.state.d3d11().query(this).copied();
             match record {
@@ -784,22 +847,34 @@ pub(crate) fn dispatch_object(
                 _ => ctx.finish(E_POINTER)?,
             }
         }
-        // Every object's own `GetDesc` slot answers with its format: the state
-        // objects have nothing a guest can act on beyond what it passed in.
         _ => return ctx.finish(E_NOTIMPL),
     };
     Ok(result)
+}
+
+/// `GetDesc` of a view or state object: the bytes it was created from.
+fn describe_object(ctx: &mut HandlerContext<'_>, object: u64) -> Result<WinApiHandlerResult> {
+    let out = ctx.engine.read_rdx()?;
+    let description = ctx.state.d3d11().description(object).map(<[u8]>::to_vec);
+    match description {
+        Some(description) if out != 0 => {
+            write_bytes(&mut *ctx.engine, out, &description)?;
+            ctx.finish(S_OK)
+        }
+        _ => ctx.finish(E_POINTER),
+    }
 }
 
 // ── IDXGIDevice façade ──────────────────────────────────────────────────
 
 /// Allocate the `IDXGIDevice`-answering object a device's `QueryInterface`
 /// hands out.
-pub(crate) fn create_dxgi_device(ctx: &mut HandlerContext<'_>) -> Result<Option<u64>> {
+pub(crate) fn create_dxgi_device(ctx: &mut HandlerContext<'_>, device: u64) -> Result<Option<u64>> {
     let Some(object) = alloc_object(ctx, IFACE_DXGI_DEVICE)? else {
         return Ok(None);
     };
-    ctx.state.d3d11().insert_device_alias(object);
+    ctx.state.d3d11().insert(object);
+    ctx.state.d3d11().alias_device(object, device);
     Ok(Some(object))
 }
 
@@ -909,13 +984,100 @@ pub(crate) fn dispatch_dxgi_device(
     }
 }
 
-impl super::state::D3d11State {
-    /// Record that `object` is an `IDXGIDevice` façade, so its `GetDevice`
-    /// answers the device it came from.
-    pub(crate) fn insert_device_alias(&mut self, object: u64) {
-        self.insert(object);
-        self.alias_device(object, object);
+/// Allocate the `IDXGIResource` façade `resource`'s `QueryInterface` hands out.
+pub(crate) fn create_dxgi_resource(
+    ctx: &mut HandlerContext<'_>,
+    resource: u64,
+) -> Result<Option<u64>> {
+    let Some(object) = alloc_object(ctx, IFACE_DXGI_RESOURCE)? else {
+        return Ok(None);
+    };
+    ctx.state.d3d11().insert(object);
+    ctx.state.d3d11().alias_device(object, resource);
+    Ok(Some(object))
+}
+
+/// Dispatch the `IDXGIResource` façade's slots.
+pub(crate) fn dispatch_dxgi_resource(
+    ctx: &mut HandlerContext<'_>,
+    slot: u8,
+) -> Result<WinApiHandlerResult> {
+    if slot <= 2
+        && let Some(result) = dispatch_child_slots(ctx, slot, IFACE_DXGI_RESOURCE)?
+    {
+        return Ok(result);
     }
+    let this = ctx.engine.read_rcx()?;
+    let resource = ctx.state.d3d11().device_of(this);
+    match slot {
+        // 3: SetPrivateData, 4: SetPrivateDataInterface, 10: SetEvictionPriority.
+        3 | 4 | 10 => ctx.finish(S_OK),
+        // 7: GetDevice(this, riid, ppDevice) — and 6: GetParent, which is that
+        // same device for a resource.
+        6 | 7 => {
+            let device = ctx.state.d3d11().device_of(resource);
+            let riid = ctx.engine.read_rdx()?;
+            let out = ctx.engine.read_r8()?;
+            if out == 0 || riid == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let mut wanted = [0_u8; 16];
+            crate::guest_memory::read_bytes(&mut *ctx.engine, riid, &mut wanted)?;
+            if is_dxgi_device_iid(&wanted) {
+                let facade = create_dxgi_device(ctx, device)?;
+                return hand_out(ctx, facade, out);
+            }
+            ctx.state.d3d11().add_ref(device);
+            write_u64(&mut *ctx.engine, out, device)?;
+            ctx.finish(S_OK)
+        }
+        // 8: GetSharedHandle, 13: CreateSharedHandle(this, attributes, access,
+        // name, pHandle) — WIE has no shared-resource transport, and refuses the
+        // creation flags that ask for one.
+        8 | 13 => {
+            let out = if slot == 8 {
+                ctx.engine.read_rdx()?
+            } else {
+                super::argument(ctx, 4)?
+            };
+            if out != 0 {
+                write_u64(&mut *ctx.engine, out, 0)?;
+            }
+            ctx.finish(E_INVALIDARG)
+        }
+        // 9: GetUsage(this, pUsage)
+        9 => {
+            let out = ctx.engine.read_rdx()?;
+            let usage = ctx.state.d3d11().resource(resource).map_or(0, dxgi_usage);
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            crate::guest_memory::write_u32(&mut *ctx.engine, out, usage)?;
+            ctx.finish(S_OK)
+        }
+        // 11: GetEvictionPriority(this, pPriority)
+        11 => {
+            let out = ctx.engine.read_rdx()?;
+            // DXGI_RESOURCE_PRIORITY_NORMAL.
+            crate::guest_memory::write_u32(&mut *ctx.engine, out, 0x7800_0000)?;
+            ctx.finish(S_OK)
+        }
+        _ => ctx.finish(E_NOTIMPL),
+    }
+}
+
+/// The `DXGI_USAGE_*` flags a resource's bind flags amount to.
+fn dxgi_usage(record: &ResourceRecord) -> u32 {
+    let mut usage = 0;
+    for (bind, flag) in [(0x8, 0x10), (0x20, 0x20), (0x80, 0x400)] {
+        if record.bind & bind != 0 {
+            usage |= flag;
+        }
+    }
+    if record.swap_chain.is_some() {
+        usage |= 0x40; // DXGI_USAGE_BACK_BUFFER
+    }
+    usage
 }
 
 // ── ID3D11VideoDevice façade ────────────────────────────────────────────
@@ -971,6 +1133,9 @@ pub(crate) fn dispatch_video_device(
             crate::guest_memory::write_u64(&mut *ctx.engine, out, object)?;
             ctx.finish(S_OK)
         }
+        // 11: GetVideoDecoderProfileCount(this) — a plain UINT, so an HRESULT
+        //     here would read as billions of profiles to walk.
+        11 => ctx.finish(0),
         // 18: SetPrivateData, 19: SetPrivateDataInterface — accepted and
         //     dropped, the answer every other private-data setter gives.
         18 | 19 => Ok(ctx.finish(S_OK)?),
@@ -1030,30 +1195,30 @@ pub(crate) fn create_backbuffer_texture(
     ctx.state.d3d11().insert_resource(
         object,
         ResourceRecord {
-            kind: ResourceKind::Texture2D,
             // A swap chain backbuffer is `B8G8R8A8_UNORM`, which is what the
             // target's `Bgra8Unorm` texels are.
             format: super::formats::DXGI_B8G8R8A8_UNORM,
-            bind: 0x20 | 0x40,
-            usage: USAGE_DEFAULT,
-            cpu_access: 0,
+            // D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE.
+            bind: 0x20 | 0x8,
             width: target.width(),
             height: target.height(),
-            depth: 1,
-            mip_levels: 1,
-            array_size: 1,
-            sample_count: 1,
-            byte_stride: 0,
-            bytes: Vec::new(),
-            version: 1,
             swap_chain: Some(super::state::SwapChainBacking {
                 chain,
                 buffer,
                 target,
             }),
-            mapped: None,
+            ..ResourceRecord::new(ResourceKind::Texture2D)
         },
     );
+    // ANGLE refuses a texture whose `GetDevice` is not its own device. The
+    // chain knows the pointer it was created with, which may be a façade.
+    let creator = ctx.state.dxgi().creator_of(chain);
+    let state = ctx.state.d3d11();
+    let device = match state.device_of(creator) {
+        0 => creator,
+        device => device,
+    };
+    state.alias_device(object, device);
     write_u64(&mut *ctx.engine, out, object)?;
     ctx.finish(S_OK)
 }

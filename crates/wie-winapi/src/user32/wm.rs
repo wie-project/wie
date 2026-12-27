@@ -46,10 +46,14 @@ impl WinMsg {
     pub const WM_SETFONT: Self = Self(0x0030);
     /// WM_GETFONT — the stored HFONT (0 when never set).
     pub const WM_GETFONT: Self = Self(0x0031);
+    pub const WM_WINDOWPOSCHANGED: Self = Self(0x0047);
     pub const WM_CONTEXTMENU: Self = Self(0x007B);
     pub const WM_NCCREATE: Self = Self(0x0081);
     pub const WM_NCDESTROY: Self = Self(0x0082);
     pub const WM_NCCALCSIZE: Self = Self(0x0083);
+    pub const WM_NCHITTEST: Self = Self(0x0084);
+    pub const WM_NCLBUTTONDOWN: Self = Self(0x00A1);
+    pub const WM_NCLBUTTONDBLCLK: Self = Self(0x00A3);
     pub const WM_GETDLGCODE: Self = Self(0x0087);
     pub const WM_KEYDOWN: Self = Self(0x0100);
     pub const WM_KEYUP: Self = Self(0x0101);

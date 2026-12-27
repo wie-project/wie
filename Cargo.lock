@@ -3550,6 +3550,7 @@ dependencies = [
  "goblin",
  "libc",
  "memmap2",
+ "mio",
  "naga",
  "notify",
  "p12-keystore",

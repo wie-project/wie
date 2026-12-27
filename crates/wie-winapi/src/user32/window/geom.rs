@@ -2,6 +2,7 @@
 //! (split from the former `window.rs`).
 
 use super::class::{find_window, find_window_mut};
+use super::pos::{WS_MAXIMIZE, WS_MINIMIZE};
 use crate::capability::PresentAccess;
 use crate::guest_layout::{WinPoint, WinRect};
 use crate::state::WindowFlags;
@@ -126,7 +127,10 @@ pub fn handle_client_to_screen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 /// `WindowRecord::x`/`y` are parent-relative, so a window's screen origin is
 /// the sum of those offsets up the `parent_handle` chain. `FAKE_WINDOW_HANDLE`
 /// has no record: the host window's own placement is its origin.
-fn window_screen_origin(state: &mut WinApiState, window_handle: u64) -> Option<(i32, i32)> {
+pub(super) fn window_screen_origin(
+    state: &mut WinApiState,
+    window_handle: u64,
+) -> Option<(i32, i32)> {
     if window_handle == FAKE_WINDOW_HANDLE {
         let window_state = state.window_state();
         return Some((window_state.window_x, window_state.window_y));
@@ -260,19 +264,19 @@ pub fn handle_set_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
 }
 /// Handles `USER32.dll!IsIconic`.
 pub fn handle_is_iconic(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let _window_handle = read_arg(engine, ArgReg::Rcx, "IsIconic")?;
-
-    let return_value = 0;
+    let window_handle = read_arg(&mut *ctx.engine, ArgReg::Rcx, "IsIconic")?;
+    let return_value = u64::from(
+        find_window(ctx.state, window_handle).is_some_and(|window| window.style & WS_MINIMIZE != 0),
+    );
 
     ctx.finish(return_value)
 }
 /// Handles `USER32.dll!IsZoomed`.
 pub fn handle_is_zoomed(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let _window_handle = read_arg(engine, ArgReg::Rcx, "IsZoomed")?;
-
-    let return_value = 0;
+    let window_handle = read_arg(&mut *ctx.engine, ArgReg::Rcx, "IsZoomed")?;
+    let return_value = u64::from(
+        find_window(ctx.state, window_handle).is_some_and(|window| window.style & WS_MAXIMIZE != 0),
+    );
 
     ctx.finish(return_value)
 }
@@ -290,7 +294,17 @@ pub fn handle_get_window_thread_process_id(
         is_known_window(state, window_handle) || window_handle == FAKE_DESKTOP_WINDOW_HANDLE;
 
     if !valid_window {
-        return ctx.finish(0);
+        // A handle is system-wide: another guest process may own it.
+        let caller = state.process.process_id;
+        let Some((process_id, thread_id)) =
+            crate::present::peer_windows::foreign_owner(window_handle, caller)
+        else {
+            return ctx.finish(0);
+        };
+        if process_id_va != 0 {
+            write_guest_u32(engine, process_id_va, process_id)?;
+        }
+        return ctx.finish(u64::from(thread_id));
     }
 
     // The PID is the same one `KERNEL32!GetCurrentProcessId` reports for this
@@ -377,127 +391,22 @@ pub fn handle_get_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 
     ctx.finish(return_value)
 }
-/// Approximate classic non-client metrics for `AdjustWindowRectEx` — the
-/// values the handler adds/subtracts instead of querying `GetSystemMetrics`
-/// (the real metrics they approximate: `SM_CXFRAME` frame, `SM_CYCAPTION`
-/// caption, `SM_CYMENU` menu bar).
-const NC_FRAME_PX: i32 = 8;
-const NC_CAPTION_PX: i32 = 31;
-const NC_MENU_PX: i32 = 20;
-
-/// Handles `USER32.dll!AdjustWindowRectEx`.
-pub fn handle_adjust_window_rect_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let rect_va = read_arg(engine, ArgReg::Rcx, "AdjustWindowRectEx")?;
-
-    let _style = read_arg(engine, ArgReg::Rdx, "AdjustWindowRectEx")?;
-
-    let has_menu = read_arg(engine, ArgReg::R8, "AdjustWindowRectEx")?;
-
-    let _extended_style = read_arg(engine, ArgReg::R9, "AdjustWindowRectEx")?;
-
-    let success = rect_va != 0;
-
-    if success {
-        // Read-all → compute → write-all (one shared-lock borrow per view).
-        let (left, top, right, bottom) =
-            with_typed_read::<WinRect, _, _>(engine, rect_va, |rect| {
-                Ok((rect.left, rect.top, rect.right, rect.bottom))
-            })
-            .context("failed to read RECT for AdjustWindowRectEx")?;
-
-        // Approximate classic non-client metrics (see the NC_* constants).
-        let menu_height = if has_menu != 0 { NC_MENU_PX } else { 0 };
-
-        let adjusted_left = left
-            .checked_sub(NC_FRAME_PX)
-            .context("AdjustWindowRectEx left overflow")?;
-
-        let adjusted_top = top
-            .checked_sub(NC_CAPTION_PX)
-            .and_then(|value| value.checked_sub(menu_height))
-            .context("AdjustWindowRectEx top overflow")?;
-
-        let adjusted_right = right
-            .checked_add(NC_FRAME_PX)
-            .context("AdjustWindowRectEx right overflow")?;
-
-        let adjusted_bottom = bottom
-            .checked_add(NC_FRAME_PX)
-            .context("AdjustWindowRectEx bottom overflow")?;
-
-        with_typed_write::<WinRect, _, _>(engine, rect_va, |rect| {
-            rect.left = adjusted_left;
-            rect.top = adjusted_top;
-            rect.right = adjusted_right;
-            rect.bottom = adjusted_bottom;
-            Ok(())
-        })
-        .context("failed to write RECT for AdjustWindowRectEx")?;
-    }
-
-    let return_value = u64::from(success);
-
-    ctx.finish(return_value)
-}
-/// Handles `USER32.dll!AdjustWindowRect` — the plain 3-arg form of
-/// `AdjustWindowRectEx` (no extended style).
+/// Handles `USER32.dll!AdjustWindowRectEx` — the rect comes back unchanged.
 ///
-/// Mirrors `handle_adjust_window_rect_ex` with `dwExStyle` fixed at 0: the
-/// same classic non-client metrics (frame, caption, optional menu bar) are
-/// added to the passed client `RECT`.
+/// A WIE window has no non-client area: the macOS window draws the frame and
+/// caption, the menu goes to the native menu bar, and the window record's
+/// size *is* the client size (`GetClientRect`). Growing the rect by a classic
+/// Windows frame made every app that sizes its window this way (Qt does) get
+/// a client area 16x39 px larger than it painted, shown as black strips.
+pub fn handle_adjust_window_rect_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let rect_va = read_arg(&mut *ctx.engine, ArgReg::Rcx, "AdjustWindowRectEx")?;
+    ctx.finish(u64::from(rect_va != 0))
+}
+/// Handles `USER32.dll!AdjustWindowRect` — unchanged rect, as
+/// [`handle_adjust_window_rect_ex`].
 pub fn handle_adjust_window_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let rect_va = read_arg(engine, ArgReg::Rcx, "AdjustWindowRect")?;
-
-    let _style = read_arg(engine, ArgReg::Rdx, "AdjustWindowRect")?;
-
-    let has_menu = read_arg(engine, ArgReg::R8, "AdjustWindowRect")?;
-
-    let success = rect_va != 0;
-
-    if success {
-        // Read-all → compute → write-all (one shared-lock borrow per view).
-        let (left, top, right, bottom) =
-            with_typed_read::<WinRect, _, _>(engine, rect_va, |rect| {
-                Ok((rect.left, rect.top, rect.right, rect.bottom))
-            })
-            .context("failed to read RECT for AdjustWindowRect")?;
-
-        // Approximate classic non-client metrics (same NC_* constants as
-        // AdjustWindowRectEx; no extended style to account for).
-        let menu_height = if has_menu != 0 { NC_MENU_PX } else { 0 };
-
-        let adjusted_left = left
-            .checked_sub(NC_FRAME_PX)
-            .context("AdjustWindowRect left overflow")?;
-
-        let adjusted_top = top
-            .checked_sub(NC_CAPTION_PX)
-            .and_then(|value| value.checked_sub(menu_height))
-            .context("AdjustWindowRect top overflow")?;
-
-        let adjusted_right = right
-            .checked_add(NC_FRAME_PX)
-            .context("AdjustWindowRect right overflow")?;
-
-        let adjusted_bottom = bottom
-            .checked_add(NC_FRAME_PX)
-            .context("AdjustWindowRect bottom overflow")?;
-
-        with_typed_write::<WinRect, _, _>(engine, rect_va, |rect| {
-            rect.left = adjusted_left;
-            rect.top = adjusted_top;
-            rect.right = adjusted_right;
-            rect.bottom = adjusted_bottom;
-            Ok(())
-        })
-        .context("failed to write RECT for AdjustWindowRect")?;
-    }
-
-    let return_value = u64::from(success);
-
-    ctx.finish(return_value)
+    let rect_va = read_arg(&mut *ctx.engine, ArgReg::Rcx, "AdjustWindowRect")?;
+    ctx.finish(u64::from(rect_va != 0))
 }
 /// Handles `USER32.dll!ScrollWindowEx` (no-op success stub).
 pub fn handle_scroll_window_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -532,17 +441,26 @@ pub fn handle_get_window_placement(ctx: &mut HandlerContext<'_>) -> Result<WinAp
             window.window_y,
             window.window_width,
             window.window_height,
-            window.window_visible,
+            u32::from(window.window_visible),
         ))
     } else {
         find_window(state, window_handle).map(|window| {
-            (
-                window.x,
-                window.y,
-                window.width,
-                window.height,
-                window.visible,
-            )
+            // A maximized window still reports the rect it restores to.
+            let (x, y, width, height) =
+                window
+                    .restore_rect
+                    .unwrap_or((window.x, window.y, window.width, window.height));
+            // SW_SHOWMINIMIZED / SW_SHOWMAXIMIZED / SW_SHOWNORMAL / SW_HIDE.
+            let show_cmd = if !window.visible {
+                0
+            } else if window.style & WS_MINIMIZE != 0 {
+                2
+            } else if window.style & WS_MAXIMIZE != 0 {
+                3
+            } else {
+                1
+            };
+            (x, y, width, height, show_cmd)
         })
     };
 
@@ -552,7 +470,7 @@ pub fn handle_get_window_placement(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     // the two pointer checks in lockstep if this is refactored.
     let success = placement.is_some() && placement_va != 0;
 
-    if let Some((x, y, width, height, visible)) = placement.filter(|_| placement_va != 0) {
+    if let Some((x, y, width, height, show_cmd)) = placement.filter(|_| placement_va != 0) {
         // rcNormalPosition is the outer window rect in screen coordinates
         // (GetWindowRect semantics).
         let right = x
@@ -562,12 +480,6 @@ pub fn handle_get_window_placement(ctx: &mut HandlerContext<'_>) -> Result<WinAp
         let bottom = y
             .checked_add(height)
             .context("GetWindowPlacement bottom coordinate overflow")?;
-
-        // showCmd: a visible window reports SW_SHOWNORMAL (1), a hidden one
-        // SW_HIDE (0). Minimized/maximized placement is not tracked (IsIconic
-        // /IsZoomed always report false), so SW_SHOWNORMAL is the only
-        // restored state we can express.
-        let show_cmd = u32::from(visible);
 
         // One shared-lock borrow instead of ten per-field writes. The view
         // starts zeroed, so flags and the min/max positions read as zero —
@@ -684,15 +596,11 @@ pub fn handle_set_window_placement(ctx: &mut HandlerContext<'_>) -> Result<WinAp
         // Host-forwarding: record the new geometry for the winit window and
         // wake the host presenter so it applies the move without waiting for
         // the next frame publish. The consumer seam is
-        // `GuestHandle::take_host_geometry_request` (wie-runtime session
+        // `GuestHandle::take_host_geometry_requests` (wie-runtime session
         // window layer).
         if geometry_changed {
             let window_state = state.window_state();
-            window_state.host_geometry_request = Some((left, top, width, height));
-            // Tag the request with the hwnd it was applied to, so the host
-            // can route the move to the matching winit window (multi-window
-            // presentation).
-            window_state.host_geometry_hwnd = Some(window_handle);
+            window_state.request_host_geometry(window_handle, (left, top, width, height));
             state.wake_presenter();
         }
     }
@@ -927,69 +835,34 @@ mod tests {
         assert_eq!(sys_color(COLOR_INFOBK), 0x00ff_ffe1);
     }
 
-    /// AdjustWindowRect (the plain 3-arg form) adds the classic non-client
-    /// metrics to the passed client rect: frame on all sides, caption above,
-    /// optional menu bar above that — mirroring AdjustWindowRectEx with no
-    /// extended style.
+    /// A WIE window has no non-client area, so AdjustWindowRect(Ex) must hand
+    /// the client rect back unchanged (with or without a menu): the window
+    /// created from it then has exactly the client size the app paints.
     #[test]
-    fn adjust_window_rect_grows_a_client_rect_by_the_non_client_metrics() {
+    fn adjust_window_rect_leaves_the_client_rect_unchanged() {
         let mut engine = test_engine();
         let mut state = test_state();
-        let write_rect = |engine: &mut IcedCpu, left: i32, top: i32, right: i32, bottom: i32| {
-            crate::user32::write_guest_i32(engine, RECT_BUF, left).unwrap();
-            crate::user32::write_guest_i32(engine, RECT_BUF + 4, top).unwrap();
-            crate::user32::write_guest_i32(engine, RECT_BUF + 8, right).unwrap();
-            crate::user32::write_guest_i32(engine, RECT_BUF + 12, bottom).unwrap();
-        };
-
-        // No menu bar: left/top shrink by frame/caption, right/bottom grow by frame.
-        write_rect(&mut engine, 10, 20, 110, 220);
-        engine.write_rcx(RECT_BUF).ok();
-        engine.write_rdx(0).ok(); // style (unused)
-        engine.write_r8(0).ok(); // hasMenu = FALSE
-        let adjust_result = handle_adjust_window_rect(&mut HandlerContext::new(
-            &mut engine,
-            test_environment(),
-            &mut state,
-        ))
-        .expect("AdjustWindowRect handler")
-        .return_value;
-        assert_eq!(adjust_result, 1, "a valid rect returns TRUE");
-        assert_eq!(read_i32(&mut engine, RECT_BUF).unwrap(), 2, "left - frame");
-        assert_eq!(
-            read_i32(&mut engine, RECT_BUF + 4).unwrap(),
-            -11,
-            "top - caption"
-        );
-        assert_eq!(
-            read_i32(&mut engine, RECT_BUF + 8).unwrap(),
-            118,
-            "right + frame"
-        );
-        assert_eq!(
-            read_i32(&mut engine, RECT_BUF + 12).unwrap(),
-            228,
-            "bottom + frame"
-        );
-
-        // With a menu: the top also drops the menu-bar height.
-        write_rect(&mut engine, 10, 20, 110, 220);
-        engine.write_rcx(RECT_BUF).ok();
-        engine.write_rdx(0).ok();
-        engine.write_r8(1).ok(); // hasMenu = TRUE
-        let adjust_result = handle_adjust_window_rect(&mut HandlerContext::new(
-            &mut engine,
-            test_environment(),
-            &mut state,
-        ))
-        .expect("AdjustWindowRect handler")
-        .return_value;
-        assert_eq!(adjust_result, 1);
-        assert_eq!(
-            read_i32(&mut engine, RECT_BUF + 4).unwrap(),
-            -31,
-            "top - caption - menu"
-        );
+        for (has_menu, extended) in [(0, false), (1, false), (0, true), (1, true)] {
+            for (offset, value) in [(0, 10), (4, 20), (8, 110), (12, 220)] {
+                crate::user32::write_guest_i32(&mut engine, RECT_BUF + offset, value).unwrap();
+            }
+            engine.write_rcx(RECT_BUF).ok();
+            engine.write_rdx(0x00CF_0000).ok(); // WS_OVERLAPPEDWINDOW
+            engine.write_r8(has_menu).ok();
+            engine.write_r9(0).ok();
+            let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
+            let result = if extended {
+                super::handle_adjust_window_rect_ex(&mut ctx)
+            } else {
+                handle_adjust_window_rect(&mut ctx)
+            }
+            .expect("AdjustWindowRect handler")
+            .return_value;
+            assert_eq!(result, 1, "a valid rect returns TRUE");
+            for (offset, value) in [(0, 10), (4, 20), (8, 110), (12, 220)] {
+                assert_eq!(read_i32(&mut engine, RECT_BUF + offset).unwrap(), value);
+            }
+        }
     }
 
     /// RNotepad's WM_SIZE handler calls MoveWindow on its multiline EDIT; the
@@ -1496,7 +1369,7 @@ mod tests {
         let mut state = test_state();
         let wake_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&wake_flag);
-        state.present().wake = Some(Box::new(move || {
+        state.present().wake = Some(std::sync::Arc::new(move || {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }));
         let top = create_window_via_handler(&mut engine, &mut state, 0);
@@ -1505,8 +1378,8 @@ mod tests {
         // SWP_NOZORDER: the z-order stays out of it, geometry still applies.
         run_set_window_pos_at(&mut engine, &mut state, child, 0, (10, 20, 60, 20), 0x0004);
         assert_eq!(
-            state.window_state().host_geometry_request,
-            None,
+            state.window_state().host_geometry_requests,
+            [],
             "a child never moves a host window"
         );
 
@@ -1519,11 +1392,10 @@ mod tests {
             0x0004,
         );
         assert_eq!(
-            state.window_state().host_geometry_request,
-            Some((100, 120, 400, 300)),
+            state.window_state().host_geometry_requests,
+            [(top, (100, 120, 400, 300))],
             "a top-level geometry change is forwarded to the host window"
         );
-        assert_eq!(state.window_state().host_geometry_hwnd, Some(top));
         assert!(
             wake_flag.load(std::sync::atomic::Ordering::SeqCst),
             "a forwarded move wakes the host presenter"
@@ -1573,8 +1445,8 @@ mod tests {
             1
         );
         assert_eq!(
-            state.window_state().host_geometry_request,
-            None,
+            state.window_state().host_geometry_requests,
+            [],
             "a child never moves a host window"
         );
 
@@ -1583,20 +1455,19 @@ mod tests {
             1
         );
         assert_eq!(
-            state.window_state().host_geometry_request,
-            Some((100, 120, 400, 300)),
+            state.window_state().host_geometry_requests,
+            [(top, (100, 120, 400, 300))],
             "a top-level move is forwarded to the host window"
         );
-        assert_eq!(state.window_state().host_geometry_hwnd, Some(top));
 
         // The same rect again: no host move for an unchanged geometry. The
         // pending request is cleared first (the runtime consumes it), so an
         // unchanged call is observable as "no new request".
-        state.window_state().host_geometry_request = None;
+        state.window_state().host_geometry_requests.clear();
         run_move_window(&mut engine, &mut state, (top, 100, 120, 400, 300, 1));
         assert_eq!(
-            state.window_state().host_geometry_request,
-            None,
+            state.window_state().host_geometry_requests,
+            [],
             "an unchanged rect must not move the host window again"
         );
     }

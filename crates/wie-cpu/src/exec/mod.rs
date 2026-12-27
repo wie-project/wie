@@ -9,6 +9,7 @@
 //! and direct indexing of fixed-size buffers — clippy pedantic is not useful here.
 
 mod avx;
+mod avx_ext;
 mod cache;
 pub(crate) mod cas128;
 mod crypto;
@@ -907,6 +908,9 @@ fn execute_one(
                 return res;
             }
             if let Some(res) = avx::try_exec(mem, regs, instr) {
+                return res;
+            }
+            if let Some(res) = avx_ext::try_exec(mem, regs, instr) {
                 return res;
             }
             degrade_fallback(instr, other)

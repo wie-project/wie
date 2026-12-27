@@ -77,8 +77,8 @@ rust_2021_prelude_collisions = "deny"
 # `#![cfg_attr(not(test), deny(...))]` at the top of `wie-pe`,
 # `wie-winapi`, `wie-runtime` and `wie-cli`'s `lib.rs`.
 # `indexing_slicing` is denied the same way in `wie-pe` and `wie-cli`,
-# `as_conversions` in `wie-pe` only. CLAUDE.md's lint-policy section carries the
-# measured site counts per crate and names what is still convention.
+# `as_conversions` in `wie-pe` only. CLAUDE.md's lint-policy section names what is
+# still convention.
 [workspace.lints.clippy]
 # A `todo!()`/`unimplemented!()` that ships is a guest-reachable panic, and a
 # `dbg!()` left behind is an unrequested stderr write on the hot path.

@@ -92,6 +92,34 @@ pub enum PixelFormat {
     Bc1Rgba,
     Bc2Rgba,
     Bc3Rgba,
+    R8Snorm,
+    A8Unorm,
+    R16Unorm,
+    R16Snorm,
+    Rg8Unorm,
+    Rg8Snorm,
+    Rg8Uint,
+    Rg8Sint,
+    Bgr5a1Unorm,
+    Rg16Unorm,
+    Rg16Snorm,
+    Rg16Uint,
+    Rg16Sint,
+    Rgba8Snorm,
+    Rgba8Uint,
+    Rgba8Sint,
+    Rgb10a2Uint,
+    Rgb9e5Float,
+    Rgba16Unorm,
+    Rgba16Snorm,
+    Rgba16Uint,
+    Rgba16Sint,
+    Bc1RgbaSrgb,
+    Bc2RgbaSrgb,
+    Bc3RgbaSrgb,
+    Bc4RSnorm,
+    Bc5RgSnorm,
+    Bc6HUfloat,
 }
 
 impl PixelFormat {
@@ -134,6 +162,34 @@ impl PixelFormat {
             Self::Bc1Rgba => MTLPixelFormat::BC1_RGBA,
             Self::Bc2Rgba => MTLPixelFormat::BC2_RGBA,
             Self::Bc3Rgba => MTLPixelFormat::BC3_RGBA,
+            Self::R8Snorm => MTLPixelFormat::R8Snorm,
+            Self::A8Unorm => MTLPixelFormat::A8Unorm,
+            Self::R16Unorm => MTLPixelFormat::R16Unorm,
+            Self::R16Snorm => MTLPixelFormat::R16Snorm,
+            Self::Rg8Unorm => MTLPixelFormat::RG8Unorm,
+            Self::Rg8Snorm => MTLPixelFormat::RG8Snorm,
+            Self::Rg8Uint => MTLPixelFormat::RG8Uint,
+            Self::Rg8Sint => MTLPixelFormat::RG8Sint,
+            Self::Bgr5a1Unorm => MTLPixelFormat::BGR5A1Unorm,
+            Self::Rg16Unorm => MTLPixelFormat::RG16Unorm,
+            Self::Rg16Snorm => MTLPixelFormat::RG16Snorm,
+            Self::Rg16Uint => MTLPixelFormat::RG16Uint,
+            Self::Rg16Sint => MTLPixelFormat::RG16Sint,
+            Self::Rgba8Snorm => MTLPixelFormat::RGBA8Snorm,
+            Self::Rgba8Uint => MTLPixelFormat::RGBA8Uint,
+            Self::Rgba8Sint => MTLPixelFormat::RGBA8Sint,
+            Self::Rgb10a2Uint => MTLPixelFormat::RGB10A2Uint,
+            Self::Rgb9e5Float => MTLPixelFormat::RGB9E5Float,
+            Self::Rgba16Unorm => MTLPixelFormat::RGBA16Unorm,
+            Self::Rgba16Snorm => MTLPixelFormat::RGBA16Snorm,
+            Self::Rgba16Uint => MTLPixelFormat::RGBA16Uint,
+            Self::Rgba16Sint => MTLPixelFormat::RGBA16Sint,
+            Self::Bc1RgbaSrgb => MTLPixelFormat::BC1_RGBA_sRGB,
+            Self::Bc2RgbaSrgb => MTLPixelFormat::BC2_RGBA_sRGB,
+            Self::Bc3RgbaSrgb => MTLPixelFormat::BC3_RGBA_sRGB,
+            Self::Bc4RSnorm => MTLPixelFormat::BC4_RSnorm,
+            Self::Bc5RgSnorm => MTLPixelFormat::BC5_RGSnorm,
+            Self::Bc6HUfloat => MTLPixelFormat::BC6H_RGBUfloat,
         }
     }
 
@@ -166,6 +222,24 @@ impl PixelFormat {
     /// of the combined format does not address.
     pub fn bytes_per_pixel(self) -> Option<u32> {
         match self {
+            Self::R8Snorm | Self::A8Unorm => Some(1),
+            Self::R16Unorm
+            | Self::R16Snorm
+            | Self::Rg8Unorm
+            | Self::Rg8Snorm
+            | Self::Rg8Uint
+            | Self::Rg8Sint
+            | Self::Bgr5a1Unorm => Some(2),
+            Self::Rg16Unorm
+            | Self::Rg16Snorm
+            | Self::Rg16Uint
+            | Self::Rg16Sint
+            | Self::Rgba8Snorm
+            | Self::Rgba8Uint
+            | Self::Rgba8Sint
+            | Self::Rgb10a2Uint
+            | Self::Rgb9e5Float => Some(4),
+            Self::Rgba16Unorm | Self::Rgba16Snorm | Self::Rgba16Uint | Self::Rgba16Sint => Some(8),
             Self::Bgra8Unorm
             | Self::Rgba8Unorm
             | Self::Rgba8UnormSrgb
@@ -184,6 +258,12 @@ impl PixelFormat {
             Self::Depth16Unorm => Some(2),
             Self::R8Unorm | Self::R8Uint | Self::R8Sint | Self::Stencil8 => Some(1),
             Self::Bc1Rgba
+            | Self::Bc1RgbaSrgb
+            | Self::Bc2RgbaSrgb
+            | Self::Bc3RgbaSrgb
+            | Self::Bc4RSnorm
+            | Self::Bc5RgSnorm
+            | Self::Bc6HUfloat
             | Self::Bc2Rgba
             | Self::Bc3Rgba
             | Self::Bc4RUnorm
@@ -197,7 +277,8 @@ impl PixelFormat {
     /// Bytes in one compressed block, `None` for an uncompressed format.
     pub fn bytes_per_block(self) -> Option<u32> {
         match self {
-            Self::Bc1Rgba | Self::Bc4RUnorm => Some(8),
+            Self::Bc1Rgba | Self::Bc1RgbaSrgb | Self::Bc4RUnorm | Self::Bc4RSnorm => Some(8),
+            Self::Bc2RgbaSrgb | Self::Bc3RgbaSrgb | Self::Bc5RgSnorm | Self::Bc6HUfloat => Some(16),
             Self::Bc2Rgba
             | Self::Bc3Rgba
             | Self::Bc5RgUnorm
@@ -215,6 +296,12 @@ impl PixelFormat {
     pub fn block_dimensions(self) -> Option<(u32, u32)> {
         match self {
             Self::Bc1Rgba
+            | Self::Bc1RgbaSrgb
+            | Self::Bc2RgbaSrgb
+            | Self::Bc3RgbaSrgb
+            | Self::Bc4RSnorm
+            | Self::Bc5RgSnorm
+            | Self::Bc6HUfloat
             | Self::Bc2Rgba
             | Self::Bc3Rgba
             | Self::Bc4RUnorm

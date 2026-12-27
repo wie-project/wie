@@ -59,7 +59,7 @@ mod fusion;
 mod mscoree;
 mod runner;
 #[cfg(test)]
-mod synthetic;
+pub(crate) mod synthetic;
 #[cfg(test)]
 mod tests;
 
