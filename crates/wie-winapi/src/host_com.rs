@@ -176,6 +176,15 @@ pub(crate) fn query_interface(table: &[([u8; 16], u8)], iid: &[u8; 16]) -> Optio
         .map(|(_, slot)| *slot)
 }
 
+/// The guest memory form of a GUID whose last eight bytes are `tail`.
+pub(crate) const fn guid(data1: u32, data2: u16, data3: u16, tail: u64) -> [u8; 16] {
+    let [a, b, c, d] = data1.to_le_bytes();
+    let [e, f] = data2.to_le_bytes();
+    let [g, h] = data3.to_le_bytes();
+    let [i, j, k, l, m, n, o, p] = tail.to_be_bytes();
+    [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p]
+}
+
 /// Standard `IID_IUnknown` = `{00000000-0000-0000-C000-000000000046}`.
 pub(crate) const IID_IUNKNOWN: [u8; 16] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,

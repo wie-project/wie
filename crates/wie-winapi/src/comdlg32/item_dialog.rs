@@ -18,7 +18,9 @@ use super::file::{apply_default_extension, guest_paths_for_pick, parse_ofn_filte
 use crate::fake_va::EXT_COM_COMDLG_BASE;
 use crate::guest_memory::{read_bytes, read_u64, write_u32, write_u64};
 use crate::guest_string::read_utf16_lossy;
-use crate::host_com::{IID_ICLASSFACTORY, IID_IUNKNOWN, alloc_ext_com_object, parse_com_slot};
+use crate::host_com::{
+    IID_ICLASSFACTORY, IID_IUNKNOWN, alloc_ext_com_object, guid, parse_com_slot,
+};
 use crate::state::{FileDialogRequest, GuestCallbackRequest, OuterReturn, PendingNativeFileDialog};
 use crate::user32::dialog::{ModalFrame, ModalResult, NativePanelCtx, NativePanelKind};
 use crate::{HandlerContext, WinApiControlSignal, WinApiHandlerResult, WinApiState};
@@ -55,15 +57,6 @@ const IFACE_FACTORY: u16 = EXT_COM_COMDLG_BASE;
 const IFACE_DIALOG: u16 = EXT_COM_COMDLG_BASE + 1;
 const IFACE_ITEM: u16 = EXT_COM_COMDLG_BASE + 2;
 const IFACE_ITEM_ARRAY: u16 = EXT_COM_COMDLG_BASE + 3;
-
-/// The guest memory form of a GUID whose last eight bytes are `tail`.
-const fn guid(data1: u32, data2: u16, data3: u16, tail: u64) -> [u8; 16] {
-    let [a, b, c, d] = data1.to_le_bytes();
-    let [e, f] = data2.to_le_bytes();
-    let [g, h] = data3.to_le_bytes();
-    let [i, j, k, l, m, n, o, p] = tail.to_be_bytes();
-    [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p]
-}
 
 const CLSID_FILE_OPEN_DIALOG: [u8; 16] = guid(0xDC1C_5A9C, 0xE88A, 0x4DDE, 0xA5A1_60F8_2A20_AEF7);
 const CLSID_FILE_SAVE_DIALOG: [u8; 16] = guid(0xC0B4_E2F3, 0xBA21, 0x4773, 0x8DBA_335E_C946_EB8B);
