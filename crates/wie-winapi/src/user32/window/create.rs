@@ -215,6 +215,7 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
     if let Some(window) = find_window_mut(state, hwnd) {
         window.client_rect = (0, 0, width, height);
     }
+    super::pos::start_maximized(state, hwnd);
 
     // If there is a window procedure, send WM_NCCREATE via guest callback. The
     // follow-up WM_CREATE is chained by the runtime once WM_NCCREATE returns
