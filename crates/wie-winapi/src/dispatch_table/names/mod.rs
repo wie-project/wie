@@ -548,7 +548,11 @@ pub(crate) fn builtin_export_names(library: &str) -> Vec<&'static str> {
                 .iter()
                 .map(|(name, _)| *name),
         ),
-        "opengl32.dll" => names.extend_from_slice(crate::opengl32::OPENGL32_EXPORT_NAMES),
+        "opengl32.dll" => {
+            names.extend_from_slice(crate::opengl32::OPENGL32_EXPORT_NAMES);
+            let new = crate::gl::DISPATCH.iter().map(|(name, _)| *name);
+            names.extend(new.filter(|name| !crate::opengl32::is_legacy(name)));
+        }
         _ => {}
     }
     if crate::winrt::is_winrt_library(lower) {
