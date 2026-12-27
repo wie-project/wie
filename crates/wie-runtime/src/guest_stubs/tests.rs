@@ -270,6 +270,9 @@ fn metrics_table_matches_known_sm() {
     assert_eq!(&page[0..4], &1920_u32.to_le_bytes());
     // SM_CYSCREEN = 1 → default height
     assert_eq!(&page[4..8], &1080_u32.to_le_bytes());
+    // SM_CXICON and SM_CXVIRTUALSCREEN, which a table of its own once lacked.
+    assert_eq!(&page[11 * 4..12 * 4], &32_u32.to_le_bytes());
+    assert_eq!(&page[78 * 4..79 * 4], &1920_u32.to_le_bytes());
     // Non-default metrics flow through: a 1728×1117 monitor is reported as-is.
     let page = build_stub_data_page(wie_winapi::port::DisplayMetrics::new(1728, 1117));
     assert_eq!(&page[0..4], &1728_u32.to_le_bytes());
