@@ -537,6 +537,8 @@ pub struct DisplayMetrics {
     /// `(left, top, right, bottom)` of the part of the monitor that a maximized
     /// window covers: all of it but the host's menu bar and Dock.
     pub work_area: (i32, i32, i32, i32),
+    /// The displays next to the primary one, in [`crate::monitors`].
+    pub others: [Option<crate::monitors::Monitor>; crate::monitors::MAX_OTHERS],
 }
 
 impl DisplayMetrics {
@@ -550,6 +552,7 @@ impl DisplayMetrics {
             width,
             height,
             work_area: (0, 0, width, height),
+            others: [None; crate::monitors::MAX_OTHERS],
         }
     }
 
@@ -1481,9 +1484,16 @@ impl WinApiState {
         self.file_io.stdin_mode = mode;
     }
 
+    /// The guest-visible displays.
+    #[must_use]
+    pub fn display_metrics(&self) -> DisplayMetrics {
+        self.display
+    }
+
     /// Replace the guest-visible display geometry (logical points on Retina).
     pub fn set_display_metrics(&mut self, metrics: DisplayMetrics) {
         self.display = metrics;
+        crate::monitors::note_display_change();
     }
 
     /// Install the main module's parsed resource tables.

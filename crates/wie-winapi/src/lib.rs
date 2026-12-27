@@ -108,6 +108,7 @@ pub mod lock_order;
 pub mod mapi32;
 pub mod mf;
 pub mod mingw_dispatch;
+mod monitors;
 pub mod msimg32;
 pub mod msvc_eh;
 pub mod netapi32;
