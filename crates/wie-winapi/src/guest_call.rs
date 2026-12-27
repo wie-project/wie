@@ -63,7 +63,7 @@ use anyhow::{Context as _, Result};
 use foldhash::HashMap;
 use wie_cpu::CpuEngine;
 
-use crate::guest_memory::read_u64;
+use crate::guest_memory::{read_u64, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 /// Distance below the guest `RSP` at handler entry where a call frame is
@@ -138,6 +138,17 @@ pub(crate) enum Step {
         /// What a failing `HRESULT` return means for the rest of the script.
         check: Check,
     },
+    /// Enter an exported function. The fifth and sixth argument are the first
+    /// two words of the scratch block, which a [`Step::Host`] writes; the callee
+    /// may change them.
+    Function {
+        /// The function's guest VA.
+        address: u64,
+        /// `RCX`, `RDX`, `R8`, `R9`.
+        args: [Arg; 4],
+        /// Scratch offset that takes the return value.
+        result: Option<u64>,
+    },
     /// Run host code between two calls: the pixel copy into a locked bitmap, or
     /// a validation that decides whether the next call should happen at all.
     ///
@@ -197,6 +208,8 @@ struct SequenceState {
     awaiting: bool,
     /// The check that applies to that call.
     check: Check,
+    /// Scratch offset that takes that call's return value.
+    result: Option<u64>,
 }
 
 impl SequenceState {
@@ -322,6 +335,7 @@ pub(crate) fn open(ctx: &mut HandlerContext<'_>, seeds: Seeds) -> Result<CallFra
         index: 0,
         awaiting: false,
         check: Check::Ignore,
+        result: None,
     };
     let frame = state.view();
     ctx.state.guest_calls.put(tid, state);
@@ -356,6 +370,10 @@ pub(crate) fn drive(ctx: &mut HandlerContext<'_>, script: &[Step]) -> Result<Out
             .read_rax()
             .context("read RAX from a guest call")?;
         state.awaiting = false;
+        if let Some(offset) = state.result.take() {
+            write_u64(ctx.engine, state.scratch.saturating_add(offset), value)
+                .context("keep a guest call's return value")?;
+        }
         if state.check == Check::Hresult
             && let Some(code) = failed_hresult(value)
         {
@@ -378,16 +396,29 @@ pub(crate) fn drive(ctx: &mut HandlerContext<'_>, script: &[Step]) -> Result<Out
                     }
                 }
             }
-            Step::Call {
-                object,
-                slot,
-                args,
-                check,
-            } => {
-                let callee = enter(ctx.engine, &state, object, slot, args)?;
+            Step::Call { args, .. } | Step::Function { args, .. } => {
+                let callee = match *step {
+                    Step::Call {
+                        object,
+                        slot,
+                        check,
+                        ..
+                    } => {
+                        state.check = check;
+                        resolve(ctx.engine, state.scratch, object, slot)?
+                    }
+                    Step::Function {
+                        address, result, ..
+                    } => {
+                        state.check = Check::Ignore;
+                        state.result = result;
+                        address
+                    }
+                    Step::Host(_) => anyhow::bail!("a host step enters no guest code"),
+                };
+                enter(ctx.engine, &state, callee, args)?;
                 state.index = state.index.saturating_add(1);
                 state.awaiting = true;
-                state.check = check;
                 ctx.state.guest_calls.put(tid, state);
                 return Ok(Outcome::Pending(WinApiHandlerResult {
                     return_address: callee,
@@ -417,16 +448,13 @@ fn close(
     Ok(failed)
 }
 
-/// Point the engine at the `slot` of the object in scratch `object`, returning
-/// the callee's resolved address.
+/// Point the engine at `callee`, on the private frame.
 fn enter(
     engine: &mut dyn CpuEngine,
     state: &SequenceState,
-    object: u64,
-    slot: u64,
+    callee: u64,
     args: [Arg; 4],
-) -> Result<u64> {
-    let callee = resolve(engine, state.scratch, object, slot)?;
+) -> Result<()> {
     let mut values = [0_u64; 4];
     for (slot, arg) in values.iter_mut().zip(args) {
         *slot = resolve_arg(engine, state.scratch, arg)?;
@@ -449,8 +477,7 @@ fn enter(
     engine
         .write_r9(values[3])
         .context("set guest call argument 3")?;
-    engine.write_rip(callee).context("enter the guest call")?;
-    Ok(callee)
+    engine.write_rip(callee).context("enter the guest call")
 }
 
 /// The guest VA of the `slot`-th vtable entry of the object in scratch `object`.
@@ -489,7 +516,6 @@ mod tests {
     //! checked `HRESULT` stopping a sequence before its remaining steps.
 
     use super::*;
-    use crate::guest_memory::write_u64;
     use crate::test_support::{test_engine, test_environment, test_state};
     use wie_cpu::IcedCpu;
 
