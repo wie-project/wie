@@ -444,6 +444,10 @@ impl TextureUsage {
     /// Usable as the source of a pixel-format view.
     pub const PIXEL_FORMAT_VIEW: Self = Self(0x0010);
 
+    /// Atomic operations from a shader, on a 32-bit integer format. Left out
+    /// before macOS 14, which does not know it.
+    pub const SHADER_ATOMIC: Self = Self(0x0020);
+
     /// Whether every bit of `other` is present in `self`.
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -466,7 +470,11 @@ impl TextureUsage {
 
     /// The matching Metal bit set.
     pub(crate) fn to_mtl(self) -> MTLTextureUsage {
-        MTLTextureUsage::from_bits_truncate(usize::from(self.0))
+        let mut usage = MTLTextureUsage::from_bits_truncate(usize::from(self.0));
+        if !objc2::available!(macos = 14.0) {
+            usage.remove(MTLTextureUsage::ShaderAtomic);
+        }
+        usage
     }
 }
 
@@ -946,6 +954,12 @@ impl Texture {
         &self.raw
     }
 
+    /// The 8 bytes that stand for this texture in an argument buffer. The
+    /// encoder must also be told of it: [`crate::render::RenderEncoder::use_texture`].
+    pub fn gpu_resource_id(&self) -> u64 {
+        self.raw.gpuResourceID().to_raw()
+    }
+
     /// Width in pixels of mip level 0.
     pub fn width(&self) -> u32 {
         self.width
@@ -1119,6 +1133,11 @@ impl Texture {
         if texture_type.is_multisample() != (self.sample_count > 1) {
             return Err(Error::InvalidArgument(
                 "texture view type does not match the texture's sample count",
+            ));
+        }
+        if (texture_type == TextureType::D3) != (self.texture_type == TextureType::D3) {
+            return Err(Error::InvalidArgument(
+                "only a 3D view can be made of a 3D texture, and of no other",
             ));
         }
         let levels = mip_range.end - mip_range.start;

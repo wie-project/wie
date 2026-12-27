@@ -1180,12 +1180,6 @@ impl RenderPipelineDescriptor {
             }
         }
 
-        if self.color_attachments.is_empty() && self.depth_format.is_none() {
-            return Err(Error::InvalidArgument(
-                "pipeline needs a colour or depth attachment",
-            ));
-        }
-
         for (index, (attachment_index, attachment)) in self.color_attachments.iter().enumerate() {
             if *attachment_index >= MAX_COLOR_ATTACHMENTS {
                 return Err(Error::InvalidArgument(
@@ -1566,9 +1560,8 @@ fragment float4 flat_fragment() {
             RenderPipelineDescriptor::new(library.function("vertex_entry").expect("vertex"));
         assert_eq!(
             no_attachments.validate(),
-            Err(Error::InvalidArgument(
-                "pipeline needs a colour or depth attachment"
-            ))
+            Ok(()),
+            "its shaders may write to buffers"
         );
     }
 
