@@ -80,19 +80,24 @@ fn build_uuid() -> Option<[u8; 16]> {
 }
 
 fn cpu_family() -> u32 {
-    let mut family = 0_u32;
+    sysctl(c"hw.cpufamily")
+}
+
+/// A 32-bit number of the system, 0 when it has none by that name.
+fn sysctl(name: &std::ffi::CStr) -> u32 {
+    let mut value = 0_u32;
     let mut len = size_of::<u32>();
-    // SAFETY: the name is NUL-terminated and `len` is the size of `family`.
+    // SAFETY: the name is NUL-terminated and `len` is the size of `value`.
     let _status = unsafe {
         libc::sysctlbyname(
-            c"hw.cpufamily".as_ptr(),
-            (&raw mut family).cast(),
+            name.as_ptr(),
+            (&raw mut value).cast(),
             &raw mut len,
             std::ptr::null_mut(),
             0,
         )
     };
-    family
+    value
 }
 
 fn hash(bytes: &[u8]) -> u64 {
@@ -402,7 +407,8 @@ mod tests {
     fn this_build_has_an_identity() {
         let this = Writer::this().expect("a linked executable has a UUID");
         assert_ne!(this.build, [0; 16]);
-        assert_ne!(this.cpu, 0);
+        // A virtual Mac, such as a CI runner, may report no CPU family.
+        assert!(this.cpu != 0 || sysctl(c"kern.hv_vmm_present") != 0);
         assert_eq!(Writer::this(), Some(this));
     }
 }
