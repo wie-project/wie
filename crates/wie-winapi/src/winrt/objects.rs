@@ -14,15 +14,17 @@ use anyhow::Result;
 use crate::guest_memory::{write_bytes, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
 
-use super::async_op;
 use super::registry::StaticsOp;
-use super::services::{self, arg, write_bool_out, write_u32_out, write_u64_out};
+use super::services::{
+    self, action_result_at, arg, operation_result_at, write_bool_out, write_u32_out, write_u64_out,
+};
 use super::{
-    E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IFACE_APPLICATION_VIEW, IFACE_CORE_WINDOW,
-    IFACE_DISPATCHER_QUEUE, IFACE_DISPATCHER_QUEUE_CONTROLLER, IFACE_DISPLAY_INFORMATION,
-    IFACE_GAMEPAD, IFACE_GEOGRAPHIC_REGION, IFACE_INSPECTABLE, IFACE_LANGUAGE, IFACE_NAMED,
-    IFACE_UI_SETTINGS, IFACE_UI_SETTINGS2, IFACE_UI_SETTINGS3, Payload, S_OK, alloc_object,
-    inspectable_slot, write_hstring_out,
+    E_NO_PACKAGE, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IFACE_APPLICATION_VIEW,
+    IFACE_CONNECTION_PROFILE, IFACE_CORE_WINDOW, IFACE_DISPATCHER_QUEUE,
+    IFACE_DISPATCHER_QUEUE_CONTROLLER, IFACE_DISPLAY_INFORMATION, IFACE_GAMEPAD,
+    IFACE_GEOGRAPHIC_REGION, IFACE_HOST_NAME, IFACE_LANGUAGE, IFACE_UI_SETTINGS,
+    IFACE_UI_SETTINGS2, IFACE_UI_SETTINGS3, Payload, S_OK, Value, alloc_object, inspectable_slot,
+    write_hstring_out,
 };
 
 /// Length of a `GamepadReading` as the guest sees it: `timestamp` (`u64`),
@@ -44,7 +46,8 @@ pub(crate) fn dispatch_object_slot(
         return Ok(result);
     }
     match iface {
-        IFACE_NAMED => dispatch_named(ctx, slot),
+        IFACE_HOST_NAME => dispatch_host_name(ctx, slot),
+        IFACE_CONNECTION_PROFILE => dispatch_connection_profile(ctx, slot),
         IFACE_GAMEPAD => dispatch_gamepad(ctx, slot),
         IFACE_LANGUAGE => dispatch_language(ctx, slot),
         IFACE_GEOGRAPHIC_REGION => dispatch_region(ctx, slot),
@@ -65,24 +68,83 @@ pub(crate) fn dispatch_object_slot(
     }
 }
 
-// ── Named ──────────────────────────────────────────────────────────────
+// ── Networking ─────────────────────────────────────────────────────────
 
-/// `IFACE_NAMED`: 6 `get_Name`, 7 `get_Id` — both the object's single name.
-pub(crate) fn dispatch_named(
+/// `IHostName`: 6 `get_IPInformation`, 7 `get_RawName`, 8 `get_DisplayName`,
+/// 9 `get_CanonicalName`, 10 `get_Type`, 11 `IsEqual`.
+fn dispatch_host_name(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
+    let this = ctx.engine.read_rcx()?;
+    let Some(Payload::HostName(name)) = ctx.state.winrt().payload(this) else {
+        return ctx.finish(E_NOINTERFACE);
+    };
+    let name = name.clone();
+    match slot {
+        6 => {
+            let out = arg(ctx, 1)?;
+            write_u64_out(ctx, out, 0)
+        }
+        7..=9 => {
+            let out = arg(ctx, 1)?;
+            let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, &name)?;
+            ctx.finish(code)
+        }
+        // 10: get_Type — 0 DomainName, 1 Ipv4, 2 Ipv6.
+        10 => {
+            let out = arg(ctx, 1)?;
+            let kind = if name.parse::<std::net::Ipv4Addr>().is_ok() {
+                1
+            } else if name.parse::<std::net::Ipv6Addr>().is_ok() {
+                2
+            } else {
+                0
+            };
+            write_u32_out(ctx, out, kind)
+        }
+        // 11: IsEqual(IHostName *other, BOOLEAN *out).
+        11 => {
+            let other = arg(ctx, 1)?;
+            let out = arg(ctx, 2)?;
+            let same = match ctx.state.winrt().payload(other) {
+                Some(Payload::HostName(other_name)) => other_name.eq_ignore_ascii_case(&name),
+                _ => false,
+            };
+            write_bool_out(ctx, out, same)
+        }
+        _ => ctx.finish(E_NOTIMPL),
+    }
+}
+
+/// `IConnectionProfile`: 6 `get_ProfileName`, 7 `GetNetworkConnectivityLevel`,
+/// 8 `GetNetworkNames`.
+fn dispatch_connection_profile(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
 ) -> Result<WinApiHandlerResult> {
-    let this = ctx.engine.read_rcx()?;
-    let Some(Payload::Named(name)) = ctx.state.winrt().payload(this) else {
-        return ctx.finish(E_NOINTERFACE);
-    };
-    if slot > 7 {
-        return ctx.finish(E_NOTIMPL);
-    }
-    let text = name.clone();
     let out = arg(ctx, 1)?;
-    let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, &text)?;
-    ctx.finish(code)
+    match slot {
+        6 => {
+            let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, "WIE Network")?;
+            ctx.finish(code)
+        }
+        // NetworkConnectivityLevel::InternetAccess = 3.
+        7 => write_u32_out(ctx, out, 3),
+        8 => {
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let vector = services::vector_object(
+                &mut *ctx.engine,
+                ctx.state,
+                vec![Value::Str("WIE Network".to_owned())],
+            )?;
+            if vector == 0 {
+                return ctx.finish(E_OUTOFMEMORY);
+            }
+            write_u64(&mut *ctx.engine, out, vector)?;
+            ctx.finish(S_OK)
+        }
+        _ => ctx.finish(E_NOTIMPL),
+    }
 }
 
 // ── Gamepad ────────────────────────────────────────────────────────────
@@ -376,19 +438,7 @@ fn dispatch_dispatcher_controller(
         }
         7 => {
             let out = arg(ctx, 1)?;
-            if out == 0 {
-                return ctx.finish(E_POINTER);
-            }
-            let op = async_op::completed_action(
-                &mut *ctx.engine,
-                ctx.state,
-                "Windows.Foundation.IAsyncAction",
-            )?;
-            if op == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            write_u64(&mut *ctx.engine, out, op)?;
-            ctx.finish(S_OK)
+            action_result_at(ctx, out, Ok(()))
         }
         _ => ctx.finish(E_NOTIMPL),
     }
@@ -534,8 +584,8 @@ fn dispatch_application_view(
 
 // ── Singleton statics ──────────────────────────────────────────────────
 
-/// `CoreWindow.GetForCurrentThread`, `CoreApplication.Current`,
-/// `ApplicationView.GetForCurrentView`, `DisplayInformation.GetForCurrentView`.
+/// `CoreWindow.GetForCurrentThread`, `ApplicationView.GetForCurrentView`,
+/// `DisplayInformation.GetForCurrentView`.
 pub(crate) fn dispatch_singleton_statics(
     ctx: &mut HandlerContext<'_>,
     op: StaticsOp,
@@ -549,11 +599,6 @@ pub(crate) fn dispatch_singleton_statics(
             IFACE_CORE_WINDOW,
             "Windows.UI.Core.CoreWindow",
             Payload::CoreWindow,
-        ),
-        StaticsOp::CoreApplicationCurrent => (
-            IFACE_INSPECTABLE,
-            "Windows.ApplicationModel.Core.CoreApplication",
-            Payload::Inspectable,
         ),
         StaticsOp::ApplicationViewCurrent => (
             IFACE_APPLICATION_VIEW,
@@ -607,12 +652,36 @@ pub(crate) fn dispatch_service_statics(
             write_u64(&mut *ctx.engine, out, object)?;
             ctx.finish(S_OK)
         }
-        StaticsOp::HomeGeographicRegion => named_statics(
-            ctx,
-            IFACE_GEOGRAPHIC_REGION,
-            "Windows.Globalization.GeographicRegion",
-            Payload::Region("US".to_owned()),
-        ),
+        StaticsOp::CoreApplicationId => {
+            let out = arg(ctx, 1)?;
+            let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, "WIE")?;
+            ctx.finish(code)
+        }
+        StaticsOp::CreateRegion => {
+            let code_arg = arg(ctx, 1)?;
+            let code = crate::winrt::read_hstring(&mut *ctx.engine, code_arg)?;
+            let code = if code.is_empty() {
+                "US".to_owned()
+            } else {
+                code
+            };
+            let out = arg(ctx, 2)?;
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let object = alloc_object(
+                &mut *ctx.engine,
+                ctx.state,
+                IFACE_GEOGRAPHIC_REGION,
+                "Windows.Globalization.GeographicRegion",
+                Payload::Region(code),
+            )?;
+            if object == 0 {
+                return ctx.finish(E_OUTOFMEMORY);
+            }
+            write_u64(&mut *ctx.engine, out, object)?;
+            ctx.finish(S_OK)
+        }
         StaticsOp::PrimaryLanguage => {
             let out = arg(ctx, 1)?;
             let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, "en-US")?;
@@ -633,11 +702,8 @@ pub(crate) fn dispatch_service_statics(
             if pad == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
             }
-            let vector = services::vector_object(
-                &mut *ctx.engine,
-                ctx.state,
-                vec![super::Value::Object(pad)],
-            )?;
+            let vector =
+                services::vector_object(&mut *ctx.engine, ctx.state, vec![Value::Object(pad)])?;
             if vector == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
             }
@@ -649,21 +715,8 @@ pub(crate) fn dispatch_service_statics(
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
-            let voice = alloc_object(
-                &mut *ctx.engine,
-                ctx.state,
-                IFACE_NAMED,
-                "Windows.Media.SpeechSynthesis.VoiceInformation",
-                Payload::Named("WIE Speech Voice".to_owned()),
-            )?;
-            if voice == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            let vector = services::vector_object(
-                &mut *ctx.engine,
-                ctx.state,
-                vec![super::Value::Object(voice)],
-            )?;
+            // No speech synthesis voices are installed on this host.
+            let vector = services::vector_object(&mut *ctx.engine, ctx.state, Vec::new())?;
             if vector == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
             }
@@ -682,12 +735,12 @@ pub(crate) fn dispatch_service_statics(
         }
         StaticsOp::InternetConnectionProfile => named_statics(
             ctx,
-            IFACE_NAMED,
+            IFACE_CONNECTION_PROFILE,
             "Windows.Networking.Connectivity.ConnectionProfile",
-            Payload::Named("WIE Network".to_owned()),
+            Payload::ConnectionProfile,
         ),
-        StaticsOp::DeviceFindAll => {
-            let out = arg(ctx, 2)?;
+        StaticsOp::DeviceFindAll(out_index) => {
+            let out = arg(ctx, out_index)?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
@@ -695,135 +748,84 @@ pub(crate) fn dispatch_service_statics(
             if vector == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
             }
-            let op = async_op::completed_operation(
-                &mut *ctx.engine,
-                ctx.state,
-                "Windows.Foundation.IAsyncOperation`1",
-                super::Value::Object(vector),
-            )?;
-            if op == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            write_u64(&mut *ctx.engine, out, op)?;
-            ctx.finish(S_OK)
+            operation_result_at(ctx, out, Ok(Value::Object(vector)))
         }
         StaticsOp::BluetoothDefault => {
             let out = arg(ctx, 1)?;
-            if out == 0 {
-                return ctx.finish(E_POINTER);
-            }
-            let adapter = alloc_object(
-                &mut *ctx.engine,
-                ctx.state,
-                IFACE_NAMED,
-                "Windows.Devices.Bluetooth.BluetoothAdapter",
-                Payload::Named("WIE Bluetooth Adapter".to_owned()),
-            )?;
-            if adapter == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            let op = async_op::completed_operation(
-                &mut *ctx.engine,
-                ctx.state,
-                "Windows.Foundation.IAsyncOperation`1",
-                super::Value::Object(adapter),
-            )?;
-            if op == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            write_u64(&mut *ctx.engine, out, op)?;
-            ctx.finish(S_OK)
+            // Null: this host has no Bluetooth radio.
+            operation_result_at(ctx, out, Ok(Value::Object(0)))
         }
-        StaticsOp::AccelerometerDefault => named_statics(
-            ctx,
-            IFACE_INSPECTABLE,
-            "Windows.Devices.Sensors.Accelerometer",
-            Payload::Inspectable,
-        ),
+        StaticsOp::AccelerometerDefault => {
+            let out = arg(ctx, 1)?;
+            // Null: this host has no accelerometer.
+            write_u64_out(ctx, out, 0)
+        }
         StaticsOp::GeolocationAccess => {
             let out = arg(ctx, 1)?;
-            if out == 0 {
-                return ctx.finish(E_POINTER);
-            }
-            // `GeolocationAccessStatus::Denied` — a headless host has no
+            // `GeolocationAccessStatus::Denied` (2) — a headless host has no
             // location, and reporting Allowed would make a guest wait for a
             // position that never arrives.
-            let op = async_op::completed_operation(
-                &mut *ctx.engine,
-                ctx.state,
-                "Windows.Foundation.IAsyncOperation`1",
-                super::Value::U32(1),
-            )?;
-            if op == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            write_u64(&mut *ctx.engine, out, op)?;
-            ctx.finish(S_OK)
+            operation_result_at(ctx, out, Ok(Value::U32(2)))
         }
-        StaticsOp::SystemIdForPublisher => named_statics(
-            ctx,
-            IFACE_INSPECTABLE,
-            "Windows.System.Profile.SystemIdentificationInfo",
-            Payload::Inspectable,
-        ),
         StaticsOp::LaunchUri => {
             let out = arg(ctx, 2)?;
-            if out == 0 {
-                return ctx.finish(E_POINTER);
-            }
             // Launching a URI out of the emulator is not something WIE does, so
             // the operation completes FALSE: a caller reports "not handled"
             // instead of a phantom success.
-            let op = async_op::completed_operation(
-                &mut *ctx.engine,
-                ctx.state,
-                "Windows.Foundation.IAsyncOperation`1",
-                super::Value::Bool(false),
-            )?;
-            if op == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            write_u64(&mut *ctx.engine, out, op)?;
-            ctx.finish(S_OK)
+            operation_result_at(ctx, out, Ok(Value::Bool(false)))
         }
         StaticsOp::Unsupported => {
             let out = arg(ctx, 1)?;
             write_bool_out(ctx, out, false)
         }
         StaticsOp::ColorBlack => {
-            let out = arg(ctx, 4)?;
-            write_u32_out(ctx, out, 0xFF00_0000)
+            let out = arg(ctx, 1)?;
+            write_u32_out(ctx, out, u32::from_le_bytes([0xFF, 0x00, 0x00, 0x00]))
         }
-        StaticsOp::PackageCurrent => named_statics(
-            ctx,
-            IFACE_NAMED,
-            "Windows.ApplicationModel.Package",
-            Payload::Named("WIE.App".to_owned()),
-        ),
+        StaticsOp::ColorFromArgb => {
+            let a = arg(ctx, 1)? as u8;
+            let r = arg(ctx, 2)? as u8;
+            let g = arg(ctx, 3)? as u8;
+            let b = arg(ctx, 4)? as u8;
+            let out = arg(ctx, 5)?;
+            write_u32_out(ctx, out, u32::from_le_bytes([a, r, g, b]))
+        }
+        StaticsOp::EventAdd => {
+            let token_out = arg(ctx, 2)?;
+            write_u64_out(ctx, token_out, 0)
+        }
+        StaticsOp::EventRemove => ctx.finish(S_OK),
+        StaticsOp::PackageCurrent => {
+            let out = arg(ctx, 1)?;
+            if out != 0 {
+                write_u64(&mut *ctx.engine, out, 0)?;
+            }
+            ctx.finish(E_NO_PACKAGE)
+        }
         StaticsOp::HostNameFromString => {
-            let out_arg = arg(ctx, 1)?;
-            let tag = crate::winrt::read_hstring(&mut *ctx.engine, out_arg)?;
+            let name_arg = arg(ctx, 1)?;
+            let tag = crate::winrt::read_hstring(&mut *ctx.engine, name_arg)?;
             let name = if tag.is_empty() {
                 "localhost".to_owned()
             } else {
                 tag
             };
-            named_statics(
-                ctx,
-                IFACE_NAMED,
+            let out = arg(ctx, 2)?;
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let object = alloc_object(
+                &mut *ctx.engine,
+                ctx.state,
+                IFACE_HOST_NAME,
                 "Windows.Networking.HostName",
-                Payload::Named(name),
-            )
-        }
-        StaticsOp::JsonParse => {
-            let out_arg = arg(ctx, 1)?;
-            let parsed = crate::winrt::read_hstring(&mut *ctx.engine, out_arg)?;
-            named_statics(
-                ctx,
-                IFACE_NAMED,
-                "Windows.Data.Json.JsonValue",
-                Payload::Named(parsed),
-            )
+                Payload::HostName(name),
+            )?;
+            if object == 0 {
+                return ctx.finish(E_OUTOFMEMORY);
+            }
+            write_u64(&mut *ctx.engine, out, object)?;
+            ctx.finish(S_OK)
         }
         // The statics that reach this function are exactly the ones above.
         _ => ctx.finish(E_NOTIMPL),

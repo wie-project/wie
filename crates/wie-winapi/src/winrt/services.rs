@@ -23,30 +23,28 @@
 
 use anyhow::Result;
 
-use crate::guest_memory::{write_u32, write_u64};
+use crate::guest_memory::{read_bytes, write_u32, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
 
-use super::async_op;
+use super::async_op::{self, AsyncOp};
 use super::objects;
 use super::registry::{ClassKind, ClassSpec, StaticsOp};
+use super::storage::{self, AppFolder};
 use super::{
     E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IFACE_APPLICATION_DATA,
-    IFACE_APPLICATION_VIEW, IFACE_BUFFER, IFACE_CORE_WINDOW, IFACE_DISPATCHER_QUEUE,
+    IFACE_APPLICATION_VIEW, IFACE_ASYNC_ACTION, IFACE_ASYNC_OPERATION, IFACE_BUFFER,
+    IFACE_CONNECTION_PROFILE, IFACE_CORE_WINDOW, IFACE_DEPENDENCY_OBJECT, IFACE_DISPATCHER_QUEUE,
     IFACE_DISPATCHER_QUEUE_CONTROLLER, IFACE_DISPLAY_INFORMATION, IFACE_GAMEPAD,
-    IFACE_GEOGRAPHIC_REGION, IFACE_INSPECTABLE, IFACE_LANGUAGE, IFACE_MEMORY_BUFFER, IFACE_NAMED,
-    IFACE_PROPERTY_VALUE, IFACE_STORAGE_FILE, IFACE_STORAGE_FOLDER, IFACE_STORAGE_ITEM,
-    IFACE_UI_SETTINGS, IFACE_UI_SETTINGS2, IFACE_UI_SETTINGS3, IFACE_URI, Payload, S_OK, Value,
-    alloc_object, inspectable_slot, read_hstring, write_hstring_out,
+    IFACE_GEOGRAPHIC_REGION, IFACE_HOST_NAME, IFACE_INSPECTABLE, IFACE_LANGUAGE,
+    IFACE_MEMORY_BUFFER, IFACE_PROPERTY_VALUE, IFACE_STORAGE_FILE, IFACE_STORAGE_FOLDER,
+    IFACE_STORAGE_ITEM, IFACE_UI_SETTINGS, IFACE_UI_SETTINGS2, IFACE_UI_SETTINGS3, IFACE_URI,
+    Payload, S_OK, Value, alloc_object, inspectable_slot, read_hstring, write_hstring_out,
 };
 
 /// `C:\Users\WIE\Documents`.
 const DOCUMENTS: &str = r"C:\Users\WIE\Documents";
 /// `C:\Users\WIE\Pictures`.
 const PICTURES: &str = r"C:\Users\WIE\Pictures";
-/// `C:\Users\WIE\AppData\Local`.
-const LOCAL_APP_DATA: &str = r"C:\Users\WIE\AppData\Local";
-/// `C:\Users\WIE\AppData\Temp`.
-const TEMP_FOLDER: &str = r"C:\Users\WIE\AppData\Local\Temp";
 /// Largest `IBuffer` WIE materialises from a guest size argument (16 MiB).
 pub(crate) const MAX_BUFFER: usize = 16 * 1024 * 1024;
 /// Largest number of directory entries one folder enumeration returns.
@@ -63,7 +61,6 @@ pub(crate) fn create_instance(
     let (iface, payload) = match spec.kind {
         ClassKind::StaticsOnly => return Ok(None),
         ClassKind::Inspectable => (IFACE_INSPECTABLE, Payload::Inspectable),
-        ClassKind::Named(name) => (IFACE_NAMED, Payload::Named(name.to_owned())),
         ClassKind::Folder(root) => (
             IFACE_STORAGE_FOLDER,
             Payload::StorageItem {
@@ -104,7 +101,7 @@ pub(crate) fn create_instance(
             return Ok(Some(alloc_object(
                 engine,
                 state,
-                super::IFACE_XAML_ELEMENT,
+                IFACE_DEPENDENCY_OBJECT,
                 spec.name,
                 Payload::Xaml(node),
             )?));
@@ -204,8 +201,19 @@ pub(crate) fn arg_u32(ctx: &mut HandlerContext<'_>, index: usize) -> Result<u32>
     Ok(u32::try_from(raw).unwrap_or(u32::MAX))
 }
 
-/// Read a by-value `double` argument.
+/// Read a by-value `double` argument (`XMM0..=XMM3` for indices `0..4`, stack
+/// thereafter).
 pub(crate) fn arg_f64(ctx: &mut HandlerContext<'_>, index: usize) -> Result<f64> {
+    if index < 4 {
+        let raw = ctx
+            .engine
+            .snapshot_thread_context()
+            .xmm
+            .get(index)
+            .copied()
+            .unwrap_or(0);
+        return Ok(f64::from_bits(raw as u64));
+    }
     Ok(f64::from_bits(arg(ctx, index)?))
 }
 
@@ -277,9 +285,10 @@ pub(crate) fn dispatch_object_slot(
         IFACE_BUFFER | IFACE_MEMORY_BUFFER => dispatch_buffer(ctx, slot),
         IFACE_APPLICATION_DATA => dispatch_application_data(ctx, slot),
         IFACE_URI => dispatch_uri(ctx, slot),
-        IFACE_NAMED => objects::dispatch_named(ctx, slot),
         IFACE_PROPERTY_VALUE => dispatch_property(ctx, slot),
-        IFACE_GAMEPAD
+        IFACE_HOST_NAME
+        | IFACE_CONNECTION_PROFILE
+        | IFACE_GAMEPAD
         | IFACE_LANGUAGE
         | IFACE_GEOGRAPHIC_REGION
         | IFACE_UI_SETTINGS
@@ -370,26 +379,37 @@ fn file_types(path: &str) -> (String, String) {
 }
 
 /// `IStorageItem`: 6–15.
-///
-/// shortcut: `RenameAsync` and `DeleteAsync` report success and leave the file
-/// alone; give them the work of `MoveFileW` and `DeleteFileW` once a program
-/// manages its files through WinRT.
 fn dispatch_storage_item(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
     let Some((path, is_folder)) = storage_of(ctx, this) else {
         return ctx.finish(E_NOINTERFACE);
     };
     match slot {
-        // 6: RenameAsync(HSTRING, IAsyncAction **out), 7 with an option before
-        // `out`; 8: DeleteAsync(IAsyncAction **out), 9 likewise.
-        6..=9 => {
-            let index = match slot {
-                7 => 3,
-                6 | 9 => 2,
-                _ => 1,
+        // 6: RenameAsync(HSTRING, IAsyncAction **out), 7 with a
+        // `NameCollisionOption` before `out`.
+        6 | 7 => {
+            let name_arg = arg(ctx, 1)?;
+            let name = read_hstring(&mut *ctx.engine, name_arg)?;
+            let collision = if slot == 7 {
+                arg_u32(ctx, 2)?
+            } else {
+                storage::FAIL_IF_EXISTS
             };
-            let out = arg(ctx, index)?;
-            completed_action_at(ctx, out)
+            let out = arg(ctx, if slot == 7 { 3 } else { 2 })?;
+            let outcome = match storage::rename(ctx.state, &path, &name, collision) {
+                Ok(new_path) => {
+                    ctx.state.winrt().storage_renamed(&path, &new_path);
+                    Ok(())
+                }
+                Err(hr) => Err(hr),
+            };
+            action_result_at(ctx, out, outcome)
+        }
+        // 8: DeleteAsync(IAsyncAction **out), 9 with a `StorageDeleteOption`.
+        8 | 9 => {
+            let out = arg(ctx, if slot == 9 { 2 } else { 1 })?;
+            let outcome = storage::delete(ctx.state, &path);
+            action_result_at(ctx, out, outcome)
         }
         // 11: get_Name(HSTRING *out).
         11 => {
@@ -454,47 +474,57 @@ fn dispatch_storage_folder(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<Win
         }
     };
     match slot {
-        // 6/7: CreateFileAsync(HSTRING, IAsyncOperation **out), 7 with an option
-        // before `out`; 8/9: CreateFolderAsync likewise.
+        // 6/7: CreateFileAsync(HSTRING, IAsyncOperation **out), 7 with a
+        // `CreationCollisionOption` before `out`; 8/9: CreateFolderAsync
+        // likewise.
         6..=9 => {
-            let out_arg = arg(ctx, 1)?;
-            let name = read_hstring(&mut *ctx.engine, out_arg)?;
-            let child = join(&name);
+            let name_arg = arg(ctx, 1)?;
+            let name = read_hstring(&mut *ctx.engine, name_arg)?;
             let folder = slot >= 8;
+            let collision = if slot % 2 == 0 {
+                storage::FAIL_IF_EXISTS
+            } else {
+                arg_u32(ctx, 2)?
+            };
             let out = arg(ctx, if slot % 2 == 0 { 2 } else { 3 })?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
-            let object = storage_object(&mut *ctx.engine, ctx.state, &child, folder)?;
-            completed_operation_at(ctx, out, object)
+            match storage::create(ctx.state, &path, &name, collision, folder) {
+                Ok(created) => {
+                    let object = storage_object(&mut *ctx.engine, ctx.state, &created, folder)?;
+                    if object == 0 {
+                        return ctx.finish(E_OUTOFMEMORY);
+                    }
+                    operation_result_at(ctx, out, Ok(Value::Object(object)))
+                }
+                Err(hr) => operation_result_at(ctx, out, Err(hr)),
+            }
         }
         // 10: GetFileAsync / 11: GetFolderAsync / 12: GetItemAsync.
         10..=12 => {
-            let out_arg = arg(ctx, 1)?;
-            let name = read_hstring(&mut *ctx.engine, out_arg)?;
+            let name_arg = arg(ctx, 1)?;
+            let name = read_hstring(&mut *ctx.engine, name_arg)?;
             let child = join(&name);
             let out = arg(ctx, 2)?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
-            match entry_exists(ctx.state, &child) {
+            let found = match (slot, storage::kind_at(ctx.state, &child)) {
+                (10, Some(false)) => Some(false),
+                (11, Some(true)) => Some(true),
+                (12, Some(is_folder)) => Some(is_folder),
+                _ => None,
+            };
+            match found {
                 Some(folder) => {
                     let object = storage_object(&mut *ctx.engine, ctx.state, &child, folder)?;
-                    completed_operation_at(ctx, out, object)
-                }
-                None => {
-                    let op = async_op::failed_operation(
-                        &mut *ctx.engine,
-                        ctx.state,
-                        "Windows.Foundation.IAsyncOperation`1",
-                        u32::try_from(E_INVALIDARG).unwrap_or(u32::MAX),
-                    )?;
-                    if op == 0 {
+                    if object == 0 {
                         return ctx.finish(E_OUTOFMEMORY);
                     }
-                    write_u64(&mut *ctx.engine, out, op)?;
-                    ctx.finish(S_OK)
+                    operation_result_at(ctx, out, Ok(Value::Object(object)))
                 }
+                None => operation_result_at(ctx, out, Err(storage::NOT_FOUND)),
             }
         }
         // 13: GetFilesAsync / 14: GetFoldersAsync / 15: GetItemsAsync.
@@ -518,54 +548,54 @@ fn dispatch_storage_folder(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<Win
                 items.push(Value::Object(object));
             }
             let vector = vector_object(&mut *ctx.engine, ctx.state, items)?;
-            completed_operation_at(ctx, out, vector)
+            if vector == 0 {
+                return ctx.finish(E_OUTOFMEMORY);
+            }
+            operation_result_at(ctx, out, Ok(Value::Object(vector)))
         }
         _ => ctx.finish(E_NOTIMPL),
     }
 }
 
-/// Whether `guest_path` exists in the bottle, and whether it is a folder.
-fn entry_exists(state: &crate::WinApiState, guest_path: &str) -> Option<bool> {
-    let host = host_path(state, guest_path)?;
-    std::fs::metadata(host).ok().map(|meta| meta.is_dir())
-}
-
-/// Wrap `object` in a completed `IAsyncOperation<T>` at `out`.
-fn completed_operation_at(
+/// Store a completed or failed `IAsyncOperation<T>` at `out`.
+pub(crate) fn operation_result_at(
     ctx: &mut HandlerContext<'_>,
     out: u64,
-    object: u64,
+    result: Result<Value, u32>,
 ) -> Result<WinApiHandlerResult> {
-    if object == 0 {
-        return ctx.finish(E_OUTOFMEMORY);
-    }
-    let op = async_op::completed_operation(
-        &mut *ctx.engine,
-        ctx.state,
-        "Windows.Foundation.IAsyncOperation`1",
-        Value::Object(object),
-    )?;
-    if op == 0 {
-        return ctx.finish(E_OUTOFMEMORY);
-    }
-    write_u64(&mut *ctx.engine, out, op)?;
-    ctx.finish(S_OK)
-}
-
-/// Store a completed `IAsyncAction` at `out`.
-fn completed_action_at(ctx: &mut HandlerContext<'_>, out: u64) -> Result<WinApiHandlerResult> {
     if out == 0 {
         return ctx.finish(E_POINTER);
     }
-    let op = async_op::completed_action(
-        &mut *ctx.engine,
-        ctx.state,
-        "Windows.Foundation.IAsyncAction",
-    )?;
-    if op == 0 {
+    let op = match result {
+        Ok(value) => AsyncOp::completed(0, true, value),
+        Err(hr) => AsyncOp::failed(0, hr),
+    };
+    let object = async_op::alloc_async(&mut *ctx.engine, ctx.state, IFACE_ASYNC_OPERATION, op)?;
+    if object == 0 {
         return ctx.finish(E_OUTOFMEMORY);
     }
-    write_u64(&mut *ctx.engine, out, op)?;
+    write_u64(&mut *ctx.engine, out, object)?;
+    ctx.finish(S_OK)
+}
+
+/// Store a completed or failed `IAsyncAction` at `out`.
+pub(crate) fn action_result_at(
+    ctx: &mut HandlerContext<'_>,
+    out: u64,
+    result: Result<(), u32>,
+) -> Result<WinApiHandlerResult> {
+    if out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let op = match result {
+        Ok(()) => AsyncOp::completed(0, false, Value::Empty),
+        Err(hr) => AsyncOp::failed(0, hr),
+    };
+    let object = async_op::alloc_async(&mut *ctx.engine, ctx.state, IFACE_ASYNC_ACTION, op)?;
+    if object == 0 {
+        return ctx.finish(E_OUTOFMEMORY);
+    }
+    write_u64(&mut *ctx.engine, out, object)?;
     ctx.finish(S_OK)
 }
 
@@ -616,17 +646,21 @@ fn dispatch_application_data(
     slot: u8,
 ) -> Result<WinApiHandlerResult> {
     let folder = match slot {
-        12 => Some(LOCAL_APP_DATA),
-        13 => Some(r"C:\Users\WIE\AppData\Roaming"),
-        14 => Some(TEMP_FOLDER),
+        12 => Some(AppFolder::Local),
+        13 => Some(AppFolder::Roaming),
+        14 => Some(AppFolder::Temporary),
         _ => None,
     };
-    if let Some(path) = folder {
+    if let Some(folder) = folder {
         let out = arg(ctx, 1)?;
         if out == 0 {
             return ctx.finish(E_POINTER);
         }
-        let object = storage_object(&mut *ctx.engine, ctx.state, path, true)?;
+        let path = match folder.open(ctx.state) {
+            Ok(path) => path,
+            Err(hr) => return ctx.finish(u64::from(hr)),
+        };
+        let object = storage_object(&mut *ctx.engine, ctx.state, &path, true)?;
         if object == 0 {
             return ctx.finish(E_OUTOFMEMORY);
         }
@@ -639,10 +673,22 @@ fn dispatch_application_data(
             let out_arg = arg(ctx, 1)?;
             write_u32_out(ctx, out_arg, 0)
         }
-        // 8: ClearAllAsync(IAsyncAction **out), 9: ClearAsync(locality, out).
-        8 | 9 => {
-            let out_arg = arg(ctx, if slot == 8 { 1 } else { 2 })?;
-            completed_action_at(ctx, out_arg)
+        // 8: ClearAllAsync(IAsyncAction **out).
+        8 => {
+            let out_arg = arg(ctx, 1)?;
+            let outcome = AppFolder::ALL
+                .into_iter()
+                .try_for_each(|folder| folder.clear(ctx.state));
+            action_result_at(ctx, out_arg, outcome)
+        }
+        // 9: ClearAsync(ApplicationDataLocality, IAsyncAction **out).
+        9 => {
+            let locality = arg_u32(ctx, 1)?;
+            let out_arg = arg(ctx, 2)?;
+            let outcome = AppFolder::of_locality(locality)
+                .ok_or(storage::INVALID_ARGUMENT)
+                .and_then(|folder| folder.clear(ctx.state));
+            action_result_at(ctx, out_arg, outcome)
         }
         // 15: add_DataChanged(handler, token *out) — the event never fires.
         15 => {
@@ -811,10 +857,36 @@ fn dispatch_property(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHan
         6 => write_u32_out(ctx, out, property_type(&value)),
         // 7: get_IsNumericScalar(BOOLEAN *out).
         7 => write_bool_out(ctx, out, is_numeric(&value)),
-        // 8–14: the integer readers.
-        8..=14 => write_u64_out(ctx, out, numeric_as_u64(&value)),
-        // 15/16: the float readers.
-        15 | 16 => {
+        // 8: GetUInt8.
+        8 => {
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            crate::guest_memory::write_u8(&mut *ctx.engine, out, numeric_as_u64(&value) as u8)?;
+            ctx.finish(S_OK)
+        }
+        // 9/10: GetInt16 / GetUInt16.
+        9 | 10 => {
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            crate::guest_memory::write_u16(&mut *ctx.engine, out, numeric_as_u64(&value) as u16)?;
+            ctx.finish(S_OK)
+        }
+        // 11/12: GetInt32 / GetUInt32.
+        11 | 12 => write_u32_out(ctx, out, numeric_as_u64(&value) as u32),
+        // 13/14: GetInt64 / GetUInt64.
+        13 | 14 => write_u64_out(ctx, out, numeric_as_u64(&value)),
+        // 15: GetSingle.
+        15 => {
+            let number = match &value {
+                Value::F64(number) => *number,
+                other => f64::from(u32::try_from(numeric_as_u64(other)).unwrap_or(0)),
+            };
+            write_u32_out(ctx, out, (number as f32).to_bits())
+        }
+        // 16: GetDouble.
+        16 => {
             let number = match &value {
                 Value::F64(number) => *number,
                 other => f64::from(u32::try_from(numeric_as_u64(other)).unwrap_or(0)),
@@ -885,23 +957,26 @@ pub(crate) fn value_as_text(value: &Value) -> String {
 
 /// Run one statics method.
 ///
-/// A statics call has no `this`, so its arguments start at `rcx` — that is why
-/// every arm below reads [`arg`]`(ctx, 0)` for its first parameter.
+/// Every statics call is a COM method on the statics interface, so `arg(ctx, 0)`
+/// is `this` and the documented parameters start at `arg(ctx, 1)`.
 pub(crate) fn dispatch_statics(
     ctx: &mut HandlerContext<'_>,
     op: StaticsOp,
 ) -> Result<WinApiHandlerResult> {
     match op {
         StaticsOp::FolderFromPath | StaticsOp::FileFromPath => {
-            let out_arg = arg(ctx, 1)?;
-            let path = read_hstring(&mut *ctx.engine, out_arg)?;
+            let path_arg = arg(ctx, 1)?;
+            let path = read_hstring(&mut *ctx.engine, path_arg)?;
             let out = arg(ctx, 2)?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
             let is_folder = op == StaticsOp::FolderFromPath;
             let object = storage_object(&mut *ctx.engine, ctx.state, &path, is_folder)?;
-            completed_operation_at(ctx, out, object)
+            if object == 0 {
+                return ctx.finish(E_OUTOFMEMORY);
+            }
+            operation_result_at(ctx, out, Ok(Value::Object(object)))
         }
         StaticsOp::DocumentsLibrary | StaticsOp::PicturesLibrary => {
             let out = arg(ctx, 1)?;
@@ -942,78 +1017,75 @@ pub(crate) fn dispatch_statics(
             objects::dispatch_dispatcher_statics(ctx, op)
         }
         StaticsOp::CoreWindowCurrent
-        | StaticsOp::CoreApplicationCurrent
         | StaticsOp::ApplicationViewCurrent
         | StaticsOp::DisplayInformationCurrent => objects::dispatch_singleton_statics(ctx, op),
         StaticsOp::XamlApplicationCurrent => super::xaml::current_application(ctx),
         StaticsOp::XamlWindowCurrent => super::xaml::current_window(ctx),
         StaticsOp::XamlReaderLoad => super::xaml::reader_load(ctx),
-        StaticsOp::CreateLanguage
-        | StaticsOp::HomeGeographicRegion
+        StaticsOp::CoreApplicationId
+        | StaticsOp::CreateLanguage
+        | StaticsOp::CreateRegion
         | StaticsOp::PrimaryLanguage
         | StaticsOp::Gamepads
         | StaticsOp::SpeechVoices
         | StaticsOp::DefaultAudioRender
         | StaticsOp::InternetConnectionProfile
-        | StaticsOp::DeviceFindAll
+        | StaticsOp::DeviceFindAll(_)
         | StaticsOp::BluetoothDefault
         | StaticsOp::AccelerometerDefault
         | StaticsOp::GeolocationAccess
-        | StaticsOp::SystemIdForPublisher
         | StaticsOp::LaunchUri
         | StaticsOp::Unsupported
         | StaticsOp::ColorBlack
+        | StaticsOp::ColorFromArgb
+        | StaticsOp::EventAdd
+        | StaticsOp::EventRemove
         | StaticsOp::PackageCurrent
-        | StaticsOp::HostNameFromString
-        | StaticsOp::JsonParse => objects::dispatch_service_statics(ctx, op),
+        | StaticsOp::HostNameFromString => objects::dispatch_service_statics(ctx, op),
         // ── PropertyValue ─────────────────────────────────────────────
         StaticsOp::PropertyFromString => {
-            let out_arg = arg(ctx, 1)?;
-            let text = read_hstring(&mut *ctx.engine, out_arg)?;
+            let text_arg = arg(ctx, 1)?;
+            let text = read_hstring(&mut *ctx.engine, text_arg)?;
             let out = arg(ctx, 2)?;
             property_out(ctx, out, Value::Str(text))
         }
         StaticsOp::PropertyFromUInt32 => {
-            let number = arg_u32(ctx, 0)?;
+            let number = arg_u32(ctx, 1)?;
             let out = arg(ctx, 2)?;
             property_out(ctx, out, Value::U32(number))
         }
         StaticsOp::PropertyFromInt32 => {
-            let raw = arg_u32(ctx, 0)?;
+            let raw = arg_u32(ctx, 1)?;
             let out = arg(ctx, 2)?;
             property_out(ctx, out, Value::I32(i32::from_le_bytes(raw.to_le_bytes())))
         }
         StaticsOp::PropertyFromBoolean => {
-            let flag = arg_u32(ctx, 0)? != 0;
+            let flag = arg_u32(ctx, 1)? != 0;
             let out = arg(ctx, 2)?;
             property_out(ctx, out, Value::Bool(flag))
         }
         StaticsOp::PropertyFromDouble => {
-            let number = arg_f64(ctx, 0)?;
+            let number = arg_f64(ctx, 1)?;
             let out = arg(ctx, 2)?;
             property_out(ctx, out, Value::F64(number))
         }
         // ── Uri ───────────────────────────────────────────────────────
         StaticsOp::UriCreate => {
-            let out_arg = arg(ctx, 1)?;
-            let text = read_hstring(&mut *ctx.engine, out_arg)?;
+            let text_arg = arg(ctx, 1)?;
+            let text = read_hstring(&mut *ctx.engine, text_arg)?;
             let out = arg(ctx, 2)?;
             uri_out(ctx, out, text)
         }
         // ── CryptographicBuffer ───────────────────────────────────────
         StaticsOp::RandomBuffer => {
-            let size = usize::try_from(arg_u32(ctx, 0)?)
+            let size = usize::try_from(arg_u32(ctx, 1)?)
                 .unwrap_or(0)
                 .min(MAX_BUFFER);
             let out = arg(ctx, 2)?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
-            // Deterministic bytes: a guest that hashes this buffer twice must
-            // see one answer, so the "random" block is a fixed pattern.
-            let bytes: Vec<u8> = (0..size)
-                .map(|index| u8::try_from(index % 251).unwrap_or(0))
-                .collect();
+            let bytes = crate::bcrypt::fill_random(size)?;
             let buffer = buffer_object(&mut *ctx.engine, ctx.state, bytes)?;
             if buffer == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
@@ -1022,15 +1094,19 @@ pub(crate) fn dispatch_statics(
             ctx.finish(S_OK)
         }
         StaticsOp::BufferFromBytes => {
-            let source = arg(ctx, 1)?;
-            let out = arg(ctx, 2)?;
-            if out == 0 {
+            let len = usize::try_from(arg_u32(ctx, 1)?).unwrap_or(0);
+            let ptr = arg(ctx, 2)?;
+            let out = arg(ctx, 3)?;
+            if out == 0 || (len > 0 && ptr == 0) {
                 return ctx.finish(E_POINTER);
             }
-            let bytes = match ctx.state.winrt().payload(source) {
-                Some(Payload::Buffer(bytes)) => bytes.clone(),
-                _ => Vec::new(),
-            };
+            if len > MAX_BUFFER {
+                return ctx.finish(E_INVALIDARG);
+            }
+            let mut bytes = vec![0_u8; len];
+            if len > 0 {
+                read_bytes(&mut *ctx.engine, ptr, &mut bytes)?;
+            }
             let buffer = buffer_object(&mut *ctx.engine, ctx.state, bytes)?;
             if buffer == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
@@ -1039,13 +1115,19 @@ pub(crate) fn dispatch_statics(
             ctx.finish(S_OK)
         }
         StaticsOp::BufferFromString => {
-            let out_arg = arg(ctx, 1)?;
-            let text = read_hstring(&mut *ctx.engine, out_arg)?;
+            let text_arg = arg(ctx, 1)?;
+            let text = read_hstring(&mut *ctx.engine, text_arg)?;
+            let encoding = arg_u32(ctx, 2)?;
             let out = arg(ctx, 3)?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
-            let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let bytes: Vec<u8> = match encoding {
+                0 => text.into_bytes(),
+                1 => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                2 => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+                _ => return ctx.finish(E_INVALIDARG),
+            };
             let buffer = buffer_object(&mut *ctx.engine, ctx.state, bytes)?;
             if buffer == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
