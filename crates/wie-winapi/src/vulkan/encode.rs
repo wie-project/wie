@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use safe_metal::argument::ResourceUsage;
 use safe_metal::blit::{Aspect, BlitEncoder, TextureRegion};
 use safe_metal::buffer::{Buffer, StorageMode};
 use safe_metal::command::CommandBuffer;
@@ -127,7 +128,10 @@ struct DynamicState {
 }
 
 /// What an empty or missing buffer descriptor reads.
-const ZEROS: [u8; 4096] = [0; 4096];
+const ZEROS: [u8; INLINE_BYTES] = [0; INLINE_BYTES];
+
+/// The most Metal copies into a command buffer for one slot.
+const INLINE_BYTES: usize = 4096;
 
 /// A command buffer being encoded.
 pub(crate) struct Encoder<'a> {
@@ -426,27 +430,37 @@ impl<'a> Encoder<'a> {
         let depth = begin
             .depth_stencil
             .and_then(|target| Some((target, attachment(&target)?)));
-        let Some(first) = colors
-            .first()
-            .or(depth.as_ref())
-            .map(|(_, texture)| *texture)
-        else {
-            self.pass = None;
-            return;
-        };
+        let first = colors.first().or(depth.as_ref());
+        let area = begin.area;
+        // Without an attachment the shaders write to buffers, and only the area
+        // says for which pixels.
+        let (samples, width, height) = first.map_or(
+            (
+                1,
+                area.x
+                    .saturating_add_unsigned(area.width)
+                    .max(1)
+                    .cast_unsigned(),
+                area.y
+                    .saturating_add_unsigned(area.height)
+                    .max(1)
+                    .cast_unsigned(),
+            ),
+            |(_, first)| (first.sample_count().max(1), first.width(), first.height()),
+        );
         let mut pass = Pass {
             layout: TargetLayout {
-                samples: first.sample_count().max(1),
+                samples,
                 ..TargetLayout::default()
             },
-            width: first.width(),
-            height: first.height(),
+            width,
+            height,
         };
-        let area = begin.area;
         // Outside the render area the contents stay.
         let whole = clip(area, pass.width, pass.height) == Some([0, 0, pass.width, pass.height]);
         let mut clears = Vec::new();
         let mut descriptor = RenderPassDescriptor::new();
+        descriptor.set_size_without_attachments(width, height);
         for (index, (target, texture)) in (0_u32..).zip(&colors) {
             let load = match target.load {
                 LoadOp::Clear if whole => clear_color(texture.pixel_format(), &target.clear),
@@ -732,6 +746,11 @@ impl<'a> Encoder<'a> {
         let dirty = self.dirty;
         if dirty.pipeline {
             encoder.set_pipeline(&program.state);
+            for (index, length) in (0..).zip(&program.workgroup_memory) {
+                encoder
+                    .set_threadgroup_memory_length(index, *length)
+                    .map_err(failed)?;
+            }
         }
         let mut sink = Sink::Compute(encoder);
         if dirty.pipeline || dirty.sets {
@@ -779,6 +798,15 @@ impl<'a> Encoder<'a> {
     fn copy(&mut self, command: &Command) -> Result<(), String> {
         let failed = |error: safe_metal::Error| error.to_string();
         let state = self.state;
+        if let Command::CopyImage { src, dst, regions } = command
+            && let (Some(src), Some(dst)) = (state.images.get(src), state.images.get(dst))
+            && src.texture.sample_count() > dst.texture.sample_count()
+        {
+            for region in regions {
+                self.resolve_image(src, dst, region);
+            }
+            return Ok(());
+        }
         let encoder = self.blit()?;
         match command {
             Command::CopyBuffer { src, dst, regions } => {
@@ -854,6 +882,27 @@ impl<'a> Encoder<'a> {
         }
     }
 
+    /// Average the samples of each layer.
+    /// shortcut: always a whole level, give the region its own pass once a
+    /// program resolves less.
+    fn resolve_image(&mut self, src: &ImageObject, dst: &ImageObject, region: &ImageRegion) {
+        self.end();
+        for index in 0..region.src.layers {
+            let from = src.single(region.src.mip, region.src.layer.saturating_add(index));
+            let to = dst.single(region.dst.mip, region.dst.layer.saturating_add(index));
+            let done = from.and_then(|from| {
+                let to = to?;
+                let mut pass = RenderPassDescriptor::new();
+                pass.push_color(render::ColorAttachment::new(&from).with_resolve_texture(&to))?;
+                let _stats = render::begin(self.commands, &pass)?.end();
+                Ok(())
+            });
+            if let Err(error) = done {
+                dropped("a resolve", &error);
+            }
+        }
+    }
+
     fn blit_image(&mut self, src: u64, dst: u64, linear: bool, regions: &[BlitRegion]) {
         let state = self.state;
         let (Some(src), Some(dst)) = (state.images.get(&src), state.images.get(&dst)) else {
@@ -883,11 +932,26 @@ impl<'a> Encoder<'a> {
         self.end();
         for range in ranges {
             for level in 0..image.levels(range.mip, range.mips) {
+                let level = range.mip.saturating_add(level);
+                if image.texture.texture_type() == TextureType::D3 {
+                    let [_, _, depth] = image.extent(level);
+                    for plane in 0..depth {
+                        let color = render::ColorAttachment::new(&image.texture)
+                            .with_mip_level(level)
+                            .with_depth_plane(plane)
+                            .with_load(clear_color(image.texture.pixel_format(), value));
+                        let mut pass = RenderPassDescriptor::new();
+                        let cleared = pass
+                            .push_color(color)
+                            .and_then(|()| render::begin(self.commands, &pass));
+                        if let Err(error) = cleared {
+                            dropped("a clear", &error);
+                        }
+                    }
+                    continue;
+                }
                 for layer in 0..image.layers(range.layer, range.layers) {
-                    let target = image.single(
-                        range.mip.saturating_add(level),
-                        range.layer.saturating_add(layer),
-                    );
+                    let target = image.single(level, range.layer.saturating_add(layer));
                     let done = target.and_then(|target| {
                         clear_texture(self.commands, &target, value, range.aspects)
                     });
@@ -1120,6 +1184,19 @@ impl Sink<'_, '_> {
         }
     }
 
+    /// Say that the stage reaches `texture` through its id.
+    fn use_texture(&mut self, texture: &Texture, writable: bool) -> safe_metal::Result<()> {
+        let usage = if writable {
+            ResourceUsage::Write
+        } else {
+            ResourceUsage::Read
+        };
+        match self {
+            Self::Render(encoder, _) => encoder.use_texture(texture, usage),
+            Self::Compute(encoder) => encoder.use_texture(texture, usage),
+        }
+    }
+
     fn sampler(&mut self, slot: u32, sampler: &SamplerState) -> safe_metal::Result<()> {
         match self {
             Self::Render(encoder, Stage::Vertex) => encoder.set_vertex_sampler(slot, sampler),
@@ -1129,15 +1206,20 @@ impl Sink<'_, '_> {
     }
 }
 
-/// The descriptor at `binding` of a bound set, and its dynamic offset.
+/// The descriptor at `element` of `binding` of a bound set, and its dynamic
+/// offset.
 fn descriptor(
     state: &VulkanState,
     sets: &[BoundSet],
     set: u32,
     binding: u32,
+    element: u32,
 ) -> Option<(Descriptor, u64)> {
     let bound = sets.get(usize::try_from(set).ok()?)?;
-    let (found, dynamic) = state.descriptor_sets.get(&bound.set)?.read(binding)?;
+    let (found, dynamic) = state
+        .descriptor_sets
+        .get(&bound.set)?
+        .read(binding, element)?;
     let offset = dynamic.and_then(|index| bound.offsets.get(usize::try_from(index).ok()?));
     Some((found, offset.copied().map_or(0, u64::from)))
 }
@@ -1150,7 +1232,7 @@ fn bind_sets(
     sets: &[BoundSet],
 ) -> safe_metal::Result<()> {
     for slot in &bindings.slots {
-        let found = descriptor(state, sets, slot.set, slot.binding);
+        let found = descriptor(state, sets, slot.set, slot.binding, 0);
         match (slot.kind, found) {
             (SlotKind::Buffer, Some((Descriptor::Buffer { buffer, offset, .. }, dynamic))) => {
                 match state.buffer_at(buffer, offset.saturating_add(dynamic)) {
@@ -1161,6 +1243,27 @@ fn bind_sets(
                 }
             }
             (SlotKind::Buffer, _) => sink.bytes(slot.index, &ZEROS)?,
+            (SlotKind::Textures { count, writable }, _) => {
+                let mut ids = Vec::new();
+                for element in 0..count {
+                    let found = descriptor(state, sets, slot.set, slot.binding, element);
+                    let view = match found {
+                        Some((Descriptor::Image { view, .. }, _)) => state.image_views.get(&view),
+                        _ => None,
+                    };
+                    // Metal reads zeros from a texture whose id is zero.
+                    let id = view.map_or(0, |view| view.texture.gpu_resource_id());
+                    ids.extend_from_slice(&id.to_le_bytes());
+                    if let Some(view) = view {
+                        sink.use_texture(&view.texture, writable)?;
+                    }
+                }
+                if ids.len() <= INLINE_BYTES {
+                    sink.bytes(slot.index, &ids)?;
+                } else if let Ok(buffer) = staging(&ids) {
+                    sink.buffer(slot.index, &buffer, 0)?;
+                }
+            }
             (SlotKind::Texture, Some((Descriptor::Image { view, .. }, _))) => {
                 if let Some(view) = state.image_views.get(&view) {
                     sink.texture(slot.index, &view.texture)?;
@@ -1178,7 +1281,7 @@ fn bind_sets(
     if !bindings.sizes.is_empty() {
         let mut sizes = Vec::with_capacity(bindings.sizes.len().saturating_mul(4));
         for (set, binding) in &bindings.sizes {
-            let length = match descriptor(state, sets, *set, *binding) {
+            let length = match descriptor(state, sets, *set, *binding, 0) {
                 Some((
                     Descriptor::Buffer {
                         buffer,
@@ -1399,8 +1502,106 @@ fn stretch_image(
 
 #[cfg(test)]
 mod tests {
-    use super::super::command::Layers;
+    use super::super::command::{CommandBufferObject, Layers};
+    use super::super::{format, image, memory};
     use super::*;
+    use safe_metal::texture::TextureDescriptor;
+
+    /// Every plane of a 3D image is cleared, and samples become one texel.
+    #[test]
+    fn a_clear_fills_a_volume_and_a_resolve_averages() {
+        const VOLUME: u64 = 1;
+        const SAMPLES: u64 = 2;
+        const RESOLVED: u64 = 3;
+        const PIXELS: u64 = 4;
+        let Some(gpu) = crate::gpu::shared_gpu() else {
+            return;
+        };
+        let mut state = VulkanState::default();
+        let rgba = format::lookup(37).expect("VK_FORMAT_R8G8B8A8_UNORM");
+        let flat = TextureDescriptor::new(4, 4, rgba.pixel);
+        let volume = flat.with_texture_type(TextureType::D3).with_depth(2);
+        let samples = flat
+            .with_texture_type(TextureType::D2Multisample)
+            .with_sample_count(4);
+        for (id, shape) in [(VOLUME, &volume), (SAMPLES, &samples), (RESOLVED, &flat)] {
+            let texture = image::create_texture(rgba, shape, 0, false).expect("a texture");
+            let texture = Arc::new(texture);
+            let format = rgba;
+            state.images.insert(id, ImageObject { format, texture });
+        }
+        let pixels = Arc::new(staging(&[0; 128]).expect("a buffer"));
+        let bound = Some((Arc::clone(&pixels), 0));
+        let buffer = memory::BufferObject { size: 128, bound };
+        state.buffers.insert(PIXELS, buffer);
+
+        let layers = Layers {
+            aspects: 1,
+            mip: 0,
+            layer: 0,
+            layers: 1,
+        };
+        let clear = |image, channel: usize| {
+            let mut value = [0; 16];
+            value[channel * 4..][..4].copy_from_slice(&1.0_f32.to_le_bytes());
+            Command::ClearImage {
+                image,
+                value,
+                ranges: vec![SubresourceRange {
+                    aspects: 1,
+                    mip: 0,
+                    mips: 1,
+                    layer: 0,
+                    layers: 1,
+                }],
+            }
+        };
+        // The last plane, then the resolved image.
+        let read = |image, offset, plane| Command::CopyBufferImage {
+            buffer: PIXELS,
+            image,
+            to_image: false,
+            regions: vec![BufferImageRegion {
+                offset,
+                row_length: 0,
+                image_height: 0,
+                image: layers,
+                origin: [0, 0, plane],
+                size: [4, 4, 1],
+            }],
+        };
+        let mut recorded = CommandBufferObject::default();
+        recorded.commands = vec![
+            clear(VOLUME, 0),
+            clear(SAMPLES, 1),
+            Command::CopyImage {
+                src: SAMPLES,
+                dst: RESOLVED,
+                regions: vec![ImageRegion {
+                    src: layers,
+                    src_origin: [0; 3],
+                    dst: layers,
+                    dst_origin: [0; 3],
+                    size: [4, 4, 1],
+                }],
+            },
+            read(VOLUME, 0, 1),
+            read(RESOLVED, 64, 0),
+        ];
+        state.command_buffers.insert(5, recorded);
+
+        let commands = gpu.queue().command_buffer().expect("commands");
+        let mut encoder = Encoder::new(&state, &commands);
+        encoder.run_buffer(5);
+        drop(encoder.finish());
+        let committed = commands.commit();
+        let _status = committed.wait_until_completed();
+        assert!(committed.error().is_none(), "{:?}", committed.error());
+        let mut found = [0_u8; 128];
+        pixels.read_bytes(0, &mut found).expect("in range");
+        assert_eq!(found[..64], [255, 0, 0, 0].repeat(16));
+        assert_eq!(found[64..], [0, 255, 0, 0].repeat(16));
+    }
 
     /// A flipped destination is drawn upright from a flipped source.
     #[test]

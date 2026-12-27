@@ -745,7 +745,8 @@ pub(crate) fn handle_vk_cmd_copy_image_to_buffer(
     )
 }
 
-/// Handles `vulkan-1.dll!vkCmdCopyImage`.
+/// Handles `vulkan-1.dll!vkCmdCopyImage` and `vkCmdResolveImage`, which differ
+/// in the samples of their source.
 pub(crate) fn handle_vk_cmd_copy_image(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {

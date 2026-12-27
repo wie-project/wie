@@ -118,6 +118,9 @@ pub(crate) fn create_texture(
     }
     if usage & STORAGE != 0 {
         wanted.insert(TextureUsage::SHADER_WRITE);
+        if matches!(pixel, PixelFormat::R32Uint | PixelFormat::R32Sint) {
+            wanted.insert(TextureUsage::SHADER_ATOMIC);
+        }
     }
     if mutable || (pixel.is_depth() && pixel.has_stencil()) {
         wanted.insert(TextureUsage::PIXEL_FORMAT_VIEW);
