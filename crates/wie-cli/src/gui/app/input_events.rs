@@ -769,15 +769,18 @@ impl WieApp {
                 );
                 self.sync_cursor_visibility();
             }
-            WindowEvent::Resized(size) => {
+            WindowEvent::Resized(_) => {
+                let Some(rt) = self.windows.get_mut(&window_id) else {
+                    return;
+                };
+                // The size now, not the event's: a change of frame passes
+                // through sizes the guest must not hear of.
+                let size = rt.window.inner_size();
                 tracing::debug!(
                     "Resized event: {}x{} window={window_id:?}",
                     size.width,
                     size.height,
                 );
-                let Some(rt) = self.windows.get_mut(&window_id) else {
-                    return;
-                };
                 // Keep the layer sized to the window's physical size. This is
                 // purely the host surface — the guest-visible WM_SIZE
                 // bookkeeping below is untouched.
