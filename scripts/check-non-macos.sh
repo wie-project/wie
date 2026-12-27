@@ -3,7 +3,7 @@
 #
 # WHY THIS EXISTS — crates/wie-cli/Cargo.toml gates its GUI dependencies behind
 # [target.'cfg(target_os = "macos")'.dependencies] (winit, muda, rfd,
-# objc2-app-kit, objc2, objc2-foundation, objc2-io-surface) with ~60
+# objc2-app-kit, objc2, objc2-foundation, safe-metal) with ~60
 # lines of commentary asserting that non-Apple builds stay clean. Until this
 # script existed, nothing verified that claim: there was no `cargo check
 # --target <non-mac>` anywhere in the repo or in CI, so the comments were

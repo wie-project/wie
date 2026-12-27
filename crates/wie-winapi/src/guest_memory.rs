@@ -20,12 +20,14 @@ pub(crate) fn read_uint_at<const N: usize>(
 }
 
 /// Read a single guest byte.
-///
-/// Used only from `#[cfg(test)]` code (the gdi32 print-lane GetTextMetrics
-/// tests), so it is dead in the non-test lib target; kept for handler code.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn read_u8(engine: &mut dyn CpuEngine, address: u64) -> Result<u8> {
     Ok(u8::from_le_bytes(read_uint_at::<1>(engine, address)?))
+}
+
+pub(crate) fn write_u8(engine: &mut dyn wie_cpu::CpuEngine, address: u64, value: u8) -> Result<()> {
+    engine
+        .mem_write(address, &[value])
+        .context("failed to write u8 to guest memory")
 }
 
 pub(crate) fn read_u16(engine: &mut dyn CpuEngine, address: u64) -> Result<u16> {

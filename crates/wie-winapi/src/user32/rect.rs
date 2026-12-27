@@ -45,3 +45,141 @@ pub fn handle_inflate_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 
     ctx.finish(u64::from(success))
 }
+
+/// Handles `USER32.dll!UnionRect` — the bounding box of two RECTs into
+/// `lprcDst`.
+///
+/// Win64 ABI: `rcx` = `lprcDst`, `rdx` = `lprcSrc1`, `r8` = `lprcSrc2`. The
+/// union is `{min left, min top, max right, max bottom}`; it is written to
+/// `lprcDst` and the call answers TRUE only when that box is non-empty — the
+/// same `IsRectEmpty` rule Wine applies to the union it just computed. A NULL
+/// pointer anywhere is FALSE, as on Windows.
+pub fn handle_union_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let dst_va = read_arg(engine, ArgReg::Rcx, "UnionRect")?;
+    let first_va = read_arg(engine, ArgReg::Rdx, "UnionRect")?;
+    let second_va = read_arg(engine, ArgReg::R8, "UnionRect")?;
+
+    if dst_va == 0 || first_va == 0 || second_va == 0 {
+        ctx.state.process.last_error = super::raw_input::ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+
+    let first = read_rect(engine, first_va)?;
+    let second = read_rect(engine, second_va)?;
+    let left = first.0.min(second.0);
+    let top = first.1.min(second.1);
+    let right = first.2.max(second.2);
+    let bottom = first.3.max(second.3);
+
+    with_typed_write::<WinRect, _, _>(engine, dst_va, |rect| {
+        rect.left = left;
+        rect.top = top;
+        rect.right = right;
+        rect.bottom = bottom;
+        Ok(())
+    })
+    .context("failed to write RECT for UnionRect")?;
+
+    let non_empty = left < right && top < bottom;
+    ctx.finish(u64::from(non_empty))
+}
+
+/// Read one RECT as `(left, top, right, bottom)`.
+fn read_rect(engine: &mut dyn wie_cpu::CpuEngine, rect_va: u64) -> Result<(i32, i32, i32, i32)> {
+    with_typed_read::<WinRect, _, _>(engine, rect_va, |rect| {
+        Ok((rect.left, rect.top, rect.right, rect.bottom))
+    })
+    .context("failed to read RECT")
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::handle_union_rect;
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use crate::{HandlerContext, WinApiHandlerResult};
+    use wie_cpu::{CpuEngine, IcedCpu};
+
+    /// 0x100_0000 + 0x1_0000 - 0x100 (leave room for a dummy return address).
+    const STACK_TOP: u64 = 0x100_FF00;
+    /// Guest RECT buffers, inside the mapped test pages.
+    const DST: u64 = 0x3000;
+    const SRC1: u64 = 0x3010;
+    const SRC2: u64 = 0x3020;
+
+    fn write_rect(engine: &mut IcedCpu, address: u64, edges: [i32; 4]) {
+        let mut bytes = [0_u8; 16];
+        for (index, edge) in edges.iter().enumerate() {
+            let start = index.saturating_mul(4);
+            bytes[start..start + 4].copy_from_slice(&edge.to_le_bytes());
+        }
+        engine.mem_write(address, &bytes).expect("write RECT");
+    }
+
+    fn read_rect(engine: &mut IcedCpu, address: u64) -> [i32; 4] {
+        let mut bytes = [0_u8; 16];
+        engine.mem_read(address, &mut bytes).expect("read RECT");
+        let mut edges = [0_i32; 4];
+        for (index, chunk) in bytes.chunks(4).enumerate() {
+            edges[index] = i32::from_le_bytes(chunk.try_into().expect("RECT edge"));
+        }
+        edges
+    }
+
+    /// Run `UnionRect` with the three pointers as its arguments.
+    fn union_rect(engine: &mut IcedCpu, args: [u64; 3]) -> u64 {
+        let mut state = test_state_with_bump_heap();
+        engine.write_rcx(args[0]).expect("rcx");
+        engine.write_rdx(args[1]).expect("rdx");
+        engine.write_r8(args[2]).expect("r8");
+        engine.write_rsp(STACK_TOP).expect("rsp");
+        let result: WinApiHandlerResult = handle_union_rect(&mut HandlerContext::new(
+            engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("UnionRect handler should succeed");
+        result.return_value
+    }
+
+    #[test]
+    fn union_rect_bounds_two_overlapping_rects() {
+        let mut engine = test_engine();
+        write_rect(&mut engine, SRC1, [0, 0, 10, 10]);
+        write_rect(&mut engine, SRC2, [5, 3, 20, 8]);
+        let value = union_rect(&mut engine, [DST, SRC1, SRC2]);
+        assert_eq!(value, 1, "a non-empty union answers TRUE");
+        assert_eq!(read_rect(&mut engine, DST), [0, 0, 20, 10]);
+    }
+
+    #[test]
+    fn union_rect_covers_disjoint_rects() {
+        let mut engine = test_engine();
+        write_rect(&mut engine, SRC1, [10, 10, 20, 20]);
+        write_rect(&mut engine, SRC2, [30, 0, 40, 5]);
+        assert_eq!(union_rect(&mut engine, [DST, SRC1, SRC2]), 1);
+        assert_eq!(read_rect(&mut engine, DST), [10, 0, 40, 20]);
+    }
+
+    #[test]
+    fn union_rect_of_empty_sources_is_false() {
+        let mut engine = test_engine();
+        write_rect(&mut engine, SRC1, [5, 5, 5, 5]);
+        write_rect(&mut engine, SRC2, [5, 5, 5, 5]);
+        assert_eq!(
+            union_rect(&mut engine, [DST, SRC1, SRC2]),
+            0,
+            "an empty union answers FALSE"
+        );
+        assert_eq!(read_rect(&mut engine, DST), [5, 5, 5, 5]);
+    }
+
+    #[test]
+    fn union_rect_rejects_a_null_pointer() {
+        let mut engine = test_engine();
+        write_rect(&mut engine, SRC1, [0, 0, 10, 10]);
+        assert_eq!(union_rect(&mut engine, [0, SRC1, SRC1]), 0);
+        assert_eq!(union_rect(&mut engine, [DST, 0, SRC1]), 0);
+    }
+}

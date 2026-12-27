@@ -131,9 +131,69 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
-    // WINHTTP — SDL2 online-probe surface (fake handles, clean failure).
+    // WINHTTP — host HTTP surface.
     if library.eq_ignore_ascii_case("winhttp.dll")
         && let Some(r) = crate::winhttp::dispatch_winhttp(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // IPHLPAPI / NSI / ICMP — IP Helper, adapter enumeration, routing.
+    if (library.eq_ignore_ascii_case("iphlpapi.dll")
+        || library.eq_ignore_ascii_case("nsi.dll")
+        || library.eq_ignore_ascii_case("icmp.dll"))
+        && let Some(r) = crate::iphlpapi::dispatch_iphlpapi(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // DNSAPI — host DNS resolution.
+    if library.eq_ignore_ascii_case("dnsapi.dll")
+        && let Some(r) = crate::dnsapi::dispatch_dnsapi(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // SECUR32 / SSPICLI / SCHANNEL — SSPI identity, package enum, LSA stubs.
+    if (library.eq_ignore_ascii_case("secur32.dll")
+        || library.eq_ignore_ascii_case("sspicli.dll")
+        || library.eq_ignore_ascii_case("schannel.dll"))
+        && let Some(r) = crate::secur32::dispatch_secur32(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // NETAPI32 — LanMan workstation/user/join queries.
+    if library.eq_ignore_ascii_case("netapi32.dll")
+        && let Some(r) = crate::netapi32::dispatch_netapi32(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // BCRYPT / BCRYPTPRIMITIVES — pure-Rust CNG hashing, HMAC, PBKDF2, CSPRNG.
+    if (library.eq_ignore_ascii_case("bcrypt.dll")
+        || library.eq_ignore_ascii_case("bcryptprimitives.dll"))
+        && let Some(r) = crate::bcrypt::dispatch_bcrypt(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // AVRT / MMDEVAPI / AUDIOSES / DSOUND — non-graphics audio builtins.
+    if (library.eq_ignore_ascii_case("avrt.dll")
+        || library.eq_ignore_ascii_case("mmdevapi.dll")
+        || library.eq_ignore_ascii_case("audioses.dll")
+        || library.eq_ignore_ascii_case("dsound.dll"))
+        && let Some(r) = crate::audio::dispatch_audio(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // WINSPOOL.DRV — print spooler builtins.
+    if (library.eq_ignore_ascii_case("winspool.drv")
+        || library.eq_ignore_ascii_case("winspool.dll"))
+        && let Some(r) = crate::winspool::dispatch_winspool(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // WLANAPI / BLUETOOTHAPIS / WINSCARD / ODBC32 — hardware-probe builtins.
+    if (library.eq_ignore_ascii_case("wlanapi.dll")
+        || library.eq_ignore_ascii_case("bluetoothapis.dll")
+        || library.eq_ignore_ascii_case("winscard.dll")
+        || library.eq_ignore_ascii_case("odbc32.dll"))
+        && let Some(r) = crate::device_stubs::dispatch_device_stubs(ctx, name)?
     {
         return Ok(r);
     }

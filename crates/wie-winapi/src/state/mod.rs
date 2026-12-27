@@ -169,6 +169,14 @@ pub enum DllId {
     Winhttp,
     /// DirectInput8 COM objects + per-device reports (`dinput8.dll`).
     DInput8,
+    /// SSPI credential/context handle tables (`secur32.dll` / `sspicli.dll`).
+    Secur32,
+    /// CNG algorithm/hash handle tables (`bcrypt.dll` / `bcryptprimitives.dll`).
+    Bcrypt,
+    /// MMCSS / WASAPI / DirectSound handle tables (`avrt.dll` / `mmdevapi.dll` / `dsound.dll`).
+    Audio,
+    /// Host OS floor objects: IOCPs, named pipes, threadpool handles, and job objects.
+    OsFloor,
 }
 
 impl DllId {
@@ -232,6 +240,10 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::Wininet => (12, "wininet"),
         DllId::Winhttp => (13, "winhttp"),
         DllId::DInput8 => (14, "dinput8"),
+        DllId::Secur32 => (15, "secur32"),
+        DllId::Bcrypt => (16, "bcrypt"),
+        DllId::Audio => (17, "audio"),
+        DllId::OsFloor => (18, "os_floor"),
     }
 }
 
@@ -761,6 +773,34 @@ impl WinApiState {
     pub fn winhttp(&mut self) -> &mut crate::winhttp::WinhttpState {
         self.dll_states
             .get_or_init::<crate::winhttp::WinhttpState>(DllId::Winhttp)
+    }
+
+    /// Mutable access to SSPI credential/context tables. Lazy: allocated on
+    /// first `SECUR32`/`SSPICLI` call.
+    pub fn secur32(&mut self) -> &mut crate::secur32::Secur32State {
+        self.dll_states
+            .get_or_init::<crate::secur32::Secur32State>(DllId::Secur32)
+    }
+
+    /// Mutable access to CNG algorithm/hash tables. Lazy: allocated on first
+    /// `BCRYPT` call.
+    pub fn bcrypt(&mut self) -> &mut crate::bcrypt::BcryptState {
+        self.dll_states
+            .get_or_init::<crate::bcrypt::BcryptState>(DllId::Bcrypt)
+    }
+
+    /// Mutable access to MMCSS/audio handle tables. Lazy: allocated on first
+    /// `AVRT`/`MMDEVAPI`/`DSOUND` call.
+    pub fn audio(&mut self) -> &mut crate::audio::AudioState {
+        self.dll_states
+            .get_or_init::<crate::audio::AudioState>(DllId::Audio)
+    }
+
+    /// Mutable access to IOCP, named pipe, threadpool, and job object tables.
+    /// Lazy: allocated on first `KERNEL32` OS-floor call.
+    pub fn os_floor(&mut self) -> &mut crate::kernel32::os_floor::OsFloorState {
+        self.dll_states
+            .get_or_init::<crate::kernel32::os_floor::OsFloorState>(DllId::OsFloor)
     }
 
     /// Read-only access — returns `None` if the state was never initialised.

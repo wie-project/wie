@@ -22,6 +22,10 @@ pub enum GpuFamily {
     Apple9,
     /// Mac GPU family 2.
     Mac2,
+    /// Metal 3 feature set.
+    Metal3,
+    /// Metal 4 feature set.
+    Metal4,
 }
 
 impl GpuFamily {
@@ -31,6 +35,8 @@ impl GpuFamily {
             Self::Apple8 => MTLGPUFamily::Apple8,
             Self::Apple9 => MTLGPUFamily::Apple9,
             Self::Mac2 => MTLGPUFamily::Mac2,
+            Self::Metal3 => MTLGPUFamily::Metal3,
+            Self::Metal4 => MTLGPUFamily::Metal4,
         }
     }
 }
@@ -148,6 +154,24 @@ impl Device {
             .newCommandQueue()
             .map(|raw| CommandQueue { raw })
             .ok_or(Error::Creation("command queue"))
+    }
+
+    /// Whether the device supports hardware ray tracing (`supportsRaytracing`).
+    #[must_use]
+    pub fn supports_raytracing(&self) -> bool {
+        self.raw.supportsRaytracing()
+    }
+
+    /// Whether ray tracing is supported inside render passes (`supportsRaytracingFromRender`).
+    #[must_use]
+    pub fn supports_raytracing_from_render(&self) -> bool {
+        self.raw.supportsRaytracingFromRender()
+    }
+
+    /// Whether the device supports the Metal 4 GPU family (`MTLGPUFamily::Metal4`).
+    #[must_use]
+    pub fn supports_metal4(&self) -> bool {
+        self.raw.supportsFamily(MTLGPUFamily::Metal4)
     }
 
     /// The underlying Metal object, for sibling modules.

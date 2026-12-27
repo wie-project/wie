@@ -329,6 +329,8 @@ pub mod locale;
 pub mod memory;
 pub mod misc;
 pub mod module;
+pub mod normaliz;
+pub mod os_floor;
 pub mod probe;
 pub mod process_thread;
 pub mod string;
@@ -353,6 +355,7 @@ pub use locale::*;
 pub use memory::*;
 pub use misc::*;
 pub use module::*;
+pub use normaliz::*;
 pub use probe::*;
 pub use process_thread::*;
 pub use string::*;
@@ -614,6 +617,95 @@ pub(crate) const EXPORTS: &[&str] = &[
     "verifyconsoleiohandle",
     "writeconsoleoutputcharacterw",
     "writeconsolew",
+    // The Tier 1 + Tier 2 Wine 11.0 guest DLL wave: profile sections (msacm32,
+    // avifil32 DllMain), the psapi `K32*` spellings, normaliz/IDN
+    // (normaliz.dll forwarders), the SYSTEMTIME→FILETIME inverse, the SRW and
+    // condition-variable sync pair, CopyFile and the remaining stragglers.
+    "acquiresrwlockexclusive",
+    "copyfilea",
+    "copyfilew",
+    "flushprocesswritebuffers",
+    "freeresource",
+    "getprivateprofilesectiona",
+    "getprivateprofilesectionw",
+    "getsystemtimeadjustment",
+    "getcurrentprocessornumber",
+    "idntoascii",
+    "idntonameprepunicode",
+    "idntounicode",
+    "initializeconditionvariable",
+    "isbadreadptr",
+    "isnormalizedstring",
+    "k32enumprocesses",
+    "k32enumprocessmodules",
+    "k32getmodulebasenamea",
+    "k32getmodulebasenamew",
+    "k32getmodulefilenameexa",
+    "k32getperformanceinfo",
+    "k32getprocessimagefilenamea",
+    "k32getprocessimagefilenamew",
+    "k32getprocessmemoryinfo",
+    "lstrcmpia",
+    "normalizestring",
+    "processidtosessionid",
+    "releasesrwlockexclusive",
+    "sleepconditionvariablecs",
+    "systemtimetofiletime",
+    "tryacquiresrwlockexclusive",
+    "wakeallconditionvariable",
+    "writeprivateprofilestringw",
+    // Host OS floor hardening: IOCP, named pipes, Vista+ threadpool, job objects.
+    "callnamedpipea",
+    "callnamedpipew",
+    "cancelioex",
+    "cancelthreadpoolio",
+    "closethreadpool",
+    "closethreadpoolcleanupgroup",
+    "closethreadpoolcleanupgroupmembers",
+    "closethreadpoolio",
+    "closethreadpooltimer",
+    "closethreadpoolwait",
+    "closethreadpoolwork",
+    "connectnamedpipe",
+    "createiocompletionport",
+    "createnamedpipea",
+    "createnamedpipew",
+    "createthreadpool",
+    "createthreadpoolcleanupgroup",
+    "createthreadpoolio",
+    "createthreadpooltimer",
+    "createthreadpoolwait",
+    "createthreadpoolwork",
+    "disconnectnamedpipe",
+    "getnamedpipeinfo",
+    "getoverlappedresultex",
+    "getqueuedcompletionstatus",
+    "getqueuedcompletionstatusex",
+    "isprocessinjob",
+    "isthreadpooltimerset",
+    "openjobobjecta",
+    "openjobobjectw",
+    "postqueuedcompletionstatus",
+    "queryinformationjobobject",
+    "queueuserworkitem",
+    "registerwaitforsingleobject",
+    "setinformationjobobject",
+    "setthreadpoolthreadmaximum",
+    "setthreadpoolthreadminimum",
+    "setthreadpooltimer",
+    "setthreadpoolwait",
+    "startthreadpoolio",
+    "submitthreadpoolwork",
+    "trysubmitthreadpoolcallback",
+    "terminatejobobject",
+    "transactnamedpipe",
+    "unregisterwait",
+    "unregisterwaitex",
+    "waitforthreadpooltimercallbacks",
+    "waitforthreadpoolwaitcallbacks",
+    "waitforthreadpoolworkcallbacks",
+    "waitnamedpipea",
+    "waitnamedpipew",
 ];
 
 pub fn dispatch_kernel32_extra(
@@ -640,6 +732,44 @@ pub fn dispatch_kernel32_extra(
         "getmodulefilenameexw" | "k32getmodulefilenameexw" => {
             Ok(Some(handle_get_module_file_name_ex_w(ctx)?))
         }
+        "k32getmodulefilenameexa" => Ok(Some(handle_k32_get_module_file_name_ex_a(ctx)?)),
+        "k32enumprocessmodules" => Ok(Some(handle_k32_enum_process_modules(ctx)?)),
+        "k32enumprocesses" => Ok(Some(handle_k32_enum_processes(ctx)?)),
+        "k32getmodulebasenamea" => Ok(Some(handle_k32_get_module_base_name_a(ctx)?)),
+        "k32getmodulebasenamew" => Ok(Some(handle_k32_get_module_base_name_w(ctx)?)),
+        "k32getprocessimagefilenamea" => Ok(Some(handle_k32_get_process_image_file_name_a(ctx)?)),
+        "k32getprocessimagefilenamew" => Ok(Some(handle_k32_get_process_image_file_name_w(ctx)?)),
+        "k32getprocessmemoryinfo" => Ok(Some(handle_k32_get_process_memory_info(ctx)?)),
+        "k32getperformanceinfo" => Ok(Some(handle_k32_get_performance_info(ctx)?)),
+        "freeresource" => Ok(Some(handle_free_resource(ctx)?)),
+        // normaliz.dll — the DLL Wine's PE `kernelbase.dll` forwards to for
+        // Unicode normalisation and IDN conversion.
+        "normalizestring" => Ok(Some(handle_normalize_string(ctx)?)),
+        "isnormalizedstring" => Ok(Some(handle_is_normalized_string(ctx)?)),
+        "idntoascii" => Ok(Some(handle_idn_to_ascii(ctx)?)),
+        "idntounicode" => Ok(Some(handle_idn_to_unicode(ctx)?)),
+        "idntonameprepunicode" => Ok(Some(handle_idn_to_nameprep_unicode(ctx)?)),
+        // Profile sections — Wine's `msacm32` / `avifil32` enumerate their
+        // driver sections from `DllMain`, and `WritePrivateProfileString` is
+        // how a shell layer persists a folder default.
+        "getprivateprofilesectionw" => Ok(Some(handle_get_private_profile_section_w(ctx)?)),
+        "getprivateprofilesectiona" => Ok(Some(handle_get_private_profile_section_a(ctx)?)),
+        "writeprivateprofilestringw" => Ok(Some(handle_write_private_profile_string_w(ctx)?)),
+        "copyfilew" => Ok(Some(handle_copy_file_w(ctx)?)),
+        "copyfilea" => Ok(Some(handle_copy_file_a(ctx)?)),
+        "lstrcmpia" => Ok(Some(handle_lstrcmpi_a(ctx)?)),
+        "isbadreadptr" => Ok(Some(handle_is_bad_read_ptr(ctx)?)),
+        "systemtimetofiletime" => Ok(Some(handle_system_time_to_file_time(ctx)?)),
+        "processidtosessionid" => Ok(Some(handle_process_id_to_session_id(ctx)?)),
+        "getsystemtimeadjustment" => Ok(Some(handle_get_system_time_adjustment(ctx)?)),
+        "getcurrentprocessornumber" => Ok(Some(handle_get_current_processor_number(ctx)?)),
+        "flushprocesswritebuffers" => Ok(Some(handle_flush_process_write_buffers(ctx)?)),
+        "acquiresrwlockexclusive" => Ok(Some(handle_acquire_srw_lock_exclusive(ctx)?)),
+        "tryacquiresrwlockexclusive" => Ok(Some(handle_try_acquire_srw_lock_exclusive(ctx)?)),
+        "releasesrwlockexclusive" => Ok(Some(handle_release_srw_lock_exclusive(ctx)?)),
+        "initializeconditionvariable" => Ok(Some(handle_initialize_condition_variable(ctx)?)),
+        "wakeallconditionvariable" => Ok(Some(handle_wake_all_condition_variable(ctx)?)),
+        "sleepconditionvariablecs" => Ok(Some(handle_sleep_condition_variable_cs(ctx)?)),
         "flushinstructioncache" => Ok(Some(handle_flush_instruction_cache(ctx)?)),
         "initonceinitialize" => Ok(Some(handle_init_once_initialize(ctx)?)),
         "initonceexecuteonce" => Ok(Some(handle_init_once_execute_once(ctx)?)),
@@ -939,6 +1069,67 @@ pub fn dispatch_kernel32_extra(
         "globalflags" => Ok(Some(handle_global_flags(ctx)?)),
         "globalrealloc" => Ok(Some(handle_global_realloc(ctx)?)),
         "getlocaleinfow" => Ok(Some(handle_get_locale_info_w(ctx)?)),
+        // Host OS floor hardening: IOCP, named pipes, Vista+ threadpool, job objects.
+        "createiocompletionport" => Ok(Some(os_floor::handle_create_io_completion_port(ctx)?)),
+        "postqueuedcompletionstatus" => {
+            Ok(Some(os_floor::handle_post_queued_completion_status(ctx)?))
+        }
+        "getqueuedcompletionstatus" => {
+            Ok(Some(os_floor::handle_get_queued_completion_status(ctx)?))
+        }
+        "getqueuedcompletionstatusex" => {
+            Ok(Some(os_floor::handle_get_queued_completion_status_ex(ctx)?))
+        }
+        "cancelioex" => Ok(Some(os_floor::handle_cancel_io(ctx)?)),
+        "getoverlappedresultex" => Ok(Some(os_floor::handle_get_overlapped_result(ctx)?)),
+        "createnamedpipew" => Ok(Some(os_floor::handle_create_named_pipe_w(ctx)?)),
+        "createnamedpipea" => Ok(Some(os_floor::handle_create_named_pipe_a(ctx)?)),
+        "connectnamedpipe" => Ok(Some(os_floor::handle_connect_named_pipe(ctx)?)),
+        "disconnectnamedpipe" => Ok(Some(os_floor::handle_disconnect_named_pipe(ctx)?)),
+        "waitnamedpipew" => Ok(Some(os_floor::handle_wait_named_pipe_w(ctx)?)),
+        "waitnamedpipea" => Ok(Some(os_floor::handle_wait_named_pipe_a(ctx)?)),
+        "getnamedpipeinfo" => Ok(Some(os_floor::handle_get_named_pipe_info(ctx)?)),
+        "callnamedpipew" | "callnamedpipea" | "transactnamedpipe" => {
+            Ok(Some(os_floor::handle_pipe_unsupported(ctx)?))
+        }
+        "createthreadpool"
+        | "createthreadpoolcleanupgroup"
+        | "createthreadpoolwork"
+        | "createthreadpooltimer"
+        | "createthreadpoolwait"
+        | "createthreadpoolio" => Ok(Some(os_floor::handle_tp_alloc(ctx)?)),
+        "closethreadpool"
+        | "closethreadpoolcleanupgroup"
+        | "closethreadpoolwork"
+        | "closethreadpooltimer"
+        | "closethreadpoolwait"
+        | "closethreadpoolio" => Ok(Some(os_floor::handle_tp_close(ctx)?)),
+        "closethreadpoolcleanupgroupmembers"
+        | "setthreadpoolthreadmaximum"
+        | "submitthreadpoolwork"
+        | "trysubmitthreadpoolcallback"
+        | "waitforthreadpoolworkcallbacks"
+        | "setthreadpooltimer"
+        | "waitforthreadpooltimercallbacks"
+        | "setthreadpoolwait"
+        | "waitforthreadpoolwaitcallbacks"
+        | "startthreadpoolio"
+        | "cancelthreadpoolio" => Ok(Some(os_floor::handle_tp_noop_void(ctx)?)),
+        "setthreadpoolthreadminimum" | "isthreadpooltimerset" | "queueuserworkitem" => {
+            Ok(Some(os_floor::handle_tp_noop_true(ctx)?))
+        }
+        "registerwaitforsingleobject" => {
+            Ok(Some(os_floor::handle_register_wait_for_single_object(ctx)?))
+        }
+        "unregisterwait" | "unregisterwaitex" => Ok(Some(os_floor::handle_unregister_wait(ctx)?)),
+        "openjobobjectw" => Ok(Some(os_floor::handle_open_job_object_w(ctx)?)),
+        "openjobobjecta" => Ok(Some(os_floor::handle_open_job_object_a(ctx)?)),
+        "setinformationjobobject" => Ok(Some(os_floor::handle_set_information_job_object(ctx)?)),
+        "queryinformationjobobject" => {
+            Ok(Some(os_floor::handle_query_information_job_object(ctx)?))
+        }
+        "terminatejobobject" => Ok(Some(os_floor::handle_terminate_job_object(ctx)?)),
+        "isprocessinjob" => Ok(Some(os_floor::handle_is_process_in_job(ctx)?)),
         // Console surface: the hot calls have their own arms above; the rest
         // live in `console` so this match does not grow a fourth screenful.
         _ => {

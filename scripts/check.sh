@@ -55,10 +55,11 @@ EOF
 # dev-dependencies are held to a separate (currently empty) list because a lower
 # layer's tests reaching upward is a different, equally real violation.
 #
-# Out of scope: external crates — `criterion` (dev-dep of wie-cpu) and the
-# platform-gated macOS deps in wie-cli (muda, rfd, objc2*, objc2-io-surface).
-# This check is about *internal* workspace edges only, so a new third-
-# party crate never needs an entry here.
+# Out of scope: non-GPU external crates — `criterion` (dev-dep of wie-cpu) and
+# the platform-gated macOS UI deps in wie-cli (muda, rfd, objc2-app-kit,
+# objc2-quartz-core). GPU/surface external crates (`objc2-metal`,
+# `objc2-io-surface`, `wgpu`, `metal`, etc.) ARE checked below: only
+# `safe-metal` may depend on them directly.
 #
 # Accepted deviation, encoded deliberately below: `wie-cli` depends on
 # `wie-winapi` directly and reaches around `wie-runtime`
@@ -88,6 +89,7 @@ check_deps() {
   # invariants. Adding the dependency back shows up below as an UNEXPECTED
   # edge; that is the failure this line's absence buys.
   local EXPECTED_EDGES=(
+    "wie-cli -> safe-metal"
     "wie-cli -> wie-pe"
     "wie-cli -> wie-runtime"
     "wie-runtime -> wie-cpu"
@@ -173,6 +175,35 @@ print("\n".join(sorted(rows)))
   if [[ -n "$missing_dev" ]]; then
     echo "MISSING internal dependency edge(s) [dev] (was listed in EXPECTED_DEV_EDGES and has been removed):"
     printf '%s\n' "$missing_dev" | print_rows
+    fail=1
+  fi
+
+  # GPU/surface isolation: no workspace crate except `safe-metal` may depend
+  # directly on Metal, IOSurface, or any other GPU API crate.
+  local forbidden_gpu
+  forbidden_gpu=$( (
+    cd "$ROOT"
+    cargo metadata --quiet --format-version 1 --no-deps | python3 -c '
+import json, sys
+forbidden = {
+    "objc2-metal", "objc2-io-surface", "metal", "wgpu", "wgpu-core",
+    "wgpu-hal", "ash", "vulkano", "glow", "glutin", "gl", "khronos-egl",
+}
+md = json.load(sys.stdin)
+bad = []
+for p in md["packages"]:
+    src = p["name"]
+    if src == "safe-metal":
+        continue
+    for d in p["dependencies"]:
+        if d["name"] in forbidden:
+            bad.append(src + " -> " + d["name"])
+print("\n".join(sorted(bad)))
+'
+  ) )
+  if [[ -n "$forbidden_gpu" ]]; then
+    echo "FORBIDDEN direct GPU dependency outside safe-metal:"
+    printf '%s\n' "$forbidden_gpu" | print_rows
     fail=1
   fi
 

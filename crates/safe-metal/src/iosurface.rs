@@ -177,6 +177,19 @@ impl IoSurface {
         &self.raw
     }
 
+    /// Raw pointer to the underlying `IOSurfaceRef`, for callers (such as a
+    /// `CALayer::setContents` bridge) that must pass the surface across an
+    /// untyped Objective-C API without depending on `objc2-io-surface`.
+    pub fn as_raw_ptr(&self) -> *const c_void {
+        std::ptr::from_ref(self.as_raw()).cast::<c_void>()
+    }
+
+    /// Whether the window server compositor (or another process) currently
+    /// holds a reference to this surface (`IOSurfaceGetUseCount() > 0`).
+    pub fn is_in_use(&self) -> bool {
+        self.raw.use_count() > 0
+    }
+
     /// Lock the surface for reading.
     ///
     /// Only one guard per surface may be alive: `IOSurfaceLock` nests within a
@@ -318,6 +331,12 @@ impl IoSurfaceWriteGuard<'_> {
         let start = self.surface.row_start(row);
         let end = start.checked_add(self.surface.row_len())?;
         self.bytes_mut().get_mut(start..end)
+    }
+
+    /// Row `row`'s pixels as 32-bit BGRA/RGBA words, padding excluded, or
+    /// `None` past the last row or if the row is not 4-byte aligned.
+    pub fn row_u32_mut(&mut self, row: u32) -> Option<&mut [u32]> {
+        bytemuck::try_cast_slice_mut(self.row_mut(row)?).ok()
     }
 }
 
@@ -525,5 +544,27 @@ mod tests {
         assert!(matches!(surface.lock_read(), Err(Error::IoSurface(_))));
         drop(guard);
         assert!(surface.lock_read().is_ok(), "the lock is released on drop");
+    }
+
+    #[test]
+    fn row_u32_mut_writes_words_and_unused_surface_reports_not_in_use() {
+        let Ok(surface) = IoSurface::new(4, 2, PixelFormat::Bgra8Unorm) else {
+            return;
+        };
+        assert!(
+            !surface.is_in_use(),
+            "fresh surface is not held by compositor"
+        );
+        assert!(!surface.as_raw_ptr().is_null());
+        {
+            let mut guard = surface.lock_write().expect("write lock");
+            let row = guard.row_u32_mut(1).expect("row 1");
+            assert_eq!(row.len(), 4);
+            row.copy_from_slice(&[0xFF11_2233, 0xFF44_5566, 0xFF77_8899, 0xFFAA_BBCC]);
+            assert!(guard.row_u32_mut(2).is_none());
+        }
+        let guard = surface.lock_read().expect("read lock");
+        let bytes = guard.row(1).expect("row 1 bytes");
+        assert_eq!(bytes.get(..4), Some(&0xFF11_2233u32.to_ne_bytes()[..]));
     }
 }

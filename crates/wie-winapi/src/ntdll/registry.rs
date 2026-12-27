@@ -193,6 +193,63 @@ fn split_nt_path(path: &str) -> Option<(u64, String)> {
     }
 }
 
+/// Handles `NTDLL.dll!NtDeleteKey` — `RegDeleteKey` for a handle this session
+/// opened: the key record and every record below it are dropped, and the stored
+/// values at-or-under the key go with them, so a later open of the same path
+/// sees a key that is gone.
+///
+/// `NtDeleteKey` takes no subkey name; the handle *is* the key, which is why a
+/// well-known hive root is `STATUS_INVALID_HANDLE` — Windows refuses to delete a
+/// root key, and no record names it.
+pub(super) fn handle_nt_delete_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let key_handle = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX (KeyHandle) for NtDeleteKey")?;
+    let state = &mut *ctx.state;
+    if !state
+        .process
+        .registry_keys
+        .iter()
+        .any(|key| key.handle == key_handle)
+    {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    }
+    let Some(path) = crate::advapi32::registry_key_full_path(state, key_handle) else {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+    let prefix = format!("{path}\\");
+    // Same shape `RegDeleteKey` uses: the key's own record and every record
+    // whose full path continues it. Collected first so the paths are resolved
+    // from an immutable state before the records are dropped.
+    let doomed: Vec<u64> = state
+        .process
+        .registry_keys
+        .iter()
+        .filter(|key| {
+            let Some(other) = crate::advapi32::registry_key_full_path(state, key.handle) else {
+                return false;
+            };
+            other == path || other.starts_with(&prefix)
+        })
+        .map(|key| key.handle)
+        .collect();
+    state
+        .process
+        .registry_keys
+        .retain(|key| !doomed.contains(&key.handle));
+    let root = state.file_io.bottle_root.clone();
+    {
+        let store = state.registry();
+        store.ensure_loaded(root.as_deref());
+        let _removed = store.delete_key(&path);
+    }
+    if root.is_some() {
+        state.registry().persist(root.as_deref());
+    }
+    ctx.finish(STATUS_SUCCESS)
+}
+
 /// The full hive path of a key handle (`HKCU\Software\Foo`), for the tests to
 /// assert what a created key actually resolves to.
 #[cfg(test)]

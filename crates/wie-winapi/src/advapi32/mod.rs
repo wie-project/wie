@@ -227,6 +227,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "regflushkey",
     "reggetvaluew",
     "regopenkeyexw",
+    "regqueryinfokeya",
+    "regqueryinfokeyw",
     "regqueryvaluea",
     "regqueryvaluew",
     "regsavekeya",
@@ -244,6 +246,7 @@ pub fn dispatch_advapi32_extra(
     let lowercase_name = name.to_ascii_lowercase();
     match lowercase_name.as_str() {
         "regopenkeyexw" => Ok(Some(handle_reg_open_key_ex_w(ctx)?)),
+        "regqueryinfokeyw" | "regqueryinfokeya" => Ok(Some(handle_reg_query_info_key(ctx)?)),
         // The legacy pair Wine's PE shell32 reaches for the explorer settings.
         "reggetvaluew" => Ok(Some(handle_reg_get_value_w(ctx)?)),
         "regqueryvaluew" => Ok(Some(handle_reg_query_value_w(ctx)?)),
@@ -936,6 +939,58 @@ fn handle_reg_flush_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     let root = state.file_io.bottle_root.clone();
     if root.is_some() {
         state.registry().persist(root.as_deref());
+    }
+    return_status(engine, ERROR_SUCCESS)
+}
+
+/// `LSTATUS RegQueryInfoKeyW/A(HKEY, LPTSTR lpClass, LPDWORD lpcchClass, LPDWORD lpReserved,
+/// LPDWORD lpcSubKeys, LPDWORD lpcbMaxSubKeyLen, LPDWORD lpcbMaxClassLen, LPDWORD lpcValues,
+/// LPDWORD lpcbMaxValueNameLen, LPDWORD lpcbMaxValueLen, LPDWORD lpcbSecurityDescriptor,
+/// PFILETIME lpftLastWriteTime)`
+fn handle_reg_query_info_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let key = engine.read_rcx().context("RegQueryInfoKey RCX")?;
+    if registry_key_full_path(state, key).is_none() {
+        return return_status(engine, ERROR_INVALID_HANDLE);
+    }
+    let subkey_count = state
+        .process
+        .registry_keys
+        .iter()
+        .filter(|k| k.parent == key)
+        .count() as u32;
+    let max_subkey_len = state
+        .process
+        .registry_keys
+        .iter()
+        .filter(|k| k.parent == key)
+        .map(|k| k.subkey.len() as u32)
+        .max()
+        .unwrap_or(0);
+
+    let lpcch_class = engine.read_r8().context("RegQueryInfoKey R8")?;
+    if lpcch_class != 0 {
+        write_guest_u32(engine, lpcch_class, 0)?;
+    }
+    let out_u32s: [(usize, u32); 7] = [
+        (4, subkey_count),
+        (5, max_subkey_len),
+        (6, 0),
+        (7, 0),
+        (8, 0),
+        (9, 0),
+        (10, 0),
+    ];
+    for (slot, val) in out_u32s {
+        let ptr = arg(engine, slot)?;
+        if ptr != 0 {
+            write_guest_u32(engine, ptr, val)?;
+        }
+    }
+    let ft_ptr = arg(engine, 11)?;
+    if ft_ptr != 0 {
+        write_guest_u64(engine, ft_ptr, 0)?;
     }
     return_status(engine, ERROR_SUCCESS)
 }

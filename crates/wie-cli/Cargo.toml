@@ -110,29 +110,10 @@ objc2-app-kit = { version = "0.2", features = ["NSView", "NSWindow", "NSPrintInf
 # objc2-app-kit 0.2 — the same objc2 0.5 line, so NSView::layer() hands back
 # exactly this CALayer type.
 objc2-quartz-core = { version = "0.2", features = ["CALayer", "CATransaction"] }
-# IOSurface: the CPU-written pixel buffer the layer shows instead of a Metal
-# drawable. Only the C bindings are used (IOSurfaceRef: create, lock/unlock,
-# bytes-per-row), so the `objc2` feature stays OFF and no second objc2 major
-# enters the type system — the surface reaches the 0.5-family CALayer as a raw
-# `contents` pointer.
-objc2-io-surface = { version = "0.3", default-features = false, features = [
-    "std",
-    "alloc",
-    "libc",
-    "IOSurfaceRef",
-    "IOSurfaceTypes",
-    "objc2-core-foundation",
-] }
-# The CoreFoundation half of IOSurfaceCreate's property dictionary (CFNumber /
-# CFString / CFDictionary) that objc2-io-surface's bindings take. Its `objc2`
-# feature is off for the same reason.
-objc2-core-foundation = { version = "0.3", default-features = false, features = [
-    "std",
-    "alloc",
-    "CFDictionary",
-    "CFNumber",
-    "CFString",
-] }
+# Safe IOSurface wrapper for `gui/present_layer.rs`: all GPU and IOSurface
+# FFI (`objc2-metal`, `objc2-io-surface`, `objc2-core-foundation`) lives
+# exclusively inside `safe-metal`.
+safe-metal = { path = "../safe-metal" }
 objc2 = { version = "0.5", default-features = false, features = ["std", "alloc"] }
 objc2-foundation = { version = "0.2", default-features = false, features = [
     "dispatch",

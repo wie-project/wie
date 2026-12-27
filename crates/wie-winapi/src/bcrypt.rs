@@ -1,0 +1,533 @@
+//! Handles `BCRYPT.dll` and `BCRYPTPRIMITIVES.dll` — Windows Cryptography API:
+//! Next Generation (CNG) (string dispatch).
+//!
+//! Wine 11.0's `bcrypt.dll` delegates actual crypto operations to `bcrypt.so`
+//! via unixlibs, which WIE intentionally does not expose. Implementing CNG
+//! directly on the host in pure Rust (`sha1`, `sha2`, `/dev/urandom`, zero
+//! `unsafe`) gives both direct callers (Rust `getrandom`/`rand`, Go, Python,
+//! OpenSSL, .NET) and Wine's `crypt32.dll` / `ncrypt.dll` real hashing, HMAC,
+//! PBKDF2, and CSPRNG.
+
+use std::fs::File;
+use std::io::Read;
+
+use ahash::{HashMap, HashMapExt};
+use anyhow::Result;
+use sha1::{Digest as _, Sha1};
+use sha2::{Sha256, Sha384, Sha512};
+
+use crate::guest_memory::{write_u32, write_u64};
+use crate::kernel32::{low_u32, read_wide_string_from_cpu};
+use crate::win64_args::arg;
+use crate::{HandlerContext, WinApiHandlerResult};
+
+const STATUS_SUCCESS: u64 = 0;
+const STATUS_INVALID_HANDLE: u64 = 0xC000_0008;
+const STATUS_INVALID_PARAMETER: u64 = 0xC000_000D;
+const STATUS_BUFFER_TOO_SMALL: u64 = 0xC000_0023;
+const STATUS_NOT_SUPPORTED: u64 = 0xC000_00BB;
+const STATUS_NOT_FOUND: u64 = 0xC000_0225;
+
+const BCRYPT_ALG_HANDLE_HMAC_FLAG: u32 = 0x0000_0008;
+
+/// Pseudo-handles defined by `bcrypt.h` (Windows 10+).
+const BCRYPT_SHA1_ALG_HANDLE: u64 = 0x0000_0031;
+const BCRYPT_SHA256_ALG_HANDLE: u64 = 0x0000_0041;
+const BCRYPT_SHA384_ALG_HANDLE: u64 = 0x0000_0051;
+const BCRYPT_SHA512_ALG_HANDLE: u64 = 0x0000_0061;
+const BCRYPT_HMAC_SHA1_ALG_HANDLE: u64 = 0x0000_00A1;
+const BCRYPT_HMAC_SHA256_ALG_HANDLE: u64 = 0x0000_00B1;
+const BCRYPT_HMAC_SHA384_ALG_HANDLE: u64 = 0x0000_00C1;
+const BCRYPT_HMAC_SHA512_ALG_HANDLE: u64 = 0x0000_00D1;
+const BCRYPT_RNG_ALG_HANDLE: u64 = 0x0000_0081;
+
+const FIRST_BCRYPT_HANDLE: u64 = 0x5400_0001;
+const MAX_CRYPTO_BUF: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlgKind {
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+    Rng,
+}
+
+impl AlgKind {
+    fn digest_len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+            Self::Rng => 0,
+        }
+    }
+
+    fn block_len(self) -> usize {
+        match self {
+            Self::Sha1 | Self::Sha256 => 64,
+            Self::Sha384 | Self::Sha512 => 128,
+            Self::Rng => 0,
+        }
+    }
+
+    fn hash_bytes(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha1 => Sha1::digest(data).to_vec(),
+            Self::Sha256 => Sha256::digest(data).to_vec(),
+            Self::Sha384 => Sha384::digest(data).to_vec(),
+            Self::Sha512 => Sha512::digest(data).to_vec(),
+            Self::Rng => Vec::new(),
+        }
+    }
+
+    fn hmac_bytes(self, key: &[u8], data: &[u8]) -> Vec<u8> {
+        let block = self.block_len();
+        if block == 0 {
+            return Vec::new();
+        }
+        let mut k = if key.len() > block {
+            self.hash_bytes(key)
+        } else {
+            key.to_vec()
+        };
+        k.resize(block, 0);
+
+        let mut ipad = Vec::with_capacity(block + data.len());
+        let mut opad = Vec::with_capacity(block + self.digest_len());
+        for &b in &k {
+            ipad.push(b ^ 0x36);
+            opad.push(b ^ 0x5c);
+        }
+        ipad.extend_from_slice(data);
+        let inner = self.hash_bytes(&ipad);
+        opad.extend_from_slice(&inner);
+        self.hash_bytes(&opad)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AlgEntry {
+    kind: AlgKind,
+    hmac: bool,
+}
+
+#[derive(Debug, Clone)]
+struct HashEntry {
+    kind: AlgKind,
+    hmac_key: Option<Vec<u8>>,
+    data: Vec<u8>,
+}
+
+/// Handle tables for `bcrypt.dll` / `bcryptprimitives.dll`.
+#[derive(Debug)]
+pub struct BcryptState {
+    algs: HashMap<u64, AlgEntry>,
+    hashes: HashMap<u64, HashEntry>,
+    next_handle: u64,
+}
+
+impl Default for BcryptState {
+    fn default() -> Self {
+        Self {
+            algs: HashMap::new(),
+            hashes: HashMap::new(),
+            next_handle: FIRST_BCRYPT_HANDLE,
+        }
+    }
+}
+
+impl BcryptState {
+    fn alloc_alg(&mut self, kind: AlgKind, hmac: bool) -> u64 {
+        let h = self.next_handle;
+        self.next_handle = h.saturating_add(1);
+        self.algs.insert(h, AlgEntry { kind, hmac });
+        h
+    }
+
+    fn resolve_alg(&self, handle: u64) -> Option<AlgEntry> {
+        if let Some(entry) = self.algs.get(&handle) {
+            return Some(entry.clone());
+        }
+        let (kind, hmac) = match handle {
+            BCRYPT_SHA1_ALG_HANDLE => (AlgKind::Sha1, false),
+            BCRYPT_SHA256_ALG_HANDLE => (AlgKind::Sha256, false),
+            BCRYPT_SHA384_ALG_HANDLE => (AlgKind::Sha384, false),
+            BCRYPT_SHA512_ALG_HANDLE => (AlgKind::Sha512, false),
+            BCRYPT_HMAC_SHA1_ALG_HANDLE => (AlgKind::Sha1, true),
+            BCRYPT_HMAC_SHA256_ALG_HANDLE => (AlgKind::Sha256, true),
+            BCRYPT_HMAC_SHA384_ALG_HANDLE => (AlgKind::Sha384, true),
+            BCRYPT_HMAC_SHA512_ALG_HANDLE => (AlgKind::Sha512, true),
+            BCRYPT_RNG_ALG_HANDLE => (AlgKind::Rng, false),
+            _ => return None,
+        };
+        Some(AlgEntry { kind, hmac })
+    }
+
+    fn alloc_hash(&mut self, entry: HashEntry) -> u64 {
+        let h = self.next_handle;
+        self.next_handle = h.saturating_add(1);
+        self.hashes.insert(h, entry);
+        h
+    }
+}
+
+crate::soft_dispatch::soft_exports! {
+    ("bcryptclosealgorithmprovider", handle_bcrypt_close_algorithm_provider),
+    ("bcryptcreatehash", handle_bcrypt_create_hash),
+    ("bcryptdecrypt", handle_bcrypt_not_supported),
+    ("bcryptderivekeypbkdf2", handle_bcrypt_derive_key_pbkdf2),
+    ("bcryptdestroyhash", handle_bcrypt_destroy_hash),
+    ("bcryptdestroykey", handle_bcrypt_status_ok),
+    ("bcryptduplicatehash", handle_bcrypt_duplicate_hash),
+    ("bcryptencrypt", handle_bcrypt_not_supported),
+    ("bcryptfinishhash", handle_bcrypt_finish_hash),
+    ("bcryptgenrandom", handle_bcrypt_gen_random),
+    ("bcryptgetfipsalgorithmmode", handle_bcrypt_get_fips_mode),
+    ("bcryptgetproperty", handle_bcrypt_get_property),
+    ("bcrypthash", handle_bcrypt_hash),
+    ("bcrypthashdata", handle_bcrypt_hash_data),
+    ("bcryptopenalgorithmprovider", handle_bcrypt_open_algorithm_provider),
+    ("bcryptsetproperty", handle_bcrypt_status_ok),
+    ("processprng", handle_process_prng),
+}
+
+/// Dispatch a `BCRYPT.dll` or `BCRYPTPRIMITIVES.dll` export by name.
+pub fn dispatch_bcrypt(
+    ctx: &mut HandlerContext<'_>,
+    name: &str,
+) -> Result<Option<WinApiHandlerResult>> {
+    crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
+}
+
+fn fill_random(len: usize) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    if len == 0 {
+        return Ok(buf);
+    }
+    let mut urandom = File::open("/dev/urandom")?;
+    urandom.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// `BOOL ProcessPrng(PBYTE pbData, SIZE_T cbData)` (`bcryptprimitives.dll`)
+fn handle_process_prng(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let ptr = ctx.engine.read_rcx()?;
+    let len = usize::try_from(ctx.engine.read_rdx()?).unwrap_or(usize::MAX);
+    if ptr == 0 || len > MAX_CRYPTO_BUF {
+        return ctx.finish(0);
+    }
+    let bytes = fill_random(len)?;
+    ctx.engine.mem_write(ptr, &bytes)?;
+    ctx.finish(1)
+}
+
+/// `NTSTATUS BCryptGenRandom(BCRYPT_ALG_HANDLE hAlgorithm, PUCHAR pbBuffer,
+/// ULONG cbBuffer, ULONG dwFlags)`
+fn handle_bcrypt_gen_random(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let _alg = ctx.engine.read_rcx()?;
+    let buf_va = ctx.engine.read_rdx()?;
+    let len = usize::try_from(low_u32(ctx.engine.read_r8()?, "BCryptGenRandom len")?).unwrap_or(0);
+    let _flags = ctx.engine.read_r9()?;
+    if buf_va == 0 || len > MAX_CRYPTO_BUF {
+        return ctx.finish(STATUS_INVALID_PARAMETER);
+    }
+    let bytes = fill_random(len)?;
+    ctx.engine.mem_write(buf_va, &bytes)?;
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// `NTSTATUS BCryptOpenAlgorithmProvider(BCRYPT_ALG_HANDLE *phAlgorithm,
+/// LPCWSTR pszAlgId, LPCWSTR pszImplementation, ULONG dwFlags)`
+fn handle_bcrypt_open_algorithm_provider(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let out_ptr = ctx.engine.read_rcx()?;
+    let alg_ptr = ctx.engine.read_rdx()?;
+    let _impl = ctx.engine.read_r8()?;
+    let flags = low_u32(ctx.engine.read_r9()?, "BCryptOpenAlgorithmProvider flags")?;
+    if out_ptr == 0 || alg_ptr == 0 {
+        return ctx.finish(STATUS_INVALID_PARAMETER);
+    }
+    let alg_name = read_wide_string_from_cpu(&mut *ctx.engine, alg_ptr, 64)?;
+    let kind = match alg_name.to_ascii_uppercase().as_str() {
+        "SHA1" => AlgKind::Sha1,
+        "SHA256" => AlgKind::Sha256,
+        "SHA384" => AlgKind::Sha384,
+        "SHA512" => AlgKind::Sha512,
+        "RNG" | "FIPS186DSARNG" | "DUALECRNG" => AlgKind::Rng,
+        _ => return ctx.finish(STATUS_NOT_FOUND),
+    };
+    let hmac = (flags & BCRYPT_ALG_HANDLE_HMAC_FLAG) != 0;
+    let handle = ctx.state.bcrypt().alloc_alg(kind, hmac);
+    write_u64(&mut *ctx.engine, out_ptr, handle)?;
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// `NTSTATUS BCryptCloseAlgorithmProvider(BCRYPT_ALG_HANDLE hAlgorithm, ULONG dwFlags)`
+fn handle_bcrypt_close_algorithm_provider(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let _flags = ctx.engine.read_rdx()?;
+    ctx.state.bcrypt().algs.remove(&handle);
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// `NTSTATUS BCryptGetProperty(BCRYPT_HANDLE hObject, LPCWSTR pszProperty,
+/// PUCHAR pbOutput, ULONG cbOutput, ULONG *pcbResult, ULONG dwFlags)`
+fn handle_bcrypt_get_property(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let prop_ptr = ctx.engine.read_rdx()?;
+    let out_va = ctx.engine.read_r8()?;
+    let out_len = low_u32(ctx.engine.read_r9()?, "BCryptGetProperty cbOutput")?;
+    let res_ptr = arg(&mut *ctx.engine, 4)?;
+    if prop_ptr == 0 || res_ptr == 0 {
+        return ctx.finish(STATUS_INVALID_PARAMETER);
+    }
+    let prop = read_wide_string_from_cpu(&mut *ctx.engine, prop_ptr, 64)?;
+    let kind = ctx
+        .state
+        .bcrypt()
+        .resolve_alg(handle)
+        .map(|a| a.kind)
+        .or_else(|| ctx.state.bcrypt().hashes.get(&handle).map(|h| h.kind));
+    let Some(kind) = kind else {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+    let value: u32 = match prop.as_str() {
+        "HashDigestLength" => u32::try_from(kind.digest_len()).unwrap_or(0),
+        "ObjectLength" => 128,
+        "HashBlockLength" => u32::try_from(kind.block_len()).unwrap_or(64),
+        _ => return ctx.finish(STATUS_NOT_SUPPORTED),
+    };
+    write_u32(&mut *ctx.engine, res_ptr, 4)?;
+    if out_va == 0 {
+        return ctx.finish(STATUS_SUCCESS);
+    }
+    if out_len < 4 {
+        return ctx.finish(STATUS_BUFFER_TOO_SMALL);
+    }
+    write_u32(&mut *ctx.engine, out_va, value)?;
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// `NTSTATUS BCryptCreateHash(BCRYPT_ALG_HANDLE hAlgorithm, BCRYPT_HASH_HANDLE *phHash,
+/// PUCHAR pbHashObject, ULONG cbHashObject, PUCHAR pbSecret, ULONG cbSecret, ULONG dwFlags)`
+fn handle_bcrypt_create_hash(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let alg_handle = ctx.engine.read_rcx()?;
+    let out_ptr = ctx.engine.read_rdx()?;
+    let _obj_va = ctx.engine.read_r8()?;
+    let _obj_len = ctx.engine.read_r9()?;
+    let secret_va = arg(&mut *ctx.engine, 4)?;
+    let secret_len = usize::try_from(low_u32(
+        arg(&mut *ctx.engine, 5)?,
+        "BCryptCreateHash cbSecret",
+    )?)
+    .unwrap_or(0);
+    if out_ptr == 0 {
+        return ctx.finish(STATUS_INVALID_PARAMETER);
+    }
+    let Some(alg) = ctx.state.bcrypt().resolve_alg(alg_handle) else {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+    if alg.kind == AlgKind::Rng {
+        return ctx.finish(STATUS_NOT_SUPPORTED);
+    }
+    let hmac_key = if alg.hmac || (secret_va != 0 && secret_len > 0) {
+        if secret_len > MAX_CRYPTO_BUF {
+            return ctx.finish(STATUS_INVALID_PARAMETER);
+        }
+        let mut key = vec![0u8; secret_len];
+        if secret_len > 0 && secret_va != 0 {
+            ctx.engine.mem_read(secret_va, &mut key)?;
+        }
+        Some(key)
+    } else {
+        None
+    };
+    let hash_handle = ctx.state.bcrypt().alloc_hash(HashEntry {
+        kind: alg.kind,
+        hmac_key,
+        data: Vec::new(),
+    });
+    write_u64(&mut *ctx.engine, out_ptr, hash_handle)?;
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// `NTSTATUS BCryptHashData(BCRYPT_HASH_HANDLE hHash, PUCHAR pbInput, ULONG cbInput, ULONG dwFlags)`
+fn handle_bcrypt_hash_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let in_va = ctx.engine.read_rdx()?;
+    let in_len =
+        usize::try_from(low_u32(ctx.engine.read_r8()?, "BCryptHashData cbInput")?).unwrap_or(0);
+    let _flags = ctx.engine.read_r9()?;
+    if in_len > MAX_CRYPTO_BUF {
+        return ctx.finish(STATUS_INVALID_PARAMETER);
+    }
+    let mut chunk = vec![0u8; in_len];
+    if in_len > 0 {
+        if in_va == 0 {
+            return ctx.finish(STATUS_INVALID_PARAMETER);
+        }
+        ctx.engine.mem_read(in_va, &mut chunk)?;
+    }
+    let Some(entry) = ctx.state.bcrypt().hashes.get_mut(&handle) else {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+    entry.data.extend_from_slice(&chunk);
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// `NTSTATUS BCryptFinishHash(BCRYPT_HASH_HANDLE hHash, PUCHAR pbOutput, ULONG cbOutput, ULONG dwFlags)`
+fn handle_bcrypt_finish_hash(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let out_va = ctx.engine.read_rdx()?;
+    let out_len =
+        usize::try_from(low_u32(ctx.engine.read_r8()?, "BCryptFinishHash cbOutput")?).unwrap_or(0);
+    let _flags = ctx.engine.read_r9()?;
+    let Some(entry) = ctx.state.bcrypt().hashes.get(&handle).cloned() else {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+    let digest = match &entry.hmac_key {
+        Some(key) => entry.kind.hmac_bytes(key, &entry.data),
+        None => entry.kind.hash_bytes(&entry.data),
+    };
+    if out_va == 0 || out_len < digest.len() {
+        return ctx.finish(STATUS_BUFFER_TOO_SMALL);
+    }
+    ctx.engine.mem_write(out_va, &digest)?;
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// `NTSTATUS BCryptDestroyHash(BCRYPT_HASH_HANDLE hHash)`
+fn handle_bcrypt_destroy_hash(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    ctx.state.bcrypt().hashes.remove(&handle);
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// `NTSTATUS BCryptDuplicateHash(BCRYPT_HASH_HANDLE hHash, BCRYPT_HASH_HANDLE *phNewHash, ...)`
+fn handle_bcrypt_duplicate_hash(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let out_ptr = ctx.engine.read_rdx()?;
+    if out_ptr == 0 {
+        return ctx.finish(STATUS_INVALID_PARAMETER);
+    }
+    let Some(cloned) = ctx.state.bcrypt().hashes.get(&handle).cloned() else {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+    let new_handle = ctx.state.bcrypt().alloc_hash(cloned);
+    write_u64(&mut *ctx.engine, out_ptr, new_handle)?;
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// `NTSTATUS BCryptHash(BCRYPT_ALG_HANDLE hAlgorithm, PUCHAR pbSecret, ULONG cbSecret,
+/// PUCHAR pbInput, ULONG cbInput, PUCHAR pbOutput, ULONG cbOutput)`
+fn handle_bcrypt_hash(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let alg_handle = ctx.engine.read_rcx()?;
+    let secret_va = ctx.engine.read_rdx()?;
+    let secret_len =
+        usize::try_from(low_u32(ctx.engine.read_r8()?, "BCryptHash cbSecret")?).unwrap_or(0);
+    let input_va = ctx.engine.read_r9()?;
+    let input_len =
+        usize::try_from(low_u32(arg(&mut *ctx.engine, 4)?, "BCryptHash cbInput")?).unwrap_or(0);
+    let out_va = arg(&mut *ctx.engine, 5)?;
+    let out_len =
+        usize::try_from(low_u32(arg(&mut *ctx.engine, 6)?, "BCryptHash cbOutput")?).unwrap_or(0);
+    let Some(alg) = ctx.state.bcrypt().resolve_alg(alg_handle) else {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+    if input_len > MAX_CRYPTO_BUF || secret_len > MAX_CRYPTO_BUF {
+        return ctx.finish(STATUS_INVALID_PARAMETER);
+    }
+    let mut input = vec![0u8; input_len];
+    if input_len > 0 && input_va != 0 {
+        ctx.engine.mem_read(input_va, &mut input)?;
+    }
+    let digest = if alg.hmac || (secret_va != 0 && secret_len > 0) {
+        let mut key = vec![0u8; secret_len];
+        if secret_len > 0 && secret_va != 0 {
+            ctx.engine.mem_read(secret_va, &mut key)?;
+        }
+        alg.kind.hmac_bytes(&key, &input)
+    } else {
+        alg.kind.hash_bytes(&input)
+    };
+    if out_va == 0 || out_len < digest.len() {
+        return ctx.finish(STATUS_BUFFER_TOO_SMALL);
+    }
+    ctx.engine.mem_write(out_va, &digest)?;
+    ctx.finish(STATUS_SUCCESS)
+}
+
+/// `NTSTATUS BCryptDeriveKeyPBKDF2(BCRYPT_ALG_HANDLE hPrf, PUCHAR pbPassword, ULONG cbPassword,
+/// PUCHAR pbSalt, ULONG cbSalt, ULONGLONG cIterations, PUCHAR pbDerivedKey, ULONG cbDerivedKey, ULONG dwFlags)`
+fn handle_bcrypt_derive_key_pbkdf2(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let alg_handle = ctx.engine.read_rcx()?;
+    let pass_va = ctx.engine.read_rdx()?;
+    let pass_len =
+        usize::try_from(low_u32(ctx.engine.read_r8()?, "PBKDF2 cbPassword")?).unwrap_or(0);
+    let salt_va = ctx.engine.read_r9()?;
+    let salt_len =
+        usize::try_from(low_u32(arg(&mut *ctx.engine, 4)?, "PBKDF2 cbSalt")?).unwrap_or(0);
+    let iterations = arg(&mut *ctx.engine, 5)?;
+    let out_va = arg(&mut *ctx.engine, 6)?;
+    let out_len =
+        usize::try_from(low_u32(arg(&mut *ctx.engine, 7)?, "PBKDF2 cbDerivedKey")?).unwrap_or(0);
+    let Some(alg) = ctx.state.bcrypt().resolve_alg(alg_handle) else {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+    if iterations == 0 || out_va == 0 || out_len == 0 || out_len > MAX_CRYPTO_BUF {
+        return ctx.finish(STATUS_INVALID_PARAMETER);
+    }
+    let mut password = vec![0u8; pass_len];
+    if pass_len > 0 && pass_va != 0 {
+        ctx.engine.mem_read(pass_va, &mut password)?;
+    }
+    let mut salt = vec![0u8; salt_len];
+    if salt_len > 0 && salt_va != 0 {
+        ctx.engine.mem_read(salt_va, &mut salt)?;
+    }
+    let dlen = alg.kind.digest_len();
+    if dlen == 0 {
+        return ctx.finish(STATUS_NOT_SUPPORTED);
+    }
+    let mut derived = Vec::with_capacity(out_len);
+    let mut block_idx: u32 = 1;
+    while derived.len() < out_len {
+        let mut msg = Vec::with_capacity(salt.len() + 4);
+        msg.extend_from_slice(&salt);
+        msg.extend_from_slice(&block_idx.to_be_bytes());
+        let mut u = alg.kind.hmac_bytes(&password, &msg);
+        let mut t = u.clone();
+        for _ in 1..iterations {
+            u = alg.kind.hmac_bytes(&password, &u);
+            for (ti, ui) in t.iter_mut().zip(u.iter()) {
+                *ti ^= *ui;
+            }
+        }
+        let take = (out_len - derived.len()).min(t.len());
+        derived.extend_from_slice(&t[..take]);
+        block_idx = block_idx.saturating_add(1);
+    }
+    ctx.engine.mem_write(out_va, &derived)?;
+    ctx.finish(STATUS_SUCCESS)
+}
+
+fn handle_bcrypt_get_fips_mode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let out_ptr = ctx.engine.read_rcx()?;
+    if out_ptr != 0 {
+        ctx.engine.mem_write(out_ptr, &[0u8])?;
+    }
+    ctx.finish(STATUS_SUCCESS)
+}
+
+fn handle_bcrypt_status_ok(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(STATUS_SUCCESS)
+}
+
+fn handle_bcrypt_not_supported(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(STATUS_NOT_SUPPORTED)
+}

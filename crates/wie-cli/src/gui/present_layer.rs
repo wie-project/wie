@@ -43,15 +43,12 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString};
 use objc2_foundation::{CGPoint, CGRect, CGSize};
-use objc2_io_surface::{
-    IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceHeight,
-    kIOSurfacePixelFormat, kIOSurfaceWidth,
-};
 use objc2_quartz_core::{
     CAAutoresizingMask, CALayer, CATransaction, kCAFilterNearest, kCAGravityResize,
 };
+use safe_metal::iosurface::IoSurface;
+use safe_metal::texture::PixelFormat;
 use wie_runtime::host::{IRect, SurfaceFrame};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
@@ -67,32 +64,17 @@ use super::present::PresentOutcome;
 /// graphics working memory.
 const SURFACE_COUNT: usize = 3;
 
-/// Bytes per pixel of the guest frame (`0RGB` u32 words).
-const BYTES_PER_PIXEL: i32 = 4;
-
-/// `'BGRA'` — the surface pixel format.
+/// The alpha byte an opaque pixel word needs (guest frames are 0RGB).
 ///
 /// In memory a guest pixel is B,G,R,0 (a little-endian `0x00RRGGBB` word), which
-/// is exactly BGRA8 byte order, so the copy is a plain word-for-word move.
-///
-/// The alpha byte still needs a fix-up: guest pixels are 0RGB, so it is ALWAYS
-/// 0, and an IOSurface handed to Core Animation with alpha 0 composites as a
-/// fully transparent window (measured: a blank white view). `'BGRX'`, which
-/// would make the fourth byte don't-care, is not accepted by the compositor at
-/// all — measured, same blank window — so [`OPAQUE_ALPHA`] is OR-ed into every
-/// word instead. The GPU render target forces its alpha the same way.
-const PIXEL_FORMAT_BGRA: i32 = 0x4247_5241;
-
-/// The alpha byte an opaque pixel word needs (guest frames are 0RGB).
+/// is BGRA8 byte order, so the copy is a plain word-for-word move with alpha
+/// forced to `0xFF`. An IOSurface handed to Core Animation with alpha 0
+/// composites as fully transparent, and `'BGRX'` is rejected by the compositor.
 const OPAQUE_ALPHA: u32 = 0xFF00_0000;
-
-/// `IOSurfaceLock`'s option word: a plain read-write lock (no `ReadOnly`, no
-/// `AvoidSync`) — the CPU wants the surface quiesced while it writes.
-const LOCK_OPTIONS: IOSurfaceLockOptions = IOSurfaceLockOptions(0);
 
 /// One rotated IOSurface plus what it currently holds.
 struct FrameSurface {
-    surface: CFRetained<IOSurfaceRef>,
+    surface: IoSurface,
     /// The publish generation whose FULL frame this surface holds, or `None`
     /// when it has never been written. A region delta is relative to the
     /// previous publish, so it may only be applied over exactly that
@@ -277,7 +259,8 @@ impl LayerPresenter {
         let mut surfaces = Vec::with_capacity(SURFACE_COUNT);
         for _ in 0..SURFACE_COUNT {
             surfaces.push(FrameSurface {
-                surface: create_surface(width, height)?,
+                surface: IoSurface::new(width, height, PixelFormat::Bgra8Unorm)
+                    .map_err(|error| anyhow::anyhow!("layer present: {error}"))?,
                 synced: None,
             });
         }
@@ -342,7 +325,7 @@ impl LayerPresenter {
     fn in_use(&self, index: usize) -> bool {
         self.surfaces
             .get(index)
-            .is_some_and(|slot| slot.surface.use_count() > 0)
+            .is_some_and(|slot| slot.surface.is_in_use())
     }
 
     /// Write the whole frame into surface `index`.
@@ -456,7 +439,7 @@ fn publish_surface(
         // whatever is on screen rather than publishing a blank surface.
         return Ok(PresentOutcome::NotDrawn { retry: true });
     };
-    set_contents(layer, surface.as_raw());
+    set_contents(layer, surface);
     Ok(PresentOutcome::Drawn)
 }
 
@@ -466,12 +449,12 @@ fn publish_surface(
     unsafe_code,
     reason = "CALayer::setContents takes an untyped object pointer, and the IOSurface it must be given is a CoreFoundation object rather than an objc2 0.5 type"
 )]
-fn set_contents(layer: &CALayer, surface: &objc2_io_surface::IOSurfaceRef) {
-    // SAFETY: an IOSurfaceRef is a CoreFoundation object and a reference to it is
-    // the pointer `contents` documents for a CoreVideo/IOSurface image. The
-    // caller keeps the surface alive (the render target owns it, and this layer
-    // retains it as well).
-    let contents = unsafe { &*std::ptr::from_ref(surface).cast::<AnyObject>() };
+fn set_contents(layer: &CALayer, surface: &IoSurface) {
+    // SAFETY: an IOSurfaceRef is a CoreFoundation object and a pointer to it is
+    // what `contents` documents for a CoreVideo/IOSurface image. The caller
+    // keeps `surface` alive (the render target or presenter owns it, and this
+    // layer retains it as well).
+    let contents = unsafe { &*surface.as_raw_ptr().cast::<AnyObject>() };
     CATransaction::begin();
     CATransaction::setDisableActions(true);
     // SAFETY: `contents` is the live IOSurface above; `setContents` is the
@@ -561,63 +544,10 @@ fn attach_frame_layer(window: &Arc<Window>) -> Result<Retained<CALayer>> {
     Ok(layer)
 }
 
-/// Create one `width`×`height` `'BGRA'` IOSurface.
-#[expect(
-    unsafe_code,
-    reason = "IOSurfaceCreate takes a CFDictionary of property values, and the kIOSurface* keys are extern statics"
-)]
-fn create_surface(width: u32, height: u32) -> Result<CFRetained<IOSurfaceRef>> {
-    let width_number = CFNumber::new_i32(i32::try_from(width).context("IOSurface width")?);
-    let height_number = CFNumber::new_i32(i32::try_from(height).context("IOSurface height")?);
-    let element_bytes = CFNumber::new_i32(BYTES_PER_PIXEL);
-    let pixel_format = CFNumber::new_i32(PIXEL_FORMAT_BGRA);
-    // SAFETY: the `kIOSurface*` property keys are the IOSurface framework's own
-    // CFString constants; they are immutable for the process lifetime.
-    let keys: [&CFString; 4] = unsafe {
-        [
-            kIOSurfaceWidth,
-            kIOSurfaceHeight,
-            kIOSurfaceBytesPerElement,
-            kIOSurfacePixelFormat,
-        ]
-    };
-    let values: [&CFNumber; 4] = [&width_number, &height_number, &element_bytes, &pixel_format];
-    let properties: CFRetained<CFDictionary<CFString, CFNumber>> =
-        CFDictionary::from_slices(&keys, &values);
-    let properties: &CFDictionary = properties.as_ref();
-    // SAFETY: `properties` carries exactly the `CFString -> CFNumber` pairs
-    // IOSurfaceCreate documents for a width/height/bpp/pixel-format surface,
-    // which is what its untyped dictionary parameter expects.
-    let surface = unsafe { IOSurfaceRef::new(properties) }
-        .context("layer present: IOSurfaceCreate failed")?;
-    // CoreFoundation picks the row pitch (it pads), so check what came back: a
-    // pitch narrower than `width × 4` would make the copy loop overrun, and a
-    // pitch that is not a whole number of pixels would break the word-aligned
-    // row view the copy takes.
-    let row_bytes = usize::try_from(width).unwrap_or(0).saturating_mul(4);
-    if surface.width() < usize::try_from(width).unwrap_or(usize::MAX)
-        || surface.height() < usize::try_from(height).unwrap_or(usize::MAX)
-        || surface.bytes_per_row() < row_bytes
-        || surface.bytes_per_row() % 4 != 0
-    {
-        bail!(
-            "layer present: IOSurface {width}x{height} came back {w}x{h} with a {pitch} B row (< {row_bytes})",
-            w = surface.width(),
-            h = surface.height(),
-            pitch = surface.bytes_per_row(),
-        );
-    }
-    Ok(surface)
-}
-
 /// Copy `region` of `pixels` into `surface`, honouring the surface's own
-/// bytes-per-row (which the framework pads).
-#[expect(
-    unsafe_code,
-    reason = "the IOSurface's pixel memory is reached through the raw base pointer the C API returns, under IOSurfaceLock"
-)]
+/// bytes-per-row (which `safe_metal::iosurface::IoSurface` validates and pads).
 fn copy_into_surface(
-    surface: &IOSurfaceRef,
+    surface: &IoSurface,
     pixels: &[u32],
     stride: u32,
     frame_w: u32,
@@ -627,53 +557,31 @@ fn copy_into_surface(
     if region.width == 0 || region.height == 0 {
         return Ok(());
     }
-    let pitch = surface.bytes_per_row();
-    let row_bytes = usize::try_from(region.width).unwrap_or(0).saturating_mul(4);
-    if row_bytes > pitch {
-        bail!("layer present: region row {row_bytes} B wider than the surface's {pitch} B pitch");
-    }
     let pitch_words = usize::try_from(stride)
         .unwrap_or(0)
         .max(usize::try_from(frame_w).unwrap_or(0));
-    let frame_h_us = usize::try_from(frame_h).unwrap_or(0);
     let left = usize::try_from(region.left).unwrap_or(0);
-    let top = usize::try_from(region.top).unwrap_or(0);
     let width = usize::try_from(region.width).unwrap_or(0);
-    // SAFETY: `IOSurfaceLock` with a null seed pointer is the documented
-    // read-write lock; a non-zero `kern_return_t` is a failure, checked below.
-    let locked = unsafe { surface.lock(LOCK_OPTIONS, std::ptr::null_mut()) };
-    if locked != 0 {
-        bail!("layer present: IOSurfaceLock failed ({locked})");
-    }
-    // `base_address` is safe (the C function is marked non-null, so the binding
-    // panics on a NULL instead of returning an Option); the lock above is what
-    // makes dereferencing it exclusive to this thread.
-    let base = surface.base_address().as_ptr().cast::<u8>();
-    let mut failure = None;
-    for row in 0..usize::try_from(region.height).unwrap_or(0) {
-        let y = top.saturating_add(row);
-        if y >= frame_h_us {
-            failure = Some(anyhow::anyhow!(
-                "layer present: row {y} is past the {frame_h_us}-row frame"
-            ));
-            break;
+    let mut guard = surface
+        .lock_write()
+        .map_err(|error| anyhow::anyhow!("layer present: {error}"))?;
+    for row in 0..region.height {
+        let y = region.top.saturating_add(row);
+        if y >= frame_h {
+            bail!("layer present: row {y} is past the {frame_h}-row frame");
         }
-        let start = y.saturating_mul(pitch_words).saturating_add(left);
+        let start = usize::try_from(y)
+            .unwrap_or(0)
+            .saturating_mul(pitch_words)
+            .saturating_add(left);
         let Some(source) = pixels.get(start..start.saturating_add(width)) else {
-            failure = Some(anyhow::anyhow!(
-                "layer present: row {y} runs past the frame buffer"
-            ));
-            break;
+            bail!("layer present: row {y} runs past the frame buffer");
         };
-        let destination = y
-            .saturating_mul(pitch)
-            .saturating_add(left.saturating_mul(4));
-        // SAFETY: `destination..destination + 4 * source.len()` lies inside the
-        // locked surface (row `y` is below the surface height, and the row is
-        // `row_bytes <= pitch` long, `pitch` being a multiple of 4), and the
-        // base is 4-aligned for the same reason.
-        let target = unsafe {
-            std::slice::from_raw_parts_mut(base.add(destination).cast::<u32>(), source.len())
+        let Some(dest_row) = guard.row_u32_mut(y) else {
+            bail!("layer present: row {y} is outside the IOSurface");
+        };
+        let Some(target) = dest_row.get_mut(left..left.saturating_add(source.len())) else {
+            bail!("layer present: region row runs past the IOSurface width");
         };
         // An autovectorized word-at-a-time copy that also sets the alpha byte:
         // a plain memcpy would carry the guest's 0RGB alpha (0) into the
@@ -682,14 +590,6 @@ fn copy_into_surface(
         for (slot, word) in target.iter_mut().zip(source.iter()) {
             *slot = *word | OPAQUE_ALPHA;
         }
-    }
-    // SAFETY: unlocks the lock taken above — exactly once on every path.
-    let unlocked = unsafe { surface.unlock(LOCK_OPTIONS, std::ptr::null_mut()) };
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    if unlocked != 0 {
-        bail!("layer present: IOSurfaceUnlock failed ({unlocked})");
     }
     Ok(())
 }

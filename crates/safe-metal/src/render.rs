@@ -1737,7 +1737,7 @@ fn argument_index(index: u32, limit: u32, what: &'static str) -> Result<usize> {
 }
 
 /// Copy `bytes` into a buffer whose address is four-byte aligned.
-fn aligned_copy(bytes: &[u8]) -> Vec<u32> {
+pub(crate) fn aligned_copy(bytes: &[u8]) -> Vec<u32> {
     let mut words = vec![0_u32; bytes.len().div_ceil(4)];
     if let Some(destination) =
         bytemuck::cast_slice_mut::<u32, u8>(&mut words).get_mut(..bytes.len())
@@ -1748,7 +1748,7 @@ fn aligned_copy(bytes: &[u8]) -> Vec<u32> {
 }
 
 /// Whether `pointer` satisfies Metal's four-byte alignment for inline arguments.
-fn alignment_ok(pointer: *const u8) -> bool {
+pub(crate) fn alignment_ok(pointer: *const u8) -> bool {
     let address = pointer as usize;
     address.is_multiple_of(align_of::<u32>())
 }
