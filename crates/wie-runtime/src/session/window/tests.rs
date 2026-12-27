@@ -1578,3 +1578,26 @@ fn visible_descendants_are_placed_in_the_top_level() {
         .collect();
     assert_eq!(placed, [(a_button, 10, 10), (0x102, 13, 14)]);
 }
+
+/// A quit goes to the dialog that blocks the program, not to the window behind it.
+#[test]
+fn a_quit_closes_what_the_user_could_close() {
+    const FRAMED: u32 = 0x10CF_0000;
+    const DISABLED: u32 = 0x0800_0000;
+    let window = |handle: u64, style: u32, owned: bool| wie_winapi::port::MirrorWindow {
+        handle: Hwnd::from(handle),
+        visible: true,
+        style,
+        owned,
+        ..Default::default()
+    };
+    let menu = window(3, 0x9000_0000, false);
+    let palette = window(2, FRAMED, true);
+    let close = |main: u32, palette: &wie_winapi::port::MirrorWindow| {
+        super::to_close(&[window(1, main, false), palette.clone(), menu.clone()])
+    };
+    assert_eq!(close(FRAMED, &palette), [1]);
+    assert_eq!(close(FRAMED | DISABLED, &palette), [2]);
+    let stuck = window(2, FRAMED | DISABLED, true);
+    assert_eq!(close(FRAMED | DISABLED, &stuck), [1]);
+}
