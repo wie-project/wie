@@ -10,7 +10,8 @@ use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearance, NSAppearanceCustomization,
-    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor, NSMenu,
+    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSApplicationDidChangeScreenParametersNotification, NSColor, NSMenu,
     NSMenuDidBeginTrackingNotification, NSMenuDidEndTrackingNotification, NSScreen, NSWindow,
     NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility,
 };
@@ -109,6 +110,24 @@ fn follow_system_colors(proxy: EventLoopProxy<WieEvent>) {
     drop(token);
 }
 
+/// Report every change of the displays.
+#[expect(unsafe_code)]
+fn follow_displays(proxy: EventLoopProxy<WieEvent>) {
+    let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
+        drop(proxy.send_event(WieEvent::DisplaysChanged));
+    });
+    // SAFETY: as in `on_menu_tracking`; AppKit posts this on the main thread.
+    let token = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationDidChangeScreenParametersNotification),
+            None,
+            None,
+            &block,
+        )
+    };
+    drop(token);
+}
+
 /// Set up what holds for the whole process. The event loop exists by now, and
 /// with it winit's app delegate.
 #[expect(unsafe_code)]
@@ -138,6 +157,7 @@ pub(super) fn install(proxy: &EventLoopProxy<WieEvent>) {
         );
     }
     follow_system_colors(proxy.clone());
+    follow_displays(proxy.clone());
     crate::gui::menu_bar::connect(proxy.clone());
 }
 

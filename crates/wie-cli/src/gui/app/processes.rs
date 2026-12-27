@@ -301,6 +301,11 @@ impl ApplicationHandler<WieEvent> for GuestApps {
                     app.user_event(event_loop, WieEvent::ColorsChanged);
                 }
             }
+            WieEvent::DisplaysChanged => {
+                for app in self.apps() {
+                    app.user_event(event_loop, WieEvent::DisplaysChanged);
+                }
+            }
             WieEvent::KeepWaiting => self.quit_check = Some(Instant::now() + QUIT_PATIENCE),
             #[cfg(target_os = "macos")]
             event @ (WieEvent::MenuEvent(_) | WieEvent::Typed { .. }) => {

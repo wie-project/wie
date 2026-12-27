@@ -13,7 +13,7 @@ use wie_runtime::MenuNode;
 use wie_runtime::RuntimeSession;
 use wie_runtime::host::{
     Dimension, DisplayMetrics, FrameStyle, HOST_GEOMETRY_WPARAM, HostShow, Hwnd,
-    MessageQueueIdlePolicy, WindowLook, host_scale,
+    MessageQueueIdlePolicy, Monitor, WindowLook, host_scale, rect_of,
 };
 use wie_runtime::{GuiControl, GuiOutcome, run_windowed};
 
@@ -69,6 +69,8 @@ pub enum ScriptWindow {
 pub enum WieEvent {
     /// macOS went light or dark.
     ColorsChanged,
+    /// A display was added, removed or changed.
+    DisplaysChanged,
     /// Text that comes from no key (the emoji panel, the accent menu), and how
     /// many typed characters it replaces.
     Typed {
@@ -531,10 +533,19 @@ impl WieApp {
         }
     }
 
-    /// Whether a guest window of this LOGICAL size covers the whole desktop.
-    fn is_fullscreen_size(&self, width: u32, height: u32) -> bool {
-        width == u32::try_from(self.desktop.width).unwrap_or(u32::MAX)
-            && height == u32::try_from(self.desktop.height).unwrap_or(u32::MAX)
+    /// Where the display starts that a guest window of this LOGICAL size at
+    /// `origin` covers, if it covers one.
+    fn covered_display(
+        &self,
+        origin: Option<(i32, i32)>,
+        width: u32,
+        height: u32,
+    ) -> Option<(i32, i32)> {
+        let (x, y) = origin.unwrap_or_default();
+        let window = rect_of(x, y, width.cast_signed(), height.cast_signed());
+        let (left, top, right, bottom) = self.desktop.nearest_monitor(window).1.rect;
+        let covers = width == right.abs_diff(left) && height == bottom.abs_diff(top);
+        covers.then_some((left, top))
     }
 
     /// The frame a host window gets for a guest frame. A fullscreen window is
@@ -728,7 +739,9 @@ impl WieApp {
             // host it edge to edge, borderless, at the desktop origin. A
             // decorated window that size cannot fit the screen — AppKit would
             // clamp it and the guest's client would shrink under its feet.
-            let fullscreen = self.is_fullscreen_size(width, height);
+            let origin = handle.top_level_origin(hwnd);
+            let covered = self.covered_display(origin, width, height);
+            let fullscreen = covered.is_some();
             // Every top-level window presents the executable's own identity:
             // `DOOM Retro — <guest caption>`, or just the name when the guest
             // caption is empty. NOT limited to the first window: SDL opens a
@@ -765,15 +778,14 @@ impl WieApp {
             let look = handle.window_look(hwnd);
             #[cfg(target_os = "macos")]
             chrome::style_title_bar(&window, frame, look);
-            let asked = handle.top_level_origin(hwnd).filter(|&(x, y)| {
+            let asked = origin.filter(|&(x, y)| {
                 // (0, 0) is also what a guest that did not choose gets, and a
                 // window outside the desktop could not be moved back.
                 !fullscreen
                     && (!is_first || (x, y) != (0, 0))
-                    && x < self.desktop.width
-                    && y < self.desktop.height
-                    && x.saturating_add_unsigned(width) > 0
-                    && y.saturating_add_unsigned(height) > 0
+                    && self
+                        .desktop
+                        .shows(rect_of(x, y, width.cast_signed(), height.cast_signed()))
             });
             let origin = match asked {
                 Some((x, y)) => place_window(&window, x, y),
@@ -781,10 +793,10 @@ impl WieApp {
                     .filter(|_| !fullscreen)
                     .inspect(|&origin| post_host_move(handle, hwnd, origin)),
             };
-            if fullscreen {
-                // The desktop rect, not wherever the window manager would
-                // centre a window of this size.
-                window.set_outer_position(LogicalPosition::new(0.0, 0.0));
+            if let Some((x, y)) = covered {
+                // Not wherever the window manager would centre a window of
+                // this size.
+                window.set_outer_position(host_position(x, y));
                 hide_menu_bar_for_fullscreen();
             }
             // Fill THIS window's parent slot (keyed by its guest HWND) — the
@@ -1425,6 +1437,17 @@ impl ApplicationHandler<WieEvent> for WieApp {
             | WieEvent::Quit
             | WieEvent::ForceQuit
             | WieEvent::KeepWaiting => {}
+            WieEvent::DisplaysChanged => {
+                let Some(display) = primary_display_metrics() else {
+                    return;
+                };
+                if self.desktop != display {
+                    self.desktop = display;
+                    if let Some(handle) = &self.handle {
+                        handle.set_displays(display);
+                    }
+                }
+            }
             WieEvent::ColorsChanged => {
                 if let Some(handle) = &self.handle {
                     handle.post_colors_changed();
@@ -1471,7 +1494,9 @@ impl ApplicationHandler<WieEvent> for WieApp {
 #[cfg(target_os = "macos")]
 fn primary_display_metrics() -> Option<DisplayMetrics> {
     let marker = objc2::MainThreadMarker::new()?;
-    let screen = objc2_app_kit::NSScreen::mainScreen(marker)?;
+    let screens = objc2_app_kit::NSScreen::screens(marker);
+    // The one with the menu bar; `mainScreen` is that of the active window.
+    let screen = screens.firstObject()?;
     let size = screen.frame().size;
     let width = size.width.round();
     let height = size.height.round();
@@ -1483,15 +1508,24 @@ fn primary_display_metrics() -> Option<DisplayMetrics> {
     let scale = wie_runtime::host::host_scale();
     let point = |value: f64| (value * scale).round().clamp(0.0, f64::from(i32::MAX)) as i32;
     let mut display = DisplayMetrics::new(point(width), point(height));
+    let side = |value: f64| (value * scale).round() as i32;
     // AppKit counts from the bottom left corner, Windows from the top left.
-    let visible = screen.visibleFrame();
-    let top = height - visible.origin.y - visible.size.height;
-    display.work_area = (
-        point(visible.origin.x),
-        point(top),
-        point(visible.origin.x + visible.size.width),
-        point(top + visible.size.height),
-    );
+    let rect = |frame: objc2_foundation::NSRect| {
+        let top = height - frame.origin.y - frame.size.height;
+        (
+            side(frame.origin.x),
+            side(top),
+            side(frame.origin.x + frame.size.width),
+            side(top + frame.size.height),
+        )
+    };
+    display.work_area = rect(screen.visibleFrame());
+    for (slot, screen) in display.others.iter_mut().zip(screens.iter().skip(1)) {
+        *slot = Some(Monitor {
+            rect: rect(screen.frame()),
+            work: rect(screen.visibleFrame()),
+        });
+    }
     Some(display)
 }
 
