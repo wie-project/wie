@@ -15,7 +15,9 @@
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
-use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLOrigin, MTLSize};
+use objc2_metal::{
+    MTLBlitCommandEncoder, MTLBlitOption, MTLCommandBuffer, MTLCommandEncoder, MTLOrigin, MTLSize,
+};
 
 use crate::buffer::Buffer;
 use crate::command::{CommandBuffer, EncoderGuard};
@@ -117,6 +119,42 @@ impl TextureRegion {
             .saturating_add(row.saturating_mul(rows.saturating_sub(1)))
             .saturating_add(row_bytes);
         check_range(what, offset, needed, buffer.len())
+    }
+}
+
+/// Which plane of a texture a copy to or from a buffer moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Aspect {
+    /// The colour of a colour texture, or the only plane of a depth or stencil
+    /// one.
+    Whole,
+    /// The 32-bit depths of a combined depth-stencil texture.
+    Depth,
+    /// The 8-bit stencil values of a combined depth-stencil texture.
+    Stencil,
+}
+
+impl Aspect {
+    fn to_mtl(self) -> MTLBlitOption {
+        match self {
+            Self::Whole => MTLBlitOption::None,
+            Self::Depth => MTLBlitOption::DepthFromDepthStencil,
+            Self::Stencil => MTLBlitOption::StencilFromDepthStencil,
+        }
+    }
+
+    /// The layout of this plane's texels in a buffer.
+    fn buffer_format(self, texture: &Texture) -> Result<PixelFormat> {
+        let format = texture.pixel_format();
+        let combined = format.is_depth() && format.has_stencil();
+        match self {
+            Self::Whole if !combined => Ok(format),
+            Self::Depth if combined => Ok(PixelFormat::Depth32Float),
+            Self::Stencil if combined => Ok(PixelFormat::Stencil8),
+            _ => Err(Error::InvalidArgument(
+                "a combined depth-stencil texture is copied one plane at a time",
+            )),
+        }
     }
 }
 
@@ -301,7 +339,6 @@ impl BlitEncoder<'_> {
     /// [`Error::OutOfBounds`] when the box leaves the texture or the buffer, and
     /// [`Error::InvalidArgument`] for a pitch below one row or a combined
     /// depth-stencil format, whose planes have no single buffer layout.
-    #[expect(unsafe_code, reason = "Metal's copy is unchecked on the GPU side")]
     pub fn upload_region(
         &self,
         src: &Buffer,
@@ -310,11 +347,29 @@ impl BlitEncoder<'_> {
         dst: &Texture,
         region: &TextureRegion,
     ) -> Result<()> {
+        self.upload_plane(src, src_offset, pitches, dst, region, Aspect::Whole)
+    }
+
+    /// [`Self::upload_region`], into one plane of a depth-stencil texture.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::upload_region`], and [`Error::InvalidArgument`] when `dst` has
+    /// no such plane.
+    #[expect(unsafe_code, reason = "Metal's copy is unchecked on the GPU side")]
+    pub fn upload_plane(
+        &self,
+        src: &Buffer,
+        src_offset: u64,
+        pitches: (u64, u64),
+        dst: &Texture,
+        region: &TextureRegion,
+        aspect: Aspect,
+    ) -> Result<()> {
         let (origin, size) = region.check("blit texture region", dst)?;
-        reject_combined_depth(dst)?;
         region.check_buffer(
             "blit source buffer",
-            dst.pixel_format(),
+            aspect.buffer_format(dst)?,
             src,
             src_offset,
             pitches,
@@ -328,8 +383,8 @@ impl BlitEncoder<'_> {
         // and the pitched range it reads against `src`'s length.
         unsafe {
             self.raw
-                .copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                    src.raw(), offset, row, image, size, dst.raw(), slice, mip, origin,
+                .copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                    src.raw(), offset, row, image, size, dst.raw(), slice, mip, origin, aspect.to_mtl(),
                 );
         }
         Ok(())
@@ -340,7 +395,6 @@ impl BlitEncoder<'_> {
     /// # Errors
     ///
     /// As [`Self::upload_region`].
-    #[expect(unsafe_code, reason = "Metal's copy is unchecked on the GPU side")]
     pub fn download_region(
         &self,
         src: &Texture,
@@ -349,11 +403,29 @@ impl BlitEncoder<'_> {
         dst_offset: u64,
         pitches: (u64, u64),
     ) -> Result<()> {
+        self.download_plane(src, region, dst, dst_offset, pitches, Aspect::Whole)
+    }
+
+    /// [`Self::download_region`], out of one plane of a depth-stencil texture.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::download_region`], and [`Error::InvalidArgument`] when `src`
+    /// has no such plane.
+    #[expect(unsafe_code, reason = "Metal's copy is unchecked on the GPU side")]
+    pub fn download_plane(
+        &self,
+        src: &Texture,
+        region: &TextureRegion,
+        dst: &Buffer,
+        dst_offset: u64,
+        pitches: (u64, u64),
+        aspect: Aspect,
+    ) -> Result<()> {
         let (origin, size) = region.check("blit texture region", src)?;
-        reject_combined_depth(src)?;
         region.check_buffer(
             "blit destination buffer",
-            src.pixel_format(),
+            aspect.buffer_format(src)?,
             dst,
             dst_offset,
             pitches,
@@ -367,8 +439,8 @@ impl BlitEncoder<'_> {
         // and the pitched range it writes against `dst`'s length.
         unsafe {
             self.raw
-                .copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
-                    src.raw(), slice, mip, origin, size, dst.raw(), offset, row, image,
+                .copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                    src.raw(), slice, mip, origin, size, dst.raw(), offset, row, image, aspect.to_mtl(),
                 );
         }
         Ok(())
@@ -697,18 +769,6 @@ fn check_region(
                 "compressed blit regions must be block-aligned",
             ));
         }
-    }
-    Ok(())
-}
-
-/// Refuse a combined depth-stencil texture on one side of a buffer copy: Metal
-/// needs the plane named, and this crate has no caller that wants one plane.
-fn reject_combined_depth(texture: &Texture) -> Result<()> {
-    let format = texture.pixel_format();
-    if format.is_depth() && format.has_stencil() {
-        return Err(Error::InvalidArgument(
-            "a combined depth-stencil texture has no single buffer layout",
-        ));
     }
     Ok(())
 }

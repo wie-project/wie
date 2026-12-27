@@ -97,6 +97,8 @@ pub fn find_handler(library: &str, name: &str) -> Option<SoftHandler> {
         "opencl.dll" => crate::opencl::DISPATCH,
         "vulkan-1.dll" | "winevulkan.dll" => crate::vulkan::DISPATCH,
         "mapi32.dll" => crate::mapi32::DISPATCH,
+        // The rest of its names are found by `dispatch_opengl32`.
+        "opengl32.dll" => crate::gl::DISPATCH,
         _ => return None,
     };
     crate::soft_dispatch::find(table, name)

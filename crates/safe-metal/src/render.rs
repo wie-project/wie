@@ -43,7 +43,7 @@ use bytemuck::Pod;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCullMode,
+    MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCullMode, MTLDepthClipMode,
     MTLDrawIndexedPrimitivesIndirectArguments, MTLDrawPrimitivesIndirectArguments, MTLIndexType,
     MTLLoadAction, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderStages, MTLResource, MTLScissorRect, MTLStorageMode, MTLStoreAction,
@@ -58,15 +58,15 @@ use crate::pipeline::{PipelineInfo, RenderPipelineState, VertexFetch};
 use crate::query::VISIBILITY_SLOT_LEN;
 use crate::sampler::SamplerState;
 use crate::sync::Fence;
-use crate::texture::{PixelFormat, Texture, TextureUsage};
+use crate::texture::{MAX_TEXTURE_DIMENSION_2D, PixelFormat, Texture, TextureUsage};
 
 /// Colour attachments Metal allows in one render pass.
 const MAX_COLOR_ATTACHMENTS: usize = 8;
 /// Buffer arguments Metal guarantees per shader stage.
 const MAX_BUFFER_SLOTS: u32 = 31;
-/// Texture arguments Metal guarantees per shader stage. Every Metal feature
-/// set documents at least 31, which is the limit this crate enforces.
-const MAX_TEXTURE_SLOTS: u32 = 31;
+/// Texture arguments per shader stage of the Apple6 GPU family and later, which
+/// is every Apple Silicon Mac.
+pub const MAX_TEXTURE_SLOTS: u32 = 128;
 /// Sampler arguments Metal guarantees per shader stage.
 const MAX_SAMPLER_SLOTS: u32 = 16;
 /// Largest payload `setVertexBytes`/`setFragmentBytes` accepts.
@@ -325,6 +325,7 @@ impl StoreAction {
 pub struct ColorAttachment<'a> {
     texture: &'a Texture,
     mip_level: u32,
+    depth_plane: u32,
     load: ColorLoad,
     store: StoreAction,
     resolve_texture: Option<&'a Texture>,
@@ -336,6 +337,7 @@ impl<'a> ColorAttachment<'a> {
         Self {
             texture,
             mip_level: 0,
+            depth_plane: 0,
             load: ColorLoad::Load,
             store: StoreAction::Store,
             resolve_texture: None,
@@ -362,6 +364,12 @@ impl<'a> ColorAttachment<'a> {
     /// Render into `mip_level` instead of the base level.
     pub fn with_mip_level(mut self, mip_level: u32) -> Self {
         self.mip_level = mip_level;
+        self
+    }
+
+    /// Render into this plane of a 3D texture instead of the first.
+    pub fn with_depth_plane(mut self, depth_plane: u32) -> Self {
+        self.depth_plane = depth_plane;
         self
     }
 
@@ -450,6 +458,9 @@ pub struct RenderPassDescriptor<'a> {
     /// [`crate::query::RenderPassDescriptor::visibility_result_buffer`], so the
     /// mode and the buffer are described in one place.
     pub(crate) visibility: Option<&'a Buffer>,
+    /// The size when there is no attachment.
+    size: (u32, u32),
+    samples: u32,
 }
 
 impl fmt::Debug for RenderPassDescriptor<'_> {
@@ -483,6 +494,14 @@ impl<'a> RenderPassDescriptor<'a> {
         }
         self.colors.push(attachment);
         Ok(())
+    }
+
+    /// The size of a pass that has no attachments, and only runs shaders that
+    /// write somewhere else, and how many samples a pixel of it has. Attachments
+    /// say both for the others.
+    pub fn set_size_without_attachments(&mut self, width: u32, height: u32, samples: u32) {
+        self.size = (width, height);
+        self.samples = samples;
     }
 
     /// Set, or replace, the depth attachment.
@@ -621,9 +640,11 @@ impl RenderPassDescriptor<'_> {
 
     /// Check the description and fold it into the target every draw must match.
     fn validate(&self) -> Result<PassTarget> {
-        if self.colors.is_empty() && self.depth.is_none() && self.stencil.is_none() {
+        let empty = self.colors.is_empty() && self.depth.is_none() && self.stencil.is_none();
+        let fits = |side: u32| (1..=MAX_TEXTURE_DIMENSION_2D).contains(&side);
+        if empty && !(fits(self.size.0) && fits(self.size.1) && matches!(self.samples, 1 | 2 | 4)) {
             return Err(Error::InvalidArgument(
-                "a render pass needs at least one attachment",
+                "a render pass needs at least one attachment, or a size",
             ));
         }
         if self.colors.len() > MAX_COLOR_ATTACHMENTS {
@@ -632,6 +653,9 @@ impl RenderPassDescriptor<'_> {
             ));
         }
         let mut target = PassTarget::empty();
+        if empty {
+            target.fit(self.size.0, self.size.1, self.samples)?;
+        }
         for (index, attachment) in self.colors.iter().enumerate() {
             if attachment.texture.format.is_depth() || attachment.texture.format.has_stencil() {
                 return Err(Error::InvalidArgument(
@@ -648,6 +672,12 @@ impl RenderPassDescriptor<'_> {
                 ));
             }
             let (width, height, samples) = extent(attachment.texture, attachment.mip_level)?;
+            let depth = attachment.texture.depth.checked_shr(attachment.mip_level);
+            if attachment.depth_plane >= depth.unwrap_or(0).max(1) {
+                return Err(Error::InvalidArgument(
+                    "attachment depth plane is out of range",
+                ));
+            }
             self.validate_resolve(attachment, width, height, samples)?;
             target.fit(width, height, samples)?;
             if let Some(slot) = target.color_formats.get_mut(index) {
@@ -727,6 +757,11 @@ fn build_metal_descriptor(
     pass: &RenderPassDescriptor<'_>,
 ) -> Result<Retained<MTLRenderPassDescriptor>> {
     let descriptor = MTLRenderPassDescriptor::renderPassDescriptor();
+    if pass.colors.is_empty() && pass.depth.is_none() && pass.stencil.is_none() {
+        descriptor.setRenderTargetWidth(nsu(pass.size.0));
+        descriptor.setRenderTargetHeight(nsu(pass.size.1));
+        descriptor.setDefaultRasterSampleCount(nsu(pass.samples));
+    }
     let colors = descriptor.colorAttachments();
     for (index, attachment) in pass.colors.iter().enumerate() {
         // SAFETY: `push_color` never lets `index` reach eight, and a render pass
@@ -735,6 +770,7 @@ fn build_metal_descriptor(
         let (action, color) = attachment.load.to_mtl();
         slot.setTexture(Some(attachment.texture.raw()));
         slot.setLevel(nsu(attachment.mip_level));
+        slot.setDepthPlane(nsu(attachment.depth_plane));
         slot.setLoadAction(action);
         slot.setStoreAction(attachment.store.to_mtl());
         slot.setClearColor(color);
@@ -1129,8 +1165,8 @@ impl RenderEncoder<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] when `index` is not below Metal's 31 texture
-    /// slots.
+    /// [`Error::InvalidArgument`] when `index` is not below
+    /// [`MAX_TEXTURE_SLOTS`].
     pub fn set_vertex_texture(&mut self, index: u32, texture: &Texture) -> Result<()> {
         self.bind_texture(Stage::Vertex, index, texture)
     }
@@ -1148,7 +1184,7 @@ impl RenderEncoder<'_> {
     fn bind_texture(&mut self, stage: Stage, index: u32, texture: &Texture) -> Result<()> {
         let encoder = self.raw_encoder()?;
         let slot_index = argument_index(index, MAX_TEXTURE_SLOTS, "texture argument index")?;
-        // SAFETY: `slot_index` is below Metal's 31 texture slots and the caller
+        // SAFETY: `slot_index` is below `MAX_TEXTURE_SLOTS` and the caller
         // keeps `texture` alive while the command buffer may reference it.
         unsafe {
             match stage {
@@ -1203,8 +1239,9 @@ impl RenderEncoder<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] when a value is not finite, the extent is not
-    /// positive, or the depth range is not `0 <= znear <= zfar <= 1`.
+    /// [`Error::InvalidArgument`] when a value is not finite, the extent is empty,
+    /// or the depth range leaves `0..=1`. A negative height flips the picture, and
+    /// a near depth above the far one reverses it, as Metal and Vulkan both allow.
     pub fn set_viewport(
         &mut self,
         origin_x: f64,
@@ -1220,12 +1257,12 @@ impl RenderEncoder<'_> {
         {
             return Err(Error::InvalidArgument("viewport values must be finite"));
         }
-        if width <= 0.0 || height <= 0.0 {
+        if width <= 0.0 || height == 0.0 {
             return Err(Error::InvalidArgument("viewport must have a positive size"));
         }
-        if !(0.0..=1.0).contains(&znear) || !(0.0..=1.0).contains(&zfar) || znear > zfar {
+        if !(0.0..=1.0).contains(&znear) || !(0.0..=1.0).contains(&zfar) {
             return Err(Error::InvalidArgument(
-                "viewport depth range must satisfy 0 <= znear <= zfar <= 1",
+                "viewport depth range must lie in 0..=1",
             ));
         }
         let viewport = MTLViewport {
@@ -1305,6 +1342,17 @@ impl RenderEncoder<'_> {
         Ok(())
     }
 
+    /// Clamp depths outside the viewport's range instead of clipping there.
+    pub fn set_depth_clamp(&mut self, clamp: bool) -> Result<()> {
+        let encoder = self.raw_encoder()?;
+        encoder.setDepthClipMode(if clamp {
+            MTLDepthClipMode::Clamp
+        } else {
+            MTLDepthClipMode::Clip
+        });
+        Ok(())
+    }
+
     /// Bind a depth/stencil test state.
     ///
     /// Metal resets the depth bias and the stencil reference when this binds a
@@ -1312,8 +1360,14 @@ impl RenderEncoder<'_> {
     /// here too. Binding the state that is already current is skipped
     /// entirely; that keeps the bias and reference values set since then, which
     /// is what callers mean by re-binding the same state.
+    ///
+    /// Without a depth or stencil attachment nothing is bound: every test
+    /// passes, where Metal would test against a depth nobody wrote.
     pub fn set_depth_stencil_state(&mut self, state_ref: &DepthStencilState) -> Result<()> {
         let (encoder, state) = self.parts()?;
+        if state.target.depth_format.is_none() && state.target.stencil_format.is_none() {
+            return Ok(());
+        }
         let address = depth_stencil_address(state_ref);
         if state.depth_stencil == Some(address) {
             bump(&mut state.stats.redundant_skipped);
@@ -1532,7 +1586,12 @@ impl RenderEncoder<'_> {
             return Ok(());
         }
         check_index_buffer(index_count, index_type, index_buffer, index_offset)?;
-        let vertex_range = scan_indices(index_count, index_type, index_buffer, index_offset)?;
+        let strip = matches!(
+            primitive,
+            PrimitiveType::LineStrip | PrimitiveType::TriangleStrip
+        );
+        let vertex_range =
+            scan_indices(index_count, index_type, index_buffer, index_offset, strip)?;
         self.draw_indexed_primitives(
             primitive,
             index_count,
@@ -1608,6 +1667,56 @@ impl RenderEncoder<'_> {
             base_vertex,
             base_instance,
         )
+    }
+
+    /// Draw with indices the CPU cannot scan, because the GPU writes them.
+    ///
+    /// As with an indirect draw, an index past the bound vertex buffers reaches
+    /// past them on the GPU; only the index range itself is checked.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MissingBinding`] when no pipeline is bound, and
+    /// [`Error::OutOfBounds`] when the indices reach past their buffer.
+    #[expect(
+        unsafe_code,
+        clippy::too_many_arguments,
+        reason = "drawIndexedPrimitives is an unsafe call and the parameters mirror it"
+    )]
+    pub fn draw_indexed_primitives_unscanned(
+        &mut self,
+        primitive: PrimitiveType,
+        index_count: u32,
+        index_type: IndexType,
+        index_buffer: &Buffer,
+        index_offset: u64,
+        instance_count: u32,
+        base_vertex: i32,
+        base_instance: u32,
+    ) -> Result<()> {
+        if index_count == 0 || instance_count == 0 {
+            return Ok(());
+        }
+        let (encoder, state) = self.parts()?;
+        ready_pipeline(&state.pipeline)?;
+        check_index_buffer(index_count, index_type, index_buffer, index_offset)?;
+        let base_vertex = isize::try_from(base_vertex)
+            .map_err(|_| Error::InvalidArgument("base vertex does not fit Metal's index type"))?;
+        // SAFETY: a pipeline is bound and the index range lies inside its buffer.
+        unsafe {
+            encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+                primitive.to_mtl(),
+                nsu(index_count),
+                index_type.to_mtl(),
+                index_buffer.raw(),
+                nsu_u64(index_offset),
+                nsu(instance_count),
+                base_vertex,
+                nsu(base_instance),
+            );
+        }
+        bump(&mut state.stats.draws);
+        Ok(())
     }
 
     /// Draw, reading the vertex and instance counts from `indirect_buffer`.
@@ -2017,6 +2126,7 @@ fn scan_indices(
     index_type: IndexType,
     index_buffer: &Buffer,
     index_offset: u64,
+    restarts: bool,
 ) -> Result<IndexRange> {
     if index_buffer.raw().storageMode() != MTLStorageMode::Shared {
         return Err(Error::InvalidArgument(
@@ -2049,16 +2159,21 @@ fn scan_indices(
             let indices: &[u16] = bytemuck::try_cast_slice(region).map_err(|_| {
                 Error::InvalidArgument("index buffer contents are not 16-bit aligned")
             })?;
-            (
-                indices.iter().copied().min().map(u32::from),
-                indices.iter().copied().max().map(u32::from),
-            )
+            let used = || {
+                let indices = indices.iter().copied();
+                indices.filter(|index| !restarts || *index != u16::MAX)
+            };
+            (used().min().map(u32::from), used().max().map(u32::from))
         }
         IndexType::U32 => {
             let indices: &[u32] = bytemuck::try_cast_slice(region).map_err(|_| {
                 Error::InvalidArgument("index buffer contents are not 32-bit aligned")
             })?;
-            (indices.iter().copied().min(), indices.iter().copied().max())
+            let used = || {
+                let indices = indices.iter().copied();
+                indices.filter(|index| !restarts || *index != u32::MAX)
+            };
+            (used().min(), used().max())
         }
     };
     match (min, max) {
@@ -2710,8 +2825,11 @@ mod tests {
         let error = begin(&command_buffer, &pass).expect_err("a pass needs an attachment");
         assert_eq!(
             error,
-            Error::InvalidArgument("a render pass needs at least one attachment")
+            Error::InvalidArgument("a render pass needs at least one attachment, or a size")
         );
+        let mut pass = RenderPassDescriptor::new();
+        pass.set_size_without_attachments(16, 8, 4);
+        begin(&command_buffer, &pass).expect("a size is enough");
     }
 
     #[test]

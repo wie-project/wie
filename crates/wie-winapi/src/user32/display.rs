@@ -370,9 +370,9 @@ pub fn handle_enum_display_monitors(ctx: &mut HandlerContext<'_>) -> Result<WinA
     .into())
 }
 
-/// Sets the ids of these walks apart from those of the font and DirectInput
-/// enumerations, which the runtime continues through the same door.
-const WALK_IDS: u64 = 1 << 62;
+/// Sets the ids of these walks apart from those of the window, font and
+/// DirectInput enumerations, which the runtime continues through the same door.
+const WALK_IDS: u64 = 1 << 61;
 
 /// Whether the enumeration `id` walks the displays. Its callback takes a
 /// pointer in R8, where a font callback takes 32 bits.

@@ -917,7 +917,7 @@ impl BlendState {
 }
 
 /// Which of a colour attachment's channels a fragment may write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ColorWriteMask(u8);
 
 impl ColorWriteMask {
@@ -1178,12 +1178,6 @@ impl RenderPipelineDescriptor {
                     "stencil format must match the depth format",
                 ));
             }
-        }
-
-        if self.color_attachments.is_empty() && self.depth_format.is_none() {
-            return Err(Error::InvalidArgument(
-                "pipeline needs a colour or depth attachment",
-            ));
         }
 
         for (index, (attachment_index, attachment)) in self.color_attachments.iter().enumerate() {
@@ -1566,9 +1560,8 @@ fragment float4 flat_fragment() {
             RenderPipelineDescriptor::new(library.function("vertex_entry").expect("vertex"));
         assert_eq!(
             no_attachments.validate(),
-            Err(Error::InvalidArgument(
-                "pipeline needs a colour or depth attachment"
-            ))
+            Ok(()),
+            "its shaders may write to buffers"
         );
     }
 

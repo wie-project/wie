@@ -555,8 +555,12 @@ fn post_click(handle: &GuestHandle, x: u32, y: u32, right: bool) {
 
 /// Drag with the left button from one client point to another.
 fn post_drag(handle: &GuestHandle, from: (u32, u32), to: (u32, u32)) {
+    // A hand passes through many points: a guest may add up what each move
+    // changes, so one move alone is only its starting point.
+    let middle = (from.0.midpoint(to.0), from.1.midpoint(to.1));
     for (message, held, (x, y)) in [
         (input::WM_LBUTTONDOWN, input::MK_LBUTTON, from),
+        (input::WM_MOUSEMOVE, input::MK_LBUTTON, middle),
         (input::WM_MOUSEMOVE, input::MK_LBUTTON, to),
         (input::WM_LBUTTONUP, 0, to),
     ] {

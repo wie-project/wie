@@ -347,7 +347,7 @@ mod tests {
     }
 
     /// The pointer a `MONITORENUMPROC` takes in R8 arrives whole, and a
-    /// `FONTENUMPROC` keeps its own order.
+    /// `FONTENUMPROC` and a `WNDENUMPROC` keep their own order.
     #[test]
     fn a_display_walk_and_a_font_enumeration_order_their_arguments() {
         let request = GuestCallbackRequest {
@@ -365,8 +365,10 @@ mod tests {
                 .expect("frame install");
             [engine.rcx, engine.rdx, engine.r8, engine.r9]
         };
-        assert_eq!(arguments(1 << 62), [1, 2, 0x4_0000_0003, 4]);
-        assert_eq!(arguments(1), [1, 0x4_0000_0003, 2, 4]);
+        assert_eq!(arguments(1 << 61), [1, 2, 0x4_0000_0003, 4]);
+        for others in [1, 1 << 62] {
+            assert_eq!(arguments(others), [1, 0x4_0000_0003, 2, 4]);
+        }
     }
 
     /// Minimal `CpuEngine` recording guest memory and the frame registers.

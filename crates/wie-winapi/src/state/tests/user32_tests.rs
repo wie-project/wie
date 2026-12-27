@@ -2017,27 +2017,56 @@ fn test_set_foreground_window_activates_and_focuses() {
 #[test]
 fn test_get_key_state_lags_behind_unread_messages() {
     const VK_CONTROL: u64 = 0x11;
+    const VK_LCONTROL: usize = 0xA2;
+    const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
+    const REPEAT: u64 = 1 << 30;
+    const BUFFER_VA: u64 = 0x4000;
     let mut engine = test_engine();
     let mut state = default_winapi_state();
+    // Both readers, which must agree.
     let mut held = |state: &mut WinApiState| {
         write_regs(&mut engine, VK_CONTROL, 0, 0, 0, STACK_TOP);
-        user32::handle_get_key_state(&mut HandlerContext::new(
+        let one = user32::handle_get_key_state(&mut HandlerContext::new(
             &mut engine,
             test_environment(),
             state,
         ))
         .expect("GetKeyState")
-        .return_value
+        .return_value;
+        write_regs(&mut engine, BUFFER_VA, 0, 0, 0, STACK_TOP);
+        user32::handle_get_keyboard_state(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            state,
+        ))
+        .expect("GetKeyboardState");
+        let mut all = [0_u8; 256];
+        engine.mem_read(BUFFER_VA, &mut all).expect("read");
+        assert_eq!(one == 0xFF80, all[VK_CONTROL as usize] == 0x80);
+        assert_eq!(all[VK_LCONTROL], all[VK_CONTROL as usize]);
+        one
+    };
+    let queue = |state: &mut WinApiState, message, lparam| {
+        state
+            .post_message(crate::handles::Hwnd::NULL, message, VK_CONTROL, lparam)
+            .expect("post");
+    };
+    let unqueue = |state: &mut WinApiState| {
+        let tid = state.kernel.threads.current_tid();
+        state.lock_message_queue().queues.pop_back(tid);
     };
     // The host has already seen the release; the guest has not read it.
-    state
-        .post_message(crate::handles::Hwnd::NULL, WM_KEYUP, VK_CONTROL, 0)
-        .expect("post");
+    queue(&mut state, WM_KEYUP, 0);
     assert_eq!(held(&mut state), 0xFF80);
-    let tid = state.kernel.threads.current_tid();
-    state.lock_message_queue().queues.pop_back(tid);
+    unqueue(&mut state);
     assert_eq!(held(&mut state), 0);
+    // An unread first press: still up. An unread repeat: already down.
+    queue(&mut state, WM_KEYDOWN, 0);
+    assert_eq!(held(&mut state), 0);
+    unqueue(&mut state);
+    queue(&mut state, WM_KEYDOWN, REPEAT);
+    assert_eq!(held(&mut state), 0xFF80);
 }
 
 /// A guest that keeps the caption area for its client (Chromium) draws its own

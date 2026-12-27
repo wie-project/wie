@@ -114,6 +114,52 @@ impl Buffer {
         Ok(Self { raw, len })
     }
 
+    /// Let the GPU use `len` bytes of host memory at `base` in place, without a
+    /// copy. `owner` keeps that memory alive and is dropped when Metal is done
+    /// with the buffer, which can be after this value is gone.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `len` is zero, and [`Error::Creation`]
+    /// when Metal refuses the range: both ends must be page-aligned.
+    ///
+    /// # Safety
+    ///
+    /// `base..base + len` must stay mapped readable and writable for as long as
+    /// `owner` lives.
+    #[expect(unsafe_code, reason = "Metal takes the caller's memory by raw pointer")]
+    pub unsafe fn over_pages<T: Send + Sync + 'static>(
+        device: &Device,
+        base: std::ptr::NonNull<u8>,
+        len: u64,
+        owner: T,
+    ) -> Result<Self> {
+        check_allocation(device, len)?;
+        let owner = std::sync::Mutex::new(Some(owner));
+        let release = block2::RcBlock::new(move |_: std::ptr::NonNull<std::ffi::c_void>, _| {
+            drop(
+                owner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take(),
+            );
+        });
+        // SAFETY: the caller promises the range outlives `owner`, which the
+        // deallocator block holds until Metal has released the buffer.
+        let raw = unsafe {
+            device
+                .raw()
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    base.cast(),
+                    to_ns(len)?,
+                    StorageMode::Shared.resource_options(),
+                    Some(&release),
+                )
+        }
+        .ok_or(Error::Creation("buffer over host pages"))?;
+        Ok(Self { raw, len })
+    }
+
     /// Wrap an already-allocated `MTLBuffer` (e.g. sub-allocated from a `Heap`).
     pub(crate) fn from_raw(raw: Retained<ProtocolObject<dyn MTLBuffer>>, len: u64) -> Self {
         Self { raw, len }
@@ -328,6 +374,35 @@ mod tests {
         buffer.read(0, &mut back).unwrap();
         assert_eq!(back, data);
         assert_eq!(buffer.len(), 256);
+    }
+
+    /// The GPU writes the caller's own memory, and that memory is let go only
+    /// once Metal has dropped the buffer.
+    #[test]
+    #[expect(unsafe_code, reason = "the function under test is unsafe")]
+    fn a_buffer_over_pages_is_the_callers_memory() {
+        const PAGE: usize = 16 * 1024;
+        let Some(device) = device() else {
+            return;
+        };
+        #[repr(align(16384))]
+        struct Pages([u8; PAGE]);
+        let owner = std::sync::Arc::new(Pages([0; PAGE]));
+        let base = std::ptr::NonNull::from(&owner.0).cast::<u8>();
+        // SAFETY: `owner` keeps the page alive and is handed over.
+        let buffer = unsafe {
+            Buffer::over_pages(&device, base, 16_384, std::sync::Arc::clone(&owner)).unwrap()
+        };
+        let queue = device.new_command_queue().unwrap();
+        let commands = queue.command_buffer().unwrap();
+        let blit = crate::blit::begin(&commands).unwrap();
+        blit.fill_buffer(&buffer, 0, 16_384, 0xAB).unwrap();
+        blit.end();
+        drop(buffer);
+        assert!(std::sync::Arc::strong_count(&owner) == 2);
+        commands.commit().wait_until_completed();
+        // SAFETY: the page is alive and the GPU has finished writing it.
+        assert_eq!(unsafe { base.add(PAGE - 1).read_volatile() }, 0xAB);
     }
 
     #[test]
