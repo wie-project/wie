@@ -123,30 +123,31 @@ pub(crate) const IFACE_ASYNC_OPERATION: u16 = EXT_COM_WINRT_BASE + 3;
 /// 10 `Close`.
 pub(crate) const IFACE_ASYNC_INFO: u16 = EXT_COM_WINRT_BASE + 4;
 
-/// `IVectorView<T>`: 6 `First`, 7 `GetAt`, 8 `get_Size`, 9 `IndexOf`,
-/// 10 `GetMany`.
+/// `IVectorView<T>`: 6 `GetAt`, 7 `get_Size`, 8 `IndexOf`, 9 `GetMany`.
 pub(crate) const IFACE_VECTOR_VIEW: u16 = EXT_COM_WINRT_BASE + 5;
 
-/// `IMapView<K,V>`: 6 `First`, 7 `Lookup`, 8 `get_Size`, 9 `HasKey`, 10 `Split`.
+/// `IMapView<K,V>`: 6 `Lookup`, 7 `get_Size`, 8 `HasKey`, 9 `Split`.
 pub(crate) const IFACE_MAP_VIEW: u16 = EXT_COM_WINRT_BASE + 6;
 
 /// A bare `IInspectable`: the shape of an object whose only contract is
 /// identity (`IPropertyValue` results, session-style tokens, …).
 pub(crate) const IFACE_INSPECTABLE: u16 = EXT_COM_WINRT_BASE + 7;
 
-/// `IStorageItem`: 6 `RenameAsync`, 7 `DeleteAsync`, 8 `get_IsOfType`,
-/// 9 `get_FileAttributes`, 10 `get_DateCreated`, 11 `get_Path`, 12 `get_Name`.
+/// `IStorageItem`: 6/7 `RenameAsync` (7 with an option), 8/9 `DeleteAsync` (9
+/// with an option), 10 `GetBasicPropertiesAsync`, 11 `get_Name`, 12 `get_Path`,
+/// 13 `get_Attributes`, 14 `get_DateCreated`, 15 `IsOfType`.
 pub(crate) const IFACE_STORAGE_ITEM: u16 = EXT_COM_WINRT_BASE + 8;
 
-/// `IStorageFolder`: the `IStorageItem` slots, then 13 `CreateFileAsync`,
-/// 14 `CreateFolderAsync`, 15 `GetFileAsync`, 16 `GetFolderAsync`,
-/// 17 `GetItemAsync`, 18 `GetFilesAsync`, 19 `GetFoldersAsync`,
-/// 20 `GetItemsAsync`.
+/// `IStorageFolder`: 6/7 `CreateFileAsync` (7 with an option),
+/// 8/9 `CreateFolderAsync` (9 with an option), 10 `GetFileAsync`,
+/// 11 `GetFolderAsync`, 12 `GetItemAsync`, 13 `GetFilesAsync`,
+/// 14 `GetFoldersAsync`, 15 `GetItemsAsync`. Its `IStorageItem` is another
+/// interface, through `QueryInterface`.
 pub(crate) const IFACE_STORAGE_FOLDER: u16 = EXT_COM_WINRT_BASE + 9;
 
-/// `IStorageFile`: the `IStorageItem` slots, then 13 `get_ContentType`,
-/// 14 `get_FileType`, 15 `OpenAsync`, 16 `OpenReadAsync`,
-/// 17 `OpenSequentialReadAsync`.
+/// `IStorageFile`: 6 `get_FileType`, 7 `get_ContentType`, 8 `OpenAsync`,
+/// 9 `OpenTransactedWriteAsync`, 10–12 `CopyAsync`, 13 `CopyAndReplaceAsync`,
+/// 14–16 `MoveAsync`, 17 `MoveAndReplaceAsync`.
 pub(crate) const IFACE_STORAGE_FILE: u16 = EXT_COM_WINRT_BASE + 0x0A;
 
 /// `IBuffer`: 6 `get_Capacity`, 7 `get_Length`, 8 `put_Length`.
@@ -155,16 +156,18 @@ pub(crate) const IFACE_BUFFER: u16 = EXT_COM_WINRT_BASE + 0x0B;
 /// `IMemoryBuffer`: 6 `CreateReference`.
 pub(crate) const IFACE_MEMORY_BUFFER: u16 = EXT_COM_WINRT_BASE + 0x0C;
 
-/// `IApplicationData`: 6 `get_LocalFolder`, 7 `get_RoamingFolder`,
-/// 8 `get_TemporaryFolder`, 9 `get_LocalPath`, 10 `get_Version`,
-/// 11 `ClearAsync`.
+/// `IApplicationData`: 6 `get_Version`, 7 `SetVersionAsync`, 8 `ClearAllAsync`,
+/// 9 `ClearAsync`, 10 `get_LocalSettings`, 11 `get_RoamingSettings`,
+/// 12 `get_LocalFolder`, 13 `get_RoamingFolder`, 14 `get_TemporaryFolder`,
+/// 15 `add_DataChanged`, 16 `remove_DataChanged`, 17 `SignalDataChanged`,
+/// 18 `get_RoamingStorageQuota`.
 pub(crate) const IFACE_APPLICATION_DATA: u16 = EXT_COM_WINRT_BASE + 0x0D;
 
 /// `IUriRuntimeClass`: 6 `get_AbsoluteUri`, 7 `get_DisplayUri`,
 /// 8 `get_Domain`, 9 `get_Extension`, 10 `get_Fragment`, 11 `get_Host`,
 /// 12 `get_Password`, 13 `get_Path`, 14 `get_Query`, 15 `get_QueryParsed`,
-/// 16 `get_RawUri`, 17 `get_SchemeName`, 18 `get_UserName`, 19 `Equals`,
-/// 20 `CombineUri`.
+/// 16 `get_RawUri`, 17 `get_SchemeName`, 18 `get_UserName`, 19 `get_Port`,
+/// 20 `get_Suspicious`, 21 `Equals`, 22 `CombineUri`.
 pub(crate) const IFACE_URI: u16 = EXT_COM_WINRT_BASE + 0x0E;
 
 /// `IPropertyValue`: 6 `get_Type`, 7 `get_IsNumericScalar`, 8 `GetUInt8`,
@@ -174,18 +177,16 @@ pub(crate) const IFACE_URI: u16 = EXT_COM_WINRT_BASE + 0x0E;
 /// 22 `GetTimeSpan`, 23 `GetPoint`, 24 `GetSize`, 25 `GetRect`.
 pub(crate) const IFACE_PROPERTY_VALUE: u16 = EXT_COM_WINRT_BASE + 0x0F;
 
-/// `IGamepad`: 6 `get_VendorId`, 7 `get_ProductId`, 8 `get_DisplayName`,
-/// 9 `get_Headset`, 10 `get_IsWireless`, 11 `get_User`, 12 `get_Gamepad`,
-/// 13 `add_HeadsetConnected`, 14 `remove_HeadsetConnected`,
-/// 15 `add_UserChanged`, 16 `remove_UserChanged`.
+/// `IGamepad`: 6 `get_Vibration`, 7 `put_Vibration`, 8 `GetCurrentReading`.
 pub(crate) const IFACE_GAMEPAD: u16 = EXT_COM_WINRT_BASE + 0x10;
 
 /// `ILanguage`: 6 `get_LanguageTag`, 7 `get_DisplayName`,
 /// 8 `get_NativeName`, 9 `get_ScriptName`.
 pub(crate) const IFACE_LANGUAGE: u16 = EXT_COM_WINRT_BASE + 0x11;
 
-/// `IGeographicRegion`: 6 `get_Code`, 7 `get_DisplayName`, 8 `get_NativeName`,
-/// 9 `get_Currencies`, 10 `get_IsSupported`.
+/// `IGeographicRegion`: 6 `get_Code`, 7 `get_CodeTwoLetter`,
+/// 8 `get_CodeThreeLetter`, 9 `get_CodeThreeDigit`, 10 `get_DisplayName`,
+/// 11 `get_NativeName`, 12 `get_CurrenciesInUse`.
 pub(crate) const IFACE_GEOGRAPHIC_REGION: u16 = EXT_COM_WINRT_BASE + 0x12;
 
 /// `IUISettings`: 6 `get_HandPreference`, 7 `get_CursorSize`, 8
@@ -200,11 +201,14 @@ pub(crate) const IFACE_UI_SETTINGS: u16 = EXT_COM_WINRT_BASE + 0x13;
 /// 8 `remove_TextScaleFactorChanged`.
 pub(crate) const IFACE_UI_SETTINGS2: u16 = EXT_COM_WINRT_BASE + 0x1E;
 
-/// `IDispatcherQueue`: 6 `CreateTimer`, 7 `TryEnqueue`, 8 `TryEnqueueNextTick`,
-/// 9 `get_HasThreadAccess`, 10 `add_ShutdownCompleted`,
-/// 11 `remove_ShutdownCompleted`, 12 `add_ShutdownStarting`,
-/// 13 `remove_ShutdownStarting`.
+/// `IDispatcherQueue`: 6 `CreateTimer`, 7 `TryEnqueue`,
+/// 8 `TryEnqueueWithPriority`, 9 `add_ShutdownStarting`,
+/// 10 `remove_ShutdownStarting`, 11 `add_ShutdownCompleted`,
+/// 12 `remove_ShutdownCompleted`.
 pub(crate) const IFACE_DISPATCHER_QUEUE: u16 = EXT_COM_WINRT_BASE + 0x14;
+
+/// `IDispatcherQueue2`: 6 `get_HasThreadAccess`.
+pub(crate) const IFACE_DISPATCHER_QUEUE2: u16 = EXT_COM_WINRT_BASE + 0x1F;
 
 /// `IDispatcherQueueController`: 6 `get_DispatcherQueue`, 7 `ShutdownQueueAsync`.
 pub(crate) const IFACE_DISPATCHER_QUEUE_CONTROLLER: u16 = EXT_COM_WINRT_BASE + 0x15;
@@ -226,12 +230,11 @@ pub(crate) const IFACE_CORE_WINDOW: u16 = EXT_COM_WINRT_BASE + 0x16;
 /// 20/21 its event.
 pub(crate) const IFACE_DISPLAY_INFORMATION: u16 = EXT_COM_WINRT_BASE + 0x17;
 
-/// `IApplicationView`: 6 `get_AdjacentToLeftDisplayEdge`,
-/// 7 `get_AdjacentToRightDisplayEdge`, 8 `get_DesiredBoundsMode`,
-/// 9 `put_DesiredBoundsMode`, 10 `get_IsFullScreen`,
-/// 11 `get_IsOnLockScreen`, 12 `get_IsScreenCaptureEnabled`,
-/// 13 `put_IsScreenCaptureEnabled`, 14 `get_Title`, 15 `put_Title`,
-/// 16 `get_Id`, 17 `TryEnterFullScreenMode`, 18 `ExitFullScreenMode`.
+/// `IApplicationView`: 6 `get_Orientation`, 7 `get_AdjacentToLeftDisplayEdge`,
+/// 8 `get_AdjacentToRightDisplayEdge`, 9 `get_IsFullScreen`,
+/// 10 `get_IsOnLockScreen`, 11 `get_IsScreenCaptureEnabled`,
+/// 12 `put_IsScreenCaptureEnabled`, 13 `put_Title`, 14 `get_Title`,
+/// 15 `get_Id`, 16 `add_Consolidated`, 17 `remove_Consolidated`.
 pub(crate) const IFACE_APPLICATION_VIEW: u16 = EXT_COM_WINRT_BASE + 0x18;
 
 /// A class whose guest-visible state is one string (a `HostName`'s canonical
@@ -350,6 +353,16 @@ pub(crate) const IID_IUISETTINGS3: [u8; 16] = [
     0xE4, 0x1B, 0x02, 0x03, 0x54, 0x52, 0x81, 0x47, 0x81, 0x94, 0x51, 0x68, 0xF7, 0xD0, 0x6D, 0x7B,
 ];
 
+/// `IID_IDispatcherQueue` = `{603E88E4-A338-4FFE-A457-A5CFB9CEB899}`.
+pub(crate) const IID_IDISPATCHER_QUEUE: [u8; 16] = [
+    0xE4, 0x88, 0x3E, 0x60, 0x38, 0xA3, 0xFE, 0x4F, 0xA4, 0x57, 0xA5, 0xCF, 0xB9, 0xCE, 0xB8, 0x99,
+];
+
+/// `IID_IDispatcherQueue2` = `{C822C647-30EF-506E-BD1E-A647AE6675FF}`.
+pub(crate) const IID_IDISPATCHER_QUEUE2: [u8; 16] = [
+    0x47, 0xC6, 0x22, 0xC8, 0xEF, 0x30, 0x6E, 0x50, 0xBD, 0x1E, 0xA6, 0x47, 0xAE, 0x66, 0x75, 0xFF,
+];
+
 /// The IIDs an object of interface shape `iface` answers besides `IUnknown`.
 ///
 /// This is the whole of `QueryInterface`'s knowledge: an IID outside it is
@@ -360,11 +373,13 @@ pub(crate) const IID_IUISETTINGS3: [u8; 16] = [
 pub(crate) const fn answer_iids(iface: u16) -> &'static [[u8; 16]] {
     match iface {
         IFACE_ACTIVATION_FACTORY => &[IID_IACTIVATION_FACTORY],
-        IFACE_ASYNC_ACTION => &[IID_IASYNC_ACTION, IID_IASYNC_INFO],
-        IFACE_ASYNC_OPERATION => &[IID_IASYNC_INFO],
+        IFACE_ASYNC_ACTION => &[IID_IASYNC_ACTION],
         IFACE_ASYNC_INFO => &[IID_IASYNC_INFO],
-        IFACE_STORAGE_FOLDER => &[IID_ISTORAGE_FOLDER, IID_ISTORAGE_ITEM],
-        IFACE_STORAGE_FILE => &[IID_ISTORAGE_FILE, IID_ISTORAGE_ITEM],
+        IFACE_STORAGE_ITEM => &[IID_ISTORAGE_ITEM],
+        IFACE_STORAGE_FOLDER => &[IID_ISTORAGE_FOLDER],
+        IFACE_STORAGE_FILE => &[IID_ISTORAGE_FILE],
+        IFACE_DISPATCHER_QUEUE => &[IID_IDISPATCHER_QUEUE],
+        IFACE_DISPATCHER_QUEUE2 => &[IID_IDISPATCHER_QUEUE2],
         IFACE_BUFFER | IFACE_MEMORY_BUFFER => &[IID_IBUFFER],
         IFACE_URI => &[IID_IURI],
         IFACE_PROPERTY_VALUE => &[IID_IPROPERTY_VALUE],
@@ -439,8 +454,8 @@ pub(crate) enum Payload {
     },
     /// An `IPropertyValue`-shaped wrapper around one [`Value`].
     Property(Value),
-    /// A `Gamepad` and its last reading.
-    Gamepad(objects::GamepadSnapshot),
+    /// A `Gamepad`: present and idle.
+    Gamepad,
     /// A `Language` (BCP-47 tag).
     Language(String),
     /// A `GeographicRegion` (ISO 3166 code).
@@ -667,27 +682,28 @@ pub(crate) fn vtable_len(iface: u16) -> Result<u8> {
         IFACE_STATICS => registry::STATICS_LAST_SLOT,
         IFACE_ASYNC_ACTION | IFACE_ASYNC_OPERATION => 9,
         IFACE_ASYNC_INFO => 11,
-        IFACE_VECTOR_VIEW | IFACE_MAP_VIEW => 11,
+        IFACE_VECTOR_VIEW | IFACE_MAP_VIEW => 10,
         IFACE_INSPECTABLE => 6,
         IFACE_NAMED => 8,
-        IFACE_STORAGE_ITEM => 13,
-        IFACE_STORAGE_FOLDER => 21,
+        IFACE_STORAGE_ITEM => 16,
+        IFACE_STORAGE_FOLDER => 16,
         IFACE_STORAGE_FILE => 18,
         IFACE_BUFFER | IFACE_MEMORY_BUFFER => 9,
-        IFACE_APPLICATION_DATA => 12,
-        IFACE_URI => 21,
+        IFACE_APPLICATION_DATA => 19,
+        IFACE_URI => 23,
         IFACE_PROPERTY_VALUE => 26,
-        IFACE_GAMEPAD => 17,
+        IFACE_GAMEPAD => 9,
         IFACE_LANGUAGE => 10,
-        IFACE_GEOGRAPHIC_REGION => 11,
+        IFACE_GEOGRAPHIC_REGION => 13,
         IFACE_UI_SETTINGS => 19,
         IFACE_UI_SETTINGS2 => 9,
         IFACE_UI_SETTINGS3 => 9,
-        IFACE_DISPATCHER_QUEUE => 14,
+        IFACE_DISPATCHER_QUEUE => 13,
+        IFACE_DISPATCHER_QUEUE2 => 7,
         IFACE_DISPATCHER_QUEUE_CONTROLLER => 8,
         IFACE_CORE_WINDOW => 58,
         IFACE_DISPLAY_INFORMATION => 22,
-        IFACE_APPLICATION_VIEW => 19,
+        IFACE_APPLICATION_VIEW => 18,
         IFACE_XAML_ELEMENT => 25,
         IFACE_XAML_APPLICATION => 11,
         IFACE_XAML_WINDOW => 13,
@@ -712,17 +728,21 @@ pub(crate) fn write_object_out(engine: &mut dyn CpuEngine, out: u64, object: u64
 /// cannot answer for both IIDs. The real class hands out a second pointer whose
 /// vtable matches the IID asked for; so does this, rather than answering an IID
 /// with a vtable whose slots mean something else.
-fn sibling_shape(iface: u16, iid: &[u8; 16]) -> Option<u16> {
-    if !matches!(
-        iface,
-        IFACE_UI_SETTINGS | IFACE_UI_SETTINGS2 | IFACE_UI_SETTINGS3
-    ) {
-        return None;
-    }
-    match *iid {
-        IID_IUISETTINGS => Some(IFACE_UI_SETTINGS),
-        IID_IUISETTINGS2 => Some(IFACE_UI_SETTINGS2),
-        IID_IUISETTINGS3 => Some(IFACE_UI_SETTINGS3),
+fn sibling_shape(payload: &Payload, iid: &[u8; 16]) -> Option<u16> {
+    match (payload, *iid) {
+        (Payload::UISettings, IID_IUISETTINGS) => Some(IFACE_UI_SETTINGS),
+        (Payload::UISettings, IID_IUISETTINGS2) => Some(IFACE_UI_SETTINGS2),
+        (Payload::UISettings, IID_IUISETTINGS3) => Some(IFACE_UI_SETTINGS3),
+        (Payload::Async(_), IID_IASYNC_INFO) => Some(IFACE_ASYNC_INFO),
+        (Payload::StorageItem { .. }, IID_ISTORAGE_ITEM) => Some(IFACE_STORAGE_ITEM),
+        (Payload::StorageItem { is_folder, .. }, IID_ISTORAGE_FOLDER) if *is_folder => {
+            Some(IFACE_STORAGE_FOLDER)
+        }
+        (Payload::StorageItem { is_folder, .. }, IID_ISTORAGE_FILE) if !*is_folder => {
+            Some(IFACE_STORAGE_FILE)
+        }
+        (Payload::DispatcherQueue, IID_IDISPATCHER_QUEUE) => Some(IFACE_DISPATCHER_QUEUE),
+        (Payload::DispatcherQueue, IID_IDISPATCHER_QUEUE2) => Some(IFACE_DISPATCHER_QUEUE2),
         _ => None,
     }
 }
@@ -734,24 +754,13 @@ fn allocate_sibling(
     this: u64,
     iid: &[u8; 16],
 ) -> Result<Option<u64>> {
-    let Some((iface, class)) = ctx
-        .state
-        .winrt()
-        .object(this)
-        .map(|object| (object.iface, object.class.clone()))
-    else {
+    let Some((target, class, payload)) = ctx.state.winrt().object(this).and_then(|object| {
+        let target = sibling_shape(&object.payload, iid)?;
+        Some((target, object.class.clone(), object.payload.clone()))
+    }) else {
         return Ok(None);
     };
-    let Some(target) = sibling_shape(iface, iid) else {
-        return Ok(None);
-    };
-    let sibling = alloc_object(
-        &mut *ctx.engine,
-        ctx.state,
-        target,
-        &class,
-        Payload::UISettings,
-    )?;
+    let sibling = alloc_object(&mut *ctx.engine, ctx.state, target, &class, payload)?;
     Ok((sibling != 0).then_some(sibling))
 }
 

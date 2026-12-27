@@ -29,34 +29,8 @@ use super::{
 /// `buttons` (`u32`, padded), then six `double`s.
 const GAMEPAD_READING_SIZE: usize = 64;
 
-/// One `Gamepad` and its last reading.
-///
-/// WIE has no controller, so the snapshot is the deterministic *neutral* pad:
-/// every button up, every stick centred. A guest sees a present, idle
-/// controller, which is what a headless host can honestly report.
-#[derive(Debug, Clone)]
-pub(crate) struct GamepadSnapshot {
-    /// `Gamepad.VendorId` — the Microsoft virtual-HID vendor id.
-    pub(crate) vendor_id: u16,
-    /// `Gamepad.ProductId`.
-    pub(crate) product_id: u16,
-    /// `Gamepad.DisplayName`.
-    pub(crate) display_name: String,
-    /// `GamepadReading.buttons` — a `GamepadButtons` bitmask, all up.
-    pub(crate) buttons: u32,
-}
-
-impl GamepadSnapshot {
-    /// The neutral pad every `Gamepad.Gamepads` element reports.
-    pub(crate) fn neutral() -> Self {
-        Self {
-            vendor_id: 0x045E,
-            product_id: 0x02FD,
-            display_name: "WIE Virtual Gamepad".to_owned(),
-            buttons: 0,
-        }
-    }
-}
+/// Length of a `GamepadVibration`: four `double`s.
+const GAMEPAD_VIBRATION_SIZE: usize = 32;
 
 // ── Slot routing for the shapes that live here ─────────────────────────
 
@@ -78,6 +52,11 @@ pub(crate) fn dispatch_object_slot(
         IFACE_UI_SETTINGS2 => dispatch_ui_settings2(ctx, slot),
         IFACE_UI_SETTINGS3 => dispatch_ui_settings3(ctx, slot),
         IFACE_DISPATCHER_QUEUE => dispatch_dispatcher_queue(ctx, slot),
+        // 6: get_HasThreadAccess — always TRUE: one guest thread per queue.
+        super::IFACE_DISPATCHER_QUEUE2 if slot == 6 => {
+            let out = arg(ctx, 1)?;
+            write_bool_out(ctx, out, true)
+        }
         IFACE_DISPATCHER_QUEUE_CONTROLLER => dispatch_dispatcher_controller(ctx, slot),
         IFACE_CORE_WINDOW => dispatch_core_window(ctx, slot),
         IFACE_DISPLAY_INFORMATION => dispatch_display_information(ctx, slot),
@@ -108,44 +87,23 @@ pub(crate) fn dispatch_named(
 
 // ── Gamepad ────────────────────────────────────────────────────────────
 
-/// `IGamepad`: 6 vendor, 7 product, 8 display name, 9 headset, 10 wireless,
-/// 11 user, 12 the reading, 13–16 the event tokens.
+/// `IGamepad`: 6 `get_Vibration`, 7 `put_Vibration`, 8 `GetCurrentReading`.
+///
+/// WIE has no controller, so the pad is present and idle: every button up, every
+/// stick centred, both motors still.
 fn dispatch_gamepad(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
-    let this = ctx.engine.read_rcx()?;
-    let Some(Payload::Gamepad(pad)) = ctx.state.winrt().payload(this) else {
-        return ctx.finish(E_NOINTERFACE);
+    let size = match slot {
+        6 => GAMEPAD_VIBRATION_SIZE,
+        7 => return ctx.finish(S_OK),
+        8 => GAMEPAD_READING_SIZE,
+        _ => return ctx.finish(E_NOTIMPL),
     };
-    let vendor = u32::from(pad.vendor_id);
-    let product = u32::from(pad.product_id);
-    let name = pad.display_name.clone();
-    let buttons = pad.buttons;
     let out = arg(ctx, 1)?;
-    match slot {
-        6 => write_u32_out(ctx, out, vendor),
-        7 => write_u32_out(ctx, out, product),
-        8 => {
-            let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, &name)?;
-            ctx.finish(code)
-        }
-        // 9: get_Headset — no headset is attached.
-        9 | 11 => write_u64_out(ctx, out, 0),
-        // 10: get_IsWireless.
-        10 => write_bool_out(ctx, out, false),
-        // 12: GetCurrentReading(GamepadReading *out).
-        12 => {
-            if out == 0 {
-                return ctx.finish(E_POINTER);
-            }
-            let mut reading = [0_u8; GAMEPAD_READING_SIZE];
-            reading[8..12].copy_from_slice(&buttons.to_le_bytes());
-            write_bytes(&mut *ctx.engine, out, &reading)?;
-            ctx.finish(S_OK)
-        }
-        // 13–16: add_/remove_ event handlers. No event is ever raised, so the
-        // registration succeeds and its token is 0.
-        13..=16 => write_u64_out(ctx, out, 0),
-        _ => ctx.finish(E_NOTIMPL),
+    if out == 0 {
+        return ctx.finish(E_POINTER);
     }
+    write_bytes(&mut *ctx.engine, out, &vec![0; size])?;
+    ctx.finish(S_OK)
 }
 
 // ── Globalization ──────────────────────────────────────────────────────
@@ -181,54 +139,69 @@ pub(crate) fn display_name_of(tag: &str) -> String {
     }
 }
 
-/// `IGeographicRegion`: 6 code, 7 display name, 8 native name, 9 currencies,
-/// 10 supported flag.
+/// What `IGeographicRegion` tells of a region.
+struct Region {
+    /// ISO 3166-1 alpha-3.
+    three_letters: &'static str,
+    /// ISO 3166-1 numeric.
+    three_digits: &'static str,
+    name: &'static str,
+    /// ISO 4217.
+    currency: &'static str,
+}
+
+/// The region of an ISO 3166-1 alpha-2 code.
+fn region_of(code: &str) -> Option<Region> {
+    let (three_letters, three_digits, name, currency) = match code {
+        "US" => ("USA", "840", "United States", "USD"),
+        "GB" => ("GBR", "826", "United Kingdom", "GBP"),
+        "FR" => ("FRA", "250", "France", "EUR"),
+        "DE" => ("DEU", "276", "Germany", "EUR"),
+        "JP" => ("JPN", "392", "Japan", "JPY"),
+        _ => return None,
+    };
+    Some(Region {
+        three_letters,
+        three_digits,
+        name,
+        currency,
+    })
+}
+
+/// `IGeographicRegion`: 6–12.
 fn dispatch_region(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
     let Some(Payload::Region(code)) = ctx.state.winrt().payload(this) else {
         return ctx.finish(E_NOINTERFACE);
     };
     let code = code.clone();
+    let region = region_of(&code);
     let out = arg(ctx, 1)?;
-    match slot {
-        6 => {
-            let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, &code)?;
-            ctx.finish(code)
-        }
-        7 | 8 => {
-            let name = region_display_name(&code);
-            let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, &name)?;
-            ctx.finish(code)
-        }
-        // 9: get_Currencies(IVectorView<HSTRING> **out).
-        9 => {
-            let currency = if code == "US" { "USD" } else { "EUR" };
-            let vector = services::vector_object(
-                &mut *ctx.engine,
-                ctx.state,
-                vec![super::Value::Str(currency.to_owned())],
-            )?;
+    let text = match slot {
+        6 | 7 => &code,
+        8 => region.as_ref().map_or("", |region| region.three_letters),
+        9 => region.as_ref().map_or("", |region| region.three_digits),
+        10 | 11 => region.as_ref().map_or(&*code, |region| region.name),
+        // 12: get_CurrenciesInUse(IVectorView<HSTRING> **out).
+        12 => {
+            let currencies = region
+                .map(|region| super::Value::Str(region.currency.to_owned()))
+                .into_iter()
+                .collect();
+            let vector = services::vector_object(&mut *ctx.engine, ctx.state, currencies)?;
             if vector == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
             }
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
             write_u64(&mut *ctx.engine, out, vector)?;
-            ctx.finish(S_OK)
+            return ctx.finish(S_OK);
         }
-        10 => write_bool_out(ctx, out, true),
-        _ => ctx.finish(E_NOTIMPL),
-    }
-}
-
-/// The English display name of an ISO 3166 region code.
-fn region_display_name(code: &str) -> String {
-    match code {
-        "US" => "United States".to_owned(),
-        "GB" => "United Kingdom".to_owned(),
-        "FR" => "France".to_owned(),
-        "DE" => "Germany".to_owned(),
-        "JP" => "Japan".to_owned(),
-        other => other.to_owned(),
-    }
+        _ => return ctx.finish(E_NOTIMPL),
+    };
+    let result = write_hstring_out(&mut *ctx.engine, ctx.state, out, text)?;
+    ctx.finish(result)
 }
 
 // ── UISettings ─────────────────────────────────────────────────────────
@@ -343,8 +316,8 @@ fn write_ui_color(ctx: &mut HandlerContext<'_>, out: u64) -> Result<WinApiHandle
 
 // ── Dispatcher queue ───────────────────────────────────────────────────
 
-/// `IDispatcherQueue`: 6 `CreateTimer`, 7/8 `TryEnqueue*`,
-/// 9 `get_HasThreadAccess`, 10–13 the shutdown events.
+/// `IDispatcherQueue`: 6 `CreateTimer`, 7/8 `TryEnqueue*`, 9–12 the shutdown
+/// events.
 fn dispatch_dispatcher_queue(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
@@ -358,15 +331,20 @@ fn dispatch_dispatcher_queue(
             }
             ctx.finish(E_NOTIMPL)
         }
-        // 7/8: TryEnqueue / TryEnqueueNextTick. This queue *is* the guest's own
-        // thread, so a callback posted here would run on the thread that posted
-        // it — which is exactly what a guest polling `HasThreadAccess` expects.
-        // WIE answers TRUE and lets the caller invoke the delegate itself
-        // rather than re-entering guest code from inside a dispatch.
-        7 | 8 => write_bool_out(ctx, out, true),
-        // 9: get_HasThreadAccess — always TRUE: one guest thread per queue.
-        9 => write_bool_out(ctx, out, true),
-        10..=13 => write_u64_out(ctx, out, 0),
+        // 7: TryEnqueue(handler, BOOLEAN *out), 8 with a priority before the
+        // handler.
+        // shortcut: nothing runs the handler, so the answer is FALSE; queue it
+        // for the message loop once a program depends on it.
+        7 | 8 => {
+            let out = arg(ctx, if slot == 7 { 2 } else { 3 })?;
+            write_bool_out(ctx, out, false)
+        }
+        // 9/11: add_ShutdownStarting/Completed(handler, token *out).
+        9 | 11 => {
+            let token_out = arg(ctx, 2)?;
+            write_u64_out(ctx, token_out, 0)
+        }
+        10 | 12 => ctx.finish(S_OK),
         _ => ctx.finish(E_NOTIMPL),
     }
 }
@@ -528,22 +506,28 @@ fn dispatch_display_information(
     }
 }
 
-/// `IApplicationView`: 6–18.
+/// `IApplicationView`: 6–17.
 fn dispatch_application_view(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
 ) -> Result<WinApiHandlerResult> {
     let out = arg(ctx, 1)?;
     match slot {
-        6 | 7 | 10 | 11 => write_bool_out(ctx, out, false),
-        8 | 9 | 16 => write_u32_out(ctx, out, 1),
-        12 | 13 => write_bool_out(ctx, out, true),
-        14 | 15 => {
+        6 => write_u32_out(ctx, out, 0), // ApplicationViewOrientation::Landscape
+        7..=10 => write_bool_out(ctx, out, false),
+        11 => write_bool_out(ctx, out, true), // IsScreenCaptureEnabled
+        14 => {
             let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, "WIE")?;
             ctx.finish(code)
         }
-        17 => write_bool_out(ctx, out, true),
-        18 => ctx.finish(S_OK),
+        15 => write_u32_out(ctx, out, 1), // Id
+        // 16: add_Consolidated(handler, token *out) — the event never fires.
+        16 => {
+            let token_out = arg(ctx, 2)?;
+            write_u64_out(ctx, token_out, 0)
+        }
+        // The two setters, and remove_Consolidated.
+        12 | 13 | 17 => ctx.finish(S_OK),
         _ => ctx.finish(E_NOTIMPL),
     }
 }
@@ -644,7 +628,7 @@ pub(crate) fn dispatch_service_statics(
                 ctx.state,
                 IFACE_GAMEPAD,
                 "Windows.Gaming.Input.Gamepad",
-                Payload::Gamepad(GamepadSnapshot::neutral()),
+                Payload::Gamepad,
             )?;
             if pad == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
