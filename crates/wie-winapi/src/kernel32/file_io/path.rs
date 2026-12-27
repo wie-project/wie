@@ -338,6 +338,21 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
         return ctx.finish(1);
     }
 
+    // The process token: WIE has exactly one token, and `OpenProcessToken`,
+    // `CreateRestrictedToken` and `DuplicateTokenEx` all hand it out as the same
+    // fake handle, so a duplicate is that handle again — the only answer that
+    // keeps every token-taking call agreeing on one identity. Chromium's sandbox
+    // duplicates the token it just created before handing it to the broker, and
+    // a failure there is `SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN`, which the
+    // guest reports as `GPU process launch failed: error_code=49`.
+    if source_handle == crate::advapi32::FAKE_PROCESS_TOKEN {
+        if target_handle_va != 0 {
+            engine.mem_write(target_handle_va, &source_handle.to_le_bytes())?;
+        }
+        state.set_process_last_error(0);
+        return ctx.finish(1);
+    }
+
     // Console std handles: libuv's `uv_tty_init` duplicates the std handle so
     // it can own its copy independently. Returning the same fake handle works
     // because `CloseHandle` is a no-op on std handles and console APIs match

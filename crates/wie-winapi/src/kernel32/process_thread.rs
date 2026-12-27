@@ -369,29 +369,32 @@ pub fn handle_set_thread_affinity_mask(
     let _mask = engine.read_rdx()?;
     ret_u64(engine, 1, "SetThreadAffinityMask")
 }
+/// Handles `KERNEL32.dll!ResumeThread`.
+///
+/// Two shapes, one answer — the PREVIOUS suspend count, `(DWORD)-1` when the
+/// handle names no thread:
+///
+/// * a guest thread this session created with `CREATE_SUSPENDED`, whose pending
+///   spawn is only handed to the scheduler when the count reaches zero (the
+///   worker must not exist before that, or it would run);
+/// * every other thread object, whose suspend count lives in its
+///   [`crate::port::StartGate`]. For a suspended guest CHILD that gate is the
+///   child's start: its host thread is parked on it between building its session
+///   and executing its first instruction, so this call is what releases the
+///   child.
 pub fn handle_resume_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
-    // Previous suspend count: 1 if we had it suspended, 0 if already running, -1 on error.
     if let Some(spawn) = state.kernel.sync.suspended_spawns.remove(&handle) {
-        if false {
-            let pending_after = state.kernel.sync.pending_spawns.len().saturating_add(1);
-            tracing::error!(
-                handle = format_args!("{handle:#x}"),
-                tid = format_args!("{:#x}", spawn.tid),
-                pending_after,
-                "[mt] ResumeThread"
-            );
-        }
         state.kernel.sync.pending_spawns.push(spawn);
         state.process.last_error = 0;
         return ret_u64(engine, 1, "ResumeThread");
     }
-    if state.kernel.sync.thread_by_handle(handle).is_some() {
-        // Already running (or finished) — suspend count was 0.
+    if let Some(thread) = state.kernel.sync.thread_by_handle(handle) {
+        let previous = thread.start_gate.resume();
         state.process.last_error = 0;
-        return ret_u64(engine, 0, "ResumeThread");
+        return ret_u64(engine, u64::from(previous), "ResumeThread");
     }
     state.process.last_error = ERROR_INVALID_HANDLE;
     // `(DWORD)-1`
@@ -427,28 +430,31 @@ pub fn handle_open_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     state.process.last_error = 0;
     ctx.finish(handle)
 }
-/// Handles `KERNEL32.dll!CreateJobObjectW` — return handle tracked in sync state.
+/// Handles `KERNEL32.dll!CreateJobObjectW` — the record lives in the OS floor's
+/// job table, where every other job API looks the handle up.
 pub fn handle_create_job_object_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let _sec = engine.read_rcx()?;
-    let _name = engine.read_rdx()?;
-    let handle = state.kernel.sync.next_handle.as_u64();
-    state.kernel.sync.next_handle =
-        crate::KernelHandle::from(state.kernel.sync.next_handle.as_u64().wrapping_add(4));
-    state.process.last_error = 0;
+    let _sec = ctx.engine.read_rcx()?;
+    let name_va = ctx.engine.read_rdx()?;
+    let handle = crate::kernel32::os_floor::create_job_object(
+        &mut *ctx.engine,
+        &mut *ctx.state,
+        name_va,
+        true,
+    )?;
+    ctx.state.process.last_error = 0;
     ctx.finish(handle)
 }
-/// Handles `KERNEL32.dll!CreateJobObjectA` — return handle tracked in sync state.
+/// Handles `KERNEL32.dll!CreateJobObjectA` — the ANSI name of the same create.
 pub fn handle_create_job_object_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let _sec = engine.read_rcx()?;
-    let _name = engine.read_rdx()?;
-    let handle = state.kernel.sync.next_handle.as_u64();
-    state.kernel.sync.next_handle =
-        crate::KernelHandle::from(state.kernel.sync.next_handle.as_u64().wrapping_add(4));
-    state.process.last_error = 0;
+    let _sec = ctx.engine.read_rcx()?;
+    let name_va = ctx.engine.read_rdx()?;
+    let handle = crate::kernel32::os_floor::create_job_object(
+        &mut *ctx.engine,
+        &mut *ctx.state,
+        name_va,
+        false,
+    )?;
+    ctx.state.process.last_error = 0;
     ctx.finish(handle)
 }
 /// Handles `KERNEL32.dll!AssignProcessToJobObject` — return TRUE (tracked in state).
@@ -478,6 +484,13 @@ pub fn handle_assign_process_to_job_object(
 ///   child's own session is not pre-empted from here — it is a separate
 ///   session with its own engines and no stop channel back into it (Windows
 ///   would have it die mid-instruction; WIE lets it reach its own exit).
+///
+///   The one exception is a `CREATE_SUSPENDED` child that has not started: its
+///   host thread is parked on the process's start gate, and `finish` aborts that
+///   gate, so the child drops its session without executing an instruction.
+///   That is the shape Chromium's sandbox is built on — a failed setup kills the
+///   suspended child — and the reason a failed launch no longer leaves orphan
+///   GPU processes running.
 pub fn handle_terminate_process(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -511,43 +524,36 @@ pub fn handle_terminate_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         .get(&crate::KernelHandle::from(handle))
     {
         t.finish(code);
+        // A `CREATE_SUSPENDED` child's primary thread: ending the thread is
+        // ending the child before it ever ran, which is what the gate has to
+        // hear — the same end `TerminateProcess` on the process handle gives it.
+        t.start_gate.abort(code);
         state.process.last_error = 0;
         return ctx.finish(1);
     }
     state.process.last_error = ERROR_INVALID_HANDLE;
     ctx.finish(0)
 }
-/// Handles `KERNEL32.dll!SuspendThread` — track suspend count.
+/// Handles `KERNEL32.dll!SuspendThread` — the kernel suspend count, and
+/// `(DWORD)-1` when the handle names no thread.
+///
+/// The count is the thread object's ([`crate::port::StartGate`]), the same one
+/// `ResumeThread` decrements: a `CREATE_SUSPENDED` child's primary thread is
+/// suspended at 1 from its creation, and a thread that has already started
+/// cannot be pre-empted here — WIE parks a guest thread only at its own wait
+/// points, so the count is bookkeeping for a running thread and a real gate for
+/// one that has not started.
 pub fn handle_suspend_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
+    let handle = ctx.engine.read_rcx()?;
     let state = &mut *ctx.state;
-    let handle = engine.read_rcx()?;
-    // Find the thread TID from the handle.
-    let tid = state
-        .kernel
-        .sync
-        .objects
-        .values()
-        .find_map(|obj| match obj {
-            crate::KernelObject::Thread(t) if t.handle == handle => Some(t.tid),
-            _ => None,
-        });
-    let Some(tid) = tid else {
+    let Some(thread) = state.kernel.sync.thread_by_handle(handle) else {
         state.process.last_error = ERROR_INVALID_HANDLE;
-        return ctx.finish(u64::MAX); // THREAD_PRIORITY_ERROR_RETURN
+        // `(DWORD)-1`, the documented failure value.
+        return ctx.finish(u64::MAX);
     };
-    let prev = state
-        .process
-        .suspended_threads
-        .get(&tid)
-        .copied()
-        .unwrap_or(0);
-    state
-        .process
-        .suspended_threads
-        .insert(tid, prev.saturating_add(1));
+    let previous = thread.start_gate.suspend();
     state.process.last_error = 0;
-    ctx.finish(u64::from(prev))
+    ctx.finish(u64::from(previous))
 }
 /// Handles `KERNEL32.dll!GetThreadTimes`.
 ///
@@ -704,6 +710,13 @@ fn spawn_guest_thread(
     let live_workers = state.kernel.sync.live_thread_count();
     let max_workers = usize::try_from(max_worker_threads()).unwrap_or(64);
     if live_workers >= max_workers {
+        // Chromium turns this error into a fatal out-of-memory exception
+        // (0xE0000008), so the refusal is worth a line of its own.
+        tracing::warn!(
+            live_workers,
+            max_workers,
+            "CreateThread refused: live thread cap"
+        );
         state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
         return Ok((0, 0));
     }
@@ -719,6 +732,11 @@ fn spawn_guest_thread(
         .stacks
         .reserve(stack_size_raw, is_reservation)
     else {
+        tracing::warn!(
+            stack_size_raw,
+            is_reservation,
+            "CreateThread refused: stack window exhausted"
+        );
         state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
         return Ok((0, 0));
     };
@@ -731,7 +749,14 @@ fn spawn_guest_thread(
     let commit_result = reserve_result.and_then(|_reserved| {
         engine.virtual_alloc(allocation.stack_limit(), commit, MEM_COMMIT, PAGE_READWRITE)
     });
-    if commit_result.is_err() {
+    if let Err(error) = commit_result {
+        tracing::warn!(
+            base = format_args!("{:#x}", allocation.base()),
+            span,
+            commit,
+            %error,
+            "CreateThread refused: stack allocation failed"
+        );
         // Give the range back so a failed spawn does not eat the window.
         drop(engine.virtual_free(allocation.base(), 0, wie_cpu::MEM_RELEASE));
         state.kernel.sync.stacks.release(allocation);
@@ -858,6 +883,22 @@ pub(crate) fn handle_get_exit_code_thread(
     state.process.last_error = 0;
     ctx.finish(1)
 }
+/// Handles `KERNEL32.dll!GetThreadId`: the tid behind a thread handle; the
+/// `(HANDLE)-2` pseudohandle is the caller's own thread.
+pub(crate) fn handle_get_thread_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let handle = engine.read_rcx()?;
+    let tid = if handle == u64::MAX - 1 {
+        state.kernel.threads.current_tid()
+    } else if let Some(t) = state.kernel.sync.thread_by_handle(handle) {
+        t.tid
+    } else {
+        state.process.last_error = ERROR_INVALID_HANDLE;
+        return ctx.finish(0);
+    };
+    ctx.finish(u64::from(tid))
+}
 pub(crate) fn handle_get_thread_priority(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -933,6 +974,49 @@ pub(crate) fn handle_set_thread_information(
         return ctx.finish(0);
     }
     state.process.last_error = 0;
+    ctx.finish(1)
+}
+/// `PROCESS_INFORMATION_CLASS` values (processthreadsapi.h).
+const PROCESS_MEMORY_PRIORITY: u32 = 0;
+const PROCESS_POWER_THROTTLING: u32 = 4;
+/// `MEMORY_PRIORITY_NORMAL`.
+const MEMORY_PRIORITY_NORMAL: u32 = 5;
+
+/// Handles `KERNEL32.dll!GetProcessInformation`.
+///
+/// Chromium reads its processes' memory priority and EcoQoS state back. WIE
+/// applies neither policy, so it reports what an unconfigured process has:
+/// normal memory priority, and a `PROCESS_POWER_THROTTLING_STATE` (version 1)
+/// whose control and state masks are empty. Other classes are refused as
+/// documented for a class the system does not support.
+pub(crate) fn handle_get_process_information(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const API: &str = "GetProcessInformation";
+    let engine = &mut *ctx.engine;
+    let info_class = low_u32(engine.read_rdx()?, API)?;
+    let info_va = engine.read_r8()?;
+    let info_size = low_u32(engine.read_r9()?, API)?;
+    let expected_size = match info_class {
+        PROCESS_MEMORY_PRIORITY => 4,
+        PROCESS_POWER_THROTTLING => 12,
+        _ => {
+            ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+            return ctx.finish(0);
+        }
+    };
+    if info_va == 0 || info_size != expected_size {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    if info_class == PROCESS_MEMORY_PRIORITY {
+        write_guest_u32(engine, info_va, MEMORY_PRIORITY_NORMAL)?;
+    } else {
+        write_guest_u32(engine, info_va, 1)?;
+        write_guest_u32(engine, info_va + 4, 0)?;
+        write_guest_u32(engine, info_va + 8, 0)?;
+    }
+    ctx.state.process.last_error = 0;
     ctx.finish(1)
 }
 pub(crate) fn handle_get_current_thread(
@@ -1087,6 +1171,10 @@ pub(crate) fn create_process(
     process_information_va: u64,
     api_name: &str,
     inherit_handles: bool,
+    // `dwCreationFlags & CREATE_SUSPENDED`: the child is fully created, but its
+    // primary thread executes nothing until `ResumeThread` on the thread handle
+    // `PROCESS_INFORMATION` returned.
+    create_suspended: bool,
     startup_info_va: u64,
     inherit_handle_list: Option<Vec<u64>>,
 ) -> Result<WinApiHandlerResult> {
@@ -1179,6 +1267,7 @@ pub(crate) fn create_process(
         host = %mapped.host.display(),
         args = ?tokens,
         inherit_env = environment_va == 0,
+        create_suspended,
         "CreateProcess: spawning child guest session"
     );
 
@@ -1193,13 +1282,6 @@ pub(crate) fn create_process(
         startup_info_va,
         inherit_handle_list.as_deref(),
     )?;
-    // A section's content lives in the parent's *view* until it is unmapped, and
-    // a child copies the section when it maps it: publish the parent's live
-    // views of what it is handing over, or the child reads a zero-filled
-    // section (Chromium's FieldTrialAllocator calls that corruption and kills
-    // the GPU process).
-    crate::kernel32::ipc::flush_section_views(engine, state, &inherited.handles);
-
     if !state
         .window_state()
         .begin_child_spawn(caller_tid, process_information_va)
@@ -1215,6 +1297,7 @@ pub(crate) fn create_process(
         inherit_environment: environment_va == 0,
         inherited: inherited.handles,
         std_handles: inherited.std_handles,
+        create_suspended,
     }
     .into())
 }
@@ -1245,6 +1328,7 @@ pub fn handle_create_process_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         process_information_va,
         "CreateProcessW",
         inherit_handles,
+        (creation_flags & u64::from(CREATE_SUSPENDED)) != 0,
         startup_info_va,
         inherit_handle_list,
     )
@@ -1272,6 +1356,7 @@ pub fn handle_create_process_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         process_information_va,
         "CreateProcessA",
         inherit_handles,
+        (creation_flags & u64::from(CREATE_SUSPENDED)) != 0,
         startup_info_va,
         inherit_handle_list,
     )

@@ -109,6 +109,10 @@ fn per_lane(mnemonic: Mnemonic) -> bool {
             | M::Vmovdqa
             | M::Vmovdqu
             | M::Vlddqu
+            // `movsldup`/`movshdup` duplicate within a lane, so the two halves
+            // are two independent 128-bit duplicates.
+            | M::Vmovsldup
+            | M::Vmovshdup
             | M::Vmovntps
             | M::Vmovntpd
             | M::Vmovntdq
@@ -216,6 +220,9 @@ fn per_lane(mnemonic: Mnemonic) -> bool {
             | M::Vpshuflw
             | M::Vpshufb
             | M::Vpalignr
+            // `pblendw`'s eight immediate bits are the eight words of *each*
+            // lane, so the same immediate runs in both passes.
+            | M::Vpblendw
             | M::Vpunpcklbw
             | M::Vpunpcklwd
             | M::Vpunpckldq

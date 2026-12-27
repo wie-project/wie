@@ -23,7 +23,8 @@ use crate::mt_runtime::OrderedState;
 use crate::quantum::{QuantumCore, Step};
 use crate::trace::EntryTraceTermination;
 use std::path::PathBuf;
-use wie_winapi::port::InheritedHandle;
+use std::sync::Arc;
+use wie_winapi::port::{InheritedHandle, StartGate};
 
 /// The guest-visible bits of one pending child spawn, moved out of the control
 /// signal so this module never names the signal type.
@@ -37,6 +38,9 @@ pub(crate) struct ChildSpawnRequest {
     pub(crate) inherited: Vec<InheritedHandle>,
     /// `STARTF_USESTDHANDLES` handles, when requested.
     pub(crate) std_handles: Option<[u64; 3]>,
+    /// `CREATE_SUSPENDED`: build the child, then park its primary thread on a
+    /// [`StartGate`] at suspend count 1 instead of running it.
+    pub(crate) create_suspended: bool,
 }
 
 /// Spawn a child guest process for the `CreateProcessW/A` handler that emitted
@@ -71,6 +75,7 @@ pub(crate) fn spawn_child_process(
         guest_args,
         inherited,
         std_handles,
+        create_suspended,
     } = request;
 
     // Snapshot the parent's volume roots while the state lock is held so the
@@ -107,10 +112,27 @@ pub(crate) fn spawn_child_process(
     // twice: `GetCurrentThreadId` is a system-wide namespace, and a guest that
     // keys per-thread tables on it would otherwise conflate the two processes.
     let child_primary_tid = wie_winapi::port::session_primary_tid(pid);
-    let (h_process, proc_obj) =
-        core.with_locked(|_, winapi_state| winapi_state.scheduler().register_process(pid));
-    let (h_thread, thread_obj) =
-        core.with_locked(|_, winapi_state| winapi_state.scheduler().register_detached_thread(pid));
+    // A `CREATE_SUSPENDED` child's process and primary-thread objects share ONE
+    // start gate at suspend count 1: `ResumeThread(hThread)` opens it from the
+    // thread handle and `TerminateProcess(hProcess)` aborts it from the process
+    // handle, which is exactly the pair of things Chromium's sandbox does with a
+    // child it created suspended. A child created running gets an open gate, so
+    // the wait below returns at once and costs it nothing.
+    let gate = Arc::new(if create_suspended {
+        StartGate::suspended()
+    } else {
+        StartGate::running()
+    });
+    let (h_process, proc_obj) = core.with_locked(|_, winapi_state| {
+        winapi_state
+            .scheduler()
+            .register_suspended_process(pid, Arc::clone(&gate))
+    });
+    let (h_thread, thread_obj) = core.with_locked(|_, winapi_state| {
+        winapi_state
+            .scheduler()
+            .register_suspended_detached_thread(child_primary_tid, Arc::clone(&gate))
+    });
 
     // The child session is BUILT on the child's own host thread, and runs
     // there: Hypervisor.framework binds a vCPU to the thread that created it,
@@ -162,6 +184,43 @@ pub(crate) fn spawn_child_process(
                     return;
                 }
             };
+            // Built: the image is mapped, the PEB/TEB and the handle table
+            // exist, and the parent's cross-process memory ops can already
+            // reach this address space. Report that BEFORE parking, because the
+            // `PROCESS_INFORMATION` the parent is waiting for is the handle it
+            // will resume or kill this child with.
+            built.send(Ok(())).ok();
+            // One line per child created suspended, before it waits: the
+            // difference between this line and the `started` one below is what
+            // tells a child that ran from one that was killed while suspended —
+            // the accounting that made the orphans visible in the first place.
+            if create_suspended {
+                tracing::info!(
+                    target: "wiegui",
+                    pid,
+                    backend = %child.cpu_backend(),
+                    vcpus = %wie_cpu::vcpu_budget(),
+                    args = %child_args,
+                    "child guest process created suspended"
+                );
+            }
+            let built_at = std::time::Instant::now();
+            if let Some(code) = gate.wait_for_start() {
+                // `TerminateProcess` on the suspended child: it never executed
+                // an instruction, and dropping the session here is what frees
+                // its vCPU, its guest-physical span and its address space. The
+                // process object already carries `code`, because `finish` is
+                // what aborted the gate.
+                tracing::info!(
+                    target: "wiegui",
+                    pid,
+                    code,
+                    suspended_ms = built_at.elapsed().as_millis(),
+                    "suspended child guest process terminated before it started"
+                );
+                thread_obj.finish(code);
+                return;
+            }
             // One line per guest child saying which backend it got: a child that
             // joins the parent's VM (`vm`) or had to fall back to the
             // interpreter (`iced`), which is the difference between milliseconds
@@ -172,10 +231,10 @@ pub(crate) fn spawn_child_process(
                 target: "wiegui",
                 pid,
                 backend = %child.cpu_backend(),
+                vcpus = %wie_cpu::vcpu_budget(),
                 args = %child_args,
                 "child guest process started"
             );
-            built.send(Ok(())).ok();
             let summary = child.run_until_stop(MAX_API_QUANTUM);
             let code = match &summary {
                 Ok(s) => match &s.termination {

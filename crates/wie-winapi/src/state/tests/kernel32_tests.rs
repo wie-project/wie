@@ -972,6 +972,130 @@ fn test_terminate_process_of_a_child_reports_its_code_to_the_parent() {
     );
 }
 
+/// `CREATE_SUSPENDED` is real state: the child's process object and its
+/// primary-thread object share ONE start gate held at suspend count 1, and
+/// `ResumeThread` on the thread handle is what opens it.
+///
+/// This is the contract Chromium's sandbox is written against: the child is
+/// fully created (image, PEB/TEB, `PROCESS_INFORMATION`) but executes nothing
+/// until the parent resumes it, which is what makes a failed setup able to kill
+/// it — and what stopped a failed launch from leaving orphan GPU processes,
+/// each burning a vCPU while it initialized.
+#[test]
+fn test_suspended_child_starts_only_when_resume_thread_opens_its_gate() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let gate = std::sync::Arc::new(crate::port::StartGate::suspended());
+    let (_process, child) = state
+        .kernel
+        .sync
+        .register_process_with_gate(0x1235, std::sync::Arc::clone(&gate));
+    let (thread_handle, thread) = state
+        .kernel
+        .sync
+        .register_detached_thread_with_gate(0x1235, std::sync::Arc::clone(&gate));
+    assert!(std::sync::Arc::ptr_eq(
+        &child.start_gate,
+        &thread.start_gate
+    ));
+    assert_eq!(
+        child.start_gate.suspend_count(),
+        1,
+        "a suspended child's primary thread is created at suspend count 1"
+    );
+
+    write_regs(&mut engine, thread_handle, 0, 0, 0, 0);
+    let resumed = kernel32::handle_resume_thread(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("ResumeThread");
+    assert_eq!(
+        resumed.return_value, 1,
+        "the previous suspend count of a CREATE_SUSPENDED thread is 1"
+    );
+    assert!(
+        child.start_gate.wait_for_start().is_none(),
+        "the count reaching zero releases the parked child thread's wait"
+    );
+    write_regs(&mut engine, thread_handle, 0, 0, 0, 0);
+    let resumed = kernel32::handle_resume_thread(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("ResumeThread");
+    assert_eq!(
+        resumed.return_value, 0,
+        "a running child's previous count is 0"
+    );
+    assert_eq!(state.process.last_error, 0);
+}
+
+/// `TerminateProcess` on a `CREATE_SUSPENDED` child ends it without it ever
+/// running: the gate carries the exit code to the child's parked host thread
+/// (which then drops the session), the process object signals, and
+/// `GetExitCodeProcess` reports the code the parent asked for.
+///
+/// The alternative — what the child did before — is the child running to its own
+/// exit, which for a Chromium child means a full GPU-process init per failed
+/// launch.
+#[test]
+fn test_terminate_process_of_a_suspended_child_never_starts_it() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let gate = std::sync::Arc::new(crate::port::StartGate::suspended());
+    let (process_handle, child) = state
+        .kernel
+        .sync
+        .register_process_with_gate(0x1236, std::sync::Arc::clone(&gate));
+    let (_thread_handle, thread) = state
+        .kernel
+        .sync
+        .register_detached_thread_with_gate(0x1236, std::sync::Arc::clone(&gate));
+
+    write_regs(&mut engine, process_handle, 5, 0, 0, 0);
+    assert_return_value!(
+        kernel32::handle_terminate_process(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        1
+    );
+    assert_eq!(
+        gate.wait_for_start(),
+        Some(5),
+        "the parked child's wait has to end with the code the parent set, not by starting"
+    );
+    assert!(
+        child.wait_until_finished(0),
+        "WaitForSingleObject on the process handle is signaled"
+    );
+
+    // `GetExitCodeProcess` reports it, not STILL_ACTIVE.
+    let out = 0x3000_u64;
+    write_regs(&mut engine, process_handle, out, 0, 0, 0);
+    assert_return_value!(
+        kernel32::handle_get_exit_code_process(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state
+        )),
+        1
+    );
+    let mut code = [0_u8; 4];
+    engine.mem_read(out, &mut code).expect("read exit code");
+    assert_eq!(u32::from_le_bytes(code), 5);
+    // The child's own host thread reports the same code on the thread handle
+    // when it drops the session (`child_spawn`), so a
+    // `WaitForSingleObject(pi.hThread)` does not hang.
+    assert!(!thread.is_finished(), "nothing has finished it yet");
+    thread.finish(5);
+    assert!(thread.wait_until_finished(0));
+}
+
 /// A handle that names nothing fails the call instead of killing the process.
 #[test]
 fn test_terminate_process_rejects_an_unknown_handle() {

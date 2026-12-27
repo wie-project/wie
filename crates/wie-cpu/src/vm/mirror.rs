@@ -100,12 +100,17 @@ struct Attached {
 
 #[derive(Default)]
 pub struct Mirror {
-    /// Attached arena windows by their host start. Keyed, not scanned: a
-    /// guest-sized process attaches dozens of windows and every faulted-in
-    /// page asks which one holds it. The windows never overlap (they are
-    /// 16 MiB chunks of distinct arena mappings), so the nearest key at or
-    /// below a host address is the only candidate.
-    attached: BTreeMap<usize, Attached>,
+    /// Attached arena windows by `(host start, arena serial)`. Keyed, not
+    /// scanned: a guest-sized process attaches dozens of windows and every
+    /// faulted-in page asks which one holds it. The windows of one arena never
+    /// overlap (they are 16 MiB chunks of it), so the nearest key at or below a
+    /// host address is the only candidate.
+    ///
+    /// The serial is part of the key because two arenas can start at the same
+    /// host address: two views of one section map the *same* pages, and each
+    /// needs its own window (one `hv_vm_map` of those bytes per view) so a
+    /// released view detaches only its own.
+    attached: BTreeMap<(usize, u64), Attached>,
     /// The same windows grouped by the arena they came from, so
     /// [`Self::detach_dead`] asks `GuestMemory` about one window per arena
     /// instead of one per window — and visits only the arenas that are gone.
@@ -207,9 +212,14 @@ impl Mirror {
     /// which is what makes this affordable on a path that runs at every
     /// translation.
     ///
+    /// Returns whether a mapped page lost its write permission: only this
+    /// vCPU's TLB has been flushed then, and a peer running guest code may
+    /// still store through its own cached writable entry
+    /// ([`Vm::shoot_down_peers`]).
+    ///
     /// # Errors
     /// Flushing the TLB of a page whose write permission was just removed.
-    pub fn mark_code(&mut self, vm: &mut Vm, va: u64, len: u64) -> Result<(), String> {
+    pub fn mark_code(&mut self, vm: &mut Vm, va: u64, len: u64) -> Result<bool, String> {
         let (first, end) = pages_of(va, len);
         let mut changed = false;
         for at in (first..end).step_by(PAGE as usize) {
@@ -229,7 +239,31 @@ impl Mirror {
         if changed {
             vm.invalidate_stage1()?;
         }
-        Ok(())
+        Ok(changed)
+    }
+
+    /// Undo a [`Self::mark_code`] a peer made of `page` while this vCPU was
+    /// storing to it from the host, outside stage 1.
+    ///
+    /// A store that faulted with [`Fault::CodeWritten`] and is then run by the
+    /// interpreter writes the page directly, so it never meets a protection
+    /// the page regained between the fault and the write — and a peer that
+    /// re-marked the page in that window has translated the bytes from before
+    /// the store. Returns whether that happened, in which case the page is
+    /// writable again and the caller drops its translations a second time.
+    ///
+    /// # Errors
+    /// Flushing the TLB of the page whose write permission came back.
+    pub fn reclaim_code(&mut self, vm: &mut Vm, page: u64) -> Result<bool, String> {
+        if !self.code_pages.remove(&page) {
+            return Ok(false);
+        }
+        if let Some(entry) = self.pages.get_mut(&page) {
+            entry.read_only = false;
+            vm.set_page_pa(page, Some(entry.pa), false);
+        }
+        vm.invalidate_stage1()?;
+        Ok(true)
     }
 
     /// Handle a data abort at `va`. What stage 1 makes of it, which is
@@ -287,12 +321,12 @@ impl Mirror {
             // An arena's serial is never reused (see `Attached::arena`), so the
             // first window still naming it answers for all of them.
             self.attached
-                .get(&host)
+                .get(&(host, arena))
                 .is_some_and(|run| mem.host_extent(run.va).is_some_and(|e| e.serial == arena))
         });
         for arena in dead {
             for host in self.by_arena.remove(&arena).unwrap_or_default() {
-                if let Some(run) = self.attached.remove(&host) {
+                if let Some(run) = self.attached.remove(&(host, arena)) {
                     vm.detach_host(run.ipa, run.len)?;
                     self.free.push((run.ipa, run.len));
                 }
@@ -414,7 +448,7 @@ impl Mirror {
             None => vm.attach_host(start as *mut u8, len)?,
         };
         self.attached.insert(
-            start,
+            (start, arena.serial),
             Attached {
                 va,
                 arena: arena.serial,
@@ -431,8 +465,11 @@ impl Mirror {
     /// been [`Self::attach`]ed there.
     fn ipa_of(&self, mem: &GuestMemory, va: u64, host: usize) -> Option<u64> {
         let arena = mem.host_extent(va)?.serial;
+        // `(host, arena)` is the exact key when this arena has a window starting
+        // at the page's host address; a window that starts earlier sorts before
+        // it and answers for a page inside its own span.
         self.attached
-            .range(..=&host)
+            .range(..=&(host, arena))
             .next_back()
             .filter(|&(_, run)| run.arena == arena && host < run.host + run.len as usize)
             .map(|(_, run)| run.ipa + (host - run.host) as u64)

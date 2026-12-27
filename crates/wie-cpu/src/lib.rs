@@ -23,6 +23,7 @@ mod lock;
 mod mem;
 mod regs;
 mod simd;
+pub mod syscall;
 mod teb;
 /// The Hypervisor.framework backend: see [`vm::hv`] and [`vm::Mirror`].
 /// Declared everywhere because [`VmStats`] is part of [`CpuEngine`]; the
@@ -64,10 +65,10 @@ pub use mem::protect;
 pub use mem::{
     ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
     GUEST_ALLOC_GRANULARITY, GuestMemBackend, GuestMemory, GuestRegion, MEM_COMMIT, MEM_DECOMMIT,
-    MEM_FREE, MEM_IMAGE, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MemType, MemoryBasicInformation,
-    MmapArenaBackend, PAGE_SIZE, PAGE_SIZE_USIZE, PageMap, PageRun, PageState, RegionKind,
-    RegionTable, VaEvent, VaOp, VadNode, VadTable, align_down, align_up, va_history_recent,
-    va_records_for_page, win32_from_cpu_error,
+    MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MemType,
+    MemoryBasicInformation, MmapArenaBackend, PAGE_SIZE, PAGE_SIZE_USIZE, PageMap, PageRun,
+    PageState, RegionKind, RegionTable, SharedPages, VaEvent, VaOp, VadNode, VadTable, align_down,
+    align_up, va_history_recent, va_records_for_page, win32_from_cpu_error,
 };
 pub use regs::{RegFile, Rflags, ThreadContext};
 /// SIMD pixel helpers for the GUI present path (NEON on aarch64).
@@ -78,6 +79,26 @@ pub use simd::{
 /// Per-thread TEB ownership, allocation, and initialization.
 pub use teb::{PerThreadTeb, TebInit, TebPool};
 pub use vm::VmStats;
+
+/// How many vCPUs this process holds against the VM's limit, as one loggable
+/// line: `"12/64 vCPUs"`.
+///
+/// A guest thread needs one, on the thread that runs it, and the framework
+/// refuses the sixty-fifth — which is the fallback to the interpreter a guest
+/// child reports as `backend=iced`. Reported per child spawn and per refusal,
+/// so a run says which of the two it hit. Off the VM backend there is no budget
+/// and nothing to report.
+#[must_use]
+pub fn vcpu_budget() -> String {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        vm::vcpu_budget()
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        "no VM".to_owned()
+    }
+}
 
 /// Guest GS segment base — points to the Thread Environment Block (TEB).
 /// Shared with `wie_runtime::DEFAULT_LAYOUT.teb_low.base`.
@@ -394,6 +415,36 @@ pub trait CpuEngine: Send {
         )))
     }
 
+    /// Run the native atomic `op` once on the 4-byte guest cell at `address`
+    /// and return its result: a host `Interlocked*` that guest `lock`
+    /// instructions race on the same word.
+    ///
+    /// # Errors
+    /// As [`Self::mem_atomic_cas_u64`]; `op` did not run.
+    fn mem_atomic_i32(
+        &mut self,
+        address: u64,
+        _op: &mut dyn FnMut(&std::sync::atomic::AtomicI32) -> i32,
+    ) -> Result<i32, CpuError> {
+        Err(CpuError::Message(format!(
+            "atomic guest access at {address:#x} is not supported by this backend"
+        )))
+    }
+
+    /// The 8-byte twin of [`Self::mem_atomic_i32`].
+    ///
+    /// # Errors
+    /// As [`Self::mem_atomic_cas_u64`]; `op` did not run.
+    fn mem_atomic_i64(
+        &mut self,
+        address: u64,
+        _op: &mut dyn FnMut(&std::sync::atomic::AtomicI64) -> i64,
+    ) -> Result<i64, CpuError> {
+        Err(CpuError::Message(format!(
+            "atomic guest access at {address:#x} is not supported by this backend"
+        )))
+    }
+
     /// Atomically compare-and-swap the 16-byte guest cell at `address`:
     /// returns `(swapped, previous)` with the low quadword in the low half.
     ///
@@ -540,6 +591,32 @@ pub trait CpuEngine: Send {
             protect: 0,
             type_: 0,
         }
+    }
+
+    /// Map pages of a section's host backing as a live view of a shared section,
+    /// and return the guest base.
+    ///
+    /// Unlike [`Self::virtual_alloc`], the bytes are not this address space's: the
+    /// view borrows the section's host pages ([`SharedPages`]), so a store through
+    /// one view is what every other view of the same section — in this session or
+    /// another — reads back, live. Released with `UnmapViewOfFile`, which is
+    /// `VirtualFree(MEM_RELEASE)` on the returned base.
+    ///
+    /// `offset` must be host-page aligned; `len` is rounded up to whole host
+    /// pages, and the caller checks the range fits the section.
+    ///
+    /// # Errors
+    /// Unsupported protect, unaligned or out-of-section range, no free guest VA.
+    ///
+    /// Default: not implemented (a backend that cannot share memory).
+    fn map_shared(
+        &mut self,
+        _pages: &Arc<SharedPages>,
+        _offset: u64,
+        _len: usize,
+        _protect: u32,
+    ) -> Result<u64, CpuError> {
+        Err(CpuError::Win32(120, "map_shared not implemented"))
     }
 
     /// `FlushInstructionCache` — drop cached translations for `[addr, addr+size)`.
@@ -719,6 +796,20 @@ impl CpuEngine for Box<dyn CpuEngine> {
     ) -> Result<(bool, u128), CpuError> {
         (**self).mem_atomic_cas_u128(address, expected, new)
     }
+    fn mem_atomic_i32(
+        &mut self,
+        address: u64,
+        op: &mut dyn FnMut(&std::sync::atomic::AtomicI32) -> i32,
+    ) -> Result<i32, CpuError> {
+        (**self).mem_atomic_i32(address, op)
+    }
+    fn mem_atomic_i64(
+        &mut self,
+        address: u64,
+        op: &mut dyn FnMut(&std::sync::atomic::AtomicI64) -> i64,
+    ) -> Result<i64, CpuError> {
+        (**self).mem_atomic_i64(address, op)
+    }
     fn mem_copy(&mut self, dst: u64, src: u64, len: usize) -> bool {
         (**self).mem_copy(dst, src, len)
     }
@@ -753,6 +844,15 @@ impl CpuEngine for Box<dyn CpuEngine> {
     }
     fn virtual_query(&self, addr: u64) -> MemoryBasicInformation {
         (**self).virtual_query(addr)
+    }
+    fn map_shared(
+        &mut self,
+        pages: &Arc<SharedPages>,
+        offset: u64,
+        len: usize,
+        protect: u32,
+    ) -> Result<u64, CpuError> {
+        (**self).map_shared(pages, offset, len, protect)
     }
     fn flush_instruction_cache(&mut self, addr: u64, size: usize) -> Result<(), CpuError> {
         (**self).flush_instruction_cache(addr, size)

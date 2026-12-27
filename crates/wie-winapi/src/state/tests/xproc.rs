@@ -129,7 +129,7 @@ fn a_semaphore_duplicated_across_sessions_is_one_count() {
 fn a_section_duplicated_across_sessions_shares_its_bytes() {
     let (_engine, mut parent, mut child) = engine_and_two_states();
     let name = format!("wie-xproc-section-{}", std::process::id());
-    let (section, _created) = crate::ipc::create_named_section(&name, 4096);
+    let (section, _created) = crate::ipc::create_named_section(&name, 4096).expect("section");
     let parent_handle = parent.ipc().open_section(
         std::sync::Arc::clone(&section),
         crate::ipc::SECTION_ALL_ACCESS,
@@ -166,7 +166,7 @@ fn a_section_duplicated_across_sessions_shares_its_bytes() {
 fn a_read_only_section_refuses_a_write_request() {
     let (_engine, mut parent, mut child) = engine_and_two_states();
     let name = format!("wie-xproc-readonly-{}", std::process::id());
-    let (section, _created) = crate::ipc::create_named_section(&name, 1024);
+    let (section, _created) = crate::ipc::create_named_section(&name, 1024).expect("section");
     let parent_handle = parent
         .ipc()
         .open_section(section, crate::ipc::SECTION_READ_ACCESS);

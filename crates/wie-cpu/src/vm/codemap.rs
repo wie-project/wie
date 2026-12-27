@@ -217,6 +217,15 @@ impl CodeMap {
         pos.checked_sub(1).map(|i| seg[i].1)
     }
 
+    /// Guest address whose translation *starts* at `word`: the vCPU standing
+    /// there has run none of that instruction yet. `None` mid-instruction.
+    pub(super) fn instruction_start(&self, word: usize) -> Option<u64> {
+        let seg = self.origins.get(word / self.segment_words.max(1))?;
+        let pos = seg.partition_point(|&(w, _)| w <= word);
+        let &(start, ip) = seg.get(pos.checked_sub(1)?)?;
+        (start == word).then_some(ip)
+    }
+
     /// Words in one segment — the cache is recycled that much at a time.
     pub(super) fn segment_size(&self) -> usize {
         self.segment_words
@@ -225,10 +234,25 @@ impl CodeMap {
     /// Words free in the segment being filled; zero once the cache is exactly
     /// full, where `words` is one past the last segment.
     pub(super) fn segment_left(&self) -> usize {
-        if self.words / self.segment_words >= self.segment_units.len() {
+        if self.at_used_boundary() {
             0
         } else {
             self.segment_words - self.words % self.segment_words
+        }
+    }
+
+    /// The cursor stands on the first word of a segment it may not fill: past
+    /// the last one, or a segment still holding the words of an earlier lap.
+    /// A unit that fills its segment exactly leaves the cursor there, and only
+    /// a recycle hands that segment out again.
+    fn at_used_boundary(&self) -> bool {
+        if self.words == 0 || !self.words.is_multiple_of(self.segment_words) {
+            return false;
+        }
+        let seg = self.words / self.segment_words;
+        match (self.segment_units.get(seg), self.origins.get(seg)) {
+            (Some(units), Some(origins)) => !units.is_empty() || !origins.is_empty(),
+            _ => true,
         }
     }
 
@@ -240,7 +264,10 @@ impl CodeMap {
     /// The segment [`Self::recycle_segment`] takes next: the one after the
     /// segment being filled, so the words being recycled are the coldest.
     pub(super) fn recycling(&self) -> usize {
-        let filling = (self.words / self.segment_words).min(self.segment_units.len() - 1);
+        // On a used boundary the segment being filled is the one that ended.
+        let at = self.words / self.segment_words;
+        let filling =
+            if self.at_used_boundary() { at - 1 } else { at }.min(self.segment_units.len() - 1);
         (filling + 1) % self.segment_units.len()
     }
 
@@ -448,13 +475,33 @@ impl CodeMap {
         // away — the words it names are not the words being reused.
         let ids = std::mem::take(&mut self.segment_units[next]);
         let mut recycled = Vec::new();
+        // The addresses a newer placement took over without a drop: a unit that
+        // ran through them translated them again. Their callers may still be
+        // linked to the words being reused here.
+        let mut moved = Vec::new();
         for id in ids {
+            if let Some(placed) = self.placed.get(&id) {
+                moved.extend(
+                    placed
+                        .ips
+                        .iter()
+                        .copied()
+                        .filter(|ip| self.owner.get(ip).is_some_and(|&o| o != id)),
+                );
+            }
             recycled.extend(self.drop_unit(id));
         }
         let mut writes = Vec::new();
         for &ip in &recycled {
             writes.extend(self.orphan(ip)?);
         }
+        moved.sort_unstable();
+        moved.dedup();
+        for &ip in &moved {
+            writes.extend(self.relink(ip)?);
+        }
+        // Their lookup slots may name the old words as well.
+        recycled.extend(moved);
         recycled.sort_unstable();
         // A stub whose segment is gone can never be patched: its caller went
         // with it.
@@ -510,6 +557,28 @@ impl CodeMap {
         writes.extend(fresh);
         for (site, _) in sites {
             writes.push(Write::word(site, branch_word(at as i64 - site as i64)?));
+        }
+        Some(writes)
+    }
+
+    /// Point every direct branch into `ip`, and its trampoline, at the words of
+    /// its live translation: some were linked to an older placement whose words
+    /// are being reused. `None` when a branch cannot reach.
+    fn relink(&mut self, ip: u64) -> Option<Vec<Write>> {
+        let &(word, _) = self.translated.get(&ip)?;
+        let mut writes = Vec::new();
+        if let Some(sites) = self.sites.get(&ip) {
+            for &(site, _) in sites {
+                writes.push(Write::word(site, branch_word(word as i64 - site as i64)?));
+            }
+        }
+        if let Some(tramp) = self.tramps.get_mut(&ip)
+            && tramp.linked
+        {
+            writes.push(Write::word(
+                tramp.at,
+                branch_word(word as i64 - tramp.at as i64)?,
+            ));
         }
         Some(writes)
     }
@@ -774,6 +843,53 @@ mod tests {
         assert_eq!(map.resident(), 1);
     }
 
+    /// An address translated again *without* a drop — a new unit that runs
+    /// through it — is owned by the newer placement, but a caller compiled
+    /// against the old words still branches into them. Recycling the old
+    /// segment reuses those words, so the caller has to follow the address to
+    /// its live translation.
+    #[test]
+    fn recycling_moves_a_caller_of_an_address_placed_again_elsewhere() {
+        let mut map = cache(8, 3);
+        map.place(0, unit(4, &[(0x1000, 0)], &[], &[]));
+        // Segment 1: a caller whose word 9 branches into `0x1000` at word 0.
+        map.place(8, unit(4, &[(0x2000, 8)], &[(0x1000, 9)], &[]));
+        // Segment 2: a unit entered earlier runs through `0x1000` again.
+        map.place(16, unit(4, &[(0x0ff0, 16), (0x1000, 17)], &[], &[]));
+        assert_eq!(map.word_of(0x1000), Some(17));
+
+        let (_, writes) = map.recycle_segment(0).expect("a slot is free");
+        assert_eq!(
+            write_at(&writes, 9),
+            branch_word(17 - 9),
+            "the caller follows the address out of the recycled words"
+        );
+        assert_eq!(map.word_of(0x1000), Some(17), "the live translation stays");
+    }
+
+    /// A unit that fills its segment to the last word leaves the cursor on the
+    /// first word of the next segment. On the second lap that segment still
+    /// holds live code: it is the one to recycle, not free space to write over.
+    #[test]
+    fn an_exactly_filled_segment_does_not_run_into_live_code() {
+        let mut map = cache(4, 2);
+        map.place(0, unit(4, &[(0x1000, 0)], &[], &[]));
+        // The first lap flows into the empty segment 1.
+        assert!(map.fits(4));
+        map.place(4, unit(4, &[(0x2000, 4)], &[], &[]));
+        assert!(!map.fits(1));
+        assert_eq!(map.recycling(), 0);
+        map.recycle_segment(0).expect("a slot is free");
+        // Segment 0 filled exactly again: segment 1 is still `0x2000`'s.
+        map.place(0, unit(4, &[(0x3000, 0)], &[], &[]));
+        assert!(!map.fits(1), "segment 1 holds live words");
+        assert_eq!(map.recycling(), 1, "and it is the one to recycle");
+        map.recycle_segment(1).expect("a slot is free");
+        assert_eq!(map.word_of(0x2000), None);
+        assert!(map.fits(4));
+        assert_eq!(map.words(), 4);
+    }
+
     /// The page index must mirror the map through a drop that names nothing, a
     /// drop that names everything, and a re-translation of a dropped address.
     /// `evict` and `recycle` shift the same containers, so a divergence here is
@@ -834,6 +950,20 @@ mod tests {
         // `0x1000` emits nothing: both addresses share word 0.
         map.place(0, unit(2, &[(0x1000, 0), (0x1001, 0)], &[], &[]));
         assert_eq!(map.origin(0), Some(0x1001), "the later address owns it");
+    }
+
+    /// A kick inside an instruction's words must not read as its start: the
+    /// re-entry that start allows would run the part that already ran again.
+    #[test]
+    fn instruction_start_is_only_the_first_word() {
+        let mut map = cache(8, 1);
+        map.place(0, unit(5, &[(0x1000, 0), (0x1001, 3)], &[], &[]));
+        assert_eq!(map.instruction_start(0), Some(0x1000));
+        assert_eq!(map.instruction_start(1), None, "inside 0x1000");
+        assert_eq!(map.instruction_start(2), None, "inside 0x1000");
+        assert_eq!(map.instruction_start(3), Some(0x1001));
+        assert_eq!(map.instruction_start(4), None, "inside 0x1001");
+        assert_eq!(map.origin(4), Some(0x1001), "origin still names it");
     }
 
     /// A segment recycle must not throw the rest of the cache away: the caller

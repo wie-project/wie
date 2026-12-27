@@ -17,11 +17,13 @@
 //! * **Events / semaphores / mutexes**: the `Arc` is shared, so signal and
 //!   count state is genuinely common. A mutex is the binary semaphore the
 //!   rest of the crate already models.
-//! * **Sections**: the byte buffer is shared, but a *view* is not: each
-//!   session maps its own guest pages (two sessions have two address spaces,
-//!   so one VA cannot be two processes' view). `MapViewOfFile` copies the
-//!   section's bytes out, `UnmapViewOfFile` copies the guest's bytes back —
-//!   Windows' own visibility rule at the granularity a copy can express.
+//! * **Sections**: both halves are shared. The section owns one set of host
+//!   pages ([`SharedPages`]) and every view *borrows* them — in this session, in
+//!   the session that inherited the handle, and twice in one session — so a
+//!   store through one view is what the others read back, live. Guest VAs are
+//!   still per session (two address spaces cannot share one VA), which is why
+//!   the view is an arena over the section's pages rather than a mapping this
+//!   crate makes.
 //! * **Pipes**: one ring shared by both ends. Reads and writes are
 //!   non-blocking here; the handlers park and re-enter on an empty or full
 //!   pipe, the same cooperative scheme `kernel32::os_floor` uses for named
@@ -37,6 +39,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::sync_obj::{EventObject, SemaphoreObject, SyncState};
+use wie_cpu::{CpuError, SharedPages};
 
 /// Ring capacity a `CreatePipe` with `nSize == 0` gets.
 ///
@@ -94,29 +97,45 @@ pub fn normalize_name(raw: &str) -> String {
     text
 }
 
-/// A shared memory section (`CreateFileMappingW` with a name).
+/// A pagefile-backed shared memory section (`CreateFileMappingW`).
+///
+/// The section *is* its host pages: [`SharedPages`] holds them once, and every
+/// view — in this session, in another, or a second view in the same one — maps
+/// those same pages for its lifetime. So a store through one view is what every
+/// other view reads back, with no copy, no flush and no unmap in between: live
+/// visibility is what a section means on Windows, and what Chromium's ipcz
+/// `NodeLinkMemory` depends on (a Mojo memory block is an anonymous
+/// pagefile-backed section, written by the browser and read out of the child's
+/// own view).
+///
+/// The `Arc` is what crosses a session boundary —
+/// `DuplicateHandle`/`bInheritHandles` share this object, so they share its
+/// pages.
 #[derive(Debug)]
 pub struct SharedSection {
     /// The name the section was created under (as the guest spelled it).
     pub name: String,
     /// Size the guest asked for, in bytes.
     size: u64,
-    /// Backing bytes — the shared state both sessions' views copy through.
-    bytes: Mutex<Vec<u8>>,
+    /// The section's physical pages, which every view borrows.
+    pages: Arc<SharedPages>,
 }
 
 impl SharedSection {
     /// Create a zero-filled section of `size` bytes, clamped to
     /// [`MAX_SECTION_BYTES`].
-    #[must_use]
-    pub fn new(name: impl Into<String>, size: u64) -> Self {
+    ///
+    /// # Errors
+    /// The host refused the section's backing pages.
+    pub fn new(name: impl Into<String>, size: u64) -> Result<Self, CpuError> {
         let clamped = size.min(MAX_SECTION_BYTES);
-        let len = usize::try_from(clamped).unwrap_or(0);
-        Self {
+        let len = usize::try_from(clamped)
+            .map_err(|_| CpuError::Message("section size does not fit usize".into()))?;
+        Ok(Self {
             name: name.into(),
             size,
-            bytes: Mutex::new(vec![0_u8; len]),
-        }
+            pages: SharedPages::new(len)?,
+        })
     }
 
     /// Size in bytes the guest asked for.
@@ -125,36 +144,27 @@ impl SharedSection {
         self.size
     }
 
+    /// The section's pages, which a view maps instead of copying.
+    #[must_use]
+    pub fn pages(&self) -> &Arc<SharedPages> {
+        &self.pages
+    }
+
     /// Copy `len` bytes at `offset` out of the section (short at the end).
+    ///
+    /// Host-side access — a test or a diagnostic reading what the guest left
+    /// behind. A guest goes through a view, which is live.
     #[must_use]
     pub fn read_range(&self, offset: u64, len: u64) -> Vec<u8> {
-        let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        let want = usize::try_from(len).unwrap_or(0);
-        let bytes = self
-            .bytes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let end = start.saturating_add(want).min(bytes.len());
-        bytes
-            .get(start..end)
-            .map(<[u8]>::to_vec)
-            .unwrap_or_default()
+        self.pages
+            .read(offset, len.min(self.size.saturating_sub(offset)))
     }
 
     /// Write `data` at `offset`, clipped to the section.
     pub fn write_range(&self, offset: u64, data: &[u8]) {
-        let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        let mut bytes = self
-            .bytes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let end = start.saturating_add(data.len()).min(bytes.len());
-        let Some(target) = bytes.get_mut(start..end) else {
-            return;
-        };
-        let available = target.len();
-        if let Some(source) = data.get(..available) {
-            target.copy_from_slice(source);
+        let available = usize::try_from(self.size.saturating_sub(offset)).unwrap_or(usize::MAX);
+        if let Some(clipped) = data.get(..data.len().min(available)) {
+            self.pages.write(offset, clipped);
         }
     }
 }
@@ -394,15 +404,22 @@ impl IpcRegistry {
     }
 
     /// Create or find a named section.
-    pub fn create_section(&mut self, name: &str, size: u64) -> (Arc<SharedSection>, bool) {
+    ///
+    /// # Errors
+    /// The host refused a new section's backing pages.
+    pub fn create_section(
+        &mut self,
+        name: &str,
+        size: u64,
+    ) -> Result<(Arc<SharedSection>, bool), CpuError> {
         let key = normalize_name(name);
         if let Some(NamedObject::Section(existing)) = self.named.get(&key) {
-            return (Arc::clone(existing), true);
+            return Ok((Arc::clone(existing), true));
         }
-        let object = Arc::new(SharedSection::new(name, size));
+        let object = Arc::new(SharedSection::new(name, size)?);
         self.named
             .insert(key, NamedObject::Section(Arc::clone(&object)));
-        (object, false)
+        Ok((object, false))
     }
 
     /// Look a named section up (`OpenFileMapping*`).
@@ -462,7 +479,10 @@ pub fn open_named_semaphore(name: &str) -> Option<Arc<SemaphoreObject>> {
 }
 
 /// Create or find a named section.
-pub fn create_named_section(name: &str, size: u64) -> (Arc<SharedSection>, bool) {
+///
+/// # Errors
+/// The host refused a new section's backing pages.
+pub fn create_named_section(name: &str, size: u64) -> Result<(Arc<SharedSection>, bool), CpuError> {
     lock_registry().create_section(name, size)
 }
 
@@ -498,18 +518,6 @@ pub struct PipeEnd {
     pub pipe: Arc<PipeObject>,
     /// Which end this handle is.
     pub direction: PipeDirection,
-}
-
-/// A mapped view of a named section: where it came from, so unmap can write
-/// the guest's bytes back.
-#[derive(Debug, Clone)]
-pub struct SectionView {
-    /// Section the view was mapped from.
-    pub section: Arc<SharedSection>,
-    /// Byte offset inside the section the view starts at.
-    pub offset: u64,
-    /// View length in bytes.
-    pub len: u64,
 }
 
 /// Access bits a section handle grants, and the two masks WIE models.
@@ -639,16 +647,14 @@ impl InheritedHandle {
     }
 }
 
-/// Per-session IPC handle table: the pipe ends, section handles, section
-/// views, the inheritable set, and the `STARTF_USESTDHANDLES` override.
+/// Per-session IPC handle table: the pipe ends, section handles, the
+/// inheritable set, and the `STARTF_USESTDHANDLES` override.
 #[derive(Debug)]
 pub struct IpcState {
     /// Pipe ends this session owns, by handle.
     pub pipe_ends: HashMap<u64, PipeEnd>,
     /// Section handles this session owns (named sections only).
     pub sections: HashMap<u64, SectionHandle>,
-    /// Guest views of sections, by base VA.
-    pub views: HashMap<u64, SectionView>,
     /// Handles marked `HANDLE_FLAG_INHERIT`.
     pub inheritable: HashSet<u64>,
     /// Std handles redirected by `SetStdHandle` / inherited through
@@ -662,7 +668,6 @@ impl Default for IpcState {
         Self {
             pipe_ends: HashMap::new(),
             sections: HashMap::new(),
-            views: HashMap::new(),
             inheritable: HashSet::new(),
             std_handles: [None; 3],
             next_handle: FIRST_IPC_HANDLE,
@@ -749,16 +754,6 @@ impl IpcState {
     /// Close a section handle; `false` if the value named no section.
     pub fn remove_section(&mut self, handle: u64) -> bool {
         self.sections.remove(&handle).is_some()
-    }
-
-    /// Remember a guest view so `UnmapViewOfFile` can write it back.
-    pub fn add_view(&mut self, base: u64, view: SectionView) {
-        self.views.insert(base, view);
-    }
-
-    /// Take a remembered view (removing it).
-    pub fn take_view(&mut self, base: u64) -> Option<SectionView> {
-        self.views.remove(&base)
     }
 
     /// Set or clear `HANDLE_FLAG_INHERIT` for a handle.
@@ -985,10 +980,21 @@ mod tests {
     /// A section's bytes are visible to another session's read.
     #[test]
     fn ipc_section_round_trips_bytes() {
-        let (section, existed) = create_named_section(&unique("section"), 32);
+        let (section, existed) = create_named_section(&unique("section"), 32).expect("section");
         assert!(!existed);
         section.write_range(4, b"shared");
         assert_eq!(section.read_range(4, 6), b"shared".to_vec());
         assert_eq!(section.size(), 32);
+    }
+
+    /// Host access to the section is clipped to its own size, not to the whole
+    /// host allocation (which is rounded up to the 64 KiB view granularity).
+    #[test]
+    fn section_ranges_stop_at_the_guest_size() {
+        let (section, _) = create_named_section(&unique("clipped"), 32).expect("section");
+        assert_eq!(section.read_range(30, 8), vec![0_u8; 2]);
+        section.write_range(31, &[0xAB; 8]);
+        assert_eq!(section.read_range(31, 1), vec![0xAB]);
+        assert!(section.read_range(32, 4).is_empty());
     }
 }

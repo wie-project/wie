@@ -370,6 +370,53 @@ impl super::GuestMemory {
         }
     }
 
+    /// Run the native atomic `op` on the 4-byte guest cell at `address` and
+    /// return what it returns.
+    ///
+    /// For a host read-modify-write racing guest `lock` instructions on the
+    /// same word: `fetch_add` and friends are single host atomics, where a
+    /// compare-and-swap retry loop keeps losing to a vCPU that rewrites the
+    /// word every few nanoseconds.
+    pub(crate) fn atomic_with_i32(
+        &self,
+        address: u64,
+        op: &mut dyn FnMut(&std::sync::atomic::AtomicI32) -> i32,
+    ) -> Result<i32, crate::CpuError> {
+        let ptr = self.atomic_cell(address, 4)?;
+        // SAFETY: `atomic_cell` checked alignment and the software permission
+        // and returns a pointer valid for four bytes while `self` is borrowed.
+        #[expect(unsafe_code)]
+        let cell = unsafe { &*ptr.cast::<std::sync::atomic::AtomicI32>() };
+        Ok(op(cell))
+    }
+
+    /// The 8-byte twin of [`Self::atomic_with_i32`].
+    pub(crate) fn atomic_with_i64(
+        &self,
+        address: u64,
+        op: &mut dyn FnMut(&std::sync::atomic::AtomicI64) -> i64,
+    ) -> Result<i64, crate::CpuError> {
+        let ptr = self.atomic_cell(address, 8)?;
+        // SAFETY: as in `atomic_with_i32`, for eight bytes.
+        #[expect(unsafe_code)]
+        let cell = unsafe { &*ptr.cast::<std::sync::atomic::AtomicI64>() };
+        Ok(op(cell))
+    }
+
+    /// The writable, `width`-aligned host pointer behind a guest atomic cell.
+    fn atomic_cell(&self, address: u64, width: usize) -> Result<*mut u8, crate::CpuError> {
+        if !address.is_multiple_of(width as u64) {
+            return Err(crate::CpuError::Message(format!(
+                "atomic guest access at {address:#x} is not {width}-byte aligned"
+            )));
+        }
+        self.host_span(address, width, true).ok_or_else(|| {
+            crate::CpuError::Message(format!(
+                "atomic guest access at {address:#x} has no writable host span"
+            ))
+        })
+    }
+
     /// Atomic 128-bit compare-and-swap on a guest cell, as `u128`: returns
     /// `(swapped, previous)`.
     ///

@@ -146,6 +146,16 @@ pub struct ThreadState {
     /// never at this table alone. [`Self::save_active`] puts the running thread
     /// back when a caller wants a copy in the table.
     pub by_tid: HashMap<u32, GuestThread>,
+    /// Impersonation tokens, keyed by the guest TID that holds them.
+    ///
+    /// Windows keeps the impersonation token in the thread's TEB, so it is
+    /// per-thread state — but not per-*body*: a `SetThreadToken` handle can name
+    /// a thread this session holds no [`GuestThread`] for (Chromium's sandbox
+    /// broker applies its token to the target's primary-thread handle before the
+    /// target runs, which in the parent is a detached object whose tid is the
+    /// child's pid). Keying by TID keeps that round trip intact, and a tid this
+    /// session never registers simply carries its entry until it exits.
+    pub impersonation_tokens: HashMap<u32, u64>,
     /// Next TID for `CreateThread` (monotonic).
     pub next_tid: u32,
     /// First TID of this session's block ([`session_tid_base`]): 0 for the root
@@ -177,6 +187,7 @@ impl ThreadState {
             tls_index_count: 0,
             active: primary,
             by_tid,
+            impersonation_tokens: HashMap::new(),
             next_tid: FIRST_WORKER_TID.wrapping_add(tid_base),
             tid_base,
         }
@@ -217,6 +228,24 @@ impl ThreadState {
         self.active.tid == tid || self.by_tid.contains_key(&tid)
     }
 
+    /// The token `tid` is impersonating, `None` when it runs as itself.
+    #[must_use]
+    pub fn impersonation_token(&self, tid: u32) -> Option<u64> {
+        self.impersonation_tokens.get(&tid).copied()
+    }
+
+    /// Record `token` as `tid`'s impersonation token (`None` clears it).
+    pub fn set_impersonation_token(&mut self, tid: u32, token: Option<u64>) {
+        match token {
+            Some(token) => {
+                self.impersonation_tokens.insert(tid, token);
+            }
+            None => {
+                self.impersonation_tokens.remove(&tid);
+            }
+        }
+    }
+
     /// Number of live guest threads, the running one included.
     ///
     /// [`Self::by_tid`] holds every thread that is *not* running, so its length
@@ -245,6 +274,8 @@ impl ThreadState {
     /// The slot is reset to an empty body of the same identity instead of being
     /// removed — every reader may fall back to `active`.
     pub fn remove_tid(&mut self, tid: u32) -> bool {
+        // The impersonation token dies with the thread it belongs to.
+        self.impersonation_tokens.remove(&tid);
         let from_table = self.by_tid.remove(&tid).is_some();
         if self.active.tid == tid {
             self.active = GuestThread::with_tid(tid);

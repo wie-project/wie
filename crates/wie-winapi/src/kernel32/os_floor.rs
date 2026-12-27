@@ -169,14 +169,6 @@ impl IocpPort {
         self.wake.wake();
     }
 
-    /// Put a packet back at the head (a batched getter that must not consume
-    /// it after all).
-    fn push_front(&self, packet: CompletionPacket) {
-        if let Ok(mut packets) = self.packets.lock() {
-            packets.push_front(packet);
-        }
-    }
-
     fn pop(&self) -> Option<CompletionPacket> {
         let mut packets = self.packets.lock().ok()?;
         packets.pop_front()
@@ -206,6 +198,26 @@ struct PendingDirRead {
     object: Arc<DirectoryWatchObject>,
     /// `CancelIo` / `CancelIoEx` / `CloseHandle` asked for it: finish with
     /// `ERROR_OPERATION_ABORTED` even when records are pending.
+    cancelled: bool,
+}
+
+/// One overlapped `ConnectNamedPipe` in flight on a server end.
+///
+/// libuv's pipe server (node's `net.Server` on `\\.\pipe\…`, which is how
+/// VS Code's main process takes its single-instance socket) arms the accept
+/// this way and returns to its loop; the client attaches from another session,
+/// so the connect is polled from the port getter like [`PendingPipeRead`].
+#[derive(Debug)]
+struct PendingPipeConnect {
+    /// Completion port the connect completes on.
+    port: u64,
+    /// Completion key from the handle's `CreateIoCompletionPort` association.
+    key: u64,
+    /// Guest `OVERLAPPED*`.
+    overlapped: u64,
+    /// Which shared instance the handle names (namespace-wide id).
+    instance: u64,
+    /// `CancelIo` / `CloseHandle` asked for it.
     cancelled: bool,
 }
 
@@ -529,6 +541,10 @@ struct TpDispatch {
     /// The object handle.
     object: u64,
     callback: u64,
+    /// For a wait, the kernel handle it watches; `0` for every other kind. The
+    /// signal is taken from it once the callback thread exists — a fire is the
+    /// acquisition, so a poll that produced no dispatch must not take it.
+    target: u64,
     /// The Win64 argument registers for this ABI.
     args: [u64; 4],
 }
@@ -690,6 +706,17 @@ impl TpRuntime {
             .collect()
     }
 
+    /// Whether any armed wait is watching `target`.
+    ///
+    /// The signal path calls this before polling: most signals satisfy no
+    /// threadpool wait, and a full poll is a kernel-handle resolve plus a spawn
+    /// attempt per armed wait.
+    fn waits_armed_on(&self, target: u64) -> bool {
+        self.waits
+            .values()
+            .any(|wait| wait.armed && wait.target == target)
+    }
+
     /// Callbacks that are due now, up to the concurrency cap.
     ///
     /// `signaled` holds the wait targets the caller already observed as
@@ -712,6 +739,7 @@ impl TpRuntime {
                 kind: TpKind::Work,
                 object: handle,
                 callback: work.callback,
+                target: 0,
                 args: [TP_CALLBACK_INSTANCE, work.parameter, handle, 0],
             });
             budget = budget.saturating_sub(1);
@@ -735,6 +763,7 @@ impl TpRuntime {
                 kind: TpKind::Simple,
                 object: handle,
                 callback: simple.callback,
+                target: 0,
                 args,
             });
             budget = budget.saturating_sub(1);
@@ -763,6 +792,7 @@ impl TpRuntime {
                 kind: TpKind::Timer,
                 object: handle,
                 callback: timer.callback,
+                target: 0,
                 args: [TP_CALLBACK_INSTANCE, timer.parameter, handle, 0],
             });
             budget = budget.saturating_sub(1);
@@ -810,6 +840,7 @@ impl TpRuntime {
                 },
                 object: handle,
                 callback: wait.callback,
+                target: wait.target,
                 args,
             });
             budget = budget.saturating_sub(1);
@@ -884,6 +915,8 @@ pub struct OsFloorState {
     pending_dir_reads: HashMap<u64, PendingDirRead>,
     /// Pipe handle → its in-flight overlapped `ReadFile`.
     pending_pipe_reads: HashMap<u64, PendingPipeRead>,
+    /// Server pipe handle → its in-flight overlapped `ConnectNamedPipe`.
+    pending_pipe_connects: HashMap<u64, PendingPipeConnect>,
     /// Guest TID → `(port, deadline)` of a parked `GetQueuedCompletionStatus`.
     ///
     /// A park re-enters the handler with its original arguments, so only state
@@ -910,6 +943,7 @@ impl Default for OsFloorState {
             iocp_associations: HashMap::new(),
             pending_dir_reads: HashMap::new(),
             pending_pipe_reads: HashMap::new(),
+            pending_pipe_connects: HashMap::new(),
             gqcs_waits: HashMap::new(),
             pipe_handles: HashMap::new(),
             pending_transacts: HashMap::new(),
@@ -1291,25 +1325,15 @@ pub(crate) fn handle_get_queued_completion_status_ex(
             ctx.state.set_last_error(WAIT_TIMEOUT);
             return ctx.finish(0);
         }
-        PacketWait::Packet(packet) => {
-            // A failed operation ends the batch: the guest gets `FALSE` with
-            // that error and nothing removed, exactly like the single form.
-            if packet.status != 0 {
-                write_u32(&mut *ctx.engine, removed_out, 0)?;
-                ctx.state.set_last_error(packet.status);
-                return ctx.finish(0);
-            }
-            popped.push(packet);
-        }
+        // Unlike the single form, the Ex form succeeds whenever it removes
+        // entries, failed operations included: each entry carries its own
+        // status, and libuv's poll loop aborts the process on a `FALSE` here.
+        PacketWait::Packet(packet) => popped.push(packet),
     }
     while popped.len() < max_count {
         let Some(next) = port.pop() else {
             break;
         };
-        if next.status != 0 {
-            port.push_front(next);
-            break;
-        }
         popped.push(next);
     }
     let engine = &mut *ctx.engine;
@@ -1319,7 +1343,7 @@ pub(crate) fn handle_get_queued_completion_status_ex(
         let entry = entries_va + (idx as u64) * 32;
         write_u64(engine, entry, pkt.key)?;
         write_u64(engine, entry + 8, pkt.overlapped)?;
-        write_u64(engine, entry + 16, 0)?;
+        write_u64(engine, entry + 16, packet_ntstatus(pkt.status))?;
         write_u32(engine, entry + 24, pkt.bytes)?;
         write_u32(engine, entry + 28, 0)?;
     }
@@ -1330,6 +1354,18 @@ pub(crate) fn handle_get_queued_completion_status_ex(
     )?;
     ctx.state.set_last_error(0);
     ctx.finish(1)
+}
+
+/// The NTSTATUS an `OVERLAPPED_ENTRY.Internal` carries for a packet that
+/// completed with Win32 error `status`.
+fn packet_ntstatus(status: u32) -> u64 {
+    match status {
+        0 => 0,
+        ERROR_OPERATION_ABORTED => STATUS_CANCELLED,
+        ERROR_BROKEN_PIPE => 0xC000_014B, // STATUS_PIPE_BROKEN
+        ERROR_MORE_DATA => 0x8000_0005,   // STATUS_BUFFER_OVERFLOW
+        _ => 0xC000_0001,                 // STATUS_UNSUCCESSFUL
+    }
 }
 
 /// `BOOL CancelIo(HANDLE hFile)` / `BOOL CancelIoEx(HANDLE hFile, LPOVERLAPPED)`
@@ -1464,6 +1500,70 @@ fn service_port_reads(engine: &mut dyn CpuEngine, state: &mut WinApiState, port_
     for handle in ready_pipes {
         complete_pending_pipe_read(engine, state, handle);
     }
+    let ready_connects: Vec<u64> = state
+        .os_floor()
+        .pending_pipe_connects
+        .iter()
+        .filter(|(_, connect)| connect.port == port_handle)
+        .filter(|(_, connect)| {
+            connect.cancelled || pending_connect_state(connect.instance).is_some()
+        })
+        .map(|(handle, _)| *handle)
+        .collect();
+    for handle in ready_connects {
+        complete_pending_pipe_connect(engine, state, handle);
+    }
+}
+
+/// How an armed connect on `instance` finishes, once it can: `0` when a client
+/// has attached, `ERROR_BROKEN_PIPE` when the instance is gone. `None` while it
+/// is still listening.
+fn pending_connect_state(instance: u64) -> Option<u32> {
+    let Some(shared) = lock_pipes().pipes.get(&instance).cloned() else {
+        return Some(ERROR_BROKEN_PIPE);
+    };
+    let pipe = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (pipe.state == PipeState::Connected).then_some(0)
+}
+
+/// Complete one armed overlapped connect: record the outcome in the
+/// `OVERLAPPED`, signal its event, and post the packet to its port.
+fn complete_pending_pipe_connect(engine: &mut dyn CpuEngine, state: &mut WinApiState, handle: u64) {
+    let Some(connect) = state.os_floor().pending_pipe_connects.remove(&handle) else {
+        return;
+    };
+    let (status, internal) = if connect.cancelled {
+        (ERROR_OPERATION_ABORTED, STATUS_CANCELLED)
+    } else {
+        match pending_connect_state(connect.instance) {
+            Some(status) => (status, 0),
+            None => {
+                state
+                    .os_floor()
+                    .pending_pipe_connects
+                    .insert(handle, connect);
+                return;
+            }
+        }
+    };
+    tracing::debug!(
+        handle,
+        instance = connect.instance,
+        status,
+        "overlapped pipe connect completed"
+    );
+    write_overlapped(engine, connect.overlapped, internal, 0);
+    signal_overlapped_event(engine, state, connect.overlapped);
+    if let Some(port) = state.os_floor().iocps.get(&connect.port).cloned() {
+        port.push(CompletionPacket {
+            bytes: 0,
+            key: connect.key,
+            overlapped: connect.overlapped,
+            status,
+        });
+    }
 }
 
 /// Whether an armed pipe read can finish: cancelled, peer gone, or bytes
@@ -1595,12 +1695,16 @@ fn push_pipe_packet(state: &mut WinApiState, read: &PendingPipeRead, packet: Com
 }
 
 /// `CancelIo` / `CloseHandle` on a pipe end: abort its in-flight overlapped
-/// read with `ERROR_OPERATION_ABORTED`.
+/// read, and its in-flight overlapped connect, with `ERROR_OPERATION_ABORTED`.
 pub(crate) fn abort_pending_pipe_read(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
     handle: u64,
 ) {
+    if let Some(connect) = state.os_floor().pending_pipe_connects.get_mut(&handle) {
+        connect.cancelled = true;
+        complete_pending_pipe_connect(engine, state, handle);
+    }
     {
         let Some(read) = state.os_floor().pending_pipe_reads.get_mut(&handle) else {
             return;
@@ -1674,7 +1778,17 @@ pub(crate) fn abort_pending_read(engine: &mut dyn CpuEngine, state: &mut WinApiS
 
 /// Record a completed (or started) operation in the guest `OVERLAPPED`:
 /// `Internal` is the NTSTATUS, `InternalHigh` the bytes transferred.
-fn write_overlapped(engine: &mut dyn CpuEngine, overlapped: u64, status: u64, bytes: u32) {
+///
+/// The one place the guest `OVERLAPPED` layout lives, shared with the
+/// completions outside this lane that also finish an `OVERLAPPED` the guest
+/// supplied (`iphlpapi`'s pending `NotifyAddrChange`, `ws2_32`'s NLA
+/// notifications).
+pub(crate) fn write_overlapped(
+    engine: &mut dyn CpuEngine,
+    overlapped: u64,
+    status: u64,
+    bytes: u32,
+) {
     if overlapped == 0 {
         return;
     }
@@ -1691,14 +1805,23 @@ fn write_overlapped(engine: &mut dyn CpuEngine, overlapped: u64, status: u64, by
     }
 }
 
-/// Set `OVERLAPPED.hEvent`, when the guest supplied a real handle (a
-/// low-bit-set value is the documented "no event" marker).
-fn signal_overlapped_event(engine: &mut dyn CpuEngine, state: &mut WinApiState, overlapped: u64) {
+/// Set `OVERLAPPED.hEvent`, if the value names an event object.
+///
+/// Bit 0 of `hEvent` is reserved on Windows and a set bit is the "no event"
+/// marker, but WIE's kernel handles are allocated from `0x8000_0001` upwards
+/// one at a time, so half of them carry that bit and a bit test would drop
+/// those completions silently. The handle table is the real oracle: a marker
+/// value names no object and is left alone, and a live event is signalled.
+pub(crate) fn signal_overlapped_event(
+    engine: &mut dyn CpuEngine,
+    state: &mut WinApiState,
+    overlapped: u64,
+) {
     if overlapped == 0 {
         return;
     }
     let event = read_u64(engine, overlapped + OVERLAPPED_EVENT).unwrap_or(0);
-    if event == 0 || event & 1 != 0 {
+    if event == 0 {
         return;
     }
     if let Some(crate::KernelObject::Event(object)) = state.kernel.sync.object(event) {
@@ -1886,6 +2009,7 @@ pub(crate) fn handle_connect_named_pipe(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
+    let overlapped = ctx.engine.read_rdx()?;
     let state = ctx
         .state
         .os_floor()
@@ -1911,6 +2035,30 @@ pub(crate) fn handle_connect_named_pipe(
         // Already attached: Windows reports failure with ERROR_PIPE_CONNECTED,
         // which callers treat as success.
         ctx.state.set_last_error(ERROR_PIPE_CONNECTED);
+        return ctx.finish(0);
+    }
+    // An overlapped connect on a port-associated handle returns at once and
+    // completes through the port when a client attaches.
+    if overlapped != 0
+        && let Some((port, key)) = ctx.state.os_floor().iocp_associations.get(&handle).copied()
+        && let Some(instance) = ctx
+            .state
+            .os_floor()
+            .pipe_handle(handle)
+            .map(|record| record.instance)
+    {
+        write_overlapped(&mut *ctx.engine, overlapped, STATUS_PENDING, 0);
+        let _replaced = ctx.state.os_floor().pending_pipe_connects.insert(
+            handle,
+            PendingPipeConnect {
+                port,
+                key,
+                overlapped,
+                instance,
+                cancelled: false,
+            },
+        );
+        ctx.state.set_last_error(ERROR_IO_PENDING);
         return ctx.finish(0);
     }
     // Block until a client opens the name, then re-enter and observe it.
@@ -2958,7 +3106,7 @@ pub fn poll_threadpool(engine: &mut dyn CpuEngine, state: &mut crate::WinApiStat
         let mut set = HashSet::new();
         for target in targets {
             if crate::kernel32::sync::resolve_wait_target(state, target)
-                .is_some_and(|object| object.try_wait())
+                .is_some_and(|object| object.is_signaled())
             {
                 let _ = set.insert(target);
             }
@@ -2975,10 +3123,46 @@ pub fn poll_threadpool(engine: &mut dyn CpuEngine, state: &mut crate::WinApiStat
             dispatch.entry_args(),
         );
         match outcome {
-            Ok((handle, tid)) if handle != 0 => tp_lock(&runtime).note_started(tid, dispatch),
+            Ok((handle, tid)) if handle != 0 => {
+                tp_lock(&runtime).note_started(tid, dispatch);
+                // The fire is the acquisition: a wait on an auto-reset event or
+                // a semaphore takes its signal now, once, on the guest's behalf.
+                if dispatch.target != 0
+                    && let Some(target) =
+                        crate::kernel32::sync::resolve_wait_target(state, dispatch.target)
+                {
+                    target.consume_signal();
+                }
+            }
             _ => tp_lock(&runtime).requeue(dispatch),
         }
     }
+}
+
+/// Fire the threadpool wait that `handle`'s signal just satisfied.
+///
+/// Windows queues a registered wait's callback *inside* `SetEvent` /
+/// `ReleaseSemaphore`: the threadpool owns its own threads, so no other guest
+/// thread has to be doing anything for the callback to run. WIE dispatches a
+/// callback by spawning a guest thread, which needs the engine and the state, so
+/// the signalling handler runs the poll itself. Without this a signal that lands
+/// while every other guest thread is parked — a message pump inside
+/// `GetQueuedCompletionStatus`, a bounded `WaitForSingleObject` — is seen only at
+/// the next park boundary that happens to drain, which for an idle guest is
+/// never, and the callback the guest is waiting on never runs.
+///
+/// Cheap when nothing is registered: the armed-wait scan runs before any handle
+/// resolution.
+pub fn poll_threadpool_for_signal(
+    engine: &mut dyn CpuEngine,
+    state: &mut crate::WinApiState,
+    handle: u64,
+) {
+    let runtime = Arc::clone(state.os_floor().threadpool());
+    if !tp_lock(&runtime).waits_armed_on(handle) {
+        return;
+    }
+    poll_threadpool(engine, state);
 }
 
 /// Drop the per-thread bookkeeping of callback threads that have returned.
@@ -3547,16 +3731,49 @@ pub(crate) fn handle_register_wait_for_single_object(
 }
 
 /// `BOOL UnregisterWait(HANDLE WaitHandle)` / `BOOL UnregisterWaitEx(HANDLE, HANDLE CompletionEvent)`
-pub(crate) fn handle_unregister_wait(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+///
+/// `ex` selects the second form, whose `CompletionEvent` is an event to signal
+/// once no callback of the wait is running, or `INVALID_HANDLE_VALUE` to block
+/// until then. Chromium's `ObjectWatcher::StopWatching` passes an event and
+/// waits on it with no timeout, on the browser UI thread, so an event left
+/// unsignalled hangs the browser.
+pub(crate) fn handle_unregister_wait(
+    ctx: &mut HandlerContext<'_>,
+    ex: bool,
+) -> Result<WinApiHandlerResult> {
+    const INVALID_HANDLE_VALUE: u64 = u64::MAX;
     let handle = ctx.engine.read_rcx()?;
+    let completion = if ex { ctx.engine.read_rdx()? } else { 0 };
+    let tid = ctx.state.kernel.threads.current_tid();
     let runtime = Arc::clone(ctx.state.os_floor().threadpool());
-    // Windows invalidates the wait handle: a second unregister fails with
-    // ERROR_INVALID_HANDLE, and any callback still running simply finds no
-    // object to account itself against.
-    let found = tp_lock(&runtime).waits.remove(&handle).is_some();
-    if !found {
-        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
-        return ctx.finish(0);
+    {
+        let mut tp = tp_lock(&runtime);
+        // A callback unregistering its own wait does not wait for itself.
+        let own = tp
+            .running
+            .get(&tid)
+            .is_some_and(|running| running.object == handle);
+        let Some(wait) = tp.waits.get_mut(&handle) else {
+            // Windows invalidates the wait handle: a second unregister fails
+            // with ERROR_INVALID_HANDLE.
+            drop(tp);
+            ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+            return ctx.finish(0);
+        };
+        wait.armed = false;
+        wait.rearm = false;
+        let others = wait.running.saturating_sub(u32::from(own));
+        if others > 0 && completion != 0 {
+            // Park (the handler re-runs on wake) until those callbacks return;
+            // the event is signalled on the run that finds them done.
+            drop(tp);
+            return park_for_retry();
+        }
+        let _removed = tp.waits.remove(&handle);
+    }
+    if completion != 0 && completion != INVALID_HANDLE_VALUE {
+        let _signalled = ctx.state.kernel.sync.signal_event(completion);
+        poll_threadpool_for_signal(&mut *ctx.engine, ctx.state, completion);
     }
     ctx.state.process.last_error = 0;
     ctx.finish(1)
@@ -3596,6 +3813,36 @@ pub(crate) fn handle_tp_noop_true(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 }
 
 // ── Job Objects ─────────────────────────────────────────────────────────────
+
+/// Create a job object: allocate its handle, then record it in this table.
+///
+/// The record is what `SetInformationJobObject`, `QueryInformationJobObject`
+/// and `IsProcessInJob` look the handle up in, so a handle without one answers
+/// `ERROR_INVALID_HANDLE` — which Chromium's sandbox broker reports as
+/// `SBOX_ERROR_CANNOT_INIT_JOB` and the guest prints as
+/// `GPU process launch failed: error_code=47`. A named job is also entered in
+/// `jobs_by_name`, where `OpenJobObjectW/A` resolves it.
+pub(crate) fn create_job_object(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut crate::WinApiState,
+    name_va: u64,
+    wide: bool,
+) -> Result<u64> {
+    let name = if name_va == 0 {
+        None
+    } else if wide {
+        Some(read_wide_string_from_cpu(engine, name_va, 256)?.to_ascii_lowercase())
+    } else {
+        Some(read_ansi_string_from_cpu(engine, name_va, 256)?.to_ascii_lowercase())
+    };
+    let handle = state.kernel.sync.next_handle.as_u64();
+    state.kernel.sync.next_handle = crate::KernelHandle::from(handle.wrapping_add(4));
+    state.os_floor().jobs.insert(handle, JobObject::default());
+    if let Some(name) = name.filter(|name| !name.is_empty()) {
+        state.os_floor().jobs_by_name.insert(name, handle);
+    }
+    Ok(handle)
+}
 
 pub(crate) fn handle_open_job_object_w(
     ctx: &mut HandlerContext<'_>,
@@ -4495,10 +4742,97 @@ mod tests {
 
         // UnregisterWait disarms it.
         h.set_regs(wait, 0, 0, 0);
-        assert_eq!(h.call_ok(handle_unregister_wait), 1);
+        assert_eq!(h.call_ok(|ctx| handle_unregister_wait(ctx, false)), 1);
         h.set_regs(wait, 0, 0, 0);
-        assert_eq!(h.call_ok(handle_unregister_wait), 0);
+        assert_eq!(h.call_ok(|ctx| handle_unregister_wait(ctx, false)), 0);
         assert_eq!(h.state.process.last_error, ERROR_INVALID_HANDLE);
+    }
+
+    /// A signal that lands *after* the registration fires the callback from the
+    /// signal itself, with no other thread having to park.
+    ///
+    /// This is the Chromium `ObjectWatcher` shape: `WSAEventSelect` associates an
+    /// event, `connect` pends, `RegisterWaitForSingleObject` arms it, and the
+    /// FD_CONNECT signal arrives later on the network thread. Before the signal
+    /// hook existed the callback ran only when some other guest thread happened to
+    /// drain the spawn queue, so a guest whose other threads were all parked (a
+    /// message pump in `GetQueuedCompletionStatus`, a bounded
+    /// `WaitForSingleObject`) never saw it.
+    #[test]
+    fn threadpool_signal_fires_an_armed_wait_without_another_park() {
+        let mut h = Harness::new();
+        let (event, _object) = h.state.kernel.sync.register_event(true, false);
+        let out_va = 0xC058;
+        h.set_regs(out_va, event, CALLBACK, PARAMETER);
+        h.stack_args(&[u64::from(crate::INFINITE), 0x0000_0008]);
+        assert_eq!(h.call_ok(handle_register_wait_for_single_object), 1);
+        let wait = read_u64(&mut h.engine, out_va).expect("wait handle");
+
+        // Nothing for a signal nobody sent, and nothing for a handle no wait
+        // watches: the hook is a poll only when a registration is interested.
+        let (other, _other_object) = h.state.kernel.sync.register_event(true, true);
+        poll_threadpool_for_signal(&mut h.engine, &mut h.state, other);
+        assert!(
+            h.state.kernel.sync.pending_spawns.is_empty(),
+            "an unrelated signal spawns nothing"
+        );
+
+        // The event's own signal is the dispatch.
+        assert!(h.state.kernel.sync.signal_event(event));
+        poll_threadpool_for_signal(&mut h.engine, &mut h.state, event);
+        assert_eq!(h.state.kernel.sync.pending_spawns.len(), 1);
+        let spawn = h.state.kernel.sync.pending_spawns[0].clone();
+        assert_eq!(spawn.start_address, CALLBACK);
+        let context = h
+            .state
+            .saved_thread_context(spawn.tid)
+            .expect("wait context");
+        assert_eq!(context.gpr[1], PARAMETER, "RCX = lpParameter");
+        assert_eq!(context.gpr[2], 0, "RDX = FALSE: the wait fired");
+
+        // WT_EXECUTEONLYONCE: the registration is spent, so a second signal
+        // must not manufacture a second callback thread.
+        h.state.kernel.sync.pending_spawns.clear();
+        assert!(h.state.kernel.sync.signal_event(event));
+        poll_threadpool_for_signal(&mut h.engine, &mut h.state, event);
+        assert!(
+            h.state.kernel.sync.pending_spawns.is_empty(),
+            "an only-once wait does not re-fire"
+        );
+        let armed = {
+            let tp = h.threadpool();
+            tp.waits.get(&wait).is_some_and(|w| w.armed)
+        };
+        assert!(!armed, "the fired registration is disarmed");
+    }
+
+    /// A fired wait takes the signal it consumed, and a semaphore's unit is
+    /// taken exactly once — by the fire, not by the readiness probe.
+    #[test]
+    fn threadpool_fire_takes_exactly_one_acquisition() {
+        let mut h = Harness::new();
+        let (semaphore, _object) = h.state.kernel.sync.register_semaphore(2, 4);
+        let out_va = 0xC060;
+        h.set_regs(out_va, semaphore, CALLBACK, PARAMETER);
+        h.stack_args(&[u64::from(crate::INFINITE), 0x0000_0008]);
+        assert_eq!(h.call_ok(handle_register_wait_for_single_object), 1);
+
+        // Three polls see the signalled target and produce one fire; the two
+        // units a consuming probe would have drained stay in the semaphore.
+        poll_threadpool(&mut h.engine, &mut h.state);
+        poll_threadpool(&mut h.engine, &mut h.state);
+        assert_eq!(
+            h.state.kernel.sync.pending_spawns.len(),
+            1,
+            "one fire, and the only-once registration is spent"
+        );
+        let count = match h.state.kernel.sync.object(semaphore) {
+            Some(crate::KernelObject::Semaphore(sem)) => {
+                sem.state.lock().map(|g| g.count).unwrap_or(-1)
+            }
+            _ => -1,
+        };
+        assert_eq!(count, 1, "the fire took one unit, not one per poll");
     }
 
     #[test]
@@ -5251,5 +5585,34 @@ mod tests {
         let count_va = 0xA320;
         assert_eq!(h.pipe_read(server, 32, count_va).expect("read"), 1);
         assert_eq!(h.read_bytes(DATA_SCRATCH, 8), b"still-ok");
+    }
+
+    /// `DuplicateHandle` on the process token: WIE keeps one token handle, so
+    /// the copy is that same handle. Chromium's sandbox duplicates the token it
+    /// just created before spawning the target, and a `FALSE` here reaches the
+    /// guest as `SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN` — the GPU process
+    /// launch failure `error_code=49`.
+    #[test]
+    fn duplicate_handle_of_the_process_token_is_the_same_handle() {
+        let mut h = Harness::new();
+        let out_va = 0xA400;
+        h.write_bytes(out_va, &[0_u8; 8]);
+        h.set_regs(
+            u64::MAX - 1,
+            crate::advapi32::FAKE_PROCESS_TOKEN,
+            u64::MAX - 1,
+            out_va,
+        );
+        h.stack_args(&[0, 0, 0]);
+        assert_eq!(
+            h.call_ok(crate::kernel32::file_io::handle_duplicate_handle),
+            1,
+            "DuplicateHandle on the process token must succeed"
+        );
+        assert_eq!(
+            read_u64(&mut h.engine, out_va).expect("copy"),
+            crate::advapi32::FAKE_PROCESS_TOKEN,
+            "one token means one handle value"
+        );
     }
 }

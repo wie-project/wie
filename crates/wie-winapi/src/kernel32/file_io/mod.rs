@@ -2,14 +2,15 @@ use super::{
     CREATE_ALWAYS, CREATE_NEW, Context, DUPLICATE_CLOSE_SOURCE, ERROR_ACCESS_DENIED,
     ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DRIVE, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT, FAKE_DISK_CLUSTERS, FAKE_DISK_GIB,
-    FAKE_STDERR_HANDLE, FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE, FILE_ATTRIBUTE_ARCHIVE,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_BEGIN, FILE_CURRENT, FILE_END, FILE_TYPE_CHAR, FILE_TYPE_DISK,
-    FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, FIXED_SYSTEM_FILETIME, FindHandle, HandlerContext,
-    INVALID_FILE_ATTRIBUTES, INVALID_HANDLE_VALUE, INVALID_SET_FILE_POINTER, LOGICAL_DRIVE_TCHARS,
-    OPEN_ALWAYS, OPEN_EXISTING, OpenGuestFile, Path, Result, TRUNCATE_EXISTING,
-    WinApiHandlerResult, WinApiState, checked_address, get_user_profile_dir, is_main_module_path,
-    low_u32, read_ansi_string_from_cpu, read_guest_utf16_lossy, read_u16, read_u64,
+    ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT, ERROR_SHARING_VIOLATION,
+    FAKE_DISK_CLUSTERS, FAKE_DISK_GIB, FAKE_STDERR_HANDLE, FAKE_STDIN_HANDLE, FAKE_STDOUT_HANDLE,
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_BEGIN, FILE_CURRENT, FILE_END,
+    FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, FIXED_SYSTEM_FILETIME,
+    FindHandle, HandlerContext, INVALID_FILE_ATTRIBUTES, INVALID_HANDLE_VALUE,
+    INVALID_SET_FILE_POINTER, LOGICAL_DRIVE_TCHARS, OPEN_ALWAYS, OPEN_EXISTING, OpenGuestFile,
+    Path, Result, TRUNCATE_EXISTING, WinApiHandlerResult, WinApiState, checked_address,
+    get_user_profile_dir, is_loaded_image_path, is_main_module_path, low_u32,
+    read_ansi_string_from_cpu, read_guest_utf16_lossy, read_u16, read_u64,
     read_wide_string_from_cpu, ret_bool_true, ret_u64, write_guest_u16, write_guest_u32,
     write_guest_u64, write_guest_utf16_units,
 };
@@ -339,6 +340,58 @@ pub fn handle_close_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     };
 
     ctx.finish(return_value)
+}
+/// Handles `KERNEL32.dll!GetFileInformationByHandleEx(HANDLE, FILE_INFO_BY_HANDLE_CLASS,
+/// LPVOID, DWORD)`.
+///
+/// The classes Chromium and libuv ask for — `FileBasicInfo`, `FileStandardInfo`,
+/// `FileNameInfo`, `FileAttributeTagInfo` — share their layouts with the NT
+/// information classes, so they are answered by `NtQueryInformationFile`'s
+/// body. Any other class is `ERROR_INVALID_PARAMETER`.
+pub fn handle_get_file_information_by_handle_ex(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// `ERROR_BAD_LENGTH`: the buffer is smaller than the class's fixed part.
+    const ERROR_BAD_LENGTH: u32 = 24;
+    /// `ERROR_MORE_DATA`: a name class was truncated to the buffer.
+    const ERROR_MORE_DATA: u32 = 234;
+    let handle = ctx.engine.read_rcx()?;
+    let class = ctx.engine.read_rdx()? & u64::from(u32::MAX);
+    let info_va = ctx.engine.read_r8()?;
+    let info_len = usize::try_from(ctx.engine.read_r9()? & u64::from(u32::MAX)).unwrap_or(0);
+    // FILE_INFO_BY_HANDLE_CLASS → FILE_INFORMATION_CLASS.
+    let nt_class = match class {
+        0 => 4,  // FileBasicInfo → FileBasicInformation
+        1 => 5,  // FileStandardInfo → FileStandardInformation
+        2 => 9,  // FileNameInfo → FileNameInformation
+        9 => 35, // FileAttributeTagInfo → FileAttributeTagInformation
+        _ => {
+            tracing::debug!(
+                handle,
+                class,
+                "GetFileInformationByHandleEx: unsupported class"
+            );
+            ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+            return ctx.finish(0);
+        }
+    };
+    let (status, _written) = crate::ntdll::query_information_file(
+        &mut *ctx.engine,
+        ctx.state,
+        handle,
+        info_va,
+        info_len,
+        nt_class,
+    )?;
+    let error = match status {
+        0 => 0,
+        0x8000_0005 => ERROR_MORE_DATA,      // STATUS_BUFFER_OVERFLOW
+        0xC000_0004 => ERROR_BAD_LENGTH,     // STATUS_INFO_LENGTH_MISMATCH
+        0xC000_0008 => ERROR_INVALID_HANDLE, // STATUS_INVALID_HANDLE
+        _ => ERROR_INVALID_PARAMETER,
+    };
+    ctx.state.process.last_error = error;
+    ctx.finish(u64::from(error == 0))
 }
 /// Handles `KERNEL32.dll!GetFileInformationByHandle`.
 pub fn handle_get_file_information_by_handle(
@@ -844,6 +897,14 @@ fn resize_open_file(ctx: &mut HandlerContext<'_>, handle: u64, length: u64) -> R
     if null_device {
         // The device holds nothing, so a resize at any length leaves it empty.
         // Reporting success keeps a caller's flush-and-truncate sequence moving.
+    } else if is_loaded_image_path(state, &path) {
+        // A mapped image's file cannot be resized on real Windows either: the
+        // loader holds it for its section, and truncating it would corrupt the
+        // running binary. The write-access open is refused already; this keeps
+        // a handle obtained by any other route (an existing read-only handle,
+        // `DuplicateHandle`) off the host image as well.
+        state.process.last_error = ERROR_SHARING_VIOLATION;
+        return Ok(0);
     } else if streaming {
         if let Some(host) = host {
             drop(crate::vfs::host_set_len(&host, length));
@@ -1480,6 +1541,9 @@ mod tests {
     /// Guest address of the `FILE_*_INFO` structure under test.
     const INFO_VA: u64 = 0x3000;
 
+    /// `GENERIC_WRITE` — the access right the image guard tests with.
+    const GENERIC_WRITE: u64 = 0x4000_0000;
+
     /// A temp bottle with `drive_c`, wired into the state's volumes the way a
     /// session wires `--root`.
     fn bottle_state(tag: &str, file: &str, bytes: &[u8]) -> (WinApiState, std::path::PathBuf) {
@@ -1548,6 +1612,89 @@ mod tests {
         assert_eq!(
             &find_open_file(&state, handle).expect("open file").bytes,
             b"0123\0\0"
+        );
+    }
+
+    /// Whether the guest can truncate a loaded image's file. On Windows it
+    /// cannot: the loader holds the image's file with `FILE_SHARE_READ` only, so
+    /// a write-access open fails with `ERROR_SHARING_VIOLATION`, and a mapped
+    /// file cannot be resized. WIE loads images into guest memory and never maps
+    /// them, so both routes used to land on the real host file — a VSCodium
+    /// session truncated `VSCodium.exe` in the bottle to zero bytes that way.
+    #[test]
+    fn a_loaded_image_cannot_be_opened_for_write_or_resized() {
+        for disposition in [TRUNCATE_EXISTING, CREATE_ALWAYS] {
+            let (mut state, root) = bottle_state("image-open", "app.exe", b"MZimage");
+            state.process.main_module_path = r"C:\app.exe".to_owned();
+            state.process.main_module_file_name = "app.exe".to_owned();
+
+            let refused =
+                open_or_create_guest_path(&mut state, r"C:\app.exe", GENERIC_WRITE, disposition);
+            assert_eq!(
+                refused.err(),
+                Some(ERROR_SHARING_VIOLATION),
+                "disposition {disposition} must not open the loaded image for write"
+            );
+            assert_eq!(
+                std::fs::read(root.join("drive_c").join("app.exe")).expect("read image"),
+                b"MZimage".to_vec(),
+                "the host image is untouched"
+            );
+
+            // Reading the image still works — the guard is write-only.
+            assert!(
+                open_or_create_guest_path(&mut state, r"C:\app.exe", 0, OPEN_EXISTING).is_ok(),
+                "a read-only open of the image must still succeed"
+            );
+        }
+    }
+
+    /// The `SetEndOfFile` half of the same rule: a handle that reaches the image
+    /// by another route (opened read-only here) cannot truncate it either.
+    #[test]
+    fn set_end_of_file_leaves_a_loaded_image_alone() {
+        let (mut state, root) = bottle_state("image-eof", "app.exe", b"MZimage");
+        state.process.main_module_path = r"C:\app.exe".to_owned();
+        state.process.main_module_file_name = "app.exe".to_owned();
+        let handle = open_file(&mut state, "app.exe");
+        let mut engine = test_engine();
+        engine.write_rcx(handle).ok();
+        let resized = handle_set_end_of_file(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("SetEndOfFile");
+        assert_eq!(resized.return_value, 0, "the resize is refused");
+        assert_eq!(state.process.last_error, ERROR_SHARING_VIOLATION);
+        assert_eq!(
+            std::fs::read(root.join("drive_c").join("app.exe")).expect("read image"),
+            b"MZimage".to_vec(),
+            "the host image is untouched"
+        );
+    }
+
+    /// The guard is about images, not about truncation: a plain guest file still
+    /// truncates, host file included.
+    #[test]
+    fn set_end_of_file_still_truncates_a_plain_guest_file() {
+        let (mut state, root) = bottle_state("plain-eof", "notes.txt", b"body");
+        let handle = open_file(&mut state, "notes.txt");
+        let mut engine = test_engine();
+        engine.write_rcx(handle).ok();
+        let resized = handle_set_end_of_file(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("SetEndOfFile");
+        assert_eq!(resized.return_value, 1);
+        assert_eq!(
+            std::fs::metadata(root.join("drive_c").join("notes.txt"))
+                .expect("stat notes")
+                .len(),
+            0,
+            "a normal file is truncated through to the host"
         );
     }
 

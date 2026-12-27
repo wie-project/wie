@@ -1726,10 +1726,15 @@ fn test_map_generic_mask_translates_and_clears() {
 }
 
 /// `OpenThreadToken` on a thread that is not impersonating: FALSE and
-/// `ERROR_NO_TOKEN`, which is what every thread in WIE is.
+/// `ERROR_NO_TOKEN`, which leaves the out-parameter untouched.
+///
+/// `GetCurrentThread()`'s pseudo-handle (`-2`) is the thread every caller names
+/// here; a handle that names no thread at all is `ERROR_INVALID_HANDLE`.
 #[test]
 fn test_open_thread_token_reports_no_token() {
     const ERROR_NO_TOKEN: u32 = 1008;
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    const CURRENT_THREAD: u64 = u64::MAX - 1;
     const TOKEN_OUT: u64 = 0x3B00;
 
     let mut engine = test_engine();
@@ -1738,7 +1743,7 @@ fn test_open_thread_token_reports_no_token() {
         .mem_write(TOKEN_OUT, &0xdead_beef_u64.to_le_bytes())
         .expect("poison the out-param");
 
-    write_regs(&mut engine, 0x1234, 0x8, 0, TOKEN_OUT);
+    write_regs(&mut engine, CURRENT_THREAD, 0x8, 0, TOKEN_OUT);
     assert_eq!(
         dispatch_advapi32(&mut engine, &mut state, "OpenThreadToken"),
         0
@@ -1749,6 +1754,236 @@ fn test_open_thread_token_reports_no_token() {
         0xdead_beef,
         "a failed OpenThreadToken leaves the out-parameter untouched"
     );
+
+    write_regs(&mut engine, 0x1234, 0x8, 0, TOKEN_OUT);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "OpenThreadToken"),
+        0
+    );
+    assert_eq!(
+        state.process.last_error, ERROR_INVALID_HANDLE,
+        "a handle that names no thread is not an impersonation question"
+    );
+}
+
+/// Set a thread's impersonation token and open it back.
+///
+/// Chromium's sandbox broker is the caller: it applies a duplicated
+/// impersonation token with `SetThreadToken(&thread, token)`, then re-opens the
+/// thread token through `base::win::AccessToken::FromThread`. The
+/// `ERROR_NO_TOKEN` this used to answer unconditionally was
+/// `SBOX_ERROR_SET_THREAD_TOKEN` — `GPU process launch failed: error_code=21`.
+#[test]
+fn test_set_thread_token_is_what_open_thread_token_answers() {
+    const CURRENT_THREAD: u64 = u64::MAX - 1;
+    const TOKEN_OUT: u64 = 0x3B00;
+
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    write_regs(&mut engine, CURRENT_THREAD, FAKE_THREAD_TOKEN, 0, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "SetThreadToken"),
+        1,
+        "applying an impersonation token succeeds"
+    );
+
+    write_regs(&mut engine, CURRENT_THREAD, 0x8, 0, TOKEN_OUT);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "OpenThreadToken"),
+        1,
+        "an impersonating thread has a token"
+    );
+    assert_eq!(
+        read_guest_ptr(&mut engine, TOKEN_OUT),
+        FAKE_THREAD_TOKEN,
+        "the handle it opens classifies as an impersonation token"
+    );
+
+    // `RevertToSelf` leaves the impersonation, and the thread has no token again.
+    write_regs(&mut engine, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "RevertToSelf"),
+        1
+    );
+    write_regs(&mut engine, CURRENT_THREAD, 0x8, 0, TOKEN_OUT);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "OpenThreadToken"),
+        0
+    );
+    assert_eq!(state.process.last_error, 1008, "ERROR_NO_TOKEN");
+}
+
+/// `SetThreadToken(thread, NULL)` clears the impersonation, and
+/// `ImpersonateLoggedOnUser` is the same state entered from the other call.
+#[test]
+fn test_set_thread_token_null_and_impersonate_logged_on_user_share_one_slot() {
+    const CURRENT_THREAD: u64 = u64::MAX - 1;
+    const TOKEN_OUT: u64 = 0x3B00;
+
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    write_regs(&mut engine, FAKE_PROCESS_TOKEN, 0, 0, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "ImpersonateLoggedOnUser"),
+        1
+    );
+    write_regs(&mut engine, CURRENT_THREAD, 0x8, 0, TOKEN_OUT);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "OpenThreadToken"),
+        1,
+        "ImpersonateLoggedOnUser is impersonation"
+    );
+
+    write_regs(&mut engine, CURRENT_THREAD, 0, 0, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "SetThreadToken"),
+        1
+    );
+    write_regs(&mut engine, CURRENT_THREAD, 0x8, 0, TOKEN_OUT);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "OpenThreadToken"),
+        0,
+        "SetThreadToken(NULL) reverts"
+    );
+    assert_eq!(state.process.last_error, 1008, "ERROR_NO_TOKEN");
+}
+
+/// The impersonation belongs to ONE thread: setting it on a worker handle leaves
+/// the calling thread running as itself, and the worker's own token reads back
+/// through that handle.
+#[test]
+fn test_impersonation_token_is_per_thread() {
+    const CURRENT_THREAD: u64 = u64::MAX - 1;
+    const TOKEN_OUT: u64 = 0x3B00;
+
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let worker_tid = state.kernel.threads.alloc_worker();
+    let (worker_handle, _object) = state.kernel.sync.register_detached_thread(worker_tid);
+
+    write_regs(&mut engine, worker_handle, FAKE_THREAD_TOKEN, 0, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "SetThreadToken"),
+        1
+    );
+    assert_eq!(
+        state.kernel.threads.impersonation_token(worker_tid),
+        Some(FAKE_THREAD_TOKEN),
+        "the worker holds the token"
+    );
+    assert_eq!(
+        state
+            .kernel
+            .threads
+            .impersonation_token(state.kernel.threads.active.tid),
+        None,
+        "the calling thread still runs as itself"
+    );
+
+    write_regs(&mut engine, worker_handle, 0x8, 0, TOKEN_OUT);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "OpenThreadToken"),
+        1
+    );
+    write_regs(&mut engine, CURRENT_THREAD, 0x8, 0, TOKEN_OUT);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "OpenThreadToken"),
+        0,
+        "another thread's impersonation is not this thread's"
+    );
+
+    // Thread exit drops the body, and the token with it.
+    assert!(state.kernel.threads.remove_tid(worker_tid));
+    assert_eq!(state.kernel.threads.impersonation_token(worker_tid), None);
+}
+
+/// What `AccessToken` reads off the impersonation token: `TokenType` is
+/// `TokenImpersonation`, `TokenImpersonationLevel` is `SecurityImpersonation`
+/// (anything lower is refused by a sandbox probe), and `TokenStatistics` agrees
+/// with both.
+#[test]
+fn test_get_token_information_classifies_the_impersonation_token() {
+    const TOKEN_TYPE_CLASS: u32 = 8;
+    const TOKEN_IMPERSONATION_LEVEL_CLASS: u32 = 9;
+    const TOKEN_STATISTICS_CLASS: u32 = 10;
+    const TOKEN_IMPERSONATION: u32 = 2;
+    const SECURITY_IMPERSONATION: u32 = 3;
+    const INFO_VA: u64 = 0x3E00;
+    const RETURN_LEN_VA: u64 = 0x3E80;
+
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    write_regs(
+        &mut engine,
+        FAKE_THREAD_TOKEN,
+        u64::from(TOKEN_TYPE_CLASS),
+        INFO_VA,
+        4,
+    );
+    write_stack_args(&mut engine, RETURN_LEN_VA, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "GetTokenInformation"),
+        1
+    );
+    assert_eq!(
+        read_u32_at(&mut engine, INFO_VA),
+        TOKEN_IMPERSONATION,
+        "TokenType"
+    );
+
+    write_regs(
+        &mut engine,
+        FAKE_THREAD_TOKEN,
+        u64::from(TOKEN_IMPERSONATION_LEVEL_CLASS),
+        INFO_VA,
+        4,
+    );
+    write_stack_args(&mut engine, RETURN_LEN_VA, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "GetTokenInformation"),
+        1
+    );
+    assert_eq!(
+        read_u32_at(&mut engine, INFO_VA),
+        SECURITY_IMPERSONATION,
+        "TokenImpersonationLevel"
+    );
+
+    write_regs(
+        &mut engine,
+        FAKE_THREAD_TOKEN,
+        u64::from(TOKEN_STATISTICS_CLASS),
+        INFO_VA,
+        56,
+    );
+    write_stack_args(&mut engine, RETURN_LEN_VA, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "GetTokenInformation"),
+        1
+    );
+    assert_eq!(read_u32_at(&mut engine, INFO_VA + 24), TOKEN_IMPERSONATION);
+    assert_eq!(
+        read_u32_at(&mut engine, INFO_VA + 28),
+        SECURITY_IMPERSONATION
+    );
+
+    // The process token keeps answering as a primary token.
+    write_regs(
+        &mut engine,
+        FAKE_PROCESS_TOKEN,
+        u64::from(TOKEN_TYPE_CLASS),
+        INFO_VA,
+        4,
+    );
+    write_stack_args(&mut engine, RETURN_LEN_VA, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "GetTokenInformation"),
+        1
+    );
+    assert_eq!(read_u32_at(&mut engine, INFO_VA), 1, "TokenPrimary");
 }
 
 /// `CheckTokenMembership` answers from the same group table `GetTokenInformation`

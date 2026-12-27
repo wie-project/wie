@@ -80,6 +80,17 @@ impl MmapArenaBackend {
         self.arenas.discard_range(address, size)
     }
 
+    /// Map a borrowed view of a section's pages (see [`ArenaSet::map_shared`]).
+    pub(super) fn map_shared(
+        &mut self,
+        address: u64,
+        size: usize,
+        pages: &std::sync::Arc<super::shared::SharedPages>,
+        offset: usize,
+    ) -> Result<(), CpuError> {
+        self.arenas.map_shared(address, size, pages, offset)
+    }
+
     /// Optional dual-protection `mprotect` on arena-backed guest range.
     pub(super) fn mprotect_guest_range(
         &mut self,

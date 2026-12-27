@@ -1290,7 +1290,9 @@ fn nt_query_object_reports_type_and_name() {
     // the command line by this type name, and a `STATUS_INVALID_HANDLE` here
     // aborts the child.
     let section = state.ipc().open_section(
-        std::sync::Arc::new(crate::ipc::SharedSection::new("wie-ntquery-section", 64)),
+        std::sync::Arc::new(
+            crate::ipc::SharedSection::new("wie-ntquery-section", 64).expect("section"),
+        ),
         crate::ipc::SECTION_ALL_ACCESS,
     );
     assert_eq!(query(&mut engine, &mut state, section, 2), STATUS_SUCCESS);

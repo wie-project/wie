@@ -761,15 +761,19 @@ pub(super) fn tbl(rd: u32, rn: u32, rm: u32) -> u32 {
     0x4E00_0000 | (rm << 16) | (rn << 5) | rd
 }
 
-/// `ldr`/`str` of an S (4 bytes) or D (8 bytes) register, with the offset in
-/// units of the access size. The rest of the vector is cleared by a load, which
-/// is what `movss`/`movd`/`movq` from memory do.
+/// `ldr`/`str` of an H (2 bytes), S (4 bytes) or D (8 bytes) register, with the
+/// offset in units of the access size. The rest of the vector is cleared by a
+/// load, which is what `movss`/`movd`/`movq` from memory do.
 pub(super) fn scalar_mem(size: u32, load: bool, rt: u32, rn: u32, index: u32) -> u32 {
-    let base = if size == 3 { 0xFD00_0000 } else { 0xBD00_0000 };
+    let base = match size {
+        1 => 0x7D00_0000,
+        3 => 0xFD00_0000,
+        _ => 0xBD00_0000,
+    };
     base | (u32::from(load) << 22) | (index << 10) | (rn << 5) | rt
 }
 
-/// `ldr`/`str` of a 4-, 8- or 16-byte SIMD register at `[rn, rm]`, or
+/// `ldr`/`str` of a 2-, 4-, 8- or 16-byte SIMD register at `[rn, rm]`, or
 /// `[rn, rm, lsl #scale]` where `scale` is the access's own log2 size — the
 /// register-offset form, which takes no displacement and so pairs one `add` with
 /// the access instead of building the whole address.
@@ -787,6 +791,7 @@ pub(super) fn vector_indexed(
         // 8-bit `LDR/STR Bt`, silently reading/writing only 1 byte.
         16 => 0x3CA0_6800,
         8 => 0xFC20_6800,
+        2 => 0x7C62_6800,
         _ => 0xBC20_6800,
     };
     base | (u32::from(load) << 22) | (rm << 16) | (u32::from(scaled) << 12) | (rn << 5) | rt

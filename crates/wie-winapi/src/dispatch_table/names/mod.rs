@@ -501,6 +501,51 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
     }
 }
 
+/// Every export name `library` publishes, in the spelling the tables store.
+///
+/// A guest that walks a module's `IMAGE_EXPORT_DIRECTORY` compares *bytes*: it
+/// binary-searches `AddressOfNames` with a `strcmp`, so the spelling in the
+/// image is the only spelling that resolves. This is the list the synthetic
+/// image of a host-served module is built from (`kernel32::module`), and it
+/// reads the same three sources dispatch does — the dense name rows, the soft
+/// census, and the modules whose exports are predicates (`ntdll`, `wininet`,
+/// `opengl32`, WinRT).
+///
+/// `ntdll.dll` also contributes [`crate::ntdll::NTDLL_UNIMPLEMENTED_EXPORTS`]:
+/// names Windows exports, WIE does not implement, and a guest resolves anyway.
+#[must_use]
+pub(crate) fn builtin_export_names(library: &str) -> Vec<&'static str> {
+    let lower = library.to_ascii_lowercase();
+    let lower = lower.as_str();
+    let mut names: Vec<&'static str> = WINAPI_NAME_ROWS
+        .iter()
+        .filter(|(lib, _export, _id)| *lib == lower)
+        .map(|(_lib, export, _id)| *export)
+        .collect();
+    for (lib, exports) in SOFT_EXPORTS {
+        if *lib == lower {
+            names.extend_from_slice(exports);
+        }
+    }
+    match lower {
+        "ntdll.dll" => {
+            names.extend_from_slice(crate::ntdll::NTDL_EXPORTS);
+            names.extend_from_slice(crate::ntdll::NTDLL_UNIMPLEMENTED_EXPORTS);
+        }
+        "wininet.dll" => names.extend(
+            crate::wininet::WININET_EXPORTS
+                .iter()
+                .map(|(name, _)| *name),
+        ),
+        "opengl32.dll" => names.extend_from_slice(crate::opengl32::OPENGL32_EXPORT_NAMES),
+        _ => {}
+    }
+    if crate::winrt::is_winrt_library(lower) {
+        names.extend(crate::winrt::export_names(lower));
+    }
+    names
+}
+
 /// Every soft (string-dispatched) export census, paired with the library it
 /// belongs to — the single table the cross-registry drift guard walks.
 ///
@@ -509,8 +554,7 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
 /// table cannot drift from the oracle: both read the same constant. The guard
 /// in `dispatch_table/census_tests` sweeps each list against the dispatch arms
 /// that are supposed to claim it.
-#[cfg(test)]
-pub(crate) const SOFT_EXPORT_CENSUS: &[(&str, &[&str])] = &[
+pub(crate) const SOFT_EXPORTS: &[(&str, &[&str])] = &[
     ("shlwapi.dll", crate::shlwapi::EXPORTS),
     ("user32.dll", crate::user32::EXPORTS),
     ("gdi32.dll", crate::gdi32::EXPORTS),
@@ -562,6 +606,10 @@ pub(crate) const SOFT_EXPORT_CENSUS: &[(&str, &[&str])] = &[
     ("d3d12.dll", crate::d3d12::EXPORTS),
     ("d3d12core.dll", crate::d3d12::CORE_EXPORTS),
 ];
+
+/// The soft export censuses, under the name the drift guard walks.
+#[cfg(test)]
+pub(crate) const SOFT_EXPORT_CENSUS: &[(&str, &[&str])] = SOFT_EXPORTS;
 
 #[cfg(test)]
 mod tests {

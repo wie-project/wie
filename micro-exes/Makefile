@@ -14,9 +14,9 @@ LDFLAGS  := -nostdlib -Wl,--subsystem,console -Wl,--entry,entry
 # Ordinary CRT-linked apps (independent-style): full toolchain defaults.
 CRT_CFLAGS := -O2
 
-.PHONY: all clean heap_alloc process_ids heap_core heap_stress heap_create_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup xproc_share
+.PHONY: all clean heap_alloc process_ids heap_core heap_stress heap_create_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup xproc_mem xproc_share ntdll_syscall suspended_spawn tp_wait_connect tp_wait_crt srw_two_threads interlocked_mixed load_extended_path exe_exports pipe_connect_overlapped file_info_ex hostname_w smc_two_threads exit_spinning_worker
 
-all: heap_alloc process_ids heap_core heap_stress heap_create_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault stack_churn terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup xproc_share
+all: heap_alloc process_ids heap_core heap_stress heap_create_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault stack_churn terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup xproc_mem xproc_share suspended_spawn tp_wait_connect tp_wait_crt srw_two_threads interlocked_mixed load_extended_path exe_exports pipe_connect_overlapped file_info_ex hostname_w smc_two_threads exit_spinning_worker
 
 $(OUT):
 	mkdir -p $(OUT)
@@ -198,6 +198,28 @@ $(OUT)/thread_create_join.exe: thread_create_join/main.c | $(OUT)
 	@echo "built $@"
 
 $(OUT)/cs_two_threads.exe: cs_two_threads/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+
+# One SRWLOCK contended by four threads (srw_two_threads): the lock word must be
+# updated atomically on every backend, or two threads both take it.
+srw_two_threads: $(OUT)/srw_two_threads.exe
+
+$(OUT)/srw_two_threads.exe: srw_two_threads/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+
+# The Interlocked* API racing inline locked instructions (interlocked_mixed): the
+# host handler must update guest memory atomically, not read-then-write.
+interlocked_mixed: $(OUT)/interlocked_mixed.exe
+
+$(OUT)/interlocked_mixed.exe: interlocked_mixed/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# LoadLibraryExW on a `\\?\`-prefixed full path (load_extended_path): how node's
+# dlopen names every native addon.
+load_extended_path: $(OUT)/load_extended_path.exe
+
+$(OUT)/load_extended_path.exe: load_extended_path/main.c | $(OUT)
 	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
 	@echo "built $@"
 
@@ -806,6 +828,47 @@ $(OUT)/xproc_dup_child_fs.exe: xproc_dup/child_freestanding.c | $(OUT)
 # reach the child's view without any unmap (and the child's have to reach the
 # parent's). This is the shape Chromium's ipcz `NodeLinkMemory` depends on, and
 # a section model that copies at map time fails it at step 43.
+# Cross-process MEMORY, freestanding: the parent allocates a page in the child
+# with `VirtualAllocEx`, fills it with `WriteProcessMemory`, and reads the
+# child's answer back with `ReadProcessMemory` — the sandbox broker's exact
+# sequence. The child's base travels over an inherited pipe because it is
+# per-process; the child's own check is what proves the write did not land in
+# the parent.
+ntdll_syscall: $(OUT)/ntdll_syscall.exe
+
+$(OUT)/ntdll_syscall.exe: ntdll_syscall/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+xproc_mem: $(OUT)/xproc_mem_fs.exe $(OUT)/xproc_mem_child_fs.exe
+
+$(OUT)/xproc_mem_fs.exe: xproc_mem/freestanding.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/xproc_mem_child_fs.exe: xproc_mem/child_freestanding.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# `CREATE_SUSPENDED`, freestanding: the child is fully created (image, PEB/TEB,
+# `PROCESS_INFORMATION`) and executes NOTHING until `ResumeThread` on its thread
+# handle; a `TerminateProcess` before that must kill it without it ever running.
+# The first variant fills a page in the child with `VirtualAllocEx` +
+# `WriteProcessMemory` while it is suspended and checks the value comes back as
+# its exit code; the second kills it suspended and checks the sentinel file the
+# child writes first was never created. Chromium's sandbox creates every child
+# this way, and a child that started on its own was the orphan process a failed
+# launch left behind (each still burning a vCPU).
+suspended_spawn: $(OUT)/suspended_spawn_fs.exe $(OUT)/suspended_spawn_child_fs.exe
+
+$(OUT)/suspended_spawn_fs.exe: suspended_spawn/freestanding.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/suspended_spawn_child_fs.exe: suspended_spawn/child_freestanding.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
 xproc_share: $(OUT)/xproc_share_fs.exe $(OUT)/xproc_share_child_fs.exe
 
 $(OUT)/xproc_share_fs.exe: xproc_share/freestanding.c | $(OUT)
@@ -813,5 +876,73 @@ $(OUT)/xproc_share_fs.exe: xproc_share/freestanding.c | $(OUT)
 	@echo "built $@"
 
 $(OUT)/xproc_share_child_fs.exe: xproc_share/child_freestanding.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# KERNEL32 threadpool waits + WS2_32 connect (tp_wait_connect): the shape
+# `base::win::ObjectWatcher` uses on a Winsock connect event —
+# WSAEventSelect(FD_CONNECT) + a pended non-blocking connect, then
+# RegisterWaitForSingleObject on the event the connect signals. Also covers
+# WT_EXECUTEONLYONCE vs re-arming, an auto-reset target, an event signalled
+# before the registration exists, and CreateThreadpoolWait/SetThreadpoolWait.
+tp_wait_connect: $(OUT)/tp_wait_connect.exe
+
+$(OUT)/tp_wait_connect.exe: tp_wait_connect/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32 -lws2_32
+	@echo "built $@"
+
+# CRT-linked threadpool wait (tp_wait_crt): the callback thread starts through
+# the DLL thread-attach call table and must still receive its context in RDX.
+tp_wait_crt: $(OUT)/tp_wait_crt.exe
+
+$(OUT)/tp_wait_crt.exe: tp_wait_crt/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $<
+	@echo "built $@"
+
+# GetProcAddress on the main exe's own exports (exe_exports): how node addons
+# resolve `napi_*` through their delay-load hook.
+exe_exports: $(OUT)/exe_exports.exe
+
+$(OUT)/exe_exports.exe: exe_exports/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# Overlapped ConnectNamedPipe on a completion-port handle (pipe_connect_overlapped):
+# libuv's pipe-server accept, which must not block the caller.
+pipe_connect_overlapped: $(OUT)/pipe_connect_overlapped.exe
+
+$(OUT)/pipe_connect_overlapped.exe: pipe_connect_overlapped/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# GetFileInformationByHandleEx's basic/standard/name/attribute-tag classes
+# (file_info_ex): what Chromium and libuv's fs workers ask for.
+file_info_ex: $(OUT)/file_info_ex.exe
+
+$(OUT)/file_info_ex.exe: file_info_ex/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# ws2_32!GetHostNameW looked up at run time (hostname_w): node's os.hostname().
+hostname_w: $(OUT)/hostname_w.exe
+
+$(OUT)/hostname_w.exe: hostname_w/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lws2_32 -lkernel32
+	@echo "built $@"
+
+# A function rewritten by one thread while another calls it (smc_two_threads):
+# the vm backend must protect code pages before reading them, or a racing store
+# leaves a stale translation running.
+smc_two_threads: $(OUT)/smc_two_threads.exe
+
+$(OUT)/smc_two_threads.exe: smc_two_threads/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# ExitProcess while a worker spins without API calls (exit_spinning_worker): the
+# worker has to notice the exit at a slice boundary, or the join never returns.
+exit_spinning_worker: $(OUT)/exit_spinning_worker.exe
+
+$(OUT)/exit_spinning_worker.exe: exit_spinning_worker/main.c | $(OUT)
 	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
 	@echo "built $@"

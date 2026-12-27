@@ -22,6 +22,7 @@ mod pagemap;
 pub mod protect;
 mod region;
 mod rw;
+mod shared;
 mod va_history;
 mod vad;
 
@@ -32,14 +33,15 @@ pub use backend::{GuestMemBackend, PAGE_SIZE, PAGE_SIZE_USIZE};
 pub use mmap_arena::MmapArenaBackend;
 pub use pagemap::{PageMap, PageRun, PageState};
 pub use region::{GuestRegion, RegionKind, RegionTable};
+pub use shared::SharedPages;
 pub use va_history::{
     VaEvent, VaOp, recent as va_history_recent, records_for_page as va_records_for_page,
 };
 pub(super) use vad::va_error;
 pub use vad::{
     ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
-    GUEST_ALLOC_GRANULARITY, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_IMAGE, MEM_PRIVATE,
-    MEM_RELEASE, MEM_RESERVE, MemType, VadNode, VadTable, align_down, align_up,
+    GUEST_ALLOC_GRANULARITY, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED,
+    MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MemType, VadNode, VadTable, align_down, align_up,
     win32_from_cpu_error,
 };
 

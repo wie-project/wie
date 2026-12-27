@@ -968,6 +968,23 @@ pub(crate) fn is_export(library: &str, name: &str) -> bool {
     companions::companion(&lower).is_some_and(|companion| companion.exports.contains(&folded))
 }
 
+/// Every export name this module serves for `library`.
+///
+/// The synthetic image of a WinRT companion DLL spells its export table with
+/// these (`dispatch_table::builtin_export_names`), so the three tables
+/// [`is_export`] reads are the three this reads.
+#[must_use]
+pub(crate) fn export_names(library: &str) -> &'static [&'static str] {
+    let lower = library.to_ascii_lowercase();
+    if lower == "combase.dll" {
+        return EXPORTS;
+    }
+    if core_dlls::is_core(&lower) {
+        return core_dlls::EXPORTS;
+    }
+    companions::companion(&lower).map_or(&[], |companion| companion.exports)
+}
+
 /// Is `library!name` a `combase.dll` export WIE serves on the host even when the
 /// bottle maps Wine's own copy of that DLL?
 ///

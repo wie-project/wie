@@ -158,6 +158,10 @@ pub mod ws2_32;
 // that holds it, so a second session can insert it (see the module docs for the
 // kinds that can cross and the ones that refuse).
 pub mod xproc;
+// Cross-process memory: `VirtualAllocEx`, `ReadProcessMemory`,
+// `WriteProcessMemory`, … as one operation type the runtime runs against the
+// target session's memory with the caller's engine for the caller's half.
+pub mod xproc_mem;
 pub use bottle::{bottle_root_from_env, drive_d_from_env, guest_path_to_host};
 pub use exception::{RuntimeFunction, lookup_function_entry};
 pub use sync_obj::{

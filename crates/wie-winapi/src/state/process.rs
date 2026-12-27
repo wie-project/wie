@@ -247,7 +247,6 @@ pub struct ProcessState {
     /// [`crate::dll_loader::resolve_process_dll_path`]).
     pub common_controls_v6: bool,
     pub error_mode: u32,
-    pub suspended_threads: HashMap<u32, u32>,
     /// Win32 process environment, as `(name, value)` in insertion order.
     ///
     /// Kept beside the guest-memory block that `GetEnvironmentStringsW`

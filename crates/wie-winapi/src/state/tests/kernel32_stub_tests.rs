@@ -871,7 +871,7 @@ fn test_terminate_thread_marks_finished() {
 fn test_suspend_thread_counts_suspensions() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let (handle, _thread) = state.kernel.sync.register_detached_thread(0x3333);
+    let (handle, thread) = state.kernel.sync.register_detached_thread(0x3333);
     write_regs(&mut engine, handle, 0, 0, 0, 0);
     assert_eq!(
         dispatch_extra(&mut engine, &mut state, "SuspendThread"),
@@ -884,9 +884,28 @@ fn test_suspend_thread_counts_suspensions() {
         "second suspend returns the previous count 1"
     );
     assert_eq!(
-        state.process.suspended_threads.get(&0x3333_u32).copied(),
-        Some(2),
-        "the per-thread count accumulates"
+        thread.start_gate.suspend_count(),
+        2,
+        "the per-thread count accumulates on the thread object, where ResumeThread reads it"
+    );
+    // And `ResumeThread` walks it back down, one suspension per call — the two
+    // answers a guest pairing them depends on.
+    write_regs(&mut engine, handle, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_extra(&mut engine, &mut state, "ResumeThread"),
+        2,
+        "the first resume reports the count it lowered"
+    );
+    write_regs(&mut engine, handle, 0, 0, 0, 0);
+    assert_eq!(
+        dispatch_extra(&mut engine, &mut state, "ResumeThread"),
+        1,
+        "the second resume reports 1"
+    );
+    assert_eq!(
+        thread.start_gate.suspend_count(),
+        0,
+        "a guest that suspends twice and resumes twice is back to running"
     );
 }
 

@@ -319,6 +319,17 @@ fn execute_one(
         } else {
             crate::exception_code::ILLEGAL_INSTRUCTION
         })),
+        // `syscall`: land on the fake-API slot for the SSN in `eax`, the same
+        // host stop the export's own fake VA makes (see [`crate::syscall`]).
+        // `rcx` receives the following address, which is what the instruction
+        // does and what the session reads back as its resume point; the next
+        // `step` sees the slot inside the hook window and stops there.
+        Mnemonic::Syscall => {
+            let ssn = (regs.rax() & crate::syscall::SYSCALL_SSN_MASK) as u16;
+            regs.set_rcx(next_ip);
+            regs.rip = crate::syscall::syscall_slot_va(ssn);
+            Ok(())
+        }
         // No-ops / PE userspace I/O stubs (no real ports).
         Mnemonic::Nop
         | Mnemonic::Fnclex

@@ -23,9 +23,22 @@
 //! `accept` / `recvfrom` serves them from there — the guest never loses a
 //! connection or a packet to a poll.
 //!
+//! Non-blocking mode: `ioctlsocket`/`WSAIoctl` with `FIONBIO` and
+//! `WSAEventSelect` record the switch ([`SocketMode`]), and `connect` is the
+//! call that acts on it. MSDN's guarantee that a non-blocking `connect` never
+//! returns 0 is load-bearing — Chromium's `TCPSocketWin::DoConnect` asserts it
+//! with `NOTREACHED`, inside a `CHECK` that stops the process — so a
+//! non-blocking `connect` answers `SOCKET_ERROR`/`WSAEWOULDBLOCK` and hands its
+//! outcome to the atomically settled `FD_CONNECT` event (read back with
+//! `WSAEnumNetworkEvents`) and to `getsockopt(SO_ERROR)`: the pair Windows
+//! completes the attempt with, observed in one step instead of two.
+//!
 //! Known limits (documented, never fake success):
 //! * `connect` on an already-`bind`-ed TCP socket fails with `WSAEINVAL` —
 //!   `std::net` cannot connect a socket that was materialised as a listener.
+//! * only `connect` acts on non-blocking mode: `recv`/`send` keep their
+//!   synchronous contract, so a guest that expects `WSAEWOULDBLOCK` from them
+//!   waits for the data instead of spinning on the socket.
 //! * `exceptfds` in `select` and `POLLPRI` in `WSAPoll` are never reported
 //!   ready: out-of-band data needs `sockatmark`, which is host FFI.
 //! * `getaddrinfo` resolves through the host resolver with `ToSocketAddrs`;
@@ -33,6 +46,11 @@
 //!   result chain is one guest-heap block so `freeaddrinfo` frees one chunk.
 //! * `getnameinfo`/`GetNameInfoW` are numeric-only: the reverse-DNS name is
 //!   never looked up, so `NI_NAMEREQD` fails with `WSAHOST_NOT_FOUND`.
+//! * the NLA namespace provider answers from one host probe instead of a
+//!   location database: a single record naming a wired network, present only
+//!   while the host has a default route, and `WSANSPIoctl`
+//!   (`SIO_NSP_NOTIFY_CHANGE`) never completes on its own because WIE observes
+//!   no provider change.
 //! * `setsockopt` stores every option and applies the four `std` can express
 //!   (`TCP_NODELAY`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, broadcast); the rest are
 //!   accepted and reported back verbatim because their effects are not
@@ -81,6 +99,8 @@ const INVALID_SOCKET: u64 = u64::MAX;
 const SOCKET_ERROR: u64 = u64::MAX;
 /// Fake `SOCKET` handle base — clear of every other handle namespace.
 const SOCKET_HANDLE_BASE: u64 = 0x5000_0000;
+/// Fake namespace-lookup handle base — clear of the `SOCKET` range.
+const LOOKUP_HANDLE_BASE: u64 = 0x5A00_0001;
 /// Guest `sockaddr_in` size (16 bytes).
 const SOCKADDR_IN_SIZE: u64 = 16;
 /// Guest `sockaddr_in6` size (28 bytes).
@@ -111,6 +131,8 @@ const SO_RCVTIMEO: i32 = 0x1006;
 const SO_SNDTIMEO: i32 = 0x1005;
 /// `SO_TYPE` — the socket type the guest asked for.
 const SO_TYPE: i32 = 0x1008;
+/// `SO_ERROR` at `SOL_SOCKET` — the pending socket error, cleared by the read.
+const SO_ERROR: i32 = 0x1007;
 /// `SO_BROADCAST` at `SOL_SOCKET` — applied with `UdpSocket::set_broadcast`.
 const SO_BROADCAST: i32 = 0x0020;
 /// `IPV6_V6ONLY` at `IPPROTO_IPV6` — stored only: the host default is what a
@@ -132,6 +154,15 @@ const POLLRDNORM: u16 = 0x0100;
 const POLLRDBAND: u16 = 0x0200;
 /// `POLLIN` = read normal + read band.
 const POLLIN: u16 = POLLRDNORM | POLLRDBAND;
+
+// `WSAEventSelect` / `WSAEnumNetworkEvents` (winsock2.h, ws2def.h).
+/// `FD_CONNECT_BIT` — `FD_CONNECT`'s index in `WSANETWORKEVENTS::iErrorCode`,
+/// and the bit `FD_CONNECT` (`0x10`) occupies in `lNetworkEvents`.
+const FD_CONNECT_BIT: usize = 4;
+/// `FD_MAX_EVENTS` — the width of `WSANETWORKEVENTS::iErrorCode`.
+const FD_MAX_EVENTS: usize = 10;
+/// `WSANETWORKEVENTS` size on x64: `long lNetworkEvents` + one `int` per event.
+const WSANETWORKEVENTS_SIZE: u64 = 4 + 4 * 10;
 
 // `getnameinfo` flags (ws2tcpip.h).
 /// `NI_NUMERICHOST`.
@@ -179,6 +210,11 @@ pub struct Ws2State {
     pending_datagrams: ahash::HashMap<u64, VecDeque<(Vec<u8>, SocketAddr)>>,
     /// Per-socket `setsockopt` state, keyed by handle.
     options: ahash::HashMap<u64, SocketOptions>,
+    /// Per-socket mode this lane models — the non-blocking flag and the
+    /// `connect` outcome waiting to be read back — keyed by handle.
+    modes: ahash::HashMap<u64, SocketMode>,
+    /// Per-socket `WSAEventSelect` association, keyed by handle.
+    event_selections: ahash::HashMap<u64, EventSelection>,
     /// Bytes the socket's last `WSASend*`/`WSARecv*` moved, keyed by handle.
     /// That is what `WSAGetOverlappedResult` reports: the operations here
     /// complete synchronously, so the count has to be kept for the query that
@@ -186,8 +222,82 @@ pub struct Ws2State {
     transfers: ahash::HashMap<u64, u32>,
     /// Monotonic fake-`SOCKET` allocator.
     next_handle: u64,
+    /// Open `WSALookupServiceBegin` queries, keyed by their fake handle.
+    lookups: ahash::HashMap<u64, NlaLookup>,
+    /// Monotonic fake lookup-handle allocator.
+    next_lookup: u64,
     /// The `inet_ntoa` static buffer (16 bytes, allocated on first use).
     ntoa_buf: u64,
+}
+
+/// One open `WSALookupServiceBegin` query against the NLA provider.
+#[derive(Debug)]
+struct NlaLookup {
+    /// Whether `WSALookupServiceNext` already handed out the query's single
+    /// record. The call after that reports `WSA_E_NO_MORE`, the same as the
+    /// second `Next` on a Windows lookup with one network.
+    delivered: bool,
+    /// `WSANSPIoctl(SIO_NSP_NOTIFY_CHANGE)` requests still pending on this
+    /// query, as the `OVERLAPPED` each one completes.
+    notifications: Vec<u64>,
+}
+
+/// The per-socket mode this lane models: whether the guest switched the socket
+/// to non-blocking, and the outcome of a `connect` nobody has read back yet.
+#[derive(Debug, Default)]
+struct SocketMode {
+    /// Set by `ioctlsocket`/`WSAIoctl` with `FIONBIO` and, as on Windows, as a
+    /// side effect of `WSAEventSelect`. Only `connect` acts on it: the read and
+    /// write calls keep their synchronous contract.
+    nonblocking: bool,
+    /// The Winsock code the last non-blocking `connect` left for
+    /// `FD_CONNECT`/`getsockopt(SO_ERROR)` — `0` for a connection that
+    /// completed — until the guest reads it back.
+    connect_outcome: Option<u32>,
+}
+
+/// One socket's `WSAEventSelect` association: the event its selected network
+/// events signal, the `FD_*` mask the guest asked for, and the events that have
+/// occurred and not yet been reported by `WSAEnumNetworkEvents`.
+#[derive(Debug)]
+struct EventSelection {
+    /// The guest's event object.
+    event: u64,
+    /// The `FD_*` bits the guest selected.
+    mask: u32,
+    /// The `FD_*` bits that occurred since the last `WSAEnumNetworkEvents`.
+    occurred: u32,
+    /// `WSANETWORKEVENTS::iErrorCode`, indexed by `FD_*` bit.
+    codes: [u32; FD_MAX_EVENTS],
+}
+
+impl EventSelection {
+    /// Associate `event` with the `mask` of network events.
+    fn new(event: u64, mask: u32) -> Self {
+        Self {
+            event,
+            mask,
+            occurred: 0,
+            codes: [0; FD_MAX_EVENTS],
+        }
+    }
+
+    /// Record that the event at `bit` occurred with `code`, reporting whether
+    /// it did: Windows reports only the events the guest selected.
+    fn record(&mut self, bit: usize, code: u32) -> bool {
+        if bit >= FD_MAX_EVENTS {
+            return false;
+        }
+        let flag = 1_u32 << bit;
+        if self.mask & flag == 0 {
+            return false;
+        }
+        self.occurred |= flag;
+        if let Some(slot) = self.codes.get_mut(bit) {
+            *slot = code;
+        }
+        true
+    }
 }
 
 impl Default for Ws2State {
@@ -197,8 +307,12 @@ impl Default for Ws2State {
             pending_accepts: ahash::HashMap::new(),
             pending_datagrams: ahash::HashMap::new(),
             options: ahash::HashMap::new(),
+            modes: ahash::HashMap::new(),
+            event_selections: ahash::HashMap::new(),
             transfers: ahash::HashMap::new(),
             next_handle: SOCKET_HANDLE_BASE,
+            lookups: ahash::HashMap::new(),
+            next_lookup: LOOKUP_HANDLE_BASE,
             ntoa_buf: 0,
         }
     }
@@ -213,6 +327,55 @@ impl Ws2State {
         handle
     }
 
+    /// Open a namespace lookup and hand back its fake handle.
+    fn open_lookup(&mut self) -> u64 {
+        let handle = self.next_lookup;
+        self.next_lookup = handle.wrapping_add(1);
+        self.lookups.insert(
+            handle,
+            NlaLookup {
+                delivered: false,
+                notifications: Vec::new(),
+            },
+        );
+        handle
+    }
+
+    /// Whether `handle` names an open lookup.
+    fn has_lookup(&self, handle: u64) -> bool {
+        self.lookups.contains_key(&handle)
+    }
+
+    /// Whether `handle` already handed its record out.
+    fn lookup_delivered(&self, handle: u64) -> bool {
+        self.lookups
+            .get(&handle)
+            .is_some_and(|lookup| lookup.delivered)
+    }
+
+    /// Record that `handle` handed its one record out.
+    fn mark_lookup_delivered(&mut self, handle: u64) {
+        if let Some(lookup) = self.lookups.get_mut(&handle) {
+            lookup.delivered = true;
+        }
+    }
+
+    /// Park a `WSANSPIoctl` notification on `handle`, to complete when the
+    /// provider's state changes (never, in this lane: no host change is
+    /// observed, so `WSALookupServiceEnd` is what completes it).
+    fn arm_lookup_notification(&mut self, handle: u64, overlapped: u64) {
+        if let Some(lookup) = self.lookups.get_mut(&handle) {
+            lookup.notifications.push(overlapped);
+        }
+    }
+
+    /// Close `handle`, handing back the notifications still pending on it.
+    fn close_lookup(&mut self, handle: u64) -> Option<Vec<u64>> {
+        self.lookups
+            .remove(&handle)
+            .map(|lookup| lookup.notifications)
+    }
+
     /// Record the byte count of the socket's last `WSASend*`/`WSARecv*`
     /// completion.
     fn record_transfer(&mut self, handle: u64, bytes: u32) {
@@ -220,13 +383,80 @@ impl Ws2State {
     }
 
     /// Drop every trace of `handle`: the host object, a parked connection, a
-    /// parked datagram, its option record, and its last transfer count.
+    /// parked datagram, its option record, its mode and event association, and
+    /// its last transfer count.
     fn remove_socket(&mut self, handle: u64) -> bool {
         self.pending_accepts.remove(&handle);
         self.pending_datagrams.remove(&handle);
         self.options.remove(&handle);
+        self.modes.remove(&handle);
+        self.event_selections.remove(&handle);
         self.transfers.remove(&handle);
         self.sockets.remove(&handle).is_some()
+    }
+
+    /// The mode record for `handle`, created on first use.
+    fn mode_mut(&mut self, handle: u64) -> &mut SocketMode {
+        self.modes.entry(handle).or_default()
+    }
+
+    /// Whether the guest put `handle` in non-blocking mode.
+    fn is_nonblocking(&self, handle: u64) -> bool {
+        self.modes.get(&handle).is_some_and(|mode| mode.nonblocking)
+    }
+
+    /// Switch `handle` between blocking and non-blocking mode.
+    fn set_nonblocking(&mut self, handle: u64, enable: bool) {
+        self.mode_mut(handle).nonblocking = enable;
+    }
+
+    /// Associate `event` with `handle`'s selected network events. Windows also
+    /// switches the socket to non-blocking mode here, so this does too.
+    fn select_events(&mut self, handle: u64, event: u64, mask: u32) {
+        self.event_selections
+            .insert(handle, EventSelection::new(event, mask));
+        self.set_nonblocking(handle, true);
+    }
+
+    /// Drop `handle`'s event association and return it to blocking mode — what
+    /// `WSAEventSelect` with an empty mask does.
+    fn clear_event_selection(&mut self, handle: u64) {
+        self.event_selections.remove(&handle);
+        self.set_nonblocking(handle, false);
+    }
+
+    /// Forget every association that signals `event`, so a recycled event
+    /// handle cannot inherit the selection of one the guest closed.
+    fn forget_event(&mut self, event: u64) {
+        self.event_selections
+            .retain(|_, selection| selection.event != event);
+    }
+
+    /// Record that `handle`'s connection attempt settled with `code`, handing
+    /// back the event to signal when the guest selected `FD_CONNECT`.
+    fn record_connect_outcome(&mut self, handle: u64, code: u32) -> Option<u64> {
+        self.mode_mut(handle).connect_outcome = Some(code);
+        let selection = self.event_selections.get_mut(&handle)?;
+        selection
+            .record(FD_CONNECT_BIT, code)
+            .then_some(selection.event)
+    }
+
+    /// Take the pending `connect` outcome: `getsockopt(SO_ERROR)` clears it by
+    /// reading it, so the second read sees nothing pending. The same attempt is
+    /// also reported once through `FD_CONNECT`; the two records are separate
+    /// because Windows lets a guest collect the outcome either way.
+    fn take_connect_outcome(&mut self, handle: u64) -> Option<u32> {
+        self.modes.get_mut(&handle)?.connect_outcome.take()
+    }
+
+    /// Take the network events that occurred since the last
+    /// `WSAEnumNetworkEvents`: the `FD_*` bits, their `iErrorCode` record, and
+    /// the event object that carries them.
+    fn take_network_events(&mut self, handle: u64) -> Option<(u32, [u32; FD_MAX_EVENTS], u64)> {
+        let selection = self.event_selections.get_mut(&handle)?;
+        let occurred = std::mem::take(&mut selection.occurred);
+        Some((occurred, selection.codes, selection.event))
     }
 }
 
@@ -770,6 +1000,31 @@ fn handle_gethostname(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     finish(engine, 0)
 }
 
+/// `int GetHostNameW(PWSTR name, int namelen)`: [`handle_gethostname`] in
+/// UTF-16, `namelen` counted in characters.
+///
+/// libuv resolves it at startup for `uv_os_gethostname` (node's
+/// `os.hostname()`) and answers `ENOSYS` when the lookup comes back empty.
+fn handle_gethostname_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let name_va = engine.read_rcx()?;
+    let cap = low_u32(engine.read_rdx()?, "GetHostNameW namelen")?;
+    let units: Vec<u16> = crate::kernel32::dns_hostname().encode_utf16().collect();
+    // The whole name and its NUL must fit; Windows writes nothing otherwise.
+    if name_va == 0 || usize::try_from(cap).unwrap_or(0) <= units.len() {
+        return finish_wsa_error(engine, state, WSAEFAULT);
+    }
+    let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
+    for unit in units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    engine.mem_write(name_va, &bytes)?;
+    state.process.last_error = 0;
+    finish(engine, 0)
+}
+
 crate::soft_dispatch::soft_exports! {
     ("accept", handle_accept),
     ("bind", handle_bind),
@@ -781,6 +1036,7 @@ crate::soft_dispatch::soft_exports! {
     ("getaddrinfow", handle_getaddrinfow),
     ("gethostbyname", handle_gethostbyname),
     ("gethostname", handle_gethostname),
+    ("gethostnamew", handle_gethostname_w),
     ("getnameinfo", handle_getnameinfo),
     ("getnameinfow", handle_getnameinfo_w),
     ("getpeername", handle_getpeername),
@@ -811,15 +1067,17 @@ crate::soft_dispatch::soft_exports! {
     ("wsacleanup", handle_wsacleanup),
     ("wsacloseevent", handle_wsa_close_event),
     ("wsacreateevent", handle_wsa_create_event),
+    ("wsaenumnetworkevents", handle_wsa_enum_network_events),
     ("wsaeventselect", handle_wsa_event_select),
     ("wsagetlasterror", handle_wsagetlasterror),
     ("wsagetoverlappedresult", handle_wsa_get_overlapped_result),
     ("wsaioctl", handle_wsa_ioctl),
     ("wsalookupservicebeginw", handle_wsa_lookup_service_begin),
     ("wsalookupservicebegina", handle_wsa_lookup_service_begin),
-    ("wsalookupservicenextw", handle_wsa_lookup_service_next),
-    ("wsalookupservicenexta", handle_wsa_lookup_service_next),
+    ("wsalookupservicenextw", handle_wsa_lookup_service_next_w),
+    ("wsalookupservicenexta", handle_wsa_lookup_service_next_a),
     ("wsalookupserviceend", handle_wsa_lookup_service_end),
+    ("wsanspioctl", handle_wsa_nsp_ioctl),
     ("wsapoll", handle_wsa_poll),
     ("wsarecv", handle_wsa_recv),
     ("wsarecvfrom", handle_wsa_recv_from),
@@ -1100,6 +1358,12 @@ fn handle_accept(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
 /// Materialises the host stream, or — for a datagram socket — records the
 /// default peer that a later `send`/`recv` addresses. A refused loopback
 /// connect surfaces `WSAECONNREFUSED` through the last-error slot.
+///
+/// A non-blocking socket is the exception: Windows completes such an attempt
+/// through the socket's `FD_CONNECT` event and `SO_ERROR` instead of the return
+/// value, and MSDN is explicit that `connect` cannot report 0 there. WIE settles
+/// the host connection in the call either way, so it records that outcome and
+/// answers `WSAEWOULDBLOCK` — the same two-step completion, observed at once.
 fn handle_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -1110,18 +1374,31 @@ fn handle_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
         return finish_wsa_error(engine, state, WSAEINVAL);
     };
     let guest_addr = addr.to_socket_addr();
+    let nonblocking = state.ws2().is_nonblocking(socket);
+    // The code a non-blocking attempt defers: 0 for a completed connection.
+    let mut settled = None;
     let (value, err) = {
         let winsock = state.ws2();
         match winsock.sockets.get_mut(&socket) {
             Some(slot) => match slot {
                 HostSocket::Unbound { kind, family } => match kind {
-                    SocketKind::Stream => match TcpStream::connect(guest_addr) {
-                        Ok(stream) => {
-                            *slot = HostSocket::TcpStream(stream);
+                    SocketKind::Stream => {
+                        let outcome = match TcpStream::connect(guest_addr) {
+                            Ok(stream) => {
+                                *slot = HostSocket::TcpStream(stream);
+                                0
+                            }
+                            Err(e) => wsa_error_from_io(&e),
+                        };
+                        if nonblocking {
+                            settled = Some(outcome);
+                            (SOCKET_ERROR, WSAEWOULDBLOCK)
+                        } else if outcome == 0 {
                             (0, 0)
+                        } else {
+                            (SOCKET_ERROR, outcome)
                         }
-                        Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
-                    },
+                    }
                     SocketKind::Dgram => {
                         let create = UdpSocket::bind(HostSocket::wildcard(*family))
                             .map_err(|e| wsa_error_from_io(&e));
@@ -1138,6 +1415,8 @@ fn handle_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
                     }
                 },
                 // Re-connecting a datagram socket just moves the default peer.
+                // A datagram `connect` has no handshake to wait for, so it
+                // reports success even on a non-blocking socket.
                 HostSocket::Udp(datagram) => match datagram.connect(guest_addr) {
                     Ok(()) => (0, 0),
                     Err(e) => (SOCKET_ERROR, wsa_error_from_io(&e)),
@@ -1148,6 +1427,15 @@ fn handle_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
             None => (SOCKET_ERROR, WSAENOTSOCK),
         }
     };
+    if let Some(outcome) = settled {
+        if let Some(event) = state.ws2().record_connect_outcome(socket, outcome) {
+            state.kernel.sync.signal_event(event);
+            // FD_CONNECT is the signal `base::win::ObjectWatcher` registers its
+            // callback on, so the callback has to be queued by this signal —
+            // not by whichever guest thread next happens to poll.
+            crate::kernel32::os_floor::poll_threadpool_for_signal(engine, state, event);
+        }
+    }
     if err != 0 {
         return finish_wsa_error(engine, state, err);
     }
@@ -1667,8 +1955,9 @@ fn handle_setsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
 ///
 /// Reports what the guest last set; for an option it never set, the value
 /// Windows would report on a fresh socket — a zero `int` and length 4, which is
-/// exactly right for `SO_ERROR` (nothing pending) and `TCP_NODELAY` (off).
-/// `SO_TYPE` reports the socket type the guest asked for.
+/// exactly right for `TCP_NODELAY` (off). `SO_TYPE` reports the socket type the
+/// guest asked for, and `SO_ERROR` reports the deferred `connect` outcome
+/// (nothing pending reads as 0, so the fallback is right there too).
 fn handle_getsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -1699,6 +1988,23 @@ fn handle_getsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
     };
     if err != 0 {
         return finish_wsa_error(engine, state, err);
+    }
+    // `SO_ERROR` reports the connection attempt a non-blocking `connect`
+    // deferred, and the read clears it — the documented way to collect one.
+    let deferred = match (level, optname) {
+        (SOL_SOCKET, SO_ERROR) => state.ws2().take_connect_outcome(socket),
+        _ => None,
+    };
+    if let Some(code) = deferred {
+        if optval_va != 0 && supplied < 4 {
+            write_u32(engine, optlen_va, 4)?;
+            return finish_wsa_error(engine, state, WSAEFAULT);
+        }
+        if optval_va != 0 {
+            engine.mem_write(optval_va, &code.to_le_bytes())?;
+        }
+        write_u32(engine, optlen_va, 4)?;
+        return finish(engine, 0);
     }
     let value = recorded.unwrap_or_else(|| {
         if level == SOL_SOCKET && optname == SO_TYPE {
@@ -1732,9 +2038,11 @@ fn handle_getsockopt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
 
 /// `int ioctlsocket(SOCKET s, long cmd, u_long *argp)`
 ///
-/// `FIONBIO` flips non-blocking mode (1 = non-blocking, 0 = blocking) on the
-/// host socket; `SO_ERROR` is never pending, so `FIONREAD`-family commands and
-/// everything else fail with `WSAEINVAL` — honest, not faked.
+/// `FIONBIO` flips non-blocking mode (1 = non-blocking, 0 = blocking): it is
+/// recorded in the socket table, where `connect` reads it, and applied to the
+/// host socket the same way `WSAIoctl`'s `FIONBIO` does; `SO_ERROR` is never
+/// pending, so `FIONREAD`-family commands and everything else fail with
+/// `WSAEINVAL` — honest, not faked.
 fn handle_ioctlsocket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -1756,11 +2064,18 @@ fn handle_ioctlsocket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
                     HostSocket::Unbound { .. } => None,
                 };
                 match applied {
-                    Some(Ok(())) => (0, 0),
+                    Some(Ok(())) => {
+                        winsock.set_nonblocking(socket, enable);
+                        (0, 0)
+                    }
                     Some(Err(e)) => (SOCKET_ERROR, wsa_error_from_io(&e)),
-                    // Nothing to switch yet: the mode takes effect when
-                    // `bind`/`connect` materialises the host object.
-                    None => (0, 0),
+                    // Nothing to switch on the host yet: the mode takes effect
+                    // when `bind`/`connect` materialises the host object, and
+                    // `connect` reads it from the socket table either way.
+                    None => {
+                        winsock.set_nonblocking(socket, enable);
+                        (0, 0)
+                    }
                 }
             }
             None => (SOCKET_ERROR, WSAENOTSOCK),
@@ -2610,6 +2925,10 @@ fn handle_wsa_ioctl(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
                 ctx.state.set_last_error(wsa_error_from_io(&e));
                 return finish(&mut *ctx.engine, SOCKET_ERROR);
             }
+            // The guest-visible mode lives in the socket table, so `connect`
+            // honours it whatever the host object's shape is.
+            let enable = mode != 0;
+            ctx.state.ws2().set_nonblocking(sock, enable);
             if out_bytes_ptr != 0 {
                 write_u32(&mut *ctx.engine, out_bytes_ptr, 0)?;
             }
@@ -2911,37 +3230,410 @@ fn handle_wsa_create_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     finish(&mut *ctx.engine, handle)
 }
 
+// ── Namespace providers (NLA) ───────────────────────────────────────────────
+
 /// `WSASERVICE_NOT_FOUND` — no namespace provider answers the query.
 const WSASERVICE_NOT_FOUND: u32 = 10108;
 /// `WSA_E_NO_MORE` — the lookup has no further results.
 const WSA_E_NO_MORE: u32 = 10110;
+/// `WSA_INVALID_HANDLE` — the lookup handle names no open query
+/// (`winsock2.h`; the same number as `ERROR_INVALID_HANDLE`).
+const WSA_INVALID_HANDLE: u32 = 6;
+/// `WSA_IO_PENDING` — `WSANSPIoctl` queued the notification on the guest's
+/// `OVERLAPPED` instead of answering in the call.
+const WSA_IO_PENDING: u32 = 997;
 
-/// `WSALookupServiceBeginA/W`: WIE has no namespace providers (NLA, DNS
-/// service classes), so every query reports `WSASERVICE_NOT_FOUND`;
-/// Chromium's network-change notifier reads that as "connection unknown".
+/// `STATUS_PENDING` / `STATUS_CANCELLED` — the `OVERLAPPED.Internal` a queued
+/// namespace notification carries while in flight, and after its lookup closes.
+const STATUS_PENDING: u64 = 0x0000_0103;
+const STATUS_CANCELLED: u64 = 0xC000_0120;
+
+/// `WSAQUERYSETW`/`WSAQUERYSETA` size on x64 (`ws2def.h`). Every member but the
+/// two strings is a fixed-width value or a pointer, so the ANSI and wide forms
+/// share every offset.
+const WSAQUERYSET_SIZE: u64 = 120;
+const WSAQUERYSET_DW_SIZE: u64 = 0;
+const WSAQUERYSET_SERVICE_INSTANCE_NAME: u64 = 8;
+const WSAQUERYSET_NAME_SPACE: u64 = 40;
+const WSAQUERYSET_BLOB: u64 = 112;
+
+/// `NS_NLA` (`ws2def.h`) — the Network Location Awareness provider, which is
+/// how a Windows app asks "is this machine on a network, and is it the
+/// internet?" without touching an adapter table.
+const NS_NLA: u32 = 15;
+/// `LUP_RETURN_NAME` (`ws2def.h`): the caller wants
+/// `lpszServiceInstanceName`.
+const LUP_RETURN_NAME: u32 = 0x0010;
+/// `LUP_RETURN_BLOB`: the caller wants the provider data — the `NLA_BLOB`
+/// chain a connected network reports.
+const LUP_RETURN_BLOB: u32 = 0x0200;
+
+/// `NLA_BLOB` (`nlaapi.h`): `{type, dwSize, nextOffset}` is a 12-byte header,
+/// then the type-specific data. `nextOffset` is measured from the start of the
+/// blob that carries it, and 0 ends the chain.
+const NLA_BLOB_HEADER: u64 = 12;
+const NLA_BLOB_TYPE: u64 = 0;
+const NLA_BLOB_DW_SIZE: u64 = 4;
+const NLA_BLOB_NEXT_OFFSET: u64 = 8;
+/// `NLA_BLOB_DATA_TYPE` values WIE reports.
+const NLA_INTERFACE: u32 = 1;
+const NLA_CONNECTIVITY: u32 = 3;
+/// Offset of the blob's `union` — the type-specific data — from the start of
+/// the blob.
+const NLA_BLOB_DATA: u64 = NLA_BLOB_HEADER;
+/// `NLA_INTERFACE` data: `{dwType, dwSpeed, adapterName[128]}`, the name being
+/// `MAX_ADAPTER_NAME` UTF-16 characters.
+const NLA_INTERFACE_TYPE: u64 = 0;
+const NLA_INTERFACE_SPEED: u64 = 4;
+const NLA_INTERFACE_ADAPTER_NAME: u64 = 8;
+const NLA_INTERFACE_DATA: u64 = NLA_INTERFACE_ADAPTER_NAME + 128 * 2;
+/// `IF_TYPE_ETHERNET_CSMACD` (`ipifcons.h`) — the interface kind reported.
+const NLA_INTERFACE_ETHERNET: u32 = 6;
+/// `NLA_CONNECTIVITY` data: `{type, internet}`.
+const NLA_CONNECTIVITY_DATA: u64 = 8;
+/// `NLA_CONNECTIVITY_TYPE.NLA_NETWORK_MANAGED` — a network with a default
+/// route, which is the only kind WIE can vouch for.
+const NLA_NETWORK_MANAGED: u32 = 1;
+/// `NLA_INTERNET.NLA_INTERNET_YES` — the only connectivity WIE can vouch for.
+const NLA_INTERNET_YES: u32 = 2;
+/// Service instance name of the record: the friendly name of the routed
+/// adapter `GetAdaptersAddresses` reports.
+const NLA_NETWORK_NAME: &str = "Ethernet";
+/// Link speed reported for the interface, in bits per second (1 Gb/s — what a
+/// wired adapter of the kind [`NLA_NETWORK_NAME`] names reports).
+const NLA_INTERFACE_BITS_PER_SECOND: u32 = 1_000_000_000;
+
+/// `SIO_NSP_NOTIFY_CHANGE` (`nspapi.h`) — "tell me when this provider's state
+/// changes", completed through the `WSACOMPLETION` the caller passes.
+const SIO_NSP_NOTIFY_CHANGE: u32 = 0x4800_0019;
+/// `WSACOMPLETION` (`ws2def.h`): the completion type at +0, the union at +8,
+/// whose first member is always the `OVERLAPPED` that completes.
+const WSACOMPLETION_TYPE: u64 = 0;
+const WSACOMPLETION_OVERLAPPED: u64 = 8;
+/// `WSACOMPLETIONTYPE`: 0 answers in the call, 1-3 all carry an `OVERLAPPED`.
+const NSP_NOTIFY_IMMEDIATELY: u32 = 0;
+const NSP_NOTIFY_EVENT: u32 = 1;
+const NSP_NOTIFY_PORT: u32 = 2;
+const NSP_NOTIFY_APC: u32 = 3;
+
+/// Bytes the `NLA_BLOB` chain needs, given whether a default route exists.
+///
+/// An interface blob then a connectivity blob. Each blob carries its own offset
+/// to the next, so a consumer walks the chain rather than relying on the order.
+fn nla_blob_chain_bytes(connected: bool) -> u64 {
+    if !connected {
+        return 0;
+    }
+    (NLA_BLOB_HEADER + NLA_INTERFACE_DATA) + (NLA_BLOB_HEADER + NLA_CONNECTIVITY_DATA)
+}
+
+/// Write the `NLA_BLOB` chain at `base`: an interface blob, then the
+/// connectivity blob its offset names.
+fn write_nla_blob_chain(engine: &mut dyn wie_cpu::CpuEngine, base: u64, connected: bool) {
+    let interface_size = NLA_BLOB_HEADER + NLA_INTERFACE_DATA;
+    let total = usize::try_from(nla_blob_chain_bytes(connected)).unwrap_or(0);
+    if total == 0 {
+        return;
+    }
+    let zeros = vec![0_u8; total];
+    if let Err(error) = engine.mem_write(base, &zeros) {
+        tracing::warn!(%error, "NLA blob write failed");
+        return;
+    }
+    let data = base + NLA_BLOB_DATA;
+    let connectivity = base + interface_size;
+    // NLA_INTERFACE: which adapter, how fast, and what it is called.
+    drop(write_u32(engine, base + NLA_BLOB_TYPE, NLA_INTERFACE));
+    drop(write_u32(
+        engine,
+        base + NLA_BLOB_DW_SIZE,
+        u32::try_from(interface_size).unwrap_or(0),
+    ));
+    drop(write_u32(
+        engine,
+        base + NLA_BLOB_NEXT_OFFSET,
+        u32::try_from(interface_size).unwrap_or(0),
+    ));
+    drop(write_u32(
+        engine,
+        data + NLA_INTERFACE_TYPE,
+        NLA_INTERFACE_ETHERNET,
+    ));
+    drop(write_u32(
+        engine,
+        data + NLA_INTERFACE_SPEED,
+        NLA_INTERFACE_BITS_PER_SECOND,
+    ));
+    let name = NameEncoding::Wide.encode(NLA_NETWORK_NAME);
+    drop(engine.mem_write(data + NLA_INTERFACE_ADAPTER_NAME, &name));
+    // NLA_CONNECTIVITY: a managed network, with internet connectivity.
+    drop(write_u32(
+        engine,
+        connectivity + NLA_BLOB_TYPE,
+        NLA_CONNECTIVITY,
+    ));
+    drop(write_u32(
+        engine,
+        connectivity + NLA_BLOB_DW_SIZE,
+        u32::try_from(NLA_BLOB_HEADER + NLA_CONNECTIVITY_DATA).unwrap_or(0),
+    ));
+    drop(write_u32(engine, connectivity + NLA_BLOB_NEXT_OFFSET, 0));
+    drop(write_u32(
+        engine,
+        connectivity + NLA_BLOB_DATA,
+        NLA_NETWORK_MANAGED,
+    ));
+    drop(write_u32(
+        engine,
+        connectivity + NLA_BLOB_DATA + 4,
+        NLA_INTERNET_YES,
+    ));
+}
+
+/// `INT WSALookupServiceBeginA/W(LPWSAQUERYSET lpqsRestrictions,
+///                               DWORD dwControlFlags, LPHANDLE lphLookup)`
+///
+/// WIE runs no namespace providers except NLA, so a query in another namespace
+/// still reports `WSASERVICE_NOT_FOUND` — the honest "nothing answers that" a
+/// guest gets on a Windows box with the provider unregistered. The restrictions
+/// record carries only strings, so the ANSI and wide forms take the same path.
 fn handle_wsa_lookup_service_begin(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, WSASERVICE_NOT_FOUND)
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let restrictions = engine.read_rcx()?;
+    let _flags = engine.read_rdx()?;
+    let lookup_out = engine.read_r8()?;
+    if restrictions == 0 || lookup_out == 0 {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    }
+    let name_space = read_u32(engine, restrictions + WSAQUERYSET_NAME_SPACE)?;
+    if name_space != NS_NLA {
+        return finish_wsa_error(engine, state, WSASERVICE_NOT_FOUND);
+    }
+    let lookup = state.ws2().open_lookup();
+    write_u64(engine, lookup_out, lookup)?;
+    finish(engine, 0)
 }
 
-/// `WSALookupServiceNextA/W`: no lookup can be open, so nothing more.
-fn handle_wsa_lookup_service_next(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, WSA_E_NO_MORE)
+/// Shared body of `WSALookupServiceNextA`/`W`.
+///
+/// One record, then `WSA_E_NO_MORE`: this host has one connected network at
+/// most, and a host with no default route has none — the answer a Windows NLA
+/// provider gives on a disconnected machine, which Chromium reads as
+/// `CONNECTION_NONE`. The record lands inside the caller's own buffer (the
+/// `WSAQUERYSET` first, then the name, then the `NLA_BLOB` chain), which is
+/// where Windows puts it; a buffer too small for it reports the size needed and
+/// `WSAEFAULT` with nothing consumed.
+fn lookup_service_next_common(
+    ctx: &mut HandlerContext<'_>,
+    encoding: NameEncoding,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let lookup = engine.read_rcx()?;
+    let flags = low_u32(engine.read_rdx()?, "WSALookupServiceNext flags")?;
+    let length_out = engine.read_r8()?;
+    let result_va = engine.read_r9()?;
+    if length_out == 0 || result_va == 0 {
+        return finish_wsa_error(engine, state, WSAEFAULT);
+    }
+    if !state.ws2().has_lookup(lookup) {
+        return finish_wsa_error(engine, state, WSA_INVALID_HANDLE);
+    }
+    let connected = crate::iphlpapi::host_has_routed_interface();
+    if !connected || state.ws2().lookup_delivered(lookup) {
+        return finish_wsa_error(engine, state, WSA_E_NO_MORE);
+    }
+    let supplied = u64::from(read_u32(engine, length_out)?);
+    match write_nla_record(engine, result_va, supplied, flags, encoding, connected)? {
+        NlaRecord::Written(used) => {
+            write_u32(engine, length_out, u32::try_from(used).unwrap_or(u32::MAX))?;
+            state.ws2().mark_lookup_delivered(lookup);
+            finish(engine, 0)
+        }
+        NlaRecord::TooSmall(needed) => {
+            write_u32(
+                engine,
+                length_out,
+                u32::try_from(needed).unwrap_or(u32::MAX),
+            )?;
+            finish_wsa_error(engine, state, WSAEFAULT)
+        }
+    }
 }
 
-/// `WSALookupServiceEnd`: closing is always accepted.
+/// What [`write_nla_record`] did with the caller's buffer.
+enum NlaRecord {
+    /// The number of bytes the record occupies — what `*lpdwBufferLength`
+    /// reports back.
+    Written(u64),
+    /// The buffer could not hold the record; the value is the size it needs.
+    TooSmall(u64),
+}
+
+/// Write the record a `WSALookupServiceNext` on NLA returns into the caller's
+/// buffer at `result_va`: the `WSAQUERYSET`, then the name when the caller
+/// asked for it, then the `NLA_BLOB` chain when it asked for the provider data.
+///
+/// Windows writes the whole record into that one buffer and reports how much of
+/// it is used, which is why a caller that sizes it for the `WSAQUERYSET` alone
+/// gets `WSAEFAULT` with the size it needs — Chromium's network-change notifier
+/// reads exactly that, so the record is never silently truncated.
+fn write_nla_record(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    result_va: u64,
+    supplied: u64,
+    flags: u32,
+    encoding: NameEncoding,
+    connected: bool,
+) -> Result<NlaRecord> {
+    let name = if flags & LUP_RETURN_NAME != 0 {
+        encoding.encode(NLA_NETWORK_NAME)
+    } else {
+        Vec::new()
+    };
+    let blob_bytes = if flags & LUP_RETURN_BLOB != 0 {
+        nla_blob_chain_bytes(connected)
+    } else {
+        0
+    };
+    let name_bytes = u64::try_from(name.len()).unwrap_or(0);
+    let needed = WSAQUERYSET_SIZE
+        .saturating_add(name_bytes)
+        .saturating_add(blob_bytes);
+    let guest_dw_size = u64::from(read_u32(engine, result_va + WSAQUERYSET_DW_SIZE)?);
+    if supplied < needed || guest_dw_size < WSAQUERYSET_SIZE {
+        return Ok(NlaRecord::TooSmall(needed));
+    }
+    // Zero the span the record occupies, so a member the caller did not ask for
+    // reads NULL rather than whatever its buffer held.
+    let zeros = vec![0_u8; usize::try_from(needed).unwrap_or(0)];
+    engine.mem_write(result_va, &zeros)?;
+    write_u32(
+        engine,
+        result_va + WSAQUERYSET_DW_SIZE,
+        u32::try_from(WSAQUERYSET_SIZE).unwrap_or(0),
+    )?;
+    write_u32(engine, result_va + WSAQUERYSET_NAME_SPACE, NS_NLA)?;
+    let name_va = result_va + WSAQUERYSET_SIZE;
+    if !name.is_empty() {
+        engine.mem_write(name_va, &name)?;
+        write_u64(
+            engine,
+            result_va + WSAQUERYSET_SERVICE_INSTANCE_NAME,
+            name_va,
+        )?;
+    }
+    if blob_bytes != 0 {
+        let blob_va = name_va + name_bytes;
+        write_nla_blob_chain(engine, blob_va, connected);
+        write_u64(engine, result_va + WSAQUERYSET_BLOB, blob_va)?;
+    }
+    Ok(NlaRecord::Written(needed))
+}
+
+/// `INT WSALookupServiceNextW(HANDLE hLookup, DWORD dwControlFlags,
+///                            LPDWORD lpdwBufferLength,
+///                            LPWSAQUERYSETW lpqsResults)`
+fn handle_wsa_lookup_service_next_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    lookup_service_next_common(ctx, NameEncoding::Wide)
+}
+
+/// `INT WSALookupServiceNextA(...)` — the ANSI form.
+fn handle_wsa_lookup_service_next_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    lookup_service_next_common(ctx, NameEncoding::Ansi)
+}
+
+/// `INT WSALookupServiceEnd(HANDLE hLookup)`
+///
+/// Closing also completes the notifications the query left pending with
+/// `STATUS_CANCELLED`, which is what wakes a thread parked on one instead of
+/// leaving it waiting for a change that will never be reported.
 fn handle_wsa_lookup_service_end(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    finish(&mut *ctx.engine, 0)
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let lookup = engine.read_rcx()?;
+    let Some(notifications) = state.ws2().close_lookup(lookup) else {
+        return finish_wsa_error(engine, state, WSA_INVALID_HANDLE);
+    };
+    for overlapped in notifications {
+        crate::kernel32::os_floor::write_overlapped(engine, overlapped, STATUS_CANCELLED, 0);
+        crate::kernel32::os_floor::signal_overlapped_event(engine, state, overlapped);
+    }
+    finish(engine, 0)
+}
+
+/// `INT WSANSPIoctl(HANDLE hLookup, DWORD dwControlCode, LPVOID lpvInBuffer,
+///                  DWORD cbInBuffer, LPVOID lpvOutBuffer, DWORD cbOutBuffer,
+///                  LPDWORD lpcbBytesReturned, LPWSACOMPLETION lpCompletion)`
+///
+/// Only `SIO_NSP_NOTIFY_CHANGE` is answered, and the way Windows answers it:
+/// with `NSP_NOTIFY_IMMEDIATELY` the call reports "no change pending"; with an
+/// `OVERLAPPED` completion it returns `SOCKET_ERROR` and `WSA_IO_PENDING` and
+/// stays pending until the notification fires. WIE observes no provider state
+/// change, so it stays pending until `WSALookupServiceEnd` cancels it — the
+/// same "nothing has changed, so keep waiting" a machine on a stable network
+/// produces.
+fn handle_wsa_nsp_ioctl(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let lookup = engine.read_rcx()?;
+    let control_code = low_u32(engine.read_rdx()?, "WSANSPIoctl control code")?;
+    let _in_buffer = engine.read_r8()?;
+    let _in_size = engine.read_r9()?;
+    let _out_buffer = arg(engine, 4)?;
+    let _out_size = arg(engine, 5)?;
+    let returned_out = arg(engine, 6)?;
+    let completion = arg(engine, 7)?;
+    if !state.ws2().has_lookup(lookup) {
+        return finish_wsa_error(engine, state, WSA_INVALID_HANDLE);
+    }
+    if control_code != SIO_NSP_NOTIFY_CHANGE {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    }
+    if returned_out != 0 {
+        write_u32(engine, returned_out, 0)?;
+    }
+    if completion == 0 {
+        return finish(engine, 0);
+    }
+    let kind = read_u32(engine, completion + WSACOMPLETION_TYPE)?;
+    if kind == NSP_NOTIFY_IMMEDIATELY {
+        return finish(engine, 0);
+    }
+    if !matches!(kind, NSP_NOTIFY_EVENT | NSP_NOTIFY_PORT | NSP_NOTIFY_APC) {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    }
+    let overlapped = read_u64(engine, completion + WSACOMPLETION_OVERLAPPED)?;
+    if overlapped == 0 {
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    }
+    crate::kernel32::os_floor::write_overlapped(engine, overlapped, STATUS_PENDING, 0);
+    state.ws2().arm_lookup_notification(lookup, overlapped);
+    finish_wsa_error(engine, state, WSA_IO_PENDING)
 }
 
 fn handle_wsa_close_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
     let ok = ctx.state.kernel.sync.remove_object(handle);
+    // The association goes with the event: a recycled handle must not inherit
+    // a selection that would signal it for another socket.
+    ctx.state.ws2().forget_event(handle);
     finish(&mut *ctx.engine, u64::from(ok))
 }
 
 fn handle_wsa_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
     let ok = ctx.state.kernel.sync.signal_event(handle);
+    if ok {
+        // Same rule as `SetEvent`: the signal queues a registered threadpool
+        // wait's callback, so it fires before the guest thread returns.
+        crate::kernel32::os_floor::poll_threadpool_for_signal(
+            &mut *ctx.engine,
+            &mut *ctx.state,
+            handle,
+        );
+    }
     finish(&mut *ctx.engine, u64::from(ok))
 }
 
@@ -2957,8 +3649,86 @@ fn handle_wsa_reset_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     finish(&mut *ctx.engine, u64::from(ok))
 }
 
+/// `int WSAEventSelect(SOCKET s, WSAEVENT hEventObject, long lNetworkEvents)`
+///
+/// Associates `hEventObject` with the socket's selected `FD_*` events, and — as
+/// MSDN puts it — switches the socket to non-blocking mode as a side effect.
+/// Both halves are recorded: the association is what a settled `connect`
+/// signals, and the mode is what makes that `connect` report
+/// `WSAEWOULDBLOCK`. An empty `lNetworkEvents` clears the association and
+/// restores blocking mode, the documented way to undo the call.
+///
+/// `FD_CONNECT` is the one selected event this lane reports: the accept path
+/// instead satisfies the guest's blocking `accept` call, and the read/write
+/// events would have nothing to wait on while `recv`/`send` complete
+/// synchronously.
 fn handle_wsa_event_select(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    finish(&mut *ctx.engine, 0)
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let socket = engine.read_rcx()?;
+    let event = engine.read_rdx()?;
+    let mask = low_u32(engine.read_r8()?, "WSAEventSelect events")?;
+    if !state.ws2().sockets.contains_key(&socket) {
+        return finish_wsa_error(engine, state, WSAENOTSOCK);
+    }
+    if mask == 0 {
+        state.ws2().clear_event_selection(socket);
+        state.process.last_error = 0;
+        return finish(engine, 0);
+    }
+    if !matches!(
+        state.kernel.sync.object(event),
+        Some(crate::sync_obj::KernelObject::Event(_))
+    ) {
+        return finish_wsa_error(engine, state, WSAENOTSOCK);
+    }
+    state.ws2().select_events(socket, event, mask);
+    state.process.last_error = 0;
+    finish(engine, 0)
+}
+
+/// `int WSAEnumNetworkEvents(SOCKET s, WSAEVENT hEventObject,
+///                           LPWSANETWORKEVENTS lpNetworkEvents)`
+///
+/// Hands back the events that occurred since the previous call — `FD_CONNECT`
+/// with the settled `connect` outcome in `iErrorCode[FD_CONNECT_BIT]` — and
+/// resets the event, which is what Windows does as part of the enumeration.
+/// Both are one step here because the attempt settled inside the `connect` call
+/// rather than on a separate thread: the guest sees the same pair of values it
+/// would read from a real completion, just without the wait in between.
+fn handle_wsa_enum_network_events(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let socket = engine.read_rcx()?;
+    let requested_event = engine.read_rdx()?;
+    let events_va = engine.read_r8()?;
+    // Validate before consuming anything: a failed call must leave the recorded
+    // events and the event object as they were.
+    if events_va == 0 {
+        return finish_wsa_error(engine, state, WSAEFAULT);
+    }
+    let Some((occurred, codes, associated_event)) = state.ws2().take_network_events(socket) else {
+        // No event association: Windows fails here rather than inventing one.
+        return finish_wsa_error(engine, state, WSAEINVAL);
+    };
+    // Windows resets the caller's event, or the associated one when the call
+    // passes zero — either way the next `FD_CONNECT` re-signals it.
+    let to_reset = if requested_event == 0 {
+        associated_event
+    } else {
+        requested_event
+    };
+    if let Some(crate::sync_obj::KernelObject::Event(event)) = state.kernel.sync.object(to_reset) {
+        event.reset();
+    }
+    let mut blob = Vec::with_capacity(usize::try_from(WSANETWORKEVENTS_SIZE).unwrap_or(0));
+    blob.extend_from_slice(&occurred.to_le_bytes());
+    for code in codes {
+        blob.extend_from_slice(&code.to_le_bytes());
+    }
+    engine.mem_write(events_va, &blob)?;
+    state.process.last_error = 0;
+    finish(engine, 0)
 }
 
 /// Format a guest address the way `WSAAddressToString` does: `host:port`, with
@@ -3756,6 +4526,265 @@ mod tests {
         assert_eq!(&echoed, b"v6", "the IPv6 stream carries the payload");
     }
 
+    // --- WSAEventSelect and non-blocking connect ---
+
+    /// A fresh manual-reset event, as `WSACreateEvent` makes one.
+    fn new_event(engine: &mut IcedCpu, state: &mut WinApiState) -> u64 {
+        write_args(engine, [0, 0, 0, 0]);
+        dispatch(engine, state, "wsacreateevent")
+    }
+
+    /// Whether the event `handle` is signalled right now.
+    fn event_signaled(state: &WinApiState, handle: u64) -> bool {
+        matches!(
+            state.kernel.sync.object(handle),
+            Some(crate::sync_obj::KernelObject::Event(event)) if event.is_signaled()
+        )
+    }
+
+    /// A listening loopback stream socket, and the ephemeral port it got.
+    fn loopback_listener(engine: &mut IcedCpu, state: &mut WinApiState) -> (u64, u16) {
+        let listener = new_socket(engine, state, 2, 1);
+        assert_ne!(listener, INVALID_SOCKET, "SOCK_STREAM must be accepted");
+        write_sockaddr_in(engine, SCRATCH, 0, [127, 0, 0, 1]);
+        write_args(engine, [listener, SCRATCH, SOCKADDR_IN_SIZE, 0]);
+        assert_eq!(dispatch(engine, state, "bind"), 0, "bind loopback");
+        let (port, _) = bound_port(engine, state, listener);
+        assert_ne!(port, 0, "bind(127.0.0.1:0) picks an ephemeral port");
+        (listener, port)
+    }
+
+    /// `connect(socket, 127.0.0.1:port)`.
+    fn connect_loopback(
+        engine: &mut IcedCpu,
+        state: &mut WinApiState,
+        socket: u64,
+        port: u16,
+    ) -> u64 {
+        write_sockaddr_in(engine, SCRATCH, port, [127, 0, 0, 1]);
+        write_args(engine, [socket, SCRATCH, SOCKADDR_IN_SIZE, 0]);
+        dispatch(engine, state, "connect")
+    }
+
+    /// `WSAEnumNetworkEvents(socket, event, &events)`: the `lNetworkEvents` mask
+    /// it reported, leaving `iErrorCode` at `SCRATCH_ALT + 4`.
+    fn enum_network_events(
+        engine: &mut IcedCpu,
+        state: &mut WinApiState,
+        socket: u64,
+        event: u64,
+    ) -> u64 {
+        write_args(engine, [socket, event, SCRATCH_ALT, 0]);
+        let result = dispatch(engine, state, "wsaenumnetworkevents");
+        assert_eq!(result, 0, "WSAEnumNetworkEvents must succeed");
+        u64::from(read_u32(engine, SCRATCH_ALT).expect("lNetworkEvents"))
+    }
+
+    /// `getsockopt(socket, SOL_SOCKET, SO_ERROR, ...)` — the value Windows
+    /// reports and clears.
+    fn socket_error(engine: &mut IcedCpu, state: &mut WinApiState, socket: u64) -> u32 {
+        drop(write_u32(engine, SCRATCH + 64, 4));
+        write_args(
+            engine,
+            [
+                socket,
+                u64::try_from(SOL_SOCKET).expect("SOL_SOCKET fits"),
+                u64::try_from(SO_ERROR).expect("SO_ERROR fits"),
+                SCRATCH,
+            ],
+        );
+        write_stack_args(engine, &[SCRATCH + 64]);
+        assert_eq!(
+            dispatch(engine, state, "getsockopt"),
+            0,
+            "getsockopt(SO_ERROR)"
+        );
+        read_u32(engine, SCRATCH).expect("SO_ERROR value")
+    }
+
+    #[test]
+    fn test_non_blocking_connect_reports_pending_then_fd_connect() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (_listener, port) = loopback_listener(&mut engine, &mut state);
+        let event = new_event(&mut engine, &mut state);
+        let client = new_socket(&mut engine, &mut state, 2, 1);
+
+        // WSAEventSelect associates the event and switches to non-blocking.
+        write_args(&mut engine, [client, event, 0x10, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "wsaeventselect"), 0);
+
+        assert_eq!(
+            connect_loopback(&mut engine, &mut state, client, port),
+            SOCKET_ERROR,
+            "MSDN: a non-blocking connect never returns 0"
+        );
+        assert_eq!(state.process.last_error, WSAEWOULDBLOCK);
+        assert!(
+            event_signaled(&state, event),
+            "FD_CONNECT signals the associated event"
+        );
+
+        assert_eq!(
+            enum_network_events(&mut engine, &mut state, client, event),
+            u64::from(0x10_u32),
+            "the enumeration reports FD_CONNECT"
+        );
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH_ALT + 4 + 4 * 4).expect("iErrorCode[FD_CONNECT_BIT]"),
+            0,
+            "a connection that completed reports no error"
+        );
+        assert!(
+            !event_signaled(&state, event),
+            "the enumeration resets the event"
+        );
+        assert_eq!(
+            enum_network_events(&mut engine, &mut state, client, event),
+            0,
+            "and the event is only reported once"
+        );
+        assert_eq!(
+            socket_error(&mut engine, &mut state, client),
+            0,
+            "SO_ERROR reports the settled connect as no error"
+        );
+        assert_eq!(
+            socket_error(&mut engine, &mut state, client),
+            0,
+            "SO_ERROR clears on read"
+        );
+    }
+
+    #[test]
+    fn test_non_blocking_connect_refusal_arrives_through_fd_connect() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        // A port nothing listens on: bind it, note it, then close the listener.
+        let (listener, port) = loopback_listener(&mut engine, &mut state);
+        write_args(&mut engine, [listener, 0, 0, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "closesocket"), 0);
+
+        let event = new_event(&mut engine, &mut state);
+        let client = new_socket(&mut engine, &mut state, 2, 1);
+        write_args(&mut engine, [client, event, 0x10, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "wsaeventselect"), 0);
+
+        assert_eq!(
+            connect_loopback(&mut engine, &mut state, client, port),
+            SOCKET_ERROR,
+            "a refused attempt is pending first, not a failure of the call"
+        );
+        assert_eq!(state.process.last_error, WSAEWOULDBLOCK);
+        assert_eq!(
+            enum_network_events(&mut engine, &mut state, client, event),
+            u64::from(0x10_u32)
+        );
+        assert_eq!(
+            read_u32(&mut engine, SCRATCH_ALT + 4 + 4 * 4).expect("iErrorCode[FD_CONNECT_BIT]"),
+            WSAECONNREFUSED,
+            "the refusal arrives through FD_CONNECT, as on Windows"
+        );
+        assert_eq!(
+            socket_error(&mut engine, &mut state, client),
+            WSAECONNREFUSED
+        );
+        assert_eq!(
+            socket_error(&mut engine, &mut state, client),
+            0,
+            "the second read has nothing pending"
+        );
+    }
+
+    #[test]
+    fn test_blocking_connect_still_completes_in_the_call() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (_listener, port) = loopback_listener(&mut engine, &mut state);
+        let client = new_socket(&mut engine, &mut state, 2, 1);
+        assert_eq!(
+            connect_loopback(&mut engine, &mut state, client, port),
+            0,
+            "a blocking connect reports the established connection"
+        );
+    }
+
+    #[test]
+    fn test_fionbio_alone_makes_connect_pending() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (_listener, port) = loopback_listener(&mut engine, &mut state);
+        let client = new_socket(&mut engine, &mut state, 2, 1);
+        drop(write_u32(&mut engine, SCRATCH, 1));
+        write_args(&mut engine, [client, u64::from(FIONBIO_32), SCRATCH, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "ioctlsocket"), 0);
+        assert_eq!(
+            connect_loopback(&mut engine, &mut state, client, port),
+            SOCKET_ERROR
+        );
+        assert_eq!(
+            state.process.last_error, WSAEWOULDBLOCK,
+            "the non-blocking flag alone defers the connect"
+        );
+        assert_eq!(
+            socket_error(&mut engine, &mut state, client),
+            0,
+            "and the settled outcome waits in SO_ERROR with no event to signal"
+        );
+    }
+
+    #[test]
+    fn test_wsa_event_select_with_an_empty_mask_restores_blocking_mode() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (_listener, port) = loopback_listener(&mut engine, &mut state);
+        let event = new_event(&mut engine, &mut state);
+        let client = new_socket(&mut engine, &mut state, 2, 1);
+        write_args(&mut engine, [client, event, 0x10, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "wsaeventselect"), 0);
+        write_args(&mut engine, [client, 0, 0, 0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsaeventselect"),
+            0,
+            "an empty event mask is the documented way to undo the call"
+        );
+        assert_eq!(
+            connect_loopback(&mut engine, &mut state, client, port),
+            0,
+            "the socket is blocking again"
+        );
+        write_args(&mut engine, [client, event, SCRATCH_ALT, 0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsaenumnetworkevents"),
+            SOCKET_ERROR
+        );
+        assert_eq!(
+            state.process.last_error, WSAEINVAL,
+            "no association left to enumerate"
+        );
+    }
+
+    #[test]
+    fn test_wsa_event_select_rejects_an_unknown_socket_or_event() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let event = new_event(&mut engine, &mut state);
+        write_args(&mut engine, [0xdead_0000, event, 0x10, 0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsaeventselect"),
+            SOCKET_ERROR
+        );
+        assert_eq!(state.process.last_error, WSAENOTSOCK);
+        let client = new_socket(&mut engine, &mut state, 2, 1);
+        write_args(&mut engine, [client, 0xdead_0001, 0x10, 0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsaeventselect"),
+            SOCKET_ERROR,
+            "a handle that is not an event is WSAENOTSOCK"
+        );
+        assert_eq!(state.process.last_error, WSAENOTSOCK);
+    }
+
     // --- sockaddr layouts ---
 
     #[test]
@@ -4166,5 +5195,359 @@ mod tests {
             SOCKET_ERROR
         );
         assert_eq!(state.process.last_error, WSAENOTSOCK);
+    }
+
+    // --- namespace provider (NLA) ---
+
+    /// Chromium's shape: a `WSAQUERYSET` whose only relevant member is
+    /// `dwNameSpace = NS_NLA`, a lookup handle out-parameter, and `LUP_RETURN_ALL`.
+    fn begin_nla_lookup(engine: &mut IcedCpu, state: &mut WinApiState) -> (u64, u64) {
+        const RESTRICTIONS: u64 = SCRATCH;
+        const LOOKUP_OUT: u64 = SCRATCH + 0x100;
+        drop(write_u32(engine, RESTRICTIONS, 120)); // dwSize
+        drop(write_u32(engine, RESTRICTIONS + 40, NS_NLA));
+        let mut zero = [0_u8; 8];
+        engine
+            .mem_write(LOOKUP_OUT, &mut zero)
+            .expect("clear the lookup handle cell");
+        write_args(engine, [RESTRICTIONS, 0x0FF0, LOOKUP_OUT, 0]);
+        let ret = dispatch(engine, state, "wsalookupservicebeginw");
+        assert_eq!(ret, 0, "an NLA query has a provider");
+        let lookup = read_u64(engine, LOOKUP_OUT).expect("lookup handle");
+        assert_ne!(lookup, 0, "Begin writes its handle");
+        (lookup, LOOKUP_OUT)
+    }
+
+    /// The record itself: the `WSAQUERYSET` at the head of the caller's buffer,
+    /// the service instance name right after it, `lpServiceClassId` NULL because
+    /// this provider has no registration table, and the `NLA_BLOB` chain the
+    /// caller asked for by passing `LUP_RETURN_ALL`.
+    #[test]
+    fn test_nla_record_carries_the_name_and_connectivity_blobs() {
+        let mut engine = test_engine();
+        const BUF: u64 = SCRATCH_ALT;
+        for byte in 0..64_u64 {
+            drop(write_u32(&mut engine, BUF + byte * 4, 0xdead_beef));
+        }
+        drop(write_u32(&mut engine, BUF, 120)); // the caller's dwSize
+        let written = write_nla_record(
+            &mut engine,
+            BUF,
+            1024,
+            LUP_RETURN_NAME | LUP_RETURN_BLOB,
+            NameEncoding::Wide,
+            true,
+        )
+        .expect("record write");
+        let NlaRecord::Written(used) = written else {
+            panic!("a 1 KiB buffer holds the record");
+        };
+        assert_eq!(
+            read_u32(&mut engine, BUF).expect("dwSize"),
+            120,
+            "the record keeps the caller's WSAQUERYSET size"
+        );
+        assert_eq!(
+            read_u32(&mut engine, BUF + WSAQUERYSET_NAME_SPACE).expect("dwNameSpace"),
+            NS_NLA
+        );
+        // lpServiceClassId is the third member; NULL because this provider has
+        // no registration table to name one from.
+        assert_eq!(
+            read_u64(&mut engine, BUF + 16).expect("lpServiceClassId"),
+            0
+        );
+
+        // The name: 8 UTF-16 characters plus a terminator, straight after the
+        // WSAQUERYSET.
+        let name_va = read_u64(&mut engine, BUF + WSAQUERYSET_SERVICE_INSTANCE_NAME)
+            .expect("lpszServiceInstanceName");
+        assert_eq!(name_va, BUF + WSAQUERYSET_SIZE);
+        let name = crate::kernel32::read_wide_string_from_cpu(&mut engine, name_va, 128)
+            .expect("read the service instance name");
+        assert_eq!(name, NLA_NETWORK_NAME);
+
+        // The blob chain: an interface blob whose nextOffset names a
+        // connectivity blob reporting internet connectivity.
+        let blob_va = read_u64(&mut engine, BUF + WSAQUERYSET_BLOB).expect("lpBlob");
+        assert_ne!(blob_va, 0, "LUP_RETURN_BLOB was asked for");
+        let interface_size = u32::try_from(NLA_BLOB_HEADER + NLA_INTERFACE_DATA).expect("size");
+        assert_eq!(
+            read_u32(&mut engine, blob_va + NLA_BLOB_TYPE).expect("blob type"),
+            NLA_INTERFACE
+        );
+        assert_eq!(
+            read_u32(&mut engine, blob_va + NLA_BLOB_DW_SIZE).expect("blob dwSize"),
+            interface_size
+        );
+        assert_eq!(
+            read_u32(&mut engine, blob_va + NLA_BLOB_NEXT_OFFSET).expect("nextOffset"),
+            interface_size,
+            "nextOffset is relative to the blob that carries it"
+        );
+        let adapter_va = blob_va + NLA_BLOB_DATA + NLA_INTERFACE_ADAPTER_NAME;
+        let adapter = crate::kernel32::read_wide_string_from_cpu(&mut engine, adapter_va, 128)
+            .expect("read the adapter name");
+        assert_eq!(adapter, NLA_NETWORK_NAME);
+        assert_eq!(
+            read_u32(&mut engine, blob_va + NLA_BLOB_DATA + NLA_INTERFACE_TYPE).expect("ifType"),
+            NLA_INTERFACE_ETHERNET
+        );
+
+        let connectivity_va = blob_va + u64::from(interface_size);
+        assert_eq!(
+            read_u32(&mut engine, connectivity_va + NLA_BLOB_TYPE).expect("blob type"),
+            NLA_CONNECTIVITY
+        );
+        assert_eq!(
+            read_u32(&mut engine, connectivity_va + NLA_BLOB_NEXT_OFFSET).expect("nextOffset"),
+            0,
+            "the connectivity blob ends the chain"
+        );
+        assert_eq!(
+            read_u32(&mut engine, connectivity_va + NLA_BLOB_DATA).expect("connectivity type"),
+            NLA_NETWORK_MANAGED
+        );
+        assert_eq!(
+            read_u32(&mut engine, connectivity_va + NLA_BLOB_DATA + 4).expect("internet"),
+            NLA_INTERNET_YES
+        );
+        assert_eq!(
+            used,
+            WSAQUERYSET_SIZE
+                + u64::try_from(NameEncoding::Wide.encode(NLA_NETWORK_NAME).len()).expect("len")
+                + u64::from(interface_size)
+                + NLA_BLOB_HEADER
+                + NLA_CONNECTIVITY_DATA,
+            "the reported length is the bytes the record occupies"
+        );
+    }
+
+    /// A buffer sized for the `WSAQUERYSET` alone cannot hold the blob chain:
+    /// nothing is written and the needed size comes back, which is the
+    /// `WSAEFAULT` Chromium treats as "there is a connection".
+    #[test]
+    fn test_nla_record_reports_the_size_a_small_buffer_needs() {
+        let mut engine = test_engine();
+        const BUF: u64 = SCRATCH_ALT;
+        drop(write_u32(&mut engine, BUF, 120));
+        let outcome = write_nla_record(
+            &mut engine,
+            BUF,
+            376,
+            LUP_RETURN_NAME | LUP_RETURN_BLOB,
+            NameEncoding::Wide,
+            true,
+        )
+        .expect("record write");
+        let NlaRecord::TooSmall(needed) = outcome else {
+            panic!("376 bytes cannot hold the blob chain");
+        };
+        assert_eq!(
+            needed,
+            WSAQUERYSET_SIZE
+                + 18 // "Ethernet" plus its terminator, UTF-16
+                + NLA_BLOB_HEADER
+                + NLA_INTERFACE_DATA
+                + NLA_BLOB_HEADER
+                + NLA_CONNECTIVITY_DATA
+        );
+        assert_eq!(
+            read_u32(&mut engine, BUF).expect("dwSize"),
+            120,
+            "a buffer that cannot hold the record is left untouched"
+        );
+    }
+
+    /// The lifetime the namespace API promises: one record per lookup, then
+    /// `WSA_E_NO_MORE`, and `End` frees the handle.
+    #[test]
+    fn test_nla_lookup_yields_one_record_then_no_more() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (lookup, _) = begin_nla_lookup(&mut engine, &mut state);
+
+        // Chromium's buffer: sizeof(WSAQUERYSET) + 256, asking for the name.
+        const LENGTH: u64 = SCRATCH_ALT;
+        const RESULT: u64 = SCRATCH_ALT + 0x100;
+        drop(write_u32(&mut engine, LENGTH, 376));
+        drop(write_u32(&mut engine, RESULT, 120));
+        write_args(
+            &mut engine,
+            [lookup, u64::from(LUP_RETURN_NAME), LENGTH, RESULT],
+        );
+        let first = dispatch(&mut engine, &mut state, "wsalookupservicenextw");
+        let connected = first == 0;
+        if connected {
+            assert_eq!(
+                read_u32(&mut engine, RESULT + WSAQUERYSET_NAME_SPACE).expect("dwNameSpace"),
+                NS_NLA
+            );
+            let name_va = read_u64(&mut engine, RESULT + WSAQUERYSET_SERVICE_INSTANCE_NAME)
+                .expect("lpszServiceInstanceName");
+            let name = crate::kernel32::read_wide_string_from_cpu(&mut engine, name_va, 128)
+                .expect("read the name");
+            assert_eq!(name, NLA_NETWORK_NAME);
+            assert_eq!(
+                read_u32(&mut engine, LENGTH).expect("length"),
+                120 + 18,
+                "the caller is told how much of its buffer is used"
+            );
+        } else {
+            assert_eq!(first, SOCKET_ERROR);
+            assert_eq!(
+                state.process.last_error, WSA_E_NO_MORE,
+                "a host with no default route has no connected network to report"
+            );
+        }
+
+        // A second call has nothing left either way.
+        write_args(
+            &mut engine,
+            [lookup, u64::from(LUP_RETURN_NAME), LENGTH, RESULT],
+        );
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsalookupservicenextw"),
+            SOCKET_ERROR
+        );
+        assert_eq!(state.process.last_error, WSA_E_NO_MORE);
+
+        // End frees the handle; a second End names nothing.
+        drop(engine.write_rcx(lookup));
+        assert_eq!(dispatch(&mut engine, &mut state, "wsalookupserviceend"), 0);
+        drop(engine.write_rcx(lookup));
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsalookupserviceend"),
+            SOCKET_ERROR
+        );
+        assert_eq!(state.process.last_error, WSA_INVALID_HANDLE);
+    }
+
+    /// A namespace with no provider still reports `WSASERVICE_NOT_FOUND` — the
+    /// honest answer, not a fabricated record.
+    #[test]
+    fn test_nla_query_in_another_namespace_finds_no_provider() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        const RESTRICTIONS: u64 = SCRATCH;
+        const LOOKUP_OUT: u64 = SCRATCH + 0x100;
+        drop(write_u32(&mut engine, RESTRICTIONS, 120));
+        drop(write_u32(&mut engine, RESTRICTIONS + 40, 12)); // NS_DNS
+        write_args(&mut engine, [RESTRICTIONS, 0x0FF0, LOOKUP_OUT, 0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsalookupservicebeginw"),
+            SOCKET_ERROR
+        );
+        assert_eq!(state.process.last_error, WSASERVICE_NOT_FOUND);
+        assert_eq!(
+            read_u64(&mut engine, LOOKUP_OUT).expect("lookup cell"),
+            0,
+            "a failed Begin writes no handle"
+        );
+    }
+
+    /// `WSANSPIoctl(SIO_NSP_NOTIFY_CHANGE)` with an event completion stays
+    /// pending — the `OVERLAPPED` is armed and its event stays clear — and
+    /// `WSALookupServiceEnd` completes it as cancelled, which is what wakes a
+    /// thread parked on a provider that never changes.
+    #[test]
+    fn test_nsp_notify_change_stays_pending_until_the_lookup_ends() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (lookup, _) = begin_nla_lookup(&mut engine, &mut state);
+        let (event, event_object) = state.kernel.sync.register_event(true, false);
+
+        // Guest layout: a 40-byte OVERLAPPED with hEvent set, a WSACOMPLETION
+        // (type at +0, the OVERLAPPED pointer at +8) and the returned-size cell.
+        const OVERLAPPED_VA: u64 = SCRATCH_ALT;
+        const COMPLETION_VA: u64 = SCRATCH_ALT + 0x40;
+        const RETURNED_VA: u64 = SCRATCH_ALT + 0x80;
+        let mut overlapped = [0_u8; 40];
+        overlapped[0x18..0x20].copy_from_slice(&event.to_le_bytes());
+        engine
+            .mem_write(OVERLAPPED_VA, &overlapped)
+            .expect("write the OVERLAPPED");
+        drop(write_u32(&mut engine, COMPLETION_VA, NSP_NOTIFY_EVENT));
+        drop(write_u64(
+            &mut engine,
+            COMPLETION_VA + WSACOMPLETION_OVERLAPPED,
+            OVERLAPPED_VA,
+        ));
+
+        write_args(
+            &mut engine,
+            [lookup, u64::from(SIO_NSP_NOTIFY_CHANGE), 0, 0],
+        );
+        write_stack_args(&mut engine, &[0, 0, RETURNED_VA, COMPLETION_VA]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsanspioctl"),
+            SOCKET_ERROR,
+            "a queued notification reports SOCKET_ERROR"
+        );
+        assert_eq!(state.process.last_error, WSA_IO_PENDING);
+        assert_eq!(
+            read_u64(&mut engine, OVERLAPPED_VA).expect("Internal"),
+            STATUS_PENDING
+        );
+        assert!(
+            !event_object.is_signaled(),
+            "nothing has changed on this host, so the event stays clear"
+        );
+
+        drop(engine.write_rcx(lookup));
+        assert_eq!(dispatch(&mut engine, &mut state, "wsalookupserviceend"), 0);
+        assert_eq!(
+            read_u64(&mut engine, OVERLAPPED_VA).expect("Internal"),
+            STATUS_CANCELLED,
+            "closing the lookup completes the pending notification"
+        );
+        assert!(
+            event_object.is_signaled(),
+            "the parked waiter wakes instead of hanging"
+        );
+    }
+
+    /// The immediate completion type answers in the call, and an unknown
+    /// control code or a stale handle is rejected rather than queued.
+    #[test]
+    fn test_nsp_ioctl_rejects_what_it_cannot_queue() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (lookup, _) = begin_nla_lookup(&mut engine, &mut state);
+        const COMPLETION_VA: u64 = SCRATCH_ALT;
+        drop(write_u32(
+            &mut engine,
+            COMPLETION_VA,
+            NSP_NOTIFY_IMMEDIATELY,
+        ));
+
+        // NSP_NOTIFY_IMMEDIATELY: "no change is pending", answered in the call.
+        write_args(
+            &mut engine,
+            [lookup, u64::from(SIO_NSP_NOTIFY_CHANGE), 0, 0],
+        );
+        write_stack_args(&mut engine, &[0, 0, 0, COMPLETION_VA]);
+        assert_eq!(dispatch(&mut engine, &mut state, "wsanspioctl"), 0);
+
+        // An unsupported control code.
+        write_args(&mut engine, [lookup, 0x1234_5678, 0, 0]);
+        write_stack_args(&mut engine, &[0, 0, 0, 0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsanspioctl"),
+            SOCKET_ERROR
+        );
+        assert_eq!(state.process.last_error, WSAEINVAL);
+
+        // A handle that names no lookup.
+        write_args(
+            &mut engine,
+            [lookup + 0x1000, u64::from(SIO_NSP_NOTIFY_CHANGE), 0, 0],
+        );
+        write_stack_args(&mut engine, &[0, 0, 0, COMPLETION_VA]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsanspioctl"),
+            SOCKET_ERROR
+        );
+        assert_eq!(state.process.last_error, WSA_INVALID_HANDLE);
     }
 }

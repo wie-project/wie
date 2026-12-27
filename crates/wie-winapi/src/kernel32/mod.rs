@@ -82,17 +82,17 @@ const PF_RDWRFSGSBASE_AVAILABLE: u32 = 22;
 const PF_FASTFAIL_AVAILABLE: u32 = 23;
 
 const FAKE_KERNEL32_MODULE: u64 = 0x0000_0000_6100_0000;
-const FAKE_USER32_MODULE: u64 = 0x0000_0000_6100_1000;
-const FAKE_GDI32_MODULE: u64 = 0x0000_0000_6100_2000;
+const FAKE_USER32_MODULE: u64 = 0x0000_0000_6101_0000;
+const FAKE_GDI32_MODULE: u64 = 0x0000_0000_6102_0000;
 /// `ntdll.dll` is always loaded on Windows, and Wine's PE modules look it up by
 /// name to bootstrap their Unix library (`LdrGetDllHandle`), so it needs a
 /// handle even though WIE serves its exports from the host.
-const FAKE_NTDLL_MODULE: u64 = 0x0000_0000_6100_3000;
-const FAKE_ADVAPI32_MODULE: u64 = 0x0000_0000_6100_4000;
-const FAKE_WINMM_MODULE: u64 = 0x0000_0000_6100_7000;
+const FAKE_NTDLL_MODULE: u64 = 0x0000_0000_6103_0000;
+const FAKE_ADVAPI32_MODULE: u64 = 0x0000_0000_6104_0000;
+const FAKE_WINMM_MODULE: u64 = 0x0000_0000_6107_0000;
 /// `combase.dll`, the Windows Runtime activation host, and the handle its API
 /// sets (`api-ms-win-core-winrt-*` → `combase.dll`) resolve to.
-const FAKE_COMBASE_MODULE: u64 = 0x0000_0000_6103_E000;
+const FAKE_COMBASE_MODULE: u64 = 0x0000_0000_613E_0000;
 
 const INVALID_FILE_ATTRIBUTES: u64 = 0xffff_ffff;
 /// `FILE_ATTRIBUTE_DIRECTORY` (winnt.h) — the entry is a directory.
@@ -143,6 +143,10 @@ const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 /// Win32 `ERROR_ACCESS_DENIED` — the operation is not permitted.
 const ERROR_ACCESS_DENIED: u32 = 5;
+/// Win32 `ERROR_SHARING_VIOLATION` — the file is in use by another open. A
+/// mapped image's file is held with `FILE_SHARE_READ` only, so every
+/// write-access open of a running `.exe`/`.dll` fails with this code.
+const ERROR_SHARING_VIOLATION: u32 = 32;
 /// Win32 `ERROR_INVALID_DRIVE` — SetCurrentDirectory on an unmapped drive.
 const ERROR_INVALID_DRIVE: u32 = 15;
 /// CreateFile CREATE_NEW when the file already exists (Microsoft Learn).
@@ -184,9 +188,9 @@ pub(crate) fn low_u32(value: u64, context_name: &str) -> Result<u32> {
 }
 
 // Guest OS identity shared by `GetVersion` / `GetVersionEx*`.
-const GUEST_OS_MAJOR: u32 = 10;
-const GUEST_OS_MINOR: u32 = 0;
-const GUEST_OS_BUILD: u32 = 19045;
+pub(crate) const GUEST_OS_MAJOR: u32 = 10;
+pub(crate) const GUEST_OS_MINOR: u32 = 0;
+pub(crate) const GUEST_OS_BUILD: u32 = 19045;
 const GUEST_OS_PLATFORM_NT: u32 = 2;
 
 // `GetVersion` packs the build into the high word, and a build of 0x8000 or
@@ -526,6 +530,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getsysteminfo",
     "getsystempowerstatus",
     "getthreaddescription",
+    "getthreadid",
     "getthreadpriority",
     "getthreadtimes",
     "gethandleinformation",
@@ -643,12 +648,15 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setconsolewindowinfo",
     "setenvironmentvariablea",
     "setenvironmentvariablew",
+    "setdefaultdlldirectories",
+    "setprocessmitigationpolicy",
     "seterrormode",
     "searchpatha",
     "searchpathw",
     "setevent",
     "setfileapistooem",
     "setfileattributesw",
+    "getfileinformationbyhandleex",
     "setfileinformationbyhandle",
     "setfiletime",
     "setfilevaliddata",
@@ -681,11 +689,16 @@ pub(crate) const EXPORTS: &[&str] = &[
     "unmapviewoffile",
     "versetconditionmask",
     "verifyversioninfow",
+    "prefetchvirtualmemory",
     "virtualalloc",
+    "virtualallocex",
     "virtualfree",
+    "virtualfreeex",
     "virtualprotect",
+    "virtualprotectex",
     "virtualquery",
     "virtualqueryex",
+    "writeprocessmemory",
     "waitformultipleobjects",
     "waitforsingleobject",
     "waitforsingleobjectex",
@@ -715,6 +728,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getpriorityclass",
     "getprocessmitigationpolicy",
     "getprocesshandlecount",
+    "getprocessinformation",
     "getproductinfo",
     "getsystemtimeadjustment",
     "setpriorityclass",
@@ -821,6 +835,19 @@ pub fn dispatch_kernel32_extra(
         "virtualquery" => Ok(Some(handle_virtual_query(ctx)?)),
         "virtualqueryex" => Ok(Some(handle_virtual_query_ex(ctx)?)),
         "readprocessmemory" => Ok(Some(handle_read_process_memory(ctx)?)),
+        // The `Ex` family and `WriteProcessMemory`: each names a process, and a
+        // process that is not this session runs against the TARGET's address
+        // space through the cross-process path (`crate::xproc_mem`). Chromium's
+        // sandbox broker is the caller that matters: it allocates its child's
+        // interception buffer with `VirtualAllocEx` and fills it with
+        // `WriteProcessMemory` before the child executes an instruction.
+        "virtualallocex" => Ok(Some(handle_virtual_alloc_ex(ctx)?)),
+        "virtualfreeex" => Ok(Some(handle_virtual_free_ex(ctx)?)),
+        "virtualprotectex" => Ok(Some(handle_virtual_protect_ex(ctx)?)),
+        "writeprocessmemory" => Ok(Some(handle_write_process_memory(ctx)?)),
+        // Advisory: TRUE means "the request was understood", and the ranges
+        // fault in like any other guest page.
+        "prefetchvirtualmemory" => Ok(Some(handle_prefetch_virtual_memory(ctx)?)),
         // The psapi module surface: Wine's `dbghelp` enumerates the process
         // modules through the `K32*` spellings on `kernelbase.dll`, which
         // `builtin_export_library` routes to the same handlers.
@@ -876,6 +903,7 @@ pub fn dispatch_kernel32_extra(
         "getpriorityclass" => Ok(Some(handle_get_priority_class(ctx)?)),
         "setpriorityclass" => Ok(Some(handle_set_priority_class(ctx)?)),
         "getprocesshandlecount" => Ok(Some(handle_get_process_handle_count(ctx)?)),
+        "getprocessinformation" => Ok(Some(handle_get_process_information(ctx)?)),
         "getprocessmitigationpolicy" => Ok(Some(handle_get_process_mitigation_policy(ctx)?)),
         // Package identity: WIE runs unpackaged binaries, so the honest answer
         // is APPMODEL_ERROR_NO_PACKAGE. Chromium and Electron probe these to
@@ -1059,6 +1087,7 @@ pub fn dispatch_kernel32_extra(
         "getdiskfreespacew" => Ok(Some(handle_get_disk_free_space_w(ctx)?)),
         "getlogicaldrivestringsw" => Ok(Some(handle_get_logical_drive_strings_w(ctx)?)),
         "setfileattributesw" => Ok(Some(handle_set_file_attributes_w(ctx)?)),
+        "getfileinformationbyhandleex" => Ok(Some(handle_get_file_information_by_handle_ex(ctx)?)),
         "setfileinformationbyhandle" => Ok(Some(handle_set_file_information_by_handle(ctx)?)),
         "setfiletime" => Ok(Some(handle_set_file_time(ctx)?)),
         "formatmessagea" => Ok(Some(handle_format_message_a(ctx)?)),
@@ -1081,6 +1110,7 @@ pub fn dispatch_kernel32_extra(
         "movefilewithprogressw" => Ok(Some(handle_move_file_with_progress_w(ctx)?)),
         "createhardlinkw" => Ok(Some(handle_create_hard_link_w(ctx)?)),
         "duplicatehandle" => Ok(Some(handle_duplicate_handle(ctx)?)),
+        "getthreadid" => Ok(Some(handle_get_thread_id(ctx)?)),
         "getthreadpriority" => Ok(Some(handle_get_thread_priority(ctx)?)),
         "getthreadtimes" => Ok(Some(handle_get_thread_times(ctx)?)),
         "raiseexception" => Ok(Some(handle_raise_exception(ctx)?)),
@@ -1109,6 +1139,8 @@ pub fn dispatch_kernel32_extra(
         "outputdebugstringa" => Ok(Some(handle_output_debug_string_a(ctx)?)),
         "outputdebugstringw" => Ok(Some(handle_output_debug_string_w(ctx)?)),
         "seterrormode" => Ok(Some(handle_set_error_mode(ctx)?)),
+        "setdefaultdlldirectories" => Ok(Some(handle_set_default_dll_directories(ctx)?)),
+        "setprocessmitigationpolicy" => Ok(Some(handle_set_process_mitigation_policy(ctx)?)),
         "setthreaderrormode" => Ok(Some(handle_set_thread_error_mode(ctx)?)),
         "getcompressedfilesizea" => Ok(Some(handle_get_compressed_file_size_a(ctx)?)),
         "getcompressedfilesizew" => Ok(Some(handle_get_compressed_file_size_w(ctx)?)),
@@ -1331,7 +1363,8 @@ pub fn dispatch_kernel32_extra(
         "registerwaitforsingleobject" => {
             Ok(Some(os_floor::handle_register_wait_for_single_object(ctx)?))
         }
-        "unregisterwait" | "unregisterwaitex" => Ok(Some(os_floor::handle_unregister_wait(ctx)?)),
+        "unregisterwait" => Ok(Some(os_floor::handle_unregister_wait(ctx, false)?)),
+        "unregisterwaitex" => Ok(Some(os_floor::handle_unregister_wait(ctx, true)?)),
         "createthreadpool" | "createthreadpoolcleanupgroup" => {
             Ok(Some(os_floor::handle_tp_create_pool(ctx)?))
         }
@@ -1378,7 +1411,7 @@ pub fn dispatch_kernel32_extra(
 // Windows x64 CALL/thread entry frame: 0x20 home space + 0x8 return address.
 const THREAD_ENTRY_HOME_AND_RET: usize = 0x28;
 
-const CREATE_SUSPENDED: u32 = 0x4;
+pub(crate) const CREATE_SUSPENDED: u32 = 0x4;
 /// `CreateThread`'s `dwCreationFlags` bit: `dwStackSize` is the whole
 /// reservation rather than only the initial commit.
 const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;

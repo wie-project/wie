@@ -363,10 +363,11 @@ impl VmCpu {
         self.vm.shared_arc()
     }
 
-    fn with_vm(vm: Vm, mem: Arc<RwLock<GuestMemory>>) -> Result<Self, String> {
+    fn with_vm(mut vm: Vm, mem: Arc<RwLock<GuestMemory>>) -> Result<Self, String> {
         vm.set_gpr(SEGMENT_BASE, crate::GS_BASE)?;
         let limit = cache_limit(&vm);
         let code_seen = vm.code_generation();
+        vm.set_code_seen(code_seen);
         let cpu = Self {
             vm,
             iced: IcedCpu::new_standalone_with_mem(Arc::clone(&mem)),
@@ -487,6 +488,27 @@ impl VmCpu {
             write = access_type(syndrome) == 1,
             "vm: guest data abort refused"
         );
+        // A refusal that is not a data abort has no status to read, and `FAR` is
+        // UNKNOWN for it — the `far` above is whatever the last abort left. The
+        // instruction the host rejected is then the only evidence, and it is the
+        // one thing that separates a translator bug (an encoding the CPU does
+        // not implement, which raises `EC` 0 "unknown reason") from execution
+        // that ran into memory that is not code.
+        if !matches!(syndrome >> 26, 0x24 | 0x25) {
+            let mut around = [0_u32; 6];
+            let at = self.code_around(pc, &mut around);
+            tracing::error!(
+                ec = format_args!("{:#x}", syndrome >> 26),
+                iss = format_args!("{:#x}", syndrome & 0x01ff_ffff),
+                pc = format_args!("{pc:#x}"),
+                guest = format_args!("{:#x}", self.origin(pc).unwrap_or(0)),
+                // Index into `around` of the word at `pc`; `None` when `pc` is
+                // not in this vCPU's code cache.
+                at = format_args!("{at:?}"),
+                around = format_args!("{around:08x?}"),
+                "vm: refused exception is not a data abort; the instruction there"
+            );
+        }
         RunUntilHook {
             code: CodeHookOutcome::default(),
             invalid_memory: InvalidMemoryAccess {
@@ -499,6 +521,24 @@ impl VmCpu {
                 value: 0,
             },
         }
+    }
+
+    /// The code-cache words around host address `pc` into `out`, and which of
+    /// them `pc` is. `None` when `pc` is not in this vCPU's cache — an exception
+    /// taken somewhere other than translated code.
+    fn code_around(&mut self, pc: u64, out: &mut [u32; 6]) -> Option<usize> {
+        let word = usize::try_from(pc.checked_sub(self.vm.code_address(0))?).ok()? / 4;
+        let capacity = self.vm.code_capacity();
+        if word >= capacity {
+            return None;
+        }
+        // Two words back as well as the one at `pc`: an off-by-one in the
+        // emitted sequence reads better as the words leading up to it.
+        let start = word.saturating_sub(2);
+        let count = (capacity - start).min(out.len());
+        self.vm
+            .read_code(self.vm.code_offset(start), out.get_mut(..count)?);
+        Some(word - start)
     }
 
     /// Answer a data abort from `GuestMemory` and the page tables, and drop
@@ -552,12 +592,36 @@ impl VmCpu {
     /// A span, not the unit's exact pages: an instruction set that straddles a
     /// page or skips over a data page therefore protects a page it does not use,
     /// which costs that page's first store one fault and nothing else.
+    ///
+    /// When a page did lose its write permission, peers that are inside guest
+    /// code are made to flush before this returns: the caller is about to read
+    /// the page's bytes, and a peer's cached writable entry would let a store
+    /// land after that read without faulting.
     fn mark_code(&mut self, va: u64, len: u64) -> Result<(), CpuError> {
         let shared = self.vm.shared_arc();
-        let mut mirror = shared.mirror();
-        mirror
+        let changed = shared
+            .mirror()
             .mark_code(&mut self.vm, va, len)
-            .map_err(|e| Self::error("stage 1", e))
+            .map_err(|e| Self::error("stage 1", e))?;
+        if changed {
+            self.vm.shoot_down_peers();
+        }
+        Ok(())
+    }
+
+    /// After the interpreter stored to `page` from the host, drop the
+    /// translations a peer made of it in the meantime
+    /// ([`super::mirror::Mirror::reclaim_code`]).
+    fn reclaim_code(&mut self, page: u64) -> Result<(), CpuError> {
+        let shared = self.vm.shared_arc();
+        let marked = shared
+            .mirror()
+            .reclaim_code(&mut self.vm, page)
+            .map_err(|e| Self::error("stage 1", e))?;
+        if marked {
+            self.drop_range(page, crate::mem::PAGE_SIZE);
+        }
+        Ok(())
     }
 
     /// Whether `guest` may be executed.
@@ -612,6 +676,32 @@ impl VmCpu {
                 size: 1,
                 value: 0,
             },
+        }
+    }
+
+    /// [`Self::translate_unit`] with every page it read write-protected
+    /// *before* the read.
+    ///
+    /// Protecting after the read leaves a window: a page a peer's earlier store
+    /// fault made writable takes a second store without faulting, so the bytes
+    /// change under the translation and no drop is ever published — the stale
+    /// unit then runs until something else evicts it. Protected first, any
+    /// store that lands after the read faults and moves the code generation, which
+    /// [`Self::host_address`] already checks. The span is only known after
+    /// translating, so a unit that reaches past the pages protected so far is
+    /// translated again once they are covered.
+    fn translate_guarded(&mut self, guest: u64) -> Result<Unit, CpuError> {
+        let page = crate::mem::PAGE_SIZE;
+        let mut covered = (guest & !(page - 1), (guest & !(page - 1)) + page);
+        self.mark_code(covered.0, covered.1 - covered.0)?;
+        loop {
+            let unit = self.translate_unit(guest)?;
+            let (first, end) = unit.span;
+            if end <= first || (first >= covered.0 && end <= covered.1) {
+                return Ok(unit);
+            }
+            covered = (covered.0.min(first), covered.1.max(end));
+            self.mark_code(covered.0, covered.1 - covered.0)?;
         }
     }
 
@@ -832,6 +922,8 @@ impl VmCpu {
         // Only our own event, and only when nothing else is unseen: see
         // [`seen_after_publish`].
         self.code_seen = seen_after_publish(self.code_seen, generation);
+        self.vm.set_code_seen(self.code_seen);
+        self.vm.wait_code_drop(generation);
     }
 
     /// Drop this engine's translations when a peer thread invalidated code.
@@ -854,6 +946,7 @@ impl VmCpu {
         }
         let seen = self.code_seen;
         self.code_seen = now;
+        self.vm.set_code_seen(now);
         let events = match self.vm.code_drops_since(seen) {
             Some(events) => events,
             None => {
@@ -960,7 +1053,7 @@ impl VmCpu {
         if trace() {
             eprintln!("[vm] translate from {guest:#x}");
         }
-        let mut unit = self.translate_unit(guest)?;
+        let mut unit = self.translate_guarded(guest)?;
         if !self.map.fits(unit.code.len()) {
             // Either unit has to be redone every time the cache drops code: it
             // refers to neighbours, and those are exactly what is going.
@@ -973,11 +1066,11 @@ impl VmCpu {
             // keeps two units alive.
             if unit.code.len() * 2 <= self.map.segment_size() {
                 self.recycle()?;
-                unit = self.translate_unit(guest)?;
+                unit = self.translate_guarded(guest)?;
             }
             if !self.map.fits(unit.code.len()) {
                 self.evict()?;
-                unit = self.translate_unit(guest)?;
+                unit = self.translate_guarded(guest)?;
                 if unit.code.len() > self.limit {
                     return Err(CpuError::Message(format!(
                         "vm: a unit of {} words does not fit a {} word cache",
@@ -1393,6 +1486,22 @@ impl CpuEngine for VmCpu {
         lock_rd(&self.mem).atomic_cas_u128(address, expected, new)
     }
 
+    fn mem_atomic_i32(
+        &mut self,
+        address: u64,
+        op: &mut dyn FnMut(&std::sync::atomic::AtomicI32) -> i32,
+    ) -> Result<i32, CpuError> {
+        lock_rd(&self.mem).atomic_with_i32(address, op)
+    }
+
+    fn mem_atomic_i64(
+        &mut self,
+        address: u64,
+        op: &mut dyn FnMut(&std::sync::atomic::AtomicI64) -> i64,
+    ) -> Result<i64, CpuError> {
+        lock_rd(&self.mem).atomic_with_i64(address, op)
+    }
+
     fn mem_read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), CpuError> {
         lock_rd(&self.mem).read(address, bytes)
     }
@@ -1417,6 +1526,24 @@ impl CpuEngine for VmCpu {
             lock_wr(&mem).virtual_alloc(addr, size, alloc_type, protect)?
         };
         self.sync_usize(base, size)?;
+        Ok(base)
+    }
+
+    fn map_shared(
+        &mut self,
+        pages: &Arc<crate::SharedPages>,
+        offset: u64,
+        len: usize,
+        protect: u32,
+    ) -> Result<u64, CpuError> {
+        let base = {
+            let mem = Arc::clone(&self.mem);
+            lock_wr(&mem).map_shared(pages, offset, len, protect)?
+        };
+        // Nothing is attached in stage 1 yet: the first guest touch of a view
+        // faults, and the mirror attaches the arena's own host pages — the same
+        // bytes every other view of the section maps.
+        self.sync_usize(base, len)?;
         Ok(base)
     }
 
@@ -1656,6 +1783,7 @@ impl CpuEngine for VmCpu {
                     .unwrap_or_default();
                 eprintln!("[vm] enter {rip:#x} word={word} {head:08x?}{watched}");
             }
+            let fresh = !resumed && !resume_in_place;
             if resumed {
                 resumed = false;
             } else if resume_in_place {
@@ -1726,7 +1854,24 @@ impl CpuEngine for VmCpu {
                 eprintln!("R {rip:x} {}", gprs.join(" "));
             }
             let entered = rip;
-            let exit = match self.vm.resume() {
+            // A kick is not guaranteed to reach the `Exit::Kicked` arm: one that
+            // lands inside a stub run restarts the stub and is spent there (the
+            // TLB flush `mark_code` triggers is one). A generation that moved
+            // since this engine last caught up stands in for it — otherwise a
+            // thread that only leaves its loop through slices, which resume in
+            // place, keeps running code a peer patched.
+            let missed_kick = self.vm.code_generation() != self.code_seen;
+            if missed_kick && fresh {
+                // Nothing of the unit has run yet: look it up again.
+                self.catch_up()?;
+                continue;
+            }
+            let exit = if missed_kick {
+                Ok(Exit::Kicked)
+            } else {
+                self.vm.resume()
+            };
+            let exit = match exit {
                 Ok(exit) => exit,
                 Err(e) => return Err(Self::error("resume", e)),
             };
@@ -1845,25 +1990,43 @@ impl CpuEngine for VmCpu {
                 // trampolines), the lookup slots and the shadow return pairs —
                 // so execution reaches the guest's current bytes at the next
                 // branch, not at some later entry.
+                Exit::Kicked if fresh && self.vm.take_unentered_kick() => {
+                    // `Vm::resume` saw a drop before running any of the unit:
+                    // look the address up again, as for a missed kick. Only
+                    // then: a kick that lands after the run chained on through
+                    // other units has executed guest code since `rip`.
+                    self.catch_up()?;
+                    continue;
+                }
                 Exit::Kicked => {
                     let pc = self.vm.pc().map_err(|e| Self::error("kick pc", e))?;
                     let pstate = self
                         .vm
                         .pstate()
                         .map_err(|e| Self::error("kick pstate", e))?;
-                    // The guest instruction the vCPU stands on, read before the
-                    // drop takes the map entry that answers it.
-                    let parked = self.origin(pc);
-                    if self.catch_up()?
-                        && let Some(ip) = parked
-                    {
-                        // The whole cache went, so the words of the unit in
-                        // flight are about to be handed out again. There is no
-                        // parked translation left to continue: re-enter the
-                        // instruction, translated from the bytes the guest has.
+                    // The guest instruction the vCPU stands at the *start* of,
+                    // read before the drop takes the map entry that answers it.
+                    // A kick stops the vCPU between two host words, which is
+                    // usually inside a guest instruction's lowering.
+                    let boundary = pc
+                        .checked_sub(self.vm.code_address(0))
+                        .and_then(|off| usize::try_from(off / 4).ok())
+                        .and_then(|word| self.map.instruction_start(word));
+                    let whole = self.catch_up()?;
+                    if whole && let Some(ip) = boundary {
+                        // The whole cache went and none of `ip` has run:
+                        // re-enter it, translated from the bytes the guest has.
                         self.rip = ip;
                         continue;
                     }
+                    // Mid-instruction, re-entering would run again the part
+                    // that already ran — a store, a push, a `lock xadd` — so
+                    // the vCPU finishes in place even after a whole-cache drop.
+                    // That is safe: the words are only handed out again by a
+                    // translation, which this thread makes at a unit entry, and
+                    // the drop has already emptied the lookup table and the
+                    // shadow stack, so the next indirect branch or `ret` comes
+                    // back to the host instead of into what went.
                     // [`Vm::resume_at`], not a slice resume: a drop spends no
                     // register, so the scratch is still what the vCPU held, and
                     // a kick is common enough — every code drop reaches every
@@ -1969,7 +2132,9 @@ impl CpuEngine for VmCpu {
                                 .any(|at| at & !(crate::mem::PAGE_SIZE - 1) == page);
                             if own_page || self.smc_reentry == Some((guest, page)) {
                                 self.smc_reentry = None;
-                                if let Some(fault) = self.iced_step(guest)? {
+                                let fault = self.iced_step(guest)?;
+                                self.reclaim_code(page)?;
+                                if let Some(fault) = fault {
                                     return Ok(fault);
                                 }
                             } else {
@@ -3319,5 +3484,338 @@ mod tests {
         let mut low = [0_u8; 16];
         vm.mem_read(ymm_stub - 16, &mut low).expect("read low half");
         assert_eq!(low, [0xcc; 16], "vmovdqu: the half below the code page");
+    }
+
+    /// The VEX encoding of one `vpmov` form in the `0F 38` map: `wide` picks the
+    /// 256-bit width and `modrm` names the destination and the source.
+    fn vex_pmov(opcode: u8, wide: bool, modrm: u8) -> [u8; 5] {
+        [0xC4, 0xE2, if wide { 0x7D } else { 0x79 }, opcode, modrm]
+    }
+
+    /// `vperm2i128`/`vperm2f128` on `0F 3A`: `ymm{dest}, ymm{first},
+    /// ymm{second}/m256, imm8`. The first source is `vvvv`, so its number is
+    /// stored inverted.
+    fn vex_perm2x128(
+        opcode: u8,
+        dest: u8,
+        first: u8,
+        second: u8,
+        memory: bool,
+        imm: u8,
+    ) -> [u8; 6] {
+        let modrm = if memory {
+            (dest << 3) | 0x01
+        } else {
+            0xC0 | (dest << 3) | second
+        };
+        [0xC4, 0xE3, (!first & 0x0f) << 3 | 0x05, opcode, modrm, imm]
+    }
+
+    /// Differential VM-vs-iced test for `vpmovzx*`/`vpmovsx*` (all twelve, both
+    /// VEX widths, both source shapes) and for `vperm2i128`.
+    ///
+    /// The 256-bit widenings are the forms the per-lane twin pass cannot do: the
+    /// destination's high lane is widened from the *low* 128 bits of the source,
+    /// so a lowering that read the source's own upper half would put garbage
+    /// there. The source's upper half is therefore filled with a pattern the
+    /// result would show, not with zero.
+    #[test]
+    fn vm_vex_pmov_and_perm2i128_match_iced_without_fallback() {
+        let mut vm = match VmCpu::open() {
+            Ok(vm) => vm,
+            Err(err) if err.contains("0xfae94007") => return,
+            Err(err) => panic!("open VmCpu: {err}"),
+        };
+        let mut iced = IcedCpu::open_x86_64();
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_map(TEST_CODE, 0x4000, RwxPerms::ALL)
+                .expect("map code");
+            cpu.mem_map(TEST_STACK, 0x4000, RwxPerms::READ_WRITE)
+                .expect("map stack");
+            cpu.mem_map(TEST_DATA, 0x2000, RwxPerms::READ_WRITE)
+                .expect("map data");
+        }
+        // Every byte value appears, so a zero extension and a sign extension
+        // cannot agree by accident.
+        let mut data = [0_u8; 32];
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = (0x80_u32 + i as u32 * 13) as u8;
+        }
+        let upper = 0xDEAD_BEEF_CAFE_BABE_1122_3344_5566_7788_u128;
+        let entry = TEST_CODE;
+
+        // ── vpmovzx/vpmovsx: six widening pairs, sign and zero, both widths ──
+        for (suffix, zero_opcode, from_log2, to_log2) in [
+            ("bw", 0x30, 0, 1),
+            ("bd", 0x31, 0, 2),
+            ("bq", 0x32, 0, 3),
+            ("wd", 0x33, 1, 2),
+            ("wq", 0x34, 1, 3),
+            ("dq", 0x35, 2, 3),
+        ] {
+            for signed in [false, true] {
+                let opcode = if signed {
+                    zero_opcode - 0x10
+                } else {
+                    zero_opcode
+                };
+                for wide in [false, true] {
+                    let elements = (if wide { 256 } else { 128 }) >> (to_log2 + 3);
+                    let bytes = elements << from_log2;
+                    let name = format!(
+                        "VEX_Vpmov{}x{suffix}_{}_xmmm{}",
+                        if signed { "s" } else { "z" },
+                        if wide { "ymm" } else { "xmm" },
+                        bytes * 8
+                    );
+                    for memory in [false, true] {
+                        // `xmm2` is the destination, `xmm1` the source register,
+                        // `[rcx]` the source memory.
+                        let modrm = if memory {
+                            (2 << 3) | 0x01
+                        } else {
+                            0xC0 | (2 << 3) | 1
+                        };
+                        let mut code = vex_pmov(opcode, wide, modrm).to_vec();
+                        code.push(0xc3);
+                        // The decode is what says these bytes are the form the
+                        // case claims: otherwise a mis-encoded byte is compared
+                        // as whatever it happens to be, and passes.
+                        let decoded =
+                            Decoder::with_ip(64, &code[..5], entry, DecoderOptions::NONE).decode();
+                        assert_eq!(format!("{:?}", decoded.code()), name, "{signed} {memory}");
+                        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+                            cpu.mem_write(entry, &code).expect("write code");
+                            cpu.mem_write(TEST_DATA, &data).expect("write data");
+                        }
+                        let mut ctx = ThreadContext::new();
+                        ctx.gpr[1] = TEST_DATA; // rcx
+                        ctx.xmm[1] = u128::from_le_bytes(data[..16].try_into().expect("16 bytes"));
+                        ctx.ymm_hi[1] = upper;
+                        ctx.xmm[2] = 0x5555_5555_5555_5555_5555_5555_5555_5555;
+                        ctx.ymm_hi[2] = 0xAAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA;
+                        let (vm_ctx, iced_ctx) = run_slot(&mut vm, &mut iced, entry, &ctx);
+                        let what =
+                            format!("{name} ({})", if memory { "memory" } else { "register" });
+                        assert_eq!(vm.steps, 0, "{what}: interpreter fallback");
+                        assert_eq!(vm_ctx.xmm[2], iced_ctx.xmm[2], "{what}: low lane");
+                        assert_eq!(vm_ctx.ymm_hi[2], iced_ctx.ymm_hi[2], "{what}: high lane");
+                        assert_eq!(vm_ctx.xmm[1], iced_ctx.xmm[1], "{what}: source");
+                        assert_eq!(vm_ctx.ymm_hi[1], iced_ctx.ymm_hi[1], "{what}: source upper");
+                    }
+                }
+            }
+        }
+
+        // ── the destination is also the source: the low lane is written last ──
+        for (name, bytes) in [
+            ("vpmovzxbw ymm0,xmm0", vex_pmov(0x30, true, 0xC0).to_vec()),
+            ("vpmovsxwd ymm0,xmm0", vex_pmov(0x23, true, 0xC0).to_vec()),
+        ] {
+            let mut code = bytes;
+            code.push(0xc3);
+            for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+                cpu.mem_write(entry, &code).expect("write code");
+            }
+            let mut ctx = ThreadContext::new();
+            ctx.xmm[0] = u128::from_le_bytes(data[..16].try_into().expect("16 bytes"));
+            ctx.ymm_hi[0] = upper;
+            let (vm_ctx, iced_ctx) = run_slot(&mut vm, &mut iced, entry, &ctx);
+            assert_eq!(vm.steps, 0, "{name}: interpreter fallback");
+            assert_eq!(vm_ctx.xmm[0], iced_ctx.xmm[0], "{name}: low lane");
+            assert_eq!(vm_ctx.ymm_hi[0], iced_ctx.ymm_hi[0], "{name}: high lane");
+        }
+
+        // ── the per-lane ops the twin pass now takes in their 256-bit form:
+        // `movsldup`/`movshdup` (F3 0F 12/16) and `vpblendw` (0F 3A 0E) ──
+        for (name, opcode) in [
+            ("VEX_Vmovsldup_ymm_ymmm256", 0x12_u8),
+            ("VEX_Vmovshdup_ymm_ymmm256", 0x16),
+        ] {
+            for memory in [false, true] {
+                let modrm = if memory {
+                    (0 << 3) | 0x01
+                } else {
+                    0xC0 | (0 << 3) | 1
+                };
+                // `vvvv` unused, `L` set, `pp` = F3.
+                let mut code = [0xC4, 0xE1, 0x7E, opcode, modrm].to_vec();
+                code.push(0xc3);
+                let decoded =
+                    Decoder::with_ip(64, &code[..5], entry, DecoderOptions::NONE).decode();
+                assert_eq!(format!("{:?}", decoded.code()), name);
+                for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+                    cpu.mem_write(entry, &code).expect("write code");
+                    cpu.mem_write(TEST_DATA, &data).expect("write data");
+                }
+                let mut ctx = ThreadContext::new();
+                ctx.gpr[1] = TEST_DATA; // rcx
+                ctx.xmm[1] = u128::from_le_bytes(data[..16].try_into().expect("16 bytes"));
+                ctx.ymm_hi[1] = upper;
+                let (vm_ctx, iced_ctx) = run_slot(&mut vm, &mut iced, entry, &ctx);
+                let what = format!("{name} ({memory})");
+                assert_eq!(vm.steps, 0, "{what}: interpreter fallback");
+                assert_eq!(vm_ctx.xmm[0], iced_ctx.xmm[0], "{what}: low lane");
+                assert_eq!(vm_ctx.ymm_hi[0], iced_ctx.ymm_hi[0], "{what}: high lane");
+            }
+        }
+        // `vpblendw`'s eight immediate bits are the eight words of each lane, so
+        // the same imm runs in both passes; the ones chosen mix lanes and edges.
+        for imm in [0x00_u8, 0x0f, 0xf0, 0xa5, 0x5a, 0xff] {
+            for memory in [false, true] {
+                let modrm = if memory {
+                    (0 << 3) | 0x01
+                } else {
+                    0xC0 | (0 << 3) | 2
+                };
+                let mut code = [0xC4, 0xE3, 0x7D, 0x0E, modrm, imm].to_vec();
+                code.push(0xc3);
+                let decoded =
+                    Decoder::with_ip(64, &code[..6], entry, DecoderOptions::NONE).decode();
+                assert_eq!(
+                    format!("{:?}", decoded.code()),
+                    "VEX_Vpblendw_ymm_ymm_ymmm256_imm8"
+                );
+                for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+                    cpu.mem_write(entry, &code).expect("write code");
+                    cpu.mem_write(TEST_DATA, &data).expect("write data");
+                }
+                let mut ctx = ThreadContext::new();
+                ctx.gpr[1] = TEST_DATA; // rcx
+                ctx.xmm[0] = u128::from_le_bytes(data[..16].try_into().expect("16 bytes"));
+                ctx.ymm_hi[0] = upper;
+                ctx.xmm[2] = u128::from_le_bytes(data[16..].try_into().expect("16 bytes"));
+                ctx.ymm_hi[2] = upper ^ u128::MAX;
+                let (vm_ctx, iced_ctx) = run_slot(&mut vm, &mut iced, entry, &ctx);
+                let what = format!("vpblendw {imm:#04x} ({memory})");
+                assert_eq!(vm.steps, 0, "{what}: interpreter fallback");
+                assert_eq!(vm_ctx.xmm[0], iced_ctx.xmm[0], "{what}: low lane");
+                assert_eq!(vm_ctx.ymm_hi[0], iced_ctx.ymm_hi[0], "{what}: high lane");
+            }
+        }
+
+        // ── the 128-bit lane permutes: every selector pair, both zeroing bits,
+        // both source shapes ──
+        for (name, opcode) in [
+            ("VEX_Vperm2i128_ymm_ymm_ymmm256_imm8", 0x46_u8),
+            ("VEX_Vperm2f128_ymm_ymm_ymmm256_imm8", 0x06),
+        ] {
+            for memory in [false, true] {
+                for low_sel in 0..4_u8 {
+                    for high_sel in 0..4_u8 {
+                        for zero in [0, 0x08, 0x80, 0x88_u8] {
+                            let imm = low_sel | (high_sel << 4) | zero;
+                            let bytes = vex_perm2x128(opcode, 0, 1, 2, memory, imm);
+                            let mut code = bytes.to_vec();
+                            code.push(0xc3);
+                            let decoded =
+                                Decoder::with_ip(64, &code[..6], entry, DecoderOptions::NONE)
+                                    .decode();
+                            assert_eq!(format!("{:?}", decoded.code()), name);
+                            for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+                                cpu.mem_write(entry, &code).expect("write code");
+                                cpu.mem_write(TEST_DATA, &data).expect("write data");
+                            }
+                            let mut ctx = ThreadContext::new();
+                            ctx.gpr[1] = TEST_DATA; // rcx
+                            ctx.xmm[1] =
+                                u128::from_le_bytes(data[..16].try_into().expect("16 bytes"));
+                            ctx.ymm_hi[1] = upper;
+                            ctx.xmm[2] =
+                                u128::from_le_bytes(data[16..].try_into().expect("16 bytes"));
+                            ctx.ymm_hi[2] = upper ^ u128::MAX;
+                            let (vm_ctx, iced_ctx) = run_slot(&mut vm, &mut iced, entry, &ctx);
+                            let what = format!("{name} {imm:#04x} ({memory})");
+                            assert_eq!(vm.steps, 0, "{what}: interpreter fallback");
+                            assert_eq!(vm_ctx.xmm[0], iced_ctx.xmm[0], "{what}: low lane");
+                            assert_eq!(vm_ctx.ymm_hi[0], iced_ctx.ymm_hi[0], "{what}: high lane");
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── vperm2i128 whose destination is one of its own sources ──
+        for (dest, first, second, imm) in [(1, 1, 2, 0x02), (2, 1, 2, 0x31), (1, 1, 2, 0x21)] {
+            let mut code = vex_perm2x128(0x46, dest, first, second, false, imm).to_vec();
+            code.push(0xc3);
+            for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+                cpu.mem_write(entry, &code).expect("write code");
+            }
+            let mut ctx = ThreadContext::new();
+            ctx.xmm[1] = u128::from_le_bytes(data[..16].try_into().expect("16 bytes"));
+            ctx.ymm_hi[1] = upper;
+            ctx.xmm[2] = u128::from_le_bytes(data[16..].try_into().expect("16 bytes"));
+            ctx.ymm_hi[2] = upper ^ u128::MAX;
+            let (vm_ctx, iced_ctx) = run_slot(&mut vm, &mut iced, entry, &ctx);
+            let what = format!("vperm2i128 ymm{dest} = ymm{first}, ymm{second}, {imm:#04x}");
+            assert_eq!(vm.steps, 0, "{what}: interpreter fallback");
+            let d = usize::from(dest);
+            assert_eq!(vm_ctx.xmm[d], iced_ctx.xmm[d], "{what}: low lane");
+            assert_eq!(vm_ctx.ymm_hi[d], iced_ctx.ymm_hi[d], "{what}: high lane");
+        }
+    }
+
+    /// An encoding the host CPU rejects is refused as an access violation, and
+    /// the words at the faulting `pc` name it.
+    ///
+    /// This is the `EC` 0 refusal VSCodium produces: no data-abort status, `FAR`
+    /// UNKNOWN, and a guest address that is not what the instruction touched.
+    /// The instruction is the only evidence, so the diagnostic that logs it
+    /// ([`VmCpu::code_around`]) is what the test pins.
+    #[test]
+    fn vm_refused_undefined_encoding_is_named_from_the_code_cache() {
+        let mut vm = match VmCpu::open() {
+            Ok(vm) => vm,
+            Err(err) if err.contains("0xfae94007") => return,
+            Err(err) => panic!("open VmCpu: {err}"),
+        };
+        let mut iced = IcedCpu::open_x86_64();
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_map(TEST_CODE, 0x4000, RwxPerms::ALL)
+                .expect("map code");
+            cpu.mem_map(TEST_STACK, 0x4000, RwxPerms::READ_WRITE)
+                .expect("map stack");
+            cpu.mem_map(TEST_DATA, 0x2000, RwxPerms::READ_WRITE)
+                .expect("map data");
+        }
+        let code = [0x89, 0xc8, 0xc3]; // mov eax, ecx; ret
+        vm.mem_write(TEST_CODE, &code).expect("write code");
+        let mut ctx = ThreadContext::new();
+        ctx.gpr[1] = 0x1234;
+        let (vm_ctx, _) = run_slot(&mut vm, &mut iced, TEST_CODE, &ctx);
+        assert_eq!(vm_ctx.gpr[0], 0x1234, "the unit did not run");
+
+        // An `ushll` with the reserved bit 28 set: a word no CPU implements.
+        let word = vm.map.word_of(TEST_CODE).expect("translated");
+        let undefined = 0x3F08_A617;
+        vm.vm.write_code(vm.vm.code_offset(word), &[undefined]);
+        let rsp = TEST_STACK + 0x3000;
+        vm.mem_write(rsp, &TEST_SENTINEL.to_le_bytes())
+            .expect("sentinel");
+        let mut run_ctx = ctx.clone();
+        run_ctx.gpr[4] = rsp;
+        run_ctx.rip = TEST_CODE;
+        vm.restore_thread_context(&run_ctx);
+        let hook = vm
+            .run_until_stop(
+                TEST_CODE,
+                TEST_SENTINEL,
+                0,
+                0,
+                TEST_SENTINEL,
+                TEST_SENTINEL + 0x1000,
+            )
+            .expect("vm run");
+        assert!(hook.invalid_memory.hit, "the refusal is the guest's");
+        assert_eq!(
+            hook.invalid_memory.access_type, 0,
+            "no ISS to read a type from"
+        );
+        // `FAR` is UNKNOWN for this class, so the code cache is the evidence.
+        let mut around = [0_u32; 6];
+        let at = vm.code_around(vm.vm.last_exit_pc(), &mut around);
+        assert_eq!(at, Some(0), "pc should be the first word of the unit");
+        assert_eq!(around[0], undefined, "the word the host refused");
     }
 }

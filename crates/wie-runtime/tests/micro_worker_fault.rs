@@ -52,6 +52,38 @@ fn a_worker_that_died_silently_fails_the_run() {
     );
 }
 
+/// A worker's null *store* is a fault, not its ThreadProc returning into the
+/// planted 0: both stop at address 0, and only a fetch there is a return. Taken
+/// for a return, the thread ended with no fault recorded and the run read as
+/// success, still holding whatever locks the worker had.
+#[test]
+fn a_worker_null_store_is_a_fault_not_a_thread_return() {
+    let Some(pe) = micro_exe("mt_worker_fault.exe") else {
+        return; // fixture absent: already reported (see tests/common/mod.rs)
+    };
+
+    let summary = wie_runtime::run_micro_exe_with_options(
+        &pe,
+        256,
+        wie_runtime::MicroRunOptions {
+            guest_args: vec!["null".into()],
+            ..wie_runtime::MicroRunOptions::default()
+        },
+    )
+    .expect("mt_worker_fault null run");
+
+    match &summary.run.termination {
+        EntryTraceTermination::RuntimeStop(detail) => {
+            assert!(
+                detail.contains("guest worker died on an invalid guest memory access")
+                    && detail.contains("access=write addr=0x0 "),
+                "the stop must name the null store, got: {detail}"
+            );
+        }
+        other => panic!("a worker's null store must fail the run, got {other:?}"),
+    }
+}
+
 /// The other half of the rule: a guest that exits **non-zero** keeps its own code.
 /// The fault must not mask the guest's verdict any more than the guest masks the
 /// fault, and `mt_contention` with out-of-range arguments exits non-zero on

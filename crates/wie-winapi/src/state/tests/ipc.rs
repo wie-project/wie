@@ -1516,19 +1516,22 @@ fn duplicate_handle_honours_a_section_handles_access() {
     );
 }
 
-/// A section's content reaches the section object only when a view is flushed.
+/// A section's bytes are the section's pages: what a parent writes into its view
+/// is in the section immediately, with no flush at spawn time.
 ///
-/// A child copies the section when it maps it, so a parent's live view has to be
-/// published before the inheritance snapshot — otherwise the child maps zeros
-/// (Chromium's `FieldTrialAllocator` calls that "Corruption detected in
-/// shared-memory segment" and kills the process).
+/// A child used to copy the section when it mapped it, so a parent's live view
+/// only reached the section at a flush point (the spawn) — Chromium's
+/// `FieldTrialAllocator` reads that as "Corruption detected in shared-memory
+/// segment" and kills the process when it reads zeros instead. Views are now
+/// the same physical pages, so the child reads what the parent wrote while the
+/// parent's view is still mapped, and the reverse.
 #[test]
-fn spawn_publishes_the_parents_live_section_view() {
+fn a_section_view_is_the_sections_live_bytes_in_a_child_session() {
     const FILE_MAP_WRITE: u64 = 0x2;
     const NAME_VA: u64 = 0x5000;
     const HEADER: &[u8] = b"WIE-FT-HEADER";
 
-    let name = unique("flush-section");
+    let name = unique("live-section");
     let (mut engine, mut parent) = engine_and_state();
     write_guest_utf16(&mut engine, NAME_VA, &name);
     write_regs(&mut engine, u64::MAX, 0, 4, 0, STACK_TOP);
@@ -1555,19 +1558,7 @@ fn spawn_publishes_the_parents_live_section_view() {
     assert_ne!(base, 0, "a view of the section");
     engine.mem_write(base, HEADER).expect("write the header");
 
-    // Writing the view is invisible to the section until it is flushed, which is
-    // why the spawn has to do it.
-    let section = parent.ipc().section(mapping).expect("the section");
-    assert_ne!(
-        section.read_range(0, HEADER.len() as u64),
-        HEADER,
-        "a live view is a copy, not an alias"
-    );
-
-    parent.ipc().set_inheritable(mapping, true);
-    let inherited = crate::kernel32::ipc::inherited_handles(&mut parent);
-    assert_eq!(inherited.len(), 1, "one inheritable section");
-    crate::kernel32::ipc::flush_section_views(&mut engine, &mut parent, &inherited);
+    // Live: the guest's store went into the section's own pages.
     assert_eq!(
         parent
             .ipc()
@@ -1575,10 +1566,14 @@ fn spawn_publishes_the_parents_live_section_view() {
             .expect("the section")
             .read_range(0, HEADER.len() as u64),
         HEADER,
-        "the spawn publishes what the parent wrote"
+        "a view aliases the section, it does not copy it"
     );
 
-    // A second session mapping the inherited handle now sees those bytes.
+    // A second session that inherits the handle reads those bytes through its
+    // own view, while the parent's view is still mapped.
+    parent.ipc().set_inheritable(mapping, true);
+    let inherited = crate::kernel32::ipc::inherited_handles(&mut parent);
+    assert_eq!(inherited.len(), 1, "one inheritable section");
     let (mut child_engine, mut child) = engine_and_state();
     crate::port::apply_inherited_spawn(&mut child, &inherited, None);
     write_regs(&mut child_engine, mapping, 0x4, 0, 0, STACK_TOP);
@@ -1589,11 +1584,56 @@ fn spawn_publishes_the_parents_live_section_view() {
         &mut child,
     ))
     .expect("MapViewOfFile in the child");
+    assert_ne!(child_view.return_value, 0, "the child's view");
     let mut seen = vec![0_u8; HEADER.len()];
     child_engine
         .mem_read(child_view.return_value, &mut seen)
         .expect("read the child's view");
-    assert_eq!(seen, HEADER, "the child reads the parent's content");
+    assert_eq!(seen, HEADER, "the child reads the parent's live bytes");
+
+    // Child → parent, still without either side unmapping.
+    child_engine
+        .mem_write(child_view.return_value, b"WIE-CHILD")
+        .expect("child writes its view");
+    let mut back = vec![0_u8; 9];
+    engine
+        .mem_read(base, &mut back)
+        .expect("parent reads its view");
+    assert_eq!(
+        back,
+        b"WIE-CHILD".to_vec(),
+        "the parent reads the child's store"
+    );
+
+    // Unmapping the child's view neither takes the parent's with it nor loses
+    // the bytes: the section owns them.
+    write_regs(
+        &mut child_engine,
+        child_view.return_value,
+        0,
+        0,
+        0,
+        STACK_TOP,
+    );
+    kernel32::handle_unmap_view_of_file(&mut HandlerContext::new(
+        &mut child_engine,
+        test_environment(),
+        &mut child,
+    ))
+    .expect("UnmapViewOfFile in the child");
+    engine
+        .mem_read(base, &mut back)
+        .expect("the parent's view survives");
+    assert_eq!(back, b"WIE-CHILD".to_vec());
+    assert_eq!(
+        parent
+            .ipc()
+            .section(mapping)
+            .expect("the section")
+            .read_range(0, 9),
+        b"WIE-CHILD".to_vec(),
+        "the section keeps what the child wrote"
+    );
 }
 
 /// `NtQuerySection` on a handle that is not a section is `STATUS_INVALID_HANDLE`,

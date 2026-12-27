@@ -36,6 +36,11 @@ const STATUS_INVALID_HANDLE: u64 = 0xC000_0008;
 const STATUS_INVALID_INFO_CLASS: u64 = 0xC000_0003;
 const STATUS_INFO_LENGTH_MISMATCH: u64 = 0xC000_0004;
 const STATUS_INVALID_PARAMETER: u64 = 0xC000_000D;
+/// `STATUS_INVALID_SYSTEM_SERVICE` — a `syscall` whose SSN names no export.
+///
+/// Public because the session answers an out-of-range SSN with it, from the
+/// CPU layer rather than from a handler.
+pub const STATUS_INVALID_SYSTEM_SERVICE: u64 = 0xC000_001C;
 const STATUS_NO_MEMORY: u64 = 0xC000_0017;
 /// `STATUS_BUFFER_TOO_SMALL` — an out buffer the caller under-sized.
 const STATUS_BUFFER_TOO_SMALL: u64 = 0xC000_0023;
@@ -83,11 +88,18 @@ const SEC_FILE: u32 = 0x0080_0000;
 /// `pub(crate)` so the cross-registry census guard (`dispatch_table`'s
 /// `census_tests`) and the ntdll oracle test consume THIS list rather than
 /// keeping a hand-copied twin that silently drifts.
+///
+/// The spellings are Windows' — `NtAllocateVirtualMemory`, not
+/// `ntallocatevirtualmemory` — because this list is also what the synthetic
+/// `ntdll.dll` image publishes in its export directory, and a guest walks that
+/// directory with a `strcmp` binary search (`kernel32::module`). Lookups stay
+/// case-insensitive ([`is_export`], [`dispatch_ntdll`]); only the image needs
+/// the real spelling.
 pub(crate) const NTDL_EXPORTS: &[&str] = &[
-    "callntpowerinformation",
-    "ldraddrefdll",
-    "ldrfindresourcedirectory_u",
-    "ldrgetdllhandle",
+    "CallNtPowerInformation",
+    "LdrAddRefDll",
+    "LdrFindResourceDirectory_U",
+    "LdrGetDllHandle",
     "__wine_dbg_get_channel_flags",
     "__wine_dbg_header",
     "__wine_dbg_output",
@@ -96,92 +108,92 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "_setjmpex",
     "_vsnprintf",
     "longjmp",
-    "ntallocatevirtualmemory",
-    "ntcanceliofileex",
-    "ntclose",
-    "ntcreatekey",
-    "ntdeletekey",
-    "ntdelayexecution",
-    "ntdeviceiocontrolfile",
-    "ntfreevirtualmemory",
-    "ntfscontrolfile",
-    "ntopenkey",
-    "ntpowerinformation",
-    "ntprotectvirtualmemory",
-    "ntquerydirectoryfile",
-    "ntqueryinformationfile",
-    "ntqueryinformationprocess",
-    "ntqueryinformationthread",
-    "ntqueryobject",
-    "ntqueryperformancecounter",
-    "ntquerysection",
-    "ntquerysysteminformation",
-    "ntquerysystemtime",
-    "ntqueryvolumeinformationfile",
-    "ntqueryvirtualmemory",
-    "ntreadfile",
-    "ntsetinformationfile",
-    "ntterminateprocess",
-    "ntwritefile",
-    "powerdetermineplatformroleex",
-    "rtlallocateheap",
-    "rtlarebitsclear",
-    "rtlarebitsset",
-    "rtlcapturecontext",
-    "rtlclosehandle",
-    "rtlcomparememory",
-    "rtlcomputecrc32",
-    "rtlcopymemory",
-    "rtlcreateenvironment",
-    "rtlcreateunicodestringfromasciiz",
-    "rtldeletecriticalsection",
-    "rtldestroyenvironment",
-    "rtldospathnametontpathname_u",
-    "rtlentercriticalsection",
-    "rtlexpandenvironmentstrings_u",
-    "rtlfindexportedroutinebyname",
-    "rtlfreeunicodestring",
-    "rtlfreeheap",
-    "rtlgetcurrentpeb",
-    "rtlgetcurrentthread",
-    "rtlgetversion",
-    "rtlguidfromstring",
-    "rtlimagedirectoryentrytodata",
-    "rtlimagentheader",
-    "rtlimagervatosection",
-    "rtlimagervatova",
-    "rtlinitializebitmap",
-    "rtlinitializecriticalsection",
-    "rtlinitializeconditionvariable",
-    "rtlinitunicodestring",
-    "rtlipv6addresstostringexw",
-    "rtlipv6stringtoaddressw",
-    "rtliscurrentprocess",
-    "rtliscriticalsectionlockedbythread",
-    "rtlistextunicode",
-    "rtlleavecriticalsection",
-    "rtllookupfunctionentry",
-    "rtlmovememory",
-    "rtlntstatustodoserror",
-    "rtlpctofileheader",
-    "rtlqueryenvironmentvariable_u",
-    "rtlrandom",
-    "rtlreallocateheap",
-    "rtlsetbits",
-    "rtlsetenvironmentvariable",
-    "rtlsleepconditionvariablecs",
-    "rtlsleepconditionvariablesrw",
-    "rtltimetosecondssince1970",
-    "rtlunicodetomultibyten",
-    "rtlunicodetomultibytesize",
-    "rtlunwind",
-    "rtlunwindex",
-    "rtlvirtualunwind2",
-    "rtlwaitonaddress",
-    "rtlwakeaddresssingle",
-    "rtlwakeallconditionvariable",
-    "rtlwakeconditionvariable",
-    "rtlzeromemory",
+    "NtAllocateVirtualMemory",
+    "NtCancelIoFileEx",
+    "NtClose",
+    "NtCreateKey",
+    "NtDeleteKey",
+    "NtDelayExecution",
+    "NtDeviceIoControlFile",
+    "NtFreeVirtualMemory",
+    "NtFsControlFile",
+    "NtOpenKey",
+    "NtPowerInformation",
+    "NtProtectVirtualMemory",
+    "NtQueryDirectoryFile",
+    "NtQueryInformationFile",
+    "NtQueryInformationProcess",
+    "NtQueryInformationThread",
+    "NtQueryObject",
+    "NtQueryPerformanceCounter",
+    "NtQuerySection",
+    "NtQuerySystemInformation",
+    "NtQuerySystemTime",
+    "NtQueryVolumeInformationFile",
+    "NtQueryVirtualMemory",
+    "NtReadFile",
+    "NtSetInformationFile",
+    "NtTerminateProcess",
+    "NtWriteFile",
+    "PowerDeterminePlatformRoleEx",
+    "RtlAllocateHeap",
+    "RtlAreBitsClear",
+    "RtlAreBitsSet",
+    "RtlCaptureContext",
+    "RtlCloseHandle",
+    "RtlCompareMemory",
+    "RtlComputeCrc32",
+    "RtlCopyMemory",
+    "RtlCreateEnvironment",
+    "RtlCreateUnicodeStringFromAsciiz",
+    "RtlDeleteCriticalSection",
+    "RtlDestroyEnvironment",
+    "RtlDosPathNameToNtPathName_U",
+    "RtlEnterCriticalSection",
+    "RtlExpandEnvironmentStrings_U",
+    "RtlFindExportedRoutineByName",
+    "RtlFreeUnicodeString",
+    "RtlFreeHeap",
+    "RtlGetCurrentPeb",
+    "RtlGetCurrentThread",
+    "RtlGetVersion",
+    "RtlGUIDFromString",
+    "RtlImageDirectoryEntryToData",
+    "RtlImageNtHeader",
+    "RtlImageRvaToSection",
+    "RtlImageRvaToVa",
+    "RtlInitializeBitmap",
+    "RtlInitializeCriticalSection",
+    "RtlInitializeConditionVariable",
+    "RtlInitUnicodeString",
+    "RtlIpv6AddressToStringExW",
+    "RtlIpv6StringToAddressW",
+    "RtlIsCurrentProcess",
+    "RtlIsCriticalSectionLockedByThread",
+    "RtlIsTextUnicode",
+    "RtlLeaveCriticalSection",
+    "RtlLookupFunctionEntry",
+    "RtlMoveMemory",
+    "RtlNtStatusToDosError",
+    "RtlPcToFileHeader",
+    "RtlQueryEnvironmentVariable_U",
+    "RtlRandom",
+    "RtlReAllocateHeap",
+    "RtlSetBits",
+    "RtlSetEnvironmentVariable",
+    "RtlSleepConditionVariableCS",
+    "RtlSleepConditionVariableSRW",
+    "RtlTimeToSecondsSince1970",
+    "RtlUnicodeToMultiByteN",
+    "RtlUnicodeToMultiByteSize",
+    "RtlUnwind",
+    "RtlUnwindEx",
+    "RtlVirtualUnwind2",
+    "RtlWaitOnAddress",
+    "RtlWakeAddressSingle",
+    "RtlWakeAllConditionVariable",
+    "RtlWakeConditionVariable",
+    "RtlZeroMemory",
     "wine_get_host_version",
 ];
 
@@ -328,9 +340,48 @@ pub fn dispatch_ntdll(
 
 /// Census oracle: which `ntdll.dll` exports are implemented.
 pub fn is_export(name: &str) -> bool {
-    let lowercase_name = name.to_ascii_lowercase();
-    NTDL_EXPORTS.contains(&lowercase_name.as_str())
+    NTDL_EXPORTS
+        .iter()
+        .any(|export| export.eq_ignore_ascii_case(name))
 }
+
+/// `ntdll.dll` exports a Windows guest resolves that WIE does not implement.
+///
+/// Windows' ntdll publishes the whole syscall surface, and a guest resolves it
+/// whether or not anything below it works: Chromium's sandbox walks the export
+/// directory for the `Nt*` functions it hooks and CHECKs every resolve non-null
+/// (the crash this list exists for — `NtOpenThread` was the first one asked).
+/// Omitting them turns "unimplemented" into a guest `int3`; publishing them
+/// turns it into `unsupported WinAPI call: ntdll.dll!NtOpenThread` if anything
+/// ever calls one, which is the diagnosable failure WIE wants.
+///
+/// Spellings are Windows'; see [`NTDL_EXPORTS`]. A name here must NOT be in
+/// [`NTDL_EXPORTS`] — `every_extra_export_is_unimplemented` enforces it.
+pub(crate) const NTDLL_UNIMPLEMENTED_EXPORTS: &[&str] = &[
+    "NtAlpcConnectPort",
+    "NtCreateFile",
+    "NtCreateSection",
+    "NtDuplicateObject",
+    "NtMapViewOfSection",
+    "NtOpenFile",
+    "NtOpenProcess",
+    "NtOpenProcessToken",
+    "NtOpenProcessTokenEx",
+    "NtOpenThread",
+    "NtOpenThreadToken",
+    "NtOpenThreadTokenEx",
+    "NtQueryAttributesFile",
+    "NtQueryFullAttributesFile",
+    "NtReadVirtualMemory",
+    "NtResumeProcess",
+    "NtSetInformationThread",
+    "NtSignalAndWaitForSingleObject",
+    "NtSuspendProcess",
+    "NtUnmapViewOfSection",
+    "NtWaitForSingleObject",
+    "NtWow64QueryInformationProcess64",
+    "NtWow64ReadVirtualMemory64",
+];
 
 /// Handles `NtClose` / `RtlCloseHandle` — `CloseHandle` teardown with an
 /// NTSTATUS return (`STATUS_SUCCESS` / `STATUS_INVALID_HANDLE`).
@@ -1309,6 +1360,7 @@ fn handle_rtl_get_version(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 
 mod env;
 mod nt_io;
+pub(crate) use nt_io::query_information_file;
 mod power;
 mod registry;
 mod resource;

@@ -407,10 +407,25 @@ pub fn handle_unregister_power_setting_notification(
     ctx.finish(1)
 }
 
-/// Handles `USER32.dll!GetKeyboardLayout` — a plausible default HKL (0).
+/// Handles `USER32.dll!GetKeyboardLayout` — the one installed layout, en-US.
 pub fn handle_get_keyboard_layout(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _tid = ctx.engine.read_rcx()?;
-    ctx.finish(0)
+    // The layout `GetKeyboardLayoutList` reports: 0 is no `HKL` at all, and a
+    // caller comparing the active layout against the list finds no match.
+    ctx.finish(HKL_EN_US)
+}
+
+/// Handles `USER32.dll!ActivateKeyboardLayout`.
+///
+/// `HKL ActivateKeyboardLayout(HKL hkl, UINT Flags)` returns the layout that
+/// was active before. With one layout installed, every request — a specific
+/// `HKL`, `HKL_NEXT` or `HKL_PREV` — leaves en-US active, and en-US is the
+/// previous one.
+pub fn handle_activate_keyboard_layout(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _hkl = ctx.engine.read_rcx()?;
+    ctx.finish(HKL_EN_US)
 }
 
 /// The one keyboard layout `GetKeyboardLayoutList` reports: `MAKELONG(0x0409,
@@ -1982,6 +1997,22 @@ pub fn handle_get_keyboard_layout_name_w(
     if buffer_va != 0 {
         super::write_guest_utf16_c_string(engine, buffer_va, KL_NAMELENGTH, "00000409")
             .context("failed to write GetKeyboardLayoutNameW buffer")?;
+    }
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!GetKeyboardLayoutNameA` — the ANSI spelling of
+/// [`handle_get_keyboard_layout_name_w`]; the name is plain hex digits.
+pub fn handle_get_keyboard_layout_name_a(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// `KL_NAMELENGTH` (winuser.h) — the buffer size the API requires.
+    const KL_NAMELENGTH: usize = 9;
+    let engine = &mut *ctx.engine;
+    let buffer_va = read_arg(engine, ArgReg::Rcx, "GetKeyboardLayoutNameA")?;
+    if buffer_va != 0 {
+        crate::guest_string::write_ansi_c_string(engine, buffer_va, KL_NAMELENGTH, "00000409")
+            .context("failed to write GetKeyboardLayoutNameA buffer")?;
     }
     ctx.finish(1)
 }

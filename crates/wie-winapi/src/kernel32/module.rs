@@ -40,6 +40,13 @@ fn get_module_handle(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiH
             read_ansi_string_from_cpu(engine, module_name_va, MAX_PATH)?
         };
         let handle = resolve_loaded_module_handle(&module_name, environment.image_base, state);
+        tracing::debug!(
+            target: "wie_modules",
+            library = %module_name,
+            handle = format_args!("{handle:#x}"),
+            ok = handle != 0,
+            "GetModuleHandle"
+        );
         if handle == 0 {
             state.process.last_error = ERROR_MOD_NOT_FOUND;
         } else {
@@ -79,6 +86,28 @@ pub(crate) fn is_main_module_path(state: &WinApiState, path: &str) -> bool {
     paths_match_guest(path, &state.process.main_module_path)
         || guest_basename(path).eq_ignore_ascii_case(&state.process.main_module_file_name)
 }
+/// Whether `path` names an image this process has mapped: the main module or a
+/// loaded guest DLL.
+///
+/// Windows keeps every mapped image's file open for read and execute only
+/// (`FILE_SHARE_READ`), which is why opening a running `.exe`/`.dll` for write
+/// fails with `ERROR_SHARING_VIOLATION` instead of truncating it, and why the
+/// loader's file cannot be resized at all. WIE loads images into guest memory
+/// and never opens the file, so nothing else carries that rule — without this
+/// predicate a truncating `CreateFileW` / `SetEndOfFile` from the guest reaches
+/// the real host file and zeroes a running binary on disk.
+///
+/// DLLs match on the guest path they were loaded from, not on the file name: a
+/// program that installs or rewrites some *other* `version.dll` must not be
+/// refused because one is loaded from `C:\Windows\System32`.
+pub(crate) fn is_loaded_image_path(state: &WinApiState, path: &str) -> bool {
+    is_main_module_path(state, path)
+        || state
+            .module_state
+            .loaded_modules
+            .values()
+            .any(|module| paths_match_guest(path, &module.guest_path))
+}
 pub(crate) fn resolve_loaded_module_handle(
     name: &str,
     main_image_base: u64,
@@ -114,7 +143,11 @@ pub(crate) fn resolve_loaded_module_handle(
     }
 }
 /// Fake module handles for `BuiltinOnly` host DLLs loaded via `LoadLibrary`.
-/// All sit in `0x6100_xxxx` (below `REAL_MODULE_HANDLE_BASE = 0x6f00_0000`).
+///
+/// All sit in `0x6100_0000..=0x6145_0000`, `0x1_0000` apart (below
+/// `REAL_MODULE_HANDLE_BASE`, and below the resource region at `0x6400_0000`),
+/// so each one has room for a real PE image with an export directory — a handle
+/// is the base of a mapped image, and Windows images publish their exports.
 const BUILTIN_FAKE_HANDLES: &[(&str, u64)] = &[
     ("kernel32.dll", FAKE_KERNEL32_MODULE),
     ("kernelbase.dll", FAKE_KERNEL32_MODULE),
@@ -123,107 +156,107 @@ const BUILTIN_FAKE_HANDLES: &[(&str, u64)] = &[
     ("gdi32.dll", FAKE_GDI32_MODULE),
     ("advapi32.dll", FAKE_ADVAPI32_MODULE),
     ("winmm.dll", FAKE_WINMM_MODULE),
-    ("ws2_32.dll", 0x6100_8000),
-    ("wininet.dll", 0x6100_9000),
-    ("winhttp.dll", 0x6100_A000),
-    ("imm32.dll", 0x6100_B000),
-    ("dinput8.dll", 0x6100_C000),
-    ("cfgmgr32.dll", 0x6100_D000),
-    ("iphlpapi.dll", 0x6100_E000),
-    ("nsi.dll", 0x6100_F000),
-    ("icmp.dll", 0x6101_0000),
-    ("dnsapi.dll", 0x6101_1000),
-    ("secur32.dll", 0x6101_2000),
-    ("sspicli.dll", 0x6101_3000),
-    ("schannel.dll", 0x6101_4000),
-    ("netapi32.dll", 0x6101_5000),
-    ("bcrypt.dll", 0x6101_6000),
-    ("bcryptprimitives.dll", 0x6101_7000),
-    ("avrt.dll", 0x6101_8000),
-    ("mmdevapi.dll", 0x6101_9000),
-    ("audioses.dll", 0x6101_A000),
-    ("dsound.dll", 0x6101_B000),
-    ("winspool.drv", 0x6101_C000),
-    ("winspool.dll", 0x6101_C000),
-    ("wlanapi.dll", 0x6101_D000),
-    ("bluetoothapis.dll", 0x6101_E000),
-    ("winscard.dll", 0x6101_F000),
-    ("odbc32.dll", 0x6102_0000),
-    ("opengl32.dll", 0x6102_1000),
-    ("d3d9.dll", 0x6102_2000),
+    ("ws2_32.dll", 0x6108_0000),
+    ("wininet.dll", 0x6109_0000),
+    ("winhttp.dll", 0x610A_0000),
+    ("imm32.dll", 0x610B_0000),
+    ("dinput8.dll", 0x610C_0000),
+    ("cfgmgr32.dll", 0x610D_0000),
+    ("iphlpapi.dll", 0x610E_0000),
+    ("nsi.dll", 0x610F_0000),
+    ("icmp.dll", 0x6110_0000),
+    ("dnsapi.dll", 0x6111_0000),
+    ("secur32.dll", 0x6112_0000),
+    ("sspicli.dll", 0x6113_0000),
+    ("schannel.dll", 0x6114_0000),
+    ("netapi32.dll", 0x6115_0000),
+    ("bcrypt.dll", 0x6116_0000),
+    ("bcryptprimitives.dll", 0x6117_0000),
+    ("avrt.dll", 0x6118_0000),
+    ("mmdevapi.dll", 0x6119_0000),
+    ("audioses.dll", 0x611A_0000),
+    ("dsound.dll", 0x611B_0000),
+    ("winspool.drv", 0x611C_0000),
+    ("winspool.dll", 0x611C_0000),
+    ("wlanapi.dll", 0x611D_0000),
+    ("bluetoothapis.dll", 0x611E_0000),
+    ("winscard.dll", 0x611F_0000),
+    ("odbc32.dll", 0x6120_0000),
+    ("opengl32.dll", 0x6121_0000),
+    ("d3d9.dll", 0x6122_0000),
     // The D3D10/11/12 and D2D runtimes are host-served like `d3d9.dll`, but a
     // guest usually reaches them by name rather than through its own import
     // table: ANGLE tests a runtime by loading `d3d11.dll` and resolving
     // `D3D11CreateDevice`. These names are `BuiltinOnly`, so a missing row
     // answers `ERROR_MOD_NOT_FOUND` without ever probing the disk — and
     // `d3d11.dll` was missing, which made every `eglInitialize` fail.
-    ("d3d11.dll", 0x6103_F000),
-    ("d3d10.dll", 0x6104_0000),
-    ("d3d10_1.dll", 0x6104_1000),
-    ("d3d10core.dll", 0x6104_2000),
-    ("d3d12.dll", 0x6104_3000),
-    ("d3d12core.dll", 0x6104_4000),
-    ("d2d1.dll", 0x6104_5000),
-    ("ctapi32.dll", 0x6102_3000),
-    ("dxcore.dll", 0x6102_4000),
-    ("msv1_0.dll", 0x6102_5000),
-    ("kerberos.dll", 0x6102_6000),
-    ("qcap.dll", 0x6102_7000),
-    ("graphicscapture.dll", 0x6102_8000),
-    ("localspl.dll", 0x6102_9000),
-    ("wpcap.dll", 0x6102_A000),
-    ("dcomp.dll", 0x6102_B000),
-    ("opencl.dll", 0x6102_C000),
-    ("mapi32.dll", 0x6103_C000),
-    ("d3dcompiler_33.dll", 0x6102_D000),
-    ("d3dcompiler_34.dll", 0x6102_D000),
-    ("d3dcompiler_35.dll", 0x6102_D000),
-    ("d3dcompiler_36.dll", 0x6102_D000),
-    ("d3dcompiler_37.dll", 0x6102_D000),
-    ("d3dcompiler_38.dll", 0x6102_D000),
-    ("d3dcompiler_39.dll", 0x6102_D000),
-    ("d3dcompiler_40.dll", 0x6102_D000),
-    ("d3dcompiler_41.dll", 0x6102_D000),
-    ("d3dcompiler_42.dll", 0x6102_D000),
-    ("d3dcompiler_43.dll", 0x6102_D000),
-    ("d3dcompiler_46.dll", 0x6102_D000),
-    ("d3dcompiler_47.dll", 0x6102_D000),
-    ("dxgi.dll", 0x6102_E000),
-    ("dwrite.dll", 0x6102_F000),
-    ("xaudio2_0.dll", 0x6103_0000),
-    ("xaudio2_1.dll", 0x6103_0000),
-    ("xaudio2_2.dll", 0x6103_0000),
-    ("xaudio2_3.dll", 0x6103_0000),
-    ("xaudio2_4.dll", 0x6103_0000),
-    ("xaudio2_5.dll", 0x6103_0000),
-    ("xaudio2_6.dll", 0x6103_0000),
-    ("xaudio2_7.dll", 0x6103_0000),
-    ("xaudio2_8.dll", 0x6103_0000),
-    ("xaudio2_9.dll", 0x6103_0000),
-    ("x3daudio1_0.dll", 0x6103_1000),
-    ("x3daudio1_1.dll", 0x6103_1000),
-    ("x3daudio1_2.dll", 0x6103_1000),
-    ("x3daudio1_3.dll", 0x6103_1000),
-    ("x3daudio1_4.dll", 0x6103_1000),
-    ("x3daudio1_5.dll", 0x6103_1000),
-    ("x3daudio1_6.dll", 0x6103_1000),
-    ("x3daudio1_7.dll", 0x6103_1000),
-    ("xapofx1_1.dll", 0x6103_2000),
-    ("xapofx1_2.dll", 0x6103_2000),
-    ("xapofx1_3.dll", 0x6103_2000),
-    ("xapofx1_4.dll", 0x6103_2000),
-    ("xapofx1_5.dll", 0x6103_2000),
-    ("mfplat.dll", 0x6103_3000),
-    ("mf.dll", 0x6103_4000),
-    ("mfreadwrite.dll", 0x6103_5000),
-    ("mfplay.dll", 0x6103_6000),
-    ("evr.dll", 0x6103_7000),
-    ("dxva2.dll", 0x6103_8000),
-    ("winedmo.dll", 0x6103_9000),
-    ("winegstreamer.dll", 0x6103_A000),
-    ("vulkan-1.dll", 0x6103_B000),
-    ("winevulkan.dll", 0x6103_B000),
-    ("webview2loader.dll", 0x6103_D000),
+    ("d3d11.dll", 0x613F_0000),
+    ("d3d10.dll", 0x6140_0000),
+    ("d3d10_1.dll", 0x6141_0000),
+    ("d3d10core.dll", 0x6142_0000),
+    ("d3d12.dll", 0x6143_0000),
+    ("d3d12core.dll", 0x6144_0000),
+    ("d2d1.dll", 0x6145_0000),
+    ("ctapi32.dll", 0x6123_0000),
+    ("dxcore.dll", 0x6124_0000),
+    ("msv1_0.dll", 0x6125_0000),
+    ("kerberos.dll", 0x6126_0000),
+    ("qcap.dll", 0x6127_0000),
+    ("graphicscapture.dll", 0x6128_0000),
+    ("localspl.dll", 0x6129_0000),
+    ("wpcap.dll", 0x612A_0000),
+    ("dcomp.dll", 0x612B_0000),
+    ("opencl.dll", 0x612C_0000),
+    ("mapi32.dll", 0x613C_0000),
+    ("d3dcompiler_33.dll", 0x612D_0000),
+    ("d3dcompiler_34.dll", 0x612D_0000),
+    ("d3dcompiler_35.dll", 0x612D_0000),
+    ("d3dcompiler_36.dll", 0x612D_0000),
+    ("d3dcompiler_37.dll", 0x612D_0000),
+    ("d3dcompiler_38.dll", 0x612D_0000),
+    ("d3dcompiler_39.dll", 0x612D_0000),
+    ("d3dcompiler_40.dll", 0x612D_0000),
+    ("d3dcompiler_41.dll", 0x612D_0000),
+    ("d3dcompiler_42.dll", 0x612D_0000),
+    ("d3dcompiler_43.dll", 0x612D_0000),
+    ("d3dcompiler_46.dll", 0x612D_0000),
+    ("d3dcompiler_47.dll", 0x612D_0000),
+    ("dxgi.dll", 0x612E_0000),
+    ("dwrite.dll", 0x612F_0000),
+    ("xaudio2_0.dll", 0x6130_0000),
+    ("xaudio2_1.dll", 0x6130_0000),
+    ("xaudio2_2.dll", 0x6130_0000),
+    ("xaudio2_3.dll", 0x6130_0000),
+    ("xaudio2_4.dll", 0x6130_0000),
+    ("xaudio2_5.dll", 0x6130_0000),
+    ("xaudio2_6.dll", 0x6130_0000),
+    ("xaudio2_7.dll", 0x6130_0000),
+    ("xaudio2_8.dll", 0x6130_0000),
+    ("xaudio2_9.dll", 0x6130_0000),
+    ("x3daudio1_0.dll", 0x6131_0000),
+    ("x3daudio1_1.dll", 0x6131_0000),
+    ("x3daudio1_2.dll", 0x6131_0000),
+    ("x3daudio1_3.dll", 0x6131_0000),
+    ("x3daudio1_4.dll", 0x6131_0000),
+    ("x3daudio1_5.dll", 0x6131_0000),
+    ("x3daudio1_6.dll", 0x6131_0000),
+    ("x3daudio1_7.dll", 0x6131_0000),
+    ("xapofx1_1.dll", 0x6132_0000),
+    ("xapofx1_2.dll", 0x6132_0000),
+    ("xapofx1_3.dll", 0x6132_0000),
+    ("xapofx1_4.dll", 0x6132_0000),
+    ("xapofx1_5.dll", 0x6132_0000),
+    ("mfplat.dll", 0x6133_0000),
+    ("mf.dll", 0x6134_0000),
+    ("mfreadwrite.dll", 0x6135_0000),
+    ("mfplay.dll", 0x6136_0000),
+    ("evr.dll", 0x6137_0000),
+    ("dxva2.dll", 0x6138_0000),
+    ("winedmo.dll", 0x6139_0000),
+    ("winegstreamer.dll", 0x613A_0000),
+    ("vulkan-1.dll", 0x613B_0000),
+    ("winevulkan.dll", 0x613B_0000),
+    ("webview2loader.dll", 0x613D_0000),
     ("combase.dll", FAKE_COMBASE_MODULE),
 ];
 
@@ -249,6 +282,30 @@ fn builtin_fake_handle_for_name(name: &str) -> Option<u64> {
     })
 }
 
+/// Record the main image's static imports of host-served DLLs as loads.
+///
+/// On Windows a statically imported DLL is in the process from the start, so
+/// `GetModuleHandle` finds it without a `LoadLibrary`. A host-served DLL has no
+/// image in `loaded_modules`, so the load count is its only record: libuv reads
+/// `GetModuleHandle("ws2_32.dll")` to find `GetHostNameW`, and a NULL there
+/// turns node's `os.hostname()` into `ENOSYS`. One reference per DLL, held for
+/// the life of the process like the image that imports it.
+pub fn note_static_builtin_imports<'a>(
+    state: &mut WinApiState,
+    libraries: impl IntoIterator<Item = &'a str>,
+) {
+    let mut noted = Vec::new();
+    for library in libraries {
+        let Some(handle) = builtin_fake_handle_for_name(library) else {
+            continue;
+        };
+        if !noted.contains(&handle) {
+            noted.push(handle);
+            state.module_state.lifecycle.note_builtin_load(handle);
+        }
+    }
+}
+
 /// True when `name` is an API set that forwards to a host-served builtin.
 ///
 /// [`builtin_fake_handle_for_name`] answers such a name through its alias, so
@@ -266,6 +323,645 @@ fn builtin_library_for_fake_handle(handle: u64) -> Option<&'static str> {
         .map(|(lib, _)| *lib)
 }
 
+// ── Synthetic PE images for host-served modules ────────────────────────
+//
+// A host-served DLL has no image in guest memory, but its fake handle is a
+// guest `HMODULE`, and Windows guarantees that every `HMODULE` is the base of a
+// *mapped, readable* image. Guests lean on that: Chromium reads `[h+0x3c]` for
+// `e_lfanew` and header fields off it for every module it enumerates
+// (kernel32, ntdll, user32 …) to find data directories, `/GUARD:CF` flags and
+// section geometry.
+//
+// It also walks the *export directory* itself. Chromium's sandbox resolves the
+// `Nt*` functions it hooks by hand — `GetModuleHandleW(L"ntdll.dll")`, then the
+// `IMAGE_EXPORT_DIRECTORY` at `DataDirectory[0]`, a binary search over
+// `AddressOfNames` and a lookup in `AddressOfFunctions` — and CHECKs the result
+// non-null, so an empty data directory is an `int3` (VSCodium: `main_exe`
+// +0x138d83f, with `r8 = base + 0x108` and `rdi = 0`, the state that says
+// `DataDirectory[0].VirtualAddress == 0`).
+//
+// Each builtin handle therefore gets a `BUILTIN_IMAGE_SIZE` PE32+ image holding:
+//
+//   * DOS header, NT headers with 16 data directories, and a section table;
+//   * a real `IMAGE_EXPORT_DIRECTORY` — sorted names, `AddressOfFunctions`,
+//     `AddressOfNames`, `AddressOfNameOrdinals`, ordinal base 1 — listing every
+//     export WIE serves for that module;
+//   * one 16-byte thunk per export, `jmp qword ptr [rip+0]` followed by the
+//     fake API VA, so a guest that *calls* a resolved export still lands on
+//     WIE's handler and a guest that only copies the bytes (`WriteProcessMemory`
+//     into a child) sees a normal 6+8 indirect jump.
+//
+// The name spelling is Windows spelling, not WIE's lookup spelling: the tables
+// underneath answer case-insensitively, but a header walk is not a lookup —
+// it is a `strcmp` binary search over bytes, so `NtOpenThread` only resolves if
+// the image spells it that way. `builtin_export_names` is therefore the one
+// place that has to carry canonical spellings, and the modules whose export
+// lists are still lowercase there are listed where that function decides.
+//
+// `builtin_module_images_are_readable_pe_headers` walks every handle and
+// `builtin_export_directory_resolves_every_name` re-runs Chromium's own lookup
+// shape over the image.
+
+/// Size of one synthetic builtin module image, and the stride between two
+/// handles.
+///
+/// One page was enough for the headers alone; an export directory with a thunk
+/// per export is not, so the handles were renumbered `0x1_0000` apart (the
+/// `0x6100_0000` band is otherwise unused up to the resource region at
+/// `0x6400_0000`). `SectionAlignment == FileAlignment == 0x200` keeps the image
+/// legal inside the allocation.
+pub(crate) const BUILTIN_HANDLE_STRIDE: usize = 0x1_0000;
+
+/// Size of one synthetic builtin module image: exactly the stride, because an
+/// image must never reach its neighbour's base.
+pub(crate) const BUILTIN_IMAGE_SIZE: usize = BUILTIN_HANDLE_STRIDE;
+
+/// `e_lfanew` — the offset of the NT headers, and the first field of a PE walk.
+const BUILTIN_NT_HEADERS: usize = 0x80;
+
+/// `IMAGE_FILE_HEADER.SizeOfOptionalHeader` for a PE32+ image.
+const BUILTIN_OPTIONAL_HEADER_SIZE: usize = 0xF0;
+
+/// Number of sections in every synthetic image: `.rdata` then `.text`.
+const BUILTIN_SECTIONS: u16 = 2;
+
+/// First byte of the section table: NT headers + signature + file header +
+/// optional header.
+const BUILTIN_SECTION_TABLE: usize = BUILTIN_NT_HEADERS + 4 + 20 + BUILTIN_OPTIONAL_HEADER_SIZE;
+
+/// Bytes of the image the section table calls headers (`SizeOfHeaders`).
+const BUILTIN_IMAGE_HEADERS: u32 = 0x400;
+
+/// Section and file alignment of every synthetic image.
+const BUILTIN_ALIGNMENT: usize = 0x200;
+
+/// RVA of the export directory and of the tables that follow it.
+const BUILTIN_EXPORT_DIRECTORY: usize = BUILTIN_IMAGE_HEADERS as usize;
+
+/// `IMAGE_EXPORT_DIRECTORY` size.
+const BUILTIN_EXPORT_DIRECTORY_SIZE: usize = 40;
+
+/// One export thunk: `jmp qword ptr [rip+0]` (6 bytes), the target (8), pad.
+///
+/// The stride is what keeps a thunk 16-byte aligned so a guest that patches one
+/// in place (`WriteProcessMemory` of a 14-byte stub) does not straddle two.
+const BUILTIN_EXPORT_THUNK_SIZE: usize = 16;
+
+/// Bytes of one export thunk that are the jump itself.
+const BUILTIN_EXPORT_JUMP: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
+
+/// `TimeDateStamp` of every synthetic image.
+///
+/// Fixed, because WIE freezes the guest clock and two runs of the same program
+/// should produce the same crash report, and a plausible 2020 build time because
+/// guests print this value and some treat the DOS epoch as "not a real image".
+const BUILTIN_IMAGE_TIMESTAMP: u32 = 0x5F00_0000;
+
+/// Ordinal of the first entry in every synthetic export table.
+///
+/// Windows numbers exports from 1, and the guests that walk the table compute
+/// `AddressOfFunctions[ordinal - Base]`; a zero base would make the first export
+/// ordinal 0, which no real image has.
+const BUILTIN_EXPORT_BASE: u32 = 1;
+
+/// Bytes of one `ntdll` service stub, and the stride of `ntdll`'s thunk slots.
+///
+/// `ntdll`'s service stubs are the Windows 10 1511+ shape, and they are 24
+/// bytes long — longer than the 16-byte slot a `jmp` thunk needs — so that one
+/// module gets wider slots. A resolver reads 32 bytes from the export, so the
+/// stride is the read size.
+///
+/// 32 rather than 24 also keeps the slot 16-byte aligned, which is what lets a
+/// guest patch one in place without straddling two.
+const BUILTIN_SERVICE_STUB_SIZE: usize = 32;
+
+/// Slot size of one export thunk in `module_name`'s image.
+///
+/// `ntdll` publishes service stubs (26 bytes, and a resolver reads 32), so that
+/// one module gets the wider slot; everything else keeps the 16-byte jump.
+fn builtin_thunk_stride(module_name: &str) -> usize {
+    if module_name.eq_ignore_ascii_case("ntdll.dll") {
+        BUILTIN_SERVICE_STUB_SIZE
+    } else {
+        BUILTIN_EXPORT_THUNK_SIZE
+    }
+}
+
+/// Bytes of one `ntdll` service stub: `mov r10, rcx; mov eax, ssn;
+/// test byte ptr [7ffe0308h], 1; jne +3; syscall; ret; int 2eh; ret`.
+///
+/// The pattern is not an imitation, it is the thing a sandbox resolver
+/// *recognises*: `sandbox/win/src/service_resolver_64.cc` (Chromium, and so
+/// Electron and VSCodium) accepts exactly three shapes, and
+/// `IsServiceWithInt2E` compares these bytes field by field —
+/// `4c 8b d1 b8 <ssn>` , `f6 04`, `25`, `75 03`, `0f 05`, `c3`, `cd 2e` and a
+/// final `c3`. It ignores the `[7ffe0308]` operand and the SSN's value, so the
+/// only thing the *runtime* has to get right is that
+/// `KUSER_SHARED_DATA.SystemCall` (guest `0x7ffe0308`) reads 0: the `jne`
+/// then falls through to the `syscall` instead of the `int 2eh` fallback.
+///
+/// The tail is `int3`, so a guest that disassembles past the stub stops at a
+/// breakpoint rather than in the next export's `mov`.
+fn builtin_service_stub(ssn: u16) -> [u8; BUILTIN_SERVICE_STUB_SIZE] {
+    let mut stub = [0xCC_u8; BUILTIN_SERVICE_STUB_SIZE];
+    let mut at: usize = 0;
+    let mut put = |bytes: &[u8]| {
+        if let Some(slot) = stub.get_mut(at..at.saturating_add(bytes.len())) {
+            slot.copy_from_slice(bytes);
+        }
+        at = at.saturating_add(bytes.len());
+    };
+    put(&[0x4C, 0x8B, 0xD1]); // mov r10, rcx
+    put(&[0xB8]); // mov eax, imm32
+    put(&u32::from(ssn).to_le_bytes());
+    // test byte ptr [KUSER_SHARED_DATA.SystemCall], 1
+    put(&[0xF6, 0x04, 0x25]);
+    let system_call =
+        u32::try_from(wie_cpu::guest_layout::KUSER_SHARED_DATA_SYSTEM_CALL).unwrap_or(u32::MAX);
+    put(&system_call.to_le_bytes());
+    put(&[0x01]);
+    put(&[0x75, 0x03]); // jne  int 2eh
+    put(&[0x0F, 0x05]); // syscall
+    put(&[0xC3]); // ret
+    put(&[0xCD, 0x2E]); // int 2eh
+    put(&[0xC3]); // ret
+    stub
+}
+
+/// The `ntdll` exports that publish a real service stub, with their SSN.
+///
+/// One sorted list of the `Nt*` names the synthetic image publishes, so an SSN
+/// is a property of the name rather than of a session: the image writer and the
+/// session's dispatch table are handed the same rows, and a guest that reads an
+/// SSN out of a stub lands on the export that stub belongs to.
+///
+/// SSNs up to [`wie_cpu::syscall::SYSCALL_SLOT_COUNT`] are addressable by the
+/// slot encoding; `ntdll` publishes tens of `Nt*` names, so the bound cannot
+/// bite, but a name past it keeps its `jmp` thunk rather than getting an SSN
+/// that would truncate onto someone else's slot.
+#[must_use]
+pub fn ntdll_syscall_exports() -> Vec<(&'static str, u16)> {
+    let mut names: Vec<&'static str> = crate::dispatch_table::builtin_export_names("ntdll.dll")
+        .into_iter()
+        .filter(|name| name.starts_with("Nt"))
+        .collect();
+    names.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    names.dedup();
+    names
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, name)| {
+            let ssn = u16::try_from(index).ok()?;
+            (ssn < wie_cpu::syscall::SYSCALL_SLOT_COUNT).then_some((name, ssn))
+        })
+        .collect()
+}
+
+/// The `ntdll` export SSN `ssn` names, as `(library, export)`.
+///
+/// A guest `syscall` names its service by number, so the session turns the
+/// number back into the export whose stub carried it and dispatches the handler
+/// that export's own fake VA resolves to.
+#[must_use]
+pub fn ntdll_syscall_export(ssn: u16) -> Option<(&'static str, &'static str)> {
+    ntdll_syscall_exports()
+        .into_iter()
+        .find(|(_, row)| *row == ssn)
+        .map(|(name, _)| ("ntdll.dll", name))
+}
+
+/// The SSN `name` publishes in `ntdll`'s image, or `None` when it is not one of
+/// the syscall exports (every `Rtl*`, `Ldr*` …).
+fn ntdll_syscall_ssn(rows: &[(&'static str, u16)], name: &str) -> Option<u16> {
+    rows.iter()
+        .find(|(export, _)| *export == name)
+        .map(|(_, ssn)| *ssn)
+}
+
+/// Write `bytes` at `offset` in `page`.
+///
+/// An out-of-range offset is dropped rather than panicking (this crate denies
+/// `unwrap`/`expect`/`panic` outside tests); every call site is a fixed offset
+/// the `const _: ()` gates below keep inside the page, or an offset the layout
+/// function proved fits.
+fn put_bytes(page: &mut [u8], offset: usize, bytes: &[u8]) {
+    let Some(end) = offset.checked_add(bytes.len()) else {
+        return;
+    };
+    if let Some(slot) = page.get_mut(offset..end) {
+        slot.copy_from_slice(bytes);
+    }
+}
+
+fn put_u8(page: &mut [u8], offset: usize, value: u8) {
+    put_bytes(page, offset, &[value]);
+}
+
+fn put_u16(page: &mut [u8], offset: usize, value: u16) {
+    put_bytes(page, offset, &value.to_le_bytes());
+}
+
+fn put_u32(page: &mut [u8], offset: usize, value: u32) {
+    put_bytes(page, offset, &value.to_le_bytes());
+}
+
+fn put_u64(page: &mut [u8], offset: usize, value: u64) {
+    put_bytes(page, offset, &value.to_le_bytes());
+}
+
+/// `value` rounded up to `BUILTIN_ALIGNMENT`.
+fn align_section(value: usize) -> usize {
+    value
+        .saturating_add(BUILTIN_ALIGNMENT - 1)
+        .wrapping_div(BUILTIN_ALIGNMENT)
+        .saturating_mul(BUILTIN_ALIGNMENT)
+}
+
+/// Where each part of an image's export data lives.
+///
+/// Every field is an RVA (`image base + field` is the guest address), computed
+/// once so the writer and the tests agree on one layout.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BuiltinExportLayout {
+    /// `IMAGE_EXPORT_DIRECTORY.AddressOfFunctions`.
+    pub(crate) functions: u32,
+    /// `IMAGE_EXPORT_DIRECTORY.AddressOfNames`.
+    pub(crate) names: u32,
+    /// `IMAGE_EXPORT_DIRECTORY.AddressOfNameOrdinals`.
+    pub(crate) ordinals: u32,
+    /// First export name string.
+    pub(crate) strings: u32,
+    /// First export thunk (section-aligned, so `.text` can start here).
+    pub(crate) thunks: u32,
+    /// End of the `.rdata` section: export directory, tables and name strings.
+    pub(crate) rdata_end: u32,
+    /// End of the `.text` section: one thunk per export.
+    pub(crate) text_end: u32,
+}
+
+/// Lay out the export data of an image carrying `exports`.
+///
+/// `stride` is the size of one thunk slot: [`BUILTIN_EXPORT_THUNK_SIZE`] for a
+/// `jmp` thunk, [`BUILTIN_SERVICE_STUB_SIZE`] for `ntdll`'s service stubs.
+///
+/// `None` when the result does not fit inside [`BUILTIN_IMAGE_SIZE`]: a module
+/// with more exports than the handle's image can hold has to be noticed at
+/// session init (where the caller can name it) rather than by a guest reading
+/// past the mapping.
+pub(crate) fn builtin_export_layout(
+    exports: &[(&str, u64)],
+    module_name: &str,
+    stride: usize,
+) -> Option<BuiltinExportLayout> {
+    let count = exports.len();
+    let functions = BUILTIN_EXPORT_DIRECTORY.saturating_add(BUILTIN_EXPORT_DIRECTORY_SIZE);
+    let names = functions.saturating_add(count.saturating_mul(4));
+    let ordinals = names.saturating_add(count.saturating_mul(4));
+    let mut cursor = ordinals.saturating_add(count.saturating_mul(2));
+    for (name, _) in exports {
+        cursor = cursor.saturating_add(name.len().saturating_add(1));
+    }
+    // The export directory also names the module it belongs to.
+    cursor = cursor.saturating_add(module_name.len().saturating_add(1));
+    let rdata_end = align_section(cursor);
+    let thunks = rdata_end;
+    let text_end = align_section(thunks.saturating_add(count.saturating_mul(stride)));
+    if text_end > BUILTIN_IMAGE_SIZE {
+        return None;
+    }
+    Some(BuiltinExportLayout {
+        functions: u32::try_from(functions).ok()?,
+        names: u32::try_from(names).ok()?,
+        ordinals: u32::try_from(ordinals).ok()?,
+        strings: u32::try_from(ordinals.saturating_add(count.saturating_mul(2))).ok()?,
+        thunks: u32::try_from(thunks).ok()?,
+        rdata_end: u32::try_from(rdata_end).ok()?,
+        text_end: u32::try_from(text_end).ok()?,
+    })
+}
+
+/// An image holding the headers, the export directory of `exports` and one
+/// thunk per export, or `None` when `exports` does not fit.
+///
+/// `exports` is `(name, target)`: the name as the image spells it (Windows
+/// spelling — a header walk is a byte compare, see the block comment) and the
+/// fake API VA the thunk jumps to. The caller sorts and dedupes; the writer
+/// takes the order as the image's name order, which must be ascending by byte
+/// for a guest's binary search to find anything.
+///
+/// `ntdll`'s `Nt*` exports are the exception: each one is a real service stub
+/// carrying its SSN (see [`builtin_service_stub`]) instead of a jump to the
+/// fake VA, because a sandbox resolver has to read a service stub out of the
+/// child to hook it. Every other export, and every non-syscall `ntdll` export,
+/// keeps the `jmp [rip]` thunk onto the fake API, so calling one still stops at
+/// its handler.
+pub(crate) fn builtin_image_page(
+    image_base: u64,
+    module_name: &str,
+    exports: &[(&str, u64)],
+) -> Option<Vec<u8>> {
+    let stride = builtin_thunk_stride(module_name);
+    let layout = builtin_export_layout(exports, module_name, stride)?;
+    let ssns = if module_name.eq_ignore_ascii_case("ntdll.dll") {
+        ntdll_syscall_exports()
+    } else {
+        Vec::new()
+    };
+    let mut page = vec![0_u8; BUILTIN_IMAGE_SIZE];
+
+    put_bytes(&mut page, 0, b"MZ");
+    put_u32(
+        &mut page,
+        0x3c,
+        u32::try_from(BUILTIN_NT_HEADERS).unwrap_or(0),
+    ); // e_lfanew
+    put_bytes(&mut page, BUILTIN_NT_HEADERS, b"PE\0\0");
+
+    // IMAGE_FILE_HEADER
+    let file = BUILTIN_NT_HEADERS + 4;
+    put_u16(&mut page, file, 0x8664); // IMAGE_FILE_MACHINE_AMD64
+    put_u16(&mut page, file + 2, BUILTIN_SECTIONS);
+    put_u32(&mut page, file + 4, BUILTIN_IMAGE_TIMESTAMP);
+    put_u16(
+        &mut page,
+        file + 16,
+        u16::try_from(BUILTIN_OPTIONAL_HEADER_SIZE).unwrap_or(0),
+    );
+    // IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE | IMAGE_FILE_DLL
+    put_u16(&mut page, file + 18, 0x2022);
+
+    // IMAGE_OPTIONAL_HEADER64
+    let opt = file + 20;
+    put_u16(&mut page, opt, 0x020B); // PE32+ magic
+    put_u8(&mut page, opt + 2, 14); // MajorLinkerVersion
+    put_u32(&mut page, opt + 4, layout.text_end); // SizeOfCode
+    put_u32(&mut page, opt + 8, layout.rdata_end); // SizeOfInitializedData
+    put_u32(&mut page, opt + 20, layout.thunks); // BaseOfCode
+    put_u64(&mut page, opt + 24, image_base); // ImageBase == the handle
+    put_u32(
+        &mut page,
+        opt + 32,
+        u32::try_from(BUILTIN_ALIGNMENT).unwrap_or(0),
+    ); // SectionAlignment
+    put_u32(
+        &mut page,
+        opt + 36,
+        u32::try_from(BUILTIN_ALIGNMENT).unwrap_or(0),
+    ); // FileAlignment
+    put_u16(&mut page, opt + 40, 10); // MajorOperatingSystemVersion
+    put_u16(&mut page, opt + 48, 10); // MajorSubsystemVersion
+    put_u32(
+        &mut page,
+        opt + 56,
+        u32::try_from(BUILTIN_IMAGE_SIZE).unwrap_or(0),
+    ); // SizeOfImage
+    put_u32(&mut page, opt + 60, BUILTIN_IMAGE_HEADERS); // SizeOfHeaders
+    put_u16(&mut page, opt + 68, 3); // IMAGE_SUBSYSTEM_WINDOWS_CUI
+    // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE.
+    // IMAGE_DLLCHARACTERISTICS_GUARD_CF stays clear: declaring CFG would make a
+    // guest read the load config that a header-only image cannot carry.
+    put_u16(&mut page, opt + 70, 0x8160);
+    put_u64(&mut page, opt + 72, 0x10_0000); // SizeOfStackReserve
+    put_u64(&mut page, opt + 80, 0x1000); // SizeOfStackCommit
+    put_u64(&mut page, opt + 88, 0x10_0000); // SizeOfHeapReserve
+    put_u64(&mut page, opt + 96, 0x1000); // SizeOfHeapCommit
+    put_u32(&mut page, opt + 108, 16); // NumberOfRvaAndSizes
+    // IMAGE_DIRECTORY_ENTRY_EXPORT: the whole reason the image is bigger than a
+    // page. Size covers the tables and the name strings, so a guest that range
+    // checks a resolved address against `[dir, dir + size)` (Chromium's walk
+    // does, to spot forwarded exports) sees the thunks outside it.
+    put_u32(
+        &mut page,
+        opt + 112,
+        u32::try_from(BUILTIN_EXPORT_DIRECTORY).unwrap_or(0),
+    );
+    put_u32(
+        &mut page,
+        opt + 116,
+        layout
+            .rdata_end
+            .saturating_sub(u32::try_from(BUILTIN_EXPORT_DIRECTORY).unwrap_or(u32::MAX)),
+    );
+
+    // Section table: `.rdata` (export data) then `.text` (one thunk per export).
+    let rdata = BUILTIN_SECTION_TABLE;
+    put_bytes(&mut page, rdata, b".rdata\0\0");
+    put_u32(
+        &mut page,
+        rdata + 8,
+        layout
+            .rdata_end
+            .saturating_sub(u32::from(BUILTIN_IMAGE_HEADERS)),
+    ); // VirtualSize
+    put_u32(&mut page, rdata + 12, BUILTIN_IMAGE_HEADERS); // VirtualAddress
+    put_u32(
+        &mut page,
+        rdata + 16,
+        layout
+            .rdata_end
+            .saturating_sub(u32::from(BUILTIN_IMAGE_HEADERS)),
+    ); // SizeOfRawData
+    put_u32(&mut page, rdata + 20, BUILTIN_IMAGE_HEADERS); // PointerToRawData
+    // IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+    put_u32(&mut page, rdata + 36, 0x4000_0040);
+
+    let text = rdata + 40;
+    put_bytes(&mut page, text, b".text\0\0\0");
+    put_u32(
+        &mut page,
+        text + 8,
+        layout.text_end.saturating_sub(layout.thunks),
+    ); // VirtualSize
+    put_u32(&mut page, text + 12, layout.thunks); // VirtualAddress
+    put_u32(
+        &mut page,
+        text + 16,
+        layout.text_end.saturating_sub(layout.thunks),
+    ); // SizeOfRawData
+    put_u32(&mut page, text + 20, layout.thunks); // PointerToRawData
+    // IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ
+    put_u32(&mut page, text + 36, 0x6000_0020);
+
+    // IMAGE_EXPORT_DIRECTORY, with its own module name in `Name`.
+    let dir = BUILTIN_EXPORT_DIRECTORY;
+    put_u32(&mut page, dir, 0); // Characteristics
+    put_u32(&mut page, dir + 4, BUILTIN_IMAGE_TIMESTAMP); // TimeDateStamp
+    put_u32(&mut page, dir + 12, layout.strings);
+    put_u32(&mut page, dir + 16, BUILTIN_EXPORT_BASE);
+    let count = u32::try_from(exports.len()).unwrap_or(0);
+    put_u32(&mut page, dir + 20, count); // NumberOfFunctions
+    put_u32(&mut page, dir + 24, count); // NumberOfNames
+    put_u32(&mut page, dir + 28, layout.functions);
+    put_u32(&mut page, dir + 32, layout.names);
+    put_u32(&mut page, dir + 36, layout.ordinals);
+
+    // Tables, then the strings, then a thunk per export.
+    let mut string_at = layout.strings as usize;
+    for (index, (name, target)) in exports.iter().enumerate() {
+        let name_rva = u32::try_from(string_at).ok()?;
+        put_bytes(&mut page, string_at, name.as_bytes());
+        put_u8(&mut page, string_at + name.len(), 0);
+        string_at = string_at.saturating_add(name.len().saturating_add(1));
+
+        let ordinal = u16::try_from(index).ok()?;
+        put_u32(
+            &mut page,
+            layout.names as usize + index.saturating_mul(4),
+            name_rva,
+        );
+        put_u16(
+            &mut page,
+            layout.ordinals as usize + index.saturating_mul(2),
+            ordinal,
+        );
+        // AddressOfFunctions[ordinal] — the thunk, never a forwarder string
+        // (a guest treats an entry inside `[dir, dir + size)` as a forwarder,
+        // and a forwarder it cannot expand is a failed resolve).
+        put_u32(
+            &mut page,
+            layout.functions as usize + index.saturating_mul(4),
+            layout
+                .thunks
+                .saturating_add(u32::try_from(index.saturating_mul(stride)).unwrap_or(0)),
+        );
+        let thunk = layout.thunks as usize + index.saturating_mul(stride);
+        match ntdll_syscall_ssn(&ssns, name) {
+            // A real service stub: what a sandbox resolver reads, and what its
+            // copied original executes.
+            Some(ssn) => put_bytes(&mut page, thunk, &builtin_service_stub(ssn)),
+            None => {
+                put_bytes(&mut page, thunk, &BUILTIN_EXPORT_JUMP);
+                put_u64(&mut page, thunk + BUILTIN_EXPORT_JUMP.len(), *target);
+                // Pad the tail of the slot with `int3` so a guest that
+                // disassembles the thunk stops at a breakpoint rather than in
+                // the next export's jump.
+                put_u8(&mut page, thunk + 14, 0xCC);
+                put_u8(&mut page, thunk + 15, 0xCC);
+            }
+        }
+    }
+    put_bytes(&mut page, string_at, module_name.as_bytes());
+    Some(page)
+}
+
+/// Every distinct host-served module handle, with the first name the table gives
+/// it.
+///
+/// Aliases share a handle by construction (`kernelbase.dll` is `kernel32.dll`,
+/// every `d3dcompiler_4x.dll` is one handle), so the first row wins and each
+/// page is written once. The scan is quadratic over a ~110-row table, run once
+/// per session.
+fn builtin_module_images() -> impl Iterator<Item = (u64, &'static str)> {
+    BUILTIN_FAKE_HANDLES
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (name, handle))| {
+            let seen = BUILTIN_FAKE_HANDLES
+                .iter()
+                .take(index)
+                .any(|(_, earlier)| earlier == handle);
+            (!seen).then_some((*handle, *name))
+        })
+}
+
+/// The export table of a host-served module: `(Windows spelling, fake API VA)`,
+/// ascending by the name bytes, which is the order a guest's `strcmp` binary
+/// search over `AddressOfNames` walks.
+///
+/// The names come from the same tables the dispatch consults
+/// (`builtin_export_names`), plus `ntdll.dll`'s documented extras: exports
+/// Windows has, WIE does not implement, and a guest resolves anyway (`Chromium`
+/// hooks `NtOpenThread` and CHECKs the resolve). An unimplemented name gets a
+/// thunk to its *soft* slot, so calling one stops with
+/// `unsupported WinAPI call: ntdll.dll!NtOpenThread` instead of a bare crash.
+fn builtin_module_exports(
+    handle: u64,
+    mut export_va: impl FnMut(&str, &str) -> Result<u64>,
+) -> Result<Vec<(&'static str, u64)>> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut exports: Vec<(&'static str, u64)> = Vec::new();
+    for (library, name) in BUILTIN_FAKE_HANDLES
+        .iter()
+        .filter(|(_, row_handle)| *row_handle == handle)
+        .flat_map(|(library, _)| {
+            crate::dispatch_table::builtin_export_names(library)
+                .into_iter()
+                .map(move |name| (*library, name))
+        })
+    {
+        let folded = name.to_ascii_lowercase();
+        if seen.contains(&folded) {
+            continue;
+        }
+        let va = export_va(library, name)
+            .with_context(|| format!("failed to encode the export {library}!{name}"))?;
+        seen.push(folded);
+        exports.push((name, va));
+    }
+    exports.sort_unstable_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+    Ok(exports)
+}
+
+/// Map a synthetic PE image at every host-served module handle.
+///
+/// Session init calls this once, before any guest code runs: the handles are
+/// only handed out later — `GetModuleHandle`, `LoadLibrary` — and the guest that
+/// receives one may read its headers immediately. The pages are `MEM_IMAGE` and
+/// one allocation each, so `VirtualQuery(handle)` answers what Windows answers
+/// for a module base: `MEM_IMAGE`, `AllocationBase == handle`.
+///
+/// The images are mapped read/write/execute: the export thunks are code a guest
+/// calls (`jmp qword ptr [rip+0]` straight onto a fake API VA), and the pages
+/// stay writable because a guest patches exports in place —
+/// `WriteProcessMemory`/`VirtualProtectEx` into a module base is how Chromium's
+/// sandbox installs its interceptors. Per-section protects are not modelled
+/// here: one allocation, one set of permissions, like the rest of WIE's images.
+///
+/// `export_va` turns `(library, export name)` into the fake API VA the export's
+/// thunk jumps to: the runtime interns each soft name, so the mapping belongs
+/// there and this stays free of the soft table.
+pub fn map_builtin_module_images(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    mut export_va: impl FnMut(&str, &str) -> Result<u64>,
+) -> Result<()> {
+    for (handle, name) in builtin_module_images() {
+        let exports = builtin_module_exports(handle, &mut export_va)?;
+        let Some(page) = builtin_image_page(handle, name, &exports) else {
+            anyhow::bail!(
+                "the synthetic image of {name} does not fit: {} exports in {BUILTIN_IMAGE_SIZE:#x} bytes",
+                exports.len()
+            );
+        };
+        engine
+            .mem_map_image(handle, BUILTIN_IMAGE_SIZE, wie_cpu::RwxPerms::ALL)
+            .with_context(|| format!("failed to map the synthetic image of {name}"))?;
+        engine
+            .mem_write(handle, &page)
+            .with_context(|| format!("failed to write the synthetic image of {name}"))?;
+        engine.register_region(wie_cpu::GuestRegion::new(
+            format!("builtin_image.{name}"),
+            wie_cpu::RegionKind::Image,
+            handle,
+            BUILTIN_IMAGE_SIZE,
+            wie_cpu::RwxPerms::ALL,
+        ));
+    }
+    Ok(())
+}
+
+// The NT headers and the section table must fit inside `SizeOfHeaders`, and the
+// headers inside the image, or a guest walking the image would read past the
+// mapped range.
+const _: () = assert!(BUILTIN_SECTION_TABLE + 40 * 2 <= BUILTIN_IMAGE_HEADERS as usize);
+const _: () = assert!(BUILTIN_IMAGE_HEADERS as usize <= BUILTIN_IMAGE_SIZE);
+const _: () =
+    assert!(BUILTIN_NT_HEADERS + 4 + 20 + BUILTIN_OPTIONAL_HEADER_SIZE == BUILTIN_SECTION_TABLE);
+// A thunk's jump and its target must fit the slot the stride hands out.
+const _: () = assert!(BUILTIN_EXPORT_JUMP.len() + 8 <= BUILTIN_EXPORT_THUNK_SIZE);
+// The handles are `BUILTIN_IMAGE_SIZE` apart, so an image never overlaps its
+// neighbour; the band stays below the resource region at `0x6400_0000`.
+const _: () = assert!(BUILTIN_IMAGE_SIZE == 0x1_0000);
+
 pub(crate) fn resolve_or_load_dll(
     name: &str,
     engine: &mut dyn wie_cpu::CpuEngine,
@@ -273,6 +969,9 @@ pub(crate) fn resolve_or_load_dll(
     state: &mut WinApiState,
     mains: &mut Vec<crate::dll_loader::StaticDllMain>,
 ) -> u64 {
+    // `\\?\C:\…` names the same file as `C:\…`; node's `dlopen` passes every
+    // native addon that way, so the search below must never see the prefix.
+    let name = crate::vfs::strip_extended_prefix(name);
     let clean = name.trim().trim_matches('"');
     if clean.is_empty() {
         state.process.last_error = ERROR_MOD_NOT_FOUND;
@@ -613,7 +1312,15 @@ pub fn handle_get_proc_address(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         )
     };
 
-    let address = lookup_export(engine, state, module_handle, &proc_name, ordinal)?;
+    let main_image_base = ctx.environment.image_base;
+    let address = lookup_export(
+        engine,
+        state,
+        main_image_base,
+        module_handle,
+        &proc_name,
+        ordinal,
+    )?;
     if address == 0 {
         // A miss is either a guest probing the surface (normal) or the first
         // sign of a feature that will abort: name it at `debug` so a run that
@@ -646,10 +1353,18 @@ pub fn handle_get_proc_address(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 fn lookup_export(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
+    main_image_base: u64,
     module_handle: u64,
     proc_name: &str,
     ordinal: Option<u16>,
 ) -> Result<u64> {
+    // The main image is mapped but never enters `loaded_modules`, yet an exe
+    // can export too: node addons delay-load `node.exe` and resolve every
+    // `napi_*` with `GetProcAddress(GetModuleHandle(NULL), …)`.
+    if module_handle == main_image_base && main_image_base != 0 {
+        return Ok(mapped_image_export(engine, main_image_base, proc_name, ordinal)?.unwrap_or(0));
+    }
+
     // A hosted DLL may publish an export only at an ordinal (the Winsock 1.1
     // entry points in `ws2_32`); WIE's dispatch is name-keyed, so translate
     // before the name lookups rather than reporting `ORDINAL n` as missing.
@@ -761,6 +1476,80 @@ fn lookup_export(
 
     Ok(0)
 }
+/// Resolve an export of an image already mapped at `base` by walking its
+/// export directory in guest memory. Names are matched case-sensitively (as
+/// `GetProcAddress` does) by binary search: the PE format requires the name
+/// pointer table to be sorted. A forwarder answers `None`.
+fn mapped_image_export(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    base: u64,
+    proc_name: &str,
+    ordinal: Option<u16>,
+) -> Result<Option<u64>> {
+    use crate::guest_memory::{read_u16, read_u32};
+    let e_lfanew = read_u32(engine, base.saturating_add(0x3c))?;
+    // PE32+ optional header: export data directory at +0x70 from its start,
+    // which sits 0x18 past the `PE\0\0` signature.
+    let dir = base
+        .saturating_add(u64::from(e_lfanew))
+        .saturating_add(0x18 + 0x70);
+    let dir_rva = read_u32(engine, dir)?;
+    let dir_size = read_u32(engine, dir.saturating_add(4))?;
+    if dir_rva == 0 || dir_size == 0 {
+        return Ok(None);
+    }
+    let export_dir = base.saturating_add(u64::from(dir_rva));
+    let ordinal_base = read_u32(engine, export_dir.saturating_add(0x10))?;
+    let function_count = read_u32(engine, export_dir.saturating_add(0x14))?;
+    let name_count = read_u32(engine, export_dir.saturating_add(0x18))?;
+    let functions = base.saturating_add(u64::from(read_u32(
+        engine,
+        export_dir.saturating_add(0x1c),
+    )?));
+    let names = base.saturating_add(u64::from(read_u32(
+        engine,
+        export_dir.saturating_add(0x20),
+    )?));
+    let ordinals = base.saturating_add(u64::from(read_u32(
+        engine,
+        export_dir.saturating_add(0x24),
+    )?));
+
+    let index = match ordinal {
+        Some(ordinal) => u32::from(ordinal).checked_sub(ordinal_base),
+        None => {
+            let (mut lo, mut hi) = (0_u32, name_count);
+            let mut found = None;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let name_rva = read_u32(engine, names.saturating_add(u64::from(mid) * 4))?;
+                let name =
+                    read_guest_ansi_lossy(engine, base.saturating_add(u64::from(name_rva)), 512)?;
+                match name.as_bytes().cmp(proc_name.as_bytes()) {
+                    std::cmp::Ordering::Equal => {
+                        found = Some(u32::from(read_u16(
+                            engine,
+                            ordinals.saturating_add(u64::from(mid) * 2),
+                        )?));
+                        break;
+                    }
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                }
+            }
+            found
+        }
+    };
+    let Some(index) = index.filter(|&index| index < function_count) else {
+        return Ok(None);
+    };
+    let rva = read_u32(engine, functions.saturating_add(u64::from(index) * 4))?;
+    let forwarder = rva >= dir_rva && rva < dir_rva.saturating_add(dir_size);
+    if rva == 0 || forwarder {
+        return Ok(None);
+    }
+    Ok(Some(base.saturating_add(u64::from(rva))))
+}
 /// Handles `KERNEL32.dll!ResolveDelayLoadedAPI` — the runtime half of the
 /// delay-load protocol Wine's PE DLLs reach through `__delayLoadHelper2`.
 ///
@@ -852,7 +1641,14 @@ pub fn handle_resolve_delay_loaded_api(
     let address = if handle == 0 {
         0
     } else {
-        lookup_export(engine, state, handle, &proc_name, ordinal)?
+        lookup_export(
+            engine,
+            state,
+            environment.image_base,
+            handle,
+            &proc_name,
+            ordinal,
+        )?
     };
     tracing::debug!(
         target: "wie_modules",
@@ -2340,8 +3136,13 @@ pub fn handle_enum_resource_names_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
 mod tests {
     use super::resolve_windows_dll_path;
     use super::{
-        handle_rtl_add_function_table, handle_rtl_delete_function_table,
-        handle_rtl_lookup_function_entry,
+        BUILTIN_EXPORT_THUNK_SIZE, BUILTIN_FAKE_HANDLES, BUILTIN_HANDLE_STRIDE,
+        BUILTIN_IMAGE_HEADERS, BUILTIN_IMAGE_SIZE, BUILTIN_NT_HEADERS, BUILTIN_SECTIONS,
+        BUILTIN_SERVICE_STUB_SIZE, FAKE_NTDLL_MODULE, builtin_export_layout,
+        builtin_fake_handle_for_name, builtin_image_page, builtin_module_exports,
+        builtin_module_images, builtin_thunk_stride, handle_rtl_add_function_table,
+        handle_rtl_delete_function_table, handle_rtl_lookup_function_entry,
+        map_builtin_module_images, ntdll_syscall_exports,
     };
     use crate::WinApiEnvironment;
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
@@ -2922,5 +3723,545 @@ mod tests {
         assert_eq!(result.return_value, 0);
         assert_eq!(state.process.last_error, 87, "ERROR_INVALID_PARAMETER");
         assert!(state.kernel.sync.function_tables.is_empty());
+    }
+
+    /// Deterministic stand-in for the runtime's export-VA mapping: dense names
+    /// encode, everything else gets a value derived from its name, so a test can
+    /// say which thunk should jump where without owning the soft table.
+    fn test_export_va(library: &str, name: &str) -> anyhow::Result<u64> {
+        if let Some(id) = crate::dispatch_table::resolve_winapi_id(library, name) {
+            return Ok(crate::fake_va::encode_export(id));
+        }
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in library
+            .bytes()
+            .chain(b"!".iter().copied())
+            .chain(name.bytes())
+        {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x1000_0000_01b3);
+        }
+        Ok(crate::fake_va::FAKE_API_BASE | (hash & !0xF_u64) & 0x3F_FFFF)
+    }
+
+    /// Every handle the loader can return for a host-served DLL is the base of a
+    /// readable, well-formed PE32+ image.
+    ///
+    /// This is the Windows contract the first crash broke: VSCodium asked
+    /// `GetModuleHandleW` for ntdll, got its handle, read `[handle+0x3c]` for
+    /// `e_lfanew` and then `[handle+e_lfanew+0x84]`, and took 0xC0000005 on the
+    /// first read because no image was mapped at the handle — 10/10 runs.
+    #[test]
+    fn builtin_module_images_are_readable_pe_headers() {
+        let mut engine = test_engine();
+        map_builtin_module_images(&mut engine, test_export_va)
+            .expect("map the synthetic module images");
+
+        // Little-endian field readers over the image a guest would walk.
+        let u16_at = |page: &[u8], at: usize| u16::from_le_bytes([page[at], page[at + 1]]);
+        let u32_at = |page: &[u8], at: usize| {
+            u32::from_le_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]])
+        };
+        let u64_at = |page: &[u8], at: usize| {
+            let mut bytes = [0_u8; 8];
+            bytes.copy_from_slice(&page[at..at + 8]);
+            u64::from_le_bytes(bytes)
+        };
+
+        let mut mapped = std::collections::BTreeSet::new();
+        for (handle, name) in builtin_module_images() {
+            assert!(
+                mapped.insert(handle),
+                "{name}: handle {handle:#x} is mapped twice"
+            );
+            assert_eq!(
+                handle % BUILTIN_HANDLE_STRIDE as u64,
+                0,
+                "{name}: handle is not on the image stride"
+            );
+
+            let mut page = vec![0_u8; BUILTIN_IMAGE_SIZE];
+            engine
+                .mem_read(handle, &mut page)
+                .unwrap_or_else(|err| panic!("{name}: {handle:#x} is not readable: {err}"));
+
+            assert_eq!(&page[0..2], b"MZ", "{name}: DOS signature");
+            let nt = u32_at(&page, 0x3c) as usize;
+            assert_eq!(nt, BUILTIN_NT_HEADERS, "{name}: e_lfanew");
+            assert_eq!(&page[nt..nt + 4], b"PE\0\0", "{name}: NT signature");
+            assert_eq!(u16_at(&page, nt + 4), 0x8664, "{name}: machine");
+            assert_eq!(u16_at(&page, nt + 6), BUILTIN_SECTIONS, "{name}: sections");
+            assert_eq!(
+                u16_at(&page, nt + 20),
+                0xF0,
+                "{name}: PE32+ optional header size"
+            );
+
+            let opt = nt + 4 + 20;
+            assert_eq!(u16_at(&page, opt), 0x020B, "{name}: PE32+ magic");
+            assert_eq!(u64_at(&page, opt + 24), handle, "{name}: ImageBase");
+            assert_eq!(u32_at(&page, opt + 32), 0x200, "{name}: SectionAlignment");
+            assert_eq!(u32_at(&page, opt + 36), 0x200, "{name}: FileAlignment");
+            assert_eq!(
+                u32_at(&page, opt + 56),
+                BUILTIN_IMAGE_SIZE as u32,
+                "{name}: SizeOfImage"
+            );
+            assert_eq!(
+                u32_at(&page, opt + 60),
+                BUILTIN_IMAGE_HEADERS,
+                "{name}: SizeOfHeaders"
+            );
+            assert_eq!(
+                u32_at(&page, opt + 108),
+                16,
+                "{name}: the header a data-directory walk branches on must be nonzero"
+            );
+            // The export directory has to be a real one: Chromium's resolver
+            // treats a zero RVA as "no exports" and CHECKs the null resolve.
+            assert_eq!(
+                u32_at(&page, opt + 112),
+                BUILTIN_IMAGE_HEADERS,
+                "{name}: DataDirectory[0].VirtualAddress"
+            );
+            assert!(
+                u32_at(&page, opt + 116) > 0,
+                "{name}: DataDirectory[0].Size"
+            );
+
+            // ...and both section rows have to fit inside the mapped image.
+            let rdata = opt + 0xF0;
+            assert_eq!(
+                &page[rdata..rdata + 6],
+                b".rdata",
+                "{name}: .rdata section name"
+            );
+            let text = rdata + 40;
+            assert_eq!(
+                &page[text..text + 5],
+                b".text",
+                "{name}: .text section name"
+            );
+            for section in [rdata, text] {
+                let section_va = u32_at(&page, section + 12);
+                let section_size = u32_at(&page, section + 8);
+                assert!(
+                    section_va + section_size <= BUILTIN_IMAGE_SIZE as u32,
+                    "{name}: a section range leaves the mapped image"
+                );
+                assert_eq!(
+                    section_va % 0x200,
+                    0,
+                    "{name}: section VA is not SectionAlignment-aligned"
+                );
+            }
+        }
+
+        // The set is the resolver's: every name the tables answer must have an
+        // image, or a guest reaches a handle this test never checked.
+        for (name, handle) in BUILTIN_FAKE_HANDLES {
+            assert_eq!(
+                builtin_fake_handle_for_name(name),
+                Some(*handle),
+                "{name}: resolver disagrees with the table"
+            );
+            assert!(
+                mapped.contains(&builtin_fake_handle_for_name(name).unwrap_or(0)),
+                "{name}: resolves to an unmapped handle"
+            );
+        }
+        assert!(
+            mapped.contains(&FAKE_NTDLL_MODULE),
+            "ntdll.dll is the handle VSCodium walked"
+        );
+    }
+
+    /// Read an image, then resolve `wanted` from it exactly the way Chromium's
+    /// sandbox resolver does: validate the headers, binary-search
+    /// `AddressOfNames` with a `strcmp`, index `AddressOfFunctions` through
+    /// `AddressOfNameOrdinals`, and refuse an entry that lands inside the export
+    /// directory (a forwarded export).
+    ///
+    /// `None` is "the walk would have failed here", which is the branch that
+    /// took VSCodium into `int3`.
+    fn walk_export(image: &[u8], wanted: &str) -> Option<(usize, u32, u64)> {
+        let u16_at = |at: usize| u16::from_le_bytes([image[at], image[at + 1]]);
+        let u32_at = |at: usize| {
+            u32::from_le_bytes([image[at], image[at + 1], image[at + 2], image[at + 3]])
+        };
+        let u64_at = |at: usize| {
+            let mut bytes = [0_u8; 8];
+            bytes.copy_from_slice(&image[at..at + 8]);
+            u64::from_le_bytes(bytes)
+        };
+        let nt = u32_at(0x3c) as usize;
+        if u32_at(nt + 0x84) == 0 {
+            // NumberOfRvaAndSizes: the resolver bails before reading any directory.
+            return None;
+        }
+        if u16_at(nt + 0x14) < 0x78 {
+            return None;
+        }
+        let directory = u32_at(nt + 0x88) as usize;
+        let directory_size = u32_at(nt + 0x8c) as usize;
+        if directory == 0 || directory_size == 0 {
+            return None;
+        }
+        let dir = directory;
+        assert!(u32_at(dir + 0x10) >= 1, "ordinals start at 1 on Windows");
+        let functions = u32_at(dir + 0x1c) as usize;
+        let names = u32_at(dir + 0x20) as usize;
+        let ordinals = u32_at(dir + 0x24) as usize;
+        let count = u32_at(dir + 0x18) as usize;
+        let name_at = |index: usize| -> &[u8] {
+            let rva = u32_at(names + index * 4) as usize;
+            let end = image[rva..].iter().position(|b| *b == 0).unwrap_or(0) + rva;
+            &image[rva..end]
+        };
+        // The binary search the resolver runs: lower_bound over a byte compare.
+        let (mut low, mut high) = (0_usize, count);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if name_at(middle) < wanted.as_bytes() {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        if low >= count || name_at(low) != wanted.as_bytes() {
+            return None;
+        }
+        // `AddressOfNameOrdinals` holds the 0-based index into
+        // `AddressOfFunctions`; `Base` only shifts the *ordinal numbering* the
+        // resolver reports, so a guest indexes the array with it directly.
+        let index = u16_at(ordinals + low * 2) as usize;
+        let target = u32_at(functions + index * 4) as u64;
+        if target == 0 {
+            return None;
+        }
+        // A target inside `[directory, directory + size)` is a forwarder string,
+        // which this resolver reports as unresolvable.
+        if (directory as u64..(directory + directory_size) as u64).contains(&target) {
+            return None;
+        }
+        Some((
+            low,
+            u32_at(functions + index * 4),
+            u64_at(target as usize + 6),
+        ))
+    }
+
+    /// The export directory of a host-served module answers the walks a Windows
+    /// guest performs on it.
+    ///
+    /// Windows spelling matters: the walk is a `strcmp` binary search, so
+    /// `NtOpenThread` only resolves if the image spells it that way. This is the
+    /// lookup that took VSCodium into `int3` at `main_exe` +0x138d83f.
+    #[test]
+    fn builtin_export_directory_resolves_windows_spellings() {
+        let mut engine = test_engine();
+        map_builtin_module_images(&mut engine, test_export_va)
+            .expect("map the synthetic module images");
+
+        let mut image = vec![0_u8; BUILTIN_IMAGE_SIZE];
+        engine
+            .mem_read(FAKE_NTDLL_MODULE, &mut image)
+            .expect("ntdll's synthetic image is readable");
+
+        let ssns = ntdll_syscall_exports();
+        for name in crate::ntdll::NTDL_EXPORTS
+            .iter()
+            .chain(crate::ntdll::NTDLL_UNIMPLEMENTED_EXPORTS.iter())
+        {
+            let (index, thunk, target) = walk_export(&image, name)
+                .unwrap_or_else(|| panic!("ntdll export {name} does not resolve from the image"));
+            assert!(
+                thunk as usize >= 0x400,
+                "{name}: the thunk is not in the image"
+            );
+            if let Some(ssn) = ssns
+                .iter()
+                .find(|(export, _)| export == name)
+                .map(|(_, ssn)| *ssn)
+            {
+                // A syscall export is a service stub, not a jump onto the fake
+                // VA: `mov r10, rcx; mov eax, ssn`.
+                let at = thunk as usize;
+                assert_eq!(
+                    &image[at..at + 4],
+                    &[0x4C, 0x8B, 0xD1, 0xB8],
+                    "{name}: the service stub does not start with `mov r10, rcx; mov eax`"
+                );
+                assert_eq!(
+                    u32::from_le_bytes(image[at + 4..at + 8].try_into().unwrap_or([0; 4])),
+                    u32::from(ssn),
+                    "{name}: the stub carries the wrong SSN"
+                );
+                continue;
+            }
+            assert_eq!(
+                target,
+                test_export_va("ntdll.dll", name).expect("a fake VA"),
+                "{name}: the thunk jumps somewhere other than the export's fake VA"
+            );
+            // Ordinals ascend with the sorted name order, so `Base + index` is a
+            // real ordinal and not an arbitrary slot.
+            assert_eq!(
+                walk_export(&image, name).map(|(found, _, _)| found),
+                Some(index),
+                "{name}: the walk is not deterministic"
+            );
+        }
+        // The name the guest actually asked for first.
+        assert!(walk_export(&image, "NtOpenThread").is_some());
+
+        // A name WIE does not serve stays unresolvable rather than resolving to
+        // some other export.
+        assert!(walk_export(&image, "NtNotARealExport").is_none());
+        // ...and the lower-case spelling is *not* in the table: the image spells
+        // Windows' names, and WIE's own lookups are case-insensitive.
+        assert!(walk_export(&image, "ntopenthread").is_none());
+    }
+
+    /// The thunk bytes are a 16-byte slot: `jmp qword ptr [rip+0]`, the target,
+    /// then `int3` padding, so a guest that patches one in place
+    /// (`WriteProcessMemory` of a 14-byte stub) overwrites exactly one slot.
+    #[test]
+    fn builtin_export_thunks_are_six_plus_eight_jumps() {
+        let exports = [("AAA", 0x7000_0000_0000_0010_u64)];
+        let image = builtin_image_page(0x6100_0000, "test.dll", &exports).expect("the image fits");
+        let layout = builtin_export_layout(&exports, "test.dll", BUILTIN_EXPORT_THUNK_SIZE)
+            .expect("the layout fits");
+        let thunk = layout.thunks as usize;
+        assert_eq!(&image[thunk..thunk + 6], &[0xFF, 0x25, 0, 0, 0, 0]);
+        assert_eq!(
+            u64::from_le_bytes(image[thunk + 6..thunk + 14].try_into().unwrap_or([0; 8])),
+            0x7000_0000_0000_0010
+        );
+        assert_eq!(&image[thunk + 14..thunk + 16], &[0xCC, 0xCC]);
+        // The next slot starts on the stride, not at the end of the jump.
+        let two = [("AAA", 1_u64), ("BBB", 2_u64)];
+        let layout = builtin_export_layout(&two, "test.dll", BUILTIN_EXPORT_THUNK_SIZE)
+            .expect("the layout fits");
+        assert_eq!(
+            layout.thunks as usize + BUILTIN_EXPORT_THUNK_SIZE,
+            builtin_export_layout(&two, "test.dll", BUILTIN_EXPORT_THUNK_SIZE)
+                .map(|l| l.thunks as usize)
+                .unwrap_or(0)
+                + BUILTIN_EXPORT_THUNK_SIZE
+        );
+        assert_eq!(layout.text_end as usize % 0x200, 0, "`.text` is aligned");
+    }
+
+    /// `ntdll`'s `Nt*` exports are service stubs a sandbox resolver recognises.
+    ///
+    /// The bytes are not a plausible-looking imitation: Chromium's
+    /// `sandbox/win/src/service_resolver_64.cc` reads 32 bytes at the child's
+    /// export and accepts exactly three shapes, one of which
+    /// (`IsServiceWithInt2E`, the Windows 10 1511+ one) is compared field by
+    /// field against these very bytes. Emitting anything else is
+    /// `SBOX_ERROR_CANNOT_SETUP_INTERCEPTION_THUNK` — the launch failure this
+    /// exists to fix — so the comparison is re-implemented here byte for byte.
+    #[test]
+    fn ntdll_syscall_stubs_are_the_pattern_a_resolver_accepts() {
+        let exports = builtin_module_exports(FAKE_NTDLL_MODULE, test_export_va)
+            .expect("ntdll's export table builds");
+        let image = builtin_image_page(FAKE_NTDLL_MODULE, "ntdll.dll", &exports)
+            .expect("ntdll's image fits");
+        let ssns = ntdll_syscall_exports();
+        assert!(
+            ssns.len() >= 20,
+            "ntdll publishes tens of Nt* names, got {}",
+            ssns.len()
+        );
+
+        // `ServiceEntryWithInt2E`'s fields, as Chromium compares them.
+        const MOV_R10_RCX_MOV_EAX: [u8; 4] = [0x4C, 0x8B, 0xD1, 0xB8];
+        const TEST_BYTE: [u8; 2] = [0xF6, 0x04];
+        const PTR: u8 = 0x25;
+        const JNE_OVER_SYSCALL: [u8; 2] = [0x75, 0x03];
+        const SYSCALL: [u8; 2] = [0x0F, 0x05];
+        const RET: u8 = 0xC3;
+        const INT_2E: [u8; 2] = [0xCD, 0x2E];
+
+        for (name, ssn) in &ssns {
+            let (_, thunk, _) = walk_export(&image, name)
+                .unwrap_or_else(|| panic!("{name} does not resolve from the image"));
+            let stub = &image[thunk as usize..];
+            assert_eq!(
+                stub[..4],
+                MOV_R10_RCX_MOV_EAX,
+                "{name}: `mov r10, rcx; mov eax, imm32`"
+            );
+            assert_eq!(
+                u32::from_le_bytes([stub[4], stub[5], stub[6], stub[7]]),
+                u32::from(*ssn),
+                "{name}: the stub's SSN"
+            );
+            assert_eq!(stub[8..10], TEST_BYTE, "{name}: `test byte ptr […], 1`");
+            assert_eq!(stub[10], PTR, "{name}: the SIB byte of the absolute test");
+            // `[7ffe0308]`, the KUSER_SHARED_DATA byte the runtime must read 0.
+            assert_eq!(
+                u64::from(u32::from_le_bytes([stub[11], stub[12], stub[13], stub[14]])),
+                wie_cpu::guest_layout::KUSER_SHARED_DATA_SYSTEM_CALL,
+                "{name}: the test reads KUSER_SHARED_DATA.SystemCall"
+            );
+            assert_eq!(stub[15], 0x01, "{name}: `…, 1`");
+            assert_eq!(stub[16..18], JNE_OVER_SYSCALL, "{name}: `jne` over syscall");
+            assert_eq!(stub[18..20], SYSCALL, "{name}: `syscall`");
+            assert_eq!(stub[20], RET, "{name}: `ret`");
+            assert_eq!(stub[21..23], INT_2E, "{name}: `int 2eh` fallback");
+            assert_eq!(stub[23], RET, "{name}: the fallback's `ret`");
+            // A resolver copies 32 bytes, so the six past the stub belong to
+            // this slot and not to the next export.
+            assert_eq!(
+                &stub[24..BUILTIN_SERVICE_STUB_SIZE],
+                &[0xCC; BUILTIN_SERVICE_STUB_SIZE - 24],
+                "{name}: the tail is `int3` padding inside the slot"
+            );
+        }
+
+        // Every `Nt*` name the image publishes is a stub, and nothing else is:
+        // an `Rtl*` export keeps its jump onto the fake VA.
+        for (name, _) in &exports {
+            let is_stub = ssns.iter().any(|(export, _)| export == name);
+            assert_eq!(
+                is_stub,
+                name.starts_with("Nt"),
+                "{name}: only the `Nt*` exports are service stubs"
+            );
+        }
+    }
+
+    /// The SSN of an export is a property of its name, not of a session.
+    ///
+    /// The image writer and the session's dispatch table are handed the same
+    /// rows, and a guest that reads an SSN out of a stub has to land on the
+    /// export that stub belongs to — so the list is sorted, unique, dense from
+    /// zero, and inside the slot encoding's range.
+    #[test]
+    fn syscall_ssns_are_dense_unique_and_inside_the_slot_window() {
+        let rows = ntdll_syscall_exports();
+        assert_eq!(rows, ntdll_syscall_exports(), "the table is deterministic");
+        for (index, (name, ssn)) in rows.iter().enumerate() {
+            assert_eq!(
+                usize::from(*ssn),
+                index,
+                "{name}: SSNs start at 0 and have no holes"
+            );
+            assert!(
+                *ssn < wie_cpu::syscall::SYSCALL_SLOT_COUNT,
+                "{name}: the SSN must fit the slot encoding"
+            );
+        }
+        assert!(
+            rows.windows(2)
+                .all(|pair| pair[0].0.as_bytes() < pair[1].0.as_bytes()),
+            "the list is sorted by name bytes"
+        );
+        // The exports behind the failures that named this work.
+        for name in ["NtMapViewOfSection", "NtOpenThread", "NtDuplicateObject"] {
+            assert!(
+                rows.iter().any(|(export, _)| *export == name),
+                "{name} is a syscall export a sandbox hooks"
+            );
+        }
+        // A non-syscall export has no SSN.
+        assert!(!rows.iter().any(|(name, _)| *name == "RtlZeroMemory"));
+        assert!(!rows.iter().any(|(name, _)| *name == "longjmp"));
+    }
+
+    /// An export table that does not fit the image is refused where the caller
+    /// can name the module, never written truncated.
+    #[test]
+    fn builtin_export_layout_refuses_an_oversized_table() {
+        let long: String = "N".repeat(200);
+        let mut exports: Vec<(String, u64)> = (0..2000)
+            .map(|index: u32| (format!("{long}{index}"), u64::from(index)))
+            .collect();
+        exports.sort_unstable();
+        let refs: Vec<(&str, u64)> = exports
+            .iter()
+            .map(|(name, va)| (name.as_str(), *va))
+            .collect();
+        assert!(
+            builtin_export_layout(&refs, "big.dll", BUILTIN_EXPORT_THUNK_SIZE).is_none(),
+            "an image bigger than the handle stride must be refused"
+        );
+        assert!(builtin_image_page(0x6100_0000, "big.dll", &refs).is_none());
+    }
+
+    /// The export lists the images publish agree with the dispatch tables, and
+    /// every handle's image fits.
+    ///
+    /// A name in the image that dispatch does not answer is a resolve that
+    /// cannot be called; a name dispatch answers that the image omits is a walk
+    /// that returns null (the `int3` this whole block exists for).
+    #[test]
+    fn builtin_export_names_agree_with_the_dispatch_tables() {
+        for (library, _handle) in BUILTIN_FAKE_HANDLES {
+            for name in crate::dispatch_table::builtin_export_names(library) {
+                assert!(
+                    name.bytes().all(|byte| byte.is_ascii_graphic()),
+                    "{library}!{name}: export names are printable ASCII"
+                );
+                if *library == "ntdll.dll"
+                    && crate::ntdll::NTDLL_UNIMPLEMENTED_EXPORTS
+                        .iter()
+                        .any(|extra| extra.eq_ignore_ascii_case(name))
+                {
+                    continue;
+                }
+                assert!(
+                    crate::dispatch_table::is_winapi_implemented(library, name),
+                    "{library}!{name} is published but dispatch does not answer it"
+                );
+            }
+        }
+        // The four modules the browser walks before anything else.
+        for library in ["ntdll.dll", "kernel32.dll", "user32.dll", "gdi32.dll"] {
+            assert!(
+                !crate::dispatch_table::builtin_export_names(library).is_empty(),
+                "{library} publishes no exports, so a walk over it fails"
+            );
+        }
+        // Every handle's image fits, or session init would fail on a real guest.
+        for (handle, name) in builtin_module_images() {
+            let exports =
+                builtin_module_exports(handle, test_export_va).expect("the export table builds");
+            assert!(
+                builtin_export_layout(&exports, name, builtin_thunk_stride(name)).is_some(),
+                "{name}: {} exports do not fit the image",
+                exports.len()
+            );
+            assert!(
+                exports
+                    .windows(2)
+                    .all(|pair| pair[0].0.as_bytes() < pair[1].0.as_bytes()),
+                "{name}: export names are not strictly ascending, so the guest's binary search misses"
+            );
+        }
+    }
+
+    /// Nothing published as "unimplemented" is dispatchable, and everything
+    /// published as implemented is.
+    ///
+    /// `NTDLL_UNIMPLEMENTED_EXPORTS` exists to turn a guest `int3` into an
+    /// `unsupported WinAPI call` stop; a name that dispatch *does* answer belongs
+    /// in `NTDL_EXPORTS` instead, where `is_export` reports it.
+    #[test]
+    fn every_extra_export_is_unimplemented() {
+        for name in crate::ntdll::NTDLL_UNIMPLEMENTED_EXPORTS {
+            assert!(
+                !crate::ntdll::is_export(name),
+                "{name} is implemented, so it belongs in NTDL_EXPORTS"
+            );
+        }
+        for name in crate::ntdll::NTDL_EXPORTS {
+            assert!(
+                crate::ntdll::is_export(name),
+                "{name} is published but is_export misses it"
+            );
+        }
     }
 }

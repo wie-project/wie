@@ -706,6 +706,29 @@ impl super::RuntimeSession {
             )
             .context("failed to map fake API memory")?;
 
+        // `KUSER_SHARED_DATA`, the read-only page Windows maps at the same
+        // address in every process. `ntdll`'s service stubs test
+        // `SystemCall` (`0x7ffe0308`) to choose between `syscall` and the
+        // `int 2eh` fallback, and WIE answers the `syscall`: the page is mapped
+        // zeroed, so that byte reads 0. Guests also read the clock and the
+        // processor features from here; zero is the honest value for an
+        // emulator whose guest clock is fixed.
+        engine
+            .mem_map(
+                wie_cpu::guest_layout::KUSER_SHARED_DATA_BASE,
+                wie_cpu::guest_layout::KUSER_SHARED_DATA_SIZE,
+                wie_cpu::RwxPerms::READ,
+            )
+            .context("failed to map KUSER_SHARED_DATA")?;
+        engine.register_region(wie_cpu::GuestRegion::new(
+            "kuser_shared_data",
+            wie_cpu::RegionKind::Other,
+            wie_cpu::guest_layout::KUSER_SHARED_DATA_BASE,
+            wie_cpu::guest_layout::KUSER_SHARED_DATA_SIZE,
+            wie_cpu::RwxPerms::READ,
+        ));
+        t_phase = phase("kuser-shared-data", t_phase);
+
         let fake_api_size_u64 =
             u64::try_from(layout.fake_api.size).context("fake API size does not fit u64")?;
         let fake_api_end = layout
@@ -1107,6 +1130,26 @@ impl super::RuntimeSession {
             .context("failed to map fake resource memory")?;
         t_phase = phase("resource-map", t_phase);
 
+        // Every host-served DLL's fake `HMODULE` has to be the base of a
+        // readable PE image: Windows guarantees it for every module handle, and
+        // Chromium reads the headers of each module it enumerates (e_lfanew,
+        // data directories, DllCharacteristics). Mapped before the guest runs,
+        // because a handle is handed out later and walked immediately.
+        // Every export a synthetic image publishes needs the fake API VA its
+        // thunk jumps to: a dense name encodes statically, everything else is
+        // interned in the soft table, so a guest that *calls* a resolved export
+        // lands on the same stop an import would.
+        let mut export_va = |library: &str, name: &str| -> anyhow::Result<u64> {
+            if let Some(id) = wie_winapi::port::resolve_winapi_id(library, name) {
+                return Ok(wie_winapi::port::encode_export(id));
+            }
+            let (va, _entry) = soft_apis.intern(library, name, 0)?;
+            Ok(va)
+        };
+        wie_winapi::kernel32::module::map_builtin_module_images(engine.as_mut(), &mut export_va)
+            .context("failed to map the synthetic images of host-served modules")?;
+        t_phase = phase("builtin-module-images", t_phase);
+
         // Register named layout and PE section ranges.
         register_layout_regions(
             engine.as_mut(),
@@ -1141,6 +1184,12 @@ impl super::RuntimeSession {
         // passes `dwStackSize == 0` gets, exactly as on Windows — read here,
         // once, while the image is in hand.
         winapi_state.set_default_stack_size(identity.size_of_stack_reserve);
+        // The host-served DLLs the image imports are in the process from the
+        // start, so `GetModuleHandle` must find them without a `LoadLibrary`.
+        wie_winapi::port::note_static_builtin_imports(
+            &mut winapi_state,
+            iat_entries.iter().map(|entry| &*entry.library),
+        );
         // The state owns the process-wide stop request (the exit raises it); the
         // engines poll it to leave guest code at their interrupt checkpoint.
         engine.install_stop_signal(winapi_state.stop_signal());

@@ -1109,7 +1109,6 @@ mod tests {
                 main_module_path: String::new(),
                 main_module_host_dir: None,
                 error_mode: 0,
-                suspended_threads: ahash::HashMap::default(),
                 environment: Vec::new(),
                 main_module_dialogs: Vec::new(),
                 main_module_menus: Vec::new(),

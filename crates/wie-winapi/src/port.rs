@@ -204,9 +204,9 @@ pub use crate::state::{
 pub use crate::state::pthread_return_trampoline_va;
 pub use crate::sync_obj::{
     INFINITE, KernelHandle, KernelObject, MultiWaitRequest, PendingSpawn, ProcessObject,
-    SrwWaitersHandle, ThreadObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitTarget,
-    release_srw_exclusive_fast, release_srw_shared_fast, try_acquire_srw_exclusive_fast,
-    try_acquire_srw_shared_fast, wait_multiple, wait_multiple_step,
+    SrwWaitersHandle, StartGate, ThreadObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    WaitTarget, release_srw_exclusive_fast, release_srw_shared_fast,
+    try_acquire_srw_exclusive_fast, try_acquire_srw_shared_fast, wait_multiple, wait_multiple_step,
 };
 pub use crate::thread::{
     GuestThread, PRIMARY_THREAD_ID, ThreadState, bind_current_tid, session_primary_tid,
@@ -284,7 +284,8 @@ pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tic
 pub use crate::kernel32::complete_init_once;
 pub use crate::kernel32::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
 pub use crate::kernel32::{
-    mount_host_file, open_guest_path, resolve_cs_queue, resolve_wait_target,
+    mount_host_file, note_static_builtin_imports, open_guest_path, resolve_cs_queue,
+    resolve_wait_target,
 };
 pub use crate::pthread::{PtPark, WakeQueue, take_park};
 pub use crate::seh::guest_backtrace;
@@ -307,6 +308,11 @@ pub use crate::vfs::{
 };
 pub use crate::winmm::{DueTimer, DueTimerKind, WOM_DONE, WaveOutCallbackKind};
 pub use crate::xproc::{self, Duplicable};
+// Cross-process memory: the operation description and the one function the
+// runtime runs against a peer session's memory. Everything caller-side (the
+// out-parameters, the buffer, the last error) stays in `wie-winapi`, so the
+// runtime only has to resolve a pid to a `GuestMemory` and answer the slot.
+pub use crate::xproc_mem::{self, RemoteMemoryOp};
 
 // ── §8 PE loading internals ────────────────────────────────────────────────
 //
@@ -434,9 +440,30 @@ impl<'a> Scheduler<'a> {
         self.inner.register_process(pid)
     }
 
+    /// Register a `CREATE_SUSPENDED` child's kernel object, sharing `gate` with
+    /// its primary-thread object: `TerminateProcess` on this handle has to be
+    /// able to end the wait `ResumeThread` releases.
+    pub fn register_suspended_process(
+        &mut self,
+        pid: u32,
+        gate: std::sync::Arc<StartGate>,
+    ) -> (u64, std::sync::Arc<ProcessObject>) {
+        self.inner.register_process_with_gate(pid, gate)
+    }
+
     /// Register the kernel thread object for a child process's main thread.
     pub fn register_detached_thread(&mut self, tid: u32) -> (u64, std::sync::Arc<ThreadObject>) {
         self.inner.register_detached_thread(tid)
+    }
+
+    /// Register the kernel thread object for a `CREATE_SUSPENDED` child's main
+    /// thread, on the gate its process object shares.
+    pub fn register_suspended_detached_thread(
+        &mut self,
+        tid: u32,
+        gate: std::sync::Arc<StartGate>,
+    ) -> (u64, std::sync::Arc<ThreadObject>) {
+        self.inner.register_detached_thread_with_gate(tid, gate)
     }
 
     /// Forget a child process's pid → handle entry.

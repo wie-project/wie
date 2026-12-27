@@ -9,6 +9,7 @@ mod decl;
 pub use decl::{WinApiId, dispatch_winapi_id};
 
 mod names;
+pub(crate) use names::builtin_export_names;
 pub use names::{
     DllLoadPolicy, builtin_export_library, dll_load_policy, is_hybrid_user_mode_library,
     is_winapi_implemented, is_winapi_library, parse_dll_overrides, prefers_native_dll,

@@ -296,6 +296,16 @@ impl CpuEngine for IcedCpu {
         lock_rd(&self.mem).virtual_query(addr)
     }
 
+    fn map_shared(
+        &mut self,
+        pages: &std::sync::Arc<crate::SharedPages>,
+        offset: u64,
+        len: usize,
+        protect: u32,
+    ) -> Result<u64, CpuError> {
+        lock_wr(&self.mem).map_shared(pages, offset, len, protect)
+    }
+
     fn mem_map_image(
         &mut self,
         address: u64,

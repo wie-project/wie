@@ -227,15 +227,14 @@ run_suite() {
     "mojo_child.exe" "mojo_child_fs.exe"
     # Cross-process DuplicateHandle child half, driven by xproc_dup_fs.
     "xproc_dup_child_fs.exe"
+    # Cross-process memory child half, driven by xproc_mem_fs.
+    "xproc_mem_child_fs.exe"
+    # `CREATE_SUSPENDED` child half: created suspended, set up through
+    # `VirtualAllocEx`/`WriteProcessMemory`, then resumed (or killed) by
+    # suspended_spawn_fs.
+    "suspended_spawn_child_fs.exe"
     # Live-shared-section child half, driven by xproc_share_fs.
     "xproc_share_child_fs.exe"
-    # Live shared memory across processes: FAILS today by design (exit 12/43).
-    # `MapViewOfFile` copies a section into per-session guest memory, so two
-    # sessions never see each other's live writes — which is why Chromium's ipcz
-    # `NodeLinkMemory` blocks go silent and the GPU child kills itself after its
-    # 15 s Ping timeout. Run it by name once section views are shared pages:
-    # `run-micro-suite.sh exe xproc_share_fs`.
-    "xproc_share_fs.exe"
     # Instruction-gap targets: forms the backends do not run yet, each check
     # printing its line. Run one by name (`run-micro-suite.sh exe cpu_rare_x87`);
     # drop its entry here once it exits 0.
@@ -367,6 +366,33 @@ run_suite() {
         local xproc_rc=$?
         rm -rf "$XPROC_ROOT"
         return "$xproc_rc"
+        ;;
+      xproc_mem_fs.exe)
+        # Cross-process memory: the child half must sit in the same bottle at
+        # drive_c's root, because the spawn path is a compile-time
+        # `C:\\xproc_mem_child_fs.exe`. The parent allocates a page in the child
+        # and writes into it; the child proves the bytes are in ITS address
+        # space and writes the answer the parent reads back.
+        MEM_ROOT="$(mktemp -d)"
+        mkdir -p "$MEM_ROOT/drive_c"
+        cp "$OUT/xproc_mem_child_fs.exe" "$MEM_ROOT/drive_c/xproc_mem_child_fs.exe"
+        run_bottle_n2 "$exe" "$MEM_ROOT" </dev/null
+        local mem_rc=$?
+        rm -rf "$MEM_ROOT"
+        return "$mem_rc"
+        ;;
+      suspended_spawn_fs.exe)
+        # `CREATE_SUSPENDED`: the child half sits at drive_c's root because the
+        # spawn path is a compile-time `C:\suspended_spawn_child_fs.exe`. It
+        # writes `C:\spawn_sentinel.txt` as its first action, which is how the
+        # parent proves a killed suspended child never ran.
+        SPAWN_ROOT="$(mktemp -d)"
+        mkdir -p "$SPAWN_ROOT/drive_c"
+        cp "$OUT/suspended_spawn_child_fs.exe" "$SPAWN_ROOT/drive_c/suspended_spawn_child_fs.exe"
+        run_bottle_n2 "$exe" "$SPAWN_ROOT" </dev/null
+        local spawn_rc=$?
+        rm -rf "$SPAWN_ROOT"
+        return "$spawn_rc"
         ;;
       xproc_share_fs.exe)
         # Live shared memory: both sides hold their view of one anonymous
@@ -612,6 +638,30 @@ run_suite() {
       local xproc_rc=$?
       rm -rf "$xproc_root"
       return "$xproc_rc"
+    fi
+
+    if [[ "${ONLY_EXE}" == "xproc_mem_fs" ]]; then
+      local mem_root
+      make -C "$ROOT/micro-exes" xproc_mem >/dev/null
+      mem_root="$(mktemp -d)"
+      mkdir -p "$mem_root/drive_c"
+      cp "$OUT/xproc_mem_child_fs.exe" "$mem_root/drive_c/xproc_mem_child_fs.exe"
+      run_one "$target" --root "$mem_root" "${args[@]+"${args[@]}"}"
+      local mem_rc=$?
+      rm -rf "$mem_root"
+      return "$mem_rc"
+    fi
+
+    if [[ "${ONLY_EXE}" == "suspended_spawn_fs" ]]; then
+      local spawn_root
+      make -C "$ROOT/micro-exes" suspended_spawn >/dev/null
+      spawn_root="$(mktemp -d)"
+      mkdir -p "$spawn_root/drive_c"
+      cp "$OUT/suspended_spawn_child_fs.exe" "$spawn_root/drive_c/suspended_spawn_child_fs.exe"
+      run_one "$target" --root "$spawn_root" "${args[@]+"${args[@]}"}"
+      local spawn_rc=$?
+      rm -rf "$spawn_root"
+      return "$spawn_rc"
     fi
 
     if [[ "${ONLY_EXE}" == "xproc_share_fs" ]]; then

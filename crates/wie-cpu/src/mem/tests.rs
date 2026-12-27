@@ -578,6 +578,176 @@ fn phase7_large_reserve_demand_zero_survives() {
     }
 }
 
+// --- the browser cage shape (measured against VSCodium under WIE) ------------
+//
+// A Chromium/V8 cage is one `VirtualAlloc(hint, size, MEM_RESERVE,
+// PAGE_NOACCESS)` with `size` of 8, 16 or 32 GiB at a 16 GiB-aligned hint, and
+// everything inside it committed page by page afterwards. The guest treats a
+// refusal as its own out-of-memory condition (`RaiseException(0xE0000008)`), so
+// a reservation that fails here surfaces as a browser abort with no fault of
+// ours to look at. These tests pin the shape.
+
+/// One cage reservation: 32 GiB is the largest size the browser asks for.
+const CAGE_RESERVE_SIZE: usize = 0x8_0000_0000;
+/// Cage hint alignment (V8 and PartitionAlloc both align their pools to 16 GiB).
+const CAGE_ALIGN: u64 = 0x4_0000_0000;
+/// A hint far above every default region, so the test owns the window.
+const CAGE_HINT: u64 = 0x4000_0000_0000;
+
+#[test]
+fn cage_reserve_32gib_noaccess_honours_aligned_hint() {
+    let mut mem = GuestMemory::new();
+    let base = mem
+        .virtual_alloc(
+            CAGE_HINT,
+            CAGE_RESERVE_SIZE,
+            MEM_RESERVE,
+            protect::PAGE_NOACCESS,
+        )
+        .expect("32 GiB PAGE_NOACCESS reservation at an aligned hint");
+    assert_eq!(base, CAGE_HINT, "an aligned hint is the answer, not a move");
+    assert!(base.is_multiple_of(CAGE_ALIGN));
+
+    // The whole span is one Reserved region that belongs to this allocation.
+    for probe in [
+        base,
+        base + 0x1000,
+        base + (CAGE_RESERVE_SIZE as u64) / 2,
+        base + (CAGE_RESERVE_SIZE as u64) - 0x1000,
+    ] {
+        let mbi = mem.virtual_query(probe);
+        assert_eq!(mbi.state, MEM_RESERVE, "state at {probe:#x}");
+        assert_eq!(mbi.allocation_base, base, "allocation base at {probe:#x}");
+        assert_eq!(mbi.region_size, CAGE_RESERVE_SIZE as u64);
+    }
+
+    // Reserved and never touched: no page of the span is host-backed yet, so
+    // the reservation costs address space and not memory.
+    for probe in [base, base + (CAGE_RESERVE_SIZE as u64) / 2] {
+        assert!(
+            mem.page_host(probe).is_none(),
+            "reserved page {probe:#x} must not be offered to the VM"
+        );
+    }
+    assert!(
+        mem.write(base + 0x2000, &[1]).is_err(),
+        "store must be denied"
+    );
+
+    // Committing one page inside the cage shares it out of the same span and
+    // leaves its neighbours reserved, which is how the cage is actually used.
+    let middle = base + 0x10_0000;
+    mem.virtual_alloc(middle, 0x1000, MEM_COMMIT, protect::PAGE_READWRITE)
+        .expect("commit one page inside the cage");
+    mem.write(middle, &[0xaa, 0xbb])
+        .expect("store to the committed page");
+    let mut buf = [0_u8; 2];
+    mem.read(middle, &mut buf).expect("read back");
+    assert_eq!(buf, [0xaa, 0xbb]);
+    assert_eq!(mem.virtual_query(base).state, MEM_RESERVE);
+    assert_eq!(
+        mem.virtual_query(middle).state,
+        MEM_COMMIT,
+        "the committed page reports committed"
+    );
+
+    mem.virtual_free(base, 0, MEM_RELEASE)
+        .expect("release the cage");
+    assert_eq!(mem.virtual_query(base).state, MEM_FREE);
+}
+
+#[test]
+fn cage_reserve_without_hint_finds_a_hole_and_does_not_collide() {
+    let mut mem = GuestMemory::new();
+    let first = mem
+        .virtual_alloc(0, CAGE_RESERVE_SIZE, MEM_RESERVE, protect::PAGE_NOACCESS)
+        .expect("32 GiB reservation without a hint");
+    let second = mem
+        .virtual_alloc(0, CAGE_RESERVE_SIZE, MEM_RESERVE, protect::PAGE_NOACCESS)
+        .expect("second 32 GiB reservation");
+    assert_ne!(first, second, "two cages must not share a window");
+    assert!(first.is_multiple_of(GUEST_ALLOC_GRANULARITY));
+    assert!(second.is_multiple_of(GUEST_ALLOC_GRANULARITY));
+    let (lo, hi) = if first < second {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert!(
+        lo + CAGE_RESERVE_SIZE as u64 <= hi,
+        "cages overlap: {lo:#x} + {size:#x} vs {hi:#x}",
+        size = CAGE_RESERVE_SIZE
+    );
+    // Reserving over a live cage is ERROR_INVALID_ADDRESS, exactly as Windows
+    // reports an occupied hint, and leaves the first cage intact.
+    let err = mem
+        .virtual_alloc(
+            first,
+            CAGE_RESERVE_SIZE,
+            MEM_RESERVE,
+            protect::PAGE_NOACCESS,
+        )
+        .expect_err("reserve over a live cage");
+    assert_eq!(win32_from_cpu_error(&err), Some(ERROR_INVALID_ADDRESS));
+    assert_eq!(mem.virtual_query(first).allocation_base, first);
+    mem.virtual_free(first, 0, MEM_RELEASE)
+        .expect("release first");
+    mem.virtual_free(second, 0, MEM_RELEASE)
+        .expect("release second");
+    assert_eq!(mem.virtual_query(first).state, MEM_FREE);
+    assert_eq!(mem.virtual_query(second).state, MEM_FREE);
+}
+
+#[test]
+fn cage_reserve_32gib_costs_no_resident_memory() {
+    // Laziness is the property that makes a 32 GiB reservation affordable: the
+    // host arena is anonymous demand-zero, so reserving must not materialise
+    // pages. Max RSS is a high-water mark, so the check is a delta with room
+    // for the rest of the test binary.
+    let before = resident_bytes();
+    let mut mem = GuestMemory::new();
+    let base = mem
+        .virtual_alloc(
+            CAGE_HINT,
+            CAGE_RESERVE_SIZE,
+            MEM_RESERVE,
+            protect::PAGE_NOACCESS,
+        )
+        .expect("32 GiB PAGE_NOACCESS reservation");
+    // One committed page is all the test touches.
+    mem.virtual_alloc(base, 0x1000, MEM_COMMIT, protect::PAGE_READWRITE)
+        .expect("commit first page");
+    mem.write(base, &[1, 2, 3, 4]).expect("touch first page");
+    let after = resident_bytes();
+    assert!(
+        after.saturating_sub(before) < 256 * 1024 * 1024,
+        "a 32 GiB reservation charged {} MiB of RSS",
+        after.saturating_sub(before) / (1024 * 1024)
+    );
+    mem.virtual_free(base, 0, MEM_RELEASE).expect("release");
+}
+
+/// Peak resident set size of this process, in bytes.
+///
+/// `ru_maxrss` is bytes on macOS and KiB everywhere else `wie-cpu` builds, so
+/// the unit is fixed up per target rather than assumed.
+fn resident_bytes() -> u64 {
+    // SAFETY: getrusage(RUSAGE_SELF) with a valid rusage pointer is well-defined.
+    #[expect(unsafe_code)]
+    let max_rss = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) != 0 {
+            return 0;
+        }
+        u64::try_from(usage.ru_maxrss.max(0)).unwrap_or(0)
+    };
+    if cfg!(target_os = "macos") {
+        max_rss
+    } else {
+        max_rss.saturating_mul(1024)
+    }
+}
+
 #[test]
 fn phase7_anti_wine_soft_translate() {
     let mut mem = GuestMemory::new();
@@ -1669,4 +1839,87 @@ fn concurrent_host_threads_cannot_lose_a_push() {
         THREADS * PUSHES,
         "every push must be in the chain exactly once"
     );
+}
+
+/// Two address spaces viewing one section are the same physical pages.
+///
+/// This is the invariant Windows gives every view of a section (`MapViewOfFile`
+/// in two processes, or twice in one) and the one a private copy cannot: the
+/// bytes a guest writes through one view are what the other view reads back,
+/// with no flush and no unmap in between. Chromium's ipcz `NodeLinkMemory`
+/// blocks are anonymous pagefile-backed sections passed this way.
+#[test]
+fn a_shared_view_is_the_same_bytes_in_another_address_space() {
+    let pages = super::SharedPages::new(0x2000).expect("shared pages");
+    let mut parent = GuestMemory::new();
+    let mut child = GuestMemory::new();
+    let parent_base = parent
+        .map_shared(&pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
+        .expect("parent view");
+    let child_base = child
+        .map_shared(&pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
+        .expect("child view");
+    // Each address space places its view where its own VAD is free; what they
+    // share is the bytes, not the address.
+    assert_eq!(
+        parent_base % GUEST_ALLOC_GRANULARITY,
+        0,
+        "a view starts at the allocation granularity"
+    );
+    assert_eq!(child_base % GUEST_ALLOC_GRANULARITY, 0);
+
+    parent
+        .write(parent_base, b"from-parent")
+        .expect("write the parent's view");
+    let mut seen = [0_u8; 11];
+    child
+        .read(child_base, &mut seen)
+        .expect("read the child's view");
+    assert_eq!(&seen, b"from-parent", "the child sees the live bytes");
+
+    child
+        .write(child_base + 0x20, b"from-child")
+        .expect("write the child's view");
+    parent
+        .read(parent_base + 0x20, &mut seen[..10])
+        .expect("read back");
+    assert_eq!(&seen[..10], b"from-child", "the parent sees the live bytes");
+
+    // The view describes itself as `MEM_MAPPED` and releases like any other.
+    let described = parent.virtual_query(parent_base);
+    assert_eq!(described.state, MEM_COMMIT);
+    assert_eq!(described.type_, crate::mem::MEM_MAPPED);
+    assert_eq!(described.allocation_base, parent_base);
+    parent
+        .virtual_free(parent_base, 0, MEM_RELEASE)
+        .expect("unmap the view");
+    assert_eq!(parent.virtual_query(parent_base).state, MEM_FREE);
+
+    // Releasing one view leaves the other — and the section's bytes — intact.
+    child.read(child_base, &mut seen).expect("still mapped");
+    assert_eq!(&seen, b"from-parent");
+}
+
+/// A second view in the *same* address space is also the same pages, and the
+/// two are independent allocations: unmapping one leaves the other readable.
+#[test]
+fn two_views_in_one_address_space_are_both_live() {
+    let pages = super::SharedPages::new(0x1000).expect("shared pages");
+    let mut mem = GuestMemory::new();
+    let first = mem
+        .map_shared(&pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
+        .expect("first view");
+    let second = mem
+        .map_shared(&pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
+        .expect("second view");
+    assert_ne!(first, second);
+    mem.write(first, b"written through the first view")
+        .expect("write");
+    let mut seen = [0_u8; 30];
+    mem.read(second, &mut seen).expect("read the second view");
+    assert_eq!(&seen, b"written through the first view");
+    mem.virtual_free(second, 0, MEM_RELEASE)
+        .expect("unmap the second view");
+    mem.read(first, &mut seen).expect("the first view survives");
+    assert_eq!(&seen, b"written through the first view");
 }

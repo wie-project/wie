@@ -75,7 +75,10 @@ fn non_crt_api_sets_route_to_host_floor_and_unknowns_fail_gracefully() {
         // `ntdll` here: Chromium delay-loads both of its exports during
         // startup, and a set that cannot be loaded at all is fatal to a
         // delay-load.
-        ("api-ms-win-power-base-l1-1-0.dll", "powerdetermineplatformroleex"),
+        (
+            "api-ms-win-power-base-l1-1-0.dll",
+            "powerdetermineplatformroleex",
+        ),
         ("api-ms-win-power-base-l1-1-0.dll", "callntpowerinformation"),
         ("ext-ms-win-ntuser-window-l1-1-0.dll", "createwindowexw"),
     ] {

@@ -21,6 +21,18 @@ const ERROR_BUFFER_OVERFLOW: u64 = 111;
 const ERROR_INSUFFICIENT_BUFFER: u64 = 122;
 const ERROR_NOT_SUPPORTED: u64 = 50;
 const ERROR_NO_DATA: u64 = 232;
+/// `ERROR_IO_PENDING` — `NotifyAddrChange` queued the request on the guest's
+/// `OVERLAPPED` instead of waiting for the change in the call.
+const ERROR_IO_PENDING: u64 = 997;
+
+/// `STATUS_PENDING` / `STATUS_CANCELLED` — what an armed request stores in
+/// `OVERLAPPED.Internal`, and what `CancelIPChangeNotify` replaces it with.
+const STATUS_PENDING: u64 = 0x0000_0103;
+const STATUS_CANCELLED: u64 = 0xC000_0120;
+
+/// First fake `NotifyAddrChange` request handle — clear of every other handle
+/// namespace WIE hands out.
+const FIRST_ADDR_CHANGE_HANDLE: u64 = 0x5300_0001;
 
 const AF_INET: u16 = 2;
 const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
@@ -32,6 +44,16 @@ const IP_DAD_STATE_PREFERRED: u32 = 4;
 const IP_ADAPTER_ADDRESSES_SIZE: u64 = 0x1C0;
 /// Size of `IP_ADAPTER_UNICAST_ADDRESS_LH` on x64 (`iptypes.h`).
 const IP_ADAPTER_UNICAST_SIZE: u64 = 0x40;
+/// Size of `IP_ADAPTER_DNS_SERVER_ADDRESS_XP` on x64 (`iptypes.h`): the
+/// `{Length, Reserved}` union, `Next`, then the `SOCKET_ADDRESS *`.
+const IP_ADAPTER_DNS_SERVER_SIZE: u64 = 0x20;
+/// Offset of `FirstDnsServerAddress` in `IP_ADAPTER_ADDRESSES_LH`.
+const ADAPTER_FIRST_DNS_SERVER: u64 = 0x30;
+/// Offset of `DnsSuffix` in `IP_ADAPTER_ADDRESSES_LH`.
+const ADAPTER_DNS_SUFFIX: u64 = 0x38;
+/// `sin_port` a Windows adapter record carries for a DNS server: 53, in network
+/// byte order, so the guest's resolver does not have to guess it.
+const DNS_SERVER_PORT_BE: [u8; 2] = [0x00, 0x35];
 /// Size of `SOCKADDR_IN` (`ws2def.h`).
 const SOCKADDR_IN_SIZE: u64 = 16;
 /// Size of `IP_ADAPTER_INFO` on x64 (`iptypes.h`).
@@ -92,6 +114,46 @@ struct AdapterDesc {
     friendly: &'static str,
     ip: Ipv4Addr,
     prefix_len: u8,
+    /// Resolver the guest's DNS client is pointed at for this interface, the
+    /// way `GetAdaptersAddresses` reports the DHCP/DNS server on Windows.
+    ///
+    /// The loopback interface has none (Windows does not report one there),
+    /// and a host with no route to the network has none either.
+    dns_server: Option<Ipv4Addr>,
+}
+
+/// Nameserver this host resolves through, as an IPv4 address.
+///
+/// The guest's own DNS client sends UDP queries to whatever address it is
+/// given (`ws2_32` sockets are real host sockets), so the record has to name a
+/// server that answers for this host: `/etc/resolv.conf` is where the host's
+/// configured resolvers are, and the first non-loopback IPv4 entry is the one
+/// a Windows DHCP client would have been handed. A host whose resolvers are all
+/// IPv6 (or that has no resolv.conf, as inside some sandboxes) falls back to the
+/// public resolver [`discover_adapters`] already probes for its default route,
+/// because "no nameserver at all" is what makes a guest's `DnsConfig` empty.
+pub(crate) fn host_dns_server() -> Ipv4Addr {
+    std::fs::read_to_string("/etc/resolv.conf")
+        .ok()
+        .as_deref()
+        .and_then(parse_resolv_nameserver)
+        .unwrap_or_else(|| Ipv4Addr::new(1, 1, 1, 1))
+}
+
+/// First `nameserver <ipv4>` in a resolv.conf body, skipping loopback and
+/// unspecified entries: a guest pointed at 127.0.0.1 would query itself.
+pub(crate) fn parse_resolv_nameserver(contents: &str) -> Option<Ipv4Addr> {
+    contents.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next()? != "nameserver" {
+            return None;
+        }
+        let address: Ipv4Addr = fields.next()?.parse().ok()?;
+        if address.is_loopback() || address.is_unspecified() {
+            return None;
+        }
+        Some(address)
+    })
 }
 
 fn discover_adapters() -> Vec<AdapterDesc> {
@@ -108,6 +170,7 @@ fn discover_adapters() -> Vec<AdapterDesc> {
             friendly: "Ethernet",
             ip: *v4.ip(),
             prefix_len: 24,
+            dns_server: Some(host_dns_server()),
         });
     }
     list.push(AdapterDesc {
@@ -117,6 +180,7 @@ fn discover_adapters() -> Vec<AdapterDesc> {
         friendly: "Loopback Pseudo-Interface 1",
         ip: Ipv4Addr::LOCALHOST,
         prefix_len: 8,
+        dns_server: None,
     });
     list
 }
@@ -125,16 +189,40 @@ fn align8(v: u64) -> u64 {
     (v.saturating_add(7)) & !7
 }
 
+fn wide_len_bytes(text: &str) -> u64 {
+    align8(u64::try_from(text.encode_utf16().count().saturating_add(1) * 2).unwrap_or(0))
+}
+
+/// Whether this host has a routed interface, i.e. whether a Windows network
+/// location provider would report internet connectivity.
+///
+/// The same probe [`discover_adapters`] reports: the routed entry is the
+/// non-loopback one, so the answer tracks `GetAdaptersAddresses` rather than
+/// asserting connectivity unconditionally. `ws2_32`'s NLA provider asks this to
+/// fill `NLA_CONNECTIVITY`.
+pub(crate) fn host_has_routed_interface() -> bool {
+    discover_adapters()
+        .iter()
+        .any(|adapter| adapter.if_type != IF_TYPE_SOFTWARE_LOOPBACK)
+}
+
 fn adapter_record_bytes(adapter: &AdapterDesc) -> u64 {
     let name_bytes = align8(u64::try_from(adapter.name.len().saturating_add(1)).unwrap_or(0));
-    let friendly_bytes = align8(
-        u64::try_from(adapter.friendly.encode_utf16().count().saturating_add(1) * 2).unwrap_or(0),
-    );
+    // AdapterName (ANSI), FriendlyName, then the empty `DnsSuffix` string that
+    // is NOT the friendly name: it is the connection-specific suffix, which a
+    // plain DHCP network does not have.
+    let dns_bytes = if adapter.dns_server.is_some() {
+        IP_ADAPTER_DNS_SERVER_SIZE + SOCKADDR_IN_SIZE
+    } else {
+        0
+    };
     IP_ADAPTER_ADDRESSES_SIZE
         + IP_ADAPTER_UNICAST_SIZE
         + SOCKADDR_IN_SIZE
         + name_bytes
-        + friendly_bytes
+        + wide_len_bytes(adapter.friendly)
+        + 8
+        + dns_bytes
 }
 
 /// `ULONG GetAdaptersAddresses(ULONG Family, ULONG Flags, PVOID Reserved,
@@ -177,6 +265,12 @@ fn handle_get_adapters_addresses(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         let name_va = sockaddr_va.saturating_add(SOCKADDR_IN_SIZE);
         let name_bytes = align8(u64::try_from(adapter.name.len().saturating_add(1)).unwrap_or(0));
         let friendly_va = name_va.saturating_add(name_bytes);
+        // An EMPTY connection-specific suffix, not the friendly name: Chromium's
+        // DNS config service turns `DnsSuffix` into a search candidate, so
+        // advertising "Ethernet" there made it search `host.Ethernet`.
+        let suffix_va = friendly_va.saturating_add(wide_len_bytes(adapter.friendly));
+        let dns_node_va = suffix_va.saturating_add(8);
+        let dns_sockaddr_va = dns_node_va.saturating_add(IP_ADAPTER_DNS_SERVER_SIZE);
 
         // IP_ADAPTER_ADDRESSES_LH fields
         write_u32(
@@ -188,7 +282,12 @@ fn handle_get_adapters_addresses(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         write_u64(engine, cursor + 0x08, next_va)?;
         write_u64(engine, cursor + 0x10, name_va)?;
         write_u64(engine, cursor + 0x18, unicast_va)?;
-        write_u64(engine, cursor + 0x38, friendly_va)?; // DnsSuffix (non-null empty/friendly)
+        // A NULL `FirstDnsServerAddress` is "this interface has no resolver",
+        // which is what every guest's DNS config service reads as "no DNS".
+        if adapter.dns_server.is_some() {
+            write_u64(engine, cursor + ADAPTER_FIRST_DNS_SERVER, dns_node_va)?;
+        }
+        write_u64(engine, cursor + ADAPTER_DNS_SUFFIX, suffix_va)?;
         write_u64(engine, cursor + 0x40, friendly_va)?; // Description
         write_u64(engine, cursor + 0x48, friendly_va)?; // FriendlyName
         write_u32(engine, cursor + 0x60, 1500)?; // Mtu
@@ -229,6 +328,27 @@ fn handle_get_adapters_addresses(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         }
         wide.extend_from_slice(&0u16.to_le_bytes());
         engine.mem_write(friendly_va, &wide)?;
+
+        // Empty DnsSuffix (UTF-16LE): the two NUL bytes are the whole string.
+        engine.mem_write(suffix_va, &[0, 0])?;
+
+        // IP_ADAPTER_DNS_SERVER_ADDRESS_XP + its SOCKADDR_IN.
+        if let Some(server) = adapter.dns_server {
+            write_u32(
+                engine,
+                dns_node_va,
+                u32::try_from(IP_ADAPTER_DNS_SERVER_SIZE).unwrap_or(0),
+            )?;
+            write_u64(engine, dns_node_va + 0x10, dns_sockaddr_va)?;
+            write_u32(
+                engine,
+                dns_node_va + 0x18,
+                u32::try_from(SOCKADDR_IN_SIZE).unwrap_or(16),
+            )?;
+            write_u16(engine, dns_sockaddr_va, AF_INET)?;
+            engine.mem_write(dns_sockaddr_va + 2, &DNS_SERVER_PORT_BE)?;
+            engine.mem_write(dns_sockaddr_va + 4, &server.octets())?;
+        }
 
         cursor = cursor.saturating_add(rec_size);
     }
@@ -510,14 +630,106 @@ fn handle_if_indextoname(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     ctx.finish(buf)
 }
 
-fn handle_notify_addr_change(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _handle = ctx.engine.read_rcx()?;
-    let _overlapped = ctx.engine.read_rdx()?;
-    ctx.finish(ERROR_NOT_SUPPORTED)
+// ── Address-change notifications ────────────────────────────────────────────
+
+/// The `NotifyAddrChange` requests a guest has armed and not cancelled.
+///
+/// Windows completes a request when the machine's IP address changes; WIE
+/// detects no host address change, so a request stays pending until
+/// `CancelIPChangeNotify` completes it. That is the state a machine on a stable
+/// network is in on Windows, and it is what Chromium's
+/// `NetworkChangeNotifierWin` parks on: it watches the `OVERLAPPED`'s event and
+/// verifies the call answered `ERROR_IO_PENDING`.
+#[derive(Debug)]
+pub struct IphlpapiState {
+    /// Armed requests: guest `OVERLAPPED` → the handle its caller's `PHANDLE`
+    /// received.
+    pending_addr_changes: ahash::HashMap<u64, u64>,
+    /// Next fake request handle to hand out.
+    next_handle: u64,
 }
 
+impl Default for IphlpapiState {
+    fn default() -> Self {
+        Self {
+            pending_addr_changes: ahash::HashMap::default(),
+            next_handle: FIRST_ADDR_CHANGE_HANDLE,
+        }
+    }
+}
+
+impl IphlpapiState {
+    /// Record a request armed on `overlapped` and hand back the handle its
+    /// caller's `PHANDLE` receives.
+    ///
+    /// Re-arming an `OVERLAPPED` that is already armed keeps one entry and one
+    /// handle: Windows tracks one request per `OVERLAPPED`, and a second call
+    /// on the same one replaces nothing.
+    fn arm_addr_change(&mut self, overlapped: u64) -> u64 {
+        if let Some(handle) = self.pending_addr_changes.get(&overlapped) {
+            return *handle;
+        }
+        let handle = self.next_handle;
+        self.next_handle = handle.wrapping_add(1);
+        self.pending_addr_changes.insert(overlapped, handle);
+        handle
+    }
+
+    /// Take the request armed on `overlapped`, if any.
+    ///
+    /// `None` — a request that was never armed, or was cancelled already — is
+    /// what `CancelIPChangeNotify` reports as `FALSE`.
+    fn take_addr_change(&mut self, overlapped: u64) -> Option<u64> {
+        self.pending_addr_changes.remove(&overlapped)
+    }
+}
+
+/// `DWORD NotifyAddrChange(PHANDLE Handle, LPOVERLAPPED Overlapped)`
+///
+/// The overlapped form is how a Windows app watches for an IP address change
+/// without blocking a thread: it returns `ERROR_IO_PENDING`, writes a request
+/// handle to `*Handle`, and completes the `OVERLAPPED` — signalling its
+/// `hEvent` — when an address changes. WIE detects no host address change, so
+/// the request stays pending until [`handle_cancel_ip_change_notify`], which is
+/// exactly what Windows does on a machine whose addresses do not move.
+///
+/// Answering `ERROR_NOT_SUPPORTED` here instead made Chromium's
+/// `NetworkChangeNotifierWin` re-arm the notification on a retry timer for the
+/// life of the process.
+///
+/// The blocking form (`Overlapped == NULL`) is not implemented: it waits for a
+/// change that never arrives, and a handler that parked would hold the WinAPI
+/// mutex against a wait nothing can satisfy. It reports `ERROR_NOT_SUPPORTED`
+/// rather than hanging the guest.
+fn handle_notify_addr_change(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle_out = ctx.engine.read_rcx()?;
+    let overlapped = ctx.engine.read_rdx()?;
+    if overlapped == 0 {
+        return ctx.finish(ERROR_NOT_SUPPORTED);
+    }
+    if handle_out == 0 {
+        return ctx.finish(ERROR_INVALID_PARAMETER);
+    }
+    let handle = ctx.state.iphlpapi().arm_addr_change(overlapped);
+    write_u64(&mut *ctx.engine, handle_out, handle)?;
+    crate::kernel32::os_floor::write_overlapped(&mut *ctx.engine, overlapped, STATUS_PENDING, 0);
+    ctx.finish(ERROR_IO_PENDING)
+}
+
+/// `BOOL CancelIPChangeNotify(LPOVERLAPPED NotifyOverlapped)`
+///
+/// Completes the request armed on `NotifyOverlapped` with `STATUS_CANCELLED` —
+/// which `GetOverlappedResult` reports as `ERROR_OPERATION_ABORTED` — and
+/// signals its event, so a thread parked on the notification wakes instead of
+/// waiting for a change that will never be read. `TRUE` when a request was in
+/// flight, `FALSE` when there was nothing to cancel, as on Windows.
 fn handle_cancel_ip_change_notify(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _overlapped = ctx.engine.read_rcx()?;
+    let overlapped = ctx.engine.read_rcx()?;
+    if ctx.state.iphlpapi().take_addr_change(overlapped).is_none() {
+        return ctx.finish(0);
+    }
+    crate::kernel32::os_floor::write_overlapped(&mut *ctx.engine, overlapped, STATUS_CANCELLED, 0);
+    crate::kernel32::os_floor::signal_overlapped_event(&mut *ctx.engine, ctx.state, overlapped);
     ctx.finish(1)
 }
 

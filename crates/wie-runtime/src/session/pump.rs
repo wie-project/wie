@@ -1308,6 +1308,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         inherit_environment: _,
                         inherited,
                         std_handles,
+                        create_suspended,
                     }) => {
                         // Shared with the worker policy (Chromium spawns its
                         // children from worker threads): the body drops the
@@ -1324,6 +1325,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                                 guest_args,
                                 inherited,
                                 std_handles,
+                                create_suspended,
                             },
                         ))
                     }
@@ -1354,6 +1356,21 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                                 inherit,
                                 close_source,
                             },
+                        ))
+                    }
+                    Ok(WinApiControlSignal::CrossProcessMemoryRequested { target_pid, op }) => {
+                        // `VirtualAllocEx` / `WriteProcessMemory` / … naming
+                        // another session: the operation needs the TARGET's
+                        // `GuestMemory`, and this handler holds THIS session's
+                        // state lock, so `session/xproc.rs` runs it after the
+                        // guard is dropped (the caller's engine for the
+                        // caller's half, the target's memory for the other).
+                        let caller_tid = guard.active_tid();
+                        Ok(super::xproc::complete_memory(
+                            core,
+                            guard,
+                            caller_tid,
+                            super::xproc::CrossMemory { target_pid, op },
                         ))
                     }
                     Ok(WinApiControlSignal::HostPark { reason }) => {
@@ -1819,7 +1836,25 @@ impl super::RuntimeSession {
                                         target.exit_wait(&inbox);
                                         result
                                     } else {
-                                        target.wait(timeout_ms)
+                                        // A bounded park is sliced for the same
+                                        // reason the infinite one is: the drain
+                                        // is where the session polls the
+                                        // threadpool, so one blocking wait would
+                                        // hold every armed threadpool wait in
+                                        // the process for its whole timeout.
+                                        let mut remaining = timeout_ms;
+                                        loop {
+                                            let slice = remaining.min(50);
+                                            let bounded = target.wait(slice);
+                                            if bounded != wie_winapi::port::WAIT_TIMEOUT {
+                                                break bounded;
+                                            }
+                                            drop(self.process.drain_spawns());
+                                            remaining = remaining.saturating_sub(slice);
+                                            if remaining == 0 {
+                                                break bounded;
+                                            }
+                                        }
                                     }
                                 }
                                 None => wie_winapi::port::WAIT_FAILED,
@@ -2008,9 +2043,21 @@ impl super::RuntimeSession {
 
         mask_a_silent_worker_fault(&mut termination);
 
+        let (final_rip, final_rsp, pid) = self.process.with_mut(|eng, state| {
+            Ok::<_, anyhow::Error>((
+                eng.read_rip().context("failed to read final runtime RIP")?,
+                eng.read_rsp().context("failed to read final runtime RSP")?,
+                state.process.process_id,
+            ))
+        })?;
+
         match &termination {
             EntryTraceTermination::ExitProcess { code } => {
-                tracing::info!(target: "wiegui", code = *code, "guest exited");
+                // The pid, because `run_until_stop` drives child sessions too:
+                // without it a child's exit is indistinguishable from the
+                // process the run was asked to start, and a Chromium child that
+                // ends itself reads as "the app exited 0".
+                tracing::info!(target: "wiegui", pid, code = *code, "guest exited");
             }
             EntryTraceTermination::ApiLimit => {
                 tracing::warn!(target: "wiegui", "API stop limit hit");
@@ -2028,13 +2075,6 @@ impl super::RuntimeSession {
                 self.was_waiting_for_message = false;
             }
         }
-
-        let (final_rip, final_rsp) = self.process.with_mut(|eng, _| {
-            Ok::<_, anyhow::Error>((
-                eng.read_rip().context("failed to read final runtime RIP")?,
-                eng.read_rsp().context("failed to read final runtime RSP")?,
-            ))
-        })?;
 
         Ok(RuntimeRunSummary {
             events,
