@@ -235,6 +235,8 @@ pub enum DllId {
     Mf,
     /// Vulkan 1.x runtime backed by `safe-metal` + `naga` (`vulkan-1.dll`, `winevulkan.dll`).
     Vulkan,
+    /// OpenGL 3.3 on Metal (`opengl32.dll`, the contexts of its core profile).
+    Gl,
     /// CLR hosting: runtime version, host objects and the `fusion` cache view
     /// (`mscoree.dll`, `mscorwks.dll`, `clr.dll`, `fusion.dll`).
     Clr,
@@ -282,7 +284,7 @@ impl DllId {
     /// here too. The assertion after this impl catches a duplicate; a
     /// missing entry is not a compile error (its slot falls outside
     /// [`DllStateMap`] and `set`/`get` report it at runtime instead).
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 49] = [
         Self::Console,
         Self::Window,
         Self::D3D9,
@@ -319,6 +321,7 @@ impl DllId {
         Self::XAudio2,
         Self::Mf,
         Self::Vulkan,
+        Self::Gl,
         Self::Clr,
         Self::Winrt,
         Self::D3D12,
@@ -425,6 +428,7 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::XAudio2 => (32, "xaudio2"),
         DllId::Mf => (33, "mf"),
         DllId::Vulkan => (34, "vulkan"),
+        DllId::Gl => (48, "gl"),
         DllId::Clr => (35, "clr"),
         DllId::Winrt => (36, "winrt"),
         DllId::D3D12 => (37, "d3d12"),
@@ -1092,6 +1096,11 @@ impl WinApiState {
     pub fn vulkan(&mut self) -> &mut crate::vulkan::VulkanState {
         self.dll_states
             .get_or_init::<crate::vulkan::VulkanState>(DllId::Vulkan)
+    }
+
+    /// The OpenGL contexts that draw with Metal.
+    pub(crate) fn gl(&mut self) -> &mut crate::gl::GlState {
+        self.dll_states.get_or_init::<crate::gl::GlState>(DllId::Gl)
     }
 
     /// Mutable access to CLR hosting state (`mscoree.dll`, `fusion.dll`).
