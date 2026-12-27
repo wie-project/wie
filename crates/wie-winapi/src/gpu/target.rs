@@ -299,19 +299,37 @@ impl RenderTarget {
         // Waiting for the frame before keeps the guest from running ahead of the
         // GPU, as DXGI's frame latency limit does.
         let shown = self.completion.wait(std::time::Duration::from_secs(2));
-        let spare = |index: &usize| *index != source && Some(*index) != shown;
+        let Some(from) = self.surface_texture(source) else {
+            return Ok(false);
+        };
+        self.copy_to_screen(from, [Some(source), shown])
+    }
+
+    /// Make a copy of `source`, which has this target's size and format, the
+    /// newest frame. For a swap chain whose images are textures of its own.
+    pub(crate) fn present_texture(self: &Arc<Self>, source: &Texture) -> Result<bool, String> {
+        let shown = self.completion.wait(std::time::Duration::from_secs(2));
+        self.copy_to_screen(source, [None, shown])
+    }
+
+    /// Copy `from` into a surface that is not one of `taken`, and count it as a
+    /// frame.
+    fn copy_to_screen(
+        self: &Arc<Self>,
+        from: &Texture,
+        taken: [Option<usize>; 2],
+    ) -> Result<bool, String> {
         let in_use = |index: &usize| {
             let surface = self.surfaces.get(*index);
             surface.is_some_and(|surface| surface.iosurface.is_in_use())
         };
         let Some(dest) = (0..SURFACE_COUNT)
-            .filter(spare)
+            .filter(|index| !taken.contains(&Some(*index)))
             .min_by_key(|index| in_use(index))
         else {
             return Ok(false);
         };
-        let (Some(from), Some(to)) = (self.surface_texture(source), self.surface_texture(dest))
-        else {
+        let Some(to) = self.surface_texture(dest) else {
             return Ok(false);
         };
         let failed = |error: safe_metal::Error| format!("present copy: {error}");
