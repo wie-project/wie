@@ -21,6 +21,8 @@
 //! `DLT_*`, `PCAP_TSTAMP_*`); the C signature in each handler's doc comment is
 //! the one `pcap.h` declares, so argument order is checkable by eye.
 
+use std::collections::VecDeque;
+
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use anyhow::Result;
 
@@ -29,6 +31,8 @@ use crate::guest_string::{encode_cp1252, read_arg_string, write_ansi_c_string};
 use crate::kernel32::low_u32;
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
+
+mod bpf;
 
 // ── libpcap return codes ─────────────────────────────────────────────────────
 
@@ -112,6 +116,15 @@ const LOOPBACK_MASK: u32 = u32::from_le_bytes([255, 0, 0, 0]);
 /// `pcap_sendqueue_destroy`): a cycle in guest memory must end the walk, not the
 /// session.
 const MAX_LIST_NODES: u32 = 256;
+
+/// Largest `bpf_insn` array this module will copy out of guest memory. A real
+/// compiled filter is tens of instructions; the cap only stops a malformed
+/// `bf_len` from turning into an unbounded read.
+const MAX_PROGRAM_INSNS: usize = 4096;
+
+/// Largest packet body a filter call will read: WinPcap's own snap-length
+/// maximum, and the floor for a caller's `buflen`.
+const MAX_FRAME_BYTES: usize = 262_144;
 
 /// The `DLT_*` values `pcap_datalink_*` translate, with the name and the
 /// one-line description libpcap publishes for each.
@@ -205,12 +218,6 @@ const LOOPBACK_DESCRIPTION: &str = "WIE Loopback Capture Adapter";
 /// `pcap_lib_version()` / `pcap_version`.
 const VERSION_TEXT: &str = "WIE WinPcap 4.1.3 (libpcap 1.10)";
 
-/// The BPF program `pcap_compile` produces: `ret #0xffffffff`, i.e. accept the
-/// whole packet. A one-instruction filter the guest can hand straight back to
-/// `pcap_setfilter`/`pcap_offline_filter`, matching this handle's accept-all
-/// semantics.
-const ACCEPT_ALL_PROGRAM: [u8; 8] = [0x06, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
-
 /// The synthetic MAC WIE reports: locally administered, with its own
 /// recognisable prefix so a capture of it is identifiable.
 const WIE_MAC: [u8; 6] = [0x02, 0x00, 0x57, 0x49, 0x45, 0x01];
@@ -218,11 +225,49 @@ const WIE_MAC: [u8; 6] = [0x02, 0x00, 0x57, 0x49, 0x45, 0x01];
 /// Error text for a handle the guest never opened, or already closed.
 const NO_SUCH_HANDLE: &str = "This is not a live capture handle";
 
-/// Error text for the transmit exports, which need a real adapter.
-const NO_ADAPTER_TO_SEND: &str =
-    "This capture handle is not attached to a live adapter, so nothing can be sent";
+/// `struct pcap_file_header` on disk: magic, version, thiszone, sigfigs,
+/// snaplen, network.
+const SAVEFILE_HEADER_SIZE: u64 = 24;
+/// `pcap_file_header::magic` our savefiles carry (`0xa1b2c3d4`).
+const SAVEFILE_MAGIC: u32 = 0xa1b2_c3d4;
+/// The same magic seen through a byte-swapped reader.
+const SAVEFILE_MAGIC_SWAPPED: u32 = 0xd4c3_b2a1;
+/// `pcap_file_header::version_major`.
+const SAVEFILE_MAJOR: u16 = 2;
+/// `pcap_file_header::version_minor`.
+const SAVEFILE_MINOR: u16 = 4;
 
 // ── State ────────────────────────────────────────────────────────────────────
+
+/// One captured frame: the `pcap_pkthdr` fields plus the captured bytes.
+///
+/// `caplen` is `data.len()` and `len` is `wire_len`, as `pcap_pkthdr` defines
+/// them — a snap length shorter than the frame keeps the two apart, which is
+/// what a caller's byte accounting reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Frame {
+    /// `pcap_pkthdr::ts.tv_sec` — seconds since the Unix epoch.
+    seconds: u32,
+    /// `pcap_pkthdr::ts.tv_usec`.
+    micros: u32,
+    /// `pcap_pkthdr::len` — the frame's length on the wire.
+    wire_len: u32,
+    /// The captured bytes (the `caplen` of `pcap_pkthdr`).
+    data: Vec<u8>,
+}
+
+impl Frame {
+    /// The 16 guest bytes of `struct pcap_pkthdr` for this frame.
+    fn header_bytes(&self) -> [u8; PKT_HDR_SIZE as usize] {
+        let mut raw = [0u8; PKT_HDR_SIZE as usize];
+        // `struct timeval` on Win64: two 32-bit `long`s, then `caplen`, `len`.
+        raw[0..4].copy_from_slice(&self.seconds.to_le_bytes());
+        raw[4..8].copy_from_slice(&self.micros.to_le_bytes());
+        raw[8..12].copy_from_slice(&(self.data.len() as u32).to_le_bytes());
+        raw[12..16].copy_from_slice(&self.wire_len.to_le_bytes());
+        raw
+    }
+}
 
 /// `struct pcap_stat` — the counters `pcap_stats` reports.
 #[derive(Debug, Clone, Copy, Default)]
@@ -291,9 +336,58 @@ struct PcapDevice {
     sampling_ptr: u64,
     /// Guest `struct pcap_stat` behind `pcap_stats_ex`, allocated on first use.
     stats_ptr: u64,
+    /// Captured frames waiting for a read.
+    ///
+    /// The pseudo-adapter is a **loopback wire**: a frame any handle transmits
+    /// (`pcap_sendpacket`, `pcap_sendqueue_transmit`) is delivered to every live
+    /// handle, this one included, exactly as loopback traffic appears on the
+    /// loopback interface. The queue is where they wait until `pcap_next_ex`
+    /// drains them.
+    queue: VecDeque<Frame>,
+    /// The program `pcap_setfilter` installed, copied out of guest memory so a
+    /// guest that frees its `bpf_program` keeps its filter.
+    filter: Option<Vec<bpf::Insn>>,
+    /// Guest block reused to hand a read's `pcap_pkthdr` and frame bytes back in
+    /// one allocation (`pcap_next_ex` returns two pointers into it).
+    packet_block: u64,
 }
 
 impl PcapDevice {
+    /// Frames this handle may hold before the oldest are dropped as
+    /// buffer overflow.
+    const QUEUE_LIMIT: usize = 1024;
+
+    /// Push `frame` onto this handle's queue, dropping the oldest frame when the
+    /// queue is full and accounting the drop in `ps_drop`.
+    fn enqueue(&mut self, frame: Frame) {
+        if frame.data.len() > usize::try_from(self.snaplen).unwrap_or(0) {
+            // A snap length truncates the capture, not the recorded length.
+            let mut captured = frame;
+            captured
+                .data
+                .truncate(usize::try_from(self.snaplen).unwrap_or(0));
+            self.push_bounded(captured);
+            return;
+        }
+        self.push_bounded(frame);
+    }
+
+    fn push_bounded(&mut self, frame: Frame) {
+        if self.queue.len() >= Self::QUEUE_LIMIT {
+            self.queue.pop_front();
+            self.stats.dropped = self.stats.dropped.saturating_add(1);
+        }
+        self.queue.push_back(frame);
+    }
+
+    /// Whether the installed filter accepts `frame`'s bytes.
+    fn accepts(&self, frame: &Frame) -> bool {
+        match self.filter.as_ref() {
+            Some(program) => bpf::evaluate(program, &frame.data, frame.wire_len) != 0,
+            None => true,
+        }
+    }
+
     /// A freshly opened, not-yet-activated live session for `source`.
     fn new(source: &str, snaplen: u32) -> Self {
         Self {
@@ -313,25 +407,34 @@ impl PcapDevice {
             stats: PcapStat::default(),
             sampling_ptr: 0,
             stats_ptr: 0,
+            queue: VecDeque::new(),
+            filter: None,
+            packet_block: 0,
         }
     }
 }
 
 /// One `pcap_dumper_t`.
 ///
-/// Nothing is written to a host file — there are no frames to write — but the
-/// bookkeeping stays coherent so `pcap_dump_ftell`/`pcap_dump_ftell64` advance
-/// the way a caller's progress reporting expects.
+/// The savefile it writes is a **session-scoped** pcap file: the libpcap global
+/// header goes in at open, every `pcap_dump` appends one `pcap_pkthdr` plus its
+/// captured bytes, and `pcap_open_offline` on the same name reads the frames
+/// back. That is a real savefile round trip inside the emulator; it is not a
+/// host file, because WIE's guest filesystem is a VFS and a capture library
+/// writing through it is a separate (and much larger) change.
 #[derive(Debug, Clone)]
 struct PcapDumper {
     /// The handle this dumper was opened for, so `pcap_close` can retire it.
     pcap: u64,
-    /// Bytes accounted for so far, as `pcap_dump_ftell`/`_ftell64` report them.
+    /// The savefile key in [`WpcapState::savefiles`].
+    savefile: String,
+    /// Bytes written so far, as `pcap_dump_ftell`/`_ftell64` report them.
     position: u64,
 }
 
 /// WinPcap capture state: live `pcap_t`/`pcap_dumper_t` tables, the guest
-/// structures the API hands out, and the interned diagnostic strings.
+/// structures the API hands out, the session savefiles, and the interned
+/// diagnostic strings.
 #[derive(Debug)]
 pub struct WpcapState {
     /// Next make-believe `pcap_t`/`pcap_dumper_t` value.
@@ -340,6 +443,9 @@ pub struct WpcapState {
     devices: HashMap<u64, PcapDevice>,
     /// Live dump handles (`pcap_dump_open`).
     dumpers: HashMap<u64, PcapDumper>,
+    /// Savefiles written by `pcap_dump_open` in this session, keyed by the name
+    /// the guest supplied: the file's bytes, libpcap global header included.
+    savefiles: HashMap<String, Vec<u8>>,
     /// Guest `pcap_send_queue` blocks currently allocated.
     send_queues: HashSet<u64>,
     /// Guest `pcap_if_t` list heads currently allocated.
@@ -359,6 +465,7 @@ impl Default for WpcapState {
             next_handle: 0x5700_0001,
             devices: HashMap::new(),
             dumpers: HashMap::new(),
+            savefiles: HashMap::new(),
             send_queues: HashSet::new(),
             device_lists: HashSet::new(),
             strings: HashMap::new(),
@@ -380,6 +487,49 @@ impl WpcapState {
         let handle = self.reserve_handle();
         self.devices.insert(handle, session);
         handle
+    }
+
+    /// Deliver `frame` to every live, activated handle — the loopback wire.
+    ///
+    /// A frame transmitted on this pseudo-adapter is received by every handle on
+    /// it, the sender included: that is what loopback means, and it is what makes
+    /// `pcap_sendpacket` followed by `pcap_next_ex` a real round trip instead of
+    /// a send into nothing.
+    fn deliver(&mut self, frame: &Frame) -> u32 {
+        let mut delivered = 0u32;
+        for device in self.devices.values_mut() {
+            if !device.activated {
+                continue;
+            }
+            if !device.accepts(frame) {
+                continue;
+            }
+            device.enqueue(frame.clone());
+            delivered = delivered.saturating_add(1);
+        }
+        delivered
+    }
+
+    /// Install `program` as the handle's filter, or clear it with `None`.
+    fn set_filter(&mut self, handle: u64, program: Option<Vec<bpf::Insn>>) -> bool {
+        match self.devices.get_mut(&handle) {
+            Some(device) => {
+                device.filter = program;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The savefile bytes for `name`, created with a global header when `create`
+    /// is set and the file does not exist yet.
+    fn savefile_entry(&mut self, name: &str, create: Option<&[u8]>) -> Option<&mut Vec<u8>> {
+        if let Some(header) = create
+            && !self.savefiles.contains_key(name)
+        {
+            self.savefiles.insert(name.to_string(), header.to_vec());
+        }
+        self.savefiles.get_mut(name)
     }
 }
 
@@ -454,13 +604,13 @@ crate::soft_dispatch::soft_exports! {
     // Capture loop.
     ("pcap_dispatch", handle_capture_loop),
     ("pcap_loop", handle_capture_loop),
-    ("pcap_next", handle_null),
+    ("pcap_next", handle_pcap_next),
     ("pcap_next_ex", handle_pcap_next_ex),
     // Filters.
     ("pcap_compile", handle_pcap_compile),
     ("pcap_compile_nopcap", handle_pcap_compile_nopcap),
     ("pcap_freecode", handle_pcap_freecode),
-    ("pcap_offline_filter", handle_bpf_filter),
+    ("pcap_offline_filter", handle_pcap_offline_filter),
     ("pcap_setfilter", handle_pcap_setfilter),
     // Statistics and diagnostics.
     ("pcap_geterr", handle_pcap_geterr),
@@ -478,15 +628,15 @@ crate::soft_dispatch::soft_exports! {
     ("pcap_dump_ftell64", handle_pcap_dump_ftell64),
     ("pcap_dump_hopen", handle_pcap_dump_hopen),
     ("pcap_dump_open", handle_pcap_dump_open),
-    ("pcap_dump_open_append", handle_pcap_dump_open),
+    ("pcap_dump_open_append", handle_pcap_dump_open_append),
     ("pcap_file", handle_null),
     // Transmission.
-    ("pcap_inject", handle_pcap_inject),
-    ("pcap_sendpacket", handle_pcap_inject),
+    ("pcap_inject", handle_pcap_sendpacket),
+    ("pcap_sendpacket", handle_pcap_sendpacket),
     ("pcap_sendqueue_alloc", handle_pcap_sendqueue_alloc),
     ("pcap_sendqueue_destroy", handle_pcap_sendqueue_destroy),
     ("pcap_sendqueue_queue", handle_pcap_sendqueue_queue),
-    ("pcap_sendqueue_transmit", handle_pcap_inject),
+    ("pcap_sendqueue_transmit", handle_pcap_sendqueue_transmit),
     // WinPcap extensions with no adapter behind them.
     ("pcap_fileno", handle_no_adapter),
     ("pcap_get_airpcap_handle", handle_null),
@@ -682,13 +832,95 @@ fn handle_pcap_is_swapped(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 
 // ── BPF ──────────────────────────────────────────────────────────────────────
 
-/// `u_int bpf_filter(const struct bpf_insn *pc, const u_char *p, u_int wirelen, u_int buflen)`
-/// and `u_int pcap_offline_filter(const struct bpf_program *fp, const struct pcap_pkthdr *h, const u_char *pkt)`.
+/// Read `count` `struct bpf_insn` records out of guest memory.
 ///
-/// `0xffffffff` is libpcap's "accept the whole packet" answer, which is what a
-/// handle with no frames to reject returns.
+/// A program the guest wrote itself is executed, so the read is bounded (a
+/// caller cannot make the host walk an unbounded instruction array) and a short
+/// read becomes as many instructions as it produced.
+fn read_program(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    address: u64,
+    count: u32,
+) -> Result<Vec<bpf::Insn>> {
+    if address == 0 {
+        return Ok(Vec::new());
+    }
+    let wanted = usize::try_from(count)
+        .unwrap_or(usize::MAX)
+        .min(MAX_PROGRAM_INSNS);
+    let mut program = Vec::with_capacity(wanted);
+    for index in 0..wanted {
+        let entry = address.wrapping_add(u64::try_from(index).unwrap_or(0).saturating_mul(8));
+        let mut raw = [0u8; 8];
+        if read_bytes(engine, entry, &mut raw).is_err() {
+            break;
+        }
+        program.push(bpf::Insn::from_bytes(&raw));
+    }
+    Ok(program)
+}
+
+/// The captured bytes a filter call points at: the packet operand, capped at the
+/// caller's `buflen`, never past a plausible frame.
+fn read_packet(engine: &mut dyn wie_cpu::CpuEngine, address: u64, length: u32) -> Result<Vec<u8>> {
+    if address == 0 || length == 0 {
+        return Ok(Vec::new());
+    }
+    let wanted = usize::try_from(length)
+        .unwrap_or(usize::MAX)
+        .min(MAX_FRAME_BYTES);
+    let mut packet = zeroed(u64::try_from(wanted).unwrap_or(0));
+    if read_bytes(engine, address, &mut packet).is_err() {
+        packet.clear();
+    }
+    Ok(packet)
+}
+
+/// `u_int bpf_filter(const struct bpf_insn *pc, const u_char *p, u_int wirelen,
+/// u_int buflen)`
+///
+/// Executes the guest's own program: `PCAP_ERROR`-style "no program" is `0`
+/// (reject), and an accepted frame returns the length the program's `ret`
+/// carries — the documented `u_int` result, not a hardcoded accept-all.
 fn handle_bpf_filter(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    ctx.finish(u64::from(u32::MAX))
+    let program_ptr = ctx.engine.read_rcx()?;
+    let packet_ptr = ctx.engine.read_rdx()?;
+    let wire_len = low_u32(ctx.engine.read_r8()?, "bpf_filter")?;
+    let buf_len = low_u32(ctx.engine.read_r9()?, "bpf_filter")?;
+    // A program is a flat array of instructions; without a length in the ABI the
+    // interpreter stops at the first `ret`, so a generous cap is only a guard
+    // against walking unmapped guest memory.
+    let program = read_program(&mut *ctx.engine, program_ptr, MAX_PROGRAM_INSNS as u32)?;
+    let packet = read_packet(&mut *ctx.engine, packet_ptr, buf_len)?;
+    let accepted = bpf::evaluate(&program, &packet, wire_len);
+    ctx.finish(u64::from(accepted))
+}
+
+/// `u_int pcap_offline_filter(const struct bpf_program *fp,
+/// const struct pcap_pkthdr *h, const u_char *pkt)`
+///
+/// The handle-less form: the program comes out of the caller's `bpf_program`
+/// (`bf_len` + `bf_insns`) and the packet length out of its `pcap_pkthdr`, so a
+/// caller filtering frames it already captured gets the same answer a live
+/// handle would give it.
+fn handle_pcap_offline_filter(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let program_ptr = ctx.engine.read_rcx()?;
+    let header_ptr = ctx.engine.read_rdx()?;
+    let packet_ptr = ctx.engine.read_r8()?;
+    if program_ptr == 0 || header_ptr == 0 {
+        return ctx.finish(0);
+    }
+    let length = read_u32(&mut *ctx.engine, program_ptr)?;
+    let insns = read_u64(
+        &mut *ctx.engine,
+        program_ptr.wrapping_add(BPF_PROGRAM_INSNS),
+    )?;
+    let captured = read_u32(&mut *ctx.engine, header_ptr.wrapping_add(PKT_HDR_CAPLEN))?;
+    let wire_len = read_u32(&mut *ctx.engine, header_ptr.wrapping_add(12))?;
+    let program = read_program(&mut *ctx.engine, insns, length)?;
+    let packet = read_packet(&mut *ctx.engine, packet_ptr, captured)?;
+    let accepted = bpf::evaluate(&program, &packet, wire_len);
+    ctx.finish(u64::from(accepted))
 }
 
 /// `char *bpf_image(const struct bpf_insn *p, int n)` — the disassembly of one
@@ -762,6 +994,7 @@ fn handle_pcap_close(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult
     if let Some(device) = retired {
         free_guest(ctx, device.stats_ptr);
         free_guest(ctx, device.sampling_ptr);
+        free_guest(ctx, device.packet_block);
     }
     let state = ctx.state.wpcap();
     state.dumpers.retain(|_, dumper| dumper.pcap != handle);
@@ -875,9 +1108,11 @@ fn handle_pcap_open_dead_with_precision(
 
 /// Open a savefile handle for `name`, or `0` with `errbuf` filled.
 ///
-/// The savefile is not parsed: a WIE handle has no frames to read back, so
-/// `pcap_next_ex` reports end-of-file. The file must still exist — a missing one
-/// is the error `pcap_open_offline` is documented to report.
+/// Two sources, in that order: a savefile this session's `pcap_dump_open` wrote
+/// (its frames are parsed back into the handle's queue, so capture → save →
+/// replay works), then a guest-visible file on disk. A host file is opened as an
+/// empty savefile because WIE has no frame source to replay from it; a *missing*
+/// file is still the error `pcap_open_offline` documents.
 fn open_savefile(
     ctx: &mut HandlerContext<'_>,
     name_ptr: u64,
@@ -888,6 +1123,24 @@ fn open_savefile(
     if name.trim().is_empty() {
         write_errbuf(ctx, errbuf, "A file name must be supplied")?;
         return ctx.finish(0);
+    }
+    let session_bytes = ctx.state.wpcap().savefiles.get(&name).cloned();
+    if let Some(bytes) = session_bytes {
+        let Some((datalink, frames)) = parse_savefile(&bytes) else {
+            write_errbuf(ctx, errbuf, &format!("{name}: not a libpcap savefile"))?;
+            return ctx.finish(0);
+        };
+        let mut session = PcapDevice {
+            activated: true,
+            offline: true,
+            datalink,
+            tstamp_precision: precision,
+            buffer_size: DEFAULT_SNAPLEN,
+            ..PcapDevice::new(&name, DEFAULT_SNAPLEN)
+        };
+        session.queue.extend(frames);
+        let handle = ctx.state.wpcap().open_device(session);
+        return ctx.finish(handle);
     }
     let present = crate::vfs::guest_path_to_host(ctx.state.volumes(), &name)
         .is_some_and(|mapped| mapped.host.is_file());
@@ -904,6 +1157,21 @@ fn open_savefile(
     };
     let handle = ctx.state.wpcap().open_device(session);
     ctx.finish(handle)
+}
+
+/// The wall clock as the `pcap_pkthdr` timeval pair (`tv_sec`, `tv_usec` since
+/// the Unix epoch), derived from the same host clock the kernel32 handlers read.
+fn capture_timestamp() -> (u32, u32) {
+    const FILETIME_EPOCH_DELTA_SECONDS: u64 = 11_644_473_600;
+    let filetime = crate::kernel32::clock::system_time_filetime();
+    let hundred_nanos =
+        filetime.saturating_sub(FILETIME_EPOCH_DELTA_SECONDS.saturating_mul(10_000_000));
+    let seconds = hundred_nanos / 10_000_000;
+    let micros = (hundred_nanos % 10_000_000) / 10;
+    (
+        u32::try_from(seconds).unwrap_or(0),
+        u32::try_from(micros).unwrap_or(0),
+    )
 }
 
 /// `pcap_t *pcap_open_offline(const char *fname, char *errbuf)`
@@ -1809,9 +2077,14 @@ fn handle_pcap_parsesrcstr(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 /// `int pcap_dispatch(pcap_t *p, int cnt, pcap_handler callback, u_char *user)`
 /// and `int pcap_loop(pcap_t *p, int cnt, pcap_handler callback, u_char *user)`
 ///
-/// No frame ever arrives on a WIE handle, so neither the callback nor the user
-/// pointer is touched: a bounded dispatch has processed 0 packets, which is the
-/// same "nothing to do" answer as its read timeout.
+/// The frames are real (the loopback wire fills the queue), but the guest
+/// callback is deliberately not bridged: `pcap_handler` is
+/// `(u_char *user, const struct pcap_pkthdr *hdr, const u_char *bytes)`, whose
+/// third argument is a 64-bit guest pointer, and the runtime's enumeration frame
+/// writer carries only a 32-bit third argument. Rather than pass a truncated
+/// pointer to guest code, the loop reports 0 delivered frames and leaves the
+/// queue intact: `pcap_next_ex` is the read path that works end to end, and a
+/// caller mixing the two loses nothing.
 fn handle_capture_loop(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
     let known = ctx.state.wpcap().devices.contains_key(&handle);
@@ -1821,22 +2094,71 @@ fn handle_capture_loop(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
     ctx.finish(0)
 }
 
-/// `int pcap_next_ex(pcap_t *p, struct pcap_pkthdr **pkt_header, const u_char **pkt_data)`
+/// Take the next frame a handle's queue holds that its filter accepts, or `None`
+/// when the queue is empty or everything in it was filtered out.
+fn take_frame(ctx: &mut HandlerContext<'_>, handle: u64) -> Option<Frame> {
+    let device = ctx.state.wpcap().devices.get_mut(&handle)?;
+    while let Some(frame) = device.queue.pop_front() {
+        if device.accepts(&frame) {
+            device.stats.received = device.stats.received.saturating_add(1);
+            return Some(frame);
+        }
+    }
+    None
+}
+
+/// Publish `frame` into the handle's reusable guest block and return
+/// `(pcap_pkthdr_address, frame_address)`, or `(0, 0)` when the guest heap is
+/// exhausted.
 ///
-/// `0` is "the read timed out" on a live handle; a savefile handle is at
-/// end-of-file, which is `PCAP_ERROR_BREAK` (`-2`). Both output pointers are
-/// cleared, so a caller that ignores the return value hands NULL to nothing.
-fn handle_pcap_next_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let handle = ctx.engine.read_rcx()?;
-    let header_out = ctx.engine.read_rdx()?;
-    let data_out = ctx.engine.read_r8()?;
-    let offline = ctx
+/// The header and the captured bytes live in one allocation, because the two
+/// out-pointers a read hands back are consumed together and a caller reads
+/// `hdr->caplen` to know how much of `bytes` is valid.
+fn publish_frame(ctx: &mut HandlerContext<'_>, handle: u64, frame: &Frame) -> Result<(u64, u64)> {
+    let existing = ctx
         .state
         .wpcap()
         .devices
         .get(&handle)
-        .map(|device| device.offline);
-    let Some(offline) = offline else {
+        .map(|device| device.packet_block);
+    let block = match existing {
+        Some(block) if block != 0 => block,
+        _ => {
+            let size = PKT_HDR_SIZE.saturating_add(u64::from(DEFAULT_SNAPLEN));
+            let block = alloc_guest(ctx, size);
+            if block == 0 {
+                return Ok((0, 0));
+            }
+            if let Some(device) = ctx.state.wpcap().devices.get_mut(&handle) {
+                device.packet_block = block;
+            }
+            block
+        }
+    };
+    write_bytes(&mut *ctx.engine, block, &frame.header_bytes())?;
+    let payload = block.wrapping_add(PKT_HDR_SIZE);
+    write_bytes(&mut *ctx.engine, payload, &frame.data)?;
+    Ok((block, payload))
+}
+
+/// `int pcap_next_ex(pcap_t *p, struct pcap_pkthdr **pkt_header,
+/// const u_char **pkt_data)`
+///
+/// `1` is a frame, `0` is "the read timed out" on a live handle, and `-2`
+/// (`PCAP_ERROR_BREAK`) is end-of-file on a savefile. Both out-pointers are
+/// cleared first, so a caller that ignores the return value hands NULL to
+/// nothing.
+fn handle_pcap_next_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let header_out = ctx.engine.read_rdx()?;
+    let data_out = ctx.engine.read_r8()?;
+    let Some(offline) = ctx
+        .state
+        .wpcap()
+        .devices
+        .get(&handle)
+        .map(|device| device.offline)
+    else {
         return ctx.finish(int_result(PCAP_ERROR));
     };
     if header_out != 0 {
@@ -1845,35 +2167,83 @@ fn handle_pcap_next_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
     if data_out != 0 {
         write_u64(&mut *ctx.engine, data_out, 0)?;
     }
-    ctx.finish(if offline {
-        int_result(PCAP_ERROR_BREAK)
-    } else {
-        0
-    })
+    let Some(frame) = take_frame(ctx, handle) else {
+        return ctx.finish(if offline {
+            int_result(PCAP_ERROR_BREAK)
+        } else {
+            0
+        });
+    };
+    let (header, payload) = publish_frame(ctx, handle, &frame)?;
+    if header == 0 {
+        // The frame was consumed but cannot be published: report the read as
+        // timed out rather than hand the guest a NULL pair with a success.
+        return ctx.finish(0);
+    }
+    if header_out != 0 {
+        write_u64(&mut *ctx.engine, header_out, header)?;
+    }
+    if data_out != 0 {
+        write_u64(&mut *ctx.engine, data_out, payload)?;
+    }
+    ctx.finish(1)
+}
+
+/// `const u_char *pcap_next(pcap_t *p, struct pcap_pkthdr *h)`
+///
+/// The pre-1.0 read: it returns the frame bytes directly and fills the caller's
+/// own `pcap_pkthdr`. `NULL` is "nothing arrived", the same answer as
+/// `pcap_next_ex`'s timeout.
+fn handle_pcap_next(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let header_ptr = ctx.engine.read_rdx()?;
+    if !ctx.state.wpcap().devices.contains_key(&handle) {
+        return ctx.finish(0);
+    }
+    let Some(frame) = take_frame(ctx, handle) else {
+        return ctx.finish(0);
+    };
+    let payload = alloc_guest(ctx, u64::try_from(frame.data.len()).unwrap_or(0));
+    if payload == 0 {
+        return ctx.finish(0);
+    }
+    write_bytes(&mut *ctx.engine, payload, &frame.data)?;
+    if header_ptr != 0 {
+        write_bytes(&mut *ctx.engine, header_ptr, &frame.header_bytes())?;
+    }
+    ctx.finish(payload)
 }
 
 // ── Filters ─────────────────────────────────────────────────────────────────
 
-/// The guest `struct bpf_insn` this module compiles every filter to: `ret
-/// #0xffffffff`, accept the whole packet. Allocated fresh per compile so the
-/// matching `pcap_freecode` owns exactly one block.
-fn alloc_accept_all(ctx: &mut HandlerContext<'_>) -> Result<u64> {
-    let insns = alloc_guest(ctx, BPF_INSN_SIZE);
-    if insns == 0 {
-        return Ok(0);
-    }
-    write_bytes(&mut *ctx.engine, insns, &ACCEPT_ALL_PROGRAM)?;
-    Ok(insns)
-}
-
-/// Install the accept-all program into a caller's `struct bpf_program`:
-/// `bf_len = 1`, `bf_insns` = the block from [`alloc_accept_all`].
-fn install_accept_all(ctx: &mut HandlerContext<'_>, program_ptr: u64) -> Result<bool> {
-    let insns = alloc_accept_all(ctx)?;
+/// Copy `program` into a caller's `struct bpf_program` — `bf_len` and a fresh
+/// guest block of `struct bpf_insn` records — and return the block, or 0 when the
+/// guest heap is exhausted.
+///
+/// The block is the caller's: `pcap_freecode` releases it, exactly as libpcap's
+/// contract says, which is why each compile allocates rather than reusing.
+fn install_program(
+    ctx: &mut HandlerContext<'_>,
+    program_ptr: u64,
+    program: &[bpf::Insn],
+) -> Result<bool> {
+    let bytes = u64::try_from(program.len())
+        .unwrap_or(0)
+        .saturating_mul(BPF_INSN_SIZE);
+    let insns = alloc_guest(ctx, bytes);
     if insns == 0 {
         return Ok(false);
     }
-    write_u32(&mut *ctx.engine, program_ptr, 1)?;
+    for (index, insn) in program.iter().enumerate() {
+        let entry = insns.wrapping_add(
+            u64::try_from(index)
+                .unwrap_or(0)
+                .saturating_mul(BPF_INSN_SIZE),
+        );
+        write_bytes(&mut *ctx.engine, entry, &insn.to_bytes())?;
+    }
+    let length = u32::try_from(program.len()).unwrap_or(u32::MAX);
+    write_u32(&mut *ctx.engine, program_ptr, length)?;
     write_u64(
         &mut *ctx.engine,
         program_ptr.wrapping_add(BPF_PROGRAM_INSNS),
@@ -1882,49 +2252,71 @@ fn install_accept_all(ctx: &mut HandlerContext<'_>, program_ptr: u64) -> Result<
     Ok(true)
 }
 
-/// `int pcap_compile(pcap_t *p, struct bpf_program *fp, const char *str, int optimize, bpf_u_int32 netmask)`
-///
-/// The filter text is read but not parsed: every expression a caller can write
-/// means the same thing here — accept what arrives, and nothing arrives. An empty
-/// expression is the one error libpcap reports, so it is reported here too.
-fn handle_pcap_compile(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let handle = ctx.engine.read_rcx()?;
-    let program_ptr = ctx.engine.read_rdx()?;
-    let text_ptr = ctx.engine.read_r8()?;
-    let filter = read_string(ctx, text_ptr)?;
+/// Compile `text` for `snaplen`, install it in the caller's `bpf_program`, and
+/// report libpcap's verdict: 0 on success, `PCAP_ERROR` with the handle's
+/// `pcap_geterr` text on a syntax error.
+fn compile_into(
+    ctx: &mut HandlerContext<'_>,
+    handle: Option<u64>,
+    program_ptr: u64,
+    filter: &str,
+    snaplen: u32,
+) -> Result<WinApiHandlerResult> {
     if program_ptr == 0 {
         return ctx.finish(int_result(PCAP_ERROR));
     }
-    let known = ctx.state.wpcap().devices.contains_key(&handle);
-    if !known {
-        return ctx.finish(int_result(PCAP_ERROR));
-    }
-    if filter.trim().is_empty() {
-        if let Some(device) = ctx.state.wpcap().devices.get_mut(&handle) {
-            device.last_err = "can't parse filter expression: syntax error".to_string();
+    let Some(program) = bpf::compile(filter, snaplen) else {
+        let message = format!(
+            "can't parse filter expression `{}`: syntax error",
+            filter.trim()
+        );
+        if let Some(handle) = handle
+            && let Some(device) = ctx.state.wpcap().devices.get_mut(&handle)
+        {
+            device.last_err = message;
         }
         return ctx.finish(int_result(PCAP_ERROR));
-    }
-    if !install_accept_all(ctx, program_ptr)? {
+    };
+    if !install_program(ctx, program_ptr, &program)? {
         return ctx.finish(int_result(PCAP_ERROR));
     }
     ctx.finish(0)
 }
 
-/// `int pcap_compile_nopcap(int snaplen, int linktype, struct bpf_program *fp, const char *str, int optimize, bpf_u_int32 netmask)`
+/// `int pcap_compile(pcap_t *p, struct bpf_program *fp, const char *str,
+/// int optimize, bpf_u_int32 netmask)`
 ///
-/// The handle-less form a caller uses to filter a frame it already has.
+/// The expression is parsed into a real BPF program (see [`bpf::compile`]) whose
+/// accept value is this handle's snap length, so a guest can install it, keep it,
+/// or evaluate it against a frame it already has.
+fn handle_pcap_compile(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let program_ptr = ctx.engine.read_rdx()?;
+    let text_ptr = ctx.engine.read_r8()?;
+    let filter = read_string(ctx, text_ptr)?;
+    let Some(snaplen) = ctx
+        .state
+        .wpcap()
+        .devices
+        .get(&handle)
+        .map(|device| device.snaplen)
+    else {
+        return ctx.finish(int_result(PCAP_ERROR));
+    };
+    compile_into(ctx, Some(handle), program_ptr, &filter, snaplen)
+}
+
+/// `int pcap_compile_nopcap(int snaplen, int linktype, struct bpf_program *fp,
+/// const char *str, int optimize, bpf_u_int32 netmask)`
+///
+/// The handle-less form a caller uses to filter a frame it already has: same
+/// compiler, no handle to report errors through.
 fn handle_pcap_compile_nopcap(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let snaplen = clamp_snaplen(low_u32(ctx.engine.read_rcx()?, "pcap_compile_nopcap")?);
     let program_ptr = ctx.engine.read_r8()?;
     let text_ptr = ctx.engine.read_r9()?;
     let filter = read_string(ctx, text_ptr)?;
-    if program_ptr == 0 || filter.trim().is_empty() {
-        return ctx.finish(int_result(PCAP_ERROR));
-    }
-    if !install_accept_all(ctx, program_ptr)? {
-        return ctx.finish(int_result(PCAP_ERROR));
-    }
-    ctx.finish(0)
+    compile_into(ctx, None, program_ptr, &filter, snaplen)
 }
 
 /// `void pcap_freecode(struct bpf_program *fp)` — release the instruction block
@@ -1949,8 +2341,11 @@ fn handle_pcap_freecode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 
 /// `int pcap_setfilter(pcap_t *p, struct bpf_program *fp)`
 ///
-/// The compiled program is validated and then dropped: the accept-all filter it
-/// holds is what every handle here already does.
+/// The program is copied into host state, so a guest may free its
+/// `bpf_program` (or its instruction block) immediately afterwards and the
+/// filter keeps applying. Every frame a read or a transmit considers is then
+/// filtered with it — `pcap_next_ex` skips the frames it rejects and
+/// `pcap_sendpacket` only delivers to handles whose filter accepts.
 fn handle_pcap_setfilter(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
     let program_ptr = ctx.engine.read_rdx()?;
@@ -1969,7 +2364,12 @@ fn handle_pcap_setfilter(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
         }
         return ctx.finish(int_result(PCAP_ERROR));
     }
-    ctx.finish(0)
+    let program = read_program(&mut *ctx.engine, insns, length)?;
+    if program.is_empty() {
+        return ctx.finish(int_result(PCAP_ERROR));
+    }
+    let installed = ctx.state.wpcap().set_filter(handle, Some(program));
+    ctx.finish(if installed { 0 } else { int_result(PCAP_ERROR) })
 }
 
 // ── Diagnostics ─────────────────────────────────────────────────────────────
@@ -2100,15 +2500,110 @@ fn handle_pcap_stats_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 
 // ── Savefiles ───────────────────────────────────────────────────────────────
 
+/// The savefile's 24-byte global header (`struct pcap_file_header`).
+///
+/// Magic `0xa1b2c3d4` in host order, version 2.4, a zeroed timezone and
+/// timestamp accuracy, the handle's snap length, and its `DLT_*` value — what
+/// libpcap writes, so a savefile WIE produced is one tcpdump reads.
+fn savefile_header(snaplen: u32, datalink: u32) -> Vec<u8> {
+    let mut header = Vec::with_capacity(SAVEFILE_HEADER_SIZE as usize);
+    header.extend_from_slice(&SAVEFILE_MAGIC.to_le_bytes());
+    header.extend_from_slice(&SAVEFILE_MAJOR.to_le_bytes());
+    header.extend_from_slice(&SAVEFILE_MINOR.to_le_bytes());
+    header.extend_from_slice(&0i32.to_le_bytes()); // thiszone
+    header.extend_from_slice(&0u32.to_le_bytes()); // sigfigs
+    header.extend_from_slice(&snaplen.to_le_bytes());
+    header.extend_from_slice(&datalink.to_le_bytes());
+    header
+}
+
+/// Parse a savefile into its link type and frames.
+///
+/// Returns `None` for a header that is not a libpcap savefile (wrong magic or
+/// short of 24 bytes); a truncated record ends the walk with the frames read so
+/// far, which is what libpcap's reader does rather than failing the whole file.
+fn parse_savefile(bytes: &[u8]) -> Option<(u32, Vec<Frame>)> {
+    let header = bytes.get(0..SAVEFILE_HEADER_SIZE as usize)?;
+    let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let swapped = magic != SAVEFILE_MAGIC;
+    if swapped && magic != SAVEFILE_MAGIC_SWAPPED {
+        return None;
+    }
+    let read_u32_from = |raw: &[u8], offset: usize| -> Option<u32> {
+        let field = raw.get(offset..offset.checked_add(4)?)?;
+        let array = <[u8; 4]>::try_from(field).ok()?;
+        Some(if swapped {
+            u32::from_be_bytes(array)
+        } else {
+            u32::from_le_bytes(array)
+        })
+    };
+    let datalink = read_u32_from(header, 20)?;
+    let mut frames = Vec::new();
+    let mut offset = SAVEFILE_HEADER_SIZE as usize;
+    while let Some(record) = bytes.get(offset..) {
+        if record.len() < PKT_HDR_SIZE as usize {
+            break;
+        }
+        let Some(seconds) = read_u32_from(record, 0) else {
+            break;
+        };
+        let Some(micros) = read_u32_from(record, 4) else {
+            break;
+        };
+        let Some(captured) = read_u32_from(record, 8) else {
+            break;
+        };
+        let Some(wire_len) = read_u32_from(record, 12) else {
+            break;
+        };
+        let capture = usize::try_from(captured).unwrap_or(usize::MAX);
+        let start = PKT_HDR_SIZE as usize;
+        let Some(data) = record.get(start..start.saturating_add(capture)) else {
+            break;
+        };
+        frames.push(Frame {
+            seconds,
+            micros,
+            wire_len,
+            data: data.to_vec(),
+        });
+        offset = offset
+            .saturating_add(PKT_HDR_SIZE as usize)
+            .saturating_add(capture);
+    }
+    Some((datalink, frames))
+}
+
 /// Register a dumper over `pcap_handle` and return its handle.
-fn open_dumper(ctx: &mut HandlerContext<'_>, pcap_handle: u64) -> u64 {
+///
+/// The savefile's global header is written at open (or left alone for
+/// `pcap_dump_open_append`), so `pcap_dump_ftell` starts at 24 — the offset a
+/// caller's progress reporting expects.
+fn open_dumper(ctx: &mut HandlerContext<'_>, pcap_handle: u64, name: &str, append: bool) -> u64 {
+    let (snaplen, datalink) = match ctx.state.wpcap().devices.get(&pcap_handle) {
+        Some(device) => (device.snaplen, device.datalink),
+        None => return 0,
+    };
+    let header = savefile_header(snaplen, datalink);
     let state = ctx.state.wpcap();
+    if append {
+        let _existing = state.savefile_entry(name, None);
+    } else {
+        state.savefiles.insert(name.to_string(), header);
+    }
+    let position = state
+        .savefiles
+        .get(name)
+        .map(|bytes| u64::try_from(bytes.len()).unwrap_or(0))
+        .unwrap_or(0);
     let dumper = state.reserve_handle();
     state.dumpers.insert(
         dumper,
         PcapDumper {
             pcap: pcap_handle,
-            position: 0,
+            savefile: name.to_string(),
+            position,
         },
     );
     dumper
@@ -2117,11 +2612,10 @@ fn open_dumper(ctx: &mut HandlerContext<'_>, pcap_handle: u64) -> u64 {
 /// `pcap_dumper_t *pcap_dump_open(pcap_t *p, const char *fname)` and
 /// `pcap_dumper_t *pcap_dump_open_append(pcap_t *p, const char *fname)`
 ///
-/// The dumper is bookkeeping, not a file: no frame is ever handed to `pcap_dump`,
-/// so a savefile would be a header and nothing else. A caller that opens one
-/// still gets a handle it can flush, measure and close, instead of the NULL it
-/// would have to special-case — the empty file it leaves behind says the same
-/// thing a real capture of this adapter would.
+/// Creates (or, for the `_append` spelling, extends) the session savefile:
+/// the libpcap global header first, then one record per `pcap_dump` call.
+/// `pcap_open_offline` on the same name reads those frames back, so a capture →
+/// save → replay cycle works without a host file.
 fn handle_pcap_dump_open(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
     let name_ptr = ctx.engine.read_rdx()?;
@@ -2136,14 +2630,29 @@ fn handle_pcap_dump_open(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
         }
         return ctx.finish(0);
     }
-    let dumper = open_dumper(ctx, handle);
+    let dumper = open_dumper(ctx, handle, &name, false);
+    ctx.finish(dumper)
+}
+
+/// `pcap_dumper_t *pcap_dump_open_append(pcap_t *p, const char *fname)`
+fn handle_pcap_dump_open_append(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let name_ptr = ctx.engine.read_rdx()?;
+    let name = read_string(ctx, name_ptr)?;
+    let known = ctx.state.wpcap().devices.contains_key(&handle);
+    if !known || name.trim().is_empty() {
+        return ctx.finish(0);
+    }
+    let dumper = open_dumper(ctx, handle, &name, true);
     ctx.finish(dumper)
 }
 
 /// `pcap_dumper_t *pcap_dump_hopen(pcap_t *p, intptr_t fp)`
 ///
-/// WinPcap's handle-based form of `pcap_dump_open`. The descriptor is checked and
-/// then not used: nothing is written to it.
+/// WinPcap's descriptor-based form of `pcap_dump_open`. The descriptor does not
+/// name a file WIE can write (it is a guest CRT handle), so the savefile is keyed
+/// by the descriptor's decimal spelling — still a real, reopenable savefile,
+/// which is what a caller's follow-up `pcap_dump`/`pcap_dump_ftell` needs.
 fn handle_pcap_dump_hopen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
     let descriptor = ctx.engine.read_rdx()?;
@@ -2151,7 +2660,8 @@ fn handle_pcap_dump_hopen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     if !known || descriptor == 0 {
         return ctx.finish(0);
     }
-    let dumper = open_dumper(ctx, handle);
+    let name = format!("fd:{descriptor}");
+    let dumper = open_dumper(ctx, handle, &name, false);
     ctx.finish(dumper)
 }
 
@@ -2165,23 +2675,42 @@ fn handle_pcap_dump_close(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 
 /// `void pcap_dump(u_char *user, const struct pcap_pkthdr *h, const u_char *sp)`
 ///
-/// Accounts the frame the caller says it captured — the header plus `caplen`
-/// bytes, the size `libpcap` writes per packet — so `pcap_dump_ftell` reports the
-/// offset a real savefile would have reached.
+/// Appends one `pcap_pkthdr` + captured bytes to the dumper's savefile — the
+/// record `libpcap` writes — so the file this session accumulates really holds
+/// the frames the caller handed over, and `pcap_dump_ftell` reports its true
+/// length.
 fn handle_pcap_dump(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let dumper = ctx.engine.read_rcx()?;
     let header_ptr = ctx.engine.read_rdx()?;
-    let caplen = if header_ptr == 0 {
-        0
-    } else {
-        u64::from(read_u32(
-            &mut *ctx.engine,
-            header_ptr.wrapping_add(PKT_HDR_CAPLEN),
-        )?)
+    let data_ptr = ctx.engine.read_r8()?;
+    let Some((savefile, _position)) = ctx
+        .state
+        .wpcap()
+        .dumpers
+        .get(&dumper)
+        .map(|dumper| (dumper.savefile.clone(), dumper.position))
+    else {
+        return ctx.finish(0);
     };
-    let framed = PKT_HDR_SIZE.saturating_add(caplen);
+    if header_ptr == 0 {
+        return ctx.finish(0);
+    }
+    let mut header = [0u8; PKT_HDR_SIZE as usize];
+    read_bytes(&mut *ctx.engine, header_ptr, &mut header)?;
+    let captured = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    let payload = read_packet(&mut *ctx.engine, data_ptr, captured)?;
+    let mut record = Vec::with_capacity(header.len().saturating_add(payload.len()));
+    record.extend_from_slice(&header);
+    record.extend_from_slice(&payload);
+    let written = match ctx.state.wpcap().savefile_entry(&savefile, None) {
+        Some(bytes) => {
+            bytes.extend_from_slice(&record);
+            u64::try_from(bytes.len()).unwrap_or(0)
+        }
+        None => return ctx.finish(0),
+    };
     if let Some(dumper) = ctx.state.wpcap().dumpers.get_mut(&dumper) {
-        dumper.position = dumper.position.saturating_add(framed);
+        dumper.position = written;
     }
     ctx.finish(0)
 }
@@ -2219,19 +2748,97 @@ fn handle_pcap_dump_ftell64(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 
 // ── Transmission ────────────────────────────────────────────────────────────
 
-/// `int pcap_inject(pcap_t *p, const void *buf, size_t size)`,
+/// Transmit one frame on the loopback wire: deliver it to every live handle.
+///
+/// Returns the frame's length on success (libpcap returns 0 from
+/// `pcap_sendpacket` and the byte count from `pcap_inject`; both spellings of
+/// "it went out" are accepted by callers), or `PCAP_ERROR` for a handle that is
+/// not live or a frame that is empty.
+fn transmit(ctx: &mut HandlerContext<'_>, handle: u64, size: u32) -> Result<WinApiHandlerResult> {
+    if !ctx.state.wpcap().devices.contains_key(&handle) {
+        return ctx.finish(int_result(PCAP_ERROR));
+    }
+    let buffer = ctx.engine.read_rdx()?;
+    let frame = read_packet(&mut *ctx.engine, buffer, size)?;
+    if frame.is_empty() {
+        if let Some(device) = ctx.state.wpcap().devices.get_mut(&handle) {
+            device.last_err = "A frame must have at least one byte".to_string();
+        }
+        return ctx.finish(int_result(PCAP_ERROR));
+    }
+    let (seconds, micros) = capture_timestamp();
+    let wire_len = u32::try_from(frame.len()).unwrap_or(u32::MAX);
+    let captured = Frame {
+        seconds,
+        micros,
+        wire_len,
+        data: frame,
+    };
+    let delivered = ctx.state.wpcap().deliver(&captured);
+    // A send into an empty wire (no other handle) still succeeded: the frame
+    // left this handle, which is all `pcap_sendpacket` promises.
+    let _ = delivered;
+    ctx.finish(0)
+}
+
 /// `int pcap_sendpacket(pcap_t *p, const u_char *buf, int size)` and
+/// `int pcap_inject(pcap_t *p, const void *buf, size_t size)`
+///
+/// Both write to the pseudo-adapter's loopback wire, so a frame this call sends
+/// is what `pcap_next_ex` reads back — including on this very handle, as
+/// loopback traffic is.
+fn handle_pcap_sendpacket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let size = low_u32(ctx.engine.read_r8()?, "pcap_sendpacket")?;
+    transmit(ctx, handle, size)
+}
+
 /// `int pcap_sendqueue_transmit(pcap_t *p, pcap_send_queue *queue, int sync)`
 ///
-/// All three fail with libpcap's generic error and say why: a handle with no
-/// adapter has no wire to put a frame on. Reporting success would be the more
-/// comfortable lie, and would leave a caller retrying a send it believes worked.
-fn handle_pcap_inject(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+/// Walks the guest's `pcap_send_queue` — a run of `pcap_pkthdr` + frame records
+/// — and puts every frame on the wire, returning how many were sent. A queue with
+/// no frames is 0, the same as a real transmit of nothing.
+fn handle_pcap_sendqueue_transmit(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
-    if let Some(device) = ctx.state.wpcap().devices.get_mut(&handle) {
-        device.last_err = NO_ADAPTER_TO_SEND.to_string();
+    let queue = ctx.engine.read_rdx()?;
+    if !ctx.state.wpcap().devices.contains_key(&handle) || queue == 0 {
+        return ctx.finish(int_result(PCAP_ERROR));
     }
-    ctx.finish(int_result(PCAP_ERROR))
+    let maxlen = u64::from(read_u32(&mut *ctx.engine, queue)?);
+    let used = u64::from(read_u32(
+        &mut *ctx.engine,
+        queue.wrapping_add(SEND_QUEUE_LEN),
+    )?);
+    let buffer = read_u64(&mut *ctx.engine, queue.wrapping_add(SEND_QUEUE_BUFFER))?;
+    if buffer == 0 {
+        return ctx.finish(0);
+    }
+    let mut offset = 0u64;
+    let mut sent = 0u32;
+    while offset.saturating_add(PKT_HDR_SIZE) <= used && offset < maxlen {
+        let record = buffer.wrapping_add(offset);
+        let caplen = u64::from(read_u32(
+            &mut *ctx.engine,
+            record.wrapping_add(PKT_HDR_CAPLEN),
+        )?);
+        let wire_len = read_u32(&mut *ctx.engine, record.wrapping_add(12))?;
+        let data = read_packet(
+            &mut *ctx.engine,
+            record.wrapping_add(PKT_HDR_SIZE),
+            u32::try_from(caplen).unwrap_or(u32::MAX),
+        )?;
+        let (seconds, micros) = capture_timestamp();
+        let frame = Frame {
+            seconds,
+            micros,
+            wire_len,
+            data,
+        };
+        let _delivered = ctx.state.wpcap().deliver(&frame);
+        sent = sent.saturating_add(1);
+        offset = offset.saturating_add(PKT_HDR_SIZE).saturating_add(caplen);
+    }
+    ctx.finish(u64::from(sent))
 }
 
 /// `pcap_send_queue *pcap_sendqueue_alloc(u_int memsize)`
@@ -2379,4 +2986,195 @@ fn handle_pcap_ether_hostton(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     }
     let block = alloc_ether(ctx, WIE_MAC)?;
     ctx.finish(block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 54-byte Ethernet frame carrying a minimal IPv4/TCP segment.
+    fn tcp_frame(dst_port: u16) -> Vec<u8> {
+        let mut frame = vec![0u8; 14];
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let mut ip = vec![0u8; 20];
+        ip[0] = 0x45;
+        ip[9] = 6; // TCP
+        ip[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        ip[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        let mut tcp = vec![0u8; 20];
+        tcp[0..2].copy_from_slice(&1234u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+        frame.extend_from_slice(&ip);
+        frame.extend_from_slice(&tcp);
+        frame
+    }
+
+    fn frame_for(bytes: &[u8]) -> Frame {
+        Frame {
+            seconds: 1,
+            micros: 2,
+            wire_len: u32::try_from(bytes.len()).unwrap_or(0),
+            data: bytes.to_vec(),
+        }
+    }
+
+    fn open_activated(state: &mut WpcapState) -> u64 {
+        let mut session = PcapDevice::new(LOOPBACK_DEVICE, DEFAULT_SNAPLEN);
+        session.activated = true;
+        state.open_device(session)
+    }
+
+    #[test]
+    fn loopback_wire_delivers_a_sent_frame_to_every_live_handle() {
+        let mut state = WpcapState::default();
+        let first = open_activated(&mut state);
+        let second = open_activated(&mut state);
+        let delivered = state.deliver(&frame_for(&tcp_frame(80)));
+        assert_eq!(delivered, 2);
+        for handle in [first, second] {
+            let device = state.devices.get(&handle).expect("handle live");
+            assert_eq!(device.queue.len(), 1);
+        }
+        // A handle that was never activated receives nothing.
+        let created = state.open_device(PcapDevice::new(LOOPBACK_DEVICE, DEFAULT_SNAPLEN));
+        assert_eq!(state.deliver(&frame_for(&tcp_frame(80))), 2);
+        let dormant = state.devices.get(&created).expect("handle live");
+        assert!(dormant.queue.is_empty());
+    }
+
+    #[test]
+    fn installed_filter_decides_what_a_read_delivers() {
+        let mut state = WpcapState::default();
+        let handle = open_activated(&mut state);
+        let program = bpf::compile("tcp port 443", DEFAULT_SNAPLEN).expect("compiles");
+        assert!(state.set_filter(handle, Some(program)));
+        state.deliver(&frame_for(&tcp_frame(80)));
+        state.deliver(&frame_for(&tcp_frame(443)));
+        let device = state.devices.get_mut(&handle).expect("handle live");
+        let mut accepted = Vec::new();
+        while let Some(frame) = device.queue.pop_front() {
+            if device.accepts(&frame) {
+                accepted.push(frame);
+            }
+        }
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted.first().map(|f| f.wire_len), Some(54));
+        // Clearing the filter accepts everything again.
+        assert!(state.set_filter(handle, None));
+        let device = state.devices.get(&handle).expect("handle live");
+        assert!(device.accepts(&frame_for(&tcp_frame(80))));
+    }
+
+    #[test]
+    fn queue_overflow_drops_the_oldest_frame_and_counts_it() {
+        let mut state = WpcapState::default();
+        let handle = open_activated(&mut state);
+        {
+            let device = state.devices.get_mut(&handle).expect("handle live");
+            for index in 0..PcapDevice::QUEUE_LIMIT.saturating_add(3) {
+                let mut frame = frame_for(&[0u8; 4]);
+                frame.seconds = u32::try_from(index).unwrap_or(0);
+                device.enqueue(frame);
+            }
+            assert_eq!(device.queue.len(), PcapDevice::QUEUE_LIMIT);
+            assert_eq!(device.stats.dropped, 3);
+            assert_eq!(device.queue.front().map(|f| f.seconds), Some(3));
+        }
+    }
+
+    #[test]
+    fn snap_length_truncates_the_capture_not_the_wire_length() {
+        let mut device = PcapDevice::new(LOOPBACK_DEVICE, 20);
+        device.enqueue(frame_for(&tcp_frame(80)));
+        let frame = device.queue.front().expect("frame queued");
+        assert_eq!(frame.wire_len, 54);
+        assert_eq!(frame.data.len(), 20);
+    }
+
+    #[test]
+    fn savefile_round_trips_frames_and_link_type() {
+        let frame = frame_for(&tcp_frame(8080));
+        let mut bytes = savefile_header(DEFAULT_SNAPLEN, DLT_EN10MB);
+        bytes.extend_from_slice(&frame.header_bytes());
+        bytes.extend_from_slice(&frame.data);
+        let (datalink, frames) = parse_savefile(&bytes).expect("parse");
+        assert_eq!(datalink, DLT_EN10MB);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames.first(), Some(&frame));
+    }
+
+    #[test]
+    fn savefile_parser_rejects_foreign_bytes_and_stops_at_truncation() {
+        assert!(parse_savefile(b"not a savefile at all.....").is_none());
+        assert!(parse_savefile(&[]).is_none());
+
+        let frame = frame_for(&tcp_frame(80));
+        let mut bytes = savefile_header(DEFAULT_SNAPLEN, DLT_EN10MB);
+        bytes.extend_from_slice(&frame.header_bytes());
+        bytes.extend_from_slice(&frame.data);
+        // A second, truncated record: its header parses, its payload does not.
+        bytes.extend_from_slice(&frame.header_bytes());
+        let (_, frames) = parse_savefile(&bytes).expect("parse");
+        assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn savefile_header_is_the_documented_libpcap_layout() {
+        let header = savefile_header(1500, DLT_RAW);
+        assert_eq!(header.len(), SAVEFILE_HEADER_SIZE as usize);
+        assert_eq!(
+            u32::from_le_bytes([header[0], header[1], header[2], header[3]]),
+            SAVEFILE_MAGIC
+        );
+        assert_eq!(u16::from_le_bytes([header[4], header[5]]), SAVEFILE_MAJOR);
+        assert_eq!(u16::from_le_bytes([header[6], header[7]]), SAVEFILE_MINOR);
+        assert_eq!(
+            u32::from_le_bytes([header[16], header[17], header[18], header[19]]),
+            1500
+        );
+        assert_eq!(
+            u32::from_le_bytes([header[20], header[21], header[22], header[23]]),
+            DLT_RAW
+        );
+    }
+
+    #[test]
+    fn frame_header_bytes_match_struct_pcap_pkthdr() {
+        let mut frame = frame_for(&[1u8, 2, 3, 4]);
+        frame.seconds = 7;
+        frame.micros = 9;
+        frame.wire_len = 4;
+        let header = frame.header_bytes();
+        assert_eq!(
+            u32::from_le_bytes([header[0], header[1], header[2], header[3]]),
+            7
+        );
+        assert_eq!(
+            u32::from_le_bytes([header[4], header[5], header[6], header[7]]),
+            9
+        );
+        assert_eq!(
+            u32::from_le_bytes([header[8], header[9], header[10], header[11]]),
+            4
+        );
+        assert_eq!(
+            u32::from_le_bytes([header[12], header[13], header[14], header[15]]),
+            4
+        );
+    }
+
+    #[test]
+    fn transmit_delivers_only_to_filters_that_accept() {
+        let mut state = WpcapState::default();
+        let anything = open_activated(&mut state);
+        let https_only = open_activated(&mut state);
+        let program = bpf::compile("tcp port 443", DEFAULT_SNAPLEN).expect("compiles");
+        assert!(state.set_filter(https_only, Some(program)));
+        assert_eq!(state.deliver(&frame_for(&tcp_frame(80))), 1);
+        assert_eq!(state.deliver(&frame_for(&tcp_frame(443))), 2);
+        let general = state.devices.get(&anything).expect("live");
+        assert_eq!(general.queue.len(), 2);
+        let focused = state.devices.get(&https_only).expect("live");
+        assert_eq!(focused.queue.len(), 1);
+    }
 }

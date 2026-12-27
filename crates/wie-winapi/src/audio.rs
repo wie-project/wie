@@ -8,14 +8,23 @@
 //! * `DSOUND.dll` exposes real guest COM objects (`IDirectSound8` and
 //!   `IDirectSoundBuffer8`) with backing guest-heap PCM buffers, `Lock`/`Unlock`,
 //!   `Play`/`Stop`, position tracking, volume/pan/frequency state, and caps.
+//!   `Unlock` hands the written region to the host sink
+//!   ([`crate::audio_out`]), that buffer's volume and pan becoming the channel
+//!   gains, so an effect plays on the speakers; bytes written before `Play`
+//!   wait for it and are flushed on the call.
 //! * `MMDEVAPI.dll` / `AUDIOSES.dll` implement the full WASAPI render pipeline
 //!   (`DllGetClassObject` -> `IClassFactory` -> `IMMDeviceEnumerator` ->
 //!   `IMMDeviceCollection` / `IMMDevice` -> `IPropertyStore` / `IAudioClient` ->
 //!   `IAudioRenderClient`) backed by a 48 kHz stereo float32 virtual render endpoint.
+//!   `IAudioClient::Start` starts the host device and every
+//!   `IAudioRenderClient::ReleaseBuffer` hands its frames to the same sink.
 
 use ahash::{HashMap, HashMapExt};
 use anyhow::Result;
 
+use crate::audio_out::{
+    AudioSink, PcmFormat, Stream, WAVE_FORMAT_IEEE_FLOAT, dsound_pan_gains, dsound_volume_gain,
+};
 use crate::fake_va::HostComIface;
 use crate::guest_memory::{read_bytes, read_u32, write_bytes, write_u16, write_u32, write_u64};
 use crate::host_com::{IID_ICLASSFACTORY, IID_IUNKNOWN, alloc_host_com_object, parse_com_slot};
@@ -35,22 +44,22 @@ const DSERR_NODRIVER: u64 = 0x8878_0078;
 const FIRST_AVRT_HANDLE: u64 = 0x5600_0001;
 
 /// `CLSID_MMDeviceEnumerator` = `{BCDE0395-E52F-467C-8E3D-C4579291692E}`.
-const CLSID_MMDEVICE_ENUMERATOR: [u8; 16] = [
+pub(crate) const CLSID_MMDEVICE_ENUMERATOR: [u8; 16] = [
     0x95, 0x03, 0xDE, 0xBC, 0x2F, 0xE5, 0x7C, 0x46, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E,
 ];
 
 /// `IID_IMMDeviceEnumerator` = `{A95664D2-9614-4F35-A746-DE8DB63617E6}`.
-const IID_IMMDEVICE_ENUMERATOR: [u8; 16] = [
+pub(crate) const IID_IMMDEVICE_ENUMERATOR: [u8; 16] = [
     0xD2, 0x64, 0x56, 0xA9, 0x14, 0x96, 0x35, 0x4F, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6,
 ];
 
 /// `IID_IAudioClient` = `{1CB9AD4C-DBFA-4C32-B178-C2F568A703B2}`.
-const IID_IAUDIO_CLIENT: [u8; 16] = [
+pub(crate) const IID_IAUDIO_CLIENT: [u8; 16] = [
     0x4C, 0xAD, 0xB9, 0x1C, 0xFA, 0xDB, 0x32, 0x4C, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2,
 ];
 
 /// `IID_IAudioRenderClient` = `{F294ACFC-3146-4483-A7BF-ADDCA7C260E2}`.
-const IID_IAUDIO_RENDER_CLIENT: [u8; 16] = [
+pub(crate) const IID_IAUDIO_RENDER_CLIENT: [u8; 16] = [
     0xFC, 0xAC, 0x94, 0xF2, 0x46, 0x31, 0x83, 0x44, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2,
 ];
 
@@ -83,6 +92,13 @@ const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 const DEFAULT_CHANNELS: u16 = 2;
 const DEFAULT_BITS_PER_SAMPLE: u16 = 32;
 const DEFAULT_WASAPI_BUFFER_FRAMES: u32 = 4800; // 100 ms @ 48 kHz
+/// `WAVE_FORMAT_EXTENSIBLE` — `GetMixFormat`'s tag, which `Initialize` may be
+/// handed straight back.
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+/// PCM this many bytes of `dsound` content written before `Play` may be held
+/// for it (1 MiB, ~5.5 s of CD audio): enough for the "fill, then play" shape
+/// and bounded so a guest that only ever writes cannot grow the host.
+const PRELOAD_CAP: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct DSoundDevice {
@@ -106,6 +122,8 @@ struct DSoundBuffer {
     bits_per_sample: u16,
     format_tag: u16,
     total_bytes_written: u64,
+    /// PCM unlocked while the buffer was stopped, waiting for `Play`.
+    preload: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +131,14 @@ struct WasapiClient {
     refcount: u32,
     buffer_frames: u32,
     bytes_per_frame: u32,
+    /// `WAVEFORMATEX::wFormatTag` from `Initialize` (or the mix format's).
+    format_tag: u16,
+    /// `WAVEFORMATEX::nChannels` from `Initialize`.
+    channels: u16,
+    /// `WAVEFORMATEX::nSamplesPerSec` from `Initialize`.
+    sample_rate: u32,
+    /// `WAVEFORMATEX::wBitsPerSample` from `Initialize`.
+    bits_per_sample: u16,
     started: bool,
     event_handle: u64,
     render_buf_va: u64,
@@ -120,7 +146,8 @@ struct WasapiClient {
 }
 
 /// Live handle and COM object tables for `avrt.dll`, `mmdevapi.dll`,
-/// `audioses.dll`, and `dsound.dll`.
+/// `audioses.dll`, and `dsound.dll`, plus the host sink every one of them
+/// plays through.
 #[derive(Debug)]
 pub struct AudioState {
     avrt_tasks: HashMap<u64, u32>,
@@ -130,6 +157,7 @@ pub struct AudioState {
     com_refcounts: HashMap<u64, u32>,
     wasapi_clients: HashMap<u64, WasapiClient>,
     render_client_to_audio_client: HashMap<u64, u64>,
+    sink: AudioSink,
 }
 
 impl Default for AudioState {
@@ -142,11 +170,21 @@ impl Default for AudioState {
             com_refcounts: HashMap::new(),
             wasapi_clients: HashMap::new(),
             render_client_to_audio_client: HashMap::new(),
+            sink: AudioSink::default(),
         }
     }
 }
 
 impl AudioState {
+    /// The host sink `dsound` and WASAPI play through.
+    ///
+    /// One sink for the whole session: `winmm` and `xaudio2` reach the same one
+    /// through their own handlers, which is what makes two APIs' output mix
+    /// instead of taking turns.
+    pub fn sink(&mut self) -> &mut AudioSink {
+        &mut self.sink
+    }
+
     fn alloc_task(&mut self) -> u64 {
         let h = self.next_handle;
         self.next_handle = h.saturating_add(1);
@@ -240,6 +278,24 @@ fn handle_av_set_priority(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 }
 
 // ── DSOUND.dll flat exports ───────────────────────────────────────────────────
+
+/// How a `dsound` buffer's PCM is handed to the host sink: its own format, and
+/// its `SetVolume`/`SetPan` state as the two channel gains.
+///
+/// `None` when the buffer's format is one the sink cannot decode (24-bit, a
+/// float width it does not take), which drops the audio rather than playing
+/// noise at the wrong bit depth.
+fn dsound_play_format(buffer: &DSoundBuffer) -> Option<(PcmFormat, (f32, f32))> {
+    let format = PcmFormat::from_wave(
+        buffer.format_tag,
+        buffer.channels,
+        buffer.frequency,
+        buffer.bits_per_sample,
+    )?;
+    let volume = dsound_volume_gain(buffer.volume);
+    let (left, right) = dsound_pan_gains(buffer.pan);
+    Some((format, (volume * left, volume * right)))
+}
 
 /// `HRESULT DirectSoundCreate[8](LPCGUID pcGuidDevice, LPDIRECTSOUND8 *ppDS, LPUNKNOWN pUnkOuter)`
 fn handle_directsound_create(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -465,6 +521,7 @@ fn dispatch_dsound_device(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinA
                     bits_per_sample,
                     format_tag,
                     total_bytes_written: 0,
+                    preload: Vec::new(),
                 },
             );
             write_u64(&mut *ctx.engine, pp_buf, buf_obj)?;
@@ -792,9 +849,26 @@ fn dispatch_dsound_buffer(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinA
         // 12: Play(this, dwReserved1, dwPriority, dwFlags)
         12 => {
             let flags = crate::kernel32::low_u32(ctx.engine.read_r9()?, "Play")?;
-            if let Some(b) = ctx.state.audio().dsound_buffers.get_mut(&this) {
+            let preload = ctx.state.audio().dsound_buffers.get_mut(&this).map(|b| {
                 b.playing = true;
                 b.looping = (flags & 1) != 0; // DSBPLAY_LOOPING
+                std::mem::take(&mut b.preload)
+            });
+            // Content unlocked while the buffer was stopped plays now, which is
+            // the "fill the buffer, then Play it" shape every `dsound` guest
+            // uses.
+            if let Some(pcm) = preload.filter(|pcm| !pcm.is_empty())
+                && let Some((format, gain)) = ctx
+                    .state
+                    .audio()
+                    .dsound_buffers
+                    .get(&this)
+                    .and_then(dsound_play_format)
+            {
+                ctx.state
+                    .audio()
+                    .sink()
+                    .submit_pcm(Stream::Dsound, &pcm, format, gain);
             }
             ctx.finish(S_OK)
         }
@@ -866,13 +940,46 @@ fn dispatch_dsound_buffer(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinA
         }
         // 19: Unlock(this, pvAudioPtr1, dwAudioBytes1, pvAudioPtr2, dwAudioBytes2)
         19 => {
+            let ptr1 = ctx.engine.read_rdx()?;
             let bytes1 = crate::kernel32::low_u32(ctx.engine.read_r8()?, "Unlock")?;
+            let ptr2 = ctx.engine.read_r9()?;
             let bytes2 = crate::kernel32::low_u32(arg(&mut *ctx.engine, 4)?, "Unlock")?;
+            let Some(buffer) = ctx.state.audio().dsound_buffers.get(&this) else {
+                return ctx.finish(S_OK);
+            };
+            let playing = buffer.playing;
+            let total = buffer.buffer_bytes;
+            let play_format = dsound_play_format(buffer);
+            let mut pcm = Vec::new();
+            for (region, length) in [(ptr1, bytes1), (ptr2, bytes2)] {
+                if region == 0 || length == 0 {
+                    continue;
+                }
+                let length = length.min(total).max(1);
+                let mut chunk = vec![0u8; length as usize];
+                read_bytes(&mut *ctx.engine, region, &mut chunk)?;
+                pcm.extend_from_slice(&chunk);
+            }
             if let Some(b) = ctx.state.audio().dsound_buffers.get_mut(&this) {
                 b.total_bytes_written = b
                     .total_bytes_written
                     .saturating_add(u64::from(bytes1))
                     .saturating_add(u64::from(bytes2));
+                if !b.playing {
+                    // Nothing is playing yet: hold the content for `Play`
+                    // rather than playing it early.
+                    let room = PRELOAD_CAP.saturating_sub(b.preload.len());
+                    let keep = room.min(pcm.len());
+                    if let Some(pending) = pcm.get(..keep) {
+                        b.preload.extend_from_slice(pending);
+                    }
+                }
+            }
+            if playing && let Some((format, gain)) = play_format {
+                ctx.state
+                    .audio()
+                    .sink()
+                    .submit_pcm(Stream::Dsound, &pcm, format, gain);
             }
             ctx.finish(S_OK)
         }
@@ -882,6 +989,40 @@ fn dispatch_dsound_buffer(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinA
 }
 
 // ── WASAPI COM objects ────────────────────────────────────────────────────────
+
+/// What `IAudioRenderClient::ReleaseBuffer` hands to the host sink: the guest
+/// buffer the frames are in, how many bytes they occupy, and their format.
+///
+/// `None` when the render client has no buffer yet (an app that released
+/// before `GetBuffer`), when the format is one the sink cannot decode, or when
+/// the guest asked to release more frames than the client's buffer holds.
+fn wasapi_release_region(
+    audio: &AudioState,
+    render_client: u64,
+    frames: u32,
+) -> Option<(u64, usize, PcmFormat)> {
+    let client_va = *audio.render_client_to_audio_client.get(&render_client)?;
+    let client = audio.wasapi_clients.get(&client_va)?;
+    if client.render_buf_va == 0 || frames == 0 {
+        return None;
+    }
+    let format = PcmFormat::from_wave(
+        client.format_tag,
+        client.channels,
+        client.sample_rate,
+        client.bits_per_sample,
+    )?;
+    let frame_bytes = usize::try_from(client.bytes_per_frame.max(1)).ok()?;
+    let available = usize::try_from(client.buffer_frames)
+        .ok()?
+        .saturating_mul(frame_bytes)
+        .max(frame_bytes);
+    let length = usize::try_from(frames)
+        .ok()?
+        .saturating_mul(frame_bytes)
+        .min(available);
+    Some((client.render_buf_va, length, format))
+}
 
 fn handle_generic_iunknown(
     ctx: &mut HandlerContext<'_>,
@@ -1103,6 +1244,13 @@ fn dispatch_mmdev_device(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
                     buffer_frames: DEFAULT_WASAPI_BUFFER_FRAMES,
                     bytes_per_frame: u32::from(DEFAULT_CHANNELS)
                         * u32::from(DEFAULT_BITS_PER_SAMPLE / 8),
+                    // The endpoint's own format is the mix format: 32-bit
+                    // IEEE float. `Initialize` overrides it when the guest
+                    // asks for something else.
+                    format_tag: WAVE_FORMAT_IEEE_FLOAT,
+                    channels: DEFAULT_CHANNELS,
+                    sample_rate: DEFAULT_SAMPLE_RATE,
+                    bits_per_sample: DEFAULT_BITS_PER_SAMPLE,
                     started: false,
                     event_handle: 0,
                     render_buf_va: 0,
@@ -1265,10 +1413,31 @@ fn dispatch_audio_client(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
             let fmt_ptr = arg(&mut *ctx.engine, 5)?;
             if fmt_ptr != 0 {
                 let block_align = crate::guest_memory::read_u16(&mut *ctx.engine, fmt_ptr + 12)?;
-                if block_align != 0
-                    && let Some(c) = ctx.state.audio().wasapi_clients.get_mut(&this)
-                {
-                    c.bytes_per_frame = u32::from(block_align);
+                let tag = crate::guest_memory::read_u16(&mut *ctx.engine, fmt_ptr)?;
+                let channels = crate::guest_memory::read_u16(&mut *ctx.engine, fmt_ptr + 2)?;
+                let rate = read_u32(&mut *ctx.engine, fmt_ptr + 4)?;
+                let bits = crate::guest_memory::read_u16(&mut *ctx.engine, fmt_ptr + 14)?;
+                if let Some(c) = ctx.state.audio().wasapi_clients.get_mut(&this) {
+                    if block_align != 0 {
+                        c.bytes_per_frame = u32::from(block_align);
+                    }
+                    // WAVE_FORMAT_EXTENSIBLE names its real format in the
+                    // sub-format GUID; the sink only needs to know float from
+                    // integer, and 32-bit extensible is the mix format's float.
+                    c.format_tag = if tag == WAVE_FORMAT_EXTENSIBLE && bits == 32 {
+                        WAVE_FORMAT_IEEE_FLOAT
+                    } else {
+                        tag
+                    };
+                    if channels != 0 {
+                        c.channels = channels;
+                    }
+                    if rate != 0 {
+                        c.sample_rate = rate;
+                    }
+                    if bits != 0 {
+                        c.bits_per_sample = bits;
+                    }
                 }
             }
             ctx.finish(S_OK)
@@ -1367,6 +1536,9 @@ fn dispatch_audio_client(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
             if let Some(c) = ctx.state.audio().wasapi_clients.get_mut(&this) {
                 c.started = true;
             }
+            // The guest has said "play": open the host device now rather than
+            // on the first released buffer, so the first buffer is not late.
+            ctx.state.audio().sink().start();
             ctx.finish(S_OK)
         }
         // 11: Stop
@@ -1491,6 +1663,16 @@ fn dispatch_audio_render_client(
                 ctx.engine.read_rdx()?,
                 "IAudioRenderClient::ReleaseBuffer",
             )?;
+            if let Some((buffer_va, length, format)) =
+                wasapi_release_region(ctx.state.audio(), this, written)
+            {
+                let mut pcm = vec![0u8; length];
+                read_bytes(&mut *ctx.engine, buffer_va, &mut pcm)?;
+                ctx.state
+                    .audio()
+                    .sink()
+                    .submit_pcm(Stream::Wasapi, &pcm, format, (1.0, 1.0));
+            }
             if let Some(cv) = ctx
                 .state
                 .audio()

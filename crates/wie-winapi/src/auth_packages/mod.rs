@@ -1,12 +1,31 @@
 //! Handles `MSV1_0.dll` (NTLM) and `KERBEROS.dll` (Kerberos) LSA/SSP
-//! authentication packages (Tier 2).
+//! authentication packages (Tier 2), and provides the protocol engines behind
+//! the `secur32.dll` SSPI calls that use them.
 //!
-//! Pure Rust (zero `unsafe`) implementation of every export in Wine 11.0's
-//! `msv1_0.dll` (19 exports) and `kerberos.dll` (11 exports). Provides
-//! package initialization (`SpLsaModeInitialize`, `SpUserModeInitialize`,
-//! `SpInitialize`, `SpInstanceInit`), localhost/IP validation
-//! (`MsvIsIpAddressLocal`, `MsvIsLocalhostAliases`), and honest LSA/KDC
-//! status returns.
+//! Pure Rust (zero `unsafe`), including the primitives: MD4, MD5 and HMAC-MD5 are
+//! implemented in [`md`] so NTLMv2 needs no C hash backend (`cargo tree -i cc`
+//! stays empty) and the key derivations are auditable next to their callers.
+//!
+//! - [`ntlm`] — `NEGOTIATE`/`CHALLENGE`/`AUTHENTICATE` messages, `NTOWFv2`, the
+//!   NTLMv2 blob and its `NTProofStr`, and server-side verification.
+//! - [`kerberos`] — DER-encoded `AP-REQ`/`AP-REP` tokens with RC4-HMAC encryption
+//!   (RFC 4757) and the client/server context state machine.
+//! - [`sspi`] — credential and context objects plus `AcquireCredentialsHandle`,
+//!   `InitializeSecurityContext`, `AcceptSecurityContext` and
+//!   `QueryContextAttributes`, which `secur32.dll` dispatches to.
+//!
+//! The LSA exports themselves (package initialization, `MsvIsIpAddressLocal`,
+//! `MsvIsLocalhostAliases`, …) answer coherently: whatever has a correct answer
+//! gets it, and what needs a domain controller WIE does not have stays an honest
+//! `STATUS_NO_LOGON_SERVERS` rather than a fake session.
+
+mod kerberos;
+mod md;
+mod ntlm;
+pub(crate) mod sspi;
+
+#[cfg(test)]
+mod tests;
 
 use anyhow::Result;
 

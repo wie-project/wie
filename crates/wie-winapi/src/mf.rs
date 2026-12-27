@@ -18,11 +18,18 @@
 //!
 //! Two paths move media, and both do it end to end rather than pretending:
 //!
-//! * `MFCreateSourceReaderFromURL` on a `.wav` bottle file parses the RIFF
-//!   container for real and produces, per `ReadSample`, an `IMFSample` holding
-//!   the next chunk of PCM bytes with a correct 100 ns timestamp and duration.
-//!   A container WIE cannot parse reports `MF_E_UNSUPPORTED_BYTESTREAM_TYPE` —
-//!   no invented frames.
+//! * `MFCreateSourceReaderFromURL` and `MFCreateSourceReaderFromByteStream`
+//!   open a real container and hand out decoded media. Audio goes through
+//!   [`source`]: `symphonia` demuxes WAV/ADPCM, MP1/2/3, AAC, FLAC, OGG/Vorbis
+//!   and MP4/M4A and decodes to interleaved PCM16, so `ReadSample` returns
+//!   samples with real timestamps, `SetCurrentPosition` seeks the demuxer, and
+//!   `GetCurrentMediaType` reports what the decoder actually produces. Video
+//!   goes through [`iso`] and [`h264`]: an MP4 visual track's sample table is
+//!   parsed for real, its H.264 samples are decoded to NV12, and the reader
+//!   reports the coded type as native (`MFVideoFormat_H264`) and the decoded one
+//!   as current (`MFVideoFormat_NV12`) — the shape `mfreadwrite` has. A
+//!   container or codec outside that set reports
+//!   `MF_E_UNSUPPORTED_BYTESTREAM_TYPE` — no invented frames.
 //! * `IMFSinkWriter` writes a real RIFF/WAVE file: `AddStream` +
 //!   `SetInputMediaType` fix the format, `WriteSample` appends the sample bytes
 //!   it is handed, and `Finalize` stamps the header. Samples are written in the
@@ -43,7 +50,9 @@
 //! `IMediaBuffer` would mean calling `Lock` on a guest object, and a host
 //! handler cannot re-enter guest code.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ahash::HashMap;
 use anyhow::{Context as _, Result};
@@ -56,6 +65,12 @@ use crate::guest_string::{read_utf16_lossy, utf16_units_to_le, write_utf16_c_str
 use crate::host_com::{IID_IUNKNOWN, alloc_host_com_object, parse_com_slot};
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
+
+// The reader's decoding half: demuxing and audio decoding in `source`, the MP4
+// visual track's sample table in `iso`, and its H.264 bitstream in `h264`.
+mod h264;
+mod iso;
+mod source;
 
 // ── HRESULTs ────────────────────────────────────────────────────────────────
 
@@ -118,6 +133,8 @@ const MF_VERSION: u32 = 0x0002_0070;
 const STREAM_FIRST_AUDIO: u32 = 0xFFFF_FFFD;
 /// `MF_SOURCE_READER_ALL_STREAMS`.
 const STREAM_ALL: u32 = 0xFFFF_FFFE;
+/// `MF_SOURCE_READER_FIRST_VIDEO_STREAM`.
+const STREAM_FIRST_VIDEO: u32 = 0xFFFF_FFFC;
 
 /// `MF_SOURCE_READERF_ENDOFSTREAM` — `ReadSample` reached the end of the data.
 const READER_F_ENDOFSTREAM: u32 = 0x0000_0002;
@@ -291,6 +308,58 @@ const MF_AUDIO_FORMAT_FLOAT: [u8; 16] = [
 const FORMAT_WAVEFORMATEX: [u8; 16] = [
     0x81, 0x9F, 0x58, 0x05, 0x56, 0xC3, 0xCE, 0x11, 0xBF, 0x01, 0x00, 0xAA, 0x00, 0x55, 0x59, 0x5A,
 ];
+
+// ── Video attribute / media-type GUIDs ──────────────────────────────────────
+//
+// These are `mfapi.h`'s values. A guest reads them back through
+// `IMFMediaType::GetGUID`, so a wrong byte would answer
+// `MF_E_ATTRIBUTENOTFOUND` for a type the reader really did build; only the two
+// subtypes the reader produces are named, because it produces no other.
+
+/// `MFMediaType_Video` = `{73646976-0000-0010-8000-00AA00389B71}` (`vids`).
+const MF_MEDIA_TYPE_VIDEO: [u8; 16] = [
+    0x76, 0x69, 0x64, 0x73, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
+/// `MFVideoFormat_H264` = `{34363248-0000-0010-8000-00AA00389B71}`.
+const MF_VIDEO_FORMAT_H264: [u8; 16] = [
+    0x48, 0x32, 0x36, 0x34, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
+/// `MFVideoFormat_NV12` = `{3231564E-0000-0010-8000-00AA00389B71}`.
+const MF_VIDEO_FORMAT_NV12: [u8; 16] = [
+    0x4E, 0x56, 0x31, 0x32, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
+/// `MF_MT_FRAME_SIZE` = `{1652C33D-D6B2-4012-B834-72030849A37D}` — a `UINT64`
+/// packing width in the high half and height in the low one.
+const MF_MT_FRAME_SIZE: [u8; 16] = [
+    0x3D, 0xC3, 0x52, 0x16, 0xB2, 0xD6, 0x12, 0x40, 0xB8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xA3, 0x7D,
+];
+
+/// `MF_MT_FRAME_RATE` = `{C459A2E8-3D2C-4E44-B132-FEE5156C7BB0}` — the numerator
+/// in the high half and the denominator in the low one.
+const MF_MT_FRAME_RATE: [u8; 16] = [
+    0xE8, 0xA2, 0x59, 0xC4, 0x2C, 0x3D, 0x44, 0x4E, 0xB1, 0x32, 0xFE, 0xE5, 0x15, 0x6C, 0x7B, 0xB0,
+];
+
+/// `MF_MT_INTERLACE_MODE` = `{E2724BB8-E676-4806-B4B2-A8D6EFB44CCD}`.
+const MF_MT_INTERLACE_MODE: [u8; 16] = [
+    0xB8, 0x4B, 0x72, 0xE2, 0x76, 0xE6, 0x06, 0x48, 0xB4, 0xB2, 0xA8, 0xD6, 0xEF, 0xB4, 0x4C, 0xCD,
+];
+
+/// `MF_MT_DEFAULT_STRIDE` = `{644B4E48-1E02-4516-B0EB-C01CA9D49AC6}`.
+const MF_MT_DEFAULT_STRIDE: [u8; 16] = [
+    0x48, 0x4E, 0x4B, 0x64, 0x02, 0x1E, 0x16, 0x45, 0xB0, 0xEB, 0xC0, 0x1C, 0xA9, 0xD4, 0x9A, 0xC6,
+];
+
+/// `MFVideoInterlace_Progressive`.
+const INTERLACE_PROGRESSIVE: u32 = 2;
+
+/// The sample entry fourccs WIE decodes: `avc1` carries its parameter sets in
+/// `avcC`, `avc3` carries them in the samples.
+const CODEC_AVC1: [u8; 4] = *b"avc1";
+const CODEC_AVC3: [u8; 4] = *b"avc3";
 
 // ── Sizes, slots and caps ───────────────────────────────────────────────────
 
@@ -548,29 +617,175 @@ impl PcmFormat {
     }
 }
 
-/// One parsed RIFF/WAVE container: its format and where the PCM payload lives.
-#[derive(Debug, Clone, Copy)]
-struct WavData {
-    format: PcmFormat,
-    offset: usize,
-    len: usize,
+/// One frame a video stream can hand out.
+#[derive(Debug, Clone)]
+struct VideoFrame {
+    /// NV12, `width * height * 3 / 2` bytes.
+    bytes: Vec<u8>,
+    /// Presentation time in 100 ns units.
+    time: i64,
+    duration: i64,
 }
 
-/// One live `IMFSourceReader` over a parsed WAV payload.
-#[derive(Debug, Clone)]
-struct ReaderRecord {
-    format: PcmFormat,
-    /// Guest VA of the `IMFMediaType` this reader reports, owned by the reader.
-    media_type: u64,
-    /// The audio payload, already sliced out of the container.
-    payload: Vec<u8>,
-    /// Cursor inside `payload`, in bytes.
-    position: usize,
-    /// Frames handed out so far — the timestamp base, so timestamps cannot
-    /// drift the way a per-chunk increment would.
-    frames_done: u64,
-    /// Whether stream 0 is selected (`SetStreamSelection`).
+/// One video stream: an MP4 visual track, its sample cursor, and the frames
+/// waiting to be handed out.
+#[derive(Debug)]
+struct VideoStream {
+    track: iso::IsoVideoTrack,
+    /// The container, shared with the audio half: a sample is addressed by
+    /// offset into it.
+    bytes: Arc<[u8]>,
+    /// The track's H.264 bitstream, re-framed and decoded.
+    decoder: h264::H264Stream,
+    /// Index of the next sample to feed the decoder.
+    next_sample: usize,
+    /// Decoded frames not yet in display order.
+    gop: Vec<VideoFrame>,
+    /// Frames in display order.
+    ready: VecDeque<VideoFrame>,
+    /// Timestamp the next frame is expected at, in 100 ns units.
+    cursor: i64,
+    ended: bool,
+}
+
+/// Frames buffered before a GOP is closed for reordering. Thirty is one second
+/// at 30 fps — the longest a caller waits for its first frame — and at 1080p
+/// NV12 it is ~93 MB, which is why the buffer is bounded at all.
+const MAX_REORDER_FRAMES: usize = 30;
+
+impl VideoStream {
+    /// Timestamp the next frame will carry, in 100 ns units.
+    fn next_time(&self) -> i64 {
+        self.ready.front().map_or(self.cursor, |frame| frame.time)
+    }
+
+    /// Whether the track is played out: nothing buffered, nothing left to
+    /// decode. The sample table is the authority, not `ended`, which is only set
+    /// once a decode has already come up empty.
+    fn is_at_end(&self) -> bool {
+        self.ready.is_empty() && self.gop.is_empty() && self.next_sample >= self.track.samples.len()
+    }
+
+    /// The next frame, or `None` at the end of the track.
+    fn read(&mut self) -> Option<VideoFrame> {
+        loop {
+            if let Some(frame) = self.ready.pop_front() {
+                self.cursor = frame.time.saturating_add(frame.duration);
+                return Some(frame);
+            }
+            if self.ended {
+                return None;
+            }
+            if !self.decode_next() {
+                self.ended = true;
+                self.close_gop();
+            }
+        }
+    }
+
+    /// Feed one sample to the decoder. `false` when the table is exhausted.
+    fn decode_next(&mut self) -> bool {
+        loop {
+            let Some(sample) = self.track.samples.get(self.next_sample).copied() else {
+                return false;
+            };
+            self.next_sample = self.next_sample.saturating_add(1);
+            let start = usize::try_from(sample.offset).unwrap_or(usize::MAX);
+            let end = start.saturating_add(usize::try_from(sample.size).unwrap_or(0));
+            // The container is borrowed through a local handle so the sample
+            // slice does not hold `self` while the GOP is closed below.
+            let container = Arc::clone(&self.bytes);
+            let Some(coded) = container.get(start..end) else {
+                continue;
+            };
+            let time = self.track.pts_100ns(&sample);
+            let duration = self.track.duration_100ns(&sample);
+            let keyframe = self.decoder.is_keyframe(coded);
+            if keyframe {
+                // A keyframe opens a new GOP, so the previous one is complete
+                // and can be put into display order.
+                self.close_gop();
+            }
+            let Some(bytes) = self.decoder.decode(coded, keyframe) else {
+                // Not a coded picture, or one this decoder rejects: skip it
+                // rather than hand the previous frame out twice.
+                continue;
+            };
+            self.gop.push(VideoFrame {
+                bytes,
+                time,
+                duration,
+            });
+            if self.gop.len() >= MAX_REORDER_FRAMES {
+                self.close_gop();
+            }
+            return true;
+        }
+    }
+
+    /// Move the buffered GOP into `ready`, earliest presentation first.
+    ///
+    /// A GOP arrives in decode order; sorting by presentation time is what makes
+    /// `ReadSample` monotonic for a stream with B-frames.
+    fn close_gop(&mut self) {
+        if self.gop.is_empty() {
+            return;
+        }
+        self.gop.sort_by_key(|frame| frame.time);
+        for frame in self.gop.drain(..) {
+            self.ready.push_back(frame);
+        }
+    }
+
+    /// Seek to `units` of 100 ns.
+    fn seek(&mut self, units: i64) -> bool {
+        let Some((index, time)) = self.track.seek(units) else {
+            return false;
+        };
+        self.next_sample = index;
+        self.gop.clear();
+        self.ready.clear();
+        self.ended = false;
+        self.cursor = time;
+        self.decoder.reset();
+        true
+    }
+}
+
+/// One stream of a source reader: what it decodes, and the two `IMFMediaType`s
+/// it reports.
+///
+/// `native` is what the container carries; `current` is what `ReadSample`
+/// produces. For audio they describe the same PCM format, because the decoder in
+/// the path is the reader's own; for H.264 video they differ, and that difference
+/// is exactly what `mfreadwrite` reports.
+#[derive(Debug)]
+struct StreamRecord {
+    media: StreamMedia,
+    native: u64,
+    current: u64,
+    /// Whether `ReadSample` serves this stream.
     selected: bool,
+}
+
+#[derive(Debug)]
+enum StreamMedia {
+    Audio(Box<source::AudioStream>),
+    // Boxed: a decoder plus a sample table is two orders of magnitude larger
+    // than a demuxer, and a reader usually has only one of them.
+    Video(Box<VideoStream>),
+}
+
+/// One live `IMFSourceReader` over a demuxed container.
+#[derive(Debug)]
+struct ReaderRecord {
+    /// Every stream, audio first: a file with both gets stream 0 audio and
+    /// stream 1 video.
+    streams: Vec<StreamRecord>,
+    /// Index of the audio stream, when the container has one.
+    audio: Option<usize>,
+    /// Index of the video stream, when the container has one.
+    video: Option<usize>,
 }
 
 /// One live `IMFSinkWriter`.
@@ -715,7 +930,10 @@ impl MfState {
             flush_byte_stream(&record);
         }
         if let Some(record) = self.readers.remove(&object) {
-            self.drop_owned(record.media_type, &mut freed);
+            for stream in record.streams {
+                self.drop_owned(stream.native, &mut freed);
+                self.drop_owned(stream.current, &mut freed);
+            }
         }
         self.writers.remove(&object);
         self.device_managers.remove(&object);
@@ -1193,44 +1411,6 @@ fn read_le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
     let mut raw = [0u8; 2];
     raw.copy_from_slice(slot);
     Some(u16::from_le_bytes(raw))
-}
-
-/// Parse a RIFF/WAVE container into its PCM format and payload window.
-///
-/// `None` when the buffer is not a RIFF/WAVE container, when either required
-/// chunk is missing, or when the format is not one WIE can frame (integer or
-/// IEEE-float PCM). Every chunk walk is bounds-checked, so a truncated or
-/// hostile file fails here instead of reaching a handler.
-fn parse_wav(bytes: &[u8]) -> Option<WavData> {
-    if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" {
-        return None;
-    }
-    let mut format = None;
-    let mut payload = None;
-    let mut cursor = 12usize;
-    while cursor.checked_add(8)? <= bytes.len() {
-        let id = bytes.get(cursor..cursor.checked_add(4)?)?;
-        let size = usize::try_from(read_le_u32(bytes, cursor.checked_add(4)?)?).ok()?;
-        let body = cursor.checked_add(8)?;
-        match id {
-            b"fmt " => format = parse_wave_format(bytes.get(body..body.checked_add(size)?)?),
-            b"data" => {
-                // A streamed WAV may carry 0 (or an overstated) `data` size;
-                // the bytes actually present are the payload.
-                let available = bytes.len().checked_sub(body)?;
-                payload = Some((body, size.min(available)));
-            }
-            _ => {}
-        }
-        // Chunks are word-aligned: an odd payload carries one pad byte.
-        cursor = body.checked_add(size)?.checked_add(size % 2)?;
-    }
-    let (offset, len) = payload?;
-    Some(WavData {
-        format: format?,
-        offset,
-        len,
-    })
 }
 
 /// Decode a `fmt ` chunk payload into the PCM format it describes.
@@ -2600,44 +2780,81 @@ fn dispatch_source_reader(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinA
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
-            if !is_audio_stream(stream) {
-                return ctx.finish(MF_E_INVALIDSTREAMNUMBER);
-            }
             let Some(record) = ctx.state.mf().readers.get(&this) else {
                 return ctx.finish(E_INVALIDARG);
             };
-            write_u32(&mut *ctx.engine, out, u32::from(record.selected))?;
+            let Some(index) = single_stream(record, stream) else {
+                return ctx.finish(MF_E_INVALIDSTREAMNUMBER);
+            };
+            let selected = record
+                .streams
+                .get(index)
+                .is_some_and(|entry| entry.selected);
+            write_u32(&mut *ctx.engine, out, u32::from(selected))?;
             ctx.finish(S_OK)
         }
         // 4: SetStreamSelection(DWORD dwStreamIndex, BOOL fSelected)
         4 => {
             let stream = crate::kernel32::low_u32(ctx.engine.read_rdx()?, "SetStreamSelection")?;
             let selected = ctx.engine.read_r8()? != 0;
-            if !is_audio_stream(stream) {
-                return ctx.finish(MF_E_INVALIDSTREAMNUMBER);
-            }
-            let Some(entry) = ctx.state.mf().readers.get_mut(&this) else {
+            let Some(record) = ctx.state.mf().readers.get_mut(&this) else {
                 return ctx.finish(E_INVALIDARG);
             };
-            entry.selected = selected;
-            ctx.finish(S_OK)
+            match resolve_stream(record, stream) {
+                // `MF_SOURCE_READER_ALL_STREAMS` is the one selector that is
+                // valid here and names more than one stream.
+                Some(StreamSelector::Earliest) => {
+                    for entry in &mut record.streams {
+                        entry.selected = selected;
+                    }
+                    ctx.finish(S_OK)
+                }
+                Some(StreamSelector::One(index)) => match record.streams.get_mut(index) {
+                    Some(entry) => {
+                        entry.selected = selected;
+                        ctx.finish(S_OK)
+                    }
+                    None => ctx.finish(MF_E_INVALIDSTREAMNUMBER),
+                },
+                None => ctx.finish(MF_E_INVALIDSTREAMNUMBER),
+            }
         }
         // 5: GetNativeMediaType(DWORD dwStreamIndex, DWORD dwMediaTypeIndex,
         //                       IMFMediaType **ppMediaType)
         5 => {
             let stream = crate::kernel32::low_u32(ctx.engine.read_rdx()?, "GetNativeMediaType")?;
-            let index = crate::kernel32::low_u32(ctx.engine.read_r8()?, "GetNativeMediaType")?;
+            let media_index =
+                crate::kernel32::low_u32(ctx.engine.read_r8()?, "GetNativeMediaType")?;
             let out = ctx.engine.read_r9()?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
-            if !is_audio_stream(stream) {
-                return ctx.finish(MF_E_INVALIDSTREAMNUMBER);
+            // Scoped so the borrow of the reader ends before the guest copy is
+            // written: `hand_out_media_type` needs the state mutably.
+            let media_type = {
+                let Some(record) = ctx.state.mf().readers.get(&this) else {
+                    return ctx.finish(E_INVALIDARG);
+                };
+                let Some(index) = single_stream(record, stream) else {
+                    return ctx.finish(MF_E_INVALIDSTREAMNUMBER);
+                };
+                let Some(entry) = record.streams.get(index) else {
+                    return ctx.finish(MF_E_INVALIDSTREAMNUMBER);
+                };
+                // Type 0 is what the container carries. Type 1 is the decoded
+                // type when the reader converts at all, which is only true of a
+                // video stream — an audio stream's two objects describe the same
+                // format, so it enumerates one type, not two.
+                match media_index {
+                    0 => Some(entry.native),
+                    1 if matches!(entry.media, StreamMedia::Video(_)) => Some(entry.current),
+                    _ => None,
+                }
+            };
+            match media_type {
+                Some(media_type) => hand_out_media_type(ctx, media_type, out),
+                None => ctx.finish(MF_E_NO_MORE_TYPES),
             }
-            if index != 0 {
-                return ctx.finish(MF_E_NO_MORE_TYPES);
-            }
-            hand_out_media_type(ctx, this, out)
         }
         // 6: GetCurrentMediaType(DWORD dwStreamIndex, IMFMediaType **ppMediaType)
         6 => {
@@ -2646,33 +2863,52 @@ fn dispatch_source_reader(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinA
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
-            if !is_audio_stream(stream) {
-                return ctx.finish(MF_E_INVALIDSTREAMNUMBER);
+            let current = {
+                let Some(record) = ctx.state.mf().readers.get(&this) else {
+                    return ctx.finish(E_INVALIDARG);
+                };
+                let Some(index) = single_stream(record, stream) else {
+                    return ctx.finish(MF_E_INVALIDSTREAMNUMBER);
+                };
+                record.streams.get(index).map(|entry| entry.current)
+            };
+            match current {
+                Some(current) => hand_out_media_type(ctx, current, out),
+                None => ctx.finish(MF_E_INVALIDSTREAMNUMBER),
             }
-            hand_out_media_type(ctx, this, out)
         }
         // 7: SetCurrentMediaType(DWORD, DWORD *pdwReserved, IMFMediaType *)
         7 => {
             let stream = crate::kernel32::low_u32(ctx.engine.read_rdx()?, "SetCurrentMediaType")?;
-            if !is_audio_stream(stream) {
-                return ctx.finish(MF_E_INVALIDSTREAMNUMBER);
-            }
-            // The reader's output type is the file's own format; a caller asking
-            // for anything else is asking for a converter WIE has none of.
             let requested = ctx.engine.read_r9()?;
             if requested == 0 {
                 return ctx.finish(E_POINTER);
             }
-            let ours = ctx
-                .state
-                .mf()
-                .readers
-                .get(&this)
-                .map(|record| record.format);
-            let theirs = ctx.state.mf().format_of(requested);
-            match (ours, theirs) {
-                (Some(ours), Some(theirs)) if ours == theirs => ctx.finish(S_OK),
-                _ => ctx.finish(MF_E_INVALIDMEDIATYPE),
+            let Some(request) = ctx.state.mf().stores.get(&requested).cloned() else {
+                return ctx.finish(E_INVALIDARG);
+            };
+            let Some(record) = ctx.state.mf().readers.get(&this) else {
+                return ctx.finish(E_INVALIDARG);
+            };
+            let Some(index) = single_stream(record, stream) else {
+                return ctx.finish(MF_E_INVALIDSTREAMNUMBER);
+            };
+            let Some(entry) = record.streams.get(index) else {
+                return ctx.finish(MF_E_INVALIDSTREAMNUMBER);
+            };
+            // Either of the reader's own two types is a type it can produce;
+            // anything else would need a converter WIE has none of.
+            let acceptable = [entry.native, entry.current].iter().any(|ours| {
+                ctx.state
+                    .mf()
+                    .stores
+                    .get(ours)
+                    .is_some_and(|ours| same_format(ours, &request))
+            });
+            if acceptable {
+                ctx.finish(S_OK)
+            } else {
+                ctx.finish(MF_E_INVALIDMEDIATYPE)
             }
         }
         // 8: SetCurrentPosition(DWORD dwStreamIndex, const PROPVARIANT
@@ -2680,9 +2916,6 @@ fn dispatch_source_reader(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinA
         8 => {
             let stream = crate::kernel32::low_u32(ctx.engine.read_rdx()?, "SetCurrentPosition")?;
             let position_va = ctx.engine.read_r8()?;
-            if !is_audio_stream(stream) {
-                return ctx.finish(MF_E_INVALIDSTREAMNUMBER);
-            }
             if position_va == 0 {
                 return ctx.finish(E_POINTER);
             }
@@ -2694,31 +2927,20 @@ fn dispatch_source_reader(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinA
             let MfValue::U64(units) = position else {
                 return ctx.finish(E_INVALIDARG);
             };
-            let Some(record) = ctx.state.mf().readers.get(&this).cloned() else {
+            let units = i64::try_from(units).unwrap_or(i64::MAX);
+            let Some(mut record) = ctx.state.mf().readers.remove(&this) else {
                 return ctx.finish(E_INVALIDARG);
             };
-            let block_align = u64::from(record.format.block_align.max(1));
-            let frames = u128::from(units)
-                .saturating_mul(u128::from(record.format.sample_rate))
-                .checked_div(10_000_000)
-                .and_then(|value| u64::try_from(value).ok())
-                .unwrap_or(0);
-            let offset = usize::try_from(frames.saturating_mul(block_align))
-                .unwrap_or(usize::MAX)
-                .min(record.payload.len());
-            let aligned = offset - offset % usize::try_from(block_align).unwrap_or(1);
-            if let Some(entry) = ctx.state.mf().readers.get_mut(&this) {
-                entry.position = aligned;
-                entry.frames_done = u64::try_from(aligned).unwrap_or(0) / block_align;
-            }
-            ctx.finish(S_OK)
+            let status = seek_reader(&mut record, stream, units);
+            ctx.state.mf().readers.insert(this, record);
+            ctx.finish(status)
         }
         // 9: ReadSample(DWORD, DWORD, DWORD *pActualStreamIndex,
         //              DWORD *pdwStreamFlags, LONGLONG *pllTimestamp,
         //              IMFSample **ppSample)
         9 => read_sample(ctx, this),
-        // 10: Flush(DWORD dwStreamIndex) — WIE buffers nothing between calls, so
-        // reading simply continues from the sample it last handed out.
+        // 10: Flush(DWORD dwStreamIndex) — WIE buffers nothing between calls
+        // beyond one packet of decode-ahead, so reading simply continues.
         10 => ctx.finish(S_OK),
         // 11: GetServiceForStream — no media source service behind this reader.
         11 => ctx.finish(MF_E_UNSUPPORTED_SERVICE),
@@ -2728,34 +2950,129 @@ fn dispatch_source_reader(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinA
     }
 }
 
-/// Whether a `ReadSample`/`GetStreamSelection` selector names the audio stream
-/// this reader has.
-const fn is_audio_stream(stream: u32) -> bool {
-    stream == 0 || stream == STREAM_FIRST_AUDIO || stream == STREAM_ALL
+/// What a `dwStreamIndex` argument names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamSelector {
+    /// One concrete stream.
+    One(usize),
+    /// Every selected stream, which only `ReadSample` and
+    /// `SetStreamSelection` accept.
+    Earliest,
 }
 
-/// Hand out a reference to the reader's `IMFMediaType`.
+/// Resolve a `dwStreamIndex` selector against a reader, or `None` when it names
+/// a stream this reader does not have.
+fn resolve_stream(record: &ReaderRecord, stream: u32) -> Option<StreamSelector> {
+    match stream {
+        STREAM_FIRST_AUDIO => record.audio.map(StreamSelector::One),
+        STREAM_FIRST_VIDEO => record.video.map(StreamSelector::One),
+        STREAM_ALL => Some(StreamSelector::Earliest),
+        index => usize::try_from(index)
+            .ok()
+            .filter(|index| *index < record.streams.len())
+            .map(StreamSelector::One),
+    }
+}
+
+/// The one stream `stream` names, for the calls that cannot take a set.
+fn single_stream(record: &ReaderRecord, stream: u32) -> Option<usize> {
+    match resolve_stream(record, stream) {
+        Some(StreamSelector::One(index)) => Some(index),
+        _ => None,
+    }
+}
+
+/// The selected stream whose next chunk comes first — what
+/// `MF_SOURCE_READER_ALL_STREAMS` means to `ReadSample`.
+fn earliest_stream(record: &ReaderRecord) -> Option<usize> {
+    record
+        .streams
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.selected)
+        .min_by_key(|(_, entry)| match &entry.media {
+            StreamMedia::Audio(stream) => stream.next_time(),
+            StreamMedia::Video(stream) => stream.next_time(),
+        })
+        .map(|(index, _)| index)
+}
+
+/// Seek every stream `stream` names. `MF_E_INVALIDREQUEST` when the container
+/// cannot seek — which a reader over an in-memory buffer never is, but a stream
+/// whose track the demuxer could not index is.
+fn seek_reader(record: &mut ReaderRecord, stream: u32, units: i64) -> u64 {
+    match resolve_stream(record, stream) {
+        None => MF_E_INVALIDSTREAMNUMBER,
+        Some(StreamSelector::One(index)) => {
+            if record
+                .streams
+                .get_mut(index)
+                .is_some_and(|entry| seek_stream(entry, units))
+            {
+                S_OK
+            } else {
+                MF_E_INVALIDREQUEST
+            }
+        }
+        Some(StreamSelector::Earliest) => {
+            let mut any = false;
+            let mut all = true;
+            for entry in record.streams.iter_mut().filter(|entry| entry.selected) {
+                any = true;
+                all &= seek_stream(entry, units);
+            }
+            if any && all {
+                S_OK
+            } else {
+                MF_E_INVALIDREQUEST
+            }
+        }
+    }
+}
+
+/// Seek one stream, reporting whether its demuxer could honour the request.
+fn seek_stream(entry: &mut StreamRecord, units: i64) -> bool {
+    match &mut entry.media {
+        StreamMedia::Audio(stream) => stream.seek(units),
+        StreamMedia::Video(stream) => stream.seek(units),
+    }
+}
+
+/// Hand out a reference to a media type the reader owns.
 fn hand_out_media_type(
     ctx: &mut HandlerContext<'_>,
-    reader: u64,
+    media_type: u64,
     out: u64,
 ) -> Result<WinApiHandlerResult> {
-    let media_type = ctx
-        .state
-        .mf()
-        .readers
-        .get(&reader)
-        .map(|record| record.media_type);
-    let Some(media_type) = media_type else {
-        return ctx.finish(E_INVALIDARG);
-    };
     ctx.state.mf().add_ref(media_type);
     write_u64(&mut *ctx.engine, out, media_type)?;
     ctx.finish(S_OK)
 }
 
-/// `IMFSourceReader::ReadSample`: the next `READ_SAMPLE_FRAMES` of PCM, or the
-/// end-of-stream flag once the payload is exhausted.
+/// One pulled chunk: what `ReadSample` copies into an `IMFSample`.
+enum Frame {
+    Audio(source::AudioChunk),
+    Video { frame: VideoFrame, at_end: bool },
+}
+
+/// Pull the next chunk from one stream, or `None` at its end.
+fn pull(media: &mut StreamMedia) -> Option<Frame> {
+    match media {
+        StreamMedia::Audio(stream) => stream.read(READ_SAMPLE_FRAMES).map(Frame::Audio),
+        StreamMedia::Video(stream) => {
+            let frame = stream.read()?;
+            let at_end = stream.is_at_end();
+            Some(Frame::Video { frame, at_end })
+        }
+    }
+}
+
+/// `IMFSourceReader::ReadSample`: the next chunk of the named stream.
+///
+/// The record is taken out of the state map for the duration of the pull
+/// because a stream needs `&mut` while the guest outputs need the engine; it is
+/// put back before any guest memory is written, so a failure below leaves the
+/// reader intact.
 fn read_sample(ctx: &mut HandlerContext<'_>, reader: u64) -> Result<WinApiHandlerResult> {
     let stream = crate::kernel32::low_u32(ctx.engine.read_rdx()?, "ReadSample")?;
     let control = crate::kernel32::low_u32(ctx.engine.read_r8()?, "ReadSample")?;
@@ -2767,47 +3084,56 @@ fn read_sample(ctx: &mut HandlerContext<'_>, reader: u64) -> Result<WinApiHandle
         return ctx.finish(E_POINTER);
     }
     write_u64(&mut *ctx.engine, sample_out, 0)?;
-    if !is_audio_stream(stream) {
-        return ctx.finish(MF_E_INVALIDSTREAMNUMBER);
-    }
     // `MF_SOURCE_READER_CONTROLF_DRAIN` asks a reader to drain a live stream;
-    // this one is a file that is already complete.
+    // these are files that are already complete.
     if control != 0 {
         return ctx.finish(E_INVALIDARG);
     }
-    let Some(record) = ctx.state.mf().readers.get(&reader).cloned() else {
+    let Some(mut record) = ctx.state.mf().readers.remove(&reader) else {
         return ctx.finish(E_INVALIDARG);
     };
-    if actual_out != 0 {
-        write_u32(&mut *ctx.engine, actual_out, 0)?;
-    }
-    if record.position >= record.payload.len() {
+    let resolved = resolve_stream(&record, stream).and_then(|selector| match selector {
+        StreamSelector::One(index) => Some(index),
+        StreamSelector::Earliest => earliest_stream(&record),
+    });
+    let index = match resolved {
+        Some(index) => index,
+        None => {
+            ctx.state.mf().readers.insert(reader, record);
+            return ctx.finish(MF_E_INVALIDSTREAMNUMBER);
+        }
+    };
+    // An unselected stream produces nothing, which `ReadSample` reports as the
+    // end of that stream rather than as an error.
+    let selected = record
+        .streams
+        .get(index)
+        .is_some_and(|entry| entry.selected);
+    let frame = if selected {
+        record
+            .streams
+            .get_mut(index)
+            .and_then(|entry| pull(&mut entry.media))
+    } else {
+        None
+    };
+    ctx.state.mf().readers.insert(reader, record);
+    let actual = u32::try_from(index).unwrap_or(0);
+    let Some(frame) = frame else {
+        if actual_out != 0 {
+            write_u32(&mut *ctx.engine, actual_out, actual)?;
+        }
         if flags_out != 0 {
             write_u32(&mut *ctx.engine, flags_out, READER_F_ENDOFSTREAM)?;
         }
         return ctx.finish(S_OK);
-    }
-    let block_align = usize::from(record.format.block_align.max(1));
-    let want = usize::try_from(READ_SAMPLE_FRAMES)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(block_align);
-    let end = record
-        .position
-        .saturating_add(want)
-        .min(record.payload.len());
-    let chunk = record
-        .payload
-        .get(record.position..end)
-        .unwrap_or(&[])
-        .to_vec();
-    let frames = u64::try_from(chunk.len() / block_align).unwrap_or(0);
-    let time = record.format.frames_to_100ns(record.frames_done);
-    let duration = record.format.frames_to_100ns(frames);
-    let buffer = create_buffer(
-        ctx,
-        u32::try_from(chunk.len()).unwrap_or(u32::MAX),
-        Some(&chunk),
-    )?;
+    };
+    let (bytes, time, duration, at_end) = match frame {
+        Frame::Audio(chunk) => (chunk.pcm, chunk.time, chunk.duration, chunk.at_end),
+        Frame::Video { frame, at_end } => (frame.bytes, frame.time, frame.duration, at_end),
+    };
+    let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    let buffer = create_buffer(ctx, length, Some(&bytes))?;
     if buffer == 0 {
         return ctx.finish(E_OUTOFMEMORY);
     }
@@ -2825,10 +3151,8 @@ fn read_sample(ctx: &mut HandlerContext<'_>, reader: u64) -> Result<WinApiHandle
     entry.buffers.push(buffer);
     entry.time = Some(time);
     entry.duration = Some(duration);
-    let at_end = end >= record.payload.len();
-    if let Some(reader_entry) = ctx.state.mf().readers.get_mut(&reader) {
-        reader_entry.position = end;
-        reader_entry.frames_done = reader_entry.frames_done.saturating_add(frames);
+    if actual_out != 0 {
+        write_u32(&mut *ctx.engine, actual_out, actual)?;
     }
     if flags_out != 0 {
         let flags = if at_end { READER_F_ENDOFSTREAM } else { 0 };
@@ -2844,7 +3168,6 @@ fn read_sample(ctx: &mut HandlerContext<'_>, reader: u64) -> Result<WinApiHandle
     write_u64(&mut *ctx.engine, sample_out, sample)?;
     ctx.finish(S_OK)
 }
-
 // ── IMFSinkWriter ───────────────────────────────────────────────────────────
 
 /// `IMFSinkWriter` (14 slots).
@@ -3707,7 +4030,7 @@ fn handle_mf_create_source_reader_from_url(
         // outside every mapped volume.
         return ctx.finish(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     };
-    open_source_reader(ctx, &bytes, out)
+    open_source_reader(ctx, bytes, out)
 }
 
 /// `HRESULT MFCreateSourceReaderFromByteStream(IMFByteStream *pByteStream,
@@ -3724,46 +4047,190 @@ fn handle_mf_create_source_reader_from_byte_stream(
     let Some(record) = ctx.state.mf().byte_streams.get(&stream).cloned() else {
         return ctx.finish(E_INVALIDARG);
     };
-    open_source_reader(ctx, &record.data, out)
+    open_source_reader(ctx, record.data, out)
 }
 
-/// Parse `bytes` as a WAV container and mint the reader that hands out its PCM.
+/// Demux `bytes` and mint the reader that serves its streams.
+///
+/// Audio comes from [`source`] and video from [`iso`]; either may be absent, and
+/// a container with neither is a byte stream WIE cannot read — which is also
+/// what a container whose only audio track holds no decodable frame reports.
+/// Stream numbering puts audio first: a file with both serves audio as stream 0
+/// and video as stream 1, and the `MF_SOURCE_READER_FIRST_*_STREAM` selectors
+/// resolve against those indices.
 fn open_source_reader(
     ctx: &mut HandlerContext<'_>,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     out: u64,
 ) -> Result<WinApiHandlerResult> {
-    let Some(wav) = parse_wav(bytes) else {
+    // One allocation, two borrowers: `symphonia` reads the container through an
+    // `Arc`, and a video sample is an offset into the same bytes.
+    let container: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+    let audio = source::AudioStream::open(Arc::clone(&container));
+    let video = video_stream(&container);
+    if audio.is_none() && video.is_none() {
         return ctx.finish(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
-    };
-    let payload = bytes
-        .get(wav.offset..wav.offset.saturating_add(wav.len))
-        .unwrap_or(&[])
-        .to_vec();
+    }
+
     let reader = create_object(ctx, HostComIface::MfSourceReader, SOURCE_READER_SLOTS)?;
     if reader == 0 {
         return ctx.finish(E_OUTOFMEMORY);
     }
-    let media_type = create_media_type(ctx)?;
-    if media_type == 0 {
+
+    let mut streams = Vec::with_capacity(2);
+    let mut audio_index = None;
+    let mut video_index = None;
+    let mut streams_ok = true;
+
+    if let Some(stream) = audio {
+        match build_audio_stream(ctx, stream) {
+            Some(entry) => {
+                audio_index = Some(streams.len());
+                streams.push(entry);
+            }
+            None => streams_ok = false,
+        }
+    }
+    if streams_ok && let Some(stream) = video {
+        match build_video_stream(ctx, stream) {
+            Some(entry) => {
+                video_index = Some(streams.len());
+                streams.push(entry);
+            }
+            None => streams_ok = false,
+        }
+    }
+
+    if !streams_ok {
+        release_streams(ctx, streams);
         let blocks = ctx.state.mf().forget(reader);
         free_blocks(ctx, blocks);
         return ctx.finish(E_OUTOFMEMORY);
     }
-    publish_media_type(ctx, media_type, wav.format);
+
     ctx.state.mf().readers.insert(
         reader,
         ReaderRecord {
-            format: wav.format,
-            media_type,
-            payload,
-            position: 0,
-            frames_done: 0,
-            selected: true,
+            streams,
+            audio: audio_index,
+            video: video_index,
         },
     );
     write_u64(&mut *ctx.engine, out, reader)?;
     ctx.finish(S_OK)
+}
+
+/// Demux the MP4 visual track, when it is one WIE can decode.
+///
+/// A track of any other codec is refused rather than exposed as an opaque byte
+/// stream: a video stream that never produces a picture is not what
+/// `GetCurrentMediaType` should promise, and the honest answer is that this byte
+/// stream is unsupported.
+fn video_stream(container: &Arc<[u8]>) -> Option<VideoStream> {
+    let track = iso::open(container)?;
+    if track.codec != CODEC_AVC1 && track.codec != CODEC_AVC3 {
+        tracing::debug!(
+            codec = %String::from_utf8_lossy(&track.codec),
+            "Media Foundation has no decoder for this MP4 video codec"
+        );
+        return None;
+    }
+    let decoder = h264::H264Stream::open(&track.avcc)?;
+    let cursor = track
+        .samples
+        .first()
+        .map_or(0, |sample| track.pts_100ns(sample));
+    Some(VideoStream {
+        track,
+        bytes: Arc::clone(container),
+        decoder,
+        next_sample: 0,
+        gop: Vec::new(),
+        ready: VecDeque::new(),
+        cursor,
+        ended: false,
+    })
+}
+
+/// Build one audio stream: its decoded type, reported as both native and
+/// current.
+fn build_audio_stream(
+    ctx: &mut HandlerContext<'_>,
+    stream: source::AudioStream,
+) -> Option<StreamRecord> {
+    let format = stream.format();
+    let native = create_media_type(ctx).ok().filter(|va| *va != 0)?;
+    publish_media_type(ctx, native, format);
+    let Some(current) = create_media_type(ctx).ok().filter(|va| *va != 0) else {
+        release_media_type(ctx, native);
+        return None;
+    };
+    // The audio reader converts nothing on the way out, so both types describe
+    // the same PCM format; they are still separate objects, because each is
+    // handed out with its own reference and `Release` must not free the other.
+    publish_media_type(ctx, current, format);
+    Some(StreamRecord {
+        media: StreamMedia::Audio(Box::new(stream)),
+        native,
+        current,
+        selected: true,
+    })
+}
+
+/// Build one video stream: the coded type as native, NV12 as current.
+fn build_video_stream(ctx: &mut HandlerContext<'_>, stream: VideoStream) -> Option<StreamRecord> {
+    let width = u32::from(stream.track.width);
+    let height = u32::from(stream.track.height);
+    let frame_rate = stream.track.frame_rate();
+    let native = create_media_type(ctx).ok().filter(|va| *va != 0)?;
+    publish_video_media_type(
+        ctx,
+        native,
+        VideoType {
+            subtype: MF_VIDEO_FORMAT_H264,
+            width,
+            height,
+            frame_rate,
+        },
+    );
+    let Some(current) = create_media_type(ctx).ok().filter(|va| *va != 0) else {
+        release_media_type(ctx, native);
+        return None;
+    };
+    publish_video_media_type(
+        ctx,
+        current,
+        VideoType {
+            subtype: MF_VIDEO_FORMAT_NV12,
+            width,
+            height,
+            frame_rate,
+        },
+    );
+    Some(StreamRecord {
+        media: StreamMedia::Video(Box::new(stream)),
+        native,
+        current,
+        selected: true,
+    })
+}
+
+/// Free the media types of streams that were built but never handed to a
+/// reader.
+fn release_streams(ctx: &mut HandlerContext<'_>, streams: Vec<StreamRecord>) {
+    let mut freed = Vec::new();
+    for stream in streams {
+        ctx.state.mf().drop_owned(stream.native, &mut freed);
+        ctx.state.mf().drop_owned(stream.current, &mut freed);
+    }
+    free_blocks(ctx, freed);
+}
+
+/// Free one media type nothing else references.
+fn release_media_type(ctx: &mut HandlerContext<'_>, media_type: u64) {
+    let mut freed = Vec::new();
+    ctx.state.mf().drop_owned(media_type, &mut freed);
+    free_blocks(ctx, freed);
 }
 
 /// Publish an `IMFMediaType`'s attributes for a PCM format.
@@ -3797,6 +4264,70 @@ fn publish_media_type(ctx: &mut HandlerContext<'_>, media_type: u64, format: Pcm
         MF_MT_SAMPLE_SIZE,
         MfValue::U32(u32::from(format.block_align)),
     );
+}
+
+/// What an `IMFMediaType` for a video stream carries.
+#[derive(Debug, Clone, Copy)]
+struct VideoType {
+    subtype: [u8; 16],
+    width: u32,
+    height: u32,
+    /// Numerator and denominator of the frame rate, when the sample table
+    /// implies one.
+    frame_rate: Option<(u32, u32)>,
+}
+
+/// Publish an `IMFMediaType`'s attributes for a video format.
+fn publish_video_media_type(ctx: &mut HandlerContext<'_>, media_type: u64, spec: VideoType) {
+    let store = ctx.state.mf().store_mut(media_type);
+    store.set(MF_MT_MAJOR_TYPE, MfValue::Guid(MF_MEDIA_TYPE_VIDEO));
+    store.set(MF_MT_SUBTYPE, MfValue::Guid(spec.subtype));
+    store.set(
+        MF_MT_FRAME_SIZE,
+        MfValue::U64(u64::from(spec.width) << 32 | u64::from(spec.height)),
+    );
+    store.set(MF_MT_INTERLACE_MODE, MfValue::U32(INTERLACE_PROGRESSIVE));
+    if let Some((numerator, denominator)) = spec.frame_rate {
+        store.set(
+            MF_MT_FRAME_RATE,
+            MfValue::U64(u64::from(numerator) << 32 | u64::from(denominator)),
+        );
+    }
+    if spec.subtype == MF_VIDEO_FORMAT_NV12 {
+        // NV12's rows are `width` bytes — one luma sample each — so the stride
+        // is the width with no padding.
+        store.set(MF_MT_DEFAULT_STRIDE, MfValue::U32(spec.width));
+    }
+}
+
+/// Whether two media types name the same format.
+///
+/// Major type and subtype always; the frame size for video and the sample
+/// geometry for audio, because a request that changes either is asking for a
+/// conversion rather than for the type it already has.
+fn same_format(ours: &AttributeStore, theirs: &AttributeStore) -> bool {
+    let Some(major) = ours.get(&MF_MT_MAJOR_TYPE) else {
+        return false;
+    };
+    if Some(major) != theirs.get(&MF_MT_MAJOR_TYPE)
+        || ours.get(&MF_MT_SUBTYPE) != theirs.get(&MF_MT_SUBTYPE)
+    {
+        return false;
+    }
+    match major {
+        MfValue::Guid(guid) if *guid == MF_MEDIA_TYPE_VIDEO => {
+            ours.get(&MF_MT_FRAME_SIZE) == theirs.get(&MF_MT_FRAME_SIZE)
+        }
+        MfValue::Guid(guid) if *guid == MF_MEDIA_TYPE_AUDIO => [
+            MF_MT_AUDIO_NUM_CHANNELS,
+            MF_MT_AUDIO_SAMPLES_PER_SECOND,
+            MF_MT_AUDIO_BITS_PER_SAMPLE,
+            MF_MT_AUDIO_BLOCK_ALIGNMENT,
+        ]
+        .iter()
+        .all(|key| ours.get(key) == theirs.get(key)),
+        _ => false,
+    }
 }
 
 /// `HRESULT MFCreateSinkWriterFromURL(LPCWSTR pwszOutputURL, IMFByteStream
@@ -4001,6 +4532,57 @@ fn not_implemented_out(
 mod tests {
     use super::*;
     use wie_cpu::{CpuEngine, IcedCpu};
+
+    /// One parsed RIFF/WAVE container: its format and where the PCM payload
+    /// lives.
+    ///
+    /// Test-only: the reader demuxes through `source`, and this is what checks
+    /// that [`build_wav`] — which the sink writer stamps — produces a container
+    /// a RIFF parser reads back.
+    #[derive(Debug, Clone, Copy)]
+    struct WavData {
+        format: PcmFormat,
+        offset: usize,
+        len: usize,
+    }
+
+    /// Parse a RIFF/WAVE container into its PCM format and payload window.
+    ///
+    /// `None` when the buffer is not a RIFF/WAVE container, when either required
+    /// chunk is missing, or when the format is not one WIE can frame (integer or
+    /// IEEE-float PCM). Every chunk walk is bounds-checked, so a truncated or
+    /// hostile file fails here instead of reaching a handler.
+    fn parse_wav(bytes: &[u8]) -> Option<WavData> {
+        if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" {
+            return None;
+        }
+        let mut format = None;
+        let mut payload = None;
+        let mut cursor = 12usize;
+        while cursor.checked_add(8)? <= bytes.len() {
+            let id = bytes.get(cursor..cursor.checked_add(4)?)?;
+            let size = usize::try_from(read_le_u32(bytes, cursor.checked_add(4)?)?).ok()?;
+            let body = cursor.checked_add(8)?;
+            match id {
+                b"fmt " => format = parse_wave_format(bytes.get(body..body.checked_add(size)?)?),
+                b"data" => {
+                    // A streamed WAV may carry 0 (or an overstated) `data` size;
+                    // the bytes actually present are the payload.
+                    let available = bytes.len().checked_sub(body)?;
+                    payload = Some((body, size.min(available)));
+                }
+                _ => {}
+            }
+            // Chunks are word-aligned: an odd payload carries one pad byte.
+            cursor = body.checked_add(size)?.checked_add(size % 2)?;
+        }
+        let (offset, len) = payload?;
+        Some(WavData {
+            format: format?,
+            offset,
+            len,
+        })
+    }
 
     use crate::WinApiState;
     use crate::test_support::{test_engine, test_environment, test_state};
@@ -4804,6 +5386,425 @@ mod tests {
             E_NOTIMPL,
             "handing bytes back needs a guest IMediaBuffer call"
         );
+    }
+
+    // ── decoded containers ─────────────────────────────────────────────────
+
+    /// Write a `PROPVARIANT` holding `units` of 100 ns — the shape
+    /// `IMFSourceReader::SetCurrentPosition` takes.
+    fn put_time_variant(engine: &mut IcedCpu, address: u64, units: i64) {
+        let mut block = [0u8; PROPVARIANT_SIZE];
+        block[0..2].copy_from_slice(&VT_I8.to_le_bytes());
+        block
+            .get_mut(8..16)
+            .expect("variant payload")
+            .copy_from_slice(&units.to_le_bytes());
+        put_bytes(engine, address, &block);
+    }
+
+    /// Open a reader over a bottle file, through the handlers.
+    fn open_reader(engine: &mut IcedCpu, state: &mut WinApiState, file: &str, out: u64) -> u64 {
+        put_utf16(engine, SCRATCH + 0x1000, file);
+        set_args(engine, SCRATCH + 0x1000, 0, out, 0);
+        assert_eq!(
+            run(engine, state, "MFCreateSourceReaderFromURL"),
+            S_OK,
+            "{file} should open"
+        );
+        let reader = get_u64(engine, out);
+        assert_ne!(reader, 0);
+        reader
+    }
+
+    /// One `ReadSample` through the handlers, as
+    /// `(actual stream, flags, timestamp, sample)`.
+    fn read_one(
+        engine: &mut IcedCpu,
+        state: &mut WinApiState,
+        reader: u64,
+        stream: u32,
+        out: u64,
+    ) -> (u32, u32, u64, u64) {
+        set_args(engine, reader, u64::from(stream), 0, out);
+        set_stack_arg(engine, 4, out + 0x8);
+        set_stack_arg(engine, 5, out + 0x10);
+        set_stack_arg(engine, 6, out + 0x18);
+        assert_eq!(run(engine, state, "IMFSourceReader::Slot9"), S_OK);
+        (
+            get_u32(engine, out),
+            get_u32(engine, out + 0x8),
+            get_u64(engine, out + 0x10),
+            get_u64(engine, out + 0x18),
+        )
+    }
+
+    /// The value stored under `key` in a media type's attribute store.
+    fn type_attribute(state: &mut WinApiState, media_type: u64, key: &[u8; 16]) -> Option<MfValue> {
+        state
+            .mf()
+            .stores
+            .get(&media_type)
+            .and_then(|store| store.get(key))
+            .cloned()
+    }
+
+    /// A silent MPEG-1 Layer III frame, repeated `count` times.
+    ///
+    /// 128 kbps, 44.1 kHz, joint stereo: a 417-byte frame whose side information
+    /// is all zeros, which means every granule codes nothing and a decoder emits
+    /// 1152 silent frames. WIE has no MP3 encoder behind it, and a synthetic
+    /// frame is enough to prove the reader's own path — probe, track, decoder,
+    /// timestamps — without one.
+    fn silent_mp3(count: usize) -> Vec<u8> {
+        const FRAME_BYTES: usize = 417;
+        let mut out = Vec::with_capacity(count.saturating_mul(FRAME_BYTES));
+        for _ in 0..count {
+            let mut frame = vec![0u8; FRAME_BYTES];
+            frame
+                .get_mut(..4)
+                .expect("frame header")
+                .copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+            out.extend_from_slice(&frame);
+        }
+        out
+    }
+
+    /// An `avcC` record naming a four-byte NAL prefix with one SPS and one PPS.
+    fn avcc_record() -> Vec<u8> {
+        let mut record = vec![1, 0x42, 0x00, 0x1E, 0xFF, 0xE1];
+        record.extend_from_slice(&[0x00, 0x02, 0x67, 0x42]);
+        record.push(0x01);
+        record.extend_from_slice(&[0x00, 0x01, 0x68]);
+        record
+    }
+
+    #[test]
+    fn a_reader_reports_its_media_types_and_stream_selection() {
+        let root = temp_root("types");
+        let mut state = state_with_bottle(&root);
+        let (format, wav) = test_wav(1000);
+        std::fs::write(root.join("drive_c").join("clip.wav"), &wav).expect("write clip.wav");
+
+        let mut engine = test_engine();
+        let reader = open_reader(&mut engine, &mut state, r"C:\clip.wav", SCRATCH + 0x2000);
+
+        // Both the native and the current type describe the decoded PCM. The
+        // native getter takes a type index in R8 and the out-pointer in R9; the
+        // current one takes the out-pointer in R8.
+        for (method, r8, r9) in [
+            ("IMFSourceReader::Slot5", 0u64, SCRATCH + 0x2100),
+            ("IMFSourceReader::Slot6", SCRATCH + 0x2100, 0u64),
+        ] {
+            set_args(&mut engine, reader, 0, r8, r9);
+            assert_eq!(run(&mut engine, &mut state, method), S_OK);
+            let media_type = get_u64(&mut engine, SCRATCH + 0x2100);
+            assert_eq!(state.mf().format_of(media_type), Some(format));
+            assert_eq!(
+                type_attribute(&mut state, media_type, &MF_MT_SUBTYPE),
+                Some(MfValue::Guid(MF_AUDIO_FORMAT_PCM))
+            );
+            assert_eq!(
+                type_attribute(&mut state, media_type, &MF_MT_AUDIO_SAMPLES_PER_SECOND),
+                Some(MfValue::U32(44_100))
+            );
+            // The guest gives its reference back; the reader keeps its own.
+            set_args(&mut engine, media_type, 0, 0, 0);
+            assert_eq!(run(&mut engine, &mut state, "IMFMediaType::Slot2"), 1);
+        }
+
+        // An audio stream has one type, not two.
+        set_args(&mut engine, reader, 0, 1, SCRATCH + 0x2200);
+        assert_eq!(
+            run(&mut engine, &mut state, "IMFSourceReader::Slot5"),
+            MF_E_NO_MORE_TYPES
+        );
+
+        // Stream 0 is the audio stream; there is no video stream behind it.
+        set_args(
+            &mut engine,
+            reader,
+            u64::from(STREAM_FIRST_AUDIO),
+            SCRATCH + 0x2300,
+            0,
+        );
+        assert_eq!(run(&mut engine, &mut state, "IMFSourceReader::Slot3"), S_OK);
+        assert_eq!(get_u32(&mut engine, SCRATCH + 0x2300), 1);
+        set_args(
+            &mut engine,
+            reader,
+            u64::from(STREAM_FIRST_VIDEO),
+            SCRATCH + 0x2300,
+            0,
+        );
+        assert_eq!(
+            run(&mut engine, &mut state, "IMFSourceReader::Slot3"),
+            MF_E_INVALIDSTREAMNUMBER
+        );
+
+        // Deselecting turns `ReadSample` into an immediate end of stream.
+        set_args(&mut engine, reader, 0, 0, 0);
+        assert_eq!(run(&mut engine, &mut state, "IMFSourceReader::Slot4"), S_OK);
+        let (actual, flags, _, sample) =
+            read_one(&mut engine, &mut state, reader, 0, SCRATCH + 0x2400);
+        assert_eq!(actual, 0);
+        assert_eq!(flags, READER_F_ENDOFSTREAM);
+        assert_eq!(sample, 0);
+
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn a_reader_seeks_to_a_requested_time() {
+        let root = temp_root("seek");
+        let mut state = state_with_bottle(&root);
+        let (_, wav) = test_wav(44_100);
+        std::fs::write(root.join("drive_c").join("clip.wav"), &wav).expect("write clip.wav");
+
+        let mut engine = test_engine();
+        let reader = open_reader(&mut engine, &mut state, r"C:\clip.wav", SCRATCH + 0x2000);
+
+        // Half a second in: the demuxer lands on the packet at or before the
+        // requested time, and the next sample says where reading really resumed.
+        put_time_variant(&mut engine, SCRATCH + 0x2500, 5_000_000);
+        set_args(&mut engine, reader, 0, SCRATCH + 0x2500, 0);
+        assert_eq!(run(&mut engine, &mut state, "IMFSourceReader::Slot8"), S_OK);
+        let (actual, _, timestamp, sample) =
+            read_one(&mut engine, &mut state, reader, 0, SCRATCH + 0x2600);
+        assert_eq!(actual, 0);
+        assert_ne!(sample, 0);
+        assert!(
+            (4_500_000..=5_000_000).contains(&timestamp),
+            "an accurate seek lands at or before the request, and near it: {timestamp}"
+        );
+
+        // A position naming no time is refused rather than guessed at.
+        put_bytes(&mut engine, SCRATCH + 0x2700, &[0u8; PROPVARIANT_SIZE]);
+        set_args(&mut engine, reader, 0, SCRATCH + 0x2700, 0);
+        assert_eq!(
+            run(&mut engine, &mut state, "IMFSourceReader::Slot8"),
+            E_INVALIDARG
+        );
+
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn an_mp3_reader_decodes_real_frames() {
+        let root = temp_root("mp3");
+        let mut state = state_with_bottle(&root);
+        // Four frames of 1152 samples: 4608 frames at 44.1 kHz.
+        std::fs::write(root.join("drive_c").join("clip.mp3"), silent_mp3(4))
+            .expect("write clip.mp3");
+
+        let mut engine = test_engine();
+        let reader = open_reader(&mut engine, &mut state, r"C:\clip.mp3", SCRATCH + 0x2000);
+
+        // MP3 states no channel count in its frame headers, so the format the
+        // reader reports is the one its decoder actually produced.
+        set_args(&mut engine, reader, 0, SCRATCH + 0x2100, 0);
+        assert_eq!(run(&mut engine, &mut state, "IMFSourceReader::Slot6"), S_OK);
+        let media_type = get_u64(&mut engine, SCRATCH + 0x2100);
+        let format = state.mf().format_of(media_type).expect("a PCM format");
+        assert_eq!(format.channels, 2);
+        assert_eq!(format.sample_rate, 44_100);
+        assert_eq!(format.bits_per_sample, 16);
+
+        // 1024-frame chunks, and every one of them is whole frames.
+        let mut frames = 0u64;
+        let mut first_time = None;
+        for index in 0..6u64 {
+            let out = SCRATCH + 0x2200 + index * 0x40;
+            let (_, flags, timestamp, sample) = read_one(&mut engine, &mut state, reader, 0, out);
+            if sample == 0 {
+                assert_eq!(flags, READER_F_ENDOFSTREAM);
+                break;
+            }
+            if first_time.is_none() {
+                first_time = Some(timestamp);
+            }
+            set_args(&mut engine, sample, out + 0x20, 0, 0);
+            assert_eq!(run(&mut engine, &mut state, "IMFSample::Slot45"), S_OK);
+            let length = get_u32(&mut engine, out + 0x20);
+            assert_eq!(
+                u64::from(length) % u64::from(format.block_align),
+                0,
+                "a chunk is whole frames"
+            );
+            frames = frames.saturating_add(u64::from(length) / u64::from(format.block_align));
+        }
+        assert_eq!(frames, 4 * 1152, "every sample the file holds is decoded");
+        assert_eq!(first_time, Some(0));
+
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn an_mp4_video_track_reaches_the_guest_as_coded_and_decoded_types() {
+        let root = temp_root("mp4");
+        let mut state = state_with_bottle(&root);
+        // Two IDR-shaped samples of bytes this decoder cannot reconstruct. What
+        // is real, and what this test covers, is the demux: geometry, sample
+        // table, media types, seeking. A decoder that refuses is reported as the
+        // end of the stream, never as an invented frame.
+        // Filler NAL units (type 12) are not coded pictures, so this track
+        // decodes to nothing and the end-of-stream path is what the guest sees.
+        let samples = vec![
+            vec![0u8, 0, 0, 2, 0x0C, 0x80],
+            vec![0u8, 0, 0, 2, 0x0C, 0x80],
+        ];
+        let mp4 = iso::fixture::mp4_avc1(&samples, &avcc_record(), 16, 16);
+        std::fs::write(root.join("drive_c").join("clip.mp4"), &mp4).expect("write clip.mp4");
+
+        let mut engine = test_engine();
+        let reader = open_reader(&mut engine, &mut state, r"C:\clip.mp4", SCRATCH + 0x2000);
+
+        // Native type 0 is the coded track. A video-only file serves it as
+        // stream 0: stream numbers are the reader's own, in container order.
+        set_args(&mut engine, reader, 0, 0, SCRATCH + 0x2100);
+        assert_eq!(run(&mut engine, &mut state, "IMFSourceReader::Slot5"), S_OK);
+        let coded = get_u64(&mut engine, SCRATCH + 0x2100);
+        assert_eq!(
+            type_attribute(&mut state, coded, &MF_MT_MAJOR_TYPE),
+            Some(MfValue::Guid(MF_MEDIA_TYPE_VIDEO))
+        );
+        assert_eq!(
+            type_attribute(&mut state, coded, &MF_MT_SUBTYPE),
+            Some(MfValue::Guid(MF_VIDEO_FORMAT_H264))
+        );
+        assert_eq!(
+            type_attribute(&mut state, coded, &MF_MT_FRAME_SIZE),
+            Some(MfValue::U64(u64::from(16u32) << 32 | 16))
+        );
+
+        // Native type 1 is what the reader decodes to.
+        set_args(&mut engine, reader, 0, 1, SCRATCH + 0x2200);
+        assert_eq!(run(&mut engine, &mut state, "IMFSourceReader::Slot5"), S_OK);
+        let decoded = get_u64(&mut engine, SCRATCH + 0x2200);
+        assert_ne!(decoded, coded);
+        assert_eq!(
+            type_attribute(&mut state, decoded, &MF_MT_SUBTYPE),
+            Some(MfValue::Guid(MF_VIDEO_FORMAT_NV12))
+        );
+        assert_eq!(
+            type_attribute(&mut state, decoded, &MF_MT_DEFAULT_STRIDE),
+            Some(MfValue::U32(16))
+        );
+
+        // The current type is the decoded one, as `mfreadwrite` reports.
+        set_args(&mut engine, reader, 0, SCRATCH + 0x2300, 0);
+        assert_eq!(run(&mut engine, &mut state, "IMFSourceReader::Slot6"), S_OK);
+        assert_eq!(get_u64(&mut engine, SCRATCH + 0x2300), decoded);
+
+        // A third native type does not exist.
+        set_args(&mut engine, reader, 0, 2, SCRATCH + 0x2400);
+        assert_eq!(
+            run(&mut engine, &mut state, "IMFSourceReader::Slot5"),
+            MF_E_NO_MORE_TYPES
+        );
+
+        // Video is stream 0 here; the audio selectors resolve to nothing.
+        set_args(
+            &mut engine,
+            reader,
+            u64::from(STREAM_FIRST_VIDEO),
+            SCRATCH + 0x2500,
+            0,
+        );
+        assert_eq!(run(&mut engine, &mut state, "IMFSourceReader::Slot3"), S_OK);
+        // `GetStreamSelection` reports a BOOL, not the stream index.
+        assert_eq!(get_u32(&mut engine, SCRATCH + 0x2500), 1);
+        set_args(
+            &mut engine,
+            reader,
+            u64::from(STREAM_FIRST_AUDIO),
+            SCRATCH + 0x2500,
+            0,
+        );
+        assert_eq!(
+            run(&mut engine, &mut state, "IMFSourceReader::Slot3"),
+            MF_E_INVALIDSTREAMNUMBER
+        );
+
+        // Seeking is the sample table's job, and it answers for video too.
+        put_time_variant(&mut engine, SCRATCH + 0x2600, 100_000);
+        set_args(&mut engine, reader, 0, SCRATCH + 0x2600, 0);
+        assert_eq!(run(&mut engine, &mut state, "IMFSourceReader::Slot8"), S_OK);
+
+        // The samples are not real H.264, so the decoder yields no frames.
+        let (_, flags, _, sample) = read_one(&mut engine, &mut state, reader, 0, SCRATCH + 0x2700);
+        assert_eq!(sample, 0);
+        assert_eq!(flags, READER_F_ENDOFSTREAM);
+
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn a_byte_stream_reader_serves_the_same_stream_as_a_url_reader() {
+        let root = temp_root("bytestream-reader");
+        let mut state = state_with_bottle(&root);
+        let (format, wav) = test_wav(100);
+        std::fs::write(root.join("drive_c").join("clip.wav"), &wav).expect("write clip.wav");
+
+        let mut engine = test_engine();
+        put_utf16(&mut engine, SCRATCH + 0x1000, r"C:\clip.wav");
+        set_args(&mut engine, SCRATCH + 0x1000, SCRATCH + 0x2000, 0, 0);
+        assert_eq!(
+            run(&mut engine, &mut state, "MFCreateByteStreamOnFile"),
+            S_OK
+        );
+        let stream = get_u64(&mut engine, SCRATCH + 0x2000);
+
+        set_args(&mut engine, stream, 0, SCRATCH + 0x2100, 0);
+        assert_eq!(
+            run(
+                &mut engine,
+                &mut state,
+                "MFCreateSourceReaderFromByteStream"
+            ),
+            S_OK
+        );
+        let reader = get_u64(&mut engine, SCRATCH + 0x2100);
+        assert_ne!(reader, 0);
+
+        set_args(
+            &mut engine,
+            reader,
+            u64::from(STREAM_FIRST_AUDIO),
+            SCRATCH + 0x2200,
+            0,
+        );
+        assert_eq!(run(&mut engine, &mut state, "IMFSourceReader::Slot6"), S_OK);
+        let media_type = get_u64(&mut engine, SCRATCH + 0x2200);
+        assert_eq!(state.mf().format_of(media_type), Some(format));
+
+        let (_, flags, _, sample) = read_one(&mut engine, &mut state, reader, 0, SCRATCH + 0x2300);
+        assert_ne!(sample, 0);
+        assert_eq!(flags, READER_F_ENDOFSTREAM, "100 frames fit one chunk");
+
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn a_container_with_nothing_decodable_in_it_is_refused() {
+        let root = temp_root("undecodable");
+        let mut state = state_with_bottle(&root);
+        // A FLAC stream marker with no frames in it: the container probes, the
+        // decoder exists, and there is nothing to hand out.
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+        flac.extend_from_slice(&[0u8; 34]);
+        std::fs::write(root.join("drive_c").join("empty.flac"), &flac).expect("write empty.flac");
+
+        let mut engine = test_engine();
+        put_utf16(&mut engine, SCRATCH + 0x1000, r"C:\empty.flac");
+        set_args(&mut engine, SCRATCH + 0x1000, 0, SCRATCH + 0x2000, 0);
+        assert_eq!(
+            run(&mut engine, &mut state, "MFCreateSourceReaderFromURL"),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+        assert_eq!(get_u64(&mut engine, SCRATCH + 0x2000), 0);
+
+        drop(std::fs::remove_dir_all(&root));
     }
 
     #[test]

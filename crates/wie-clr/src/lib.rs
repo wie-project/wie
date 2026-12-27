@@ -26,21 +26,43 @@
 //! | [`schema`] | the II.22 table schema and II.24.2.6 column-width rules |
 //! | [`tables`] | typed table rows and the lookups between them |
 //! | [`types`] | [`ClrType`], [`ClrValue`], and signature decoding |
+//! | [`typesystem`] | type identity, base chains, vtables, layouts, reified generics |
+//! | [`resolve`] | `AssemblyRef`/`TypeRef`/`MemberRef`/`MethodSpec` resolution |
 //! | [`heap`] | the arena-indexed mark-and-sweep managed heap |
 //! | [`opcodes`] | the CIL opcode table |
 //! | [`cil`] | method-body headers, instruction decoding, exception clauses |
-//! | [`vm`] | modules, frames, call resolution |
+//! | [`vm`] | modules, frames, nested runs, the [`HostBridge`] seam |
 //! | [`dispatch`] | the instruction loop |
-//! | [`exec`] | locals, arithmetic, conversions, branches |
-//! | [`objects`] | object, array, string and field instructions |
-//! | [`exceptions`] | throw, `finally` unwinding, cast/type checks |
+//! | [`exec`] | locals, arithmetic, conversions, branches, calls |
+//! | [`objects`] | object, array, string, field, block and typed-reference instructions |
+//! | [`statics`] | static fields, `.cctor`, and `FieldRVA` seed data |
+//! | [`delegates`] | delegate construction, invocation lists, `Invoke` |
+//! | [`exceptions`] | throw, `finally`/filter unwinding, cast/type checks |
 //! | [`intrinsics`] | the built-in `System.*` surface |
+//!
+//! # What it implements
+//!
+//! `callvirt` and `constrained.` dispatch through a vtable built per constructed
+//! type, interface methods resolve through the implementing type, delegates are
+//! real objects over an invocation list, generic instantiations are reified (a
+//! `MethodSpec` runs with its type arguments substituted, and a generic type's
+//! static fields are stored per instantiation), value types round-trip through
+//! locals, fields and `box`, static fields carry a `.cctor` and `FieldRVA` seed
+//! data, and assemblies bind through [`HostBridge::load_assembly`].
 //!
 //! # Deliberate limits
 //!
-//! `callvirt` dispatches statically (there is no vtable), a `MethodSpec` runs its
-//! `MethodDef` with type parameters erased, and static fields are not modelled.
-//! Each is stated at the point it matters in [`vm`] and [`exec`].
+//! * `arglist` and varargs call sites need per-call-site signatures, which this
+//!   reader does not model; the opcode reports `Unsupported` rather than lying.
+//! * A managed pointer names one address-table cell, so `cpblk`/`initblk` work
+//!   per cell (byte-granular within a scalar) and `localloc` hands back a managed
+//!   byte array instead of a raw stack reservation. There is no pointer
+//!   arithmetic, because the model has no raw addresses.
+//! * `System.Threading` is cooperative: threads, `Monitor` and `Interlocked` are
+//!   answered by the intrinsic surface, not by real parallelism.
+//! * The BCL is the intrinsic surface, not a loaded `System.Private.CoreLib`, so
+//!   a member the intrinsics do not know is a `NotFound` error rather than a
+//!   managed `MissingMethodException`.
 //!
 //! # Safety
 //!
@@ -55,6 +77,7 @@
 )]
 
 pub mod cil;
+pub mod delegates;
 pub mod dispatch;
 pub mod error;
 pub mod exceptions;
@@ -64,11 +87,16 @@ pub mod intrinsics;
 pub mod metadata;
 pub mod objects;
 pub mod opcodes;
+pub mod resolve;
 pub mod schema;
+pub mod statics;
 pub mod tables;
 pub mod types;
+pub mod typesystem;
 pub mod vm;
 
+#[cfg(test)]
+mod ecma_tests;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]
@@ -84,5 +112,8 @@ pub use tables::{
     GenericParamRow, ImplMapRow, InterfaceImplRow, MethodDefRow, MethodSpecRow, ModuleRefRow,
     ModuleRow, ParamRow, StandAloneSigRow, TypeDefRow, TypeRefRow,
 };
-pub use types::{ClrType, ClrValue, FieldSignature, LocalVarSig, MethodSignature, TypeId};
+pub use types::{
+    Addr, ClrType, ClrValue, FieldSignature, LocalVarSig, MethodSignature, StaticKey, TypeId,
+    instantiation_from_blob, type_from_blob,
+};
 pub use vm::{ClrVm, HostBridge, MethodHandle, ModuleHandle, NullHost};

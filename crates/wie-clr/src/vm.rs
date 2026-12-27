@@ -1,24 +1,27 @@
 //! The CIL execution engine: modules, call frames, and call resolution.
 //!
-//! [`ClrVm`] owns the managed heap, a stack of call frames, and one flat slot
-//! arena holding every live frame's locals and arguments. Managed pointers
-//! (`ldloca`, `ldarga`, `unbox`) are indices into that arena, which is why
-//! `ldind`/`stind` need no raw addresses and the crate stays `unsafe`-free.
+//! [`ClrVm`] owns the managed heap, a stack of call frames, one flat slot arena
+//! holding every live frame's locals and arguments, and an address table that
+//! gives every managed pointer a name. A managed pointer (`ldloca`, `ldarga`,
+//! `ldflda`, `ldelema`, `unbox`) is an index into that address table, which is
+//! why `ldind`/`stind` need no raw addresses and the crate stays `unsafe`-free.
 //!
 //! Execution is an explicit loop over frames ([`crate::dispatch`]), never host
-//! recursion, so a guest call depth cannot overflow the host stack. This module
-//! owns module loading, frame setup and call-token resolution; the instruction
-//! semantics live in [`crate::exec`], [`crate::objects`] and
-//! [`crate::exceptions`].
+//! recursion, so a guest call depth cannot overflow the host stack. A nested
+//! loop (`run_from`) exists for the one construct that runs *inside* an
+//! instruction: a type's `.cctor`, which must complete before the field or call
+//! that triggered it continues.
 //!
-//! # What is deliberately shallow
+//! # Where the CLR semantics live
 //!
-//! * `callvirt` dispatches statically — the token names the method and there is
-//!   no vtable, so interface dispatch picks the statically named method.
-//! * Generic instantiations are decoded and carried, but a `MethodSpec` runs the
-//!   underlying `MethodDef` with type parameters erased.
-//! * `try`/`catch`/`finally`/`fault` unwinding runs the `finally` clauses of each
-//!   frame the exception passes through, innermost clause first.
+//! | concern | module |
+//! |---|---|
+//! | type identity, base chains, vtables, layouts, generics | [`crate::typesystem`] |
+//! | `AssemblyRef`/`TypeRef`/`MemberRef` and `MethodSpec` resolution | [`crate::resolve`] |
+//! | static fields, `.cctor`, `FieldRVA` seed data | [`crate::statics`] |
+//! | instruction semantics | [`crate::exec`], [`crate::objects`], [`crate::exceptions`] |
+//! | delegates and their invocation lists | [`crate::delegates`] |
+//! | the built-in `System.*` surface | [`crate::intrinsics`] |
 
 use std::rc::Rc;
 
@@ -28,12 +31,15 @@ use crate::cil::{MethodBody, Operand};
 use crate::error::{ClrError, ClrResult};
 use crate::heap::{ClrObject, GcHeap, GcId, GcStats};
 use crate::metadata::{Metadata, table};
-use crate::types::{ClrType, ClrValue, LocalVarSig, MethodSignature, TypeId};
+use crate::types::{Addr, ClrType, ClrValue, LocalVarSig, MethodSignature, StaticKey, TypeId};
+use crate::typesystem::{InitState, TypeRegistry};
 
 /// Services the CLR needs from the Windows side of the emulator.
 ///
-/// Implemented by `wie-winapi` (Wave 2); `wie-clr` never depends on it, which
-/// keeps the dependency arrow pointing one way (see `scripts/check.sh`).
+/// Implemented by `wie-winapi`; `wie-clr` never depends on it, which keeps the
+/// dependency arrow pointing one way (see `scripts/check.sh`). Every method that
+/// is not obviously needed by pure managed code has a default, so a test bridge
+/// implements three methods and a real one overrides what it can serve.
 pub trait HostBridge {
     /// Call an unmanaged function (`kernel32.dll!GetTickCount`, ...).
     fn invoke_pinvoke(&mut self, dll: &str, func: &str, args: &[ClrValue]) -> ClrResult<ClrValue>;
@@ -43,6 +49,38 @@ pub trait HostBridge {
 
     /// Load an assembly by name; `None` when the host cannot find it.
     fn load_assembly(&mut self, name: &str) -> Option<Vec<u8>>;
+
+    /// Read a file for `System.IO`.
+    ///
+    /// `None` is "no such file, or the host cannot reach it": `System.IO` turns
+    /// that into a `FileNotFoundException`, which is what a guest can handle.
+    fn read_file(&mut self, path: &str) -> Option<Vec<u8>> {
+        let _ = path;
+        None
+    }
+
+    /// Write a file for `System.IO`; `false` when the host cannot.
+    fn write_file(&mut self, path: &str, bytes: &[u8]) -> bool {
+        let _ = (path, bytes);
+        false
+    }
+
+    /// Whether a file exists, for `System.IO.File.Exists`.
+    fn file_exists(&mut self, path: &str) -> bool {
+        let _ = path;
+        false
+    }
+
+    /// The guest's current directory, for `System.IO.Directory`.
+    fn current_directory(&mut self) -> Option<String> {
+        None
+    }
+
+    /// One environment variable, for `System.Environment.GetEnvironmentVariable`.
+    fn environment_variable(&mut self, name: &str) -> Option<String> {
+        let _ = name;
+        None
+    }
 }
 
 /// A [`HostBridge`] that satisfies nothing: P/Invoke fails, console writes are
@@ -88,6 +126,7 @@ struct SectionMap {
 #[derive(Debug, Clone)]
 pub(crate) struct LoadedModule {
     name: String,
+    assembly_name: String,
     bytes: Vec<u8>,
     metadata_offset: usize,
     metadata_size: usize,
@@ -106,7 +145,17 @@ impl LoadedModule {
         Metadata::parse(slice)
     }
 
-    fn rva_to_offset(&self, rva: u32) -> ClrResult<usize> {
+    /// The module's own name (`test.exe`).
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The assembly name the module declares, or its file name.
+    pub(crate) fn assembly_name(&self) -> &str {
+        &self.assembly_name
+    }
+
+    pub(crate) fn rva_to_offset(&self, rva: u32) -> ClrResult<usize> {
         map_rva(&self.sections, rva).ok_or_else(|| {
             ClrError::metadata(format!(
                 "{}: RVA {rva:#010x} is not inside any section",
@@ -121,6 +170,20 @@ impl LoadedModule {
             ClrError::cil(format!("{}: method body is past the image", self.name))
         })?;
         MethodBody::parse(tail)
+    }
+
+    /// `len` bytes of image data at `rva` (`FieldRVA` seed data).
+    pub(crate) fn data_at(&self, rva: u32, len: usize) -> ClrResult<&[u8]> {
+        let offset = self.rva_to_offset(rva)?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| ClrError::metadata("field data range overflow"))?;
+        self.bytes.get(offset..end).ok_or_else(|| {
+            ClrError::metadata(format!(
+                "{}: {len} bytes at RVA {rva:#010x} run past the image",
+                self.name
+            ))
+        })
     }
 }
 
@@ -139,26 +202,90 @@ fn map_rva(sections: &[SectionMap], rva: u32) -> Option<usize> {
     None
 }
 
+/// A pre-resolved call: the method, its instantiated signature, and the generic
+/// arguments its body runs with.
+///
+/// One struct serves all three call flavours so that the dispatcher, the frame
+/// bookkeeping and the intrinsics agree about what is being called: a
+/// `MethodSpec`'s instantiation is visible to the callee, and an intrinsic sees
+/// the *constructed* type name (`List<int32>`, not `List`1`).
+#[derive(Debug, Clone)]
+pub(crate) struct CallSite {
+    /// The `MethodDef` that will execute, when there is one.
+    pub(crate) handle: Option<MethodHandle>,
+    /// The declaring type's instantiated name.
+    pub(crate) type_name: String,
+    /// The declaring type, when it is a registered type.
+    pub(crate) type_id: Option<TypeId>,
+    /// The method name.
+    pub(crate) method: String,
+    /// The signature, with the type's and the method's arguments substituted.
+    pub(crate) signature: MethodSignature,
+    /// Reified type arguments of the declaring type.
+    pub(crate) type_args: Vec<TypeId>,
+    /// Reified type arguments of the method itself.
+    pub(crate) method_args: Vec<TypeId>,
+}
+
+impl CallSite {
+    /// Whether the called method returns anything.
+    pub(crate) fn returns_value(&self) -> bool {
+        self.signature.ret != ClrType::Void
+    }
+
+    /// How many arguments the call consumes (`this` included).
+    pub(crate) fn arg_count(&self) -> usize {
+        self.signature.params.len() + usize::from(self.signature.has_this)
+    }
+}
+
 /// What a call token resolved to.
 #[derive(Debug, Clone)]
 pub(crate) enum CallTarget {
     /// A CIL method in a loaded module.
-    Method {
-        handle: MethodHandle,
-        signature: MethodSignature,
-    },
+    Method(CallSite),
     /// A P/Invoke into an unmanaged DLL.
     PInvoke {
+        /// DLL name as the metadata spells it.
         dll: String,
+        /// Entry point name (or `#ordinal`).
         func: String,
-        signature: MethodSignature,
+        /// The call it implements.
+        site: CallSite,
     },
     /// A CLR intrinsic implemented in Rust (`System.Console::WriteLine`).
-    Intrinsic {
-        type_name: String,
-        method: String,
-        signature: MethodSignature,
-    },
+    Intrinsic(CallSite),
+}
+
+impl CallTarget {
+    /// The site this target describes.
+    pub(crate) fn site(&self) -> &CallSite {
+        match self {
+            Self::Method(site) | Self::Intrinsic(site) => site,
+            Self::PInvoke { site, .. } => site,
+        }
+    }
+}
+
+/// What the caller should do with a frame's result when it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReturnAction {
+    /// Push a copy of the value now in this slot (`newobj` on a struct, whose
+    /// constructor writes into a slot the caller owns).
+    CopySlot(usize),
+    /// Put the returned value in [`ClrVm::return_value`] instead of on the
+    /// caller's stack, which is how a nested run (a delegate's invocation list)
+    /// collects each call's result.
+    Capture,
+}
+
+/// The exception filter currently running in a frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FilterState {
+    /// The exception being filtered.
+    pub(crate) exception: GcId,
+    /// The clause whose filter is running.
+    pub(crate) clause: usize,
 }
 
 /// One call frame.
@@ -176,6 +303,7 @@ pub(crate) struct Frame {
     pub(crate) last_offset: u32,
     pub(crate) stack: Vec<ClrValue>,
     pub(crate) slot_base: usize,
+    pub(crate) addr_base: usize,
     pub(crate) local_count: usize,
     pub(crate) arg_count: usize,
     pub(crate) returns_void: bool,
@@ -188,6 +316,22 @@ pub(crate) struct Frame {
     pub(crate) unwinding: Option<GcId>,
     /// Clause indices whose `finally` already ran, so it cannot run twice.
     pub(crate) finished_finallys: Vec<usize>,
+    /// The `constrained.` prefix's type token, consumed by the next call.
+    pub(crate) constrained: Option<u32>,
+    /// Whether the next call is a `tail.` call.
+    pub(crate) tail: bool,
+    /// The exception filter running in this frame, if any.
+    pub(crate) filter: Option<FilterState>,
+    /// Reified type arguments of the executing method's declaring type.
+    pub(crate) type_args: Vec<TypeId>,
+    /// Reified type arguments of the executing method.
+    pub(crate) method_args: Vec<TypeId>,
+    /// The exception the innermost `catch` handler is handling (`rethrow`).
+    pub(crate) handler_exception: Option<GcId>,
+    /// The instantiated type that declares the executing method.
+    pub(crate) owner: Option<TypeId>,
+    /// What the caller does with this frame's result.
+    pub(crate) on_return: Option<ReturnAction>,
 }
 
 /// An internal step failure: a managed exception or a runtime error.
@@ -210,7 +354,7 @@ impl Control {
 }
 
 /// Maximum call depth before the VM reports an overflow.
-pub(crate) const MAX_FRAMES: usize = 1024;
+pub(crate) const MAX_FRAMES: usize = 4096;
 
 /// The CLR virtual machine.
 #[derive(Debug)]
@@ -219,12 +363,30 @@ pub struct ClrVm<H: HostBridge> {
     pub(crate) host: H,
     pub(crate) modules: Vec<LoadedModule>,
     bodies: HashMap<(usize, u32), Rc<MethodBody>>,
+    /// Type identities, base chains, vtables and layouts.
+    pub(crate) types: TypeRegistry,
+    /// The address table managed pointers index.
+    pub(crate) addrs: Vec<Addr>,
+    /// Static field storage, keyed by declaring type instance and field row.
+    pub(crate) statics: HashMap<StaticKey, ClrValue>,
+    /// `FieldRVA` seed data, keyed by `(module, field row)`.
+    pub(crate) rva_data: HashMap<(usize, u32), Vec<u8>>,
+    /// Which types have run their `.cctor`.
+    pub(crate) initialized: HashMap<TypeId, InitState>,
+    /// Assembly simple name → loaded module (`None` once a load failed).
+    pub(crate) assembly_cache: HashMap<String, Option<usize>>,
+    /// `(module, TypeRef row)` → the resolved type.
+    pub(crate) type_ref_cache: HashMap<(usize, u32), TypeId>,
     pub(crate) frames: Vec<Frame>,
     pub(crate) slots: Vec<ClrValue>,
-    type_names: Vec<String>,
-    type_ids: HashMap<String, TypeId>,
     pub(crate) return_value: Option<ClrValue>,
     pub(crate) current_exception: Option<GcId>,
+    /// Where the next exception search resumes inside the current frame.
+    pub(crate) exception_cursor: usize,
+    /// An exception an intrinsic raised, turned into an unwind by the caller.
+    pub(crate) pending_exception: Option<GcId>,
+    /// The frame count a nested run must not unwind below.
+    pub(crate) unwind_floor: usize,
 }
 
 impl<H: HostBridge> ClrVm<H> {
@@ -235,12 +397,20 @@ impl<H: HostBridge> ClrVm<H> {
             host,
             modules: Vec::new(),
             bodies: HashMap::default(),
+            types: TypeRegistry::new(),
+            addrs: Vec::new(),
+            statics: HashMap::default(),
+            rva_data: HashMap::default(),
+            initialized: HashMap::default(),
+            assembly_cache: HashMap::default(),
+            type_ref_cache: HashMap::default(),
             frames: Vec::new(),
             slots: Vec::new(),
-            type_names: Vec::new(),
-            type_ids: HashMap::default(),
             return_value: None,
             current_exception: None,
+            exception_cursor: 0,
+            pending_exception: None,
+            unwind_floor: 0,
         }
     }
 
@@ -281,28 +451,18 @@ impl<H: HostBridge> ClrVm<H> {
     /// A loaded module's name.
     #[must_use]
     pub fn module_name(&self, module: ModuleHandle) -> Option<&str> {
-        self.modules
-            .get(module.0)
-            .map(|loaded| loaded.name.as_str())
+        self.modules.get(module.0).map(|loaded| loaded.name())
     }
 
     /// Register (or look up) a runtime type by name.
     pub fn type_id_for(&mut self, full_name: &str) -> TypeId {
-        if let Some(id) = self.type_ids.get(full_name) {
-            return *id;
-        }
-        let id = TypeId(u32::try_from(self.type_names.len()).unwrap_or(u32::MAX));
-        self.type_names.push(full_name.to_owned());
-        self.type_ids.insert(full_name.to_owned(), id);
-        id
+        self.types.id_for_name(full_name)
     }
 
     /// The name of a registered type.
     #[must_use]
     pub fn type_name(&self, id: TypeId) -> Option<&str> {
-        self.type_names
-            .get(usize::try_from(id.index()).ok()?)
-            .map(String::as_str)
+        self.types.name_of(id)
     }
 
     /// Allocate a managed string.
@@ -318,7 +478,7 @@ impl<H: HostBridge> ClrVm<H> {
 
     /// Load a managed PE image (a .NET assembly) from memory.
     pub fn load_module_bytes(&mut self, name: &str, bytes: Vec<u8>) -> ClrResult<ModuleHandle> {
-        let (metadata_offset, metadata_size, sections, entry) = {
+        let (metadata_offset, metadata_size, sections, entry, assembly_name) = {
             let image = wie_pe::PeImage::parse(&bytes)
                 .map_err(|error| ClrError::metadata(format!("{name}: not a PE image ({error})")))?;
             let header = image.clr_header().ok_or_else(|| {
@@ -357,21 +517,37 @@ impl<H: HostBridge> ClrVm<H> {
                 usize::try_from(metadata_size).unwrap_or(0),
                 sections,
                 entry,
+                name.to_owned(),
             )
         };
 
-        let module = LoadedModule {
+        let mut module = LoadedModule {
             name: name.to_owned(),
+            assembly_name,
             bytes,
             metadata_offset,
             metadata_size,
             sections,
         };
         // Parse eagerly: a malformed image must fail at load, not at first call.
+        if let Ok(metadata) = module.metadata()
+            && let Ok(Some(assembly)) = metadata.assembly()
+        {
+            module.assembly_name = assembly.name;
+        }
         module.metadata()?;
         self.modules.push(module);
+        // A new module can define a type every cache already said was missing.
+        self.invalidate_resolution_caches();
         tracing::debug!(module = name, ?entry, "loaded .NET assembly");
         Ok(ModuleHandle(self.modules.len() - 1))
+    }
+
+    /// Forget the negative caches a new module invalidates.
+    fn invalidate_resolution_caches(&mut self) {
+        self.types.clear_definitions();
+        self.assembly_cache.clear();
+        self.type_ref_cache.clear();
     }
 
     /// Ask the host for an assembly by name and load it.
@@ -393,24 +569,9 @@ impl<H: HostBridge> ClrVm<H> {
         method: &str,
         args: &[ClrValue],
     ) -> ClrResult<ClrValue> {
-        let handle = {
-            let loaded = self
-                .modules
-                .get(module.0)
-                .ok_or_else(|| ClrError::not_found("module handle is not loaded"))?;
-            let metadata = loaded.metadata()?;
-            let type_def = metadata.find_type_def(type_name)?.ok_or_else(|| {
-                ClrError::not_found(format!("type `{type_name}` is not in {}", loaded.name))
-            })?;
-            let row = metadata.find_method(type_def, method)?.ok_or_else(|| {
-                ClrError::not_found(format!("method `{type_name}::{method}` is not defined"))
-            })?;
-            MethodHandle {
-                module: module.0,
-                row,
-            }
-        };
-        self.invoke_method(handle, args)
+        let type_id = self.resolve_type_by_name(module.0, type_name)?;
+        let site = self.site_for_named_method(type_id, method, args.len())?;
+        self.invoke_site(site, args)
     }
 
     /// Invoke a method by handle.
@@ -419,32 +580,55 @@ impl<H: HostBridge> ClrVm<H> {
         method: MethodHandle,
         args: &[ClrValue],
     ) -> ClrResult<ClrValue> {
+        let site = self.site_for_handle(method)?;
+        self.invoke_site(site, args)
+    }
+
+    /// Invoke a resolved call site with ready-made arguments.
+    pub(crate) fn invoke_site(&mut self, site: CallSite, args: &[ClrValue]) -> ClrResult<ClrValue> {
         if !self.frames.is_empty() {
             return Err(ClrError::stack(
-                "invoke_method called while a guest call is in progress",
+                "invoke called while a guest call is in progress",
             ));
         }
-        let signature = self.method_signature(method)?;
-        let expected = signature.params.len() + usize::from(signature.has_this);
+        let expected = site.arg_count();
         if args.len() != expected {
             return Err(ClrError::type_error(format!(
                 "method takes {expected} arguments, {} given",
                 args.len()
             )));
         }
-
+        let handle = site
+            .handle
+            .ok_or_else(|| ClrError::not_found(format!("{}::{}", site.type_name, site.method)))?;
         let rva = {
-            let loaded = self.module(method.module)?;
+            let loaded = self.module(handle.module)?;
             let metadata = loaded.metadata()?;
-            metadata.method_def(method.row)?.rva
+            metadata.method_def(handle.row)?.rva
         };
         if rva == 0 {
-            // A P/Invoke or runtime-implemented method: dispatch without a frame.
-            let target = self.resolve_method_def(method.module, method.row)?;
-            return self.invoke_leaf(target, args.to_vec());
+            let target =
+                self.resolve_method_def(handle.module, handle.row, site.type_id, Vec::new())?;
+            let value = self.invoke_leaf(target, args.to_vec());
+            // There is no guest frame left to unwind into: report the exception
+            // the intrinsic raised rather than its placeholder result.
+            if let Some(exception) = self.take_pending_exception() {
+                return Err(ClrError::UnhandledException(
+                    self.describe_exception(exception)?,
+                ));
+            }
+            return value;
         }
-        self.push_frame(method, signature, args.to_vec())?;
-        self.run()
+        self.ensure_type_initialized(site.type_id)
+            .map_err(control_to_error)?;
+        self.push_frame(site, args.to_vec(), false)?;
+        let value = self.run()?;
+        if let Some(exception) = self.take_pending_exception() {
+            return Err(ClrError::UnhandledException(
+                self.describe_exception(exception)?,
+            ));
+        }
+        Ok(value)
     }
 
     /// The CLR entry point of an image, when it declares a managed one.
@@ -468,9 +652,39 @@ impl<H: HostBridge> ClrVm<H> {
         }))
     }
 
+    /// The managed call stack, innermost last, as `Type::Method` names.
+    ///
+    /// A diagnostic for the host: an error raised deep inside a guest call is
+    /// only actionable with the frames that led to it.
+    #[must_use]
+    pub fn stack_trace(&self) -> Vec<String> {
+        let mut frames = Vec::with_capacity(self.frames.len());
+        for frame in &self.frames {
+            let name = self
+                .modules
+                .get(frame.method.module)
+                .and_then(|loaded| loaded.metadata().ok())
+                .and_then(|metadata| {
+                    metadata
+                        .method_def(frame.method.row)
+                        .ok()
+                        .map(|method| method.name.clone())
+                })
+                .unwrap_or_else(|| format!("row {}", frame.method.row));
+            let owner = self
+                .types
+                .name_of(frame.owner.unwrap_or(TypeId(0)))
+                .unwrap_or("?")
+                .to_owned();
+            frames.push(format!("{owner}::{name}"));
+        }
+        frames
+    }
+
     /// Collect unreachable managed objects.
     pub fn collect_garbage(&mut self) -> GcStats {
         let mut roots = self.slots.clone();
+        roots.extend(self.statics.values().cloned());
         for frame in &self.frames {
             roots.extend(frame.stack.iter().cloned());
         }
@@ -498,15 +712,19 @@ impl<H: HostBridge> ClrVm<H> {
             .ok_or_else(|| ClrError::Stack("no frame is executing".to_owned()))
     }
 
-    fn method_signature(&self, method: MethodHandle) -> ClrResult<MethodSignature> {
-        let loaded = self.module(method.module)?;
-        let metadata = loaded.metadata()?;
+    /// The metadata root of one module.
+    pub(crate) fn metadata(&self, module: usize) -> ClrResult<Metadata<'_>> {
+        self.module(module)?.metadata()
+    }
+
+    pub(crate) fn method_signature(&self, method: MethodHandle) -> ClrResult<MethodSignature> {
+        let metadata = self.metadata(method.module)?;
         let definition = metadata.method_def(method.row)?;
         MethodSignature::parse(definition.signature, &metadata)
     }
 
     /// Decode a method body once and cache it.
-    fn method_body(&mut self, method: MethodHandle, rva: u32) -> ClrResult<Rc<MethodBody>> {
+    pub(crate) fn method_body(&mut self, method: MethodHandle, rva: u32) -> ClrResult<Rc<MethodBody>> {
         let key = (method.module, method.row);
         if let Some(body) = self.bodies.get(&key) {
             return Ok(body.clone());
@@ -516,133 +734,18 @@ impl<H: HostBridge> ClrVm<H> {
         Ok(body)
     }
 
-    // ── call resolution ──────────────────────────────────────────────────────
-
-    /// Resolve a `MethodDef` row to an executable target.
-    fn resolve_method_def(&self, module: usize, row: u32) -> ClrResult<CallTarget> {
-        let loaded = self.module(module)?;
-        let metadata = loaded.metadata()?;
-        let definition = metadata.method_def(row)?;
-        let signature = MethodSignature::parse(definition.signature, &metadata)?;
-
-        let mapping = if definition.rva == 0 || definition.is_pinvoke() {
-            metadata.impl_map_for_method(row)?
-        } else {
-            None
-        };
-        if let Some(mapping) = mapping {
-            let dll = metadata.module_ref_name(mapping.import_scope)?;
-            let func = if mapping.import_name.is_empty() {
-                format!("#{row}")
-            } else {
-                mapping.import_name.clone()
-            };
-            return Ok(CallTarget::PInvoke {
-                dll,
-                func,
-                signature,
-            });
-        }
-
-        if definition.rva != 0 {
-            return Ok(CallTarget::Method {
-                handle: MethodHandle { module, row },
-                signature,
-            });
-        }
-
-        // No body and no ImplMap: a runtime-implemented method
-        // (`System.Object::.ctor`, `System.String::get_Length`, ...).
-        Ok(CallTarget::Intrinsic {
-            type_name: self.method_owner(module, row)?,
-            method: definition.name.clone(),
-            signature,
-        })
-    }
-
     /// The type that declares a `MethodDef` row.
     pub(crate) fn method_owner(&self, module: usize, row: u32) -> ClrResult<String> {
-        let loaded = self.module(module)?;
-        let metadata = loaded.metadata()?;
+        let metadata = self.metadata(module)?;
         for type_def in 1..=metadata.row_count(table::TYPE_DEF) {
             let (start, end) = metadata.method_range(type_def)?;
             if row >= start && row < end {
-                return Ok(metadata.type_def(type_def)?.full_name());
+                return metadata.type_def_full_name(type_def);
             }
         }
         Err(ClrError::not_found(format!(
             "method row {row} has no declaring type"
         )))
-    }
-
-    /// Resolve a call token (`MethodDef`, `MemberRef`, or `MethodSpec`).
-    pub(crate) fn resolve_target(&self, module: usize, token: u32) -> ClrResult<CallTarget> {
-        let table_id = u8::try_from(token >> 24)
-            .map_err(|_| ClrError::not_found(format!("token {token:#010x} has no table")))?;
-        let row = token & 0x00FF_FFFF;
-        match table_id {
-            table::METHOD_DEF => self.resolve_method_def(module, row),
-            table::MEMBER_REF => self.resolve_member_ref(module, row),
-            table::METHOD_SPEC => {
-                let loaded = self.module(module)?;
-                let metadata = loaded.metadata()?;
-                let spec = metadata.method_spec(row)?;
-                match spec.method.table {
-                    table::METHOD_DEF => self.resolve_method_def(module, spec.method.row),
-                    table::MEMBER_REF => self.resolve_member_ref(module, spec.method.row),
-                    other => Err(ClrError::not_found(format!(
-                        "MethodSpec points at table {other:#04x}"
-                    ))),
-                }
-            }
-            other => Err(ClrError::unsupported(format!(
-                "call token table {other:#04x} is not callable"
-            ))),
-        }
-    }
-
-    /// Resolve a `MemberRef` row to an executable target.
-    fn resolve_member_ref(&self, module: usize, row: u32) -> ClrResult<CallTarget> {
-        let loaded = self.module(module)?;
-        let metadata = loaded.metadata()?;
-        let member = metadata.member_ref(row)?;
-        let signature = MethodSignature::parse(member.signature, &metadata)?;
-
-        // `[DllImport]`-style imports resolve through a `ModuleRef` parent.
-        if member.class.table == table::MODULE_REF {
-            return Ok(CallTarget::PInvoke {
-                dll: metadata.module_ref_name(member.class.row)?,
-                func: member.name.clone(),
-                signature,
-            });
-        }
-
-        let type_name = metadata.type_name_of(member.class)?;
-        // A type defined by a loaded module dispatches to its own IL.
-        for (index, candidate) in self.modules.iter().enumerate() {
-            let candidate_metadata = candidate.metadata()?;
-            let Some(type_def) = candidate_metadata.find_type_def(&type_name)? else {
-                continue;
-            };
-            if let Some(method_row) = candidate_metadata.find_method(type_def, &member.name)? {
-                if candidate_metadata.method_def(method_row)?.rva != 0 {
-                    return Ok(CallTarget::Method {
-                        handle: MethodHandle {
-                            module: index,
-                            row: method_row,
-                        },
-                        signature,
-                    });
-                }
-                return self.resolve_method_def(index, method_row);
-            }
-        }
-
-        Ok(CallTarget::Intrinsic {
-            type_name,
-            method: member.name.clone(),
-            signature,
-        })
     }
 
     /// Pop a signature's arguments off the current frame's stack, in order.
@@ -659,16 +762,22 @@ impl<H: HostBridge> ClrVm<H> {
     }
 
     /// Execute a target that has no CIL body of its own.
-    fn invoke_leaf(&mut self, target: CallTarget, args: Vec<ClrValue>) -> ClrResult<ClrValue> {
+    ///
+    /// An intrinsic that fails parks a managed exception rather than returning
+    /// one, and this leaves it parked: the caller decides whether it can turn
+    /// that into an unwind (`calli` can, a host entry point can only report
+    /// it), so dropping it here would lose a guest's exception.
+    pub(crate) fn invoke_leaf(&mut self, target: CallTarget, args: Vec<ClrValue>) -> ClrResult<ClrValue> {
         match target {
             CallTarget::PInvoke { dll, func, .. } => self.host.invoke_pinvoke(&dll, &func, &args),
-            CallTarget::Intrinsic {
-                type_name, method, ..
-            } => crate::intrinsics::dispatch(self, &type_name, &method, &args)?.ok_or_else(|| {
-                ClrError::not_found(format!("no intrinsic for {type_name}::{method}"))
-            }),
-            CallTarget::Method { handle, signature } => {
-                self.push_frame(handle, signature, args)?;
+            CallTarget::Intrinsic(site) => {
+                let value = crate::intrinsics::dispatch(self, &site, &args)?;
+                value.ok_or_else(|| {
+                    ClrError::not_found(format!("no intrinsic for {}::{}", site.type_name, site.method))
+                })
+            }
+            CallTarget::Method(site) => {
+                self.push_frame(site, args, false)?;
                 self.run()
             }
         }
@@ -678,23 +787,20 @@ impl<H: HostBridge> ClrVm<H> {
 
     pub(crate) fn push_frame(
         &mut self,
-        method: MethodHandle,
-        signature: MethodSignature,
-        args: Vec<ClrValue>,
-    ) -> ClrResult<()> {
-        self.push_frame_discarding(method, signature, args, false)
-    }
-
-    /// Push a frame, optionally dropping whatever the method returns.
-    ///
-    /// `newobj` pushes the allocated object and then runs the constructor; the
-    /// constructor's own (void) result must not land on the caller's stack.
-    pub(crate) fn push_frame_discarding(
-        &mut self,
-        method: MethodHandle,
-        signature: MethodSignature,
+        site: CallSite,
         args: Vec<ClrValue>,
         discard_return: bool,
+    ) -> ClrResult<()> {
+        self.push_frame_with(site, args, discard_return, None)
+    }
+
+    /// Push a frame, also recording what the caller does with its result.
+    pub(crate) fn push_frame_with(
+        &mut self,
+        site: CallSite,
+        args: Vec<ClrValue>,
+        discard_return: bool,
+        on_return: Option<ReturnAction>,
     ) -> ClrResult<()> {
         if self.frames.len() >= MAX_FRAMES {
             return Err(ClrError::stack(format!(
@@ -702,39 +808,38 @@ impl<H: HostBridge> ClrVm<H> {
                 self.frames.len()
             )));
         }
+        let handle = site
+            .handle
+            .ok_or_else(|| ClrError::not_found(format!("{}::{}", site.type_name, site.method)))?;
         let rva = {
-            let loaded = self.module(method.module)?;
-            let metadata = loaded.metadata()?;
-            let definition = metadata.method_def(method.row)?;
-            if definition.rva == 0 {
-                return Err(ClrError::not_found(format!(
-                    "method `{}` has no body",
-                    definition.name
-                )));
-            }
-            definition.rva
+            let metadata = self.metadata(handle.module)?;
+            metadata.method_def(handle.row)?.rva
         };
-        let body = self.method_body(method, rva)?;
-        let defaults = {
-            let loaded = self.module(method.module)?;
-            let metadata = loaded.metadata()?;
-            local_defaults(&metadata, &body)?
-        };
+        if rva == 0 {
+            return Err(ClrError::not_found(format!(
+                "method `{}` has no body",
+                site.method
+            )));
+        }
+        let body = self.method_body(handle, rva)?;
+        let defaults = self.local_defaults(handle.module, &body, &site)?;
 
         let local_count = defaults.len();
         let slot_base = self.slots.len();
+        let addr_base = self.addrs.len();
         self.slots.extend(defaults);
         self.slots.extend(args.iter().cloned());
         let arg_count = args.len();
-        let returns_void = signature.ret == ClrType::Void;
+        let returns_void = site.signature.ret == ClrType::Void;
 
         self.frames.push(Frame {
-            method,
+            method: handle,
             body,
             ip: 0,
             last_offset: 0,
             stack: Vec::new(),
             slot_base,
+            addr_base,
             local_count,
             arg_count,
             returns_void,
@@ -742,6 +847,14 @@ impl<H: HostBridge> ClrVm<H> {
             resume_ip: None,
             unwinding: None,
             finished_finallys: Vec::new(),
+            constrained: None,
+            tail: false,
+            filter: None,
+            type_args: site.type_args,
+            method_args: site.method_args,
+            handler_exception: None,
+            owner: site.type_id,
+            on_return,
         });
         Ok(())
     }
@@ -749,6 +862,7 @@ impl<H: HostBridge> ClrVm<H> {
     pub(crate) fn pop_frame(&mut self) -> Option<Frame> {
         let frame = self.frames.pop()?;
         self.slots.truncate(frame.slot_base);
+        self.addrs.truncate(frame.addr_base);
         Some(frame)
     }
 
@@ -814,6 +928,162 @@ impl<H: HostBridge> ClrVm<H> {
         *slot = value;
         Ok(())
     }
+
+    // ── the address table ────────────────────────────────────────────────────
+
+    /// Register an address and return the handle a `ManagedPtr` carries.
+    ///
+    /// Identical addresses inside the current frame share a handle, so
+    /// `ldloca` twice for the same local compares equal, as an address does.
+    pub(crate) fn address(&mut self, addr: Addr) -> ClrResult<u32> {
+        let base = self.frames.last().map_or(0, |frame| frame.addr_base);
+        if let Some(offset) = self.addrs.get(base..).and_then(|live| {
+            live.iter().position(|candidate| *candidate == addr)
+        }) {
+            let index = base.saturating_add(offset);
+            if let Ok(handle) = u32::try_from(index) {
+                return Ok(handle);
+            }
+        }
+        let index = u32::try_from(self.addrs.len())
+            .map_err(|_| ClrError::stack("address table is full"))?;
+        self.addrs.push(addr);
+        Ok(index)
+    }
+
+    /// Resolve a `ManagedPtr` handle to its address.
+    pub(crate) fn resolve_address(&self, handle: u32) -> ClrResult<Addr> {
+        self.addrs
+            .get(usize::try_from(handle).unwrap_or(usize::MAX))
+            .copied()
+            .ok_or_else(|| ClrError::stack(format!("managed pointer {handle} is out of range")))
+    }
+
+    /// Read through a managed pointer.
+    pub(crate) fn read_address(&mut self, handle: u32) -> ClrResult<ClrValue> {
+        let addr = self.resolve_address(handle)?;
+        match addr {
+            Addr::Slot(index) => self.slot(index),
+            Addr::Field { object, index } => {
+                let object = self.heap.get(object)?;
+                object
+                    .fields()
+                    .and_then(|fields| fields.get(index).cloned())
+                    .ok_or_else(|| {
+                        ClrError::heap(format!("field {index} is outside the instance"))
+                    })
+            }
+            Addr::Element { array, index } => {
+                let object = self.heap.get(array)?;
+                object
+                    .elements()
+                    .and_then(|items| items.get(index).cloned())
+                    .ok_or_else(|| {
+                        ClrError::Heap(format!("array index {index} is out of range"))
+                    })
+            }
+            Addr::Static(key) => Ok(self.static_value(key)),
+            Addr::Boxed(object) => {
+                let object = self.heap.get(object)?;
+                object
+                    .boxed_value()
+                    .cloned()
+                    .ok_or_else(|| ClrError::type_error("unboxed pointer to a non-boxed object"))
+            }
+            Addr::Nested { base, index } => {
+                let value = self.read_address(base)?;
+                let ClrValue::Struct { fields, .. } = value else {
+                    return Err(ClrError::type_error(
+                        "pointer into a value that is not a struct",
+                    ));
+                };
+                fields.get(index).cloned().ok_or_else(|| {
+                    ClrError::heap(format!("field {index} is outside the struct"))
+                })
+            }
+        }
+    }
+
+    /// Write through a managed pointer.
+    pub(crate) fn write_address(&mut self, handle: u32, value: ClrValue) -> ClrResult<()> {
+        let addr = self.resolve_address(handle)?;
+        match addr {
+            Addr::Slot(index) => self.set_slot(index, value),
+            Addr::Field { object, index } => {
+                let object = self.heap.get_mut(object)?;
+                match object.fields_mut().and_then(|fields| fields.get_mut(index)) {
+                    Some(slot) => {
+                        *slot = value;
+                        Ok(())
+                    }
+                    None => Err(ClrError::heap(format!(
+                        "field {index} is outside the instance"
+                    ))),
+                }
+            }
+            Addr::Element { array, index } => {
+                let object = self.heap.get_mut(array)?;
+                match object.elements_mut().and_then(|items| items.get_mut(index)) {
+                    Some(slot) => {
+                        *slot = value;
+                        Ok(())
+                    }
+                    None => Err(ClrError::Heap(format!("array index {index} is out of range"))),
+                }
+            }
+            Addr::Static(key) => {
+                self.statics.insert(key, value);
+                Ok(())
+            }
+            Addr::Boxed(object) => {
+                let object = self.heap.get_mut(object)?;
+                match object.boxed_value_mut() {
+                    Some(slot) => {
+                        *slot = value;
+                        Ok(())
+                    }
+                    None => Err(ClrError::type_error("unboxed pointer to a non-boxed object")),
+                }
+            }
+            Addr::Nested { base, index } => {
+                let mut container = self.read_address(base)?;
+                let ClrValue::Struct { fields, .. } = &mut container else {
+                    return Err(ClrError::type_error(
+                        "pointer into a value that is not a struct",
+                    ));
+                };
+                let Some(slot) = fields.get_mut(index) else {
+                    return Err(ClrError::heap(format!(
+                        "field {index} is outside the struct"
+                    )));
+                };
+                *slot = value;
+                self.write_address(base, container)
+            }
+        }
+    }
+}
+
+impl<H: HostBridge> ClrVm<H> {
+    /// Raise a managed exception from an intrinsic.
+    ///
+    /// The intrinsic cannot return a [`Control`], so the exception is parked and
+    /// the call site (`enter_call`) turns it into an unwind. A guest can catch
+    /// it; a host-only error it could not.
+    pub(crate) fn raise_guest(&mut self, type_name: &str, message: &str) {
+        let exception = self.allocate_exception(type_name, message);
+        self.pending_exception = Some(exception);
+    }
+
+    /// Box a value under a known type identity.
+    pub(crate) fn box_value_as(&mut self, type_id: TypeId, value: ClrValue) -> GcId {
+        self.heap.allocate(ClrObject::Boxed { type_id, value })
+    }
+
+    /// Take an exception an intrinsic raised, if any.
+    pub(crate) fn take_pending_exception(&mut self) -> Option<GcId> {
+        self.pending_exception.take()
+    }
 }
 
 /// Convert a [`Control`] into a [`ClrError`] for call sites outside the loop.
@@ -842,6 +1112,12 @@ pub(crate) enum Arith {
     Shl,
     Shr,
     ShrUn,
+    AddOvf,
+    AddOvfUn,
+    SubOvf,
+    SubOvfUn,
+    MulOvf,
+    MulOvfUn,
 }
 
 /// The comparison operations, signed and unsigned variants.
@@ -859,29 +1135,41 @@ pub(crate) enum Compare {
     LtEqUn,
 }
 
-/// The defaulted locals a method body declares.
-fn local_defaults(metadata: &Metadata<'_>, body: &MethodBody) -> ClrResult<Vec<ClrValue>> {
-    let Some(token) = body.local_var_sig_token else {
-        return Ok(Vec::new());
-    };
-    if token >> 24 != u32::from(table::STAND_ALONE_SIG) {
-        return Err(ClrError::cil(format!(
-            "local variable signature token {token:#010x} is not a StandAloneSig"
-        )));
-    }
-    let row = metadata.stand_alone_sig(token & 0x00FF_FFFF)?;
-    let locals = LocalVarSig::parse(row.signature, metadata)?;
-    Ok(locals
-        .locals
-        .iter()
-        .map(|local| {
-            if body.init_locals {
-                ClrValue::default_of(local)
+impl<H: HostBridge> ClrVm<H> {
+    /// The defaulted locals a method body declares, under one instantiation.
+    fn local_defaults(
+        &mut self,
+        module: usize,
+        body: &MethodBody,
+        site: &CallSite,
+    ) -> ClrResult<Vec<ClrValue>> {
+        let Some(token) = body.local_var_sig_token else {
+            return Ok(Vec::new());
+        };
+        if token >> 24 != u32::from(table::STAND_ALONE_SIG) {
+            return Err(ClrError::cil(format!(
+                "local variable signature token {token:#010x} is not a StandAloneSig"
+            )));
+        }
+        let signature = {
+            let metadata = self.metadata(module)?;
+            let row = metadata.stand_alone_sig(token & 0x00FF_FFFF)?;
+            LocalVarSig::parse(row.signature, &metadata)?
+        };
+        let type_args = self.types.clr_types(&site.type_args);
+        let method_args = self.types.clr_types(&site.method_args);
+        let mut defaults = Vec::with_capacity(signature.locals.len());
+        for local in &signature.locals {
+            let local = local.substitute(&type_args, &method_args);
+            let value = if body.init_locals {
+                self.default_value(&local)?
             } else {
                 ClrValue::Null
-            }
-        })
-        .collect())
+            };
+            defaults.push(value);
+        }
+        Ok(defaults)
+    }
 }
 
 /// Reader helpers for operands the decoder already validated.

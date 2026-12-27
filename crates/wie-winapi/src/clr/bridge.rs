@@ -216,9 +216,16 @@ fn abi_value(dll: &str, func: &str, index: usize, value: &ClrValue) -> ClrResult
             "P/Invoke {dll}!{func}: argument {index} is a managed pointer \
              (a by-ref parameter is not marshalled)"
         ))),
-        ClrValue::ValueType(_) => Err(ClrError::Host(format!(
-            "P/Invoke {dll}!{func}: argument {index} is a boxed value type \
+        ClrValue::ValueType(_) | ClrValue::Struct { .. } => Err(ClrError::Host(format!(
+            "P/Invoke {dll}!{func}: argument {index} is a value type \
              (struct marshalling is not implemented)"
+        ))),
+        ClrValue::MethodPtr { .. }
+        | ClrValue::TypeHandle(_)
+        | ClrValue::FieldHandle { .. }
+        | ClrValue::TypedRef { .. } => Err(ClrError::Host(format!(
+            "P/Invoke {dll}!{func}: argument {index} is a runtime handle or typed \
+             reference, which has no Win64 representation"
         ))),
     }
 }

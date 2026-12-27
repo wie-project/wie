@@ -123,7 +123,13 @@ impl EntryArgumentKind {
                     let string = vm.allocate_string(text.clone());
                     elements.push(wie_clr::ClrValue::ObjectRef(string));
                 }
-                let array = vm.heap_mut().allocate(wie_clr::ClrObject::Array(elements));
+                let element = vm.type_id_for("System.String");
+                let array = vm
+                    .heap_mut()
+                    .allocate(wie_clr::ClrObject::Array {
+                        element,
+                        items: elements,
+                    });
                 Ok(vec![wie_clr::ClrValue::ObjectRef(array)])
             }
         }

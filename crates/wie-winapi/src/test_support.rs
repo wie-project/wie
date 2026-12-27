@@ -16,6 +16,9 @@
 //! executable) guest pages, a state with an empty environment, and an
 //! environment with a relocated image base.
 
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener};
+
 use wie_cpu::{CpuEngine, IcedCpu};
 
 use crate::WinApiEnvironment;
@@ -86,4 +89,62 @@ pub(crate) fn test_environment_with_process_heap() -> WinApiEnvironment {
         process_heap_handle: 1,
         ..test_environment()
     }
+}
+
+/// A canned HTTP/1.1 server on loopback, for the `wininet`/`winhttp` tests.
+///
+/// Serves `responses` in order, one per accepted connection, and returns the
+/// request head it received for each — so a test can assert on the wire format
+/// (the request line, an added `Host:`, an absolute-URI proxy target) as well
+/// as on the parsed result. The thread serves exactly `responses.len()`
+/// connections and exits: a client that stops early cannot leave it parked.
+///
+/// The bound port is returned rather than a URL because the caller decides the
+/// path it asks for.
+#[cfg(test)]
+pub(crate) fn local_http_server(
+    responses: Vec<Vec<u8>>,
+) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind the loopback fixture");
+    let port = listener
+        .local_addr()
+        .expect("fixture local address")
+        .port();
+    let handle = std::thread::spawn(move || {
+        let mut seen = Vec::with_capacity(responses.len());
+        for response in responses {
+            let Ok((mut stream, _peer)) = listener.accept() else {
+                break;
+            };
+            seen.push(read_request_head(&mut stream));
+            // The response and a half-close are best-effort: a client that
+            // closed early is the test's business, not the fixture's.
+            drop(stream.write_all(&response));
+            drop(stream.flush());
+            drop(stream.shutdown(Shutdown::Both));
+        }
+        seen
+    });
+    (port, handle)
+}
+
+/// Read one request head (up to and including `CRLFCRLF`) as text.
+#[cfg(test)]
+fn read_request_head(stream: &mut impl Read) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Some(value) = byte.first() {
+                    head.push(*value);
+                }
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&head).into_owned()
 }

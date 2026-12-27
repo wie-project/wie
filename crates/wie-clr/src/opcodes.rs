@@ -1,5 +1,12 @@
 //! The CIL opcode table (ECMA-335 Partition III/IV).
 //!
+//! The two-byte (`0xFE`) encodings follow the `OPDEF` table every shipping CLR
+//! compiles and decodes against, not a re-derivation from the spec's prose: the
+//! `0xFE11`..`0xFE1E` run is `endfilter`, `unaligned.`, `volatile.`, `tail.`,
+//! `initobj`, `constrained.`, `cpblk`, `initblk`, `no.`, `rethrow`, unused,
+//! `sizeof`, `refanytype`, `readonly.`. Getting one of those wrong decodes a
+//! `constrained.` as a `rethrow`, which is why the range is spelled out here.
+//!
 //! One macro arms list drives three things that must never drift apart: the
 //! named constants the VM matches on, the human-readable name used in tracing
 //! and error messages, and the inline operand width the decoder consumes. A
@@ -276,19 +283,19 @@ opcode_table![
     [LDARGA, 0xFE0A, "ldarga", U2],
     [STARG, 0xFE0B, "starg", U2],
     [LOCALLOC, 0xFE0C, "localloc", None],
-    [ENDFILTER, 0xFE0D, "endfilter", None],
-    [UNALIGNED, 0xFE0E, "unaligned.", U1],
-    [VOLATILE, 0xFE0F, "volatile.", None],
-    [TAIL, 0xFE10, "tail.", None],
-    [INITOBJ, 0xFE11, "initobj", Token],
-    [CONSTRAINED, 0xFE12, "constrained.", Token],
-    [CPBLK, 0xFE13, "cpblk", None],
-    [INITBLK, 0xFE14, "initblk", None],
-    [NO, 0xFE15, "no.", U1],
-    [RETHROW, 0xFE16, "rethrow", None],
-    [SIZEOF, 0xFE17, "sizeof", Token],
-    [REFANYTYPE, 0xFE18, "refanytype", None],
-    [READONLY, 0xFE19, "readonly.", None],
+    [ENDFILTER, 0xFE11, "endfilter", None],
+    [UNALIGNED, 0xFE12, "unaligned.", U1],
+    [VOLATILE, 0xFE13, "volatile.", None],
+    [TAIL, 0xFE14, "tail.", None],
+    [INITOBJ, 0xFE15, "initobj", Token],
+    [CONSTRAINED, 0xFE16, "constrained.", Token],
+    [CPBLK, 0xFE17, "cpblk", None],
+    [INITBLK, 0xFE18, "initblk", None],
+    [NO, 0xFE19, "no.", U1],
+    [RETHROW, 0xFE1A, "rethrow", None],
+    [SIZEOF, 0xFE1C, "sizeof", Token],
+    [REFANYTYPE, 0xFE1D, "refanytype", None],
+    [READONLY, 0xFE1E, "readonly.", None],
 ];
 
 impl Opcode {

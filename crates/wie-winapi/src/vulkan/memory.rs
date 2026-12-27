@@ -164,6 +164,12 @@ impl PixelFormatTag {
         }
     }
 
+    /// Whether the format is block-compressed, and therefore cannot be a
+    /// render target.
+    pub(crate) const fn is_compressed(self) -> bool {
+        matches!(self, Self::Bc1Rgba | Self::Bc2Rgba | Self::Bc3Rgba)
+    }
+
     /// The `safe_metal` pixel format behind this tag.
     #[cfg(target_os = "macos")]
     pub(crate) const fn to_safe_metal(self) -> safe_metal::texture::PixelFormat {
@@ -1298,10 +1304,20 @@ fn create_texture(
         // mirror and no GPU texture, which a sampling shader sees as unbound.
         return None;
     }
+    // A `VkImage` may be a render pass's attachment, so it is created with
+    // `RENDER_TARGET` usage as well: a depth image needs it to be legal at all
+    // (`safe-metal` refuses a depth format without it), and a colour image needs
+    // it for `vkCmdBeginRenderPass` to draw into it. A block-compressed texture
+    // cannot be a render target, so it keeps the two shader usages only.
+    let usage = if tag.is_compressed() {
+        TextureUsage::SHADER_READ
+    } else {
+        TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET
+    };
     let descriptor = TextureDescriptor::new(width, height, tag.to_safe_metal())
         .with_mip_levels(mip_levels)
         .with_storage_mode(TextureStorage::Shared)
-        .with_usage(TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE);
+        .with_usage(usage);
     match safe_metal::texture::Texture::new(device, &descriptor) {
         Ok(texture) => Some(texture),
         Err(error) => {

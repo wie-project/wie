@@ -706,12 +706,13 @@ pub fn handle_wave_out_unprepare_header(
 
 /// Handles `WINMM.dll!waveOutWrite`.
 ///
-/// Wave 5 slice 1: the buffer's PCM bytes land in the playback sink, the
-/// header is marked `WHDR_DONE` immediately (polling guests see completion
-/// right away — the documented v1 approximation), and a `WOM_DONE`
-/// completion is queued at `now + buffer_duration_ms` so CALLBACK_FUNCTION
-/// guests get a real-time playback cadence (the pump dispatches it through
-/// the same boundary machinery as `timeSetEvent`).
+/// Wave 5 slice 1: the buffer's PCM bytes land in the playback sink *and* the
+/// host audio sink ([`crate::audio_out`]), the header is marked `WHDR_DONE`
+/// immediately (polling guests see completion right away — the documented v1
+/// approximation), and a `WOM_DONE` completion is queued at `now +
+/// buffer_duration_ms` so CALLBACK_FUNCTION guests get a real-time playback
+/// cadence (the pump dispatches it through the same boundary machinery as
+/// `timeSetEvent`).
 pub fn handle_wave_out_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     const WAVEHDR_LDATA: u64 = 0;
     const WAVEHDR_DWBUFFERLENGTH: u64 = 8;
@@ -754,6 +755,26 @@ pub fn handle_wave_out_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
             .context("failed to read WAVEHDR.lpData contents")?;
     }
     state.winmm().push_playback_bytes(&pcm_buffer);
+
+    // Play it: the host sink converts the device's format and mixes it with
+    // every other stream, so `waveOutWrite` reaches the speakers instead of
+    // only filling a verification buffer.
+    if let Some(format) = state.winmm().wave_out_format(wave_out)
+        && let Some(pcm_format) = crate::audio_out::PcmFormat::from_wave(
+            // `waveOut` devices are PCM only; `WAVE_FORMAT_PCM` is the tag.
+            1,
+            format.channels,
+            format.samples_per_sec,
+            format.bits_per_sample,
+        )
+    {
+        state.audio().sink().submit_pcm(
+            crate::audio_out::Stream::Winmm,
+            &pcm_buffer,
+            pcm_format,
+            (1.0, 1.0),
+        );
+    }
 
     // Mark the header DONE (and not INQUEUE) — the polling-guest contract.
     let mut flags_bytes = [0_u8; 4];

@@ -426,6 +426,55 @@ fn test_wave_out_write_sinks_pcm_and_queues_wom_done() {
     assert_eq!(due.user_data, 0x7A, "dwInstance round-trips");
 }
 
+/// `waveOutWrite` also plays the buffer: its PCM reaches the host sink
+/// (`crate::audio_out`), converted from the wave-out device's format, so a real
+/// session makes a sound instead of only filling a verification buffer.
+#[test]
+fn test_wave_out_write_plays_through_the_host_sink() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    // waveOutOpen(phwo=0x5000, WAVE_MAPPER, format @ 0x2000, CALLBACK_NULL).
+    let format_va = 0x2000_u64;
+    let mut fmt = [0_u8; 18];
+    fmt[0..2].copy_from_slice(&1_u16.to_le_bytes()); // wFormatTag = PCM
+    fmt[2..4].copy_from_slice(&2_u16.to_le_bytes()); // stereo
+    fmt[4..8].copy_from_slice(&48_000_u32.to_le_bytes());
+    fmt[8..12].copy_from_slice(&192_000_u32.to_le_bytes());
+    fmt[12..14].copy_from_slice(&4_u16.to_le_bytes());
+    fmt[14..16].copy_from_slice(&16_u16.to_le_bytes());
+    engine.mem_write(format_va, &fmt).expect("write format");
+    write_regs(&mut engine, 0x5000, 0, format_va, 0, 0);
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "waveOutOpen"), 0);
+
+    // A 16-bit stereo buffer: two frames of +/-0.5 and silence.
+    let header_va = 0x2100_u64;
+    let data_va = 0x3000_u64;
+    let pcm: Vec<u8> = [16_384_i16, -16_384, 0, 0]
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect();
+    engine.mem_write(data_va, &pcm).expect("write pcm");
+    let mut header_bytes = [0_u8; 48];
+    header_bytes[0..8].copy_from_slice(&data_va.to_le_bytes());
+    header_bytes[8..12].copy_from_slice(&8_u32.to_le_bytes());
+    engine
+        .mem_write(header_va, &header_bytes)
+        .expect("write header");
+    write_regs(&mut engine, 0x5500_0101, header_va, 0, 0, 0);
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "waveOutWrite"), 0);
+
+    let captured = state.audio().sink().drain_capture();
+    assert_eq!(
+        captured.len(),
+        4,
+        "two stereo frames reached the sink: {captured:?}"
+    );
+    assert!((captured[0] - 0.5).abs() < 1e-3, "{captured:?}");
+    assert!((captured[1] + 0.5).abs() < 1e-3, "{captured:?}");
+    assert!(captured[2].abs() < 1e-6, "{captured:?}");
+}
+
 /// `waveOutReset` / `waveOutClose` drop pending `WOM_DONE` completions.
 #[test]
 fn test_wave_out_reset_drops_pending_completions() {

@@ -17,11 +17,12 @@
 //!   interpolation), applies the voice volume, its per-channel volumes and its
 //!   output matrix into an interleaved 48 kHz stereo block, advances
 //!   `SamplesPlayed` in source frames, and retires buffers as they run out.
-//!   WIE has no audio endpoint to hand the block to, so the engine advances on
-//!   the guest's own polls — `CommitChanges`, `GetPerformanceData` and
-//!   `GetState` each mix one quantum — exactly the shape `crate::audio`'s
-//!   `IDirectSoundBuffer8::GetCurrentPosition` uses to keep a streaming guest
-//!   moving forward.
+//!   The quantum the engine mixes goes to the host sink (`crate::audio_out`),
+//!   so an `xaudio2` soundtrack reaches the speakers. The engine still advances
+//!   on the guest's own polls — `CommitChanges`, `GetPerformanceData` and
+//!   `GetState` each mix and play one quantum — exactly the shape
+//!   `crate::audio`'s `IDirectSoundBuffer8::GetCurrentPosition` uses to keep a
+//!   streaming guest moving forward.
 //! * `X3DAudioCalculate` computes a real 3D result from the guest's
 //!   `X3DAUDIO_LISTENER` / `X3DAUDIO_EMITTER`: distance attenuation through the
 //!   emitter's volume curve (the DS3D default curve when it supplies none),
@@ -727,9 +728,9 @@ impl XAudio2State {
 
     /// Advance the engine by one quantum and hand back the block it mixed.
     ///
-    /// WIE has no endpoint to write the block to, so every production caller
-    /// drops it; the point of the call is the mixing work it does and the state
-    /// it advances.
+    /// Every production caller hands the block to the host sink (see
+    /// [`render_into_sink`]); the call is both the mixing work it does and the
+    /// state it advances.
     #[must_use]
     pub fn render_quantum(&mut self) -> Vec<f32> {
         self.quanta = self.quanta.saturating_add(1);
@@ -844,6 +845,21 @@ fn dispatch_xaudio2_com(
 
 // ── IXAudio2 ──────────────────────────────────────────────────────────────────
 
+/// Mix one engine quantum and hand the block to the host audio sink.
+///
+/// This is where an `xaudio2` soundtrack becomes audible: the engine's mixer
+/// still advances on the guest's own polls (`CommitChanges`,
+/// `GetPerformanceData`, `GetState`), and each poll now plays the quantum it
+/// mixed instead of dropping it. [`crate::audio_out`] resamples nothing here —
+/// the block is already on the host bus, 48 kHz stereo `f32`.
+fn render_into_sink(ctx: &mut HandlerContext<'_>) {
+    let block = ctx.state.xaudio2().render_quantum();
+    ctx.state
+        .audio()
+        .sink()
+        .submit_stereo(crate::audio_out::Stream::Xaudio2, &block);
+}
+
 /// `IXAudio2` (16 slots).
 fn dispatch_engine(
     ctx: &mut HandlerContext<'_>,
@@ -945,7 +961,7 @@ fn dispatch_engine(
             if !known {
                 return ctx.finish(XAUDIO2_E_INVALID_CALL);
             }
-            drop(ctx.state.xaudio2().render_quantum());
+            render_into_sink(ctx);
             ctx.finish(S_OK)
         }
         // 12: StopEngine
@@ -971,7 +987,7 @@ fn dispatch_engine(
             if !known {
                 return ctx.finish(XAUDIO2_E_INVALID_CALL);
             }
-            drop(ctx.state.xaudio2().render_quantum());
+            render_into_sink(ctx);
             ctx.finish(S_OK)
         }
         // 14: GetPerformanceData(this, pPerfData)
@@ -982,7 +998,7 @@ fn dispatch_engine(
             }
             let performance = ctx.state.xaudio2().performance(this);
             write_bytes(&mut *ctx.engine, out, &performance_data(&performance))?;
-            drop(ctx.state.xaudio2().render_quantum());
+            render_into_sink(ctx);
             ctx.finish(S_OK)
         }
         // 15: SetDebugConfiguration(this, pDebugConfiguration, pReserved)
@@ -1522,7 +1538,7 @@ fn dispatch_source_voice(
             // A poll of the voice advances the engine, the way `dsound`'s
             // play-cursor does here: a guest with no endpoint of its own sees
             // its queue drain.
-            drop(ctx.state.xaudio2().render_quantum());
+            render_into_sink(ctx);
             ctx.finish(S_OK)
         }
         // 26: SetFrequencyRatio(this, float Ratio, OperationSet)
@@ -1681,6 +1697,17 @@ fn submit_source_buffer(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinAp
         loops_done: 0,
         position: play_begin as f64,
     });
+    // A voice that is already running plays what it was just given, without
+    // waiting for the guest's next poll.
+    if ctx
+        .state
+        .xaudio2()
+        .voices
+        .get(&this)
+        .is_some_and(|voice| voice.playing)
+    {
+        render_into_sink(ctx);
+    }
     ctx.finish(S_OK)
 }
 
@@ -3537,6 +3564,46 @@ mod tests {
         assert!((block[0] - 0.5).abs() < 1e-3, "{block:?}");
         assert!((block[1] - 0.5).abs() < 1e-3, "{block:?}");
         assert!((block[2] + 0.5).abs() < 1e-3, "{block:?}");
+    }
+
+    #[test]
+    fn a_started_voice_plays_through_the_host_sink() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let voice = source_voice(
+            &mut engine,
+            &mut state,
+            &[16_384, 16_384, -16_384, -16_384],
+            ENGINE_SAMPLE_RATE,
+        );
+        set_args(&mut engine, &[voice, 0, 0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "IXAudio2SourceVoice::Slot19"),
+            S_OK,
+            "Start"
+        );
+        let engine_ptr = *state
+            .xaudio2()
+            .engines
+            .keys()
+            .next()
+            .expect("one engine exists");
+        // CommitChanges is an engine poll, so it mixes and plays a quantum.
+        set_args(&mut engine, &[engine_ptr, 0]);
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "IXAudio2::Slot13"),
+            S_OK,
+            "CommitChanges"
+        );
+        let captured = state.audio().sink().drain_capture();
+        assert_eq!(
+            captured.len(),
+            ENGINE_QUANTUM_FRAMES * ENGINE_CHANNELS,
+            "one quantum reached the sink"
+        );
+        assert!((captured[0] - 0.5).abs() < 1e-3, "{:?}", &captured[..4]);
+        assert!((captured[1] - 0.5).abs() < 1e-3, "{:?}", &captured[..4]);
+        assert!((captured[2] + 0.5).abs() < 1e-3, "{:?}", &captured[..4]);
     }
 
     #[test]

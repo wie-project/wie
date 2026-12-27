@@ -1,30 +1,56 @@
-//! Exception dispatch, unwinding, and the type-name queries cast checks need.
+//! Exception dispatch, unwinding, filters, and the type checks casts need.
 //!
 //! A throw unwinds across frames: each frame is asked for a `catch` that matches
 //! the exception, then for a `finally`/`fault` that must run on the way out, and
 //! is popped when it has neither. Handlers are entered by moving the frame's
 //! instruction pointer, because handler code lives in the same method body.
+//!
+//! # The three handler kinds
+//!
+//! * A **catch** runs when its class token matches; it sees the exception on
+//!   the evaluation stack.
+//! * A **filter** runs *first*: its code decides in `endfilter` whether the
+//!   handler that follows it applies, and a rejecting filter must resume the
+//!   same search rather than abandon the frame. That is why [`FilterState`]
+//!   carries the clause cursor to resume at.
+//! * A **fault** runs only when an exception is unwinding — never on `leave`,
+//!   which is the difference between it and `finally`.
 
 use crate::cil::{ExceptionKind, Operand};
 use crate::error::{ClrError, ClrResult};
 use crate::heap::{ClrObject, GcId};
-use crate::metadata::{CodedToken, Metadata, table};
-use crate::types::{ClrType, ClrValue, FieldSignature};
-use crate::vm::{ClrVm, Control, HostBridge};
+use crate::types::ClrValue;
+use crate::vm::{ClrVm, Control, FilterState, HostBridge};
+
+/// `System.Exception`'s message field, as [`crate::intrinsics`] lays it out.
+pub(crate) const EXCEPTION_MESSAGE: usize = 0;
+/// `System.Exception`'s inner-exception field.
+pub(crate) const EXCEPTION_INNER: usize = 1;
+/// `System.Exception`'s `HResult` field.
+pub(crate) const EXCEPTION_HRESULT: usize = 2;
+/// `System.Exception`'s stack-trace field.
+pub(crate) const EXCEPTION_STACK_TRACE: usize = 3;
 
 impl<H: HostBridge> ClrVm<H> {
-    // ── exceptions ───────────────────────────────────────────────────────────
+    // ── throwing ─────────────────────────────────────────────────────────────
 
     pub(crate) fn throw(&mut self, _operand: &Operand) -> Result<(), Control> {
         let value = self.pop()?;
         let Some(id) = value.as_object() else {
-            return Err(self.raise("System.NullReferenceException", "throw of a null reference"));
+            return Err(Control::Guest(self.allocate_exception(
+                "System.NullReferenceException",
+                "throw of a null reference",
+            )));
         };
         Err(Control::Guest(id))
     }
 
     pub(crate) fn rethrow(&mut self) -> Result<(), Control> {
-        match self.current_exception {
+        let exception = self
+            .frame()?
+            .handler_exception
+            .or(self.current_exception);
+        match exception {
             Some(exception) => Err(Control::Guest(exception)),
             None => Err(Control::Error(ClrError::cil(
                 "rethrow outside a catch handler",
@@ -32,12 +58,36 @@ impl<H: HostBridge> ClrVm<H> {
         }
     }
 
+    /// Allocate an exception object with the standard four fields.
+    pub(crate) fn allocate_exception(&mut self, type_name: &str, message: &str) -> GcId {
+        let type_id = self.type_id_by_name(type_name);
+        let message = self.allocate_string(message);
+        let null = ClrValue::Null;
+        self.heap.allocate(ClrObject::Instance {
+            type_id,
+            fields: vec![
+                ClrValue::ObjectRef(message),
+                null.clone(),
+                ClrValue::I4(-2_147_024_676), // 0x80131500, COR_E_EXCEPTION
+                null,
+            ],
+        })
+    }
+
+    /// Allocate an exception and turn it into an unwind request.
+    pub(crate) fn raise(&mut self, type_name: &str, message: &str) -> Control {
+        Control::Guest(self.allocate_exception(type_name, message))
+    }
+
+    // ── leaving a protected region ───────────────────────────────────────────
+
     pub(crate) fn leave(&mut self, operand: &Operand) -> Result<(), Control> {
         let target = self.branch_target(operand)?;
         let target = u32::try_from(target)
             .map_err(|_| Control::Error(ClrError::cil("leave target is negative")))?;
 
-        // A `leave` out of a protected region runs that region's `finally` first.
+        // A `leave` out of a protected region runs that region's `finally`
+        // first. A `fault` does not run: it is exception-only.
         let pending = {
             let frame = self.frame()?;
             let offset = frame.last_offset;
@@ -48,7 +98,7 @@ impl<H: HostBridge> ClrVm<H> {
                 .enumerate()
                 .find(|(index, clause)| {
                     clause.covers(offset)
-                        && clause.runs_on_unwind()
+                        && matches!(clause.kind, ExceptionKind::Finally)
                         && !frame.finished_finallys.contains(index)
                 })
                 .map(|(index, clause)| (index, *clause))
@@ -83,6 +133,7 @@ impl<H: HostBridge> ClrVm<H> {
                 frame.last_offset = clause.handler_offset;
                 frame.resume_ip = Some(resume);
                 frame.unwinding = None;
+                frame.filter = None;
             }
             None => {
                 self.frame_mut()?.ip = resume;
@@ -99,7 +150,15 @@ impl<H: HostBridge> ClrVm<H> {
             (frame.unwinding.take(), frame.resume_ip.take())
         };
         if let Some(exception) = unwinding {
-            self.pop_frame();
+            // The handler ran; the search continues in this frame from the
+            // clause after it, so an outer `catch` in the same method still
+            // sees the exception.
+            let from = self
+                .frame()
+                .ok()
+                .and_then(|frame| frame.finished_finallys.last().copied())
+                .map_or(0, |index| index.saturating_add(1));
+            self.exception_cursor = from;
             return Err(Control::Guest(exception));
         }
         if let Some(resume) = resume {
@@ -108,18 +167,70 @@ impl<H: HostBridge> ClrVm<H> {
         Ok(())
     }
 
+    /// `endfilter`: the running filter's verdict.
+    pub(crate) fn end_filter(&mut self) -> Result<(), Control> {
+        let accepted = self.pop()?.to_i8()? != 0;
+        let (state, clause_ip) = {
+            let frame = self.frame_mut()?;
+            let state = frame.filter.take().ok_or_else(|| {
+                Control::Error(ClrError::cil("endfilter outside a filter handler"))
+            })?;
+            let clause = frame.body.clauses.get(state.clause).copied();
+            (state, clause)
+        };
+        let Some(clause) = clause_ip else {
+            return Err(Control::Error(ClrError::cil(
+                "endfilter names a clause that does not exist",
+            )));
+        };
+        if accepted {
+            let handler = self
+                .frame()?
+                .body
+                .instruction_index(clause.handler_offset)
+                .ok_or_else(|| {
+                    Control::Error(ClrError::cil(format!(
+                        "filter handler offset {:#x} is not an instruction",
+                        clause.handler_offset
+                    )))
+                })?;
+            let frame = self.frame_mut()?;
+            frame.stack.clear();
+            frame.ip = handler;
+            frame.last_offset = clause.handler_offset;
+            frame.handler_exception = Some(state.exception);
+            frame.stack.push(ClrValue::ObjectRef(state.exception));
+            return Ok(());
+        }
+        // The filter rejected this clause: keep looking from the next one.
+        self.exception_cursor = state.clause.saturating_add(1);
+        Err(Control::Guest(state.exception))
+    }
+
+    // ── dispatch ─────────────────────────────────────────────────────────────
+
     /// Find and enter the handler for `exception`, popping frames that cannot
     /// handle it.
     pub(crate) fn dispatch_exception(&mut self, exception: GcId) -> ClrResult<()> {
+        let cursor = std::mem::take(&mut self.exception_cursor);
+        self.dispatch_exception_from(exception, cursor)
+    }
+
+    /// Continue a search from clause `from` of the current frame.
+    pub(crate) fn dispatch_exception_from(
+        &mut self,
+        exception: GcId,
+        from: usize,
+    ) -> ClrResult<()> {
         self.current_exception = Some(exception);
+        let mut cursor = from;
         loop {
             if self.frames.is_empty() {
                 return Err(ClrError::UnhandledException(
-                    self.describe_exception(exception),
+                    self.describe_exception(exception)?,
                 ));
             }
-            let decision = self.decide_exception(exception)?;
-            match decision {
+            match self.decide_exception(exception, cursor)? {
                 Decision::Catch(clause) => {
                     let ip = self
                         .frame()?
@@ -140,6 +251,40 @@ impl<H: HostBridge> ClrVm<H> {
                     frame.last_offset = clause.handler_offset;
                     frame.resume_ip = None;
                     frame.unwinding = None;
+                    frame.filter = None;
+                    frame.handler_exception = Some(exception);
+                    frame.stack.push(ClrValue::ObjectRef(exception));
+                    return Ok(());
+                }
+                Decision::Filter(index, clause) => {
+                    let ExceptionKind::Filter { filter_offset } = clause.kind else {
+                        return Err(ClrError::cil(format!(
+                            "clause {index} is not a filter"
+                        )));
+                    };
+                    let ip = self
+                        .frame()?
+                        .body
+                        .instruction_index(filter_offset)
+                        .ok_or_else(|| {
+                            ClrError::cil(format!(
+                                "filter offset {filter_offset:#x} is not an instruction"
+                            ))
+                        })?;
+                    let offset = filter_offset;
+                    let frame = self.frames.last_mut().ok_or_else(|| {
+                        ClrError::stack("filter handler with no frame to run in")
+                    })?;
+                    frame.stack.clear();
+                    frame.ip = ip;
+                    frame.last_offset = offset;
+                    frame.resume_ip = None;
+                    frame.unwinding = None;
+                    frame.handler_exception = Some(exception);
+                    frame.filter = Some(FilterState {
+                        exception,
+                        clause: index,
+                    });
                     frame.stack.push(ClrValue::ObjectRef(exception));
                     return Ok(());
                 }
@@ -150,7 +295,7 @@ impl<H: HostBridge> ClrVm<H> {
                         .instruction_index(clause.handler_offset)
                         .ok_or_else(|| {
                             ClrError::cil(format!(
-                                "finally handler offset {:#x} is not an instruction",
+                                "handler offset {:#x} is not an instruction",
                                 clause.handler_offset
                             ))
                         })?;
@@ -163,57 +308,97 @@ impl<H: HostBridge> ClrVm<H> {
                     frame.resume_ip = None;
                     frame.unwinding = Some(exception);
                     frame.finished_finallys.push(index);
+                    frame.filter = None;
                     return Ok(());
                 }
                 Decision::Propagate => {
+                    // The current frame is the last one this run owns: the
+                    // exception leaves the run. Dropping frames below
+                    // `unwind_floor` would hand the caller a stack it does not
+                    // own, so the run ends here with the exception unhandled.
+                    if self.frames.len() <= self.unwind_floor.saturating_add(1) {
+                        // Describe first: the description carries the trace.
+                        let description = self.describe_exception(exception)?;
+                        while self.frames.len() > self.unwind_floor {
+                            self.pop_frame();
+                        }
+                        // Park it as well: a nested run (`.cctor`, delegate
+                        // entry) reports the boundary as an error, and its
+                        // caller turns the parked exception back into an unwind
+                        // in the frame that started the run.
+                        self.pending_exception = Some(exception);
+                        return Err(ClrError::UnhandledException(description));
+                    }
                     self.pop_frame();
+                    cursor = 0;
                 }
             }
         }
     }
 
-    /// Pick the handler for `exception` in the current frame, if any.
-    fn decide_exception(&self, exception: GcId) -> ClrResult<Decision> {
+    /// Pick the handler for `exception` in the current frame, from clause
+    /// `from` onwards.
+    fn decide_exception(&mut self, exception: GcId, from: usize) -> ClrResult<Decision> {
+        // The clause list is cloned out of the frame: matching a catch calls
+        // back into the type system, which needs the VM mutably.
         let frame = self.frame()?;
         let offset = frame.last_offset;
-        // A typed catch wins over a `finally` in the same protected region.
-        for clause in &frame.body.clauses {
-            if !clause.covers(offset) {
+        let clauses = frame.body.clauses.clone();
+        let finished = frame.finished_finallys.clone();
+        // The innermost protected region that covers the throw wins, so the
+        // clauses are examined in declaration order and the first match is the
+        // most deeply nested one the compiler emitted.
+        for (index, clause) in clauses.iter().enumerate() {
+            if index < from || !clause.covers(offset) {
                 continue;
             }
-            let ExceptionKind::Catch(type_token) = clause.kind else {
-                continue;
-            };
-            if self.exception_matches(exception, type_token)? {
-                return Ok(Decision::Catch(*clause));
-            }
-        }
-        for (index, clause) in frame.body.clauses.iter().enumerate() {
-            if clause.covers(offset)
-                && clause.runs_on_unwind()
-                && !frame.finished_finallys.contains(&index)
-            {
-                return Ok(Decision::Finally(index, *clause));
+            match clause.kind {
+                ExceptionKind::Catch(type_token) => {
+                    if self.exception_matches(exception, type_token)? {
+                        return Ok(Decision::Catch(*clause));
+                    }
+                }
+                ExceptionKind::Filter { .. } => {
+                    return Ok(Decision::Filter(index, *clause));
+                }
+                ExceptionKind::Finally | ExceptionKind::Fault => {
+                    if !finished.contains(&index) {
+                        return Ok(Decision::Finally(index, *clause));
+                    }
+                }
             }
         }
         Ok(Decision::Propagate)
     }
 
     /// Whether `exception` is assignable to the catch clause's class token.
-    fn exception_matches(&self, exception: GcId, type_token: u32) -> ClrResult<bool> {
-        let coded = CodedToken::type_def_or_ref(type_token)?;
-        let target = if coded.is_null() {
-            "System.Exception".to_owned()
-        } else {
-            let module = self.frames.last().map_or(0, |frame| frame.method.module);
-            self.module(module)?.metadata()?.type_name_of(coded)?
+    fn exception_matches(&mut self, exception: GcId, type_token: u32) -> ClrResult<bool> {
+        // A clause's `ClassToken` is a full `TypeDefOrRef` *token* (`0x02…`,
+        // `0x01…`, `0x1B…`), not the coded index a signature carries: decoding
+        // it as a coded index shifts the table id into the row and makes every
+        // catch match every exception.
+        let table = u8::try_from(type_token >> 24)
+            .map_err(|_| ClrError::cil(format!("catch token {type_token:#010x} has no table")))?;
+        let row = type_token & 0x00FF_FFFF;
+        if table == 0 || row == 0 {
+            return Ok(true);
+        }
+        let coded = crate::metadata::CodedToken { table, row };
+        let module = self.frames.last().map_or(0, |frame| frame.method.module);
+        let target = self.metadata(module)?.type_name_of(coded)?;
+        let actual_type = self.heap.get(exception)?.type_id();
+        let Some(actual_type) = actual_type else {
+            return Ok(false);
         };
-        let actual = self.object_type_name(exception)?;
+        let actual = self
+            .types
+            .name_of(actual_type)
+            .map_or_else(String::new, str::to_owned);
         Ok(self.type_is_assignable(&actual, &target))
     }
 
     /// A human-readable `Type: message` for an unhandled exception.
-    pub(crate) fn describe_exception(&self, exception: GcId) -> String {
+    pub(crate) fn describe_exception(&mut self, exception: GcId) -> ClrResult<String> {
         let type_name = self
             .object_type_name(exception)
             .unwrap_or_else(|_| "System.Exception".to_owned());
@@ -221,118 +406,19 @@ impl<H: HostBridge> ClrVm<H> {
             .heap
             .try_get(exception)
             .and_then(ClrObject::fields)
-            .and_then(|fields| fields.first())
+            .and_then(|fields| fields.get(EXCEPTION_MESSAGE))
             .and_then(ClrValue::as_object)
             .and_then(|id| self.string_value(id))
-            .unwrap_or("")
-            .to_owned();
-        format!("{type_name}: {message}")
-    }
-
-    /// The type name of an object.
-    pub(crate) fn object_type_name(&self, id: GcId) -> ClrResult<String> {
-        let object = self.heap.get(id)?;
-        Ok(match object {
-            ClrObject::String(_) => "System.String".to_owned(),
-            ClrObject::Array(_) => "System.Array".to_owned(),
-            ClrObject::Boxed(value) => match value {
-                ClrValue::Bool(_) => "System.Boolean".to_owned(),
-                ClrValue::Char(_) => "System.Char".to_owned(),
-                ClrValue::I4(_) => "System.Int32".to_owned(),
-                ClrValue::I8(_) => "System.Int64".to_owned(),
-                ClrValue::R4(_) => "System.Single".to_owned(),
-                ClrValue::R8(_) => "System.Double".to_owned(),
-                _ => "System.ValueType".to_owned(),
-            },
-            ClrObject::Instance { type_id, .. } => self
-                .type_name(*type_id)
-                .map_or_else(|| "System.Object".to_owned(), str::to_owned),
-        })
-    }
-
-    /// Whether a value of type `actual` satisfies `target`, walking the base
-    /// chain across every loaded module.
-    pub(crate) fn type_is_assignable(&self, actual: &str, target: &str) -> bool {
-        if actual == target || target == "System.Object" {
-            return true;
-        }
-        let mut current = actual.to_owned();
-        for _ in 0..32 {
-            let mut base = None;
-            for loaded in &self.modules {
-                let Ok(metadata) = loaded.metadata() else {
-                    continue;
-                };
-                let Ok(Some(type_def)) = metadata.find_type_def(&current) else {
-                    continue;
-                };
-                if let Ok(Some(name)) = metadata.extends_name(type_def) {
-                    base = Some(name);
-                }
-                break;
-            }
-            let Some(base) = base else {
-                return false;
-            };
-            if base == target {
-                return true;
-            }
-            current = base;
-        }
-        false
-    }
-
-    pub(crate) fn is_assignable(&self, id: GcId, target: &str) -> ClrResult<bool> {
-        let actual = self.object_type_name(id)?;
-        Ok(self.type_is_assignable(&actual, target))
-    }
-
-    /// Resolve a `TypeDefOrRef` token to a full type name.
-    pub(crate) fn type_name_from_token(&self, token_value: u32) -> Result<String, Control> {
-        let module = self.current_module()?;
-        let coded = CodedToken::type_def_or_ref(token_value & 0x00FF_FFFF)?;
-        Ok(self.module(module)?.metadata()?.type_name_of(coded)?)
-    }
-
-    /// The slot index of a `Field` token inside an instance of its owner.
-    pub(crate) fn field_index(&self, module: usize, token_value: u32) -> Result<usize, Control> {
-        if token_value >> 24 != u32::from(table::FIELD) {
-            return Err(Control::Error(ClrError::type_error(format!(
-                "token {token_value:#010x} is not a Field token"
-            ))));
-        }
-        let metadata = self.module(module)?.metadata()?;
-        let (_, index) = metadata
-            .field_owner(token_value & 0x00FF_FFFF)?
-            .ok_or_else(|| {
-                Control::Error(ClrError::not_found(format!(
-                    "field token {token_value:#010x} has no owner"
-                )))
-            })?;
-        Ok(usize::try_from(index).unwrap_or(0))
-    }
-
-    /// Allocate a managed exception object and turn it into an unwind request.
-    pub(crate) fn raise(&mut self, type_name: &str, message: &str) -> Control {
-        let message_id = self.allocate_string(message);
-        let type_id = self.type_id_for(type_name);
-        let object = self.heap.allocate(ClrObject::Instance {
-            type_id,
-            fields: vec![ClrValue::ObjectRef(message_id)],
-        });
-        Control::Guest(object)
+            .map(str::to_owned)
+            .unwrap_or_default();
+        Ok(format!("{type_name}: {message}"))
     }
 }
 
 /// What exception dispatch should do with the current frame.
 pub(crate) enum Decision {
     Catch(crate::cil::ExceptionClause),
+    Filter(usize, crate::cil::ExceptionClause),
     Finally(usize, crate::cil::ExceptionClause),
     Propagate,
-}
-
-/// A field's declared type.
-pub(crate) fn field_type(metadata: &Metadata<'_>, row: u32) -> ClrResult<ClrType> {
-    let field = metadata.field(row)?;
-    Ok(FieldSignature::parse(field.signature, metadata)?.field_type)
 }

@@ -21,19 +21,27 @@
 //!   `naga::front::spv`, translates it with `naga::back::msl`, and hands the
 //!   result to `safe_metal::library::Library::from_source`. See [`shader`].
 //! - **Execution.** `vkQueueSubmit` walks the command buffer's recorded list and
-//!   encodes it into one `safe_metal` command buffer: compute dispatches, blits
-//!   and push constants become a `ComputeEncoder` / `BlitEncoder`, and the mapped
-//!   `VkDeviceMemory` is read back into the guest heap afterwards. See
-//!   [`command`].
+//!   encodes it into one `safe_metal` command buffer: a render scope becomes a
+//!   `RenderEncoder` ([`graphics`]), compute dispatches and blits become a
+//!   `ComputeEncoder` / `BlitEncoder`, and the mapped `VkDeviceMemory` is read
+//!   back into the guest heap afterwards. See [`command`].
+//! - **Rasterisation.** `vkCreateGraphicsPipelines` builds a real
+//!   `safe_metal::pipeline::RenderPipelineState` from the vertex and fragment
+//!   SPIR-V stages, and `vkCmdDraw` / `vkCmdDrawIndexed` inside a
+//!   `vkCmdBeginRenderPass` (or `vkCmdBeginRendering`) scope produce pixels in
+//!   the attachment — an offscreen `VkImage`, or the swapchain's own surface,
+//!   which `vkQueuePresentKHR` then publishes. See [`graphics`].
 //!
 //! # What is deliberately not modelled
 //!
-//! - **Graphics pipelines draw nothing.** `vkCreateGraphicsPipelines` builds and
-//!   validates the object and `vkCmdDraw` records the draw, but no pixels come
-//!   out: WIE's render path is the D3D9/OpenGL stack, and a Vulkan swapchain
-//!   presents the [`crate::gpu::RenderTarget`] surface it was created against.
-//!   A recorded draw is counted, not executed.
-//! - **No query pools, sparse resources, or secondary command buffers.**
+//! - **Subpasses past zero.** Attachments are resolved from subpass zero, so a
+//!   program that draws in a later subpass gets that subpass's formats.
+//! - **Query pools are counted, not measured.** Occlusion queries use Metal's
+//!   visibility result buffer and pipeline statistics are counted by the host;
+//!   a timestamp is the host clock at submission, because `safe_metal` has no
+//!   `sampleCountersInBuffer`. See [`query`].
+//! - **No sparse resources.** `vkGetPhysicalDeviceSparseImageFormatProperties`
+//!   answers with an empty set rather than a fabricated one.
 //! - **No device groups.** `vkEnumeratePhysicalDeviceGroups` is not exported.
 //!
 //! # Why every failure is a `VkResult` and not a `panic!`
@@ -55,8 +63,10 @@ use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
 pub(crate) mod command;
+pub(crate) mod graphics;
 pub(crate) mod memory;
 pub(crate) mod pipeline;
+pub(crate) mod query;
 pub(crate) mod shader;
 pub(crate) mod wsi;
 
@@ -66,6 +76,7 @@ pub(crate) use pipeline::{
     DescriptorPool, DescriptorSet, DescriptorSetLayout, Framebuffer, PipelineCache, PipelineLayout,
     PipelineObject, RenderPass,
 };
+pub(crate) use query::QueryPool;
 pub(crate) use shader::ShaderModule;
 pub(crate) use wsi::{Surface, Swapchain};
 
@@ -167,6 +178,13 @@ pub(crate) fn u32_at(engine: &mut dyn CpuEngine, base: u64, offset: u64) -> Resu
 pub(crate) fn u64_at(engine: &mut dyn CpuEngine, base: u64, offset: u64) -> Result<u64> {
     read_u64(engine, offset_of(base, offset))
         .with_context(|| format!("failed to read +{offset:#x} of the struct at {base:#x}"))
+}
+
+/// An `f32` field of the guest struct at `base`.
+pub(crate) fn f32_at(engine: &mut dyn CpuEngine, base: u64, offset: u64) -> Result<f32> {
+    let mut bytes = [0_u8; 4];
+    read_bytes(engine, offset_of(base, offset), &mut bytes)?;
+    Ok(f32::from_le_bytes(bytes))
 }
 
 /// `len` bytes of the guest struct at `base`, starting at `offset`.
@@ -326,6 +344,7 @@ pub struct VulkanState {
     pub(crate) framebuffers: HashMap<u64, Framebuffer>,
     pub(crate) pipeline_caches: HashMap<u64, PipelineCache>,
     pub(crate) pipelines: HashMap<u64, PipelineObject>,
+    pub(crate) query_pools: HashMap<u64, QueryPool>,
     pub(crate) command_pools: HashMap<u64, CommandPool>,
     pub(crate) command_buffers: HashMap<u64, CommandBufferObject>,
     pub(crate) fences: HashMap<u64, Fence>,
@@ -350,6 +369,7 @@ impl fmt::Debug for VulkanState {
             .field("images", &self.images.len())
             .field("pipelines", &self.pipelines.len())
             .field("command_buffers", &self.command_buffers.len())
+            .field("query_pools", &self.query_pools.len())
             .field("fences", &self.fences.len())
             .field("swapchains", &self.swapchains.len())
             .finish_non_exhaustive()
@@ -1176,6 +1196,7 @@ fn handle_vk_destroy_device(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     state.framebuffers.clear();
     state.pipeline_caches.clear();
     state.pipelines.clear();
+    state.query_pools.clear();
     state.command_pools.clear();
     state.command_buffers.clear();
     state.fences.clear();
@@ -1353,9 +1374,17 @@ fn write_physical_device_limits(engine: &mut dyn CpuEngine, base: u64) -> Result
 /// be a lie a guest would build on.
 fn write_physical_device_features(engine: &mut dyn CpuEngine, address: u64) -> Result<()> {
     let mut flags = [0_u32; 55];
-    if let Some(slot) = flags.first_mut() {
-        // `robustBufferAccess`
-        *slot = 1;
+    // The features this host actually implements, by `VkPhysicalDeviceFeatures`
+    // field index: `robustBufferAccess` (the checked MSL lowering every
+    // translated shader gets), `independentBlend` (each colour attachment
+    // carries its own blend state), `occlusionQueryPrecise` (Metal's visibility
+    // result buffer counts samples, not pixels), `pipelineStatisticsQuery` (the
+    // counters a render scope accumulates) and `inheritedQueries` (a secondary
+    // command buffer records the query commands it inherits).
+    for index in [0_usize, 3, 23, 24, 54] {
+        if let Some(slot) = flags.get_mut(index) {
+            *slot = 1;
+        }
     }
     write_flags(engine, address, 0, &flags)
 }
@@ -1548,6 +1577,14 @@ crate::soft_dispatch::soft_exports! {
     ("vkcreatecomputepipelines", pipeline::handle_vk_create_compute_pipelines),
     ("vkcreategraphicspipelines", pipeline::handle_vk_create_graphics_pipelines),
     ("vkdestroypipeline", pipeline::handle_vk_destroy_pipeline),
+    // Query pools
+    ("vkcreatequerypool", query::handle_vk_create_query_pool),
+    ("vkdestroyquerypool", query::handle_vk_destroy_query_pool),
+    ("vkcmdresetquerypool", query::handle_vk_cmd_reset_query_pool),
+    ("vkcmdbeginquery", query::handle_vk_cmd_begin_query),
+    ("vkcmdendquery", query::handle_vk_cmd_end_query),
+    ("vkcmdwritetimestamp", query::handle_vk_cmd_write_timestamp),
+    ("vkgetquerypoolresults", query::handle_vk_get_query_pool_results),
     // Command pools and buffers
     ("vkcreatecommandpool", command::handle_vk_create_command_pool),
     ("vkdestroycommandpool", command::handle_vk_destroy_command_pool),
@@ -1581,6 +1618,7 @@ crate::soft_dispatch::soft_exports! {
     ("vkcmddrawindexed", command::handle_vk_cmd_draw_indexed),
     ("vkcmddrawindirect", command::handle_vk_cmd_draw_indirect),
     ("vkcmddrawindexedindirect", command::handle_vk_cmd_draw_indexed_indirect),
+    ("vkcmdexecutecommands", command::handle_vk_cmd_execute_commands),
     ("vkcmdpipelinebarrier", command::handle_vk_cmd_pipeline_barrier),
     ("vkcmdpipelinebarrier2", command::handle_vk_cmd_pipeline_barrier2),
     // Synchronization and submission

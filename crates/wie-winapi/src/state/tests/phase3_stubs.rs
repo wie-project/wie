@@ -3,6 +3,19 @@
 //! fake WinHTTP handles).
 use super::*;
 
+/// Guest scratch for a NUL-terminated wide string argument.
+const WIDE_ARG: u64 = 0x9000;
+
+/// Write a NUL-terminated UTF-16 string into guest memory.
+fn write_wide(engine: &mut IcedCpu, va: u64, text: &str) {
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut bytes = Vec::with_capacity(units.len() * 2);
+    for unit in units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    engine.mem_write(va, &bytes).ok();
+}
+
 /// Dispatch one API through a module's string-dispatch table.
 macro_rules! dispatch_named {
     ($fn:expr, $engine:expr, $state:expr, $name:expr) => {{
@@ -307,7 +320,9 @@ fn test_setupapi_no_devices() {
 fn test_winhttp_handle_lifecycle() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    write_regs(&mut engine, 0, 0, 0, 0, 0);
+    // WINHTTP_ACCESS_TYPE_NO_PROXY, so a proxy in the host environment cannot
+    // decide this test's outcome.
+    write_regs(&mut engine, 0, 1, 0, 0, 0);
     let session = dispatch_named!(
         winhttp::dispatch_winhttp,
         &mut engine,
@@ -315,6 +330,20 @@ fn test_winhttp_handle_lifecycle() {
         "WinHttpOpen"
     );
     assert_ne!(session, 0, "fake session handle");
+
+    // `WinHttpOpenRequest` needs a connection: `WinHttpConnect` is what creates
+    // one, and a request on an unknown connection is an invalid handle. Port 1
+    // on loopback has no listener, which is the failure the send below asserts.
+    write_wide(&mut engine, WIDE_ARG, "127.0.0.1");
+    write_regs(&mut engine, session, WIDE_ARG, 1, 0, 0);
+    let connection = dispatch_named!(
+        winhttp::dispatch_winhttp,
+        &mut engine,
+        &mut state,
+        "WinHttpConnect"
+    );
+    assert_ne!(connection, 0, "fake connection handle");
+    write_regs(&mut engine, connection, 0, 0, 0, 0);
     let request = dispatch_named!(
         winhttp::dispatch_winhttp,
         &mut engine,

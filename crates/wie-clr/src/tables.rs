@@ -149,6 +149,91 @@ pub struct InterfaceImplRow {
     pub interface: CodedToken,
 }
 
+/// The `ClassLayout` table row (II.22.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClassLayoutRow {
+    /// `ClassLayout.PackingSize`.
+    pub packing_size: u16,
+    /// `ClassLayout.ClassSize`; 0 when the layout is auto.
+    pub class_size: u32,
+    /// The `TypeDef` row this layout describes.
+    pub parent: u32,
+}
+
+/// The `FieldLayout` table row (II.22.16): the explicit offset of one field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldLayoutRow {
+    /// Byte offset of the field inside its type.
+    pub offset: u32,
+    /// The `Field` row.
+    pub field: u32,
+}
+
+/// The `MethodImpl` table row (II.22.27): a method overriding an interface or
+/// base-class method without sharing its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MethodImplRow {
+    /// The implementing `TypeDef` row.
+    pub class: u32,
+    /// The method being implemented (`MethodDefOrRef`).
+    pub declaration: CodedToken,
+    /// The implementing method (`MethodDefOrRef`).
+    pub body: CodedToken,
+}
+
+/// The `FieldRVA` table row (II.22.18): the image location of one static
+/// field's initial data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldRvaRow {
+    /// RVA of the data blob.
+    pub rva: u32,
+    /// The `Field` row it initializes.
+    pub field: u32,
+}
+
+/// The `NestedClass` table row (II.22.32).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NestedClassRow {
+    /// The nested `TypeDef` row.
+    pub nested: u32,
+    /// The enclosing `TypeDef` row.
+    pub enclosing: u32,
+}
+
+/// The `MethodSemantics` table row (II.22.28): the method behind a property or
+/// event accessor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MethodSemanticsRow {
+    /// `MethodSemanticsAttributes` bitmask (`getter` 0x2, `setter` 0x1, ...).
+    pub semantics: u16,
+    /// The accessor `MethodDef` row.
+    pub method: u32,
+    /// The property or event this accessor belongs to (`HasSemantics`).
+    pub association: CodedToken,
+}
+
+/// The `Property` table row (II.22.34).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertyRow<'a> {
+    /// `PropertyAttributes` bitmask.
+    pub flags: u16,
+    /// Property name.
+    pub name: String,
+    /// `PROPERTY` signature blob.
+    pub signature: &'a [u8],
+}
+
+/// The `Event` table row (II.22.13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventRow {
+    /// `EventAttributes` bitmask.
+    pub flags: u16,
+    /// Event name.
+    pub name: String,
+    /// The delegate type of the event (`TypeDefOrRef`).
+    pub event_type: CodedToken,
+}
+
 /// The `MemberRef` table row (II.22.25).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberRefRow<'a> {
@@ -676,11 +761,12 @@ impl<'a> Metadata<'a> {
         Ok(Some(self.type_name_of(extends)?))
     }
 
-    /// Find a `TypeDef` by full name (`System.Object`).
+    /// Find a `TypeDef` by full name (`System.Object`), nesting included.
     pub fn find_type_def(&self, full_name: &str) -> ClrResult<Option<u32>> {
         let rows = self.row_count(table::TYPE_DEF);
         for row in 1..=rows {
-            if self.type_def(row)?.full_name() == full_name {
+            let row_name = self.type_def(row)?.full_name();
+            if row_name == full_name || self.type_def_full_name(row)? == full_name {
                 return Ok(Some(row));
             }
         }
@@ -701,8 +787,8 @@ impl<'a> Metadata<'a> {
     /// The full name of the type named by a `TypeDefOrRef` coded token.
     pub fn type_name_of(&self, token: CodedToken) -> ClrResult<String> {
         match token.table {
-            table::TYPE_DEF => Ok(self.type_def(token.row)?.full_name()),
-            table::TYPE_REF => Ok(self.type_ref(token.row)?.full_name()),
+            table::TYPE_DEF => self.type_def_full_name(token.row),
+            table::TYPE_REF => self.type_ref_full_name(token.row),
             table::TYPE_SPEC => Err(ClrError::unsupported(format!(
                 "TypeSpec row {} has no simple name",
                 token.row
@@ -722,5 +808,221 @@ impl<'a> Metadata<'a> {
     /// The name of the DLL a module reference names, by `ModuleRef` row.
     pub fn module_ref_name(&self, row: u32) -> ClrResult<String> {
         Ok(self.module_ref(row)?.name)
+    }
+
+    // ── layout, nesting, overriding, property and static-data tables ────────
+
+    /// One `ClassLayout` row (one-based).
+    pub fn class_layout(&self, row: u32) -> ClrResult<ClassLayoutRow> {
+        Ok(ClassLayoutRow {
+            packing_size: u16::try_from(self.column(table::CLASS_LAYOUT, row, 0)?)
+                .map_err(|_| ClrError::metadata("ClassLayout.PackingSize does not fit u16"))?,
+            class_size: self.column(table::CLASS_LAYOUT, row, 1)?,
+            parent: self.column(table::CLASS_LAYOUT, row, 2)?,
+        })
+    }
+
+    /// The `ClassLayout` row describing `type_def`, if the type forces one.
+    pub fn class_layout_for(&self, type_def: u32) -> ClrResult<Option<ClassLayoutRow>> {
+        for row in 1..=self.row_count(table::CLASS_LAYOUT) {
+            let layout = self.class_layout(row)?;
+            if layout.parent == type_def {
+                return Ok(Some(layout));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The explicit byte offset of a field, from `FieldLayout`, if it has one.
+    pub fn field_layout_for(&self, field_row: u32) -> ClrResult<Option<u32>> {
+        for row in 1..=self.row_count(table::FIELD_LAYOUT) {
+            let offset = self.column(table::FIELD_LAYOUT, row, 0)?;
+            if self.column(table::FIELD_LAYOUT, row, 1)? == field_row {
+                return Ok(Some(offset));
+            }
+        }
+        Ok(None)
+    }
+
+    /// One `MethodImpl` row (one-based).
+    ///
+    /// The column order is ECMA-335 II.22.25's: `Class`, then `MethodBody` (the
+    /// method that does the work), then `MethodDeclaration` (the method it
+    /// overrides). Swapping the last two silently turns an explicit interface
+    /// implementation into an override of a method nobody calls.
+    pub fn method_impl(&self, row: u32) -> ClrResult<MethodImplRow> {
+        Ok(MethodImplRow {
+            class: self.column(table::METHOD_IMPL, row, 0)?,
+            body: CodedToken::from_raw(
+                self.column(table::METHOD_IMPL, row, 1)?,
+                CI_METHOD_DEF_OR_REF,
+                1,
+            )?,
+            declaration: CodedToken::from_raw(
+                self.column(table::METHOD_IMPL, row, 2)?,
+                CI_METHOD_DEF_OR_REF,
+                1,
+            )?,
+        })
+    }
+
+    /// Every `MethodImpl` row whose `Class` is `type_def`.
+    pub fn method_impls_for(&self, type_def: u32) -> ClrResult<Vec<MethodImplRow>> {
+        let mut rows = Vec::new();
+        for row in 1..=self.row_count(table::METHOD_IMPL) {
+            let mapping = self.method_impl(row)?;
+            if mapping.class == type_def {
+                rows.push(mapping);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// One `FieldRVA` row (one-based).
+    pub fn field_rva(&self, row: u32) -> ClrResult<FieldRvaRow> {
+        Ok(FieldRvaRow {
+            rva: self.column(table::FIELD_RVA, row, 0)?,
+            field: self.column(table::FIELD_RVA, row, 1)?,
+        })
+    }
+
+    /// The `FieldRVA` row that seeds `field_row`, if any.
+    pub fn field_rva_for(&self, field_row: u32) -> ClrResult<Option<FieldRvaRow>> {
+        for row in 1..=self.row_count(table::FIELD_RVA) {
+            let entry = self.field_rva(row)?;
+            if entry.field == field_row {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
+
+    /// One `NestedClass` row (one-based).
+    pub fn nested_class(&self, row: u32) -> ClrResult<NestedClassRow> {
+        Ok(NestedClassRow {
+            nested: self.column(table::NESTED_CLASS, row, 0)?,
+            enclosing: self.column(table::NESTED_CLASS, row, 1)?,
+        })
+    }
+
+    /// The `TypeDef` row that encloses `type_def`, if it is nested.
+    pub fn nested_owner(&self, type_def: u32) -> ClrResult<Option<u32>> {
+        for row in 1..=self.row_count(table::NESTED_CLASS) {
+            let entry = self.nested_class(row)?;
+            if entry.nested == type_def {
+                return Ok(Some(entry.enclosing));
+            }
+        }
+        Ok(None)
+    }
+
+    /// One `MethodSemantics` row (one-based).
+    pub fn method_semantics(&self, row: u32) -> ClrResult<MethodSemanticsRow> {
+        Ok(MethodSemanticsRow {
+            semantics: u16::try_from(self.column(table::METHOD_SEMANTICS, row, 0)?)
+                .map_err(|_| ClrError::metadata("MethodSemantics value does not fit u16"))?,
+            method: self.column(table::METHOD_SEMANTICS, row, 1)?,
+            association: CodedToken::from_raw(
+                self.column(table::METHOD_SEMANTICS, row, 2)?,
+                crate::schema::CI_HAS_SEMANTICS,
+                1,
+            )?,
+        })
+    }
+
+    /// One `Property` row (one-based).
+    pub fn property(&self, row: u32) -> ClrResult<PropertyRow<'a>> {
+        Ok(PropertyRow {
+            flags: u16::try_from(self.column(table::PROPERTY, row, 0)?)
+                .map_err(|_| ClrError::metadata("Property.Flags does not fit u16"))?,
+            name: self.string_column(table::PROPERTY, row, 1)?,
+            signature: self.blob_column(table::PROPERTY, row, 2)?,
+        })
+    }
+
+    /// One `Event` row (one-based).
+    pub fn event(&self, row: u32) -> ClrResult<EventRow> {
+        Ok(EventRow {
+            flags: u16::try_from(self.column(table::EVENT, row, 0)?)
+                .map_err(|_| ClrError::metadata("Event.Flags does not fit u16"))?,
+            name: self.string_column(table::EVENT, row, 1)?,
+            event_type: self.type_def_or_ref_column(table::EVENT, row, 2)?,
+        })
+    }
+
+    /// The raw `TypeSpec` signature blob of one row.
+    pub fn type_spec(&self, row: u32) -> ClrResult<&'a [u8]> {
+        self.blob_column(table::TYPE_SPEC, row, 0)
+    }
+
+    /// Every `MethodDef` row owned by `type_def`.
+    pub fn methods_of(&self, type_def: u32) -> ClrResult<Vec<u32>> {
+        let (start, end) = self.method_range(type_def)?;
+        Ok((start..end).collect())
+    }
+
+    /// Every `Field` row owned by `type_def`.
+    pub fn fields_of(&self, type_def: u32) -> ClrResult<Vec<u32>> {
+        let (start, end) = self.field_range(type_def)?;
+        Ok((start..end).collect())
+    }
+
+    /// Every interface `type_def` implements, in `InterfaceImpl` order.
+    pub fn interfaces_of(&self, type_def: u32) -> ClrResult<Vec<CodedToken>> {
+        let mut interfaces = Vec::new();
+        for row in 1..=self.row_count(table::INTERFACE_IMPL) {
+            let entry = self.interface_impl(row)?;
+            if entry.class == type_def {
+                interfaces.push(entry.interface);
+            }
+        }
+        Ok(interfaces)
+    }
+
+    /// The generic parameter rows owned by `owner` (a `TypeDef` or `MethodDef`).
+    pub fn generic_params_for(&self, owner: CodedToken) -> ClrResult<Vec<GenericParamRow>> {
+        let mut params = Vec::new();
+        for row in 1..=self.row_count(table::GENERIC_PARAM) {
+            let param = self.generic_param(row)?;
+            if param.owner == owner {
+                params.push(param);
+            }
+        }
+        params.sort_by_key(|param| param.number);
+        Ok(params)
+    }
+
+    /// The number of generic parameters a `TypeDef` declares.
+    pub fn generic_arity_of_type(&self, type_def: u32) -> ClrResult<u32> {
+        let owner = CodedToken {
+            table: table::TYPE_DEF,
+            row: type_def,
+        };
+        Ok(u32::try_from(self.generic_params_for(owner)?.len()).unwrap_or(0))
+    }
+
+    /// The name of a `TypeDef` including its enclosing types (`Outer+Inner`).
+    ///
+    /// Reflection's spelling: nesting is part of a type's name, and a
+    /// signature's `TypeRef` resolves to the same string.
+    pub fn type_def_full_name(&self, type_def: u32) -> ClrResult<String> {
+        let row = self.type_def(type_def)?;
+        match self.nested_owner(type_def)? {
+            Some(owner) => Ok(format!("{}+{}", self.type_def_full_name(owner)?, row.name)),
+            None => Ok(row.full_name()),
+        }
+    }
+
+    /// The name of a `TypeRef` including its enclosing type, if it is nested.
+    pub fn type_ref_full_name(&self, type_ref: u32) -> ClrResult<String> {
+        let row = self.type_ref(type_ref)?;
+        if row.resolution_scope.table == table::TYPE_REF {
+            return Ok(format!(
+                "{}+{}",
+                self.type_ref_full_name(row.resolution_scope.row)?,
+                row.name
+            ));
+        }
+        Ok(row.full_name())
     }
 }

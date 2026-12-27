@@ -762,7 +762,7 @@ fn get_device_state_mouse_axes_are_relative_and_consumed() {
 /// the first device (the failure mode the `gdi32::enumerate` router exists to
 /// prevent) would visit one and stop here.
 #[test]
-fn enum_devices_visits_the_keyboard_and_then_the_mouse() {
+fn enum_devices_visits_the_keyboard_the_mouse_and_then_the_gamepad() {
     let mut engine = dinput_test_engine();
     let mut state = default_winapi_state();
     let object = create_direct_input(&mut engine, &mut state);
@@ -797,7 +797,12 @@ fn enum_devices_visits_the_keyboard_and_then_the_mouse() {
             .expect("advance the enumeration")
             .expect("a second device must remain: the mouse");
     assert_eq!(next.callback_address, CALLBACK, "same callback");
-    assert_eq!(next.long_parameter, PVREF, "pvRef forwarded verbatim");
+    // `DIDEVICEENUMCALLBACK(lpddi, pvRef)` reads its second argument from RDX,
+    // so that is where the 64-bit `pvRef` has to be — not in R9.
+    assert_eq!(
+        next.word_parameter, PVREF,
+        "pvRef forwarded verbatim in RDX"
+    );
     assert_eq!(
         device_type_at(&mut engine, instance_va),
         0x1202,
@@ -813,13 +818,25 @@ fn enum_devices_visits_the_keyboard_and_then_the_mouse() {
         "outer return DI_OK"
     );
 
+    // Continue -> visit 3 is the gamepad, in the same record buffer.
+    let third =
+        crate::gdi32::enumerate::advance_enumeration(&mut engine, &mut state, enumeration_id)
+            .expect("advance to the gamepad")
+            .expect("a third device must remain: the gamepad");
+    assert_eq!(third.word_parameter, PVREF, "pvRef on every visit");
+    assert_eq!(
+        device_type_at(&mut engine, instance_va),
+        crate::dinput::DInputDeviceClass::Joystick.dev_type(),
+        "the third visit is the gamepad"
+    );
+
     // Continue again -> the walk is complete and the state is dropped.
     let done =
         crate::gdi32::enumerate::advance_enumeration(&mut engine, &mut state, enumeration_id)
             .expect("advance past the last device");
     assert!(
         done.is_none(),
-        "the enumeration must complete after the mouse"
+        "the enumeration must complete after the gamepad"
     );
     // A fourth advance is a no-op (the id is gone), not a panic or a rewind.
     let after =
@@ -843,11 +860,12 @@ fn enum_devices_for_an_absent_class_never_calls_back() {
     let mut state = default_winapi_state();
     let object = create_direct_input(&mut engine, &mut state);
 
-    // DIDEVTYPE_JOYSTICK (dinput.h:228).
+    // DI8DEVTYPE_FLIGHT (dinput.h:242) — the gamepad answers to the joystick and
+    // gamepad spellings, so a class WIE has no device for is the one to probe.
     engine
         .mem_write(STACK_TOP + 0x28, &0_u32.to_le_bytes())
         .expect("write EnumDevices dwFlags");
-    write_regs(&mut engine, object, 4, 0x9000, 0, STACK_TOP);
+    write_regs(&mut engine, object, 0x16, 0x9000, 0, STACK_TOP);
     let result = dispatch_winapi(
         &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         "dinput8.dll",
@@ -858,26 +876,42 @@ fn enum_devices_for_an_absent_class_never_calls_back() {
 }
 
 /// The `DI8DEVTYPE_*` classes WIE has no device for are a checked constant, and
-/// `EnumDevices` really does filter them out (a guest probing for a joystick
+/// `EnumDevices` really does filter them out (a guest probing for a flight yoke
 /// gets "none", not a success it could read as "one exists"). Also pins the
 /// `DI8DEVCLASS_*` mapping and the `dwDevType` values, which are what a guest's
 /// own device-class check reads out of `DIDEVICEINSTANCE`.
 #[test]
 fn the_absent_device_classes_are_filtered_out_and_the_present_ones_are_not() {
-    // dinput.h:240-241 — DI8DEVTYPE_JOYSTICK / DI8DEVTYPE_GAMEPAD.
+    // dinput.h:242-244 — DI8DEVTYPE_FLIGHT / _DRIVING / _1STPERSON; WIE's virtual
+    // gamepad covers the joystick and gamepad classes but not these.
     assert_eq!(
         crate::dinput::UNSUPPORTED_DEVTYPES,
-        [0x14, 0x15],
+        [0x16, 0x17, 0x18],
         "the absent DI8DEVTYPE_* classes"
     );
     for absent in crate::dinput::UNSUPPORTED_DEVTYPES {
-        for class in [DInputDeviceClass::Keyboard, DInputDeviceClass::Mouse] {
+        for class in DInputDeviceClass::ALL {
             assert!(
                 !class.matches_dev_type(u64::from(absent)),
                 "{class:?} must not match the absent class {absent:#x}"
             );
         }
     }
+
+    // The gamepad is reachable through both of the joystick spellings.
+    assert!(
+        DInputDeviceClass::Joystick.matches_dev_type(0x14),
+        "DI8DEVTYPE_JOYSTICK must select the gamepad"
+    );
+    assert!(
+        DInputDeviceClass::Joystick.matches_dev_type(0x15),
+        "DI8DEVTYPE_GAMEPAD must select the gamepad"
+    );
+    assert_eq!(
+        DInputDeviceClass::Joystick.dev_class(),
+        crate::dinput::DI8DEVCLASS_GAMECTRL,
+        "DI8DEVCLASS_GAMECTRL (dinput.h:236)"
+    );
 
     // (DI8DEVTYPE_KEYBOARD << 8) | DIDEVTYPE_KEYBOARD, and the mouse spelling.
     assert_eq!(
@@ -1003,6 +1037,7 @@ fn unsupported_directinput_methods_fail_honestly() {
     const DIERR_UNSUPPORTED: u64 = 0x8000_4001; // E_NOTIMPL
     const DI_NOTATTACHED: u64 = 1; // S_FALSE
     const DIERR_NOTFOUND: u64 = 0x8007_0002;
+    const DIERR_INVALIDPARAM: u64 = 0x8007_0057;
 
     let mut engine = dinput_test_engine();
     let mut state = default_winapi_state();
@@ -1033,11 +1068,20 @@ fn unsupported_directinput_methods_fail_honestly() {
         DIERR_UNSUPPORTED,
         "GetForceFeedbackState: E_NOTIMPL"
     );
-    // No buffered event ring: this lane is polled state only.
+    // `GetDeviceData` is real buffered data now, so the honest failure left is a
+    // NULL `pdwInOut` (it has nowhere to report the count).
     assert_eq!(
-        call_device(&mut engine, &mut state, device, 0, 0, 0, "GetDeviceData"),
-        DIERR_UNSUPPORTED,
-        "GetDeviceData: E_NOTIMPL"
+        call_device(
+            &mut engine,
+            &mut state,
+            device,
+            24,
+            0xC000,
+            0,
+            "GetDeviceData"
+        ),
+        DIERR_INVALIDPARAM,
+        "GetDeviceData: DIERR_INVALIDPARAM for a NULL pdwInOut"
     );
     assert_eq!(
         call_device(&mut engine, &mut state, device, 0, 0, 0, "SendDeviceData"),
@@ -1795,4 +1839,685 @@ fn get_device_state_mouse_reports_host_buttons_and_wheel() {
         z, 0,
         "lZ is consumed on read, so a poll loop sees each notch once"
     );
+}
+
+// ── 8. The gamepad: DIJOYSTATE / DIJOYSTATE2 ────────────────────────────
+
+/// The `c_dfDIJoystick` / `c_dfDIJoystick2` object arrays: the six absolute axes
+/// at the `DIJOYSTATE` offsets (dinput.h:2135-2143), the first POV hat at 0x20,
+/// and the button block.
+///
+/// The button block is the one entry that moves between the two formats:
+/// `rgbButtons[32]` sits at 0x30 in `DIJOYSTATE` and at 0x90 in `DIJOYSTATE2`,
+/// behind the velocity / acceleration / force blocks. A guest's `DIDATAFORMAT`
+/// spells out which one it wants, and the report WIE synthesizes has to match
+/// it — a hardcoded 0x30 would make every `DIJOYSTATE2` button read stuck-up.
+fn write_joystick_format(engine: &mut IcedCpu, wide: bool) {
+    let (data_size, buttons_offset) = if wide {
+        (272_u32, 0x90_u32)
+    } else {
+        (80, 0x30)
+    };
+    let entries = [0x00_u32, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x20, buttons_offset];
+    with_typed_write::<DiDataFormat, _, _>(engine, FORMAT_VA, |format| {
+        format.size = 32;
+        format.object_size = 4;
+        format.flags = 0x0000_0001; // DIDF_CDATAFORMAT
+        format.data_size = data_size;
+        format.num_objects = entries.len() as u32;
+        format.objects = OBJECTS_VA;
+        Ok(())
+    })
+    .expect("write the gamepad DIDATAFORMAT");
+    for (index, offset) in entries.into_iter().enumerate() {
+        let va = OBJECTS_VA + index as u64 * 24;
+        with_typed_write::<DiObjectDataFormat, _, _>(engine, va, |object| {
+            object.guid = 0;
+            object.offset = offset;
+            object.object_type = 0;
+            object.flags = 0;
+            Ok(())
+        })
+        .expect("write a gamepad DIOBJECTDATAFORMAT");
+    }
+}
+
+/// `(dwOfs, dwData)` for the first `count` `DIDEVICEOBJECTDATA` records at
+/// `REPORT_VA`, read from raw guest bytes: `dwOfs` @0x00, `dwData` @0x04, and a
+/// 24-byte stride (the Win64 `DIDEVICEOBJECTDATA` size, dinput.h:487-493).
+fn object_data_pairs(engine: &mut IcedCpu, count: usize) -> Vec<(u32, u32)> {
+    const REPORT_VA: u64 = 0xC000;
+    const RECORD_SIZE: usize = 24;
+    let mut raw = vec![0_u8; count.max(1) * RECORD_SIZE];
+    engine
+        .mem_read(REPORT_VA, &mut raw)
+        .expect("read the DIDEVICEOBJECTDATA array");
+    let field = |record: usize, at: usize| -> u32 {
+        let base = record * RECORD_SIZE + at;
+        let mut bytes = [0_u8; 4];
+        bytes.copy_from_slice(&raw[base..base + 4]);
+        u32::from_le_bytes(bytes)
+    };
+    (0..count)
+        .map(|record| (field(record, 0x00), field(record, 0x04)))
+        .collect()
+}
+
+/// A gamepad reports `DIJOYSTATE`: six axes from the published state, the hat in
+/// hundredths of a degree (or `0xFFFF` when centred), and one `0x80` byte per
+/// pressed button — every value at the offset the guest's own format declared.
+#[test]
+fn get_device_state_gamepad_reports_dijoystate() {
+    let mut engine = dinput_test_engine();
+    let mut state = default_winapi_state();
+    let object = create_direct_input(&mut engine, &mut state);
+    let device = create_device(&mut engine, &mut state, object, DInputDeviceClass::Joystick);
+    write_joystick_format(&mut engine, false);
+    assert_eq!(
+        call_device(
+            &mut engine,
+            &mut state,
+            device,
+            FORMAT_VA,
+            0,
+            0,
+            "SetDataFormat"
+        ),
+        0,
+        "SetDataFormat"
+    );
+
+    // The neutral state a host with no controller plugged in publishes: centred
+    // axes, a centred hat, no buttons.
+    let neutral = crate::dinput::JoystickState {
+        axes: [crate::dinput::AXIS_CENTRE; 6],
+        pov: -1,
+        buttons: 0,
+    };
+    state.dinput8().set_joystick(neutral);
+    assert_eq!(
+        call_device(
+            &mut engine,
+            &mut state,
+            device,
+            80,
+            0xC000,
+            0,
+            "GetDeviceState"
+        ),
+        0,
+        "DI_OK"
+    );
+    let pairs = object_data_pairs(&mut engine, 8);
+    assert_eq!(
+        pairs.iter().map(|(offset, _)| *offset).collect::<Vec<_>>(),
+        vec![0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x20, 0x30],
+        "the six axes, the POV and the buttons, at the DIJOYSTATE offsets"
+    );
+    for (index, (_, data)) in pairs[..6].iter().enumerate() {
+        assert_eq!(
+            *data, 32767,
+            "axis {index} reads the 32767 centre, not 0 (0 would be full left)"
+        );
+    }
+    assert_eq!(
+        pairs[6].1, 0xFFFF_FFFF,
+        "a centred hat is 0xFFFF_FFFF in rgdwPOV (it is a DWORD, not a WORD)"
+    );
+    assert_eq!(pairs[7].1, 0, "no button is down in the neutral state");
+
+    // Now a real controller state: distinct axes, a hat at 45.00 degrees and
+    // buttons 1 and 4 held (bits 0 and 3).
+    state.dinput8().set_joystick(crate::dinput::JoystickState {
+        axes: [0, 1000, 20_000, 32_767, 40_000, 65_535],
+        pov: 4500,
+        buttons: 0b1001,
+    });
+    assert_eq!(
+        call_device(
+            &mut engine,
+            &mut state,
+            device,
+            80,
+            0xC000,
+            0,
+            "GetDeviceState"
+        ),
+        0,
+        "DI_OK"
+    );
+    let pairs = object_data_pairs(&mut engine, 8);
+    for (index, expected) in [0_u32, 1000, 20_000, 32_767, 40_000, 65_535]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(pairs[index].1, expected, "axis {index}");
+    }
+    assert_eq!(pairs[6].1, 4500, "the hat is in hundredths of a degree");
+    assert_eq!(
+        pairs[7].1, 0x8000_0080,
+        "buttons 1 and 4 are bytes 0 and 3 of rgbButtons, so the DWORD is 0x80000080"
+    );
+}
+
+/// The same gamepad on the larger `DIJOYSTATE2` format: 272 bytes, the identical
+/// axis and POV offsets, and the button block at 0x90 instead of 0x30.
+#[test]
+fn get_device_state_gamepad_reports_dijoystate2() {
+    let mut engine = dinput_test_engine();
+    let mut state = default_winapi_state();
+    let object = create_direct_input(&mut engine, &mut state);
+    let device = create_device(&mut engine, &mut state, object, DInputDeviceClass::Joystick);
+    write_joystick_format(&mut engine, true);
+    assert_eq!(
+        call_device(
+            &mut engine,
+            &mut state,
+            device,
+            FORMAT_VA,
+            0,
+            0,
+            "SetDataFormat"
+        ),
+        0,
+        "SetDataFormat"
+    );
+
+    state.dinput8().set_joystick(crate::dinput::JoystickState {
+        axes: [1, 2, 3, 4, 5, 6],
+        pov: -1,
+        buttons: 0b10,
+    });
+    // `DIJOYSTATE2` is 272 bytes; a guest asking for `DIJOYSTATE` (80) would be
+    // rejected by the format check, so the size is part of the contract.
+    assert_eq!(
+        call_device(
+            &mut engine,
+            &mut state,
+            device,
+            272,
+            0xC000,
+            0,
+            "GetDeviceState"
+        ),
+        0,
+        "DI_OK on the DIJOYSTATE2 format"
+    );
+    let pairs = object_data_pairs(&mut engine, 8);
+    assert_eq!(
+        pairs.iter().map(|(offset, _)| *offset).collect::<Vec<_>>(),
+        vec![0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x20, 0x90],
+        "the button block moves to 0x90 on DIJOYSTATE2"
+    );
+    for (index, expected) in [1_u32, 2, 3, 4, 5, 6].into_iter().enumerate() {
+        assert_eq!(pairs[index].1, expected, "axis {index}");
+    }
+    assert_eq!(
+        pairs[6].1, 0xFFFF_FFFF,
+        "the centred hat is still 0xFFFF_FFFF @0x20"
+    );
+    assert_eq!(
+        pairs[7].1, 0x0000_8000,
+        "button 2 is byte 1 of rgbButtons, so the DWORD is 0x8000"
+    );
+
+    // A short buffer for the wide format is refused, not silently truncated.
+    assert_eq!(
+        call_device(
+            &mut engine,
+            &mut state,
+            device,
+            80,
+            0xC000,
+            0,
+            "GetDeviceState"
+        ),
+        0x8007_0057,
+        "80 bytes cannot hold a 272-byte DIJOYSTATE2"
+    );
+}
+
+/// The two standard gamepad formats, as the guest header defines them: the object
+/// tables line up with the report offsets `GetDeviceState` fills, `EnumObjects`
+/// publishes the same offsets, and `GetCapabilities` agrees on axis/button counts.
+#[test]
+fn gamepad_capabilities_and_object_table_match_the_headers() {
+    use crate::dinput::{DIDFT_BUTTON, DIDFT_POV, DInputDeviceClass};
+
+    let objects = DInputDeviceClass::Joystick.objects();
+    assert_eq!(
+        objects.len(),
+        6 + 1 + 32,
+        "six axes, one POV hat and 32 buttons (c_dfDIJoystick)"
+    );
+    assert_eq!(
+        objects
+            .iter()
+            .take(6)
+            .map(|object| object.offset)
+            .collect::<Vec<_>>(),
+        vec![0x00, 0x04, 0x08, 0x0C, 0x10, 0x14],
+        "the axes sit at the DIJOYSTATE offsets, in that order"
+    );
+    assert_eq!(objects[6].offset, 0x20, "rgdwPOV[0] @0x20");
+    assert_eq!(objects[6].object_type, DIDFT_POV, "the hat is a POV object");
+    assert_eq!(objects[7].offset, 0x30, "rgbButtons @0x30");
+    assert_eq!(
+        objects[7].object_type, DIDFT_BUTTON,
+        "a button is a DIDFT_BUTTON"
+    );
+    assert!(
+        objects[7..]
+            .iter()
+            .all(|object| object.offset == 0x30 && object.object_type == DIDFT_BUTTON),
+        "every button is one byte inside the single rgbButtons DWORD"
+    );
+    // `GUID_XAxis` … `GUID_RzAxis` are consecutive `Data1` values, and the first
+    // axis really is `GUID_XAxis` = {A36D02E0-C9F3-11CF-BFC7-444553540000}.
+    assert_eq!(
+        objects[0].guid_type[..4],
+        [0xe0, 0x02, 0x6d, 0xa3],
+        "GUID_XAxis Data1"
+    );
+    for index in 0..6 {
+        assert_ne!(
+            objects[index].guid_type[..4],
+            objects[index + 1].guid_type[..4],
+            "axes {index} and {} must have distinct GUIDs",
+            index + 1
+        );
+    }
+    assert!(
+        objects[7].guid_type[..4] != objects[0].guid_type[..4],
+        "a button is not an axis"
+    );
+
+    // `GetCapabilities` on the live object agrees with the table.
+    let mut engine = dinput_test_engine();
+    let mut state = default_winapi_state();
+    let object_address = create_direct_input(&mut engine, &mut state);
+    let device = create_device(
+        &mut engine,
+        &mut state,
+        object_address,
+        DInputDeviceClass::Joystick,
+    );
+    const CAPS_VA: u64 = 0xE000;
+    engine
+        .mem_write(CAPS_VA, &[0_u8; 44] /* sizeof(DIDEVCAPS) on Win64 */)
+        .expect("zero the DIDEVCAPS");
+    engine
+        .mem_write(CAPS_VA, &44_u32.to_le_bytes())
+        .expect("set DIDEVCAPS::dwSize");
+    assert_eq!(
+        call_device(
+            &mut engine,
+            &mut state,
+            device,
+            CAPS_VA,
+            0,
+            0,
+            "GetCapabilities"
+        ),
+        0,
+        "DI_OK"
+    );
+    let mut caps = [0_u8; 44];
+    engine.mem_read(CAPS_VA, &mut caps).expect("read DIDEVCAPS");
+    let field = |offset: usize| -> u32 {
+        let mut bytes = [0_u8; 4];
+        bytes.copy_from_slice(&caps[offset..offset + 4]);
+        u32::from_le_bytes(bytes)
+    };
+    assert_eq!(field(0x0C), 6, "dwAxes @0x0C");
+    assert_eq!(field(0x10), 32, "dwButtons @0x10");
+    assert_eq!(field(0x14), 1, "dwPOVs @0x14");
+}
+
+// ── 9. Buffered GetDeviceData ───────────────────────────────────────────
+
+/// `GetDeviceData` hands back one `DIDEVICEOBJECTDATA` per object whose value
+/// changed since the last read — the buffered form of `GetDeviceState`. The
+/// baseline advances, so a poll loop sees each change exactly once; when more
+/// objects changed than fit, `DIERR_BUFFEROVERFLOW` says so.
+#[test]
+fn get_device_data_reports_only_changed_objects() {
+    const DIERR_BUFFEROVERFLOW: u64 = 0x8007_00EA;
+    const MK_LBUTTON: u16 = 0x0001;
+    const MK_RBUTTON: u16 = 0x0002;
+
+    let mut engine = dinput_test_engine();
+    let mut state = default_winapi_state();
+    let object = create_direct_input(&mut engine, &mut state);
+    let device = create_device(&mut engine, &mut state, object, DInputDeviceClass::Mouse);
+    write_mouse_format(&mut engine);
+    assert_eq!(
+        call_device(
+            &mut engine,
+            &mut state,
+            device,
+            FORMAT_VA,
+            0,
+            0,
+            "SetDataFormat"
+        ),
+        0,
+        "SetDataFormat"
+    );
+
+    // `*pdwInOut` is in/out: capacity on the way in, count written on the way out.
+    let read = |engine: &mut IcedCpu, state: &mut WinApiState, capacity: u32| -> (u64, u32) {
+        engine
+            .mem_write(0xD000, &capacity.to_le_bytes())
+            .expect("seed *pdwInOut");
+        let hr = call_device(engine, state, device, 24, 0xC000, 0xD000, "GetDeviceData");
+        let mut count_bytes = [0_u8; 4];
+        engine
+            .mem_read(0xD000, &mut count_bytes)
+            .expect("read *pdwInOut");
+        (hr, u32::from_le_bytes(count_bytes))
+    };
+
+    // Nothing has changed yet: no event, and that is DI_OK, not an error.
+    let (hr, count) = read(&mut engine, &mut state, 8);
+    assert_eq!(hr, 0, "DI_OK with nothing to report");
+    assert_eq!(count, 0, "no object changed value");
+
+    // A host press becomes one event at the button object's offset.
+    state.present().channel.push_mouse_buttons(MK_LBUTTON);
+    let (hr, count) = read(&mut engine, &mut state, 8);
+    assert_eq!((hr, count), (0, 1), "one changed object, DI_OK");
+    assert_eq!(
+        object_data_pairs(&mut engine, 1),
+        vec![(0x0C, 0x80)],
+        "the left button is dwData 0x80 at dwOfs 0x0C"
+    );
+
+    // Polling again with no new host state reports nothing: the baseline moved.
+    let (hr, count) = read(&mut engine, &mut state, 8);
+    assert_eq!((hr, count), (0, 0), "an unchanged report produces no event");
+
+    // Two independent changes produce two events, each with its own offset.
+    state
+        .present()
+        .channel
+        .push_mouse_buttons(MK_LBUTTON | MK_RBUTTON);
+    state.present().channel.push_wheel_notches(false, 1);
+    let (hr, count) = read(&mut engine, &mut state, 8);
+    assert_eq!((hr, count), (0, 2), "the wheel and the button both changed");
+    let pairs = object_data_pairs(&mut engine, 2);
+    assert_eq!(pairs[0], (0x08, 120), "lZ changes first: one notch up");
+    assert_eq!(
+        pairs[1],
+        (0x0C, 0x8080),
+        "rgbButtons: left is byte 0, right is byte 1, so the DWORD is 0x8080"
+    );
+
+    // Capacity 1 with two changes: the first event is written, the count is 1,
+    // and the HRESULT says the rest did not fit.
+    state.present().channel.push_mouse_buttons(0);
+    state.present().channel.push_wheel_notches(false, -1);
+    let (hr, count) = read(&mut engine, &mut state, 1);
+    assert_eq!(count, 1, "only one record fits");
+    assert_eq!(hr, DIERR_BUFFEROVERFLOW, "DIERR_BUFFEROVERFLOW");
+    // A zero-capacity call is a legitimate flush: nothing written, DI_OK, and the
+    // baseline still advances so the poll loop does not re-see the change.
+    let (hr, count) = read(&mut engine, &mut state, 0);
+    assert_eq!((hr, count), (0, 0), "a flush writes nothing and succeeds");
+    let (hr, count) = read(&mut engine, &mut state, 8);
+    assert_eq!((hr, count), (0, 0), "the flushed change is gone");
+}
+
+// ── 10. EnumObjects ────────────────────────────────────────────────────
+
+/// Field readers for the raw `DIDEVICEOBJECTINSTANCEA` a guest callback receives
+/// (dinput.h:511-531): `dwSize` @0x00, `guidType` @0x04, `dwOfs` @0x14,
+/// `dwType` @0x18, `dwFlags` @0x1C, `tszName` @0x20, `wUsagePage` @0x130,
+/// `wUsage` @0x132.
+fn object_instance_size(engine: &mut IcedCpu, va: u64) -> u32 {
+    let mut bytes = [0_u8; 4];
+    engine.mem_read(va, &mut bytes).expect("read dwSize");
+    u32::from_le_bytes(bytes)
+}
+
+fn object_instance_offset(engine: &mut IcedCpu, va: u64) -> u32 {
+    let mut bytes = [0_u8; 4];
+    engine.mem_read(va + 0x14, &mut bytes).expect("read dwOfs");
+    u32::from_le_bytes(bytes)
+}
+
+fn object_instance_type(engine: &mut IcedCpu, va: u64) -> u32 {
+    let mut bytes = [0_u8; 4];
+    engine.mem_read(va + 0x18, &mut bytes).expect("read dwType");
+    u32::from_le_bytes(bytes)
+}
+
+fn object_instance_guid(engine: &mut IcedCpu, va: u64) -> [u8; 16] {
+    let mut bytes = [0_u8; 16];
+    engine
+        .mem_read(va + 0x04, &mut bytes)
+        .expect("read guidType");
+    bytes
+}
+
+fn object_instance_name(engine: &mut IcedCpu, va: u64) -> String {
+    let mut bytes = [0_u8; 260];
+    engine
+        .mem_read(va + 0x20, &mut bytes)
+        .expect("read tszName");
+    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(260);
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Run `EnumObjects` and return the `(record, enumeration_id)` of the first
+/// callback it bridges to.
+fn begin_enum_objects(
+    engine: &mut IcedCpu,
+    state: &mut WinApiState,
+    device: u64,
+    flags: u32,
+) -> (u64, u64) {
+    const CALLBACK: u64 = 0x9000;
+    const PVREF: u64 = 0x5EED;
+    write_regs(engine, device, CALLBACK, PVREF, u64::from(flags), STACK_TOP);
+    let error = dispatch_winapi(
+        &mut HandlerContext::new(engine, test_environment(), state),
+        "dinput8.dll",
+        "IDirectInputDevice8::EnumObjects",
+    )
+    .expect_err("EnumObjects must bridge to the guest callback");
+    match error.downcast_ref::<WinApiControlSignal>() {
+        Some(WinApiControlSignal::EnumerationCallbackRequested {
+            request,
+            enumeration_id,
+        }) => {
+            // `DIDEVICEOBJECTINSTANCECALLBACK(lpddoi, pvRef)` reads RCX/RDX.
+            assert_eq!(request.word_parameter, PVREF, "pvRef is in RDX");
+            assert_eq!(request.callback_address, CALLBACK, "the guest callback");
+            (request.window_handle, *enumeration_id)
+        }
+        other => panic!("expected an enumeration callback, got {other:?}"),
+    }
+}
+
+/// `EnumObjects` walks the gamepad's real object table: six axes with the
+/// `GUID_*Axis` types, the POV hat, then every button — one
+/// `DIDEVICEOBJECTINSTANCEA` at a time, `dwFlags` filtering by `DIDFT_*`.
+#[test]
+fn enum_objects_walks_the_gamepads_axes_pov_and_buttons() {
+    use crate::dinput::{DIDFT_BUTTON, DIDFT_POV};
+
+    let mut engine = dinput_test_engine();
+    let mut state = default_winapi_state();
+    let object = create_direct_input(&mut engine, &mut state);
+    let device = create_device(&mut engine, &mut state, object, DInputDeviceClass::Joystick);
+
+    // dwFlags 0 = every object.
+    let (record_va, enumeration_id) = begin_enum_objects(&mut engine, &mut state, device, 0);
+    assert_eq!(
+        u32::from_le_bytes(object_instance_size(&mut engine, record_va).to_le_bytes()),
+        object_instance_size(&mut engine, record_va),
+        "the size field is readable"
+    );
+    assert_eq!(
+        object_instance_size(&mut engine, record_va),
+        320,
+        "sizeof(DIDEVICEOBJECTINSTANCEA) on Win64"
+    );
+    assert_eq!(
+        object_instance_offset(&mut engine, record_va),
+        0x00,
+        "visit 1 is X, at DIJOYSTATE offset 0x00"
+    );
+    assert_eq!(
+        object_instance_guid(&mut engine, record_va)[..4],
+        [0xe0, 0x02, 0x6d, 0xa3],
+        "visit 1 carries GUID_XAxis"
+    );
+    assert_eq!(
+        object_instance_name(&mut engine, record_va),
+        "X Axis",
+        "the ANSI name is a NUL-terminated string at 0x20"
+    );
+
+    // Walk the rest through the runtime's own advance entry point.
+    let mut offsets = vec![object_instance_offset(&mut engine, record_va)];
+    let mut types = vec![object_instance_type(&mut engine, record_va)];
+    let mut visits = 1;
+    while let Some(next) =
+        crate::dinput::advance_enumeration(&mut engine, &mut state, enumeration_id)
+            .expect("advance the object enumeration")
+    {
+        visits += 1;
+        assert!(visits <= 64, "the walk must terminate");
+        assert_eq!(
+            next.window_handle, record_va,
+            "the same record is rewritten in place"
+        );
+        offsets.push(object_instance_offset(&mut engine, record_va));
+        types.push(object_instance_type(&mut engine, record_va));
+    }
+    assert_eq!(visits, 6 + 1 + 32, "six axes, the POV hat and 32 buttons");
+    assert_eq!(
+        &offsets[..7],
+        &[0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x20],
+        "DIJOYSTATE's axis and POV offsets, in order"
+    );
+    assert_eq!(types[6], DIDFT_POV, "the hat is a DIDFT_POV object");
+    assert!(
+        offsets[7..].iter().all(|offset| *offset == 0x30),
+        "every button lives inside rgbButtons @0x30"
+    );
+    assert!(
+        types[7..].iter().all(|kind| *kind == DIDFT_BUTTON),
+        "every button is a DIDFT_BUTTON object"
+    );
+
+    // dwFlags filters: DIDFT_BUTTON offers the buttons and nothing else.
+    let (record_va, enumeration_id) =
+        begin_enum_objects(&mut engine, &mut state, device, DIDFT_BUTTON);
+    let mut buttons = 1;
+    assert_eq!(
+        object_instance_type(&mut engine, record_va),
+        DIDFT_BUTTON,
+        "the first filtered visit is a button"
+    );
+    while crate::dinput::advance_enumeration(&mut engine, &mut state, enumeration_id)
+        .expect("advance the button walk")
+        .is_some()
+    {
+        buttons += 1;
+        assert!(buttons <= 64, "the walk must terminate");
+    }
+    assert_eq!(buttons, 32, "DIDFT_BUTTON selects exactly the 32 buttons");
+
+    // A filter that matches nothing completes with no callback at all: a POV
+    // request against the mouse, whose format has axes and buttons only.
+    let mouse = create_device(&mut engine, &mut state, object, DInputDeviceClass::Mouse);
+    write_regs(
+        &mut engine,
+        mouse,
+        0x9000,
+        0x5EED,
+        u64::from(DIDFT_POV),
+        STACK_TOP,
+    );
+    let result = dispatch_winapi(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        "dinput8.dll",
+        "IDirectInputDevice8::EnumObjects",
+    )
+    .expect("a filter matching nothing must not bridge a callback");
+    assert_eq!(result.return_value, 0, "DI_OK, nothing to enumerate");
+}
+
+/// The keyboard's object table is its 256 key slots and the mouse's is three axes
+/// plus four buttons: the same enumeration, over the other two devices.
+#[test]
+fn enum_objects_covers_the_keyboard_and_the_mouse() {
+    use crate::dinput::{DIDFT_AXIS, DIDFT_BUTTON};
+
+    let mut engine = dinput_test_engine();
+    let mut state = default_winapi_state();
+    let object = create_direct_input(&mut engine, &mut state);
+
+    let keyboard = create_device(&mut engine, &mut state, object, DInputDeviceClass::Keyboard);
+    let (record_va, enumeration_id) = begin_enum_objects(&mut engine, &mut state, keyboard, 0);
+    assert_eq!(
+        object_instance_type(&mut engine, record_va),
+        DIDFT_BUTTON,
+        "a key is a DIDFT_BUTTON object"
+    );
+    assert_eq!(
+        object_instance_name(&mut engine, record_va),
+        "Key 0x00",
+        "the key's DIK code is in its name"
+    );
+    let mut keys = 1;
+    let mut last_offset = object_instance_offset(&mut engine, record_va);
+    while crate::dinput::advance_enumeration(&mut engine, &mut state, enumeration_id)
+        .expect("advance the keyboard walk")
+        .is_some()
+    {
+        keys += 1;
+        assert!(keys <= 300, "the walk must terminate");
+        last_offset = object_instance_offset(&mut engine, record_va);
+    }
+    assert_eq!(keys, 256, "c_dfDIKeyboard's 256 key slots");
+    assert_eq!(last_offset, 255 * 4, "the last key is DIK code 255 @0x3FC");
+
+    let mouse = create_device(&mut engine, &mut state, object, DInputDeviceClass::Mouse);
+    let (record_va, enumeration_id) =
+        begin_enum_objects(&mut engine, &mut state, mouse, DIDFT_AXIS);
+    let mut axes = 1;
+    assert_eq!(
+        object_instance_offset(&mut engine, record_va),
+        0x00,
+        "the first axis is X"
+    );
+    while crate::dinput::advance_enumeration(&mut engine, &mut state, enumeration_id)
+        .expect("advance the mouse axis walk")
+        .is_some()
+    {
+        axes += 1;
+        assert!(axes <= 8, "the walk must terminate");
+    }
+    assert_eq!(axes, 3, "X, Y and the wheel (lZ) are the mouse's axes");
+
+    let (record_va, enumeration_id) =
+        begin_enum_objects(&mut engine, &mut state, mouse, DIDFT_BUTTON);
+    assert_eq!(
+        object_instance_offset(&mut engine, record_va),
+        0x0C,
+        "DIMOUSESTATE's rgbButtons is at 0x0C"
+    );
+    let mut buttons = 1;
+    while crate::dinput::advance_enumeration(&mut engine, &mut state, enumeration_id)
+        .expect("advance the mouse button walk")
+        .is_some()
+    {
+        buttons += 1;
+        assert!(buttons <= 8, "the walk must terminate");
+    }
+    assert_eq!(buttons, 4, "DIMOUSESTATE has four buttons");
 }
