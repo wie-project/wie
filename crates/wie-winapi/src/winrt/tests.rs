@@ -26,7 +26,7 @@ use crate::test_support::{test_engine, test_environment, test_state_with_bump_he
 use crate::{HandlerContext, WinApiState};
 
 use super::xaml::{self, ElementKind, Rect, Size};
-use super::{Payload, hstring, registry};
+use super::{Payload, Value, hstring, registry};
 
 /// Guest scratch page for HSTRING outputs and out-parameters.
 const BUF: u64 = 0x20_000;
@@ -114,6 +114,22 @@ fn call_slot(
 ) -> u64 {
     let name = slot_name(iface, slot);
     call(engine, state, "combase.dll", &name, args)
+}
+
+/// `QueryInterface` for an interface with a table of its own.
+fn query(
+    engine: &mut IcedCpu,
+    state: &mut WinApiState,
+    iface: u16,
+    object: u64,
+    iid: [u8; 16],
+) -> u64 {
+    engine.mem_write(BUF + 0x3F0, &iid).expect("write iid");
+    let args = [object, BUF + 0x3F0, BUF + 0x3E0];
+    assert_eq!(call_slot(engine, state, iface, 0, &args), 0);
+    let found = read_u64_at(engine, BUF + 0x3E0);
+    assert_ne!(found, object, "another table is another pointer");
+    found
 }
 
 /// The guest string a `HSTRING` out-parameter slot was filled with.
@@ -370,6 +386,140 @@ fn ui_settings_sibling_shapes_answer_their_own_methods() {
     );
 }
 
+/// The number of slots of each interface in the SDK's headers.
+#[test]
+fn tables_are_as_long_as_the_sdks() {
+    for (iface, slots) in [
+        (super::IFACE_ASYNC_ACTION, 9),
+        (super::IFACE_ASYNC_INFO, 11),
+        (super::IFACE_VECTOR_VIEW, 10),
+        (super::IFACE_MAP_VIEW, 10),
+        (super::IFACE_STORAGE_ITEM, 16),
+        (super::IFACE_STORAGE_FOLDER, 16),
+        (super::IFACE_STORAGE_FILE, 18),
+        (super::IFACE_APPLICATION_DATA, 19),
+        (super::IFACE_URI, 23),
+        (super::IFACE_GAMEPAD, 9),
+        (super::IFACE_LANGUAGE, 10),
+        (super::IFACE_GEOGRAPHIC_REGION, 13),
+        (super::IFACE_UI_SETTINGS, 19),
+        (super::IFACE_DISPATCHER_QUEUE, 13),
+        (super::IFACE_DISPATCHER_QUEUE2, 7),
+        (super::IFACE_DISPATCHER_QUEUE_CONTROLLER, 8),
+        (super::IFACE_CORE_WINDOW, 58),
+        (super::IFACE_DISPLAY_INFORMATION, 22),
+        (super::IFACE_APPLICATION_VIEW, 18),
+    ] {
+        assert_eq!(super::vtable_len(iface).unwrap(), slots, "{iface:#06X}");
+    }
+}
+
+/// `payload` behind a table of shape `iface`.
+fn object_of(engine: &mut IcedCpu, state: &mut WinApiState, iface: u16, payload: Payload) -> u64 {
+    super::alloc_object(engine, state, iface, "Test", payload).expect("an object")
+}
+
+#[test]
+fn uri_answers_at_the_sdk_slots() {
+    let (mut engine, mut state) = setup();
+    let absolute = "https://me@example.com:8080/a/b.txt?q#f".to_owned();
+    let uri = object_of(
+        &mut engine,
+        &mut state,
+        super::IFACE_URI,
+        Payload::Uri { absolute },
+    );
+    let mut method = |slot, args: &[u64]| {
+        let result = call_slot(&mut engine, &mut state, super::IFACE_URI, slot, args);
+        assert_eq!(result, 0, "slot {slot}");
+        read_u64_at(&mut engine, BUF)
+    };
+    let host = method(11, &[uri, BUF]);
+    assert_eq!(method(19, &[uri, BUF]) & 0xFFFF_FFFF, 8080, "get_Port");
+    assert_eq!(method(20, &[uri, BUF]) & 0xFF, 0, "get_Suspicious");
+    assert_eq!(method(21, &[uri, uri, BUF]) & 0xFF, 1, "Equals");
+    // CombineUri(relative, IUriRuntimeClass **): an object, not a string.
+    let relative = hstr(&mut engine, &mut state, "/c");
+    let args = [uri, relative, BUF];
+    assert_eq!(
+        call_slot(&mut engine, &mut state, super::IFACE_URI, 22, &args),
+        0
+    );
+    let combined = read_u64_at(&mut engine, BUF);
+    assert_eq!(hstring::read(&mut engine, host).unwrap(), "example.com");
+    assert!(matches!(
+        &state.winrt().object(combined).expect("a Uri").payload,
+        Payload::Uri { absolute } if absolute == "https://me@example.com:8080/c"
+    ));
+}
+
+#[test]
+fn region_and_view_answer_at_the_sdk_slots() {
+    let (mut engine, mut state) = setup();
+    let region = object_of(
+        &mut engine,
+        &mut state,
+        super::IFACE_GEOGRAPHIC_REGION,
+        Payload::Region("GB".to_owned()),
+    );
+    for (slot, expected) in [
+        (6, "GB"),
+        (7, "GB"),
+        (8, "GBR"),
+        (9, "826"),
+        (10, "United Kingdom"),
+        (11, "United Kingdom"),
+    ] {
+        let args = [region, BUF];
+        let iface = super::IFACE_GEOGRAPHIC_REGION;
+        assert_eq!(call_slot(&mut engine, &mut state, iface, slot, &args), 0);
+        assert_eq!(hstring_at(&mut engine, BUF), expected, "slot {slot}");
+    }
+    let view = object_of(
+        &mut engine,
+        &mut state,
+        super::IFACE_APPLICATION_VIEW,
+        Payload::ApplicationView,
+    );
+    let mut method = |slot, args: &[u64]| {
+        engine.mem_write(BUF, &[0xAA; 16]).expect("fill");
+        let iface = super::IFACE_APPLICATION_VIEW;
+        assert_eq!(call_slot(&mut engine, &mut state, iface, slot, args), 0);
+        [
+            read_u64_at(&mut engine, BUF),
+            read_u64_at(&mut engine, BUF + 8),
+        ]
+    };
+    const UNTOUCHED: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+    assert_eq!(method(6, &[view, BUF])[0], 0xAAAA_AAAA_0000_0000);
+    assert_eq!(method(9, &[view, BUF])[0], 0xAAAA_AAAA_AAAA_AA00);
+    // put_Title(HSTRING) writes nothing; add_Consolidated writes its token.
+    assert_eq!(method(13, &[view, BUF]), [UNTOUCHED; 2]);
+    assert_eq!(method(16, &[view, BUF, BUF + 8]), [UNTOUCHED, 0]);
+}
+
+#[test]
+fn map_view_answers_at_the_sdk_slots() {
+    let (mut engine, mut state) = setup();
+    let entry = (Value::Str("key".to_owned()), Value::U32(7));
+    let map = object_of(
+        &mut engine,
+        &mut state,
+        super::IFACE_MAP_VIEW,
+        Payload::Map(vec![entry]),
+    );
+    let key = hstr(&mut engine, &mut state, "key");
+    let missing = hstr(&mut engine, &mut state, "other");
+    let mut method = |slot, args: &[u64]| {
+        let result = call_slot(&mut engine, &mut state, super::IFACE_MAP_VIEW, slot, args);
+        (result, read_u32_at(&mut engine, BUF))
+    };
+    assert_eq!(method(6, &[map, key, BUF]), (0, 7), "Lookup");
+    assert_eq!(method(6, &[map, missing, BUF]).0, super::E_BOUNDS);
+    assert_eq!(method(7, &[map, BUF]), (0, 1), "get_Size");
+    assert_eq!(method(8, &[map, missing, BUF]), (0, 0), "HasKey");
+}
+
 /// The slots of the SDK's `windows.ui.core.h`; lengths are `float`s.
 #[test]
 fn core_window_answers_at_the_sdk_slots() {
@@ -385,7 +535,6 @@ fn core_window_answers_at_the_sdk_slots() {
     );
     assert_eq!(activated, 0);
     let window = read_u64_at(&mut engine, BUF + 0x320);
-    assert_eq!(super::vtable_len(super::IFACE_CORE_WINDOW).unwrap(), 58);
     let mut method = |slot, args: [u64; 2]| {
         engine
             .mem_write(BUF + 0x340, &[0xAA; 16])
@@ -842,14 +991,21 @@ fn storage_folder_enumerates_the_bottle() {
     let folder = read_u64_at(&mut engine, BUF + 8);
     assert_ne!(folder, 0);
 
-    // get_Path / get_Name describe the real guest path.
+    // get_Path / get_Name of its `IStorageItem` describe the real guest path.
+    let item = query(
+        &mut engine,
+        &mut state,
+        super::IFACE_STORAGE_FOLDER,
+        folder,
+        super::IID_ISTORAGE_ITEM,
+    );
     assert_eq!(
         call_slot(
             &mut engine,
             &mut state,
-            super::IFACE_STORAGE_FOLDER,
-            11,
-            &[folder, BUF + 0x10]
+            super::IFACE_STORAGE_ITEM,
+            12,
+            &[item, BUF + 0x10]
         ),
         0
     );
@@ -861,9 +1017,9 @@ fn storage_folder_enumerates_the_bottle() {
         call_slot(
             &mut engine,
             &mut state,
-            super::IFACE_STORAGE_FOLDER,
-            12,
-            &[folder, BUF + 0x18]
+            super::IFACE_STORAGE_ITEM,
+            11,
+            &[item, BUF + 0x18]
         ),
         0
     );
@@ -875,7 +1031,7 @@ fn storage_folder_enumerates_the_bottle() {
             &mut engine,
             &mut state,
             super::IFACE_STORAGE_FOLDER,
-            18,
+            13,
             &[folder, BUF + 0x20]
         ),
         0
@@ -897,7 +1053,7 @@ fn storage_folder_enumerates_the_bottle() {
             &mut engine,
             &mut state,
             super::IFACE_VECTOR_VIEW,
-            8,
+            7,
             &[files, BUF + 0x30]
         ),
         0
@@ -909,19 +1065,26 @@ fn storage_folder_enumerates_the_bottle() {
             &mut engine,
             &mut state,
             super::IFACE_VECTOR_VIEW,
-            7,
+            6,
             &[files, 0, BUF + 0x38]
         ),
         0
     );
     let first = read_u64_at(&mut engine, BUF + 0x38);
+    let item = query(
+        &mut engine,
+        &mut state,
+        super::IFACE_STORAGE_FILE,
+        first,
+        super::IID_ISTORAGE_ITEM,
+    );
     assert_eq!(
         call_slot(
             &mut engine,
             &mut state,
-            super::IFACE_STORAGE_FILE,
-            12,
-            &[first, BUF + 0x40]
+            super::IFACE_STORAGE_ITEM,
+            11,
+            &[item, BUF + 0x40]
         ),
         0
     );
@@ -932,7 +1095,7 @@ fn storage_folder_enumerates_the_bottle() {
             &mut engine,
             &mut state,
             super::IFACE_STORAGE_FILE,
-            13,
+            7,
             &[first, BUF + 0x48]
         ),
         0
@@ -944,10 +1107,54 @@ fn storage_folder_enumerates_the_bottle() {
             &mut engine,
             &mut state,
             super::IFACE_VECTOR_VIEW,
-            7,
+            6,
             &[files, 9, BUF + 0x50]
         ),
         super::E_BOUNDS
+    );
+    // GetMany(start, capacity, items, &written): the second file, and no more.
+    engine
+        .mem_write(BUF + 0x60, &[0xAA; 24])
+        .expect("fill the items");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_VECTOR_VIEW,
+            9,
+            &[files, 1, 2, BUF + 0x60, BUF + 0x70]
+        ),
+        0
+    );
+    assert_eq!(read_u32_at(&mut engine, BUF + 0x70), 1);
+    let second = read_u64_at(&mut engine, BUF + 0x60);
+    assert_eq!(read_u64_at(&mut engine, BUF + 0x68), 0xAAAA_AAAA_AAAA_AAAA);
+    assert_eq!(engine.read_rsp().expect("rsp"), STACK_TOP + 8, "one return");
+    // IndexOf finds it again.
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_VECTOR_VIEW,
+            8,
+            &[files, second, BUF + 0x60, BUF + 0x70]
+        ),
+        0
+    );
+    assert_eq!(read_u32_at(&mut engine, BUF + 0x60), 1);
+    // A file is no folder, whichever of its interfaces is asked.
+    engine
+        .mem_write(BUF + 0x3F0, &super::IID_ISTORAGE_FOLDER)
+        .expect("write iid");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STORAGE_ITEM,
+            0,
+            &[item, BUF + 0x3F0, BUF + 0x60]
+        ),
+        super::E_NOINTERFACE
     );
 }
 
@@ -974,33 +1181,37 @@ fn application_data_hangs_off_the_profile() {
         state.winrt().object(data).expect("app data").payload,
         Payload::ApplicationData
     ));
-    // get_LocalPath names the guest path, not a host one.
+    // get_LocalFolder names the guest path, not a host one.
     assert_eq!(
         call_slot(
             &mut engine,
             &mut state,
             super::IFACE_APPLICATION_DATA,
-            9,
+            12,
             &[data, BUF + 8]
         ),
         0
     );
-    assert_eq!(
-        hstring_at(&mut engine, BUF + 8),
-        r"C:\Users\WIE\AppData\Local"
-    );
-    // get_Version.
+    let folder = read_u64_at(&mut engine, BUF + 8);
+    assert!(matches!(
+        &state.winrt().object(folder).expect("a folder").payload,
+        Payload::StorageItem { path, is_folder: true } if path == r"C:\Users\WIE\AppData\Local"
+    ));
+    // get_Version is a number.
+    engine
+        .mem_write(BUF + 0x10, &[0xAA; 8])
+        .expect("fill the version");
     assert_eq!(
         call_slot(
             &mut engine,
             &mut state,
             super::IFACE_APPLICATION_DATA,
-            10,
+            6,
             &[data, BUF + 0x10]
         ),
         0
     );
-    assert_eq!(hstring_at(&mut engine, BUF + 0x10), "1.0.0.0");
+    assert_eq!(read_u64_at(&mut engine, BUF + 0x10), 0xAAAA_AAAA_0000_0000);
 }
 
 // ── Gamepad ────────────────────────────────────────────────────────────
@@ -1027,7 +1238,7 @@ fn gamepad_statics_report_one_idle_controller() {
             &mut engine,
             &mut state,
             super::IFACE_VECTOR_VIEW,
-            8,
+            7,
             &[pads, BUF + 8]
         ),
         0
@@ -1038,51 +1249,32 @@ fn gamepad_statics_report_one_idle_controller() {
             &mut engine,
             &mut state,
             super::IFACE_VECTOR_VIEW,
-            7,
+            6,
             &[pads, 0, BUF + 0x10]
         ),
         0
     );
     let pad = read_u64_at(&mut engine, BUF + 0x10);
-    // get_VendorId / get_ProductId / get_DisplayName / GetCurrentReading.
-    assert_eq!(
-        call_slot(
-            &mut engine,
-            &mut state,
-            super::IFACE_GAMEPAD,
-            6,
-            &[pad, BUF + 0x18]
-        ),
-        0
-    );
-    assert_eq!(read_u32_at(&mut engine, BUF + 0x18), 0x045E);
-    assert_eq!(
-        call_slot(
-            &mut engine,
-            &mut state,
-            super::IFACE_GAMEPAD,
-            8,
-            &[pad, BUF + 0x20]
-        ),
-        0
-    );
-    assert_eq!(hstring_at(&mut engine, BUF + 0x20), "WIE Virtual Gamepad");
-    assert_eq!(
-        call_slot(
-            &mut engine,
-            &mut state,
-            super::IFACE_GAMEPAD,
-            12,
-            &[pad, BUF + 0x40]
-        ),
-        0
-    );
-    // The reading is 64 bytes with every button up.
-    let mut reading = [0_u8; 12];
-    engine
-        .mem_read(BUF + 0x40, &mut reading)
-        .expect("read reading");
-    assert_eq!(&reading[8..12], &[0, 0, 0, 0]);
+    // get_Vibration is 32 bytes, GetCurrentReading 64: every button up.
+    for (slot, size) in [(6, 32), (8, 64)] {
+        engine
+            .mem_write(BUF + 0x40, &[0xAA; 72])
+            .expect("fill the out-parameter");
+        assert_eq!(
+            call_slot(
+                &mut engine,
+                &mut state,
+                super::IFACE_GAMEPAD,
+                slot,
+                &[pad, BUF + 0x40]
+            ),
+            0
+        );
+        let mut bytes = [0_u8; 72];
+        engine.mem_read(BUF + 0x40, &mut bytes).expect("read back");
+        assert!(bytes[..size].iter().all(|byte| *byte == 0));
+        assert_eq!(bytes[size], 0xAA);
+    }
 }
 
 // ── DispatcherQueue ────────────────────────────────────────────────────
@@ -1118,19 +1310,42 @@ fn coremessaging_builds_a_dispatcher_queue() {
     let queue = read_u64_at(&mut engine, BUF + 8);
     assert_ne!(queue, 0);
     // get_HasThreadAccess is TRUE: the queue is the guest's own thread.
+    let queue2 = query(
+        &mut engine,
+        &mut state,
+        super::IFACE_DISPATCHER_QUEUE,
+        queue,
+        super::IID_IDISPATCHER_QUEUE2,
+    );
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_DISPATCHER_QUEUE2,
+            6,
+            &[queue2, BUF + 0x10]
+        ),
+        0
+    );
+    let mut flag = [0_u8; 1];
+    engine.mem_read(BUF + 0x10, &mut flag).expect("read flag");
+    assert_eq!(flag[0], 1);
+    // TryEnqueue(handler, BOOLEAN *) answers FALSE and leaves the handler alone.
+    engine
+        .mem_write(BUF + 0x50, &[0xAA; 16])
+        .expect("fill the handler");
     assert_eq!(
         call_slot(
             &mut engine,
             &mut state,
             super::IFACE_DISPATCHER_QUEUE,
-            9,
-            &[queue, BUF + 0x10]
+            7,
+            &[queue, BUF + 0x50, BUF + 0x58]
         ),
         0
     );
-    let mut flag = [1_u8; 1];
-    engine.mem_read(BUF + 0x10, &mut flag).expect("read flag");
-    assert_eq!(flag[0], 1);
+    assert_eq!(read_u64_at(&mut engine, BUF + 0x50), 0xAAAA_AAAA_AAAA_AAAA);
+    assert_eq!(read_u32_at(&mut engine, BUF + 0x58), 0xAAAA_AA00);
     // The class statics reach the same shape through `combase`.
     let statics = statics_object(&mut engine, &mut state, "Windows.System.DispatcherQueue");
     assert_eq!(
@@ -1471,6 +1686,14 @@ fn async_operation_reports_status_result_and_info() {
         0
     );
     let op = read_u64_at(&mut engine, BUF);
+    // The operation's own table has other methods at these slots.
+    let op = query(
+        &mut engine,
+        &mut state,
+        super::IFACE_ASYNC_OPERATION,
+        op,
+        super::IID_IASYNC_INFO,
+    );
     // IAsyncInfo: 6 get_Id, 7 get_Status, 8 get_ErrorCode.
     assert_eq!(
         call_slot(

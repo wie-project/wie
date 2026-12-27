@@ -47,8 +47,6 @@ const PICTURES: &str = r"C:\Users\WIE\Pictures";
 const LOCAL_APP_DATA: &str = r"C:\Users\WIE\AppData\Local";
 /// `C:\Users\WIE\AppData\Temp`.
 const TEMP_FOLDER: &str = r"C:\Users\WIE\AppData\Local\Temp";
-/// The `ApplicationData` version string WIE reports.
-const APP_DATA_VERSION: &str = "1.0.0.0";
 /// Largest `IBuffer` WIE materialises from a guest size argument (16 MiB).
 pub(crate) const MAX_BUFFER: usize = 16 * 1024 * 1024;
 /// Largest number of directory entries one folder enumeration returns.
@@ -89,10 +87,7 @@ pub(crate) fn create_instance(
                 absolute: String::new(),
             },
         ),
-        ClassKind::Gamepad => (
-            IFACE_GAMEPAD,
-            Payload::Gamepad(objects::GamepadSnapshot::neutral()),
-        ),
+        ClassKind::Gamepad => (IFACE_GAMEPAD, Payload::Gamepad),
         ClassKind::Language(tag) => (IFACE_LANGUAGE, Payload::Language(tag.to_owned())),
         ClassKind::Region(code) => (IFACE_GEOGRAPHIC_REGION, Payload::Region(code.to_owned())),
         ClassKind::UISettings => (IFACE_UI_SETTINGS, Payload::UISettings),
@@ -199,24 +194,18 @@ pub(crate) fn buffer_object(
 // ── Argument and out-parameter helpers ─────────────────────────────────
 
 /// Read argument `index` of a `this`-based call (`0` is `this` in `rcx`).
-pub(crate) fn arg(ctx: &mut HandlerContext<'_>, index: u32) -> Result<u64> {
-    let raw = match index {
-        0 => ctx.engine.read_rcx()?,
-        1 => ctx.engine.read_rdx()?,
-        2 => ctx.engine.read_r8()?,
-        _ => ctx.engine.read_r9()?,
-    };
-    Ok(raw)
+pub(crate) fn arg(ctx: &mut HandlerContext<'_>, index: usize) -> Result<u64> {
+    crate::win64_args::arg(&mut *ctx.engine, index)
 }
 
 /// Read a `UINT32` argument.
-pub(crate) fn arg_u32(ctx: &mut HandlerContext<'_>, index: u32) -> Result<u32> {
+pub(crate) fn arg_u32(ctx: &mut HandlerContext<'_>, index: usize) -> Result<u32> {
     let raw = arg(ctx, index)?;
     Ok(u32::try_from(raw).unwrap_or(u32::MAX))
 }
 
 /// Read a by-value `double` argument.
-pub(crate) fn arg_f64(ctx: &mut HandlerContext<'_>, index: u32) -> Result<f64> {
+pub(crate) fn arg_f64(ctx: &mut HandlerContext<'_>, index: usize) -> Result<f64> {
     Ok(f64::from_bits(arg(ctx, index)?))
 }
 
@@ -282,9 +271,9 @@ pub(crate) fn dispatch_object_slot(
         return Ok(result);
     }
     match iface {
-        IFACE_STORAGE_ITEM | IFACE_STORAGE_FOLDER | IFACE_STORAGE_FILE => {
-            dispatch_storage(ctx, iface, slot)
-        }
+        IFACE_STORAGE_ITEM => dispatch_storage_item(ctx, slot),
+        IFACE_STORAGE_FOLDER => dispatch_storage_folder(ctx, slot),
+        IFACE_STORAGE_FILE => dispatch_storage_file(ctx, slot),
         IFACE_BUFFER | IFACE_MEMORY_BUFFER => dispatch_buffer(ctx, slot),
         IFACE_APPLICATION_DATA => dispatch_application_data(ctx, slot),
         IFACE_URI => dispatch_uri(ctx, slot),
@@ -297,6 +286,7 @@ pub(crate) fn dispatch_object_slot(
         | IFACE_UI_SETTINGS2
         | IFACE_UI_SETTINGS3
         | IFACE_DISPATCHER_QUEUE
+        | super::IFACE_DISPATCHER_QUEUE2
         | IFACE_DISPATCHER_QUEUE_CONTROLLER
         | IFACE_CORE_WINDOW
         | IFACE_DISPLAY_INFORMATION
@@ -379,105 +369,83 @@ fn file_types(path: &str) -> (String, String) {
     (content_type.to_owned(), file_type)
 }
 
-/// `IStorageItem` (6–12) plus the file and folder halves (13+).
-fn dispatch_storage(
-    ctx: &mut HandlerContext<'_>,
-    iface: u16,
-    slot: u8,
-) -> Result<WinApiHandlerResult> {
+/// `IStorageItem`: 6–15.
+///
+/// shortcut: `RenameAsync` and `DeleteAsync` report success and leave the file
+/// alone; give them the work of `MoveFileW` and `DeleteFileW` once a program
+/// manages its files through WinRT.
+fn dispatch_storage_item(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
     let Some((path, is_folder)) = storage_of(ctx, this) else {
         return ctx.finish(E_NOINTERFACE);
     };
     match slot {
-        // 6: RenameAsync(HSTRING desiredName, IAsyncAction **out).
-        6 => {
-            let out = arg(ctx, 2)?;
+        // 6: RenameAsync(HSTRING, IAsyncAction **out), 7 with an option before
+        // `out`; 8: DeleteAsync(IAsyncAction **out), 9 likewise.
+        6..=9 => {
+            let index = match slot {
+                7 => 3,
+                6 | 9 => 2,
+                _ => 1,
+            };
+            let out = arg(ctx, index)?;
             completed_action_at(ctx, out)
         }
-        // 7: DeleteAsync(StorageDeleteOption, IAsyncAction **out).
-        7 => {
-            let out = arg(ctx, 2)?;
-            completed_action_at(ctx, out)
-        }
-        // 8: get_IsOfType(FileAttributes, BOOLEAN *out).
-        8 => {
-            let wanted = arg_u32(ctx, 1)?;
-            let out = arg(ctx, 2)?;
-            // `FileAttributes::Directory` is 0x10; everything else is a flag a
-            // file can carry.
-            let wants_directory = wanted & 0x10 != 0;
-            let wants_file_bits = wanted & !0x10 != 0;
-            let matches = (is_folder && wants_directory) || (!is_folder && wants_file_bits);
-            write_bool_out(ctx, out, matches)
-        }
-        // 9: get_FileAttributes(FileAttributes *out).
-        9 => {
-            let out_arg = arg(ctx, 1)?;
-            write_u32_out(ctx, out_arg, if is_folder { 0x10 } else { 0x20 })
-        }
-        // 10: get_DateCreated(DateTime *out) — the epoch.
-        10 => {
-            let out_arg = arg(ctx, 1)?;
-            write_u64_out(ctx, out_arg, 0)
-        }
-        // 11: get_Path(HSTRING *out).
+        // 11: get_Name(HSTRING *out).
         11 => {
-            let out = arg(ctx, 1)?;
-            let path = path.clone();
-            hstring_out(ctx, out, &path)
-        }
-        // 12: get_Name(HSTRING *out).
-        12 => {
             let (_, name) = split_path(&path);
             let out = arg(ctx, 1)?;
             hstring_out(ctx, out, &name)
         }
-        13..=20 => dispatch_storage_derived(ctx, iface, slot, &path, is_folder),
+        // 12: get_Path(HSTRING *out).
+        12 => {
+            let out = arg(ctx, 1)?;
+            hstring_out(ctx, out, &path)
+        }
+        // 13: get_Attributes(FileAttributes *out).
+        13 => {
+            let out_arg = arg(ctx, 1)?;
+            write_u32_out(ctx, out_arg, if is_folder { 0x10 } else { 0x20 })
+        }
+        // 14: get_DateCreated(DateTime *out) — the epoch.
+        14 => {
+            let out_arg = arg(ctx, 1)?;
+            write_u64_out(ctx, out_arg, 0)
+        }
+        // 15: IsOfType(StorageItemTypes, BOOLEAN *out) — 1 a file, 2 a folder.
+        15 => {
+            let wanted = arg_u32(ctx, 1)?;
+            let out = arg(ctx, 2)?;
+            write_bool_out(ctx, out, wanted == if is_folder { 2 } else { 1 })
+        }
+        // 10: GetBasicPropertiesAsync — no such object.
         _ => ctx.finish(E_NOTIMPL),
     }
 }
 
-/// `IStorageFile`'s and `IStorageFolder`'s own methods (slots 13+).
-fn dispatch_storage_derived(
-    ctx: &mut HandlerContext<'_>,
-    iface: u16,
-    slot: u8,
-    path: &str,
-    is_folder: bool,
-) -> Result<WinApiHandlerResult> {
-    if iface == IFACE_STORAGE_FILE {
-        return match slot {
-            // 13: get_ContentType / 14: get_FileType.
-            13 | 14 => {
-                let (content_type, file_type) = file_types(path);
-                let text = if slot == 13 { content_type } else { file_type };
-                let out = arg(ctx, 1)?;
-                hstring_out(ctx, out, &text)
-            }
-            // 15/16/17: OpenAsync / OpenReadAsync / OpenSequentialReadAsync —
-            // the stream is the file's bytes in an `IBuffer`.
-            15..=17 => {
-                let bytes = host_path(ctx.state, path)
-                    .and_then(|host| std::fs::read(host).ok())
-                    .unwrap_or_default();
-                let stream = buffer_object(&mut *ctx.engine, ctx.state, bytes)?;
-                if stream == 0 {
-                    return ctx.finish(E_OUTOFMEMORY);
-                }
-                let out = arg(ctx, 2)?;
-                if out == 0 {
-                    return ctx.finish(E_POINTER);
-                }
-                write_u64(&mut *ctx.engine, out, stream)?;
-                ctx.finish(S_OK)
-            }
-            _ => ctx.finish(E_NOTIMPL),
-        };
-    }
-    if !is_folder {
+/// `IStorageFile`: 6 `get_FileType`, 7 `get_ContentType`. The rest opens, copies
+/// or moves: there is no stream object to open, and nothing is copied.
+fn dispatch_storage_file(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
+    let this = ctx.engine.read_rcx()?;
+    let Some((path, _)) = storage_of(ctx, this) else {
         return ctx.finish(E_NOINTERFACE);
-    }
+    };
+    let (content_type, file_type) = file_types(&path);
+    let text = match slot {
+        6 => file_type,
+        7 => content_type,
+        _ => return ctx.finish(E_NOTIMPL),
+    };
+    let out = arg(ctx, 1)?;
+    hstring_out(ctx, out, &text)
+}
+
+/// `IStorageFolder`: 6–15.
+fn dispatch_storage_folder(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
+    let this = ctx.engine.read_rcx()?;
+    let Some((path, _)) = storage_of(ctx, this) else {
+        return ctx.finish(E_NOINTERFACE);
+    };
     let join = |leaf: &str| {
         if path.ends_with('\\') {
             format!("{path}{leaf}")
@@ -486,21 +454,22 @@ fn dispatch_storage_derived(
         }
     };
     match slot {
-        // 13: CreateFileAsync / 14: CreateFolderAsync.
-        13 | 14 => {
+        // 6/7: CreateFileAsync(HSTRING, IAsyncOperation **out), 7 with an option
+        // before `out`; 8/9: CreateFolderAsync likewise.
+        6..=9 => {
             let out_arg = arg(ctx, 1)?;
             let name = read_hstring(&mut *ctx.engine, out_arg)?;
             let child = join(&name);
-            let folder = slot == 14;
-            let out = arg(ctx, 3)?;
+            let folder = slot >= 8;
+            let out = arg(ctx, if slot % 2 == 0 { 2 } else { 3 })?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
             let object = storage_object(&mut *ctx.engine, ctx.state, &child, folder)?;
             completed_operation_at(ctx, out, object)
         }
-        // 15: GetFileAsync / 16: GetFolderAsync / 17: GetItemAsync.
-        15..=17 => {
+        // 10: GetFileAsync / 11: GetFolderAsync / 12: GetItemAsync.
+        10..=12 => {
             let out_arg = arg(ctx, 1)?;
             let name = read_hstring(&mut *ctx.engine, out_arg)?;
             let child = join(&name);
@@ -528,16 +497,16 @@ fn dispatch_storage_derived(
                 }
             }
         }
-        // 18: GetFilesAsync / 19: GetFoldersAsync / 20: GetItemsAsync.
-        18..=20 => {
-            let want_files = slot == 18;
-            let want_folders = slot == 19;
+        // 13: GetFilesAsync / 14: GetFoldersAsync / 15: GetItemsAsync.
+        13..=15 => {
+            let want_files = slot == 13;
+            let want_folders = slot == 14;
             let out = arg(ctx, 1)?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
             let mut items = Vec::new();
-            for (name, folder, _) in entries_of(ctx.state, path) {
+            for (name, folder, _) in entries_of(ctx.state, &path) {
                 if (want_files && folder) || (want_folders && !folder) {
                     continue;
                 }
@@ -641,16 +610,15 @@ fn dispatch_buffer(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
 
 // ── ApplicationData ────────────────────────────────────────────────────
 
-/// `IApplicationData`: 6–8 the three folders, 9 local path, 10 version,
-/// 11 `ClearAsync`.
+/// `IApplicationData`: 6–18.
 fn dispatch_application_data(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
 ) -> Result<WinApiHandlerResult> {
     let folder = match slot {
-        6 => Some(LOCAL_APP_DATA),
-        7 => Some(r"C:\Users\WIE\AppData\Roaming"),
-        8 => Some(TEMP_FOLDER),
+        12 => Some(LOCAL_APP_DATA),
+        13 => Some(r"C:\Users\WIE\AppData\Roaming"),
+        14 => Some(TEMP_FOLDER),
         _ => None,
     };
     if let Some(path) = folder {
@@ -666,18 +634,28 @@ fn dispatch_application_data(
         return ctx.finish(S_OK);
     }
     match slot {
-        9 => {
+        // 6: get_Version(UINT32 *out) — 0 until a program sets one.
+        6 => {
             let out_arg = arg(ctx, 1)?;
-            hstring_out(ctx, out_arg, LOCAL_APP_DATA)
+            write_u32_out(ctx, out_arg, 0)
         }
-        10 => {
-            let out_arg = arg(ctx, 1)?;
-            hstring_out(ctx, out_arg, APP_DATA_VERSION)
-        }
-        11 => {
-            let out_arg = arg(ctx, 1)?;
+        // 8: ClearAllAsync(IAsyncAction **out), 9: ClearAsync(locality, out).
+        8 | 9 => {
+            let out_arg = arg(ctx, if slot == 8 { 1 } else { 2 })?;
             completed_action_at(ctx, out_arg)
         }
+        // 15: add_DataChanged(handler, token *out) — the event never fires.
+        15 => {
+            let token_out = arg(ctx, 2)?;
+            write_u64_out(ctx, token_out, 0)
+        }
+        16 | 17 => ctx.finish(S_OK),
+        // 18: get_RoamingStorageQuota(UINT64 *out) — nothing roams.
+        18 => {
+            let out_arg = arg(ctx, 1)?;
+            write_u64_out(ctx, out_arg, 0)
+        }
+        // 7: SetVersionAsync, 10/11: the settings containers.
         _ => ctx.finish(E_NOTIMPL),
     }
 }
@@ -705,7 +683,28 @@ pub(crate) fn split_uri(uri: &str) -> (String, String, String, String, String) {
     (scheme, authority, path, query, fragment)
 }
 
-/// `IUriRuntimeClass` (6–20).
+/// The host and the port in `authority`; the port is the scheme's own when the
+/// URI names none.
+fn host_and_port<'a>(scheme: &str, authority: &'a str) -> (&'a str, u32) {
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    // The colons of an IPv6 address are inside its brackets.
+    if let Some((name, port)) = host.rsplit_once(':')
+        && let Ok(port) = port.parse::<u16>()
+    {
+        return (name, u32::from(port));
+    }
+    let default = match scheme {
+        "http" => 80,
+        "https" => 443,
+        "ftp" => 21,
+        _ => 0,
+    };
+    (host, default)
+}
+
+/// `IUriRuntimeClass` (6–22).
 fn dispatch_uri(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
     let Some(uri) = ctx
@@ -720,9 +719,20 @@ fn dispatch_uri(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerR
         return ctx.finish(E_NOINTERFACE);
     };
     let (scheme, authority, path, query, fragment) = split_uri(&uri);
+    let (host, port) = host_and_port(&scheme, &authority);
     match slot {
-        // 19: Equals(IUriRuntimeClass *, BOOLEAN *out).
+        // 19: get_Port(INT32 *out).
         19 => {
+            let out = arg(ctx, 1)?;
+            write_u32_out(ctx, out, port)
+        }
+        // 20: get_Suspicious(BOOLEAN *out).
+        20 => {
+            let out = arg(ctx, 1)?;
+            write_bool_out(ctx, out, false)
+        }
+        // 21: Equals(IUriRuntimeClass *, BOOLEAN *out).
+        21 => {
             let other = arg(ctx, 1)?;
             let out = arg(ctx, 2)?;
             let same = match ctx.state.winrt().payload(other) {
@@ -731,8 +741,8 @@ fn dispatch_uri(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerR
             };
             write_bool_out(ctx, out, same)
         }
-        // 20: CombineUri(HSTRING relative, HSTRING *out).
-        20 => {
+        // 22: CombineUri(HSTRING relative, IUriRuntimeClass **out).
+        22 => {
             let out_arg = arg(ctx, 1)?;
             let relative = read_hstring(&mut *ctx.engine, out_arg)?;
             let combined = if relative.contains("://") {
@@ -743,7 +753,7 @@ fn dispatch_uri(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerR
                 format!("{uri}/{relative}")
             };
             let out = arg(ctx, 2)?;
-            hstring_out(ctx, out, &combined)
+            uri_out(ctx, out, combined)
         }
         // 15: get_QueryParsed(WwwFormUrlDecoder **out) — no decoder object.
         15 => ctx.finish(E_NOTIMPL),
@@ -753,7 +763,7 @@ fn dispatch_uri(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerR
         }
         8 | 11 => {
             let out = arg(ctx, 1)?;
-            hstring_out(ctx, out, &authority)
+            hstring_out(ctx, out, host)
         }
         9 => {
             let extension = path
@@ -988,21 +998,7 @@ pub(crate) fn dispatch_statics(
             let out_arg = arg(ctx, 1)?;
             let text = read_hstring(&mut *ctx.engine, out_arg)?;
             let out = arg(ctx, 2)?;
-            if out == 0 {
-                return ctx.finish(E_POINTER);
-            }
-            let object = alloc_object(
-                &mut *ctx.engine,
-                ctx.state,
-                IFACE_URI,
-                "Windows.Foundation.Uri",
-                Payload::Uri { absolute: text },
-            )?;
-            if object == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            write_u64(&mut *ctx.engine, out, object)?;
-            ctx.finish(S_OK)
+            uri_out(ctx, out, text)
         }
         // ── CryptographicBuffer ───────────────────────────────────────
         StaticsOp::RandomBuffer => {
@@ -1058,6 +1054,29 @@ pub(crate) fn dispatch_statics(
             ctx.finish(S_OK)
         }
     }
+}
+
+/// Store a `Uri` for `absolute` at `out`.
+fn uri_out(
+    ctx: &mut HandlerContext<'_>,
+    out: u64,
+    absolute: String,
+) -> Result<WinApiHandlerResult> {
+    if out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let object = alloc_object(
+        &mut *ctx.engine,
+        ctx.state,
+        IFACE_URI,
+        "Windows.Foundation.Uri",
+        Payload::Uri { absolute },
+    )?;
+    if object == 0 {
+        return ctx.finish(E_OUTOFMEMORY);
+    }
+    write_u64(&mut *ctx.engine, out, object)?;
+    ctx.finish(S_OK)
 }
 
 /// Wrap `value` in an `IPropertyValue` at `out`.
