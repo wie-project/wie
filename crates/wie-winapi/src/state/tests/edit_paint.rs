@@ -892,8 +892,8 @@ fn test_edit_scrollbar_chrome_painted_in_gutter() {
     );
     assert_eq!(
         pixel_at(80, 10 + thumb - 4),
-        Some(0x00F0_F0F0),
-        "the thumb face is BTNFACE"
+        Some(0x00CD_CDCD),
+        "the thumb is darker than its track"
     );
 
     // Auto-hide: a 2-line text in the same viewport shows no gutter — the

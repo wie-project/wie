@@ -45,7 +45,10 @@ pub(crate) use keyboard::edit_set_selection;
 pub(crate) use paint::edit_reset_invalid_rows;
 // `controls::button` reads the EDIT's dirty band and paints it through the
 // same `paint_edit` the control dispatch's WM_PAINT arm uses.
-pub(super) use paint::{edit_dirty_band, paint_edit};
+pub(super) use paint::{
+    edit_dirty_band, paint_edit, paint_vertical_scrollbar, scrollbar_position, scrollbar_thumb,
+};
+pub(super) use state::SCROLLBAR_WIDTH;
 // The no-create undo-buffer clear is called from the SetWindowText handlers
 // in `user32::window` (they write control text outside the control dispatch).
 pub(crate) use messages::edit_clear_undo_buffer;
