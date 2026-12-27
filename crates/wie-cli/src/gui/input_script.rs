@@ -101,6 +101,15 @@ impl InputSink for GuestHandle {
     }
 
     fn post_message(&self, hwnd: u64, msg: u32, wparam: u64, lparam: u64) {
+        // As a pressed key does: games read WM_INPUT, not WM_KEYDOWN.
+        if matches!(msg, input::WM_KEYDOWN | input::WM_KEYUP)
+            && let Ok(vk) = u16::try_from(wparam)
+        {
+            self.post_raw_keyboard(hwnd, Some(hwnd), vk, msg == input::WM_KEYDOWN, msg);
+            if self.legacy_keyboard_input_excluded(hwnd) {
+                return;
+            }
+        }
         self.post_message(hwnd, msg, wparam, lparam);
     }
 }
