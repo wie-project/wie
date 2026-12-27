@@ -41,6 +41,9 @@ mod nt_gdi;
 mod nt_user;
 
 pub(crate) use exports::EXPORTS;
+/// `DPI_AWARENESS_CONTEXT_SYSTEM_AWARE` — the one context WIE reports, shared
+/// by the process-level `NtUser*` route and the user32 getters.
+pub(crate) use nt_user::DPI_AWARENESS_CONTEXT_SYSTEM_AWARE;
 
 use anyhow::{Context, Result, bail};
 

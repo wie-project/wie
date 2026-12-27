@@ -38,6 +38,6 @@ pub mod gui;
 mod test_support;
 
 pub use cli::{
-    BottleCommand, Cli, Command, DllsCommand, RunArgs, VERSION_TEXT, reject_micro_only_flags,
-    resolve_run_root, run_command, run_entry, version_text_from_argv,
+    Cli, Command, DllsCommand, RunArgs, VERSION_TEXT, reject_micro_only_flags, run_command,
+    run_entry, version_text_from_argv,
 };

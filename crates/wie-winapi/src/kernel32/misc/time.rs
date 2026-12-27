@@ -155,44 +155,7 @@ pub fn handle_get_time_zone_information(
     let success = time_zone_info_va != 0;
 
     if success {
-        // TIME_ZONE_INFORMATION:
-        // LONG       Bias;              offset 0
-        // WCHAR      StandardName[32];  offset 4
-        // SYSTEMTIME StandardDate;      offset 68
-        // LONG       StandardBias;      offset 84
-        // WCHAR      DaylightName[32];  offset 88
-        // SYSTEMTIME DaylightDate;      offset 152
-        // LONG       DaylightBias;      offset 168
-
-        let bias_address = checked_address(time_zone_info_va, 0, "Bias");
-        let standard_name_address = checked_address(time_zone_info_va, 4, "StandardName");
-        let standard_date_address = checked_address(time_zone_info_va, 68, "StandardDate");
-        let standard_bias_address = checked_address(time_zone_info_va, 84, "StandardBias");
-        let daylight_name_address = checked_address(time_zone_info_va, 88, "DaylightName");
-        let daylight_date_address = checked_address(time_zone_info_va, 152, "DaylightDate");
-        let daylight_bias_address = checked_address(time_zone_info_va, 168, "DaylightBias");
-
-        let empty_name = [0_u8; 64];
-        let empty_system_time = [0_u8; 16];
-
-        // Deterministic UTC-like fake timezone:
-        // Bias = 0, no daylight/standard transition dates.
-        write_guest_u32(engine, bias_address, 0)?;
-        engine
-            .mem_write(standard_name_address, &empty_name)
-            .context("failed to write TIME_ZONE_INFORMATION StandardName")?;
-        engine
-            .mem_write(standard_date_address, &empty_system_time)
-            .context("failed to write TIME_ZONE_INFORMATION StandardDate")?;
-        write_guest_u32(engine, standard_bias_address, 0)?;
-        engine
-            .mem_write(daylight_name_address, &empty_name)
-            .context("failed to write TIME_ZONE_INFORMATION DaylightName")?;
-        engine
-            .mem_write(daylight_date_address, &empty_system_time)
-            .context("failed to write TIME_ZONE_INFORMATION DaylightDate")?;
-        write_guest_u32(engine, daylight_bias_address, 0)?;
-
+        fill_time_zone_information(engine, time_zone_info_va)?;
         ctx.last_error().set_process_last_error(0);
     } else {
         ctx.last_error()
@@ -206,6 +169,86 @@ pub fn handle_get_time_zone_information(
     };
 
     ctx.finish(return_value)
+}
+
+/// Write a deterministic UTC-like `TIME_ZONE_INFORMATION` at `base`.
+///
+/// Long, `StandardName`/`DaylightName`, both transition `SYSTEMTIME`s and all
+/// three biases are zero: WIE has no host-zone mapping, and a zone with no bias
+/// and no daylight rule is the only answer that keeps `LocalTime ==
+/// SystemTime`, which is what the rest of the time surface reports.
+fn fill_time_zone_information(engine: &mut dyn wie_cpu::CpuEngine, base: u64) -> Result<()> {
+    // TIME_ZONE_INFORMATION:
+    // LONG       Bias;              offset 0
+    // WCHAR      StandardName[32];  offset 4
+    // SYSTEMTIME StandardDate;      offset 68
+    // LONG       StandardBias;      offset 84
+    // WCHAR      DaylightName[32];  offset 88
+    // SYSTEMTIME DaylightDate;      offset 152
+    // LONG       DaylightBias;      offset 168
+
+    let bias_address = checked_address(base, 0, "Bias");
+    let standard_name_address = checked_address(base, 4, "StandardName");
+    let standard_date_address = checked_address(base, 68, "StandardDate");
+    let standard_bias_address = checked_address(base, 84, "StandardBias");
+    let daylight_name_address = checked_address(base, 88, "DaylightName");
+    let daylight_date_address = checked_address(base, 152, "DaylightDate");
+    let daylight_bias_address = checked_address(base, 168, "DaylightBias");
+
+    let empty_name = [0_u8; 64];
+    let empty_system_time = [0_u8; 16];
+
+    write_guest_u32(engine, bias_address, 0)?;
+    engine
+        .mem_write(standard_name_address, &empty_name)
+        .context("failed to write TIME_ZONE_INFORMATION StandardName")?;
+    engine
+        .mem_write(standard_date_address, &empty_system_time)
+        .context("failed to write TIME_ZONE_INFORMATION StandardDate")?;
+    write_guest_u32(engine, standard_bias_address, 0)?;
+    engine
+        .mem_write(daylight_name_address, &empty_name)
+        .context("failed to write TIME_ZONE_INFORMATION DaylightName")?;
+    engine
+        .mem_write(daylight_date_address, &empty_system_time)
+        .context("failed to write TIME_ZONE_INFORMATION DaylightDate")?;
+    write_guest_u32(engine, daylight_bias_address, 0)?;
+    Ok(())
+}
+
+/// Handles `KERNEL32.dll!GetDynamicTimeZoneInformation`.
+///
+/// `DYNAMIC_TIME_ZONE_INFORMATION` is a `TIME_ZONE_INFORMATION` followed by
+/// `WCHAR TimeZoneKeyName[128]` (offset 172) and
+/// `BOOLEAN DynamicDaylightTimeDisabled` (offset 428), so the same zone answers
+/// it. The key name is empty and the flag is FALSE: this zone has no
+/// registry-backed identity, and `FALSE` is the reading that says "use the
+/// transition dates above" — which are all zero, i.e. no daylight saving.
+pub fn handle_get_dynamic_time_zone_information(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let dynamic_va = engine
+        .read_rcx()
+        .context("failed to read RCX for GetDynamicTimeZoneInformation")?;
+    if dynamic_va == 0 {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(TIME_ZONE_ID_INVALID);
+    }
+    fill_time_zone_information(engine, dynamic_va)?;
+    let key_name_address = checked_address(dynamic_va, 172, "TimeZoneKeyName");
+    engine
+        .mem_write(key_name_address, &[0_u8; 128])
+        .context("failed to write DYNAMIC_TIME_ZONE_INFORMATION TimeZoneKeyName")?;
+    engine
+        .mem_write(
+            checked_address(dynamic_va, 428, "DynamicDaylightTimeDisabled"),
+            &[0_u8; 1],
+        )
+        .context("failed to clear DynamicDaylightTimeDisabled")?;
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(TIME_ZONE_ID_UNKNOWN)
 }
 
 // ── GetTimeFormatW / GetDateFormatW ────────────────────────────────────────

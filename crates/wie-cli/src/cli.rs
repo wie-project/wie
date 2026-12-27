@@ -35,7 +35,7 @@ const TRACE_MAX_API_DEFAULT: usize = 1_000;
 #[command(long_about = "\
 Generic PE64 userspace emulator CLI.\n\
 \n\
-Commands: inspect | run | trace | bottle | dlls.\n\
+Commands: install | apps | uninstall | run | inspect | trace | dlls.\n\
 run modes: micro (default, until ExitProcess) | --persistent | --console | --gui | --screenshot.\n\
 CPU backend: WIE_CPU=vm (default) | jit | iced.\n\
 Guest memory: mmap arenas only (soft translate).\n\
@@ -74,12 +74,9 @@ pub struct RunArgs {
     #[arg(long)]
     pub stdin: Option<PathBuf>,
 
-    /// Stage this complete host folder into the bottle instead of just
-    /// the executable: relative paths, DLLs, plugins and data files are
-    /// preserved under `C:\Program Files\<name>\`. The run source must
-    /// live inside this folder. Micro / `--gui` / `--screenshot` entries
-    /// only — rejected with `--console` / `--persistent`.
-    #[arg(long)]
+    /// Internal/CI staging override: stage a complete host folder into the
+    /// bottle instead of just the executable.
+    #[arg(long, hide = true)]
     pub app_dir: Option<PathBuf>,
 
     /// Persistent run loop: run the guest session as a message-driven
@@ -158,30 +155,50 @@ pub enum Command {
         out: Option<PathBuf>,
     },
 
-    /// Run a PE: micro (default) until ExitProcess, or `--persistent` /
-    /// `--console` for message-driven or raw-terminal interactive runs.
-    #[command(alias = "run-micro")]
-    Run {
+    /// Install an app folder (or single `.exe`) into the default bottle under
+    /// `C:\Program Files\<name>\`. Creates the bottle lazily on first use.
+    Install {
+        /// Host folder or executable to install.
         path: PathBuf,
 
-        /// Bottle override: guest `C:\…` maps to `{root}/drive_c/…` (env
-        /// `WIE_ROOT`; default: per-user app-data bottle
-        /// `~/Library/Application Support/WIE/bottle`, created on demand).
-        /// Micro / `--gui` / `--screenshot` entries only — rejected with
-        /// `--console` / `--persistent` (use `--bottle` there).
+        /// App name under `C:\Program Files\` (default: folder name or exe stem).
         #[arg(long)]
+        name: Option<String>,
+
+        /// Default executable inside the installed folder (relative path or
+        /// filename) when the folder contains multiple `.exe` files.
+        #[arg(long)]
+        exe: Option<String>,
+
+        /// Overwrite an already-installed app with the same name.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// List apps installed in the default bottle.
+    Apps,
+
+    /// Remove an installed app from the default bottle.
+    Uninstall {
+        /// Installed app name under `C:\Program Files\`.
+        name: String,
+    },
+
+    /// Run an installed app or PE executable: micro (default) until ExitProcess,
+    /// `--gui` (always runs inside the default bottle), `--console`, `--persistent`,
+    /// or `--screenshot`.
+    #[command(alias = "run-micro")]
+    Run {
+        /// Installed app name, executable basename, `C:\…` guest path, or host
+        /// path (non-GUI modes only).
+        path: PathBuf,
+
+        /// Internal/CI bottle root override (env `WIE_ROOT`; default:
+        /// `~/Library/Application Support/WIE/bottle`, created on demand).
+        #[arg(long, hide = true)]
         root: Option<PathBuf>,
 
-        /// Named bottle to run from: guest `C:\…` maps to
-        /// `{WIE/bottles}/{NAME}/drive_c/…` (mutually exclusive with `--root`;
-        /// the only root form `--console` / `--persistent` accept). With a
-        /// named bottle the exe argument may also be a basename or relative
-        /// path resolved inside the bottle's `drive_c` (unique match
-        /// required).
-        #[arg(long, conflicts_with = "root")]
-        bottle: Option<String>,
-
-        /// Run-mode flags shared with `bottle run`.
+        /// Run-mode flags.
         #[command(flatten)]
         args: RunArgs,
 
@@ -198,12 +215,6 @@ pub enum Command {
         path: PathBuf,
         #[arg(long, default_value_t = TRACE_MAX_API_DEFAULT)]
         max_api: usize,
-    },
-
-    /// Named-bottle management (create/list/info/delete/add/run).
-    Bottle {
-        #[command(subcommand)]
-        command: BottleCommand,
     },
 
     /// Guest runtime DLLs (Wine's C/C++ runtimes): fetched into a cache on
@@ -228,60 +239,6 @@ pub enum DllsCommand {
 
     /// List the pinned guest DLLs and whether each is cached.
     List,
-}
-
-/// Named-bottle management (`Bottle` subcommand surface).
-#[derive(Debug, Subcommand)]
-pub enum BottleCommand {
-    /// Create a new named bottle (guest `C:\` root under `WIE/bottles/<name>`).
-    Create {
-        /// Bottle name (a directory name under the bottles dir).
-        name: String,
-    },
-
-    /// List all named bottles.
-    List,
-
-    /// Show a bottle's host path, drive layout and size.
-    Info { name: String },
-
-    /// Print a bottle's host root path (for `run --root` scripting).
-    Path { name: String },
-
-    /// Delete a bottle and its contents.
-    Delete {
-        name: String,
-        /// Skip the confirmation prompt.
-        #[arg(long)]
-        yes: bool,
-    },
-
-    /// Copy a host file or folder into a bottle's `drive_c`.
-    Add {
-        name: String,
-        /// Host path to copy (file or directory, copied recursively).
-        host_path: PathBuf,
-        /// Guest destination under `C:\`, e.g. `C:\Apps\Foo` (default: `C:\<basename>`).
-        #[arg(long)]
-        target: Option<String>,
-    },
-
-    /// Run a guest exe inside a bottle (delegates to `run --bottle`).
-    Run {
-        name: String,
-        /// Exe to run: a full guest path (`C:\App\app.exe`), an existing
-        /// host path, or a basename / relative path resolved inside the
-        /// bottle's `drive_c` (unique match required).
-        exe: String,
-
-        /// Run-mode flags shared with `run`.
-        #[command(flatten)]
-        args: RunArgs,
-
-        /// Guest argv after the exe: everything after `--` passes verbatim.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        guest_args: Vec<String>,
-    },
 }
 
 /// Reject the micro-mode-only flags (`--root` / `--drive-d` / `--stdin` /
@@ -459,29 +416,27 @@ pub fn run_entry(
     Ok(())
 }
 
-/// Effective bottle root for a run entry.
-///
-/// `--bottle <name>` resolves through the named-bottle helpers to the bottle's
-/// host root; an explicit `--root` passes through unchanged; `None` leaves the
-/// `WIE_ROOT` env fallback in place (applied later by
-/// [`commands::resolve_volume_config`]). Both flags together are a conflict —
-/// clap enforces it at parse time, and the guard also covers direct
-/// construction in tests.
-pub fn resolve_run_root(bottle: Option<String>, root: Option<PathBuf>) -> Result<Option<PathBuf>> {
-    match (bottle, root) {
-        (Some(_), Some(_)) => bail!("--bottle and --root are mutually exclusive"),
-        (Some(name), None) => Ok(Some(commands::resolve_bottle_root(&name)?)),
-        (None, root) => Ok(root),
-    }
-}
-
 /// Dispatch one parsed subcommand to its [`commands`] implementation.
 ///
-/// `run` resolves its bottle root and in-bottle run source here (before mode
-/// dispatch, so micro / gui / screenshot / console / persistent all run the
-/// resolved exe) and then defers to [`run_entry`].
+/// `run` resolves its target against the default bottle (creating it lazily on
+/// first use; `--gui` always requires the target to live inside the bottle)
+/// before handing off to [`run_entry`].
 pub fn run_command(command: Command) -> Result<()> {
     match command {
+        Command::Install {
+            path,
+            name,
+            exe,
+            force,
+        } => {
+            commands::install_command(&path, name.as_deref(), exe.as_deref(), force)?;
+        }
+        Command::Apps => {
+            commands::apps_command()?;
+        }
+        Command::Uninstall { name } => {
+            commands::uninstall_command(&name)?;
+        }
         Command::Inspect {
             path,
             sections,
@@ -520,34 +475,40 @@ pub fn run_command(command: Command) -> Result<()> {
         Command::Run {
             path,
             root,
-            bottle,
-            args,
+            mut args,
             guest_args,
         } => {
-            // The raw `--root` flag stays separate from the effective root:
-            // the micro-only rejection in console/persistent mode checks the
-            // flag, while the bottle-derived root is allowed there.
             let root_flag = root;
-            let bottle_named = bottle.is_some();
-            let root = resolve_run_root(bottle, root_flag.clone())?;
-            // Named-bottle run source: with `--bottle <name>` the path
-            // argument may name an exe inside the bottle (basename or
-            // drive_c-relative path) instead of a host file. Resolution
-            // happens before mode dispatch so every entry (micro / gui /
-            // screenshot / console / persistent) runs the resolved in-bottle
-            // exe. An explicit `--root` never searches — only the selected
-            // bottle is consulted (see commands::resolve_bottle_exe).
-            let path = match (bottle_named, root.as_deref()) {
-                (true, Some(root)) => commands::resolve_bottle_exe(root, &path)?,
-                _ => path,
+            let effective_bottle = root_flag
+                .clone()
+                .unwrap_or_else(commands::default_bottle_root);
+            let resolved =
+                commands::resolve_run_target(&effective_bottle, &path, args.gui)?;
+            // Installed GUI apps launch in windowed GUI mode automatically
+            // (no `--gui` needed) unless another run mode was requested.
+            if !args.gui
+                && !args.console
+                && !args.persistent
+                && args.screenshot.is_none()
+                && resolved.in_bottle
+                && commands::is_gui_subsystem_pe(&resolved.path)
+            {
+                args.gui = true;
+            }
+            // Ensure the default bottle exists and is mounted whenever running
+            // a GUI app or an executable resolved inside the bottle.
+            let effective_root = if args.gui || resolved.in_bottle {
+                commands::ensure_bottle(&effective_bottle)?;
+                Some(effective_bottle)
+            } else {
+                root_flag.clone()
             };
 
-            run_entry(&path, root, root_flag, args, guest_args)?;
+            run_entry(&resolved.path, effective_root, root_flag, args, guest_args)?;
         }
         Command::Trace { path, max_api } => {
             commands::entry_trace(&path, max_api)?;
         }
-        Command::Bottle { command } => commands::bottle(command)?,
         Command::Dlls { command } => match command {
             DllsCommand::Fetch { names, force } => commands::dlls_fetch(&names, force)?,
             DllsCommand::List => commands::dlls_list()?,

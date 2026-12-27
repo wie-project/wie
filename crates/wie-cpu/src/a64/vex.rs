@@ -189,6 +189,7 @@ fn per_lane(mnemonic: Mnemonic) -> bool {
             | M::Vpmaxsd
             | M::Vpmullw
             | M::Vpmulld
+            | M::Vpclmulqdq
             | M::Vpmulhw
             | M::Vpmulhuw
             | M::Vpmuludq
@@ -341,6 +342,7 @@ fn verified(mnemonic: Mnemonic) -> bool {
             | M::Vpavgb
             | M::Vpavgw
             | M::Vpblendw
+            | M::Vpclmulqdq
             | M::Vpcmpeqb
             | M::Vpcmpeqd
             | M::Vpcmpeqq
@@ -349,6 +351,7 @@ fn verified(mnemonic: Mnemonic) -> bool {
             | M::Vpcmpgtd
             | M::Vpcmpgtq
             | M::Vpcmpgtw
+            | M::Vpcmpestri
             | M::Vpcmpistri
             | M::Vpextrb
             | M::Vpextrd
@@ -473,7 +476,13 @@ fn flags_only(mnemonic: Mnemonic) -> bool {
     use Mnemonic as M;
     matches!(
         mnemonic,
-        M::Vucomiss | M::Vucomisd | M::Vcomiss | M::Vcomisd | M::Vptest | M::Vpcmpistri
+        M::Vucomiss
+            | M::Vucomisd
+            | M::Vcomiss
+            | M::Vcomisd
+            | M::Vptest
+            | M::Vpcmpestri
+            | M::Vpcmpistri
     )
 }
 
@@ -574,6 +583,11 @@ impl Emitter {
         self.rewind(mark);
         let wide = (0..instr.op_count())
             .any(|i| instr.op_kind(i) == OpKind::Register && instr.op_register(i).is_ymm());
+        // `vptest` sets one pair of flags from all 256 bits, so its twin cannot
+        // run once per half: the second pass would replace the first result.
+        if wide && mnemonic == Mnemonic::Vptest {
+            return self.vptest_wide(instr, flags_live);
+        }
         if !verified(mnemonic) || beyond_twin(instr, wide) || (wide && !per_lane(mnemonic)) {
             return Err(unsupported(instr));
         }

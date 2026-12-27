@@ -1,10 +1,12 @@
 use super::{
     Context, ERROR_INVALID_PARAMETER, FIXED_PERFORMANCE_FREQUENCY, FLS_OUT_OF_INDEXES, FlsSlot,
     GUEST_OS_BUILD, GUEST_OS_MAJOR, GUEST_OS_MINOR, GUEST_OS_PLATFORM_NT, HandlerContext,
-    LANG_EN_US, OnceLock, PF_3DNOW_INSTRUCTIONS_AVAILABLE, PF_COMPARE_EXCHANGE_DOUBLE,
-    PF_COMPARE_EXCHANGE128, PF_FLOATING_POINT_PRECISION_ERRATA, PF_MMX_INSTRUCTIONS_AVAILABLE,
-    PF_NX_ENABLED, PF_RDTSC_INSTRUCTION_AVAILABLE, PF_SSE3_INSTRUCTIONS_AVAILABLE,
-    PF_XMMI_INSTRUCTIONS_AVAILABLE, PF_XMMI64_INSTRUCTIONS_AVAILABLE, Result, TIME_ZONE_ID_INVALID,
+    LANG_EN_US, OnceLock, PF_3DNOW_INSTRUCTIONS_AVAILABLE, PF_CHANNELS_ENABLED,
+    PF_COMPARE_EXCHANGE_DOUBLE, PF_COMPARE_EXCHANGE128, PF_COMPARE64_EXCHANGE128,
+    PF_FASTFAIL_AVAILABLE, PF_FLOATING_POINT_PRECISION_ERRATA, PF_MMX_INSTRUCTIONS_AVAILABLE,
+    PF_NX_ENABLED, PF_PAE_ENABLED, PF_RDTSC_INSTRUCTION_AVAILABLE, PF_RDWRFSGSBASE_AVAILABLE,
+    PF_SSE_DAZ_MODE_AVAILABLE, PF_SSE3_INSTRUCTIONS_AVAILABLE, PF_XMMI_INSTRUCTIONS_AVAILABLE,
+    PF_XMMI64_INSTRUCTIONS_AVAILABLE, PF_XSAVE_ENABLED, Result, TIME_ZONE_ID_INVALID,
     TIME_ZONE_ID_UNKNOWN, WinApiHandlerResult, WinApiState, checked_address, low_u32,
     read_guest_ansi_lossy, read_guest_utf16_lossy, ret_bool_true, ret_u64, write_capped_string_a,
     write_capped_string_w, write_guest_u16, write_guest_u32, write_guest_u64,
@@ -15,10 +17,12 @@ use crate::user32::low_i32;
 pub use identity::*;
 pub use profile::*;
 pub use time::*;
+pub use topology::*;
 
 mod identity;
 mod profile;
 mod time;
+mod topology;
 
 /// Resolve the host computer and DNS names now, on the calling thread.
 ///
@@ -133,18 +137,26 @@ pub fn handle_query_performance_counter(
 
     ctx.finish(1)
 }
-pub(crate) fn publish_fls_slot(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    state: &WinApiState,
-    index: u32,
-    value: u64,
-) {
-    let table = state.heap_state.guest_fls_table_va;
-    if table == 0 || index >= 256 {
-        return;
+/// Guest VA of `index` in the calling thread's own FLS block, or `None` past
+/// the last slot the TEB holds.
+///
+/// FLS is per thread on Windows: the slots live in the TEB page the engine is
+/// bound to (`engine.gs_base()` — the primary thread's fixed TEB, a worker's
+/// own `PerThreadTeb`), so the same index resolves to different storage on
+/// different threads. A single process-wide array would hand one thread a
+/// pointer another thread stored, which is how a `base::ThreadLocalStorage`
+/// user ends up dereferencing a small integer.
+fn fls_slot_va(engine: &dyn wie_cpu::CpuEngine, index: u32) -> Option<u64> {
+    let index = u64::from(index);
+    if index >= wie_cpu::guest_layout::TEB_FLS_SLOT_COUNT {
+        return None;
     }
-    let slot_va = table.saturating_add(u64::from(index).saturating_mul(8));
-    drop(engine.mem_write(slot_va, &value.to_le_bytes()));
+    Some(
+        engine
+            .gs_base()
+            .saturating_add(wie_cpu::guest_layout::TEB_FLS_SLOTS_OFFSET)
+            .saturating_add(index.saturating_mul(8)),
+    )
 }
 /// Handles `KERNEL32.dll!FlsAlloc`.
 pub fn handle_fls_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -161,9 +173,10 @@ pub fn handle_fls_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     } else {
         state.heap_state.next_fls_index = index.checked_add(1).context("FLS index overflow")?;
 
-        state.heap_state.fls_slots.push(FlsSlot { index, value: 0 });
-        publish_fls_slot(engine, state, index, 0);
-
+        state.heap_state.fls_slots.push(FlsSlot { index });
+        // The slot starts empty in every thread: a TEB is zero-filled at
+        // creation (`PerThreadTeb::init`), so a freshly allocated index has no
+        // value to clear in this or any other thread.
         u64::from(index)
     };
 
@@ -183,7 +196,12 @@ pub fn handle_fls_free(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
         .heap_state
         .fls_slots
         .retain(|slot| slot.index != index);
-    publish_fls_slot(engine, state, index, 0);
+    // Only the caller's block is reachable here; another thread's data in the
+    // same slot dies with that thread's TEB, which is what Windows leaves
+    // unspecified too.
+    if let Some(slot_va) = fls_slot_va(engine, index) {
+        drop(engine.mem_write(slot_va, &0_u64.to_le_bytes()));
+    }
 
     ctx.finish(1)
 }
@@ -201,36 +219,34 @@ pub fn handle_fls_set_value(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 
     let index = u32::try_from(index_raw).context("FlsSetValue index does not fit u32")?;
 
-    if let Some(slot) = state
+    let Some(slot_va) = fls_slot_va(engine, index) else {
+        return ctx.finish(0);
+    };
+    if !state
         .heap_state
         .fls_slots
-        .iter_mut()
-        .find(|slot| slot.index == index)
+        .iter()
+        .any(|slot| slot.index == index)
     {
-        slot.value = value;
-    } else {
-        state.heap_state.fls_slots.push(FlsSlot { index, value });
+        state.heap_state.fls_slots.push(FlsSlot { index });
     }
-    publish_fls_slot(engine, state, index, value);
+    write_guest_u64(engine, slot_va, value)?;
 
     ctx.finish(1)
 }
 /// Handles `KERNEL32.dll!FlsGetValue`.
 pub fn handle_fls_get_value(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
     let index_raw = engine
         .read_rcx()
         .context("failed to read RCX for FlsGetValue")?;
 
     let index = u32::try_from(index_raw).context("FlsGetValue index does not fit u32")?;
 
-    let return_value = state
-        .heap_state
-        .fls_slots
-        .iter()
-        .find(|slot| slot.index == index)
-        .map_or(0, |slot| slot.value);
+    let return_value = match fls_slot_va(engine, index) {
+        Some(slot_va) => super::read_u64(engine, slot_va).unwrap_or(0),
+        None => 0,
+    };
 
     ctx.finish(return_value)
 }
@@ -282,6 +298,37 @@ pub fn handle_set_last_error(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     ctx.last_error().set_process_last_error(error);
 
     ctx.finish(0)
+}
+/// Handles `KERNEL32.dll!AddVectoredExceptionHandler`.
+///
+/// The registration is recorded and the handle is real; it is never dispatched,
+/// because a fault no guest SEH frame claims ends the session with the `FAULT`
+/// dump rather than calling a guest handler. Chromium installs one to catch
+/// faults on its own terms, and a refused registration sends it down its
+/// "no exception handling" path.
+pub fn handle_add_vectored_exception_handler(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const API: &str = "AddVectoredExceptionHandler";
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let first = low_u32(engine.read_rcx()?, API)?;
+    let handler = engine.read_rdx()?;
+    // A NULL handler is the documented failure.
+    if handler == 0 {
+        return ctx.finish(0);
+    }
+    let handle = state.kernel.vectored_handlers.add(handler, first != 0);
+    ctx.finish(handle)
+}
+/// Handles `KERNEL32.dll!RemoveVectoredExceptionHandler` — TRUE only for a
+/// handle [`handle_add_vectored_exception_handler`] issued.
+pub fn handle_remove_vectored_exception_handler(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let removed = ctx.state.kernel.vectored_handlers.remove(handle);
+    ctx.finish(u64::from(removed))
 }
 /// Handles `KERNEL32.dll!SetUnhandledExceptionFilter`.
 pub fn handle_set_unhandled_exception_filter(
@@ -412,26 +459,56 @@ pub fn handle_is_processor_feature_present(
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let feature = low_u32(engine.read_rcx()?, "IsProcessorFeaturePresent")?;
-    // Advertise the common x64 feature set as present; unknown → FALSE.
-    let present = matches!(
-        feature,
+    // The Haswell-class set `cpuid` advertises (see `wie_cpu::exec::cpuid_leaf`),
+    // and nothing besides: an unknown feature, or one this CPU does not have —
+    // 3DNow!, RDRAND, FSGSBASE — answers FALSE. `PF_FASTFAIL_AVAILABLE` is TRUE
+    // because the guest `int 29` path is served, and `PF_XSAVE_ENABLED` follows
+    // the XSAVE/OSXSAVE bits leaf 1 carries.
+    let present = match feature {
+        PF_COMPARE_EXCHANGE_DOUBLE
+        | PF_MMX_INSTRUCTIONS_AVAILABLE
+        | PF_XMMI_INSTRUCTIONS_AVAILABLE
+        | PF_RDTSC_INSTRUCTION_AVAILABLE
+        | PF_PAE_ENABLED
+        | PF_XMMI64_INSTRUCTIONS_AVAILABLE
+        | PF_SSE_DAZ_MODE_AVAILABLE
+        | PF_NX_ENABLED
+        | PF_SSE3_INSTRUCTIONS_AVAILABLE
+        | PF_COMPARE_EXCHANGE128
+        | PF_COMPARE64_EXCHANGE128
+        | PF_CHANNELS_ENABLED
+        | PF_XSAVE_ENABLED
+        | PF_FASTFAIL_AVAILABLE => true,
+        // Named so that the FALSE answer is a decision rather than a gap: the
+        // Pentium FDIV erratum, 3DNow! (no translated instruction), and
+        // FSGSBASE (leaf 7 EBX bit 0 is clear).
         PF_FLOATING_POINT_PRECISION_ERRATA
-            | PF_COMPARE_EXCHANGE_DOUBLE
-            | PF_MMX_INSTRUCTIONS_AVAILABLE
-            | PF_XMMI_INSTRUCTIONS_AVAILABLE
-            | PF_3DNOW_INSTRUCTIONS_AVAILABLE
-            | PF_XMMI64_INSTRUCTIONS_AVAILABLE
-            | PF_SSE3_INSTRUCTIONS_AVAILABLE
-            | PF_NX_ENABLED
-            | PF_RDTSC_INSTRUCTION_AVAILABLE
-            | PF_COMPARE_EXCHANGE128
-    );
+        | PF_3DNOW_INSTRUCTIONS_AVAILABLE
+        | PF_RDWRFSGSBASE_AVAILABLE => false,
+        _ => false,
+    };
     ret_u64(engine, u64::from(present), "IsProcessorFeaturePresent")
 }
 pub fn handle_get_large_page_minimum(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     ret_u64(engine, 0, "GetLargePageMinimum")
 }
+/// Handles `KERNEL32.dll!FormatMessageA` — the ANSI spelling of
+/// [`handle_format_message_w`], with the same zero-length answer.
+///
+/// Chromium formats a `Win32Error` only on an error path, and it treats
+/// "0 characters written" as "no message text" rather than a failure, so the
+/// empty answer keeps the diagnostic path alive instead of stopping the session.
+pub fn handle_format_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _flags = engine.read_rcx()?;
+    let _source = engine.read_rdx()?;
+    let _message_id = engine.read_r8()?;
+    let _language_id = engine.read_r9()?;
+    // Buffer args ignored; report 0 characters written.
+    ret_u64(engine, 0, "FormatMessageA")
+}
+
 pub fn handle_format_message_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let _flags = engine.read_rcx()?;
@@ -441,6 +518,214 @@ pub fn handle_format_message_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     // Buffer args ignored; report 0 characters written.
     ret_u64(engine, 0, "FormatMessageW")
 }
+/// `PRODUCT_PROFESSIONAL` — the edition WIE's registry reports
+/// (`CurrentBuild 19045`, Windows 10 22H2 Pro).
+const PRODUCT_PROFESSIONAL: u32 = 0x30;
+
+/// Handles `KERNEL32.dll!GetProductInfo` — the edition of the running Windows.
+///
+/// `BOOL GetProductInfo(DWORD dwOSMajorVersion, DWORD dwOSMinorVersion,
+/// DWORD dwSpMajorVersion, DWORD dwSpMinorVersion, PDWORD pdwReturnedProductType)`.
+/// The version arguments are an input the caller asserts ("tell me about
+/// 10.0"), not something WIE consults: the answer is this process's one
+/// edition, the same way `GetVersionEx` reports one version. Chromium uses it
+/// to recognise editions with restricted features (Starter, Education); Pro is
+/// the desktop edition with none of them.
+pub fn handle_get_product_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _os_major = engine.read_rcx()?;
+    let _os_minor = engine.read_rdx()?;
+    let _sp_major = engine.read_r8()?;
+    let _sp_minor = engine.read_r9()?;
+    let product_out_va = crate::win64_args::arg(engine, 4)?;
+    if product_out_va == 0 {
+        ctx.state.process.last_error = crate::kernel32::ERROR_INVALID_PARAMETER;
+        return ret_u64(engine, 0, "GetProductInfo");
+    }
+    crate::guest_memory::write_u32(engine, product_out_va, PRODUCT_PROFESSIONAL)?;
+    ctx.state.process.last_error = 0;
+    ret_u64(engine, 1, "GetProductInfo")
+}
+
+/// Handles `KERNEL32.dll!GetNativeSystemInfo` — the same `SYSTEM_INFO` as
+/// [`handle_get_system_info`].
+///
+/// The two differ only for a WOW64 process (a 32-bit guest asking about the
+/// native architecture), and WIE runs 64-bit guests only, so the "native" view
+/// is the only view there is.
+pub fn handle_get_native_system_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_get_system_info(ctx)
+}
+
+/// Handles `KERNEL32.dll!GetErrorMode` — the mode `SetErrorMode` last set.
+///
+/// `UINT GetErrorMode(void)`: no `SetErrorMode` call yet means the documented
+/// default of 0, which is what the state starts at.
+pub fn handle_get_error_mode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(u64::from(ctx.state.process.error_mode))
+}
+
+/// Handles `KERNEL32.dll!SwitchToThread` — yield the host thread.
+///
+/// `BOOL SwitchToThread(void)`: the guest scheduler is cooperative (one quantum
+/// at a time per thread), so a yield is exactly "let the next runnable guest
+/// thread run". TRUE reports that a switch was possible, which it is whenever
+/// another guest thread is parked at a stop.
+pub fn handle_switch_to_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    std::thread::yield_now();
+    ctx.finish(1)
+}
+
+/// Handles `KERNEL32.dll!VirtualLock` — always succeeds.
+///
+/// `BOOL VirtualLock(LPVOID, SIZE_T)`: guest memory is host memory; WIE has no
+/// pageable working set to pin, so pinning is a no-op that already holds.
+pub fn handle_virtual_lock(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _address = engine.read_rcx()?;
+    let _size = engine.read_rdx()?;
+    ctx.finish(1)
+}
+
+/// Handles `KERNEL32.dll!VirtualUnlock` — the inverse no-op of
+/// [`handle_virtual_lock`]. FALSE would claim a page was never locked.
+pub fn handle_virtual_unlock(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_virtual_lock(ctx)
+}
+
+/// Handles `KERNEL32.dll!AreFileApisANSI` — TRUE, the ANSI file API set.
+///
+/// WIE's `...A` file callers are served from the same stubs as the `...W` ones
+/// (`SetFileApisToOEM`/`SetFileApisToANSI` are not modelled), which is the
+/// default ANSI state.
+pub fn handle_are_file_apis_ansi(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(1)
+}
+
+/// Handles `KERNEL32.dll!CheckRemoteDebuggerPresent` — FALSE, not debugged.
+///
+/// Both out-parameters matter: `*pbDebuggerPresent` is cleared, and the call
+/// succeeds, because `IsDebuggerPresent` already reports FALSE.
+pub fn handle_check_remote_debugger_present(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _process = engine.read_rcx()?;
+    let present_out_va = engine.read_rdx()?;
+    if present_out_va != 0 {
+        crate::guest_memory::write_u32(engine, present_out_va, 0)?;
+    }
+    ctx.finish(1)
+}
+
+/// Handles `KERNEL32.dll!RtlCaptureStackBackTrace`.
+///
+/// No frame is reported: WIE exposes no unwind to Win32, and the callers are
+/// diagnostic paths (`CaptureStackBackTrace`, WER, `dbghelp`) that a zero means
+/// "no trace" for. Reading return addresses off the raw stack instead would
+/// hand a logger a stack that never happened.
+pub fn handle_rtl_capture_stack_back_trace(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _frames_to_skip = engine.read_rcx()?;
+    let _frames_to_capture = engine.read_rdx()?;
+    let _back_trace = engine.read_r8()?;
+    let hash_va = engine.read_r9()?;
+    if hash_va != 0 {
+        crate::guest_memory::write_u32(engine, hash_va, 0)?;
+    }
+    ctx.finish(0)
+}
+
+/// Handles `KERNEL32.dll!GetPriorityClass` — `NORMAL_PRIORITY_CLASS`.
+///
+/// WIE does not schedule by priority (guest threads are cooperative), so the
+/// class it reports is the one it always runs at; `SetPriorityClass` accepts a
+/// request and keeps this answer.
+pub fn handle_get_priority_class(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _process = engine.read_rcx()?;
+    ret_u64(
+        engine,
+        u64::from(crate::kernel32::NORMAL_PRIORITY_CLASS),
+        "GetPriorityClass",
+    )
+}
+
+/// Handles `KERNEL32.dll!SetPriorityClass` — accept and report success.
+pub fn handle_set_priority_class(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _process = engine.read_rcx()?;
+    let _priority = engine.read_rdx()?;
+    ret_u64(engine, 1, "SetPriorityClass")
+}
+
+/// Handles `KERNEL32.dll!GetProcessHandleCount` — the handles WIE tracks for
+/// this process.
+///
+/// WIE's handle tables are the open kernel objects, open files and loaded
+/// modules; the sum is the honest count of what this process holds.
+pub fn handle_get_process_handle_count(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _process = engine.read_rcx()?;
+    let count_out_va = engine.read_rdx()?;
+    if count_out_va == 0 {
+        ctx.state.process.last_error = crate::kernel32::ERROR_INVALID_PARAMETER;
+        return ret_u64(engine, 0, "GetProcessHandleCount");
+    }
+    let count = ctx.state.kernel.sync.objects.len()
+        + ctx.state.file_io.open_files.len()
+        + ctx.state.module_state.loaded_modules.len();
+    crate::guest_memory::write_u32(
+        engine,
+        count_out_va,
+        u32::try_from(count).unwrap_or(u32::MAX),
+    )?;
+    ret_u64(engine, 1, "GetProcessHandleCount")
+}
+
+/// Largest mitigation-policy structure WIE will answer into.
+///
+/// The real structures are 4 bytes (`PROCESS_MITIGATION_*_POLICY`), and the
+/// largest (`PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY`) is 4 as well; the
+/// bound rejection is for a caller that passes a size no policy has.
+const MITIGATION_POLICY_MAX_SIZE: usize = 64;
+
+/// Handles `KERNEL32.dll!GetProcessMitigationPolicy`.
+///
+/// `BOOL GetProcessMitigationPolicy(HANDLE hProcess,
+/// PROCESS_MITIGATION_POLICY MitigationPolicy, PVOID lpBuffer,
+/// SIZE_T dwLength)`: WIE applies **no** mitigation policies (no DEP/ASLR/CFG
+/// emulation state, no dynamic-code restriction), so every policy's truthful
+/// answer is a zero-filled structure — "this policy is not enforced here" —
+/// rather than an `ERROR_INVALID_PARAMETER` a caller would read as "this policy
+/// does not exist". Chromium probes several of them at startup to decide
+/// whether it must arm its own mitigations, and an all-zero state is the answer
+/// that matches what WIE actually does.
+pub fn handle_get_process_mitigation_policy(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _process = engine.read_rcx()?;
+    let _policy = engine.read_rdx()?;
+    let buffer_va = engine.read_r8()?;
+    let length = engine.read_r9()?;
+    let Ok(length) = usize::try_from(length) else {
+        ctx.state.process.last_error = crate::kernel32::ERROR_INVALID_PARAMETER;
+        return ret_u64(engine, 0, "GetProcessMitigationPolicy");
+    };
+    if buffer_va == 0 || length == 0 || length > MITIGATION_POLICY_MAX_SIZE {
+        ctx.state.process.last_error = crate::kernel32::ERROR_INVALID_PARAMETER;
+        return ret_u64(engine, 0, "GetProcessMitigationPolicy");
+    }
+    engine.mem_write(buffer_va, &vec![0_u8; length])?;
+    ctx.state.process.last_error = 0;
+    ret_u64(engine, 1, "GetProcessMitigationPolicy")
+}
+
 /// Handles `KERNEL32.dll!IsDebuggerPresent` — return FALSE.
 pub fn handle_is_debugger_present(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(0)
@@ -496,10 +781,40 @@ pub fn handle_set_thread_error_mode(ctx: &mut HandlerContext<'_>) -> Result<WinA
     state.process.last_error = 0;
     ctx.finish(1)
 }
+/// Handles `KERNEL32.dll!RaiseException`.
+///
+/// An exception no frame handles takes Windows' default path: there is no
+/// debugger and no top-level filter (`SetUnhandledExceptionFilter` records
+/// none), so the process ends with the exception code as its exit code —
+/// Chromium's out-of-memory `RaiseException(0xE0000008, ...)` is one — instead
+/// of the session failing as an unsupported API.
 pub(crate) fn handle_raise_exception(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    crate::seh::dispatch_exception(engine, state)
+    let rcx = ctx.engine.read_rcx()?;
+    let result = crate::seh::dispatch_exception(&mut *ctx.engine, &mut *ctx.state);
+    let Err(error) = result else {
+        return result;
+    };
+    let Some(unhandled) = error.downcast_ref::<crate::seh::NoHandlerFound>() else {
+        return Err(error);
+    };
+    // `dwExceptionCode`, or the code at the head of the `EXCEPTION_RECORD` the
+    // internal throw stubs pass in its place.
+    let code = if rcx > u64::from(u32::MAX) {
+        crate::guest_memory::read_u32(&mut *ctx.engine, rcx).unwrap_or(0)
+    } else {
+        low_u32(rcx, "RaiseException")?
+    };
+    let frames: Vec<String> = crate::seh::guest_backtrace(&mut *ctx.engine, ctx.state, 16)
+        .iter()
+        .map(|(rip, _)| format!("{rip:#x}"))
+        .collect();
+    tracing::error!(
+        code = format_args!("{code:#x}"),
+        throw_rip = format_args!("{:#x}", unhandled.throw_rip),
+        backtrace = %frames.join(" <- "),
+        "unhandled exception: the process exits with its code"
+    );
+    crate::clr::bridge::exit_process(ctx, code)
 }
 /// Win64 `CONTEXT64` layout offsets written by `RtlCaptureContext` (winnt.h).
 const CONTEXT64_SIZE: usize = 0x200;
@@ -902,6 +1217,94 @@ pub fn handle_get_locale_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     ctx.finish(u64::try_from(copied.saturating_add(1)).unwrap_or(0))
 }
 
+/// Handles `KERNEL32.dll!GetLocaleInfoEx`.
+///
+/// `int GetLocaleInfoEx(LPCWSTR lpLocaleName, LCTYPE LCType, LPWSTR lpLCData,
+/// int cchData)` — reports `en-US` locale values (strings or 32-bit numbers
+/// when `LOCALE_RETURN_NUMBER` is set), supporting both size probes
+/// (`cchData == 0` / `lpLCData == NULL`) and `ERROR_INSUFFICIENT_BUFFER`.
+pub fn handle_get_locale_info_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const LOCALE_RETURN_NUMBER: u64 = 0x2000_0000;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let _locale_name = engine.read_rcx()?;
+    let lc_type_raw = engine.read_rdx()?;
+    let buffer_va = engine.read_r8()?;
+    let buffer_len = low_u32(engine.read_r9()?, "GetLocaleInfoEx buffer size")?;
+
+    let lc_type = lc_type_raw & 0xFFFF;
+    if (lc_type_raw & LOCALE_RETURN_NUMBER) != 0 {
+        // DWORD occupies 2 WCHARs (4 bytes).
+        if buffer_va == 0 || buffer_len == 0 {
+            return ctx.finish(2);
+        }
+        if buffer_len < 2 {
+            state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
+            return ctx.finish(0);
+        }
+        let num: u32 = match lc_type {
+            0x000B => 437,  // LOCALE_IDEFAULTCODEPAGE
+            0x000D => 1,    // LOCALE_IMEASURE (1 = US)
+            0x0011 => 2,    // LOCALE_IDIGITS
+            0x0012 => 1,    // LOCALE_ILZERO
+            0x0023 => 0,    // LOCALE_ITIME (0 = 12-hour)
+            0x1004 => 1252, // LOCALE_IDEFAULTANSICODEPAGE
+            0x100C => 6,    // LOCALE_IFIRSTDAYOFWEEK (Sunday)
+            _ => 0,
+        };
+        engine
+            .mem_write(buffer_va, &num.to_le_bytes())
+            .context("failed to write GetLocaleInfoEx number")?;
+        return ctx.finish(2);
+    }
+
+    let answer: &str = match lc_type {
+        0x0001 => "0409",               // LOCALE_ILANGUAGE
+        0x0002 | 0x005C => "en-US",     // LOCALE_SLOCALIZEDDISPLAYNAME / LOCALE_SNAME
+        0x000B => "437",                // LOCALE_IDEFAULTCODEPAGE
+        0x000D => "1",                  // LOCALE_IMEASURE
+        0x000E => ".",                  // LOCALE_SDECIMAL
+        0x000F => ",",                  // LOCALE_STHOUSAND
+        0x0010 => "3;0",                // LOCALE_SGROUPING
+        0x0011 => "2",                  // LOCALE_IDIGITS
+        0x0012 => "1",                  // LOCALE_ILZERO
+        0x0014 => "$",                  // LOCALE_SCURRENCY
+        0x001D => "/",                  // LOCALE_SDATE
+        0x001E => ":",                  // LOCALE_STIME
+        0x001F => "M/d/yyyy",           // LOCALE_SSHORTDATE
+        0x0020 => "dddd, MMMM d, yyyy", // LOCALE_SLONGDATE
+        0x0023 => "0",                  // LOCALE_ITIME
+        0x0028 => "AM",                 // LOCALE_S1159
+        0x0029 => "PM",                 // LOCALE_S2359
+        0x0059 => "en",                 // LOCALE_SISO639LANGNAME
+        0x005A => "US",                 // LOCALE_SISO3166CTRYNAME
+        0x0079 => "h:mm tt",            // LOCALE_SSHORTTIME
+        0x1003 => "h:mm:ss tt",         // LOCALE_STIMEFORMAT
+        0x1004 => "1252",               // LOCALE_IDEFAULTANSICODEPAGE
+        0x100C => "6",                  // LOCALE_IFIRSTDAYOFWEEK
+        _ => "",
+    };
+
+    let needed = answer.encode_utf16().count().saturating_add(1);
+    if buffer_va == 0 || buffer_len == 0 {
+        return ctx.finish(u64::try_from(needed).unwrap_or(0));
+    }
+    if usize::try_from(buffer_len).unwrap_or(0) < needed {
+        state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
+        return ctx.finish(0);
+    }
+    let copied = crate::guest_string::write_utf16_c_string(
+        engine,
+        buffer_va,
+        usize::try_from(buffer_len).unwrap_or(0),
+        answer,
+    )
+    .context("failed to write GetLocaleInfoEx buffer")?;
+    ctx.finish(u64::try_from(copied.saturating_add(1)).unwrap_or(0))
+}
+
 /// Handles `KERNEL32.dll!VerSetConditionMask`.
 ///
 /// Packs the 2-bit `VER_*` condition code into `ConditionMask` for every type
@@ -974,4 +1377,262 @@ pub fn handle_verify_version_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
         results.iter().all(|&r| r)
     };
     ctx.finish(u64::from(all_conditions_met))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{test_engine, test_environment, test_state};
+    use wie_cpu::CpuEngine;
+
+    /// `RtlCaptureStackBackTrace` reports no frames and leaves the hash at zero:
+    /// a caller that logs a trace gets an empty one instead of invented IPs.
+    #[test]
+    fn rtl_capture_stack_back_trace_reports_no_frames() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+
+        /// Top of the fixture stack, with a return address already in it.
+        const STACK_TOP: u64 = 0x100_FF00;
+        const BACK_TRACE: u64 = 0x2000;
+        const HASH: u64 = 0x2100;
+        engine
+            .mem_write(BACK_TRACE, &[0xaa_u8; 64])
+            .expect("seed back-trace buffer");
+        engine
+            .mem_write(HASH, &0xffff_ffff_u32.to_le_bytes())
+            .expect("seed hash");
+
+        engine.write_rcx(0).ok();
+        engine.write_rdx(8).ok();
+        engine.write_r8(BACK_TRACE).ok();
+        engine.write_r9(HASH).ok();
+        engine.write_rsp(STACK_TOP).ok();
+
+        let result = handle_rtl_capture_stack_back_trace(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlCaptureStackBackTrace handler");
+        assert_eq!(result.return_value, 0, "no frames captured");
+
+        let mut hash = [0_u8; 4];
+        engine.mem_read(HASH, &mut hash).expect("read hash");
+        assert_eq!(u32::from_le_bytes(hash), 0, "hash cleared");
+        let mut buffer = [0_u8; 8];
+        engine
+            .mem_read(BACK_TRACE, &mut buffer)
+            .expect("read back-trace buffer");
+        assert_eq!(buffer, [0xaa_u8; 8], "no frame pointers are written");
+    }
+
+    /// `PF_*` answers track the Haswell-class feature set `cpuid` advertises:
+    /// a TRUE for something the CPU lacks would let a guest take an
+    /// instruction path the engine cannot run, and a FALSE for SSE2 breaks
+    /// every CRT `memcpy` that dispatches on it.
+    #[test]
+    fn processor_features_track_the_cpuid_set() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let ask =
+            |engine: &mut wie_cpu::IcedCpu, state: &mut crate::WinApiState, feature: u32| -> u64 {
+                engine.write_rcx(u64::from(feature)).ok();
+                handle_is_processor_feature_present(&mut HandlerContext::new(
+                    engine,
+                    test_environment(),
+                    state,
+                ))
+                .expect("IsProcessorFeaturePresent")
+                .return_value
+            };
+
+        // Present on the emulated CPU.
+        for (feature, name) in [
+            (PF_COMPARE_EXCHANGE_DOUBLE, "CX8"),
+            (PF_MMX_INSTRUCTIONS_AVAILABLE, "MMX"),
+            (PF_XMMI_INSTRUCTIONS_AVAILABLE, "SSE"),
+            (PF_RDTSC_INSTRUCTION_AVAILABLE, "RDTSC"),
+            (PF_PAE_ENABLED, "PAE"),
+            (PF_XMMI64_INSTRUCTIONS_AVAILABLE, "SSE2"),
+            (PF_SSE_DAZ_MODE_AVAILABLE, "DAZ"),
+            (PF_NX_ENABLED, "NX"),
+            (PF_SSE3_INSTRUCTIONS_AVAILABLE, "SSE3"),
+            (PF_COMPARE_EXCHANGE128, "CX16"),
+            (PF_COMPARE64_EXCHANGE128, "CX16 x64"),
+            (PF_XSAVE_ENABLED, "XSAVE"),
+            (PF_FASTFAIL_AVAILABLE, "fastfail"),
+        ] {
+            assert_eq!(ask(&mut engine, &mut state, feature), 1, "PF {name}");
+        }
+
+        // Absent, each for a named reason rather than by omission.
+        for (feature, name) in [
+            (PF_3DNOW_INSTRUCTIONS_AVAILABLE, "3DNow!"),
+            (PF_FLOATING_POINT_PRECISION_ERRATA, "FDIV erratum"),
+            (PF_RDWRFSGSBASE_AVAILABLE, "FSGSBASE"),
+            // Not a feature id at all: an unknown number answers FALSE.
+            (0xffff, "unknown"),
+        ] {
+            assert_eq!(ask(&mut engine, &mut state, feature), 0, "PF {name}");
+        }
+    }
+
+    /// FLS is per thread: the same index resolves to each thread's own TEB
+    /// block, so a value one thread stores is invisible to the next. One
+    /// process-wide array would hand a worker the pointer another thread put
+    /// there — the shape of bug that shows up as a small integer inside a path
+    /// that dereferences it.
+    #[test]
+    fn fls_values_are_per_thread() {
+        use wie_cpu::guest_layout::{TEB_FLS_SLOTS_OFFSET, TEB_PAGE_SIZE};
+        const TEB_A: u64 = wie_cpu::GS_BASE;
+        const TEB_B: u64 = wie_cpu::GS_BASE + 0x8000;
+        const INDEX: u64 = 3;
+        const VALUE_A: u64 = 0xAAAA_0000;
+
+        let mut engine = test_engine();
+        let mut state = test_state();
+        for teb in [TEB_A, TEB_B] {
+            engine
+                .mem_map(teb, TEB_PAGE_SIZE, wie_cpu::RwxPerms::ALL)
+                .expect("map TEB");
+            engine
+                .mem_write(teb, &vec![0_u8; TEB_PAGE_SIZE])
+                .expect("zero TEB");
+        }
+
+        // Thread A stores into slot 3.
+        engine.set_gs_base(TEB_A);
+        engine.write_rcx(INDEX).ok();
+        engine.write_rdx(VALUE_A).ok();
+        let stored = handle_fls_set_value(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("FlsSetValue");
+        assert_eq!(stored.return_value, 1, "in-range index stores");
+
+        // Thread B sees its own (empty) slot, not A's value.
+        engine.set_gs_base(TEB_B);
+        engine.write_rcx(INDEX).ok();
+        let read_b = handle_fls_get_value(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("FlsGetValue on thread B");
+        assert_eq!(read_b.return_value, 0, "thread B's slot is still empty");
+
+        // A's value is intact, and lives at A's own TEB + index*8.
+        engine.set_gs_base(TEB_A);
+        engine.write_rcx(INDEX).ok();
+        let read_a = handle_fls_get_value(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("FlsGetValue on thread A");
+        assert_eq!(read_a.return_value, VALUE_A);
+        let mut slot = [0_u8; 8];
+        engine
+            .mem_read(TEB_A + TEB_FLS_SLOTS_OFFSET + INDEX * 8, &mut slot)
+            .expect("read thread A's slot");
+        assert_eq!(u64::from_le_bytes(slot), VALUE_A);
+
+        // Out of range: NULL and FALSE, as Windows documents.
+        engine
+            .write_rcx(wie_cpu::guest_layout::TEB_FLS_SLOT_COUNT)
+            .ok();
+        let out_of_range = handle_fls_get_value(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("FlsGetValue out of range");
+        assert_eq!(out_of_range.return_value, 0);
+        engine
+            .write_rcx(wie_cpu::guest_layout::TEB_FLS_SLOT_COUNT)
+            .ok();
+        engine.write_rdx(VALUE_A).ok();
+        let out_of_range_set = handle_fls_set_value(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("FlsSetValue out of range");
+        assert_eq!(out_of_range_set.return_value, 0);
+    }
+
+    #[test]
+    fn get_locale_info_ex_handles_strings_numbers_and_buffer_sizing() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        const BUF: u64 = 0x3000;
+        const LOCALE_RETURN_NUMBER: u64 = 0x2000_0000;
+        const LOCALE_SNAME: u64 = 0x005C;
+        const LOCALE_IDEFAULTANSICODEPAGE: u64 = 0x1004;
+
+        let call = |engine: &mut wie_cpu::IcedCpu,
+                    state: &mut crate::WinApiState,
+                    lc_type: u64,
+                    buf: u64,
+                    len: u64|
+         -> u64 {
+            engine.write_rcx(0).ok();
+            engine.write_rdx(lc_type).ok();
+            engine.write_r8(buf).ok();
+            engine.write_r9(len).ok();
+            handle_get_locale_info_ex(&mut HandlerContext::new(engine, test_environment(), state))
+                .expect("GetLocaleInfoEx")
+                .return_value
+        };
+
+        // Size probe for "en-US" (5 chars + NUL).
+        assert_eq!(call(&mut engine, &mut state, LOCALE_SNAME, 0, 0), 6);
+
+        // Short buffer returns 0 and sets ERROR_INSUFFICIENT_BUFFER (122).
+        state.process.last_error = 0;
+        assert_eq!(call(&mut engine, &mut state, LOCALE_SNAME, BUF, 4), 0);
+        assert_eq!(state.process.last_error, 122);
+
+        // Full string write returns WCHAR count including NUL.
+        assert_eq!(call(&mut engine, &mut state, LOCALE_SNAME, BUF, 16), 6);
+        let mut raw = [0_u8; 12];
+        engine.mem_read(BUF, &mut raw).expect("read locale string");
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        assert_eq!(
+            units,
+            vec![
+                b'e' as u16,
+                b'n' as u16,
+                b'-' as u16,
+                b'U' as u16,
+                b'S' as u16,
+                0
+            ]
+        );
+
+        // LOCALE_RETURN_NUMBER writes a DWORD (2 WCHARs).
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+                BUF,
+                2,
+            ),
+            2
+        );
+        let mut cp = [0_u8; 4];
+        engine.mem_read(BUF, &mut cp).expect("read codepage");
+        assert_eq!(u32::from_le_bytes(cp), 1252);
+    }
 }

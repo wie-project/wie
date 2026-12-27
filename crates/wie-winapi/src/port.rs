@@ -110,7 +110,7 @@ pub use crate::dispatch_table::{
     DllLoadPolicy, WINAPI_ID_COUNT, WinApiId, WinApiTraits, builtin_export_library,
     dispatch_winapi, dispatch_winapi_id, dll_load_policy, is_hybrid_user_mode_library,
     is_winapi_implemented, is_winapi_library, parse_dll_overrides, prefers_native_dll,
-    resolve_winapi_id, winapi_id_export,
+    resolve_ordinal_export, resolve_winapi_id, winapi_id_export,
 };
 pub use crate::dynamic_apis::PREPLANTED_SOFT_APIS;
 // Guest-DLL host-export counters, rendered as `WIE_RUNTIME_PROFILE` report
@@ -276,7 +276,9 @@ pub use crate::kernel32::{
     mount_host_file, open_guest_path, resolve_cs_queue, resolve_wait_target,
 };
 pub use crate::pthread::take_park;
+pub use crate::seh::guest_backtrace;
 pub use crate::seh::{continue_pending, dispatch_hardware_fault};
+pub use crate::sync_obj::CvWaitQueue;
 pub use crate::vfs::{
     GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, guest_dll_cache_dir,
     guest_dll_override, guest_dll_url, managed_guest_dll, store_guest_dll,
@@ -355,6 +357,16 @@ impl<'a> Scheduler<'a> {
     /// Deliver a shutdown token to every inbox-parked thread.
     pub fn broadcast_shutdown(&self) {
         self.inner.broadcast_shutdown();
+    }
+
+    /// Get or create the CV wait queue for a guest `CONDITION_VARIABLE*` VA.
+    pub fn cv_queue(&mut self, cv_va: u64) -> std::sync::Arc<CvWaitQueue> {
+        self.inner.cv_queue(cv_va)
+    }
+
+    /// Record whether a parked CV wait timed out before handler re-entry.
+    pub fn finish_cv_park(&mut self, tid: u32, woken: bool) {
+        self.inner.finish_cv_park(tid, woken);
     }
 
     /// Take the pending `WaitForMultipleObjects` request for `tid`.

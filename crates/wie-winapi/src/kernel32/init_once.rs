@@ -152,3 +152,189 @@ pub fn complete_init_once(
 
     Ok(1)
 }
+
+/// Handles `KERNEL32.dll!InitOnceBeginInitialize`.
+///
+/// `BOOL InitOnceBeginInitialize(PINIT_ONCE InitOnce, DWORD Flags, PBOOL Pending,
+/// PVOID *Context)` — the split form of [`handle_init_once_execute_once`], used
+/// where the initializer cannot be expressed as one callback (Chromium's
+/// `OnceCallback`s). The word is the same `INIT_ONCE` encoding, so the two
+/// entry points observe each other's state.
+///
+/// * Already complete: `*Pending = FALSE`, `*Context` = the stored context,
+///   `TRUE`.
+/// * Uninitialized: the word is claimed in progress, `*Pending = TRUE`,
+///   `*Context = 0`, `TRUE` — the caller initializes and finishes with
+///   [`handle_init_once_complete`].
+/// * Another caller is mid-initialization: `FALSE`, matching the in-progress
+///   answer `InitOnceExecuteOnce` gives (WIE has no park for this primitive, so
+///   it reports the failure instead of blocking until it becomes one).
+pub(crate) fn handle_init_once_begin_initialize(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let init_once_va = engine
+        .read_rcx()
+        .context("failed to read RCX for InitOnceBeginInitialize")?;
+    let _flags = engine
+        .read_rdx()
+        .context("failed to read RDX for InitOnceBeginInitialize")?;
+    let pending_out_va = engine
+        .read_r8()
+        .context("failed to read R8 for InitOnceBeginInitialize")?;
+    let context_out_va = engine
+        .read_r9()
+        .context("failed to read R9 for InitOnceBeginInitialize")?;
+
+    if init_once_va == 0 {
+        return ctx.finish(0);
+    }
+
+    let word = read_u64(engine, init_once_va).context("failed to read the INIT_ONCE word")?;
+    let state = word & INIT_ONCE_STATE_MASK;
+    let store_context = |engine: &mut dyn wie_cpu::CpuEngine, value: u64| -> Result<()> {
+        if context_out_va != 0 {
+            write_guest_u64(engine, context_out_va, value)
+                .context("failed to write the INIT_ONCE context")?;
+        }
+        Ok(())
+    };
+
+    if state == INIT_ONCE_COMPLETE {
+        store_context(engine, word & !INIT_ONCE_STATE_MASK)?;
+        if pending_out_va != 0 {
+            write_guest_u64(engine, pending_out_va, 0)
+                .context("failed to clear the INIT_ONCE pending flag")?;
+        }
+        return ctx.finish(1);
+    }
+
+    // `Flags` (`INIT_ONCE_ASYNC`, `INIT_ONCE_CHECK_ONLY`) only changes whether a
+    // caller may be told "pending" or is made to wait for completion; WIE never
+    // blocks on this primitive, so both values take the same path.
+    if state == INIT_ONCE_IN_PROGRESS {
+        return ctx.finish(0);
+    }
+
+    write_guest_u64(engine, init_once_va, INIT_ONCE_IN_PROGRESS)
+        .context("failed to claim the INIT_ONCE word")?;
+    store_context(engine, 0)?;
+    if pending_out_va != 0 {
+        write_guest_u64(engine, pending_out_va, 1)
+            .context("failed to set the INIT_ONCE pending flag")?;
+    }
+    ctx.finish(1)
+}
+
+/// Handles `KERNEL32.dll!InitOnceComplete`.
+///
+/// `BOOL InitOnceComplete(PINIT_ONCE InitOnce, DWORD Flags, PVOID Context)` —
+/// publish the context a successful [`handle_init_once_begin_initialize`] left
+/// pending and mark the word complete, which makes every later
+/// `InitOnceExecuteOnce` / `BeginInitialize` hand back the same context.
+pub(crate) fn handle_init_once_complete(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let init_once_va = engine
+        .read_rcx()
+        .context("failed to read RCX for InitOnceComplete")?;
+    let _flags = engine
+        .read_rdx()
+        .context("failed to read RDX for InitOnceComplete")?;
+    let context = engine
+        .read_r8()
+        .context("failed to read R8 for InitOnceComplete")?;
+
+    if init_once_va == 0 {
+        return ctx.finish(0);
+    }
+    write_guest_u64(
+        engine,
+        init_once_va,
+        (context & !INIT_ONCE_STATE_MASK) | INIT_ONCE_COMPLETE,
+    )
+    .context("failed to store the completed INIT_ONCE")?;
+    ctx.finish(1)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use wie_cpu::CpuEngine;
+
+    /// Guest address of the 8-byte `INIT_ONCE` word and of its `Pending` /
+    /// `Context` out-slots.
+    const WORD_VA: u64 = 0x3000;
+    const PENDING_VA: u64 = 0x3020;
+    const CONTEXT_VA: u64 = 0x3028;
+
+    fn read(engine: &mut wie_cpu::IcedCpu, va: u64) -> u64 {
+        let mut bytes = [0_u8; 8];
+        engine.mem_read(va, &mut bytes).expect("read word");
+        u64::from_le_bytes(bytes)
+    }
+
+    /// `InitOnceBeginInitialize` → `InitOnceComplete` → a second begin: the
+    /// first caller is told it must initialize, the next one is handed the
+    /// context without initializing again.
+    #[test]
+    fn begin_then_complete_publishes_the_context_once() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+
+        // First begin: pending, no context yet.
+        engine.write_rcx(WORD_VA).ok();
+        engine.write_rdx(0).ok();
+        engine.write_r8(PENDING_VA).ok();
+        engine.write_r9(CONTEXT_VA).ok();
+        let first = handle_init_once_begin_initialize(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("InitOnceBeginInitialize");
+        assert_eq!(first.return_value, 1);
+        assert_eq!(read(&mut engine, PENDING_VA), 1, "the caller initializes");
+        assert_eq!(read(&mut engine, WORD_VA), INIT_ONCE_IN_PROGRESS);
+
+        // A second begin while in progress reports failure instead of blocking.
+        let concurrent = handle_init_once_begin_initialize(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("concurrent InitOnceBeginInitialize");
+        assert_eq!(concurrent.return_value, 0);
+
+        // Complete with a context; the word carries it above the state bits.
+        engine.write_rcx(WORD_VA).ok();
+        engine.write_rdx(0).ok();
+        engine.write_r8(0x1234_5670).ok();
+        let complete = handle_init_once_complete(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("InitOnceComplete");
+        assert_eq!(complete.return_value, 1);
+        assert_eq!(read(&mut engine, WORD_VA), 0x1234_5672);
+
+        // Third begin: complete, context handed back, not pending.
+        engine.write_rcx(WORD_VA).ok();
+        engine.write_rdx(0).ok();
+        engine.write_r8(PENDING_VA).ok();
+        engine.write_r9(CONTEXT_VA).ok();
+        let after = handle_init_once_begin_initialize(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("completed InitOnceBeginInitialize");
+        assert_eq!(after.return_value, 1);
+        assert_eq!(read(&mut engine, PENDING_VA), 0, "already initialized");
+        assert_eq!(read(&mut engine, CONTEXT_VA), 0x1234_5670);
+    }
+}

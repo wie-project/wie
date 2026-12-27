@@ -1,13 +1,17 @@
 //! CLI command implementations.
 
-mod bottle;
+mod apps;
 mod dlls;
 mod inspect;
 mod run;
 mod trace;
 mod util;
 
-pub use bottle::{bottle, resolve_bottle_exe, resolve_bottle_root};
+pub use apps::{
+    InstalledApp, ResolvedTarget, apps_command, default_bottle_root, drive_c_dir, ensure_bottle,
+    install_command, install_into, is_gui_subsystem_pe, list_installed_apps, resolve_run_target,
+    uninstall_command, uninstall_from,
+};
 pub use dlls::{
     ensure_for_exe as ensure_guest_dlls, fetch_command as dlls_fetch, list_command as dlls_list,
 };

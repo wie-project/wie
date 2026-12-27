@@ -84,8 +84,6 @@ pub struct HeapState {
     pub next_fls_index: u32,
     /// Fake `FLS` slots.
     pub fls_slots: Vec<FlsSlot>,
-    /// Guest VA of the FLS value table (u64 slots), 0 if not installed.
-    pub guest_fls_table_va: u64,
 }
 
 /// File I/O, VFS, and console stdin state.
@@ -199,6 +197,13 @@ pub struct ModuleState {
     pub(crate) host_exports: ahash::HashMap<String, crate::host_exports::HostExportSite>,
     /// Notifications, dependencies and unloading of the loaded modules.
     pub(crate) lifecycle: crate::dll_lifecycle::DllLifecycle,
+    /// Loader-provided static TLS: the process TLS index of every image with a
+    /// `IMAGE_DIRECTORY_ENTRY_TLS`, and one data block per thread per image.
+    ///
+    /// Beside `loaded_modules` because it is the same loader state: a newly
+    /// loaded image must reach every existing thread, and every new thread must
+    /// reach every loaded image (`gs:[0x58]` decode — see [`crate::tls`]).
+    pub tls: crate::tls::TlsRegistry,
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +214,10 @@ pub struct ProcessState {
     pub main_module_file_name: String,
     pub main_module_path: String,
     pub main_module_host_dir: Option<std::path::PathBuf>,
+    /// The main module's manifest depends on Common Controls 6, so
+    /// `comctl32.dll` resolves to the side-by-side copy (see
+    /// [`crate::dll_loader::resolve_process_dll_path`]).
+    pub common_controls_v6: bool,
     pub error_mode: u32,
     pub suspended_threads: HashMap<u32, u32>,
     /// Win32 process environment, as `(name, value)` in insertion order.
@@ -322,6 +331,12 @@ pub struct OpenGuestFile {
     /// closes (Microsoft Learn). Set by `CreateFileA/W`, honoured by every
     /// close path — the CRT's `tmpfile()` leaks a temp file per call without it.
     pub delete_on_close: bool,
+
+    /// The `NUL` device rather than a file: writes are discarded and the size
+    /// stays zero, but the handle otherwise behaves like any other
+    /// (`ReadFile` at EOF, seekable, closeable). Electron's Node bootstrap
+    /// redirects node's stdio here and refuses to start without it.
+    pub null_device: bool,
 }
 
 impl OpenGuestFile {
@@ -336,6 +351,24 @@ impl OpenGuestFile {
                 .map_or(0, |p| vfs::host_file_len(p).unwrap_or(0))
         } else {
             u64::try_from(self.bytes.len()).unwrap_or(0)
+        }
+    }
+
+    /// Whether the handle names a directory (opened with
+    /// `FILE_FLAG_BACKUP_SEMANTICS` or as a watch anchor), which `stat`-style
+    /// queries must report as one.
+    #[must_use]
+    pub fn is_directory(&self) -> bool {
+        self.host_path.as_ref().is_some_and(|p| p.is_dir())
+    }
+
+    /// `FILE_ATTRIBUTE_*` for the handle, as the handle queries report it.
+    #[must_use]
+    pub fn attributes(&self) -> u32 {
+        if self.is_directory() {
+            vfs::FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            vfs::FILE_ATTRIBUTE_ARCHIVE
         }
     }
 }
@@ -379,12 +412,14 @@ pub struct RegistryKey {
     pub subkey: String,
 }
 
-/// Fake `FLS` slot.
+/// One allocated `FLS` index.
+///
+/// Only the *index space* is process-wide. The values are per-thread guest
+/// memory ([`wie_cpu::guest_layout::TEB_FLS_SLOTS_OFFSET`]), so nothing about a
+/// slot's contents belongs here: a thread reads and writes its own block, and
+/// one thread cannot observe another's value.
 #[derive(Debug, Clone)]
 pub struct FlsSlot {
     /// Slot index.
     pub index: u32,
-
-    /// Slot value.
-    pub value: u64,
 }

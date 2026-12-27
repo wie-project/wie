@@ -189,8 +189,9 @@ fn hstring_create_read_duplicate_and_compare() {
     );
     assert_eq!(length, 5);
 
-    // WindowsGetStringRawBuffer(HSTRING, &len) returns the handle itself, which
-    // is the documented "the buffer starts here" contract.
+    // WindowsGetStringRawBuffer(HSTRING, &len) returns the character pointer the
+    // header holds — an owned string keeps its units after the 24-byte header,
+    // so the buffer is the handle plus that header, never the handle itself.
     let raw = call(
         &mut engine,
         &mut state,
@@ -198,7 +199,10 @@ fn hstring_create_read_duplicate_and_compare() {
         "WindowsGetStringRawBuffer",
         &[value, BUF + 0x48],
     );
-    assert_eq!(raw, value, "the handle is the buffer address");
+    assert_eq!(raw, value + 24, "the buffer sits past the handle's header");
+    let mut units = [0_u8; 10];
+    engine.mem_read(raw, &mut units).expect("read raw buffer");
+    assert_eq!(&units, b"h\0e\0l\0l\0o\0", "the buffer holds the units");
     assert_eq!(read_u32_at(&mut engine, BUF + 0x48), 5);
 
     // WindowsDuplicateString(HSTRING, &copy) copies.
@@ -265,6 +269,100 @@ fn hstring_create_read_duplicate_and_compare() {
             &[0]
         ),
         0
+    );
+}
+
+/// `UISettings` answers three interface shapes, and only the shape a caller
+/// asked for owns the slot numbers: `IUISettings` spends slot 6 on
+/// `get_HandPreference`, while `IUISettings2`/`IUISettings3` put
+/// `TextScaleFactor`/`GetColorValue` there. `QueryInterface` therefore hands
+/// out a sibling object, and a method call on that sibling must reach its own
+/// dispatcher instead of stopping at `E_NOINTERFACE`.
+#[test]
+fn ui_settings_sibling_shapes_answer_their_own_methods() {
+    let (mut engine, mut state) = setup();
+    let class = hstr(
+        &mut engine,
+        &mut state,
+        "Windows.UI.ViewManagement.UISettings",
+    );
+    assert_eq!(
+        call(
+            &mut engine,
+            &mut state,
+            "combase.dll",
+            "RoActivateInstance",
+            &[class, BUF + 0x320]
+        ),
+        0
+    );
+    let instance = read_u64_at(&mut engine, BUF + 0x320);
+    assert_ne!(instance, 0, "UISettings activates");
+
+    // IUISettings3: slot 6 is `GetColorValue(UIColorType, Color *)`, so the
+    // colour type comes second and the out-parameter third.
+    engine
+        .mem_write(BUF + 0x340, &super::IID_IUISETTINGS3)
+        .expect("write qi iid");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_UI_SETTINGS,
+            0,
+            &[instance, BUF + 0x340, BUF + 0x350]
+        ),
+        0
+    );
+    let colors = read_u64_at(&mut engine, BUF + 0x350);
+    assert_ne!(colors, instance, "IUISettings3 is a second shape");
+    // `UIColorType::Accent` is 5; the colour is { A, R, G, B } =
+    // { 0xff, 0x00, 0x78, 0xd7 }, so the word is not zero.
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_UI_SETTINGS3,
+            6,
+            &[colors, 5, BUF + 0x360]
+        ),
+        0,
+        "IUISettings3 slot 6 dispatches"
+    );
+    assert_ne!(read_u32_at(&mut engine, BUF + 0x360), 0, "an accent colour");
+
+    // IUISettings2: slot 6 is `get_TextScaleFactor(double *)` — no color type,
+    // so the same sibling slot means a different method with a different arity.
+    engine
+        .mem_write(BUF + 0x340, &super::IID_IUISETTINGS2)
+        .expect("write qi iid");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_UI_SETTINGS,
+            0,
+            &[instance, BUF + 0x340, BUF + 0x350]
+        ),
+        0
+    );
+    let scale = read_u64_at(&mut engine, BUF + 0x350);
+    assert_ne!(scale, instance, "IUISettings2 is a second shape");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_UI_SETTINGS2,
+            6,
+            &[scale, BUF + 0x368]
+        ),
+        0,
+        "IUISettings2 slot 6 dispatches"
+    );
+    assert_eq!(
+        f64::from_bits(read_u64_at(&mut engine, BUF + 0x368)),
+        1.0,
+        "a 100% text scale factor"
     );
 }
 

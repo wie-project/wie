@@ -342,6 +342,33 @@ fn srw_owner(engine: &mut dyn wie_cpu::CpuEngine, lock_va: u64) -> Result<u64> {
     read_u64(engine, lock_va).context("failed to read SRWLOCK owner")
 }
 
+/// Low bit of the owner word: set while the lock is held *shared*.
+///
+/// One word carries both shapes because a guest may take either on the same
+/// lock: an exclusive owner is its TID (always even — WIE's TIDs start at
+/// `0x5678` and step by one, so an odd TID never occurs), and a shared hold is
+/// `1 | readers << 1`. A reader count of zero therefore cannot be mistaken for
+/// a TID and vice versa.
+const SRW_SHARED_BIT: u64 = 1;
+
+/// Handles `KERNEL32.dll!InitializeSRWLock` — put the lock in its unlocked
+/// state.
+///
+/// `void InitializeSRWLock(PSRWLOCK SRWLock)`; `SRWLOCK_INIT` is an all-zero
+/// word, so the unlocked state is a zero word and the zeroing here only matters
+/// for a guest that re-initializes a lock it already used.
+pub fn handle_initialize_srw_lock(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let lock_va = engine
+        .read_rcx()
+        .context("failed to read RCX for InitializeSRWLock")?;
+    if lock_va != 0 {
+        write_guest_u64(engine, lock_va, 0).context("failed to zero the SRWLOCK word")?;
+    }
+    // void return; RAX is unused but cleared for determinism.
+    ctx.finish(0)
+}
+
 /// Take `lock_va` for `owner_id`, reporting whether it is now held by the
 /// caller.
 ///
@@ -392,6 +419,67 @@ fn srw_try_acquire(
         return Ok(true);
     }
     Ok(current == owner_id)
+}
+
+/// Take `lock_va` *shared*: any number of readers hold it at once, and an
+/// exclusive owner — or a waiter — is why a reader can fail to get in.
+///
+/// `Ok(true)` when the caller now holds the lock shared. A lock held exclusively
+/// by the caller itself is reported as acquired (same non-recursive tolerance as
+/// [`srw_try_acquire`]), so a guest that mixes the two on one lock cannot
+/// deadlock against itself.
+fn srw_try_acquire_shared(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    lock_va: u64,
+    owner_id: u64,
+) -> Result<bool> {
+    if lock_va == 0 {
+        return Ok(true);
+    }
+    let current = srw_owner(engine, lock_va)?;
+    if current & SRW_SHARED_BIT == 0 {
+        // Free, or an exclusive holder. Only the caller's own exclusive hold
+        // counts as acquired.
+        if current == 0 {
+            write_guest_u64(engine, lock_va, SRW_SHARED_BIT | (1_u64 << 1))?;
+            return Ok(true);
+        }
+        return Ok(current == owner_id);
+    }
+    let readers = current >> 1;
+    let next = readers.saturating_add(1);
+    write_guest_u64(engine, lock_va, SRW_SHARED_BIT | (next << 1))?;
+    Ok(true)
+}
+
+/// Drop a shared hold; the word goes free when the last reader leaves.
+///
+/// `true` when the word went free (the caller then wakes one parking waiter).
+fn srw_release_shared(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    lock_va: u64,
+    owner_id: u64,
+) -> Result<bool> {
+    if lock_va == 0 {
+        return Ok(false);
+    }
+    let current = srw_owner(engine, lock_va);
+    let Ok(current) = current else {
+        return Ok(false);
+    };
+    // An exclusive hold is not a shared hold: releasing shares from a thread
+    // that owns it exclusively is a guest bug, and silently unlocking would
+    // break the mutual exclusion.
+    if current & SRW_SHARED_BIT == 0 {
+        return Ok(current == owner_id);
+    }
+    let readers = current >> 1;
+    if readers <= 1 {
+        write_guest_u64(engine, lock_va, 0)?;
+        return Ok(true);
+    }
+    write_guest_u64(engine, lock_va, SRW_SHARED_BIT | ((readers - 1) << 1))?;
+    Ok(false)
 }
 
 /// Release `lock_va` if `owner_id` holds it; `true` when the word went free.
@@ -466,12 +554,76 @@ pub fn handle_release_srw_lock_exclusive(
     ctx.finish(0)
 }
 
+/// Handles `KERNEL32.dll!AcquireSRWLockShared` — the reader side of the same
+/// lock, parked on the same address queue when an exclusive holder owns it.
+pub fn handle_acquire_srw_lock_shared(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &*ctx.state;
+    let lock_va = engine
+        .read_rcx()
+        .context("failed to read RCX for AcquireSRWLockShared")?;
+    let owner_id = u64::from(state.kernel.threads.current_tid());
+
+    if srw_try_acquire_shared(engine, lock_va, owner_id)? {
+        return ctx.finish(0);
+    }
+    Err(crate::WinApiControlSignal::HostPark {
+        reason: crate::HostParkReason::CriticalSection { cs: lock_va },
+    }
+    .into())
+}
+
+/// Handles `KERNEL32.dll!TryAcquireSRWLockShared` — 1 when the lock was taken
+/// shared, 0 when an exclusive holder blocks it. Never parks.
+pub fn handle_try_acquire_srw_lock_shared(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &*ctx.state;
+    let lock_va = engine
+        .read_rcx()
+        .context("failed to read RCX for TryAcquireSRWLockShared")?;
+    let owner_id = u64::from(state.kernel.threads.current_tid());
+    let acquired = srw_try_acquire_shared(engine, lock_va, owner_id)?;
+    ctx.finish(u64::from(acquired))
+}
+
+/// Handles `KERNEL32.dll!ReleaseSRWLockShared` — drop one reader, wake a
+/// waiter when the last one leaves.
+pub fn handle_release_srw_lock_shared(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let lock_va = engine
+        .read_rcx()
+        .context("failed to read RCX for ReleaseSRWLockShared")?;
+    let owner_id = u64::from(state.kernel.threads.current_tid());
+
+    if srw_release_shared(engine, lock_va, owner_id)?
+        && let Some(waiters) = state.kernel.sync.cs_waiters.get(&lock_va)
+    {
+        waiters.notify_one();
+    }
+    ctx.finish(0)
+}
+
 // ── Condition variables ─────────────────────────────────────────────────────
 //
-// A guest `CONDITION_VARIABLE` is one pointer-sized word that WIE never sets:
-// with no guest thread able to sleep indefinitely, a wait returns immediately.
-// The word is still zeroed on initialize, because a guest that reuses a stack
-// slot without initializing would otherwise see whatever was there.
+// Real blocking Windows condition variables backed by `SyncState::cv_waiters`
+// (`CvWaitQueue`) and two-phase re-entry through `SyncState::cv_pending`:
+//   1. First entry: atomically release the guest CS/SRW lock (waking any lock
+//      waiter), register on `CvWaitQueue` (sampling its broadcast generation),
+//      stash `PendingCvWait` for this TID, and return
+//      `HostParkReason::ConditionVariable`.
+//   2. Re-entry after park: re-acquire the guest CS/SRW lock (parking on
+//      `HostParkReason::CriticalSection` if contended), pop `PendingCvWait`,
+//      and return `TRUE` (1) if woken or `FALSE` (0) + `ERROR_TIMEOUT` (1460)
+//      on timeout.
+
+/// Win32 `ERROR_TIMEOUT` (1460) — returned via `GetLastError` when
+/// `SleepConditionVariableCS/SRW` times out.
+const ERROR_TIMEOUT: u32 = 1460;
+/// `SleepConditionVariableSRW` flag: the SRW lock is held in shared mode.
+const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 1;
 
 /// Handles `KERNEL32.dll!InitializeConditionVariable` — zero the word.
 pub fn handle_initialize_condition_variable(
@@ -489,79 +641,220 @@ pub fn handle_initialize_condition_variable(
     ctx.finish(0)
 }
 
-/// Handles `KERNEL32.dll!WakeAllConditionVariable`.
-///
-/// Nothing waits: [`handle_sleep_condition_variable_cs`] returns immediately, so
-/// there is no sleeper to wake. A caller that signals in a loop still makes
-/// progress, because each of its own waits returns success.
+/// Handles `KERNEL32.dll!WakeAllConditionVariable` — wakes all threads parked
+/// on this `CONDITION_VARIABLE*`.
 pub fn handle_wake_all_condition_variable(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let _variable = ctx
+    let variable_va = ctx
         .engine
         .read_rcx()
         .context("failed to read RCX for WakeAllConditionVariable")?;
+    if let Some(queue) = ctx.state.kernel.sync.cv_waiters.get(&variable_va) {
+        queue.wake_all();
+    }
     ctx.finish(0)
 }
 
-/// Handles `KERNEL32.dll!WakeConditionVariable`.
-///
-/// Wakes one sleeper in the Windows contract; there is none, for the reason
-/// [`handle_wake_all_condition_variable`] gives, so the single-wake spelling is
-/// the same no-op.
+/// Handles `KERNEL32.dll!WakeConditionVariable` — wakes one thread parked on
+/// this `CONDITION_VARIABLE*`.
 pub fn handle_wake_condition_variable(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _variable = ctx
+    let variable_va = ctx
         .engine
         .read_rcx()
         .context("failed to read RCX for WakeConditionVariable")?;
+    if let Some(queue) = ctx.state.kernel.sync.cv_waiters.get(&variable_va) {
+        queue.wake_one();
+    }
     ctx.finish(0)
 }
 
+/// Complete Phase 2 of a `SleepConditionVariable*` wait: re-acquire the lock
+/// (parking on `HostParkReason::CriticalSection` if contended) and return
+/// `TRUE` (1) if woken or `FALSE` (0) + `ERROR_TIMEOUT` if timed out.
+fn finish_cv_reentry(
+    ctx: &mut HandlerContext<'_>,
+    tid: u32,
+    pending: crate::sync_obj::PendingCvWait,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let owner_id = u64::from(tid);
+    let acquired = match pending.lock {
+        crate::sync_obj::CvLockKind::CriticalSection { cs, recursion } => {
+            if cs == 0 {
+                true
+            } else {
+                match try_enter_critical_section_guest(engine, cs, tid)? {
+                    EnterCsResult::Acquired => {
+                        for _ in 1..recursion {
+                            let _ = try_enter_critical_section_guest(engine, cs, tid)?;
+                        }
+                        true
+                    }
+                    EnterCsResult::NeedPark => false,
+                }
+            }
+        }
+        crate::sync_obj::CvLockKind::SrwExclusive { lock } => {
+            lock == 0 || srw_try_acquire(engine, lock, owner_id)?
+        }
+        crate::sync_obj::CvLockKind::SrwShared { lock } => {
+            lock == 0 || srw_try_acquire_shared(engine, lock, owner_id)?
+        }
+    };
+    if !acquired {
+        let lock_va = match pending.lock {
+            crate::sync_obj::CvLockKind::CriticalSection { cs, .. } => cs,
+            crate::sync_obj::CvLockKind::SrwExclusive { lock }
+            | crate::sync_obj::CvLockKind::SrwShared { lock } => lock,
+        };
+        return Err(crate::WinApiControlSignal::HostPark {
+            reason: crate::HostParkReason::CriticalSection { cs: lock_va },
+        }
+        .into());
+    }
+    state.kernel.sync.cv_pending.remove(&tid);
+    if pending.timed_out {
+        state.process.last_error = ERROR_TIMEOUT;
+        ctx.finish(0)
+    } else {
+        ctx.finish(1)
+    }
+}
+
 /// Handles `KERNEL32.dll!SleepConditionVariableCS`.
-///
-/// The wait is the zero-length one: `WAIT_OBJECT_0`, the code for "woken by a
-/// signal", which every documented caller loops on by re-testing its predicate.
-/// The critical section is therefore never released and re-acquired around the
-/// call — only a thread that actually blocks needs it released.
 pub fn handle_sleep_condition_variable_cs(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
+    let tid = ctx.state.kernel.threads.current_tid();
+    if let Some(pending) = ctx.state.kernel.sync.cv_pending.get(&tid).copied() {
+        return finish_cv_reentry(ctx, tid, pending);
+    }
+
     let engine = &mut *ctx.engine;
-    let _variable = engine
+    let state = &mut *ctx.state;
+    let variable_va = engine
         .read_rcx()
         .context("failed to read RCX for SleepConditionVariableCS")?;
-    let _critical_section = engine
+    let cs = engine
         .read_rdx()
         .context("failed to read RDX for SleepConditionVariableCS")?;
-    let _timeout_ms = engine
-        .read_r8()
-        .context("failed to read R8 for SleepConditionVariableCS")?;
-    ctx.finish(u64::from(crate::WAIT_OBJECT_0))
+    let timeout_ms = low_u32(
+        engine
+            .read_r8()
+            .context("failed to read R8 for SleepConditionVariableCS")?,
+        "SleepConditionVariableCS timeout",
+    )?;
+
+    if timeout_ms == 0 {
+        state.process.last_error = ERROR_TIMEOUT;
+        return ctx.finish(0);
+    }
+
+    // Release the critical section completely (recording its recursion depth)
+    // and wake any thread waiting to enter it.
+    let mut recursion = 0_u32;
+    if cs != 0 {
+        loop {
+            recursion = recursion.saturating_add(1);
+            if leave_critical_section_guest(engine, cs, tid)? || recursion >= 64 {
+                break;
+            }
+        }
+        if let Some(waiters) = state.kernel.sync.cs_waiters.get(&cs) {
+            waiters.notify_one();
+        }
+    }
+
+    let observed_gen = state.kernel.sync.cv_queue(variable_va).enter();
+    state.kernel.sync.cv_pending.insert(
+        tid,
+        crate::sync_obj::PendingCvWait {
+            lock: crate::sync_obj::CvLockKind::CriticalSection {
+                cs,
+                recursion: recursion.max(1),
+            },
+            timed_out: false,
+        },
+    );
+    Err(crate::WinApiControlSignal::HostPark {
+        reason: crate::HostParkReason::ConditionVariable {
+            cv: variable_va,
+            observed_gen,
+            timeout_ms,
+        },
+    }
+    .into())
 }
 
 /// Handles `KERNEL32.dll!SleepConditionVariableSRW`.
-///
-/// The same zero-length wait as [`handle_sleep_condition_variable_cs`], spelled
-/// for a slim reader/writer lock: `Flags` (`CONDITION_VARIABLE_LOCKMODE_SHARED`)
-/// only decides how the lock would be re-acquired after blocking, which never
-/// happens here.
 pub fn handle_sleep_condition_variable_srw(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
+    let tid = ctx.state.kernel.threads.current_tid();
+    if let Some(pending) = ctx.state.kernel.sync.cv_pending.get(&tid).copied() {
+        return finish_cv_reentry(ctx, tid, pending);
+    }
+
     let engine = &mut *ctx.engine;
-    let _variable = engine
+    let state = &mut *ctx.state;
+    let variable_va = engine
         .read_rcx()
         .context("failed to read RCX for SleepConditionVariableSRW")?;
-    let _srw_lock = engine
+    let srw_lock = engine
         .read_rdx()
         .context("failed to read RDX for SleepConditionVariableSRW")?;
-    let _timeout_ms = engine
-        .read_r8()
-        .context("failed to read R8 for SleepConditionVariableSRW")?;
-    let _flags = engine
-        .read_r9()
-        .context("failed to read R9 for SleepConditionVariableSRW")?;
-    ctx.finish(u64::from(crate::WAIT_OBJECT_0))
+    let timeout_ms = low_u32(
+        engine
+            .read_r8()
+            .context("failed to read R8 for SleepConditionVariableSRW")?,
+        "SleepConditionVariableSRW timeout",
+    )?;
+    let flags = low_u32(
+        engine
+            .read_r9()
+            .context("failed to read R9 for SleepConditionVariableSRW")?,
+        "SleepConditionVariableSRW flags",
+    )?;
+
+    if timeout_ms == 0 {
+        state.process.last_error = ERROR_TIMEOUT;
+        return ctx.finish(0);
+    }
+
+    let shared = (flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0;
+    let owner_id = u64::from(tid);
+    if srw_lock != 0 {
+        let released = if shared {
+            srw_release_shared(engine, srw_lock, owner_id)?
+        } else {
+            srw_release(engine, srw_lock, owner_id)?
+        };
+        if released && let Some(waiters) = state.kernel.sync.cs_waiters.get(&srw_lock) {
+            waiters.notify_one();
+        }
+    }
+
+    let observed_gen = state.kernel.sync.cv_queue(variable_va).enter();
+    let lock = if shared {
+        crate::sync_obj::CvLockKind::SrwShared { lock: srw_lock }
+    } else {
+        crate::sync_obj::CvLockKind::SrwExclusive { lock: srw_lock }
+    };
+    state
+        .kernel
+        .sync
+        .cv_pending
+        .insert(tid, crate::sync_obj::PendingCvWait { lock, timed_out: false });
+    Err(crate::WinApiControlSignal::HostPark {
+        reason: crate::HostParkReason::ConditionVariable {
+            cv: variable_va,
+            observed_gen,
+            timeout_ms,
+        },
+    }
+    .into())
 }
 
 pub fn handle_initialize_critical_section_and_spin_count(
@@ -599,6 +892,10 @@ pub fn handle_release_mutex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     state.process.last_error = 0;
     ret_u64(engine, 1, "ReleaseMutex")
 }
+/// Alignment mask applied to a `SLIST_ENTRY` pointer: entries are 16-byte
+/// aligned, so the low four bits of a stored link belong to the header.
+const SLIST_POINTER_MASK: u64 = !0xf;
+
 /// Handles `KERNEL32.dll!InitializeSListHead` — zero the 16-byte `SLIST_HEADER`.
 pub fn handle_initialize_slist_head(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -616,6 +913,12 @@ pub fn handle_initialize_slist_head(ctx: &mut HandlerContext<'_>) -> Result<WinA
 ///
 /// Returns the first element pointer (low 16-bit tag bits masked off) and
 /// resets the 16-byte `SLIST_HEADER` to empty.
+///
+/// WIE keeps its own encoding of the (opaque to the guest) header: qword 0
+/// bits 4..63 hold the first `SLIST_ENTRY`, qword 1 bits 0..15 hold the depth.
+/// Windows has shipped three different `SLIST_HEADER` bit layouts, and the
+/// guest in this emulator only ever mutates the header through these handlers,
+/// so the only requirement is that all of them agree.
 pub fn handle_interlocked_flush_slist(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let head_va = ctx
         .engine
@@ -634,6 +937,105 @@ pub fn handle_interlocked_flush_slist(ctx: &mut HandlerContext<'_>) -> Result<Wi
     ctx.last_error().set_process_last_error(0);
     ctx.finish(first)
 }
+/// Handles `KERNEL32.dll!InterlockedPushEntrySList`.
+///
+/// Links `ListEntry` in front of the current head and returns the entry that
+/// was previously first (NULL for an empty list). Uses the header encoding
+/// documented on [`handle_interlocked_flush_slist`].
+pub fn handle_interlocked_push_entry_slist(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let head_va = engine
+        .read_rcx()
+        .context("failed to read RCX for InterlockedPushEntrySList")?;
+    let entry_va = engine
+        .read_rdx()
+        .context("failed to read RDX for InterlockedPushEntrySList")?;
+    let mut header = [0_u8; 16];
+    if head_va == 0 || entry_va == 0 || engine.mem_read(head_va, &mut header).is_err() {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    let head = u64::from_le_bytes(header[..8].try_into().unwrap_or([0; 8]));
+    let previous = head & SLIST_POINTER_MASK;
+    // The tag bits of the entry's own link word belong to the encoder; only the
+    // pointer field is ours to write.
+    let mut link = [0_u8; 8];
+    engine
+        .mem_read(entry_va, &mut link)
+        .context("failed to read SLIST_ENTRY.Next for InterlockedPushEntrySList")?;
+    let tagged = previous | (u64::from_le_bytes(link) & !SLIST_POINTER_MASK);
+    engine
+        .mem_write(entry_va, &tagged.to_le_bytes())
+        .context("failed to write SLIST_ENTRY.Next for InterlockedPushEntrySList")?;
+    header[..8].copy_from_slice(&(entry_va | (head & !SLIST_POINTER_MASK)).to_le_bytes());
+    let depth = u64::from_le_bytes(header[8..].try_into().unwrap_or([0; 8]));
+    let depth = (depth & !0xffff) | ((depth & 0xffff).wrapping_add(1) & 0xffff);
+    header[8..].copy_from_slice(&depth.to_le_bytes());
+    engine
+        .mem_write(head_va, &header)
+        .context("failed to write SLIST_HEADER for InterlockedPushEntrySList")?;
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(previous)
+}
+
+/// Handles `KERNEL32.dll!InterlockedPopEntrySList`.
+///
+/// Unlinks and returns the first entry, NULL when the list is empty. Uses the
+/// header encoding documented on [`handle_interlocked_flush_slist`].
+pub fn handle_interlocked_pop_entry_slist(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let head_va = engine
+        .read_rcx()
+        .context("failed to read RCX for InterlockedPopEntrySList")?;
+    let mut header = [0_u8; 16];
+    if head_va == 0 || engine.mem_read(head_va, &mut header).is_err() {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    let head = u64::from_le_bytes(header[..8].try_into().unwrap_or([0; 8]));
+    let first = head & SLIST_POINTER_MASK;
+    if first == 0 {
+        ctx.last_error().set_process_last_error(0);
+        return ctx.finish(0);
+    }
+    let mut link = [0_u8; 8];
+    engine
+        .mem_read(first, &mut link)
+        .context("failed to read SLIST_ENTRY.Next for InterlockedPopEntrySList")?;
+    let next = u64::from_le_bytes(link) & SLIST_POINTER_MASK;
+    header[..8].copy_from_slice(&(next | (head & !SLIST_POINTER_MASK)).to_le_bytes());
+    let depth = u64::from_le_bytes(header[8..].try_into().unwrap_or([0; 8]));
+    let depth = (depth & !0xffff) | ((depth & 0xffff).saturating_sub(1) & 0xffff);
+    header[8..].copy_from_slice(&depth.to_le_bytes());
+    engine
+        .mem_write(head_va, &header)
+        .context("failed to write SLIST_HEADER for InterlockedPopEntrySList")?;
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(first)
+}
+
+/// Handles `KERNEL32.dll!QueryDepthSList`.
+///
+/// Returns the depth of the list; 0 for an unreadable header.
+pub fn handle_query_depth_slist(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let head_va = engine
+        .read_rcx()
+        .context("failed to read RCX for QueryDepthSList")?;
+    let mut header = [0_u8; 16];
+    if head_va == 0 || engine.mem_read(head_va, &mut header).is_err() {
+        return ctx.finish(0);
+    }
+    let depth = u64::from_le_bytes(header[8..].try_into().unwrap_or([0; 8])) & 0xffff;
+    ctx.finish(depth)
+}
+
 /// Handles `KERNEL32.dll!WaitForSingleObjectEx` — same semantics as
 /// `WaitForSingleObject`; the `bAlertable` flag is accepted and ignored.
 pub fn handle_wait_for_single_object_ex(
@@ -1157,17 +1559,12 @@ pub(crate) fn handle_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let handle = engine.read_rcx()?;
     let is_event = match state.kernel.sync.object(handle) {
         Some(crate::KernelObject::Event(e)) => {
-            if false {
-                let signaled_before = e.state.lock().map_or(true, |guard| guard.signaled);
-                tracing::error!(
-                    handle = format_args!("{handle:#x}"),
-                    manual = e.manual_reset,
-                    signaled_before,
-                    waiters = e.waiters.len(),
-                    active_tid = format_args!("{:#x}", state.kernel.threads.current_tid()),
-                    "[mt] SetEvent"
-                );
-            }
+            tracing::debug!(
+                handle = format_args!("{handle:#x}"),
+                manual = e.manual_reset,
+                active_tid = format_args!("{:#x}", state.kernel.threads.current_tid()),
+                "SetEvent"
+            );
             e.set();
             true
         }
@@ -1318,6 +1715,71 @@ mod tests {
         assert_eq!(read_lock(&mut engine), 0x9999);
     }
 
+    /// `InitializeSRWLock` puts the word in its unlocked state, and two readers
+    /// then hold the lock at once — the reader count is what makes shared
+    /// acquisition real rather than a second name for the exclusive path.
+    #[test]
+    fn srw_lock_shared_admits_multiple_readers() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        engine
+            .mem_write(LOCK_VA, &0xdead_beef_u64.to_le_bytes())
+            .expect("seed a dirty lock");
+
+        write_regs(&mut engine, LOCK_VA, 0, 0);
+        crate::kernel32::handle_initialize_srw_lock(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("InitializeSRWLock");
+        assert_eq!(read_lock(&mut engine), 0, "an initialized lock is free");
+
+        for _ in 0..2 {
+            write_regs(&mut engine, LOCK_VA, 0, 0);
+            crate::kernel32::handle_acquire_srw_lock_shared(&mut HandlerContext::new(
+                &mut engine,
+                test_environment(),
+                &mut state,
+            ))
+            .expect("AcquireSRWLockShared");
+        }
+        // Two readers: `1 | readers << 1` with readers == 2.
+        assert_eq!(read_lock(&mut engine), 1 | (2_u64 << 1));
+
+        // An exclusive acquirer is blocked by the readers and parks.
+        write_regs(&mut engine, LOCK_VA, 0, 0);
+        let blocked = crate::kernel32::handle_try_acquire_srw_lock_exclusive(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
+        .expect("TryAcquireSRWLockExclusive");
+        assert_eq!(blocked.return_value, 0, "readers block the writer");
+
+        for expected in [1 | (1_u64 << 1), 0] {
+            write_regs(&mut engine, LOCK_VA, 0, 0);
+            crate::kernel32::handle_release_srw_lock_shared(&mut HandlerContext::new(
+                &mut engine,
+                test_environment(),
+                &mut state,
+            ))
+            .expect("ReleaseSRWLockShared");
+            assert_eq!(read_lock(&mut engine), expected);
+        }
+
+        // The word is free again, so the writer gets in.
+        write_regs(&mut engine, LOCK_VA, 0, 0);
+        let acquired = crate::kernel32::handle_try_acquire_srw_lock_exclusive(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
+        .expect("TryAcquireSRWLockExclusive");
+        assert_eq!(acquired.return_value, 1);
+        assert_eq!(
+            read_lock(&mut engine),
+            u64::from(state.kernel.threads.current_tid()),
+            "the exclusive owner is the TID, which is always even"
+        );
+    }
+
     /// The condition variable is a word the handlers zero and never set; a
     /// wait completes immediately with `WAIT_OBJECT_0` rather than blocking.
     #[test]
@@ -1337,16 +1799,46 @@ mod tests {
         .expect("InitializeConditionVariable");
         assert_eq!(read_lock(&mut engine), 0);
 
-        // SleepConditionVariableCS(cv, cs, INFINITE) returns "signaled".
-        write_regs(&mut engine, LOCK_VA, 0x4000, 0xffff_ffff);
-        let waited = crate::kernel32::handle_sleep_condition_variable_cs(&mut HandlerContext::new(
+        // Initialize + enter a CS at 0x4000, then sleep on the CV: Phase 1
+        // releases the CS and parks with HostParkReason::ConditionVariable.
+        let cs_va = 0x4000_u64;
+        write_regs(&mut engine, cs_va, 0, 0);
+        crate::kernel32::handle_initialize_critical_section(&mut HandlerContext::new(
             &mut engine,
             test_environment(),
             &mut state,
         ))
-        .expect("SleepConditionVariableCS");
-        assert_eq!(waited.return_value, u64::from(crate::WAIT_OBJECT_0));
+        .expect("InitializeCriticalSection");
+        write_regs(&mut engine, cs_va, 0, 0);
+        crate::kernel32::handle_enter_critical_section(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("EnterCriticalSection");
 
+        write_regs(&mut engine, LOCK_VA, cs_va, 0xffff_ffff);
+        let park_err = crate::kernel32::handle_sleep_condition_variable_cs(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect_err("Phase 1 must park");
+        let Some(crate::WinApiControlSignal::HostPark {
+            reason:
+                crate::HostParkReason::ConditionVariable {
+                    cv,
+                    observed_gen,
+                    timeout_ms,
+                },
+        }) = park_err.downcast_ref()
+        else {
+            panic!("expected HostParkReason::ConditionVariable, got {park_err:?}");
+        };
+        assert_eq!(*cv, LOCK_VA);
+        assert_eq!(*timeout_ms, crate::INFINITE);
+
+        // WakeAllConditionVariable wakes the queued waiter without losing it.
         write_regs(&mut engine, LOCK_VA, 0, 0);
         crate::kernel32::handle_wake_all_condition_variable(&mut HandlerContext::new(
             &mut engine,
@@ -1354,40 +1846,86 @@ mod tests {
             &mut state,
         ))
         .expect("WakeAllConditionVariable");
+        let queue = state.kernel.sync.cv_queue(LOCK_VA);
+        let woken = queue.wait(*observed_gen, 50, || false);
+        assert!(woken, "WakeAllConditionVariable must satisfy wait");
+        let tid = state.kernel.threads.current_tid();
+        state.kernel.sync.finish_cv_park(tid, woken);
+
+        // Phase 2 re-acquires the CS and returns TRUE (1).
+        write_regs(&mut engine, LOCK_VA, cs_va, 0xffff_ffff);
+        let done = crate::kernel32::handle_sleep_condition_variable_cs(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("Phase 2 re-entry");
+        assert_eq!(done.return_value, 1, "woken SleepConditionVariableCS returns TRUE");
     }
 
-    /// The slim-reader/writer wait is the same zero-length wait as the critical
-    /// section spelling, `Flags` included, and the single-sleeper wake has
-    /// nobody to pick.
+    /// `SleepConditionVariableSRW` releases and re-acquires the SRW lock
+    /// (exclusive or shared), wakes on `WakeConditionVariable`, and reports
+    /// `FALSE` + `ERROR_TIMEOUT` on timeout.
     #[test]
-    fn srw_condition_variable_wait_and_wake_complete_immediately() {
+    fn srw_condition_variable_wait_and_wake_round_trip() {
         let mut engine = test_engine();
         let mut state = test_state_with_bump_heap();
+        let srw_va = LOCK_VA + 8;
 
-        // SleepConditionVariableSRW(cv, srw, INFINITE, 0) returns "signaled".
-        write_regs(&mut engine, LOCK_VA, LOCK_VA + 8, 0xffff_ffff);
+        // Acquire SRW exclusively, then sleep on CV.
+        write_regs(&mut engine, srw_va, 0, 0);
+        crate::kernel32::handle_acquire_srw_lock_exclusive(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("AcquireSRWLockExclusive");
+
+        write_regs(&mut engine, LOCK_VA, srw_va, 0xffff_ffff);
         engine.write_r9(0).ok();
-        let waited = crate::kernel32::handle_sleep_condition_variable_srw(
+        let park_err = crate::kernel32::handle_sleep_condition_variable_srw(
             &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
         )
-        .expect("SleepConditionVariableSRW");
-        assert_eq!(waited.return_value, u64::from(crate::WAIT_OBJECT_0));
+        .expect_err("Phase 1 must park");
+        let Some(crate::WinApiControlSignal::HostPark {
+            reason: crate::HostParkReason::ConditionVariable { observed_gen, .. },
+        }) = park_err.downcast_ref()
+        else {
+            panic!("expected HostParkReason::ConditionVariable");
+        };
 
-        // The shared-lock flag does not change that: nothing ever blocks.
-        engine.write_r9(1).ok();
-        let shared = crate::kernel32::handle_sleep_condition_variable_srw(
-            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
-        )
-        .expect("SleepConditionVariableSRW shared");
-        assert_eq!(shared.return_value, u64::from(crate::WAIT_OBJECT_0));
-
+        // WakeConditionVariable wakes one waiter.
         write_regs(&mut engine, LOCK_VA, 0, 0);
-        let woken = crate::kernel32::handle_wake_condition_variable(&mut HandlerContext::new(
+        let wake_res = crate::kernel32::handle_wake_condition_variable(&mut HandlerContext::new(
             &mut engine,
             test_environment(),
             &mut state,
         ))
         .expect("WakeConditionVariable");
-        assert_eq!(woken.return_value, 0, "a void win32 call leaves RAX zero");
+        assert_eq!(wake_res.return_value, 0);
+
+        let queue = state.kernel.sync.cv_queue(LOCK_VA);
+        assert!(queue.wait(*observed_gen, 50, || false));
+        let tid = state.kernel.threads.current_tid();
+        state.kernel.sync.finish_cv_park(tid, true);
+
+        // Phase 2 re-acquires SRW exclusive and returns TRUE (1).
+        write_regs(&mut engine, LOCK_VA, srw_va, 0xffff_ffff);
+        engine.write_r9(0).ok();
+        let done = crate::kernel32::handle_sleep_condition_variable_srw(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
+        .expect("Phase 2 re-entry");
+        assert_eq!(done.return_value, 1);
+
+        // Zero-ms timeout returns FALSE (0) with ERROR_TIMEOUT (1460).
+        write_regs(&mut engine, LOCK_VA, srw_va, 0);
+        engine.write_r9(0).ok();
+        let timed = crate::kernel32::handle_sleep_condition_variable_srw(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        )
+        .expect("0ms timeout");
+        assert_eq!(timed.return_value, 0);
+        assert_eq!(state.process.last_error, 1460);
     }
 }

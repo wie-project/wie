@@ -507,7 +507,12 @@ pub fn handle_open_file_mapping_a(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 /// Map a view of a named section, if `mapping_handle` is one.
 ///
 /// `Ok(None)` means "not a named section" and lets the file-mapping path in
-/// `kernel32::memory` continue; `Ok(Some(va))` is the view the guest sees.
+/// `kernel32::memory` continue; `Ok(Some(va))` is the value `MapViewOfFile`
+/// returns (0 on the error paths, with `last_error` set).
+///
+/// It does not return from the API itself: one `ret_u64` per guest call belongs
+/// to the caller, and a second pop there re-reads a guest stack slot it has
+/// already consumed — the guest then resumes at whatever that slot held.
 pub(crate) fn try_map_section_view(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut crate::WinApiState,
@@ -521,7 +526,7 @@ pub(crate) fn try_map_section_view(
     let section_size = section.size();
     if offset > section_size {
         state.process.last_error = ERROR_INVALID_PARAMETER;
-        return ret_u64(engine, 0, "MapViewOfFile").map(|_| Some(0));
+        return Ok(Some(0));
     }
     let view_len = if num_bytes == 0 {
         section_size - offset
@@ -530,11 +535,11 @@ pub(crate) fn try_map_section_view(
     };
     let Ok(view_len_usize) = usize::try_from(view_len) else {
         state.process.last_error = ERROR_INVALID_PARAMETER;
-        return ret_u64(engine, 0, "MapViewOfFile").map(|_| Some(0));
+        return Ok(Some(0));
     };
     if view_len_usize == 0 {
         state.process.last_error = ERROR_INVALID_PARAMETER;
-        return ret_u64(engine, 0, "MapViewOfFile").map(|_| Some(0));
+        return Ok(Some(0));
     }
     let bytes = section.read_range(offset, view_len);
     let base = engine
@@ -553,7 +558,7 @@ pub(crate) fn try_map_section_view(
     );
     state.process.last_error = 0;
     tracing::debug!(base, view_len, offset, "MapViewOfFile named section");
-    ret_u64(engine, base, "MapViewOfFile").map(|_| Some(base))
+    Ok(Some(base))
 }
 
 /// Copy a section view back into the section before the guest VA is freed.

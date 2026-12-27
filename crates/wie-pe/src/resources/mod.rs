@@ -44,6 +44,7 @@ pub(crate) mod common;
 mod dialog;
 mod find;
 pub(crate) mod icon;
+mod manifest;
 mod menu;
 mod string;
 pub(crate) mod version;
@@ -59,6 +60,7 @@ pub use icon::{
     IconData, IconGroup, IconGroupEntry, IconImage, RgbaImage, choose_group_entry,
     decode_dib_to_rgba, decode_icon, decode_icon_group, parse_pe_icon_groups, parse_pe_icons,
 };
+pub use manifest::manifest_wants_common_controls_v6;
 pub use menu::{MenuItemTemplate, MenuTemplate, parse_menus};
 pub use string::{StringBlock, parse_strings};
 pub use version::{

@@ -5,6 +5,7 @@ use super::{
     TRUNCATE_EXISTING, WinApiState, file_attributes_for_path, is_main_module_path,
     resolve_full_windows_path,
 };
+use crate::vfs::is_null_device;
 
 /// `FILE_FLAG_DELETE_ON_CLOSE` (`dwFlagsAndAttributes` bit 26). Microsoft
 /// Learn: "The file is to be deleted immediately after all of its handles are
@@ -47,6 +48,18 @@ pub(crate) fn open_or_create_guest_path(
 ) -> std::result::Result<OpenFileOutcome, u32> {
     if guest_path.is_empty() {
         return Err(ERROR_PATH_NOT_FOUND);
+    }
+
+    if is_null_device(guest_path) {
+        // The bit bucket always exists and holds nothing, so every disposition
+        // but CREATE_NEW opens it — CREATE_NEW is the one that reports the
+        // existing "file". The handle carries `null_device`, which is what
+        // discards its writes and keeps its size at zero.
+        if creation_disposition == CREATE_NEW {
+            return Err(ERROR_FILE_EXISTS);
+        }
+        let handle = open_null_device(state, guest_path)?;
+        return Ok(OpenFileOutcome::Handle(handle));
     }
 
     // Keep volumes.bottle_root in sync with legacy field.
@@ -109,6 +122,15 @@ pub(crate) fn open_or_create_guest_path(
             Err(ERROR_INVALID_PARAMETER)
         }
     }
+}
+/// Open the `NUL` device: a real handle over nothing.
+fn open_null_device(state: &mut WinApiState, guest_path: &str) -> std::result::Result<u64, u32> {
+    let handle = allocate_open_file(state, guest_path, Vec::new(), None)
+        .map_err(|_| ERROR_FILE_NOT_FOUND)?;
+    if let Some(open_file) = find_open_file_mut(state, handle) {
+        open_file.null_device = true;
+    }
+    Ok(handle)
 }
 pub(crate) fn open_existing_guest_file(
     state: &mut WinApiState,
@@ -297,6 +319,7 @@ pub(crate) fn allocate_open_file_ex(
             guest_slot_index: None,
             host_dirty: false,
             delete_on_close: false,
+            null_device: false,
         },
     );
 
@@ -518,4 +541,93 @@ pub(crate) fn sync_open_bytes_to_virtual(state: &mut WinApiState, path: &str, ha
         guest_path: path.to_owned(),
         bytes,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use wie_cpu::CpuEngine;
+
+    const BUFFER_VA: u64 = 0x3000;
+    const WRITTEN_VA: u64 = 0x4000;
+
+    #[test]
+    fn nul_device_opens_and_discards_writes() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+
+        let handle = match open_or_create_guest_path(&mut state, "nul", 0xC000_0000, OPEN_EXISTING)
+        {
+            Ok(OpenFileOutcome::Handle(handle)) => handle,
+            Err(code) => panic!("expected the NUL device to open, got win32 error {code}"),
+            Ok(_) => panic!("expected the NUL device to open with a plain handle"),
+        };
+        assert!(find_open_file(&state, handle).is_some_and(|file| file.null_device));
+
+        // The device swallows the write and still reports it as written.
+        engine
+            .mem_write(BUFFER_VA, b"discarded")
+            .expect("write source");
+        engine.write_rcx(handle).ok();
+        engine.write_rdx(BUFFER_VA).ok();
+        engine.write_r8(9).ok();
+        engine.write_r9(WRITTEN_VA).ok();
+        let written = crate::kernel32::file_io::handle_write_file(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("WriteFile");
+        assert_eq!(written.return_value, 1);
+        let mut count = [0_u8; 4];
+        engine.mem_read(WRITTEN_VA, &mut count).expect("read count");
+        assert_eq!(u32::from_le_bytes(count), 9);
+        let file = find_open_file(&state, handle).expect("open file");
+        assert!(
+            file.bytes.is_empty(),
+            "the device must not accumulate the write"
+        );
+        assert_eq!(file.size(), 0);
+        assert_eq!(state.process.last_error, 0);
+    }
+
+    #[test]
+    fn nul_device_always_exists_unless_create_new_is_asked() {
+        let mut state = test_state_with_bump_heap();
+        assert_eq!(
+            open_or_create_guest_path(&mut state, r"C:\Temp\NUL", 0, CREATE_NEW).err(),
+            Some(ERROR_FILE_EXISTS),
+            "the device is not recreated"
+        );
+        for disposition in [OPEN_ALWAYS, CREATE_ALWAYS, TRUNCATE_EXISTING] {
+            assert!(
+                open_or_create_guest_path(&mut state, "nul", 0, disposition).is_ok(),
+                "disposition {disposition} must open the device"
+            );
+        }
+    }
+
+    #[test]
+    fn null_device_writes_report_the_device_type_and_discard_bytes() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let Ok(OpenFileOutcome::Handle(handle)) =
+            open_or_create_guest_path(&mut state, "nul", 0, OPEN_EXISTING)
+        else {
+            panic!("NUL device must open");
+        };
+        engine.write_rcx(handle).ok();
+        let kind = crate::kernel32::file_io::handle_get_file_type(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("GetFileType");
+        assert_eq!(
+            kind.return_value,
+            super::super::FILE_TYPE_CHAR,
+            "NUL is a character device"
+        );
+    }
 }

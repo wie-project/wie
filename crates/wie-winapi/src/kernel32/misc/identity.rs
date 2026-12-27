@@ -271,3 +271,46 @@ pub fn handle_query_full_process_image_name_a(
     state.process.last_error = 0;
     ctx.finish(1)
 }
+/// `APPMODEL_ERROR_NO_PACKAGE`: the process has no package identity.
+///
+/// The package-model error family starts at 15700; this is the one that means
+/// "unpackaged", which is what every WIE guest is.
+const APPMODEL_ERROR_NO_PACKAGE: u64 = 15700;
+
+/// Handles `KERNEL32.dll!GetPackageFamilyName`.
+///
+/// `LONG GetPackageFamilyName(HANDLE hProcess, UINT32 *length, PWSTR name)`.
+/// WIE runs unpackaged binaries, so the truthful answer is
+/// `APPMODEL_ERROR_NO_PACKAGE` with `*length` set to 0 and nothing written:
+/// returning success would claim a package family name that does not exist,
+/// and Chromium/Electron branch on exactly this to decide whether the process
+/// is packaged. The handle argument is not validated — every process in the
+/// session is this one.
+pub fn handle_get_package_family_name(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let length_va = ctx.engine.read_rdx()?;
+    no_package_identity(ctx, length_va)
+}
+
+/// Handles `KERNEL32.dll!GetCurrentPackageFamilyName`.
+///
+/// The same answer as [`handle_get_package_family_name`], without the handle:
+/// `LONG GetCurrentPackageFamilyName(UINT32 *length, PWSTR name)`.
+pub fn handle_get_current_package_family_name(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let length_va = ctx.engine.read_rcx()?;
+    no_package_identity(ctx, length_va)
+}
+
+/// The shared body of the package-family-name pair: clear the caller's length
+/// and report "no package identity".
+fn no_package_identity(
+    ctx: &mut HandlerContext<'_>,
+    length_va: u64,
+) -> Result<WinApiHandlerResult> {
+    if length_va != 0 {
+        write_guest_u32(ctx.engine, length_va, 0)?;
+    }
+    ctx.state.process.last_error = 0;
+    ctx.finish(APPMODEL_ERROR_NO_PACKAGE)
+}

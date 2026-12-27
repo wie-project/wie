@@ -1072,7 +1072,6 @@ mod tests {
                 )),
                 next_fls_index: 0,
                 fls_slots: Vec::new(),
-                guest_fls_table_va: 0,
             },
             file_io: FileIoState {
                 executable_file_size: 0,
@@ -1099,6 +1098,7 @@ mod tests {
             },
             process: ProcessState {
                 last_error: 0,
+                common_controls_v6: false,
                 next_registry_key_handle: crate::RegistryKeyHandle::from(0),
                 registry_keys: Vec::new(),
                 main_module_file_name: String::new(),
@@ -1117,6 +1117,7 @@ mod tests {
                 sync: SyncState::new(),
                 seh_pending: ahash::HashMap::default(),
                 wine_dbg_prefix: ahash::HashMap::default(),
+                vectored_handlers: crate::seh::VectoredHandlers::default(),
             },
             dll_states: DllStateMap::new(),
             guest_calls: crate::guest_call::GuestCallStack::default(),
@@ -1130,6 +1131,7 @@ mod tests {
                 ),
                 host_exports: ahash::HashMap::default(),
                 lifecycle: Default::default(),
+                tls: Default::default(),
             },
         }
     }

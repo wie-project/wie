@@ -238,6 +238,25 @@ pub fn guest_basename(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
+/// Whether a guest path names the `NUL` device instead of a file.
+///
+/// Windows parses the reserved DOS device names out of the *final* component,
+/// case-insensitively, in any directory, with or without a trailing extension:
+/// `NUL`, `nul.txt` and `C:\Temp\nul` all name the bit bucket, and `\\.\NUL` is
+/// the same device spelled through the device namespace. A `\\?\` prefix turns
+/// that parsing off, so under it `nul` is an ordinary file name.
+#[must_use]
+pub fn is_null_device(path: &str) -> bool {
+    let trimmed = path.trim();
+    if strip_extended_prefix(trimmed) != trimmed {
+        return false;
+    }
+    guest_basename(trimmed)
+        .split('.')
+        .next()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("nul"))
+}
+
 /// Parent directory of a Windows path (drive root stays drive root).
 #[must_use]
 pub fn guest_parent(path: &str) -> String {
@@ -491,6 +510,23 @@ mod tests {
     #[test]
     fn drive_relative_v1() {
         assert_eq!(resolve_full_windows_path(r"C:\App", r"D:foo"), r"D:\foo");
+    }
+
+    #[test]
+    fn nul_device_names() {
+        for name in [
+            "nul",
+            "NUL",
+            r"C:\Temp\nul",
+            r"\\.\NUL",
+            "nul.txt",
+            "Nul.tar.gz",
+        ] {
+            assert!(is_null_device(name), "{name} names the device");
+        }
+        for name in ["nul_file", "null", r"\\?\C:\Temp\nul", "run.ul"] {
+            assert!(!is_null_device(name), "{name} is an ordinary name");
+        }
     }
 
     #[test]

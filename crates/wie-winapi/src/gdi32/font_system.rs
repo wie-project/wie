@@ -178,6 +178,22 @@ const FALLBACK_FAMILIES: &[&str] = &[
 /// per 24 px glyph the cap bounds the cache to a few MB.
 const GLYPH_CACHE_CAP: usize = 4096;
 
+/// Largest pixel height a `LOGFONT.lfHeight` may map to.
+///
+/// Real GUIs top out far below this (Win32's own limit is a few hundred px);
+/// the cap exists so an uninitialized or hostile `lfHeight` (e.g.
+/// `536_870_912` or `i32::MAX`) cannot ask the engine to scale a face to a
+/// size whose single glyph bbox overflows the coverage buffer.
+pub(crate) const MAX_FONT_HEIGHT_PX: i32 = 2048;
+
+/// Largest coverage buffer [`rasterize_outline`] will allocate, in bytes.
+///
+/// At [`MAX_FONT_HEIGHT_PX`] a glyph bitmap is at most ~4 MiB, so this only
+/// trips for an unclamped scale or a corrupt outline — the cases where the
+/// old `vec![0; width * height]` aborted the host on an out-of-memory `Vec`
+/// allocation instead of drawing nothing.
+pub(crate) const MAX_GLYPH_BITMAP_BYTES: usize = 16 * 1024 * 1024;
+
 /// A font identity for caching: lowercase family + weight + italic + effects.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FontKey {
@@ -260,12 +276,19 @@ pub(crate) fn fontdb_weight_for(lf_weight: i32) -> u16 {
 /// requests the CELL height (the em square, which is the same px scale in
 /// ab_glyph — the two collapse to one number); `lfHeight == 0` uses the
 /// 16 px default.
+///
+/// The result is clamped to `1..=MAX_FONT_HEIGHT_PX`: a guest that leaves
+/// `LOGFONT.lfHeight` uninitialized (or picks it on purpose) can otherwise
+/// request a scale whose glyph bbox is billions of pixels on a side, and the
+/// metrics lane would disagree with the bounded rasterizer.
 #[must_use]
 pub(crate) fn height_px_from_lf(lf_height: i32) -> i32 {
     if lf_height == 0 {
         16
     } else {
-        i32::try_from(lf_height.unsigned_abs()).unwrap_or(16).max(1)
+        i32::try_from(lf_height.unsigned_abs())
+            .unwrap_or(16)
+            .clamp(1, MAX_FONT_HEIGHT_PX)
     }
 }
 
@@ -433,7 +456,15 @@ pub(crate) fn rasterize_outline(
     let height = bottom.saturating_sub(top).max(0);
     let width_us = usize::try_from(width).unwrap_or(0);
     let height_us = usize::try_from(height).unwrap_or(0);
-    let mut coverage = vec![0_u8; width_us.saturating_mul(height_us)];
+    // Guard the allocation: an unclamped scale (or a corrupt outline) makes
+    // the bbox product astronomically large, and `vec![0; n]` aborts the host
+    // on an OOM rather than returning. Refuse instead — the caller falls back
+    // to an advance-only glyph.
+    let coverage_len = width_us.checked_mul(height_us)?;
+    if coverage_len > MAX_GLYPH_BITMAP_BYTES {
+        return None;
+    }
+    let mut coverage = vec![0_u8; coverage_len];
     let advance = round_px(scaled.h_advance(gid));
     // `draw` iterates the rasterizer grid: (x, y) are 0-based within the
     // bounds, so the coverage index is `y * width + x` directly.
@@ -994,10 +1025,48 @@ mod tests {
         // Positive = cell height, approximated as the same px count.
         assert_eq!(height_px_from_lf(24), 24);
         assert_eq!(height_px_from_lf(16), 16);
-        // Extreme values clamp, never zero.
-        assert_eq!(height_px_from_lf(i32::MAX), i32::MAX);
+        // Extreme values clamp to the cap, never zero.
+        assert_eq!(height_px_from_lf(i32::MAX), super::MAX_FONT_HEIGHT_PX);
+        assert_eq!(height_px_from_lf(536_870_912), super::MAX_FONT_HEIGHT_PX);
         // |i32::MIN| does not fit i32 — the function falls back to the default.
         assert_eq!(height_px_from_lf(i32::MIN), 16);
+    }
+
+    #[test]
+    fn huge_lfheight_resolves_and_rasterizes_within_bounds() {
+        // A guest that never initializes LOGFONT (or picks a hostile value)
+        // can pass an lfHeight in the hundreds of millions. It must resolve
+        // and rasterize at the capped height instead of requesting a
+        // multi-exabyte coverage buffer.
+        let mut engine = FontEngine::default();
+        let key = FontKey::default();
+        let height = height_px_from_lf(536_870_912);
+        assert_eq!(height, super::MAX_FONT_HEIGHT_PX);
+        let Some(resolved) = engine.resolve(&key, height) else {
+            return; // no system fonts — the clamp assertions above still hold
+        };
+        assert_eq!(resolved.height_px, super::MAX_FONT_HEIGHT_PX);
+        let glyph = engine.rasterize(&resolved, &key, 'W');
+        let expected_len = usize::try_from(glyph.width)
+            .unwrap_or(0)
+            .saturating_mul(usize::try_from(glyph.height).unwrap_or(0));
+        assert_eq!(
+            glyph.coverage.len(),
+            expected_len,
+            "coverage must match the reported {}x{} bbox",
+            glyph.width,
+            glyph.height
+        );
+        assert!(
+            expected_len <= super::MAX_GLYPH_BITMAP_BYTES,
+            "glyph bitmap over the {} byte cap: {expected_len}",
+            super::MAX_GLYPH_BITMAP_BYTES
+        );
+        // The rasterizer's own guard: even an unclamped scale (bypassing
+        // height_px_from_lf) returns None instead of allocating.
+        let mut hostile = resolved;
+        hostile.scale = 1.0e6;
+        assert!(hostile.glyph_outline('W').is_none());
     }
 
     #[test]

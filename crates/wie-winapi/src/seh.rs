@@ -96,6 +96,69 @@ pub struct SehPending {
     pub expect_cleanup_resume: bool,
 }
 
+/// The first handle `AddVectoredExceptionHandler` issues.
+///
+/// Non-zero and far from every other fake handle WIE hands out, so a guest that
+/// stores it beside a `HMODULE` or a window handle cannot confuse the two.
+pub const VECTORED_HANDLER_HANDLE_BASE: u64 = 0x0000_0000_6900_0000;
+
+/// One guest vectored exception handler registered by
+/// `AddVectoredExceptionHandler`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectoredHandler {
+    /// The handle the registration returned.
+    pub handle: u64,
+    /// The guest `PVECTORED_EXCEPTION_HANDLER` address.
+    pub handler: u64,
+    /// `First` — run before (`true`) or after (`false`) the SEH chain.
+    pub first: bool,
+}
+
+/// The process's vectored exception handlers, in registration order.
+///
+/// Recorded, never dispatched: a fault that no guest SEH frame claims ends the
+/// session with the `FAULT` dump (`wie_runtime::session`), and that dump is the
+/// diagnosis a registered handler would otherwise replace. The records exist so
+/// `RemoveVectoredExceptionHandler` answers about the handle it issued instead
+/// of accepting every value.
+#[derive(Debug, Clone)]
+pub struct VectoredHandlers {
+    /// Registrations in the order they were added.
+    pub entries: Vec<VectoredHandler>,
+    /// The next handle to issue; a removed handle is never reissued.
+    next_handle: u64,
+}
+
+impl Default for VectoredHandlers {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_handle: VECTORED_HANDLER_HANDLE_BASE,
+        }
+    }
+}
+
+impl VectoredHandlers {
+    /// Register `handler` and return the handle Windows would hand back.
+    pub fn add(&mut self, handler: u64, first: bool) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle = handle.saturating_add(1);
+        self.entries.push(VectoredHandler {
+            handle,
+            handler,
+            first,
+        });
+        handle
+    }
+
+    /// Remove the registration `handle` names; false when it was never issued.
+    pub fn remove(&mut self, handle: u64) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.handle != handle);
+        self.entries.len() != before
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // Entry points
 // ═══════════════════════════════════════════════════════════════════════
@@ -610,12 +673,32 @@ fn search_and_plan(
         gcc = payload.gcc_throw,
         "seh: no handler found"
     );
-    Err(anyhow::anyhow!(
-        "RaiseException: no handler found (throw_rip={throw_rip:#x}, \
-         pExceptionObject={:#x})",
-        payload.exception_object
-    ))
+    Err(anyhow::Error::new(NoHandlerFound {
+        throw_rip,
+        exception_object: payload.exception_object,
+    }))
 }
+
+/// The search pass walked every frame and none takes the exception: Windows'
+/// unhandled-exception path, which ends the process rather than the emulator
+/// failing an API. Typed so `RaiseException` can tell it from a broken walk.
+#[derive(Debug)]
+pub struct NoHandlerFound {
+    pub throw_rip: u64,
+    pub exception_object: u64,
+}
+
+impl std::fmt::Display for NoHandlerFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "RaiseException: no handler found (throw_rip={:#x}, pExceptionObject={:#x})",
+            self.throw_rip, self.exception_object
+        )
+    }
+}
+
+impl std::error::Error for NoHandlerFound {}
 
 struct ResolvedPad {
     landing_pad: u64,
@@ -938,6 +1021,44 @@ fn unwind_one(
     ))
 }
 
+/// The guest call stack at the engine's current context, innermost first, as
+/// `(rip, rsp)` per frame, for fault reports.
+///
+/// Walks the registered `.pdata` the way the exception dispatcher does, so a
+/// frame without unwind info is treated as a leaf. Stops at the first frame it
+/// cannot unwind, at a zero `rip`, or after `max_frames`.
+pub fn guest_backtrace(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &WinApiState,
+    max_frames: usize,
+) -> Vec<(u64, u64)> {
+    let tctx = engine.snapshot_thread_context();
+    let mut frame = new_ctx(tctx.rip, tctx.gpr[4], &tctx);
+    let mut read = |va: u64, scratch: &mut [u8]| {
+        engine
+            .mem_read(va, scratch)
+            .map_err(|_e| exception::ReadError::Unmapped)
+    };
+    let mut frames = vec![(frame.rip, frame.rsp)];
+    while frames.len() < max_frames {
+        let Ok((unwound, _)) = unwind_one(&mut read, state, &frame) else {
+            break;
+        };
+        // A frame that did not move would repeat forever.
+        if unwound.ctx.rip == 0 || unwound.ctx.rsp <= frame.rsp {
+            break;
+        }
+        frame = unwound.ctx;
+        frames.push((frame.rip, frame.rsp));
+        // Past the faulting frame, code without unwind info (JIT output) is
+        // not a leaf: guessing would print stack words as frames.
+        if exception::lookup_function_entry(&state.kernel.sync, frame.rip).is_none() {
+            break;
+        }
+    }
+    frames
+}
+
 fn dummy_entry() -> exception::RuntimeFunction {
     exception::RuntimeFunction {
         begin_address: 0,
@@ -992,14 +1113,31 @@ fn resolve_landing_pad(
     };
 
     if msvc_throw {
+        // Two metadata generations answer to the same handler data: the
+        // `0x1993052x` `FuncInfo` of `__CxxFrameHandler3` and the compressed
+        // `FuncInfo4` of `__CxxFrameHandler4`, which MSVC 19.28+ emits by
+        // default. Each reader rejects the other's tables, so trying both is
+        // how a throw inside either kind of module finds its catch.
         for &fi_va in &candidates {
-            if let Some(c) = msvc_eh::find_msvc_catch(
+            let found = msvc_eh::find_msvc_catch(
                 read_mem,
                 unwound.image_base,
                 fi_va,
                 control_pc,
                 payload.throw_info,
-            ) && in_image(c.landing_pad)
+            )
+            .or_else(|| {
+                msvc_eh::find_fh4_catch(
+                    read_mem,
+                    unwound.image_base,
+                    fi_va,
+                    control_pc,
+                    payload.throw_info,
+                    func_start,
+                )
+            });
+            if let Some(c) = found
+                && in_image(c.landing_pad)
             {
                 return Some(ResolvedPad {
                     landing_pad: c.landing_pad,

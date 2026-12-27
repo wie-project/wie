@@ -439,3 +439,46 @@ pub(crate) fn handle_virtual_query_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
     ctx.last_error().set_process_last_error(0);
     ctx.finish(MEMORY_BASIC_INFORMATION_SIZE)
 }
+
+/// Byte size of the zero-fill chunk `DiscardVirtualMemory` writes, so a large
+/// discard does not need one guest-sized host buffer.
+const DISCARD_CHUNK: usize = 64 * 1024;
+
+/// Handles `KERNEL32.dll!DiscardVirtualMemory`.
+///
+/// The Windows contract: the range stays committed and reserved, but its
+/// contents are discarded and read back as zeroes, which lets the kernel drop
+/// the physical pages behind a buffer whose contents nobody needs. Chromium
+/// discards the backing store of large caches with it, so the honest model of
+/// "still mapped, reads zero" is a zero-fill of the range: the pages stay
+/// readable, no access faults, and a guest that still holds a stale pointer
+/// sees the same bytes it would see on Windows.
+pub(crate) fn handle_discard_virtual_memory(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let address = engine.read_rcx().context("DiscardVirtualMemory RCX")?;
+    let size = engine.read_rdx().context("DiscardVirtualMemory RDX")?;
+    let size_usize = usize::try_from(size).context("DiscardVirtualMemory size")?;
+    if size_usize == 0 || address == 0 {
+        // `ERROR_INVALID_PARAMETER` — the documented refusal.
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(u64::from(ERROR_INVALID_PARAMETER));
+    }
+    let zeros = [0_u8; DISCARD_CHUNK];
+    let mut done = 0_usize;
+    while done < size_usize {
+        let chunk = (size_usize - done).min(DISCARD_CHUNK);
+        let Some(chunk_bytes) = zeros.get(..chunk) else {
+            break;
+        };
+        let offset = u64::try_from(done).context("DiscardVirtualMemory offset")?;
+        engine
+            .mem_write(address.saturating_add(offset), chunk_bytes)
+            .context("DiscardVirtualMemory zero-fill")?;
+        done += chunk;
+    }
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(0)
+}

@@ -88,6 +88,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "enumfontfamiliesexw",
     "extcreateregion",
     "gdialphablend",
+    "gdigetchardimensions",
     "gdigradientfill",
     "gditransparentblt",
     "getdevicegammaramp",
@@ -148,6 +149,7 @@ pub fn dispatch_gdi32_extra(
         "removefontresourcew" => Ok(Some(enumerate::handle_remove_font_resource_w(ctx)?)),
         "removefontresourcea" => Ok(Some(enumerate::handle_remove_font_resource_a(ctx)?)),
         "setpixel" => Ok(Some(ctx.finish(1)?)),
+        "gdigetchardimensions" => Ok(Some(state::handle_gdi_get_char_dimensions(ctx)?)),
         // Region round-trips and the DC's system region (ddraw's clipper).
         "createrectrgnindirect" => Ok(Some(regions::handle_create_rect_rgn_indirect(ctx)?)),
         "offsetrgn" => Ok(Some(regions::handle_offset_rgn(ctx)?)),

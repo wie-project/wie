@@ -1060,18 +1060,18 @@ fn test_rtl_unwind_ex_trivial_returns_value() {
 }
 
 #[test]
-fn test_raise_exception_unhandled_surfaces_error() {
+fn test_raise_exception_unhandled_exits_with_its_code() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    // An exception code with no registered SEH frame chain: the guest has no
-    // handler, so the dispatch must surface an error rather than succeed.
-    write_regs(&mut engine, 0x1234, 0, 0, 0, 0);
+    // An exception code with no registered SEH frame chain: Windows, with no
+    // debugger or top-level filter, ends the process with the code. With no
+    // import resolver to reach `ExitProcess`, the code is the return value.
+    write_regs(&mut engine, 0xE000_0008, 1, 0, 0, 0);
     let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
-    let dispatch_result = kernel32::dispatch_kernel32_extra(&mut ctx, "RaiseException");
-    assert!(
-        dispatch_result.is_err(),
-        "an unhandled RaiseException must surface as an error"
-    );
+    let returned = kernel32::dispatch_kernel32_extra(&mut ctx, "RaiseException")
+        .expect("an unhandled exception is a process exit, not an error")
+        .expect("RaiseException is dispatched");
+    assert_eq!(returned.return_value, 0xE000_0008);
 }
 
 /// Streaming (host-backed, >BUFFER_SIZE_THRESHOLD) files must honor

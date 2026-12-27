@@ -54,7 +54,7 @@
 //!   object), because reading the managed heap mid-call would need the VM the
 //!   bridge is running under. Such an argument is refused by name.
 
-mod bridge;
+pub(crate) mod bridge;
 mod fusion;
 mod mscoree;
 mod runner;

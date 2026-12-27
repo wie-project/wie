@@ -129,17 +129,11 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
             ),
         }
     }),
-    (NT_LIBRARY, "FlsGetValue", |cfg| {
-        GuestStubKind::FlsGetValue {
-            table_va: cfg.fls_table_va,
-            max_slots: GUEST_FLS_SLOT_COUNT,
-        }
+    (NT_LIBRARY, "FlsGetValue", |_| GuestStubKind::FlsGetValue {
+        max_slots: GUEST_FLS_SLOT_COUNT,
     }),
-    (NT_LIBRARY, "FlsSetValue", |cfg| {
-        GuestStubKind::FlsSetValue {
-            table_va: cfg.fls_table_va,
-            max_slots: GUEST_FLS_SLOT_COUNT,
-        }
+    (NT_LIBRARY, "FlsSetValue", |_| GuestStubKind::FlsSetValue {
+        max_slots: GUEST_FLS_SLOT_COUNT,
     }),
     (NT_LIBRARY, "SetHandleCount", |_| GuestStubKind::VoidRet),
     // OutputDebugString* deliberately NOT stubbed: the guest's debug output
@@ -187,10 +181,10 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     (NT_LIBRARY, "GetCurrentProcessId", |_| {
         GuestStubKind::ReturnImm32(0x1234)
     }),
-    // Primary TID is fixed (`PRIMARY_THREAD_ID` / 0x5678). Host path reads
-    // ThreadState when the stub is not planted (spawned workers).
+    // The id comes from the running thread's own TEB, so workers report
+    // themselves rather than the primary thread.
     (NT_LIBRARY, "GetCurrentThreadId", |_| {
-        GuestStubKind::ReturnImm32(wie_winapi::port::PRIMARY_THREAD_ID)
+        GuestStubKind::LoadCurrentThreadId
     }),
     (NT_LIBRARY, "IsDebuggerPresent", |_| {
         GuestStubKind::ReturnZero

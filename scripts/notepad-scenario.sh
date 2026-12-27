@@ -47,9 +47,9 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 [[ -x "$WIE_CLI" ]] || fail "wie missing at $WIE_CLI — build with: cargo build -p wie-cli"
 
 # --- step 0: bottle + fixture (headless) -------------------------------------
-say "step 0: fixture in bottle ($BOTTLE/drive_c)"
+say "step 0: install notepad + fixture in bottle ($BOTTLE/drive_c)"
 rm -rf "$BOTTLE"
-mkdir -p "$BOTTLE/drive_c"
+env WIE_ROOT="$BOTTLE" "$WIE_CLI" install "$NOTEPAD" --name notepad --force
 cat > "$BOTTLE/drive_c/fixture.txt" <<'EOF'
 WIE notepad acceptance fixture
 second line with spaces
@@ -98,7 +98,7 @@ EOF
 EDIT_LOG="$BOTTLE/edit-ops.log"
 set +e
 timeout "$TIMEOUT_S" env WIE_ROOT="$BOTTLE" WIE_INPUT_SCRIPT="$BOTTLE/edit-ops.input" \
-    RUST_LOG=wiegui=debug "$WIE_CLI" run --gui "$NOTEPAD" > "$EDIT_LOG" 2>&1
+    RUST_LOG=wiegui=debug "$WIE_CLI" run --gui notepad > "$EDIT_LOG" 2>&1
 RUN_CODE=$?
 set -e
 # 124 (timeout kill) is the expected harness exit: the script has no exit step.
@@ -122,7 +122,7 @@ sleep 800
 menu 264
 EOF
 if ! timeout "$TIMEOUT_S" env WIE_ROOT="$BOTTLE" WIE_INPUT_SCRIPT="$BOTTLE/clean-exit.input" \
-    RUST_LOG=wiegui=info "$WIE_CLI" run --gui "$NOTEPAD" > "$BOTTLE/clean-exit.log" 2>&1; then
+    RUST_LOG=wiegui=info "$WIE_CLI" run --gui notepad > "$BOTTLE/clean-exit.log" 2>&1; then
     fail "clean-exit run did not exit 0 (see $BOTTLE/clean-exit.log)"
 fi
 rg -q 'find dialog opened' "$BOTTLE/clean-exit.log" \
@@ -153,7 +153,7 @@ if [[ $MANUAL -eq 1 ]]; then
     # unit-tested but has no CLI knob. If the dialog still closes the app,
     # treat the save-as step as pending the L4 live-run fix and just verify
     # the rest by hand.
-    "$WIE_CLI" run --gui "$NOTEPAD"
+    env WIE_ROOT="$BOTTLE" "$WIE_CLI" run --gui notepad
     echo "
   In the notepad window:
     1. File→Open (or drag the fixture) → path  C:\\fixture.txt  → Open
@@ -190,7 +190,7 @@ fi
 if [[ -n "${WIE_RUNTIME_PROFILE:-}" ]]; then
     say "perf sanity: WIE_RUNTIME_PROFILE on the clean-exit run"
     WIE_RUNTIME_PROFILE=1 WIE_ROOT="$BOTTLE" WIE_INPUT_SCRIPT="$BOTTLE/clean-exit.input" \
-        "$WIE_CLI" run --gui "$NOTEPAD" > "$BOTTLE/profile.log" 2>&1 || true
+        "$WIE_CLI" run --gui notepad > "$BOTTLE/profile.log" 2>&1 || true
     rg -n "host stops|JIT|cpu" "$BOTTLE/profile.log" | head -10
 fi
 

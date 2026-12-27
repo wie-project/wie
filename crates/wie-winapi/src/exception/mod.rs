@@ -172,9 +172,13 @@ pub mod uwop {
     pub const SET_FPREG: u8 = 3;
     pub const SAVE_NONVOL: u8 = 4;
     pub const SAVE_NONVOL_FAR: u8 = 5;
-    pub const SAVE_XMM128: u8 = 6;
-    pub const SAVE_XMM128_FAR: u8 = 7;
-    pub const PUSH_MACHFRAME: u8 = 8;
+    /// Version 2 epilog descriptor (one slot); nothing to undo.
+    pub const EPILOG: u8 = 6;
+    /// Unused slot (one slot); nothing to undo.
+    pub const SPARE_CODE: u8 = 7;
+    pub const SAVE_XMM128: u8 = 8;
+    pub const SAVE_XMM128_FAR: u8 = 9;
+    pub const PUSH_MACHFRAME: u8 = 10;
 }
 
 // ── Function table lookup ──────────────────────────────────────────────

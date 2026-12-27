@@ -185,6 +185,10 @@ impl IcedCpu {
                 inv.address,
                 inv.size
             ))),
+            StepResult::Trap { exception_code } => Err(CpuError::Message(format!(
+                "guest trap {exception_code:#010x} at {:#x}",
+                self.regs.rip
+            ))),
         }
     }
 }
@@ -402,6 +406,23 @@ impl CpuEngine for IcedCpu {
                             address: inv.address,
                             size: inv.size,
                             value: inv.value,
+                        },
+                    });
+                }
+                Ok(StepResult::Trap { exception_code }) => {
+                    return Ok(RunUntilHook {
+                        code: CodeHookOutcome {
+                            hit: false,
+                            address: 0,
+                            size: 0,
+                        },
+                        invalid_memory: InvalidMemoryAccess {
+                            hit: true,
+                            exception_code,
+                            access_type: 0,
+                            address: self.regs.rip,
+                            size: 0,
+                            value: 0,
                         },
                     });
                 }

@@ -159,34 +159,78 @@ pub fn handle_get_text_metrics_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let success = metrics_va != 0;
     if success {
         let metrics = resolve_text_metrics(state, hdc);
-        // System fonts are vector (variable-pitch); TMPF_VECTOR = 0x01.
-        let pitch_and_family: u8 = 0x01;
-
-        // TEXTMETRICW: 11 LONGs, 4 WCHARs, 5 BYTEs, 3 pad bytes = 60 bytes.
-        // The char fields widen to WCHAR (44..51) and the flags shift to
-        // 52..56 — the layout verified by the TextMetricW const-assert table.
-        with_typed_write::<TextMetricW, _, _>(engine, metrics_va, |tm| {
-            tm.height = metrics.height;
-            tm.ascent = metrics.ascent;
-            tm.descent = metrics.descent;
-            tm.internal_leading = metrics.internal_leading;
-            tm.external_leading = metrics.external_leading;
-            tm.avg_char_width = metrics.avg_width;
-            tm.max_char_width = metrics.max_width;
-            tm.weight = metrics.weight;
-            tm.overhang = 0;
-            tm.digitized_aspect_x = 0;
-            tm.digitized_aspect_y = 0;
-            tm.italic = u8::from(metrics.italic);
-            tm.pitch_and_family = pitch_and_family;
-            tm.charset = metrics.charset;
-            Ok(())
-        })
-        .context("failed to write TEXTMETRICW")?;
+        write_text_metrics_w(engine, metrics_va, &metrics)?;
     }
 
     let return_value = u64::from(success);
     ctx.finish(return_value)
+}
+
+/// Writes `metrics` as a `TEXTMETRICW` at `metrics_va`.
+fn write_text_metrics_w(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    metrics_va: u64,
+    metrics: &TextMetrics,
+) -> Result<()> {
+    // System fonts are vector (variable-pitch); TMPF_VECTOR = 0x01.
+    let pitch_and_family: u8 = 0x01;
+
+    // TEXTMETRICW: 11 LONGs, 4 WCHARs, 5 BYTEs, 3 pad bytes = 60 bytes.
+    // The char fields widen to WCHAR (44..51) and the flags shift to
+    // 52..56 — the layout verified by the TextMetricW const-assert table.
+    with_typed_write::<TextMetricW, _, _>(engine, metrics_va, |tm| {
+        tm.height = metrics.height;
+        tm.ascent = metrics.ascent;
+        tm.descent = metrics.descent;
+        tm.internal_leading = metrics.internal_leading;
+        tm.external_leading = metrics.external_leading;
+        tm.avg_char_width = metrics.avg_width;
+        tm.max_char_width = metrics.max_width;
+        tm.weight = metrics.weight;
+        tm.overhang = 0;
+        tm.digitized_aspect_x = 0;
+        tm.digitized_aspect_y = 0;
+        tm.italic = u8::from(metrics.italic);
+        tm.pitch_and_family = pitch_and_family;
+        tm.charset = metrics.charset;
+        Ok(())
+    })
+    .context("failed to write TEXTMETRICW")
+}
+
+/// Handles `GDI32.dll!GdiGetCharDimensions` (comctl32 v6 dialog-unit sizing).
+///
+/// Wine's definition: the average width is the extent of the 52 ASCII letters,
+/// `(cx / 26 + 1) / 2`; `height` receives `tmHeight`. Returns 0 on failure.
+pub fn handle_gdi_get_char_dimensions(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const ALPHABET: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let hdc = read_arg(engine, ArgReg::Rcx, "GdiGetCharDimensions")?;
+    let metrics_va = read_arg(engine, ArgReg::Rdx, "GdiGetCharDimensions")?;
+    let height_va = read_arg(engine, ArgReg::R8, "GdiGetCharDimensions")?;
+
+    let metrics = resolve_text_metrics(state, hdc);
+    let extent = state.with_font_engine(|state, font_engine| {
+        resolve_dc_font(state, hdc, font_engine).map(|(key, resolved)| {
+            let chars: Vec<u32> = ALPHABET.chars().map(u32::from).collect();
+            font_engine.text_advance_codepoints(&resolved.scaled(), &resolved, &key, &chars)
+        })
+    });
+    // No resolvable font: fall back to the metric average for 52 glyphs.
+    let cx = extent
+        .unwrap_or(metrics.avg_width.saturating_mul(52))
+        .max(0);
+
+    if metrics_va != 0 {
+        write_text_metrics_w(engine, metrics_va, &metrics)?;
+    }
+    if height_va != 0 {
+        crate::guest_memory::write_i32(engine, height_va, metrics.height)
+            .context("GdiGetCharDimensions height")?;
+    }
+    let average = (cx / 26 + 1) / 2;
+    ctx.finish(u64::from(average.unsigned_abs()))
 }
 
 /// Handles `GDI32.dll!SetTextColor` (stores on the DC, returns previous color).

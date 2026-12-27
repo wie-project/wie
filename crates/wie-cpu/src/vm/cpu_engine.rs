@@ -27,8 +27,9 @@ use std::sync::{Arc, RwLock};
 use ahash::AHashMap;
 
 use crate::a64::{
-    EXIT_DIVIDE, EXIT_ILLEGAL, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_UNSUPPORTED, Unit,
-    decode_divide, decode_invalid_access, table_slot, translate_from,
+    EXIT_DIVIDE, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_TRAP, EXIT_UNSUPPORTED, TRAP_BREAKPOINT,
+    TRAP_STACK_BUFFER_OVERRUN, Unit, decode_divide, decode_invalid_access, decode_trap, table_slot,
+    translate_from,
 };
 use crate::exec::HookWindow;
 use crate::iced_cpu::IcedCpu;
@@ -1593,15 +1594,22 @@ impl CpuEngine for VmCpu {
                         },
                     });
                 }
-                // `ud2`: the guest's SEH sees the illegal instruction at its
-                // own address, which is where the context has to stand.
-                Exit::Call(EXIT_ILLEGAL, ip) => {
+                // A guest trap (`ud2`, `int3`, `int 0x29`): the exception is
+                // raised at the trap's own address, so that is where the
+                // context has to stand and what SEH reports. `int 0x29` is the
+                // CRT's fail-fast, and it reaches the host as the stack buffer
+                // overrun Windows would report.
+                Exit::Call(code, ip) if code & 0x0F == EXIT_TRAP => {
                     self.rip = ip;
                     return Ok(RunUntilHook {
                         code: CodeHookOutcome::default(),
                         invalid_memory: InvalidMemoryAccess {
                             hit: true,
-                            exception_code: exception_code::ILLEGAL_INSTRUCTION,
+                            exception_code: match decode_trap(code) {
+                                TRAP_BREAKPOINT => exception_code::BREAKPOINT,
+                                TRAP_STACK_BUFFER_OVERRUN => exception_code::STACK_BUFFER_OVERRUN,
+                                _ => exception_code::ILLEGAL_INSTRUCTION,
+                            },
                             access_type: 0,
                             address: ip,
                             size: 0,
@@ -2072,5 +2080,563 @@ mod tests {
         // Unsupported values, as the JIT's `allows_execute(u32)` treated them.
         assert!(loses_execute(0x1234));
         assert!(loses_execute(0));
+    }
+
+    const TEST_CODE: u64 = 0x10_0000;
+    const TEST_STACK: u64 = 0x20_0000;
+    const TEST_DATA: u64 = 0x30_0000;
+    const TEST_SENTINEL: u64 = 0xDEAD_0000;
+
+    fn run_slot(
+        vm: &mut VmCpu,
+        iced: &mut IcedCpu,
+        entry: u64,
+        ctx: &ThreadContext,
+    ) -> (ThreadContext, ThreadContext) {
+        let rsp = TEST_STACK + 0x3000;
+        let mut run_ctx = ctx.clone();
+        run_ctx.gpr[4] = rsp;
+        run_ctx.rip = entry;
+        for cpu in [&mut *vm as &mut dyn CpuEngine, &mut *iced] {
+            cpu.mem_write(rsp, &TEST_SENTINEL.to_le_bytes())
+                .expect("write return sentinel");
+            cpu.restore_thread_context(&run_ctx);
+        }
+        vm.run_until_stop(
+            entry,
+            TEST_SENTINEL,
+            0,
+            0,
+            TEST_SENTINEL,
+            TEST_SENTINEL + 0x1000,
+        )
+        .expect("vm run");
+        iced.run_until_stop(
+            entry,
+            TEST_SENTINEL,
+            0,
+            0,
+            TEST_SENTINEL,
+            TEST_SENTINEL + 0x1000,
+        )
+        .expect("iced run");
+        (vm.snapshot_thread_context(), iced.snapshot_thread_context())
+    }
+
+    /// Differential VM-vs-Iced test for `vpmaskmovd`/`vpmaskmovq` (loads +
+    /// fault suppression) and `pcmpestri`/`vpcmpestri` (all 128 `imm8` modes,
+    /// length edge cases, flags, and memory/VEX forms) in a single `VmCpu`
+    /// instance (macOS Hypervisor.framework permits one VM per process).
+    ///
+    /// Skips cleanly when run from an unsigned `cargo test` binary without the
+    /// hypervisor entitlement (`0xfae94007`); signing the test binary with
+    /// `tools/hv-probe/hypervisor.plist` executes all checks on hardware.
+    #[test]
+    fn vm_vpmaskmov_and_pcmpestri_match_iced_without_fallback() {
+        let mut vm = match VmCpu::open() {
+            Ok(vm) => vm,
+            Err(err) if err.contains("0xfae94007") => return,
+            Err(err) => panic!("open VmCpu: {err}"),
+        };
+        let mut iced = IcedCpu::open_x86_64();
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_map(TEST_CODE, 0x4000, RwxPerms::ALL)
+                .expect("map code");
+            cpu.mem_map(TEST_STACK, 0x4000, RwxPerms::READ_WRITE)
+                .expect("map stack");
+            cpu.mem_map(TEST_DATA, 0x2000, RwxPerms::READ_WRITE)
+                .expect("map data");
+        }
+
+        // ── 1. vpmaskmovd / vpmaskmovq (256-bit, 128-bit, aliasing, flags) ──
+        let mut data = [0_u8; 64];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let vpmask_entry = TEST_CODE;
+        let vpmask_code = [
+            0xc4, 0xe2, 0x6d, 0x8c, 0x01, // vpmaskmovd ymm0, ymm2, [rcx]
+            0xc4, 0xe2, 0x69, 0x8c, 0x19, // vpmaskmovd xmm3, xmm2, [rcx]
+            0xc4, 0xe2, 0xed, 0x8c, 0x21, // vpmaskmovq ymm4, ymm2, [rcx]
+            0xc4, 0xe2, 0xe9, 0x8c, 0x29, // vpmaskmovq xmm5, xmm2, [rcx]
+            0xc4, 0xe2, 0x6d, 0x8c, 0x11, // vpmaskmovd ymm2, ymm2, [rcx]
+            0xc3, // ret
+        ];
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_write(vpmask_entry, &vpmask_code)
+                .expect("write vpmask");
+            cpu.mem_write(TEST_DATA, &data).expect("write data");
+        }
+        let masks: &[(u128, u128)] = &[
+            (0, 0),
+            (u128::MAX, u128::MAX),
+            (
+                0x7fff_ffff_8000_0000_7fff_ffff_8000_0000,
+                0x8000_0001_7fff_ffff_8000_0000_0000_0001,
+            ),
+            (
+                0x8000_0000_0000_0000_0000_0000_8000_0000,
+                0x0000_0000_8000_0000_8000_0000_0000_0000,
+            ),
+        ];
+        let nzcv_mask: u64 = (1 << 0) | (1 << 6) | (1 << 7) | (1 << 11);
+        for &(mask_lo, mask_hi) in masks {
+            let mut ctx = ThreadContext::new();
+            ctx.gpr[1] = TEST_DATA; // rcx
+            ctx.rflags = crate::Rflags::from(0x202 | nzcv_mask);
+            // Pre-fill upper halves of xmm3/xmm5 to confirm VEX.128 zeroes them.
+            ctx.ymm_hi[3] = 0xDEAD_BEEF_CAFE_BABE_1122_3344_5566_7788;
+            ctx.ymm_hi[5] = 0xDEAD_BEEF_CAFE_BABE_1122_3344_5566_7788;
+            ctx.xmm[2] = mask_lo;
+            ctx.ymm_hi[2] = mask_hi;
+
+            let (vm_ctx, iced_ctx) = run_slot(&mut vm, &mut iced, vpmask_entry, &ctx);
+            assert_eq!(vm.steps, 0, "vpmaskmovd/q triggered interpreter fallback");
+            for reg in [0, 2, 3, 4, 5] {
+                assert_eq!(
+                    vm_ctx.xmm[reg], iced_ctx.xmm[reg],
+                    "xmm{reg} mismatch for mask ({mask_lo:#x}, {mask_hi:#x})"
+                );
+                assert_eq!(
+                    vm_ctx.ymm_hi[reg], iced_ctx.ymm_hi[reg],
+                    "ymm{reg}_hi mismatch for mask ({mask_lo:#x}, {mask_hi:#x})"
+                );
+            }
+            assert_eq!(
+                u64::from(vm_ctx.rflags) & nzcv_mask,
+                u64::from(iced_ctx.rflags) & nzcv_mask,
+                "vpmaskmovd/q clobbered flags"
+            );
+        }
+
+        // ── 2. vpmaskmovd fault suppression on masked-out unmapped lanes ──
+        let fault_entry = TEST_CODE + 0x100;
+        let fault_code = [
+            0xc4, 0xe2, 0x6d, 0x8c, 0x01, // vpmaskmovd ymm0, ymm2, [rcx]
+            0xc3, // ret
+        ];
+        vm.mem_write(fault_entry, &fault_code)
+            .expect("write fault code");
+        let tail_addr = TEST_DATA + 0x1ff0;
+        let expected_lo: [u8; 16] = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x01,
+        ];
+        vm.mem_write(tail_addr, &expected_lo).expect("write tail");
+        let rsp = TEST_STACK + 0x3000;
+        vm.mem_write(rsp, &TEST_SENTINEL.to_le_bytes())
+            .expect("sentinel");
+        let mut fctx = ThreadContext::new();
+        fctx.gpr[4] = rsp;
+        fctx.rip = fault_entry;
+        fctx.gpr[1] = tail_addr; // rcx: lanes 4..8 lie in unmapped page at TEST_DATA + 0x2000
+        fctx.xmm[2] = 0x0000_0000_8000_0000_7fff_ffff_8000_0000;
+        fctx.ymm_hi[2] = 0x7fff_ffff_7fff_ffff_7fff_ffff_7fff_ffff;
+        fctx.ymm_hi[0] = u128::MAX;
+        vm.restore_thread_context(&fctx);
+        let stop = vm
+            .run_until_stop(
+                fault_entry,
+                TEST_SENTINEL,
+                0,
+                0,
+                TEST_SENTINEL,
+                TEST_SENTINEL + 0x1000,
+            )
+            .expect("masked-out unmapped lanes must not fault");
+        assert!(
+            !stop.invalid_memory.hit,
+            "unexpected fault on masked-out lanes: {:?}",
+            stop.invalid_memory
+        );
+        assert_eq!(vm.steps, 0, "vpmaskmovd triggered interpreter fallback");
+        let out = vm.snapshot_thread_context();
+        let got_lo = out.xmm[0].to_le_bytes();
+        assert_eq!(&got_lo[0..4], &expected_lo[0..4]);
+        assert_eq!(&got_lo[4..8], &[0; 4]);
+        assert_eq!(&got_lo[8..12], &expected_lo[8..12]);
+        assert_eq!(&got_lo[12..16], &[0; 4]);
+        assert_eq!(out.ymm_hi[0], 0);
+
+        // ── 3. pcmpestri across all 128 imm8 modes + length edge cases ──
+        let a_val = u128::from_le_bytes([
+            b'a', b'z', 0x80, 0x7f, 0x00, b'b', 0xff, 0x01, b'c', b'd', 0xf0, 0x10, b'x', b'y',
+            0x00, b'm',
+        ]);
+        let b_val = u128::from_le_bytes([
+            b'b', b'c', b'a', b'z', 0x80, 0x7f, 0x00, 0xfe, 0x02, b'm', 0x05, b'a', b'z', 0x80,
+            0x7f, 0x00,
+        ]);
+        let lengths: &[(u64, u64)] = &[
+            (0, 0),
+            (0, 5),
+            (5, 0),
+            (4, 16),
+            (16, 16),
+            (25, 30),
+            ((-3_i32) as u32 as u64, (-7_i32) as u32 as u64),
+            (i32::MIN as u32 as u64, 8),
+        ];
+        let flag_mask: u64 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_write(TEST_DATA, &b_val.to_le_bytes())
+                .expect("write b_val");
+        }
+        let pcmp_base = TEST_CODE + 0x1000;
+        for imm in 0_u8..128 {
+            let entry = pcmp_base + u64::from(imm) * 16;
+            let code_reg = [0x66, 0x0f, 0x3a, 0x61, 0xf0, imm, 0xc3];
+            for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+                cpu.mem_write(entry, &code_reg).expect("write pcmpestri");
+            }
+            for &(rax, rdx) in lengths {
+                let mut ctx = ThreadContext::new();
+                ctx.gpr[0] = rax;
+                ctx.gpr[2] = rdx;
+                // Non-zero upper 32 bits of RCX to verify zero-extension.
+                ctx.gpr[1] = 0xDEAD_BEEF_1234_5678;
+                // Pre-set AF and PF to confirm pcmpestri clears them.
+                ctx.rflags = crate::Rflags::from(0x202 | (1 << 2) | (1 << 4));
+                ctx.xmm[6] = a_val;
+                ctx.xmm[0] = b_val;
+
+                let (vm_ctx, iced_ctx) = run_slot(&mut vm, &mut iced, entry, &ctx);
+                assert_eq!(
+                    vm.steps, 0,
+                    "pcmpestri imm={imm:#04x} triggered interpreter fallback"
+                );
+                assert_eq!(
+                    vm_ctx.gpr[1], iced_ctx.gpr[1],
+                    "RCX mismatch for imm={imm:#04x} rax={rax:#x} rdx={rdx:#x}"
+                );
+                assert_eq!(
+                    u64::from(vm_ctx.rflags) & flag_mask,
+                    u64::from(iced_ctx.rflags) & flag_mask,
+                    "RFLAGS mismatch for imm={imm:#04x} rax={rax:#x} rdx={rdx:#x}"
+                );
+            }
+        }
+
+        // Memory operand (`pcmpestri xmm6, [rsi], 0x0c`) and VEX (`vpcmpestri xmm6, xmm0, 0x3b`).
+        for (i, (name, code)) in [
+            (
+                "pcmpestri mem",
+                &[0x66, 0x0f, 0x3a, 0x61, 0x36, 0x0c, 0xc3][..],
+            ),
+            (
+                "vpcmpestri reg",
+                &[0xc4, 0xe3, 0x79, 0x61, 0xf0, 0x3b, 0xc3][..],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = TEST_CODE + 0x2000 + (i as u64) * 16;
+            for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+                cpu.mem_write(entry, code).expect("write code");
+            }
+            let mut ctx = ThreadContext::new();
+            ctx.gpr[6] = TEST_DATA; // rsi
+            ctx.gpr[0] = 4; // rax
+            ctx.gpr[2] = 16; // rdx
+            ctx.gpr[1] = u64::MAX; // rcx
+            ctx.xmm[6] = a_val;
+            ctx.xmm[0] = b_val;
+
+            let (vm_ctx, iced_ctx) = run_slot(&mut vm, &mut iced, entry, &ctx);
+            assert_eq!(vm.steps, 0, "{name} triggered interpreter fallback");
+            assert_eq!(vm_ctx.gpr[1], iced_ctx.gpr[1], "{name} RCX mismatch");
+            assert_eq!(
+                u64::from(vm_ctx.rflags) & flag_mask,
+                u64::from(iced_ctx.rflags) & flag_mask,
+                "{name} RFLAGS mismatch"
+            );
+        }
+    }
+
+    /// Differential VM-vs-Iced test for `shld`/`shrd`: both widths, immediate
+    /// and `cl` counts, a zero count (flags untouched), and a memory
+    /// destination, with no interpreter fallback.
+    #[test]
+    fn vm_shld_shrd_match_iced_without_fallback() {
+        let mut vm = match VmCpu::open() {
+            Ok(vm) => vm,
+            Err(err) if err.contains("0xfae94007") => return,
+            Err(err) => panic!("open VmCpu: {err}"),
+        };
+        let mut iced = IcedCpu::open_x86_64();
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_map(TEST_CODE, 0x4000, RwxPerms::ALL)
+                .expect("map code");
+            cpu.mem_map(TEST_STACK, 0x4000, RwxPerms::READ_WRITE)
+                .expect("map stack");
+            cpu.mem_map(TEST_DATA, 0x2000, RwxPerms::READ_WRITE)
+                .expect("map data");
+        }
+        let forms: &[&[u8]] = &[
+            &[0x41, 0x0f, 0xa4, 0xd8, 0x01], // shld r8d, ebx, 1
+            &[0x0f, 0xa4, 0xf8, 0x01],       // shld eax, edi, 1
+            &[0x0f, 0xa4, 0xd0, 0x0d],       // shld eax, edx, 13
+            &[0x0f, 0xac, 0xd0, 0x07],       // shrd eax, edx, 7
+            &[0x0f, 0xa5, 0xd0],             // shld eax, edx, cl
+            &[0x0f, 0xad, 0xd0],             // shrd eax, edx, cl
+            &[0x48, 0x0f, 0xa4, 0xd0, 0x01], // shld rax, rdx, 1
+            &[0x48, 0x0f, 0xa4, 0xd0, 0x29], // shld rax, rdx, 41
+            &[0x48, 0x0f, 0xac, 0xd0, 0x3f], // shrd rax, rdx, 63
+            &[0x48, 0x0f, 0xa5, 0xd0],       // shld rax, rdx, cl
+            &[0x48, 0x0f, 0xad, 0xd0],       // shrd rax, rdx, cl
+            &[0x0f, 0xa4, 0x13, 0x05],       // shld [rbx], edx, 5
+            &[0x48, 0x0f, 0xad, 0x13],       // shrd [rbx], rdx, cl
+        ];
+        // (rax, rdx, cl); rbx points at the memory operand, which starts as rax.
+        let inputs: &[(u64, u64, u64)] = &[
+            (0x8123_4567_89ab_cdef, 0xf00d_beef_1234_5678, 0),
+            (0x0000_0000_8000_0001, 0x8000_0000_0000_0001, 1),
+            (0x7fff_ffff_ffff_ffff, 0x0123_4567_89ab_cdef, 31),
+            (0xffff_ffff_0000_0001, 0x0000_0000_ffff_fffe, 33),
+            (0x4000_0000_0000_0000, 0xffff_ffff_ffff_ffff, 63),
+        ];
+        let flag_mask: u64 = 0x8c5; // CF PF ZF SF OF; AF is undefined
+        for (n, form) in forms.iter().enumerate() {
+            let entry = TEST_CODE + 0x40 * n as u64;
+            let mut code = form.to_vec();
+            code.push(0xc3);
+            for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+                cpu.mem_write(entry, &code).expect("write form");
+            }
+            for &(rax, rdx, cl) in inputs {
+                for flags_in in [0x202_u64, 0x202 | flag_mask] {
+                    for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+                        cpu.mem_write(TEST_DATA, &rax.to_le_bytes())
+                            .expect("write data");
+                    }
+                    let mut ctx = ThreadContext::new();
+                    ctx.gpr[0] = rax;
+                    ctx.gpr[1] = cl;
+                    ctx.gpr[2] = rdx;
+                    ctx.gpr[3] = TEST_DATA;
+                    ctx.gpr[7] = !rdx;
+                    ctx.gpr[8] = rax.rotate_right(9);
+                    ctx.rflags = crate::Rflags::from(flags_in);
+                    let (v, i) = run_slot(&mut vm, &mut iced, entry, &ctx);
+                    let what = format!("{form:02x?} rax={rax:#x} rdx={rdx:#x} cl={cl}");
+                    assert_eq!(vm.steps, 0, "{what}: interpreter fallback");
+                    assert_eq!(v.gpr, i.gpr, "{what}: registers");
+                    // `OF` is defined for a count of one only.
+                    let prefixed = matches!(form[0], 0x41 | 0x48);
+                    let opcode = form[usize::from(prefixed) + 1];
+                    let raw = if matches!(opcode, 0xa4 | 0xac) {
+                        u64::from(form[form.len() - 1])
+                    } else {
+                        cl
+                    };
+                    let count = raw & if form[0] == 0x48 { 63 } else { 31 };
+                    let checked = if count == 1 {
+                        flag_mask
+                    } else {
+                        flag_mask & !0x800
+                    };
+                    assert_eq!(
+                        u64::from(v.rflags) & checked,
+                        u64::from(i.rflags) & checked,
+                        "{what}: flags (in {flags_in:#x})"
+                    );
+                    let (mut vd, mut id) = ([0_u8; 8], [0_u8; 8]);
+                    vm.mem_read(TEST_DATA, &mut vd).expect("vm data");
+                    iced.mem_read(TEST_DATA, &mut id).expect("iced data");
+                    assert_eq!(vd, id, "{what}: memory");
+                }
+            }
+        }
+    }
+
+    /// Differential VM-vs-Iced test for `vpclmulqdq`: 128-bit and 256-bit forms,
+    /// all four `imm8` lane selectors, register/memory sources, and dst==src2
+    /// aliasing, with no interpreter fallback.
+    #[test]
+    fn vm_vpclmulqdq_match_iced_without_fallback() {
+        let mut vm = match VmCpu::open() {
+            Ok(vm) => vm,
+            Err(err) if err.contains("0xfae94007") => return,
+            Err(err) => panic!("open VmCpu: {err}"),
+        };
+        let mut iced = IcedCpu::open_x86_64();
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_map(TEST_CODE, 0x4000, RwxPerms::ALL)
+                .expect("map code");
+            cpu.mem_map(TEST_STACK, 0x4000, RwxPerms::READ_WRITE)
+                .expect("map stack");
+            cpu.mem_map(TEST_DATA, 0x2000, RwxPerms::READ_WRITE)
+                .expect("map data");
+        }
+        let forms: &[&[u8]] = &[
+            // Exact encoding from VSCodium/BoringSSL: vpclmulqdq xmm2, xmm2, xmm15, 0x00
+            &[0xc4, 0xc3, 0x69, 0x44, 0xd7, 0x00],
+            // All four imm8 lane selectors (0x00, 0x01, 0x10, 0x11)
+            &[0xc4, 0xe3, 0x71, 0x44, 0xc2, 0x00], // vpclmulqdq xmm0, xmm1, xmm2, 0x00
+            &[0xc4, 0xe3, 0x71, 0x44, 0xc2, 0x01], // vpclmulqdq xmm0, xmm1, xmm2, 0x01
+            &[0xc4, 0xe3, 0x71, 0x44, 0xc2, 0x10], // vpclmulqdq xmm0, xmm1, xmm2, 0x10
+            &[0xc4, 0xe3, 0x71, 0x44, 0xc2, 0x11], // vpclmulqdq xmm0, xmm1, xmm2, 0x11
+            // dst == src2 aliasing
+            &[0xc4, 0xe3, 0x71, 0x44, 0xd2, 0x10], // vpclmulqdq xmm2, xmm1, xmm2, 0x10
+            // 128-bit memory operand [rbx]
+            &[0xc4, 0xe3, 0x71, 0x44, 0x03, 0x01], // vpclmulqdq xmm0, xmm1, [rbx], 0x01
+            // 256-bit YMM register and memory operands
+            &[0xc4, 0xe3, 0x75, 0x44, 0xc2, 0x11], // vpclmulqdq ymm0, ymm1, ymm2, 0x11
+            &[0xc4, 0xe3, 0x75, 0x44, 0x03, 0x10], // vpclmulqdq ymm0, ymm1, [rbx], 0x10
+        ];
+        let mem_bytes: [u8; 32] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10, 0x13, 0x57, 0x9b, 0xdf, 0x24, 0x68, 0xac, 0xf0, 0xaa, 0x55, 0xcc, 0x33,
+            0x99, 0x66, 0xff, 0x01,
+        ];
+        for (n, form) in forms.iter().enumerate() {
+            let entry = TEST_CODE + 0x40 * n as u64;
+            let mut code = form.to_vec();
+            code.push(0xc3);
+            for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+                cpu.mem_write(entry, &code).expect("write form");
+                cpu.mem_write(TEST_DATA, &mem_bytes).expect("write data");
+            }
+            let mut ctx = ThreadContext::new();
+            ctx.gpr[3] = TEST_DATA; // rbx
+            ctx.xmm[0] = 0xdead_beef_cafe_babe_0123_4567_89ab_cdef;
+            ctx.ymm_hi[0] = 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff;
+            ctx.xmm[1] = 0x8000_0000_0000_0003_7fff_ffff_ffff_fffe;
+            ctx.ymm_hi[1] = 0x1234_5678_9abc_def0_0fed_cba9_8765_4321;
+            ctx.xmm[2] = 0x0000_0001_0000_0005_a5a5_5a5a_f00d_face;
+            ctx.ymm_hi[2] = 0x55aa_55aa_33cc_33cc_0f0f_f0f0_8181_1818;
+            ctx.xmm[15] = 0xc200_0000_0000_0000_0000_0000_0000_0001;
+            ctx.ymm_hi[15] = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+            let (v, i) = run_slot(&mut vm, &mut iced, entry, &ctx);
+            let what = format!("{form:02x?}");
+            assert_eq!(vm.steps, 0, "{what}: interpreter fallback");
+            assert_eq!(v.xmm, i.xmm, "{what}: xmm mismatch");
+            assert_eq!(v.ymm_hi, i.ymm_hi, "{what}: ymm_hi mismatch");
+        }
+    }
+
+    /// `int 0x29` (`__fastfail`) and `pop qword [rsp+0xa0]`: the two
+    /// instructions Audacity's Qt startup used to hand to the interpreter on
+    /// every hit.
+    ///
+    /// The trap has to arrive as the exception the reference interpreter raises
+    /// — `STACK_BUFFER_OVERRUN`, at the trap's own address — and the pop has to
+    /// store where `pop` stores: at an address formed from the *incremented*
+    /// `rsp`, so `pop [rsp+0xa0]` writes to `old_rsp + 0xa8`. Skips without the
+    /// hypervisor entitlement, like its neighbours.
+    #[test]
+    fn vm_trap_and_pop_to_memory_match_iced_without_fallback() {
+        SLICE_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut vm = match VmCpu::open() {
+            Ok(vm) => vm,
+            Err(err) if err.contains("0xfae94007") => return,
+            Err(err) => panic!("open VmCpu: {err}"),
+        };
+        let mut iced = IcedCpu::open_x86_64();
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_map(TEST_CODE, 0x4000, RwxPerms::ALL)
+                .expect("map code");
+            cpu.mem_map(TEST_STACK, 0x4000, RwxPerms::READ_WRITE)
+                .expect("map stack");
+        }
+
+        // ── 1. `int 0x29` is a trap, not an interpreter step ──
+        let trap_entry = TEST_CODE;
+        let trap_code = [0xcd, 0x29];
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_write(trap_entry, &trap_code)
+                .expect("write int 0x29");
+        }
+        let mut ctx = ThreadContext::new();
+        ctx.gpr[4] = TEST_STACK + 0x3000;
+        ctx.rip = trap_entry;
+        let mut hooks = Vec::new();
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.restore_thread_context(&ctx);
+            hooks.push(
+                cpu.run_until_stop(
+                    trap_entry,
+                    TEST_SENTINEL,
+                    0,
+                    0,
+                    TEST_SENTINEL,
+                    TEST_SENTINEL + 0x1000,
+                )
+                .expect("run int 0x29"),
+            );
+        }
+        assert_eq!(vm.steps, 0, "int 0x29 hit the interpreter fallback");
+        for (name, hook) in ["vm", "iced"].into_iter().zip(&hooks) {
+            assert!(hook.invalid_memory.hit, "{name}: int 0x29 must raise");
+            assert_eq!(
+                hook.invalid_memory.exception_code,
+                exception_code::STACK_BUFFER_OVERRUN,
+                "{name}: __fastfail is a stack buffer overrun"
+            );
+            assert_eq!(
+                hook.invalid_memory.address, trap_entry,
+                "{name}: the exception belongs to the trap's address"
+            );
+        }
+
+        // ── 2. `pop qword [rsp+0xa0]` stores through the popped `rsp` ──
+        let pop_entry = TEST_CODE + 0x100;
+        let pop_value: u64 = 0x1111_2222_3333_4444;
+        let rsp = TEST_STACK + 0x3000;
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.mem_write(pop_entry, &[0x8f, 0x84, 0x24, 0xa0, 0x00, 0x00, 0x00, 0xc3])
+                .expect("write pop [rsp+0xa0]");
+            // The popped value, then the return address `ret` stops on.
+            cpu.mem_write(rsp, &pop_value.to_le_bytes())
+                .expect("write popped value");
+            cpu.mem_write(rsp + 8, &TEST_SENTINEL.to_le_bytes())
+                .expect("write return sentinel");
+        }
+        let mut ctx = ThreadContext::new();
+        ctx.gpr[4] = rsp;
+        ctx.rip = pop_entry;
+        let mut after = Vec::new();
+        for cpu in [&mut vm as &mut dyn CpuEngine, &mut iced] {
+            cpu.restore_thread_context(&ctx);
+            cpu.run_until_stop(
+                pop_entry,
+                TEST_SENTINEL,
+                0,
+                0,
+                TEST_SENTINEL,
+                TEST_SENTINEL + 0x1000,
+            )
+            .expect("run pop [rsp+0xa0]");
+            after.push(cpu.snapshot_thread_context());
+        }
+        assert_eq!(
+            vm.steps, 0,
+            "pop qword [rsp+0xa0] hit the interpreter fallback"
+        );
+        // The pop moves `rsp` by 8 and the `ret` that ends the run by another
+        // 8, so both engines must land the same 16 bytes up.
+        assert_eq!(after[0].gpr[4], rsp + 16, "the pop still moves rsp by 8");
+        assert_eq!(after[0].gpr[4], after[1].gpr[4], "rsp mismatch");
+        let mut stored = [0_u8; 8];
+        vm.mem_read(rsp + 0xa8, &mut stored)
+            .expect("read the store");
+        let mut iced_stored = [0_u8; 8];
+        iced.mem_read(rsp + 0xa8, &mut iced_stored)
+            .expect("read the store");
+        assert_eq!(
+            u64::from_le_bytes(stored),
+            pop_value,
+            "pop [rsp+0xa0] writes old_rsp + 0xa8, not old_rsp + 0xa0"
+        );
+        assert_eq!(stored, iced_stored, "store bytes differ from iced");
+        let mut untouched = [0_u8; 8];
+        vm.mem_read(rsp + 0xa0, &mut untouched)
+            .expect("read the un-popped slot");
+        assert_eq!(
+            u64::from_le_bytes(untouched),
+            0,
+            "the pre-increment address must stay untouched"
+        );
     }
 }

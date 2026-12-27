@@ -7,6 +7,7 @@ use crate::hv::{GUEST_STACK_TOP, Registers};
 const RAX: usize = 0;
 const RCX: usize = 1;
 const RDX: usize = 2;
+const RBP: usize = 5;
 const INDEFINITE: u64 = 1 << 63;
 const DEFAULT_NAN: u64 = 0xFFF8_0000_0000_0000;
 const QNAN_A: u64 = 0x7FF8_0000_0000_000A;
@@ -368,6 +369,30 @@ impl Scenarios<'_> {
         Ok(())
     }
 
+    /// `cmp r/m32, imm32` whose flags nobody reads discards its result, and the
+    /// translator used to discard it into `x31` — which is `SP`, not `ZR`, in
+    /// the `add`/`sub` immediate forms. `sp` is the shadow return stack, so the
+    /// unit returned through whatever `[sp]` then held. Found as a real fault in
+    /// VSCodium (`uv_async_send`, `cmp ebp, 0x1df`), where the wild return
+    /// landed on an unmapped address.
+    ///
+    /// `rbp` is far outside anything the harness maps on purpose: `rbp - 0x1df`
+    /// addresses nothing, so the bug shows up as a fault at the `ret` rather
+    /// than as a wrong answer.
+    fn a_dead_compare_against_a_constant_keeps_the_shadow_stack(&mut self) -> Result<(), String> {
+        let code = self.place(&[
+            0x81, 0xfd, 0xdf, 0x01, 0x00, 0x00, // cmp ebp, 0x1df   (flags dead)
+            0xa8, 0x04, // test al, 4        (these flags are the live ones)
+            0xb8, 0x2a, 0x00, 0x00, 0x00, // mov eax, 42
+            0xc3, // ret
+        ]);
+        let mut regs = Registers::default();
+        regs.gpr[RBP] = 0x1000_0000_0000;
+        let out = self.call(code, regs)?;
+        self.expect("cmp r/m32, imm32 with dead flags", out.gpr[RAX], 42);
+        Ok(())
+    }
+
     /// The guest can name any address, and the translator lives in the upper
     /// half of the same address space. Every access the guest can make has to
     /// be refused when it points there, or the guest reads the code cache, the
@@ -652,6 +677,7 @@ pub(super) fn run(engine: &mut Engine, free: u64) -> Result<u32, String> {
     scenarios.control_flow()?;
     scenarios.rarer_integer_forms()?;
     scenarios.rotate_memory_dead_flags()?;
+    scenarios.a_dead_compare_against_a_constant_keeps_the_shadow_stack()?;
     scenarios.upper_half_access()?;
     scenarios.tbz_bit_63_is_not_tested()?;
     scenarios.stage1_invalidation()?;

@@ -8,8 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
-use wie_cli::commands::{RunSetup, StageMode, prepare_run};
-use wie_cli::{reject_micro_only_flags, resolve_run_root};
+use wie_cli::commands::{RunSetup, StageMode, install_into, prepare_run, resolve_run_target};
+use wie_cli::reject_micro_only_flags;
 
 /// A temp directory removed on drop; PID-scoped so parallel tests stay
 /// disjoint and a crashed earlier run cannot leave a colliding dir behind.
@@ -217,29 +217,33 @@ fn prepare_run_rejects_a_missing_source_before_the_session_starts() {
 }
 
 #[test]
-fn resolve_run_root_passes_through_and_rejects_the_conflict() {
-    // An explicit `--root` passes through unchanged.
-    let root = PathBuf::from("/tmp/wie-it-root");
+fn installed_app_resolves_and_keeps_its_program_files_cwd() {
+    let source = TempDir::new("installed-src");
+    fake_exe(source.path(), "MyApp.exe");
+    std::fs::write(source.path().join("data.bin"), b"data").expect("write data");
+    let bottle = TempDir::new("installed-bottle");
+
+    let (name, _) = install_into(bottle.path(), source.path(), Some("myapp"), None, false)
+        .expect("install app folder");
+    assert_eq!(name, "myapp");
+
+    let resolved = resolve_run_target(bottle.path(), Path::new("myapp"), true)
+        .expect("resolve installed app for --gui");
+    assert!(resolved.in_bottle);
+    let prepared = prepare_run(
+        &resolved.path,
+        RunSetup {
+            bottle_root: Some(bottle.path()),
+            drive_d_root: None,
+            stage: StageMode::ExeOnly,
+            guest_args: &[],
+        },
+    )
+    .expect("prepare installed app");
     assert_eq!(
-        resolve_run_root(None, Some(root.clone())).expect("root passthrough"),
-        Some(root.clone())
-    );
-    // Neither flag: `None`, leaving the `WIE_ROOT` fallback to the resolver.
-    assert_eq!(resolve_run_root(None, None).expect("no flags"), None);
-    // Both flags: rejected even on direct construction (clap blocks it at
-    // parse time; this guards tests and future callers).
-    let err = resolve_run_root(Some("games".to_owned()), Some(root))
-        .expect_err("--bottle and --root must be rejected together");
-    assert!(
-        err.to_string().contains("mutually exclusive"),
-        "the error names the conflict: {err}"
-    );
-    // A bottle that does not exist is a clear error, not a silent `None`.
-    let err = resolve_run_root(Some("no-such-bottle".to_owned()), None)
-        .expect_err("a missing bottle must fail");
-    assert!(
-        err.to_string().contains("does not exist"),
-        "the error names the missing bottle: {err}"
+        prepared.session_options.current_directory.as_deref(),
+        Some(r"C:\Program Files\myapp"),
+        "an installed app runs with its Program Files folder as cwd"
     );
 }
 

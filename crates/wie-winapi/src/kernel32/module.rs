@@ -1,12 +1,12 @@
 use super::{
     Context, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
     ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND, FAKE_ADVAPI32_MODULE,
-    FAKE_GDI32_MODULE, FAKE_KERNEL32_MODULE, FAKE_NTDLL_MODULE, FAKE_USER32_MODULE,
-    FAKE_WINMM_MODULE, HandlerContext, INVALID_FILE_ATTRIBUTES, Result, WinApiHandlerResult,
-    WinApiState, copy_path_a_to_guest_buffer, copy_path_w_to_guest_buffer, dll_loader,
-    find_resource_by_handle, guest_basename, paths_match_guest, read_ansi_string_from_cpu,
-    read_guest_ansi_lossy, read_guest_utf16_lossy, read_wide_string_from_cpu, register_resource,
-    write_guest_u64,
+    FAKE_COMBASE_MODULE, FAKE_GDI32_MODULE, FAKE_KERNEL32_MODULE, FAKE_NTDLL_MODULE,
+    FAKE_USER32_MODULE, FAKE_WINMM_MODULE, HandlerContext, INVALID_FILE_ATTRIBUTES, Result,
+    WinApiHandlerResult, WinApiState, copy_path_a_to_guest_buffer, copy_path_w_to_guest_buffer,
+    dll_loader, find_resource_by_handle, guest_basename, low_u32, paths_match_guest,
+    read_ansi_string_from_cpu, read_guest_ansi_lossy, read_guest_utf16_lossy,
+    read_wide_string_from_cpu, register_resource, write_guest_u64,
 };
 use crate::user32::lang;
 use crate::win64_args::arg;
@@ -201,14 +201,39 @@ const BUILTIN_FAKE_HANDLES: &[(&str, u64)] = &[
     ("vulkan-1.dll", 0x6103_B000),
     ("winevulkan.dll", 0x6103_B000),
     ("webview2loader.dll", 0x6103_D000),
+    ("combase.dll", FAKE_COMBASE_MODULE),
 ];
 
+/// The fake module handle of a host-served builtin DLL named `name`, following
+/// the API-set alias.
+///
+/// The alias half matters because an API set is a *forwarder*, not a module: on
+/// Windows `api-ms-win-core-winrt-l1-1-0.dll` is `combase.dll`, and a guest that
+/// `LoadLibrary`s the API set — Chromium's delay-load helper does, for
+/// `RoGetActivationFactory` — must get the handle its imports would get, so the
+/// `GetProcAddress` that follows resolves against the module that serves it.
 fn builtin_fake_handle_for_name(name: &str) -> Option<u64> {
     let norm = dll_loader::normalize_dll_name(name);
-    BUILTIN_FAKE_HANDLES
-        .iter()
-        .find(|(lib, _)| *lib == norm.as_str())
-        .map(|(_, h)| *h)
+    let lookup = |library: &str| {
+        BUILTIN_FAKE_HANDLES
+            .iter()
+            .find(|(lib, _)| *lib == library)
+            .map(|(_, h)| *h)
+    };
+    lookup(&norm).or_else(|| {
+        let alias = dll_loader::crt_alias_target(&norm)?;
+        lookup(alias)
+    })
+}
+
+/// True when `name` is an API set that forwards to a host-served builtin.
+///
+/// [`builtin_fake_handle_for_name`] answers such a name through its alias, so
+/// the load policy has to agree that the name is host-served rather than a guest
+/// module to search the disk for.
+pub(crate) fn is_host_builtin_api_set(name: &str) -> bool {
+    dll_loader::crt_alias_target(&dll_loader::normalize_dll_name(name))
+        .is_some_and(|alias| builtin_fake_handle_for_name(alias).is_some())
 }
 
 fn builtin_library_for_fake_handle(handle: u64) -> Option<&'static str> {
@@ -292,12 +317,7 @@ pub(crate) fn resolve_or_load_dll(
 
     // Resolve DLL path via search order.
     let host_path = crate::kernel32::load_stages::timed_search(|| {
-        crate::dll_loader::resolve_dll_path(
-            name,
-            &state.process.main_module_path,
-            &state.file_io.volumes,
-            state.process.main_module_host_dir.as_deref(),
-        )
+        crate::dll_loader::resolve_process_dll_path(state, name)
     });
     let Some(ref host) = host_path else {
         state.module_state.import_resolver = resolver_opt;
@@ -386,7 +406,7 @@ pub(crate) fn resolve_or_load_dll(
         }
         Err(e) => {
             state.module_state.import_resolver = resolver_opt;
-            tracing::warn!("failed to load DLL {}: {e}", name);
+            tracing::warn!("failed to load DLL {}: {e:#}", name);
             state.process.last_error = ERROR_MOD_NOT_FOUND;
             0
         }
@@ -568,6 +588,22 @@ pub fn handle_get_proc_address(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     };
 
     let address = lookup_export(engine, state, module_handle, &proc_name, ordinal)?;
+    if address == 0 {
+        // A miss is either a guest probing the surface (normal) or the first
+        // sign of a feature that will abort: name it at `debug` so a run that
+        // stops later can be traced back to the lookup that returned NULL.
+        let caller = engine
+            .read_rsp()
+            .ok()
+            .and_then(|rsp| crate::guest_memory::read_u64(engine, rsp).ok())
+            .unwrap_or(0);
+        tracing::debug!(
+            module = format_args!("{module_handle:#x}"),
+            proc = %proc_name,
+            caller = format_args!("{caller:#x}"),
+            "GetProcAddress miss"
+        );
+    }
     state.process.last_error = if address == 0 {
         ERROR_PROC_NOT_FOUND
     } else {
@@ -588,6 +624,16 @@ fn lookup_export(
     proc_name: &str,
     ordinal: Option<u16>,
 ) -> Result<u64> {
+    // A hosted DLL may publish an export only at an ordinal (the Winsock 1.1
+    // entry points in `ws2_32`); WIE's dispatch is name-keyed, so translate
+    // before the name lookups rather than reporting `ORDINAL n` as missing.
+    let proc_name = ordinal
+        .and_then(|ordinal| {
+            builtin_library_for_fake_handle(module_handle)
+                .and_then(|library| crate::dispatch_table::resolve_ordinal_export(library, ordinal))
+        })
+        .unwrap_or(proc_name);
+
     // Two modules may export one name, so the module is part of the key.
     let name_key = format!("{module_handle:#x}!{}", proc_name.to_ascii_lowercase());
 
@@ -1135,23 +1181,36 @@ pub(crate) fn module_containing(
     None
 }
 /// Handles `KERNEL32.dll!GetModuleHandleExW`.
+pub fn handle_get_module_handle_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_module_handle_ex(ctx, true)
+}
+/// Handles `KERNEL32.dll!GetModuleHandleExA` — the ANSI spelling, so
+/// `lpModuleName` is captured in the guest code page.
+pub fn handle_get_module_handle_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_module_handle_ex(ctx, false)
+}
+/// Shared body of `GetModuleHandleExA` / `GetModuleHandleExW`.
 ///
 /// Supports `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` (resolve the module
-/// containing `lpModuleName`); otherwise behaves like `GetModuleHandleW` and
-/// writes the handle to `phModule`.
-pub fn handle_get_module_handle_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+/// containing `lpModuleName`); otherwise behaves like `GetModuleHandleA`/`W`
+/// and writes the handle to `phModule`.
+pub(crate) fn get_module_handle_ex(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+) -> Result<WinApiHandlerResult> {
+    const API: &str = "GetModuleHandleEx";
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let environment = ctx.environment;
     let flags = engine
         .read_rcx()
-        .context("failed to read RCX for GetModuleHandleExW")?;
+        .with_context(|| format!("{API}: failed to read RCX"))?;
     let module_name_va = engine
         .read_rdx()
-        .context("failed to read RDX for GetModuleHandleExW")?;
+        .with_context(|| format!("{API}: failed to read RDX"))?;
     let out_va = engine
         .read_r8()
-        .context("failed to read R8 for GetModuleHandleExW")?;
+        .with_context(|| format!("{API}: failed to read R8"))?;
 
     let handle = if flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS != 0 {
         if module_name_va == 0 {
@@ -1164,7 +1223,11 @@ pub fn handle_get_module_handle_ex_w(ctx: &mut HandlerContext<'_>) -> Result<Win
     } else if module_name_va == 0 {
         environment.image_base
     } else {
-        let name = read_wide_string_from_cpu(engine, module_name_va, MAX_PATH)?;
+        let name = if wide {
+            read_wide_string_from_cpu(engine, module_name_va, MAX_PATH)?
+        } else {
+            read_guest_ansi_lossy(engine, module_name_va, MAX_PATH)?
+        };
         resolve_loaded_module_handle(&name, environment.image_base, state)
     };
 
@@ -1274,6 +1337,111 @@ pub fn handle_rtl_lookup_function_entry(
         crate::guest_memory::write_u64(engine, image_base_out, module_base)?;
     }
     ctx.finish(entry_va)
+}
+/// Largest entry count `RtlAddFunctionTable` accepts in one table.
+///
+/// Not a Windows limit: the whole array is read up front, so a count misread
+/// from a damaged stack would otherwise size the allocation.
+const MAX_FUNCTION_TABLE_ENTRIES: u32 = 65_536;
+
+/// Handles `KERNEL32.dll!RtlAddFunctionTable`.
+///
+/// `BOOLEAN RtlAddFunctionTable(PRUNTIME_FUNCTION FunctionTable,
+/// DWORD NumberOfEntries, DWORD64 BaseAddress)` registers unwind data built at
+/// run time — JIT'd code has no `.pdata`. The table is filed under
+/// `BaseAddress`, which the lookups then treat exactly like an image base: the
+/// entry fields are RVAs off it, as the `.pdata` ones are off a module base.
+pub fn handle_rtl_add_function_table(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let table_va = engine
+        .read_rcx()
+        .context("failed to read RCX for RtlAddFunctionTable")?;
+    let count = low_u32(engine.read_rdx()?, "RtlAddFunctionTable entry count")?;
+    let base_address = engine
+        .read_r8()
+        .context("failed to read R8 for RtlAddFunctionTable")?;
+    if table_va == 0 || count == 0 || count > MAX_FUNCTION_TABLE_ENTRIES {
+        state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    let byte_len = usize::try_from(count)
+        .unwrap_or(0)
+        .saturating_mul(crate::exception::RuntimeFunction::SIZE);
+    let mut raw = vec![0_u8; byte_len];
+    engine
+        .mem_read(table_va, &mut raw)
+        .context("failed to read RtlAddFunctionTable entries")?;
+    let entries: Vec<crate::exception::RuntimeFunction> = raw
+        .as_chunks::<{ crate::exception::RuntimeFunction::SIZE }>()
+        .0
+        .iter()
+        .filter_map(|chunk| crate::exception::RuntimeFunction::from_bytes(chunk.as_slice(), 0))
+        .collect();
+
+    let begin_rvas = entries.iter().map(|entry| entry.begin_address).collect();
+    let table = state
+        .kernel
+        .sync
+        .function_tables
+        .entry(base_address)
+        .or_default();
+    table.extend(entries);
+    // `lookup_function_entry` binary-searches and range-checks the first and
+    // last entry, so the merged table has to stay ordered by RVA.
+    table.sort_by_key(|entry| entry.begin_address);
+    state.kernel.sync.dynamic_function_tables.insert(
+        table_va,
+        crate::sync_obj::DynamicFunctionTable {
+            base_address,
+            begin_rvas,
+        },
+    );
+    state.process.last_error = 0;
+    ctx.finish(1)
+}
+
+/// Handles `KERNEL32.dll!RtlDeleteFunctionTable`.
+///
+/// `BOOLEAN RtlDeleteFunctionTable(PRUNTIME_FUNCTION FunctionTable)` drops a
+/// table by the pointer it was added with. Only the functions that table
+/// described go: an unwinder must stop matching stale unwind data once the
+/// owner discards the code, but the image's own `.pdata` entries that happen to
+/// share the base stay.
+pub fn handle_rtl_delete_function_table(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let table_va = engine
+        .read_rcx()
+        .context("failed to read RCX for RtlDeleteFunctionTable")?;
+    let Some(removed) = state.kernel.sync.dynamic_function_tables.remove(&table_va) else {
+        // A table WIE never registered: an `RtlInstallFunctionTableCallback`
+        // identifier arrives the same way, tagged in its low bits and with no
+        // entries to remove. Windows reports success for an unknown table, and
+        // failing here would only make a guest's teardown path noisier.
+        return ctx.finish(1);
+    };
+    let mut begins = removed.begin_rvas;
+    begins.sort_unstable();
+    if let Some(entries) = state
+        .kernel
+        .sync
+        .function_tables
+        .get_mut(&removed.base_address)
+    {
+        entries.retain(|entry| begins.binary_search(&entry.begin_address).is_err());
+        if entries.is_empty() {
+            state
+                .kernel
+                .sync
+                .function_tables
+                .remove(&removed.base_address);
+        }
+    }
+    state.process.last_error = 0;
+    ctx.finish(1)
 }
 /// Handles `KERNEL32.dll!RtlUnwind` — same forced-unwind machinery as
 /// `RtlUnwindEx` (the extra history-table argument is absent here).
@@ -2114,6 +2282,10 @@ pub fn handle_enum_resource_names_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
 #[cfg(test)]
 mod tests {
     use super::resolve_windows_dll_path;
+    use super::{
+        handle_rtl_add_function_table, handle_rtl_delete_function_table,
+        handle_rtl_lookup_function_entry,
+    };
     use crate::WinApiEnvironment;
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
     use wie_cpu::{CpuEngine, IcedCpu};
@@ -2355,5 +2527,129 @@ mod tests {
             crate::vfs::guest_dir_of(r"C:/App/main.exe"),
             Some(r"C:\App".to_owned())
         );
+    }
+
+    /// One `RUNTIME_FUNCTION` as the guest's dynamic table holds it: RVAs off
+    /// the base the table was registered with.
+    fn push_runtime_function(raw: &mut Vec<u8>, begin: u32, end: u32, unwind: u32) {
+        raw.extend_from_slice(&begin.to_le_bytes());
+        raw.extend_from_slice(&end.to_le_bytes());
+        raw.extend_from_slice(&unwind.to_le_bytes());
+    }
+
+    #[test]
+    fn k32_rtl_add_function_table_feeds_lookups_and_delete_takes_it_back() {
+        const TABLE_VA: u64 = 0x4000;
+        const IMAGE_BASE_OUT: u64 = 0x5000;
+        const BASE: u64 = 0x1_0000_0000;
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+
+        let mut raw = Vec::new();
+        push_runtime_function(&mut raw, 0x1000, 0x1100, 0x9000);
+        push_runtime_function(&mut raw, 0x1100, 0x1200, 0x9010);
+        engine.mem_write(TABLE_VA, &raw).expect("write table");
+
+        write_regs(&mut engine, TABLE_VA, 2, BASE, 0);
+        let added = handle_rtl_add_function_table(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlAddFunctionTable");
+        assert_eq!(added.return_value, 1, "BOOLEAN TRUE");
+
+        // A PC inside the second entry resolves to that entry's begin VA.
+        write_regs(&mut engine, BASE + 0x1150, IMAGE_BASE_OUT, 0, 0);
+        let found = handle_rtl_lookup_function_entry(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlLookupFunctionEntry");
+        assert_eq!(found.return_value, BASE + 0x1100);
+        assert_eq!(read_u64_guest(&mut engine, IMAGE_BASE_OUT, 0), BASE);
+
+        // Deleting the table by its pointer removes exactly those functions.
+        write_regs(&mut engine, TABLE_VA, 0, 0, 0);
+        let deleted = handle_rtl_delete_function_table(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlDeleteFunctionTable");
+        assert_eq!(deleted.return_value, 1);
+        assert!(!state.kernel.sync.function_tables.contains_key(&BASE));
+
+        write_regs(&mut engine, BASE + 0x1150, IMAGE_BASE_OUT, 0, 0);
+        let gone = handle_rtl_lookup_function_entry(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlLookupFunctionEntry after delete");
+        assert_eq!(gone.return_value, 0);
+    }
+
+    #[test]
+    fn k32_rtl_add_function_table_keeps_an_images_own_pdata_on_delete() {
+        const TABLE_VA: u64 = 0x4000;
+        const BASE: u64 = 0x1_4000_0000;
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+
+        // The image's own `.pdata`, seeded the way session init does it.
+        state.kernel.sync.install_function_table(
+            BASE,
+            vec![crate::exception::RuntimeFunction {
+                begin_address: 0x800,
+                end_address: 0x900,
+                unwind_data: 0x7000,
+            }],
+        );
+
+        let mut raw = Vec::new();
+        push_runtime_function(&mut raw, 0x2000, 0x2100, 0x9100);
+        engine.mem_write(TABLE_VA, &raw).expect("write table");
+        write_regs(&mut engine, TABLE_VA, 1, BASE, 0);
+        handle_rtl_add_function_table(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlAddFunctionTable");
+
+        write_regs(&mut engine, TABLE_VA, 0, 0, 0);
+        handle_rtl_delete_function_table(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlDeleteFunctionTable");
+
+        let entries = state
+            .kernel
+            .sync
+            .function_tables
+            .get(&BASE)
+            .expect("the image table survives");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].begin_address, 0x800);
+    }
+
+    #[test]
+    fn k32_rtl_add_function_table_refuses_a_null_table() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        write_regs(&mut engine, 0, 4, 0x1_0000_0000, 0);
+        let result = handle_rtl_add_function_table(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("RtlAddFunctionTable");
+        assert_eq!(result.return_value, 0);
+        assert_eq!(state.process.last_error, 87, "ERROR_INVALID_PARAMETER");
+        assert!(state.kernel.sync.function_tables.is_empty());
     }
 }

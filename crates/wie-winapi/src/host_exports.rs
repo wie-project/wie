@@ -116,6 +116,7 @@ pub(crate) fn is_host_export(library: &str, name: &str) -> bool {
         || crate::comdlg32::is_host_export(library, name)
         || crate::avicap32::is_host_export(library, name)
         || crate::crypt32::is_host_export(library, name)
+        || crate::winrt::is_host_export(library, name)
 }
 
 /// Whether host exports are enabled at all (see [`is_host_export`]).

@@ -59,20 +59,6 @@ impl Emitter {
             }
             None => gpr(instr, instr.op0_register())?,
         };
-        // With a memory destination the source is a register or an immediate,
-        // so `source` leaves `VALUE` alone. A discarded result only needs to
-        // exist when `PF`/`AF` are live, so otherwise it goes to `ZR`.
-        let rd = match (discard, shadow_live) {
-            (true, true) => AUX,
-            (true, false) => ZR,
-            (false, _) => dst,
-        };
-        // `PF` and `AF` are computed from the destination *before* the
-        // operation, and `rd` is usually that same register.
-        if shadow_live {
-            self.op(asm::mov(wide, TAIL, dst));
-        }
-
         let immediate = !matches!(instr.op1_kind(), OpKind::Register | OpKind::Memory);
         let imm_val = if immediate { instr.immediate(1) } else { 0 };
         let small = immediate && imm_val < 4096;
@@ -87,6 +73,24 @@ impl Emitter {
             && !shadow_live
             && (mnemonic == Mnemonic::Cmp || !flags_live.cf());
         let arithmetic = matches!(mnemonic, Mnemonic::Add | Mnemonic::Sub | Mnemonic::Cmp);
+        // With a memory destination the source is a register or an immediate,
+        // so `source` leaves `VALUE` alone. A discarded result only needs to
+        // exist when `PF`/`AF` are live, so otherwise it goes to `ZR`. Not when
+        // the immediate folds into an `add`/`sub`: register 31 is `SP` in those
+        // forms, not `ZR`, and `sp` is the shadow return stack — a discarded
+        // `cmp` against a constant would overwrite it and every later `ret`
+        // would return through garbage.
+        let rd = match (discard, shadow_live || (arithmetic && (small || small_neg))) {
+            (true, true) => AUX,
+            (true, false) => ZR,
+            (false, _) => dst,
+        };
+        // `PF` and `AF` are computed from the destination *before* the
+        // operation, and `rd` is usually that same register.
+        if shadow_live {
+            self.op(asm::mov(wide, TAIL, dst));
+        }
+
         let sub = mnemonic != Mnemonic::Add;
         // The source operand's register, for the `AF` nibble XOR.
         let mut source = ZR;

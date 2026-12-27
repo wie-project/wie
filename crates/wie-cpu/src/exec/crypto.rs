@@ -117,7 +117,7 @@ fn sub_word(w: u32) -> u32 {
     ])
 }
 
-fn clmul64(a: u64, b: u64) -> u128 {
+pub(super) fn clmul64(a: u64, b: u64) -> u128 {
     let mut acc = 0_u128;
     let wide_a = u128::from(a);
     for i in 0..64 {

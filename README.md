@@ -26,14 +26,22 @@ cargo build -p wie-cli --release
 Run a Windows binary. Wine runtime DLLs download automatically on first use, and `C:\` maps to `~/Library/Application Support/WIE/bottle/` with no setup:
 
 ```bash
-# Run any 64-bit Windows program
-wie run path/to/app.exe
-wie run --gui path/to/gui_app.exe
+# Install an app folder (or .exe) into the default bottle and run it
+wie install path/to/app_folder
+wie run app_folder
+
+# List or remove installed apps
+wie apps
+wie uninstall app_folder
+
+# Run standalone console / CLI binaries directly
+wie run path/to/cli_app.exe
 wie run --console path/to/terminal_app.exe
 
 # Or try the flagship demo: real Windows Notepad
 ./scripts/fetch.sh notepad
-./target/release/wie run --gui real_exes/notepad.exe
+./target/release/wie install real_exes/notepad.exe
+./target/release/wie run notepad
 ```
 
 See [Getting started](https://github.com/wie-project/wie/wiki/Getting-Started) to build the bundled `micro-exes`, manage bottles, mount extra drives, or pre-fetch DLLs.

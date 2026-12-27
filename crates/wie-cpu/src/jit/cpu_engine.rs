@@ -423,6 +423,21 @@ impl CpuEngine for JitCpu {
                             value: inv.value,
                         },
                     }),
+                    StepResult::Trap { exception_code } => Ok(RunUntilHook {
+                        code: CodeHookOutcome {
+                            hit: false,
+                            address: 0,
+                            size: 0,
+                        },
+                        invalid_memory: InvalidMemoryAccess {
+                            hit: true,
+                            exception_code,
+                            access_type: 0,
+                            address: self.thread.regs.rip,
+                            size: 0,
+                            value: 0,
+                        },
+                    }),
                     StepResult::Continue => Err(CpuError::Message(
                         "unexpected Continue from chained block RET".into(),
                     )),
@@ -464,6 +479,23 @@ impl CpuEngine for JitCpu {
                             address: inv.address,
                             size: inv.size,
                             value: inv.value,
+                        },
+                    });
+                }
+                StepResult::Trap { exception_code } => {
+                    return Ok(RunUntilHook {
+                        code: CodeHookOutcome {
+                            hit: false,
+                            address: 0,
+                            size: 0,
+                        },
+                        invalid_memory: InvalidMemoryAccess {
+                            hit: true,
+                            exception_code,
+                            access_type: 0,
+                            address: self.thread.regs.rip,
+                            size: 0,
+                            value: 0,
                         },
                     });
                 }

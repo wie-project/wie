@@ -2118,12 +2118,39 @@ pub fn store_guest_dll(dll: &GuestDll, bytes: &[u8]) -> std::io::Result<PathBuf>
     Ok(target)
 }
 
+/// Wine's directory for the Common Controls 6 assembly, under
+/// `C:\windows\WinSxS`: where a process whose manifest asks for it loads
+/// `comctl32.dll` from.
+pub const COMCTL32_V6_ASSEMBLY: &str =
+    "amd64_microsoft.windows.common-controls_6595b64144ccf1df_6.0.2600.2982_none_deadbeef";
+
 /// Bring the guest DLLs of `system32` up to date.
 pub(super) fn seed(system32: &Path) -> std::io::Result<()> {
     match guest_dll_override() {
-        Some(dir) => seed_from_dir(&dir, system32),
-        None => seed_cached(system32),
+        Some(dir) => seed_from_dir(&dir, system32)?,
+        None => seed_cached(system32)?,
     }
+    seed_side_by_side(system32)
+}
+
+/// Give the pinned `comctl32_v6.dll` its real name in the side-by-side store.
+/// The loader names a module after its file, so the copy must be called
+/// `comctl32.dll` for `GetModuleHandle` and later imports to find it.
+fn seed_side_by_side(system32: &Path) -> std::io::Result<()> {
+    let source = system32.join("comctl32_v6.dll");
+    let Some(windows) = system32.parent() else {
+        return Ok(());
+    };
+    if !source.is_file() {
+        return Ok(());
+    }
+    let dir = windows.join("WinSxS").join(COMCTL32_V6_ASSEMBLY);
+    let target = dir.join("comctl32.dll");
+    if paths_hold_exactly(&target, &source) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir)?;
+    install_from_file(&source, &target)
 }
 
 fn seed_cached(system32: &Path) -> std::io::Result<()> {

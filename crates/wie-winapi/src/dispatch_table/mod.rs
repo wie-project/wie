@@ -12,7 +12,7 @@ mod names;
 pub use names::{
     DllLoadPolicy, builtin_export_library, dll_load_policy, is_hybrid_user_mode_library,
     is_winapi_implemented, is_winapi_library, parse_dll_overrides, prefers_native_dll,
-    resolve_winapi_id, winapi_id_export,
+    resolve_ordinal_export, resolve_winapi_id, winapi_id_export,
 };
 
 #[cfg(test)]

@@ -35,7 +35,9 @@ const KERNELBASE_BUILTINS: &[&str] = &[
 ];
 
 /// Extended search order for `api-ms-win-*` / `ext-ms-win-*` sets that also
-/// forward into `user32.dll` (e.g. `api-ms-win-ntuser-*`, `ext-ms-win-ntuser-*`).
+/// forward into `user32.dll` (e.g. `api-ms-win-ntuser-*`, `ext-ms-win-ntuser-*`)
+/// or `combase.dll` (`api-ms-win-core-winrt-*`, whose `Ro*` and
+/// `Windows*String` exports are the WinRT flat API).
 const API_SET_BUILTINS: &[&str] = &[
     "kernel32.dll",
     "advapi32.dll",
@@ -43,6 +45,7 @@ const API_SET_BUILTINS: &[&str] = &[
     "shlwapi.dll",
     "ntdll.dll",
     "user32.dll",
+    "combase.dll",
 ];
 
 fn is_host_api_set(lower: &str) -> bool {
@@ -63,7 +66,7 @@ pub fn builtin_export_library<'a>(library: &'a str, name: &str) -> &'a str {
     let lower = library.to_ascii_lowercase();
     let candidates: &[&str] = if lower == "kernelbase.dll" || lower == "kernelbase" {
         KERNELBASE_BUILTINS
-    } else if is_host_api_set(&lower) {
+    } else if is_host_api_set(&lower) || crate::kernel32::is_host_builtin_api_set(&lower) {
         API_SET_BUILTINS
     } else {
         return library;
@@ -187,6 +190,10 @@ pub fn is_winapi_library(library: &str) -> bool {
         || lower.starts_with("libwinpthread")
         || lower.starts_with("libstdc++")
         || is_host_api_set(lower)
+        // An API set that forwards to a host-served builtin
+        // (`api-ms-win-core-winrt-l1-1-0.dll` → `combase.dll`) is host-served
+        // too, whatever the alias does to the plain API-set test.
+        || crate::kernel32::is_host_builtin_api_set(lower)
         // The Windows Runtime stack: `combase.dll`, the 10 companion DLLs and
         // the 29 `windows.*.dll` activation servers are host-served modules
         // with no guest image of their own.
@@ -368,6 +375,24 @@ pub(crate) fn dll_load_policy_with_overrides(
 pub fn prefers_native_dll(library: &str) -> bool {
     dll_load_policy(library).prefers_native()
 }
+/// Export name a hosted DLL publishes at `ordinal`, when it publishes ordinals.
+///
+/// A guest import library may bind an export by ordinal instead of by name
+/// (MSVC's `ws2_32.lib` does for the Winsock 1.1 entry points), so the IAT slot
+/// arrives as `ORDINAL n`. WIE's dispatch is name-keyed, so the loader asks here
+/// before giving up on the slot.
+///
+/// `None` for every DLL that publishes no ordinal table: falling back to the
+/// `ORDINAL n` spelling keeps that failure visible instead of binding some
+/// unrelated export.
+#[must_use]
+pub fn resolve_ordinal_export(library: &str, ordinal: u16) -> Option<&'static str> {
+    match library.to_ascii_lowercase().as_str() {
+        "ws2_32.dll" => crate::ws2_32::ordinal_export(ordinal),
+        _ => None,
+    }
+}
+
 pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
     let library = builtin_export_library(library, name);
     if resolve_winapi_id(library, name).is_some() {

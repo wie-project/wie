@@ -1520,6 +1520,47 @@ fn test_create_file_delete_on_close_unlinks_at_close() {
     );
 }
 
+/// libuv's `lstat` (so Node's `realpath`, which walks every component from the
+/// drive root) opens directories with `FILE_FLAG_BACKUP_SEMANTICS` and queries
+/// the handle. Failing `\\?\C:\` with ERROR_FILE_NOT_FOUND made Electron
+/// decide its app could not load and exit 1.
+#[test]
+fn test_create_file_backup_semantics_opens_a_directory() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    state.file_io.next_file_handle = crate::FileHandle::from(0x6700_0001);
+
+    let name_va = 0x3000;
+    write_guest_utf16(&mut engine, name_va, r"\\?\C:\");
+    // CreateFileW(ptr, FILE_READ_ATTRIBUTES = 0x80, share all = 7, 0,
+    //             OPEN_EXISTING = 3, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000).
+    write_regs(&mut engine, name_va, 0x80, 7, 0, STACK_TOP);
+    engine
+        .mem_write(STACK_TOP + 0x28, &3_u32.to_le_bytes())
+        .ok();
+    engine
+        .mem_write(STACK_TOP + 0x30, &0x0200_0000_u32.to_le_bytes())
+        .ok();
+    let handle = kernel32::handle_create_file_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreateFileW on the drive root")
+    .return_value;
+    assert_ne!(
+        handle,
+        u64::MAX,
+        "the drive root opens as a directory handle"
+    );
+    let attributes = state
+        .file_io
+        .open_files
+        .get(&handle)
+        .map(OpenGuestFile::attributes);
+    assert_eq!(attributes, Some(crate::vfs::FILE_ATTRIBUTE_DIRECTORY));
+}
+
 /// A guest may seek past the end and read there: `SetFilePointerEx` rejects
 /// only a *negative* position, and Windows answers the following read with TRUE
 /// and 0 bytes. DOOM Retro walks WAD lumps that way — seek to `position`, read
@@ -1573,6 +1614,10 @@ fn test_read_file_past_end_of_file_reads_zero_bytes() {
     const BUF_VA: u64 = 0x5000;
     const GOT_VA: u64 = 0x6000;
     write_regs(&mut engine, file_handle, BUF_VA, 8, GOT_VA, STACK_TOP);
+    // lpOverlapped = NULL: the slot still holds CreateFileW's disposition.
+    engine
+        .mem_write(STACK_TOP + 0x28, &0_u64.to_le_bytes())
+        .ok();
     let read_file_result = kernel32::handle_read_file(&mut HandlerContext::new(
         &mut engine,
         test_environment(),
@@ -1593,6 +1638,68 @@ fn test_read_file_past_end_of_file_reads_zero_bytes() {
         "zero bytes read past the end"
     );
     assert_eq!(state.process.last_error, 0, "no error past the end");
+
+    drop(std::fs::remove_file(&host));
+}
+
+/// A synchronous handle read with an `OVERLAPPED` reads at its offset, not at
+/// the file pointer. libuv restores the pointer after each positional read, so
+/// ignoring the offset re-read the head of `package.json` forever.
+#[test]
+fn test_read_file_with_overlapped_reads_at_its_offset() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    let host = std::env::temp_dir().join(format!("wie-ovl-read-{}.bin", std::process::id()));
+    std::fs::write(&host, b"0123456789abcdef").expect("write host file");
+    let bottle = std::env::temp_dir().join(format!("wie-ovl-read-bottle-{}", std::process::id()));
+    std::fs::create_dir_all(bottle.join("drive_c")).expect("create bottle");
+    state.file_io.bottle_root = Some(bottle.clone());
+    state.file_io.volumes = VolumeConfig {
+        bottle_root: Some(bottle),
+        drive_d_root: None,
+    };
+    kernel32::mount_host_file(&mut state, r"C:\ovl-read.bin", &host).expect("mount");
+
+    let name_va = 0x3000;
+    write_guest_utf16(&mut engine, name_va, r"C:\ovl-read.bin");
+    write_regs(&mut engine, name_va, 0x8000_0000, 0, 0, STACK_TOP); // GENERIC_READ
+    engine
+        .mem_write(STACK_TOP + 0x28, &3_u32.to_le_bytes())
+        .ok(); // OPEN_EXISTING
+    let file_handle = kernel32::handle_create_file_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreateFileW")
+    .return_value;
+    assert_ne!(file_handle, u64::MAX, "valid file handle");
+
+    const BUF_VA: u64 = 0x5000;
+    const GOT_VA: u64 = 0x6000;
+    const OVL_VA: u64 = 0x7000;
+    // OVERLAPPED { Internal, InternalHigh, Offset = 10, OffsetHigh = 0, hEvent }.
+    engine
+        .mem_write(OVL_VA, &[0_u8; 32])
+        .expect("zero OVERLAPPED");
+    engine
+        .mem_write(OVL_VA + 16, &10_u32.to_le_bytes())
+        .expect("OVERLAPPED.Offset");
+    write_regs(&mut engine, file_handle, BUF_VA, 4, GOT_VA, STACK_TOP);
+    engine
+        .mem_write(STACK_TOP + 0x28, &OVL_VA.to_le_bytes())
+        .expect("lpOverlapped");
+    let result = kernel32::handle_read_file(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("ReadFile");
+    assert_eq!(result.return_value, 1);
+    let mut got = [0_u8; 4];
+    engine.mem_read(BUF_VA, &mut got).expect("read buffer");
+    assert_eq!(&got, b"abcd", "read starts at OVERLAPPED.Offset");
 
     drop(std::fs::remove_file(&host));
 }

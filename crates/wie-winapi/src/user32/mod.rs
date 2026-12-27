@@ -42,6 +42,9 @@ pub(crate) const FAKE_WINDOW_HANDLE: u64 = 0x0000_0000_6600_0100;
 pub(crate) const FAKE_DEVICE_CONTEXT_HANDLE: u64 = 0x0000_0000_6600_0200;
 pub(crate) const FAKE_IMAGE_HANDLE: u64 = 0x0000_0000_6600_0300;
 pub(crate) const FAKE_DESKTOP_WINDOW_HANDLE: u64 = 0x0000_0000_6600_0110;
+/// The `HPOWERNOTIFY` a successful `RegisterSuspendResumeNotification` hands
+/// back. WIE never suspends the session, so the registration never fires.
+pub(crate) const FAKE_POWER_NOTIFY_HANDLE: u64 = 0x0000_0000_6600_0120;
 pub(crate) const FAKE_SYSTEM_COLOR_BRUSH_BASE: u64 = 0x0000_0000_6601_0000;
 pub(crate) const FAKE_PROCESS_ID: u32 = 1;
 pub(crate) const FAKE_THREAD_ID: u64 = 1;
@@ -934,9 +937,13 @@ pub(crate) fn is_known_window(state: &mut WinApiState, handle: u64) -> bool {
 /// `clipboard`, `raw_input` and `dde` sub-dispatchers before its own arms, so
 /// those arms are only part of the accepted set.
 pub(crate) const EXPORTS: &[&str] = &[
+    "addclipboardformatlistener",
+    "aredpiawarenesscontextsequal",
     "attachthreadinput",
     "bringwindowtotop",
     "changedisplaysettingsexw",
+    "closedesktop",
+    "closewindowstation",
     "checkdlgbutton",
     "checkradiobutton",
     "charlowera",
@@ -946,8 +953,12 @@ pub(crate) const EXPORTS: &[&str] = &[
     "charupperw",
     "copyimage",
     "createcaret",
+    "createdesktopa",
+    "createdesktopw",
     "createiconfromresource",
     "createiconindirect",
+    "createwindowstationa",
+    "createwindowstationw",
     "ddeclienttransaction",
     "ddecmpstringhandles",
     "ddeconnect",
@@ -983,16 +994,26 @@ pub(crate) const EXPORTS: &[&str] = &[
     "findwindoww",
     "flashwindowex",
     "getancestor",
+    "getawarenessfromdpiawarenesscontext",
+    "getdpifromdpiawarenesscontext",
     "getcaretpos",
     "getclassinfoexw",
+    "getclassinfow",
     "getclipboardsequencenumber",
+    "getdisplayconfigbuffersizes",
     "getdpiforsystem",
+    "getdpiformonitorinternal",
+    "getprocessdpiawarenessinternal",
     "getdoubleclicktime",
     "getkeyboardlayout",
+    "getkeyboardlayoutlist",
     "getmessageextrainfo",
     "getmessagetime",
     "getpropa",
     "getpropw",
+    "getprocesswindowstation",
+    "getthreaddesktop",
+    "getuserobjectinformationw",
     "getrawinputbuffer",
     "getrawinputdata",
     "getrawinputdeviceinfoa",
@@ -1000,6 +1021,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getrawinputdevicelist",
     "getregisteredrawinputdevices",
     "getsubmenu",
+    "getthreaddpiawarenesscontext",
     "getupdaterect",
     "getwindowinfo",
     "getwindowlonga",
@@ -1009,6 +1031,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "insertmenuitemw",
     "intersectrect",
     "isdlgbuttonchecked",
+    "isvaliddpiawarenesscontext",
     "iswindowunicode",
     "keybd_event",
     "mapwindowpoints",
@@ -1018,29 +1041,40 @@ pub(crate) const EXPORTS: &[&str] = &[
     "msgwaitformultipleobjectsex",
     "postthreadmessagew",
     "ptinrect",
+    "querydisplayconfig",
     "registerdevicenotificationw",
     "registerhotkey",
+    "registerpowersettingnotification",
     "registerrawinputdevices",
+    "registersuspendresumenotification",
     "registeruserapihook",
+    "removeclipboardformatlistener",
     "removepropa",
     "removepropw",
     "setcaretpos",
     "setcursorpos",
     "setlayeredwindowattributes",
     "setprocessdefaultlayout",
+    "setprocessdpiawarenesscontext",
+    "setprocessdpiawarenessinternal",
     "senddlgitemmessagea",
     "setpropa",
     "setpropw",
     "setsyscolors",
     "setthreaddpiawarenesscontext",
+    "setprocesswindowstation",
+    "setthreaddesktop",
     "setwindowrgn",
     "showcaret",
     "systemparametersinfoa",
+    "systemparametersinfofordpi",
     "systemparametersinfow",
     "tounicode",
     "trackpopupmenuex",
     "unionrect",
     "unregisterdevicenotification",
+    "unregisterpowersettingnotification",
+    "unregistersuspendresumenotification",
     "unregisteruserapihook",
     "unregisterhotkey",
     "waitforinputidle",
@@ -1071,6 +1105,10 @@ pub fn dispatch_user32_extra(
     }
     let lowercase_name = name.to_ascii_lowercase();
     match lowercase_name.as_str() {
+        "addclipboardformatlistener" => Ok(Some(stubs::handle_add_clipboard_format_listener(ctx)?)),
+        "aredpiawarenesscontextsequal" => {
+            Ok(Some(stubs::handle_are_dpi_awareness_contexts_equal(ctx)?))
+        }
         "attachthreadinput" => Ok(Some(stubs::handle_attach_thread_input(ctx)?)),
         "bringwindowtotop" => Ok(Some(stubs::handle_bring_window_to_top(ctx)?)),
         "changedisplaysettingsexw" => Ok(Some(stubs::handle_change_display_settings_ex_w(ctx)?)),
@@ -1078,6 +1116,14 @@ pub fn dispatch_user32_extra(
         "checkradiobutton" => Ok(Some(dialog::handle_check_radio_button(ctx)?)),
         "copyimage" => Ok(Some(stubs::handle_copy_image(ctx)?)),
         "createiconfromresource" => Ok(Some(stubs::handle_create_icon_from_resource(ctx)?)),
+        "createdesktopa" | "createdesktopw" => Ok(Some(stubs::handle_create_desktop(ctx)?)),
+        "createwindowstationa" | "createwindowstationw" => {
+            Ok(Some(stubs::handle_create_window_station(ctx)?))
+        }
+        "closedesktop" => Ok(Some(stubs::handle_close_desktop(ctx)?)),
+        "closewindowstation" => Ok(Some(stubs::handle_close_window_station(ctx)?)),
+        "setprocesswindowstation" => Ok(Some(stubs::handle_set_process_window_station(ctx)?)),
+        "setthreaddesktop" => Ok(Some(stubs::handle_set_thread_desktop(ctx)?)),
         "createiconindirect" => Ok(Some(stubs::handle_create_icon_indirect(ctx)?)),
         "dialogboxindirectparama" => Ok(Some(dialog::handle_dialog_box_indirect_param_a(ctx)?)),
         "dialogboxindirectparamw" => Ok(Some(dialog::handle_dialog_box_indirect_param_w(ctx)?)),
@@ -1089,21 +1135,48 @@ pub fn dispatch_user32_extra(
         "flashwindowex" => Ok(Some(stubs::handle_flash_window_ex(ctx)?)),
         "getancestor" => Ok(Some(window::handle_get_ancestor(ctx)?)),
         "getclassinfoexw" => Ok(Some(stubs::handle_get_class_info_ex_w(ctx)?)),
+        "getclassinfow" => Ok(Some(stubs::handle_get_class_info_w(ctx)?)),
         "getclipboardsequencenumber" => Ok(Some(stubs::handle_get_clipboard_sequence_number(ctx)?)),
         "getdoubleclicktime" => Ok(Some(stubs::handle_get_double_click_time(ctx)?)),
+        "getdisplayconfigbuffersizes" => {
+            Ok(Some(display::handle_get_display_config_buffer_sizes(ctx)?))
+        }
         "getdpiforsystem" => Ok(Some(stubs::handle_get_dpi_for_system(ctx)?)),
+        "getdpiformonitorinternal" => Ok(Some(stubs::handle_get_dpi_for_monitor_internal(ctx)?)),
+        "getprocessdpiawarenessinternal" => {
+            Ok(Some(stubs::handle_get_process_dpi_awareness_internal(ctx)?))
+        }
+        "setprocessdpiawarenessinternal" => {
+            Ok(Some(stubs::handle_set_process_dpi_awareness_internal(ctx)?))
+        }
         "mapwindowpoints" => Ok(Some(stubs::handle_map_window_points(ctx)?)),
         "registeruserapihook" => Ok(Some(stubs::handle_register_user_api_hook(ctx)?)),
+        "unregisterpowersettingnotification" => Ok(Some(
+            stubs::handle_unregister_power_setting_notification(ctx)?,
+        )),
         "unregisteruserapihook" => Ok(Some(stubs::handle_unregister_user_api_hook(ctx)?)),
         "setsyscolors" => Ok(Some(stubs::handle_set_sys_colors(ctx)?)),
         "setthreaddpiawarenesscontext" => {
             Ok(Some(stubs::handle_set_thread_dpi_awareness_context(ctx)?))
         }
         "getkeyboardlayout" => Ok(Some(stubs::handle_get_keyboard_layout(ctx)?)),
+        "getthreaddpiawarenesscontext" => {
+            Ok(Some(stubs::handle_get_thread_dpi_awareness_context(ctx)?))
+        }
+        "getawarenessfromdpiawarenesscontext" => Ok(Some(
+            stubs::handle_get_awareness_from_dpi_awareness_context(ctx)?,
+        )),
+        "getdpifromdpiawarenesscontext" => {
+            Ok(Some(stubs::handle_get_dpi_from_dpi_awareness_context(ctx)?))
+        }
+        "getkeyboardlayoutlist" => Ok(Some(stubs::handle_get_keyboard_layout_list(ctx)?)),
         "getmessageextrainfo" => Ok(Some(stubs::handle_get_message_extra_info(ctx)?)),
         "getmessagetime" => Ok(Some(stubs::handle_get_message_time(ctx)?)),
         "getpropa" => Ok(Some(stubs::handle_get_prop_a(ctx)?)),
         "getpropw" => Ok(Some(stubs::handle_get_prop_w(ctx)?)),
+        "getprocesswindowstation" => Ok(Some(stubs::handle_get_process_window_station(ctx)?)),
+        "getthreaddesktop" => Ok(Some(stubs::handle_get_thread_desktop(ctx)?)),
+        "getuserobjectinformationw" => Ok(Some(stubs::handle_get_user_object_information_w(ctx)?)),
         "getsubmenu" => Ok(Some(menu::handle_get_sub_menu(ctx)?)),
         "getupdaterect" => Ok(Some(stubs::handle_get_update_rect(ctx)?)),
         "getwindowinfo" => Ok(Some(window::handle_get_window_info(ctx)?)),
@@ -1113,6 +1186,9 @@ pub fn dispatch_user32_extra(
         "insertmenuitemw" => Ok(Some(menu::handle_insert_menu_item_w(ctx)?)),
         "intersectrect" => Ok(Some(stubs::handle_intersect_rect(ctx)?)),
         "isdlgbuttonchecked" => Ok(Some(dialog::handle_is_dlg_button_checked(ctx)?)),
+        "isvaliddpiawarenesscontext" => {
+            Ok(Some(stubs::handle_is_valid_dpi_awareness_context(ctx)?))
+        }
         "iswindowunicode" => Ok(Some(window::handle_is_window_unicode(ctx)?)),
         "keybd_event" => Ok(Some(stubs::handle_keybd_event(ctx)?)),
         "mapvirtualkeyw" => Ok(Some(stubs::handle_map_virtual_key_w(ctx)?)),
@@ -1123,19 +1199,35 @@ pub fn dispatch_user32_extra(
         }
         "postthreadmessagew" => Ok(Some(stubs::handle_post_thread_message_w(ctx)?)),
         "ptinrect" => Ok(Some(stubs::handle_pt_in_rect(ctx)?)),
+        "querydisplayconfig" => Ok(Some(display::handle_query_display_config(ctx)?)),
         "registerdevicenotificationw" => {
             Ok(Some(stubs::handle_register_device_notification_w(ctx)?))
         }
         "registerhotkey" => Ok(Some(stubs::handle_register_hot_key(ctx)?)),
+        "registerpowersettingnotification" => Ok(Some(
+            stubs::handle_register_power_setting_notification(ctx)?,
+        )),
+        "registersuspendresumenotification" => {
+            Ok(Some(stubs::handle_register_suspend_resume_notification(ctx)?))
+        }
+        "removeclipboardformatlistener" => {
+            Ok(Some(stubs::handle_remove_clipboard_format_listener(ctx)?))
+        }
         "removepropa" => Ok(Some(stubs::handle_remove_prop_a(ctx)?)),
         "removepropw" => Ok(Some(stubs::handle_remove_prop_w(ctx)?)),
         "setcursorpos" => Ok(Some(stubs::handle_set_cursor_pos(ctx)?)),
         "setlayeredwindowattributes" => Ok(Some(stubs::handle_set_layered_window_attributes(ctx)?)),
         "senddlgitemmessagea" => Ok(Some(dialog::handle_send_dlg_item_message_a(ctx)?)),
+        "setprocessdpiawarenesscontext" => {
+            Ok(Some(stubs::handle_set_process_dpi_awareness_context(ctx)?))
+        }
         "setpropa" => Ok(Some(stubs::handle_set_prop_a(ctx)?)),
         "setpropw" => Ok(Some(stubs::handle_set_prop_w(ctx)?)),
         "setwindowrgn" => Ok(Some(stubs::handle_set_window_rgn(ctx)?)),
         "systemparametersinfoa" => Ok(Some(stubs::handle_system_parameters_info_a(ctx)?)),
+        "systemparametersinfofordpi" => {
+            Ok(Some(stubs::handle_system_parameters_info_for_dpi(ctx)?))
+        }
         "systemparametersinfow" => Ok(Some(stubs::handle_system_parameters_info_w(ctx)?)),
         "tounicode" => Ok(Some(stubs::handle_to_unicode(ctx)?)),
         "trackpopupmenuex" => Ok(Some(menu::handle_track_popup_menu_ex(ctx)?)),
@@ -1143,6 +1235,9 @@ pub fn dispatch_user32_extra(
         "unregisterdevicenotification" => {
             Ok(Some(stubs::handle_unregister_device_notification(ctx)?))
         }
+        "unregistersuspendresumenotification" => Ok(Some(
+            stubs::handle_unregister_suspend_resume_notification(ctx)?,
+        )),
         "unregisterhotkey" => Ok(Some(stubs::handle_unregister_hot_key(ctx)?)),
         "waitforinputidle" => Ok(Some(stubs::handle_wait_for_input_idle(ctx)?)),
         "windowfromdc" => Ok(Some(dc::handle_window_from_dc(ctx)?)),

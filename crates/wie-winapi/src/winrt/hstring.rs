@@ -1,19 +1,23 @@
 //! `HSTRING`: the Windows Runtime string type, and the six `Windows*String`
 //! exports that manage it.
 //!
-//! An `HSTRING` is an immutable, length-prefixed UTF-16 string. WIE keeps it in
-//! guest memory in exactly that shape — one header word pair followed by the
-//! units — so nothing has to be translated on the way in or out:
+//! An `HSTRING` is an immutable UTF-16 string behind an opaque handle, and the
+//! handle is a pointer to a header, not to the characters:
 //!
 //! ```text
-//!     length (u32)   capacity (u32)   unit 0   unit 1   …   unit n-1   NUL
-//!     └──── header, 8 bytes ────┘     └────────── the HSTRING value points here ─────┘
+//!     flags (u32)   length (u32)   pad (u32)   pad (u32)   buffer (ptr)
+//!     └─────────────────────── the HSTRING value points here ─────────┘
 //! ```
 //!
-//! The handle a caller holds is therefore the *buffer* address, which is what
-//! makes [`handle_get_raw_buffer`] a plain return of its argument — the same
-//! contract real Windows has. Reading walks back over the header for the
-//! length, exactly as the ABI intends.
+//! `buffer` names the first unit. A *reference* string — one built by
+//! `WindowsCreateStringReference`, which allocates nothing — sets `flags` to 1
+//! and points `buffer` at the caller's own storage; an owned string (what
+//! [`create`] makes) leaves `flags` at 0 and keeps the units immediately after
+//! the header.
+//! The layout is ABI, not an implementation detail: a guest may build a
+//! reference header itself and hand the address to `RoGetActivationFactory`
+//! without ever calling the string API, which is exactly what a C++/WinRT
+//! string literal does.
 //!
 //! # Why there is no refcount
 //!
@@ -27,19 +31,20 @@
 use anyhow::{Context as _, Result};
 use wie_cpu::CpuEngine;
 
-use crate::guest_memory::{read_bytes, read_u32, write_bytes, write_u32, write_u64};
+use crate::guest_memory::{read_bytes, read_u32, read_u64, write_bytes, write_u32, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 use super::{E_OUTOFMEMORY, E_POINTER, S_OK};
 
-/// Bytes of header before the first UTF-16 unit: the length and the capacity.
-const HEADER_BYTES: u64 = 8;
+/// Bytes of the header an `HSTRING` handle points at: `flags`, `length`, two
+/// padding words, then the character pointer.
+const HEADER_BYTES: u64 = 24;
 
-/// The length word, as an offset back from the HSTRING value.
-const LENGTH_OFFSET: u64 = HEADER_BYTES;
+/// Offset of the unit count from the handle.
+const LENGTH_OFFSET: u64 = 4;
 
-/// Size of an `HSTRING_HEADER` on x64: five pointer-sized words.
-const HSTRING_HEADER_BYTES: usize = 40;
+/// Offset of the character pointer from the handle.
+const BUFFER_OFFSET: u64 = 16;
 
 /// Largest HSTRING WIE materialises (1 Mi units, 2 MiB). A guest that asks for
 /// more has a length it computed wrongly, and the allocation would fail anyway.
@@ -72,16 +77,18 @@ pub(crate) fn create(
         return Ok(0);
     }
     let length = u32::try_from(capacity - 1).context("HSTRING length fits u32")?;
-    let capacity_u32 = u32::try_from(capacity).context("HSTRING capacity fits u32")?;
-    write_u32(engine, base, length)?;
-    write_u32(engine, base.saturating_add(4), capacity_u32)?;
+    let buffer = base.saturating_add(HEADER_BYTES);
+    write_u32(engine, base, 0)?;
+    write_u32(engine, base.saturating_add(LENGTH_OFFSET), length)?;
+    write_u32(engine, base.saturating_add(8), 0)?;
+    write_u32(engine, base.saturating_add(12), 0)?;
+    write_u64(engine, base.saturating_add(BUFFER_OFFSET), buffer)?;
     let mut bytes = Vec::with_capacity(unit_bytes);
     for unit in &units {
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
-    let value = base.saturating_add(HEADER_BYTES);
-    write_bytes(engine, value, &bytes)?;
-    Ok(value)
+    write_bytes(engine, buffer, &bytes)?;
+    Ok(base)
 }
 
 /// The length of `hstring` in UTF-16 units.
@@ -92,21 +99,29 @@ pub(crate) fn length(engine: &mut dyn CpuEngine, hstring: u64) -> Result<u32> {
     if hstring == 0 {
         return Ok(0);
     }
-    let Some(header) = hstring.checked_sub(LENGTH_OFFSET) else {
-        return Ok(0);
-    };
-    read_u32(engine, header)
+    read_u32(engine, hstring.saturating_add(LENGTH_OFFSET))
 }
 
 /// Read `hstring` back as a host `String`.
+///
+/// The characters are reached through the handle's header, so this reads a
+/// reference string — one whose units live in the caller's own storage — and an
+/// owned one the same way.
 pub(crate) fn read(engine: &mut dyn CpuEngine, hstring: u64) -> Result<String> {
     if hstring == 0 {
         return Ok(String::new());
     }
     let units = usize::try_from(length(engine, hstring)?).unwrap_or(0);
+    if units == 0 {
+        return Ok(String::new());
+    }
     let byte_len = units.checked_mul(2).context("HSTRING read overflow")?;
+    let buffer = read_u64(engine, hstring.saturating_add(BUFFER_OFFSET))?;
+    if buffer == 0 {
+        return Ok(String::new());
+    }
     let mut bytes = vec![0_u8; byte_len];
-    read_bytes(engine, hstring, &mut bytes)?;
+    read_bytes(engine, buffer, &mut bytes)?;
     let wide: Vec<u16> = bytes
         .as_chunks::<2>()
         .0
@@ -139,18 +154,18 @@ pub(crate) fn handle_create_string(ctx: &mut HandlerContext<'_>) -> Result<WinAp
 /// `HRESULT WindowsCreateStringReference(LPCWSTR src, UINT32 len,
 /// HSTRING_HEADER *header, HSTRING *out)`.
 ///
-/// The real contract hands back an `HSTRING` that points *into* the caller's
+/// The real contract hands back an `HSTRING` pointing *into* the caller's
 /// header, so no copy is made and the string must not outlive the frame. WIE
-/// copies instead: one `HSTRING` layout keeps [`read`] and
-/// [`handle_get_raw_buffer`] correct for every handle a guest can hold, and a
-/// frame-scoped handle is only a performance detail for a compiler that emits
-/// it. The header is zeroed so a guest that inspects it sees no stale bytes.
+/// copies instead — the guest keeps its handle either way, since the handle is
+/// the header address and the header is ours — and leaves the caller's
+/// `HSTRING_HEADER` untouched: its size is the caller's business, and a copy
+/// that only lives until the frame ends would be freed with it.
 pub(crate) fn handle_create_string_reference(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let src = ctx.engine.read_rcx()?;
     let raw_len = ctx.engine.read_rdx()?;
-    let header = ctx.engine.read_r8()?;
+    let _header = ctx.engine.read_r8()?;
     let out = ctx.engine.read_r9()?;
     if out == 0 {
         return ctx.finish(E_POINTER);
@@ -159,9 +174,6 @@ pub(crate) fn handle_create_string_reference(
     let value = create(&mut *ctx.engine, ctx.state, &text)?;
     if value == 0 {
         return ctx.finish(E_OUTOFMEMORY);
-    }
-    if header != 0 {
-        write_bytes(&mut *ctx.engine, header, &[0_u8; HSTRING_HEADER_BYTES])?;
     }
     write_u64(&mut *ctx.engine, out, value)?;
     ctx.finish(S_OK)
@@ -200,12 +212,17 @@ pub(crate) fn handle_delete_string(ctx: &mut HandlerContext<'_>) -> Result<WinAp
 pub(crate) fn handle_get_raw_buffer(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let value = ctx.engine.read_rcx()?;
     let length_out = ctx.engine.read_rdx()?;
+    if value == 0 {
+        return ctx.finish(0);
+    }
     if length_out != 0 {
         let units = length(&mut *ctx.engine, value)?;
         write_u32(&mut *ctx.engine, length_out, units)?;
     }
-    // The handle *is* the buffer address: a null handle has no buffer.
-    ctx.finish(value)
+    // The characters hang off the header, so the buffer is the pointer the
+    // header holds — never the handle itself.
+    let buffer = read_u64(&mut *ctx.engine, value.saturating_add(BUFFER_OFFSET))?;
+    ctx.finish(buffer)
 }
 
 /// `HRESULT WindowsDuplicateString(HSTRING value, HSTRING *copy)`.
