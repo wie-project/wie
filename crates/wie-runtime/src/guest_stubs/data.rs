@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 
 use super::config::{CLOCK_TABLE_SIZE, COLOR_COUNT, METRICS_COUNT, OFFSET_COLORS};
 
-/// Builds metrics/colors tables matching host `fake_system_metric` / `GetSysColor`.
+/// Builds the tables of `GetSystemMetrics` and `GetSysColor`.
 ///
 /// Takes the session's [`wie_winapi::DisplayMetrics`] so the in-guest
 /// GetSystemMetrics accelerator reports the same dimensions as the host-side
@@ -13,8 +13,9 @@ pub(crate) fn build_stub_data_page(display: wie_winapi::port::DisplayMetrics) ->
     let mut page = vec![0_u8; 0x500];
     // Metrics
     for i in 0..METRICS_COUNT {
-        let metric_value =
-            u32::try_from(fake_system_metric(u64::try_from(i).unwrap_or(0), &display)).unwrap_or(0);
+        let index = u64::try_from(i).unwrap_or(0);
+        let metric = wie_winapi::port::system_metric(index, &display, wie_winapi::port::dpi());
+        let metric_value = u32::try_from(metric).unwrap_or(0);
         let off = i * 4;
         page[off..off + 4].copy_from_slice(&metric_value.to_le_bytes());
     }
@@ -26,6 +27,23 @@ pub(crate) fn build_stub_data_page(display: wie_winapi::port::DisplayMetrics) ->
         page[off..off + 4].copy_from_slice(&color_value.to_le_bytes());
     }
     page
+}
+
+/// Write the metrics again if a display changed since this thread last looked.
+pub(crate) fn refresh_metrics(core: &mut crate::quantum::QuantumCore<'_>) -> Result<()> {
+    thread_local! {
+        static SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let changes = wie_winapi::port::display_changes();
+    if SEEN.replace(changes) == changes {
+        return Ok(());
+    }
+    let at = core.layout().guest_stub_data.base;
+    core.with_locked(|engine, state| {
+        let page = build_stub_data_page(state.display_metrics());
+        engine.mem_write(at, page.get(..METRICS_COUNT * 4).unwrap_or_default())
+    })
+    .context("failed to refresh the metrics table")
 }
 
 /// Publish the current clock snapshot into the host-written guest clock table.
@@ -49,29 +67,6 @@ pub(crate) fn refresh_clock_table(
     engine
         .mem_write(clock_table_va, &table)
         .context("failed to refresh guest clock table")
-}
-
-/// Must match `wie_winapi::user32::fake_system_metric`.
-fn fake_system_metric(metric_index: u64, display: &wie_winapi::port::DisplayMetrics) -> u64 {
-    match metric_index {
-        // SM_CXSCREEN / SM_CXFULLSCREEN
-        0 | 16 => display.width_metric(),
-        // SM_CYSCREEN
-        1 => display.height_metric(),
-        2 | 3 => 17,
-        4 => 23,
-        5 | 6 | 19 | 80 => 1,
-        7 | 8 | 32 | 33 | 36 | 37 => 4,
-        11..=14 => 32,
-        15 => 20,
-        // SM_CYFULLSCREEN — no emulated taskbar.
-        17 => display.height_metric(),
-        28 | 34 => 112,
-        29 | 35 => 27,
-        30 | 31 => 18,
-        38 | 39 => 75,
-        _ => 0,
-    }
 }
 
 /// Must match `wie_winapi::user32::handle_get_sys_color` COLORREF values.

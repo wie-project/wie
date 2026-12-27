@@ -25,7 +25,16 @@ const CHAR_DELETE: u32 = 0x7F;
 /// multiline EDIT (`ES_MULTILINE`); the `EM_LIMITTEXT` cap is honored. Returns
 /// whether the text changed (callers deliver EN_CHANGE only then).
 pub(super) fn edit_char(state: &mut WinApiState, hwnd: u64, char_code: u64) -> bool {
-    let ch = u32::try_from(char_code & 0xFFFF).unwrap_or(0);
+    let unit = u16::try_from(char_code & 0xFFFF).unwrap_or(0);
+    let first = state.window_state().ime.high_surrogate.take();
+    let ch = match char::decode_utf16(first.into_iter().chain([unit])).last() {
+        Some(Ok(ch)) => u32::from(ch),
+        _ => {
+            // Half a character: the other half is in the next message.
+            state.window_state().ime.high_surrogate = Some(unit);
+            return false;
+        }
+    };
     // Phase 1: mutate the text (the window/control-state borrows end here).
     let (changed, edit_start, crossed_lines) = {
         let window_state = state.window_state();

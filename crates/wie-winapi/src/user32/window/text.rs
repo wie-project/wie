@@ -30,11 +30,29 @@ fn handle_set_window_text_impl(
     wide: bool,
     api_name: &str,
 ) -> Result<WinApiHandlerResult> {
+    let text_va = read_arg(ctx.engine, ArgReg::Rdx, api_name)?;
+    set_window_text(ctx, text_va, wide, api_name)
+}
+
+/// The same for a `WM_SETTEXT` that reached `DefWindowProc`: the text is in
+/// `lParam`.
+pub(crate) fn default_set_text(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+) -> Result<WinApiHandlerResult> {
+    let text_va = read_arg(ctx.engine, ArgReg::R9, "WM_SETTEXT")?;
+    set_window_text(ctx, text_va, wide, "WM_SETTEXT")
+}
+
+fn set_window_text(
+    ctx: &mut HandlerContext<'_>,
+    text_va: u64,
+    wide: bool,
+    api_name: &str,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let window_handle = read_arg(engine, ArgReg::Rcx, api_name)?;
-
-    let text_va = read_arg(engine, ArgReg::Rdx, api_name)?;
 
     let known = window_handle == FAKE_WINDOW_HANDLE || is_known_window(state, window_handle);
     let success = known;

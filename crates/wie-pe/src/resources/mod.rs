@@ -61,7 +61,7 @@ pub use icon::{
     decode_dib_to_rgba, decode_icon, decode_icon_group, parse_pe_icon_groups, parse_pe_icons,
 };
 pub use manifest::manifest_wants_common_controls_v6;
-pub use menu::{MenuItemTemplate, MenuTemplate, parse_menus};
+pub use menu::{MenuItemTemplate, MenuTemplate, parse_menu_template, parse_menus};
 pub use string::{StringBlock, parse_strings};
 pub use version::{
     FIXED_FILE_INFO_SIGNATURE, FIXED_FILE_INFO_SIZE, FixedFileInfo, StringTableBlock,

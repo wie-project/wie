@@ -218,6 +218,10 @@ pub struct PendingNativePrintJob {
 /// caller snapshots the whole window state.
 pub struct WindowState {
     pub(crate) window_long_ptr_values: Vec<(u64, i64, u64)>,
+    pub(crate) icons: crate::user32::icons::IconStore,
+    pub(crate) desktop: crate::desktop::DesktopState,
+    pub(crate) monitor_walks: Vec<crate::user32::display::MonitorWalk>,
+    pub(crate) monitor_walks_started: u64,
     /// Per-window property list (`SetPropW`/`GetPropW`/`RemovePropW`):
     /// `(hwnd, name, value)`.
     pub(crate) window_props: Vec<(u64, String, u64)>,
@@ -309,6 +313,12 @@ pub struct WindowState {
     pub pending_native_message_box: Option<PendingNativeMessageBox>,
     /// In-flight `TaskDialogIndirect`; see [`PendingTaskDialog`].
     pub pending_task_dialog: Option<PendingTaskDialog>,
+    /// Who waits for the host's light or dark setting to change.
+    pub colors: crate::dark_mode::ColorWatch,
+    /// What the guest told the input method.
+    pub ime: crate::imm32::ImeState,
+    /// Context menus in progress, by thread.
+    pub pending_popup_menus: foldhash::HashMap<u32, crate::user32::popup_menu::PendingPopupMenu>,
     /// In-flight native file panel: the guest is parked in
     /// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` while the host panel is up.
     /// See [`PendingNativeFileDialog`].
@@ -617,6 +627,10 @@ impl WindowState {
 impl Default for WindowState {
     fn default() -> Self {
         Self {
+            icons: crate::user32::icons::IconStore::default(),
+            desktop: crate::desktop::DesktopState::default(),
+            monitor_walks: Vec::new(),
+            monitor_walks_started: 0,
             dialog_result_va: 0,
             modal_frames: foldhash::HashMap::new(),
             next_window_class_atom: 0xC000,
@@ -660,6 +674,9 @@ impl Default for WindowState {
             control_states: foldhash::HashMap::new(),
             pending_native_message_box: None,
             pending_task_dialog: None,
+            colors: crate::dark_mode::ColorWatch::default(),
+            ime: crate::imm32::ImeState::default(),
+            pending_popup_menus: foldhash::HashMap::default(),
             pending_native_file_dialog: None,
             comm_dlg_extended_error: 0,
             print_job_bridge: None,
@@ -936,6 +953,14 @@ pub enum OuterReturn {
         screen: u64,
         /// Whether the window class uses the Unicode contract.
         unicode: bool,
+    },
+    /// The API at `api` runs again, with the arguments it was called with: it has
+    /// more to do once the guest has seen this message.
+    CallAgain {
+        /// The guest address the call stopped at.
+        api: u64,
+        /// RCX, RDX, R8 and R9.
+        arguments: [u64; 4],
     },
     /// `ShowWindow`: `WM_SHOWWINDOW` is running; the activation of another window
     /// or the new geometry follows (see `user32::window::mgr`).
@@ -1348,6 +1373,15 @@ pub enum WinApiControlSignal {
     TaskDialogBridgeRequested {
         /// Everything the host alert starts from.
         request: TaskDialogRequest,
+    },
+
+    /// A context menu wants to be shown; the counterpart of
+    /// [`Self::MessageBoxBridgeRequested`] for
+    /// [`crate::present::PopupMenuBridge`].
+    #[error("host popup menu bridge requested")]
+    PopupMenuBridgeRequested {
+        /// The menu and where to show it.
+        request: crate::user32::popup_menu::PopupMenuRequest,
     },
 
     /// `GetOpenFileNameA/W` / `GetSaveFileNameA/W` want the host file panel

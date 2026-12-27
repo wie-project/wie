@@ -13,7 +13,7 @@ use wie_runtime::MenuNode;
 use wie_runtime::RuntimeSession;
 use wie_runtime::host::{
     Dimension, DisplayMetrics, FrameStyle, HOST_GEOMETRY_WPARAM, HostShow, Hwnd,
-    MessageQueueIdlePolicy,
+    MessageQueueIdlePolicy, Monitor, WindowLook, host_scale, rect_of,
 };
 use wie_runtime::{GuiControl, GuiOutcome, run_windowed};
 
@@ -21,7 +21,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{Cursor, CursorIcon, Window, WindowId};
 
 use crate::gui::input;
 #[cfg(target_os = "macos")]
@@ -30,13 +30,20 @@ use crate::gui::menu_bar;
 /// The `ApplicationHandler::window_event` body (input translation + the
 /// per-window present/resize dispatch) lives in this submodule — see
 /// [`input_events::dispatch_window_event`].
+#[cfg(target_os = "macos")]
+mod chrome;
+#[cfg(target_os = "macos")]
+mod desktop;
 mod input_events;
 /// Native-alert helpers for the macOS MessageBox bridge (Win32 MB_*/ID*
 /// mapping, parent-window resolution, the no-parent NSAlert fallback).
 mod native_dialog;
 mod processes;
+#[cfg(target_os = "macos")]
+mod text_input;
 
 #[cfg(target_os = "macos")]
+pub(crate) use chrome::{on_menu_tracking, pop_up_menu};
 #[cfg(target_os = "macos")]
 use native_dialog::show_ns_alert;
 #[cfg(target_os = "macos")]
@@ -60,9 +67,21 @@ pub enum ScriptWindow {
 ///
 /// Named by the [`menu_bar`] module in its event-loop proxy.
 pub enum WieEvent {
+    /// macOS went light or dark.
+    ColorsChanged,
+    /// A display was added, removed or changed.
+    DisplaysChanged,
+    /// Text that comes from no key (the emoji panel, the accent menu), and how
+    /// many typed characters it replaces.
+    Typed {
+        text: String,
+        replace: usize,
+    },
     /// A frame was published and the wake callback fired. `published_at` is
     /// the wake timestamp — the event loop measures wake→redraw latency.
-    Frame { published_at: Instant },
+    Frame {
+        published_at: Instant,
+    },
     GuestExited {
         #[allow(dead_code)]
         code: i32,
@@ -76,9 +95,17 @@ pub enum WieEvent {
     /// error, so the CLI exits non-zero instead of reporting success.
     GuestFailed(String),
     /// Something about a process the guest started.
-    Child { pid: u32, event: ChildEvent },
+    Child {
+        pid: u32,
+        event: ChildEvent,
+    },
     /// An input-script step that acts on the main host window itself.
     ScriptWindow(ScriptWindow),
+    /// The user wants to quit: ⌘Q, the Dock, a logout.
+    Quit,
+    /// They gave up on a program that does not answer, or did not.
+    ForceQuit,
+    KeepWaiting,
     /// A macOS menu-bar item was clicked; the muda event carries the guest
     /// menu item id as a string-form [`muda::MenuId`].
     #[cfg(target_os = "macos")]
@@ -92,11 +119,6 @@ impl WieApp {
         identity: crate::gui::identity::GuiIdentity,
         desktop: DisplayMetrics,
         scripted: bool,
-        #[cfg_attr(
-            not(target_os = "macos"),
-            expect(unused_variables, reason = "the menu bar is macOS's")
-        )]
-        proxy: winit::event_loop::EventLoopProxy<WieEvent>,
     ) -> Self {
         Self {
             handle: Some(handle),
@@ -109,9 +131,12 @@ impl WieApp {
             last_z_rev: None,
             mouse_buttons: 0,
             cursor_pos: (0.0, 0.0),
+            drop: None,
+            text_input: text_input::TextInputState::default(),
             window_move: None,
             cursor_target: None,
             focused_window: None,
+            guest_cursor: None,
             held_keys: Vec::new(),
             scripted,
             wheel_accum_x: 0.0,
@@ -121,8 +146,6 @@ impl WieApp {
             last_left_press: None,
             last_raw_cursor: None,
             modifiers: winit::keyboard::ModifiersState::default(),
-            #[cfg(target_os = "macos")]
-            menu_bar: crate::gui::menu_bar::MacMenuBar::new(proxy),
             #[cfg(target_os = "macos")]
             last_menu_items: Arc::new(Vec::new()),
             #[cfg(target_os = "macos")]
@@ -160,7 +183,43 @@ impl WieApp {
         earliest_retry
     }
 
-    /// Nothing can refuse a quit, so nobody has to watch it.
+    /// Ask every window to close, the way its close button does. The mark behind
+    /// those messages tells when the guest got to them.
+    fn ask_to_close(&self) {
+        let Some(handle) = self.handle.as_ref() else {
+            return;
+        };
+        let windows = handle.windows_to_close();
+        for &hwnd in &windows {
+            handle.post_message(hwnd, input::WM_CLOSE, 0, 0);
+        }
+        if let Some(&hwnd) = windows.first() {
+            handle.post_message(hwnd, input::WM_NULL, QUIT_MARK, 0);
+        }
+    }
+
+    /// Whether the guest has taken what [`Self::ask_to_close`] sent.
+    fn has_answered(&self) -> bool {
+        let queued = |handle: &GuestHandle| handle.is_queued(input::WM_NULL, QUIT_MARK);
+        !self.handle.as_ref().is_some_and(queued)
+    }
+
+    fn has_windows(&self) -> bool {
+        let handle = self.handle.as_ref();
+        handle.is_some_and(|handle| !handle.windows_to_close().is_empty())
+    }
+
+    /// Stop the guest where it is.
+    fn stop(&mut self) {
+        tracing::info!(target: "wiegui", "quit: stopping the session");
+        self.quit_requested = true;
+        self.hide_windows();
+        if let Some(handle) = self.handle.as_ref() {
+            handle.request_host_stop();
+        }
+    }
+
+    /// The windows of a program that is being stopped.
     fn hide_windows(&self) {
         for rt in self.windows.values() {
             rt.window.set_visible(false);
@@ -231,6 +290,21 @@ impl WieApp {
         )
     }
 
+    /// Tell the guest about the files dropped since the last call. Files the
+    /// guest cannot reach are left out, and a drop of only such files is ignored.
+    fn flush_drop(&mut self) {
+        let (Some(handle), Some((hwnd, (x, y), paths))) = (&self.handle, self.drop.take()) else {
+            return;
+        };
+        let count = paths.len();
+        let hdrop = handle.set_drop_files(paths, (x, y));
+        tracing::info!(target: "wiegui", count, "drop: mapped to hdrop=0x{hdrop:x}");
+        if hdrop != 0 {
+            let at = input::make_lparam(x.max(0) as u16, y.max(0) as u16);
+            handle.post_message(hwnd, input::WM_DROPFILES, hdrop, at);
+        }
+    }
+
     /// Rebuilds the macOS menu bar when the focused guest window's menu
     /// changed.
     ///
@@ -256,9 +330,12 @@ impl WieApp {
             return;
         }
         tracing::debug!("menu items: {:?}", items);
-        self.menu_bar.rebuild(items.as_slice());
-        self.last_menu_items = items;
-        self.menu_bar_installed = true;
+        let name = &self.identity.name;
+        // A menu the user has open is left alone; the next frame tries again.
+        if menu_bar::show(name, handle, &items, !self.menu_bar_installed) {
+            self.last_menu_items = items;
+            self.menu_bar_installed = true;
+        }
     }
 
     /// Mirror the guest's top-level z-order into the host NSWindows.
@@ -331,7 +408,7 @@ impl WieApp {
             // the settle.
             let _ = rt
                 .window
-                .request_inner_size(LogicalSize::new(width.max(least), height.max(least)));
+                .request_inner_size(host_size(width.max(least), height.max(least)));
         }
     }
 
@@ -410,15 +487,7 @@ impl WieApp {
         let focused = self
             .focused_window
             .filter(|id| self.windows.contains_key(id));
-        let shape = self.handle.as_ref().map_or(CursorIcon::Default, |handle| {
-            cursor_icon(handle.cursor_id())
-        });
         for (id, rt) in self.windows.iter_mut() {
-            if rt.cursor_shape != shape {
-                rt.cursor_shape = shape;
-                rt.window.set_cursor(shape);
-                tracing::debug!(target: "wiegui", hwnd = rt.hwnd.as_u64(), ?shape, "host cursor");
-            }
             let hidden = guest_hidden && focused == Some(*id);
             if rt.cursor_hidden == hidden {
                 continue;
@@ -436,10 +505,47 @@ impl WieApp {
         }
     }
 
-    /// Whether a guest window of this LOGICAL size covers the whole desktop.
-    fn is_fullscreen_size(&self, width: u32, height: u32) -> bool {
-        width == u32::try_from(self.desktop.width).unwrap_or(u32::MAX)
-            && height == u32::try_from(self.desktop.height).unwrap_or(u32::MAX)
+    /// Show the pointer the guest selected.
+    fn sync_cursor_shape(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(handle) = &self.handle else {
+            return;
+        };
+        let shape = match handle.cursor_image() {
+            None => Cursor::Icon(cursor_icon(handle.cursor_id())),
+            Some(icon) => match &self.guest_cursor {
+                Some((known, cursor)) if Arc::ptr_eq(known, &icon) => cursor.clone(),
+                _ => {
+                    let source = crate::gui::cursor::source(&icon, host_scale());
+                    let cursor = source.map_or(Cursor::default(), |source| {
+                        Cursor::Custom(event_loop.create_custom_cursor(source))
+                    });
+                    self.guest_cursor = Some((icon, cursor.clone()));
+                    cursor
+                }
+            },
+        };
+        for rt in self.windows.values_mut() {
+            if rt.cursor_shape != shape {
+                rt.cursor_shape = shape.clone();
+                rt.window.set_cursor(shape.clone());
+                tracing::debug!(target: "wiegui", hwnd = rt.hwnd.as_u64(), ?shape, "host cursor");
+            }
+        }
+    }
+
+    /// Where the display starts that a guest window of this LOGICAL size at
+    /// `origin` covers, if it covers one.
+    fn covered_display(
+        &self,
+        origin: Option<(i32, i32)>,
+        width: u32,
+        height: u32,
+    ) -> Option<(i32, i32)> {
+        let (x, y) = origin.unwrap_or_default();
+        let window = rect_of(x, y, width.cast_signed(), height.cast_signed());
+        let (left, top, right, bottom) = self.desktop.nearest_monitor(window).1.rect;
+        let covers = width == right.abs_diff(left) && height == bottom.abs_diff(top);
+        covers.then_some((left, top))
     }
 
     /// The frame a host window gets for a guest frame. A fullscreen window is
@@ -448,10 +554,7 @@ impl WieApp {
     /// screen, and a decorated window of that size does not fit it.
     fn host_frame(&self, frame: FrameStyle, fullscreen: bool) -> FrameStyle {
         if fullscreen {
-            FrameStyle {
-                decorated: false,
-                resizable: false,
-            }
+            FrameStyle::default()
         } else {
             frame
         }
@@ -470,23 +573,27 @@ impl WieApp {
         let Some(handle) = self.handle.as_ref() else {
             return;
         };
-        let mut changed: Vec<(WindowId, FrameStyle)> = Vec::new();
+        let mut changed: Vec<(WindowId, FrameStyle, WindowLook)> = Vec::new();
         for (id, rt) in &self.windows {
             let Some(frame) = handle.window_frame(rt.hwnd.as_u64()) else {
                 continue;
             };
             let frame = self.host_frame(frame, rt.fullscreen);
-            if frame != rt.frame {
-                changed.push((*id, frame));
+            let look = handle.window_look(rt.hwnd.as_u64());
+            if (frame, look) != (rt.frame, rt.look) {
+                changed.push((*id, frame, look));
             }
         }
-        for (id, frame) in changed {
+        for (id, frame, look) in changed {
             let Some(rt) = self.windows.get_mut(&id) else {
                 continue;
             };
             rt.frame = frame;
-            rt.window.set_decorations(frame.decorated);
+            rt.look = look;
+            rt.window.set_decorations(frame.is_titled());
             rt.window.set_resizable(frame.resizable);
+            #[cfg(target_os = "macos")]
+            chrome::style_title_bar(&rt.window, frame, look);
             tracing::debug!(
                 target: "wiegui",
                 window_id = ?id,
@@ -495,6 +602,22 @@ impl WieApp {
                 resizable = frame.resizable,
                 "host window decorations"
             );
+        }
+    }
+
+    /// Follow the guest's `SetWindowText`: a title names the open document.
+    fn sync_titles(&mut self) {
+        let Some(handle) = self.handle.as_ref() else {
+            return;
+        };
+        for rt in self.windows.values_mut() {
+            let Some(caption) = handle.window_title(rt.hwnd.as_u64()) else {
+                continue;
+            };
+            if caption != rt.caption {
+                rt.window.set_title(&self.identity.title_for(&caption));
+                rt.caption = caption;
+            }
         }
     }
 
@@ -571,7 +694,7 @@ impl WieApp {
                 continue;
             }
             rt.shown = shown;
-            if shown && !rt.frame.decorated && !rt.frame.resizable {
+            if shown && !rt.frame.is_titled() && !rt.frame.resizable {
                 #[cfg(target_os = "macos")]
                 order_window_front(&rt.window);
             } else {
@@ -616,7 +739,9 @@ impl WieApp {
             // host it edge to edge, borderless, at the desktop origin. A
             // decorated window that size cannot fit the screen — AppKit would
             // clamp it and the guest's client would shrink under its feet.
-            let fullscreen = self.is_fullscreen_size(width, height);
+            let origin = handle.top_level_origin(hwnd);
+            let covered = self.covered_display(origin, width, height);
+            let fullscreen = covered.is_some();
             // Every top-level window presents the executable's own identity:
             // `DOOM Retro — <guest caption>`, or just the name when the guest
             // caption is empty. NOT limited to the first window: SDL opens a
@@ -628,7 +753,7 @@ impl WieApp {
             let frame = self.host_frame(frame, fullscreen);
             // A menu, dropdown or tooltip. Taking the focus from the window it
             // belongs to would make the guest close it again.
-            let popup = !is_first && !frame.decorated && !fullscreen && !frame.resizable;
+            let popup = !is_first && !frame.is_titled() && !fullscreen && !frame.resizable;
             let translucent = handle.is_translucent(hwnd);
             let mut attrs = window_attributes(&caption, width, height, frame)
                 .with_active(!popup)
@@ -639,20 +764,28 @@ impl WieApp {
                 use winit::platform::macos::WindowAttributesExtMacOS;
                 attrs = attrs.with_has_shadow(false);
             }
+            // Part of the size winit works out, so it cannot come later.
+            #[cfg(target_os = "macos")]
+            if frame.own_caption {
+                use winit::platform::macos::WindowAttributesExtMacOS;
+                attrs = attrs.with_fullsize_content_view(true);
+            }
             let Ok(window) = event_loop.create_window(attrs) else {
                 tracing::error!(target: "wiegui", "create_window failed for a guest top-level");
                 continue;
             };
             let window = Arc::new(window);
-            let asked = handle.top_level_origin(hwnd).filter(|&(x, y)| {
+            let look = handle.window_look(hwnd);
+            #[cfg(target_os = "macos")]
+            chrome::style_title_bar(&window, frame, look);
+            let asked = origin.filter(|&(x, y)| {
                 // (0, 0) is also what a guest that did not choose gets, and a
                 // window outside the desktop could not be moved back.
                 !fullscreen
                     && (!is_first || (x, y) != (0, 0))
-                    && x < self.desktop.width
-                    && y < self.desktop.height
-                    && x.saturating_add_unsigned(width) > 0
-                    && y.saturating_add_unsigned(height) > 0
+                    && self
+                        .desktop
+                        .shows(rect_of(x, y, width.cast_signed(), height.cast_signed()))
             });
             let origin = match asked {
                 Some((x, y)) => place_window(&window, x, y),
@@ -660,10 +793,10 @@ impl WieApp {
                     .filter(|_| !fullscreen)
                     .inspect(|&origin| post_host_move(handle, hwnd, origin)),
             };
-            if fullscreen {
-                // The desktop rect, not wherever the window manager would
-                // centre a window of this size.
-                window.set_outer_position(LogicalPosition::new(0.0, 0.0));
+            if let Some((x, y)) = covered {
+                // Not wherever the window manager would centre a window of
+                // this size.
+                window.set_outer_position(host_position(x, y));
                 hide_menu_bar_for_fullscreen();
             }
             // Fill THIS window's parent slot (keyed by its guest HWND) — the
@@ -676,7 +809,7 @@ impl WieApp {
             // winit reports the device scale factor (physical px per logical
             // px); the input and resize paths divide winit's physical
             // coordinates by it.
-            let scale_factor = window.scale_factor();
+            let scale_factor = guest_scale_factor(&window);
             if !popup {
                 window.focus_window();
             }
@@ -707,8 +840,10 @@ impl WieApp {
                 occluded_retries: 0,
                 occluded: false,
                 cursor_hidden: false,
-                cursor_shape: CursorIcon::Default,
+                cursor_shape: Cursor::default(),
                 frame,
+                look,
+                caption: title,
                 fullscreen,
                 origin,
             };
@@ -752,12 +887,15 @@ const OCCLUDED_RETRY_MAX: u8 = 3;
 /// winit never sees a zero-size window.
 const MIN_GUEST_WINDOW_SIZE: i32 = 100;
 
+/// Marks the end of what a quit sent to a guest (`wParam` of a `WM_NULL`).
+const QUIT_MARK: u64 = 0x5749_4551;
+
 /// Win32 `WHEEL_DELTA`: the per-notch distance of a mouse-wheel line delta
 /// (winit `LineDelta` values are multiples of this).
 const WHEEL_DELTA: f32 = 120.0;
 
 /// The host pointer for a guest system cursor (`IDC_*`, winuser.h). Everything
-/// unlisted, and every cursor a guest loads from its own resources, is an arrow.
+/// unlisted is an arrow.
 fn cursor_icon(idc: u32) -> CursorIcon {
     match idc {
         32513 => CursorIcon::Text,
@@ -849,11 +987,14 @@ struct WindowRuntime {
     /// sync only touches the OS on a change.
     cursor_hidden: bool,
     /// The pointer shape last pushed to `Window::set_cursor`.
-    cursor_shape: CursorIcon,
+    cursor_shape: Cursor,
     /// The guest frame this window was last built with (decorations +
     /// resizability, from its `GWL_STYLE`). The per-frame sync compares against
     /// it so the OS is only touched when the guest actually changes its style.
     frame: FrameStyle,
+    /// How its title bar looks, and the guest caption in it.
+    look: WindowLook,
+    caption: String,
     /// The guest window covers the whole desktop, so this host window is a
     /// fullscreen surface: borderless, at the desktop origin, sized to the
     /// desktop. Decided once, when the window is created (a fullscreen guest
@@ -865,23 +1006,41 @@ struct WindowRuntime {
     origin: Option<(i32, i32)>,
 }
 
+/// Physical pixels per guest pixel. A guest pixel is a point of macOS, unless
+/// `WIE_DPI` made it smaller.
+fn guest_scale_factor(window: &Window) -> f64 {
+    window.scale_factor() / wie_runtime::host::host_scale()
+}
+
+/// A guest size, in points.
+fn host_size(width: impl Into<f64>, height: impl Into<f64>) -> LogicalSize<f64> {
+    let scale = wie_runtime::host::host_scale();
+    LogicalSize::new(width.into() / scale, height.into() / scale)
+}
+
+/// A guest screen position, in points.
+fn host_position(x: impl Into<f64>, y: impl Into<f64>) -> LogicalPosition<f64> {
+    let scale = wie_runtime::host::host_scale();
+    LogicalPosition::new(x.into() / scale, y.into() / scale)
+}
+
 /// The guest's screen position of a host window. A guest record has no caption
 /// of its own, so its origin is that of the client area, below a host title bar.
 fn client_origin(window: &Window) -> Option<(i32, i32)> {
     let origin = window
         .inner_position()
         .ok()?
-        .to_logical::<i32>(window.scale_factor());
+        .to_logical::<i32>(guest_scale_factor(window));
     Some((origin.x, origin.y))
 }
 
 /// Move the client area of a host window to the guest screen position (x, y),
 /// and return that position when it could be asked for.
 fn place_window(window: &Window, x: i32, y: i32) -> Option<(i32, i32)> {
-    let scale = window.scale_factor();
+    let scale = guest_scale_factor(window);
     let outer = window.outer_position().ok()?.to_logical::<i32>(scale);
     let (inner_x, inner_y) = client_origin(window)?;
-    window.set_outer_position(LogicalPosition::new(
+    window.set_outer_position(host_position(
         x.saturating_sub(inner_x.saturating_sub(outer.x)),
         y.saturating_sub(inner_y.saturating_sub(outer.y)),
     ));
@@ -898,7 +1057,7 @@ fn post_host_move(handle: &GuestHandle, hwnd: u64, (x, y): (i32, i32)) {
 /// The least width and height of a host window. Only a window with a title bar
 /// needs room for it; a tooltip may be a few pixels high.
 fn least_size(frame: FrameStyle) -> i32 {
-    if frame.decorated {
+    if frame.is_titled() {
         MIN_GUEST_WINDOW_SIZE
     } else {
         1
@@ -976,7 +1135,7 @@ impl WindowRuntime {
 
 /// Build the winit window attributes for the guest's first window.
 ///
-/// The guest reports LOGICAL 96-DPI pixels; winit multiplies the
+/// The guest reports its own pixels ([`host_size`]); winit multiplies the
 /// `LogicalSize` by the display's device scale factor, so on a Retina (2×)
 /// display the guest's 640×480 window becomes a 1280×960 physical surface.
 /// Host window attributes for a guest top-level.
@@ -994,8 +1153,8 @@ fn window_attributes(
 ) -> winit::window::WindowAttributes {
     Window::default_attributes()
         .with_title(title)
-        .with_inner_size(LogicalSize::new(width, height))
-        .with_decorations(frame.decorated)
+        .with_inner_size(host_size(width, height))
+        .with_decorations(frame.is_titled())
         .with_resizable(frame.resizable)
 }
 
@@ -1031,6 +1190,10 @@ struct WieApp {
     mouse_buttons: u16,
     /// Last reported cursor position in client coords (x, y).
     cursor_pos: (f64, f64),
+    /// What the macOS input method was told about the focused window.
+    text_input: text_input::TextInputState,
+    /// The files being dropped: the window, the point in it, the paths.
+    drop: Option<(u64, (i32, i32), Vec<std::path::PathBuf>)>,
     /// The window the guest asked to have dragged with the held left button,
     /// until the next pointer move starts the drag.
     window_move: Option<WindowId>,
@@ -1047,6 +1210,8 @@ struct WieApp {
     /// and focus gain restores the guest's wish (see
     /// [`WieApp::sync_cursor_visibility`]).
     focused_window: Option<WindowId>,
+    /// The guest's own cursor last shown, and the pointer made from it.
+    guest_cursor: Option<(Arc<wie_runtime::host::Icon>, Cursor)>,
     /// Virtual keys the user holds down, to release them when focus goes away.
     held_keys: Vec<u16>,
     /// An input script drives this run: the user's own mouse, keyboard and app
@@ -1072,9 +1237,6 @@ struct WieApp {
     last_raw_cursor: Option<(i32, i32)>,
     /// Currently held modifier keys (shift/ctrl/alt) — from ModifiersChanged.
     modifiers: winit::keyboard::ModifiersState,
-    /// macOS application menu bar mirroring the guest window's menu.
-    #[cfg(target_os = "macos")]
-    menu_bar: crate::gui::menu_bar::MacMenuBar,
     /// Menu items the menu bar was last rebuilt with (cheap change check).
     #[cfg(target_os = "macos")]
     last_menu_items: Arc<Vec<MenuNode>>,
@@ -1220,9 +1382,11 @@ impl ApplicationHandler<WieEvent> for WieApp {
                 // it on a mode change (entering a level, opening a menu), and
                 // the per-window cache makes the unchanged case two compares.
                 self.sync_cursor_visibility();
+                self.sync_cursor_shape(event_loop);
                 // Same seam, window chrome: a guest that switched frames with
                 // SetWindowLong(GWL_STYLE) gets the host window re-decorated.
                 self.sync_window_decorations();
+                self.sync_titles();
                 #[cfg(target_os = "macos")]
                 {
                     // Mirror the guest's z-order (gated on its revision) and
@@ -1237,12 +1401,10 @@ impl ApplicationHandler<WieEvent> for WieApp {
                     // The result comes back through `Resized` and `Moved`.
                     match change {
                         ScriptWindow::Resize { width, height } => {
-                            let _ = rt
-                                .window
-                                .request_inner_size(LogicalSize::new(width, height));
+                            let _ = rt.window.request_inner_size(host_size(width, height));
                         }
                         ScriptWindow::MoveTo { x, y } => {
-                            rt.window.set_outer_position(LogicalPosition::new(x, y));
+                            rt.window.set_outer_position(host_position(x, y));
                         }
                         ScriptWindow::Restore => {
                             rt.window.set_minimized(false);
@@ -1253,24 +1415,7 @@ impl ApplicationHandler<WieEvent> for WieApp {
             }
             #[cfg(target_os = "macos")]
             WieEvent::MenuEvent(menu_event) => {
-                // Decode the string-form muda id back to the guest item id and
-                // deliver WM_COMMAND with wParam = MAKEWPARAM(id, 0). The menu
-                // bar mirrors the primary window's menu (menu polish is L4's
-                // lane), so the command goes to the primary window's hwnd.
-                // The host's own Quit item (Cmd+Q) is not a guest command: stop
-                // the session from the inside and let the loop end when the guest
-                // thread reports it. Posting WM_CLOSE instead would be polite but
-                // not instant — that is the behaviour this replaces: an unbounded
-                // wait for a guest that may never return to its message loop.
-                if menu_event.id().0 == menu_bar::QUIT_MENU_ID {
-                    tracing::info!(target: "wiegui", "Quit (Cmd+Q): stopping the session");
-                    self.quit_requested = true;
-                    self.hide_windows();
-                    if let Some(handle) = self.handle.as_ref() {
-                        handle.request_host_stop();
-                    }
-                    return;
-                }
+                // The command goes to the window whose menu the bar shows.
                 let id = menu_bar::menu_id_to_guest_id(menu_event.id());
                 tracing::debug!(
                     target: "wiegui",
@@ -1279,10 +1424,7 @@ impl ApplicationHandler<WieEvent> for WieApp {
                     "MenuEvent"
                 );
                 if let Some(handle) = self.handle.as_ref()
-                    && let Some(hwnd) = self.primary_hwnd.map_or_else(
-                        || handle.first_guest_window_handle(),
-                        |hwnd| Some(hwnd.as_u64()),
-                    )
+                    && let Some((hwnd, _)) = handle.menu_window()
                 {
                     handle.post_message(hwnd, input::WM_COMMAND, u64::from(id), 0);
                 }
@@ -1291,7 +1433,27 @@ impl ApplicationHandler<WieEvent> for WieApp {
                 event_loop.exit();
             }
             // `GuestApps` keeps these.
-            WieEvent::Child { .. } => {}
+            WieEvent::Child { .. }
+            | WieEvent::Quit
+            | WieEvent::ForceQuit
+            | WieEvent::KeepWaiting => {}
+            WieEvent::DisplaysChanged => {
+                let Some(display) = primary_display_metrics() else {
+                    return;
+                };
+                if self.desktop != display {
+                    self.desktop = display;
+                    if let Some(handle) = &self.handle {
+                        handle.set_displays(display);
+                    }
+                }
+            }
+            WieEvent::ColorsChanged => {
+                if let Some(handle) = &self.handle {
+                    handle.post_colors_changed();
+                }
+            }
+            WieEvent::Typed { text, replace } => self.type_text(&text, replace),
             WieEvent::HostInterrupt => {
                 // The guest thread already printed the profile report; record
                 // WHY the loop ended so `run_gui_windowed` exits 130 — unless
@@ -1332,7 +1494,9 @@ impl ApplicationHandler<WieEvent> for WieApp {
 #[cfg(target_os = "macos")]
 fn primary_display_metrics() -> Option<DisplayMetrics> {
     let marker = objc2::MainThreadMarker::new()?;
-    let screen = objc2_app_kit::NSScreen::mainScreen(marker)?;
+    let screens = objc2_app_kit::NSScreen::screens(marker);
+    // The one with the menu bar; `mainScreen` is that of the active window.
+    let screen = screens.firstObject()?;
     let size = screen.frame().size;
     let width = size.width.round();
     let height = size.height.round();
@@ -1341,17 +1505,27 @@ fn primary_display_metrics() -> Option<DisplayMetrics> {
         return None;
     }
     // Clamp before converting so the f64→i32 step cannot saturate.
-    let point = |value: f64| value.round().clamp(0.0, f64::from(i32::MAX)) as i32;
+    let scale = wie_runtime::host::host_scale();
+    let point = |value: f64| (value * scale).round().clamp(0.0, f64::from(i32::MAX)) as i32;
     let mut display = DisplayMetrics::new(point(width), point(height));
+    let side = |value: f64| (value * scale).round() as i32;
     // AppKit counts from the bottom left corner, Windows from the top left.
-    let visible = screen.visibleFrame();
-    let top = height - visible.origin.y - visible.size.height;
-    display.work_area = (
-        point(visible.origin.x),
-        point(top),
-        point(visible.origin.x + visible.size.width),
-        point(top + visible.size.height),
-    );
+    let rect = |frame: objc2_foundation::NSRect| {
+        let top = height - frame.origin.y - frame.size.height;
+        (
+            side(frame.origin.x),
+            side(top),
+            side(frame.origin.x + frame.size.width),
+            side(top + frame.size.height),
+        )
+    };
+    display.work_area = rect(screen.visibleFrame());
+    for (slot, screen) in display.others.iter_mut().zip(screens.iter().skip(1)) {
+        *slot = Some(Monitor {
+            rect: rect(screen.frame()),
+            work: rect(screen.visibleFrame()),
+        });
+    }
     Some(display)
 }
 
@@ -1444,6 +1618,8 @@ fn connect_host(
         show_ns_alert(caption, text, mb_type)
     }));
     #[cfg(target_os = "macos")]
+    handle.set_popup_menu_bridge(native_dialog::show_context_menu);
+    #[cfg(target_os = "macos")]
     handle.set_task_dialog_bridge(Box::new(native_dialog::show_task_dialog));
 }
 
@@ -1500,9 +1676,15 @@ pub fn run_gui_windowed(
         Some(script_path) => Some(crate::gui::input_script::read_script(script_path)?),
         None => None,
     };
+    #[cfg(target_os = "macos")]
+    chrome::set_app_name(&identity.name);
+    #[cfg(target_os = "macos")]
+    crate::gui::clipboard::connect();
     let event_loop = EventLoop::<WieEvent>::with_user_event()
         .build()
         .context("build event loop")?;
+    #[cfg(target_os = "macos")]
+    chrome::install(&event_loop.create_proxy());
     // The Dock tile can only be set once AppKit's shared application exists,
     // which winit's event-loop build creates on this (the main) thread.
     identity.apply_dock_icon();
@@ -1655,14 +1837,7 @@ pub fn run_gui_windowed(
 
     // Windows are created lazily when frames arrive (in user_event):
     // reconciliation creates a winit window per guest top-level.
-    let mut root = WieApp::new(
-        handle,
-        window_slots,
-        identity,
-        desktop,
-        scripted,
-        proxy.clone(),
-    );
+    let mut root = WieApp::new(handle, window_slots, identity, desktop, scripted);
     root.capture = capture;
     let mut app = GuestApps::new(root, front, proxy);
 
@@ -1692,8 +1867,8 @@ mod tests {
 
     use super::{
         OCCLUDED_RETRY_MAX, OCCLUDED_RETRY_MS, PARKED_RETRY_MS, WHEEL_DELTA,
-        native_dialog::map_message_box_buttons, retry_delay, should_rebuild_menu_bar, wheel_steps,
-        window_attributes,
+        native_dialog::{default_button, message_box_buttons},
+        retry_delay, should_rebuild_menu_bar, wheel_steps, window_attributes,
     };
 
     /// The first sync must install the bar **even with no guest menu**: the host's
@@ -1711,6 +1886,7 @@ mod tests {
             "an unchanged menu must not rebuild the AppKit menu every frame"
         );
         let one = vec![super::MenuNode {
+            popup: false,
             id: 0x101,
             title: "File".to_owned(),
             enabled: true,
@@ -1770,63 +1946,26 @@ mod tests {
         assert_eq!(accum, 0.0);
     }
 
-    /// `MB_*` button bits select the rfd button set; the bridge receives the
-    /// raw flag word, so this mapping is the winapi crate's documented seam.
+    /// Every `MB_*` button set shows its own buttons, icon bits aside, and the
+    /// default is the one the guest named.
     #[test]
-    fn map_message_box_buttons_selects_button_set() {
-        assert!(matches!(
-            map_message_box_buttons(0x00).0,
-            rfd::MessageButtons::Ok
-        ));
-        assert!(matches!(
-            map_message_box_buttons(0x01).0,
-            rfd::MessageButtons::OkCancel
-        ));
-        assert!(matches!(
-            map_message_box_buttons(0x04).0,
-            rfd::MessageButtons::YesNo
-        ));
-        assert!(matches!(
-            map_message_box_buttons(0x03).0,
-            rfd::MessageButtons::YesNoCancel
-        ));
-        // Icon bits must not disturb the button set.
-        assert!(matches!(
-            map_message_box_buttons(0x04 | 0x20).0,
-            rfd::MessageButtons::YesNo
-        ));
-        // Unknown button bits fall back to Ok.
-        assert!(matches!(
-            map_message_box_buttons(0x02).0,
-            rfd::MessageButtons::Ok
-        ));
-    }
-
-    /// `MB_ICON*` bits select the rfd level. rfd has no Question level, so
-    /// MB_ICONQUESTION reads as Info.
-    #[test]
-    fn map_message_box_buttons_selects_level() {
-        assert!(matches!(
-            map_message_box_buttons(0x10).1,
-            rfd::MessageLevel::Error
-        ));
-        assert!(matches!(
-            map_message_box_buttons(0x30).1,
-            rfd::MessageLevel::Warning
-        ));
-        assert!(matches!(
-            map_message_box_buttons(0x40).1,
-            rfd::MessageLevel::Info
-        ));
-        assert!(matches!(
-            map_message_box_buttons(0x20).1,
-            rfd::MessageLevel::Info
-        ));
-        // No icon bits (plain MB_OK) also reads as Info.
-        assert!(matches!(
-            map_message_box_buttons(0x00).1,
-            rfd::MessageLevel::Info
-        ));
+    fn message_boxes_offer_the_buttons_the_guest_asked_for() {
+        let ids = |mb_type| -> Vec<i32> {
+            let buttons = message_box_buttons(mb_type).iter();
+            buttons.map(|(id, _)| *id).collect()
+        };
+        assert_eq!(ids(0x00), [1]);
+        assert_eq!(ids(0x01), [1, 2]);
+        assert_eq!(ids(0x02), [3, 4, 5], "Abort, Retry, Ignore");
+        assert_eq!(ids(0x03 | 0x30), [6, 7, 2]);
+        assert_eq!(ids(0x04), [6, 7]);
+        assert_eq!(ids(0x05), [4, 2], "Retry, Cancel");
+        assert_eq!(ids(0x06), [2, 10, 11], "Cancel, Try Again, Continue");
+        assert_eq!(ids(0x0F), [1], "no such set");
+        assert_eq!(default_button(0x03, 3), 0);
+        assert_eq!(default_button(0x103, 3), 1);
+        assert_eq!(default_button(0x203, 3), 2);
+        assert_eq!(default_button(0x300, 1), 0, "no fourth button");
     }
 
     // -----------------------------------------------------------------------
@@ -1843,6 +1982,7 @@ mod tests {
         let decorated = FrameStyle {
             decorated: true,
             resizable: true,
+            own_caption: false,
         };
         let attrs = window_attributes("notepad", 640, 480, decorated);
         assert_eq!(

@@ -422,6 +422,7 @@ pub(crate) fn dispatch_worker_policy(
                 crate::guest_callback::install_guest_enum_callback_frame(
                     core.engine(),
                     request,
+                    *enumeration_id,
                     trampoline,
                     dispatch_rsp,
                 )?;
@@ -479,6 +480,14 @@ pub(crate) fn dispatch_worker_policy(
             {
                 let caller_tid = winapi_state.active_tid();
                 return Ok(crate::session::pump::run_task_dialog_bridge(
+                    core, guard, caller_tid, request,
+                ));
+            }
+            if let Some(WinApiControlSignal::PopupMenuBridgeRequested { request }) =
+                e.downcast_ref()
+            {
+                let caller_tid = winapi_state.active_tid();
+                return Ok(crate::session::pump::run_popup_menu_bridge(
                     core, guard, caller_tid, request,
                 ));
             }

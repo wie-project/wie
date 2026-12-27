@@ -588,6 +588,17 @@ pub(crate) fn handle_default_window_procedure(
             // Cursor handled: unconditional success.
             1
         }
+        WinMsg::WM_RBUTTONUP => {
+            crate::user32::popup_menu::default_right_click(state, hwnd, lparam)?;
+            0
+        }
+        WinMsg::WM_CONTEXTMENU | WinMsg::WM_MOUSEWHEEL | WinMsg::WM_MOUSEHWHEEL => {
+            crate::user32::popup_menu::pass_to_parent(state, hwnd, msg, wparam, lparam)?
+        }
+        WinMsg::WM_IME_COMPOSITION => {
+            crate::imm32::default_composition(state, hwnd, lparam)?;
+            0
+        }
         WinMsg::WM_SETFONT => {
             // Store the HFONT on the window; a non-zero redraw flag (lparam)
             // invalidates it so the next repaint uses the new font.
@@ -624,7 +635,7 @@ pub(crate) fn handle_default_window_procedure(
             0
         }
         WinMsg::WM_NCCALCSIZE => {
-            super::window::default_calc_size(state, engine, hwnd, lparam)?;
+            super::window::default_calc_size(state, hwnd);
             0
         }
         WinMsg::WM_NCHITTEST => super::window::HTCLIENT,
@@ -698,12 +709,24 @@ fn erase_with_system_background(state: &mut WinApiState, hwnd: u64) {
     state.set_background_color(info.hwnd, color);
 }
 
+/// Only `WM_SETTEXT` depends on the A or W of `DefWindowProc`.
+fn is_set_text(ctx: &mut HandlerContext<'_>) -> Result<bool> {
+    let message = read_arg(ctx.engine, ArgReg::Rdx, "DefWindowProc")?;
+    Ok(low_u32(message, "DefWindowProc message")? == WinMsg::WM_SETTEXT.as_u32())
+}
+
 /// Handles `USER32.dll!DefWindowProcA`.
 pub fn handle_def_window_proc_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    if is_set_text(ctx)? {
+        return super::window::default_set_text(ctx, false);
+    }
     handle_default_window_procedure(ctx)
 }
 /// Handles `USER32.dll!DefWindowProcW`.
 pub fn handle_def_window_proc_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    if is_set_text(ctx)? {
+        return super::window::default_set_text(ctx, true);
+    }
     handle_default_window_procedure(ctx)
 }
 /// Handles `USER32.dll!DefFrameProcA`.
@@ -925,6 +948,28 @@ fn read_message(
         .window_state()
         .last_message_time
         .insert(tid, message.time);
+    if message.message == WinMsg::WM_DROPFILES.as_u32()
+        && message.word_parameter & 0xFFFF_FFFF == crate::user32::dragdrop::FAKE_HDROP
+    {
+        let mut message = message.clone();
+        message.word_parameter =
+            crate::user32::dragdrop::guest_hdrop(engine, state, message.word_parameter)?;
+        return write_message_structure(engine, message_address, &message);
+    }
+    if message.message == WinMsg::WM_SETTINGCHANGE.as_u32()
+        && message.word_parameter == crate::dark_mode::HOST_COLORS_WPARAM
+    {
+        let mut message = message.clone();
+        message.word_parameter = 0;
+        let window = message.window_handle.as_u64();
+        message.long_parameter = crate::dark_mode::arrive(engine, state, window)?;
+        return write_message_structure(engine, message_address, &message);
+    }
+    if message.message == WinMsg::WM_IME_COMPOSITION.as_u32() {
+        let mut message = message.clone();
+        message.long_parameter = crate::imm32::arrive(state, message.long_parameter);
+        return write_message_structure(engine, message_address, &message);
+    }
     write_message_structure(engine, message_address, message)
 }
 

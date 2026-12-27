@@ -40,12 +40,6 @@ use super::{
     alloc_object, inspectable_slot, read_hstring, services, write_object_out,
 };
 
-/// The highest slot a statics vtable reserves: `IInspectable` (0–5) plus room
-/// for eight statics methods. A class whose list outgrows it fails
-/// `registry_covers_every_library`/`statics_fit_their_vtable` rather than
-/// writing past the vtable.
-pub(crate) const STATICS_LAST_SLOT: u8 = 14;
-
 /// What an instance of a runtime class is.
 ///
 /// The variant decides the payload and the interface shape; the class name
@@ -59,8 +53,6 @@ pub(crate) enum ClassKind {
     StaticsOnly,
     /// Instances are identity objects with no state of their own.
     Inspectable,
-    /// Instances carry one name (`HostName`, `Package`, `JsonValue`, …).
-    Named(&'static str),
     /// `StorageFolder` rooted at a guest path.
     Folder(&'static str),
     /// `StorageFile` for a guest path.
@@ -100,11 +92,7 @@ pub(crate) enum ClassKind {
     XamlWindow,
 }
 
-/// One statics method: its documented name and what it does.
-///
-/// The name is documentation and diagnostics only — the *slot* is the
-/// mechanism — but it is also what `winrt::tests` uses to prove the table
-/// answers in declaration order.
+/// What a statics method does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StaticsOp {
     /// `StorageFolder.GetFolderFromPathAsync(HSTRING)`.
@@ -123,19 +111,20 @@ pub(crate) enum StaticsOp {
     CreateDispatcherQueue,
     /// `DispatcherQueue.GetForCurrentThread()`.
     DispatcherQueueForCurrentThread,
-    /// `CoreApplication.Current`.
-    CoreApplicationCurrent,
+    /// `CoreApplication.Id`.
+    CoreApplicationId,
     /// `CoreWindow.GetForCurrentThread()`.
     CoreWindowCurrent,
-    /// `ApplicationView.GetForCurrentView()` / `CoreApplicationView.MainView`.
+    /// `ApplicationView.GetForCurrentView()`.
     ApplicationViewCurrent,
-    /// `DisplayInformation.GetForCurrentView()` / `.Current`.
+    /// `DisplayInformation.GetForCurrentView()`.
     DisplayInformationCurrent,
-    /// `GeographicRegion.HomeGeographicRegion`.
-    HomeGeographicRegion,
+    /// `GeographicRegion.CreateGeographicRegion(HSTRING)`.
+    CreateRegion,
     /// `Language.CreateLanguage(HSTRING)`.
     CreateLanguage,
-    /// `ApplicationLanguages.PrimaryLanguageOverride`.
+    /// `ApplicationLanguages.PrimaryLanguageOverride`,
+    /// `Language.CurrentInputMethodLanguageTag`.
     PrimaryLanguage,
     /// `PropertyValue.CreateString`.
     PropertyFromString,
@@ -149,14 +138,12 @@ pub(crate) enum StaticsOp {
     PropertyFromDouble,
     /// `Uri.CreateUri(HSTRING)`.
     UriCreate,
-    /// `CryptographicBuffer.CreateFromByteArray(IBuffer)`.
+    /// `CryptographicBuffer.CreateFromByteArray(UINT32, BYTE *)`.
     BufferFromBytes,
     /// `CryptographicBuffer.GenerateRandom(UINT32)`.
     RandomBuffer,
     /// `CryptographicBuffer.ConvertStringToBinary(HSTRING, …)`.
     BufferFromString,
-    /// `JsonValue.Parse(HSTRING)`.
-    JsonParse,
     /// `HostName.CreateHostName(HSTRING)`.
     HostNameFromString,
     /// `NetworkInformation.GetInternetConnectionProfile()`.
@@ -165,23 +152,26 @@ pub(crate) enum StaticsOp {
     SpeechVoices,
     /// `MediaDevice.GetDefaultAudioRenderId(…): HSTRING`.
     DefaultAudioRender,
-    /// `DeviceInformation.FindAllAsync(…)`.
-    DeviceFindAll,
+    /// `DeviceInformation.FindAllAsync(…)`, with the index of its out-argument.
+    DeviceFindAll(usize),
     /// `BluetoothAdapter.GetDefaultAsync()`.
     BluetoothDefault,
     /// `Accelerometer.GetDefault()`.
     AccelerometerDefault,
     /// `Geolocator.RequestAccessAsync()`.
     GeolocationAccess,
-    /// `SystemIdentification.GetSystemIdForPublisher()`.
-    SystemIdForPublisher,
     /// `Launcher.LaunchUriAsync(Uri)`.
     LaunchUri,
-    /// A statics whose honest answer is `false` (a probe for a feature this
-    /// host does not have).
+    /// A `BOOLEAN` property whose honest answer is `false`.
     Unsupported,
-    /// `Colors.Black` / `ColorHelper.FromArgb`.
+    /// `Colors.Black`.
     ColorBlack,
+    /// `ColorHelper.FromArgb(BYTE, BYTE, BYTE, BYTE)`.
+    ColorFromArgb,
+    /// `add_…(handler, token *)` of an event that never fires.
+    EventAdd,
+    /// `remove_…(token)` of such an event.
+    EventRemove,
     /// `Package.Current`.
     PackageCurrent,
     /// `XamlReader.Load(HSTRING)`.
@@ -192,6 +182,16 @@ pub(crate) enum StaticsOp {
     XamlWindowCurrent,
 }
 
+/// One statics interface of a class: its IID as the number its `{…}` spelling
+/// writes, the length of its vtable, and the methods WIE answers, each by its
+/// slot in the SDK. The others are `E_NOTIMPL`.
+#[derive(Debug)]
+pub(crate) struct Statics(
+    pub(crate) u128,
+    pub(crate) u8,
+    pub(crate) &'static [(u8, &'static str, StaticsOp)],
+);
+
 /// One runtime class.
 #[derive(Debug)]
 pub(crate) struct ClassSpec {
@@ -201,8 +201,8 @@ pub(crate) struct ClassSpec {
     pub(crate) library: &'static str,
     /// What an instance is.
     pub(crate) kind: ClassKind,
-    /// Statics methods in slot order, starting at slot 6.
-    pub(crate) statics: &'static [(&'static str, StaticsOp)],
+    /// The statics interfaces WIE answers something of.
+    pub(crate) statics: &'static [Statics],
 }
 
 /// Constructor so [`CLASSES`] stays one line per class.
@@ -210,7 +210,7 @@ const fn class(
     name: &'static str,
     library: &'static str,
     kind: ClassKind,
-    statics: &'static [(&'static str, StaticsOp)],
+    statics: &'static [Statics],
 ) -> ClassSpec {
     ClassSpec {
         name,
@@ -223,18 +223,18 @@ const fn class(
 use ClassKind::{
     ApplicationData, ApplicationView, Buffer, CoreWindow, DispatcherQueue,
     DispatcherQueueController, DisplayInformation, File, Folder, Gamepad, Inspectable, Language,
-    Map, Named, Region, StaticsOnly, UISettings, Uri, XamlApplication, XamlElement, XamlWindow,
+    Map, Region, StaticsOnly, UISettings, Uri, XamlApplication, XamlElement, XamlWindow,
 };
 use StaticsOp::{
     AccelerometerDefault, ApplicationDataCurrent, ApplicationViewCurrent, BluetoothDefault,
-    BufferFromBytes, BufferFromString, ColorBlack, CoreApplicationCurrent, CoreWindowCurrent,
-    CreateDispatcherQueue, CreateLanguage, DefaultAudioRender, DeviceFindAll,
-    DispatcherQueueForCurrentThread, DisplayInformationCurrent, DocumentsLibrary, FileFromPath,
-    FolderFromPath, Gamepads, GeolocationAccess, HomeGeographicRegion, HostNameFromString,
-    InternetConnectionProfile, JsonParse, LaunchUri, PackageCurrent, PicturesLibrary,
+    BufferFromBytes, BufferFromString, ColorBlack, ColorFromArgb, CoreApplicationId,
+    CoreWindowCurrent, CreateDispatcherQueue, CreateLanguage, CreateRegion, DefaultAudioRender,
+    DeviceFindAll, DispatcherQueueForCurrentThread, DisplayInformationCurrent, DocumentsLibrary,
+    EventAdd, EventRemove, FileFromPath, FolderFromPath, Gamepads, GeolocationAccess,
+    HostNameFromString, InternetConnectionProfile, LaunchUri, PackageCurrent, PicturesLibrary,
     PrimaryLanguage, PropertyFromBoolean, PropertyFromDouble, PropertyFromInt32,
-    PropertyFromString, PropertyFromUInt32, RandomBuffer, SpeechVoices, SystemIdForPublisher,
-    Unsupported, UriCreate, XamlApplicationCurrent, XamlReaderLoad, XamlWindowCurrent,
+    PropertyFromString, PropertyFromUInt32, RandomBuffer, SpeechVoices, Unsupported, UriCreate,
+    XamlApplicationCurrent, XamlReaderLoad, XamlWindowCurrent,
 };
 
 /// The file `Windows.Storage.StorageFile` activates to: the bottle's scratch
@@ -254,18 +254,32 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "windows.foundation.dll",
         StaticsOnly,
         &[
-            ("CreateString", PropertyFromString),
-            ("CreateUInt32", PropertyFromUInt32),
-            ("CreateInt32", PropertyFromInt32),
-            ("CreateBoolean", PropertyFromBoolean),
-            ("CreateDouble", PropertyFromDouble),
+            // IPropertyValueStatics
+            Statics(
+                0x629BDBC8_D932_4FF4_96B9_8D96C5C1E858,
+                45,
+                &[
+                    (10, "CreateInt32", PropertyFromInt32),
+                    (11, "CreateUInt32", PropertyFromUInt32),
+                    (15, "CreateDouble", PropertyFromDouble),
+                    (17, "CreateBoolean", PropertyFromBoolean),
+                    (18, "CreateString", PropertyFromString),
+                ],
+            ),
         ],
     ),
     class(
         "Windows.Foundation.Uri",
         "windows.foundation.dll",
         Uri,
-        &[("CreateUri", UriCreate)],
+        &[
+            // IUriRuntimeClassFactory
+            Statics(
+                0x44A9796F_723E_4FDF_A218_033E75B0C084,
+                8,
+                &[(6, "CreateUri", UriCreate)],
+            ),
+        ],
     ),
     class(
         "Windows.Foundation.WwwFormUrlDecoder",
@@ -284,21 +298,42 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "Windows.Storage.StorageFolder",
         "windows.storage.dll",
         Folder(DOCUMENTS),
-        &[("GetFolderFromPathAsync", FolderFromPath)],
+        &[
+            // IStorageFolderStatics
+            Statics(
+                0x08F327FF_85D5_48B9_AEE9_28511E339F9F,
+                7,
+                &[(6, "GetFolderFromPathAsync", FolderFromPath)],
+            ),
+        ],
     ),
     class(
         "Windows.Storage.StorageFile",
         "windows.storage.dll",
         File(TEMP_DOCUMENT),
-        &[("GetFileFromPathAsync", FileFromPath)],
+        &[
+            // IStorageFileStatics
+            Statics(
+                0x5984C710_DAF2_43C8_8BB4_A4D3EACFD03F,
+                12,
+                &[(6, "GetFileFromPathAsync", FileFromPath)],
+            ),
+        ],
     ),
     class(
         "Windows.Storage.KnownFolders",
         "windows.storage.dll",
         StaticsOnly,
         &[
-            ("get_DocumentsLibrary", DocumentsLibrary),
-            ("get_PicturesLibrary", PicturesLibrary),
+            // IKnownFoldersStatics
+            Statics(
+                0x5A2A7520_4802_452D_9AD9_4351ADA7EC35,
+                13,
+                &[
+                    (7, "get_PicturesLibrary", PicturesLibrary),
+                    (9, "get_DocumentsLibrary", DocumentsLibrary),
+                ],
+            ),
         ],
     ),
     // ── windows.storage.streams.dll ────────────────────────────────────
@@ -319,19 +354,33 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "Windows.Storage.ApplicationData",
         "windows.storage.applicationdata.dll",
         ApplicationData,
-        &[("get_Current", ApplicationDataCurrent)],
+        &[
+            // IApplicationDataStatics
+            Statics(
+                0x5612147B_E843_45E3_94D8_06169E3C8E17,
+                7,
+                &[(6, "get_Current", ApplicationDataCurrent)],
+            ),
+        ],
     ),
     // ── windows.system.dll ─────────────────────────────────────────────
     class(
         "Windows.System.Launcher",
         "windows.system.dll",
         StaticsOnly,
-        &[("LaunchUriAsync", LaunchUri)],
+        &[
+            // ILauncherStatics
+            Statics(
+                0x277151C3_9E3E_42F6_91A4_5DFDEB232451,
+                10,
+                &[(8, "LaunchUriAsync", LaunchUri)],
+            ),
+        ],
     ),
     class(
         "Windows.System.User",
         "windows.system.dll",
-        Named("WIE User"),
+        StaticsOnly,
         &[],
     ),
     // ── windows.system.profile.systemid.dll ────────────────────────────
@@ -339,21 +388,48 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "Windows.System.Profile.SystemIdentification",
         "windows.system.profile.systemid.dll",
         StaticsOnly,
-        &[("GetSystemIdForPublisher", SystemIdForPublisher)],
+        &[],
     ),
     // ── windows.gaming.input.dll ───────────────────────────────────────
     class(
         "Windows.Gaming.Input.Gamepad",
         "windows.gaming.input.dll",
         Gamepad,
-        &[("get_Gamepads", Gamepads)],
+        &[
+            // IGamepadStatics
+            Statics(
+                0x8BBCE529_D49C_39E9_9560_E47DDE96B7C8,
+                11,
+                &[
+                    (6, "add_GamepadAdded", EventAdd),
+                    (7, "remove_GamepadAdded", EventRemove),
+                    (8, "add_GamepadRemoved", EventAdd),
+                    (9, "remove_GamepadRemoved", EventRemove),
+                    (10, "get_Gamepads", Gamepads),
+                ],
+            ),
+        ],
     ),
     // ── windows.gaming.ui.dll ──────────────────────────────────────────
     class(
         "Windows.Gaming.UI.GameBar",
         "windows.gaming.ui.dll",
         StaticsOnly,
-        &[("get_IsInputRedirected", Unsupported)],
+        &[
+            // IGameBarStatics
+            Statics(
+                0x1DB9A292_CC78_4173_BE45_B61E67283EA7,
+                12,
+                &[
+                    (6, "add_VisibilityChanged", EventAdd),
+                    (7, "remove_VisibilityChanged", EventRemove),
+                    (8, "add_IsInputRedirectedChanged", EventAdd),
+                    (9, "remove_IsInputRedirectedChanged", EventRemove),
+                    (10, "get_Visible", Unsupported),
+                    (11, "get_IsInputRedirected", Unsupported),
+                ],
+            ),
+        ],
     ),
     // ── windows.globalization.dll ──────────────────────────────────────
     class(
@@ -361,15 +437,32 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "windows.globalization.dll",
         Language("en-US"),
         &[
-            ("CreateLanguage", CreateLanguage),
-            ("get_CurrentInputMethodLanguageTag", PrimaryLanguage),
+            // ILanguageFactory
+            Statics(
+                0x9B0252AC_0C27_44F8_B792_9793FB66C63E,
+                7,
+                &[(6, "CreateLanguage", CreateLanguage)],
+            ),
+            // ILanguageStatics
+            Statics(
+                0xB23CD557_0865_46D4_89B8_D59BE8990F0D,
+                8,
+                &[(7, "get_CurrentInputMethodLanguageTag", PrimaryLanguage)],
+            ),
         ],
     ),
     class(
         "Windows.Globalization.GeographicRegion",
         "windows.globalization.dll",
         Region("US"),
-        &[("get_HomeGeographicRegion", HomeGeographicRegion)],
+        &[
+            // IGeographicRegionFactory
+            Statics(
+                0x53425270_77B4_426B_859F_81E19D512546,
+                7,
+                &[(6, "CreateGeographicRegion", CreateRegion)],
+            ),
+        ],
     ),
     // ── windows.graphics.dll ───────────────────────────────────────────
     class(
@@ -377,23 +470,49 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "windows.graphics.dll",
         DisplayInformation,
         &[
-            ("get_Current", DisplayInformationCurrent),
-            ("GetForCurrentView", DisplayInformationCurrent),
+            // IDisplayInformationStatics
+            Statics(
+                0xC6A02A6C_D452_44DC_BA07_96F3C6ADF9D1,
+                11,
+                &[
+                    (6, "GetForCurrentView", DisplayInformationCurrent),
+                    (9, "add_DisplayContentsInvalidated", EventAdd),
+                    (10, "remove_DisplayContentsInvalidated", EventRemove),
+                ],
+            ),
         ],
     ),
     // ── windows.networking.dll ─────────────────────────────────────────
     class(
         "Windows.Networking.HostName",
         "windows.networking.dll",
-        Named("localhost"),
-        &[("CreateHostName", HostNameFromString)],
+        StaticsOnly,
+        &[
+            // IHostNameFactory
+            Statics(
+                0x458C23ED_712F_4576_ADF1_C20B2C643558,
+                7,
+                &[(6, "CreateHostName", HostNameFromString)],
+            ),
+        ],
     ),
     // ── windows.networking.connectivity.dll ────────────────────────────
     class(
         "Windows.Networking.Connectivity.NetworkInformation",
         "windows.networking.connectivity.dll",
         StaticsOnly,
-        &[("GetInternetConnectionProfile", InternetConnectionProfile)],
+        &[
+            // INetworkInformationStatics
+            Statics(
+                0x5074F851_950D_4165_9C15_365619481EEA,
+                14,
+                &[
+                    (7, "GetInternetConnectionProfile", InternetConnectionProfile),
+                    (12, "add_NetworkStatusChanged", EventAdd),
+                    (13, "remove_NetworkStatusChanged", EventRemove),
+                ],
+            ),
+        ],
     ),
     // ── windows.web.http.dll ───────────────────────────────────────────
     class(
@@ -413,41 +532,84 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "Windows.Media.SystemMediaTransportControls",
         "windows.media.dll",
         StaticsOnly,
-        &[("get_GetForCurrentView", Unsupported)],
+        &[],
     ),
     // ── windows.media.speech.dll ───────────────────────────────────────
     class(
         "Windows.Media.SpeechSynthesis.SpeechSynthesizer",
         "windows.media.speech.dll",
         Inspectable,
-        &[("get_AllVoices", SpeechVoices)],
+        &[
+            // IInstalledVoicesStatic
+            Statics(
+                0x7D526ECC_7533_4C3F_85BE_888C2BAEEBDC,
+                8,
+                &[(6, "get_AllVoices", SpeechVoices)],
+            ),
+        ],
     ),
     // ── windows.media.devices.dll ──────────────────────────────────────
     class(
         "Windows.Media.Devices.MediaDevice",
         "windows.media.devices.dll",
         StaticsOnly,
-        &[("GetDefaultAudioRenderId", DefaultAudioRender)],
+        &[
+            // IMediaDeviceStatics
+            Statics(
+                0xAA2D9A40_909F_4BBA_BF8B_0C0D296F14F0,
+                15,
+                &[
+                    (10, "GetDefaultAudioRenderId", DefaultAudioRender),
+                    (11, "add_DefaultAudioCaptureDeviceChanged", EventAdd),
+                    (12, "remove_DefaultAudioCaptureDeviceChanged", EventRemove),
+                    (13, "add_DefaultAudioRenderDeviceChanged", EventAdd),
+                    (14, "remove_DefaultAudioRenderDeviceChanged", EventRemove),
+                ],
+            ),
+        ],
     ),
     // ── windows.devices.enumeration.dll ────────────────────────────────
     class(
         "Windows.Devices.Enumeration.DeviceInformation",
         "windows.devices.enumeration.dll",
-        Named("WIE device"),
-        &[("FindAllAsync", DeviceFindAll)],
+        StaticsOnly,
+        &[
+            // IDeviceInformationStatics
+            Statics(
+                0xC17F100E_3A46_4A78_8013_769DC9B97390,
+                16,
+                &[
+                    (8, "FindAllAsync", DeviceFindAll(1)),
+                    (9, "FindAllAsyncDeviceClass", DeviceFindAll(2)),
+                    (10, "FindAllAsyncAqsFilter", DeviceFindAll(2)),
+                    (
+                        11,
+                        "FindAllAsyncAqsFilterAndAdditionalProperties",
+                        DeviceFindAll(3),
+                    ),
+                ],
+            ),
+        ],
     ),
     // ── windows.devices.bluetooth.dll ──────────────────────────────────
     class(
         "Windows.Devices.Bluetooth.BluetoothAdapter",
         "windows.devices.bluetooth.dll",
-        Named("WIE Bluetooth Adapter"),
-        &[("GetDefaultAsync", BluetoothDefault)],
+        StaticsOnly,
+        &[
+            // IBluetoothAdapterStatics
+            Statics(
+                0x8B02FB6A_AC4C_4741_8661_8EAB7D17EA9F,
+                9,
+                &[(8, "GetDefaultAsync", BluetoothDefault)],
+            ),
+        ],
     ),
     // ── windows.devices.usb.dll ────────────────────────────────────────
     class(
         "Windows.Devices.Usb.UsbDevice",
         "windows.devices.usb.dll",
-        Named("WIE USB Device"),
+        StaticsOnly,
         &[],
     ),
     // ── windows.devices.sensors.dll ────────────────────────────────────
@@ -455,14 +617,28 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "Windows.Devices.Sensors.Accelerometer",
         "windows.devices.sensors.dll",
         Inspectable,
-        &[("GetDefault", AccelerometerDefault)],
+        &[
+            // IAccelerometerStatics
+            Statics(
+                0xA5E28B74_5A87_4A2D_BECC_0F906EA061DD,
+                7,
+                &[(6, "GetDefault", AccelerometerDefault)],
+            ),
+        ],
     ),
     // ── windows.devices.geolocation.dll ────────────────────────────────
     class(
         "Windows.Devices.Geolocation.Geolocator",
         "windows.devices.geolocation.dll",
         Inspectable,
-        &[("RequestAccessAsync", GeolocationAccess)],
+        &[
+            // IGeolocatorStatics
+            Statics(
+                0x9A8E7571_2DF5_4591_9F87_EB5FD894E9B7,
+                9,
+                &[(6, "RequestAccessAsync", GeolocationAccess)],
+            ),
+        ],
     ),
     // ── windows.security.credentials.dll ───────────────────────────────
     class(
@@ -474,7 +650,7 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
     class(
         "Windows.Security.Credentials.PasswordCredential",
         "windows.security.credentials.dll",
-        Named("WIE"),
+        Inspectable,
         &[],
     ),
     // ── windows.security.cryptography.dll ──────────────────────────────
@@ -483,33 +659,57 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "windows.security.cryptography.dll",
         StaticsOnly,
         &[
-            ("GenerateRandom", RandomBuffer),
-            ("CreateFromByteArray", BufferFromBytes),
-            ("ConvertStringToBinary", BufferFromString),
+            // ICryptographicBufferStatics
+            Statics(
+                0x320B7E22_3CB0_4CDF_8663_1D28910065EB,
+                17,
+                &[
+                    (7, "GenerateRandom", RandomBuffer),
+                    (9, "CreateFromByteArray", BufferFromBytes),
+                    (15, "ConvertStringToBinary", BufferFromString),
+                ],
+            ),
         ],
     ),
     // ── windows.applicationmodel.dll ───────────────────────────────────
     class(
         "Windows.ApplicationModel.Package",
         "windows.applicationmodel.dll",
-        Named("WIE.App"),
-        &[("get_Current", PackageCurrent)],
+        StaticsOnly,
+        &[
+            // IPackageStatics
+            Statics(
+                0x4E534BDF_2960_4878_97A4_9624DEB72F2D,
+                7,
+                &[(6, "get_Current", PackageCurrent)],
+            ),
+        ],
     ),
     class(
         "Windows.ApplicationModel.DesignMode",
         "windows.applicationmodel.dll",
         StaticsOnly,
-        &[("get_DesignModeEnabled", Unsupported)],
+        &[
+            // IDesignModeStatics
+            Statics(
+                0x2C3893CC_F81A_4E7A_B857_76A80887E185,
+                7,
+                &[(6, "get_DesignModeEnabled", Unsupported)],
+            ),
+            // IDesignModeStatics2
+            Statics(
+                0x80CF8137_B064_4858_BEC8_3EBA22357535,
+                7,
+                &[(6, "get_DesignMode2Enabled", Unsupported)],
+            ),
+        ],
     ),
     // ── windows.data.json.dll ──────────────────────────────────────────
     class(
         "Windows.Data.Json.JsonValue",
         "windows.data.json.dll",
-        Named("null"),
-        &[
-            ("Parse", JsonParse),
-            ("CreateStringValue", PropertyFromString),
-        ],
+        StaticsOnly,
+        &[],
     ),
     class(
         "Windows.Data.Json.JsonObject",
@@ -522,13 +722,27 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "Windows.UI.Colors",
         "windows.ui.dll",
         StaticsOnly,
-        &[("get_Black", ColorBlack)],
+        &[
+            // IColorsStatics
+            Statics(
+                0xCFF52E04_CCA6_4614_A17E_754910C84A99,
+                147,
+                &[(13, "get_Black", ColorBlack)],
+            ),
+        ],
     ),
     class(
         "Windows.UI.ColorHelper",
         "windows.ui.dll",
         StaticsOnly,
-        &[("FromArgb", ColorBlack)],
+        &[
+            // IColorHelperStatics
+            Statics(
+                0x8504DBEA_FB6A_4144_A6C2_33499C9284F5,
+                7,
+                &[(6, "FromArgb", ColorFromArgb)],
+            ),
+        ],
     ),
     // ── windows.ui.viewmanagement.dll ──────────────────────────────────
     class(
@@ -541,7 +755,14 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "Windows.UI.ViewManagement.ApplicationView",
         "windows.ui.viewmanagement.dll",
         ApplicationView,
-        &[("GetForCurrentView", ApplicationViewCurrent)],
+        &[
+            // IApplicationViewStatics2
+            Statics(
+                0xAF338AE5_CF64_423C_85E5_F3E72448FB23,
+                9,
+                &[(6, "GetForCurrentView", ApplicationViewCurrent)],
+            ),
+        ],
     ),
     // ── windows.ui.composition.dll ─────────────────────────────────────
     class(
@@ -555,19 +776,40 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "Windows.UI.Xaml.Application",
         "windows.ui.xaml.dll",
         XamlApplication,
-        &[("get_Current", XamlApplicationCurrent)],
+        &[
+            // IApplicationStatics
+            Statics(
+                0x06499997_F7B4_45FE_B763_7577D1D3CB4A,
+                10,
+                &[(6, "get_Current", XamlApplicationCurrent)],
+            ),
+        ],
     ),
     class(
         "Windows.UI.Xaml.Window",
         "windows.ui.xaml.dll",
         XamlWindow,
-        &[("get_Current", XamlWindowCurrent)],
+        &[
+            // IWindowStatics
+            Statics(
+                0x93328409_4EA1_4AFA_83DC_0C4E73E88BB1,
+                7,
+                &[(6, "get_Current", XamlWindowCurrent)],
+            ),
+        ],
     ),
     class(
         "Windows.UI.Xaml.Markup.XamlReader",
         "windows.ui.xaml.dll",
         StaticsOnly,
-        &[("Load", XamlReaderLoad)],
+        &[
+            // IXamlReaderStatics
+            Statics(
+                0x9891C6BD_534F_4955_B85A_8A8DC0DCA602,
+                8,
+                &[(6, "Load", XamlReaderLoad)],
+            ),
+        ],
     ),
     class(
         "Windows.UI.Xaml.Controls.Grid",
@@ -634,45 +876,79 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "Windows.System.DispatcherQueueController",
         "coremessaging.dll",
         DispatcherQueueController,
-        &[("CreateOnCurrentThread", CreateDispatcherQueue)],
+        &[
+            // IDispatcherQueueControllerStatics
+            Statics(
+                0x0A6C98E0_5198_49A2_A313_3F70D1F13C27,
+                7,
+                &[(6, "CreateOnDedicatedThread", CreateDispatcherQueue)],
+            ),
+        ],
     ),
     class(
         "Windows.System.DispatcherQueue",
         "coremessaging.dll",
         DispatcherQueue,
-        &[("GetForCurrentThread", DispatcherQueueForCurrentThread)],
+        &[
+            // IDispatcherQueueStatics
+            Statics(
+                0xA96D83D7_9371_4517_9245_D0824AC12C74,
+                7,
+                &[(6, "GetForCurrentThread", DispatcherQueueForCurrentThread)],
+            ),
+        ],
     ),
     // ── twinapi.appcore.dll ────────────────────────────────────────────
     class(
         "Windows.ApplicationModel.Core.CoreApplication",
         "twinapi.appcore.dll",
         Inspectable,
-        &[("get_Current", CoreApplicationCurrent)],
+        &[
+            // ICoreApplication
+            Statics(
+                0x0AACF7A4_5E1D_49DF_8034_FB6A68BC5ED1,
+                15,
+                &[
+                    (6, "get_Id", CoreApplicationId),
+                    (7, "add_Suspending", EventAdd),
+                    (8, "remove_Suspending", EventRemove),
+                    (9, "add_Resuming", EventAdd),
+                    (10, "remove_Resuming", EventRemove),
+                ],
+            ),
+        ],
     ),
     class(
         "Windows.UI.Core.CoreWindow",
         "twinapi.appcore.dll",
         CoreWindow,
-        &[("GetForCurrentThread", CoreWindowCurrent)],
+        &[
+            // ICoreWindowStatic
+            Statics(
+                0x4D239005_3C2A_41B1_9022_536BB9CF93B1,
+                7,
+                &[(6, "GetForCurrentThread", CoreWindowCurrent)],
+            ),
+        ],
     ),
     class(
         "Windows.ApplicationModel.Core.CoreApplicationView",
         "twinapi.appcore.dll",
         ApplicationView,
-        &[("get_MainView", ApplicationViewCurrent)],
+        &[],
     ),
     // ── threadpoolwinrt.dll ────────────────────────────────────────────
     class(
         "Windows.System.Threading.ThreadPool",
         "threadpoolwinrt.dll",
         StaticsOnly,
-        &[("RunAsync", Unsupported)],
+        &[],
     ),
     class(
         "Windows.System.Threading.ThreadPoolTimer",
         "threadpoolwinrt.dll",
         StaticsOnly,
-        &[("CreateTimer", Unsupported)],
+        &[],
     ),
     // ── cryptowinrt.dll ────────────────────────────────────────────────
     class(
@@ -685,7 +961,7 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "Windows.Security.Cryptography.Core.CryptographicEngine",
         "cryptowinrt.dll",
         StaticsOnly,
-        &[("Encrypt", Unsupported)],
+        &[],
     ),
     // ── directmanipulation.dll ─────────────────────────────────────────
     class(
@@ -705,28 +981,35 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         "Windows.ApplicationModel.DataTransfer.Clipboard",
         "dataexchange.dll",
         StaticsOnly,
-        &[("GetContent", Unsupported)],
+        &[],
     ),
     // ── bcp47langs.dll ─────────────────────────────────────────────────
     class(
         "Windows.Globalization.ApplicationLanguages",
         "bcp47langs.dll",
         StaticsOnly,
-        &[("get_PrimaryLanguageOverride", PrimaryLanguage)],
+        &[
+            // IApplicationLanguagesStatics
+            Statics(
+                0x75B40847_0A4C_4A92_9565_FD63C95F7AED,
+                10,
+                &[(6, "get_PrimaryLanguageOverride", PrimaryLanguage)],
+            ),
+        ],
     ),
     // ── geolocation.dll ────────────────────────────────────────────────
     class(
         "Windows.Devices.Geolocation.PositionSource",
         "geolocation.dll",
         StaticsOnly,
-        &[("RequestAccessAsync", GeolocationAccess)],
+        &[],
     ),
     // ── gamingtcui.dll ─────────────────────────────────────────────────
     class(
         "Windows.Gaming.UI.GameInvite",
         "gamingtcui.dll",
         StaticsOnly,
-        &[("get_IsSupported", Unsupported)],
+        &[],
     ),
     // ── appxdeploymentclient.dll ───────────────────────────────────────
     class(
@@ -807,7 +1090,7 @@ pub(crate) fn dll_get_activation_factory(
         write_u64(&mut *ctx.engine, out, 0)?;
         return ctx.finish(CLASS_E_CLASSNOTAVAILABLE);
     };
-    let factory = create_factory(&mut *ctx.engine, ctx.state, spec, false)?;
+    let factory = create_factory(&mut *ctx.engine, ctx.state, spec, None)?;
     if factory == 0 {
         return ctx.finish(super::E_OUTOFMEMORY);
     }
@@ -817,12 +1100,9 @@ pub(crate) fn dll_get_activation_factory(
 
 /// Resolve a `(class, IID)` pair into the factory object the caller asked for.
 ///
-/// A class with statics serves *two* objects: the `IActivationFactory` (whose
-/// slot 6 is `ActivateInstance`) and the statics interface (whose slot 6 is its
-/// first statics method). A caller that asks for anything other than the base
-/// factory IIDs gets the statics object — WIE cannot tell which statics
-/// interface was named, and the slot routing is keyed on the class anyway, so
-/// the object answers whichever statics method that IID's slots name.
+/// The base factory and each statics interface have a vtable of their own, so
+/// each is an object of its own. An interface that is not in the class's row is
+/// `E_NOINTERFACE`: a guess would run another method than the one called.
 pub(crate) fn get_activation_factory(
     ctx: &mut HandlerContext<'_>,
     class: &str,
@@ -832,17 +1112,21 @@ pub(crate) fn get_activation_factory(
     let Some(spec) = find_class(class) else {
         return ctx.finish(CLASS_E_CLASSNOTAVAILABLE);
     };
-    let wants_base = if riid_ptr == 0 {
-        true
+    let statics = if riid_ptr == 0 {
+        None
     } else {
         let mut iid = [0_u8; 16];
         read_bytes(&mut *ctx.engine, riid_ptr, &mut iid)?;
-        iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE || iid == IID_IACTIVATION_FACTORY
+        if iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE {
+            None
+        } else if let Some((_, statics)) = factory_shape(spec.name, &iid) {
+            statics
+        } else {
+            write_u64(&mut *ctx.engine, out, 0)?;
+            return ctx.finish(E_NOINTERFACE);
+        }
     };
-    if !wants_base && spec.statics.is_empty() {
-        return ctx.finish(E_NOINTERFACE);
-    }
-    let factory = create_factory(&mut *ctx.engine, ctx.state, spec, !wants_base)?;
+    let factory = create_factory(&mut *ctx.engine, ctx.state, spec, statics)?;
     if factory == 0 {
         return ctx.finish(super::E_OUTOFMEMORY);
     }
@@ -850,19 +1134,36 @@ pub(crate) fn get_activation_factory(
     ctx.finish(S_OK)
 }
 
-/// Allocate the `IActivationFactory` (or the statics half) for `spec`.
+/// The interface shape `iid` names on the factory of `class`, with its methods
+/// when it is a statics interface.
+pub(crate) fn factory_shape(
+    class: &str,
+    iid: &[u8; 16],
+) -> Option<(u16, Option<&'static Statics>)> {
+    if *iid == IID_IACTIVATION_FACTORY {
+        return Some((IFACE_ACTIVATION_FACTORY, None));
+    }
+    let statics = find_class(class)?
+        .statics
+        .iter()
+        .find(|statics| super::iid(statics.0) == *iid)?;
+    Some((IFACE_STATICS, Some(statics)))
+}
+
+/// Allocate the `IActivationFactory` of `spec`, or one of its statics
+/// interfaces.
 pub(crate) fn create_factory(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut crate::WinApiState,
     spec: &ClassSpec,
-    statics: bool,
+    statics: Option<&'static Statics>,
 ) -> Result<u64> {
-    let iface = if statics {
+    let iface = if statics.is_some() {
         IFACE_STATICS
     } else {
         IFACE_ACTIVATION_FACTORY
     };
-    alloc_object(engine, state, iface, spec.name, Payload::Factory)
+    alloc_object(engine, state, iface, spec.name, Payload::Factory(statics))
 }
 
 /// Answer one `IActivationFactory` / statics vtable slot.
@@ -875,11 +1176,11 @@ pub(crate) fn dispatch_factory_slot(
         return Ok(result);
     }
     let this = ctx.engine.read_rcx()?;
-    let Some(class) = ctx
+    let Some((class, Payload::Factory(statics))) = ctx
         .state
         .winrt()
         .object(this)
-        .map(|object| object.class.clone())
+        .map(|object| (object.class.clone(), object.payload.clone()))
     else {
         return ctx.finish(E_NOINTERFACE);
     };
@@ -904,11 +1205,10 @@ pub(crate) fn dispatch_factory_slot(
         write_object_out(&mut *ctx.engine, out, instance)?;
         return ctx.finish(S_OK);
     }
-    // Statics: slot 6 + index into the class's method list.
-    let index = usize::from(slot).saturating_sub(6);
-    let Some((_, op)) = spec.statics.get(index) else {
+    let Some((_, _, op)) =
+        statics.and_then(|statics| statics.2.iter().find(|(at, _, _)| *at == slot))
+    else {
         return ctx.finish(super::E_NOTIMPL);
     };
-    let op = *op;
-    services::dispatch_statics(ctx, op)
+    services::dispatch_statics(ctx, *op)
 }

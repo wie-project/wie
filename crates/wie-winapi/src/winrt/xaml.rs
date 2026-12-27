@@ -891,9 +891,56 @@ impl XamlState {
         }
     }
 
+    /// Remove a property by its numeric id (`ClearValue`).
+    pub(crate) fn clear_by_id(&mut self, id: NodeId, property: u32) {
+        if let Some(element) = self.element_mut(id) {
+            element.values.remove(&property);
+        }
+    }
+
+    /// Whether `id` is a `Panel` subclass (`IPanel`).
+    #[must_use]
+    pub(crate) fn is_panel(&self, id: NodeId) -> bool {
+        self.element(id).is_some_and(|element| {
+            matches!(
+                element.kind,
+                ElementKind::Grid
+                    | ElementKind::StackPanel
+                    | ElementKind::Canvas
+                    | ElementKind::SwapChainPanel
+            )
+        })
+    }
+
     /// Mutable access to one element's name — the only field a slot writes
     /// directly rather than through the property store.
     pub(crate) fn element_mut_guest(&mut self, id: NodeId) -> Option<&mut Element> {
         self.element_mut(id)
+    }
+
+    /// Remove the child at `index` from `parent`.
+    pub(crate) fn remove_child_at(&mut self, parent: NodeId, index: usize) -> bool {
+        let Some(child) = self.element_mut(parent).and_then(|element| {
+            (index < element.children.len()).then(|| element.children.remove(index))
+        }) else {
+            return false;
+        };
+        if let Some(element) = self.element_mut(child) {
+            element.parent = None;
+        }
+        true
+    }
+
+    /// Remove every child of `parent`.
+    pub(crate) fn clear_children(&mut self, parent: NodeId) {
+        let removed = self
+            .element_mut(parent)
+            .map(|element| core::mem::take(&mut element.children))
+            .unwrap_or_default();
+        for child in removed {
+            if let Some(element) = self.element_mut(child) {
+                element.parent = None;
+            }
+        }
     }
 }

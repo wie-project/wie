@@ -112,7 +112,7 @@ rfd = { version = "0.17", default-features = false }
 # default-features off: app-kit 0.3 makes `default` = every AppKit feature (and
 # its optional framework deps), which would drag in CloudKit/CoreData/CoreImage
 # bindings this crate never names.
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSView", "NSWindow", "NSPrintInfo", "NSPrintPanel", "NSPageLayout", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSPrintOperation", "NSGraphics", "NSAlert", "NSButton", "NSScreen", "NSApplication", "NSDockTile", "objc2-quartz-core"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSView", "NSWindow", "NSPrintInfo", "NSPrintPanel", "NSPageLayout", "NSImage", "NSImageRep", "NSImageView", "NSBox", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSBitmapImageRep", "NSPrintOperation", "NSGraphics", "NSAlert", "NSButton", "NSScreen", "NSApplication", "NSDockTile", "NSAppearance", "NSColor", "NSControl", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "objc2-quartz-core"] }
 # Core Animation for the IOSurface present path (`gui/present_layer.rs`): the
 # CALayer whose `contents` is the guest frame, plus CATransaction to publish it
 # without an implicit animation. Must be the same 0.3 line as objc2-app-kit
@@ -126,16 +126,26 @@ objc2 = { version = "0.6", default-features = false, features = ["std", "alloc"]
 # CFCGTypes: CGPoint/CGSize/CGRect. They used to be re-exported by
 # objc2-foundation; since 0.3 they live in Core Foundation only, and that is
 # the CALayer frame type the presenter builds.
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFCGTypes"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFCGTypes", "CFBundle", "CFDictionary"] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
+    "NSArray",
+    "NSData",
     "NSDictionary",
+    "NSDistributedNotificationCenter",
     "NSGeometry",
+    "NSNotification",
     "NSObject",
+    "NSOperation",
     "NSRange",
     "NSString",
+    "NSURL",
+    "NSUserDefaults",
     "NSValue",
+    "block2",
     "objc2-core-foundation",
 ] }
+# The menu-tracking observer (gui/app/chrome.rs) is an Objective-C block.
+block2 = "0.6"
 # `run_on_main`: runs a closure on the main thread's runloop and blocks until
 # it finishes — every AppKit panel and print operation here needs it. It moved
 # out of objc2-foundation into dispatch2 in the objc2 0.6 line.

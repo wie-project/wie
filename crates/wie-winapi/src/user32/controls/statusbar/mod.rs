@@ -459,7 +459,7 @@ pub(super) fn status_bar_part_font(
         return (key.clone(), resolved.clone());
     }
     font_engine
-        .resolve(key, STATUS_BAR_DEFAULT_FONT_PX)
+        .resolve(key, crate::dpi::scaled(STATUS_BAR_DEFAULT_FONT_PX))
         .map_or((key.clone(), resolved.clone()), |smaller| {
             (key.clone(), smaller)
         })

@@ -175,7 +175,7 @@ pub enum DllId {
     Pthread,
     Gdi,
     Present,
-    /// The process clipboard: the CF_TEXT mirror plus the full format store.
+    /// The process clipboard: its formats and who has it open.
     Clipboard,
     /// The host-side registry hive (HKCU value storage; Task 5.1).
     Registry,
@@ -521,54 +521,6 @@ impl DllStateMap {
     }
 }
 
-/// The process clipboard.
-///
-/// The clipboard is process-global but MUTABLE (`WM_COPY`/`WM_CUT` write it,
-/// `WM_CLEAR` empties it), so it lives in a shared state slot — the
-/// [`DllStateMap`] — behind [`WinApiState::clipboard`], not an immutable
-/// process-wide `OnceLock`. macOS NSPasteboard integration is explicitly
-/// YAGNI for the notepad milestone: the host `String` satisfies the
-/// guest-visible contract (WM_COPY → WM_PASTE / `IsClipboardFormatAvailable`
-/// within the process) and cross-app paste can follow.
-///
-/// Two halves: `text` is the CF_TEXT mirror the edit control writes, and
-/// [`Self::store`] is the full USER32 format store (registered formats, raw
-/// payloads, OpenClipboard control state).
-#[derive(Debug, Clone, Default)]
-pub struct ClipboardState {
-    text: Option<String>,
-    store: ClipboardStore,
-}
-
-impl ClipboardState {
-    /// The clipboard text, when the clipboard holds any (CF_TEXT-available).
-    #[must_use]
-    pub fn text(&self) -> Option<&str> {
-        self.text.as_deref()
-    }
-
-    /// Whether the clipboard holds text (`IsClipboardFormatAvailable`).
-    #[must_use]
-    pub fn has_text(&self) -> bool {
-        self.text.is_some()
-    }
-
-    /// Store text on the clipboard (`WM_CUT` / `WM_COPY`).
-    pub fn set_text(&mut self, text: String) {
-        self.text = Some(text);
-    }
-
-    /// Empty the clipboard (`WM_CLEAR` empties it like Windows' edit control).
-    pub fn clear(&mut self) {
-        self.text = None;
-    }
-
-    /// The format store behind the USER32 clipboard API family.
-    pub fn store(&mut self) -> &mut ClipboardStore {
-        &mut self.store
-    }
-}
-
 /// Guest-visible primary-display dimensions.
 ///
 /// The host window is created by winit in LOGICAL points on macOS (Retina),
@@ -585,6 +537,8 @@ pub struct DisplayMetrics {
     /// `(left, top, right, bottom)` of the part of the monitor that a maximized
     /// window covers: all of it but the host's menu bar and Dock.
     pub work_area: (i32, i32, i32, i32),
+    /// The displays next to the primary one, in [`crate::monitors`].
+    pub others: [Option<crate::monitors::Monitor>; crate::monitors::MAX_OTHERS],
 }
 
 impl DisplayMetrics {
@@ -598,6 +552,7 @@ impl DisplayMetrics {
             width,
             height,
             work_area: (0, 0, width, height),
+            others: [None; crate::monitors::MAX_OTHERS],
         }
     }
 
@@ -614,19 +569,22 @@ impl DisplayMetrics {
         u64::try_from(self.height).unwrap_or(0)
     }
 
-    /// HORZSIZE: screen width in millimeters at the 96-dpi logical baseline
-    /// (`px * 25.4 / 96`, rounded half-up so the default 1920 keeps 508).
+    /// HORZSIZE: screen width in millimeters at the DPI of the session
+    /// (`px * 25.4 / dpi`, rounded half-up so the default 1920 keeps 508).
     pub fn width_mm(self) -> u64 {
-        let product = i64::from(self.width) * 254;
-        u64::try_from((product + 480) / 960).unwrap_or(0)
+        millimeters(self.width)
     }
 
-    /// VERTSIZE: screen height in millimeters at the 96-dpi logical baseline
+    /// VERTSIZE: screen height in millimeters at the DPI of the session
     /// (rounded half-up so the default 1080 keeps 286).
     pub fn height_mm(self) -> u64 {
-        let product = i64::from(self.height) * 254;
-        u64::try_from((product + 480) / 960).unwrap_or(0)
+        millimeters(self.height)
     }
+}
+
+fn millimeters(pixels: i32) -> u64 {
+    let (product, divisor) = (i64::from(pixels) * 254, i64::from(crate::dpi::dpi()) * 10);
+    u64::try_from((product + divisor / 2) / divisor).unwrap_or(0)
 }
 
 impl Default for DisplayMetrics {
@@ -777,6 +735,10 @@ impl WinApiState {
         self.dll_states.get_or_init::<WindowState>(DllId::Window)
     }
 
+    pub(crate) fn desktop(&mut self) -> &mut crate::desktop::DesktopState {
+        &mut self.window_state().desktop
+    }
+
     /// Mutable read-only-fallback access — `None` if never initialized (the
     /// mirror sync's write-back path).
     pub fn try_window_state_mut(&mut self) -> Option<&mut WindowState> {
@@ -907,10 +869,10 @@ impl WinApiState {
             .get_or_init::<present::PresentState>(DllId::Present)
     }
 
-    /// Mutable access to the process clipboard (CF_TEXT mirror + format store).
-    pub fn clipboard(&mut self) -> &mut ClipboardState {
+    /// Mutable access to the process clipboard.
+    pub fn clipboard(&mut self) -> &mut ClipboardStore {
         self.dll_states
-            .get_or_init::<ClipboardState>(DllId::Clipboard)
+            .get_or_init::<ClipboardStore>(DllId::Clipboard)
     }
 
     /// Mutable access to the DDEML handle tables (`user32.dll` `Dde*`).
@@ -1290,6 +1252,14 @@ impl WinApiState {
                 mouse_tracking: window.mouse_tracking,
                 style: window.style,
                 guest_frame: window.flags.contains(window::WindowFlags::GUEST_FRAME),
+                owned: window_state
+                    .window_long_ptr_values
+                    .iter()
+                    .any(|&(handle, index, owner)| {
+                        handle == window.handle.as_u64()
+                            && index == crate::user32::GWLP_HWNDPARENT_INDEX
+                            && owner != 0
+                    }),
             })
             .collect();
         let (focus, capture, menu_dirty) = (
@@ -1514,9 +1484,16 @@ impl WinApiState {
         self.file_io.stdin_mode = mode;
     }
 
+    /// The guest-visible displays.
+    #[must_use]
+    pub fn display_metrics(&self) -> DisplayMetrics {
+        self.display
+    }
+
     /// Replace the guest-visible display geometry (logical points on Retina).
     pub fn set_display_metrics(&mut self, metrics: DisplayMetrics) {
         self.display = metrics;
+        crate::monitors::note_display_change();
     }
 
     /// Install the main module's parsed resource tables.

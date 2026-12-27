@@ -38,6 +38,9 @@ pub mod crt;
 pub mod ctapi32;
 // Direct3D 10 / 10.1 / 10core: a thin device facade over the D3D11 stack.
 pub mod d3d10;
+mod dark_mode;
+mod desktop;
+mod dpi;
 // Direct3D 11: device, resources and the immediate/deferred context, executed
 // on `safe-metal` through `gpu::shader`'s DXBC/DXIL front end.
 /// `d2d1.dll` — Direct2D 1.1: factories, geometries, brushes, render targets,
@@ -56,6 +59,7 @@ pub mod dinput;
 pub mod dll_lifecycle;
 pub mod dll_loader;
 pub mod dnsapi;
+mod dwmapi;
 pub mod dwrite;
 pub mod dxcore;
 pub mod dxgi;
@@ -104,6 +108,7 @@ pub mod lock_order;
 pub mod mapi32;
 pub mod mf;
 pub mod mingw_dispatch;
+mod monitors;
 pub mod msimg32;
 pub mod msvc_eh;
 pub mod netapi32;
@@ -118,6 +123,7 @@ pub mod rpcrt4;
 pub mod secur32;
 pub mod seh;
 pub mod setupapi;
+mod shell32;
 pub mod shlwapi;
 pub mod vulkan;
 /// `WebView2Loader.dll` — the Edge WebView2 loader exports and the

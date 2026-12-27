@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -17,7 +17,9 @@ use winit::window::WindowId;
 
 use wie_runtime::GuestHandle;
 
-use super::{ParentWindowSlots, WieApp, WieEvent, menu_bar};
+#[cfg(target_os = "macos")]
+use super::chrome;
+use super::{ParentWindowSlots, WieApp, WieEvent};
 
 /// The process whose windows the user works in, for the input script.
 pub(crate) type FrontHandle = Arc<Mutex<GuestHandle>>;
@@ -49,7 +51,18 @@ pub(super) struct GuestApps {
     front: Option<u32>,
     front_handle: FrontHandle,
     proxy: EventLoopProxy<WieEvent>,
+    /// When to look at what became of a quit the programs were asked for.
+    quit_check: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    desktop: super::desktop::Desktop,
 }
+
+/// Stands for the root where children have their process id; no process has 0.
+#[cfg(target_os = "macos")]
+const ROOT: u32 = 0;
+
+/// How long a program has to react to a quit.
+const QUIT_PATIENCE: Duration = Duration::from_secs(3);
 
 /// Whether the process has, or is about to show, a window of its own: helper
 /// windows are hidden and have no caption.
@@ -77,6 +90,9 @@ impl GuestApps {
             front: None,
             front_handle,
             proxy,
+            quit_check: None,
+            #[cfg(target_os = "macos")]
+            desktop: super::desktop::Desktop::default(),
         }
     }
 
@@ -139,6 +155,12 @@ impl GuestApps {
                 let Some(child) = self.children.get_mut(&pid) else {
                     return;
                 };
+                #[cfg(target_os = "macos")]
+                {
+                    let name = child.app.as_ref().map(|app| app.identity.name.as_str());
+                    let name = name.unwrap_or(&self.root.identity.name);
+                    self.desktop.serve(pid, &child.handle, name);
+                }
                 let first = child.app.is_none();
                 if first && child.handle.visible_top_levels().is_empty() {
                     return;
@@ -152,7 +174,6 @@ impl GuestApps {
                         crate::gui::identity::GuiIdentity::load(&child.path),
                         self.root.desktop,
                         self.root.scripted,
-                        self.proxy.clone(),
                     );
                     app.owns_menu_bar = false;
                     app
@@ -164,6 +185,8 @@ impl GuestApps {
             }
             ChildEvent::Ended => {
                 drop(self.children.remove(&pid));
+                #[cfg(target_os = "macos")]
+                self.desktop.forget(pid);
                 if self.root.handle.is_none() {
                     self.leave_to_heir(event_loop);
                 } else if self.front == Some(pid) {
@@ -173,8 +196,53 @@ impl GuestApps {
         }
     }
 
+    /// Close everything the way the user would, so a program can ask about
+    /// unsaved work or refuse.
+    fn ask_to_quit(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.apps().any(|app| app.has_windows()) {
+            return self.force_quit(event_loop);
+        }
+        tracing::info!(target: "wiegui", "quit: asking the programs to close");
+        for app in self.apps() {
+            app.ask_to_close();
+        }
+        self.quit_check = Some(Instant::now() + QUIT_PATIENCE);
+    }
+
+    /// What became of it. A program that closed its windows and goes on (in the
+    /// notification area, say) is stopped: the user asked it to quit. One that
+    /// still has windows and answers has asked something, or refused.
+    fn check_quit(&mut self, event_loop: &ActiveEventLoop) {
+        self.quit_check = None;
+        #[cfg(target_os = "macos")]
+        if chrome::asks_the_user() {
+            self.quit_check = Some(Instant::now() + QUIT_PATIENCE);
+            return;
+        }
+        if !self.apps().any(|app| app.has_windows()) {
+            self.force_quit(event_loop);
+        } else if !self.apps().all(|app| app.has_answered()) {
+            #[cfg(target_os = "macos")]
+            chrome::offer_force_quit(self.front_app().identity.name.clone(), self.proxy.clone());
+        }
+    }
+
+    fn force_quit(&mut self, event_loop: &ActiveEventLoop) {
+        self.quit_check = None;
+        for app in self.apps() {
+            app.hide_windows();
+        }
+        // Nobody is left to report that the root stopped.
+        if self.root.handle.is_none() {
+            event_loop.exit();
+        }
+        self.root.stop();
+    }
+
     /// The root has ended: the run goes on for as long as a child has windows.
     fn leave_to_heir(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        self.desktop.forget(ROOT);
         match self.heir() {
             Some(pid) if !self.root.quit_requested => {
                 self.root.end();
@@ -210,7 +278,13 @@ impl ApplicationHandler<WieEvent> for GuestApps {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.quit_check.is_some_and(|at| at <= Instant::now()) {
+            self.check_quit(event_loop);
+        }
+        self.apps().for_each(WieApp::flush_drop);
+        self.apps().for_each(WieApp::sync_text_input);
         let retry = self.apps().filter_map(WieApp::rearm_parked_presents).min();
+        let retry = retry.into_iter().chain(self.quit_check).min();
         // Always set: a deadline left in place after it passed would make the
         // event loop spin.
         event_loop.set_control_flow(retry.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
@@ -220,21 +294,31 @@ impl ApplicationHandler<WieEvent> for GuestApps {
         match event {
             WieEvent::Child { pid, event } => self.child_event(event_loop, pid, event),
             WieEvent::GuestExited { .. } => self.leave_to_heir(event_loop),
-            #[cfg(target_os = "macos")]
-            WieEvent::MenuEvent(menu) if menu.id().0 == menu_bar::QUIT_MENU_ID => {
+            WieEvent::Quit => self.ask_to_quit(event_loop),
+            WieEvent::ForceQuit => self.force_quit(event_loop),
+            WieEvent::ColorsChanged => {
                 for app in self.apps() {
-                    app.hide_windows();
+                    app.user_event(event_loop, WieEvent::ColorsChanged);
                 }
-                // Nobody is left to report that the root stopped.
-                if self.root.handle.is_none() {
-                    event_loop.exit();
-                }
-                self.root.user_event(event_loop, WieEvent::MenuEvent(menu));
             }
+            WieEvent::DisplaysChanged => {
+                for app in self.apps() {
+                    app.user_event(event_loop, WieEvent::DisplaysChanged);
+                }
+            }
+            WieEvent::KeepWaiting => self.quit_check = Some(Instant::now() + QUIT_PATIENCE),
             #[cfg(target_os = "macos")]
-            event @ WieEvent::MenuEvent(_) => self.front_app().user_event(event_loop, event),
+            event @ (WieEvent::MenuEvent(_) | WieEvent::Typed { .. }) => {
+                self.front_app().user_event(event_loop, event)
+            }
             event @ WieEvent::ScriptWindow(_) => self.front_app().user_event(event_loop, event),
-            event => self.root.user_event(event_loop, event),
+            event => {
+                #[cfg(target_os = "macos")]
+                if let Some(handle) = &self.root.handle {
+                    self.desktop.serve(ROOT, handle, &self.root.identity.name);
+                }
+                self.root.user_event(event_loop, event);
+            }
         }
     }
 }

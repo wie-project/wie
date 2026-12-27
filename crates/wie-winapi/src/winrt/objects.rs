@@ -14,49 +14,25 @@ use anyhow::Result;
 use crate::guest_memory::{write_bytes, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
 
-use super::async_op;
 use super::registry::StaticsOp;
-use super::services::{self, arg, write_bool_out, write_u32_out, write_u64_out};
+use super::services::{
+    self, action_result_at, arg, operation_result_at, write_bool_out, write_u32_out, write_u64_out,
+};
 use super::{
-    E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IFACE_APPLICATION_VIEW, IFACE_CORE_WINDOW,
-    IFACE_DISPATCHER_QUEUE, IFACE_DISPATCHER_QUEUE_CONTROLLER, IFACE_DISPLAY_INFORMATION,
-    IFACE_GAMEPAD, IFACE_GEOGRAPHIC_REGION, IFACE_INSPECTABLE, IFACE_LANGUAGE, IFACE_NAMED,
-    IFACE_UI_SETTINGS, IFACE_UI_SETTINGS2, IFACE_UI_SETTINGS3, Payload, S_OK, alloc_object,
-    inspectable_slot, write_hstring_out,
+    E_NO_PACKAGE, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IFACE_APPLICATION_VIEW,
+    IFACE_CONNECTION_PROFILE, IFACE_CORE_WINDOW, IFACE_DISPATCHER_QUEUE,
+    IFACE_DISPATCHER_QUEUE_CONTROLLER, IFACE_DISPLAY_INFORMATION, IFACE_GAMEPAD,
+    IFACE_GEOGRAPHIC_REGION, IFACE_HOST_NAME, IFACE_LANGUAGE, IFACE_UI_SETTINGS,
+    IFACE_UI_SETTINGS2, IFACE_UI_SETTINGS3, Payload, S_OK, Value, alloc_object, inspectable_slot,
+    write_hstring_out,
 };
 
 /// Length of a `GamepadReading` as the guest sees it: `timestamp` (`u64`),
 /// `buttons` (`u32`, padded), then six `double`s.
 const GAMEPAD_READING_SIZE: usize = 64;
 
-/// One `Gamepad` and its last reading.
-///
-/// WIE has no controller, so the snapshot is the deterministic *neutral* pad:
-/// every button up, every stick centred. A guest sees a present, idle
-/// controller, which is what a headless host can honestly report.
-#[derive(Debug, Clone)]
-pub(crate) struct GamepadSnapshot {
-    /// `Gamepad.VendorId` — the Microsoft virtual-HID vendor id.
-    pub(crate) vendor_id: u16,
-    /// `Gamepad.ProductId`.
-    pub(crate) product_id: u16,
-    /// `Gamepad.DisplayName`.
-    pub(crate) display_name: String,
-    /// `GamepadReading.buttons` — a `GamepadButtons` bitmask, all up.
-    pub(crate) buttons: u32,
-}
-
-impl GamepadSnapshot {
-    /// The neutral pad every `Gamepad.Gamepads` element reports.
-    pub(crate) fn neutral() -> Self {
-        Self {
-            vendor_id: 0x045E,
-            product_id: 0x02FD,
-            display_name: "WIE Virtual Gamepad".to_owned(),
-            buttons: 0,
-        }
-    }
-}
+/// Length of a `GamepadVibration`: four `double`s.
+const GAMEPAD_VIBRATION_SIZE: usize = 32;
 
 // ── Slot routing for the shapes that live here ─────────────────────────
 
@@ -70,7 +46,8 @@ pub(crate) fn dispatch_object_slot(
         return Ok(result);
     }
     match iface {
-        IFACE_NAMED => dispatch_named(ctx, slot),
+        IFACE_HOST_NAME => dispatch_host_name(ctx, slot),
+        IFACE_CONNECTION_PROFILE => dispatch_connection_profile(ctx, slot),
         IFACE_GAMEPAD => dispatch_gamepad(ctx, slot),
         IFACE_LANGUAGE => dispatch_language(ctx, slot),
         IFACE_GEOGRAPHIC_REGION => dispatch_region(ctx, slot),
@@ -78,6 +55,11 @@ pub(crate) fn dispatch_object_slot(
         IFACE_UI_SETTINGS2 => dispatch_ui_settings2(ctx, slot),
         IFACE_UI_SETTINGS3 => dispatch_ui_settings3(ctx, slot),
         IFACE_DISPATCHER_QUEUE => dispatch_dispatcher_queue(ctx, slot),
+        // 6: get_HasThreadAccess — always TRUE: one guest thread per queue.
+        super::IFACE_DISPATCHER_QUEUE2 if slot == 6 => {
+            let out = arg(ctx, 1)?;
+            write_bool_out(ctx, out, true)
+        }
         IFACE_DISPATCHER_QUEUE_CONTROLLER => dispatch_dispatcher_controller(ctx, slot),
         IFACE_CORE_WINDOW => dispatch_core_window(ctx, slot),
         IFACE_DISPLAY_INFORMATION => dispatch_display_information(ctx, slot),
@@ -86,66 +68,104 @@ pub(crate) fn dispatch_object_slot(
     }
 }
 
-// ── Named ──────────────────────────────────────────────────────────────
+// ── Networking ─────────────────────────────────────────────────────────
 
-/// `IFACE_NAMED`: 6 `get_Name`, 7 `get_Id` — both the object's single name.
-pub(crate) fn dispatch_named(
+/// `IHostName`: 6 `get_IPInformation`, 7 `get_RawName`, 8 `get_DisplayName`,
+/// 9 `get_CanonicalName`, 10 `get_Type`, 11 `IsEqual`.
+fn dispatch_host_name(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
+    let this = ctx.engine.read_rcx()?;
+    let Some(Payload::HostName(name)) = ctx.state.winrt().payload(this) else {
+        return ctx.finish(E_NOINTERFACE);
+    };
+    let name = name.clone();
+    match slot {
+        6 => {
+            let out = arg(ctx, 1)?;
+            write_u64_out(ctx, out, 0)
+        }
+        7..=9 => {
+            let out = arg(ctx, 1)?;
+            let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, &name)?;
+            ctx.finish(code)
+        }
+        // 10: get_Type — 0 DomainName, 1 Ipv4, 2 Ipv6.
+        10 => {
+            let out = arg(ctx, 1)?;
+            let kind = if name.parse::<std::net::Ipv4Addr>().is_ok() {
+                1
+            } else if name.parse::<std::net::Ipv6Addr>().is_ok() {
+                2
+            } else {
+                0
+            };
+            write_u32_out(ctx, out, kind)
+        }
+        // 11: IsEqual(IHostName *other, BOOLEAN *out).
+        11 => {
+            let other = arg(ctx, 1)?;
+            let out = arg(ctx, 2)?;
+            let same = match ctx.state.winrt().payload(other) {
+                Some(Payload::HostName(other_name)) => other_name.eq_ignore_ascii_case(&name),
+                _ => false,
+            };
+            write_bool_out(ctx, out, same)
+        }
+        _ => ctx.finish(E_NOTIMPL),
+    }
+}
+
+/// `IConnectionProfile`: 6 `get_ProfileName`, 7 `GetNetworkConnectivityLevel`,
+/// 8 `GetNetworkNames`.
+fn dispatch_connection_profile(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
 ) -> Result<WinApiHandlerResult> {
-    let this = ctx.engine.read_rcx()?;
-    let Some(Payload::Named(name)) = ctx.state.winrt().payload(this) else {
-        return ctx.finish(E_NOINTERFACE);
-    };
-    if slot > 7 {
-        return ctx.finish(E_NOTIMPL);
-    }
-    let text = name.clone();
     let out = arg(ctx, 1)?;
-    let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, &text)?;
-    ctx.finish(code)
+    match slot {
+        6 => {
+            let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, "WIE Network")?;
+            ctx.finish(code)
+        }
+        // NetworkConnectivityLevel::InternetAccess = 3.
+        7 => write_u32_out(ctx, out, 3),
+        8 => {
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let vector = services::vector_object(
+                &mut *ctx.engine,
+                ctx.state,
+                vec![Value::Str("WIE Network".to_owned())],
+            )?;
+            if vector == 0 {
+                return ctx.finish(E_OUTOFMEMORY);
+            }
+            write_u64(&mut *ctx.engine, out, vector)?;
+            ctx.finish(S_OK)
+        }
+        _ => ctx.finish(E_NOTIMPL),
+    }
 }
 
 // ── Gamepad ────────────────────────────────────────────────────────────
 
-/// `IGamepad`: 6 vendor, 7 product, 8 display name, 9 headset, 10 wireless,
-/// 11 user, 12 the reading, 13–16 the event tokens.
+/// `IGamepad`: 6 `get_Vibration`, 7 `put_Vibration`, 8 `GetCurrentReading`.
+///
+/// WIE has no controller, so the pad is present and idle: every button up, every
+/// stick centred, both motors still.
 fn dispatch_gamepad(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
-    let this = ctx.engine.read_rcx()?;
-    let Some(Payload::Gamepad(pad)) = ctx.state.winrt().payload(this) else {
-        return ctx.finish(E_NOINTERFACE);
+    let size = match slot {
+        6 => GAMEPAD_VIBRATION_SIZE,
+        7 => return ctx.finish(S_OK),
+        8 => GAMEPAD_READING_SIZE,
+        _ => return ctx.finish(E_NOTIMPL),
     };
-    let vendor = u32::from(pad.vendor_id);
-    let product = u32::from(pad.product_id);
-    let name = pad.display_name.clone();
-    let buttons = pad.buttons;
     let out = arg(ctx, 1)?;
-    match slot {
-        6 => write_u32_out(ctx, out, vendor),
-        7 => write_u32_out(ctx, out, product),
-        8 => {
-            let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, &name)?;
-            ctx.finish(code)
-        }
-        // 9: get_Headset — no headset is attached.
-        9 | 11 => write_u64_out(ctx, out, 0),
-        // 10: get_IsWireless.
-        10 => write_bool_out(ctx, out, false),
-        // 12: GetCurrentReading(GamepadReading *out).
-        12 => {
-            if out == 0 {
-                return ctx.finish(E_POINTER);
-            }
-            let mut reading = [0_u8; GAMEPAD_READING_SIZE];
-            reading[8..12].copy_from_slice(&buttons.to_le_bytes());
-            write_bytes(&mut *ctx.engine, out, &reading)?;
-            ctx.finish(S_OK)
-        }
-        // 13–16: add_/remove_ event handlers. No event is ever raised, so the
-        // registration succeeds and its token is 0.
-        13..=16 => write_u64_out(ctx, out, 0),
-        _ => ctx.finish(E_NOTIMPL),
+    if out == 0 {
+        return ctx.finish(E_POINTER);
     }
+    write_bytes(&mut *ctx.engine, out, &vec![0; size])?;
+    ctx.finish(S_OK)
 }
 
 // ── Globalization ──────────────────────────────────────────────────────
@@ -181,54 +201,69 @@ pub(crate) fn display_name_of(tag: &str) -> String {
     }
 }
 
-/// `IGeographicRegion`: 6 code, 7 display name, 8 native name, 9 currencies,
-/// 10 supported flag.
+/// What `IGeographicRegion` tells of a region.
+struct Region {
+    /// ISO 3166-1 alpha-3.
+    three_letters: &'static str,
+    /// ISO 3166-1 numeric.
+    three_digits: &'static str,
+    name: &'static str,
+    /// ISO 4217.
+    currency: &'static str,
+}
+
+/// The region of an ISO 3166-1 alpha-2 code.
+fn region_of(code: &str) -> Option<Region> {
+    let (three_letters, three_digits, name, currency) = match code {
+        "US" => ("USA", "840", "United States", "USD"),
+        "GB" => ("GBR", "826", "United Kingdom", "GBP"),
+        "FR" => ("FRA", "250", "France", "EUR"),
+        "DE" => ("DEU", "276", "Germany", "EUR"),
+        "JP" => ("JPN", "392", "Japan", "JPY"),
+        _ => return None,
+    };
+    Some(Region {
+        three_letters,
+        three_digits,
+        name,
+        currency,
+    })
+}
+
+/// `IGeographicRegion`: 6–12.
 fn dispatch_region(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
     let Some(Payload::Region(code)) = ctx.state.winrt().payload(this) else {
         return ctx.finish(E_NOINTERFACE);
     };
     let code = code.clone();
+    let region = region_of(&code);
     let out = arg(ctx, 1)?;
-    match slot {
-        6 => {
-            let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, &code)?;
-            ctx.finish(code)
-        }
-        7 | 8 => {
-            let name = region_display_name(&code);
-            let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, &name)?;
-            ctx.finish(code)
-        }
-        // 9: get_Currencies(IVectorView<HSTRING> **out).
-        9 => {
-            let currency = if code == "US" { "USD" } else { "EUR" };
-            let vector = services::vector_object(
-                &mut *ctx.engine,
-                ctx.state,
-                vec![super::Value::Str(currency.to_owned())],
-            )?;
+    let text = match slot {
+        6 | 7 => &code,
+        8 => region.as_ref().map_or("", |region| region.three_letters),
+        9 => region.as_ref().map_or("", |region| region.three_digits),
+        10 | 11 => region.as_ref().map_or(&*code, |region| region.name),
+        // 12: get_CurrenciesInUse(IVectorView<HSTRING> **out).
+        12 => {
+            let currencies = region
+                .map(|region| super::Value::Str(region.currency.to_owned()))
+                .into_iter()
+                .collect();
+            let vector = services::vector_object(&mut *ctx.engine, ctx.state, currencies)?;
             if vector == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
             }
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
             write_u64(&mut *ctx.engine, out, vector)?;
-            ctx.finish(S_OK)
+            return ctx.finish(S_OK);
         }
-        10 => write_bool_out(ctx, out, true),
-        _ => ctx.finish(E_NOTIMPL),
-    }
-}
-
-/// The English display name of an ISO 3166 region code.
-fn region_display_name(code: &str) -> String {
-    match code {
-        "US" => "United States".to_owned(),
-        "GB" => "United Kingdom".to_owned(),
-        "FR" => "France".to_owned(),
-        "DE" => "Germany".to_owned(),
-        "JP" => "Japan".to_owned(),
-        other => other.to_owned(),
-    }
+        _ => return ctx.finish(E_NOTIMPL),
+    };
+    let result = write_hstring_out(&mut *ctx.engine, ctx.state, out, text)?;
+    ctx.finish(result)
 }
 
 // ── UISettings ─────────────────────────────────────────────────────────
@@ -285,8 +320,15 @@ fn dispatch_ui_settings2(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
 fn dispatch_ui_settings3(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     match slot {
         6 => {
-            let color_out = arg(ctx, 2)?;
-            write_ui_color(ctx, color_out)
+            let (which, color_out) = (arg(ctx, 1)?, arg(ctx, 2)?);
+            // `UIColorType`: 0 the background, 1 the text on it, the rest accents.
+            let dark = crate::dark_mode::host_is_dark();
+            match which & 0xFFFF_FFFF {
+                0 if dark => write_u32_out(ctx, color_out, 0x0000_00FF),
+                1 if !dark => write_u32_out(ctx, color_out, 0x0000_00FF),
+                0 | 1 => write_u32_out(ctx, color_out, 0xFFFF_FFFF),
+                _ => write_ui_color(ctx, color_out),
+            }
         }
         // 7: add_ColorValuesChanged(handler, EventRegistrationToken *token) —
         // no event ever fires, so the token is only bookkeeping for the caller.
@@ -303,9 +345,8 @@ fn dispatch_ui_settings3(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
 /// A `Windows.UI.Color` for the one-color model: opaque, and Windows' default
 /// accent blue (`#0078D7`).
 ///
-/// The struct is `{ A, R, G, B }` in that byte order, so the `u32` a little-
-/// endian store makes is `A | R << 8 | G << 16 | B << 24`.
-const ACCENT_COLOR: u32 = 0xFF00_78D7;
+/// The struct is `{ A, R, G, B }` in that byte order.
+const ACCENT_COLOR: u32 = u32::from_le_bytes([0xFF, 0x00, 0x78, 0xD7]);
 
 /// Registration token handed to the change events of `UISettings`.
 ///
@@ -337,8 +378,8 @@ fn write_ui_color(ctx: &mut HandlerContext<'_>, out: u64) -> Result<WinApiHandle
 
 // ── Dispatcher queue ───────────────────────────────────────────────────
 
-/// `IDispatcherQueue`: 6 `CreateTimer`, 7/8 `TryEnqueue*`,
-/// 9 `get_HasThreadAccess`, 10–13 the shutdown events.
+/// `IDispatcherQueue`: 6 `CreateTimer`, 7/8 `TryEnqueue*`, 9–12 the shutdown
+/// events.
 fn dispatch_dispatcher_queue(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
@@ -352,15 +393,20 @@ fn dispatch_dispatcher_queue(
             }
             ctx.finish(E_NOTIMPL)
         }
-        // 7/8: TryEnqueue / TryEnqueueNextTick. This queue *is* the guest's own
-        // thread, so a callback posted here would run on the thread that posted
-        // it — which is exactly what a guest polling `HasThreadAccess` expects.
-        // WIE answers TRUE and lets the caller invoke the delegate itself
-        // rather than re-entering guest code from inside a dispatch.
-        7 | 8 => write_bool_out(ctx, out, true),
-        // 9: get_HasThreadAccess — always TRUE: one guest thread per queue.
-        9 => write_bool_out(ctx, out, true),
-        10..=13 => write_u64_out(ctx, out, 0),
+        // 7: TryEnqueue(handler, BOOLEAN *out), 8 with a priority before the
+        // handler.
+        // shortcut: nothing runs the handler, so the answer is FALSE; queue it
+        // for the message loop once a program depends on it.
+        7 | 8 => {
+            let out = arg(ctx, if slot == 7 { 2 } else { 3 })?;
+            write_bool_out(ctx, out, false)
+        }
+        // 9/11: add_ShutdownStarting/Completed(handler, token *out).
+        9 | 11 => {
+            let token_out = arg(ctx, 2)?;
+            write_u64_out(ctx, token_out, 0)
+        }
+        10 | 12 => ctx.finish(S_OK),
         _ => ctx.finish(E_NOTIMPL),
     }
 }
@@ -392,19 +438,7 @@ fn dispatch_dispatcher_controller(
         }
         7 => {
             let out = arg(ctx, 1)?;
-            if out == 0 {
-                return ctx.finish(E_POINTER);
-            }
-            let op = async_op::completed_action(
-                &mut *ctx.engine,
-                ctx.state,
-                "Windows.Foundation.IAsyncAction",
-            )?;
-            if op == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            write_u64(&mut *ctx.engine, out, op)?;
-            ctx.finish(S_OK)
+            action_result_at(ctx, out, Ok(()))
         }
         _ => ctx.finish(E_NOTIMPL),
     }
@@ -444,55 +478,61 @@ pub(crate) fn dispatch_dispatcher_statics(
 
 // ── System window and display ──────────────────────────────────────────
 
-/// `ICoreWindow`: 6–18.
+/// `ICoreWindow`: 6–57.
 fn dispatch_core_window(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let out = arg(ctx, 1)?;
+    // Lengths cross this interface in pixels of 96 DPI.
+    let length = |pixels: i32| (f64::from(pixels) / crate::dpi::host_scale()) as f32;
     match slot {
-        // 6: get_AutomationHostProvider — no provider object.
-        6 | 9 | 13 => {
+        // 6/9/14: get_AutomationHostProvider, get_Dispatcher, get_PointerCursor
+        // — no such object.
+        6 | 9 | 14 => {
             if out != 0 {
                 write_u64(&mut *ctx.engine, out, 0)?;
             }
             ctx.finish(S_OK)
         }
-        // 7: get_Bounds(Rect *out) — the guest display, anchored at 0,0.
+        // 7: get_Bounds(Rect *out) — the guest display, anchored at 0,0: four
+        // `float`s.
         7 => {
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
             let display = ctx.state.display;
             let mut rect = [0_u8; 16];
-            rect[0..4].copy_from_slice(&0.0_f32.to_le_bytes());
-            rect[4..8].copy_from_slice(&0.0_f32.to_le_bytes());
-            rect[8..12].copy_from_slice(&display.width.to_le_bytes());
-            rect[12..16].copy_from_slice(&display.height.to_le_bytes());
+            rect[8..12].copy_from_slice(&length(display.width).to_le_bytes());
+            rect[12..16].copy_from_slice(&length(display.height).to_le_bytes());
             write_bytes(&mut *ctx.engine, out, &rect)?;
             ctx.finish(S_OK)
         }
-        // 8: get_CoreWindow(ICoreWindow **out) — itself.
-        8 => {
-            let this = ctx.engine.read_rcx()?;
-            if out != 0 {
-                write_u64(&mut *ctx.engine, out, this)?;
-            }
-            ctx.finish(S_OK)
-        }
         10 => write_u32_out(ctx, out, 0), // FlowDirection::LeftToRight
-        11 | 12 => write_bool_out(ctx, out, true),
-        14 => ctx.finish(S_OK),
-        15 => write_bool_out(ctx, out, true),
-        16 | 17 => ctx.finish(S_OK),
-        // 18: GetKeyState(VirtualKey, CoreVirtualKeyStates *out) — nothing is
-        // held down between calls.
-        18 => {
+        // 12/17: get_IsInputEnabled, get_Visible.
+        12 | 17 => write_bool_out(ctx, out, true),
+        // 16: get_PointerPosition(Point *out) — two `float`s, like a `Size`.
+        16 => {
+            let (x, y) = ctx.state.cursor_pos().unwrap_or((0, 0));
+            write_size_out(ctx, out, length(x), length(y))
+        }
+        // The setters, Activate, Close, and the pointer capture.
+        11 | 13 | 15 | 18 | 19 | 22 | 23 => ctx.finish(S_OK),
+        // 20/21: Get(Async)KeyState(VirtualKey, CoreVirtualKeyStates *out) —
+        // nothing is held down between calls.
+        20 | 21 => {
             let out_arg = arg(ctx, 2)?;
             write_u32_out(ctx, out_arg, 0)
         }
+        // add_*(handler, token *out) and remove_*(token): no event ever fires.
+        24..=57 if slot % 2 == 0 => {
+            let token_out = arg(ctx, 2)?;
+            write_u64_out(ctx, token_out, 0)
+        }
+        24..=57 => ctx.finish(S_OK),
+        // 8: get_CustomProperties — there is no property set to hand out.
         _ => ctx.finish(E_NOTIMPL),
     }
 }
 
-/// `IDisplayInformation`: 6–16.
+/// `IDisplayInformation`: 6–21.
 fn dispatch_display_information(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
@@ -500,50 +540,52 @@ fn dispatch_display_information(
     let out = arg(ctx, 1)?;
     match slot {
         6 | 7 => write_u32_out(ctx, out, 1), // DisplayOrientations::Landscape
-        // 8: get_ResolutionScale — 100 (%).
-        8 => write_u32_out(ctx, out, 100),
-        // 9: get_LogicalDpi — 96.0.
-        9 => write_u64_out(ctx, out, 96.0_f64.to_bits()),
-        // 10/11: get_RawDpiX/Y — 96.0 as a `float`.
-        10 | 11 => write_u32_out(ctx, out, 96.0_f32.to_bits()),
-        12 | 14 => write_u64_out(ctx, out, 0),
-        13 | 15 => ctx.finish(S_OK),
-        // 16: GetForCurrentView(IDisplayInformation **out) — itself.
-        16 => {
-            let this = ctx.engine.read_rcx()?;
-            if out != 0 {
-                write_u64(&mut *ctx.engine, out, this)?;
-            }
-            ctx.finish(S_OK)
+        // The add_*Changed(handler, token *out): none of the events ever fires.
+        8 | 14 | 17 | 20 => {
+            let token_out = arg(ctx, 2)?;
+            write_u64_out(ctx, token_out, 0)
         }
+        9 | 15 | 18 | 21 => ctx.finish(S_OK),
+        // 10: get_ResolutionScale, in percent.
+        10 => write_u32_out(ctx, out, crate::dpi::dpi() * 100 / crate::dpi::BASE),
+        // 11: get_LogicalDpi, a `float` like the raw ones.
+        11 => write_u32_out(ctx, out, (crate::dpi::dpi() as f32).to_bits()),
+        12 | 13 => write_u32_out(ctx, out, 96.0_f32.to_bits()),
+        16 => write_bool_out(ctx, out, false), // StereoEnabled
         _ => ctx.finish(E_NOTIMPL),
     }
 }
 
-/// `IApplicationView`: 6–18.
+/// `IApplicationView`: 6–17.
 fn dispatch_application_view(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
 ) -> Result<WinApiHandlerResult> {
     let out = arg(ctx, 1)?;
     match slot {
-        6 | 7 | 10 | 11 => write_bool_out(ctx, out, false),
-        8 | 9 | 16 => write_u32_out(ctx, out, 1),
-        12 | 13 => write_bool_out(ctx, out, true),
-        14 | 15 => {
+        6 => write_u32_out(ctx, out, 0), // ApplicationViewOrientation::Landscape
+        7..=10 => write_bool_out(ctx, out, false),
+        11 => write_bool_out(ctx, out, true), // IsScreenCaptureEnabled
+        14 => {
             let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, "WIE")?;
             ctx.finish(code)
         }
-        17 => write_bool_out(ctx, out, true),
-        18 => ctx.finish(S_OK),
+        15 => write_u32_out(ctx, out, 1), // Id
+        // 16: add_Consolidated(handler, token *out) — the event never fires.
+        16 => {
+            let token_out = arg(ctx, 2)?;
+            write_u64_out(ctx, token_out, 0)
+        }
+        // The two setters, and remove_Consolidated.
+        12 | 13 | 17 => ctx.finish(S_OK),
         _ => ctx.finish(E_NOTIMPL),
     }
 }
 
 // ── Singleton statics ──────────────────────────────────────────────────
 
-/// `CoreWindow.GetForCurrentThread`, `CoreApplication.Current`,
-/// `ApplicationView.GetForCurrentView`, `DisplayInformation.GetForCurrentView`.
+/// `CoreWindow.GetForCurrentThread`, `ApplicationView.GetForCurrentView`,
+/// `DisplayInformation.GetForCurrentView`.
 pub(crate) fn dispatch_singleton_statics(
     ctx: &mut HandlerContext<'_>,
     op: StaticsOp,
@@ -557,11 +599,6 @@ pub(crate) fn dispatch_singleton_statics(
             IFACE_CORE_WINDOW,
             "Windows.UI.Core.CoreWindow",
             Payload::CoreWindow,
-        ),
-        StaticsOp::CoreApplicationCurrent => (
-            IFACE_INSPECTABLE,
-            "Windows.ApplicationModel.Core.CoreApplication",
-            Payload::Inspectable,
         ),
         StaticsOp::ApplicationViewCurrent => (
             IFACE_APPLICATION_VIEW,
@@ -615,12 +652,36 @@ pub(crate) fn dispatch_service_statics(
             write_u64(&mut *ctx.engine, out, object)?;
             ctx.finish(S_OK)
         }
-        StaticsOp::HomeGeographicRegion => named_statics(
-            ctx,
-            IFACE_GEOGRAPHIC_REGION,
-            "Windows.Globalization.GeographicRegion",
-            Payload::Region("US".to_owned()),
-        ),
+        StaticsOp::CoreApplicationId => {
+            let out = arg(ctx, 1)?;
+            let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, "WIE")?;
+            ctx.finish(code)
+        }
+        StaticsOp::CreateRegion => {
+            let code_arg = arg(ctx, 1)?;
+            let code = crate::winrt::read_hstring(&mut *ctx.engine, code_arg)?;
+            let code = if code.is_empty() {
+                "US".to_owned()
+            } else {
+                code
+            };
+            let out = arg(ctx, 2)?;
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let object = alloc_object(
+                &mut *ctx.engine,
+                ctx.state,
+                IFACE_GEOGRAPHIC_REGION,
+                "Windows.Globalization.GeographicRegion",
+                Payload::Region(code),
+            )?;
+            if object == 0 {
+                return ctx.finish(E_OUTOFMEMORY);
+            }
+            write_u64(&mut *ctx.engine, out, object)?;
+            ctx.finish(S_OK)
+        }
         StaticsOp::PrimaryLanguage => {
             let out = arg(ctx, 1)?;
             let code = write_hstring_out(&mut *ctx.engine, ctx.state, out, "en-US")?;
@@ -636,16 +697,13 @@ pub(crate) fn dispatch_service_statics(
                 ctx.state,
                 IFACE_GAMEPAD,
                 "Windows.Gaming.Input.Gamepad",
-                Payload::Gamepad(GamepadSnapshot::neutral()),
+                Payload::Gamepad,
             )?;
             if pad == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
             }
-            let vector = services::vector_object(
-                &mut *ctx.engine,
-                ctx.state,
-                vec![super::Value::Object(pad)],
-            )?;
+            let vector =
+                services::vector_object(&mut *ctx.engine, ctx.state, vec![Value::Object(pad)])?;
             if vector == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
             }
@@ -657,21 +715,8 @@ pub(crate) fn dispatch_service_statics(
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
-            let voice = alloc_object(
-                &mut *ctx.engine,
-                ctx.state,
-                IFACE_NAMED,
-                "Windows.Media.SpeechSynthesis.VoiceInformation",
-                Payload::Named("WIE Speech Voice".to_owned()),
-            )?;
-            if voice == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            let vector = services::vector_object(
-                &mut *ctx.engine,
-                ctx.state,
-                vec![super::Value::Object(voice)],
-            )?;
+            // No speech synthesis voices are installed on this host.
+            let vector = services::vector_object(&mut *ctx.engine, ctx.state, Vec::new())?;
             if vector == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
             }
@@ -690,12 +735,12 @@ pub(crate) fn dispatch_service_statics(
         }
         StaticsOp::InternetConnectionProfile => named_statics(
             ctx,
-            IFACE_NAMED,
+            IFACE_CONNECTION_PROFILE,
             "Windows.Networking.Connectivity.ConnectionProfile",
-            Payload::Named("WIE Network".to_owned()),
+            Payload::ConnectionProfile,
         ),
-        StaticsOp::DeviceFindAll => {
-            let out = arg(ctx, 2)?;
+        StaticsOp::DeviceFindAll(out_index) => {
+            let out = arg(ctx, out_index)?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
@@ -703,135 +748,84 @@ pub(crate) fn dispatch_service_statics(
             if vector == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
             }
-            let op = async_op::completed_operation(
-                &mut *ctx.engine,
-                ctx.state,
-                "Windows.Foundation.IAsyncOperation`1",
-                super::Value::Object(vector),
-            )?;
-            if op == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            write_u64(&mut *ctx.engine, out, op)?;
-            ctx.finish(S_OK)
+            operation_result_at(ctx, out, Ok(Value::Object(vector)))
         }
         StaticsOp::BluetoothDefault => {
             let out = arg(ctx, 1)?;
-            if out == 0 {
-                return ctx.finish(E_POINTER);
-            }
-            let adapter = alloc_object(
-                &mut *ctx.engine,
-                ctx.state,
-                IFACE_NAMED,
-                "Windows.Devices.Bluetooth.BluetoothAdapter",
-                Payload::Named("WIE Bluetooth Adapter".to_owned()),
-            )?;
-            if adapter == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            let op = async_op::completed_operation(
-                &mut *ctx.engine,
-                ctx.state,
-                "Windows.Foundation.IAsyncOperation`1",
-                super::Value::Object(adapter),
-            )?;
-            if op == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            write_u64(&mut *ctx.engine, out, op)?;
-            ctx.finish(S_OK)
+            // Null: this host has no Bluetooth radio.
+            operation_result_at(ctx, out, Ok(Value::Object(0)))
         }
-        StaticsOp::AccelerometerDefault => named_statics(
-            ctx,
-            IFACE_INSPECTABLE,
-            "Windows.Devices.Sensors.Accelerometer",
-            Payload::Inspectable,
-        ),
+        StaticsOp::AccelerometerDefault => {
+            let out = arg(ctx, 1)?;
+            // Null: this host has no accelerometer.
+            write_u64_out(ctx, out, 0)
+        }
         StaticsOp::GeolocationAccess => {
             let out = arg(ctx, 1)?;
-            if out == 0 {
-                return ctx.finish(E_POINTER);
-            }
-            // `GeolocationAccessStatus::Denied` — a headless host has no
+            // `GeolocationAccessStatus::Denied` (2) — a headless host has no
             // location, and reporting Allowed would make a guest wait for a
             // position that never arrives.
-            let op = async_op::completed_operation(
-                &mut *ctx.engine,
-                ctx.state,
-                "Windows.Foundation.IAsyncOperation`1",
-                super::Value::U32(1),
-            )?;
-            if op == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            write_u64(&mut *ctx.engine, out, op)?;
-            ctx.finish(S_OK)
+            operation_result_at(ctx, out, Ok(Value::U32(2)))
         }
-        StaticsOp::SystemIdForPublisher => named_statics(
-            ctx,
-            IFACE_INSPECTABLE,
-            "Windows.System.Profile.SystemIdentificationInfo",
-            Payload::Inspectable,
-        ),
         StaticsOp::LaunchUri => {
             let out = arg(ctx, 2)?;
-            if out == 0 {
-                return ctx.finish(E_POINTER);
-            }
             // Launching a URI out of the emulator is not something WIE does, so
             // the operation completes FALSE: a caller reports "not handled"
             // instead of a phantom success.
-            let op = async_op::completed_operation(
-                &mut *ctx.engine,
-                ctx.state,
-                "Windows.Foundation.IAsyncOperation`1",
-                super::Value::Bool(false),
-            )?;
-            if op == 0 {
-                return ctx.finish(E_OUTOFMEMORY);
-            }
-            write_u64(&mut *ctx.engine, out, op)?;
-            ctx.finish(S_OK)
+            operation_result_at(ctx, out, Ok(Value::Bool(false)))
         }
         StaticsOp::Unsupported => {
             let out = arg(ctx, 1)?;
             write_bool_out(ctx, out, false)
         }
         StaticsOp::ColorBlack => {
-            let out = arg(ctx, 4)?;
-            write_u32_out(ctx, out, 0xFF00_0000)
+            let out = arg(ctx, 1)?;
+            write_u32_out(ctx, out, u32::from_le_bytes([0xFF, 0x00, 0x00, 0x00]))
         }
-        StaticsOp::PackageCurrent => named_statics(
-            ctx,
-            IFACE_NAMED,
-            "Windows.ApplicationModel.Package",
-            Payload::Named("WIE.App".to_owned()),
-        ),
+        StaticsOp::ColorFromArgb => {
+            let a = arg(ctx, 1)? as u8;
+            let r = arg(ctx, 2)? as u8;
+            let g = arg(ctx, 3)? as u8;
+            let b = arg(ctx, 4)? as u8;
+            let out = arg(ctx, 5)?;
+            write_u32_out(ctx, out, u32::from_le_bytes([a, r, g, b]))
+        }
+        StaticsOp::EventAdd => {
+            let token_out = arg(ctx, 2)?;
+            write_u64_out(ctx, token_out, 0)
+        }
+        StaticsOp::EventRemove => ctx.finish(S_OK),
+        StaticsOp::PackageCurrent => {
+            let out = arg(ctx, 1)?;
+            if out != 0 {
+                write_u64(&mut *ctx.engine, out, 0)?;
+            }
+            ctx.finish(E_NO_PACKAGE)
+        }
         StaticsOp::HostNameFromString => {
-            let out_arg = arg(ctx, 1)?;
-            let tag = crate::winrt::read_hstring(&mut *ctx.engine, out_arg)?;
+            let name_arg = arg(ctx, 1)?;
+            let tag = crate::winrt::read_hstring(&mut *ctx.engine, name_arg)?;
             let name = if tag.is_empty() {
                 "localhost".to_owned()
             } else {
                 tag
             };
-            named_statics(
-                ctx,
-                IFACE_NAMED,
+            let out = arg(ctx, 2)?;
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let object = alloc_object(
+                &mut *ctx.engine,
+                ctx.state,
+                IFACE_HOST_NAME,
                 "Windows.Networking.HostName",
-                Payload::Named(name),
-            )
-        }
-        StaticsOp::JsonParse => {
-            let out_arg = arg(ctx, 1)?;
-            let parsed = crate::winrt::read_hstring(&mut *ctx.engine, out_arg)?;
-            named_statics(
-                ctx,
-                IFACE_NAMED,
-                "Windows.Data.Json.JsonValue",
-                Payload::Named(parsed),
-            )
+                Payload::HostName(name),
+            )?;
+            if object == 0 {
+                return ctx.finish(E_OUTOFMEMORY);
+            }
+            write_u64(&mut *ctx.engine, out, object)?;
+            ctx.finish(S_OK)
         }
         // The statics that reach this function are exactly the ones above.
         _ => ctx.finish(E_NOTIMPL),

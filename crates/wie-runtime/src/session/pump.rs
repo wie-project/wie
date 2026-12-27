@@ -385,6 +385,7 @@ impl<'a> SessionPumpHooks<'a> {
             crate::guest_callback::install_guest_enum_callback_frame(
                 engine,
                 &request,
+                enumeration_id,
                 trampoline,
                 dispatch_rsp,
             )
@@ -734,6 +735,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                 clock_table_va,
             ));
         }
+        crate::guest_stubs::refresh_metrics(core)?;
         Ok(index)
     }
 
@@ -1441,6 +1443,9 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                     Ok(WinApiControlSignal::TaskDialogBridgeRequested { request }) => Ok(
                         run_task_dialog_bridge(core, guard, self.primary_tid, &request),
                     ),
+                    Ok(WinApiControlSignal::PopupMenuBridgeRequested { request }) => Ok(
+                        run_popup_menu_bridge(core, guard, self.primary_tid, &request),
+                    ),
                     Ok(WinApiControlSignal::FileDialogBridgeRequested { request }) => Ok(
                         run_file_dialog_bridge(core, guard, self.primary_tid, &request),
                     ),
@@ -1934,6 +1939,28 @@ pub(crate) fn run_task_dialog_bridge(
             if let Some(pending) = winapi_state.window_state().pending_task_dialog.as_mut() {
                 pending.pick = picked;
             }
+        },
+    )
+}
+
+/// Show a context menu for guest thread `tid`; for workers too, like
+/// [`run_file_dialog_bridge`].
+pub(crate) fn run_popup_menu_bridge(
+    core: &mut QuantumCore<'_>,
+    guard: OrderedState<'_>,
+    tid: u32,
+    request: &wie_winapi::port::PopupMenuRequest,
+) -> Step {
+    run_native_bridge(
+        core,
+        guard,
+        tid,
+        |winapi_state| winapi_state.present().popup_menu_bridge.take(),
+        |bridge| bridge.and_then(|hook| hook(request)),
+        |winapi_state, bridge, picked| {
+            winapi_state.present().popup_menu_bridge = bridge;
+            let pending = &mut winapi_state.window_state().pending_popup_menus;
+            drop(pending.insert(tid, wie_winapi::port::PendingPopupMenu::Shown(picked)));
         },
     )
 }

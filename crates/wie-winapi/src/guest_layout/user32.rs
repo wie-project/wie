@@ -942,7 +942,7 @@ const _: () = {
 // `SPI_GETICONTITLELOGFONT` hand a guest the metrics of the shell's UI: the
 // border/scroll/caption sizes plus one `LOGFONT` per font role. comctl32 v6's
 // `TaskDialog` and every owner-drawn menu read these, so the layouts here are
-// the contract; the values `at_96_dpi` fills are the 96-DPI Windows defaults.
+// the contract; the values `at_dpi` fills are the 96-DPI Windows defaults.
 //
 // Every member is 4 bytes wide (the `LOGFONT`s are 4-byte aligned and packed to
 // exactly 60/92 bytes), so the structs have no interior padding at all — the
@@ -977,12 +977,12 @@ fn ui_face_name_w() -> [u16; 32] {
     name
 }
 
-/// The `LOGFONTA` Windows reports for its 96-DPI UI font: 12-point "Segoe UI"
-/// (`lfHeight = -12`), `FW_NORMAL`, `ANSI_CHARSET`. Real Windows fills the same
+/// The `LOGFONTA` Windows reports for its UI font: 9-point "Segoe UI"
+/// (`lfHeight = -12` at 96 DPI), `FW_NORMAL`, `ANSI_CHARSET`. Real Windows fills the same
 /// font for the icon title, menu, status and message roles.
-pub(crate) fn default_ui_log_font_a() -> LogFontA {
+pub(crate) fn default_ui_log_font_a(dpi: u32) -> LogFontA {
     LogFontA {
-        height: -12,
+        height: crate::dpi::scaled_to(-12, dpi),
         width: 0,
         escapement: 0,
         orientation: 0,
@@ -1000,9 +1000,9 @@ pub(crate) fn default_ui_log_font_a() -> LogFontA {
 }
 
 /// The `LOGFONTW` twin of [`default_ui_log_font_a`].
-pub(crate) fn default_ui_log_font_w() -> LogFontW {
+pub(crate) fn default_ui_log_font_w(dpi: u32) -> LogFontW {
     LogFontW {
-        height: -12,
+        height: crate::dpi::scaled_to(-12, dpi),
         width: 0,
         escapement: 0,
         orientation: 0,
@@ -1046,27 +1046,28 @@ pub(crate) struct NonClientMetricsA {
 }
 
 impl NonClientMetricsA {
-    /// The metrics a 96-DPI Windows reports through `SPI_GETNONCLIENTMETRICS`,
+    /// The metrics a Windows at `dpi` reports through `SPI_GETNONCLIENTMETRICS`,
     /// with `cb_size` echoed into `cbSize` — Windows reports back the `cbSize`
     /// the caller asked with, so an XP-sized caller sees 340, not 344.
-    pub(crate) fn at_96_dpi(cb_size: u32) -> Self {
+    pub(crate) fn at_dpi(cb_size: u32, dpi: u32) -> Self {
+        let px = |length| crate::dpi::scaled_to(length, dpi);
         Self {
             cb_size,
             border_width: 1,
-            scroll_width: 17,
-            scroll_height: 17,
-            caption_width: 36,
-            caption_height: 22,
-            caption_font: default_ui_log_font_a(),
-            sm_caption_width: 22,
-            sm_caption_height: 22,
-            sm_caption_font: default_ui_log_font_a(),
-            menu_width: 19,
-            menu_height: 19,
-            menu_font: default_ui_log_font_a(),
-            status_font: default_ui_log_font_a(),
-            message_font: default_ui_log_font_a(),
-            padded_border_width: 4,
+            scroll_width: px(17),
+            scroll_height: px(17),
+            caption_width: px(36),
+            caption_height: px(22),
+            caption_font: default_ui_log_font_a(dpi),
+            sm_caption_width: px(22),
+            sm_caption_height: px(22),
+            sm_caption_font: default_ui_log_font_a(dpi),
+            menu_width: px(19),
+            menu_height: px(19),
+            menu_font: default_ui_log_font_a(dpi),
+            status_font: default_ui_log_font_a(dpi),
+            message_font: default_ui_log_font_a(dpi),
+            padded_border_width: px(4),
         }
     }
 }
@@ -1158,25 +1159,26 @@ pub(crate) struct NonClientMetricsW {
 }
 
 impl NonClientMetricsW {
-    /// The `W` twin of [`NonClientMetricsA::at_96_dpi`].
-    pub(crate) fn at_96_dpi(cb_size: u32) -> Self {
+    /// The `W` twin of [`NonClientMetricsA::at_dpi`].
+    pub(crate) fn at_dpi(cb_size: u32, dpi: u32) -> Self {
+        let px = |length| crate::dpi::scaled_to(length, dpi);
         Self {
             cb_size,
             border_width: 1,
-            scroll_width: 17,
-            scroll_height: 17,
-            caption_width: 36,
-            caption_height: 22,
-            caption_font: default_ui_log_font_w(),
-            sm_caption_width: 22,
-            sm_caption_height: 22,
-            sm_caption_font: default_ui_log_font_w(),
-            menu_width: 19,
-            menu_height: 19,
-            menu_font: default_ui_log_font_w(),
-            status_font: default_ui_log_font_w(),
-            message_font: default_ui_log_font_w(),
-            padded_border_width: 4,
+            scroll_width: px(17),
+            scroll_height: px(17),
+            caption_width: px(36),
+            caption_height: px(22),
+            caption_font: default_ui_log_font_w(dpi),
+            sm_caption_width: px(22),
+            sm_caption_height: px(22),
+            sm_caption_font: default_ui_log_font_w(dpi),
+            menu_width: px(19),
+            menu_height: px(19),
+            menu_font: default_ui_log_font_w(dpi),
+            status_font: default_ui_log_font_w(dpi),
+            message_font: default_ui_log_font_w(dpi),
+            padded_border_width: px(4),
         }
     }
 }

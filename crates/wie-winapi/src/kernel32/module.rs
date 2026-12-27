@@ -1958,6 +1958,33 @@ fn find_module_resource(
     find(&rsrc, &section, type_key, name_key, ui_language)
 }
 
+/// The bytes of the resource a guest names with `(hmodule, name)`, and the
+/// language of the block; `None` when the module holds no such resource.
+pub(crate) fn module_resource(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &WinApiState,
+    environment: crate::WinApiEnvironment,
+    (hmodule, name, wide): (u64, u64, bool),
+    type_id: u16,
+) -> Result<Option<(Vec<u8>, u16)>> {
+    let name = guest_resource_key(engine, name, wide, "a named resource")?;
+    let Some(image_base) = resource_module_base(state, environment, hmodule) else {
+        return Ok(None);
+    };
+    let Ok(location) = find_module_resource(
+        engine,
+        image_base,
+        ResourceKey::Id(type_id),
+        name.to_resource_key(),
+        state.ui_language(),
+    ) else {
+        return Ok(None);
+    };
+    let at = image_base.saturating_add(u64::from(location.data_rva));
+    let bytes = read_guest_prefix(engine, at, u64::from(location.size));
+    Ok(Some((bytes, location.langid)))
+}
+
 /// Where the string `id` lies in the module mapped at `image_base`, and its
 /// length in UTF-16 units: `LoadStringW` without a buffer answers with these.
 pub(crate) fn string_resource(

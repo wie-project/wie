@@ -556,6 +556,12 @@ pub fn remove_dir_host(path: &Path) -> std::io::Result<()> {
     fs::remove_dir(path)
 }
 
+/// Remove a folder and all that is in it. A link in it is removed, not followed.
+pub fn remove_tree_host(path: &Path) -> std::io::Result<()> {
+    bump_fs_epoch();
+    fs::remove_dir_all(path)
+}
+
 pub fn rename_host(from: &Path, to: &Path) -> std::io::Result<()> {
     bump_fs_epoch();
     if let Some(parent) = to.parent() {

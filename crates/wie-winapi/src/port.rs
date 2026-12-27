@@ -251,15 +251,19 @@ pub use crate::idle::{IdleContext, IdlePolicy, sleep_park_duration, until_vblank
 // All of these were reached as `wie_winapi::present::` / `::user32::` /
 // `::gdi32::` before ADR-0006; they are re-exported here so the module path is
 // no longer public API.
+pub use crate::desktop::{DesktopRequest, Progress, TrayIcon};
 pub use crate::gdi32::IRect;
 pub use crate::handles::{Hmenu, Hwnd};
+pub use crate::monitors::{MAX_OTHERS, Monitor, display_changes, rect_of};
+pub use crate::user32::display::system_metric;
+pub use crate::user32::icons::Icon;
 // The frame decisions a guest's `GWL_STYLE` bits imply (`WS_CAPTION` →
 // `decorated`, `WS_THICKFRAME` → `resizable`). Published so the presenter can
 // mirror the guest's chrome without naming a winuser.h constant itself.
 pub use crate::present::{
     CaptureStreamerHandle, FileDialogBridge, HostShow, MessageBoxBridge, MessageQueue,
-    MirrorWindow, PresentChannel, SurfaceFrame, TaskDialogBridge, WakeCallback,
-    frame_timing_enabled, peer_windows::forget_process as forget_process_windows,
+    MirrorWindow, PopupMenuBridge, PresentChannel, SurfaceFrame, TaskDialogBridge, WakeCallback,
+    WindowLook, frame_timing_enabled, peer_windows::forget_process as forget_process_windows,
     set_frame_timing_enabled, spawn_capture_streamer,
 };
 // The GPU device and the offscreen render targets guest renderers draw into
@@ -268,8 +272,12 @@ pub use crate::present::{
 // IOSurface the layer presenter sets as layer contents directly, with no CPU
 // readback. The types the host names (`RenderTarget`, `GpuDevice`) are plain
 // `safe-metal` wrappers, so naming them adds no dependency to the host.
+pub use crate::clipboard::host::{ClipItem, ClipKind, HostClipboard, set_host_clipboard};
 pub use crate::comdlg32::item_dialog::show_result as file_dialog_show_result;
+pub use crate::dark_mode::{HOST_COLORS_WPARAM, set_host_dark};
+pub use crate::dpi::{dpi, host_scale};
 pub use crate::gpu::{GpuDevice, RenderTarget, gpu_device_created, shared_gpu};
+pub use crate::imm32::{Composition, TextCaret};
 pub use crate::state::{
     FileDialogFilter, FileDialogPick, FileDialogRequest, MessageBoxRequest, MessageQueueIdlePolicy,
     PrintJobBridge, QueuedWindowMessage, TaskDialogPick, TaskDialogRequest, WindowFlags,
@@ -277,6 +285,7 @@ pub use crate::state::{
 };
 pub use crate::user32::FrameStyle;
 pub use crate::user32::dragdrop::FAKE_HDROP;
+pub use crate::user32::popup_menu::{PendingPopupMenu, PopupMenuRequest};
 pub use crate::user32::raw_input::{
     RawInputPost, RawMouseButton, RawMouseReport, is_legacy_keyboard_input_excluded,
     is_legacy_mouse_input_excluded, post_raw_keyboard_event, post_raw_mouse_event,
@@ -305,6 +314,7 @@ pub use crate::ipc::SpawnStdio;
 pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tick_count_32};
 pub use crate::kernel32::complete_init_once;
 pub use crate::kernel32::processor_count;
+pub use crate::user32::display::walks_displays;
 /// What `GetComputerNameW` answers.
 #[must_use]
 pub fn computer_name() -> String {

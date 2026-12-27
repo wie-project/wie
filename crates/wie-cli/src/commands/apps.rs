@@ -381,6 +381,20 @@ pub fn install_command(
         };
         let _ = write_line(&mut out, &format!("  exe: {rel}"))?;
         let _ = write_line(&mut out, &format!("  run: wie run {mode}{app_name}"))?;
+        #[cfg(target_os = "macos")]
+        if is_gui_subsystem_pe(&exe)
+            && let Some(applications) = super::launcher::applications_dir()
+        {
+            let made = std::env::current_exe()
+                .map_err(Into::into)
+                .and_then(|wie| super::launcher::create(&applications, &wie, &dest_dir, &exe));
+            // The program is installed all the same.
+            let line = match made {
+                Ok(bundle) => format!("  app: {}", bundle.display()),
+                Err(error) => format!("  app: none ({error:#})"),
+            };
+            let _ = write_line(&mut out, &line)?;
+        }
     } else {
         match exes.as_slice() {
             [] => {
@@ -495,6 +509,10 @@ pub fn uninstall_from(bottle_root: &Path, name: &str) -> Result<PathBuf> {
 pub fn uninstall_command(name: &str) -> Result<()> {
     let root = default_bottle_root();
     let removed = uninstall_from(&root, name)?;
+    #[cfg(target_os = "macos")]
+    if let Some(applications) = super::launcher::applications_dir() {
+        super::launcher::remove(&applications, &removed)?;
+    }
     let mut out = std::io::stdout().lock();
     let _ = write_line(
         &mut out,

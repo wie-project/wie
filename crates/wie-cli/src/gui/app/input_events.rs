@@ -39,6 +39,8 @@ use winit::window::WindowId;
 
 use wie_runtime::host::{ClientPoint, HOST_GEOMETRY_WPARAM, HostMouseButton};
 
+use super::chrome::pointer_in;
+use super::text_input;
 use super::{WHEEL_DELTA, WieApp, client_origin, post_host_move, wheel_steps};
 use crate::gui::input;
 
@@ -110,6 +112,9 @@ impl WieApp {
                 };
                 let hwnd = handle.focus_window().unwrap_or(event_hwnd);
                 let pressed = matches!(event.state, winit::event::ElementState::Pressed);
+                if pressed && text_input::was_taken(event, self.modifiers) {
+                    return;
+                }
                 let (vk, side) = input::virt_key_and_side_from_physical(event.physical_key);
                 // Feed the guest keyboard-state table so GetKeyState /
                 // GetAsyncKeyState / IsDialogMessage (Shift+Tab) see
@@ -173,11 +178,15 @@ impl WieApp {
                     } else {
                         Some(typed)
                     };
-                    if let Some(character) = character {
-                        let wparam = u64::from(u32::from(character));
-                        handle.post_message(hwnd, char_message, wparam, lparam);
+                    // A message carries one UTF-16 unit.
+                    for unit in character.iter().collect::<String>().encode_utf16() {
+                        handle.post_message(hwnd, char_message, u64::from(unit), lparam);
                     }
                 }
+                return;
+            }
+            WindowEvent::Ime(event) => {
+                self.input_method(window_id, event);
                 return;
             }
             WindowEvent::Occluded(occluded) => {
@@ -226,31 +235,19 @@ impl WieApp {
 
         match event {
             WindowEvent::DroppedFile(path) => {
-                // A host file dropped on the window: store it as the guest
-                // drop list and post WM_DROPFILES with the fake HDROP. The
-                // guest's handler (notepad's WM_DROPFILES) reads the path via
-                // DragQueryFileW, mapped to a guest C:\ path by
-                // GuestHandle::set_drop_files (drops outside the bottle/D:
-                // bridge are skipped, so hdrop stays 0 and nothing is posted).
-                // WM_DROPFILES targets the top-level window the file was
-                // dropped ON (the event window), where top-level-relative
-                // MSG.pt is the same space as lParam.
-                let (px, py) = self.cursor_pos_i32();
-                let hdrop = handle.set_drop_files(vec![path.clone()], (px, py));
-                tracing::info!(
-                    target: "wiegui",
-                    host_path = %path.display(),
-                    "drop: mapped to hdrop=0x{hdrop:x}"
-                );
-                if hdrop != 0 {
-                    let lparam = input::make_lparam(px.max(0) as u16, py.max(0) as u16);
-                    handle.post_message(
-                        event_hwnd.unwrap_or(primary_hwnd),
-                        input::WM_DROPFILES,
-                        hdrop,
-                        lparam,
-                    );
-                }
+                // The files of one drag arrive one by one and make one message
+                // (`flush_drop`). The system reports no pointer moves during a
+                // drag, so the point is asked for.
+                let at = self
+                    .windows
+                    .get(&window_id)
+                    .and_then(|rt| pointer_in(&rt.window))
+                    .unwrap_or_else(|| self.cursor_pos_i32());
+                let hwnd = event_hwnd.unwrap_or(primary_hwnd);
+                self.drop
+                    .get_or_insert_with(|| (hwnd, at, Vec::new()))
+                    .2
+                    .push(path);
             }
             WindowEvent::RedrawRequested => {
                 let Some(rt) = self.windows.get_mut(&window_id) else {
@@ -563,6 +560,7 @@ impl WieApp {
                 handle.post_message_at(target, msg, u64::from(mk), lparam, rx, ry);
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                let point = event_sf * wie_runtime::host::host_scale();
                 // Keep the deltas in float units so no part of a slow trackpad
                 // gesture is lost (see `wheel_steps`).
                 let (delta_x, delta_y) = match delta {
@@ -577,11 +575,12 @@ impl WieApp {
                     // accumulates twice as many notches. The delta helper
                     // keeps fractional precision for slow scrolling,
                     // unlike the rounded coordinate conversion. Windows apps
-                    // scroll about 100 pixels per 120-unit notch, so the
-                    // content keeps up with the fingers at 1.2 per pixel.
+                    // scroll about 100 pixels per 120-unit notch, more at a
+                    // higher DPI, so the content keeps up with the fingers at
+                    // 1.2 per point.
                     winit::event::MouseScrollDelta::PixelDelta(pos) => (
-                        input::physical_delta_to_logical(pos.x, event_sf) as f32 * 1.2,
-                        input::physical_delta_to_logical(pos.y, event_sf) as f32 * 1.2,
+                        input::physical_delta_to_logical(pos.x, point) as f32 * 1.2,
+                        input::physical_delta_to_logical(pos.y, point) as f32 * 1.2,
                     ),
                 };
                 // winit's positive x reveals content on the left, a positive
@@ -599,21 +598,16 @@ impl WieApp {
                 handle.push_wheel_notches(false, notch_y);
                 handle.push_wheel_notches(true, notch_x);
                 let mk = self.mouse_key_flags();
-                // WM_MOUSEWHEEL/HWHEEL go to the FOCUS window, not the window
-                // under the cursor (DefWindowProc then bubbles them up the
-                // parent chain) — a multiline EDIT keeps scrolling while the
-                // pointer is elsewhere. Fall back to the EVENT window's
-                // hit-test when nothing has keyboard focus.
-                let (target, rx, ry) = match handle.focus_window() {
-                    Some(focus) => (focus, 0, 0),
-                    None => self.mouse_target(handle, event_hwnd.unwrap_or(primary_hwnd), event_sf),
-                };
+                // To the window under the pointer, as on macOS and by default
+                // on Windows 10; DefWindowProc bubbles it up the parent chain.
+                let (target, rx, ry) =
+                    self.mouse_target(handle, event_hwnd.unwrap_or(primary_hwnd), event_sf);
                 // Synthesized RAWMOUSE per non-zero notch. `RIDEV_EXCLUDE` for
                 // the mouse class replaces the legacy WM_MOUSEWHEEL messages
                 // with these, so the two are gated by the same flag.
                 let excluded = handle.legacy_mouse_input_excluded(target);
                 // Unlike every other mouse message, the wheel carries SCREEN
-                // coordinates — of the pointer, not of the focus window.
+                // coordinates.
                 // Chromium drops a wheel whose point is over no window.
                 let (origin_x, origin_y) = handle
                     .top_level_origin(event_hwnd.unwrap_or(primary_hwnd))
@@ -694,7 +688,7 @@ impl WieApp {
                 // then request a fresh render at the new scale — the next
                 // frame covers it.
                 if let Some(rt) = self.windows.get_mut(&window_id) {
-                    rt.scale_factor = scale_factor;
+                    rt.scale_factor = scale_factor / wie_runtime::host::host_scale();
                     rt.window.request_redraw();
                 }
             }

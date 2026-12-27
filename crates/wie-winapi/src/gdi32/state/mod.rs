@@ -339,7 +339,7 @@ fn screen_dc_caps(index: u64, display: DisplayMetrics) -> u64 {
         38 => 0x7e99,                        // RASTERCAPS
         40 | 42 => 36,                       // ASPECTX / ASPECTY
         44 => 51,                            // ASPECTXY
-        88 | 90 => 96,                       // LOGPIXELSX / LOGPIXELSY
+        88 | 90 => u64::from(crate::dpi::dpi()), // LOGPIXELSX / LOGPIXELSY
         104 => 256,                          // SIZEPALETTE
         106 => 20,                           // NUMRESERVED
         108 => 24,                           // COLORRES

@@ -8,7 +8,7 @@ use crate::guest_layout::MenuItemInfo;
 use crate::handles::{Hmenu, Hwnd};
 use crate::kernel32::low_u32;
 use crate::win64_args::{ArgReg, read_arg};
-use wie_pe::resources::{MenuItemTemplate, MenuTemplate};
+use wie_pe::resources::{MenuItemTemplate, MenuTemplate, parse_menu_template};
 
 /// One fake USER32 menu: its handle and the ordered item list. A `Popup`
 /// entry references another menu by handle, so the flat `Vec<MenuRecord>`
@@ -239,23 +239,22 @@ pub struct ResourceMenuRecord {
 
 /// Handles `USER32.dll!LoadMenuW`.
 pub fn handle_load_menu_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    handle_load_menu_impl(ctx, "LoadMenuW")
+    handle_load_menu_impl(ctx, "LoadMenuW", true)
 }
 /// Handles `USER32.dll!LoadMenuA`.
 pub fn handle_load_menu_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    handle_load_menu_impl(ctx, "LoadMenuA")
+    handle_load_menu_impl(ctx, "LoadMenuA", false)
 }
 
 /// Shared `LoadMenuA/W` implementation.
 ///
-/// Win64 ABI: `rcx` = hinst, `rdx` = `lpMenuName`. Only `MAKEINTRESOURCE`
-/// ids are resolvable — a string-named menu has no parsed name→template
-/// mapping and returns `NULL`, mirroring how `LoadStringA/W` and
-/// `LoadAcceleratorsA/W` resolve ids only. The resource is only parsed for
-/// the main EXE module, so any other `hinst` also resolves to `NULL`.
+/// Win64 ABI: `rcx` = hinst, `rdx` = `lpMenuName`. The numbered menus of the
+/// main EXE were parsed when it was loaded; a menu named by a string, or one of
+/// another module, is read from that module's image.
 fn handle_load_menu_impl(
     ctx: &mut HandlerContext<'_>,
     api_name: &str,
+    wide: bool,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -269,8 +268,12 @@ fn handle_load_menu_impl(
     };
 
     let return_value = if menu_id == 0 || instance_handle != ctx.environment.image_base {
-        // Not the main EXE (or a named menu): no parsed template to resolve.
-        0
+        load_image_menu(
+            engine,
+            state,
+            ctx.environment,
+            (instance_handle, menu_name_raw, wide),
+        )?
     } else {
         load_resource_menu(state, instance_handle, menu_id)?
     };
@@ -339,6 +342,48 @@ pub(crate) fn load_resource_menu(
     Ok(handle)
 }
 
+/// A new menu from the resource `(module, name, whether the name is UTF-16)`
+/// of a mapped module; 0 when there is none.
+fn load_image_menu(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    environment: crate::WinApiEnvironment,
+    resource: (u64, u64, bool),
+) -> Result<u64> {
+    const RT_MENU: u16 = 4;
+    let found =
+        crate::kernel32::module::module_resource(engine, state, environment, resource, RT_MENU)?;
+    let Some(template) = found.and_then(|(bytes, lang)| parse_menu_template(0, lang, &bytes))
+    else {
+        return Ok(0);
+    };
+    let handle = allocate_menu_handle(state)?;
+    build_template_menu_records(state, &template, handle)?;
+    state.window_state().menu_dirty = true;
+    state.window_state().touch_window_mirror();
+    Ok(handle)
+}
+
+/// The menu a class names by a string (`lpszMenuName`), or 0.
+///
+/// shortcut: the name is read when a window is created, not when the class is
+/// registered; copy it at registration if a program frees it in between.
+pub(crate) fn load_named_class_menu(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    environment: crate::WinApiEnvironment,
+    class: &super::WindowClassIdentifier,
+    unicode: bool,
+) -> Result<u64> {
+    let named = super::find_window_class(state, class, unicode)
+        .filter(|class| class.menu_name >> 16 != 0)
+        .map(|class| (class.instance_handle, class.menu_name, class.unicode));
+    match named {
+        Some(resource) => load_image_menu(engine, state, environment, resource),
+        None => Ok(0),
+    }
+}
+
 /// Build the `MenuRecord` tree for a parsed `MenuTemplate`.
 ///
 /// The top-level record gets `handle`; `MF_POPUP` items get fresh child
@@ -401,8 +446,8 @@ fn build_template_menu_entry(
 /// An explicit `hMenu` argument wins; otherwise a registered class's
 /// `lpszMenuName` — a `MAKEINTRESOURCE` menu resource of the class's
 /// module — is loaded (Windows applies the class menu to top-level windows
-/// created without a menu). String-named class menus and unknown ids resolve
-/// to no menu.
+/// created without a menu). Unknown ids resolve to no menu; `CreateWindowEx`
+/// loads a menu named by a string before it comes here.
 pub(crate) fn resolve_class_menu(
     state: &mut WinApiState,
     explicit_menu: u64,
@@ -418,7 +463,7 @@ pub(crate) fn resolve_class_menu(
         return Ok(0);
     }
     if class.menu_name >> 16 != 0 {
-        return Ok(0); // string-named class menu: no parsed name→template mapping
+        return Ok(0);
     }
     let menu_id = u16::try_from(class.menu_name & u64::from(u16::MAX)).unwrap_or(0);
     if menu_id == 0 {
@@ -842,21 +887,6 @@ pub(crate) fn forget_system_menu(state: &mut WinApiState, window_handle: u64) {
         window_state.menus.retain(|record| record.handle != menu);
     }
 }
-/// Handles `USER32.dll!TrackPopupMenu`.
-pub fn handle_track_popup_menu(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    // No item selected.
-    ctx.finish(0)
-}
-/// Handles `USER32.dll!TrackPopupMenuEx`.
-///
-/// Same answer as [`handle_track_popup_menu`]: the popup is host-rendered from
-/// the menu tree, so the synchronous "which item did the user pick" return is
-/// 0 (nothing selected). `lptpm` (TPMPARAMS) only positions the popup and has
-/// no reader here.
-pub fn handle_track_popup_menu_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    ctx.finish(0)
-}
-
 pub fn handle_get_menu_item_info_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     handle_get_menu_item_info_impl(ctx, "GetMenuItemInfoA", false)
 }

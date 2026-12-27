@@ -27,22 +27,19 @@
 //! # Completion handlers
 //!
 //! `put_Completed` on an already-complete operation has to run the guest's
-//! delegate, and it does: the handler returns
-//! [`WinApiControlSignal::GuestCallbackRequested`], whose frame the runtime
-//! installs and runs with `(rcx = the async object, rdx = the status)` — the
-//! documented `AsyncActionCompletedHandler::Invoke` ABI, with the outer call
-//! answering `S_OK`.
+//! delegate, and it does, before it returns: it calls `Invoke`, slot 3 of the
+//! delegate, through [`crate::guest_call`], with the operation and its status.
 
 use anyhow::Result;
 use wie_cpu::CpuEngine;
 
+use crate::guest_call::{Arg, Check, Outcome, Step};
 use crate::guest_memory::{write_u32, write_u64};
-use crate::state::{GuestCallbackRequest, OuterReturn, WinApiControlSignal};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 use super::{
-    E_BOUNDS, E_ILLEGAL_STATE, E_POINTER, IFACE_ASYNC_ACTION, IFACE_ASYNC_INFO,
-    IFACE_ASYNC_OPERATION, Payload, S_OK, Value, alloc_object, inspectable_slot, write_hstring_out,
+    E_BOUNDS, E_ILLEGAL_STATE, E_POINTER, IFACE_ASYNC_ACTION, IFACE_ASYNC_INFO, Payload, S_OK,
+    Value, alloc_object, inspectable_slot, write_hstring_out,
 };
 
 /// Identifier of one async body in [`super::WinrtState`].
@@ -72,8 +69,6 @@ pub(crate) struct AsyncOp {
     pub(crate) result: Value,
     /// `IAsyncInfo::Id`, unique per process.
     pub(crate) id: u32,
-    /// The delegate installed by `put_Completed` (`0` when none).
-    pub(crate) completed: u64,
     /// Whether this body answers `GetResults` at all.
     pub(crate) has_results: bool,
 }
@@ -87,13 +82,12 @@ impl AsyncOp {
             error_code: 0,
             result,
             id,
-            completed: 0,
             has_results,
         }
     }
 
-    /// A failed operation: `status` becomes [`STATUS_ERROR`] and `GetResults`
-    /// reports `error_code`.
+    /// A failed action or operation: `status` becomes [`STATUS_ERROR`] and
+    /// `GetResults` reports `error_code`.
     #[must_use]
     pub(crate) fn failed(id: u32, error_code: u32) -> Self {
         Self {
@@ -101,7 +95,6 @@ impl AsyncOp {
             error_code,
             result: Value::Empty,
             id,
-            completed: 0,
             has_results: true,
         }
     }
@@ -113,61 +106,22 @@ impl AsyncOp {
     }
 }
 
-/// Allocate a completed `IAsyncAction` and return its guest address.
-pub(crate) fn completed_action(
+/// Allocate the `IAsyncAction` or `IAsyncOperation<T>` (`iface`) of `op` and
+/// return its guest address.
+pub(crate) fn alloc_async(
     engine: &mut dyn CpuEngine,
     state: &mut crate::WinApiState,
-    class: &str,
+    iface: u16,
+    op: AsyncOp,
 ) -> Result<u64> {
-    let op_id = state
-        .winrt()
-        .insert_async(AsyncOp::completed(0, false, Value::Empty));
+    let class = if iface == IFACE_ASYNC_ACTION {
+        "Windows.Foundation.IAsyncAction"
+    } else {
+        "Windows.Foundation.IAsyncOperation`1"
+    };
+    let op_id = state.winrt().insert_async(op);
     stamp_id(state, op_id);
-    alloc_object(
-        engine,
-        state,
-        IFACE_ASYNC_ACTION,
-        class,
-        Payload::Async(op_id),
-    )
-}
-
-/// Allocate a completed `IAsyncOperation<T>` carrying `result`.
-pub(crate) fn completed_operation(
-    engine: &mut dyn CpuEngine,
-    state: &mut crate::WinApiState,
-    class: &str,
-    result: Value,
-) -> Result<u64> {
-    let op_id = state
-        .winrt()
-        .insert_async(AsyncOp::completed(0, true, result));
-    stamp_id(state, op_id);
-    alloc_object(
-        engine,
-        state,
-        IFACE_ASYNC_OPERATION,
-        class,
-        Payload::Async(op_id),
-    )
-}
-
-/// Allocate an `IAsyncOperation<T>` that failed with `error_code`.
-pub(crate) fn failed_operation(
-    engine: &mut dyn CpuEngine,
-    state: &mut crate::WinApiState,
-    class: &str,
-    error_code: u32,
-) -> Result<u64> {
-    let op_id = state.winrt().insert_async(AsyncOp::failed(0, error_code));
-    stamp_id(state, op_id);
-    alloc_object(
-        engine,
-        state,
-        IFACE_ASYNC_OPERATION,
-        class,
-        Payload::Async(op_id),
-    )
+    alloc_object(engine, state, iface, class, Payload::Async(op_id))
 }
 
 /// Give a freshly recorded body the id `IAsyncInfo::Id` reports.
@@ -190,6 +144,11 @@ pub(crate) fn dispatch_slot(
     if let Some(result) = inspectable_slot(ctx, slot)? {
         return Ok(result);
     }
+    // The delegate `put_Completed` entered has returned: the registers are its
+    // own by now, and not this call's arguments.
+    if slot == 6 && iface != IFACE_ASYNC_INFO && crate::guest_call::in_flight(ctx)?.is_some() {
+        return run_completed(ctx);
+    }
     let this = ctx.engine.read_rcx()?;
     let Some(op_id) = async_id(ctx, this) else {
         return ctx.finish(super::E_NOINTERFACE);
@@ -198,18 +157,12 @@ pub(crate) fn dispatch_slot(
         // 6: put_Completed(handler) — only the action/operation half has it.
         6 if iface != IFACE_ASYNC_INFO => put_completed(ctx, op_id, this),
         7 if iface != IFACE_ASYNC_INFO => {
-            // get_Completed(HSTRING-typed delegate out): WIE reports the
-            // installed delegate pointer, which is what a guest re-reads.
+            // get_Completed(delegate **out): it has run, and is let go.
             let out = ctx.engine.read_rdx()?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
             }
-            let handler = ctx
-                .state
-                .winrt()
-                .async_op(op_id)
-                .map_or(0, |op| op.completed);
-            write_u64(&mut *ctx.engine, out, handler)?;
+            write_u64(&mut *ctx.engine, out, 0)?;
             ctx.finish(S_OK)
         }
         8 if iface != IFACE_ASYNC_INFO => get_results(ctx, op_id),
@@ -282,8 +235,27 @@ fn async_id(ctx: &mut HandlerContext<'_>, this: u64) -> Option<AsyncOpId> {
     }
 }
 
-/// `put_Completed(handler)`: record the delegate and, because every operation
-/// WIE builds is already finished, hand it back to the runtime to invoke.
+// The words the completion script reads out of its private frame.
+const SCRATCH_HANDLER: u64 = 0;
+const SCRATCH_OPERATION: u64 = 8;
+const SCRATCH_STATUS: u64 = 16;
+
+/// `Invoke(this, IAsyncInfo-side operation, AsyncStatus)`. The delegate's own
+/// `HRESULT` does not reach the caller of `put_Completed`.
+const COMPLETED_SCRIPT: &[Step] = &[Step::Call {
+    object: SCRATCH_HANDLER,
+    slot: 3,
+    args: [
+        Arg::Scratch(SCRATCH_HANDLER),
+        Arg::Scratch(SCRATCH_OPERATION),
+        Arg::Scratch(SCRATCH_STATUS),
+        Arg::Value(0),
+    ],
+    check: Check::Ignore,
+}];
+
+/// `put_Completed(handler)`: every operation WIE builds is already finished, so
+/// the delegate runs now.
 fn put_completed(
     ctx: &mut HandlerContext<'_>,
     op_id: AsyncOpId,
@@ -293,32 +265,26 @@ fn put_completed(
     if handler == 0 {
         return ctx.finish(E_POINTER);
     }
-    let status = match ctx.state.winrt().async_op_mut(op_id) {
-        Some(op) => {
-            op.completed = handler;
-            op.status
-        }
-        None => return ctx.finish(E_ILLEGAL_STATE),
+    let Some(status) = ctx.state.winrt().async_op(op_id).map(|op| op.status) else {
+        return ctx.finish(E_ILLEGAL_STATE);
     };
-    if status == STATUS_STARTED {
-        // Nothing to report yet — the delegate stays installed.
-        return ctx.finish(S_OK);
+    let frame = crate::guest_call::open(ctx, [0; crate::guest_call::SEED_SLOTS])?;
+    write_u64(&mut *ctx.engine, frame.scratch + SCRATCH_HANDLER, handler)?;
+    write_u64(&mut *ctx.engine, frame.scratch + SCRATCH_OPERATION, this)?;
+    write_u64(
+        &mut *ctx.engine,
+        frame.scratch + SCRATCH_STATUS,
+        u64::from(status),
+    )?;
+    run_completed(ctx)
+}
+
+/// Enter the delegate, or complete `put_Completed` once it has returned.
+fn run_completed(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    match crate::guest_call::drive(ctx, COMPLETED_SCRIPT)? {
+        Outcome::Pending(pending) => Ok(pending),
+        Outcome::Done { failed } => ctx.finish(failed.unwrap_or(S_OK)),
     }
-    // `AsyncActionCompletedHandler::Invoke(IAsyncAction *, AsyncStatus)`:
-    // rcx = the async object, rdx = the status. The outer slot call answers
-    // S_OK once the delegate has run.
-    Err(WinApiControlSignal::GuestCallbackRequested {
-        request: GuestCallbackRequest {
-            callback_address: handler,
-            window_handle: this,
-            message: status,
-            word_parameter: 0,
-            long_parameter: 0,
-            unicode: false,
-            outer_return: OuterReturn::Fixed(S_OK),
-        },
-    }
-    .into())
 }
 
 /// `GetResults()`: the operation's value, or the failure it ended with.

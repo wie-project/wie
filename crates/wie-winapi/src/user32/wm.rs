@@ -25,6 +25,7 @@ impl WinMsg {
     }
 
     // ── Handled WM_* values (winuser.h) — the only place the literals live ──
+    pub const WM_NULL: Self = Self(0x0000);
     pub const WM_CREATE: Self = Self(0x0001);
     pub const WM_DESTROY: Self = Self(0x0002);
     pub const WM_MOVE: Self = Self(0x0003);
@@ -47,6 +48,11 @@ impl WinMsg {
     /// WM_GETFONT — the stored HFONT (0 when never set).
     pub const WM_GETFONT: Self = Self(0x0031);
     pub const WM_WINDOWPOSCHANGED: Self = Self(0x0047);
+    pub const WM_IME_STARTCOMPOSITION: Self = Self(0x010D);
+    pub const WM_IME_ENDCOMPOSITION: Self = Self(0x010E);
+    pub const WM_IME_COMPOSITION: Self = Self(0x010F);
+    pub const WM_RENDERFORMAT: Self = Self(0x0305);
+    pub const WM_CLIPBOARDUPDATE: Self = Self(0x031D);
     pub const WM_CONTEXTMENU: Self = Self(0x007B);
     pub const WM_NCCREATE: Self = Self(0x0081);
     pub const WM_NCDESTROY: Self = Self(0x0082);
@@ -57,6 +63,10 @@ impl WinMsg {
     pub const WM_GETDLGCODE: Self = Self(0x0087);
     pub const WM_KEYDOWN: Self = Self(0x0100);
     pub const WM_KEYUP: Self = Self(0x0101);
+    /// A system setting changed; `lParam` names it.
+    pub const WM_SETTINGCHANGE: Self = Self(0x001A);
+    /// `wParam` is the colour depth, `lParam` the size of the primary display.
+    pub const WM_DISPLAYCHANGE: Self = Self(0x007E);
     pub const WM_CHAR: Self = Self(0x0102);
     pub const WM_DEADCHAR: Self = Self(0x0103);
     pub const WM_SYSKEYDOWN: Self = Self(0x0104);
@@ -65,6 +75,8 @@ impl WinMsg {
     pub const WM_SYSDEADCHAR: Self = Self(0x0107);
     pub const WM_INITDIALOG: Self = Self(0x0110);
     pub const WM_COMMAND: Self = Self(0x0111);
+    pub const WM_INITMENU: Self = Self(0x0116);
+    pub const WM_INITMENUPOPUP: Self = Self(0x0117);
     pub const WM_SYSCOMMAND: Self = Self(0x0112);
     pub const WM_TIMER: Self = Self(0x0113);
     /// Horizontal scroll-bar notification (wParam = SB_* code in the low word).

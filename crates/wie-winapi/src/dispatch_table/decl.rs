@@ -269,7 +269,7 @@ winapi_ids! {
     167 Gdi32Getpixel "gdi32.dll" "getpixel" => gdi32::handle_get_pixel(ctx);
     168 Gdi32Deletedc "gdi32.dll" "deletedc" => gdi32::handle_delete_dc(ctx);
     172 Gdi32Deleteobject "gdi32.dll" "deleteobject" => gdi32::handle_delete_object(ctx);
-    173 User32Destroyicon "user32.dll" "destroyicon" => user32::handle_destroy_icon(ctx);
+    173 User32Destroyicon "user32.dll" "destroyicon" => user32::icons::handle_destroy_icon(ctx);
     174 User32Iswindow "user32.dll" "iswindow" => user32::handle_is_window(ctx);
     175 User32Iswindowvisible "user32.dll" "iswindowvisible" => user32::handle_is_window_visible(ctx);
     176 User32Iswindowenabled "user32.dll" "iswindowenabled" => user32::handle_is_window_enabled(ctx);

@@ -107,7 +107,7 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
         if parent_handle != 0 {
             0
         } else {
-            CW_USEDEFAULT_ORIGIN
+            crate::dpi::scaled(CW_USEDEFAULT_ORIGIN)
         }
     } else {
         x_raw
@@ -116,18 +116,18 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
         if parent_handle != 0 {
             0
         } else {
-            CW_USEDEFAULT_ORIGIN
+            crate::dpi::scaled(CW_USEDEFAULT_ORIGIN)
         }
     } else {
         y_raw
     };
     let width = if width_raw == CW_USEDEFAULT {
-        CW_USEDEFAULT_WIDTH
+        crate::dpi::scaled(CW_USEDEFAULT_WIDTH)
     } else {
         width_raw
     };
     let height = if height_raw == CW_USEDEFAULT {
-        CW_USEDEFAULT_HEIGHT
+        crate::dpi::scaled(CW_USEDEFAULT_HEIGHT)
     } else {
         height_raw
     };
@@ -143,13 +143,15 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
     // WM_SIZE while fullscreen) keeps blitting the larger surface, clipping
     // the bottom of the frame. Clamping here gives the guest the client
     // Windows would have given it.
+    let wanted = crate::monitors::rect_of(x, y, width, height);
+    let screen = state.display.nearest_monitor(wanted).1.rect;
     let (x, y, width, height) = if parent_handle == 0
-        && x <= 0
-        && y <= 0
-        && x.saturating_add(width) >= state.display.width
-        && y.saturating_add(height) >= state.display.height
+        && x <= screen.0
+        && y <= screen.1
+        && wanted.2 >= screen.2
+        && wanted.3 >= screen.3
     {
-        (0, 0, state.display.width, state.display.height)
+        (screen.0, screen.1, screen.2 - screen.0, screen.3 - screen.1)
     } else {
         (x, y, width, height)
     };
@@ -160,6 +162,18 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
         read_window_class_identifier_a(engine, class_value)
     }
     .with_context(|| format!("failed to read window class identifier for {api_name}"))?;
+
+    let menu_handle = if menu_handle == 0 && style & WS_CHILD == 0 {
+        crate::user32::menu::load_named_class_menu(
+            engine,
+            state,
+            ctx.environment,
+            &class_identifier,
+            wide,
+        )?
+    } else {
+        menu_handle
+    };
 
     let (hwnd, window_proc, class_unicode) = create_window_record(
         state,
