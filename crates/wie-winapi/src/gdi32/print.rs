@@ -32,6 +32,8 @@ use crate::win64_args::arg;
 use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
+use super::IRect;
+use super::blit::fill_area;
 use super::state::{
     DcKind, PageCanvas, PrintJobState, STOCK_BLACK_PEN_HANDLE, STOCK_WHITE_BRUSH_HANDLE,
     brush_color, pen_color,
@@ -355,6 +357,31 @@ pub fn handle_rectangle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     {
         // A Rectangle before StartPage (no current canvas) is a no-op.
         draw_rect_canvas(canvas, left, top, right, bottom, stroke, fill);
+    }
+    if !is_print && right > left && bottom > top {
+        // The border first: the interior goes over it, or stays as it was.
+        let (width, height) = (right.saturating_sub(left), bottom.saturating_sub(top));
+        let edges = [
+            IRect::from_xywh(left, top, width, 1),
+            IRect::from_xywh(left, bottom.saturating_sub(1), width, 1),
+            IRect::from_xywh(left, top, 1, height),
+            IRect::from_xywh(right.saturating_sub(1), top, 1, height),
+        ];
+        let inside = IRect {
+            left: left.saturating_add(1),
+            top: top.saturating_add(1),
+            right: right.saturating_sub(1),
+            bottom: bottom.saturating_sub(1),
+        };
+        let edges = edges.map(|edge| (edge, stroke));
+        for (area, color) in edges.into_iter().chain([(inside, fill)]) {
+            if let Some(color) = color
+                && area.width() > 0
+                && area.height() > 0
+            {
+                fill_area(engine, state, hdc, area, color)?;
+            }
+        }
     }
 
     ctx.finish(1)
