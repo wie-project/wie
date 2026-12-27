@@ -317,7 +317,7 @@ fn ui_settings_sibling_shapes_answer_their_own_methods() {
     let colors = read_u64_at(&mut engine, BUF + 0x350);
     assert_ne!(colors, instance, "IUISettings3 is a second shape");
     // `UIColorType::Accent` is 5; the colour is { A, R, G, B } =
-    // { 0xff, 0x00, 0x78, 0xd7 }, so the word is not zero.
+    // { 0xff, 0x00, 0x78, 0xd7 }.
     assert_eq!(
         call_slot(
             &mut engine,
@@ -329,7 +329,11 @@ fn ui_settings_sibling_shapes_answer_their_own_methods() {
         0,
         "IUISettings3 slot 6 dispatches"
     );
-    assert_ne!(read_u32_at(&mut engine, BUF + 0x360), 0, "an accent colour");
+    assert_eq!(
+        read_u32_at(&mut engine, BUF + 0x360).to_le_bytes(),
+        [0xFF, 0x00, 0x78, 0xD7],
+        "Windows' accent blue"
+    );
 
     // IUISettings2: slot 6 is `get_TextScaleFactor(double *)` — no color type,
     // so the same sibling slot means a different method with a different arity.
@@ -364,6 +368,47 @@ fn ui_settings_sibling_shapes_answer_their_own_methods() {
         1.0,
         "a 100% text scale factor"
     );
+}
+
+/// The slots of the SDK's `windows.graphics.display.h`.
+#[test]
+fn display_information_answers_at_the_sdk_slots() {
+    let (mut engine, mut state) = setup();
+    let class = hstr(
+        &mut engine,
+        &mut state,
+        "Windows.Graphics.Display.DisplayInformation",
+    );
+    let activated = call(
+        &mut engine,
+        &mut state,
+        "combase.dll",
+        "RoActivateInstance",
+        &[class, BUF + 0x320],
+    );
+    assert_eq!(activated, 0);
+    let display = read_u64_at(&mut engine, BUF + 0x320);
+    let mut method = |slot, args: [u64; 2]| {
+        engine
+            .mem_write(BUF + 0x340, &[0xAA; 16])
+            .expect("fill the out-parameters");
+        let result = call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_DISPLAY_INFORMATION,
+            slot,
+            &[display, args[0], args[1]],
+        );
+        assert_eq!(result, 0, "slot {slot}");
+        [0, 4, 8, 12].map(|at| read_u32_at(&mut engine, BUF + 0x340 + at))
+    };
+    const UNTOUCHED: u32 = 0xAAAA_AAAA;
+    let out = BUF + 0x340;
+    // get_ResolutionScale, then get_LogicalDpi: four bytes, not eight.
+    assert_eq!(method(10, [out, 0])[..2], [100, UNTOUCHED]);
+    assert_eq!(method(11, [out, 0])[..2], [96.0_f32.to_bits(), UNTOUCHED]);
+    // add_DpiChanged(handler, token *) leaves the handler alone.
+    assert_eq!(method(14, [out, out + 8]), [UNTOUCHED, UNTOUCHED, 0, 0]);
 }
 
 #[test]

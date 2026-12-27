@@ -217,9 +217,11 @@ pub(crate) const IFACE_DISPATCHER_QUEUE_CONTROLLER: u16 = EXT_COM_WINRT_BASE + 0
 pub(crate) const IFACE_CORE_WINDOW: u16 = EXT_COM_WINRT_BASE + 0x16;
 
 /// `IDisplayInformation`: 6 `get_CurrentOrientation`, 7 `get_NativeOrientation`,
-/// 8 `get_ResolutionScale`, 9 `get_LogicalDpi`, 10 `get_RawDpiX`,
-/// 11 `get_RawDpiY`, 12 `add_OrientationChanged`, 13 `remove_OrientationChanged`,
-/// 14 `add_DpiChanged`, 15 `remove_DpiChanged`, 16 `GetForCurrentView`.
+/// 8 `add_OrientationChanged`, 9 `remove_OrientationChanged`,
+/// 10 `get_ResolutionScale`, 11 `get_LogicalDpi`, 12 `get_RawDpiX`,
+/// 13 `get_RawDpiY`, 14 `add_DpiChanged`, 15 `remove_DpiChanged`,
+/// 16 `get_StereoEnabled`, 17/18 its event, 19 `GetColorProfileAsync`,
+/// 20/21 its event.
 pub(crate) const IFACE_DISPLAY_INFORMATION: u16 = EXT_COM_WINRT_BASE + 0x17;
 
 /// `IApplicationView`: 6 `get_AdjacentToLeftDisplayEdge`,
@@ -682,7 +684,7 @@ pub(crate) fn vtable_len(iface: u16) -> Result<u8> {
         IFACE_DISPATCHER_QUEUE => 14,
         IFACE_DISPATCHER_QUEUE_CONTROLLER => 8,
         IFACE_CORE_WINDOW => 19,
-        IFACE_DISPLAY_INFORMATION => 17,
+        IFACE_DISPLAY_INFORMATION => 22,
         IFACE_APPLICATION_VIEW => 19,
         IFACE_XAML_ELEMENT => 25,
         IFACE_XAML_APPLICATION => 11,

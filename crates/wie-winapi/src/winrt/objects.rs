@@ -310,9 +310,8 @@ fn dispatch_ui_settings3(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
 /// A `Windows.UI.Color` for the one-color model: opaque, and Windows' default
 /// accent blue (`#0078D7`).
 ///
-/// The struct is `{ A, R, G, B }` in that byte order, so the `u32` a little-
-/// endian store makes is `A | R << 8 | G << 16 | B << 24`.
-const ACCENT_COLOR: u32 = 0xFF00_78D7;
+/// The struct is `{ A, R, G, B }` in that byte order.
+const ACCENT_COLOR: u32 = u32::from_le_bytes([0xFF, 0x00, 0x78, 0xD7]);
 
 /// Registration token handed to the change events of `UISettings`.
 ///
@@ -499,7 +498,7 @@ fn dispatch_core_window(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApi
     }
 }
 
-/// `IDisplayInformation`: 6–16.
+/// `IDisplayInformation`: 6–21.
 fn dispatch_display_information(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
@@ -507,22 +506,18 @@ fn dispatch_display_information(
     let out = arg(ctx, 1)?;
     match slot {
         6 | 7 => write_u32_out(ctx, out, 1), // DisplayOrientations::Landscape
-        // 8: get_ResolutionScale — 100 (%).
-        8 => write_u32_out(ctx, out, 100),
-        // 9: get_LogicalDpi — 96.0.
-        9 => write_u64_out(ctx, out, 96.0_f64.to_bits()),
-        // 10/11: get_RawDpiX/Y — 96.0 as a `float`.
-        10 | 11 => write_u32_out(ctx, out, 96.0_f32.to_bits()),
-        12 | 14 => write_u64_out(ctx, out, 0),
-        13 | 15 => ctx.finish(S_OK),
-        // 16: GetForCurrentView(IDisplayInformation **out) — itself.
-        16 => {
-            let this = ctx.engine.read_rcx()?;
-            if out != 0 {
-                write_u64(&mut *ctx.engine, out, this)?;
-            }
-            ctx.finish(S_OK)
+        // The add_*Changed(handler, token *out): none of the events ever fires.
+        8 | 14 | 17 | 20 => {
+            let token_out = arg(ctx, 2)?;
+            write_u64_out(ctx, token_out, 0)
         }
+        9 | 15 | 18 | 21 => ctx.finish(S_OK),
+        // 10: get_ResolutionScale, in percent.
+        10 => write_u32_out(ctx, out, crate::dpi::dpi() * 100 / crate::dpi::BASE),
+        // 11: get_LogicalDpi, a `float` like the raw ones.
+        11 => write_u32_out(ctx, out, (crate::dpi::dpi() as f32).to_bits()),
+        12 | 13 => write_u32_out(ctx, out, 96.0_f32.to_bits()),
+        16 => write_bool_out(ctx, out, false), // StereoEnabled
         _ => ctx.finish(E_NOTIMPL),
     }
 }
