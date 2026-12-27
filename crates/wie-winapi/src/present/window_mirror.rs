@@ -32,7 +32,7 @@ use crate::handles::Hwnd;
 
 /// One mirrored window record: the projection of `WindowRecord` the host
 /// reads for hit-testing, capture, focus walks, the menu bar, and tracking.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MirrorWindow {
     /// Runtime-owned fake HWND.
     pub handle: Hwnd,
