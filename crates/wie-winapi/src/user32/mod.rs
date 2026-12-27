@@ -312,6 +312,7 @@ pub mod display;
 pub mod dragdrop;
 pub mod draw;
 mod enum_caret;
+pub mod icons;
 pub mod input;
 pub mod lang;
 pub mod menu;
@@ -1062,6 +1063,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "enumwindows",
     "findwindowa",
     "findwindoww",
+    "flashwindow",
     "flashwindowex",
     "getancestor",
     "getawarenessfromdpiawarenesscontext",
@@ -1295,7 +1297,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "copyimage" => stubs::handle_copy_image,
 
-        "createiconfromresource" => stubs::handle_create_icon_from_resource,
+        "createiconfromresource" => icons::handle_create_icon_from_resource,
 
         "createdesktopa" | "createdesktopw" => stubs::handle_create_desktop,
 
@@ -1309,13 +1311,13 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "setthreaddesktop" => stubs::handle_set_thread_desktop,
 
-        "createiconindirect" => stubs::handle_create_icon_indirect,
+        "createiconindirect" => icons::handle_create_icon_indirect,
 
         "dialogboxindirectparama" => dialog::handle_dialog_box_indirect_param_a,
 
         "dialogboxindirectparamw" => dialog::handle_dialog_box_indirect_param_w,
 
-        "destroycursor" => stubs::handle_destroy_cursor,
+        "destroycursor" => icons::handle_destroy_icon,
 
         "drawedge" => draw::handle_draw_edge,
 
@@ -1325,7 +1327,8 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "enumdisplaysettingsw" => stubs::handle_enum_display_settings_w,
 
-        "flashwindowex" => stubs::handle_flash_window_ex,
+        "flashwindow" => crate::desktop::handle_flash_window,
+        "flashwindowex" => crate::desktop::handle_flash_window_ex,
 
         "getancestor" => window::handle_get_ancestor,
 
@@ -1494,7 +1497,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "tounicode" => input::handle_to_unicode,
         "toascii" => input::handle_to_ascii,
-        "createcursor" => input::handle_create_cursor,
+        "createcursor" => icons::handle_create_cursor,
         // No window hangs, and nobody else watches the clipboard.
         "ishungappwindow" | "setclipboardviewer" | "changeclipboardchain" => {
             input::handle_answer_zero
@@ -1529,7 +1532,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "closetouchinputhandle" => stubs::handle_close_touch_input_handle,
 
-        "copyicon" => stubs::handle_copy_icon,
+        "copyicon" => icons::handle_copy_icon,
 
         "displayconfiggetdeviceinfo" => stubs::handle_display_config_get_device_info,
 
@@ -1581,7 +1584,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "mapvirtualkeyexw" => stubs::handle_map_virtual_key_ex_w,
 
-        "messagebeep" => stubs::handle_message_beep,
+        "messagebeep" => crate::desktop::handle_message_beep,
 
         "notifywinevent" => stubs::handle_notify_win_event,
 
@@ -1619,7 +1622,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "windowfrompoint" => stubs::handle_window_from_point,
 
         // The icon pictures themselves are not kept, as for the older form.
-        "createiconfromresourceex" => stubs::handle_create_icon_from_resource,
+        "createiconfromresourceex" => icons::handle_create_icon_from_resource,
 
         // Both spellings of a class value share one table.
         "getclasslongw" => window::handle_get_class_long_ptr_w,
