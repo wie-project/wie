@@ -13,10 +13,11 @@ use crate::capability::PresentAccess;
 use anyhow::Result;
 
 use super::{
-    BN_CLICKED, BS_DEFPUSHBUTTON, BST_FOCUS, BST_PUSHED, BST_UNCHECKED, CommandPayload,
-    DLGC_BUTTON, DLGC_DEFPUSHBUTTON, DLGC_UNDEFPUSHBUTTON, EN_VSCROLL, GuestCallbackRequest,
-    VK_DOWN, VK_SPACE, VK_UP, WM_COMMAND, WinApiControlSignal, WinApiState, WinMsg,
-    WindowClassIdentifier, find_window, find_window_mut, low_i32, make_command_wparam,
+    BN_CLICKED, BS_DEFPUSHBUTTON, BS_TYPEMASK, BST_FOCUS, BST_PUSHED, BST_UNCHECKED,
+    CommandPayload, DLGC_BUTTON, DLGC_DEFPUSHBUTTON, DLGC_UNDEFPUSHBUTTON, EN_VSCROLL,
+    GuestCallbackRequest, LBN_SELCHANGE, VK_DOWN, VK_END, VK_HOME, VK_NEXT, VK_PRIOR, VK_SPACE,
+    VK_UP, WM_COMMAND, WS_DISABLED, WinApiControlSignal, WinApiState, WinMsg,
+    WindowClassIdentifier, find_window, find_window_mut, make_command_wparam,
     read_guest_ansi_lossy, read_guest_utf16_lossy,
 };
 use crate::OuterReturn;
@@ -25,6 +26,7 @@ use crate::gdi32::{FontEngine, FontKey, IRect, ResolvedFont};
 use crate::state::WindowFlags;
 
 mod button;
+mod combobox;
 mod edit;
 mod listbox;
 mod paint;
@@ -80,6 +82,7 @@ pub(super) struct TextGeom {
     pub tx: i32,
     pub width: i32,
     pub height: i32,
+    pub color: u32,
 }
 
 /// The wrap-aware layout parameters of one EDIT hit-test call.
@@ -106,21 +109,24 @@ pub(crate) use paint::invalidate_label_on_text_change;
 // `controls` only keeps the cross-cutting call sites: the generic WM_LBUTTONUP
 // arm ends an EDIT's drag session, and the WM_SETFONT / WM_SETTEXT arms reset
 // the EDIT's pending row band / buffer state outside the control dispatch.
+pub(crate) use button::is_group_box;
+pub(crate) use combobox::{
+    create_parts as create_combo_parts, layout as layout_combo, text_was_set as combo_text_was_set,
+};
 use edit::{dispatch_edit_message, edit_invalidate_text_buffer, edit_mouse_up, edit_notify_scroll};
 use listbox::{
-    listbox_hit_item, listbox_invalidate_appended, listbox_invalidate_selection,
-    listbox_key_move_selection, listbox_notify_change, listbox_scroll_wheel,
+    dispatch_listbox_message, listbox_hit_item, listbox_key_move_selection, listbox_notify,
+    listbox_scroll_wheel, listbox_scrollbar_press, listbox_scrollbar_release, select_item,
 };
-// Re-exported for the comdlg32 dialog build (`open_host_font_dialog` seeds
-// the font-dialog listboxes by scrolling the initial selection into view).
-pub(crate) use listbox::listbox_scroll_selection_into_view;
 use paint::write_control_text;
 // Re-exported for the dialog paint (the z-order-aware update-region clip
 // against windows composited above the painter).
 pub(crate) use paint::clip_rects_around_above;
 // The control invalidation helpers live in `paint` (the erase machinery and
 // the edit module reference them through the `controls` path).
-pub(crate) use paint::{invalidate, invalidate_and_request_paint, reset_edit_bands_in_subtree};
+pub(crate) use paint::{
+    invalidate, invalidate_and_request_paint, repaint_group_boxes, reset_edit_bands_in_subtree,
+};
 // Re-exported for the host unit tests in `state/tests.rs` (the `edit` module
 // itself stays private to `controls`); test-only so the lib build has no
 // unused import.
@@ -152,8 +158,12 @@ const COLOR_WINDOW: u32 = 0x00FF_FFFF;
 const COLOR_BTNFACE_PRESSED: u32 = 0x00D8_D8D8;
 /// `GetSysColor(COLOR_HIGHLIGHT)` — the selection fill for EDIT / LISTBOX.
 const COLOR_HIGHLIGHT: u32 = 0x0000_78D7;
+/// `GetSysColor(COLOR_GRAYTEXT)` — the text of a disabled control.
+const COLOR_GRAYTEXT: u32 = 0x006D_6D6D;
 /// `GetSysColor(COLOR_HIGHLIGHTTEXT)` — text drawn over the selection.
 const COLOR_HIGHLIGHTTEXT: u32 = 0x00FF_FFFF;
+
+const LBN_DBLCLK: u64 = 2;
 
 /// `ES_MULTILINE` — the EDIT accepts `\n` and answers the EM_* line metrics.
 ///
@@ -240,15 +250,15 @@ pub(crate) const SEL_MULTILINE: u64 = 0x0010;
 /// `COMBOBOX` 0x0085.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlClassKind {
-    /// `BUTTON` (push buttons, check boxes, group boxes — push buttons only).
+    /// `BUTTON` (push buttons, check boxes, radio buttons, group boxes).
     Button,
     /// `STATIC` (labels; text-only painting).
     Static,
     /// `EDIT` (single/multi-line text input).
     Edit,
-    /// `LISTBOX` (item list, no scrollbar yet).
+    /// `LISTBOX` (item list).
     ListBox,
-    /// `COMBOBOX` (edit+list; no dropdown yet).
+    /// `COMBOBOX` (a field over a list).
     ComboBox,
     /// `msctls_statusbar32` (STATUSCLASSNAME) — COMCTL32 status bar.
     ///
@@ -317,21 +327,21 @@ impl ControlClassKind {
             Self::Edit => Self::new_edit_state(0),
             Self::ListBox => ControlState::ListBox {
                 items: Vec::new(),
+                item_data: Vec::new(),
                 sel_index: -1,
                 first_visible: 0,
+                thumb_grab: None,
                 // Same undefined-content seed as the Button/Static variants: the
                 // first paint must cover everything.
                 invalidation: LabelInvalidation::Full,
             },
-            Self::ComboBox => ControlState::ComboBox {
-                items: Vec::new(),
-                sel_index: -1,
-            },
+            Self::ComboBox => ControlState::ComboBox { edit: 0, list: 0 },
             Self::StatusBar => ControlState::StatusBar {
                 part_rights: Vec::new(),
                 part_texts: Vec::new(),
             },
             Self::Static => ControlState::Static {
+                icon: 0,
                 // Same undefined-content seed as the Button variant.
                 invalidation: LabelInvalidation::Full,
             },
@@ -475,17 +485,22 @@ pub enum ControlState {
     },
     /// LISTBOX (item list; the wheel and arrow keys scroll it).
     ListBox {
-        /// List items, in insertion order.
+        /// List items, from top to bottom.
         items: Vec<String>,
+        /// What the program keeps with each item (`LB_SETITEMDATA`).
+        item_data: Vec<u64>,
         /// Selected item index (-1 = no selection).
+        ///
+        /// shortcut: one item at a time, also with `LBS_MULTIPLESEL`; keep a
+        /// flag per item when a program needs more.
         sel_index: i32,
         /// First visible item index — the LISTBOX scroll offset. The mouse
         /// wheel moves it (3 rows per notch, the Windows default), the arrow
         /// keys keep the selection inside the viewport (scroll-into-view),
-        /// and the paint renders the item rows from here. Scrollbar CHROME is
-        /// deliberately deferred (the EDIT's precedent): the viewport scrolls
-        /// with no visible scrollbar thumb until a later task.
+        /// and the paint renders the item rows from here.
         first_visible: usize,
+        /// Where in the scroll bar's thumb the pointer holds it.
+        thumb_grab: Option<i32>,
         /// The repaint scope for the next paint (see [`LabelInvalidation`]) —
         /// the row-band equivalent of the BUTTON/STATIC scope: a scroll marks
         /// the union of the old+new visible bands, a selection change the old+
@@ -496,18 +511,17 @@ pub enum ControlState {
         /// stays `Full`.
         invalidation: LabelInvalidation,
     },
-    /// COMBOBOX (edit+list; no dropdown yet).
+    /// COMBOBOX: its child windows, see [`combobox`].
     ComboBox {
-        /// List items, in insertion order.
-        items: Vec<String>,
-        /// Selected item index (-1 = no selection).
-        ///
-        /// The pre-P4 code accepted the LISTBOX selection messages for the
-        /// combo too, so the combo tracks a selection to stay byte-identical.
-        sel_index: i32,
+        /// The EDIT with its text; 0 when the user cannot type.
+        edit: u64,
+        /// The LISTBOX with its items.
+        list: u64,
     },
-    /// STATIC (labels; text-only painting).
+    /// STATIC (labels and icons).
     Static {
+        /// The picture of an `SS_ICON` label (0 for none).
+        icon: u64,
         /// The repaint scope for the next paint — the same
         /// [`LabelInvalidation`] the BUTTON variant carries: a caption
         /// change marks the text rect, the first paint covers everything.
@@ -671,10 +685,9 @@ pub(crate) fn set_button_check_state(state: &mut WinApiState, hwnd: u64, value: 
 ///
 /// `BS_AUTOCHECKBOX` toggles, `BS_AUTO3STATE` cycles unchecked → checked →
 /// indeterminate, `BS_AUTORADIOBUTTON` checks itself and clears the other auto
-/// radios of the same parent. Windows scopes that clear to the `WS_GROUP`
-/// group; same-parent is the approximation until a dialog needs two groups.
+/// radios of its group: the siblings from one `WS_GROUP` style to the next.
 fn button_auto_toggle(state: &mut WinApiState, hwnd: u64) {
-    const BS_TYPE_MASK: u32 = 0x0F;
+    const WS_GROUP: u32 = 0x0002_0000;
     const BS_AUTOCHECKBOX: u32 = 0x03;
     const BS_AUTO3STATE: u32 = 0x06;
     const BS_AUTORADIOBUTTON: u32 = 0x09;
@@ -682,7 +695,7 @@ fn button_auto_toggle(state: &mut WinApiState, hwnd: u64) {
         return;
     };
     let current = button_check_state(state, hwnd);
-    match style & BS_TYPE_MASK {
+    match style & BS_TYPEMASK {
         BS_AUTOCHECKBOX => {
             let next = if current == BST_UNCHECKED {
                 super::BST_CHECKED
@@ -700,19 +713,22 @@ fn button_auto_toggle(state: &mut WinApiState, hwnd: u64) {
             set_button_check_state(state, hwnd, next);
         }
         BS_AUTORADIOBUTTON => {
-            let siblings: Vec<u64> = state
+            let siblings: Vec<_> = state
                 .window_state()
                 .windows
                 .iter()
-                .filter(|w| {
-                    w.parent_handle == parent
-                        && w.handle.as_u64() != hwnd
-                        && w.style & BS_TYPE_MASK == BS_AUTORADIOBUTTON
-                })
-                .map(|w| w.handle.as_u64())
+                .filter(|w| w.parent_handle == parent)
+                .map(|w| (w.handle.as_u64(), w.style, w.control_kind))
                 .collect();
-            for sibling in siblings {
-                set_button_check_state(state, sibling, BST_UNCHECKED);
+            let group = siblings
+                .chunk_by(|_, (_, next, _)| next & WS_GROUP == 0)
+                .find(|group| group.iter().any(|(sibling, ..)| *sibling == hwnd));
+            for (sibling, style, kind) in group.unwrap_or_default() {
+                if *kind == Some(ControlClassKind::Button)
+                    && style & BS_TYPEMASK == BS_AUTORADIOBUTTON
+                {
+                    set_button_check_state(state, *sibling, BST_UNCHECKED);
+                }
             }
             set_button_check_state(state, hwnd, super::BST_CHECKED);
         }
@@ -861,6 +877,33 @@ impl ControlClassKind {
             }
             // Ok(None): not an edit message — the generic arms run unchanged.
         }
+        let handled = match self {
+            Self::ComboBox => combobox::dispatch_combo_message(
+                engine,
+                state,
+                hwnd,
+                message,
+                word_parameter,
+                long_parameter,
+            )?,
+            Self::ListBox => dispatch_listbox_message(
+                engine,
+                state,
+                hwnd,
+                message,
+                word_parameter,
+                long_parameter,
+            )?,
+            Self::Static => r#static::dispatch_icon_message(
+                state,
+                hwnd,
+                (message, word_parameter, long_parameter),
+            ),
+            _ => None,
+        };
+        if handled.is_some() {
+            return Ok(handled);
+        }
         match (self, WinMsg::from(message)) {
             (_, WinMsg::WM_PAINT) => {
                 // A hidden window must not paint: real Windows discards its
@@ -895,7 +938,8 @@ impl ControlClassKind {
                 }
                 Ok(Some(0))
             }
-            (_, WinMsg::WM_LBUTTONDOWN) => {
+            // The second press of a double click is a press like the first.
+            (_, WinMsg::WM_LBUTTONDOWN | WinMsg::WM_LBUTTONDBLCLK) => {
                 if let Some(window) = find_window_mut(state, hwnd) {
                     window.flags.insert(WindowFlags::PRESSED);
                     if self != ControlClassKind::Static {
@@ -915,33 +959,19 @@ impl ControlClassKind {
                     }
                 }
                 if self == ControlClassKind::ListBox {
-                    // A click on an item row selects it and notifies the
-                    // parent; the selection is kept visible (a click on a row
-                    // below the fold scrolls it into view).
-                    let clicked = listbox_hit_item(state, hwnd, long_parameter);
-                    let previous = control_sel_index(state, hwnd);
-                    let changed = clicked.is_some_and(|index| {
-                        let ControlState::ListBox { sel_index, .. } =
-                            control_state_mut(state, hwnd)
-                        else {
-                            return false;
-                        };
-                        if *sel_index == index {
-                            return false;
-                        }
-                        *sel_index = index;
-                        true
-                    });
-                    listbox_scroll_selection_into_view(state, hwnd);
-                    if changed {
-                        // The old+new selected rows swap their highlight; a
-                        // click never scrolls (the clicked row is on-screen),
-                        // so the row marks are the whole scope.
-                        listbox_invalidate_selection(state, hwnd, previous, clicked.unwrap_or(-1));
+                    if listbox_scrollbar_press(state, hwnd, long_parameter) {
+                        return Ok(Some(0));
                     }
+                    // A click on an item row selects it and notifies the
+                    // parent.
+                    let clicked = listbox_hit_item(state, hwnd, long_parameter);
+                    let changed = clicked.is_some_and(|index| select_item(state, hwnd, index));
                     invalidate(state, hwnd);
+                    if clicked.is_some() && message == WinMsg::WM_LBUTTONDBLCLK.as_u32() {
+                        return listbox_notify(state, hwnd, LBN_DBLCLK);
+                    }
                     if changed {
-                        return listbox_notify_change(state, hwnd);
+                        return listbox_notify(state, hwnd, LBN_SELCHANGE);
                     }
                     return Ok(Some(0));
                 }
@@ -982,6 +1012,9 @@ impl ControlClassKind {
                         let command_wparam = make_command_wparam(id, BN_CLICKED);
                         return deliver_command(state, hwnd, command_wparam);
                     }
+                }
+                if self == ControlClassKind::ListBox {
+                    listbox_scrollbar_release(state, hwnd);
                 }
                 // An EDIT's drag session ends on the button-up whether or not
                 // the press was recorded on this window — a stray release must
@@ -1161,6 +1194,7 @@ impl ControlClassKind {
                 edit_invalidate_text_buffer(state, hwnd);
                 edit_clear_undo_buffer(state, hwnd);
                 match kind {
+                    Some(ControlClassKind::ComboBox) => combo_text_was_set(state, hwnd),
                     // A whole-text replacement rewrites every row: reset any
                     // pending row band so the next paint covers the whole EDIT.
                     // The caret+selection move to the END of the new text —
@@ -1192,10 +1226,10 @@ impl ControlClassKind {
             }
             (ControlClassKind::Button, WinMsg::WM_GETDLGCODE) => {
                 let style = find_window(state, hwnd).map_or(0, |w| w.style);
-                let push = if style & BS_DEFPUSHBUTTON != 0 {
-                    DLGC_DEFPUSHBUTTON
-                } else {
-                    DLGC_UNDEFPUSHBUTTON
+                let push = match style & BS_TYPEMASK {
+                    BS_DEFPUSHBUTTON => DLGC_DEFPUSHBUTTON,
+                    0 => DLGC_UNDEFPUSHBUTTON,
+                    _ => 0,
                 };
                 Ok(Some(DLGC_BUTTON | push))
             }
@@ -1214,116 +1248,18 @@ impl ControlClassKind {
             // push-button space handling — keys only steer the focused
             // control.
             (ControlClassKind::ListBox, WinMsg::WM_KEYDOWN)
-                if matches!(word_parameter & 0xFF, VK_UP | VK_DOWN) =>
+                if matches!(
+                    word_parameter & 0xFF,
+                    VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT
+                ) =>
             {
                 if state.window_state().focus_window_handle == crate::handles::Hwnd::from(hwnd)
                     && listbox_key_move_selection(state, hwnd, word_parameter)
                 {
                     invalidate(state, hwnd);
-                    return listbox_notify_change(state, hwnd);
+                    return listbox_notify(state, hwnd, LBN_SELCHANGE);
                 }
                 Ok(Some(0))
-            }
-            // LB_SETCURSEL / CB_SETCURSEL: wParam = item index (-1 clears);
-            // out-of-range is LB_ERR. A changed selection delivers
-            // LBN_SELCHANGE to the parent.
-            (
-                ControlClassKind::ListBox | ControlClassKind::ComboBox,
-                WinMsg::LB_SETCURSEL | WinMsg::CB_SETCURSEL,
-            ) => {
-                let index = low_i32(word_parameter, "LB_SETCURSEL index")?;
-                let item_count = control_items(state, hwnd).len();
-                if index >= 0 && usize::try_from(index).unwrap_or(usize::MAX) >= item_count {
-                    return Ok(Some(u64::MAX)); // LB_ERR: index out of range
-                }
-                let previous = match control_state_mut(state, hwnd) {
-                    ControlState::ListBox { sel_index, .. }
-                    | ControlState::ComboBox { sel_index, .. } => {
-                        let prev = *sel_index;
-                        *sel_index = index; // -1 clears the selection
-                        prev
-                    }
-                    _ => -1,
-                };
-                // A programmatic selection is a visible change for BOTH
-                // kinds; the LISTBOX row marks bump via the listbox seam, but
-                // the ComboBox shares this dispatch and the seam gates it out —
-                // mark + bump here so the combo's selection republishes too.
-                invalidate_and_request_paint(state, hwnd);
-                // A programmatic selection lands on a possibly-scrolled
-                // viewport: bring it into view like a click would (the scroll
-                // marks its own band change when it moves).
-                listbox_scroll_selection_into_view(state, hwnd);
-                if previous != index {
-                    // The old+new selected rows swap their highlight (a LISTBOX
-                    // only; the ComboBox arm shares this dispatch and ignores
-                    // the mark).
-                    listbox_invalidate_selection(state, hwnd, previous, index);
-                    return listbox_notify_change(state, hwnd);
-                }
-                Ok(Some(0))
-            }
-            // LB_GETCURSEL / CB_GETCURSEL: the selected index, or LB_ERR
-            // when nothing is selected.
-            (
-                ControlClassKind::ListBox | ControlClassKind::ComboBox,
-                WinMsg::LB_GETCURSEL | WinMsg::CB_GETCURSEL,
-            ) => {
-                let selected = control_sel_index(state, hwnd);
-                if selected < 0 {
-                    Ok(Some(u64::MAX)) // LB_ERR
-                } else {
-                    Ok(Some(u64::try_from(selected).unwrap_or(0)))
-                }
-            }
-            (
-                ControlClassKind::ListBox | ControlClassKind::ComboBox,
-                WinMsg::LB_ADDSTRING | WinMsg::CB_ADDSTRING,
-            ) => {
-                if long_parameter == 0 {
-                    return Ok(Some(u64::MAX)); // LB_ERR
-                }
-                let text = if unicode {
-                    read_guest_utf16_lossy(engine, long_parameter, 4096)?
-                } else {
-                    read_guest_ansi_lossy(engine, long_parameter, 4096)?
-                };
-                let index = {
-                    let (ControlState::ListBox { items, .. }
-                    | ControlState::ComboBox { items, .. }) = control_state_mut(state, hwnd)
-                    else {
-                        return Ok(Some(u64::MAX));
-                    };
-                    items.push(text);
-                    u64::try_from(items.len().saturating_sub(1)).unwrap_or(u64::MAX)
-                };
-                // The appended row shows the new item (a LISTBOX only; the
-                // ComboBox arm shares this dispatch and ignores the mark).
-                listbox_invalidate_appended(state, hwnd);
-                // An added item is a visible change for BOTH kinds; the
-                // LISTBOX row bump comes from the appended seam, the ComboBox
-                // needs this arm (the seam gates it out).
-                invalidate_and_request_paint(state, hwnd);
-                Ok(Some(index))
-            }
-            (
-                ControlClassKind::ListBox | ControlClassKind::ComboBox,
-                WinMsg::LB_GETCOUNT | WinMsg::CB_GETCOUNT,
-            ) => {
-                let count = control_items(state, hwnd).len();
-                Ok(Some(u64::try_from(count).unwrap_or(0)))
-            }
-            (
-                ControlClassKind::ListBox | ControlClassKind::ComboBox,
-                WinMsg::LB_GETTEXT | WinMsg::CB_GETLBTEXT,
-            ) => {
-                let items = control_items(state, hwnd).to_vec();
-                let index = usize::try_from(word_parameter).unwrap_or(usize::MAX);
-                let Some(item) = items.get(index) else {
-                    return Ok(Some(u64::MAX)); // LB_ERR
-                };
-                let count = write_control_text(engine, unicode, long_parameter, 4096, item)?;
-                Ok(Some(count))
             }
             (_, WinMsg::WM_COMMAND) => deliver_command(state, hwnd, word_parameter),
             (_, WinMsg::WM_IME_COMPOSITION) => {
@@ -1374,6 +1310,9 @@ fn deliver_command(
     word_parameter: u64,
 ) -> Result<Option<u64>> {
     let mut current = find_window(state, child_hwnd).map_or(0, |w| w.parent_handle.as_u64());
+    if let Some(result) = combobox::part_command(state, current, child_hwnd, word_parameter) {
+        return result;
+    }
     loop {
         let Some(parent) = find_window(state, current) else {
             return Ok(Some(0));
@@ -1499,7 +1438,8 @@ fn control_state(state: &WinApiState, hwnd: u64) -> Option<&ControlState> {
 #[must_use]
 fn control_items(state: &WinApiState, hwnd: u64) -> &[String] {
     match control_state(state, hwnd) {
-        Some(ControlState::ListBox { items, .. } | ControlState::ComboBox { items, .. }) => items,
+        Some(ControlState::ListBox { items, .. }) => items,
+        Some(ControlState::ComboBox { list, .. }) if *list != hwnd => control_items(state, *list),
         _ => &[],
     }
 }
@@ -1508,11 +1448,19 @@ fn control_items(state: &WinApiState, hwnd: u64) -> &[String] {
 #[must_use]
 fn control_sel_index(state: &WinApiState, hwnd: u64) -> i32 {
     match control_state(state, hwnd) {
-        Some(
-            ControlState::ListBox { sel_index, .. } | ControlState::ComboBox { sel_index, .. },
-        ) => *sel_index,
+        Some(ControlState::ListBox { sel_index, .. }) => *sel_index,
+        Some(ControlState::ComboBox { list, .. }) if *list != hwnd => {
+            control_sel_index(state, *list)
+        }
         _ => -1,
     }
+}
+
+/// The color a control draws its text with.
+#[must_use]
+fn text_color(state: &mut WinApiState, hwnd: u64) -> u32 {
+    let disabled = find_window(state, hwnd).is_some_and(|w| w.style & WS_DISABLED != 0);
+    if disabled { COLOR_GRAYTEXT } else { 0 }
 }
 
 /// Mark a window for a future synthesized WM_PAINT.
@@ -1544,7 +1492,7 @@ mod tests {
         ));
         assert!(matches!(
             ControlClassKind::ComboBox.new_state(),
-            ControlState::ComboBox { sel_index: -1, .. }
+            ControlState::ComboBox { .. }
         ));
         assert!(matches!(
             ControlClassKind::Static.new_state(),

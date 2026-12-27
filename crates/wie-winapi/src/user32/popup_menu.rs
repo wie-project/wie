@@ -199,6 +199,39 @@ const EDIT_COMMANDS: [(WinMsg, &str); 6] = [
     (WinMsg::EM_SETSEL, "Select All"),
 ];
 
+/// Let the user pick one of `items` from a menu at `(x, y)` in the client area of
+/// `hwnd`: the id of the item, or `None`.
+///
+/// # Errors
+///
+/// The request to show the menu: the message is dispatched again after it.
+pub(crate) fn pick(
+    state: &mut WinApiState,
+    hwnd: u64,
+    (x, y): (i32, i32),
+    items: impl FnOnce(&mut WinApiState) -> Vec<MenuEntry>,
+) -> Result<Option<u32>> {
+    if !has_bridge(state) {
+        return Ok(None);
+    }
+    let tid = state.current_tid();
+    let pending = state.window_state().pending_popup_menus.remove(&tid);
+    if let Some(PendingPopupMenu::Shown(pick)) = pending {
+        return Ok(pick);
+    }
+    let items = items(state);
+    let (left, top) = window_screen_origin(state, hwnd).unwrap_or((0, 0));
+    let point = (left.saturating_add(x), top.saturating_add(y));
+    let mut signal = show(state, Hmenu::NULL, point);
+    if let WinApiControlSignal::PopupMenuBridgeRequested { request } = &mut signal {
+        request.menus = vec![MenuRecord {
+            handle: Hmenu::NULL,
+            items,
+        }];
+    }
+    Err(signal.into())
+}
+
 /// A right click in an edit control at `long_parameter` (client coordinates).
 ///
 /// # Errors
@@ -210,50 +243,34 @@ pub(crate) fn edit_menu(
     long_parameter: u64,
     can_run: impl Fn(&mut WinApiState, u64, WinMsg) -> bool,
 ) -> Result<()> {
-    if !has_bridge(state) {
-        return Ok(());
-    }
-    let tid = state.current_tid();
-    let windows = state.window_state();
-    if let Some(PendingPopupMenu::Shown(pick)) = windows.pending_popup_menus.remove(&tid) {
-        if let Some(message) = pick {
-            let end = if message == WinMsg::EM_SETSEL.as_u32() {
-                u64::MAX
-            } else {
-                0
-            };
-            state.post_message(Hwnd::from(hwnd), message, 0, end)?;
-        }
-        return Ok(());
-    }
-    let mut items = Vec::new();
-    for (message, text) in EDIT_COMMANDS {
-        if matches!(message, WinMsg::WM_CUT | WinMsg::EM_SETSEL) {
-            items.push(MenuEntry::Separator);
-        }
-        items.push(MenuEntry::Item {
-            id: message.as_u32(),
-            text: text.to_owned(),
-            enabled: can_run(state, hwnd, message),
-            checked: false,
-        });
-    }
-    let (x, y) = window_screen_origin(state, hwnd).unwrap_or((0, 0));
-    let mut signal = show(
-        state,
-        Hmenu::NULL,
-        (
-            x.saturating_add(i32::from(low_word(long_parameter).cast_signed())),
-            y.saturating_add(i32::from(high_word(long_parameter).cast_signed())),
-        ),
+    let point = (
+        i32::from(low_word(long_parameter).cast_signed()),
+        i32::from(high_word(long_parameter).cast_signed()),
     );
-    if let WinApiControlSignal::PopupMenuBridgeRequested { request } = &mut signal {
-        request.menus = vec![MenuRecord {
-            handle: Hmenu::NULL,
-            items,
-        }];
+    let picked = pick(state, hwnd, point, |state| {
+        let mut items = Vec::new();
+        for (message, text) in EDIT_COMMANDS {
+            if matches!(message, WinMsg::WM_CUT | WinMsg::EM_SETSEL) {
+                items.push(MenuEntry::Separator);
+            }
+            items.push(MenuEntry::Item {
+                id: message.as_u32(),
+                text: text.to_owned(),
+                enabled: can_run(state, hwnd, message),
+                checked: false,
+            });
+        }
+        items
+    })?;
+    if let Some(message) = picked {
+        let end = if message == WinMsg::EM_SETSEL.as_u32() {
+            u64::MAX
+        } else {
+            0
+        };
+        state.post_message(Hwnd::from(hwnd), message, 0, end)?;
     }
-    Err(signal.into())
+    Ok(())
 }
 
 /// `DefWindowProc` for a released right button: `WM_CONTEXTMENU` with the point in
