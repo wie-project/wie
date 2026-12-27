@@ -64,8 +64,16 @@ const DXGI_ERROR_UNSUPPORTED: u64 = 0x887A_0004;
 // ── Interface identities ───────────────────────────────────────────────────
 
 /// `IID_IDXGIObject` = `{AEC22FB8-76F3-4639-9BE0-28EB43A67A2E}`.
-const IID_IDXGI_OBJECT: [u8; 16] = [
+pub(crate) const IID_IDXGI_OBJECT: [u8; 16] = [
     0xB8, 0x2F, 0xC2, 0xAE, 0xF3, 0x76, 0x39, 0x46, 0x9B, 0xE0, 0x28, 0xEB, 0x43, 0xA6, 0x7A, 0x2E,
+];
+
+/// `IID_IDXGIDevice` = `{54EC77FA-1377-44E6-8C32-88FD5F44C84C}`.
+///
+/// The device façade's own name, and the interface `CheckInterfaceSupport` is
+/// asked about when a guest wants the UMD version the modern way.
+pub(crate) const IID_IDXGI_DEVICE: [u8; 16] = [
+    0xFA, 0x77, 0xEC, 0x54, 0x77, 0x13, 0xE6, 0x44, 0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C,
 ];
 
 /// `IID_IDXGIDeviceSubObject` = `{3D3E0379-F9DE-4D58-BB6C-18D62992F1A6}`.
@@ -652,15 +660,64 @@ fn handle_dxgi_iunknown(
     Ok(Some(result))
 }
 
+/// What `IDXGIObject::GetParent` answers for one DXGI object.
+///
+/// An adapter's parent is the factory that enumerated it — ANGLE's renderer
+/// reads it back with `mDxgiAdapter->GetParent(IID_PPV_ARGS(&mDxgiFactory))` and
+/// refuses `eglInitialize` with "Could not create DXGI factory" when that fails
+/// — and an output's parent is the adapter it hangs off. The other two are named
+/// for what they are rather than folded into one answer: a factory really is
+/// DXGI's root, while a swap chain's parent (the `IDXGIDevice` that created it)
+/// is a device object this module does not build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParentKind {
+    /// No parent: a factory is DXGI's root.
+    Root,
+    /// The factory that enumerated the object.
+    Factory,
+    /// The adapter the object belongs to.
+    Adapter,
+    /// A parent WIE cannot name (a chain's or a surface's device).
+    Unnamed,
+}
+
+/// `IDXGIObject::GetParent(this, riid, ppParent)`.
+fn parent_object(ctx: &mut HandlerContext<'_>, kind: ParentKind) -> Result<WinApiHandlerResult> {
+    let ppv = ctx.engine.read_r8()?;
+    if ppv == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    write_u64(&mut *ctx.engine, ppv, 0)?;
+    match kind {
+        ParentKind::Root | ParentKind::Unnamed => ctx.finish(E_NOINTERFACE),
+        ParentKind::Factory => {
+            let riid = ctx.engine.read_rdx()?;
+            if riid != 0 && !iid_accepted(FACTORY_IIDS, &read_iid(ctx, riid)?) {
+                return ctx.finish(E_NOINTERFACE);
+            }
+            let object = alloc_object(ctx, HostComIface::DxgiFactory, FACTORY_SLOTS)?;
+            hand_out_object(ctx, object, ppv)
+        }
+        ParentKind::Adapter => {
+            let riid = ctx.engine.read_rdx()?;
+            if riid != 0 && !iid_accepted(ADAPTER_IIDS, &read_iid(ctx, riid)?) {
+                return ctx.finish(E_NOINTERFACE);
+            }
+            let object = alloc_object(ctx, HostComIface::DxgiAdapter, ADAPTER_SLOTS)?;
+            hand_out_object(ctx, object, ppv)
+        }
+    }
+}
+
 /// The four `IDXGIObject` slots every DXGI object shares.
 ///
 /// Private data is accepted and dropped — nothing in WIE reads it back, and
 /// `GetPrivateData` says so with `DXGI_ERROR_NOT_FOUND` rather than inventing a
-/// blob. None of these objects has a parent, so `GetParent` answers
-/// `E_NOINTERFACE`.
+/// blob. `parent` says what this object's `GetParent` answers.
 fn handle_dxgi_object(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
+    parent: ParentKind,
 ) -> Result<Option<WinApiHandlerResult>> {
     let result = match slot {
         // 3: SetPrivateData, 4: SetPrivateDataInterface
@@ -668,13 +725,7 @@ fn handle_dxgi_object(
         // 5: GetPrivateData(this, Name, pDataSize, pData)
         5 => ctx.finish(DXGI_ERROR_NOT_FOUND)?,
         // 6: GetParent(this, riid, ppParent)
-        6 => {
-            let ppv = ctx.engine.read_r8()?;
-            if ppv != 0 {
-                write_u64(&mut *ctx.engine, ppv, 0)?;
-            }
-            ctx.finish(E_NOINTERFACE)?
-        }
+        6 => parent_object(ctx, parent)?,
         _ => return Ok(None),
     };
     Ok(Some(result))
@@ -715,6 +766,64 @@ fn adapter_info() -> AdapterInfo {
         dedicated_video_memory: FALLBACK_MEMORY_BYTES,
         shared_system_memory: FALLBACK_MEMORY_BYTES,
     }
+}
+
+/// The `UMDVersion` `CheckInterfaceSupport` reports for a D3D10+ interface.
+///
+/// A WDDM driver fills this with its own build number, in
+/// `major.minor.build.revision` packed as `(major << 48) | (minor << 32) |
+/// (build << 16) | revision`. WIE's "driver" is the Metal translation layered
+/// under `d3d11.dll`, which is not older than any driver a guest has a workaround
+/// for, so the number is a current-generation one: it keeps ANGLE and Chromium
+/// off their legacy-driver paths instead of inventing a version they would
+/// special-case.
+const UMD_VERSION: u64 = (31 << 48) | (0 << 32) | (101 << 16);
+
+/// The interfaces a UMD-version query is answered for: `IDXGIDevice`, plus
+/// `ID3D10Device` = `{9B7E4C0F-342C-4106-A19F-4F2704F689F0}` and
+/// `ID3D10Device1` = `{9B7E4C8F-342C-4106-A19F-4F2704F689F0}` for the older
+/// spelling of the same question.
+///
+/// `CheckInterfaceSupport` is not a "which interfaces exist" query — it asks
+/// whether *this* driver implements the interface the caller names, and these are
+/// what every WDDM driver answers: DXGI 1.1 moved the UMD version onto
+/// `IDXGIDevice`, which is the form ANGLE uses
+/// (`Renderer11::populateRenderer11DeviceCaps`) and the one that refuses
+/// `eglInitialize` with "Error querying driver version from DXGI Adapter" when it
+/// fails. A D3D9 UMD is *not* in this set: WIE has no D3D9 driver behind the
+/// adapter and says so.
+const UMD_QUERY_IIDS: &[[u8; 16]] = &[
+    IID_IDXGI_DEVICE,
+    [
+        0x0F, 0x4C, 0x7E, 0x9B, 0x2C, 0x34, 0x06, 0x41, 0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89,
+        0xF0,
+    ],
+    [
+        0x8F, 0x4C, 0x7E, 0x9B, 0x2C, 0x34, 0x06, 0x41, 0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89,
+        0xF0,
+    ],
+];
+
+/// `IDXGIAdapter::CheckInterfaceSupport(this, InterfaceName, pUMDVersion)`.
+///
+/// `S_OK` plus the UMD version for the D3D10 device interfaces the adapter's D3D11
+/// runtime answers, `DXGI_ERROR_UNSUPPORTED` for everything else — a D3D9 UMD and
+/// the video interfaces behind it are not part of WIE's model, and reporting a
+/// version for them would claim a driver that does not exist.
+fn handle_check_interface_support(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let riid = ctx.engine.read_rdx()?;
+    let out = ctx.engine.read_r8()?;
+    if out != 0 {
+        write_u64(&mut *ctx.engine, out, 0)?;
+    }
+    if riid == 0 || !iid_accepted(UMD_QUERY_IIDS, &read_iid(ctx, riid)?) {
+        return ctx.finish(DXGI_ERROR_UNSUPPORTED);
+    }
+    if out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    write_u64(&mut *ctx.engine, out, UMD_VERSION)?;
+    ctx.finish(S_OK)
 }
 
 /// Which `DXGI_ADAPTER_DESC` generation a `GetDesc*` slot fills in.
@@ -977,7 +1086,7 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
     if let Some(result) = handle_dxgi_iunknown(ctx, this, slot, FACTORY_IIDS)? {
         return Ok(result);
     }
-    if let Some(result) = handle_dxgi_object(ctx, slot)? {
+    if let Some(result) = handle_dxgi_object(ctx, slot, ParentKind::Root)? {
         return Ok(result);
     }
     match slot {
@@ -1269,7 +1378,7 @@ fn dispatch_adapter(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
     if let Some(result) = handle_dxgi_iunknown(ctx, this, slot, ADAPTER_IIDS)? {
         return Ok(result);
     }
-    if let Some(result) = handle_dxgi_object(ctx, slot)? {
+    if let Some(result) = handle_dxgi_object(ctx, slot, ParentKind::Factory)? {
         return Ok(result);
     }
     match slot {
@@ -1289,9 +1398,8 @@ fn dispatch_adapter(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
         }
         // 8: GetDesc(this, pDesc)
         8 => handle_adapter_get_desc(ctx, AdapterDescKind::Plain),
-        // 9: CheckInterfaceSupport(this, InterfaceName, pUMDVersion) — the D3D9
-        //    UMD version query, and there is no D3D9 UMD behind this adapter
-        9 => ctx.finish(DXGI_ERROR_UNSUPPORTED),
+        // 9: CheckInterfaceSupport(this, InterfaceName, pUMDVersion)
+        9 => handle_check_interface_support(ctx),
         // 10: GetDesc1(this, pDesc1)
         10 => handle_adapter_get_desc(ctx, AdapterDescKind::Flags),
         // 11: GetDesc2(this, pDesc2), 18: GetDesc3(this, pDesc3)
@@ -1308,7 +1416,7 @@ fn dispatch_output(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
     if let Some(result) = handle_dxgi_iunknown(ctx, this, slot, OUTPUT_IIDS)? {
         return Ok(result);
     }
-    if let Some(result) = handle_dxgi_object(ctx, slot)? {
+    if let Some(result) = handle_dxgi_object(ctx, slot, ParentKind::Adapter)? {
         return Ok(result);
     }
     match slot {
@@ -1567,7 +1675,7 @@ fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
     if let Some(result) = handle_dxgi_iunknown(ctx, this, slot, SWAP_CHAIN_IIDS)? {
         return Ok(result);
     }
-    if let Some(result) = handle_dxgi_object(ctx, slot)? {
+    if let Some(result) = handle_dxgi_object(ctx, slot, ParentKind::Unnamed)? {
         return Ok(result);
     }
     match slot {
@@ -1865,7 +1973,7 @@ fn dispatch_surface(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
     if let Some(result) = handle_dxgi_iunknown(ctx, this, slot, SURFACE_IIDS)? {
         return Ok(result);
     }
-    if let Some(result) = handle_dxgi_object(ctx, slot)? {
+    if let Some(result) = handle_dxgi_object(ctx, slot, ParentKind::Unnamed)? {
         return Ok(result);
     }
     match slot {
@@ -2371,6 +2479,91 @@ mod tests {
             &[adapter, SCRATCH, SCRATCH + 0x40],
         );
         assert_eq!(status, DXGI_ERROR_UNSUPPORTED);
+    }
+
+    #[test]
+    fn check_interface_support_reports_the_umd_version_for_idxgidevice() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let factory = open_factory(&mut engine, &mut state);
+        let adapter = open_adapter(&mut engine, &mut state, factory);
+
+        // The DXGI 1.1 form of the query, which is the one ANGLE's
+        // `populateRenderer11DeviceCaps` asks; its failure is the
+        // "Error querying driver version from DXGI Adapter" that refuses
+        // `eglInitialize`.
+        engine
+            .mem_write(SCRATCH, &IID_IDXGI_DEVICE)
+            .expect("write IID_IDXGIDevice");
+        let status = call(
+            &mut engine,
+            &mut state,
+            "IDXGIAdapter::Slot009",
+            &[adapter, SCRATCH, SCRATCH + 0x40],
+        );
+        assert_eq!(status, S_OK);
+        let version = read_u64_at(&mut engine, SCRATCH + 0x40);
+        assert_ne!(version, 0);
+        assert_eq!(version >> 48, 31, "major version of the reported UMD");
+
+        // A null output pointer is a caller bug, not a supported query.
+        let status = call(
+            &mut engine,
+            &mut state,
+            "IDXGIAdapter::Slot009",
+            &[adapter, SCRATCH, 0],
+        );
+        assert_eq!(status, E_POINTER);
+    }
+
+    #[test]
+    fn an_adapter_parent_is_the_factory_that_enumerated_it() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let factory = open_factory(&mut engine, &mut state);
+        let adapter = open_adapter(&mut engine, &mut state, factory);
+
+        // ANGLE reads the factory back off the adapter rather than recreating
+        // it, and refuses `eglInitialize` with "Could not create DXGI factory"
+        // when the parent query fails.
+        engine
+            .mem_write(SCRATCH, &IID_IDXGI_FACTORY)
+            .expect("write IID_IDXGIFactory");
+        let status = call(
+            &mut engine,
+            &mut state,
+            "IDXGIAdapter::Slot006",
+            &[adapter, SCRATCH, SCRATCH + 0x40],
+        );
+        assert_eq!(status, S_OK);
+        let parent = read_u64_at(&mut engine, SCRATCH + 0x40);
+        assert_ne!(parent, 0);
+        // It is a working factory, not an opaque token.
+        engine
+            .mem_write(SCRATCH + 0x80, &IID_IDXGI_FACTORY)
+            .expect("write IID_IDXGIFactory");
+        let status = call(
+            &mut engine,
+            &mut state,
+            "IDXGIFactory::Slot000",
+            &[parent, SCRATCH + 0x80, SCRATCH + 0xA0],
+        );
+        assert_eq!(status, S_OK);
+        assert_eq!(read_u64_at(&mut engine, SCRATCH + 0xA0), parent);
+
+        // An IID no factory version answers is refused, and the out pointer is
+        // cleared so the guest cannot read a stale handle.
+        engine
+            .mem_write(SCRATCH, &IID_IDXGI_SURFACE)
+            .expect("write a foreign IID");
+        let status = call(
+            &mut engine,
+            &mut state,
+            "IDXGIAdapter::Slot006",
+            &[adapter, SCRATCH, SCRATCH + 0x40],
+        );
+        assert_eq!(status, E_NOINTERFACE);
+        assert_eq!(read_u64_at(&mut engine, SCRATCH + 0x40), 0);
     }
 
     #[test]

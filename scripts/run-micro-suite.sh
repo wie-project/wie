@@ -222,6 +222,20 @@ run_suite() {
     # Spawn CHILD half of the CreateProcess pair — validated indirectly by
     # spawn_child.exe, which stages and supervises it inside a bottle.
     "child_proc.exe"
+    # Mojo channel CHILD halves: staged into their parent's bottle and driven
+    # by it (the inherited pipe handle arrives on the command line).
+    "mojo_child.exe" "mojo_child_fs.exe"
+    # Cross-process DuplicateHandle child half, driven by xproc_dup_fs.
+    "xproc_dup_child_fs.exe"
+    # Live-shared-section child half, driven by xproc_share_fs.
+    "xproc_share_child_fs.exe"
+    # Live shared memory across processes: FAILS today by design (exit 12/43).
+    # `MapViewOfFile` copies a section into per-session guest memory, so two
+    # sessions never see each other's live writes — which is why Chromium's ipcz
+    # `NodeLinkMemory` blocks go silent and the GPU child kills itself after its
+    # 15 s Ping timeout. Run it by name once section views are shared pages:
+    # `run-micro-suite.sh exe xproc_share_fs`.
+    "xproc_share_fs.exe"
     # Instruction-gap targets: forms the backends do not run yet, each check
     # printing its line. Run one by name (`run-micro-suite.sh exe cpu_rare_x87`);
     # drop its entry here once it exits 0.
@@ -234,6 +248,8 @@ run_suite() {
   EXTRA_ARGS=(
     "cli_args.exe:-n 3 -m hi"
     "mbwc_lasterror.exe:"
+    # Exits with the code its worker passed to TerminateProcess(self, 7).
+    "terminate_self.exe:--expect-code 7"
   )
 
   extra_args_for() {
@@ -323,6 +339,47 @@ run_suite() {
         cp "$OUT/modules.exe" "$MODULES_ROOT/drive_c/App/"
         run_bottle_n2 "$MODULES_ROOT/drive_c/App/modules.exe" "$MODULES_ROOT" </dev/null
         rm -rf "$MODULES_ROOT"
+        ;;
+      mojo_pipe.exe|mojo_pipe_fs.exe)
+        # Named-pipe Mojo handshake: the child half must sit in the same bottle
+        # at drive_c's root, because the spawn path is a compile-time
+        # `C:\mojo_child.exe` (or `mojo_child_fs.exe` for the CRT-free twin).
+        MOJO_ROOT="$(mktemp -d)"
+        mkdir -p "$MOJO_ROOT/drive_c"
+        mojo_child="mojo_child.exe"
+        [[ "${exe##*/}" == "mojo_pipe_fs.exe" ]] && mojo_child="mojo_child_fs.exe"
+        cp "$OUT/$mojo_child" "$MOJO_ROOT/drive_c/$mojo_child"
+        run_bottle_n2 "$exe" "$MOJO_ROOT" </dev/null
+        local mojo_rc=$?
+        rm -rf "$MOJO_ROOT"
+        return "$mojo_rc"
+        ;;
+      xproc_dup_fs.exe)
+        # Cross-process DuplicateHandle: the child half must sit in the same
+        # bottle at drive_c's root, because the spawn path is a compile-time
+        # `C:\\xproc_dup_child_fs.exe`. The parent duplicates an event and an
+        # anonymous section into the child's table and the child pulls one back
+        # out of the parent's.
+        XPROC_ROOT="$(mktemp -d)"
+        mkdir -p "$XPROC_ROOT/drive_c"
+        cp "$OUT/xproc_dup_child_fs.exe" "$XPROC_ROOT/drive_c/xproc_dup_child_fs.exe"
+        run_bottle_n2 "$exe" "$XPROC_ROOT" </dev/null
+        local xproc_rc=$?
+        rm -rf "$XPROC_ROOT"
+        return "$xproc_rc"
+        ;;
+      xproc_share_fs.exe)
+        # Live shared memory: both sides hold their view of one anonymous
+        # section open, so each has to see the other's writes without either
+        # unmapping. The child half is staged at drive_c's root for the same
+        # compile-time spawn path as xproc_dup.
+        SHARE_ROOT="$(mktemp -d)"
+        mkdir -p "$SHARE_ROOT/drive_c"
+        cp "$OUT/xproc_share_child_fs.exe" "$SHARE_ROOT/drive_c/xproc_share_child_fs.exe"
+        run_bottle_n2 "$exe" "$SHARE_ROOT" </dev/null
+        local share_rc=$?
+        rm -rf "$SHARE_ROOT"
+        return "$share_rc"
         ;;
       msvcrt_gaps.exe)
         # fgetwc/getc consume injected console stdin ("AB"); without it the
@@ -525,6 +582,62 @@ run_suite() {
       from_table="$(extra_args_for "${ONLY_EXE}.exe")"
       [[ -n "$from_table" ]] && read -r -a args <<<"$from_table"
     fi
+    # The CreateProcess pair needs the same bottle the `all` sweep builds: the
+    # child at drive_c's root, because the spawn path is a compile-time
+    # `C:\child_proc.exe`. Without it the guest fails with ERROR_FILE_NOT_FOUND
+    # and the identity assertions never run.
+    # The Mojo handshake pair: the child half must sit at drive_c's root, the
+    # same staging the `all` sweep gives it.
+    if [[ "${ONLY_EXE}" == "mojo_pipe" || "${ONLY_EXE}" == "mojo_pipe_fs" ]]; then
+      local mojo_root mojo_child
+      mojo_child="mojo_child.exe"
+      [[ "${ONLY_EXE}" == "mojo_pipe_fs" ]] && mojo_child="mojo_child_fs.exe"
+      make -C "$ROOT/micro-exes" "out/${mojo_child%.exe}.exe" >/dev/null
+      mojo_root="$(mktemp -d)"
+      mkdir -p "$mojo_root/drive_c"
+      cp "$OUT/$mojo_child" "$mojo_root/drive_c/$mojo_child"
+      run_one "$target" --root "$mojo_root" "${args[@]+"${args[@]}"}"
+      local mojo_rc=$?
+      rm -rf "$mojo_root"
+      return "$mojo_rc"
+    fi
+
+    if [[ "${ONLY_EXE}" == "xproc_dup_fs" ]]; then
+      local xproc_root
+      make -C "$ROOT/micro-exes" xproc_dup >/dev/null
+      xproc_root="$(mktemp -d)"
+      mkdir -p "$xproc_root/drive_c"
+      cp "$OUT/xproc_dup_child_fs.exe" "$xproc_root/drive_c/xproc_dup_child_fs.exe"
+      run_one "$target" --root "$xproc_root" "${args[@]+"${args[@]}"}"
+      local xproc_rc=$?
+      rm -rf "$xproc_root"
+      return "$xproc_rc"
+    fi
+
+    if [[ "${ONLY_EXE}" == "xproc_share_fs" ]]; then
+      local share_root
+      make -C "$ROOT/micro-exes" xproc_share >/dev/null
+      share_root="$(mktemp -d)"
+      mkdir -p "$share_root/drive_c"
+      cp "$OUT/xproc_share_child_fs.exe" "$share_root/drive_c/xproc_share_child_fs.exe"
+      run_one "$target" --root "$share_root" "${args[@]+"${args[@]}"}"
+      local share_rc=$?
+      rm -rf "$share_root"
+      return "$share_rc"
+    fi
+
+    if [[ "${ONLY_EXE}" == "spawn_child" || "${ONLY_EXE}" == "worker_spawn" ]]; then
+      make -C "$ROOT/micro-exes" child_proc >/dev/null
+      local spawn_root
+      spawn_root="$(mktemp -d)"
+      mkdir -p "$spawn_root/drive_c"
+      cp "$OUT/child_proc.exe" "$spawn_root/drive_c/child_proc.exe"
+      run_one "$target" --root "$spawn_root" "${args[@]+"${args[@]}"}"
+      local spawn_rc=$?
+      rm -rf "$spawn_root"
+      return "$spawn_rc"
+    fi
+
     # Same --app-dir staging the `all` sweep gives dll_* (they load their
     # sibling *_funcs.dll by bare name).
     if [[ "${ONLY_EXE}" == dll_* ]]; then

@@ -757,10 +757,12 @@ fn test_heap_free_double_free_returns_false() {
         .alloc(64);
     assert_ne!(allocation, 0);
 
+    // `0x1` is the process heap's handle in this fixture, so the environment has
+    // to say so: `HeapFree` now dispatches on the handle it is given.
     write_regs(&mut engine, 0x1, 0, allocation, 0, 0);
     let heap_free_result = kernel32::handle_heap_free(&mut HandlerContext::new(
         &mut engine,
-        test_environment(),
+        test_environment_with_process_heap(),
         &mut state,
     ))
     .expect("HeapFree");
@@ -770,7 +772,7 @@ fn test_heap_free_double_free_returns_false() {
     write_regs(&mut engine, 0x1, 0, allocation, 0, 0);
     let heap_free_result = kernel32::handle_heap_free(&mut HandlerContext::new(
         &mut engine,
-        test_environment(),
+        test_environment_with_process_heap(),
         &mut state,
     ))
     .expect("HeapFree double");
@@ -778,7 +780,9 @@ fn test_heap_free_double_free_returns_false() {
         heap_free_result.return_value, 0,
         "double free must return FALSE"
     );
-    assert_eq!(state.process.last_error, 6, "ERROR_INVALID_HANDLE");
+    // Windows reports a double free, an unknown block and a free into the wrong
+    // heap the same way: FALSE with ERROR_INVALID_PARAMETER.
+    assert_eq!(state.process.last_error, 87, "ERROR_INVALID_PARAMETER");
 }
 
 // ── Kernel32: new mock-data-free handlers ─────────────────────────
@@ -2121,7 +2125,8 @@ fn open_process_resolves_pid_map_pseudohandle_and_unknown() {
     let pid = 0x2000_u32;
     let (handle, _) = state.kernel.sync.register_process(pid);
 
-    // OpenProcess on a child's pid returns the same handle value.
+    // OpenProcess on a child's pid returns a handle of the OPENER's own to the
+    // same process object: closing it must not destroy the creator's handle.
     write_regs(&mut engine, 0x1f0fff, 0, u64::from(pid), 0, STACK_TOP);
     kernel32::handle_open_process(&mut HandlerContext::new(
         &mut engine,
@@ -2129,7 +2134,17 @@ fn open_process_resolves_pid_map_pseudohandle_and_unknown() {
         &mut state,
     ))
     .expect("open process known pid");
-    assert_eq!(engine.read_rax().expect("rax"), handle);
+    let opened = engine.read_rax().expect("rax");
+    assert_ne!(opened, handle, "the opener gets its own handle value");
+    assert_eq!(
+        state.kernel.sync.process_by_handle(opened).map(|p| p.pid),
+        Some(pid),
+        "the opened handle names the same child process"
+    );
+    assert!(
+        state.kernel.sync.process_by_handle(handle).is_some(),
+        "the creator's handle survives the open"
+    );
 
     // Unknown pid → NULL + ERROR_INVALID_PARAMETER (87).
     write_regs(&mut engine, 0x1f0fff, 0, u64::from(pid + 1), 0, STACK_TOP);

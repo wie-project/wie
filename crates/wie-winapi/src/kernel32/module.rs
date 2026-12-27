@@ -99,8 +99,18 @@ pub(crate) fn resolve_loaded_module_handle(
         "gdi32.dll" => FAKE_GDI32_MODULE,
         "advapi32.dll" => FAKE_ADVAPI32_MODULE,
         "winmm.dll" => FAKE_WINMM_MODULE,
-        // Not pre-loaded: GetModuleHandle must return NULL (LoadLibrary is separate).
-        _ => 0,
+        _ => {
+            // A host-served DLL the guest has LOADED: it has no image, so it is
+            // not in `loaded_modules`, and the load count above is the only
+            // record that this process has the module. Not pre-loaded modules
+            // stay absent, because `GetModuleHandle` answers a module only
+            // after `LoadLibrary` put it there.
+            let handle = builtin_fake_handle_for_name(name).unwrap_or(0);
+            if handle == 0 || state.module_state.lifecycle.builtin_load_count(handle) == 0 {
+                return 0;
+            }
+            handle
+        }
     }
 }
 /// Fake module handles for `BuiltinOnly` host DLLs loaded via `LoadLibrary`.
@@ -141,6 +151,19 @@ const BUILTIN_FAKE_HANDLES: &[(&str, u64)] = &[
     ("odbc32.dll", 0x6102_0000),
     ("opengl32.dll", 0x6102_1000),
     ("d3d9.dll", 0x6102_2000),
+    // The D3D10/11/12 and D2D runtimes are host-served like `d3d9.dll`, but a
+    // guest usually reaches them by name rather than through its own import
+    // table: ANGLE tests a runtime by loading `d3d11.dll` and resolving
+    // `D3D11CreateDevice`. These names are `BuiltinOnly`, so a missing row
+    // answers `ERROR_MOD_NOT_FOUND` without ever probing the disk — and
+    // `d3d11.dll` was missing, which made every `eglInitialize` fail.
+    ("d3d11.dll", 0x6103_F000),
+    ("d3d10.dll", 0x6104_0000),
+    ("d3d10_1.dll", 0x6104_1000),
+    ("d3d10core.dll", 0x6104_2000),
+    ("d3d12.dll", 0x6104_3000),
+    ("d3d12core.dll", 0x6104_4000),
+    ("d2d1.dll", 0x6104_5000),
     ("ctapi32.dll", 0x6102_3000),
     ("dxcore.dll", 0x6102_4000),
     ("msv1_0.dll", 0x6102_5000),
@@ -266,15 +289,18 @@ pub(crate) fn resolve_or_load_dll(
     // 2. For host-pinned (`BuiltinOnly` / `BuiltinThenNative`) DLLs, check
     // fake/well-known modules before probing disk.
     if !policy.prefers_native() {
+        let builtin = builtin_fake_handle_for_name(name).unwrap_or(0);
         let fake_handle = crate::kernel32::load_stages::timed_fake(|| {
             let h = resolve_loaded_module_handle(name, environment.image_base, state);
-            if h != 0 {
-                h
-            } else {
-                builtin_fake_handle_for_name(name).unwrap_or(0)
-            }
+            if h != 0 { h } else { builtin }
         });
         if fake_handle != 0 {
+            // A host-served builtin has no image, so `loaded_modules` cannot
+            // record that this process now holds it — the load count is that
+            // record, and `GetModuleHandle` reads it back.
+            if fake_handle == builtin {
+                state.module_state.lifecycle.note_builtin_load(builtin);
+            }
             return fake_handle;
         }
         if matches!(policy, crate::dispatch_table::DllLoadPolicy::BuiltinOnly) {
@@ -878,6 +904,14 @@ fn load_library_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHan
     };
     let mut mains = Vec::new();
     let return_value = resolve_or_load_dll(&library_name, engine, environment, state, &mut mains);
+    tracing::debug!(
+        target: "wie_modules",
+        library = %library_name,
+        flags = format_args!("0x{flags:#x}"),
+        handle = format_args!("0x{return_value:#x}"),
+        ok = return_value != 0,
+        "LoadLibraryEx"
+    );
     // A module mapped for its data or without its references runs no code.
     const NO_ENTRY_FLAGS: u64 = 0x0000_0001 | 0x0000_0002 | 0x0000_0020 | 0x0000_0040;
     if flags & NO_ENTRY_FLAGS != 0 {
@@ -1261,7 +1295,7 @@ pub(crate) fn get_module_handle_ex(
 /// Handles `KERNEL32.dll!GetProcessId`.
 ///
 /// Returns the pid of the process object; the `(HANDLE)-1` pseudohandle maps
-/// to the current (fake) process id.
+/// to this session's own pid, the same value `GetCurrentProcessId` reports.
 pub fn handle_get_process_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -1269,7 +1303,8 @@ pub fn handle_get_process_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         .read_rcx()
         .context("failed to read RCX for GetProcessId")?;
     if handle == u64::MAX {
-        return ctx.finish(super::FAKE_CURRENT_PROCESS_ID);
+        let pid = state.process.process_id;
+        return ctx.finish(u64::from(pid));
     }
     let pid = match state.kernel.sync.object(handle) {
         Some(crate::KernelObject::Process(p)) => u64::from(p.pid),
@@ -1717,10 +1752,14 @@ pub fn handle_k32_enum_process_modules(
     ctx.finish(value)
 }
 
-/// Handles `KERNEL32.dll!K32EnumProcesses` — one PID, the current process.
+/// Handles `KERNEL32.dll!K32EnumProcesses` — this process, its parent, and its
+/// live children.
 ///
-/// WIE runs a single guest process; a caller that sized its array for exactly
-/// one PID (the documented probe: `cb` of one `DWORD`) gets it.
+/// The documented contract is a `DWORD` array plus `lpcbNeeded`, so the count is
+/// what varies: a guest that sized its array for one PID still gets it (the
+/// probe below is the plainest case), and a parent that enumerates to find the
+/// children it launched sees their pids instead of only its own. A finished
+/// child drops back out, as it does on Windows.
 pub fn handle_k32_enum_processes(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let value = {
         let engine = &mut *ctx.engine;
@@ -1729,22 +1768,32 @@ pub fn handle_k32_enum_processes(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         let cb = engine.read_rdx()? & 0xffff_ffff;
         let needed_va = engine.read_r8()?;
 
-        /// One `DWORD` of PIDs: the current process alone.
-        const NEEDED: u32 = 4;
+        let mut pids = vec![state.process.process_id];
+        if state.process.parent_process_id != 0 {
+            pids.push(state.process.parent_process_id);
+        }
+        pids.extend(state.kernel.sync.live_child_pids());
+        pids.sort_unstable();
+        pids.dedup();
+        let needed = u32::try_from(pids.len())
+            .unwrap_or(u32::MAX)
+            .saturating_mul(4);
         if needed_va != 0 {
             // `lpcbNeeded` is an `LPDWORD` here too; see
             // [`write_module_handle_list`] for what an eight-byte store costs.
-            write_guest_u32(engine, needed_va, NEEDED)?;
+            write_guest_u32(engine, needed_va, needed)?;
         }
-        if cb < u64::from(NEEDED) {
+        if cb < u64::from(needed) {
             state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
             return ctx.finish(0);
         }
         if processes_va != 0 {
-            let pid = u32::try_from(super::FAKE_CURRENT_PROCESS_ID & 0xffff_ffff).unwrap_or(0);
-            engine
-                .mem_write(processes_va, &pid.to_le_bytes())
-                .context("failed to write the process id list")?;
+            for (index, pid) in pids.iter().enumerate() {
+                let offset = u64::try_from(index).unwrap_or(0).saturating_mul(4);
+                engine
+                    .mem_write(processes_va.saturating_add(offset), &pid.to_le_bytes())
+                    .context("failed to write the process id list")?;
+            }
         }
         state.process.last_error = 0;
         1
@@ -2347,10 +2396,88 @@ mod tests {
         assert_eq!(result.return_value, 1);
         assert_eq!(
             read_u32_guest(&mut engine, BUFFER_VA, 0),
-            u32::try_from(crate::kernel32::FAKE_CURRENT_PROCESS_ID).expect("pid fits u32")
+            wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID
         );
         assert_eq!(read_u32_guest(&mut engine, BUFFER_VA, 8), 4);
         assert_eq!(state.process.last_error, 0);
+    }
+
+    /// A child is enumerated while the parent holds a handle to it, and drops
+    /// out when the last handle closes.
+    ///
+    /// The parent finds the helpers it launched by pid, so a child that is
+    /// missing from the list (or one that never leaves it) breaks the parent's
+    /// bookkeeping rather than its own. A reaped child is still listed — Windows
+    /// keeps the process object alive until its last handle closes — which is
+    /// what makes `K32EnumProcesses` answerable while a child is exiting.
+    #[test]
+    fn k32_enum_processes_lists_live_children() {
+        const CHILD_PID: u32 = 0x1235;
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let (_, child) = state.kernel.sync.register_process(CHILD_PID);
+
+        // Room for two DWORDs at BUFFER_VA, cbNeeded at BUFFER_VA + 8.
+        write_regs(&mut engine, BUFFER_VA, 8, BUFFER_VA + 8, 0);
+        let result = crate::kernel32::handle_k32_enum_processes(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("K32EnumProcesses");
+        assert_eq!(result.return_value, 1);
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA + 8, 0),
+            8,
+            "cbNeeded: this process and its child"
+        );
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA, 0),
+            wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID
+        );
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA, 4),
+            CHILD_PID,
+            "the child's pid must be in the list"
+        );
+
+        // A reaped child stays listed while its handle is open...
+        child.finish(0);
+        write_regs(&mut engine, BUFFER_VA, 8, BUFFER_VA + 8, 0);
+        let result = crate::kernel32::handle_k32_enum_processes(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("K32EnumProcesses");
+        assert_eq!(result.return_value, 1);
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA + 8, 0),
+            8,
+            "a reaped child is still reachable through its open handle"
+        );
+
+        // ...and disappears with its last handle.
+        let handle = state
+            .kernel
+            .sync
+            .pid_to_handle(CHILD_PID)
+            .expect("child handle");
+        assert!(state.kernel.sync.remove_object(handle));
+        assert_eq!(state.kernel.sync.pid_to_handle(CHILD_PID), None);
+        write_regs(&mut engine, BUFFER_VA, 8, BUFFER_VA + 8, 0);
+        let result = crate::kernel32::handle_k32_enum_processes(&mut crate::HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("K32EnumProcesses");
+        assert_eq!(result.return_value, 1);
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA + 8, 0),
+            4,
+            "closing the last handle takes the pid with it"
+        );
     }
 
     /// `lpcbNeeded` is an `LPDWORD`, so the handler must store four bytes and
@@ -2391,6 +2518,84 @@ mod tests {
             "the four bytes after cbNeeded are the caller's, not ours"
         );
         assert_eq!(state.process.last_error, 122, "ERROR_INSUFFICIENT_BUFFER");
+    }
+
+    /// A host-served DLL the guest loaded by name is a module of the process:
+    /// `GetModuleHandle` answers the handle `LoadLibrary` handed out, and stops
+    /// answering it once `FreeLibrary` has given every reference back.
+    ///
+    /// This is how Chromium's GPU process reaches `dxgi.dll`: ANGLE loads it,
+    /// and `InitializeDirectComposition` (`ui/gl/direct_composition_support.cc`)
+    /// asks for it with `GetModuleHandle` and reads NULL as "this Windows
+    /// predates DXGI" — the skip costs the window its DirectComposition surface.
+    #[test]
+    fn get_module_handle_answers_a_builtin_the_guest_loaded() {
+        const NAME_VA: u64 = 0x1000;
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let dxgi = super::builtin_fake_handle_for_name("dxgi.dll").expect("dxgi is host-served");
+        let name: Vec<u8> = "dxgi.dll"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .chain([0, 0])
+            .collect();
+        engine.mem_write(NAME_VA, &name).expect("write the name");
+
+        let mut get = |engine: &mut IcedCpu, state: &mut crate::WinApiState| {
+            engine.write_rcx(NAME_VA).ok();
+            crate::kernel32::handle_get_module_handle_w(&mut crate::HandlerContext::new(
+                engine,
+                test_environment(),
+                state,
+            ))
+            .expect("GetModuleHandleW")
+            .return_value
+        };
+
+        // Not loaded yet: NULL, because the module is not in the process.
+        assert_eq!(get(&mut engine, &mut state), 0);
+        assert_eq!(state.process.last_error, 126, "ERROR_MOD_NOT_FOUND");
+
+        // `LoadLibraryExW("dxgi.dll", NULL, 0)` — the path ANGLE takes.
+        let mut mains = Vec::new();
+        let loaded = super::resolve_or_load_dll(
+            "dxgi.dll",
+            &mut engine,
+            test_environment(),
+            &mut state,
+            &mut mains,
+        );
+        assert_eq!(loaded, dxgi);
+        assert_eq!(get(&mut engine, &mut state), dxgi);
+        assert_eq!(state.process.last_error, 0);
+
+        // A second load needs a second free: Windows counts references.
+        let loaded_again = super::resolve_or_load_dll(
+            "dxgi.dll",
+            &mut engine,
+            test_environment(),
+            &mut state,
+            &mut mains,
+        );
+        assert_eq!(loaded_again, dxgi);
+        let free = |state: &mut crate::WinApiState, engine: &mut IcedCpu| {
+            engine.write_rcx(dxgi).ok();
+            crate::dll_lifecycle::free_library(
+                &mut crate::HandlerContext::new(engine, test_environment(), state),
+                dxgi,
+            )
+            .expect("FreeLibrary")
+            .return_value
+        };
+        let mut engine2 = test_engine();
+        assert_eq!(free(&mut state, &mut engine2), 1);
+        assert_eq!(
+            get(&mut engine, &mut state),
+            dxgi,
+            "one reference is still outstanding"
+        );
+        assert_eq!(free(&mut state, &mut engine2), 1);
+        assert_eq!(get(&mut engine, &mut state), 0, "every reference is gone");
     }
 
     #[test]

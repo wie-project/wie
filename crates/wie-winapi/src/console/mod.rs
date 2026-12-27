@@ -591,6 +591,11 @@ pub fn take_ctrlc_for_profile_stop() -> bool {
     host_term::take_ctrlc_for_profile_stop()
 }
 
+/// Whether a profiling Ctrl+C or host stop is pending; does not consume it.
+pub fn session_stop_pending() -> bool {
+    host_term::session_stop_pending()
+}
+
 #[cfg(test)]
 #[allow(clippy::panic, clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {

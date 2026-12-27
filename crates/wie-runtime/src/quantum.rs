@@ -546,6 +546,33 @@ pub(crate) fn dispatch_worker_policy(
                     },
                 ));
             }
+            if let Some(WinApiControlSignal::CrossProcessDuplicateRequested {
+                source_pid,
+                source_handle,
+                target_pid,
+                desired_access,
+                inherit,
+                close_source,
+            }) = e.downcast_ref()
+            {
+                // A worker thread doing the same cross-session duplication the
+                // pump arm handles: hand the guard back so `session/xproc.rs`
+                // can drop it, then take each session's lock on its own.
+                let caller_tid = winapi_state.active_tid();
+                return Ok(crate::session::xproc::complete_duplicate(
+                    core,
+                    guard,
+                    caller_tid,
+                    crate::session::xproc::CrossDuplicate {
+                        source_pid: *source_pid,
+                        source_handle: *source_handle,
+                        target_pid: *target_pid,
+                        desired_access: *desired_access,
+                        inherit: *inherit,
+                        close_source: *close_source,
+                    },
+                ));
+            }
             tracing::warn!(
                 tid = format_args!("{:#x}", winapi_state.active_tid()),
                 library = %resolved.library,
@@ -618,13 +645,17 @@ impl<'a> QuantumCore<'a> {
         &self.config.soft_apis
     }
 
-    /// Guest TID of this session's primary thread.
-    ///
-    /// A child session's primary thread carries the same constant, so the
-    /// child-spawn body reports it as the child's `dwThreadId` from either the
-    /// primary pump or a worker.
-    pub(crate) fn primary_tid(&self) -> u32 {
-        self.config.primary_tid.0
+    /// The shared `WinApiState` mutex, cloneable so a control-signal policy can
+    /// re-acquire it after dropping the guard it was handed (cross-session
+    /// work: see `session/xproc.rs`).
+    pub(crate) fn winapi_arc(&self) -> Arc<Mutex<WinApiState>> {
+        Arc::clone(self.winapi)
+    }
+
+    /// The lock-wait accumulators, for an acquisition made outside
+    /// [`Self::with_locked`] on the same diagnostics path.
+    pub(crate) fn lock_wait_stats(&self) -> &LockWaitStats {
+        self.lock_wait_stats
     }
 
     /// Run `f` with the engine and the WinAPI lock held. The lock is released
@@ -1856,9 +1887,14 @@ mod tests {
             current_directory: r"C:\".to_owned(),
             command_line: "quantum-test.exe".to_owned(),
         };
-        let winapi_state =
-            crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-                .expect("winapi state");
+        let winapi_state = crate::memory::default_winapi_state(
+            &DEFAULT_LAYOUT,
+            Arc::new(Vec::new()),
+            &process,
+            wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+            0,
+        )
+        .expect("winapi state");
         let heap = winapi_state.heap_arc();
         let config = ProcessConfig {
             soft_apis: SoftApiTable::default(),
@@ -1875,6 +1911,7 @@ mod tests {
             stop_bitmap: Arc::<[u8]>::from(Vec::<u8>::new()),
             stop_signal: winapi_state.stop_signal(),
             primary_tid: GuestTid(wie_winapi::port::PRIMARY_THREAD_ID),
+            process_id: wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
             static_dll_mains: Vec::new(),
         };
         (

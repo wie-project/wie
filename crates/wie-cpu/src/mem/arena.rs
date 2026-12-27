@@ -1097,7 +1097,8 @@ mod tests {
     /// page was never faulted in.
     fn resident_pages(set: &ArenaSet, va: u64, size: usize) -> Vec<bool> {
         let base = set.arena_host_base_for_va(va).expect("arena host base");
-        let ptr = std::ptr::with_exposed_provenance::<u8>(usize::try_from(base).expect("host base"));
+        let ptr =
+            std::ptr::with_exposed_provenance::<u8>(usize::try_from(base).expect("host base"));
         let ps = usize::try_from(test_host_page_size()).expect("ps");
         let mut vec = vec![0_u8; size / ps];
         #[allow(clippy::as_conversions)]
@@ -1135,7 +1136,11 @@ mod tests {
         let tail = addr + u64::try_from(3 * ps).expect("offset");
         set.write(tail, &[0xCD; 8]).expect("dirty tail");
         let before = resident_pages(&set, addr, size);
-        assert_eq!(before, [true, false, false, true], "only the two written pages are in core");
+        assert_eq!(
+            before,
+            [true, false, false, true],
+            "only the two written pages are in core"
+        );
 
         set.zero_run(addr, end);
 
@@ -1165,7 +1170,8 @@ mod tests {
         let size = 2 * ps;
         let (addr, end) = check_map_args(0x90_0000, size).expect("args");
         set.map_range(addr, end, size, 7).expect("map");
-        set.write(addr, &vec![0xAB; size]).expect("dirty both pages");
+        set.write(addr, &vec![0xAB; size])
+            .expect("dirty both pages");
 
         // Deliberately NOT host-page aligned at either end.
         let start = addr + 0x123;

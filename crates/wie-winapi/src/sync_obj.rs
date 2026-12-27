@@ -21,10 +21,20 @@ pub const STILL_ACTIVE: u32 = 259;
 
 /// First guest pid handed to a child spawned by `CreateProcessW/A`.
 ///
-/// The parent's own `GetCurrentProcessId` returns the fixed
-/// `FAKE_CURRENT_PROCESS_ID` (0x1234, kernel32/mod.rs); children get
-/// monotonic ids strictly after it so `OpenProcess` lookups never collide.
-const FIRST_CHILD_PID: u32 = 0x1235;
+/// The root session's own `GetCurrentProcessId` reports
+/// `ROOT_GUEST_PROCESS_ID` (0x1234); children get monotonic ids strictly above
+/// it so `OpenProcess` lookups never collide.
+pub(crate) const FIRST_CHILD_PID: u32 = 0x1235;
+
+/// Next pid for a spawned child — PROCESS-GLOBAL, not per session.
+///
+/// A session's `SyncState` only maps *its own* children (`pid_to_handle`), but
+/// the pid namespace is the whole run's: a grandchild spawned by a child session
+/// must not reuse a pid its grandparent handed out, because the guest carries
+/// pids across process boundaries (Chromium's mojo channel names, shared-memory
+/// names, `OpenProcess(pid)` against a sibling). One counter for the process
+/// keeps every pid in a run distinct.
+static NEXT_CHILD_PID: AtomicU32 = AtomicU32::new(FIRST_CHILD_PID);
 
 // ── Directory change notifications (FindFirstChangeNotification* / ReadDirectoryChangesW) ──
 
@@ -92,8 +102,12 @@ pub struct SyncState {
     pub cv_waiters: HashMap<u64, Arc<CvWaitQueue>>,
     /// Per-thread pending condition-variable re-entry state (keyed by TID).
     pub cv_pending: HashMap<u32, PendingCvWait>,
-    /// Monotonic stack slot for worker stacks.
-    pub(crate) next_stack_slot: u32,
+    /// Guest-VA allocator for worker stacks (first-fit, coalescing; see
+    /// [`crate::kernel32::stack_alloc`]).
+    ///
+    /// Holds the window's free runs and the image's `SizeOfStackReserve`, which
+    /// is what a `CreateThread` that asks for 0 bytes gets.
+    pub stacks: crate::kernel32::stack_alloc::StackArena,
     /// Threads waiting to be spawned by the session after `CreateThread`.
     pub pending_spawns: Vec<PendingSpawn>,
     /// `CREATE_SUSPENDED` threads awaiting `ResumeThread` (keyed by handle).
@@ -134,8 +148,6 @@ pub struct SyncState {
     /// spawned via `CreateProcessW/A`; the parent's own fixed pid is not
     /// registered). `OpenProcess` resolves through this.
     pub process_by_pid: HashMap<u32, u64>,
-    /// Next guest pid for a spawned child (see [`FIRST_CHILD_PID`]).
-    pub(crate) next_child_pid: u32,
     /// Per-thread wake inboxes (Painpoint 1): guest TID → parked thread's
     /// channel. Producers (`PostMessage`, `SetTimer`, teardown) send
     /// [`Wake`] tokens; park sites block on their inbox instead of sleeping
@@ -179,7 +191,7 @@ impl SyncState {
             cs_waiters: SrwWaitersHandle::default(),
             cv_waiters: HashMap::new(),
             cv_pending: HashMap::new(),
-            next_stack_slot: 1,
+            stacks: crate::kernel32::stack_alloc::StackArena::default(),
             pending_spawns: Vec::new(),
             suspended_spawns: HashMap::new(),
             multi_wait: HashMap::new(),
@@ -192,7 +204,6 @@ impl SyncState {
             function_tables: HashMap::new(),
             dynamic_function_tables: HashMap::new(),
             process_by_pid: HashMap::new(),
-            next_child_pid: FIRST_CHILD_PID,
             wake_hub: crate::wake::WakeHub::default(),
         }
     }
@@ -362,6 +373,27 @@ impl SyncState {
         (handle_u64, object)
     }
 
+    /// Insert an EXISTING process object under a fresh handle here.
+    ///
+    /// The cross-process `DuplicateHandle` case: two sessions name one process
+    /// object through two handles, so a `WaitForSingleObject` in either sees
+    /// the same termination. Distinct from [`Self::register_process`], which
+    /// builds a new object for a pid this session spawned.
+    pub fn register_process_object(&mut self, object: Arc<ProcessObject>) -> u64 {
+        let handle = self.alloc_handle();
+        self.process_by_pid.insert(object.pid, handle.as_u64());
+        self.objects.insert(handle, KernelObject::Process(object));
+        handle.as_u64()
+    }
+
+    /// Insert an EXISTING thread object under a fresh handle here (the
+    /// cross-process `DuplicateHandle` case for a thread handle).
+    pub fn register_thread_object(&mut self, object: Arc<ThreadObject>) -> u64 {
+        let handle = self.alloc_handle();
+        self.objects.insert(handle, KernelObject::Thread(object));
+        handle.as_u64()
+    }
+
     /// Register a detached thread object with NO guest CPU-context slot.
     ///
     /// Used for a spawned child's primary-thread handle: the child runs in
@@ -426,16 +458,62 @@ impl SyncState {
         self.process_by_pid.get(&pid).copied()
     }
 
-    /// Next guest pid for a spawned child (monotonic, wraps past `u32::MAX`
-    /// to the first child pid again — an emulator-only simplification).
-    pub fn alloc_child_pid(&mut self) -> u32 {
-        let pid = self.next_child_pid;
-        self.next_child_pid = if self.next_child_pid == u32::MAX {
-            FIRST_CHILD_PID
-        } else {
-            self.next_child_pid.saturating_add(1)
+    /// Open a SECOND handle to the child process `pid` (`OpenProcess`).
+    ///
+    /// Distinct from [`Self::pid_to_handle`], which names the creator's handle:
+    /// Windows gives every opener its own handle to the same process object, so
+    /// the opener's `CloseHandle` leaves the creator's handle (and the exit code
+    /// it can still read, and the pid) intact. Returning the creator's value
+    /// instead made one close destroy the other side's handle.
+    pub fn open_process(&mut self, pid: u32) -> Option<u64> {
+        let existing = self.pid_to_handle(pid)?;
+        let object = match self.objects.get(&KernelHandle::from(existing))? {
+            KernelObject::Process(process) => Arc::clone(process),
+            KernelObject::Thread(_)
+            | KernelObject::Event(_)
+            | KernelObject::Semaphore(_)
+            | KernelObject::FileMapping(_)
+            | KernelObject::DirectoryWatch(_) => return None,
         };
-        pid
+        let handle = self.alloc_handle();
+        self.objects.insert(handle, KernelObject::Process(object));
+        Some(handle.as_u64())
+    }
+
+    /// Next guest pid for a spawned child (monotonic, from the run-wide
+    /// counter; wraps past `u32::MAX` to the first child pid again — an
+    /// emulator-only simplification).
+    ///
+    /// Taken from [`NEXT_CHILD_PID`] rather than a per-session counter because a
+    /// pid outlives the session that minted it: `OpenProcess`, `GetProcessId`
+    /// and the guest's own IPC names compare pids minted by different sessions.
+    pub fn alloc_child_pid(&mut self) -> u32 {
+        NEXT_CHILD_PID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Pids of the children this process can still reach, in pid order.
+    ///
+    /// `/proc`-style enumeration (`K32EnumProcesses`, and the pid list a guest
+    /// uses to find its own helpers) must see the children a parent spawned.
+    /// Windows' lifetime rule, which this follows: a process stays enumerable
+    /// while any handle to it is open — a reaped child whose exit code the parent
+    /// has already read is still in the list — and disappears with its last
+    /// handle ([`Self::remove_object`] forgets the pid mapping).
+    #[must_use]
+    pub fn live_child_pids(&self) -> Vec<u32> {
+        let mut pids: Vec<u32> = self
+            .process_by_pid
+            .iter()
+            .filter(|(_, handle)| {
+                matches!(
+                    self.objects.get(&KernelHandle::from(**handle)),
+                    Some(KernelObject::Process(_))
+                )
+            })
+            .map(|(pid, _)| *pid)
+            .collect();
+        pids.sort_unstable();
+        pids
     }
 
     /// Look up any waitable object.
@@ -589,7 +667,24 @@ impl SyncState {
 
     /// Drop the kernel object at `handle` without signalling it.
     pub fn remove_object(&mut self, handle: u64) -> bool {
-        self.objects.remove(&KernelHandle::from(handle)).is_some()
+        match self.objects.remove(&KernelHandle::from(handle)) {
+            Some(KernelObject::Process(process)) => {
+                // The pid leaves the namespace with its LAST handle, not its
+                // first: `OpenProcess` hands out an independent handle to the
+                // same process, so an opener's `CloseHandle` must not take the
+                // creator's handle (or the pid) with it.
+                let still_open = self
+                    .objects
+                    .values()
+                    .any(|object| matches!(object, KernelObject::Process(other) if other.pid == process.pid));
+                if !still_open {
+                    self.process_by_pid.remove(&process.pid);
+                }
+                true
+            }
+            Some(_) => true,
+            None => false,
+        }
     }
 
     /// Finish the guest thread object whose TID is `tid` (if registered).
@@ -601,6 +696,22 @@ impl SyncState {
                 thread.finish(code);
             }
         }
+    }
+
+    /// Guest threads that have not finished yet.
+    ///
+    /// The `CreateThread` cap is about *live* threads, and this is the only
+    /// count that means that: the thread-body table
+    /// ([`crate::thread::ThreadState`]) is never pruned, so a process that
+    /// creates and joins threads in a loop — a Chromium thread pool — would
+    /// otherwise trip the cap on the sixty-fifth thread it ever created and
+    /// never recover.
+    #[must_use]
+    pub fn live_thread_count(&self) -> usize {
+        self.objects
+            .values()
+            .filter(|object| matches!(object, KernelObject::Thread(t) if !t.is_finished()))
+            .count()
     }
 
     /// Take the spawns queued by `CreateThread` since the last call.
@@ -646,10 +757,15 @@ pub struct PendingSpawn {
     pub start_address: u64,
     /// Parameter in RCX.
     pub parameter: u64,
-    /// Guest stack base (mapped).
+    /// Guest stack base (mapped) — the low end of the committed stack, i.e.
+    /// the thread's `NT_TIB.StackLimit`.
     pub stack_base: u64,
-    /// Guest stack size in bytes.
+    /// Guest stack size in bytes (committed, guard gap excluded).
     pub stack_size: usize,
+    /// The span this stack came from, so whoever finishes the thread can hand
+    /// it back to [`crate::kernel32::stack_alloc::StackArena`]. `None` for a
+    /// stack the session did not allocate.
+    pub stack: Option<crate::kernel32::stack_alloc::StackAllocation>,
 }
 
 /// Kernel object stored in the handle table.
@@ -1738,12 +1854,8 @@ pub(crate) fn srw_try_acquire_shared(
                 SharedStep::Held => return true,
                 SharedStep::Blocked => return false,
                 SharedStep::Write(next) => {
-                    match atom.compare_exchange(
-                        current,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
+                    match atom.compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire)
+                    {
                         Ok(_) => return true,
                         // A peer moved the word: re-classify what it became
                         // instead of writing over it (a reader count that
@@ -2465,6 +2577,53 @@ mod directory_watch_tests {
             waiter.join().expect("waiter thread"),
             "finish wakes a parked waiter"
         );
+    }
+
+    #[test]
+    fn live_child_pids_lists_registered_children() {
+        let mut sync = SyncState::new();
+        assert!(sync.live_child_pids().is_empty());
+        let (handle, child) = sync.register_process(0x1235);
+        assert_eq!(sync.live_child_pids(), vec![0x1235]);
+        // Windows keeps a process enumerable until its last handle closes, so a
+        // reaped child stays listed while the parent still holds the handle...
+        child.finish(0);
+        assert_eq!(sync.live_child_pids(), vec![0x1235]);
+        // ...and leaves the pid namespace with that handle.
+        assert!(sync.remove_object(handle));
+        assert!(sync.live_child_pids().is_empty());
+        assert_eq!(sync.pid_to_handle(0x1235), None);
+    }
+
+    /// `OpenProcess` gives the opener its OWN handle to the child.
+    ///
+    /// Returning the creator's value instead made one `CloseHandle` destroy the
+    /// other side's handle, exit code and pid mapping — and a parent that opens
+    /// a child by pid (Chromium's `base::Process`) then loses the handle it was
+    /// waiting on.
+    #[test]
+    fn open_process_hands_out_an_independent_handle() {
+        let mut sync = SyncState::new();
+        let (creator_handle, child) = sync.register_process(0x1235);
+
+        let opener = sync.open_process(0x1235).expect("child is openable by pid");
+        assert_ne!(opener, creator_handle, "the opener gets its own handle");
+        assert_eq!(
+            sync.process_by_handle(opener).map(|p| p.pid),
+            Some(0x1235),
+            "the new handle names the same process"
+        );
+
+        // The opener's close leaves the creator's handle and the pid alone.
+        assert!(sync.remove_object(opener));
+        assert!(sync.process_by_handle(creator_handle).is_some());
+        assert_eq!(sync.pid_to_handle(0x1235), Some(creator_handle));
+
+        // The creator's close takes the pid with it.
+        assert!(sync.remove_object(creator_handle));
+        assert_eq!(sync.pid_to_handle(0x1235), None);
+        assert_eq!(sync.open_process(0x1235), None);
+        child.finish(0);
     }
 
     #[test]

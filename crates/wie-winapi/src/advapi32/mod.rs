@@ -19,6 +19,8 @@ const ERROR_NOT_ENOUGH_MEMORY: u64 = 8;
 const ERROR_FILE_NOT_FOUND: u64 = 2;
 const ERROR_INVALID_HANDLE: u64 = 6;
 const ERROR_INVALID_PARAMETER: u64 = 87;
+/// Win32 `ERROR_ALREADY_EXISTS` — the target key of a rename is taken.
+const ERROR_ALREADY_EXISTS: u64 = 183;
 const ERROR_MORE_DATA: u64 = 234;
 const ERROR_NO_MORE_ITEMS: u64 = 259;
 /// Win32 `ERROR_INSUFFICIENT_BUFFER` — the caller's buffer was too small.
@@ -206,6 +208,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "gettokeninformation",
     "cryptacquirecontexta",
     "cryptacquirecontextw",
+    "cryptcontextaddref",
     "cryptcreatehash",
     "cryptderivekey",
     "cryptdestroyhash",
@@ -328,6 +331,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "cryptsignhashw",
     // Registry calls whose answer is a constant.
     "regdeletekeyexw",
+    "regrenamekey",
     "regdisablepredefinedcache",
     "regnotifychangekeyvalue",
 ];
@@ -400,6 +404,7 @@ pub fn dispatch_advapi32_extra(
         // beside the registry ones in `crypt.rs`.
         "cryptacquirecontexta" => Ok(Some(crypt::handle_crypt_acquire_context_a(ctx)?)),
         "cryptacquirecontextw" => Ok(Some(crypt::handle_crypt_acquire_context_w(ctx)?)),
+        "cryptcontextaddref" => Ok(Some(crypt::handle_crypt_context_add_ref(ctx)?)),
         "cryptenumprovidersa" => Ok(Some(crypt::handle_crypt_enum_providers(ctx, false)?)),
         "cryptenumprovidersw" => Ok(Some(crypt::handle_crypt_enum_providers(ctx, true)?)),
         "cryptenumprovidertypesa" => Ok(Some(crypt::handle_crypt_enum_provider_types(ctx, false)?)),
@@ -490,6 +495,7 @@ pub fn dispatch_advapi32_extra(
         "cryptsethashparam" => Ok(Some(crypt::handle_crypt_set_hash_param(ctx)?)),
         "cryptsignhashw" => Ok(Some(crypt::handle_crypt_sign_hash_w(ctx)?)),
         "regdeletekeyexw" => Ok(Some(handle_reg_delete_key_ex_w(ctx)?)),
+        "regrenamekey" => Ok(Some(handle_reg_rename_key(ctx)?)),
         "regdisablepredefinedcache" => Ok(Some(handle_reg_disable_predefined_cache(ctx)?)),
         "regnotifychangekeyvalue" => Ok(Some(handle_reg_notify_change_key_value(ctx)?)),
         _ => Ok(None),
@@ -2010,6 +2016,102 @@ fn delete_registry_key(
             ERROR_FILE_NOT_FOUND
         },
     )
+}
+
+/// Handles `ADVAPI32.dll!RegRenameKey`.
+///
+/// `LONG RegRenameKey(HKEY hKey, LPCWSTR lpSubKeyName, LPCWSTR lpNewKeyName)`:
+/// with `lpSubKeyName` NULL the key itself takes the new name, otherwise the
+/// *subkey* is renamed in place and `lpNewKeyName` is a single name — Windows
+/// rejects a backslash there with `ERROR_INVALID_PARAMETER`, because the new
+/// name may not move the key to another parent.
+///
+/// Open handles follow the rename: Windows keeps a handle to a renamed key
+/// valid, so every handle record whose path runs through the old name is
+/// re-pointed at the new one instead of resolving to a key that no longer
+/// exists.
+pub fn handle_reg_rename_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let key = engine.read_rcx().context("RegRenameKey RCX")?;
+    let subkey_va = engine.read_rdx().context("RegRenameKey RDX")?;
+    let new_name_va = engine.read_r8().context("RegRenameKey R8")?;
+    if new_name_va == 0 {
+        return return_status(engine, ERROR_INVALID_PARAMETER);
+    }
+    let new_name = crate::guest_string::read_arg_string(engine, new_name_va, true)?;
+    if new_name.is_empty() || new_name.contains('\\') {
+        return return_status(engine, ERROR_INVALID_PARAMETER);
+    }
+    let Some(key_path) = registry_key_full_path(ctx.state, key) else {
+        return return_status(engine, ERROR_INVALID_HANDLE);
+    };
+    // `from` is the key that moves; `parent_path` is the key it stays under,
+    // which the new name is appended to.
+    let (from, parent_path) = if subkey_va == 0 {
+        let Some((head, _)) = key_path.rsplit_once('\\') else {
+            return return_status(engine, ERROR_INVALID_PARAMETER);
+        };
+        (key_path.clone(), head.to_owned())
+    } else {
+        let subkey = crate::guest_string::read_arg_string(engine, subkey_va, true)?;
+        if subkey.is_empty() {
+            return return_status(engine, ERROR_INVALID_PARAMETER);
+        }
+        let full = if key_path.is_empty() {
+            subkey
+        } else {
+            format!("{key_path}\\{subkey}")
+        };
+        (full, key_path.clone())
+    };
+    let to = if parent_path.is_empty() {
+        new_name
+    } else {
+        format!("{parent_path}\\{new_name}")
+    };
+    let root = ctx.state.file_io.bottle_root.clone();
+    let store = ctx.state.registry();
+    store.ensure_loaded(root.as_deref());
+    if !store.has_key(&from) {
+        return return_status(engine, ERROR_FILE_NOT_FOUND);
+    }
+    if store.has_key(&to) {
+        return return_status(engine, ERROR_ALREADY_EXISTS);
+    }
+    if store.rename_key(&from, &to) && root.is_some() {
+        store.persist(root.as_deref());
+    }
+    // Re-point the open handle records. A record's path is built from its
+    // parent chain, so only the record whose own path *is* `from` needs the
+    // new name — every handle below it resolves through that record.
+    let renamed_handles: Vec<u64> = ctx
+        .state
+        .process
+        .registry_keys
+        .iter()
+        .filter(|record| {
+            registry_key_full_path(ctx.state, record.handle)
+                .is_some_and(|path| path.eq_ignore_ascii_case(&from))
+        })
+        .map(|record| record.handle)
+        .collect();
+    for record in &mut ctx.state.process.registry_keys {
+        if renamed_handles.contains(&record.handle) {
+            record.subkey = new_name_spelling(&to, &parent_path);
+        }
+    }
+    return_status(engine, ERROR_SUCCESS)
+}
+
+/// The last path component of `path` — the spelling an open handle record
+/// stores after its key was renamed.
+fn new_name_spelling(path: &str, parent: &str) -> String {
+    let offset = if parent.is_empty() {
+        0
+    } else {
+        parent.len().saturating_add(1)
+    };
+    path.get(offset..).unwrap_or(path).to_owned()
 }
 
 /// Handles `ADVAPI32.dll!RegDeleteKeyExW` — the `samDesired`/`Reserved` pair a

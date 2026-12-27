@@ -3797,6 +3797,7 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "anyhow",
+ "iced-x86",
  "tracing",
  "wie-cpu",
  "wie-pe",

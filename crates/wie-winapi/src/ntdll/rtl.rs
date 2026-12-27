@@ -401,12 +401,13 @@ fn parse_guid(text: &str) -> Option<[u8; 16]> {
 ///
 /// True for the current-process pseudohandle (`(HANDLE)-1`, what
 /// `GetCurrentProcess` returns) and for the emulated process id handed back to
-/// guests as a handle-shaped token.
+/// guests as a handle-shaped token — this session's pid, so a caller that kept
+/// `GetProcessId`'s answer still matches after a child process exists.
 pub(super) fn handle_rtl_is_current_process(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
-    let is_current = handle == u64::MAX || handle == super::FAKE_PROCESS_ID;
+    let is_current = handle == u64::MAX || handle == u64::from(ctx.state.process.process_id);
     ctx.finish(u64::from(is_current))
 }
 

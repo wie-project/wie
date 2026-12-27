@@ -732,7 +732,7 @@ pub fn handle_query_service_status_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
     write_service_status(engine, buffer_va, &status)?;
     // dwProcessId / dwServiceFlags follow the status body; the pid is the
     // session's own, since the service runs in it.
-    let pid = u32::try_from(crate::kernel32::FAKE_CURRENT_PROCESS_ID & 0xffff_ffff).unwrap_or(0);
+    let pid = ctx.state.process.process_id;
     write_guest_u32(engine, buffer_va.saturating_add(28), pid)?;
     write_guest_u32(engine, buffer_va.saturating_add(32), 0)?;
     if needed_va != 0 {
@@ -889,8 +889,7 @@ fn enum_services_status_ex(
             .map_err(|error| anyhow::anyhow!("failed to write ENUM_SERVICE_STATUS: {error}"))?;
         let status = ServiceStatus::from_record(&record);
         write_service_status(engine, row.saturating_add(16), &status)?;
-        let pid =
-            u32::try_from(crate::kernel32::FAKE_CURRENT_PROCESS_ID & 0xffff_ffff).unwrap_or(0);
+        let pid = state.process.process_id;
         write_guest_u32(engine, row.saturating_add(44), pid)?;
         write_guest_u32(engine, row.saturating_add(48), 0)?;
         offset = offset.saturating_add(u64::from(ENUM_ROW_SIZE));

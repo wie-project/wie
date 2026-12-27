@@ -456,13 +456,19 @@ impl super::RuntimeSession {
         // process exit) and is installed on every engine: take it before the
         // state moves behind its mutex.
         let stop_signal = winapi_state.stop_signal();
+        // The identity the state was built with, read back rather than
+        // recomputed: `active.tid` is this session's primary thread whatever
+        // `SessionOptions` said (a child's is offset into its own TID block), and
+        // a bound-TID read would answer for whichever thread ran last.
+        let primary_tid = GuestTid(winapi_state.kernel.threads.active.tid);
         let config = ProcessConfig {
             soft_apis,
             environment,
             layout,
             stop_bitmap,
             stop_signal,
-            primary_tid: GuestTid::PRIMARY,
+            primary_tid,
+            process_id: winapi_state.process.process_id,
             static_dll_mains,
         };
         let shared_winapi = Arc::new(Mutex::new(winapi_state));
@@ -891,6 +897,13 @@ impl super::RuntimeSession {
             .mem_map(layout.tls_blocks.base, layout.tls_blocks.size, data_rw)
             .context("failed to map static TLS block arena")?;
 
+        // Per-thread process-heap caches: one block per TEB slot, addressed
+        // through each thread's own TEB. The primary's is published here; a
+        // worker's right after its TEB is initialized.
+        engine
+            .mem_map(layout.heap_tcaches.base, layout.heap_tcaches.size, data_rw)
+            .context("failed to map per-thread heap cache region")?;
+
         let stack_limit = layout.stack.base;
 
         // Primary TEB: a whole `TEB_PAGE_SIZE` (two pages) at GS_BASE, since
@@ -907,13 +920,25 @@ impl super::RuntimeSession {
         // `0x7b0`, so nothing else fits between.
         let fake_peb_va = layout.peb.base;
         let fake_pp_va = layout.peb.base.wrapping_add(0x900);
+        // This session's guest identity: the pid the parent allocated for it
+        // (or the root's), and the TID block that pid owns. Written into the
+        // TEB here and into the WinAPI state below, so `GetCurrentProcessId`
+        // (the handler and the in-guest stub), `TEB.ClientId`,
+        // `PROCESS_BASIC_INFORMATION` and `GetProcessId` cannot disagree.
+        let process_id = options
+            .process_id
+            .unwrap_or(wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID);
+        let primary_thread_id = wie_winapi::port::session_primary_tid(process_id);
         let primary_teb = wie_cpu::PerThreadTeb::primary();
         let teb_init = wie_cpu::TebInit {
             stack_top,
             stack_limit,
+            // The primary's stack is the layout's own region: its allocation
+            // base is the region base, so `DeallocationStack == StackLimit`.
+            deallocation_stack: stack_limit,
             peb_va: fake_peb_va,
-            client_process_id: wie_cpu::guest_layout::FAKE_GUEST_PROCESS_ID,
-            client_thread_id: u64::from(wie_winapi::port::PRIMARY_THREAD_ID),
+            client_process_id: u64::from(process_id),
+            client_thread_id: u64::from(primary_thread_id),
         };
         primary_teb
             .init(&mut *engine, &teb_init)
@@ -1105,7 +1130,17 @@ impl super::RuntimeSession {
 
         let executable_file_bytes = pe_bytes.clone();
 
-        let mut winapi_state = default_winapi_state(&layout, executable_file_bytes, &process)?;
+        let mut winapi_state = default_winapi_state(
+            &layout,
+            executable_file_bytes,
+            &process,
+            process_id,
+            options.parent_process_id,
+        )?;
+        // The image's `SizeOfStackReserve` is the stack a `CreateThread` that
+        // passes `dwStackSize == 0` gets, exactly as on Windows — read here,
+        // once, while the image is in hand.
+        winapi_state.set_default_stack_size(identity.size_of_stack_reserve);
         // The state owns the process-wide stop request (the exit raises it); the
         // engines poll it to leave guest code at their interrupt checkpoint.
         engine.install_stop_signal(winapi_state.stop_signal());
@@ -1136,7 +1171,7 @@ impl super::RuntimeSession {
             let ctx = wie_cpu::ThreadContext::default();
             winapi_state
                 .scheduler()
-                .register_thread(wie_winapi::port::PRIMARY_THREAD_ID, ctx);
+                .register_thread(primary_thread_id, ctx);
         }
 
         // Register .pdata function table for C++ exception handling.
@@ -1225,6 +1260,15 @@ impl super::RuntimeSession {
         heap.lock()
             .unwrap_or_else(|e| e.into_inner())
             .attach_guest_control(guest_heap_cfg.ctrl_va);
+
+        // The primary thread's heap cache, published through ITS TEB (the fixed
+        // `GS_BASE` page every GS-relative stub reads). Failure is not fatal: a
+        // thread without a cache takes the shared free lists.
+        if let Err(error) =
+            crate::guest_heap_accel::attach_thread_cache(&mut engine, &layout, primary_teb.va())
+        {
+            tracing::warn!(%error, "primary thread heap cache not attached");
+        }
 
         // Set the import resolver for dynamic DLL loading.
         {
@@ -1355,6 +1399,10 @@ impl super::RuntimeSession {
             GuestStackPtr(initial_rsp),
         ))?;
         let _ = phase("winapi-state+session", t_phase);
+        // Reachable by pid for a cross-process `DuplicateHandle` from here on:
+        // a parent that just spawned this session may duplicate into it before
+        // its first instruction (see `session/xproc.rs`).
+        crate::session::xproc::register_session(&session);
         if session.profile_enabled {
             session.profile.set_init_ns(t_init.elapsed().as_nanos());
             session.profile.set_init_phases(init_phases);

@@ -308,6 +308,12 @@ struct ProviderCtx {
     enumalgs_next: usize,
     /// `PP_ENUMALGS_EX` cursor, separate from [`Self::enumalgs_next`].
     enumalgs_ex_next: usize,
+    /// Outstanding references: one from `CryptAcquireContext`, one more per
+    /// `CryptContextAddRef`. Windows releases the provider on the last
+    /// `CryptReleaseContext`, and a caller that takes an extra reference before
+    /// handing the handle to another component relies on that count, so a
+    /// release that emptied the entry instead would drop a live provider.
+    refs: u32,
 }
 
 /// Crypt provider / hash / key handle state, owned by this module.
@@ -421,6 +427,7 @@ fn acquire_context(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHan
         container: container.filter(|container| !container.is_empty()),
         enumalgs_next: 0,
         enumalgs_ex_next: 0,
+        refs: 1,
     });
     engine.mem_write(ph_prov, &handle.to_le_bytes())?;
     ctx.finish(1)
@@ -439,13 +446,70 @@ fn read_name(
 }
 
 /// `BOOL CryptReleaseContext(HCRYPTPROV hProv, DWORD dwFlags)`
+///
+/// Drops one reference; the provider itself goes away with the last one. A
+/// handle WIE never issued is an invalid handle, as on Windows.
 pub(crate) fn handle_crypt_release_context(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let h_prov = engine.read_rcx()?;
     let _flags = engine.read_rdx()?;
-    ctx.state.crypto().providers.remove(&h_prov);
+    let released = {
+        let crypto = ctx.state.crypto();
+        match crypto.providers.get_mut(&h_prov) {
+            Some(provider) => {
+                provider.refs = provider.refs.saturating_sub(1);
+                let last = provider.refs == 0;
+                if last {
+                    crypto.providers.remove(&h_prov);
+                }
+                true
+            }
+            None => false,
+        }
+    };
+    if !released {
+        ctx.state.process.last_error = ERROR_INVALID_HANDLE;
+        return ctx.finish(0);
+    }
+    ctx.finish(1)
+}
+
+/// `BOOL CryptContextAddRef(HCRYPTPROV hProv, DWORD *pdwReserved, DWORD
+/// dwFlags)`
+///
+/// One more reference on a provider WIE issued. `pdwReserved` must be NULL and
+/// `dwFlags` zero, which is what the API documents; a caller that passes
+/// anything else gets `ERROR_INVALID_PARAMETER` rather than a silent success,
+/// because the flags have no meaning WIE could honour.
+///
+/// Chromium's network service reaches this through the certificate code and,
+/// before it existed, took an `unsupported WinAPI call` stop that ended the
+/// guest worker thread mid-task.
+pub(crate) fn handle_crypt_context_add_ref(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let h_prov = engine.read_rcx()?;
+    let reserved = engine.read_rdx()?;
+    let flags = engine.read_r8()?;
+    if reserved != 0 || flags != 0 {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    let added = match ctx.state.crypto().providers.get_mut(&h_prov) {
+        Some(provider) => {
+            provider.refs = provider.refs.saturating_add(1);
+            true
+        }
+        None => false,
+    };
+    if !added {
+        ctx.state.process.last_error = ERROR_INVALID_HANDLE;
+        return ctx.finish(0);
+    }
+    ctx.state.process.last_error = 0;
     ctx.finish(1)
 }
 

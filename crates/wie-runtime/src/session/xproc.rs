@@ -1,0 +1,293 @@
+//! Cross-process `DuplicateHandle`: the pid → session registry and the executor
+//! that carries one handle across two sessions' handle tables.
+//!
+//! # Why the runtime owns this and not a handler
+//!
+//! `DuplicateHandle(hSourceProcess, hSource, hTargetProcess, …)` with either
+//! process in another session has to touch TWO `WinApiState` mutexes — the
+//! source's, to read what the handle names, and the target's, to insert under a
+//! value that session allocates. A WinAPI handler always runs with its own
+//! session's lock held (`HandlerContext` borrows the locked state), so a handler
+//! that also took the peer's lock would hold two session locks at once. That is
+//! precisely the shape that deadlocks when a parent and a child duplicate into
+//! each other — Chromium's Mojo broker does exactly that — and no locking order
+//! can fix it from inside a handler, because the handler cannot release the lock
+//! it was called under.
+//!
+//! So the handler does the part it can: it decides whose tables are involved,
+//! records a per-thread write-back slot, and returns
+//! [`wie_winapi::port::WinApiControlSignal::CrossProcessDuplicateRequested`].
+//! This module then runs with the caller's guard **dropped**, and takes each
+//! session's lock on its own:
+//!
+//! 1. lock the source, describe the object, release;
+//! 2. lock the target, insert it, release;
+//! 3. `DUPLICATE_CLOSE_SOURCE`: lock the source again, close, release;
+//! 4. lock the caller's state, record the outcome for the handler's re-entry.
+//!
+//! **No two session locks are ever held at once**, so there is no lock order to
+//! get wrong and no cycle to break. The alternative shapes were considered and
+//! rejected: a pid-ordered acquisition still deadlocks here (the caller's lock is
+//! already held and cannot be released from inside the handler), and a
+//! per-session pending-insert queue would hand the guest a handle value that does
+//! not resolve until the target's next dispatch, i.e. a real `DuplicateHandle`
+//! that briefly returns a value `WaitForSingleObject` rejects.
+//!
+//! # The registry
+//!
+//! A pid names a session only through process-wide state, so the registry is
+//! process-wide: `pid → Weak<Mutex<WinApiState>>`. It is filled by
+//! `RuntimeSession::new_with_options` — before the guest runs, because a parent
+//! may duplicate into a child the instant `CreateProcessW` returns — and emptied
+//! in `RuntimeSession`'s `Drop`. `Weak` rather than `Arc` because the registry
+//! must never be the reason a finished session's state stays alive.
+//!
+//! The registry mutex is a leaf: it is never held while a session lock is taken,
+//! and a session lock is never taken while it is held (the lookup clones the
+//! `Arc` and releases). A pid that is gone — a child that exited, or one whose
+//! session was never built — is `ERROR_INVALID_HANDLE`, which is Windows'
+//! answer for a handle to a dead process.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use wie_winapi::port::WinApiState;
+
+use crate::mt_runtime::{LockWaitStats, OrderedState, lock_wait};
+use crate::quantum::{QuantumCore, Step};
+
+/// Win32 `ERROR_INVALID_HANDLE` — the source or target session is gone, or its
+/// table does not know the source handle.
+const ERROR_INVALID_HANDLE: u32 = 6;
+
+/// One cross-process `DuplicateHandle`, as the handler handed it over.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CrossDuplicate {
+    /// Source process pid, `None` when the source is the calling session.
+    pub(crate) source_pid: Option<u32>,
+    /// The handle to copy, valid in the source session's table.
+    pub(crate) source_handle: u64,
+    /// Target process pid, `None` when the target is the calling session.
+    pub(crate) target_pid: Option<u32>,
+    /// `dwDesiredAccess`; `0` means "same access as the source".
+    pub(crate) desired_access: u32,
+    /// `bInheritHandle` — marks the copy `HANDLE_FLAG_INHERIT` in the target.
+    pub(crate) inherit: bool,
+    /// `DUPLICATE_CLOSE_SOURCE` — close the source handle afterwards.
+    pub(crate) close_source: bool,
+}
+
+/// pid → the session that owns it, as the session's shared state mutex.
+static SESSIONS: OnceLock<Mutex<HashMap<u32, Weak<Mutex<WinApiState>>>>> = OnceLock::new();
+
+fn sessions() -> &'static Mutex<HashMap<u32, Weak<Mutex<WinApiState>>>> {
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Make `state` reachable by pid for a cross-process `DuplicateHandle`.
+pub(crate) fn register(pid: u32, state: &Arc<Mutex<WinApiState>>) {
+    let mut table = sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    table.insert(pid, Arc::downgrade(state));
+}
+
+/// Forget `pid`'s session (`RuntimeSession::drop`).
+pub(crate) fn unregister(pid: u32) {
+    let mut table = sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drop(table.remove(&pid));
+}
+
+/// The live session that owns `pid`, if any.
+fn session_state(pid: u32) -> Option<Arc<Mutex<WinApiState>>> {
+    let table = sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    table.get(&pid)?.upgrade()
+}
+
+/// The guest pid a session's state belongs to.
+fn pid_of(session: &crate::RuntimeSession) -> u32 {
+    session
+        .process
+        .with_winapi_ref(|state| state.process.process_id)
+}
+
+/// Register a freshly built session — `RuntimeSession::new_with_options`.
+///
+/// Before the guest runs on purpose: a parent may duplicate a handle into a
+/// child the instant `CreateProcessW` returns, which is earlier than the
+/// child's first instruction.
+pub(crate) fn register_session(session: &crate::RuntimeSession) {
+    register(pid_of(session), &session.process.winapi_arc());
+}
+
+/// Forget a session being dropped.
+pub(crate) fn unregister_session(session: &crate::RuntimeSession) {
+    unregister(pid_of(session));
+}
+
+/// Resolve one side of the request: `None` pid means the calling session.
+fn side(pid: Option<u32>, own: &Arc<Mutex<WinApiState>>) -> Option<Arc<Mutex<WinApiState>>> {
+    match pid {
+        None => Some(Arc::clone(own)),
+        Some(pid) => session_state(pid),
+    }
+}
+
+/// Run a cross-process `DuplicateHandle` and store its outcome for the
+/// handler's re-entry.
+///
+/// Called by the pump's and the worker's control-signal policies with the
+/// caller's state guard in hand; that guard is released before any other
+/// session's lock is taken, which is the invariant this whole module exists to
+/// keep.
+pub(crate) fn complete_duplicate(
+    core: &mut QuantumCore<'_>,
+    guard: OrderedState<'_>,
+    caller_tid: u32,
+    request: CrossDuplicate,
+) -> Step {
+    let own = core.winapi_arc();
+    let stats = core.lock_wait_stats();
+    drop(guard);
+
+    let source = side(request.source_pid, &own);
+    let target = side(request.target_pid, &own);
+    let outcome = match (source, target) {
+        (Some(source), Some(target)) => duplicate(stats, &source, &target, &request),
+        (missing_source, _) => {
+            // A pid whose session is gone: the child exited (or its session
+            // failed to build). Windows reports the same error for a handle to
+            // a terminated process.
+            tracing::debug!(
+                source_pid = ?request.source_pid,
+                target_pid = ?request.target_pid,
+                source_handle = request.source_handle,
+                resolved = missing_source.is_some(),
+                "cross-process DuplicateHandle: peer session is gone"
+            );
+            Err(ERROR_INVALID_HANDLE)
+        }
+    };
+    // One line per crossing: a multi-process guest's handle graph is otherwise
+    // invisible, and a Chromium channel that arrives in the wrong process shows
+    // up here before it shows up as a `ReadFile` that never completes.
+    tracing::debug!(
+        source_pid = ?request.source_pid,
+        target_pid = ?request.target_pid,
+        source_handle = request.source_handle,
+        handle = ?outcome,
+        close_source = request.close_source,
+        "cross-process DuplicateHandle"
+    );
+
+    // Back to the caller's own state for the write-back slot. Re-activating the
+    // thread is the same bookkeeping the child-spawn arm does: the lock was
+    // released, so a peer may have made itself active since.
+    let mut own_state = lock_wait(&own, stats);
+    if own_state.active_tid() != caller_tid {
+        own_state.activate_thread(caller_tid);
+    }
+    if !own_state
+        .window_state()
+        .set_cross_duplicate_result(caller_tid, outcome)
+    {
+        tracing::warn!(
+            caller_tid,
+            "cross-process DuplicateHandle finished with no pending slot"
+        );
+    }
+    Step::Next
+}
+
+/// Describe the source handle under the source's lock, insert it under the
+/// target's, then honour `DUPLICATE_CLOSE_SOURCE`.
+///
+/// Each lock is taken and released in its own statement group, so the three
+/// boundaries are visible: a future edit that holds two guards alive at once
+/// would fail the debug lock-order detector (`lock_order.rs`), which is the
+/// reason it exists.
+fn duplicate(
+    stats: &LockWaitStats,
+    source: &Arc<Mutex<WinApiState>>,
+    target: &Arc<Mutex<WinApiState>>,
+    request: &CrossDuplicate,
+) -> Result<u64, u32> {
+    let described = {
+        let mut source_state = lock_wait(source, stats);
+        wie_winapi::port::xproc::describe(&mut source_state, request.source_handle)
+    };
+    let outcome = match described {
+        Ok(object) => {
+            let mut target_state = lock_wait(target, stats);
+            wie_winapi::port::xproc::insert(
+                &mut target_state,
+                &object,
+                request.desired_access,
+                request.inherit,
+            )
+        }
+        Err(code) => Err(code),
+    };
+    // Windows closes the source handle whether or not the copy succeeded
+    // ("this occurs regardless of any error status returned"), so the close is
+    // outside the match rather than an `if outcome.is_ok()`.
+    if request.close_source {
+        let mut source_state = lock_wait(source, stats);
+        let _closed =
+            wie_winapi::port::xproc::close_source(&mut source_state, request.source_handle);
+    }
+    outcome
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// The registry resolves a registered pid and forgets a session whose state
+    /// was dropped, which is what makes a `DuplicateHandle` into an exited
+    /// child `ERROR_INVALID_HANDLE` instead of a hang.
+    #[test]
+    fn the_registry_resolves_live_sessions_and_forgets_dead_ones() {
+        let pid = 0x7000_0001;
+        let state = Arc::new(Mutex::new(WinApiState::empty(0x2000, 0x10000)));
+        register(pid, &state);
+        assert!(
+            session_state(pid).is_some_and(|found| Arc::ptr_eq(&found, &state)),
+            "a registered pid resolves to its own state"
+        );
+
+        // A dropped session's entry must not upgrade: the registry holds a
+        // Weak precisely so it cannot keep a finished session alive.
+        let weak_copy = Arc::downgrade(&state);
+        drop(state);
+        assert!(weak_copy.upgrade().is_none());
+        assert!(
+            session_state(pid).is_none(),
+            "a dropped session is no longer reachable by pid"
+        );
+
+        // `unregister` is the explicit path the session's Drop takes.
+        let again = Arc::new(Mutex::new(WinApiState::empty(0x2000, 0x10000)));
+        register(pid, &again);
+        unregister(pid);
+        assert!(session_state(pid).is_none());
+    }
+
+    /// Resolving a side of the request: `None` (the calling process) must be the
+    /// caller's own state, not a lookup of some other pid.
+    #[test]
+    fn a_side_with_no_pid_is_the_calling_session() {
+        let own = Arc::new(Mutex::new(WinApiState::empty(0x2000, 0x10000)));
+        let resolved = side(None, &own).expect("the own session always resolves");
+        assert!(Arc::ptr_eq(&resolved, &own));
+        assert!(
+            side(Some(0x7000_0002), &own).is_none(),
+            "an unregistered pid resolves to nothing"
+        );
+    }
+}

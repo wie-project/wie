@@ -167,6 +167,13 @@ pub use crate::kernel32::WinApiHandlerResult;
 /// inside every park — because a fired threadpool timer is a guest thread start,
 /// exactly like `CreateThread`.
 pub use crate::kernel32::os_floor::poll_threadpool;
+/// Give a guest thread's stack back once its host thread has left guest code.
+///
+/// The session calls this from the worker thread itself (and from the
+/// spawn-failure path) with its own engine: the stack has exactly one user, and
+/// that user is done with it. Never hand the range out again without this — the
+/// allocator owns the VA an unmapped stack came from.
+pub use crate::kernel32::stack_alloc::{StackAllocation, release_thread_stack, retire_worker};
 pub use crate::state::{
     GuestCallbackRequest, HandlerContext, HostParkReason, InitOnceCallbackRequest, OuterReturn,
     WinApiControlSignal, WinApiEnvironment, WinApiState,
@@ -201,7 +208,9 @@ pub use crate::sync_obj::{
     release_srw_exclusive_fast, release_srw_shared_fast, try_acquire_srw_exclusive_fast,
     try_acquire_srw_shared_fast, wait_multiple, wait_multiple_step,
 };
-pub use crate::thread::{GuestThread, PRIMARY_THREAD_ID, ThreadState, bind_current_tid};
+pub use crate::thread::{
+    GuestThread, PRIMARY_THREAD_ID, ThreadState, bind_current_tid, session_primary_tid,
+};
 pub use crate::wake::{ThreadInbox, Wake, WakeHub};
 
 // ── §5 Heap and idle policy ────────────────────────────────────────────────
@@ -264,15 +273,16 @@ pub use crate::user32::{Dimension, MenuEntry, MenuRecord};
 // `wie_winapi::<module>::` path that the winapi-port gate now forbids.
 pub use crate::bottle::{bottle_root_from_env, drive_d_from_env};
 pub use crate::console::{
-    request_host_stop, request_profile_stop, take_ctrlc_for_profile_stop, take_host_stop,
+    request_host_stop, request_profile_stop, session_stop_pending, take_ctrlc_for_profile_stop,
+    take_host_stop,
 };
 pub use crate::exception::{RuntimeFunction, install_image_unwind_table, parse_pdata};
 pub use crate::gdi32::enumerate::advance_enumeration;
 pub use crate::host_facts::prefetch_host_facts;
 pub use crate::ipc::InheritedHandle;
-pub use crate::kernel32::ERROR_INVALID_HANDLE;
 pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tick_count_32};
 pub use crate::kernel32::complete_init_once;
+pub use crate::kernel32::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
 pub use crate::kernel32::{
     mount_host_file, open_guest_path, resolve_cs_queue, resolve_wait_target,
 };
@@ -280,6 +290,13 @@ pub use crate::pthread::{PtPark, WakeQueue, take_park};
 pub use crate::seh::guest_backtrace;
 pub use crate::seh::{continue_pending, dispatch_hardware_fault};
 pub use crate::sync_obj::CvWaitQueue;
+// Cross-process `DuplicateHandle`: the two primitives the runtime needs, and
+// only those. `describe` reads a session's table into an owned description,
+// `insert` puts that description into another session's table, `close_source`
+// is `DUPLICATE_CLOSE_SOURCE`. The runtime sequences the three — it is the only
+// place that can drop a session's `WinApiState` lock to reach the peer, so the
+// lock discipline (never two session locks at once) lives there, in
+// `session/xproc.rs`, and this module stays a data operation.
 pub use crate::vfs::{
     GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, guest_dll_cache_dir,
     guest_dll_override, guest_dll_url, managed_guest_dll, store_guest_dll,
@@ -289,6 +306,7 @@ pub use crate::vfs::{
     seed_default_skeleton,
 };
 pub use crate::winmm::{DueTimer, DueTimerKind, WOM_DONE, WaveOutCallbackKind};
+pub use crate::xproc::{self, Duplicable};
 
 // ── §8 PE loading internals ────────────────────────────────────────────────
 //
@@ -451,6 +469,20 @@ pub fn apply_inherited_spawn(
         ipc.apply_inherited(&mut state.kernel.sync, handles);
         if let Some(std) = std_handles {
             ipc.apply_std_handles(std);
+        }
+    }
+    // Named-pipe ends are the OS floor's table, and they are the ones a
+    // multi-process guest passes by value: the instance is in the process-wide
+    // pipe namespace, so the child only has to learn its id. The handles come
+    // back so the mark stays in one place (`IpcState.inheritable`, which is what
+    // `SetHandleInformation` writes).
+    let inheritable = state.os_floor().apply_inherited_pipe_ends(handles);
+    if !inheritable.is_empty() {
+        let ipc = state
+            .dll_states
+            .get_or_init::<crate::ipc::IpcState>(crate::state::DllId::Ipc);
+        for handle in inheritable {
+            ipc.set_inheritable(handle, true);
         }
     }
     if !handles.is_empty() {

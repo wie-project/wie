@@ -58,6 +58,25 @@ pub(crate) fn guest_heap_rewire() -> bool {
     true
 }
 
+/// `WIE_HEAP_TCACHE` — per-thread process-heap caches, `WIE_HEAP_TCACHE=0` off.
+///
+/// Default **on**. Each guest thread keeps a small thread-local free list per
+/// size class in its own cache block, reached through its TEB, so the hot
+/// `HeapAlloc`/`HeapFree` path in guest code takes no atomics at all. `0`
+/// leaves every TEB slot clear, which makes the helpers take the shared
+/// lock-free free lists instead: same allocator, minus the caches.
+///
+/// This is a bisecting switch, not tuning. A cache is only flushed at thread
+/// exit, so a heap symptom that disappears with `WIE_HEAP_TCACHE=0` is a
+/// thread-cache bug (a block stranded in a cache, or a cache entry the host
+/// mis-read while flushing), and one that survives is in the shared lists.
+///
+/// Read by [`crate::guest_heap_accel::attach_thread_cache`], i.e. at thread
+/// creation, after the layout is fixed.
+pub(crate) fn heap_tcache_enabled() -> bool {
+    !std::env::var_os("WIE_HEAP_TCACHE").is_some_and(|value| value == "0" || value == "off")
+}
+
 pub(crate) fn guest_io_mode() -> Option<String> {
     None
 }

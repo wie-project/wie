@@ -231,7 +231,7 @@ fn describe(engine: &mut dyn CpuEngine, state: &WinApiState) -> String {
 
 /// `module +0xoffset` for a guest VA the module table claims, else the main
 /// image's preferred-base offset, else the raw VA.
-fn va_symbol(state: &WinApiState, va: u64) -> String {
+pub(crate) fn va_symbol(state: &WinApiState, va: u64) -> String {
     if let Some((module, offset)) = state.module_for_va(va) {
         return format!("{module} +0x{offset:x}");
     }
@@ -275,9 +275,14 @@ mod tests {
             current_directory: r"C:\spin".to_owned(),
             command_line: "spin.exe".to_owned(),
         };
-        let state =
-            crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-                .expect("winapi state");
+        let state = crate::memory::default_winapi_state(
+            &DEFAULT_LAYOUT,
+            Arc::new(Vec::new()),
+            &process,
+            wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+            0,
+        )
+        .expect("winapi state");
         (engine, state)
     }
 

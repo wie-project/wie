@@ -58,6 +58,17 @@ pub(crate) enum GuestStubKind {
     /// `PerIsolateThreadData`, Chromium's `ThreadIdNameManager`) hands one
     /// thread another thread's data.
     LoadCurrentThreadId,
+    /// `GetCurrentProcessId`: this process's own pid, read from
+    /// `TEB.ClientId.UniqueProcess` (`gs:[0x40]`).
+    ///
+    /// Not a constant, for the same reason as [`Self::LoadCurrentThreadId`] and
+    /// with a harder failure mode: WIE runs a guest child process as its own
+    /// `RuntimeSession`, and Chromium/Electron name mojo channels and shared
+    /// memory by pid, then compare the child's `GetCurrentProcessId()` with the
+    /// `dwProcessId` the parent got back. Reading the TEB means the in-guest
+    /// answer and the host handler's `ProcessState::process_id` cannot drift —
+    /// one value written at session init serves both.
+    LoadCurrentProcessId,
     /// `FlsGetValue`: index in RCX, this thread's TEB slot array. OOR → NULL.
     ///
     /// FLS is per thread, so the body is GS-relative: it reads the *running*
@@ -154,6 +165,7 @@ impl GuestStubKind {
             Self::CopyU64FromVaToRcxPtr { slot_va } => encode_copy_u64_to_ptr(slot_va, false),
             Self::CopyU64FromVaToRcxPtrRetOne { slot_va } => encode_copy_u64_to_ptr(slot_va, true),
             Self::LoadCurrentThreadId => super::encode::encode_current_thread_id(),
+            Self::LoadCurrentProcessId => super::encode::encode_current_process_id(),
             Self::FlsGetValue { max_slots } => {
                 encode_with(cfg, |ctx| ctx.encode_fls_get(max_slots))
             }
@@ -204,7 +216,8 @@ impl GuestStubKind {
             Self::CopyU64FromVaToRcxPtrRetOne { .. } => true,
             Self::ClockMsFromCounter { .. } => true, // 25 bytes
             Self::ClockQpcFromCounter { .. } => true, // 31 bytes
-            Self::LoadCurrentThreadId => false, // 9 bytes: fits the IAT slot
+            Self::LoadCurrentThreadId => false,      // 9 bytes: fits the IAT slot
+            Self::LoadCurrentProcessId => false,     // 9 bytes: fits the IAT slot
             Self::FlsGetValue { .. } => true,
             Self::FlsSetValue { .. } => true,
             Self::LoadU32FromTable { .. } => true,
@@ -243,9 +256,10 @@ impl GuestStubKind {
             Self::ClockMsFromCounter { .. } => false, // counter multiplier only
             Self::ClockQpcFromCounter { .. } => false,
             Self::LoadCurrentThreadId => false, // GS-relative: no embedded guest VA
-            Self::FlsGetValue { .. } => false, // GS-relative: no embedded guest VA
-            Self::FlsSetValue { .. } => false, // GS-relative: no embedded guest VA
-            Self::TlsGetValue { .. } => false, // constant alias VA
+            Self::LoadCurrentProcessId => false, // GS-relative: no embedded guest VA
+            Self::FlsGetValue { .. } => false,  // GS-relative: no embedded guest VA
+            Self::FlsSetValue { .. } => false,  // GS-relative: no embedded guest VA
+            Self::TlsGetValue { .. } => false,  // constant alias VA
             Self::LoadU32FromTable { .. } => true,
             Self::SysColorBrush { .. } => true, // FAKE_SYSCOLOR_BRUSH_BASE constant — harmless re-classify
             Self::GetCurrentDirectoryW { .. } => true,

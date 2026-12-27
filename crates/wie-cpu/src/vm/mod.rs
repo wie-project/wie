@@ -31,7 +31,7 @@ pub use cpu_engine::VmCpu;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use hot::{HotUnits, LegEnd, Legs};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use hv::{Exit, Registers, Vm, VmShared};
+pub use hv::{Exit, Parked, Registers, Vm, VmShared};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use mirror::Mirror;
 /// Whether the process has a Hypervisor.framework VM at all — what the backend

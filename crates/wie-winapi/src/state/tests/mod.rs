@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::guest_heap::GuestHeap;
 use crate::sync_obj::SyncState;
-use crate::test_support::{test_engine, test_environment};
+use crate::test_support::{test_engine, test_environment, test_environment_with_process_heap};
 use crate::thread::{PRIMARY_THREAD_ID, ThreadState};
 use crate::vfs::VolumeConfig;
 use crate::{
@@ -125,6 +125,8 @@ pub(crate) fn winapi_state_default() -> WinApiState {
             cached_streams: HashMap::new(),
         },
         process: ProcessState {
+            process_id: wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+            parent_process_id: 0,
             last_error: 0,
             common_controls_v6: false,
             next_registry_key_handle: crate::RegistryKeyHandle::from(0),
@@ -728,3 +730,4 @@ mod user32_tests;
 mod version;
 mod window_placement;
 mod winmm_tests;
+mod xproc;

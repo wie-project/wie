@@ -518,6 +518,19 @@ impl GdiState {
         self.dcs.iter().find(|dc| dc.handle == handle)
     }
 
+    /// The screen DC `GetDC(NULL)` hands out, allocated on first use.
+    ///
+    /// Windows services every `GetDC(NULL)` from the one display DC (counting
+    /// its uses), so a repeated request without a release answers the same
+    /// handle. Reusing the record instead of allocating per call keeps the table
+    /// bounded for a guest that asks in a loop.
+    pub fn screen_dc(&mut self) -> Hdc {
+        if let Some(dc) = self.dcs.iter().find(|dc| dc.kind == DcKind::Screen) {
+            return dc.handle;
+        }
+        self.alloc_dc(DcKind::Screen)
+    }
+
     /// Find a mutable DC by handle.
     pub fn find_dc_mut(&mut self, handle: Hdc) -> Option<&mut DcRecord> {
         self.dcs.iter_mut().find(|dc| dc.handle == handle)

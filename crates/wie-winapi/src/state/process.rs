@@ -219,6 +219,23 @@ pub struct ModuleState {
 
 #[derive(Debug, Clone)]
 pub struct ProcessState {
+    /// This PROCESS's pid: what `GetCurrentProcessId`,
+    /// `GetProcessId(GetCurrentProcess())`, `TEB.ClientId.UniqueProcess`,
+    /// `PROCESS_BASIC_INFORMATION.UniqueProcessId` and a window's owning pid all
+    /// report.
+    ///
+    /// One value, because a guest that sees two different answers from those
+    /// gets it wrong in a way that is hard to attribute: Chromium and Electron
+    /// key IPC channel names and shared-memory names on the pid, assert the
+    /// child's `GetCurrentProcessId()` equals the parent's
+    /// `PROCESS_INFORMATION.dwProcessId`, and log-prefix by it. Root sessions
+    /// start at `ROOT_GUEST_PROCESS_ID`; a spawned child gets its own from the
+    /// parent's `SyncState::alloc_child_pid`.
+    pub process_id: u32,
+    /// Pid of the process that spawned this one, or 0 for the root session
+    /// (`InheritedFromUniqueProcessId`; Windows reports 0 for a process whose
+    /// parent is gone, and the root has no parent in this emulator).
+    pub parent_process_id: u32,
     pub last_error: u32,
     pub next_registry_key_handle: RegistryKeyHandle,
     pub registry_keys: Vec<RegistryKey>,

@@ -21,9 +21,14 @@ fn window_menu_items_cache_invalidates_on_dirty() {
         current_directory: r"C:\App".to_owned(),
         command_line: "menu.exe".to_owned(),
     };
-    let mut winapi_state =
-        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-            .expect("winapi state");
+    let mut winapi_state = crate::memory::default_winapi_state(
+        &DEFAULT_LAYOUT,
+        Arc::new(Vec::new()),
+        &process,
+        wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+        0,
+    )
+    .expect("winapi state");
     let menu_handle = 0x0000_0000_6620_0000_u64;
     let submenu = 0x0000_0000_6620_0001_u64;
     {
@@ -130,9 +135,14 @@ fn menu_node_state_reflects_guest_enable_check_mutations() {
         current_directory: r"C:\App".to_owned(),
         command_line: "state.exe".to_owned(),
     };
-    let mut winapi_state =
-        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-            .expect("winapi state");
+    let mut winapi_state = crate::memory::default_winapi_state(
+        &DEFAULT_LAYOUT,
+        Arc::new(Vec::new()),
+        &process,
+        wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+        0,
+    )
+    .expect("winapi state");
     let menu_handle = 0x0000_0000_6620_0000_u64;
     {
         let window_state = winapi_state.window_state();
@@ -234,9 +244,14 @@ fn window_menu_items_prefers_the_focused_windows_menu() {
         current_directory: r"C:\App".to_owned(),
         command_line: "focus-menu.exe".to_owned(),
     };
-    let mut winapi_state =
-        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-            .expect("winapi state");
+    let mut winapi_state = crate::memory::default_winapi_state(
+        &DEFAULT_LAYOUT,
+        Arc::new(Vec::new()),
+        &process,
+        wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+        0,
+    )
+    .expect("winapi state");
     let menu_a = 0x0000_0000_6620_0001_u64;
     let menu_b = 0x0000_0000_6620_0002_u64;
     let a = 0x100_u64;
@@ -364,9 +379,14 @@ fn take_host_geometry_request_reads_and_clears_the_pending_slot() {
         current_directory: r"C:\App".to_owned(),
         command_line: "placement.exe".to_owned(),
     };
-    let mut winapi_state =
-        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-            .expect("winapi state");
+    let mut winapi_state = crate::memory::default_winapi_state(
+        &DEFAULT_LAYOUT,
+        Arc::new(Vec::new()),
+        &process,
+        wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+        0,
+    )
+    .expect("winapi state");
     {
         let window_state = winapi_state.window_state();
         window_state.host_geometry_request = Some((20, 30, 200, 100));
@@ -413,9 +433,14 @@ fn window_at_in_hit_tests_the_named_top_level_subtree() {
         current_directory: r"C:\App".to_owned(),
         command_line: "two-win.exe".to_owned(),
     };
-    let mut winapi_state =
-        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-            .expect("winapi state");
+    let mut winapi_state = crate::memory::default_winapi_state(
+        &DEFAULT_LAYOUT,
+        Arc::new(Vec::new()),
+        &process,
+        wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+        0,
+    )
+    .expect("winapi state");
     let a = 0x100_u64;
     let a_button = 0x101_u64;
     let b = 0x200_u64;
@@ -519,9 +544,14 @@ fn focus_window_reflects_the_guest_focus_handle() {
         current_directory: r"C:\App".to_owned(),
         command_line: "focus.exe".to_owned(),
     };
-    let mut winapi_state =
-        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-            .expect("winapi state");
+    let mut winapi_state = crate::memory::default_winapi_state(
+        &DEFAULT_LAYOUT,
+        Arc::new(Vec::new()),
+        &process,
+        wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+        0,
+    )
+    .expect("winapi state");
     {
         let window_state = winapi_state.window_state();
         window_state.windows.push(wie_winapi::port::WindowRecord {
@@ -576,9 +606,14 @@ fn visible_top_level_window_skips_the_hidden_sdl_helper() {
         current_directory: r"C:\App".to_owned(),
         command_line: "visible.exe".to_owned(),
     };
-    let mut winapi_state =
-        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-            .expect("winapi state");
+    let mut winapi_state = crate::memory::default_winapi_state(
+        &DEFAULT_LAYOUT,
+        Arc::new(Vec::new()),
+        &process,
+        wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+        0,
+    )
+    .expect("winapi state");
     let helper = 0x300_u64;
     let real = 0x302_u64;
     let child = 0x303_u64;
@@ -657,9 +692,14 @@ fn focused_top_level_ascends_to_the_parentless_ancestor() {
         current_directory: r"C:\App".to_owned(),
         command_line: "focus-top.exe".to_owned(),
     };
-    let mut winapi_state =
-        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-            .expect("winapi state");
+    let mut winapi_state = crate::memory::default_winapi_state(
+        &DEFAULT_LAYOUT,
+        Arc::new(Vec::new()),
+        &process,
+        wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+        0,
+    )
+    .expect("winapi state");
     let main = 0x100_u64;
     let dialog = 0x200_u64;
     let dialog_button = 0x201_u64;
@@ -747,9 +787,14 @@ fn resize_window_erases_background_of_the_resized_window() {
         current_directory: r"C:\App".to_owned(),
         command_line: "resize.exe".to_owned(),
     };
-    let mut winapi_state =
-        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-            .expect("winapi state");
+    let mut winapi_state = crate::memory::default_winapi_state(
+        &DEFAULT_LAYOUT,
+        Arc::new(Vec::new()),
+        &process,
+        wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+        0,
+    )
+    .expect("winapi state");
     let top = 0x100_u64;
     let child = 0x101_u64;
     {
@@ -834,9 +879,14 @@ fn set_drop_files_maps_host_paths_to_guest_paths() {
         current_directory: r"C:\App".to_owned(),
         command_line: "drop.exe".to_owned(),
     };
-    let mut winapi_state =
-        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-            .expect("winapi state");
+    let mut winapi_state = crate::memory::default_winapi_state(
+        &DEFAULT_LAYOUT,
+        Arc::new(Vec::new()),
+        &process,
+        wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+        0,
+    )
+    .expect("winapi state");
     winapi_state.set_volumes(VolumeConfig {
         bottle_root: Some(PathBuf::from("/tmp/bottle")),
         drive_d_root: Some(PathBuf::from("/Users/me/data")),
@@ -894,9 +944,14 @@ fn set_drop_files_returns_zero_when_nothing_maps() {
         current_directory: r"C:\App".to_owned(),
         command_line: "drop.exe".to_owned(),
     };
-    let mut winapi_state =
-        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-            .expect("winapi state");
+    let mut winapi_state = crate::memory::default_winapi_state(
+        &DEFAULT_LAYOUT,
+        Arc::new(Vec::new()),
+        &process,
+        wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+        0,
+    )
+    .expect("winapi state");
     winapi_state.set_volumes(VolumeConfig {
         bottle_root: Some(PathBuf::from("/tmp/bottle")),
         drive_d_root: Some(PathBuf::from("/Users/me/data")),
@@ -945,9 +1000,14 @@ fn z_snapshot_reads_rev_and_order_under_one_lock() {
         current_directory: r"C:\App".to_owned(),
         command_line: "z.exe".to_owned(),
     };
-    let mut winapi_state =
-        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-            .expect("winapi state");
+    let mut winapi_state = crate::memory::default_winapi_state(
+        &DEFAULT_LAYOUT,
+        Arc::new(Vec::new()),
+        &process,
+        wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+        0,
+    )
+    .expect("winapi state");
     {
         let present = winapi_state.present();
         present.register_top_level(wie_winapi::port::Hwnd::from(0x100));
@@ -999,9 +1059,14 @@ fn handle_with_stats() -> (GuestHandle, Arc<crate::mt_runtime::LockWaitStats>) {
         current_directory: r"C:\App".to_owned(),
         command_line: "wait.exe".to_owned(),
     };
-    let winapi_state =
-        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-            .expect("winapi state");
+    let winapi_state = crate::memory::default_winapi_state(
+        &DEFAULT_LAYOUT,
+        Arc::new(Vec::new()),
+        &process,
+        wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+        0,
+    )
+    .expect("winapi state");
     let stats = Arc::new(crate::mt_runtime::LockWaitStats::new());
     let __state_arc = Arc::new(Mutex::new(winapi_state));
     let __present_channel = {
@@ -1087,9 +1152,14 @@ fn handle_with_seeded_mirror() -> (GuestHandle, u64, u64) {
         current_directory: r"C:\App".to_owned(),
         command_line: "mirror.exe".to_owned(),
     };
-    let mut winapi_state =
-        crate::memory::default_winapi_state(&DEFAULT_LAYOUT, Arc::new(Vec::new()), &process)
-            .expect("winapi state");
+    let mut winapi_state = crate::memory::default_winapi_state(
+        &DEFAULT_LAYOUT,
+        Arc::new(Vec::new()),
+        &process,
+        wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID,
+        0,
+    )
+    .expect("winapi state");
     let a = 0x100_u64;
     let a_button = 0x101_u64;
     let menu_handle = 0x0000_0000_6620_0042_u64;

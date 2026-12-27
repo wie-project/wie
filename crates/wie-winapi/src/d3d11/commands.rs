@@ -13,8 +13,8 @@ use anyhow::Result;
 use super::context::{low, record, submit};
 use super::state::{Command, MappedRange, ResourceKind, ResourceRecord};
 use super::{
-    E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, IFACE_COMMAND_LIST, MAP_READ, MAP_WRITE, S_OK,
-    USAGE_DYNAMIC, USAGE_STAGING, alloc_object,
+    E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IFACE_COMMAND_LIST, MAP_READ, MAP_WRITE,
+    S_OK, USAGE_DYNAMIC, USAGE_STAGING, alloc_object,
 };
 use crate::guest_memory::{read_u32, write_u32, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
@@ -143,14 +143,25 @@ pub(super) fn handle_unmap(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     ctx.finish(0)
 }
 
-/// `UpdateSubresource`.
+/// `UpdateSubresource(this, pDstResource, DstSubresource, pDstBox, pSrcData,
+/// SrcRowPitch, SrcDepthPitch)`.
+///
+/// `UpdateSubresource1` (vtable slot 110) takes these same arguments with
+/// `CopyFlags` appended, so both slots decode identically.
 pub(super) fn update_subresource(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let resource = ctx.engine.read_rdx()?;
     let subresource = low(ctx.engine.read_r8()?);
-    let data = ctx.engine.read_r9()?;
-    let row_pitch = low(super::argument(ctx, 4)?);
+    let destination_box = ctx.engine.read_r9()?;
+    let data = super::argument(ctx, 4)?;
+    let row_pitch = low(super::argument(ctx, 5)?);
     if resource == 0 || data == 0 {
         return ctx.finish(E_INVALIDARG);
+    }
+    // A box names the sub-rectangle of the subresource to replace, and the
+    // whole-subresource copy below would overwrite the texels around it. It is
+    // refused rather than widened; every uploader WIE runs passes `NULL`.
+    if destination_box != 0 {
+        return ctx.finish(E_NOTIMPL);
     }
     let Some((rows, row_bytes)) = ctx.state.d3d11().resource(resource).map(|record| {
         (

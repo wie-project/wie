@@ -240,6 +240,9 @@ pub fn run_micro_exe_with_options(
             // `CreateProcess`, so it inherits nothing.
             inherited_handles: Vec::new(),
             std_handles: None,
+            // The harness's own run is the root process.
+            process_id: None,
+            parent_process_id: 0,
         },
     )?;
     // An explicit `None` root means "no bottle, ignore WIE_ROOT" — the

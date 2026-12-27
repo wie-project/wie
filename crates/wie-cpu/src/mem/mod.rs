@@ -22,6 +22,7 @@ mod pagemap;
 pub mod protect;
 mod region;
 mod rw;
+mod va_history;
 mod vad;
 
 #[cfg(test)]
@@ -31,6 +32,9 @@ pub use backend::{GuestMemBackend, PAGE_SIZE, PAGE_SIZE_USIZE};
 pub use mmap_arena::MmapArenaBackend;
 pub use pagemap::{PageMap, PageRun, PageState};
 pub use region::{GuestRegion, RegionKind, RegionTable};
+pub use va_history::{
+    VaEvent, VaOp, recent as va_history_recent, records_for_page as va_records_for_page,
+};
 pub(super) use vad::va_error;
 pub use vad::{
     ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,

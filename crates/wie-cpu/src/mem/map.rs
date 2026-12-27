@@ -11,6 +11,15 @@ impl super::GuestMemory {
         {
             region.host_base = Some(hb);
         }
+        // A fixed region never goes through `VirtualAlloc`, so a fault inside
+        // one has no other record of where its commit came from.
+        super::va_history::record(
+            super::va_history::VaOp::Register,
+            region.base,
+            u64::try_from(region.size).unwrap_or(u64::MAX),
+            0,
+            u64::from(region.host_base.is_some()),
+        );
         self.regions.register(region);
     }
 

@@ -1327,6 +1327,35 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                             },
                         ))
                     }
+                    Ok(WinApiControlSignal::CrossProcessDuplicateRequested {
+                        source_pid,
+                        source_handle,
+                        target_pid,
+                        desired_access,
+                        inherit,
+                        close_source,
+                    }) => {
+                        // `DuplicateHandle` with a source or target in another
+                        // session: the handler holds THIS session's state lock,
+                        // so the two-table copy happens in `session/xproc.rs`
+                        // after the guard is dropped — one session lock at a
+                        // time, which is what keeps a parent and a child that
+                        // duplicate into each other from deadlocking.
+                        let caller_tid = guard.active_tid();
+                        Ok(super::xproc::complete_duplicate(
+                            core,
+                            guard,
+                            caller_tid,
+                            super::xproc::CrossDuplicate {
+                                source_pid,
+                                source_handle,
+                                target_pid,
+                                desired_access,
+                                inherit,
+                                close_source,
+                            },
+                        ))
+                    }
                     Ok(WinApiControlSignal::HostPark { reason }) => {
                         // Per-thread engine: primary regs are already in
                         // `engine`; only persist thread bookkeeping for TLS
@@ -1385,9 +1414,45 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                             guard.present().drain_pending_publishes();
                         }
                         guard.flush_console();
+                        // The same one-line context the unhandled-exception arm
+                        // carries: a process that ends itself through this call
+                        // names its reason in the API that answered just before,
+                        // and the caller RIP names the code that asked for it.
+                        let recent = crate::api_ring::snapshot(core.soft_apis());
+                        let caller_rip = core
+                            .engine()
+                            .read_rsp()
+                            .ok()
+                            .and_then(|rsp| {
+                                let mut slot = [0_u8; 8];
+                                core.engine()
+                                    .mem_read(rsp, &mut slot)
+                                    .ok()
+                                    .map(|()| u64::from_le_bytes(slot))
+                            })
+                            .unwrap_or(0);
+                        // The call site alone does not name the decision: a guest
+                        // ends itself through one shared helper
+                        // (`base::Process::TerminateCurrentProcessImmediately` in
+                        // Chromium), so several different reasons share that RIP and
+                        // only the frames above it tell them apart.
+                        let backtrace =
+                            wie_winapi::port::guest_backtrace(core.engine(), &guard, 16)
+                                .into_iter()
+                                .map(|(frame_rip, frame_rsp)| {
+                                    format!(
+                                        "{frame_rip:#x} ({}) rsp={frame_rsp:#x}",
+                                        crate::thread_rips::va_symbol(&guard, frame_rip)
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" <- ");
                         tracing::warn!(
                             code = format_args!("{code:#x}"),
                             thread = guard.active_tid(),
+                            caller_rip = format_args!("{caller_rip:#x}"),
+                            backtrace = %backtrace,
+                            last_apis = %recent.join(" <- "),
                             "TerminateProcess ends the process"
                         );
                         Ok(Step::Stop(EntryTraceTermination::ExitProcess { code }))
@@ -1741,7 +1806,12 @@ impl super::RuntimeSession {
                                                         .winmm_ref()
                                                         .is_some_and(|w| w.peek_due(now2))
                                                 });
-                                            if due {
+                                            // A pending Ctrl+C / host stop leaves the
+                                            // park the same way, so the pump's
+                                            // boundary check can take it; an
+                                            // infinite wait would otherwise hold
+                                            // the session forever.
+                                            if due || wie_winapi::port::session_stop_pending() {
                                                 timer_wake = true;
                                                 break;
                                             }

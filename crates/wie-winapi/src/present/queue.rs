@@ -170,18 +170,28 @@ pub struct MessageQueue {
 
 impl Default for MessageQueue {
     fn default() -> Self {
+        Self::with_primary_tid(crate::PRIMARY_THREAD_ID)
+    }
+}
+
+impl MessageQueue {
+    /// An empty queue whose host-post fallback thread is `primary_tid`.
+    ///
+    /// The session passes its own primary tid: a guest child's queue must fall
+    /// back to the thread that runs that child's message loop, not to the root
+    /// session's constant.
+    #[must_use]
+    pub fn with_primary_tid(primary_tid: u32) -> Self {
         Self {
             queues: MessageQueues::default(),
             next_message_time: 0,
-            primary_tid: crate::PRIMARY_THREAD_ID,
+            primary_tid,
             signal: Arc::new(MessageSignal::new()),
             wake: crate::wake::WakeHub::default(),
             dialog_depth: 0,
         }
     }
-}
 
-impl MessageQueue {
     /// Push one message into `tid`'s sub-queue with a fresh timestamp and a
     /// zero cursor point.
     ///

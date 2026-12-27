@@ -20,7 +20,6 @@ pub(crate) use std::path::Path;
 pub(crate) use std::sync::OnceLock;
 
 pub(crate) const FIXED_SYSTEM_FILETIME: u64 = 133_485_408_000_000_000;
-pub(crate) const FAKE_CURRENT_PROCESS_ID: u64 = 0x1234;
 const FIXED_TICK_COUNT: u64 = 12_345;
 const FIXED_PERFORMANCE_COUNTER: u64 = 1_000_000;
 const FLS_OUT_OF_INDEXES: u64 = 0xffff_ffff;
@@ -36,6 +35,7 @@ pub(crate) const FAKE_STDERR_HANDLE: u64 = 0x0000_0000_6000_0003;
 const FILE_TYPE_UNKNOWN: u64 = 0x0000;
 const FILE_TYPE_DISK: u64 = 0x0001;
 const FILE_TYPE_CHAR: u64 = 0x0002;
+const FILE_TYPE_PIPE: u64 = 0x0003;
 
 const ANSI_CODE_PAGE: u64 = 1252;
 const OEM_CODE_PAGE: u64 = 437;
@@ -117,7 +117,7 @@ const LANG_EN_US: u64 = 0x0409;
 /// what a double `HeapFree` reports, which the in-guest free stub mirrors.
 pub const ERROR_INVALID_HANDLE: u32 = 6;
 /// Win32 `ERROR_INVALID_PARAMETER` — an argument is malformed.
-pub(crate) const ERROR_INVALID_PARAMETER: u32 = 87;
+pub const ERROR_INVALID_PARAMETER: u32 = 87;
 /// Win32 `NORMAL_PRIORITY_CLASS` — the class WIE runs and reports.
 pub(crate) const NORMAL_PRIORITY_CLASS: u32 = 0x20;
 /// Win32 `ERROR_INSUFFICIENT_BUFFER` — the caller's buffer is too small.
@@ -353,6 +353,7 @@ pub mod os_floor;
 pub mod probe;
 pub mod proc_attributes;
 pub mod process_thread;
+pub mod stack_alloc;
 pub mod string;
 pub mod sync;
 
@@ -380,6 +381,7 @@ pub use normaliz::*;
 pub use probe::*;
 pub use proc_attributes::*;
 pub use process_thread::*;
+pub use stack_alloc::*;
 pub use string::*;
 pub use sync::*;
 
@@ -466,6 +468,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getcomputernamew",
     "getprivateprofilestringa",
     "getprivateprofilestringw",
+    "getprocessheaps",
     "getconsolecp",
     "getconsolecursorinfo",
     "getconsolemode",
@@ -559,7 +562,13 @@ pub(crate) const EXPORTS: &[&str] = &[
     "interlockedpushentryslist",
     "interlockedincrement",
     "interlockedincrement64",
+    "heapcompact",
     "heapdestroy",
+    "heaplock",
+    "heapqueryinformation",
+    "heapunlock",
+    "heapvalidate",
+    "heapwalk",
     "isdebuggerpresent",
     "isprocessorfeaturepresent",
     "iswow64process",
@@ -1089,6 +1098,12 @@ pub fn dispatch_kernel32_extra(
         "openfilemappinga" => Ok(Some(ipc::handle_open_file_mapping_a(ctx)?)),
         // Mock-data stubs
         "heapdestroy" => Ok(Some(handle_heap_destroy(ctx)?)),
+        "heapcompact" => Ok(Some(handle_heap_compact(ctx)?)),
+        "heaplock" => Ok(Some(handle_heap_lock(ctx)?)),
+        "heapqueryinformation" => Ok(Some(handle_heap_query_information(ctx)?)),
+        "heapunlock" => Ok(Some(handle_heap_unlock(ctx)?)),
+        "heapvalidate" => Ok(Some(handle_heap_validate(ctx)?)),
+        "heapwalk" => Ok(Some(handle_heap_walk(ctx)?)),
         "isdebuggerpresent" => Ok(Some(handle_is_debugger_present(ctx)?)),
         "debugbreak" => Ok(Some(handle_debug_break(ctx)?)),
         "outputdebugstringa" => Ok(Some(handle_output_debug_string_a(ctx)?)),
@@ -1115,6 +1130,7 @@ pub fn dispatch_kernel32_extra(
         "getcomputernamea" => Ok(Some(handle_get_computer_name_a(ctx)?)),
         "getcomputernameexw" => Ok(Some(handle_get_computer_name_ex_w(ctx)?)),
         "getprivateprofilestringw" => Ok(Some(handle_get_private_profile_string_w(ctx)?)),
+        "getprocessheaps" => Ok(Some(handle_get_process_heaps(ctx)?)),
         "getprivateprofilestringa" => Ok(Some(handle_get_private_profile_string_a(ctx)?)),
         "getusernamew" => Ok(Some(handle_get_user_name_w(ctx)?)),
         "getusernamea" => Ok(Some(handle_get_user_name_a(ctx)?)),
@@ -1359,14 +1375,13 @@ pub fn dispatch_kernel32_extra(
     }
 }
 
-const DEFAULT_WORKER_STACK: usize = 0x10_0000;
-// Guest VA region for worker stacks (distinct from primary stack at 0x2000_0000).
-const WORKER_STACK_REGION_BASE: u64 = 0x0000_0000_2200_0000;
-const WORKER_STACK_STRIDE: u64 = 0x0000_0000_0020_0000;
 // Windows x64 CALL/thread entry frame: 0x20 home space + 0x8 return address.
 const THREAD_ENTRY_HOME_AND_RET: usize = 0x28;
 
 const CREATE_SUSPENDED: u32 = 0x4;
+/// `CreateThread`'s `dwCreationFlags` bit: `dwStackSize` is the whole
+/// reservation rather than only the initial commit.
+const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
 const PAGE_READWRITE: u32 = 0x04;

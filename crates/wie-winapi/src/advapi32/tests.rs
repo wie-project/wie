@@ -1092,6 +1092,95 @@ fn test_get_token_information_reports_the_logon_sid() {
 }
 
 #[test]
+fn test_crypt_context_add_ref_keeps_the_provider_alive_until_the_last_release() {
+    const PROV_VA: u64 = 0x4000;
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const PP_PROVTYPE: u64 = 16;
+    const DATA: u64 = 0x3000;
+    const LENGTH: u64 = 0x3100;
+
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    write_regs(&mut engine, PROV_VA, 0, 0, 1);
+    write_stack_args(&mut engine, 0, 0);
+    let res = dispatch_advapi32_extra(
+        &mut HandlerContext::new(&mut engine, test_env(), &mut state),
+        "CryptAcquireContextW",
+    )
+    .expect("CryptAcquireContextW")
+    .expect("dispatched");
+    assert_eq!(res.return_value, 1);
+    let h_prov = u64::from_le_bytes(
+        read_bytes_at(&mut engine, PROV_VA, 8)
+            .try_into()
+            .expect("8-byte HCRYPTPROV"),
+    );
+
+    // A NULL `pdwReserved` and zero flags take a second reference.
+    write_regs(&mut engine, h_prov, 0, 0, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "CryptContextAddRef"),
+        1
+    );
+    assert_eq!(state.process.last_error, 0);
+
+    // The first release drops one reference: the provider still answers a
+    // query, and only the second release frees it.
+    write_regs(&mut engine, h_prov, 0, 0, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "CryptReleaseContext"),
+        1
+    );
+    engine
+        .mem_write(LENGTH, &4_u32.to_le_bytes())
+        .expect("seed length");
+    write_regs(&mut engine, h_prov, PP_PROVTYPE, DATA, LENGTH);
+    write_stack_arg(&mut engine, 4, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "CryptGetProvParam"),
+        1,
+        "a doubly-referenced provider survives its first release"
+    );
+    write_regs(&mut engine, h_prov, 0, 0, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "CryptReleaseContext"),
+        1
+    );
+    engine
+        .mem_write(LENGTH, &4_u32.to_le_bytes())
+        .expect("seed length");
+    write_regs(&mut engine, h_prov, PP_PROVTYPE, DATA, LENGTH);
+    write_stack_arg(&mut engine, 4, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "CryptGetProvParam"),
+        0,
+        "the last release frees the provider"
+    );
+
+    // Reserved/flags must be NULL/zero, and an unknown handle is invalid.
+    write_regs(&mut engine, h_prov, 0x5000, 0, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "CryptContextAddRef"),
+        0
+    );
+    assert_eq!(state.process.last_error, ERROR_INVALID_PARAMETER);
+    write_regs(&mut engine, h_prov, 0, 1, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "CryptContextAddRef"),
+        0
+    );
+    assert_eq!(state.process.last_error, ERROR_INVALID_PARAMETER);
+    write_regs(&mut engine, 0xDEAD_BEEF, 0, 0, 0);
+    assert_eq!(
+        dispatch_advapi32(&mut engine, &mut state, "CryptContextAddRef"),
+        0
+    );
+    assert_eq!(state.process.last_error, ERROR_INVALID_HANDLE);
+}
+
+#[test]
 fn test_crypt_derive_key_derives_handle_and_validates_inputs() {
     const CALG_SHA_256: u64 = 0x800c;
     const CALG_AES_256: u64 = 0x6610;

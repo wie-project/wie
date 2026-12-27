@@ -14,9 +14,9 @@ LDFLAGS  := -nostdlib -Wl,--subsystem,console -Wl,--entry,entry
 # Ordinary CRT-linked apps (independent-style): full toolchain defaults.
 CRT_CFLAGS := -O2
 
-.PHONY: all clean heap_alloc process_ids heap_core write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park
+.PHONY: all clean heap_alloc process_ids heap_core heap_stress heap_create_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes dll_tests game_exes interactive_exes ucrt_coverage gui_exes print_bmp version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup xproc_share
 
-all: heap_alloc process_ids heap_core write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park
+all: heap_alloc process_ids heap_core heap_stress heap_create_stress write_file read_file modules relative_path crt_hello long_loop chain_hops cpu_math div_rem cpu_string cpu_fp winapi_heap cli_args tls_basic cs_reenter thread_create_join cs_two_threads event_handshake interlocked_basic mt_stress vfs_roundtrip rep_lengths cross_page_smc mt_contention mt_worker_fault stack_churn terminate_self mt_atomics mt_cas128 console_hello console_cells pt_basic pt_cond rand_test snake cpp_exes game_exes interactive_exes dll_tests ucrt_coverage gui_exes version_query crypt_hash setupapi_list dbghelp_stub gdi_alpha ime_noop ws2_echo http_get ole_com shell_folders reg_roundtrip user32_enum user32_char gdi_regions comctl_toolbar winmm_audio msvcrt_gaps wininet_http gl_quad dir_watch ole_clip font_enum child_proc spawn_child worker_spawn mbwc_lasterror istextunicode cpu_rare_int cpu_rare_sys cpu_rare_x87 cpu_rare_simd gui_d3d9_bench wine_primordial_dlls wine_wave3_dlls iocp_park mojo_pipe xproc_dup xproc_share
 
 $(OUT):
 	mkdir -p $(OUT)
@@ -24,6 +24,8 @@ $(OUT):
 heap_alloc: $(OUT)/heap_alloc.exe
 process_ids: $(OUT)/process_ids.exe
 heap_core: $(OUT)/heap_core.exe
+heap_stress: $(OUT)/heap_stress.exe
+heap_create_stress: $(OUT)/heap_create_stress.exe
 write_file: $(OUT)/write_file.exe
 read_file: $(OUT)/read_file.exe
 modules: $(OUT)/modules.exe
@@ -57,6 +59,7 @@ cpu_rare_sys: $(OUT)/cpu_rare_sys.exe
 cpu_rare_x87: $(OUT)/cpu_rare_x87.exe
 cpu_rare_simd: $(OUT)/cpu_rare_simd.exe
 mt_worker_fault: $(OUT)/mt_worker_fault.exe
+stack_churn: $(OUT)/stack_churn.exe
 terminate_self: $(OUT)/terminate_self.exe
 console_hello: $(OUT)/console_hello.exe
 console_cells: $(OUT)/console_cells.exe
@@ -90,6 +93,22 @@ $(OUT)/process_ids.exe: process_ids/main.c | $(OUT)
 	@echo "built $@"
 
 $(OUT)/heap_core.exe: heap_core/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# HEAP (heap_stress): 8 threads, interleaved HeapAlloc/HeapFree of mixed sizes,
+# cross-thread frees through a CRITICAL_SECTION mailbox, full-block pattern
+# verification (double hand-out / write-after-free) and a per-thread cache flush
+# at thread exit.
+$(OUT)/heap_stress.exe: heap_stress/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# HEAP (heap_create_stress): four HeapCreate heaps (growable, HEAP_ZERO_MEMORY,
+# fixed 1 MiB, HEAP_NO_SERIALIZE) under 8 threads with per-heap mailboxes for
+# cross-thread frees, HeapReAlloc growth, a wrong-heap free that must be refused,
+# and a HeapDestroy while the other heaps stay live.
+$(OUT)/heap_create_stress.exe: heap_create_stress/main.c | $(OUT)
 	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
 	@echo "built $@"
 
@@ -238,6 +257,12 @@ $(OUT)/cpu_rare_simd.exe: cpu_rare_simd/main.c | $(OUT)
 
 # A worker dies on an invalid access while the primary exits 0 (the false green
 # `trace.rs` now reports as a RuntimeStop).
+# Thread-stack churn: 500 create/join cycles of 8 MiB stacks in waves of 16,
+# each thread diving ~6 MiB deep and checking GetCurrentThreadStackLimits.
+$(OUT)/stack_churn.exe: stack_churn/main.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
 $(OUT)/mt_worker_fault.exe: mt_worker_fault/main.c | $(OUT)
 	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
 	@echo "built $@"
@@ -675,18 +700,22 @@ $(OUT)/font_enum.exe: font_enum/main.c | $(OUT)
 	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lgdi32 -luser32
 	@echo "built $@"
 
-# KERNEL32 (child_proc): the child spawned by spawn_child; exits 42.
+# KERNEL32 (child_proc): the child spawned by spawn_child. Verifies its own
+# identity (pid == TEB.ClientId.UniqueProcess == PROCESS_BASIC_INFORMATION's
+# UniqueProcessId) and publishes it for the parent, then exits 42.
+# `-lntdll` for NtQueryInformationProcess: mingw's default libraries stop at
+# kernel32/msvcrt.
 child_proc: $(OUT)/child_proc.exe
 
 $(OUT)/child_proc.exe: child_proc/main.c | $(OUT)
-	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $<
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lntdll
 	@echo "built $@"
 
 # KERNEL32 (spawn_child): CreateProcessW -> WaitForSingleObject -> GetExitCodeProcess==42.
 spawn_child: $(OUT)/spawn_child.exe
 
 $(OUT)/spawn_child.exe: spawn_child/main.c | $(OUT)
-	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $<
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $< -lpsapi
 	@echo "built $@"
 
 # KERNEL32 (worker_spawn): a WORKER thread's CreateProcessW -> wait -> exit
@@ -728,3 +757,61 @@ $(OUT)/wine_wave3_dlls.exe: wine_wave3_dlls/main.c | $(OUT)
 	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $<
 	@echo "built $@"
 
+
+# KERNEL32 + named pipes + IOCP (mojo_pipe): the browser<->child Mojo channel
+# handshake. The parent creates an overlapped duplex named pipe, marks the
+# client end inheritable, and spawns mojo_child.exe with
+# PROC_THREAD_ATTRIBUTE_HANDLE_LIST plus the handle VALUE on the command line;
+# both sides then read and write through their own IO completion ports. This is
+# the shape content/child/child_thread_impl.cc depends on, and a child that
+# cannot resolve the handle kills itself after its grace period.
+mojo_pipe: $(OUT)/mojo_pipe.exe $(OUT)/mojo_child.exe
+
+$(OUT)/mojo_pipe.exe: mojo_pipe/main.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $<
+	@echo "built $@"
+
+$(OUT)/mojo_child.exe: mojo_pipe/child.c | $(OUT)
+	$(MINGW_CC) $(CRT_CFLAGS) -o $@ $<
+	@echo "built $@"
+
+# The same handshake, freestanding: no CRT, no guest heap, no printf, so it can
+# be run while the CRT heap is under repair and still prove the pipe, the
+# inheritance and the completion port.
+$(OUT)/mojo_pipe_fs.exe: mojo_pipe/freestanding.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/mojo_child_fs.exe: mojo_pipe/child_freestanding.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# Cross-process DuplicateHandle, freestanding: the parent duplicates an event
+# and a section INTO the child (a process handle from CreateProcess) and the
+# child pulls an event OUT of the parent's table (OpenProcess(ppid)). The CRT
+# variant does not exist on purpose — this pair is the one that has to be
+# verifiable while the guest heap is under repair.
+xproc_dup: $(OUT)/xproc_dup_fs.exe $(OUT)/xproc_dup_child_fs.exe
+
+$(OUT)/xproc_dup_fs.exe: xproc_dup/freestanding.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/xproc_dup_child_fs.exe: xproc_dup/child_freestanding.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+# LIVE shared memory across processes, freestanding: both sides hold their view
+# of one anonymous section open at the same time, so the parent's bytes have to
+# reach the child's view without any unmap (and the child's have to reach the
+# parent's). This is the shape Chromium's ipcz `NodeLinkMemory` depends on, and
+# a section model that copies at map time fails it at step 43.
+xproc_share: $(OUT)/xproc_share_fs.exe $(OUT)/xproc_share_child_fs.exe
+
+$(OUT)/xproc_share_fs.exe: xproc_share/freestanding.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"
+
+$(OUT)/xproc_share_child_fs.exe: xproc_share/child_freestanding.c | $(OUT)
+	$(MINGW_CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lkernel32
+	@echo "built $@"

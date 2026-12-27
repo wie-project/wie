@@ -168,7 +168,13 @@ fn nt_query_information_process_writes_pbi() {
     );
     assert_eq!(
         u64::from_le_bytes(buf[32..40].try_into().unwrap()),
-        FAKE_PROCESS_ID
+        u64::from(wie_cpu::guest_layout::ROOT_GUEST_PROCESS_ID),
+        "UniqueProcessId is this session's pid"
+    );
+    assert_eq!(
+        u64::from_le_bytes(buf[40..48].try_into().unwrap()),
+        0,
+        "the root session has no parent pid"
     );
     assert_eq!(read_guest_u64(&mut engine, ret_len_va), PBI_SIZE);
 

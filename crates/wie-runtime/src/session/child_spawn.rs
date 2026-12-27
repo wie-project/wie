@@ -74,20 +74,39 @@ pub(crate) fn spawn_child_process(
     } = request;
 
     // Snapshot the parent's volume roots while the state lock is held so the
-    // child sees the same C:\ / D:\ mapping.
-    let (bottle_root, drive_d_root) = {
+    // child sees the same C:\ / D:\ mapping, its idle policy so the child
+    // waits where the parent waits, and the PARENT's pid, which the
+    // child reports as `InheritedFromUniqueProcessId` and which a child of a
+    // child must state as the spawning session, not the root.
+    let (bottle_root, drive_d_root, idle_policy, parent_pid) = {
         let winapi_state = &mut *guard;
         (
             winapi_state.volumes().bottle_root.clone(),
             winapi_state.volumes().drive_d_root.clone(),
+            // The child inherits the parent's idle policy. It is a property of
+            // the RUN (does an empty message queue mean "this guest is done"),
+            // not of the process: a GUI or `--persistent` parent yields on an
+            // idle queue because its children — Chromium's GPU, utility and
+            // renderer processes — all sit in message loops, and a synthesized
+            // `WM_QUIT` is a command to shut down a process that expected to
+            // wait. Only a parent that itself runs under `ExitOnIdle` (the
+            // trace paths and the regression tests) hands that policy down.
+            winapi_state.window_state().message_queue_idle_policy,
+            winapi_state.process.process_id,
         )
     };
     drop(guard);
 
-    // The child's primary thread keeps the session-wide primary tid, so the
-    // reported `dwThreadId` is the same constant the parent's own primary uses.
-    let child_primary_tid = core.primary_tid();
+    // The pid is allocated first: everything else about the child's identity —
+    // its primary tid, its TEB, `GetCurrentProcessId` — derives from it, so the
+    // `dwProcessId` the parent writes into `PROCESS_INFORMATION` is the value
+    // the child's own `GetCurrentProcessId` will answer.
     let pid = core.with_locked(|_, winapi_state| winapi_state.scheduler().alloc_child_pid());
+    // The child's primary thread lives in the TID block this pid owns, so it is
+    // distinct from the parent's primary instead of the same constant reported
+    // twice: `GetCurrentThreadId` is a system-wide namespace, and a guest that
+    // keys per-thread tables on it would otherwise conflate the two processes.
+    let child_primary_tid = wie_winapi::port::session_primary_tid(pid);
     let (h_process, proc_obj) =
         core.with_locked(|_, winapi_state| winapi_state.scheduler().register_process(pid));
     let (h_thread, thread_obj) =
@@ -105,18 +124,24 @@ pub(crate) fn spawn_child_process(
     // answers, so a child whose PE cannot be loaded still fails the spawn, as
     // it did when the build ran inline.
     let (built, built_report) = std::sync::mpsc::channel::<Result<(), String>>();
+    // The command line is what tells a multi-process guest's children apart:
+    // Chromium's `--type=…` is the only thing that says which child this is,
+    // and every other child log line is unmatchable without it.
+    let child_args = guest_args.join(" ");
     let spawned = std::thread::Builder::new()
         .name(format!("wie-child-{pid}"))
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let mut child = match crate::RuntimeSession::new_with_options(
                 &host_path,
-                wie_winapi::port::MessageQueueIdlePolicy::ExitOnIdle,
+                idle_policy,
                 crate::DEFAULT_LAYOUT,
                 crate::SessionOptions {
                     bottle_root,
                     drive_d_root,
                     guest_args,
+                    process_id: Some(pid),
+                    parent_process_id: parent_pid,
                     // `bInheritHandles`: objects re-register under the parent's
                     // handle values, and `STARTF_USESTDHANDLES` redirects the
                     // child's stdin/stdout/stderr onto them.
@@ -140,11 +165,14 @@ pub(crate) fn spawn_child_process(
             // One line per guest child saying which backend it got: a child that
             // joins the parent's VM (`vm`) or had to fall back to the
             // interpreter (`iced`), which is the difference between milliseconds
-            // and seconds of boot.
+            // and seconds of boot. The command line rides along because a
+            // multi-process guest is unreadable without it: Chromium's
+            // `--type=…` is the only thing that says which child this is.
             tracing::info!(
                 target: "wiegui",
                 pid,
                 backend = %child.cpu_backend(),
+                args = %child_args,
                 "child guest process started"
             );
             built.send(Ok(())).ok();

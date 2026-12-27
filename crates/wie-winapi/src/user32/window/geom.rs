@@ -293,11 +293,11 @@ pub fn handle_get_window_thread_process_id(
         return ctx.finish(0);
     }
 
-    // One guest process: the PID is the same one `KERNEL32!GetCurrentProcessId`
-    // reports, so a guest that asserts `pid == GetCurrentProcessId()` holds.
+    // The PID is the same one `KERNEL32!GetCurrentProcessId` reports for this
+    // session, so a guest that asserts `pid == GetCurrentProcessId()` holds —
+    // Chromium's `WindowImpl::Init` does exactly that.
     if process_id_va != 0 {
-        let process_id =
-            u32::try_from(crate::kernel32::FAKE_CURRENT_PROCESS_ID & 0xffff_ffff).unwrap_or(0);
+        let process_id = state.process.process_id;
 
         write_guest_u32(engine, process_id_va, process_id)?;
     }

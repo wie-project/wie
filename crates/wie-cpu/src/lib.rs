@@ -66,7 +66,8 @@ pub use mem::{
     GUEST_ALLOC_GRANULARITY, GuestMemBackend, GuestMemory, GuestRegion, MEM_COMMIT, MEM_DECOMMIT,
     MEM_FREE, MEM_IMAGE, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MemType, MemoryBasicInformation,
     MmapArenaBackend, PAGE_SIZE, PAGE_SIZE_USIZE, PageMap, PageRun, PageState, RegionKind,
-    RegionTable, VadNode, VadTable, align_down, align_up, win32_from_cpu_error,
+    RegionTable, VaEvent, VaOp, VadNode, VadTable, align_down, align_up, va_history_recent,
+    va_records_for_page, win32_from_cpu_error,
 };
 pub use regs::{RegFile, Rflags, ThreadContext};
 /// SIMD pixel helpers for the GUI present path (NEON on aarch64).
@@ -349,6 +350,69 @@ pub trait CpuEngine: Send {
     /// `mem_write`.
     fn host_slice_mut(&self, _address: u64, _len: usize) -> Option<&mut [u8]> {
         None
+    }
+
+    /// Atomically swap `value` into the 32-bit guest word at `address`, and
+    /// return the word that was there.
+    ///
+    /// Exists for a lock that guest code also takes: the guest acquires it with
+    /// a locked `xchg` on guest memory, so the host side has to be an atomic
+    /// read-modify-write on the same bytes. A host `mem_read` followed by a
+    /// `mem_write` would let both sides believe they hold it, and a lock that
+    /// only one side honours is no lock.
+    ///
+    /// # Errors
+    /// The address is unmapped, denied by software permissions, executable (the
+    /// one span a host store must never make), or straddles a page.
+    fn mem_atomic_swap_u32(&mut self, address: u64, _value: u32) -> Result<u32, CpuError> {
+        Err(CpuError::Message(format!(
+            "atomic guest access at {address:#x} is not supported by this backend"
+        )))
+    }
+
+    /// Atomically compare-and-swap the 64-bit guest word at `address`: returns
+    /// `(swapped, previous)`.
+    ///
+    /// The host half of a lock-free loop guest code also runs against the same
+    /// word — the process heap's bump cursor, where a read followed by a write
+    /// hands the same bytes to two allocators. Both this and the guest's own
+    /// locked `cmpxchg` are atomics on one shared page, so they serialise.
+    ///
+    /// # Errors
+    /// The address is unmapped, denied by software permissions, executable, or
+    /// not 8-byte aligned; `Err` from this method means "this backend cannot
+    /// make the access atomic", never "the swap lost a race" (that is
+    /// `Ok((false, _))`).
+    fn mem_atomic_cas_u64(
+        &mut self,
+        address: u64,
+        _expected: u64,
+        _new: u64,
+    ) -> Result<(bool, u64), CpuError> {
+        Err(CpuError::Message(format!(
+            "atomic guest access at {address:#x} is not supported by this backend"
+        )))
+    }
+
+    /// Atomically compare-and-swap the 16-byte guest cell at `address`:
+    /// returns `(swapped, previous)` with the low quadword in the low half.
+    ///
+    /// The 16-byte twin of [`Self::mem_atomic_cas_u64`], and the one that
+    /// matters for a shared free list: the head pointer and its ABA tag move as
+    /// a pair, so a stale-`tag` retry can never observe a half-updated cell.
+    ///
+    /// # Errors
+    /// The address is unmapped, denied by software permissions, executable, or
+    /// not 16-byte aligned.
+    fn mem_atomic_cas_u128(
+        &mut self,
+        address: u64,
+        _expected: u128,
+        _new: u128,
+    ) -> Result<(bool, u128), CpuError> {
+        Err(CpuError::Message(format!(
+            "atomic guest access at {address:#x} is not supported by this backend"
+        )))
     }
 
     /// Copy `len` bytes guest→guest with `memmove` semantics.
@@ -635,6 +699,25 @@ impl CpuEngine for Box<dyn CpuEngine> {
     }
     fn host_slice_mut(&self, address: u64, len: usize) -> Option<&mut [u8]> {
         (**self).host_slice_mut(address, len)
+    }
+    fn mem_atomic_swap_u32(&mut self, address: u64, value: u32) -> Result<u32, CpuError> {
+        (**self).mem_atomic_swap_u32(address, value)
+    }
+    fn mem_atomic_cas_u64(
+        &mut self,
+        address: u64,
+        expected: u64,
+        new: u64,
+    ) -> Result<(bool, u64), CpuError> {
+        (**self).mem_atomic_cas_u64(address, expected, new)
+    }
+    fn mem_atomic_cas_u128(
+        &mut self,
+        address: u64,
+        expected: u128,
+        new: u128,
+    ) -> Result<(bool, u128), CpuError> {
+        (**self).mem_atomic_cas_u128(address, expected, new)
     }
     fn mem_copy(&mut self, dst: u64, src: u64, len: usize) -> bool {
         (**self).mem_copy(dst, src, len)

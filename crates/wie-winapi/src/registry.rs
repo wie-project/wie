@@ -255,6 +255,33 @@ impl RegistryState {
         deleted
     }
 
+    /// Move a key, and every value at or below it, under a new name.
+    ///
+    /// `RegRenameKey` semantics for this model: the whole subtree follows the
+    /// key, and the store keeps `to`'s spelling. Returns `false` when the
+    /// source has no values *and* no descendants, which the caller reports as
+    /// `ERROR_FILE_NOT_FOUND`.
+    pub fn rename_key(&mut self, from: &str, to: &str) -> bool {
+        let prefix = format!("{from}\\");
+        // A rename onto an existing key is `ERROR_ALREADY_EXISTS`; the caller
+        // checks that first, so reaching here means the target is free.
+        let mut moved: Vec<(String, Vec<RegistryValue>)> = Vec::new();
+        self.values.retain(|key, values| {
+            if key.as_str() == from || key.starts_with(&prefix) {
+                let suffix = key.get(from.len()..).unwrap_or("");
+                moved.push((format!("{to}{suffix}"), std::mem::take(values)));
+                false
+            } else {
+                true
+            }
+        });
+        let renamed = !moved.is_empty();
+        for (key, values) in moved {
+            self.values.insert(key, values);
+        }
+        renamed
+    }
+
     /// Write the whole value map through to the bottle's hive file.
     ///
     /// Write-through on every mutation, not on shutdown: a kill -9 after a
@@ -686,6 +713,33 @@ mod tests {
         assert!(store.delete_value(path, "fWrap"));
         assert!(!store.delete_value(path, "fWrap"));
         assert!(store.values.is_empty());
+    }
+
+    #[test]
+    fn rename_key_moves_the_values_and_the_whole_subtree() {
+        let mut store = RegistryState::default();
+        let from = r"HKCU\Software\Old";
+        let to = r"HKCU\Software\New";
+        store.set_value(
+            from,
+            RegistryValue::new("value".into(), REG_DWORD, 1_u32.to_le_bytes().to_vec()),
+        );
+        store.set_value(
+            r"HKCU\Software\Old\Child",
+            RegistryValue::new("nested".into(), REG_DWORD, 2_u32.to_le_bytes().to_vec()),
+        );
+        assert!(store.rename_key(from, to));
+        assert!(!store.has_key(from), "the old name is gone");
+        assert!(store.get_value(to, "value").is_some());
+        assert!(
+            store
+                .get_value(r"HKCU\Software\New\Child", "nested")
+                .is_some(),
+            "a subkey follows its parent's rename"
+        );
+        // A source that carries nothing is not a rename: the caller reports
+        // `ERROR_FILE_NOT_FOUND` from the `false`.
+        assert!(!store.rename_key(r"HKCU\Software\Absent", r"HKCU\Software\Other"));
     }
 
     #[test]
