@@ -13,6 +13,7 @@
 
 pub mod advapi32;
 pub mod audio;
+pub mod auth_packages;
 pub mod bcrypt;
 pub mod bottle;
 // ADR-0005: the named capabilities a handler may ask for, and the narrowed
@@ -28,15 +29,23 @@ pub mod clipboard;
 pub mod color;
 pub mod console;
 pub mod crt;
+pub mod ctapi32;
 pub mod d3d9;
 pub mod d3d9_render;
 pub mod d3d9_shader;
+pub mod d3dcompiler;
+pub mod dcomp;
 pub mod device_stubs;
 pub mod dinput;
 pub mod dll_lifecycle;
 pub mod dll_loader;
 pub mod dnsapi;
+pub mod dwrite;
+pub mod dxcore;
+pub mod dxgi;
 pub mod dynamic_apis;
+pub mod graphicscapture;
+mod host_com;
 pub mod pthread;
 mod stage_timer;
 pub use dynamic_apis::{DYNAMIC_FAKE_APIS, PREPLANTED_SOFT_APIS, resolve_get_proc_address};
@@ -59,19 +68,25 @@ pub mod idle;
 pub mod imm32;
 pub mod iphlpapi;
 pub mod kernel32;
+pub mod localspl;
 pub mod lock_order;
+pub mod mf;
 pub mod mingw_dispatch;
 pub mod msimg32;
 pub mod msvc_eh;
 pub mod netapi32;
 pub mod ntdll;
+pub mod opencl;
 pub mod opengl32;
 pub mod present;
+pub mod qcap;
 mod registry;
 pub mod secur32;
 pub mod seh;
 pub mod setupapi;
 pub mod shlwapi;
+pub mod vulkan;
+pub mod xaudio2;
 // Guest-DLL export override mechanism (host handlers for a guest module's
 // exports) and the SDL2 pixel movers it serves. Both are crate-internal: the
 // only public surface stays `port` (ADR-0006).
@@ -93,6 +108,7 @@ pub mod winhttp;
 pub mod wininet;
 pub mod winmm;
 pub mod winspool;
+pub mod wpcap;
 pub mod ws2_32;
 pub use bottle::{bottle_root_from_env, drive_d_from_env, guest_path_to_host};
 pub use exception::{RuntimeFunction, lookup_function_entry};
