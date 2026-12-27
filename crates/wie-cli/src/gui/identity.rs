@@ -176,6 +176,11 @@ struct DockIcon {
     rep: Retained<NSBitmapImageRep>,
 }
 
+/// `image` for AppKit, one pixel to a point.
+pub(crate) fn ns_image(image: &RgbaImage) -> Option<Retained<NSImage>> {
+    dock_icon(image).map(|icon| icon.image)
+}
+
 /// Build an `NSImage` from non-premultiplied RGBA8 pixels.
 ///
 /// The rep's format declares exactly the buffer layout: 8-bit samples, four
@@ -252,7 +257,7 @@ fn icon_geometry(image: &NSImage) -> Option<(f64, f64, isize, isize)> {
 /// types are widened here — so the caller always gets the one layout AppKit's
 /// `NSBitmapImageRep` is told to expect.
 #[must_use]
-fn decode_png(bytes: &[u8]) -> Option<RgbaImage> {
+pub(crate) fn decode_png(bytes: &[u8]) -> Option<RgbaImage> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;

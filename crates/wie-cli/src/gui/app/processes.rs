@@ -53,7 +53,13 @@ pub(super) struct GuestApps {
     proxy: EventLoopProxy<WieEvent>,
     /// When to look at what became of a quit the programs were asked for.
     quit_check: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    desktop: super::desktop::Desktop,
 }
+
+/// Stands for the root where children have their process id; no process has 0.
+#[cfg(target_os = "macos")]
+const ROOT: u32 = 0;
 
 /// How long a program has to react to a quit.
 const QUIT_PATIENCE: Duration = Duration::from_secs(3);
@@ -85,6 +91,8 @@ impl GuestApps {
             front_handle,
             proxy,
             quit_check: None,
+            #[cfg(target_os = "macos")]
+            desktop: super::desktop::Desktop::default(),
         }
     }
 
@@ -147,6 +155,12 @@ impl GuestApps {
                 let Some(child) = self.children.get_mut(&pid) else {
                     return;
                 };
+                #[cfg(target_os = "macos")]
+                {
+                    let name = child.app.as_ref().map(|app| app.identity.name.as_str());
+                    let name = name.unwrap_or(&self.root.identity.name);
+                    self.desktop.serve(pid, &child.handle, name);
+                }
                 let first = child.app.is_none();
                 if first && child.handle.visible_top_levels().is_empty() {
                     return;
@@ -171,6 +185,8 @@ impl GuestApps {
             }
             ChildEvent::Ended => {
                 drop(self.children.remove(&pid));
+                #[cfg(target_os = "macos")]
+                self.desktop.forget(pid);
                 if self.root.handle.is_none() {
                     self.leave_to_heir(event_loop);
                 } else if self.front == Some(pid) {
@@ -225,6 +241,8 @@ impl GuestApps {
 
     /// The root has ended: the run goes on for as long as a child has windows.
     fn leave_to_heir(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        self.desktop.forget(ROOT);
         match self.heir() {
             Some(pid) if !self.root.quit_requested => {
                 self.root.end();
@@ -289,7 +307,13 @@ impl ApplicationHandler<WieEvent> for GuestApps {
                 self.front_app().user_event(event_loop, event)
             }
             event @ WieEvent::ScriptWindow(_) => self.front_app().user_event(event_loop, event),
-            event => self.root.user_event(event_loop, event),
+            event => {
+                #[cfg(target_os = "macos")]
+                if let Some(handle) = &self.root.handle {
+                    self.desktop.serve(ROOT, handle, &self.root.identity.name);
+                }
+                self.root.user_event(event_loop, event);
+            }
         }
     }
 }
