@@ -220,6 +220,8 @@ pub struct WindowState {
     pub(crate) window_long_ptr_values: Vec<(u64, i64, u64)>,
     pub(crate) icons: crate::user32::icons::IconStore,
     pub(crate) desktop: crate::desktop::DesktopState,
+    pub(crate) monitor_walks: Vec<crate::user32::display::MonitorWalk>,
+    pub(crate) monitor_walks_started: u64,
     /// Per-window property list (`SetPropW`/`GetPropW`/`RemovePropW`):
     /// `(hwnd, name, value)`.
     pub(crate) window_props: Vec<(u64, String, u64)>,
@@ -627,6 +629,8 @@ impl Default for WindowState {
         Self {
             icons: crate::user32::icons::IconStore::default(),
             desktop: crate::desktop::DesktopState::default(),
+            monitor_walks: Vec::new(),
+            monitor_walks_started: 0,
             dialog_result_va: 0,
             modal_frames: foldhash::HashMap::new(),
             next_window_class_atom: 0xC000,

@@ -66,7 +66,7 @@ pub fn handle_copy_image(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 fn write_devmode_w(
     engine: &mut dyn wie_cpu::CpuEngine,
     mode_va: u64,
-    display: crate::state::DisplayMetrics,
+    monitor: crate::monitors::Monitor,
 ) -> Result<()> {
     // DEVMODEW layout (Win64; SDL's WIN_GetDisplayModeFromDevMode / WIN_InitModes
     // reads these compiled offsets — the struct is 220 = 0xDC bytes):
@@ -83,6 +83,7 @@ fn write_devmode_w(
     const DM_PELSWIDTH: u32 = 0x0008_0000;
     const DM_PELSHEIGHT: u32 = 0x0010_0000;
     const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+    let (left, top, right, bottom) = monitor.rect;
     let mut buf = [0_u8; DMSIZE as usize];
     buf[0x40..0x42].copy_from_slice(&DMSPECVERSION.to_le_bytes());
     buf[0x42..0x44].copy_from_slice(&DMSPECVERSION.to_le_bytes());
@@ -95,10 +96,12 @@ fn write_devmode_w(
         | DM_DISPLAYFLAGS
         | DM_DISPLAYFREQUENCY;
     buf[0x48..0x4C].copy_from_slice(&fields.to_le_bytes()); // dmFields
-    // dmPosition = {0,0} (already zeroed), dmDisplayOrientation = DMDO_DEFAULT (0).
+    buf[0x4C..0x50].copy_from_slice(&left.to_le_bytes()); // dmPosition
+    buf[0x50..0x54].copy_from_slice(&top.to_le_bytes());
+    // dmDisplayOrientation = DMDO_DEFAULT (0).
     buf[0xA8..0xAC].copy_from_slice(&32_u32.to_le_bytes()); // dmBitsPerPel
-    let pels_width = u32::try_from(display.width).unwrap_or(0);
-    let pels_height = u32::try_from(display.height).unwrap_or(0);
+    let pels_width = right.abs_diff(left);
+    let pels_height = bottom.abs_diff(top);
     buf[0xAC..0xB0].copy_from_slice(&pels_width.to_le_bytes()); // dmPelsWidth
     buf[0xB0..0xB4].copy_from_slice(&pels_height.to_le_bytes()); // dmPelsHeight
     buf[0xB8..0xBC].copy_from_slice(&60_u32.to_le_bytes()); // dmDisplayFrequency
@@ -124,13 +127,17 @@ fn is_reported_mode(mode_index: u64) -> bool {
 pub fn handle_enum_display_settings_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let display = ctx.state.display;
-    let _device = engine.read_rcx()?;
+    let device = engine.read_rcx()?;
     let mode_index = read_arg(engine, ArgReg::Rdx, "EnumDisplaySettingsW")?;
     let mode_va = read_arg(engine, ArgReg::R8, "EnumDisplaySettingsW")?;
     if !is_reported_mode(mode_index) || mode_va == 0 {
         return ctx.finish(0);
     }
-    write_devmode_w(engine, mode_va, display)?;
+    let monitor = super::display::named_monitor(engine, &display, device, true)?;
+    let Some(monitor) = monitor else {
+        return ctx.finish(0);
+    };
+    write_devmode_w(engine, mode_va, monitor)?;
     ctx.finish(1)
 }
 
@@ -149,14 +156,18 @@ pub fn handle_enum_display_settings_ex_w(
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let display = ctx.state.display;
-    let _device = engine.read_rcx()?;
+    let device = engine.read_rcx()?;
     let mode_index = read_arg(engine, ArgReg::Rdx, "EnumDisplaySettingsExW")?;
     let mode_va = read_arg(engine, ArgReg::R8, "EnumDisplaySettingsExW")?;
     let _flags = read_arg(engine, ArgReg::R9, "EnumDisplaySettingsExW")?;
     if !is_reported_mode(mode_index) || mode_va == 0 {
         return ctx.finish(0);
     }
-    write_devmode_w(engine, mode_va, display)?;
+    let monitor = super::display::named_monitor(engine, &display, device, true)?;
+    let Some(monitor) = monitor else {
+        return ctx.finish(0);
+    };
+    write_devmode_w(engine, mode_va, monitor)?;
     ctx.finish(1)
 }
 /// Handles `USER32.dll!EnumDisplaySettingsA` — the ANSI spelling of
@@ -170,13 +181,17 @@ pub fn handle_enum_display_settings_ex_w(
 pub fn handle_enum_display_settings_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let display = ctx.state.display;
-    let _device = engine.read_rcx()?;
+    let device = engine.read_rcx()?;
     let mode_index = read_arg(engine, ArgReg::Rdx, "EnumDisplaySettingsA")?;
     let mode_va = read_arg(engine, ArgReg::R8, "EnumDisplaySettingsA")?;
     // ENUM_CURRENT_SETTINGS is -1 (0xFFFFFFFF); ENUM_REGISTRY_SETTINGS is -2.
     if (mode_index != 0 && mode_index != 0xFFFF_FFFF) || mode_va == 0 {
         return ctx.finish(0);
     }
+    let monitor = super::display::named_monitor(engine, &display, device, false)?;
+    let Some(monitor) = monitor else {
+        return ctx.finish(0);
+    };
     // DEVMODEA layout (Win64; the ANSI struct's CHAR name fields are half the
     // W width, so every offset after dmDeviceName is 0x20 less than DEVMODEW;
     // the struct is 156 = 0x9C bytes):
@@ -193,6 +208,7 @@ pub fn handle_enum_display_settings_a(ctx: &mut HandlerContext<'_>) -> Result<Wi
     const DM_PELSWIDTH: u32 = 0x0008_0000;
     const DM_PELSHEIGHT: u32 = 0x0010_0000;
     const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+    let (left, top, right, bottom) = monitor.rect;
     let mut buf = [0_u8; DMSIZE as usize];
     buf[0x20..0x22].copy_from_slice(&DMSPECVERSION.to_le_bytes());
     buf[0x22..0x24].copy_from_slice(&DMSPECVERSION.to_le_bytes());
@@ -205,10 +221,12 @@ pub fn handle_enum_display_settings_a(ctx: &mut HandlerContext<'_>) -> Result<Wi
         | DM_DISPLAYFLAGS
         | DM_DISPLAYFREQUENCY;
     buf[0x28..0x2C].copy_from_slice(&fields.to_le_bytes()); // dmFields
-    // dmPosition = {0,0} (zeroed), dmDisplayOrientation = DMDO_DEFAULT (0).
+    buf[0x2C..0x30].copy_from_slice(&left.to_le_bytes()); // dmPosition
+    buf[0x30..0x34].copy_from_slice(&top.to_le_bytes());
+    // dmDisplayOrientation = DMDO_DEFAULT (0).
     buf[0x68..0x6C].copy_from_slice(&32_u32.to_le_bytes()); // dmBitsPerPel
-    let pels_width = u32::try_from(display.width).unwrap_or(0);
-    let pels_height = u32::try_from(display.height).unwrap_or(0);
+    let pels_width = right.abs_diff(left);
+    let pels_height = bottom.abs_diff(top);
     buf[0x6C..0x70].copy_from_slice(&pels_width.to_le_bytes()); // dmPelsWidth
     buf[0x70..0x74].copy_from_slice(&pels_height.to_le_bytes()); // dmPelsHeight
     buf[0x78..0x7C].copy_from_slice(&60_u32.to_le_bytes()); // dmDisplayFrequency
