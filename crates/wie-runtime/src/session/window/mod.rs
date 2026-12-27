@@ -715,6 +715,20 @@ impl GuestHandle {
         self.present_channel.cursor_id()
     }
 
+    /// The picture of the cursor the guest last selected, unless it is one of
+    /// the system's. Channel-only.
+    #[must_use]
+    pub fn cursor_image(&self) -> Option<Arc<wie_winapi::port::Icon>> {
+        self.present_channel.cursor_image()
+    }
+
+    /// Take what the guest asked of the menu bar and the Dock, oldest first.
+    /// Channel-only.
+    #[must_use]
+    pub fn take_desktop_requests(&self) -> Vec<wie_winapi::port::DesktopRequest> {
+        self.present_channel.take_desktop_requests()
+    }
+
     /// Take the guest's pending minimize / maximize / restore requests, oldest
     /// first. Channel-only.
     #[must_use]

@@ -251,8 +251,10 @@ pub use crate::idle::{IdleContext, IdlePolicy, sleep_park_duration, until_vblank
 // All of these were reached as `wie_winapi::present::` / `::user32::` /
 // `::gdi32::` before ADR-0006; they are re-exported here so the module path is
 // no longer public API.
+pub use crate::desktop::{DesktopRequest, Progress, TrayIcon};
 pub use crate::gdi32::IRect;
 pub use crate::handles::{Hmenu, Hwnd};
+pub use crate::user32::icons::Icon;
 // The frame decisions a guest's `GWL_STYLE` bits imply (`WS_CAPTION` →
 // `decorated`, `WS_THICKFRAME` → `resizable`). Published so the presenter can
 // mirror the guest's chrome without naming a winuser.h constant itself.
