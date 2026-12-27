@@ -2,11 +2,13 @@ use super::{
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, HandlerContext, Result,
     WinApiHandlerResult, ret_bool_true, ret_u64, write_guest_u32, write_guest_u64,
 };
+use crate::image_file::FileVersion;
 use crate::state::{Answer, FreeHandler};
 use crate::win64_args::arg;
 use crate::xproc_mem::{self, RemoteMemoryOp};
 
 use anyhow::Context;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// `MEM_COMMIT` (VirtualAlloc type bit).
 const MEM_COMMIT: u32 = 0x1000;
@@ -16,11 +18,14 @@ const MEM_RESERVE: u32 = 0x2000;
 const MEM_RELEASE: u32 = 0x8000;
 /// `PAGE_READWRITE` (page protection).
 const PAGE_READWRITE: u32 = 0x04;
+const PAGE_READONLY: u32 = 0x02;
 /// The other protections that make a section writable, and so let it extend
 /// its file (`winnt.h`).
 const PAGE_WRITECOPY: u32 = 0x08;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+/// `FILE_MAP_COPY`: the view is written, but only for itself.
+const FILE_MAP_COPY: u64 = 0x1;
 /// `FILE_MAP_WRITE` (`MapViewOfFile` access bit; `FILE_MAP_ALL_ACCESS` has it).
 const FILE_MAP_WRITE: u64 = 0x2;
 /// Byte size of `MEMORY_BASIC_INFORMATION` (winnt.h, Win64).
@@ -298,6 +303,26 @@ fn map_view_of_file(
         return ret_u64(engine, 0, "MapViewOfFile");
     }
 
+    // A view nobody can write is one copy for every process that maps it.
+    if view_len >= wie_cpu::GUEST_ALLOC_GRANULARITY
+        && desired_access & (FILE_MAP_WRITE | FILE_MAP_COPY) == 0
+        && let Some(file) = &mapping.file
+        && let Some(pages) = shared_file_pages(file, offset, view_len_usize)
+    {
+        let va = engine.map_shared(&pages, 0, view_len_usize, PAGE_READONLY)?;
+        crate::kernel32::file_io::coherence::register_view(
+            state,
+            va,
+            &mapping.guest_path,
+            offset,
+            view_len,
+            crate::state::ViewBytes::Shared(pages),
+        );
+        state.process.last_error = 0;
+        tracing::info!(mapping_handle, va, view_len, "MapViewOfFile, shared");
+        return ret_u64(engine, va, "MapViewOfFile");
+    }
+
     // Allocate a private guest region and copy the file's bytes into it.
     let va = engine
         .virtual_alloc(0, view_len_usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
@@ -336,9 +361,9 @@ fn map_view_of_file(
     let snapshot = if desired_access & FILE_MAP_WRITE != 0 {
         let mut snapshot = vec![0_u8; view_len_usize];
         engine.mem_read(va, &mut snapshot)?;
-        Some(snapshot)
+        crate::state::ViewBytes::Written(snapshot)
     } else {
-        None
+        crate::state::ViewBytes::Private
     };
     crate::kernel32::file_io::coherence::register_view(
         state,
@@ -351,6 +376,41 @@ fn map_view_of_file(
     state.process.last_error = 0;
     tracing::info!(mapping_handle, va, view_len, "MapViewOfFile");
     ret_u64(engine, va, "MapViewOfFile")
+}
+
+/// The `len` bytes of `file` at `offset`, in pages every guest process maps: an
+/// Electron app has seven that each map 17 MB of the same resources.
+///
+/// `None` when they cannot be read. A file that changed has other pages.
+fn shared_file_pages(
+    file: &std::fs::File,
+    offset: u64,
+    len: usize,
+) -> Option<Arc<wie_cpu::SharedPages>> {
+    type Part = (FileVersion, u64, usize);
+    static MAPPED: Mutex<Vec<(Part, Weak<wie_cpu::SharedPages>)>> = Mutex::new(Vec::new());
+    let part = (FileVersion::of(file).ok()?, offset, len);
+    // Held while the file is read: whoever waits wants the same bytes.
+    let mut mapped = MAPPED.lock().unwrap_or_else(PoisonError::into_inner);
+    mapped.retain(|(_, pages)| pages.strong_count() > 0);
+    let known = mapped.iter().find(|(known, _)| *known == part);
+    if let Some(pages) = known.and_then(|(_, pages)| pages.upgrade()) {
+        return Some(pages);
+    }
+    let pages = wie_cpu::SharedPages::new(len).ok()?;
+    let mut chunk = vec![0_u8; len.min(1 << 20)];
+    let mut done = 0;
+    while done < len {
+        let chunk = chunk.get_mut(..(len - done).min(1 << 20))?;
+        let at = u64::try_from(done).ok()?;
+        let read = crate::vfs::read_file_at(file, offset + at, chunk).ok()?;
+        // The file may have shrunk since its length was asked for.
+        chunk.get_mut(read..)?.fill(0);
+        pages.write(at, chunk);
+        done += chunk.len();
+    }
+    mapped.push((part, Arc::downgrade(&pages)));
+    Some(pages)
 }
 
 /// Handles `KERNEL32.dll!UnmapViewOfFile`.
@@ -1029,4 +1089,32 @@ fn discard_virtual_memory(engine: &mut dyn wie_cpu::CpuEngine) -> Result<Answer>
         tracing::debug!(address, size, "DiscardVirtualMemory left the range alone");
     }
     Ok(done(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shared_file_pages;
+    use std::sync::Arc;
+
+    #[test]
+    fn equal_parts_of_an_unchanged_file_share_their_pages() {
+        let path = std::env::temp_dir().join(format!("wie-shared-view-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..0x2_0000_u32).map(|at| (at / 7) as u8).collect();
+        std::fs::write(&path, &bytes).expect("write");
+        let open = || std::fs::File::open(&path).expect("open");
+
+        let first = shared_file_pages(&open(), 0x1_0000, 0x8000).expect("pages");
+        assert!(first.read(0, 0x8000) == bytes[0x1_0000..0x1_8000]);
+        let again = shared_file_pages(&open(), 0x1_0000, 0x8000).expect("pages");
+        assert!(Arc::ptr_eq(&first, &again));
+        let other = shared_file_pages(&open(), 0, 0x8000).expect("pages");
+        assert!(!Arc::ptr_eq(&first, &other), "another part");
+
+        std::fs::write(&path, vec![9; 0x1_4000]).expect("change");
+        let changed = shared_file_pages(&open(), 0x1_0000, 0x8000).expect("pages");
+        assert!(!Arc::ptr_eq(&first, &changed), "another version");
+        assert!(changed.read(0, 0x4000) == [9; 0x4000]);
+        assert!(changed.read(0x4000, 0x4000) == [0; 0x4000], "past the end");
+        std::fs::remove_file(&path).expect("clean up");
+    }
 }

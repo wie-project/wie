@@ -347,6 +347,7 @@ impl<'a> Body<'a> {
                         space,
                         shape,
                         arrayed,
+                        depth: false,
                     });
                 }
             }
@@ -592,6 +593,7 @@ impl<'a> Body<'a> {
                     level,
                     lod,
                     offset: None,
+                    compare: None,
                 }));
                 Ok(true)
             }
@@ -850,6 +852,7 @@ impl<'a> Body<'a> {
                 space: 0,
                 shape: TextureShape::Tex2d,
                 arrayed: false,
+                depth: false,
             });
         }
     }
@@ -861,7 +864,11 @@ impl<'a> Body<'a> {
             .iter()
             .any(|sampler| sampler.register == register)
         {
-            self.lowered.samplers.push(Sampler { register, space: 0 });
+            self.lowered.samplers.push(Sampler {
+                register,
+                space: 0,
+                comparison: false,
+            });
         }
     }
 

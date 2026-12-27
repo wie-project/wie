@@ -233,6 +233,7 @@ fn empty_frame() -> SurfaceFrame {
         region: None,
         generation: 0,
         gpu: None,
+        clipped: false,
     }
 }
 

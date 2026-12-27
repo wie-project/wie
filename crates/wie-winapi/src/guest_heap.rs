@@ -40,6 +40,8 @@
 //! so a block that travels through a cache or a free list is in exactly one
 //! place at a time: on a list, or in `live`, never both.
 
+use std::collections::BTreeMap;
+
 use foldhash::HashMap;
 use foldhash::HashMapExt;
 use wie_cpu::guest_layout::{
@@ -72,11 +74,68 @@ const HEAP_POP_CAS_ATTEMPTS: u32 = 4096;
 /// Turns between yields once a compare-and-swap loop keeps losing.
 const HEAP_CAS_YIELD_INTERVAL: u32 = 64;
 
-/// One free large block awaiting reuse.
-#[derive(Debug, Clone, Copy)]
-struct LargeFreeBlock {
-    address: u64,
-    size: u64,
+/// Free large blocks: payload address → size.
+///
+/// Neighbours are merged, so a program that grows one buffer in small steps
+/// reuses the space it leaves behind instead of walking through the arena.
+#[derive(Debug, Clone, Default)]
+struct LargeFree(BTreeMap<u64, u64>);
+
+impl LargeFree {
+    /// From one block's last byte to the payload of the block after it, whose
+    /// size header sits in between.
+    const GAP: u64 = HEAP_PAYLOAD_ALIGN;
+
+    /// Give a block back, merged with the free blocks on either side.
+    fn put(&mut self, mut address: u64, mut size: u64) {
+        let next = address.saturating_add(size).saturating_add(Self::GAP);
+        if let Some(next_size) = self.0.remove(&next) {
+            size = size.saturating_add(Self::GAP).saturating_add(next_size);
+        }
+        if let Some((&before, &before_size)) = self.0.range(..address).next_back()
+            && before.saturating_add(before_size).saturating_add(Self::GAP) == address
+        {
+            size = size.saturating_add(Self::GAP).saturating_add(before_size);
+            address = before;
+        }
+        self.0.insert(address, size);
+    }
+
+    /// Keep what is left of a free run past its first `used` bytes.
+    fn put_rest(&mut self, address: u64, size: u64, used: u64) {
+        let taken = used.saturating_add(Self::GAP);
+        if size > taken {
+            self.0
+                .insert(address.saturating_add(taken), size.saturating_sub(taken));
+        }
+    }
+
+    /// Take `need` bytes from the smallest block that holds them.
+    fn take(&mut self, need: u64) -> Option<u64> {
+        let (&address, &size) = self
+            .0
+            .iter()
+            .filter(|(_, size)| **size >= need)
+            .min_by_key(|(_, size)| **size)?;
+        self.0.remove(&address);
+        self.put_rest(address, size, need);
+        Some(address)
+    }
+
+    /// Grow the live block at `address` over the free block right after it.
+    fn extend(&mut self, address: u64, old_size: u64, need: u64) -> bool {
+        let next = address.saturating_add(old_size).saturating_add(Self::GAP);
+        let Some(&next_size) = self.0.get(&next) else {
+            return false;
+        };
+        let joined = old_size.saturating_add(Self::GAP).saturating_add(next_size);
+        if joined < need {
+            return false;
+        }
+        self.0.remove(&next);
+        self.put_rest(address, joined, need);
+        true
+    }
 }
 
 /// Host-side model of the guest process heap region.
@@ -97,7 +156,7 @@ pub struct GuestHeap {
     /// heap: tests, and any session that never planted one).
     free_lists: [Vec<u64>; HEAP_SIZE_CLASS_COUNT],
     /// Free large blocks (size > [`LARGE_THRESHOLD`]).
-    large_free: Vec<LargeFreeBlock>,
+    large_free: LargeFree,
     /// Live allocations: payload address → allocated size (class or large rounded).
     live: HashMap<u64, u64>,
     /// When set, the freelist heads, their tags and the bump cursor live in guest
@@ -117,7 +176,7 @@ impl GuestHeap {
             end,
             bump: base,
             free_lists: std::array::from_fn(|_| Vec::with_capacity(64)),
-            large_free: Vec::new(),
+            large_free: LargeFree::default(),
             live: HashMap::with_capacity(4096),
             guest_ctrl_va: None,
             created: CreatedHeaps::default(),
@@ -327,23 +386,11 @@ impl GuestHeap {
         (addr, true)
     }
 
-    /// Best-fit a large block out of the host's large free list, splitting a
-    /// residual when it is worth a list entry of its own.
+    /// Best-fit a large block out of the host's large free list.
     fn take_large(&mut self, rounded: u64) -> Option<u64> {
-        let best_i = self.find_large_fit(rounded)?;
-        let block = self.large_free.swap_remove(best_i);
-        if block.size >= rounded.saturating_add(LARGE_THRESHOLD) {
-            let residual_addr = block.address.saturating_add(rounded);
-            let residual_size = block.size.saturating_sub(rounded);
-            if residual_addr > block.address && residual_size >= 16 {
-                self.large_free.push(LargeFreeBlock {
-                    address: residual_addr,
-                    size: residual_size,
-                });
-            }
-        }
-        self.live.insert(block.address, rounded);
-        Some(block.address)
+        let address = self.large_free.take(rounded)?;
+        self.live.insert(address, rounded);
+        Some(address)
     }
 
     /// Frees a previously allocated block. Returns `true` if the address was live.
@@ -361,7 +408,7 @@ impl GuestHeap {
                 list.push(address);
             }
         } else {
-            self.large_free.push(LargeFreeBlock { address, size });
+            self.large_free.put(address, size);
         }
         true
     }
@@ -415,7 +462,7 @@ impl GuestHeap {
         // block's next free would read as the double free it is not.
         self.publish_block(engine, address, 0);
         if size > LARGE_THRESHOLD {
-            self.large_free.push(LargeFreeBlock { address, size });
+            self.large_free.put(address, size);
         } else {
             let class = size_class_index(size);
             if !self.push_chain(engine, ctrl, class, address, address) {
@@ -544,6 +591,18 @@ impl GuestHeap {
             return Ok((same, old_size));
         }
         let old_size = self.size_from_header(engine, block_va).unwrap_or(0);
+        if let Some(ctrl) = self.guest_ctrl_va
+            && old_size > LARGE_THRESHOLD
+        {
+            let rounded = round_up_size(new_size);
+            if self.large_free.extend(block_va, old_size, rounded)
+                || self.core(ctrl).extend(engine, block_va, old_size, rounded)
+            {
+                self.publish_block(engine, block_va, rounded);
+                self.live.insert(block_va, rounded);
+                return Ok((block_va, old_size));
+            }
+        }
         let new_addr = self.alloc_coherent(engine, new_size);
         if new_addr == 0 {
             return Ok((0, old_size));
@@ -578,22 +637,6 @@ impl GuestHeap {
         self.bump = end;
         self.live.insert(payload, rounded);
         payload
-    }
-
-    fn find_large_fit(&self, need: u64) -> Option<usize> {
-        let mut best: Option<(usize, u64)> = None;
-        for (i, block) in self.large_free.iter().enumerate() {
-            if block.size >= need {
-                match best {
-                    None => best = Some((i, block.size)),
-                    Some((_, best_size)) if block.size < best_size => {
-                        best = Some((i, block.size));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        best.map(|(i, _)| i)
     }
 }
 
@@ -701,7 +744,7 @@ pub struct CreatedHeaps {
     /// leak address space.
     arena_free: Vec<(u64, u64)>,
     /// Large (`> LARGE_THRESHOLD`) free blocks, per heap handle.
-    large_free: HashMap<u64, Vec<LargeFreeBlock>>,
+    large_free: HashMap<u64, LargeFree>,
 }
 
 impl CreatedHeaps {
@@ -979,7 +1022,8 @@ impl GuestHeap {
         Ok(block)
     }
 
-    /// Commit more of a created heap's arena, extending its bump limit.
+    /// Commit more of a created heap's arena, extending its bump limit by at
+    /// least `needed` bytes while the window has them.
     ///
     /// Serialised by the caller's hold on the heap shard — every host path into
     /// the heap takes it, and the in-guest stubs never grow (they hand the
@@ -989,6 +1033,7 @@ impl GuestHeap {
         &mut self,
         engine: &mut dyn wie_cpu::CpuEngine,
         info: &CreatedHeapInfo,
+        needed: u64,
     ) -> Option<u64> {
         // Re-read rather than trusting the snapshot: another host thread may
         // have grown this heap between the snapshot and this call.
@@ -997,10 +1042,10 @@ impl GuestHeap {
         if limit >= end || info.max_size != 0 {
             return None;
         }
-        let chunk = round_up_page(HEAP_SEGMENT_GROW.min(end.saturating_sub(limit)));
-        if chunk == 0 {
-            return None;
-        }
+        let chunk = round_up_page(needed)
+            .max(round_up_page(limit.saturating_sub(info.lo) / 8))
+            .max(HEAP_SEGMENT_GROW)
+            .min(end.saturating_sub(limit));
         let chunk_usize = usize::try_from(chunk).ok()?;
         let protect = if info.flags & HEAP_CREATE_ENABLE_EXECUTE != 0 {
             wie_cpu::protect::PAGE_EXECUTE_READWRITE
@@ -1043,7 +1088,12 @@ impl GuestHeap {
             return (0, false);
         }
         if rounded > LARGE_THRESHOLD {
-            if let Some(block) = self.created_take_large(info.handle, rounded) {
+            if let Some(block) = self
+                .created
+                .large_free
+                .get_mut(&info.handle)
+                .and_then(|free| free.take(rounded))
+            {
                 HeapCore::publish(engine, block, rounded);
                 return (block, false);
             }
@@ -1061,7 +1111,8 @@ impl GuestHeap {
         // Out of committed space: grow once and retry the bump. The free lists
         // are unchanged by growth, so a second pop cannot succeed where the
         // first failed.
-        if self.grow_created_heap(engine, info).is_none() {
+        let needed = rounded.saturating_add(HEAP_BLOCK_HEADER_SIZE + HEAP_PAYLOAD_ALIGN);
+        if self.grow_created_heap(engine, info, needed).is_none() {
             return (0, false);
         }
         let grown = Self::created_heap_info(engine, info.handle).unwrap_or(*info);
@@ -1099,10 +1150,7 @@ impl GuestHeap {
                 .large_free
                 .entry(info.handle)
                 .or_default()
-                .push(LargeFreeBlock {
-                    address: block,
-                    size,
-                });
+                .put(block, size);
             HeapCore::publish(engine, block, 0);
             return true;
         }
@@ -1154,6 +1202,18 @@ impl GuestHeap {
         if rounded <= old_size {
             return (block, old_size);
         }
+        if old_size > LARGE_THRESHOLD && rounded <= info.max_block() {
+            let current = Self::created_heap_info(engine, info.handle).unwrap_or(*info);
+            let over_free = self
+                .created
+                .large_free
+                .get_mut(&info.handle)
+                .is_some_and(|free| free.extend(block, old_size, rounded));
+            if over_free || current.core().extend(engine, block, old_size, rounded) {
+                HeapCore::publish(engine, block, rounded);
+                return (block, old_size);
+            }
+        }
         let (new_block, virgin) = self.created_heap_alloc(engine, info, new_size);
         if new_block == 0 {
             return (0, old_size);
@@ -1172,34 +1232,6 @@ impl GuestHeap {
         }
         let _ = self.created_heap_free(engine, info, block);
         (new_block, old_size)
-    }
-
-    /// Best-fit a large block out of a created heap's host-side list.
-    fn created_take_large(&mut self, handle: u64, rounded: u64) -> Option<u64> {
-        let list = self.created.large_free.get_mut(&handle)?;
-        let mut best: Option<(usize, u64)> = None;
-        for (index, block) in list.iter().enumerate() {
-            if block.size >= rounded {
-                match best {
-                    None => best = Some((index, block.size)),
-                    Some((_, best_size)) if block.size < best_size => {
-                        best = Some((index, block.size));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let (index, size) = best?;
-        let block = list.swap_remove(index);
-        // A residual worth its own entry is split off; the waste of not
-        // splitting is bounded by the alignment of the next request.
-        if size >= rounded.saturating_add(LARGE_THRESHOLD) {
-            list.push(LargeFreeBlock {
-                address: block.address.saturating_add(rounded),
-                size: size.saturating_sub(rounded),
-            });
-        }
-        Some(block.address)
     }
 
     /// `HeapDestroy`: invalidate the magic, then release the whole arena.
@@ -1459,8 +1491,9 @@ impl HeapCore {
             let cursor = read_u64(engine, bump_va).ok()?;
             // A cursor outside the arena is a control block that was never
             // initialised (all zeros) or a corrupt one: start from the base
-            // rather than failing, and never from a value past the end.
-            let start = if cursor >= self.lo && cursor < self.hi {
+            // rather than failing, and never from a value past the end. One at the
+            // end is a full arena.
+            let start = if cursor >= self.lo && cursor <= self.hi {
                 cursor
             } else {
                 self.lo
@@ -1486,6 +1519,27 @@ impl HeapCore {
                 std::hint::spin_loop();
             }
         }
+    }
+
+    /// Grow the block at `address` over the virgin space after it, which works
+    /// only while it is the last block handed out.
+    pub fn extend(
+        &self,
+        engine: &mut dyn wie_cpu::CpuEngine,
+        address: u64,
+        old_size: u64,
+        rounded: u64,
+    ) -> bool {
+        let old_end = address.saturating_add(old_size);
+        let end = address.saturating_add(rounded);
+        if end > self.hi {
+            return false;
+        }
+        let bump_va = self.ctrl.saturating_add(HEAP_CTRL_BUMP_OFFSET);
+        matches!(
+            engine.mem_atomic_cas_u64(bump_va, old_end, end),
+            Ok((true, _))
+        )
     }
 
     /// Write the size header a block carries at `payload - 8`.
@@ -1879,6 +1933,100 @@ mod tests {
         }
         let again = heap.alloc_coherent(&mut engine, size);
         assert_eq!(again, block, "the large block is reused from the host list");
+    }
+
+    /// Splitting a free large block must leave room for the second half's size
+    /// header: it used to land on the last 8 bytes of the first half.
+    #[test]
+    fn a_split_large_block_keeps_its_last_bytes() {
+        let (mut engine, mut heap) = shared_heap();
+        let half = LARGE_THRESHOLD + 16;
+        let whole = heap.alloc_coherent(&mut engine, 2 * half + LARGE_THRESHOLD);
+        assert_ne!(whole, 0);
+        assert!(heap.free_coherent(&mut engine, whole));
+        let first = heap.alloc_coherent(&mut engine, half);
+        assert_eq!(first, whole, "the free block is split");
+        engine
+            .mem_write(first + half - 8, &[0xA5; 8])
+            .expect("fill the tail");
+        let second = heap.alloc_coherent(&mut engine, half);
+        assert!(second > first && second < whole + 2 * half + LARGE_THRESHOLD);
+        let mut tail = [0_u8; 8];
+        engine
+            .mem_read(first + half - 8, &mut tail)
+            .expect("read the tail");
+        assert_eq!(tail, [0xA5; 8]);
+    }
+
+    /// Free neighbours become one block, and a block grows over the free one
+    /// after it, keeping room for the rest's size header.
+    #[test]
+    fn free_large_blocks_merge_and_are_grown_over() {
+        let mut free = LargeFree::default();
+        free.put(0x1000, 0x100);
+        free.put(0x1220, 0x100);
+        free.put(0x1110, 0x100);
+        assert_eq!(free.0, BTreeMap::from([(0x1000, 0x320)]));
+        assert_eq!(free.take(0x400), None);
+        assert_eq!(free.take(0x100), Some(0x1000));
+        assert_eq!(free.0, BTreeMap::from([(0x1110, 0x210)]));
+        assert!(!free.extend(0x1000, 0x100, 0x330));
+        assert!(!free.extend(0x1000, 0xF0, 0x110));
+        assert!(free.extend(0x1000, 0x100, 0x200));
+        assert_eq!(free.0, BTreeMap::from([(0x1210, 0x110)]));
+        assert!(free.extend(0x1000, 0x200, 0x320));
+        assert!(free.0.is_empty());
+    }
+
+    /// An array grown one entry at a time, as `cmd`'s `dir` does, must not eat
+    /// the arena, on the process heap or on a created one.
+    #[test]
+    fn growing_a_large_block_in_small_steps_stays_in_place() {
+        let (mut engine, mut heap) = shared_heap();
+        let mut size = LARGE_THRESHOLD + 16;
+        let block = heap.alloc_coherent(&mut engine, size);
+        engine.mem_write(block, &[0x5A; 16]).expect("seed");
+        for _ in 0..40 {
+            let old = size;
+            size += 592;
+            let grown = heap
+                .realloc_coherent(&mut engine, block, size)
+                .expect("realloc");
+            assert_eq!(grown, (block, old));
+            assert_eq!(heap.size_from_header(&mut engine, block), Some(size));
+        }
+        let after = heap.alloc_coherent(&mut engine, 32);
+        assert!(after >= block + size, "the next block starts past the end");
+
+        let handle = heap
+            .create_heap(&mut engine, 0, 0, 0)
+            .expect("create a heap");
+        let info = GuestHeap::created_heap_info(&mut engine, handle).expect("info");
+        let old = LARGE_THRESHOLD + 16;
+        let (block, _) = heap.created_heap_alloc(&mut engine, &info, old);
+        assert_eq!(
+            heap.created_heap_realloc(&mut engine, &info, block, old + 592),
+            (block, old)
+        );
+        assert_eq!(HeapCore::block_size(&mut engine, block), Some(old + 592));
+    }
+
+    /// A heap full to its last byte grows; it does not start over at its base.
+    #[test]
+    fn a_created_heap_filled_exactly_grows_past_its_blocks() {
+        let mut engine = IcedCpu::open_x86_64();
+        let mut heap = GuestHeap::new(0x1000_0000, 0x1000_0000 + 0x1_0000);
+        let handle = heap.create_heap(&mut engine, 0, 0, 0).expect("a heap");
+        let info = GuestHeap::created_heap_info(&mut engine, handle).expect("info");
+        let (first, _) =
+            heap.created_heap_alloc(&mut engine, &info, HEAP_SEGMENT_GROW - HEAP_PAYLOAD_ALIGN);
+        assert_eq!(read_u64(&mut engine, handle).expect("cursor"), info.limit);
+        let (second, _) = heap.created_heap_alloc(&mut engine, &info, 32);
+        assert!(first != 0 && second > info.limit);
+        // One request bigger than a growth step.
+        let (big, _) = heap.created_heap_alloc(&mut engine, &info, 5 * HEAP_SEGMENT_GROW);
+        assert!(big > second);
+        assert!(heap.created_heap_free(&mut engine, &info, big));
     }
 
     /// A created heap: the handle is its control block's VA, the arena is

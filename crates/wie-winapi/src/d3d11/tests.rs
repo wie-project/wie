@@ -770,6 +770,39 @@ fn a_geometry_shader_lowers_into_a_compute_pre_pass() {
     assert!(indices > output);
 }
 
+/// A geometry shader that only chooses the corner of a flat value is told from
+/// one that does something, and both lower.
+#[test]
+fn a_geometry_shader_that_chooses_a_corner_is_recognised() {
+    use crate::gpu::shader::{ShaderStage, TranslateOptions, dxbc, geometry};
+
+    let decode = |scaled| {
+        dxbc::decode(&test_blob::flat_corner_geometry_shader(scaled)).expect("the shader decodes")
+    };
+    let choosing = decode(false);
+    // The vertex shader that goes with it has the same registers.
+    let mut vertex = choosing.clone();
+    vertex.stage = ShaderStage::Vertex;
+    vertex.geometry = None;
+    vertex.body.clear();
+    vertex.inputs.clear();
+    assert_eq!(
+        geometry::provoking_corners(&vertex, &choosing, None),
+        Some([2, 1]),
+        "the corners of even and odd triangles"
+    );
+    let scaling = decode(true);
+    assert_eq!(geometry::provoking_corners(&vertex, &scaling, None), None);
+    for module in [&choosing, &scaling] {
+        let plan = geometry::plan(&vertex, module, 4096, &TranslateOptions::default());
+        assert!(plan.is_ok(), "the pre-pass takes it: {:?}", plan.err());
+    }
+
+    // Without the vertex shader's half, the pixel shader has nothing to read.
+    vertex.outputs.pop();
+    assert_eq!(geometry::provoking_corners(&vertex, &choosing, None), None);
+}
+
 #[test]
 fn a_geometry_shader_without_a_primitive_is_refused_by_name() {
     use crate::gpu::shader::dxbc;

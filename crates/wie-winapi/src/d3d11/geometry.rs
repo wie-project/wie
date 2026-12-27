@@ -111,6 +111,48 @@ pub(crate) struct GeometryDraw {
     render: PipelineKey,
 }
 
+/// A draw whose geometry shader an order of corners replaces.
+pub(crate) struct ReorderedDraw {
+    /// `u32` indices of a triangle list.
+    pub(super) indices: Buffer,
+    pub(super) count: u32,
+}
+
+/// The triangles of `stream` as a list, each one starting at the corner its
+/// number calls for: `corners` has the even ones' and the odd ones'.
+fn reordered_corners(
+    stream: &[u32],
+    strip: bool,
+    restart: Option<u32>,
+    corners: [usize; 2],
+) -> Vec<u32> {
+    let mut indices = Vec::with_capacity(stream.len().saturating_mul(3));
+    let mut number = 0_usize;
+    let mut add = |mut triangle: [u32; 3]| {
+        triangle.rotate_left(corners[number % 2]);
+        indices.extend(triangle);
+        number = number.wrapping_add(1);
+    };
+    if !strip {
+        for triangle in stream.as_chunks::<3>().0 {
+            add(*triangle);
+        }
+        return indices;
+    }
+    for part in stream.split(|&index| Some(index) == restart) {
+        for (at, triangle) in part.array_windows::<3>().enumerate() {
+            let [first, second, third] = *triangle;
+            // Every other triangle of a strip is wound the other way.
+            add(if at % 2 == 0 {
+                [first, second, third]
+            } else {
+                [first, third, second]
+            });
+        }
+    }
+    indices
+}
+
 impl std::fmt::Debug for GeometryDraw {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GeometryDraw")
@@ -146,6 +188,64 @@ pub(super) const MIN_PREPASS_WORDS: u32 = 1 << 10;
 pub(super) const ROW_BUFFER_SLOT: u32 = 0;
 
 impl Renderer {
+    /// The list indices that make `bindings.geometry` unnecessary, when all it
+    /// does is choose which corner its flat values come from.
+    ///
+    /// ANGLE binds such a shader for every `flat` varying: OpenGL takes the
+    /// value of the last corner, Direct3D and Metal that of the first. Listing
+    /// the corners from that one on has the same effect, and the GPU draws it
+    /// like any other draw, instances included.
+    pub(super) fn reordered_draw(
+        &self,
+        bindings: &Bindings,
+        args: DrawArgs,
+        state: &D3d11State,
+    ) -> Option<ReorderedDraw> {
+        const TRIANGLE_LIST: u32 = 4;
+        const TRIANGLE_STRIP: u32 = 5;
+
+        let vertex = state.shader(bindings.shaders[0]?)?.program.as_ref()?;
+        let geometry = state.shader(bindings.geometry.shader?)?.module.as_ref()?;
+        let pixel = match bindings.shaders[1] {
+            Some(pixel) => Some(&state.shader(pixel)?.program.as_ref()?.module),
+            None => None,
+        };
+        let corners = geometry::provoking_corners(&vertex.module, geometry, pixel)?;
+        let strip = match bindings.topology {
+            TRIANGLE_LIST => false,
+            TRIANGLE_STRIP => true,
+            _ => return None,
+        };
+        let count = if args.indexed {
+            args.index_count
+        } else {
+            args.vertex_count
+        };
+        let restart = match bindings.index_buffer {
+            Some((_, format, _)) if args.indexed && strip => {
+                Some(match super::formats::index_type(format) {
+                    IndexType::U16 => u32::from(u16::MAX),
+                    IndexType::U32 => u32::MAX,
+                })
+            }
+            _ => None,
+        };
+        let stream = (0..usize::try_from(count).ok()?)
+            .map(|position| self.stream_index(bindings, args, position, state))
+            .collect::<Option<Vec<u32>>>()?;
+        let indices = reordered_corners(&stream, strip, restart, corners);
+        let bytes: Vec<u8> = indices
+            .iter()
+            .flat_map(|index| index.to_le_bytes())
+            .collect();
+        // A draw of nothing still needs a buffer Metal can make.
+        let bytes = if bytes.is_empty() { vec![0; 4] } else { bytes };
+        Some(ReorderedDraw {
+            indices: Buffer::with_data(self.device.device(), &bytes, BufferStorage::Shared).ok()?,
+            count: u32::try_from(indices.len()).ok()?,
+        })
+    }
+
     /// The pre-pass for one draw, or `None` when the draw must draw nothing.
     ///
     /// `None` never means "draw it without the geometry shader": binding one and
@@ -225,9 +325,7 @@ impl Renderer {
         // computation produces.
         let vertex_rows = highest_register(&vertex_module.inputs);
         let vertex_output_rows = highest_register(&vertex_module.outputs);
-        let output_rows = u32::try_from(geometry_module.outputs.len())
-            .unwrap_or(1)
-            .max(1);
+        let output_rows = highest_register(&geometry_module.outputs);
         let words = prepass_words(
             vertex_count,
             vertex_rows.max(vertex_output_rows),
@@ -699,14 +797,20 @@ impl Renderer {
                 continue;
             };
             for (register, semantic, semantic_index) in inputs {
-                let Some(element) = elements
-                    .iter()
-                    .find(|element| {
-                        element.semantic.eq_ignore_ascii_case(semantic)
-                            && element.index == *semantic_index
-                    })
-                    .and_then(|element| self.decode_element(element, vertex, bindings, state))
-                else {
+                let element = if semantic.eq_ignore_ascii_case("SV_VertexID") {
+                    // The number in the index buffer, without the base.
+                    let number = vertex.wrapping_sub(args.vertex_start);
+                    Some([f32::from_bits(number); 4])
+                } else {
+                    elements
+                        .iter()
+                        .find(|element| {
+                            element.semantic.eq_ignore_ascii_case(semantic)
+                                && element.index == *semantic_index
+                        })
+                        .and_then(|element| self.decode_element(element, vertex, bindings, state))
+                };
+                let Some(element) = element else {
                     continue;
                 };
                 let address =
@@ -724,8 +828,7 @@ impl Renderer {
         Buffer::with_data(self.device.device(), &out, BufferStorage::Shared).ok()
     }
 
-    /// The vertex a draw's stream position names, after the index buffer and the
-    /// base vertex are applied.
+    /// The vertex a draw's stream position names.
     fn stream_vertex(
         &self,
         bindings: &Bindings,
@@ -733,10 +836,21 @@ impl Renderer {
         position: usize,
         state: &D3d11State,
     ) -> Option<u32> {
+        let vertex = self.stream_index(bindings, args, position, state)?;
+        // `BaseVertexLocation` is signed, which wrapping addition covers.
+        Some(vertex.wrapping_add(args.vertex_start))
+    }
+
+    /// What the index buffer has at a stream position, or the position itself.
+    fn stream_index(
+        &self,
+        bindings: &Bindings,
+        args: DrawArgs,
+        position: usize,
+        state: &D3d11State,
+    ) -> Option<u32> {
         if !args.indexed {
-            return u32::try_from(position)
-                .ok()
-                .map(|offset| args.vertex_start.saturating_add(offset));
+            return u32::try_from(position).ok();
         }
         let (object, format, offset) = bindings.index_buffer?;
         let record = state.resource(object)?;
@@ -747,6 +861,7 @@ impl Renderer {
         };
         let start = usize::try_from(offset)
             .ok()?
+            .checked_add(usize::try_from(args.start_index).ok()?.checked_mul(width)?)?
             .checked_add(position.checked_mul(width)?)?;
         let bytes = record.bytes.get(start..start.checked_add(width)?)?;
         let index = if width == 2 {
@@ -754,7 +869,7 @@ impl Renderer {
         } else {
             u32::from_le_bytes(bytes.try_into().ok()?)
         };
-        Some(index.saturating_add(args.vertex_start))
+        Some(index)
     }
 
     /// One input element of one vertex, as four lanes.
@@ -1054,5 +1169,28 @@ fn decode_half(bits: u16) -> f32 {
         f32::from_bits(sign | 0x7F80_0000 | (mantissa << 13))
     } else {
         f32::from_bits(sign | ((u32::from(exponent) + 112) << 23) | (mantissa << 13))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reordered_corners;
+
+    #[test]
+    fn corners_start_at_the_one_that_supplies_the_flat_values() {
+        // OpenGL's last corner, as ANGLE names it for a list and for a strip.
+        assert_eq!(
+            reordered_corners(&[0, 1, 2, 3, 4, 5, 6], false, None, [2, 2]),
+            [2, 0, 1, 5, 3, 4]
+        );
+        assert_eq!(
+            reordered_corners(&[0, 1, 2, 3, 4], true, None, [2, 1]),
+            [2, 0, 1, 3, 2, 1, 4, 2, 3]
+        );
+        assert_eq!(
+            reordered_corners(&[0, 1, 2, 0xFFFF, 3, 4, 5], true, Some(0xFFFF), [0, 0]),
+            [0, 1, 2, 3, 4, 5]
+        );
+        assert!(reordered_corners(&[0, 1], true, None, [0, 0]).is_empty());
     }
 }

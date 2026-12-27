@@ -300,7 +300,7 @@ pub(crate) fn load_resource_menu(
 ) -> Result<u64> {
     // When the id exists in several locales, the UI language picks the
     // template (exact LANGID → neutral → en-US → first in directory order).
-    let ui_language = super::lang::ui_language();
+    let ui_language = state.ui_language();
     let template = super::lang::resolve_block(
         state
             .process
@@ -455,15 +455,7 @@ fn handle_append_menu_impl(
     let item_id = u32::try_from(item_id_raw & u64::from(u32::MAX))
         .with_context(|| format!("{api_name} item id does not fit u32"))?;
 
-    let text = if item_text_va == 0 || flags & MF_SEPARATOR != 0 {
-        String::new()
-    } else if unicode {
-        read_guest_utf16_lossy(engine, item_text_va, 1024)
-            .with_context(|| format!("failed to read {api_name} item text"))?
-    } else {
-        read_guest_ansi_lossy(engine, item_text_va, 1024)
-            .with_context(|| format!("failed to read {api_name} item text"))?
-    };
+    let entry = read_menu_entry(engine, api_name, flags, item_id, item_text_va, unicode)?;
 
     let window_state = state.window_state();
     if !window_state.menus.iter().any(|m| m.handle == menu_handle) {
@@ -474,21 +466,6 @@ fn handle_append_menu_impl(
             items: Vec::new(),
         });
     }
-    let entry = if flags & MF_SEPARATOR != 0 {
-        MenuEntry::Separator
-    } else if flags & MF_POPUP != 0 {
-        MenuEntry::Popup {
-            text,
-            submenu: Hmenu::from(u64::from(item_id)),
-        }
-    } else {
-        MenuEntry::Item {
-            id: item_id,
-            text,
-            enabled: flags & (MF_GRAYED | MF_DISABLED) == 0,
-            checked: flags & MF_CHECKED != 0,
-        }
-    };
     let record = window_state
         .menus
         .iter_mut()
@@ -504,6 +481,43 @@ fn handle_append_menu_impl(
     window_state.touch_window_mirror();
 
     ctx.finish(1)
+}
+
+/// The entry that `AppendMenu` and `ModifyMenu` describe with `MF_*` flags, an
+/// id or a submenu, and a text.
+fn read_menu_entry(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    api_name: &str,
+    flags: u32,
+    id: u32,
+    text_va: u64,
+    unicode: bool,
+) -> Result<MenuEntry> {
+    if flags & MF_SEPARATOR != 0 {
+        return Ok(MenuEntry::Separator);
+    }
+    let text = if text_va == 0 {
+        String::new()
+    } else if unicode {
+        read_guest_utf16_lossy(engine, text_va, 1024)
+            .with_context(|| format!("failed to read {api_name} item text"))?
+    } else {
+        read_guest_ansi_lossy(engine, text_va, 1024)
+            .with_context(|| format!("failed to read {api_name} item text"))?
+    };
+    Ok(if flags & MF_POPUP != 0 {
+        MenuEntry::Popup {
+            text,
+            submenu: Hmenu::from(u64::from(id)),
+        }
+    } else {
+        MenuEntry::Item {
+            id,
+            text,
+            enabled: flags & (MF_GRAYED | MF_DISABLED) == 0,
+            checked: flags & MF_CHECKED != 0,
+        }
+    })
 }
 /// Handles `USER32.dll!InsertMenuItemA`.
 pub fn handle_insert_menu_item_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -666,21 +680,109 @@ pub fn handle_destroy_menu(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     }
     handle_menu_success(ctx)
 }
-/// Handles `USER32.dll!RemoveMenu`.
+/// Handles `USER32.dll!RemoveMenu`: the item goes, a submenu it opened stays.
 pub fn handle_remove_menu(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    handle_menu_success(ctx)
+    remove_menu_item(ctx, "RemoveMenu", false)
 }
-/// Handles `USER32.dll!DeleteMenu`.
+/// Handles `USER32.dll!DeleteMenu`: the item goes, with the submenu it opened.
 pub fn handle_delete_menu(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    handle_menu_success(ctx)
+    remove_menu_item(ctx, "DeleteMenu", true)
+}
+
+fn remove_menu_item(
+    ctx: &mut HandlerContext<'_>,
+    api_name: &str,
+    with_submenu: bool,
+) -> Result<WinApiHandlerResult> {
+    let menu_handle = Hmenu::from(read_arg(ctx.engine, ArgReg::Rcx, api_name)?);
+    let item = read_arg(ctx.engine, ArgReg::Rdx, api_name)?;
+    let flags = low_u32(read_arg(ctx.engine, ArgReg::R8, api_name)?, api_name)?;
+    let window_state = ctx.state.window_state();
+    let by_position = flags & MF_BYPOSITION != 0;
+    let Some(at) = resolve_entry_pos(&window_state.menus, menu_handle, item, by_position) else {
+        return ctx.finish(0);
+    };
+    let removed = window_state
+        .menus
+        .get_mut(at.record)
+        .map(|record| record.items.remove(at.item));
+    if with_submenu && let Some(MenuEntry::Popup { submenu, .. }) = removed {
+        window_state.menus.retain(|menu| menu.handle != submenu);
+    }
+    window_state.menu_dirty = true;
+    window_state.touch_window_mirror();
+    ctx.finish(1)
 }
 /// Handles `USER32.dll!ModifyMenuA`.
 pub fn handle_modify_menu_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    handle_menu_success(ctx)
+    modify_menu(ctx, "ModifyMenuA", false)
 }
 /// Handles `USER32.dll!ModifyMenuW`.
 pub fn handle_modify_menu_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    handle_menu_success(ctx)
+    modify_menu(ctx, "ModifyMenuW", true)
+}
+
+/// `BOOL ModifyMenu(HMENU, UINT uPosition, UINT uFlags, UINT_PTR, LPCTSTR)`.
+fn modify_menu(
+    ctx: &mut HandlerContext<'_>,
+    api_name: &str,
+    unicode: bool,
+) -> Result<WinApiHandlerResult> {
+    let menu_handle = Hmenu::from(read_arg(ctx.engine, ArgReg::Rcx, api_name)?);
+    let item = low_u32(read_arg(ctx.engine, ArgReg::Rdx, api_name)?, api_name)?;
+    let flags = low_u32(read_arg(ctx.engine, ArgReg::R8, api_name)?, api_name)?;
+    let id = low_u32(read_arg(ctx.engine, ArgReg::R9, api_name)?, api_name)?;
+    let text_va = crate::win64_args::arg(ctx.engine, 4)?;
+    let entry = read_menu_entry(ctx.engine, api_name, flags, id, text_va, unicode)?;
+    let by_position = flags & MF_BYPOSITION != 0;
+    let (_, replaced) = mutate_item(ctx.state, menu_handle, item, by_position, |old| {
+        *old = entry;
+        true
+    });
+    if replaced {
+        ctx.state.window_state().menu_dirty = true;
+        ctx.state.window_state().touch_window_mirror();
+    }
+    ctx.finish(u64::from(replaced))
+}
+
+/// Handles `USER32.dll!GetMenuItemCount`: -1 for what is no menu.
+pub fn handle_get_menu_item_count(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let menu_handle = Hmenu::from(read_arg(ctx.engine, ArgReg::Rcx, "GetMenuItemCount")?);
+    let menus = &ctx.state.window_state().menus;
+    let count = menus
+        .iter()
+        .find(|menu| menu.handle == menu_handle)
+        .map_or(u32::MAX, |menu| {
+            u32::try_from(menu.items.len()).unwrap_or(u32::MAX)
+        });
+    ctx.finish(u64::from(count))
+}
+
+/// `int GetMenuString(HMENU, UINT uIDItem, LPTSTR, int cchMax, UINT flags)`:
+/// the characters copied, or the length of the text when there is no buffer.
+pub fn handle_get_menu_string(
+    ctx: &mut HandlerContext<'_>,
+    unicode: bool,
+) -> Result<WinApiHandlerResult> {
+    const API: &str = "GetMenuString";
+    let menu_handle = Hmenu::from(read_arg(ctx.engine, ArgReg::Rcx, API)?);
+    let item = read_arg(ctx.engine, ArgReg::Rdx, API)?;
+    let buffer_va = read_arg(ctx.engine, ArgReg::R8, API)?;
+    let capacity = usize::try_from(low_u32(read_arg(ctx.engine, ArgReg::R9, API)?, API)?)?;
+    let by_position = crate::win64_args::arg(ctx.engine, 4)? & u64::from(MF_BYPOSITION) != 0;
+    let menus = &ctx.state.window_state().menus;
+    let Some(entry) = find_menu_entry(menus, menu_handle, item, by_position) else {
+        return ctx.finish(0);
+    };
+    let length = if buffer_va == 0 || capacity == 0 {
+        entry.text.encode_utf16().count()
+    } else if unicode {
+        write_guest_utf16_c_string(ctx.engine, buffer_va, capacity, &entry.text)?
+    } else {
+        write_guest_ansi_c_string(ctx.engine, buffer_va, capacity, &entry.text)?
+    };
+    ctx.finish(u64::try_from(length)?)
 }
 /// Handles `USER32.dll!GetSystemMenu`: the window's own menu, with the standard
 /// commands. Guests read and set the state of a title bar button there: Electron

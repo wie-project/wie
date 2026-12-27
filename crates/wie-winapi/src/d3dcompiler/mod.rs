@@ -72,6 +72,7 @@ mod diag;
 mod disasm;
 mod expr;
 mod lex;
+mod native;
 mod parse;
 mod preprocess;
 mod reflect;
@@ -94,6 +95,8 @@ use crate::{HandlerContext, WinApiHandlerResult};
 use codegen::Target;
 use diag::Diagnostic;
 use reflect::{ReflectedObject, Reflection};
+
+pub(crate) use native::is_host_export;
 
 const S_OK: u64 = 0;
 const E_NOTIMPL: u64 = 0x8000_4001;
@@ -201,6 +204,8 @@ pub struct D3dCompilerState {
     refcounts: HashMap<u64, u32>,
     /// Guest copies of the names reflection descriptors hand out, by text.
     names: HashMap<String, u64>,
+    /// Compiles running in Wine's DLL on a marked source.
+    marked: Vec<native::MarkedCompile>,
 }
 
 /// Outcome of one `ID3DBlob::Release`.
@@ -324,6 +329,9 @@ pub fn dispatch_d3dcompiler(
             _ => return Ok(None),
         };
         return Ok(Some(res));
+    }
+    if let Some(result) = native::finish(ctx, name)? {
+        return Ok(Some(result));
     }
     crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
 }
@@ -778,11 +786,17 @@ fn failure_with_message(
 /// `HRESULT D3DCompile(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *,
 /// ID3DInclude *, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **)`
 fn handle_d3d_compile(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    if native::is_loaded(ctx) {
+        return native::compile(ctx, "D3DCompile");
+    }
     compile_like(ctx, 9, 10)
 }
 
 /// `D3DCompile2` — `D3DCompile` plus a secondary-data triple before the outputs.
 fn handle_d3d_compile2(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    if native::is_loaded(ctx) {
+        return native::compile(ctx, "D3DCompile2");
+    }
     compile_like(ctx, 12, 13)
 }
 

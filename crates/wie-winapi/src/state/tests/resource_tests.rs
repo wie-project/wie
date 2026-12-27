@@ -56,8 +56,7 @@ fn load_comdlg32(engine: &mut IcedCpu, state: &mut WinApiState) -> Option<u64> {
         "C:\\windows\\system32\\comdlg32.dll",
         &mut |_, _, _| Ok(0x1000),
     )
-    .expect("the pinned comdlg32.dll loads")
-    .module;
+    .expect("the pinned comdlg32.dll loads");
     Some(module.image_base)
 }
 

@@ -73,117 +73,164 @@ pub(crate) fn max_texture_size_2d() -> u32 {
     8192
 }
 
-/// The `VkFormat` values this host can back with a texture.
-pub(crate) const VK_FORMAT_R8_UNORM: u32 = 9;
-pub(crate) const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
-pub(crate) const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43;
 pub(crate) const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
-pub(crate) const VK_FORMAT_B8G8R8A8_SRGB: u32 = 50;
-pub(crate) const VK_FORMAT_B5G6R5_UNORM_PACK16: u32 = 100;
-pub(crate) const VK_FORMAT_R5G6B5_UNORM_PACK16: u32 = 102;
-pub(crate) const VK_FORMAT_D32_SFLOAT: u32 = 126;
-pub(crate) const VK_FORMAT_D32_SFLOAT_S8_UINT: u32 = 127;
-pub(crate) const VK_FORMAT_BC1_RGBA_UNORM_BLOCK: u32 = 131;
-pub(crate) const VK_FORMAT_BC2_RGBA_UNORM_BLOCK: u32 = 135;
-pub(crate) const VK_FORMAT_BC3_RGBA_UNORM_BLOCK: u32 = 137;
+#[cfg(test)]
+pub(crate) const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43;
 
 /// Whether `format` has a `safe_metal::texture::PixelFormat` behind it.
 pub(crate) fn is_supported_format(format: u32) -> bool {
     pixel_format(format).is_some()
 }
 
-/// The Metal pixel format for one `VkFormat`.
-///
-/// `None` for a format this host cannot back, which every caller turns into
-/// `VK_ERROR_FORMAT_NOT_SUPPORTED` — a loud answer where a substitute would be a
-/// silently wrong colour.
-///
-/// The two `_SRGB` formats map to their linear counterparts: `safe-metal`'s
-/// `PixelFormat` has no sRGB variants, and a gamma-space texture read as linear
-/// is a documented limitation rather than an accidental one.
-pub(crate) fn pixel_format(format: u32) -> Option<PixelFormatTag> {
-    Some(match format {
-        VK_FORMAT_R8_UNORM => PixelFormatTag::R8Unorm,
-        VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_R8G8B8A8_SRGB => PixelFormatTag::Rgba8Unorm,
-        VK_FORMAT_B8G8R8A8_UNORM
-        | VK_FORMAT_B8G8R8A8_SRGB
-        | VK_FORMAT_B5G6R5_UNORM_PACK16
-        | VK_FORMAT_R5G6B5_UNORM_PACK16 => PixelFormatTag::Bgra8Unorm,
-        VK_FORMAT_D32_SFLOAT => PixelFormatTag::Depth32Float,
-        VK_FORMAT_D32_SFLOAT_S8_UINT => PixelFormatTag::Depth32FloatStencil8,
-        VK_FORMAT_BC1_RGBA_UNORM_BLOCK => PixelFormatTag::Bc1Rgba,
-        VK_FORMAT_BC2_RGBA_UNORM_BLOCK => PixelFormatTag::Bc2Rgba,
-        VK_FORMAT_BC3_RGBA_UNORM_BLOCK => PixelFormatTag::Bc3Rgba,
-        _ => return None,
-    })
+/// Declare the formats: name, bytes per texel (or per 4x4 block), and the
+/// `VkFormat` numbers (`vulkan_core.h`) that use it.
+macro_rules! formats {
+    ($($(#[$doc:meta])* $tag:ident $bytes:literal $vk:pat,)*) => {
+        /// A pixel format named without a `safe-metal` type.
+        ///
+        /// The tag exists so [`pixel_format`] answers the same value on a host
+        /// without Metal — `vkGetPhysicalDeviceFormatProperties` is an
+        /// instance-level query that must not depend on a device — and converts
+        /// inside `safe-metal`'s own vocabulary only where one exists.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum PixelFormatTag {
+            $($(#[$doc])* $tag,)*
+        }
+
+        /// The Metal pixel format for one `VkFormat`.
+        ///
+        /// `None` for a format this host cannot back, which every caller turns
+        /// into `VK_ERROR_FORMAT_NOT_SUPPORTED` — a loud answer where a
+        /// substitute would be a silently wrong colour.
+        pub(crate) fn pixel_format(format: u32) -> Option<PixelFormatTag> {
+            Some(match format {
+                $($vk => PixelFormatTag::$tag,)*
+                _ => return None,
+            })
+        }
+
+        impl PixelFormatTag {
+            /// Bytes one texel (or one BC block) occupies.
+            pub(crate) const fn bytes_per_texel(self) -> u64 {
+                match self {
+                    $(Self::$tag => $bytes,)*
+                }
+            }
+
+            /// The `safe_metal` pixel format behind this tag.
+            #[cfg(target_os = "macos")]
+            pub(crate) const fn to_safe_metal(self) -> safe_metal::texture::PixelFormat {
+                match self {
+                    $(Self::$tag => safe_metal::texture::PixelFormat::$tag,)*
+                }
+            }
+        }
+    };
 }
 
-/// A pixel format named without a `safe-metal` type.
-///
-/// The tag exists so [`pixel_format`] answers the same value on a host without
-/// Metal — `vkGetPhysicalDeviceFormatProperties` is an instance-level query that
-/// must not depend on a device — and converts inside `safe-metal`'s own
-/// vocabulary only where one exists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PixelFormatTag {
-    /// `VK_FORMAT_R8_UNORM`.
-    R8Unorm,
-    /// `VK_FORMAT_R8G8B8A8_UNORM`.
-    Rgba8Unorm,
-    /// `VK_FORMAT_B8G8R8A8_UNORM` and the 16-bit packed RGB formats.
-    Bgra8Unorm,
-    /// `VK_FORMAT_D32_SFLOAT`.
-    Depth32Float,
-    /// `VK_FORMAT_D32_SFLOAT_S8_UINT`.
-    Depth32FloatStencil8,
-    /// `VK_FORMAT_BC1_RGBA_UNORM_BLOCK`.
-    Bc1Rgba,
-    /// `VK_FORMAT_BC2_RGBA_UNORM_BLOCK`.
-    Bc2Rgba,
-    /// `VK_FORMAT_BC3_RGBA_UNORM_BLOCK`.
-    Bc3Rgba,
+formats! {
+    /// `VK_FORMAT_R5G6B5_UNORM_PACK16`; Metal names it from the low bits up.
+    B5G6R5Unorm 2 4,
+    /// `VK_FORMAT_A1R5G5B5_UNORM_PACK16`, likewise.
+    Bgr5a1Unorm 2 8,
+    R8Unorm 1 9,
+    R8Snorm 1 10,
+    R8Uint 1 13,
+    R8Sint 1 14,
+    Rg8Unorm 2 16,
+    Rg8Snorm 2 17,
+    Rg8Uint 2 20,
+    Rg8Sint 2 21,
+    /// Also the sRGB format and the same bytes under their `PACK32` names: a
+    /// gamma-space texture read as linear is a documented limitation.
+    Rgba8Unorm 4 37 | 43 | 51 | 57,
+    Rgba8Snorm 4 38 | 52,
+    Rgba8Uint 4 41 | 55,
+    Rgba8Sint 4 42 | 56,
+    /// Also the sRGB format, as above.
+    Bgra8Unorm 4 44 | 50,
+    Rgb10a2Unorm 4 64,
+    Rgb10a2Uint 4 68,
+    R16Unorm 2 70,
+    R16Snorm 2 71,
+    R16Uint 2 74,
+    R16Sint 2 75,
+    R16Float 2 76,
+    Rg16Unorm 4 77,
+    Rg16Snorm 4 78,
+    Rg16Uint 4 81,
+    Rg16Sint 4 82,
+    Rg16Float 4 83,
+    Rgba16Unorm 8 91,
+    Rgba16Snorm 8 92,
+    Rgba16Uint 8 95,
+    Rgba16Sint 8 96,
+    Rgba16Float 8 97,
+    R32Uint 4 98,
+    R32Sint 4 99,
+    R32Float 4 100,
+    Rg32Uint 8 101,
+    Rg32Sint 8 102,
+    Rg32Float 8 103,
+    Rgba32Uint 16 107,
+    Rgba32Sint 16 108,
+    Rgba32Float 16 109,
+    Rg11b10Float 4 122,
+    Rgb9e5Float 4 123,
+    Depth16Unorm 2 124,
+    Depth32Float 4 126,
+    Stencil8 1 127,
+    Depth32FloatStencil8 8 130,
+    Bc1Rgba 8 131 | 133,
+    Bc1RgbaSrgb 8 132 | 134,
+    Bc2Rgba 16 135,
+    Bc2RgbaSrgb 16 136,
+    Bc3Rgba 16 137,
+    Bc3RgbaSrgb 16 138,
+    Bc4RUnorm 8 139,
+    Bc4RSnorm 8 140,
+    Bc5RgUnorm 16 141,
+    Bc5RgSnorm 16 142,
+    Bc6HUfloat 16 143,
+    Bc6HFloat 16 144,
+    Bc7RgbaUnorm 16 145,
+    Bc7RgbaUnormSrgb 16 146,
 }
 
 impl PixelFormatTag {
-    /// Bytes one texel (or one BC block) occupies.
-    pub(crate) const fn bytes_per_texel(self) -> u64 {
-        match self {
-            Self::R8Unorm => 1,
-            Self::Bgra8Unorm | Self::Rgba8Unorm | Self::Depth32Float => 4,
-            Self::Depth32FloatStencil8 => 8,
-            Self::Bc1Rgba => 8,
-            Self::Bc2Rgba | Self::Bc3Rgba => 16,
-        }
-    }
-
     /// Texels per block: BC formats are 4x4.
     pub(crate) const fn block_extent(self) -> (u32, u32) {
-        match self {
-            Self::Bc1Rgba | Self::Bc2Rgba | Self::Bc3Rgba => (4, 4),
-            _ => (1, 1),
-        }
+        if self.is_compressed() { (4, 4) } else { (1, 1) }
     }
 
     /// Whether the format is block-compressed, and therefore cannot be a
     /// render target.
     pub(crate) const fn is_compressed(self) -> bool {
-        matches!(self, Self::Bc1Rgba | Self::Bc2Rgba | Self::Bc3Rgba)
+        matches!(
+            self,
+            Self::Bc1Rgba
+                | Self::Bc1RgbaSrgb
+                | Self::Bc2Rgba
+                | Self::Bc2RgbaSrgb
+                | Self::Bc3Rgba
+                | Self::Bc3RgbaSrgb
+                | Self::Bc4RUnorm
+                | Self::Bc4RSnorm
+                | Self::Bc5RgUnorm
+                | Self::Bc5RgSnorm
+                | Self::Bc6HUfloat
+                | Self::Bc6HFloat
+                | Self::Bc7RgbaUnorm
+                | Self::Bc7RgbaUnormSrgb
+        )
     }
 
-    /// The `safe_metal` pixel format behind this tag.
-    #[cfg(target_os = "macos")]
-    pub(crate) const fn to_safe_metal(self) -> safe_metal::texture::PixelFormat {
-        use safe_metal::texture::PixelFormat;
-        match self {
-            Self::R8Unorm => PixelFormat::R8Unorm,
-            Self::Rgba8Unorm => PixelFormat::Rgba8Unorm,
-            Self::Bgra8Unorm => PixelFormat::Bgra8Unorm,
-            Self::Depth32Float => PixelFormat::Depth32Float,
-            Self::Depth32FloatStencil8 => PixelFormat::Depth32FloatStencil8,
-            Self::Bc1Rgba => PixelFormat::Bc1Rgba,
-            Self::Bc2Rgba => PixelFormat::Bc2Rgba,
-            Self::Bc3Rgba => PixelFormat::Bc3Rgba,
-        }
+    /// Whether the format holds depth, stencil or both.
+    pub(crate) const fn is_depth_stencil(self) -> bool {
+        matches!(
+            self,
+            Self::Depth16Unorm | Self::Depth32Float | Self::Stencil8 | Self::Depth32FloatStencil8
+        )
     }
 }
 

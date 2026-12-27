@@ -11,7 +11,6 @@ use super::{
     read_guest_ansi_lossy, read_guest_utf16_lossy, ret_bool_true, ret_u64, write_capped_string_a,
     write_capped_string_w, write_guest_u16, write_guest_u32, write_guest_u64,
 };
-use crate::user32::lang::ui_language;
 use crate::user32::low_i32;
 
 pub use host_facts::*;
@@ -26,16 +25,14 @@ mod profile;
 mod time;
 mod topology;
 
-/// Resolve the host computer and DNS names now, on the calling thread.
+/// Resolve the host's DNS name now, on the calling thread.
 ///
-/// Both are `OnceLock` caches whose first use spawns a host process
-/// (`scutil --get ComputerName`, `hostname`), so a handler that trips one holds
+/// It is a `OnceLock` cache whose first use spawns a host process
+/// (`hostname`), so a handler that trips it holds
 /// the shared WinAPI state lock across the spawn and the presenter waits it
-/// out. Session init fills them instead (see
-/// [`crate::host_facts::prefetch_host_facts`]); the values, and the once-only
-/// fill, are unchanged.
+/// out. Session init fills it instead (see
+/// [`crate::host_facts::prefetch_host_facts`]).
 pub(crate) fn prefetch_host_names() {
-    identity::friendly_computer_name();
     identity::dns_hostname();
 }
 
@@ -178,7 +175,7 @@ fn fls_slot_va(engine: &dyn wie_cpu::CpuEngine, index: u32) -> Option<u64> {
 pub fn handle_fls_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let _callback = engine
+    let callback = engine
         .read_rcx()
         .context("failed to read RCX for FlsAlloc")?;
 
@@ -189,7 +186,7 @@ pub fn handle_fls_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     } else {
         state.heap_state.next_fls_index = index.checked_add(1).context("FLS index overflow")?;
 
-        state.heap_state.fls_slots.push(FlsSlot { index });
+        state.heap_state.fls_slots.push(FlsSlot { index, callback });
         // The slot starts empty in every thread: a TEB is zero-filled at
         // creation (`PerThreadTeb::init`), so a freshly allocated index has no
         // value to clear in this or any other thread.
@@ -198,7 +195,28 @@ pub fn handle_fls_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 
     ctx.finish(return_value)
 }
+/// The `(callback, value)` pairs the ending thread owes its FLS slots, whose
+/// values are cleared.
+pub(crate) fn take_fls_callbacks(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    slots: &[FlsSlot],
+) -> Vec<(u64, u64)> {
+    let mut owed = Vec::new();
+    for slot in slots.iter().filter(|slot| slot.callback != 0) {
+        let Some(slot_va) = fls_slot_va(engine, slot.index) else {
+            continue;
+        };
+        let value = super::read_u64(engine, slot_va).unwrap_or(0);
+        if value != 0 && write_guest_u64(engine, slot_va, 0).is_ok() {
+            owed.push((slot.callback, value));
+        }
+    }
+    owed
+}
 /// Handles `KERNEL32.dll!FlsFree`.
+///
+/// shortcut: the callback is not run for the values threads still hold, do it
+/// when a guest unloads a module that keeps per-thread objects this way.
 pub fn handle_fls_free(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -244,7 +262,10 @@ pub fn handle_fls_set_value(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         .iter()
         .any(|slot| slot.index == index)
     {
-        state.heap_state.fls_slots.push(FlsSlot { index });
+        state
+            .heap_state
+            .fls_slots
+            .push(FlsSlot { index, callback: 0 });
     }
     write_guest_u64(engine, slot_va, value)?;
 
@@ -349,11 +370,7 @@ pub fn handle_set_last_error(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 }
 /// Handles `KERNEL32.dll!AddVectoredExceptionHandler`.
 ///
-/// The registration is recorded and the handle is real; it is never dispatched,
-/// because a fault no guest SEH frame claims ends the session with the `FAULT`
-/// dump rather than calling a guest handler. Chromium installs one to catch
-/// faults on its own terms, and a refused registration sends it down its
-/// "no exception handling" path.
+/// `crate::seh` calls the handlers of an exception before it looks at frames.
 pub fn handle_add_vectored_exception_handler(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -382,12 +399,13 @@ pub fn handle_remove_vectored_exception_handler(
 pub fn handle_set_unhandled_exception_filter(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let _filter_va = engine
+    let filter = ctx
+        .engine
         .read_rcx()
         .context("failed to read RCX for SetUnhandledExceptionFilter")?;
-
-    ctx.finish(0)
+    let slot = &mut ctx.state.kernel.vectored_handlers.unhandled_filter;
+    let previous = std::mem::replace(slot, filter);
+    ctx.finish(previous)
 }
 /// Handles `KERNEL32.dll!GetSystemDefaultLangID`.
 pub fn handle_get_system_default_lang_id(
@@ -407,7 +425,7 @@ pub fn handle_get_user_default_ui_language(
 ) -> Result<WinApiHandlerResult> {
     // Reads the process-wide UI language (OnceLock, host-derived) so the
     // reported language always agrees with locale-aware resource resolution.
-    let return_value = u64::from(ui_language());
+    let return_value = u64::from(ctx.state.ui_language());
     ctx.finish(return_value)
 }
 /// Handles dynamic `KERNEL32.dll!EncodePointer`.
@@ -485,11 +503,10 @@ pub fn handle_get_system_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
         // max app address
         buf[SI_MAX_APP_ADDRESS..SI_ACTIVE_PROCESSOR_MASK]
             .copy_from_slice(&0x0000_7fff_ffff_ffff_u64.to_le_bytes());
-        // active processor mask = 1
         buf[SI_ACTIVE_PROCESSOR_MASK..SI_NUMBER_OF_PROCESSORS]
-            .copy_from_slice(&1_u64.to_le_bytes());
-        // number of processors = 1
-        buf[SI_NUMBER_OF_PROCESSORS..SI_PROCESSOR_TYPE].copy_from_slice(&1_u32.to_le_bytes());
+            .copy_from_slice(&topology::processor_mask().to_le_bytes());
+        buf[SI_NUMBER_OF_PROCESSORS..SI_PROCESSOR_TYPE]
+            .copy_from_slice(&topology::processor_count().to_le_bytes());
         // processor type = 8664
         buf[SI_PROCESSOR_TYPE..SI_ALLOCATION_GRANULARITY].copy_from_slice(&8664_u32.to_le_bytes());
         // allocation granularity = 0x10000
@@ -540,31 +557,6 @@ pub fn handle_is_processor_feature_present(
 pub fn handle_get_large_page_minimum(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     ret_u64(engine, 0, "GetLargePageMinimum")
-}
-/// Handles `KERNEL32.dll!FormatMessageA` — the ANSI spelling of
-/// [`handle_format_message_w`], with the same zero-length answer.
-///
-/// Chromium formats a `Win32Error` only on an error path, and it treats
-/// "0 characters written" as "no message text" rather than a failure, so the
-/// empty answer keeps the diagnostic path alive instead of stopping the session.
-pub fn handle_format_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let _flags = engine.read_rcx()?;
-    let _source = engine.read_rdx()?;
-    let _message_id = engine.read_r8()?;
-    let _language_id = engine.read_r9()?;
-    // Buffer args ignored; report 0 characters written.
-    ret_u64(engine, 0, "FormatMessageA")
-}
-
-pub fn handle_format_message_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let _flags = engine.read_rcx()?;
-    let _source = engine.read_rdx()?;
-    let _message_id = engine.read_r8()?;
-    let _language_id = engine.read_r9()?;
-    // Buffer args ignored; report 0 characters written.
-    ret_u64(engine, 0, "FormatMessageW")
 }
 /// `PRODUCT_PROFESSIONAL` — the edition WIE's registry reports
 /// (`CurrentBuild 19045`, Windows 10 22H2 Pro).
@@ -864,6 +856,28 @@ pub fn handle_set_default_dll_directories(
     ctx.finish(1)
 }
 
+/// `DLL_DIRECTORY_COOKIE AddDllDirectory(PCWSTR)`.
+pub fn handle_add_dll_directory(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let path_va = ctx.engine.read_rcx()?;
+    let path = super::read_wide_string_from_cpu(ctx.engine, path_va, 32_768)?;
+    let directories = &mut ctx.state.module_state.dll_directories;
+    directories.push(Some(path));
+    let cookie = u64::try_from(directories.len())?;
+    ctx.finish(cookie)
+}
+
+/// `BOOL RemoveDllDirectory(DLL_DIRECTORY_COOKIE)`.
+pub fn handle_remove_dll_directory(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let cookie = usize::try_from(ctx.engine.read_rcx()?).unwrap_or(0);
+    let directories = &mut ctx.state.module_state.dll_directories;
+    let slot = cookie.checked_sub(1).and_then(|at| directories.get_mut(at));
+    if slot.and_then(Option::take).is_some() {
+        return ctx.finish(1);
+    }
+    ctx.state.set_last_error(super::ERROR_INVALID_PARAMETER);
+    ctx.finish(0)
+}
+
 /// Handles `KERNEL32.dll!SetProcessMitigationPolicy` — accept the policy,
 /// return success.
 ///
@@ -890,8 +904,8 @@ pub fn handle_set_process_mitigation_policy(
 /// Handles `KERNEL32.dll!RaiseException`.
 ///
 /// An exception no frame handles takes Windows' default path: there is no
-/// debugger and no top-level filter (`SetUnhandledExceptionFilter` records
-/// none), so the process ends with the exception code as its exit code —
+/// debugger, so when the program has no top-level filter
+/// (`SetUnhandledExceptionFilter`) either, the process ends with the exception code as its exit code —
 /// Chromium's out-of-memory `RaiseException(0xE0000008, ...)` is one — instead
 /// of the session failing as an unsupported API.
 ///
@@ -958,76 +972,26 @@ fn exception_arguments(engine: &mut dyn wie_cpu::CpuEngine, args_va: u64, count:
     }
     values.join(",")
 }
-/// Win64 `CONTEXT64` layout offsets written by `RtlCaptureContext` (winnt.h).
-const CONTEXT64_SIZE: usize = 0x200;
-const CONTEXT64_FLAGS: usize = 0x30;
-const CONTEXT64_GPRS: usize = 0x78;
-const CONTEXT64_RFLAGS: usize = 0x44;
-const CONTEXT64_RIP: usize = 0xF8;
-const CONTEXT64_XMMS: usize = 0x100;
-/// `CONTEXT_AMD64 | CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT`.
-const CONTEXT64_FLAGS_VALUE: u32 = 0x0010_001F;
-
-pub(crate) fn handle_rtl_capture_context(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    use anyhow::Context;
-    let engine = &mut *ctx.engine;
-
-    let ctx_va = engine.read_rcx()?;
-    if ctx_va == 0 {
-        return ctx.finish(0);
-    }
-
-    let tctx = engine.snapshot_thread_context();
-    // Write CONTEXT64 at ctx_va (subset of the Win64 CONTEXT layout).
-    let mut cbuf = [0_u8; CONTEXT64_SIZE];
-    // ContextFlags at +0x30
-    if let Some(slot) = cbuf.get_mut(CONTEXT64_FLAGS..CONTEXT64_FLAGS.saturating_add(4)) {
-        slot.copy_from_slice(&CONTEXT64_FLAGS_VALUE.to_le_bytes());
-    }
-    // GPRs at +0x78..+0xF8 (Rax..R15), Rip at +0xF8
-    for reg in 0_usize..16 {
-        let off = CONTEXT64_GPRS.saturating_add(reg.saturating_mul(8));
-        if let (Some(slot), Some(val)) =
-            (cbuf.get_mut(off..off.saturating_add(8)), tctx.gpr.get(reg))
-        {
-            slot.copy_from_slice(&val.to_le_bytes());
-        }
-    }
-    if let Some(slot) = cbuf.get_mut(CONTEXT64_RIP..CONTEXT64_RIP.saturating_add(8)) {
-        slot.copy_from_slice(&tctx.rip.to_le_bytes());
-    }
-    // Rflags at +0x44
-    if let Some(slot) = cbuf.get_mut(CONTEXT64_RFLAGS..CONTEXT64_RFLAGS.saturating_add(8)) {
-        slot.copy_from_slice(&u64::from(tctx.rflags).to_le_bytes());
-    }
-    // XMM0..XMM15 at +0x100
-    for i in 0_usize..16 {
-        let off = CONTEXT64_XMMS.saturating_add(i.saturating_mul(16));
-        if let (Some(slot), Some(val)) =
-            (cbuf.get_mut(off..off.saturating_add(16)), tctx.xmm.get(i))
-        {
-            slot.copy_from_slice(&val.to_le_bytes());
-        }
-    }
-    engine
-        .mem_write(ctx_va, &cbuf)
-        .context("RtlCaptureContext: failed to write context")?;
-    ctx.finish(0)
-}
 pub(crate) fn handle_rtl_unwind_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let target_frame = engine.read_rcx()?;
     let target_ip = engine.read_rdx()?;
+    let exception_record = engine.read_r8()?;
     let return_value = engine.read_r9()?;
     let target_frame_rsp = if target_frame == 0 {
         None
     } else {
         Some(target_frame)
     };
-    crate::seh::forced_unwind_to(engine, state, target_ip, target_frame_rsp, return_value)
+    crate::seh::forced_unwind_to(
+        engine,
+        state,
+        target_ip,
+        target_frame_rsp,
+        exception_record,
+        return_value,
+    )
 }
 /// Guest VA of the running thread's TEB slot for `index`, when it has one. The
 /// slot is then the only copy: the in-guest `TlsGetValue` stub reads it.
@@ -1327,103 +1291,6 @@ pub fn handle_get_locale_info_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     ctx.finish(u64::try_from(copied.saturating_add(1)).unwrap_or(0))
 }
 
-/// Handles `KERNEL32.dll!GetLocaleInfoW`: [`handle_get_locale_info_ex`] with an
-/// LCID in place of the name, and WIE has one locale.
-pub fn handle_get_locale_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    handle_get_locale_info_ex(ctx)
-}
-
-/// Handles `KERNEL32.dll!GetLocaleInfoEx`.
-///
-/// `int GetLocaleInfoEx(LPCWSTR lpLocaleName, LCTYPE LCType, LPWSTR lpLCData,
-/// int cchData)` — reports `en-US` locale values (strings or 32-bit numbers
-/// when `LOCALE_RETURN_NUMBER` is set), supporting both size probes
-/// (`cchData == 0` / `lpLCData == NULL`) and `ERROR_INSUFFICIENT_BUFFER`.
-pub fn handle_get_locale_info_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    const LOCALE_RETURN_NUMBER: u64 = 0x2000_0000;
-    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let _locale_name = engine.read_rcx()?;
-    let lc_type_raw = engine.read_rdx()?;
-    let buffer_va = engine.read_r8()?;
-    let buffer_len = low_u32(engine.read_r9()?, "GetLocaleInfoEx buffer size")?;
-
-    let lc_type = lc_type_raw & 0xFFFF;
-    if (lc_type_raw & LOCALE_RETURN_NUMBER) != 0 {
-        // DWORD occupies 2 WCHARs (4 bytes).
-        if buffer_va == 0 || buffer_len == 0 {
-            return ctx.finish(2);
-        }
-        if buffer_len < 2 {
-            state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
-            return ctx.finish(0);
-        }
-        let num: u32 = match lc_type {
-            0x000B => 437,  // LOCALE_IDEFAULTCODEPAGE
-            0x000D => 1,    // LOCALE_IMEASURE (1 = US)
-            0x0011 => 2,    // LOCALE_IDIGITS
-            0x0012 => 1,    // LOCALE_ILZERO
-            0x0023 => 0,    // LOCALE_ITIME (0 = 12-hour)
-            0x1004 => 1252, // LOCALE_IDEFAULTANSICODEPAGE
-            0x100C => 6,    // LOCALE_IFIRSTDAYOFWEEK (Sunday)
-            _ => 0,
-        };
-        engine
-            .mem_write(buffer_va, &num.to_le_bytes())
-            .context("failed to write GetLocaleInfoEx number")?;
-        return ctx.finish(2);
-    }
-
-    let answer: &str = match lc_type {
-        0x0001 => "0409",           // LOCALE_ILANGUAGE
-        0x0002 | 0x005C => "en-US", // LOCALE_SLOCALIZEDDISPLAYNAME / LOCALE_SNAME
-        0x000B => "437",            // LOCALE_IDEFAULTCODEPAGE
-        0x000D => "1",              // LOCALE_IMEASURE
-        0x000E => ".",              // LOCALE_SDECIMAL
-        0x000F => ",",              // LOCALE_STHOUSAND
-        0x0010 => "3;0",            // LOCALE_SGROUPING
-        0x0011 => "2",              // LOCALE_IDIGITS
-        0x0012 => "1",              // LOCALE_ILZERO
-        // LOCALE_SNATIVEDIGITS: Blink takes its ten characters unchecked.
-        0x0013 => "0123456789",
-        0x0014 => "$",                  // LOCALE_SCURRENCY
-        0x001D => "/",                  // LOCALE_SDATE
-        0x001E => ":",                  // LOCALE_STIME
-        0x001F => "M/d/yyyy",           // LOCALE_SSHORTDATE
-        0x0020 => "dddd, MMMM d, yyyy", // LOCALE_SLONGDATE
-        0x0023 => "0",                  // LOCALE_ITIME
-        0x0028 => "AM",                 // LOCALE_S1159
-        0x0029 => "PM",                 // LOCALE_S2359
-        0x0051 => "-",                  // LOCALE_SNEGATIVESIGN
-        0x0059 => "en",                 // LOCALE_SISO639LANGNAME
-        0x005A => "US",                 // LOCALE_SISO3166CTRYNAME
-        0x0079 => "h:mm tt",            // LOCALE_SSHORTTIME
-        0x1003 => "h:mm:ss tt",         // LOCALE_STIMEFORMAT
-        0x1004 => "1252",               // LOCALE_IDEFAULTANSICODEPAGE
-        0x100C => "6",                  // LOCALE_IFIRSTDAYOFWEEK
-        _ => "",
-    };
-
-    let needed = answer.encode_utf16().count().saturating_add(1);
-    if buffer_va == 0 || buffer_len == 0 {
-        return ctx.finish(u64::try_from(needed).unwrap_or(0));
-    }
-    if usize::try_from(buffer_len).unwrap_or(0) < needed {
-        state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
-        return ctx.finish(0);
-    }
-    let copied = crate::guest_string::write_utf16_c_string(
-        engine,
-        buffer_va,
-        usize::try_from(buffer_len).unwrap_or(0),
-        answer,
-    )
-    .context("failed to write GetLocaleInfoEx buffer")?;
-    ctx.finish(u64::try_from(copied.saturating_add(1)).unwrap_or(0))
-}
-
 /// Handles `KERNEL32.dll!VerSetConditionMask`.
 ///
 /// Packs the 2-bit `VER_*` condition code into `ConditionMask` for every type
@@ -1435,67 +1302,76 @@ pub fn handle_ver_set_condition_mask(ctx: &mut HandlerContext<'_>) -> Result<Win
     let condition = engine.read_r8()? & 0xFF;
 
     let mut mask = condition_mask;
-    for bit in 0_u64..32 {
+    for bit in 0_u64..8 {
         if type_bit_mask & (1_u64 << bit) != 0 {
-            let shift = bit.saturating_mul(2);
-            let cleared = mask & !(0b11_u64 << shift);
-            mask = cleared | ((condition & 0b11) << shift);
+            let shift = bit * VER_CONDITION_BITS;
+            let cleared = mask & !(0b111_u64 << shift);
+            mask = cleared | ((condition & 0b111) << shift);
         }
     }
     ctx.finish(mask)
 }
-/// Handles `KERNEL32.dll!VerifyVersionInfoW`.
+/// `VER_NUM_BITS_PER_CONDITION_MASK`: how wide each condition of the mask is.
+const VER_CONDITION_BITS: u64 = 3;
+
+/// `BOOL VerifyVersionInfoW(LPOSVERSIONINFOEXW, DWORD dwTypeMask, DWORDLONG)`.
 ///
-/// Compares the guest-OS identity (`GUEST_OS_*` — Windows 10 19045) against
-/// the `OSVERSIONINFOEXW` requirements using the condition-mask the caller
-/// built with `VerSetConditionMask`. All present type conditions must pass
-/// (AND semantics — the common `VER_GREATER_EQUAL` probe shape).
+/// Compares the guest-OS identity (`GUEST_OS_*`) with the versions asked for,
+/// under the conditions the caller built with `VerSetConditionMask`. The major,
+/// minor and service pack numbers are one version: the first that differs
+/// decides.
 pub fn handle_verify_version_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let info_va = engine.read_rcx()?;
-    let type_mask = low_u32(engine.read_rdx()?, "VerifyVersionInfoW type mask")?;
-    let cond_mask = engine.read_r8()?;
-    if info_va == 0 {
-        return ctx.finish(0);
-    }
-    let mut buf = [0_u8; 0x20];
-    let _unused = engine.mem_read(info_va, &mut buf);
-    let field = |off: usize| -> u32 {
-        let mut arr = [0_u8; 4];
-        arr.copy_from_slice(buf.get(off..off.saturating_add(4)).unwrap_or(&[]));
-        u32::from_le_bytes(arr)
+    /// `ERROR_OLD_WIN_VERSION`
+    const ERROR_OLD_WIN_VERSION: u32 = 1150;
+    let info_va = ctx.engine.read_rcx()?;
+    let type_mask = low_u32(ctx.engine.read_rdx()?, "VerifyVersionInfoW type mask")?;
+    let conditions = ctx.engine.read_r8()?;
+    let mut field = |offset| super::read_u32(ctx.engine, info_va.wrapping_add(offset));
+    let (major, minor, build, platform) = (field(4)?, field(8)?, field(12)?, field(16)?);
+    // `WORD wServicePackMajor` @276 and `wServicePackMinor` @278, only there in
+    // the longer `OSVERSIONINFOEX`, which a caller that asks about them passes.
+    let service_pack = if type_mask & 0x30 == 0 {
+        0
+    } else {
+        field(276)?
     };
-    let cond_for =
-        |type_bit: u32| -> u32 { ((cond_mask >> (type_bit.saturating_mul(2))) & 3) as u32 };
-    let cmp = |guest: u32, required: u32, cond: u32| -> bool {
-        match cond {
-            1 => guest == required, // VER_EQUAL
-            2 => guest > required,  // VER_GREATER
-            3 => guest >= required, // VER_GREATER_EQUAL
-            4 => guest < required,  // VER_LESS
-            5 => guest <= required, // VER_LESS_EQUAL
+    let met = |bit: u64, ours: u32, asked: u32| {
+        let ordering = ours.cmp(&asked);
+        match (conditions >> (bit * VER_CONDITION_BITS)) & 0b111 {
+            1 => ordering.is_eq(),
+            2 => ordering.is_gt(),
+            3 => ordering.is_ge(),
+            4 => ordering.is_lt(),
+            5 => ordering.is_le(),
             _ => false,
         }
     };
-    let mut results = Vec::new();
-    if type_mask & 0x1 != 0 {
-        results.push(cmp(GUEST_OS_MAJOR, field(4), cond_for(0)));
+    // `VER_*` type bits by position: minor 0, major 1, build 2, platform 3,
+    // service pack minor 4 and major 5.
+    let mut holds = true;
+    for (bit, ours, asked) in [
+        (1, GUEST_OS_MAJOR, major),
+        (0, GUEST_OS_MINOR, minor),
+        (5, 0, service_pack & 0xffff),
+        (4, 0, service_pack >> 16),
+    ] {
+        if type_mask & (1 << bit) != 0 {
+            holds = met(bit, ours, asked);
+            if ours != asked {
+                break;
+            }
+        }
     }
-    if type_mask & 0x2 != 0 {
-        results.push(cmp(GUEST_OS_MINOR, field(8), cond_for(1)));
+    for (bit, ours, asked) in [
+        (2, GUEST_OS_BUILD, build),
+        (3, GUEST_OS_PLATFORM_NT, platform),
+    ] {
+        holds &= type_mask & (1 << bit) == 0 || met(bit, ours, asked);
     }
-    if type_mask & 0x4 != 0 {
-        results.push(cmp(GUEST_OS_BUILD, field(12), cond_for(2)));
+    if !holds {
+        ctx.state.set_last_error(ERROR_OLD_WIN_VERSION);
     }
-    if type_mask & 0x8 != 0 {
-        results.push(cmp(GUEST_OS_PLATFORM_NT, field(16), cond_for(3)));
-    }
-    let all_conditions_met = if results.is_empty() {
-        true
-    } else {
-        results.iter().all(|&r| r)
-    };
-    ctx.finish(u64::from(all_conditions_met))
+    ctx.finish(u64::from(holds))
 }
 
 #[cfg(test)]
@@ -1703,9 +1579,13 @@ mod tests {
             engine.write_rdx(lc_type).ok();
             engine.write_r8(buf).ok();
             engine.write_r9(len).ok();
-            handle_get_locale_info_ex(&mut HandlerContext::new(engine, test_environment(), state))
-                .expect("GetLocaleInfoEx")
-                .return_value
+            crate::kernel32::handle_get_locale_info_ex(&mut HandlerContext::new(
+                engine,
+                test_environment(),
+                state,
+            ))
+            .expect("GetLocaleInfoEx")
+            .return_value
         };
 
         // Size probe for "en-US" (5 chars + NUL).

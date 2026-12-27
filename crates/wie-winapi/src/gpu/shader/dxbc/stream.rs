@@ -19,8 +19,7 @@
 //!
 //! # What this refuses, and why refusing is the right answer
 //!
-//! Indexable temps (`x#`) and the append/consume counters (`imm_atomic_alloc`)
-//! are not modeled, and `sample`'s immediate texel offsets are dropped to a
+//! The append/consume counters (`imm_atomic_alloc`) are not modeled, and `sample`'s immediate texel offsets are dropped to a
 //! refusal as well. A translation that guessed would compute a
 //! different number than the guest's own CPU path, which is worse than the
 //! caller falling back: [`ShaderError::Unsupported`] names the construct so the
@@ -35,7 +34,7 @@ use super::super::ir::{
 use super::super::tessellator::{Domain, OutputPrimitive, Partitioning};
 use super::super::{ComponentType, ShaderError, ShaderStage, SignatureParam};
 use super::opcodes::*;
-use super::operand::Extended;
+use super::operand::{Extended, swizzle};
 use super::{malformed, unsupported};
 
 /// The kind of block a [`Frame`] collects.
@@ -63,6 +62,36 @@ struct Frame {
     /// `if` only: the body collected up to `else`.
     then_body: Option<Vec<IrStmt>>,
     body: Vec<IrStmt>,
+}
+
+/// The bit of `v<register>`, of which there are 32.
+fn register_bit(register: u32) -> u32 {
+    1_u32.checked_shl(register).unwrap_or(0)
+}
+
+fn unary(op: UnOp, value: IrExpr) -> IrExpr {
+    IrExpr::Unary {
+        op,
+        value: Box::new(value),
+    }
+}
+
+fn binary(op: BinOp, lhs: IrExpr, rhs: IrExpr) -> IrExpr {
+    IrExpr::Binary {
+        op,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    }
+}
+
+/// `test != 0 ? yes : no`, lane by lane.
+fn select(test: IrExpr, yes: IrExpr, no: IrExpr) -> IrExpr {
+    IrExpr::Ternary {
+        op: TerOp::Select,
+        a: Box::new(test),
+        b: Box::new(yes),
+        c: Box::new(no),
+    }
 }
 
 /// Which hull shader sub-shader the statements being decoded belong to.
@@ -122,6 +151,7 @@ pub(super) fn decode_program(
         input_primitive: None,
         output_topology: None,
         max_output_vertices: 0,
+        indexable: Vec::new(),
         input_vertices: 0,
         hull_phase: HsPhase::None,
         hull_phase_body: Vec::new(),
@@ -164,8 +194,10 @@ pub(super) struct Tokenizer {
     output_topology: Option<OutputTopology>,
     /// `dcl_maxout`: the most vertices one invocation may emit.
     max_output_vertices: u32,
+    /// Each `x#`: its number, its first row in the shared array, its rows.
+    pub(super) indexable: Vec<(u32, u32, u32)>,
     /// The vertex count the geometry shader's `dcl_input v[n][m]` declared.
-    input_vertices: u32,
+    pub(super) input_vertices: u32,
     /// Which hull phase is being decoded, and the statements it has collected.
     hull_phase: HsPhase,
     hull_phase_body: Vec<IrStmt>,
@@ -200,6 +232,10 @@ pub(super) struct Tokenizer {
 const TEMP_COUNT_MASK: u32 = 0x001F_F800;
 const TEMP_COUNT_SHIFT: u32 = 11;
 const THREAD_GROUP_FIELD: u32 = 0x3FF;
+/// `D3D10_SB_INTERPOLATION_MODE`, in a `dcl_input_ps` token.
+const INTERPOLATION_SHIFT: u32 = 11;
+const INTERPOLATION_FIELD: u32 = 0xF;
+const INTERPOLATION_CONSTANT: u32 = 1;
 
 impl Tokenizer {
     /// Decode until the end token.
@@ -278,6 +314,14 @@ impl Tokenizer {
             body = close_frame(frame, body);
         }
         self.module.body = body;
+        if self.module.stage == ShaderStage::Pixel {
+            // What is not declared is not read, and one corner's value will do.
+            let read = self
+                .declared_inputs
+                .iter()
+                .fold(0, |read, (register, _)| read | register_bit(*register));
+            self.module.flat_inputs |= !read;
+        }
         // A container with no signature chunk still declared its registers, and
         // the caller's input layout is built from this list.
         if self.module.inputs.is_empty() {
@@ -512,6 +556,13 @@ impl Tokenizer {
             OP_AND => self.binary(BinOp::And, token)?,
             OP_CONTINUE => self.push(IrStmt::Continue),
             OP_CONTINUEC => self.continue_if()?,
+            // Metal has one precision for these.
+            OP_DERIV_RTX | OP_DERIV_RTX_COARSE | OP_DERIV_RTX_FINE => {
+                self.unary(UnOp::DerivX, token)?
+            }
+            OP_DERIV_RTY | OP_DERIV_RTY_COARSE | OP_DERIV_RTY_FINE => {
+                self.unary(UnOp::DerivY, token)?
+            }
             OP_DISCARD => self.discard(length, token)?,
             OP_DIV => self.binary(BinOp::Div, token)?,
             OP_DP2 => self.dot(2, token)?,
@@ -519,6 +570,24 @@ impl Tokenizer {
             OP_DP4 => self.dot(LANES as u8, token)?,
             OP_EMIT => self.push(IrStmt::Emit),
             OP_CUT => self.push(IrStmt::Cut),
+            OP_EMIT_THEN_CUT => {
+                self.push(IrStmt::Emit);
+                self.push(IrStmt::Cut);
+            }
+            OP_DCL_STREAM => self.first_stream()?,
+            OP_EMIT_STREAM => {
+                self.first_stream()?;
+                self.push(IrStmt::Emit);
+            }
+            OP_CUT_STREAM => {
+                self.first_stream()?;
+                self.push(IrStmt::Cut);
+            }
+            OP_EMIT_THEN_CUT_STREAM => {
+                self.first_stream()?;
+                self.push(IrStmt::Emit);
+                self.push(IrStmt::Cut);
+            }
             OP_EQ => self.binary(BinOp::Eq, token)?,
             OP_EXP => self.unary(UnOp::Exp2, token)?,
             OP_FRC => self.unary(UnOp::Fract, token)?,
@@ -532,7 +601,7 @@ impl Tokenizer {
             OP_IMAD => self.ternary(TerOp::IMad, token)?,
             OP_IMAX => self.binary(BinOp::IMax, token)?,
             OP_IMIN => self.binary(BinOp::IMin, token)?,
-            OP_IMUL => self.binary(BinOp::IMul, token)?,
+            OP_IMUL | OP_UMUL => self.multiply()?,
             OP_INE => self.binary(BinOp::INe, token)?,
             OP_INEG => {
                 // Integer negate: `0 - x` on the bit pattern, so a shader that
@@ -604,7 +673,19 @@ impl Tokenizer {
                     self.close_hull_phase();
                     return Ok(false);
                 }
-                return Ok(true);
+                // Inside a block it ends that path only.
+                return Ok(self.frames.len() <= 1);
+            }
+            OP_RETC => {
+                let value = self.source()?;
+                self.push(IrStmt::If {
+                    test: Condition {
+                        value,
+                        nonzero: token & TEST_NONZERO != 0,
+                    },
+                    then_body: vec![IrStmt::Return],
+                    else_body: Vec::new(),
+                });
             }
             OP_ROUND_NE => self.unary(UnOp::RoundNearest, token)?,
             OP_ROUND_NI => self.unary(UnOp::Floor, token)?,
@@ -616,11 +697,102 @@ impl Tokenizer {
             }
             OP_SAMPLE_L => self.sample_level()?,
             OP_SQRT => self.unary(UnOp::Sqrt, token)?,
-            OP_SINCOS => self.unary(UnOp::SinCos, token)?,
-            OP_UDIV => self.binary(BinOp::UDiv, token)?,
+            OP_SINCOS => {
+                let sine = self.destination()?;
+                let cosine = self.destination()?;
+                let angle = self.source()?;
+                let sin = self.saturate(token, unary(UnOp::Sin, angle.clone()));
+                let cos = self.saturate(token, unary(UnOp::Cos, angle));
+                self.write_both(sine, sin, cosine, cos);
+            }
+            OP_UDIV => {
+                let quotient = self.destination()?;
+                let remainder = self.destination()?;
+                let left = self.source()?;
+                let right = self.source()?;
+                let divided = binary(BinOp::UDiv, left.clone(), right.clone());
+                let rest = binary(BinOp::URem, left, right);
+                self.write_both(quotient, divided, remainder, rest);
+            }
+            OP_SWAPC => {
+                let first = self.destination()?;
+                let second = self.destination()?;
+                let test = self.source()?;
+                let left = self.source()?;
+                let right = self.source()?;
+                let chosen = select(test.clone(), right.clone(), left.clone());
+                let other = select(test, left, right);
+                self.write_both(first, chosen, second, other);
+            }
+            OP_RCP => {
+                let (dest, mask) = self.destination()?;
+                let value = self.source()?;
+                let value = binary(BinOp::Div, IrExpr::Float([1.0; LANES]), value);
+                let value = self.saturate(token, value);
+                self.write(dest, mask, value);
+            }
+            OP_F32TOF16 => self.unary(UnOp::F32ToF16, 0)?,
+            OP_F16TOF32 => self.unary(UnOp::F16ToF32, 0)?,
+            OP_COUNTBITS => self.unary(UnOp::CountBits, 0)?,
+            OP_BFREV => self.unary(UnOp::ReverseBits, 0)?,
+            OP_FIRSTBIT_LO => self.unary(UnOp::FirstBitLow, 0)?,
+            OP_FIRSTBIT_HI | OP_FIRSTBIT_SHI => {
+                // Counted from the top, and all ones when there is no such bit.
+                // The signed one looks for the first bit unlike the sign.
+                let (dest, mask) = self.destination()?;
+                let mut value = self.source()?;
+                if opcode == OP_FIRSTBIT_SHI {
+                    let sign = binary(BinOp::ShrI, value.clone(), IrExpr::Uint([31; LANES]));
+                    value = binary(BinOp::Xor, value, sign);
+                }
+                let place = unary(UnOp::LeadingZeros, value.clone());
+                let value = select(value, place, IrExpr::Uint([u32::MAX; LANES]));
+                self.write(dest, mask, value);
+            }
+            OP_UBFE | OP_IBFE => {
+                // The field moves to the top, then down, which clears or signs
+                // the bits above it.
+                let (dest, mask) = self.destination()?;
+                let width = self.bit_count()?;
+                let offset = self.bit_count()?;
+                let value = self.source()?;
+                let above = binary(BinOp::ISub, IrExpr::Uint([32; LANES]), width.clone());
+                let shift = if opcode == OP_IBFE {
+                    BinOp::ShrI
+                } else {
+                    BinOp::ShrU
+                };
+                // A field that would end past the top stops there.
+                let up = binary(
+                    BinOp::IMax,
+                    binary(BinOp::ISub, above.clone(), offset.clone()),
+                    IrExpr::Uint([0; LANES]),
+                );
+                let down = binary(BinOp::IMax, above, offset);
+                let field = binary(shift, binary(BinOp::Shl, value, up), down);
+                let value = select(width, field, IrExpr::Uint([0; LANES]));
+                self.write(dest, mask, value);
+            }
+            OP_BFI => {
+                let (dest, mask) = self.destination()?;
+                let width = self.bit_count()?;
+                let offset = self.bit_count()?;
+                let insert = self.source()?;
+                let base = self.source()?;
+                let one = IrExpr::Uint([1; LANES]);
+                let ones = binary(BinOp::ISub, binary(BinOp::Shl, one.clone(), width), one);
+                let field = binary(BinOp::Shl, ones, offset.clone());
+                let kept = binary(BinOp::Xor, field.clone(), IrExpr::Uint([u32::MAX; LANES]));
+                let moved = binary(BinOp::Shl, insert, offset);
+                let value = binary(
+                    BinOp::Or,
+                    binary(BinOp::And, moved, field),
+                    binary(BinOp::And, base, kept),
+                );
+                self.write(dest, mask, value);
+            }
             OP_ULT => self.binary(BinOp::ULt, token)?,
             OP_UGE => self.binary(BinOp::UGe, token)?,
-            OP_UMUL => self.binary(BinOp::IMul, token)?,
             OP_UMAD => self.ternary(TerOp::IMad, token)?,
             OP_UMAX => self.binary(BinOp::UMax, token)?,
             OP_UMIN => self.binary(BinOp::UMin, token)?,
@@ -862,6 +1034,18 @@ impl Tokenizer {
                 let count = (token & TEMP_COUNT_MASK) >> TEMP_COUNT_SHIFT;
                 self.module.temps = self.module.temps.max(count);
             }
+            OP_DCL_INDEXABLE_TEMP => {
+                let register = self.word()?;
+                let rows = self.word()?;
+                let first = self.module.indexable_rows;
+                let total = first.saturating_add(rows);
+                // D3D11 allows a shader 4096 temporary registers of both kinds.
+                if rows == 0 || total > 4096 {
+                    return Err(malformed("`dcl_indexableTemp` with a bad size"));
+                }
+                self.indexable.push((register, first, rows));
+                self.module.indexable_rows = total;
+            }
             OP_DCL_THREAD_GROUP => {
                 let packed = self.word()?;
                 self.module.thread_group = [
@@ -892,7 +1076,11 @@ impl Tokenizer {
                     .iter()
                     .any(|decl| decl.register == register && decl.space == 0)
                 {
-                    self.module.samplers.push(Sampler { register, space: 0 });
+                    self.module.samplers.push(Sampler {
+                        register,
+                        space: 0,
+                        comparison: false,
+                    });
                 }
             }
             OP_DCL_RESOURCE | OP_DCL_RESOURCE_RAW | OP_DCL_RESOURCE_STRUCTURED => {
@@ -932,6 +1120,9 @@ impl Tokenizer {
                     // the first index, which is also how a read names its
                     // vertex.
                     let operand = self.operand()?;
+                    if operand.kind == register::INPUT_PRIMITIVE_ID {
+                        return Ok(false);
+                    }
                     if operand.kind != register::INPUT {
                         return Err(unsupported(format!(
                             "register kind {} where a geometry input declaration was expected",
@@ -984,6 +1175,12 @@ impl Tokenizer {
                 // cannot go through `destination`.
                 let (register, mask) = self.declared_register(&[register::INPUT])?;
                 self.declared_inputs.push((register, mask));
+                if opcode == OP_DCL_INPUT_PS
+                    && (token >> INTERPOLATION_SHIFT) & INTERPOLATION_FIELD
+                        == INTERPOLATION_CONSTANT
+                {
+                    self.module.flat_inputs |= register_bit(register);
+                }
             }
             OP_DCL_OUTPUT_SIV if self.module.stage == ShaderStage::Hull => {
                 // `dcl_output_siv o#.mask, <D3D10_SB_NAME>`: in the SM5 token
@@ -1210,6 +1407,7 @@ impl Tokenizer {
             space: 0,
             shape,
             arrayed: matches!(dimension, Some(6 | 7 | 9 | 10)),
+            depth: false,
         });
     }
 
@@ -1256,6 +1454,46 @@ impl Tokenizer {
         let value = self.saturate(token, value);
         self.write(dest, mask, value);
         Ok(())
+    }
+
+    /// `imul`/`umul`: the high and the low half of a 64-bit product.
+    fn multiply(&mut self) -> Result<(), ShaderError> {
+        let (high, _) = self.destination()?;
+        if high.is_some() {
+            return Err(unsupported("the high half of an integer multiplication"));
+        }
+        let (dest, mask) = self.destination()?;
+        let lhs = self.source()?;
+        let rhs = self.source()?;
+        self.write(dest, mask, binary(BinOp::IMul, lhs, rhs));
+        Ok(())
+    }
+
+    /// A shift count or a field width: the low five bits of the operand.
+    fn bit_count(&mut self) -> Result<IrExpr, ShaderError> {
+        let value = self.source()?;
+        Ok(binary(BinOp::And, value, IrExpr::Uint([31; LANES])))
+    }
+
+    /// Write the two results of one instruction, both worked out from what the
+    /// registers hold before it.
+    fn write_both(
+        &mut self,
+        first: (Option<Dest>, WriteMask),
+        first_value: IrExpr,
+        second: (Option<Dest>, WriteMask),
+        second_value: IrExpr,
+    ) {
+        if first.0.is_none() || second.0.is_none() {
+            self.write(first.0, first.1, first_value);
+            self.write(second.0, second.1, second_value);
+            return;
+        }
+        let kept = self.module.temps;
+        self.module.temps = kept.saturating_add(1);
+        self.write(Some(Dest::Temp(kept)), MASK_ALL, second_value);
+        self.write(first.0, first.1, first_value);
+        self.write(second.0, second.1, IrExpr::Temp(kept));
     }
 
     /// `dest = op src`.
@@ -1330,7 +1568,7 @@ impl Tokenizer {
     fn sample(&mut self, opcode: u32, extended: Extended) -> Result<(), ShaderError> {
         let (dest, mask) = self.destination()?;
         let coord = self.source()?;
-        let resource = self.binding_register(&[register::RESOURCE])?;
+        let (resource, lanes) = self.read_binding(&[register::RESOURCE])?;
         let sampler = self.binding_register(&[register::SAMPLER])?;
         let level = match opcode {
             OP_SAMPLE_C_LZ => Level::Zero,
@@ -1338,13 +1576,17 @@ impl Tokenizer {
             _ => Level::Implicit,
         };
         let mut lod = None;
+        let mut compare = None;
         match opcode {
             OP_SAMPLE_B => lod = Some(Box::new(self.source()?)),
-            // The comparison value is a sampler-side reference Metal takes from
-            // the sampler state, so it is read to keep the token stream in step
-            // and otherwise unused.
             OP_SAMPLE_C | OP_SAMPLE_C_LZ => {
-                let _compare = self.source()?;
+                compare = Some(Box::new(self.source()?));
+                for texture in &mut self.module.textures {
+                    texture.depth |= texture.register == resource;
+                }
+                for declared in &mut self.module.samplers {
+                    declared.comparison |= declared.register == sampler;
+                }
             }
             _ => {}
         }
@@ -1355,8 +1597,9 @@ impl Tokenizer {
             level,
             lod,
             offset: extended.offset,
+            compare,
         };
-        self.write(dest, mask, value);
+        self.write(dest, mask, swizzle(value, lanes));
         Ok(())
     }
 
@@ -1364,7 +1607,7 @@ impl Tokenizer {
     fn sample_level(&mut self) -> Result<(), ShaderError> {
         let (dest, mask) = self.destination()?;
         let coord = self.source()?;
-        let resource = self.binding_register(&[register::RESOURCE])?;
+        let (resource, lanes) = self.read_binding(&[register::RESOURCE])?;
         let sampler = self.binding_register(&[register::SAMPLER])?;
         let lod = self.source()?;
         let value = IrExpr::Sample {
@@ -1374,12 +1617,13 @@ impl Tokenizer {
             level: Level::Exact,
             lod: Some(Box::new(lod)),
             offset: None,
+            compare: None,
         };
-        self.write(dest, mask, value);
+        self.write(dest, mask, swizzle(value, lanes));
         Ok(())
     }
 
-    /// `ld`: a texel fetch at an integer coordinate and explicit mip.
+    /// `ld`: a texel fetch at an integer coordinate, whose last lane is the mip.
     fn fetch(&mut self, uav: bool) -> Result<(), ShaderError> {
         let (dest, mask) = self.destination()?;
         let coord = self.source()?;
@@ -1388,14 +1632,18 @@ impl Tokenizer {
         } else {
             &[register::RESOURCE]
         };
-        let resource = self.binding_register(expected)?;
-        let lod = self.source()?;
+        let (resource, lanes) = self.read_binding(expected)?;
+        let lod = if uav {
+            IrExpr::Uint([0; LANES])
+        } else {
+            swizzle(coord.clone(), [3; LANES])
+        };
         let value = IrExpr::Fetch {
             resource,
             coord: Box::new(coord),
             lod: Box::new(lod),
         };
-        self.write(dest, mask, value);
+        self.write(dest, mask, swizzle(value, lanes));
         Ok(())
     }
 
@@ -1419,10 +1667,10 @@ impl Tokenizer {
     /// `resinfo`: dimensions in `xyz`, mip count in `w`.
     fn info(&mut self, token: u32) -> Result<(), ShaderError> {
         let (dest, mask) = self.destination()?;
-        let resource = self.binding_register(&[register::RESOURCE])?;
         // The mip level operand is read for stream alignment; the query itself
         // reports the resource's mip count alongside its dimensions.
         let _level = self.source()?;
+        let (resource, lanes) = self.read_binding(&[register::RESOURCE])?;
         // `resinfo_uint` returns the dimensions as integers and plain `resinfo`
         // as floats; the opcode token's return-type field is the difference.
         let integer = (token & RESINFO_RETURN_TYPE_MASK) >> RESINFO_RETURN_TYPE_SHIFT == 2;
@@ -1431,7 +1679,7 @@ impl Tokenizer {
             kind: InfoKind::Dimensions,
             integer,
         };
-        self.write(dest, mask, value);
+        self.write(dest, mask, swizzle(value, lanes));
         Ok(())
     }
 
@@ -1446,21 +1694,29 @@ impl Tokenizer {
             let offset = self.source()?;
             (element, Some(offset))
         };
-        let register = self.binding_register(&[register::UAV])?;
+        let (register, lanes) = self.read_binding(&[register::UAV])?;
         let word = self.word_address(register, element, raw, offset)?;
         let value = IrExpr::BufferRead {
             register,
             word: Box::new(word),
         };
-        self.write(dest, mask, value);
+        self.write(dest, mask, swizzle(value, lanes));
         Ok(())
     }
 
     /// `store_raw` (byte addressed) or `store_structured` (element addressed).
     fn buffer_store(&mut self, raw: bool) -> Result<(), ShaderError> {
-        // A UAV store's first operand names the UAV register, not a
-        // destination; the write mask belongs to the *value* operand.
-        let register = self.binding_register(&[register::UAV])?;
+        let target = self.operand()?;
+        if target.kind != register::UAV {
+            return Err(unsupported(format!(
+                "a store to register kind {}",
+                target.kind
+            )));
+        }
+        let register = target
+            .register()
+            .ok_or_else(|| unsupported("relative resource binding"))?;
+        let mask = target.mask;
         let (element, offset) = if raw {
             let address = self.source()?;
             (address, None)
@@ -1469,9 +1725,7 @@ impl Tokenizer {
             let offset = self.source()?;
             (element, Some(offset))
         };
-        let value_operand = self.operand()?;
-        let mask = value_operand.mask;
-        let value = self.operand_value(&value_operand)?;
+        let value = self.source()?;
         let word = self.word_address(register, element, raw, offset)?;
         if !self
             .module
@@ -1517,8 +1771,12 @@ impl Tokenizer {
             OP_IMM_ATOMIC_EXCH => AtomicOp::Exchange,
             other => return Err(unsupported(format!("atomic opcode {other}"))),
         };
-        let destination = self.operand()?;
-        let (dest, mask) = self.operand_destination(&destination)?;
+        // Only the `imm_` forms hand back the value from before.
+        let (dest, mask) = if opcode >= OP_IMM_ATOMIC_ALLOC {
+            self.destination()?
+        } else {
+            (None, 0)
+        };
         let register = self.binding_register(&[register::UAV])?;
         if self.uav_is_typed(register) {
             // A typed UAV is addressed by texel coordinate, and the word

@@ -116,6 +116,7 @@ crate::soft_dispatch::soft_exports! {
     ("winhttpreceiveresponse", handle_win_http_receive_response),
     ("winhttpsendrequest", handle_win_http_send_request),
     ("winhttpsetoption", handle_win_http_set_option),
+    ("winhttpsetstatuscallback", handle_win_http_set_status_callback),
     ("winhttpsettimeouts", handle_win_http_set_timeouts),
     ("winhttpwritedata", handle_win_http_write_data),
 }
@@ -564,6 +565,15 @@ fn handle_win_http_query_option(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 /// shared client applies its own bounded timeouts.
 fn handle_win_http_set_timeouts(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(1)
+}
+
+/// `WINHTTP_STATUS_CALLBACK WinHttpSetStatusCallback(HINTERNET, …)`: every
+/// request here is synchronous and says how it went when it returns, so there is
+/// nothing to call back about, and no earlier callback to return.
+fn handle_win_http_set_status_callback(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.finish(0)
 }
 
 /// `BOOL WinHttpCrackUrl(LPCWSTR, DWORD, DWORD, LPURL_COMPONENTS)` — not

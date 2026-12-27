@@ -84,6 +84,7 @@ pub(super) fn build_entry_point(
         emitted: 0,
         returned: false,
         temps: Vec::new(),
+        indexable: None,
         outputs: Vec::new(),
         input_args: Vec::new(),
         builtin_args: Vec::new(),
@@ -126,6 +127,8 @@ pub(super) struct Builder<'a> {
     pub(super) returned: bool,
     /// One local variable expression per temp register, created on first use.
     pub(super) temps: Vec<Option<Handle<Expression>>>,
+    /// The array that holds every `x#`, when the shader declares one.
+    pub(super) indexable: Option<Handle<Expression>>,
     /// One local variable expression per output register.
     pub(super) outputs: Vec<(u32, Handle<Expression>)>,
     /// `v#` → argument index.
@@ -151,8 +154,9 @@ impl<'a> Builder<'a> {
                 continue;
             }
             seen.push(param.register);
-            let ty = self.signature_type(param)?;
-            let binding = self.signature_binding(param.slot, param.component, false);
+            let ty = self.signature_type(&self.varying(param, false))?;
+            let flat = param.component.is_integer() || self.module.is_flat_input(param.register);
+            let binding = self.signature_binding(param.slot, flat, false);
             let index = self.function.arguments.len() as u32;
             self.function.arguments.push(FunctionArgument {
                 name: Some(sanitize(&param.semantic, param.semantic_index)),
@@ -211,7 +215,8 @@ impl<'a> Builder<'a> {
                 continue;
             }
             seen.push(param.register);
-            let ty = self.signature_type(param)?;
+            let param = self.varying(param, true);
+            let ty = self.signature_type(&param)?;
             self.members.push(Member {
                 register: param.register,
                 components: param.components,
@@ -229,7 +234,11 @@ impl<'a> Builder<'a> {
             })?;
             self.function.result = Some(FunctionResult {
                 ty: member.ty,
-                binding: Some(self.signature_binding(member.slot, member.component, true)),
+                binding: Some(self.signature_binding(
+                    member.slot,
+                    member.component.is_integer(),
+                    true,
+                )),
             });
             self.members = members;
             return Ok(());
@@ -246,7 +255,11 @@ impl<'a> Builder<'a> {
             naga_members.push(naga::StructMember {
                 name: Some(format!("out{}", member.register)),
                 ty: member.ty,
-                binding: Some(self.signature_binding(member.slot, member.component, true)),
+                binding: Some(self.signature_binding(
+                    member.slot,
+                    member.component.is_integer(),
+                    true,
+                )),
                 offset,
             });
             offset = offset.saturating_add(size);
@@ -267,6 +280,25 @@ impl<'a> Builder<'a> {
         });
         self.members = members;
         Ok(())
+    }
+
+    /// `param` as it travels between the vertex and the pixel stage.
+    ///
+    /// The HLSL compilers pack several small values into one register, and each
+    /// has a signature entry of its own. The register crosses whole, in the type
+    /// of its first entry: both stages list that one, even when the pixel shader
+    /// leaves out the rest.
+    pub(super) fn varying(&self, param: &SignatureParam, output: bool) -> SignatureParam {
+        let mut param = param.clone();
+        let crosses = match self.stage {
+            naga::ShaderStage::Vertex => output,
+            naga::ShaderStage::Fragment => !output,
+            _ => false,
+        };
+        if crosses && matches!(param.slot, SignatureSlot::Location(_)) {
+            param.components = 4;
+        }
+        param
     }
 
     /// The Naga type a signature parameter gets.
@@ -318,30 +350,32 @@ impl<'a> Builder<'a> {
 
     /// The binding for one slot; `output` says which side of the stage it is on.
     ///
-    /// Integer varyings take no interpolation: Naga refuses an interpolation
-    /// mode on them, and Metal flags them flat itself.
+    /// A `flat` varying is never interpolated, which has to be said.
     pub(super) fn signature_binding(
         &mut self,
         slot: SignatureSlot,
-        component: ComponentType,
+        flat: bool,
         output: bool,
     ) -> Binding {
+        let source = output && self.module.dual_source;
         match slot {
             SignatureSlot::Location(location) => Binding::Location {
-                location,
+                location: if source { 0 } else { location },
                 // Varyings (vertex outputs, fragment inputs) must name their
                 // interpolation; vertex inputs and render targets must not.
-                interpolation: if component.is_integer() {
-                    None
-                } else if (self.stage == naga::ShaderStage::Vertex && output)
+                interpolation: if (self.stage == naga::ShaderStage::Vertex && output)
                     || (self.stage == naga::ShaderStage::Fragment && !output)
                 {
-                    Some(Interpolation::Perspective)
+                    Some(if flat {
+                        Interpolation::Flat
+                    } else {
+                        Interpolation::Perspective
+                    })
                 } else {
                     None
                 },
                 sampling: None,
-                blend_src: None,
+                blend_src: source.then_some(location),
                 per_primitive: false,
             },
             SignatureSlot::BuiltIn(builtin) => Binding::BuiltIn(match builtin {
@@ -551,14 +585,28 @@ impl<'a> Builder<'a> {
         }
         self.temps = (0..self.module.temps).map(|_| None).collect();
         for register in 0..self.module.temps {
-            let pointer = self.make_local(format!("r{register}"));
+            let pointer = self.make_local(format!("r{register}"), self.types.vec4f);
             if let Some(slot) = self.temps.get_mut(register as usize) {
                 *slot = Some(pointer);
             }
         }
+        if let Some(rows) = std::num::NonZeroU32::new(self.module.indexable_rows) {
+            let array = self.naga_types.insert(
+                Type {
+                    name: None,
+                    inner: TypeInner::Array {
+                        base: self.types.vec4f,
+                        size: naga::ArraySize::Constant(rows),
+                        stride: 16,
+                    },
+                },
+                naga::Span::UNDEFINED,
+            );
+            self.indexable = Some(self.make_local("x".to_string(), array));
+        }
         let members = std::mem::take(&mut self.members);
         for member in &members {
-            let pointer = self.make_local(format!("o{}", member.register));
+            let pointer = self.make_local(format!("o{}", member.register), self.types.vec4f);
             self.outputs.push((member.register, pointer));
         }
         self.members = members;
@@ -567,12 +615,12 @@ impl<'a> Builder<'a> {
         self.emitted = self.function.expressions.len();
     }
 
-    /// One four-lane local variable, and the expression that names it.
-    pub(super) fn make_local(&mut self, name: String) -> Handle<Expression> {
+    /// One local variable, and the expression that names it.
+    pub(super) fn make_local(&mut self, name: String, ty: Handle<Type>) -> Handle<Expression> {
         let local = self.function.local_variables.append(
             naga::LocalVariable {
                 name: Some(name),
-                ty: self.types.vec4f,
+                ty,
                 init: None,
             },
             naga::Span::UNDEFINED,
@@ -590,7 +638,7 @@ impl<'a> Builder<'a> {
         if let Some(Some(existing)) = self.temps.get(index) {
             return *existing;
         }
-        let expression = self.make_local(format!("r{register}"));
+        let expression = self.make_local(format!("r{register}"), self.types.vec4f);
         if let Some(slot) = self.temps.get_mut(index) {
             *slot = Some(expression);
         }
@@ -607,7 +655,7 @@ impl<'a> Builder<'a> {
         {
             return *existing;
         }
-        let expression = self.make_local(format!("o{register}"));
+        let expression = self.make_local(format!("o{register}"), self.types.vec4f);
         self.outputs.push((register, expression));
         expression
     }
@@ -1084,6 +1132,7 @@ impl<'a> Builder<'a> {
         Ok(Some(match dest {
             Dest::Temp(register) => self.temp_pointer(*register),
             Dest::Output(register) => self.output_pointer(*register),
+            Dest::IndexableTemp { row } => self.indexable_pointer(row)?,
             Dest::OutputIndexed { .. } => return Ok(None),
         }))
     }

@@ -15,6 +15,7 @@
 //!                               (`GetKeyState`, `SDL_GetKeyboardState`) sees
 //!                               the key down across its next frame
 //!   type <text>                 type text (WM_CHAR per char, with key down/up)
+//!   enter                       type a carriage return the same way
 //!   click <x> <y>               left-click at logical client (x, y)
 //!   rclick <x> <y>              right-click
 //!   move <x> <y>                move the pointer
@@ -26,16 +27,18 @@
 //!   menu <id>                   post WM_COMMAND with the item id (hex or decimal)
 //!   close                       post WM_CLOSE, like clicking the window's
 //!                               close button (`CloseRequested` in the winit path)
+//!   quit                        choose Quit in the app menu, like Cmd+Q
 
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use wie_runtime::host::SurfaceFrame;
 use wie_runtime::{GuestHandle, Side};
 use winit::event_loop::EventLoopProxy;
 
-use super::app::{ScriptWindow, WieEvent};
+use super::app::{FrontHandle, ScriptWindow, WieEvent};
 use super::input;
 
 /// One parsed script line.
@@ -59,6 +62,8 @@ pub(crate) enum ScriptStep {
     /// Post WM_CLOSE to the guest's visible top-level window — the button the
     /// `CloseRequested` arm of the winit path stands in for.
     Close,
+    /// Choose the app menu's Quit item, like Cmd+Q.
+    Quit,
     /// Left-click at logical client (x, y): hit-test via `window_at`, then
     /// post WM_LBUTTONDOWN + WM_LBUTTONUP (the winit MouseInput path).
     Click { x: u32, y: u32 },
@@ -155,12 +160,14 @@ pub(crate) fn parse_script(text: &str) -> Result<Vec<ScriptStep>> {
                 // whitespace; interior spaces are preserved as typed text.
                 steps.push(ScriptStep::Type(rest.to_owned()));
             }
+            "enter" => steps.push(ScriptStep::Type("\r".to_owned())),
             "close" => {
                 if !rest.is_empty() {
                     bail!("{}: `close` takes no arguments", what());
                 }
                 steps.push(ScriptStep::Close);
             }
+            "quit" => steps.push(ScriptStep::Quit),
             "menu" => {
                 let id = parse_u64(rest).with_context(what)?;
                 let id = u32::try_from(id)
@@ -208,7 +215,7 @@ pub(crate) fn parse_script(text: &str) -> Result<Vec<ScriptStep>> {
             }
             other => {
                 bail!(
-                    "{}: unknown command {other:?} (expected sleep|key|keydown|keyup|type|menu|close|click|rclick|move|wheel|resize|winmove|restore|pick|snapshot)",
+                    "{}: unknown command {other:?} (expected sleep|key|keydown|keyup|type|enter|menu|close|quit|click|rclick|move|wheel|resize|winmove|restore|pick|snapshot)",
                     what()
                 );
             }
@@ -237,14 +244,14 @@ pub(crate) fn script_path(cli: Option<&Path>) -> Option<PathBuf> {
 /// The guest keeps running after the script ends — acceptance scripts must
 /// drive the app to quit themselves (e.g. `type q` or `menu 2`).
 pub(crate) fn spawn(
-    handle: GuestHandle,
+    front: FrontHandle,
     proxy: EventLoopProxy<WieEvent>,
     steps: Vec<ScriptStep>,
 ) -> Result<()> {
     thread::Builder::new()
         .name("wie-input-script".into())
         .spawn(move || {
-            let Some(hwnd) = wait_for_window(&handle) else {
+            let Some(hwnd) = wait_for_window(&front_handle(&front)) else {
                 tracing::warn!(
                     target: "wiegui",
                     "input script: guest window never appeared; script skipped"
@@ -252,7 +259,7 @@ pub(crate) fn spawn(
                 return;
             };
             tracing::info!(target: "wiegui", steps = steps.len(), "input script: executing");
-            execute_real_steps(&handle, &proxy, hwnd, &steps);
+            execute_real_steps(&front, &proxy, hwnd, &steps);
             tracing::info!(target: "wiegui", "input script: finished");
         })
         .context("spawn input-script thread")?;
@@ -281,6 +288,7 @@ pub(crate) fn execute_script<S: InputSink>(sink: &S, hwnd: u64, steps: &[ScriptS
             | ScriptStep::Drag { .. }
             | ScriptStep::Wheel { .. }
             | ScriptStep::Window(_)
+            | ScriptStep::Quit
             | ScriptStep::Snapshot(_) => {
                 // GuestHandle-specific steps: the recording fake cannot
                 // hit-test or read frames, so `spawn` drives them through
@@ -292,16 +300,26 @@ pub(crate) fn execute_script<S: InputSink>(sink: &S, hwnd: u64, steps: &[ScriptS
     }
 }
 
+/// The process the user works in now.
+fn front_handle(front: &FrontHandle) -> GuestHandle {
+    front
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// Execute steps against a live [`GuestHandle`], including the
 /// `GuestHandle`-only `click` and `snapshot` steps, interleaved with the
 /// shared steps.
 fn execute_real_steps(
-    handle: &GuestHandle,
+    front: &FrontHandle,
     proxy: &EventLoopProxy<WieEvent>,
     hwnd: u64,
     steps: &[ScriptStep],
 ) {
     for step in steps {
+        tracing::debug!(target: "wiegui", ?step, "input script step");
+        let handle = &front_handle(front);
         match step {
             ScriptStep::Sleep(ms) => thread::sleep(Duration::from_millis(*ms)),
             ScriptStep::Key { vk, shift, ctrl } => {
@@ -331,6 +349,12 @@ fn execute_real_steps(
                 tracing::info!(target: "wiegui", "close -> WM_CLOSE to hwnd {target}");
                 handle.post_message(target, input::WM_CLOSE, 0, 0);
             }
+            ScriptStep::Quit => {
+                #[cfg(target_os = "macos")]
+                drop(proxy.send_event(WieEvent::MenuEvent(muda::MenuEvent {
+                    id: muda::MenuId::new(super::menu_bar::QUIT_MENU_ID),
+                })));
+            }
             ScriptStep::Click { x, y } => post_click(handle, *x, *y, false),
             ScriptStep::DoubleClick { x, y } => {
                 post_click(handle, *x, *y, false);
@@ -353,13 +377,11 @@ fn execute_real_steps(
                 drop(proxy.send_event(WieEvent::ScriptWindow(*change)));
             }
             ScriptStep::Snapshot(path) => {
-                let Some(owner) = handle.first_guest_window_handle() else {
-                    continue;
-                };
                 // The first window need not be the one that draws: Chromium's
                 // is a message window.
                 let frame = handle
-                    .take_frame(owner)
+                    .visible_top_level_window()
+                    .and_then(|top| handle.take_frame(top))
                     .or_else(|| handle.take_latest_frame());
                 let Some(frame) = frame else {
                     tracing::warn!(target: "wiegui", "snapshot: no frame");
@@ -378,7 +400,8 @@ fn execute_real_steps(
                 };
                 let mut writer = std::io::BufWriter::new(file);
                 // A guest GPU frame has no CPU pixels until they are asked for.
-                let pixels = frame.cpu_pixels();
+                let mut pixels = frame.cpu_pixels().to_vec();
+                draw_windows_above(handle, &frame, &mut pixels);
                 if let Err(error) = crate::bmp::write_bmp(
                     &mut writer,
                     frame.width,
@@ -398,21 +421,75 @@ fn execute_real_steps(
 /// The window at client (x, y) of the visible top-level, with the point in that
 /// window's own coordinates.
 ///
-/// Rooted at the window a human would point at, not the first one created:
-/// Chromium's first is a message window. Also moves the guest's pointer there —
-/// a guest may ask `GetCursorPos` instead of reading the message.
+/// A menu or dialog on top of that window takes the point, as it would take a
+/// human's click. Rooted at a window a human would point at, not the first one
+/// created: Chromium's first is a message window. Also moves the guest's pointer
+/// there — a guest may ask `GetCursorPos` instead of reading the message.
 fn pointer_target(handle: &GuestHandle, x: u32, y: u32) -> Option<(u64, u32, u32)> {
     let (screen_x, screen_y) = screen_point(handle, x, y);
     handle.set_cursor_pos(screen_x, screen_y);
-    let (cx, cy) = (i32::try_from(x).ok()?, i32::try_from(y).ok()?);
-    let hit = match handle.visible_top_level_window() {
-        Some(top) => handle.window_at_in(top, cx, cy),
-        None => handle.window_at(cx, cy),
+    let top = handle
+        .visible_top_levels()
+        .into_iter()
+        .rev()
+        .map(|(hwnd, left, top, width, height)| {
+            let (rx, ry) = (screen_x.saturating_sub(left), screen_y.saturating_sub(top));
+            (hwnd, rx, ry, width, height)
+        })
+        .find(|&(_, rx, ry, width, height)| rx >= 0 && ry >= 0 && rx < width && ry < height);
+    let hit = match top {
+        Some((hwnd, rx, ry, ..)) => handle.window_at_in(hwnd, rx, ry),
+        None => handle.window_at(i32::try_from(x).ok()?, i32::try_from(y).ok()?),
     };
     if hit.is_none() {
         tracing::warn!(target: "wiegui", "pointer: no window at ({x},{y})");
     }
     hit
+}
+
+/// Complete the `pixels` of the visible top-level's `frame` with its child
+/// windows and with the menus and dialogs that are on top of it, so a snapshot
+/// shows what a click would hit.
+fn draw_windows_above(handle: &GuestHandle, frame: &SurfaceFrame, pixels: &mut [u32]) {
+    let Some(base) = handle.visible_top_level_window() else {
+        return;
+    };
+    let (base_x, base_y) = handle.top_level_origin(base).unwrap_or((0, 0));
+    let shown = handle.visible_top_levels();
+    let from_base = shown.iter().skip_while(|(hwnd, ..)| *hwnd != base);
+    for &(hwnd, left, top, ..) in from_base {
+        let (left, top) = (left.saturating_sub(base_x), top.saturating_sub(base_y));
+        if hwnd != base
+            && let Some(over) = handle.take_frame(hwnd)
+        {
+            draw_over(frame, pixels, &over, left, top);
+        }
+        for child in handle.child_frames(hwnd) {
+            let (x, y) = (left.saturating_add(child.x), top.saturating_add(child.y));
+            draw_over(frame, pixels, &child.frame, x, y);
+        }
+    }
+}
+
+/// Draw `over` into the `pixels` of `frame`, with its corner at `(left, top)`.
+fn draw_over(frame: &SurfaceFrame, pixels: &mut [u32], over: &SurfaceFrame, left: i32, top: i32) {
+    let source = over.cpu_pixels();
+    for (row, line) in source.chunks_exact(over.stride.max(1) as usize).enumerate() {
+        let y = i64::from(top) + row as i64;
+        if y < 0 || y >= i64::from(frame.height) {
+            continue;
+        }
+        for (column, pixel) in line.iter().take(over.width as usize).enumerate() {
+            let x = i64::from(left) + column as i64;
+            if x < 0 || x >= i64::from(frame.width) {
+                continue;
+            }
+            let at = (y * i64::from(frame.stride) + x) as usize;
+            if let Some(slot) = pixels.get_mut(at) {
+                *slot = *pixel;
+            }
+        }
+    }
 }
 
 /// Client (x, y) of the visible top-level in guest screen coordinates.
@@ -808,6 +885,11 @@ type q
     fn parse_type_preserves_interior_spaces() {
         let steps = parse_script("type  hello   world \n").expect("parse");
         assert_eq!(steps, vec![ScriptStep::Type("hello   world".to_owned())]);
+    }
+
+    #[test]
+    fn parse_quit() {
+        assert_eq!(parse_script("quit\n").expect("parse"), [ScriptStep::Quit]);
     }
 
     #[test]

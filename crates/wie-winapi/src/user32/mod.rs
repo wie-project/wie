@@ -28,6 +28,8 @@ pub(crate) const FAKE_CURSOR_HANDLE: u64 = 0x0000_0000_6600_0002;
 /// A stock cursor other than the arrow is this plus its `IDC_*` id, so the
 /// handle `SetCursor` gets still names the shape.
 const STOCK_CURSOR_BASE: u64 = 0x0000_0000_6600_0000;
+/// A cursor without a visible pixel, which is how Qt hides the pointer.
+pub(crate) const BLANK_CURSOR_HANDLE: u64 = 0x0000_0000_6600_0003;
 /// `IDC_ARROW` and the last `IDC_*` id (winuser.h).
 const IDC_FIRST: u64 = 32512;
 const IDC_LAST: u64 = 32671;
@@ -76,6 +78,7 @@ pub(crate) const DIALOG_BASE_UNIT_Y: u32 = 16;
 
 // Standard window styles (winuser.h).
 pub(crate) const WS_CHILD: u32 = 0x4000_0000;
+pub(crate) const WS_POPUP: u32 = 0x8000_0000;
 pub(crate) const WS_VISIBLE: u32 = 0x1000_0000;
 pub(crate) const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 /// `WS_CAPTION` — `WS_BORDER | WS_DLGFRAME` (winuser.h): the window draws a
@@ -376,6 +379,9 @@ pub(crate) const GWLP_WNDPROC_RAW: u64 = 0xFFFF_FFFC;
 /// raw zero-extended form has already been decoded).
 pub(crate) const GWLP_WNDPROC: i64 = -4;
 
+/// `GWLP_HWNDPARENT` (-8) — the owner of a top-level window.
+pub(crate) const GWLP_HWNDPARENT: u64 = 0xFFFF_FFF8;
+
 /// `GWL_STYLE` (-16) — `Get/SetWindowLong( Ptr )` index of the window style.
 pub(crate) const GWL_STYLE: i64 = -16;
 
@@ -459,6 +465,19 @@ fn window_style_of(state: &mut WinApiState, window_handle: u64, slot: StyleSlot)
         })
 }
 
+/// The procedure of a window whose class is the guest's own, for the
+/// `GWLP_WNDPROC` index: what every message goes to, so replacing it subclasses
+/// the window. A built-in control has none and keeps its subclass in the slot
+/// table.
+fn guest_window_proc(state: &mut WinApiState, window_handle: u64, index: i64) -> Option<&mut u64> {
+    let handle = crate::handles::Hwnd::from(window_handle);
+    let windows = state.window_state().windows.iter_mut();
+    windows
+        .filter(|window| index == GWLP_WNDPROC && window.window_proc != 0)
+        .find(|window| window.handle == handle)
+        .map(|window| &mut window.window_proc)
+}
+
 /// Read the stored value for `(window_handle, index)`, or 0 if never set.
 ///
 /// `GWL_STYLE` / `GWL_EXSTYLE` answer from the window record (see
@@ -474,6 +493,9 @@ pub(crate) fn get_window_long_ptr_value(
 
     if let Some(slot) = style_slot(index) {
         return Ok(u64::from(window_style_of(state, window_handle, slot)));
+    }
+    if let Some(window_proc) = guest_window_proc(state, window_handle, index) {
+        return Ok(*window_proc);
     }
 
     Ok(state
@@ -532,6 +554,9 @@ pub(crate) fn set_window_long_ptr_value(
             "window style set"
         );
         return Ok(u64::from(previous));
+    }
+    if let Some(window_proc) = guest_window_proc(state, window_handle, index) {
+        return Ok(std::mem::replace(window_proc, new_value));
     }
 
     let previous_value = state
@@ -977,6 +1002,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "checkradiobutton",
     "charlowera",
     "charlowerw",
+    "charnextexa",
     "charprevexa",
     "charupperbuffw",
     "charupperw",
@@ -1063,6 +1089,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "insertmenuitema",
     "insertmenuitemw",
     "intersectrect",
+    "ischaralphaw",
     "isdlgbuttonchecked",
     "isvaliddpiawarenesscontext",
     "iswindowunicode",
@@ -1104,6 +1131,11 @@ pub(crate) const EXPORTS: &[&str] = &[
     "systemparametersinfofordpi",
     "systemparametersinfow",
     "tounicode",
+    "toascii",
+    "createcursor",
+    "ishungappwindow",
+    "setclipboardviewer",
+    "changeclipboardchain",
     "trackpopupmenuex",
     "unionrect",
     "unregisterdevicenotification",
@@ -1124,6 +1156,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "allowsetforegroundwindow",
     "changewindowmessagefilter",
     "changewindowmessagefilterex",
+    "childwindowfrompointex",
     "charuppera",
     "closeclipboard",
     "closetouchinputhandle",
@@ -1191,6 +1224,31 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setdisplayautorotationpreferences",
     "skippointerframemessages",
     "unregistertouchwindow",
+    "createiconfromresourceex",
+    "disableprocesswindowsghosting",
+    "drawtextexw",
+    "enablemouseinpointer",
+    "getclasslongw",
+    "getmenubarinfo",
+    "getmenuitemcount",
+    "getmenuitemrect",
+    "getmenustringa",
+    "getmenustringw",
+    "getpointercursorid",
+    "getpointerinfohistory",
+    "getpointertouchinfo",
+    "getpointertouchinfohistory",
+    "gettouchinputinfo",
+    "ismouseinpointerenabled",
+    "isprocessdpiaware",
+    "logicaltophysicalpointforpermonitordpi",
+    "mapvirtualkeyexa",
+    "physicaltologicalpointforpermonitordpi",
+    "setclasslongw",
+    "setmenuinfo",
+    "setscrollrange",
+    "setwindowshookexa",
+    "showownedpopups",
 ];
 
 /// Soft dispatch for USER32 exports beyond the dense table (enumeration,
@@ -1392,6 +1450,11 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         | "setdisplayautorotationpreferences" => stubs::handle_accept_true,
 
         "getpointerinfo"
+        | "getpointerinfohistory"
+        | "getpointercursorid"
+        | "getpointertouchinfo"
+        | "getpointertouchinfohistory"
+        | "gettouchinputinfo"
         | "getpointerframetouchinfo"
         | "getpointerframetouchinfohistory"
         | "getpointerpeninfohistory"
@@ -1418,6 +1481,12 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "systemparametersinfow" => stubs::handle_system_parameters_info_w,
 
         "tounicode" => input::handle_to_unicode,
+        "toascii" => input::handle_to_ascii,
+        "createcursor" => input::handle_create_cursor,
+        // No window hangs, and nobody else watches the clipboard.
+        "ishungappwindow" | "setclipboardviewer" | "changeclipboardchain" => {
+            input::handle_answer_zero
+        }
 
         "trackpopupmenuex" => menu::handle_track_popup_menu_ex,
 
@@ -1534,7 +1603,40 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
             stubs::handle_update_layered_window
         }
 
+        "childwindowfrompointex" => stubs::handle_child_window_from_point_ex,
         "windowfrompoint" => stubs::handle_window_from_point,
+
+        // The icon pictures themselves are not kept, as for the older form.
+        "createiconfromresourceex" => stubs::handle_create_icon_from_resource,
+
+        // Both spellings of a class value share one table.
+        "getclasslongw" => window::handle_get_class_long_ptr_w,
+        "setclasslongw" => window::handle_set_class_long_ptr_w,
+
+        // WIE greys out no hung window; a point is the same in both scales.
+        "disableprocesswindowsghosting"
+        | "isprocessdpiaware"
+        | "logicaltophysicalpointforpermonitordpi"
+        | "physicaltologicalpointforpermonitordpi"
+        | "setmenuinfo" => stubs::handle_accept_true,
+
+        // The mouse sends mouse messages, never pointer ones.
+        "enablemouseinpointer" => stubs::handle_get_pointer_no_pointer,
+        "ismouseinpointerenabled" => input::handle_answer_zero,
+
+        // Its one extra argument holds tab stops and margins.
+        "drawtextexw" => crate::gdi32::handle_draw_text_w,
+
+        // macOS shows the menu bar, so it takes no room in the window.
+        "getmenubarinfo" | "getmenuitemrect" => input::handle_answer_zero,
+        "getmenuitemcount" => menu::handle_get_menu_item_count,
+        "getmenustringa" => |ctx| menu::handle_get_menu_string(ctx, false),
+        "getmenustringw" => |ctx| menu::handle_get_menu_string(ctx, true),
+
+        "mapvirtualkeyexa" => stubs::handle_map_virtual_key_ex_w,
+        "setscrollrange" => stubs::handle_accept_true,
+        "setwindowshookexa" => misc::handle_set_windows_hook_ex_w,
+        "showownedpopups" => window::handle_show_owned_popups,
 
         _ => return charfmt::soft_handler(name),
     };

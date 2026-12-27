@@ -323,6 +323,16 @@ fn test_wasapi_release_buffer_plays_through_the_host_sink() {
         0,
         "ReleaseBuffer"
     );
+    // The clock has not played 480 frames yet, so a whole buffer does not fit.
+    write_regs(&mut engine, client, 0x5060, 0, 0, 0);
+    let _ = dispatch_audio(&mut engine, &mut state, "IAudioClient::Slot06");
+    assert_ne!(read_guest_u64(&mut engine, 0x5060), 0, "GetCurrentPadding");
+    write_regs(&mut engine, render, 4800, 0x5050, 0, 0);
+    assert_eq!(
+        dispatch_audio(&mut engine, &mut state, "IAudioRenderClient::Slot03"),
+        0x8889_0006,
+        "AUDCLNT_E_BUFFER_TOO_LARGE"
+    );
 
     let captured = state.audio().sink().drain_capture();
     assert_eq!(

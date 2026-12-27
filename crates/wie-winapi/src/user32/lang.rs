@@ -8,7 +8,8 @@
 //! in [`resolve_block`], which every `RT_STRING`/`RT_MENU`/`RT_DIALOG`
 //! resolver shares, and derives the UI language itself from the host —
 //! deliberately, so a guest's menus, dialogs and strings come out in the
-//! language of the person running it.
+//! language of the person running it. Console programs are the exception, see
+//! [`ui_language_of`].
 //!
 //! # Pinning the language
 //!
@@ -44,16 +45,41 @@ pub(crate) const LANGID_EN_US: u32 = 0x0409;
 ///
 /// Lazy: the first [`ui_language()`] access runs the derivation; every later
 /// read (any thread) returns the cached value.
-static UI_LANGUAGE: OnceLock<u32> = OnceLock::new();
+static UI_LANGUAGE: OnceLock<UiLanguage> = OnceLock::new();
 
-/// The process UI language every locale-aware handler resolves against.
+/// A UI language and where it comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UiLanguage {
+    langid: u32,
+    /// An environment override named it, not the host's own setting.
+    pinned: bool,
+}
+
+/// The UI language of a guest program.
+///
+/// Command-line text is read by scripts and quoted in answers, so a console
+/// program keeps the English original unless the user pinned a language.
+#[must_use]
+pub(crate) fn ui_language_of(console_program: bool) -> u32 {
+    choose(*UI_LANGUAGE.get_or_init(host_ui_language), console_program)
+}
+
+fn choose(language: UiLanguage, console_program: bool) -> u32 {
+    if console_program && !language.pinned {
+        LANGID_EN_US
+    } else {
+        language.langid
+    }
+}
+
+/// The UI language of a program with windows.
 ///
 /// `GetUserDefaultUILanguage`, `LoadStringA/W`, `LoadMenuW` and
 /// `CreateDialogParam*` all read this one value, so the language they report
 /// and the resources they select always agree.
 #[must_use]
 pub fn ui_language() -> u32 {
-    *UI_LANGUAGE.get_or_init(host_ui_language)
+    ui_language_of(false)
 }
 
 /// Pick the language-specific block `ui_language` selects out of `blocks`.
@@ -95,12 +121,12 @@ pub(crate) fn resolve_block<'a, T: ?Sized>(
 /// strings in precedence order and lets the pure function decide. Runs once,
 /// as the [`UI_LANGUAGE`] `OnceLock` initializer.
 #[must_use]
-fn host_ui_language() -> u32 {
+fn host_ui_language() -> UiLanguage {
     ui_language_from(
         env_override("WIE_UI_LANGID"),
         env_override("LC_ALL"),
         env_override("LANG"),
-        apple_languages_ui_language(),
+        apple_languages_ui_language,
     )
 }
 
@@ -140,14 +166,16 @@ fn ui_language_from(
     explicit: Option<String>,
     lc_all: Option<String>,
     lang: Option<String>,
-    apple: Option<u32>,
-) -> u32 {
-    [explicit, lc_all, lang]
+    apple: impl FnOnce() -> Option<u32>,
+) -> UiLanguage {
+    let pin = [explicit, lc_all, lang]
         .into_iter()
         .flatten()
-        .find_map(|value| parse_langid(&value))
-        .or(apple)
-        .unwrap_or(LANGID_EN_US)
+        .find_map(|value| parse_langid(&value));
+    UiLanguage {
+        langid: pin.or_else(apple).unwrap_or(LANGID_EN_US),
+        pinned: pin.is_some(),
+    }
 }
 
 /// Parse a UI-language override into a LANGID, or `None` when it is not one.
@@ -479,8 +507,9 @@ mod tests {
                 Some("en-US".to_string()),
                 Some("fr_FR.UTF-8".to_string()),
                 Some("ja_JP.UTF-8".to_string()),
-                Some(0x0407)
-            ),
+                || Some(0x0407)
+            )
+            .langid,
             0x0409
         );
         // LC_ALL beats LANG.
@@ -489,14 +518,15 @@ mod tests {
                 None,
                 Some("de_DE.UTF-8".to_string()),
                 Some("ja_JP.UTF-8".to_string()),
-                Some(0x040C)
-            ),
+                || Some(0x040C)
+            )
+            .langid,
             0x0407
         );
         // LANG beats the host — this is the case that used to be unreachable,
         // because `defaults` always succeeds in an Aqua session.
         assert_eq!(
-            ui_language_from(None, None, Some("en_US.UTF-8".to_string()), Some(0x0407)),
+            ui_language_from(None, None, Some("en_US.UTF-8".to_string()), || Some(0x0407)).langid,
             0x0409
         );
     }
@@ -510,25 +540,45 @@ mod tests {
                 Some("!!!".to_string()),
                 None,
                 Some("fr_FR.UTF-8".to_string()),
-                Some(0x0407)
-            ),
+                || Some(0x0407)
+            )
+            .langid,
             0x040C
         );
         // ...and with nothing else set, the host wins rather than a fake en-US.
         assert_eq!(
-            ui_language_from(Some("1234567890".to_string()), None, None, Some(0x0407)),
+            ui_language_from(Some("1234567890".to_string()), None, None, || Some(0x0407)).langid,
             0x0407
         );
+    }
+
+    /// `cmd` speaks English on a French Mac, and French when asked to.
+    #[test]
+    fn a_console_program_is_english_unless_a_language_is_pinned() {
+        let french_mac = UiLanguage {
+            langid: 0x040C,
+            pinned: false,
+        };
+        assert_eq!(choose(french_mac, true), LANGID_EN_US);
+        assert_eq!(choose(french_mac, false), 0x040C);
+        let asked = UiLanguage {
+            pinned: true,
+            ..french_mac
+        };
+        assert_eq!(choose(asked, true), 0x040C);
     }
 
     /// No override and no host (non-macOS, no locale env): en-US, the
     /// pre-override behaviour.
     #[test]
     fn no_override_and_no_host_is_en_us() {
-        assert_eq!(ui_language_from(None, None, None, None), LANGID_EN_US);
+        assert_eq!(
+            ui_language_from(None, None, None, || None).langid,
+            LANGID_EN_US
+        );
         // A junk LANG (the `C`/`POSIX` locales map to en-US via langid_from_locale).
         assert_eq!(
-            ui_language_from(None, Some("C".to_string()), None, Some(0x0407)),
+            ui_language_from(None, Some("C".to_string()), None, || Some(0x0407)).langid,
             0x0409
         );
     }

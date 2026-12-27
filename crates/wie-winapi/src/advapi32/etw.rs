@@ -42,6 +42,38 @@ pub(crate) fn handle_event_unregister(ctx: &mut HandlerContext<'_>) -> Result<Wi
     ctx.finish(ERROR_SUCCESS)
 }
 
+/// `ULONG EventActivityIdControl(ULONG code, LPGUID activity_id)`.
+///
+/// shortcut: a thread's activity id always reads as zero, keep one per thread
+/// when a guest gets back something it set.
+pub(crate) fn handle_event_activity_id_control(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// `EVENT_ACTIVITY_CTRL_*`.
+    const GET_ID: u32 = 1;
+    const SET_ID: u32 = 2;
+    const CREATE_ID: u32 = 3;
+    const GET_SET_ID: u32 = 4;
+    const CREATE_SET_ID: u32 = 5;
+    const ERROR_INVALID_PARAMETER: u64 = 87;
+
+    let code = crate::kernel32::low_u32(ctx.engine.read_rcx()?, "EventActivityIdControl code")?;
+    let id_va = ctx.engine.read_rdx()?;
+    if id_va == 0 {
+        return ctx.finish(ERROR_INVALID_PARAMETER);
+    }
+    match code {
+        SET_ID => {}
+        GET_ID | GET_SET_ID => ctx.engine.mem_write(id_va, &[0; 16])?,
+        CREATE_ID | CREATE_SET_ID => {
+            let id = crate::bcrypt::fill_random(16)?;
+            ctx.engine.mem_write(id_va, &id)?;
+        }
+        _ => return ctx.finish(ERROR_INVALID_PARAMETER),
+    }
+    ctx.finish(ERROR_SUCCESS)
+}
+
 /// `ULONG EventSetInformation(REGHANDLE reg_handle, EVENT_INFO_CLASS class,
 /// PVOID information, ULONG length)` — the provider's own settings land nowhere.
 pub(crate) fn handle_event_set_information(
@@ -52,6 +84,22 @@ pub(crate) fn handle_event_set_information(
     let _information = ctx.engine.read_r8()?;
     let _length = ctx.engine.read_r9()?;
     ctx.finish(ERROR_SUCCESS)
+}
+
+/// `HANDLE RegisterEventSourceW(LPCWSTR, LPCWSTR)`: the application event log,
+/// which WIE does not keep.
+pub(super) fn handle_register_event_source_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// Any non-null value: only the two calls below take it back.
+    const EVENT_SOURCE: u64 = 0x6A00_0001;
+    ctx.finish(EVENT_SOURCE)
+}
+
+/// `DeregisterEventSource` and `ReportEventW`: accepted and dropped, like the
+/// ETW events of this module.
+pub(super) fn handle_event_log_call(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(1)
 }
 
 /// `ULONG EventWrite(REGHANDLE reg_handle, PCEVENT_DESCRIPTOR descriptor,

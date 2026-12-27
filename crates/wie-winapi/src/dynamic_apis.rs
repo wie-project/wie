@@ -280,7 +280,6 @@ const NULL_GET_PROC_NAMES: &[&str] = &[
     "corexitprocess",
     "getthreadpreferreduilanguages",
     "getprocesspreferreduilanguages",
-    "getuserpreferreduilanguages",
     "getsystempreferreduilanguages",
     "getuserdefaultuilanguage",
     "getsystemdefaultuilanguage",

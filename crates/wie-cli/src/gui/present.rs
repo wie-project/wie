@@ -29,7 +29,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use wie_runtime::host::SurfaceFrame;
+use wie_runtime::host::{ChildFrame, SurfaceFrame};
 use winit::window::Window;
 
 use crate::gui::present_layer::LayerPresenter;
@@ -64,8 +64,8 @@ impl PresentBackend {
     /// `None` when the window has no usable view or its layer cannot be sized:
     /// the caller then presents nothing, which is what a hidden or
     /// non-AppKit window is.
-    pub(crate) fn init(window: &Arc<Window>) -> Option<Self> {
-        match LayerPresenter::init(window) {
+    pub(crate) fn init(window: &Arc<Window>, translucent: bool) -> Option<Self> {
+        match LayerPresenter::init(window, translucent) {
             Ok(presenter) => {
                 tracing::info!(target: "wiegui", "present backend: layer (IOSurface)");
                 Some(Self {
@@ -88,6 +88,11 @@ impl PresentBackend {
         window_h: u32,
     ) -> Result<PresentOutcome> {
         self.inner.present(frame, window_w, window_h)
+    }
+
+    /// Show the child windows that present frames of their own.
+    pub(crate) fn present_children(&mut self, children: &[ChildFrame]) {
+        self.inner.present_children(children);
     }
 
     /// Track a new window size. Nothing to do: `contentsGravity` resizes the

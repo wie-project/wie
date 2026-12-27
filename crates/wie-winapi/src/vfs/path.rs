@@ -325,12 +325,40 @@ pub fn split_find_pattern(full_pattern: &str) -> (String, String) {
     }
 }
 
-/// Simple case-insensitive `*` / `?` wildcard match (Win32-ish, not full DOS 8.3).
+/// Simple case-insensitive `*` / `?` wildcard match (Win32-ish, not full DOS 8.3),
+/// with the DOS forms `<`, `>` and `"` that `NtQueryDirectoryFile` takes.
 #[must_use]
 pub fn wildcard_match(pattern: &str, name: &str) -> bool {
     // Byte-wise ASCII fold; skips two `String` + two `Vec<char>` allocations
     // that the `.to_ascii_lowercase()` / `.chars().collect()` chain paid per call.
-    match_glob_bytes(pattern.as_bytes(), name.as_bytes())
+    let (pattern, name) = (pattern.as_bytes(), name.as_bytes());
+    if pattern.iter().any(|byte| b"<>\"".contains(byte)) {
+        return match_dos_bytes(pattern, name);
+    }
+    match_glob_bytes(pattern, name)
+}
+
+/// `FsRtlIsNameInExpression`: `<` runs up to the last period, `>` is a character
+/// that may be missing before a period or the end, `"` is a period that may be
+/// missing at the end.
+fn match_dos_bytes(pat: &[u8], text: &[u8]) -> bool {
+    let Some((&first, rest)) = pat.split_first() else {
+        return text.is_empty();
+    };
+    let next = text.get(1..).unwrap_or_default();
+    match (first, text.first()) {
+        (b'*' | b'<', _) => {
+            let last_period = text.iter().rposition(|&byte| byte == b'.');
+            let limit = last_period
+                .filter(|_at| first == b'<')
+                .map_or(text.len(), |at| at + 1);
+            (0..=limit).any(|taken| match_dos_bytes(rest, text.get(taken..).unwrap_or_default()))
+        }
+        (b'>', None | Some(b'.')) | (b'"', None) => match_dos_bytes(rest, text),
+        (b'?' | b'>', Some(_)) | (b'"', Some(b'.')) => match_dos_bytes(rest, next),
+        (literal, Some(byte)) => literal.eq_ignore_ascii_case(byte) && match_dos_bytes(rest, next),
+        (_, None) => false,
+    }
 }
 
 fn match_glob_bytes(pat: &[u8], text: &[u8]) -> bool {
@@ -527,6 +555,20 @@ mod tests {
         for name in ["nul_file", "null", r"\\?\C:\Temp\nul", "run.ul"] {
             assert!(!is_null_device(name), "{name} is an ordinary name");
         }
+    }
+
+    #[test]
+    fn wildcard_dos_forms() {
+        // `cmd.*`, `cmd.???` and `*.` as .NET hands them to the kernel.
+        assert!(wildcard_match("cmd\"*", "cmd.exe"));
+        assert!(wildcard_match("cmd\"*", "CMD"));
+        assert!(!wildcard_match("cmd\"*", "cmdkey.exe"));
+        assert!(wildcard_match("cmd\">>>", "cmd.exe"));
+        assert!(wildcard_match("cmd\">>>", "cmd.a"));
+        assert!(!wildcard_match("cmd\">>>", "cmd.exec"));
+        assert!(wildcard_match("<", "no_period"));
+        assert!(wildcard_match("<.txt", "a.b.txt"));
+        assert!(!wildcard_match("<.txt", "a.txt.bak"));
     }
 
     #[test]

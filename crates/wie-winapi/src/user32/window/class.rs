@@ -2,8 +2,9 @@
 //! window-lookup helpers (split from the former `window.rs`).
 
 use crate::user32::{
-    GWLP_WNDPROC, HandlerContext, Result, WinApiHandlerResult, WinApiState, WindowRecord,
-    get_window_long_ptr_value, is_known_window, set_window_long_ptr_value, window_long_ptr_index,
+    GWLP_HWNDPARENT, GWLP_WNDPROC, HandlerContext, Result, WS_CHILD, WS_POPUP, WinApiHandlerResult,
+    WinApiState, WindowRecord, get_window_long_ptr_value, is_known_window,
+    set_window_long_ptr_value, window_long_ptr_index,
 };
 use crate::win64_args::{ArgReg, read_arg};
 
@@ -47,7 +48,8 @@ pub(crate) fn handle_set_window_long_ptr_impl(
 
 /// When a guest replaces `GWLP_WNDPROC`, remember the proc it displaced the
 /// first time (see the handler doc above). Re-subclassing and restoring keep
-/// the original class default unchanged.
+/// the original class default unchanged. Only a built-in control has a default to
+/// remember: a guest window's own procedure is called like any other.
 fn remember_subclass_original(
     state: &mut WinApiState,
     window_handle: u64,
@@ -58,6 +60,7 @@ fn remember_subclass_original(
         return;
     }
     if let Some(window) = find_window_mut(state, window_handle)
+        && window.window_proc == 0
         && window.subclass_original_wndproc == 0
     {
         window.subclass_original_wndproc = previous_value;
@@ -130,6 +133,22 @@ pub(crate) fn find_window(state: &mut WinApiState, handle: u64) -> Option<&Windo
         .windows
         .iter()
         .find(|window| window.handle == crate::handles::Hwnd::from(handle))
+}
+
+/// The owner of a window that is not a child, or 0. A dialog box WIE built
+/// itself keeps its owner in the parent link.
+pub(crate) fn owner_of(state: &mut WinApiState, handle: u64) -> u64 {
+    let Some((style, parent)) = find_window(state, handle).map(|w| (w.style, w.parent_handle))
+    else {
+        return 0;
+    };
+    if style & (WS_CHILD | WS_POPUP) == WS_CHILD {
+        return 0;
+    }
+    match get_window_long_ptr_value(handle, GWLP_HWNDPARENT, state, "GetWindow") {
+        Ok(owner) if owner != 0 => owner,
+        _ => parent.as_u64(),
+    }
 }
 
 pub(crate) fn find_window_mut(state: &mut WinApiState, handle: u64) -> Option<&mut WindowRecord> {

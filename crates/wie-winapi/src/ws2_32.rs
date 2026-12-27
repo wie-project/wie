@@ -864,6 +864,14 @@ fn read_fd_set(engine: &mut dyn wie_cpu::CpuEngine, va: u64) -> Result<Vec<u64>>
     Ok(socks)
 }
 
+/// `int __WSAFDIsSet(SOCKET s, fd_set *set)`, what `FD_ISSET` is.
+fn handle_wsa_fd_is_set(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let socket = ctx.engine.read_rcx()?;
+    let set_va = ctx.engine.read_rdx()?;
+    let set = read_fd_set(ctx.engine, set_va)?;
+    finish(ctx.engine, u64::from(set.contains(&socket)))
+}
+
 /// Write a socket list back into a guest `fd_set` (Windows updates the sets
 /// in place to contain only the ready sockets).
 fn write_fd_set(engine: &mut dyn wie_cpu::CpuEngine, va: u64, socks: &[u64]) -> Result<()> {
@@ -1168,6 +1176,7 @@ pub(crate) const ORDINALS: &[(u16, &str)] = &[
     (111, "wsagetlasterror"),
     (112, "wsasetlasterror"),
     (115, "wsastartup"),
+    (151, "__wsafdisset"),
 ];
 
 /// Export name this DLL serves at `ordinal`, when it serves one.
@@ -1231,6 +1240,7 @@ fn handle_gethostname_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 }
 
 crate::soft_dispatch::soft_exports! {
+    ("__wsafdisset", handle_wsa_fd_is_set),
     ("accept", handle_accept),
     ("bind", handle_bind),
     ("closesocket", handle_closesocket),
@@ -1287,7 +1297,10 @@ crate::soft_dispatch::soft_exports! {
     ("wsarecv", handle_wsa_recv),
     ("wsarecvfrom", handle_wsa_recv_from),
     ("wsaresetevent", handle_wsa_reset_event),
+    // The first three arguments are those of `connect`; the rest is call data.
+    ("wsaconnect", handle_connect),
     ("wsasend", handle_wsa_send),
+    ("wsasendmsg", handle_wsa_send_msg),
     ("wsasendto", handle_wsa_send_to),
     ("wsasetevent", handle_wsa_set_event),
     ("wsasetlasterror", handle_wsasetlasterror),
@@ -3312,40 +3325,9 @@ fn handle_wsa_send(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
     let bufs_va = ctx.engine.read_rdx()?;
     let count = usize::try_from(low_u32(ctx.engine.read_r8()?, "WSASend count")?).unwrap_or(0);
     let sent_out = ctx.engine.read_r9()?;
-    let gathered = read_wsabufs(&mut *ctx.engine, bufs_va, count)?;
-    let (total, err) = {
-        let winsock = ctx.state.ws2();
-        match winsock.sockets.get_mut(&socket) {
-            Some(HostSocket::TcpStream(stream)) => match stream.write(&gathered) {
-                Ok(written) => (u64::try_from(written).unwrap_or(0), None),
-                Err(e) => (SOCKET_ERROR, Some(wsa_error_from_io(&e))),
-            },
-            Some(HostSocket::Udp(datagram)) => match datagram.send(&gathered) {
-                Ok(written) => (u64::try_from(written).unwrap_or(0), None),
-                Err(e) => (SOCKET_ERROR, Some(wsa_error_from_io(&e))),
-            },
-            Some(HostSocket::Unbound { .. } | HostSocket::TcpListener(_)) => {
-                (SOCKET_ERROR, Some(WSAENOTCONN))
-            }
-            None => (SOCKET_ERROR, Some(WSAENOTSOCK)),
-        }
-    };
-    if let Some(code) = err {
-        return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, code);
-    }
-    let transferred = u32::try_from(total).unwrap_or(0);
-    if sent_out != 0 {
-        write_u32(&mut *ctx.engine, sent_out, transferred)?;
-    }
-    ctx.state.ws2().record_transfer(socket, transferred);
     let overlapped_va = arg(&mut *ctx.engine, 5)?;
-    complete_overlapped(
-        &mut *ctx.engine,
-        &mut *ctx.state,
-        overlapped_va,
-        transferred,
-    );
-    finish(&mut *ctx.engine, 0)
+    let gathered = read_wsabufs(&mut *ctx.engine, bufs_va, count)?;
+    send_gathered(ctx, socket, &gathered, None, sent_out, overlapped_va)
 }
 
 /// `int WSASendTo(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
@@ -3364,44 +3346,79 @@ fn handle_wsa_send_to(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     let _flags = arg(&mut *ctx.engine, 4)?;
     let to_va = arg(&mut *ctx.engine, 5)?;
     let tolen = arg(&mut *ctx.engine, 6)?;
+    let overlapped_va = arg(&mut *ctx.engine, 7)?;
     let Some(destination) = read_guest_sockaddr(&mut *ctx.engine, to_va, tolen)? else {
         return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, WSAEINVAL);
     };
-    let target = destination.to_socket_addr();
+    let target = Some(destination.to_socket_addr());
     let gathered = read_wsabufs(&mut *ctx.engine, bufs_va, count)?;
-    let (total, err) = {
-        let winsock = ctx.state.ws2();
-        let is_stream = matches!(winsock.sockets.get(&socket), Some(HostSocket::TcpStream(_)));
-        if is_stream {
-            match winsock.sockets.get_mut(&socket) {
-                Some(HostSocket::TcpStream(stream)) => match stream.write(&gathered) {
-                    Ok(written) => (u64::try_from(written).unwrap_or(0), None),
-                    Err(e) => (SOCKET_ERROR, Some(wsa_error_from_io(&e))),
-                },
-                _ => (SOCKET_ERROR, Some(WSAENOTSOCK)),
-            }
-        } else {
-            match ensure_datagram(winsock, socket) {
-                Some(datagram) => match datagram.send_to(&gathered, target) {
-                    Ok(written) => (u64::try_from(written).unwrap_or(0), None),
-                    Err(e) => (SOCKET_ERROR, Some(wsa_error_from_io(&e))),
-                },
-                None => match winsock.sockets.contains_key(&socket) {
-                    true => (SOCKET_ERROR, Some(WSAENOTCONN)),
-                    false => (SOCKET_ERROR, Some(WSAENOTSOCK)),
-                },
-            }
-        }
-    };
-    if let Some(code) = err {
-        return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, code);
+    send_gathered(ctx, socket, &gathered, target, sent_out, overlapped_va)
+}
+
+/// `int WSASendMsg(SOCKET, LPWSAMSG, DWORD dwFlags, LPDWORD, LPWSAOVERLAPPED, …)`.
+///
+/// `WSAMSG` on x64: `name` @0, `INT namelen` @8, `lpBuffers` @16, `DWORD
+/// dwBufferCount` @24, `Control` @32. The control data asks for a source address
+/// or a packet option, which the host socket picks itself.
+fn handle_wsa_send_msg(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let socket = ctx.engine.read_rcx()?;
+    let msg_va = ctx.engine.read_rdx()?;
+    let sent_out = ctx.engine.read_r9()?;
+    let overlapped_va = arg(&mut *ctx.engine, 4)?;
+    let name_va = read_u64(&mut *ctx.engine, msg_va)?;
+    let name_len = u64::from(read_u32(&mut *ctx.engine, msg_va.wrapping_add(8))?);
+    let bufs_va = read_u64(&mut *ctx.engine, msg_va.wrapping_add(16))?;
+    let count = usize::try_from(read_u32(&mut *ctx.engine, msg_va.wrapping_add(24))?)?;
+    let target = read_guest_sockaddr(&mut *ctx.engine, name_va, name_len)?;
+    if name_va != 0 && target.is_none() {
+        return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, WSAEINVAL);
     }
-    let transferred = u32::try_from(total).unwrap_or(0);
+    let target = target.map(|name| name.to_socket_addr());
+    let gathered = read_wsabufs(&mut *ctx.engine, bufs_va, count)?;
+    send_gathered(ctx, socket, &gathered, target, sent_out, overlapped_va)
+}
+
+/// The end of every `WSASend*`: sends `bytes`, to `target` or to the peer the
+/// socket is connected to, and reports what was sent.
+fn send_gathered(
+    ctx: &mut HandlerContext<'_>,
+    socket: u64,
+    bytes: &[u8],
+    target: Option<SocketAddr>,
+    sent_out: u64,
+    overlapped_va: u64,
+) -> Result<WinApiHandlerResult> {
+    let winsock = ctx.state.ws2();
+    let stream = matches!(winsock.sockets.get(&socket), Some(HostSocket::TcpStream(_)));
+    let sent = match target.filter(|_| !stream) {
+        Some(target) => match ensure_datagram(winsock, socket) {
+            Some(datagram) => datagram
+                .send_to(bytes, target)
+                .map_err(|e| wsa_error_from_io(&e)),
+            None => match winsock.sockets.contains_key(&socket) {
+                true => Err(WSAENOTCONN),
+                false => Err(WSAENOTSOCK),
+            },
+        },
+        None => match winsock.sockets.get_mut(&socket) {
+            Some(HostSocket::TcpStream(stream)) => {
+                stream.write(bytes).map_err(|e| wsa_error_from_io(&e))
+            }
+            Some(HostSocket::Udp(datagram)) => {
+                datagram.send(bytes).map_err(|e| wsa_error_from_io(&e))
+            }
+            Some(HostSocket::Unbound { .. } | HostSocket::TcpListener(_)) => Err(WSAENOTCONN),
+            None => Err(WSAENOTSOCK),
+        },
+    };
+    let transferred = match sent {
+        Ok(sent) => u32::try_from(sent).unwrap_or(0),
+        Err(code) => return finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, code),
+    };
     if sent_out != 0 {
         write_u32(&mut *ctx.engine, sent_out, transferred)?;
     }
     ctx.state.ws2().record_transfer(socket, transferred);
-    let overlapped_va = arg(&mut *ctx.engine, 7)?;
     complete_overlapped(
         &mut *ctx.engine,
         &mut *ctx.state,

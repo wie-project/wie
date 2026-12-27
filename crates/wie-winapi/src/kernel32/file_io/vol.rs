@@ -11,7 +11,7 @@ use super::{
 use crate::FileByteLock;
 use crate::guest_layout::FileAttributeData;
 use crate::guest_memory::with_typed_write;
-use crate::kernel32::{ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION};
+use crate::kernel32::{ERROR_BAD_EXE_FORMAT, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION};
 use crate::win64_args::arg;
 
 pub fn handle_get_disk_free_space_ex_w(
@@ -283,6 +283,72 @@ pub fn handle_get_volume_information_a(
 ) -> Result<WinApiHandlerResult> {
     get_volume_information(ctx, false)
 }
+/// Handles `KERNEL32.dll!SetVolumeLabelW`: the label is the bottle's name.
+pub fn handle_set_volume_label_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.state.set_last_error(super::ERROR_ACCESS_DENIED);
+    ctx.finish(0)
+}
+
+/// `Wow64DisableWow64FsRedirection` / `Wow64RevertWow64FsRedirection`: only a
+/// 32-bit program has a redirection.
+pub fn handle_wow64_fs_redirection(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.state.set_last_error(ERROR_INVALID_FUNCTION);
+    ctx.finish(0)
+}
+
+/// Handles `KERNEL32.dll!GetBinaryTypeW(LPCWSTR Name, LPDWORD BinaryType)`.
+pub fn handle_get_binary_type_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const SCS_32BIT_BINARY: u32 = 0;
+    const SCS_64BIT_BINARY: u32 = 6;
+    let name_va = ctx.engine.read_rcx()?;
+    let type_va = ctx.engine.read_rdx()?;
+    let name = read_wide_string_from_cpu(ctx.engine, name_va, PATH_ARG_MAX)?;
+    let file_io = &ctx.state.file_io;
+    let full = super::resolve_full_windows_path(&file_io.cwd_utf8(), &name);
+    let head = crate::vfs::guest_path_to_host(&file_io.volumes, &full)
+        .filter(|map| map.host.is_file())
+        .and_then(|map| std::fs::File::open(map.host).ok());
+    let Some(head) = head else {
+        ctx.state.set_last_error(ERROR_FILE_NOT_FOUND);
+        return ctx.finish(0);
+    };
+    let kind = match image_machine(&head) {
+        Some(0x8664) => SCS_64BIT_BINARY,
+        Some(0x014C) => SCS_32BIT_BINARY,
+        _ => {
+            ctx.state.set_last_error(ERROR_BAD_EXE_FORMAT);
+            return ctx.finish(0);
+        }
+    };
+    write_guest_u32(ctx.engine, type_va, kind)?;
+    ctx.finish(1)
+}
+
+/// `IMAGE_FILE_HEADER::Machine` of a PE program that is not a DLL.
+fn image_machine(file: &std::fs::File) -> Option<u16> {
+    const IMAGE_FILE_DLL: u16 = 0x2000;
+    let read = |offset: u64| {
+        let mut bytes = [0_u8; 24];
+        let got = crate::vfs::read_file_at(file, offset, &mut bytes).ok()?;
+        (got == bytes.len()).then_some(bytes)
+    };
+    let dos = read(0)?;
+    let mut offset = [0_u8; 4];
+    let got = crate::vfs::read_file_at(file, 0x3C, &mut offset).ok()?;
+    if !dos.starts_with(b"MZ") || got != offset.len() {
+        return None;
+    }
+    let nt = read(u64::from(u32::from_le_bytes(offset)))?;
+    let word = |at: usize| {
+        nt.get(at..)?
+            .first_chunk::<2>()
+            .copied()
+            .map(u16::from_le_bytes)
+    };
+    let dll = word(22)? & IMAGE_FILE_DLL != 0;
+    (nt.starts_with(b"PE\0\0") && !dll).then(|| word(4))?
+}
+
 // ── Byte-range locks ────────────────────────────────────────────────────────
 
 /// `LOCKFILE_FAIL_IMMEDIATELY` — report a conflicting range instead of waiting.
@@ -706,6 +772,15 @@ pub fn handle_get_system_directory_w(ctx: &mut HandlerContext<'_>) -> Result<Win
 /// Handles `KERNEL32.dll!GetSystemDirectoryA`.
 pub fn handle_get_system_directory_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     write_fixed_dir_a(ctx, crate::vfs::GUEST_SYSTEM_DIR)
+}
+/// `UINT GetSystemWow64DirectoryW(LPWSTR, UINT)`: Windows without the 32-bit
+/// subsystem has none.
+pub fn handle_get_system_wow64_directory_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
+    ctx.state.set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
+    ctx.finish(0)
 }
 /// Handles `KERNEL32.dll!GetWindowsDirectoryW`.
 pub fn handle_get_windows_directory_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

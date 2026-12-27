@@ -69,6 +69,19 @@ pub fn decode_to_units(code_page: u32, bytes: &[u8]) -> Vec<u16> {
     }
 }
 
+/// Bytes a program wrote to the console, as the UTF-8 a terminal takes.
+///
+/// Wine's CRT writes UTF-8 whatever the code page says, so what is UTF-8 stays,
+/// also when the write ends within a character.
+pub(crate) fn terminal_text(console: &super::ConsoleState, bytes: Vec<u8>) -> Vec<u8> {
+    match std::str::from_utf8(&bytes) {
+        Err(error) if error.error_len().is_some() => {
+            units_to_host_utf8(&decode_to_units(console.output_code_page, &bytes)).into_bytes()
+        }
+        _ => bytes,
+    }
+}
+
 /// Encode UTF-16 code units to guest console bytes in `code_page`.
 ///
 /// Unmappable characters become `?`, as Windows does with no default-char

@@ -325,7 +325,7 @@ fn test_pop_next_due_timer_singular() {
 }
 
 /// Wave 5 slice 1: `waveOutWrite` with a CALLBACK_FUNCTION device sinks the
-/// buffer's PCM, marks the header `WHDR_DONE` (polling contract), and queues
+/// buffer's PCM, keeps the header `WHDR_INQUEUE` while it plays, and queues
 /// a `WOM_DONE` completion due at `now + buffer_duration_ms` through the
 /// shared timer table.
 #[test]
@@ -348,20 +348,20 @@ fn test_wave_out_write_sinks_pcm_and_queues_wom_done() {
     fmt[14..16].copy_from_slice(&16_u16.to_le_bytes()); // wBitsPerSample
     engine.mem_write(format_va, &fmt).expect("write format");
     let flags = 0x0003_0000_u64; // CALLBACK_FUNCTION
-    // Win64 stack args live ABOVE rsp: arg5 (fdwOpen) at [rsp+0x28], arg6
-    // (dwInstance) at [rsp+0x30] — the same convention the handler's
+    // Win64 stack args live ABOVE rsp: arg5 (dwInstance) at [rsp+0x28], arg6
+    // (fdwOpen) at [rsp+0x30] — the same convention the handler's
     // `read_stack_arg` uses (see set_time_set_event_flags).
     engine
-        .mem_write(STACK_TOP + 0x28, &flags.to_le_bytes())
+        .mem_write(STACK_TOP + 0x30, &flags.to_le_bytes())
         .expect("write fdwOpen slot");
     engine
-        .mem_write(STACK_TOP + 0x30, &0x7A_u64.to_le_bytes())
+        .mem_write(STACK_TOP + 0x28, &0x7A_u64.to_le_bytes())
         .expect("write dwInstance slot");
     write_regs(&mut engine, phwo, 0, format_va, callback_va, 0);
     assert_eq!(dispatch_winmm(&mut engine, &mut state, "waveOutOpen"), 0);
 
     // WAVEHDR @ 0x2100: lpData=0x3000, dwBufferLength=8820 (200ms at
-    // 22050 Hz stereo 16-bit), dwFlags=WHDR_PREPARED|WHDR_INQUEUE.
+    // 22050 Hz stereo 16-bit), dwFlags=WHDR_PREPARED.
     let header_va = 0x2100_u64;
     let data_va = 0x3000_u64;
     let pcm: Vec<u8> = (0..8820).map(|i| (i & 0xFF) as u8).collect();
@@ -369,7 +369,7 @@ fn test_wave_out_write_sinks_pcm_and_queues_wom_done() {
     let mut header_bytes = [0_u8; 48];
     header_bytes[0..8].copy_from_slice(&data_va.to_le_bytes());
     header_bytes[8..12].copy_from_slice(&8820_u32.to_le_bytes());
-    header_bytes[24..28].copy_from_slice(&0x12_u32.to_le_bytes()); // PREPARED|INQUEUE
+    header_bytes[24..28].copy_from_slice(&0x2_u32.to_le_bytes()); // PREPARED
     engine
         .mem_write(header_va, &header_bytes)
         .expect("write header");
@@ -390,17 +390,11 @@ fn test_wave_out_write_sinks_pcm_and_queues_wom_done() {
         pcm.as_slice(),
         "the submitted buffer must reach the playback sink"
     );
-    // 2. The header is DONE and no longer INQUEUE.
-    let mut flag_bytes = [0_u8; 4];
-    engine
-        .mem_read(header_va + 24, &mut flag_bytes)
-        .expect("read dwFlags");
-    let out_flags = u32::from_le_bytes(flag_bytes);
-    assert_ne!(out_flags & 0x1, 0, "WHDR_DONE must be set");
+    // 2. The buffer is still playing.
     assert_eq!(
-        out_flags & 0x10,
-        0,
-        "WHDR_INQUEUE must be cleared after write"
+        read_guest_u32(&mut engine, header_va + 24),
+        0x12,
+        "PREPARED|INQUEUE until the buffer has played"
     );
     // 3. A WOM_DONE completion is queued (~100 ms out) for the function
     // callback, carrying the wave-out handle.
@@ -424,6 +418,81 @@ fn test_wave_out_write_sinks_pcm_and_queues_wom_done() {
     );
     assert_eq!(due.callback_va, callback_va, "the guest function VA");
     assert_eq!(due.user_data, 0x7A, "dwInstance round-trips");
+    crate::winmm::finish_wave_header(&mut engine, due.header_va);
+    assert_eq!(
+        read_guest_u32(&mut engine, header_va + 24),
+        0x3,
+        "PREPARED|DONE when its completion is delivered"
+    );
+}
+
+/// The format of the devices the buffer-queue tests register.
+const STEREO_1000_HZ: crate::winmm::WaveFormat = crate::winmm::WaveFormat {
+    tag: 1,
+    channels: 2,
+    samples_per_sec: 1_000,
+    block_align: 4,
+    bits_per_sample: 16,
+};
+
+/// Asking whether a format would do passes no place for a handle, and opens
+/// nothing.
+#[test]
+fn a_wave_out_format_query_needs_no_handle() {
+    const WAVE_FORMAT_QUERY: u64 = 1;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let mut fmt = [0_u8; 18];
+    fmt[0..2].copy_from_slice(&1_u16.to_le_bytes());
+    fmt[2..4].copy_from_slice(&2_u16.to_le_bytes());
+    fmt[4..8].copy_from_slice(&48_000_u32.to_le_bytes());
+    fmt[12..14].copy_from_slice(&4_u16.to_le_bytes());
+    fmt[14..16].copy_from_slice(&16_u16.to_le_bytes());
+    engine.mem_write(0x2000, &fmt).expect("write format");
+    engine
+        .mem_write(STACK_TOP + 0x30, &WAVE_FORMAT_QUERY.to_le_bytes())
+        .expect("write fdwOpen slot");
+    write_regs(&mut engine, 0, 0, 0x2000, 0, 0);
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "waveOutOpen"), 0);
+
+    write_regs(&mut engine, 0x5500_0101, 0, 0, 0, 0);
+    assert_ne!(
+        dispatch_winmm(&mut engine, &mut state, "waveOutPause"),
+        0,
+        "no device is open"
+    );
+}
+
+/// Buffers play one after the other, and a pause holds back those that remain.
+#[test]
+fn wave_out_buffers_play_in_turn_and_wait_out_a_pause() {
+    let mut state = default_winapi_state();
+    let handle = 0x5500_0101;
+    let mut engine = test_engine();
+    let now = u32::try_from(crate::kernel32::clock::tick_count_32()).expect("a 32-bit tick");
+    state
+        .winmm()
+        .register_wave_out(handle, STEREO_1000_HZ, 0, 0, 0x0003_0000);
+    // 60 s each, so no pause of the test thread reaches the end of one.
+    state
+        .winmm()
+        .queue_wave_out_buffer(handle, 0x2100, 60_000, now);
+    state
+        .winmm()
+        .queue_wave_out_buffer(handle, 0x2200, 60_000, now);
+    let first = state.pop_next_due_timer(now + 60_000).expect("the first");
+    assert_eq!(first.header_va, 0x2100);
+    assert!(state.pop_next_due_timer(now + 60_000).is_none());
+
+    write_regs(&mut engine, handle, 0, 0, 0, 0);
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "waveOutPause"), 0);
+    assert!(
+        state.pop_next_due_timer(now + 200_000).is_none(),
+        "a paused device finishes nothing"
+    );
+    assert_eq!(dispatch_winmm(&mut engine, &mut state, "waveOutRestart"), 0);
+    let second = state.pop_next_due_timer(now + 200_000).expect("the second");
+    assert_eq!(second.header_va, 0x2200);
 }
 
 /// `waveOutWrite` also plays the buffer: its PCM reaches the host sink
@@ -475,34 +544,31 @@ fn test_wave_out_write_plays_through_the_host_sink() {
     assert!(captured[2].abs() < 1e-6, "{captured:?}");
 }
 
-/// `waveOutReset` / `waveOutClose` drop pending `WOM_DONE` completions.
+/// `waveOutReset` hands every buffer back at once: its header is `WHDR_DONE`
+/// and its `WOM_DONE` due.
 #[test]
-fn test_wave_out_reset_drops_pending_completions() {
+fn test_wave_out_reset_returns_pending_buffers() {
+    const WHDR_PREPARED_INQUEUE: u32 = 0x12;
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    let phwo = 0x5000_u64;
+    let handle = 0x5500_0101;
+    let header_va = 0x2100_u64;
     engine
-        .mem_write(STACK_TOP - 0x28, &0x0003_0000_u64.to_le_bytes())
-        .expect("write fdwOpen");
-    write_regs(&mut engine, phwo, 0, 0, 0xBEEF_0000, 0);
-    assert_eq!(dispatch_winmm(&mut engine, &mut state, "waveOutOpen"), 0);
+        .mem_write(header_va + 24, &WHDR_PREPARED_INQUEUE.to_le_bytes())
+        .expect("write dwFlags");
+    let now = u32::try_from(crate::kernel32::clock::tick_count_32()).expect("a 32-bit tick");
+    state
+        .winmm()
+        .register_wave_out(handle, STEREO_1000_HZ, 0, 0, 0x0003_0000);
+    state
+        .winmm()
+        .queue_wave_out_buffer(handle, header_va, 60_000, now);
+    assert!(state.pop_next_due_timer(now).is_none(), "due 60 s out");
 
-    // Queue a completion directly (no PCM needed for the reset semantics),
-    // scheduled 60 s out so it is not due during the test.
-    let now =
-        u32::try_from(crate::kernel32::clock::tick_count_32() & u64::from(u32::MAX)).unwrap_or(0);
-    state.winmm().queue_wave_out_done(0x5500_0101, 60_000, now);
-    assert!(
-        state.pop_next_due_timer(now).is_none(),
-        "the completion is due 60 s out"
-    );
-    // reset_wave_out through waveOutReset drops it even when due.
-    write_regs(&mut engine, 0x5500_0101, 0, 0, 0, 0);
+    write_regs(&mut engine, handle, 0, 0, 0, 0);
     assert_eq!(dispatch_winmm(&mut engine, &mut state, "waveOutReset"), 0);
-    assert!(
-        state.pop_next_due_timer(now.wrapping_add(60_001)).is_none(),
-        "waveOutReset must drop the pending WOM_DONE"
-    );
+    assert_eq!(read_guest_u32(&mut engine, header_va + 24), 0x3);
+    assert!(state.pop_next_due_timer(now + 30_000).is_some());
 }
 
 /// Wave 5 slice 2: `timeBeginPeriod` records the requested minimum period
@@ -526,22 +592,19 @@ fn test_time_begin_period_records_and_timer_wheel_probes() {
     assert_eq!(state.winmm().timer_period_ms(), 2, "the period is recorded");
 
     // Queue a completion 40 ms out (now = 1_000): the wheel sees it.
-    // `queue_wave_out_done` only queues for a REGISTERED device handle, so
+    // `queue_wave_out_buffer` only queues for a REGISTERED device handle, so
     // seed the fake wave-out the way `waveOutOpen` would (the wheel probes
     // below don't care about the dispatch itself).
     state.winmm().register_wave_out(
         0x5500_0101,
-        crate::winmm::WaveFormat {
-            channels: 2,
-            samples_per_sec: 22_050,
-            block_align: 4,
-            bits_per_sample: 16,
-        },
+        STEREO_1000_HZ,
         0xBEEF_0000,
         0x7A,
         0x0003_0000, // CALLBACK_FUNCTION
     );
-    state.winmm().queue_wave_out_done(0x5500_0101, 40, 1_000);
+    state
+        .winmm()
+        .queue_wave_out_buffer(0x5500_0101, 0, 40, 1_000);
     assert_eq!(
         state.winmm().next_due_in_ms(1_000),
         Some(40),

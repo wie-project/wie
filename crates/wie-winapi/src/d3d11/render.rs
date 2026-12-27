@@ -59,7 +59,7 @@ use super::formats::{
     pixel_format, render_pipeline_descriptor, resource_format, sampler_descriptor,
     stencil_descriptor, texture_usage, topology_class, vertex_component, vertex_format,
 };
-use super::geometry::{GeometryDraw, GeometryKernels, GeometryKey};
+use super::geometry::{GeometryDraw, GeometryKernels, GeometryKey, ReorderedDraw};
 use super::state::{
     Bindings, BlendDesc, Command, D3d11State, DepthStencilDesc, MAX_RENDER_TARGETS, ResourceKind,
     ResourceRecord, SamplerDesc, StateDesc, SwapChainBacking, ViewShape,
@@ -141,6 +141,22 @@ impl std::fmt::Debug for Renderer {
     }
 }
 
+/// What a render pipeline is built from, without the objects of one device.
+#[derive(PartialEq, Eq, Hash)]
+struct SharedPipelineKey {
+    vertex: String,
+    pixel: Option<String>,
+    input: Option<VertexDescriptor>,
+    /// The key with its object ids and strides cleared; `input` has the strides.
+    state: PipelineKey,
+}
+
+/// The render pipelines of every device so far. Qt opens a device per window,
+/// so without this each menu compiles all of its pipelines again.
+static SHARED_PIPELINES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<SharedPipelineKey, RenderPipelineState>>,
+> = std::sync::LazyLock::new(std::sync::Mutex::default);
+
 /// The GPU replay for one process device.
 pub(crate) struct Renderer {
     pub(crate) device: Arc<GpuDevice>,
@@ -170,6 +186,9 @@ pub(crate) struct Renderer {
     /// The pre-pass of each command in the current submission, indexed by its
     /// position in the list.
     pub(crate) prepasses: Vec<Option<GeometryDraw>>,
+    /// The draws of the submission whose geometry shader is not needed, by the
+    /// command's position like [`Self::prepasses`].
+    pub(crate) reordered: Vec<Option<ReorderedDraw>>,
     /// The lowered halves of each tessellation pre-pass: the control-point half,
     /// keyed by the bucket its control points need, and the domain half, keyed by
     /// the bucket its tessellated vertices need.
@@ -306,6 +325,7 @@ impl Renderer {
             geometry_render: HashMap::new(),
             geometry_refusals: HashSet::new(),
             prepasses: Vec::new(),
+            reordered: Vec::new(),
             tessellation_plans: HashMap::new(),
             tessellation_domain_plans: HashMap::new(),
             tessellation_kernels: HashMap::new(),
@@ -320,8 +340,8 @@ impl Renderer {
         })
     }
 
-    /// Execute one command list: warm the caches, encode, commit, and report the
-    /// frame to the swap chain target it drew into.
+    /// Execute one command list: warm the caches, encode, commit, and note the
+    /// swap chain target it drew into.
     ///
     /// A no-op when there is nothing to replay, which is what keeps a guest that
     /// only binds state from paying for a submission.
@@ -340,16 +360,8 @@ impl Renderer {
             .command_buffer()
             .map_err(|error| format!("command buffer: {error}"))?;
         let presentation = self.encode(commands, state, &command_buffer)?;
-        if let Some((target, index)) = presentation.as_ref() {
-            // The completion handler is what makes the surface publishable: it
-            // records which surface finished, so `presented_surface` can only
-            // hand the compositor one the GPU is done with.
-            let published = Arc::clone(target);
-            let surface = *index;
-            command_buffer.add_completed_handler(move |status| {
-                published.finish_frame(status.is_terminal().then_some(surface));
-            });
-            target.frame_started();
+        if let Some((target, index)) = presentation {
+            target.note_drawn(index);
         }
         let committed = command_buffer.commit();
         stats::add_command_buffer();
@@ -358,9 +370,6 @@ impl Renderer {
         #[cfg(test)]
         committed.wait_until_completed();
         if let Some(error) = committed.error() {
-            if let Some((target, _)) = presentation.as_ref() {
-                target.finish_frame(None);
-            }
             return Err(format!("submit: {error}"));
         }
         Ok(())
@@ -374,6 +383,8 @@ impl Renderer {
         // the last draw's rows.
         self.prepasses.clear();
         self.prepasses.resize_with(commands.len(), || None);
+        self.reordered.clear();
+        self.reordered.resize_with(commands.len(), || None);
         self.tessellations.clear();
         self.tessellations.resize_with(commands.len(), || None);
         for (index, command) in commands.iter().enumerate() {
@@ -394,6 +405,11 @@ impl Renderer {
                 Command::Draw { bindings, args } if bindings.geometry.shader.is_some() => {
                     self.upload_bindings(bindings, state)?;
                     self.warm_states(bindings, state);
+                    if let Some(draw) = self.reordered_draw(bindings, *args, state) {
+                        self.pipeline_for(bindings, state)?;
+                        self.reordered[index] = Some(draw);
+                        continue;
+                    }
                     let prepass = self.warm_geometry(bindings, *args, state);
                     if let Some(prepass) = prepass {
                         self.prepasses[index] = Some(prepass);
@@ -848,28 +864,53 @@ impl Renderer {
         // helper types. A descriptor's functions may come from different
         // libraries, and each `MTLFunction` keeps its library alive.
         let source = self.vertex_source(&key, vertex_program, state)?;
-        let vertex_library =
-            Library::from_source(self.device.device(), &source, &CompileOptions::default())
-                .map_err(|error| format!("vertex shader compile: {error}"))?;
+        let input = self.vertex_descriptor(&key, state)?;
+        let shared = SharedPipelineKey {
+            vertex: source,
+            pixel: pixel_program
+                .map(|program| pixel_source(program, &key))
+                .transpose()?,
+            input: input.clone(),
+            state: PipelineKey {
+                vertex_shader: 0,
+                pixel_shader: 0,
+                input_layout: 0,
+                strides: Vec::new(),
+                ..key.clone()
+            },
+        };
+        let mut pipelines = SHARED_PIPELINES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pipeline) = pipelines.get(&shared) {
+            self.pipelines.insert(key, pipeline.clone());
+            return Ok(());
+        }
+        let vertex_library = Library::from_source(
+            self.device.device(),
+            &shared.vertex,
+            &CompileOptions::default(),
+        )
+        .map_err(|error| format!("vertex shader compile: {error}"))?;
         let vertex_function = stage_function(&vertex_library, FunctionKind::Vertex)?;
-        let pixel_function = pixel_program
-            .map(|program| {
-                let library = Library::from_source(
-                    self.device.device(),
-                    &program.msl_source,
-                    &CompileOptions::default(),
-                )
-                .map_err(|error| format!("pixel shader compile: {error}"))?;
+        let pixel_function = shared
+            .pixel
+            .as_ref()
+            .map(|source| {
+                let library =
+                    Library::from_source(self.device.device(), source, &CompileOptions::default())
+                        .map_err(|error| format!("pixel shader compile: {error}"))?;
                 stage_function(&library, FunctionKind::Fragment)
             })
             .transpose()?;
         let mut descriptor = render_pipeline_descriptor(vertex_function, pixel_function, &key);
-        if let Some(input) = self.vertex_descriptor(&key, state)? {
+        if let Some(input) = input {
             descriptor = descriptor.with_vertex_descriptor(input);
         }
         let pipeline = RenderPipelineState::new(self.device.device(), &descriptor)
             .map_err(|error| format!("render pipeline: {error}"))?;
         stats::add_pipeline();
+        pipelines.insert(shared, pipeline.clone());
         self.pipelines.insert(key, pipeline);
         Ok(())
     }
@@ -1161,6 +1202,19 @@ impl Renderer {
 }
 
 /// The blend state a draw uses, or D3D11's default.
+/// The pixel MSL a draw compiles: the shader's own translation, or one whose two
+/// outputs feed the blending of a single target.
+fn pixel_source(program: &TranslatedShader, key: &PipelineKey) -> Result<String, String> {
+    if !key.blend.is_dual_source() || program.module.outputs.len() != 2 {
+        return Ok(program.msl_source.clone());
+    }
+    let mut module = program.module.clone();
+    module.dual_source = true;
+    crate::gpu::shader::to_naga::translate(&module, &TranslateOptions::default())
+        .map(|variant| variant.msl_source)
+        .map_err(|error| format!("pixel shader re-lowering for dual-source blending: {error}"))
+}
+
 pub(super) fn blend_state(bindings: &Bindings, state: &D3d11State) -> BlendDesc {
     match bindings.blend_state.and_then(|object| state.state(object)) {
         Some(StateDesc::Blend(desc)) => *desc,

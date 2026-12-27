@@ -2,10 +2,8 @@
 //! (split from the former `window.rs`).
 
 use super::class::{find_window, find_window_mut};
-use super::pos::{WS_MAXIMIZE, WS_MINIMIZE};
-use crate::capability::PresentAccess;
+use super::pos::{SWP_NOACTIVATE, SWP_NOZORDER, WS_MAXIMIZE, WS_MINIMIZE};
 use crate::guest_layout::{WinPoint, WinRect};
-use crate::state::WindowFlags;
 use crate::user32::{
     COLOR_3DDKSHADOW, COLOR_ACTIVEBORDER, COLOR_ACTIVECAPTION, COLOR_APPWORKSPACE,
     COLOR_BACKGROUND, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW, COLOR_BTNTEXT, COLOR_CAPTIONTEXT,
@@ -380,14 +378,19 @@ fn descends_from(state: &mut WinApiState, child: u64, parent: u64) -> bool {
         current = window.parent_handle.as_u64();
     }
 }
-/// Handles `USER32.dll!GetWindow`.
+/// Handles `USER32.dll!GetWindow`: `GW_OWNER` only, NULL for the others.
 pub fn handle_get_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const GW_OWNER: u32 = 4;
     let engine = &mut *ctx.engine;
-    let _window_handle = read_arg(engine, ArgReg::Rcx, "GetWindow")?;
+    let window_handle = read_arg(engine, ArgReg::Rcx, "GetWindow")?;
 
-    let _command = read_arg(engine, ArgReg::Rdx, "GetWindow")?;
+    let command = read_arg(engine, ArgReg::Rdx, "GetWindow")?;
 
-    let return_value = 0;
+    let return_value = if command as u32 == GW_OWNER {
+        super::class::owner_of(ctx.state, window_handle)
+    } else {
+        0
+    };
 
     ctx.finish(return_value)
 }
@@ -544,64 +547,68 @@ pub fn handle_set_window_placement(ctx: &mut HandlerContext<'_>) -> Result<WinAp
             .checked_sub(top)
             .context("SetWindowPlacement height overflow")?;
 
-        // Any nonzero showCmd (SW_SHOWNORMAL / SW_SHOWMINIMIZED /
-        // SW_SHOWMAXIMIZED) shows the window; SW_HIDE hides it. Minimized and
-        // maximized placement are not tracked, so the window reports as
-        // restored afterwards.
-        let visible = show_cmd != 0;
-
-        // Whether the applied rect differs from the current record. An
-        // unchanged rect skips the host-forwarding step (a no-op move); the
-        // record update below still runs, matching the pre-existing behavior.
-        let mut geometry_changed = false;
-
-        if window_handle == FAKE_WINDOW_HANDLE {
-            let window = state.window_state();
-            geometry_changed = window.window_x != left
-                || window.window_y != top
-                || window.window_width != width
-                || window.window_height != height;
-            window.window_x = left;
-            window.window_y = top;
-            window.window_width = width;
-            window.window_height = height;
-            window.window_visible = visible;
-        } else if let Some(window) = find_window_mut(state, window_handle) {
-            // Reposition the window record (the MoveWindow geometry update).
-            geometry_changed = window.x != left
-                || window.y != top
-                || window.width != width
-                || window.height != height;
-            window.x = left;
-            window.y = top;
-            window.width = width;
-            window.height = height;
-            window.visible = visible;
-            // Showing the window invalidates it with erase (real Windows),
-            // mirroring ShowWindow(SW_SHOW): the first paint cycle fills the
-            // client with the class-brush background before the guest paints.
-            // SetWindowPlacement is how notepad-style apps show their main
-            // window (instead of ShowWindow), so without this the top-level
-            // frame stays zeroed (black) until something else triggers an
-            // erase. Hidden windows never paint.
-            if visible {
-                window.invalidate();
-                window.flags.insert(WindowFlags::ERASE_BACKGROUND);
+        // For a window that is, or becomes, maximized or minimized the rect is
+        // the one to restore to, not where the window goes now.
+        if let Some(window) = find_window_mut(state, window_handle)
+            && window.parent_handle == crate::handles::Hwnd::NULL
+            && (window.style & (WS_MINIMIZE | WS_MAXIMIZE) != 0
+                || matches!(show_cmd, 2 | 3 | 6 | 7))
+        {
+            let rect = (left, top, width, height);
+            if window.style & WS_MAXIMIZE != 0 {
+                window.restore_rect = Some(rect);
+            } else {
+                (window.x, window.y, window.width, window.height) = rect;
+                window.client_rect = (0, 0, width, height);
+                if show_cmd != 3 {
+                    state
+                        .window_state()
+                        .request_host_geometry(window_handle, rect);
+                }
             }
-            // rcNormalPosition is the outer window rect; the client rect
-            // keeps its window-relative origin and tracks the new size.
-            window.client_rect = (0, 0, width, height);
+            return match super::mgr::show_window(
+                state,
+                engine,
+                window_handle,
+                u64::from(show_cmd),
+                1,
+            )? {
+                Some(request) => Err(crate::WinApiControlSignal::from(request).into()),
+                None => ctx.finish(1),
+            };
         }
 
-        // Host-forwarding: record the new geometry for the winit window and
-        // wake the host presenter so it applies the move without waiting for
-        // the next frame publish. The consumer seam is
-        // `GuestHandle::take_host_geometry_requests` (wie-runtime session
-        // window layer).
-        if geometry_changed {
-            let window_state = state.window_state();
-            window_state.request_host_geometry(window_handle, (left, top, width, height));
-            state.wake_presenter();
+        // The window learns its new geometry, then shows or hides. An app may
+        // place its main window this way and never call ShowWindow.
+        let outer_return = crate::OuterReturn::MovedThenShow {
+            window_handle,
+            command: u64::from(show_cmd),
+        };
+        // A hidden window does not paint.
+        let redraw = if show_cmd == 0 {
+            super::geom_ops::SWP_NOREDRAW
+        } else {
+            0
+        };
+        let request = match super::geom_ops::place_window(
+            state,
+            engine,
+            window_handle,
+            0,
+            (left, top, width, height),
+            SWP_NOZORDER | SWP_NOACTIVATE | redraw,
+            outer_return,
+        )? {
+            Some(request) => Some(request),
+            None if find_window(state, window_handle)
+                .is_some_and(|window| window.visible == (show_cmd != 0)) =>
+            {
+                None
+            }
+            None => super::mgr::show_window(state, engine, window_handle, u64::from(show_cmd), 1)?,
+        };
+        if let Some(request) = request {
+            return Err(crate::WinApiControlSignal::from(request).into());
         }
     }
 
@@ -753,7 +760,12 @@ mod tests {
         state: &mut WinApiState,
         parent: u64,
     ) -> u64 {
-        write_create_window_ex_args(engine, parent, 0).expect("write CreateWindowExA args");
+        let style = if parent == 0 {
+            0
+        } else {
+            u64::from(crate::user32::WS_CHILD)
+        };
+        write_create_window_ex_args(engine, parent, style).expect("write CreateWindowExA args");
         handle_create_window_ex_a(&mut HandlerContext::new(engine, test_environment(), state))
             .expect("CreateWindowExA handler")
             .return_value
@@ -1147,6 +1159,84 @@ mod tests {
         );
     }
 
+    /// Avalonia keeps whether a window is shown from `WM_SHOWWINDOW`, and hides
+    /// a menu again at its next resize when the message never came.
+    #[test]
+    fn a_shown_and_a_placed_window_hear_about_it() {
+        use super::super::callback_follow_up;
+        use crate::user32::wm::WinMsg;
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let hwnd = create_window_via_handler(&mut engine, &mut state, 0);
+        find_window_mut(&mut state, hwnd)
+            .expect("window")
+            .window_proc = 0x1234;
+
+        let placed = crate::OuterReturn::MovedThenShow {
+            window_handle: hwnd,
+            command: 1,
+        };
+        let shown = callback_follow_up(&mut state, &mut engine, placed, 0)
+            .expect("follow-up")
+            .expect("a placed window is shown next");
+        assert_eq!(shown.message, WinMsg::WM_SHOWWINDOW.as_u32());
+        assert_eq!(shown.word_parameter, 1);
+        assert!(record(&state, hwnd).visible);
+        let after = callback_follow_up(&mut state, &mut engine, shown.outer_return, 0);
+        assert!(after.expect("follow-up").is_none(), "nothing else changed");
+
+        let again = super::super::mgr::show_window(&mut state, &mut engine, hwnd, 1, 1);
+        assert!(again.expect("show").is_none(), "it was already visible");
+
+        let maximized = super::super::mgr::show_window(&mut state, &mut engine, hwnd, 3, 1);
+        let maximized = maximized.expect("show").expect("the geometry changed");
+        assert_ne!(maximized.message, WinMsg::WM_SHOWWINDOW.as_u32());
+
+        let hidden = super::super::mgr::show_window(&mut state, &mut engine, hwnd, 0, 1);
+        let hidden = hidden.expect("hide").expect("it was visible");
+        assert_eq!(hidden.message, WinMsg::WM_SHOWWINDOW.as_u32());
+        assert_eq!(hidden.word_parameter, 0);
+    }
+
+    /// Without `WS_CHILD`, `hWndParent` names the owner: the window is a
+    /// top-level one, and it goes away with its owner.
+    #[test]
+    fn an_owned_window_is_top_level_and_dies_with_its_owner() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let main = create_window_via_handler(&mut engine, &mut state, 0);
+        write_create_window_ex_args(&mut engine, main, 0).expect("write CreateWindowExA args");
+        let owned = handle_create_window_ex_a(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("CreateWindowExA handler")
+        .return_value;
+
+        assert_eq!(record(&state, owned).parent_handle.as_u64(), 0);
+        assert_eq!(z_order(&mut state), vec![main, owned]);
+
+        // Hiding the active window hands the activation to its owner.
+        for hwnd in [main, owned] {
+            super::super::mgr::show_window(&mut state, &mut engine, hwnd, 1, 0).expect("show");
+        }
+        state.window_state().active_window_handle = owned.into();
+        super::super::mgr::show_window(&mut state, &mut engine, owned, 0, 0).expect("hide");
+        assert_eq!(state.window_state().active_window_handle, main.into());
+
+        engine.write_rcx(main).ok();
+        engine.write_rsp(STACK_TOP).ok();
+        handle_destroy_window(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            &mut state,
+        ))
+        .expect("DestroyWindow handler");
+        assert_eq!(z_order(&mut state), Vec::<u64>::new());
+        assert!(super::find_window(&mut state, owned).is_none());
+    }
+
     /// The z-order testable core: `SetWindowPos` HWND_TOP / HWND_BOTTOM
     /// reorder the guest's top-level list (the host presenter mirrors it),
     /// while SWP_NOZORDER leaves it alone. The revision bumps only on a real
@@ -1200,8 +1290,8 @@ mod tests {
             "a no-zorder SetWindowPos must not bump the revision"
         );
 
-        // HWND_TOPMOST (-1) / HWND_NOTOPMOST (-2) map to top / bottom
-        // (topmost style is not tracked — minimal model).
+        // HWND_TOPMOST (-1) maps to top, and HWND_NOTOPMOST (-2) leaves an
+        // ordinary window alone (topmost style is not tracked).
         run_set_window_pos(&mut engine, &mut state, third, 0xFFFF_FFFF_FFFF_FFFF, 0);
         assert_eq!(
             z_order(&mut state),
@@ -1211,8 +1301,8 @@ mod tests {
         run_set_window_pos(&mut engine, &mut state, third, 0xFFFF_FFFF_FFFF_FFFE, 0);
         assert_eq!(
             z_order(&mut state),
-            vec![third, first, second],
-            "HWND_NOTOPMOST reads as bottom"
+            vec![first, second, third],
+            "HWND_NOTOPMOST does not send a window to the back"
         );
     }
 

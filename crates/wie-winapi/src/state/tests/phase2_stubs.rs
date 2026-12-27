@@ -568,11 +568,10 @@ fn test_trivial_kernel32_constants() {
 fn test_ver_set_condition_mask_packs_condition() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    // VerSetConditionMask(mask=0, TypeBitMask=1 /*VER_MAJORVERSION*/, Condition=3 /*VER_GREATER_EQUAL*/)
-    write_regs(&mut engine, 0, 1, 3, 0, 0);
+    // VerSetConditionMask(mask=0, TypeBitMask=2 /*VER_MAJORVERSION*/, Condition=3 /*VER_GREATER_EQUAL*/)
+    write_regs(&mut engine, 0, 2, 3, 0, 0);
     let mask = dispatch_kernel32(&mut engine, &mut state, "VerSetConditionMask");
-    assert_eq!(mask & 0b11, 0b11, "condition 3 packed into type-1 pair");
-    assert_eq!(mask >> 2, 0, "no other type bits touched");
+    assert_eq!(mask, 0b011_000, "condition 3 in the three bits of type 2");
 }
 
 #[test]
@@ -590,20 +589,30 @@ fn test_verify_version_info_w_matches_guest_os() {
     engine
         .mem_write(info, &version_info_bytes)
         .expect("write OSVERSIONINFOEXW");
-    // Condition mask: VER_MAJORVERSION(1)=VER_GREATER_EQUAL(3) → bits 0-1 = 3;
-    // VER_MINORVERSION(2)=VER_GREATER_EQUAL(3) → bits 2-3 = 3.
-    write_regs(&mut engine, info, 0x3, 0b1111, 0, 0);
+    // VER_MINORVERSION (1) and VER_MAJORVERSION (2), both VER_GREATER_EQUAL (3),
+    // in three bits each.
+    write_regs(&mut engine, info, 0x3, 0b011_011, 0, 0);
     assert_eq!(
         dispatch_kernel32(&mut engine, &mut state, "VerifyVersionInfoW"),
         1,
         "guest OS 10.0.19045 satisfies >= 10.0"
+    );
+    // Windows 6.3 is older, though 3 is more than our minor version.
+    version_info_bytes[4..12].copy_from_slice(&[6, 0, 0, 0, 3, 0, 0, 0]);
+    engine
+        .mem_write(info, &version_info_bytes)
+        .expect("rewrite version");
+    write_regs(&mut engine, info, 0x3, 0b011_011, 0, 0);
+    assert_eq!(
+        dispatch_kernel32(&mut engine, &mut state, "VerifyVersionInfoW"),
+        1
     );
     // A version requirement of 11.0 must fail.
     version_info_bytes[4..8].copy_from_slice(&11_u32.to_le_bytes());
     engine
         .mem_write(info, &version_info_bytes)
         .expect("rewrite version");
-    write_regs(&mut engine, info, 0x3, 0b1111, 0, 0);
+    write_regs(&mut engine, info, 0x3, 0b011_011, 0, 0);
     assert_eq!(
         dispatch_kernel32(&mut engine, &mut state, "VerifyVersionInfoW"),
         0
@@ -2365,4 +2374,47 @@ fn test_enum_display_settings_a_writes_real_devmodea_offsets() {
         60,
         "dmDisplayFrequency @0x78"
     );
+}
+
+/// A cursor whose every pixel leaves the screen alone hides the pointer, which
+/// is how Qt does it.
+#[test]
+fn a_cursor_without_a_pixel_is_the_blank_one() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    engine.mem_write(0x5000, &[0xFF; 128]).expect("AND plane");
+    engine.mem_write(0x5100, &[0; 128]).expect("XOR plane");
+    for (slot, value) in [(0x28, 32_u64), (0x30, 0x5000), (0x38, 0x5100)] {
+        engine
+            .mem_write(STACK_TOP + slot, &value.to_le_bytes())
+            .expect("stack argument");
+    }
+    write_regs(&mut engine, 0, 0, 0, 32, 0);
+    let blank = dispatch_user32(&mut engine, &mut state, "CreateCursor");
+    assert_eq!(blank, crate::user32::BLANK_CURSOR_HANDLE);
+
+    engine.mem_write(0x5100, &[0x80]).expect("one pixel");
+    write_regs(&mut engine, 0, 0, 0, 32, 0);
+    let drawn = dispatch_user32(&mut engine, &mut state, "CreateCursor");
+    assert!(drawn != 0 && drawn != blank);
+}
+
+/// The child under the point, else the parent; each flag skips its own kind.
+#[test]
+fn child_window_from_point_ex_skips_what_it_is_told_to() {
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let (parent, button) = push_button_pair(&mut state);
+    let mut at = |state: &mut WinApiState, x: u64, y: u64, flags: u64| {
+        write_regs(&mut engine, parent, y << 32 | x, flags, 0, 0);
+        dispatch_user32(&mut engine, state, "ChildWindowFromPointEx")
+    };
+    assert_eq!(at(&mut state, 5, 5, 1), button);
+    assert_eq!(at(&mut state, 100, 50, 0), parent, "beside the child");
+    assert_eq!(at(&mut state, 500, 5, 0), 0, "outside the parent");
+    for window in &mut state.window_state().windows {
+        window.visible = false;
+    }
+    assert_eq!(at(&mut state, 5, 5, 0), button);
+    assert_eq!(at(&mut state, 5, 5, 1), parent, "CWP_SKIPINVISIBLE");
 }

@@ -85,7 +85,63 @@ fn hit_test_subtree(
     }
 }
 
+/// The frame of a child window that has a swap chain of its own.
+pub struct ChildFrame {
+    /// The child window.
+    pub hwnd: u64,
+    /// Its left edge, in the client area of the top-level window.
+    pub x: i32,
+    /// Its top edge, in the same space.
+    pub y: i32,
+    /// Its width.
+    pub width: i32,
+    /// Its height.
+    pub height: i32,
+    /// What it last presented.
+    pub frame: wie_winapi::port::SurfaceFrame,
+}
+
+/// The visible windows below `parent`, back to front, as `(window, x, y)` in the
+/// space `(x, y)` is in.
+fn visible_descendants(
+    windows: &[wie_winapi::port::MirrorWindow],
+    parent: wie_winapi::port::Hwnd,
+    x: i32,
+    y: i32,
+    out: &mut Vec<(wie_winapi::port::MirrorWindow, i32, i32)>,
+) {
+    for window in windows.iter().filter(|w| w.parent == parent && w.visible) {
+        let (x, y) = (x.saturating_add(window.x), y.saturating_add(window.y));
+        out.push((window.clone(), x, y));
+        visible_descendants(windows, window.handle, x, y, out);
+    }
+}
+
 impl GuestHandle {
+    /// The child windows of the top-level `hwnd` that present frames of their
+    /// own, back to front. Every other child paints into the top-level's frame.
+    #[must_use]
+    pub fn child_frames(&self, hwnd: u64) -> Vec<ChildFrame> {
+        let mut children = Vec::new();
+        self.present_channel.mirror_windows(|windows| {
+            visible_descendants(windows, hwnd.into(), 0, 0, &mut children);
+        });
+        children
+            .into_iter()
+            .filter_map(|(window, x, y)| {
+                let frame = self.present_channel.take_frame(window.handle)?;
+                frame.gpu.is_some().then_some(ChildFrame {
+                    hwnd: window.handle.as_u64(),
+                    x,
+                    y,
+                    width: window.width,
+                    height: window.height,
+                    frame,
+                })
+            })
+            .collect()
+    }
+
     /// Acquire the shared WinAPI state lock for a presenter-side access,
     /// timing the wait when runtime profiling is enabled.
     ///
@@ -157,6 +213,13 @@ impl GuestHandle {
     pub fn gpu_class(&self, hwnd: u64) -> bool {
         self.present_channel
             .is_gpu_class(wie_winapi::port::Hwnd::from(hwnd))
+    }
+
+    /// Whether what is behind `hwnd` shows through its frames.
+    #[must_use]
+    pub fn is_translucent(&self, hwnd: u64) -> bool {
+        self.present_channel
+            .is_translucent(wie_winapi::port::Hwnd::from(hwnd))
     }
 
     pub fn store_spare_buffer(&self, hwnd: u64, buffer: Vec<u32>) {
@@ -363,38 +426,55 @@ impl GuestHandle {
     /// coordinates relative to that window, or `None` when no window captures
     /// (the caller falls back to hit-testing via [`Self::window_at`]).
     ///
-    /// The relative coordinates accumulate the whole ancestor chain — a
-    /// button inside a modal dialog sits at `dialog.x + button.x` in the
-    /// top-level client space, not just `button.x`.
+    /// `(x, y)` is in the client area of the top-level `event_hwnd`, which need
+    /// not be the one that captures: an open menu captures the mouse while the
+    /// pointer is over the window behind it. The result is signed, because a
+    /// point left of or above the capturing window is outside it, which is how a
+    /// menu knows to close.
     ///
     /// Wave 2 Step 2: reads the presenter-side window mirror — every mouse
     /// event runs this without ever taking the big `WinApiState` lock.
     #[must_use]
-    pub fn capture_target(&self, x: i32, y: i32) -> Option<(u64, u32, u32)> {
+    pub fn capture_target(&self, event_hwnd: u64, x: i32, y: i32) -> Option<(u64, i32, i32)> {
         let capture = self.present_channel.mirror_meta()?.1;
         if capture == wie_winapi::port::Hwnd::NULL {
             return None;
         }
+        let (event_x, event_y) = self.top_level_origin(event_hwnd).unwrap_or((0, 0));
         self.present_channel
             .mirror_windows(|windows| {
-                windows.iter().find(|w| w.handle == capture)?;
-                let (mut offset_x, mut offset_y) = (0_i32, 0_i32);
-                let mut current = capture;
-                while let Some(w) = windows.iter().find(|w| w.handle == current) {
-                    if w.parent == wie_winapi::port::Hwnd::NULL {
-                        break;
+                let mut window = windows.iter().find(|w| w.handle == capture)?;
+                let (mut rel_x, mut rel_y) = (x.saturating_add(event_x), y.saturating_add(event_y));
+                // Bounded, so a corrupt parent cycle cannot spin the event loop.
+                for _ in 0..windows.len() {
+                    rel_x = rel_x.saturating_sub(window.x);
+                    rel_y = rel_y.saturating_sub(window.y);
+                    match windows.iter().find(|w| w.handle == window.parent) {
+                        Some(parent) => window = parent,
+                        None => break,
                     }
-                    offset_x = offset_x.saturating_add(w.x);
-                    offset_y = offset_y.saturating_add(w.y);
-                    current = w.parent;
                 }
-                Some((
-                    capture.as_u64(),
-                    x.saturating_sub(offset_x).max(0) as u32,
-                    y.saturating_sub(offset_y).max(0) as u32,
-                ))
+                Some((capture.as_u64(), rel_x, rel_y))
             })
             .flatten()
+    }
+
+    /// The visible top-level windows from bottom to top, as `(hwnd, x, y, width,
+    /// height)` in guest screen coordinates.
+    #[must_use]
+    pub fn visible_top_levels(&self) -> Vec<(u64, i32, i32, i32, i32)> {
+        let (_, order) = self.present_channel.z_snapshot();
+        self.present_channel
+            .mirror_windows(|windows| {
+                let mut shown: Vec<_> = windows
+                    .iter()
+                    .filter(|w| w.parent == wie_winapi::port::Hwnd::NULL && w.visible)
+                    .map(|w| (w.handle.as_u64(), w.x, w.y, w.width, w.height))
+                    .collect();
+                shown.sort_by_key(|(hwnd, ..)| order.iter().position(|other| other == hwnd));
+                shown
+            })
+            .unwrap_or_default()
     }
 
     /// The guest's top-level window-SET revision — bumped by every top-level

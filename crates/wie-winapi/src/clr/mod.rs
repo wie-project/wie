@@ -58,6 +58,7 @@ pub(crate) mod bridge;
 mod fusion;
 mod mscoree;
 mod runner;
+pub use runner::called_libraries;
 #[cfg(test)]
 pub(crate) mod synthetic;
 #[cfg(test)]

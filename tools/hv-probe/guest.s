@@ -4,7 +4,14 @@
 .align 2
 .globl _g_exit, _g_exit_end, _g_call, _g_call_end, _g_post, _g_post_end
 .globl _g_chase, _g_chase_end, _g_write, _g_write_end, _g_read, _g_read_end
-.globl _g_park, _g_park_end
+.globl _g_park, _g_park_end, _g_tlbi, _g_tlbi_end
+
+_g_tlbi:                      // after a change of the tables
+   tlbi vmalle1
+   dsb ish
+   isb
+   hvc #1
+_g_tlbi_end:
 
 _g_exit:                      // x0 = iterations: one VM exit each
 1: hvc #0

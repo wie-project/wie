@@ -106,6 +106,15 @@
 // and the trait flags that tell the runtime whether a stop can be avoided.
 // This is the ~twelve-name surface ADR-0006 measured first; it is the one part
 // of the boundary that was never in doubt.
+
+/// See [`safe_metal::releasing`].
+#[cfg(target_os = "macos")]
+pub use safe_metal::releasing;
+#[cfg(not(target_os = "macos"))]
+pub fn releasing<R>(work: impl FnOnce() -> R) -> R {
+    work()
+}
+
 pub use crate::dispatch_table::{
     DllLoadPolicy, WINAPI_ID_COUNT, WinApiId, WinApiTraits, builtin_export_library,
     dispatch_winapi, dispatch_winapi_id, dll_load_policy, find_free_handler, find_handler,
@@ -208,10 +217,10 @@ pub use crate::state::{
 pub use crate::state::pthread_return_trampoline_va;
 pub use crate::sync_obj::{
     CsWaitQueue, INFINITE, KernelHandle, KernelObject, MsgWaitRequest, MultiWaitRequest,
-    PendingSpawn, ProcessObject, QuantumGate, QuantumPass, SrwWaitersHandle, StartGate,
-    ThreadObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitTarget, release_srw_exclusive_fast,
-    release_srw_shared_fast, try_acquire_srw_exclusive_fast, try_acquire_srw_shared_fast,
-    wait_multiple_step,
+    PendingSpawn, ProcessFacts, ProcessObject, QuantumGate, QuantumPass, SrwWaitersHandle,
+    StartGate, ThreadObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitTarget,
+    release_srw_exclusive_fast, release_srw_shared_fast, try_acquire_srw_exclusive_fast,
+    try_acquire_srw_shared_fast, wait_multiple_step,
 };
 pub use crate::thread::{
     GuestThread, PRIMARY_THREAD_ID, ThreadState, bind_current_tid, session_primary_tid,
@@ -259,10 +268,12 @@ pub use crate::present::{
 // IOSurface the layer presenter sets as layer contents directly, with no CPU
 // readback. The types the host names (`RenderTarget`, `GpuDevice`) are plain
 // `safe-metal` wrappers, so naming them adds no dependency to the host.
+pub use crate::comdlg32::item_dialog::show_result as file_dialog_show_result;
 pub use crate::gpu::{GpuDevice, RenderTarget, gpu_device_created, shared_gpu};
 pub use crate::state::{
-    FileDialogFilter, FileDialogPick, FileDialogRequest, MessageQueueIdlePolicy, PrintJobBridge,
-    QueuedWindowMessage, TaskDialogPick, TaskDialogRequest, WindowFlags, WindowRecord,
+    FileDialogFilter, FileDialogPick, FileDialogRequest, MessageBoxRequest, MessageQueueIdlePolicy,
+    PrintJobBridge, QueuedWindowMessage, TaskDialogPick, TaskDialogRequest, WindowFlags,
+    WindowRecord,
 };
 pub use crate::user32::FrameStyle;
 pub use crate::user32::dragdrop::FAKE_HDROP;
@@ -293,6 +304,17 @@ pub use crate::host_facts::prefetch_host_facts;
 pub use crate::ipc::SpawnStdio;
 pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tick_count_32};
 pub use crate::kernel32::complete_init_once;
+pub use crate::kernel32::processor_count;
+/// What `GetComputerNameW` answers.
+#[must_use]
+pub fn computer_name() -> String {
+    crate::kernel32::misc::netbios_name()
+}
+/// The time now, as a `FILETIME`.
+#[must_use]
+pub fn system_time_filetime() -> u64 {
+    crate::kernel32::system_time_filetime()
+}
 pub use crate::kernel32::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
 pub use crate::kernel32::{
     mount_host_file, note_static_builtin_imports, open_guest_path, resolve_cs_queue,
@@ -300,7 +322,7 @@ pub use crate::kernel32::{
 };
 pub use crate::pthread::{PtPark, WakeQueue, take_park};
 pub use crate::seh::guest_backtrace;
-pub use crate::seh::{continue_pending, dispatch_hardware_fault};
+pub use crate::seh::{NoHandlerFound, continue_pending, dispatch_hardware_fault};
 pub use crate::sync_obj::CvWaitQueue;
 // Cross-process `DuplicateHandle`: the two primitives the runtime needs, and
 // only those. `describe` reads a session's table into an owned description,
@@ -309,16 +331,17 @@ pub use crate::sync_obj::CvWaitQueue;
 // place that can drop a session's `WinApiState` lock to reach the peer, so the
 // lock discipline (never two session locks at once) lives there, in
 // `session/xproc.rs`, and this module stays a data operation.
+pub use crate::clr::called_libraries;
 pub use crate::vfs::volume::home_library_dir;
 pub use crate::vfs::{
-    GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, guest_dll_cache_dir,
+    GUEST_DLL_RELEASE, GUEST_DLLS, GuestDll, cached_guest_dll, delayed_deps, guest_dll_cache_dir,
     guest_dll_override, guest_dll_url, managed_guest_dll, store_guest_dll,
 };
 pub use crate::vfs::{
     VolumeConfig, effective_bottle_root, guest_parent, guest_path_to_host, host_path_to_guest,
     seed_default_skeleton,
 };
-pub use crate::winmm::{DueTimer, DueTimerKind, WOM_DONE, WaveOutCallbackKind};
+pub use crate::winmm::{DueTimer, DueTimerKind, WOM_DONE, WaveOutCallbackKind, finish_wave_header};
 pub use crate::xproc;
 // Cross-process memory: the operation description and the one function the
 // runtime runs against a peer session's memory. Everything caller-side (the
@@ -466,8 +489,12 @@ impl<'a> Scheduler<'a> {
     }
 
     /// Make `process` the object other processes open this session's one by.
-    pub fn attach_own_process(&mut self, process: std::sync::Arc<ProcessObject>) {
-        self.inner.attach_own_process(process);
+    pub fn attach_own_process(
+        &mut self,
+        process: std::sync::Arc<ProcessObject>,
+        facts: ProcessFacts,
+    ) {
+        self.inner.attach_own_process(process, facts);
     }
 
     /// The exit code another process gave this one with `TerminateProcess`.
@@ -512,8 +539,10 @@ impl<'a> Scheduler<'a> {
         &mut self,
         image_base: u64,
         entries: std::sync::Arc<Vec<RuntimeFunction>>,
+        table_va: u64,
     ) {
-        self.inner.install_function_table(image_base, entries);
+        self.inner
+            .install_function_table(image_base, entries, table_va);
     }
 }
 

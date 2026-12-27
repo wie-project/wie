@@ -45,7 +45,7 @@ mod font_file;
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use ab_glyph::{Font, FontArc, FontVec, ScaleFont as _};
+use ab_glyph::{Font, FontArc, ScaleFont as _};
 use anyhow::{Context as _, Result};
 use foldhash::{HashMap, HashSet};
 use fontdb::{Family, Query, Stretch, Style, Weight};
@@ -503,7 +503,31 @@ fn family_faces(family: &str) -> Vec<FaceAxes> {
 
 /// Resolve `family` + axes to a face id, falling back to the database's generic
 /// sans-serif when the family is unknown.
+///
+/// Every font face call asks, and the answer takes a walk over all installed
+/// fonts, so it is kept. The database never changes.
 fn resolve_face(family: &str, axes: FaceAxes) -> Option<fontdb::ID> {
+    type Resolved = HashMap<String, Vec<(FaceAxes, Option<fontdb::ID>)>>;
+    static RESOLVED: OnceLock<Mutex<Resolved>> = OnceLock::new();
+    let mut resolved = RESOLVED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, id)) = resolved
+        .get(family)
+        .and_then(|faces| faces.iter().find(|(known, _)| *known == axes))
+    {
+        return *id;
+    }
+    let id = query_face(family, axes);
+    resolved
+        .entry(family.to_owned())
+        .or_default()
+        .push((axes, id));
+    id
+}
+
+fn query_face(family: &str, axes: FaceAxes) -> Option<fontdb::ID> {
     let db = font_db();
     if let Some(canonical) = canonical_family(db, family) {
         let names = [Family::Name(canonical)];
@@ -596,33 +620,9 @@ fn finish_informational_strings(
     )
 }
 
-/// Load a face into an owned font (honoring the collection index of a `.ttc`).
-///
-/// Loading copies and parses the whole file, and every metrics call asks for
-/// it, so a loaded face stays loaded for the process.
-fn load_face(id: fontdb::ID) -> Option<FontArc> {
-    static LOADED: OnceLock<Mutex<HashMap<fontdb::ID, FontArc>>> = OnceLock::new();
-    let mut loaded = LOADED
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(font) = loaded.get(&id) {
-        return Some(font.clone());
-    }
-    let font = font_db()
-        .with_face_data(id, |data, index| {
-            FontVec::try_from_vec_and_index(data.to_vec(), index)
-                .ok()
-                .map(FontArc::from)
-        })
-        .flatten()?;
-    loaded.insert(id, font.clone());
-    Some(font)
-}
-
 /// The loaded font for `family` + axes, or `None` on a host with no fonts.
 fn font_for(family: &str, axes: FaceAxes) -> Option<FontArc> {
-    resolve_face(family, axes).and_then(load_face)
+    resolve_face(family, axes).and_then(crate::gdi32::load_face)
 }
 
 /// The face index inside its font file (`IDWriteFontFace::GetIndex`).
@@ -761,15 +761,17 @@ fn font_metrics_for(font: &FontArc) -> FontMetrics {
 /// sideways run too: WIE lays text out horizontally only, and a vertical
 /// advance derived from the em square is what a horizontal-metrics-only font
 /// gives DirectWrite itself.
-fn glyph_metrics_for(font: &FontArc, metrics: &FontMetrics, glyph: u16) -> Vec<u8> {
+fn glyph_metrics_for(font: &FontArc, glyph: u16) -> Vec<u8> {
+    let ascent = design_u16(font.ascent_unscaled());
+    let descent = design_u16(-font.descent_unscaled());
     let id = ab_glyph::GlyphId(glyph);
     let advance_width = design_u16(font.h_advance_unscaled(id));
     let left_side_bearing = design_i16(font.h_side_bearing_unscaled(id));
     let bounds = font.outline(id).map(|outline| outline.bounds);
     let width = bounds.map_or(0.0, |rect| rect.width());
     let top = bounds.map_or(0.0, |rect| rect.max.y);
-    let advance_height = u32::from(metrics.ascent) + u32::from(metrics.descent);
-    let top_side_bearing = design_i16(f32::from(metrics.ascent) - top);
+    let advance_height = u32::from(ascent) + u32::from(descent);
+    let top_side_bearing = design_i16(f32::from(ascent) - top);
     // `DWRITE_GLYPH_METRICS` is seven 4-byte fields (leftSideBearing,
     // advanceWidth, rightSideBearing, topSideBearing, advanceHeight,
     // bottomSideBearing, verticalOriginY); narrower encodings shift every
@@ -784,7 +786,7 @@ fn glyph_metrics_for(font: &FontArc, metrics: &FontMetrics, glyph: u16) -> Vec<u
     bytes.extend_from_slice(&i32::from(top_side_bearing).to_le_bytes());
     bytes.extend_from_slice(&advance_height.to_le_bytes());
     bytes.extend_from_slice(&0_i32.to_le_bytes());
-    bytes.extend_from_slice(&i32::from(metrics.ascent).to_le_bytes());
+    bytes.extend_from_slice(&i32::from(ascent).to_le_bytes());
     bytes
 }
 
@@ -1221,6 +1223,25 @@ impl FontFaceRecord {
             Some(custom) => custom.loaded().map(|face| face.font.clone()),
             None => font_for(&self.family, self.axes),
         }
+    }
+
+    /// The code points the face covers. A CJK face takes milliseconds to walk,
+    /// so a system face's answer is kept.
+    fn unicode_ranges(&self) -> Arc<[(u32, u32)]> {
+        type Known = HashMap<fontdb::ID, Arc<[(u32, u32)]>>;
+        static KNOWN: OnceLock<Mutex<Known>> = OnceLock::new();
+        let compute = || self.font().as_ref().map(unicode_ranges).unwrap_or_default();
+        if self.custom.is_some() {
+            return compute().into();
+        }
+        let Some(id) = resolve_face(&self.family, self.axes) else {
+            return Arc::default();
+        };
+        let mut known = KNOWN
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(known.entry(id).or_insert_with(|| compute().into()))
     }
 
     /// `DWRITE_FONT_FACE_TYPE`.
@@ -2732,10 +2753,9 @@ fn sfnt_table_bytes(data: &[u8], index: u32, tag: &[u8; 4]) -> Option<Vec<u8>> {
                     .try_into()
                     .ok()?,
             ) as usize;
+            // From the start of the file, also in a collection.
             return data
-                .get(
-                    base.saturating_add(offset)..base.saturating_add(offset).saturating_add(length),
-                )
+                .get(offset..offset.saturating_add(length))
                 .map(<[u8]>::to_vec);
         }
     }
@@ -2746,7 +2766,6 @@ fn sfnt_table_bytes(data: &[u8], index: u32, tag: &[u8; 4]) -> Option<Vec<u8>> {
 fn glyph_metrics_rows(
     ctx: &mut HandlerContext<'_>,
     font: &FontArc,
-    design: &FontMetrics,
     indices_ptr: u64,
     count: usize,
 ) -> Result<Vec<u8>> {
@@ -2754,7 +2773,7 @@ fn glyph_metrics_rows(
     for slot_index in 0..count {
         let address = indices_ptr.saturating_add(u64::try_from(slot_index).unwrap_or(0) * 2);
         let glyph = crate::guest_memory::read_u16(&mut *ctx.engine, address)?;
-        out.extend_from_slice(&glyph_metrics_for(font, design, glyph));
+        out.extend_from_slice(&glyph_metrics_for(font, glyph));
     }
     Ok(out)
 }
@@ -3840,7 +3859,7 @@ fn dispatch_font(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandler
         // record is the "no classification" answer.
         15 => finish_struct(ctx, 1, &[0u8; 10]),
         // 16: GetUnicodeRanges(maxRangeCount, ranges, actualRangeCount)
-        16 => finish_unicode_ranges(ctx, font.font()),
+        16 => finish_unicode_ranges(ctx, &font.unicode_ranges()),
         // 17: IsMonospacedFont()
         17 => ctx.finish(0),
         // ── IDWriteFont2 ───────────────────────────────────────────────────
@@ -3891,13 +3910,12 @@ fn metrics1_bytes(metrics: &FontMetrics) -> Vec<u8> {
 /// (font slot 16, face slot 21 — identical signatures).
 fn finish_unicode_ranges(
     ctx: &mut HandlerContext<'_>,
-    font: Option<FontArc>,
+    ranges: &[(u32, u32)],
 ) -> Result<WinApiHandlerResult> {
     let actual_out = arg(&mut *ctx.engine, 3)?;
     if actual_out == 0 {
         return ctx.finish(E_POINTER);
     }
-    let ranges = font.as_ref().map(unicode_ranges).unwrap_or_default();
     write_u32(
         &mut *ctx.engine,
         actual_out,
@@ -3913,7 +3931,7 @@ fn finish_unicode_ranges(
         return ctx.finish(E_NOT_SUFFICIENT_BUFFER);
     }
     let mut bytes = Vec::with_capacity(ranges.len() * 8);
-    for (first, last) in &ranges {
+    for (first, last) in ranges {
         bytes.extend_from_slice(&first.to_le_bytes());
         bytes.extend_from_slice(&last.to_le_bytes());
     }
@@ -4005,15 +4023,8 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
             let Some(font) = face.font() else {
                 return ctx.finish(E_FAIL);
             };
-            let design = font_metrics_for(&font);
             let count = usize::try_from(glyph_count).unwrap_or(0);
-            let mut out = Vec::with_capacity(count.saturating_mul(28));
-            for slot_index in 0..count {
-                let address =
-                    indices_ptr.saturating_add(u64::try_from(slot_index).unwrap_or(0) * 2);
-                let glyph = crate::guest_memory::read_u16(&mut *ctx.engine, address)?;
-                out.extend_from_slice(&glyph_metrics_for(&font, &design, glyph));
-            }
+            let out = glyph_metrics_rows(ctx, &font, indices_ptr, count)?;
             write_bytes(&mut *ctx.engine, metrics_ptr, &out)?;
             ctx.finish(S_OK)
         }
@@ -4084,12 +4095,11 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
             } else {
                 read_guest_f32(ctx, transform_ptr)?
             };
-            let design = font_metrics_for(&font);
             let count = usize::try_from(glyph_count).unwrap_or(0);
-            let mut out = glyph_metrics_rows(ctx, &font, &design, indices_ptr, count)?;
+            let mut out = glyph_metrics_rows(ctx, &font, indices_ptr, count)?;
             round_advances_to_pixels(
                 &mut out,
-                f32::from(design.design_units_per_em),
+                font.units_per_em().unwrap_or(1000.0),
                 em_size * pixels_per_dip * m11.abs(),
             );
             write_bytes(&mut *ctx.engine, metrics_ptr, &out)?;
@@ -4116,7 +4126,7 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
         // rasterizer lane does not consume; the zero record is "vertical".
         20 => finish_struct(ctx, 1, &[0u8; 6]),
         // 21: GetUnicodeRanges(maxRangeCount, ranges, actualRangeCount)
-        21 => finish_unicode_ranges(ctx, face.font()),
+        21 => finish_unicode_ranges(ctx, &face.unicode_ranges()),
         // 22: IsMonospacedFont()
         22 => ctx.finish(0),
         // 23, 24: GetDesignGlyphAdvances / GetGdiCompatibleGlyphAdvances
@@ -6516,6 +6526,17 @@ mod tests {
             }
         }
         panic!("no system face carries the {tag:?} table");
+    }
+
+    #[test]
+    fn a_collection_counts_table_offsets_from_the_file_start() {
+        let mut file = b"ttcf\0\x01\0\0\0\0\0\x01\0\0\0\x10".to_vec();
+        // The one face at 16: an sfnt header with one table, at 44.
+        file.extend(b"\0\x01\0\0\0\x01\0\0\0\0\0\0");
+        file.extend(b"cmap\0\0\0\0\0\0\0\x2c\0\0\0\x04");
+        file.extend(b"data");
+        let table = super::sfnt_table_bytes(&file, 0, b"cmap");
+        assert_eq!(table.as_deref(), Some(b"data".as_slice()));
     }
 
     #[test]

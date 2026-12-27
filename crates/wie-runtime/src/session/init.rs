@@ -374,6 +374,22 @@ fn write_peb_ldr_data(engine: &mut dyn wie_cpu::CpuEngine, ldr_va: u64) -> Resul
         .context("failed to write fake PEB_LDR_DATA")
 }
 
+/// `bitmap`, in the memory of the last guest process that had the same one: it
+/// is 2.5 MB, and the processes of one program plant the same stubs.
+fn shared_stop_bitmap(bitmap: Vec<u8>) -> Arc<[u8]> {
+    static LAST: Mutex<Option<std::sync::Weak<[u8]>>> = Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let known = last.as_ref().and_then(std::sync::Weak::upgrade);
+    if let Some(known) = known.filter(|known| **known == *bitmap) {
+        return known;
+    }
+    let bitmap: Arc<[u8]> = Arc::from(bitmap);
+    *last = Some(Arc::downgrade(&bitmap));
+    bitmap
+}
+
 impl super::RuntimeSession {
     fn from_init(init: SessionInit) -> Result<Self> {
         let profile_enabled = crate::knobs::runtime_profile();
@@ -685,10 +701,9 @@ impl super::RuntimeSession {
 
         t_phase = phase("image-load-imports", t_phase);
 
-        // Fill the process-wide host-fact caches (system font database, UI
-        // language, computer/DNS names) HERE, while the session is still
-        // single-threaded, instead of on the guest's first handler call. Each
-        // of those is a `OnceLock` whose first use does a font scan or a
+        // Start filling the process-wide host-fact caches (system font database,
+        // UI language, computer/DNS names) HERE, on a thread that holds no lock,
+        // instead of on the guest's first handler call. Each of those is a `OnceLock` whose first use does a font scan or a
         // `defaults`/`scutil` spawn, and a handler runs holding the shared
         // WinAPI state lock: the presenter and the input handlers then wait
         // out the whole scan (measured 90-147 ms on Notepad's first text
@@ -786,7 +801,7 @@ impl super::RuntimeSession {
             )
             .context("failed to map guest file-data arena")?;
 
-        // Stub data: metrics / syscolors / cwd blob (cwd filled after identity)
+        // Stub data: metrics / syscolors
         // plus the planted file-dialog modal-loop + proc stub bodies, so the
         // page must be executable (RWX like the code regions above).
         engine
@@ -872,7 +887,7 @@ impl super::RuntimeSession {
 
         // Freeze once — every worker + the primary engine share this Arc
         // instead of paying a per-thread `Vec::clone` of the fake-API bitmap.
-        let stop_bitmap: Arc<[u8]> = Arc::from(stop_bitmap.into_boxed_slice());
+        let stop_bitmap = shared_stop_bitmap(stop_bitmap);
         engine
             .install_runtime_hooks(layout.fake_api.base, fake_api_end, Arc::clone(&stop_bitmap))
             .context("failed to install persistent runtime hooks")?;
@@ -1106,6 +1121,9 @@ impl super::RuntimeSession {
             process.current_directory = cwd.to_owned();
         }
         crate::snapshot::name_process(process_id_of(&options), &process.command_line);
+        if let Some(memory) = &guest_mem {
+            wie_cpu::count_for(process_id_of(&options), memory);
+        }
         // Logged after the remap: the loader's `C:\{name}` default is not the
         // identity the guest sees, and a stale line here reads like a real one.
         tracing::debug!(
@@ -1120,13 +1138,6 @@ impl super::RuntimeSession {
         stage_wad_payload(&volumes, path, &process.module_path)?;
         t_phase = phase("vfs-wad-stage", t_phase);
         write_process_identity_strings(&mut engine, &layout, &process)?;
-
-        // Publish cwd for in-guest GetCurrentDirectoryW (Microsoft Learn path string).
-        crate::guest_stubs::publish_cwd_wide(
-            engine.as_mut(),
-            stub_cfg.cwd_blob_va,
-            &process.current_directory,
-        )?;
 
         t_phase = phase("identity-strings", t_phase);
 
@@ -1158,8 +1169,8 @@ impl super::RuntimeSession {
 
         engine
             .mem_map(
-                layout.process_heap_shadow_base(),
-                layout.process_heap.size,
+                layout.process_heap_shadow().base,
+                layout.process_heap_shadow().size,
                 wie_cpu::RwxPerms::READ_WRITE,
             )
             .context("failed to map fake process heap shadow memory")?;
@@ -1192,6 +1203,7 @@ impl super::RuntimeSession {
         };
         wie_winapi::port::map_builtin_module_images(engine.as_mut(), &mut export_va)
             .context("failed to map the synthetic images of host-served modules")?;
+        soft_apis.share();
         t_phase = phase("builtin-module-images", t_phase);
 
         // Register named layout and PE section ranges.
@@ -1274,7 +1286,7 @@ impl super::RuntimeSession {
         wie_winapi::port::install_image_unwind_table(
             &mut winapi_state,
             image_summary.image_base,
-            &pe_map_plan.sections,
+            &pe_map_plan,
             &pe_bytes,
         );
 
@@ -1504,15 +1516,9 @@ impl super::RuntimeSession {
         // A child's object is the one its parent holds, attached by the spawn;
         // the root has no parent to make one.
         if options.process_id.is_none() {
-            session.process.with_mut(|_, state| {
-                state.scheduler().attach_own_process(Arc::new(
-                    wie_winapi::port::ProcessObject::new(
-                        0,
-                        process_id,
-                        Arc::new(wie_winapi::port::StartGate::running()),
-                    ),
-                ));
-            });
+            let gate = Arc::new(wie_winapi::port::StartGate::running());
+            let object = Arc::new(wie_winapi::port::ProcessObject::new(0, process_id, gate));
+            crate::session::xproc::attach_process(&mut session, object);
         }
         if session.profile_enabled {
             session.profile.set_init_ns(t_init.elapsed().as_nanos());

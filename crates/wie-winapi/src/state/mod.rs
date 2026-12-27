@@ -91,7 +91,9 @@ pub(crate) const GUEST_USER_NAME: &str = "WIE";
 /// Single source of truth: `wie-runtime` builds the in-guest UTF-16 block from
 /// this same list, so the block and [`ProcessState::environment`] cannot drift.
 pub const DEFAULT_ENVIRONMENT: &[(&str, &str)] = &[
-    ("PATH", "C:\\Windows\\System32"),
+    // Two entries, like Windows: `node-pty` only searches the entries that a
+    // `;` follows.
+    ("PATH", "C:\\Windows\\System32;C:\\Windows"),
     ("TEMP", "C:\\Users\\WIE\\AppData\\Local\\Temp"),
     ("TMP", "C:\\Users\\WIE\\AppData\\Local\\Temp"),
     // Profile variables real Windows always sets; libuv's `uv_os_homedir`
@@ -114,11 +116,9 @@ pub const DEFAULT_ENVIRONMENT: &[(&str, &str)] = &[
     // executable extensions through these two.
     ("ComSpec", "C:\\Windows\\System32\\cmd.exe"),
     ("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
-    ("COMPUTERNAME", "WIE"),
     ("USERNAME", GUEST_USER_NAME),
     ("OS", "Windows_NT"),
     ("PROCESSOR_ARCHITECTURE", "AMD64"),
-    ("NUMBER_OF_PROCESSORS", "4"),
 ];
 
 /// Fake VA for the pthread return trampoline.
@@ -1301,13 +1301,13 @@ impl WinApiState {
         // The pointer flag lives on the guest threads, not in the window
         // records — composed here so the presenter reads one plain bool.
         let cursor_hidden = self.cursor_hidden();
-        self.present().channel.sync_window_mirror(
-            windows,
-            focus,
-            capture,
-            menu_dirty,
-            cursor_hidden,
-        );
+        let present = self.present();
+        if present
+            .channel
+            .sync_window_mirror(windows, focus, capture, menu_dirty, cursor_hidden)
+        {
+            present.top_level_visibility_changed();
+        }
         if let Some(window_state) = self.try_window_state_mut() {
             window_state.window_mirror_synced_rev = synced_rev;
         }
@@ -1323,6 +1323,20 @@ impl WinApiState {
             return;
         }
         let window_state = self.window_state();
+        // shortcut: a held Shift/Ctrl/Alt also reads as its left key, whichever
+        // side it is; upgrade when a guest needs the right one.
+        let writes = writes.into_iter().flat_map(|(vk, pressed)| {
+            let left = match vk {
+                0x10 => Some(0xA0), // VK_SHIFT, VK_LSHIFT
+                0x11 => Some(0xA2), // VK_CONTROL, VK_LCONTROL
+                0x12 => Some(0xA4), // VK_MENU, VK_LMENU
+                _ => None,
+            };
+            [Some(vk), left]
+                .into_iter()
+                .flatten()
+                .map(move |vk| (vk, pressed))
+        });
         for (vk, pressed) in writes {
             if let Some(key) = window_state.keyboard_state.get_mut(usize::from(vk)) {
                 if pressed {
@@ -1533,8 +1547,28 @@ impl WinApiState {
     /// Connect the process to the host terminal: a console program does so
     /// unless its parent kept it off.
     pub fn attach_terminal(&mut self, console_program: bool, stdio: &crate::ipc::SpawnStdio) {
+        self.process.console_program = console_program;
         let on_terminal = console_program && !stdio.off_terminal;
         self.process.ctrl.attach(on_terminal, stdio.ignores_ctrl_c);
+        if on_terminal && let Some(console) = &stdio.pseudo_console {
+            self.attach_pseudo_console(std::sync::Arc::clone(console));
+        }
+    }
+
+    /// Make `console` the console of this process.
+    pub(crate) fn attach_pseudo_console(
+        &mut self,
+        console: std::sync::Arc<console::PseudoConsole>,
+    ) {
+        self.process.ctrl.join_pseudo_console(&console);
+        let client = console::pty::Client::attach(console, self.process.process_id);
+        self.console().pty = Some(client);
+        self.console().sync_window_size();
+    }
+
+    /// The language the texts of the process come in.
+    pub(crate) fn ui_language(&self) -> u32 {
+        crate::user32::lang::ui_language_of(self.process.console_program)
     }
 
     /// Record whether the main module's manifest asks for Common Controls 6.
@@ -1944,6 +1978,7 @@ impl WinApiState {
                 main_module_path: init.module_path,
                 main_module_host_dir: None,
                 common_controls_v6: false,
+                console_program: false,
                 error_mode: 0,
                 ctrl: crate::console::ctrl::CtrlState::default(),
                 environment: init.environment,
@@ -1994,6 +2029,7 @@ impl WinApiState {
                 host_exports: foldhash::HashMap::new(),
                 lifecycle: Default::default(),
                 tls: crate::tls::TlsRegistry::new(init.tls_arena_base, init.tls_arena_size),
+                dll_directories: Vec::new(),
             },
         })
     }
@@ -2027,6 +2063,7 @@ impl WinApiState {
                 main_module_path: String::new(),
                 main_module_host_dir: None,
                 common_controls_v6: false,
+                console_program: false,
                 error_mode: 0,
                 ctrl: crate::console::ctrl::CtrlState::default(),
                 environment: Vec::new(),
@@ -2075,6 +2112,7 @@ impl WinApiState {
                 host_exports: foldhash::HashMap::new(),
                 lifecycle: Default::default(),
                 tls: Default::default(),
+                dll_directories: Vec::new(),
             },
         }
     }

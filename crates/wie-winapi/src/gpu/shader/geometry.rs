@@ -63,9 +63,12 @@
 //! and an input primitive assembled from a strip or adjacency topology the
 //! caller cannot enumerate.
 
+use foldhash::{HashMap, HashMapExt};
+
 use super::ir::{
-    BinOp, ComputeBuiltins, Condition, Dest, GeometryLayout, IrExpr, IrStmt, LANES, MASK_ALL,
-    OutputTopology, ShaderModule, SwitchCase, ThreadSpace, Uav, UavKind,
+    BinOp, ComputeBuiltins, Condition, ConvertOp, Dest, GeometryLayout, InputPrimitive, IrExpr,
+    IrStmt, LANES, MASK_ALL, OutputTopology, PRIMITIVE_ID_REGISTER, ShaderModule, SwitchCase,
+    TerOp, ThreadSpace, Uav, UavKind,
 };
 use super::{
     BuiltinSlot, ResourceBindingMap, ShaderError, ShaderStage, SignatureParam, SignatureSlot,
@@ -205,33 +208,23 @@ pub(crate) fn plan(
     let mut vertex_inputs: Vec<(u32, String, u32)> = vertex
         .inputs
         .iter()
-        .filter(|input| matches!(input.slot, SignatureSlot::Location(_)))
+        .filter(|input| {
+            matches!(
+                input.slot,
+                SignatureSlot::Location(_) | SignatureSlot::BuiltIn(BuiltinSlot::VertexIndex)
+            )
+        })
         .map(|input| (input.register, input.semantic.clone(), input.semantic_index))
         .collect();
     vertex_inputs.sort_by_key(|(register, ..)| *register);
     let vertex_output_rows = highest_register(vertex.outputs.iter()).unwrap_or(0) + 1;
-    let output_rows = geometry.outputs.len().max(1) as u32;
+    let output_rows = highest_register(geometry.outputs.iter()).unwrap_or(0) + 1;
     let uav_words = uav_words.max(ROW_WORDS);
 
     // The geometry stage reads the vertex stage's output by *semantic*, not by
     // register number: the two signatures are matched the way the pipeline pairs
     // them, and a register with no counterpart is a mismatch D3D would have
     // rejected when the pair was bound.
-    // The pass-through stage numbers its attributes positionally, so a sparse
-    // output signature is refused rather than renumbered.
-    if geometry
-        .outputs
-        .iter()
-        .map(|output| output.register)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
-        != output_rows
-    {
-        return Err(ShaderError::Unsupported {
-            what: "a geometry output signature with a sparse register".to_string(),
-        });
-    }
     let position_row = geometry
         .outputs
         .iter()
@@ -296,6 +289,188 @@ pub(crate) fn plan(
         buffers: [INPUT_BUFFER, OUTPUT_BUFFER, INDEX_BUFFER],
         thread_group: THREAD_GROUP,
     })
+}
+
+// ── a geometry shader that only chooses a corner ───────────────────────────
+
+/// What one lane holds, as far as [`provoking_corners`] follows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Bits(u32),
+    Input {
+        register: u32,
+        vertex: u32,
+        lane: usize,
+    },
+    Unknown,
+}
+
+/// The corner of the triangle that the flat outputs of `geometry` come from,
+/// for even and for odd primitives, when handing over the corners and choosing
+/// that one is all it does.
+///
+/// `None` for every other shader, which then goes through the pre-pass. The
+/// `pixel` shader has to take those outputs from one corner.
+pub(crate) fn provoking_corners(
+    vertex: &ShaderModule,
+    geometry: &ShaderModule,
+    pixel: Option<&ShaderModule>,
+) -> Option<[usize; 2]> {
+    let layout = geometry.geometry.as_ref()?;
+    if layout.input != InputPrimitive::Triangle || layout.output != OutputTopology::TriangleStrip {
+        return None;
+    }
+    let corners = |primitive| corner_of_primitive(vertex, geometry, pixel, primitive);
+    let found = [corners(0)?, corners(1)?];
+    (found == [corners(2)?, corners(3)?]).then_some(found)
+}
+
+fn corner_of_primitive(
+    vertex: &ShaderModule,
+    geometry: &ShaderModule,
+    pixel: Option<&ShaderModule>,
+    primitive: u32,
+) -> Option<usize> {
+    let emitted: [HashMap<u32, [Lane; LANES]>; 3] = emitted_vertices(&geometry.body, primitive)?
+        .try_into()
+        .ok()?;
+    let mut chosen = None;
+    for output in &geometry.outputs {
+        // Without the geometry shader the pixel shader reads the vertex
+        // shader's registers, which must then be the same ones.
+        let named = |param: &&SignatureParam| {
+            param.register == output.register
+                && param.semantic.eq_ignore_ascii_case(&output.semantic)
+                && param.semantic_index == output.semantic_index
+        };
+        geometry.inputs.iter().find(named)?;
+        vertex.outputs.iter().find(named)?;
+        for lane in (0..LANES).filter(|lane| output.mask & (1 << lane) != 0) {
+            let mut sources = [0_u32; 3];
+            for (source, values) in sources.iter_mut().zip(&emitted) {
+                match values.get(&output.register)?.get(lane)? {
+                    Lane::Input {
+                        register,
+                        vertex,
+                        lane: from,
+                    } if *register == output.register && *from == lane => *source = *vertex,
+                    _ => return None,
+                }
+            }
+            match sources {
+                [0, 1, 2] => {}
+                [corner, second, third]
+                    if corner == second
+                        && corner == third
+                        && corner < 3
+                        && pixel.is_none_or(|pixel| pixel.is_flat_input(output.register))
+                        && *chosen.get_or_insert(corner) == corner => {}
+                _ => return None,
+            }
+        }
+    }
+    usize::try_from(chosen.unwrap_or(0)).ok()
+}
+
+/// The output registers at every `emit` of a body without control flow.
+fn emitted_vertices(body: &[IrStmt], primitive: u32) -> Option<Vec<HashMap<u32, [Lane; LANES]>>> {
+    let mut temps: HashMap<u32, [Lane; LANES]> = HashMap::new();
+    let mut outputs: HashMap<u32, [Lane; LANES]> = HashMap::new();
+    let mut emitted = Vec::new();
+    for statement in body {
+        match statement {
+            IrStmt::Write { dest, mask, value } => {
+                let value = follow(value, &temps, primitive);
+                let slot = match dest {
+                    Dest::Temp(register) => temps.entry(*register),
+                    Dest::Output(register) => outputs.entry(*register),
+                    Dest::OutputIndexed { .. } | Dest::IndexableTemp { .. } => return None,
+                }
+                .or_insert([Lane::Unknown; LANES]);
+                for (lane, (to, from)) in slot.iter_mut().zip(value).enumerate() {
+                    if mask & (1 << lane) != 0 {
+                        *to = from;
+                    }
+                }
+            }
+            IrStmt::Emit => emitted.push(outputs.clone()),
+            // One strip: its end has to come after the whole triangle.
+            IrStmt::Cut if emitted.len() == 3 => {}
+            IrStmt::Return => break,
+            _ => return None,
+        }
+    }
+    Some(emitted)
+}
+
+/// The value of an expression made of inputs, constants and choices.
+fn follow(value: &IrExpr, temps: &HashMap<u32, [Lane; LANES]>, primitive: u32) -> [Lane; LANES] {
+    match value {
+        IrExpr::Uint(bits) => bits.map(Lane::Bits),
+        IrExpr::Float(values) => values.map(|value| Lane::Bits(value.to_bits())),
+        IrExpr::Temp(register) => temps
+            .get(register)
+            .copied()
+            .unwrap_or([Lane::Unknown; LANES]),
+        IrExpr::Input {
+            register: PRIMITIVE_ID_REGISTER,
+            ..
+        } => [Lane::Bits(primitive); LANES],
+        IrExpr::Input { register, vertex } => std::array::from_fn(|lane| Lane::Input {
+            register: *register,
+            vertex: *vertex,
+            lane,
+        }),
+        IrExpr::Swizzle { value, lanes } => {
+            let value = follow(value, temps, primitive);
+            lanes.map(|lane| {
+                value
+                    .get(usize::from(lane))
+                    .copied()
+                    .unwrap_or(Lane::Unknown)
+            })
+        }
+        IrExpr::Convert {
+            op: ConvertOp::Bitcast,
+            value,
+        } => follow(value, temps, primitive),
+        IrExpr::Binary { op, lhs, rhs } => {
+            let rhs = follow(rhs, temps, primitive);
+            let mut lanes = follow(lhs, temps, primitive);
+            for (lhs, rhs) in lanes.iter_mut().zip(rhs) {
+                *lhs = match (op, *lhs, rhs) {
+                    (BinOp::And, Lane::Bits(a), Lane::Bits(b)) => Lane::Bits(a & b),
+                    // Wine's compiler writes `x % 2` as a division, Microsoft's as an `and`.
+                    (BinOp::URem, Lane::Bits(a), Lane::Bits(b)) if b != 0 => Lane::Bits(a % b),
+                    (BinOp::IAdd, Lane::Bits(a), Lane::Bits(b)) => Lane::Bits(a.wrapping_add(b)),
+                    (BinOp::IEq, Lane::Bits(a), Lane::Bits(b)) => {
+                        Lane::Bits(if a == b { u32::MAX } else { 0 })
+                    }
+                    _ => Lane::Unknown,
+                };
+            }
+            lanes
+        }
+        IrExpr::Ternary {
+            op: TerOp::Select,
+            a,
+            b,
+            c,
+        } => {
+            let test = follow(a, temps, primitive);
+            let yes = follow(b, temps, primitive);
+            let mut lanes = follow(c, temps, primitive);
+            for (no, (test, yes)) in lanes.iter_mut().zip(test.into_iter().zip(yes)) {
+                match test {
+                    Lane::Bits(0) => {}
+                    Lane::Bits(_) => *no = yes,
+                    _ => *no = Lane::Unknown,
+                }
+            }
+            lanes
+        }
+        _ => [Lane::Unknown; LANES],
+    }
 }
 
 /// The highest register among a signature, or `None` for an empty one.
@@ -628,12 +803,17 @@ pub(super) fn pass_through(
             continue;
         }
         seen.push(param.register);
+        // Values that share the register all go through.
+        let components = match param.slot {
+            SignatureSlot::Location(_) => LANES as u8,
+            SignatureSlot::BuiltIn(_) => param.components,
+        };
         let index = u32::try_from(module.inputs.len()).unwrap_or(0);
         module.inputs.push(SignatureParam {
             semantic: param.semantic.clone(),
             semantic_index: param.semantic_index,
             register: index,
-            components: param.components,
+            components,
             mask: param.mask,
             component: param.component,
             buffer: param.buffer,
@@ -643,7 +823,7 @@ pub(super) fn pass_through(
             semantic: param.semantic.clone(),
             semantic_index: param.semantic_index,
             register: index,
-            components: param.components,
+            components,
             mask: param.mask,
             component: param.component,
             buffer: param.buffer,
@@ -724,6 +904,11 @@ fn lower_statement(
                 Dest::Temp(register) => Dest::Temp(*register),
                 // A computed output register is a hull patch-constant construct,
                 // which no geometry shader emits.
+                Dest::IndexableTemp { .. } => {
+                    return Err(ShaderError::Unsupported {
+                        what: "an `x#` register in a geometry pre-pass".to_string(),
+                    });
+                }
                 Dest::OutputIndexed { .. } => {
                     return Err(ShaderError::Unsupported {
                         what: "`o[expression]` outside a hull patch-constant phase".to_string(),
@@ -965,6 +1150,7 @@ fn lower_value(
             level,
             lod,
             offset,
+            compare,
         } => IrExpr::Sample {
             resource: *resource,
             sampler: *sampler,
@@ -975,6 +1161,10 @@ fn lower_value(
                 None => None,
             },
             offset: *offset,
+            compare: match compare {
+                Some(compare) => Some(Box::new(lower_value(compare, input)?)),
+                None => None,
+            },
         },
         IrExpr::Fetch {
             resource,
@@ -1026,6 +1216,11 @@ fn lower_value(
         IrExpr::ImmediateConstantBuffer { index } => IrExpr::ImmediateConstantBuffer {
             index: Box::new(lower_value(index, input)?),
         },
+        IrExpr::IndexableTemp { .. } => {
+            return Err(ShaderError::Unsupported {
+                what: "an `x#` register in a geometry pre-pass".to_string(),
+            });
+        }
         IrExpr::Float(_)
         | IrExpr::Uint(_)
         | IrExpr::Temp(_)

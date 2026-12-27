@@ -32,6 +32,19 @@ pub fn handle_create_solid_brush(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     ctx.finish(handle.as_u64())
 }
 
+/// Handles `GDI32.dll!CreateBrushIndirect`: `LOGBRUSH` is `UINT lbStyle` @0,
+/// `COLORREF lbColor` @4, `ULONG_PTR lbHatch` @8.
+///
+/// shortcut: a hatch or pattern brush fills with its plain color; draw the
+/// pattern when an app shows one.
+pub fn handle_create_brush_indirect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let brush_va = read_arg(ctx.engine, ArgReg::Rcx, "CreateBrushIndirect")?;
+    let color = crate::guest_memory::read_u32(ctx.engine, brush_va.wrapping_add(4))
+        .context("failed to read the CreateBrushIndirect LOGBRUSH color")?;
+    let handle = ctx.state.gdi_state().alloc_brush(color);
+    ctx.finish(handle.as_u64())
+}
+
 /// Handles `GDI32.dll!CreatePatternBrush` — allocates a brush handle.
 ///
 /// The bitmap is not retained — WIE's GDI has no pattern rasteriser — so the

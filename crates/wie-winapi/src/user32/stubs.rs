@@ -74,20 +74,27 @@ pub fn handle_copy_image(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let _cy = ctx.engine.read_r9()?;
     ctx.finish(0)
 }
-/// Handles `USER32.dll!CreateIconFromResource` — returns NULL.
+/// Handles `USER32.dll!CreateIconFromResource`.
+///
+/// shortcut: every icon is the one shared handle, as for `LoadIcon`; keep the
+/// pixels once something draws an icon.
 pub fn handle_create_icon_from_resource(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let _bits = ctx.engine.read_rcx()?;
-    let _bytes = ctx.engine.read_rdx()?;
-    let _load = ctx.engine.read_r8()?;
-    let _version = ctx.engine.read_r9()?;
-    ctx.finish(0)
+    let bits = ctx.engine.read_rcx()?;
+    let bytes = ctx.engine.read_rdx()? & 0xffff_ffff;
+    let made = bits != 0 && bytes != 0;
+    ctx.finish(if made { super::FAKE_CURSOR_HANDLE } else { 0 })
 }
-/// Handles `USER32.dll!CreateIconIndirect` — returns NULL.
+/// Handles `USER32.dll!CreateIconIndirect`: the shared handle, for an `ICONINFO`
+/// that has the mask Windows requires.
 pub fn handle_create_icon_indirect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _icon_info = ctx.engine.read_rcx()?;
-    ctx.finish(0)
+    /// `ICONINFO.hbmMask`.
+    const MASK: u64 = 16;
+    let info = ctx.engine.read_rcx()?;
+    let made =
+        info != 0 && crate::guest_memory::read_u64(ctx.engine, info.saturating_add(MASK))? != 0;
+    ctx.finish(if made { super::FAKE_CURSOR_HANDLE } else { 0 })
 }
 /// Write the session's single DEVMODEW at `mode_va`.
 ///
@@ -2612,6 +2619,46 @@ pub fn handle_window_from_point(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
             .find(|child| child.parent_handle == window.handle && contains(child, x, y));
     }
     ctx.finish(deepest)
+}
+
+/// Handles `USER32.dll!ChildWindowFromPointEx(hwnd, POINT, flags)` — the
+/// topmost direct child at a client point that `flags` does not skip, `hwnd`
+/// itself when no child is there, or NULL outside `hwnd`.
+pub fn handle_child_window_from_point_ex(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const CWP_SKIPINVISIBLE: u64 = 1;
+    const CWP_SKIPDISABLED: u64 = 2;
+    const CWP_SKIPTRANSPARENT: u64 = 4;
+    const WS_DISABLED: u32 = 0x0800_0000;
+    const WS_EX_TRANSPARENT: u32 = 0x20;
+    let parent = ctx.engine.read_rcx()?;
+    let point = ctx.engine.read_rdx()?;
+    let flags = ctx.engine.read_r8()?;
+    // Two signed 32-bit halves, `x` in the low one.
+    let (x, y) = (point as i32, (point >> 32) as i32);
+    let windows = &ctx.state.window_state().windows;
+    let inside = |left: i32, top: i32, window: &crate::WindowRecord| {
+        x >= left
+            && y >= top
+            && x < left.saturating_add(window.width)
+            && y < top.saturating_add(window.height)
+    };
+    let Some(owner) = windows
+        .iter()
+        .find(|window| window.handle.as_u64() == parent && inside(0, 0, window))
+    else {
+        return ctx.finish(0);
+    };
+    let child = windows.iter().rev().find(|child| {
+        child.parent_handle == owner.handle
+            && inside(child.x, child.y, child)
+            && (flags & CWP_SKIPINVISIBLE == 0 || child.visible)
+            && (flags & CWP_SKIPDISABLED == 0 || child.style & WS_DISABLED == 0)
+            && (flags & CWP_SKIPTRANSPARENT == 0 || child.extended_style & WS_EX_TRANSPARENT == 0)
+    });
+    let hit = child.unwrap_or(owner).handle.as_u64();
+    ctx.finish(hit)
 }
 
 /// Handles `USER32.dll!GetWindowRgn` — the window has no region.

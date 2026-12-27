@@ -177,6 +177,9 @@ pub struct SurfaceFrame {
     /// consumer that needs bytes calls [`Self::cpu_pixels`], which reads the
     /// texture back once per render.
     pub gpu: Option<Arc<crate::gpu::RenderTarget>>,
+    /// The frame belongs to a child window that another process shows in this
+    /// one, whose edge cuts it off: only its opaque part is to be seen.
+    pub clipped: bool,
 }
 
 impl SurfaceFrame {
@@ -383,6 +386,8 @@ struct ChannelInner {
     /// the guest thread, read by the host presenter to pick that window's
     /// present backend; dropped with the window.
     gpu_class: foldhash::HashSet<crate::handles::Hwnd>,
+    /// Windows whose frames have a real, premultiplied alpha channel.
+    translucent: foldhash::HashSet<crate::handles::Hwnd>,
     /// Windows another process's adopted window covers: their own frames are
     /// behind it and stay unpublished (see [`peer_windows`]).
     covered: foldhash::HashSet<crate::handles::Hwnd>,
@@ -403,6 +408,7 @@ impl PresentChannel {
                 z_rev: 0,
                 windows_rev: 0,
                 gpu_class: foldhash::HashSet::new(),
+                translucent: foldhash::HashSet::new(),
                 covered: foldhash::HashSet::new(),
                 present_ns: 0,
                 present_ns_last: 0,
@@ -435,6 +441,7 @@ impl PresentChannel {
 
     /// Replace the window-mirror projection wholesale (the sync point —
     /// called from `WinApiState::sync_window_mirror` under the big lock).
+    /// Returns whether another set of top-level windows is visible now.
     pub(crate) fn sync_window_mirror(
         &self,
         windows: Vec<window_mirror::MirrorWindow>,
@@ -442,11 +449,33 @@ impl PresentChannel {
         capture: crate::handles::Hwnd,
         menu_dirty: bool,
         cursor_hidden: bool,
-    ) {
-        self.window_mirror
+    ) -> bool {
+        // The host places these: every visible top-level, and the children that
+        // present frames of their own.
+        let presents: Vec<_> = self.lock_inner().latest.keys().copied().collect();
+        let shown = |windows: &[window_mirror::MirrorWindow]| -> Vec<_> {
+            windows
+                .iter()
+                .filter(|w| w.visible)
+                .filter_map(|w| {
+                    if w.parent == crate::handles::Hwnd::NULL {
+                        Some((w.handle, None))
+                    } else {
+                        let rect = (w.x, w.y, w.width, w.height);
+                        presents
+                            .contains(&w.handle)
+                            .then_some((w.handle, Some(rect)))
+                    }
+                })
+                .collect()
+        };
+        let mut mirror = self
+            .window_mirror
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(windows, focus, capture, menu_dirty, cursor_hidden);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = mirror.with_windows(|old| shown(old) != shown(&windows));
+        mirror.replace(windows, focus, capture, menu_dirty, cursor_hidden);
+        changed
     }
 
     /// Queue a show-state change for the host window of `window`.
@@ -790,6 +819,23 @@ impl PresentChannel {
     pub(crate) fn clear_gpu_class(&self, window: crate::handles::Hwnd) {
         let mut inner = self.lock_inner();
         inner.gpu_class.remove(&window);
+        inner.translucent.remove(&window);
+    }
+
+    /// Set whether the alpha channel of `window`'s frames counts.
+    pub(crate) fn set_translucent(&self, window: crate::handles::Hwnd, translucent: bool) {
+        let mut inner = self.lock_inner();
+        if translucent {
+            inner.translucent.insert(window);
+        } else {
+            inner.translucent.remove(&window);
+        }
+    }
+
+    /// Whether the alpha channel of `window`'s frames counts.
+    #[must_use]
+    pub fn is_translucent(&self, window: crate::handles::Hwnd) -> bool {
+        self.lock_inner().translucent.contains(&window)
     }
 
     /// Set whether another process's window covers `window`.
@@ -1385,6 +1431,7 @@ impl PresentState {
             generation: self.generation,
             region,
             gpu: None,
+            clipped: false,
         };
         self.emit_frame(hwnd, frame);
     }
@@ -1430,6 +1477,7 @@ impl PresentState {
             generation: self.generation,
             region: None,
             gpu: Some(target),
+            clipped: false,
         };
         self.emit_frame(hwnd, frame);
     }
@@ -1529,6 +1577,14 @@ impl PresentState {
         if let Some(wake) = &self.wake {
             wake();
         }
+    }
+
+    /// A top-level window was shown or hidden: have the host look at the whole
+    /// window set again.
+    pub(crate) fn top_level_visibility_changed(&mut self) {
+        self.windows_rev = self.windows_rev.wrapping_add(1);
+        self.sync_channel_z();
+        self.request_host_sync();
     }
 
     /// Bump the top-level content revision for `hwnd` and wake the presenter —

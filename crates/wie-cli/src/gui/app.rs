@@ -20,7 +20,7 @@ use wie_runtime::{GuiControl, GuiOutcome, run_windowed};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::gui::input;
@@ -34,12 +34,15 @@ mod input_events;
 /// Native-alert helpers for the macOS MessageBox bridge (Win32 MB_*/ID*
 /// mapping, parent-window resolution, the no-parent NSAlert fallback).
 mod native_dialog;
+mod processes;
 
-#[cfg(target_os = "macos")]
-use native_dialog::order_window_front;
 #[cfg(target_os = "macos")]
 #[cfg(target_os = "macos")]
 use native_dialog::show_ns_alert;
+#[cfg(target_os = "macos")]
+use native_dialog::{fill_screen, order_window_front};
+pub(crate) use processes::FrontHandle;
+use processes::{ChildEvent, GuestApps};
 
 /// What an input script does to the main host window: the changes a user or the
 /// window manager makes, without a real pointer.
@@ -72,6 +75,8 @@ pub enum WieEvent {
     /// API). The loop exits and `run_gui_windowed` returns the reason as an
     /// error, so the CLI exits non-zero instead of reporting success.
     GuestFailed(String),
+    /// Something about a process the guest started.
+    Child { pid: u32, event: ChildEvent },
     /// An input-script step that acts on the main host window itself.
     ScriptWindow(ScriptWindow),
     /// A macOS menu-bar item was clicked; the muda event carries the guest
@@ -81,6 +86,98 @@ pub enum WieEvent {
 }
 
 impl WieApp {
+    fn new(
+        handle: GuestHandle,
+        window_slots: ParentWindowSlots,
+        identity: crate::gui::identity::GuiIdentity,
+        desktop: DisplayMetrics,
+        scripted: bool,
+        #[cfg_attr(
+            not(target_os = "macos"),
+            expect(unused_variables, reason = "the menu bar is macOS's")
+        )]
+        proxy: winit::event_loop::EventLoopProxy<WieEvent>,
+    ) -> Self {
+        Self {
+            handle: Some(handle),
+            capture_stop: false,
+            windows: WindowRegistry::new(),
+            primary_hwnd: None,
+            window_slots,
+            last_windows_rev: None,
+            #[cfg(target_os = "macos")]
+            last_z_rev: None,
+            mouse_buttons: 0,
+            cursor_pos: (0.0, 0.0),
+            window_move: None,
+            cursor_target: None,
+            focused_window: None,
+            held_keys: Vec::new(),
+            scripted,
+            wheel_accum_x: 0.0,
+            wheel_accum_y: 0.0,
+            wheel_fine_x: 0.0,
+            wheel_fine_y: 0.0,
+            last_left_press: None,
+            last_raw_cursor: None,
+            modifiers: winit::keyboard::ModifiersState::default(),
+            #[cfg(target_os = "macos")]
+            menu_bar: crate::gui::menu_bar::MacMenuBar::new(proxy),
+            #[cfg(target_os = "macos")]
+            last_menu_items: Arc::new(Vec::new()),
+            #[cfg(target_os = "macos")]
+            menu_bar_installed: false,
+            owns_menu_bar: true,
+            identity,
+            host_interrupt_exit: false,
+            guest_failure: None,
+            quit_requested: false,
+            capture: None,
+            desktop,
+        }
+    }
+
+    /// Redraw the windows whose parked present is due; the next one's time.
+    fn rearm_parked_presents(&mut self) -> Option<Instant> {
+        // Re-arm parked presents. A frame whose present was `NotDrawn` and
+        // whose retry bound is spent stays parked (no follow-up wake for a
+        // single-publish flow); when its deadline passes, re-request the
+        // redraw. Bounded: at most one wakeup per retry cadence per parked
+        // window, and it stops the moment the frame draws.
+        let now = Instant::now();
+        let mut earliest_retry: Option<Instant> = None;
+        for rt in self.windows.values_mut() {
+            let Some(at) = rt.retry_at else {
+                continue;
+            };
+            if at <= now {
+                rt.retry_at = None;
+                rt.window.request_redraw();
+            } else {
+                earliest_retry = Some(earliest_retry.map_or(at, |e| e.min(at)));
+            }
+        }
+        earliest_retry
+    }
+
+    /// Nothing can refuse a quit, so nobody has to watch it.
+    fn hide_windows(&self) {
+        for rt in self.windows.values() {
+            rt.window.set_visible(false);
+        }
+    }
+
+    /// The process ended while one it started goes on.
+    fn end(&mut self) {
+        self.handle = None;
+        self.windows.clear();
+        self.primary_hwnd = None;
+        self.focused_window = None;
+        if let Ok(mut slots) = self.window_slots.lock() {
+            slots.clear();
+        }
+    }
+
     /// Win32 MK_* flags for mouse-message wParam: pressed buttons plus
     /// held Shift/Ctrl (Windows sends these to let apps interpret clicks).
     fn mouse_key_flags(&self) -> u16 {
@@ -88,7 +185,7 @@ impl WieApp {
         if self.modifiers.shift_key() {
             mk |= input::MK_SHIFT;
         }
-        if self.modifiers.control_key() {
+        if self.modifiers.control_key() || self.modifiers.super_key() {
             mk |= input::MK_CONTROL;
         }
         mk
@@ -109,18 +206,18 @@ impl WieApp {
     /// tree yields nothing (no visible window under the cursor). `sf` is the
     /// event window's device scale factor: winit reports PHYSICAL pixels, the
     /// guest hit-test expects LOGICAL 96-DPI client pixels.
-    fn mouse_target(&self, handle: &GuestHandle, event_hwnd: u64, sf: f64) -> (u64, u16, u16) {
+    fn mouse_target(&self, handle: &GuestHandle, event_hwnd: u64, sf: f64) -> (u64, i32, i32) {
         let (cx, cy) = self.cursor_pos;
         let (x, y) = (
             input::physical_to_logical(cx.max(0.0), sf) as i32,
             input::physical_to_logical(cy.max(0.0), sf) as i32,
         );
-        if let Some((hwnd, rx, ry)) = handle.capture_target(x, y) {
-            return (hwnd, rx as u16, ry as u16);
+        if let Some(target) = handle.capture_target(event_hwnd, x, y) {
+            return target;
         }
         handle.window_at_in(event_hwnd, x, y).map_or(
             (self.primary_hwnd.map_or(0, |h| h.as_u64()), 0, 0),
-            |(hwnd, rx, ry)| (hwnd, rx as u16, ry as u16),
+            |(hwnd, rx, ry)| (hwnd, rx as i32, ry as i32),
         )
     }
 
@@ -146,7 +243,7 @@ impl WieApp {
     /// the guest mutation (`WM_COMMAND`) always happens on this thread.
     #[cfg(target_os = "macos")]
     fn sync_menu_bar(&mut self) {
-        let Some(handle) = self.handle.as_ref() else {
+        let Some(handle) = self.handle.as_ref().filter(|_| self.owns_menu_bar) else {
             return;
         };
         let items = handle.window_menu_items();
@@ -194,7 +291,7 @@ impl WieApp {
             let Some(window) = self
                 .windows
                 .values()
-                .find(|rt| rt.hwnd.as_u64() == hwnd)
+                .find(|rt| rt.shown && rt.hwnd.as_u64() == hwnd)
                 .map(|rt| Arc::clone(&rt.window))
             else {
                 continue;
@@ -261,12 +358,15 @@ impl WieApp {
                 HostShow::Minimized => rt.window.set_minimized(true),
                 HostShow::Maximized => {
                     rt.window.set_minimized(false);
+                    // Not `set_maximized`: AppKit's zoom animation holds the
+                    // event loop for half a second.
+                    #[cfg(target_os = "macos")]
+                    fill_screen(&rt.window);
+                    #[cfg(not(target_os = "macos"))]
                     rt.window.set_maximized(true);
                 }
-                HostShow::Restored => {
-                    rt.window.set_minimized(false);
-                    rt.window.set_maximized(false);
-                }
+                // The rect to go back to follows as a geometry request.
+                HostShow::Restored => rt.window.set_minimized(false),
             }
         }
     }
@@ -461,6 +561,23 @@ impl WieApp {
         if self.windows.is_empty() {
             self.primary_hwnd = None;
         }
+        // Follow the guest's ShowWindow. A menu must come back without taking
+        // the focus, which `set_visible(true)` would.
+        let visible = handle.visible_top_levels();
+        let is_visible = |hwnd: u64| visible.iter().any(|(shown, ..)| *shown == hwnd);
+        for rt in self.windows.values_mut() {
+            let shown = is_visible(rt.hwnd.as_u64());
+            if shown == rt.shown {
+                continue;
+            }
+            rt.shown = shown;
+            if shown && !rt.frame.decorated && !rt.frame.resizable {
+                #[cfg(target_os = "macos")]
+                order_window_front(&rt.window);
+            } else {
+                rt.window.set_visible(shown);
+            }
+        }
         // A destroyed window's hwnd must not stay memoized as "the pointer is
         // over it": the next move would then skip the `WM_SETCURSOR` that tells
         // the guest to pick a cursor again.
@@ -477,10 +594,10 @@ impl WieApp {
             if self.windows.values().any(|rt| rt.hwnd.as_u64() == hwnd) {
                 continue;
             }
-            // Display a guest top-level window only once its first frame is
-            // published (e.g. DOOM Retro's splash/menu or SDL's input-catcher
+            // Display a guest top-level window only once it is visible and its
+            // first frame is published (e.g. DOOM Retro's splash/menu or SDL's input-catcher
             // helper window that never publishes).
-            if !handle.has_frame(hwnd) {
+            if !handle.has_frame(hwnd) || !is_visible(hwnd) {
                 continue;
             }
             let is_first = self.primary_hwnd.is_none();
@@ -512,7 +629,16 @@ impl WieApp {
             // A menu, dropdown or tooltip. Taking the focus from the window it
             // belongs to would make the guest close it again.
             let popup = !is_first && !frame.decorated && !fullscreen && !frame.resizable;
-            let attrs = window_attributes(&caption, width, height, frame).with_active(!popup);
+            let translucent = handle.is_translucent(hwnd);
+            let mut attrs = window_attributes(&caption, width, height, frame)
+                .with_active(!popup)
+                .with_transparent(translucent);
+            // Such a guest draws the shadow itself.
+            #[cfg(target_os = "macos")]
+            if translucent {
+                use winit::platform::macos::WindowAttributesExtMacOS;
+                attrs = attrs.with_has_shadow(false);
+            }
             let Ok(window) = event_loop.create_window(attrs) else {
                 tracing::error!(target: "wiegui", "create_window failed for a guest top-level");
                 continue;
@@ -571,12 +697,11 @@ impl WieApp {
             let window_runtime = WindowRuntime {
                 hwnd: Hwnd::from(hwnd),
                 window: window.clone(),
-                surface: PresentBackend::init(&window),
+                surface: PresentBackend::init(&window, translucent),
                 last_presented: None,
-                pending_size: None,
-                last_resize: None,
                 last_sent_size: None,
                 scale_factor,
+                shown: true,
                 retried_once: false,
                 retry_at: None,
                 occluded_retries: 0,
@@ -605,14 +730,6 @@ impl WieApp {
         }
     }
 }
-
-/// Debounce window for resize: how long without a `Resized` event before we
-/// consider the drag settled and post the final `WM_SIZE` to the guest.
-///
-/// 50 ms: short enough that release→crisp-frame feels instant (the guest
-/// repaint is the dominant cost, ~55 ms at 886×776), long enough to absorb
-/// macOS's trailing `Resized` events so the guest reallocates its DIB once.
-const RESIZE_SETTLE_MS: u64 = 50;
 
 /// How often a parked (budget-exhausted, `NotDrawn`) frame is re-armed for a
 /// present. A single-wake flow (the status-bar toggle publishes exactly one
@@ -659,21 +776,18 @@ fn cursor_icon(idc: u32) -> CursorIcon {
     }
 }
 
-/// Accumulate a wheel delta and return the whole 120-unit notches to emit,
-/// leaving the fraction in `accumulator` for the next event.
+/// Accumulate a wheel delta and return the whole `unit`s to emit, leaving the
+/// fraction in `accumulator` for the next event.
 ///
 /// macOS trackpads deliver pixel deltas far below one notch per event
-/// (10–60 px), and the guest EDIT/LISTBOX wheel handlers truncate
-/// `delta / WHEEL_DELTA` — without accumulation every trackpad flick would
-/// scroll zero lines. This mirrors what a real Windows input driver does
-/// before posting `WM_MOUSEWHEEL`; a physical wheel (LineDelta ±1 → ±120)
-/// emits exactly one notch per event, unchanged.
+/// (10–60 px). DirectInput and RawInput report whole notches; the wheel
+/// messages carry the fine delta, as from a Windows precision touchpad.
 #[must_use]
-fn wheel_notches(accumulator: &mut f32, delta: f32) -> i32 {
+fn wheel_steps(accumulator: &mut f32, delta: f32, unit: f32) -> i32 {
     *accumulator += delta;
-    let notches = (*accumulator / WHEEL_DELTA) as i32;
-    *accumulator -= notches as f32 * WHEEL_DELTA;
-    notches
+    let steps = (*accumulator / unit) as i32;
+    *accumulator -= steps as f32 * unit;
+    steps
 }
 
 /// Stack size for the guest thread (`thread::Builder::stack_size`). A GUI
@@ -689,6 +803,8 @@ struct WindowRuntime {
     /// Guest HWND this window mirrors.
     hwnd: Hwnd,
     window: Arc<Window>,
+    /// Whether the window is on screen, as the guest last asked.
+    shown: bool,
     /// The Core Animation present backend, created at window construction.
     surface: Option<PresentBackend>,
     /// Publish generation + window size of the last frame actually presented.
@@ -697,16 +813,10 @@ struct WindowRuntime {
     /// possible without pinning a frame buffer; the presented buffer itself is
     /// recycled into the spare pool right after the present.
     last_presented: Option<(u64, u32, u32)>,
-    /// Latest window size from winit during a resize drag.
-    pending_size: Option<(u32, u32)>,
-    /// When the last `Resized` event arrived (None = not resizing).
-    last_resize: Option<Instant>,
     /// The size most recently posted to the guest as WM_SIZE.  Used to skip
-    /// duplicate settles (macOS fires trailing `Resized` events after the
-    /// drag, each would otherwise re-trigger the guest's expensive DIB
-    /// recreation at the same size — and the guest thread being busy with
-    /// that recreation delays close/quit handling).  Guest sizes are
-    /// LOGICAL 96-DPI pixels.
+    /// repeats (macOS fires trailing `Resized` events after a drag, and each
+    /// would re-trigger the guest's expensive DIB recreation at the same
+    /// size). Guest sizes are LOGICAL 96-DPI pixels.
     last_sent_size: Option<Dimension>,
     /// The window's device scale factor (physical pixels per logical
     /// 96-DPI pixel), read at creation and refreshed on
@@ -906,10 +1016,6 @@ struct WieApp {
     /// per-window (keyboard, focus, and the mouse hit-test fallback — L2's
     /// input-routing lane) target it.
     primary_hwnd: Option<Hwnd>,
-    /// Wake-coalescing flag, shared with the guest-thread wake callback.
-    /// Set on every publish; the first `Frame` event after a publish group
-    /// swaps it and requests a redraw, duplicates skip.
-    pending_frame: Arc<std::sync::atomic::AtomicBool>,
     /// Per-top-level parent slots for the native dialog bridges (see
     /// [`ParentWindowSlots`]); filled at window creation, drained on destroy.
     window_slots: ParentWindowSlots,
@@ -941,12 +1047,18 @@ struct WieApp {
     /// and focus gain restores the guest's wish (see
     /// [`WieApp::sync_cursor_visibility`]).
     focused_window: Option<WindowId>,
+    /// Virtual keys the user holds down, to release them when focus goes away.
+    held_keys: Vec<u16>,
+    /// An input script drives this run: the user's own mouse, keyboard and app
+    /// switches do not reach the guest, so they cannot disturb it.
+    scripted: bool,
     /// Residual wheel deltas (x, y) not yet emitted as a whole 120-unit
-    /// notch — macOS trackpads deliver sub-notch pixel deltas per event,
-    /// and the guest wheel handlers truncate partial deltas to zero (see
-    /// [`wheel_notches`]).
+    /// notch (see [`wheel_steps`]).
     wheel_accum_x: f32,
     wheel_accum_y: f32,
+    /// The same for the fine delta of the wheel messages.
+    wheel_fine_x: f32,
+    wheel_fine_y: f32,
     /// The last left-button press (time, position, target window), for
     /// double-click detection — a second press on the same window within the
     /// time window and slop rectangle posts WM_LBUTTONDBLCLK instead of
@@ -971,6 +1083,8 @@ struct WieApp {
     /// item (Cmd+Q) lives there and must not depend on the guest having menus.
     #[cfg(target_os = "macos")]
     menu_bar_installed: bool,
+    /// Whether the menu bar shows this process's menus (see [`processes`]).
+    owns_menu_bar: bool,
     /// The executable's own identity (name from its version resource, icon
     /// from its `RT_GROUP_ICON`). The main window's title is prefixed with
     /// the name; the Dock tile is set from the icon in `run_gui_windowed`.
@@ -1020,93 +1134,28 @@ impl ApplicationHandler<WieEvent> for WieApp {
 
     fn window_event(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        _event_loop: &ActiveEventLoop,
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        self.dispatch_window_event(event_loop, window_id, event);
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // Debounced resize, per window: when no Resized event arrived for the
-        // settle window, the drag has ended — post the final WM_SIZE (and a
-        // WM_PAINT so the guest reallocates its DIB exactly once, at the
-        // final size). Each window settles independently (a dialog can be
-        // settling while the main window idles).
-        let mut any_settled = false;
-        for rt in self.windows.values_mut() {
-            let Some(start) = rt.last_resize else {
-                continue;
-            };
-            if start.elapsed() < Duration::from_millis(RESIZE_SETTLE_MS) {
-                continue;
-            }
-            rt.last_resize = None;
-            any_settled = true;
-            let Some((w, h)) = rt.pending_size.take() else {
-                continue;
-            };
-            // The guest DIB is LOGICAL 96-DPI: post the PHYSICAL inner
-            // size divided by the device scale factor (one conversion point).
-            let size = input::physical_size_to_dimension(w, h, rt.scale_factor);
-            tracing::debug!(
-                "settle: pending={}x{} guest={}x{} last_sent={:?}",
-                w,
-                h,
-                size.width,
-                size.height,
-                rt.last_sent_size
-            );
-            // Skip if the size hasn't changed since the last posted
-            // WM_SIZE — macOS fires trailing Resized events after the
-            // drag, and re-posting the same size would re-trigger the
-            // guest's expensive DIB recreation (which also delays
-            // close/quit handling).
-            if rt.last_sent_size != Some(size) {
-                let hwnd = rt.hwnd;
-                if let Some(handle) = self.handle.as_ref() {
-                    // Update the guest-visible record now — together with
-                    // the WM_SIZE post — so GetClientRect matches the size
-                    // the guest is about to recreate its DIB at.
-                    handle.resize_window(hwnd, size);
-                    let lparam = input::size_to_wm_size_lparam(size);
-                    handle.post_message(
-                        hwnd.as_u64(),
-                        input::WM_SIZE,
-                        HOST_GEOMETRY_WPARAM,
-                        lparam,
-                    );
-                    handle.post_message(hwnd.as_u64(), input::WM_PAINT, 0, 0);
-                    tracing::debug!("resize settled: WM_SIZE {}x{}", size.width, size.height);
+        if self.scripted {
+            match event {
+                WindowEvent::Focused(false)
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::CursorLeft { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::KeyboardInput { .. } => return,
+                // Focus moved between two guest windows.
+                WindowEvent::Focused(true) => {
+                    if let Some(old) = self.focused_window.filter(|old| *old != window_id) {
+                        self.dispatch_window_event(old, WindowEvent::Focused(false));
+                    }
                 }
-                rt.last_sent_size = Some(size);
+                _ => {}
             }
         }
-        if any_settled {
-            event_loop.set_control_flow(ControlFlow::Wait);
-        }
-
-        // Re-arm parked presents. A frame whose present was `NotDrawn` and
-        // whose retry bound is spent stays parked (no follow-up wake for a
-        // single-publish flow); when its deadline passes, re-request the
-        // redraw. Bounded: at most one wakeup per retry cadence per parked
-        // window, and it stops the moment the frame draws.
-        let now = Instant::now();
-        let mut earliest_retry: Option<Instant> = None;
-        for rt in self.windows.values_mut() {
-            let Some(at) = rt.retry_at else {
-                continue;
-            };
-            if at <= now {
-                rt.retry_at = None;
-                rt.window.request_redraw();
-            } else {
-                earliest_retry = Some(earliest_retry.map_or(at, |e| e.min(at)));
-            }
-        }
-        if let Some(at) = earliest_retry {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(at));
-        }
+        self.dispatch_window_event(window_id, event);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WieEvent) {
@@ -1149,9 +1198,6 @@ impl ApplicationHandler<WieEvent> for WieApp {
                 // coalesces it; each window's RedrawRequested additionally
                 // skips via the per-window ptr_eq compare, so a genuinely
                 // unchanged frame does no GPU work.
-                let _ = self
-                    .pending_frame
-                    .swap(false, std::sync::atomic::Ordering::SeqCst);
                 for rt in self.windows.values_mut() {
                     // A publish wake means a genuinely new frame is in the
                     // slot: the next present starts with a fresh immediate
@@ -1219,6 +1265,7 @@ impl ApplicationHandler<WieEvent> for WieApp {
                 if menu_event.id().0 == menu_bar::QUIT_MENU_ID {
                     tracing::info!(target: "wiegui", "Quit (Cmd+Q): stopping the session");
                     self.quit_requested = true;
+                    self.hide_windows();
                     if let Some(handle) = self.handle.as_ref() {
                         handle.request_host_stop();
                     }
@@ -1243,6 +1290,8 @@ impl ApplicationHandler<WieEvent> for WieApp {
             WieEvent::GuestExited { code: _ } => {
                 event_loop.exit();
             }
+            // `GuestApps` keeps these.
+            WieEvent::Child { .. } => {}
             WieEvent::HostInterrupt => {
                 // The guest thread already printed the profile report; record
                 // WHY the loop ended so `run_gui_windowed` exits 130 — unless
@@ -1332,6 +1381,72 @@ fn hide_menu_bar_for_fullscreen() {
 #[cfg(not(target_os = "macos"))]
 fn hide_menu_bar_for_fullscreen() {}
 
+/// Give a guest process the native side of the host: the wake-up of the event
+/// loop, and the panels and alerts that are macOS's own.
+fn connect_host(
+    handle: &GuestHandle,
+    wake: wie_runtime::host::WakeCallback,
+    window_slots: &ParentWindowSlots,
+) {
+    handle.set_wake(wake);
+    // Native print operations: EndDoc hands the completed
+    // pages to a real NSPrintOperation (printer / "Save as
+    // PDF") instead of writing the WIE_PRINT_TO BMP oracle.
+    // The guest thread blocks until the operation finishes;
+    // its success flag is the EndDoc return value. The
+    // operation shows the system print panel, which is where
+    // the user picks the destination and its options.
+    #[cfg(target_os = "macos")]
+    crate::gui::print::register_native_print_job_bridge(handle);
+
+    // The open/save panels (`GetOpenFileNameA/W`,
+    // `GetSaveFileNameA/W`) are real macOS
+    // NSOpenPanel/NSSavePanel dialogs rather than Wine's
+    // in-guest Explorer windows: the `comdlg32` handlers
+    // park the guest on this bridge, which blocks until
+    // the panel is dismissed, and the handler's re-entry
+    // writes the pick into the guest's `OPENFILENAME`.
+    crate::gui::file_dialog::register_native_file_dialog_bridge(handle, Arc::clone(window_slots));
+
+    // Register the native-alert MessageBox bridge. The
+    // MessageBoxA/W handlers never call this directly:
+    // they return MessageBoxBridgeRequested, the runtime
+    // drops the shared state lock, and THIS callback runs
+    // on the guest thread, which blocks until the user
+    // clicks — MessageBox semantics — while the alert
+    // itself runs modal on the main thread. It is our own
+    // NSAlert and not `rfd`'s dialog: `rfd`'s message
+    // dialog is the only code in the tree that reaches
+    // `CFUserNotificationDisplayAlert`, and it reaches it
+    // whenever it has no parent, which is what a window
+    // being torn down looks like (see the closure).
+    #[cfg(target_os = "macos")]
+    handle.set_message_box_bridge(Box::new(move |caption, text, mb_type| {
+        tracing::info!(
+            target: "wiegui",
+            "MessageBox: {caption}: {text} (type 0x{mb_type:x})"
+        );
+        // Always our own NSAlert, never `rfd`, because
+        // `rfd::MessageDialog::show` takes the legacy
+        // `CFUserNotificationDisplayAlert` path whenever
+        // it has no parent — and "no parent" is decided
+        // from the raw window handle, which fails to
+        // resolve exactly when the owning window is
+        // going away. A guest that closes with an
+        // unsaved document asks its question at that
+        // moment, so the parented call landed on the
+        // legacy path anyway and printed
+        // "CFUserNotificationDisplayAlert: called from
+        // main application thread, will block waiting
+        // for a response" on the way out. `runModal`
+        // on a bare NSAlert is app-modal like the
+        // Win32 call and never touches that API.
+        show_ns_alert(caption, text, mb_type)
+    }));
+    #[cfg(target_os = "macos")]
+    handle.set_task_dialog_bridge(Box::new(native_dialog::show_task_dialog));
+}
+
 pub fn run_gui_windowed(
     path: &std::path::Path,
     input_script: Option<std::path::PathBuf>,
@@ -1402,11 +1517,6 @@ pub fn run_gui_windowed(
         .display_metrics
         .unwrap_or(DisplayMetrics::DEFAULT);
     let proxy = event_loop.create_proxy();
-    // Wake-coalescing flag, shared between the guest-thread wake callback
-    // and the host event loop. Cloned for the guest thread; the original moves
-    // into `WieApp`.
-    let pending_frame = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let pending_frame_guest = pending_frame.clone();
     // Per-top-level parent slots for the native dialog bridges: the bridges
     // (registered on the guest thread BEFORE any window exists) read the
     // focused/primary window's slot to parent their rfd dialogs; `WieApp`
@@ -1417,6 +1527,25 @@ pub fn run_gui_windowed(
     // panel bridges (registered there, before any window exists) read the
     // focused window's slot to parent their panel.
     let window_slots_guest = Arc::clone(&window_slots);
+
+    let child_proxy = proxy.clone();
+    wie_runtime::host::on_child_process(Box::new(move |pid, started| {
+        let event = match started {
+            Some((handle, path)) => {
+                let slots = ParentWindowSlots::default();
+                let wake_proxy = child_proxy.clone();
+                let wake = Arc::new(move || {
+                    let published_at = Instant::now();
+                    let event = ChildEvent::Frame { published_at };
+                    drop(wake_proxy.send_event(WieEvent::Child { pid, event }));
+                });
+                connect_host(&handle, wake, &slots);
+                ChildEvent::Started(Box::new(handle), path, slots)
+            }
+            None => ChildEvent::Ended,
+        };
+        drop(child_proxy.send_event(WieEvent::Child { pid, event }));
+    }));
 
     let handle_rx = {
         let (tx, rx) = mpsc::channel::<GuestHandle>();
@@ -1450,88 +1579,20 @@ pub fn run_gui_windowed(
                         // stops + joins the thread at teardown.
                         let _capture_streamer = {
                             let capture_proxy = proxy.clone();
-                            let capture_pending = pending_frame_guest.clone();
                             handle.enable_capture_stream(Box::new(move || {
-                                capture_pending.store(true, std::sync::atomic::Ordering::SeqCst);
                                 drop(capture_proxy.send_event(WieEvent::Frame {
                                     published_at: Instant::now(),
                                 }));
                             }))
                         };
 
-                        // Register wake callback.
-                        {
-                            let proxy = proxy.clone();
-                            let pending = pending_frame_guest.clone();
-                            handle.set_wake(std::sync::Arc::new(move || {
-                                // Mark the pending frame BEFORE sending so
-                                // the first Frame event always does the work.
-                                pending.store(true, std::sync::atomic::Ordering::SeqCst);
-                                drop(proxy.send_event(WieEvent::Frame {
-                                    published_at: Instant::now(),
-                                }));
+                        let wake_proxy = proxy.clone();
+                        let wake = std::sync::Arc::new(move || {
+                            drop(wake_proxy.send_event(WieEvent::Frame {
+                                published_at: Instant::now(),
                             }));
-                        }
-
-                        // Native print operations: EndDoc hands the completed
-                        // pages to a real NSPrintOperation (printer / "Save as
-                        // PDF") instead of writing the WIE_PRINT_TO BMP oracle.
-                        // The guest thread blocks until the operation finishes;
-                        // its success flag is the EndDoc return value. The
-                        // operation shows the system print panel, which is where
-                        // the user picks the destination and its options.
-                        #[cfg(target_os = "macos")]
-                        crate::gui::print::register_native_print_job_bridge(&handle);
-
-                        // The open/save panels (`GetOpenFileNameA/W`,
-                        // `GetSaveFileNameA/W`) are real macOS
-                        // NSOpenPanel/NSSavePanel dialogs rather than Wine's
-                        // in-guest Explorer windows: the `comdlg32` handlers
-                        // park the guest on this bridge, which blocks until
-                        // the panel is dismissed, and the handler's re-entry
-                        // writes the pick into the guest's `OPENFILENAME`.
-                        crate::gui::file_dialog::register_native_file_dialog_bridge(
-                            &handle,
-                            Arc::clone(&window_slots_guest),
-                        );
-
-                        // Register the native-alert MessageBox bridge. The
-                        // MessageBoxA/W handlers never call this directly:
-                        // they return MessageBoxBridgeRequested, the runtime
-                        // drops the shared state lock, and THIS callback runs
-                        // on the guest thread, which blocks until the user
-                        // clicks — MessageBox semantics — while the alert
-                        // itself runs modal on the main thread. It is our own
-                        // NSAlert and not `rfd`'s dialog: `rfd`'s message
-                        // dialog is the only code in the tree that reaches
-                        // `CFUserNotificationDisplayAlert`, and it reaches it
-                        // whenever it has no parent, which is what a window
-                        // being torn down looks like (see the closure).
-                        #[cfg(target_os = "macos")]
-                        handle.set_message_box_bridge(Box::new(move |caption, text, mb_type| {
-                            tracing::info!(
-                                target: "wiegui",
-                                "MessageBox: {caption}: {text} (type 0x{mb_type:x})"
-                            );
-                            // Always our own NSAlert, never `rfd`, because
-                            // `rfd::MessageDialog::show` takes the legacy
-                            // `CFUserNotificationDisplayAlert` path whenever
-                            // it has no parent — and "no parent" is decided
-                            // from the raw window handle, which fails to
-                            // resolve exactly when the owning window is
-                            // going away. A guest that closes with an
-                            // unsaved document asks its question at that
-                            // moment, so the parented call landed on the
-                            // legacy path anyway and printed
-                            // "CFUserNotificationDisplayAlert: called from
-                            // main application thread, will block waiting
-                            // for a response" on the way out. `runModal`
-                            // on a bare NSAlert is app-modal like the
-                            // Win32 call and never touches that API.
-                            show_ns_alert(caption, text, mb_type)
-                        }));
-                        #[cfg(target_os = "macos")]
-                        handle.set_task_dialog_bridge(Box::new(native_dialog::show_task_dialog));
+                        });
+                        connect_host(&handle, wake, &window_slots_guest);
 
                         drop(tx.send(handle));
 
@@ -1583,47 +1644,27 @@ pub fn run_gui_windowed(
 
     let handle = handle_rx.recv().context("recv handle")?;
 
+    let front: FrontHandle = Arc::new(Mutex::new(handle.clone()));
+
     // Scripted input driver: posts WM_KEYDOWN/WM_CHAR/WM_COMMAND to the guest
     // on its own schedule once the guest window exists.
+    let scripted = script_steps.is_some();
     if let Some(steps) = script_steps {
-        crate::gui::input_script::spawn(handle.clone(), proxy.clone(), steps)?;
+        crate::gui::input_script::spawn(Arc::clone(&front), proxy.clone(), steps)?;
     }
 
     // Windows are created lazily when frames arrive (in user_event):
     // reconciliation creates a winit window per guest top-level.
-    let mut app = WieApp {
-        handle: Some(handle),
-        capture_stop: false,
-        windows: WindowRegistry::new(),
-        primary_hwnd: None,
-        pending_frame,
+    let mut root = WieApp::new(
+        handle,
         window_slots,
-        last_windows_rev: None,
-        #[cfg(target_os = "macos")]
-        last_z_rev: None,
-        mouse_buttons: 0,
-        cursor_pos: (0.0, 0.0),
-        window_move: None,
-        cursor_target: None,
-        focused_window: None,
-        wheel_accum_x: 0.0,
-        wheel_accum_y: 0.0,
-        last_left_press: None,
-        last_raw_cursor: None,
-        modifiers: winit::keyboard::ModifiersState::default(),
-        #[cfg(target_os = "macos")]
-        menu_bar: crate::gui::menu_bar::MacMenuBar::new(proxy.clone()),
-        #[cfg(target_os = "macos")]
-        last_menu_items: Arc::new(Vec::new()),
-        #[cfg(target_os = "macos")]
-        menu_bar_installed: false,
         identity,
-        host_interrupt_exit: false,
-        guest_failure: None,
-        quit_requested: false,
-        capture,
         desktop,
-    };
+        scripted,
+        proxy.clone(),
+    );
+    root.capture = capture;
+    let mut app = GuestApps::new(root, front, proxy);
 
     event_loop
         .run_app(&mut app)
@@ -1635,10 +1676,10 @@ pub fn run_gui_windowed(
     // printed the report; the atexit terminal hook (installed with the signal
     // hooks) re-runs the idempotent restore, so no drop-guard teardown is
     // skipped on the GUI path.
-    if app.host_interrupt_exit {
+    if app.root.host_interrupt_exit {
         std::process::exit(130);
     }
-    if let Some(reason) = app.guest_failure {
+    if let Some(reason) = app.root.guest_failure {
         anyhow::bail!(reason);
     }
     Ok(())
@@ -1650,9 +1691,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        OCCLUDED_RETRY_MAX, OCCLUDED_RETRY_MS, PARKED_RETRY_MS,
-        native_dialog::map_message_box_buttons, retry_delay, should_rebuild_menu_bar,
-        wheel_notches, window_attributes,
+        OCCLUDED_RETRY_MAX, OCCLUDED_RETRY_MS, PARKED_RETRY_MS, WHEEL_DELTA,
+        native_dialog::map_message_box_buttons, retry_delay, should_rebuild_menu_bar, wheel_steps,
+        window_attributes,
     };
 
     /// The first sync must install the bar **even with no guest menu**: the host's
@@ -1689,9 +1730,9 @@ mod tests {
     #[test]
     fn wheel_notches_full_notch_emits_immediately() {
         let mut accum = 0.0_f32;
-        assert_eq!(wheel_notches(&mut accum, 120.0), 1);
+        assert_eq!(wheel_steps(&mut accum, 120.0, WHEEL_DELTA), 1);
         assert_eq!(accum, 0.0);
-        assert_eq!(wheel_notches(&mut accum, -120.0), -1);
+        assert_eq!(wheel_steps(&mut accum, -120.0, WHEEL_DELTA), -1);
         assert_eq!(accum, 0.0);
     }
 
@@ -1700,11 +1741,11 @@ mod tests {
     #[test]
     fn wheel_notches_accumulates_trackpad_flicks() {
         let mut accum = 0.0_f32;
-        assert_eq!(wheel_notches(&mut accum, 40.0), 0);
+        assert_eq!(wheel_steps(&mut accum, 40.0, WHEEL_DELTA), 0);
         assert_eq!(accum, 40.0);
-        assert_eq!(wheel_notches(&mut accum, 40.0), 0);
+        assert_eq!(wheel_steps(&mut accum, 40.0, WHEEL_DELTA), 0);
         assert_eq!(accum, 80.0);
-        assert_eq!(wheel_notches(&mut accum, 40.0), 1);
+        assert_eq!(wheel_steps(&mut accum, 40.0, WHEEL_DELTA), 1);
         assert_eq!(accum, 0.0);
     }
 
@@ -1712,9 +1753,9 @@ mod tests {
     #[test]
     fn wheel_notches_accumulates_downward_flicks() {
         let mut accum = 0.0_f32;
-        assert_eq!(wheel_notches(&mut accum, -60.0), 0);
+        assert_eq!(wheel_steps(&mut accum, -60.0, WHEEL_DELTA), 0);
         assert_eq!(accum, -60.0);
-        assert_eq!(wheel_notches(&mut accum, -60.0), -1);
+        assert_eq!(wheel_steps(&mut accum, -60.0, WHEEL_DELTA), -1);
         assert_eq!(accum, 0.0);
     }
 
@@ -1723,9 +1764,9 @@ mod tests {
     #[test]
     fn wheel_notches_emits_whole_notches_keeps_remainder() {
         let mut accum = 0.0_f32;
-        assert_eq!(wheel_notches(&mut accum, 250.0), 2);
+        assert_eq!(wheel_steps(&mut accum, 250.0, WHEEL_DELTA), 2);
         assert_eq!(accum, 10.0);
-        assert_eq!(wheel_notches(&mut accum, 110.0), 1);
+        assert_eq!(wheel_steps(&mut accum, 110.0, WHEEL_DELTA), 1);
         assert_eq!(accum, 0.0);
     }
 

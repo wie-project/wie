@@ -630,8 +630,8 @@ fn handle_vk_create_instance(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         API_VERSION
     } else {
         // `VkApplicationInfo`: … applicationVersion(24) pEngineName(32)
-        // engineVersion(40) apiVersion(48).
-        match u32_at(ctx.engine, application_info, 48)? {
+        // engineVersion(40) apiVersion(44).
+        match u32_at(ctx.engine, application_info, 44)? {
             0 => API_VERSION,
             requested if requested > API_VERSION => {
                 tracing::warn!(
@@ -796,6 +796,9 @@ fn handle_vk_enumerate_device_layer_properties(
 // ── Physical device ────────────────────────────────────────────────────────
 
 /// Handles `vulkan-1.dll!vkEnumeratePhysicalDevices`.
+///
+/// No device by default: the implementation does not run a real program yet, and
+/// one that finds none uses Direct3D or OpenGL instead. `WIE_VULKAN=1` offers it.
 fn handle_vk_enumerate_physical_devices(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -808,6 +811,10 @@ fn handle_vk_enumerate_physical_devices(
     let physical = record.physical_device;
     if count_va == 0 {
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
+    }
+    if std::env::var_os("WIE_VULKAN").is_none_or(|value| value != "1") {
+        write_u32(ctx.engine, count_va, 0)?;
+        return finish_success(ctx);
     }
     if devices_va == 0 {
         write_u32(ctx.engine, count_va, 1)?;
@@ -906,42 +913,40 @@ fn handle_vk_get_physical_device_format_properties(
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
     }
     // `VkFormatProperties`: linearTiling, optimalTiling, buffer features.
-    let flags = format_features(format);
-    for field in 0..3_u64 {
-        write_u32(ctx.engine, offset_of(out, field.saturating_mul(4)), flags)?;
+    let (images, buffers) = format_features(format);
+    for (field, flags) in [(0, images), (4, images), (8, buffers)] {
+        write_u32(ctx.engine, offset_of(out, field), flags)?;
     }
     finish_success(ctx)
 }
 
-/// The `VkFormatFeatureFlags` this host reports for `format`.
-///
-/// Only the formats [`memory::pixel_format`] can back are non-zero: sampled,
-/// storage, colour attachment, and both blit directions.
-fn format_features(format: u32) -> u32 {
-    /// `VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT`.
-    const SAMPLED_IMAGE: u32 = 0x0000_0001;
-    /// `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT`.
-    const STORAGE_IMAGE: u32 = 0x0000_0002;
-    /// `VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT`.
-    const STORAGE_IMAGE_ATOMIC: u32 = 0x0000_0004;
-    /// `VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT`.
-    const COLOR_ATTACHMENT: u32 = 0x0000_0080;
-    /// `VK_FORMAT_FEATURE_BLIT_SRC_BIT`.
-    const BLIT_SRC: u32 = 0x0000_0100;
-    /// `VK_FORMAT_FEATURE_BLIT_DST_BIT`.
-    const BLIT_DST: u32 = 0x0000_0200;
-    /// `VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT`.
-    const FILTER_LINEAR: u32 = 0x0000_1000;
-    if memory::pixel_format(format).is_some() {
-        SAMPLED_IMAGE
-            | STORAGE_IMAGE
-            | STORAGE_IMAGE_ATOMIC
-            | COLOR_ATTACHMENT
-            | BLIT_SRC
-            | BLIT_DST
-            | FILTER_LINEAR
+/// The `VkFormatFeatureFlags` this host reports for `format`, for images and
+/// for buffers. A format [`memory::pixel_format`] cannot back has none.
+fn format_features(format: u32) -> (u32, u32) {
+    // `VkFormatFeatureFlagBits` (vulkan_core.h).
+    const SAMPLED_IMAGE: u32 = 0x1;
+    const STORAGE_IMAGE: u32 = 0x2;
+    const STORAGE_IMAGE_ATOMIC: u32 = 0x4;
+    const VERTEX_BUFFER: u32 = 0x40;
+    const COLOR_ATTACHMENT: u32 = 0x80;
+    const COLOR_ATTACHMENT_BLEND: u32 = 0x100;
+    const DEPTH_STENCIL_ATTACHMENT: u32 = 0x200;
+    const BLIT_SRC: u32 = 0x400;
+    const BLIT_DST: u32 = 0x800;
+    const FILTER_LINEAR: u32 = 0x1000;
+    const TRANSFER: u32 = 0x4000 | 0x8000;
+    let Some(tag) = memory::pixel_format(format) else {
+        return (0, 0);
+    };
+    let any = SAMPLED_IMAGE | BLIT_SRC | TRANSFER;
+    if tag.is_depth_stencil() {
+        (any | DEPTH_STENCIL_ATTACHMENT, 0)
+    } else if tag.is_compressed() {
+        (any | FILTER_LINEAR, 0)
     } else {
-        0
+        let drawn = COLOR_ATTACHMENT | COLOR_ATTACHMENT_BLEND | BLIT_DST | FILTER_LINEAR;
+        let written = STORAGE_IMAGE | STORAGE_IMAGE_ATOMIC;
+        (any | drawn | written, VERTEX_BUFFER)
     }
 }
 
@@ -1088,7 +1093,7 @@ fn handle_vk_get_physical_device_sparse_image_format_properties(
 fn handle_vk_create_device(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let physical = arg(ctx.engine, 0)?;
     let create_info = arg(ctx.engine, 1)?;
-    let device_out = arg(ctx.engine, 4)?;
+    let device_out = arg(ctx.engine, 3)?;
     if create_info == 0 || device_out == 0 {
         return finish_result(ctx, VK_ERROR_INITIALIZATION_FAILED);
     }

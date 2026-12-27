@@ -188,7 +188,7 @@ pub struct RuntimeMemoryLayout {
     pub guest_file_data: LayoutRegion,
     /// Heap control block (bump + freelist heads).
     pub guest_heap_ctrl: LayoutRegion,
-    /// Data-backed stubs (metrics, colors, cwd) + planted dialog stub bodies.
+    /// Data-backed stubs (metrics, colors) + planted dialog stub bodies.
     pub guest_stub_data: LayoutRegion,
     /// Host-refreshed clock table (6 × u64).
     pub clock_table: LayoutRegion,
@@ -265,11 +265,12 @@ impl RuntimeMemoryLayout {
         let process_heap = LayoutRegion {
             name: "process_heap",
             kind: RegionKind::Heap,
-            base: 0x0000_0001_6000_0000,
-            // 512 MiB: 16 MiB exhausted while 7za scanned ~60k-file trees (malloc→0
-            // → CRT `_CxxThrowException` → Int3). mmap is demand-zero; RSS grows on use.
-            // Override with `WIE_PROCESS_HEAP_MB`. Room before shadow at base+1GiB.
-            size: 0x2000_0000,
+            base: 0x0000_0004_0000_0000,
+            // 4 GiB, up to the shadow: Windows' own heap has no cap, and programs
+            // do not survive a full one (the Godot editor fills 512 MiB while it
+            // loads). mmap is demand-zero and pages enter the VM on use, so the
+            // size costs address space only. Override with `WIE_PROCESS_HEAP_MB`.
+            size: 0x1_0000_0000,
             perms: RwxPerms::READ_WRITE,
         };
         // 16-byte stride inside the fake-API window; code pages stay RWX.
@@ -367,7 +368,7 @@ impl RuntimeMemoryLayout {
                 size: 0x1000,
                 perms: RwxPerms::READ_WRITE,
             },
-            // Metrics[256×u32] + colors[32×u32] + cwd wide blob + planted dialog
+            // Metrics[256×u32] + colors[32×u32] + planted dialog
             // stub bodies (executable, hence RWX like the code regions above).
             guest_stub_data: LayoutRegion {
                 name: "guest_stub_data",
@@ -479,14 +480,18 @@ impl RuntimeMemoryLayout {
         self.env_data.base + slot.offset
     }
 
-    /// The shadow heap region (same size as the heap, at base + delta).
+    /// The shadow heap region (the heap's first 512 MiB, at base + delta).
     #[must_use]
     pub const fn process_heap_shadow(&self) -> LayoutRegion {
         LayoutRegion {
             name: "process_heap_shadow",
             kind: RegionKind::Heap,
             base: self.process_heap_shadow_base(),
-            size: self.process_heap.size,
+            size: if self.process_heap.size < 0x2000_0000 {
+                self.process_heap.size
+            } else {
+                0x2000_0000
+            },
             perms: self.process_heap.perms,
         }
     }
@@ -605,8 +610,8 @@ impl RuntimeMemoryLayout {
             if !trimmed.is_empty() {
                 match trimmed.parse::<u64>() {
                     Ok(mb) if mb > 0 => {
-                        // Cap at 16 GiB — enough for heavy tools, avoids absurd maps.
-                        let mb = mb.min(16 * 1024);
+                        // The shadow heap starts 4 GiB above the heap's base.
+                        let mb = mb.min(4 * 1024);
                         let bytes = usize::try_from(mb.saturating_mul(1024 * 1024))
                             .unwrap_or(self.process_heap.size);
                         // Keep at least 1 MiB so freelist math stays sane.
@@ -790,6 +795,14 @@ pub(crate) fn default_winapi_state(
         .iter()
         .map(|&(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
+    environment.push((
+        "NUMBER_OF_PROCESSORS".to_owned(),
+        wie_winapi::port::processor_count().to_string(),
+    ));
+    let computer = wie_winapi::port::computer_name();
+    // Whoever logs on to a workgroup computer has it for a domain.
+    environment.push(("USERDOMAIN".to_owned(), computer.clone()));
+    environment.push(("COMPUTERNAME".to_owned(), computer));
     environment.push((directinput_var.to_string(), directinput_value.to_string()));
     apply_host_guest_env_overrides(&mut environment);
 
@@ -931,7 +944,7 @@ pub(crate) fn build_default_environment_strings_w() -> Result<Vec<u8>> {
     // writers stay in sync.
     let directinput_entry = format!("{directinput_var}={directinput_value}");
     let mut values: Vec<&str> = vec![
-        "PATH=C:\\Windows\\System32",
+        "PATH=C:\\Windows\\System32;C:\\Windows",
         "TEMP=C:\\Users\\WIE\\AppData\\Local\\Temp",
         "TMP=C:\\Users\\WIE\\AppData\\Local\\Temp",
     ];

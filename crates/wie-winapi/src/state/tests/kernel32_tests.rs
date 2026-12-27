@@ -1589,7 +1589,10 @@ fn test_map_view_of_file_copies_bytes_into_guest_memory() {
         "bytes copied into guest memory"
     );
     assert!(
-        state.file_io.file_views[&view_va].snapshot.is_none(),
+        matches!(
+            state.file_io.file_views[&view_va].bytes,
+            crate::state::ViewBytes::Private
+        ),
         "a read-only view keeps no second copy"
     );
 
@@ -2315,7 +2318,8 @@ fn multi_byte_to_wide_char_insufficient_buffer_sets_last_error() {
         .mem_write(STACK_TOP + 0x28, &output_va.to_le_bytes())
         .expect("write lpWideCharStr");
     engine
-        .mem_write(STACK_TOP + 0x30, &2_u64.to_le_bytes())
+        // An `int` fills only the low half of its slot; Qt left garbage above.
+        .mem_write(STACK_TOP + 0x30, &0x20_0000_0002_u64.to_le_bytes())
         .expect("write cchWideChar");
     let wide_char_result = kernel32::handle_multi_byte_to_wide_char(&mut HandlerContext::new(
         &mut engine,

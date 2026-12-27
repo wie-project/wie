@@ -402,7 +402,8 @@ impl GuestThread {
     /// read it, so the two cannot disagree about what "hidden" means.
     #[must_use]
     pub fn cursor_hidden(&self) -> bool {
-        self.cursor == Some(0) || self.cursor_show_count < 0
+        matches!(self.cursor, Some(0 | crate::user32::BLANK_CURSOR_HANDLE))
+            || self.cursor_show_count < 0
     }
 }
 

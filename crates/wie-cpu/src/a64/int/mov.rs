@@ -3,7 +3,7 @@
 
 use iced_x86::{Instruction, Mnemonic, OpKind};
 
-use super::super::asm::{self, Bitfield, Size, ZR};
+use super::super::asm::{self, Bitfield, Pair, Size, ZR};
 use super::super::translate::{Emitter, FLAGS, IMM, RSP, TranslateError, VALUE, unsupported};
 use super::{access_size, address, gpr, is_high_byte, operand};
 
@@ -271,6 +271,23 @@ impl Emitter {
     }
 }
 
+/// Whether `instr` pushes (`true`) or pops a whole register other than `rsp`,
+/// and which: what [`Emitter::stack_run`] takes.
+pub(crate) fn stack_move(instr: &Instruction) -> Option<(bool, u32)> {
+    let push = match instr.mnemonic() {
+        Mnemonic::Push => true,
+        Mnemonic::Pop => false,
+        _ => return None,
+    };
+    if instr.op0_kind() != OpKind::Register {
+        return None;
+    }
+    match gpr(instr, instr.op0_register()) {
+        Ok((reg, true)) if reg != RSP => Some((push, reg)),
+        _ => None,
+    }
+}
+
 impl Emitter {
     /// `lea`: the address itself, zero-extended for a 32-bit destination.
     pub(in crate::a64) fn load_address(
@@ -288,6 +305,52 @@ impl Emitter {
         }
         self.sum(wide && !short, &a, rd);
         Ok(())
+    }
+
+    /// The registers `regs` pushed, or popped, by that many instructions in a
+    /// row: in pairs, and with one update of `rsp` in place of one each, which
+    /// every instruction would otherwise wait for.
+    ///
+    /// `rsp` moves last, or with the only access. So wherever the run is cut,
+    /// the guest is where it was before the first instruction, but for stores
+    /// that are made again and registers that are loaded again: the engine may
+    /// start over from there, and does for a fault (`VmCpu::run_guest`).
+    pub(in crate::a64) fn stack_run(&mut self, push: bool, regs: &[u32]) {
+        let len = regs.len() as i32 * 8;
+        if let &[first, second] = regs {
+            self.op(if push {
+                asm::x_pair(Pair::Pre, false, second, first, RSP, -16)
+            } else {
+                asm::x_pair(Pair::Post, true, first, second, RSP, 16)
+            });
+            return;
+        }
+        // The odd one is the last pushed and the first popped, so that a pair is
+        // loaded as it was stored: in TSO mode a load that a store only partly
+        // covers is slow.
+        let odd = regs.len() % 2;
+        let (single, pairs) = if push {
+            let (pairs, single) = regs.split_at(regs.len() - odd);
+            (single, pairs)
+        } else {
+            regs.split_at(odd)
+        };
+        for &reg in single {
+            let at = if push { -len } else { 0 };
+            self.op(asm::mem_unscaled(Size::X, !push, reg, RSP, at));
+        }
+        for (i, pair) in pairs.as_chunks::<2>().0.iter().enumerate() {
+            let [first, second] = *pair;
+            let i = i as i32;
+            self.op(if push {
+                asm::x_pair(Pair::Offset, false, second, first, RSP, -16 * (i + 1))
+            } else {
+                let at = 8 * odd as i32 + 16 * i;
+                asm::x_pair(Pair::Offset, true, first, second, RSP, at)
+            });
+        }
+        let len = len.unsigned_abs();
+        self.op(asm::add_sub_imm(true, push, false, RSP, RSP, len));
     }
 
     pub(in crate::a64) fn push(&mut self, instr: &Instruction) -> Result<(), TranslateError> {

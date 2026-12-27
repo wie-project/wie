@@ -164,6 +164,17 @@ impl UnwindCode {
             op_info: (field_bytes[1] >> 4) & 0x0F,
         })
     }
+
+    /// How many 2-byte slots the operation takes, its operands included.
+    #[must_use]
+    pub fn slots(&self) -> usize {
+        match self.unwind_op {
+            uwop::ALLOC_LARGE if self.op_info == 0 => 2,
+            uwop::SAVE_NONVOL | uwop::SAVE_XMM128 => 2,
+            uwop::ALLOC_LARGE | uwop::SAVE_NONVOL_FAR | uwop::SAVE_XMM128_FAR => 3,
+            _ => 1,
+        }
+    }
 }
 
 // ── UWOP opcodes ───────────────────────────────────────────────────────
@@ -283,7 +294,7 @@ fn shared_pdata(bytes: &[u8]) -> Arc<Vec<RuntimeFunction>> {
     table
 }
 
-/// Parse and register the `.pdata` table of one mapped image.
+/// Parse and register the unwind table of one mapped image.
 ///
 /// Every image that can appear on a guest stack needs its own table, not just
 /// the main executable: a C++ throw raised inside a DLL (the CRT's
@@ -292,25 +303,33 @@ fn shared_pdata(bytes: &[u8]) -> Arc<Vec<RuntimeFunction>> {
 pub fn install_image_unwind_table(
     state: &mut crate::WinApiState,
     image_base: u64,
-    sections: &[wie_pe::PeSectionMap],
+    plan: &wie_pe::PeMapPlan,
     pe_bytes: &[u8],
 ) {
-    let Some(pdata) = sections.iter().find(|s| s.name.starts_with(".pdata")) else {
+    let Some((table, size)) = plan.exception_table.filter(|(rva, _)| *rva != 0) else {
         return;
     };
-    let off = usize::try_from(pdata.pointer_to_raw_data).unwrap_or(0);
-    let raw_len = usize::try_from(pdata.size_of_raw_data).unwrap_or(0);
-    if off == 0 || raw_len == 0 {
-        return;
-    }
-    let Some(raw) = pe_bytes.get(off..off.saturating_add(raw_len)) else {
+    let raw = plan.sections.iter().find_map(|section| {
+        let inside = table.checked_sub(section.va)?;
+        // Zero for a section that ends where the table begins.
+        let left = section
+            .size_of_raw_data
+            .checked_sub(inside)
+            .filter(|&left| left != 0)?;
+        let offset = usize::try_from(section.pointer_to_raw_data.checked_add(inside)?).ok()?;
+        let len = usize::try_from(size.min(left)).ok()?;
+        pe_bytes.get(offset..)?.get(..len)
+    });
+    let Some(raw) = raw else {
         return;
     };
     let entries = shared_pdata(raw);
     if !entries.is_empty() {
-        state
-            .scheduler()
-            .install_function_table(image_base, entries);
+        state.scheduler().install_function_table(
+            image_base,
+            entries,
+            image_base + u64::from(table),
+        );
     }
 }
 
@@ -339,6 +358,14 @@ impl UnwindContext {
     pub const R15: usize = 15;
 }
 
+/// Where a frame saved its caller's registers: guest VAs by register number,
+/// zero for a register it did not save.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SavedRegisters {
+    pub gpr: [u64; 16],
+    pub xmm: [u64; 16],
+}
+
 /// Result of one unwind step.
 #[derive(Debug, Clone, Copy)]
 pub struct UnwindResult {
@@ -346,6 +373,8 @@ pub struct UnwindResult {
     pub ctx: UnwindContext,
     /// Handler RVA (relative to image base) of the language-specific handler, if any.
     pub handler_rva: Option<u32>,
+    /// `UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER`: when the handler is called.
+    pub handler_flags: u8,
     /// Raw DWORD immediately following the handler RVA in `.xdata`.
     ///
     /// ABI interpretation differs:
@@ -356,6 +385,10 @@ pub struct UnwindResult {
     /// Guest VA of `ExceptionData[]` (first byte after the personality RVA in
     /// `UNWIND_INFO`). Mingw embeds the Itanium LSDA here; MSVC stores FuncInfo RVA.
     pub exception_data_va: Option<u64>,
+    /// `EstablisherFrame`: what the frame's fixed-offset saves are relative to.
+    pub establisher: u64,
+    /// Where the frame saved the registers this step restored.
+    pub saved: SavedRegisters,
 }
 
 /// Candidate guest VAs for language-specific data (LSDA or FuncInfo).

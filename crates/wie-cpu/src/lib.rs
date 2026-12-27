@@ -68,10 +68,11 @@ pub use mem::{
     ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
     GUEST_ALLOC_GRANULARITY, GuestMemBackend, GuestMemory, GuestRegion, MEM_COMMIT, MEM_DECOMMIT,
     MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MemType,
-    MemoryBasicInformation, MmapArenaBackend, PAGE_SIZE, PAGE_SIZE_USIZE, PageMap, PageRun,
-    PageState, RegionKind, RegionTable, SharedPages, VaEvent, VaOp, VadNode, VadTable, align_down,
-    align_up, va_history_recent, va_records_for_page, win32_from_cpu_error,
+    MemoryBasicInformation, MemoryUsage, MmapArenaBackend, PAGE_SIZE, PAGE_SIZE_USIZE, PageMap,
+    PageRun, PageState, RegionKind, RegionTable, SharedPages, VaEvent, VaOp, VadNode, VadTable,
+    align_down, align_up, va_history_recent, va_records_for_page, win32_from_cpu_error,
 };
+pub use mem::{count_for, guest_bytes};
 pub use regs::{RegFile, Rflags, ThreadContext};
 /// SIMD pixel helpers for the GUI present path (NEON on aarch64).
 pub use simd::{
@@ -627,6 +628,14 @@ pub trait CpuEngine: Send {
         Err(CpuError::Win32(120, "map_shared not implemented"))
     }
 
+    /// Full memory barrier on every processor that runs a thread of this
+    /// process (`FlushProcessWriteBuffers`).
+    ///
+    /// The default covers the calling thread only.
+    fn flush_process_write_buffers(&mut self) {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// `FlushInstructionCache` — drop cached translations for `[addr, addr+size)`.
     ///
     /// Microsoft Learn: after software patches code, flush so the CPU fetches
@@ -901,6 +910,10 @@ impl CpuEngine for Box<dyn CpuEngine> {
     ) -> Result<u64, CpuError> {
         (**self).map_shared(pages, offset, len, protect)
     }
+    fn flush_process_write_buffers(&mut self) {
+        (**self).flush_process_write_buffers();
+    }
+
     fn flush_instruction_cache(&mut self, addr: u64, size: usize) -> Result<(), CpuError> {
         (**self).flush_instruction_cache(addr, size)
     }

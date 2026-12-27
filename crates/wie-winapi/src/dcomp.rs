@@ -110,9 +110,10 @@ const SURFACE_FACTORY_SLOTS: usize = 5;
 /// `SetBackFaceVisibility` (slots `20`, `21`).
 const VISUAL_SLOTS: usize = 22;
 
-/// `IDCompositionSurface` vtable length: the `IUnknown` trio plus `BeginDraw`,
-/// `EndDraw`, `SuspendDraw`, `ResumeDraw` and `Scroll`.
-const SURFACE_SLOTS: usize = 8;
+/// `IDCompositionVirtualSurface` vtable length: the `IUnknown` trio plus
+/// `IDCompositionSurface`'s `BeginDraw`, `EndDraw`, `SuspendDraw`, `ResumeDraw`
+/// and `Scroll`, then `Resize` and `Trim`.
+const SURFACE_SLOTS: usize = 10;
 
 /// `IDCompositionTransform` vtable length, sized for the widest 2D transform —
 /// the translate/scale/rotate shape of three parameter pairs, each with a float
@@ -129,6 +130,12 @@ const IID_IDCOMPOSITION_SURFACE: [u8; 16] = [
 /// Direct2D render target over the update rect.
 const IID_ID2D1_RENDER_TARGET: [u8; 16] = [
     0x94, 0x06, 0xD9, 0x2C, 0xE2, 0x12, 0xDC, 0x11, 0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9,
+];
+
+/// `IID_ID3D11Texture2D` = `{6F15AAF2-D208-4E89-9AB4-489535D34F9C}` — the other
+/// thing `BeginDraw` answers with, for a guest that draws with Direct3D.
+const IID_ID3D11_TEXTURE2D: [u8; 16] = [
+    0xF2, 0xAA, 0x15, 0x6F, 0x08, 0xD2, 0x89, 0x4E, 0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C,
 ];
 
 /// `IID_IDCompositionTranslateTransform` =
@@ -387,6 +394,15 @@ pub(crate) struct CompSurface {
     pub(crate) virtual_size: Option<(u32, u32)>,
     /// The open `BeginDraw` session, if any.
     pub(crate) session: Option<DrawSession>,
+    /// The Direct3D device the guest draws with, 0 for none.
+    pub(crate) device: u64,
+    /// `DXGI_ALPHA_MODE` from the creation call.
+    pub(crate) alpha_mode: u32,
+    /// The guest draws into it as a texture: the surface then is a swap chain of
+    /// [`crate::dxgi`] under the same address, and `pixels` stays unused.
+    pub(crate) texture: bool,
+    /// Drawn as a texture since the last `Commit`.
+    pub(crate) unpublished: bool,
 }
 
 /// One open `IDCompositionSurface::BeginDraw` pair.
@@ -415,6 +431,10 @@ impl CompSurface {
             dirty: None,
             virtual_size: None,
             session: None,
+            device: 0,
+            alpha_mode: 0,
+            texture: false,
+            unpublished: false,
         }
     }
 
@@ -520,6 +540,8 @@ pub struct DCompState {
     transforms: HashMap<u64, CompTransform>,
     /// Effect-group object → the opacity `SetOpacity` recorded.
     effect_opacity: HashMap<u64, f32>,
+    /// Device or surface factory → the Direct3D device it was made for.
+    rendering_devices: HashMap<u64, u64>,
     /// `IDCompositionDevice::Commit` calls across every device handed out.
     commit_count: u64,
     /// Surfaces composited into a window surface by the last `Commit`.
@@ -558,6 +580,7 @@ impl DCompState {
             self.surfaces.remove(&obj);
             self.transforms.remove(&obj);
             self.effect_opacity.remove(&obj);
+            self.rendering_devices.remove(&obj);
             // A dead view takes its family membership with it, so the next
             // `QueryInterface` from a surviving sibling re-allocates rather than
             // handing back an object that no longer exists.
@@ -739,6 +762,7 @@ impl DCompState {
             .visual_content
             .get(&visual)
             .and_then(|handle| self.surfaces.get(handle))
+            .filter(|surface| !surface.texture)
         {
             out.push(ComposedLayer {
                 pixels: Arc::clone(&surface.pixels),
@@ -950,10 +974,25 @@ fn commit_tree(state: &mut crate::WinApiState) -> usize {
     for (hwnd, layers) in &frames {
         composited = composited.saturating_add(composite_window(state, *hwnd, layers));
     }
+    publish_textures(state);
     let dcomp = state.dcomp();
     dcomp.last_composited = composited;
     dcomp.commit();
     composited
+}
+
+/// Show the surfaces the guest drew as textures since the last `Commit`. The
+/// bindings to their windows are the swap chains' ([`bind_swap_chain_contents`]).
+fn publish_textures(state: &mut crate::WinApiState) {
+    let drawn: Vec<u64> = state
+        .dcomp()
+        .surfaces
+        .iter_mut()
+        .filter_map(|(handle, surface)| std::mem::take(&mut surface.unpublished).then_some(*handle))
+        .collect();
+    for surface in drawn {
+        crate::dxgi::publish_swap_chain_frame(state, surface);
+    }
 }
 
 /// Point every composition swapchain hanging under a target's root at that
@@ -1293,9 +1332,8 @@ fn handle_dcomposition_create_device3(ctx: &mut HandlerContext<'_>) -> Result<Wi
 
 /// The body the three `DCompositionCreateDevice*` exports share.
 ///
-/// All three take a rendering device WIE does not bind to a compositor, so only
-/// the trailing `(riid, ppv)` pair is read: the requested interface decides
-/// which vtable shape the caller is handed, and an `iid` this compositor does
+/// All three take a rendering device, kept for the textures its surfaces hand
+/// out, and a `(riid, ppv)` pair: the requested interface decides which vtable shape the caller is handed, and an `iid` this compositor does
 /// not implement is `E_NOINTERFACE` with the out pointer nulled, as on Windows.
 /// A NULL `riid` (legal only as a caller's bug) gets `default_view`.
 ///
@@ -1306,6 +1344,7 @@ fn create_device(
     ctx: &mut HandlerContext<'_>,
     default_view: DeviceView,
 ) -> Result<WinApiHandlerResult> {
+    let rendering_device = ctx.engine.read_rcx()?;
     let riid_ptr = ctx.engine.read_rdx()?;
     let ppv = ctx.engine.read_r8()?;
     if ppv == 0 {
@@ -1330,6 +1369,10 @@ fn create_device(
     if device == 0 {
         return ctx.finish(E_OUTOFMEMORY);
     }
+    ctx.state
+        .dcomp()
+        .rendering_devices
+        .insert(device, rendering_device);
     write_u64(&mut *ctx.engine, ppv, device)?;
     ctx.finish(S_OK)
 }
@@ -1454,6 +1497,9 @@ fn dispatch_iunknown(
         }
         2 => {
             let rc = ctx.state.dcomp().release(this);
+            if rc == 0 {
+                ctx.state.dxgi().forget_composition_surface(this);
+            }
             Ok(Some(ctx.finish(u64::from(rc))?))
         }
         _ => Ok(None),
@@ -1550,7 +1596,10 @@ fn dispatch_device(
             if factory == 0 {
                 return ctx.finish(E_OUTOFMEMORY);
             }
-            ctx.state.dcomp().refcounts.insert(factory, 1);
+            let rendering_device = ctx.engine.read_rdx()?;
+            let dcomp = ctx.state.dcomp();
+            dcomp.refcounts.insert(factory, 1);
+            dcomp.rendering_devices.insert(factory, rendering_device);
             write_u64(&mut *ctx.engine, pp_factory, factory)?;
             ctx.finish(S_OK)
         }
@@ -1736,10 +1785,12 @@ enum DrawKind {
 fn create_surface(ctx: &mut HandlerContext<'_>, kind: DrawKind) -> Result<WinApiHandlerResult> {
     let width = u32::try_from(arg(&mut *ctx.engine, 1)? & u64::from(u32::MAX)).unwrap_or(0);
     let height = u32::try_from(arg(&mut *ctx.engine, 2)? & u64::from(u32::MAX)).unwrap_or(0);
+    let alpha_mode = u32::try_from(arg(&mut *ctx.engine, 4)? & u64::from(u32::MAX)).unwrap_or(0);
     let out = arg(&mut *ctx.engine, 5)?;
     if out == 0 {
         return ctx.finish(E_POINTER);
     }
+    let creator = ctx.engine.read_rcx()?;
     // A zero-sized surface is legal at creation (`Resize` grows it), but the
     // buffer stays empty until then.
     let address = alloc_host_com_object(
@@ -1755,6 +1806,13 @@ fn create_surface(ctx: &mut HandlerContext<'_>, kind: DrawKind) -> Result<WinApi
     ctx.state
         .dcomp()
         .insert_surface(address, width, height, virtual_size);
+    let dcomp = ctx.state.dcomp();
+    let root = dcomp.family_roots.get(&creator).copied().unwrap_or(creator);
+    let device = dcomp.rendering_devices.get(&root).copied().unwrap_or(0);
+    if let Some(surface) = dcomp.surface_mut(address) {
+        surface.device = device;
+        surface.alpha_mode = alpha_mode;
+    }
     write_u64(&mut *ctx.engine, out, address)?;
     ctx.finish(S_OK)
 }
@@ -1915,20 +1973,19 @@ fn dispatch_visual(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandl
     }
 }
 
-/// `IDCompositionSurface` (8 slots).
+/// `IDCompositionSurface` and `IDCompositionVirtualSurface` (10 slots).
 ///
-/// `BeginDraw` hands the guest an offscreen `ID2D1RenderTarget` over the update
-/// rect and reports the rect's origin, which is where the target's pixels land
-/// in surface coordinates; `EndDraw` copies them in and unions the rect into the
-/// surface's dirty region.
+/// `BeginDraw` hands the guest something to draw on: a texture of the whole
+/// surface for Direct3D, or an offscreen `ID2D1RenderTarget` over the update
+/// rect, whose pixels `EndDraw` copies in.
 fn dispatch_surface(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
     if let Some(r) = dispatch_iunknown(ctx, this, slot, &IID_IDCOMPOSITION_SURFACE)? {
         return Ok(r);
     }
     match slot {
-        // 3: BeginDraw(this, POINT updateOffset, const RECT *updateRect,
-        //    REFIID iid, void **updateObject, POINT *updateOffsetOut)
+        // 3: BeginDraw(this, const RECT *updateRect, REFIID iid,
+        //    void **updateObject, POINT *updateOffset)
         3 => begin_draw(ctx, this),
         // 4: EndDraw(this)
         4 => end_draw(ctx, this),
@@ -1937,41 +1994,61 @@ fn dispatch_surface(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
         // 7: Scroll(this, scrollRect, clipRect, offsetX, offsetY) — the pixels
         // a guest scrolls are its own update target's, so the surface buffer is
         // left alone.
-        5..=7 => ctx.finish(S_OK),
+        // 9: Trim(this, const RECT *rectangles, UINT count) — a hint about what
+        // the guest will not show; the pixels are kept.
+        5..=7 | 9 => ctx.finish(S_OK),
+        // 8: Resize(this, UINT width, UINT height)
+        8 => {
+            let side = |raw: u64| u32::try_from(raw & u64::from(u32::MAX)).unwrap_or(0);
+            let width = side(ctx.engine.read_rdx()?);
+            let height = side(ctx.engine.read_r8()?);
+            let Some(surface) = ctx.state.dcomp().surface_mut(this) else {
+                return ctx.finish(E_INVALIDARG);
+            };
+            if (surface.width, surface.height) != (width, height) {
+                let old = std::mem::replace(surface, CompSurface::new(width, height));
+                if !old.texture {
+                    let _kept = surface.blit(0, 0, old.width, old.height, &old.pixels);
+                }
+                surface.virtual_size = Some((width, height));
+                surface.device = old.device;
+                surface.alpha_mode = old.alpha_mode;
+                surface.texture = old.texture;
+            }
+            ctx.finish(S_OK)
+        }
         _ => ctx.finish(E_NOTIMPL),
     }
 }
 
 /// `IDCompositionSurface::BeginDraw`: open a draw session over the update rect.
 fn begin_draw(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerResult> {
-    let offset = arg(&mut *ctx.engine, 1)?;
-    let update_rect = arg(&mut *ctx.engine, 2)?;
-    let riid = arg(&mut *ctx.engine, 3)?;
-    let update_object = arg(&mut *ctx.engine, 4)?;
-    let offset_out = arg(&mut *ctx.engine, 5)?;
+    let update_rect = arg(&mut *ctx.engine, 1)?;
+    let riid = arg(&mut *ctx.engine, 2)?;
+    let update_object = arg(&mut *ctx.engine, 3)?;
+    let offset_out = arg(&mut *ctx.engine, 4)?;
     if update_object == 0 {
         return ctx.finish(E_POINTER);
     }
     let Some(existing) = ctx.state.dcomp().surface(this).cloned() else {
         return ctx.finish(E_INVALIDARG);
     };
-    // The update object is a Direct2D render target, so only that interface (or
-    // `IUnknown`) has an answer for the requested `iid`.
+    let mut wanted = IID_IUNKNOWN;
     if riid != 0 {
-        let mut wanted = [0_u8; 16];
         read_bytes(&mut *ctx.engine, riid, &mut wanted)?;
-        if wanted != IID_IUNKNOWN && wanted != IID_ID2D1_RENDER_TARGET {
-            return ctx.finish(E_NOINTERFACE);
-        }
+    }
+    let texture = wanted == IID_ID3D11_TEXTURE2D;
+    if !texture && wanted != IID_IUNKNOWN && wanted != IID_ID2D1_RENDER_TARGET {
+        return ctx.finish(E_NOINTERFACE);
     }
     if existing.session.is_some() {
         // A second `BeginDraw` without `EndDraw` is the guest's error.
         return ctx.finish(E_INVALIDARG);
     }
-    // The update rect names the region: its origin is where drawing lands and
-    // its extent is the update target's size. An explicit update offset applies
-    // to the surface's whole extent instead.
-    let (origin_x, origin_y, width, height) = if update_rect != 0 {
+    // No rect is the whole surface.
+    let (origin_x, origin_y, width, height) = if update_rect == 0 {
+        (0, 0, existing.width, existing.height)
+    } else {
         let mut bytes = [0_u8; 16];
         read_bytes(&mut *ctx.engine, update_rect, &mut bytes)?;
         let value = |offset: usize| -> i32 {
@@ -1990,19 +2067,20 @@ fn begin_draw(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerRe
             u32::try_from(value(8).saturating_sub(left).max(0)).unwrap_or(0),
             u32::try_from(value(12).saturating_sub(top).max(0)).unwrap_or(0),
         )
-    } else {
-        let x = i32::try_from(offset & 0xFFFF_FFFF).unwrap_or(0);
-        let y = i32::try_from((offset >> 32) & 0xFFFF_FFFF).unwrap_or(0);
-        (x, y, existing.width, existing.height)
     };
     if width == 0 || height == 0 {
         return ctx.finish(E_INVALIDARG);
     }
-    let target = crate::d2d1::create_offscreen_target(ctx, width, height)?;
-    if target == 0 {
+    let target = if texture {
+        0
+    } else {
+        crate::d2d1::create_offscreen_target(ctx, width, height)?
+    };
+    if target == 0 && !texture {
         return ctx.finish(E_OUTOFMEMORY);
     }
     if let Some(surface) = ctx.state.dcomp().surface_mut(this) {
+        surface.texture = texture;
         surface.session = Some(DrawSession {
             target,
             origin_x,
@@ -2011,35 +2089,44 @@ fn begin_draw(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerRe
             height,
         });
     }
-    write_u64(&mut *ctx.engine, update_object, target)?;
     if offset_out != 0 {
+        // Where the rect starts on what the guest gets: the texture is the
+        // whole surface, the Direct2D target just the rect.
+        let (x, y) = if texture {
+            (origin_x, origin_y)
+        } else {
+            (0, 0)
+        };
         // POINT: x at +0, y at +4.
-        write_u32(
-            &mut *ctx.engine,
-            offset_out,
-            u32::try_from(origin_x).unwrap_or(0),
-        )?;
+        write_u32(&mut *ctx.engine, offset_out, x.cast_unsigned())?;
         write_u32(
             &mut *ctx.engine,
             offset_out.saturating_add(4),
-            u32::try_from(origin_y).unwrap_or(0),
+            y.cast_unsigned(),
         )?;
     }
+    if texture {
+        return crate::dxgi::composition_surface_texture(ctx, this, &existing, update_object);
+    }
+    write_u64(&mut *ctx.engine, update_object, target)?;
     ctx.finish(S_OK)
 }
 
 /// `IDCompositionSurface::EndDraw`: copy the update target's pixels in and mark
 /// the rect dirty.
 fn end_draw(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerResult> {
-    let Some(session) = ctx
-        .state
-        .dcomp()
-        .surface(this)
-        .and_then(|surface| surface.session)
-    else {
+    let Some(surface) = ctx.state.dcomp().surface_mut(this) else {
+        return ctx.finish(E_INVALIDARG);
+    };
+    let Some(session) = surface.session else {
         // `EndDraw` without `BeginDraw`.
         return ctx.finish(E_INVALIDARG);
     };
+    if surface.texture {
+        surface.session = None;
+        surface.unpublished = true;
+        return ctx.finish(S_OK);
+    }
     let Some((width, height, pixels)) = crate::d2d1::take_target_pixels(ctx.state, session.target)
     else {
         return ctx.finish(E_INVALIDARG);

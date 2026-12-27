@@ -159,6 +159,38 @@ mod tests {
         assert!(r.handler_rva.is_none());
     }
 
+    /// A part of a function that saves registers of its own: its codes are undone
+    /// first, then the shared prologue's, and the return address is popped once.
+    #[test]
+    fn a_chained_entry_undoes_its_own_codes_and_the_shared_prologue() {
+        let shared_codes = [at(alloc_small(0x20), 2), at(push_nonvol(3), 4)];
+        let shared = encode_unwind(&unwind_info(&shared_codes, 0, 8, 0, 0), &shared_codes);
+        // mov [rsp+0x38], rsi: SAVE_NONVOL, register 6, slot 7 of 8 bytes.
+        let part: [u8; 20] = [
+            0x21, 5, 2, 0, 5, 0x64, 7, 0, // version 1 + CHAININFO, two code slots
+            0x00, 0x10, 0, 0, 0x00, 0x11, 0, 0, 0x00, 0x60, 0, 0, // the shared entry
+        ];
+
+        let mut mem_sim = MemSim::new();
+        mem_sim.map(0x2000, 0x100);
+        mem_sim.write_u64(0x2020, 0xAAAA); // saved RBX
+        mem_sim.write_u64(0x2028, 0x401_000); // return address
+        mem_sim.write_u64(0x2038, 0xBBBB); // saved RSI, in the caller's home space
+        mem_sim.map(0x6000, shared.len());
+        mem_sim.write_bytes(0x6000, &shared);
+        mem_sim.map(0x6100, part.len());
+        mem_sim.write_bytes(0x6100, &part);
+
+        let entry = runtime_function(0x1100, 0x1200, 0x6100);
+        let ctx = unwind_ctx(0x1150, 0x2000);
+        let r = virtual_unwind(&mut mem_sim.reader(), 0, &entry, ctx).expect("unwind");
+
+        assert_eq!(r.ctx.gpr[6], 0xBBBB, "RSI from this part's codes");
+        assert_eq!(r.ctx.gpr[3], 0xAAAA, "RBX from the shared prologue");
+        assert_eq!(r.ctx.rip, 0x401_000);
+        assert_eq!(r.ctx.rsp, 0x2030);
+    }
+
     #[test]
     fn handler_flag_returns_handler_rva() {
         let mut mem_sim = MemSim::new();

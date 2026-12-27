@@ -12,6 +12,8 @@ mod operand;
 mod shift;
 mod string;
 
+pub(crate) use mov::stack_move;
+
 pub(super) fn is_high_byte(reg: Register) -> bool {
     matches!(
         reg,

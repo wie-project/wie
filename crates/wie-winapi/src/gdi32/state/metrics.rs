@@ -267,6 +267,14 @@ pub fn handle_set_bk_color(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     ctx.finish(u64::from(previous))
 }
 
+/// Handles `GDI32.dll!GetBkColor`: `CLR_INVALID` for what is no DC.
+pub fn handle_get_bk_color(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let hdc = read_arg(ctx.engine, ArgReg::Rcx, "GetBkColor")?;
+    let dc = ctx.state.gdi_state().find_dc_mut(Hdc::from(hdc));
+    let color = dc.map_or(u32::MAX, |dc| dc.bk_color);
+    ctx.finish(u64::from(color))
+}
+
 /// Handles `GDI32.dll!SetBkMode` (stores on the DC, returns previous mode).
 ///
 /// `TRANSPARENT = 1`, `OPAQUE = 2` (wingdi.h).

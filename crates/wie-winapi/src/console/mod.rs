@@ -37,9 +37,12 @@
 // function is wired the `dead_code` and `unreachable_pub` lints are noise.
 
 pub(crate) mod codepage;
+pub(crate) mod conpty;
 pub(crate) mod ctrl;
 pub(crate) mod host_term;
 pub(crate) mod input;
+pub(crate) mod line_edit;
+pub(crate) mod pty;
 pub(crate) mod pump;
 pub(crate) mod screen;
 
@@ -332,7 +335,10 @@ handle_newtype! {
 /// All console state for the emulated process.
 #[derive(Debug, Clone)]
 pub struct ConsoleState {
-    pub input_mode: u32,
+    /// The pseudo console this one is, instead of the host terminal.
+    pub(crate) pty: Option<std::sync::Arc<pty::Client>>,
+    /// Of the host terminal; see [`Self::input_mode`].
+    host_input_mode: u32,
     pub title: String,
     pub input_code_page: u32,
     pub output_code_page: u32,
@@ -357,6 +363,10 @@ pub struct ConsoleState {
     pub stream_buf: Vec<u8>,
     /// Set when stream_buf has data pending flush.
     pub needs_flush: bool,
+    /// `dwControlKeyState` of the key that ended the last line read.
+    pub(crate) control_keys: u32,
+    /// Ctrl+C ended a read, which waits this long for the handlers.
+    pub(crate) interrupted: Option<std::time::Instant>,
 }
 
 /// Handle of the screen buffer bound to `STD_OUTPUT_HANDLE` / `STD_ERROR_HANDLE`.
@@ -369,7 +379,8 @@ impl Default for ConsoleState {
     fn default() -> Self {
         let (columns, rows) = host_term::window_size();
         Self {
-            input_mode: DEFAULT_INPUT_MODE,
+            pty: None,
+            host_input_mode: DEFAULT_INPUT_MODE,
             title: String::new(),
             input_code_page: CP_OEM_437,
             output_code_page: CP_OEM_437,
@@ -384,6 +395,8 @@ impl Default for ConsoleState {
             repaint_forced: false,
             stream_buf: Vec::new(),
             needs_flush: false,
+            control_keys: 0,
+            interrupted: None,
         }
     }
 }
@@ -413,7 +426,48 @@ impl ConsoleState {
         // escape codes (colours, cursor movement) pass through intact.
         if !self.stream_buf.is_empty() {
             let raw = std::mem::take(&mut self.stream_buf);
-            host_term::write_stdout(&raw);
+            match &self.pty {
+                Some(pty) => pty.write(&raw),
+                None => host_term::write_stdout(&raw),
+            }
+        }
+    }
+
+    /// The console's input mode.
+    #[must_use]
+    pub fn input_mode(&self) -> u32 {
+        match &self.pty {
+            Some(pty) => pty.input_mode(),
+            None => self.host_input_mode,
+        }
+    }
+
+    pub(crate) fn set_input_mode(&mut self, mode: u32) {
+        match &self.pty {
+            Some(pty) => pty.set_input_mode(mode),
+            None => self.host_input_mode = mode,
+        }
+    }
+
+    /// Whether somebody looks at the console.
+    pub(crate) fn is_tty(&self) -> bool {
+        self.pty.is_some() || host_term::is_tty()
+    }
+
+    /// Columns and rows of the terminal.
+    pub(crate) fn window_size(&self) -> (u16, u16) {
+        match &self.pty {
+            Some(pty) => pty.size(),
+            None => host_term::window_size(),
+        }
+    }
+
+    /// Send a VT sequence to the terminal, if there is one.
+    pub(crate) fn write_sequence(&self, sequence: &str) {
+        match &self.pty {
+            Some(pty) => pty.write(sequence.as_bytes()),
+            None if host_term::is_tty() => host_term::write_stdout(sequence.as_bytes()),
+            None => {}
         }
     }
 
@@ -472,7 +526,7 @@ impl ConsoleState {
 
     /// Allocate a screen buffer and return its handle.
     pub fn create_buffer(&mut self) -> u64 {
-        let (columns, rows) = host_term::window_size();
+        let (columns, rows) = self.window_size();
         let handle = self.next_buffer_handle.as_u64();
         self.next_buffer_handle =
             ConsoleBufferHandle::from(self.next_buffer_handle.as_u64().saturating_add(1));
@@ -485,17 +539,15 @@ impl ConsoleState {
         handle
     }
 
-    /// Adopt the host terminal's current size, if it changed.
-    ///
-    /// Returns the new size when a resize actually happened, so the caller can
-    /// queue a `WINDOW_BUFFER_SIZE_EVENT`.
-    pub fn sync_window_size(&mut self) -> Option<Coord> {
-        let (columns, rows) = host_term::window_size();
+    /// Adopt the terminal's current size, if it changed, and queue the
+    /// `WINDOW_BUFFER_SIZE_EVENT` the program asked for.
+    pub fn sync_window_size(&mut self) {
+        let (columns, rows) = self.window_size();
         let changed = self
             .buffer(self.active_buffer)
             .is_some_and(|buffer| buffer.width != columns || buffer.height != rows);
         if !changed {
-            return None;
+            return;
         }
         for (_, buffer) in &mut self.buffers {
             buffer.resize(columns, rows);
@@ -503,10 +555,14 @@ impl ConsoleState {
         // The terminal reflowed underneath us; nothing drawn before is trusted.
         self.rendered = None;
         self.repaint_forced = true;
-        Some(Coord::new(
-            i16::try_from(columns).unwrap_or(i16::MAX),
-            i16::try_from(rows).unwrap_or(i16::MAX),
-        ))
+        if self.input_mode() & ENABLE_WINDOW_INPUT != 0 {
+            let size = Coord::new(
+                i16::try_from(columns).unwrap_or(i16::MAX),
+                i16::try_from(rows).unwrap_or(i16::MAX),
+            );
+            self.pending_input
+                .push_back(InputRecord::WindowBufferSize(size));
+        }
     }
 
     /// Note that raw bytes went to the terminal outside the cell model.
@@ -589,6 +645,7 @@ pub fn take_host_stop() -> bool {
 }
 
 pub use host_term::LiveSession;
+pub use pty::PseudoConsole;
 
 /// Whether a termination signal asked the process to end (see
 /// [`host_term::install_termination_hooks`]).

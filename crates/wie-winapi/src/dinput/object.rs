@@ -107,18 +107,18 @@ fn write_vtable(
     write_guest_u64(engine, object_address, vtable_address)
 }
 
-/// `HRESULT DirectInput8Create(HINSTANCE, DWORD dwVersion, LPDIRECTINPUT8 *,
-/// LPUNKNOWN *)` — the only `dinput8.dll` export (also ordinal 1).
+/// `HRESULT DirectInput8Create(HINSTANCE, DWORD dwVersion, REFIID riidltf,
+/// LPVOID *ppvOut, LPUNKNOWN punkOuter)` — the export ordinal 1 names too.
 ///
-/// Win64: `rcx = hinst`, `rdx = dwVersion`, `r8 = lplpdid`, `r9 = ppunk`.
+/// shortcut: `IDirectInput8A` and `IDirectInput8W` get one object whose device
+/// names are ANSI; read `riidltf` when a guest that asks for W shows them.
 pub(crate) fn direct_input8_create(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
 
     let _hinst = read_arg(engine, ArgReg::Rcx, "DirectInput8Create")?;
-    let version = read_arg(engine, ArgReg::Rdx, "DirectInput8Create")?;
-    let out_device = read_arg(engine, ArgReg::R8, "DirectInput8Create")?;
-    let out_unknown = read_arg(engine, ArgReg::R9, "DirectInput8Create")?;
+    let version = read_arg(engine, ArgReg::Rdx, "DirectInput8Create")? & 0xffff_ffff;
+    let out_device = read_arg(engine, ArgReg::R9, "DirectInput8Create")?;
 
     // A NULL out-pointer is a hard error, not something to paper over.
     if out_device == 0 {
@@ -150,12 +150,6 @@ pub(crate) fn direct_input8_create(ctx: &mut HandlerContext<'_>) -> Result<WinAp
 
     write_guest_u64(engine, out_device, object_address)
         .context("DirectInput8Create out-pointer write")?;
-    // `ppunk` is optional; when present it aliases the same object.
-    if out_unknown != 0 {
-        write_guest_u64(engine, out_unknown, object_address)
-            .context("DirectInput8Create ppunk write")?;
-    }
-
     ctx.finish(DI_OK)
 }
 

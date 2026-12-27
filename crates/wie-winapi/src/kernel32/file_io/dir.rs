@@ -218,6 +218,11 @@ pub fn handle_move_file_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     move_file(ctx, true)
 }
 
+/// Handles `KERNEL32.dll!MoveFileExA`.
+pub fn handle_move_file_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    move_file(ctx, false)
+}
+
 /// Shared body of `CopyFileA` / `CopyFileW`.
 fn copy_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let from_va = ctx.engine.read_rcx()?;
@@ -245,6 +250,20 @@ pub fn handle_copy_file_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 /// Handles `KERNEL32.dll!CopyFileA`.
 pub fn handle_copy_file_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     copy_file(ctx, false)
+}
+
+/// `CopyFileExW(lpExistingFileName, lpNewFileName, lpProgressRoutine, lpData,
+/// pbCancel, dwCopyFlags)`. The copy is one step, which has no progress to tell.
+pub fn handle_copy_file_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const COPY_FILE_FAIL_IF_EXISTS: u64 = 1;
+    let from_va = ctx.engine.read_rcx()?;
+    let to_va = ctx.engine.read_rdx()?;
+    let flags = crate::win64_args::arg(ctx.engine, 5)?;
+    let from = read_wide_string_from_cpu(ctx.engine, from_va, PATH_ARG_MAX)?;
+    let to = read_wide_string_from_cpu(ctx.engine, to_va, PATH_ARG_MAX)?;
+    let fail_if_exists = flags & COPY_FILE_FAIL_IF_EXISTS != 0;
+    let copied = finish_copy_file(ctx.state, &from, &to, fail_if_exists);
+    ctx.finish(copied)
 }
 
 /// Copy `from` to `to` through the VFS.

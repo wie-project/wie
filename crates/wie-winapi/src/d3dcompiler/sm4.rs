@@ -122,6 +122,8 @@ pub(crate) enum Reg {
         buffer: u32,
         register: u32,
     },
+    /// A result nobody wants.
+    Null,
     /// A four-lane `imm32` literal.
     Immediate([u32; 4]),
     /// One `imm32` component, which is the shape `dcl_thread_group` takes.
@@ -200,6 +202,7 @@ impl Operand {
             Reg::Resource(register) => (register::RESOURCE, 1, vec![register]),
             Reg::Sampler(register) => (register::SAMPLER, 1, vec![register]),
             Reg::Uav(register) => (register::UAV, 1, vec![register]),
+            Reg::Null => (register::NULL, 0, Vec::new()),
             Reg::ThreadId => (register::THREAD_ID, 0, Vec::new()),
             Reg::GroupId => (register::GROUP_ID, 0, Vec::new()),
             Reg::GroupIdInGroup => (register::THREAD_ID_IN_GROUP, 0, Vec::new()),

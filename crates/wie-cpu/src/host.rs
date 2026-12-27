@@ -1,4 +1,4 @@
-//! Limits of the host process.
+//! Limits of the host process, and the name of its machine.
 
 /// `OPEN_MAX` of `<sys/syslimits.h>`: above it the kernel refuses the call when
 /// the hard limit is "unlimited", which it is by default.
@@ -27,5 +27,26 @@ pub fn raise_open_file_limit() {
     let raised = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } == 0;
     if !raised {
         tracing::warn!(wanted, "could not raise the open file limit");
+    }
+}
+
+/// The host name, as `hostname` prints it.
+#[must_use]
+#[expect(unsafe_code, reason = "the name is only reachable through libc")]
+pub fn host_name() -> Option<String> {
+    let mut name = [0_u8; 256];
+    // SAFETY: the call writes at most `len` bytes of `name`, whose last byte is
+    // left out and stays the terminator.
+    let result = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
+    let name = std::ffi::CStr::from_bytes_until_nul(&name).ok()?;
+    let name = name.to_str().ok()?.trim();
+    (result == 0 && !name.is_empty()).then(|| name.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_host_has_a_name() {
+        assert!(super::host_name().is_some_and(|name| !name.contains('\0')));
     }
 }

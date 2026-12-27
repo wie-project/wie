@@ -84,6 +84,9 @@ pub fn sleep_park_duration(requested_ms: u64) -> Duration {
     Duration::from_millis(sleep_ms)
 }
 
+/// The refresh period of the 60 Hz display DXGI describes.
+const REFRESH: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
 /// How long from now to the display's next refresh.
 ///
 /// Refreshes are at fixed times rather than one period after the last wait: a
@@ -97,13 +100,29 @@ pub fn until_vblank() -> Duration {
 
 /// [`until_vblank`], `running` after some refresh.
 fn until_refresh(running: Duration) -> Duration {
-    const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 60);
+    const PERIOD: Duration = REFRESH;
     /// Chromium takes a shorter wait for that of a display that is off, and
     /// sleeps on its own instead.
     const SHORTEST: Duration = Duration::from_millis(2);
     let into = running.as_nanos() % PERIOD.as_nanos();
     let left = PERIOD.saturating_sub(Duration::from_nanos(u64::try_from(into).unwrap_or(0)));
     if left < SHORTEST { left + PERIOD } else { left }
+}
+
+/// A frame of a swap chain, to stay up for `interval` refreshes, is presented at
+/// `now`, and the one before leaves the screen at `last`: when this one does, and
+/// how long the caller waits for room in the queue.
+///
+/// As on Windows, a program that keeps up with the display never waits, and one
+/// that is ahead waits once three frames are queued.
+#[must_use]
+pub(crate) fn queue_frame(
+    last: Option<Instant>,
+    now: Instant,
+    interval: u32,
+) -> (Instant, Duration) {
+    let end = last.map_or(now, |last| last.max(now)) + REFRESH * interval;
+    (end, end.saturating_duration_since(now + REFRESH * 3))
 }
 
 /// Park the host thread for a Sleep request when policy allows.
@@ -184,6 +203,27 @@ mod tests {
         assert!(IdlePolicy::Park.should_park_sleep());
         assert!(!IdlePolicy::Yield.should_park_message());
         assert!(IdlePolicy::Park.should_park_message());
+    }
+
+    #[test]
+    fn a_program_ahead_of_the_display_presents_at_its_rate() {
+        let start = Instant::now();
+        // Frames that take no time to draw: only the queue holds them back.
+        let (mut now, mut last) = (start, None);
+        for frame in 0..60 {
+            let (end, wait) = queue_frame(last, now, 1);
+            assert_eq!(wait.is_zero(), frame < 3, "frame {frame}");
+            now += wait;
+            last = Some(end);
+        }
+        assert_eq!(now - start, REFRESH * 57);
+        // One that draws slower than the display never waits.
+        for _ in 0..10 {
+            now += REFRESH * 2;
+            let (end, wait) = queue_frame(last, now, 1);
+            last = Some(end);
+            assert!(wait.is_zero());
+        }
     }
 
     #[test]

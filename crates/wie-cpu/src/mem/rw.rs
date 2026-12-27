@@ -3,8 +3,8 @@
 //! (`page_tlb_entry` / `page_data_ptr` / `page_protect_meta`).
 
 use super::{
-    GuestMemBackend, PAGE_SIZE, PAGE_SIZE_USIZE, PageProtectMeta, PageState, PageTlbEntry, backend,
-    protect,
+    Apart, GuestMemBackend, PAGE_SIZE, PAGE_SIZE_USIZE, PageProtectMeta, PageState, PageTlbEntry,
+    backend, protect,
 };
 use crate::CpuError;
 
@@ -189,9 +189,12 @@ impl super::GuestMemory {
     }
 
     /// See [`crate::CpuEngine::mem_discard`].
-    pub(crate) fn mem_discard(&self, address: u64, len: usize) -> bool {
+    pub(crate) fn mem_discard(&mut self, address: u64, len: usize, apart: Apart<'_>) -> bool {
         self.host_span(address, len, true).is_some()
-            && self.backend.discard_range(address, len, false).is_ok()
+            && self
+                .backend
+                .discard_range(address, len, false, apart)
+                .is_ok()
     }
 
     /// Fill `len` guest bytes with `byte`. Returns `false` if not mappable.

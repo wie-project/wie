@@ -300,9 +300,58 @@ struct PendingPipeWrite {
 #[derive(Debug, Default)]
 pub struct JobObject {
     limit_info: Mutex<Vec<u8>>,
+    members: Mutex<JobMembers>,
+}
+
+/// The running processes of a job, and who is told about them.
+#[derive(Debug, Default)]
+struct JobMembers {
+    running: u32,
+    /// The port of `JOBOBJECT_ASSOCIATE_COMPLETION_PORT`, and its key.
+    port: Option<(Arc<IocpPort>, u64)>,
+}
+
+impl JobMembers {
+    /// Post `JOB_OBJECT_MSG_*` about the process `pid`.
+    fn post(&self, message: u32, pid: u32) {
+        if let Some((port, key)) = &self.port {
+            port.push(CompletionPacket {
+                bytes: message,
+                key: *key,
+                overlapped: u64::from(pid),
+                status: 0,
+            });
+        }
+    }
 }
 
 impl JobObject {
+    fn members(&self) -> MutexGuard<'_, JobMembers> {
+        self.members
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The process `pid` is in the job from here on.
+    pub(crate) fn process_joined(&self, pid: u32) {
+        const JOB_OBJECT_MSG_NEW_PROCESS: u32 = 6;
+        let mut members = self.members();
+        members.running += 1;
+        members.post(JOB_OBJECT_MSG_NEW_PROCESS, pid);
+    }
+
+    /// The process `pid`, which was in the job, has ended.
+    pub(crate) fn process_ended(&self, pid: u32) {
+        const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
+        const JOB_OBJECT_MSG_EXIT_PROCESS: u32 = 7;
+        let mut members = self.members();
+        members.running = members.running.saturating_sub(1);
+        members.post(JOB_OBJECT_MSG_EXIT_PROCESS, pid);
+        if members.running == 0 {
+            members.post(JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO, 0);
+        }
+    }
+
     fn limits(&self) -> MutexGuard<'_, Vec<u8>> {
         self.limit_info
             .lock()
@@ -1333,6 +1382,63 @@ impl NamedPipeEnd {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(f(self, &mut pipe))
+    }
+
+    /// Moves when the peer did something this end can see.
+    pub(crate) fn wake_queue(self) -> Arc<WakeQueue> {
+        self.with(|end, pipe| Arc::clone(&pipe.waiters(end.end).blocked))
+            .unwrap_or_default()
+    }
+
+    /// Read for a host thread. An end nobody has connected to yet is empty.
+    pub(crate) fn host_read(self, bytes: &mut [u8]) -> crate::ipc::PipeRead {
+        use crate::ipc::PipeRead;
+        let read = self.with(|end, pipe| {
+            let failure = peer_read_failure(end.end, pipe);
+            let ring = match end.end {
+                PipeEnd::Server => &mut pipe.to_server,
+                PipeEnd::Client => &mut pipe.to_client,
+            };
+            if ring.is_empty() {
+                let wait = matches!(failure, None | Some(ERROR_PIPE_LISTENING));
+                return Err(if wait {
+                    PipeRead::Empty
+                } else {
+                    PipeRead::Closed
+                });
+            }
+            let count = ring.read_bytes_into(bytes);
+            Ok((count, pipe.wake_writers(end.end.peer())))
+        });
+        match read {
+            None => PipeRead::Closed,
+            Some(Err(nothing)) => nothing,
+            Some(Ok((count, drained))) => {
+                drained.send();
+                PipeRead::Data(count)
+            }
+        }
+    }
+
+    /// Write for a host thread, which never waits: see [`Self::host_backlog`].
+    pub(crate) fn host_write(self, bytes: &[u8]) {
+        let written = self.with(|end, pipe| {
+            match end.end {
+                PipeEnd::Server => pipe.to_client.push(bytes),
+                PipeEnd::Client => pipe.to_server.push(bytes),
+            }
+            pipe.wake_end(end.end.peer())
+        });
+        written.unwrap_or_default().send();
+    }
+
+    /// Bytes this end has written that the peer has not read.
+    pub(crate) fn host_backlog(self) -> usize {
+        self.with(|end, pipe| match end.end {
+            PipeEnd::Server => pipe.to_client.len,
+            PipeEnd::Client => pipe.to_server.len,
+        })
+        .unwrap_or(0)
     }
 
     /// One more handle on this end.
@@ -4581,11 +4687,14 @@ pub(crate) fn handle_open_job_object_a(
     open_job(ctx, &key)
 }
 
+/// `JobObjectAssociateCompletionPortInformation`.
+const JOB_OBJECT_ASSOCIATE_COMPLETION_PORT: u64 = 7;
+
 pub(crate) fn handle_set_information_job_object(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let job_handle = ctx.engine.read_rcx()?;
-    let _class = ctx.engine.read_rdx()?;
+    let class = ctx.engine.read_rdx()? & 0xffff_ffff;
     let info_va = ctx.engine.read_r8()?;
     let info_len = usize::try_from(low_u32(
         ctx.engine.read_r9()?,
@@ -4600,6 +4709,24 @@ pub(crate) fn handle_set_information_job_object(
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     };
+    if class == JOB_OBJECT_ASSOCIATE_COMPLETION_PORT {
+        let field = |at: usize| {
+            let bytes = data.get(at..at + 8)?;
+            Some(u64::from_le_bytes(bytes.try_into().ok()?))
+        };
+        let (Some(key), Some(port)) = (field(0), field(8)) else {
+            ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
+            return ctx.finish(0);
+        };
+        // A null port ends the association.
+        job.members().port = ctx
+            .state
+            .kernel
+            .sync
+            .port(port)
+            .map(|port| (Arc::clone(port), key));
+        return ctx.finish(1);
+    }
     *job.limits() = data;
     ctx.finish(1)
 }
@@ -4660,7 +4787,8 @@ pub(crate) fn handle_is_process_in_job(
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
-    // `AssignProcessToJobObject` only says yes: no process is ever in a job.
+    // shortcut: no process says it is in a job, since a job limits nothing here;
+    // answer from `ProcessObject::jobs` once one does.
     write_u32(&mut *ctx.engine, result_ptr, 0)?;
     ctx.finish(1)
 }
@@ -5968,6 +6096,36 @@ mod tests {
         assert_eq!(h.read_u64_at(IOCP_KEY_OUT), 0x1234);
         assert_eq!(h.read_u64_at(IOCP_OVL_OUT), 0x5678);
         assert_eq!(h.state.process.last_error, 0);
+    }
+
+    /// `Start-Process -Wait` in PowerShell waits for this message.
+    #[test]
+    fn a_job_tells_its_port_when_its_last_process_ends() {
+        let mut h = Harness::new();
+        let port = h.create_port();
+        h.set_regs(0, 0, 0, 0);
+        let job = h
+            .call(crate::kernel32::handle_create_job_object_w)
+            .expect("job");
+        h.write_bytes(DATA_SCRATCH, &0x77_u64.to_le_bytes());
+        h.write_bytes(DATA_SCRATCH + 8, &port.to_le_bytes());
+        h.set_regs(job, JOB_OBJECT_ASSOCIATE_COMPLETION_PORT, DATA_SCRATCH, 16);
+        assert_eq!(h.call_ok(handle_set_information_job_object), 1);
+        let (process, object) = h.state.kernel.sync.register_process(0x4321);
+        h.set_regs(job, process, 0, 0);
+        assert_eq!(
+            h.call_ok(crate::kernel32::handle_assign_process_to_job_object),
+            1
+        );
+        object.finish(0);
+        object.finish(0);
+        for (message, pid) in [(6, 0x4321), (7, 0x4321), (4, 0)] {
+            assert_eq!(h.gqcs(port, 0).expect("message"), 1);
+            assert_eq!(h.read_u32_at(IOCP_BYTES_OUT), message);
+            assert_eq!(h.read_u64_at(IOCP_KEY_OUT), 0x77);
+            assert_eq!(h.read_u64_at(IOCP_OVL_OUT), pid);
+        }
+        assert_eq!(h.gqcs(port, 0).expect("nothing more"), 0);
     }
 
     #[test]

@@ -280,6 +280,8 @@ struct StreamQueue {
     frames_received: u64,
     /// Frames this stream's queue dropped because the guest outran the device.
     frames_dropped: u64,
+    /// The device skips it.
+    paused: bool,
 }
 
 impl StreamQueue {
@@ -350,7 +352,7 @@ impl Inner {
             *slot = 0.0;
         }
         let mut silent = true;
-        for stream in &mut self.streams {
+        for stream in self.streams.iter_mut().filter(|stream| !stream.paused) {
             if !stream.pending.is_empty() {
                 silent = false;
             }
@@ -541,6 +543,20 @@ impl AudioSink {
         inner.capture(frames);
         drop(inner);
         self.start();
+    }
+
+    /// Hold `stream` where it is, or let it go on.
+    pub fn set_paused(&self, stream: Stream, paused: bool) {
+        self.lock().stream(stream).paused = paused;
+    }
+
+    /// Drop what `stream` has not played, and end a pause.
+    pub fn clear(&self, stream: Stream) {
+        let mut inner = self.lock();
+        let queue = inner.stream(stream);
+        queue.pending.clear();
+        queue.resampler = Resampler::default();
+        queue.paused = false;
     }
 
     /// The mixer's counters.

@@ -90,6 +90,7 @@ pub fn find_handler(library: &str, name: &str) -> Option<SoftHandler> {
             crate::device_stubs::DISPATCH
         }
         "ctapi32.dll" => crate::ctapi32::DISPATCH,
+        "conpty.dll" => crate::console::conpty::DISPATCH,
         "msv1_0.dll" | "kerberos.dll" => crate::auth_packages::DISPATCH,
         "localspl.dll" => crate::localspl::DISPATCH,
         "wpcap.dll" => crate::wpcap::DISPATCH,
@@ -406,7 +407,6 @@ static WINAPI_TRAITS: [WinApiTraits; WINAPI_ID_COUNT] = {
     t[WinApiId::Kernel32Getuserdefaultlangid as u16 as usize] = guest_stub;
     t[WinApiId::Kernel32Getcommandlinea as u16 as usize] = guest_stub;
     t[WinApiId::Kernel32Getcommandlinew as u16 as usize] = guest_stub;
-    t[WinApiId::Kernel32Getcurrentdirectoryw as u16 as usize] = guest_stub;
     t[WinApiId::Kernel32Getlasterror as u16 as usize] = guest_stub;
     t[WinApiId::Kernel32Setlasterror as u16 as usize] = guest_stub;
     t[WinApiId::Kernel32Flsgetvalue as u16 as usize] = guest_stub;

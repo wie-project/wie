@@ -1,11 +1,11 @@
 //! `GetLogicalProcessorInformationEx`: the CPU topology the guest can see.
 //!
-//! The session is one logical processor — `GetSystemInfo` reports
-//! `dwNumberOfProcessors = 1` with `dwActiveProcessorMask = 1`, `cpuid` has no
-//! topology leaves (0x0B / 0x1F return zero), and `cpuid` leaf 1 advertises the
-//! package as a Haswell-class part — so every record here describes one package
-//! holding one core with one logical processor, one NUMA node in group 0, and
-//! the cache hierarchy that core sits behind.
+//! Guest threads run in parallel, so the guest sees as many logical processors
+//! as the Mac has: a program told that there is one leaves out the bus locks of
+//! its atomic operations (.NET's allocator does). `cpuid` has no topology leaves
+//! (0x0B / 0x1F return zero), and leaf 1 advertises a Haswell-class part, so the
+//! records describe one package of cores with one logical processor each, one
+//! NUMA node in group 0, and the caches those cores sit behind.
 //!
 //! The records are hand-assembled rather than built from a struct because the
 //! guest-facing layout is `winnt.h`'s, and the offsets are asserted in the
@@ -33,22 +33,51 @@ const CACHE_DATA: u32 = 2;
 /// `Relationship` and `Size` dwords.
 const HEADER_SIZE: usize = 8;
 
-/// `KAFFINITY` of the single logical processor: bit 0 of group 0.
-const PROCESSOR_MASK: u64 = 1;
+/// The logical processors of the machine, at most one group of them (64).
+pub fn processor_count() -> u32 {
+    static COUNT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let host = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        u32::try_from(host).unwrap_or(u32::MAX).min(u64::BITS)
+    })
+}
 
-/// The cache hierarchy of the core: `(level, associativity, line size, size,
-/// type)`. Haswell-class parts ship 32 KiB L1i and L1d, 256 KiB L2 and a shared
-/// L3, and nothing here contradicts the feature bits `cpuid` leaf 1 advertises.
-const CACHES: [(u8, u8, u16, u32, u32); 4] = [
+/// `KAFFINITY` of all of them, in group 0.
+pub(crate) fn processor_mask() -> u64 {
+    mask_of(processor_count())
+}
+
+fn mask_of(count: u32) -> u64 {
+    u64::MAX >> u64::BITS.saturating_sub(count).min(u64::BITS - 1)
+}
+
+/// The cache hierarchy: `(level, associativity, line size, size, type)`.
+/// Haswell-class parts ship 32 KiB L1i and L1d and 256 KiB L2 for each core and
+/// a shared L3, and nothing here contradicts the feature bits `cpuid` leaf 1
+/// advertises.
+type Cache = (u8, u8, u16, u32, u32);
+const CORE_CACHES: [Cache; 3] = [
     (1, 8, 64, 32 * 1024, CACHE_INSTRUCTION),
     (1, 8, 64, 32 * 1024, CACHE_DATA),
     (2, 8, 64, 256 * 1024, CACHE_UNIFIED),
-    (3, 16, 64, 2 * 1024 * 1024, CACHE_UNIFIED),
 ];
+const SHARED_CACHE: Cache = (3, 16, 64, 2 * 1024 * 1024, CACHE_UNIFIED);
+
+/// Every core as the affinity mask of its one logical processor.
+fn cores(count: u32) -> impl Iterator<Item = u64> {
+    (0..count.min(u64::BITS)).map(|index| 1_u64 << index)
+}
+
+/// Every cache with the processors that share it.
+fn caches(count: u32) -> impl Iterator<Item = (Cache, u64)> {
+    cores(count)
+        .flat_map(|core| CORE_CACHES.map(|cache| (cache, core)))
+        .chain([(SHARED_CACHE, mask_of(count))])
+}
 
 /// `GROUP_AFFINITY`: `Mask`, `Group`, then `WORD Reserved[3]`.
-fn push_group_affinity(out: &mut Vec<u8>) {
-    out.extend_from_slice(&PROCESSOR_MASK.to_le_bytes());
+fn push_group_affinity(out: &mut Vec<u8>, mask: u64) {
+    out.extend_from_slice(&mask.to_le_bytes());
     out.extend_from_slice(&0_u16.to_le_bytes());
     out.extend_from_slice(&[0_u8; 6]);
 }
@@ -58,12 +87,12 @@ fn push_group_affinity(out: &mut Vec<u8>) {
 ///
 /// `Flags` stays 0 (`LTP_PC_SMT` clear): the package has one logical processor
 /// per core, so it has no SMT sibling to describe.
-fn push_processor_body(out: &mut Vec<u8>) {
+fn push_processor_body(out: &mut Vec<u8>, mask: u64) {
     out.push(0);
     out.push(0);
     out.extend_from_slice(&[0_u8; 20]);
     out.extend_from_slice(&1_u16.to_le_bytes());
-    push_group_affinity(out);
+    push_group_affinity(out, mask);
 }
 
 /// Header plus body, with `Size` filled in as the whole record's byte length.
@@ -74,25 +103,25 @@ fn push_record(out: &mut Vec<u8>, relationship: u32, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-fn push_processor_record(out: &mut Vec<u8>, relationship: u32) {
+fn push_processor_record(out: &mut Vec<u8>, relationship: u32, mask: u64) {
     let mut body = Vec::new();
-    push_processor_body(&mut body);
+    push_processor_body(&mut body, mask);
     push_record(out, relationship, &body);
 }
 
 /// `NodeNumber`, `BYTE Reserved[18]`, `GroupCount`, one `GROUP_AFFINITY`.
-fn push_numa_node_record(out: &mut Vec<u8>) {
+fn push_numa_node_record(out: &mut Vec<u8>, mask: u64) {
     let mut body = Vec::new();
     body.extend_from_slice(&0_u32.to_le_bytes());
     body.extend_from_slice(&[0_u8; 18]);
     body.extend_from_slice(&1_u16.to_le_bytes());
-    push_group_affinity(&mut body);
+    push_group_affinity(&mut body, mask);
     push_record(out, RELATION_NUMA_NODE, &body);
 }
 
 /// `Level`, `Associativity`, `LineSize`, `CacheSize`, `Type`,
 /// `BYTE Reserved[18]`, `GroupCount`, one `GROUP_AFFINITY`.
-fn push_cache_record(out: &mut Vec<u8>, cache: (u8, u8, u16, u32, u32)) {
+fn push_cache_record(out: &mut Vec<u8>, cache: Cache, mask: u64) {
     let (level, associativity, line_size, cache_size, cache_type) = cache;
     let mut body = Vec::new();
     body.push(level);
@@ -102,23 +131,24 @@ fn push_cache_record(out: &mut Vec<u8>, cache: (u8, u8, u16, u32, u32)) {
     body.extend_from_slice(&cache_type.to_le_bytes());
     body.extend_from_slice(&[0_u8; 18]);
     body.extend_from_slice(&1_u16.to_le_bytes());
-    push_group_affinity(&mut body);
+    push_group_affinity(&mut body, mask);
     push_record(out, RELATION_CACHE, &body);
 }
 
 /// `MaximumGroupCount`, `ActiveGroupCount`, `BYTE Reserved[20]`, then one
 /// `PROCESSOR_GROUP_INFO`: `MaximumProcessorCount`, `ActiveProcessorCount`,
 /// `BYTE Reserved[38]`, `ActiveProcessorMask`.
-fn push_group_record(out: &mut Vec<u8>) {
+fn push_group_record(out: &mut Vec<u8>, count: u32) {
     const PROCESSOR_GROUP_INFO_SIZE: usize = 48;
     let mut body = Vec::new();
     body.extend_from_slice(&1_u16.to_le_bytes());
     body.extend_from_slice(&1_u16.to_le_bytes());
     body.extend_from_slice(&[0_u8; 20]);
-    body.push(1);
-    body.push(1);
+    let processors = u8::try_from(count).unwrap_or(u8::MAX);
+    body.push(processors);
+    body.push(processors);
     body.extend_from_slice(&[0_u8; 38]);
-    body.extend_from_slice(&PROCESSOR_MASK.to_le_bytes());
+    body.extend_from_slice(&mask_of(count).to_le_bytes());
     debug_assert_eq!(
         body.len(),
         24 + PROCESSOR_GROUP_INFO_SIZE,
@@ -127,35 +157,42 @@ fn push_group_record(out: &mut Vec<u8>) {
     push_record(out, RELATION_GROUP, &body);
 }
 
-/// The record buffer for `relationship`, or `None` when the value is not a
-/// relationship this guest can have.
+/// The record buffer for `relationship` on a machine of `count` processors, or
+/// `None` when the value is not a relationship this guest can have.
 ///
 /// `None` is the Windows `ERROR_INVALID_PARAMETER` answer: the values above
 /// `RelationGroup` (`RelationProcessorDie` and friends) exist on Windows 11
 /// only, and reporting them from a Windows 10 build would contradict
 /// `GetVersion`.
-fn topology_records(relationship: u32) -> Option<Vec<u8>> {
+fn topology_records(relationship: u32, count: u32) -> Option<Vec<u8>> {
     let mut out = Vec::new();
+    let everyone = mask_of(count);
     match relationship {
-        RELATION_PROCESSOR_CORE => push_processor_record(&mut out, RELATION_PROCESSOR_CORE),
+        RELATION_PROCESSOR_CORE => {
+            for core in cores(count) {
+                push_processor_record(&mut out, RELATION_PROCESSOR_CORE, core);
+            }
+        }
         RELATION_PROCESSOR_PACKAGE => {
-            push_processor_record(&mut out, RELATION_PROCESSOR_PACKAGE);
+            push_processor_record(&mut out, RELATION_PROCESSOR_PACKAGE, everyone);
         }
-        RELATION_NUMA_NODE => push_numa_node_record(&mut out),
+        RELATION_NUMA_NODE => push_numa_node_record(&mut out, everyone),
         RELATION_CACHE => {
-            for cache in CACHES {
-                push_cache_record(&mut out, cache);
+            for (cache, mask) in caches(count) {
+                push_cache_record(&mut out, cache, mask);
             }
         }
-        RELATION_GROUP => push_group_record(&mut out),
+        RELATION_GROUP => push_group_record(&mut out, count),
         RELATION_ALL => {
-            push_processor_record(&mut out, RELATION_PROCESSOR_CORE);
-            push_processor_record(&mut out, RELATION_PROCESSOR_PACKAGE);
-            push_numa_node_record(&mut out);
-            for cache in CACHES {
-                push_cache_record(&mut out, cache);
+            for one in [
+                RELATION_PROCESSOR_CORE,
+                RELATION_PROCESSOR_PACKAGE,
+                RELATION_NUMA_NODE,
+                RELATION_CACHE,
+                RELATION_GROUP,
+            ] {
+                out.extend(topology_records(one, count)?);
             }
-            push_group_record(&mut out);
         }
         _ => return None,
     }
@@ -183,7 +220,7 @@ pub fn handle_get_logical_processor_information_ex(
             .set_process_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
-    let Some(records) = topology_records(relationship) else {
+    let Some(records) = topology_records(relationship, processor_count()) else {
         ctx.last_error()
             .set_process_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
@@ -212,12 +249,12 @@ pub fn handle_get_logical_processor_information_ex(
 /// union (`ULONGLONG Reserved[2]` sets its size and 8-byte alignment).
 const LEGACY_RECORD_SIZE: usize = 32;
 
-/// The legacy record set: core, the caches, package, NUMA node. Fixed-size
+/// The legacy record set: cores, the caches, package, NUMA node. Fixed-size
 /// records carry no group data, so `RelationGroup` has no legacy form.
-fn legacy_topology_records() -> Vec<u8> {
-    fn push(out: &mut Vec<u8>, relationship: u32, union: &[u8]) {
+fn legacy_topology_records(count: u32) -> Vec<u8> {
+    fn push(out: &mut Vec<u8>, mask: u64, relationship: u32, union: &[u8]) {
         let start = out.len();
-        out.extend_from_slice(&PROCESSOR_MASK.to_le_bytes());
+        out.extend_from_slice(&mask.to_le_bytes());
         out.extend_from_slice(&relationship.to_le_bytes());
         out.extend_from_slice(&[0_u8; 4]);
         out.extend_from_slice(union);
@@ -225,18 +262,25 @@ fn legacy_topology_records() -> Vec<u8> {
     }
     let mut out = Vec::new();
     // `ProcessorCore.Flags` = 0: no SMT sibling.
-    push(&mut out, RELATION_PROCESSOR_CORE, &[0]);
-    for (level, associativity, line_size, cache_size, cache_type) in CACHES {
+    for core in cores(count) {
+        push(&mut out, core, RELATION_PROCESSOR_CORE, &[0]);
+    }
+    for ((level, associativity, line_size, cache_size, cache_type), mask) in caches(count) {
         // `CACHE_DESCRIPTOR`: Level, Associativity, LineSize, Size, Type.
         let mut cache = vec![level, associativity];
         cache.extend_from_slice(&line_size.to_le_bytes());
         cache.extend_from_slice(&cache_size.to_le_bytes());
         cache.extend_from_slice(&cache_type.to_le_bytes());
-        push(&mut out, RELATION_CACHE, &cache);
+        push(&mut out, mask, RELATION_CACHE, &cache);
     }
-    push(&mut out, RELATION_PROCESSOR_PACKAGE, &[]);
+    push(&mut out, mask_of(count), RELATION_PROCESSOR_PACKAGE, &[]);
     // `NumaNode.NodeNumber` = 0.
-    push(&mut out, RELATION_NUMA_NODE, &0_u32.to_le_bytes());
+    push(
+        &mut out,
+        mask_of(count),
+        RELATION_NUMA_NODE,
+        &0_u32.to_le_bytes(),
+    );
     out
 }
 
@@ -258,7 +302,7 @@ pub fn handle_get_logical_processor_information(
             .set_process_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
-    let records = legacy_topology_records();
+    let records = legacy_topology_records(processor_count());
     let required = u32::try_from(records.len()).context("record buffer exceeds a u32 length")?;
     let capacity = read_u32(engine, returned_length_va).context(API)?;
     if buffer_va == 0 || capacity < required {
@@ -283,7 +327,7 @@ mod tests {
 
     /// Where a test puts the caller's records, and its length dword.
     const BUFFER_VA: u64 = 0x2000;
-    const LENGTH_VA: u64 = 0x3000;
+    const LENGTH_VA: u64 = 0x1F00;
 
     fn u16_at(bytes: &[u8], offset: usize) -> u16 {
         let field = bytes.get(offset..offset + 2).expect("two bytes");
@@ -373,12 +417,17 @@ mod tests {
                 .expect("read length");
             (result.return_value, u32::from_le_bytes(length))
         };
-        assert_eq!(run(&mut engine, 0, 0), (0, 7 * 32), "size query");
-        assert_eq!(run(&mut engine, BUFFER_VA, 7 * 32), (1, 7 * 32), "filled");
-        let mut records = vec![0_u8; 7 * 32];
+        let expected = legacy_topology_records(processor_count());
+        let size = u32::try_from(expected.len()).expect("fits u32");
+        assert_eq!(run(&mut engine, 0, 0), (0, size), "size query");
+        assert_eq!(run(&mut engine, BUFFER_VA, size), (1, size), "filled");
+        let mut records = vec![0_u8; expected.len()];
         engine
             .mem_read(BUFFER_VA, &mut records)
             .expect("read records");
+        assert_eq!(records, expected);
+
+        let records = legacy_topology_records(1);
         assert_eq!(u64_at(&records, 0), 1, "ProcessorMask");
         assert_eq!(u32_at(&records, 8), RELATION_PROCESSOR_CORE);
         assert_eq!(u32_at(&records, 32 + 8), RELATION_CACHE);
@@ -391,11 +440,10 @@ mod tests {
     }
 
     /// The `PROCESSOR_RELATIONSHIP` record is 48 bytes, with `GroupCount = 1`
-    /// and the single processor in bit 0 of group 0 — the processor
-    /// `GetSystemInfo` reports.
+    /// and the core's one processor in the mask of group 0.
     #[test]
     fn processor_core_record_matches_the_sdk_layout() {
-        let records = topology_records(RELATION_PROCESSOR_CORE).expect("core records");
+        let records = topology_records(RELATION_PROCESSOR_CORE, 1).expect("core records");
         assert_eq!(records.len(), 48, "one 48-byte core record");
         assert_eq!(u32_at(&records, 0), RELATION_PROCESSOR_CORE, "Relationship");
         assert_eq!(u32_at(&records, 4), 48, "Size");
@@ -407,13 +455,31 @@ mod tests {
         assert_eq!(u16_at(&records, 40), 0, "GroupMask[0].Group");
     }
 
+    /// Four processors: a core for each, all of them in the package, and only
+    /// the last-level cache shared.
+    #[test]
+    fn every_processor_is_a_core_of_its_own() {
+        let masks = |relationship, size: usize, at: usize| -> Vec<u64> {
+            let records = topology_records(relationship, 4).expect("records");
+            let each = records.chunks_exact(size);
+            each.map(|record| u64_at(record, at)).collect()
+        };
+        assert_eq!(masks(RELATION_PROCESSOR_CORE, 48, 32), [1, 2, 4, 8]);
+        assert_eq!(masks(RELATION_PROCESSOR_PACKAGE, 48, 32), [15]);
+        assert_eq!(masks(RELATION_NUMA_NODE, 48, 32), [15]);
+        assert_eq!(masks(RELATION_GROUP, 80, 72), [15]);
+        let caches = masks(RELATION_CACHE, 56, 40);
+        assert_eq!(caches, [1, 1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8, 15]);
+        assert_eq!(mask_of(64), u64::MAX);
+    }
+
     /// A cache record is 56 bytes: `Level`, `Associativity`, `LineSize`,
     /// `CacheSize`, `Type`, `GroupCount`, `Mask`.
     #[test]
     fn cache_records_match_the_sdk_layout() {
-        let records = topology_records(RELATION_CACHE).expect("cache records");
-        assert_eq!(records.len(), 56 * CACHES.len(), "one 56-byte record each");
-        for (index, cache) in CACHES.into_iter().enumerate() {
+        let records = topology_records(RELATION_CACHE, 1).expect("cache records");
+        assert_eq!(records.len(), 56 * 4, "one 56-byte record each");
+        for (index, (cache, _mask)) in caches(1).enumerate() {
             let offset = index * 56;
             let (level, associativity, line_size, cache_size, cache_type) = cache;
             assert_eq!(u32_at(&records, offset), RELATION_CACHE, "Relationship");
@@ -436,7 +502,7 @@ mod tests {
     /// caches and the group — in a buffer a guest can walk without gaps.
     #[test]
     fn relation_all_covers_every_relationship() {
-        let records = topology_records(RELATION_ALL).expect("all records");
+        let records = topology_records(RELATION_ALL, 1).expect("all records");
         assert_eq!(
             walk(&records),
             vec![
@@ -460,8 +526,12 @@ mod tests {
     #[test]
     fn null_buffer_reports_the_required_length() {
         let (result, length) = call(RELATION_ALL, 0, 0);
-        let required =
-            u32::try_from(topology_records(RELATION_ALL).expect("all records").len()).expect("u32");
+        let required = u32::try_from(
+            topology_records(RELATION_ALL, processor_count())
+                .expect("all records")
+                .len(),
+        )
+        .expect("u32");
         assert_eq!(result, 0, "the size query fails");
         assert_eq!(length, required, "ReturnedLength is the required size");
     }
@@ -472,8 +542,12 @@ mod tests {
     fn short_buffer_is_refused_without_writing() {
         let mut engine = test_engine();
         let mut state = test_state();
-        let required =
-            u32::try_from(topology_records(RELATION_ALL).expect("all records").len()).expect("u32");
+        let required = u32::try_from(
+            topology_records(RELATION_ALL, processor_count())
+                .expect("all records")
+                .len(),
+        )
+        .expect("u32");
         engine
             .mem_write(LENGTH_VA, &(required - 1).to_le_bytes())
             .expect("seed ReturnedLength");
@@ -506,7 +580,7 @@ mod tests {
     /// record set.
     #[test]
     fn exact_buffer_is_filled_and_succeeds() {
-        let records = topology_records(RELATION_ALL).expect("all records");
+        let records = topology_records(RELATION_ALL, processor_count()).expect("all records");
         let required = u32::try_from(records.len()).expect("fits u32");
         let mut engine = test_engine();
         let mut state = test_state();

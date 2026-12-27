@@ -209,21 +209,34 @@ pub(super) fn show_task_dialog(
 /// window, is skipped. Runs on the main (event-loop) thread, where AppKit
 /// ordering is valid.
 #[cfg(target_os = "macos")]
-#[expect(unsafe_code)]
 pub(super) fn order_window_front(window: &Arc<Window>) {
+    if let Some(ns_window) = ns_window_of(window) {
+        ns_window.orderFront(None);
+    }
+}
+
+/// Make a window cover its screen between the menu bar and the Dock, at once.
+#[cfg(target_os = "macos")]
+pub(super) fn fill_screen(window: &Arc<Window>) {
+    if let Some(ns_window) = ns_window_of(window)
+        && let Some(screen) = ns_window.screen()
+    {
+        ns_window.setFrame_display(screen.visibleFrame(), true);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code)]
+fn ns_window_of(window: &Arc<Window>) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
     use objc2_app_kit::NSView;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(handle) = window.window_handle() else {
-        return;
-    };
+    let handle = window.window_handle().ok()?;
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return;
+        return None;
     };
     // SAFETY: `ns_view` is the live NSView backing this winit window — winit
     // retains it for the window's lifetime, and this runs on the main thread
     // where the AppKit view hierarchy is valid.
     let view: &NSView = unsafe { &*appkit.ns_view.as_ptr().cast::<NSView>() };
-    if let Some(ns_window) = view.window() {
-        ns_window.orderFront(None);
-    }
+    view.window()
 }

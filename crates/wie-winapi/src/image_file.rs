@@ -2,14 +2,13 @@
 
 use anyhow::{Context, Result};
 use std::fs::File;
-use std::io::Read as _;
 use std::ops::Deref;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 /// Files up to this size are read. Mapping one costs more than copying it, and
 /// a copy cannot change under its reader.
-const READ_UP_TO: u64 = 1 << 20;
+pub(crate) const READ_UP_TO: u64 = 1 << 20;
 
 /// The contents of a main module's file, kept for the life of its process.
 ///
@@ -69,24 +68,41 @@ impl ImageFile {
     ///
     /// The file cannot be opened, read or mapped.
     pub fn open(path: &Path) -> Result<Self> {
-        let mut file = File::open(path)
-            .with_context(|| format!("failed to read PE file: {}", path.display()))?;
+        let mapped = Self::map(path)?;
+        Ok(match mapped {
+            Self::Mapped { bytes, .. } if bytes.len() as u64 <= READ_UP_TO => {
+                Self::Owned(bytes.to_vec())
+            }
+            large => large,
+        })
+    }
+
+    /// [`Self::open`] for a reader that is done with it soon.
+    ///
+    /// Reading a DLL into a `Vec` and freeing it after the sections are copied
+    /// looks free but is not: macOS keeps the freed pages dirty in the malloc zone
+    /// for the life of the process, and `shell32.dll` alone is 10 MB. A mapping's
+    /// pages stay clean and file-backed.
+    pub(crate) fn map(path: &Path) -> Result<Self> {
+        let file = File::open(path)
+            .with_context(|| format!("failed to open PE file: {}", path.display()))?;
         let version = FileVersion::of(&file)
             .with_context(|| format!("failed to stat PE file: {}", path.display()))?;
-        if version.bytes > READ_UP_TO {
-            let bytes = map_file(&file)
-                .with_context(|| format!("failed to map PE file: {}", path.display()))?;
-            return Ok(Self::Mapped {
-                file,
-                version,
-                bytes,
-            });
+        let mut bytes = map_file(&file)
+            .with_context(|| format!("failed to map PE file: {}", path.display()))?;
+        if let Some((at, size)) = wie_pe::uneven_exception_directory(&bytes) {
+            // On a page of its own; the file and the other pages stay shared.
+            let mut changed = bytes.make_mut()?;
+            if let Some(field) = changed.get_mut(at..at.saturating_add(4)) {
+                field.copy_from_slice(&size.to_le_bytes());
+            }
+            bytes = changed.make_read_only()?;
         }
-        let mut bytes = Vec::with_capacity(usize::try_from(version.bytes).unwrap_or(0));
-        let _length = file
-            .read_to_end(&mut bytes)
-            .with_context(|| format!("failed to read PE file: {}", path.display()))?;
-        Ok(Self::Owned(bytes))
+        Ok(Self::Mapped {
+            file,
+            version,
+            bytes,
+        })
     }
 }
 
@@ -113,26 +129,11 @@ impl Deref for ImageFile {
     }
 }
 
-/// Map a guest PE file read-only.
-///
-/// Reading the file into a `Vec` and freeing it after the sections are copied
-/// looks free but is not: macOS keeps the freed pages dirty in the malloc zone
-/// for the life of the process, and `shell32.dll` alone is 10 MB — the whole
-/// measured `MALLOC_SMALL` footprint. A mapping's pages stay clean and
-/// file-backed, and the kernel can drop them under pressure.
-///
-/// The DLL loader parses and copies sections out of the bytes and then drops the
-/// mapping; only a large main module keeps its own (see [`ImageFile`]).
-pub(crate) fn map_pe_file(path: &Path) -> Result<memmap2::Mmap> {
-    let file =
-        File::open(path).with_context(|| format!("failed to open PE file: {}", path.display()))?;
-    map_file(&file).with_context(|| format!("failed to map PE file: {}", path.display()))
-}
-
-/// Map a whole file read-only.
+/// Map a whole file read-only. The mapping is private, so [`ImageFile::map`] can
+/// correct a header in its own copy of the page.
 #[expect(
     unsafe_code,
-    reason = "one `Mmap::map` call, which the compiler requires to vouch for: \
+    reason = "one mapping call, which the compiler requires to vouch for: \
               the mapping aliases the file, so a concurrent truncation leaves \
               the tail unmapped and touching it raises SIGBUS. Guest DLLs are \
               written only by seeding, before any load; an installer replaces a \
@@ -141,5 +142,5 @@ pub(crate) fn map_pe_file(path: &Path) -> Result<memmap2::Mmap> {
 pub(crate) fn map_file(file: &File) -> std::io::Result<memmap2::Mmap> {
     // SAFETY: the mapping is read-only (`Mmap`, not `MmapMut`), and no file
     // given here is truncated while it is in use (see the reason above).
-    unsafe { memmap2::Mmap::map(file) }
+    unsafe { memmap2::MmapOptions::new().map_copy_read_only(file) }
 }

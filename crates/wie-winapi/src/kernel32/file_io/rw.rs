@@ -1,3 +1,4 @@
+use crate::console::line_edit::Request;
 use crate::console::stdin::{self, HostInput};
 use crate::win64_args::arg;
 
@@ -124,12 +125,12 @@ pub fn handle_read_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     if handle == FAKE_STDIN_HANDLE {
         // A prompt must be on screen before the guest waits for the answer.
         state.flush_console();
-        let raw = state.console().input_mode & crate::console::ENABLE_LINE_INPUT == 0
+        let raw = state.console().input_mode() & crate::console::ENABLE_LINE_INPUT == 0
             && state.file_io.stdin_mode == crate::GuestStdinMode::LiveHost
-            && crate::console::host_term::is_tty();
+            && state.console().is_tty();
         let empty = state.file_io.stdin_cursor >= state.file_io.stdin_bytes.len();
         if empty && state.file_io.stdin_mode == crate::GuestStdinMode::LiveHost {
-            return stdin::refill(ctx, raw, |ctx, input| match input {
+            return stdin::refill(ctx, raw, Request::default(), |ctx, input| match input {
                 HostInput::Bytes(_) => read_stdin_buffer(ctx),
                 // Host EOF → success with 0 bytes (already zeroed count).
                 HostInput::Eof => {
@@ -320,7 +321,11 @@ pub fn handle_write_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
         }
         // Behind output still waiting for its frame boundary, queue; otherwise
         // write through.
-        if handle == FAKE_STDOUT_HANDLE && !state.console().stream_buf.is_empty() {
+        if state.console().pty.is_some() {
+            let text = crate::console::codepage::terminal_text(state.console(), data);
+            crate::console::api::emit_text_from_bytes(state, &text);
+            state.flush_console();
+        } else if handle == FAKE_STDOUT_HANDLE && !state.console().stream_buf.is_empty() {
             crate::console::api::emit_text_from_bytes(state, &data);
         } else {
             write_host_console_handle(handle, &data);

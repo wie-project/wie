@@ -3,7 +3,7 @@
 //!
 //! Raw key/mouse mapping lives in [`crate::gui::input`]; this module owns the
 //! guest-message construction (the WM_* posts) and the per-window present
-//! (`RedrawRequested`) and resize (`Resized`/settle) accounting that share the
+//! (`RedrawRequested`) and resize (`Resized`) accounting that share the
 //! dispatch. The trait impl in `super` delegates here, so the event path is
 //! behavior-identical to a single in-place handler.
 //!
@@ -34,12 +34,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::WindowId;
 
-use wie_runtime::host::{ClientPoint, HostMouseButton};
+use wie_runtime::host::{ClientPoint, HOST_GEOMETRY_WPARAM, HostMouseButton};
 
-use super::{RESIZE_SETTLE_MS, WHEEL_DELTA, WieApp, client_origin, post_host_move, wheel_notches};
+use super::{WHEEL_DELTA, WieApp, client_origin, post_host_move, wheel_steps};
 use crate::gui::input;
 
 // Whether a present actually drew its frame — the RedrawRequested arm records
@@ -83,12 +83,7 @@ fn left_press_message(
 impl WieApp {
     /// The winit `WindowEvent` handler body — guest-message translation plus
     /// the present/resize dispatch, on the event-loop thread.
-    pub(super) fn dispatch_window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        window_id: WindowId,
-        event: WindowEvent,
-    ) {
+    pub(super) fn dispatch_window_event(&mut self, window_id: WindowId, event: WindowEvent) {
         // Handle events that need early processing before the runtime guard.
         match &event {
             WindowEvent::CloseRequested => {
@@ -120,12 +115,23 @@ impl WieApp {
                 // GetAsyncKeyState / IsDialogMessage (Shift+Tab) see
                 // real key state, not stale zeros.
                 handle.set_key_state(vk, pressed);
-                let is_alt = matches!(
+                self.held_keys.retain(|held| *held != vk);
+                if pressed {
+                    self.held_keys.push(vk);
+                }
+                let is_alt_key = matches!(
                     event.physical_key,
                     winit::keyboard::PhysicalKey::Code(
                         winit::keyboard::KeyCode::AltLeft | winit::keyboard::KeyCode::AltRight
                     )
                 );
+                let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+                let plain = event.key_without_modifiers();
+                let is_altgr = event
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| input::option_is_altgr(text, plain.to_text()));
+                let is_alt = is_alt_key || (self.modifiers.alt_key() && !ctrl && !is_altgr);
                 // Windows sends WM_SYSKEY* INSTEAD of WM_KEY*, not in addition:
                 // the system-key variant is chosen by whether `Alt` is held, so
                 // an Alt+key press is one message, not two.
@@ -135,7 +141,13 @@ impl WieApp {
                     (false, true) => input::WM_SYSKEYUP,
                     (false, false) => input::WM_KEYUP,
                 };
-                let lparam = input::key_lparam(vk, side, pressed);
+                let mut lparam = input::key_lparam(vk, side, pressed);
+                if event.repeat {
+                    lparam |= input::PREVIOUS_DOWN;
+                }
+                if is_alt && pressed {
+                    lparam |= input::ALT_HELD;
+                }
                 // Raw input first: `RIDEV_EXCLUDE` (winuser.h:6468) asks for
                 // the legacy WM_KEY* messages of the keyboard class to be
                 // suppressed in favour of WM_INPUT, and the WM_CHARs translated
@@ -147,9 +159,23 @@ impl WieApp {
                     return;
                 }
                 handle.post_message(hwnd, key_message, u64::from(vk), lparam);
-                if pressed && let Some(ref text) = event.text {
-                    for c in text.chars() {
-                        handle.post_message(hwnd, input::WM_CHAR, u64::from(c as u32), 0);
+                if !pressed {
+                    return;
+                }
+                let (char_message, text) = if is_alt {
+                    (input::WM_SYSCHAR, plain.to_text())
+                } else {
+                    (input::WM_CHAR, event.text.as_deref())
+                };
+                for typed in text.unwrap_or_default().chars() {
+                    let character = if ctrl && !is_altgr {
+                        input::control_char(typed)
+                    } else {
+                        Some(typed)
+                    };
+                    if let Some(character) = character {
+                        let wparam = u64::from(u32::from(character));
+                        handle.post_message(hwnd, char_message, wparam, lparam);
                     }
                 }
                 return;
@@ -269,6 +295,9 @@ impl WieApp {
                         return;
                     }
                 }
+                if let Some(presenter) = rt.surface.as_mut() {
+                    presenter.present_children(&handle.child_frames(rt.hwnd.as_u64()));
+                }
                 if let Some(frame) = frame {
                     let (dst_w, dst_h) = {
                         let size = rt.window.inner_size();
@@ -340,6 +369,12 @@ impl WieApp {
                                 handle.store_spare_buffer(rt.hwnd.as_u64(), vec);
                             }
                             rt.last_presented = Some((frame_generation, dst_w, dst_h));
+                            tracing::debug!(
+                                target: "wiegui",
+                                hwnd = rt.hwnd.as_u64(),
+                                generation = frame_generation,
+                                "frame on screen"
+                            );
                             // The frame reached the screen — the next present
                             // starts with a fresh retry budget.
                             rt.note_present_drawn();
@@ -387,20 +422,17 @@ impl WieApp {
                 // cursor (window_at_in roots at the event window's hwnd).
                 let (target, rx, ry) =
                     self.mouse_target(handle, event_hwnd.unwrap_or(primary_hwnd), event_sf);
-                let lparam = input::make_lparam(rx, ry);
+                let lparam = input::make_lparam(rx as u16, ry as u16);
                 // Synthesized RAWMOUSE for the same event: a RELATIVE report
                 // carrying the movement since the previous report, which is the
                 // one encoding WIE can state exactly. `last_raw_cursor` is the
                 // last position this lane reported, so the first move after a
                 // window opens reports no movement (there was none to report).
                 let (dx, dy) = match self.last_raw_cursor {
-                    Some((px, py)) => (
-                        i32::from(rx).saturating_sub(px),
-                        i32::from(ry).saturating_sub(py),
-                    ),
+                    Some((px, py)) => (rx.saturating_sub(px), ry.saturating_sub(py)),
                     None => (0, 0),
                 };
-                self.last_raw_cursor = Some((i32::from(rx), i32::from(ry)));
+                self.last_raw_cursor = Some((rx, ry));
                 // Windows re-asks for the cursor when the pointer moves onto a
                 // different window; a move inside one window does not.
                 if self.cursor_target != Some(target) {
@@ -425,8 +457,8 @@ impl WieApp {
                         input::WM_MOUSEMOVE,
                         u64::from(mk),
                         lparam,
-                        i32::from(rx),
-                        i32::from(ry),
+                        rx,
+                        ry,
                     );
                 }
                 // Mirror the cursor into guest-screen space for GetCursorPos
@@ -517,31 +549,22 @@ impl WieApp {
                     event_hwnd,
                     host_button,
                     pressed,
-                    ClientPoint::new(i32::from(rx), i32::from(ry)),
+                    ClientPoint::new(rx, ry),
                     u32::from(mk),
                 );
                 if handle.legacy_mouse_input_excluded(target) {
                     return;
                 }
-                let lparam = input::make_lparam(rx, ry);
+                let lparam = input::make_lparam(rx as u16, ry as u16);
                 // Windows asks for the cursor before every button message (the
                 // click may start a mode in which the app hides it).
                 self.post_set_cursor(handle, target, msg);
                 // MSG.pt in lParam's child-relative space (see CursorMoved).
-                handle.post_message_at(
-                    target,
-                    msg,
-                    u64::from(mk),
-                    lparam,
-                    i32::from(rx),
-                    i32::from(ry),
-                );
+                handle.post_message_at(target, msg, u64::from(mk), lparam, rx, ry);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                // Keep the deltas in float units so trackpad pixel deltas
-                // accumulate toward whole notches (see `wheel_notches`):
-                // truncating each event to i32 first would drop every
-                // sub-120 trackpad flick before the accumulator sees it.
+                // Keep the deltas in float units so no part of a slow trackpad
+                // gesture is lost (see `wheel_steps`).
                 let (delta_x, delta_y) = match delta {
                     winit::event::MouseScrollDelta::LineDelta(x, y) => {
                         (x * WHEEL_DELTA, y * WHEEL_DELTA)
@@ -553,14 +576,21 @@ impl WieApp {
                     // convert back — without this a Retina (2×) gesture
                     // accumulates twice as many notches. The delta helper
                     // keeps fractional precision for slow scrolling,
-                    // unlike the rounded coordinate conversion.
+                    // unlike the rounded coordinate conversion. Windows apps
+                    // scroll about 100 pixels per 120-unit notch, so the
+                    // content keeps up with the fingers at 1.2 per pixel.
                     winit::event::MouseScrollDelta::PixelDelta(pos) => (
-                        input::physical_delta_to_logical(pos.x, event_sf) as f32,
-                        input::physical_delta_to_logical(pos.y, event_sf) as f32,
+                        input::physical_delta_to_logical(pos.x, event_sf) as f32 * 1.2,
+                        input::physical_delta_to_logical(pos.y, event_sf) as f32 * 1.2,
                     ),
                 };
-                let notch_x = wheel_notches(&mut self.wheel_accum_x, delta_x);
-                let notch_y = wheel_notches(&mut self.wheel_accum_y, delta_y);
+                // winit's positive x reveals content on the left, a positive
+                // `WM_MOUSEHWHEEL` on the right.
+                let delta_x = -delta_x;
+                let notch_x = wheel_steps(&mut self.wheel_accum_x, delta_x, WHEEL_DELTA);
+                let notch_y = wheel_steps(&mut self.wheel_accum_y, delta_y, WHEEL_DELTA);
+                let fine_x = wheel_steps(&mut self.wheel_fine_x, delta_x, 1.0);
+                let fine_y = wheel_steps(&mut self.wheel_fine_y, delta_y, 1.0);
                 // Feed the DirectInput mouse report's relative `lZ` (mirror
                 // only, no big guest lock). Whole notches, not the raw host
                 // delta, so a trackpad flick that has not yet reached a notch
@@ -593,25 +623,24 @@ impl WieApp {
                     origin_x.saturating_add(input::physical_to_logical(cx, event_sf) as i32);
                 let screen_y =
                     origin_y.saturating_add(input::physical_to_logical(cy, event_sf) as i32);
-                for (horizontal, notches) in [(false, notch_y), (true, notch_x)] {
-                    if notches == 0 {
+                for (horizontal, notches, delta) in
+                    [(false, notch_y, fine_y), (true, notch_x, fine_x)]
+                {
+                    if notches != 0 {
+                        handle.post_raw_mouse_wheel(
+                            target,
+                            event_hwnd,
+                            horizontal,
+                            notches,
+                            ClientPoint::new(rx, ry),
+                            u32::from(mk),
+                        );
+                    }
+                    if excluded || delta == 0 {
                         continue;
                     }
-                    handle.post_raw_mouse_wheel(
-                        target,
-                        event_hwnd,
-                        horizontal,
-                        notches,
-                        ClientPoint::new(i32::from(rx), i32::from(ry)),
-                        u32::from(mk),
-                    );
-                    if excluded {
-                        continue;
-                    }
-                    // Whole notches re-emitted as a signed 120-unit delta
-                    // (exact in i32; the u16 wrap carries the sign, which
-                    // the guest reads back as i16).
-                    let delta = (notches as f32 * WHEEL_DELTA) as i32;
+                    // The u16 wrap carries the sign, which the guest reads
+                    // back as i16.
                     let wparam = input::make_wparam(mk, delta as u16);
                     handle.post_message_at(
                         target,
@@ -705,6 +734,11 @@ impl WieApp {
                 let target = event_hwnd.unwrap_or(primary_hwnd);
                 handle.post_message(target, input::WM_ACTIVATE, input::WA_INACTIVE, 0);
                 handle.post_message(target, input::WM_KILLFOCUS, 0, 0);
+                // Their release goes to the next app: without this a Cmd+Tab
+                // leaves Ctrl stuck down.
+                for vk in self.held_keys.drain(..) {
+                    handle.set_key_state(vk, false);
+                }
                 // Force the pointer visible: a hidden system pointer over an
                 // unfocused window is a macOS usability trap (nothing on
                 // screen shows where it is), and the guest's wish is restored
@@ -735,24 +769,29 @@ impl WieApp {
                 if let Some(presenter) = rt.surface.as_mut() {
                     presenter.resize(size.width.max(1), size.height.max(1));
                 }
-                let w = size.width.max(1);
-                let h = size.height.max(1);
-                // Debounce: remember the latest size; the final WM_SIZE is
-                // posted only once the drag settles (see about_to_wait),
-                // so the guest reallocates its DIB exactly once.
-                //
-                // Do NOT update the guest-visible window record here.  The
-                // record must stay at the size the guest has actually been
-                // told (last WM_SIZE) until the settle posts the new one —
-                // otherwise a mid-drag timer WM_PAINT resolves BitBlt to
-                // the growing size, ensure_surface reallocates zero-padded,
-                // the old-size DIB only partially fills it, and the
-                // published frame has a zero strip ("bg doesn't cover").
-                rt.pending_size = Some((w, h));
-                rt.last_resize = Some(Instant::now());
-                event_loop.set_control_flow(ControlFlow::WaitUntil(
-                    Instant::now() + Duration::from_millis(RESIZE_SETTLE_MS),
-                ));
+                // The guest lays out at every step of the drag, as on Windows;
+                // the queue keeps only the newest size, so a slow guest skips
+                // the steps in between. Guest sizes are LOGICAL 96-DPI.
+                let size = input::physical_size_to_dimension(
+                    size.width.max(1),
+                    size.height.max(1),
+                    rt.scale_factor,
+                );
+                if rt.last_sent_size != Some(size) {
+                    rt.last_sent_size = Some(size);
+                    let hwnd = rt.hwnd;
+                    // Together with the post, so that GetClientRect matches the
+                    // size the guest is about to recreate its DIB at.
+                    handle.resize_window(hwnd, size);
+                    handle.post_message(
+                        hwnd.as_u64(),
+                        input::WM_SIZE,
+                        HOST_GEOMETRY_WPARAM,
+                        input::size_to_wm_size_lparam(size),
+                    );
+                    handle.post_message(hwnd.as_u64(), input::WM_PAINT, 0, 0);
+                    tracing::debug!("WM_SIZE {}x{}", size.width, size.height);
+                }
             }
             _ => {}
         }

@@ -6,13 +6,17 @@ use crate::OuterReturn;
 use crate::capability::PresentAccess;
 use crate::guest_layout::CreateStruct;
 use crate::user32::{
-    CreateWindowRequest, GuestCallbackRequest, HandlerContext, Result, WM_NCCREATE,
-    WinApiControlSignal, WinApiHandlerResult, create_window_record, low_i32, read_guest_ansi_lossy,
-    read_guest_utf16_lossy, read_window_class_identifier_a, read_window_class_identifier_w,
+    CreateWindowRequest, GWLP_HWNDPARENT, GuestCallbackRequest, HandlerContext, Result,
+    WM_NCCREATE, WS_CHILD, WS_POPUP, WinApiControlSignal, WinApiHandlerResult,
+    create_window_record, low_i32, read_guest_ansi_lossy, read_guest_utf16_lossy,
+    read_window_class_identifier_a, read_window_class_identifier_w, set_window_long_ptr_value,
     with_typed_write,
 };
 use crate::win64_args::{ArgReg, arg, read_arg};
 use anyhow::Context as _;
+
+/// `HWND_MESSAGE` (-3): the parent of a message-only window.
+const HWND_MESSAGE: u32 = 0xFFFF_FFFD;
 
 /// `CW_USEDEFAULT` (winuser.h 0x8000_0000) — the "use the default geometry"
 /// sentinel a guest passes for a CreateWindowEx x/y/cx/cy argument. Stored as
@@ -62,7 +66,7 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
     let y_raw = low_i32(arg(engine, 5)?, "Y")?;
     let width_raw = low_i32(arg(engine, 6)?, "nWidth")?;
     let height_raw = low_i32(arg(engine, 7)?, "nHeight")?;
-    let parent_handle = arg(engine, 8).context("hWndParent")?;
+    let requested_parent = arg(engine, 8).context("hWndParent")?;
     let menu_handle = arg(engine, 9).context("hMenu")?;
     let instance_handle = arg(engine, 10).context("hInstance")?;
     let create_params = arg(engine, 11).context("lpParam")?;
@@ -83,6 +87,17 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
         u32::try_from(style_raw).with_context(|| format!("{api_name}: style does not fit u32"))?;
     let ex_style = u32::try_from(ex_style_raw)
         .with_context(|| format!("{api_name}: ex_style does not fit u32"))?;
+
+    // Only a WS_CHILD window lives inside `hWndParent`. For any other window it
+    // names the owner, and the window is a top-level one. A message-only window
+    // is neither.
+    let (parent_handle, owner) =
+        if style & (WS_CHILD | WS_POPUP) == WS_CHILD || requested_parent as u32 == HWND_MESSAGE {
+            (requested_parent, None)
+        } else {
+            let owner = crate::gdi32::resolve_window_ancestor(state, requested_parent);
+            (0, owner.map(|ancestor| ancestor.hwnd.as_u64()))
+        };
 
     // Handle CW_USEDEFAULT — stored as a 32-bit DWORD in the stack slot, so
     // it reads back as i32::MIN through read_guest_i32. A CHILD window with
@@ -179,6 +194,10 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
         state.register_top_level(crate::handles::Hwnd::from(hwnd));
     }
 
+    if let Some(owner) = owner {
+        let _ = set_window_long_ptr_value(hwnd, GWLP_HWNDPARENT, owner, state, api_name)?;
+    }
+
     // Update the window record with client rect
     if let Some(window) = find_window_mut(state, hwnd) {
         window.client_rect = (0, 0, width, height);
@@ -210,7 +229,7 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
             cs.create_params = create_params;
             cs.instance_handle = instance_handle;
             cs.menu_handle = menu_handle;
-            cs.parent_handle = parent_handle;
+            cs.parent_handle = requested_parent;
             cs.cy = height;
             cs.cx = width;
             cs.y = y;

@@ -13,6 +13,7 @@ use super::{
     Context, HandlerContext, Result, WinApiHandlerResult, read_guest_ansi_lossy,
     read_guest_utf16_lossy,
 };
+use crate::kernel32::format_message::format_insert;
 use crate::win64_args::{ArgReg, FIRST_STACK_ARG_INDEX, arg, read_arg};
 
 /// Cap for an in-place char-case string read and a `wsprintf` format read.
@@ -31,6 +32,10 @@ const CHAR_BUFF_MAX_UNITS: usize = STRING_READ_MAX;
 pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandler> {
     let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
         "charlowera" => handle_char_lower_a,
+
+        "charnextexa" => handle_char_next_ex_a,
+
+        "ischaralphaw" => handle_is_char_alpha_w,
 
         "charlowerw" => handle_char_lower_w,
 
@@ -229,6 +234,29 @@ pub(crate) fn handle_char_prev_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinA
     ctx.finish(previous)
 }
 
+/// Handles `USER32.dll!CharNextExA(WORD CodePage, LPCSTR lpCurrentChar, DWORD
+/// dwFlags)`: one byte on, as in [`handle_char_prev_ex_a`], but never past the
+/// NUL.
+pub(crate) fn handle_char_next_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let current = read_arg(ctx.engine, ArgReg::Rdx, "CharNextExA")?;
+    let mut byte = [0_u8];
+    ctx.engine
+        .mem_read(current, &mut byte)
+        .context("failed to read CharNextExA character")?;
+    ctx.finish(current.wrapping_add(u64::from(byte != [0])))
+}
+
+/// Handles `USER32.dll!IsCharAlphaW`.
+pub(crate) fn handle_is_char_alpha_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    // A WCHAR: the rest of the register is undefined.
+    let unit = read_arg(ctx.engine, ArgReg::Rcx, "IsCharAlphaW")? & 0xFFFF;
+    let alpha = u32::try_from(unit)
+        .ok()
+        .and_then(char::from_u32)
+        .is_some_and(char::is_alphabetic);
+    ctx.finish(u64::from(alpha))
+}
+
 /// Handles `USER32.dll!SetProcessDefaultLayout` — a no-op TRUE.
 ///
 /// The guest layout direction (LTR/RTL) is never observed by the window
@@ -270,11 +298,8 @@ pub(crate) fn handle_wsprintf_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 /// built over the caller's frame would give (the ucrt `_vsnwprintf` reader
 /// walks that va_list; this walks the inline slots directly).
 ///
-/// Supported conversions: `%s` (a string pointer in the variant's width),
-/// `%d`/`%i`/`%u`/`%x`/`%X` (32-bit values from one 8-byte vararg slot), `%c`
-/// (one character), `%p` (a pointer as uppercase hex), the `%%` escape, and
-/// plain text. Width/precision/flags and `%f` are deliberately unsupported
-/// (YAGNI — the census target is notepad's status-bar and find-dialog text).
+/// [`conversion`] says which conversions there are; `%%` and any other
+/// character after a `%` stand for themselves.
 /// Returns the number of characters written, excluding the terminating NUL.
 fn wsprintf(ctx: &mut HandlerContext<'_>, wide: bool, api: &str) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -309,81 +334,26 @@ fn wsprintf(ctx: &mut HandlerContext<'_>, wide: bool, api: &str) -> Result<WinAp
         Ok(value)
     };
 
-    let mut chars = fmt.chars();
-    while let Some(c) = chars.next() {
-        if out.len() >= WSPRINTF_OUTPUT_MAX {
-            break;
-        }
-        if c != '%' {
-            push_char_capped(&mut out, c);
-            continue;
-        }
-        let Some(spec) = chars.next() else {
-            // Trailing '%' with nothing left to specify — literal.
+    let mut rest = fmt.as_str();
+    while let Some(at) = rest.find('%').filter(|_| out.len() < WSPRINTF_OUTPUT_MAX) {
+        let (text, tail) = rest.split_at(at);
+        push_capped(&mut out, text.encode_utf16());
+        let after = tail.strip_prefix('%').unwrap_or(tail);
+        rest = if let Some((spec, tail)) = conversion(after) {
+            let value = next_vararg(engine)?;
+            let text = format_insert(engine, spec, |_| Ok(value), wide).unwrap_or_default();
+            push_capped(&mut out, text.encode_utf16());
+            tail
+        } else if let Some(tail) = after.strip_prefix('%') {
             push_capped(&mut out, "%".encode_utf16());
-            break;
+            tail
+        } else {
+            // Not a conversion: the '%' is text, as is what follows it.
+            push_capped(&mut out, "%".encode_utf16());
+            after
         };
-        match spec {
-            '%' => push_capped(&mut out, "%".encode_utf16()),
-            's' => {
-                let ptr = next_vararg(engine)?;
-                let text = if wide {
-                    read_guest_utf16_lossy(engine, ptr, STRING_READ_MAX)
-                } else {
-                    read_guest_ansi_lossy(engine, ptr, STRING_READ_MAX)
-                }
-                .unwrap_or_default();
-                push_capped(&mut out, text.encode_utf16());
-            }
-            'c' => {
-                let vararg = next_vararg(engine)?;
-                // One character, in the variant's own width: a UTF-16 unit for
-                // the W form, one ANSI byte for the A form (where a wider unit
-                // has no byte spelling).
-                let unit = if wide {
-                    u16::try_from(vararg & 0xFFFF).unwrap_or(0)
-                } else {
-                    u16::from(u8::try_from(vararg & 0xFF).unwrap_or(0))
-                };
-                push_capped(&mut out, std::iter::once(unit));
-            }
-            'p' => {
-                // A pointer, as uppercase hex with no `0x` prefix and no
-                // padding — the width of the value itself.
-                let vararg = next_vararg(engine)?;
-                push_capped(&mut out, format!("{vararg:X}").encode_utf16());
-            }
-            'd' | 'i' => {
-                let vararg = next_vararg(engine)?;
-                // %d/%i is a 32-bit int: sign-extend the low slot word so
-                // stale high bytes never leak into the printed value (the
-                // ucrt walker's rule).
-                let low = u32::try_from(vararg & u64::from(u32::MAX)).unwrap_or(0);
-                let signed = i64::from(i32::from_ne_bytes(low.to_ne_bytes()));
-                push_capped(&mut out, signed.to_string().encode_utf16());
-            }
-            'u' => {
-                let vararg = next_vararg(engine)?;
-                let unsigned = u64::from(u32::try_from(vararg & u64::from(u32::MAX)).unwrap_or(0));
-                push_capped(&mut out, unsigned.to_string().encode_utf16());
-            }
-            'x' | 'X' => {
-                let vararg = next_vararg(engine)?;
-                let hex = u64::from(u32::try_from(vararg & u64::from(u32::MAX)).unwrap_or(0));
-                let hex_text = if spec == 'X' {
-                    format!("{hex:X}")
-                } else {
-                    format!("{hex:x}")
-                };
-                push_capped(&mut out, hex_text.encode_utf16());
-            }
-            _ => {
-                // Unknown conversion: emit as literals (legacy CRT fallback).
-                push_capped(&mut out, "%".encode_utf16());
-                push_char_capped(&mut out, spec);
-            }
-        }
     }
+    push_capped(&mut out, rest.encode_utf16());
 
     let mut written = out;
     written.push(0);
@@ -415,19 +385,16 @@ fn push_capped(out: &mut Vec<u16>, units: impl Iterator<Item = u16>) {
     }
 }
 
-/// Append one character's UTF-16 units to `out`, stopping at the cap.
-///
-/// `char::encode_utf16` writes into a caller buffer and returns `&mut [u16]`
-/// (it is not an iterator like `str::encode_utf16`), so a two-unit scratch
-/// covers BMP and astral characters alike.
-fn push_char_capped(out: &mut Vec<u16>, c: char) {
-    let mut scratch = [0_u16; 2];
-    for unit in c.encode_utf16(&mut scratch).iter().copied() {
-        if out.len() >= WSPRINTF_OUTPUT_MAX {
-            break;
-        }
-        out.push(unit);
-    }
+/// Split the conversion `after` a `%` starts with from the text behind it:
+/// `[-#0][width][.precision][h|l|w|I|I32|I64]` and one of `cCdisSupxX`.
+fn conversion(after: &str) -> Option<(&str, &str)> {
+    let kind = after.trim_start_matches(|c: char| "-#0123456789.".contains(c));
+    let kind = ["I64", "I32", "I", "h", "l", "w"]
+        .iter()
+        .find_map(|size| kind.strip_prefix(size))
+        .unwrap_or(kind);
+    let tail = kind.strip_prefix(|c: char| "cCdisSupxX".contains(c))?;
+    after.split_at_checked(after.len().saturating_sub(tail.len()))
 }
 
 #[cfg(test)]
@@ -435,7 +402,7 @@ fn push_char_capped(out: &mut Vec<u16>, c: char) {
 mod tests {
     use super::{
         handle_char_lower_a, handle_char_lower_w, handle_char_upper_buff_w, handle_char_upper_w,
-        handle_wsprintf_a,
+        handle_wsprintf_a, handle_wsprintf_w,
     };
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
     use crate::{HandlerContext, WinApiHandlerResult};
@@ -643,8 +610,11 @@ mod tests {
             [u64::from(b'Z'), 0x1234_ABCD],
             handle_wsprintf_a,
         );
-        assert_eq!(read_ansi(&mut engine, OUT_BUF, 64), "x=42 hi Z 1234ABCD%");
-        assert_eq!(value, 19, "the return excludes the terminating NUL");
+        assert_eq!(
+            read_ansi(&mut engine, OUT_BUF, 64),
+            "x=42 hi Z 000000001234ABCD%"
+        );
+        assert_eq!(value, 27, "the return excludes the terminating NUL");
     }
 
     #[test]
@@ -671,5 +641,24 @@ mod tests {
             value,
             u64::try_from("-1|4294967295|7fffffff|7FFFFFFF".len()).unwrap_or(0)
         );
+    }
+
+    /// Wine's `wintrust` prints a GUID into 39 characters with these.
+    #[test]
+    fn wsprintf_w_honours_widths_flags_and_sizes() {
+        for (format, value, text) in [
+            ("{%08lX-%04X}", 0xAB, "{000000AB-0007}"),
+            ("[%5d|%-5d]", 42, "[   42|7    ]"),
+            ("%#x %#04X", 0x1F, "0x1f 0X07"),
+            ("%I64x %.3u", 0x1_0000_0000, "100000000 007"),
+            ("%y %d%", 3, "%y 3%"),
+        ] {
+            let mut engine = test_engine();
+            write_utf16(&mut engine, FMT_BUF, format);
+            let args = [OUT_BUF, FMT_BUF, value, 7];
+            let count = call(&mut engine, args, [0, 0], handle_wsprintf_w);
+            assert_eq!(read_utf16(&mut engine, OUT_BUF, 64), text);
+            assert_eq!(usize::try_from(count).ok(), Some(text.len()));
+        }
     }
 }

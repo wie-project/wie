@@ -32,7 +32,7 @@ use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 const MEM_COMMIT_RESERVE: u32 = 0x3000;
 const MEM_RELEASE: u64 = 0x8000;
 const PAGE_READWRITE: u32 = 0x04;
-const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+const PAGE_EXECUTE_READ: u32 = 0x20;
 /// Last error of a `LoadLibrary` whose `DllMain` returned FALSE.
 const ERROR_DLL_INIT_FAILED: u32 = 1114;
 
@@ -191,18 +191,18 @@ pub(crate) fn queue_attach(
     result: &DllLoadResult,
     mains: &mut Vec<StaticDllMain>,
 ) {
-    if result.module.entry_rva == 0 {
+    if result.entry_rva == 0 {
         return;
     }
     state
         .module_state
         .lifecycle
         .attached
-        .push(result.module.name.clone());
+        .push(result.name.clone());
     mains.push(StaticDllMain {
         image_base: result.image_base,
-        entry_rva: result.module.entry_rva,
-        name: result.module.name.clone(),
+        entry_rva: result.entry_rva,
+        name: result.name.clone(),
     });
 }
 
@@ -213,6 +213,30 @@ pub(crate) fn forget_attaches(state: &mut WinApiState, mains: &[StaticDllMain]) 
         .lifecycle
         .attached
         .retain(|name| mains.iter().all(|main| &main.name != name));
+}
+
+/// Take back a load that failed halfway: the module `failed`, and the DLLs that
+/// came with it and wait in `queued` for an attach call. Left in the list, the
+/// next `LoadLibrary` would hand out a module whose `DllMain` never ran.
+pub(crate) fn undo_load(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    failed: &DllLoadResult,
+    queued: Vec<StaticDllMain>,
+) {
+    forget_attaches(state, &queued);
+    let names = queued.into_iter().map(|main| main.name);
+    for name in names.chain([failed.name.clone()]) {
+        let modules = &mut state.module_state;
+        let Some(module) = modules.loaded_modules.remove(&name) else {
+            continue;
+        };
+        modules.tls.forget_image(module.image_base);
+        modules.lifecycle.dependencies.remove(&name);
+        if let Err(error) = engine.virtual_free(module.image_base, 0, MEM_RELEASE as u32) {
+            tracing::warn!("{name}: the image was not released: {error}");
+        }
+    }
 }
 
 /// Record what `result` keeps loaded: its imports and forward targets.
@@ -227,7 +251,7 @@ pub(crate) fn record_dependencies(state: &mut WinApiState, result: &DllLoadResul
         .cloned()
         .chain(forwards)
         .filter_map(|library| loaded_key(state, &library))
-        .filter(|name| name != &result.module.name)
+        .filter(|name| name != &result.name)
         .collect();
     dependencies.sort();
     dependencies.dedup();
@@ -235,7 +259,7 @@ pub(crate) fn record_dependencies(state: &mut WinApiState, result: &DllLoadResul
         .module_state
         .lifecycle
         .dependencies
-        .insert(result.module.name.clone(), dependencies);
+        .insert(result.name.clone(), dependencies);
 }
 
 /// `DisableThreadLibraryCalls` for the module at `value`.
@@ -462,6 +486,7 @@ fn unload_unreachable(state: &mut WinApiState) -> Result<Vec<Call>> {
         let Some(module) = state.module_state.loaded_modules.remove(name) else {
             continue;
         };
+        state.module_state.tls.forget_image(module.image_base);
         calls.push(Call::new(free, [module.image_base, 0, MEM_RELEASE, 0]));
         state
             .module_state
@@ -523,25 +548,71 @@ pub(crate) fn free_library_and_exit_thread(
 }
 
 /// The thread notifications for `reason`: attach in attach order, detach in
-/// reverse.
-fn thread_calls(state: &WinApiState, reason: u32) -> Vec<Call> {
-    let lifecycle = &state.module_state.lifecycle;
-    let mut calls: Vec<Call> = lifecycle
+/// reverse. A module's TLS callbacks come before its `DllMain`, and those of the
+/// program after every DLL.
+fn thread_calls(engine: &mut dyn CpuEngine, state: &WinApiState, reason: u32) -> Vec<Call> {
+    let modules = &state.module_state;
+    let mut dlls: Vec<(u64, Option<u64>)> = modules
+        .lifecycle
         .attached
         .iter()
-        .filter(|name| !lifecycle.silent.contains(*name))
-        .filter_map(|name| state.module_state.loaded_modules.get(name))
-        .map(|module| {
-            Call::new(
-                module.image_base.wrapping_add(module.entry_rva),
-                [module.image_base, u64::from(reason), 0, 0],
-            )
+        .filter_map(|name| Some((name, modules.loaded_modules.get(name)?)))
+        .map(|(name, module)| {
+            let main = module.image_base.wrapping_add(module.entry_rva);
+            let told = !modules.lifecycle.silent.contains(name);
+            (module.image_base, told.then_some(main))
         })
         .collect();
     if reason == DLL_THREAD_DETACH {
-        calls.reverse();
+        dlls.reverse();
+    }
+    let program: Vec<(u64, Option<u64>)> = modules
+        .tls
+        .images_with_callbacks()
+        .filter(|base| {
+            let mut loaded = modules.loaded_modules.values();
+            loaded.all(|module| module.image_base != *base)
+        })
+        .map(|base| (base, None))
+        .collect();
+    let mut calls = Vec::new();
+    for (image_base, main) in dlls.into_iter().chain(program) {
+        let targets = crate::tls::callbacks(engine, &modules.tls, image_base);
+        calls.extend(
+            targets
+                .into_iter()
+                .chain(main)
+                .map(|target| Call::new(target, [image_base, u64::from(reason), 0, 0])),
+        );
     }
     calls
+}
+
+/// Whether anything in the process wants to know that a thread starts or ends.
+fn has_thread_listeners(state: &WinApiState) -> bool {
+    let modules = &state.module_state;
+    !modules.lifecycle.attached.is_empty() || modules.tls.images_with_callbacks().next().is_some()
+}
+
+/// The rows an ending thread runs, `None` when it owes none or has already run
+/// them: its FLS callbacks, then the detach notifications.
+fn ending_calls(
+    engine: &mut dyn CpuEngine,
+    state: &mut WinApiState,
+    tid: u32,
+) -> Result<Option<Vec<Call>>> {
+    if !state.module_state.lifecycle.live_threads.remove(&tid) {
+        return Ok(None);
+    }
+    let slots = &state.heap_state.fls_slots;
+    let mut calls: Vec<Call> = crate::kernel32::take_fls_callbacks(engine, slots)
+        .into_iter()
+        .map(|(callback, value)| Call::new(callback, [value, 0, 0, 0]))
+        .collect();
+    if has_thread_listeners(state) {
+        calls.extend(thread_notification(engine, state, THREAD_DETACH_OP)?);
+    }
+    Ok((!calls.is_empty()).then_some(calls))
 }
 
 /// The rows that send the thread notifications of `operation` under the loader
@@ -567,7 +638,7 @@ fn thread_notification(
 /// stack.
 pub fn thread_started(engine: &mut dyn CpuEngine, state: &mut WinApiState, tid: u32) -> Result<()> {
     state.module_state.lifecycle.live_threads.insert(tid);
-    if state.module_state.lifecycle.attached.is_empty() {
+    if !has_thread_listeners(state) {
         return Ok(());
     }
     let mut calls = thread_notification(engine, state, THREAD_ATTACH_OP)?;
@@ -598,12 +669,9 @@ pub fn thread_returned(
     tid: u32,
     sentinel: u64,
 ) -> Result<bool> {
-    if !state.module_state.lifecycle.live_threads.remove(&tid)
-        || state.module_state.lifecycle.attached.is_empty()
-    {
+    let Some(calls) = ending_calls(engine, state, tid)? else {
         return Ok(false);
-    }
-    let calls = thread_notification(engine, state, THREAD_DETACH_OP)?;
+    };
     let result = engine.read_rax()?;
     let stack = engine
         .read_rsp()?
@@ -621,12 +689,9 @@ pub(crate) fn thread_exiting(
     tid: u32,
     code: u32,
 ) -> Result<Option<WinApiHandlerResult>> {
-    if !ctx.state.module_state.lifecycle.live_threads.remove(&tid)
-        || ctx.state.module_state.lifecycle.attached.is_empty()
-    {
+    let Some(mut calls) = ending_calls(ctx.engine, ctx.state, tid)? else {
         return Ok(None);
-    }
-    let mut calls = thread_notification(ctx.engine, ctx.state, THREAD_DETACH_OP)?;
+    };
     calls.push(Call::new(
         host_api(ctx.state, "ExitThread")?,
         [u64::from(code), 0, 0, 0],
@@ -644,7 +709,7 @@ pub(crate) fn handle_thread_notification(
     } else {
         DLL_THREAD_DETACH
     };
-    let calls = thread_calls(ctx.state, reason);
+    let calls = thread_calls(ctx.engine, ctx.state, reason);
     if calls.is_empty() {
         ctx.finish(0)
     } else {
@@ -731,12 +796,9 @@ pub(crate) fn pthread_exiting(
     value: u64,
 ) -> Result<Option<WinApiHandlerResult>> {
     let tid = state.kernel.threads.current_tid();
-    if !state.module_state.lifecycle.live_threads.remove(&tid)
-        || state.module_state.lifecycle.attached.is_empty()
-    {
+    let Some(mut calls) = ending_calls(engine, state, tid)? else {
         return Ok(None);
-    }
-    let mut calls = thread_notification(engine, state, THREAD_DETACH_OP)?;
+    };
     calls.push(Call::new(
         host_api(state, PTHREAD_FINISH_OP)?,
         [value, 0, 0, 0],
@@ -845,11 +907,15 @@ fn loader_routine_va(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Res
     }
     let code = encode_call_routine()?;
     let address = engine
-        .virtual_alloc(0, code.len(), MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE)
+        .virtual_alloc(0, code.len(), MEM_COMMIT_RESERVE, PAGE_READWRITE)
         .context("failed to allocate the DLL call routine")?;
     engine
         .mem_write(address, &code)
         .context("failed to write the DLL call routine")?;
+    // Every thread starts here: a stray guest write must fault where it is made.
+    let _was = engine
+        .virtual_protect(address, code.len(), PAGE_EXECUTE_READ)
+        .context("failed to protect the DLL call routine")?;
     state.module_state.lifecycle.routine_va = address;
     Ok(address)
 }

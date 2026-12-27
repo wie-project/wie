@@ -620,14 +620,13 @@ pub(super) fn create_shader(
     }
     let mut bytes = vec![0_u8; length];
     read_bytes(&mut *ctx.engine, bytecode, &mut bytes)?;
-    let options = TranslateOptions::default();
     // A geometry, hull or domain shader cannot be translated on its own: the
     // pre-pass that emulates it needs the stages it pairs with, so the module is
     // kept decoded and lowered where they are all bound.
     let (program, module, threads_per_group) = if kind.is_prepass() {
         prepass_module(&bytes, kind)
     } else {
-        match translate_shader_to_msl(&bytes, &options) {
+        match translated(&bytes) {
             Ok(program) => {
                 let threads = thread_group(&bytes, kind);
                 (Some(program), None, threads)
@@ -665,10 +664,43 @@ pub(super) fn create_shader(
     finish_create(ctx, object, out)
 }
 
+/// The Metal program of `bytecode`.
+///
+/// Kept for the process: Qt opens a device per window, and each one brings the
+/// same shaders again. A menu must not wait for that.
+fn translated(
+    bytecode: &[u8],
+) -> std::result::Result<
+    std::sync::Arc<crate::gpu::shader::TranslatedShader>,
+    crate::gpu::shader::ShaderError,
+> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+    type Programs = HashMap<Vec<u8>, Arc<crate::gpu::shader::TranslatedShader>>;
+    static PROGRAMS: LazyLock<Mutex<Programs>> = LazyLock::new(Mutex::default);
+    let known = PROGRAMS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(bytecode)
+        .cloned();
+    if let Some(program) = known {
+        return Ok(program);
+    }
+    let program = Arc::new(translate_shader_to_msl(
+        bytecode,
+        &TranslateOptions::default(),
+    )?);
+    PROGRAMS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(bytecode.to_vec(), Arc::clone(&program));
+    Ok(program)
+}
+
 /// What creating a shader records: its Metal program, the module a pre-pass
 /// needs, and a compute kernel's threadgroup size.
 type ShaderOutput = (
-    Option<crate::gpu::shader::TranslatedShader>,
+    Option<std::sync::Arc<crate::gpu::shader::TranslatedShader>>,
     Option<std::sync::Arc<crate::gpu::shader::ir::ShaderModule>>,
     Option<(u32, u32, u32)>,
 );

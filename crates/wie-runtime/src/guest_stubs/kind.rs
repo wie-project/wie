@@ -113,8 +113,6 @@ pub(crate) enum GuestStubKind {
     LoadU32FromTable { table_va: u64, max_index: u32 },
     /// `GetSysColorBrush`: return `base + color_index` (Microsoft: HBRUSH handle).
     SysColorBrush { base: u64 },
-    /// `GetCurrentDirectoryW` — Microsoft Learn buffer / return-value rules.
-    GetCurrentDirectoryW { cwd_blob_va: u64 },
     /// `DialogBoxParamA/W` / `DialogBoxIndirectParamW` — the modal dialog loop,
     /// run entirely in-guest.
     ///
@@ -229,9 +227,6 @@ impl GuestStubKind {
                 buf.extend_from_slice(&[0x48, 0x01, 0xc8, 0xc3]);
                 buf
             }
-            Self::GetCurrentDirectoryW { .. } => {
-                encode_with(cfg, |ctx| ctx.encode_get_current_directory_w())
-            }
             Self::DialogBoxParam {
                 create_dialog_va, ..
             } => encode_with(cfg, |ctx| ctx.encode_dialog_box_param(create_dialog_va)),
@@ -268,7 +263,6 @@ impl GuestStubKind {
             Self::FlsSetValue { .. } => true,
             Self::LoadU32FromTable { .. } => true,
             Self::SysColorBrush { .. } => false,
-            Self::GetCurrentDirectoryW { .. } => true,
             Self::DialogBoxParam { .. } => true,
         }
     }
@@ -309,7 +303,6 @@ impl GuestStubKind {
             Self::OrHost { .. } => false,       // alias VA, from the entry
             Self::LoadU32FromTable { .. } => true,
             Self::SysColorBrush { .. } => true, // FAKE_SYSCOLOR_BRUSH_BASE constant — harmless re-classify
-            Self::GetCurrentDirectoryW { .. } => true,
             Self::DialogBoxParam { .. } => true,
         }
     }

@@ -194,7 +194,7 @@ struct Binding {
 fn resources(program_type: u32, bindings: &[Binding], cbuffer_size: u32) -> Vec<u8> {
     let header: usize = 28;
     let cbuffer_size_bytes: usize = 24;
-    let binding_size: usize = 36;
+    let binding_size: usize = 32;
     let cbuffers_start = header;
     let bindings_start = cbuffers_start + cbuffer_size_bytes;
     let names_start = bindings_start + bindings.len() * binding_size;
@@ -206,7 +206,11 @@ fn resources(program_type: u32, bindings: &[Binding], cbuffer_size: u32) -> Vec<
     write_u32(&mut payload, 12, u32::try_from(bindings_start).unwrap_or(0));
     write_u32(&mut payload, 16, program_type << 16 | 0x0000_0500);
     write_u32(&mut payload, 24, 0);
-    write_u32(&mut payload, cbuffers_start, 0);
+    write_u32(
+        &mut payload,
+        cbuffers_start,
+        u32::try_from(names_start).unwrap_or(0),
+    );
     write_u32(&mut payload, cbuffers_start + 12, cbuffer_size);
     names.extend_from_slice(b"$Globals");
     names.push(0);
@@ -529,6 +533,111 @@ pub(super) fn geometry_shader() -> Vec<u8> {
     geometry_program(true)
 }
 
+/// A Shader Model 5 geometry shader that hands a triangle over, but gives all
+/// its corners the integer of one: the last, by OpenGL's count. This is what
+/// ANGLE makes of a `flat` varying.
+///
+/// With `scaled` the position is twice what came in, which only the pre-pass
+/// can do.
+pub(super) fn flat_corner_geometry_shader(scaled: bool) -> Vec<u8> {
+    const KIND_PRIMITIVE_ID: u32 = 11;
+    const KIND_STREAM: u32 = 16;
+    let stream = || vec![(KIND_STREAM << 12) | (1 << 20), 0];
+    let one = |bits: u32| vec![0x4001, bits];
+    let selected = |lane: u32| vec![2 | (2 << 2) | (lane << 4) | (1 << 20), 0];
+    let mut tokens = vec![
+        declaration(97, &[geometry_input(3, 0, 0xF), vec![1]], 0),
+        declaration(95, &[geometry_input(3, 1, 0x1)], 0),
+        declaration(95, &[vec![KIND_PRIMITIVE_ID << 12]], 0),
+        vec![opcode(104, 2, 0), 1],
+        // `dcl_inputprimitive triangle`, `dcl_outputtopology trianglestrip`.
+        vec![opcode(93, 1, 3 << 11)],
+        declaration(143, &[stream()], 0),
+        vec![opcode(92, 1, 5 << 11)],
+        declaration(103, &[output(0, 0xF), vec![1]], 0),
+        declaration(101, &[output(1, 0x1)], 0),
+        vec![opcode(94, 2, 0), 3],
+        // `and r0.x, vPrim, 1`, `movc r0.x, r0.x, 1, 2`.
+        declaration(
+            1,
+            &[
+                vec![masked(KIND_TEMP, 0x1, 1), 0],
+                vec![(KIND_PRIMITIVE_ID << 12) | 1],
+                one(1),
+            ],
+            0,
+        ),
+        declaration(
+            55,
+            &[
+                vec![masked(KIND_TEMP, 0x1, 1), 0],
+                selected(0),
+                one(1),
+                one(2),
+            ],
+            0,
+        ),
+    ];
+    for corner in 0..3 {
+        let position = vec![swizzled(KIND_INPUT, [0, 1, 2, 3], 2), corner, 0];
+        tokens.push(if scaled {
+            declaration(0, &[output(0, 0xF), position.clone(), position], 0)
+        } else {
+            declaration(54, &[output(0, 0xF), position], 0)
+        });
+        // `mov o1.x, v[r0.x][1].x`: the first index is relative.
+        let mut chosen = vec![2 | (2 << 2) | (KIND_INPUT << 12) | (2 << 20) | (2 << 22)];
+        chosen.extend(selected(0));
+        chosen.push(1);
+        tokens.push(declaration(54, &[output(1, 0x1), chosen], 0));
+        tokens.push(declaration(117, &[stream()], 0));
+    }
+    tokens.push(declaration(118, &[stream()], 0));
+    tokens.push(vec![opcode(62, 1, 0)]);
+    let element = |semantic, system_value, register, mask| Element {
+        semantic,
+        index: 0,
+        system_value,
+        register,
+        mask,
+    };
+    let outputs = [
+        element("SV_POSITION", 1, 0, 0xF),
+        element("TEXCOORD", 0, 1, 0x1),
+    ];
+    let inputs = [
+        element("SV_POSITION", 1, 0, 0xF),
+        element("TEXCOORD", 0, 1, 0x1),
+        element("SV_PRIMITIVEID", 7, u32::MAX, 0x1),
+    ];
+    // `D3D10_SB_COMPONENT_TYPE` of `TEXCOORD`: a signed integer.
+    let integer = |mut signature: Vec<u8>| {
+        write_u32(&mut signature, 8 + 24 + 12, 2);
+        signature
+    };
+    container(&[
+        (b"ISGN", integer(signature(&inputs))),
+        (b"OSG5", with_streams(&integer(signature(&outputs)))),
+        (b"SHEX", program(version(2, 5, 0), &tokens)),
+    ])
+}
+
+/// The `OSG5` form of an `OSGN` payload: each element starts with its stream.
+fn with_streams(signature: &[u8]) -> Vec<u8> {
+    let count = usize::from(signature[0]);
+    let (header, rest) = signature.split_at(8);
+    let (elements, names) = rest.split_at(count * 24);
+    let mut out = header.to_vec();
+    for element in elements.as_chunks::<24>().0 {
+        out.extend_from_slice(&[0; 4]);
+        let name = u32::from_le_bytes([element[0], element[1], element[2], element[3]]);
+        out.extend_from_slice(&(name + u32::try_from(count * 4).unwrap_or(0)).to_le_bytes());
+        out.extend_from_slice(&element[4..]);
+    }
+    out.extend_from_slice(names);
+    out
+}
+
 /// The same geometry shader without `dcl_inputprimitive`/`dcl_outputtopology`:
 /// a module that cannot describe the primitive it consumes, so the pre-pass has
 /// no layout to lower it with.
@@ -619,9 +728,9 @@ fn control_point_input(point: u32, register: u32, mask: u8) -> Vec<u32> {
 }
 
 fn control_point_input_relative(register: u32, mask: u8) -> Vec<u32> {
-    // `vicp[r0.x][register]`: dim0 = relative (repr 1), dim1 = immediate (repr 0).
+    // `vicp[r0.x][register]`: dim0 = relative (repr 2), dim1 = immediate (repr 0).
     let mask_field = u32::from(mask & 0xF) << 4;
-    let token = 2 | mask_field | (KIND_INPUT_CONTROL_POINT << 12) | (2 << 20) | (1 << 22);
+    let token = 2 | mask_field | (KIND_INPUT_CONTROL_POINT << 12) | (2 << 20) | (2 << 22);
     let mut out = vec![token];
     out.extend(temp_swizzled(0, [0, 0, 0, 0]));
     out.push(register);

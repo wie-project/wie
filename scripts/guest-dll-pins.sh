@@ -17,7 +17,7 @@ DIR="${1:-$ROOT/guest-dlls/wine}"
 # extension their import table names them by.
 shopt -s nullglob
 dlls=()
-for ext in dll drv cpl ocx acm ax tlb exe; do
+for ext in dll drv cpl ocx acm ax tlb exe com; do
   dlls+=("$DIR"/*."$ext")
 done
 if (( ${#dlls[@]} == 0 )); then

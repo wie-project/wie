@@ -116,6 +116,11 @@ impl RegistryState {
         }
     }
 
+    /// Add a key that holds no value yet.
+    pub fn create_key(&mut self, path: &str) {
+        let _ = self.values.entry(path.to_owned()).or_default();
+    }
+
     /// Create or overwrite one value under `path`.
     pub fn set_value(&mut self, path: &str, value: RegistryValue) {
         let entry = self.values.entry(path.to_owned()).or_default();
@@ -227,39 +232,26 @@ impl RegistryState {
         out
     }
 
-    /// Remove one value; returns `true` when it existed.
+    /// Remove one value; returns `true` when it existed. The key stays.
     pub fn delete_value(&mut self, path: &str, name: &str) -> bool {
         let Some(entry) = self.values.get_mut(path) else {
             return false;
         };
         let before = entry.len();
         entry.retain(|v| v.name != name);
-        let deleted = entry.len() != before;
-        // `entry`'s last use is above; the borrow is dead before the remove.
-        let emptied_key = deleted && entry.is_empty();
-        if emptied_key {
-            self.values.remove(path);
-        }
-        deleted
+        entry.len() != before
     }
 
     /// Remove a key and every value at or below it (subkeys included);
-    /// returns `true` when any value record was present.
+    /// returns `true` when any key was present.
     ///
     /// `RegDeleteKey` subtree semantics for this model: the whole subtree goes,
     /// matching the handle-record cleanup in `advapi32.rs`.
     pub fn delete_key(&mut self, path: &str) -> bool {
-        let prefix = format!("{path}\\");
-        let mut deleted = false;
-        self.values.retain(|key, _| {
-            if key == path || key.starts_with(&prefix) {
-                deleted = true;
-                false
-            } else {
-                true
-            }
-        });
-        deleted
+        let before = self.values.len();
+        self.values
+            .retain(|key, _| !key.eq_ignore_ascii_case(path) && !is_descendant_of(key, path));
+        self.values.len() != before
     }
 
     /// Move a key, and every value at or below it, under a new name.
@@ -440,7 +432,7 @@ fn path_touches(target: &str, path: &str) -> bool {
 }
 
 /// Whether the key `key` sits somewhere below `path`.
-fn is_descendant_of(key: &str, path: &str) -> bool {
+pub(crate) fn is_descendant_of(key: &str, path: &str) -> bool {
     key.len() > path.len()
         && key
             .get(..path.len())
@@ -801,10 +793,13 @@ mod tests {
         );
         let key_values = store.values.get(path).expect("key present");
         assert_eq!(key_values.len(), 1);
-        // Deleting the only value removes the key record too.
+        // A key stays without values, whether it lost them or never had any.
         assert!(store.delete_value(path, "fWrap"));
         assert!(!store.delete_value(path, "fWrap"));
-        assert!(store.values.is_empty());
+        assert!(store.has_key(path));
+        assert!(store.delete_key(path));
+        store.create_key(path);
+        assert!(store.has_key(path) && store.values_at(path).is_empty());
     }
 
     #[test]

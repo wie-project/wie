@@ -13,8 +13,8 @@
 //! RDEF        32 bytes: cb count/offset, binding count/offset,
 //!             packed version, flags, creator offset, RD11 offset
 //! cbuffer     24 bytes: name, variable count, variable offset, size, flags, type
-//! binding     36 bytes: name, D3D_SIT, return type, dimension, samples,
-//!             bind point, bind count, flags, space
+//! binding     32 bytes: name, D3D_SIT, return type, dimension, samples,
+//!             bind point, bind count, flags (SM 5.1 adds the space)
 //! variable    24 bytes: name, byte offset, size, flags, type offset, default value
 //! type        24 bytes: class|type, rows|columns, elements|member count,
 //!             offset, type name, member name
@@ -34,6 +34,7 @@
 //! type shape empty rather than inventing one.
 
 use super::container::{cstring, push_cstring, read_u32, write_u32};
+use crate::gpu::shader::dxbc::rdef_binding_size;
 
 /// `D3D_SHADER_INPUT_TYPE` values this module names.
 pub(crate) mod input_type {
@@ -282,7 +283,7 @@ pub(crate) struct ResourceRecord {
 pub(crate) fn resources(record: &ResourceRecord) -> Vec<u8> {
     const HEADER: usize = 32;
     const CBUFFER: usize = 24;
-    const BINDING: usize = 36;
+    const BINDING: usize = 32;
     const VARIABLE: usize = 24;
 
     let cb_offset = HEADER;
@@ -356,7 +357,6 @@ pub(crate) fn resources(record: &ResourceRecord) -> Vec<u8> {
         write_u32(&mut payload, base + 20, binding.bind_point);
         write_u32(&mut payload, base + 24, binding.bind_count);
         write_u32(&mut payload, base + 28, binding.flags);
-        write_u32(&mut payload, base + 32, binding.space);
     }
 
     let mut variable_index = 0usize;
@@ -453,6 +453,7 @@ pub(crate) fn parse_resources(payload: &[u8]) -> ResourceRecord {
     let cb_offset = read_u32(payload, 4).unwrap_or(0) as usize;
     let bind_count = read_u32(payload, 8).unwrap_or(0) as usize;
     let bind_offset = read_u32(payload, 12).unwrap_or(0) as usize;
+    let bind_size = rdef_binding_size(payload);
 
     for index in 0..cb_count {
         let base = cb_offset.saturating_add(index.saturating_mul(24));
@@ -483,8 +484,8 @@ pub(crate) fn parse_resources(payload: &[u8]) -> ResourceRecord {
     }
 
     for index in 0..bind_count {
-        let base = bind_offset.saturating_add(index.saturating_mul(36));
-        let Some(entry) = payload.get(base..base.saturating_add(36)) else {
+        let base = bind_offset.saturating_add(index.saturating_mul(bind_size));
+        let Some(entry) = payload.get(base..base.saturating_add(bind_size)) else {
             break;
         };
         record.bindings.push(BindingRecord {

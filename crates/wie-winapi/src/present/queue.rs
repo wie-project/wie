@@ -3,6 +3,7 @@
 //! thread) can post input without locking the big state mutex (split from
 //! `mod.rs`).
 
+use crate::user32::wm::WinMsg;
 use foldhash::HashMap;
 
 /// The per-thread sub-queues of the guest message pump.
@@ -213,6 +214,29 @@ impl MessageQueue {
     ) {
         let tid = self.queues.resolve_tid(window_handle, self.primary_tid);
         let time = message_time();
+        // Only the last of a run of moves counts, as on Windows: a guest that
+        // is slower than the mouse must not trail behind it.
+        if message == WinMsg::WM_MOUSEMOVE.as_u32()
+            && let Some(last) = self.queues.queue_for(tid).last_mut()
+            && (last.message, last.window_handle, last.word_parameter)
+                == (message, window_handle, word_parameter)
+        {
+            last.long_parameter = long_parameter;
+            last.time = time;
+            last.point_x = point_x;
+            last.point_y = point_y;
+            return;
+        }
+        // Likewise only the last size, position and repaint of a drag count: a
+        // window that is slow to lay out must not replay every step.
+        if word_parameter == crate::user32::HOST_GEOMETRY_WPARAM
+            || message == WinMsg::WM_PAINT.as_u32()
+        {
+            self.queues.queue_for(tid).retain(|queued| {
+                (queued.message, queued.window_handle, queued.word_parameter)
+                    != (message, window_handle, word_parameter)
+            });
+        }
         self.push(
             tid,
             crate::QueuedWindowMessage {
@@ -241,6 +265,48 @@ mod tests {
     use crate::handles::Hwnd;
 
     const WORKER_TID: u32 = crate::FIRST_WORKER_TID;
+
+    /// A run of mouse moves is one message, but a move never crosses a click.
+    #[test]
+    fn mouse_moves_in_a_row_become_one() {
+        let mut queue = MessageQueue::default();
+        let hwnd = Hwnd::from(0x6610_00B1);
+        for (message, x) in [(0x0200, 1), (0x0200, 2), (0x0201, 2), (0x0200, 3)] {
+            queue.push_host(hwnd, message, 0, x, 0, 0);
+        }
+        let queued: Vec<_> = queue
+            .queues
+            .messages(crate::PRIMARY_THREAD_ID)
+            .iter()
+            .map(|queued| (queued.message, queued.long_parameter))
+            .collect();
+        assert_eq!(queued, [(0x0200, 2), (0x0201, 2), (0x0200, 3)]);
+    }
+
+    /// A resize drag leaves only its last size and one repaint behind.
+    #[test]
+    fn a_resize_drag_queues_only_its_last_size() {
+        let mut queue = MessageQueue::default();
+        let hwnd = Hwnd::from(0x6610_00B1);
+        for size in [10, 20, 30] {
+            queue.push_host(
+                hwnd,
+                0x0005,
+                crate::user32::HOST_GEOMETRY_WPARAM,
+                size,
+                0,
+                0,
+            );
+            queue.push_host(hwnd, 0x000F, 0, 0, 0, 0);
+        }
+        let queued: Vec<_> = queue
+            .queues
+            .messages(crate::PRIMARY_THREAD_ID)
+            .iter()
+            .map(|queued| (queued.message, queued.long_parameter))
+            .collect();
+        assert_eq!(queued, [(0x0005, 30), (0x000F, 0)]);
+    }
 
     /// A host post to a window owned by another thread lands in THAT thread's
     /// sub-queue and wakes it, and no other thread — the host holds only the

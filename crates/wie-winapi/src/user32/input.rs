@@ -282,14 +282,9 @@ pub fn handle_get_key_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         None => key_state_byte(state, virtual_key),
     };
 
-    // window gains focus, so a call right after a WM_SETFOCUS is the guest's
-    // own acknowledgement that SDL handed it a focus-gain event.
-    // WinAPI uses the high bit of SHORT to indicate a pressed key.
-    let return_value = if (key_state & 0x80) != 0 {
-        u64::from(0x8000_u16)
-    } else {
-        0
-    };
+    // The key's byte, sign-extended: a held key is 0xFF80, not 0x8000. Qt tests
+    // bit 7 of the result instead of its sign.
+    let return_value = u64::from(i16::from(key_state.cast_signed()).cast_unsigned());
 
     ctx.finish(return_value)
 }
@@ -301,6 +296,13 @@ pub fn handle_get_key_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 /// guest that lags behind sees Ctrl already released when it reads the `S` of a
 /// quick Ctrl+S.
 fn unread_key_edge(state: &mut WinApiState, virtual_key: usize) -> Option<bool> {
+    // Key messages name Shift, Ctrl and Alt without their side.
+    let virtual_key = match virtual_key {
+        0xA0 => 0x10,
+        0xA2 => 0x11,
+        0xA4 => 0x12,
+        other => other,
+    };
     let tid = state.kernel.threads.current_tid();
     let queue = state.lock_message_queue();
     queue.queues.messages(tid).iter().find_map(|message| {
@@ -341,7 +343,7 @@ fn unread_key_edge(state: &mut WinApiState, virtual_key: usize) -> Option<bool> 
 ///
 /// **Toggle state stays 0 for mouse buttons.** `GetKeyState`'s low-order bit
 /// reports the toggle state of Caps/Num/Scroll lock; a mouse button has no
-/// toggle, so a held button is `0x8000` and never `0x8001`.
+/// toggle, so a held button is `0xFF80` and never `0xFF81`.
 fn key_state_byte(state: &mut WinApiState, virtual_key: usize) -> u8 {
     // Host key writes reach the array first, so the two sources are read in
     // exactly one place and neither reader can forget a step.
@@ -440,11 +442,56 @@ fn scan_code_virtual_key(code: u64, extended: bool) -> u64 {
 /// Chromium builds `KeyboardEvent.key` from this call; answering 0 makes every
 /// key "Unidentified".
 pub fn handle_to_unicode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let capacity = crate::win64_args::arg(ctx.engine, 4)? & 0xffff_ffff;
+    translate_key(ctx, capacity)
+}
+
+/// Handles `USER32.dll!ToAscii`: the same with a `WORD` for the character, which
+/// on this layout is ASCII either way.
+pub fn handle_to_ascii(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    translate_key(ctx, 1)
+}
+
+/// Handles `USER32.dll!CreateCursor(instance, x, y, width, height, and, xor)`.
+///
+/// Only whether it shows anything matters: every cursor that is not one of the
+/// system's appears as the arrow.
+pub fn handle_create_cursor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let width = engine.read_r9()? & 0xffff_ffff;
+    let height = crate::win64_args::arg(engine, 4)? & 0xffff_ffff;
+    let and_va = crate::win64_args::arg(engine, 5)?;
+    let xor_va = crate::win64_args::arg(engine, 6)?;
+    if width == 0 || height == 0 || width > 256 || height > 256 || and_va == 0 || xor_va == 0 {
+        return ctx.finish(0);
+    }
+    // Two 1-bit planes with rows of whole words. A pixel whose AND bit is set
+    // and whose XOR bit is not leaves the screen as it is.
+    let length = usize::try_from(width.div_ceil(16) * 2 * height)?;
+    let mut and = vec![0_u8; length];
+    let mut xor = vec![0_u8; length];
+    engine.mem_read(and_va, &mut and)?;
+    engine.mem_read(xor_va, &mut xor)?;
+    let blank = and.iter().all(|&bits| bits == 0xFF) && xor.iter().all(|&bits| bits == 0);
+    ctx.finish(if blank {
+        super::BLANK_CURSOR_HANDLE
+    } else {
+        super::FAKE_CURSOR_HANDLE
+    })
+}
+
+/// Handles the calls whose answer is always `FALSE` or `NULL`.
+pub fn handle_answer_zero(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(0)
+}
+
+/// Write the character of the key in RCX under the key state R8 points at to
+/// the buffer in R9.
+fn translate_key(ctx: &mut HandlerContext<'_>, capacity: u64) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let virtual_key = read_arg(engine, ArgReg::Rcx, "ToUnicode")? & 0xffff_ffff;
     let state_va = read_arg(engine, ArgReg::R8, "ToUnicode")?;
     let buffer_va = read_arg(engine, ArgReg::R9, "ToUnicode")?;
-    let capacity = crate::win64_args::arg(engine, 4)? & 0xffff_ffff;
     let mut keys = [0_u8; 256];
     if state_va != 0 {
         engine

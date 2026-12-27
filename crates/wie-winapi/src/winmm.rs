@@ -86,6 +86,8 @@ pub struct DueTimer {
     pub user_data: u64,
     /// Which guest-callback ABI to dispatch with.
     pub kind: DueTimerKind,
+    /// The `WAVEHDR` that finished playing (0 for a timer).
+    pub header_va: u64,
 }
 
 impl DueTimer {
@@ -97,6 +99,7 @@ impl DueTimer {
             callback_va,
             user_data,
             kind: DueTimerKind::TimeEvent,
+            header_va: 0,
         }
     }
 }
@@ -157,6 +160,8 @@ struct WinmmTimerRecord {
     due_tick_ms: u32,
     periodic: bool,
     kind: DueTimerKind,
+    /// The `WAVEHDR` that finishes playing then (0 for a timer).
+    header_va: u64,
 }
 
 impl WinmmState {
@@ -176,7 +181,7 @@ impl WinmmState {
                     Some(r) => r,
                     None => break,
                 };
-                is_due_tick(now_tick, stored_timer.due_tick_ms)
+                is_due_tick(now_tick, stored_timer.due_tick_ms) && !self.is_held(stored_timer)
             };
             if is_due {
                 let periodic = self.timers.get(index).is_some_and(|r| r.periodic);
@@ -188,11 +193,13 @@ impl WinmmState {
                     .timers
                     .get(index)
                     .map_or(DueTimerKind::TimeEvent, |r| r.kind);
+                let header_va = self.timers.get(index).map_or(0, |r| r.header_va);
                 due_timers.push(DueTimer {
                     handle,
                     callback_va,
                     user_data,
                     kind,
+                    header_va,
                 });
                 if periodic {
                     if let Some(stored_timer) = self.timers.get_mut(index) {
@@ -219,7 +226,7 @@ impl WinmmState {
     pub fn pop_next_due_timer(&mut self, now_tick: u32) -> Option<DueTimer> {
         let mut due_index: Option<usize> = None;
         for (idx, stored_timer) in self.timers.iter().enumerate() {
-            if is_due_tick(now_tick, stored_timer.due_tick_ms) {
+            if is_due_tick(now_tick, stored_timer.due_tick_ms) && !self.is_held(stored_timer) {
                 due_index = Some(idx);
                 break;
             }
@@ -232,6 +239,7 @@ impl WinmmState {
             callback_va: stored_timer.callback_va,
             user_data: stored_timer.user_data,
             kind: stored_timer.kind,
+            header_va: stored_timer.header_va,
         };
         if stored_timer.periodic {
             if let Some(slot) = self.timers.get_mut(idx) {
@@ -254,6 +262,7 @@ impl Clone for WinmmTimerRecord {
             due_tick_ms: self.due_tick_ms,
             periodic: self.periodic,
             kind: self.kind,
+            header_va: self.header_va,
         }
     }
 }
@@ -272,6 +281,16 @@ pub const WOM_DONE: u32 = 0x3BD;
 pub const WHDR_DONE: u32 = 0x0000_0001;
 /// `WHDR_INQUEUE` — the WAVEHDR flag while the buffer is queued for playback.
 pub const WHDR_INQUEUE: u32 = 0x0000_0010;
+/// `WHDR_PREPARED` — set between `waveOutPrepareHeader` and its undoing.
+const WHDR_PREPARED: u32 = 0x0000_0002;
+/// `WAVE_FORMAT_QUERY` — `waveOutOpen` only asks about the format.
+const WAVE_FORMAT_QUERY: u64 = 1;
+const WAVE_FORMAT_PCM: u16 = 1;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+/// `WAVERR_BADFORMAT` — the device cannot play the format.
+const WAVERR_BADFORMAT: u64 = 32;
+/// `WAVERR_STILLPLAYING` — the device still has the buffer.
+const WAVERR_STILLPLAYING: u64 = 33;
 /// `CALLBACK_TYPEMASK` — the fdwOpen callback-kind selector.
 const CALLBACK_TYPEMASK: u64 = 0x0007_0000;
 /// `CALLBACK_FUNCTION` — dwCallback is a guest function pointer.
@@ -287,10 +306,24 @@ const PLAYBACK_SINK_CAP: usize = 8 * 1024 * 1024;
 /// cadence math needs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaveFormat {
+    /// `wFormatTag`, or what an extensible format's `SubFormat` stands for.
+    pub tag: u16,
     pub channels: u16,
     pub samples_per_sec: u32,
     pub block_align: u16,
     pub bits_per_sample: u16,
+}
+
+impl WaveFormat {
+    /// What the host sink makes of it, `None` when it cannot play it.
+    fn pcm(&self) -> Option<crate::audio_out::PcmFormat> {
+        crate::audio_out::PcmFormat::from_wave(
+            self.tag,
+            self.channels,
+            self.samples_per_sec,
+            self.bits_per_sample,
+        )
+    }
 }
 
 /// One open wave-out device (the fake `WAVE_OUT_HANDLE`).
@@ -304,6 +337,37 @@ struct WaveOutRecord {
     user_data: u64,
     /// The fdwOpen callback kind (v1 dispatches only `CALLBACK_FUNCTION`).
     callback_kind: u64,
+    /// Frames written since the device was opened or reset.
+    frames_written: u64,
+    /// When the device last started on an empty queue.
+    started_tick: u32,
+    /// `frames_written` at that point.
+    started_frames: u64,
+    /// When `waveOutPause` stopped the device.
+    paused_tick: Option<u32>,
+}
+
+impl WaveOutRecord {
+    /// When the last written buffer ends.
+    fn end_tick(&self) -> u32 {
+        let frames = self.frames_written.saturating_sub(self.started_frames);
+        let ms = frames.saturating_mul(1000) / u64::from(self.format.samples_per_sec.max(1));
+        self.started_tick
+            .wrapping_add(u32::try_from(ms).unwrap_or(u32::MAX))
+    }
+
+    /// Frames played since the device was opened or reset.
+    fn position(&self, now_tick: u32) -> u64 {
+        let played_ms = self
+            .paused_tick
+            .unwrap_or(now_tick)
+            .wrapping_sub(self.started_tick);
+        let rate = u64::from(self.format.samples_per_sec);
+        let played = u64::from(played_ms).saturating_mul(rate) / 1000;
+        self.started_frames
+            .saturating_add(played)
+            .min(self.frames_written)
+    }
 }
 
 impl WinmmState {
@@ -322,6 +386,10 @@ impl WinmmState {
             callback_va,
             user_data,
             callback_kind,
+            frames_written: 0,
+            started_tick: 0,
+            started_frames: 0,
+            paused_tick: None,
         };
         match self.wave_outs.iter_mut().find(|r| r.handle == handle) {
             Some(slot) => *slot = record,
@@ -348,32 +416,107 @@ impl WinmmState {
             .map(|r| (r.format, r.callback_va, r.user_data, r.callback_kind))
     }
 
-    /// Queue a `WOM_DONE` completion for `handle` at `now + delay_ms`.
+    /// Whether `timer` stands for a buffer of a paused device.
+    fn is_held(&self, timer: &WinmmTimerRecord) -> bool {
+        timer.kind == DueTimerKind::WaveOutDone
+            && self
+                .wave_outs
+                .iter()
+                .any(|r| r.handle == timer.handle && r.paused_tick.is_some())
+    }
+
+    /// Queue the buffer of `header_va`, `frames` long, behind those that `handle`
+    /// still has to play. Its `WOM_DONE` is due when it ends.
     ///
     /// Reuses the timer table: the pump polls the same queue at safe
     /// boundaries, and the `DueTimerKind::WaveOutDone` kind selects the
     /// `waveOutProc` ABI (`rcx=hwo, rdx=WOM_DONE, r8=dwInstance`).
-    pub fn queue_wave_out_done(&mut self, handle: u64, delay_ms: u32, now_tick: u32) {
-        let Some(record) = self.wave_outs.iter().find(|r| r.handle == handle) else {
+    pub fn queue_wave_out_buffer(
+        &mut self,
+        handle: u64,
+        header_va: u64,
+        frames: u64,
+        now_tick: u32,
+    ) {
+        let Some(record) = self.wave_outs.iter_mut().find(|r| r.handle == handle) else {
             return;
         };
+        let now_tick = record.paused_tick.unwrap_or(now_tick);
+        if is_due_tick(now_tick, record.end_tick()) {
+            record.started_tick = now_tick;
+            record.started_frames = record.frames_written;
+        }
+        record.frames_written = record.frames_written.saturating_add(frames);
         let entry = WinmmTimerRecord {
             handle,
             delay_ms: 0,
             callback_va: record.callback_va,
             user_data: record.user_data,
-            due_tick_ms: now_tick.wrapping_add(delay_ms),
+            due_tick_ms: record.end_tick(),
             periodic: false,
             kind: DueTimerKind::WaveOutDone,
+            header_va,
         };
         self.timers.push(entry);
     }
 
-    /// Drop all pending `WOM_DONE` completions for `handle`
-    /// (`waveOutReset` / `waveOutClose` semantics).
-    pub fn reset_wave_out(&mut self, handle: u64) {
+    /// Stop the clock of `handle`, or let it go on. `false` for an unknown handle.
+    fn pause_wave_out(&mut self, handle: u64, paused: bool, now_tick: u32) -> bool {
+        let Some(record) = self.wave_outs.iter_mut().find(|r| r.handle == handle) else {
+            return false;
+        };
+        if paused {
+            record.paused_tick.get_or_insert(now_tick);
+        } else if let Some(since) = record.paused_tick.take() {
+            let pause = now_tick.wrapping_sub(since);
+            record.started_tick = record.started_tick.wrapping_add(pause);
+            for timer in self
+                .timers
+                .iter_mut()
+                .filter(|r| r.kind == DueTimerKind::WaveOutDone && r.handle == handle)
+            {
+                timer.due_tick_ms = timer.due_tick_ms.wrapping_add(pause);
+            }
+        }
+        true
+    }
+
+    /// Stop `handle` and start over (`waveOutReset`, which also ends a pause).
+    ///
+    /// Returns the `WAVEHDR`s it still had, for the caller to mark: the guest
+    /// may free them before their `WOM_DONE`, due now, is delivered.
+    #[must_use]
+    pub fn reset_wave_out(&mut self, handle: u64, now_tick: u32) -> Vec<u64> {
+        let mut headers = Vec::new();
+        for timer in self
+            .timers
+            .iter_mut()
+            .filter(|r| r.kind == DueTimerKind::WaveOutDone && r.handle == handle)
+        {
+            timer.due_tick_ms = now_tick;
+            headers.push(std::mem::take(&mut timer.header_va));
+        }
+        if let Some(record) = self.wave_outs.iter_mut().find(|r| r.handle == handle) {
+            record.frames_written = 0;
+            record.started_frames = 0;
+            record.started_tick = now_tick;
+            record.paused_tick = None;
+        }
+        headers
+    }
+
+    /// Whether `handle` still has a buffer of the guest's.
+    fn is_wave_out_busy(&self, handle: u64) -> bool {
+        self.timers
+            .iter()
+            .any(|r| r.kind == DueTimerKind::WaveOutDone && r.handle == handle && r.header_va != 0)
+    }
+
+    /// Forget `handle` and what it had queued.
+    fn close_wave_out(&mut self, handle: u64) {
         self.timers
             .retain(|r| !(r.kind == DueTimerKind::WaveOutDone && r.handle == handle));
+        self.wave_outs.retain(|r| r.handle != handle);
     }
 
     /// The `timeBeginPeriod` minimum period (ms; 0 = never requested).
@@ -388,6 +531,7 @@ impl WinmmState {
     pub fn next_due_in_ms(&self, now_tick: u32) -> Option<u32> {
         self.timers
             .iter()
+            .filter(|r| !self.is_held(r))
             .map(|r| r.due_tick_ms.wrapping_sub(now_tick))
             .filter(|delta| *delta < 0x8000_0000)
             .min()
@@ -398,7 +542,7 @@ impl WinmmState {
     pub fn peek_due(&self, now_tick: u32) -> bool {
         self.timers
             .iter()
-            .any(|r| is_due_tick(now_tick, r.due_tick_ms))
+            .any(|r| is_due_tick(now_tick, r.due_tick_ms) && !self.is_held(r))
     }
 
     /// Append submitted PCM to the playback sink (bounded — see
@@ -455,8 +599,14 @@ crate::soft_dispatch::soft_exports! {
     ("mcigetdriverdata", mci::handle_mci_get_driver_data),
     ("mciloadcommandresource", mci::handle_mci_load_command_resource),
     ("mcisetdriverdata", mci::handle_mci_set_driver_data),
+    ("midiinclose", handle_midi_no_driver),
+    ("midiingetdevcapsa", handle_midi_no_driver),
     ("midiingetdevcapsw", handle_midi_in_get_dev_caps_w),
+    ("midiingeterrortexta", handle_midi_out_get_error_text_a),
     ("midiingetnumdevs", handle_midi_in_get_num_devs),
+    ("midiinopen", handle_midi_no_driver),
+    ("midiinstart", handle_midi_no_driver),
+    ("midiinstop", handle_midi_no_driver),
     ("midioutgetdevcapsa", handle_midi_no_driver),
     ("midioutgetdevcapsw", handle_midi_out_get_dev_caps_w),
     ("midioutgeterrortexta", handle_midi_out_get_error_text_a),
@@ -473,6 +623,14 @@ crate::soft_dispatch::soft_exports! {
     ("midistreamproperty", handle_midi_no_driver),
     ("midistreamrestart", handle_midi_no_driver),
     ("midistreamstop", handle_midi_no_driver),
+    ("mixerclose", handle_wave_in_no_driver),
+    ("mixergetcontroldetailsw", handle_wave_in_no_driver),
+    ("mixergetdevcapsw", handle_wave_in_no_driver),
+    ("mixergetid", handle_wave_in_no_driver),
+    ("mixergetlinecontrolsw", handle_wave_in_no_driver),
+    ("mixergetlineinfow", handle_wave_in_no_driver),
+    ("mixeropen", handle_wave_in_no_driver),
+    ("mixersetcontroldetails", handle_wave_in_no_driver),
     ("mmioascend", mmio::handle_mmio_ascend),
     ("mmioclose", mmio::handle_mmio_close),
     ("mmiodescend", mmio::handle_mmio_descend),
@@ -483,11 +641,13 @@ crate::soft_dispatch::soft_exports! {
     ("senddrivermessage", handle_driver_noop),
     ("timebeginperiod", handle_time_begin_end_period),
     ("timeendperiod", handle_time_begin_end_period),
+    ("timegetdevcaps", handle_time_get_dev_caps),
     ("timekillevent", handle_time_kill_event),
     ("timesetevent", handle_time_set_event),
     ("waveinaddbuffer", handle_wave_in_no_driver),
     ("waveinclose", handle_wave_in_no_driver),
     ("waveingetdevcapsw", handle_wave_in_no_driver),
+    ("waveingeterrortextw", handle_wave_out_get_error_text_w),
     ("waveingetnumdevs", handle_wave_in_get_num_devs),
     ("waveinmessage", handle_wave_in_no_driver),
     ("waveinopen", handle_wave_in_no_driver),
@@ -499,6 +659,7 @@ crate::soft_dispatch::soft_exports! {
     ("waveoutgetdevcapsw", handle_wave_out_get_dev_caps_w),
     ("waveoutgeterrortextw", handle_wave_out_get_error_text_w),
     ("waveoutgetnumdevs", handle_wave_out_get_num_devs),
+    ("waveoutgetposition", handle_wave_out_get_position),
     ("waveoutmessage", handle_wave_out_message),
     ("waveoutopen", handle_wave_out_open),
     ("waveoutpause", handle_wave_out_pause),
@@ -573,6 +734,7 @@ pub fn handle_time_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         due_tick_ms,
         periodic,
         kind: DueTimerKind::TimeEvent,
+        header_va: 0,
     });
     wake_the_primary(state);
 
@@ -633,12 +795,14 @@ pub fn handle_wave_out_open(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     let callback = engine
         .read_r9()
         .context("failed to read R9 for waveOutOpen")?;
-    // fdwOpen (5th) and dwInstance (6th) are stack arguments; a missing or
-    // unreadable slot degrades to CALLBACK_NULL / instance 0.
-    let fdw_open = arg(engine, 4).unwrap_or(0);
-    let dw_instance = arg(engine, 5).unwrap_or(0);
+    // dwInstance (5th) and fdwOpen (6th) are stack arguments; a missing or
+    // unreadable slot degrades to instance 0 / CALLBACK_NULL.
+    let dw_instance = arg(engine, 4).unwrap_or(0);
+    let fdw_open = arg(engine, 5).unwrap_or(0);
 
-    if phwo == 0 {
+    // A query asks whether the format would do and opens nothing.
+    let is_query = fdw_open & WAVE_FORMAT_QUERY != 0;
+    if phwo == 0 && !is_query {
         return ctx.finish(MMSYSERR_INVALPARAM);
     }
 
@@ -647,11 +811,18 @@ pub fn handle_wave_out_open(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     // A missing/short format degrades to the CD-quality default so the
     // playback cadence stays sane.
     let format = read_wave_format(engine, format_va).unwrap_or(WaveFormat {
+        tag: WAVE_FORMAT_PCM,
         channels: 2,
         samples_per_sec: 44_100,
         block_align: 4,
         bits_per_sample: 16,
     });
+    if format.pcm().is_none() {
+        return ctx.finish(WAVERR_BADFORMAT);
+    }
+    if is_query {
+        return ctx.finish(MMSYSERR_NOERROR);
+    }
     state.winmm().register_wave_out(
         WAVE_OUT_HANDLE,
         format,
@@ -673,6 +844,15 @@ fn read_wave_format(engine: &mut dyn wie_cpu::CpuEngine, format_va: u64) -> Opti
     }
     let mut bytes = [0_u8; 18];
     engine.mem_read(format_va, &mut bytes).ok()?;
+    let mut tag = u16::from_le_bytes([bytes[0], bytes[1]]);
+    if tag == WAVE_FORMAT_EXTENSIBLE {
+        // `SubFormat` is a GUID that starts with the tag it stands for.
+        let mut sub_format = [0_u8; 2];
+        engine
+            .mem_read(format_va.checked_add(24)?, &mut sub_format)
+            .ok()?;
+        tag = u16::from_le_bytes(sub_format);
+    }
     let channels = u16::from_le_bytes([bytes[2], bytes[3]]);
     let samples_per_sec = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     let block_align = u16::from_le_bytes([bytes[12], bytes[13]]);
@@ -681,6 +861,7 @@ fn read_wave_format(engine: &mut dyn wie_cpu::CpuEngine, format_va: u64) -> Opti
         return None;
     }
     Some(WaveFormat {
+        tag,
         channels,
         samples_per_sec,
         block_align,
@@ -688,81 +869,94 @@ fn read_wave_format(engine: &mut dyn wie_cpu::CpuEngine, format_va: u64) -> Opti
     })
 }
 
-/// Acknowledge a wave-out call whose `n_args` register arguments are all
-/// ignored, returning `MMSYSERR_NOERROR`.
-fn ack_no_error(ctx: &mut HandlerContext<'_>, n_args: u32) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    match n_args {
-        1 => {
-            let _arg0 = engine.read_rcx()?;
-        }
-        3 => {
-            let _arg0 = engine.read_rcx()?;
-            let _arg1 = engine.read_rdx()?;
-            let _arg2 = engine.read_r8()?;
-        }
-        _ => {}
-    }
-    ctx.finish(MMSYSERR_NOERROR)
+/// Set and clear flags of the `WAVEHDR` at `header_va`; returns the old ones.
+fn update_wave_header(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    header_va: u64,
+    set: u32,
+    clear: u32,
+) -> Result<u32> {
+    const WAVEHDR_DWFLAGS: u64 = 24;
+    let flags_va = header_va.saturating_add(WAVEHDR_DWFLAGS);
+    let mut bytes = [0_u8; 4];
+    engine
+        .mem_read(flags_va, &mut bytes)
+        .context("failed to read WAVEHDR.dwFlags")?;
+    let flags = u32::from_le_bytes(bytes);
+    engine
+        .mem_write(flags_va, &((flags & !clear) | set).to_le_bytes())
+        .context("failed to update WAVEHDR.dwFlags")?;
+    Ok(flags)
 }
 
-/// Handles `WINMM.dll!waveOutClose`.
-///
-/// The fake device needs no teardown; always `MMSYSERR_NOERROR`.
+/// Hand the buffer of `header_va` back to the guest: it was played.
+pub fn finish_wave_header(engine: &mut dyn wie_cpu::CpuEngine, header_va: u64) {
+    // A guest that freed the header without waiting for it gets no answer.
+    if header_va != 0
+        && let Err(error) = update_wave_header(engine, header_va, WHDR_DONE, WHDR_INQUEUE)
+    {
+        tracing::debug!(%error, header_va, "waveOut: finished buffer is gone");
+    }
+}
+
+/// The clock the timers and the wave-out devices run on.
+fn tick_now() -> u32 {
+    u32::try_from(crate::kernel32::clock::tick_count_32() & u64::from(u32::MAX)).unwrap_or(0)
+}
+
+/// Handles `WINMM.dll!waveOutClose`: `WAVERR_STILLPLAYING` until every buffer
+/// was handed back.
 pub fn handle_wave_out_close(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let state = &mut *ctx.state;
     let wave_out = ctx.engine.read_rcx()?;
-    state.winmm().reset_wave_out(wave_out);
+    if state.winmm().is_wave_out_busy(wave_out) {
+        return ctx.finish(WAVERR_STILLPLAYING);
+    }
+    state.winmm().close_wave_out(wave_out);
     ctx.finish(MMSYSERR_NOERROR)
 }
 
 /// Handles `WINMM.dll!waveOutPrepareHeader`.
-///
-/// Validates the header pointer (NULL → `MMSYSERR_INVALPARAM`) and otherwise
-/// acknowledges the header without inspecting it.
 pub fn handle_wave_out_prepare_header(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _hwo = engine
-        .read_rcx()
-        .context("failed to read RCX for waveOutPrepareHeader")?;
     let header_va = engine
         .read_rdx()
         .context("failed to read RDX for waveOutPrepareHeader")?;
-    let _header_len = engine
-        .read_r8()
-        .context("failed to read R8 for waveOutPrepareHeader")?;
-
-    let return_value = if header_va == 0 {
-        MMSYSERR_INVALPARAM
-    } else {
-        MMSYSERR_NOERROR
-    };
-
-    ctx.finish(return_value)
+    if header_va == 0 {
+        return ctx.finish(MMSYSERR_INVALPARAM);
+    }
+    update_wave_header(engine, header_va, WHDR_PREPARED, 0)?;
+    ctx.finish(MMSYSERR_NOERROR)
 }
 
-/// Handles `WINMM.dll!waveOutUnprepareHeader`.
-///
-/// Nothing was prepared; always `MMSYSERR_NOERROR`.
+/// Handles `WINMM.dll!waveOutUnprepareHeader`: `WAVERR_STILLPLAYING` for a
+/// buffer the device still has.
 pub fn handle_wave_out_unprepare_header(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    ack_no_error(ctx, 3)
+    let engine = &mut *ctx.engine;
+    let header_va = engine
+        .read_rdx()
+        .context("failed to read RDX for waveOutUnprepareHeader")?;
+    if header_va == 0 {
+        return ctx.finish(MMSYSERR_INVALPARAM);
+    }
+    if update_wave_header(engine, header_va, 0, 0)? & WHDR_INQUEUE != 0 {
+        return ctx.finish(WAVERR_STILLPLAYING);
+    }
+    update_wave_header(engine, header_va, 0, WHDR_PREPARED)?;
+    ctx.finish(MMSYSERR_NOERROR)
 }
 
 /// Handles `WINMM.dll!waveOutWrite`.
 ///
-/// Wave 5 slice 1: the buffer's PCM bytes land in the playback sink *and* the
-/// host audio sink ([`crate::audio_out`]), the header is marked `WHDR_DONE`
-/// immediately (polling guests see completion right away — the documented v1
-/// approximation), and a `WOM_DONE` completion is queued at `now +
-/// buffer_duration_ms` so CALLBACK_FUNCTION guests get a real-time playback
-/// cadence (the pump dispatches it through the same boundary machinery as
-/// `timeSetEvent`).
+/// The buffer's PCM bytes land in the playback sink *and* the host audio sink
+/// ([`crate::audio_out`]). The header stays `WHDR_INQUEUE` until the device's
+/// clock is past the buffer's end; the pump then marks it `WHDR_DONE` and
+/// delivers the `WOM_DONE`.
 pub fn handle_wave_out_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     const WAVEHDR_LDATA: u64 = 0;
     const WAVEHDR_DWBUFFERLENGTH: u64 = 8;
-    const WAVEHDR_DWFLAGS: u64 = 24;
 
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -805,15 +999,10 @@ pub fn handle_wave_out_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     // Play it: the host sink converts the device's format and mixes it with
     // every other stream, so `waveOutWrite` reaches the speakers instead of
     // only filling a verification buffer.
-    if let Some(format) = state.winmm().wave_out_format(wave_out)
-        && let Some(pcm_format) = crate::audio_out::PcmFormat::from_wave(
-            // `waveOut` devices are PCM only; `WAVE_FORMAT_PCM` is the tag.
-            1,
-            format.channels,
-            format.samples_per_sec,
-            format.bits_per_sample,
-        )
-    {
+    let Some(format) = state.winmm().wave_out_format(wave_out) else {
+        return ctx.finish(MMSYSERR_INVALHANDLE);
+    };
+    if let Some(pcm_format) = format.pcm() {
         state.audio().sink().submit_pcm(
             crate::audio_out::Stream::Winmm,
             &pcm_buffer,
@@ -822,52 +1011,12 @@ pub fn handle_wave_out_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         );
     }
 
-    // Mark the header DONE (and not INQUEUE) — the polling-guest contract.
-    let mut flags_bytes = [0_u8; 4];
-    if engine
-        .mem_read(header_va.saturating_add(WAVEHDR_DWFLAGS), &mut flags_bytes)
-        .is_ok()
-    {
-        let flags = u32::from_le_bytes(flags_bytes) & !WHDR_INQUEUE | WHDR_DONE;
-        engine
-            .mem_write(
-                header_va.saturating_add(WAVEHDR_DWFLAGS),
-                &flags.to_le_bytes(),
-            )
-            .context("failed to update WAVEHDR.dwFlags")?;
-    }
-
-    // Timed WOM_DONE for any non-NULL callback kind: duration = frames / rate.
-    // The pump routes the due entry per kind (Function -> bridge callback,
-    // Window -> MM_WOM_DONE posted to the HWND, Event -> event set).
-    if state
+    update_wave_header(engine, header_va, WHDR_INQUEUE, WHDR_DONE)?;
+    let frames = u64::from(buffer_length) / u64::from(format.block_align.max(1));
+    state
         .winmm()
-        .wave_out_record(wave_out)
-        .is_some_and(|(_, _, _, callback_kind)| {
-            WaveOutCallbackKind::from_fdw_open(callback_kind) != WaveOutCallbackKind::Null
-        })
-    {
-        let format = state
-            .winmm()
-            .wave_out_format(wave_out)
-            .unwrap_or(WaveFormat {
-                channels: 2,
-                samples_per_sec: 44_100,
-                block_align: 4,
-                bits_per_sample: 16,
-            });
-        let block_align = u64::from(format.block_align.max(1));
-        let frames = u64::from(buffer_length) / block_align;
-        let duration_ms =
-            u32::try_from(frames.saturating_mul(1000) / u64::from(format.samples_per_sec.max(1)))
-                .unwrap_or(0);
-        let now = u32::try_from(crate::kernel32::clock::tick_count_32() & u64::from(u32::MAX))
-            .unwrap_or(0);
-        state
-            .winmm()
-            .queue_wave_out_done(wave_out, duration_ms, now);
-        wake_the_primary(state);
-    }
+        .queue_wave_out_buffer(wave_out, header_va, frames, tick_now());
+    wake_the_primary(state);
 
     ctx.finish(MMSYSERR_NOERROR)
 }
@@ -891,7 +1040,7 @@ pub fn handle_time_get_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 }
 
 /// `MMSYSERR_NODRIVER` — no MIDI / capture device driver is present.
-const MMSYSERR_NODRIVER: u64 = 97;
+const MMSYSERR_NODRIVER: u64 = 6;
 
 /// Handles `WINMM.dll!waveOutGetDevCapsW` — the single fake wave-out device's
 /// capabilities (kept consistent with `waveOutGetNumDevs` = 1).
@@ -1046,34 +1195,64 @@ pub fn handle_midi_out_get_dev_caps_w(ctx: &mut HandlerContext<'_>) -> Result<Wi
     midi_get_dev_caps(ctx, "midiOutGetDevCapsW", MIDIOUTCAPSW_SIZE)
 }
 
-/// Handles `WINMM.dll!waveOutPause` / `waveOutRestart`.
-///
-/// Signature: `MMRESULT waveOutPause(HWAVEOUT hwo)`. The fake device has no PCM
-/// queue to suspend (like `waveOutReset`, which drops only the queued `WOM_DONE`
-/// completions), so a valid handle is acknowledged with
-/// `MMSYSERR_NOERROR`; a handle that was never opened reports
-/// `MMSYSERR_INVALHANDLE`, as on Windows.
+/// Handles `WINMM.dll!waveOutPause`.
 pub fn handle_wave_out_pause(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    wave_out_transport(ctx, "waveOutPause")
+    pause_wave_out(ctx, true)
 }
 
 /// Handles `WINMM.dll!waveOutRestart`.
 pub fn handle_wave_out_restart(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    wave_out_transport(ctx, "waveOutRestart")
+    pause_wave_out(ctx, false)
 }
 
-/// Shared `waveOutPause` / `waveOutRestart` body: validate the device handle.
-fn wave_out_transport(ctx: &mut HandlerContext<'_>, api_name: &str) -> Result<WinApiHandlerResult> {
+/// Stop the device in RCX, or let it go on where it stopped.
+fn pause_wave_out(ctx: &mut HandlerContext<'_>, paused: bool) -> Result<WinApiHandlerResult> {
+    let wave_out = ctx.engine.read_rcx()?;
+    let state = &mut *ctx.state;
+    if !state.winmm().pause_wave_out(wave_out, paused, tick_now()) {
+        return ctx.finish(MMSYSERR_INVALHANDLE);
+    }
+    state
+        .audio()
+        .sink()
+        .set_paused(crate::audio_out::Stream::Winmm, paused);
+    wake_the_primary(state);
+    ctx.finish(MMSYSERR_NOERROR)
+}
+
+/// Handles `WINMM.dll!waveOutGetPosition(hwo, MMTIME *, cb)`.
+pub fn handle_wave_out_get_position(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const TIME_MS: u32 = 1;
+    const TIME_SAMPLES: u32 = 2;
+    const TIME_BYTES: u32 = 4;
+
     let engine = &mut *ctx.engine;
-    let wave_out = engine
-        .read_rcx()
-        .with_context(|| format!("failed to read RCX for {api_name}"))?;
-    let return_value = if ctx.state.winmm().wave_out_record(wave_out).is_some() {
-        MMSYSERR_NOERROR
-    } else {
-        MMSYSERR_INVALHANDLE
+    let wave_out = engine.read_rcx()?;
+    let time_va = engine.read_rdx()?;
+    if time_va == 0 {
+        return ctx.finish(MMSYSERR_INVALPARAM);
+    }
+    let winmm = ctx.state.winmm();
+    let Some(record) = winmm.wave_outs.iter().find(|r| r.handle == wave_out) else {
+        return ctx.finish(MMSYSERR_INVALHANDLE);
     };
-    ctx.finish(return_value)
+    let frames = record.position(tick_now());
+    let rate = u64::from(record.format.samples_per_sec.max(1));
+    let asked = crate::guest_memory::read_u32(engine, time_va)?;
+    let (kind, value) = match asked {
+        TIME_MS => (TIME_MS, frames.saturating_mul(1000) / rate),
+        TIME_SAMPLES => (TIME_SAMPLES, frames),
+        // What a driver answers instead of a format it does not count in.
+        _ => (
+            TIME_BYTES,
+            frames.saturating_mul(u64::from(record.format.block_align)),
+        ),
+    };
+    // The counters are 32 bits wide and wrap.
+    let value = u32::try_from(value & u64::from(u32::MAX))?;
+    engine.mem_write(time_va, &kind.to_le_bytes())?;
+    engine.mem_write(time_va.saturating_add(4), &value.to_le_bytes())?;
+    ctx.finish(MMSYSERR_NOERROR)
 }
 
 /// The error text for the common `MMSYSERR_*` codes.
@@ -1082,6 +1261,8 @@ fn mmsys_error_text(error_code: u64) -> &'static str {
         MMSYSERR_NOERROR => "No error.",
         MMSYSERR_INVALPARAM => "Invalid parameter.",
         MMSYSERR_NODRIVER => "No device driver is present.",
+        WAVERR_BADFORMAT => "The specified format is not supported.",
+        WAVERR_STILLPLAYING => "Media data is still playing.",
         _ => "Unknown error.",
     }
 }
@@ -1133,12 +1314,15 @@ pub fn handle_midi_out_get_error_text_a(
     )
 }
 
-/// Handles `WINMM.dll!waveOutReset` — the fake device plays nothing, so the
-/// reset is a no-op like `waveOutWrite`.
+/// Handles `WINMM.dll!waveOutReset`: silence at once, and every buffer back.
 pub fn handle_wave_out_reset(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let state = &mut *ctx.state;
     let wave_out = ctx.engine.read_rcx()?;
-    state.winmm().reset_wave_out(wave_out);
+    let state = &mut *ctx.state;
+    for header_va in state.winmm().reset_wave_out(wave_out, tick_now()) {
+        finish_wave_header(ctx.engine, header_va);
+    }
+    state.audio().sink().clear(crate::audio_out::Stream::Winmm);
+    wake_the_primary(state);
     ctx.finish(MMSYSERR_NOERROR)
 }
 
@@ -1162,6 +1346,18 @@ pub fn handle_time_begin_end_period(ctx: &mut HandlerContext<'_>) -> Result<WinA
     } else {
         state.winmm().min_period_ms = 0;
     }
+    ctx.finish(TIMERR_NOERROR)
+}
+
+/// Handles `WINMM.dll!timeGetDevCaps(TIMECAPS *, cb)`: 1 ms to 1000 s.
+pub fn handle_time_get_dev_caps(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let (caps_va, size) = (engine.read_rcx()?, engine.read_rdx()? & 0xffff_ffff);
+    if caps_va == 0 || size < 8 {
+        return ctx.finish(TIMERR_NOCANDO);
+    }
+    engine.mem_write(caps_va, &1_u32.to_le_bytes())?;
+    engine.mem_write(caps_va.saturating_add(4), &1_000_000_u32.to_le_bytes())?;
     ctx.finish(TIMERR_NOERROR)
 }
 

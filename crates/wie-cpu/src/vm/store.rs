@@ -64,6 +64,8 @@ impl Template {
     pub(super) fn new(entry: u64, unit: &Unit) -> Option<Self> {
         debug_assert!(unit.cross_sites.is_empty());
         debug_assert!(unit.entries.is_sorted());
+        // What `word` answers for it unread.
+        debug_assert!(unit.entries.iter().all(|&(ip, at)| ip != entry || at == 0));
         Some(Self {
             record: Record::new(entry, unit)?,
             complete: unit.source.is_complete(),
@@ -89,7 +91,11 @@ impl Template {
             *word -= at;
         }
         unit.cross_sites.clear();
-        let entry = unit.entries.first().map_or(0, |&(ip, _)| ip);
+        // Made-up units may have no instruction at their first word: their entry
+        // is an address no test asks for.
+        let first = unit.entries.iter().find(|&&(_, word)| word == 0);
+        let none = unit.entries.first().map_or(0, |&(ip, _)| ip ^ (1 << 30));
+        let entry = first.map_or(none, |&(ip, _)| ip);
         Self::new(entry, &unit).expect("in range")
     }
 
@@ -133,6 +139,10 @@ impl Template {
 
     /// The first word of the instruction at `ip`, if it translated that.
     pub(super) fn word(&self, ip: u64) -> Option<usize> {
+        // Its entry's block comes first, and most branches into it go there.
+        if ip == self.record.entry {
+            return Some(0);
+        }
         let offset = i32::try_from(ip_offset(ip, self.record.entry)).ok()?;
         let entries = self.record.entries();
         let found = entries.binary_search_by_key(&offset, offset_of).ok()?;

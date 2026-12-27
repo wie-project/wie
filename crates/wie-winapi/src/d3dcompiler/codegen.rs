@@ -467,6 +467,51 @@ impl Gen<'_> {
         }
     }
 
+    /// The low half of `a * b`; the high one goes nowhere.
+    pub(super) fn imul(&mut self, a: Src, b: Src) -> Src {
+        let lanes = a.lanes.max(b.lanes);
+        let dest = self.temp();
+        self.emit(
+            opcode::IMUL,
+            0,
+            &[
+                Operand::write(Reg::Null, 0),
+                Operand::write(Reg::Temp(dest), mask_of(lanes)),
+                a.widened(lanes).operand(),
+                b.widened(lanes).operand(),
+            ],
+        );
+        self.result(dest, lanes, Scalar::Int)
+    }
+
+    /// The sine and the cosine of `a`.
+    pub(super) fn sincos(&mut self, a: Src) -> (Src, Src) {
+        let (sine, cosine) = (self.temp(), self.temp());
+        self.emit(
+            opcode::SINCOS,
+            0,
+            &[
+                Operand::write(Reg::Temp(sine), mask_of(a.lanes)),
+                Operand::write(Reg::Temp(cosine), mask_of(a.lanes)),
+                a.operand(),
+            ],
+        );
+        (
+            self.result(sine, a.lanes, Scalar::Float),
+            self.result(cosine, a.lanes, Scalar::Float),
+        )
+    }
+
+    /// What an instruction left in `dest`.
+    fn result(&self, dest: u32, lanes: u8, ty: Scalar) -> Src {
+        Src {
+            reg: Reg::Temp(dest),
+            swizzle: IDENTITY,
+            lanes,
+            ty,
+        }
+    }
+
     /// `dest = op a`.
     pub(super) fn op1(&mut self, op: u32, a: Src, ty: Scalar) -> Src {
         let dest = self.temp();

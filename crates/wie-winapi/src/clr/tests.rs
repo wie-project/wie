@@ -1106,3 +1106,11 @@ fn clr_extended_com_names_route_to_an_interface() {
     assert!(super::parse_clr_slot("CreateAssemblyCache").is_none());
     assert!(super::parse_clr_slot("ICLR_9XYZ::Slot003").is_none());
 }
+
+#[test]
+fn the_libraries_an_assembly_calls_come_from_its_metadata() {
+    let names = ["wintrust.dll", "KERNEL32"];
+    let image = super::synthetic::assembly_calling(names);
+    assert_eq!(super::called_libraries(&image).expect("metadata"), names);
+    assert!(super::called_libraries(&super::synthetic::native_image()).is_err());
+}

@@ -14,9 +14,7 @@ use crate::win64_args::arg;
 use anyhow::Context;
 
 use crate::capability::{ConsoleAccess, ConsoleCall};
-use crate::console::{
-    CharInfo, Coord, RenderMode, ScreenBuffer, SmallRect, codepage, host_term, screen,
-};
+use crate::console::{CharInfo, Coord, RenderMode, ScreenBuffer, SmallRect, codepage, screen};
 use crate::guest_memory::{read_bytes as read_guest_bytes, read_u16};
 use crate::kernel32::{
     Result, WinApiHandlerResult, low_u32, ret_bool_true, ret_u64, write_guest_u32,
@@ -52,7 +50,7 @@ fn enter_cells_mode(cx: &mut ConsoleCall<'_>) {
     }
     cx.state.console().render_mode = RenderMode::Cells;
     cx.state.console().rendered = None;
-    screen::enter_alternate_screen();
+    screen::enter_alternate_screen(cx.state.console());
 }
 
 /// Repaint the terminal from the active buffer.
@@ -60,7 +58,7 @@ fn enter_cells_mode(cx: &mut ConsoleCall<'_>) {
 /// A write to a non-displayed buffer changes nothing on screen, which is
 /// exactly the property double buffering relies on.
 fn flush_active(cx: &mut ConsoleCall<'_>) {
-    if cx.state.console().render_mode != RenderMode::Cells || !host_term::is_tty() {
+    if cx.state.console().render_mode != RenderMode::Cells || !cx.state.console().is_tty() {
         return;
     }
     let active = cx.state.console().active_buffer;
@@ -70,7 +68,7 @@ fn flush_active(cx: &mut ConsoleCall<'_>) {
     let previous = cx.state.console().rendered.take();
     let output = screen::flush(&buffer, previous.as_ref());
     if !output.is_empty() {
-        host_term::write_stdout(output.as_bytes());
+        cx.state.console().write_sequence(&output);
     }
     cx.state.console().rendered = Some(buffer);
     cx.state.console().repaint_forced = false;
@@ -110,7 +108,7 @@ pub fn handle_set_console_cursor_position(cx: &mut ConsoleCall<'_>) -> Result<Wi
     }
     // Stream mode has no grid to repaint, so move the real cursor now.
     if cx.state.console().render_mode == RenderMode::Stream {
-        screen::move_cursor(position.x, position.y);
+        screen::move_cursor(cx.state.console(), position.x, position.y);
     } else {
         flush_active(cx);
     }
@@ -137,7 +135,7 @@ pub fn handle_set_console_text_attribute(cx: &mut ConsoleCall<'_>) -> Result<Win
         buffer.attributes = attributes;
     }
     if cx.state.console().render_mode == RenderMode::Stream {
-        screen::apply_attributes(attributes);
+        screen::apply_attributes(cx.state.console(), attributes);
     }
     ret_bool_true(cx.engine, "SetConsoleTextAttribute")
 }
@@ -186,7 +184,7 @@ pub fn handle_set_console_cursor_info(cx: &mut ConsoleCall<'_>) -> Result<WinApi
     }
     // Only the displayed buffer's caret is the one the user sees.
     if buffer_handle == cx.state.console().active_buffer {
-        screen::set_cursor_visible(visible);
+        screen::set_cursor_visible(cx.state.console(), visible);
     }
     ret_bool_true(cx.engine, "SetConsoleCursorInfo")
 }
@@ -215,7 +213,13 @@ fn fill_console_output(
     let Some(buffer_handle) = buffer_handle_for(cx.state, handle) else {
         return ret_invalid_handle(cx, api);
     };
-    enter_cells_mode(cx);
+    // On a pseudo console this is how a shell clears the screen or a line, and
+    // what the terminal shows is not only this program's.
+    let streams =
+        cx.state.console().pty.is_some() && cx.state.console().render_mode == RenderMode::Stream;
+    if !streams {
+        enter_cells_mode(cx);
+    }
 
     let unit = match fill {
         FillKind::Wide => u16::try_from(raw_value & 0xFFFF).unwrap_or(u16::from(b' ')),
@@ -253,6 +257,13 @@ fn fill_console_output(
         }
     }
 
+    // shortcut: an attribute alone recolours nothing there, until a program
+    // that highlights text this way needs it.
+    if streams && !matches!(fill, FillKind::Attribute) {
+        let (columns, rows) = cx.state.console().window_size();
+        let sequence = screen::fill_sequence(start, cells_filled, unit, (columns, rows));
+        cx.state.console().write_sequence(&sequence);
+    }
     flush_active(cx);
     if written_va != 0 {
         write_guest_u32(cx.engine, written_va, cells_filled)?;

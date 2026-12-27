@@ -10,6 +10,11 @@ use super::{
 };
 use crate::{CpuEngine, IcedCpu};
 
+/// For memory no VM maps.
+fn alone(_: PagesApart, replace: &mut dyn FnMut()) {
+    replace();
+}
+
 #[test]
 fn page_table_walk_matches_map() {
     let mut mem = GuestMemory::new();
@@ -376,9 +381,16 @@ fn virtual_free_release_rules() {
             protect::PAGE_READWRITE,
         )
         .expect("alloc");
-    assert!(mem.virtual_free(base, 0x1000, MEM_RELEASE).is_err());
-    assert!(mem.virtual_free(base + 0x1000, 0, MEM_RELEASE).is_err());
-    mem.virtual_free(base, 0, MEM_RELEASE).expect("release");
+    assert!(
+        mem.virtual_free(base, 0x1000, MEM_RELEASE, &mut alone)
+            .is_err()
+    );
+    assert!(
+        mem.virtual_free(base + 0x1000, 0, MEM_RELEASE, &mut alone)
+            .is_err()
+    );
+    mem.virtual_free(base, 0, MEM_RELEASE, &mut alone)
+        .expect("release");
     assert!(mem.read(base, &mut [0_u8; 1]).is_err());
 }
 
@@ -394,7 +406,7 @@ fn virtual_free_decommit_middle() {
         )
         .expect("alloc");
     mem.write(base + 0x2000, &[0xAB]).expect("seed");
-    mem.virtual_free(base + 0x2000, 0x1000, MEM_DECOMMIT)
+    mem.virtual_free(base + 0x2000, 0x1000, MEM_DECOMMIT, &mut alone)
         .expect("decommit");
     assert!(mem.read(base + 0x2000, &mut [0_u8; 1]).is_err());
     // Neighbours intact.
@@ -565,7 +577,8 @@ fn phase7_large_reserve_demand_zero_survives() {
             let mut buf = [0_u8; 4];
             mem.read(base, &mut buf).expect("read");
             assert_eq!(buf, [1, 2, 3, 4]);
-            mem.virtual_free(base, 0, MEM_RELEASE).expect("release");
+            mem.virtual_free(base, 0, MEM_RELEASE, &mut alone)
+                .expect("release");
         }
         Err(e) => {
             // Some hosts may refuse huge mmap; still must not panic.
@@ -651,7 +664,7 @@ fn cage_reserve_32gib_noaccess_honours_aligned_hint() {
         "the committed page reports committed"
     );
 
-    mem.virtual_free(base, 0, MEM_RELEASE)
+    mem.virtual_free(base, 0, MEM_RELEASE, &mut alone)
         .expect("release the cage");
     assert_eq!(mem.virtual_query(base).state, MEM_FREE);
 }
@@ -690,9 +703,9 @@ fn cage_reserve_without_hint_finds_a_hole_and_does_not_collide() {
         .expect_err("reserve over a live cage");
     assert_eq!(win32_from_cpu_error(&err), Some(ERROR_INVALID_ADDRESS));
     assert_eq!(mem.virtual_query(first).allocation_base, first);
-    mem.virtual_free(first, 0, MEM_RELEASE)
+    mem.virtual_free(first, 0, MEM_RELEASE, &mut alone)
         .expect("release first");
-    mem.virtual_free(second, 0, MEM_RELEASE)
+    mem.virtual_free(second, 0, MEM_RELEASE, &mut alone)
         .expect("release second");
     assert_eq!(mem.virtual_query(first).state, MEM_FREE);
     assert_eq!(mem.virtual_query(second).state, MEM_FREE);
@@ -724,7 +737,8 @@ fn cage_reserve_32gib_costs_no_resident_memory() {
         "a 32 GiB reservation charged {} MiB of RSS",
         after.saturating_sub(before) / (1024 * 1024)
     );
-    mem.virtual_free(base, 0, MEM_RELEASE).expect("release");
+    mem.virtual_free(base, 0, MEM_RELEASE, &mut alone)
+        .expect("release");
 }
 
 /// Peak resident set size of this process, in bytes.
@@ -789,7 +803,8 @@ fn generation_guard_catches_release() {
 
     let pre_gen = mem.generation();
     // MEM_RELEASE → va_release → bump_generation before unmap_range.
-    mem.virtual_free(0x1_0000, 0, MEM_RELEASE).expect("release");
+    mem.virtual_free(0x1_0000, 0, MEM_RELEASE, &mut alone)
+        .expect("release");
     assert_ne!(mem.generation(), pre_gen, "release must bump generation");
     // After release the arena is gone — write must fail, not UAF.
     let result = mem.write(0x1_0100, &[5, 6, 7, 8]);
@@ -811,7 +826,8 @@ fn generation_guard_rejects_stale_gen() {
     // Simulate: reader snapshots generation, then release unmaps the
     // arena.  With a stale gen snapshot, write must abort.
     let stale_gen = mem.generation();
-    mem.virtual_free(0x2_0000, 0, MEM_RELEASE).expect("release");
+    mem.virtual_free(0x2_0000, 0, MEM_RELEASE, &mut alone)
+        .expect("release");
     // Re-map at the same VA so write_ptr resolves (but gen mismatched).
     mem.map(0x2_0000, 0x3000, crate::RwxPerms::READ_WRITE)
         .expect("remap");
@@ -1145,7 +1161,7 @@ fn decommit_inside_a_readonly_host_frame_does_not_fault() {
     mem.virtual_protect(base, 0x4000, protect::PAGE_READONLY)
         .expect("protect 16 KiB read-only");
 
-    mem.virtual_free(base + 0x1000, 0x1000, MEM_DECOMMIT)
+    mem.virtual_free(base + 0x1000, 0x1000, MEM_DECOMMIT, &mut alone)
         .expect("decommit inside a read-only frame");
 
     let mut byte = [0_u8; 1];
@@ -1238,11 +1254,12 @@ fn every_protection_change_bumps_the_generation() {
         .expect("commit");
     before = assert_bumped(&mem, before, "VirtualAlloc COMMIT");
 
-    mem.virtual_free(base, 0x1000, MEM_DECOMMIT)
+    mem.virtual_free(base, 0x1000, MEM_DECOMMIT, &mut alone)
         .expect("decommit");
     before = assert_bumped(&mem, before, "VirtualFree DECOMMIT");
 
-    mem.virtual_free(base, 0, MEM_RELEASE).expect("release");
+    mem.virtual_free(base, 0, MEM_RELEASE, &mut alone)
+        .expect("release");
     before = assert_bumped(&mem, before, "VirtualFree RELEASE");
 
     mem.map_image(0x1470_0000, 0x1000, crate::RwxPerms::ALL)
@@ -1359,7 +1376,7 @@ fn a_peer_churn_of_another_region_never_faults_a_stable_access() {
             while !w_stop.load(Ordering::Relaxed) {
                 let Ok(mut m) = w_mem.lock() else { break };
                 // A failed free just ends the churn; the point is the bump rate.
-                if m.virtual_free(cur, 0, MEM_RELEASE).is_err() {
+                if m.virtual_free(cur, 0, MEM_RELEASE, &mut alone).is_err() {
                     break;
                 }
                 match m.virtual_alloc(
@@ -1482,7 +1499,7 @@ fn a_peer_churn_of_another_region_never_faults_a_stable_fetch() {
             let mut cur = primed;
             while !w_stop.load(Ordering::Relaxed) {
                 let Ok(mut m) = w_mem.lock() else { break };
-                if m.virtual_free(cur, 0, MEM_RELEASE).is_err() {
+                if m.virtual_free(cur, 0, MEM_RELEASE, &mut alone).is_err() {
                     break;
                 }
                 match m.virtual_alloc(
@@ -1645,8 +1662,13 @@ fn decommit_zeroes_the_whole_range_in_bulk() {
 
     let start = base + 0x1234;
     let len = 0x2_0000_u64;
-    mem.virtual_free(start, usize::try_from(len).expect("len"), MEM_DECOMMIT)
-        .expect("decommit");
+    mem.virtual_free(
+        start,
+        usize::try_from(len).expect("len"),
+        MEM_DECOMMIT,
+        &mut alone,
+    )
+    .expect("decommit");
 
     // The range is Reserved now, so the guest cannot read it back: go through the
     // backend, which is the layer whose bytes are under test.
@@ -1891,7 +1913,7 @@ fn a_shared_view_is_the_same_bytes_in_another_address_space() {
     assert_eq!(described.type_, crate::mem::MEM_MAPPED);
     assert_eq!(described.allocation_base, parent_base);
     parent
-        .virtual_free(parent_base, 0, MEM_RELEASE)
+        .virtual_free(parent_base, 0, MEM_RELEASE, &mut alone)
         .expect("unmap the view");
     assert_eq!(parent.virtual_query(parent_base).state, MEM_FREE);
 
@@ -1918,7 +1940,7 @@ fn two_views_in_one_address_space_are_both_live() {
     let mut seen = [0_u8; 30];
     mem.read(second, &mut seen).expect("read the second view");
     assert_eq!(&seen, b"written through the first view");
-    mem.virtual_free(second, 0, MEM_RELEASE)
+    mem.virtual_free(second, 0, MEM_RELEASE, &mut alone)
         .expect("unmap the second view");
     mem.read(first, &mut seen).expect("the first view survives");
     assert_eq!(&seen, b"written through the first view");

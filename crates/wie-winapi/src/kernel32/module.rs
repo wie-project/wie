@@ -1,14 +1,13 @@
 use super::{
-    Context, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
-    ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND, FAKE_ADVAPI32_MODULE,
-    FAKE_COMBASE_MODULE, FAKE_GDI32_MODULE, FAKE_KERNEL32_MODULE, FAKE_NTDLL_MODULE,
-    FAKE_USER32_MODULE, FAKE_WINMM_MODULE, HandlerContext, INVALID_FILE_ATTRIBUTES, Result,
-    WinApiHandlerResult, WinApiState, copy_path_a_to_guest_buffer, copy_path_w_to_guest_buffer,
-    dll_loader, find_resource_by_handle, guest_basename, low_u32, paths_match_guest,
-    read_ansi_string_from_cpu, read_guest_ansi_lossy, read_guest_utf16_lossy,
+    Context, ERROR_BAD_EXE_FORMAT, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,
+    FAKE_ADVAPI32_MODULE, FAKE_COMBASE_MODULE, FAKE_GDI32_MODULE, FAKE_KERNEL32_MODULE,
+    FAKE_NTDLL_MODULE, FAKE_USER32_MODULE, FAKE_WINMM_MODULE, HandlerContext,
+    INVALID_FILE_ATTRIBUTES, Result, WinApiHandlerResult, WinApiState, copy_path_a_to_guest_buffer,
+    copy_path_w_to_guest_buffer, dll_loader, find_resource_by_handle, guest_basename, low_u32,
+    paths_match_guest, read_ansi_string_from_cpu, read_guest_ansi_lossy, read_guest_utf16_lossy,
     read_wide_string_from_cpu, register_resource, write_guest_u32, write_guest_u64,
 };
-use crate::user32::lang;
 use crate::win64_args::arg;
 use wie_pe::resources::{ResourceKey, ResourceLocation, ResourceMissing, ResourceSection, find};
 
@@ -116,8 +115,11 @@ pub(crate) fn resolve_loaded_module_handle(
     if is_main_module_name(state, name) {
         return main_image_base;
     }
+    // `.dll` is only the default extension: node-pty asks for `conpty.node`.
+    let modules = &state.module_state.loaded_modules;
     if let Some(module) = crate::dll_lifecycle::loaded_key(state, name)
-        .and_then(|key| state.module_state.loaded_modules.get(&key))
+        .and_then(|key| modules.get(&key))
+        .or_else(|| modules.get(&normalize_module_name(name)))
     {
         return module.handle;
     }
@@ -144,7 +146,7 @@ pub(crate) fn resolve_loaded_module_handle(
 }
 /// Fake module handles for `BuiltinOnly` host DLLs loaded via `LoadLibrary`.
 ///
-/// All sit in `0x6100_0000..=0x6145_0000`, `0x1_0000` apart (below
+/// All sit in `0x6100_0000..=0x6146_0000`, `0x1_0000` apart (below
 /// `REAL_MODULE_HANDLE_BASE`, and below the resource region at `0x6400_0000`),
 /// so each one has room for a real PE image with an export directory — a handle
 /// is the base of a mapped image, and Windows images publish their exports.
@@ -198,6 +200,7 @@ const BUILTIN_FAKE_HANDLES: &[(&str, u64)] = &[
     ("d3d12core.dll", 0x6144_0000),
     ("d2d1.dll", 0x6145_0000),
     ("ctapi32.dll", 0x6123_0000),
+    ("conpty.dll", 0x6146_0000),
     ("dxcore.dll", 0x6124_0000),
     ("msv1_0.dll", 0x6125_0000),
     ("kerberos.dll", 0x6126_0000),
@@ -307,8 +310,14 @@ pub fn note_static_builtin_imports<'a>(
 /// own are `kernelbase.dll` on Windows, which WIE serves as `kernel32.dll`.
 fn host_api_set_target(norm: &str) -> Option<&'static str> {
     dll_loader::crt_alias_target(norm).or_else(|| {
-        norm.starts_with("api-ms-win-core-")
-            .then_some("kernel32.dll")
+        let sets = [
+            ("api-ms-win-core-", "kernel32.dll"),
+            ("api-ms-win-eventing-", "advapi32.dll"),
+            ("api-ms-win-security-", "advapi32.dll"),
+        ];
+        sets.iter()
+            .find(|(set, _module)| norm.starts_with(set))
+            .map(|(_set, module)| *module)
     })
 }
 
@@ -968,6 +977,27 @@ const _: () = assert!(BUILTIN_EXPORT_JUMP.len() + 8 <= BUILTIN_EXPORT_THUNK_SIZE
 // neighbour; the band stays below the resource region at `0x6400_0000`.
 const _: () = assert!(BUILTIN_IMAGE_SIZE == 0x1_0000);
 
+/// The handle of `name` when WIE serves it itself, loading it for this process;
+/// 0 when no builtin has that name.
+fn load_builtin_module(
+    name: &str,
+    environment: crate::WinApiEnvironment,
+    state: &mut WinApiState,
+) -> u64 {
+    let builtin = builtin_fake_handle_for_name(name).unwrap_or(0);
+    let fake_handle = crate::kernel32::load_stages::timed_fake(|| {
+        let h = resolve_loaded_module_handle(name, environment.image_base, state);
+        if h != 0 { h } else { builtin }
+    });
+    // A host-served builtin has no image, so `loaded_modules` cannot record that
+    // this process now holds it — the load count is that record, and
+    // `GetModuleHandle` reads it back.
+    if fake_handle != 0 && fake_handle == builtin {
+        state.module_state.lifecycle.note_builtin_load(builtin);
+    }
+    fake_handle
+}
+
 pub(crate) fn resolve_or_load_dll(
     name: &str,
     engine: &mut dyn wie_cpu::CpuEngine,
@@ -996,18 +1026,8 @@ pub(crate) fn resolve_or_load_dll(
     // 2. For host-pinned (`BuiltinOnly` / `BuiltinThenNative`) DLLs, check
     // fake/well-known modules before probing disk.
     if !policy.prefers_native() {
-        let builtin = builtin_fake_handle_for_name(name).unwrap_or(0);
-        let fake_handle = crate::kernel32::load_stages::timed_fake(|| {
-            let h = resolve_loaded_module_handle(name, environment.image_base, state);
-            if h != 0 { h } else { builtin }
-        });
+        let fake_handle = load_builtin_module(name, environment, state);
         if fake_handle != 0 {
-            // A host-served builtin has no image, so `loaded_modules` cannot
-            // record that this process now holds it — the load count is that
-            // record, and `GetModuleHandle` reads it back.
-            if fake_handle == builtin {
-                state.module_state.lifecycle.note_builtin_load(builtin);
-            }
             return fake_handle;
         }
         if matches!(policy, crate::dispatch_table::DllLoadPolicy::BuiltinOnly) {
@@ -1036,9 +1056,7 @@ pub(crate) fn resolve_or_load_dll(
     let mut resolver_opt = state.module_state.import_resolver.take();
     let Some(ref mut resolver) = resolver_opt else {
         if policy.prefers_native() && policy.allows_builtin() {
-            let fake_handle = crate::kernel32::load_stages::timed_fake(|| {
-                resolve_loaded_module_handle(name, environment.image_base, state)
-            });
+            let fake_handle = load_builtin_module(name, environment, state);
             if fake_handle != 0 {
                 return fake_handle;
             }
@@ -1055,9 +1073,7 @@ pub(crate) fn resolve_or_load_dll(
     let Some(ref host) = host_path else {
         state.module_state.import_resolver = resolver_opt;
         if policy.prefers_native() && policy.allows_builtin() {
-            let fake_handle = crate::kernel32::load_stages::timed_fake(|| {
-                resolve_loaded_module_handle(name, environment.image_base, state)
-            });
+            let fake_handle = load_builtin_module(name, environment, state);
             if fake_handle != 0 {
                 return fake_handle;
             }
@@ -1072,13 +1088,14 @@ pub(crate) fn resolve_or_load_dll(
     let guest_cwd = state.file_io.cwd_utf8();
     let guest_path = resolve_windows_dll_path(name, &state.process.main_module_path, &guest_cwd);
 
-    // Imports served by guest DLLs are collected here and bound below; the
-    // resolver's placeholder stands in until then.
+    let queued = mains.len();
+    // Imports served by guest DLLs are collected here and bound below.
     let mut guest_imports: Vec<(String, String, u64)> = Vec::new();
     let loaded = crate::kernel32::load_stages::timed_map(|| {
         crate::dll_loader::load_dll(engine, state, host, &guest_path, &mut |lib, name, slot| {
             if crate::dispatch_table::prefers_native_dll(lib) {
                 guest_imports.push((lib.to_owned(), name.to_owned(), slot));
+                return Ok(0);
             }
             resolver.resolve(lib, name, slot)
         })
@@ -1110,6 +1127,7 @@ pub(crate) fn resolve_or_load_dll(
             state.module_state.import_resolver = resolver_opt;
             if let Err(e) = bound {
                 tracing::warn!("failed to bind the imports of {}: {e}", name);
+                crate::dll_lifecycle::undo_load(engine, state, &result, mains.split_off(queued));
                 state.process.last_error = ERROR_MOD_NOT_FOUND;
                 return 0;
             }
@@ -1121,26 +1139,31 @@ pub(crate) fn resolve_or_load_dll(
                     crate::dispatch_table::DllLoadPolicy::NativeOnly
                 ) && crate::dll_lifecycle::loaded_key(state, dep).is_none()
                 {
+                    tracing::warn!("{name} needs {dep}, which is not there");
                     crate::kernel32::load_stages::note_module_not_found();
+                    crate::dll_lifecycle::undo_load(
+                        engine,
+                        state,
+                        &result,
+                        mains.split_off(queued),
+                    );
                     state.process.last_error = ERROR_MOD_NOT_FOUND;
                     return 0;
                 }
             }
             crate::dll_lifecycle::record_dependencies(state, &result);
             crate::dll_lifecycle::queue_attach(state, &result, mains);
-            if let Some(module) = state
-                .module_state
-                .loaded_modules
-                .get_mut(&result.module.name)
-            {
+            if let Some(module) = state.module_state.loaded_modules.get_mut(&result.name) {
                 module.ref_count = 1;
             }
-            result.module.handle
+            result.handle
         }
         Err(e) => {
             state.module_state.import_resolver = resolver_opt;
             tracing::warn!("failed to load DLL {}: {e:#}", name);
-            state.process.last_error = ERROR_MOD_NOT_FOUND;
+            // The file is there but is no 64-bit DLL. .NET tries this first with
+            // an assembly any processor runs, and reads it itself on this error.
+            state.process.last_error = ERROR_BAD_EXE_FORMAT;
             0
         }
     }
@@ -1171,11 +1194,53 @@ pub(crate) fn resolve_windows_dll_path(
     format!("{cwd}\\{name}")
 }
 
+/// Answer a module's path in the caller's buffer, an address and a size.
+fn finish_module_path(
+    ctx: &mut HandlerContext<'_>,
+    path: Option<String>,
+    (buffer_va, buffer_len): (u64, u64),
+    wide: bool,
+) -> Result<WinApiHandlerResult> {
+    let Some(path) = path else {
+        ctx.last_error().set_process_last_error(ERROR_MOD_NOT_FOUND);
+        return ctx.finish(0);
+    };
+    if buffer_va == 0 || buffer_len == 0 {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return ctx.finish(0);
+    }
+    let capacity = usize::try_from(buffer_len).unwrap_or(usize::MAX);
+    let engine = &mut *ctx.engine;
+    let (written, needed) = if wide {
+        (
+            crate::guest_string::write_utf16_c_string(engine, buffer_va, capacity, &path)?,
+            path.encode_utf16().count(),
+        )
+    } else {
+        (
+            crate::guest_string::write_ansi_c_string(engine, buffer_va, capacity, &path)?,
+            crate::vfs::encode_acp(&path).len(),
+        )
+    };
+    let truncated = needed >= capacity;
+    ctx.last_error().set_process_last_error(if truncated {
+        ERROR_INSUFFICIENT_BUFFER
+    } else {
+        0
+    });
+    ctx.finish(if truncated {
+        buffer_len
+    } else {
+        u64::try_from(written).unwrap_or(0)
+    })
+}
 /// Handles `KERNEL32.dll!GetModuleFileNameA`.
 pub fn handle_get_module_file_name_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let module_file_name_a_va = ctx.environment.module_file_name_a_ptr;
+    let image_base = ctx.environment.image_base;
     let engine = &mut *ctx.engine;
-    let _module_handle = engine
+    let module_handle = engine
         .read_rcx()
         .context("failed to read RCX for GetModuleFileNameA")?;
 
@@ -1186,6 +1251,12 @@ pub fn handle_get_module_file_name_a(ctx: &mut HandlerContext<'_>) -> Result<Win
     let buffer_len = engine
         .read_r8()
         .context("failed to read R8 for GetModuleFileNameA")?;
+
+    if module_handle != 0 && module_handle != image_base {
+        let (length, wide) = (buffer_len & 0xffff_ffff, false);
+        let path = module_image_path(ctx.state, ctx.environment, module_handle);
+        return finish_module_path(ctx, path, (buffer_va, length), wide);
+    }
 
     let (return_value, truncated) =
         copy_path_a_to_guest_buffer(engine, module_file_name_a_va, buffer_va, buffer_len)?;
@@ -1201,8 +1272,9 @@ pub fn handle_get_module_file_name_a(ctx: &mut HandlerContext<'_>) -> Result<Win
 /// Handles `KERNEL32.dll!GetModuleFileNameW`.
 pub fn handle_get_module_file_name_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let module_file_name_w_va = ctx.environment.module_file_name_w_ptr;
+    let image_base = ctx.environment.image_base;
     let engine = &mut *ctx.engine;
-    let _module_handle = engine
+    let module_handle = engine
         .read_rcx()
         .context("failed to read RCX for GetModuleFileNameW")?;
 
@@ -1213,6 +1285,12 @@ pub fn handle_get_module_file_name_w(ctx: &mut HandlerContext<'_>) -> Result<Win
     let buffer_len = engine
         .read_r8()
         .context("failed to read R8 for GetModuleFileNameW")?;
+
+    if module_handle != 0 && module_handle != image_base {
+        let (length, wide) = (buffer_len & 0xffff_ffff, true);
+        let path = module_image_path(ctx.state, ctx.environment, module_handle);
+        return finish_module_path(ctx, path, (buffer_va, length), wide);
+    }
 
     let (return_value, truncated) =
         copy_path_w_to_guest_buffer(engine, module_file_name_w_va, buffer_va, buffer_len)?;
@@ -1868,6 +1946,7 @@ fn find_module_resource(
     image_base: u64,
     type_key: ResourceKey<'_>,
     name_key: ResourceKey<'_>,
+    ui_language: u32,
 ) -> std::result::Result<ResourceLocation, ResourceMissing> {
     let headers = read_guest_prefix(engine, image_base, HEADER_PREFIX_LEN);
     let section = ResourceSection::from_headers(&headers).ok_or(ResourceMissing::Type)?;
@@ -1876,7 +1955,44 @@ fn find_module_resource(
         image_base.saturating_add(u64::from(section.rva)),
         u64::from(section.raw_size),
     );
-    find(&rsrc, &section, type_key, name_key, lang::ui_language())
+    find(&rsrc, &section, type_key, name_key, ui_language)
+}
+
+/// Where the string `id` lies in the module mapped at `image_base`, and its
+/// length in UTF-16 units: `LoadStringW` without a buffer answers with these.
+pub(crate) fn string_resource(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    image_base: u64,
+    id: u16,
+    ui_language: u32,
+) -> Option<(u64, u16)> {
+    /// `RT_STRING`: blocks of sixteen counted strings, numbered from one.
+    const RT_STRING: u16 = 6;
+    let block = ResourceKey::Id((id >> 4).saturating_add(1));
+    let location = find_module_resource(
+        engine,
+        image_base,
+        ResourceKey::Id(RT_STRING),
+        block,
+        ui_language,
+    )
+    .ok()?;
+    let mut at = image_base.saturating_add(u64::from(location.data_rva));
+    let end = at.saturating_add(u64::from(location.size));
+    for slot in 0..16 {
+        if at.saturating_add(2) > end {
+            return None;
+        }
+        let mut length = [0_u8; 2];
+        engine.mem_read(at, &mut length).ok()?;
+        let length = u16::from_le_bytes(length);
+        let text = at.saturating_add(2);
+        at = text.saturating_add(u64::from(length).saturating_mul(2));
+        if slot == id & 0xF {
+            return (length > 0 && at <= end).then_some((text, length));
+        }
+    }
+    None
 }
 
 /// Shared body of `FindResourceA` / `FindResourceW`: resolve `(lpType, lpName)`
@@ -1917,6 +2033,7 @@ fn find_resource(
         image_base,
         type_key.to_resource_key(),
         name_key.to_resource_key(),
+        state.ui_language(),
     ) {
         Ok(location) => location,
         Err(missing) => {
@@ -2155,8 +2272,8 @@ pub fn handle_rtl_pc_to_file_header(ctx: &mut HandlerContext<'_>) -> Result<WinA
 /// Handles `KERNEL32.dll!RtlLookupFunctionEntry`.
 ///
 /// Looks up the `RUNTIME_FUNCTION` covering `controlPc` in the registered
-/// `.pdata` tables; writes the module base to `*imageBase` and returns the
-/// function entry's begin VA (NULL when not found).
+/// `.pdata` tables; writes the module base to `*imageBase` and returns where
+/// that entry lies in guest memory (NULL when not found).
 pub fn handle_rtl_lookup_function_entry(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -2178,7 +2295,7 @@ pub fn handle_rtl_lookup_function_entry(
         return ctx.finish(0);
     };
     let module_base = found.image_base;
-    let entry_va = found.entry.begin_va(found.image_base);
+    let entry_va = state.kernel.sync.function_entry_va(&found);
     if image_base_out != 0 {
         crate::guest_memory::write_u64(engine, image_base_out, module_base)?;
     }
@@ -2226,17 +2343,7 @@ pub fn handle_rtl_add_function_table(ctx: &mut HandlerContext<'_>) -> Result<Win
         .collect();
 
     let begin_rvas = entries.iter().map(|entry| entry.begin_address).collect();
-    let table = state
-        .kernel
-        .sync
-        .function_tables
-        .entry(base_address)
-        .or_default();
-    let table = std::sync::Arc::make_mut(table);
-    table.extend(entries);
-    // `lookup_function_entry` binary-searches and range-checks the first and
-    // last entry, so the merged table has to stay ordered by RVA.
-    table.sort_by_key(|entry| entry.begin_address);
+    state.kernel.sync.add_functions(base_address, entries);
     state.kernel.sync.dynamic_function_tables.insert(
         table_va,
         crate::sync_obj::DynamicFunctionTable {
@@ -2302,7 +2409,7 @@ pub fn handle_rtl_unwind(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let target_ip = engine
         .read_rdx()
         .context("failed to read RDX for RtlUnwind")?;
-    let _exception_record = engine.read_r8()?;
+    let exception_record = engine.read_r8()?;
     let return_value = engine
         .read_r9()
         .context("failed to read R9 for RtlUnwind")?;
@@ -2311,35 +2418,10 @@ pub fn handle_rtl_unwind(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
         state,
         target_ip,
         (target_frame != 0).then_some(target_frame),
+        exception_record,
         return_value,
     )
 }
-/// Handles `KERNEL32.dll!RtlVirtualUnwind`.
-///
-/// Minimal stub: reports "no unwind info" (`UNW_FLAG_NHANDLER`-style) by
-/// zeroing the output frame and returning NULL — the common probe path checks
-/// the function-entry return for NULL before unwinding further.
-pub fn handle_rtl_virtual_unwind(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    // ARGUMENTS: dwHandlerType (rcx), ip (rdx), controlPc (r8), context (r9),
-    // frame (stack+0x28), contextSwitch (stack+0x30)
-    let _handler_type = engine.read_rcx()?;
-    let _base_address = engine.read_rdx()?;
-    let _control_pc = engine.read_r8()?;
-    let context_va = engine.read_r9()?;
-    let rsp = engine.read_rsp()?;
-    let frame_va = rsp.wrapping_add(0x28);
-    if context_va != 0 {
-        // Tidy a KNONVOLATILE_CONTEXT-shaped frame: zero the RSP-slot fields
-        // the caller reads after a NULL return (best-effort).
-        let _unused = engine.mem_write(context_va.wrapping_add(0x98), &rsp.to_le_bytes());
-    }
-    if frame_va != 0 {
-        let _unused = engine.mem_write(frame_va, &0_u64.to_le_bytes());
-    }
-    ctx.finish(0)
-}
-
 /// Win32 `ERROR_RESOURCE_DATA_NOT_FOUND` — the module has no enumerable
 /// resource-name table, and (for `FindResource*`) the entry it was asked for
 /// exists but its data leaf is unreadable.
@@ -2448,6 +2530,10 @@ fn module_image_path(
     if handle == 0 {
         return None;
     }
+    // A host-served DLL has no file, but Windows keeps it in System32.
+    if let Some((name, _)) = BUILTIN_FAKE_HANDLES.iter().find(|row| row.1 == handle) {
+        return Some(format!("C:\\Windows\\System32\\{name}"));
+    }
     let base = module_image_by_handle(state, environment, handle)?.0;
     if base == environment.image_base {
         return Some(state.process.main_module_path.clone());
@@ -2459,6 +2545,57 @@ fn module_image_path(
         .find(|module| module.image_base == base)?;
     crate::vfs::host_path_to_guest(&state.file_io.volumes, &module.host_path)
         .or_else(|| Some(module.guest_path.clone()))
+}
+
+/// Base, size and path of the calling process's module number `index`.
+pub(super) fn nth_module(
+    state: &WinApiState,
+    environment: crate::WinApiEnvironment,
+    index: usize,
+) -> Option<(u64, u64, String)> {
+    let (base, size, _) = *record_module_images(state, environment).get(index)?;
+    let path = module_image_path(state, environment, base).unwrap_or_default();
+    Some((base, size, path))
+}
+
+/// The modules of the process `process` names.
+///
+/// shortcut: of another process, its program alone; list its DLLs when a
+/// program reads them.
+fn process_module_images(
+    state: &mut WinApiState,
+    environment: crate::WinApiEnvironment,
+    process: u64,
+) -> Vec<ModuleImage> {
+    match super::other_process(state, process) {
+        Some(other) => other
+            .facts
+            .get()
+            .map(|facts| (facts.image_base, 0, 0))
+            .into_iter()
+            .collect(),
+        None => record_module_images(state, environment),
+    }
+}
+
+/// [`module_image_path`] in the process `process` names; no module is its
+/// program.
+fn process_module_path(
+    state: &WinApiState,
+    environment: crate::WinApiEnvironment,
+    process: u64,
+    module: u64,
+) -> Option<String> {
+    if module == 0 {
+        return Some(super::process_image_path(state, process));
+    }
+    match super::other_process(state, process) {
+        Some(other) => {
+            let facts = other.facts.get()?;
+            (facts.image_base == module).then(|| facts.image_path.clone())
+        }
+        None => module_image_path(state, environment, module),
+    }
 }
 
 /// Handles `KERNEL32.dll!EnumProcessModulesEx` and its `K32EnumProcessModulesEx`
@@ -2476,7 +2613,7 @@ pub fn handle_enum_process_modules_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
         let environment = ctx.environment;
         let engine = &mut *ctx.engine;
         let state = &mut *ctx.state;
-        let _process = engine.read_rcx()?;
+        let process = engine.read_rcx()?;
         let modules_va = engine.read_rdx()?;
         let cb = engine.read_r8()? & 0xffff_ffff;
         let needed_va = engine.read_r9()?;
@@ -2486,7 +2623,7 @@ pub fn handle_enum_process_modules_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
         // 64-bit process has none.
         let wants_64bit = filter == 0 || filter & LIST_MODULES_64BIT != 0;
         let images: Vec<ModuleImage> = if wants_64bit {
-            record_module_images(state, environment)
+            process_module_images(state, environment, process)
         } else {
             Vec::new()
         };
@@ -2498,9 +2635,9 @@ pub fn handle_enum_process_modules_ex(ctx: &mut HandlerContext<'_>) -> Result<Wi
 /// Write `images` into the caller's `HMODULE` array under the documented
 /// buffer contract, returning the `BOOL` the caller reports.
 ///
-/// A buffer too small for the whole list fails with `ERROR_INSUFFICIENT_BUFFER`
-/// *after* the needed size is reported, which is how a caller that starts with
-/// `alloc = 256` (dbghelp's `load_and_grow_modules`) learns to grow. Shared by
+/// A buffer too small for the whole list, or none, gets the handles that fit
+/// and the needed size, and the call succeeds: comparing the two sizes is how a
+/// caller learns to grow. .NET asks with no buffer first. Shared by
 /// `EnumProcessModulesEx` and `K32EnumProcessModules`, whose only difference is
 /// which list the caller asks for.
 fn write_module_handle_list(
@@ -2525,14 +2662,10 @@ fn write_module_handle_list(
     }
     // Room for whole handles only: a caller that sized `cb` for N modules and a
     // half gets N, the same as Windows.
-    let capacity = if modules_va == 0 { 0 } else { cb / 8 * 8 };
-    if needed > capacity {
-        state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
-        return Ok(0);
-    }
-    if modules_va != 0 && needed != 0 {
+    let room = usize::try_from(cb / 8).unwrap_or(usize::MAX);
+    if modules_va != 0 && room != 0 {
         let mut bytes = Vec::with_capacity(usize::try_from(needed).unwrap_or(0));
-        for image in images {
+        for image in images.iter().take(room) {
             bytes.extend_from_slice(&image.0.to_le_bytes());
         }
         engine
@@ -2555,22 +2688,22 @@ pub fn handle_k32_enum_process_modules(
         let environment = ctx.environment;
         let engine = &mut *ctx.engine;
         let state = &mut *ctx.state;
-        let _process = engine.read_rcx()?;
+        let process = engine.read_rcx()?;
         let modules_va = engine.read_rdx()?;
         let cb = engine.read_r8()? & 0xffff_ffff;
         let needed_va = engine.read_r9()?;
-        let images = record_module_images(state, environment);
+        let images = process_module_images(state, environment, process);
         write_module_handle_list(engine, state, &images, modules_va, cb, needed_va)?
     };
     ctx.finish(value)
 }
 
-/// Handles `KERNEL32.dll!K32EnumProcesses` — this process, its parent, and its
-/// live children.
+/// Handles `KERNEL32.dll!K32EnumProcesses` — every process that runs, the
+/// caller's parent, and the children it still holds.
 ///
 /// The documented contract is a `DWORD` array plus `lpcbNeeded`, so the count is
-/// what varies: a guest that sized its array for one PID still gets it (the
-/// probe below is the plainest case), and a parent that enumerates to find the
+/// what varies: a guest that sized its array for one PID still gets it, and a
+/// parent that enumerates to find the
 /// children it launched sees their pids instead of only its own. A finished
 /// child drops back out, as it does on Windows.
 pub fn handle_k32_enum_processes(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -2586,19 +2719,20 @@ pub fn handle_k32_enum_processes(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
             pids.push(state.process.parent_process_id);
         }
         pids.extend(state.kernel.sync.live_child_pids());
+        pids.extend(
+            crate::sync_obj::running_processes()
+                .iter()
+                .map(|process| process.pid),
+        );
         pids.sort_unstable();
         pids.dedup();
-        let needed = u32::try_from(pids.len())
-            .unwrap_or(u32::MAX)
-            .saturating_mul(4);
+        // What fits is written, and that much is reported: a caller whose array
+        // came back full asks again with a larger one.
+        pids.truncate(usize::try_from(cb / 4).unwrap_or(usize::MAX));
         if needed_va != 0 {
             // `lpcbNeeded` is an `LPDWORD` here too; see
             // [`write_module_handle_list`] for what an eight-byte store costs.
-            write_guest_u32(engine, needed_va, needed)?;
-        }
-        if cb < u64::from(needed) {
-            state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
-            return ctx.finish(0);
+            write_guest_u32(engine, needed_va, u32::try_from(pids.len() * 4)?)?;
         }
         if processes_va != 0 {
             for (index, pid) in pids.iter().enumerate() {
@@ -2619,36 +2753,11 @@ pub fn handle_k32_enum_processes(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
 pub fn handle_k32_get_module_file_name_ex_a(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let environment = ctx.environment;
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let _process = engine.read_rcx()?;
-    let handle = engine.read_rdx()?;
-    let buffer_va = engine.read_r8()?;
-    let buffer_len = engine.read_r9()?;
-
-    let Some(path) = module_image_path(state, environment, handle) else {
-        state.process.last_error = ERROR_INVALID_PARAMETER;
-        return ctx.finish(0);
-    };
-    if buffer_va == 0 || buffer_len == 0 {
-        state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
-        return ctx.finish(0);
-    }
-    let capacity = usize::try_from(buffer_len).unwrap_or(usize::MAX);
-    let written = crate::guest_string::write_ansi_c_string(engine, buffer_va, capacity, &path)?;
-    let truncated = crate::vfs::encode_acp(&path).len() >= capacity;
-    state.process.last_error = if truncated {
-        ERROR_INSUFFICIENT_BUFFER
-    } else {
-        0
-    };
-    let return_value = if truncated {
-        buffer_len
-    } else {
-        u64::try_from(written).unwrap_or(0)
-    };
-    ctx.finish(return_value)
+    let process = ctx.engine.read_rcx()?;
+    let handle = ctx.engine.read_rdx()?;
+    let path = process_module_path(ctx.state, ctx.environment, process, handle);
+    let buffer = (ctx.engine.read_r8()?, ctx.engine.read_r9()?);
+    finish_module_path(ctx, path, buffer, false)
 }
 
 /// Handles `KERNEL32.dll!K32GetProcessImageFileNameA`.
@@ -2675,15 +2784,13 @@ fn get_process_image_file_name(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
 ) -> Result<WinApiHandlerResult> {
-    let environment = ctx.environment;
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let _process = engine.read_rcx()?;
+    let process = engine.read_rcx()?;
     let buffer_va = engine.read_rdx()?;
     let buffer_len = engine.read_r8()?;
 
-    let path = module_image_path(state, environment, environment.image_base)
-        .unwrap_or_else(|| state.process.main_module_path.clone());
+    let path = super::process_image_path(state, process);
     if buffer_va == 0 || buffer_len == 0 || path.is_empty() {
         state.process.last_error = if path.is_empty() {
             ERROR_INVALID_PARAMETER
@@ -2717,12 +2824,12 @@ fn get_module_base_name(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinA
     let environment = ctx.environment;
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let _process = engine.read_rcx()?;
+    let process = engine.read_rcx()?;
     let handle = engine.read_rdx()?;
     let buffer_va = engine.read_r8()?;
     let buffer_len = engine.read_r9()?;
 
-    let Some(path) = module_image_path(state, environment, handle) else {
+    let Some(path) = process_module_path(state, environment, process, handle) else {
         state.process.last_error = ERROR_INVALID_PARAMETER;
         return ctx.finish(0);
     };
@@ -2775,25 +2882,27 @@ pub fn handle_k32_get_module_base_name_w(
 /// Byte width of an x64 `PROCESS_MEMORY_COUNTERS`.
 const PROCESS_MEMORY_COUNTERS_SIZE: u64 = 72;
 
-/// Reported `WorkingSetSize` — a plausible resident set for a guest process.
-const FAKE_WORKING_SET_BYTES: u64 = 48 * 1024 * 1024;
-/// Reported `PagefileUsage` — commit charge, above the resident set.
-const FAKE_PAGEFILE_USAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Reported for a process nothing is known of (a session without an address
+/// space, in tests).
+const FAKE_MEMORY_USAGE: wie_cpu::MemoryUsage = wie_cpu::MemoryUsage {
+    committed: 64 * 1024 * 1024,
+    resident: 48 * 1024 * 1024,
+};
 /// Reported `PageFaultCount`.
 const FAKE_PAGE_FAULT_COUNT: u32 = 12_345;
 
 /// Handles `KERNEL32.dll!K32GetProcessMemoryInfo`.
 ///
-/// WIE has no per-process accounting, so the counters are the plausible fixed
-/// ones a task manager needs to render a bar: non-zero working set and commit,
-/// page file peaks at the current values. `cb` must cover the whole x64
+/// The working set and the commit charge are real. The rest are the plausible
+/// numbers a task manager needs to render a bar.
+/// The peaks are the current values. `cb` must cover the whole x64
 /// `PROCESS_MEMORY_COUNTERS`, as Windows requires.
 pub fn handle_k32_get_process_memory_info(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let _process = engine.read_rcx()?;
+    let process = engine.read_rcx()?;
     let counters_va = engine.read_rdx()?;
     let cb = engine.read_r8()?;
 
@@ -2812,6 +2921,9 @@ pub fn handle_k32_get_process_memory_info(
     //   SIZE_T QuotaNonPagedPoolUsage;       +48
     //   SIZE_T PagefileUsage;                +56
     //   SIZE_T PeakPagefileUsage;            +64
+    let memory =
+        super::with_process_facts(state, process, crate::sync_obj::ProcessFacts::memory_usage)
+            .unwrap_or(FAKE_MEMORY_USAGE);
     let mut counters = [0_u8; PROCESS_MEMORY_COUNTERS_SIZE as usize];
     counters[0..4].copy_from_slice(
         &u32::try_from(PROCESS_MEMORY_COUNTERS_SIZE)
@@ -2820,7 +2932,7 @@ pub fn handle_k32_get_process_memory_info(
     );
     counters[4..8].copy_from_slice(&FAKE_PAGE_FAULT_COUNT.to_le_bytes());
     for offset in [8_usize, 16] {
-        counters[offset..offset + 8].copy_from_slice(&FAKE_WORKING_SET_BYTES.to_le_bytes());
+        counters[offset..offset + 8].copy_from_slice(&memory.resident.to_le_bytes());
     }
     for offset in [24_usize, 32] {
         counters[offset..offset + 8].copy_from_slice(&(128 * 1024_u64).to_le_bytes());
@@ -2829,7 +2941,7 @@ pub fn handle_k32_get_process_memory_info(
         counters[offset..offset + 8].copy_from_slice(&(16 * 1024_u64).to_le_bytes());
     }
     for offset in [56_usize, 64] {
-        counters[offset..offset + 8].copy_from_slice(&FAKE_PAGEFILE_USAGE_BYTES.to_le_bytes());
+        counters[offset..offset + 8].copy_from_slice(&memory.committed.to_le_bytes());
     }
     engine
         .mem_write(counters_va, &counters)
@@ -2974,38 +3086,11 @@ pub fn handle_get_module_information(ctx: &mut HandlerContext<'_>) -> Result<Win
 pub fn handle_get_module_file_name_ex_w(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let environment = ctx.environment;
-    let engine = &mut *ctx.engine;
-    let state = &*ctx.state;
-    let _process = engine.read_rcx()?;
-    let handle = engine.read_rdx()?;
-    let buffer_va = engine.read_r8()?;
-    let buffer_len = engine.read_r9()?;
-
-    let Some(path) = module_image_path(state, environment, handle) else {
-        ctx.last_error()
-            .set_process_last_error(ERROR_INVALID_PARAMETER);
-        return ctx.finish(0);
-    };
-    if buffer_va == 0 || buffer_len == 0 {
-        ctx.last_error()
-            .set_process_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return ctx.finish(0);
-    }
-    let capacity = usize::try_from(buffer_len).unwrap_or(usize::MAX);
-    let written = crate::guest_string::write_utf16_c_string(engine, buffer_va, capacity, &path)?;
-    let truncated = path.encode_utf16().count() >= capacity;
-    ctx.last_error().set_process_last_error(if truncated {
-        ERROR_INSUFFICIENT_BUFFER
-    } else {
-        0
-    });
-    let return_value = if truncated {
-        buffer_len
-    } else {
-        u64::try_from(written).unwrap_or(0)
-    };
-    ctx.finish(return_value)
+    let process = ctx.engine.read_rcx()?;
+    let handle = ctx.engine.read_rdx()?;
+    let path = process_module_path(ctx.state, ctx.environment, process, handle);
+    let buffer = (ctx.engine.read_r8()?, ctx.engine.read_r9()?);
+    finish_module_path(ctx, path, buffer, true)
 }
 
 /// Byte width of an x64 `MODULEINFO` (`lpBaseOfDll`, `SizeOfImage`,
@@ -3014,10 +3099,8 @@ const MODULEINFO_SIZE: u64 = 24;
 
 /// Directories `SearchPath` falls back to when the caller passes no `lpPath`:
 /// the documented order — the application's directory, the current directory,
-/// the Windows directory, then System32. The `PATH` tail of that order is not
-/// modelled: WIE resolves guest paths through the bottle, and the bottle's DLL
-/// tree is System32.
-fn default_search_dirs(state: &WinApiState) -> Vec<String> {
+/// the Windows directory, System32, then `PATH`.
+pub(super) fn default_search_dirs(state: &WinApiState) -> Vec<String> {
     let mut dirs = Vec::with_capacity(4);
     if !state.process.main_module_path.is_empty() {
         dirs.push(crate::vfs::guest_parent(&state.process.main_module_path));
@@ -3025,6 +3108,15 @@ fn default_search_dirs(state: &WinApiState) -> Vec<String> {
     dirs.push(state.file_io.cwd_utf8());
     dirs.push(crate::vfs::GUEST_WINDOWS_DIR.to_owned());
     dirs.push(crate::vfs::GUEST_SYSTEM_DIR.to_owned());
+    let path = state
+        .process
+        .environment
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
+    if let Some((_, path)) = path {
+        let listed = path.split(';').map(|dir| dir.trim().trim_matches('"'));
+        dirs.extend(listed.filter(|dir| !dir.is_empty()).map(ToOwned::to_owned));
+    }
     dirs
 }
 
@@ -3324,18 +3416,49 @@ mod tests {
         ))
         .expect("K32EnumProcesses");
 
-        assert_eq!(result.return_value, 0);
+        assert_eq!(result.return_value, 1);
         assert_eq!(
             read_u32_guest(&mut engine, BUFFER_VA, 8),
-            4,
-            "cbNeeded is still reported on the probe"
+            0,
+            "the bytes written, not the ones there are"
         );
         assert_eq!(
             read_u32_guest(&mut engine, BUFFER_VA, 12),
             SENTINEL,
             "the four bytes after cbNeeded are the caller's, not ours"
         );
-        assert_eq!(state.process.last_error, 122, "ERROR_INSUFFICIENT_BUFFER");
+    }
+
+    /// Every module has a path of its own: a plugin looks for its files beside
+    /// itself, not beside the program.
+    #[test]
+    fn get_module_file_name_answers_for_the_module_asked() {
+        const BUFFER_VA: u64 = 0x1000;
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let mut path_of = |handle: u64, size: u64| {
+            engine.write_rcx(handle).expect("rcx");
+            engine.write_rdx(BUFFER_VA).expect("rdx");
+            engine.write_r8(size).expect("r8");
+            let length = crate::kernel32::handle_get_module_file_name_a(
+                &mut crate::HandlerContext::new(&mut engine, test_environment(), &mut state),
+            )
+            .expect("GetModuleFileNameA")
+            .return_value;
+            let mut text = vec![0_u8; usize::try_from(length).expect("length")];
+            engine.mem_read(BUFFER_VA, &mut text).expect("read");
+            (
+                String::from_utf8_lossy(&text).into_owned(),
+                state.process.last_error,
+            )
+        };
+        let user32 = super::builtin_fake_handle_for_name("user32.dll").expect("user32");
+        assert_eq!(
+            path_of(user32, 260),
+            (r"C:\Windows\System32\user32.dll".to_owned(), 0)
+        );
+        assert_eq!(path_of(user32, 5), ("C:\\W\0".to_owned(), 122), "cut");
+        assert_eq!(path_of(0xDEAD_0000, 260), (String::new(), 126));
     }
 
     /// A host-served DLL the guest loaded by name is a module of the process:
@@ -3462,7 +3585,7 @@ mod tests {
             ))
             .expect("K32EnumProcessModules");
 
-        assert_eq!(result.return_value, 0);
+        assert_eq!(result.return_value, 1);
         assert_eq!(
             read_u32_guest(&mut engine, BUFFER_VA, 8),
             8,
@@ -3473,7 +3596,6 @@ mod tests {
             SENTINEL,
             "the four bytes after cbNeeded are the caller's, not ours"
         );
-        assert_eq!(state.process.last_error, 122, "ERROR_INSUFFICIENT_BUFFER");
     }
 
     #[test]
@@ -3648,7 +3770,7 @@ mod tests {
         .expect("RtlAddFunctionTable");
         assert_eq!(added.return_value, 1, "BOOLEAN TRUE");
 
-        // A PC inside the second entry resolves to that entry's begin VA.
+        // A PC inside the second entry resolves to that entry.
         write_regs(&mut engine, BASE + 0x1150, IMAGE_BASE_OUT, 0, 0);
         let found = handle_rtl_lookup_function_entry(&mut crate::HandlerContext::new(
             &mut engine,
@@ -3656,7 +3778,7 @@ mod tests {
             &mut state,
         ))
         .expect("RtlLookupFunctionEntry");
-        assert_eq!(found.return_value, BASE + 0x1100);
+        assert_eq!(found.return_value, TABLE_VA + 12);
         assert_eq!(read_u64_guest(&mut engine, IMAGE_BASE_OUT, 0), BASE);
 
         // Deleting the table by its pointer removes exactly those functions.
@@ -3695,6 +3817,7 @@ mod tests {
                 end_address: 0x900,
                 unwind_data: 0x7000,
             }]),
+            BASE + 0x6000,
         );
 
         let mut raw = Vec::new();

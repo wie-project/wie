@@ -15,8 +15,8 @@
 //!
 //! - `SHDR` (SM 4.0) / `SHEX` (SM 5.0+): the program, starting with the version
 //!   token and its length.
-//! - `ISGN`/`ISG1`, `OSGN`/`OSG1`: the input and output signatures. `*SG1` is the
-//!   SM 5 form and carries one extra header DWORD.
+//! - `ISGN`/`ISG1`, `OSGN`/`OSG5`/`OSG1`: the input and output signatures. Their
+//!   elements differ in size: see [`SignatureLayout`].
 //! - `RDEF`/`RD11`: the resource definitions — which constant buffers, textures,
 //!   UAVs and samplers the shader binds, with their register, space and size.
 //! - `DXIL`: SM 6.x LLVM bitcode, handed to [`super::dxil`].
@@ -59,6 +59,7 @@ const CHUNK_ISGN: &[u8; 4] = b"ISGN";
 const CHUNK_ISG1: &[u8; 4] = b"ISG1";
 const CHUNK_OSGN: &[u8; 4] = b"OSGN";
 const CHUNK_OSG1: &[u8; 4] = b"OSG1";
+const CHUNK_OSG5: &[u8; 4] = b"OSG5";
 const CHUNK_PCSG: &[u8; 4] = b"PCSG";
 const CHUNK_RDEF: &[u8; 4] = b"RDEF";
 const CHUNK_RD11: &[u8; 4] = b"RD11";
@@ -109,17 +110,27 @@ impl<'a> Container<'a> {
     }
 
     /// The input signature, `ISG1` or `ISGN`.
-    fn inputs(&self) -> Option<(&'a [u8], bool)> {
-        self.chunk(CHUNK_ISG1)
-            .map(|chunk| (chunk, true))
-            .or_else(|| self.chunk(CHUNK_ISGN).map(|chunk| (chunk, false)))
+    fn inputs(&self) -> Option<(&'a [u8], SignatureLayout)> {
+        self.signature(&[(CHUNK_ISG1, SG1_LAYOUT), (CHUNK_ISGN, SGN_LAYOUT)])
     }
 
-    /// The output signature, `OSG1` or `OSGN`.
-    fn outputs(&self) -> Option<(&'a [u8], bool)> {
-        self.chunk(CHUNK_OSG1)
-            .map(|chunk| (chunk, true))
-            .or_else(|| self.chunk(CHUNK_OSGN).map(|chunk| (chunk, false)))
+    /// The output signature, `OSG1`, `OSG5` or `OSGN`.
+    fn outputs(&self) -> Option<(&'a [u8], SignatureLayout)> {
+        self.signature(&[
+            (CHUNK_OSG1, SG1_LAYOUT),
+            (CHUNK_OSG5, SG5_LAYOUT),
+            (CHUNK_OSGN, SGN_LAYOUT),
+        ])
+    }
+
+    /// The first of `forms` this container holds.
+    fn signature(
+        &self,
+        forms: &[(&[u8; 4], SignatureLayout)],
+    ) -> Option<(&'a [u8], SignatureLayout)> {
+        forms
+            .iter()
+            .find_map(|(tag, layout)| Some((self.chunk(tag)?, *layout)))
     }
 
     /// A hull shader's patch-constant signature.
@@ -306,24 +317,50 @@ impl SignatureParams {
     /// Decode both signature chunks, if the container has them.
     fn decode(container: &Container<'_>) -> Result<Self, ShaderError> {
         let mut params = Self::default();
-        if let Some((payload, sm5)) = container.inputs() {
-            params.inputs = decode_signature(payload, sm5)?;
+        if let Some((payload, layout)) = container.inputs() {
+            params.inputs = decode_signature(payload, layout)?;
         }
-        if let Some((payload, sm5)) = container.outputs() {
-            params.outputs = decode_signature(payload, sm5)?;
+        if let Some((payload, layout)) = container.outputs() {
+            params.outputs = decode_signature(payload, layout)?;
         }
         Ok(params)
     }
 }
 
-/// One signature chunk: `count`, `unknown`, (`unknown` on SM 5), then elements.
-fn decode_signature(payload: &[u8], sm5: bool) -> Result<Vec<SignatureParam>, ShaderError> {
-    let header = if sm5 { 12 } else { 8 };
+/// How a signature chunk lays out one element.
+#[derive(Clone, Copy)]
+struct SignatureLayout {
+    /// Bytes before the fields every form shares: the output stream's number.
+    lead: usize,
+    /// Bytes from one element to the next.
+    stride: usize,
+}
+
+const SGN_LAYOUT: SignatureLayout = SignatureLayout {
+    lead: 0,
+    stride: 24,
+};
+/// The SM 5 geometry shader's outputs.
+const SG5_LAYOUT: SignatureLayout = SignatureLayout {
+    lead: 4,
+    stride: 28,
+};
+/// The form with a minimum precision after the shared fields.
+const SG1_LAYOUT: SignatureLayout = SignatureLayout {
+    lead: 4,
+    stride: 32,
+};
+
+/// One signature chunk: `count`, `unknown`, then elements.
+fn decode_signature(
+    payload: &[u8],
+    layout: SignatureLayout,
+) -> Result<Vec<SignatureParam>, ShaderError> {
     let count = u32_at(payload, 0).ok_or_else(|| malformed("signature chunk truncated"))?;
     let mut params = Vec::new();
     for index in 0..count as usize {
-        // Each element is 24 bytes: six DWORDs, then mask/read-write-mask/stream.
-        let base = header + index * 24;
+        // The shared fields: five DWORDs, then the mask and read-write mask.
+        let base = 8 + index * layout.stride + layout.lead;
         let element = payload
             .get(base..base + 24)
             .ok_or_else(|| malformed("signature element outside the chunk"))?;
@@ -440,6 +477,18 @@ struct ResourceDefinitions {
     samplers: Vec<Sampler>,
 }
 
+/// The size of one `RDEF` binding record.
+///
+/// SM 5 tables state it after their `RD11` tag: 32, or 40 in SM 5.1, whose
+/// records end with the register space. SM 4 tables have no tag.
+pub(crate) fn rdef_binding_size(payload: &[u8]) -> usize {
+    const SM4: usize = 32;
+    if payload.get(28..32) != Some(CHUNK_RD11.as_slice()) {
+        return SM4;
+    }
+    u32_at(payload, 40).map_or(SM4, |size| (size as usize).max(SM4))
+}
+
 /// One `RDEF` resource binding.
 struct Binding {
     name: String,
@@ -478,6 +527,8 @@ impl ResourceDefinitions {
         let bind_count = u32_at(payload, 8).unwrap_or(0) as usize;
         let bind_offset = u32_at(payload, 12).unwrap_or(0) as usize;
 
+        let bind_size = rdef_binding_size(payload);
+
         // Constant buffer sizes come from the cbuffer table, keyed by name.
         let mut sizes: Vec<(String, u32)> = Vec::new();
         for index in 0..cb_count {
@@ -485,18 +536,18 @@ impl ResourceDefinitions {
             let Some(entry) = payload.get(base..base.saturating_add(24)) else {
                 break;
             };
-            let name = cstring(entry, u32_at(entry, 0).unwrap_or(0) as usize);
+            let name = cstring(payload, u32_at(entry, 0).unwrap_or(0) as usize);
             let size = u32_at(entry, 12).unwrap_or(0);
             sizes.push((name, size));
         }
 
         for index in 0..bind_count {
-            let base = bind_offset.saturating_add(index.saturating_mul(36));
-            let Some(entry) = payload.get(base..base.saturating_add(36)) else {
+            let base = bind_offset.saturating_add(index.saturating_mul(bind_size));
+            let Some(entry) = payload.get(base..base.saturating_add(bind_size)) else {
                 break;
             };
             let binding = Binding {
-                name: cstring(entry, u32_at(entry, 0).unwrap_or(0) as usize),
+                name: cstring(payload, u32_at(entry, 0).unwrap_or(0) as usize),
                 kind: u32_at(entry, 4).unwrap_or(0),
                 dimension: u32_at(entry, 12).unwrap_or(0),
                 bind_point: u32_at(entry, 20).unwrap_or(0),
@@ -530,6 +581,7 @@ impl ResourceDefinitions {
             Self::SIT_SAMPLER => self.samplers.push(Sampler {
                 register: binding.bind_point,
                 space: binding.space,
+                comparison: false,
             }),
             Self::SIT_TEXTURE
             | Self::SIT_TBUFFER
@@ -540,6 +592,7 @@ impl ResourceDefinitions {
                     space: binding.space,
                     shape: shape.unwrap_or(TextureShape::Tex2d),
                     arrayed: matches!(binding.dimension, 6 | 7 | 9 | 10),
+                    depth: false,
                 });
             }
             Self::SIT_UAV_RWTYPED => self.uavs.push(Uav {

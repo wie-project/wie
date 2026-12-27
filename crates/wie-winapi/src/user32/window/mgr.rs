@@ -1,15 +1,15 @@
 //! Window-manager state: show/enable/focus, invalidation, update, destroy, and
 //! the focus-change delivery (split from the former `window.rs`).
 
-use super::class::{find_window, find_window_mut};
+use super::class::{find_window, find_window_mut, owner_of};
 use super::pos::{SWP_FRAMECHANGED, apply_show_state, pos_changed};
 use crate::OuterReturn;
 use crate::state::WindowFlags;
 use crate::user32::wm::WinMsg;
 use crate::user32::{
     FAKE_WINDOW_HANDLE, GWLP_WNDPROC_RAW, GuestCallbackRequest, HandlerContext, Result,
-    WM_KILLFOCUS, WM_PAINT, WM_SETFOCUS, WinApiControlSignal, WinApiHandlerResult, WinApiState,
-    dispatch_control_proc, get_window_long_ptr_value, is_known_window,
+    WM_KILLFOCUS, WM_PAINT, WM_SETFOCUS, WS_POPUP, WinApiControlSignal, WinApiHandlerResult,
+    WinApiState, dispatch_control_proc, get_window_long_ptr_value, is_known_window,
 };
 use crate::win64_args::{ArgReg, read_arg};
 
@@ -65,8 +65,14 @@ pub fn handle_get_parent(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let state = &mut *ctx.state;
     let window_handle = read_arg(engine, ArgReg::Rcx, "GetParent")?;
 
-    let return_value =
-        find_window(state, window_handle).map_or(0, |window| window.parent_handle.as_u64());
+    // The owner counts as the parent of a popup, not of an overlapped window.
+    let return_value = match find_window(state, window_handle) {
+        Some(window) if window.parent_handle != crate::handles::Hwnd::NULL => {
+            window.parent_handle.as_u64()
+        }
+        Some(window) if window.style & WS_POPUP != 0 => owner_of(state, window_handle),
+        _ => 0,
+    };
 
     ctx.finish(return_value)
 }
@@ -132,10 +138,8 @@ const GA_ROOTOWNER: u64 = 3;
 /// Handles `USER32.dll!GetAncestor`.
 ///
 /// Win64 ABI: `rcx` = `hwnd`, `rdx` = `gaFlags`. `GA_PARENT` answers the direct
-/// parent; `GA_ROOT` and `GA_ROOTOWNER` walk to the top of the chain.
-/// [`crate::WindowRecord`] keeps a single link (`parent_handle`, documented as
-/// "parent or owner"), so the two grand-ancestor flags share that walk. An
-/// unknown window — or an undocumented flag — answers NULL, as on Windows.
+/// parent; `GA_ROOT` walks to the top of the parent chain, and `GA_ROOTOWNER`
+/// goes on through the owners. An unknown window — or an undocumented flag — answers NULL, as on Windows.
 pub fn handle_get_ancestor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -153,6 +157,9 @@ pub fn handle_get_ancestor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         GA_ROOT | GA_ROOTOWNER => {
             let mut top = window_handle;
             let mut current = parent;
+            if current == 0 && flags == GA_ROOTOWNER {
+                current = owner_of(state, top);
+            }
             // Bounded walk: a corrupted parent cycle must not hang the host.
             for _ in 0..64 {
                 if current == 0 || current == top {
@@ -161,6 +168,9 @@ pub fn handle_get_ancestor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
                 top = current;
                 current =
                     find_window(state, current).map_or(0, |window| window.parent_handle.as_u64());
+                if current == 0 && flags == GA_ROOTOWNER {
+                    current = owner_of(state, top);
+                }
             }
             top
         }
@@ -191,25 +201,63 @@ pub fn handle_show_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 
     let show_command = read_arg(engine, ArgReg::Rdx, "ShowWindow")?;
 
-    let previously_visible = u64::from(state.window_state().window_visible);
-    let outer_return = OuterReturn::Fixed(previously_visible);
-    if let Some(signal) = show_window(state, engine, window_handle, show_command, outer_return)? {
-        return Err(signal.into());
+    let previously_visible = u64::from(match find_window(state, window_handle) {
+        Some(window) => window.visible,
+        None => state.window_state().window_visible,
+    });
+    if let Some(request) = show_window(
+        state,
+        engine,
+        window_handle,
+        show_command,
+        previously_visible,
+    )? {
+        return Err(WinApiControlSignal::from(request).into());
     }
 
     ctx.finish(previously_visible)
 }
 
+/// Handles `USER32.dll!ShowOwnedPopups`: hides the windows `hWnd` owns, or shows
+/// again those an earlier call hid.
+pub fn handle_show_owned_popups(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let owner = read_arg(ctx.engine, ArgReg::Rcx, "ShowOwnedPopups")?;
+    let show = read_arg(ctx.engine, ArgReg::Rdx, "ShowOwnedPopups")? & 0xffff_ffff != 0;
+    let windows = &ctx.state.window_state().windows;
+    let handles: Vec<u64> = windows.iter().map(|w| w.handle.as_u64()).collect();
+    for popup in handles {
+        if super::class::owner_of(ctx.state, popup) != owner {
+            continue;
+        }
+        let Some(window) = super::class::find_window_mut(ctx.state, popup) else {
+            continue;
+        };
+        if show == window.visible || (show && !window.flags.contains(WindowFlags::HIDDEN_BY_OWNER))
+        {
+            continue;
+        }
+        window.visible = show;
+        if show {
+            window.flags.remove(WindowFlags::HIDDEN_BY_OWNER);
+            window.invalidate();
+        } else {
+            window.flags.insert(WindowFlags::HIDDEN_BY_OWNER);
+        }
+        crate::present::PresentState::request_paint(ctx.state, popup);
+    }
+    ctx.finish(1)
+}
+
 /// The `ShowWindow` body, shared with `DefWindowProc(WM_SYSCOMMAND)`. A change
-/// of show state is announced to the guest: the returned signal carries it and
-/// completes the calling API with `outer_return`.
+/// of show state is announced to the guest: the returned callback carries it and
+/// completes the calling API with `result`.
 pub(crate) fn show_window(
     state: &mut WinApiState,
     engine: &mut dyn wie_cpu::CpuEngine,
     window_handle: u64,
     show_command: u64,
-    outer_return: OuterReturn,
-) -> Result<Option<WinApiControlSignal>> {
+    result: u64,
+) -> Result<Option<GuestCallbackRequest>> {
     tracing::debug!(
         target: "wiegui",
         hwnd = window_handle,
@@ -219,6 +267,7 @@ pub(crate) fn show_window(
     // The parent of a window this call hides while it was visible: its rect
     // vacates the owner surface, so the OWNER must erase over it (see below).
     let mut hidden_child_parent = None;
+    let mut toggled = None;
 
     if window_handle == FAKE_WINDOW_HANDLE {
         // SW_HIDE is zero. Other commands make the window visible in the
@@ -232,6 +281,9 @@ pub(crate) fn show_window(
             hidden_child_parent = Some(window.parent_handle);
         }
         window.visible = show_command != 0;
+        if window.visible != was_visible {
+            toggled = Some((window.window_proc, window.unicode, window.owner_tid));
+        }
         // Showing a window invalidates it with erase (real Windows): the
         // first paint cycle fills the client with the class-brush background
         // before the guest paints. Without this the owner surface stays
@@ -264,13 +316,51 @@ pub(crate) fn show_window(
         crate::present::PresentState::request_paint(state, parent.as_u64());
     }
 
-    if !apply_show_state(state, window_handle, show_command) {
-        return Ok(None);
-    }
-    let signal = pos_changed(state, engine, window_handle, SWP_FRAMECHANGED, outer_return)?;
+    let state_changed = apply_show_state(state, window_handle, show_command);
     // The callback leaves without `finish`, whose mirror sync the host needs.
     state.sync_window_mirror();
-    Ok(signal)
+    // A window of another thread cannot be called from this one.
+    if let Some((callback_address, unicode, owner_tid)) = toggled
+        && callback_address != 0
+        && (owner_tid == 0 || owner_tid == state.kernel.threads.current_tid())
+    {
+        return Ok(Some(GuestCallbackRequest {
+            callback_address,
+            window_handle,
+            message: WinMsg::WM_SHOWWINDOW.as_u32(),
+            word_parameter: u64::from(show_command != 0),
+            long_parameter: 0,
+            unicode,
+            outer_return: OuterReturn::Showing {
+                window_handle,
+                result,
+                state_changed,
+            },
+        }));
+    }
+    shown(state, engine, window_handle, result, state_changed)
+}
+
+/// What a window that was just shown or hidden still brings, once it has seen
+/// its `WM_SHOWWINDOW`: a hidden one passes the activation on, and one that
+/// changed state learns its new geometry.
+pub(super) fn shown(
+    state: &mut WinApiState,
+    engine: &mut dyn wie_cpu::CpuEngine,
+    window_handle: u64,
+    result: u64,
+    state_changed: bool,
+) -> Result<Option<GuestCallbackRequest>> {
+    let hidden = find_window(state, window_handle).is_some_and(|window| !window.visible);
+    if hidden && let Some(request) = super::destroy::activate_next_on_hide(state, window_handle) {
+        state.sync_window_mirror();
+        return Ok(Some(request));
+    }
+    if !state_changed {
+        return Ok(None);
+    }
+    let outer_return = OuterReturn::Fixed(result);
+    pos_changed(state, engine, window_handle, SWP_FRAMECHANGED, outer_return)
 }
 
 /// Handles `USER32.dll!EnableWindow`.

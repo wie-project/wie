@@ -19,10 +19,9 @@ use crate::guest_memory::{
 use crate::kernel32::{
     INVALID_HANDLE_VALUE, handle_delete_critical_section, handle_enter_critical_section,
     handle_heap_alloc, handle_heap_free, handle_heap_realloc, handle_initialize_condition_variable,
-    handle_initialize_critical_section, handle_leave_critical_section, handle_rtl_capture_context,
-    handle_rtl_unwind_ex, handle_sleep, handle_sleep_condition_variable_cs,
-    handle_sleep_condition_variable_srw, handle_wake_all_condition_variable,
-    handle_wake_condition_variable, read_wide_string_from_cpu,
+    handle_initialize_critical_section, handle_leave_critical_section, handle_rtl_unwind_ex,
+    handle_sleep, handle_sleep_condition_variable_cs, handle_sleep_condition_variable_srw,
+    handle_wake_all_condition_variable, handle_wake_condition_variable, read_wide_string_from_cpu,
 };
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
@@ -137,6 +136,7 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "NtTerminateProcess",
     "NtWriteFile",
     "PowerDeterminePlatformRoleEx",
+    "RtlAddGrowableFunctionTable",
     "RtlAllocateHeap",
     "RtlAreBitsClear",
     "RtlAreBitsSet",
@@ -148,8 +148,10 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlCreateEnvironment",
     "RtlCreateUnicodeStringFromAsciiz",
     "RtlDeleteCriticalSection",
+    "RtlDeleteGrowableFunctionTable",
     "RtlDestroyEnvironment",
     "RtlDosPathNameToNtPathName_U",
+    "RtlDosPathNameToNtPathName_U_WithStatus",
     "RtlEnterCriticalSection",
     "RtlExpandEnvironmentStrings_U",
     "RtlFindExportedRoutineByName",
@@ -158,6 +160,9 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlGetCurrentPeb",
     "RtlGetCurrentThread",
     "RtlGetVersion",
+    "RtlGrowFunctionTable",
+    "RtlQueryProcessPlaceholderCompatibilityMode",
+    "RtlSetProcessPlaceholderCompatibilityMode",
     "RtlGUIDFromString",
     "RtlImageDirectoryEntryToData",
     "RtlImageNtHeader",
@@ -180,6 +185,7 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlQueryEnvironmentVariable_U",
     "RtlRandom",
     "RtlReAllocateHeap",
+    "RtlRestoreContext",
     "RtlSetBits",
     "RtlSetEnvironmentVariable",
     "RtlSleepConditionVariableCS",
@@ -189,6 +195,7 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlUnicodeToMultiByteSize",
     "RtlUnwind",
     "RtlUnwindEx",
+    "RtlVirtualUnwind",
     "RtlVirtualUnwind2",
     "RtlWaitOnAddress",
     "RtlWakeAddressSingle",
@@ -293,15 +300,31 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "rtlgetcurrentthread" => handle_rtl_get_current_thread,
 
         "rtlgetversion" => handle_rtl_get_version,
+        // No file here is a cloud placeholder, so whether a process sees them as
+        // such is always "yes" (`PHCM_EXPOSE_PLACEHOLDERS`), before and after.
+        "rtlqueryprocessplaceholdercompatibilitymode"
+        | "rtlsetprocessplaceholdercompatibilitymode" => |ctx| ctx.finish(2),
 
         // Windows exports these from ntdll (CRT teardown imports them there).
-        "rtlcapturecontext" => handle_rtl_capture_context,
+        "rtlcapturecontext" => crate::kernel32::context::handle_rtl_capture_context,
 
         "rtlunwindex" => handle_rtl_unwind_ex,
 
         // The SEH trio lives in kernel32's own dispatch, which an ntdll import
         // could not reach before; route the name to that one implementation.
         "rtlunwind" => crate::kernel32::handle_rtl_unwind,
+
+        "rtlvirtualunwind" => crate::kernel32::context::handle_rtl_virtual_unwind,
+
+        "rtlrestorecontext" => crate::kernel32::context::handle_rtl_restore_context,
+
+        "rtladdgrowablefunctiontable" => {
+            crate::kernel32::context::handle_rtl_add_growable_function_table
+        }
+
+        "rtlgrowfunctiontable" => crate::kernel32::context::handle_rtl_grow_function_table,
+
+        "rtldeletegrowablefunctiontable" => crate::kernel32::handle_rtl_delete_function_table,
 
         "rtllookupfunctionentry" => crate::kernel32::handle_rtl_lookup_function_entry,
 
@@ -395,6 +418,10 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         }
 
         "rtldospathnametontpathname_u" => rtl::handle_rtl_dos_path_name_to_nt_path_name_u,
+
+        "rtldospathnametontpathname_u_withstatus" => {
+            rtl::handle_rtl_dos_path_name_to_nt_path_name_u_with_status
+        }
 
         "rtlipv6stringtoaddressw" => rtl::handle_rtl_ipv6_string_to_address_w,
 
@@ -579,7 +606,7 @@ fn handle_nt_query_information_process(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _process_handle = engine.read_rcx()?;
+    let process_handle = engine.read_rcx()?;
     let info_class = engine.read_rdx()? & 0xffff_ffff;
     let info_va = engine.read_r8()?;
     let info_len = engine.read_r9()?;
@@ -615,12 +642,19 @@ fn handle_nt_query_information_process(
     // InheritedFromUniqueProcessId — the same two ids `GetCurrentProcessId` and
     // the child's `PROCESS_INFORMATION` carry, because a guest that cross-checks
     // them (Chromium's process-type detection does) must not see two answers.
-    let process_id = u64::from(ctx.state.process.process_id);
-    let parent_process_id = u64::from(ctx.state.process.parent_process_id);
+    let own = &ctx.state.process;
+    let (process_id, parent_process_id) =
+        match crate::kernel32::other_process(ctx.state, process_handle) {
+            Some(other) => {
+                let parent = other.facts.get().map_or(0, |facts| facts.parent_pid);
+                (u64::from(other.pid), u64::from(parent))
+            }
+            None => (u64::from(own.process_id), u64::from(own.parent_process_id)),
+        };
     let mut buf = [0_u8; 48];
     buf[0..4].copy_from_slice(&crate::STILL_ACTIVE.to_le_bytes());
     buf[8..16].copy_from_slice(&peb_base.to_le_bytes()); // PebBaseAddress
-    buf[16..24].copy_from_slice(&1_u64.to_le_bytes()); // AffinityMask = 1
+    buf[16..24].copy_from_slice(&crate::kernel32::processor_mask().to_le_bytes()); // AffinityMask
     buf[24..28].copy_from_slice(&BASE_PRIORITY_NORMAL.to_le_bytes());
     buf[32..40].copy_from_slice(&process_id.to_le_bytes());
     buf[40..48].copy_from_slice(&parent_process_id.to_le_bytes());
@@ -634,31 +668,46 @@ fn handle_nt_query_information_process(
     ctx.finish(STATUS_SUCCESS)
 }
 
-/// Handles `NtQuerySystemInformation` — minimal: `SystemBasicInformation`
-/// (class 0) only; other classes → `STATUS_INVALID_INFO_CLASS`.
+/// `SystemProcessInformation`.
+const SYSTEM_PROCESS_INFORMATION: u64 = 5;
+
+/// Handles `NtQuerySystemInformation`: `SystemBasicInformation` (class 0) and
+/// `SystemProcessInformation`; other classes → `STATUS_INVALID_INFO_CLASS`.
 fn handle_nt_query_system_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let info_class = engine.read_rcx()?;
+    let info_class = engine.read_rcx()? & 0xffff_ffff;
     let info_va = engine.read_rdx()?;
-    let info_len = engine.read_r8()?;
+    let info_len = engine.read_r8()? & 0xffff_ffff;
     let return_len_va = engine.read_r9()?;
 
+    if info_class == SYSTEM_PROCESS_INFORMATION {
+        let records = crate::kernel32::system_process_information(info_va);
+        if return_len_va != 0 {
+            write_guest_u32(engine, return_len_va, u32::try_from(records.len())?)?;
+        }
+        if info_va == 0 || info_len < u64::try_from(records.len())? {
+            return ctx.finish(STATUS_INFO_LENGTH_MISMATCH);
+        }
+        engine
+            .mem_write(info_va, &records)
+            .context("failed to write SYSTEM_PROCESS_INFORMATION")?;
+        return ctx.finish(STATUS_SUCCESS);
+    }
     if info_class != 0 {
         return ctx.finish(STATUS_INVALID_INFO_CLASS);
     }
     if info_va == 0 || info_len < SBI_SIZE {
         return ctx.finish(STATUS_INFO_LENGTH_MISMATCH);
     }
-    // Single-process emulator: processor count 1, affinity mask 1 (matches
-    // GetSystemInfo). 4 GiB physical memory → 0x10_0000 pages.
+    // Processors as in GetSystemInfo. 4 GiB physical memory → 0x10_0000 pages.
     let mut buf = [0_u8; 56];
     buf[8..12].copy_from_slice(&PAGE_SIZE.to_le_bytes());
     buf[12..16].copy_from_slice(&0x10_0000_u32.to_le_bytes());
     buf[24..28].copy_from_slice(&ALLOCATION_GRANULARITY.to_le_bytes());
     buf[28..36].copy_from_slice(&MIN_USER_MODE_ADDRESS.to_le_bytes());
     buf[36..44].copy_from_slice(&MAX_USER_MODE_ADDRESS.to_le_bytes());
-    buf[44..52].copy_from_slice(&1_u64.to_le_bytes()); // ActiveProcessorsAffinityMask
-    buf[52] = 1; // NumberOfProcessors (CCHAR)
+    buf[44..52].copy_from_slice(&crate::kernel32::processor_mask().to_le_bytes()); // ActiveProcessorsAffinityMask
+    buf[52] = u8::try_from(crate::kernel32::processor_count())?; // NumberOfProcessors (CCHAR)
     engine
         .mem_write(info_va, &buf)
         .context("failed to write SYSTEM_BASIC_INFORMATION")?;

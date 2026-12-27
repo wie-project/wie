@@ -144,7 +144,7 @@ fn handle_net_wksta_get_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     if !matches!(level, 100..=102) {
         return ctx.finish(ERROR_INVALID_LEVEL);
     }
-    let host_wide = encode_wide_nul("WIE-HOST");
+    let host_wide = encode_wide_nul(&crate::kernel32::misc::netbios_name());
     let group_wide = encode_wide_nul("WORKGROUP");
     let struct_size: u64 = 0x30; // covers WKSTA_INFO_100 (0x20), 101 (0x28), 102 (0x30)
     let total = struct_size + host_wide.len() as u64 + group_wide.len() as u64;
@@ -186,7 +186,7 @@ fn handle_net_server_get_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     if !matches!(level, 100 | 101) {
         return ctx.finish(ERROR_INVALID_LEVEL);
     }
-    let host_wide = encode_wide_nul("WIE-HOST");
+    let host_wide = encode_wide_nul(&crate::kernel32::misc::netbios_name());
     let struct_size: u64 = 0x28;
     let buf = alloc_guest(ctx, struct_size + host_wide.len() as u64);
     if buf == 0 {

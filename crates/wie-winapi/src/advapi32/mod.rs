@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 
 pub(crate) mod crypt;
 pub(crate) mod etw;
+mod lsa;
 pub(crate) mod security;
 pub mod services;
 
@@ -230,11 +231,16 @@ pub(crate) const EXPORTS: &[&str] = &[
     "createservicea",
     "createservicew",
     "deleteservice",
+    "eventactivityidcontrol",
     "eventenabled",
     "eventregister",
     "eventsetinformation",
     "eventunregister",
     "eventwrite",
+    "registereventsourcew",
+    "deregistereventsource",
+    "reporteventw",
+    "setkernelobjectsecurity",
     "eventwritetransfer",
     "enumservicesstatusexa",
     "enumservicesstatusexw",
@@ -254,7 +260,12 @@ pub(crate) const EXPORTS: &[&str] = &[
     "isvalidsid",
     "getusernamea",
     "getusernamew",
+    "getcurrenthwprofilea",
     "lookupaccountsidw",
+    "lsaclose",
+    "lsafreememory",
+    "lsalookupsids",
+    "lsaopenpolicy",
     "lookupprivilegevaluea",
     "openscmanagera",
     "openscmanagerw",
@@ -275,6 +286,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "startservicectrldispatcherw",
     "lookupprivilegevaluew",
     "openprocesstoken",
+    "privilegecheck",
     "regcreatekeya",
     "regcreatekeyexw",
     "regcreatekeyw",
@@ -306,11 +318,18 @@ pub(crate) const EXPORTS: &[&str] = &[
     "buildexplicitaccesswithnamew",
     "buildsecuritydescriptorw",
     "checktokenmembership",
+    "safercloselevel",
+    "safercomputetokenfromlevel",
+    "saferidentifylevel",
     "convertsidtostringsidw",
     "convertstringsidtosidw",
     "convertstringsecuritydescriptortosecuritydescriptorw",
+    "convertsecuritydescriptortostringsecuritydescriptorw",
+    "getsecuritydescriptorlength",
+    "regdeletetreew",
     "createprocessasuserw",
     "createrestrictedtoken",
+    "createwellknownsid",
     "duplicatetoken",
     "duplicatetokenex",
     "equalsid",
@@ -322,6 +341,11 @@ pub(crate) const EXPORTS: &[&str] = &[
     "impersonatenamedpipeclient",
     "impersonateself",
     "initializeacl",
+    "addaccessallowedace",
+    "addaccessallowedaceex",
+    "addaccessdeniedaceex",
+    "setsecuritydescriptorgroup",
+    "setsecuritydescriptorowner",
     "isvalidacl",
     "mapgenericmask",
     "openthreadtoken",
@@ -424,6 +448,8 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "regdeletekeyw" => handle_reg_delete_key_w,
 
+        "regdeletetreew" => handle_reg_delete_tree_w,
+
         "regdeletekeya" => handle_reg_delete_key_a,
 
         "regflushkey" => handle_reg_flush_key,
@@ -470,16 +496,27 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "openprocesstoken" => handle_open_process_token,
 
         "adjusttokenprivileges" => handle_adjust_token_privileges,
+        "privilegecheck" => handle_privilege_check,
 
         "gettokeninformation" => handle_get_token_information,
 
         "lookupaccountsidw" => handle_lookup_account_sid_w,
+
+        "lsaclose" => lsa::handle_close,
+
+        "lsafreememory" => lsa::handle_free_memory,
+
+        "lsalookupsids" => lsa::handle_lookup_sids,
+
+        "lsaopenpolicy" => lsa::handle_open_policy,
 
         "lookupprivilegevaluew" | "lookupprivilegevaluea" => handle_lookup_privilege_value,
 
         "systemfunction036" => handle_system_function036,
 
         // `advapi32` only re-exports the identity getters; kernel32 serves them.
+        "getcurrenthwprofilea" => handle_get_current_hw_profile_a,
+
         "getusernamew" => crate::kernel32::handle_get_user_name_w,
 
         "getusernamea" => crate::kernel32::handle_get_user_name_a,
@@ -514,6 +551,8 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "buildtrusteewithsidw" => handle_build_trustee_with_sid_w,
 
+        "eventactivityidcontrol" => etw::handle_event_activity_id_control,
+
         "eventregister" => etw::handle_event_register,
 
         "eventunregister" => etw::handle_event_unregister,
@@ -521,6 +560,13 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "eventsetinformation" => etw::handle_event_set_information,
 
         "eventwrite" => etw::handle_event_write,
+
+        "registereventsourcew" => etw::handle_register_event_source_w,
+
+        "deregistereventsource" | "reporteventw" => etw::handle_event_log_call,
+
+        // WIE keeps no access rights on kernel objects.
+        "setkernelobjectsecurity" => |ctx| ctx.finish(1),
 
         "eventwritetransfer" => etw::handle_event_write_transfer,
 
@@ -544,7 +590,26 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "checktokenmembership" => security::handle_check_token_membership,
 
+        "createwellknownsid" => security::handle_create_well_known_sid,
+
+        "saferidentifylevel" => security::handle_safer_identify_level,
+
+        "safercomputetokenfromlevel" => security::handle_safer_compute_token,
+
+        "safercloselevel" => |ctx| ctx.finish(1),
+
         "initializeacl" => security::handle_initialize_acl,
+
+        "addaccessallowedace" => security::handle_add_access_allowed_ace,
+
+        "addaccessallowedaceex" => security::handle_add_access_allowed_ace_ex,
+
+        "addaccessdeniedaceex" => security::handle_add_access_denied_ace_ex,
+
+        // Nothing looks at who owns a descriptor.
+        "setsecuritydescriptorowner" | "setsecuritydescriptorgroup" => {
+            handle_set_security_descriptor_dacl
+        }
 
         "isvalidacl" => security::handle_is_valid_acl,
 
@@ -559,6 +624,12 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "buildexplicitaccesswithnamew" => security::handle_build_explicit_access_with_name_w,
 
         "buildsecuritydescriptorw" => security::handle_build_security_descriptor_w,
+
+        "getsecuritydescriptorlength" => security::handle_get_security_descriptor_length,
+
+        "convertsecuritydescriptortostringsecuritydescriptorw" => {
+            security::handle_convert_sd_to_string_sd_w
+        }
 
         "convertstringsecuritydescriptortosecuritydescriptorw" => {
             security::handle_convert_string_sd_to_sd_w
@@ -746,7 +817,9 @@ const TOKEN_GROUP_SIDS: [(&[u8], u32); 4] = [
 const TOKEN_LOGON_SID_GROUPS: &[(&[u8], u32)] = &[TOKEN_GROUP_SIDS[3]];
 
 /// `BOOL OpenProcessToken(HANDLE ProcessHandle, DWORD DesiredAccess, PHANDLE TokenHandle)`.
-fn handle_open_process_token(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub(crate) fn handle_open_process_token(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
     let _process = ctx.engine.read_rcx().context("OpenProcessToken RCX")?;
     let _access = ctx.engine.read_rdx().context("OpenProcessToken RDX")?;
     let token_out = ctx.engine.read_r8().context("OpenProcessToken R8")?;
@@ -772,8 +845,7 @@ fn handle_open_process_token(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 fn handle_get_token_information(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     /// `TokenUser`.
     const TOKEN_USER_INFORMATION: u32 = 1;
-    /// Synthetic user SID `S-1-5-1000` (revision 1, 1 subauthority, NT Authority 5, RID 1000).
-    const DEFAULT_USER_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 0xE8, 0x03, 0, 0];
+    const DEFAULT_USER_SID: [u8; 12] = lsa::USER_SID;
     /// `TokenGroups`.
     const TOKEN_GROUPS_INFORMATION: u32 = 2;
     /// `TokenPrivileges`.
@@ -1085,6 +1157,37 @@ fn handle_adjust_token_privileges(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     return_bool(&mut *ctx.engine, true)
 }
 
+/// `BOOL GetCurrentHwProfileA(LPHW_PROFILE_INFOA)`: `DWORD dwDockInfo` @0,
+/// `CHAR szHwProfileGuid[39]` @4, `CHAR szHwProfileName[80]` @43.
+///
+/// shortcut: every Mac reports the same identifier; derive one per bottle when a
+/// program tells machines apart by it.
+fn handle_get_current_hw_profile_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const DOCKINFO_UNDOCKED: u8 = 1;
+    let info_va = ctx.engine.read_rcx()?;
+    let mut info = [0_u8; 124];
+    let guid = b"{57494500-0000-4000-8000-000000000001}";
+    for (slot, byte) in info.iter_mut().zip([DOCKINFO_UNDOCKED]) {
+        *slot = byte;
+    }
+    for (slot, byte) in info.iter_mut().skip(4).zip(guid) {
+        *slot = *byte;
+    }
+    for (slot, byte) in info.iter_mut().skip(43).zip(b"Undocked Profile") {
+        *slot = *byte;
+    }
+    ctx.engine.mem_write(info_va, &info)?;
+    ctx.finish(1)
+}
+
+/// `BOOL PrivilegeCheck(HANDLE, PPRIVILEGE_SET, LPBOOL)` — every privilege is
+/// held, as [`handle_adjust_token_privileges`] says it is.
+fn handle_privilege_check(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let result = ctx.engine.read_r8()?;
+    ctx.engine.mem_write(result, &1_u32.to_le_bytes())?;
+    ctx.finish(1)
+}
+
 /// `BOOL LookupAccountSidW(LPCWSTR, PSID, LPWSTR, LPDWORD, LPWSTR, LPDWORD, PSID_NAME_USE)`.
 fn handle_lookup_account_sid_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     const SID_TYPE_USER: u32 = 1;
@@ -1112,7 +1215,9 @@ fn handle_lookup_account_sid_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     // Same name `host_profile_dir` builds `C:\Users\{user}` from, so Wine
     // userenv's `GetUserProfileDirectoryW` lands on the same directory.
     let name_units: Vec<u16> = crate::state::GUEST_USER_NAME.encode_utf16().collect();
-    let domain_units: Vec<u16> = "WIE".encode_utf16().collect();
+    let domain_units: Vec<u16> = crate::kernel32::misc::netbios_name()
+        .encode_utf16()
+        .collect();
     let name_needed = u32::try_from(name_units.len() + 1).unwrap_or(u32::MAX);
     let domain_needed = u32::try_from(domain_units.len() + 1).unwrap_or(u32::MAX);
 
@@ -1181,15 +1286,8 @@ fn handle_system_function036(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let len = engine.read_rdx()? & 0xffff_ffff;
     let len_usize = usize::try_from(len).unwrap_or(0);
     if buf != 0 && len_usize > 0 {
-        // Deterministic pseudo-random fill (not crypto-grade; enough for 7z nonces).
-        let mut bytes = vec![0_u8; len_usize];
-        let mut state = 0x00c0_ffee_u64;
-        for byte in &mut bytes {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            *byte = u8::try_from((state >> 33) & 0xff).unwrap_or(0);
-        }
+        // GUIDs and encryption salts come from here.
+        let bytes = crate::bcrypt::fill_random(len_usize)?;
         engine
             .mem_write(buf, &bytes)
             .context("SystemFunction036 write")?;
@@ -2186,6 +2284,32 @@ pub fn handle_reg_delete_key_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     delete_registry_key(engine, state, parent, &subkey)
 }
 
+/// Handles `ADVAPI32.dll!RegDeleteTreeW`: without a subkey name, the key stays
+/// and what it holds goes.
+pub fn handle_reg_delete_tree_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let key = engine.read_rcx().context("RegDeleteTreeW RCX")?;
+    let subkey_va = engine.read_rdx().context("RegDeleteTreeW RDX")?;
+    let subkey = read_optional_utf16_string(engine, subkey_va)?;
+    if !subkey.is_empty() {
+        return delete_registry_key(engine, state, key, &subkey);
+    }
+    let Some(path) = registry_key_full_path(state, key) else {
+        return return_status(engine, ERROR_INVALID_HANDLE);
+    };
+    let root = state.file_io.bottle_root.clone();
+    state.registry().ensure_loaded(root.as_deref());
+    for child in state.registry().subkeys(&path) {
+        let _ = remove_registry_key(state, &format!("{path}\\{child}"));
+    }
+    let store = state.registry();
+    let _ = store.delete_key(&path);
+    store.create_key(&path);
+    store.persist(root.as_deref());
+    return_status(engine, ERROR_SUCCESS)
+}
+
 /// Handles `ADVAPI32.dll!RegDeleteKeyA`.
 pub fn handle_reg_delete_key_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -2204,15 +2328,22 @@ fn delete_registry_key(
     parent: u64,
     subkey: &str,
 ) -> Result<WinApiHandlerResult> {
-    let Some(parent_path) = registry_key_full_path(state, parent) else {
+    let Some(full_path) = registry_child_path(state, parent, subkey) else {
         return return_status(engine, ERROR_INVALID_HANDLE);
     };
-    let full_path = if parent_path.is_empty() {
-        subkey.to_owned()
-    } else {
-        format!("{parent_path}\\{subkey}")
-    };
-    let prefix = format!("{full_path}\\");
+    let removed = remove_registry_key(state, &full_path);
+    return_status(
+        engine,
+        if removed {
+            ERROR_SUCCESS
+        } else {
+            ERROR_FILE_NOT_FOUND
+        },
+    )
+}
+
+/// The state side of deleting the key at `full_path`; whether there was one.
+fn remove_registry_key(state: &mut WinApiState, full_path: &str) -> bool {
     let doomed: Vec<u64> = state
         .process
         .registry_keys
@@ -2221,7 +2352,8 @@ fn delete_registry_key(
             let Some(path) = registry_key_full_path(state, k.handle) else {
                 return false;
             };
-            path == full_path || path.starts_with(&prefix)
+            path.eq_ignore_ascii_case(full_path)
+                || crate::registry::is_descendant_of(&path, full_path)
         })
         .map(|k| k.handle)
         .collect();
@@ -2233,20 +2365,13 @@ fn delete_registry_key(
     let had_values = {
         let store = state.registry();
         store.ensure_loaded(root.as_deref());
-        store.delete_key(&full_path)
+        store.delete_key(full_path)
     };
     let removed = had_values || !doomed.is_empty();
     if removed && root.is_some() {
         state.registry().persist(root.as_deref());
     }
-    return_status(
-        engine,
-        if removed {
-            ERROR_SUCCESS
-        } else {
-            ERROR_FILE_NOT_FOUND
-        },
-    )
+    removed
 }
 
 /// Handles `ADVAPI32.dll!RegRenameKey`.
@@ -2516,6 +2641,17 @@ pub(crate) fn registry_key_full_path(state: &WinApiState, key: u64) -> Option<St
     Some(parts.join("\\"))
 }
 
+/// The full path of `subkey` under the key `parent`; an empty name is that key
+/// itself, which is how .NET deletes one.
+fn registry_child_path(state: &WinApiState, parent: u64, subkey: &str) -> Option<String> {
+    let parent = registry_key_full_path(state, parent)?;
+    Some(if subkey.is_empty() {
+        parent
+    } else {
+        format!("{parent}\\{subkey}")
+    })
+}
+
 /// Handles `ADVAPI32.dll!RegCloseKey`.
 pub fn handle_reg_close_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -2772,24 +2908,23 @@ pub(crate) fn open_or_create_registry_key(
         return Ok(None);
     }
 
-    let disposition = if exists {
-        REG_OPENED_EXISTING_KEY
-    } else {
-        REG_CREATED_NEW_KEY
-    };
+    let path = registry_child_path(state, parent, &subkey);
     let handle = push_registry_key(state, parent, subkey)?;
-    Ok(Some((handle, disposition)))
+    if exists {
+        return Ok(Some((handle, REG_OPENED_EXISTING_KEY)));
+    }
+    if let Some(path) = path {
+        let root = state.file_io.bottle_root.clone();
+        state.registry().create_key(&path);
+        state.registry().persist(root.as_deref());
+    }
+    Ok(Some((handle, REG_CREATED_NEW_KEY)))
 }
 
 /// Whether the store holds the key `parent` + `subkey` names.
 fn store_has_key(state: &mut WinApiState, parent: u64, subkey: &str) -> bool {
-    let Some(parent_path) = registry_key_full_path(state, parent) else {
+    let Some(path) = registry_child_path(state, parent, subkey) else {
         return false;
-    };
-    let path = if subkey.is_empty() {
-        parent_path
-    } else {
-        format!("{parent_path}\\{subkey}")
     };
     let root = state.file_io.bottle_root.clone();
     let store = state.registry();

@@ -54,7 +54,7 @@ pub use mgr::{
     handle_get_foreground_window, handle_get_parent, handle_invalidate_rect, handle_is_window,
     handle_is_window_enabled, handle_is_window_unicode, handle_is_window_visible,
     handle_redraw_window, handle_set_active_window, handle_set_focus, handle_set_foreground_window,
-    handle_set_parent, handle_show_window, handle_update_window,
+    handle_set_parent, handle_show_owned_popups, handle_show_window, handle_update_window,
 };
 pub use text::{
     handle_get_window_text_a, handle_get_window_text_length_a, handle_get_window_text_length_w,

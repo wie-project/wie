@@ -32,6 +32,6 @@ mod tests;
 
 pub(crate) use classify::{classify_guest_stub, stubbed_exports};
 pub(crate) use config::GuestStubConfig;
-pub(crate) use data::{build_stub_data_page, publish_cwd_wide, refresh_clock_table};
+pub(crate) use data::{build_stub_data_page, refresh_clock_table};
 pub(crate) use kind::GuestStubKind;
 pub(crate) use plant::plant_guest_stubs;

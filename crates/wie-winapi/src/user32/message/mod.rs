@@ -29,7 +29,7 @@ pub use class::{
     handle_unregister_class_w, handle_validate_rect,
 };
 pub(crate) use synth::erase_window_background;
-use synth::{message_matches_filter, retarget_keyboard_messages, synthesize_idle_messages};
+use synth::{first_matching_message, retarget_keyboard_messages, synthesize_idle_messages};
 
 /// Handles `USER32.dll!PeekMessageA`.
 pub fn handle_peek_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -63,15 +63,13 @@ pub fn handle_peek_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 
     let matching_index = {
         let queue = state.lock_message_queue();
-        queue.queues.messages(tid).iter().position(|queued| {
-            message_matches_filter(
-                state,
-                window_filter,
-                minimum_message,
-                maximum_message,
-                queued,
-            )
-        })
+        first_matching_message(
+            state,
+            window_filter,
+            minimum_message,
+            maximum_message,
+            queue.queues.messages(tid),
+        )
     };
 
     let return_value = if let Some(index) = matching_index {
@@ -104,15 +102,13 @@ pub fn handle_peek_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         // A WM_TIMER / WM_PAINT was queued; return it on this same call.
         let mut queue = state.lock_message_queue();
         let messages = queue.queues.queue_for(tid);
-        let synthesized_index = messages.iter().position(|queued| {
-            message_matches_filter(
-                state,
-                window_filter,
-                minimum_message,
-                maximum_message,
-                queued,
-            )
-        });
+        let synthesized_index = first_matching_message(
+            state,
+            window_filter,
+            minimum_message,
+            maximum_message,
+            messages,
+        );
         let Some(synthesized_index) = synthesized_index else {
             drop(queue);
             return ctx.finish(0);
@@ -448,15 +444,13 @@ pub fn handle_get_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 
     let matching_index = {
         let queue = state.lock_message_queue();
-        queue.queues.messages(tid).iter().position(|queued| {
-            message_matches_filter(
-                state,
-                window_filter,
-                minimum_message,
-                maximum_message,
-                queued,
-            )
-        })
+        first_matching_message(
+            state,
+            window_filter,
+            minimum_message,
+            maximum_message,
+            queue.queues.messages(tid),
+        )
     };
 
     let return_value = if message_address == 0 {
@@ -482,15 +476,13 @@ pub fn handle_get_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         // A WM_TIMER / WM_PAINT was queued; re-scan once and return it.
         let mut queue = state.lock_message_queue();
         let messages = queue.queues.queue_for(tid);
-        let Some(synthesized_index) = messages.iter().position(|queued| {
-            message_matches_filter(
-                state,
-                window_filter,
-                minimum_message,
-                maximum_message,
-                queued,
-            )
-        }) else {
+        let Some(synthesized_index) = first_matching_message(
+            state,
+            window_filter,
+            minimum_message,
+            maximum_message,
+            messages,
+        ) else {
             drop(queue);
             // The synthesized message matched by construction; if it vanished
             // anyway, fall through to the empty-queue policy.
@@ -647,19 +639,17 @@ pub(crate) fn handle_default_window_procedure(
         }
         WinMsg::WM_NCLBUTTONDBLCLK if wparam == super::window::HTCAPTION => {
             if let Some((root, command)) = super::window::caption_double_click(state, hwnd)
-                && let Some(signal) =
-                    super::window::show_window(state, engine, root, command, OuterReturn::Fixed(0))?
+                && let Some(request) = super::window::show_window(state, engine, root, command, 0)?
             {
-                return Err(signal.into());
+                return Err(WinApiControlSignal::from(request).into());
             }
             0
         }
         WinMsg::WM_SYSCOMMAND => {
             if let Some(command) = super::window::sys_command_show(wparam)
-                && let Some(signal) =
-                    super::window::show_window(state, engine, hwnd, command, OuterReturn::Fixed(0))?
+                && let Some(request) = super::window::show_window(state, engine, hwnd, command, 0)?
             {
-                return Err(signal.into());
+                return Err(WinApiControlSignal::from(request).into());
             }
             0
         }
@@ -1059,6 +1049,7 @@ mod tests {
             region: None,
             generation: 0,
             gpu: None,
+            clipped: false,
         }
     }
 

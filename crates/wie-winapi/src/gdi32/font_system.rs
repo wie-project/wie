@@ -15,9 +15,7 @@
 use foldhash::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use ab_glyph::{
-    Font, FontArc, FontRef, FontVec, Glyph, GlyphId, Point, PxScale, PxScaleFont, ScaleFont,
-};
+use ab_glyph::{Font, FontArc, FontRef, Glyph, GlyphId, Point, PxScale, PxScaleFont, ScaleFont};
 use fontdb::{Family, Query, Stretch, Style, Weight};
 
 /// Process-wide system font database (read-only after init).
@@ -104,15 +102,11 @@ static ENUM_FAMILY_METRICS: OnceLock<Mutex<HashMap<String, Option<EnumFamilyMetr
 /// Zero-copy 16 px metrics for `family` — the enumeration lane's metric path,
 /// served from [`ENUM_FAMILY_METRICS`] on repeat calls.
 ///
-/// The enumeration reports a TEXTMETRIC for every system family. Loading an
-/// owned [`FontArc`] (the [`FontEngine::resolve`] path) copies the entire font
-/// file (`FontVec::try_from_vec` owns its data); for a tens-of-MB CJK/emoji
-/// `.ttc` that copy dominates `EnumFontFamiliesExW`. Borrowing the raw font
-/// data as a [`FontRef`] computes the identical px metrics from only the
-/// cmap/hhea/hmtx tables, faulting in a fraction of each file. The file is
-/// still opened via `with_face_data`, but no full-file copy or whole-face
-/// parse happens — and only once per (process, family): repeat enumerations
-/// read the cache.
+/// The enumeration reports a TEXTMETRIC for every system family. Loading each
+/// one through [`load_face`] would keep every font file mapped for the life of
+/// the process. Borrowing the raw font data as a [`FontRef`] computes the
+/// identical px metrics from only the cmap/hhea/hmtx tables, once per
+/// (process, family): repeat enumerations read the cache.
 ///
 /// [`FontEngine::resolve`]: FontEngine::resolve
 #[must_use]
@@ -388,16 +382,32 @@ fn face_id_for(
     }
 }
 
-/// Load a face into an owned `FontArc` (honoring the face index for `.ttc`).
-fn load_face(id: fontdb::ID) -> Option<FontArc> {
-    let db = system_font_db();
-    db.with_face_data(id, |data, index| {
-        FontVec::try_from_vec_and_index(data.to_vec(), index)
-            .ok()
-            .map(FontArc::from)
-    })
-    .flatten()
+/// Load a face (honoring the face index for `.ttc`).
+///
+/// The font file is mapped, not read: the emoji and CJK fonts are up to
+/// 200 MB, and the caller holds the shared WinAPI state lock. Both the GDI and
+/// the DirectWrite lane ask for a face over and over, so a loaded face, and the
+/// mapping under it, stay for the process.
+pub(crate) fn load_face(id: fontdb::ID) -> Option<FontArc> {
+    static LOADED: OnceLock<Mutex<HashMap<fontdb::ID, FontArc>>> = OnceLock::new();
+    let mut loaded = LOADED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(font) = loaded.get(&id) {
+        return Some(font.clone());
+    }
+    let info = system_font_db().face(id)?;
+    let (fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _)) = &info.source else {
+        return None;
+    };
+    let file = std::fs::File::open(path).ok()?;
+    let data: &'static [u8] = Box::leak(Box::new(crate::image_file::map_file(&file).ok()?));
+    let font = FontArc::from(FontRef::try_from_slice_and_index(data, info.index).ok()?);
+    loaded.insert(id, font.clone());
+    Some(font)
 }
+
 /// Round a px advance to an integer (the unit all metric APIs report).
 fn round_px(value: f32) -> i32 {
     value.round() as i32

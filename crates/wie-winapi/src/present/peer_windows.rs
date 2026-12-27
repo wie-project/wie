@@ -107,6 +107,7 @@ pub(crate) fn publish(window: Hwnd, frame: &SurfaceFrame) -> bool {
     // Generations are counted per process and the presenter skips a repeated
     // one, so a foreign frame's must not collide with the window's own.
     frame.generation |= 1 << 63;
+    frame.clipped = true;
     let (_, should_wake) = adopter.channel.publish_frame(adopter.window, frame);
     if should_wake && let Some(wake) = &adopter.wake {
         wake();

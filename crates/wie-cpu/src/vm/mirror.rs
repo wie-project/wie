@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use smallvec::SmallVec;
 
 use super::hv::Vm;
-use crate::mem::GuestMemory;
+use crate::mem::{GuestMemory, PagesApart};
 
 const PAGE: u64 = 0x1000;
 /// How much one fault maps, aligned: a sequential walk over fresh memory then
@@ -368,6 +368,44 @@ impl Mirror {
             }
         }
         self.removed = removed;
+        Ok(())
+    }
+
+    /// Run `replace`, which puts other host pages in the place of `pages`, while
+    /// the VM does not map them, and give it the new ones at the same addresses.
+    /// The guest faults its own way back to them.
+    ///
+    /// # Errors
+    /// The hypervisor refused, or the TLB could not be flushed.
+    pub(crate) fn replace(
+        &mut self,
+        vm: &mut Vm,
+        pages: &PagesApart,
+        replace: &mut dyn FnMut(),
+    ) -> Result<(), String> {
+        if self.demap(vm, pages.guest.start, pages.guest.end) {
+            vm.invalidate_stage1()?;
+        }
+        let end = pages.host + (pages.guest.end - pages.guest.start) as usize;
+        let first = pages.host.saturating_sub(ATTACH_WINDOW - 1);
+        let parts: SmallVec<[(usize, u64, u64); 2]> = self
+            .attached
+            .range((first, 0)..(end, 0))
+            .filter(|(_, run)| run.arena == pages.arena)
+            .filter_map(|(_, run)| {
+                let from = run.host.max(pages.host);
+                let to = end.min(run.host + run.len as usize);
+                let ipa = run.ipa + (from - run.host) as u64;
+                (from < to).then(|| (from, ipa, (to - from) as u64))
+            })
+            .collect();
+        for &(_, ipa, len) in &parts {
+            vm.detach_host(ipa, len)?;
+        }
+        replace();
+        for &(host, ipa, len) in &parts {
+            vm.attach_host_at(host as *mut u8, ipa, len)?;
+        }
         Ok(())
     }
 

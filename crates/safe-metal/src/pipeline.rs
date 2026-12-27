@@ -28,7 +28,7 @@ pub const MAX_COLOR_ATTACHMENTS: usize = 8;
 pub(crate) struct VertexFetch {
     /// Metal buffer argument index.
     pub(crate) buffer_index: u64,
-    /// Bytes between consecutive elements.
+    /// Bytes between consecutive elements, 0 when every vertex reads the same.
     pub(crate) stride: u64,
     /// Advances per instance rather than per vertex.
     pub(crate) per_instance: bool,
@@ -59,6 +59,8 @@ pub(crate) struct PipelineInfo {
 }
 
 /// A compiled render pipeline, with the metadata draw validation needs.
+/// A clone is another reference to the same pipeline.
+#[derive(Clone)]
 pub struct RenderPipelineState {
     pub(crate) raw: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     info: Arc<PipelineInfo>,
@@ -148,7 +150,7 @@ impl std::fmt::Debug for RenderPipelineState {
 /// The attribute index Metal sees is the position of the attribute in
 /// [`VertexDescriptor`]'s list, so declare attributes in the order the shader
 /// writes them (`[[attribute(0)]]`, `[[attribute(1)]]`, …).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VertexAttribute {
     /// Component type and count.
     pub format: VertexFormat,
@@ -170,7 +172,7 @@ impl VertexAttribute {
 }
 
 /// How often a vertex buffer advances between fetches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum VertexStep {
     /// One element per vertex.
@@ -185,7 +187,7 @@ pub enum VertexStep {
 }
 
 /// One vertex buffer slot: how far apart its elements are and how it advances.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VertexBufferLayout {
     /// Metal buffer argument index.
     pub buffer_index: u64,
@@ -401,7 +403,7 @@ impl VertexFormat {
 /// Layouts must exist for every buffer an attribute names, and layouts without
 /// attributes may be omitted: only referenced slots end up in the pipeline's
 /// fetch metadata.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct VertexDescriptor {
     attributes: Vec<VertexAttribute>,
     layouts: Vec<VertexBufferLayout>,
@@ -524,7 +526,11 @@ impl VertexDescriptor {
                     .max()?;
                 Some(VertexFetch {
                     buffer_index: layout.buffer_index,
-                    stride: layout.stride,
+                    stride: if layout.step == VertexStep::Constant {
+                        0
+                    } else {
+                        layout.stride
+                    },
                     per_instance: matches!(layout.step, VertexStep::Instance { .. }),
                     fetch_end,
                 })
@@ -568,11 +574,11 @@ impl VertexDescriptor {
                 VertexStep::Instance { step_rate } => {
                     (MTLVertexStepFunction::PerInstance, step_rate)
                 }
-                VertexStep::Constant => (MTLVertexStepFunction::Constant, 1),
+                VertexStep::Constant => (MTLVertexStepFunction::Constant, 0),
             };
             mtl_layout.setStepFunction(step_function);
             // SAFETY: both integers were validated (stride a multiple of 4, step
-            // rate at least 1) and fit the `usize` Metal takes.
+            // rate at least 1, 0 for a constant step) and fit the `usize` Metal takes.
             unsafe {
                 mtl_layout.setStride(layout.stride as usize);
                 mtl_layout.setStepRate(step_rate as usize);
@@ -1482,6 +1488,23 @@ fragment float4 flat_fragment() {
                     fetch_end: 4,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn a_constant_layout_reaches_one_element_whatever_the_vertex_count() {
+        let descriptor = VertexDescriptor::new()
+            .with_layout(VertexBufferLayout::constant(0, 16))
+            .with_attribute(VertexAttribute::new(VertexFormat::Float4, 0, 0));
+
+        assert_eq!(
+            descriptor.fetches(),
+            vec![VertexFetch {
+                buffer_index: 0,
+                stride: 0,
+                per_instance: false,
+                fetch_end: 16,
+            }]
         );
     }
 

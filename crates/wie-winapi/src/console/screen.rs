@@ -23,7 +23,7 @@
 #![expect(dead_code)]
 #![allow(unreachable_pub)]
 
-use super::{CharInfo, ScreenBuffer, host_term};
+use super::{CharInfo, ConsoleState, Coord, ScreenBuffer};
 
 /// `FOREGROUND_INTENSITY`.
 const FOREGROUND_INTENSITY: u16 = 0x0008;
@@ -198,51 +198,72 @@ pub(crate) fn char_of(cell: CharInfo) -> char {
 }
 
 /// Show or hide the terminal's cursor.
-pub fn set_cursor_visible(visible: bool) {
-    if !host_term::is_tty() {
-        return;
-    }
-    host_term::write_stdout(if visible { b"\x1b[?25h" } else { b"\x1b[?25l" });
+pub fn set_cursor_visible(console: &ConsoleState, visible: bool) {
+    console.write_sequence(if visible {
+        "\u{1b}[?25h"
+    } else {
+        "\u{1b}[?25l"
+    });
 }
 
 /// Move the terminal cursor directly, for Stream mode.
-pub fn move_cursor(x: i16, y: i16) {
-    if !host_term::is_tty() {
-        return;
-    }
+pub fn move_cursor(console: &ConsoleState, x: i16, y: i16) {
+    console.write_sequence(&cursor_sequence(x, y));
+}
+
+fn cursor_sequence(x: i16, y: i16) -> String {
     let row = u16::try_from(y.max(0)).unwrap_or(0).saturating_add(1);
     let column = u16::try_from(x.max(0)).unwrap_or(0).saturating_add(1);
-    host_term::write_stdout(format!("\u{1b}[{row};{column}H").as_bytes());
+    format!("\u{1b}[{row};{column}H")
+}
+
+/// Write `count` times `unit` from `start` on and leave the cursor where it is,
+/// for Stream mode. Spaces everywhere clear the scrollback too, as `cls` does.
+pub fn fill_sequence(start: Coord, count: u32, unit: u16, size: (u16, u16)) -> String {
+    let everything = u32::from(size.0).saturating_mul(u32::from(size.1));
+    let fill = if start == Coord::default() && count >= everything && unit == u16::from(b' ') {
+        "\u{1b}[2J\u{1b}[3J".to_owned()
+    } else {
+        let character = char_of(CharInfo {
+            unit,
+            attributes: 0,
+        });
+        let text = character
+            .to_string()
+            .repeat(usize::try_from(count.min(everything)).unwrap_or(0));
+        format!("{}{text}", cursor_sequence(start.x, start.y))
+    };
+    format!("\u{1b}7{fill}\u{1b}8")
 }
 
 /// Apply an attribute directly, for Stream mode.
-pub fn apply_attributes(attributes: u16) {
-    if !host_term::is_tty() {
-        return;
-    }
+pub fn apply_attributes(console: &ConsoleState, attributes: u16) {
     let sequence = sgr_for(None, attributes);
-    if !sequence.is_empty() {
-        host_term::write_stdout(sequence.as_bytes());
-    }
+    // The default colours are the terminal's own.
+    console.write_sequence(if sequence.is_empty() {
+        "\u{1b}[0m"
+    } else {
+        &sequence
+    });
 }
 
 /// Switch the terminal to its alternate screen, preserving the user's scrollback.
 ///
 /// A full-screen program should not leave its frames in the shell's history,
 /// and the user's prompt should come back untouched when the guest exits.
-pub fn enter_alternate_screen() {
-    if !host_term::is_tty() {
-        return;
+pub fn enter_alternate_screen(console: &ConsoleState) {
+    if let Some(pty) = &console.pty {
+        pty.note_alternate_screen(true);
     }
-    host_term::write_stdout(b"\x1b[?1049h");
+    console.write_sequence("\u{1b}[?1049h");
 }
 
 /// Return from the alternate screen.
-pub fn leave_alternate_screen() {
-    if !host_term::is_tty() {
-        return;
+pub fn leave_alternate_screen(console: &ConsoleState) {
+    if let Some(pty) = &console.pty {
+        pty.note_alternate_screen(false);
     }
-    host_term::write_stdout(b"\x1b[?1049l");
+    console.write_sequence("\u{1b}[?1049l");
 }
 
 #[cfg(test)]

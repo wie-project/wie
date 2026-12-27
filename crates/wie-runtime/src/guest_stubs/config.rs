@@ -5,12 +5,10 @@
 /// Offsets within `data_base` (must match session init):
 /// - `0x000`: metrics `u32[METRICS_COUNT]`
 /// - `0x400`: colors `u32[COLOR_COUNT]`
-/// - `0x500`: cwd blob — `u32 char_count` + UTF-16 path with NUL
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GuestStubConfig {
     pub metrics_table_va: u64,
     pub colors_table_va: u64,
-    pub cwd_blob_va: u64,
     /// `GetCommandLineA` buffer (ANSI, NUL-terminated) in env data page.
     pub command_line_a_va: u64,
     /// `GetCommandLineW` buffer (UTF-16, NUL-terminated) in env data page.
@@ -62,7 +60,6 @@ impl GuestStubConfig {
     pub(crate) const CLASSIFY_ONLY: Self = Self {
         metrics_table_va: 0,
         colors_table_va: 0,
-        cwd_blob_va: 0,
         command_line_a_va: 0,
         command_line_w_va: 0,
         create_dialog_param_a_va: 0,
@@ -81,7 +78,6 @@ impl GuestStubConfig {
         Self {
             metrics_table_va: base,
             colors_table_va: base + OFFSET_COLORS,
-            cwd_blob_va: base + OFFSET_CWD,
             command_line_a_va: layout.env_slot_va(crate::memory::ENV_COMMAND_LINE_A),
             command_line_w_va: layout.env_slot_va(crate::memory::ENV_COMMAND_LINE_W),
             // The modal-loop callees are WinApiIds with deterministic dense
@@ -115,13 +111,8 @@ impl GuestStubConfig {
 pub(super) const METRICS_COUNT: usize = 256;
 /// SysColor table length (COLOR_* indices used by host handler).
 pub(super) const COLOR_COUNT: usize = 32;
-/// Max UTF-16 code units stored for cwd (excluding NUL).
-pub(super) const CWD_MAX_CHARS: usize = 260;
 
 pub(super) const OFFSET_COLORS: u64 = 0x400;
-const OFFSET_CWD: u64 = 0x500;
-/// Bytes: u32 count + (CWD_MAX_CHARS+1) * u16
-pub(super) const CWD_BLOB_SIZE: usize = 4 + (CWD_MAX_CHARS + 1) * 2;
 
 /// LANGID for en-US (Microsoft Learn primary language + sublanguage).
 pub(super) const LANG_EN_US: u32 = 0x0409;

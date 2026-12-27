@@ -27,8 +27,12 @@
 //! ([`wie_cpu::TebPool::release`]) reuses its own area, so the arena bounds
 //! threads (65 TEB slots), not the number of threads ever created.
 //!
-//! TLS *callbacks* (`AddressOfCallbacks`) are not invoked here: no fixture has
-//! needed them yet, and an image without them behaves identically.
+//! [`callbacks`] lists an image's TLS callbacks (`AddressOfCallbacks`), which
+//! `dll_lifecycle` calls when a thread starts and ends: the C++ runtime
+//! destroys a thread's `thread_local` objects from one.
+//!
+//! shortcut: they are not called for the process, whose C runtime start-up code
+//! does the same work; call them there when a guest registers its own.
 
 use anyhow::{Context, Result};
 use foldhash::HashMap;
@@ -62,6 +66,10 @@ struct ImageTls {
     /// with. Read out of the *mapped* image, so it already carries this load's
     /// relocations.
     seed: Vec<u8>,
+    /// Runtime base of the image, 0 once it is unloaded.
+    image_base: u64,
+    /// Guest address of its null-terminated callback array, or 0.
+    callbacks_va: u64,
 }
 
 /// One thread's window of TLS blocks.
@@ -124,6 +132,23 @@ impl TlsRegistry {
     #[must_use]
     pub fn thread_count(&self) -> usize {
         self.threads.len()
+    }
+
+    /// The image at `image_base` is unloaded: its callbacks are gone.
+    pub(crate) fn forget_image(&mut self, image_base: u64) {
+        for image in &mut self.images {
+            if image.image_base == image_base {
+                image.image_base = 0;
+            }
+        }
+    }
+
+    /// Base of every loaded image that has callbacks.
+    pub(crate) fn images_with_callbacks(&self) -> impl Iterator<Item = u64> {
+        self.images
+            .iter()
+            .filter(|image| image.image_base != 0 && image.callbacks_va != 0)
+            .map(|image| image.image_base)
     }
 
     /// Carve one `bytes`-sized block for `image` in the thread window at
@@ -333,7 +358,18 @@ pub fn register_image(
             .with_context(|| format!("failed to write TLS index at {index_va:#x}"))?;
     }
 
-    state.module_state.tls.images.push(ImageTls { index, seed });
+    let callbacks_va = match directory.callbacks_rva {
+        0 => 0,
+        rva => image_base
+            .checked_add(rva)
+            .context("TLS callbacks VA overflow")?,
+    };
+    state.module_state.tls.images.push(ImageTls {
+        index,
+        seed,
+        image_base,
+        callbacks_va,
+    });
     state.kernel.threads.tls_index_count = index.saturating_add(1);
 
     // The block list is addressed by the image's slot, not its index: `index`
@@ -365,6 +401,29 @@ pub fn register_image(
         "static TLS registered"
     );
     Ok(())
+}
+
+/// The TLS callbacks of the image at `image_base`, in call order.
+pub(crate) fn callbacks(
+    engine: &mut dyn CpuEngine,
+    registry: &TlsRegistry,
+    image_base: u64,
+) -> Vec<u64> {
+    /// More than any linker emits; a bound for an array without its end.
+    const MAX_CALLBACKS: u64 = 64;
+    let mut found = Vec::new();
+    for image in &registry.images {
+        if image.image_base != image_base || image.callbacks_va == 0 {
+            continue;
+        }
+        let entries = (0..MAX_CALLBACKS).map_while(|index| {
+            let va = image.callbacks_va.checked_add(index * 8)?;
+            let entry = crate::guest_memory::read_u64(engine, va).ok()?;
+            (entry != 0).then_some(entry)
+        });
+        found.extend(entries);
+    }
+    found
 }
 
 /// Guest VA of the TEB's first-level TLS array for a thread at `teb_va`.

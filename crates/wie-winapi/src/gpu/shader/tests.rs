@@ -25,7 +25,7 @@
 //!   token, and an opcode this front end does not lower.
 
 use super::dxbc::MAGIC as DXBC_MAGIC;
-use super::ir::LANES;
+use super::ir::{IrExpr, IrStmt, LANES};
 use super::*;
 
 // ── DXBC container writer ────────────────────────────────────────────────────
@@ -255,7 +255,7 @@ struct Binding {
 fn resources(program_type: u32, bindings: &[Binding], cbuffer_size: u32) -> Vec<u8> {
     let header: usize = 28;
     let cbuffer_size_bytes: usize = 24;
-    let binding_size: usize = 36;
+    let binding_size: usize = 32;
     let cbuffers_start = header;
     let bindings_start = cbuffers_start + cbuffer_size_bytes;
     let names_start = bindings_start + bindings.len() * binding_size;
@@ -270,7 +270,11 @@ fn resources(program_type: u32, bindings: &[Binding], cbuffer_size: u32) -> Vec<
     write_u32(&mut payload, 24, 0);
     // The single constant buffer's entry: name offset, no variables, its size in
     // bytes, no flags, cbuffer class.
-    write_u32(&mut payload, cbuffers_start, 0);
+    write_u32(
+        &mut payload,
+        cbuffers_start,
+        u32::try_from(names_start).unwrap_or(0),
+    );
     write_u32(&mut payload, cbuffers_start + 12, cbuffer_size);
     names.extend_from_slice(b"$Globals");
     names.push(0);
@@ -402,6 +406,11 @@ fn uint_input_shader() -> Vec<u8> {
 
 /// A pixel shader: samples `t0` through `s0`, discards, and writes `SV_Target`.
 fn pixel_shader() -> Vec<u8> {
+    pixel_shader_reading(binding(KIND_RESOURCE)(0))
+}
+
+/// [`pixel_shader`], with `resource` as the operand `sample` reads through.
+fn pixel_shader_reading(resource: Vec<u32>) -> Vec<u8> {
     let tokens = vec![
         vec![opcode(104, 1, 1 << 11)],
         // `dcl_input_ps linear v0.xy`.
@@ -418,7 +427,7 @@ fn pixel_shader() -> Vec<u8> {
             &[
                 temp(0),
                 temp_swizzled(0, [0, 1, 0, 0]),
-                binding(KIND_RESOURCE)(0),
+                resource,
                 binding(KIND_SAMPLER)(0),
             ],
             0,
@@ -559,34 +568,31 @@ fn atomic_shader() -> Vec<u8> {
             ],
             0,
         ),
-        // `atomic_umin r1.x, u0, l(4), l(2)`.
+        // `atomic_umin u0, l(4), l(2)`.
         alu(
             177,
             &[
-                temp_masked(1, 0x1),
                 binding(KIND_UAV)(0),
                 immediate([4, 0, 0, 0]),
                 immediate([2, 0, 0, 0]),
             ],
             0,
         ),
-        // `atomic_imin r2.x, u0, l(8), l(3)`: the signed ordering, which needs
+        // `atomic_imin u0, l(8), l(3)`: the signed ordering, which needs
         // the `i32` view of the buffer.
         alu(
             175,
             &[
-                temp_masked(2, 0x1),
                 binding(KIND_UAV)(0),
                 immediate([8, 0, 0, 0]),
                 immediate([3, 0, 0, 0]),
             ],
             0,
         ),
-        // `atomic_cmp_store r3.x, u0, l(8), l(3), l(4)`.
+        // `atomic_cmp_store u0, l(8), l(3), l(4)`.
         alu(
             172,
             &[
-                temp_masked(3, 0x1),
                 binding(KIND_UAV)(0),
                 immediate([8, 0, 0, 0]),
                 immediate([3, 0, 0, 0]),
@@ -666,7 +672,7 @@ fn icb_shader() -> Vec<u8> {
     ];
     // `icb[r0.x]`: the icb operand's one index is relative, nesting the
     // register operand it indexes by.
-    let mut icb_of_r0 = vec![swizzled(KIND_ICB, [0, 1, 2, 3], 1) | (1 << 22)];
+    let mut icb_of_r0 = vec![swizzled(KIND_ICB, [0, 1, 2, 3], 1) | (2 << 22)];
     icb_of_r0.extend(temp_swizzled(0, [0, 0, 0, 0]));
     let tokens = vec![
         dcl_icb,
@@ -728,6 +734,57 @@ fn an_immediate_constant_buffer_is_read_by_register_index() {
         source.contains("1084227584u"),
         "the payload's row-2 values must be in the declared array:\n{source}"
     );
+}
+
+/// `x0[r0.x] = v`, then `o0 = x0[1]`: both `x#` land in one array, the second
+/// after the rows of the first, and an index stays inside its own.
+#[test]
+fn indexable_temps_become_rows_of_one_array() {
+    let x = |register: u32, row: Vec<u32>, relative: bool, write: bool| {
+        let base = if write {
+            masked(3, 0xF, 2)
+        } else {
+            swizzled(3, [0, 1, 2, 3], 2)
+        };
+        let mut operand = vec![base | if relative { 2 << 25 } else { 0 }, register];
+        operand.extend(row);
+        operand
+    };
+    let tokens = vec![
+        vec![opcode(104, 1, 1 << 11)],
+        vec![opcode(105, 4, 0), 0, 4, 4],
+        vec![opcode(105, 4, 0), 1, 3, 4],
+        declaration(101, &[output(0, 0xF)], 0),
+        alu(54, &[temp_masked(0, 0x1), immediate([2, 2, 2, 2])], 0),
+        alu(
+            54,
+            &[
+                x(1, temp_swizzled(0, [0, 0, 0, 0]), true, true),
+                immediate([7, 7, 7, 7]),
+            ],
+            0,
+        ),
+        alu(54, &[output(0, 0xF), x(1, vec![1], false, false)], 0),
+        vec![opcode(62, 1, 0)],
+    ];
+    let blob = container(&[
+        (
+            b"OSGN",
+            signature(&[Element {
+                semantic: "SV_TARGET",
+                index: 0,
+                system_value: 64,
+                register: 0,
+                mask: 0xF,
+            }]),
+        ),
+        (b"SHEX", program(version(0, 5, 0), &tokens)),
+    ]);
+    let translated =
+        translate_dxbc_to_msl(&blob, &TranslateOptions::default()).expect("translation");
+    let source = &translated.msl_source;
+    assert!(source.contains("metal::float4 inner[7]"), "{source}");
+    assert!(source.contains("4u"), "x1 starts after x0:\n{source}");
 }
 
 /// The fixtures that predate the operand modifiers and the immediate constant
@@ -1067,6 +1124,172 @@ fn a_vertex_varying_output_passes_validation() {
     assert_eq!(translated.outputs.len(), 2);
 }
 
+/// A pixel shader that takes an integer varying, which must be marked flat,
+/// and writes the derivatives of a float one.
+#[test]
+fn a_pixel_shader_takes_derivatives_and_an_integer_varying() {
+    for (opcode_x, opcode_y) in [(11, 12), (122, 124), (123, 125)] {
+        let tokens = vec![
+            declaration(98, &[input(0, 0xF)], 0),
+            declaration(101, &[output(0, 0xF)], 0),
+            alu(opcode_x, &[output(0, 0x3), input(0, 0xF)], 0),
+            alu(opcode_y, &[output(0, 0xC), input(0, 0xF)], 0),
+            vec![opcode(62, 1, 0)],
+        ];
+        let varying = [Element {
+            semantic: "TEXCOORD",
+            index: 0,
+            system_value: 0,
+            register: 0,
+            mask: 0xF,
+        }];
+        let target = signature(&[Element {
+            semantic: "SV_TARGET",
+            index: 0,
+            system_value: 0,
+            register: 0,
+            mask: 0xF,
+        }]);
+        // `D3D10_SB_COMPONENT_TYPE`: 1 is UINT, 3 is FLOAT32.
+        for component in [1, 3] {
+            let dxbc = container(&[
+                (b"ISGN", signature_of_type(&varying, component)),
+                (b"OSGN", target.clone()),
+                (b"SHEX", program(version(0, 5, 0), &tokens)),
+            ]);
+            let translated =
+                translate_dxbc_to_msl(&dxbc, &TranslateOptions::default()).expect("translation");
+            let source = &translated.msl_source;
+            assert!(
+                source.contains("dfdx") && source.contains("dfdy"),
+                "{source}"
+            );
+            assert_eq!(source.contains("flat"), component == 1, "{source}");
+        }
+    }
+}
+
+/// Two values the compiler packed into one register both reach the pixel
+/// shader, which takes them from one corner when it says `nointerpolation`.
+#[test]
+fn a_register_shared_by_two_varyings_crosses_whole() {
+    let packed = |stage: u32, declare: u32, extra: u32| {
+        let shared = [
+            Element {
+                semantic: "TEXCOORD",
+                index: 0,
+                system_value: 0,
+                register: 1,
+                mask: 0x3,
+            },
+            Element {
+                semantic: "TEXCOORD",
+                index: 1,
+                system_value: 0,
+                register: 1,
+                mask: 0xC,
+            },
+        ];
+        let plain = |semantic, system_value| {
+            signature(&[Element {
+                semantic,
+                index: 0,
+                system_value,
+                register: 0,
+                mask: 0xF,
+            }])
+        };
+        let [first, second] = shared;
+        let position = Element {
+            semantic: "SV_POSITION",
+            index: 0,
+            system_value: 1,
+            register: 0,
+            mask: 0xF,
+        };
+        let shared = signature(&[position, first, second]);
+        let (inputs, outputs, from, to) = if stage == 0 {
+            (shared, plain("SV_TARGET", 0), 1, 0)
+        } else {
+            (plain("POSITION", 0), shared, 0, 1)
+        };
+        let tokens = vec![
+            declaration(declare, &[input(from, 0xF)], extra),
+            declaration(101, &[output(to, 0xF)], 0),
+            alu(54, &[output(to, 0xF), input(from, 0xF)], 0),
+            vec![opcode(62, 1, 0)],
+        ];
+        let dxbc = container(&[
+            (b"ISGN", inputs),
+            (b"OSGN", outputs),
+            (b"SHEX", program(version(stage, 5, 0), &tokens)),
+        ]);
+        translate_dxbc_to_msl(&dxbc, &TranslateOptions::default())
+            .expect("translation")
+            .msl_source
+    };
+    let vertex = packed(1, 95, 0);
+    assert!(vertex.contains("[[user(loc1)"), "{vertex}");
+    assert!(!vertex.contains("float2"), "{vertex}");
+    for (mode, flat) in [(1, true), (2, false)] {
+        let pixel = packed(0, 98, mode << 11);
+        assert!(!pixel.contains("float2"), "{pixel}");
+        assert_eq!(pixel.contains("flat"), flat, "{pixel}");
+    }
+}
+
+/// `udiv` and `sincos` name two destinations, and a `ret` inside a block does
+/// not end the shader.
+#[test]
+fn two_results_and_an_early_return_are_read_in_step() {
+    let lane = |register| temp_swizzled(register, [0, 0, 0, 0]);
+    let tokens = vec![
+        declaration(101, &[output(0, 0xF)], 0),
+        vec![opcode(104, 2, 0), 3],
+        // `udiv null, r0.x, l(7), l(3)`, then `if_nz r0.x`, `ret`, `endif`.
+        alu(
+            78,
+            &[
+                vec![masked(KIND_NULL, 0, 0)],
+                temp_masked(0, 0x1),
+                immediate([7; LANES]),
+                immediate([3; LANES]),
+            ],
+            0,
+        ),
+        alu(31, &[lane(0)], 1 << 18),
+        vec![opcode(62, 1, 0)],
+        vec![opcode(21, 1, 0)],
+        // `sincos r1.x, r0.x, r0.x`: both come from the old `r0.x`.
+        alu(77, &[temp_masked(1, 0x1), temp_masked(0, 0x1), lane(0)], 0),
+        alu(0, &[output(0, 0xF), lane(0), lane(1)], 0),
+        vec![opcode(62, 1, 0)],
+    ];
+    let dxbc = container(&[
+        (
+            b"OSGN",
+            signature(&[Element {
+                semantic: "SV_TARGET",
+                index: 0,
+                system_value: 0,
+                register: 0,
+                mask: 0xF,
+            }]),
+        ),
+        (b"SHEX", program(version(0, 5, 0), &tokens)),
+    ]);
+    let source = translate_dxbc_to_msl(&dxbc, &TranslateOptions::default())
+        .expect("translation")
+        .msl_source;
+    assert!(
+        source.contains('%') || source.contains("naga_mod"),
+        "{source}"
+    );
+    let (sine, cosine) = (source.find("sin("), source.find("cos("));
+    assert!(sine.is_some() && cosine.is_some(), "{source}");
+    assert!(cosine < sine, "the second result is kept first: {source}");
+}
+
 /// The vertex fixture produces Metal source with a position output and its
 /// constant buffer above the vertex-buffer slots.
 #[test]
@@ -1136,6 +1359,32 @@ fn a_uint_signature_makes_a_uint_vertex_input() {
     );
 }
 
+/// `sample r0, v0, t0.yzwx`: the texture operand's swizzle routes the texel's
+/// channels. Dropped, a one-channel glyph texture reads zero in three of them.
+#[test]
+fn a_sample_applies_the_texture_operand_swizzle() {
+    let swizzled = vec![swizzled(KIND_RESOURCE, [1, 2, 3, 0], 1), 0];
+    let translated = translate_dxbc_to_msl(
+        &pixel_shader_reading(swizzled),
+        &TranslateOptions::default(),
+    )
+    .expect("translation");
+    assert!(
+        matches!(
+            translated.module.body.first(),
+            Some(IrStmt::Write {
+                value: IrExpr::Swizzle {
+                    value,
+                    lanes: [1, 2, 3, 0],
+                },
+                ..
+            }) if matches!(**value, IrExpr::Sample { .. })
+        ),
+        "{:?}",
+        translated.module.body.first()
+    );
+}
+
 /// The pixel fixture samples through the declared texture and sampler, and
 /// `discard` becomes Metal's `discard_fragment`.
 #[test]
@@ -1166,6 +1415,50 @@ fn a_pixel_shader_samples_and_discards() {
         translated.outputs.first().map(|param| param.slot),
         Some(SignatureSlot::Location(0))
     ));
+}
+
+/// Every record of a resource table is read, in the SM 4 form and in the longer
+/// one whose size the table states: a wrong step invents bindings.
+#[test]
+fn a_long_resource_table_declares_exactly_its_bindings() {
+    let bindings: Vec<Binding> = (0..32)
+        .map(|index| Binding {
+            name: "atlas",
+            // `D3D_SIT_TEXTURE`, then `D3D_SIT_SAMPLER`.
+            kind: 2 + index / 16,
+            dimension: if index < 16 { 4 } else { 0 },
+            register: index % 16,
+        })
+        .collect();
+    let short = resources(0, &bindings, 0);
+    // The SM 5.1 form: a 60-byte header that states 40-byte records.
+    let mut long = short[..28].to_vec();
+    write_u32(&mut long, 0, 0);
+    write_u32(&mut long, 12, 60);
+    long.extend_from_slice(b"RD11");
+    for size in [60_u32, 24, 40, 40, 36, 12, 0] {
+        long.extend_from_slice(&size.to_le_bytes());
+    }
+    for record in short[52..52 + 32 * 32].as_chunks::<32>().0 {
+        long.extend_from_slice(record);
+        long.extend_from_slice(&[0; 8]);
+    }
+    for table in [short, long] {
+        let shader = container(&[
+            (b"RDEF", table),
+            (
+                b"SHEX",
+                program(version(0, 5, 0), &[vec![opcode(62, 1, 0)]]),
+            ),
+        ]);
+        let module = super::dxbc::decode(&shader).expect("the shader decodes");
+        let registers: Vec<u32> = (0..16).collect();
+        let samplers: Vec<u32> = module.samplers.iter().map(|s| s.register).collect();
+        let textures: Vec<u32> = module.textures.iter().map(|t| t.register).collect();
+        assert_eq!(samplers, registers);
+        assert_eq!(textures, registers);
+        assert!(module.samplers.iter().all(|sampler| sampler.space == 0));
+    }
 }
 
 /// The compute fixture becomes a Metal kernel with a thread-group barrier and
@@ -1387,7 +1680,6 @@ fn a_typed_uav_atomic_is_refused() {
         alu(
             173,
             &[
-                temp_masked(0, 0x1),
                 binding(KIND_UAV)(0),
                 immediate([0, 0, 0, 0]),
                 immediate([1, 0, 0, 0]),
@@ -1439,6 +1731,7 @@ fn an_append_counter_atomic_is_refused() {
 /// The tokenized-format opcodes these fixtures use, which
 /// [`super::dxbc::opcodes`] names for the decoder.
 const OP_IMUL: u32 = 38;
+const KIND_NULL: u32 = 13;
 const OP_IADD: u32 = 30;
 const OP_DCL_UAV_RAW: u32 = 157;
 const OP_LD_RAW: u32 = 165;
@@ -1472,6 +1765,7 @@ fn double_shader() -> Vec<u8> {
         alu(
             OP_IMUL,
             &[
+                vec![masked(KIND_NULL, 0, 0)],
                 temp_masked(1, 0x1),
                 system_value(KIND_THREAD_ID),
                 immediate([16, 0, 0, 0]),
@@ -1522,6 +1816,7 @@ fn double_shader() -> Vec<u8> {
         alu(
             OP_IMUL,
             &[
+                vec![masked(KIND_NULL, 0, 0)],
                 temp_masked(1, 0x1),
                 system_value(KIND_THREAD_ID),
                 immediate([48, 0, 0, 0]),
@@ -1532,9 +1827,9 @@ fn double_shader() -> Vec<u8> {
         alu(
             OP_STORE_RAW,
             &[
-                binding(KIND_UAV)(1),
+                vec![masked(KIND_UAV, 0x3, 1), 1],
                 temp_swizzled(1, [0, 0, 0, 0]),
-                temp_masked(2, 0x3),
+                temp(2),
             ],
             0,
         ),
@@ -1551,9 +1846,9 @@ fn double_shader() -> Vec<u8> {
         alu(
             OP_STORE_RAW,
             &[
-                binding(KIND_UAV)(1),
+                vec![masked(KIND_UAV, 0x3, 1), 1],
                 temp_swizzled(5, [0, 0, 0, 0]),
-                temp_masked(3, 0x3),
+                temp(3),
             ],
             0,
         ),
@@ -1570,9 +1865,9 @@ fn double_shader() -> Vec<u8> {
         alu(
             OP_STORE_RAW,
             &[
-                binding(KIND_UAV)(1),
+                vec![masked(KIND_UAV, 0x3, 1), 1],
                 temp_swizzled(6, [0, 0, 0, 0]),
-                temp_masked(4, 0x3),
+                temp(4),
             ],
             0,
         ),
