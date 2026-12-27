@@ -11,7 +11,9 @@ use super::math::{clamp_scroll_offset, edit_scroll_context, edit_text_area, layo
 use super::messages::{
     SB_PAGEDOWN, SB_PAGELEFT, SB_PAGERIGHT, SB_PAGEUP, edit_scroll_horizontal, edit_scroll_vertical,
 };
-use super::paint::{edit_invalidate_full, edit_invalidate_span, scrollbar_thumb};
+use super::paint::{
+    edit_invalidate_full, edit_invalidate_span, scrollbar_position, scrollbar_thumb,
+};
 use super::state::{
     ES_ALIGN_MASK, SCROLLBAR_WIDTH, edit_state_for_window, edit_state_mut, edit_wrap_from_style,
 };
@@ -414,15 +416,8 @@ fn edit_scrollbar_drag(
     } else {
         (context.client_width, context.h_overflow, context.h_page, x)
     };
-    let (thumb, _) = scrollbar_thumb(track, 0, span, visible);
-    let travel = track.saturating_sub(thumb);
-    let within = pointer.saturating_sub(drag.grab_offset).clamp(0, travel);
-    // Map the pointer back onto the scroll range (travel → span).
-    let offset = i64::from(within)
-        .saturating_mul(i64::try_from(span).unwrap_or(0))
-        .saturating_div(i64::from(travel.max(1)))
-        .max(0);
-    let offset = usize::try_from(offset).unwrap_or(0);
+    let edge = pointer.saturating_sub(drag.grab_offset);
+    let offset = scrollbar_position(track, edge, span, visible);
     if drag.vertical {
         let ControlState::Edit {
             first_visible_line, ..
