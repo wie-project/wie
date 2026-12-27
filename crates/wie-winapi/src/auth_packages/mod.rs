@@ -21,7 +21,9 @@
 
 mod kerberos;
 mod md;
+pub(crate) use md::md5;
 mod ntlm;
+pub(crate) mod schannel;
 pub(crate) mod sspi;
 
 #[cfg(test)]
