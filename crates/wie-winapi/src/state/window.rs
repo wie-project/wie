@@ -749,8 +749,6 @@ pub struct WindowFlags(u16);
 impl WindowFlags {
     /// The window is shown.
     pub const VISIBLE: Self = Self(1 << 0);
-    /// The window is enabled for mouse/keyboard input.
-    pub const ENABLED: Self = Self(1 << 1);
     /// The window has been invalidated and needs a repaint.
     pub const INVALIDATED: Self = Self(1 << 2);
     /// The pending repaint cycle must erase the background first.

@@ -2,7 +2,7 @@
 //! input names DOOM Retro / SDL2 probe at startup. Honest minimal state where
 //! cheap; no-op success where the operation has no host counterpart.
 
-use super::{Context, HandlerContext, Result, WinApiHandlerResult, low_i32};
+use super::{Context, HandlerContext, Result, WS_DISABLED, WinApiHandlerResult, low_i32};
 use crate::capability::PresentAccess;
 use crate::guest_layout::{
     LogFontA, LogFontW, NONCLIENTMETRICS_A_SIZE, NONCLIENTMETRICS_A_XP_SIZE,
@@ -2527,12 +2527,8 @@ pub fn handle_change_window_message_filter_ex(
 }
 
 /// Handles `USER32.dll!EnumThreadWindows` — nothing to enumerate, success.
-///
-/// The callback is never invoked: this runtime's windows are enumerated by
-/// `EnumWindows` ([`super::enum_caret::dispatch_enum_caret`]), which is the
-/// call a guest actually walks its windows with, and a thread-scoped walk would
-/// need a continuation hook that does not exist. TRUE is what a caller sees
-/// after a completed (empty) enumeration.
+// shortcut: the callback is never called, use `enum_caret::enumerate_windows`
+// when a guest needs its thread's windows
 pub fn handle_enum_thread_windows(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _thread_id = ctx.engine.read_rcx()?;
     let _callback = ctx.engine.read_rdx()?;
@@ -2582,7 +2578,6 @@ pub fn handle_child_window_from_point_ex(
     const CWP_SKIPINVISIBLE: u64 = 1;
     const CWP_SKIPDISABLED: u64 = 2;
     const CWP_SKIPTRANSPARENT: u64 = 4;
-    const WS_DISABLED: u32 = 0x0800_0000;
     const WS_EX_TRANSPARENT: u32 = 0x20;
     let parent = ctx.engine.read_rcx()?;
     let point = ctx.engine.read_rdx()?;

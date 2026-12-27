@@ -276,6 +276,8 @@ pub fn align_up(value: u64, granularity: u64) -> u64 {
 pub const ERROR_INVALID_ADDRESS: u32 = 487;
 /// Win32 `ERROR_INVALID_PARAMETER`
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
+/// Win32 `ERROR_MAPPED_ALIGNMENT`
+pub(super) const ERROR_MAPPED_ALIGNMENT: u32 = 1132;
 /// Win32 `ERROR_NOT_ENOUGH_MEMORY`
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 

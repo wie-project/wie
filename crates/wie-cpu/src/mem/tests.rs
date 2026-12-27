@@ -1876,10 +1876,10 @@ fn a_shared_view_is_the_same_bytes_in_another_address_space() {
     let mut parent = GuestMemory::new();
     let mut child = GuestMemory::new();
     let parent_base = parent
-        .map_shared(&pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
+        .map_shared(0, &pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
         .expect("parent view");
     let child_base = child
-        .map_shared(&pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
+        .map_shared(0, &pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
         .expect("child view");
     // Each address space places its view where its own VAD is free; what they
     // share is the bytes, not the address.
@@ -1929,12 +1929,25 @@ fn two_views_in_one_address_space_are_both_live() {
     let pages = super::SharedPages::new(0x1000).expect("shared pages");
     let mut mem = GuestMemory::new();
     let first = mem
-        .map_shared(&pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
+        .map_shared(0, &pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
         .expect("first view");
     let second = mem
-        .map_shared(&pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
+        .map_shared(0, &pages, 0, 0x1000, crate::protect::PAGE_READWRITE)
         .expect("second view");
     assert_ne!(first, second);
+    // A program can choose the base, if nothing is there.
+    let third = second + 0x10_0000;
+    for (at, expected) in [
+        (third, Ok(third)),
+        (third, Err(Some(ERROR_INVALID_ADDRESS))),
+        (third + 0x1000, Err(Some(1132))),
+    ] {
+        let mapped = mem.map_shared(at, &pages, 0, 0x1000, crate::protect::PAGE_READWRITE);
+        assert_eq!(
+            mapped.map_err(|error| win32_from_cpu_error(&error)),
+            expected
+        );
+    }
     mem.write(first, b"written through the first view")
         .expect("write");
     let mut seen = [0_u8; 30];

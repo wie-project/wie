@@ -9,8 +9,9 @@ use std::io;
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use super::watch::Announce;
+use super::{FD_CONNECT_BIT, wsa_error_from_io};
 use crate::pthread::WakeQueue;
-use crate::sync_obj::EventObject;
 
 /// One `connect` in flight, shared by its host thread and the socket table.
 #[derive(Debug)]
@@ -26,9 +27,9 @@ pub(super) struct ConnectAttempt {
 #[derive(Debug, Default)]
 struct Progress {
     outcome: Option<io::Result<TcpStream>>,
-    /// The `FD_CONNECT` event, which the attempt's own thread signals: the
-    /// guest may be parked on it with nobody left to call Winsock.
-    event: Option<Arc<EventObject>>,
+    /// Who hears `FD_CONNECT`, from the attempt's own thread: the guest may be
+    /// parked with nobody left to call Winsock.
+    announce: Option<Announce>,
     signaled: bool,
     /// The calls that wait for the attempt among other sockets.
     told: Vec<Arc<WakeQueue>>,
@@ -48,14 +49,14 @@ impl ConnectAttempt {
     /// Run `connect` on a thread of its own.
     pub(super) fn start(
         waiter: Option<u32>,
-        event: Option<Arc<EventObject>>,
+        announce: Option<Announce>,
         connect: impl FnOnce() -> io::Result<TcpStream> + Send + 'static,
     ) -> io::Result<Arc<Self>> {
         let attempt = Arc::new(Self {
             waiter,
             wake: WakeQueue::new(),
             progress: Mutex::new(Progress {
-                event,
+                announce,
                 ..Progress::default()
             }),
         });
@@ -73,9 +74,10 @@ impl ConnectAttempt {
     fn settle(&self, outcome: io::Result<TcpStream>) {
         let told = {
             let mut progress = self.progress();
+            let code = outcome.as_ref().map_or_else(wsa_error_from_io, |_| 0);
             progress.outcome = Some(outcome);
-            if let Some(event) = &progress.event {
-                event.set();
+            if let Some(announce) = &progress.announce {
+                announce.tell(FD_CONNECT_BIT, code);
                 progress.signaled = true;
             }
             std::mem::take(&mut progress.told)
@@ -96,10 +98,10 @@ impl ConnectAttempt {
         }
     }
 
-    /// Replace the event the attempt signals. One that settled before this call
+    /// Replace who the attempt tells. One that settled before this call
     /// is left to whoever takes the outcome.
-    pub(super) fn set_event(&self, event: Option<Arc<EventObject>>) {
-        self.progress().event = event;
+    pub(super) fn set_announce(&self, announce: Option<Announce>) {
+        self.progress().announce = announce;
     }
 
     /// Take the outcome, if the attempt has settled.

@@ -1016,6 +1016,7 @@ pub(super) fn submit(ctx: &mut HandlerContext<'_>, commands: &[Command]) -> Resu
         );
         return Ok(());
     };
+    super::dynamic::copy_out_for(ctx, commands)?;
     let state = ctx.state.d3d11();
     let mut renderer = match state.take_renderer() {
         Some(renderer) => renderer,
@@ -1078,6 +1079,9 @@ fn written_resources(command: &Command, state: &super::state::D3d11State) -> Vec
 /// Bring `resource`'s CPU mirror up to date with what the GPU wrote, waiting for
 /// the GPU to finish. A resource whose mirror is current costs nothing.
 pub(super) fn sync_mirror(ctx: &mut HandlerContext<'_>, resource: u64) {
+    if let Err(error) = super::dynamic::copy_out(ctx, resource, None) {
+        tracing::warn!(target: "wiegui", %error, resource, "D3D11 mapped block unreadable");
+    }
     let state = ctx.state.d3d11();
     if !state
         .resource(resource)

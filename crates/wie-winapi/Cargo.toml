@@ -49,7 +49,9 @@ wie-clr = { path = "../wie-clr" }
 # bounds-check policies on that output are the reason it is naga and not a
 # hand-written text rewriter. Version 30 is the line wgpu used to pull, so it is
 # already in Cargo.lock.
-naga = { version = "30", features = ["wgsl-in", "spv-in", "msl-out"] }
+naga = { version = "30", features = ["glsl-in", "wgsl-in", "spv-in", "msl-out"] }
+# The GLSL preprocessor naga itself uses, for `src/gl/glsl.rs`.
+pp-rs = "0.2.1"
 
 # TLS for `wininet`/`winhttp` (`src/http_client.rs`): rustls with the RustCrypto
 # provider. The provider choice is what keeps the host's no-C-dependency
@@ -67,6 +69,11 @@ rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, feature
     "std",
     "tls12",
 ] }
+# Public keys for `bcrypt` and the CryptoAPI (`src/signature.rs`), the versions
+# `rustls-rustcrypto` already pulls.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+rsa = { version = "0.10", default-features = false }
 # Mozilla's root store, as `TrustAnchor`s. Data only, no build script.
 webpki-roots = "1"
 # PKCS#12 inspection and decryption for `crypt32` (`src/crypt32/pfx.rs`):

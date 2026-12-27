@@ -978,10 +978,9 @@ fn test_get_keyboard_state_projects_mouse_rows_and_keeps_key_rows() {
 }
 
 #[test]
-fn test_get_sys_color_highlight_is_not_bgr_swapped() {
-    // COLOR_HIGHLIGHT (13) and COLOR_ACTIVECAPTION (2) are #0078D7 stored
-    // as 0RGB — the old 0xD77830 was the B/R-swapped value (rendered
-    // orange).
+fn test_get_sys_color_highlight_is_a_colorref() {
+    // COLOR_HIGHLIGHT (13) and COLOR_ACTIVECAPTION (2) are #0078D7, which a
+    // `COLORREF` holds with blue in the high byte.
     for index in [13_u64, 2] {
         let mut engine = test_engine();
         let mut state = default_winapi_state();
@@ -992,7 +991,7 @@ fn test_get_sys_color_highlight_is_not_bgr_swapped() {
                 test_environment(),
                 &mut state
             )),
-            0x0000_78D7
+            0x00D7_7800
         );
     }
 }

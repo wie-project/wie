@@ -18,6 +18,12 @@ pub(crate) enum FastPath {
     /// `ReleaseSRWLockExclusive` of a lock nobody waits for. A word marked with
     /// `SRW_WAITERS_BIT` is released by the host, which wakes the waiter.
     SrwRelease,
+    /// `AcquireSRWLockShared` of a lock that is free or that readers hold.
+    SrwAcquireShared,
+    /// `TryAcquireSRWLockShared`: the same, returning TRUE.
+    SrwTryAcquireShared,
+    /// `ReleaseSRWLockShared` of a lock nobody waits for.
+    SrwReleaseShared,
     /// `EnterCriticalSection` of a free section, or of one this thread holds.
     CsEnter,
     /// `TryEnterCriticalSection`: the same, returning TRUE.

@@ -261,6 +261,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getusernamea",
     "getusernamew",
     "getcurrenthwprofilea",
+    "lookupaccountnamew",
     "lookupaccountsidw",
     "lsaclose",
     "lsafreememory",
@@ -358,6 +359,9 @@ pub(crate) const EXPORTS: &[&str] = &[
     "cryptgetprovparam",
     "cryptsethashparam",
     "cryptsignhashw",
+    "cryptimportkey",
+    "cryptverifysignaturea",
+    "cryptverifysignaturew",
     // Registry calls whose answer is a constant.
     "regdeletekeyexw",
     "regrenamekey",
@@ -500,6 +504,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "gettokeninformation" => handle_get_token_information,
 
+        "lookupaccountnamew" => lsa::handle_lookup_account_name_w,
         "lookupaccountsidw" => handle_lookup_account_sid_w,
 
         "lsaclose" => lsa::handle_close,
@@ -675,6 +680,8 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "cryptsethashparam" => crypt::handle_crypt_set_hash_param,
 
         "cryptsignhashw" => crypt::handle_crypt_sign_hash_w,
+        "cryptimportkey" => crypt::handle_crypt_import_key,
+        "cryptverifysignaturea" | "cryptverifysignaturew" => crypt::handle_crypt_verify_signature,
 
         "regdeletekeyexw" => handle_reg_delete_key_ex_w,
 

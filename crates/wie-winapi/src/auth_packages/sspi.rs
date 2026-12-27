@@ -27,6 +27,7 @@ use crate::{HandlerContext, WinApiHandlerResult};
 
 use super::kerberos::KerberosContext;
 use super::ntlm::{self, AuthenticateMessage, ChallengeMessage, NegotiateMessage, NtlmError};
+use super::schannel;
 
 /// `SEC_E_OK`.
 const SEC_E_OK: u64 = 0;
@@ -238,7 +239,7 @@ fn read_token(ctx: &mut HandlerContext<'_>, desc_va: u64) -> Result<Option<Vec<u
 ///
 /// A descriptor with no `SECBUFFER_TOKEN` entry is a caller bug and reports
 /// `SEC_E_INTERNAL_ERROR`: there is nowhere to put the token.
-fn write_token(ctx: &mut HandlerContext<'_>, desc_va: u64, token: &[u8]) -> Result<u64> {
+pub(super) fn write_token(ctx: &mut HandlerContext<'_>, desc_va: u64, token: &[u8]) -> Result<u64> {
     let (version, count, buffers) = read_desc(ctx, desc_va)?;
     if version != SECBUFFER_VERSION || buffers == 0 {
         return Ok(SEC_E_INTERNAL_ERROR);
@@ -375,12 +376,13 @@ pub(crate) fn handle_acquire_credentials_handle(
         // point is the common one, then fall back to ANSI.
         let wide = crate::kernel32::read_wide_string_from_cpu(&mut *ctx.engine, package_ptr, 64)
             .unwrap_or_default();
+        let ansi = crate::kernel32::read_ansi_string_from_cpu(&mut *ctx.engine, package_ptr, 64)
+            .unwrap_or_default();
+        if schannel::is_package(&wide) || schannel::is_package(&ansi) {
+            return schannel::acquire(ctx);
+        }
         Package::from_name(&wide)
-            .or_else(|| {
-                crate::kernel32::read_ansi_string_from_cpu(&mut *ctx.engine, package_ptr, 64)
-                    .ok()
-                    .and_then(|name| Package::from_name(&name))
-            })
+            .or_else(|| Package::from_name(&ansi))
             .unwrap_or(Package::Negotiate)
     };
 
@@ -410,6 +412,16 @@ fn ntlm_client_step(has_context: bool) -> u32 {
     if has_context { 1 } else { 0 }
 }
 
+/// `InitializeSecurityContextA`: only the name of a TLS server is read as text.
+pub(crate) fn handle_initialize_security_context_a(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    match schannel::initialize(ctx, false)? {
+        Some(done) => Ok(done),
+        None => handle_initialize_security_context(ctx),
+    }
+}
+
 /// `SECURITY_STATUS InitializeSecurityContextW/A(...)` — the client side.
 ///
 /// First call (`phContext == NULL`) emits the package's first token and returns
@@ -422,6 +434,9 @@ fn ntlm_client_step(has_context: bool) -> u32 {
 pub(crate) fn handle_initialize_security_context(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
+    if let Some(done) = schannel::initialize(ctx, true)? {
+        return Ok(done);
+    }
     let ph_credential = arg(&mut *ctx.engine, 0)?;
     let ph_context = arg(&mut *ctx.engine, 1)?;
     let target_name_ptr = arg(&mut *ctx.engine, 2)?;
@@ -777,6 +792,9 @@ pub(crate) fn handle_accept_security_context(
 pub(crate) fn handle_query_context_attributes(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
+    if let Some(done) = schannel::query(ctx)? {
+        return Ok(done);
+    }
     let ph_context = arg(&mut *ctx.engine, 0)?;
     let attribute = u32::try_from(arg(&mut *ctx.engine, 1)?).unwrap_or(u32::MAX);
     let buffer = arg(&mut *ctx.engine, 2)?;

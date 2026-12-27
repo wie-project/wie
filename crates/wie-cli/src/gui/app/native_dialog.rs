@@ -185,6 +185,26 @@ pub(super) fn order_window_front(window: &Arc<Window>) {
     }
 }
 
+/// Keep `window` right above `owner`, moving with it. Hiding a window undoes
+/// this, so it is asked again for each frame.
+#[cfg(target_os = "macos")]
+pub(super) fn attach_to_owner(window: &Arc<Window>, owner: &Arc<Window>) {
+    if let Some(ns_window) = ns_window_of(window)
+        && ns_window.parentWindow().is_none()
+        && let Some(ns_owner) = ns_window_of(owner)
+    {
+        add_child_window(&ns_owner, &ns_window);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code)]
+fn add_child_window(owner: &objc2_app_kit::NSWindow, window: &objc2_app_kit::NSWindow) {
+    // SAFETY: both are live windows of this application, on the main thread, and
+    // `window` has no parent yet; AppKit releases the link when either closes.
+    unsafe { owner.addChildWindow_ordered(window, objc2_app_kit::NSWindowOrderingMode::Above) };
+}
+
 /// Make a window cover its screen between the menu bar and the Dock, at once.
 #[cfg(target_os = "macos")]
 pub(super) fn fill_screen(window: &Arc<Window>) {

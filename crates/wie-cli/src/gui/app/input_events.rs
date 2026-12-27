@@ -94,6 +94,7 @@ impl WieApp {
                 // to destroy exactly that window.
                 if let Some(handle) = self.handle.as_ref()
                     && let Some(rt) = self.windows.get(&window_id)
+                    && handle.window_enabled(rt.hwnd.as_u64())
                 {
                     handle.post_message(rt.hwnd.as_u64(), input::WM_CLOSE, 0, 0);
                 }
@@ -123,6 +124,9 @@ impl WieApp {
                 self.held_keys.retain(|held| *held != vk);
                 if pressed {
                     self.held_keys.push(vk);
+                }
+                if !handle.window_enabled(hwnd) {
+                    return;
                 }
                 let is_alt_key = matches!(
                     event.physical_key,
@@ -232,6 +236,23 @@ impl WieApp {
         // The primary window's guest HWND — the no-hit fallback for mouse
         // routing.
         let primary_hwnd = self.primary_hwnd.map_or(0, |h| h.as_u64());
+
+        // A dialog box disables the window it is modal to. A release still goes
+        // through: the button may have gone down before.
+        if matches!(
+            event,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::DroppedFile(_)
+                | WindowEvent::MouseInput {
+                    state: winit::event::ElementState::Pressed,
+                    ..
+                }
+        ) && event_hwnd.is_some_and(|hwnd| {
+            !handle.window_enabled(hwnd) && handle.capture_target(hwnd, 0, 0).is_none()
+        }) {
+            return;
+        }
 
         match event {
             WindowEvent::DroppedFile(path) => {

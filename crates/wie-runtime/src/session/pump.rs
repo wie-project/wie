@@ -454,16 +454,20 @@ impl<'a> SessionPumpHooks<'a> {
 
         // Full-iteration continuation: while the callback returns non-zero and
         // more items remain, re-enter with the next item instead of completing
-        // the outer API. One-shot callers (EnumWindows, WndProc dispatch, an
+        // the outer API. One-shot callers (WndProc dispatch, an
         // `INIT_ONCE_FN`) are not enumerations and always fall through to
         // completion.
         if let CallbackKind::Enumeration {
             id: enumeration_id, ..
         } = pending.kind
-            && lresult != 0
         {
             let next = core.with_locked(|engine, winapi_state| {
-                wie_winapi::port::advance_enumeration(engine, winapi_state, enumeration_id)
+                wie_winapi::port::continue_enumeration(
+                    engine,
+                    winapi_state,
+                    enumeration_id,
+                    lresult,
+                )
             })?;
             if let Some(next_request) = next {
                 // Re-enter with the next item, preserving the ORIGINAL outer

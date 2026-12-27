@@ -3,6 +3,7 @@
 //! decommit / release helpers and the allocation-span VAD query.
 
 use super::backend::PAGE_SHIFT;
+use super::vad::ERROR_MAPPED_ALIGNMENT;
 use super::{
     Apart, ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
     GUEST_ALLOC_GRANULARITY, GuestMemBackend, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_RELEASE,
@@ -594,15 +595,16 @@ impl super::GuestMemory {
     /// does and what Chromium's ipcz `NodeLinkMemory` needs (a Mojo memory block
     /// is an anonymous pagefile-backed section). See [`SharedPages`].
     ///
-    /// `offset` must be at the 64 KiB allocation granularity (Windows' own rule
-    /// for a view offset), and `len` is rounded up to one so the whole view is
+    /// `at` is the base the caller wants, 0 for any. It and `offset` must be at
+    /// the 64 KiB allocation granularity (Windows' own rule), and `len` is rounded up to one so the whole view is
     /// one guest allocation of the section's pages.
     ///
     /// # Errors
     /// Unsupported `protect`, an unaligned or out-of-section range, no free
-    /// guest VA, or the backend refusing the mapping.
+    /// guest VA or an occupied `at`, or the backend refusing the mapping.
     pub(crate) fn map_shared(
         &mut self,
+        at: u64,
         pages: &std::sync::Arc<super::SharedPages>,
         offset: u64,
         len: usize,
@@ -636,19 +638,14 @@ impl super::GuestMemory {
                 "view runs past the end of the section",
             ));
         }
-        let size_u64 = u64::try_from(mapped_len)
-            .map_err(|_| va_error(ERROR_NOT_ENOUGH_MEMORY, "view size does not fit u64"))?;
-        let base = self
-            .vad
-            .find_free_region(size_u64, &|start_page, end_page| {
-                self.pages.first_run_in(start_page, end_page)
-            })
-            .ok_or_else(|| {
-                va_error(
-                    ERROR_NOT_ENOUGH_MEMORY,
-                    "no free guest VA for a section view",
-                )
-            })?;
+        if !at.is_multiple_of(GUEST_ALLOC_GRANULARITY) {
+            return Err(va_error(
+                ERROR_MAPPED_ALIGNMENT,
+                "view base is not at the allocation granularity",
+            ));
+        }
+        let (base, size_u64) = self.align_reserve_request(at, mapped_len)?;
+        self.ensure_pages_free(base, size_u64)?;
         self.backend
             .map_shared(base, mapped_len, pages, offset_usize)?;
         self.pages

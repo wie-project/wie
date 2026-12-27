@@ -2,7 +2,7 @@
 //!
 //! `~/Library/Caches/WIE/translations` has one file per program, named after its
 //! path, with its translated code; `images` beside it has large program files
-//! laid out as in memory. What is in a file, and why a wrong one does no harm, is
+//! laid out as in memory, and `shaders` the HLSL that Wine's compiler translated. What is in a file, and why a wrong one does no harm, is
 //! the business of [`wie_cpu::vm::keep_translations`] and
 //! [`wie_winapi::port::image_layout`]; this decides where they are and keeps the
 //! directories from growing.
@@ -13,6 +13,8 @@ use std::time::{Duration, SystemTime};
 
 /// Bytes of all the files together. The ones used longest ago go first.
 const MOST_BYTES: u64 = 1 << 30;
+/// The same for compiled shaders, which are a few kilobytes each.
+const MOST_SHADER_BYTES: u64 = 64 << 20;
 /// A temporary file this old belongs to a process that died writing it.
 const ABANDONED: Duration = Duration::from_secs(3600);
 
@@ -31,6 +33,11 @@ pub fn keep(program: &Path) {
     match std::fs::create_dir_all(&dir).and_then(|()| tidy(&dir, "image", None, MOST_BYTES)) {
         Ok(()) => wie_winapi::port::image_layout::keep_in(dir),
         Err(error) => tracing::warn!("no laid-out images in {}: {error}", dir.display()),
+    }
+    let dir = caches.join("WIE").join("shaders");
+    match std::fs::create_dir_all(&dir).and_then(|()| tidy(&dir, "dxbc", None, MOST_SHADER_BYTES)) {
+        Ok(()) => wie_winapi::port::keep_shaders_in(dir),
+        Err(error) => tracing::warn!("no kept shaders in {}: {error}", dir.display()),
     }
     let dir = caches.join("WIE").join("translations");
     let path = dir.join(file_name(program));

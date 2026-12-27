@@ -3,7 +3,7 @@
 use super::menu::{MenuNode, MenuTreeCache, build_menu_tree};
 use std::sync::Arc;
 use wie_winapi::port::Dimension;
-use wie_winapi::port::{Hmenu, Hwnd, WindowFlags};
+use wie_winapi::port::{Hmenu, Hwnd, WS_DISABLED, WindowFlags};
 
 /// Host-side handle to the WinAPI state for cross-thread access.
 ///
@@ -62,6 +62,32 @@ pub struct TextInput {
     pub caret: Option<(i32, i32, i32)>,
 }
 
+/// The windows a quit closes: the visible ones with a frame, without the dialogs
+/// and palettes that follow their owner. While a dialog keeps the others
+/// disabled, the dialog; when nothing takes input, all the same the others.
+fn to_close(windows: &[wie_winapi::port::MirrorWindow]) -> Vec<u64> {
+    let framed = |style| {
+        let frame = wie_winapi::port::FrameStyle::from_guest_style(style);
+        frame.decorated || frame.resizable
+    };
+    let shown = windows
+        .iter()
+        .filter(|w| w.parent == Hwnd::NULL && w.visible && framed(w.style));
+    let pick = |owned: bool, enabled: bool| -> Vec<u64> {
+        let mut found = shown
+            .clone()
+            .filter(|w| w.owned == owned)
+            .collect::<Vec<_>>();
+        found.retain(|w| !enabled || w.style & WS_DISABLED == 0);
+        found.iter().map(|w| w.handle.as_u64()).collect()
+    };
+    [(false, true), (true, true), (false, false)]
+        .into_iter()
+        .map(|(owned, enabled)| pick(owned, enabled))
+        .find(|found| !found.is_empty())
+        .unwrap_or_default()
+}
+
 /// Descend the child hierarchy of `root` with z-order hit-testing: at each
 /// level pick the topmost visible child containing `(rel_x, rel_y)`, then
 /// recurse into it. Coordinates stay child-relative at every step, so the
@@ -80,6 +106,8 @@ fn hit_test_subtree(
         let hit = windows.iter().rev().find(|w| {
             w.parent == current
                 && w.visible
+                // A disabled child leaves the mouse to its parent.
+                && w.style & WS_DISABLED == 0
                 && rel_x >= w.x
                 && rel_y >= w.y
                 && rel_x < w.x.saturating_add(w.width)
@@ -486,6 +514,24 @@ impl GuestHandle {
             .unwrap_or_default()
     }
 
+    /// Whether the user may act on `hwnd`: neither it nor a window it is in is
+    /// disabled, as a dialog box does to the window it is modal to.
+    #[must_use]
+    pub fn window_enabled(&self, hwnd: u64) -> bool {
+        self.present_channel
+            .mirror_windows(|windows| {
+                let mut current = wie_winapi::port::Hwnd::from(hwnd);
+                while let Some(window) = windows.iter().find(|w| w.handle == current) {
+                    if window.style & WS_DISABLED != 0 {
+                        return false;
+                    }
+                    current = window.parent;
+                }
+                true
+            })
+            .unwrap_or(true)
+    }
+
     /// The guest's top-level window-SET revision — bumped by every top-level
     /// create/destroy (see [`wie_winapi::present::PresentState::windows_rev`]).
     ///
@@ -676,22 +722,11 @@ impl GuestHandle {
         })?
     }
 
-    /// The visible windows a quit has to close: not the dialogs and palettes
-    /// that follow their owner, nor menus and tooltips.
+    /// The windows a quit asks to close.
     #[must_use]
     pub fn windows_to_close(&self) -> Vec<u64> {
         self.present_channel
-            .mirror_windows(|windows| {
-                windows
-                    .iter()
-                    .filter(|w| w.parent == Hwnd::NULL && w.visible && !w.owned)
-                    .filter(|w| {
-                        let frame = wie_winapi::port::FrameStyle::from_guest_style(w.style);
-                        frame.decorated || frame.resizable
-                    })
-                    .map(|w| w.handle.as_u64())
-                    .collect()
-            })
+            .mirror_windows(|windows| to_close(windows))
             .unwrap_or_default()
     }
 

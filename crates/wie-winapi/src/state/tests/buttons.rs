@@ -398,7 +398,6 @@ fn test_is_window_recognizes_real_windows() {
         width: 100,
         height: 100,
         visible: true,
-        flags: WindowFlags::ENABLED,
         ..Default::default()
     });
     window_state.windows.push(WindowRecord {
@@ -407,6 +406,7 @@ fn test_is_window_recognizes_real_windows() {
         control_kind: Some(crate::user32::controls::ControlClassKind::Button),
         title: "Child".to_owned(),
         visible: false,
+        style: user32::WS_DISABLED,
         width: 40,
         height: 20,
         ..Default::default()
@@ -470,6 +470,18 @@ fn test_is_window_recognizes_real_windows() {
     ))
     .expect("IsWindowEnabled");
     assert_eq!(is_window_enabled_result.return_value, 1);
+
+    // EnableWindow answers whether the window was disabled, and changes it.
+    for (enable, was_disabled) in [(1, 1), (1, 0), (0, 0), (0, 1)] {
+        write_regs(&mut engine, child, enable, 0, 0, 0);
+        let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
+        let result = user32::handle_enable_window(&mut ctx).expect("EnableWindow");
+        assert_eq!(result.return_value, was_disabled);
+        write_regs(&mut engine, child, 0, 0, 0, 0);
+        let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
+        let result = user32::handle_is_window_enabled(&mut ctx).expect("IsWindowEnabled");
+        assert_eq!(result.return_value, enable);
+    }
 }
 
 #[test]

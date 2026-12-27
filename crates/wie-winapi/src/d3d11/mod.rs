@@ -65,6 +65,7 @@
 mod commands;
 mod context;
 mod device;
+mod dynamic;
 mod encode;
 mod formats;
 mod geometry;
@@ -159,6 +160,16 @@ pub(crate) const CREATE_DEVICE_DEBUG: u32 = 2;
 pub(crate) const CREATE_DEVICE_SINGLETHREADED: u32 = 0x20;
 /// `D3D11_USAGE_DEFAULT`.
 pub(crate) const USAGE_DEFAULT: u32 = 0;
+/// Give a guest heap block back.
+fn free_block(ctx: &mut HandlerContext<'_>, block: u64) {
+    ctx.state
+        .heap_state
+        .heap
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .free_coherent(&mut *ctx.engine, block);
+}
+
 /// `D3D11_MAP_READ`.
 pub(crate) const MAP_READ: u32 = 1;
 /// `DXGI_FORMAT_UNKNOWN`.
@@ -933,6 +944,9 @@ pub(crate) fn dispatch_child_slots(
         // 2: Release
         2 => {
             let refs = ctx.state.d3d11().release(this);
+            for block in ctx.state.d3d11().take_loose_blocks() {
+                free_block(ctx, block);
+            }
             Ok(Some(ctx.finish(u64::from(refs))?))
         }
         // 3: GetDevice(this, ppDevice)

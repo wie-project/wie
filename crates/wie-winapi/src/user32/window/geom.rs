@@ -167,14 +167,20 @@ pub fn handle_get_sys_color(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     let engine = &mut *ctx.engine;
     let color_index = read_arg(engine, ArgReg::Rcx, "GetSysColor")?;
 
-    let return_value = u64::from(sys_color(u32::try_from(color_index).unwrap_or(u32::MAX)));
+    let color = sys_colorref(u32::try_from(color_index).unwrap_or(u32::MAX));
 
-    ctx.finish(return_value)
+    ctx.finish(u64::from(color))
+}
+
+/// What `GetSysColor` returns, here and from the in-guest table.
+#[must_use]
+pub fn sys_colorref(color_index: u32) -> u32 {
+    crate::gdi32::swap_colorref(sys_color(color_index))
 }
 
 /// The classic Windows system-color table, as 0RGB.
 ///
-/// Shared by `GetSysColor` and the WM_ERASEBKGND class-brush fill (a
+/// Shared by [`sys_colorref`] and the WM_ERASEBKGND class-brush fill (a
 /// `WNDCLASS.hbrBackground` of `COLOR_x + 1` resolves through the same table).
 #[must_use]
 pub(crate) fn sys_color(color_index: u32) -> u32 {

@@ -172,6 +172,15 @@ static CLASSIFY_TABLE: &[(&str, &str, StubKindBuilder)] = &[
     ("KERNEL32.dll", "ReleaseSRWLockExclusive", |_| {
         or_host(FastPath::SrwRelease)
     }),
+    ("KERNEL32.dll", "AcquireSRWLockShared", |_| {
+        or_host(FastPath::SrwAcquireShared)
+    }),
+    ("KERNEL32.dll", "TryAcquireSRWLockShared", |_| {
+        or_host(FastPath::SrwTryAcquireShared)
+    }),
+    ("KERNEL32.dll", "ReleaseSRWLockShared", |_| {
+        or_host(FastPath::SrwReleaseShared)
+    }),
     (NT_LIBRARY, "FlsGetValue", |_| GuestStubKind::FlsGetValue {
         max_slots: GUEST_FLS_SLOT_COUNT,
     }),

@@ -632,6 +632,7 @@ pub(crate) fn try_map_section_view(
     mapping_handle: u64,
     offset: u64,
     num_bytes: u64,
+    base: u64,
 ) -> Result<Option<u64>> {
     let Some(section) = state.kernel.sync.section(mapping_handle) else {
         return Ok(None);
@@ -656,9 +657,20 @@ pub(crate) fn try_map_section_view(
     }
     // The section's own pages, borrowed for the life of the view: no copy, so a
     // store either side makes is visible to the other while both are mapped.
-    let base = engine
-        .map_shared(section.pages(), offset, view_len_usize, PAGE_READWRITE)
-        .map_err(|e| anyhow::anyhow!("MapViewOfFile section view failed: {e}"))?;
+    let base = match engine.map_shared(
+        base,
+        section.pages(),
+        offset,
+        view_len_usize,
+        PAGE_READWRITE,
+    ) {
+        Ok(base) => base,
+        Err(error) => {
+            tracing::debug!(base, view_len, offset, %error, "MapViewOfFile section view");
+            state.process.last_error = crate::kernel32::memory::memory_error(&error);
+            return Ok(Some(0));
+        }
+    };
     state.process.last_error = 0;
     tracing::debug!(
         base,

@@ -1193,20 +1193,34 @@ fn is_cmd_cls(module: &str, args: &[String]) -> bool {
             if flag.eq_ignore_ascii_case("/c") && command.eq_ignore_ascii_case("cls"))
 }
 
+/// Whether this spawn is the program that opens addresses on the host.
+fn is_address_opener(module: &str) -> bool {
+    let base = module.rsplit(['\\', '/']).next().unwrap_or(module);
+    base.eq_ignore_ascii_case(crate::registry::ADDRESS_OPENER)
+}
+
 /// Clear the screen and hand back an already-finished child process.
 fn finish_cmd_cls(
     ctx: &mut HandlerContext<'_>,
     process_information_va: u64,
 ) -> Result<WinApiHandlerResult> {
-    /// Outside the range real child pids are drawn from.
-    const CLS_PID: u32 = 0xFFFF_FFF0;
     // Held until the next frame boundary, so the clear and the frame drawn
     // after it reach the terminal in one write and the cursor never shows
     // between them.
     ctx.state.flush_console();
     crate::console::api::emit_text_from_bytes(&mut *ctx.state, b"\x1b[H\x1b[2J");
-    let (process, process_object) = ctx.state.kernel.sync.register_process(CLS_PID);
-    let (thread, thread_object) = ctx.state.kernel.sync.register_detached_thread(CLS_PID);
+    finish_host_process(ctx, process_information_va)
+}
+
+/// Hand back the already-finished process of a program WIE stands in for.
+fn finish_host_process(
+    ctx: &mut HandlerContext<'_>,
+    process_information_va: u64,
+) -> Result<WinApiHandlerResult> {
+    /// Outside the range real child pids are drawn from.
+    const HOST_PID: u32 = 0xFFFF_FFF0;
+    let (process, process_object) = ctx.state.kernel.sync.register_process(HOST_PID);
+    let (thread, thread_object) = ctx.state.kernel.sync.register_detached_thread(HOST_PID);
     process_object.finish(0);
     thread_object.finish(0);
     write_process_information(
@@ -1214,8 +1228,8 @@ fn finish_cmd_cls(
         process_information_va,
         process,
         thread,
-        CLS_PID,
-        CLS_PID,
+        HOST_PID,
+        HOST_PID,
     )?;
     ctx.state.process.last_error = 0;
     ctx.finish(1)
@@ -1319,6 +1333,16 @@ pub(crate) fn create_process(
 
     if is_cmd_cls(&app_guest_path, &tokens) {
         return finish_cmd_cls(ctx, process_information_va);
+    }
+    if is_address_opener(&app_guest_path) {
+        let opened = tokens
+            .last()
+            .is_some_and(|address| crate::mapi32::open_address(address));
+        if opened {
+            return finish_host_process(ctx, process_information_va);
+        }
+        state.process.last_error = ERROR_FILE_NOT_FOUND;
+        return ctx.finish(0);
     }
 
     let qualified = if app_name_va == 0 {

@@ -155,7 +155,7 @@ pub fn default_dib_color_table(bit_count: u16) -> Vec<u32> {
 pub struct BrushRecord {
     /// Fake HBRUSH handle.
     pub handle: Hbrush,
-    /// 0RGB color (COLORREF-compatible).
+    /// 0RGB color.
     pub color: u32,
 }
 
@@ -164,7 +164,7 @@ pub struct BrushRecord {
 pub struct PenRecord {
     /// Fake HPEN handle.
     pub handle: Hpen,
-    /// 0RGB color (COLORREF-compatible).
+    /// 0RGB color.
     pub color: u32,
 }
 
@@ -684,6 +684,13 @@ pub fn brush_color(state: &mut WinApiState, brush_handle: Hbrush) -> Option<u32>
             .find_brush(brush_handle)
             .map(|brush| brush.color),
     }
+}
+
+/// A guest `COLORREF` (`0x00BBGGRR`) as 0RGB, or the reverse. WIE keeps every
+/// GDI color as 0RGB, the order of a surface and of a 32-bit DIB.
+#[must_use]
+pub(crate) const fn swap_colorref(color: u32) -> u32 {
+    color.swap_bytes() >> 8
 }
 
 /// Resolve a pen handle to its 0RGB color.

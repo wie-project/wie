@@ -690,6 +690,7 @@ fn translated(
         bytecode,
         &TranslateOptions::default(),
     )?);
+    crate::gpu::libraries::prepare(&program.msl_source);
     PROGRAMS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -766,7 +767,8 @@ pub(super) fn decode_module(bytecode: &[u8]) -> Option<crate::gpu::shader::ir::S
 }
 
 /// `CreateBlendState` / `CreateDepthStencilState` / `CreateRasterizerState` /
-/// `CreateSamplerState`.
+/// `CreateSamplerState`, and the first and third as Direct3D 11.1 has them.
+// shortcut: the 11.1 objects have no `GetDesc1`, add it when a program calls it
 pub(super) fn create_state(
     ctx: &mut HandlerContext<'_>,
     slot: u8,
@@ -787,6 +789,15 @@ pub(super) fn create_state(
                 description_bytes(&words),
             )
         }
+        45 => {
+            let Some(words) = base_blend_desc(&read_words::<82>(ctx, description)?) else {
+                return ctx.finish(E_INVALIDARG);
+            };
+            (
+                StateDesc::Blend(blend_desc(&words)),
+                description_bytes(&words),
+            )
+        }
         21 => {
             let words = read_words::<13>(ctx, description)?;
             (
@@ -794,7 +805,8 @@ pub(super) fn create_state(
                 description_bytes(&words),
             )
         }
-        22 => {
+        // `D3D11_RASTERIZER_DESC1` only adds `ForcedSampleCount` at the end.
+        22 | 46 => {
             let words = read_words::<10>(ctx, description)?;
             let [
                 fill_mode,
@@ -855,9 +867,9 @@ pub(super) fn create_state(
         }
     };
     let iface = match slot {
-        20 => IFACE_BLEND_STATE,
+        20 | 45 => IFACE_BLEND_STATE,
         21 => IFACE_DEPTH_STENCIL_STATE,
-        22 => IFACE_RASTERIZER_STATE,
+        22 | 46 => IFACE_RASTERIZER_STATE,
         _ => IFACE_SAMPLER_STATE,
     };
     let Some(object) = alloc_object(ctx, iface)? else {
@@ -867,6 +879,24 @@ pub(super) fn create_state(
     state.insert_state(object, desc);
     state.describe(object, described);
     finish_create(ctx, object, out)
+}
+
+/// A `D3D11_BLEND_DESC1` without the logic operation of its targets. `None` if
+/// one is asked for: `OutputMergerLogicOp` says there are none.
+fn base_blend_desc(words: &[u32; 82]) -> Option<[u32; 66]> {
+    let [alpha_to_coverage, independent, entries @ ..] = words;
+    let mut base = [0; 66];
+    let [base_alpha, base_independent, targets @ ..] = &mut base;
+    (*base_alpha, *base_independent) = (*alpha_to_coverage, *independent);
+    let entries = entries.as_chunks::<10>().0;
+    for (target, entry) in targets.as_chunks_mut::<8>().0.iter_mut().zip(entries) {
+        let [enable, logic, src, dst, op, src_a, dst_a, op_a, _, mask] = *entry;
+        if logic != 0 {
+            return None;
+        }
+        *target = [enable, src, dst, op, src_a, dst_a, op_a, mask];
+    }
+    Some(base)
 }
 
 /// Decode a `D3D11_BLEND_DESC`: two flags, then eight 8-field targets.

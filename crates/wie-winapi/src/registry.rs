@@ -81,6 +81,7 @@ impl RegistryState {
         // because a session with no bottle root still has to answer it.
         seed_virtual_edge_webview2(&mut self.virtual_values);
         seed_virtual_com_classes(&mut self.virtual_values);
+        seed_virtual_address_openers(&mut self.virtual_values);
         let Some(root) = root else { return };
         let path = hive_file_path(root);
         match std::fs::read(&path) {
@@ -569,6 +570,7 @@ const SEEDED_COM_CLASSES: &[(&str, &str, &str)] = &[
         "msctf.dll",
         "Apartment",
     ),
+    (OLE_PROXIES, "ole32.dll", "Both"),
     // CLSID_FileOpenDialog -> WIE host builtin (crate::comdlg32)
     (
         "{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}",
@@ -589,6 +591,36 @@ const SEEDED_COM_CLASSES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// What opens the web and mail addresses of a guest: `CreateProcess` answers
+/// for it, see [`ADDRESS_OPENER`].
+fn seed_virtual_address_openers(values: &mut HashMap<String, Vec<RegistryValue>>) {
+    let command = format!(r#""C:\Windows\System32\{ADDRESS_OPENER}" "%1""#);
+    // shortcut: `HKCR` is a tree of its own here, make it the view of the two
+    // `Software\Classes` keys when a program writes one and reads the other.
+    for root in ["HKCR", r"HKLM\Software\Classes"] {
+        for scheme in ["http", "https", "mailto"] {
+            let class = format!(r"{root}\{scheme}");
+            let opener = format!(r"{class}\shell\open\command");
+            values.entry(class).or_default().extend([
+                reg_sz("", &format!("URL:{scheme}")),
+                reg_sz("URL Protocol", ""),
+            ]);
+            values.entry(opener).or_default().push(reg_sz("", &command));
+        }
+    }
+}
+
+/// The program that stands for the host's browser and mail client. There is no
+/// such file: starting it opens its argument on the host.
+pub(crate) const ADDRESS_OPENER: &str = "wie-open.exe";
+
+/// The class in `ole32.dll` that makes the proxies of OLE's own interfaces.
+const OLE_PROXIES: &str = "{00000320-0000-0000-C000-000000000046}";
+
+/// The interfaces it is looked up for: `IDropTarget`, which `RegisterDragDrop`
+/// marshals.
+const OLE_PROXIED_INTERFACES: &[&str] = &["{00000122-0000-0000-C000-000000000046}"];
+
 /// Seed the `InprocServer32` keys of [`SEEDED_COM_CLASSES`], virtually: they
 /// describe this WIE build's servers, not the bottle.
 fn seed_virtual_com_classes(values: &mut HashMap<String, Vec<RegistryValue>>) {
@@ -600,6 +632,10 @@ fn seed_virtual_com_classes(values: &mut HashMap<String, Vec<RegistryValue>>) {
             .or_default();
         entry.push(reg_sz("", server));
         entry.push(reg_sz("ThreadingModel", threading_model));
+    }
+    for iid in OLE_PROXIED_INTERFACES {
+        let key = format!(r"HKLM\Software\Classes\Interface\{iid}\ProxyStubClsid32");
+        values.entry(key).or_default().push(reg_sz("", OLE_PROXIES));
     }
 }
 

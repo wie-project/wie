@@ -8,10 +8,16 @@
 //! that indexes textures, say): when the marked source is refused, the call
 //! runs again on the source the guest gave, so an error it reads is about its
 //! own text.
+//!
+//! What came out is kept for the next run ([`super::kept`]). Only Wine's blob
+//! knows where its bytes are, so its own `GetBufferPointer` is called for them.
 
 use anyhow::{Context as _, Result};
 
-use super::{alloc_guest, free_guest, read_guest_blob};
+use super::{
+    MAX_ANSI_CHARS, alloc_guest, blob_out, free_guest, kept, read_ansi_opt, read_defines,
+    read_guest_blob,
+};
 use crate::guest_memory::{read_u64, write_bytes, write_u64};
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
@@ -27,7 +33,23 @@ const AVOID_FLOW_CONTROL: u64 = 0x200;
 /// `D3DCompile2` takes the most arguments.
 const MAX_ARGS: usize = 14;
 
-/// A compile that runs on a marked copy of its source.
+/// Bumped when the same call would lead to another shader.
+const KEPT_FORMAT: &[u8] = b"1";
+/// Byte offset of `GetBufferPointer` in `ID3DBlob`'s table.
+const GET_BUFFER_POINTER: u64 = 3 * 8;
+
+/// What a call that returns to [`RETURN_POINT`] was doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Compiling the marked source.
+    Marked,
+    /// Compiling the caller's own source.
+    Unmarked,
+    /// Asking the blob for its bytes.
+    Reading,
+}
+
+/// A compile that comes back here before it returns to its caller.
 #[derive(Debug)]
 pub(super) struct MarkedCompile {
     /// Stack pointer at the call; one thread's stack holds one call there.
@@ -36,7 +58,11 @@ pub(super) struct MarkedCompile {
     export: &'static str,
     /// The call's arguments: the callee may reuse their stack slots.
     args: [u64; MAX_ARGS],
+    /// The guest copy of the marked source, or 0.
     source: u64,
+    stage: Stage,
+    /// What to keep the result as.
+    name: Option<String>,
 }
 
 pub(crate) fn is_host_export(library: &str, name: &str) -> bool {
@@ -56,31 +82,112 @@ pub(super) fn compile(
     ctx: &mut HandlerContext<'_>,
     export: &'static str,
 ) -> Result<WinApiHandlerResult> {
-    let flags = arg(&mut *ctx.engine, 7)?;
-    if flags & AVOID_FLOW_CONTROL == 0 && is_wine_build(ctx) {
+    if is_wine_build(ctx) {
         let (data, size) = (ctx.engine.read_rcx()?, ctx.engine.read_rdx()?);
-        if let Some(marked) =
-            read_guest_blob(ctx, data, size)?.and_then(|source| mark_loops(&source))
-        {
-            begin(ctx, export, &marked)?;
+        let source = read_guest_blob(ctx, data, size)?.unwrap_or_default();
+        let name = name_of(ctx, export, &source)?;
+        if let Some(shader) = name.as_deref().and_then(kept::find) {
+            let (code, errors) = outputs(export);
+            let (code, errors) = (arg(&mut *ctx.engine, code)?, arg(&mut *ctx.engine, errors)?);
+            if errors != 0 {
+                write_u64(&mut *ctx.engine, errors, 0)?;
+            }
+            return blob_out(ctx, code, &shader);
+        }
+        let flags = arg(&mut *ctx.engine, 7)?;
+        let renamed = rename_distances(&source);
+        let marked = if flags & AVOID_FLOW_CONTROL == 0 {
+            mark_loops(renamed.as_deref().unwrap_or(&source))
+        } else {
+            None
+        }
+        .or(renamed);
+        if name.is_some() || marked.is_some() {
+            begin(ctx, export, marked.as_deref(), name)?;
         }
     }
     crate::host_exports::fall_through(ctx, LIBRARY, export)
 }
 
-/// Point the call at `marked` and its return at [`finish`]. Leaves the call as
-/// it is when the heap or the return point is missing.
-fn begin(ctx: &mut HandlerContext<'_>, export: &'static str, marked: &[u8]) -> Result<()> {
+/// Where `ppCode` and `ppErrorMsgs` are among the arguments of `export`.
+fn outputs(export: &str) -> (usize, usize) {
+    if export == "D3DCompile" {
+        (9, 10)
+    } else {
+        (12, 13)
+    }
+}
+
+/// The name this call's result is kept under, or `None` when the result depends
+/// on more than its arguments, or on one too long to read.
+fn name_of(ctx: &mut HandlerContext<'_>, export: &str, source: &[u8]) -> Result<Option<String>> {
+    let has = |word: &[u8]| source.windows(word.len()).any(|window| window == word);
+    if !kept::is_on() || source.is_empty() || has(b"include") {
+        return Ok(None);
+    }
+    if arg(&mut *ctx.engine, outputs(export).0)? == 0 {
+        return Ok(None);
+    }
+    let mut numbers = vec![
+        arg(&mut *ctx.engine, 7)? & 0xFFFF_FFFF,
+        arg(&mut *ctx.engine, 8)? & 0xFFFF_FFFF,
+    ];
+    if export == "D3DCompile2" {
+        // Secondary data: a pointer nobody passes.
+        if arg(&mut *ctx.engine, 10)? != 0 {
+            return Ok(None);
+        }
+        numbers.push(arg(&mut *ctx.engine, 9)? & 0xFFFF_FFFF);
+    }
+    let defines = arg(&mut *ctx.engine, 3)?;
+    let defines = read_defines(ctx, defines)?;
+    let mut texts: Vec<String> = Vec::new();
+    for index in [2, 5, 6] {
+        let address = arg(&mut *ctx.engine, index)?;
+        texts.push(read_ansi_opt(ctx, address)?.unwrap_or_default());
+    }
+    texts.extend(
+        defines
+            .iter()
+            .flat_map(|(name, value)| [name, value])
+            .cloned(),
+    );
+    // `read_defines` stops at 64, and a string at its limit was cut.
+    if defines.len() >= 64 || texts.iter().any(|text| text.len() >= MAX_ANSI_CHARS) {
+        return Ok(None);
+    }
+    let compiler = crate::vfs::managed_guest_dll(LIBRARY).map_or("", |dll| dll.sha256);
+    let numbers: Vec<u8> = numbers
+        .iter()
+        .flat_map(|number| number.to_le_bytes())
+        .collect();
+    let parts = [KEPT_FORMAT, compiler.as_bytes(), numbers.as_slice(), source];
+    Ok(Some(kept::name_of(
+        parts.into_iter().chain(texts.iter().map(String::as_bytes)),
+    )))
+}
+
+/// Point the call at `marked`, if given, and its return at [`finish`]. Leaves
+/// the call as it is when the heap or the return point is missing.
+fn begin(
+    ctx: &mut HandlerContext<'_>,
+    export: &'static str,
+    marked: Option<&[u8]>,
+    name: Option<String>,
+) -> Result<()> {
     let Some(mut resolver) = ctx.state.module_state.import_resolver.clone() else {
         return Ok(());
     };
     let return_point = resolver.resolve(LIBRARY, RETURN_POINT, 0)?;
-    let size = u64::try_from(marked.len()).context("shader source size")?;
-    let source = alloc_guest(ctx, size);
-    if source == 0 {
-        return Ok(());
+    let size = u64::try_from(marked.map_or(0, <[u8]>::len)).context("shader source size")?;
+    let mut source = 0;
+    if let Some(marked) = marked {
+        source = alloc_guest(ctx, size);
+        if source == 0 {
+            return Ok(());
+        }
+        write_bytes(&mut *ctx.engine, source, marked)?;
     }
-    write_bytes(&mut *ctx.engine, source, marked)?;
     let rsp = ctx.engine.read_rsp()?;
     let mut args = [0; MAX_ARGS];
     for (index, value) in args.iter_mut().enumerate() {
@@ -88,8 +195,10 @@ fn begin(ctx: &mut HandlerContext<'_>, export: &'static str, marked: &[u8]) -> R
     }
     let return_address = read_u64(&mut *ctx.engine, rsp)?;
     write_u64(&mut *ctx.engine, rsp, return_point)?;
-    ctx.engine.write_rcx(source)?;
-    ctx.engine.write_rdx(size)?;
+    if source != 0 {
+        ctx.engine.write_rcx(source)?;
+        ctx.engine.write_rdx(size)?;
+    }
     let running = &mut ctx.state.d3dcompiler().marked;
     // A call that never came back (its thread died) left the slot behind.
     running.retain(|call| call.rsp != rsp);
@@ -99,12 +208,18 @@ fn begin(ctx: &mut HandlerContext<'_>, export: &'static str, marked: &[u8]) -> R
         export,
         args,
         source,
+        stage: if source == 0 {
+            Stage::Unmarked
+        } else {
+            Stage::Marked
+        },
+        name,
     });
     Ok(())
 }
 
-/// A marked compile came back: return to its caller, or run it again on the
-/// caller's own source when the marked one was refused.
+/// A compile came back: keep what came out and return to its caller, or run it
+/// again on the caller's own source when the marked one was refused.
 pub(super) fn finish(
     ctx: &mut HandlerContext<'_>,
     name: &str,
@@ -120,20 +235,92 @@ pub(super) fn finish(
         .iter()
         .position(|call| call.rsp == rsp)
         .context("a shader compile returned that never started")?;
-    let call = running.swap_remove(index);
-    let _freed = free_guest(ctx, call.source);
-
-    if result & 0x8000_0000 == 0 {
-        ctx.engine.write_rip(call.return_address)?;
-        return Ok(Some(WinApiHandlerResult {
-            return_address: call.return_address,
-            return_value: result,
-        }));
+    let mut call = running.swap_remove(index);
+    if call.source != 0 {
+        let _freed = free_guest(ctx, call.source);
+        call.source = 0;
     }
+    if call.stage == Stage::Reading {
+        if let Some(name) = &call.name {
+            keep(ctx, name, result)?;
+        }
+        return leave(ctx, &call, 0).map(Some);
+    }
+    let refused = result & 0x8000_0000 != 0;
+    if refused && call.stage == Stage::Marked {
+        return run_unmarked(ctx, call, rsp).map(Some);
+    }
+    if refused || result != 0 || call.name.is_none() {
+        return leave(ctx, &call, result).map(Some);
+    }
+
+    let code = call.args.get(outputs(call.export).0).copied();
+    let blob = read_u64(&mut *ctx.engine, code.context("no output argument")?)?;
+    let table = read_u64(&mut *ctx.engine, blob)?;
+    let method = read_u64(&mut *ctx.engine, table.wrapping_add(GET_BUFFER_POINTER))?;
+    call_back(ctx, rsp)?;
+    ctx.engine.write_rcx(blob)?;
+    ctx.engine.write_rip(method)?;
+    call.stage = Stage::Reading;
+    ctx.state.d3dcompiler().marked.push(call);
+    Ok(Some(WinApiHandlerResult {
+        return_address: method,
+        return_value: result,
+    }))
+}
+
+/// Return `result` to the caller of `call`.
+fn leave(
+    ctx: &mut HandlerContext<'_>,
+    call: &MarkedCompile,
+    result: u64,
+) -> Result<WinApiHandlerResult> {
+    ctx.engine.write_rax(result)?;
+    ctx.engine.write_rip(call.return_address)?;
+    Ok(WinApiHandlerResult {
+        return_address: call.return_address,
+        return_value: result,
+    })
+}
+
+/// Set the stack up for another call that returns to [`finish`].
+fn call_back(ctx: &mut HandlerContext<'_>, rsp: u64) -> Result<()> {
+    let mut resolver = ctx
+        .state
+        .module_state
+        .import_resolver
+        .clone()
+        .context("no import resolver")?;
+    let return_point = resolver.resolve(LIBRARY, RETURN_POINT, 0)?;
+    ctx.engine.write_rsp(rsp)?;
+    write_u64(&mut *ctx.engine, rsp, return_point)
+}
+
+/// Keep the shader at `address` as `name`.
+fn keep(ctx: &mut HandlerContext<'_>, name: &str, address: u64) -> Result<()> {
+    let mut header = [0; kept::HEADER_BYTES];
+    if ctx.engine.mem_read(address, &mut header).is_err() {
+        return Ok(());
+    }
+    let Some(size) = kept::size_of(&header) else {
+        return Ok(());
+    };
+    let size = u64::try_from(size).context("shader size")?;
+    if let Some(shader) = read_guest_blob(ctx, address, size)? {
+        kept::keep(name, &shader);
+    }
+    Ok(())
+}
+
+/// Start the refused `call` over on the source the guest gave.
+fn run_unmarked(
+    ctx: &mut HandlerContext<'_>,
+    mut call: MarkedCompile,
+    rsp: u64,
+) -> Result<WinApiHandlerResult> {
     // shortcut: the refused run's error blob is not released; free it if a
     // guest ever compiles refused loops by the thousand.
-    ctx.engine.write_rsp(rsp)?;
-    write_u64(&mut *ctx.engine, rsp, call.return_address)?;
+    call_back(ctx, rsp)?;
     let [rcx, rdx, r8, r9, on_stack @ ..] = call.args;
     ctx.engine.write_rcx(rcx)?;
     ctx.engine.write_rdx(rdx)?;
@@ -149,7 +336,10 @@ pub(super) fn finish(
     {
         write_u64(&mut *ctx.engine, slot, value)?;
     }
-    crate::host_exports::fall_through(ctx, LIBRARY, call.export).map(Some)
+    let export = call.export;
+    call.stage = Stage::Unmarked;
+    ctx.state.d3dcompiler().marked.push(call);
+    crate::host_exports::fall_through(ctx, LIBRARY, export)
 }
 
 /// Whether the loaded module is Wine's. Many programs ship Microsoft's.
@@ -162,6 +352,24 @@ fn is_wine_build(ctx: &mut HandlerContext<'_>) -> bool {
         .mem_read(module.image_base.wrapping_add(0x40), &mut signature)
         .is_ok()
         && signature == *WINE_SIGNATURE
+}
+
+/// `source` with `SV_ClipDistance` and `SV_CullDistance` as plain semantics, or
+/// `None` when it has neither. Wine's compiler refuses both names; the shader
+/// translation knows them by the new one ([`crate::gpu::shader::is_clip_distance`]).
+fn rename_distances(source: &[u8]) -> Option<Vec<u8>> {
+    let mut renamed = None;
+    for (at, word) in source.windows(b"SV_ClipDistance".len()).enumerate() {
+        if word.eq_ignore_ascii_case(b"SV_ClipDistance")
+            || word.eq_ignore_ascii_case(b"SV_CullDistance")
+        {
+            let text = renamed.get_or_insert_with(|| source.to_vec());
+            if let Some(prefix) = text.get_mut(at..at + 2) {
+                prefix.copy_from_slice(b"WI");
+            }
+        }
+    }
+    renamed
 }
 
 /// `source` with `[loop]` before each loop that starts a statement and carries
@@ -232,7 +440,17 @@ fn mark_loops(source: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::mark_loops;
+    use super::{mark_loops, rename_distances};
+
+    #[test]
+    fn the_distance_semantics_get_a_name_wine_accepts() {
+        let source =
+            b"float2 c : SV_ClipDistance; float d : sv_culldistance1; float4 p : SV_Position;";
+        let expected =
+            b"float2 c : WI_ClipDistance; float d : WI_culldistance1; float4 p : SV_Position;";
+        assert_eq!(rename_distances(source).as_deref(), Some(&expected[..]));
+        assert_eq!(rename_distances(b"float4 p : SV_Position;"), None);
+    }
 
     fn marked(source: &str) -> Option<String> {
         mark_loops(source.as_bytes()).map(|text| String::from_utf8(text).expect("text"))

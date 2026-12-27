@@ -551,7 +551,8 @@ impl VmCpu {
                 size = operand_size(&bytes, guest).unwrap_or(size);
             }
         }
-        tracing::error!(
+        // Not an error yet: the program may expect it and handle it.
+        tracing::debug!(
             syndrome = format_args!("{syndrome:#x}"),
             // `EC`: 0x24/0x25 is a data abort from a lower EL.
             ec = format_args!("{:#x}", syndrome >> 26),
@@ -1974,6 +1975,7 @@ impl CpuEngine for VmCpu {
 
     fn map_shared(
         &mut self,
+        at: u64,
         pages: &Arc<crate::SharedPages>,
         offset: u64,
         len: usize,
@@ -1981,7 +1983,7 @@ impl CpuEngine for VmCpu {
     ) -> Result<u64, CpuError> {
         let base = {
             let mem = Arc::clone(&self.mem);
-            lock_wr(&mem).map_shared(pages, offset, len, protect)?
+            lock_wr(&mem).map_shared(at, pages, offset, len, protect)?
         };
         // Nothing is attached in stage 1 yet: the first guest touch of a view
         // faults, and the mirror attaches the arena's own host pages — the same

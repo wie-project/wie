@@ -53,10 +53,9 @@ pub const DEFAULT_PIPE_CAPACITY: usize = 4096;
 /// allocate on a bogus size hint.
 const MAX_PIPE_CAPACITY: usize = 0x10_0000;
 
-/// Largest named section this host will back. A section is a real host
-/// allocation (`Vec<u8>`), so a guest asking for more gets
-/// `ERROR_NOT_ENOUGH_MEMORY` rather than an allocation attempt.
-pub const MAX_SECTION_BYTES: u64 = 0x1000_0000;
+/// Largest section this host will back; a guest asking for more gets
+/// `ERROR_NOT_ENOUGH_MEMORY`. Only the pages it touches cost memory.
+pub const MAX_SECTION_BYTES: u64 = 0x1_0000_0000;
 
 /// Lock the process-wide IPC registry, recovering a poisoned guard.
 ///

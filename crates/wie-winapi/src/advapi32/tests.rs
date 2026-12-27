@@ -2762,3 +2762,46 @@ fn rtl_gen_random_never_repeats_itself() {
     };
     assert_ne!(draw(), draw());
 }
+
+/// `LookupAccountNameW` asked twice: for the sizes, then for the user's SID.
+#[test]
+fn test_lookup_account_name_w_finds_the_user_alone() {
+    const NAME: u64 = 0x3000;
+    const SID: u64 = 0x3200;
+    const SID_SIZE: u64 = 0x3300;
+    const DOMAIN: u64 = 0x3400;
+    const DOMAIN_SIZE: u64 = 0x3500;
+    const USE: u64 = 0x3508;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let mut ask = |name: &str| {
+        let units: Vec<u8> = format!("{name}\0")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        engine.mem_write(NAME, &units).expect("name");
+        write_regs(&mut engine, 0, NAME, SID, SID_SIZE);
+        let rsp = engine.read_rsp().expect("rsp");
+        for (slot, value) in (0u64..).zip([DOMAIN, DOMAIN_SIZE, USE]) {
+            engine
+                .mem_write(rsp + 0x28 + slot * 8, &value.to_le_bytes())
+                .expect("stack argument");
+        }
+        let result = lsa::handle_lookup_account_name_w(&mut HandlerContext::new(
+            &mut engine,
+            test_env(),
+            &mut state,
+        ))
+        .expect("LookupAccountNameW handler")
+        .return_value;
+        let sid = read_bytes_at(&mut engine, SID, 12);
+        (result, state.process.last_error, sid)
+    };
+    let user = crate::state::GUEST_USER_NAME;
+    let (result, error, _) = ask(user);
+    assert_eq!((result, error), (0, 122), "the sizes come first");
+    let (result, _, sid) = ask(&format!(".\\{user}"));
+    assert_eq!((result, sid), (1, lsa::USER_SID.to_vec()));
+    let (result, error, _) = ask("nobody");
+    assert_eq!((result, error), (0, 1332));
+}

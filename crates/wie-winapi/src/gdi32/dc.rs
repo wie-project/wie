@@ -17,7 +17,7 @@ use crate::win64_args::{ArgReg, arg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 use super::finish_after_discarding;
-use super::state::{DcKind, GdiObject, StockSelectKind, stock_select_kind};
+use super::state::{DcKind, GdiObject, StockSelectKind, stock_select_kind, swap_colorref};
 
 /// `SIMPLEREGION` (wingdi.h) — what every clip operation that reports a region
 /// kind answers: WIE keeps no clip region, so a DC's clip is exactly the
@@ -377,7 +377,7 @@ pub fn handle_ext_create_pen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         read_u32(engine, log_brush_va.saturating_add(4))
             .context("failed to read the ExtCreatePen LOGBRUSH color")?
     };
-    let handle = state.gdi_state().alloc_pen(color);
+    let handle = state.gdi_state().alloc_pen(swap_colorref(color));
     tracing::debug!(handle = handle.as_u64(), color, "ExtCreatePen");
     ctx.finish(handle.as_u64())
 }

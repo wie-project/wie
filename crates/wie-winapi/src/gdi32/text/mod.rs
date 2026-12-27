@@ -538,6 +538,34 @@ pub fn handle_text_out_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     handle_text_out_impl(ctx, "TextOutW", true)
 }
 
+/// Fill part of the bitmap selected into a memory DC; `false` for a DC that
+/// draws somewhere else.
+pub(super) fn fill_bitmap(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    hdc: u64,
+    rect: IRect,
+    color: u32,
+) -> Result<bool> {
+    let Some(ResolvedTextTarget {
+        target: mut target @ TextTarget::Dib { .. },
+        ..
+    }) = resolve_text_target(state, hdc)
+    else {
+        return Ok(false);
+    };
+    fill_rect(
+        engine,
+        &mut target,
+        rect.left,
+        rect.top,
+        rect.width(),
+        rect.height(),
+        color,
+    )?;
+    Ok(true)
+}
+
 /// Handles `GDI32.dll!ExtTextOutW`.
 ///
 /// Supports `ETO_OPAQUE` (pre-fill the option rect with the background color)

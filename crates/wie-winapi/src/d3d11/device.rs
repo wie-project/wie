@@ -630,12 +630,8 @@ pub(crate) fn dispatch_device(
         42 => ctx.finish(0),
         // ── ID3D11Device1 (d3d11_1.h) ───────────────────────────────────
         //
-        // The seven methods `…Device1` appends. The three whose parameter
-        // structs differ from the base interface (`CreateBlendState1`'s
-        // `D3D11_BLEND_DESC1`, `CreateRasterizerState1`'s
-        // `D3D11_RASTERIZER_DESC1`, `CreateDeviceContextState`'s emulated
-        // interface) answer `E_NOTIMPL` rather than reading a descriptor with
-        // the base offsets and reporting state the guest did not ask for.
+        // The seven methods `…Device1` appends. `CreateDeviceContextState`,
+        // with its emulated interface, answers `E_NOTIMPL`.
         43 => {
             // GetImmediateContext1(this, ppImmediateContext)
             let out = ctx.engine.read_rdx()?;
@@ -647,7 +643,13 @@ pub(crate) fn dispatch_device(
             let out = ctx.engine.read_r8()?;
             create_deferred_context(ctx, this, flags, out)
         }
-        45 | 46 | 47 => Ok(ctx.finish(E_NOTIMPL)?),
+        // 45: CreateBlendState1, 46: CreateRasterizerState1
+        45 | 46 => {
+            let description = ctx.engine.read_rdx()?;
+            let out = ctx.engine.read_r8()?;
+            create_state(ctx, slot, description, out)
+        }
+        47 => Ok(ctx.finish(E_NOTIMPL)?),
         // 48: OpenSharedResource1, 49: OpenSharedResourceByName — WIE has no
         // shared-resource transport, which is the same answer slot 28 gives.
         48 | 49 => Ok(ctx.finish(DXGI_ERROR_UNSUPPORTED)?),

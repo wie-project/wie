@@ -83,7 +83,7 @@ pub fn ensure_for_exe(exe: &Path) -> Result<()> {
     if guest_dll_override().is_some() {
         return Ok(());
     }
-    let required = imported_dlls(exe, vec![exe.to_path_buf()], false);
+    let (required, libraries) = imported_dlls(exe, vec![exe.to_path_buf()], false);
     let missing = not_cached(&required);
     if !missing.is_empty() {
         let name = exe
@@ -97,7 +97,7 @@ pub fn ensure_for_exe(exe: &Path) -> Result<()> {
         fetch(&missing).context("could not fetch the guest DLLs this program needs")?;
     }
     // A program starts without these, so a failed download is only reported.
-    let missing = not_cached(&optional_dlls(exe, &required));
+    let missing = not_cached(&optional_dlls(exe, &required, libraries));
     if !missing.is_empty()
         && let Err(error) = fetch(&missing)
     {
@@ -115,9 +115,14 @@ fn not_cached(dlls: &[&'static GuestDll]) -> Vec<&'static GuestDll> {
 
 /// What no import table of `exe` names, but it may load: `cmd.exe` and its tools
 /// for a program that can open a shell or start one, which is anything on
-/// `shell32.dll`; for one with .NET beside it, what any DLL there calls; and
-/// what all of these load late.
-fn optional_dlls(exe: &Path, required: &[&'static GuestDll]) -> Vec<&'static GuestDll> {
+/// `shell32.dll`; for one with .NET beside it, what any DLL there calls; the
+/// shader compiler for one that draws and brings none; and what all of these
+/// load late. `libraries` are the names the imports of `exe` gave.
+fn optional_dlls(
+    exe: &Path,
+    required: &[&'static GuestDll],
+    mut libraries: BTreeSet<String>,
+) -> Vec<&'static GuestDll> {
     let mut all = required.to_vec();
     let dotnet = exe
         .parent()
@@ -128,9 +133,21 @@ fn optional_dlls(exe: &Path, required: &[&'static GuestDll]) -> Vec<&'static Gue
             path.extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"))
         });
-        for dll in imported_dlls(exe, dlls.collect(), true) {
+        let (called, names) = imported_dlls(exe, dlls.collect(), true);
+        for dll in called {
             add_with_deps(dll, &mut all);
         }
+        libraries.extend(names);
+    }
+    // Programs load Direct3D and its compiler by name; `opengl32.dll` is in the
+    // imports of those that choose between the two.
+    if ["dxgi.dll", "d3d11.dll", "opengl32.dll"]
+        .iter()
+        .any(|name| libraries.contains(*name))
+        && !exe.with_file_name(SHADER_COMPILER).is_file()
+        && let Some(dll) = managed_guest_dll(SHADER_COMPILER)
+    {
+        add_with_deps(dll, &mut all);
     }
     let mut at = 0;
     while let Some(dll) = all.get(at).copied() {
@@ -143,11 +160,17 @@ fn optional_dlls(exe: &Path, required: &[&'static GuestDll]) -> Vec<&'static Gue
     all.split_off(required.len())
 }
 
-/// The pinned DLLs the PE files in `queue` load: their imports, those of DLLs
+const SHADER_COMPILER: &str = "d3dcompiler_47.dll";
+
+/// The pinned DLLs the PE files in `queue` load, and every name they gave: their imports, those of DLLs
 /// beside `exe` (the loader searches the application folder first), and the
 /// pins' own dependencies. With `managed`, also what a .NET file calls: its
 /// metadata names that, not an import table.
-fn imported_dlls(exe: &Path, mut queue: Vec<PathBuf>, managed: bool) -> Vec<&'static GuestDll> {
+fn imported_dlls(
+    exe: &Path,
+    mut queue: Vec<PathBuf>,
+    managed: bool,
+) -> (Vec<&'static GuestDll>, BTreeSet<String>) {
     let app_dir = exe.parent();
     let mut seen_libraries = BTreeSet::new();
     let mut seen_files = BTreeSet::new();
@@ -182,7 +205,7 @@ fn imported_dlls(exe: &Path, mut queue: Vec<PathBuf>, managed: bool) -> Vec<&'st
             }
         }
     }
-    needed
+    (needed, seen_libraries)
 }
 
 fn add_with_deps(dll: &'static GuestDll, needed: &mut Vec<&'static GuestDll>) {
@@ -429,7 +452,11 @@ mod tests {
     #[test]
     fn what_a_pin_loads_late_is_optional() {
         let required = [managed_guest_dll("wintrust.dll").expect("pinned")];
-        let optional = names(&optional_dlls(Path::new("/nonexistent/app.exe"), &required));
+        let optional = names(&optional_dlls(
+            Path::new("/nonexistent/app.exe"),
+            &required,
+            BTreeSet::new(),
+        ));
         // `imagehlp` is its own late import, `dbghelp` that one's.
         assert!(optional.contains(&"imagehlp.dll") && optional.contains(&"dbghelp.dll"));
         assert!(!optional.contains(&"wintrust.dll"));
@@ -438,15 +465,28 @@ mod tests {
     #[test]
     fn an_unreadable_exe_needs_nothing() {
         let exe = Path::new("/nonexistent/app.exe");
-        assert!(imported_dlls(exe, vec![exe.to_path_buf()], false).is_empty());
-        assert!(optional_dlls(exe, &[]).is_empty());
+        assert!(
+            imported_dlls(exe, vec![exe.to_path_buf()], false)
+                .0
+                .is_empty()
+        );
+        assert!(optional_dlls(exe, &[], BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn a_program_that_draws_gets_the_shader_compiler() {
+        let exe = Path::new("/nonexistent/app.exe");
+        let for_import = |name: &str| names(&optional_dlls(exe, &[], [name.to_owned()].into()));
+        assert!(for_import("dxgi.dll").contains(&SHADER_COMPILER));
+        assert!(for_import("opengl32.dll").contains(&"wined3d.dll"));
+        assert!(for_import("kernel32.dll").is_empty());
     }
 
     #[test]
     fn api_set_imports_need_ucrtbase() {
         // Its CRT imports are all `api-ms-win-crt-*` sets: they land on ucrtbase.
         let exe = micro_exe("crt_hello.exe");
-        let needed = imported_dlls(&exe, vec![exe.clone()], false);
+        let (needed, _) = imported_dlls(&exe, vec![exe.clone()], false);
         assert_eq!(names(&needed), ["ucrtbase.dll"]);
     }
 

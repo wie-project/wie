@@ -172,6 +172,12 @@ pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 
     let outer_return = OuterReturn::Fixed(1);
     let known = window_handle == FAKE_WINDOW_HANDLE || find_window(state, window_handle).is_some();
+    if !known {
+        let caller = state.process.process_id;
+        let rect = (x, y, cx, cy);
+        let asked = super::pos::place_foreign_window(window_handle, caller, rect, flags);
+        return ctx.finish(u64::from(asked));
+    }
     if let Some(request) = place_window(
         state,
         engine,
@@ -183,7 +189,7 @@ pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     )? {
         return Err(WinApiControlSignal::from(request).into());
     }
-    ctx.finish(u64::from(known))
+    ctx.finish(1)
 }
 
 /// The `SetWindowPos` body, shared with `SetWindowPlacement`. The returned

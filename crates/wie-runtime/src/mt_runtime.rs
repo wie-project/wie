@@ -1459,9 +1459,8 @@ impl QuantumHooks for WorkerHooks {
         let winapi_state = &mut *guard;
         let lresult = core.engine().read_rax()?;
         if let crate::quantum::WorkerCallbackKind::Enumeration { id, .. } = pending.kind
-            && lresult != 0
             && let Some(next_request) =
-                wie_winapi::port::advance_enumeration(core.engine(), winapi_state, id)?
+                wie_winapi::port::continue_enumeration(core.engine(), winapi_state, id, lresult)?
         {
             let trampoline = core.layout().callback_return_trampoline_va;
             crate::guest_callback::install_guest_enum_callback_frame(
@@ -1647,6 +1646,23 @@ impl QuantumHooks for WorkerHooks {
                 );
             }
             return Ok(Some(Step::ExitThread(code)));
+        }
+        // The program's own handlers come first, as on the primary: .NET makes a
+        // `NullReferenceException` of an access violation on any thread.
+        if run.invalid_memory.hit
+            && core.with_locked(|engine, winapi_state| {
+                winapi_state.activate_thread(self.tid);
+                wie_winapi::port::bind_current_tid(self.tid);
+                wie_winapi::port::dispatch_hardware_fault(
+                    engine,
+                    winapi_state,
+                    run.invalid_memory.exception_code,
+                    run.invalid_memory.address,
+                )
+                .is_ok()
+            })
+        {
+            return Ok(Some(Step::Next));
         }
         // Invalid guest access must not soft-yield forever (same RIP retried).
         // Primary session path treats this as a hard stop; workers must too.

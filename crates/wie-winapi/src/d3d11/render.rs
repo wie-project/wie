@@ -37,13 +37,14 @@
 //! returns, never a panic in the middle of a guest's frame.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use safe_metal::blit::{self, TextureRegion};
 use safe_metal::buffer::{Buffer, StorageMode as BufferStorage};
 use safe_metal::compute::ComputePipeline;
 use safe_metal::depth_stencil::{CompareFunction, DepthStencilDescriptor, DepthStencilState};
-use safe_metal::library::{CompileOptions, Function, FunctionKind, Library};
+use safe_metal::library::{Function, FunctionKind, Library};
 use safe_metal::pipeline::{
     MAX_VERTEX_BUFFERS, RenderPipelineState, VertexAttribute, VertexBufferLayout, VertexDescriptor,
     VertexFormat,
@@ -54,6 +55,7 @@ use safe_metal::texture::{
     TextureUsage,
 };
 
+use super::dynamic::{covering, missing};
 use super::encode::{Attachments, PipelineKey};
 use super::formats::{
     pixel_format, render_pipeline_descriptor, resource_format, sampler_descriptor,
@@ -66,7 +68,7 @@ use super::state::{
 };
 use super::tessellation::{HullKernels, TessellationDraw, TessellationKey};
 use crate::gpu::shader::{ComponentType, SignatureSlot, TranslateOptions, TranslatedShader};
-use crate::gpu::{GpuDevice, stats};
+use crate::gpu::{GpuDevice, libraries, stats};
 
 /// Vertex attribute indices Metal addresses: `0..=30`.
 ///
@@ -78,6 +80,18 @@ const ATTRIBUTE_SLOTS: usize = MAX_VERTEX_BUFFERS as usize;
 /// The byte size of the zero pool a draw with incomplete input assembly state
 /// fetches from: 64 Ki vertices at the fallback descriptor's 16-byte stride.
 const ZERO_VERTEX_BYTES: usize = 1 << 20;
+
+/// The largest buffer kept for reuse once its contents are replaced. A larger
+/// one is rare enough to be made anew.
+const MAX_SPARE_BYTES: usize = 1 << 20;
+
+/// The smallest GPU copy of a dynamic buffer.
+const MIN_DYNAMIC_BYTES: usize = 4096;
+
+/// A host size as Metal counts it.
+fn host_len(bytes: usize) -> u64 {
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
 
 /// The entry point of `library` that runs at `kind`.
 ///
@@ -100,6 +114,10 @@ pub(super) fn stage_function(library: &Library, kind: FunctionKind) -> Result<Fu
 pub(crate) struct CachedBuffer {
     pub(crate) buffer: Arc<Buffer>,
     pub(crate) version: u64,
+    /// The generation of the guest's contents `buffer` was made for.
+    generation: u64,
+    /// The bytes of `buffer` that hold `version`.
+    valid: Range<usize>,
 }
 
 /// The Metal texture type a view of `shape` is, or `None` for a buffer view.
@@ -214,6 +232,11 @@ pub(crate) struct Renderer {
     pub(crate) zero_vertices: Arc<Buffer>,
     /// The sampler bound where the guest left a sampler slot empty.
     pub(crate) default_sampler: SamplerState,
+    /// Every buffer made for reuse, by length. One nothing else holds is free.
+    /// shortcut: never shrinks, evict by age if a guest's peak proves large.
+    spares: HashMap<usize, Vec<Arc<Buffer>>>,
+    /// The reusable buffers the submission being built reads.
+    in_use: Vec<Arc<Buffer>>,
 }
 
 /// The positional attribute list Metal needs for `inputs`.
@@ -337,6 +360,8 @@ impl Renderer {
             zero: Arc::new(zero),
             zero_vertices: Arc::new(zero_vertices),
             default_sampler,
+            spares: HashMap::new(),
+            in_use: Vec::new(),
         })
     }
 
@@ -362,6 +387,10 @@ impl Renderer {
         let presentation = self.encode(commands, state, &command_buffer)?;
         if let Some((target, index)) = presentation {
             target.note_drawn(index);
+        }
+        let in_use = std::mem::take(&mut self.in_use);
+        if !in_use.is_empty() {
+            command_buffer.add_completed_handler(move |_| drop(in_use));
         }
         let committed = command_buffer.commit();
         stats::add_command_buffer();
@@ -655,28 +684,89 @@ impl Renderer {
         if record.kind != ResourceKind::Buffer {
             return Ok(());
         }
+        let want = record.current();
         if let Some(cached) = self.buffers.get(&object)
-            && (cached.version == record.version || record.gpu_newer)
+            && (record.gpu_newer
+                || (cached.version == record.version
+                    && covering(&cached.valid, &want) == cached.valid))
         {
+            self.keep_until_done(object);
             return Ok(());
         }
+        let failed = |error| format!("buffer {object:#x} upload: {error}");
+        // Within a generation the guest only adds bytes no draw reads yet, so
+        // they go into the buffer earlier draws use.
+        let reused = self.buffers.remove(&object).filter(|cached| {
+            cached.generation == record.generation && host_len(want.end) <= cached.buffer.len()
+        });
+        let mut cached = match reused {
+            Some(mut cached) => {
+                if cached.version != record.version {
+                    cached.valid = 0..0;
+                }
+                cached
+            }
+            None => CachedBuffer {
+                buffer: self.spare_buffer(record, want.end).map_err(failed)?,
+                version: 0,
+                generation: record.generation,
+                valid: 0..0,
+            },
+        };
+        for part in missing(&cached.valid, &want) {
+            let bytes = record.bytes.get(part.clone()).unwrap_or(&[]);
+            cached
+                .buffer
+                .write_bytes(host_len(part.start), bytes)
+                .map_err(failed)?;
+        }
+        cached.version = record.version;
+        cached.valid = covering(&cached.valid, &want);
+        self.buffers.insert(object, cached);
+        self.keep_until_done(object);
+        Ok(())
+    }
+
+    /// A buffer for `used` bytes of `record` that no submission still reads.
+    ///
+    /// A dynamic buffer gets room for the bytes in use rather than for all it
+    /// could hold: guests map megabytes to draw a few vertices.
+    fn spare_buffer(
+        &mut self,
+        record: &ResourceRecord,
+        used: usize,
+    ) -> safe_metal::error::Result<Arc<Buffer>> {
         // Metal refuses a zero-length buffer; the placeholder stands in and a
         // fetch from it reports an out-of-bounds draw instead of a crash.
-        let bytes: &[u8] = if record.bytes.is_empty() {
-            &[0_u8; 16]
+        let len = if record.block.newer {
+            used.next_power_of_two().clamp(
+                MIN_DYNAMIC_BYTES,
+                record.total_bytes().max(MIN_DYNAMIC_BYTES),
+            )
         } else {
-            &record.bytes
+            used.max(16)
         };
-        let buffer = Buffer::with_data(self.device.device(), bytes, BufferStorage::Shared)
-            .map_err(|error| format!("buffer {object:#x} upload: {error}"))?;
-        self.buffers.insert(
-            object,
-            CachedBuffer {
-                buffer: Arc::new(buffer),
-                version: record.version,
-            },
-        );
-        Ok(())
+        if len <= MAX_SPARE_BYTES {
+            let spares = self.spares.entry(len).or_default();
+            if let Some(spare) = spares.iter().find(|spare| Arc::strong_count(spare) == 1) {
+                return Ok(Arc::clone(spare));
+            }
+            let buffer = Buffer::new(self.device.device(), host_len(len), BufferStorage::Shared)?;
+            let buffer = Arc::new(buffer);
+            spares.push(Arc::clone(&buffer));
+            return Ok(buffer);
+        }
+        Buffer::new(self.device.device(), host_len(len), BufferStorage::Shared).map(Arc::new)
+    }
+
+    /// Keep `object`'s buffer from being written again until the GPU is done
+    /// with the submission being built.
+    fn keep_until_done(&mut self, object: u64) {
+        if let Some(cached) = self.buffers.get(&object)
+            && cached.buffer.len() <= host_len(MAX_SPARE_BYTES)
+        {
+            self.in_use.push(Arc::clone(&cached.buffer));
+        }
     }
 
     /// Create the GPU copy of a guest texture, filled from its mirror.
@@ -886,20 +976,15 @@ impl Renderer {
             self.pipelines.insert(key, pipeline.clone());
             return Ok(());
         }
-        let vertex_library = Library::from_source(
-            self.device.device(),
-            &shared.vertex,
-            &CompileOptions::default(),
-        )
-        .map_err(|error| format!("vertex shader compile: {error}"))?;
+        let vertex_library = libraries::library(&shared.vertex)
+            .map_err(|error| format!("vertex shader compile: {error}"))?;
         let vertex_function = stage_function(&vertex_library, FunctionKind::Vertex)?;
         let pixel_function = shared
             .pixel
             .as_ref()
             .map(|source| {
-                let library =
-                    Library::from_source(self.device.device(), source, &CompileOptions::default())
-                        .map_err(|error| format!("pixel shader compile: {error}"))?;
+                let library = libraries::library(source)
+                    .map_err(|error| format!("pixel shader compile: {error}"))?;
                 stage_function(&library, FunctionKind::Fragment)
             })
             .transpose()?;
@@ -1120,12 +1205,8 @@ impl Renderer {
         let Some(program) = &record.program else {
             return Ok(());
         };
-        let library = Library::from_source(
-            self.device.device(),
-            &program.msl_source,
-            &CompileOptions::default(),
-        )
-        .map_err(|error| format!("compute shader compile: {error}"))?;
+        let library = libraries::library(&program.msl_source)
+            .map_err(|error| format!("compute shader compile: {error}"))?;
         let function = stage_function(&library, FunctionKind::Kernel)?;
         let pipeline = ComputePipeline::new(self.device.device(), &function)
             .map_err(|error| format!("compute pipeline: {error}"))?;

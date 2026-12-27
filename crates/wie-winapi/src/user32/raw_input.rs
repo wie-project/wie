@@ -667,9 +667,10 @@ impl RawInputState {
     }
 }
 
-/// Whether `device` is a registration that covers the class for `hwnd`.
+/// Whether `device` is a registration that covers the class for `hwnd`. One
+/// without a window follows the keyboard focus, so it covers every window.
 fn registration_covers(device: &RawInputDevice, hwnd: u64, usage_page: u16, usage: u16) -> bool {
-    device.target_window == hwnd
+    (device.target_window == hwnd || device.target_window == 0)
         && device.usage_page == usage_page
         && (device.flags & RIDEV_PAGEONLY != 0 || device.usage == usage)
 }

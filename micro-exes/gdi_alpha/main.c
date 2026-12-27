@@ -7,6 +7,7 @@
 //      black (else 2)
 //   3. AlphaBlend returns TRUE (else 3)
 //   4. the blended dst pixel (0,0) has red > 0 (else 4)
+//   5. FillRect and PatBlt fill their rectangle of the DIB, and no more (else 5)
 //
 // The DIB pixel format is BGRA little-endian: value 0x80FF0000 stores
 // B=0x00, G=0x00, R=0xFF, A=0x80 — "50% alpha red".
@@ -105,6 +106,27 @@ int main(void) {
         if (red == 0) {
             printf("gdi_alpha: FAILED — no red survived the blend\n");
             return 4;
+        }
+    }
+
+    // 5. Fills land in the bitmap a memory DC holds.
+    {
+        const unsigned int *px = (const unsigned int *)g_dst_bits;
+        RECT area = {8, 8, 16, 16};
+        HBRUSH green = CreateSolidBrush(RGB(0, 255, 0));
+        HBRUSH blue = CreateSolidBrush(RGB(0, 0, 255));
+        fill_pixels(g_dst_bits, 0);
+        FillRect(dst_dc, &area, green);
+        SelectObject(dst_dc, blue);
+        PatBlt(dst_dc, 32, 32, 4, 4, PATCOPY);
+        if ((px[8 * SIZE + 8] & 0xFFFFFF) != 0x00FF00 ||
+            (px[15 * SIZE + 15] & 0xFFFFFF) != 0x00FF00 || px[16 * SIZE + 16] != 0 ||
+            px[7 * SIZE + 8] != 0 || (px[35 * SIZE + 35] & 0xFFFFFF) != 0x0000FF ||
+            px[36 * SIZE + 36] != 0 || SetTextColor(dst_dc, RGB(1, 2, 3)) != 0 ||
+            SetTextColor(dst_dc, 0) != RGB(1, 2, 3)) {
+            printf("gdi_alpha: FAILED - fills %08X %08X %08X\n", px[8 * SIZE + 8],
+                   px[16 * SIZE + 16], px[35 * SIZE + 35]);
+            return 5;
         }
     }
 

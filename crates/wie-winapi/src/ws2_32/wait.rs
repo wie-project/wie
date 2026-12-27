@@ -157,7 +157,7 @@ impl HostSocket {
 /// before it returns, so it waits whatever the mode of the socket.
 fn blocks(ctx: &mut HandlerContext<'_>, name: &str, socket: u64) -> Result<bool> {
     let is = |call: &str| name.eq_ignore_ascii_case(call);
-    let (wants, overlapped) = if is("accept") {
+    let (wants, overlapped) = if is("accept") || is("wsaaccept") {
         (true, false)
     } else if is("recv") || is("recvfrom") {
         (low_u32(ctx.engine.read_r8()?, "recv len")? != 0, false)

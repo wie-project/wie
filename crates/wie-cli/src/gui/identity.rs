@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(identity.name, "ReactOS Notepad");
         assert_eq!(
             identity.title_for("Untitled - Notepad"),
-            "ReactOS Notepad — Untitled - Notepad"
+            "Untitled - Notepad"
         );
         let icon = identity.icon.as_ref().expect("a DIB icon");
         assert_eq!((icon.width, icon.height), (48, 48));

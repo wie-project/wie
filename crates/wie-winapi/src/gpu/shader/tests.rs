@@ -1124,6 +1124,51 @@ fn a_vertex_varying_output_passes_validation() {
     assert_eq!(translated.outputs.len(), 2);
 }
 
+/// A clip distance packed into a varying's register reaches Metal's clipping,
+/// under both names it can have, and the varying still crosses.
+#[test]
+fn a_vertex_shader_writes_its_clip_distances() {
+    for semantic in ["SV_ClipDistance", "WI_ClipDistance"] {
+        let tokens = vec![
+            declaration(95, &[input(0, 0xF)], 0),
+            declaration(101, &[output(0, 0xF)], 0),
+            declaration(101, &[output(1, 0x7)], 0),
+            alu(54, &[output(0, 0xF), input(0, 0xF)], 0),
+            alu(54, &[output(1, 0x7), input(0, 0xF)], 0),
+            vec![opcode(62, 1, 0)],
+        ];
+        let element = |semantic, system_value, register, mask| Element {
+            semantic,
+            index: 0,
+            system_value,
+            register,
+            mask,
+        };
+        let dxbc = container(&[
+            (b"ISGN", signature(&[element("POSITION", 0, 0, 0xF)])),
+            (
+                b"OSGN",
+                signature(&[
+                    element("SV_POSITION", 1, 0, 0xF),
+                    element("TEXCOORD", 0, 1, 0x3),
+                    element(semantic, 0, 1, 0x4),
+                ]),
+            ),
+            (b"SHDR", program(version(1, 4, 0), &tokens)),
+        ]);
+        let translated =
+            translate_dxbc_to_msl(&dxbc, &TranslateOptions::default()).expect("translation");
+        let source = &translated.msl_source;
+        assert!(source.contains("[[clip_distance]]"), "{source}");
+        assert!(source.contains("user(loc"), "{source}");
+        if let Ok(device) = safe_metal::device::Device::system_default() {
+            let options = safe_metal::library::CompileOptions::default();
+            safe_metal::library::Library::from_source(&device, source, &options)
+                .expect("Metal takes the source");
+        }
+    }
+}
+
 /// A pixel shader that takes an integer varying, which must be marked flat,
 /// and writes the derivatives of a float one.
 #[test]

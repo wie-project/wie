@@ -8,7 +8,8 @@
 //! the "universal but partial" Tier-2 surface; none are hot-path APIs.
 
 use crate::win64_args::{ArgReg, read_arg};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::{
     Context, GuestCallbackRequest, HandlerContext, Result, WinApiControlSignal,
@@ -18,6 +19,7 @@ use super::{
 };
 use crate::guest_layout::WinPoint;
 use crate::handles::Hwnd;
+use crate::present::peer_windows;
 use crate::{OuterReturn, WinApiState};
 
 /// Per-window caret size stored by `CreateCaret(hWnd, hBitmap, nWidth,
@@ -73,113 +75,146 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
     Some(handler)
 }
 
-/// Bridge one guest `WNDENUMPROC` call through the runtime's WndProc callback
-/// machinery ([`WinApiControlSignal::GuestCallbackRequested`]).
-///
-/// The guest-callback bridge is WndProc ABI (RCX = hwnd, RDX = message `u32`,
-/// R8 = wParam, R9 = lParam). An `EnumWindowsProc` reads (RCX = hwnd, RDX =
-/// lParam), so the lParam rides in the u32 message slot — only its low 32 bits
-/// cross the bridge (a documented limitation: enumeration lParams are almost
-/// always 0 or small integers; a pointer context would truncate).
-///
-/// The bridge is one-shot: the runtime completes the outer API as soon as the
-/// callback returns, so one `EnumWindows` stop can invoke the callback for at
-/// most one window (the first match). Full N-window enumeration would need a
-/// runtime continuation hook that does not exist; the callback's BOOL becomes
-/// the API's return value (Passthrough), so a callback returning 0 surfaces as
-/// `EnumWindows` returning 0.
-fn emit_enum_callback(
-    callback_address: u64,
-    window_handle: u64,
+/// Window enumerations whose callback is running or has more windows to see.
+struct WindowEnumeration {
+    id: u64,
+    windows: std::vec::IntoIter<u64>,
+    callback: u64,
     long_parameter: u64,
-    api_name: &str,
+}
+
+static ENUMERATIONS: Mutex<Vec<WindowEnumeration>> = Mutex::new(Vec::new());
+/// Far from the ids of the font and DirectInput enumerations, which the runtime
+/// continues through the same entry point.
+static NEXT_ENUMERATION: AtomicU64 = AtomicU64::new(1 << 62);
+
+fn enumerations() -> MutexGuard<'static, Vec<WindowEnumeration>> {
+    ENUMERATIONS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `WNDENUMPROC(hwnd, lParam)` for one window.
+fn enumeration_request(callback: u64, window: u64, long_parameter: u64) -> GuestCallbackRequest {
+    GuestCallbackRequest {
+        callback_address: callback,
+        window_handle: window,
+        // The enumeration bridge puts this one in RDX.
+        word_parameter: long_parameter,
+        message: 0,
+        long_parameter: 0,
+        unicode: false,
+        outer_return: OuterReturn::Passthrough,
+    }
+}
+
+/// Call the guest's `WNDENUMPROC` for each window until it returns FALSE; the
+/// API returns what the last call did.
+fn enumerate_windows(
+    ctx: &mut HandlerContext<'_>,
+    windows: Vec<u64>,
+    callback: u64,
+    long_parameter: u64,
 ) -> Result<WinApiHandlerResult> {
-    let low_long_parameter = u32::try_from(long_parameter & u64::from(u32::MAX)).unwrap_or(0);
-
-    tracing::debug!(
-        target: "wiegui",
-        api = api_name,
-        callback = callback_address,
-        hwnd = window_handle,
-        "enumeration callback"
-    );
-
-    Err(WinApiControlSignal::GuestCallbackRequested {
-        request: GuestCallbackRequest {
-            callback_address,
-            window_handle,
-            message: low_long_parameter,
-            word_parameter: 0,
-            long_parameter: 0,
-            unicode: false,
-            outer_return: OuterReturn::Passthrough,
-        },
+    if callback == 0 {
+        return ctx.finish(0);
+    }
+    let mut windows = windows.into_iter();
+    let Some(first) = windows.next() else {
+        return ctx.finish(1);
+    };
+    let enumeration_id = NEXT_ENUMERATION.fetch_add(1, Ordering::Relaxed);
+    enumerations().push(WindowEnumeration {
+        id: enumeration_id,
+        windows,
+        callback,
+        long_parameter,
+    });
+    Err(WinApiControlSignal::EnumerationCallbackRequested {
+        request: enumeration_request(callback, first, long_parameter),
+        enumeration_id,
     }
     .into())
 }
 
-/// The first window in the record list whose parent matches `parent_handle`.
-///
-/// Enumeration order is record (creation) order — real Windows enumerates in
-/// Z-order, but a stable creation order is the documented approximation.
-fn first_window_with_parent(state: &mut WinApiState, parent_handle: u64) -> u64 {
-    state
-        .window_state()
-        .windows
+/// The call for the next window of an enumeration whose callback returned
+/// `wanted`. The outer `None`: `enumeration_id` is not one of these.
+pub(crate) fn continue_window_enumeration(
+    state: &mut WinApiState,
+    enumeration_id: u64,
+    wanted: bool,
+) -> Option<Option<GuestCallbackRequest>> {
+    let caller = state.process.process_id;
+    let mut running = enumerations();
+    let index = running.iter().position(|it| it.id == enumeration_id)?;
+    let entry = running.get_mut(index)?;
+    // The callback may have destroyed some of the windows still to come.
+    let next = entry.windows.find(|&window| {
+        wanted
+            && (is_known_window(state, window)
+                || peer_windows::foreign_owner(window, caller).is_some())
+    });
+    let request =
+        next.map(|window| enumeration_request(entry.callback, window, entry.long_parameter));
+    if request.is_none() {
+        drop(running.swap_remove(index));
+    }
+    Some(request)
+}
+
+/// The windows with this parent, in creation order: Windows enumerates in
+/// Z-order.
+fn children_of(state: &mut WinApiState, parent_handle: u64) -> Vec<u64> {
+    let windows = &state.window_state().windows;
+    windows
         .iter()
-        .find(|window| window.parent_handle == Hwnd::from(parent_handle))
-        .map_or(0, |window| window.handle.as_u64())
+        .filter(|window| window.parent_handle == Hwnd::from(parent_handle))
+        .map(|window| window.handle.as_u64())
+        .collect()
+}
+
+/// The top-level windows of every guest process, the caller's first.
+fn top_level_windows(state: &mut WinApiState) -> Vec<u64> {
+    let mut windows = children_of(state, 0);
+    windows.extend(peer_windows::foreign_top_levels(state.process.process_id));
+    windows
 }
 
 /// Handles `USER32.dll!EnumWindows`.
-///
-/// Win64 ABI: `rcx` = `lpEnumFunc`, `rdx` = `lParam`. Enumerates the first
-/// top-level window record (a record with no parent/owner) through the guest
-/// callback; a NULL callback or an empty window list completes the
-/// enumeration trivially. See [`emit_enum_callback`] for the one-shot
-/// limitation.
 pub(crate) fn handle_enum_windows(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let callback = read_arg(engine, ArgReg::Rcx, "EnumWindows")?;
-    let long_parameter = read_arg(engine, ArgReg::Rdx, "EnumWindows")?;
-
-    if callback == 0 {
-        return ctx.finish(0);
-    }
-
-    let window_handle = first_window_with_parent(state, 0);
-    if window_handle == 0 {
-        // No top-level windows: enumeration trivially completed.
-        return ctx.finish(1);
-    }
-
-    emit_enum_callback(callback, window_handle, long_parameter, "EnumWindows")
+    let callback = read_arg(ctx.engine, ArgReg::Rcx, "EnumWindows")?;
+    let long_parameter = read_arg(ctx.engine, ArgReg::Rdx, "EnumWindows")?;
+    let windows = top_level_windows(ctx.state);
+    enumerate_windows(ctx, windows, callback, long_parameter)
 }
 
-/// Handles `USER32.dll!EnumChildWindows`.
-///
-/// Win64 ABI: `rcx` = `hWndParent`, `rdx` = `lpEnumFunc`, `r8` = `lParam`.
-/// A NULL parent is equivalent to `EnumWindows` (top-level windows only).
+/// Handles `USER32.dll!EnumChildWindows`: every descendant, each one before its
+/// own children. A NULL parent is equivalent to `EnumWindows`.
 pub(crate) fn handle_enum_child_windows(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let parent_handle = read_arg(engine, ArgReg::Rcx, "EnumChildWindows")?;
-    let callback = read_arg(engine, ArgReg::Rdx, "EnumChildWindows")?;
-    let long_parameter = read_arg(engine, ArgReg::R8, "EnumChildWindows")?;
+    let parent_handle = read_arg(ctx.engine, ArgReg::Rcx, "EnumChildWindows")?;
+    let callback = read_arg(ctx.engine, ArgReg::Rdx, "EnumChildWindows")?;
+    let long_parameter = read_arg(ctx.engine, ArgReg::R8, "EnumChildWindows")?;
+    let windows = if parent_handle == 0 {
+        top_level_windows(ctx.state)
+    } else {
+        descendants_of(ctx.state, parent_handle)
+    };
+    enumerate_windows(ctx, windows, callback, long_parameter)
+}
 
-    if callback == 0 {
-        return ctx.finish(0);
+fn descendants_of(state: &mut WinApiState, parent_handle: u64) -> Vec<u64> {
+    let mut pending = children_of(state, parent_handle);
+    pending.reverse();
+    let mut found = Vec::new();
+    while let Some(window) = pending.pop() {
+        // A guest can make a parent loop with `SetParent`.
+        if window == parent_handle || found.contains(&window) {
+            continue;
+        }
+        found.push(window);
+        pending.extend(children_of(state, window).into_iter().rev());
     }
-
-    let window_handle = first_window_with_parent(state, parent_handle);
-    if window_handle == 0 {
-        return ctx.finish(1);
-    }
-
-    emit_enum_callback(callback, window_handle, long_parameter, "EnumChildWindows")
+    found
 }
 
 /// Handles `USER32.dll!FindWindowA`.

@@ -20,8 +20,15 @@ crate::soft_dispatch::soft_exports! {
     ("cm_get_device_ida", handle_cm_no_such_devnode),
     ("cm_get_device_id_lista", handle_cm_get_device_id_list_a),
     ("cm_get_device_id_listw", handle_cm_get_device_id_list_w),
+    // SDL's HID layer looks for its devices again on every poll while one of
+    // these is missing.
+    ("cm_get_device_interface_list_sizew", handle_cm_get_device_interface_list_size),
+    ("cm_get_device_interface_listw", handle_cm_get_device_interface_list_w),
+    ("cm_get_device_interface_propertyw", handle_cm_no_such_devnode),
+    ("cm_get_devnode_propertyw", handle_cm_no_such_devnode),
     ("cm_get_parent", handle_cm_no_such_devnode),
     ("cm_locate_devnodea", handle_cm_no_such_devnode),
+    ("cm_locate_devnodew", handle_cm_no_such_devnode),
     ("setupdidestroydeviceinfolist", handle_setup_di_destroy_device_info_list),
     ("setupdienumdeviceinfo", handle_setup_di_enum_device_info),
     ("setupdienumdeviceinterfaces", handle_setup_di_no_more_items),
@@ -135,6 +142,34 @@ fn handle_cm_get_device_id_list(
     ctx.finish(0) // CR_SUCCESS
 }
 
+/// `CM_Get_Device_Interface_List_SizeW(pulLen, InterfaceClassGuid, pDeviceID,
+/// ulFlags)`: an empty multi-string is its terminator.
+fn handle_cm_get_device_interface_list_size(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let length_va = ctx.engine.read_rcx()?;
+    if length_va == 0 {
+        return ctx.finish(CR_INVALID_POINTER);
+    }
+    ctx.engine.mem_write(length_va, &1_u32.to_le_bytes())?;
+    ctx.finish(0)
+}
+
+/// `CM_Get_Device_Interface_ListW(InterfaceClassGuid, pDeviceID, Buffer,
+/// BufferLen, ulFlags)`: no interfaces.
+fn handle_cm_get_device_interface_list_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let buffer = ctx.engine.read_r8()?;
+    if buffer == 0 || ctx.engine.read_r9()? & 0xFFFF_FFFF == 0 {
+        return ctx.finish(CR_INVALID_POINTER);
+    }
+    ctx.engine.mem_write(buffer, &[0_u8; 2])?;
+    ctx.finish(0)
+}
+
+/// `CR_INVALID_POINTER` (cfgmgr32.h).
+const CR_INVALID_POINTER: u64 = 0x03;
 /// `CR_NO_SUCH_DEVNODE` (cfgmgr32.h) — the devnode does not exist.
 const CR_NO_SUCH_DEVNODE: u64 = 0x0E;
 

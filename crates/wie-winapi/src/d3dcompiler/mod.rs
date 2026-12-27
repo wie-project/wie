@@ -71,6 +71,7 @@ mod container;
 mod diag;
 mod disasm;
 mod expr;
+mod kept;
 mod lex;
 mod native;
 mod parse;
@@ -96,6 +97,7 @@ use codegen::Target;
 use diag::Diagnostic;
 use reflect::{ReflectedObject, Reflection};
 
+pub use kept::keep_in as keep_shaders_in;
 pub(crate) use native::is_host_export;
 
 const S_OK: u64 = 0;

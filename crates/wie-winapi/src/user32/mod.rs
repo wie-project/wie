@@ -80,6 +80,8 @@ pub(crate) const DIALOG_BASE_UNIT_Y: u32 = 16;
 pub(crate) const WS_CHILD: u32 = 0x4000_0000;
 pub(crate) const WS_POPUP: u32 = 0x8000_0000;
 pub(crate) const WS_VISIBLE: u32 = 0x1000_0000;
+/// `WS_DISABLED` — the window takes neither the mouse nor the keyboard.
+pub const WS_DISABLED: u32 = 0x0800_0000;
 pub(crate) const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 /// `WS_CAPTION` — `WS_BORDER | WS_DLGFRAME` (winuser.h): the window draws a
 /// title bar. The host draws native window chrome exactly for a guest that asks
@@ -312,6 +314,7 @@ pub mod display;
 pub mod dragdrop;
 pub mod draw;
 mod enum_caret;
+pub(crate) use enum_caret::continue_window_enumeration;
 pub mod icons;
 pub mod input;
 pub mod lang;
@@ -470,15 +473,21 @@ enum StyleSlot {
 /// Read the record's style field for `slot`, or 0 when the window is unknown
 /// (Windows reports 0 for a bad `HWND` too).
 fn window_style_of(state: &mut WinApiState, window_handle: u64, slot: StyleSlot) -> u32 {
-    state
-        .window_state()
-        .windows
-        .iter()
-        .find(|window| window.handle == crate::handles::Hwnd::from(window_handle))
-        .map_or(0, |window| match slot {
-            StyleSlot::Style => window.style,
-            StyleSlot::Extended => window.extended_style,
-        })
+    let caller = state.process.process_id;
+    match (find_window(state, window_handle), slot) {
+        (Some(window), StyleSlot::Style) => window.style,
+        (Some(window), StyleSlot::Extended) => window.extended_style,
+        // Another process's window: a reader wants its frame and visibility.
+        (None, StyleSlot::Style) => crate::present::peer_windows::foreign_window(
+            window_handle,
+            caller,
+        )
+        .map_or(0, |window| {
+            let visible = if window.visible { WS_VISIBLE } else { 0 };
+            (window.style & !WS_VISIBLE) | visible
+        }),
+        (None, StyleSlot::Extended) => 0,
+    }
 }
 
 /// The procedure of a window whose class is the guest's own, for the
@@ -575,6 +584,9 @@ pub(crate) fn set_window_long_ptr_value(
         return Ok(std::mem::replace(window_proc, new_value));
     }
 
+    if index == window_long_ptr_index(GWLP_HWNDPARENT, api_name)? {
+        crate::present::peer_windows::set_owner(window_handle, new_value);
+    }
     let previous_value = state
         .window_state()
         .window_long_ptr_values
@@ -810,9 +822,8 @@ pub(crate) fn create_window_record(
             (0, class_name, 0, unicode)
         };
 
-    // WS_VISIBLE children are immediately visible; controls marked visible at
-    // creation also start invalidated so the first empty GetMessage paints
-    // them (mirrors Windows painting a shown control).
+    // A window created visible starts invalidated, so the first empty GetMessage
+    // paints it.
     let visible = request.style & WS_VISIBLE != 0;
 
     if let Some(kind) = control_kind {
@@ -856,7 +867,15 @@ pub(crate) fn create_window_record(
     // ACTIVE thread because every window is created inside a host API stop.
     let owner_tid = state.kernel.threads.current_tid();
     let owner_inbox = state.kernel.sync.wake_hub.inbox_for(owner_tid);
-    crate::present::peer_windows::register(handle, state.process.process_id, owner_tid);
+    let mut flags = WindowFlags::default();
+    if visible && control_kind.is_none() {
+        flags.insert(WindowFlags::ERASE_BACKGROUND);
+    }
+    let link = crate::present::peer_windows::Link {
+        channel: std::sync::Arc::clone(&state.present().channel),
+        queue: std::sync::Arc::clone(&state.message_queue),
+    };
+    crate::present::peer_windows::register(handle, state.process.process_id, owner_tid, link);
     state.window_state().windows.push(WindowRecord {
         handle: crate::handles::Hwnd::from(handle),
         class_atom,
@@ -875,8 +894,8 @@ pub(crate) fn create_window_record(
         width: request.width,
         height: request.height,
         visible,
-        flags: WindowFlags::ENABLED,
-        invalidated: control_kind.is_some() && visible,
+        flags,
+        invalidated: visible,
         owner_inbox,
         mouse_tracking: false,
         client_rect: (0, 0, 0, 0),

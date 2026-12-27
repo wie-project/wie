@@ -1800,6 +1800,28 @@ fn test_host_input_event_becomes_a_wm_input_the_guest_can_read_back() {
     );
 }
 
+/// A registration without a window follows the keyboard focus: the focused
+/// window gets the input, whichever it is.
+#[test]
+fn test_raw_input_registered_without_a_window_follows_the_focus() {
+    let _guard = raw_input_test_guard();
+    use crate::user32::raw_input::{post_raw_keyboard_event, register_raw_input_class};
+    let clear = || {
+        user32::raw_input::raw_input_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    };
+    clear();
+    register_raw_input_class(0, 1, 6, 0);
+    for focus in [0x7310_u64, 0x7311] {
+        let posts = post_raw_keyboard_event(focus, Some(focus), Some(focus), 0x1B, true, 0x0100);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts.first().map(|post| post.hwnd), Some(focus));
+    }
+    clear();
+}
+
 /// `RAWKEYBOARD.MakeCode` is the set-1 scan code the `WM_KEY*` `lParam` carries,
 /// and `RI_KEY_E0` marks an extended one — a raw-input guest and a message-based
 /// guest must see the same keyboard.

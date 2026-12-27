@@ -393,19 +393,36 @@ fn mail_delivery() -> MailDelivery {
     MailDelivery::from_setting(std::env::var("WIE_MAIL").ok().as_deref(), cfg!(test))
 }
 
-/// Hand `url` to the host mail client, as one argument and nothing else.
+/// Hand `url` to the host program that opens it, as one argument and nothing else.
 ///
 /// `/usr/bin/open` is macOS's Launch Services shim, the only host WIE runs on; on
 /// any other host the spawn fails and the send reports `MAPI_E_FAILURE`. There is
 /// no shell on this path, so a guest string can never be read as a command: the
 /// URL is `argv[1]`.
-fn launch_mailto(url: &str) -> bool {
+fn launch_url(url: &str) -> bool {
     std::process::Command::new("/usr/bin/open")
         .arg(url)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// Open a web or mail address with the Mac's own programs. Any other scheme is
+/// refused: a file or a custom scheme could start something on the host.
+pub(crate) fn open_address(url: &str) -> bool {
+    let scheme = url.split_once(':').map(|(scheme, _)| scheme);
+    let allowed = ["http", "https", "mailto"];
+    if !scheme.is_some_and(|scheme| allowed.iter().any(|name| scheme.eq_ignore_ascii_case(name))) {
+        return false;
+    }
+    tracing::info!(target: "wiegui", url, "open address on the host");
+    if mail_delivery() == MailDelivery::Host {
+        let url = url.to_owned();
+        // Off this thread, which holds the state every guest thread needs.
+        std::thread::spawn(move || launch_url(&url));
+    }
+    true
 }
 
 // ── Percent-encoding and composition (pure: testable without a guest) ───────
@@ -664,7 +681,7 @@ fn deliver(ctx: &mut HandlerContext<'_>, url: &str) -> Result<WinApiHandlerResul
     let code = match mode {
         MailDelivery::Capture => SUCCESS_SUCCESS,
         MailDelivery::Host => {
-            if launch_mailto(url) {
+            if launch_url(url) {
                 SUCCESS_SUCCESS
             } else {
                 MAPI_E_FAILURE
