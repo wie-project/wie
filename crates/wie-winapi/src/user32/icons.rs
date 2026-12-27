@@ -25,7 +25,7 @@ const RT_GROUP_CURSOR: u16 = 12;
 const RT_GROUP_ICON: u16 = 14;
 
 /// The size of an icon or cursor at 96 DPI when the caller names none.
-const DEFAULT_SIDE: i32 = 32;
+pub(super) const DEFAULT_SIDE: i32 = 32;
 /// No icon is larger than this on a side.
 const MAX_SIDE: i32 = 1024;
 
@@ -63,7 +63,7 @@ impl IconStore {
         self.icons.get(&handle).cloned()
     }
 
-    fn add(&mut self, icon: Arc<Icon>) -> u64 {
+    pub(crate) fn add(&mut self, icon: Arc<Icon>) -> u64 {
         let handle = ICON_HANDLE_BASE + self.made * 4;
         self.made += 1;
         let _previous = self.icons.insert(handle, icon);

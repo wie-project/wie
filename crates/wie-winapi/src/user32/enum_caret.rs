@@ -66,9 +66,9 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         // mingw's user32 import lib exports the plain name "DrawIcon" (not
         // DrawIconA/DrawIconW) — cover both spellings.
-        "drawicon" | "drawicona" | "drawiconw" => handle_draw_icon,
+        "drawicon" | "drawicona" | "drawiconw" => super::icon_draw::handle_draw_icon,
 
-        "drawiconex" => handle_draw_icon_ex,
+        "drawiconex" => super::icon_draw::handle_draw_icon_ex,
 
         _ => return None,
     };
@@ -427,27 +427,5 @@ pub(crate) fn handle_destroy_caret(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     sizes.retain(|(hwnd, _)| *hwnd != window_handle);
     ctx.state.window_state().ime.caret = None;
 
-    ctx.finish(1)
-}
-
-/// Handles `USER32.dll!DrawIconA` and `DrawIconW`.
-///
-/// Win64 ABI: `rcx` = `hDC`, `rdx` = `X`, `r8` = `Y`, `r9` = `hIcon`. Icons
-/// are decorative (nothing is rendered) — the call always succeeds.
-pub(crate) fn handle_draw_icon(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _dc = read_arg(ctx.engine, ArgReg::Rcx, "DrawIcon")?;
-    let _x = read_arg(ctx.engine, ArgReg::Rdx, "DrawIcon")?;
-    let _y = read_arg(ctx.engine, ArgReg::R8, "DrawIcon")?;
-    let _icon = read_arg(ctx.engine, ArgReg::R9, "DrawIcon")?;
-    ctx.finish(1)
-}
-
-/// Handles `USER32.dll!DrawIconEx` — no-op like the plain `DrawIcon` (nine
-/// arguments, none of them consumed).
-pub(crate) fn handle_draw_icon_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _dc = read_arg(ctx.engine, ArgReg::Rcx, "DrawIconEx")?;
-    let _x = read_arg(ctx.engine, ArgReg::Rdx, "DrawIconEx")?;
-    let _y = read_arg(ctx.engine, ArgReg::R8, "DrawIconEx")?;
-    let _icon = read_arg(ctx.engine, ArgReg::R9, "DrawIconEx")?;
     ctx.finish(1)
 }
