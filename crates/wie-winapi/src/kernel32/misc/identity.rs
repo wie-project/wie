@@ -150,7 +150,7 @@ pub(crate) fn get_user_profile_dir(
     size_va: u64,
     unicode: bool,
 ) -> Result<WinApiHandlerResult> {
-    if name_va == 0 || size_va == 0 {
+    if size_va == 0 {
         ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
         return ctx.finish(0);
     }
@@ -158,6 +158,20 @@ pub(crate) fn get_user_profile_dir(
     ctx.engine.mem_read(size_va, &mut size_buf)?;
     let name_cap = u64::from(u32::from_le_bytes(size_buf));
     let dir = host_profile_dir(ctx.state);
+    let required = if unicode {
+        dir.encode_utf16().count().saturating_add(1)
+    } else {
+        dir.len().saturating_add(1)
+    };
+    let required_u32 = u32::try_from(required).unwrap_or(u32::MAX);
+    // Size-query contract (`lpProfileDir == NULL` or buffer too small): report
+    // the required length including NUL in `*lpcchSize` and fail with
+    // `ERROR_INSUFFICIENT_BUFFER` (used by libuv's `uv_os_homedir`).
+    if name_va == 0 || name_cap < u64::from(required_u32) {
+        write_guest_u32(&mut *ctx.engine, size_va, required_u32)?;
+        ctx.state.process.last_error = crate::kernel32::ERROR_INSUFFICIENT_BUFFER;
+        return ctx.finish(0);
+    }
     let written = if unicode {
         write_capped_string_w(&mut *ctx.engine, &mut *ctx.state, &dir, name_va, name_cap)?
     } else {
@@ -166,11 +180,7 @@ pub(crate) fn get_user_profile_dir(
     if written == 0 {
         return ctx.finish(0);
     }
-    write_guest_u32(
-        &mut *ctx.engine,
-        size_va,
-        u32::try_from(written).unwrap_or(0),
-    )?;
+    write_guest_u32(&mut *ctx.engine, size_va, required_u32)?;
     ctx.state.process.last_error = 0;
     ctx.finish(1)
 }

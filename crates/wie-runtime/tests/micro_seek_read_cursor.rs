@@ -98,6 +98,9 @@ fn set_regs_read(
     engine.write_r8(count)?;
     engine.write_r9(n_va)?;
     engine.write_rsp(STACK_TOP)?;
+    // lpOverlapped (stack arg 4): ReadFile reads it, so leftover stack bytes
+    // from an earlier call would read as an OVERLAPPED pointer.
+    engine.mem_write(STACK_TOP.saturating_add(0x28), &0_u64.to_le_bytes())?;
     Ok(())
 }
 

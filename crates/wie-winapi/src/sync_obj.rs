@@ -220,6 +220,8 @@ impl SyncState {
             finished_cv: Condvar::new(),
             waiters: WaiterRegistry::default(),
             description: Mutex::new(Vec::new()),
+            created_at: Instant::now(),
+            exit_filetime: AtomicU64::new(0),
         });
         self.thread_cpu.insert(tid, ctx);
         self.objects
@@ -379,6 +381,8 @@ impl SyncState {
             finished_cv: Condvar::new(),
             waiters: WaiterRegistry::default(),
             description: Mutex::new(Vec::new()),
+            created_at: Instant::now(),
+            exit_filetime: AtomicU64::new(0),
         });
         self.objects
             .insert(handle, KernelObject::Thread(Arc::clone(&object)));
@@ -691,11 +695,32 @@ pub struct ThreadObject {
     /// The thread's description (`SetThreadDescription`), as UTF-16 units
     /// without a terminator. Empty until the guest names the thread.
     pub description: Mutex<Vec<u16>>,
+    /// Host instant the thread object was created at (`GetThreadTimes`).
+    ///
+    /// WIE has no per-thread host CPU clock to read (macOS exposes
+    /// `CLOCK_THREAD_CPUTIME_ID` only to the calling thread, and the handler
+    /// usually answers for a *different* thread), so guest "CPU time" is the
+    /// elapsed lifetime — an upper bound that moves monotonically, which is
+    /// what a pacing/metrics caller actually depends on. The creation
+    /// `FILETIME` is derived from it at query time (`now - elapsed`), so the
+    /// creation time and the elapsed time cannot disagree.
+    pub created_at: Instant,
+    /// Wall-clock `FILETIME` the thread finished at, `0` while it runs
+    /// (`GetThreadTimes`' `lpExitTime`).
+    pub exit_filetime: AtomicU64,
 }
 
 impl ThreadObject {
     /// Mark finished with `code` and wake joiners.
     pub fn finish(&self, code: u32) {
+        // `GetThreadTimes` reports an exit time only after the thread ended;
+        // 0 is "still running", so the first finish wins.
+        let _ = self.exit_filetime.compare_exchange(
+            0,
+            crate::kernel32::clock::system_time_filetime(),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
         self.exit_code
             .store(code, std::sync::atomic::Ordering::Release);
         if let Ok(mut g) = self.finished.lock() {
@@ -1152,6 +1177,14 @@ pub struct DirectoryWatchObject {
     pub waiters: WaiterRegistry,
     /// False after close/teardown; wakes waiters so they stop blocking.
     pub active: AtomicBool,
+    /// Wake queues of the I/O completion ports a `ReadDirectoryChangesW`
+    /// overlapped read is pending on.
+    ///
+    /// The notify thread has no guest engine, so it cannot fill the guest
+    /// buffer itself; it only wakes the port. The blocked
+    /// `GetQueuedCompletionStatus` then re-checks its port's pending reads and
+    /// completes them with the records `push` queued here.
+    pub io_wake: Mutex<Vec<Arc<crate::pthread::WakeQueue>>>,
     /// The notify watcher, started lazily. `pub(crate)` so the watch module
     /// (`kernel32/file_io/watch.rs`) can create it via
     /// [`DirectoryWatchObject::start_watching`].
@@ -1185,7 +1218,37 @@ impl DirectoryWatchObject {
             cv: Condvar::new(),
             waiters: WaiterRegistry::default(),
             active: AtomicBool::new(true),
+            io_wake: Mutex::new(Vec::new()),
             watcher: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Register a completion port's wake queue as interested in this watch
+    /// (idempotent per queue). Called when an overlapped read arms.
+    pub fn register_io_wake(&self, queue: &Arc<crate::pthread::WakeQueue>) {
+        let mut queues = self.io_wake.lock().unwrap_or_else(|p| p.into_inner());
+        if !queues.iter().any(|q| Arc::ptr_eq(q, queue)) {
+            queues.push(Arc::clone(queue));
+        }
+    }
+
+    /// Drop a port's wake queue (its overlapped read completed or was
+    /// cancelled). Leaves other ports' queues alone.
+    pub fn unregister_io_wake(&self, queue: &Arc<crate::pthread::WakeQueue>) {
+        let mut queues = self.io_wake.lock().unwrap_or_else(|p| p.into_inner());
+        queues.retain(|q| !Arc::ptr_eq(q, queue));
+    }
+
+    /// Wake every `GetQueuedCompletionStatus` parked on a port with a pending
+    /// read on this watch. Tokens/sequence bumps are hints only: each woken
+    /// waiter re-checks its own port for completable reads.
+    fn wake_io(&self) {
+        let queues: Vec<Arc<crate::pthread::WakeQueue>> = {
+            let guard = self.io_wake.lock().unwrap_or_else(|p| p.into_inner());
+            guard.clone()
+        };
+        for queue in queues {
+            queue.wake();
         }
     }
 
@@ -1202,6 +1265,18 @@ impl DirectoryWatchObject {
     /// Non-blocking readiness check (does not consume records).
     pub fn try_wait(&self) -> bool {
         self.is_signaled()
+    }
+
+    /// Whether change records are queued. A closed watch reports `try_wait`
+    /// without having any, and an overlapped read must not answer that with an
+    /// empty completion.
+    pub fn has_records(&self) -> bool {
+        self.pending.lock().is_ok_and(|guard| !guard.is_empty())
+    }
+
+    /// Whether the watch is still open.
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 
     /// Block until a change is pending or the watch closes. Does **not**
@@ -1257,6 +1332,7 @@ impl DirectoryWatchObject {
         self.active.store(false, Ordering::Release);
         self.cv.notify_all();
         self.waiters.wake_all(Wake::Shutdown);
+        self.wake_io();
     }
 
     /// Queue one change record and wake parked waiters.
@@ -1266,6 +1342,7 @@ impl DirectoryWatchObject {
             self.cv.notify_all();
             drop(guard);
             self.waiters.wake_all(Wake::Shutdown);
+            self.wake_io();
         }
     }
 }

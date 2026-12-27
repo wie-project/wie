@@ -57,6 +57,8 @@ crate::soft_dispatch::soft_exports! {
     ("pathisuncserverw", handle_path_is_unc_server_w),
     ("pathisuncserversharea", handle_path_is_unc_server_share_a),
     ("pathisuncserversharew", handle_path_is_unc_server_share_w),
+    ("pathmatchspeca", handle_path_match_spec_a),
+    ("pathmatchspecw", handle_path_match_spec_w),
     ("pathremovebackslasha", handle_path_remove_backslash_a),
     ("pathremovebackslashw", handle_path_remove_backslash_w),
     ("pathremovefilespeca", handle_path_remove_file_spec_a),
@@ -531,6 +533,89 @@ fn path_strip_path(
     ctx.finish(0)
 }
 
+/// `PathMatchSpec`'s `*.*` — the one spec that is not a plain glob.
+const MATCH_ANY_NAME: [u16; 3] = [b'*' as u16, b'.' as u16, b'*' as u16];
+
+/// Glob-match one pattern against `path`: `*` any run of units, `?` exactly
+/// one, everything else literal and ASCII case-insensitive.
+///
+/// Backtracking rather than recursion, so a pathological spec cannot grow the
+/// stack: the remembered `*` position is the only state a retry needs.
+#[must_use]
+fn glob_matches(path: &[u16], pattern: &[u16]) -> bool {
+    let mut path_at = 0;
+    let mut pattern_at = 0;
+    let mut star: Option<usize> = None;
+    let mut star_path_at = 0;
+    while path_at < path.len() {
+        match pattern.get(pattern_at) {
+            Some(&unit) if unit == u16::from(b'?') || fold(unit) == fold(path[path_at]) => {
+                pattern_at += 1;
+                path_at += 1;
+            }
+            Some(&unit) if unit == u16::from(b'*') => {
+                star = Some(pattern_at);
+                star_path_at = path_at;
+                pattern_at += 1;
+            }
+            _ => match star {
+                Some(star_at) => {
+                    pattern_at = star_at + 1;
+                    star_path_at += 1;
+                    path_at = star_path_at;
+                }
+                None => return false,
+            },
+        }
+    }
+    while pattern
+        .get(pattern_at)
+        .is_some_and(|unit| *unit == u16::from(b'*'))
+    {
+        pattern_at += 1;
+    }
+    pattern_at == pattern.len()
+}
+
+/// `BOOL PathMatchSpec(path, spec)`.
+///
+/// A spec is a `;`-separated list of patterns and the call succeeds on any of
+/// them; `*.*` is special-cased to mean "any name at all", which is how a
+/// caller writes "every file" without also requiring a dot in the name.
+#[must_use]
+fn path_matches_spec(path: &[u16], spec: &[u16]) -> bool {
+    spec.split(|unit| *unit == u16::from(b';'))
+        .filter(|pattern| !pattern.is_empty())
+        .any(|pattern| pattern == MATCH_ANY_NAME || glob_matches(path, pattern))
+}
+
+/// `BOOL PathMatchSpec*` — the shared body.
+fn path_match_spec(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    api_name: &str,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let path_va = read_arg(engine, ArgReg::Rcx, api_name)?;
+    let spec_va = read_arg(engine, ArgReg::Rdx, api_name)?;
+    if path_va == 0 || spec_va == 0 {
+        return ctx.finish(0);
+    }
+    let path = read_path(engine, path_va, wide, api_name)?;
+    let spec = read_path(engine, spec_va, wide, api_name)?;
+    ctx.finish(u64::from(path_matches_spec(&path, &spec)))
+}
+
+/// Handles `SHLWAPI.dll!PathMatchSpecA`.
+pub fn handle_path_match_spec_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_match_spec(ctx, false, "PathMatchSpecA")
+}
+
+/// Handles `SHLWAPI.dll!PathMatchSpecW`.
+pub fn handle_path_match_spec_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    path_match_spec(ctx, true, "PathMatchSpecW")
+}
+
 /// `BOOL PathIsRelativeW` / `BOOL PathIsRelativeA` — TRUE when the path is not
 /// absolute, i.e. has neither a drive prefix nor a leading separator.
 ///
@@ -785,4 +870,92 @@ pub fn handle_str_str_i_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 /// Handles `SHLWAPI.dll!StrStrIW`.
 pub fn handle_str_str_i_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     str_str_i(ctx, true, "StrStrIW")
+}
+
+/// The `PathMatchSpec` matcher and its handler, without the guest plumbing the
+/// rest of the module needs.
+#[cfg(test)]
+mod match_spec_tests {
+    use super::{path_matches_spec, read_path};
+    use crate::HandlerContext;
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use wie_cpu::CpuEngine;
+
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn matches(path: &str, spec: &str) -> bool {
+        path_matches_spec(&units(path), &units(spec))
+    }
+
+    #[test]
+    fn star_and_question_mark_are_globs() {
+        assert!(matches("report.txt", "*.txt"));
+        assert!(!matches("report.txt", "*.log"));
+        assert!(matches("a.txt", "?.txt"));
+        assert!(!matches("ab.txt", "?.txt"));
+        assert!(matches("anything", "*"));
+    }
+
+    #[test]
+    fn matching_is_case_insensitive() {
+        assert!(matches("README.TXT", "*.txt"));
+        assert!(matches("readme.txt", "*.TXT"));
+    }
+
+    /// `*.*` means "any name", including one with no dot at all — the single
+    /// place the spec is not a plain glob.
+    #[test]
+    fn star_dot_star_matches_a_name_without_a_dot() {
+        assert!(matches("Makefile", "*.*"));
+        assert!(matches("a.txt", "*.*"));
+    }
+
+    #[test]
+    fn a_semicolon_list_takes_any_of_its_patterns() {
+        assert!(matches("a.tmp", "*.log;*.tmp"));
+        assert!(!matches("a.dat", "*.log;*.tmp"));
+        // An empty spec, and an empty item inside one, match nothing.
+        assert!(!matches("a.txt", ""));
+        assert!(!matches("a.txt", ";;"));
+    }
+
+    /// The handler reads two guest strings and answers a `BOOL`.
+    #[test]
+    fn handler_reads_both_arguments() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        const PATH_VA: u64 = 0x4000;
+        const SPEC_VA: u64 = 0x5000;
+        let mut buffer = Vec::new();
+        for unit in "notes.md".encode_utf16() {
+            buffer.extend_from_slice(&unit.to_le_bytes());
+        }
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        engine.mem_write(PATH_VA, &buffer).expect("write path");
+        buffer.clear();
+        for unit in "*.md".encode_utf16() {
+            buffer.extend_from_slice(&unit.to_le_bytes());
+        }
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        engine.mem_write(SPEC_VA, &buffer).expect("write spec");
+
+        engine.write_rcx(PATH_VA).ok();
+        engine.write_rdx(SPEC_VA).ok();
+        // Through the module's own table, so a missing row fails here too.
+        let result = super::dispatch_shlwapi(
+            &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+            "PathMatchSpecW",
+        )
+        .expect("PathMatchSpecW dispatch")
+        .expect("the export is in the soft table");
+        assert_eq!(result.return_value, 1);
+        assert_eq!(
+            read_path(&mut engine, PATH_VA, true, "probe").expect("read back"),
+            units("notes.md")
+        );
+    }
 }

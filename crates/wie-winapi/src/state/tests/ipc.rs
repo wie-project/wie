@@ -1279,3 +1279,350 @@ fn rpc_com_class_object_registration_across_sessions() {
     .expect("CoRevokeClassObject twice");
     assert_eq!(revoked_again.return_value, 0x8004_01DF, "CO_E_OBJNOTREG");
 }
+
+/// A pagefile-backed section created with no name is process-private, and it
+/// must succeed: Chromium creates its shared-memory regions and its
+/// `FieldTrialAllocator` this way on every startup, and treats a NULL handle as
+/// fatal (`base::TerminateBecauseOutOfMemory`). The handle is the only name it
+/// has, so `NtQuerySection` is the one way to ask what it is — and that is what
+/// sizes the buffer the caller then maps.
+#[test]
+fn mapping_anonymous_pagefile_section_is_private_and_queryable() {
+    const SECTION_BASIC_INFORMATION: u64 = 0;
+    const SECTION_BASIC_SIZE: u32 = 24;
+    const SECTION_INFO_VA: u64 = 0x6000;
+    const RETURN_LENGTH_VA: u64 = 0x6100;
+    const SIZE: u64 = 0x1_0000;
+
+    let (mut engine, mut state) = engine_and_state();
+    // CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x10000, NULL)
+    write_regs(&mut engine, u64::MAX, 0, 4, 0, STACK_TOP);
+    set_arg(&mut engine, 4, SIZE);
+    set_arg(&mut engine, 5, 0);
+    let created = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreateFileMappingW");
+    let handle = created.return_value;
+    assert_ne!(handle, 0, "an unnamed pagefile section must be created");
+    assert_eq!(state.process.last_error, 0);
+    let section = state.ipc().section(handle).expect("the section object");
+    assert_eq!(section.size(), SIZE);
+    assert!(
+        crate::ipc::open_named_section("").is_none(),
+        "an anonymous section joins no registry entry"
+    );
+
+    // The second one is a different section, not the same object again.
+    write_regs(&mut engine, u64::MAX, 0, 4, 0, STACK_TOP);
+    set_arg(&mut engine, 4, SIZE);
+    set_arg(&mut engine, 5, 0);
+    let second = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreateFileMappingW again");
+    assert_ne!(second.return_value, handle);
+    assert!(
+        !Arc::ptr_eq(
+            &state.ipc().section(handle).expect("first section"),
+            &state
+                .ipc()
+                .section(second.return_value)
+                .expect("second section")
+        ),
+        "each anonymous section is its own object"
+    );
+
+    // NtQuerySection(SectionBasicInformation) answers the length the caller
+    // created it with, which is what a shared-buffer caller sizes its view by.
+    write_regs(
+        &mut engine,
+        handle,
+        SECTION_BASIC_INFORMATION,
+        SECTION_INFO_VA,
+        u64::from(SECTION_BASIC_SIZE),
+        STACK_TOP,
+    );
+    set_arg(&mut engine, 4, RETURN_LENGTH_VA);
+    let queried = crate::ntdll::dispatch_ntdll(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        "NtQuerySection",
+    )
+    .expect("dispatch NtQuerySection")
+    .expect("handled");
+    assert_eq!(queried.return_value, 0, "STATUS_SUCCESS");
+    let info = {
+        let mut buffer = [0_u8; SECTION_BASIC_SIZE as usize];
+        engine
+            .mem_read(SECTION_INFO_VA, &mut buffer)
+            .expect("read info");
+        buffer
+    };
+    assert_eq!(
+        u64::from_le_bytes(info[16..24].try_into().expect("Size")),
+        SIZE
+    );
+    assert_eq!(
+        u32::from_le_bytes(info[8..12].try_into().expect("SectionAttributes")),
+        0x0800_0000,
+        "SEC_COMMIT"
+    );
+    assert_eq!(
+        read_guest_u32(&mut engine, RETURN_LENGTH_VA),
+        SECTION_BASIC_SIZE
+    );
+}
+
+/// A section handle's granted access is what `DuplicateHandle` answers, and
+/// that answer is the only way a guest can read it back.
+///
+/// Chromium relies on exactly this: `PlatformSharedMemoryRegion::Take` decides
+/// whether a shared-memory handle is a read-only region or a writable one by
+/// duplicating it for `SECTION_MAP_WRITE` and expecting `ERROR_ACCESS_DENIED`
+/// for the read-only case. A `DuplicateHandle` that always succeeds makes a
+/// read-only region look writable, and the FieldTrial child CHECK-fails.
+#[test]
+fn duplicate_handle_honours_a_section_handles_access() {
+    const PAGE_READONLY: u64 = 0x02;
+    const PAGE_READWRITE: u64 = 0x04;
+    const SECTION_MAP_READ: u32 = 0x04;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const NAME_VA: u64 = 0x5000;
+    const DUPLICATE_OUT: u64 = 0x4800;
+
+    let name = unique("read-only-section");
+    let (mut engine, mut state) = engine_and_state();
+    write_guest_utf16(&mut engine, NAME_VA, &name);
+    write_regs(&mut engine, u64::MAX, 0, PAGE_READONLY, 0, STACK_TOP);
+    set_arg(&mut engine, 4, 64);
+    set_arg(&mut engine, 5, NAME_VA);
+    let created = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreateFileMappingW");
+    let read_only = created.return_value;
+    assert_ne!(read_only, 0, "a read-only section still creates a handle");
+    assert_eq!(
+        state
+            .ipc()
+            .section_handle(read_only)
+            .expect("handle entry")
+            .access,
+        crate::ipc::SECTION_READ_ACCESS,
+        "PAGE_READONLY grants no writable view"
+    );
+
+    // The writable duplicate Chromium asks for: refused, and nothing written.
+    engine.mem_write(DUPLICATE_OUT, &0_u64.to_le_bytes()).ok();
+    write_regs(
+        &mut engine,
+        u64::MAX,
+        read_only,
+        u64::MAX,
+        DUPLICATE_OUT,
+        STACK_TOP,
+    );
+    set_arg(&mut engine, 4, u64::from(crate::ipc::SECTION_MAP_WRITE));
+    set_arg(&mut engine, 5, 0);
+    set_arg(&mut engine, 6, 0);
+    let refused = kernel32::handle_duplicate_handle(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("DuplicateHandle");
+    assert_eq!(refused.return_value, 0, "SECTION_MAP_WRITE is not granted");
+    assert_eq!(state.process.last_error, ERROR_ACCESS_DENIED);
+    assert_eq!(read_guest_u64(&mut engine, DUPLICATE_OUT), 0);
+
+    // A readable duplicate is granted, and it grants only what it asked for.
+    write_regs(
+        &mut engine,
+        u64::MAX,
+        read_only,
+        u64::MAX,
+        DUPLICATE_OUT,
+        STACK_TOP,
+    );
+    set_arg(&mut engine, 4, u64::from(SECTION_MAP_READ));
+    set_arg(&mut engine, 5, 0);
+    set_arg(&mut engine, 6, 0);
+    let copied = kernel32::handle_duplicate_handle(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("DuplicateHandle read");
+    assert_eq!(copied.return_value, 1);
+    let copy = read_guest_u64(&mut engine, DUPLICATE_OUT);
+    assert_ne!(copy, read_only, "a fresh handle value");
+    assert_eq!(
+        state.ipc().section_handle(copy).expect("copy entry").access,
+        SECTION_MAP_READ
+    );
+
+    // A writable section grants the writable duplicate, and the copy keeps the
+    // access it asked for.
+    write_regs(&mut engine, u64::MAX, 0, PAGE_READWRITE, 0, STACK_TOP);
+    set_arg(&mut engine, 4, 64);
+    set_arg(&mut engine, 5, 0);
+    let writable = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreateFileMappingW pagefile");
+    write_regs(
+        &mut engine,
+        u64::MAX,
+        writable.return_value,
+        u64::MAX,
+        DUPLICATE_OUT,
+        STACK_TOP,
+    );
+    set_arg(&mut engine, 4, u64::from(crate::ipc::SECTION_MAP_WRITE));
+    set_arg(&mut engine, 5, 0);
+    set_arg(&mut engine, 6, 0);
+    let granted = kernel32::handle_duplicate_handle(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("DuplicateHandle write");
+    assert_eq!(granted.return_value, 1);
+    assert_eq!(state.process.last_error, 0);
+    assert_eq!(
+        state
+            .ipc()
+            .section_handle(read_guest_u64(&mut engine, DUPLICATE_OUT))
+            .expect("writable copy entry")
+            .access,
+        crate::ipc::SECTION_MAP_WRITE
+    );
+}
+
+/// A section's content reaches the section object only when a view is flushed.
+///
+/// A child copies the section when it maps it, so a parent's live view has to be
+/// published before the inheritance snapshot — otherwise the child maps zeros
+/// (Chromium's `FieldTrialAllocator` calls that "Corruption detected in
+/// shared-memory segment" and kills the process).
+#[test]
+fn spawn_publishes_the_parents_live_section_view() {
+    const FILE_MAP_WRITE: u64 = 0x2;
+    const NAME_VA: u64 = 0x5000;
+    const HEADER: &[u8] = b"WIE-FT-HEADER";
+
+    let name = unique("flush-section");
+    let (mut engine, mut parent) = engine_and_state();
+    write_guest_utf16(&mut engine, NAME_VA, &name);
+    write_regs(&mut engine, u64::MAX, 0, 4, 0, STACK_TOP);
+    set_arg(&mut engine, 4, 4096);
+    set_arg(&mut engine, 5, NAME_VA);
+    let created = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut parent,
+    ))
+    .expect("CreateFileMappingW");
+    let mapping = created.return_value;
+    assert_ne!(mapping, 0, "named section handle");
+
+    write_regs(&mut engine, mapping, FILE_MAP_WRITE, 0, 0, STACK_TOP);
+    set_arg(&mut engine, 4, 4096);
+    let mapped = kernel32::handle_map_view_of_file(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut parent,
+    ))
+    .expect("MapViewOfFile");
+    let base = mapped.return_value;
+    assert_ne!(base, 0, "a view of the section");
+    engine.mem_write(base, HEADER).expect("write the header");
+
+    // Writing the view is invisible to the section until it is flushed, which is
+    // why the spawn has to do it.
+    let section = parent.ipc().section(mapping).expect("the section");
+    assert_ne!(
+        section.read_range(0, HEADER.len() as u64),
+        HEADER,
+        "a live view is a copy, not an alias"
+    );
+
+    parent.ipc().set_inheritable(mapping, true);
+    let inherited = crate::kernel32::ipc::inherited_handles(&mut parent);
+    assert_eq!(inherited.len(), 1, "one inheritable section");
+    crate::kernel32::ipc::flush_section_views(&mut engine, &mut parent, &inherited);
+    assert_eq!(
+        parent
+            .ipc()
+            .section(mapping)
+            .expect("the section")
+            .read_range(0, HEADER.len() as u64),
+        HEADER,
+        "the spawn publishes what the parent wrote"
+    );
+
+    // A second session mapping the inherited handle now sees those bytes.
+    let (mut child_engine, mut child) = engine_and_state();
+    crate::port::apply_inherited_spawn(&mut child, &inherited, None);
+    write_regs(&mut child_engine, mapping, 0x4, 0, 0, STACK_TOP);
+    set_arg(&mut child_engine, 4, HEADER.len() as u64);
+    let child_view = kernel32::handle_map_view_of_file(&mut HandlerContext::new(
+        &mut child_engine,
+        test_environment(),
+        &mut child,
+    ))
+    .expect("MapViewOfFile in the child");
+    let mut seen = vec![0_u8; HEADER.len()];
+    child_engine
+        .mem_read(child_view.return_value, &mut seen)
+        .expect("read the child's view");
+    assert_eq!(seen, HEADER, "the child reads the parent's content");
+}
+
+/// `NtQuerySection` on a handle that is not a section is `STATUS_INVALID_HANDLE`,
+/// and on a class WIE does not model it is `STATUS_INVALID_INFO_CLASS` — it
+/// never invents a size.
+#[test]
+fn nt_query_section_rejects_what_it_cannot_answer() {
+    let (mut engine, mut state) = engine_and_state();
+    write_regs(&mut engine, 0xDEAD, 0, 0x6000, 24, STACK_TOP);
+    set_arg(&mut engine, 4, 0);
+    let invalid = crate::ntdll::dispatch_ntdll(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        "NtQuerySection",
+    )
+    .expect("dispatch NtQuerySection")
+    .expect("handled");
+    assert_eq!(invalid.return_value, 0xC000_0008, "STATUS_INVALID_HANDLE");
+
+    // A real section, but asked for its image information: not an image.
+    write_regs(&mut engine, u64::MAX, 0, 4, 0, STACK_TOP);
+    set_arg(&mut engine, 4, 0x1000);
+    set_arg(&mut engine, 5, 0);
+    let created = kernel32::handle_create_file_mapping_w(&mut HandlerContext::new(
+        &mut engine,
+        test_environment(),
+        &mut state,
+    ))
+    .expect("CreateFileMappingW");
+    write_regs(&mut engine, created.return_value, 1, 0x6000, 24, STACK_TOP);
+    set_arg(&mut engine, 4, 0);
+    let wrong_class = crate::ntdll::dispatch_ntdll(
+        &mut HandlerContext::new(&mut engine, test_environment(), &mut state),
+        "NtQuerySection",
+    )
+    .expect("dispatch NtQuerySection")
+    .expect("handled");
+    assert_eq!(
+        wrong_class.return_value, 0xC000_0003,
+        "STATUS_INVALID_INFO_CLASS"
+    );
+}

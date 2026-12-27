@@ -528,6 +528,19 @@ pub trait CpuEngine: Send {
     /// Register/stack failure.
     fn return_from_win64_api(&mut self, rax: u64) -> Result<u64, CpuError>;
 
+    /// The guest `rip` a preemption slice cut the vCPU on, when the backend
+    /// parked a partially-executed unit for its next leg.
+    ///
+    /// [`Self::read_rip`] answers with the *unit entry* the backend was
+    /// executing, which names a function but not the instruction: a slice cuts a
+    /// translation wherever the timer fires, and the parked host `pc` is the only
+    /// record of where. A diagnostic reader (the `WIE_RUNTIME_PROFILE`
+    /// `thread_rips:` block) is the only caller, so the default is `None` and a
+    /// backend that cannot say does not guess.
+    fn parked_rip(&mut self) -> Option<u64> {
+        None
+    }
+
     /// # Errors
     fn read_rip(&mut self) -> Result<u64, CpuError>;
     /// # Errors
@@ -706,6 +719,9 @@ impl CpuEngine for Box<dyn CpuEngine> {
     fn return_from_win64_api(&mut self, rax: u64) -> Result<u64, CpuError> {
         (**self).return_from_win64_api(rax)
     }
+    fn parked_rip(&mut self) -> Option<u64> {
+        (**self).parked_rip()
+    }
     fn read_rip(&mut self) -> Result<u64, CpuError> {
         (**self).read_rip()
     }
@@ -822,6 +838,17 @@ pub enum CpuBackend {
 }
 
 impl CpuBackend {
+    /// The backend's name, for the log line and the report: `vm` for translated
+    /// code in a Hypervisor.framework VM, `iced` for the interpreter.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Iced { .. } => "iced",
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Vm { .. } => "vm",
+        }
+    }
+
     pub fn engine(&self) -> &dyn CpuEngine {
         match self {
             Self::Iced { engine, .. } => &**engine,
@@ -872,8 +899,23 @@ pub fn open_cpu() -> Result<CpuBackend, CpuError> {
                 return Err(CpuError::Message(format!("WIE_CPU=vm: {e}")));
             }
             Err(e) => {
-                VM_UNAVAILABLE.store(true, Ordering::Relaxed);
-                tracing::warn!(error = %e, "VM backend unavailable, using the iced interpreter");
+                // Only a VM that cannot exist *at all* is a fact about the
+                // process. A guest child whose session could not attach (every
+                // vCPU slot or guest-physical span in use) leaves a VM the
+                // parent is still running on, and turning the report to `iced`
+                // would misname the backend the parent actually uses.
+                if !vm::machine_opened() {
+                    VM_UNAVAILABLE.store(true, Ordering::Relaxed);
+                    tracing::warn!(
+                        error = %e,
+                        "VM backend unavailable, using the iced interpreter"
+                    );
+                } else {
+                    tracing::warn!(
+                        error = %e,
+                        "guest session could not join the shared VM, using the iced interpreter"
+                    );
+                }
             }
         }
     }

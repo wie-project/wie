@@ -15,6 +15,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod api_ring;
 mod asm_utils;
 mod guest_callback;
 mod guest_heap_accel;
@@ -29,6 +30,7 @@ mod memory;
 mod mt_runtime;
 mod quantum;
 mod session;
+mod thread_rips;
 mod trace;
 
 pub use gui_loop::{GuiControl, GuiOutcome, run_windowed};

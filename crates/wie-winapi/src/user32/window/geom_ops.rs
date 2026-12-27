@@ -1,10 +1,11 @@
-//! Geometry-changing window operations: `MoveWindow` (move/resize) and the
-//! `SetWindowPos` z-order tracking (split from `geom.rs` / the former
-//! `window.rs`).
+//! Geometry-changing window operations: `MoveWindow` (move/resize) and
+//! `SetWindowPos` (move/resize/visibility/z-order), split from `geom.rs` / the
+//! former `window.rs`.
 
-use super::class::find_window_mut;
+use super::class::{find_window, find_window_mut};
 use crate::capability::PresentAccess;
 use crate::kernel32::low_u32;
+use crate::state::WindowFlags;
 use crate::user32::{
     Context, FAKE_WINDOW_HANDLE, HandlerContext, Result, WinApiHandlerResult, low_i32,
 };
@@ -33,11 +34,22 @@ pub fn handle_move_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     // MoveWindow returns nonzero for the legacy fake window (which drives the
     // host winit window through the single-window WindowState fields) and for
     // any known window record; only an unknown handle fails (returns 0).
+    // `forward_geometry` is whether a TOP-LEVEL window actually moved — the
+    // host-forwarding gate below (children own no host window).
+    let mut forward_geometry = false;
+
     let success = if window_handle == FAKE_WINDOW_HANDLE {
-        state.window_state().window_x = x;
-        state.window_state().window_y = y;
-        state.window_state().window_width = width;
-        state.window_state().window_height = height;
+        let window = state.window_state();
+        forward_geometry = (
+            window.window_x,
+            window.window_y,
+            window.window_width,
+            window.window_height,
+        ) != (x, y, width, height);
+        window.window_x = x;
+        window.window_y = y;
+        window.window_width = width;
+        window.window_height = height;
 
         if repaint_raw != 0
             && let Some(window) = find_window_mut(state, window_handle)
@@ -54,6 +66,8 @@ pub fn handle_move_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
         // and the client rect tracks the new size. MoveWindow carries no
         // visibility state, so `visible` stays untouched (the placement
         // branch derives it from showCmd).
+        forward_geometry = window.parent_handle.as_u64() == 0
+            && (window.x, window.y, window.width, window.height) != (x, y, width, height);
         window.x = x;
         window.y = y;
         window.width = width;
@@ -75,36 +89,169 @@ pub fn handle_move_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
         false
     };
 
+    // Host-forwarding: a moved/resized TOP-LEVEL window drives the winit
+    // window, so record the new geometry and wake the presenter (the same
+    // seam `SetWindowPlacement` / `SetWindowPos` use). Children composite into
+    // their parent's surface and own no host window.
+    if forward_geometry {
+        let window_state = state.window_state();
+        window_state.host_geometry_request = Some((x, y, width, height));
+        window_state.host_geometry_hwnd = Some(window_handle);
+        state.wake_presenter();
+    }
+
     let return_value = u64::from(success);
 
     ctx.finish(return_value)
 }
 /// Handles `USER32.dll!SetWindowPos`.
 ///
-/// Only the z-order (`hWndInsertAfter`) is tracked here: HWND_TOP /
-/// HWND_BOTTOM reorder the guest's top-level list (the host presenter
-/// mirrors that list into its NSWindows). The geometry (x/y/cx/cy) moves are
-/// handled by `SetWindowPlacement` / `MoveWindow`, so they are ignored —
-/// matching the pre-lane stub, which accepted the placement without
-/// maintaining a full window manager.
+/// Applies the move/size/visibility part of the request to the window record
+/// (or the legacy fake window's `WindowState` geometry fields) and tracks
+/// the z-order (`hWndInsertAfter`): HWND_TOP / HWND_BOTTOM reorder the guest's
+/// top-level list, which the host presenter mirrors into its NSWindows.
 ///
-/// The whole handler is [`PresentAccess`] work — read four arguments and a flag
-/// word, then reorder the presenter's top-level list — so the z-order mapping
-/// lives in [`apply_z_order`], which can reach nothing else (ADR-0005 stage 2).
+/// The `SWP_*` escapes are honored as on Windows: `SWP_NOSIZE` / `SWP_NOMOVE`
+/// keep the current extent, `SWP_SHOWWINDOW` / `SWP_HIDEWINDOW` set the
+/// visibility bit, `SWP_NOREDRAW` suppresses the invalidation that a
+/// geometry or visibility change otherwise asks for, and `SWP_NOZORDER` skips
+/// the stacking. A top-level window that actually moved forwards its new rect
+/// to the host presenter (see `handle_set_window_placement`) so the winit
+/// window follows without waiting for the next frame publish.
 pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
     let window_handle = read_arg(engine, ArgReg::Rcx, "SetWindowPos")?;
     let insert_after = read_arg(engine, ArgReg::Rdx, "SetWindowPos")?;
-    let _x = read_arg(engine, ArgReg::R8, "SetWindowPos")?;
-    let _y = read_arg(engine, ArgReg::R9, "SetWindowPos")?;
+    let x_raw = read_arg(engine, ArgReg::R8, "SetWindowPos")?;
+    let y_raw = read_arg(engine, ArgReg::R9, "SetWindowPos")?;
 
-    // cx, cy and flags spill to the stack; only flags is consulted.
+    // cx, cy and flags spill to the stack: the Win64 ABI's 5th..7th slots.
+    let cx_raw = arg(engine, 4).context("failed to read SetWindowPos cx")?;
+    let cy_raw = arg(engine, 5).context("failed to read SetWindowPos cy")?;
     let flags = low_u32(arg(engine, 6)?, "SetWindowPos flags")
         .context("failed to read SetWindowPos flags")?;
 
+    let x = low_i32(x_raw, "SetWindowPos x")?;
+    let y = low_i32(y_raw, "SetWindowPos y")?;
+    let cx = low_i32(cx_raw, "SetWindowPos cx")?;
+    let cy = low_i32(cy_raw, "SetWindowPos cy")?;
+
+    // The current geometry: SWP_NOSIZE / SWP_NOMOVE keep these components, and
+    // the diff against them decides whether the window actually moved (the
+    // host-forwarding and invalidation gate). An unknown handle has no entry
+    // to update, and real Windows fails the call.
+    let current = if window_handle == FAKE_WINDOW_HANDLE {
+        let window = state.window_state();
+        Some((
+            window.window_x,
+            window.window_y,
+            window.window_width,
+            window.window_height,
+        ))
+    } else {
+        find_window(state, window_handle)
+            .map(|window| (window.x, window.y, window.width, window.height))
+    };
+
+    let Some((old_x, old_y, old_width, old_height)) = current else {
+        return ctx.finish(0);
+    };
+
+    let new_x = if flags & SWP_NOMOVE == 0 { x } else { old_x };
+    let new_y = if flags & SWP_NOMOVE == 0 { y } else { old_y };
+    let new_width = if flags & SWP_NOSIZE == 0 {
+        cx
+    } else {
+        old_width
+    };
+    let new_height = if flags & SWP_NOSIZE == 0 {
+        cy
+    } else {
+        old_height
+    };
+
+    let geometry_changed =
+        (new_x, new_y, new_width, new_height) != (old_x, old_y, old_width, old_height);
+    let resized = (new_width, new_height) != (old_width, old_height);
+
+    // SWP_SHOWWINDOW / SWP_HIDEWINDOW are the only visibility inputs; without
+    // either the record keeps its current state.
+    let requested_visible = if flags & SWP_SHOWWINDOW != 0 {
+        Some(true)
+    } else if flags & SWP_HIDEWINDOW != 0 {
+        Some(false)
+    } else {
+        None
+    };
+
     // SWP_NOZORDER (0x0004): the caller explicitly leaves the z-order alone.
     if flags & SWP_NOZORDER == 0 {
-        apply_z_order(&mut *ctx.state, window_handle, insert_after);
+        apply_z_order(&mut *state, window_handle, insert_after);
+    }
+
+    let mut top_level = window_handle == FAKE_WINDOW_HANDLE;
+    let mut visible_changed = false;
+    // The owner of a moved child: its vacated rect stays in the owner surface
+    // until the owner repaints (see `handle_show_window`'s hide path).
+    let mut owner_to_repaint = None;
+
+    if window_handle == FAKE_WINDOW_HANDLE {
+        let window = state.window_state();
+        window.window_x = new_x;
+        window.window_y = new_y;
+        window.window_width = new_width;
+        window.window_height = new_height;
+        if let Some(visible) = requested_visible {
+            visible_changed = window.window_visible != visible;
+            window.window_visible = visible;
+        }
+    } else if let Some(window) = find_window_mut(state, window_handle) {
+        top_level = window.parent_handle.as_u64() == 0;
+        window.x = new_x;
+        window.y = new_y;
+        window.width = new_width;
+        window.height = new_height;
+        if flags & SWP_NOSIZE == 0 {
+            // The outer rect is what SetWindowPos sets; the client rect keeps
+            // its window-relative origin and tracks the new size.
+            window.client_rect = (0, 0, new_width, new_height);
+        }
+        if let Some(visible) = requested_visible {
+            visible_changed = window.visible != visible;
+            window.visible = visible;
+        }
+        if flags & SWP_NOREDRAW == 0 && (geometry_changed || visible_changed) {
+            window.invalidated = true;
+            // Showing or resizing refills the client with the class-brush
+            // background before the guest paints (mirrors ShowWindow and
+            // SetWindowPlacement); a plain move only needs the repaint.
+            if resized || (visible_changed && window.visible) {
+                window.flags.insert(WindowFlags::ERASE_BACKGROUND);
+            }
+        }
+        if geometry_changed && !top_level {
+            owner_to_repaint = Some(window.parent_handle.as_u64());
+        }
+    }
+
+    if flags & SWP_NOREDRAW == 0 && (geometry_changed || visible_changed) {
+        if let Some(owner) = owner_to_repaint
+            && let Some(window) = find_window_mut(state, owner)
+        {
+            window.invalidated = true;
+            window.flags.insert(WindowFlags::ERASE_BACKGROUND);
+        }
+        // Bumps the TOP-LEVEL content revision of whichever window this is: a
+        // child resolves to its ancestor, the surface that composites it.
+        crate::present::PresentState::request_paint(state, window_handle);
+    }
+
+    if top_level && geometry_changed {
+        let window_state = state.window_state();
+        window_state.host_geometry_request = Some((new_x, new_y, new_width, new_height));
+        window_state.host_geometry_hwnd = Some(window_handle);
+        state.wake_presenter();
     }
 
     ctx.finish(1)
@@ -113,8 +260,8 @@ pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 /// Map `hWndInsertAfter` onto a presenter z-order move.
 ///
 /// Takes the presenter capability rather than the state: reordering the
-/// top-level list is the only effect this handler has on the emulator, and the
-/// signature is what holds it to that.
+/// top-level list is the only effect the z-order mapping may have, and the
+/// signature is what holds it to that (ADR-0005 stage 2).
 fn apply_z_order(state: &mut dyn PresentAccess, window_handle: u64, insert_after: u64) {
     let hwnd = crate::handles::Hwnd::from(window_handle);
     // hWndInsertAfter read as its SIGNED sentinel values: HWND_TOP = 0,
@@ -132,8 +279,23 @@ fn apply_z_order(state: &mut dyn PresentAccess, window_handle: u64, insert_after
     }
 }
 
+/// `SetWindowPos` flag bit: keep the current width and height.
+const SWP_NOSIZE: u32 = 0x0001;
+
+/// `SetWindowPos` flag bit: keep the current x and y.
+const SWP_NOMOVE: u32 = 0x0002;
+
 /// `SetWindowPos` flag bit that leaves the z-order untouched.
 const SWP_NOZORDER: u32 = 0x0004;
+
+/// `SetWindowPos` flag bit: do not invalidate the window for a repaint.
+const SWP_NOREDRAW: u32 = 0x0008;
+
+/// `SetWindowPos` flag bit: show the window.
+const SWP_SHOWWINDOW: u32 = 0x0040;
+
+/// `SetWindowPos` flag bit: hide the window.
+const SWP_HIDEWINDOW: u32 = 0x0080;
 
 /// `hWndInsertAfter` sentinel: place the window above all non-topmost
 /// windows (`(HWND)-1` as u64).

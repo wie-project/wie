@@ -167,19 +167,6 @@ pub use crate::kernel32::WinApiHandlerResult;
 /// inside every park — because a fired threadpool timer is a guest thread start,
 /// exactly like `CreateThread`.
 pub use crate::kernel32::os_floor::poll_threadpool;
-/// The wake a parked `GetQueuedCompletionStatus(Ex)` waits on, plus the two
-/// calls that complete or cancel one.
-///
-/// `GetQueuedCompletionStatus(Ex)` parks through
-/// [`HostParkReason::IocpWait`]: the handler sampled the port's generation,
-/// stashed the pending park, and returned. The runtime then resolves the
-/// [`IocpWake`], waits on it **without** the WinAPI lock, records the outcome
-/// with [`finish_iocp_park`], and re-enters the handler, which dequeues the
-/// packet the wake announced (or answers `WAIT_TIMEOUT`). [`wake_all_iocp_waiters`]
-/// is the teardown companion of [`Scheduler::wake_all_waiters`].
-pub use crate::kernel32::os_floor::{
-    IocpWake, finish_iocp_park, resolve_iocp_wake, wake_all_iocp_waiters,
-};
 pub use crate::state::{
     GuestCallbackRequest, HandlerContext, HostParkReason, InitOnceCallbackRequest, OuterReturn,
     WinApiControlSignal, WinApiEnvironment, WinApiState,
@@ -289,7 +276,7 @@ pub use crate::kernel32::complete_init_once;
 pub use crate::kernel32::{
     mount_host_file, open_guest_path, resolve_cs_queue, resolve_wait_target,
 };
-pub use crate::pthread::take_park;
+pub use crate::pthread::{PtPark, WakeQueue, take_park};
 pub use crate::seh::guest_backtrace;
 pub use crate::seh::{continue_pending, dispatch_hardware_fault};
 pub use crate::sync_obj::CvWaitQueue;
@@ -467,8 +454,15 @@ pub fn apply_inherited_spawn(
         }
     }
     if !handles.is_empty() {
+        // The values, not just the count: a child's command line names the
+        // handles it was given (`--field-trial-handle`, `--mojo-…`), so a
+        // disagreement here is invisible from the count alone.
+        let values: Vec<u64> = handles
+            .iter()
+            .map(crate::port::InheritedHandle::handle)
+            .collect();
         tracing::debug!(
-            handles = handles.len(),
+            handles = ?values,
             std_redirected = std_handles.is_some(),
             "inherited handles applied to the child session"
         );

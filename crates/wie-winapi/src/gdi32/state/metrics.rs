@@ -285,3 +285,263 @@ pub fn handle_set_bk_mode(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 
     ctx.finish(u64::from(previous))
 }
+
+/// `GDI_ERROR` — the `DWORD` a GDI query returns when it has no data to hand
+/// back (wingdi.h).
+const GDI_ERROR: u64 = 0xFFFF_FFFF;
+
+/// The advance `GetCharWidthW` reports for every glyph.
+///
+/// WIE keeps no per-character width table: the guest shapes its own text, and
+/// the widths are only ever used to size a control, so one fixed advance (the
+/// same fallback `TEXTMETRIC` average width) answers every code point.
+const CHAR_WIDTH_PX: i32 = 8;
+
+/// Cap on the characters one `GetCharWidthW` fills: the range comes straight
+/// from the guest, and a hostile `[0, 0xFFFF_FFFF]` must not size a host loop.
+const MAX_CHAR_WIDTHS: u32 = 4096;
+
+/// The face `GetTextFaceA` reports for a DC with no font of its own — the
+/// shell's default UI face.
+const DEFAULT_FACE_NAME: &str = "Segoe UI";
+
+/// Handles `GDI32.dll!GetCharWidthW` — fills the caller's buffer with
+/// [`CHAR_WIDTH_PX`] per character of `[first, last]` and reports success.
+///
+/// An inverted range reports the documented failure `0` and writes nothing.
+pub fn handle_get_char_width_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let _hdc = read_arg(engine, ArgReg::Rcx, "GetCharWidthW")?;
+    let first = low_u32(
+        read_arg(engine, ArgReg::Rdx, "GetCharWidthW")?,
+        "GetCharWidthW first",
+    )?;
+    let last = low_u32(
+        read_arg(engine, ArgReg::R8, "GetCharWidthW")?,
+        "GetCharWidthW last",
+    )?;
+    let buffer_va = read_arg(engine, ArgReg::R9, "GetCharWidthW")?;
+
+    if last < first {
+        return ctx.finish(0);
+    }
+    let count = last
+        .saturating_sub(first)
+        .saturating_add(1)
+        .min(MAX_CHAR_WIDTHS);
+    if buffer_va != 0 {
+        let mut widths = Vec::with_capacity(usize::try_from(count).unwrap_or(0).saturating_mul(4));
+        for _ in 0..count {
+            widths.extend_from_slice(&CHAR_WIDTH_PX.to_le_bytes());
+        }
+        crate::guest_memory::write_bytes(engine, buffer_va, &widths)
+            .context("failed to write the GetCharWidthW widths")?;
+    }
+    ctx.finish(1)
+}
+
+/// Handles `GDI32.dll!GetFontData` — [`GDI_ERROR`]: no TrueType table is
+/// served, so the guest takes its own font-file fallback.
+pub fn handle_get_font_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    crate::gdi32::finish_after_discarding(ctx, 5, GDI_ERROR)
+}
+
+/// Handles `GDI32.dll!GetOutlineTextMetricsW` — `0`: there are no outline
+/// metrics to copy.
+pub fn handle_get_outline_text_metrics_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    crate::gdi32::finish_after_discarding(ctx, 3, 0)
+}
+
+/// Handles `GDI32.dll!GetTextFaceA` — the DC's font face as an ANSI string,
+/// NUL terminated, returning the characters copied (NUL included).
+///
+/// A NULL buffer asks for the length the copy would need, as MSDN documents.
+pub fn handle_get_text_face_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let hdc = read_arg(engine, ArgReg::Rcx, "GetTextFaceA")?;
+    let buffer_chars = read_arg(engine, ArgReg::Rdx, "GetTextFaceA")?;
+    let name_va = read_arg(engine, ArgReg::R8, "GetTextFaceA")?;
+
+    // Owned: the name borrows the DC records, and `ctx.finish` needs `ctx`.
+    let face = dc_face_name(state, hdc).to_owned();
+    if name_va == 0 {
+        return ctx.finish(u64::try_from(face.len()).unwrap_or(0).saturating_add(1));
+    }
+    let capacity = usize::try_from(buffer_chars & 0xFFFF_FFFF).unwrap_or(0);
+    if capacity == 0 {
+        return ctx.finish(0);
+    }
+    // `face` is ASCII by construction (see `dc_face_name`), so a byte prefix is
+    // a character prefix.
+    let copied = face.len().min(capacity.saturating_sub(1));
+    let mut bytes = Vec::with_capacity(copied.saturating_add(1));
+    bytes.extend_from_slice(face.as_bytes().get(..copied).unwrap_or_default());
+    bytes.push(0);
+    crate::guest_memory::write_bytes(engine, name_va, &bytes)
+        .context("failed to write the GetTextFaceA name")?;
+    ctx.finish(u64::try_from(bytes.len()).unwrap_or(0))
+}
+
+/// The ANSI face name of the DC's selected font, or [`DEFAULT_FACE_NAME`] when
+/// the DC has none — or one whose name is not ASCII and so cannot be spelled in
+/// an ANSI buffer.
+fn dc_face_name(state: &WinApiState, hdc: u64) -> &str {
+    state
+        .try_gdi_state()
+        .and_then(|gdi| {
+            let dc = gdi.find_dc(Hdc::from(hdc))?;
+            gdi.find_font(dc.selected_font?)
+        })
+        .map(|font| font.family.as_str())
+        .filter(|family| !family.is_empty() && family.is_ascii())
+        .unwrap_or(DEFAULT_FACE_NAME)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use wie_cpu::{CpuEngine, IcedCpu};
+
+    /// A guest scratch page inside the mapped test pages.
+    const SCRATCH: u64 = 0x8000;
+    const STACK_TOP: u64 = 0x100_FF00;
+    /// A DC handle that names no record — the handlers in this module answer
+    /// for it exactly as they do for a NULL one.
+    const UNKNOWN_DC: u64 = 0x6810_0000;
+
+    /// Dispatch `handler` with register arguments `args` and return its RAX.
+    fn call(
+        engine: &mut IcedCpu,
+        state: &mut WinApiState,
+        handler: fn(&mut HandlerContext<'_>) -> Result<WinApiHandlerResult>,
+        args: &[u64],
+    ) -> u64 {
+        engine
+            .write_rcx(args.first().copied().unwrap_or(0))
+            .expect("rcx");
+        engine
+            .write_rdx(args.get(1).copied().unwrap_or(0))
+            .expect("rdx");
+        engine
+            .write_r8(args.get(2).copied().unwrap_or(0))
+            .expect("r8");
+        engine
+            .write_r9(args.get(3).copied().unwrap_or(0))
+            .expect("r9");
+        engine.write_rsp(STACK_TOP).expect("rsp");
+        handler(&mut HandlerContext::new(engine, test_environment(), state))
+            .expect("handler should succeed")
+            .return_value
+    }
+
+    /// `GetCharWidthW` writes one `i32` advance per character of the range and
+    /// stops there.
+    #[test]
+    fn get_char_width_w_fills_one_width_per_character() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        // Sentinel fill: a write past the requested range would show up below.
+        engine
+            .mem_write(SCRATCH, &[0xFF_u8; 128])
+            .expect("seed scratch");
+        let (first, last) = (u64::from(b'A'), u64::from(b'Z'));
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_char_width_w,
+                &[UNKNOWN_DC, first, last, SCRATCH]
+            ),
+            1,
+            "GetCharWidthW succeeds"
+        );
+        let count = usize::try_from(last - first + 1).expect("26 characters");
+        let mut bytes = vec![0_u8; count.saturating_mul(4)];
+        engine.mem_read(SCRATCH, &mut bytes).expect("read widths");
+        for width in bytes.as_chunks::<4>().0 {
+            assert_eq!(
+                i32::from_le_bytes(*width),
+                CHAR_WIDTH_PX,
+                "one advance each"
+            );
+        }
+        let mut past = [0_u8; 4];
+        engine
+            .mem_read(
+                SCRATCH.saturating_add(u64::try_from(bytes.len()).expect("byte length")),
+                &mut past,
+            )
+            .expect("read past the widths");
+        assert_eq!(past, [0xFF; 4], "nothing written past the range");
+    }
+
+    /// An inverted character range reports failure instead of filling a buffer.
+    #[test]
+    fn get_char_width_w_rejects_an_inverted_range() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_char_width_w,
+                &[UNKNOWN_DC, u64::from(b'Z'), u64::from(b'A'), SCRATCH]
+            ),
+            0,
+            "an inverted range is a failure"
+        );
+    }
+
+    /// `GetTextFaceA` names the default face for a DC with no font selected,
+    /// and answers the required length for a NULL buffer.
+    #[test]
+    fn get_text_face_a_writes_the_default_face() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let written = call(
+            &mut engine,
+            &mut state,
+            handle_get_text_face_a,
+            &[UNKNOWN_DC, 32, SCRATCH],
+        );
+        let expected = u64::try_from(DEFAULT_FACE_NAME.len()).expect("length") + 1;
+        assert_eq!(written, expected, "characters copied, NUL included");
+        let mut name = vec![0_u8; usize::try_from(expected).expect("length")];
+        engine.mem_read(SCRATCH, &mut name).expect("read the face");
+        assert_eq!(
+            name,
+            DEFAULT_FACE_NAME
+                .as_bytes()
+                .iter()
+                .copied()
+                .chain([0])
+                .collect::<Vec<u8>>(),
+            "NUL-terminated face name"
+        );
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_text_face_a,
+                &[UNKNOWN_DC, 0, SCRATCH]
+            ),
+            0,
+            "a zero-length buffer copies nothing"
+        );
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                handle_get_text_face_a,
+                &[UNKNOWN_DC, 0, 0]
+            ),
+            expected,
+            "a NULL buffer asks for the required length"
+        );
+    }
+}

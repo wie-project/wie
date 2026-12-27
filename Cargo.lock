@@ -3810,6 +3810,7 @@ dependencies = [
  "ab_glyph",
  "ahash",
  "anyhow",
+ "des",
  "dirs",
  "encoding_rs",
  "fontdb",

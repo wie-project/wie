@@ -120,6 +120,62 @@ pub(crate) fn sleep_unless(duration: Duration, mut dying: impl FnMut() -> bool) 
     }
 }
 
+/// Longest a parked `HostParkReason::PthreadWait` blocks without looking for
+/// process death, alongside the tokens its wake queue delivers.
+const PARK_WAKE_CAP: Duration = Duration::from_millis(50);
+
+/// Block on the host park the handler queued for `tid`, outside the WinAPI
+/// lock, then let the caller re-enter that handler — which re-checks its own
+/// condition with whatever guest timeout is left.
+///
+/// The handler samples the wake queue's sequence while it still holds the
+/// WinAPI lock, then returns the park signal. This registers on the same
+/// queue's waiter registry *before* it re-reads that sequence, so a wake
+/// landing between the two is seen rather than lost. The slice the handler
+/// chose caps the block: it is the handler's own liveness bound (a parked
+/// `TerminateThread` / `ExitProcess` is noticed by the re-entry, not by a
+/// token), which is why an idle thread re-enters a handful of times per
+/// second instead of once per millisecond. A spurious re-entry — no queued
+/// park — yields briefly so the handler can re-check right away.
+pub(crate) fn park_on_queued_wake(
+    winapi: &Mutex<WinApiState>,
+    stats: &LockWaitStats,
+    tid: u32,
+    drain: &mut dyn FnMut(),
+) {
+    // Pending CreateThread spawns start before the park, not after it: a
+    // thread about to block may be the one whose peer is still unstarted.
+    drain();
+    let (park, inbox) = {
+        let mut winapi_state = lock_wait(winapi, stats);
+        let inbox = winapi_state.wake_hub().inbox_for(tid);
+        (wie_winapi::port::take_park(&mut winapi_state, tid), inbox)
+    };
+    let Some(park) = park else {
+        std::thread::sleep(Duration::from_millis(1));
+        return;
+    };
+    let deadline = Instant::now() + park.slice;
+    park.queue.enter_wait(&inbox);
+    loop {
+        if park.queue.observe() != park.observed {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        // Read under the lock and release it before the wait: the thread that
+        // will wake us needs the same mutex to publish its wake.
+        let dying = { lock_wait(winapi, stats).is_process_dying() };
+        if dying {
+            break;
+        }
+        drain();
+        inbox.wait_bounded(Some(deadline), PARK_WAKE_CAP);
+    }
+    park.queue.exit_wait(&inbox);
+}
+
 /// One thread counted as inside guest code, for as long as this lives.
 struct RunningQuantum(Arc<AtomicUsize>);
 
@@ -362,6 +418,41 @@ pub(crate) fn dispatch_worker_policy(
             if let Some(WinApiControlSignal::ExitThread { code }) = e.downcast_ref() {
                 return Ok(Step::ExitThread(*code));
             }
+            // A worker that raised an exception nobody handled ends the
+            // PROCESS, not just itself: record the code the primary must
+            // report, stop every peer, and leave the guest at the raise site
+            // instead of resuming a frame that no longer exists.
+            if let Some(WinApiControlSignal::UnhandledException { code }) = e.downcast_ref() {
+                let recent = crate::api_ring::snapshot(core.soft_apis());
+                winapi_state.scheduler().set_exit_code(*code);
+                winapi_state.scheduler().mark_process_dying();
+                winapi_state.scheduler().broadcast_shutdown();
+                winapi_state.flush_console();
+                tracing::error!(
+                    code = format_args!("{code:#x}"),
+                    tid = winapi_state.active_tid(),
+                    last_apis = %recent.join(" <- "),
+                    "unhandled exception ends the process"
+                );
+                return Ok(Step::ExitThread(*code));
+            }
+            // `TerminateProcess` on this session's own process: the guest asked
+            // to end the PROCESS and Windows does not resume it, so the code
+            // the primary reports is this one. Returning instead would execute
+            // whatever the caller left behind — Chromium leaves an `int3`, which
+            // turned a deliberate exit into `[FAULT] exc=0x80000003`.
+            if let Some(WinApiControlSignal::TerminateProcess { code }) = e.downcast_ref() {
+                winapi_state.scheduler().set_exit_code(*code);
+                winapi_state.scheduler().mark_process_dying();
+                winapi_state.scheduler().broadcast_shutdown();
+                winapi_state.flush_console();
+                tracing::warn!(
+                    code = format_args!("{code:#x}"),
+                    tid = winapi_state.active_tid(),
+                    "TerminateProcess ends the process from a worker thread"
+                );
+                return Ok(Step::ExitThread(*code));
+            }
             if let Some(WinApiControlSignal::HostPark { reason }) = e.downcast_ref() {
                 winapi_state.publish_last_error_to_guest(core.engine());
                 // Flush coalesced publishes only when the worker is about
@@ -425,6 +516,35 @@ pub(crate) fn dispatch_worker_policy(
                     },
                 });
                 return Ok(Step::Next);
+            }
+            if let Some(WinApiControlSignal::ChildProcessSpawnRequested {
+                host_path,
+                guest_args,
+                // Informational today: the child always builds the standard
+                // WIE guest env.
+                inherit_environment: _,
+                inherited,
+                std_handles,
+            }) = e.downcast_ref()
+            {
+                // Chromium launches its renderer, GPU and utility children from
+                // worker threads. The spawn body is the primary pump's
+                // (`session/child_spawn.rs`): it drops the WinAPI lock around
+                // the child build and its host thread, then writes the handles
+                // into THIS thread's pending slot so the handler's re-entry
+                // completes on the thread that called `CreateProcessW`.
+                let caller_tid = winapi_state.active_tid();
+                return Ok(crate::session::child_spawn::spawn_child_process(
+                    core,
+                    guard,
+                    caller_tid,
+                    crate::session::child_spawn::ChildSpawnRequest {
+                        host_path: host_path.clone(),
+                        guest_args: guest_args.clone(),
+                        inherited: inherited.clone(),
+                        std_handles: *std_handles,
+                    },
+                ));
             }
             tracing::warn!(
                 tid = format_args!("{:#x}", winapi_state.active_tid()),
@@ -496,6 +616,15 @@ impl<'a> QuantumCore<'a> {
     /// Soft fake-API table the hook range resolves through.
     pub(crate) fn soft_apis(&self) -> &crate::hooks::SoftApiTable {
         &self.config.soft_apis
+    }
+
+    /// Guest TID of this session's primary thread.
+    ///
+    /// A child session's primary thread carries the same constant, so the
+    /// child-spawn body reports it as the child's `dwThreadId` from either the
+    /// primary pump or a worker.
+    pub(crate) fn primary_tid(&self) -> u32 {
+        self.config.primary_tid.0
     }
 
     /// Run `f` with the engine and the WinAPI lock held. The lock is released
@@ -1118,11 +1247,13 @@ impl<'a> QuantumCore<'a> {
                     invalid_memory: result.invalid_memory,
                 };
                 if outcome.invalid_memory.hit {
+                    let soft_apis = self.soft_apis().clone();
                     crate::session::fault_capture(
                         self.engine,
                         &guard,
                         guard.active_tid(),
                         &outcome.invalid_memory,
+                        &soft_apis,
                     );
                     // Route through guest SEH before terminating.
                     match wie_winapi::port::dispatch_hardware_fault(
@@ -1257,6 +1388,11 @@ impl<'a> QuantumCore<'a> {
         // load when profiling is off (see `LockWaitStats::mark_holder`).
         let (wait_stats, tid) = (self.lock_wait_stats, u64::from(self.tid));
         let _holder = wait_stats.mark_holder(tid, address);
+        // Remember this stop for the fault report (see `crate::api_ring`): the
+        // handler that answered wrongly a few stops before a trap is what
+        // names the cause, and the guest prints nothing when the trap is the
+        // crash. One relaxed store, no formatting, no lock.
+        crate::api_ring::record(address);
         // Dispatch — the delegate owns the guard (bridges / callbacks / child
         // spawns release and re-acquire the lock through the core).
         hooks.dispatch(self, guard, &resolved, address, api_index)
@@ -1319,11 +1455,10 @@ impl<'a> QuantumCore<'a> {
                 Some(result)
             }
             HostParkReason::PthreadWait => {
-                // Pthread parking is handled through WakeQueue inside the
-                // handler. Yield briefly so the next handler re-entry can
-                // check the condition.
-                drain();
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                // The handler queued a park on its own wake queue: block on it
+                // so an idle worker sleeps until the wake lands instead of
+                // re-entering the handler every millisecond.
+                park_on_queued_wake(self.winapi, self.lock_wait_stats, self.tid, drain);
                 None
             }
             HostParkReason::Sleep { milliseconds } => {
@@ -1375,36 +1510,6 @@ impl<'a> QuantumCore<'a> {
                 {
                     let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
                     winapi_state.scheduler().finish_cv_park(self.tid, woken);
-                }
-                if !woken && Self::is_process_dying(winapi, stats) {
-                    on_dying();
-                }
-                None
-            }
-            HostParkReason::IocpWait {
-                port,
-                observed_gen,
-                timeout_ms,
-            } => {
-                // Park on the port's wake outside the WinAPI lock, record the
-                // outcome, and re-enter: the handler dequeues the announced
-                // packet or answers WAIT_TIMEOUT.
-                drain();
-                let wake = {
-                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
-                    wie_winapi::port::resolve_iocp_wake(&mut winapi_state, port)
-                };
-                let winapi = self.winapi;
-                let stats = self.lock_wait_stats;
-                let woken = wake.is_some_and(|wake| {
-                    wake.wait(observed_gen, timeout_ms, || {
-                        drain();
-                        Self::is_process_dying(winapi, stats)
-                    })
-                });
-                {
-                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
-                    wie_winapi::port::finish_iocp_park(&mut winapi_state, self.tid, woken);
                 }
                 if !woken && Self::is_process_dying(winapi, stats) {
                     on_dying();
@@ -1501,6 +1606,7 @@ mod tests {
     use std::collections::VecDeque;
     use wie_cpu::{CodeHookOutcome, InvalidMemoryAccess};
     use wie_pe::ProcessIdentity;
+    use wie_winapi::port::{PtPark, WakeQueue};
 
     // ── Mock engine ─────────────────────────────────────────────────────
 
@@ -2181,6 +2287,74 @@ mod tests {
         assert!(winapi_state.is_process_dying());
     }
 
+    /// A worker that calls `TerminateProcess(GetCurrentProcess(), code)` ends
+    /// the PROCESS with that code and never returns to the guest.
+    ///
+    /// The guest's own backstop is what makes "returns" wrong: Chromium's
+    /// `Process::TerminateCurrentProcessImmediately` ends the call with an
+    /// `int3`, so a returning handler produced `[FAULT] exc=0x80000003` and a
+    /// child that read as crashed instead of exiting with its code.
+    #[test]
+    fn default_dispatch_ends_the_process_on_terminate_process_of_itself() {
+        let (mut config, winapi, heap, stats) = test_env();
+        let (terminate_va, _) = config
+            .soft_apis
+            .intern("KERNEL32.dll", "TerminateProcess", 0)
+            .expect("intern");
+        let mut engine = mock_engine();
+        engine.rcx = u64::MAX; // GetCurrentProcess()
+        engine.rdx = 7;
+        engine.script.push_back(hook_run(terminate_va));
+        let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
+        let mut hooks = DefaultHooks;
+
+        let step = core.step(&mut hooks).expect("step");
+        assert!(
+            matches!(step, Step::ExitThread(7)),
+            "the calling thread leaves with the code, got {step:?}"
+        );
+        let winapi_state = lock(&winapi);
+        assert!(winapi_state.is_process_dying(), "peers must stop too");
+        assert_eq!(
+            winapi_state.worker_exit_code(),
+            Some(7),
+            "the primary reports the code the guest asked for"
+        );
+    }
+
+    /// A worker that raises an unhandled exception ends the PROCESS: the
+    /// policy records the code the primary must report, marks the process
+    /// dying so its peers stop, and leaves the thread — it does not resume the
+    /// frame after the `RaiseException`, which on Chromium's out-of-memory path
+    /// re-raises forever.
+    #[test]
+    fn default_dispatch_ends_the_process_on_an_unhandled_exception() {
+        let (mut config, winapi, heap, stats) = test_env();
+        let (raise_va, _) = config
+            .soft_apis
+            .intern("KERNEL32.dll", "RaiseException", 0)
+            .expect("intern");
+        let mut engine = mock_engine();
+        engine.rcx = 0xE000_0008;
+        engine.rdx = 1; // EXCEPTION_NONCONTINUABLE
+        engine.script.push_back(hook_run(raise_va));
+        let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
+        let mut hooks = DefaultHooks;
+
+        let step = core.step(&mut hooks).expect("step");
+        assert!(
+            matches!(step, Step::ExitThread(0xE000_0008)),
+            "the raising thread exits with the exception code, got {step:?}"
+        );
+        let winapi_state = lock(&winapi);
+        assert!(winapi_state.is_process_dying(), "peers must stop too");
+        assert_eq!(
+            winapi_state.worker_exit_code(),
+            Some(0xE000_0008),
+            "the primary reports the code the raise named"
+        );
+    }
+
     /// `claim_hook_locked` runs before the callback trampoline / SEH / resolve
     /// path and can claim the hook (primary: the static DllMain return).
     #[test]
@@ -2353,6 +2527,130 @@ mod tests {
              for a {SLEEP_MS} ms sleep"
         );
     }
+
+    // ── Event-driven `PthreadWait` park ─────────────────────────────────
+
+    /// A `PthreadWait` park sleeps on the queue the handler queued, ends on the
+    /// wake rather than on its slice, and holds no WinAPI lock meanwhile.
+    ///
+    /// The three properties are one: a blocking API (`GetQueuedCompletion
+    /// Status(INFINITE)`, a contended `LockFileEx`, a pthread mutex) is woken by
+    /// a peer that needs the same mutex to publish the wake.
+    #[test]
+    fn pthread_wait_park_ends_on_the_queued_wake_and_holds_no_winapi_lock() {
+        const SLICE: Duration = Duration::from_millis(2_000);
+        const WAKE_DELAY: Duration = Duration::from_millis(400);
+        const PROBE_DELAY: Duration = Duration::from_millis(100);
+        const PROBE_BOUND: Duration = Duration::from_millis(200);
+
+        let (config, winapi, heap, stats) = test_env();
+        let queue = WakeQueue::new();
+        let tid = config.primary_tid.0;
+        {
+            let mut state = lock(&winapi);
+            state.pthread().parks.insert(
+                tid,
+                PtPark {
+                    queue: Arc::clone(&queue),
+                    observed: queue.observe(),
+                    slice: SLICE,
+                },
+            );
+        }
+
+        let waker = std::thread::spawn(move || {
+            std::thread::sleep(WAKE_DELAY);
+            queue.wake();
+        });
+        let probe_state = Arc::clone(&winapi);
+        let probe = std::thread::spawn(move || {
+            std::thread::sleep(PROBE_DELAY);
+            let t0 = Instant::now();
+            drop(lock(&probe_state));
+            t0.elapsed()
+        });
+
+        let mut engine = mock_engine();
+        let t0 = Instant::now();
+        {
+            let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
+            assert_eq!(
+                core.park(HostParkReason::PthreadWait, &mut || {}, &mut || {}),
+                None,
+                "a retry park completes nothing — the handler re-checks"
+            );
+        }
+        let waited = t0.elapsed();
+        waker.join().expect("waker thread");
+        let probe_wait = probe.join().expect("probe thread");
+
+        assert!(
+            waited >= WAKE_DELAY,
+            "the park must block until the wake arrives, returned after {waited:?}"
+        );
+        assert!(
+            waited < SLICE / 2,
+            "the wake must end the park, not its {SLICE:?} slice: {waited:?}"
+        );
+        assert!(
+            probe_wait < PROBE_BOUND,
+            "a PthreadWait park must hold no WinAPI lock: the probe waited \
+             {probe_wait:?} for a park that lasted {waited:?}"
+        );
+    }
+
+    /// The re-entry rate an idle worker parked in a blocking call sees: once
+    /// per handler slice (the handler's own liveness bound), not once per
+    /// millisecond as the old `sleep(1ms)` retry did.
+    ///
+    /// Measured the way the runtime measures it — queue the park, block, count
+    /// the re-entry — with the 50 ms slice `GetQueuedCompletionStatus` uses.
+    #[test]
+    fn an_idle_pthread_wait_park_re_enters_per_slice_not_per_millisecond() {
+        const WINDOW: Duration = Duration::from_millis(200);
+        const SLICE: Duration = Duration::from_millis(50);
+        const MAX_RE_ENTRIES: usize = 12;
+
+        let (config, winapi, heap, stats) = test_env();
+        let queue = WakeQueue::new();
+        let tid = config.primary_tid.0;
+        let mut engine = mock_engine();
+        let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
+
+        let started = Instant::now();
+        let mut re_entries: usize = 0;
+        while started.elapsed() < WINDOW {
+            // What the handler does when the port hands it nothing.
+            {
+                let mut state = lock(&winapi);
+                state.pthread().parks.insert(
+                    tid,
+                    PtPark {
+                        queue: Arc::clone(&queue),
+                        observed: queue.observe(),
+                        slice: SLICE,
+                    },
+                );
+            }
+            assert_eq!(
+                core.park(HostParkReason::PthreadWait, &mut || {}, &mut || {}),
+                None
+            );
+            re_entries = re_entries.saturating_add(1);
+        }
+
+        assert!(
+            re_entries >= 2,
+            "the park must return for the handler to re-check its deadline"
+        );
+        assert!(
+            re_entries <= MAX_RE_ENTRIES,
+            "an idle parked worker re-entered {re_entries} times in {WINDOW:?}; \
+             a per-millisecond retry reads ~{}",
+            WINDOW.as_millis()
+        );
+    }
+
     // ── Lock-free VA fast path ──────────────────────────────────────────
 
     /// `VirtualAlloc` (a string-dispatched soft entry) is handled with only the

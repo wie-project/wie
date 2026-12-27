@@ -209,7 +209,7 @@ pub use state::{DisplayMetrics, MessageQueueIdlePolicy, PrintJobRequest};
 // names this crate's own modules reach through the root are listed; everything
 // else `state` defines stays inside `state`.
 pub(crate) use state::{
-    DllId, FileHandle, FindFileHandle, FindHandle, FlsSlot, GetProcAddressCacheEntry,
+    DllId, FileByteLock, FileHandle, FindFileHandle, FindHandle, FlsSlot, GetProcAddressCacheEntry,
     GlobalAtomRecord, GuestCallbackRequest, GuestStdinMode, HandlerContext, HostFileMount,
     HostParkReason, InitOnceCallbackRequest, ModuleHandle, OpenGuestFile, OuterReturn,
     QueuedWindowMessage, RegistryKey, RegistryKeyHandle, ResourceHandle, ResourceRecord,

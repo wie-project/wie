@@ -295,7 +295,14 @@ pub fn handle_close_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
             crate::guest_io_host::unregister_open_file(engine, state, handle).ok()
         });
         state.file_io.open_files.remove(&handle);
+        // Drop the NT directory-enumeration cursor: the scan belongs to the
+        // handle, and a handle value must not resume another directory's walk.
+        state.file_io.dir_scans.remove(&handle);
         // Drop any directory-watch anchor for this handle (stops the watcher).
+        // An overlapped `ReadDirectoryChangesW` still in flight on it completes
+        // first, with `ERROR_OPERATION_ABORTED`, so a thread blocked in
+        // `GetQueuedCompletionStatus` sees the close instead of hanging.
+        crate::kernel32::os_floor::abort_pending_read(engine, state, handle);
         if let Some(watch) = state.kernel.sync.watch_handles.remove(&handle) {
             watch.deactivate();
         }
@@ -495,50 +502,361 @@ pub fn handle_set_file_pointer_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     };
     ctx.finish(return_value)
 }
-/// Handles `KERNEL32.dll!SetEndOfFile`.
-pub fn handle_set_end_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+/// `FILE_INFO_BY_HANDLE_CLASS` values `SetFileInformationByHandle` answers.
+/// Only the ones a caller cannot learn another way are listed: the file-id and
+/// link classes are handled by `GetFileInformationByHandleEx`-style queries
+/// nowhere in WIE, and an unknown class must fail, not be guessed.
+const FILE_BASIC_INFO_CLASS: u64 = 0;
+const FILE_RENAME_INFO_CLASS: u64 = 3;
+const FILE_DISPOSITION_INFO_CLASS: u64 = 4;
+const FILE_ALLOCATION_INFO_CLASS: u64 = 5;
+const FILE_END_OF_FILE_INFO_CLASS: u64 = 6;
+const FILE_DISPOSITION_INFO_EX_CLASS: u64 = 21;
+
+/// Byte width of `FILE_BASIC_INFO` (winbase.h, x64): four `LARGE_INTEGER`
+/// timestamps then `FileAttributes`.
+const FILE_BASIC_INFO_SIZE: u64 = 40;
+/// `FILE_DISPOSITION_INFO_EX` flag: the file is deleted when it is closed.
+const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x1;
+/// `FILE_DISPOSITION_INFO_EX` flag: the delete is POSIX-style (the handle
+/// keeps working on the unlinked file).
+const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x2;
+/// `FILE_DISPOSITION_INFO_EX` flag: delete at handle close rather than now.
+const FILE_DISPOSITION_FLAG_ON_CLOSE: u32 = 0x8;
+
+/// Handles `KERNEL32.dll!SetFileInformationByHandle`.
+///
+/// The classes a caller reaches through a handle it already holds — and which
+/// therefore have no other Win32 spelling — are answered here: `FileBasicInfo`
+/// (accepted; WIE keeps no timestamps and derives attributes from the host
+/// file), `FileRenameInfo` (renames through the VFS, like `MoveFileEx`, and
+/// re-points the open handle at the new path), `FileDispositionInfo` /
+/// `FileDispositionInfoEx` (mark the handle's file for deletion at close, the
+/// same flag `FILE_FLAG_DELETE_ON_CLOSE` sets), `FileAllocationInfo` (accepted:
+/// no allocation is reserved) and `FileEndOfFileInfo` (`SetEndOfFile` with an
+/// explicit length). Everything else is `ERROR_INVALID_PARAMETER`, which is
+/// what Windows answers for a class the file does not support — a plausible
+/// success would let a caller believe an operation happened.
+pub fn handle_set_file_information_by_handle(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
-    let return_value = if is_open_file_handle(state, handle) {
-        let (streaming, host, cursor, path, null_device) = {
-            let open_file = find_open_file(state, handle).context("open file vanished")?;
-            (
-                open_file.streaming,
-                open_file.host_path.clone(),
-                open_file.cursor,
-                open_file.path.clone(),
-                open_file.null_device,
-            )
-        };
-        if null_device {
-            // The device holds nothing, so "set end of file" at any offset
-            // leaves it empty. Reporting success keeps a caller's flush-and-
-            // truncate sequence moving.
-        } else if streaming {
-            if let Some(host) = host {
-                drop(crate::vfs::host_set_len(&host, cursor));
+    let class = engine.read_rdx()? & u64::from(u32::MAX);
+    let info_va = engine.read_r8()?;
+    let info_len = engine.read_r9()? & u64::from(u32::MAX);
+
+    if info_va == 0 {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    let return_value = match class {
+        FILE_BASIC_INFO_CLASS => set_basic_info(ctx, handle, info_va, info_len)?,
+        FILE_RENAME_INFO_CLASS => set_rename_info(ctx, handle, info_va, info_len)?,
+        FILE_DISPOSITION_INFO_CLASS => set_disposition_info(ctx, handle, info_va, info_len)?,
+        FILE_DISPOSITION_INFO_EX_CLASS => set_disposition_info_ex(ctx, handle, info_va, info_len)?,
+        FILE_ALLOCATION_INFO_CLASS => {
+            // The size is a hint: WIE backs files with host files and a
+            // `Vec<u8>`, and neither reserves. Accepted so a caller's
+            // preallocate-then-write sequence is not refused.
+            if info_len < 8 || !is_open_file_handle(ctx.state, handle) {
+                ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+                0
+            } else {
+                ctx.state.process.last_error = 0;
+                1
             }
-        } else {
-            if let Some(open_file) = find_open_file_mut(state, handle) {
-                let len = usize::try_from(cursor).unwrap_or(0);
-                open_file.bytes.resize(len, 0);
-                // Buffered bytes mutated: the host file no longer matches them.
-                open_file.host_dirty = true;
-            }
-            sync_open_bytes_to_virtual(state, &path, handle);
-            persist_open_file_to_host(state, handle);
-            // Publish the resized size into the guest handle table.
-            let _ = crate::guest_io_host::sync_slot_from_host(engine, state, handle).ok();
         }
-        state.process.last_error = 0;
-        1
-    } else {
-        state.process.last_error = ERROR_INVALID_HANDLE;
-        0
+        FILE_END_OF_FILE_INFO_CLASS => set_end_of_file_info(ctx, handle, info_va, info_len)?,
+        _ => {
+            ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+            0
+        }
     };
     ctx.finish(return_value)
 }
+
+/// `FileBasicInfo`: the four timestamps and the attribute word, with 0 meaning
+/// "leave unchanged" — which here is the only outcome available, because WIE
+/// stamps no guest-visible time (its `SetFileTime` is the same best-effort
+/// success) and attributes follow the host file. The call is answered TRUE so
+/// a caller that always sets a modification time after writing does not treat
+/// it as a failed write.
+fn set_basic_info(
+    ctx: &mut HandlerContext<'_>,
+    handle: u64,
+    info_va: u64,
+    info_len: u64,
+) -> Result<u64> {
+    if info_len < FILE_BASIC_INFO_SIZE || !is_open_file_handle(ctx.state, handle) {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return Ok(0);
+    }
+    let mut buffer = [0_u8; FILE_BASIC_INFO_SIZE as usize];
+    ctx.engine.mem_read(info_va, &mut buffer)?;
+    let attributes = u32::from_le_bytes(buffer[32..36].try_into().unwrap_or_default());
+    tracing::debug!(
+        handle,
+        attributes,
+        "SetFileInformationByHandle: FileBasicInfo accepted (timestamps not modelled)"
+    );
+    ctx.state.process.last_error = 0;
+    Ok(1)
+}
+
+/// `FileRenameInfo`: `ReplaceIfExists`, `RootDirectory`, `FileNameLength` and
+/// the UTF-16 name.
+///
+/// x64 layout (winbase.h): the union of `ReplaceIfExists`/`Flags` is one byte
+/// at 0, `RootDirectory` at 8, `FileNameLength` at 16 and `FileName` at 20.
+/// Renaming a *file-backed* open handle is the case that matters (a write-temp
+/// -then-rename sequence renames the very file it has open): the handle is
+/// re-pointed at the new guest path once the VFS rename lands, or the next
+/// flush would recreate the old name.
+fn set_rename_info(
+    ctx: &mut HandlerContext<'_>,
+    handle: u64,
+    info_va: u64,
+    info_len: u64,
+) -> Result<u64> {
+    const RENAME_INFO_FIXED: u64 = 20;
+    if info_len < RENAME_INFO_FIXED + 2 {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return Ok(0);
+    }
+    if !is_open_file_handle(ctx.state, handle) {
+        ctx.state.process.last_error = ERROR_INVALID_HANDLE;
+        return Ok(0);
+    }
+    let mut header = [0_u8; RENAME_INFO_FIXED as usize];
+    ctx.engine.mem_read(info_va, &mut header)?;
+    let root_directory = u64::from_le_bytes(header[8..16].try_into().unwrap_or_default());
+    let name_length = u32::from_le_bytes(header[16..20].try_into().unwrap_or_default());
+    let available = info_len.saturating_sub(RENAME_INFO_FIXED);
+    let bytes_to_read = u64::from(name_length).min(available);
+    let Ok(units) = usize::try_from(bytes_to_read / 2) else {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return Ok(0);
+    };
+    let mut name_bytes = vec![0_u8; units.saturating_mul(2)];
+    if units > 0 {
+        ctx.engine
+            .mem_read(info_va.saturating_add(RENAME_INFO_FIXED), &mut name_bytes)?;
+    }
+    let mut name_units: Vec<u16> = name_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    while name_units.last().copied() == Some(0) {
+        name_units.pop();
+    }
+    let name = String::from_utf16_lossy(&name_units);
+    if name.is_empty() {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return Ok(0);
+    }
+    // A name relative to `RootDirectory` is resolved against the directory
+    // handle's guest path; an absolute one against the session cwd.
+    let (from, target) = {
+        let Some(open_file) = find_open_file(ctx.state, handle) else {
+            ctx.state.process.last_error = ERROR_INVALID_HANDLE;
+            return Ok(0);
+        };
+        let from = open_file.path.to_string();
+        let target = if root_directory != 0 {
+            match find_open_file(ctx.state, root_directory) {
+                Some(directory) if directory.is_directory() => {
+                    format!("{}\\{}", directory.path.trim_end_matches('\\'), name)
+                }
+                _ => {
+                    ctx.state.process.last_error = ERROR_INVALID_HANDLE;
+                    return Ok(0);
+                }
+            }
+        } else {
+            name
+        };
+        (from, target)
+    };
+    let renamed = super::file_io::finish_move_file(ctx.state, &from, &target);
+    if renamed == 0 {
+        tracing::warn!(from = %from, to = %target, "SetFileInformationByHandle: rename refused");
+        return Ok(0);
+    }
+    // Re-point the open handle at the file's new names, so a later flush
+    // writes there instead of resurrecting the old path.
+    ctx.state.file_io.sync_volumes();
+    let cwd = ctx.state.file_io.cwd_utf8();
+    let full = resolve_full_windows_path(&cwd, &target);
+    let host = crate::vfs::guest_path_to_host(&ctx.state.file_io.volumes, &full)
+        .map(|map| std::sync::Arc::from(map.host));
+    if let Some(open_file) = find_open_file_mut(ctx.state, handle) {
+        open_file.path = std::sync::Arc::from(full.as_str());
+        if host.is_some() {
+            open_file.host_path = host;
+        }
+    }
+    tracing::debug!(handle, from = %from, to = %full, "SetFileInformationByHandle: FileRenameInfo");
+    ctx.state.process.last_error = 0;
+    Ok(1)
+}
+
+/// `FileDispositionInfo`: one `BOOLEAN DeleteFile`, the delete-pending flag
+/// `FILE_FLAG_DELETE_ON_CLOSE` sets — the file goes away when its last handle
+/// closes, and the handle keeps working until then.
+fn set_disposition_info(
+    ctx: &mut HandlerContext<'_>,
+    handle: u64,
+    info_va: u64,
+    info_len: u64,
+) -> Result<u64> {
+    if info_len < 1 {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return Ok(0);
+    }
+    if !is_open_file_handle(ctx.state, handle) {
+        ctx.state.process.last_error = ERROR_INVALID_HANDLE;
+        return Ok(0);
+    }
+    let mut flag = [0_u8; 1];
+    ctx.engine.mem_read(info_va, &mut flag)?;
+    let delete = flag.first().copied().unwrap_or(0) != 0;
+    if let Some(open_file) = find_open_file_mut(ctx.state, handle) {
+        open_file.delete_on_close = delete;
+    }
+    tracing::debug!(
+        handle,
+        delete,
+        "SetFileInformationByHandle: FileDispositionInfo"
+    );
+    ctx.state.process.last_error = 0;
+    Ok(1)
+}
+
+/// `FileDispositionInfoEx`: a `DWORD` flag word.
+///
+/// `DELETE|ON_CLOSE` is the same deferred delete as `FileDispositionInfo`.
+/// `DELETE` with `POSIX_SEMANTICS` unlinks now on Windows; WIE's files are
+/// host files behind a guest path, so the closest faithful answer is the same
+/// deferred delete — recorded as such rather than refused, because a caller
+/// that asked for POSIX semantics gets its file removed either way.
+fn set_disposition_info_ex(
+    ctx: &mut HandlerContext<'_>,
+    handle: u64,
+    info_va: u64,
+    info_len: u64,
+) -> Result<u64> {
+    if info_len < 4 {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return Ok(0);
+    }
+    if !is_open_file_handle(ctx.state, handle) {
+        ctx.state.process.last_error = ERROR_INVALID_HANDLE;
+        return Ok(0);
+    }
+    let mut word = [0_u8; 4];
+    ctx.engine.mem_read(info_va, &mut word)?;
+    let flags = u32::from_le_bytes(word);
+    let delete = flags & FILE_DISPOSITION_FLAG_DELETE != 0;
+    if delete
+        && flags & FILE_DISPOSITION_FLAG_ON_CLOSE == 0
+        && flags & FILE_DISPOSITION_FLAG_POSIX_SEMANTICS != 0
+    {
+        tracing::debug!(
+            handle,
+            "SetFileInformationByHandle: POSIX-semantics delete deferred to close"
+        );
+    }
+    if let Some(open_file) = find_open_file_mut(ctx.state, handle) {
+        open_file.delete_on_close = delete;
+    }
+    ctx.state.process.last_error = 0;
+    Ok(1)
+}
+
+/// `FileEndOfFileInfo`: one `LARGE_INTEGER EndOfFile` — `SetEndOfFile` with an
+/// explicit length instead of the handle's cursor.
+fn set_end_of_file_info(
+    ctx: &mut HandlerContext<'_>,
+    handle: u64,
+    info_va: u64,
+    info_len: u64,
+) -> Result<u64> {
+    if info_len < 8 {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return Ok(0);
+    }
+    if !is_open_file_handle(ctx.state, handle) {
+        ctx.state.process.last_error = ERROR_INVALID_HANDLE;
+        return Ok(0);
+    }
+    let mut buffer = [0_u8; 8];
+    ctx.engine.mem_read(info_va, &mut buffer)?;
+    let length = u64::from_le_bytes(buffer);
+    let resized = resize_open_file(ctx, handle, length)?;
+    Ok(resized)
+}
+
+/// Handles `KERNEL32.dll!SetEndOfFile` — truncate (or extend) at the cursor.
+pub fn handle_set_end_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let cursor = match find_open_file(ctx.state, handle) {
+        Some(open_file) => open_file.cursor,
+        None => {
+            ctx.state.process.last_error = ERROR_INVALID_HANDLE;
+            return ctx.finish(0);
+        }
+    };
+    let resized = resize_open_file(ctx, handle, cursor)?;
+    ctx.finish(resized)
+}
+
+/// Truncate or extend the open file `handle` to `length` bytes.
+///
+/// The body `SetEndOfFile` (at the handle's cursor) and `SetFileInformationByHandle`'s
+/// `FileEndOfFileInfo` (at an explicit length) share — one implementation so a
+/// streaming host file and a buffered guest file cannot diverge between them.
+fn resize_open_file(ctx: &mut HandlerContext<'_>, handle: u64, length: u64) -> Result<u64> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    if !is_open_file_handle(state, handle) {
+        state.process.last_error = ERROR_INVALID_HANDLE;
+        return Ok(0);
+    }
+    let (streaming, host, path, null_device) = {
+        let open_file = find_open_file(state, handle).context("open file vanished")?;
+        (
+            open_file.streaming,
+            open_file.host_path.clone(),
+            open_file.path.clone(),
+            open_file.null_device,
+        )
+    };
+    if null_device {
+        // The device holds nothing, so a resize at any length leaves it empty.
+        // Reporting success keeps a caller's flush-and-truncate sequence moving.
+    } else if streaming {
+        if let Some(host) = host {
+            drop(crate::vfs::host_set_len(&host, length));
+        }
+    } else {
+        if let Some(open_file) = find_open_file_mut(state, handle) {
+            let len = usize::try_from(length).unwrap_or(0);
+            open_file.bytes.resize(len, 0);
+            // Buffered bytes mutated: the host file no longer matches them.
+            open_file.host_dirty = true;
+        }
+        sync_open_bytes_to_virtual(state, &path, handle);
+        persist_open_file_to_host(state, handle);
+        // Publish the resized size into the guest handle table.
+        let _ = crate::guest_io_host::sync_slot_from_host(engine, state, handle).ok();
+    }
+    state.process.last_error = 0;
+    Ok(1)
+}
+
 /// Handles `KERNEL32.dll!FlushFileBuffers`.
 pub(crate) fn file_attributes_for_path(state: &WinApiState, path: &str) -> u64 {
     let normalized = path.trim();
@@ -586,6 +904,19 @@ pub(crate) fn collect_find_entries(
     state: &WinApiState,
     full_pattern: &str,
 ) -> Vec<crate::vfs::DirEntry> {
+    let (dir, mask) = crate::vfs::split_find_pattern(full_pattern);
+    collect_dir_entries(state, &dir, &mask)
+}
+
+/// List one directory (`dir`, an already-split guest path) filtered by `mask`.
+///
+/// The `NtQueryDirectoryFile` walk calls this directly: its `FileName` is a
+/// mask relative to an open handle, with no pattern to split.
+pub(crate) fn collect_dir_entries(
+    state: &WinApiState,
+    dir: &str,
+    mask: &str,
+) -> Vec<crate::vfs::DirEntry> {
     let mounts_ref: Vec<(String, std::path::PathBuf)> = state
         .file_io
         .host_file_mounts
@@ -606,8 +937,7 @@ pub(crate) fn collect_find_entries(
         virtual_files: &virtuals_ref,
         synthetic_dirs: crate::vfs::DEFAULT_SYNTHETIC_DIRS,
     };
-    let (dir, mask) = crate::vfs::split_find_pattern(full_pattern);
-    crate::vfs::list_dir_filtered(&ctx, &dir, &mask)
+    crate::vfs::list_dir_filtered(&ctx, dir, mask)
 }
 
 /// Write shared `WIN32_FIND_DATA{A,W}` header fields (not the name).
@@ -1129,4 +1459,216 @@ pub fn handle_get_overlapped_result(ctx: &mut HandlerContext<'_>) -> Result<WinA
     }
     state.process.last_error = ERROR_INVALID_HANDLE;
     ctx.finish(0)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::kernel32::file_io::open::{OpenFileOutcome, open_or_create_guest_path};
+    use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
+    use crate::vfs::VolumeConfig;
+    use wie_cpu::CpuEngine;
+
+    /// Guest address of the `FILE_*_INFO` structure under test.
+    const INFO_VA: u64 = 0x3000;
+
+    /// A temp bottle with `drive_c`, wired into the state's volumes the way a
+    /// session wires `--root`.
+    fn bottle_state(tag: &str, file: &str, bytes: &[u8]) -> (WinApiState, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("wie-sfibh-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("drive_c")).expect("create bottle");
+        std::fs::write(root.join("drive_c").join(file), bytes).expect("seed file");
+        let mut state = test_state_with_bump_heap();
+        state.file_io.bottle_root = Some(root.clone());
+        state.file_io.volumes = VolumeConfig {
+            bottle_root: Some(root.clone()),
+            drive_d_root: None,
+        };
+        (state, root)
+    }
+
+    /// Open `C:\<file>` on `state` and return its handle.
+    fn open_file(state: &mut WinApiState, file: &str) -> u64 {
+        match open_or_create_guest_path(state, &format!(r"C:\{file}"), 0, OPEN_EXISTING) {
+            Ok(OpenFileOutcome::Handle(handle) | OpenFileOutcome::HandleExists(handle)) => handle,
+            Ok(OpenFileOutcome::HandleCreated(_)) => panic!("the file already existed"),
+            Err(code) => panic!("open failed with win32 error {code}"),
+        }
+    }
+
+    fn dispatch(
+        engine: &mut wie_cpu::IcedCpu,
+        state: &mut WinApiState,
+        handle: u64,
+        class: u64,
+        buffer_size: u64,
+    ) -> u64 {
+        engine.write_rcx(handle).ok();
+        engine.write_rdx(class).ok();
+        engine.write_r8(INFO_VA).ok();
+        engine.write_r9(buffer_size).ok();
+        handle_set_file_information_by_handle(&mut HandlerContext::new(
+            engine,
+            test_environment(),
+            state,
+        ))
+        .expect("SetFileInformationByHandle")
+        .return_value
+    }
+
+    /// `FileEndOfFileInfo` truncates and extends through the same resize the
+    /// cursor-based `SetEndOfFile` uses, without moving the cursor.
+    #[test]
+    fn end_of_file_info_resizes_the_open_file() {
+        let (mut state, _root) = bottle_state("eof", "data.bin", b"0123456789");
+        let handle = open_file(&mut state, "data.bin");
+        let mut engine = test_engine();
+        engine
+            .mem_write(INFO_VA, &4_u64.to_le_bytes())
+            .expect("write length");
+        assert_eq!(dispatch(&mut engine, &mut state, handle, 6, 8), 1);
+        let file = find_open_file(&state, handle).expect("open file");
+        assert_eq!(file.size(), 4);
+        assert_eq!(&file.bytes, b"0123");
+        assert_eq!(state.process.last_error, 0);
+
+        // Extending zero-fills, as Windows does.
+        engine
+            .mem_write(INFO_VA, &6_u64.to_le_bytes())
+            .expect("write length");
+        assert_eq!(dispatch(&mut engine, &mut state, handle, 6, 8), 1);
+        assert_eq!(
+            &find_open_file(&state, handle).expect("open file").bytes,
+            b"0123\0\0"
+        );
+    }
+
+    /// `FileBasicInfo` and `FileAllocationInfo` are accepted (they are hints
+    /// WIE has nothing to apply) and move neither the bytes nor the size.
+    #[test]
+    fn basic_and_allocation_info_are_accepted_and_change_nothing() {
+        let (mut state, _root) = bottle_state("basic", "data.bin", b"body");
+        let handle = open_file(&mut state, "data.bin");
+        let mut engine = test_engine();
+        // FILE_BASIC_INFO: four timestamps then FileAttributes, all zero.
+        engine
+            .mem_write(INFO_VA, &[0_u8; 40])
+            .expect("write basic info");
+        assert_eq!(dispatch(&mut engine, &mut state, handle, 0, 40), 1);
+        assert_eq!(state.process.last_error, 0);
+
+        // A short buffer is a caller bug, not a silent success.
+        assert_eq!(dispatch(&mut engine, &mut state, handle, 0, 16), 0);
+        assert_eq!(state.process.last_error, ERROR_INVALID_PARAMETER);
+
+        engine
+            .mem_write(INFO_VA, &4096_u64.to_le_bytes())
+            .expect("write allocation size");
+        assert_eq!(dispatch(&mut engine, &mut state, handle, 5, 8), 1);
+        let file = find_open_file(&state, handle).expect("open file");
+        assert_eq!(file.size(), 4);
+        assert_eq!(&file.bytes, b"body");
+    }
+
+    /// `FileDispositionInfo` sets and clears the delete-on-close flag the close
+    /// path honours.
+    #[test]
+    fn disposition_info_toggles_delete_on_close() {
+        let (mut state, _root) = bottle_state("disposition", "data.bin", b"body");
+        let handle = open_file(&mut state, "data.bin");
+        let mut engine = test_engine();
+        engine.mem_write(INFO_VA, &[1_u8]).expect("write flag");
+        assert_eq!(dispatch(&mut engine, &mut state, handle, 4, 1), 1);
+        assert!(
+            find_open_file(&state, handle)
+                .expect("open file")
+                .delete_on_close
+        );
+
+        engine.mem_write(INFO_VA, &[0_u8]).expect("write flag");
+        assert_eq!(dispatch(&mut engine, &mut state, handle, 4, 1), 1);
+        assert!(
+            !find_open_file(&state, handle)
+                .expect("open file")
+                .delete_on_close
+        );
+    }
+
+    /// `FileDispositionInfoEx` folds its flag word into the same flag.
+    #[test]
+    fn disposition_info_ex_honours_the_delete_flag() {
+        let (mut state, _root) = bottle_state("disposition-ex", "data.bin", b"body");
+        let handle = open_file(&mut state, "data.bin");
+        let mut engine = test_engine();
+        // FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_ON_CLOSE.
+        engine
+            .mem_write(INFO_VA, &0x9_u32.to_le_bytes())
+            .expect("write flags");
+        assert_eq!(dispatch(&mut engine, &mut state, handle, 21, 4), 1);
+        assert!(
+            find_open_file(&state, handle)
+                .expect("open file")
+                .delete_on_close
+        );
+    }
+
+    /// `FileRenameInfo` renames through the VFS and re-points the open handle,
+    /// so the next flush lands on the new name instead of recreating the old.
+    #[test]
+    fn rename_info_renames_the_file_and_repoints_the_handle() {
+        let (mut state, root) = bottle_state("rename", "before.txt", b"renamed bytes");
+        let handle = open_file(&mut state, "before.txt");
+        let mut engine = test_engine();
+
+        // `RootDirectory == 0` with a relative name resolves against the cwd,
+        // as on Windows; a caller renaming into a specific path passes the
+        // full name, which is what this covers.
+        let name = r"C:\after.txt";
+        let mut info = vec![0_u8; 20];
+        info[0] = 1; // ReplaceIfExists
+        let units: Vec<u16> = name.encode_utf16().collect();
+        info[16..20].copy_from_slice(&(u32::try_from(units.len() * 2).unwrap()).to_le_bytes());
+        for unit in units {
+            info.extend_from_slice(&unit.to_le_bytes());
+        }
+        let length = u64::try_from(info.len()).unwrap();
+        engine.mem_write(INFO_VA, &info).expect("write rename info");
+
+        assert_eq!(dispatch(&mut engine, &mut state, handle, 3, length), 1);
+        assert_eq!(state.process.last_error, 0);
+        assert!(
+            !root.join("drive_c").join("before.txt").exists(),
+            "the old name is gone"
+        );
+        assert_eq!(
+            std::fs::read(root.join("drive_c").join("after.txt")).expect("read renamed"),
+            b"renamed bytes".to_vec()
+        );
+        let file = find_open_file(&state, handle).expect("open file");
+        assert_eq!(file.path.as_ref(), r"C:\after.txt");
+        assert!(
+            file.host_path
+                .as_ref()
+                .is_some_and(|path| path.ends_with("after.txt")),
+            "the handle follows the file to its new host path"
+        );
+    }
+
+    /// A class WIE does not model fails rather than pretending to have applied
+    /// it, and so does a handle that names no open file.
+    #[test]
+    fn unmodelled_classes_and_stale_handles_fail() {
+        let (mut state, _root) = bottle_state("unsupported", "data.bin", b"body");
+        let handle = open_file(&mut state, "data.bin");
+        let mut engine = test_engine();
+        engine
+            .mem_write(INFO_VA, &0_u64.to_le_bytes())
+            .expect("write payload");
+        assert_eq!(dispatch(&mut engine, &mut state, handle, 99, 8), 0);
+        assert_eq!(state.process.last_error, ERROR_INVALID_PARAMETER);
+
+        assert_eq!(dispatch(&mut engine, &mut state, 0xDEAD, 6, 8), 0);
+        assert_eq!(state.process.last_error, ERROR_INVALID_HANDLE);
+    }
 }

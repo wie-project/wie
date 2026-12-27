@@ -479,6 +479,56 @@ pub struct SectionView {
     pub len: u64,
 }
 
+/// Access bits a section handle grants, and the two masks WIE models.
+///
+/// `SECTION_ALL_ACCESS` is what a writable section's `CreateFileMapping*`
+/// handle carries; a read-only section (or a handle narrowed by
+/// `DuplicateHandle`) carries the same set minus the two that can change the
+/// section — `SECTION_MAP_WRITE` and `SECTION_EXTEND_SIZE`.
+pub const SECTION_ALL_ACCESS: u32 = 0x000F_001F;
+/// `SECTION_MAP_WRITE` — grants writable views.
+pub const SECTION_MAP_WRITE: u32 = 0x0002;
+/// `SECTION_EXTEND_SIZE` — grants growing the section.
+pub const SECTION_EXTEND_SIZE: u32 = 0x0010;
+/// What a handle to a read-only section grants.
+pub const SECTION_READ_ACCESS: u32 =
+    SECTION_ALL_ACCESS & !(SECTION_MAP_WRITE | SECTION_EXTEND_SIZE);
+
+/// The access bits a `CreateFileMappingA/W` handle grants, from `flProtect`.
+///
+/// The page protection is the only thing that decides whether the resulting
+/// handle can map the section writable, which is how a guest (and Chromium in
+/// particular) tells a read-only shared-memory region from a writable one.
+#[must_use]
+pub fn section_access_for_protect(fl_protect: u32) -> u32 {
+    // PAGE_READWRITE, PAGE_WRITECOPY, PAGE_EXECUTE_READWRITE,
+    // PAGE_EXECUTE_WRITECOPY.
+    const WRITABLE: [u32; 4] = [0x04, 0x08, 0x40, 0x80];
+    if WRITABLE.contains(&(fl_protect & 0xFF)) {
+        SECTION_ALL_ACCESS
+    } else {
+        SECTION_READ_ACCESS
+    }
+}
+
+/// Whether a handle granting `granted` may be duplicated for `desired`.
+///
+/// `DuplicateHandle` treats a zero `dwDesiredAccess` as "same access" and
+/// fails with `ERROR_ACCESS_DENIED` when any requested bit is not granted.
+#[must_use]
+pub fn section_grants(granted: u32, desired: u32) -> bool {
+    desired == 0 || (desired & !granted) == 0
+}
+
+/// A section handle: the shared section plus the access bits it grants.
+#[derive(Debug, Clone)]
+pub struct SectionHandle {
+    /// The section the handle names.
+    pub section: Arc<SharedSection>,
+    /// Access bits this handle grants (`SECTION_*`).
+    pub access: u32,
+}
+
 /// An object a parent hands to a child through `bInheritHandles`.
 ///
 /// The handle value travels with it: Windows keeps the parent's handle value
@@ -516,6 +566,9 @@ pub enum InheritedHandle {
         handle: u64,
         /// Shared section.
         section: Arc<SharedSection>,
+        /// Access bits the parent's handle granted, kept so the child's handle
+        /// answers `DuplicateHandle` the way the parent's did.
+        access: u32,
     },
 }
 
@@ -539,7 +592,7 @@ pub struct IpcState {
     /// Pipe ends this session owns, by handle.
     pub pipe_ends: HashMap<u64, PipeEnd>,
     /// Section handles this session owns (named sections only).
-    pub sections: HashMap<u64, Arc<SharedSection>>,
+    pub sections: HashMap<u64, SectionHandle>,
     /// Guest views of sections, by base VA.
     pub views: HashMap<u64, SectionView>,
     /// Handles marked `HANDLE_FLAG_INHERIT`.
@@ -604,25 +657,39 @@ impl IpcState {
         Some(end)
     }
 
-    /// Register a section under a fresh handle.
-    pub fn open_section(&mut self, section: Arc<SharedSection>) -> u64 {
+    /// Register a section under a fresh handle, granting `access`.
+    pub fn open_section(&mut self, section: Arc<SharedSection>, access: u32) -> u64 {
         let handle = self.alloc_handle();
-        self.sections.insert(handle, section);
+        self.sections
+            .insert(handle, SectionHandle { section, access });
         handle
     }
 
-    /// Register a section under a chosen handle (inheritance).
-    pub fn insert_section(&mut self, handle: u64, section: Arc<SharedSection>) {
+    /// Register a section handle under a chosen handle (inheritance).
+    pub fn insert_section(&mut self, handle: u64, entry: SectionHandle) {
         if handle >= self.next_handle {
             self.next_handle = handle.saturating_add(1);
         }
-        self.sections.insert(handle, section);
+        self.sections.insert(handle, entry);
     }
 
     /// The section a handle names, if any.
     #[must_use]
     pub fn section(&self, handle: u64) -> Option<Arc<SharedSection>> {
-        self.sections.get(&handle).cloned()
+        self.sections
+            .get(&handle)
+            .map(|entry| Arc::clone(&entry.section))
+    }
+
+    /// The section handle a handle value names, with the access it grants.
+    #[must_use]
+    pub fn section_handle(&self, handle: u64) -> Option<&SectionHandle> {
+        self.sections.get(&handle)
+    }
+
+    /// Close a section handle; `false` if the value named no section.
+    pub fn remove_section(&mut self, handle: u64) -> bool {
+        self.sections.remove(&handle).is_some()
     }
 
     /// Remember a guest view so `UnmapViewOfFile` can write it back.
@@ -689,13 +756,14 @@ impl IpcState {
                 direction: end.direction,
             });
         }
-        for (&handle, section) in &self.sections {
+        for (&handle, entry) in &self.sections {
             if !self.is_inheritable(handle) {
                 continue;
             }
             inherited.push(InheritedHandle::Section {
                 handle,
-                section: Arc::clone(section),
+                section: Arc::clone(&entry.section),
+                access: entry.access,
             });
         }
         for handle in &self.inheritable {
@@ -743,8 +811,18 @@ impl IpcState {
                     sync.insert_semaphore(*handle, Arc::clone(object));
                     self.inheritable.insert(*handle);
                 }
-                InheritedHandle::Section { handle, section } => {
-                    self.insert_section(*handle, Arc::clone(section));
+                InheritedHandle::Section {
+                    handle,
+                    section,
+                    access,
+                } => {
+                    self.insert_section(
+                        *handle,
+                        SectionHandle {
+                            section: Arc::clone(section),
+                            access: *access,
+                        },
+                    );
                     self.inheritable.insert(*handle);
                 }
             }

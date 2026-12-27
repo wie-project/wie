@@ -1,6 +1,7 @@
 //! Persistent `RuntimeSession`: guest setup, yield/resume, and API hook loop.
 
 mod callback;
+pub(crate) mod child_spawn;
 mod init;
 mod menu;
 mod profile;
@@ -76,6 +77,11 @@ pub(crate) const MAX_API_QUANTUM: usize = 1_000_000;
 pub struct RuntimeSession {
     /// CPU engine + WinAPI state (one struct for every backend).
     process: ProcessResources,
+    /// The backend this session's engine came up on (`vm` / `iced`), recorded
+    /// when the session was built: `active_backend_name` answers for the
+    /// process, which is not the same thing once a guest child can fall back to
+    /// the interpreter on its own.
+    backend: &'static str,
     /// Session-level heap shard — hot `HeapAlloc`/`HeapFree` stops lock only
     /// this `Mutex<GuestHeap>` next to the `Mutex<WinApiState>` in `process`.
     #[allow(dead_code)]
@@ -140,6 +146,17 @@ impl RuntimeSession {
     #[must_use]
     pub fn entry_point_va(&self) -> u64 {
         self.entry_point_va.0
+    }
+
+    /// The CPU backend this session's engine came up on: `vm` for translated
+    /// code in a Hypervisor.framework VM, `iced` for the interpreter.
+    ///
+    /// Per session, not per process: guest children share the parent's VM, but
+    /// one that cannot join it falls back on its own, and the log has to say
+    /// which a given child got.
+    #[must_use]
+    pub fn cpu_backend(&self) -> &'static str {
+        self.backend
     }
 
     /// The primary guest thread's wake inbox, registered on demand.
@@ -569,6 +586,7 @@ pub(crate) fn fault_capture(
     state: &wie_winapi::port::WinApiState,
     tid: u32,
     access: &wie_cpu::InvalidMemoryAccess,
+    soft_apis: &crate::hooks::SoftApiTable,
 ) {
     let rip = engine.read_rip().unwrap_or(0);
     let rsp = engine.read_rsp().unwrap_or(0);
@@ -645,14 +663,20 @@ pub(crate) fn fault_capture(
             format!("{frame_rip:#x} ({sym}) rsp={frame_rsp:#x}")
         })
         .collect();
+    // The last host stops this thread took, oldest first. A trap or a fault
+    // address rarely names its cause; the handler that answered wrongly a few
+    // stops earlier does, and nothing else in the report records it.
+    let recent = crate::api_ring::snapshot(soft_apis);
     let msg = format!(
-        "[FAULT] tid={tid:#x} exc={:#x} rip={rip:#x} ({module}) fault_addr={:#x} access={access_kind} size={} insn=[{}] {}\n  backtrace:\n    {}\n  stack:{stack}",
+        "[FAULT] tid={tid:#x} exc={:#x} rip={rip:#x} ({module}) fault_addr={:#x} access={access_kind} size={} insn=[{}] {}\n  backtrace:\n    {}\n  last APIs ({}): {}\n  stack:{stack}",
         access.exception_code,
         access.address,
         access.size,
         hex.join(" "),
         gprs.join(" "),
         backtrace.join("\n    "),
+        recent.len(),
+        recent.join(" <- "),
     );
     tracing::error!("{msg}");
 }

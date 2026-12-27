@@ -116,6 +116,22 @@ pub(crate) fn runtime_profile() -> bool {
     std::env::var_os("WIE_RUNTIME_PROFILE").is_some()
 }
 
+/// `WIE_THREAD_RIPS=<ms>` — while the profile is armed, emit the
+/// `thread_rips:` block to stderr every `<ms>` milliseconds instead of waiting
+/// for the exit path.
+///
+/// The exit path is not always reachable: a session whose primary thread is
+/// parked in an infinite `WaitForSingleObject` never returns to the pump's
+/// profiling-Ctrl+C check, so neither Ctrl+C nor a clean shutdown prints the
+/// report. This is the switch that reads it out of a stuck run. Read
+/// read-through: it is a diagnostic, observed where the samples are published.
+pub(crate) fn thread_rips_interval_ms() -> Option<u64> {
+    std::env::var("WIE_THREAD_RIPS")
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .filter(|ms| *ms > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +162,7 @@ mod tests {
         let _ = bottle_root_from_env;
         let _ = drive_d_root_from_env;
         let _ = mt_debug;
+        let _ = thread_rips_interval_ms;
     }
 
     fn api_journal_path_is_some() -> bool {

@@ -1,6 +1,6 @@
 //! Directory change notifications: `FindFirstChangeNotificationW/A`,
 //! `FindNextChangeNotification`, `FindCloseChangeNotification`, and
-//! `ReadDirectoryChangesW` (synchronous form only).
+//! `ReadDirectoryChangesW` (synchronous and overlapped forms).
 //!
 //! # Divergence from Windows
 //!
@@ -16,8 +16,18 @@
 //!   aliases for directory handles) on an existing mapped directory succeeds
 //!   and returns an `OpenGuestFile` anchor whose `host_path` is the directory;
 //!   `ReadDirectoryChangesW` resolves that handle → host path.
-//! - Overlapped I/O is not supported: a non-NULL `lpOverlapped` /
-//!   `lpCompletionRoutine` fails fast with `ERROR_INVALID_PARAMETER`.
+//! - The overlapped form needs the handle associated with a completion port
+//!   (`CreateIoCompletionPort`, which is what Chromium's file watcher does):
+//!   the read stays pending and completes through the port, see
+//!   `kernel32::os_floor::arm_pending_dir_read`. An overlapped read on a
+//!   port-less handle, and the `lpCompletionRoutine` (APC) form, still fail
+//!   with `ERROR_INVALID_PARAMETER`.
+//!
+//! The synchronous blocking form parks via [`crate::HostParkReason::PthreadWait`]
+//! — the runtime drops the process locks for ~1 ms and re-dispatches the same
+//! fake stop, so the handler re-enters with its original register args and
+//! retries the drain. Workers can therefore run (and create the watched file)
+//! while the primary waits.
 //!
 //! The synchronous blocking form parks via [`crate::HostParkReason::PthreadWait`]
 //! — the runtime drops the process locks for ~1 ms and re-dispatches the same
@@ -49,6 +59,9 @@ use wie_cpu::CpuEngine;
 /// `ERROR_NOTIFY_ENUM_DIR` — the `ReadDirectoryChangesW` buffer was too small
 /// to hold the next `FILE_NOTIFY_INFORMATION` record (winerror.h).
 const ERROR_NOTIFY_ENUM_DIR: u32 = 1022;
+
+/// `ERROR_IO_PENDING` — the overlapped read is queued on its completion port.
+const ERROR_IO_PENDING: u32 = 997;
 
 /// Handles `KERNEL32.dll!FindFirstChangeNotificationW`.
 pub fn handle_find_first_change_notification_w(
@@ -158,12 +171,12 @@ pub fn handle_read_directory_changes_w(
     let overlapped = arg(engine, 6)?;
     let completion_routine = arg(engine, 7)?;
 
-    // Documented divergence: no overlapped I/O; the async forms fail fast.
-    if overlapped != 0 || completion_routine != 0 {
+    // Completion routines (APCs) stay unsupported; the overlapped form is not.
+    if completion_routine != 0 {
         state.process.last_error = ERROR_INVALID_PARAMETER;
         return ctx.finish(0);
     }
-    if buffer_va == 0 {
+    if buffer_va == 0 || buffer_len == 0 {
         state.process.last_error = ERROR_INVALID_PARAMETER;
         return ctx.finish(0);
     }
@@ -186,6 +199,34 @@ pub fn handle_read_directory_changes_w(
             "ReadDirectoryChangesW watch start failed"
         );
         state.process.last_error = ERROR_INVALID_HANDLE;
+        return ctx.finish(0);
+    }
+
+    // Overlapped form on a handle associated with a completion port: the read
+    // stays pending and completes through the port (Chromium's file watcher
+    // blocks in GetQueuedCompletionStatus waiting for exactly that packet).
+    if overlapped != 0
+        && crate::kernel32::os_floor::arm_pending_dir_read(
+            engine, state, handle, &obj, overlapped, buffer_va, buffer_len,
+        )
+    {
+        if bytes_returned_va != 0 {
+            write_guest_u32(engine, bytes_returned_va, 0)?;
+        }
+        // Still queued = genuinely pending; already delivered = completed
+        // synchronously into the guest buffer, exactly like real Windows.
+        state.process.last_error = if state.os_floor().has_pending_dir_read(handle) {
+            ERROR_IO_PENDING
+        } else {
+            0
+        };
+        return ctx.finish(1);
+    }
+    if overlapped != 0 {
+        // Divergence: an overlapped read only completes through a completion
+        // port here (nothing else polls the watch for it), so the port-less
+        // form still fails rather than hanging forever.
+        state.process.last_error = ERROR_INVALID_PARAMETER;
         return ctx.finish(0);
     }
 
@@ -285,7 +326,7 @@ pub(crate) fn resolve_watch_host_path(state: &WinApiState, full_path: &str) -> O
 /// Returns `Some(bytes written)` on success, or `None` when the buffer is too
 /// small — in which case the records are put back so the next read reports
 /// them (real Windows queues until a read succeeds).
-fn drain_into_guest(
+pub(crate) fn drain_into_guest(
     engine: &mut dyn CpuEngine,
     obj: &DirectoryWatchObject,
     buffer_va: u64,

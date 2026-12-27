@@ -109,6 +109,8 @@ pub(crate) fn winapi_state_default() -> WinApiState {
             host_file_mounts: Vec::new(),
             virtual_files: Vec::new(),
             open_files: HashMap::new(),
+            dir_scans: HashMap::new(),
+            file_locks: Vec::new(),
             next_file_handle: crate::FileHandle::from(0),
             next_resource_handle: crate::ResourceHandle::from(0),
             resources: Vec::new(),

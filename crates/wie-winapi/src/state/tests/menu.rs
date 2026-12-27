@@ -651,8 +651,9 @@ fn test_register_class_ex_w_class_menu_end_to_end() {
     assert_ne!(atom, 0, "the class must register");
 
     // CreateWindowExW(0, <class atom>, L"Untitled", 0, ..., hMenu = NULL).
-    // The class has a guest WndProc, so the handler returns the WM_CREATE
-    // bridge; the hwnd arrives in the callback's OuterReturn.
+    // The class has a guest WndProc, so the handler returns the WM_NCCREATE
+    // bridge; the hwnd and the CREATESTRUCT arrive in its OuterReturn, and the
+    // runtime chains WM_CREATE after it.
     write_guest_utf16(&mut engine, 0x6000, "Untitled - Notepad");
     write_regs(&mut engine, 0, atom, 0x6000, 0, 0x3000);
     for (slot, bytes) in [
@@ -683,17 +684,34 @@ fn test_register_class_ex_w_class_menu_end_to_end() {
         &mut HandlerContext::new(&mut engine, default_env(), &mut state),
         id,
     );
-    let error = result.expect_err("CreateWindowExW with a guest WndProc requests WM_CREATE");
+    let error = result.expect_err("CreateWindowExW with a guest WndProc requests WM_NCCREATE");
     let signal = error
         .downcast_ref::<WinApiControlSignal>()
         .expect("control signal");
     let WinApiControlSignal::GuestCallbackRequested { request } = signal else {
-        panic!("expected the WM_CREATE callback, got {signal:?}");
+        panic!("expected the WM_NCCREATE callback, got {signal:?}");
     };
-    let OuterReturn::CreateWindow(hwnd) = request.outer_return else {
-        panic!("expected OuterReturn::CreateWindow");
+    assert_eq!(
+        request.message,
+        crate::user32::WM_NCCREATE,
+        "the first creation message is WM_NCCREATE, not WM_CREATE"
+    );
+    let OuterReturn::NcCreateThenCreate {
+        hwnd,
+        callback_address,
+        cs_va,
+        unicode,
+    } = request.outer_return
+    else {
+        panic!("expected OuterReturn::NcCreateThenCreate");
     };
     assert_ne!(hwnd, 0);
+    assert_eq!(
+        callback_address, 0x7000_0000,
+        "the follow-up WM_CREATE goes to the class WndProc"
+    );
+    assert_ne!(cs_va, 0, "WM_NCCREATE carries the in-guest CREATESTRUCT");
+    assert!(unicode, "the class was registered through the W variant");
 
     let window = state
         .window_state()

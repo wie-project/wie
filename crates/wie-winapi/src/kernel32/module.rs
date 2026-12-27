@@ -6,7 +6,7 @@ use super::{
     WinApiHandlerResult, WinApiState, copy_path_a_to_guest_buffer, copy_path_w_to_guest_buffer,
     dll_loader, find_resource_by_handle, guest_basename, low_u32, paths_match_guest,
     read_ansi_string_from_cpu, read_guest_ansi_lossy, read_guest_utf16_lossy,
-    read_wide_string_from_cpu, register_resource, write_guest_u64,
+    read_wide_string_from_cpu, register_resource, write_guest_u32, write_guest_u64,
 };
 use crate::user32::lang;
 use crate::win64_args::arg;
@@ -1667,7 +1667,13 @@ fn write_module_handle_list(
         .unwrap_or(u64::MAX)
         .saturating_mul(8);
     if needed_va != 0 {
-        write_guest_u64(engine, needed_va, needed)?;
+        // `lpcbNeeded` is an `LPDWORD`: four bytes. Storing eight overwrites the
+        // four bytes past the caller's variable, and MSVC puts the frame's `/GS`
+        // cookie at exactly that address — so the caller's own cookie check fails
+        // on return (`fast_fail(2)`) instead of growing its buffer and retrying.
+        // Chromium's `EnumProcessModules` probe loop is that shape, which is what
+        // made this a startup crash rather than a wrong number.
+        write_guest_u32(engine, needed_va, u32::try_from(needed).unwrap_or(u32::MAX))?;
     }
     // Room for whole handles only: a caller that sized `cb` for N modules and a
     // half gets N, the same as Windows.
@@ -1724,11 +1730,13 @@ pub fn handle_k32_enum_processes(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         let needed_va = engine.read_r8()?;
 
         /// One `DWORD` of PIDs: the current process alone.
-        const NEEDED: u64 = 4;
+        const NEEDED: u32 = 4;
         if needed_va != 0 {
-            write_guest_u64(engine, needed_va, NEEDED)?;
+            // `lpcbNeeded` is an `LPDWORD` here too; see
+            // [`write_module_handle_list`] for what an eight-byte store costs.
+            write_guest_u32(engine, needed_va, NEEDED)?;
         }
-        if cb < NEEDED {
+        if cb < u64::from(NEEDED) {
             state.process.last_error = ERROR_INSUFFICIENT_BUFFER;
             return ctx.finish(0);
         }
@@ -2341,15 +2349,29 @@ mod tests {
             read_u32_guest(&mut engine, BUFFER_VA, 0),
             u32::try_from(crate::kernel32::FAKE_CURRENT_PROCESS_ID).expect("pid fits u32")
         );
-        assert_eq!(read_u64_guest(&mut engine, BUFFER_VA, 8), 4);
+        assert_eq!(read_u32_guest(&mut engine, BUFFER_VA, 8), 4);
         assert_eq!(state.process.last_error, 0);
     }
 
+    /// `lpcbNeeded` is an `LPDWORD`, so the handler must store four bytes and
+    /// leave whatever follows the caller's variable alone.
+    ///
+    /// Eight bytes is not survivable for the shape every real caller has: MSVC
+    /// puts the frame's `/GS` cookie immediately after a `DWORD cbNeeded` local,
+    /// so the tail of an eight-byte store zeroes the cookie's low half and the
+    /// caller dies in its own epilogue check with `fast_fail(2)` — before it can
+    /// grow the buffer and retry. That was VSCodium's first start-up crash.
     #[test]
-    fn k32_enum_processes_refuses_a_buffer_shorter_than_one_pid() {
+    fn k32_enum_processes_writes_a_dword_of_needed_and_no_more() {
+        /// What sits after the caller's `cbNeeded`, where the stack cookie lives.
+        const SENTINEL: u32 = 0xdead_beef;
         let mut engine = test_engine();
         let mut state = test_state_with_bump_heap();
-        write_regs(&mut engine, BUFFER_VA, 0, BUFFER_VA + 8, 0);
+        engine
+            .mem_write(BUFFER_VA + 12, &SENTINEL.to_le_bytes())
+            .expect("seed the word after cbNeeded");
+        // The documented probe: no array, no bytes to hold one.
+        write_regs(&mut engine, 0, 0, BUFFER_VA + 8, 0);
         let result = crate::kernel32::handle_k32_enum_processes(&mut crate::HandlerContext::new(
             &mut engine,
             test_environment(),
@@ -2358,7 +2380,16 @@ mod tests {
         .expect("K32EnumProcesses");
 
         assert_eq!(result.return_value, 0);
-        assert_eq!(read_u64_guest(&mut engine, BUFFER_VA, 8), 4);
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA, 8),
+            4,
+            "cbNeeded is still reported on the probe"
+        );
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA, 12),
+            SENTINEL,
+            "the four bytes after cbNeeded are the caller's, not ours"
+        );
         assert_eq!(state.process.last_error, 122, "ERROR_INSUFFICIENT_BUFFER");
     }
 
@@ -2380,11 +2411,46 @@ mod tests {
         assert_eq!(result.return_value, 1);
         assert_eq!(read_u64_guest(&mut engine, BUFFER_VA, 0), IMAGE_BASE);
         assert_eq!(
-            read_u64_guest(&mut engine, BUFFER_VA, 8),
+            read_u32_guest(&mut engine, BUFFER_VA, 8),
             8,
             "no guest DLLs are loaded, so the main image is the whole list"
         );
         assert_eq!(state.process.last_error, 0);
+    }
+
+    /// The same width contract for the module list, on the probe every caller
+    /// starts with: `cbNeeded` is one `DWORD`, and the four bytes after it are the
+    /// caller's stack cookie on the MSVC codegen Chromium compiles to.
+    #[test]
+    fn k32_enum_process_modules_writes_a_dword_of_needed_and_no_more() {
+        /// What sits after the caller's `cbNeeded`, where the stack cookie lives.
+        const SENTINEL: u32 = 0xdead_beef;
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        engine
+            .mem_write(BUFFER_VA + 12, &SENTINEL.to_le_bytes())
+            .expect("seed the word after cbNeeded");
+        write_regs(&mut engine, 0, 0, 0, BUFFER_VA + 8);
+        let result =
+            crate::kernel32::handle_k32_enum_process_modules(&mut crate::HandlerContext::new(
+                &mut engine,
+                environment_with_image_base(0x1_4000_0000),
+                &mut state,
+            ))
+            .expect("K32EnumProcessModules");
+
+        assert_eq!(result.return_value, 0);
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA, 8),
+            8,
+            "cbNeeded is still reported on the probe"
+        );
+        assert_eq!(
+            read_u32_guest(&mut engine, BUFFER_VA, 12),
+            SENTINEL,
+            "the four bytes after cbNeeded are the caller's, not ours"
+        );
+        assert_eq!(state.process.last_error, 122, "ERROR_INSUFFICIENT_BUFFER");
     }
 
     #[test]

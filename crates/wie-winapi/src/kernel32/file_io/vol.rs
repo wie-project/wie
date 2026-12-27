@@ -1,13 +1,14 @@
 use super::{
-    Context, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, FAKE_DISK_CLUSTERS, FAKE_DISK_GIB,
-    FAKE_STDIN_HANDLE, FIXED_SYSTEM_FILETIME, HandlerContext, INVALID_FILE_ATTRIBUTES,
-    INVALID_HANDLE_VALUE, LOGICAL_DRIVE_TCHARS, PATH_ARG_MAX, Result, WinApiHandlerResult,
-    finish_create_file_create_only, handle_move_file_w, is_open_file_handle, low_u32,
-    read_ansi_string_from_cpu, read_wide_string_from_cpu, resolve_full_windows_path, ret_bool_true,
-    ret_u64, stat_guest_path, temp_name_id_u32, write_capped_string_a, write_capped_string_w,
-    write_fixed_dir_a, write_fixed_dir_w, write_guest_u32, write_guest_u64,
-    write_guest_utf16_units,
+    Context, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    FAKE_DISK_CLUSTERS, FAKE_DISK_GIB, FAKE_STDIN_HANDLE, FIXED_SYSTEM_FILETIME, HandlerContext,
+    INVALID_FILE_ATTRIBUTES, INVALID_HANDLE_VALUE, LOGICAL_DRIVE_TCHARS, PATH_ARG_MAX, Result,
+    WinApiHandlerResult, WinApiState, finish_create_file_create_only, handle_move_file_w,
+    is_open_file_handle, low_u32, read_ansi_string_from_cpu, read_wide_string_from_cpu,
+    resolve_full_windows_path, ret_bool_true, ret_u64, stat_guest_path, temp_name_id_u32,
+    write_capped_string_a, write_capped_string_w, write_fixed_dir_a, write_fixed_dir_w,
+    write_guest_u32, write_guest_u64, write_guest_utf16_units,
 };
+use crate::FileByteLock;
 use crate::guest_layout::FileAttributeData;
 use crate::guest_memory::with_typed_write;
 use crate::kernel32::{ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION};
@@ -275,29 +276,218 @@ pub fn handle_get_volume_information_a(
 ) -> Result<WinApiHandlerResult> {
     get_volume_information(ctx, false)
 }
-/// Handles `KERNEL32.dll!LockFile` — validate file handle and return TRUE.
+// ── Byte-range locks ────────────────────────────────────────────────────────
+
+/// `LOCKFILE_FAIL_IMMEDIATELY` — report a conflicting range instead of waiting.
+const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x1;
+/// `LOCKFILE_EXCLUSIVE_LOCK` — no other lock may cover the range.
+const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x2;
+/// Win32 `ERROR_LOCK_VIOLATION` — the range is held by an incompatible lock.
+const ERROR_LOCK_VIOLATION: u32 = 33;
+/// Win32 `ERROR_NOT_LOCKED` — the caller holds no lock on that range.
+const ERROR_NOT_LOCKED: u32 = 158;
+/// `OVERLAPPED.Offset` / `OVERLAPPED.OffsetHigh` — the 64-bit range start.
+const OVERLAPPED_OFFSET: u64 = 0x10;
+const OVERLAPPED_OFFSET_HIGH: u64 = 0x14;
+
+/// What a lock request should do once the table has been consulted.
+enum LockReply {
+    /// Complete the call with this return value; the last error is already set.
+    Immediate(u64),
+    /// A blocking request lost the race: park and re-enter.
+    Park,
+}
+
+/// Read an `OVERLAPPED`'s 64-bit range start.
+fn overlapped_offset(engine: &mut dyn wie_cpu::CpuEngine, overlapped: u64) -> u64 {
+    let low =
+        u64::from(crate::kernel32::read_u32(engine, overlapped + OVERLAPPED_OFFSET).unwrap_or(0));
+    let high = u64::from(
+        crate::kernel32::read_u32(engine, overlapped + OVERLAPPED_OFFSET_HIGH).unwrap_or(0),
+    );
+    (high << 32) | low
+}
+
+/// Take one byte-range lock, honouring `LOCKFILE_*` semantics.
+///
+/// A request that duplicates a lock this handle already holds succeeds without
+/// recording a second row — Windows rejects re-locking a covered range, but
+/// nothing a caller can observe distinguishes that from the idempotent answer,
+/// and merging the two keeps a re-entered blocking request from deadlocking
+/// against itself.
+fn take_file_lock(
+    state: &mut WinApiState,
+    handle: u64,
+    offset: u64,
+    length: u64,
+    flags: u32,
+) -> LockReply {
+    let request = FileByteLock {
+        handle,
+        offset,
+        length: if length == 0 { u64::MAX } else { length },
+        exclusive: flags & LOCKFILE_EXCLUSIVE_LOCK != 0,
+    };
+    if state.file_io.file_locks.contains(&request) {
+        state.process.last_error = 0;
+        return LockReply::Immediate(1);
+    }
+    if state
+        .file_io
+        .file_locks
+        .iter()
+        .any(|held| held.conflicts_with(&request))
+    {
+        if flags & LOCKFILE_FAIL_IMMEDIATELY != 0 {
+            state.process.last_error = ERROR_LOCK_VIOLATION;
+            return LockReply::Immediate(0);
+        }
+        // A blocking `LockFile` cannot sleep inside the handler: the caller
+        // holds the shared WinAPI state lock, and the thread that would release
+        // the range needs it to run. Parking is the same mechanism the pipe and
+        // pthread waits use — the lock is dropped, the host yields, and the
+        // handler is re-entered against the (now possibly free) table.
+        return LockReply::Park;
+    }
+    state.file_io.file_locks.push(request);
+    state.process.last_error = 0;
+    LockReply::Immediate(1)
+}
+
+/// Release every lock `handle` holds inside `[offset, offset + length)`.
+fn release_file_lock(state: &mut WinApiState, handle: u64, offset: u64, length: u64) -> LockReply {
+    let span = FileByteLock {
+        handle,
+        offset,
+        length: if length == 0 { u64::MAX } else { length },
+        exclusive: false,
+    };
+    let before = state.file_io.file_locks.len();
+    state
+        .file_io
+        .file_locks
+        .retain(|held| held.handle != handle || !span.overlaps(held) || !contains(&span, held));
+    let released = state.file_io.file_locks.len() != before;
+    if released {
+        state.process.last_error = 0;
+        LockReply::Immediate(1)
+    } else {
+        state.process.last_error = ERROR_NOT_LOCKED;
+        LockReply::Immediate(0)
+    }
+}
+
+/// Whether `span` fully contains `held`.
+///
+/// `UnlockFile` releases a range, and a lock that is only partly inside it must
+/// survive: Windows has no way to split a lock, so the caller has to unlock
+/// exactly what it took.
+fn contains(span: &FileByteLock, held: &FileByteLock) -> bool {
+    held.offset >= span.offset
+        && held.offset.saturating_add(held.length) <= span.offset.saturating_add(span.length)
+}
+
+/// Finish a [`LockReply`], parking for the blocking-and-contended case.
+fn finish_lock_reply(
+    ctx: &mut HandlerContext<'_>,
+    reply: LockReply,
+) -> Result<WinApiHandlerResult> {
+    match reply {
+        LockReply::Immediate(value) => ctx.finish(value),
+        LockReply::Park => Err(crate::WinApiControlSignal::HostPark {
+            reason: crate::HostParkReason::PthreadWait,
+        }
+        .into()),
+    }
+}
+
+/// Handles `KERNEL32.dll!LockFile` — an exclusive, blocking whole-range lock.
 pub fn handle_lock_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
+    let offset_low = engine.read_rdx()?;
+    let offset_high = engine.read_r8()?;
+    let length_low = engine.read_r9()?;
+    let length_high = arg(engine, 4).unwrap_or(0);
     if !is_open_file_handle(state, handle) && handle != FAKE_STDIN_HANDLE {
         state.process.last_error = ERROR_INVALID_HANDLE;
         return ctx.finish(0);
     }
-    state.process.last_error = 0;
-    ctx.finish(1)
+    let offset = ((offset_high & 0xffff_ffff) << 32) | (offset_low & 0xffff_ffff);
+    let length = ((length_high & 0xffff_ffff) << 32) | (length_low & 0xffff_ffff);
+    let reply = take_file_lock(state, handle, offset, length, LOCKFILE_EXCLUSIVE_LOCK);
+    finish_lock_reply(ctx, reply)
 }
-/// Handles `KERNEL32.dll!UnlockFile` — validate file handle and return TRUE.
+
+/// Handles `KERNEL32.dll!UnlockFile`.
 pub fn handle_unlock_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let handle = engine.read_rcx()?;
+    let offset_low = engine.read_rdx()?;
+    let offset_high = engine.read_r8()?;
+    let length_low = engine.read_r9()?;
+    let length_high = arg(engine, 4).unwrap_or(0);
     if !is_open_file_handle(state, handle) && handle != FAKE_STDIN_HANDLE {
         state.process.last_error = ERROR_INVALID_HANDLE;
         return ctx.finish(0);
     }
-    state.process.last_error = 0;
-    ctx.finish(1)
+    let offset = ((offset_high & 0xffff_ffff) << 32) | (offset_low & 0xffff_ffff);
+    let length = ((length_high & 0xffff_ffff) << 32) | (length_low & 0xffff_ffff);
+    let reply = release_file_lock(state, handle, offset, length);
+    finish_lock_reply(ctx, reply)
+}
+
+/// Handles `KERNEL32.dll!LockFileEx`.
+///
+/// The range comes from an `OVERLAPPED`, not from arguments, and the two flags
+/// are the whole difference from `LockFile`: exclusive versus shared, and
+/// "report the conflict" versus "wait for it".
+pub fn handle_lock_file_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let handle = engine.read_rcx()?;
+    let flags = low_u32(engine.read_rdx()?, "LockFileEx flags")?;
+    let _reserved = engine.read_r8()?;
+    let length_low = engine.read_r9()?;
+    let length_high = arg(engine, 4).unwrap_or(0);
+    let overlapped = arg(engine, 5).unwrap_or(0);
+    if !is_open_file_handle(state, handle) {
+        state.process.last_error = ERROR_INVALID_HANDLE;
+        return ctx.finish(0);
+    }
+    if overlapped == 0 {
+        state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    let offset = overlapped_offset(engine, overlapped);
+    let length = ((length_high & 0xffff_ffff) << 32) | (length_low & 0xffff_ffff);
+    let reply = take_file_lock(state, handle, offset, length, flags);
+    finish_lock_reply(ctx, reply)
+}
+
+/// Handles `KERNEL32.dll!UnlockFileEx`.
+pub fn handle_unlock_file_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let handle = engine.read_rcx()?;
+    let _reserved = engine.read_rdx()?;
+    let length_low = engine.read_r8()?;
+    let length_high = engine.read_r9()?;
+    let overlapped = arg(engine, 4).unwrap_or(0);
+    if !is_open_file_handle(state, handle) {
+        state.process.last_error = ERROR_INVALID_HANDLE;
+        return ctx.finish(0);
+    }
+    if overlapped == 0 {
+        state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    let offset = overlapped_offset(engine, overlapped);
+    let length = ((length_high & 0xffff_ffff) << 32) | (length_low & 0xffff_ffff);
+    let reply = release_file_lock(state, handle, offset, length);
+    finish_lock_reply(ctx, reply)
 }
 /// Handles `KERNEL32.dll!SetFileValidData` — validate file handle and return TRUE.
 pub fn handle_set_file_valid_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

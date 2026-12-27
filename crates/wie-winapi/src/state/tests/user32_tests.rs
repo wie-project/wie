@@ -1778,3 +1778,55 @@ fn post_quit_message_targets_the_calling_thread_and_bypasses_filters() {
         "the quit exit code is intact"
     );
 }
+
+/// `OuterReturn::NcCreateThenCreate` owes exactly one follow-up: a `WM_CREATE`
+/// carrying the same `CREATESTRUCT`, whose own return value is what
+/// `CreateWindowEx` reports. A FALSE `WM_NCCREATE` aborts the creation instead.
+#[test]
+fn test_nc_create_then_create_follow_up() {
+    let hwnd = 0x1234_u64;
+    let wndproc = 0x1400_1000_u64;
+    let cs_va = 0x9000_u64;
+    let outer_return = crate::OuterReturn::NcCreateThenCreate {
+        hwnd,
+        callback_address: wndproc,
+        cs_va,
+        unicode: true,
+    };
+
+    let follow_up = outer_return
+        .nc_create_follow_up(1)
+        .expect("a TRUE WM_NCCREATE owes the WM_CREATE follow-up");
+    assert_eq!(
+        follow_up.message,
+        crate::user32::WM_CREATE,
+        "the follow-up message is WM_CREATE"
+    );
+    assert_eq!(follow_up.window_handle, hwnd);
+    assert_eq!(
+        follow_up.callback_address, wndproc,
+        "WM_CREATE goes to the class WndProc"
+    );
+    assert_eq!(follow_up.word_parameter, 0, "WM_CREATE wParam is unused");
+    assert_eq!(
+        follow_up.long_parameter, cs_va,
+        "WM_CREATE carries the same CREATESTRUCT as WM_NCCREATE"
+    );
+    assert!(follow_up.unicode);
+    assert_eq!(
+        follow_up.outer_return,
+        crate::OuterReturn::CreateWindow(hwnd),
+        "the WM_CREATE return value completes CreateWindowEx"
+    );
+
+    assert!(
+        outer_return.nc_create_follow_up(0).is_none(),
+        "a FALSE WM_NCCREATE aborts, so nothing follows it"
+    );
+    assert!(
+        crate::OuterReturn::CreateWindow(hwnd)
+            .nc_create_follow_up(1)
+            .is_none(),
+        "only the chained variant has a follow-up"
+    );
+}

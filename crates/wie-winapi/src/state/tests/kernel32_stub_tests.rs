@@ -351,8 +351,8 @@ fn test_get_user_profile_directory_w_writes_default_profile() {
     assert_eq!(dir, r"C:\Users\User", "no bottle → the default profile dir");
     assert_eq!(
         read_test_i32(&mut engine, size_va),
-        i32::try_from(r"C:\Users\User".encode_utf16().count()).unwrap_or(0),
-        "size field holds the character count excluding NUL"
+        i32::try_from(r"C:\Users\User".encode_utf16().count() + 1).unwrap_or(0),
+        "size field holds the character count including NUL (Wine userenv)"
     );
 }
 
@@ -372,8 +372,8 @@ fn test_get_user_profile_directory_a_writes_default_profile() {
     assert_eq!(dir, r"C:\Users\User", "no bottle → the default profile dir");
     assert_eq!(
         read_test_i32(&mut engine, size_va),
-        i32::try_from(r"C:\Users\User".len()).unwrap_or(0),
-        "size field holds the byte count excluding NUL"
+        i32::try_from(r"C:\Users\User".len() + 1).unwrap_or(0),
+        "size field holds the byte count including NUL (Wine userenv)"
     );
 }
 
@@ -1059,19 +1059,55 @@ fn test_rtl_unwind_ex_trivial_returns_value() {
     assert_eq!(returned, 0x1234);
 }
 
+/// An exception no frame handles ends the process with the exception code —
+/// and it does so as a control signal, not as a return: `RaiseException` has no
+/// return path, so answering the caller would resume it one instruction past
+/// the raise and re-raise forever (Chromium's out-of-memory raise did exactly
+/// that, ~2k times/s, while the session stayed alive).
 #[test]
-fn test_raise_exception_unhandled_exits_with_its_code() {
+fn test_raise_exception_unhandled_ends_the_process() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    // An exception code with no registered SEH frame chain: Windows, with no
-    // debugger or top-level filter, ends the process with the code. With no
-    // import resolver to reach `ExitProcess`, the code is the return value.
     write_regs(&mut engine, 0xE000_0008, 1, 0, 0, 0);
     let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
-    let returned = kernel32::dispatch_kernel32_extra(&mut ctx, "RaiseException")
-        .expect("an unhandled exception is a process exit, not an error")
-        .expect("RaiseException is dispatched");
-    assert_eq!(returned.return_value, 0xE000_0008);
+    let error = kernel32::dispatch_kernel32_extra(&mut ctx, "RaiseException")
+        .expect_err("an unhandled exception is a process exit, not a return value");
+    let signal = error
+        .downcast_ref::<crate::WinApiControlSignal>()
+        .expect("the exit travels as a control signal the session settles");
+    match signal {
+        crate::WinApiControlSignal::UnhandledException { code } => {
+            assert_eq!(*code, 0xE000_0008);
+        }
+        other => panic!("expected UnhandledException, got {other:?}"),
+    }
+}
+
+/// The exception arguments travel into the log: Chromium puts the failed
+/// allocation size first, so a report that drops them names no number at all.
+#[test]
+fn test_raise_exception_reads_the_argument_array() {
+    const ARGS_VA: u64 = 0x5000;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    engine
+        .mem_write(ARGS_VA, &0x4_0000_u64.to_le_bytes())
+        .expect("write first argument");
+    engine
+        .mem_write(ARGS_VA + 8, &0x10_u64.to_le_bytes())
+        .expect("write second argument");
+    write_regs(&mut engine, 0xE000_0008, 1, 2, ARGS_VA, 0);
+    let mut ctx = HandlerContext::new(&mut engine, default_env(), &mut state);
+    let error = kernel32::dispatch_kernel32_extra(&mut ctx, "RaiseException")
+        .expect_err("an unhandled exception ends the process");
+    assert!(
+        error
+            .downcast_ref::<crate::WinApiControlSignal>()
+            .is_some_and(|signal| matches!(
+                signal,
+                crate::WinApiControlSignal::UnhandledException { .. }
+            ))
+    );
 }
 
 /// Streaming (host-backed, >BUFFER_SIZE_THRESHOLD) files must honor

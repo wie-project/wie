@@ -120,3 +120,41 @@ pub(super) fn handle_nt_power_information(
         .context("failed to write the NtPowerInformation output buffer")?;
     ctx.finish(STATUS_SUCCESS)
 }
+
+/// Handles `CallNtPowerInformation(POWER_INFORMATION_LEVEL InformationLevel,
+/// PVOID InputBuffer, ULONG InputBufferLength, PVOID OutputBuffer, ULONG
+/// OutputBufferLength)`.
+///
+/// The same five arguments in the same registers with the same `NTSTATUS`
+/// return, so it forwards: `powrprof`'s export is a rename of the NT call, and
+/// a Chromium delay-load of `api-ms-win-power-base-l1-1-0.dll` reaches it
+/// during startup. A separate body would be a second copy of the buffer
+/// contract, and the two would drift.
+pub(super) fn handle_call_nt_power_information(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    handle_nt_power_information(ctx)
+}
+
+/// `PlatformRoleDesktop` — the `POWER_PLATFORM_ROLE` for a machine with no
+/// battery, i.e. the same "always on mains power" the levels above report.
+const PLATFORM_ROLE_DESKTOP: u32 = 1;
+
+/// Handles `PowerDeterminePlatformRoleEx(ULONG Version)`; `Version` is
+/// `POWER_PLATFORM_ROLE_VERSION` (`2` — V2) and does not change the answer.
+///
+/// WIE models a desktop: there is no battery, so there is no role below
+/// `PlatformRoleDesktop` to report, and `PlatformRoleMobile` would make the
+/// guest throttle itself against a power source that cannot exist here. The
+/// version is read rather than ignored silently — a caller that passes garbage
+/// still gets the same role, which is what Windows does with an unknown version
+/// below `POWER_PLATFORM_ROLE_VERSION_V2`.
+pub(super) fn handle_power_determine_platform_role_ex(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let _version = ctx
+        .engine
+        .read_rcx()
+        .context("failed to read RCX for PowerDeterminePlatformRoleEx")?;
+    ctx.finish(u64::from(PLATFORM_ROLE_DESKTOP))
+}

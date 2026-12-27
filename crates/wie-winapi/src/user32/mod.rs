@@ -46,8 +46,6 @@ pub(crate) const FAKE_DESKTOP_WINDOW_HANDLE: u64 = 0x0000_0000_6600_0110;
 /// back. WIE never suspends the session, so the registration never fires.
 pub(crate) const FAKE_POWER_NOTIFY_HANDLE: u64 = 0x0000_0000_6600_0120;
 pub(crate) const FAKE_SYSTEM_COLOR_BRUSH_BASE: u64 = 0x0000_0000_6601_0000;
-pub(crate) const FAKE_PROCESS_ID: u32 = 1;
-pub(crate) const FAKE_THREAD_ID: u64 = 1;
 
 pub(crate) const DIALOG_BASE_UNIT_X: u32 = 8;
 pub(crate) const DIALOG_BASE_UNIT_Y: u32 = 16;
@@ -103,6 +101,8 @@ pub(crate) const WM_SYSKEYUP: u32 = wm::WinMsg::WM_SYSKEYUP.as_u32();
 pub(crate) const WM_SYSCHAR: u32 = wm::WinMsg::WM_SYSCHAR.as_u32();
 pub(crate) const WM_SYSDEADCHAR: u32 = wm::WinMsg::WM_SYSDEADCHAR.as_u32();
 pub(crate) const WM_CREATE: u32 = wm::WinMsg::WM_CREATE.as_u32();
+/// WM_NCCREATE — the message `CreateWindowEx` sends before `WM_CREATE`.
+pub(crate) const WM_NCCREATE: u32 = wm::WinMsg::WM_NCCREATE.as_u32();
 pub(crate) const WM_DESTROY: u32 = wm::WinMsg::WM_DESTROY.as_u32();
 #[allow(dead_code)] // used only from cfg(test) state/tests.rs (status-bar WM_SIZE)
 pub(crate) const WM_SIZE: u32 = wm::WinMsg::WM_SIZE.as_u32();
@@ -1082,6 +1082,66 @@ pub(crate) const EXPORTS: &[&str] = &[
     "winhelpw",
     "wsprintfa",
     "wsprintfw",
+    // The delay-loaded USER32 surface: the exports `VSCodium.exe` (Chromium)
+    // resolves through `__delayLoadHelper2` -> `GetProcAddress` at startup. A
+    // name missing here is a lookup that answers `ERROR_PROC_NOT_FOUND` and
+    // aborts the guest, so this block exists as one list a reader can compare
+    // against the delay-import directory.
+    "allowsetforegroundwindow",
+    "changewindowmessagefilterex",
+    "charuppera",
+    "closeclipboard",
+    "closetouchinputhandle",
+    "copyicon",
+    "displayconfiggetdeviceinfo",
+    "drawfocusrect",
+    "drawframecontrol",
+    "emptyclipboard",
+    "enumclipboardformats",
+    "enumthreadwindows",
+    "equalrect",
+    "findwindowexw",
+    "framerect",
+    "getcaretblinktime",
+    "getclipboarddata",
+    "getclipboardformatnamew",
+    "getcursorinfo",
+    "getguiresources",
+    "geticoninfo",
+    "getkeyboardlayoutnamew",
+    "getlastinputinfo",
+    "getlayeredwindowattributes",
+    "getmessagepos",
+    "getpointerdevice",
+    "getpointerdevices",
+    "getpointerpeninfo",
+    "getpointertype",
+    "getqueuestatus",
+    "getwindowrgn",
+    "invertrect",
+    "isrectempty",
+    "iswindowarranged",
+    "mapvirtualkeyexw",
+    "messagebeep",
+    "notifywinevent",
+    "offsetrect",
+    "openclipboard",
+    "openinputdesktop",
+    "printwindow",
+    "registerclipboardformatw",
+    "registerpointerdevicenotifications",
+    "sendinput",
+    "sendmessagetimeoutw",
+    "setclipboarddata",
+    "setmenudefaultitem",
+    "setparent",
+    "setrectempty",
+    "setwindowdisplayaffinity",
+    "setwineventhook",
+    "tounicodeex",
+    "unhookwinevent",
+    "updatelayeredwindow",
+    "windowfrompoint",
 ];
 
 /// Soft dispatch for USER32 exports beyond the dense table (enumeration,
@@ -1241,6 +1301,61 @@ pub fn dispatch_user32_extra(
         "unregisterhotkey" => Ok(Some(stubs::handle_unregister_hot_key(ctx)?)),
         "waitforinputidle" => Ok(Some(stubs::handle_wait_for_input_idle(ctx)?)),
         "windowfromdc" => Ok(Some(dc::handle_window_from_dc(ctx)?)),
+        // The delay-loaded USER32 surface (see the `EXPORTS` block above): the
+        // names `CharUpperA`, `FindWindowExW` and the classic clipboard family
+        // are NOT here — `charfmt`, `enum_caret` and `clipboard` are consulted
+        // before this match and already own them.
+        "allowsetforegroundwindow" => Ok(Some(stubs::handle_allow_set_foreground_window(ctx)?)),
+        "changewindowmessagefilterex" => {
+            Ok(Some(stubs::handle_change_window_message_filter_ex(ctx)?))
+        }
+        "closetouchinputhandle" => Ok(Some(stubs::handle_close_touch_input_handle(ctx)?)),
+        "copyicon" => Ok(Some(stubs::handle_copy_icon(ctx)?)),
+        "displayconfiggetdeviceinfo" => {
+            Ok(Some(stubs::handle_display_config_get_device_info(ctx)?))
+        }
+        "drawfocusrect" => Ok(Some(stubs::handle_draw_focus_rect(ctx)?)),
+        "drawframecontrol" => Ok(Some(stubs::handle_draw_frame_control(ctx)?)),
+        "enumthreadwindows" => Ok(Some(stubs::handle_enum_thread_windows(ctx)?)),
+        "equalrect" => Ok(Some(rect::handle_equal_rect(ctx)?)),
+        "framerect" => Ok(Some(stubs::handle_frame_rect(ctx)?)),
+        "getcaretblinktime" => Ok(Some(stubs::handle_get_caret_blink_time(ctx)?)),
+        "getcursorinfo" => Ok(Some(stubs::handle_get_cursor_info(ctx)?)),
+        "getguiresources" => Ok(Some(stubs::handle_get_gui_resources(ctx)?)),
+        "geticoninfo" => Ok(Some(stubs::handle_get_icon_info(ctx)?)),
+        "getkeyboardlayoutnamew" => Ok(Some(stubs::handle_get_keyboard_layout_name_w(ctx)?)),
+        "getlastinputinfo" => Ok(Some(stubs::handle_get_last_input_info(ctx)?)),
+        "getlayeredwindowattributes" => Ok(Some(stubs::handle_get_layered_window_attributes(ctx)?)),
+        "getmessagepos" => Ok(Some(stubs::handle_get_message_pos(ctx)?)),
+        "getpointerdevice" => Ok(Some(stubs::handle_get_pointer_device(ctx)?)),
+        "getpointerdevices" => Ok(Some(stubs::handle_get_pointer_devices(ctx)?)),
+        "getpointerpeninfo" => Ok(Some(stubs::handle_get_pointer_pen_info(ctx)?)),
+        "getpointertype" => Ok(Some(stubs::handle_get_pointer_type(ctx)?)),
+        "getqueuestatus" => Ok(Some(stubs::handle_get_queue_status(ctx)?)),
+        "getwindowrgn" => Ok(Some(stubs::handle_get_window_rgn(ctx)?)),
+        "invertrect" => Ok(Some(stubs::handle_invert_rect(ctx)?)),
+        "isrectempty" => Ok(Some(rect::handle_is_rect_empty(ctx)?)),
+        "iswindowarranged" => Ok(Some(stubs::handle_is_window_arranged(ctx)?)),
+        "mapvirtualkeyexw" => Ok(Some(stubs::handle_map_virtual_key_ex_w(ctx)?)),
+        "messagebeep" => Ok(Some(stubs::handle_message_beep(ctx)?)),
+        "notifywinevent" => Ok(Some(stubs::handle_notify_win_event(ctx)?)),
+        "offsetrect" => Ok(Some(rect::handle_offset_rect(ctx)?)),
+        "openinputdesktop" => Ok(Some(stubs::handle_open_input_desktop(ctx)?)),
+        "printwindow" => Ok(Some(stubs::handle_print_window(ctx)?)),
+        "registerpointerdevicenotifications" => Ok(Some(
+            stubs::handle_register_pointer_device_notifications(ctx)?,
+        )),
+        "sendinput" => Ok(Some(stubs::handle_send_input(ctx)?)),
+        "sendmessagetimeoutw" => Ok(Some(stubs::handle_send_message_timeout_w(ctx)?)),
+        "setmenudefaultitem" => Ok(Some(stubs::handle_set_menu_default_item(ctx)?)),
+        "setparent" => Ok(Some(window::handle_set_parent(ctx)?)),
+        "setrectempty" => Ok(Some(rect::handle_set_rect_empty(ctx)?)),
+        "setwindowdisplayaffinity" => Ok(Some(stubs::handle_set_window_display_affinity(ctx)?)),
+        "setwineventhook" => Ok(Some(stubs::handle_set_win_event_hook(ctx)?)),
+        "tounicodeex" => Ok(Some(stubs::handle_to_unicode_ex(ctx)?)),
+        "unhookwinevent" => Ok(Some(stubs::handle_unhook_win_event(ctx)?)),
+        "updatelayeredwindow" => Ok(Some(stubs::handle_update_layered_window(ctx)?)),
+        "windowfrompoint" => Ok(Some(stubs::handle_window_from_point(ctx)?)),
         _ => charfmt::dispatch_charfmt(ctx, name),
     }
 }

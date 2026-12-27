@@ -815,6 +815,11 @@ crate::soft_dispatch::soft_exports! {
     ("wsagetlasterror", handle_wsagetlasterror),
     ("wsagetoverlappedresult", handle_wsa_get_overlapped_result),
     ("wsaioctl", handle_wsa_ioctl),
+    ("wsalookupservicebeginw", handle_wsa_lookup_service_begin),
+    ("wsalookupservicebegina", handle_wsa_lookup_service_begin),
+    ("wsalookupservicenextw", handle_wsa_lookup_service_next),
+    ("wsalookupservicenexta", handle_wsa_lookup_service_next),
+    ("wsalookupserviceend", handle_wsa_lookup_service_end),
     ("wsapoll", handle_wsa_poll),
     ("wsarecv", handle_wsa_recv),
     ("wsarecvfrom", handle_wsa_recv_from),
@@ -2906,6 +2911,28 @@ fn handle_wsa_create_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     finish(&mut *ctx.engine, handle)
 }
 
+/// `WSASERVICE_NOT_FOUND` — no namespace provider answers the query.
+const WSASERVICE_NOT_FOUND: u32 = 10108;
+/// `WSA_E_NO_MORE` — the lookup has no further results.
+const WSA_E_NO_MORE: u32 = 10110;
+
+/// `WSALookupServiceBeginA/W`: WIE has no namespace providers (NLA, DNS
+/// service classes), so every query reports `WSASERVICE_NOT_FOUND`;
+/// Chromium's network-change notifier reads that as "connection unknown".
+fn handle_wsa_lookup_service_begin(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, WSASERVICE_NOT_FOUND)
+}
+
+/// `WSALookupServiceNextA/W`: no lookup can be open, so nothing more.
+fn handle_wsa_lookup_service_next(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, WSA_E_NO_MORE)
+}
+
+/// `WSALookupServiceEnd`: closing is always accepted.
+fn handle_wsa_lookup_service_end(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    finish(&mut *ctx.engine, 0)
+}
+
 fn handle_wsa_close_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
     let ok = ctx.state.kernel.sync.remove_object(handle);
@@ -3436,13 +3463,15 @@ mod tests {
             2
         );
 
-        // select(readfds = {receiver}, no write set, 200 ms timeout).
+        // select(readfds = {receiver}, no write set, 60 s timeout).
         drop(write_u32(&mut engine, SCRATCH, 1));
         drop(write_u64(&mut engine, SCRATCH + 4, receiver));
-        // A generous timeout: the datagram is queued by the sender but
-        // macOS delivers loopback UDP from a kernel thread, which a loaded
-        // machine can delay. The assertion is about readiness, not latency.
-        drop(write_u32(&mut engine, SCRATCH_ALT, 5)); // tv_sec
+        // The first datagram a process receives can cost seconds on macOS —
+        // the packet filter classifies the binary before it lets loopback UDP
+        // through, and the same exchange costs microseconds afterwards. The
+        // assertion is about readiness, not latency, so the budget is far
+        // above that one-time cost instead of racing it.
+        drop(write_u32(&mut engine, SCRATCH_ALT, 60)); // tv_sec
         drop(write_u32(&mut engine, SCRATCH_ALT + 4, 0)); // tv_usec
         write_args(&mut engine, [0, SCRATCH, 0, 0]);
         write_stack_args(&mut engine, &[SCRATCH_ALT]);
@@ -3533,12 +3562,13 @@ mod tests {
             "an unknown SOCKET reports POLLNVAL"
         );
 
-        // Then the receiver alone, with a generous timeout: the datagram is
-        // already queued but macOS delivers loopback UDP from a kernel thread.
+        // Then the receiver alone, with the same 60 s budget `select` uses: the
+        // datagram is already sent, but the first one a process receives can
+        // cost seconds while the host packet filter classifies the binary.
         drop(write_u64(&mut engine, rows, receiver));
         drop(write_u16(&mut engine, rows + 8, POLLRDNORM));
         drop(write_u16(&mut engine, rows + 10, 0));
-        write_args(&mut engine, [rows, 1, 5000, 0]);
+        write_args(&mut engine, [rows, 1, 60_000, 0]);
         assert_eq!(
             dispatch(&mut engine, &mut state, "wsapoll"),
             1,

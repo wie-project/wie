@@ -1261,6 +1261,10 @@ impl QuantumHooks for WorkerHooks {
         if winapi_state.is_thread_stopping(self.tid) {
             return Ok(Some(Step::ExitThread(1)));
         }
+        // Where this engine stood when the last slice cut it, for the profile
+        // report's `thread_rips:` block — the only record of a guest thread that
+        // spins without ever making a host stop.
+        crate::thread_rips::record(self.tid, core.engine(), winapi_state);
         core.engine().set_gs_base(self.teb_va);
         Ok(None)
     }
@@ -1340,6 +1344,26 @@ impl QuantumHooks for WorkerHooks {
                 )?)
             }
         };
+        // `CreateWindowEx` chains `WM_NCCREATE` → `WM_CREATE` on the same
+        // outer frame (see the primary's `complete_guest_callback`): re-enter
+        // for `WM_CREATE` instead of completing, so its return value is what
+        // `CreateWindowEx` returns. A FALSE `WM_NCCREATE` owes no follow-up and
+        // completes with NULL below.
+        if let Some(request) = outer_return.nc_create_follow_up(lresult) {
+            let trampoline = core.layout().callback_return_trampoline_va;
+            crate::guest_callback::install_guest_callback_continuation_frame(
+                core.engine(),
+                &request,
+                trampoline,
+                pending.dispatch_rsp,
+            )?;
+            self.pending_callbacks
+                .push(crate::quantum::WorkerPendingCallback {
+                    dispatch_rsp: pending.dispatch_rsp,
+                    kind: crate::quantum::WorkerCallbackKind::OneShot(request),
+                });
+            return Ok(Step::Next);
+        }
         let _ = crate::guest_callback::finish_guest_callback(
             core.engine(),
             pending.dispatch_rsp,
@@ -1494,6 +1518,22 @@ impl QuantumHooks for WorkerHooks {
                 run.invalid_memory.address,
                 run.invalid_memory.size,
             );
+            // Guest stack and registers, the same capture the primary emits. A
+            // worker fault has no other record of where it came from: the
+            // unhandled access is reported by tid and RIP only, and for a
+            // compiler-emitted trap (`int3`/`ud2` past a noreturn path,
+            // exc 0x80000003) the caller frames are the whole diagnosis — the
+            // guest prints no FATAL line for a trap reached without a log call.
+            let soft_apis = core.soft_apis().clone();
+            core.with_locked(|engine, winapi_state| {
+                crate::session::fault_capture(
+                    engine,
+                    winapi_state,
+                    self.tid,
+                    &run.invalid_memory,
+                    &soft_apis,
+                );
+            });
             let detail = format!(
                 "tid={:#x} rip={:#x} access={direction} addr={:#x} size={}{stored} exc={:#x} reprobe={probe}",
                 self.tid,

@@ -36,6 +36,7 @@ pub(crate) fn dispatch_charfmt(
     match lowercase_name.as_str() {
         "charlowera" => Ok(Some(handle_char_lower_a(ctx)?)),
         "charlowerw" => Ok(Some(handle_char_lower_w(ctx)?)),
+        "charuppera" => Ok(Some(handle_char_upper_a(ctx)?)),
         "charupperbuffw" => Ok(Some(handle_char_upper_buff_w(ctx)?)),
         "charupperw" => Ok(Some(handle_char_upper_w(ctx)?)),
         "charprevexa" => Ok(Some(handle_char_prev_ex_a(ctx)?)),
@@ -67,6 +68,12 @@ pub(crate) fn handle_char_lower_w(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 /// Handles `USER32.dll!CharLowerA`.
 pub(crate) fn handle_char_lower_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     char_case(ctx, false, false, "CharLowerA")
+}
+
+/// Handles `USER32.dll!CharUpperA` — the ANSI spelling of
+/// [`handle_char_upper_w`], for the guests that predate the `W` family.
+pub(crate) fn handle_char_upper_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    char_case(ctx, false, true, "CharUpperA")
 }
 
 /// Shared `CharUpperW` / `CharLowerW` / `CharLowerA` body.

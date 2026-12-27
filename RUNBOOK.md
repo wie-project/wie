@@ -191,8 +191,10 @@ This is the complete list. There is no shortlist anywhere else, and a switch not
 | `WIE_D3D9_SCALE=2\|4\|8` | D3D9 render-resolution divisor, upscaled on `Present` |
 | `WIE_PRESENT_PACING_HZ` | Frame-rate cap for `Present`, for example `60`. Unset means uncapped. |
 | `WIE_PRINT_TO=<dir>` | Redirect GDI `EndDoc` printed pages to `<dir>/page-N.bmp` |
+| `WIE_AUDIO=null` | Audio output to the in-memory sink instead of CoreAudio (`none`, `0` and `off` are synonyms). Without it, a host device that fails to open falls back to the same sink silently. |
 | `WIE_MAIL=capture` | Do not launch the host mail client from `MAPISendMail`/`MAPISendMailW`; the composed `mailto:` URL is only logged. Anything else, including unset, opens it through `/usr/bin/open`. |
 | `WIE_RUNTIME_PROFILE=1` | Runtime profile report to stderr on exit: `mem_backend`, wall and CPU%, host stops, and `winapi_lock_wait:` when guest threads contend. While it is armed, Ctrl+C stops the session cleanly at the next quantum or API-stop boundary, dumps the report and exits 130; guest Ctrl+C delivery is suppressed while profiling. |
+| `WIE_THREAD_RIPS=<ms>` | While `WIE_RUNTIME_PROFILE` is armed, print the `thread_rips:` block (each guest thread's sampled `rip`, `rsp`, argument registers and unwind chain) to stderr every `<ms>` milliseconds instead of waiting for the exit path. For a session that cannot be stopped: a primary thread parked in an infinite `WaitForSingleObject` never returns to the pump's profiling-Ctrl+C check, so neither Ctrl+C nor a clean shutdown prints the report. Unset means only the exit path, which is the normal case. |
 | `RUST_LOG` | Tracing filter. The CLI defaults to `warn`. |
 
 ### The D3D9 frame paths
