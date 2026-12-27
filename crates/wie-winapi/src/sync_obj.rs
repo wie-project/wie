@@ -200,18 +200,41 @@ impl SyncState {
 
     /// Register a Win32 event object.
     pub fn register_event(&mut self, manual_reset: bool, initial: bool) -> (u64, Arc<EventObject>) {
+        self.register_event_object(Arc::new(EventObject::new(manual_reset, initial)))
+    }
+
+    /// Register an event body this session did not build — a named event the
+    /// IPC registry owns, or one a parent inherited into this session.
+    ///
+    /// The handle is fresh: two sessions share the *object*, never the handle
+    /// value, except where inheritance explicitly preserves it
+    /// ([`Self::insert_event`]).
+    pub fn register_event_object(&mut self, object: Arc<EventObject>) -> (u64, Arc<EventObject>) {
         let handle = self.alloc_handle();
         let handle_u64 = handle.as_u64();
-        let object = Arc::new(EventObject {
-            handle: handle_u64,
-            manual_reset,
-            state: Mutex::new(EventInner { signaled: initial }),
-            cv: Condvar::new(),
-            waiters: WaiterRegistry::default(),
-        });
         self.objects
             .insert(handle, KernelObject::Event(Arc::clone(&object)));
         (handle_u64, object)
+    }
+
+    /// Insert an event under an explicit handle value (`bInheritHandles`).
+    ///
+    /// The allocator is bumped past `handle` so a later `CreateEvent` cannot
+    /// hand out a value the inherited table already occupies.
+    pub fn insert_event(&mut self, handle: u64, object: Arc<EventObject>) {
+        self.reserve_handle(handle);
+        self.objects.insert(
+            KernelHandle::from(handle),
+            KernelObject::Event(Arc::clone(&object)),
+        );
+    }
+
+    /// Keep the allocator ahead of an inherited handle value.
+    fn reserve_handle(&mut self, handle: u64) {
+        if handle >= self.next_handle.as_u64() {
+            let next = handle.saturating_add(1);
+            self.next_handle = KernelHandle::from(next);
+        }
     }
 
     /// Register a Win32 semaphore (`CreateSemaphore*`).
@@ -220,20 +243,28 @@ impl SyncState {
         initial_count: i32,
         maximum_count: i32,
     ) -> (u64, Arc<SemaphoreObject>) {
+        self.register_semaphore_object(Arc::new(SemaphoreObject::new(initial_count, maximum_count)))
+    }
+
+    /// Register a semaphore body this session did not build (named / inherited).
+    pub fn register_semaphore_object(
+        &mut self,
+        object: Arc<SemaphoreObject>,
+    ) -> (u64, Arc<SemaphoreObject>) {
         let handle = self.alloc_handle();
         let handle_u64 = handle.as_u64();
-        let initial = initial_count.clamp(0, maximum_count.max(0));
-        let maximum = maximum_count.max(1);
-        let object = Arc::new(SemaphoreObject {
-            handle: handle_u64,
-            maximum,
-            state: Mutex::new(SemaphoreInner { count: initial }),
-            cv: Condvar::new(),
-            waiters: WaiterRegistry::default(),
-        });
         self.objects
             .insert(handle, KernelObject::Semaphore(Arc::clone(&object)));
         (handle_u64, object)
+    }
+
+    /// Insert a semaphore under an explicit handle value (`bInheritHandles`).
+    pub fn insert_semaphore(&mut self, handle: u64, object: Arc<SemaphoreObject>) {
+        self.reserve_handle(handle);
+        self.objects.insert(
+            KernelHandle::from(handle),
+            KernelObject::Semaphore(Arc::clone(&object)),
+        );
     }
 
     /// Register a file mapping (`CreateFileMappingW`).
@@ -775,6 +806,30 @@ pub struct EventInner {
 }
 
 impl EventObject {
+    /// A fresh event named object.
+    ///
+    /// `handle` is left at 0: a *named* event is owned by the process-wide IPC
+    /// registry ([`crate::ipc`]) and carries a different handle value in every
+    /// session that opens it, so the field is debug context only, not identity.
+    #[must_use]
+    pub fn new(manual_reset: bool, initial: bool) -> Self {
+        Self {
+            handle: 0,
+            manual_reset,
+            state: Mutex::new(EventInner { signaled: initial }),
+            cv: Condvar::new(),
+            waiters: WaiterRegistry::default(),
+        }
+    }
+
+    /// Whether the event is currently signaled.
+    #[must_use]
+    pub fn is_signaled(&self) -> bool {
+        self.state
+            .lock()
+            .map_or(true, |guard| guard.signaled)
+    }
+
     /// `SetEvent` — signal; wake all (manual) or one (auto).
     pub fn set(&self) {
         if let Ok(mut g) = self.state.lock() {
@@ -885,6 +940,24 @@ pub struct SemaphoreInner {
 }
 
 impl SemaphoreObject {
+    /// A fresh semaphore named object.
+    ///
+    /// Like [`EventObject::new`], `handle` stays 0 because a named semaphore is
+    /// shared through [`crate::ipc`] and has a per-session handle value.
+    #[must_use]
+    pub fn new(initial_count: i32, maximum_count: i32) -> Self {
+        let maximum = maximum_count.max(1);
+        Self {
+            handle: 0,
+            maximum,
+            state: Mutex::new(SemaphoreInner {
+                count: initial_count.clamp(0, maximum),
+            }),
+            cv: Condvar::new(),
+            waiters: WaiterRegistry::default(),
+        }
+    }
+
     /// Non-blocking acquire: true if a unit was taken.
     pub fn try_acquire(&self) -> bool {
         let Ok(mut g) = self.state.lock() else {

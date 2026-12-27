@@ -1,5 +1,5 @@
 use super::{
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
     HandlerContext, Result, WinApiHandlerResult, ret_bool_true, ret_u64, write_guest_u32,
     write_guest_u64,
 };
@@ -25,21 +25,43 @@ const MEMORY_BASIC_INFORMATION_SIZE: u64 = 48;
 /// file's bytes into guest memory (notepad reads opened files exclusively
 /// through a mapped view — it imports no ReadFile).
 pub fn handle_create_file_mapping_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    create_file_mapping(ctx, true)
+}
+
+/// Handles `KERNEL32.dll!CreateFileMappingA`.
+pub fn handle_create_file_mapping_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    create_file_mapping(ctx, false)
+}
+
+/// Shared `CreateFileMappingA/W` body.
+///
+/// Two shapes share one API: a **file-backed** mapping (a real file handle, the
+/// notepad path) snapshots the file's bytes into a `FileMapping` kernel object,
+/// while a **named** section (`lpName != NULL`, or the `INVALID_HANDLE_VALUE`
+/// file handle that means pagefile-backed) is a registry object in
+/// [`crate::ipc`] so a child process opening the same name sees the same bytes.
+fn create_file_mapping(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
     let file_handle = engine
         .read_rcx()
-        .context("failed to read RCX for CreateFileMappingW")?;
+        .context("failed to read RCX for CreateFileMapping")?;
     // lpAttributes (RDX) and flProtect (R8) are ignored: WIE mapping views
     // are host-copied, so no host security descriptor or page protection is
     // needed.
     let _ = (engine.read_rdx()?, engine.read_r8()?);
     let size_high = engine
         .read_r9()
-        .context("failed to read R9 for CreateFileMappingW")?;
-    let size_low =
-        arg(engine, 4).context("failed to read dwMaximumSizeLow for CreateFileMappingW")?;
+        .context("failed to read R9 for CreateFileMapping")?;
+    let size_low = arg(engine, 4).context("failed to read dwMaximumSizeLow for CreateFileMapping")?;
+    let name_va = arg(engine, 5).unwrap_or(0);
 
+    if name_va != 0 || file_handle == crate::kernel32::INVALID_HANDLE_VALUE {
+        return crate::kernel32::ipc::create_named_section_mapping(
+            ctx, wide, size_high, size_low, name_va,
+        );
+    }
+
+    let state = &mut *ctx.state;
     let Some(open_file) = state.file_io.open_files.get(&file_handle) else {
         state.process.last_error = ERROR_INVALID_HANDLE;
         return ret_u64(engine, 0, "CreateFileMappingW");
@@ -84,6 +106,25 @@ pub fn handle_map_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let num_bytes =
         arg(engine, 4).context("failed to read dwNumberOfBytesToMap for MapViewOfFile")?;
 
+    let offset = (offset_high << 32) | (offset_low & 0xffff_ffff);
+    // A named section is a registry object, not a file snapshot: map a private
+    // guest copy of its bytes and remember the view so `UnmapViewOfFile` can
+    // write the guest's changes back.
+    if crate::kernel32::ipc::section_for_handle(state, mapping_handle).is_some() {
+        let Some(view) = crate::kernel32::ipc::try_map_section_view(
+            engine,
+            state,
+            mapping_handle,
+            offset,
+            num_bytes,
+        )?
+        else {
+            state.process.last_error = ERROR_INVALID_HANDLE;
+            return ret_u64(engine, 0, "MapViewOfFile");
+        };
+        return ret_u64(engine, view, "MapViewOfFile");
+    }
+
     let Some(crate::KernelObject::FileMapping(mapping)) =
         state.kernel.sync.object(mapping_handle).cloned()
     else {
@@ -96,7 +137,6 @@ pub fn handle_map_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let bytes =
         crate::kernel32::resolve_guest_file_bytes(state, &mapping.guest_path).unwrap_or_default();
     let file_len = u64::try_from(bytes.len()).unwrap_or(0);
-    let offset = (offset_high << 32) | (offset_low & 0xffff_ffff);
     if offset > file_len {
         state.process.last_error = ERROR_INVALID_PARAMETER;
         return ret_u64(engine, 0, "MapViewOfFile");
@@ -137,21 +177,15 @@ pub fn handle_map_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 /// base address is not an error (the guest-visible return is always TRUE).
 pub fn handle_unmap_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
     let base = engine
         .read_rcx()
         .context("failed to read RCX for UnmapViewOfFile")?;
+    // A section view is written back before it goes away — that copy is what
+    // makes the bytes visible to the other process that mapped the section.
+    crate::kernel32::ipc::write_back_section_view(engine, state, base);
     let _unused = engine.virtual_free(base, 0, MEM_RELEASE);
     ret_bool_true(engine, "UnmapViewOfFile")
-}
-pub fn handle_open_file_mapping(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _ = (
-        ctx.engine.read_rcx()?,
-        ctx.engine.read_rdx()?,
-        ctx.engine.read_r8()?,
-    );
-    ctx.last_error()
-        .set_process_last_error(ERROR_FILE_NOT_FOUND);
-    ret_u64(&mut *ctx.engine, 0, "OpenFileMapping")
 }
 pub(crate) fn handle_virtual_alloc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let addr = ctx.engine.read_rcx()?;

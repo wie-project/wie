@@ -134,7 +134,12 @@ fn meta_host(engine: &mut IcedCpu, state: &mut WinApiState) -> u64 {
         .mem_write(BUF + 0x20, &super::IID_ICLR_META_HOST)
         .expect("iid");
     assert_eq!(
-        call(engine, state, "clrcreateinstance", &[BUF, BUF + 0x20, BUF + 0x40]),
+        call(
+            engine,
+            state,
+            "clrcreateinstance",
+            &[BUF, BUF + 0x20, BUF + 0x40]
+        ),
         0
     );
     let object = read_u64_at(engine, BUF + 0x40);
@@ -155,10 +160,7 @@ struct Bottle {
 impl Bottle {
     fn new() -> Self {
         let unique = BOTTLE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "wie-clr-{}-{unique}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("wie-clr-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(root.join("drive_c")).expect("create bottle");
         Self { root }
     }
@@ -235,7 +237,12 @@ fn clr_create_instance_validates_the_class_and_interface() {
 
     // A null out-pointer is E_POINTER, not a crash.
     assert_eq!(
-        call(&mut engine, &mut state, "clrcreateinstance", &[BUF, BUF + 0x20, 0]),
+        call(
+            &mut engine,
+            &mut state,
+            "clrcreateinstance",
+            &[BUF, BUF + 0x20, 0]
+        ),
         0x8000_4003
     );
 }
@@ -271,7 +278,10 @@ fn meta_host_chain_reaches_execute_in_default_app_domain() {
         call(&mut engine, &mut state, "ICLR_0602::Slot003", &[host]),
         0
     );
-    assert!(state.clr().started(), "Start records the runtime as started");
+    assert!(
+        state.clr().started(),
+        "Start records the runtime as started"
+    );
 
     // ICLRRuntimeHost::ExecuteInDefaultAppDomain(path, type, method, arg, &rc).
     write_wide(&mut engine, BUF + 0x100, &path);
@@ -282,7 +292,14 @@ fn meta_host_chain_reaches_execute_in_default_app_domain() {
         &mut engine,
         &mut state,
         "ICLR_0602::Slot011",
-        &[host, BUF + 0x100, BUF + 0x200, BUF + 0x300, BUF + 0x400, BUF + 0x500],
+        &[
+            host,
+            BUF + 0x100,
+            BUF + 0x200,
+            BUF + 0x300,
+            BUF + 0x400,
+            BUF + 0x500,
+        ],
     );
     assert_eq!(status, 0, "ExecuteInDefaultAppDomain returns S_OK");
     assert_eq!(
@@ -485,7 +502,12 @@ fn get_cor_version_and_system_directory_fill_a_wide_buffer() {
         .mem_write(BUF + 0x80, &0_u32.to_le_bytes())
         .expect("length");
     assert_eq!(
-        call(&mut engine, &mut state, "getcorversion", &[BUF + 0x100, 16, BUF + 0x80]),
+        call(
+            &mut engine,
+            &mut state,
+            "getcorversion",
+            &[BUF + 0x100, 16, BUF + 0x80]
+        ),
         0
     );
     assert_eq!(read_wide_at(&mut engine, BUF + 0x100, 16), "v4.0.30319");
@@ -507,7 +529,12 @@ fn get_cor_version_and_system_directory_fill_a_wide_buffer() {
 
     // A buffer that cannot hold the version reports the size it needs.
     assert_eq!(
-        call(&mut engine, &mut state, "getcorversion", &[BUF + 0x100, 4, BUF + 0x80]),
+        call(
+            &mut engine,
+            &mut state,
+            "getcorversion",
+            &[BUF + 0x100, 4, BUF + 0x80]
+        ),
         0x8007_007A
     );
 }
@@ -679,7 +706,14 @@ fn fusion_get_cache_path_answers_the_two_buffer_protocols() {
         ),
         0
     );
-    assert_eq!(read_wide_at(&mut engine, BUF + 0x100, usize::try_from(needed).expect("len")), super::GAC_ROOT);
+    assert_eq!(
+        read_wide_at(
+            &mut engine,
+            BUF + 0x100,
+            usize::try_from(needed).expect("len")
+        ),
+        super::GAC_ROOT
+    );
 
     // An unknown cache kind is E_INVALIDARG.
     assert_eq!(
@@ -864,7 +898,10 @@ fn fusion_query_assembly_info_reports_the_installed_file() {
 
 #[test]
 fn fusion_simple_names_survive_display_names_and_paths() {
-    assert_eq!(super::fusion::simple_assembly_name("System.Xml"), "System.Xml");
+    assert_eq!(
+        super::fusion::simple_assembly_name("System.Xml"),
+        "System.Xml"
+    );
     assert_eq!(
         super::fusion::simple_assembly_name("System.Xml, Version=4.0.0.0"),
         "System.Xml"
@@ -928,7 +965,9 @@ fn bridge_refuses_a_managed_reference_argument_by_name() {
         .invoke_pinvoke(
             "kernel32.dll",
             "lstrlenW",
-            &[wie_clr::ClrValue::ValueType(Box::new(wie_clr::ClrValue::I4(1)))],
+            &[wie_clr::ClrValue::ValueType(Box::new(
+                wie_clr::ClrValue::I4(1),
+            ))],
         )
         .expect_err("a boxed value type cannot be marshalled");
     assert!(
@@ -936,7 +975,11 @@ fn bridge_refuses_a_managed_reference_argument_by_name() {
         "unexpected error: {boxed}"
     );
     let by_ref = bridge
-        .invoke_pinvoke("kernel32.dll", "lstrlenW", &[wie_clr::ClrValue::ManagedPtr(0)])
+        .invoke_pinvoke(
+            "kernel32.dll",
+            "lstrlenW",
+            &[wie_clr::ClrValue::ManagedPtr(0)],
+        )
         .expect_err("a managed pointer cannot be marshalled");
     assert!(
         by_ref.to_string().contains("managed pointer"),

@@ -1,0 +1,365 @@
+//! Minimal DXBC fixtures for the D3D11/D3D10 tests.
+//!
+//! The GPU shader front end has its own fixtures (`crate::gpu::shader::tests`),
+//! but they are private to that module. These are the same three programs — a
+//! vertex shader with a constant buffer, a pixel shader that samples and
+//! discards, and a compute shader with a structured UAV store — reduced to what
+//! the D3D11 layer needs to prove it hands real bytecode to the translator.
+
+use crate::gpu::shader::ir::LANES;
+
+// ── Container ──────────────────────────────────────────────────────────
+
+/// A DXBC container: the header, the chunk table, then each chunk.
+pub(super) fn container(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let header: usize = 32;
+    let table = chunks.len().saturating_mul(4);
+    let mut out = vec![0u8; header.saturating_add(table)];
+    out[..4].copy_from_slice(crate::gpu::shader::dxbc::MAGIC);
+    write_u32(&mut out, 20, 1);
+    write_u32(&mut out, 28, u32::try_from(chunks.len()).unwrap_or(0));
+    for (index, (tag, payload)) in chunks.iter().enumerate() {
+        let offset = out.len();
+        out.extend_from_slice(*tag);
+        out.extend_from_slice(&u32::try_from(payload.len()).unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(payload);
+        write_u32(&mut out, 32 + index * 4, u32::try_from(offset).unwrap_or(0));
+    }
+    let total = u32::try_from(out.len()).unwrap_or(0);
+    write_u32(&mut out, 24, total);
+    out
+}
+
+fn write_u32(buffer: &mut [u8], offset: usize, value: u32) {
+    let bytes = value.to_le_bytes();
+    let end = offset.saturating_add(4);
+    if let Some(slot) = buffer.get_mut(offset..end) {
+        slot.copy_from_slice(&bytes);
+    }
+}
+
+// ── Tokens ─────────────────────────────────────────────────────────────
+
+fn opcode(op: u32, length: u32, extra: u32) -> u32 {
+    op | (length << 24) | extra
+}
+
+const KIND_TEMP: u32 = 0;
+const KIND_INPUT: u32 = 1;
+const KIND_OUTPUT: u32 = 2;
+const KIND_IMMEDIATE32: u32 = 4;
+const KIND_SAMPLER: u32 = 6;
+const KIND_RESOURCE: u32 = 7;
+const KIND_CBUFFER: u32 = 8;
+const KIND_UAV: u32 = 30;
+const KIND_THREAD_ID: u32 = 32;
+
+fn masked(kind: u32, mask: u8, dimensions: u32) -> u32 {
+    let mask = u32::from(mask & 0xF) << 4;
+    2 | mask | (kind << 12) | (dimensions << 20)
+}
+
+fn swizzled(kind: u32, lanes: [u8; LANES], dimensions: u32) -> u32 {
+    let mut field = 0u32;
+    for (lane, source) in lanes.iter().enumerate() {
+        field |= u32::from(*source & 3) << (lane * 2);
+    }
+    2 | 1 << 2 | (field << 4) | (kind << 12) | (dimensions << 20)
+}
+
+fn temp(register: u32) -> Vec<u32> {
+    vec![masked(KIND_TEMP, 0xF, 1), register]
+}
+
+fn temp_swizzled(register: u32, lanes: [u8; LANES]) -> Vec<u32> {
+    vec![swizzled(KIND_TEMP, lanes, 1), register]
+}
+
+fn input(register: u32, mask: u8) -> Vec<u32> {
+    vec![masked(KIND_INPUT, mask, 1), register]
+}
+
+fn output(register: u32, mask: u8) -> Vec<u32> {
+    vec![masked(KIND_OUTPUT, mask, 1), register]
+}
+
+fn immediate(lanes: [u32; LANES]) -> Vec<u32> {
+    let mut out = vec![masked(KIND_IMMEDIATE32, 0xF, 0)];
+    out.extend_from_slice(&lanes);
+    out
+}
+
+fn cbuffer(slot: u32, register: u32) -> Vec<u32> {
+    vec![masked(KIND_CBUFFER, 0xF, 2), slot, register]
+}
+
+fn binding(kind: u32) -> impl Fn(u32) -> Vec<u32> {
+    move |register| vec![masked(kind, 0xF, 1), register]
+}
+
+fn system_value(kind: u32) -> Vec<u32> {
+    vec![masked(kind, 0xF, 0)]
+}
+
+fn program(version: u32, tokens: &[Vec<u32>]) -> Vec<u8> {
+    let mut body: Vec<u32> = Vec::new();
+    for token in tokens {
+        body.extend_from_slice(token);
+    }
+    let header = [version, u32::try_from(body.len() + 2).unwrap_or(0)];
+    let mut words = header.to_vec();
+    words.extend_from_slice(&body);
+    words.push(0);
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for word in words {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+fn declaration(op: u32, operands: &[Vec<u32>], extra: u32) -> Vec<u32> {
+    let mut flat: Vec<u32> = operands.iter().flat_map(Clone::clone).collect();
+    let length = 1 + u32::try_from(flat.len()).unwrap_or(0);
+    let mut out = vec![opcode(op, length, extra)];
+    out.append(&mut flat);
+    out
+}
+
+fn extended_declaration(op: u32, extended: u32, operands: &[Vec<u32>]) -> Vec<u32> {
+    let mut flat: Vec<u32> = vec![extended];
+    flat.extend(operands.iter().flat_map(Clone::clone));
+    let length = 1 + u32::try_from(flat.len()).unwrap_or(0);
+    let mut out = vec![opcode(op, length, 0x8000_0000)];
+    out.append(&mut flat);
+    out
+}
+
+// ── Signatures ─────────────────────────────────────────────────────────
+
+struct Element {
+    semantic: &'static str,
+    index: u32,
+    system_value: u32,
+    register: u32,
+    mask: u8,
+}
+
+fn signature(elements: &[Element]) -> Vec<u8> {
+    let header: usize = 8;
+    let element_size: usize = 24;
+    let names_start = header + elements.len() * element_size;
+    let mut payload = vec![0u8; names_start];
+    write_u32(&mut payload, 0, u32::try_from(elements.len()).unwrap_or(0));
+    let mut names: Vec<u8> = Vec::new();
+    for (index, element) in elements.iter().enumerate() {
+        let base = header + index * element_size;
+        write_u32(
+            &mut payload,
+            base,
+            u32::try_from(names_start + names.len()).unwrap_or(0),
+        );
+        write_u32(&mut payload, base + 4, element.index);
+        write_u32(&mut payload, base + 8, element.system_value);
+        // `R32_FLOAT`.
+        write_u32(&mut payload, base + 12, 1);
+        write_u32(&mut payload, base + 16, element.register);
+        if let Some(slot) = payload.get_mut(base + 20) {
+            *slot = element.mask;
+        }
+        if let Some(slot) = payload.get_mut(base + 21) {
+            *slot = element.mask;
+        }
+        names.extend_from_slice(element.semantic.as_bytes());
+        names.push(0);
+    }
+    payload.extend_from_slice(&names);
+    payload
+}
+
+struct Binding {
+    name: &'static str,
+    kind: u32,
+    dimension: u32,
+    register: u32,
+}
+
+fn resources(program_type: u32, bindings: &[Binding], cbuffer_size: u32) -> Vec<u8> {
+    let header: usize = 28;
+    let cbuffer_size_bytes: usize = 24;
+    let binding_size: usize = 36;
+    let cbuffers_start = header;
+    let bindings_start = cbuffers_start + cbuffer_size_bytes;
+    let names_start = bindings_start + bindings.len() * binding_size;
+    let mut names: Vec<u8> = Vec::new();
+    let mut payload = vec![0u8; names_start];
+    write_u32(&mut payload, 0, 1);
+    write_u32(&mut payload, 4, u32::try_from(cbuffers_start).unwrap_or(0));
+    write_u32(&mut payload, 8, u32::try_from(bindings.len()).unwrap_or(0));
+    write_u32(&mut payload, 12, u32::try_from(bindings_start).unwrap_or(0));
+    write_u32(&mut payload, 16, program_type << 16 | 0x0000_0500);
+    write_u32(&mut payload, 24, 0);
+    write_u32(&mut payload, cbuffers_start, 0);
+    write_u32(&mut payload, cbuffers_start + 12, cbuffer_size);
+    names.extend_from_slice(b"$Globals");
+    names.push(0);
+    for (index, binding_value) in bindings.iter().enumerate() {
+        let base = bindings_start + index * binding_size;
+        write_u32(
+            &mut payload,
+            base,
+            u32::try_from(names_start + names.len()).unwrap_or(0),
+        );
+        write_u32(&mut payload, base + 4, binding_value.kind);
+        write_u32(&mut payload, base + 12, binding_value.dimension);
+        write_u32(&mut payload, base + 16, 1);
+        write_u32(&mut payload, base + 20, binding_value.register);
+        write_u32(&mut payload, base + 24, 1);
+        names.extend_from_slice(binding_value.name.as_bytes());
+        names.push(0);
+    }
+    payload.extend_from_slice(&names);
+    payload
+}
+
+const fn version(program_type: u32, major: u32, minor: u32) -> u32 {
+    (program_type << 16) | (major << 4) | minor
+}
+
+// ── Fixtures ───────────────────────────────────────────────────────────
+
+/// A vertex shader: `POSITION` in, `SV_Position` out, one constant buffer and
+/// one dot product.
+pub(super) fn vertex_shader() -> Vec<u8> {
+    let tokens = vec![
+        vec![opcode(104, 1, 2 << 11)],
+        declaration(95, &[input(0, 0x7)], 0),
+        declaration(89, &[cbuffer(0, 4)], 0),
+        declaration(101, &[output(0, 0xF)], 0),
+        declaration(54, &[temp(0), cbuffer(0, 0)], 0),
+        declaration(54, &[temp(1), input(0, 0xF)], 0),
+        declaration(17, &[temp_swizzled(0, [0, 0, 0, 0]), temp(1), temp(0)], 0),
+        declaration(54, &[output(0, 0xF), temp(0)], 0),
+        vec![opcode(62, 1, 0)],
+    ];
+    let input_signature = signature(&[Element {
+        semantic: "POSITION",
+        index: 0,
+        system_value: 0,
+        register: 0,
+        mask: 0x7,
+    }]);
+    let output_signature = signature(&[Element {
+        semantic: "SV_POSITION",
+        index: 0,
+        system_value: 1,
+        register: 0,
+        mask: 0xF,
+    }]);
+    container(&[
+        (b"ISGN", input_signature),
+        (b"OSGN", output_signature),
+        (
+            b"RDEF",
+            resources(
+                1,
+                &[Binding {
+                    name: "$Globals",
+                    kind: 0,
+                    dimension: 0,
+                    register: 0,
+                }],
+                64,
+            ),
+        ),
+        (b"SHDR", program(version(1, 4, 0), &tokens)),
+    ])
+}
+
+/// A pixel shader: samples `t0` through `s0`, discards, writes `SV_Target`.
+pub(super) fn pixel_shader() -> Vec<u8> {
+    let tokens = vec![
+        vec![opcode(104, 1, 1 << 11)],
+        declaration(98, &[input(0, 0x3)], 0),
+        extended_declaration(88, 2 | (3 << 6), &[binding(KIND_RESOURCE)(0)]),
+        declaration(90, &[binding(KIND_SAMPLER)(0)], 0),
+        declaration(101, &[output(0, 0xF)], 0),
+        declaration(
+            69,
+            &[
+                temp(0),
+                temp_swizzled(0, [0, 1, 0, 0]),
+                binding(KIND_RESOURCE)(0),
+                binding(KIND_SAMPLER)(0),
+            ],
+            0,
+        ),
+        vec![opcode(13, 1, 0)],
+        declaration(54, &[output(0, 0xF), temp(0)], 0),
+        vec![opcode(62, 1, 0)],
+    ];
+    let input_signature = signature(&[Element {
+        semantic: "TEXCOORD",
+        index: 0,
+        system_value: 0,
+        register: 0,
+        mask: 0x3,
+    }]);
+    let output_signature = signature(&[Element {
+        semantic: "SV_TARGET",
+        index: 0,
+        system_value: 64,
+        register: 0,
+        mask: 0xF,
+    }]);
+    container(&[
+        (b"ISGN", input_signature),
+        (b"OSGN", output_signature),
+        (
+            b"RDEF",
+            resources(
+                0,
+                &[
+                    Binding {
+                        name: "Sprite",
+                        kind: 2,
+                        dimension: 3,
+                        register: 0,
+                    },
+                    Binding {
+                        name: "SpriteSampler",
+                        kind: 3,
+                        dimension: 0,
+                        register: 0,
+                    },
+                ],
+                0,
+            ),
+        ),
+        (b"SHEX", program(version(0, 5, 0), &tokens)),
+    ])
+}
+
+/// A compute shader: `dcl_thread_group 8, 8, 1`, a structured UAV store, a
+/// thread-group barrier.
+pub(super) fn compute_shader() -> Vec<u8> {
+    let packed_group = 8 | (8 << 10) | (1 << 20);
+    let tokens = vec![
+        vec![opcode(155, 2, 0), packed_group],
+        vec![opcode(104, 1, 1 << 11)],
+        extended_declaration(158, 2 | (1 << 6) | (16 << 11), &[binding(KIND_UAV)(0)]),
+        declaration(54, &[temp(0), system_value(KIND_THREAD_ID)], 0),
+        declaration(
+            168,
+            &[
+                binding(KIND_UAV)(0),
+                temp_swizzled(0, [0, 0, 0, 0]),
+                immediate([0, 0, 0, 0]),
+                temp(0),
+            ],
+            0,
+        ),
+        vec![opcode(190, 1, 0x800)],
+        vec![opcode(62, 1, 0)],
+    ];
+    container(&[(b"SHEX", program(version(5, 5, 0), &tokens))])
+}

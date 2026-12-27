@@ -1,0 +1,818 @@
+//! Cross-process IPC: the host-side registry that gives two `RuntimeSession`s
+//! (a parent and the child it spawned) the same kernel objects.
+//!
+//! Every other object store in this crate is per-session, because every other
+//! object store only ever has to answer handles the same session created. The
+//! objects here are the ones Windows makes *nameable* — named events, mutexes,
+//! semaphores, file-mapping sections — plus the anonymous pipes `CreatePipe`
+//! hands to a child through `bInheritHandles` / `STARTF_USESTDHANDLES`. A name
+//! or an inherited handle crossing a session boundary means the identity has to
+//! live outside both sessions, so it lives in one process-wide registry
+//! ([`lock_registry`]) of `Arc`s: the parent registers an `Arc`, the child
+//! registers the same `Arc` under its own handle value, and a `SetEvent` in
+//! one process is therefore the same wakeup the other process waits on.
+//!
+//! # What is shared and what is copied
+//!
+//! * **Events / semaphores / mutexes**: the `Arc` is shared, so signal and
+//!   count state is genuinely common. A mutex is the binary semaphore the
+//!   rest of the crate already models.
+//! * **Sections**: the byte buffer is shared, but a *view* is not: each
+//!   session maps its own guest pages (two sessions have two address spaces,
+//!   so one VA cannot be two processes' view). `MapViewOfFile` copies the
+//!   section's bytes out, `UnmapViewOfFile` copies the guest's bytes back —
+//!   Windows' own visibility rule at the granularity a copy can express.
+//! * **Pipes**: one ring shared by both ends. Reads and writes are
+//!   non-blocking here; the handlers park and re-enter on an empty or full
+//!   pipe, the same cooperative scheme `kernel32::os_floor` uses for named
+//!   pipes, so nothing ever blocks while the `WinApiState` lock is held.
+//!
+//! Named objects live for the lifetime of the host process once created. That
+//! is the emulator's deliberate simplification: `CloseHandle` on the last
+//! reference to a named object does not remove the name, so a re-created
+//! object reports `ERROR_ALREADY_EXISTS` instead of a fresh object.
+
+use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use crate::sync_obj::{EventObject, SemaphoreObject, SyncState};
+
+/// Ring capacity a `CreatePipe` with `nSize == 0` gets.
+///
+/// Windows treats the size as a hint and rounds it up; 4 KiB is the historical
+/// pipe buffer and enough for a line of child output between two guest
+/// quanta.
+pub const DEFAULT_PIPE_CAPACITY: usize = 4096;
+
+/// Largest ring `CreatePipe` will honour, so a guest cannot make the host
+/// allocate on a bogus size hint.
+const MAX_PIPE_CAPACITY: usize = 0x10_0000;
+
+/// Largest named section this host will back. A section is a real host
+/// allocation (`Vec<u8>`), so a guest asking for more gets
+/// `ERROR_NOT_ENOUGH_MEMORY` rather than an allocation attempt.
+pub const MAX_SECTION_BYTES: u64 = 0x1000_0000;
+
+/// Lock the process-wide IPC registry, recovering a poisoned guard.
+///
+/// A panic under this lock can only come from guest-driven handler code that
+/// already failed; recovering keeps the emulator running instead of turning
+/// one fault into a session-wide abort (same rule as `os_floor`'s `tp_lock`).
+pub fn lock_registry() -> MutexGuard<'static, IpcRegistry> {
+    static REGISTRY: OnceLock<Mutex<IpcRegistry>> = OnceLock::new();
+    REGISTRY
+        .get_or_init(|| Mutex::new(IpcRegistry::default()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Normalize a Win32 object name for the registry key.
+///
+/// Object-manager paths are case-insensitive and callers reach the same object
+/// as `MyEvent`, `\MyEvent`, `Local\MyEvent` or
+/// `\BaseNamedObjects\MyEvent`; WIE has one namespace, so all of those fold to
+/// one key.
+#[must_use]
+pub fn normalize_name(raw: &str) -> String {
+    let mut text = raw.trim().trim_matches('"').to_ascii_lowercase();
+    // Strip up to three manager-path components; the loop stops as soon as a
+    // pass changes nothing, so `event` and `\BaseNamedObjects\Event` both end
+    // as `event`.
+    for _ in 0..3 {
+        let stripped = text
+            .strip_prefix("global\\")
+            .or_else(|| text.strip_prefix("local\\"))
+            .or_else(|| text.strip_prefix("basenamedobjects\\"))
+            .or_else(|| text.strip_prefix('\\'))
+            .map(str::to_owned);
+        match stripped {
+            Some(next) if next != text => text = next,
+            _ => break,
+        }
+    }
+    text
+}
+
+/// A shared memory section (`CreateFileMappingW` with a name).
+#[derive(Debug)]
+pub struct SharedSection {
+    /// The name the section was created under (as the guest spelled it).
+    pub name: String,
+    /// Size the guest asked for, in bytes.
+    size: u64,
+    /// Backing bytes — the shared state both sessions' views copy through.
+    bytes: Mutex<Vec<u8>>,
+}
+
+impl SharedSection {
+    /// Create a zero-filled section of `size` bytes, clamped to
+    /// [`MAX_SECTION_BYTES`].
+    #[must_use]
+    pub fn new(name: impl Into<String>, size: u64) -> Self {
+        let clamped = size.min(MAX_SECTION_BYTES);
+        let len = usize::try_from(clamped).unwrap_or(0);
+        Self {
+            name: name.into(),
+            size,
+            bytes: Mutex::new(vec![0_u8; len]),
+        }
+    }
+
+    /// Size in bytes the guest asked for.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Copy `len` bytes at `offset` out of the section (short at the end).
+    #[must_use]
+    pub fn read_range(&self, offset: u64, len: u64) -> Vec<u8> {
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let want = usize::try_from(len).unwrap_or(0);
+        let bytes = self
+            .bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let end = start.saturating_add(want).min(bytes.len());
+        bytes.get(start..end).map(<[u8]>::to_vec).unwrap_or_default()
+    }
+
+    /// Write `data` at `offset`, clipped to the section.
+    pub fn write_range(&self, offset: u64, data: &[u8]) {
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let mut bytes = self
+            .bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let end = start.saturating_add(data.len()).min(bytes.len());
+        let Some(target) = bytes.get_mut(start..end) else {
+            return;
+        };
+        let available = target.len();
+        if let Some(source) = data.get(..available) {
+            target.copy_from_slice(source);
+        }
+    }
+}
+
+/// Which end of a pipe a handle is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeDirection {
+    /// A `CreatePipe` read end / child stdin.
+    Read,
+    /// A `CreatePipe` write end / child stdout or stderr.
+    Write,
+}
+
+/// Outcome of a non-blocking pipe read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeRead {
+    /// Bytes copied out of the ring.
+    Data(usize),
+    /// Nothing queued yet — the caller parks and re-enters.
+    Empty,
+    /// Every write end is closed: end of file (`ReadFile` succeeds with 0).
+    Closed,
+}
+
+/// One anonymous pipe: a byte ring plus the liveness of its two ends.
+///
+/// Both ends share one `Arc` through the registry, which is what makes a
+/// `CreatePipe` handle in the parent and the inherited handle in the child the
+/// same pipe.
+#[derive(Debug)]
+pub struct PipeObject {
+    id: u64,
+    capacity: usize,
+    inner: Mutex<PipeInner>,
+}
+
+#[derive(Debug)]
+struct PipeInner {
+    data: VecDeque<u8>,
+    read_open: bool,
+    write_open: bool,
+}
+
+impl PipeObject {
+    fn new(id: u64, capacity: usize) -> Self {
+        Self {
+            id,
+            capacity: capacity.clamp(1, MAX_PIPE_CAPACITY),
+            inner: Mutex::new(PipeInner {
+                data: VecDeque::new(),
+                read_open: true,
+                write_open: true,
+            }),
+        }
+    }
+
+    /// Registry id (unique per host process).
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn lock_inner(&self) -> MutexGuard<'_, PipeInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Append `data` in one atomic push.
+    ///
+    /// `None` when the ring has no room (the caller parks and retries) or when
+    /// every read end is closed (`ERROR_BROKEN_PIPE` at the handler).
+    #[must_use]
+    pub fn write(&self, data: &[u8]) -> Option<usize> {
+        let mut inner = self.lock_inner();
+        if !inner.read_open {
+            return None;
+        }
+        if data.len() > self.capacity.saturating_sub(inner.data.len()) {
+            return None;
+        }
+        inner.data.extend(data.iter().copied());
+        Some(data.len())
+    }
+
+    /// Pop up to `dst.len()` bytes.
+    #[must_use]
+    pub fn read(&self, dst: &mut [u8]) -> PipeRead {
+        let mut inner = self.lock_inner();
+        if inner.data.is_empty() {
+            return if inner.write_open {
+                PipeRead::Empty
+            } else {
+                PipeRead::Closed
+            };
+        }
+        let take = dst.len().min(inner.data.len());
+        for (slot, byte) in dst.iter_mut().zip(inner.data.drain(..take)) {
+            *slot = byte;
+        }
+        PipeRead::Data(take)
+    }
+
+    /// Close one end, which is what the peer observes as broken pipe / EOF.
+    pub fn close(&self, direction: PipeDirection) {
+        let mut inner = self.lock_inner();
+        match direction {
+            PipeDirection::Read => {
+                inner.read_open = false;
+                inner.data.clear();
+            }
+            PipeDirection::Write => inner.write_open = false,
+        }
+    }
+
+    /// Whether the peer of `direction` has closed its end.
+    #[must_use]
+    pub fn is_peer_closed(&self, direction: PipeDirection) -> bool {
+        let inner = self.lock_inner();
+        match direction {
+            PipeDirection::Read => !inner.write_open,
+            PipeDirection::Write => !inner.read_open,
+        }
+    }
+
+    /// Bytes currently queued and readable.
+    #[must_use]
+    pub fn available(&self) -> usize {
+        self.lock_inner().data.len()
+    }
+}
+
+/// A named object: the three kinds the SCM/RPC-free IPC surface shares.
+#[derive(Debug, Clone)]
+pub enum NamedObject {
+    /// A named event (`CreateEvent*` / `OpenEvent*`).
+    Event(Arc<EventObject>),
+    /// A named semaphore, also the model for a named mutex (`maximum == 1`).
+    Semaphore(Arc<SemaphoreObject>),
+    /// A named section (`CreateFileMapping*` / `OpenFileMapping*`).
+    Section(Arc<SharedSection>),
+}
+
+/// The process-wide registry of nameable objects and live pipes.
+#[derive(Debug, Default)]
+pub struct IpcRegistry {
+    named: HashMap<String, NamedObject>,
+    pipes: HashMap<u64, Arc<PipeObject>>,
+    next_pipe: u64,
+}
+
+impl IpcRegistry {
+    /// Create or find a named event. `true` in the second slot means the name
+    /// already existed (the caller reports `ERROR_ALREADY_EXISTS`).
+    pub fn create_event(
+        &mut self,
+        name: &str,
+        manual_reset: bool,
+        initial: bool,
+    ) -> (Arc<EventObject>, bool) {
+        let key = normalize_name(name);
+        if let Some(NamedObject::Event(existing)) = self.named.get(&key) {
+            return (Arc::clone(existing), true);
+        }
+        let object = Arc::new(EventObject::new(manual_reset, initial));
+        self.named
+            .insert(key, NamedObject::Event(Arc::clone(&object)));
+        (object, false)
+    }
+
+    /// Look a named event up (`OpenEvent*`).
+    #[must_use]
+    pub fn open_event(&self, name: &str) -> Option<Arc<EventObject>> {
+        match self.named.get(&normalize_name(name))? {
+            NamedObject::Event(event) => Some(Arc::clone(event)),
+            NamedObject::Semaphore(_) | NamedObject::Section(_) => None,
+        }
+    }
+
+    /// Create or find a named semaphore (and, with `maximum == 1`, a mutex).
+    pub fn create_semaphore(
+        &mut self,
+        name: &str,
+        initial: i32,
+        maximum: i32,
+    ) -> (Arc<SemaphoreObject>, bool) {
+        let key = normalize_name(name);
+        if let Some(NamedObject::Semaphore(existing)) = self.named.get(&key) {
+            return (Arc::clone(existing), true);
+        }
+        let object = Arc::new(SemaphoreObject::new(initial, maximum));
+        self.named
+            .insert(key, NamedObject::Semaphore(Arc::clone(&object)));
+        (object, false)
+    }
+
+    /// Look a named semaphore (or named mutex) up.
+    #[must_use]
+    pub fn open_semaphore(&self, name: &str) -> Option<Arc<SemaphoreObject>> {
+        match self.named.get(&normalize_name(name))? {
+            NamedObject::Semaphore(semaphore) => Some(Arc::clone(semaphore)),
+            NamedObject::Event(_) | NamedObject::Section(_) => None,
+        }
+    }
+
+    /// Create or find a named section.
+    pub fn create_section(
+        &mut self,
+        name: &str,
+        size: u64,
+    ) -> (Arc<SharedSection>, bool) {
+        let key = normalize_name(name);
+        if let Some(NamedObject::Section(existing)) = self.named.get(&key) {
+            return (Arc::clone(existing), true);
+        }
+        let object = Arc::new(SharedSection::new(name, size));
+        self.named
+            .insert(key, NamedObject::Section(Arc::clone(&object)));
+        (object, false)
+    }
+
+    /// Look a named section up (`OpenFileMapping*`).
+    #[must_use]
+    pub fn open_section(&self, name: &str) -> Option<Arc<SharedSection>> {
+        match self.named.get(&normalize_name(name))? {
+            NamedObject::Section(section) => Some(Arc::clone(section)),
+            NamedObject::Event(_) | NamedObject::Semaphore(_) => None,
+        }
+    }
+
+    /// Create an anonymous pipe and return the shared ring.
+    pub fn create_pipe(&mut self, capacity: usize) -> Arc<PipeObject> {
+        self.next_pipe = self.next_pipe.saturating_add(1);
+        let pipe = Arc::new(PipeObject::new(self.next_pipe, capacity));
+        self.pipes.insert(self.next_pipe, Arc::clone(&pipe));
+        pipe
+    }
+
+    /// Resolve a pipe by registry id — how an inherited handle travels.
+    #[must_use]
+    pub fn pipe(&self, id: u64) -> Option<Arc<PipeObject>> {
+        self.pipes.get(&id).cloned()
+    }
+}
+
+// ── Registry façades for the handlers ───────────────────────────────────────
+
+/// Create or find a named event (see [`IpcRegistry::create_event`]).
+pub fn create_named_event(name: &str, manual_reset: bool, initial: bool) -> (Arc<EventObject>, bool) {
+    lock_registry().create_event(name, manual_reset, initial)
+}
+
+/// Open a named event by name.
+#[must_use]
+pub fn open_named_event(name: &str) -> Option<Arc<EventObject>> {
+    lock_registry().open_event(name)
+}
+
+/// Create or find a named semaphore.
+pub fn create_named_semaphore(
+    name: &str,
+    initial: i32,
+    maximum: i32,
+) -> (Arc<SemaphoreObject>, bool) {
+    lock_registry().create_semaphore(name, initial, maximum)
+}
+
+/// Open a named semaphore by name.
+#[must_use]
+pub fn open_named_semaphore(name: &str) -> Option<Arc<SemaphoreObject>> {
+    lock_registry().open_semaphore(name)
+}
+
+/// Create or find a named section.
+pub fn create_named_section(name: &str, size: u64) -> (Arc<SharedSection>, bool) {
+    lock_registry().create_section(name, size)
+}
+
+/// Open a named section by name.
+#[must_use]
+pub fn open_named_section(name: &str) -> Option<Arc<SharedSection>> {
+    lock_registry().open_section(name)
+}
+
+/// Create an anonymous pipe of `capacity` bytes.
+pub fn create_pipe(capacity: usize) -> Arc<PipeObject> {
+    lock_registry().create_pipe(capacity)
+}
+
+/// Resolve a pipe by registry id.
+#[must_use]
+pub fn pipe_by_id(id: u64) -> Option<Arc<PipeObject>> {
+    lock_registry().pipe(id)
+}
+
+// ── Session-side handles ────────────────────────────────────────────────────
+
+/// First handle value this session hands out for a pipe end / section.
+///
+/// Between the file-handle range (`0x6700_0001`) and the kernel-object range
+/// (`0x8000_0001`), so the three tables stay disjoint by construction.
+const FIRST_IPC_HANDLE: u64 = 0x0000_0000_6800_0001;
+
+/// One end of a pipe, as this session's handle table sees it.
+#[derive(Debug, Clone)]
+pub struct PipeEnd {
+    /// The shared ring both ends read/write.
+    pub pipe: Arc<PipeObject>,
+    /// Which end this handle is.
+    pub direction: PipeDirection,
+}
+
+/// A mapped view of a named section: where it came from, so unmap can write
+/// the guest's bytes back.
+#[derive(Debug, Clone)]
+pub struct SectionView {
+    /// Section the view was mapped from.
+    pub section: Arc<SharedSection>,
+    /// Byte offset inside the section the view starts at.
+    pub offset: u64,
+    /// View length in bytes.
+    pub len: u64,
+}
+
+/// An object a parent hands to a child through `bInheritHandles`.
+///
+/// The handle value travels with it: Windows keeps the parent's handle value
+/// valid in the child, and guests depend on that (a child's argv often carries
+/// the number). Applying the list in the child re-creates the entry under that
+/// exact value and bumps the child's allocator past it.
+#[derive(Debug, Clone)]
+pub enum InheritedHandle {
+    /// A pipe end (`CreatePipe`).
+    PipeEnd {
+        /// Handle value the parent used and the child must keep.
+        handle: u64,
+        /// Shared ring.
+        pipe: Arc<PipeObject>,
+        /// Which end.
+        direction: PipeDirection,
+    },
+    /// A named or anonymous event.
+    Event {
+        /// Handle value to preserve.
+        handle: u64,
+        /// Shared event object.
+        object: Arc<EventObject>,
+    },
+    /// A semaphore or mutex.
+    Semaphore {
+        /// Handle value to preserve.
+        handle: u64,
+        /// Shared semaphore object.
+        object: Arc<SemaphoreObject>,
+    },
+    /// A file-mapping section.
+    Section {
+        /// Handle value to preserve.
+        handle: u64,
+        /// Shared section.
+        section: Arc<SharedSection>,
+    },
+}
+
+impl InheritedHandle {
+    /// The handle value the child has to use.
+    #[must_use]
+    pub fn handle(&self) -> u64 {
+        match self {
+            Self::PipeEnd { handle, .. }
+            | Self::Event { handle, .. }
+            | Self::Semaphore { handle, .. }
+            | Self::Section { handle, .. } => *handle,
+        }
+    }
+}
+
+/// Per-session IPC handle table: the pipe ends, section handles, section
+/// views, the inheritable set, and the `STARTF_USESTDHANDLES` override.
+#[derive(Debug)]
+pub struct IpcState {
+    /// Pipe ends this session owns, by handle.
+    pub pipe_ends: HashMap<u64, PipeEnd>,
+    /// Section handles this session owns (named sections only).
+    pub sections: HashMap<u64, Arc<SharedSection>>,
+    /// Guest views of sections, by base VA.
+    pub views: HashMap<u64, SectionView>,
+    /// Handles marked `HANDLE_FLAG_INHERIT`.
+    pub inheritable: HashSet<u64>,
+    /// Std handles redirected by `SetStdHandle` / inherited through
+    /// `STARTUPINFO.hStdInput`/`hStdOutput`/`hStdError`; index 0/1/2.
+    pub std_handles: [Option<u64>; 3],
+    next_handle: u64,
+}
+
+impl Default for IpcState {
+    fn default() -> Self {
+        Self {
+            pipe_ends: HashMap::new(),
+            sections: HashMap::new(),
+            views: HashMap::new(),
+            inheritable: HashSet::new(),
+            std_handles: [None; 3],
+            next_handle: FIRST_IPC_HANDLE,
+        }
+    }
+}
+
+impl IpcState {
+    fn alloc_handle(&mut self) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle = handle.saturating_add(1);
+        handle
+    }
+
+    /// Register a pipe end under a fresh handle.
+    pub fn open_pipe_end(&mut self, pipe: Arc<PipeObject>, direction: PipeDirection) -> u64 {
+        let handle = self.alloc_handle();
+        self.pipe_ends.insert(handle, PipeEnd { pipe, direction });
+        handle
+    }
+
+    /// Register a pipe end under a chosen handle (inheritance keeps values).
+    pub fn insert_pipe_end(&mut self, handle: u64, end: PipeEnd) {
+        if handle >= self.next_handle {
+            self.next_handle = handle.saturating_add(1);
+        }
+        self.pipe_ends.insert(handle, end);
+    }
+
+    /// The pipe end a handle names, if any.
+    #[must_use]
+    pub fn pipe_end(&self, handle: u64) -> Option<PipeEnd> {
+        self.pipe_ends.get(&handle).cloned()
+    }
+
+    /// Whether `handle` is a pipe end this session owns.
+    #[must_use]
+    pub fn is_pipe_handle(&self, handle: u64) -> bool {
+        self.pipe_ends.contains_key(&handle)
+    }
+
+    /// Close a pipe end, telling the shared ring which side went away.
+    pub fn close_pipe_end(&mut self, handle: u64) -> Option<PipeEnd> {
+        let end = self.pipe_ends.remove(&handle)?;
+        end.pipe.close(end.direction);
+        Some(end)
+    }
+
+    /// Register a section under a fresh handle.
+    pub fn open_section(&mut self, section: Arc<SharedSection>) -> u64 {
+        let handle = self.alloc_handle();
+        self.sections.insert(handle, section);
+        handle
+    }
+
+    /// Register a section under a chosen handle (inheritance).
+    pub fn insert_section(&mut self, handle: u64, section: Arc<SharedSection>) {
+        if handle >= self.next_handle {
+            self.next_handle = handle.saturating_add(1);
+        }
+        self.sections.insert(handle, section);
+    }
+
+    /// The section a handle names, if any.
+    #[must_use]
+    pub fn section(&self, handle: u64) -> Option<Arc<SharedSection>> {
+        self.sections.get(&handle).cloned()
+    }
+
+    /// Remember a guest view so `UnmapViewOfFile` can write it back.
+    pub fn add_view(&mut self, base: u64, view: SectionView) {
+        self.views.insert(base, view);
+    }
+
+    /// Take a remembered view (removing it).
+    pub fn take_view(&mut self, base: u64) -> Option<SectionView> {
+        self.views.remove(&base)
+    }
+
+    /// Set or clear `HANDLE_FLAG_INHERIT` for a handle.
+    pub fn set_inheritable(&mut self, handle: u64, inherit: bool) {
+        if inherit {
+            self.inheritable.insert(handle);
+        } else {
+            self.inheritable.remove(&handle);
+        }
+    }
+
+    /// Whether a handle may be inherited by a child process.
+    #[must_use]
+    pub fn is_inheritable(&self, handle: u64) -> bool {
+        self.inheritable.contains(&handle)
+    }
+
+    /// Std handle override for `id` (`0` stdin, `1` stdout, `2` stderr).
+    #[must_use]
+    pub fn std_handle(&self, id: u32) -> Option<u64> {
+        let index = match id {
+            crate::kernel32::STD_INPUT_HANDLE_ID => 0,
+            crate::kernel32::STD_OUTPUT_HANDLE_ID => 1,
+            crate::kernel32::STD_ERROR_HANDLE_ID => 2,
+            _ => return None,
+        };
+        self.std_handles.get(index).copied().flatten()
+    }
+
+    /// Redirect a std handle (`SetStdHandle`); `None` restores the console.
+    pub fn set_std_handle(&mut self, id: u32, handle: Option<u64>) {
+        let index = match id {
+            crate::kernel32::STD_INPUT_HANDLE_ID => 0,
+            crate::kernel32::STD_OUTPUT_HANDLE_ID => 1,
+            crate::kernel32::STD_ERROR_HANDLE_ID => 2,
+            _ => return,
+        };
+        if let Some(slot) = self.std_handles.get_mut(index) {
+            *slot = handle;
+        }
+    }
+
+    /// Inheritable objects as the child needs them, in handle order.
+    #[must_use]
+    pub fn inherited_handles(&self, sync: &SyncState) -> Vec<InheritedHandle> {
+        let mut inherited: Vec<InheritedHandle> = Vec::new();
+        for (&handle, end) in &self.pipe_ends {
+            if !self.is_inheritable(handle) {
+                continue;
+            }
+            inherited.push(InheritedHandle::PipeEnd {
+                handle,
+                pipe: Arc::clone(&end.pipe),
+                direction: end.direction,
+            });
+        }
+        for (&handle, section) in &self.sections {
+            if !self.is_inheritable(handle) {
+                continue;
+            }
+            inherited.push(InheritedHandle::Section {
+                handle,
+                section: Arc::clone(section),
+            });
+        }
+        for handle in &self.inheritable {
+            match sync.object(*handle) {
+                Some(crate::KernelObject::Event(event)) => {
+                    inherited.push(InheritedHandle::Event {
+                        handle: *handle,
+                        object: Arc::clone(event),
+                    });
+                }
+                Some(crate::KernelObject::Semaphore(semaphore)) => {
+                    inherited.push(InheritedHandle::Semaphore {
+                        handle: *handle,
+                        object: Arc::clone(semaphore),
+                    });
+                }
+                _ => {}
+            }
+        }
+        inherited.sort_by_key(InheritedHandle::handle);
+        inherited
+    }
+
+    /// Apply an inherited list in a child session: same objects, same handle
+    /// values.
+    pub fn apply_inherited(&mut self, sync: &mut SyncState, inherited: &[InheritedHandle]) {
+        for entry in inherited {
+            match entry {
+                InheritedHandle::PipeEnd {
+                    handle,
+                    pipe,
+                    direction,
+                } => self.insert_pipe_end(
+                    *handle,
+                    PipeEnd {
+                        pipe: Arc::clone(pipe),
+                        direction: *direction,
+                    },
+                ),
+                InheritedHandle::Event { handle, object } => {
+                    sync.insert_event(*handle, Arc::clone(object));
+                    self.inheritable.insert(*handle);
+                }
+                InheritedHandle::Semaphore { handle, object } => {
+                    sync.insert_semaphore(*handle, Arc::clone(object));
+                    self.inheritable.insert(*handle);
+                }
+                InheritedHandle::Section { handle, section } => {
+                    self.insert_section(*handle, Arc::clone(section));
+                    self.inheritable.insert(*handle);
+                }
+            }
+        }
+    }
+
+    /// Redirect stdin/stdout/stderr to the handles `STARTUPINFO` carried.
+    pub fn apply_std_handles(&mut self, handles: [u64; 3]) {
+        for (index, handle) in handles.iter().enumerate() {
+            if let Some(slot) = self.std_handles.get_mut(index) {
+                *slot = if *handle == 0 { None } else { Some(*handle) };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique(prefix: &str) -> String {
+        format!("wie-ipc-test-{prefix}-{}", std::process::id())
+    }
+
+    /// Two sessions naming one object must reach one object, and signal state
+    /// must be common — that is the whole point of the registry.
+    #[test]
+    fn ipc_named_event_is_shared_between_sessions() {
+        let name = unique("event");
+        let (parent_event, existed) = create_named_event(&name, true, false);
+        assert!(!existed, "first creation is fresh");
+        let (child_event, existed_again) = create_named_event(&name, true, false);
+        assert!(existed_again, "second creation reports ERROR_ALREADY_EXISTS");
+        assert!(!child_event.is_signaled(), "starts un-signaled");
+        parent_event.set();
+        assert!(
+            child_event.is_signaled(),
+            "the child's handle is the parent's object"
+        );
+    }
+
+    /// A name reached through a manager path prefix is the same name.
+    #[test]
+    fn ipc_name_normalization_folds_manager_prefixes() {
+        assert_eq!(normalize_name(r"\BaseNamedObjects\MyEvent"), "myevent");
+        assert_eq!(normalize_name(r"Global\MyEvent"), "myevent");
+        assert_eq!(normalize_name(r"Local\MYEVENT"), "myevent");
+        assert_eq!(normalize_name(r"\MyEvent"), "myevent");
+    }
+
+    /// A pipe carries bytes from the write end to the read end, and closing the
+    /// write end turns the read end into EOF.
+    #[test]
+    fn ipc_pipe_ring_carries_bytes_and_reports_eof() {
+        let pipe = create_pipe(64);
+        assert_eq!(pipe.write(b"hello child"), Some(11));
+        let mut buffer = [0_u8; 16];
+        assert_eq!(pipe.read(&mut buffer), PipeRead::Data(11));
+        assert_eq!(&buffer[..11], b"hello child");
+        assert_eq!(pipe.read(&mut buffer), PipeRead::Empty);
+        pipe.close(PipeDirection::Write);
+        assert_eq!(pipe.read(&mut buffer), PipeRead::Closed);
+    }
+
+    /// A section's bytes are visible to another session's read.
+    #[test]
+    fn ipc_section_round_trips_bytes() {
+        let (section, existed) = create_named_section(&unique("section"), 32);
+        assert!(!existed);
+        section.write_range(4, b"shared");
+        assert_eq!(section.read_range(4, 6), b"shared".to_vec());
+        assert_eq!(section.size(), 32);
+    }
+}

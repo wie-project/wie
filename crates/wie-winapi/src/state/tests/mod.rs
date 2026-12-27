@@ -698,6 +698,7 @@ mod edit_undo;
 mod fake_handles;
 mod file_dialog;
 mod gdi;
+mod ipc;
 mod kernel32_stub_tests;
 mod kernel32_tests;
 mod listbox;

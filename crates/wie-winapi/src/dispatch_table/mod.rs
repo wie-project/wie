@@ -284,9 +284,46 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    // D3D12 / D3D12CORE — device, queues, descriptor heaps, pipelines and
+    // command lists on safe-metal (Tier 5). Its `ID3D12*` vtable slots arrive
+    // here too, because `fake_va` routes the whole extended-COM D3D12 window to
+    // `"d3d12.dll"`.
+    if (library.eq_ignore_ascii_case("d3d12.dll") || library.eq_ignore_ascii_case("d3d12core.dll"))
+        && let Some(r) = crate::d3d12::dispatch_d3d12(ctx, name)?
+    {
+        return Ok(r);
+    }
     // DXGI — adapter/output/swapchain COM layer backed by safe-metal (Tier 4).
     if library.eq_ignore_ascii_case("dxgi.dll")
         && let Some(r) = crate::dxgi::dispatch_dxgi(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // D2D1 — Direct2D 1.1: the factory/device/geometry/brush/render-target
+    // COM graph and the effect DAG, rendered on `safe-metal` (Tier 5). Its
+    // `ID2D1_*` vtable slots also arrive here, because `fake_va` routes the
+    // whole extended-COM D2D1 window to `"d2d1.dll"`.
+    if library.eq_ignore_ascii_case("d2d1.dll")
+        && let Some(r) = crate::d2d1::dispatch_d2d1(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // D3D11 — device/resource/context COM layer executed on Metal (`d3d11.dll`).
+    // Its `ID3D11*` vtable slots arrive here too, because `fake_va` routes the
+    // whole extended-COM D3D11 window to this library.
+    if library.eq_ignore_ascii_case("d3d11.dll")
+        && let Some(r) = crate::d3d11::dispatch_d3d11(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // D3D10 / 10.1 / 10core — the same surface as a thin façade over D3D11.
+    // The three DLL names share one module: `d3d10_1.dll` and `d3d10core.dll` are
+    // the 10.1 runtime and its core entry point, and a `ID3D10*` vtable slot
+    // routes to `d3d10.dll` from `fake_va`.
+    if (library.eq_ignore_ascii_case("d3d10.dll")
+        || library.eq_ignore_ascii_case("d3d10_1.dll")
+        || library.eq_ignore_ascii_case("d3d10core.dll"))
+        && let Some(r) = crate::d3d10::dispatch_d3d10(ctx, name)?
     {
         return Ok(r);
     }
@@ -343,6 +380,23 @@ pub fn dispatch_winapi(
     // routes these four names here.
     if library.eq_ignore_ascii_case("comdlg32.dll")
         && let Some(r) = crate::comdlg32::dispatch(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // RPCRT4 — local (LRPC) endpoints, string bindings and binding handles.
+    // Claims the binding surface and the `NdrClientCall*` reachability answer;
+    // `wine`'s own `rpcrt4.dll` is a guest module, so the module's other exports
+    // remain its own code.
+    if library.eq_ignore_ascii_case("rpcrt4.dll")
+        && let Some(r) = crate::rpcrt4::dispatch_rpcrt4(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // OLE32 — the three local-server class-registration verbs
+    // (`CoRegisterClassObject` / `CoRevokeClassObject` / `CoGetClassObject`).
+    // Every other `ole32` export stays with the guest module.
+    if library.eq_ignore_ascii_case("ole32.dll")
+        && let Some(r) = crate::ole32::dispatch_ole32(ctx, name)?
     {
         return Ok(r);
     }

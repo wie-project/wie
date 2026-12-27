@@ -237,6 +237,14 @@ fn dispatch_soft(
         // any census (they are not exports), so only the export names arrive.
         "mscoree.dll" | "mscorwks.dll" | "clr.dll" => e(crate::clr::dispatch_mscoree(ctx, name)),
         "fusion.dll" => e(crate::clr::dispatch_fusion(ctx, name)),
+        // `d2d1` is one entry point for both its twelve exports and its
+        // `ID2D1_*` vtable slots; the census only carries the exports.
+        "d2d1.dll" => e(crate::d2d1::dispatch_d2d1(ctx, name)),
+        // The D3D11 stack and the D3D10 façade over it. Their vtable slots are
+        // not in any census (they are not exports), so only the export names
+        // arrive here.
+        "d3d11.dll" => e(crate::d3d11::dispatch_d3d11(ctx, name)),
+        "d3d10.dll" | "d3d10_1.dll" | "d3d10core.dll" => e(crate::d3d10::dispatch_d3d10(ctx, name)),
         "winmm.dll" => e(crate::winmm::dispatch_winmm_extra(ctx, name)),
         "advapi32.dll" => e(crate::advapi32::dispatch_advapi32_extra(ctx, name)),
         "ws2_32.dll" => e(crate::ws2_32::dispatch_ws2(ctx, name)),
@@ -247,6 +255,9 @@ fn dispatch_soft(
         "wininet.dll" => e(crate::wininet::dispatch_wininet(ctx, name)),
         "ntdll.dll" => e(crate::ntdll::dispatch_ntdll(ctx, name)),
         "opengl32.dll" => e(crate::opengl32::dispatch_opengl32(ctx, name)),
+        // Both Direct3D 12 libraries route to one dispatch, exactly as the
+        // production `dispatch_winapi` arm does.
+        "d3d12.dll" | "d3d12core.dll" => e(crate::d3d12::dispatch_d3d12(ctx, name)),
         // dinput8 has two entry points (the `DirectInput8Create` export and the
         // two COM interfaces); a census name reaching either is reachable.
         "dinput8.dll" => {
@@ -488,6 +499,7 @@ fn every_winapi_library_has_an_oracle_arm() {
         "dinput8.dll",
         "d3d9.dll",
         "version.dll",
+        "d3d12.dll",
     ] {
         assert!(
             crate::is_winapi_library(library),

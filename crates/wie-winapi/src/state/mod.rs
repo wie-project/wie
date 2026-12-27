@@ -197,6 +197,8 @@ pub enum DllId {
     DComp,
     /// OpenCL object tables (`opencl.dll` — contexts, queues, buffers, programs).
     OpenCl,
+    /// Direct2D COM tables (`d2d1.dll` — factories, geometries, brushes, targets).
+    D2D1,
     /// HLSL/DXBC compiler `ID3DBlob` tables (`d3dcompiler_*.dll`).
     D3DCompiler,
     /// DXGI factory/adapter/output/swapchain COM tables (`dxgi.dll`).
@@ -217,6 +219,23 @@ pub enum DllId {
     /// (`combase.dll`, the 10 companion DLLs, the 28 `windows.*.dll`
     /// activation servers).
     Winrt,
+    /// D3D12 objects, descriptors, pipelines and recorded command lists
+    /// (`d3d12.dll`, `d3d12core.dll`).
+    D3D12,
+    /// Direct3D 11 device/resource/context COM tables (`d3d11.dll`).
+    D3D11,
+    /// Direct3D 10 / 10.1 device facade over D3D11 (`d3d10.dll`,
+    /// `d3d10_1.dll`, `d3d10core.dll`).
+    D3D10,
+    /// Cross-process IPC handles: pipe ends, section handles and views, the
+    /// `HANDLE_FLAG_INHERIT` set, and the `STARTF_USESTDHANDLES` overrides.
+    ///
+    /// The *objects* live in the process-wide registry (`crate::ipc`); this
+    /// slot is the per-session handle table that points at them.
+    Ipc,
+    /// Service Control Manager handle table and the running service
+    /// dispatcher (`advapi32.dll` service surface).
+    Services,
 }
 
 impl DllId {
@@ -302,6 +321,12 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::Vulkan => (34, "vulkan"),
         DllId::Clr => (35, "clr"),
         DllId::Winrt => (36, "winrt"),
+        DllId::D3D12 => (37, "d3d12"),
+        DllId::D2D1 => (38, "d2d1"),
+        DllId::D3D11 => (39, "d3d11"),
+        DllId::D3D10 => (40, "d3d10"),
+        DllId::Ipc => (41, "ipc"),
+        DllId::Services => (42, "services"),
     }
 }
 
@@ -861,6 +886,19 @@ impl WinApiState {
             .get_or_init::<crate::kernel32::os_floor::OsFloorState>(DllId::OsFloor)
     }
 
+    /// The session's cross-process IPC handle table (pipe ends, section
+    /// views, the inherit set, std-handle overrides).
+    pub fn ipc(&mut self) -> &mut crate::ipc::IpcState {
+        self.dll_states
+            .get_or_init::<crate::ipc::IpcState>(DllId::Ipc)
+    }
+
+    /// The session's Service Control Manager handles and dispatcher state.
+    pub fn services(&mut self) -> &mut crate::advapi32::services::ServicesState {
+        self.dll_states
+            .get_or_init::<crate::advapi32::services::ServicesState>(DllId::Services)
+    }
+
     /// Mutable access to WLAN/Bluetooth/SCard/ODBC handle tables.
     pub fn devices(&mut self) -> &mut crate::device_stubs::DeviceState {
         self.dll_states
@@ -898,6 +936,12 @@ impl WinApiState {
             .get_or_init::<crate::d3dcompiler::D3dCompilerState>(DllId::D3DCompiler)
     }
 
+    /// Mutable access to Direct2D COM state (`d2d1.dll`).
+    pub fn d2d1(&mut self) -> &mut crate::d2d1::D2D1State {
+        self.dll_states
+            .get_or_init::<crate::d2d1::D2D1State>(DllId::D2D1)
+    }
+
     /// Mutable access to DXGI COM state (`dxgi.dll`).
     pub fn dxgi(&mut self) -> &mut crate::dxgi::DxgiState {
         self.dll_states
@@ -929,7 +973,15 @@ impl WinApiState {
 
     /// Mutable access to CLR hosting state (`mscoree.dll`, `fusion.dll`).
     pub fn clr(&mut self) -> &mut crate::clr::ClrState {
-        self.dll_states.get_or_init::<crate::clr::ClrState>(DllId::Clr)
+        self.dll_states
+            .get_or_init::<crate::clr::ClrState>(DllId::Clr)
+    }
+
+    /// Mutable access to D3D12 objects, descriptors and recorded command lists
+    /// (`d3d12.dll`, `d3d12core.dll`). Lazy: allocated on the first D3D12 call.
+    pub fn d3d12(&mut self) -> &mut crate::d3d12::D3D12State {
+        self.dll_states
+            .get_or_init::<crate::d3d12::D3D12State>(DllId::D3D12)
     }
 
     /// Mutable access to Windows Runtime objects and the XAML element tree
@@ -937,6 +989,26 @@ impl WinApiState {
     pub fn winrt(&mut self) -> &mut crate::winrt::WinrtState {
         self.dll_states
             .get_or_init::<crate::winrt::WinrtState>(DllId::Winrt)
+    }
+
+    /// Mutable access to Direct3D 11 state (`d3d11.dll`).
+    pub fn d3d11(&mut self) -> &mut crate::d3d11::D3d11State {
+        self.dll_states
+            .get_or_init::<crate::d3d11::D3d11State>(DllId::D3D11)
+    }
+
+    /// Direct3D 11 state when the guest already created a device, without
+    /// creating the slot — the probe a boundary uses when it must not allocate.
+    pub fn try_d3d11(&mut self) -> Option<&mut crate::d3d11::D3d11State> {
+        self.dll_states
+            .get_mut::<crate::d3d11::D3d11State>(DllId::D3D11)
+    }
+
+    /// Mutable access to Direct3D 10 state (`d3d10.dll` / `d3d10_1.dll` /
+    /// `d3d10core.dll`).
+    pub fn d3d10(&mut self) -> &mut crate::d3d10::D3d10State {
+        self.dll_states
+            .get_or_init::<crate::d3d10::D3d10State>(DllId::D3D10)
     }
 
     /// Mutable access to DirectComposition visual tree state (`dcomp.dll`).
@@ -1454,6 +1526,15 @@ impl WinApiState {
     /// reads the table and signals, it does not restructure it.
     pub fn finish_thread_object(&self, tid: u32, code: u32) {
         self.kernel.sync.finish_thread_object(tid, code);
+        // A threadpool callback thread returning is the completion event the
+        // `WaitFor…Callbacks` waits observe. The runtime reports every thread
+        // death here, so the threadpool runtime filters for the TIDs it owns.
+        if let Some(os_floor) = self
+            .dll_states
+            .get::<crate::kernel32::os_floor::OsFloorState>(DllId::OsFloor)
+        {
+            os_floor.complete_callback_thread(tid);
+        }
     }
 
     /// The session's wake hub (clone of the `Arc`-backed registry).

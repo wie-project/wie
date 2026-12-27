@@ -54,6 +54,15 @@ pub struct SessionOptions {
     /// [`wie_winapi::DisplayMetrics::DEFAULT`] so micro-suite runs stay
     /// deterministic.
     pub display_metrics: Option<wie_winapi::port::DisplayMetrics>,
+    /// Objects a parent handed over through `bInheritHandles = TRUE`.
+    ///
+    /// Each entry re-registers under the parent's handle value, so the child's
+    /// `ReadFile`/`WriteFile`/`GetStdHandle` see exactly what the parent wired
+    /// up with `CreatePipe` + `STARTUPINFO`.
+    pub inherited_handles: Vec<wie_winapi::port::InheritedHandle>,
+    /// `STARTUPINFO.hStdInput`/`hStdOutput`/`hStdError` from
+    /// `STARTF_USESTDHANDLES` (`None` keeps the console).
+    pub std_handles: Option<[u64; 3]>,
 }
 
 /// Default per-quantum API-stop budget for [`RuntimeSession::run_until_stop`]

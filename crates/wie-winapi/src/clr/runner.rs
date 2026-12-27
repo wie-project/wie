@@ -123,9 +123,7 @@ impl EntryArgumentKind {
                     let string = vm.allocate_string(text.clone());
                     elements.push(wie_clr::ClrValue::ObjectRef(string));
                 }
-                let array = vm
-                    .heap_mut()
-                    .allocate(wie_clr::ClrObject::Array(elements));
+                let array = vm.heap_mut().allocate(wie_clr::ClrObject::Array(elements));
                 Ok(vec![wie_clr::ClrValue::ObjectRef(array)])
             }
         }
@@ -161,7 +159,9 @@ fn entry_argument(image: &[u8]) -> Result<EntryArgumentKind> {
     let row = token & 0x00FF_FFFF;
     let metadata = metadata_bytes(image, &header)?;
     let parsed = wie_clr::Metadata::parse(metadata).context("parsing CLI metadata")?;
-    let method = parsed.method_def(row).context("entry point MethodDef row")?;
+    let method = parsed
+        .method_def(row)
+        .context("entry point MethodDef row")?;
     let signature = wie_clr::MethodSignature::parse(method.signature, &parsed)
         .context("decoding the entry point signature")?;
     let Some(first) = signature.params.first() else {

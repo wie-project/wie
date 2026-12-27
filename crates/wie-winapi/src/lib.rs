@@ -33,6 +33,16 @@ pub mod color;
 pub mod console;
 pub mod crt;
 pub mod ctapi32;
+// Direct3D 10 / 10.1 / 10core: a thin device facade over the D3D11 stack.
+pub mod d3d10;
+// Direct3D 11: device, resources and the immediate/deferred context, executed
+// on `safe-metal` through `gpu::shader`'s DXBC/DXIL front end.
+/// `d2d1.dll` — Direct2D 1.1: factories, geometries, brushes, render targets,
+/// the effect graph and GPU-accelerated 2D rendering on `safe-metal`.
+pub mod d2d1;
+pub mod d3d11;
+/// Direct3D 12 and `d3d12core.dll` on `safe-metal` + the DXBC/DXIL front ends.
+pub mod d3d12;
 pub mod d3d9;
 pub mod d3d9_render;
 pub mod d3d9_shader;
@@ -69,6 +79,7 @@ pub mod handles;
 mod host_facts;
 pub mod idle;
 pub mod imm32;
+pub mod ipc;
 pub mod iphlpapi;
 pub mod kernel32;
 pub mod localspl;
@@ -78,11 +89,13 @@ pub mod mingw_dispatch;
 pub mod msimg32;
 pub mod msvc_eh;
 pub mod netapi32;
+pub mod ole32;
 pub mod ntdll;
 pub mod opencl;
 pub mod opengl32;
 pub mod present;
 pub mod qcap;
+pub mod rpcrt4;
 mod registry;
 pub mod secur32;
 pub mod seh;

@@ -1,5 +1,5 @@
 use super::{
-    Context, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    Context, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
     ERROR_TOO_MANY_POSTS, EnterCsResult, HandlerContext, Result, WinApiHandlerResult, WinApiState,
     checked_address, i32_to_rax, i64_to_rax, low_u32, read_u64, ret_u64, trunc_i32,
     write_guest_u32, write_guest_u64,
@@ -545,46 +545,6 @@ pub fn handle_initialize_critical_section_and_spin_count(
 
     ctx.finish(1)
 }
-pub fn handle_create_semaphore(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let _attrs = engine.read_rcx()?;
-    let initial_raw = engine.read_rdx()?;
-    let maximum_raw = engine.read_r8()?;
-    let _name = engine.read_r9()?; // named: ignore (anonymous only)
-    let initial = i32::from_le_bytes(
-        u32::try_from(initial_raw & 0xffff_ffff)
-            .unwrap_or(0)
-            .to_le_bytes(),
-    );
-    let maximum = i32::from_le_bytes(
-        u32::try_from(maximum_raw & 0xffff_ffff)
-            .unwrap_or(0)
-            .to_le_bytes(),
-    );
-    if maximum <= 0 || initial < 0 || initial > maximum {
-        state.process.last_error = ERROR_INVALID_PARAMETER;
-        return ret_u64(engine, 0, "CreateSemaphore");
-    }
-    let (handle, _) = state.kernel.sync.register_semaphore(initial, maximum);
-    state.process.last_error = 0;
-    ret_u64(engine, handle, "CreateSemaphore")
-}
-/// Handles `KERNEL32.dll!CreateMutexA`.
-///
-/// A mutex is modeled as a binary semaphore (maximum 1) that starts signaled
-/// (unowned): `WaitForSingleObject` acquires it, `ReleaseMutex` re-signals it.
-/// Ownership is not tracked — enough for the boot-stub contract.
-pub fn handle_create_mutex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let _attrs = engine.read_rcx()?;
-    let _initial_owner = engine.read_rdx()?;
-    let _name = engine.read_r8()?; // named: ignore (anonymous only)
-    let (handle, _) = state.kernel.sync.register_semaphore(1, 1);
-    state.process.last_error = 0;
-    ret_u64(engine, handle, "CreateMutexA")
-}
 /// Handles `KERNEL32.dll!ReleaseMutex`.
 ///
 /// Re-signals the binary-semaphore mutex; returns TRUE. FALSE with
@@ -671,15 +631,6 @@ pub fn handle_release_semaphore(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
         state.process.last_error = ERROR_TOO_MANY_POSTS;
         ret_u64(engine, 0, "ReleaseSemaphore")
     }
-}
-pub fn handle_open_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _access = ctx.engine.read_rcx()?;
-    let _inherit = ctx.engine.read_rdx()?;
-    let _name = ctx.engine.read_r9().or_else(|_| ctx.engine.read_r8())?;
-    // Named events not supported yet.
-    ctx.last_error()
-        .set_process_last_error(ERROR_FILE_NOT_FOUND);
-    ret_u64(&mut *ctx.engine, 0, "OpenEventW")
 }
 pub fn handle_wait_for_multiple_objects(
     ctx: &mut HandlerContext<'_>,
@@ -1162,18 +1113,6 @@ pub fn resolve_cs_queue(
     cs: u64,
 ) -> std::sync::Arc<crate::sync_obj::CsWaitQueue> {
     state.kernel.sync.cs_queue(cs)
-}
-pub(crate) fn handle_create_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let _security = engine.read_rcx()?;
-    let manual = engine.read_rdx()? != 0;
-    let initial = engine.read_r8()? != 0;
-    let _name = engine.read_r9()?; // named events: ignore (anonymous only)
-
-    let (handle, _) = state.kernel.sync.register_event(manual, initial);
-    state.process.last_error = 0;
-    ctx.finish(handle)
 }
 pub(crate) fn handle_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;

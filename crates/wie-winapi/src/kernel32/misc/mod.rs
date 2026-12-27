@@ -814,11 +814,21 @@ pub fn handle_set_thread_priority(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     let _priority = ctx.engine.read_rdx()?;
     ctx.finish(1)
 }
-/// Handles `KERNEL32.dll!SetStdHandle` — accepts the redirect and keeps the
-/// existing fake std handles (console output still routes to the host TTY).
+/// Handles `KERNEL32.dll!SetStdHandle`.
+///
+/// Records the redirect in the session's IPC table, so the guest's next
+/// `GetStdHandle` returns the handle it set and `ReadFile`/`WriteFile` on that
+/// value reaches the pipe end behind it. Passing `INVALID_HANDLE_VALUE` (or 0)
+/// restores the console default.
 pub fn handle_set_std_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _std_id = ctx.engine.read_rcx()?;
-    let _handle = ctx.engine.read_rdx()?;
+    let std_id = low_u32(ctx.engine.read_rcx()?, "SetStdHandle nStdHandle")?;
+    let handle = ctx.engine.read_rdx()?;
+    let redirect = if handle == 0 || handle == super::INVALID_HANDLE_VALUE {
+        None
+    } else {
+        Some(handle)
+    };
+    ctx.state.ipc().set_std_handle(std_id, redirect);
     ctx.finish(1)
 }
 /// Handles `KERNEL32.dll!CancelIo` — no overlapped I/O is in flight.

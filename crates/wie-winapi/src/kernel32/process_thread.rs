@@ -476,6 +476,20 @@ pub(crate) fn handle_create_thread(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let handle = create_guest_thread(engine, state, stack_size_raw, start, param, flags, tid_out)?;
     ctx.finish(handle)
 }
+/// The argument registers a new guest thread's entry point starts with.
+///
+/// `CreateThread` fills only `rcx` (its `lpParameter`); the threadpool
+/// callbacks WIE dispatches take up to four arguments, so the guest thread a
+/// posted callback runs on is built from the same machinery with the whole
+/// Win64 argument set already in place.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct GuestEntryArgs {
+    pub(crate) rcx: u64,
+    pub(crate) rdx: u64,
+    pub(crate) r8: u64,
+    pub(crate) r9: u64,
+}
+
 pub fn create_guest_thread(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
@@ -485,14 +499,53 @@ pub fn create_guest_thread(
     flags: u32,
     tid_out: u64,
 ) -> Result<u64> {
+    spawn_guest_thread(
+        engine,
+        state,
+        stack_size_raw,
+        start,
+        GuestEntryArgs {
+            rcx: param,
+            ..GuestEntryArgs::default()
+        },
+        flags,
+        tid_out,
+    )
+    .map(|(handle, _tid)| handle)
+}
+
+/// Start a guest thread that runs one callback and then exits.
+///
+/// The threadpool uses this for every posted callback: the work runs on a real
+/// guest thread with its own TEB and stack (exactly what `CreateThread` gives a
+/// guest), and its return finishes the thread object, which is what the
+/// `WaitFor…Callbacks` waits observe.
+pub(crate) fn create_guest_callback_thread(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    callback: u64,
+    args: GuestEntryArgs,
+) -> Result<(u64, u32)> {
+    spawn_guest_thread(engine, state, 0, callback, args, 0, 0)
+}
+
+fn spawn_guest_thread(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    stack_size_raw: u64,
+    start: u64,
+    args: GuestEntryArgs,
+    flags: u32,
+    tid_out: u64,
+) -> Result<(u64, u32)> {
     if !is_create_thread_supported() {
         state.process.last_error = ERROR_NOT_SUPPORTED_MT;
-        return Ok(0);
+        return Ok((0, 0));
     }
 
     if start == 0 {
         state.process.last_error = ERROR_INVALID_PARAMETER;
-        return Ok(0);
+        return Ok((0, 0));
     }
 
     // Cap workers: by_tid includes primary; count pending + suspended too.
@@ -507,7 +560,7 @@ pub fn create_guest_thread(
     let max_workers = usize::try_from(max_worker_threads()).unwrap_or(64);
     if live_workers >= max_workers {
         state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
-        return Ok(0);
+        return Ok((0, 0));
     }
 
     let stack_size = if stack_size_raw == 0 {
@@ -539,7 +592,7 @@ pub fn create_guest_thread(
             .is_err()
         {
             state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
-            return Ok(0);
+            return Ok((0, 0));
         }
         stack_base
     };
@@ -562,9 +615,13 @@ pub fn create_guest_thread(
 
     let tid = state.kernel.threads.alloc_worker();
     let mut ctx = wie_cpu::ThreadContext::new();
-    // RCX = lpParameter, RSP = entry, RIP = start
-    if let Some(slot) = ctx.gpr.get_mut(1) {
-        *slot = param;
+    // Win64 argument registers, RSP = entry, RIP = start. `CreateThread` only
+    // fills RCX; a threadpool callback gets the rest from `args`.
+    // `gpr` is indexed by register encoding: RCX=1, RDX=2, R8=8, R9=9, RSP=4.
+    for (slot_index, value) in [(1_usize, args.rcx), (2, args.rdx), (8, args.r8), (9, args.r9)] {
+        if let Some(slot) = ctx.gpr.get_mut(slot_index) {
+            *slot = value;
+        }
     }
     if let Some(slot) = ctx.gpr.get_mut(4) {
         *slot = entry_rsp;
@@ -576,7 +633,7 @@ pub fn create_guest_thread(
         tid,
         handle,
         start_address: start,
-        parameter: param,
+        parameter: args.rcx,
         stack_base,
         stack_size,
     };
@@ -595,7 +652,7 @@ pub fn create_guest_thread(
             tid = format_args!("{tid:#x}"),
             handle = format_args!("{handle:#x}"),
             start = format_args!("{start:#x}"),
-            param = format_args!("{param:#x}"),
+            param = format_args!("{:#x}", args.rcx),
             flags = format_args!("{flags:#x}"),
             suspended = (flags & CREATE_SUSPENDED) != 0,
             pending = state.kernel.sync.pending_spawns.len(),
@@ -605,7 +662,7 @@ pub fn create_guest_thread(
     }
 
     state.process.last_error = 0;
-    Ok(handle)
+    Ok((handle, tid))
 }
 pub(crate) fn handle_exit_thread(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let code_raw = ctx.engine.read_rcx()?;
@@ -815,6 +872,7 @@ fn finish_cmd_cls(
 ///   stores the spawn result.
 /// - **Re-entry** (the engine re-executes the fake API): take the pending
 ///   record, write `PROCESS_INFORMATION`, and return TRUE.
+#[allow(clippy::too_many_arguments)]
 fn create_process(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
@@ -823,6 +881,8 @@ fn create_process(
     environment_va: u64,
     process_information_va: u64,
     api_name: &str,
+    inherit_handles: bool,
+    startup_info_va: u64,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -913,6 +973,17 @@ fn create_process(
         "CreateProcess: spawning child guest session"
     );
 
+    // `bInheritHandles` snapshot: the objects the child re-registers under the
+    // parent's handle values, plus the `STARTUPINFO` std handles it inherits.
+    // Read while the state lock is held, so the list names exactly the objects
+    // that existed when the spawn was requested.
+    let inherited = crate::kernel32::ipc::InheritedSpawnState::collect(
+        state,
+        engine,
+        inherit_handles,
+        startup_info_va,
+    )?;
+
     if !state
         .window_state()
         .begin_child_spawn(process_information_va)
@@ -925,6 +996,8 @@ fn create_process(
         host_path: mapped.host,
         guest_args: tokens,
         inherit_environment: environment_va == 0,
+        inherited: inherited.handles,
+        std_handles: inherited.std_handles,
     }
     .into())
 }
@@ -940,7 +1013,9 @@ pub fn handle_create_process_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     // @0x30, lpEnvironment @0x38, lpCurrentDirectory @0x40, lpStartupInfo
     // @0x48, lpProcessInformation @0x50. Attributes/flags/current-directory
     // semantics are accepted and ignored (documented emulator scope).
+    let inherit_handles = arg(engine, 4).unwrap_or(0) != 0;
     let environment_va = arg(engine, 6)?;
+    let startup_info_va = arg(engine, 8).unwrap_or(0);
     let process_information_va = arg(engine, 9)?;
     create_process(
         ctx,
@@ -950,6 +1025,8 @@ pub fn handle_create_process_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         environment_va,
         process_information_va,
         "CreateProcessW",
+        inherit_handles,
+        startup_info_va,
     )
 }
 
@@ -960,7 +1037,9 @@ pub fn handle_create_process_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     let command_line_va = engine.read_rdx()?;
     let _proc_attrs = engine.read_r8()?;
     let _thread_attrs = engine.read_r9()?;
+    let inherit_handles = arg(engine, 4).unwrap_or(0) != 0;
     let environment_va = arg(engine, 6)?;
+    let startup_info_va = arg(engine, 8).unwrap_or(0);
     let process_information_va = arg(engine, 9)?;
     create_process(
         ctx,
@@ -970,6 +1049,8 @@ pub fn handle_create_process_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         environment_va,
         process_information_va,
         "CreateProcessA",
+        inherit_handles,
+        startup_info_va,
     )
 }
 

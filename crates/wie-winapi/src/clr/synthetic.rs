@@ -86,8 +86,7 @@ impl Meta {
     fn type_def(&mut self, name: &str, method_list: u32) {
         let name = self.string(name);
         // Flags: `TypeAttributes.NotPublic`; Extends: the null coded index.
-        self.type_def_rows
-            .push(vec![0, name, 0, 0, 0, method_list]);
+        self.type_def_rows.push(vec![0, name, 0, 0, 0, method_list]);
     }
 
     /// One `MethodDef`; `body` is a [`Image`] body index.
@@ -104,8 +103,11 @@ impl Meta {
     /// Serialize the metadata root with `MethodDef` RVAs taken from `rvas`.
     fn to_bytes(&self, rvas: &[u32]) -> Vec<u8> {
         let tables = self.tables_stream(rvas);
-        let streams: [(&str, &[u8]); 3] =
-            [("#~", &tables), ("#Strings", &self.strings), ("#Blob", &self.blobs)];
+        let streams: [(&str, &[u8]); 3] = [
+            ("#~", &tables),
+            ("#Strings", &self.strings),
+            ("#Blob", &self.blobs),
+        ];
 
         let version = b"v4.0.30319\0";
         let version_len = version.len().next_multiple_of(4);
@@ -127,17 +129,29 @@ impl Meta {
         out.extend_from_slice(&1_u16.to_le_bytes()); // MajorVersion
         out.extend_from_slice(&1_u16.to_le_bytes()); // MinorVersion
         out.extend_from_slice(&0_u32.to_le_bytes()); // Reserved
-        out.extend_from_slice(&u32::try_from(version_len).expect("version length").to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(version_len)
+                .expect("version length")
+                .to_le_bytes(),
+        );
         out.extend_from_slice(version);
         while out.len() < 16 + version_len {
             out.push(0);
         }
         out.extend_from_slice(&0_u16.to_le_bytes()); // Flags
-        out.extend_from_slice(&u16::try_from(streams.len()).expect("stream count").to_le_bytes());
+        out.extend_from_slice(
+            &u16::try_from(streams.len())
+                .expect("stream count")
+                .to_le_bytes(),
+        );
 
         for ((name, data), offset) in streams.iter().zip(offsets.iter()) {
             out.extend_from_slice(&u32::try_from(*offset).expect("stream offset").to_le_bytes());
-            out.extend_from_slice(&u32::try_from(data.len()).expect("stream size").to_le_bytes());
+            out.extend_from_slice(
+                &u32::try_from(data.len())
+                    .expect("stream size")
+                    .to_le_bytes(),
+            );
             out.extend_from_slice(name.as_bytes());
             out.push(0);
             while out.len() % 4 != 0 {
@@ -227,7 +241,11 @@ impl Image {
     /// The body every entry point here uses: load `value`, return it.
     fn constant_body(&mut self, value: i8) -> usize {
         // `ldc.i4.s value; ret`
-        self.add_body(tiny_body(&[0x1F, u8::from_ne_bytes(value.to_ne_bytes()), 0x2A]))
+        self.add_body(tiny_body(&[
+            0x1F,
+            u8::from_ne_bytes(value.to_ne_bytes()),
+            0x2A,
+        ]))
     }
 
     /// A `void` body: `ret`.
@@ -260,7 +278,10 @@ impl Image {
                 .map(|body| body.len().next_multiple_of(4))
                 .sum::<usize>();
         let mut text = vec![0_u8; text_len];
-        write_cor20(&mut text, u32::try_from(metadata.len()).expect("metadata size"));
+        write_cor20(
+            &mut text,
+            u32::try_from(metadata.len()).expect("metadata size"),
+        );
         text[METADATA_OFFSET..METADATA_OFFSET + metadata.len()].copy_from_slice(&metadata);
         let mut offset = METADATA_OFFSET + metadata.len().next_multiple_of(4);
         for body in &self.bodies {
@@ -357,7 +378,11 @@ fn wrap_pe(text: &[u8]) -> Vec<u8> {
     image[section..section + 5].copy_from_slice(b".text");
     put_u32(&mut image, section + 8, 0x3000); // VirtualSize
     put_u32(&mut image, section + 12, TEXT_RVA); // VirtualAddress
-    put_u32(&mut image, section + 16, u32::try_from(raw_size).expect("raw size"));
+    put_u32(
+        &mut image,
+        section + 16,
+        u32::try_from(raw_size).expect("raw size"),
+    );
     put_u32(&mut image, section + 20, 0x200); // PointerToRawData
     image[TEXT_FILE_OFFSET..TEXT_FILE_OFFSET + text.len()].copy_from_slice(text);
     image
@@ -378,7 +403,9 @@ pub(crate) fn library_assembly() -> Vec<u8> {
 pub(crate) fn exe_with_main_returning_7() -> Vec<u8> {
     let mut image = Image::new("Main.exe");
     let body = image.constant_body(7);
-    image.metadata.method_def(Some(body), "Main", &sig_i4_static(), 1);
+    image
+        .metadata
+        .method_def(Some(body), "Main", &sig_i4_static(), 1);
     image.metadata.type_def("<Module>", 1);
     image.build()
 }

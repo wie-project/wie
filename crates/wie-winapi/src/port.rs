@@ -161,6 +161,12 @@ pub fn handler_stage_report_lines() -> Vec<String> {
 // handler can hand back (a value, or a control signal that unwinds to the
 // runtime for host work).
 pub use crate::kernel32::WinApiHandlerResult;
+/// Fire due threadpool callbacks and reap the callback threads that returned.
+///
+/// The session calls this from its spawn drain — once per primary quantum and
+/// inside every park — because a fired threadpool timer is a guest thread start,
+/// exactly like `CreateThread`.
+pub use crate::kernel32::os_floor::poll_threadpool;
 pub use crate::state::{
     GuestCallbackRequest, HandlerContext, HostParkReason, InitOnceCallbackRequest, OuterReturn,
     WinApiControlSignal, WinApiEnvironment, WinApiState,
@@ -261,6 +267,7 @@ pub use crate::console::{
 };
 pub use crate::exception::{RuntimeFunction, install_image_unwind_table, parse_pdata};
 pub use crate::gdi32::enumerate::advance_enumeration;
+pub use crate::ipc::InheritedHandle;
 pub use crate::host_facts::prefetch_host_facts;
 pub use crate::kernel32::ERROR_INVALID_HANDLE;
 pub use crate::kernel32::clock::{QPC_HZ, clock_is_fixed, clock_table_values, tick_count_32};
@@ -409,6 +416,36 @@ impl<'a> Scheduler<'a> {
     /// Register the unwind tables of one mapped image.
     pub fn install_function_table(&mut self, image_base: u64, entries: Vec<RuntimeFunction>) {
         self.inner.install_function_table(image_base, entries);
+    }
+}
+
+/// Apply a parent's `bInheritHandles` handover in a freshly built child.
+///
+/// `handles` are the objects the parent marked `HANDLE_FLAG_INHERIT`: each one
+/// re-registers under the *parent's* handle value, because Windows keeps the
+/// value valid in the child and guests pass it on (`argv`, environment, a
+/// command line). `std_handles` is `STARTUPINFO.hStdInput`/`hStdOutput`/
+/// `hStdError` when the parent set `STARTF_USESTDHANDLES`.
+pub fn apply_inherited_spawn(
+    state: &mut WinApiState,
+    handles: &[InheritedHandle],
+    std_handles: Option<[u64; 3]>,
+) {
+    {
+        let ipc = state
+            .dll_states
+            .get_or_init::<crate::ipc::IpcState>(crate::state::DllId::Ipc);
+        ipc.apply_inherited(&mut state.kernel.sync, handles);
+        if let Some(std) = std_handles {
+            ipc.apply_std_handles(std);
+        }
+    }
+    if !handles.is_empty() {
+        tracing::debug!(
+            handles = handles.len(),
+            std_redirected = std_handles.is_some(),
+            "inherited handles applied to the child session"
+        );
     }
 }
 

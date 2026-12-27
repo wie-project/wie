@@ -34,7 +34,7 @@ use anyhow::Result;
 use wie_clr::{ClrError, ClrResult, ClrValue, HostBridge};
 use wie_cpu::CpuEngine;
 
-use crate::{HandlerContext, WinApiState, WinApiEnvironment};
+use crate::{HandlerContext, WinApiEnvironment, WinApiState};
 
 use super::fusion;
 
@@ -88,14 +88,14 @@ impl HostBridge for WieHostBridge<'_> {
                 .unwrap_or(u64::MAX)
                 .saturating_mul(8),
         );
-        let frame = saved
-            .saturating_sub(need)
-            .saturating_sub(FRAME_ALIGNMENT)
-            & !(FRAME_ALIGNMENT - 1);
+        let frame =
+            saved.saturating_sub(need).saturating_sub(FRAME_ALIGNMENT) & !(FRAME_ALIGNMENT - 1);
         self.engine
             .write_rsp(frame)
             .map_err(|error| ClrError::Host(format!("P/Invoke {dll}!{func}: {error}")))?;
-        if let Err(error) = self.engine.mem_write(frame, &vec![0_u8; usize::try_from(need).unwrap_or(0)])
+        if let Err(error) = self
+            .engine
+            .mem_write(frame, &vec![0_u8; usize::try_from(need).unwrap_or(0)])
         {
             return Err(ClrError::Host(format!(
                 "P/Invoke {dll}!{func}: cannot lay the call frame ({error})"

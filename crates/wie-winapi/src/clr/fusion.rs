@@ -106,7 +106,10 @@ pub(crate) fn simple_assembly_name(raw: &str) -> String {
         .map_or(head, |(_, name)| name)
         .trim();
     if base.to_ascii_lowercase().ends_with(".dll") || base.to_ascii_lowercase().ends_with(".exe") {
-        base.get(..base.len().saturating_sub(4)).unwrap_or(base).trim().to_owned()
+        base.get(..base.len().saturating_sub(4))
+            .unwrap_or(base)
+            .trim()
+            .to_owned()
     } else {
         base.to_owned()
     }
@@ -314,9 +317,7 @@ fn handle_create_assembly_cache(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 }
 
 /// `HRESULT CreateAssemblyNameObject(IAssemblyName **ppName, LPCWSTR szAssemblyName, DWORD flags, LPVOID reserved)`
-fn handle_create_assembly_name_object(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
+fn handle_create_assembly_name_object(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let pp_name = ctx.engine.read_rcx()?;
     let name_va = ctx.engine.read_rdx()?;
     if pp_name == 0 {
@@ -461,7 +462,9 @@ fn query_assembly_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
     let name_va = ctx.engine.read_r8()?;
     let info = ctx.engine.read_r9()?;
     if flags & QUERYASMINFO_FLAG_VALIDATE != 0 {
-        tracing::debug!("fusion: QueryAssemblyInfo asked to validate; WIE reports the file as found");
+        tracing::debug!(
+            "fusion: QueryAssemblyInfo asked to validate; WIE reports the file as found"
+        );
     }
     if info == 0 {
         // A NULL ASSEMBLY_INFO is the "is it installed?" probe.
@@ -483,13 +486,19 @@ fn query_assembly_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
         info.saturating_add(ASM_INFO_FLAGS),
         ASSEMBLYINFO_FLAG_INSTALLED,
     )?;
-    crate::guest_memory::write_u64(&mut *ctx.engine, info.saturating_add(ASM_INFO_SIZE_KB), size_kb)?;
-    let path_va = crate::guest_memory::read_u64(&mut *ctx.engine, info.saturating_add(ASM_INFO_PATH))?;
+    crate::guest_memory::write_u64(
+        &mut *ctx.engine,
+        info.saturating_add(ASM_INFO_SIZE_KB),
+        size_kb,
+    )?;
+    let path_va =
+        crate::guest_memory::read_u64(&mut *ctx.engine, info.saturating_add(ASM_INFO_PATH))?;
     if path_va != 0 {
-        let guest_path = crate::vfs::host_path_to_guest(ctx.state.volumes(), &path)
-            .unwrap_or_else(|| path.file_name().map_or_else(String::new, |name| {
-                name.to_string_lossy().into_owned()
-            }));
+        let guest_path =
+            crate::vfs::host_path_to_guest(ctx.state.volumes(), &path).unwrap_or_else(|| {
+                path.file_name()
+                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+            });
         let cch_ptr = info.saturating_add(ASM_INFO_CCH);
         let hr = write_wide_out(&mut *ctx.engine, &guest_path, path_va, cch_ptr)?;
         // A short buffer is not a failure: the caller learns the needed length
