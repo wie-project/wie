@@ -559,17 +559,26 @@ fn test_is_dialog_message_enter_resolves_default_button() {
             .clone()
     };
 
-    // Enter with a default push button activates IT (id 1), not the
-    // focused Cancel (id 2).
-    let signal = dispatch(&mut engine, &mut state);
-    assert!(
-        matches!(
-            signal,
-            WinApiControlSignal::GuestCallbackRequested { request }
-                if request.message == 0x0111 && request.word_parameter == 1
-        ),
-        "Enter must activate the BS_DEFPUSHBUTTON (id 1), got {signal:?}"
-    );
+    // Enter activates the focused Cancel (id 2), not the default OK.
+    let command = |signal: WinApiControlSignal| match signal {
+        WinApiControlSignal::GuestCallbackRequested { request } => {
+            (request.message, request.word_parameter)
+        }
+        other => panic!("Enter must send a command, got {other:?}"),
+    };
+    assert_eq!(command(dispatch(&mut engine, &mut state)), (0x0111, 2));
+
+    // With the focus on a check box, it is the default button's (id 1).
+    let set_cancel_style = |state: &mut WinApiState, style: u32| {
+        let windows = &mut state.window_state().windows;
+        let cancel = windows
+            .iter_mut()
+            .find(|w| w.handle.as_u64() == cancel_button);
+        cancel.expect("cancel").style = style;
+    };
+    set_cancel_style(&mut state, 3); // BS_AUTOCHECKBOX
+    assert_eq!(command(dispatch(&mut engine, &mut state)), (0x0111, 1));
+    set_cancel_style(&mut state, 0);
 
     // Without a default button, Enter falls back to the focused button.
     state
@@ -607,6 +616,45 @@ fn test_is_dialog_message_enter_resolves_default_button() {
         is_dialog_message_result.return_value, 0,
         "Enter with no button target must not be consumed"
     );
+}
+
+/// A radio button clears the others of its group only: a group starts at a
+/// `WS_GROUP` control.
+#[test]
+fn radio_buttons_exclude_each_other_within_their_group() {
+    const RADIO: u32 = 0x5000_0009;
+    const GROUP: u32 = 0x0002_0000;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let radios: Vec<u64> = [GROUP, 0, GROUP, 0]
+        .into_iter()
+        .zip(0x6610_0101_u64..)
+        .map(|(group, handle)| {
+            state.window_state().windows.push(WindowRecord {
+                handle: crate::handles::Hwnd::from(handle),
+                parent_handle: crate::handles::Hwnd::from(0x6610_0100),
+                control_kind: Some(crate::user32::controls::ControlClassKind::Button),
+                style: RADIO | group,
+                ..Default::default()
+            });
+            handle
+        })
+        .collect();
+    for click in [0, 2, 1] {
+        let clicked = crate::user32::controls::dispatch_control_proc(
+            &mut engine,
+            &mut state,
+            radios[click],
+            crate::user32::BM_CLICK,
+            0,
+            0,
+        );
+        drop(clicked);
+    }
+    let checked = radios
+        .iter()
+        .map(|radio| crate::user32::controls::button_check_state(&state, *radio));
+    assert_eq!(checked.collect::<Vec<_>>(), [0, 1, 1, 0]);
 }
 
 #[test]
