@@ -1305,6 +1305,13 @@ fn read_swap_chain_desc1(ctx: &mut HandlerContext<'_>, desc: u64) -> Result<Swap
     })
 }
 
+/// The client size of the window a chain shows in, which a zero width or height
+/// stands for. `None` for a composition chain, which has no window.
+fn window_size(state: &mut WinApiState, hwnd: u64) -> Option<(u32, u32)> {
+    let (width, height) = (hwnd != 0).then(|| crate::user32::window_client_size(state, hwnd))?;
+    Some((width.unsigned_abs(), height.unsigned_abs()))
+}
+
 /// Allocate a chain for `record`, keep the record under the object's VA, and
 /// hand the pointer out.
 fn create_swap_chain(
@@ -1319,8 +1326,13 @@ fn create_swap_chain(
         // A chain with no backbuffer cannot serve `GetBuffer` for any index.
         return ctx.finish(DXGI_ERROR_INVALID_CALL);
     }
-    record.width = record.width.max(1);
-    record.height = record.height.max(1);
+    let (width, height) = window_size(ctx.state, record.hwnd).unwrap_or((1, 1));
+    if record.width == 0 {
+        record.width = width;
+    }
+    if record.height == 0 {
+        record.height = height;
+    }
     record.format = reported_format(record.format);
     let Some(chain) = alloc_object(ctx, HostComIface::DxgiSwapChain, SWAP_CHAIN_SLOTS)? else {
         return ctx.finish(E_OUTOFMEMORY);
@@ -1934,22 +1946,17 @@ fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
             let width = low_u32(ctx.engine.read_r8()?, "ResizeBuffers")?;
             let height = low_u32(ctx.engine.read_r9()?, "ResizeBuffers")?;
             let format = low_u32(arg(&mut *ctx.engine, 4)?, "ResizeBuffers")?;
-            if count == 0 {
-                // DXGI refuses a zero-buffer resize for the same reason it
-                // refuses a zero-buffer chain: nothing could be handed out.
-                return ctx.finish(DXGI_ERROR_INVALID_CALL);
-            }
             let Some(mut chain) = ctx.state.dxgi().swap_chains.get(&this).copied() else {
                 return ctx.finish(DXGI_ERROR_INVALID_CALL);
             };
-            chain.buffer_count = count;
-            // A zero width/height/format means "leave that field alone".
-            if width != 0 {
-                chain.width = width;
+            // Zero buffers and an unknown format leave that field alone; a zero
+            // width or height takes the window's.
+            if count != 0 {
+                chain.buffer_count = count;
             }
-            if height != 0 {
-                chain.height = height;
-            }
+            let window = window_size(ctx.state, chain.hwnd).unwrap_or((chain.width, chain.height));
+            chain.width = if width == 0 { window.0 } else { width };
+            chain.height = if height == 0 { window.1 } else { height };
             if format != FORMAT_UNKNOWN {
                 chain.format = format;
             }
@@ -3099,39 +3106,31 @@ mod tests {
     }
 
     #[test]
-    fn resize_buffers_refuses_a_zero_buffer_count() {
+    fn resize_buffers_keeps_the_count_when_given_zero() {
         let mut engine = test_engine();
         let mut state = test_state();
         let chain = open_swap_chain(&mut engine, &mut state);
-
-        let status = call(
-            &mut engine,
-            &mut state,
-            "IDXGISwapChain::Slot013",
-            &[chain, 0, 128, 96, u64::from(FORMAT_UNKNOWN), 0],
-        );
-        assert_eq!(status, DXGI_ERROR_INVALID_CALL);
-
-        let status = call(
-            &mut engine,
-            &mut state,
-            "IDXGISwapChain::Slot013",
-            &[chain, 3, 128, 96, u64::from(FORMAT_R8G8B8A8_UNORM), 0],
-        );
-        assert_eq!(status, S_OK);
         let desc = SCRATCH + 0x500;
-        call(
-            &mut engine,
-            &mut state,
-            "IDXGISwapChain::Slot012",
-            &[chain, desc],
-        );
-        assert_eq!(read_u32_at(&mut engine, desc + SWAP_CHAIN_DESC_WIDTH), 128);
-        assert_eq!(read_u32_at(&mut engine, desc + SWAP_CHAIN_DESC_HEIGHT), 96);
-        assert_eq!(
-            read_u32_at(&mut engine, desc + SWAP_CHAIN_DESC_BUFFER_COUNT),
-            3
-        );
+
+        // PPSSPP resizes with a count of zero. The chain was made with two.
+        for (count, kept) in [(0, 2), (3, 3), (0, 3)] {
+            let resize = [chain, count, 128, 96, u64::from(FORMAT_UNKNOWN), 0];
+            let status = call(&mut engine, &mut state, "IDXGISwapChain::Slot013", &resize);
+            assert_eq!(status, S_OK);
+            call(
+                &mut engine,
+                &mut state,
+                "IDXGISwapChain::Slot012",
+                &[chain, desc],
+            );
+            for (field, value) in [
+                (SWAP_CHAIN_DESC_WIDTH, 128),
+                (SWAP_CHAIN_DESC_HEIGHT, 96),
+                (SWAP_CHAIN_DESC_BUFFER_COUNT, kept),
+            ] {
+                assert_eq!(read_u32_at(&mut engine, desc + field), value);
+            }
+        }
     }
 
     #[test]
