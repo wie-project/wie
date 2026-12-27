@@ -80,6 +80,8 @@ pub(crate) const DIALOG_BASE_UNIT_Y: u32 = 16;
 pub(crate) const WS_CHILD: u32 = 0x4000_0000;
 pub(crate) const WS_POPUP: u32 = 0x8000_0000;
 pub(crate) const WS_VISIBLE: u32 = 0x1000_0000;
+/// `WS_DISABLED` — the window takes neither the mouse nor the keyboard.
+pub const WS_DISABLED: u32 = 0x0800_0000;
 pub(crate) const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 /// `WS_CAPTION` — `WS_BORDER | WS_DLGFRAME` (winuser.h): the window draws a
 /// title bar. The host draws native window chrome exactly for a guest that asks
@@ -865,7 +867,7 @@ pub(crate) fn create_window_record(
     // ACTIVE thread because every window is created inside a host API stop.
     let owner_tid = state.kernel.threads.current_tid();
     let owner_inbox = state.kernel.sync.wake_hub.inbox_for(owner_tid);
-    let mut flags = WindowFlags::ENABLED;
+    let mut flags = WindowFlags::default();
     if visible && control_kind.is_none() {
         flags.insert(WindowFlags::ERASE_BACKGROUND);
     }

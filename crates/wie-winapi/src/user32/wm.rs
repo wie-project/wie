@@ -33,6 +33,7 @@ impl WinMsg {
     pub const WM_ACTIVATE: Self = Self(0x0006);
     pub const WM_SETFOCUS: Self = Self(0x0007);
     pub const WM_KILLFOCUS: Self = Self(0x0008);
+    pub const WM_ENABLE: Self = Self(0x000A);
     pub const WM_SETTEXT: Self = Self(0x000C);
     pub const WM_GETTEXT: Self = Self(0x000D);
     pub const WM_GETTEXTLENGTH: Self = Self(0x000E);

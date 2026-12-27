@@ -9,8 +9,9 @@ use crate::state::WindowFlags;
 use crate::user32::wm::WinMsg;
 use crate::user32::{
     FAKE_WINDOW_HANDLE, GWLP_WNDPROC_RAW, GuestCallbackRequest, HandlerContext, Result,
-    WM_KILLFOCUS, WM_PAINT, WM_SETFOCUS, WS_POPUP, WinApiControlSignal, WinApiHandlerResult,
-    WinApiState, dispatch_control_proc, get_window_long_ptr_value, is_known_window,
+    WM_KILLFOCUS, WM_PAINT, WM_SETFOCUS, WS_DISABLED, WS_POPUP, WinApiControlSignal,
+    WinApiHandlerResult, WinApiState, dispatch_control_proc, get_window_long_ptr_value,
+    is_known_window,
 };
 use crate::win64_args::{ArgReg, read_arg};
 
@@ -63,8 +64,7 @@ pub fn handle_is_window_enabled(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     let return_value = u64::from(if window_handle == FAKE_WINDOW_HANDLE {
         state.window_state().window_enabled
     } else {
-        find_window(state, window_handle)
-            .is_some_and(|window| window.flags.contains(WindowFlags::ENABLED))
+        find_window(state, window_handle).is_some_and(|window| window.style & WS_DISABLED == 0)
     });
 
     ctx.finish(return_value)
@@ -399,16 +399,50 @@ pub fn handle_enable_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 
     let enable_raw = read_arg(engine, ArgReg::Rdx, "EnableWindow")?;
 
-    let previously_disabled = !state.window_state().window_enabled;
-
     if window_handle == FAKE_WINDOW_HANDLE {
-        state.window_state().window_enabled = enable_raw != 0;
+        let window_state = state.window_state();
+        let previously_disabled = !window_state.window_enabled;
+        window_state.window_enabled = enable_raw != 0;
+        return ctx.finish(u64::from(previously_disabled));
+    }
+    let Some(window) = find_window_mut(state, window_handle) else {
+        return ctx.finish(0);
+    };
+    // A `BOOL`: only the low half of the register means anything.
+    let enable = enable_raw as u32 != 0;
+    let previously_disabled = window.style & WS_DISABLED != 0;
+    if enable == previously_disabled {
+        window.style ^= WS_DISABLED;
+        let (callback_address, unicode, owner_tid) =
+            (window.window_proc, window.unicode, window.owner_tid);
+        state.window_state().touch_window_mirror();
+        // The callback leaves without `finish`, whose mirror sync the host needs.
+        state.sync_window_mirror();
+        if callback_address != 0
+            && (owner_tid == 0 || owner_tid == state.kernel.threads.current_tid())
+        {
+            return Err(WinApiControlSignal::from(GuestCallbackRequest {
+                callback_address,
+                window_handle,
+                message: WinMsg::WM_ENABLE.as_u32(),
+                word_parameter: u64::from(enable),
+                long_parameter: 0,
+                unicode,
+                outer_return: OuterReturn::Fixed(u64::from(previously_disabled)),
+            })
+            .into());
+        }
+        // A window of another thread cannot be called from this one.
+        state.post_message(
+            crate::handles::Hwnd::from(window_handle),
+            WinMsg::WM_ENABLE.as_u32(),
+            u64::from(enable),
+            0,
+        )?;
     }
 
     // EnableWindow returns nonzero when the window was previously disabled.
-    let return_value = u64::from(previously_disabled);
-
-    ctx.finish(return_value)
+    ctx.finish(u64::from(previously_disabled))
 }
 /// Handles `USER32.dll!SetForegroundWindow`.
 pub fn handle_set_foreground_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
