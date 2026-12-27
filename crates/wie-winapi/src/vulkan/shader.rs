@@ -983,6 +983,19 @@ mod tests {
         }
     }
 
+    /// A `case` that ends the loop around its switch does, with its value.
+    #[test]
+    fn a_switch_can_end_a_loop() {
+        let compute = naga::ShaderStage::Compute;
+        let stage = stage(&fixtures::switch_kernel(), compute, None);
+        for (given, wanted) in [(0_u32, 10_u32), (1, 20), (7, 30)] {
+            let mut value = [given];
+            if run(&stage, &mut value) {
+                assert_eq!(value, [wanted], "from {given}");
+            }
+        }
+    }
+
     /// An input attachment is a texture, and a fragment its own subgroup.
     #[test]
     fn a_subpass_reads_what_the_last_one_drew() {

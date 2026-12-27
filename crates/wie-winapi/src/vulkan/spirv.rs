@@ -403,6 +403,59 @@ pub(crate) mod fixtures {
         )
     }
 
+    /// `value[0]` made 10 from 0, 20 from 1 and 30 from the rest, by a switch
+    /// whose cases leave the loop around it.
+    pub(crate) fn switch_kernel() -> Vec<u8> {
+        module(
+            60,
+            &[
+                (17, &[1]),                         // Capability Shader
+                (14, &[0, 1]),                      // Logical, GLSL450
+                (15, &[5, 4, MAIN[0], MAIN[1], 9]), // GLCompute
+                (16, &[4, 17, 1, 1, 1]),            // LocalSize 1 1 1
+                (71, &[9, 34, 0]),                  // DescriptorSet 0
+                (71, &[9, 33, 0]),                  // Binding 0
+                (71, &[6, 2]),                      // Block
+                (72, &[6, 0, 35, 0]),               // Offset 0
+                (19, &[1]),                         // void
+                (33, &[2, 1]),                      // void()
+                (21, &[3, 32, 0]),                  // uint
+                (30, &[6, 3]),                      // struct
+                (32, &[7, 12, 6]),                  // its pointer
+                (32, &[8, 12, 3]),                  // the number's pointer
+                (59, &[7, 9, 12]),                  // the buffer
+                (43, &[3, 10, 0]),
+                (43, &[3, 12, 10]),
+                (43, &[3, 13, 20]),
+                (43, &[3, 14, 30]),
+                (54, &[1, 4, 0, 2]),
+                (248, &[40]),
+                (65, &[8, 50, 9, 10]),
+                (61, &[3, 51, 50]),
+                (249, &[41]),
+                (248, &[41]),
+                (246, &[47, 46, 0]), // LoopMerge
+                (249, &[42]),
+                (248, &[42]),
+                (247, &[45, 0]), // SelectionMerge
+                (251, &[51, 45, 0, 43, 1, 44]),
+                (248, &[43]),
+                (249, &[47]),
+                (248, &[44]),
+                (249, &[47]),
+                (248, &[45]),
+                (249, &[47]),
+                (248, &[46]),
+                (249, &[41]),
+                (248, &[47]),
+                (245, &[3, 52, 12, 43, 13, 44, 14, 45]), // Phi
+                (62, &[50, 52]),
+                (253, &[]),
+                (56, &[]),
+            ],
+        )
+    }
+
     /// `colour = subpassLoad(attachment) * subgroupElect()`, as one picture reads
     /// what the last one drew.
     pub(crate) fn subpass_fragment() -> Vec<u8> {

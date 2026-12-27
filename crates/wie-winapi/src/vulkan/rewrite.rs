@@ -15,6 +15,7 @@ pub(super) fn prepare(mut words: Vec<u32>) -> Vec<u32> {
         widen_halves,
         fetch_attachments,
         part_fragments,
+        leave_switches,
         expand_inverses,
         simplify_images,
         replace_instructions,
@@ -468,6 +469,159 @@ fn part_fragments(words: &[u32]) -> Option<Vec<u32>> {
                 out.emit(COPY_OBJECT, &[ty, result, inst.operand(4)]);
             }
             340..=364 => return None,
+            _ => out.emit(inst.opcode, inst.words),
+        }
+    }
+    finished(out)
+}
+
+const SELECTION_MERGE: u32 = 247;
+const BRANCH: u32 = 249;
+const BRANCH_CONDITIONAL: u32 = 250;
+const SWITCH: u32 = 251;
+
+/// The blocks that can follow one, with where each is in the instruction that
+/// ends it.
+fn targets(inst: &Instruction<'_>) -> Vec<(usize, u32)> {
+    let places = match inst.opcode {
+        BRANCH => vec![0],
+        BRANCH_CONDITIONAL => vec![1, 2],
+        // The default, then a label behind each literal.
+        SWITCH => (1..inst.words.len()).step_by(2).collect(),
+        _ => Vec::new(),
+    };
+    let target = |place| (place, inst.operand(place));
+    places.into_iter().map(target).collect()
+}
+
+/// Every switch that a loop's end is reached from, left before the loop is.
+/// naga writes both ways out as a `break`, which only leaves the switch.
+fn leave_switches(words: &[u32]) -> Option<Vec<u32>> {
+    let mut changed = leave_switch(words)?;
+    while let Some(next) = leave_switch(&changed) {
+        changed = next;
+    }
+    Some(changed)
+}
+
+/// One of them: a variable says that the loop ends too, and a test behind the
+/// switch looks at it.
+fn leave_switch(words: &[u32]) -> Option<Vec<u32>> {
+    const TYPE_BOOL: u32 = 20;
+    const CONSTANT_TRUE: u32 = 41;
+    const CONSTANT_FALSE: u32 = 42;
+    const LOOP_MERGE: u32 = 246;
+    const FUNCTION_STORAGE: u32 = 7;
+    let source = instructions(words)?;
+    let mut next: HashMap<u32, Vec<u32>> = HashMap::default();
+    // What follows a loop or a switch, or continues a loop: its first block.
+    let mut ends: HashMap<u32, u32> = HashMap::default();
+    // The first block of the function, the switch's own, and what follows it.
+    let mut switches = Vec::new();
+    let (mut first, mut here, mut merge) = (None, 0, 0);
+    for inst in &source {
+        match inst.opcode {
+            op::FUNCTION => first = None,
+            op::LABEL => {
+                here = inst.operand(0);
+                let _entry = first.get_or_insert(here);
+            }
+            SELECTION_MERGE => merge = inst.operand(0),
+            LOOP_MERGE => {
+                let _old = ends.insert(inst.operand(0), here);
+                let _old = ends.insert(inst.operand(1), here);
+            }
+            BRANCH | BRANCH_CONDITIONAL | SWITCH => {
+                if inst.opcode == SWITCH {
+                    let _old = ends.insert(merge, here);
+                    switches.push((first?, here, merge));
+                }
+                let after = targets(inst).into_iter().map(|(_, block)| block);
+                let _old = next.insert(here, after.collect());
+            }
+            _ => {}
+        }
+    }
+    let loops: HashSet<u32> = source
+        .iter()
+        .filter(|inst| inst.opcode == LOOP_MERGE)
+        .map(|inst| inst.operand(0))
+        .collect();
+    // The innermost ones come last, and give theirs to the one around them.
+    let found = switches.iter().rev().find_map(|&(first, header, merge)| {
+        let (mut inside, mut left) = (HashSet::default(), vec![header]);
+        let _new = inside.insert(header);
+        let mut end = None;
+        while let Some(block) = left.pop() {
+            for &target in next.get(&block).into_iter().flatten() {
+                let outside = ends.get(&target).is_some_and(|by| !inside.contains(by));
+                if outside && loops.contains(&target) {
+                    end = Some(target);
+                } else if target != merge && !outside && inside.insert(target) {
+                    left.push(target);
+                }
+            }
+        }
+        Some((first, header, merge, end?, inside))
+    });
+    let (first, header, merge, end, inside) = found?;
+
+    let mut out = writer(words)?;
+    let boolean = source.iter().find(|inst| inst.opcode == TYPE_BOOL);
+    let boolean = boolean.map_or_else(|| out.id(), |inst| inst.operand(0));
+    let (yes, no, pointer, ended) = (out.id(), out.id(), out.id(), out.id());
+    let (test, leave) = (out.id(), out.id());
+    let mut in_functions = false;
+    here = 0;
+    for inst in &source {
+        match inst.opcode {
+            op::FUNCTION if !std::mem::replace(&mut in_functions, true) => {
+                if !source.iter().any(|inst| inst.opcode == TYPE_BOOL) {
+                    out.emit(TYPE_BOOL, &[boolean]);
+                }
+                out.emit(CONSTANT_TRUE, &[boolean, yes]);
+                out.emit(CONSTANT_FALSE, &[boolean, no]);
+                out.emit(op::TYPE_POINTER, &[pointer, FUNCTION_STORAGE, boolean]);
+                out.emit(inst.opcode, inst.words);
+            }
+            op::LABEL => {
+                here = inst.operand(0);
+                if here == merge {
+                    out.emit(op::LABEL, &[test]);
+                    let ends = out.value(op::LOAD, boolean, &[ended]);
+                    out.emit(SELECTION_MERGE, &[merge, 0]);
+                    out.emit(BRANCH_CONDITIONAL, &[ends, leave, merge]);
+                    out.emit(op::LABEL, &[leave]);
+                    out.emit(BRANCH, &[end]);
+                }
+                out.emit(inst.opcode, inst.words);
+                if here == first {
+                    out.emit(op::VARIABLE, &[pointer, ended, FUNCTION_STORAGE]);
+                }
+            }
+            SELECTION_MERGE if here == header => {
+                out.emit(op::STORE, &[ended, no]);
+                out.emit(inst.opcode, &[test, inst.operand(1)]);
+            }
+            BRANCH | BRANCH_CONDITIONAL | SWITCH if inside.contains(&here) => {
+                let mut operands = inst.words.to_vec();
+                let mut ending = None;
+                for (place, target) in targets(inst) {
+                    // The values the end takes from this block stay with it:
+                    // naga stores them there, whichever way they go.
+                    if target == end {
+                        *operands.get_mut(place)? = *ending.get_or_insert_with(|| out.id());
+                    } else if target == merge {
+                        *operands.get_mut(place)? = test;
+                    }
+                }
+                out.emit(inst.opcode, &operands);
+                if let Some(ending) = ending {
+                    out.emit(op::LABEL, &[ending]);
+                    out.emit(op::STORE, &[ended, yes]);
+                    out.emit(BRANCH, &[test]);
+                }
+            }
             _ => out.emit(inst.opcode, inst.words),
         }
     }
