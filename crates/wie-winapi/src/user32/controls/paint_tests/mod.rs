@@ -412,7 +412,7 @@ pub(super) fn pending_label_invalid(
         .expect("the control state is seeded by its first message");
     match control {
         crate::user32::controls::ControlState::Button { invalidation, .. }
-        | crate::user32::controls::ControlState::Static { invalidation }
+        | crate::user32::controls::ControlState::Static { invalidation, .. }
         | crate::user32::controls::ControlState::ListBox { invalidation, .. } => *invalidation,
         other => panic!("not a rect-scope control: {other:?}"),
     }
@@ -437,7 +437,9 @@ pub(super) fn set_pending_label_invalid(
         crate::user32::controls::ControlState::Button {
             invalidation: slot, ..
         }
-        | crate::user32::controls::ControlState::Static { invalidation: slot }
+        | crate::user32::controls::ControlState::Static {
+            invalidation: slot, ..
+        }
         | crate::user32::controls::ControlState::ListBox {
             invalidation: slot, ..
         } => {
@@ -445,4 +447,37 @@ pub(super) fn set_pending_label_invalid(
         }
         other => panic!("not a rect-scope control: {other:?}"),
     }
+}
+
+/// An `SS_ICON` label shows the icon it was sent, at the icon's own size, over
+/// its face, and answers the one it had.
+#[test]
+fn an_icon_label_paints_its_icon() {
+    const STM_SETICON: u32 = 0x0170;
+    const SS_ICON: u32 = 3;
+    let icon = crate::user32::icons::Icon {
+        image: wie_pe::resources::IconData::Rgba(wie_pe::resources::RgbaImage {
+            width: 2,
+            height: 1,
+            pixels: vec![0xFF, 0, 0, 0xFF, 0, 0, 0, 0],
+        }),
+        side: 2,
+        hotspot: (0, 0),
+    };
+    let mut engine = test_engine();
+    let mut state = test_state();
+    let (top, label) = push_control(&mut state, "STATIC", (10, 10, 32, 32), "");
+    crate::user32::find_window_mut(&mut state, label)
+        .expect("the label")
+        .style |= SS_ICON;
+    let handle = state.window_state().icons.add(std::sync::Arc::new(icon));
+    for old in [0, handle] {
+        let answer = send(&mut engine, &mut state, label, STM_SETICON, handle, 0);
+        assert_eq!(answer, old);
+    }
+    paint(&mut engine, &mut state, label);
+    let frame = published(&mut state, top);
+    assert_eq!(frame_pixel(&frame, 10, 10), 0x00FF_0000);
+    assert_eq!(frame_pixel(&frame, 11, 10), BTNFACE, "a clear pixel");
+    assert_eq!(frame_pixel(&frame, 12, 10), BTNFACE, "beside the icon");
 }

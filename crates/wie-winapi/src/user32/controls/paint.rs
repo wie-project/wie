@@ -16,11 +16,13 @@
 use anyhow::Result;
 
 use super::button::{
-    centered_text_x, paint_face_and_border, strip_mnemonics, stroke_border, stroke_border_partial,
+    Look, centered_text_x, paint_face_and_border, paint_group_box, paint_mark_button,
+    strip_mnemonics, stroke_border, stroke_border_partial,
 };
+use super::combobox::paint_combo;
 use super::edit::{edit_dirty_band, paint_edit};
 use super::listbox::paint_item_lines;
-use super::r#static::paint_label;
+use super::r#static::{is_one_line, paint_label, paint_static};
 use super::statusbar::{
     paint_status_bar_parts, paint_status_bar_separators, paint_status_bar_strip,
     status_bar_part_font,
@@ -29,6 +31,7 @@ use super::{
     COLOR_BTNFACE, COLOR_BTNFACE_PRESSED, COLOR_BTNSHADOW, COLOR_WINDOW, ControlClassKind,
     ControlState, Dimension, LabelInvalidRect, LabelInvalidation, PaintCtx, PaintFont, TextGeom,
     control_items, control_sel_index, control_state, control_state_mut, edit_reset_invalid_rows,
+    text_color,
 };
 use crate::gdi32::fill_rect_surface;
 use crate::gdi32::resolve_window_ancestor;
@@ -335,6 +338,17 @@ pub(crate) fn invalidate_and_request_paint(state: &mut WinApiState, hwnd: u64) {
     crate::present::PresentState::request_paint(state, hwnd);
 }
 
+/// The background of `parent` was painted, also behind its group boxes: their
+/// frames have to come back.
+pub(crate) fn repaint_group_boxes(state: &mut WinApiState, parent: u64) {
+    let parent = crate::handles::Hwnd::from(parent);
+    for window in &mut state.window_state().windows {
+        if window.parent_handle == parent && super::is_group_box(window) {
+            window.invalidate();
+        }
+    }
+}
+
 /// Paint a control into its ancestor's surface at its parent-relative offset.
 pub(crate) fn paint_control(
     state: &mut WinApiState,
@@ -381,7 +395,13 @@ pub(crate) fn paint_control(
         paint_status_bar_separators(state, &info, size, &part_rights);
     }
 
-    let pressed = find_window(state, hwnd).is_some_and(|w| w.flags.contains(WindowFlags::PRESSED));
+    let look = find_window(state, hwnd).map_or(Look::Push, |w| Look::of(w.style));
+    // A check box that looks like a push button stays down while checked.
+    let pressed = find_window(state, hwnd).is_some_and(|w| w.flags.contains(WindowFlags::PRESSED))
+        || (kind == ControlClassKind::Button
+            && look == Look::Push
+            && super::button_check_state(state, hwnd) != 0);
+    let color = text_color(state, hwnd);
     let items = control_items(state, hwnd).to_vec();
     let sel_index = control_sel_index(state, hwnd);
 
@@ -404,6 +424,22 @@ pub(crate) fn paint_control(
                 return Ok(());
             };
             match kind {
+                ControlClassKind::Button if look != Look::Push => {
+                    let caption = strip_mnemonics(&text);
+                    let mut ctx = PaintCtx { state, engine };
+                    let mut font = PaintFont {
+                        engine: font_engine,
+                        resolved,
+                        key,
+                    };
+                    if look == Look::Group {
+                        paint_group_box(&mut ctx, &info, (hwnd, &caption), size, &mut font)?;
+                    } else {
+                        let button = (hwnd, caption.as_str(), look);
+                        paint_mark_button(&mut ctx, &info, button, size, pressed, &mut font)?;
+                    }
+                    consume_control_invalidation(state, hwnd);
+                }
                 ControlClassKind::Button => {
                     // The repaint scope: the pending face/caption rect, or the
                     // whole client — a clean scope, a structural change, a stale
@@ -457,6 +493,7 @@ pub(crate) fn paint_control(
                             tx,
                             width: size.width,
                             height: size.height,
+                            color,
                         },
                         pressed,
                         &mut PaintFont {
@@ -485,18 +522,11 @@ pub(crate) fn paint_control(
                         ),
                         COLOR_BTNFACE,
                     );
-                    let caption = strip_mnemonics(&text);
-                    let tx = info.offset_x.saturating_add(2);
-                    paint_label(
+                    paint_static(
                         &mut PaintCtx { state, engine },
                         &info,
-                        &caption,
-                        TextGeom {
-                            tx,
-                            width: size.width,
-                            height: size.height,
-                        },
-                        false,
+                        (hwnd, &text),
+                        size,
                         &mut PaintFont {
                             engine: font_engine,
                             resolved,
@@ -553,6 +583,7 @@ pub(crate) fn paint_control(
                             tx,
                             width: size.width,
                             height: size.height,
+                            color,
                         },
                         &mut PaintFont {
                             engine: font_engine,
@@ -605,28 +636,11 @@ pub(crate) fn paint_control(
                     consume_control_invalidation(state, hwnd);
                 }
                 ControlClassKind::ComboBox => {
-                    paint_face_and_border(state, &info, size, false);
-                    // Real Windows shows the *selected* item's text, and
-                    // `sel_index` is already bound above — so honour it. Falling
-                    // back to the first item when nothing is selected preserves
-                    // what a freshly-created combo displayed before.
-                    let shown = sel_index
-                        .try_into()
-                        .ok()
-                        .and_then(|i: usize| items.get(i))
-                        .or_else(|| items.first())
-                        .map_or("", String::as_str);
-                    let tx = info.offset_x.saturating_add(4);
-                    paint_label(
+                    paint_combo(
                         &mut PaintCtx { state, engine },
                         &info,
-                        shown,
-                        TextGeom {
-                            tx,
-                            width: size.width,
-                            height: size.height,
-                        },
-                        false,
+                        (hwnd, &text),
+                        size,
                         &mut PaintFont {
                             engine: font_engine,
                             resolved,
@@ -677,7 +691,7 @@ pub(crate) fn paint_control(
 pub(super) fn control_dirty_rect(state: &WinApiState, hwnd: u64, size: Dimension) -> IRect {
     let pending = match control_state(state, hwnd) {
         Some(ControlState::Button { invalidation, .. }) => Some(*invalidation),
-        Some(ControlState::Static { invalidation }) => Some(*invalidation),
+        Some(ControlState::Static { invalidation, .. }) => Some(*invalidation),
         Some(ControlState::ListBox { invalidation, .. }) => Some(*invalidation),
         _ => None,
     };
@@ -751,7 +765,7 @@ pub(super) fn invalidate_control_rect(state: &mut WinApiState, hwnd: u64, rect: 
         let control = control_state_mut(state, hwnd);
         match control {
             ControlState::Button { invalidation, .. }
-            | ControlState::Static { invalidation }
+            | ControlState::Static { invalidation, .. }
             | ControlState::ListBox { invalidation, .. } => {
                 *invalidation = union_label_invalid(*invalidation, rect, width, height);
             }
@@ -773,7 +787,7 @@ pub(super) fn invalidate_control_rect(state: &mut WinApiState, hwnd: u64, rect: 
 pub(super) fn label_reset_invalid_full(state: &mut WinApiState, hwnd: u64) {
     if let Some(
         ControlState::Button { invalidation, .. }
-        | ControlState::Static { invalidation }
+        | ControlState::Static { invalidation, .. }
         | ControlState::ListBox { invalidation, .. },
     ) = state
         .window_state()
@@ -791,6 +805,11 @@ pub(super) fn label_reset_invalid_full(state: &mut WinApiState, hwnd: u64) {
 /// the caption shift stays inside it for any control taller than one text
 /// line (a shorter control renders clipped anyway).
 pub(super) fn button_invalidate_pressed(state: &mut WinApiState, hwnd: u64) {
+    if find_window(state, hwnd).is_some_and(|w| Look::of(w.style) != Look::Push) {
+        label_reset_invalid_full(state, hwnd);
+        super::invalidate_and_request_paint(state, hwnd);
+        return;
+    }
     let (width, height) = find_window(state, hwnd).map_or((0, 0), |w| (w.width, w.height));
     let interior = IRect::from_xywh(
         1,
@@ -831,6 +850,7 @@ pub(crate) fn invalidate_label_on_text_change(
             w.control_kind == Some(ControlClassKind::Button),
         )
     });
+    let style = find_window(state, hwnd).map_or(0, |w| w.style);
     // The font engine is taken out of gdi state so the caption measurement
     // can run next to `state` (the established pattern, now structural via
     // `with_font_engine`); it is put back unconditionally. Safe under the
@@ -840,6 +860,9 @@ pub(crate) fn invalidate_label_on_text_change(
         let key_and_resolved =
             crate::gdi32::window_font_resolution_or_default(state, hwnd, font_engine);
         match &key_and_resolved {
+            Some((_, resolved)) if !one_place(style, button, height, resolved.line_height()) => {
+                IRect::from_xywh(0, 0, width, height)
+            }
             Some((key, resolved)) => {
                 let line_h = resolved.line_height();
                 // The vertically centered caption band — the same `paint_label`
@@ -878,6 +901,32 @@ pub(crate) fn invalidate_label_on_text_change(
     invalidate_control_rect(state, hwnd, rect);
 }
 
+/// Whether a caption is one line in a place known without the rest of the paint.
+fn one_place(style: u32, button: bool, height: i32, line_height: i32) -> bool {
+    if button {
+        Look::of(style) == Look::Push
+    } else {
+        is_one_line(style, height, line_height)
+    }
+}
+
+/// Fill `rect` of the control `info` stands for, in its client coordinates.
+pub(super) fn fill_client_rect(
+    state: &mut WinApiState,
+    info: &ResolvedWindow,
+    rect: IRect,
+    color: u32,
+) {
+    let (x, y) = (info.offset_x, info.offset_y);
+    let rect = IRect::from_xywh(
+        x.saturating_add(rect.left),
+        y.saturating_add(rect.top),
+        rect.width(),
+        rect.height(),
+    );
+    fill_surface_rect_above_clipped(state, info, rect, color);
+}
+
 /// Consume a BUTTON/STATIC/LISTBOX paint: the invalidation scope was applied
 /// (the erase covered it), so the next paint starts clean. The window's own
 /// `invalidated` flag still drives the next cycle.
@@ -885,7 +934,7 @@ pub(super) fn consume_control_invalidation(state: &mut WinApiState, hwnd: u64) {
     let control = control_state_mut(state, hwnd);
     match control {
         ControlState::Button { invalidation, .. }
-        | ControlState::Static { invalidation }
+        | ControlState::Static { invalidation, .. }
         | ControlState::ListBox { invalidation, .. } => {
             *invalidation = LabelInvalidation::Clean;
         }
