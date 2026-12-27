@@ -129,7 +129,7 @@ pub fn handle_get_clip_cursor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let clip = state.window_state().clip_cursor_rect;
     let success = rect_va != 0;
     if success {
-        let (left, top, right, bottom) = clip.unwrap_or((0, 0, display.width, display.height));
+        let (left, top, right, bottom) = clip.unwrap_or_else(|| display.virtual_screen());
         super::write_window_rect(engine, rect_va, left, top, right, bottom)?;
     }
 
