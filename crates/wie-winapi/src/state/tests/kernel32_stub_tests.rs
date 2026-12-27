@@ -566,13 +566,21 @@ fn test_get_disk_free_space_w_writes_fake_values() {
     assert_eq!(
         read_test_i32(&mut engine, free_va),
         13_107_200,
-        "half of FAKE_DISK_CLUSTERS"
+        "half of 100 GiB, without a bottle"
     );
     assert_eq!(
         read_test_i32(&mut engine, total_va),
         26_214_400,
-        "FAKE_DISK_CLUSTERS"
+        "100 GiB, without a bottle"
     );
+
+    state.file_io.bottle_root = Some("/".into());
+    write_regs(&mut engine, 0, spc_va, bps_va, free_va, 0);
+    let _true = dispatch_extra(&mut engine, &mut state, "GetDiskFreeSpaceW");
+    let total = read_test_i32(&mut engine, total_va).cast_unsigned();
+    let free = read_test_i32(&mut engine, free_va).cast_unsigned();
+    assert_ne!(total, 26_214_400, "the size of the real disk");
+    assert!(free < total);
 }
 
 #[test]
