@@ -112,7 +112,7 @@ rfd = { version = "0.17", default-features = false }
 # default-features off: app-kit 0.3 makes `default` = every AppKit feature (and
 # its optional framework deps), which would drag in CloudKit/CoreData/CoreImage
 # bindings this crate never names.
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSView", "NSWindow", "NSPrintInfo", "NSPrintPanel", "NSPageLayout", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSPrintOperation", "NSGraphics", "NSAlert", "NSButton", "NSScreen", "NSApplication", "NSDockTile", "NSAppearance", "NSColor", "NSControl", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "objc2-quartz-core"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSView", "NSWindow", "NSPrintInfo", "NSPrintPanel", "NSPageLayout", "NSImage", "NSImageRep", "NSImageView", "NSBox", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSBitmapImageRep", "NSPrintOperation", "NSGraphics", "NSAlert", "NSButton", "NSScreen", "NSApplication", "NSDockTile", "NSAppearance", "NSColor", "NSControl", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "objc2-quartz-core"] }
 # Core Animation for the IOSurface present path (`gui/present_layer.rs`): the
 # CALayer whose `contents` is the guest frame, plus CATransaction to publish it
 # without an implicit animation. Must be the same 0.3 line as objc2-app-kit
