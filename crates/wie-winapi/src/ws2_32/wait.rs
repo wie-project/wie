@@ -118,7 +118,7 @@ impl Look {
 }
 
 /// Watch the host object of `socket`, if it has one yet.
-fn watch(
+pub(super) fn watch(
     winsock: &Ws2State,
     socket: u64,
     wake: &Arc<WakeQueue>,

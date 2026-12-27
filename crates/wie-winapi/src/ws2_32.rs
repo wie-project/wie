@@ -76,6 +76,7 @@ use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
 mod connect;
+pub(crate) mod overlapped;
 mod wait;
 mod watch;
 
@@ -236,6 +237,8 @@ pub struct Ws2State {
     /// Stream connections in flight, keyed by handle. The socket itself stays
     /// [`HostSocket::Unbound`] until its attempt settles.
     connects: foldhash::HashMap<u64, Arc<ConnectAttempt>>,
+    /// The overlapped calls whose end a completion port will hear of.
+    pending_calls: Vec<overlapped::PendingCall>,
     /// Bytes the socket's last `WSASend*`/`WSARecv*` moved, keyed by handle.
     /// That is what `WSAGetOverlappedResult` reports: the operations here
     /// complete synchronously, so the count has to be kept for the query that
@@ -339,6 +342,7 @@ impl Default for Ws2State {
             modes: foldhash::HashMap::new(),
             event_selections: foldhash::HashMap::new(),
             connects: foldhash::HashMap::new(),
+            pending_calls: Vec::new(),
             transfers: foldhash::HashMap::new(),
             next_handle: SOCKET_HANDLE_BASE,
             lookups: foldhash::HashMap::new(),
@@ -1262,6 +1266,7 @@ crate::soft_dispatch::soft_exports! {
     ("bind", handle_bind),
     ("closesocket", handle_closesocket),
     ("connect", handle_connect),
+    ("connectex", overlapped::handle_connect_ex),
     ("freeaddrinfo", handle_freeaddrinfo),
     ("freeaddrinfow", handle_freeaddrinfo),
     ("getaddrinfo", handle_getaddrinfo),
@@ -1344,6 +1349,9 @@ pub fn dispatch_ws2(
 ) -> Result<Option<WinApiHandlerResult>> {
     settle_connects(ctx.engine, ctx.state);
     let socket = ctx.engine.read_rcx()?;
+    if let Some(result) = overlapped::receive(ctx, name, socket)? {
+        return Ok(Some(result));
+    }
     let receives = RECEIVING_CALLS
         .iter()
         .any(|call| name.eq_ignore_ascii_case(call));
@@ -1531,6 +1539,8 @@ fn handle_closesocket(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let socket = engine.read_rcx()?;
+    // First, as a watch keeps the host socket open.
+    overlapped::cancel(engine, state, socket, None);
     let (value, err) = {
         let winsock = state.ws2();
         if winsock.remove_socket(socket) {
@@ -3387,9 +3397,25 @@ fn handle_wsa_ioctl(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
     if code == SIO_ADDRESS_LIST_SORT {
         return address_list_sort(ctx, in_buf, out_bytes_ptr);
     }
+    if code == SIO_GET_EXTENSION_FUNCTION_POINTER {
+        let out_buf = arg(&mut *ctx.engine, 4)?;
+        if in_buf == 0 || out_buf == 0 {
+            return finish_wsa_error(&mut *ctx.engine, ctx.state, WSAEFAULT);
+        }
+        if let Some(address) = overlapped::extension_function(ctx, in_buf)? {
+            write_u64(&mut *ctx.engine, out_buf, address)?;
+            if out_bytes_ptr != 0 {
+                write_u32(&mut *ctx.engine, out_bytes_ptr, 8)?;
+            }
+            return finish(&mut *ctx.engine, 0);
+        }
+    }
     ctx.state.set_last_error(WSAEOPNOTSUPP);
     finish(&mut *ctx.engine, SOCKET_ERROR)
 }
+
+/// `SIO_GET_EXTENSION_FUNCTION_POINTER` (`mswsock.h`, `_WSAIORW(IOC_WS2, 6)`).
+const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
 
 /// `SIO_ADDRESS_LIST_SORT` (`ws2ipdef.h`, `_WSAIORW(IOC_WS2, 25)`).
 const SIO_ADDRESS_LIST_SORT: u32 = 0xC800_0019;
@@ -3540,9 +3566,10 @@ fn send_gathered(
         write_u32(&mut *ctx.engine, sent_out, transferred)?;
     }
     ctx.state.ws2().record_transfer(socket, transferred);
-    complete_overlapped(
+    crate::kernel32::os_floor::finish_file_overlapped(
         &mut *ctx.engine,
         &mut *ctx.state,
+        socket,
         overlapped_va,
         transferred,
     );
@@ -3575,25 +3602,6 @@ fn read_wsabufs(
         gathered.extend_from_slice(&chunk);
     }
     Ok(gathered)
-}
-
-/// Complete the `OVERLAPPED` a `WSASend*`/`WSARecv*` caller passed in, the way
-/// a synchronously completed overlapped operation leaves it on Windows:
-/// `Internal` = success, `InternalHigh` = the byte count, and the `hEvent`
-/// signalled. A caller that finds the event unsignalled after a zero return
-/// treats the operation as still pending — Chromium's overlapped write path
-/// (`ResetEventIfSignaled`) does exactly that and then waits forever.
-fn complete_overlapped(
-    engine: &mut dyn wie_cpu::CpuEngine,
-    state: &mut WinApiState,
-    overlapped_va: u64,
-    transferred: u32,
-) {
-    if overlapped_va == 0 {
-        return;
-    }
-    crate::kernel32::os_floor::write_overlapped(engine, overlapped_va, 0, transferred);
-    crate::kernel32::os_floor::signal_overlapped_event(engine, state, overlapped_va);
 }
 
 /// `int WSARecv(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount, LPDWORD lpNumberOfBytesRecvd, LPDWORD lpFlags, LPWSAOVERLAPPED, ...)`
@@ -3632,9 +3640,10 @@ fn handle_wsa_recv(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
     }
     ctx.state.ws2().record_transfer(socket, transferred);
     let overlapped_va = arg(&mut *ctx.engine, 5)?;
-    complete_overlapped(
+    crate::kernel32::os_floor::finish_file_overlapped(
         &mut *ctx.engine,
         &mut *ctx.state,
+        socket,
         overlapped_va,
         transferred,
     );
@@ -3688,9 +3697,10 @@ fn handle_wsa_recv_from(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     }
     ctx.state.ws2().record_transfer(socket, transferred);
     let overlapped_va = arg(&mut *ctx.engine, 7)?;
-    complete_overlapped(
+    crate::kernel32::os_floor::finish_file_overlapped(
         &mut *ctx.engine,
         &mut *ctx.state,
+        socket,
         overlapped_va,
         transferred,
     );
@@ -3756,8 +3766,8 @@ fn read_datagram_or_stream(
 ///                              LPDWORD lpcbTransfer, BOOL fWait,
 ///                              LPDWORD lpdwFlags)`
 ///
-/// Every overlapped operation in this lane completes synchronously, so the
-/// answer is the count the socket's last `WSASend*`/`WSARecv*` moved: written to
+/// An operation that is in flight or failed says so in its `OVERLAPPED`. For
+/// the others the answer is the count the socket's last `WSASend*`/`WSARecv*` moved: written to
 /// `lpcbTransfer`, and into `lpOverlapped->InternalHigh` exactly as a real
 /// completion leaves it for callers that read the structure instead. `fWait`
 /// has nothing to wait for, and no partial receive is reported, so `lpdwFlags`
@@ -3775,6 +3785,17 @@ fn handle_wsa_get_overlapped_result(ctx: &mut HandlerContext<'_>) -> Result<WinA
     if !ctx.state.ws2().sockets.contains_key(&socket) {
         ctx.state.set_last_error(WSAENOTSOCK);
         return finish(&mut *ctx.engine, 0);
+    }
+    if overlapped_va != 0 {
+        let status = read_u64(&mut *ctx.engine, overlapped_va)?;
+        let code = match status {
+            STATUS_PENDING => Some(WSA_IO_INCOMPLETE),
+            status => overlapped::code_of(status),
+        };
+        if let Some(code) = code {
+            ctx.state.set_last_error(code);
+            return finish(&mut *ctx.engine, 0);
+        }
     }
     let transferred = ctx.state.ws2().transfers.get(&socket).copied().unwrap_or(0);
     write_u32(&mut *ctx.engine, transferred_out, transferred)?;
@@ -3810,6 +3831,8 @@ const WSA_INVALID_HANDLE: u32 = 6;
 /// `WSA_IO_PENDING` — `WSANSPIoctl` queued the notification on the guest's
 /// `OVERLAPPED` instead of answering in the call.
 const WSA_IO_PENDING: u32 = 997;
+/// `WSA_IO_INCOMPLETE`: the overlapped call is still in flight.
+const WSA_IO_INCOMPLETE: u32 = 996;
 
 /// `STATUS_PENDING` / `STATUS_CANCELLED` — the `OVERLAPPED.Internal` a queued
 /// namespace notification carries while in flight, and after its lookup closes.
@@ -6565,5 +6588,89 @@ mod tests {
             SOCKET_ERROR
         );
         assert_eq!(state.process.last_error, WSA_INVALID_HANDLE);
+    }
+
+    /// .NET's `Socket.ConnectAsync` and `ReceiveAsync`: every call answers
+    /// `WSA_IO_PENDING` and the port tells how it ended.
+    #[test]
+    fn overlapped_socket_calls_end_on_their_completion_port() {
+        const OVERLAPPED: u64 = SCRATCH_ALT + 0x100;
+        const BUFFERS: u64 = SCRATCH_ALT + 0x200;
+        const DATA: u64 = SCRATCH_ALT + 0x300;
+        const OUT: u64 = SCRATCH_ALT + 0x400;
+        /// `GetQueuedCompletionStatus`: its answer, the bytes and the error.
+        fn next(engine: &mut IcedCpu, state: &mut WinApiState, port: u64) -> (u64, u32, u32) {
+            let mut answer = None;
+            assert!(eventually(|| {
+                write_args(engine, [port, OUT, OUT + 8, OUT + 16]);
+                write_stack_args(engine, &[0]);
+                let mut ctx =
+                    HandlerContext::new(engine, crate::test_support::test_environment(), state);
+                let result =
+                    crate::kernel32::os_floor::handle_get_queued_completion_status(&mut ctx)
+                        .expect("no wait was asked for")
+                        .return_value;
+                // WAIT_TIMEOUT: nothing yet.
+                answer = (result != 0 || state.process.last_error != 258)
+                    .then_some((result, state.process.last_error));
+                answer.is_some()
+            }));
+            let (result, error) = answer.expect("a packet");
+            assert_eq!(read_u64(engine, OUT + 8).expect("key"), 77);
+            assert_eq!(read_u64(engine, OUT + 16).expect("overlapped"), OVERLAPPED);
+            (result, read_u32(engine, OUT).expect("bytes"), error)
+        }
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let host = TcpListener::bind("127.0.0.1:0").expect("listen");
+        let host_port = host.local_addr().expect("address").port();
+
+        write_args(&mut engine, [u64::MAX, 0, 0, 0]);
+        let mut port = |engine: &mut IcedCpu, state: &mut WinApiState| {
+            let mut ctx =
+                HandlerContext::new(engine, crate::test_support::test_environment(), state);
+            crate::kernel32::os_floor::handle_create_io_completion_port(&mut ctx)
+                .expect("port")
+                .return_value
+        };
+        let completion_port = port(&mut engine, &mut state);
+        write_args(&mut engine, [2, 1, 6, 0]);
+        let socket = dispatch(&mut engine, &mut state, "WSASocketW");
+        write_args(&mut engine, [socket, completion_port, 77, 0]);
+        assert_eq!(port(&mut engine, &mut state), completion_port);
+
+        // A caller binds to "any" first, as `ConnectEx` demands.
+        write_sockaddr_in(&mut engine, SCRATCH, 0, [0, 0, 0, 0]);
+        write_args(&mut engine, [socket, SCRATCH, 16, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "bind"), 0);
+        write_sockaddr_in(&mut engine, SCRATCH, host_port, [127, 0, 0, 1]);
+        write_args(&mut engine, [socket, SCRATCH, 16, 0]);
+        write_stack_args(&mut engine, &[0, 0, OVERLAPPED]);
+        assert_eq!(dispatch(&mut engine, &mut state, "ConnectEx"), 0);
+        assert_eq!(state.process.last_error, WSA_IO_PENDING);
+        assert_eq!(next(&mut engine, &mut state, completion_port), (1, 0, 0));
+        let (mut peer, _) = host.accept().expect("the guest connected");
+
+        let receive = |engine: &mut IcedCpu, state: &mut WinApiState| {
+            write_u32(engine, BUFFERS, 16).expect("len");
+            write_u64(engine, BUFFERS + 8, DATA).expect("buf");
+            write_args(engine, [socket, BUFFERS, 1, 0]);
+            write_stack_args(engine, &[0, OVERLAPPED, 0]);
+            dispatch(engine, state, "WSARecv")
+        };
+        // Nothing has arrived, so the call must come back at once.
+        assert_eq!(receive(&mut engine, &mut state), SOCKET_ERROR);
+        assert_eq!(state.process.last_error, WSA_IO_PENDING);
+        peer.write_all(b"hello").expect("send");
+        assert_eq!(next(&mut engine, &mut state, completion_port), (1, 5, 0));
+        let mut got = [0_u8; 5];
+        engine.mem_read(DATA, &mut got).expect("data");
+        assert_eq!(&got, b"hello");
+
+        // Closing the socket ends the receive that is in flight.
+        assert_eq!(receive(&mut engine, &mut state), SOCKET_ERROR);
+        write_args(&mut engine, [socket, 0, 0, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "closesocket"), 0);
+        assert_eq!(next(&mut engine, &mut state, completion_port), (0, 0, 995));
     }
 }
