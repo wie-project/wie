@@ -202,6 +202,7 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlWakeAllConditionVariable",
     "RtlWakeConditionVariable",
     "RtlZeroMemory",
+    "wine_get_build_id",
     "wine_get_host_version",
 ];
 
@@ -430,6 +431,8 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "rtlwaitonaddress" => rtl::handle_rtl_wait_on_address,
 
         "rtlwakeaddresssingle" => rtl::handle_rtl_wake_address_single,
+
+        "wine_get_build_id" => rtl::handle_wine_get_build_id,
 
         "wine_get_host_version" => rtl::handle_wine_get_host_version,
 

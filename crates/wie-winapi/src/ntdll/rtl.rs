@@ -479,6 +479,18 @@ pub(super) fn handle_wine_get_host_version(
     ctx.finish(0)
 }
 
+/// Handles Wine's `const char *wine_get_build_id(void)`: its About box says what
+/// it runs on with this.
+pub(super) fn handle_wine_get_build_id(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let name = write_host_c_string(
+        ctx,
+        concat!("WIE ", env!("CARGO_PKG_VERSION"), "\0").as_bytes(),
+    )?;
+    ctx.finish(name)
+}
+
 /// Copy an ANSI (with its NUL) string into a fresh guest-heap block.
 fn write_host_c_string(ctx: &mut HandlerContext<'_>, bytes: &[u8]) -> Result<u64> {
     let size = u64::try_from(bytes.len()).context("host string length")?;
