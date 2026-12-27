@@ -256,6 +256,7 @@ pub use crate::gdi32::IRect;
 pub use crate::handles::{Hmenu, Hwnd};
 pub use crate::monitors::{MAX_OTHERS, Monitor, display_changes, rect_of};
 pub use crate::user32::display::system_metric;
+pub use crate::user32::icon_draw::{decode_png, resized};
 pub use crate::user32::icons::Icon;
 // The frame decisions a guest's `GWL_STYLE` bits imply (`WS_CAPTION` →
 // `decorated`, `WS_THICKFRAME` → `resizable`). Published so the presenter can
@@ -352,7 +353,7 @@ pub use crate::vfs::{
     VolumeConfig, effective_bottle_root, guest_parent, guest_path_to_host, host_path_to_guest,
     seed_default_skeleton,
 };
-pub use crate::winmm::{DueTimer, DueTimerKind, WOM_DONE, WaveOutCallbackKind, finish_wave_header};
+pub use crate::winmm::{DueTimer, DueTimerKind, WaveOutCallbackKind, finish_wave_buffer};
 pub use crate::xproc;
 // Cross-process memory: the operation description and the one function the
 // runtime runs against a peer session's memory. Everything caller-side (the
