@@ -13,7 +13,7 @@ use wie_runtime::MenuNode;
 use wie_runtime::RuntimeSession;
 use wie_runtime::host::{
     Dimension, DisplayMetrics, FrameStyle, HOST_GEOMETRY_WPARAM, HostShow, Hwnd,
-    MessageQueueIdlePolicy, WindowLook,
+    MessageQueueIdlePolicy, WindowLook, host_scale,
 };
 use wie_runtime::{GuiControl, GuiOutcome, run_windowed};
 
@@ -21,7 +21,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{Cursor, CursorIcon, Window, WindowId};
 
 use crate::gui::input;
 #[cfg(target_os = "macos")]
@@ -32,6 +32,8 @@ use crate::gui::menu_bar;
 /// [`input_events::dispatch_window_event`].
 #[cfg(target_os = "macos")]
 mod chrome;
+#[cfg(target_os = "macos")]
+mod desktop;
 mod input_events;
 /// Native-alert helpers for the macOS MessageBox bridge (Win32 MB_*/ID*
 /// mapping, parent-window resolution, the no-parent NSAlert fallback).
@@ -132,6 +134,7 @@ impl WieApp {
             window_move: None,
             cursor_target: None,
             focused_window: None,
+            guest_cursor: None,
             held_keys: Vec::new(),
             scripted,
             wheel_accum_x: 0.0,
@@ -482,15 +485,7 @@ impl WieApp {
         let focused = self
             .focused_window
             .filter(|id| self.windows.contains_key(id));
-        let shape = self.handle.as_ref().map_or(CursorIcon::Default, |handle| {
-            cursor_icon(handle.cursor_id())
-        });
         for (id, rt) in self.windows.iter_mut() {
-            if rt.cursor_shape != shape {
-                rt.cursor_shape = shape;
-                rt.window.set_cursor(shape);
-                tracing::debug!(target: "wiegui", hwnd = rt.hwnd.as_u64(), ?shape, "host cursor");
-            }
             let hidden = guest_hidden && focused == Some(*id);
             if rt.cursor_hidden == hidden {
                 continue;
@@ -505,6 +500,34 @@ impl WieApp {
                 hidden,
                 "host cursor visibility"
             );
+        }
+    }
+
+    /// Show the pointer the guest selected.
+    fn sync_cursor_shape(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(handle) = &self.handle else {
+            return;
+        };
+        let shape = match handle.cursor_image() {
+            None => Cursor::Icon(cursor_icon(handle.cursor_id())),
+            Some(icon) => match &self.guest_cursor {
+                Some((known, cursor)) if Arc::ptr_eq(known, &icon) => cursor.clone(),
+                _ => {
+                    let source = crate::gui::cursor::source(&icon, host_scale());
+                    let cursor = source.map_or(Cursor::default(), |source| {
+                        Cursor::Custom(event_loop.create_custom_cursor(source))
+                    });
+                    self.guest_cursor = Some((icon, cursor.clone()));
+                    cursor
+                }
+            },
+        };
+        for rt in self.windows.values_mut() {
+            if rt.cursor_shape != shape {
+                rt.cursor_shape = shape.clone();
+                rt.window.set_cursor(shape.clone());
+                tracing::debug!(target: "wiegui", hwnd = rt.hwnd.as_u64(), ?shape, "host cursor");
+            }
         }
     }
 
@@ -805,7 +828,7 @@ impl WieApp {
                 occluded_retries: 0,
                 occluded: false,
                 cursor_hidden: false,
-                cursor_shape: CursorIcon::Default,
+                cursor_shape: Cursor::default(),
                 frame,
                 look,
                 caption: title,
@@ -860,7 +883,7 @@ const QUIT_MARK: u64 = 0x5749_4551;
 const WHEEL_DELTA: f32 = 120.0;
 
 /// The host pointer for a guest system cursor (`IDC_*`, winuser.h). Everything
-/// unlisted, and every cursor a guest loads from its own resources, is an arrow.
+/// unlisted is an arrow.
 fn cursor_icon(idc: u32) -> CursorIcon {
     match idc {
         32513 => CursorIcon::Text,
@@ -952,7 +975,7 @@ struct WindowRuntime {
     /// sync only touches the OS on a change.
     cursor_hidden: bool,
     /// The pointer shape last pushed to `Window::set_cursor`.
-    cursor_shape: CursorIcon,
+    cursor_shape: Cursor,
     /// The guest frame this window was last built with (decorations +
     /// resizability, from its `GWL_STYLE`). The per-frame sync compares against
     /// it so the OS is only touched when the guest actually changes its style.
@@ -1175,6 +1198,8 @@ struct WieApp {
     /// and focus gain restores the guest's wish (see
     /// [`WieApp::sync_cursor_visibility`]).
     focused_window: Option<WindowId>,
+    /// The guest's own cursor last shown, and the pointer made from it.
+    guest_cursor: Option<(Arc<wie_runtime::host::Icon>, Cursor)>,
     /// Virtual keys the user holds down, to release them when focus goes away.
     held_keys: Vec<u16>,
     /// An input script drives this run: the user's own mouse, keyboard and app
@@ -1345,6 +1370,7 @@ impl ApplicationHandler<WieEvent> for WieApp {
                 // it on a mode change (entering a level, opening a menu), and
                 // the per-window cache makes the unchanged case two compares.
                 self.sync_cursor_visibility();
+                self.sync_cursor_shape(event_loop);
                 // Same seam, window chrome: a guest that switched frames with
                 // SetWindowLong(GWL_STYLE) gets the host window re-decorated.
                 self.sync_window_decorations();
