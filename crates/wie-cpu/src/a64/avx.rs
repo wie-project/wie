@@ -14,6 +14,8 @@ use super::vex::{HI_DST, HI_SRC, WORK};
 
 /// Scratch vector register a memory operand is loaded into.
 const MEMORY: u32 = 16;
+/// The addend of an alternating multiply-add, negated.
+const NEGATED: u32 = 17;
 
 #[derive(Clone, Copy)]
 enum Lanes {
@@ -23,12 +25,23 @@ enum Lanes {
     Doubles,
 }
 
+/// What is added to the product.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Addend {
+    Added,
+    Subtracted,
+    /// `fmaddsub`: subtracted in the even lanes, added in the odd ones.
+    EvenSubtracted,
+    /// `fmsubadd`: the other way round.
+    OddSubtracted,
+}
+
 /// Which two of the three operands are multiplied, as `(n, m, addend)` indices.
 #[derive(Clone, Copy)]
 struct Fma {
     order: [u32; 3],
     negate_product: bool,
-    negate_addend: bool,
+    addend: Addend,
     lanes: Lanes,
 }
 
@@ -40,10 +53,14 @@ fn fma_of(mnemonic: Mnemonic) -> Option<Fma> {
         None => (false, rest),
     };
     let rest = rest.strip_prefix('m')?;
-    let (negate_addend, rest) = match rest.strip_prefix("add") {
-        Some(rest) => (false, rest),
-        None => (true, rest.strip_prefix("sub")?),
-    };
+    let (addend, rest) = [
+        ("addsub", Addend::EvenSubtracted),
+        ("subadd", Addend::OddSubtracted),
+        ("add", Addend::Added),
+        ("sub", Addend::Subtracted),
+    ]
+    .into_iter()
+    .find_map(|(name, addend)| Some((addend, rest.strip_prefix(name)?)))?;
     let order = match rest.get(..3)? {
         "132" => [0, 2, 1],
         "213" => [1, 0, 2],
@@ -60,7 +77,7 @@ fn fma_of(mnemonic: Mnemonic) -> Option<Fma> {
     Some(Fma {
         order,
         negate_product,
-        negate_addend,
+        addend,
         lanes,
     })
 }
@@ -141,6 +158,10 @@ impl Emitter {
         }
         let mark = self.mark();
         if self.avx2(instr).is_ok() {
+            return Ok(());
+        }
+        self.rewind(mark);
+        if self.avx_ext(instr, flags_live).is_ok() {
             return Ok(());
         }
         self.rewind(mark);
@@ -233,7 +254,7 @@ impl Emitter {
         match fma.lanes {
             Lanes::ScalarSingle | Lanes::ScalarDouble => {
                 // `fmadd` a+nm, `fmsub` a-nm, `fnmadd` -a-nm, `fnmsub` -a+nm.
-                let base = match (fma.negate_product, fma.negate_addend) {
+                let base = match (fma.negate_product, fma.addend == Addend::Subtracted) {
                     (false, false) => 0x1F00_0000,
                     (true, false) => 0x1F00_8000,
                     (true, true) => 0x1F20_0000,
@@ -244,10 +265,19 @@ impl Emitter {
             }
             Lanes::Singles | Lanes::Doubles => {
                 let double = u32::from(matches!(fma.lanes, Lanes::Doubles)) << 22;
-                if fma.negate_addend {
-                    self.op(0x6EA0_F800 | double | (a << 5) | WORK);
-                } else {
-                    self.op(asm::vector_mov(WORK, a));
+                let negate = 0x6EA0_F800 | double | (a << 5);
+                match fma.addend {
+                    Addend::Subtracted => self.op(negate | WORK),
+                    Addend::Added => self.op(asm::vector_mov(WORK, a)),
+                    Addend::EvenSubtracted | Addend::OddSubtracted => {
+                        self.op(asm::vector_mov(WORK, a));
+                        self.op(negate | NEGATED);
+                        let size = 2 + (double >> 22);
+                        let first = u32::from(fma.addend == Addend::OddSubtracted);
+                        for lane in (first..16 >> size).step_by(2) {
+                            self.op(asm::ins_element(size, WORK, lane, NEGATED, lane));
+                        }
+                    }
                 }
                 // `fmla` adds the product, `fmls` subtracts it.
                 let base = if fma.negate_product {

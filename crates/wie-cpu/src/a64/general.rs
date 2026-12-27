@@ -100,7 +100,7 @@ impl Emitter {
     }
 
     /// `rd` = `rn` zero-extended from `width` bits.
-    fn zero_extend(&mut self, rd: u32, rn: u32, width: u32) {
+    pub(super) fn zero_extend(&mut self, rd: u32, rn: u32, width: u32) {
         self.op(asm::bitfield(
             true,
             Bitfield::Unsigned,
@@ -119,23 +119,23 @@ impl Emitter {
         asm::mov_imm(&mut self.code, rd, value);
     }
 
-    fn alu_reg(&mut self, op: Logic, rd: u32, rn: u32, rm: u32) {
+    pub(super) fn alu_reg(&mut self, op: Logic, rd: u32, rn: u32, rm: u32) {
         self.op(asm::logic(true, op, rd, rn, rm));
     }
 
-    fn add(&mut self, rd: u32, rn: u32, rm: u32) {
+    pub(super) fn add(&mut self, rd: u32, rn: u32, rm: u32) {
         self.op(asm::add_sub(true, false, false, rd, rn, rm, 0));
     }
 
-    fn sub(&mut self, rd: u32, rn: u32, rm: u32) {
+    pub(super) fn sub(&mut self, rd: u32, rn: u32, rm: u32) {
         self.op(asm::add_sub(true, true, false, rd, rn, rm, 0));
     }
 
-    fn add_imm(&mut self, rd: u32, rn: u32, value: u32) {
+    pub(super) fn add_imm(&mut self, rd: u32, rn: u32, value: u32) {
         self.op(asm::add_sub_imm(true, false, false, rd, rn, value));
     }
 
-    fn sub_imm(&mut self, rd: u32, rn: u32, value: u32) {
+    pub(super) fn sub_imm(&mut self, rd: u32, rn: u32, value: u32) {
         self.op(asm::add_sub_imm(true, true, false, rd, rn, value));
     }
 
@@ -152,7 +152,7 @@ impl Emitter {
         Ok(())
     }
 
-    fn back(
+    pub(super) fn back(
         &mut self,
         instr: &Instruction,
         word: u32,
@@ -372,7 +372,7 @@ impl Emitter {
                 self.write(to, A);
                 Ok(())
             }
-            M::Mov => {
+            M::Mov | M::Movnti => {
                 let to = self.operand(instr, 0)?;
                 // The source before the address of a memory destination: both
                 // cannot be memory.
@@ -478,6 +478,21 @@ impl Emitter {
                 self.sub_imm(RSP, RSP, 8);
                 Ok(())
             }
+            M::Pushf => {
+                self.rflags(A);
+                self.sub_imm(T, RSP, 2);
+                self.access(&memory_at(T), Size::H, false, A);
+                self.sub_imm(RSP, RSP, 2);
+                Ok(())
+            }
+            M::Popf => {
+                self.access(&memory_at(RSP), Size::H, true, A);
+                self.add_imm(RSP, RSP, 2);
+                self.rflags(B);
+                self.op(asm::bitfield(true, Bitfield::Insert, B, A, 0, 15));
+                self.set_rflags(B);
+                Ok(())
+            }
             M::Popfq => {
                 self.access(&memory_at(RSP), Size::X, true, A);
                 self.add_imm(RSP, RSP, 8);
@@ -498,31 +513,38 @@ impl Emitter {
                 Ok(())
             }
             M::Xlatb => {
-                // Not `[ebx + al]`, nor one off `fs`/`gs`.
-                if instr.memory_base() != Register::RBX || instr.segment_prefix() != Register::None
-                {
-                    return Err(unsupported(instr));
-                }
                 self.zero_extend(PTR, RAX, 8);
-                self.op(asm::add_sub(true, false, false, PTR, PTR, RBX, 0));
+                self.add(PTR, PTR, RBX);
+                if instr.memory_base().is_gpr32() {
+                    self.op(asm::mov(false, PTR, PTR));
+                }
+                if matches!(instr.segment_prefix(), Register::FS | Register::GS) {
+                    self.add(PTR, PTR, SEG);
+                }
                 self.access(&at_pointer(), Size::B, true, A);
                 self.write(AL, A);
                 Ok(())
             }
-            // `enter n, 0`: `push rbp; mov rbp, rsp; sub rsp, n`. Nested
-            // frames copy display pointers, and no compiler emits them.
-            M::Enter => {
-                if instr.code() != Code::Enterq_imm16_imm8 || instr.immediate8_2nd() != 0 {
-                    return Err(unsupported(instr));
+            M::Movbe => {
+                let to = self.operand(instr, 0)?;
+                let from = self.operand(instr, 1)?;
+                let width = to.width;
+                self.read(from, width, A);
+                self.op(asm::rev(true, A, A));
+                if width < 64 {
+                    self.lsr_imm(A, A, 64 - width);
                 }
-                // The frame pointer in `A`: `access` clobbers `T`.
-                self.sub_imm(A, RSP, 8);
-                self.access(&memory_at(A), Size::X, false, RBP);
-                self.op(asm::mov(true, RBP, A));
-                self.imm(U, u64::from(instr.immediate16()));
-                self.op(asm::add_sub(true, true, false, RSP, A, U, 0));
+                self.write(to, A);
                 Ok(())
             }
+            // The 16-bit form; the specialised one takes the others.
+            M::Lea => {
+                self.point(instr)?;
+                let to = self.operand(instr, 0)?;
+                self.write(to, PTR);
+                Ok(())
+            }
+            M::Enter => self.enter(instr),
             M::Leave => {
                 // The load first: a fault leaves `rsp` alone.
                 self.access(&memory_at(RBP), Size::X, true, A);
@@ -569,9 +591,21 @@ impl Emitter {
             | M::Prefetcht2
             | M::Prefetchw
             | M::Prefetchwt1
-            | M::Prefetch => Ok(()),
+            | M::Prefetch
+            // Cache maintenance: nothing to see from inside the process.
+            | M::Clflush
+            | M::Clflushopt
+            | M::Clwb => Ok(()),
             M::Mul | M::Imul | M::Div | M::Idiv => self.general_multiply_divide(instr, flags_live),
-            M::Lodsb
+            M::Movsb
+            | M::Movsw
+            | M::Movsd
+            | M::Movsq
+            | M::Stosb
+            | M::Stosw
+            | M::Stosd
+            | M::Stosq
+            | M::Lodsb
             | M::Lodsw
             | M::Lodsd
             | M::Lodsq
@@ -582,7 +616,7 @@ impl Emitter {
             | M::Cmpsb
             | M::Cmpsw
             | M::Cmpsd
-            | M::Cmpsq => self.string_compare(instr),
+            | M::Cmpsq => self.string_general(instr),
             _ => self.by_condition(instr),
         }
     }
@@ -956,8 +990,7 @@ impl Emitter {
         let to = self.operand(instr, 0)?;
         let from = self.operand(instr, 1)?;
         let width = to.width;
-        // x86 leaves 16-bit counts above 16 undefined; no guest seen needs them.
-        if !matches!(width, 32 | 64) || !matches!(from.place, Place::Register(_, false)) {
+        if !matches!(width, 16 | 32 | 64) || !matches!(from.place, Place::Register(_, false)) {
             return Err(unsupported(instr));
         }
         let mask: u32 = if width == 64 { 63 } else { 31 };
@@ -975,7 +1008,20 @@ impl Emitter {
         self.probe(to, A);
         // The source after the destination: a memory read may use `T`/`U`.
         self.read(from, width, AUX);
-        if width == 32 {
+        if width == 16 {
+            // As for 32 bits, but the pair stays for the flags: a count above
+            // 16, which x86 leaves undefined, shifts bits of both out.
+            let (high, low) = if left { (A, AUX) } else { (AUX, A) };
+            self.lsl_imm(T, high, 16);
+            self.alu_reg(Logic::Orr, AUX, T, low);
+            if left {
+                self.op(asm::lslv(true, C, AUX, B));
+                self.lsr_imm(C, C, 16);
+            } else {
+                self.op(asm::lsrv(true, C, AUX, B));
+            }
+            self.zero_extend(C, C, 16);
+        } else if width == 32 {
             // One shift of the 64-bit pair, which a count of 0..=31 cannot
             // overrun: `dst:src` left keeps the high half, `src:dst` right
             // the low.
@@ -1015,11 +1061,15 @@ impl Emitter {
         // The last bit out: the top of `dst << (count - 1)` or the bottom of
         // `dst >> (count - 1)`.
         self.sub_imm(T, B, 1);
-        let carry_bit = if left {
-            self.op(asm::lslv(true, AUX, A, T));
+        let from = if width == 16 { AUX } else { A };
+        let carry_bit = if left && width == 16 {
+            self.op(asm::lslv(true, AUX, from, T));
+            31
+        } else if left {
+            self.op(asm::lslv(true, AUX, from, T));
             width - 1
         } else {
-            self.op(asm::lsrv(true, AUX, A, T));
+            self.op(asm::lsrv(true, AUX, from, T));
             0
         };
         self.flags_from(C, width);
@@ -1537,7 +1587,7 @@ impl Emitter {
 
     /// Bit 0 of `into`: the **odd** parity of the last result's low byte,
     /// which is `PF` clear. Flag-free.
-    fn parity(&mut self, into: u32) {
+    pub(super) fn parity(&mut self, into: u32) {
         self.zero_extend(into, PRES, 8);
         for shift in [4, 2, 1] {
             self.op(asm::eor_shifted_right(into, into, shift));
@@ -1836,69 +1886,72 @@ impl Emitter {
 
     // ── strings ──────────────────────────────────────────────────────────
 
-    /// `lods`, `scas` and `cmps`, with or without a repeat prefix.
-    fn string_compare(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
+    /// Any string instruction, one element at a time: `lods`, `scas`, `cmps`,
+    /// and what `string_op` leaves of `movs` and `stos`, that is the ones with
+    /// a segment override, `repne`, or 32-bit pointers and count (`67h`).
+    fn string_general(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
         use Mnemonic as M;
-        let mnemonic = instr.mnemonic();
-        let loads = matches!(mnemonic, M::Lodsb | M::Lodsw | M::Lodsd | M::Lodsq);
-        // Only `lods` takes a segment override here: its one operand is the
-        // overridable one. `FS` and `GS` add the TEB, the others nothing.
-        let operands = if loads {
-            instr.op1_kind() == OpKind::MemorySegRSI
-        } else {
-            instr.segment_prefix() == Register::None
-                && matches!(
-                    instr.op0_kind(),
-                    OpKind::MemorySegRSI | OpKind::MemoryESRDI | OpKind::Register
-                )
-        };
-        if !operands {
-            return Err(unsupported(instr));
-        }
-        let width = match mnemonic {
-            M::Lodsb | M::Scasb | M::Cmpsb => 8,
-            M::Lodsw | M::Scasw | M::Cmpsw => 16,
-            M::Lodsd | M::Scasd | M::Cmpsd => 32,
+        let width = match instr.mnemonic() {
+            M::Movsb | M::Stosb | M::Lodsb | M::Scasb | M::Cmpsb => 8,
+            M::Movsw | M::Stosw | M::Lodsw | M::Scasw | M::Cmpsw => 16,
+            M::Movsd | M::Stosd | M::Lodsd | M::Scasd | M::Cmpsd => 32,
             _ => 64,
         };
-        let compares_two = matches!(mnemonic, M::Cmpsb | M::Cmpsw | M::Cmpsd | M::Cmpsq);
+        // iced spells the pointers as operand kinds of their own, which also
+        // tells the string `movsd` and `cmpsd` from the SSE ones.
+        let has = |kind: OpKind| (0..2).any(|i| instr.op_kind(i) == kind);
+        let short = has(OpKind::MemorySegESI) || has(OpKind::MemoryESEDI);
+        let source = has(OpKind::MemorySegRSI) || has(OpKind::MemorySegESI);
+        let target = has(OpKind::MemoryESRDI) || has(OpKind::MemoryESEDI);
+        if !source && !target {
+            return Err(unsupported(instr));
+        }
+        let compares = matches!(
+            instr.mnemonic(),
+            M::Scasb | M::Scasw | M::Scasd | M::Scasq | M::Cmpsb | M::Cmpsw | M::Cmpsd | M::Cmpsq
+        );
+        let accumulator = Operand {
+            place: Place::Register(RAX, false),
+            width,
+        };
         let repeats = instr.has_rep_prefix() || instr.has_repne_prefix();
         // `C` = +width/8, or its negation when `DF` is set.
         self.op(asm::bitfield(true, Bitfield::Unsigned, T, FLAGS, 2, 2));
         self.imm(U, u64::from(width / 8));
         self.op(asm::mul(true, T, T, U));
         self.op(asm::add_sub(true, true, false, C, U, T, 1));
-        let skip = repeats.then(|| self.forward(asm::cbz(RCX)));
+        let skip = repeats.then(|| self.forward(asm::cbz_sized(!short, RCX)));
         let body = self.code.len();
-        if loads {
-            let mut source = memory_at(RSI);
-            source.segment = matches!(instr.segment_prefix(), Register::FS | Register::GS);
-            self.access(&source, size_of(width), true, A);
-            self.add(RSI, RSI, C);
-            self.write(
-                Operand {
-                    place: Place::Register(RAX, false),
-                    width,
-                },
-                A,
-            );
+        if source {
+            // The one operand a segment override applies to: `FS` and `GS` add
+            // the TEB, the others nothing.
+            self.op(asm::mov(!short, PTR, RSI));
+            if matches!(instr.segment_prefix(), Register::FS | Register::GS) {
+                self.add(PTR, PTR, SEG);
+            }
+            self.access(&at_pointer(), size_of(width), true, A);
         } else {
-            if compares_two {
-                self.access(&memory_at(RSI), size_of(width), true, A);
-            } else {
-                self.zero_extend(A, RAX, width);
+            self.zero_extend(A, RAX, width);
+        }
+        if target {
+            self.op(asm::mov(!short, PTR, RDI));
+            let into = if compares { B } else { A };
+            self.access(&at_pointer(), size_of(width), compares, into);
+        } else {
+            self.write(accumulator, A);
+        }
+        for (pointer, used) in [(RSI, source), (RDI, target)] {
+            if used {
+                self.op(asm::add_sub(!short, false, false, pointer, pointer, C, 0));
             }
-            self.access(&memory_at(RDI), size_of(width), true, B);
-            if compares_two {
-                self.add(RSI, RSI, C);
-            }
-            self.add(RDI, RDI, C);
+        }
+        if compares {
             self.arithmetic(Mnemonic::Cmp, A, B, AUX, width, true);
         }
         if repeats {
-            self.sub_imm(RCX, RCX, 1);
+            self.op(asm::add_sub_imm(!short, true, false, RCX, RCX, 1));
             // `repe` stops on a difference, `repne` on a match.
-            let stop = (!loads).then(|| {
+            let stop = compares.then(|| {
                 let condition = if instr.has_repne_prefix() {
                     Cond::Eq
                 } else {
@@ -1906,8 +1959,7 @@ impl Emitter {
                 };
                 self.forward(asm::b_cond(condition))
             });
-            let site = asm::cbnz(RCX);
-            self.back(instr, site, body)?;
+            self.back(instr, asm::cbnz_sized(!short, RCX), body)?;
             if let Some(stop) = stop {
                 self.land(instr, stop)?;
             }
@@ -1915,6 +1967,34 @@ impl Emitter {
         if let Some(skip) = skip {
             self.land(instr, skip)?;
         }
+        Ok(())
+    }
+
+    /// `enter size, level`: the frame pointer pushed, then for a nested frame
+    /// the pointers of the frames around it, copied from the old one.
+    fn enter(&mut self, instr: &Instruction) -> Result<(), TranslateError> {
+        if instr.code() != Code::Enterq_imm16_imm8 {
+            return Err(unsupported(instr));
+        }
+        // `A` is where `rsp` has got to; it moves for good once all is stored.
+        self.sub_imm(A, RSP, 8);
+        self.access(&memory_at(A), Size::X, false, RBP);
+        self.op(asm::mov(true, C, A));
+        let level = instr.immediate8_2nd() & 31;
+        self.op(asm::mov(true, B, RBP));
+        for _ in 1..level {
+            self.sub_imm(B, B, 8);
+            self.access(&memory_at(B), Size::X, true, AUX);
+            self.sub_imm(A, A, 8);
+            self.access(&memory_at(A), Size::X, false, AUX);
+        }
+        if level > 0 {
+            self.sub_imm(A, A, 8);
+            self.access(&memory_at(A), Size::X, false, C);
+        }
+        self.op(asm::mov(true, RBP, C));
+        self.imm(U, u64::from(instr.immediate16()));
+        self.sub(RSP, A, U);
         Ok(())
     }
 

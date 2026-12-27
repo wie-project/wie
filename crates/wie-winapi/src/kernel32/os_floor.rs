@@ -50,6 +50,8 @@
 //! themselves (so a `SubmitThreadpoolWork` starts its worker immediately when a
 //! slot is free).
 
+pub(crate) mod timer_queue;
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -686,7 +688,8 @@ struct PendingTransact {
 ///
 /// Selects where the per-object counters live and what the callback receives.
 /// `Simple` covers the callbacks with no guest-visible object; `RegisterWait` is
-/// `RegisterWaitForSingleObject`'s `(lpParameter, TimerOrWaitFired)` ABI.
+/// `RegisterWaitForSingleObject`'s `(lpParameter, TimerOrWaitFired)` ABI, which a
+/// `CreateTimerQueueTimer` callback has too ([`TpTimer::queue`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TpKind {
     Work,
@@ -714,6 +717,11 @@ struct TpTimer {
     due: Option<Instant>,
     period_ms: u32,
     running: u32,
+    /// The timer queue of a `CreateTimerQueueTimer` timer (`0` = the default
+    /// one). Its callback takes `(lpParameter, TimerOrWaitFired)`.
+    queue: Option<u64>,
+    /// [`WT_EXECUTELONGFUNCTION`].
+    long: bool,
 }
 
 #[derive(Debug, Default)]
@@ -814,6 +822,10 @@ pub(crate) struct TpRuntime {
     next_poll: Option<Instant>,
     /// A callback thread could not be started: when to try again.
     retry: Option<Instant>,
+    /// Handles of `CreateTimerQueue`.
+    timer_queues: HashSet<u64>,
+    /// Queue timers deleted while a callback of theirs still ran.
+    deleted_timers: Vec<timer_queue::Deleted>,
 }
 
 impl Default for TpRuntime {
@@ -833,6 +845,8 @@ impl Default for TpRuntime {
             watched: HashMap::new(),
             next_poll: None,
             retry: None,
+            timer_queues: HashSet::new(),
+            deleted_timers: Vec::new(),
         }
     }
 }
@@ -1045,8 +1059,13 @@ impl TpRuntime {
         }
 
         for (&handle, timer) in self.timers.iter_mut() {
-            if budget == 0 {
-                break;
+            let budget = if timer.long {
+                &mut long_budget
+            } else {
+                &mut budget
+            };
+            if *budget == 0 {
+                continue;
             }
             let Some(due) = timer.due else {
                 continue;
@@ -1063,15 +1082,21 @@ impl TpRuntime {
             } else {
                 None
             };
+            let args = if timer.queue.is_some() {
+                // `TimerOrWaitFired` is always TRUE for a timer.
+                [timer.parameter, 1, 0, 0]
+            } else {
+                [TP_CALLBACK_INSTANCE, timer.parameter, handle, 0]
+            };
             out.push(TpDispatch {
                 kind: TpKind::Timer,
                 object: handle,
                 callback: timer.callback,
                 target: 0,
-                long: false,
-                args: [TP_CALLBACK_INSTANCE, timer.parameter, handle, 0],
+                long: timer.long,
+                args,
             });
-            budget = budget.saturating_sub(1);
+            *budget = budget.saturating_sub(1);
         }
 
         for (&handle, wait) in self.waits.iter_mut() {
@@ -3708,6 +3733,8 @@ fn park_on_callbacks(state: &mut WinApiState) -> Result<WinApiHandlerResult> {
 /// `TpRuntime` borrow.
 pub fn poll_threadpool(engine: &mut dyn CpuEngine, state: &mut crate::WinApiState) {
     reap_finished_callback_threads(state);
+    timer_queue::finish_deletions(state);
+    crate::console::ctrl::poll(engine, state);
     let primary = primary_inbox(state);
     {
         let mut tp = tp_lock(state.os_floor().threadpool());
@@ -3840,15 +3867,20 @@ fn reap_finished_callback_threads(state: &mut crate::WinApiState) {
     let runtime = Arc::clone(state.os_floor().threadpool());
     let finished = tp_lock(&runtime).take_finished();
     for tid in finished {
-        // `remove_tid`, not `by_tid.remove`: a thread harvested right after it
-        // returned can still own the `active` slot, where a table-only removal
-        // would leave its body (and its TLS) behind forever.
-        let _dropped = state.kernel.threads.remove_tid(tid);
-        let _context = state.kernel.sync.thread_cpu.remove(&tid);
-        state.kernel.sync.objects.retain(
-            |_, object| !matches!(object, crate::KernelObject::Thread(thread) if thread.tid == tid),
-        );
+        forget_callback_thread(state, tid);
     }
+}
+
+/// Drop what a callback thread that returned leaves behind.
+pub(crate) fn forget_callback_thread(state: &mut crate::WinApiState, tid: u32) {
+    // `remove_tid`, not `by_tid.remove`: a thread harvested right after it
+    // returned can still own the `active` slot, where a table-only removal
+    // would leave its body (and its TLS) behind forever.
+    let _dropped = state.kernel.threads.remove_tid(tid);
+    let _context = state.kernel.sync.thread_cpu.remove(&tid);
+    state.kernel.sync.objects.retain(
+        |_, object| !matches!(object, crate::KernelObject::Thread(thread) if thread.tid == tid),
+    );
 }
 
 /// `PTP_WORK TpAllocWork(PTP_WORK *phWork, PTP_WORK_CALLBACK pfnwk, PVOID pv, PTP_CALLBACK_ENVIRON pcbe)`
@@ -5457,6 +5489,95 @@ mod tests {
             1,
             "a periodic timer stays armed"
         );
+    }
+
+    fn signaled(h: &Harness, handle: u64) -> bool {
+        crate::kernel32::sync::resolve_wait_target(&h.state, handle)
+            .expect("a waitable object")
+            .is_signaled()
+    }
+
+    /// `CreateTimerQueueTimer` on the default queue.
+    fn queue_timer(h: &mut Harness, due: u64, period: u64, flags: u64) -> u64 {
+        let out_va = 0xC068;
+        h.set_regs(out_va, 0, CALLBACK, PARAMETER);
+        h.stack_args(&[due, period, flags]);
+        assert_eq!(h.call_ok(timer_queue::handle_create_timer_queue_timer), 1);
+        read_u64(&mut h.engine, out_va).expect("timer handle")
+    }
+
+    #[test]
+    fn queue_timer_callback_takes_the_parameter_and_true() {
+        let mut h = Harness::new();
+        let _timer = queue_timer(&mut h, 0, 0, 0);
+        assert_eq!(h.state.kernel.sync.pending_spawns.len(), 1);
+        let spawn = h.state.kernel.sync.pending_spawns[0].clone();
+        assert_eq!(spawn.start_address, CALLBACK);
+        let context = h.state.saved_thread_context(spawn.tid).expect("context");
+        assert_eq!(context.gpr[1], PARAMETER, "RCX = lpParameter");
+        assert_eq!(context.gpr[2], 1, "RDX = TimerOrWaitFired");
+    }
+
+    #[test]
+    fn deleting_an_idle_queue_timer_signals_at_once_and_ends_the_handle() {
+        let mut h = Harness::new();
+        let timer = queue_timer(&mut h, 60_000, 0, 0);
+        let (event, _object) = h.state.kernel.sync.register_event(true, false);
+        h.set_regs(0, timer, event, 0);
+        assert_eq!(h.call_ok(timer_queue::handle_delete_timer_queue_timer), 1);
+        assert!(signaled(&h, event));
+        h.set_regs(0, timer, event, 0);
+        assert_eq!(h.call_ok(timer_queue::handle_delete_timer_queue_timer), 0);
+        assert_eq!(h.state.process.last_error, ERROR_INVALID_HANDLE);
+    }
+
+    #[test]
+    fn deleting_a_running_queue_timer_pends_until_its_callback_returns() {
+        let mut h = Harness::new();
+        let timer = queue_timer(&mut h, 0, 10, 0);
+        let tid = h.state.kernel.sync.pending_spawns[0].tid;
+
+        // INVALID_HANDLE_VALUE waits in the call.
+        h.set_regs(0, timer, u64::MAX, 0);
+        assert!(
+            h.call(timer_queue::handle_delete_timer_queue_timer)
+                .is_err()
+        );
+
+        // An event is set later, and the call reports the delete as pending.
+        let (event, _object) = h.state.kernel.sync.register_event(true, false);
+        h.set_regs(0, timer, event, 0);
+        assert_eq!(h.call_ok(timer_queue::handle_delete_timer_queue_timer), 0);
+        assert_eq!(h.state.process.last_error, ERROR_IO_PENDING);
+        assert!(!signaled(&h, event));
+
+        h.state.finish_thread_object(tid, 0);
+        poll_threadpool(&mut h.engine, &mut h.state);
+        assert!(signaled(&h, event));
+        assert!(!h.threadpool().timers.contains_key(&timer));
+    }
+
+    #[test]
+    fn deleting_a_timer_queue_takes_its_timers_along() {
+        let mut h = Harness::new();
+        let queue = h.call_ok(timer_queue::handle_create_timer_queue);
+        let out_va = 0xC070;
+        h.set_regs(out_va, queue, CALLBACK, PARAMETER);
+        h.stack_args(&[60_000, 0, 0]);
+        assert_eq!(h.call_ok(timer_queue::handle_create_timer_queue_timer), 1);
+        let other = queue_timer(&mut h, 60_000, 0, 0);
+
+        h.set_regs(queue, u64::MAX, 0, 0);
+        let delete =
+            |ctx: &mut HandlerContext<'_>| timer_queue::handle_delete_timer_queue(ctx, true);
+        assert_eq!(h.call_ok(delete), 1);
+        let left: Vec<u64> = h.threadpool().timers.keys().copied().collect();
+        assert_eq!(left, [other], "the default queue keeps its timer");
+
+        // The queue is gone for new timers too.
+        h.set_regs(out_va, queue, CALLBACK, PARAMETER);
+        assert_eq!(h.call_ok(timer_queue::handle_create_timer_queue_timer), 0);
+        assert_eq!(h.state.process.last_error, ERROR_INVALID_HANDLE);
     }
 
     #[test]

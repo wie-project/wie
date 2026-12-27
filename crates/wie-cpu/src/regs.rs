@@ -295,7 +295,7 @@ impl RegFile {
     }
 
     /// Write the guest MXCSR control/status register.
-    pub(crate) fn set_mxcsr(&mut self, value: u32) {
+    pub fn set_mxcsr(&mut self, value: u32) {
         self.mxcsr = value;
     }
 

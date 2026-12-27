@@ -1001,7 +1001,7 @@ impl super::GuestMemory {
             self.restore_protect_runs(&previous)?;
             return Err(error);
         }
-        self.backend.discard_range(page_base, size_usize)?;
+        self.backend.discard_range(page_base, size_usize, true)?;
         self.bump_generation();
         Ok(())
     }

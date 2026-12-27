@@ -58,6 +58,7 @@
 mod asm;
 mod avx;
 mod avx2;
+mod avx_ext;
 mod crypto;
 mod flags;
 mod general;
@@ -66,6 +67,7 @@ mod mmx;
 mod neon;
 mod pcmp;
 mod rmw;
+mod save;
 mod sse;
 mod sse_ext;
 mod state;
@@ -76,7 +78,8 @@ mod x87_math;
 mod x87_ops;
 
 pub use translate::{
-    Fetch, PRES, PTMP, Source, TranslateError, Unit, translate, translate_from, translate_shared,
+    FETCH_BYTES, Fetch, PRES, PTMP, Source, TranslateError, Unit, translate, translate_from,
+    translate_shared,
 };
 
 /// Encode an unconditional AArch64 `b #offset` (in 32-bit words), or `None` if

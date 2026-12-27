@@ -223,9 +223,13 @@ pub fn guest_path_to_host(volumes: &VolumeConfig, guest_path: &str) -> Option<Ho
 ///
 /// `host` is `root` and plain names, so without a link it cannot leave `root`,
 /// wherever `root` itself resolves to. That settles nearly every path with one
-/// `lstat` per component, where the full check resolves both paths from `/`.
-/// Anything but a clear answer is left to the full check.
+/// call, or with one `lstat` per component where `root` is behind a link itself.
+/// The full check resolves both paths from `/`. Anything but a clear answer is
+/// left to it.
 fn has_no_symlink(root: &Path, host: &Path) -> bool {
+    if no_symlink_in(host) {
+        return true;
+    }
     let Ok(relative) = host.strip_prefix(root) else {
         return false;
     };
@@ -243,6 +247,48 @@ fn has_no_symlink(root: &Path, host: &Path) -> bool {
         }
     }
     true
+}
+
+/// Whether the system finds no symbolic link in all of `path`, as far as the
+/// path exists. `false` says nothing.
+fn no_symlink_in(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        /// `sys/fcntl.h`; libc lacks it. A link on the way is `ELOOP`, and one
+        /// at the end is what the answer describes.
+        const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `path` ends in a nul, and `stat` has room for what the call
+        // writes.
+        #[expect(unsafe_code, reason = "std has no lookup that refuses links")]
+        let found = unsafe {
+            libc::fstatat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                stat.as_mut_ptr(),
+                AT_SYMLINK_NOFOLLOW_ANY,
+            )
+        };
+        if found != 0 {
+            // The lookup goes component by component, so a link before a missing
+            // name would have been the answer.
+            return std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound;
+        }
+        // SAFETY: the call succeeded, so it filled `stat` in.
+        #[expect(unsafe_code, reason = "see above")]
+        let stat = unsafe { stat.assume_init() };
+        stat.st_mode & libc::S_IFMT != libc::S_IFLNK
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// Whether the canonical host target stays within the allowed volume roots.
@@ -827,6 +873,25 @@ mod tests {
         let m = guest_path_to_host(&volumes, r"C:\App\ok.txt").expect("in-bottle maps");
         assert_eq!(m.host, root.join("drive_c").join("App").join("ok.txt"));
 
+        let _unused = std::fs::remove_dir_all(&root);
+    }
+
+    /// The one-call check, which only decides below a root that is not behind a
+    /// link itself, like the bottle's.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_in_the_path_is_found_in_one_call() {
+        let (root, _) = temp_bottle("one-call");
+        let root = root.canonicalize().expect("canonical root");
+        let app = root.join("drive_c").join("App");
+        std::fs::write(app.join("file.txt"), b"x").expect("file");
+        std::os::unix::fs::symlink(&app, root.join("drive_c").join("link")).expect("link");
+        std::os::unix::fs::symlink("/nowhere", app.join("dangling")).expect("link");
+        assert!(no_symlink_in(&app.join("file.txt")));
+        assert!(no_symlink_in(&app.join("missing").join("file.txt")));
+        for path in ["link", "link/file.txt", "link/missing", "App/dangling"] {
+            assert!(!no_symlink_in(&root.join("drive_c").join(path)), "{path}");
+        }
         let _unused = std::fs::remove_dir_all(&root);
     }
 

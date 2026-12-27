@@ -4,12 +4,18 @@
 //! (`RegFile::mm_at` / `RegFile::set_mm_at`), and `emms`/`femms` reset the
 //! x87 stack state.
 
-use iced_x86::{Instruction, Mnemonic, OpKind};
+use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
+use crate::a64::vex::legacy_code;
 use crate::mem::GuestMemory;
 use crate::regs::RegFile;
 
-use super::{StepExecError, effective_address, read_mem_value, read_op, write_mem_value, write_op};
+use super::avx_ext::exec_masked_bytes;
+use super::sse::{read_sse_op, sse_cvt};
+use super::sse_types::SseCvtOp;
+use super::{
+    StepExecError, effective_address, read_mem_value, read_op, sse_ext, write_mem_value, write_op,
+};
 
 fn has_mm_operand(instr: &Instruction) -> bool {
     (0..instr.op_count())
@@ -79,7 +85,8 @@ pub(super) fn try_exec(
         regs.x87_sw = 0;
         return Some(Ok(()));
     }
-    if !has_mm_operand(instr) {
+    // The two conversions from memory name no `mm` register.
+    if !has_mm_operand(instr) && !matches!(m, M::Cvtpi2ps | M::Cvtpi2pd) {
         return None;
     }
 
@@ -411,11 +418,100 @@ fn exec_mmx(
             let packed = lanes32(value, 0, |x, _| (x as i32).unsigned_abs());
             write_mm_op(mem, regs, instr, 0, packed, 8)
         }
-        _ => Err(StepExecError::Cpu(crate::CpuError::Message(format!(
-            "unsupported MMX instruction {m:?} at {:#x}",
-            instr.ip()
-        )))),
+        // One lane-wise result per word or byte, so the `xmm` form of the
+        // instruction gives it in the low half.
+        M::Pmaddubsw | M::Pmulhrsw | M::Psignb | M::Psignw | M::Psignd => {
+            by_twin(mem, regs, instr, |a, b| (u128::from(a), u128::from(b)))
+        }
+        // The horizontal ones read the destination, then the source, as one
+        // row: the low half of what the `xmm` form makes of its first operand.
+        M::Phaddw | M::Phaddd | M::Phaddsw | M::Phsubw | M::Phsubd | M::Phsubsw => {
+            by_twin(mem, regs, instr, |a, b| {
+                (u128::from(a) | (u128::from(b) << 64), 0)
+            })
+        }
+        M::Movq2dq => {
+            let value = read_mm_op(mem, regs, instr, 1, 8)?;
+            regs.set_xmm_at(instr.op0_register().number(), u128::from(value));
+            Ok(())
+        }
+        M::Movdq2q => {
+            let value = regs.xmm_at(instr.op1_register().number()) as u64;
+            write_mm_op(mem, regs, instr, 0, value, 8)
+        }
+        M::Cvtpi2ps => {
+            let value = read_mm_op(mem, regs, instr, 1, 8)?;
+            let to = instr.op0_register().number();
+            let upper = regs.xmm_at(to) & !u128::from(u64::MAX);
+            regs.set_xmm_at(to, upper | u128::from(sse_cvt(SseCvtOp::Cvtdq2ps, value)));
+            Ok(())
+        }
+        M::Cvtpi2pd => {
+            let value = read_mm_op(mem, regs, instr, 1, 8)?;
+            let lane = |v: u64| u128::from(f64::from(v as u32 as i32).to_bits());
+            let packed = lane(value) | (lane(value >> 32) << 64);
+            regs.set_xmm_at(instr.op0_register().number(), packed);
+            Ok(())
+        }
+        M::Cvtps2pi | M::Cvttps2pi => {
+            let value = read_sse_op(mem, regs, instr, 1, 8)? as u64;
+            let op = if m == M::Cvtps2pi {
+                SseCvtOp::Cvtps2dq
+            } else {
+                SseCvtOp::Cvttps2dq
+            };
+            write_mm_op(mem, regs, instr, 0, sse_cvt(op, value), 8)
+        }
+        M::Cvtpd2pi | M::Cvttpd2pi => {
+            let value = read_sse_op(mem, regs, instr, 1, 16)?;
+            let op = if m == M::Cvtpd2pi {
+                SseCvtOp::Cvtpd2dq
+            } else {
+                SseCvtOp::Cvttpd2dq
+            };
+            let packed = sse_cvt(op, value as u64) | (sse_cvt(op, (value >> 64) as u64) << 32);
+            write_mm_op(mem, regs, instr, 0, packed, 8)
+        }
+        M::Maskmovq => {
+            let data = read_mm_op(mem, regs, instr, 1, 8)?.to_le_bytes();
+            let mask = read_mm_op(mem, regs, instr, 2, 8)?.to_le_bytes();
+            exec_masked_bytes(mem, regs, instr, &data, &mask)
+        }
+        _ => Err(unsupported(instr)),
     }
+}
+
+fn unsupported(instr: &Instruction) -> StepExecError {
+    StepExecError::Cpu(crate::CpuError::Message(format!(
+        "unsupported MMX instruction {:?} at {:#x}",
+        instr.mnemonic(),
+        instr.ip()
+    )))
+}
+
+/// The low half of what the `xmm` form of `instr` makes of the two operands
+/// `widen` builds from the 64-bit ones.
+fn by_twin(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+    widen: impl FnOnce(u64, u64) -> (u128, u128),
+) -> Result<(), StepExecError> {
+    let name = format!("{:?}_xmm_xmmm128", instr.mnemonic());
+    let code = legacy_code(&name).ok_or_else(|| unsupported(instr))?;
+    let mut twin = *instr;
+    twin.set_code(code);
+    twin.set_op0_register(Register::XMM0);
+    twin.set_op1_kind(OpKind::Register);
+    twin.set_op1_register(Register::XMM1);
+    let a = read_mm_op(mem, regs, instr, 0, 8)?;
+    let b = read_mm_op(mem, regs, instr, 1, 8)?;
+    let (first, second) = widen(a, b);
+    let mut file = RegFile::new();
+    file.set_xmm_at(0, first);
+    file.set_xmm_at(1, second);
+    sse_ext::try_exec(mem, &mut file, &twin).unwrap_or_else(|| Err(unsupported(instr)))?;
+    write_mm_op(mem, regs, instr, 0, file.xmm_at(0) as u64, 8)
 }
 
 fn binary_mm(
@@ -424,8 +520,13 @@ fn binary_mm(
     instr: &Instruction,
     f: impl FnOnce(u64, u64) -> u64,
 ) -> Result<(), StepExecError> {
+    // The low unpacks read only four bytes of memory.
+    let bytes = match instr.op1_kind() {
+        OpKind::Memory => instr.memory_size().size().min(8),
+        _ => 8,
+    };
     let a = read_mm_op(mem, regs, instr, 0, 8)?;
-    let b = read_mm_op(mem, regs, instr, 1, 8)?;
+    let b = read_mm_op(mem, regs, instr, 1, bytes)?;
     write_mm_op(mem, regs, instr, 0, f(a, b), 8)
 }
 

@@ -191,7 +191,7 @@ impl super::GuestMemory {
     /// See [`crate::CpuEngine::mem_discard`].
     pub(crate) fn mem_discard(&self, address: u64, len: usize) -> bool {
         self.host_span(address, len, true).is_some()
-            && self.backend.discard_range(address, len).is_ok()
+            && self.backend.discard_range(address, len, false).is_ok()
     }
 
     /// Fill `len` guest bytes with `byte`. Returns `false` if not mappable.

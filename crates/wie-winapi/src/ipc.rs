@@ -611,6 +611,11 @@ pub struct SpawnStdio {
     /// The `lpReserved2` block, by which one CRT hands its open file
     /// descriptors to the next: node's IPC channel is descriptor 3 of a child.
     pub crt_files: Vec<u8>,
+    /// The child does not share the terminal its root process runs in: its
+    /// parent does not either, or `CreateProcess` said so.
+    pub off_terminal: bool,
+    /// The parent ignores Ctrl+C, and so does the child from the start.
+    pub ignores_ctrl_c: bool,
 }
 
 #[derive(Debug, Default)]

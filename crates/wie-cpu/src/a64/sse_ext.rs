@@ -1,8 +1,7 @@
 //! SSE3, SSSE3, SSE4.1, and SSE4.2 lowerings to AArch64 NEON and `FEAT_CRC32`.
 //!
-//! Covers all 128-bit integer/FP extensions and `crc32`. The four SSE4.2
-//! packed string-compare instructions (`pcmp*str*`) fall through to the
-//! interpreter (`exec::sse_ext`) so they stay compact and exact.
+//! Covers all 128-bit integer/FP extensions and `crc32`; the packed string
+//! compares are in `pcmp.rs`.
 
 use iced_x86::{Instruction, Mnemonic, OpKind};
 
@@ -64,6 +63,11 @@ const UXTL2_8H: u32 = 0x6F08_A400;
 const UXTL_4S: u32 = 0x2F10_A400;
 const UXTL_2D: u32 = 0x2F20_A400;
 const BSL_16B: u32 = 0x6E60_1C00;
+const UABDL_8H: u32 = 0x2E20_7000;
+const UABAL_8H: u32 = 0x2E20_5000;
+const UMINV_8H: u32 = 0x6E71_A800;
+const DUP_8H_0: u32 = 0x4E02_0400;
+const XTN_8B: u32 = 0x0E21_2800;
 const RSHRN_4H_15: u32 = 0x0F11_8C00;
 const RSHRN2_8H_15: u32 = 0x4F11_8C00;
 
@@ -418,7 +422,79 @@ impl Emitter {
                 ));
             }
             M::Pcmpistri => self.pcmpistri(instr, flags_live)?,
-            M::Pcmpestri => self.pcmpestri(instr, flags_live)?,
+            M::Pcmpestri | M::Pcmpestrm | M::Pcmpistrm => self.pcmpstr(instr, flags_live)?,
+            M::Dpps | M::Dppd => {
+                let rd = xmm_reg(instr, 0)?;
+                let src = self.ext_vec_op(instr, 1, 16)?;
+                let imm = u32::from(instr.immediate8());
+                let doubles = m == M::Dppd;
+                let (mul, add) = if doubles {
+                    (neon::FMUL2D, FADDP_2D)
+                } else {
+                    (neon::FMUL4S, FADDP_4S)
+                };
+                self.op(three(mul, SCRATCH, rd, src));
+                self.keep_lanes(SCRATCH, imm >> 4, doubles);
+                // `(p0 + p1) + (p2 + p3)`, in every lane.
+                self.op(three(add, SCRATCH, SCRATCH, SCRATCH));
+                if !doubles {
+                    self.op(three(add, SCRATCH, SCRATCH, SCRATCH));
+                }
+                self.keep_lanes(SCRATCH, imm, doubles);
+                self.op(asm::vector_mov(rd, SCRATCH));
+            }
+            M::Mpsadbw => {
+                let rd = xmm_reg(instr, 0)?;
+                let src = self.ext_vec_op(instr, 1, 16)?;
+                let imm = u32::from(instr.immediate8());
+                let from = if imm & 4 != 0 { 4 } else { 0 };
+                // Four bytes of the source against each run of four in the
+                // destination: byte by byte, against eight runs at a time.
+                self.op(umov(2, AUX, src, imm & 3));
+                for byte in 0..4 {
+                    self.op(asm::dup_general(TEMP, AUX, 0));
+                    self.op(asm::vector_ext(WORK, rd, rd, from + byte));
+                    let accumulate = if byte == 0 { UABDL_8H } else { UABAL_8H };
+                    self.op(three(accumulate, SCRATCH, WORK, TEMP));
+                    self.op(asm::bitfield(
+                        false,
+                        asm::Bitfield::Unsigned,
+                        AUX,
+                        AUX,
+                        8,
+                        31,
+                    ));
+                }
+                self.op(asm::vector_mov(rd, SCRATCH));
+            }
+            M::Phminposuw => {
+                let rd = xmm_reg(instr, 0)?;
+                let src = self.ext_vec_op(instr, 1, 16)?;
+                self.op(two(UMINV_8H, SCRATCH, src));
+                // Where it is first: a byte a word, then the trailing zeros.
+                self.op(two(DUP_8H_0, WORK, SCRATCH));
+                self.op(asm::vector_cmeq(1, WORK, WORK, src));
+                self.op(two(XTN_8B, WORK, WORK));
+                self.op(asm::fmov_to_gpr64(AUX, WORK));
+                self.op(asm::rbit(AUX, AUX));
+                self.op(asm::clz(AUX, AUX));
+                self.op(asm::bitfield(
+                    true,
+                    asm::Bitfield::Unsigned,
+                    AUX,
+                    AUX,
+                    3,
+                    63,
+                ));
+                // `umin` left zeros above the minimum.
+                self.op(asm::ins_from_gpr(1, SCRATCH, 1, AUX));
+                self.op(asm::vector_mov(rd, SCRATCH));
+            }
+            M::Maskmovdqu => {
+                let data = xmm_reg(instr, 1)?;
+                let mask = xmm_reg(instr, 2)?;
+                self.masked_bytes(instr, data, mask, 16)?;
+            }
             M::Ptest => {
                 let rd = xmm_reg(instr, 0)?;
                 let src = self.ext_vec_op(instr, 1, 16)?;
@@ -659,30 +735,66 @@ impl Emitter {
         }
     }
 
-    /// `vptest ymm, ymmm256`: one `ZF` and one `CF` over all 256 bits, so the
-    /// halves are folded together here instead of running the 128-bit `ptest`
-    /// lowering twice, whose second pass would replace the first result.
-    pub(super) fn vptest_wide(
+    /// Clear the lanes of `vector` whose bit in `keep` is unset.
+    fn keep_lanes(&mut self, vector: u32, keep: u32, doubles: bool) {
+        let (size, lanes) = if doubles { (3, 2) } else { (2, 4) };
+        for lane in (0..lanes).filter(|lane| (keep >> lane) & 1 == 0) {
+            self.op(asm::ins_from_gpr(size, vector, lane, ZR));
+        }
+    }
+
+    /// `vptest ymm`, and `vtestps`/`vtestpd` at either width: one `ZF` and one
+    /// `CF` over the whole operand, so the halves are folded together here
+    /// instead of running the 128-bit `ptest` lowering twice, whose second pass
+    /// would replace the first result.
+    pub(super) fn vector_test(
         &mut self,
         instr: &Instruction,
+        wide: bool,
         flags_live: LiveFlags,
     ) -> Result<(), TranslateError> {
         let low_of_left = vex_vec_reg(instr, 0)?;
         // The second operand's two halves first, then the first operand's upper
         // half: the only access that can fault is done before any arithmetic.
-        let (low_of_right, high_of_right) = if instr.op1_kind() == OpKind::Memory {
+        let (mut low_of_right, mut high_of_right) = if instr.op1_kind() == OpKind::Memory {
             let low = self.ext_vec_op(instr, 1, 16)?;
-            let mut upper = *instr;
-            super::vex::next_sixteen(&mut upper);
-            self.vector_access(&upper, 16, true, SCRATCH)?;
+            if wide {
+                let mut upper = *instr;
+                super::vex::next_sixteen(&mut upper);
+                self.vector_access(&upper, 16, true, SCRATCH)?;
+            }
             (low, SCRATCH)
         } else {
             let right = vex_vec_reg(instr, 1)?;
-            self.ymm_page();
-            self.ymm_slot(true, HI_SRC, right);
+            if wide {
+                self.ymm_page();
+                self.ymm_slot(true, HI_SRC, right);
+            }
             (right, HI_SRC)
         };
         if !flags_live.any() {
+            return Ok(());
+        }
+        // `vtestps` and `vtestpd` look at sign bits only. Both folds take bits
+        // of the right operand, so only it needs cutting down.
+        let signs = match instr.mnemonic() {
+            Mnemonic::Vtestps => Some((0x8000_0000, 2)),
+            Mnemonic::Vtestpd => Some((1 << 63, 3)),
+            _ => None,
+        };
+        if let Some((sign, size)) = signs {
+            asm::mov_imm(&mut self.code, AUX, sign);
+            self.op(asm::dup_general(WORK, AUX, size));
+            self.op(asm::vector_and(TEMP, low_of_right, WORK));
+            low_of_right = TEMP;
+            if wide {
+                self.op(asm::vector_and(HI_SRC, high_of_right, WORK));
+                high_of_right = HI_SRC;
+            }
+        }
+        if !wide {
+            self.ptest_bits(low_of_left, low_of_right);
+            self.ptest_flags();
             return Ok(());
         }
         self.ymm_page();

@@ -1020,7 +1020,7 @@ crate::soft_dispatch::soft_exports! {
     ("dllgetactivationfactory", handle_dll_get_activation_factory),
     ("dllgetclassobject", handle_dll_get_class_object),
     ("dwmenablemmcss", handle_s_ok),
-    ("dwmflush", handle_s_ok),
+    ("dwmflush", handle_dwm_flush),
     ("dwmpenableddasupport", handle_s_ok),
     ("serializeeffectdescription", handle_e_notimpl),
 }
@@ -1049,6 +1049,17 @@ pub fn dispatch_dcomp(
         return Ok(Some(res));
     }
     crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
+}
+
+/// `DwmFlush()` returns once the compositor has shown the next frame, and is what
+/// a program without a swap chain paces itself with.
+fn handle_dwm_flush(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let context = crate::idle::IdleContext::Persistent;
+    if crate::idle::IdlePolicy::from_env_for(context).should_park_sleep() {
+        let reason = crate::HostParkReason::VBlank;
+        return Err(crate::WinApiControlSignal::HostPark { reason }.into());
+    }
+    ctx.finish(S_OK)
 }
 
 fn handle_s_ok(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

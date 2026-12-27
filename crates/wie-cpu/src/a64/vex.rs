@@ -53,6 +53,11 @@ fn legacy_codes() -> &'static HashMap<String, Code> {
     })
 }
 
+/// The legacy code called `name`, such as `Paddb_xmm_xmmm128`.
+pub(crate) fn legacy_code(name: &str) -> Option<Code> {
+    legacy_codes().get(name).copied()
+}
+
 /// The legacy twin of a VEX instruction, and whether the VEX form has a source
 /// operand the twin lacks.
 pub(crate) fn legacy_form(instr: &Instruction) -> Option<(Code, bool)> {
@@ -73,7 +78,11 @@ pub(crate) fn legacy_form(instr: &Instruction) -> Option<(Code, bool)> {
     // legacy table has one: `movss xmm, m32` is `Movss_xmm_xmmm32` there.
     let twin = |name: &str| {
         table.get(name).copied().or_else(|| {
-            let merged = name.replace("_m32", "_xmmm32").replace("_m64", "_xmmm64");
+            // And `movddup xmm` reads half of what each `ymm` lane does.
+            let merged = name
+                .replace("_m32", "_xmmm32")
+                .replace("_m64", "_xmmm64")
+                .replace("Movddup_xmm_xmmm128", "Movddup_xmm_xmmm64");
             table.get(&merged).copied()
         })
     };
@@ -252,6 +261,16 @@ fn per_lane(mnemonic: Mnemonic) -> bool {
             | M::Vpsignd
             | M::Vpmaddubsw
             | M::Vpmulhrsw
+            | M::Vaesenc
+            | M::Vaesenclast
+            | M::Vaesdec
+            | M::Vaesdeclast
+            | M::Vmovddup
+            | M::Vmovntdqa
+            | M::Vrcpps
+            | M::Vrsqrtps
+            | M::Vdpps
+            | M::Vmpsadbw
     )
 }
 
@@ -283,6 +302,20 @@ fn verified(mnemonic: Mnemonic) -> bool {
             | M::Vaesenc
             | M::Vaesenclast
             | M::Vaesimc
+            | M::Vaeskeygenassist
+            | M::Vdppd
+            | M::Vdpps
+            | M::Vmovhpd
+            | M::Vmovlpd
+            | M::Vmovntdqa
+            | M::Vmpsadbw
+            | M::Vpcmpestrm
+            | M::Vpcmpistrm
+            | M::Vphminposuw
+            | M::Vrcpps
+            | M::Vrcpss
+            | M::Vrsqrtps
+            | M::Vrsqrtss
             | M::Vextractps
             | M::Vhaddpd
             | M::Vhaddps
@@ -500,26 +533,7 @@ fn verified(mnemonic: Mnemonic) -> bool {
     )
 }
 
-/// Forms of a verified mnemonic that its twin gets wrong: the AVX compare
-/// predicates 8..31, which `cmpps` does not have, and a `ymm` shift whose count
-/// is in memory, which the high pass would read from the wrong address.
-fn beyond_twin(instr: &Instruction, wide: bool) -> bool {
-    use Mnemonic as M;
-    match instr.mnemonic() {
-        M::Vcmpps | M::Vcmppd | M::Vcmpss | M::Vcmpsd => instr.immediate8() >= 8,
-        M::Vpsllw
-        | M::Vpslld
-        | M::Vpsllq
-        | M::Vpsrlw
-        | M::Vpsrld
-        | M::Vpsrlq
-        | M::Vpsraw
-        | M::Vpsrad => wide && instr.op2_kind() == OpKind::Memory,
-        _ => false,
-    }
-}
-
-/// Compares that set `EFLAGS` and leave the destination alone.
+/// Compares that set `EFLAGS` and leave their first operand alone.
 fn flags_only(mnemonic: Mnemonic) -> bool {
     use Mnemonic as M;
     matches!(
@@ -531,6 +545,8 @@ fn flags_only(mnemonic: Mnemonic) -> bool {
             | M::Vptest
             | M::Vpcmpestri
             | M::Vpcmpistri
+            | M::Vpcmpestrm
+            | M::Vpcmpistrm
     )
 }
 
@@ -567,7 +583,7 @@ impl Emitter {
     }
 
     /// `vzeroupper`: clear the upper half of every `ymm`.
-    fn zero_all_ymm_hi(&mut self) {
+    pub(super) fn zero_all_ymm_hi(&mut self) {
         self.ymm_page();
         self.op(asm::vector_movi(HI_DST, 0));
         for pair in 0..8_u32 {
@@ -636,10 +652,13 @@ impl Emitter {
             .any(|i| instr.op_kind(i) == OpKind::Register && instr.op_register(i).is_ymm());
         // `vptest` sets one pair of flags from all 256 bits, so its twin cannot
         // run once per half: the second pass would replace the first result.
-        if wide && mnemonic == Mnemonic::Vptest {
-            return self.vptest_wide(instr, flags_live);
+        // `vtestps` and `vtestpd` have no twin at either width.
+        if (wide && mnemonic == Mnemonic::Vptest)
+            || matches!(mnemonic, Mnemonic::Vtestps | Mnemonic::Vtestpd)
+        {
+            return self.vector_test(instr, wide, flags_live);
         }
-        if !verified(mnemonic) || beyond_twin(instr, wide) || (wide && !per_lane(mnemonic)) {
+        if !verified(mnemonic) || (wide && !per_lane(mnemonic)) {
             return Err(unsupported(instr));
         }
         let (legacy, has_src1) = legacy_form(instr).ok_or_else(|| unsupported(instr))?;
@@ -688,7 +707,10 @@ impl Emitter {
             return Ok(());
         }
         self.vex_pass(&twin, dest, src1, src2, Half::Low, flags_live)?;
-        if let Some(d) = dest
+        if matches!(mnemonic, Mnemonic::Vpcmpestrm | Mnemonic::Vpcmpistrm) {
+            // The mask goes to `xmm0`, which no operand names.
+            self.zero_ymm_hi(0);
+        } else if let Some(d) = dest
             && !flags_only(mnemonic)
         {
             self.zero_ymm_hi(d);
@@ -742,6 +764,10 @@ impl Emitter {
             // `vshufpd ymm` takes the next two immediate bits for its high lane.
             if twin.mnemonic() == Mnemonic::Shufpd {
                 twin.set_immediate8(twin.immediate8() >> 2);
+            }
+            // And `vmpsadbw ymm` the next three.
+            if twin.mnemonic() == Mnemonic::Mpsadbw {
+                twin.set_immediate8(twin.immediate8() >> 3);
             }
         }
 

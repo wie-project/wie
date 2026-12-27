@@ -234,6 +234,8 @@ pub struct ProcessState {
     /// [`crate::dll_loader::resolve_process_dll_path`]).
     pub common_controls_v6: bool,
     pub error_mode: u32,
+    /// Ctrl+C and who handles it.
+    pub ctrl: crate::console::ctrl::CtrlState,
     /// Win32 process environment, as `(name, value)` in insertion order.
     ///
     /// Kept beside the guest-memory block that `GetEnvironmentStringsW`

@@ -75,9 +75,14 @@ impl MmapArenaBackend {
         self.arenas.reclaim_host_maps()
     }
 
-    /// MEM_DECOMMIT: zero host bytes, keep mapping.
-    pub(super) fn discard_range(&self, address: u64, size: usize) -> Result<(), CpuError> {
-        self.arenas.discard_range(address, size)
+    /// See [`ArenaSet::discard_range`]. The mapping stays.
+    pub(super) fn discard_range(
+        &self,
+        address: u64,
+        size: usize,
+        keep_zero: bool,
+    ) -> Result<(), CpuError> {
+        self.arenas.discard_range(address, size, keep_zero)
     }
 
     /// Map a file privately (see [`ArenaSet::map_file`]).
@@ -123,6 +128,11 @@ impl MmapArenaBackend {
     /// See [`ArenaSet::removed`].
     pub(crate) fn arenas_removed(&self) -> u64 {
         self.arenas.removed()
+    }
+
+    /// See [`ArenaSet::removed_since`].
+    pub(crate) fn arenas_removed_since(&self, seen: u64) -> Option<impl Iterator<Item = u64> + '_> {
+        self.arenas.removed_since(seen)
     }
 }
 

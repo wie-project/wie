@@ -75,7 +75,7 @@ fn pmov_widths(mnemonic: Mnemonic) -> Option<(u32, u32, bool)> {
     })
 }
 
-fn vector_register(instr: &Instruction, operand: u32) -> Result<u32, TranslateError> {
+pub(super) fn vector_register(instr: &Instruction, operand: u32) -> Result<u32, TranslateError> {
     if instr.op_kind(operand) != OpKind::Register {
         return Err(unsupported(instr));
     }
@@ -90,7 +90,7 @@ impl Emitter {
     /// One 128-bit half of operand `operand` in a vector register: the guest's
     /// own for a low half, `scratch` loaded from the page or from memory
     /// (`bytes` of it) otherwise.
-    fn half(
+    pub(super) fn half(
         &mut self,
         instr: &Instruction,
         operand: u32,
@@ -117,7 +117,7 @@ impl Emitter {
 
     /// Write the destination: `low` into the `xmm`, `high` into the upper half,
     /// which a 128-bit result clears.
-    fn commit(&mut self, dest: u32, low: u32, high: Option<u32>) {
+    pub(super) fn commit(&mut self, dest: u32, low: u32, high: Option<u32>) {
         if low != dest {
             self.op(asm::vector_mov(dest, low));
         }

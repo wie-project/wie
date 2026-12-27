@@ -37,8 +37,9 @@ use std::sync::{Arc, RwLock};
 use super::cache::{CodeCache, Place};
 use super::counters::TranslationCounters;
 use crate::a64::{
-    EXIT_DIVIDE, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_TRAP, EXIT_UNSUPPORTED, TRAP_BREAKPOINT,
-    TRAP_STACK_BUFFER_OVERRUN, decode_divide, decode_invalid_access, decode_trap, translate_shared,
+    EXIT_DIVIDE, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_TRAP, EXIT_UNSUPPORTED, FETCH_BYTES,
+    TRAP_BREAKPOINT, TRAP_STACK_BUFFER_OVERRUN, decode_divide, decode_invalid_access, decode_trap,
+    translate_shared,
 };
 use crate::activity::{self, Activity};
 use crate::exec::HookWindow;
@@ -245,6 +246,9 @@ fn was_writable(protect: u32) -> bool {
     protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | WRITECOPY) != 0
 }
 
+/// Bytes an x86 instruction can have.
+const LONGEST_INSTRUCTION: usize = 15;
+
 /// Copies of the guest code pages one unit is being translated from.
 ///
 /// Several, because discovery follows branches from page to page and back.
@@ -297,11 +301,13 @@ impl CodePages {
         Ok(Some(&self.pages[at].1))
     }
 
-    /// The bytes at `ip`, up to 15, running into the next page if it holds code.
+    /// The bytes at `ip`, to the end of its page or of `out`. Fewer than an
+    /// instruction can have run into the next page if it holds code, which
+    /// makes that page code too.
     fn fetch(
         &mut self,
         ip: u64,
-        out: &mut [u8; 15],
+        out: &mut [u8; FETCH_BYTES],
         mut load: impl FnMut(u64, &mut [u8; 4096]) -> Result<bool, CpuError>,
     ) -> Result<usize, CpuError> {
         let page = ip & !(crate::mem::PAGE_SIZE - 1);
@@ -314,14 +320,16 @@ impl CodePages {
             *out = *whole;
             return Ok(out.len());
         }
-        let head = from.len().min(out.len());
-        out[..head].copy_from_slice(&from[..head]);
-        let tail = out.len() - head;
+        let head = from.len();
+        out[..head].copy_from_slice(from);
+        let Some(tail) = LONGEST_INSTRUCTION.checked_sub(head).filter(|&n| n != 0) else {
+            return Ok(head);
+        };
         match self.page(page.wrapping_add(crate::mem::PAGE_SIZE), &mut load)? {
-            Some(bytes) => out[head..].copy_from_slice(&bytes[..tail]),
+            Some(bytes) => out[head..head + tail].copy_from_slice(&bytes[..tail]),
             None => return Ok(head),
         }
-        Ok(out.len())
+        Ok(head + tail)
     }
 }
 
@@ -828,7 +836,7 @@ impl VmCpu {
         let Self { vm, mem, code, .. } = self;
         code.clear();
         let source = RefCell::new((vm, code, None));
-        let fetch = |ip: u64, out: &mut [u8; 15]| {
+        let fetch = |ip: u64, out: &mut [u8; FETCH_BYTES]| {
             if ip.wrapping_sub(base) >= CODE_WINDOW {
                 return 0;
             }
@@ -2435,6 +2443,31 @@ mod tests {
         });
     }
 
+    /// The exit that places a unit is the only one an indirect branch to it
+    /// takes: the guest finds it in the lookup table from then on.
+    #[test]
+    fn vm_an_indirect_branch_leaves_the_guest_once() {
+        let Some(mut vm) = smc_setup() else { return };
+        // `mov rdx, target`, so many times `call rdx`, `ret`, each at a page of
+        // its own with a target nothing has reached yet.
+        let mut runs = |page: u64, calls: usize| {
+            let entry = TEST_CODE + page * 0x1000;
+            let target = entry + 0x800;
+            vm.mem_write(target, &stub_code(3)).expect("write");
+            let mut code = vec![0x48, 0xc7, 0xc2];
+            code.extend(&target.to_le_bytes()[..4]);
+            code.extend([0xff, 0xd2].repeat(calls));
+            code.push(0xc3);
+            vm.mem_write(entry, &code).expect("write");
+            let before = vm.vm.cost.runs;
+            assert_eq!(run_guest(&mut vm, entry), 3);
+            vm.vm.cost.runs - before
+        };
+        // The first one faults its stack in as well.
+        let _warm = runs(0, 1);
+        assert_eq!(runs(1, 1), runs(2, 5));
+    }
+
     /// Run `ctx`'s program on both engines and return the register files.
     ///
     /// Preemption is switched off for the process first. These tests compare the
@@ -3737,7 +3770,7 @@ mod tests {
         let mut code = CodePages::default();
         let mut loads = Vec::new();
         let mut fetch = |code: &mut CodePages, ip: u64| {
-            let mut out = [0_u8; 15];
+            let mut out = [0_u8; FETCH_BYTES];
             let got = code
                 .fetch(ip, &mut out, |page, bytes| {
                     loads.push(page);
@@ -3748,15 +3781,21 @@ mod tests {
                 .expect("fetch");
             out[..got].to_vec()
         };
-        assert_eq!(fetch(&mut code, 0x1000), [1; 15]);
+        assert_eq!(fetch(&mut code, 0x1000), [1; FETCH_BYTES]);
+        // An instruction fits, so the next page is not asked for.
+        assert_eq!(fetch(&mut code, 0x1ff1), [1; 15]);
         let mut both = vec![1; 5];
         both.extend([2; 10]);
         assert_eq!(fetch(&mut code, 0x1ffb), both);
         assert_eq!(fetch(&mut code, 0x1fff), [&[1][..], &[2; 14]].concat());
         for page in 3..=0x1f_u64 {
-            assert_eq!(fetch(&mut code, page << 12), [page as u8; 15]);
+            assert_eq!(fetch(&mut code, page << 12), [page as u8; FETCH_BYTES]);
         }
-        assert_eq!(fetch(&mut code, 0x1000), [1; 15], "replaced, so re-read");
+        assert_eq!(
+            fetch(&mut code, 0x1000),
+            [1; FETCH_BYTES],
+            "replaced, so re-read"
+        );
         assert_eq!(fetch(&mut code, 0x1_fffc), [0x1f; 4], "ends at the edge");
         assert!(fetch(&mut code, 0x2_0000).is_empty());
         assert_eq!(loads.iter().filter(|&&page| page == 0x2000).count(), 1);

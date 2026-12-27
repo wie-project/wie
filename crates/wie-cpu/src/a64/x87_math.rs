@@ -17,6 +17,8 @@ const SCRATCH: [u32; 6] = [16, 17, 18, 19, 22, 23];
 /// Where values that do not fit wait: the slots of the vCPU's page behind the
 /// sixteen `ymm` upper halves.
 const SPILL: u32 = 16;
+/// How many of those the 4 KiB page has.
+const SPILL_SLOTS: u32 = 240;
 /// Scratch general register constants come through.
 const T: u32 = 17;
 
@@ -62,6 +64,8 @@ enum Step {
 /// A program with every value assigned a register.
 struct Schedule {
     steps: Vec<Step>,
+    /// Page slots used, from [`SPILL`] on.
+    slots: u32,
 }
 
 /// Register allocation over the straight line.
@@ -208,6 +212,7 @@ fn schedule(program: &Program, into: &[u32]) -> Option<Schedule> {
     }
     Some(Schedule {
         steps: allocator.steps,
+        slots: allocator.slots,
     })
 }
 
@@ -220,6 +225,7 @@ impl Emitter {
         into: &[u32],
     ) -> Result<(), TranslateError> {
         let schedule = schedule(program, into).ok_or_else(|| unsupported(instr))?;
+        debug_assert!(schedule.slots <= SPILL_SLOTS);
         // Constants come through `T`, so the page address stays put.
         self.ymm_page();
         for step in schedule.steps {
@@ -267,15 +273,23 @@ impl Emitter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::x87_math::{COSINE, F2XM1, FYL2X, FYL2XP1, SINE};
+    use crate::x87_math::{ARCTANGENT, COSINE, F2XM1, FYL2X, FYL2XP1, SINE, SINE_COSINE, TANGENT};
 
     #[test]
     fn every_program_schedules_without_guest_registers() {
-        for program in [&*SINE, &*COSINE, &*F2XM1, &*FYL2X, &*FYL2XP1] {
-            let schedule = schedule(program, &[ST, 16]).expect("six registers suffice");
+        let stacked = [&*SINE, &*COSINE, &*TANGENT, &*F2XM1, &*FYL2X, &*FYL2XP1];
+        let targets: &[u32] = &[ST, 16];
+        let programs = stacked
+            .into_iter()
+            .chain([&*ARCTANGENT])
+            .map(|program| (program, targets))
+            .chain([(&*SINE_COSINE, &[ST, ST + 1, 16][..])]);
+        for (program, targets) in programs {
+            let schedule = schedule(program, targets).expect("six registers suffice");
+            assert!(schedule.slots <= SPILL_SLOTS, "{} slots", schedule.slots);
             for step in schedule.steps {
                 if let Step::Compute(_, destination, _) = step {
-                    assert!(SCRATCH.contains(&destination) || destination == ST);
+                    assert!(SCRATCH.contains(&destination) || targets.contains(&destination));
                 }
             }
         }

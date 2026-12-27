@@ -16,6 +16,7 @@ mod crypto;
 mod gpr;
 mod mmx;
 mod ops;
+mod rare;
 mod sse;
 mod sse_ext;
 mod sse_types;
@@ -333,9 +334,7 @@ fn execute_one(
         }
         // No-ops / PE userspace I/O stubs (no real ports).
         Mnemonic::Nop
-        | Mnemonic::Fnclex
-        | Mnemonic::Fninit
-        | Mnemonic::Finit
+        | Mnemonic::Reservednop
         // The `wait` prefix of `fstsw`/`fstcw`: nothing is pending here.
         | Mnemonic::Wait
         | Mnemonic::Endbr64
@@ -488,6 +487,7 @@ fn execute_one(
         Mnemonic::Xadd => exec_xadd(mem, regs, instr),
         Mnemonic::Cmpxchg => exec_cmpxchg(mem, regs, instr),
         Mnemonic::Cmpxchg16b => cas128::exec_cmpxchg16b(mem, regs, instr),
+        Mnemonic::Cmpxchg8b => exec_cmpxchg8b(mem, regs, instr),
         Mnemonic::Bswap => exec_bswap(regs, instr),
         Mnemonic::Bt => exec_bit(mem, regs, instr, BitOp::Bt),
         Mnemonic::Bts => exec_bit(mem, regs, instr, BitOp::Bts),
@@ -892,6 +892,12 @@ fn execute_one(
         | Mnemonic::Fdecstp
         | Mnemonic::Fincstp
         | Mnemonic::Ffree
+        | Mnemonic::Ffreep
+        | Mnemonic::Fstpnce
+        | Mnemonic::Fninit
+        | Mnemonic::Finit
+        | Mnemonic::Fnclex
+        | Mnemonic::Fclex
         | Mnemonic::Fnop => {
             if x87::exec_x87(mem, regs, instr)? {
                 Ok(())
@@ -913,6 +919,9 @@ fn execute_one(
             if let Some(res) = avx_ext::try_exec(mem, regs, instr) {
                 return res;
             }
+            if let Some(res) = rare::try_exec(mem, regs, instr) {
+                return res;
+            }
             degrade_fallback(instr, other)
         }
     }
@@ -921,7 +930,9 @@ fn execute_one(
 /// `cpuid` leaf 1 EDX: FPU, TSC, CX8, CMOV, CLFSH, MMX, FXSR, SSE, SSE2.
 const LEAF1_EDX: u32 = 0x0788_8111;
 /// `cpuid` leaf 1 ECX: SSE3, PCLMULQDQ, SSSE3, FMA, CX16, SSE4.1, SSE4.2,
-/// POPCNT, AES, XSAVE, OSXSAVE, AVX.
+/// MOVBE, POPCNT, AES, XSAVE, OSXSAVE, AVX. F16C (bit 29) is translated but
+/// withheld: with it Skia takes its 256-bit paths, and half of a `ymm` lives in
+/// memory here.
 ///
 /// **Advertising a bit has a performance cost until its instructions are
 /// translated:** a guest that sees it picks a new code path, and every
@@ -929,10 +940,9 @@ const LEAF1_EDX: u32 = 0x0788_8111;
 /// (`movntps` alone once took DOOM Retro to ~1 fps). Add a bit only once DOOM
 /// Retro's time to frame 100 does not move with it. Measured with the set
 /// below: 3.5 s, the same as advertising nothing, with one fallback.
-const LEAF1_ECX: u32 = 0x1E98_3203;
-/// `cpuid` leaf 7 EBX: BMI1, AVX2, BMI2. SHA (bit 29) is withheld: `sha*` is
-/// not translated.
-const LEAF7_EBX: u32 = 0x0000_0128;
+const LEAF1_ECX: u32 = 0x1ED8_3203;
+/// `cpuid` leaf 7 EBX: BMI1, AVX2, BMI2, SHA.
+const LEAF7_EBX: u32 = 0x2000_0128;
 
 /// Shared CPUID leaf/subleaf values advertised by both the interpreter and VM.
 #[must_use]
@@ -2001,6 +2011,28 @@ fn atomic_cas(
         write_mem_value(mem, addr, new, size)?;
     }
     Ok(old)
+}
+
+/// `CMPXCHG8B m64` — compare `EDX:EAX` with the operand; if equal store
+/// `ECX:EBX` and set `ZF`, else load the operand into `EDX:EAX` and clear it.
+/// No other flag changes, and a match leaves `RAX` and `RDX` whole.
+fn exec_cmpxchg8b(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let low = u64::from(u32::MAX);
+    let pair = |lo: u64, hi: u64| (lo & low) | (hi << 32);
+    let addr = effective_address(regs, instr)?;
+    let expected = pair(regs.gpr(0), regs.gpr(2));
+    let new = pair(regs.gpr(3), regs.gpr(1));
+    let old = atomic_cas(mem, addr, 8, expected, new)?;
+    regs.set_flag(Rflags::ZF, old == expected);
+    if old != expected {
+        regs.set_gpr(0, old & low);
+        regs.set_gpr(2, old >> 32);
+    }
+    Ok(())
 }
 
 /// `CMPXCHG r/m, r` — compare ACC with dest; if equal write src→dest and ZF=1, else dest→ACC and ZF=0.

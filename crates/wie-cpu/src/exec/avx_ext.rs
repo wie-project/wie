@@ -82,6 +82,8 @@ pub(super) fn try_exec(
             regs.set_mxcsr(value as u32);
             Ok(())
         }),
+        M::Vcvtph2ps => exec_half_to_single(mem, regs, instr, wide),
+        M::Vcvtps2ph => exec_single_to_half(mem, regs, instr),
         M::Vmaskmovdqu | M::Maskmovdqu => exec_maskmovdqu(mem, regs, instr),
         _ => return None,
     })
@@ -308,22 +310,143 @@ fn exec_gather(
     write_vec(mem, regs, instr, 2, (0, 0), wide)
 }
 
+/// `vcvtph2ps`: four or eight halves to singles, each of them exact.
+fn exec_half_to_single(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+    wide: bool,
+) -> Result<(), StepExecError> {
+    let source = if instr.op1_kind() == OpKind::Memory {
+        let address = effective_address(regs, instr)?;
+        let low = u128::from(read_mem_value(mem, address, 8)?);
+        if wide {
+            low | (u128::from(read_mem_value(mem, address.wrapping_add(8), 8)?) << 64)
+        } else {
+            low
+        }
+    } else {
+        regs.xmm_at(instr.op1_register().number())
+    };
+    let half = |first: usize| {
+        (0..4).fold(0_u128, |out, lane| {
+            let value = single_from_half((source >> (16 * (first + lane))) as u16);
+            out | (u128::from(value) << (32 * lane))
+        })
+    };
+    write_vec(mem, regs, instr, 0, (half(0), half(4)), wide)
+}
+
+/// `vcvtps2ph`: singles to halves, rounded as the immediate or `MXCSR` says.
+fn exec_single_to_half(
+    mem: &GuestMemory,
+    regs: &mut RegFile,
+    instr: &Instruction,
+) -> Result<(), StepExecError> {
+    let wide = instr.op1_register().is_ymm();
+    let (low, high) = read_vec(mem, regs, instr, 1, wide)?;
+    let imm = instr.immediate8();
+    let mxcsr = regs.mxcsr();
+    let rounding = if imm & 4 != 0 {
+        (mxcsr >> 13) & 3
+    } else {
+        u32::from(imm & 3)
+    };
+    let halves = |vector: u128| {
+        (0..4).fold(0_u64, |out, lane| {
+            let mut value = (vector >> (32 * lane)) as u32;
+            if mxcsr & 0x40 != 0 && value & 0x7f80_0000 == 0 {
+                value &= 0x8000_0000;
+            }
+            out | (u64::from(half_from_single(value, rounding)) << (16 * lane))
+        })
+    };
+    let (low, high) = (halves(low), if wide { halves(high) } else { 0 });
+    if instr.op0_kind() == OpKind::Memory {
+        let address = effective_address(regs, instr)?;
+        if wide {
+            write_mem_value(mem, address.wrapping_add(8), high, 8)?;
+        }
+        return write_mem_value(mem, address, low, 8);
+    }
+    let value = u128::from(low) | (u128::from(high) << 64);
+    write_vec(mem, regs, instr, 0, (value, 0), false)
+}
+
+fn single_from_half(half: u16) -> u32 {
+    let sign = u32::from(half & 0x8000) << 16;
+    let mantissa = u32::from(half & 0x3ff);
+    sign | match u32::from((half >> 10) & 31) {
+        // A denormal half is a normal single.
+        0 => (mantissa as f32 / 16_777_216.0).to_bits(),
+        31 if mantissa != 0 => 0x7fc0_0000 | (mantissa << 13),
+        31 => 0x7f80_0000,
+        exponent => ((exponent + 112) << 23) | (mantissa << 13),
+    }
+}
+
+/// `rounding` as `MXCSR.RC` has it: nearest, down, up, toward zero.
+fn half_from_single(single: u32, rounding: u32) -> u16 {
+    let sign = ((single >> 16) & 0x8000) as u16;
+    let magnitude = single & 0x7fff_ffff;
+    if magnitude > 0x7f80_0000 {
+        return sign | 0x7e00 | ((magnitude >> 13) & 0x3ff) as u16;
+    }
+    if magnitude == 0x7f80_0000 {
+        return sign | 0x7c00;
+    }
+    let toward_zero = match rounding {
+        1 => sign == 0,
+        2 => sign != 0,
+        3 => true,
+        _ => false,
+    };
+    // In units of the last place a half has here, which a double holds exactly.
+    let exponent = ((magnitude >> 23) as i32 - 127).max(-14);
+    let units = f64::from(f32::from_bits(magnitude)) * 2_f64.powi(10 - exponent);
+    let rounded = if rounding == 0 {
+        units.round_ties_even()
+    } else if toward_zero {
+        units.floor()
+    } else {
+        units.ceil()
+    };
+    // A carry out of the mantissa runs into the exponent, as it should.
+    let bits = ((exponent + 14) << 10) + rounded as i32;
+    let largest = if toward_zero { 0x7bff } else { 0x7c00 };
+    sign | bits.min(largest) as u16
+}
+
 /// `maskmovdqu`/`vmaskmovdqu`: store the bytes the mask enables at `[rdi]`.
 fn exec_maskmovdqu(
     mem: &GuestMemory,
     regs: &mut RegFile,
     instr: &Instruction,
 ) -> Result<(), StepExecError> {
-    let address = if instr.op0_kind() == OpKind::MemorySegEDI {
+    let data = regs.xmm_at(instr.op1_register().number()).to_le_bytes();
+    let mask = regs.xmm_at(instr.op2_register().number()).to_le_bytes();
+    exec_masked_bytes(mem, regs, instr, &data, &mask)
+}
+
+/// Store at `[rdi]` the bytes of `data` whose `mask` byte has its top bit set.
+pub(super) fn exec_masked_bytes(
+    mem: &GuestMemory,
+    regs: &RegFile,
+    instr: &Instruction,
+    data: &[u8],
+    mask: &[u8],
+) -> Result<(), StepExecError> {
+    let mut address = if instr.op0_kind() == OpKind::MemorySegEDI {
         regs.rdi() & u64::from(u32::MAX)
     } else {
         regs.rdi()
     };
-    let data = regs.xmm_at(instr.op1_register().number()).to_le_bytes();
-    let mask = regs.xmm_at(instr.op2_register().number()).to_le_bytes();
-    for (at, (byte, enabled)) in (0_u64..).zip(data.into_iter().zip(mask)) {
+    if matches!(instr.segment_prefix(), Register::FS | Register::GS) {
+        address = address.wrapping_add(regs.gs_base());
+    }
+    for (at, (byte, enabled)) in (0_u64..).zip(data.iter().zip(mask)) {
         if enabled & 0x80 != 0 {
-            write_mem_value(mem, address.wrapping_add(at), u64::from(byte), 1)?;
+            write_mem_value(mem, address.wrapping_add(at), u64::from(*byte), 1)?;
         }
     }
     Ok(())
@@ -337,6 +460,31 @@ mod tests {
 
     const CODE: u64 = 0x10000;
     const DATA: u64 = 0x10800;
+
+    #[test]
+    fn halves_round_as_asked() {
+        let half = |value: f32, rounding| half_from_single(value.to_bits(), rounding);
+        assert_eq!(
+            [0, 1, 2, 3].map(|r| half(1.000_5, r)),
+            [0x3c01, 0x3c00, 0x3c01, 0x3c00]
+        );
+        assert_eq!(
+            [0, 1, 2, 3].map(|r| half(-1e6, r)),
+            [0xfc00, 0xfc00, 0xfbff, 0xfbff]
+        );
+        assert_eq!([0, 1, 2, 3].map(|r| half(1e-30, r)), [0, 0, 1, 0]);
+        assert_eq!(half(65_519.0, 0), 0x7bff);
+        assert_eq!(half(65_520.0, 0), 0x7c00);
+        // Every half survives the way there and back.
+        for value in 0..=u16::MAX {
+            let quiet = if value & 0x7c00 == 0x7c00 && value & 0x3ff != 0 {
+                value | 0x200
+            } else {
+                value
+            };
+            assert_eq!(half_from_single(single_from_half(value), 0), quiet);
+        }
+    }
 
     /// Run one instruction with `xmm1`/`xmm2` (and their high halves) loaded,
     /// `rax` and `rdi` on `DATA`, and `memory` stored there.

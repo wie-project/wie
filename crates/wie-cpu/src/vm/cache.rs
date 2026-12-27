@@ -256,6 +256,16 @@ impl CodeCache {
             self.store_words(write.at, &write.words);
         }
         let host = state.map.word_of(guest).map(|word| self.address(word));
+        // Or the first indirect branch to it comes back only to have its slot
+        // filled. Another address keeps a slot it has: that one was looked up.
+        let slot = table_slot(guest);
+        if let Some(host) = host
+            && self.slot(slot)[0] == EMPTY
+        {
+            // As in `find`.
+            fence(Ordering::Release);
+            self.set_slot(slot, guest, host);
+        }
         drop(guard);
         // Not under the lock, where every other vCPU that looks for a unit would
         // wait for it. One that comes here first finds free words, which send it

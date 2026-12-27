@@ -165,12 +165,6 @@ impl FastTlb {
             slot.allow_w = entry.allow_w;
         }
     }
-
-    fn invalidate(&mut self) {
-        for slot in &mut self.slots {
-            slot.page_key = FAST_TLB_EMPTY;
-        }
-    }
 }
 
 /// Guest memory: mmap arenas + region registry + software page map (SPC).
@@ -279,6 +273,11 @@ impl GuestMemory {
         self.backend.arenas_removed()
     }
 
+    /// See [`arena::ArenaSet::removed_since`].
+    pub(crate) fn arenas_removed_since(&self, seen: u64) -> Option<impl Iterator<Item = u64> + '_> {
+        self.backend.arenas_removed_since(seen)
+    }
+
     /// Committed guest VA ranges inside `[va, end)`, page aligned.
     pub(crate) fn committed_ranges(&self, va: u64, end: u64) -> Vec<(u64, u64)> {
         self.pages
@@ -336,11 +335,9 @@ impl GuestMemory {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |g| {
                 Some(g.saturating_add(1))
             });
-        // Invalidate fast TLB array: generation tag will mismatch, but
-        // clearing tags eagerly avoids stale host pointers after unmap.
-        if let Ok(mut tlb) = self.fast_tlb.write() {
-            tlb.invalidate();
-        }
+        // The slots of the fast TLB stay: each names the generation it is from,
+        // and a lookup compares it before it uses the host pointer. Clearing all
+        // of them wrote 160 KB per `VirtualAlloc`.
     }
 
     /// Full VAD allocation span when `addr` is an allocation base (`MEM_RELEASE`).

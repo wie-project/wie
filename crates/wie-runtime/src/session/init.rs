@@ -1312,6 +1312,7 @@ impl super::RuntimeSession {
             &pe_bytes,
             &pe_map_plan.sections,
         ));
+        winapi_state.attach_terminal(wie_pe::is_console_program(&pe_bytes), &options.stdio);
         winapi_state.set_main_module_resources(
             resources.dialogs,
             resources.menus,

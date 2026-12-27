@@ -58,7 +58,7 @@ pub(crate) const FALLBACK_ROWS: u16 = 25;
 mod imp {
     use super::{
         CTRLC_PENDING, FALLBACK_COLUMNS, FALLBACK_ROWS, HOOKS_INSTALLED, LIVE_SESSIONS, Mutex,
-        Ordering, RAW_ACTIVE, RESIZE_PENDING, TERMINATING,
+        Ordering, PROFILE_SIGINT_GATE, RAW_ACTIVE, RESIZE_PENDING, TERMINATING,
     };
     use std::sync::atomic::{AtomicBool, AtomicI32};
     use std::time::{Duration, Instant};
@@ -101,8 +101,23 @@ mod imp {
     /// handler can deadlock if the handler interrupts the thread holding the
     /// lock. Restoring the terminal is deferred to [`drain_ctrlc`], which runs
     /// in normal context on the guest thread.
+    ///
+    /// A guest that asked for Ctrl+C events gets one instead of a key.
     extern "C" fn on_sigint(_signal: libc::c_int) {
-        CTRLC_PENDING.store(true, Ordering::Release);
+        if !deliver_to_guests() {
+            CTRLC_PENDING.store(true, Ordering::Release);
+        }
+        wake_watcher();
+    }
+
+    fn deliver_to_guests() -> bool {
+        // While profiling, Ctrl+C ends the run. `get` only loads.
+        PROFILE_SIGINT_GATE.get() != Some(&true) && crate::console::ctrl::deliver()
+    }
+
+    /// Have the watcher thread wake every parked guest thread. For signal
+    /// handlers.
+    fn wake_watcher() {
         let fd = TERM_PIPE_WRITE.load(Ordering::Acquire);
         if fd >= 0 {
             let byte = [WATCHER_WAKES];
@@ -118,7 +133,17 @@ mod imp {
     /// that re-raises the signal once they have. A second signal dies at once.
     ///
     /// Async-signal-safe: atomics, `write(2)`, `signal(2)` and `raise(3)` only.
+    ///
+    /// A `SIGINT` that a guest asked for does not end anything here.
     extern "C" fn on_terminate_signal(signal: libc::c_int) {
+        if signal == libc::SIGINT && deliver_to_guests() {
+            wake_watcher();
+            return;
+        }
+        on_terminate(signal);
+    }
+
+    fn on_terminate(signal: libc::c_int) {
         if TERMINATING.swap(true, Ordering::AcqRel) {
             die_by(signal);
             return;
@@ -134,6 +159,11 @@ mod imp {
         // closes; the buffer is a live one-byte local.
         #[expect(unsafe_code)]
         let _written = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+    }
+
+    /// End the run as a Ctrl+C no guest asked for does.
+    pub(crate) fn end_by_ctrl_c() {
+        on_terminate(libc::SIGINT);
     }
 
     /// End the process with `signal`'s own status.
@@ -415,8 +445,36 @@ mod imp {
     ///
     /// Never blocks once [`enter_raw`] has set `VMIN`/`VTIME` to zero.
     pub(crate) fn read_stdin(buffer: &mut [u8]) -> usize {
+        try_read_stdin(buffer).unwrap_or(0)
+    }
+
+    /// Wait until a read of stdin has something to say: bytes, its end or an
+    /// error. `false` when `interrupted` came true first.
+    pub(crate) fn wait_for_stdin(interrupted: impl Fn() -> bool) -> bool {
+        /// Which thread a signal interrupts is not ours to say, so look.
+        const SLICE_MS: i32 = 50;
+        loop {
+            if interrupted() {
+                return false;
+            }
+            let mut fds = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: as in [`poll_stdin_ready`].
+            #[expect(unsafe_code)]
+            let ready = unsafe { libc::poll(&raw mut fds, 1, SLICE_MS) };
+            if ready > 0 {
+                return true;
+            }
+        }
+    }
+
+    /// [`read_stdin`] that tells a failure from the end.
+    pub(crate) fn try_read_stdin(buffer: &mut [u8]) -> Result<usize, ()> {
         if buffer.is_empty() {
-            return 0;
+            return Ok(0);
         }
         // SAFETY: `read` writes at most `buffer.len()` bytes into the slice's
         // own allocation and does not retain the pointer.
@@ -428,7 +486,7 @@ mod imp {
                 buffer.len(),
             )
         };
-        usize::try_from(got).unwrap_or(0)
+        usize::try_from(got).map_err(|_negative| ())
     }
 }
 
@@ -453,13 +511,26 @@ mod imp {
     pub(crate) fn read_stdin(_buffer: &mut [u8]) -> usize {
         0
     }
+    pub(crate) fn end_by_ctrl_c() {}
+    pub(crate) fn wait_for_stdin(_interrupted: impl Fn() -> bool) -> bool {
+        true
+    }
+    pub(crate) fn try_read_stdin(_buffer: &mut [u8]) -> Result<usize, ()> {
+        Ok(0)
+    }
 }
 
 // `poll_stdin_ready` / `read_stdin` are consumed by the Tier 2 input decoder.
 #[allow(unused_imports)]
 pub(crate) use imp::{
-    enter_raw, is_tty, leave_raw, poll_stdin_ready, read_stdin, restore_now, window_size,
+    end_by_ctrl_c, enter_raw, is_tty, leave_raw, poll_stdin_ready, read_stdin, restore_now,
+    try_read_stdin, wait_for_stdin, window_size,
 };
+
+/// Whether [`crate::console::pump::pump`] has a record to add without bytes.
+pub(crate) fn record_pending() -> bool {
+    RESIZE_PENDING.load(Ordering::Relaxed) || CTRLC_PENDING.load(Ordering::Acquire)
+}
 
 /// Take the pending-resize flag, clearing it.
 ///

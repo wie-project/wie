@@ -621,6 +621,7 @@ mod tests {
                 main_module_path: String::new(),
                 main_module_host_dir: None,
                 error_mode: 0,
+                ctrl: crate::console::ctrl::CtrlState::default(),
                 environment: DEFAULT_ENVIRONMENT
                     .iter()
                     .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))

@@ -4,9 +4,7 @@
 //! The stack model is the architectural one: eight f64 physical registers,
 //! TOP indexes st(0); `push`/`pop` move TOP. Status-word condition codes
 //! (C0/C2/C3) are set by compare forms and observed via `fnstsw`/`fstsw` —
-//! the `fcom → fnstsw ax → sahf → jcc` idiom. Exotic transcodencals
-//! (`f2xm1`, `fsin`, `fprem`, …) stay unimplemented and fall through to the
-//! degrade-not-die fallback.
+//! the `fcom → fnstsw ax → sahf → jcc` idiom.
 
 use iced_x86::{Instruction, OpKind, Register};
 
@@ -31,6 +29,12 @@ impl RegFile {
     pub(crate) fn x87_push(&mut self, value: f64) {
         self.x87_top = self.x87_top.wrapping_sub(1) & 0x07;
         self.x87_set_st(0, value);
+    }
+
+    /// `fninit`, but for the registers, which it only marks empty.
+    pub(crate) fn x87_reset(&mut self) {
+        self.x87_cw = 0x037F;
+        self.x87_sw = 0;
     }
 
     /// Pop st(0) off the x87 stack.
@@ -80,6 +84,69 @@ fn scale_by_power_of_two(value: f64, mut exponent: f64) -> f64 {
     scaled
 }
 
+const TWO_POW_54: f64 = 18_014_398_509_481_984.0;
+
+/// `fprem`/`fprem1`: the exact remainder of `a / b`, and the quotient's low
+/// bits. The hardware may stop early and ask to be run again (`C2`); this always
+/// finishes, which a guest's loop accepts.
+fn remainder(a: f64, b: f64, nearest: bool) -> (f64, u64) {
+    if a.is_nan() || b.is_nan() {
+        return (if a.is_nan() { a + a } else { b + b }, 0);
+    }
+    if a.is_infinite() || b == 0.0 {
+        // x86's default NaN has the sign bit set; the ARM host's does not.
+        return (-f64::NAN, 0);
+    }
+    if a == 0.0 || b.is_infinite() {
+        return (a, 0);
+    }
+    let split = |x: f64| {
+        let field = (x.to_bits() >> 52) & 0x7ff;
+        let fraction = x.to_bits() & ((1 << 52) - 1);
+        if field == 0 {
+            (1_i64, fraction)
+        } else {
+            (field as i64, fraction | 1 << 52)
+        }
+    };
+    let ((mut ea, mut rest), (eb, divisor)) = (split(a), split(b));
+    if ea < eb {
+        // Half of `b` can still be nearer than zero is.
+        if !nearest || ea < eb - 1 {
+            return (a, 0);
+        }
+        let twice = divisor << 1;
+        return if rest << 1 > twice {
+            (-(b.abs() - a.abs()).copysign(a), 1)
+        } else {
+            (a, 0)
+        };
+    }
+    let mut quotient = rest / divisor;
+    rest %= divisor;
+    while ea > eb {
+        rest <<= 1;
+        quotient = quotient << 1 | u64::from(rest >= divisor);
+        rest %= divisor;
+        ea -= 1;
+    }
+    let mut negative = a.is_sign_negative();
+    if nearest && 2 * rest + (quotient & 1) > divisor {
+        rest = divisor - rest;
+        quotient += 1;
+        negative = !negative;
+    }
+    // Exact: `rest` has no more bits than `b`'s significand.
+    let field = eb as u64;
+    let unit = f64::from_bits(if field > 52 {
+        (field - 52) << 52
+    } else {
+        1 << (field - 1)
+    });
+    let value = rest as f64 * unit;
+    (if negative { -value } else { value }, quotient)
+}
+
 /// The x87 `mem` operand's byte width (0 when the operand is not memory).
 fn mem_width(instr: &Instruction) -> usize {
     if instr.op_kind(0) != OpKind::Memory {
@@ -90,7 +157,7 @@ fn mem_width(instr: &Instruction) -> usize {
 
 /// A double in x86's 80-bit format: a 64-bit significand with an explicit
 /// integer bit, and sign over a 15-bit exponent biased by 16383.
-fn f64_to_f80(value: f64) -> (u64, u16) {
+pub(super) fn f64_to_f80(value: f64) -> (u64, u16) {
     let bits = value.to_bits();
     let sign = ((bits >> 48) as u16) & 0x8000;
     let exponent = ((bits >> 52) & 0x7ff) as u16;
@@ -109,7 +176,7 @@ fn f64_to_f80(value: f64) -> (u64, u16) {
 }
 
 /// The nearest double, ties to even.
-fn f80_to_f64(significand: u64, sign_exponent: u16) -> f64 {
+pub(super) fn f80_to_f64(significand: u64, sign_exponent: u16) -> f64 {
     let sign = u64::from(sign_exponent & 0x8000) << 48;
     let exponent = i64::from(sign_exponent & 0x7fff);
     if exponent == 0x7fff {
@@ -213,7 +280,7 @@ fn read_mem_int(
 }
 
 /// `value` rounded to an integer as the control word's `RC` field says.
-fn round_by_control(regs: &RegFile, value: f64) -> f64 {
+pub(super) fn round_by_control(regs: &RegFile, value: f64) -> f64 {
     match (regs.x87_cw >> 10) & 3 {
         0 => value.round_ties_even(),
         1 => value.floor(),
@@ -577,24 +644,24 @@ pub(crate) fn exec_x87(
             true
         }
         M::Fsincos => {
-            let x = regs.x87_st(0);
-            let [cos, _] = x87_math::COSINE.eval::<2>([x, 0.0]);
-            if circular(regs, &x87_math::SINE) {
+            let [cos, sin, c2] = x87_math::SINE_COSINE.eval([regs.x87_st(0), 0.0]);
+            regs.x87_sw = regs.x87_sw & !X87_C2 | c2 as u16;
+            if c2 == 0 {
+                regs.x87_set_st(0, f64::from_bits(sin));
                 regs.x87_push(f64::from_bits(cos));
             }
             true
         }
         M::Fptan => {
-            let x = regs.x87_st(0);
-            regs.x87_set_st(0, x.tan());
-            regs.x87_push(1.0);
-            regs.x87_sw &= !X87_C2;
+            if circular(regs, &x87_math::TANGENT) {
+                regs.x87_push(1.0);
+            }
             true
         }
         M::Fpatan => {
-            let x = regs.x87_pop();
-            let y = regs.x87_st(0);
-            regs.x87_set_st(0, y.atan2(x));
+            let [value] = x87_math::ARCTANGENT.eval([regs.x87_st(0), regs.x87_st(1)]);
+            regs.x87_pop();
+            regs.x87_set_st(0, f64::from_bits(value));
             true
         }
         M::F2xm1 => {
@@ -619,48 +686,35 @@ pub(crate) fn exec_x87(
             true
         }
         M::Fprem | M::Fprem1 => {
-            let a = regs.x87_st(0);
-            let b = regs.x87_st(1);
-            let q = if instr.mnemonic() == M::Fprem {
-                (a / b).trunc()
-            } else {
-                (a / b).round_ties_even()
-            };
-            let mut rem = a - q * b;
-            // x86's default NaN has the sign bit set; the ARM host's does not.
-            if rem.is_nan() && !a.is_nan() && !b.is_nan() {
-                rem = -f64::NAN;
-            }
-            regs.x87_set_st(0, rem);
-            let quotient_abs = (q as i64).unsigned_abs();
+            let nearest = instr.mnemonic() == M::Fprem1;
+            let (rest, quotient) = remainder(regs.x87_st(0), regs.x87_st(1), nearest);
+            regs.x87_set_st(0, rest);
             regs.x87_sw &= !(X87_C0 | X87_C1 | X87_C2 | X87_C3);
-            if quotient_abs & 1 != 0 {
-                regs.x87_sw |= X87_C1;
-            }
-            if quotient_abs & 2 != 0 {
-                regs.x87_sw |= X87_C3;
-            }
-            if quotient_abs & 4 != 0 {
-                regs.x87_sw |= X87_C0;
+            for (bit, code) in [(1, X87_C1), (2, X87_C3), (4, X87_C0)] {
+                if quotient & bit != 0 {
+                    regs.x87_sw |= code;
+                }
             }
             true
         }
         M::Fxtract => {
             let x = regs.x87_st(0);
-            if x == 0.0 {
-                regs.x87_set_st(0, f64::NEG_INFINITY);
-                regs.x87_push(x);
-            } else if !x.is_finite() {
-                regs.x87_set_st(0, x.abs());
-                regs.x87_push(x);
+            let (exponent, significand) = if x == 0.0 {
+                (f64::NEG_INFINITY, x)
+            } else if x.is_nan() {
+                (x + x, x + x)
+            } else if x.is_infinite() {
+                (f64::INFINITY, x)
             } else {
-                let bits = x.to_bits();
-                let sign = bits & (1_u64 << 63);
-                let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
-                let sig = f64::from_bits(sign | (1023_u64 << 52) | (bits & 0x000f_ffff_ffff_ffff));
-                regs.x87_set_st(0, f64::from(exp));
-                regs.x87_push(sig);
-            }
+                // Scaled first, so that a denormal has an exponent field.
+                let small = x.is_subnormal();
+                let bits = if small { x * TWO_POW_54 } else { x }.to_bits();
+                let field = ((bits >> 52) & 0x7ff) as i32 - if small { 1077 } else { 1023 };
+                let one = (bits & !(0x7ff << 52)) | (1023 << 52);
+                (f64::from(field), f64::from_bits(one))
+            };
+            regs.x87_set_st(0, exponent);
+            regs.x87_push(significand);
             true
         }
         M::Ftst => {
@@ -731,6 +785,24 @@ pub(crate) fn exec_x87(
             true
         }
         M::Ffree | M::Fnop => true,
+        M::Ffreep => {
+            regs.x87_pop();
+            true
+        }
+        M::Fstpnce => {
+            let value = regs.x87_st(0);
+            regs.x87_set_st(sti_index(instr), value);
+            regs.x87_pop();
+            true
+        }
+        M::Fninit | M::Finit => {
+            regs.x87_reset();
+            true
+        }
+        M::Fnclex | M::Fclex => {
+            regs.x87_sw &= 0x7f00;
+            true
+        }
         _ => false,
     };
     Ok(handled)

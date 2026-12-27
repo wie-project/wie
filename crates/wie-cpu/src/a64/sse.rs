@@ -58,14 +58,17 @@ impl Emitter {
         match (a.base, a.index) {
             // The guest's own base register, so the core can pair it with
             // neighbouring integer accesses.
-            (Some(base), None) if a.disp >= 0 && a.disp % size == 0 && a.disp / size < 4096 => {
+            (Some(base), None)
+                if !a.segment && a.disp >= 0 && a.disp % size == 0 && a.disp / size < 4096 =>
+            {
                 self.guard(Some(base), bytes, load);
                 self.op(access(base, (a.disp / size) as u32));
             }
             // Base plus a scaled index plus a displacement: same fold as the
             // integer path, one word cheaper than summing the whole address.
             (Some(base), Some((index, scale)))
-                if (0..4096).contains(&a.disp)
+                if !a.segment
+                    && (0..4096).contains(&a.disp)
                     && (scale == 0 || scale == size.trailing_zeros())
                     && !crate::a64::translate::guard_enabled() =>
             {
@@ -252,16 +255,21 @@ impl Emitter {
         if instr.op1_kind() != OpKind::Immediate8 {
             // The count is the low 64 bits of the source and applies unmasked
             // to every lane, so a count past the lane width clears (or sign
-            // fills) that lane. Broadcasting it to each lane's low byte and
-            // clamping that byte to 127 keeps it a positive signed amount — the
+            // fills) that lane. It is narrowed to a byte with saturation, so
+            // that one far past the width stays past it. Broadcasting that byte
+            // and clamping it to 127 keeps it a positive signed amount — the
             // per-lane shift saturates at the lane width beyond it — and a right
             // shift negates it, so one `ushl`/`sshl` covers both directions.
-            // None of `dup`, `umin`, or `sub` touches the flags, which these
-            // packed shifts leave alone.
+            // Nothing here touches the flags, which these packed shifts leave
+            // alone.
             let src = self.vector_source(instr)?;
-            self.op(asm::fmov_to_gpr64(AUX, src));
+            // `uqxtn` from 64 bits to 32, to 16, to 8.
+            self.op(0x7EA1_4800 | (src << 5) | TEMP);
+            self.op(0x7E61_4800 | (TEMP << 5) | TEMP);
+            self.op(0x7E21_4800 | (TEMP << 5) | TEMP);
             self.op(asm::vector_movi(INDEX, 0x7f));
-            self.op(asm::dup_general(TEMP, AUX, 0));
+            // `dup v.16b, v.b[0]`.
+            self.op(0x4E01_0400 | (TEMP << 5) | TEMP);
             self.op(asm::vector_umin(1, TEMP, INDEX, TEMP));
             if !left {
                 self.op(asm::vector_movi(INDEX, 0));

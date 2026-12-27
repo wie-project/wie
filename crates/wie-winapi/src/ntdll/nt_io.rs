@@ -115,9 +115,13 @@ fn forward_file_io(ctx: &mut HandlerContext<'_>, operation: FileIo) -> Result<Wi
         .mem_write(stack_arg, &0_u64.to_le_bytes())
         .context("failed to clear the forwarded lpOverlapped")?;
 
-    let forwarded = match operation {
-        FileIo::Read => crate::kernel32::handle_read_file(ctx),
-        FileIo::Write => crate::kernel32::handle_write_file(ctx),
+    // A context of its own keeps the lock throughout: the result is needed here.
+    let forwarded = {
+        let mut ctx = HandlerContext::new(&mut *ctx.engine, ctx.environment, &mut *ctx.state);
+        match operation {
+            FileIo::Read => crate::kernel32::handle_read_file(&mut ctx),
+            FileIo::Write => crate::kernel32::handle_write_file(&mut ctx),
+        }
     };
     let result = match forwarded {
         Ok(result) => result,

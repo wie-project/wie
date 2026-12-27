@@ -19,10 +19,11 @@ mod cases;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod cases_int;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod cases_rare;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod cases_sse;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod cases_state;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod cases_vex;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod check;

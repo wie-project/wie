@@ -237,10 +237,9 @@ run_suite() {
     "suspended_spawn_child_fs.exe"
     # Live-shared-section child half, driven by xproc_share_fs.
     "xproc_share_child_fs.exe"
-    # Instruction-gap targets: forms the backends do not run yet, each check
-    # printing its line. Run one by name (`run-micro-suite.sh exe cpu_rare_x87`);
-    # drop its entry here once it exits 0.
-    "cpu_rare_int.exe" "cpu_rare_sys.exe" "cpu_rare_x87.exe" "cpu_rare_simd.exe"
+    # Stops at line 147: `fild`/`fistp` of a 64-bit integer past 2^53. An x87
+    # register is a double here, which has no room for it.
+    "cpu_rare_x87.exe"
   )
   if [[ -n "${WIE_SKIP_LONG_LOOP:-}" ]]; then
     SKIP_EXES+=("long_loop.exe")
@@ -404,16 +403,36 @@ run_suite() {
         rm -f "$yield_log"
         return "$yield_rc"
         ;;
-      vcpu_primary_lend.exe)
-        # The parent re-spawns its own image from `C:\vcpu_primary_lend.exe`
-        # as a vCPU hog; its workers only all run once the primary lends.
-        LEND_ROOT="$(mktemp -d)"
-        mkdir -p "$LEND_ROOT/drive_c"
-        cp "$OUT/vcpu_primary_lend.exe" "$LEND_ROOT/drive_c/vcpu_primary_lend.exe"
-        lend_rc=0
-        "$CLI" run "$LEND_ROOT/drive_c/vcpu_primary_lend.exe" --root "$LEND_ROOT" </dev/null || lend_rc=$?
-        rm -rf "$LEND_ROOT"
-        return "$lend_rc"
+      vcpu_primary_lend.exe|inherit_file.exe)
+        # The parent re-spawns its own image, so it has to run in the bottle:
+        # as a vCPU hog (its workers only all run once the primary lends), or
+        # to read a file through an inherited handle.
+        SELF_ROOT="$(mktemp -d)"
+        mkdir -p "$SELF_ROOT/drive_c"
+        cp "$exe" "$SELF_ROOT/drive_c/$name"
+        self_rc=0
+        "$CLI" run "$SELF_ROOT/drive_c/$name" --root "$SELF_ROOT" </dev/null || self_rc=$?
+        rm -rf "$SELF_ROOT"
+        return "$self_rc"
+        ;;
+      ctrl_c.exe)
+        # SIGINT to the host, as Ctrl+C in the terminal sends it.
+        ctrl_log="$(mktemp)"
+        # A background job of a script ignores SIGINT; `set -m` undoes that.
+        set -m
+        "$CLI" run "$exe" </dev/null >"$ctrl_log" 2>&1 &
+        ctrl_pid=$!
+        set +m
+        for _ in $(seq 1 200); do
+          grep -q '^ready' "$ctrl_log" && break
+          sleep 0.1
+        done
+        kill -INT "$ctrl_pid" 2>/dev/null
+        ctrl_rc=0
+        wait "$ctrl_pid" || ctrl_rc=$?
+        cat "$ctrl_log"
+        rm -f "$ctrl_log"
+        return "$ctrl_rc"
         ;;
       exit_flush.exe)
         # The parent re-spawns its own image from `C:\exit_flush.exe`.
