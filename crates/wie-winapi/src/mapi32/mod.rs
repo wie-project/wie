@@ -393,6 +393,11 @@ fn mail_delivery() -> MailDelivery {
     MailDelivery::from_setting(std::env::var("WIE_MAIL").ok().as_deref(), cfg!(test))
 }
 
+/// Whether `WIE_MAIL` keeps everything a guest opens off the host.
+pub(crate) fn opens_nothing_on_host() -> bool {
+    mail_delivery() == MailDelivery::Capture
+}
+
 /// Hand `url` to the host program that opens it, as one argument and nothing else.
 ///
 /// `/usr/bin/open` is macOS's Launch Services shim, the only host WIE runs on; on

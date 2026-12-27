@@ -118,6 +118,10 @@ fn opened_by_the_mac(
     let Some(target) = target(&verb, &file, ctx.state.volumes()) else {
         return Ok(false);
     };
+    if crate::mapi32::opens_nothing_on_host() {
+        tracing::info!(target: "wiegui", ?target, "ShellExecute: captured, not opened");
+        return Ok(true);
+    }
     tracing::info!(target: "wiegui", ?target, "ShellExecute: opened by macOS");
     Ok(open(&target))
 }
@@ -164,9 +168,6 @@ fn is_package(folder: &Path) -> bool {
 }
 
 fn open(target: &Target) -> bool {
-    if cfg!(test) {
-        return true;
-    }
     let mut command = Command::new("/usr/bin/open");
     let command = match target {
         Target::WebPage(url) => command.arg(url),
