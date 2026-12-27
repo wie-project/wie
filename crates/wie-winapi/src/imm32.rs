@@ -238,6 +238,9 @@ fn handle_imm_get_context(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 }
 
 fn context_of(state: &mut WinApiState, window: Hwnd) -> u64 {
+    if window == Hwnd::from(0) {
+        return 0;
+    }
     match state.window_state().ime.wanted(window) {
         Some(false) => 0,
         _ => FAKE_HIMC,

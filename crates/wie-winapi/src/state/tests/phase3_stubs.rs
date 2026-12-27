@@ -223,8 +223,7 @@ fn test_imm32_no_ime() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0, 0, 0, 0, 0);
-    // The window's previous context: every window starts with the default one.
-    assert_ne!(
+    assert_eq!(
         dispatch_named!(
             imm32::dispatch_imm32,
             &mut engine,
