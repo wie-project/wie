@@ -402,7 +402,7 @@ fn selection_overlap(row: &VisibleSegment, sel_start: usize, sel_end: usize) -> 
 /// (floored at 16 px so a large range keeps a grab handle and capped at the
 /// track). Shared with the mouse's gutter presses/thumb drags.
 #[must_use]
-pub(super) fn scrollbar_thumb(
+pub(in crate::user32::controls) fn scrollbar_thumb(
     track: i32,
     position: usize,
     span: usize,
@@ -429,10 +429,30 @@ pub(super) fn scrollbar_thumb(
     (thumb, offset)
 }
 
+/// The scroll offset that puts the thumb's leading edge at `edge`: the way back
+/// from `scrollbar_thumb`.
+#[must_use]
+pub(in crate::user32::controls) fn scrollbar_position(
+    track: i32,
+    edge: i32,
+    span: usize,
+    visible: usize,
+) -> usize {
+    let (thumb, _) = scrollbar_thumb(track, 0, span, visible);
+    let travel = track.saturating_sub(thumb);
+    let offset = i64::from(edge.clamp(0, travel.max(0)))
+        .saturating_mul(i64::try_from(span).unwrap_or(0))
+        .saturating_div(i64::from(travel.max(1)));
+    usize::try_from(offset).unwrap_or(0)
+}
+
+/// The thumb, darker than its track so that it can be seen.
+const COLOR_THUMB: u32 = 0x00CD_CDCD;
+
 /// Paint the classic vertical scrollbar in the right gutter: a BTNFACE track
 /// with BTNHIGHLIGHT (left) / BTNSHADOW (right) edges and a raised thumb
 /// positioned by `first_visible_line` over the total/visible span.
-fn paint_vertical_scrollbar(
+pub(in crate::user32::controls) fn paint_vertical_scrollbar(
     state: &mut WinApiState,
     info: &ResolvedWindow,
     size: Dimension,
@@ -484,7 +504,7 @@ fn paint_vertical_scrollbar(
         info,
         size,
         IRect::from_xywh(gutter_x, thumb_y, SCROLLBAR_WIDTH, thumb),
-        COLOR_BTNFACE,
+        COLOR_THUMB,
     );
     fill_rect_clipped(
         state,
@@ -579,7 +599,7 @@ fn paint_horizontal_scrollbar(
         info,
         size,
         IRect::from_xywh(thumb_x, strip_y, thumb, SCROLLBAR_WIDTH),
-        COLOR_BTNFACE,
+        COLOR_THUMB,
     );
     fill_rect_clipped(
         state,

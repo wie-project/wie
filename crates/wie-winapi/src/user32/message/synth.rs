@@ -9,12 +9,10 @@ use crate::gdi32::resolve_window_ancestor;
 use crate::gdi32::subtract_rect;
 use crate::state::WindowFlags;
 use crate::user32::misc::timer_deadline;
-use crate::user32::window::sys_color;
 use crate::user32::{
-    FAKE_SYSTEM_COLOR_BRUSH_BASE, QueuedWindowMessage, Result, WM_CHAR, WM_CONTEXTMENU,
-    WM_DEADCHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_PAINT, WM_QUIT, WM_SYSCHAR,
-    WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WS_CLIPCHILDREN, WinApiState,
-    find_window, find_window_mut, is_known_window,
+    QueuedWindowMessage, Result, WM_CHAR, WM_CONTEXTMENU, WM_DEADCHAR, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_KEYUP, WM_PAINT, WM_QUIT, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WS_CLIPCHILDREN, WinApiState, find_window, find_window_mut, is_known_window,
 };
 
 /// Whether `message` falls inside a `(min, max)` GetMessage/PeekMessage range.
@@ -112,7 +110,7 @@ fn is_dialog_window(state: &WinApiState, handle: u64) -> bool {
 
 /// Whether `child` is `parent` or a descendant of `parent` (parent-chain walk).
 #[must_use]
-fn descends_from_window(state: &WinApiState, child: u64, parent: u64) -> bool {
+pub(crate) fn descends_from_window(state: &WinApiState, child: u64, parent: u64) -> bool {
     if child == parent {
         return true;
     }
@@ -374,18 +372,6 @@ fn class_brush_color(state: &mut WinApiState, hwnd: u64) -> Option<u32> {
     if brush == 0 {
         return None;
     }
-    // (HBRUSH)(COLOR_x + 1): the classic stock-brush convention.
-    if brush <= 32 {
-        return Some(sys_color(
-            u32::try_from(brush.saturating_sub(1)).unwrap_or(0),
-        ));
-    }
-    // GetSysColorBrush returns FAKE_SYSTEM_COLOR_BRUSH_BASE + color index.
-    if let Some(index) = brush.checked_sub(FAKE_SYSTEM_COLOR_BRUSH_BASE)
-        && index <= 32
-    {
-        return Some(sys_color(u32::try_from(index).unwrap_or(0)));
-    }
     brush_color(state, crate::handles::Hbrush::from(brush))
 }
 
@@ -430,7 +416,9 @@ pub(crate) fn erase_window_background(state: &mut WinApiState, hwnd: u64) -> boo
             .windows
             .iter()
             .filter(|window| {
-                window.parent_handle == crate::handles::Hwnd::from(hwnd) && window.visible
+                window.parent_handle == crate::handles::Hwnd::from(hwnd)
+                    && window.visible
+                    && !crate::user32::controls::is_group_box(window)
             })
             .map(|window| IRect::from_xywh(window.x, window.y, window.width, window.height))
             .collect();
@@ -454,6 +442,7 @@ pub(crate) fn erase_window_background(state: &mut WinApiState, hwnd: u64) -> boo
             color,
         );
     }
+    crate::user32::controls::repaint_group_boxes(state, hwnd);
     // The erase painted over the surface this window owns, INCLUDING any
     // controls beneath it (a window without `WS_CLIPCHILDREN` erases over
     // its children — real Windows repaints them afterward). The EDIT's

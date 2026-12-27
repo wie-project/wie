@@ -813,6 +813,9 @@ impl PresentChannel {
     /// with the publish rate.
     pub fn store_spare(&self, hwnd: crate::handles::Hwnd, buffer: Vec<u32>) {
         let mut inner = self.lock_inner();
+        if !inner.latest.contains_key(&hwnd) {
+            return; // The window closed while its frame was shown.
+        }
         let spares = inner.spare_buffers.entry(hwnd).or_default();
         if spares.len() >= 2 {
             spares.remove(0);
@@ -1763,6 +1766,20 @@ impl PresentState {
         // handle must not keep presenting on the GPU path.
         self.channel.clear_gpu_class(hwnd);
         self.sync_channel_z();
+    }
+
+    /// Let go of the pictures of a window that is gone. A handle never comes
+    /// back, so they would stay for the life of the process, some megabytes for
+    /// each menu or dialog.
+    pub(crate) fn forget_window(&mut self, hwnd: crate::handles::Hwnd) {
+        self.surfaces.remove(&hwnd);
+        self.published.remove(&hwnd);
+        self.background_colors.remove(&hwnd);
+        self.pending_publishes.remove(&hwnd);
+        let mut inner = self.channel.lock_inner();
+        inner.latest.remove(&hwnd);
+        inner.spare_buffers.remove(&hwnd);
+        inner.covered.remove(&hwnd);
     }
 
     /// Move `hwnd` to the TOP of the z-order (`SetWindowPos` HWND_TOP).

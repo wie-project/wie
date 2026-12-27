@@ -189,7 +189,10 @@ pub(crate) fn next_destroy_message(
         // from this one.
         let Some((callback_address, unicode)) = find_window(state, window)
             .filter(|record| record.owner_tid == 0 || record.owner_tid == current_tid)
-            .map(|record| (record.window_proc, record.unicode))
+            .map(|record| match record.window_proc {
+                0 => (record.dialog_proc, record.dialog_unicode),
+                window_proc => (window_proc, record.unicode),
+            })
             .filter(|(callback_address, _)| *callback_address != 0)
         else {
             continue;
@@ -229,6 +232,17 @@ pub fn callback_follow_up(
         OuterReturn::FileOk(dialog) => {
             crate::comdlg32::item_dialog::file_ok_answered(state, engine, dialog, lresult)
         }
+        OuterReturn::DialogMessage {
+            window_handle,
+            message,
+            word_parameter,
+        } if lresult & 0xffff_ffff == 0 => crate::user32::dialog::default_message(
+            state,
+            engine,
+            window_handle,
+            message,
+            word_parameter,
+        ),
         OuterReturn::FrameQuery(rect_va) => super::frame::frame_answered(state, engine, rect_va),
         OuterReturn::HitTest { .. } => Ok(super::frame::press_after_hit_test(
             state,
@@ -261,7 +275,10 @@ fn remove_window(state: &mut WinApiState, window: u64) {
     clear_focus_slots(state, window);
     crate::present::peer_windows::forget(window);
     crate::user32::menu::forget_system_menu(state, window);
+    crate::user32::dialog::destroyed(state, window);
+    state.present().forget_window(Hwnd::from(window));
     let windows = state.window_state();
+    windows.control_states.remove(&Hwnd::from(window));
     windows
         .windows
         .retain(|record| record.handle != Hwnd::from(window));

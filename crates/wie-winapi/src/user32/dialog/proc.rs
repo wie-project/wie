@@ -10,10 +10,10 @@ use anyhow::{Context, Result};
 
 use crate::OuterReturn;
 use crate::user32::{
-    BN_CLICKED, GuestCallbackRequest, HandlerContext, IDCANCEL, KEY_STATE_DOWN, VK_ESCAPE,
-    VK_RETURN, VK_SHIFT, VK_TAB, WM_COMMAND, WM_KEYDOWN, WS_TABSTOP, WinApiControlSignal,
-    WinApiHandlerResult, WinApiState, checked_address, controls::ControlClassKind,
-    controls::ControlState, find_window, make_command_wparam,
+    BN_CLICKED, BS_DEFPUSHBUTTON, BS_TYPEMASK, GuestCallbackRequest, HandlerContext, IDCANCEL,
+    KEY_STATE_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB, WM_COMMAND, WM_KEYDOWN, WS_TABSTOP,
+    WinApiControlSignal, WinApiHandlerResult, WinApiState, checked_address,
+    controls::ControlClassKind, controls::ControlState, find_window, make_command_wparam,
     message::handle_default_window_procedure, read_u32, read_u64, window::deliver_focus_change,
 };
 
@@ -65,14 +65,14 @@ fn handle_is_dialog_message_impl(
 
     // Tab navigation is fully host-side; Enter/Esc become WM_COMMAND to the
     // dialog proc (bridged, so EndDialog inside the proc works). Enter
-    // activates the default push button (BS_DEFPUSHBUTTON); with no default
-    // it activates the focused push button; with neither it is not consumed.
+    // activates the focused push button, else the default one
+    // (BS_DEFPUSHBUTTON); with neither it is not consumed.
     let action = match message {
         WM_KEYDOWN => match word_parameter & 0xFF {
             VK_TAB => DialogKeyAction::Focus,
             VK_RETURN => {
-                let target = default_push_button(state, dialog_hwnd)
-                    .or_else(|| focused_dialog_button(state, dialog_hwnd));
+                let target = focused_dialog_button(state, dialog_hwnd)
+                    .or_else(|| default_push_button(state, dialog_hwnd));
                 target.map_or(DialogKeyAction::None, DialogKeyAction::ActivateButton)
             }
             VK_ESCAPE => DialogKeyAction::Command(IDCANCEL),
@@ -179,7 +179,11 @@ fn advance_dialog_focus(
     }
     let len = tabstop.len();
     let current = state.window_state().focus_window_handle;
-    let current_index = tabstop.iter().position(|&h| h == current);
+    // The field of a combo box stands for the combo box.
+    let parent = find_window(state, current.as_u64()).map(|w| w.parent_handle);
+    let current_index = tabstop
+        .iter()
+        .position(|&h| h == current || Some(h) == parent);
     let next_index = match (current_index, reverse) {
         (Some(index), false) => {
             if index.saturating_add(1) >= len {
@@ -214,9 +218,6 @@ fn advance_dialog_focus(
 }
 
 /// The dialog's default push button (`BS_DEFPUSHBUTTON`), in creation order.
-///
-/// Windows resolves Enter against this button regardless of the focused
-/// control.
 #[must_use]
 fn default_push_button(state: &WinApiState, dialog_hwnd: u64) -> Option<u64> {
     let window_state = state.try_window_state()?;
@@ -241,8 +242,8 @@ fn default_push_button(state: &WinApiState, dialog_hwnd: u64) -> Option<u64> {
 
 /// The focused push button of a dialog, when the focus is one of its buttons.
 ///
-/// With no default button, Enter activates the focused button (BM_CLICK-style
-/// activation).
+/// Windows makes it the default one while it has the focus. A check box or a
+/// radio button is not one.
 #[must_use]
 fn focused_dialog_button(state: &WinApiState, dialog_hwnd: u64) -> Option<u64> {
     let focus = state.try_window_state()?.focus_window_handle;
@@ -254,6 +255,7 @@ fn focused_dialog_button(state: &WinApiState, dialog_hwnd: u64) -> Option<u64> {
             w.handle == focus
                 && w.parent_handle == crate::handles::Hwnd::from(dialog_hwnd)
                 && w.control_kind == Some(ControlClassKind::Button)
+                && matches!(w.style & BS_TYPEMASK, 0 | BS_DEFPUSHBUTTON)
         })
         .map(|w| w.handle.as_u64())
 }

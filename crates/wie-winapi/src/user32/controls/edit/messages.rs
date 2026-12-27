@@ -179,6 +179,20 @@ pub(crate) fn dispatch_edit_message(
         // Caret navigation keys on a focused EDIT (Shift extends the
         // selection; Ctrl+Home/End are document-wide in a multiline EDIT).
         // VK_DELETE has no WM_CHAR, so it is handled below.
+        // In the field of a combo box these keys move through its list.
+        WinMsg::WM_KEYDOWN
+            if matches!(word_parameter & 0xFF, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT)
+                && let Some(combo) = super::super::combobox::field_owner(state, hwnd) =>
+        {
+            super::super::combobox::dispatch_combo_message(
+                engine,
+                state,
+                combo,
+                message,
+                word_parameter,
+                long_parameter,
+            )
+        }
         WinMsg::WM_KEYDOWN => {
             let vk = word_parameter & 0xFF;
             if matches!(

@@ -1,20 +1,21 @@
-//! Dialog rendering: the dialog window's face + border painted into the
-//! owner's present surface.
+//! Dialog rendering: the dialog window's face + border.
 
 use crate::capability::PresentAccess;
 use crate::gdi32::IRect;
 use crate::gdi32::fill_rect_surface;
 use crate::gdi32::resolve_window_ancestor;
 use crate::gdi32::subtract_rect;
-use crate::user32::controls::clip_rects_around_above;
-use crate::user32::{WinApiState, find_window};
+use crate::user32::controls::{clip_rects_around_above, is_group_box, repaint_group_boxes};
+use crate::user32::{FrameStyle, WS_CAPTION, WinApiState, find_window};
 
 /// `GetSysColor(COLOR_BTNFACE)` — the classic dialog face color.
 const DIALOG_BG: u32 = 0x00F0_F0F0;
 /// `GetSysColor(COLOR_BTNSHADOW)` — the dialog border gray.
 const DIALOG_BORDER: u32 = 0x00A0_A0A0;
+/// A dialog with a border, whatever its other styles.
+const DS_MODALFRAME: u32 = 0x80;
 
-/// Paint a dialog window's face + border into the owner's surface.
+/// Paint a dialog window's face, and its border unless the host window has one.
 ///
 /// The face honors the dialog's forced `WS_CLIPCHILDREN` (subtract_rect
 /// decomposition, mirroring `blit.rs`), so a dialog repaint can never erase
@@ -37,7 +38,9 @@ pub(crate) fn paint_dialog(state: &mut WinApiState, hwnd: u64) {
         .window_state()
         .windows
         .iter()
-        .filter(|w| w.parent_handle == crate::handles::Hwnd::from(hwnd) && w.visible)
+        .filter(|w| {
+            w.parent_handle == crate::handles::Hwnd::from(hwnd) && w.visible && !is_group_box(w)
+        })
         .map(|w| IRect::from_xywh(w.x, w.y, w.width, w.height))
         .collect();
     let mut rects = vec![IRect {
@@ -84,7 +87,12 @@ pub(crate) fn paint_dialog(state: &mut WinApiState, hwnd: u64) {
         );
     }
     // 1 px border around the dialog (classic 3D shadow gray).
-    if width > 2 && height > 2 {
+    let bordered = find_window(state, hwnd).is_some_and(|w| {
+        let own_window = w.parent_handle == crate::handles::Hwnd::NULL;
+        w.style & (WS_CAPTION | DS_MODALFRAME) != 0
+            && !(own_window && FrameStyle::from_guest_style(w.style).decorated)
+    });
+    if bordered && width > 2 && height > 2 {
         let right = info.offset_x.saturating_add(width).saturating_sub(1);
         let bottom = info.offset_y.saturating_add(height).saturating_sub(1);
         let border_rects = clip_rects_around_above(
@@ -116,6 +124,7 @@ pub(crate) fn paint_dialog(state: &mut WinApiState, hwnd: u64) {
             );
         }
     }
+    repaint_group_boxes(state, hwnd);
     // One publish for the whole face + border (per-piece publishes would fire
     // the wake callback once per decomposed rect). B3.6: deferred — the
     // runtime drains pending publishes once per repaint cycle, so the

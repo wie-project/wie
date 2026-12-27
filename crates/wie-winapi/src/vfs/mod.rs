@@ -35,6 +35,7 @@ pub use path::{
     normalize_windows_path_separators, paths_equal_ci, resolve_full_windows_path,
     split_find_pattern, strip_extended_prefix, wildcard_match,
 };
+pub(crate) use volume::disk_space;
 pub use volume::{
     BOTTLE_SKELETON_DIRS, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, GUEST_GM_DLS_PATH, GUEST_SYSTEM_DIR,
     GUEST_TEMP_PATH, GUEST_WINDOWS_DIR, HostMap, VolumeConfig, bottle_root_from_env,

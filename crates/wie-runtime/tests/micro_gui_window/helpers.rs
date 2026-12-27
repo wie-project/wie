@@ -245,10 +245,9 @@ pub(crate) fn assert_frame_renders_gradient_text_and_controls(
     );
 }
 
-/// Owner-client coordinates of the gui_dialog OK-button face (template id 100:
-/// "100 DIALOG 10,20,160,60", OK at DLU (10,10,60,20) → px (20,20,120,40),
-/// dialog centered in the 1280×800 owner at (480,340) → button at (500,360)).
-pub(crate) const DIALOG_OK_BUTTON_SAMPLE: (u32, u32) = (508, 368);
+/// Client coordinates of the gui_dialog OK-button face (template id 100:
+/// "100 DIALOG 10,20,160,60", OK at DLU (10,10,60,20) → px (20,20,120,40)).
+pub(crate) const DIALOG_OK_BUTTON_SAMPLE: (u32, u32) = (28, 28);
 
 /// Drive one of notepad's File commands on a live session and return the
 /// window records after the action settles (so the caller can assert on the
@@ -299,6 +298,13 @@ pub(crate) fn count_edit_ink(session: &wie_runtime::RuntimeSession, owner: u64) 
         }
     }
     ink
+}
+
+/// The dialog that is open, or 0. It is a top-level window of its own.
+pub(crate) fn open_dialog(session: &wie_runtime::RuntimeSession) -> u64 {
+    let windows = session.guest_windows_snapshot();
+    let dialog = windows.iter().find(|(_, class, ..)| class == "Dialog");
+    dialog.map_or(0, |(hwnd, ..)| *hwnd)
 }
 
 /// `IDCANCEL` — the Cancel button's control id (winuser.h).

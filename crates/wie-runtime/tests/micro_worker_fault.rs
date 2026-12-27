@@ -84,6 +84,34 @@ fn a_worker_null_store_is_a_fault_not_a_thread_return() {
     }
 }
 
+/// `__fastfail` ends the process whatever its handlers say. Offered to one that
+/// asks to continue, it was raised again for ever (VSCodium's terminal host, on
+/// quitting).
+#[test]
+fn a_fail_fast_is_not_offered_to_handlers() {
+    let Some(pe) = micro_exe("mt_worker_fault.exe") else {
+        return; // fixture absent: already reported (see tests/common/mod.rs)
+    };
+
+    let summary = wie_runtime::run_micro_exe_with_options(
+        &pe,
+        256,
+        wie_runtime::MicroRunOptions {
+            guest_args: vec!["fast".into()],
+            ..wie_runtime::MicroRunOptions::default()
+        },
+    )
+    .expect("mt_worker_fault fast run");
+
+    match &summary.run.termination {
+        EntryTraceTermination::RuntimeStop(detail) => assert!(
+            detail.contains("0xc0000409"),
+            "the stop must name the fail-fast, got: {detail}"
+        ),
+        other => panic!("a fail-fast must end the run, got {other:?}"),
+    }
+}
+
 /// The other half of the rule: a guest that exits **non-zero** keeps its own code.
 /// The fault must not mask the guest's verdict any more than the guest masks the
 /// fault, and `mt_contention` with out-of-range arguments exits non-zero on

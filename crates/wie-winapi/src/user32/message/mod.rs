@@ -28,7 +28,7 @@ pub use class::{
     handle_set_window_long_a, handle_set_window_long_w, handle_unregister_class_a,
     handle_unregister_class_w, handle_validate_rect,
 };
-pub(crate) use synth::erase_window_background;
+pub(crate) use synth::{descends_from_window, erase_window_background};
 use synth::{first_matching_message, retarget_keyboard_messages, synthesize_idle_messages};
 
 /// Handles `USER32.dll!PeekMessageA`.
@@ -297,19 +297,12 @@ pub(crate) fn handle_send_message(
     if let Some(dialog_window) = super::find_window(state, window_handle)
         && dialog_window.dialog_proc != 0
     {
-        let dialog_proc = dialog_window.dialog_proc;
-        let dialog_unicode = dialog_window.dialog_unicode;
-        return Err(WinApiControlSignal::GuestCallbackRequested {
-            request: GuestCallbackRequest {
-                callback_address: dialog_proc,
-                window_handle,
-                message,
-                word_parameter,
-                long_parameter,
-                unicode: dialog_unicode,
-                outer_return: OuterReturn::Passthrough,
-            },
-        }
+        return Err(WinApiControlSignal::from(super::dialog::proc_request(
+            dialog_window,
+            message,
+            word_parameter,
+            long_parameter,
+        ))
         .into());
     }
 
@@ -586,7 +579,9 @@ pub(crate) fn handle_default_window_procedure(
             u64::from(erase_window_background(state, hwnd))
         }
         WinMsg::WM_ACTIVATE => {
-            if let Some(signal) = super::window::default_activate(state, engine, hwnd, wparam)? {
+            if let Some(signal) =
+                super::window::default_activate(state, engine, hwnd, wparam, hwnd)?
+            {
                 return Err(signal.into());
             }
             0
@@ -801,7 +796,6 @@ pub fn handle_dispatch_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let control_kind = target_window.control_kind;
     let unicode = target_window.unicode;
     let dialog_proc = target_window.dialog_proc;
-    let dialog_unicode = target_window.dialog_unicode;
 
     // The class name is what tells the SDL2 helper window from the real one.
     tracing::debug!(
@@ -863,25 +857,19 @@ pub fn handle_dispatch_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         }
 
         // Modal dialogs have no guest WndProc but a dialog proc. WM_PAINT
-        // paints the dialog face into the owner surface; everything else
-        // (WM_COMMAND, WM_CLOSE, ...) bridges to the dialog proc.
+        // paints the dialog face into the owner surface first; everything
+        // (WM_COMMAND, WM_CLOSE, ...) bridges to the dialog proc, which may
+        // draw more on the face (the sample of the font dialog).
         if dialog_proc != 0 {
             if message == WM_PAINT {
                 super::dialog::paint_dialog(state, window_handle);
-            } else if dialog_proc != 0 {
-                return Err(WinApiControlSignal::GuestCallbackRequested {
-                    request: GuestCallbackRequest {
-                        callback_address: dialog_proc,
-                        window_handle,
-                        message,
-                        word_parameter,
-                        long_parameter,
-                        unicode: dialog_unicode,
-                        outer_return: OuterReturn::Passthrough,
-                    },
-                }
-                .into());
             }
+            let Some(dialog) = super::find_window(state, window_handle) else {
+                return ctx.finish(0);
+            };
+            let request =
+                super::dialog::proc_request(dialog, message, word_parameter, long_parameter);
+            return Err(WinApiControlSignal::from(request).into());
         }
 
         return ctx.finish(0);

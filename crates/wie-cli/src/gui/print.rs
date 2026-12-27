@@ -42,13 +42,12 @@ pub fn register_native_print_job_bridge(handle: &wie_runtime::GuestHandle) {
 fn run_native_print_job(request: wie_runtime::host::PrintJobRequest) -> bool {
     use dispatch2::run_on_main;
     use objc2::AnyThread;
-    use objc2::rc::Retained;
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{
-        NSBitmapFormat, NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage, NSPrintCopies,
-        NSPrintInfo, NSPrintOperation,
+        NSPrintCopies, NSPrintInfo, NSPrintJobSavingURL, NSPrintOperation, NSPrintSaveJob,
     };
-    use objc2_foundation::{NSNumber, NSPoint, NSRect, NSSize, NSString};
+    use objc2_foundation::{NSNumber, NSString, NSURL};
+    use wie_pe::resources::RgbaImage;
 
     run_on_main(|mtm| {
         if request.pages.is_empty() {
@@ -62,6 +61,19 @@ fn run_native_print_job(request: wie_runtime::host::PrintJobRequest) -> bool {
         // Alloc + init: the standard pair (the object is owned by the
         // returned Retained).
         let print_info = NSPrintInfo::init(NSPrintInfo::alloc());
+        // An input script prints to the PDF file it names, without the panel.
+        let scripted = super::file_dialog::next_scripted_answer();
+        if let Some(path) = &scripted {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+            // SAFETY: a file URL is the documented value for this key, and the
+            // two names are constants of AppKit.
+            unsafe {
+                print_info
+                    .dictionary()
+                    .setObject_forKey(&url, ProtocolObject::from_ref(NSPrintJobSavingURL));
+                print_info.setJobDisposition(NSPrintSaveJob);
+            }
+        }
         // Seed the copies the guest requested. SAFETY: `NSPrintCopies` is the
         // documented key for the copies count and NSNumber the documented value
         // type.
@@ -71,70 +83,36 @@ fn run_native_print_job(request: wie_runtime::host::PrintJobRequest) -> bool {
                 ProtocolObject::from_ref(NSPrintCopies),
             );
         }
+        // A page is a whole sheet; its own margins are drawn in it.
+        print_info.setLeftMargin(0.0);
+        print_info.setRightMargin(0.0);
+        print_info.setTopMargin(0.0);
+        print_info.setBottomMargin(0.0);
         // The sheet size in points: the NSPrintInfo's paper (the system default
         // until the user picks another in the panel). Each page band is one
-        // sheet; the raster content fills it (fit-to-page).
+        // sheet, with the page as large as fits in it.
         let sheet = print_info.paperSize();
         let page_count = request.pages.len();
 
-        // One NSImage per page: the 0RGB canvas pixels (MOVE — no copy) get
-        // an opaque alpha byte in place, then land in an NSBitmapImageRep
-        // whose format declares exactly that layout (see below), and the rep
-        // is attached to an NSImage sized to the sheet.
         let mut images: Vec<Retained<NSImage>> = Vec::with_capacity(page_count);
         for page in request.pages {
-            let width = usize::try_from(page.width).unwrap_or(0);
-            let height = usize::try_from(page.height).unwrap_or(0);
-            // SAFETY: the page was moved in, so the canvas is ours to mutate.
-            // The 0RGB pixel becomes 0xAARRGGBB (opaque alpha).
-            let mut pixels = page.pixels;
-            for px in &mut pixels {
-                *px |= 0xFF00_0000;
-            }
-            let Some(rep) = (unsafe {
-                // SAFETY: init + the bitmap initializer (the standard
-                // alloc/init pair). planes = NULL lets AppKit allocate the
-                // pixel buffer; `bitmapData()` below returns it.
-                NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
-                    NSBitmapImageRep::alloc(),
-                    std::ptr::null_mut(),
-                    width as objc2_foundation::NSInteger,
-                    height as objc2_foundation::NSInteger,
-                    8,
-                    4,
-                    true,
-                    false,
-                    NSDeviceRGBColorSpace,
-                    // ThirtyTwoBitLittleEndian + AlphaFirst: each pixel is
-                    // a native 32-bit LE word 0xAARRGGBB — byte layout
-                    // [B,G,R,A] — exactly the 0xFFRRGGBB words above, so
-                    // the copy below is a straight memcpy.
-                    NSBitmapFormat::ThirtyTwoBitLittleEndian
-                        .union(NSBitmapFormat::AlphaFirst)
-                        .union(NSBitmapFormat::AlphaNonpremultiplied),
-                    width.saturating_mul(4) as objc2_foundation::NSInteger,
-                    32,
-                )
-            }) else {
-                tracing::error!("EndDoc: NSBitmapImageRep allocation failed");
+            let opaque = |pixel: u32| {
+                let [_, red, green, blue] = pixel.to_be_bytes();
+                [red, green, blue, 0xFF]
+            };
+            let page = RgbaImage {
+                width: page.width,
+                height: page.height,
+                pixels: page.pixels.into_iter().flat_map(opaque).collect(),
+            };
+            let Some(image) = super::identity::ns_image(&page) else {
+                tracing::error!("EndDoc: a page did not become an image");
                 return false;
             };
-            // SAFETY: AppKit allocated the buffer (planes NULL) and
-            // bitmapData: returns it; the copy fills exactly the declared
-            // width×height×4 bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    pixels.as_ptr().cast::<u8>(),
-                    rep.bitmapData(),
-                    width.saturating_mul(height).saturating_mul(4),
-                );
-            }
-            // initWithSize: is the standard NSImage initializer; the
-            // size (in points) is the sheet, so the rep scales 1:1 onto it.
-            let image = NSImage::initWithSize(NSImage::alloc(), sheet);
-            // addRepresentation: attaches the rep (auto-deref to NSImageRep) to
-            // the owned image.
-            image.addRepresentation(&rep);
+            // As large as fits: the guest's paper may have another shape.
+            let (width, height) = (f64::from(page.width), f64::from(page.height));
+            let scale = (sheet.width / width).min(sheet.height / height);
+            image.setSize(NSSize::new(width * scale, height * scale));
             images.push(image);
         }
 
@@ -151,9 +129,9 @@ fn run_native_print_job(request: wie_runtime::host::PrintJobRequest) -> bool {
         // constructor — it retains both the view and the print info for the
         // operation's lifetime.
         let operation = NSPrintOperation::printOperationWithView_printInfo(&view, &print_info);
-        // setShowsPrintPanel: / setJobTitle: are plain property setters. The
-        // panel already ran (PrintDlgW) — never re-show it.
-        operation.setShowsPrintPanel(false);
+        // The guest's own dialog knows one printer, "WIE PDF Printer"; this
+        // panel is where a real one, or a PDF file, is chosen.
+        operation.setShowsPrintPanel(scripted.is_none());
         if !request.doc_name.is_empty() {
             // setJobTitle: is a plain property setter; the string is retained
             // by the operation.
@@ -245,9 +223,14 @@ define_class!(
                 // drawInRect: is a plain drawing call; self (and thus the
                 // image) outlives the call — AppKit retains the view for the
                 // whole print operation.
+                let (sheet, size) = (ivars.sheet.size, image.size());
+                let bottom = page as f64 * sheet.height;
                 image.drawInRect(NSRect::new(
-                    NSPoint::new(0.0, dirty_rect.origin.y),
-                    ivars.sheet.size,
+                    NSPoint::new(
+                        (sheet.width - size.width) / 2.0,
+                        bottom + (sheet.height - size.height) / 2.0,
+                    ),
+                    size,
                 ));
             }
         }

@@ -294,8 +294,10 @@ pub(crate) const EXPORTS: &[&str] = &[
     "regdeletekeya",
     "regdeletekeyw",
     "regdeletevaluew",
+    "regenumkeya",
     "regenumkeyexa",
     "regenumkeyexw",
+    "regenumkeyw",
     "regenumvaluea",
     "regenumvaluew",
     "regflushkey",
@@ -445,6 +447,10 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "regenumkeyexw" => |ctx| handle_reg_enum_key_ex(ctx, true),
 
         "regenumkeyexa" => |ctx| handle_reg_enum_key_ex(ctx, false),
+
+        "regenumkeyw" => |ctx| handle_reg_enum_key(ctx, true),
+
+        "regenumkeya" => |ctx| handle_reg_enum_key(ctx, false),
 
         "regenumvaluew" | "regenumvaluea" => handle_reg_enum_value,
 
@@ -2754,7 +2760,45 @@ fn handle_reg_enum_key_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<Wi
         .context("failed to read lpftLastWriteTime")
         .unwrap_or(0);
 
-    // Gather both open in-memory subkeys and persisted/seeded subkeys.
+    let Some(name) = subkey_at(state, hkey, index) else {
+        return return_status(engine, ERROR_NO_MORE_ITEMS);
+    };
+    if name_buf == 0 || name_len_va == 0 {
+        return return_status(engine, ERROR_INVALID_PARAMETER);
+    }
+    let mut len_buf = [0_u8; 4];
+    engine.mem_read(name_len_va, &mut len_buf)?;
+    let capacity = u32::from_le_bytes(len_buf);
+    let Some(length) = write_subkey_name(engine, name_buf, capacity, &name, wide)? else {
+        return return_status(engine, ERROR_MORE_DATA);
+    };
+    write_guest_u32(engine, name_len_va, length)?;
+    return_status(engine, ERROR_SUCCESS)
+}
+
+/// `LSTATUS RegEnumKeyA/W(HKEY, DWORD, LPTSTR, DWORD cchName)`: the older call,
+/// with the size of the buffer by value.
+fn handle_reg_enum_key(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+    let hkey = ctx.engine.read_rcx()?;
+    let index = ctx.engine.read_rdx()? & 0xffff_ffff;
+    let name_buf = ctx.engine.read_r8()?;
+    let capacity = u32::try_from(ctx.engine.read_r9()? & 0xffff_ffff).unwrap_or(0);
+    let Some(name) = subkey_at(ctx.state, hkey, index) else {
+        return return_status(ctx.engine, ERROR_NO_MORE_ITEMS);
+    };
+    if name_buf == 0 {
+        return return_status(ctx.engine, ERROR_INVALID_PARAMETER);
+    }
+    let status = match write_subkey_name(ctx.engine, name_buf, capacity, &name, wide)? {
+        Some(_) => ERROR_SUCCESS,
+        None => ERROR_MORE_DATA,
+    };
+    return_status(ctx.engine, status)
+}
+
+/// The name of subkey number `index` of `hkey`: the open in-memory subkeys, then
+/// the persisted and seeded ones.
+fn subkey_at(state: &mut WinApiState, hkey: u64, index: u64) -> Option<String> {
     let mut subkeys: Vec<String> = state
         .process
         .registry_keys
@@ -2774,44 +2818,32 @@ fn handle_reg_enum_key_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<Wi
         }
     }
 
-    let idx = usize::try_from(index).unwrap_or(usize::MAX);
-    let Some(name) = subkeys.get(idx) else {
-        return return_status(engine, ERROR_NO_MORE_ITEMS);
-    };
-    if name_buf == 0 || name_len_va == 0 {
-        return return_status(engine, ERROR_INVALID_PARAMETER);
-    }
-    let mut len_buf = [0_u8; 4];
-    engine.mem_read(name_len_va, &mut len_buf)?;
-    let buf_len = u32::from_le_bytes(len_buf);
-    if wide {
-        let units: Vec<u16> = name.encode_utf16().collect();
-        let needed = u32::try_from(units.len()).unwrap_or(0);
-        if needed >= buf_len {
-            write_guest_u32(engine, name_len_va, needed.saturating_add(1))?;
-            return return_status(engine, ERROR_INSUFFICIENT_BUFFER);
-        }
-        let mut bytes = Vec::with_capacity(units.len().saturating_mul(2).saturating_add(2));
-        for u in &units {
-            bytes.extend_from_slice(&u.to_le_bytes());
-        }
-        bytes.extend_from_slice(&0_u16.to_le_bytes());
-        engine.mem_write(name_buf, &bytes)?;
-        write_guest_u32(engine, name_len_va, needed)?;
+    let index = usize::try_from(index).ok()?;
+    (index < subkeys.len()).then(|| subkeys.swap_remove(index))
+}
+
+/// Write a key's name into a buffer of `capacity` characters. Its length without
+/// the NUL, or `None`, with nothing written, when the buffer is too small.
+fn write_subkey_name(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    buffer: u64,
+    capacity: u32,
+    name: &str,
+    wide: bool,
+) -> Result<Option<u32>> {
+    let (length, bytes) = if wide {
+        let units: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        (units.len(), crate::guest_string::utf16_units_to_le(&units))
     } else {
-        let raw = name.as_bytes();
-        let needed = u32::try_from(raw.len()).unwrap_or(0);
-        if needed >= buf_len {
-            write_guest_u32(engine, name_len_va, needed.saturating_add(1))?;
-            return return_status(engine, ERROR_INSUFFICIENT_BUFFER);
-        }
-        let mut bytes = Vec::with_capacity(raw.len().saturating_add(1));
-        bytes.extend_from_slice(raw);
-        bytes.push(0);
-        engine.mem_write(name_buf, &bytes)?;
-        write_guest_u32(engine, name_len_va, needed)?;
+        let bytes: Vec<u8> = name.bytes().chain([0]).collect();
+        (bytes.len(), bytes)
+    };
+    let length = u32::try_from(length).context("registry key name length")?;
+    if length > capacity {
+        return Ok(None);
     }
-    return_status(engine, ERROR_SUCCESS)
+    engine.mem_write(buffer, &bytes)?;
+    Ok(Some(length - 1))
 }
 
 /// `LSTATUS RegEnumValueW(HKEY, DWORD dwIndex, LPWSTR lpValueName,

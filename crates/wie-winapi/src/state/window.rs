@@ -362,6 +362,9 @@ pub struct WindowState {
     /// `EndDialog` writes the result here; the in-guest `DialogBoxParam` stub
     /// reads it after its `WM_QUIT`. Zero when no dialog machinery is wired.
     pub dialog_result_va: u64,
+    /// Where the in-guest `DialogBoxParam` loops live. A `CreateDialog*` called
+    /// from there builds a modal dialog.
+    pub dialog_loop_code: std::ops::Range<u64>,
     /// In-flight modal frames keyed by the modal window (dialog) handle.
     ///
     /// Set by the modal builders' [`ModalFrame::activate`] and consumed by
@@ -632,6 +635,7 @@ impl Default for WindowState {
             monitor_walks: Vec::new(),
             monitor_walks_started: 0,
             dialog_result_va: 0,
+            dialog_loop_code: 0..0,
             modal_frames: foldhash::HashMap::new(),
             next_window_class_atom: 0xC000,
             next_window_handle: crate::handles::Hwnd::from(0x0000_0000_6610_0000),
@@ -952,6 +956,16 @@ pub enum OuterReturn {
         /// Whether the window class uses the Unicode contract.
         unicode: bool,
     },
+    /// A dialog procedure is handling this message; when it returns FALSE,
+    /// `DefDlgProc`'s part follows (see `user32::dialog::default_message`).
+    DialogMessage {
+        /// The dialog.
+        window_handle: u64,
+        /// The message.
+        message: u32,
+        /// Its `wParam`.
+        word_parameter: u64,
+    },
     /// The API at `api` runs again, with the arguments it was called with: it has
     /// more to do once the guest has seen this message.
     CallAgain {
@@ -1066,18 +1080,18 @@ impl GuestCallbackRequest {
         }
     }
 
-    /// Construct a WINMM `waveOutProc` completion request (`WOM_DONE`).
+    /// Construct a WINMM `waveOutProc` or `waveInProc` completion request.
     ///
-    /// Win64 ABI: `rcx = hwo`, `rdx = uMsg (WOM_DONE)`, `r8 = dwInstance`,
-    /// `r9 = 0 (dwParam1)`, `[rsp+0x28] = 0 (dwParam2)`.
+    /// Win64 ABI: `rcx = hwo`, `rdx = uMsg` (`WOM_DONE`, `WIM_DATA`), `r8 =
+    /// dwInstance`, `r9 = dwParam1` (the `WAVEHDR`), `[rsp+0x28] = 0 (dwParam2)`.
     #[must_use]
-    pub fn wave_out_done(hwo: u64, callback_va: u64, user_data: u64, msg: u32) -> Self {
+    pub fn wave_done(due: &crate::winmm::DueTimer) -> Self {
         Self {
-            callback_address: callback_va,
-            window_handle: hwo,
-            message: msg,
-            word_parameter: user_data,
-            long_parameter: 0,
+            callback_address: due.callback_va,
+            window_handle: due.handle,
+            message: due.wave_message(),
+            word_parameter: due.user_data,
+            long_parameter: due.header_va,
             unicode: false,
             outer_return: OuterReturn::Passthrough,
         }

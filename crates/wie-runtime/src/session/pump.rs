@@ -25,8 +25,8 @@ const TERMINATION_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_se
 use wie_cpu::{CpuEngine, CpuError};
 use wie_winapi::port::{
     Attend, DLL_PROCESS_ATTACH, DueTimer, DueTimerKind, GuestCallbackRequest, HostParkReason,
-    InitOnceCallbackRequest, OuterReturn, StaticDllMain, WOM_DONE, WaveOutCallbackKind,
-    WinApiControlSignal, WinApiState, earliest, prepare_dll_main_call,
+    InitOnceCallbackRequest, OuterReturn, StaticDllMain, WaveOutCallbackKind, WinApiControlSignal,
+    WinApiState, earliest, prepare_dll_main_call,
 };
 
 /// When the next WINMM timer or finished wave buffer is due.
@@ -117,7 +117,7 @@ impl<'a> SessionPumpHooks<'a> {
                 due.user_data,
             ))),
             DueTimerKind::WaveOutDone => {
-                wie_winapi::port::finish_wave_header(engine, due.header_va);
+                wie_winapi::port::finish_wave_buffer(engine, guard.winmm(), &due);
                 // Re-query the device record: the due timer's callback_va is
                 // the `dwCallback` the device was opened with, but the
                 // *delivery* depends on its callback kind.
@@ -127,12 +127,9 @@ impl<'a> SessionPumpHooks<'a> {
                     .map(|(_, _, _, kind)| WaveOutCallbackKind::from_fdw_open(kind))
                     .unwrap_or(WaveOutCallbackKind::Null);
                 match callback_kind {
-                    WaveOutCallbackKind::Function => Ok(Some(GuestCallbackRequest::wave_out_done(
-                        due.handle,
-                        due.callback_va,
-                        due.user_data,
-                        WOM_DONE,
-                    ))),
+                    WaveOutCallbackKind::Function => {
+                        Ok(Some(GuestCallbackRequest::wave_done(&due)))
+                    }
                     WaveOutCallbackKind::Window => {
                         // The callback HWND is a fake handle with no window
                         // record, so the message lands on the calling
@@ -141,9 +138,9 @@ impl<'a> SessionPumpHooks<'a> {
                         guard.lock_message_queue().push_to(
                             tid,
                             wie_winapi::port::Hwnd::from(due.callback_va),
-                            WOM_DONE,
+                            due.wave_message(),
                             due.handle,
-                            0,
+                            due.header_va,
                         )?;
                         Ok(None)
                     }
@@ -1454,24 +1451,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         run_file_dialog_bridge(core, guard, self.primary_tid, &request),
                     ),
                     Ok(WinApiControlSignal::PrintJobBridgeRequested { request }) => {
-                        // The request is moved in BY VALUE (the ~34 MB page
-                        // canvases travel straight into the native pipeline —
-                        // never cloned).
-                        Ok(self.dispatch_native_bridge(
-                            core,
-                            guard,
-                            |winapi_state| winapi_state.window_state().print_job_bridge.take(),
-                            |bridge| bridge.map(|hook| hook(request)),
-                            |winapi_state, bridge, succeeded| {
-                                let window_state = winapi_state.window_state();
-                                window_state.print_job_bridge = bridge;
-                                if let Some(pending) =
-                                    window_state.pending_native_print_job.as_mut()
-                                {
-                                    pending.success = succeeded;
-                                }
-                            },
-                        ))
+                        Ok(run_print_job_bridge(core, guard, self.primary_tid, request))
                     }
                     Ok(WinApiControlSignal::ChildProcessSpawnRequested {
                         host_path,
@@ -1965,6 +1945,31 @@ pub(crate) fn run_popup_menu_bridge(
             winapi_state.present().popup_menu_bridge = bridge;
             let pending = &mut winapi_state.window_state().pending_popup_menus;
             drop(pending.insert(tid, wie_winapi::port::PendingPopupMenu::Shown(picked)));
+        },
+    )
+}
+
+/// Print the finished document of guest thread `tid`; for workers too, since
+/// Notepad prints from a thread of its own. The pages are moved, never cloned:
+/// each takes some 34 MB.
+pub(crate) fn run_print_job_bridge(
+    core: &mut QuantumCore<'_>,
+    guard: OrderedState<'_>,
+    tid: u32,
+    request: wie_winapi::PrintJobRequest,
+) -> Step {
+    run_native_bridge(
+        core,
+        guard,
+        tid,
+        |winapi_state| winapi_state.window_state().print_job_bridge.take(),
+        |bridge| bridge.map(|hook| hook(request)),
+        |winapi_state, bridge, succeeded| {
+            let window_state = winapi_state.window_state();
+            window_state.print_job_bridge = bridge;
+            if let Some(pending) = window_state.pending_native_print_job.as_mut() {
+                pending.success = succeeded;
+            }
         },
     )
 }

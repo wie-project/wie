@@ -15,12 +15,6 @@ use crate::helpers::{
     IDCANCEL, dialog_child, gui_suite_serialize, pump_until_windows_ready, real_exe,
 };
 
-/// The Go To dialog template (RT_DIALOG 0x207) is 165x50 DLUs → 330x100 px.
-/// `center_in_owner` centers it over the owner client, so its face rect in
-/// the owner surface is `((w-330)/2, (h-100)/2, 330, 100)`.
-const GOTO_DLG_CX: i32 = 330;
-const GOTO_DLG_CY: i32 = 100;
-
 /// RNotepad's `CMD_GOTO` (real_exes/.rnotepad-src/notepad_res.h), the Edit →
 /// Go To... menu command.
 ///
@@ -379,40 +373,18 @@ fn goto_cancel_click_closes_dialog_on_first_click() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 
-    // The Go To dialog template is 330x100 DLU→px, centered over the owner
-    // client. The owner's status bar is ALSO COLOR_BTNFACE-gray, so the
-    // stale-face oracle must count gray pixels ONLY inside the dialog's rect
-    // (the status bar band would otherwise pollute the count).
-    let (_, _, win_w, win_h) = handle
-        .first_guest_window_info()
-        .unwrap_or((0, String::new(), 0, 0));
-    let (dlg_x, dlg_y) = (
-        win_w.saturating_sub(GOTO_DLG_CX) / 2,
-        win_h.saturating_sub(GOTO_DLG_CY) / 2,
-    );
-    let frame_face_count = |session: &wie_runtime::RuntimeSession| -> u32 {
-        let Some(frame) = session.take_frame(main) else {
-            return 0;
-        };
-        let mut n = 0_u32;
-        for py in dlg_y..(dlg_y + GOTO_DLG_CY) {
-            for px in dlg_x..(dlg_x + GOTO_DLG_CX) {
-                let idx = py as usize * frame.stride as usize + px as usize;
-                if frame
-                    .pixels
-                    .get(idx)
-                    .is_some_and(|&p| p & 0x00FF_FFFF == 0x00F0_F0F0)
-                {
-                    n = n.saturating_add(1);
-                }
-            }
-        }
-        n
+    // The dialog's face, in the dialog's own frame: none once it is closed.
+    let dialog = dialog_hwnd;
+    let frame_face_count = |session: &wie_runtime::RuntimeSession| -> usize {
+        session.take_frame(dialog).map_or(0, |frame| {
+            let face = |&&p: &&u32| p & 0x00FF_FFFF == 0x00F0_F0F0;
+            frame.pixels.iter().filter(face).count()
+        })
     };
     let face_open = frame_face_count(&session);
     assert!(
         face_open > 1000,
-        "the Go To dialog face must be composited in the owner frame (got {face_open})"
+        "the Go To dialog must paint its face (got {face_open})"
     );
 
     // ONE real mouse click on the Cancel button: resolve it through the live
@@ -423,7 +395,7 @@ fn goto_cancel_click_closes_dialog_on_first_click() {
         let mut found = None;
         'scan: for y in 0..1000_i32 {
             for x in 0..1000_i32 {
-                if let Some((h, _, _)) = handle.window_at(x, y)
+                if let Some((h, _, _)) = handle.window_at_in(dialog_hwnd, x, y)
                     && h == cancel_hwnd
                 {
                     found = Some((x, y));
@@ -434,7 +406,7 @@ fn goto_cancel_click_closes_dialog_on_first_click() {
         found.expect("hit-test must resolve the Cancel button")
     };
     let (target, rx, ry) = handle
-        .window_at(click_x, click_y)
+        .window_at_in(dialog_hwnd, click_x, click_y)
         .expect("window_at resolves the click");
     assert_eq!(
         target, cancel_hwnd,
@@ -445,7 +417,7 @@ fn goto_cancel_click_closes_dialog_on_first_click() {
     handle.post_message(target, WM_LBUTTONUP, 0, lparam);
 
     let mut closed_after_one_click = false;
-    let mut frame_face = u32::MAX;
+    let mut frame_face = usize::MAX;
     for _ in 0..150 {
         let summary = session
             .run_until_stop(1_000_000)
@@ -483,8 +455,8 @@ fn goto_cancel_click_closes_dialog_on_first_click() {
     );
     assert!(
         frame_face < 1000,
-        "the owner frame must drop the Go To dialog's face pixels after ONE \
-         Cancel click (stale-face bug): got {frame_face}"
+        "the Go To dialog's frame must go away after ONE Cancel click: \
+         got {frame_face}"
     );
 
     // Re-open the dialog (the state of a PREVIOUS dialog session must not
@@ -528,7 +500,7 @@ fn goto_cancel_click_closes_dialog_on_first_click() {
         let mut found = None;
         'scan: for y in 0..1000_i32 {
             for x in 0..1000_i32 {
-                if let Some((h, _, _)) = handle.window_at(x, y)
+                if let Some((h, _, _)) = handle.window_at_in(dialog_hwnd, x, y)
                     && h == cancel_hwnd
                 {
                     found = Some((x, y));
@@ -539,7 +511,7 @@ fn goto_cancel_click_closes_dialog_on_first_click() {
         found.expect("hit-test must resolve the second dialog's Cancel button")
     };
     let (target, rx, ry) = handle
-        .window_at(click_x, click_y)
+        .window_at_in(dialog_hwnd, click_x, click_y)
         .expect("window_at resolves the second click");
     assert_eq!(
         target, cancel_hwnd,

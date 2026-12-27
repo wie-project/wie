@@ -26,6 +26,8 @@ pub(crate) struct GuestStubConfig {
     pub is_dialog_message_a_va: u64,
     /// Fake-VA of `DispatchMessageA` (modal-dialog stub callee).
     pub dispatch_message_a_va: u64,
+    /// Fake-VA of `DestroyWindow` (modal-dialog stub callee).
+    pub destroy_window_va: u64,
     /// Guest VA of the `u32` dialog-result slot (`EndDialog` writes, the
     /// `DialogBoxParam` stub reads after `WM_QUIT`).
     pub dialog_result_va: u64,
@@ -68,6 +70,7 @@ impl GuestStubConfig {
         get_message_a_va: 0,
         is_dialog_message_a_va: 0,
         dispatch_message_a_va: 0,
+        destroy_window_va: 0,
         dialog_result_va: 0,
         clock_table_va: 0,
     };
@@ -100,6 +103,9 @@ impl GuestStubConfig {
             ),
             dispatch_message_a_va: wie_winapi::port::encode_export(
                 wie_winapi::port::WinApiId::User32Dispatchmessagea,
+            ),
+            destroy_window_va: wie_winapi::port::encode_export(
+                wie_winapi::port::WinApiId::User32Destroywindow,
             ),
             dialog_result_va: base + DIALOG_RESULT_OFFSET,
             clock_table_va: layout.clock_table.base,

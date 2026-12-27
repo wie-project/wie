@@ -6,7 +6,7 @@ use super::{
 };
 use crate::guest_layout::SystemTime;
 use crate::guest_memory::with_typed_write;
-use crate::kernel32::FIXED_SYSTEM_FILETIME;
+use crate::kernel32::time_zone::{self, shifted};
 
 /// Handles `KERNEL32.dll!FileTimeToLocalFileTime`.
 pub fn handle_file_time_to_local_file_time(
@@ -30,8 +30,9 @@ pub fn handle_file_time_to_local_file_time(
             .mem_read(input_file_time_va, &mut bytes)
             .context("failed to read input FILETIME")?;
 
+        let local = shifted(u64::from_le_bytes(bytes), time_zone::host().offset_now());
         engine
-            .mem_write(output_file_time_va, &bytes)
+            .mem_write(output_file_time_va, &local.to_le_bytes())
             .context("failed to write output FILETIME")?;
 
         ctx.last_error().set_process_last_error(0);
@@ -326,12 +327,12 @@ pub fn handle_local_file_time_to_file_time(
     if local == 0 || file == 0 {
         return ret_u64(engine, 0, "LocalFileTimeToFileTime");
     }
-    // Guest zone is UTC: `GetTimeZoneInformation` reports `Bias = 0` with no
-    // daylight dates, so the local↔UTC shift is the identity here by policy
-    // rather than by omission. A guest that asks for its zone gets the same
-    // answer this applies.
     let filetime = read_u64(engine, local)?;
-    write_guest_u64(engine, file, filetime)?;
+    write_guest_u64(
+        engine,
+        file,
+        shifted(filetime, -time_zone::host().offset_now()),
+    )?;
     ret_bool_true(engine, "LocalFileTimeToFileTime")
 }
 pub fn handle_file_time_to_dos_date_time(
@@ -344,11 +345,11 @@ pub fn handle_file_time_to_dos_date_time(
     if filetime_va == 0 {
         return ret_u64(engine, 0, "FileTimeToDosDateTime");
     }
-    // Fixed DOS date/time: 2026-07-19 12:00:00 → rough encoding.
-    // DOS date: day + (month<<5) + ((year-1980)<<9)
-    // 2026-07-19 → DOS date word; noon → DOS time word.
-    let dos_date: u16 = 0x5c_f3; // precomputed: day|month<<5|(year-1980)<<9
-    let dos_time: u16 = 0x60_00; // hour 12 << 11
+    let Some((dos_date, dos_time)) = dos_date_time(read_u64(engine, filetime_va)?) else {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    };
     if date_va != 0 {
         write_guest_u16(engine, date_va, dos_date)?;
     }
@@ -361,18 +362,61 @@ pub fn handle_dos_date_time_to_file_time(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _date = engine.read_rcx()?;
-    let _time = engine.read_rdx()?;
+    let date = u16::try_from(engine.read_rcx()? & 0xffff)?;
+    let time = u16::try_from(engine.read_rdx()? & 0xffff)?;
     let filetime_va = engine.read_r8()?;
     if filetime_va == 0 {
         return ret_u64(engine, 0, "DosDateTimeToFileTime");
     }
-    write_guest_u64(engine, filetime_va, FIXED_SYSTEM_FILETIME)?;
+    let Some(filetime) = filetime_of_dos(date, time) else {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    };
+    write_guest_u64(engine, filetime_va, filetime)?;
     ret_bool_true(engine, "DosDateTimeToFileTime")
+}
+
+/// The DOS date (`year - 1980 << 9 | month << 5 | day`) and time (`hour << 11 |
+/// minute << 5 | second / 2`) of a `FILETIME`. `None` outside 1980-2107.
+fn dos_date_time(filetime: u64) -> Option<(u16, u16)> {
+    let [year, month, _, day, hour, minute, second, _] =
+        crate::kernel32::misc::filetime_to_system_time(filetime)?;
+    let year = year.checked_sub(1980).filter(|year| *year < 128)?;
+    Some((
+        year << 9 | month << 5 | day,
+        hour << 11 | minute << 5 | second / 2,
+    ))
+}
+
+fn filetime_of_dos(date: u16, time: u16) -> Option<u64> {
+    crate::kernel32::misc::system_time_to_filetime([
+        1980 + (date >> 9),
+        date >> 5 & 0xf,
+        0,
+        date & 0x1f,
+        time >> 11,
+        time >> 5 & 0x3f,
+        (time & 0x1f) * 2,
+        0,
+    ])
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dos_dates_go_both_ways() {
+        // 2024-01-01T00:00:00Z.
+        let words = super::dos_date_time(FIXED_FILETIME);
+        assert_eq!(words, Some((44 << 9 | 1 << 5 | 1, 0)));
+        assert_eq!(
+            super::filetime_of_dos(44 << 9 | 1 << 5 | 1, 0),
+            Some(FIXED_FILETIME)
+        );
+        assert_eq!(super::dos_date_time(0), None, "1601");
+        assert_eq!(super::filetime_of_dos(0, 0), None, "month 0");
+    }
+
     use super::write_file_time_as_system_time;
     use crate::test_support::test_engine_pages_only;
     use wie_cpu::{CpuEngine, IcedCpu};

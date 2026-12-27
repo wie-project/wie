@@ -16,9 +16,8 @@
 //!   bundle to write to.
 //!
 //! `wie-pe` does the resource reading and DIB decoding. A PNG-compressed icon
-//! payload arrives still compressed and [`decode_png`] expands it here, in the
-//! one crate that already depends on a PNG decoder (the `png` crate, via
-//! `muda`) — so the shared PE crate stays free of an inflate implementation.
+//! payload arrives still compressed and `wie_runtime::host::decode_png` expands
+//! it, so the shared PE crate stays free of an inflate implementation.
 
 use std::path::Path;
 
@@ -52,7 +51,7 @@ impl GuiIdentity {
         let icon = match identity.icon {
             Some(IconData::Rgba(image)) => Some(image),
             Some(IconData::Png(bytes)) => {
-                let decoded = decode_png(&bytes);
+                let decoded = wie_runtime::host::decode_png(&bytes);
                 if decoded.is_none() {
                     tracing::warn!(
                         target: "wiegui",
@@ -254,7 +253,7 @@ fn icon_geometry(image: &NSImage) -> Option<(f64, f64, isize, isize)> {
 /// Windows icons stop at.
 pub(crate) fn icns(image: &RgbaImage) -> Option<Vec<u8>> {
     const SIDE: u32 = 256;
-    let image = super::cursor::resized(image, SIDE, SIDE);
+    let image = wie_runtime::host::resized(image, SIDE, SIDE);
     let mut png = Vec::new();
     let mut encoder = png::Encoder::new(&mut png, SIDE, SIDE);
     encoder.set_color(png::ColorType::Rgba);
@@ -272,61 +271,6 @@ pub(crate) fn icns(image: &RgbaImage) -> Option<Vec<u8>> {
     Some(file)
 }
 
-/// Decode a PNG stream to non-premultiplied RGBA8.
-///
-/// `EXPAND` turns palette and sub-byte grayscale images into plain RGB(A)
-/// samples, `STRIP_16` narrows 16-bit samples to 8, and the remaining colour
-/// types are widened here — so the caller always gets the one layout AppKit's
-/// `NSBitmapImageRep` is told to expect.
-#[must_use]
-pub(crate) fn decode_png(bytes: &[u8]) -> Option<RgbaImage> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let mut buffer = vec![0_u8; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buffer).ok()?;
-    if info.bit_depth != png::BitDepth::Eight {
-        return None;
-    }
-    let data = buffer.get(..info.buffer_size())?;
-    let pixels = match info.color_type {
-        png::ColorType::Rgba => data.to_vec(),
-        png::ColorType::Rgb => rgb_to_rgba(data)?,
-        png::ColorType::Grayscale => gray_to_rgba(data, 1)?,
-        png::ColorType::GrayscaleAlpha => gray_to_rgba(data, 2)?,
-        // `EXPAND` removes the palette; an indexed output here means the
-        // transform did not run, so refuse rather than emit garbage.
-        png::ColorType::Indexed => return None,
-    };
-    Some(RgbaImage {
-        width: info.width,
-        height: info.height,
-        pixels,
-    })
-}
-
-/// Widen RGB8 to RGBA8 with an opaque alpha.
-fn rgb_to_rgba(data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(data.len() / 3 * 4);
-    let (pixels, _) = data.as_chunks::<3>();
-    for pixel in pixels {
-        let [red, green, blue] = *pixel;
-        out.extend_from_slice(&[red, green, blue, 0xFF]);
-    }
-    Some(out)
-}
-
-/// Widen grayscale (one or two channels) to RGBA8.
-fn gray_to_rgba(data: &[u8], channels: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(data.len() / channels * 4);
-    for pixel in data.chunks_exact(channels) {
-        let level = *pixel.first()?;
-        let alpha = if channels == 2 { *pixel.get(1)? } else { 0xFF };
-        out.extend_from_slice(&[level, level, level, alpha]);
-    }
-    Some(out)
-}
-
 /// The identity tests: the title rule, the PNG decode, and the real binaries.
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
@@ -340,20 +284,6 @@ mod tests {
             .join("../../real_exes")
             .join(name);
         path.is_file().then_some(path)
-    }
-
-    /// Encode RGBA8 pixels as a PNG (the format a 256 px RT_ICON entry uses).
-    fn encode_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut out, width, height);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().expect("png header");
-            writer.write_image_data(pixels).expect("png pixels");
-            writer.finish().expect("png finish");
-        }
-        out
     }
 
     #[test]
@@ -414,26 +344,6 @@ mod tests {
         // reads in full.
         let pixels = unsafe { std::slice::from_raw_parts(data, image.pixels.len()) };
         assert_eq!(pixels, image.pixels.as_slice());
-    }
-
-    #[test]
-    fn decode_png_expands_to_rgba8() {
-        let pixels = vec![
-            255, 0, 0, 255, // red
-            0, 255, 0, 128, // half-transparent green
-            0, 0, 255, 0, // fully transparent blue
-            10, 20, 30, 255, // arbitrary
-        ];
-        let png = encode_png(2, 2, &pixels);
-        let decoded = decode_png(&png).expect("decodes");
-        assert_eq!((decoded.width, decoded.height), (2, 2));
-        assert_eq!(decoded.pixels, pixels);
-        assert!(!decoded.is_uniform());
-        // A truncated stream decodes to None, never a panic.
-        for cut in 0..png.len() {
-            let _decoded = decode_png(&png[..cut]);
-        }
-        assert!(decode_png(&[]).is_none());
     }
 
     #[test]

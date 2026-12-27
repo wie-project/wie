@@ -307,6 +307,37 @@ pub(crate) fn host_move(
     .map(|request| request.map(Into::into))
 }
 
+/// `(x, y, width, height)` of a window at `rect` once it is maximized.
+fn maximized_geometry(
+    display: &crate::DisplayMetrics,
+    rect: crate::monitors::Rect,
+) -> (i32, i32, i32, i32) {
+    let (left, top, right, bottom) = display.nearest_monitor(rect).1.work;
+    (
+        left,
+        top,
+        right.saturating_sub(left),
+        bottom.saturating_sub(top),
+    )
+}
+
+/// A captioned window whose creation style has `WS_MAXIMIZE` starts maximized:
+/// the size its creator asked for is the one to restore to.
+pub(super) fn start_maximized(state: &mut WinApiState, window_handle: u64) {
+    use crate::user32::WS_CAPTION;
+    let rect = super::screen_rect(state, window_handle).unwrap_or_default();
+    let maximized = maximized_geometry(&state.display, rect);
+    if let Some(window) = find_window_mut(state, window_handle).filter(|window| {
+        window.parent_handle == crate::handles::Hwnd::NULL
+            && window.style & WS_MAXIMIZE != 0
+            && window.style & WS_CAPTION == WS_CAPTION
+    }) {
+        window.restore_rect = Some((window.x, window.y, window.width, window.height));
+        set_geometry(window, maximized);
+        state.window_state().touch_window_mirror();
+    }
+}
+
 fn set_geometry(window: &mut crate::WindowRecord, rect: (i32, i32, i32, i32)) {
     (window.x, window.y, window.width, window.height) = rect;
     window.client_rect = (0, 0, window.width, window.height);
@@ -319,13 +350,7 @@ fn set_geometry(window: &mut crate::WindowRecord, rect: (i32, i32, i32, i32)) {
 /// the guest a [`pos_changed`].
 pub(crate) fn apply_show_state(state: &mut WinApiState, window_handle: u64, command: u64) -> bool {
     let rect = super::screen_rect(state, window_handle).unwrap_or_default();
-    let (left, top, right, bottom) = state.display.nearest_monitor(rect).1.work;
-    let maximized = (
-        left,
-        top,
-        right.saturating_sub(left),
-        bottom.saturating_sub(top),
-    );
+    let maximized = maximized_geometry(&state.display, rect);
     let Some(window) = find_window_mut(state, window_handle)
         .filter(|window| window.parent_handle == crate::handles::Hwnd::NULL)
     else {
@@ -368,6 +393,13 @@ pub(crate) fn apply_show_state(state: &mut WinApiState, window_handle: u64, comm
         return false;
     }
     let window_state = state.window_state();
+    if show == HostShow::Maximized {
+        // The host places a window after it shows it, and an older move would
+        // undo this.
+        window_state
+            .host_geometry_requests
+            .retain(|(pending, _)| *pending != window_handle);
+    }
     if let Some(rect) = geometry {
         window_state.request_host_geometry(window_handle, rect);
     }

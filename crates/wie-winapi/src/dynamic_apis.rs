@@ -286,17 +286,12 @@ const NULL_GET_PROC_NAMES: &[&str] = &[
 ];
 
 /// Resolve a catalogued dynamic export to its dense fake VA.
+///
+/// `None` for an export without a dense id: a position in [`DYNAMIC_FAKE_APIS`]
+/// is not a soft slot, and `GetProcAddress` interns a real one for it.
 #[must_use]
 pub fn dynamic_fake_target_va(library: &str, name: &str) -> Option<u64> {
-    if let Some(id) = resolve_winapi_id(library, name) {
-        return Some(encode_export(id));
-    }
-    // Soft slot reserved for known dynamic names without a dense id yet.
-    DYNAMIC_FAKE_APIS
-        .iter()
-        .position(|e| e.library.eq_ignore_ascii_case(library) && e.name.eq_ignore_ascii_case(name))
-        .and_then(|idx| u16::try_from(idx).ok())
-        .map(encode_unresolved)
+    resolve_winapi_id(library, name).map(encode_export)
 }
 
 /// Resolves a `GetProcAddress` export name to a fake target VA.
@@ -447,6 +442,17 @@ mod tests {
                 Some(encode_unresolved(index)),
                 "{name} must resolve to its planted slot"
             );
+        }
+    }
+
+    /// `MonitorFromRect` once answered with the slot of `wglCreateContext`.
+    #[test]
+    fn a_dynamic_export_never_answers_with_the_slot_of_another() {
+        for entry in DYNAMIC_FAKE_APIS {
+            if let Some(va) = resolve_get_proc_address(entry.name) {
+                let id = resolve_winapi_id(entry.library, entry.name).expect("a dense id");
+                assert_eq!(decode(va), Some(FakeVa::Export(id)), "{}", entry.name);
+            }
         }
     }
 

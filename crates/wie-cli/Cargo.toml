@@ -112,12 +112,12 @@ rfd = { version = "0.17", default-features = false }
 # default-features off: app-kit 0.3 makes `default` = every AppKit feature (and
 # its optional framework deps), which would drag in CloudKit/CoreData/CoreImage
 # bindings this crate never names.
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSView", "NSWindow", "NSPrintInfo", "NSPrintPanel", "NSPageLayout", "NSImage", "NSImageRep", "NSImageView", "NSBox", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSBitmapImageRep", "NSPrintOperation", "NSGraphics", "NSAlert", "NSButton", "NSScreen", "NSApplication", "NSDockTile", "NSAppearance", "NSColor", "NSControl", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "objc2-quartz-core"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSView", "NSWindow", "NSPrintInfo", "NSPrintPanel", "NSPageLayout", "NSImage", "NSImageRep", "NSImageView", "NSBox", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSBitmapImageRep", "NSPrintOperation", "NSGraphics", "NSAlert", "NSButton", "NSScreen", "NSApplication", "NSDockTile", "NSAppearance", "NSColor", "NSControl", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "objc2-quartz-core", "objc2-core-graphics"] }
 # Core Animation for the IOSurface present path (`gui/present_layer.rs`): the
 # CALayer whose `contents` is the guest frame, plus CATransaction to publish it
 # without an implicit animation. Must be the same 0.3 line as objc2-app-kit
 # 0.3, or NSView::layer() would hand back a CALayer of the other type.
-objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CATransaction", "objc2-core-foundation"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics"] }
 # Safe IOSurface wrapper for `gui/present_layer.rs`: all GPU and IOSurface
 # FFI (`objc2-metal`, `objc2-io-surface`, `objc2-core-foundation`) lives
 # exclusively inside `safe-metal`.
@@ -150,9 +150,6 @@ block2 = "0.6"
 # it finishes — every AppKit panel and print operation here needs it. It moved
 # out of objc2-foundation into dispatch2 in the objc2 0.6 line.
 dispatch2 = "0.3"
-# PNG decode for the executable's own icon (gui/identity.rs): Windows icons
-# above 48 px ship a PNG-compressed RT_ICON entry, and wie-pe hands that payload
-# through undecoded so the shared PE crate needs no inflate implementation.
-# Already in Cargo.lock at this exact version — muda 0.19.3 (also macOS-only)
-# depends on it — so this edge adds no package and no new download.
+# Writes the Dock icon of an installed app as an `.icns` (gui/identity.rs).
+# Already in Cargo.lock at this exact version: muda 0.19.3 depends on it.
 png = "0.18"

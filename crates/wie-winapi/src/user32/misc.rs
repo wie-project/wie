@@ -684,8 +684,7 @@ pub fn handle_load_string_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 /// `r9` = `cchMax`. Copies the module string into the guest buffer (UTF-16 as
 /// stored in the resource for W; the ANSI/UTF-8 convention for A), truncates
 /// to `cchMax - 1` chars, NUL-terminates, and returns the number of characters
-/// copied excluding the NUL — 0 when the id is not found or the module is not
-/// the main EXE (loaded-DLL string tables are not parsed yet).
+/// copied excluding the NUL — 0 when the id is not found.
 fn handle_load_string_impl(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
@@ -701,14 +700,13 @@ fn handle_load_string_impl(
     // API contract: LoadString string ids are u16 (anything wider cannot
     // address a parsed block).
     let string_id = u16::try_from(string_id_raw & u64::from(u16::MAX)).unwrap_or(0);
+    let image_base = match instance_handle {
+        0 => ctx.environment.image_base,
+        module => module,
+    };
 
     // No room at all asks for a pointer to the text in the module itself.
     if wide && max_characters_raw & u64::from(u32::MAX) == 0 {
-        let image_base = if instance_handle == 0 {
-            ctx.environment.image_base
-        } else {
-            instance_handle
-        };
         let found = crate::kernel32::module::string_resource(
             engine,
             image_base,
@@ -720,12 +718,25 @@ fn handle_load_string_impl(
         return ctx.finish(u64::from(length));
     }
 
-    let text = resolve_string_text(
-        state,
-        ctx.environment.image_base,
-        instance_handle,
-        string_id,
-    );
+    let text = if image_base == ctx.environment.image_base {
+        resolve_string_text(state, string_id)
+    } else {
+        // A DLL's strings are read from its image.
+        let language = state.ui_language();
+        crate::kernel32::module::string_resource(engine, image_base, string_id, language)
+            .map(|(text_va, length)| {
+                let mut bytes = vec![0; usize::from(length).saturating_mul(2)];
+                engine.mem_read(text_va, &mut bytes).map(|()| bytes)
+            })
+            .transpose()
+            .context("failed to read a module's string")?
+            .map(|bytes| {
+                let (units, _) = bytes.as_chunks::<2>();
+                let units: Vec<u16> = units.iter().map(|&unit| u16::from_le_bytes(unit)).collect();
+                String::from_utf16_lossy(&units)
+            })
+            .unwrap_or_default()
+    };
 
     let return_value = if text.is_empty() {
         // Not found (or empty string): Windows returns 0 either way.
@@ -746,22 +757,13 @@ fn handle_load_string_impl(
     ctx.finish(return_value)
 }
 
-/// Look up a string-table entry by id for `hinst`.
+/// Look up a string-table entry of the main EXE by id.
 ///
-/// Only the main EXE module's table is parsed (mirrors the dialog/menu
-/// lifecycle); any other `hinst` resolves to not-found. Block names are
+/// Block names are
 /// 1-based in real rc.exe output, so the block id is `(id >> 4) + 1`. When a
 /// block exists in several locales the UI language picks the block (exact
 /// LANGID → neutral → en-US → first in directory order).
-fn resolve_string_text(
-    state: &WinApiState,
-    image_base: u64,
-    instance_handle: u64,
-    string_id: u16,
-) -> String {
-    if instance_handle != image_base {
-        return String::new();
-    }
+fn resolve_string_text(state: &WinApiState, string_id: u16) -> String {
     let block_id = (string_id >> 4).saturating_add(1);
     let slot = usize::from(string_id & 0xF);
     let ui_language = state.ui_language();

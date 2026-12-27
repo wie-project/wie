@@ -197,6 +197,22 @@ impl MessageQueue {
         Ok(())
     }
 
+    /// Put a `WM_QUIT` before everything else `tid` still has to read: a modal
+    /// loop ends right after the message that called `EndDialog`.
+    pub fn push_quit_first(&mut self, tid: u32, exit_code: u64) {
+        let quit = crate::QueuedWindowMessage {
+            window_handle: crate::handles::Hwnd::NULL,
+            message: crate::user32::WM_QUIT,
+            word_parameter: exit_code,
+            long_parameter: 0,
+            time: message_time(),
+            point_x: 0,
+            point_y: 0,
+        };
+        self.queues.queue_for(tid).insert(0, quit);
+        self.wake.send_to(tid);
+    }
+
     /// Host-side (winit thread) post with a cursor position.
     ///
     /// Routes to the queue of the thread that owns `window_handle`, falling

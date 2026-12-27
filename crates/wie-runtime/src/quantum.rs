@@ -544,6 +544,16 @@ pub(crate) fn dispatch_worker_policy(
                     },
                 ));
             }
+            let e = match e.downcast() {
+                Ok(WinApiControlSignal::PrintJobBridgeRequested { request }) => {
+                    let caller_tid = winapi_state.active_tid();
+                    return Ok(crate::session::pump::run_print_job_bridge(
+                        core, guard, caller_tid, request,
+                    ));
+                }
+                Ok(other) => other.into(),
+                Err(e) => e,
+            };
             tracing::warn!(
                 tid = format_args!("{:#x}", winapi_state.active_tid()),
                 library = %resolved.library,
@@ -1215,13 +1225,21 @@ impl<'a> QuantumCore<'a> {
                         &outcome.invalid_memory,
                         &soft_apis,
                     );
-                    // Route through guest SEH before terminating.
-                    match wie_winapi::port::dispatch_hardware_fault(
-                        self.engine,
-                        &mut guard,
-                        outcome.invalid_memory.exception_code,
-                        outcome.invalid_memory.address,
-                    ) {
+                    // Route through guest SEH before terminating. No handler
+                    // sees a fail-fast on Windows: one that asks to continue
+                    // would run into it again, for ever.
+                    let exception = outcome.invalid_memory.exception_code;
+                    let handled = if exception == wie_cpu::exception_code::STACK_BUFFER_OVERRUN {
+                        Err(anyhow::anyhow!("a fail-fast ends the process"))
+                    } else {
+                        wie_winapi::port::dispatch_hardware_fault(
+                            self.engine,
+                            &mut guard,
+                            exception,
+                            outcome.invalid_memory.address,
+                        )
+                    };
+                    match handled {
                         Ok(result) => {
                             // Handler found — guest continues at catch block.
                             tracing::trace!(

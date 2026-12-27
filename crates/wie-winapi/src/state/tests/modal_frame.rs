@@ -244,6 +244,91 @@ fn modal_frame_without_owner_skips_restore_and_invalidation() {
     assert_eq!(state.window_state().active_window_handle.as_u64(), 0);
 }
 
+/// `DialogBox` and `CreateDialog` both make a top-level window with an owner.
+/// The modal one keeps that owner disabled until `EndDialog`, which hides the
+/// dialog and ends its loop; the modeless one does neither.
+#[test]
+fn a_dialog_is_a_window_of_its_own_and_only_a_modal_one_holds_its_owner() {
+    use crate::user32::{WM_QUIT, WS_DISABLED, find_window};
+    const STUB: u64 = 0x5000;
+    const PROC: u64 = 0x7000_0001;
+    for modal in [true, false] {
+        let mut engine = test_engine();
+        let mut state = default_winapi_state();
+        state.window_state().dialog_loop_code = STUB..STUB + 0x100;
+        let owner = create_top_window(&mut state, "Owner", 0);
+        let disabled = |state: &mut WinApiState| {
+            find_window(state, owner).is_some_and(|w| w.style & WS_DISABLED != 0)
+        };
+
+        write_regs(&mut engine, 0, 5, owner, PROC, 0);
+        let caller = if modal { STUB } else { 0x1000 };
+        engine
+            .mem_write(STACK_TOP, &caller.to_le_bytes())
+            .expect("return address");
+        let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
+        user32::handle_create_dialog_param_w(&mut ctx).expect_err("WM_INITDIALOG");
+        let dialog = state.window_state().active_window_handle;
+        let record = find_window(&mut state, dialog.as_u64()).expect("dialog");
+        assert_eq!(record.parent_handle, Hwnd::NULL);
+        assert_eq!(
+            crate::user32::window::owner_of(&mut state, dialog.as_u64()),
+            owner
+        );
+        assert!(state.present().z_order.contains(&dialog));
+        assert_eq!(disabled(&mut state), modal);
+
+        write_regs(&mut engine, dialog.as_u64(), 7, 0, 0, 0);
+        let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
+        user32::handle_end_dialog(&mut ctx).expect("EndDialog");
+        assert!(!disabled(&mut state));
+        assert!(find_window(&mut state, dialog.as_u64()).is_some_and(|w| !w.visible));
+        let first = state
+            .lock_message_queue()
+            .queues
+            .messages(PRIMARY_THREAD_ID)
+            .first()
+            .map(|m| (m.message, m.word_parameter));
+        assert_eq!(first == Some((WM_QUIT, 7)), modal);
+    }
+}
+
+/// What `DefDlgProc` does with the messages a dialog leaves to it: the close
+/// button is a Cancel, and the control that had the focus gets it back.
+#[test]
+fn a_dialog_closes_with_cancel_and_remembers_its_focus() {
+    use crate::user32::dialog::default_message;
+    use crate::user32::{WM_CLOSE, WM_COMMAND};
+    const WM_ACTIVATE: u32 = 0x0006;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let owner = create_top_window(&mut state, "Owner", 0);
+    let dialog = create_top_window(&mut state, "Dialog", 0);
+    let control = create_child(&mut state, dialog, "Control");
+    let (frame, _) = ModalFrame::activate(&mut state, &mut engine, dialog, None, &[dialog])
+        .expect("activate succeeds");
+    let frames = &mut state.window_state().modal_frames;
+    frames.insert(Hwnd::from(dialog), frame);
+
+    default_message(&mut state, &mut engine, dialog, WM_CLOSE, 0).expect("close");
+    let posted = state
+        .lock_message_queue()
+        .queues
+        .messages(PRIMARY_THREAD_ID)
+        .last()
+        .map(|m| (m.message, m.word_parameter));
+    assert_eq!(posted, Some((WM_COMMAND, 2)));
+
+    state.window_state().focus_window_handle = Hwnd::from(control);
+    default_message(&mut state, &mut engine, dialog, WM_ACTIVATE, 0).expect("deactivate");
+    state.window_state().focus_window_handle = Hwnd::from(owner);
+    default_message(&mut state, &mut engine, dialog, WM_ACTIVATE, 1).expect("activate");
+    assert_eq!(
+        state.window_state().focus_window_handle,
+        Hwnd::from(control)
+    );
+}
+
 /// The native-bridge frame shape (no guest window — the active window IS the
 /// modal): depth up at the panel launch, down at the return, the active window
 /// restored (a no-op) and guest focus never touched.

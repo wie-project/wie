@@ -49,11 +49,8 @@ int main(void) {
     {
         char ansi[] = "abc";
         /* CharPrevExA(CodePage, lpStart, lpCurrentChar, dwFlags): previous
-         * char before ansi+1 within [ansi, ...) is ansi itself. The handler
-         * keys on the first two args (RCX/RDX), so arg1 keeps the string
-         * pointer — cast because mingw types it WORD (GCC 16 errors on the
-         * implicit pointer-to-integer conversion). */
-        char *p = CharPrevExA((WORD)(ULONG_PTR)ansi, ansi + 1, 0, 0);
+         * char before ansi+1 within [ansi, ...) is ansi itself. */
+        char *p = CharPrevExA(CP_ACP, ansi, ansi + 1, 0);
         if (p != ansi) {
             printf("  FAILED\n");
             return 3;

@@ -33,7 +33,9 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
     let handler: crate::soft_dispatch::SoftHandler = match name.to_ascii_lowercase().as_str() {
         "charlowera" => handle_char_lower_a,
 
-        "charnextexa" => handle_char_next_ex_a,
+        "charnexta" => |ctx| char_next(ctx, ArgReg::Rcx),
+
+        "charnextexa" => |ctx| char_next(ctx, ArgReg::Rdx),
 
         "ischaralphaw" => handle_is_char_alpha_w,
 
@@ -45,7 +47,9 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "charupperw" => handle_char_upper_w,
 
-        "charprevexa" => handle_char_prev_ex_a,
+        "charpreva" => |ctx| char_prev(ctx, ArgReg::Rcx, ArgReg::Rdx),
+
+        "charprevexa" => |ctx| char_prev(ctx, ArgReg::Rdx, ArgReg::R8),
 
         // DialogBoxParamW's IAT is normally rewritten to the in-guest
         // modal-loop stub (wie-runtime/guest_stubs), whose callee is the dense
@@ -218,31 +222,32 @@ fn case_byte(byte: u8, upper: bool) -> u8 {
     }
 }
 
-/// Handles `USER32.dll!CharPrevExA`.
+/// Handles `CharPrevA(lpszStart, lpszCurrent)` and `CharPrevExA(CodePage,
+/// lpStart, lpCurrentChar, dwFlags)`.
 ///
-/// Win64 ABI: `rcx` = `lpszStart`, `rdx` = `lpszCurrent`, `r8` = `dwFlags`.
 /// ANSI is one byte per character, so the previous character is one byte back,
-/// clamped to never step before the string start. The flags parameter only
-/// matters for DBCS lead-byte handling, which is out of scope.
-pub(crate) fn handle_char_prev_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+/// clamped to never step before the string start.
+fn char_prev(
+    ctx: &mut HandlerContext<'_>,
+    start: ArgReg,
+    current: ArgReg,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let start = read_arg(engine, ArgReg::Rcx, "CharPrevExA")?;
-    let current = read_arg(engine, ArgReg::Rdx, "CharPrevExA")?;
-    let _flags = read_arg(engine, ArgReg::R8, "CharPrevExA")?;
+    let start = read_arg(engine, start, "CharPrevA")?;
+    let current = read_arg(engine, current, "CharPrevA")?;
 
     let previous = if current > start { current - 1 } else { start };
     ctx.finish(previous)
 }
 
-/// Handles `USER32.dll!CharNextExA(WORD CodePage, LPCSTR lpCurrentChar, DWORD
-/// dwFlags)`: one byte on, as in [`handle_char_prev_ex_a`], but never past the
-/// NUL.
-pub(crate) fn handle_char_next_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let current = read_arg(ctx.engine, ArgReg::Rdx, "CharNextExA")?;
+/// Handles `CharNextA(lpsz)` and `CharNextExA(CodePage, lpCurrentChar,
+/// dwFlags)`: one byte on, as in [`char_prev`], but never past the NUL.
+fn char_next(ctx: &mut HandlerContext<'_>, current: ArgReg) -> Result<WinApiHandlerResult> {
+    let current = read_arg(ctx.engine, current, "CharNextA")?;
     let mut byte = [0_u8];
     ctx.engine
         .mem_read(current, &mut byte)
-        .context("failed to read CharNextExA character")?;
+        .context("failed to read CharNextA character")?;
     ctx.finish(current.wrapping_add(u64::from(byte != [0])))
 }
 

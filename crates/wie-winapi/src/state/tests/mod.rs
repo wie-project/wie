@@ -431,9 +431,6 @@ impl ControlUiSnapshot {
                     snapshot.items = items.clone();
                     snapshot.sel_index = *sel_index;
                 }
-                Some(ControlState::ComboBox { items, .. }) => {
-                    snapshot.items = items.clone();
-                }
                 Some(ControlState::StatusBar {
                     part_rights,
                     part_texts,
@@ -441,7 +438,7 @@ impl ControlUiSnapshot {
                     snapshot.part_rights = part_rights.clone();
                     snapshot.part_texts = part_texts.clone();
                 }
-                Some(ControlState::Static { .. }) | None => {}
+                Some(ControlState::ComboBox { .. } | ControlState::Static { .. }) | None => {}
             }
         }
         snapshot

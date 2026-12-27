@@ -250,6 +250,8 @@ pub(crate) const DLGC_DEFPUSHBUTTON: u64 = 0x0010;
 pub(crate) const DLGC_UNDEFPUSHBUTTON: u64 = 0x0020;
 /// Button style: the dialog default button (Enter activates it).
 pub(crate) const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
+/// The bits of a button's style that hold its type: a number, not flags.
+pub(crate) const BS_TYPEMASK: u32 = 0x0000_000F;
 /// Button state bit reported by `BM_GETSTATE`: the button is pressed.
 pub(crate) const BST_PUSHED: u64 = 0x0004;
 /// Button state bit reported by `BM_GETSTATE`: the button has keyboard focus.
@@ -315,6 +317,7 @@ pub mod dragdrop;
 pub mod draw;
 mod enum_caret;
 pub(crate) use enum_caret::continue_window_enumeration;
+pub(crate) mod icon_draw;
 pub mod icons;
 pub mod input;
 pub mod lang;
@@ -916,6 +919,9 @@ pub(crate) fn create_window_record(
         .queues
         .register_window_owner(handle, owner_tid);
 
+    if control_kind == Some(controls::ControlClassKind::ComboBox) {
+        controls::create_combo_parts(state, handle, class_unicode)?;
+    }
     Ok((handle, window_proc, class_unicode))
 }
 
@@ -1037,7 +1043,9 @@ pub(crate) const EXPORTS: &[&str] = &[
     "checkradiobutton",
     "charlowera",
     "charlowerw",
+    "charnexta",
     "charnextexa",
+    "charpreva",
     "charprevexa",
     "charupperbuffw",
     "charupperw",

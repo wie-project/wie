@@ -964,31 +964,20 @@ fn the_absent_device_classes_are_filtered_out_and_the_present_ones_are_not() {
 }
 
 /// `dinput8.dll` exports `DirectInput8Create` by ORDINAL 1 only, so a
-/// late-bound guest reaches it through `GetProcAddress`. That route must land
-/// on a real fake VA (not NULL, and not a "soft placeholder" the loader would
-/// report as an unsupported stub).
+/// late-bound guest reaches it through `GetProcAddress`, which interns a slot
+/// for it: no fixed address may stand in, and the dispatcher must know it.
 #[test]
 fn direct_input8_create_is_reachable_through_get_proc_address() {
-    let va = crate::dynamic_apis::dynamic_fake_target_va("dinput8.dll", "DirectInput8Create")
-        .expect("GetProcAddress must resolve DirectInput8Create");
-    assert_ne!(va, 0, "the resolved fake VA must not be NULL");
-    assert_eq!(
-        crate::dynamic_apis::dynamic_fake_target_va("dinput8.dll", "directinput8create"),
-        Some(va),
-        "GetProcAddress lookup is case-insensitive"
-    );
-    assert_eq!(
-        crate::dynamic_apis::dynamic_fake_target_va("DINPUT8.DLL", "DIRECTINPUT8CREATE"),
-        Some(va),
-        "the library name is matched case-insensitively too"
-    );
-    // And the name-only `GetProcAddress` entry point, which is what a guest
-    // that only has the module handle actually calls.
-    assert_eq!(
-        crate::resolve_get_proc_address("DirectInput8Create"),
-        Some(va),
-        "resolve_get_proc_address must reach the same fake VA"
-    );
+    assert_eq!(crate::resolve_get_proc_address("DirectInput8Create"), None);
+    for (library, name) in [
+        ("dinput8.dll", "DirectInput8Create"),
+        ("DINPUT8.DLL", "directinput8create"),
+    ] {
+        assert!(
+            crate::is_winapi_implemented(library, name),
+            "{library}!{name}"
+        );
+    }
 }
 
 /// The `DIDEVICEENUMCALLBACK` return contract: a guest returns

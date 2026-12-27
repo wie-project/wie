@@ -32,7 +32,7 @@ fn test_winmm_no_device_paths() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     write_regs(&mut engine, 0, 0, 0, 0, 0);
-    // One fake wave-out device, zero capture devices.
+    // One wave-out device, one microphone.
     assert_eq!(
         dispatch_named!(
             winmm::dispatch_winmm_extra,
@@ -49,7 +49,7 @@ fn test_winmm_no_device_paths() {
             &mut state,
             "waveInGetNumDevs"
         ),
-        0
+        1
     );
     // MIDI has no driver: every operation fails with MMSYSERR_NODRIVER (6).
     assert_eq!(
@@ -67,15 +67,6 @@ fn test_winmm_no_device_paths() {
             &mut engine,
             &mut state,
             "midiStreamOpen"
-        ),
-        6
-    );
-    assert_eq!(
-        dispatch_named!(
-            winmm::dispatch_winmm_extra,
-            &mut engine,
-            &mut state,
-            "waveInOpen"
         ),
         6
     );

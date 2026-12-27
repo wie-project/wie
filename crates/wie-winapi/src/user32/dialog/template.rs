@@ -1,10 +1,8 @@
 //! Dialog template sources: `hInstance`+id → `DialogTemplate`, and a guest
 //! `lpTemplate` pointer → `DialogTemplate`.
 //!
-//! Only numeric ids are addressable by `DialogBoxParam`; a name pointer
-//! (high 16 bits nonzero) references a string-table template the parser does
-//! not resolve. A missing id synthesizes a default dialog (per the design:
-//! fallback only).
+//! A template is named by a number or by a string. A missing one synthesizes a
+//! default dialog (per the design: fallback only).
 //!
 //! The indirect pair (`CreateDialogIndirectParamA/W`) skips resource
 //! resolution entirely: `lpTemplate` points at the bytes themselves — Wine's
@@ -46,6 +44,24 @@ pub(crate) fn parse_guest_template(
     Ok(wie_pe::resources::parse_dialog_template(0, 0, &bytes))
 }
 
+/// The template a string names in the module `instance_handle`, or `None`.
+pub(crate) fn named_template(
+    ctx: &mut crate::HandlerContext<'_>,
+    instance_handle: u64,
+    name: u64,
+    unicode: bool,
+) -> Result<Option<DialogTemplate>> {
+    const RT_DIALOG: u16 = 5;
+    let found = crate::kernel32::module::module_resource(
+        ctx.engine,
+        ctx.state,
+        ctx.environment,
+        (instance_handle, name, unicode),
+        RT_DIALOG,
+    )?;
+    Ok(found.and_then(|(bytes, lang)| wie_pe::resources::parse_dialog_template(0, lang, &bytes)))
+}
+
 /// Resolve the `hInstance`+id dialog template, synthesizing a default dialog
 /// (per the design: fallback only) when the id is missing or not addressable.
 pub(crate) fn resolve_template(
@@ -54,9 +70,7 @@ pub(crate) fn resolve_template(
     instance_handle: u64,
     template_value: u64,
 ) -> DialogTemplate {
-    // Only numeric ids are addressable by DialogBoxParam. A name pointer
-    // (high 16 bits nonzero) references a string-table template the parser
-    // does not resolve.
+    // A name pointer has its high bits set, see `named_template`.
     let template_id =
         (template_value >> 16 == 0).then(|| u16::try_from(template_value & 0xFFFF).unwrap_or(0));
 

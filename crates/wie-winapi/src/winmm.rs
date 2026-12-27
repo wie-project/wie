@@ -9,6 +9,8 @@ use crate::{HandlerContext, WinApiHandlerResult};
 pub(crate) mod mci;
 /// The `mmio*` RIFF file I/O the MCI codecs read their media through.
 pub(crate) mod mmio;
+/// `waveIn*`: recording.
+mod wave_in;
 
 /// `timeSetEvent` handles start here and count up — never 0, the documented
 /// failure value.
@@ -88,9 +90,21 @@ pub struct DueTimer {
     pub kind: DueTimerKind,
     /// The `WAVEHDR` that finished playing (0 for a timer).
     pub header_va: u64,
+    /// The guest got that header back already, and may have freed it.
+    pub returned: bool,
 }
 
 impl DueTimer {
+    /// The message a wave device reports this completion with.
+    #[must_use]
+    pub const fn wave_message(&self) -> u32 {
+        if self.handle == wave_in::WAVE_IN_HANDLE {
+            WIM_DATA
+        } else {
+            WOM_DONE
+        }
+    }
+
     /// A plain `timeSetEvent` due timer.
     #[must_use]
     pub fn time_event(handle: u64, callback_va: u64, user_data: u64) -> Self {
@@ -100,6 +114,7 @@ impl DueTimer {
             user_data,
             kind: DueTimerKind::TimeEvent,
             header_va: 0,
+            returned: false,
         }
     }
 }
@@ -131,6 +146,8 @@ pub struct WinmmState {
     /// Command-table handles handed out by `mciLoadCommandResource` — see
     /// [`mci`].
     mci_resource_tables: Vec<u64>,
+    /// What the wave-in device records from, while it runs on a host device.
+    microphone: Option<crate::audio_out::Microphone>,
     /// Next `mciLoadCommandResource` handle (0 = unseeded).
     next_mci_resource_table: u64,
     /// Per-device driver data (`mciSetDriverData` / `mciGetDriverData`).
@@ -151,7 +168,7 @@ pub struct WinmmState {
 /// `due_tick_ms` uses wrapping `u32` addition so the 49.7-day `GetTickCount`
 /// wrap is transparent (`wrapping_add` / `wrapping_sub` with the 0x8000_0000
 /// half-range test).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct WinmmTimerRecord {
     handle: u64,
     delay_ms: u32,
@@ -162,6 +179,10 @@ struct WinmmTimerRecord {
     kind: DueTimerKind,
     /// The `WAVEHDR` that finishes playing then (0 for a timer).
     header_va: u64,
+    /// The length of its buffer.
+    frames: u64,
+    /// The guest got that header back already, and may have freed it.
+    returned: bool,
 }
 
 impl WinmmState {
@@ -175,45 +196,15 @@ impl WinmmState {
     pub fn pop_due_timers(&mut self, now_tick: u32) -> Vec<DueTimer> {
         let mut due_timers = Vec::new();
         let mut index = 0;
-        while index < self.timers.len() {
-            let is_due = {
-                let stored_timer = match self.timers.get(index) {
-                    Some(r) => r,
-                    None => break,
-                };
-                is_due_tick(now_tick, stored_timer.due_tick_ms) && !self.is_held(stored_timer)
-            };
-            if is_due {
-                let periodic = self.timers.get(index).is_some_and(|r| r.periodic);
-                let delay = self.timers.get(index).map_or(0, |r| r.delay_ms);
-                let handle = self.timers.get(index).map_or(0, |r| r.handle);
-                let callback_va = self.timers.get(index).map_or(0, |r| r.callback_va);
-                let user_data = self.timers.get(index).map_or(0, |r| r.user_data);
-                let kind = self
-                    .timers
-                    .get(index)
-                    .map_or(DueTimerKind::TimeEvent, |r| r.kind);
-                let header_va = self.timers.get(index).map_or(0, |r| r.header_va);
-                due_timers.push(DueTimer {
-                    handle,
-                    callback_va,
-                    user_data,
-                    kind,
-                    header_va,
-                });
-                if periodic {
-                    if let Some(stored_timer) = self.timers.get_mut(index) {
-                        stored_timer.due_tick_ms = stored_timer.due_tick_ms.wrapping_add(delay);
-                    }
-                    index = index.saturating_add(1);
-                } else if index < self.timers.len() {
-                    self.timers.remove(index);
-                } else {
-                    break;
+        while let Some(stored_timer) = self.timers.get(index) {
+            if self.is_ready(stored_timer, now_tick) {
+                let periodic = stored_timer.periodic;
+                due_timers.extend(self.take_timer(index));
+                if !periodic {
+                    continue;
                 }
-            } else {
-                index = index.saturating_add(1);
             }
+            index = index.saturating_add(1);
         }
         due_timers
     }
@@ -224,46 +215,30 @@ impl WinmmState {
     /// pump's per-quantum dispatch uses this to honour the reentrancy rule
     /// (one callback per boundary).
     pub fn pop_next_due_timer(&mut self, now_tick: u32) -> Option<DueTimer> {
-        let mut due_index: Option<usize> = None;
-        for (idx, stored_timer) in self.timers.iter().enumerate() {
-            if is_due_tick(now_tick, stored_timer.due_tick_ms) && !self.is_held(stored_timer) {
-                due_index = Some(idx);
-                break;
-            }
-        }
-        let idx = due_index?;
-        let stored_timer = self.timers.get(idx)?.clone();
-        // Clone fields before mutation.
+        let index = self
+            .timers
+            .iter()
+            .position(|stored_timer| self.is_ready(stored_timer, now_tick))?;
+        self.take_timer(index)
+    }
+
+    /// The timer at `index`, now due: armed again if it is periodic, else gone.
+    fn take_timer(&mut self, index: usize) -> Option<DueTimer> {
+        let stored_timer = self.timers.get_mut(index)?;
         let due_timer = DueTimer {
             handle: stored_timer.handle,
             callback_va: stored_timer.callback_va,
             user_data: stored_timer.user_data,
             kind: stored_timer.kind,
             header_va: stored_timer.header_va,
+            returned: stored_timer.returned,
         };
         if stored_timer.periodic {
-            if let Some(slot) = self.timers.get_mut(idx) {
-                slot.due_tick_ms = slot.due_tick_ms.wrapping_add(stored_timer.delay_ms);
-            }
-        } else if idx < self.timers.len() {
-            self.timers.remove(idx);
+            stored_timer.due_tick_ms = stored_timer.due_tick_ms.wrapping_add(stored_timer.delay_ms);
+        } else {
+            self.timers.remove(index);
         }
         Some(due_timer)
-    }
-}
-
-impl Clone for WinmmTimerRecord {
-    fn clone(&self) -> Self {
-        Self {
-            handle: self.handle,
-            delay_ms: self.delay_ms,
-            callback_va: self.callback_va,
-            user_data: self.user_data,
-            due_tick_ms: self.due_tick_ms,
-            periodic: self.periodic,
-            kind: self.kind,
-            header_va: self.header_va,
-        }
     }
 }
 
@@ -276,7 +251,9 @@ fn is_due_tick(now: u32, due: u32) -> bool {
 }
 
 /// `WOM_DONE` — "the wave-out buffer returned to the guest".
-pub const WOM_DONE: u32 = 0x3BD;
+const WOM_DONE: u32 = 0x3BD;
+/// `WIM_DATA`: a wave-in buffer is full.
+const WIM_DATA: u32 = 0x3C0;
 /// `WHDR_DONE` — the WAVEHDR flag marking a buffer as played out.
 pub const WHDR_DONE: u32 = 0x0000_0001;
 /// `WHDR_INQUEUE` — the WAVEHDR flag while the buffer is queued for playback.
@@ -419,10 +396,40 @@ impl WinmmState {
     /// Whether `timer` stands for a buffer of a paused device.
     fn is_held(&self, timer: &WinmmTimerRecord) -> bool {
         timer.kind == DueTimerKind::WaveOutDone
+            && !timer.returned
             && self
                 .wave_outs
                 .iter()
                 .any(|r| r.handle == timer.handle && r.paused_tick.is_some())
+    }
+
+    /// Whether `timer` is due. The microphone's own pace says when a buffer it
+    /// fills is: it is not quite that of the clock.
+    fn is_ready(&self, timer: &WinmmTimerRecord, now_tick: u32) -> bool {
+        match self.ms_to_record(timer) {
+            Some(ms) => ms == 0,
+            None => is_due_tick(now_tick, timer.due_tick_ms) && !self.is_held(timer),
+        }
+    }
+
+    /// How long the microphone still needs for the buffer of `timer`, `None`
+    /// when `timer` waits for the clock.
+    fn ms_to_record(&self, timer: &WinmmTimerRecord) -> Option<u32> {
+        let microphone = self.microphone.as_ref()?;
+        if timer.handle != wave_in::WAVE_IN_HANDLE
+            || timer.kind != DueTimerKind::WaveOutDone
+            || timer.returned
+        {
+            return None;
+        }
+        // The buffers before this one take their share first.
+        let needed = self
+            .timers
+            .iter()
+            .filter(|r| r.handle == timer.handle && r.kind == timer.kind && !r.returned)
+            .take_while(|r| r.header_va != timer.header_va)
+            .fold(timer.frames, |sum, r| sum.saturating_add(r.frames));
+        Some(microphone.ms_until(needed))
     }
 
     /// Queue the buffer of `header_va`, `frames` long, behind those that `handle`
@@ -456,6 +463,8 @@ impl WinmmState {
             periodic: false,
             kind: DueTimerKind::WaveOutDone,
             header_va,
+            frames,
+            returned: false,
         };
         self.timers.push(entry);
     }
@@ -494,7 +503,9 @@ impl WinmmState {
             .filter(|r| r.kind == DueTimerKind::WaveOutDone && r.handle == handle)
         {
             timer.due_tick_ms = now_tick;
-            headers.push(std::mem::take(&mut timer.header_va));
+            if !std::mem::replace(&mut timer.returned, true) {
+                headers.push(timer.header_va);
+            }
         }
         if let Some(record) = self.wave_outs.iter_mut().find(|r| r.handle == handle) {
             record.frames_written = 0;
@@ -505,11 +516,22 @@ impl WinmmState {
         headers
     }
 
+    /// Give up the buffer `handle` is busy with; its completion is due now.
+    fn return_first_buffer(&mut self, handle: u64, now_tick: u32) -> Option<u64> {
+        let timer = self
+            .timers
+            .iter_mut()
+            .find(|r| r.kind == DueTimerKind::WaveOutDone && r.handle == handle && !r.returned)?;
+        timer.due_tick_ms = now_tick;
+        timer.returned = true;
+        Some(timer.header_va)
+    }
+
     /// Whether `handle` still has a buffer of the guest's.
     fn is_wave_out_busy(&self, handle: u64) -> bool {
         self.timers
             .iter()
-            .any(|r| r.kind == DueTimerKind::WaveOutDone && r.handle == handle && r.header_va != 0)
+            .any(|r| r.kind == DueTimerKind::WaveOutDone && r.handle == handle && !r.returned)
     }
 
     /// Forget `handle` and what it had queued.
@@ -532,7 +554,10 @@ impl WinmmState {
         self.timers
             .iter()
             .filter(|r| !self.is_held(r))
-            .map(|r| r.due_tick_ms.wrapping_sub(now_tick))
+            .map(|r| {
+                self.ms_to_record(r)
+                    .unwrap_or_else(|| r.due_tick_ms.wrapping_sub(now_tick))
+            })
             .filter(|delta| *delta < 0x8000_0000)
             .min()
     }
@@ -540,9 +565,7 @@ impl WinmmState {
     /// Whether any timer/WOM_DONE entry is due right now.
     #[must_use]
     pub fn peek_due(&self, now_tick: u32) -> bool {
-        self.timers
-            .iter()
-            .any(|r| is_due_tick(now_tick, r.due_tick_ms) && !self.is_held(r))
+        self.timers.iter().any(|r| self.is_ready(r, now_tick))
     }
 
     /// Append submitted PCM to the playback sink (bounded — see
@@ -623,14 +646,14 @@ crate::soft_dispatch::soft_exports! {
     ("midistreamproperty", handle_midi_no_driver),
     ("midistreamrestart", handle_midi_no_driver),
     ("midistreamstop", handle_midi_no_driver),
-    ("mixerclose", handle_wave_in_no_driver),
-    ("mixergetcontroldetailsw", handle_wave_in_no_driver),
-    ("mixergetdevcapsw", handle_wave_in_no_driver),
-    ("mixergetid", handle_wave_in_no_driver),
-    ("mixergetlinecontrolsw", handle_wave_in_no_driver),
-    ("mixergetlineinfow", handle_wave_in_no_driver),
-    ("mixeropen", handle_wave_in_no_driver),
-    ("mixersetcontroldetails", handle_wave_in_no_driver),
+    ("mixerclose", handle_mixer_no_driver),
+    ("mixergetcontroldetailsw", handle_mixer_no_driver),
+    ("mixergetdevcapsw", handle_mixer_no_driver),
+    ("mixergetid", handle_mixer_no_driver),
+    ("mixergetlinecontrolsw", handle_mixer_no_driver),
+    ("mixergetlineinfow", handle_mixer_no_driver),
+    ("mixeropen", handle_mixer_no_driver),
+    ("mixersetcontroldetails", handle_mixer_no_driver),
     ("mmioascend", mmio::handle_mmio_ascend),
     ("mmioclose", mmio::handle_mmio_close),
     ("mmiodescend", mmio::handle_mmio_descend),
@@ -644,17 +667,18 @@ crate::soft_dispatch::soft_exports! {
     ("timegetdevcaps", handle_time_get_dev_caps),
     ("timekillevent", handle_time_kill_event),
     ("timesetevent", handle_time_set_event),
-    ("waveinaddbuffer", handle_wave_in_no_driver),
-    ("waveinclose", handle_wave_in_no_driver),
-    ("waveingetdevcapsw", handle_wave_in_no_driver),
+    ("waveinaddbuffer", wave_in::handle_wave_in_add_buffer),
+    ("waveinclose", wave_in::handle_wave_in_close),
+    ("waveingetdevcapsw", wave_in::handle_wave_in_get_dev_caps_w),
     ("waveingeterrortextw", handle_wave_out_get_error_text_w),
-    ("waveingetnumdevs", handle_wave_in_get_num_devs),
-    ("waveinmessage", handle_wave_in_no_driver),
-    ("waveinopen", handle_wave_in_no_driver),
-    ("waveinprepareheader", handle_wave_in_no_driver),
-    ("waveinreset", handle_wave_in_no_driver),
-    ("waveinstart", handle_wave_in_no_driver),
-    ("waveinunprepareheader", handle_wave_in_no_driver),
+    ("waveingetnumdevs", wave_in::handle_wave_in_get_num_devs),
+    ("waveinmessage", handle_wave_out_message),
+    ("waveinopen", wave_in::handle_wave_in_open),
+    ("waveinprepareheader", handle_wave_out_prepare_header),
+    ("waveinreset", wave_in::handle_wave_in_reset),
+    ("waveinstart", wave_in::handle_wave_in_start),
+    ("waveinstop", wave_in::handle_wave_in_stop),
+    ("waveinunprepareheader", handle_wave_out_unprepare_header),
     ("waveoutclose", handle_wave_out_close),
     ("waveoutgetdevcapsw", handle_wave_out_get_dev_caps_w),
     ("waveoutgeterrortextw", handle_wave_out_get_error_text_w),
@@ -735,6 +759,8 @@ pub fn handle_time_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         periodic,
         kind: DueTimerKind::TimeEvent,
         header_va: 0,
+        frames: 0,
+        returned: false,
     });
     wake_the_primary(state);
 
@@ -781,6 +807,12 @@ pub fn handle_time_kill_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 /// DWORD fdwOpen)`. Writes the fake [`WAVE_OUT_HANDLE`] to `*phwo`; returns
 /// `MMSYSERR_NOERROR`, or `MMSYSERR_INVALPARAM` for a NULL `phwo`.
 pub fn handle_wave_out_open(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    open_wave(ctx, WAVE_OUT_HANDLE)
+}
+
+/// Open the wave device `handle`, in either direction: both take the same
+/// arguments.
+fn open_wave(ctx: &mut HandlerContext<'_>, handle: u64) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let phwo = engine
@@ -824,14 +856,14 @@ pub fn handle_wave_out_open(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         return ctx.finish(MMSYSERR_NOERROR);
     }
     state.winmm().register_wave_out(
-        WAVE_OUT_HANDLE,
+        handle,
         format,
         callback,
         dw_instance,
         fdw_open & CALLBACK_TYPEMASK,
     );
 
-    write_guest_u64(engine, phwo, WAVE_OUT_HANDLE).context("failed to write wave-out handle")?;
+    write_guest_u64(engine, phwo, handle).context("failed to write the wave device's handle")?;
 
     ctx.finish(MMSYSERR_NOERROR)
 }
@@ -890,13 +922,31 @@ fn update_wave_header(
 }
 
 /// Hand the buffer of `header_va` back to the guest: it was played.
-pub fn finish_wave_header(engine: &mut dyn wie_cpu::CpuEngine, header_va: u64) {
+fn finish_wave_header(engine: &mut dyn wie_cpu::CpuEngine, header_va: u64) {
     // A guest that freed the header without waiting for it gets no answer.
     if header_va != 0
         && let Err(error) = update_wave_header(engine, header_va, WHDR_DONE, WHDR_INQUEUE)
     {
         tracing::debug!(%error, header_va, "waveOut: finished buffer is gone");
     }
+}
+
+/// Hand back the buffer of a due [`DueTimerKind::WaveOutDone`], recorded into if
+/// its device is the microphone.
+pub fn finish_wave_buffer(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    winmm: &mut WinmmState,
+    due: &DueTimer,
+) {
+    if due.returned {
+        return;
+    }
+    if due.handle == wave_in::WAVE_IN_HANDLE
+        && let Err(error) = wave_in::fill(engine, winmm, due.header_va)
+    {
+        tracing::debug!(%error, header_va = due.header_va, "waveIn: buffer is gone");
+    }
+    finish_wave_header(engine, due.header_va);
 }
 
 /// The clock the timers and the wave-out devices run on.
@@ -1114,9 +1164,9 @@ fn no_driver(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(MMSYSERR_NODRIVER)
 }
 
-/// Handles the `WINMM.dll!waveIn*` family — no capture device driver, so
+/// Handles the `WINMM.dll!mixer*` family — no mixer driver, so
 /// every operation fails with `MMSYSERR_NODRIVER`.
-pub fn handle_wave_in_no_driver(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub fn handle_mixer_no_driver(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     no_driver(ctx)
 }
 
@@ -1324,11 +1374,6 @@ pub fn handle_wave_out_reset(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     state.audio().sink().clear(crate::audio_out::Stream::Winmm);
     wake_the_primary(state);
     ctx.finish(MMSYSERR_NOERROR)
-}
-
-/// Handles `WINMM.dll!waveInGetNumDevs` — no capture devices.
-pub fn handle_wave_in_get_num_devs(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    ctx.finish(0)
 }
 
 /// Handles `WINMM.dll!timeBeginPeriod` / `timeEndPeriod`.

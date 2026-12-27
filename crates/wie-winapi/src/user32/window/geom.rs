@@ -1204,6 +1204,37 @@ mod tests {
         assert_eq!(hidden.word_parameter, 0);
     }
 
+    /// Godot creates its editor with `WS_MAXIMIZE`, reads the size at once and
+    /// asks for `SW_SHOWMAXIMIZED` later.
+    #[test]
+    fn a_window_created_with_the_maximized_style_starts_maximized() {
+        use super::super::pos::{WS_MAXIMIZE, start_maximized};
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let hwnd = create_window_via_handler(&mut engine, &mut state, 0);
+        let geometry = |state: &WinApiState| {
+            let window = record(state, hwnd);
+            (window.x, window.y, window.width, window.height)
+        };
+        let asked = geometry(&state);
+        start_maximized(&mut state, hwnd);
+        assert_eq!(geometry(&state), asked, "the style does not ask for it");
+
+        find_window_mut(&mut state, hwnd).expect("window").style |=
+            WS_MAXIMIZE | crate::user32::WS_CAPTION;
+        start_maximized(&mut state, hwnd);
+        let (left, top, right, bottom) = state.display.nearest_monitor((0, 0, 1, 1)).1.work;
+        assert_eq!(geometry(&state), (left, top, right - left, bottom - top));
+
+        let _ = super::super::mgr::show_window(&mut state, &mut engine, hwnd, 9, 1).expect("show");
+        assert_eq!(geometry(&state), asked, "SW_RESTORE goes back");
+
+        let _ = super::super::mgr::show_window(&mut state, &mut engine, hwnd, 3, 1).expect("show");
+        assert_eq!(geometry(&state), (left, top, right - left, bottom - top));
+        let pending = &state.window_state().host_geometry_requests;
+        assert!(pending.is_empty(), "the move it undoes is not sent");
+    }
+
     /// Without `WS_CHILD`, `hWndParent` names the owner: the window is a
     /// top-level one, and it goes away with its owner.
     #[test]

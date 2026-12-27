@@ -392,11 +392,18 @@ fn get_printer_driver_common(
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     }
+    let level = crate::kernel32::low_u32(ctx.engine.read_r8()?, "GetPrinterDriver")?;
+    let Some((size, name_at)) = driver_info_layout(level) else {
+        ctx.state.set_last_error(ERROR_INVALID_LEVEL);
+        return ctx.finish(0);
+    };
     let buf_ptr = ctx.engine.read_r9()?;
     let cb_buf = crate::kernel32::low_u32(arg(&mut *ctx.engine, 4)?, "GetPrinterDriver")?;
     let needed_ptr = arg(&mut *ctx.engine, 5)?;
     let name_bytes = encode_string(DEFAULT_DRIVER_NAME, wide);
-    let total = (8 + name_bytes.len()) as u32;
+    // The other strings (files, environment) are one shared empty string.
+    let empty = encode_string("", wide);
+    let total = (size + name_bytes.len() + empty.len()) as u32;
     if needed_ptr != 0 {
         write_u32(&mut *ctx.engine, needed_ptr, total)?;
     }
@@ -405,10 +412,29 @@ fn get_printer_driver_common(
         return ctx.finish(0);
     }
     let mut out = vec![0u8; total as usize];
-    out[0..8].copy_from_slice(&buf_ptr.saturating_add(8).to_le_bytes());
-    out[8..].copy_from_slice(&name_bytes);
+    let name_va = buf_ptr.saturating_add(size as u64);
+    let empty_va = name_va.saturating_add(name_bytes.len() as u64);
+    if level > 1 {
+        out[0..4].copy_from_slice(&3_u32.to_le_bytes()); // cVersion: a user-mode driver
+        for field in out[name_at..size].chunks_exact_mut(8) {
+            field.copy_from_slice(&empty_va.to_le_bytes());
+        }
+    }
+    out[name_at..name_at + 8].copy_from_slice(&name_va.to_le_bytes());
+    out[size..size + name_bytes.len()].copy_from_slice(&name_bytes);
     write_bytes(&mut *ctx.engine, buf_ptr, &out)?;
     ctx.finish(1)
+}
+
+/// The size of `DRIVER_INFO_<level>` and where its `pName` is. All that follows
+/// the name is string pointers.
+fn driver_info_layout(level: u32) -> Option<(usize, usize)> {
+    match level {
+        1 => Some((8, 0)),
+        2 => Some((48, 8)),
+        3 => Some((80, 8)),
+        _ => None,
+    }
 }
 
 fn handle_get_printer_driver_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

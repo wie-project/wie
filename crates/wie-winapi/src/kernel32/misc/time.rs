@@ -1,17 +1,25 @@
 use super::{
     Context, ERROR_INVALID_PARAMETER, HandlerContext, Result, TIME_ZONE_ID_INVALID,
-    TIME_ZONE_ID_UNKNOWN, WinApiHandlerResult, checked_address, write_guest_u16, write_guest_u32,
-    write_guest_u64,
+    TIME_ZONE_ID_UNKNOWN, WinApiHandlerResult, checked_address, write_guest_u32, write_guest_u64,
 };
-use crate::guest_memory::read_u16;
-use crate::guest_string::{read_utf16_lossy as read_guest_utf16_lossy, write_utf16_c_string};
+use crate::guest_memory::{read_u16, read_u32};
+use crate::guest_string::{
+    read_ansi_lossy, read_utf16_lossy as read_guest_utf16_lossy, write_ansi_c_string,
+    write_utf16_c_string,
+};
+use crate::kernel32::time_zone::{self, SystemTime, TimeZone};
 use crate::win64_args::arg;
 
 /// Handles `KERNEL32.dll!GetLocalTime`.
 pub fn handle_get_local_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    // The guest's time zone is UTC (`GetTimeZoneInformation`), so local time is
-    // the system time.
-    handle_get_system_time(ctx)
+    let now = time_zone::host().to_local(crate::kernel32::clock::system_time_filetime());
+    let system_time_va = ctx.engine.read_rcx()?;
+    if system_time_va != 0
+        && let Some(fields) = filetime_to_system_time(now)
+    {
+        write_system_time(ctx.engine, system_time_va, fields)?;
+    }
+    ctx.finish(0)
 }
 /// Convert a `FILETIME` (100-ns units since 1601-01-01 UTC) to the eight
 /// `WORD` fields of a `SYSTEMTIME` (`wYear`, `wMonth`, `wDayOfWeek`, `wDay`,
@@ -97,14 +105,7 @@ pub fn handle_get_system_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
         && let Some(fields) =
             filetime_to_system_time(crate::kernel32::clock::system_time_filetime())
     {
-        for (i, value) in fields.iter().enumerate() {
-            let offset = u64::try_from(i * 2).unwrap_or(0);
-            write_guest_u16(
-                engine,
-                checked_address(system_time_va, offset, "SYSTEMTIME"),
-                *value,
-            )?;
-        }
+        write_system_time(engine, system_time_va, fields)?;
     }
 
     ctx.finish(0)
@@ -129,7 +130,7 @@ pub fn handle_get_time_zone_information(
     }
 
     let return_value = if success {
-        TIME_ZONE_ID_UNKNOWN
+        time_zone_id()
     } else {
         TIME_ZONE_ID_INVALID
     };
@@ -137,59 +138,140 @@ pub fn handle_get_time_zone_information(
     ctx.finish(return_value)
 }
 
-/// Write a deterministic UTC-like `TIME_ZONE_INFORMATION` at `base`.
-///
-/// Long, `StandardName`/`DaylightName`, both transition `SYSTEMTIME`s and all
-/// three biases are zero: WIE has no host-zone mapping, and a zone with no bias
-/// and no daylight rule is the only answer that keeps `LocalTime ==
-/// SystemTime`, which is what the rest of the time surface reports.
+/// `TIME_ZONE_ID_UNKNOWN` for a zone without daylight time, else `STANDARD` or
+/// `DAYLIGHT`.
+fn time_zone_id() -> u64 {
+    match time_zone::host().is_daylight(crate::kernel32::clock::system_time_filetime()) {
+        None => TIME_ZONE_ID_UNKNOWN,
+        Some(false) => 1,
+        Some(true) => 2,
+    }
+}
+
+// TIME_ZONE_INFORMATION (timezoneapi.h).
+const BIAS: u64 = 0;
+const STANDARD_NAME: u64 = 4;
+const STANDARD_DATE: u64 = 68;
+const STANDARD_BIAS: u64 = 84;
+const DAYLIGHT_NAME: u64 = 88;
+const DAYLIGHT_DATE: u64 = 152;
+const DAYLIGHT_BIAS: u64 = 168;
+
+/// Write the zone of the Mac as the `TIME_ZONE_INFORMATION` at `base`.
 fn fill_time_zone_information(engine: &mut dyn wie_cpu::CpuEngine, base: u64) -> Result<()> {
-    // TIME_ZONE_INFORMATION:
-    // LONG       Bias;              offset 0
-    // WCHAR      StandardName[32];  offset 4
-    // SYSTEMTIME StandardDate;      offset 68
-    // LONG       StandardBias;      offset 84
-    // WCHAR      DaylightName[32];  offset 88
-    // SYSTEMTIME DaylightDate;      offset 152
-    // LONG       DaylightBias;      offset 168
+    let zone = time_zone::host();
+    let field = |offset| checked_address(base, offset, "TIME_ZONE_INFORMATION");
+    for (offset, bias) in [
+        (BIAS, zone.bias),
+        (STANDARD_BIAS, zone.standard_bias),
+        (DAYLIGHT_BIAS, zone.daylight_bias),
+    ] {
+        write_guest_u32(engine, field(offset), bias.cast_unsigned())?;
+    }
+    write_name::<32>(engine, field(STANDARD_NAME), &zone.standard_name)?;
+    write_name::<32>(engine, field(DAYLIGHT_NAME), &zone.daylight_name)?;
+    write_system_time(engine, field(STANDARD_DATE), zone.standard_date)?;
+    write_system_time(engine, field(DAYLIGHT_DATE), zone.daylight_date)
+}
 
-    let bias_address = checked_address(base, 0, "Bias");
-    let standard_name_address = checked_address(base, 4, "StandardName");
-    let standard_date_address = checked_address(base, 68, "StandardDate");
-    let standard_bias_address = checked_address(base, 84, "StandardBias");
-    let daylight_name_address = checked_address(base, 88, "DaylightName");
-    let daylight_date_address = checked_address(base, 152, "DaylightDate");
-    let daylight_bias_address = checked_address(base, 168, "DaylightBias");
+/// The rules of the `TIME_ZONE_INFORMATION` at `base`.
+fn read_time_zone(engine: &mut dyn wie_cpu::CpuEngine, base: u64) -> Result<TimeZone> {
+    let field = |offset| checked_address(base, offset, "TIME_ZONE_INFORMATION");
+    Ok(TimeZone {
+        bias: read_u32(engine, field(BIAS))?.cast_signed(),
+        standard_bias: read_u32(engine, field(STANDARD_BIAS))?.cast_signed(),
+        daylight_bias: read_u32(engine, field(DAYLIGHT_BIAS))?.cast_signed(),
+        standard_date: read_system_time_fields(engine, field(STANDARD_DATE))?,
+        daylight_date: read_system_time_fields(engine, field(DAYLIGHT_DATE))?,
+        ..TimeZone::default()
+    })
+}
 
-    let empty_name = [0_u8; 64];
-    let empty_system_time = [0_u8; 16];
+/// Fill a `WCHAR[N]`, keeping room for the NUL.
+fn write_name<const N: usize>(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    address: u64,
+    name: &str,
+) -> Result<()> {
+    let mut units = [0_u16; N];
+    for (unit, value) in units.iter_mut().take(N - 1).zip(name.encode_utf16()) {
+        *unit = value;
+    }
+    engine
+        .mem_write(address, &crate::guest_string::utf16_units_to_le(&units))
+        .context("failed to write a time zone name")
+}
 
-    write_guest_u32(engine, bias_address, 0)?;
+fn write_system_time(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    address: u64,
+    fields: SystemTime,
+) -> Result<()> {
     engine
-        .mem_write(standard_name_address, &empty_name)
-        .context("failed to write TIME_ZONE_INFORMATION StandardName")?;
-    engine
-        .mem_write(standard_date_address, &empty_system_time)
-        .context("failed to write TIME_ZONE_INFORMATION StandardDate")?;
-    write_guest_u32(engine, standard_bias_address, 0)?;
-    engine
-        .mem_write(daylight_name_address, &empty_name)
-        .context("failed to write TIME_ZONE_INFORMATION DaylightName")?;
-    engine
-        .mem_write(daylight_date_address, &empty_system_time)
-        .context("failed to write TIME_ZONE_INFORMATION DaylightDate")?;
-    write_guest_u32(engine, daylight_bias_address, 0)?;
-    Ok(())
+        .mem_write(address, &crate::guest_string::utf16_units_to_le(&fields))
+        .context("failed to write a SYSTEMTIME")
+}
+
+fn read_system_time_fields(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    address: u64,
+) -> Result<SystemTime> {
+    let mut fields = [0_u16; 8];
+    for (offset, field) in (0_u64..).step_by(2).zip(&mut fields) {
+        *field = read_u16(engine, checked_address(address, offset, "SYSTEMTIME"))?;
+    }
+    Ok(fields)
+}
+
+/// Handles `KERNEL32.dll!SystemTimeToTzSpecificLocalTime`.
+pub fn handle_system_time_to_tz_specific_local_time(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    convert_system_time(ctx, TimeZone::to_local)
+}
+
+/// Handles `KERNEL32.dll!TzSpecificLocalTimeToSystemTime`.
+pub fn handle_tz_specific_local_time_to_system_time(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    convert_system_time(ctx, TimeZone::to_utc)
+}
+
+/// Both take a `TIME_ZONE_INFORMATION *`, NULL for the current zone, and the
+/// `SYSTEMTIME`s to read and to write.
+fn convert_system_time(
+    ctx: &mut HandlerContext<'_>,
+    convert: fn(&TimeZone, u64) -> u64,
+) -> Result<WinApiHandlerResult> {
+    let zone_va = ctx.engine.read_rcx()?;
+    let input_va = ctx.engine.read_rdx()?;
+    let output_va = ctx.engine.read_r8()?;
+    let converted = if input_va == 0 || output_va == 0 {
+        None
+    } else {
+        let zone = if zone_va == 0 {
+            time_zone::host().clone()
+        } else {
+            read_time_zone(ctx.engine, zone_va)?
+        };
+        system_time_to_filetime(read_system_time_fields(ctx.engine, input_va)?)
+            .and_then(|time| filetime_to_system_time(convert(&zone, time)))
+    };
+    let Some(fields) = converted else {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    };
+    write_system_time(ctx.engine, output_va, fields)?;
+    ctx.finish(1)
 }
 
 /// Handles `KERNEL32.dll!GetDynamicTimeZoneInformation`.
 ///
 /// `DYNAMIC_TIME_ZONE_INFORMATION` is a `TIME_ZONE_INFORMATION` followed by
 /// `WCHAR TimeZoneKeyName[128]` (offset 172) and
-/// `BOOLEAN DynamicDaylightTimeDisabled` (offset 428), so the same zone answers
-/// it. The key name is empty and the flag is FALSE: this zone has no
-/// registry-backed identity, and `FALSE` is the reading that says "use the
-/// transition dates above" — which are all zero, i.e. no daylight saving.
+/// `BOOLEAN DynamicDaylightTimeDisabled` (offset 428). FALSE means the rules
+/// above are in use. ICU knows the zone by the key name.
 pub fn handle_get_dynamic_time_zone_information(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
@@ -204,9 +286,7 @@ pub fn handle_get_dynamic_time_zone_information(
     }
     fill_time_zone_information(engine, dynamic_va)?;
     let key_name_address = checked_address(dynamic_va, 172, "TimeZoneKeyName");
-    engine
-        .mem_write(key_name_address, &[0_u8; 128])
-        .context("failed to write DYNAMIC_TIME_ZONE_INFORMATION TimeZoneKeyName")?;
+    write_name::<128>(engine, key_name_address, time_zone::host().key())?;
     engine
         .mem_write(
             checked_address(dynamic_va, 428, "DynamicDaylightTimeDisabled"),
@@ -214,7 +294,7 @@ pub fn handle_get_dynamic_time_zone_information(
         )
         .context("failed to clear DynamicDaylightTimeDisabled")?;
     ctx.last_error().set_process_last_error(0);
-    ctx.finish(TIME_ZONE_ID_UNKNOWN)
+    ctx.finish(time_zone_id())
 }
 
 // ── GetTimeFormatW / GetDateFormatW ────────────────────────────────────────
@@ -295,23 +375,49 @@ fn default_date_format(flags: u32) -> &'static str {
 
 /// Handles `KERNEL32.dll!GetTimeFormatW`.
 pub fn handle_get_time_format_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    handle_get_time_date_format(ctx, true, "GetTimeFormatW")
+    handle_get_time_date_format(ctx, true, Flavor::Wide, "GetTimeFormatW")
 }
 /// Handles `KERNEL32.dll!GetDateFormatW`.
 pub fn handle_get_date_format_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    handle_get_time_date_format(ctx, false, "GetDateFormatW")
+    handle_get_time_date_format(ctx, false, Flavor::Wide, "GetDateFormatW")
+}
+/// Handles `KERNEL32.dll!GetTimeFormatA`.
+pub fn handle_get_time_format_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_get_time_date_format(ctx, true, Flavor::Ansi, "GetTimeFormatA")
+}
+/// Handles `KERNEL32.dll!GetDateFormatA`.
+pub fn handle_get_date_format_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_get_time_date_format(ctx, false, Flavor::Ansi, "GetDateFormatA")
+}
+/// Handles `KERNEL32.dll!GetTimeFormatEx`.
+pub fn handle_get_time_format_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_get_time_date_format(ctx, true, Flavor::Named, "GetTimeFormatEx")
+}
+/// Handles `KERNEL32.dll!GetDateFormatEx`. Its extra argument is reserved.
+pub fn handle_get_date_format_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_get_time_date_format(ctx, false, Flavor::Named, "GetDateFormatEx")
 }
 
-/// Shared `GetTimeFormatW` / `GetDateFormatW` implementation.
+/// Which of the variants of a format function was called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flavor {
+    Wide,
+    Ansi,
+    /// Wide, with the locale by name.
+    Named,
+}
+
+/// Shared `GetTimeFormat*` / `GetDateFormat*` implementation.
 ///
 /// `GetTimeFormatW(locale, flags, lpTime, lpFormat, lpTimeStr, cchTime)` and
 /// `GetDateFormatW(locale, flags, lpDate, lpFormat, lpDateStr, cchDate)` share
-/// argument order and buffer semantics: returns the written character count
-/// (0 on failure), reports the required size when `cch == 0`, and is
-/// locale-aware for the NULL-format default.
+/// argument order and buffer semantics: returns the character count with the
+/// NUL (0 on failure), written or, when `cch == 0`, required, and is
+/// locale-aware for the NULL-format default. A NULL time means now.
 fn handle_get_time_date_format(
     ctx: &mut HandlerContext<'_>,
     is_time: bool,
+    flavor: Flavor,
     api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -332,19 +438,31 @@ fn handle_get_time_date_format(
     let buffer_len_raw =
         arg(engine, 5).with_context(|| format!("failed to read 6th arg for {api_name}"))?;
 
-    let locale = u32::try_from(locale_raw & u64::from(u32::MAX)).unwrap_or(0);
+    let locale = if flavor == Flavor::Named {
+        u32::try_from(crate::kernel32::locale::lcid_of_name(engine, locale_raw)?).unwrap_or(0)
+    } else {
+        u32::try_from(locale_raw & u64::from(u32::MAX)).unwrap_or(0)
+    };
     let flags = u32::try_from(flags_raw & u64::from(u32::MAX)).unwrap_or(0);
 
-    let return_value = if system_time_va == 0 || buffer_va == 0 {
-        0
+    let buffer_len = usize::try_from(buffer_len_raw & u64::from(u32::MAX)).unwrap_or(0);
+    let ansi = flavor == Flavor::Ansi;
+    let (return_value, error) = if buffer_va == 0 && buffer_len != 0 {
+        (0, ERROR_INVALID_PARAMETER)
     } else {
-        let parts = read_system_time(engine, system_time_va)?;
+        let parts = if system_time_va == 0 {
+            time_parts_now()
+        } else {
+            read_system_time(engine, system_time_va)?
+        };
         let format = if format_va == 0 {
             if is_time {
                 default_time_format(locale).to_owned()
             } else {
                 default_date_format(flags).to_owned()
             }
+        } else if ansi {
+            read_ansi_lossy(engine, format_va, 256)?
         } else {
             read_guest_utf16_lossy(engine, format_va, 256)?
         };
@@ -353,25 +471,20 @@ fn handle_get_time_date_format(
         } else {
             format_date_parts(&parts, &format)
         };
-        // Required size includes the NUL terminator (cch == 0 asks for it).
         let required = text.encode_utf16().count().saturating_add(1);
-        let buffer_len = usize::try_from(buffer_len_raw).unwrap_or(0);
-        if buffer_len == 0 {
-            u64::try_from(required).unwrap_or(0)
-        } else if buffer_len < required {
-            0
+        if buffer_len != 0 && buffer_len < required {
+            (0, crate::kernel32::ERROR_INSUFFICIENT_BUFFER)
         } else {
-            let copied = write_utf16_c_string(engine, buffer_va, buffer_len, &text)?;
-            u64::try_from(copied).unwrap_or(0)
+            if ansi {
+                write_ansi_c_string(engine, buffer_va, buffer_len, &text)?;
+            } else {
+                write_utf16_c_string(engine, buffer_va, buffer_len, &text)?;
+            }
+            (u64::try_from(required).unwrap_or(0), 0)
         }
     };
 
-    ctx.last_error()
-        .set_process_last_error(if return_value == 0 {
-            ERROR_INVALID_PARAMETER
-        } else {
-            0
-        });
+    ctx.last_error().set_process_last_error(error);
 
     ctx.finish(return_value)
 }
@@ -382,7 +495,7 @@ fn handle_get_time_date_format(
 /// Integer-only on purpose: jumping through a floating-point Julian day loses
 /// the sub-second bound the FILETIME contract guarantees.
 #[must_use]
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
@@ -394,7 +507,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 /// Days in `month` of `year`, Gregorian.
 #[must_use]
-fn days_in_month(year: i64, month: i64) -> i64 {
+pub(crate) fn days_in_month(year: i64, month: i64) -> i64 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -481,15 +594,7 @@ pub fn handle_system_time_to_file_time(
             .set_process_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
-    // SYSTEMTIME field offsets (winbase.h): eight WORDs, 16 bytes.
-    let mut fields = [0_u16; 8];
-    for (index, field) in fields.iter_mut().enumerate() {
-        let offset = u64::try_from(index).unwrap_or(0).saturating_mul(2);
-        *field = read_u16(
-            engine,
-            checked_address(system_time_va, offset, "SYSTEMTIME"),
-        )?;
-    }
+    let fields = read_system_time_fields(engine, system_time_va)?;
     let Some(file_time) = system_time_to_filetime(fields) else {
         ctx.last_error()
             .set_process_last_error(ERROR_INVALID_PARAMETER);
@@ -501,6 +606,21 @@ pub fn handle_system_time_to_file_time(
 }
 
 /// Read the `SYSTEMTIME` fields the format engine needs.
+fn time_parts_now() -> TimeParts {
+    let now = time_zone::host().to_local(crate::kernel32::clock::system_time_filetime());
+    let [year, month, day_of_week, day, hour, minute, second, _] =
+        filetime_to_system_time(now).unwrap_or_default();
+    TimeParts {
+        year,
+        month,
+        day_of_week,
+        day,
+        hour,
+        minute,
+        second,
+    }
+}
+
 fn read_system_time(engine: &mut dyn wie_cpu::CpuEngine, system_time_va: u64) -> Result<TimeParts> {
     Ok(TimeParts {
         year: read_u16(engine, checked_address(system_time_va, 0, "wYear"))?,

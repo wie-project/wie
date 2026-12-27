@@ -51,7 +51,7 @@ pub(super) fn edit_wrap_from_style(style: u32) -> bool {
 /// with an overflowing vertical scrollbar reserves this strip in the right of
 /// its client (shrinking the wrap column); the horizontal scrollbar reserves
 /// the same strip at the bottom.
-pub(super) const SCROLLBAR_WIDTH: i32 = 17;
+pub(in crate::user32::controls) const SCROLLBAR_WIDTH: i32 = 17;
 
 /// One horizontal "line" scroll step in px (a nominal character cell; the
 /// host-side H scrollbar has no per-glyph metric at the message boundary).

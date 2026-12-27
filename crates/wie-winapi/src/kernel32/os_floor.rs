@@ -180,6 +180,11 @@ impl IocpPort {
         self.wake.wake();
     }
 
+    /// What a blocked getter waits on.
+    pub(crate) fn wake_queue(&self) -> &Arc<WakeQueue> {
+        &self.wake
+    }
+
     /// Its last handle closed: blocked getters look again, and find no port.
     pub(crate) fn wake_getters(&self) {
         self.wake.wake();
@@ -600,6 +605,8 @@ struct PipeInstance {
     /// is a handle to the same end.
     server_handles: u32,
     client_handles: u32,
+    /// The id the attached client knows this instance by.
+    client_id: u64,
     server_waiters: EndWaiters,
     client_waiters: EndWaiters,
 }
@@ -1234,7 +1241,8 @@ pub(super) fn arm_deadline(timeout_ms: u32) -> Option<Instant> {
 /// belongs to one process.
 #[derive(Debug, Default)]
 struct NamedPipeRegistry {
-    /// Instance id → the instance both ends share.
+    /// Instance id → the instance both ends share. A client end knows it by an id
+    /// of its own, so that a disconnect can part the two.
     pipes: HashMap<u64, Arc<Mutex<PipeInstance>>>,
     /// Normalized name → instance ids, in creation order.
     by_name: HashMap<String, Vec<u64>>,
@@ -1743,17 +1751,35 @@ pub(crate) fn packet_ntstatus(status: u32) -> u64 {
         ERROR_INVALID_PARAMETER => 0xC000_000D, // STATUS_INVALID_PARAMETER
         ERROR_DIR_NOT_EMPTY => 0xC000_0101, // STATUS_DIRECTORY_NOT_EMPTY
         ERROR_ALREADY_EXISTS => 0xC000_0035, // STATUS_OBJECT_NAME_COLLISION
+        10051 => 0xC000_023C,             // WSAENETUNREACH: STATUS_NETWORK_UNREACHABLE
+        10053 => 0xC000_0241,             // WSAECONNABORTED: STATUS_CONNECTION_ABORTED
+        10054 => 0xC000_020D,             // WSAECONNRESET: STATUS_CONNECTION_RESET
+        10060 => 0xC000_00B5,             // WSAETIMEDOUT: STATUS_IO_TIMEOUT
+        10061 => 0xC000_0236,             // WSAECONNREFUSED: STATUS_CONNECTION_REFUSED
+        10065 => 0xC000_023D,             // WSAEHOSTUNREACH: STATUS_HOST_UNREACHABLE
         _ => 0xC000_0001,                 // STATUS_UNSUCCESSFUL
     }
 }
 
-/// `BOOL CancelIo(HANDLE hFile)` / `BOOL CancelIoEx(HANDLE hFile, LPOVERLAPPED)`
+/// `BOOL CancelIoEx(HANDLE hFile, LPOVERLAPPED)`: only a socket has more than
+/// one operation in flight to choose from.
+pub(crate) fn handle_cancel_io_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let overlapped = ctx.engine.read_rdx()?;
+    cancel_io(ctx, (overlapped != 0).then_some(overlapped))
+}
+
+/// `BOOL CancelIo(HANDLE hFile)`
 ///
-/// WIE tracks one overlapped operation per handle (the only overlapped
-/// operation it supports), so both forms abort that operation: it completes
-/// with `ERROR_OPERATION_ABORTED` and an `STATUS_CANCELLED` `OVERLAPPED`.
+/// WIE tracks one overlapped operation per file or pipe handle, so both forms
+/// abort that operation: it completes with `ERROR_OPERATION_ABORTED` and an
+/// `STATUS_CANCELLED` `OVERLAPPED`.
 pub(crate) fn handle_cancel_io(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    cancel_io(ctx, None)
+}
+
+fn cancel_io(ctx: &mut HandlerContext<'_>, one: Option<u64>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
+    crate::ws2_32::overlapped::cancel(&mut *ctx.engine, ctx.state, handle, one);
     abort_pending_read(&mut *ctx.engine, ctx.state, handle);
     abort_pending_pipe_read(&mut *ctx.engine, ctx.state, handle);
     ctx.state.set_last_error(0);
@@ -1954,6 +1980,7 @@ fn service_port_reads(engine: &mut dyn CpuEngine, state: &mut WinApiState, port_
     for handle in ready_connects {
         complete_pending_pipe_connect(engine, state, handle);
     }
+    crate::ws2_32::overlapped::service_port(engine, state, port_handle);
 }
 
 /// Complete the pending overlapped pipe writes `selected` picks whose bytes the
@@ -2374,7 +2401,7 @@ fn overlapped_event(
 /// `None` without an association, and for an operation whose `hEvent` has its
 /// low bit set. libuv reads pipes that way and collects the result itself; a
 /// packet on top would make it process the same request twice.
-fn completion_port_for(
+pub(crate) fn completion_port_for(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
     handle: u64,
@@ -2410,6 +2437,28 @@ pub(crate) fn finish_file_overlapped(
             key,
             overlapped,
             status: 0,
+        });
+    }
+}
+
+/// Report the end of an overlapped operation whose handle is bound to a port:
+/// `status` is its Win32 or Winsock error, 0 for success.
+pub(crate) fn finish_on_port(
+    engine: &mut dyn CpuEngine,
+    state: &mut WinApiState,
+    (port, key): (u64, u64),
+    overlapped: u64,
+    status: u32,
+    bytes: u32,
+) {
+    write_overlapped(engine, overlapped, packet_ntstatus(status), bytes);
+    signal_overlapped_event(engine, state, overlapped);
+    if let Some(port) = state.kernel.sync.port(port).cloned() {
+        port.push(CompletionPacket {
+            bytes,
+            key,
+            overlapped,
+            status,
         });
     }
 }
@@ -2575,6 +2624,7 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
                 max_instances,
                 server_handles: 0,
                 client_handles: 0,
+                client_id: 0,
                 server_waiters: EndWaiters::default(),
                 client_waiters: EndWaiters::default(),
             })),
@@ -2684,38 +2734,71 @@ pub(crate) fn handle_disconnect_named_pipe(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
-    let outcome = with_pipe(ctx.state, handle, |record, pipe| {
-        if record.end != PipeEnd::Server {
-            return Err(ERROR_INVALID_HANDLE);
-        }
-        if pipe.state == PipeState::Disconnected {
-            // Nothing left to disconnect: Windows fails the second call.
-            return Err(ERROR_PIPE_NOT_CONNECTED);
-        }
-        // A listening instance succeeds too — it has no client to drop, and
-        // the call still takes it out of the listening state, so a client
-        // cannot attach until ConnectNamedPipe re-listens.
-        pipe.state = PipeState::Disconnected;
-        // Undelivered data belongs to the dropped connection.
-        pipe.to_server = PipeRing::new(pipe.to_server.capacity);
-        pipe.to_client = PipeRing::new(pipe.to_client.capacity);
-        Ok(pipe.wake_both_ends())
-    });
-    match outcome {
-        Some(Ok(wake)) => {
+    let record = ctx.state.kernel.sync.named_pipe(handle).copied();
+    match record.map_or(Err(ERROR_INVALID_HANDLE), disconnect_client) {
+        Ok(wake) => {
             wake.send();
             ctx.state.process.last_error = 0;
             ctx.finish(1)
         }
-        Some(Err(error)) => {
+        Err(error) => {
             ctx.state.set_last_error(error);
             ctx.finish(0)
         }
-        None => {
-            ctx.state.set_last_error(ERROR_INVALID_HANDLE);
-            ctx.finish(0)
-        }
     }
+}
+
+/// Part the server end `record` from its client.
+///
+/// The client keeps an instance of its own, so nothing it still does (its close
+/// above all) reaches the next client of the server. What the server wrote stays
+/// in there: on Windows a write goes straight into the read that waits for it, so
+/// a server may write its answer and disconnect at once, as Crashpad does.
+/// shortcut: a client that was not reading yet gets the bytes too, where Windows
+/// drops them; tell the two apart if a program turns out to mind.
+fn disconnect_client(record: NamedPipeEnd) -> Result<PipeWake, u32> {
+    let mut registry = lock_pipes();
+    let shared = registry
+        .pipes
+        .get(&record.instance)
+        .cloned()
+        .filter(|_| record.end == PipeEnd::Server)
+        .ok_or(ERROR_INVALID_HANDLE)?;
+    let mut pipe = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if pipe.state == PipeState::Disconnected {
+        // Nothing left to disconnect: Windows fails the second call.
+        return Err(ERROR_PIPE_NOT_CONNECTED);
+    }
+    let wake = pipe.wake_both_ends();
+    // A listening instance succeeds too: it has no client to drop, and the call
+    // still takes it out of the listening state, so a client cannot attach until
+    // ConnectNamedPipe re-listens.
+    pipe.state = PipeState::Disconnected;
+    pipe.to_server = PipeRing::new(pipe.to_server.capacity);
+    let unread = PipeRing::new(pipe.to_client.capacity);
+    let to_client = std::mem::replace(&mut pipe.to_client, unread);
+    let client_id = std::mem::take(&mut pipe.client_id);
+    let parted = PipeInstance {
+        name: pipe.name.clone(),
+        to_server: PipeRing::new(pipe.to_server.capacity),
+        to_client,
+        state: PipeState::Disconnected,
+        server_closed: false,
+        byte_mode: pipe.byte_mode,
+        max_instances: pipe.max_instances,
+        server_handles: 0,
+        client_handles: std::mem::take(&mut pipe.client_handles),
+        client_id,
+        server_waiters: EndWaiters::default(),
+        client_waiters: std::mem::take(&mut pipe.client_waiters),
+    };
+    // Gone if the client has closed its end already.
+    if let Some(place) = registry.pipes.get_mut(&client_id) {
+        *place = Arc::new(Mutex::new(parted));
+    }
+    Ok(wake)
 }
 
 pub(crate) fn handle_wait_named_pipe_w(
@@ -3105,19 +3188,29 @@ fn open_pipe_client(
         };
         return None;
     };
-    let shared = lock_pipes().pipes.get(&instance_id).cloned()?;
-    let (read_mode_byte, connected) = {
+    let (client_id, read_mode_byte, connected) = {
+        let mut registry = lock_pipes();
+        let shared = registry.pipes.get(&instance_id).cloned()?;
         let mut pipe = shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pipe.state != PipeState::Listening {
+            // Another session's client was faster.
+            state.process.last_error = ERROR_PIPE_BUSY;
+            return None;
+        }
+        registry.next_id = registry.next_id.saturating_add(1);
+        let client_id = registry.next_id;
+        let _new = registry.pipes.insert(client_id, Arc::clone(&shared));
+        pipe.client_id = client_id;
         pipe.state = PipeState::Connected;
-        (pipe.byte_mode, pipe.wake_end(PipeEnd::Server))
+        (client_id, pipe.byte_mode, pipe.wake_end(PipeEnd::Server))
     };
     let handle = state
         .kernel
         .sync
         .insert(KernelObject::NamedPipe(NamedPipeEnd {
-            instance: instance_id,
+            instance: client_id,
             end: PipeEnd::Client,
             nowait: false,
             read_mode_byte,
@@ -3575,6 +3668,9 @@ fn detach_pipe_end(record: NamedPipeEnd) {
         }
     };
     wake.send();
+    if record.end == PipeEnd::Client {
+        let _parted = lock_pipes().pipes.remove(&record.instance);
+    }
     // The name index is the registry's, so it is updated after the instance
     // lock is released: registry → instance is the one nesting order the rest
     // of this module uses, and reversing it here would deadlock against
@@ -3788,6 +3884,8 @@ fn transact(
     let (data, truncated, drained) = match taken {
         Ok(taken) => taken,
         Err(PipeStall::Failed(error)) => {
+            // Over: the thread's next transaction writes its request again.
+            let _failed = ctx.state.os_floor().pending_transacts.remove(&tid);
             ctx.state.set_last_error(error);
             return ctx.finish(0);
         }
@@ -5309,6 +5407,47 @@ mod tests {
         assert_eq!(h.read_bytes(out_va, 4), b"pong");
     }
 
+    /// Crashpad's handler answers, disconnects and listens again at once: the
+    /// client still gets its answer, and closing its end leaves the next
+    /// client's connection alone.
+    #[test]
+    fn a_server_may_disconnect_right_after_its_answer() {
+        let mut h = Harness::new();
+        let server = h.create_server(0x0000_0006);
+        let client = h.open_client();
+        let (in_va, out_va, count_va) = (0xB000, 0xB100, 0xB300);
+        h.write_bytes(in_va, b"ping");
+        h.set_regs(client, in_va, 4, out_va);
+        h.stack_args(&[16, 0, 0]);
+        assert!(h.call(handle_transact_named_pipe).is_err(), "no answer yet");
+
+        assert_eq!(h.pipe_read(server, 16, count_va).expect("read"), 1);
+        h.pipe_write(server, b"pong");
+        h.set_regs(server, 0, 0, 0);
+        assert_eq!(h.call_ok(handle_disconnect_named_pipe), 1);
+        h.set_regs(server, 0, 0, 0);
+        assert!(h.call(handle_connect_named_pipe).is_err(), "listening");
+        let next = h.open_client();
+
+        h.set_regs(client, in_va, 4, out_va);
+        h.stack_args(&[16, 0, 0]);
+        assert_eq!(h.call_ok(handle_transact_named_pipe), 1);
+        assert_eq!(h.read_bytes(out_va, 4), b"pong");
+        // Nobody answers a second one, and the one after starts afresh.
+        for _ in 0..2 {
+            h.set_regs(client, in_va, 4, out_va);
+            h.stack_args(&[16, 0, 0]);
+            assert_eq!(h.call_ok(handle_transact_named_pipe), 0);
+            assert_eq!(h.state.process.last_error, ERROR_PIPE_NOT_CONNECTED);
+        }
+        h.set_regs(client, 0, 0, 0);
+        assert_eq!(h.call_ok(crate::kernel32::file_io::handle_close_handle), 1);
+
+        h.pipe_write(next, b"next");
+        assert_eq!(h.pipe_read(server, 16, count_va).expect("read"), 1);
+        assert_eq!(h.read_u32_at(count_va), 4);
+    }
+
     // ── Pipes: lifecycle ────────────────────────────────────────────────────
 
     #[test]
@@ -5369,7 +5508,7 @@ mod tests {
         );
         assert_eq!(h.state.process.last_error, ERROR_PIPE_NOT_CONNECTED);
 
-        // Closing the server end breaks the client's side instead.
+        // The client stays disconnected, also once the server end closes.
         h.set_regs(server, 0, 0, 0);
         assert_eq!(h.call_ok(crate::kernel32::file_io::handle_close_handle), 1);
         let count_va = 0xA074;
@@ -5378,7 +5517,7 @@ mod tests {
                 .expect("read must not park"),
             0
         );
-        assert_eq!(h.state.process.last_error, ERROR_BROKEN_PIPE);
+        assert_eq!(h.state.process.last_error, ERROR_PIPE_NOT_CONNECTED);
     }
 
     #[test]

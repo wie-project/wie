@@ -17,7 +17,7 @@ use crate::win64_args::{ArgReg, read_arg};
 
 const WM_ACTIVATE: u32 = WinMsg::WM_ACTIVATE.as_u32();
 /// `WM_ACTIVATE` low word: deactivated / activated other than by a click.
-const WA_INACTIVE: u64 = 0;
+pub(crate) const WA_INACTIVE: u64 = 0;
 const WA_ACTIVE: u64 = 1;
 
 /// Handles `USER32.dll!IsWindow`.
@@ -491,7 +491,8 @@ pub(super) fn activate_window(state: &mut WinApiState, window_handle: u64) -> Re
 }
 
 /// `DefWindowProc`'s `WM_ACTIVATE`: an activated window takes the keyboard
-/// focus, unless it or one of its children already has it.
+/// focus, unless it or one of its children already has it. `focus` is the window
+/// that gets it: the activated one, or a control of a dialog.
 ///
 /// The active window is recorded here too, because the host window's own focus
 /// changes arrive as this message without going through [`activate_window`].
@@ -500,6 +501,7 @@ pub(crate) fn default_activate(
     engine: &mut dyn wie_cpu::CpuEngine,
     window_handle: u64,
     word_parameter: u64,
+    focus: u64,
 ) -> Result<Option<WinApiControlSignal>> {
     let target = crate::handles::Hwnd::from(window_handle);
     if word_parameter & 0xffff == WA_INACTIVE {
@@ -524,7 +526,7 @@ pub(crate) fn default_activate(
         focused = find_window(state, focused.as_u64())
             .map_or(crate::handles::Hwnd::NULL, |window| window.parent_handle);
     }
-    move_focus(state, engine, window_handle, OuterReturn::Fixed(0))
+    move_focus(state, engine, focus, OuterReturn::Fixed(0))
 }
 /// Handles `USER32.dll!SetActiveWindow`.
 pub fn handle_set_active_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -739,6 +741,9 @@ pub fn handle_update_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 
     if let Some(window) = find_window_mut(state, window_handle)
         && window.invalidated
+        // A control or a dialog paints host-side from the message loop: its
+        // update region has to stay until then.
+        && window_proc != 0
     {
         window.invalidated = false;
         window.flags.insert(WindowFlags::UPDATE_PENDING);
@@ -753,20 +758,18 @@ pub fn handle_update_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 
         // Synchronous WM_PAINT: the runtime bridges into the guest WndProc
         // and completes UpdateWindow with a fixed TRUE once it returns.
-        if window_proc != 0 {
-            return Err(WinApiControlSignal::GuestCallbackRequested {
-                request: GuestCallbackRequest {
-                    callback_address: window_proc,
-                    window_handle,
-                    message: WM_PAINT,
-                    word_parameter: 0,
-                    long_parameter: 0,
-                    unicode,
-                    outer_return: OuterReturn::Fixed(1),
-                },
-            }
-            .into());
+        return Err(WinApiControlSignal::GuestCallbackRequested {
+            request: GuestCallbackRequest {
+                callback_address: window_proc,
+                window_handle,
+                message: WM_PAINT,
+                word_parameter: 0,
+                long_parameter: 0,
+                unicode,
+                outer_return: OuterReturn::Fixed(1),
+            },
         }
+        .into());
     }
 
     // No update region or no guest WndProc: succeed without painting.

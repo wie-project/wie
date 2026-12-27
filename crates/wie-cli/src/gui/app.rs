@@ -127,6 +127,7 @@ impl WieApp {
             primary_hwnd: None,
             window_slots,
             last_windows_rev: None,
+            menu_bar_hidden: false,
             #[cfg(target_os = "macos")]
             last_z_rev: None,
             mouse_buttons: 0,
@@ -235,6 +236,7 @@ impl WieApp {
         if let Ok(mut slots) = self.window_slots.lock() {
             slots.clear();
         }
+        self.sync_menu_bar_visibility();
     }
 
     /// Win32 MK_* flags for mouse-message wParam: pressed buttons plus
@@ -394,7 +396,28 @@ impl WieApp {
         if self.windows.is_empty() {
             return;
         }
-        for (hwnd, (x, y, width, height)) in handle.take_host_geometry_requests() {
+        let requests = handle.take_host_geometry_requests();
+        // Into or out of full screen: the frame first, then the menu bar, since
+        // AppKit keeps a window below a visible one.
+        for &(hwnd, (x, y, width, height)) in &requests {
+            let Some((&id, rt)) = self.windows.iter().find(|(_, rt)| rt.hwnd.as_u64() == hwnd)
+            else {
+                continue;
+            };
+            let frame = handle.window_frame(hwnd).unwrap_or(rt.frame);
+            let (width, height) = (width.unsigned_abs(), height.unsigned_abs());
+            let covered = self
+                .covered_display(frame, Some((x, y)), width, height)
+                .is_some();
+            if let Some(rt) = self.windows.get_mut(&id)
+                && rt.fullscreen != covered
+            {
+                rt.fullscreen = covered;
+                rt.set_frame(host_frame(frame, covered), rt.look);
+            }
+        }
+        self.sync_menu_bar_visibility();
+        for (hwnd, (x, y, width, height)) in requests {
             let Some(rt) = self
                 .windows
                 .values_mut()
@@ -402,13 +425,23 @@ impl WieApp {
             else {
                 continue;
             };
-            rt.origin = place_window(&rt.window, x, y);
             let least = least_size(rt.frame);
             // The returned size is informational: the `Resized` event carries
             // the settle.
             let _ = rt
                 .window
                 .request_inner_size(host_size(width.max(least), height.max(least)));
+            rt.origin = place_window(&rt.window, x, y);
+        }
+    }
+
+    /// Hide the menu bar and the Dock while a window of this guest covers a
+    /// display.
+    fn sync_menu_bar_visibility(&mut self) {
+        let hidden = self.windows.values().any(|rt| rt.fullscreen && rt.shown);
+        if hidden != self.menu_bar_hidden {
+            self.menu_bar_hidden = hidden;
+            hide_menu_bar(hidden);
         }
     }
 
@@ -424,7 +457,7 @@ impl WieApp {
         };
         for (hwnd, show) in handle.take_show_requests() {
             tracing::info!(target: "wiegui", hwnd = hwnd.as_u64(), ?show, "host window show state");
-            let Some((id, rt)) = self.windows.iter().find(|(_, rt)| rt.hwnd == hwnd) else {
+            let Some((id, rt)) = self.windows.iter_mut().find(|(_, rt)| rt.hwnd == hwnd) else {
                 continue;
             };
             match show {
@@ -435,6 +468,13 @@ impl WieApp {
                 HostShow::Minimized => rt.window.set_minimized(true),
                 HostShow::Maximized => {
                     rt.window.set_minimized(false);
+                    // Out of full screen into a maximized window: it keeps the
+                    // menu bar, so it needs its frame first.
+                    if rt.fullscreen {
+                        rt.fullscreen = false;
+                        let frame = handle.window_frame(hwnd.as_u64()).unwrap_or(rt.frame);
+                        rt.set_frame(frame, rt.look);
+                    }
                     // Not `set_maximized`: AppKit's zoom animation holds the
                     // event loop for half a second.
                     #[cfg(target_os = "macos")]
@@ -535,8 +575,11 @@ impl WieApp {
 
     /// Where the display starts that a guest window of this LOGICAL size at
     /// `origin` covers, if it covers one.
+    ///
+    /// Godot makes its borderless window a little larger than the display.
     fn covered_display(
         &self,
+        frame: FrameStyle,
         origin: Option<(i32, i32)>,
         width: u32,
         height: u32,
@@ -544,20 +587,10 @@ impl WieApp {
         let (x, y) = origin.unwrap_or_default();
         let window = rect_of(x, y, width.cast_signed(), height.cast_signed());
         let (left, top, right, bottom) = self.desktop.nearest_monitor(window).1.rect;
-        let covers = width == right.abs_diff(left) && height == bottom.abs_diff(top);
-        covers.then_some((left, top))
-    }
-
-    /// The frame a host window gets for a guest frame. A fullscreen window is
-    /// always borderless and non-resizable, whatever its `GWL_STYLE` says: the
-    /// guest's frame cannot be drawn over a surface that already fills the
-    /// screen, and a decorated window of that size does not fit it.
-    fn host_frame(&self, frame: FrameStyle, fullscreen: bool) -> FrameStyle {
-        if fullscreen {
-            FrameStyle::default()
-        } else {
-            frame
-        }
+        let same_size = width == right.abs_diff(left) && height == bottom.abs_diff(top);
+        let contains =
+            window.0 <= left && window.1 <= top && window.2 >= right && window.3 >= bottom;
+        (same_size || (contains && !frame.is_titled())).then_some((left, top))
     }
 
     /// Re-apply the guest's window frame (native chrome, resizability) to every
@@ -578,7 +611,7 @@ impl WieApp {
             let Some(frame) = handle.window_frame(rt.hwnd.as_u64()) else {
                 continue;
             };
-            let frame = self.host_frame(frame, rt.fullscreen);
+            let frame = host_frame(frame, rt.fullscreen);
             let look = handle.window_look(rt.hwnd.as_u64());
             if (frame, look) != (rt.frame, rt.look) {
                 changed.push((*id, frame, look));
@@ -588,12 +621,7 @@ impl WieApp {
             let Some(rt) = self.windows.get_mut(&id) else {
                 continue;
             };
-            rt.frame = frame;
-            rt.look = look;
-            rt.window.set_decorations(frame.is_titled());
-            rt.window.set_resizable(frame.resizable);
-            #[cfg(target_os = "macos")]
-            chrome::style_title_bar(&rt.window, frame, look);
+            rt.set_frame(frame, look);
             tracing::debug!(
                 target: "wiegui",
                 window_id = ?id,
@@ -740,7 +768,7 @@ impl WieApp {
             // decorated window that size cannot fit the screen — AppKit would
             // clamp it and the guest's client would shrink under its feet.
             let origin = handle.top_level_origin(hwnd);
-            let covered = self.covered_display(origin, width, height);
+            let covered = self.covered_display(frame, origin, width, height);
             let fullscreen = covered.is_some();
             // Every top-level window presents the executable's own identity:
             // `DOOM Retro — <guest caption>`, or just the name when the guest
@@ -750,7 +778,7 @@ impl WieApp {
             // contains the name is left alone by `window_title`, which is what
             // keeps the game's own `DOOM Retro` title unchanged.
             let caption = self.identity.title_for(&title);
-            let frame = self.host_frame(frame, fullscreen);
+            let frame = host_frame(frame, fullscreen);
             // A menu, dropdown or tooltip. Taking the focus from the window it
             // belongs to would make the guest close it again.
             let popup = !is_first && !frame.is_titled() && !fullscreen && !frame.resizable;
@@ -797,7 +825,6 @@ impl WieApp {
                 // Not wherever the window manager would centre a window of
                 // this size.
                 window.set_outer_position(host_position(x, y));
-                hide_menu_bar_for_fullscreen();
             }
             // Fill THIS window's parent slot (keyed by its guest HWND) — the
             // native dialog bridges parent their rfd dialogs to the
@@ -863,6 +890,7 @@ impl WieApp {
             );
             self.windows.insert(id, window_runtime);
         }
+        self.sync_menu_bar_visibility();
     }
 }
 
@@ -997,13 +1025,42 @@ struct WindowRuntime {
     caption: String,
     /// The guest window covers the whole desktop, so this host window is a
     /// fullscreen surface: borderless, at the desktop origin, sized to the
-    /// desktop. Decided once, when the window is created (a fullscreen guest
-    /// keeps that geometry; leaving fullscreen is a guest restart in practice).
+    /// desktop. Follows the geometry the guest asks for.
     fullscreen: bool,
     /// The position the guest knows: where it last put this window, or was last
     /// told it is. A `Moved` for it is only an echo, and by the time it arrives
     /// the guest may already have moved the window again.
     origin: Option<(i32, i32)>,
+}
+
+impl WindowRuntime {
+    /// Give the host window another frame around the same client area: for a
+    /// guest, a new style alone moves and resizes nothing.
+    fn set_frame(&mut self, frame: FrameStyle, look: WindowLook) {
+        self.frame = frame;
+        self.look = look;
+        let size = self.window.inner_size();
+        self.window.set_decorations(frame.is_titled());
+        self.window.set_resizable(frame.resizable);
+        #[cfg(target_os = "macos")]
+        chrome::style_title_bar(&self.window, frame, look);
+        let _ = self.window.request_inner_size(size);
+        if let Some((x, y)) = self.origin {
+            self.origin = place_window(&self.window, x, y);
+        }
+    }
+}
+
+/// The frame a host window gets for a guest frame. A fullscreen window is
+/// always borderless and non-resizable, whatever its `GWL_STYLE` says: the
+/// guest's frame cannot be drawn over a surface that already fills the
+/// screen, and a decorated window of that size does not fit it.
+fn host_frame(frame: FrameStyle, fullscreen: bool) -> FrameStyle {
+    if fullscreen {
+        FrameStyle::default()
+    } else {
+        frame
+    }
 }
 
 /// Physical pixels per guest pixel. A guest pixel is a point of macOS, unless
@@ -1182,6 +1239,8 @@ struct WieApp {
     /// guest window set changes or a window publishes its first frame, so
     /// steady-state repaints skip the enumerate+diff and `WinApiState` lock.
     last_windows_rev: Option<(u64, u64)>,
+    /// A fullscreen window of this guest hides the menu bar and the Dock.
+    menu_bar_hidden: bool,
     /// Cached guest z-order revision ([`GuestHandle::z_rev`]): a change
     /// re-orders the host NSWindows to mirror the guest stacking.
     #[cfg(target_os = "macos")]
@@ -1425,6 +1484,8 @@ impl ApplicationHandler<WieEvent> for WieApp {
                 );
                 if let Some(handle) = self.handle.as_ref()
                     && let Some((hwnd, _)) = handle.menu_window()
+                    // Not behind a modal dialog.
+                    && handle.window_enabled(hwnd)
                 {
                     handle.post_message(hwnd, input::WM_COMMAND, u64::from(id), 0);
                 }
@@ -1534,26 +1595,28 @@ fn primary_display_metrics() -> Option<DisplayMetrics> {
     None
 }
 
-/// Hide the menu bar and Dock for a fullscreen guest window.
+/// Hide the menu bar and Dock for a fullscreen guest window, or show them again.
 ///
 /// The same presentation options winit sets for a borderless game: the guest
 /// asked for the whole desktop, so the system chrome would otherwise sit on
 /// top of it (the menu bar's 25 points come out of the guest's usable area).
 /// Best-effort — no live NSApplication means no system chrome to hide.
 #[cfg(target_os = "macos")]
-fn hide_menu_bar_for_fullscreen() {
+fn hide_menu_bar(hidden: bool) {
     let Some(marker) = objc2::MainThreadMarker::new() else {
         return;
     };
     let app = objc2_app_kit::NSApplication::sharedApplication(marker);
-    app.setPresentationOptions(
+    app.setPresentationOptions(if hidden {
         objc2_app_kit::NSApplicationPresentationOptions::HideDock
-            | objc2_app_kit::NSApplicationPresentationOptions::HideMenuBar,
-    );
+            | objc2_app_kit::NSApplicationPresentationOptions::HideMenuBar
+    } else {
+        objc2_app_kit::NSApplicationPresentationOptions::Default
+    });
 }
 
 #[cfg(not(target_os = "macos"))]
-fn hide_menu_bar_for_fullscreen() {}
+fn hide_menu_bar(_hidden: bool) {}
 
 /// Give a guest process the native side of the host: the wake-up of the event
 /// loop, and the panels and alerts that are macOS's own.

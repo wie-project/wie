@@ -249,6 +249,29 @@ fn has_no_symlink(root: &Path, host: &Path) -> bool {
     true
 }
 
+/// The bytes a program may still write to the disk that holds `path`, and that
+/// disk's size.
+pub(crate) fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut disk = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `path` ends in a nul, and `disk` has room for what the call writes.
+    #[expect(unsafe_code, reason = "std does not tell the free space of a disk")]
+    let answer = unsafe { libc::statfs(path.as_ptr(), disk.as_mut_ptr()) };
+    if answer != 0 {
+        return None;
+    }
+    // SAFETY: the call succeeded, so it filled `disk` in.
+    #[expect(unsafe_code, reason = "see above")]
+    let disk = unsafe { disk.assume_init() };
+    let block = u64::from(disk.f_bsize);
+    Some((
+        disk.f_bavail.saturating_mul(block),
+        disk.f_blocks.saturating_mul(block),
+    ))
+}
+
 /// Whether the system finds no symbolic link in all of `path`, as far as the
 /// path exists. `false` says nothing.
 fn no_symlink_in(path: &Path) -> bool {

@@ -2041,10 +2041,18 @@ fn test_get_key_state_lags_behind_unread_messages() {
             state,
         ))
         .expect("GetKeyboardState");
+        write_regs(&mut engine, BUFFER_VA, 0, 0, 0, STACK_TOP);
         let mut all = [0_u8; 256];
         engine.mem_read(BUFFER_VA, &mut all).expect("read");
         assert_eq!(one == 0xFF80, all[VK_CONTROL as usize] == 0x80);
         assert_eq!(all[VK_LCONTROL], all[VK_CONTROL as usize]);
+        // Written back as it was, like Chromium does: no key sticks.
+        user32::handle_set_keyboard_state(&mut HandlerContext::new(
+            &mut engine,
+            test_environment(),
+            state,
+        ))
+        .expect("SetKeyboardState");
         one
     };
     let queue = |state: &mut WinApiState, message, lparam| {

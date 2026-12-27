@@ -418,7 +418,7 @@ fn test_wave_out_write_sinks_pcm_and_queues_wom_done() {
     );
     assert_eq!(due.callback_va, callback_va, "the guest function VA");
     assert_eq!(due.user_data, 0x7A, "dwInstance round-trips");
-    crate::winmm::finish_wave_header(&mut engine, due.header_va);
+    crate::winmm::finish_wave_buffer(&mut engine, state.winmm(), &due);
     assert_eq!(
         read_guest_u32(&mut engine, header_va + 24),
         0x3,
@@ -1184,4 +1184,106 @@ fn test_every_imported_winmm_export_is_reported_implemented() {
              guest DLLs but not reported as implemented"
         );
     }
+}
+
+/// Without a host device, a started wave-in fills its buffers with silence, one
+/// after the other at the pace of the clock, and says how much it recorded.
+#[test]
+fn a_wave_in_fills_its_buffers_once_started() {
+    const HEADERS: [u64; 3] = [0x2100, 0x2200, 0x2300];
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    let mut call = |engine: &mut _, state: &mut _, name: &str, rcx: u64, rdx: u64, r8: u64| {
+        write_regs(engine, rcx, rdx, r8, 0xBEEF_0000, 0);
+        dispatch_winmm(engine, state, name)
+    };
+    // 1000 Hz mono 8-bit, whose silence is 0x80; CALLBACK_FUNCTION.
+    let mut fmt = [0_u8; 18];
+    fmt[0..2].copy_from_slice(&1_u16.to_le_bytes());
+    fmt[2..4].copy_from_slice(&1_u16.to_le_bytes());
+    fmt[4..8].copy_from_slice(&1_000_u32.to_le_bytes());
+    fmt[12..14].copy_from_slice(&1_u16.to_le_bytes());
+    fmt[14..16].copy_from_slice(&8_u16.to_le_bytes());
+    engine.mem_write(0x2000, &fmt).unwrap();
+    engine
+        .mem_write(STACK_TOP + 0x30, &0x0003_0000_u64.to_le_bytes())
+        .unwrap();
+    assert_eq!(
+        call(&mut engine, &mut state, "waveInOpen", 0x5000, 0, 0x2000),
+        0
+    );
+    let mut handle = [0_u8; 8];
+    engine.mem_read(0x5000, &mut handle).unwrap();
+    let handle = u64::from_le_bytes(handle);
+    assert_eq!(
+        call(&mut engine, &mut state, "waveInOpen", 0x5000, 0, 0x2000),
+        4,
+        "MMSYSERR_ALLOCATED"
+    );
+
+    for header_va in HEADERS {
+        let mut header = [0_u8; 48];
+        header[0..8].copy_from_slice(&0x3000_u64.to_le_bytes());
+        header[8..12].copy_from_slice(&500_u32.to_le_bytes());
+        engine.mem_write(header_va, &header).unwrap();
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "waveInAddBuffer",
+                handle,
+                header_va,
+                48
+            ),
+            34,
+            "WAVERR_UNPREPARED"
+        );
+        for name in ["waveInPrepareHeader", "waveInAddBuffer"] {
+            assert_eq!(
+                call(&mut engine, &mut state, name, handle, header_va, 48),
+                0
+            );
+        }
+    }
+    let now = u32::try_from(crate::kernel32::clock::tick_count_32()).expect("a 32-bit tick");
+    assert_eq!(
+        state.pop_next_due_timer(now + 60_000),
+        None,
+        "not started yet"
+    );
+    assert_eq!(
+        call(&mut engine, &mut state, "waveInStart", handle, 0, 0),
+        0
+    );
+    assert_eq!(state.pop_next_due_timer(now + 499), None);
+
+    let due = state.pop_next_due_timer(now + 60_000).expect("the first");
+    assert_eq!((due.header_va, due.wave_message()), (HEADERS[0], 0x3C0));
+    crate::winmm::finish_wave_buffer(&mut engine, state.winmm(), &due);
+    assert_eq!(read_guest_u32(&mut engine, HEADERS[0] + 12), 500);
+    assert_eq!(read_guest_u32(&mut engine, HEADERS[0] + 24), 0x3);
+    assert_eq!(read_guest_u32(&mut engine, 0x3000 + 496), 0x8080_8080);
+
+    // Stopping gives the second back, a reset the third; both only once.
+    assert_eq!(call(&mut engine, &mut state, "waveInStop", handle, 0, 0), 0);
+    assert_eq!(read_guest_u32(&mut engine, HEADERS[1] + 24), 0x3);
+    assert_eq!(read_guest_u32(&mut engine, HEADERS[2] + 24), 0x12);
+    assert_eq!(
+        call(&mut engine, &mut state, "waveInClose", handle, 0, 0),
+        33,
+        "WAVERR_STILLPLAYING"
+    );
+    assert_eq!(
+        call(&mut engine, &mut state, "waveInReset", handle, 0, 0),
+        0
+    );
+    assert_eq!(read_guest_u32(&mut engine, HEADERS[2] + 12), 0);
+    for header_va in &HEADERS[1..] {
+        let due = state.pop_next_due_timer(now + 60_000).expect("given back");
+        assert_eq!((due.header_va, due.returned), (*header_va, true));
+    }
+    assert_eq!(
+        call(&mut engine, &mut state, "waveInClose", handle, 0, 0),
+        0
+    );
 }

@@ -2,32 +2,39 @@
 //!
 //! `CreateDialogParamA/W` resolves the `hInstance`+id template,
 //! `CreateDialogIndirectParamA/W` parses the `lpTemplate` bytes out of guest
-//! memory, and both feed the same builder: the dialog window (parented to the
-//! owner so it composites into the owner's present surface) plus one child
+//! memory, and both feed the same builder: the dialog window (a top-level window
+//! with an owner, unless its template says `WS_CHILD`) plus one child
 //! `WindowRecord` per template item, `WM_INITDIALOG` to the guest dialog proc
 //! through the callback bridge, and the queue's dialog depth bump (via the
 //! shared [`ModalFrame::activate`]).
 //!
-//! `EndDialog` writes the result into the fixed guest dialog-result slot,
-//! posts `WM_QUIT` (the stub's loop exits on it), removes the dialog subtree
-//! — the per-site tail — and hands the shared bookkeeping (depth down,
-//! activation/focus restore, owner invalidation) to [`ModalFrame::finish`].
+//! `EndDialog` writes the result into the fixed guest dialog-result slot, hides
+//! the dialog, hands the shared bookkeeping (depth down, activation/focus
+//! restore) to [`ModalFrame::finish`], and puts the `WM_QUIT` that ends the
+//! stub's loop first in the queue. The stub then destroys the dialog, so the
+//! guest can still read its controls after `EndDialog`.
 
 use crate::win64_args::arg;
 use anyhow::{Context, Result};
 
 use crate::OuterReturn;
+use crate::capability::PresentAccess;
+use crate::user32::window::{owner_to_be, show_window, window_screen_origin};
 use crate::user32::{
-    BS_DEFPUSHBUTTON, CreateWindowRequest, GuestCallbackRequest, HandlerContext, WM_INITDIALOG,
-    WM_QUIT, WS_CHILD, WS_CLIPCHILDREN, WS_TABSTOP, WS_VISIBLE, WinApiControlSignal,
-    WinApiHandlerResult, WinApiState, WindowClassIdentifier, controls::ControlClassKind,
-    create_window_record, find_window, find_window_mut, window_client_size,
+    BS_DEFPUSHBUTTON, BS_TYPEMASK, CreateWindowRequest, GWLP_HWNDPARENT, GuestCallbackRequest,
+    HandlerContext, WM_INITDIALOG, WS_CHILD, WS_CLIPCHILDREN, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    WinApiControlSignal, WinApiHandlerResult, WinApiState, WindowClassIdentifier,
+    controls::ControlClassKind, create_window_record, find_window, find_window_mut, read_u64,
+    set_window_long_ptr_value, window_client_size,
 };
 use crate::win64_args::{ArgReg, read_arg};
 use wie_pe::resources::{DialogItemTemplate, DialogTemplate, ItemClass};
 
-use super::template::{parse_guest_template, resolve_template};
-use super::{ModalFrame, ModalResult, finish_modal_without_frame};
+use super::template::{named_template, parse_guest_template, resolve_template};
+use super::{ModalFrame, ModalResult};
+
+/// What macOS puts above the client area of a titled window.
+const TITLE_BAR_HEIGHT: i32 = 32;
 
 /// Handles `USER32.dll!CreateDialogParamA`.
 pub fn handle_create_dialog_param_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -46,12 +53,19 @@ fn handle_create_dialog_param_impl(
 ) -> Result<WinApiHandlerResult> {
     let (instance_handle, template_value, parent_handle, dialog_proc, init_param) =
         read_create_dialog_args(ctx, api_name)?;
-    let template = resolve_template(
-        ctx.state,
-        ctx.environment.image_base,
-        instance_handle,
-        template_value,
-    );
+    let named = if template_value >> 16 == 0 {
+        None
+    } else {
+        named_template(ctx, instance_handle, template_value, unicode)?
+    };
+    let template = named.unwrap_or_else(|| {
+        resolve_template(
+            ctx.state,
+            ctx.environment.image_base,
+            instance_handle,
+            template_value,
+        )
+    });
     create_dialog_from_template(
         ctx,
         &template,
@@ -151,6 +165,11 @@ fn create_dialog_from_template(
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
 
+    // Only the in-guest `DialogBox` loop calls from the stub code.
+    let stack = engine.read_rsp().context("failed to read RSP")?;
+    let caller = read_u64(engine, stack).context("failed to read the return address")?;
+    let modal = state.window_state().dialog_loop_code.contains(&caller);
+
     let (dialog_hwnd, subtree) = build_dialog_window(
         state,
         template,
@@ -158,6 +177,7 @@ fn create_dialog_from_template(
         instance_handle,
         dialog_proc,
         unicode,
+        modal,
     )?;
 
     if dialog_hwnd == 0 {
@@ -184,20 +204,29 @@ fn create_dialog_from_template(
     // it focus and passes it as WM_INITDIALOG's wParam, so the first
     // keystrokes land on the dialog instead of the owner and GetFocus() reads
     // a control.
+    // A page inside another window takes neither.
     let first_tabstop = first_tabstop_child(state, dialog_hwnd);
-    let (frame, _signal) = ModalFrame::activate(
-        state,
-        engine,
-        dialog_hwnd,
-        (first_tabstop != 0).then_some(first_tabstop),
-        &subtree,
-    )?;
-    // Store the frame so EndDialog's shared teardown (`ModalFrame::finish`)
-    // can restore the owner and the focus when this dialog closes.
-    state
-        .window_state()
-        .modal_frames
-        .insert(crate::handles::Hwnd::from(dialog_hwnd), frame);
+    if modal || !is_child(template.style) {
+        let (mut frame, _signal) = ModalFrame::activate(
+            state,
+            engine,
+            dialog_hwnd,
+            (first_tabstop != 0).then_some(first_tabstop),
+            &subtree,
+        )?;
+        if modal {
+            let owner = owner_to_be(state, parent_handle).unwrap_or(0);
+            frame.make_modal(state, owner);
+        }
+        // Store the frame so EndDialog's shared teardown (`ModalFrame::finish`)
+        // can restore the owner and the focus when this dialog closes.
+        state
+            .window_state()
+            .modal_frames
+            .insert(crate::handles::Hwnd::from(dialog_hwnd), frame);
+    }
+    // The callback leaves without `finish`, whose mirror sync the host needs.
+    state.sync_window_mirror();
 
     if dialog_proc == 0 {
         // No dialog proc: nothing to bridge, the dialog just exists.
@@ -252,8 +281,8 @@ pub fn handle_dialog_box_indirect_param_a(
 
 /// Create the dialog window record plus one child per template item.
 ///
-/// The dialog is parented to the owner so it composites into the owner's
-/// present surface via the existing `resolve_window_ancestor` offset walk.
+/// Like `CreateWindowEx`, only a `WS_CHILD` dialog lives inside `parent_handle`;
+/// any other one is a top-level window which that window owns.
 /// Returns the dialog handle and the whole subtree (dialog + children).
 fn build_dialog_window(
     state: &mut WinApiState,
@@ -262,11 +291,24 @@ fn build_dialog_window(
     instance_handle: u64,
     dialog_proc: u64,
     unicode: bool,
+    modal: bool,
 ) -> Result<(u64, Vec<u64>)> {
     let (cx, cy) = (template.pixel_rect.cx, template.pixel_rect.cy);
-    let (x, y) = center_in_owner(state, parent_handle, template, cx, cy);
+    let child = is_child(template.style);
+    let owner = if child {
+        None
+    } else {
+        owner_to_be(state, parent_handle)
+    };
+    let (x, y) = if child {
+        (template.pixel_rect.x, template.pixel_rect.y)
+    } else {
+        center_on_screen(state, owner, cx, cy)
+    };
 
-    let style = template.style | WS_VISIBLE | WS_CLIPCHILDREN;
+    // `DialogBox` shows its dialog whatever the template says.
+    let shown = if modal { WS_VISIBLE } else { 0 };
+    let style = template.style | shown | WS_CLIPCHILDREN;
     let (hwnd, _window_proc, _class_unicode) = create_window_record(
         state,
         CreateWindowRequest {
@@ -274,7 +316,7 @@ fn build_dialog_window(
             title: template.title.clone(),
             style,
             extended_style: template.ex_style,
-            parent_handle,
+            parent_handle: if child { parent_handle } else { 0 },
             menu_handle: 0,
             instance_handle,
             x,
@@ -286,6 +328,14 @@ fn build_dialog_window(
     )?;
     if hwnd == 0 {
         return Ok((0, Vec::new()));
+    }
+
+    if !child {
+        state.register_top_level(crate::handles::Hwnd::from(hwnd));
+    }
+    if let Some(owner) = owner {
+        let api_name = "CreateDialog";
+        let _ = set_window_long_ptr_value(hwnd, GWLP_HWNDPARENT, owner, state, api_name)?;
     }
 
     let mut subtree = vec![hwnd];
@@ -315,10 +365,7 @@ fn build_dialog_item(
         // Unknown control classes have no host-side WndProc; skip them.
         return Ok(None);
     };
-    let mut style = item.style | WS_CHILD | WS_VISIBLE;
-    if matches!(item.class, ItemClass::Button) {
-        style |= WS_TABSTOP;
-    }
+    let style = item.style | WS_CHILD;
     let (hwnd, _window_proc, _class_unicode) = create_window_record(
         state,
         CreateWindowRequest {
@@ -342,7 +389,7 @@ fn build_dialog_item(
         window.client_rect = (0, 0, item.pixel_rect.cx, item.pixel_rect.cy);
         // BS_DEFPUSHBUTTON marks the dialog's Enter default button (the
         // control state is created lazily; record it here for IsDialogMessage).
-        if matches!(item.class, ItemClass::Button) && style & BS_DEFPUSHBUTTON != 0 {
+        if matches!(item.class, ItemClass::Button) && style & BS_TYPEMASK == BS_DEFPUSHBUTTON {
             state
                 .window_state()
                 .control_states
@@ -386,27 +433,33 @@ fn first_tabstop_child(state: &WinApiState, dialog_hwnd: u64) -> u64 {
     })
 }
 
-/// Center the dialog over its owner; fall back to the template origin.
-fn center_in_owner(
-    state: &mut WinApiState,
-    parent_handle: u64,
-    template: &DialogTemplate,
-    cx: i32,
-    cy: i32,
-) -> (i32, i32) {
-    let (owner_w, owner_h) = if parent_handle != 0 {
-        window_client_size(state, parent_handle)
-    } else {
-        (0, 0)
+/// Whether a dialog of this style lives inside its parent.
+fn is_child(style: u32) -> bool {
+    style & (WS_CHILD | WS_POPUP) == WS_CHILD
+}
+
+/// Center a dialog over its owner, or on the screen without one, with its title
+/// bar inside the work area.
+fn center_on_screen(state: &mut WinApiState, owner: Option<u64>, cx: i32, cy: i32) -> (i32, i32) {
+    let over = owner.and_then(|owner| {
+        let (x, y) = window_screen_origin(state, owner)?;
+        let (width, height) = window_client_size(state, owner);
+        Some((x, y, width, height))
+    });
+    let anchor = over.unwrap_or_default();
+    let anchor = crate::monitors::rect_of(anchor.0, anchor.1, anchor.2, anchor.3);
+    let work = state.display.nearest_monitor(anchor).1.work;
+    let around = if over.is_some() { anchor } else { work };
+    let middle = |low: i32, high: i32, size: i32| {
+        let space = high.saturating_sub(low).saturating_sub(size);
+        low.saturating_add(space.saturating_div(2))
     };
-    if owner_w >= cx && owner_h >= cy {
-        (
-            owner_w.saturating_sub(cx).saturating_div(2),
-            owner_h.saturating_sub(cy).saturating_div(2),
-        )
-    } else {
-        (template.pixel_rect.x, template.pixel_rect.y)
-    }
+    let x = middle(around.0, around.2, cx).min(work.2.saturating_sub(cx));
+    let y = middle(around.1, around.3, cy).min(work.3.saturating_sub(cy));
+    (
+        x.max(work.0),
+        y.max(work.1.saturating_add(TITLE_BAR_HEIGHT)),
+    )
 }
 
 /// Handles `USER32.dll!EndDialog`.
@@ -416,93 +469,48 @@ pub fn handle_end_dialog(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let dialog_hwnd = read_arg(engine, ArgReg::Rcx, "EndDialog")?;
     let result = read_arg(engine, ArgReg::Rdx, "EndDialog")?;
 
-    let is_dialog = find_window(state, dialog_hwnd).is_some_and(|w| w.dialog_proc != 0);
-    let return_value = if is_dialog {
-        let result = u64::from(u32::try_from(result & u64::from(u32::MAX)).unwrap_or(0));
-        tracing::info!(
-            target: "wiegui",
-            hwnd = dialog_hwnd,
-            result,
-            "EndDialog"
-        );
+    if find_window(state, dialog_hwnd).is_none_or(|w| w.dialog_proc == 0) {
+        return ctx.finish(0);
+    }
+    let result = result & u64::from(u32::MAX);
+    tracing::info!(target: "wiegui", hwnd = dialog_hwnd, result, "EndDialog");
+
+    let frames = &mut state.window_state().modal_frames;
+    let Some(frame) = frames.remove(&crate::handles::Hwnd::from(dialog_hwnd)) else {
+        // A page inside another window, or a dialog that already ended.
+        if let Some(request) = show_window(state, engine, dialog_hwnd, 0, 1)? {
+            return Err(WinApiControlSignal::from(request).into());
+        }
+        return ctx.finish(1);
+    };
+
+    if frame.modal {
         // Write the result where the in-guest stub reads it after WM_QUIT.
         let result_va = state.window_state().dialog_result_va;
         if result_va != 0 {
-            let low = u32::try_from(result & u64::from(u32::MAX)).unwrap_or(0);
+            let low = u32::try_from(result).unwrap_or(0);
             drop(engine.mem_write(result_va, &low.to_le_bytes()));
         }
+        // The dialog's modal loop runs on THIS thread.
+        let tid = state.kernel.threads.current_tid();
+        state.lock_message_queue().push_quit_first(tid, result);
+    }
 
-        // Post WM_QUIT — the modal stub's GetMessage loop exits on it. It
-        // goes to THIS thread's queue (the dialog's modal loop runs here).
-        {
-            let tid = state.kernel.threads.current_tid();
-            let mut queue = state.lock_message_queue();
-            queue.push_to(tid, crate::handles::Hwnd::NULL, WM_QUIT, result, 0)?;
-        }
+    if let Some(window) = find_window_mut(state, dialog_hwnd) {
+        window.visible = false;
+    }
+    state.request_host_sync();
 
-        // Remove the dialog subtree (the per-site tail). The owner rerender
-        // that used to live here (erase + full-subtree invalidation) moved
-        // into `ModalFrame::finish` below — the shared down half.
-        let _owner = remove_dialog_subtree(state, dialog_hwnd);
-
-        // Shared "down" half: dialog depth down, activation restored to the
-        // owner, focus handed back when the dialog took it, and the owner
-        // invalidated with the erase pattern so its next repaint erases the
-        // dialog region. The frame was stored by the builder's activate. The
-        // result-slot write + WM_QUIT ordering above is pinned by the dialog
-        // micro-suite — the quit is already queued when a bridged focus
-        // message (below) runs, so the modal loop still exits afterwards.
-        let modal_result = if result == 0 {
-            ModalResult::Cancel
-        } else {
-            ModalResult::Ok(result)
-        };
-        if let Some(frame) = state
-            .window_state()
-            .modal_frames
-            .remove(&crate::handles::Hwnd::from(dialog_hwnd))
-        {
-            if let Some(signal) = frame.finish(state, engine, modal_result)? {
-                return Err(signal.into());
-            }
-        } else {
-            // No frame (a hand-built dialog or a double close): still balance
-            // the depth so a stale depth cannot swallow the next command.
-            finish_modal_without_frame(state);
-        }
-
-        1
+    // Shared "down" half: dialog depth down, the owner enabled and active again,
+    // and the focus handed back when the dialog took it.
+    let modal_result = if result == 0 {
+        ModalResult::Cancel
     } else {
-        0
+        ModalResult::Ok(result)
     };
-
-    ctx.finish(return_value)
-}
-
-/// Remove `dialog_hwnd` and every descendant window from the runtime state.
-///
-/// Returns the dialog's owner handle (0 when unknown) so the caller can
-/// invalidate it.
-fn remove_dialog_subtree(state: &mut WinApiState, dialog_hwnd: u64) -> u64 {
-    let owner = find_window(state, dialog_hwnd).map_or(0, |w| w.parent_handle.as_u64());
-    let mut doomed: Vec<crate::handles::Hwnd> = vec![crate::handles::Hwnd::from(dialog_hwnd)];
-    loop {
-        let before = doomed.len();
-        for window in &state.window_state().windows {
-            if doomed.contains(&window.parent_handle) && !doomed.contains(&window.handle) {
-                doomed.push(window.handle);
-            }
-        }
-        if doomed.len() == before {
-            break;
-        }
+    if let Some(signal) = frame.finish(state, engine, modal_result)? {
+        state.sync_window_mirror();
+        return Err(signal.into());
     }
-    state
-        .window_state()
-        .windows
-        .retain(|w| !doomed.contains(&w.handle));
-    for hwnd in doomed {
-        state.window_state().control_states.remove(&hwnd);
-    }
-    owner
+    ctx.finish(1)
 }
