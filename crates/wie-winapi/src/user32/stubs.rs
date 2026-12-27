@@ -50,22 +50,6 @@ pub fn handle_change_display_settings_ex_w(
     let _flags = ctx.engine.read_r9()?;
     ctx.finish(0) // DISP_CHANGE_SUCCESSFUL
 }
-/// Handles `USER32.dll!DestroyCursor` — TRUE for a cursor handle.
-///
-/// WIE's cursors are one shared fake handle
-/// ([`super::FAKE_CURSOR_HANDLE`]): `LoadCursorA/W` hands the same value to
-/// every caller and nothing is per-cursor, so there is nothing to free. That
-/// matches the Windows contract for a cursor the caller does not own —
-/// `DestroyCursor` must not destroy a shared cursor and still reports success —
-/// and a NULL handle is the failure Windows reports for it.
-pub fn handle_destroy_cursor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let cursor = ctx.engine.read_rcx()?;
-    if cursor == 0 {
-        return ctx.finish(0);
-    }
-    tracing::debug!(target: "wiegui", cursor, "DestroyCursor");
-    ctx.finish(1)
-}
 /// Handles `USER32.dll!CopyImage` — no image copying; returns NULL.
 pub fn handle_copy_image(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _image = ctx.engine.read_rcx()?;
@@ -73,28 +57,6 @@ pub fn handle_copy_image(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let _cx = ctx.engine.read_r8()?;
     let _cy = ctx.engine.read_r9()?;
     ctx.finish(0)
-}
-/// Handles `USER32.dll!CreateIconFromResource`.
-///
-/// shortcut: every icon is the one shared handle, as for `LoadIcon`; keep the
-/// pixels once something draws an icon.
-pub fn handle_create_icon_from_resource(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
-    let bits = ctx.engine.read_rcx()?;
-    let bytes = ctx.engine.read_rdx()? & 0xffff_ffff;
-    let made = bits != 0 && bytes != 0;
-    ctx.finish(if made { super::FAKE_CURSOR_HANDLE } else { 0 })
-}
-/// Handles `USER32.dll!CreateIconIndirect`: the shared handle, for an `ICONINFO`
-/// that has the mask Windows requires.
-pub fn handle_create_icon_indirect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    /// `ICONINFO.hbmMask`.
-    const MASK: u64 = 16;
-    let info = ctx.engine.read_rcx()?;
-    let made =
-        info != 0 && crate::guest_memory::read_u64(ctx.engine, info.saturating_add(MASK))? != 0;
-    ctx.finish(if made { super::FAKE_CURSOR_HANDLE } else { 0 })
 }
 /// Write the session's single DEVMODEW at `mode_va`.
 ///
@@ -253,11 +215,6 @@ pub fn handle_enum_display_settings_a(ctx: &mut HandlerContext<'_>) -> Result<Wi
     engine
         .mem_write(mode_va, &buf)
         .context("failed to write DEVMODEA")?;
-    ctx.finish(1)
-}
-/// Handles `USER32.dll!FlashWindowEx` — no-op success.
-pub fn handle_flash_window_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _flash_info = ctx.engine.read_rcx()?;
     ctx.finish(1)
 }
 /// Handles `USER32.dll!GetClassInfoExW` — resolves the registered class and
@@ -2002,14 +1959,19 @@ mod display_settings_tests {
             call(
                 &mut engine,
                 &mut state,
-                handle_destroy_cursor,
+                crate::user32::icons::handle_destroy_icon,
                 &[crate::user32::FAKE_CURSOR_HANDLE]
             ),
             1,
             "the shared cursor is left alone and the call succeeds"
         );
         assert_eq!(
-            call(&mut engine, &mut state, handle_destroy_cursor, &[0]),
+            call(
+                &mut engine,
+                &mut state,
+                crate::user32::icons::handle_destroy_icon,
+                &[0]
+            ),
             0,
             "a NULL cursor fails"
         );
@@ -2525,12 +2487,6 @@ pub fn handle_send_input(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     ctx.finish(count)
 }
 
-/// Handles `USER32.dll!MessageBeep` — sound is the host's business; success.
-pub fn handle_message_beep(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _type = ctx.engine.read_rcx()?;
-    ctx.finish(1)
-}
-
 /// Handles `USER32.dll!AllowSetForegroundWindow` — the foreground lock is not
 /// modelled, so any caller may set the foreground window.
 pub fn handle_allow_set_foreground_window(
@@ -2763,13 +2719,6 @@ pub fn handle_set_menu_default_item(ctx: &mut HandlerContext<'_>) -> Result<WinA
     let _item = ctx.engine.read_rdx()?;
     let _position = ctx.engine.read_r8()?;
     ctx.finish(1)
-}
-
-/// Handles `USER32.dll!CopyIcon` — cursors and icons are one shared fake handle
-/// ([`super::FAKE_CURSOR_HANDLE`]), so a copy is the same handle back.
-pub fn handle_copy_icon(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let icon = ctx.engine.read_rcx()?;
-    ctx.finish(icon)
 }
 
 /// Handles `USER32.dll!GetIconInfo` — no icon bitmap masks exist to report.

@@ -33,9 +33,8 @@ pub fn handle_load_cursor_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 ///
 /// Win64 ABI: `rcx` = hinst, `rdx` = icon/cursor name. The name is either a
 /// MAKEINTRESOURCE (high 16 bits zero → the low word is the resource id) or a
-/// string pointer (UTF-8/CP1252 for A, UTF-16LE for W). The image is not
-/// parsed yet, so every request resolves to the shared fake handle; the decode
-/// exists to consume the argument faithfully and log what real apps ask for.
+/// string pointer (UTF-8/CP1252 for A, UTF-16LE for W). A picture the module
+/// does not have resolves to the shared `fake_handle`.
 fn handle_load_image_like_impl(
     ctx: &mut HandlerContext<'_>,
     api_name: &str,
@@ -56,8 +55,12 @@ fn handle_load_image_like_impl(
         "{api_name}"
     );
 
-    // `LoadCursor(NULL, IDC_*)`: the handle has to say which shape it is.
-    let handle = if fake_handle == FAKE_CURSOR_HANDLE && instance_handle == 0 {
+    let is_cursor = fake_handle == FAKE_CURSOR_HANDLE;
+    let handle = if instance_handle != 0 {
+        super::icons::load(ctx, (instance_handle, name_raw, wide), is_cursor, 0)?
+            .unwrap_or(fake_handle)
+    } else if is_cursor {
+        // `LoadCursor(NULL, IDC_*)`: the handle has to say which shape it is.
         super::stock_cursor_handle(u64::from(resource_id))
     } else {
         fake_handle
@@ -350,31 +353,28 @@ pub fn handle_load_image_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 pub fn handle_load_image_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     handle_load_image(ctx, "LoadImageW")
 }
+/// Handles `USER32.dll!LoadImageA` and `LoadImageW`.
 pub(crate) fn handle_load_image(
     ctx: &mut HandlerContext<'_>,
     api_name: &str,
 ) -> Result<WinApiHandlerResult> {
+    const IMAGE_ICON: u64 = 1;
+    const IMAGE_CURSOR: u64 = 2;
     let engine = &mut *ctx.engine;
-    let _instance_handle = read_arg(engine, ArgReg::Rcx, api_name)?;
-
-    let _image_name_va = read_arg(engine, ArgReg::Rdx, api_name)?;
-
-    let _image_type = read_arg(engine, ArgReg::R8, api_name)?;
-
-    let _desired_width = read_arg(engine, ArgReg::R9, api_name)?;
-
-    // Win64 arguments 5 and 6 are desired height and load flags.
-    // For bootstrap purposes, return a stable non-null image handle.
-    ctx.finish(FAKE_IMAGE_HANDLE)
-}
-/// Handles `USER32.dll!DestroyIcon`.
-pub fn handle_destroy_icon(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let icon_handle = read_arg(engine, ArgReg::Rcx, "DestroyIcon")?;
-
-    let return_value = u64::from(icon_handle != 0);
-
-    ctx.finish(return_value)
+    let instance = read_arg(engine, ArgReg::Rcx, api_name)?;
+    let name = read_arg(engine, ArgReg::Rdx, api_name)?;
+    let kind = read_arg(engine, ArgReg::R8, api_name)? & 0xffff_ffff;
+    let width = read_arg(engine, ArgReg::R9, api_name)?;
+    let wide = api_name.ends_with('W');
+    let handle = match kind {
+        IMAGE_CURSOR if instance == 0 && name >> 16 == 0 => super::stock_cursor_handle(name),
+        IMAGE_ICON | IMAGE_CURSOR if instance != 0 => {
+            super::icons::load(ctx, (instance, name, wide), kind == IMAGE_CURSOR, width)?
+                .unwrap_or(FAKE_IMAGE_HANDLE)
+        }
+        _ => FAKE_IMAGE_HANDLE,
+    };
+    ctx.finish(handle)
 }
 /// Handles `USER32.dll!GetDialogBaseUnits`.
 pub fn handle_get_dialog_base_units(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
