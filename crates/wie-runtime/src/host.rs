@@ -53,12 +53,13 @@
 pub use wie_winapi::port::{
     ClipItem, ClipKind, Composition, DesktopRequest, Dimension, DisplayMetrics, FileDialogFilter,
     FileDialogPick, FileDialogRequest, FrameStyle, HOST_GEOMETRY_WPARAM, HostClipboard, HostShow,
-    Hwnd, IRect, Icon, ImageFile, MessageQueueIdlePolicy, Progress, RawInputPost, RawMouseButton,
-    RawMouseReport, SurfaceFrame, TaskDialogPick, TaskDialogRequest, TrayIcon, VolumeConfig,
-    WakeCallback, WinMsg, WindowLook, bottle_root_from_env, drive_d_from_env, guest_path_to_host,
-    host_path_to_guest, host_scale, is_legacy_keyboard_input_excluded,
-    is_legacy_mouse_input_excluded, is_winapi_implemented, post_raw_keyboard_event,
-    post_raw_mouse_event, seed_default_skeleton, set_host_clipboard, set_host_dark,
+    Hwnd, IRect, Icon, ImageFile, MAX_OTHERS, MessageQueueIdlePolicy, Monitor, Progress,
+    RawInputPost, RawMouseButton, RawMouseReport, SurfaceFrame, TaskDialogPick, TaskDialogRequest,
+    TrayIcon, VolumeConfig, WakeCallback, WinMsg, WindowLook, bottle_root_from_env,
+    drive_d_from_env, guest_path_to_host, host_path_to_guest, host_scale,
+    is_legacy_keyboard_input_excluded, is_legacy_mouse_input_excluded, is_winapi_implemented,
+    post_raw_keyboard_event, post_raw_mouse_event, rect_of, seed_default_skeleton,
+    set_host_clipboard, set_host_dark,
 };
 
 // The process-wide GPU device and the guest render targets, published for the

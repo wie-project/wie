@@ -62,6 +62,19 @@ impl GuestHandle {
         }
     }
 
+    /// Tell the guest about the displays the Mac has now.
+    pub fn set_displays(&self, display: wie_winapi::port::DisplayMetrics) {
+        if let Ok(mut state) = self.state.lock() {
+            state.set_display_metrics(display);
+        }
+        let message = wie_winapi::port::WinMsg::WM_DISPLAYCHANGE.as_u32();
+        let half = |side: i32| u64::from(side as u16);
+        let size = half(display.width) | half(display.height) << 16;
+        for (hwnd, ..) in self.guest_top_level_windows() {
+            self.post_message(hwnd, message, 32, size);
+        }
+    }
+
     /// Whether a thread still has `(message, wparam)` in its queue. After a mark posted behind other messages is gone, those were dispatched.
     #[must_use]
     pub fn is_queued(&self, message: u32, wparam: u64) -> bool {

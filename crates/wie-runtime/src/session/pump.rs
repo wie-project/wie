@@ -734,6 +734,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                 clock_table_va,
             ));
         }
+        crate::guest_stubs::refresh_metrics(core)?;
         Ok(index)
     }
 
