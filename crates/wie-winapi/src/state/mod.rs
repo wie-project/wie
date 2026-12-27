@@ -732,6 +732,10 @@ impl WinApiState {
         self.dll_states.get_or_init::<WindowState>(DllId::Window)
     }
 
+    pub(crate) fn desktop(&mut self) -> &mut crate::desktop::DesktopState {
+        &mut self.window_state().desktop
+    }
+
     /// Mutable read-only-fallback access — `None` if never initialized (the
     /// mirror sync's write-back path).
     pub fn try_window_state_mut(&mut self) -> Option<&mut WindowState> {

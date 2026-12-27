@@ -39,6 +39,7 @@ pub mod ctapi32;
 // Direct3D 10 / 10.1 / 10core: a thin device facade over the D3D11 stack.
 pub mod d3d10;
 mod dark_mode;
+mod desktop;
 mod dpi;
 // Direct3D 11: device, resources and the immediate/deferred context, executed
 // on `safe-metal` through `gpu::shader`'s DXBC/DXIL front end.
