@@ -15,18 +15,23 @@
 //!   and `DefDlgProc`.
 //! * [`api`] — the `GetDlgItem*` / `SetDlgItemText*` / `SendDlgItemMessageA/W`
 //!   accessors.
-//! * [`paint`] — face + border painting into the owner surface.
+//! * [`paint`] — face + border painting.
 //!
 //! Deferred (documented in the structural-tier design): mnemonics, arrow-key
 //! navigation, `WM_GETDLGCODE`-driven navigation.
 
-use crate::OuterReturn;
 use crate::handles::Hwnd;
 use crate::state::WindowFlags;
+use crate::user32::window::{WA_INACTIVE, default_activate, owner_of};
+use crate::user32::wm::WinMsg;
 use crate::user32::{
-    WinApiControlSignal, WinApiState, deliver_focus_change, find_window, find_window_mut,
+    GuestCallbackRequest, IDCANCEL, WM_CLOSE, WM_COMMAND, WS_DISABLED, WinApiControlSignal,
+    WinApiState, deliver_focus_change, find_window, find_window_mut, message,
 };
+use crate::{OuterReturn, WindowRecord};
 use anyhow::Result;
+
+const WM_ACTIVATE: u32 = WinMsg::WM_ACTIVATE.as_u32();
 
 mod api;
 mod modal;
@@ -77,6 +82,10 @@ pub(crate) struct ModalFrame {
     pub(crate) focus: Option<Hwnd>,
     /// The windows invalidated at activation (the first-paint subtree).
     pub(crate) subtree: Vec<Hwnd>,
+    /// A `DialogBox` loop runs this dialog, and ends when it closes.
+    pub(crate) modal: bool,
+    /// The owner this dialog disabled, enabled again when it closes.
+    pub(crate) disabled_owner: Option<Hwnd>,
 }
 
 impl ModalFrame {
@@ -116,9 +125,10 @@ impl ModalFrame {
         // active at activation (the native-bridge shape, where the panel
         // covers the active window).
         let previous_active = state.window_state().active_window_handle;
-        let owner = find_window(state, dialog_hwnd)
-            .filter(|window| window.parent_handle != Hwnd::NULL)
-            .map_or(previous_active, |window| window.parent_handle);
+        let owner = match owner_of(state, dialog_hwnd) {
+            0 => previous_active,
+            owner => Hwnd::from(owner),
+        };
 
         {
             let mut queue = state.lock_message_queue();
@@ -156,8 +166,32 @@ impl ModalFrame {
             previous_active: owner,
             focus: focus_hwnd.map(Hwnd::from),
             subtree: subtree.iter().map(|&hwnd| Hwnd::from(hwnd)).collect(),
+            modal: false,
+            disabled_owner: None,
         };
         Ok((frame, signal))
+    }
+
+    /// Make this the dialog of a `DialogBox` call: `owner` takes no input until
+    /// it closes.
+    // shortcut: the owner gets no WM_ENABLE, until an app is found to rely on it.
+    fn make_modal(&mut self, state: &mut WinApiState, owner: u64) {
+        self.modal = true;
+        if let Some(window) = find_window_mut(state, owner)
+            && window.style & WS_DISABLED == 0
+        {
+            window.style |= WS_DISABLED;
+            self.disabled_owner = Some(Hwnd::from(owner));
+        }
+    }
+
+    /// Undo [`Self::make_modal`]'s hold on the owner.
+    fn enable_owner(&self, state: &mut WinApiState) {
+        if let Some(owner) = self.disabled_owner
+            && let Some(window) = find_window_mut(state, owner.as_u64())
+        {
+            window.style &= !WS_DISABLED;
+        }
     }
 
     /// Finish this modal session: the shared "down" half symmetric to
@@ -198,6 +232,8 @@ impl ModalFrame {
                 "dialog depth down"
             );
         }
+
+        self.enable_owner(state);
 
         // Restore activation to the window that owned the modal.
         state.window_state().active_window_handle = self.previous_active;
@@ -279,6 +315,98 @@ impl ModalFrame {
 pub(crate) fn finish_modal_without_frame(state: &mut WinApiState) {
     let mut queue = state.lock_message_queue();
     queue.dialog_depth = queue.dialog_depth.saturating_sub(1);
+}
+
+/// The call of a dialog's procedure with one message.
+#[must_use]
+pub(crate) fn proc_request(
+    dialog: &WindowRecord,
+    message: u32,
+    word_parameter: u64,
+    long_parameter: u64,
+) -> GuestCallbackRequest {
+    let window_handle = dialog.handle.as_u64();
+    GuestCallbackRequest {
+        callback_address: dialog.dialog_proc,
+        window_handle,
+        message,
+        word_parameter,
+        long_parameter,
+        unicode: dialog.dialog_unicode,
+        outer_return: OuterReturn::DialogMessage {
+            window_handle,
+            message,
+            word_parameter,
+        },
+    }
+}
+
+/// `DefDlgProc`: what happens to a message the dialog's procedure did not handle.
+pub(crate) fn default_message(
+    state: &mut WinApiState,
+    engine: &mut dyn wie_cpu::CpuEngine,
+    dialog: u64,
+    message: u32,
+    word_parameter: u64,
+) -> Result<Option<GuestCallbackRequest>> {
+    if find_window(state, dialog).is_none() {
+        return Ok(None);
+    }
+    match message {
+        // The close button cancels, unless the dialog greyed Cancel out.
+        WM_CLOSE => {
+            let cancel = state
+                .window_state()
+                .windows
+                .iter()
+                .find(|w| w.parent_handle == Hwnd::from(dialog) && w.menu_handle == IDCANCEL)
+                .map(|w| (w.handle.as_u64(), w.style & WS_DISABLED == 0));
+            if let (button, true) = cancel.unwrap_or((0, true)) {
+                state.post_message(Hwnd::from(dialog), WM_COMMAND, IDCANCEL, button)?;
+            }
+            Ok(None)
+        }
+        // The control that had the focus gets it back.
+        WM_ACTIVATE => {
+            let focused = state.window_state().focus_window_handle;
+            let inside = message::descends_from_window(state, focused.as_u64(), dialog);
+            let frames = &mut state.window_state().modal_frames;
+            let mut last = None;
+            if let Some(frame) = frames.get_mut(&Hwnd::from(dialog)) {
+                if inside && word_parameter & 0xffff == WA_INACTIVE {
+                    frame.focus = Some(focused);
+                }
+                last = frame.focus;
+            }
+            let focus = last
+                .map(Hwnd::as_u64)
+                .filter(|&control| find_window(state, control).is_some())
+                .unwrap_or(dialog);
+            let signal = default_activate(state, engine, dialog, word_parameter, focus)?;
+            Ok(match signal {
+                Some(WinApiControlSignal::GuestCallbackRequested { request }) => Some(request),
+                _ => None,
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
+/// A window is gone for good. When it is a dialog that nothing ended, end what
+/// it still holds.
+pub(crate) fn destroyed(state: &mut WinApiState, window: u64) {
+    let frames = &mut state.window_state().modal_frames;
+    let Some(frame) = frames.remove(&Hwnd::from(window)) else {
+        return;
+    };
+    frame.enable_owner(state);
+    finish_modal_without_frame(state);
+    if frame.modal {
+        // Either the guest destroyed it, and its loop must end; or the loop read
+        // the `WM_QUIT` of the application, which the outer loop needs too.
+        let tid = state.kernel.threads.current_tid();
+        state.lock_message_queue().push_quit_first(tid, 0);
+    }
 }
 
 /// The numeric value a modal result contributes to the outer API return of a
