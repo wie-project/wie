@@ -13,7 +13,7 @@ pub(crate) fn pixels(icon: &Icon) -> Option<RgbaImage> {
 }
 
 /// Average `image` down (or repeat its pixels up) to `width` x `height`.
-fn resized(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
+pub(crate) fn resized(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
     let span = |at: u32, from: u32, to: u32| {
         let start = u64::from(at) * u64::from(from) / u64::from(to);
         let end = (u64::from(at) + 1) * u64::from(from) / u64::from(to);

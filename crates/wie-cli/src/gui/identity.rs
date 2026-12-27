@@ -250,6 +250,28 @@ fn icon_geometry(image: &NSImage) -> Option<(f64, f64, isize, isize)> {
     Some((size.width, size.height, wide, high))
 }
 
+/// `image` as an icon file for Finder: one picture of 256 pixels, the size
+/// Windows icons stop at.
+pub(crate) fn icns(image: &RgbaImage) -> Option<Vec<u8>> {
+    const SIDE: u32 = 256;
+    let image = super::cursor::resized(image, SIDE, SIDE);
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, SIDE, SIDE);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(&image.pixels).ok()?;
+    writer.finish().ok()?;
+    // Two nested headers: a tag, and a length that counts the header itself.
+    let picture = u32::try_from(png.len()).ok()?.checked_add(8)?;
+    let mut file = b"icns".to_vec();
+    file.extend(picture.checked_add(8)?.to_be_bytes());
+    file.extend(b"ic08");
+    file.extend(picture.to_be_bytes());
+    file.append(&mut png);
+    Some(file)
+}
+
 /// Decode a PNG stream to non-premultiplied RGBA8.
 ///
 /// `EXPAND` turns palette and sub-byte grayscale images into plain RGB(A)
@@ -332,6 +354,22 @@ mod tests {
             writer.finish().expect("png finish");
         }
         out
+    }
+
+    #[test]
+    fn appkit_reads_the_icon_file() {
+        let red = RgbaImage {
+            width: 32,
+            height: 32,
+            pixels: [255, 0, 0, 255].repeat(32 * 32),
+        };
+        let file = icns(&red).expect("an icon file");
+        let data = objc2_foundation::NSData::with_bytes(&file);
+        let image = NSImage::initWithData(NSImage::alloc(), &data).expect("a picture");
+        assert_eq!(
+            icon_geometry(&image).map(|(_, _, wide, high)| (wide, high)),
+            Some((256, 256))
+        );
     }
 
     #[test]
