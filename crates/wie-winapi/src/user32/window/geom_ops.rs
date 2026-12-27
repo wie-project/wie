@@ -8,6 +8,7 @@ use crate::OuterReturn;
 use crate::capability::PresentAccess;
 use crate::kernel32::low_u32;
 use crate::state::WindowFlags;
+use crate::user32::controls::layout_combo;
 use crate::user32::{
     Context, FAKE_WINDOW_HANDLE, GuestCallbackRequest, HandlerContext, Result, WinApiControlSignal,
     WinApiHandlerResult, WinApiState, low_i32,
@@ -97,6 +98,7 @@ pub fn handle_move_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     } else {
         false
     };
+    layout_combo(state, window_handle);
 
     // Host-forwarding: a moved/resized TOP-LEVEL window drives the winit
     // window, so record the new geometry and wake the presenter (the same
@@ -300,6 +302,10 @@ pub(super) fn place_window(
         if geometry_changed && !top_level {
             owner_to_repaint = Some(window.parent_handle.as_u64());
         }
+    }
+
+    if resized {
+        layout_combo(state, window_handle);
     }
 
     if flags & SWP_NOREDRAW == 0 && (geometry_changed || visible_changed) {

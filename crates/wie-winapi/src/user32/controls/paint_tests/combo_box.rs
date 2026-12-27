@@ -1,20 +1,4 @@
-//! COMBOBOX painting.
-//!
-//! The relocated `paint.rs` COMBOBOX arm is three lines — paint the released
-//! face + border, render the FIRST item's text, done — and it has no direct
-//! coverage. Two things are worth pinning:
-//!
-//! * an EMPTY item list must render (the face + border) instead of panicking
-//!   on `items.first().map_or("", …)`'s empty side, and
-//! * the caption is the FIRST item's text, NOT the selected one — a combo with
-//!   a selection of 2 and no items, or with a selection pointing at a
-//!   different item, still shows item 0.
-//!
-//! NOTE: there is no dropdown state in WIE. `ControlState::ComboBox` carries
-//! only `items` + `sel_index` — no "dropped/open" flag, no drop-list window,
-//! and no drop-arrow chrome in the paint — so the only paintable state is the
-//! closed one and that is what these tests cover. A future dropdown
-//! implementation has to extend this file, not assume it was covered.
+//! COMBOBOX: painting, and its list and field.
 
 use super::{
     BTNFACE, BTNSHADOW, count_off_fill, frame_pixel, guest_ansi, paint, published, push_control,
@@ -69,7 +53,7 @@ fn an_empty_combo_paints_its_face_without_panicking() {
     assert_eq!(
         count_off_fill(
             &frame,
-            IRect::from_xywh(X + 1, Y + 1, WIDTH - 2, HEIGHT - 2),
+            IRect::from_xywh(X + 1, Y + 1, WIDTH - 20, HEIGHT - 2),
             BTNFACE
         ),
         0,
@@ -77,16 +61,11 @@ fn an_empty_combo_paints_its_face_without_panicking() {
     );
 }
 
-/// The combo's caption is the FIRST item — a combo with items but no
-/// selection shows item 0, and a selection pointing elsewhere does NOT change
-/// what the closed face shows. This is the relocated arm's actual behaviour and
-/// it is deliberately not "the selected item" (WIE draws item 0 regardless).
+/// The closed combo shows the selected item, and nothing without a selection.
 #[test]
 fn the_combo_shows_the_selected_item_not_the_first_one() {
     let mut engine = super::test_engine();
     let (mut state, top, combo) = combo();
-    // Deliberately unequal lengths: the assertion below compares ink footprint,
-    // which is only decisive when the two captions cannot render alike.
     for text in ["a", "bbbbbbbb", "c"] {
         let address = guest_ansi(&mut engine, text);
         send(
@@ -101,26 +80,13 @@ fn the_combo_shows_the_selected_item_not_the_first_one() {
     paint(&mut engine, &mut state, combo);
     let frame = published(&mut state, top);
 
-    let interior = IRect::from_xywh(X + 1, Y + 1, WIDTH - 2, HEIGHT - 2);
+    // Without the button at the right.
+    let interior = IRect::from_xywh(X + 1, Y + 1, WIDTH - 20, HEIGHT - 2);
     let ink_before = count_off_fill(&frame, interior, BTNFACE);
-    assert!(
-        ink_before > 0,
-        "a combo with items renders the first item's caption"
-    );
-    // The caption starts at the 4 px left padding, so ink must appear in the
-    // left half of the face — not centred, not at the right edge.
-    let left_half = IRect::from_xywh(X + 1, Y + 1, 40, HEIGHT - 2);
-    assert!(
-        count_off_fill(&frame, left_half, BTNFACE) > 0,
-        "the combo caption is drawn at the 4 px left padding (left-aligned)"
-    );
+    assert_eq!(ink_before, 0, "no selection, no caption");
 
     // Selecting item 1 ("bbbbbbbb") must repaint the caption with *that*
-    // item's text. Index 1, not 2 — index 2 is "c", also one character, so it
-    // could not be told apart from the initial caption by footprint.
-    // WIE previously painted `items.first()` unconditionally, so a combo whose
-    // selection was index 2 still displayed item 0 — a divergence from real
-    // Windows, where a combo shows the selected item.
+    // item's text.
     send(
         &mut engine,
         &mut state,
@@ -134,19 +100,16 @@ fn the_combo_shows_the_selected_item_not_the_first_one() {
 
     assert!(
         count_off_fill(&after, interior, BTNFACE) > ink_before,
-        "CB_SETCURSEL must repaint the combo's caption with the selected item, \
-         not the first (a 1-char caption inked {ink_before} px, the selected \
-         8-char one must ink more)"
+        "CB_SETCURSEL must repaint the combo's caption with the selected item"
     );
-    assert!(
-        count_off_fill(&after, interior, BTNFACE) > 0,
-        "the selected item's caption still renders"
-    );
+    // The caption starts at the 4 px left padding.
+    let left_half = IRect::from_xywh(X + 1, Y + 1, 40, HEIGHT - 2);
+    assert!(count_off_fill(&after, left_half, BTNFACE) > 0);
     // Bottom-right of the face: a left-aligned caption starting at the 4 px
     // padding cannot reach here, at any caption length. (Sampling mid-face at a
     // fixed x is not safe — a long selected item legitimately inks that pixel.)
     assert_eq!(
-        frame_pixel(&after, X + WIDTH - 5, Y + HEIGHT - 5),
+        frame_pixel(&after, X + WIDTH - 25, Y + HEIGHT - 5),
         BTNFACE,
         "the face is still COLOR_BTNFACE with items present"
     );
@@ -201,5 +164,63 @@ fn adding_an_item_repaints_the_whole_combo_face() {
         frame_pixel(&frame, X + 100, Y + 3),
         BTNFACE,
         "the erased face is COLOR_BTNFACE where no glyph ink landed"
+    );
+}
+
+/// Items of a `CBS_SORT` combo stay sorted with their data; the messages find
+/// them, and what is selected shows in the field, which the user can edit.
+#[test]
+fn an_editable_combo_keeps_its_items_and_its_field_together() {
+    const CBS_SORT: u32 = 0x0100;
+    const CBS_DROPDOWN: u32 = 0x0002;
+    let mut engine = super::test_engine();
+    let mut state = super::test_state();
+    // The height a program gives is that of the open list.
+    let at = (X, Y, WIDTH, 90);
+    let style = CBS_SORT | CBS_DROPDOWN;
+    let (_top, combo) = super::push_control_with_style(&mut state, "COMBOBOX", style, at, "");
+    let mut ask = |state: &mut crate::WinApiState, message: WinMsg, word: u64, text: &str| {
+        let address = guest_ansi(&mut engine, text);
+        send(&mut engine, state, combo, message.as_u32(), word, address)
+    };
+    for (at, text) in [(0, "pear"), (0, "Apple"), (1, "fig")] {
+        assert_eq!(ask(&mut state, WinMsg::CB_ADDSTRING, 0, text), at);
+    }
+    let any = u64::MAX;
+    assert_eq!(ask(&mut state, WinMsg::CB_FINDSTRING, any, "FI"), 1);
+    assert_eq!(ask(&mut state, WinMsg::CB_FINDSTRINGEXACT, any, "FI"), any);
+    assert_eq!(ask(&mut state, WinMsg::CB_SELECTSTRING, any, "p"), 2);
+    let text = |state: &mut crate::WinApiState, hwnd: u64| {
+        let window = crate::user32::find_window(state, hwnd).expect("window");
+        (window.control_text.clone(), window.height)
+    };
+    let (shown, height) = text(&mut state, combo);
+    assert_eq!(shown, "pear");
+    assert!(height < 40, "a closed combo is one line high, not {height}");
+
+    // Removing an item above it keeps the selection on the same item.
+    assert_eq!(ask(&mut state, WinMsg::CB_DELETESTRING, 0, ""), 2);
+    assert_eq!(ask(&mut state, WinMsg::CB_GETCURSEL, 0, ""), 1);
+
+    // What is typed in the field is the combo's text.
+    let edit = state
+        .window_state()
+        .windows
+        .iter()
+        .find(|w| w.parent_handle.as_u64() == combo && w.class_name == "EDIT");
+    let edit = edit.expect("the field").handle.as_u64();
+    let typed = crate::user32::controls::dispatch_control_proc(
+        &mut engine,
+        &mut state,
+        edit,
+        WinMsg::WM_CHAR.as_u32(),
+        u64::from(b'x'),
+        0,
+    );
+    drop(typed);
+    assert_eq!(
+        text(&mut state, combo).0,
+        "x",
+        "the selected text is replaced"
     );
 }

@@ -99,6 +99,7 @@ fn set_window_text(
                     crate::user32::controls::edit_set_selection(state, window_handle, -1, -1);
                     crate::user32::controls::edit_reset_invalid_rows(state, window_handle);
                 }
+                crate::user32::controls::combo_text_was_set(state, window_handle);
                 if let Some(old_text) = old_text {
                     crate::user32::controls::invalidate_label_on_text_change(
                         state,
