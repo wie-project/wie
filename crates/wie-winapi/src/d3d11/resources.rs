@@ -454,19 +454,26 @@ pub(super) fn create_shader(
     let mut bytes = vec![0_u8; length];
     read_bytes(&mut *ctx.engine, bytecode, &mut bytes)?;
     let options = TranslateOptions::default();
-    let (program, threads_per_group) = match translate_shader_to_msl(&bytes, &options) {
-        Ok(program) => {
-            let threads = thread_group(&bytes, kind);
-            (Some(program), threads)
-        }
-        Err(error) => {
-            tracing::warn!(
-                target: "wiegui",
-                stage = kind.stage().name(),
-                %error,
-                "D3D11 shader not translated: draws that bind it are no-ops"
-            );
-            (None, None)
+    // A geometry, hull or domain shader cannot be translated on its own: the
+    // pre-pass that emulates it needs the stages it pairs with, so the module is
+    // kept decoded and lowered where they are all bound.
+    let (program, module, threads_per_group) = if kind.is_prepass() {
+        prepass_module(&bytes, kind)
+    } else {
+        match translate_shader_to_msl(&bytes, &options) {
+            Ok(program) => {
+                let threads = thread_group(&bytes, kind);
+                (Some(program), None, threads)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "wiegui",
+                    stage = kind.stage().name(),
+                    %error,
+                    "D3D11 shader not translated: draws that bind it are no-ops"
+                );
+                (None, None, None)
+            }
         }
     };
     let iface = match kind {
@@ -484,11 +491,50 @@ pub(super) fn create_shader(
         object,
         ShaderRecord {
             program,
+            module,
             threads_per_group,
         },
     );
     write_u64(&mut *ctx.engine, out, object)?;
     ctx.finish(S_OK)
+}
+
+/// What creating a shader records: its Metal program, the module a pre-pass
+/// needs, and a compute kernel's threadgroup size.
+type ShaderOutput = (
+    Option<crate::gpu::shader::TranslatedShader>,
+    Option<std::sync::Arc<crate::gpu::shader::ir::ShaderModule>>,
+    Option<(u32, u32, u32)>,
+);
+
+/// A pre-pass stage's decoded module, for the pre-pass to lower at draw time.
+///
+/// `None` — with a `WARN` naming the reason — for a shader whose declarations
+/// the pre-pass cannot emulate: a geometry module that never declares
+/// `dcl_inputprimitive`/`dcl_outputtopology` (or that has a second output
+/// stream, `emit_stream 1+`/`dcl_stream`, which the tokenizer refuses as an
+/// unknown opcode), a hull module without `hs_decls`, or a domain module without
+/// `dcl_tessellator_domain`. A draw that binds a `None` shader is a no-op rather
+/// than an un-expanded draw, which would paint the *wrong* picture instead of
+/// none.
+fn prepass_module(bytecode: &[u8], kind: ShaderKind) -> ShaderOutput {
+    let module = decode_module(bytecode).filter(|module| match kind {
+        ShaderKind::Geometry => module.geometry.is_some(),
+        ShaderKind::Hull => module.hull.is_some(),
+        ShaderKind::Domain => module.domain.is_some(),
+        ShaderKind::Vertex | ShaderKind::Pixel | ShaderKind::Compute => false,
+    });
+    match module {
+        Some(module) => (None, Some(std::sync::Arc::new(module)), None),
+        None => {
+            tracing::warn!(
+                target: "wiegui",
+                stage = kind.stage().name(),
+                "D3D11 shader not lowered: draws that bind it are no-ops"
+            );
+            (None, None, None)
+        }
+    }
 }
 
 /// The `numthreads` a compute kernel declares.

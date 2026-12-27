@@ -8,7 +8,10 @@
 //! shader model 6.x. Metal has neither format, so the pipeline that binds a
 //! shader (`ID3D11Device::CreateVertexShader`, `CreatePixelShader`,
 //! `CreateComputeShader`) needs one translation, up front, into the source
-//! `safe_metal`'s `Library::from_source` compiles.
+//! `safe_metal`'s `Library::from_source` compiles. A geometry shader is the one
+//! stage whose *bytecode* is not what gets translated: [`geometry`] lowers it,
+//! with the vertex shader it pairs with, into the compute kernels and
+//! pass-through stage that stand in for Metal's missing geometry stage.
 //!
 //! The route is the one the D3D9 renderer already takes
 //! ([`crate::gpu::d3d9::msl`]): decode the guest format here, lower it into a
@@ -72,18 +75,53 @@
 //! is where it reads them. A register whose atomics need both `i32` ordering
 //! (`imin`/`imax`) and `u32` (`umin`/`umax`) gets one view per interpretation.
 //!
-//! Double-precision arithmetic is not lowered: naga's Metal backend advertises
-//! no `f64` (see `msl::supported_capabilities`), so there is no Metal type for
-//! the IR's lanes to become. A shader that issues `dadd`/`dmul`/… is refused by
-//! name rather than quietly computed at single precision.
+//! # Double precision
 //!
-//! # What is not translated
+//! Naga's Metal backend advertises no `f64` (see `msl::supported_capabilities`),
+//! and Apple GPUs have none, so a `double` is emulated in 32-bit integer
+//! arithmetic instead of being dropped to `float`. [`double`] is the model: two
+//! `u32` lanes per double, IEEE-754 binary64 unpacked into sign, unbiased
+//! exponent and 53-bit significand, 64-bit mantissa arithmetic from 32×32
+//! partial products, and one rounding stage — round to nearest, ties to even —
+//! that every operation ends in. Denormals are *preserved*, as D3D11 requires,
+//! so the smallest subnormal round-trips instead of flushing to zero; a NaN
+//! result is the canonical quiet NaN `0x7FF8_0000_0000_0000`.
 //!
-//! Geometry, hull and domain shaders have no Metal counterpart on macOS
-//! (tessellation is emulated on the CPU by the D3D11 layer), and the front ends
-//! refuse rather than emit something that would silently draw nothing. Each
-//! refusal names itself in [`ShaderError`], so the caller can log one line and
-//! take the CPU path.
+//! `dadd`, `dmul`, `ddiv`, `drcp`, `dmin`, `dmax`, `deq`, `dne`, `dlt`, `dge`,
+//! `dmov`, `dmovc`, `dtof`, `ftod`, `dtoi`, `dtou`, `itod` and `utod` lower this
+//! way. Each is a Metal function emitted once per module that uses doubles
+//! (`wie_dadd`, `wie_ddiv`, …, in [`to_naga::double`]), called once per use, and
+//! the two implementations are deliberately the same steps in the same order so
+//! that reading them side by side is reviewable — the reference model's tests
+//! and the GPU probe test in `tests` pin one to the other.
+//!
+//! The cost is real and is the reason this is not the default for `float`
+//! arithmetic: an addition is tens of integer instructions, and `ddiv` is a
+//! 55-step restoring division plus rounding, so a shader that divides doubles
+//! per pixel will be slower than the same shader in `float`. Only shaders that
+//! actually mention a double pay anything: a module with no double operation
+//! carries none of the helpers.
+//!
+//! `dfma` is still refused by name. An exact fused multiply-add needs the
+//! 106-bit product aligned against a third operand, so a cancellation spans
+//! more bits than the 128-bit exact frame the division and multiplication are
+//! built on; rounding the product first would disagree with D3D11 hardware on
+//! those inputs, and the emulator does not answer approximately.
+//!
+//! # Geometry shaders, and what is still not translated
+//!
+//! macOS Metal has neither a geometry nor a tessellation stage. A geometry
+//! shader is emulated: [`geometry`] lowers the stage into two compute kernels
+//! and a pass-through vertex stage, so `emit` becomes an append to a vertex
+//! buffer, `cut` a strip restart, and the draw becomes two dispatches plus one
+//! indexed draw. What that emulation cannot express — a second output stream, a
+//! geometry shader with its own UAVs, a strip input topology — is refused by
+//! name rather than approximated.
+//!
+//! Hull and domain shaders (tessellation) have no counterpart at all: the front
+//! ends refuse them, and [`ShaderStage::naga`] names why. Each refusal is a
+//! [`ShaderError`] variant, so the caller can log one line and draw nothing
+//! rather than emit something that would paint the wrong picture.
 
 // Its consumers — `CreateVertexShader`/`CreatePixelShader`/
 // `CreateComputeShader` in the D3D10/11/12 front ends — are wired in a separate
@@ -92,9 +130,13 @@
 
 use thiserror::Error;
 
+pub(crate) mod double;
 pub(crate) mod dxbc;
 pub(crate) mod dxil;
+pub(crate) mod geometry;
+pub(crate) mod hull;
 pub(crate) mod ir;
+pub(crate) mod tessellator;
 pub(crate) mod to_naga;
 
 #[cfg(test)]
@@ -203,6 +245,9 @@ pub(crate) enum BuiltinSlot {
     FrontFacing,
     /// `SV_Depth`.
     Depth,
+    /// `SV_PrimitiveID`. No Metal stage has one; the geometry pre-pass lowers it
+    /// to the compute kernel's thread index, which *is* the primitive.
+    PrimitiveId,
 }
 
 /// One resource binding: a D3D register and the Metal slot it became.
@@ -338,6 +383,12 @@ pub(crate) struct TranslatedShader {
     pub inputs: Vec<SignatureParam>,
     pub outputs: Vec<SignatureParam>,
     pub bindings: ResourceBindingMap,
+    /// The IR the source was lowered from.
+    ///
+    /// Kept only for the geometry pre-pass, which lowers a vertex and a geometry
+    /// module *again*, into compute kernels that pass their stage's values
+    /// through buffers ([`geometry`]).
+    pub module: ir::ShaderModule,
 }
 
 /// Why a shader could not be translated.

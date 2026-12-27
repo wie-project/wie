@@ -52,6 +52,7 @@ use super::{ShaderError, TranslateOptions, TranslatedShader};
 
 mod bindings;
 mod builder;
+mod double;
 mod ops;
 mod types;
 
@@ -78,8 +79,15 @@ pub(crate) fn translate(
     let plan = plan_bindings(module);
     let mut naga_module = Module::default();
     let types = Types::new(&mut naga_module.types);
-    let globals = declare_resources(&plan, &types, &mut naga_module);
-    let function = build_entry_point(module, &types, &globals, &mut naga_module.types, stage)?;
+    let globals = declare_resources(&plan, &types, &mut naga_module, module.uav_words);
+    let function = build_entry_point(
+        module,
+        &types,
+        &globals,
+        &mut naga_module.types,
+        &mut naga_module.functions,
+        stage,
+    )?;
     // Naga reserves a workgroup size for compute entry points; every other
     // stage must declare none, or validation refuses the module.
     let workgroup_size = if stage == naga::ShaderStage::Compute {
@@ -153,5 +161,9 @@ pub(crate) fn translate(
         inputs: module.inputs.clone(),
         outputs: module.outputs.clone(),
         bindings: plan.map,
+        // Kept because the D3D11 layer lowers a geometry shader *and* the vertex
+        // shader it pairs with a second time, into the compute kernels of its
+        // pre-pass, and that lowering works on this IR.
+        module: module.clone(),
     })
 }

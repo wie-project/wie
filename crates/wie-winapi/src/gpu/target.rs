@@ -313,6 +313,51 @@ impl RenderTarget {
         Some(pixels)
     }
 
+    /// Write a whole CPU frame into rotation slot `index` and record it as a
+    /// finished frame.
+    ///
+    /// This is the Direct2D-onto-a-swap-chain-surface path: the 2D rasterizer
+    /// produces the pixels and the chain's target is handed the texels, so the
+    /// next `Present` publishes them. Recording the frame is what makes
+    /// [`Self::presented_surface`] and [`Self::readback`] hand it out — a CPU
+    /// frame starts and finishes inside this call, with no GPU in between.
+    ///
+    /// # Errors
+    ///
+    /// `index` is past the rotation, `pixels` is shorter than one
+    /// `width * height` frame, or Metal refused the upload.
+    pub fn upload(&self, index: usize, pixels: &[u32]) -> Result<(), String> {
+        let Some(texture) = self.surface_texture(index) else {
+            return Err(format!(
+                "rotation slot {index} is past the {SURFACE_COUNT} a target holds"
+            ));
+        };
+        let width = usize::try_from(self.width).unwrap_or(0);
+        let height = usize::try_from(self.height).unwrap_or(0);
+        let expected = width.saturating_mul(height);
+        if pixels.len() < expected {
+            return Err(format!(
+                "upload of {} pixels is short of the {}x{} target",
+                pixels.len(),
+                self.width,
+                self.height
+            ));
+        }
+        let mut bytes = Vec::with_capacity(expected.saturating_mul(4));
+        for pixel in pixels.iter().take(expected) {
+            // A 0xAARRGGBB word's little-endian bytes are B, G, R, A, which is
+            // exactly what this target's `Bgra8Unorm` texels are.
+            bytes.extend_from_slice(&pixel.to_le_bytes());
+        }
+        let stride = u32::try_from(width.saturating_mul(4)).unwrap_or(u32::MAX);
+        self.frame_started();
+        let result = texture
+            .replace_region(0, 0, 0, self.width, self.height, &bytes, stride)
+            .map_err(|error| format!("upload {}x{}: {error}", self.width, self.height));
+        self.finish_frame(result.is_ok().then_some(index));
+        result
+    }
+
     /// Copy the newest finished surface's texels into 0RGB words.
     fn read_surface(&self) -> Option<Vec<u32>> {
         let index = self.completion.wait(std::time::Duration::from_secs(2))?;

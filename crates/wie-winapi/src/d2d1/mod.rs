@@ -27,14 +27,21 @@
 //! * Rendering: solid, linear-gradient, radial-gradient, bitmap and glyph-mask
 //!   fragments, drawn through `safe-metal` when a device exists and through the
 //!   CPU rasterizer otherwise. `EndDraw` publishes an `HWND` target through
-//!   [`crate::present`] like every other renderer in this crate.
+//!   [`crate::present`] like every other renderer in this crate, and hands a
+//!   DXGI-surface target's frame back to the swap chain it came from.
 //! * Effects: the ten built-in effect CLSIDs the task surface names, evaluated
 //!   as a DAG over [`effects::EffectImage`] pixels.
 //!
+//! * WIC targets: `CreateWicBitmapRenderTarget` renders into a guest
+//!   `IWICBitmap`. `windowscodecs.dll` is guest code here, so that target's
+//!   `EndDraw` calls the bitmap's own COM methods — `Lock`, `GetStride`,
+//!   `GetDataPointer`, `Release` — through [`crate::guest_call`], which returns
+//!   to the guest with this export's fake VA planted as the callee's return
+//!   address and resumes the handler when the call comes back.
+//!
 //! What Direct2D leaves to a layer this module does not have is answered
-//! `E_NOTIMPL` with its out-parameters nulled rather than faked: WIC bitmap
-//! targets, DXGI surface targets, GDI metafiles, mesh objects, geometry
-//! simplification, and the `ID2D1Multithread` door.
+//! `E_NOTIMPL` with its out-parameters nulled rather than faked: GDI metafiles,
+//! mesh objects, geometry simplification, and the `ID2D1Multithread` door.
 
 mod brush;
 mod draw;
@@ -49,6 +56,7 @@ mod render_target;
 mod target_res;
 mod tessellate;
 mod text;
+mod wic;
 
 #[cfg(test)]
 mod tests;
@@ -89,6 +97,9 @@ pub(crate) const E_INVALIDARG: u64 = 0x8007_0057;
 pub(crate) const E_OUTOFMEMORY: u64 = 0x8007_000E;
 /// `D2DERR_WRONG_STATE` — a draw issued outside `BeginDraw`/`EndDraw`.
 pub(crate) const D2DERR_WRONG_STATE: u64 = 0x8899_0001;
+/// `D2DERR_UNSUPPORTED_PIXEL_FORMAT` — a DXGI surface or `IWICBitmap` whose
+/// pixel format a Direct2D target cannot render into.
+pub(crate) const D2DERR_UNSUPPORTED_PIXEL_FORMAT: u64 = 0x8898_2F80;
 
 // ── extended-COM interface ids ─────────────────────────────────────────────
 
@@ -155,6 +166,9 @@ pub(crate) const IFACE_MESH: u16 = EXT_COM_D2D1_BASE + 28;
 pub(crate) const IFACE_TESSELLATION_SINK: u16 = EXT_COM_D2D1_BASE + 29;
 /// `ID2D1Multithread` — the guard `QueryInterface` off `ID2D1Factory`.
 pub(crate) const IFACE_MULTITHREAD: u16 = EXT_COM_D2D1_BASE + 30;
+/// The `ID2D1RenderTarget` `CreateDxgiSurfaceRenderTarget` returns. It is an
+/// `ID2D1RenderTarget` and nothing wider, which is why it has no IID of its own.
+pub(crate) const IFACE_DXGI_SURFACE_RENDER_TARGET: u16 = EXT_COM_D2D1_BASE + 31;
 
 // ── vtable lengths (`IUnknown` included) ───────────────────────────────────
 //
@@ -229,6 +243,7 @@ pub(crate) const fn slots_for(iface: u16) -> u8 {
         IFACE_MESH => MESH_SLOTS,
         IFACE_TESSELLATION_SINK => TESSELLATION_SINK_SLOTS,
         IFACE_MULTITHREAD => MULTITHREAD_SLOTS,
+        IFACE_DXGI_SURFACE_RENDER_TARGET => RENDER_TARGET_SLOTS,
         IFACE_GEOMETRY => 0,
         _ => 0,
     }
@@ -345,6 +360,19 @@ impl D2D1State {
     /// The interface id of the object at `address`.
     pub(crate) fn iface(&self, address: u64) -> Option<u16> {
         self.get(address).map(D2DObject::iface)
+    }
+
+    /// The reference count of the object at `address`, or `0` when it is not
+    /// live.
+    pub(crate) fn refs(&self, address: u64) -> u32 {
+        self.objects.get(&address).map_or(0, |live| live.refs)
+    }
+
+    /// The guest `IWICBitmap` the render target at `address` draws into, if it
+    /// is a WIC target.
+    pub(crate) fn wic_bitmap(&self, address: u64) -> Option<u64> {
+        let bitmap = self.render_target(address)?.wic_bitmap();
+        (bitmap != 0).then_some(bitmap)
     }
 
     /// The render target at `address`.
@@ -552,6 +580,11 @@ pub(crate) fn dispatch_unknown(
         }
         // 2: Release(this)
         2 => {
+            // A WIC target holds a reference on a guest bitmap, and dropping it
+            // is a guest call; `None` means this release needs no guest code.
+            if let Some(result) = wic::release(ctx, this)? {
+                return Ok(Some(result));
+            }
             let refs = ctx.state.d2d1().release(this);
             Ok(Some(ctx.finish(u64::from(refs))?))
         }
@@ -725,6 +758,7 @@ pub(crate) fn answers_iid(iface: u16, wanted: &[u8; 16]) -> bool {
         IFACE_HWND_RENDER_TARGET
         | IFACE_DC_RENDER_TARGET
         | IFACE_BITMAP_RENDER_TARGET
+        | IFACE_DXGI_SURFACE_RENDER_TARGET
         | IFACE_DEVICE_CONTEXT => iid_of(IFACE_RENDER_TARGET).is_some_and(|base| base == *wanted),
         IFACE_BITMAP1 => iid_of(IFACE_BITMAP).is_some_and(|base| base == *wanted),
         IFACE_FACTORY1 => iid_of(IFACE_FACTORY).is_some_and(|base| base == *wanted),
@@ -1016,6 +1050,7 @@ pub fn dispatch_d2d1(
             | IFACE_HWND_RENDER_TARGET
             | IFACE_DC_RENDER_TARGET
             | IFACE_BITMAP_RENDER_TARGET
+            | IFACE_DXGI_SURFACE_RENDER_TARGET
             | IFACE_DEVICE_CONTEXT => render_target::dispatch(ctx, iface, this, slot)?,
             IFACE_EFFECT | IFACE_IMAGE => effects::dispatch(ctx, iface, this, slot)?,
             IFACE_MESH | IFACE_TESSELLATION_SINK | IFACE_MULTITHREAD => {

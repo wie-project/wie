@@ -1119,6 +1119,7 @@ mod tests {
                 wine_dbg_prefix: ahash::HashMap::default(),
             },
             dll_states: DllStateMap::new(),
+            guest_calls: crate::guest_call::GuestCallStack::default(),
             message_queue: Arc::new(Mutex::new(MessageQueue::default())),
             module_state: ModuleState {
                 loaded_modules: ahash::HashMap::default(),

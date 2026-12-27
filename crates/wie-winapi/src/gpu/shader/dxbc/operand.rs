@@ -5,8 +5,8 @@
 //! a read) and one index per declared index dimension; a relative index is a
 //! *nested operand token*, so [`Tokenizer::operand`] recurses.
 
-use super::super::ShaderError;
 use super::super::ir::{BinOp, ConvertOp, Dest, IrExpr, LANES, MASK_ALL, ThreadSpace, WriteMask};
+use super::super::{ShaderError, ShaderStage};
 use super::opcodes::register;
 use super::stream::Tokenizer;
 use super::{malformed, unsupported};
@@ -30,7 +30,7 @@ pub(super) struct Operand {
     pub(super) swizzle: [u8; LANES],
     /// Write mask; `MASK_ALL` when the token carried a swizzle instead.
     pub(super) mask: WriteMask,
-    /// `IMMEDIATE32` lanes.
+    /// `IMMEDIATE32` lanes, or the two DWORDs of each `IMMEDIATE64` value.
     pub(super) immediate: [u32; LANES],
 }
 
@@ -40,6 +40,27 @@ impl Operand {
         match self.index0 {
             Index::Immediate(value) => Some(value),
             Index::Relative { .. } => None,
+        }
+    }
+
+    /// The literal value of index `dimension`, when it is not relative.
+    ///
+    /// A geometry shader's input register is two-dimensional (`v[1][0]`), so
+    /// its two indices are read separately rather than through
+    /// [`Self::register`].
+    pub(super) fn immediate_index(&self, dimension: usize) -> Option<u32> {
+        match self.index(dimension) {
+            Some(Index::Immediate(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Index `dimension`, immediate or relative.
+    fn index(&self, dimension: usize) -> Option<&Index> {
+        if dimension == 0 {
+            Some(&self.index0)
+        } else {
+            self.index1.as_ref()
         }
     }
 }
@@ -131,7 +152,22 @@ impl Tokenizer {
                     *slot = self.word()?;
                 }
             }
-            register::IMMEDIATE64 => return Err(unsupported("64-bit immediate operands")),
+            register::IMMEDIATE64 => {
+                // A 64-bit immediate is one double (two DWORDs, low first) per
+                // component the operand token declares: `components` counts
+                // doubles here, not lanes.
+                let doubles = literal_lanes;
+                for index in 0..doubles {
+                    let low = self.word()?;
+                    let high = self.word()?;
+                    if let Some(slot) = immediate.get_mut(index * 2) {
+                        *slot = low;
+                    }
+                    if let Some(slot) = immediate.get_mut(index * 2 + 1) {
+                        *slot = high;
+                    }
+                }
+            }
             _ => {}
         }
         let mut index0 = Index::Immediate(0);
@@ -168,10 +204,42 @@ impl Tokenizer {
                 self.module.temps = self.module.temps.max(register.saturating_add(1));
                 IrExpr::Temp(register)
             }
+            // A geometry shader's input is two-dimensional: `v[vertex][register]`,
+            // in the same order `dcl_input v[count][register]` declares it.
+            register::INPUT if self.module.stage == ShaderStage::Geometry => {
+                let vertex = operand
+                    .immediate_index(0)
+                    .ok_or_else(|| unsupported("a relative geometry-shader input vertex"))?;
+                let register = operand
+                    .immediate_index(1)
+                    .ok_or_else(|| unsupported("a relative geometry-shader input register"))?;
+                IrExpr::Input { register, vertex }
+            }
+            // The hull and domain register files. A control point register is
+            // two-dimensional (`vicp[control point][register]`) and either index
+            // may be computed, so the control point enters the IR as an
+            // expression rather than a literal.
+            register::INPUT_CONTROL_POINT | register::INPUT
+                if operand.index1.is_some() && self.module.stage != ShaderStage::Geometry =>
+            {
+                let vertex = self.index_value(operand.index(0))?;
+                let register = operand
+                    .immediate_index(1)
+                    .ok_or_else(|| unsupported("a relative control point register"))?;
+                IrExpr::InputControlPoint {
+                    vertex: Box::new(vertex),
+                    register,
+                }
+            }
             register::INPUT => IrExpr::Input {
                 register: register.unwrap_or(0),
+                vertex: 0,
             },
             register::IMMEDIATE32 => IrExpr::Float(operand.immediate.map(f32::from_bits)),
+            // A double's bits are not an `f32`, so they enter the IR as the u32
+            // pattern `to_naga` reinterprets rather than as a float literal that
+            // would have to survive printing.
+            register::IMMEDIATE64 => IrExpr::Uint(operand.immediate),
             register::NULL => IrExpr::Float([0.0; LANES]),
             register::CONSTANT_BUFFER => {
                 let buffer = register.ok_or_else(|| unsupported("relative cbuffer slot"))?;
@@ -218,6 +286,25 @@ impl Tokenizer {
                     space: ThreadSpace::FlattenedThreadIdInGroup,
                 }
             }
+            register::OUTPUT_CONTROL_POINT => {
+                let vertex = self.index_value(operand.index(0))?;
+                let register = operand
+                    .immediate_index(1)
+                    .ok_or_else(|| unsupported("a relative output control point register"))?;
+                IrExpr::OutputControlPoint {
+                    vertex: Box::new(vertex),
+                    register,
+                }
+            }
+            register::INPUT_PATCH_CONSTANT => IrExpr::PatchConstant {
+                register: operand
+                    .immediate_index(0)
+                    .ok_or_else(|| unsupported("a relative patch constant"))?,
+            },
+            register::INPUT_DOMAIN_POINT => IrExpr::DomainPoint,
+            register::OUTPUT_CONTROL_POINT_ID => IrExpr::ControlPointId,
+            register::INPUT_FORK_INSTANCE_ID => IrExpr::PhaseInstance { fork: true },
+            register::INPUT_JOIN_INSTANCE_ID => IrExpr::PhaseInstance { fork: false },
             register::IMMEDIATE_CONSTANT_BUFFER => {
                 return Err(unsupported("`icb` operands"));
             }
@@ -228,6 +315,16 @@ impl Tokenizer {
             }
         };
         Ok(swizzle(value, operand.swizzle))
+    }
+
+    /// One register index as an integer expression: its literal value, or the
+    /// computed one a relative index carries.
+    pub(super) fn index_value(&mut self, index: Option<&Index>) -> Result<IrExpr, ShaderError> {
+        match index {
+            Some(Index::Immediate(value)) => Ok(IrExpr::Uint([*value; LANES])),
+            Some(Index::Relative { offset, base }) => self.relative_index(base, *offset),
+            None => Err(super::malformed("a register operand without its index")),
+        }
     }
 
     /// `base.x + offset`, as an integer index expression.
@@ -278,6 +375,18 @@ impl Tokenizer {
             register::TEMP => {
                 self.module.temps = self.module.temps.max(register.saturating_add(1));
                 Some(Dest::Temp(register))
+            }
+            // `o[r0.y + 0]`: a patch-constant phase that computes which factor
+            // it writes. The relative index carries the register offset, so the
+            // base stays zero.
+            register::OUTPUT if !matches!(operand.index(0), Some(Index::Immediate(_))) => {
+                Some(Dest::OutputIndexed {
+                    base: 0,
+                    index: Box::new(self.index_value(operand.index(0))?),
+                })
+            }
+            register::OUTPUT_CONTROL_POINT => {
+                return Err(unsupported("`vocp[...]` as a destination"));
             }
             register::OUTPUT | register::OUTPUT_DEPTH => Some(Dest::Output(register)),
             register::NULL => None,

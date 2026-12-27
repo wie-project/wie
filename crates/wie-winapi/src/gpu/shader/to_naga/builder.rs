@@ -6,14 +6,15 @@
 //! branch would evaluate it.
 
 use naga::{
-    Barrier, BinaryOperator, Binding, Block, BuiltIn, Expression, Function, FunctionArgument,
-    FunctionResult, GlobalVariable, Handle, Interpolation, Literal, Scalar, ScalarKind, Statement,
-    Type, TypeInner, UniqueArena, VectorSize,
+    Arena, Barrier, BinaryOperator, Binding, Block, BuiltIn, Expression, Function,
+    FunctionArgument, FunctionResult, GlobalVariable, Handle, Interpolation, Literal, Scalar,
+    ScalarKind, Statement, Type, TypeInner, UniqueArena, VectorSize,
 };
 
 use super::super::ir::{AtomicOp, ComputeBuiltins, Dest, IrStmt, LANES, ShaderModule, ThreadSpace};
 use super::super::{BuiltinSlot, ShaderError, SignatureParam, SignatureSlot};
 
+use super::double::Helpers;
 use super::types::{Globals, Types, align_up, builtin_name, sanitize};
 
 // ── Entry point ──────────────────────────────────────────────────────────────
@@ -67,6 +68,7 @@ pub(super) fn build_entry_point(
     types: &Types,
     globals: &Globals,
     naga_types: &mut UniqueArena<Type>,
+    functions: &mut Arena<Function>,
     stage: naga::ShaderStage,
 ) -> Result<Function, ShaderError> {
     let mut builder = Builder {
@@ -74,6 +76,8 @@ pub(super) fn build_entry_point(
         types,
         globals,
         naga_types,
+        functions,
+        soft_float: None,
         stage,
         function: Function::default(),
         emitted: 0,
@@ -109,6 +113,10 @@ pub(super) struct Builder<'a> {
     pub(super) types: &'a Types,
     pub(super) globals: &'a Globals,
     pub(super) naga_types: &'a mut UniqueArena<Type>,
+    /// The module's function arena, where the soft-float helpers live.
+    pub(super) functions: &'a mut Arena<Function>,
+    /// The double helpers, built the first time a double operation needs them.
+    pub(super) soft_float: Option<Helpers>,
     pub(super) stage: naga::ShaderStage,
     pub(super) function: Function,
     /// Expressions already covered by an `Emit`.
@@ -275,6 +283,7 @@ impl<'a> Builder<'a> {
                 BuiltinSlot::Position => self.types.vec4f,
                 BuiltinSlot::Depth => self.types.f32,
                 BuiltinSlot::VertexIndex | BuiltinSlot::InstanceIndex => self.types.u32,
+                BuiltinSlot::PrimitiveId => self.types.u32,
                 BuiltinSlot::FrontFacing => self.bool_type(),
             },
         })
@@ -304,6 +313,7 @@ impl<'a> Builder<'a> {
                 BuiltinSlot::InstanceIndex => BuiltIn::InstanceIndex,
                 BuiltinSlot::FrontFacing => BuiltIn::FrontFacing,
                 BuiltinSlot::Depth => BuiltIn::FragDepth,
+                BuiltinSlot::PrimitiveId => BuiltIn::PrimitiveIndex,
             }),
         }
     }
@@ -616,11 +626,16 @@ impl<'a> Builder<'a> {
     ) -> Result<(), ShaderError> {
         match statement {
             IrStmt::Write { dest, mask, value } => {
-                let loaded = self.value(value)?;
+                // A double operation is a call, which needs a block to sit in,
+                // so it is lowered here rather than through `value`.
+                let loaded = if matches!(value, super::super::ir::IrExpr::Double { .. }) {
+                    self.double_operation(value, block)?
+                } else {
+                    self.value(value)?
+                };
                 let bits = self.as_float(loaded);
-                let pointer = match dest {
-                    Dest::Temp(register) => self.temp_pointer(*register),
-                    Dest::Output(register) => self.output_pointer(*register),
+                let Some(pointer) = self.destination_pointer(dest)? else {
+                    return Ok(());
                 };
                 self.store_masked(pointer, *mask, bits, block);
             }
@@ -802,6 +817,15 @@ impl<'a> Builder<'a> {
                     block.push(store, naga::Span::UNDEFINED);
                 }
             }
+            IrStmt::Emit | IrStmt::Cut => {
+                // A geometry shader never reaches the Naga lowering as one: the
+                // D3D11 layer runs it through the pre-pass, which turns both
+                // statements into buffer stores first. Landing here means a
+                // geometry module was handed to a stage Metal cannot run.
+                return Err(ShaderError::Unsupported {
+                    what: "`emit`/`cut` outside the geometry pre-pass".to_string(),
+                });
+            }
             IrStmt::Return => {
                 // The result is built first: its expressions have to be covered
                 // by the `Emit` that precedes the `Return`.
@@ -904,7 +928,7 @@ impl<'a> Builder<'a> {
                 what: "atomic lowering was handed a statement that is not an atomic".to_string(),
             });
         };
-        let (register, op, result) = (*register, *op, *result);
+        let (register, op, result) = (*register, *op, result.clone());
         let signed = op.is_signed();
         let handle = match self.globals.uav_atomic(register, 0, signed) {
             Some(handle) => handle,
@@ -962,7 +986,7 @@ impl<'a> Builder<'a> {
             self.types.u32
         };
         self.flush(block);
-        let atomic_result = result.map(|_| {
+        let atomic_result = result.as_ref().map(|_| {
             let ty = if op == AtomicOp::CompareExchange {
                 self.compare_exchange_type(scalar)
             } else {
@@ -1004,12 +1028,27 @@ impl<'a> Builder<'a> {
         let old = self.bitcast(old, ScalarKind::Uint);
         let lanes = self.splat(self.types.vec4u, old);
         let value = self.bitcast(lanes, ScalarKind::Float);
-        let pointer = match dest {
-            Dest::Temp(register) => self.temp_pointer(register),
-            Dest::Output(register) => self.output_pointer(register),
+        let Some(pointer) = self.destination_pointer(&dest)? else {
+            return Ok(());
         };
         self.store_masked(pointer, mask, value, block);
         Ok(())
+    }
+
+    /// The pointer a write target resolves to.
+    ///
+    /// `None` for a destination this lowering does not own: a computed output
+    /// register is a hull patch-constant construct, and the tessellation
+    /// pre-pass rewrites those into buffer stores before a module reaches Naga.
+    fn destination_pointer(
+        &mut self,
+        dest: &Dest,
+    ) -> Result<Option<Handle<Expression>>, ShaderError> {
+        Ok(Some(match dest {
+            Dest::Temp(register) => self.temp_pointer(*register),
+            Dest::Output(register) => self.output_pointer(*register),
+            Dest::OutputIndexed { .. } => return Ok(None),
+        }))
     }
 
     /// The struct a compare-exchange result has, as Naga spells it: an

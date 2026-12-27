@@ -148,6 +148,7 @@ pub(crate) fn winapi_state_default() -> WinApiState {
             wine_dbg_prefix: HashMap::new(),
         },
         dll_states: DllStateMap::new(),
+        guest_calls: crate::guest_call::GuestCallStack::default(),
         message_queue: Arc::new(Mutex::new(present::MessageQueue::default())),
         module_state: ModuleState {
             loaded_modules: HashMap::new(),

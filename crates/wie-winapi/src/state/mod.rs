@@ -533,6 +533,14 @@ pub struct WinApiState {
     pub display: DisplayMetrics,
     /// Kernel execution state (threading, sync, SEH).
     pub kernel: KernelState,
+    /// Host → guest calls in flight, one per guest thread.
+    ///
+    /// A handler that has to run guest code (a WIC bitmap's `Lock`, a pthread
+    /// init routine) returns to the guest with its own fake VA planted as the
+    /// callee's return address, and is dispatched again when the callee comes
+    /// back; this is where the private frame it left behind lives. See
+    /// [`crate::guest_call`].
+    pub(crate) guest_calls: crate::guest_call::GuestCallStack,
     /// On-demand state for optional WIE-hosted DLLs.
     ///
     /// External crates construct this once (empty map) and then reach slots
@@ -561,6 +569,7 @@ impl std::fmt::Debug for WinApiState {
             .field("process", &self.process)
             .field("display", &self.display)
             .field("kernel", &self.kernel)
+            .field("guest_calls", &self.guest_calls)
             .field("message_queue", &self.message_queue)
             .finish()
     }
@@ -1666,6 +1675,7 @@ impl WinApiState {
                 cached_streams: ahash::HashMap::new(),
             },
             dll_states: DllStateMap::new(),
+            guest_calls: crate::guest_call::GuestCallStack::default(),
             message_queue: Arc::new(Mutex::new(present::MessageQueue::default())),
             module_state: ModuleState {
                 loaded_modules: ahash::HashMap::new(),
@@ -1743,6 +1753,7 @@ impl WinApiState {
                 cached_streams: ahash::HashMap::new(),
             },
             dll_states: DllStateMap::new(),
+            guest_calls: crate::guest_call::GuestCallStack::default(),
             message_queue: Arc::new(Mutex::new(present::MessageQueue::default())),
             module_state: ModuleState {
                 loaded_modules: ahash::HashMap::new(),

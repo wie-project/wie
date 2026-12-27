@@ -181,6 +181,88 @@ pub(crate) enum ConvertOp {
     Utof,
 }
 
+/// The double-precision operations SM 5 has, and SM 5.1 adds.
+///
+/// Each is lowered through the soft-float helpers in
+/// [`super::to_naga::double`], because Metal has no `f64`. A value is two 32-bit
+/// components, low dword first: `.xy` is the first double of a register and
+/// `.zw` the second, so one [`IrExpr::Double`] produces both and the write mask
+/// picks which of them the instruction writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DoubleOp {
+    /// `dadd`.
+    Add,
+    /// `dmul`.
+    Mul,
+    /// `ddiv`, SM 5.1's correctly rounded double divide.
+    Div,
+    /// `drcp`, SM 5.1's `1.0 / x`.
+    Rcp,
+    /// `dmin`.
+    Min,
+    /// `dmax`.
+    Max,
+    /// `deq`: a lane mask, not a bool.
+    Eq,
+    /// `dne`.
+    Ne,
+    /// `dlt`.
+    Lt,
+    /// `dge`.
+    Ge,
+    /// `dmov`.
+    Mov,
+    /// `dmovc`: `a != 0 ? b : c`, one condition lane per double.
+    Movc,
+    /// `dtof`: a double as a `float`, rounded to nearest-even.
+    DtoF,
+    /// `ftod`: a `float` as a double, which is exact.
+    FtoD,
+    /// `dtoi`, truncating towards zero and saturating.
+    DtoI,
+    /// `dtou`, truncating towards zero and saturating.
+    DtoU,
+    /// `itod`.
+    ItoD,
+    /// `utod`.
+    UtoD,
+}
+
+impl DoubleOp {
+    /// How many value operands the operation reads.
+    pub(crate) const fn operands(self) -> usize {
+        match self {
+            Self::Mov | Self::Rcp | Self::DtoF | Self::DtoI | Self::DtoU => 1,
+            Self::Movc => 3,
+            _ => 2,
+        }
+    }
+
+    /// The shader-assembly name, for a diagnostic.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Add => "dadd",
+            Self::Mul => "dmul",
+            Self::Div => "ddiv",
+            Self::Rcp => "drcp",
+            Self::Min => "dmin",
+            Self::Max => "dmax",
+            Self::Eq => "deq",
+            Self::Ne => "dne",
+            Self::Lt => "dlt",
+            Self::Ge => "dge",
+            Self::Mov => "dmov",
+            Self::Movc => "dmovc",
+            Self::DtoF => "dtof",
+            Self::FtoD => "ftod",
+            Self::DtoI => "dtoi",
+            Self::DtoU => "dtou",
+            Self::ItoD => "itod",
+            Self::UtoD => "utod",
+        }
+    }
+}
+
 /// How a texture read picks its mip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Level {
@@ -266,8 +348,13 @@ pub(crate) enum IrExpr {
     /// A temp register read.
     Temp(u32),
     /// A shader input read, by `v#`/input register.
+    ///
+    /// `vertex` is the vertex of the input primitive, which is what a geometry
+    /// shader's two-dimensional `v[1][0]` operand names; every other stage
+    /// declares one vertex and reads 0.
     Input {
         register: u32,
+        vertex: u32,
     },
     /// One 16-byte register of constant buffer `buffer` (space `space`).
     ConstRegister {
@@ -344,16 +431,65 @@ pub(crate) enum IrExpr {
     ThreadId {
         space: ThreadSpace,
     },
+    /// `vicp[vertex][register]`: an input control point of a hull or domain
+    /// shader, which is the vertex stage's output for that control point.
+    InputControlPoint {
+        vertex: Box<IrExpr>,
+        register: u32,
+    },
+    /// `vocp[vertex][register]`: a hull shader's output control point, as its
+    /// patch-constant phases read it back.
+    OutputControlPoint {
+        vertex: Box<IrExpr>,
+        register: u32,
+    },
+    /// `vpc[register]`: a patch constant, the values a hull shader's
+    /// patch-constant phases produced.
+    PatchConstant {
+        register: u32,
+    },
+    /// `vDomain`: the tessellator's domain location, `(u, v, w)` with `w` zero
+    /// outside a triangle patch.
+    DomainPoint,
+    /// `vOutputControlPointID`: which output control point the control-point
+    /// phase is writing.
+    ControlPointId,
+    /// `vForkInstanceID` / `vJoinInstanceID`: which instance of a patch-constant
+    /// phase this invocation is.
+    PhaseInstance {
+        fork: bool,
+    },
+    /// A double-precision operation, producing two doubles: `.xy` is the first
+    /// and `.zw` the second, low dword first. `to_naga` lowers it through the
+    /// soft-float helpers rather than a Metal instruction, because Metal has no
+    /// `f64`.
+    Double {
+        op: DoubleOp,
+        a: Box<IrExpr>,
+        b: Option<Box<IrExpr>>,
+        c: Option<Box<IrExpr>>,
+    },
 }
 
 /// A destination a [`IrStmt::Write`] can target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum Dest {
     /// `r#`, the temp file.
     Temp(u32),
     /// `o#`, an output register; `to_naga` keeps an accumulator per register and
     /// assembles the entry point's result from them at the end.
     Output(u32),
+    /// `o[expr]`: an output register chosen by a computed index.
+    ///
+    /// Only a hull shader's patch-constant phases produce one — a patch
+    /// constant function that computes one factor per phase instance writes
+    /// `o[instance]` — so the tessellation lowering is the only reader that has
+    /// to honour it.
+    OutputIndexed {
+        /// The register the operand named, which the index is added to.
+        base: u32,
+        index: Box<IrExpr>,
+    },
 }
 
 /// A flow-control condition: `if_z`/`if_nz` on a register.
@@ -494,6 +630,14 @@ pub(crate) enum IrStmt {
     },
     /// `sync`.
     Barrier,
+    /// `emit` / `emit_stream` on stream 0: one output vertex.
+    ///
+    /// Only a geometry shader issues one, and no Metal stage can: the D3D11
+    /// layer lowers the body a second time, into a compute kernel whose `emit`
+    /// appends to an output vertex buffer ([`crate::gpu::shader::geometry`]).
+    Emit,
+    /// `cut` / `cut_stream` on stream 0: end the current output strip.
+    Cut,
     /// `ret`.
     Return,
 }
@@ -574,6 +718,222 @@ pub(crate) struct AtomicUav {
     pub unsigned: bool,
 }
 
+/// The primitive a geometry shader's invocation consumes.
+///
+/// The value is what `dcl_inputprimitive` names; adjacency forms exist because
+/// the primitive is assembled from a wider vertex window, not because the
+/// shader sees a different shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputPrimitive {
+    Point,
+    Line,
+    LineAdjacency,
+    Triangle,
+    TriangleAdjacency,
+}
+
+impl InputPrimitive {
+    /// Vertices one invocation reads: `dcl_inputprimitive`'s vertex count.
+    pub(crate) const fn vertices(self) -> u32 {
+        match self {
+            Self::Point => 1,
+            Self::Line => 2,
+            Self::LineAdjacency => 4,
+            Self::Triangle => 3,
+            Self::TriangleAdjacency => 6,
+        }
+    }
+
+    /// The shader-assembly name, for a diagnostic.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Point => "point",
+            Self::Line => "line",
+            Self::LineAdjacency => "lineadj",
+            Self::Triangle => "triangle",
+            Self::TriangleAdjacency => "triangleadj",
+        }
+    }
+
+    /// The topologies that assemble this primitive from a list.
+    ///
+    /// A strip input could be assembled too, but its vertices overlap between
+    /// invocations in a way the pre-pass would have to number, so only the list
+    /// forms are claimed.
+    pub(crate) const fn list_topologies(self) -> &'static [u32] {
+        // `D3D11_PRIMITIVE_TOPOLOGY` values: `POINTLIST` 1, `LINELIST` 2,
+        // `TRIANGLELIST` 4, `LINELIST_ADJ` 10, `TRIANGLELIST_ADJ` 12.
+        match self {
+            Self::Point => &[1],
+            Self::Line => &[2],
+            Self::LineAdjacency => &[10],
+            Self::Triangle => &[4],
+            Self::TriangleAdjacency => &[12],
+        }
+    }
+}
+
+/// The primitive a geometry shader emits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputTopology {
+    PointList,
+    LineStrip,
+    TriangleStrip,
+}
+
+impl OutputTopology {
+    /// Index-buffer entries one emitted vertex can need: a point is one index,
+    /// a line two, a triangle three. The pre-pass reserves this many per
+    /// emitted vertex so an invocation's strip never overruns its slot.
+    pub(crate) const fn indices_per_vertex(self) -> u32 {
+        match self {
+            Self::PointList => 1,
+            Self::LineStrip => 2,
+            Self::TriangleStrip => 3,
+        }
+    }
+
+    /// The `D3D11_PRIMITIVE_TOPOLOGY` the produced list is drawn with.
+    pub(crate) const fn draw_topology(self) -> u32 {
+        match self {
+            Self::PointList => 1,
+            Self::LineStrip => 2,
+            Self::TriangleStrip => 4,
+        }
+    }
+}
+
+/// What a geometry shader declares about its primitive streams.
+///
+/// Present on a module only when `dcl_inputprimitive`/`dcl_outputtopology` were
+/// decoded, which makes it the answer to "is this a geometry shader the pre-pass
+/// can lower".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GeometryLayout {
+    /// `dcl_inputprimitive`.
+    pub(crate) input: InputPrimitive,
+    /// `dcl_outputtopology`.
+    pub(crate) output: OutputTopology,
+    /// `dcl_maxout`: the most vertices one invocation may emit.
+    pub(crate) max_output_vertices: u32,
+    /// The vertex count `dcl_input v[n][m]` declared. Zero when the stream
+    /// declared no inputs at all, which is a shader that only passes through
+    /// `SV_PrimitiveID`.
+    pub(crate) input_vertices: u32,
+}
+
+/// One entry of a hull shader's patch-constant signature (`PCSG`).
+///
+/// The register a patch constant lives in, plus the system value that says which
+/// tess factor it is — which is the only way to tell `SV_TessFactor` from
+/// `SV_InsideTessFactor`, since both carry the same semantic name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PatchConstant {
+    /// The `o#` register the value is written to.
+    pub(crate) register: u32,
+    /// The semantic index: the `1` in `SV_TessFactor[1]`.
+    pub(crate) index: u32,
+    /// `D3D_NAME`: 11 `quad_edge`, 12 `quad_inside`, 13 `tri_edge`,
+    /// 14 `tri_inside`, 15 `line_detail`, 16 `line_density`.
+    pub(crate) system_value: u32,
+    /// The write mask the declaration carried; the lowest set lane is the one
+    /// the tessellator reads.
+    pub(crate) mask: u8,
+}
+
+impl PatchConstant {
+    /// The `SV_TessFactor` / `SV_InsideTessFactor` value this entry names.
+    pub(crate) fn tess_factor(&self) -> Option<TessFactor> {
+        let edge = |ordinal: u32| {
+            Some(TessFactor {
+                kind: TessFactorKind::Edge,
+                ordinal,
+            })
+        };
+        let inside = |ordinal: u32| {
+            Some(TessFactor {
+                kind: TessFactorKind::Inside,
+                ordinal,
+            })
+        };
+        match self.system_value {
+            11 | 13 => edge(self.index),
+            12 | 14 => inside(self.index),
+            15 => chosen(TessFactorKind::Edge, 1),
+            16 => chosen(TessFactorKind::Edge, 0),
+            _ => None,
+        }
+    }
+}
+
+/// `Some` for a fixed ordinal, so the closers above stay one line each.
+const fn chosen(kind: TessFactorKind, ordinal: u32) -> Option<TessFactor> {
+    Some(TessFactor { kind, ordinal })
+}
+
+/// Which tess factor a patch-constant entry carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TessFactor {
+    pub(crate) kind: TessFactorKind,
+    /// The edge (or inside axis) index the value feeds.
+    pub(crate) ordinal: u32,
+}
+
+/// The two families of tess factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TessFactorKind {
+    /// `SV_TessFactor`: the per-edge factors, plus an isoline patch's line
+    /// density and line detail.
+    Edge,
+    /// `SV_InsideTessFactor`: the interior factors.
+    Inside,
+}
+
+/// What a hull shader declares and the phases it runs.
+///
+/// Present only when `hs_decls` was decoded, which makes it the answer to "is
+/// this a hull shader the tessellation pre-pass can lower".
+#[derive(Debug, Clone)]
+pub(crate) struct HullLayout {
+    /// `dcl_input_control_point_count`: how many control points one patch
+    /// carries in.
+    pub(crate) input_control_points: u32,
+    /// `dcl_output_control_point_count`.
+    pub(crate) output_control_points: u32,
+    /// `dcl_tessellator_domain`.
+    pub(crate) domain: super::tessellator::Domain,
+    /// `dcl_tessellator_partitioning`.
+    pub(crate) partitioning: super::tessellator::Partitioning,
+    /// `dcl_tessellator_output_primitive`.
+    pub(crate) output_primitive: super::tessellator::OutputPrimitive,
+    /// `dcl_hs_max_tessfactor`, which clamps every factor the shader produces.
+    pub(crate) max_tess_factor: f32,
+    /// The `hs_control_point_phase` body, empty when the shader omits the phase
+    /// — which is what the compiler does for a hull shader that passes its
+    /// control points through unchanged.
+    pub(crate) control_point_phase: Vec<IrStmt>,
+    /// The `hs_fork_phase` bodies with their `dcl_hs_fork_phase_instance_count`.
+    pub(crate) fork_phases: Vec<(Vec<IrStmt>, u32)>,
+    /// The `hs_join_phase` body, empty when the shader omits the phase.
+    pub(crate) join_phase: Vec<IrStmt>,
+    /// Whether an `hs_join_phase` appeared at all, which an empty body cannot
+    /// say on its own.
+    pub(crate) has_join_phase: bool,
+    /// The highest output register `dcl_indexrange` lets a computed write reach,
+    /// plus one, or `1` when the shader declares no range.
+    pub(crate) output_register_limit: u32,
+}
+
+/// What a domain shader declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DomainLayout {
+    /// `dcl_input_control_point_count`: the control points the hull shader
+    /// produced, which the tessellator tessellates.
+    pub(crate) control_points: u32,
+    /// `dcl_tessellator_domain`.
+    pub(crate) domain: super::tessellator::Domain,
+}
+
 /// One shader, decoded.
 #[derive(Debug, Clone)]
 pub(crate) struct ShaderModule {
@@ -596,6 +956,23 @@ pub(crate) struct ShaderModule {
     pub builtins: ComputeBuiltins,
     /// The UAV registers the body atomically updates.
     pub atomic_uavs: Vec<AtomicUav>,
+    /// What a geometry shader declares, and `None` for every other stage.
+    pub geometry: Option<GeometryLayout>,
+    /// What a hull shader declares and the phases it runs, and `None` for every
+    /// other stage.
+    pub hull: Option<HullLayout>,
+    /// What a domain shader declares, and `None` for every other stage.
+    pub domain: Option<DomainLayout>,
+    /// A hull shader's patch-constant signature, from its `PCSG` chunk.
+    pub patch_constants: Vec<PatchConstant>,
+    /// The element count every UAV buffer is declared with, when the module is
+    /// one the D3D11 layer synthesised for a geometry pre-pass.
+    ///
+    /// Naga declares a `u#` as a runtime-sized array, whose Metal form needs a
+    /// `_mslBufferSizes` argument. A synthesised module's buffers are allocated
+    /// by the caller, so a fixed count is both possible and cheaper: it turns
+    /// every access into a bounds-checked load against a known length.
+    pub uav_words: Option<u32>,
     pub body: Vec<IrStmt>,
 }
 
@@ -615,6 +992,11 @@ impl ShaderModule {
             thread_group: [1, 1, 1],
             builtins: ComputeBuiltins::default(),
             atomic_uavs: Vec::new(),
+            geometry: None,
+            hull: None,
+            domain: None,
+            patch_constants: Vec::new(),
+            uav_words: None,
             body: Vec::new(),
         }
     }
@@ -702,6 +1084,8 @@ impl ShaderModule {
                     | IrStmt::Continue
                     | IrStmt::Discard
                     | IrStmt::Barrier
+                    | IrStmt::Emit
+                    | IrStmt::Cut
                     | IrStmt::Return => {}
                 }
             }
@@ -743,6 +1127,21 @@ impl ShaderModule {
                     expr(lod, buffer, space, out);
                 }
                 IrExpr::BufferRead { word, .. } => expr(word, buffer, space, out),
+                IrExpr::InputControlPoint { vertex, .. }
+                | IrExpr::OutputControlPoint { vertex, .. } => expr(vertex, buffer, space, out),
+                IrExpr::PatchConstant { .. }
+                | IrExpr::DomainPoint
+                | IrExpr::ControlPointId
+                | IrExpr::PhaseInstance { .. } => {}
+                IrExpr::Double { a, b, c, .. } => {
+                    expr(a, buffer, space, out);
+                    if let Some(operand) = b {
+                        expr(operand, buffer, space, out);
+                    }
+                    if let Some(operand) = c {
+                        expr(operand, buffer, space, out);
+                    }
+                }
                 // A dynamically indexed read names no register statically, so
                 // it cannot widen the buffer's known extent; only the index
                 // expression's own reads are walked.

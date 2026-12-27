@@ -27,6 +27,9 @@ pub(crate) const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
 /// `D2D1_ALPHA_MODE_PREMULTIPLIED`.
 pub(crate) const ALPHA_MODE_PREMULTIPLIED: u32 = 1;
 
+/// `D2D1_ALPHA_MODE_IGNORE`.
+pub(crate) const ALPHA_MODE_IGNORE: u32 = 3;
+
 /// `D2D1_EXTEND_MODE_CLAMP` / `_WRAP` / `_MIRROR`.
 pub(crate) const EXTEND_MODE_CLAMP: u32 = 0;
 /// `D2D1_EXTEND_MODE_WRAP`.

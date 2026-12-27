@@ -461,6 +461,7 @@ impl<'a> Body<'a> {
             if let Some(slot) = self.values.get_mut(id) {
                 *slot = Some(IrExpr::Input {
                     register: id as u32,
+                    vertex: 0,
                 });
             }
         }
@@ -532,7 +533,10 @@ impl<'a> Body<'a> {
                 // `(opcode, row, column, output id)`; the last argument names the
                 // input register.
                 let register = u32::try_from(argument(4)).unwrap_or(0);
-                self.next_value(Some(IrExpr::Input { register }));
+                self.next_value(Some(IrExpr::Input {
+                    register,
+                    vertex: 0,
+                }));
                 Ok(true)
             }
             "dx.op.storeInput.f32" => Err(unsupported("`dx.op.storeInput`")),
