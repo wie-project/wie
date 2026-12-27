@@ -1,0 +1,440 @@
+//! Rewrites SPIR-V into the part of it naga reads.
+//!
+//! Above all it splits a combined image sampler into an image and a sampler.
+//! Metal binds the two apart, and naga reads only modules that already do: it
+//! takes an `OpTypeSampledImage` variable for a bare image and then finds no
+//! sampler. So every variable, parameter and argument that holds a pointer to a
+//! sampled image becomes two, and the load of one becomes two loads and an
+//! `OpSampledImage`. Everything else is copied through.
+
+use foldhash::HashMap;
+
+/// Added to a binding's number to name its sampler half. Far past what a
+/// descriptor set layout uses.
+pub(crate) const SAMPLER_HALF: u32 = 0x1000_0000;
+
+const MAGIC: u32 = 0x0723_0203;
+const HEADER: usize = 5;
+
+/// `StorageClass UniformConstant`.
+const UNIFORM_CONSTANT: u32 = 0;
+
+mod op {
+    pub(super) const NAME: u32 = 5;
+    pub(super) const ENTRY_POINT: u32 = 15;
+    pub(super) const TYPE_SAMPLER: u32 = 26;
+    pub(super) const TYPE_SAMPLED_IMAGE: u32 = 27;
+    pub(super) const TYPE_POINTER: u32 = 32;
+    pub(super) const TYPE_FUNCTION: u32 = 33;
+    pub(super) const FUNCTION_PARAMETER: u32 = 55;
+    pub(super) const FUNCTION_CALL: u32 = 57;
+    pub(super) const VARIABLE: u32 = 59;
+    pub(super) const LOAD: u32 = 61;
+    pub(super) const DECORATE: u32 = 71;
+    pub(super) const MEMBER_DECORATE: u32 = 72;
+    pub(super) const SAMPLED_IMAGE: u32 = 86;
+}
+
+mod decoration {
+    pub(super) const RELAXED_PRECISION: u32 = 0;
+    pub(super) const INDEX: u32 = 32;
+    pub(super) const BINDING: u32 = 33;
+}
+
+struct Instruction<'a> {
+    opcode: u32,
+    words: &'a [u32],
+}
+
+impl Instruction<'_> {
+    fn operand(&self, index: usize) -> u32 {
+        self.words.get(index).copied().unwrap_or(0)
+    }
+}
+
+/// The instructions of a module, `None` when its word counts do not add up.
+fn instructions(words: &[u32]) -> Option<Vec<Instruction<'_>>> {
+    if words.first() != Some(&MAGIC) {
+        return None;
+    }
+    let mut rest = words.get(HEADER..)?;
+    let mut found = Vec::new();
+    while let Some(first) = rest.first() {
+        let count = usize::try_from(first >> 16).ok()?;
+        found.push(Instruction {
+            opcode: first & 0xFFFF,
+            words: rest.get(1..count)?,
+        });
+        rest = rest.get(count..)?;
+    }
+    Some(found)
+}
+
+struct Writer {
+    words: Vec<u32>,
+    next: u32,
+}
+
+impl Writer {
+    fn emit(&mut self, opcode: u32, operands: &[u32]) {
+        let count = u32::try_from(operands.len()).unwrap_or(0).saturating_add(1);
+        self.words.push((count << 16) | opcode);
+        self.words.extend_from_slice(operands);
+    }
+
+    fn id(&mut self) -> u32 {
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+        id
+    }
+}
+
+/// The module as naga takes it.
+pub(crate) fn prepare(words: Vec<u32>) -> Vec<u32> {
+    let words = drop_decorations(&words).unwrap_or(words);
+    split_samplers(&words).unwrap_or(words)
+}
+
+/// The module without the decorations that say nothing here: a precision, which
+/// Metal has no use for, and the blend index of an output that has no second
+/// one beside it, which naga refuses.
+fn drop_decorations(words: &[u32]) -> Option<Vec<u32>> {
+    let source = instructions(words)?;
+    let dual = source.iter().any(|inst| {
+        inst.opcode == op::DECORATE && inst.operand(1) == decoration::INDEX && inst.operand(2) == 1
+    });
+    let mut out = Writer {
+        words: words.get(..HEADER)?.to_vec(),
+        next: 0,
+    };
+    for inst in &source {
+        let dropped = match inst.opcode {
+            op::DECORATE => {
+                inst.operand(1) == decoration::RELAXED_PRECISION
+                    || (inst.operand(1) == decoration::INDEX && !dual)
+            }
+            op::MEMBER_DECORATE => inst.operand(2) == decoration::RELAXED_PRECISION,
+            _ => false,
+        };
+        if !dropped {
+            out.emit(inst.opcode, inst.words);
+        }
+    }
+    Some(out.words)
+}
+
+/// The module with its combined image samplers split, or `None` when it has none
+/// (or is not well formed, which its parser will say better).
+///
+/// shortcut: an array of combined image samplers stays as it is and is refused
+/// later; split those too once a program declares one.
+fn split_samplers(words: &[u32]) -> Option<Vec<u32>> {
+    let source = instructions(words)?;
+    // Each `OpTypeSampledImage` and the image type it wraps.
+    let sampled: HashMap<u32, u32> = source
+        .iter()
+        .filter(|inst| inst.opcode == op::TYPE_SAMPLED_IMAGE)
+        .map(|inst| (inst.operand(0), inst.operand(1)))
+        .collect();
+    // Each pointer to one, and the sampled image type it points to.
+    let pointers: HashMap<u32, u32> = source
+        .iter()
+        .filter(|inst| {
+            inst.opcode == op::TYPE_POINTER
+                && inst.operand(1) == UNIFORM_CONSTANT
+                && sampled.contains_key(&inst.operand(2))
+        })
+        .map(|inst| (inst.operand(0), inst.operand(2)))
+        .collect();
+    if pointers.is_empty() {
+        return None;
+    }
+
+    let mut out = Writer {
+        words: words.get(..HEADER)?.to_vec(),
+        next: *words.get(3)?,
+    };
+    // The sampler half of every variable and parameter of such a type.
+    let mut halves: HashMap<u32, u32> = HashMap::default();
+    for inst in &source {
+        if matches!(inst.opcode, op::VARIABLE | op::FUNCTION_PARAMETER)
+            && pointers.contains_key(&inst.operand(0))
+        {
+            let half = out.id();
+            halves.insert(inst.operand(1), half);
+        }
+    }
+    let sampler_pointer = out.id();
+    let declared = source
+        .iter()
+        .find(|inst| inst.opcode == op::TYPE_SAMPLER)
+        .map(|inst| inst.operand(0));
+    let sampler = declared.unwrap_or_else(|| out.id());
+    let (mut sampler_ready, mut pointer_ready) = (false, false);
+
+    for inst in &source {
+        match inst.opcode {
+            // The type may be declared after the first pointer that needs it.
+            op::TYPE_SAMPLER if inst.operand(0) == sampler => {
+                if !std::mem::replace(&mut sampler_ready, true) {
+                    out.emit(inst.opcode, inst.words);
+                }
+            }
+            op::TYPE_POINTER if pointers.contains_key(&inst.operand(0)) => {
+                if !std::mem::replace(&mut sampler_ready, true) {
+                    out.emit(op::TYPE_SAMPLER, &[sampler]);
+                }
+                if !std::mem::replace(&mut pointer_ready, true) {
+                    out.emit(
+                        op::TYPE_POINTER,
+                        &[sampler_pointer, UNIFORM_CONSTANT, sampler],
+                    );
+                }
+                let image = sampled.get(&inst.operand(2)).copied()?;
+                out.emit(
+                    op::TYPE_POINTER,
+                    &[inst.operand(0), UNIFORM_CONSTANT, image],
+                );
+            }
+            op::TYPE_FUNCTION => {
+                let mut operands = Vec::with_capacity(inst.words.len());
+                for (index, ty) in inst.words.iter().enumerate() {
+                    operands.push(*ty);
+                    if index >= 2 && pointers.contains_key(ty) {
+                        operands.push(sampler_pointer);
+                    }
+                }
+                out.emit(inst.opcode, &operands);
+            }
+            op::VARIABLE | op::FUNCTION_PARAMETER => {
+                out.emit(inst.opcode, inst.words);
+                if let Some(half) = halves.get(&inst.operand(1)) {
+                    let mut operands = inst.words.to_vec();
+                    if let Some([ty, id]) = operands
+                        .get_mut(..2)
+                        .and_then(|two| <&mut [u32; 2]>::try_from(two).ok())
+                    {
+                        *ty = sampler_pointer;
+                        *id = *half;
+                    }
+                    out.emit(inst.opcode, &operands);
+                }
+            }
+            op::ENTRY_POINT => {
+                // SPIR-V 1.4 lists every variable an entry point uses.
+                let mut operands = inst.words.to_vec();
+                let added = inst.words.iter().filter_map(|id| halves.get(id)).copied();
+                // The words of the name can look like ids; a stray extra id in
+                // the interface is harmless, a missing one is not.
+                operands.extend(added);
+                out.emit(inst.opcode, &operands);
+            }
+            op::DECORATE => {
+                out.emit(inst.opcode, inst.words);
+                if let Some(half) = halves.get(&inst.operand(0)) {
+                    let mut operands = inst.words.to_vec();
+                    if let Some(target) = operands.first_mut() {
+                        *target = *half;
+                    }
+                    if inst.operand(1) == decoration::BINDING
+                        && let Some(binding) = operands.get_mut(2)
+                    {
+                        *binding = binding.wrapping_add(SAMPLER_HALF);
+                    }
+                    out.emit(inst.opcode, &operands);
+                }
+            }
+            op::LOAD if sampled.contains_key(&inst.operand(0)) => {
+                let (ty, result, pointer) = (inst.operand(0), inst.operand(1), inst.operand(2));
+                let Some(half) = halves.get(&pointer).copied() else {
+                    out.emit(inst.opcode, inst.words);
+                    continue;
+                };
+                let (image, state) = (out.id(), out.id());
+                out.emit(op::LOAD, &[sampled.get(&ty).copied()?, image, pointer]);
+                out.emit(op::LOAD, &[sampler, state, half]);
+                out.emit(op::SAMPLED_IMAGE, &[ty, result, image, state]);
+            }
+            op::FUNCTION_CALL => {
+                let mut operands = Vec::with_capacity(inst.words.len());
+                for (index, id) in inst.words.iter().enumerate() {
+                    operands.push(*id);
+                    if index >= 3
+                        && let Some(half) = halves.get(id)
+                    {
+                        operands.push(*half);
+                    }
+                }
+                out.emit(inst.opcode, &operands);
+            }
+            // Names help nobody here and could clash.
+            op::NAME => {}
+            _ => out.emit(inst.opcode, inst.words),
+        }
+    }
+    let bound = out.next;
+    *out.words.get_mut(3)? = bound;
+    Some(out.words)
+}
+
+/// Modules to test with, written out by hand.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::Writer;
+
+    /// "main" and "frag" as the words of a SPIR-V string.
+    const MAIN: [u32; 2] = [0x6E69_616D, 0];
+    const FRAG: [u32; 2] = [0x6761_7266, 0];
+
+    /// The bytes of a SPIR-V 1.4 module of `bound` ids.
+    fn module(bound: u32, instructions: &[(u32, &[u32])]) -> Vec<u8> {
+        let mut writer = Writer {
+            words: vec![super::MAGIC, 0x0001_0400, 0, bound, 0],
+            next: 0,
+        };
+        for (opcode, operands) in instructions {
+            writer.emit(*opcode, operands);
+        }
+        writer.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// `values[gl_GlobalInvocationID.x] += amount`, where `amount` is
+    /// specialization constant 7, 1.0 by default. Set 0, binding 0.
+    pub(crate) fn add_kernel() -> Vec<u8> {
+        module(
+            22,
+            &[
+                (17, &[1]),                              // Capability Shader
+                (14, &[0, 1]),                           // Logical, GLSL450
+                (15, &[5, 4, MAIN[0], MAIN[1], 14, 15]), // GLCompute
+                (16, &[4, 17, 64, 1, 1]),                // LocalSize 64 1 1
+                (71, &[14, 34, 0]),                      // DescriptorSet 0
+                (71, &[14, 33, 0]),                      // Binding 0
+                (71, &[7, 2]),                           // Block
+                (72, &[7, 0, 35, 0]),                    // Offset 0
+                (71, &[6, 6, 4]),                        // ArrayStride 4
+                (71, &[15, 11, 28]),                     // GlobalInvocationId
+                (71, &[13, 1, 7]),                       // SpecId 7
+                (19, &[1]),                              // void
+                (33, &[2, 1]),                           // void()
+                (21, &[3, 32, 0]),                       // uint
+                (22, &[5, 32]),                          // float
+                (29, &[6, 5]),                           // float[]
+                (30, &[7, 6]),                           // struct { float[] }
+                (32, &[8, 12, 7]),                       // StorageBuffer struct *
+                (32, &[9, 12, 5]),                       // StorageBuffer float *
+                (23, &[10, 3, 3]),                       // uvec3
+                (32, &[11, 1, 10]),                      // Input uvec3 *
+                (43, &[3, 12, 0]),                       // 0u
+                (50, &[5, 13, 0x3F80_0000]),             // SpecConstant 1.0
+                (59, &[8, 14, 12]),                      // the buffer
+                (59, &[11, 15, 1]),                      // the invocation id
+                (54, &[1, 4, 0, 2]),
+                (248, &[16]),
+                (61, &[10, 17, 15]),
+                (81, &[3, 18, 17, 0]),
+                (65, &[9, 19, 14, 12, 18]),
+                (61, &[5, 20, 19]),
+                (129, &[5, 21, 20, 13]),
+                (62, &[19, 21]),
+                (253, &[]),
+                (56, &[]),
+            ],
+        )
+    }
+
+    /// "main" puts its vec2 input 0 at (x, y, 0, 1); "frag" writes the vec4 at
+    /// the start of the push constants.
+    pub(crate) fn triangle() -> Vec<u8> {
+        module(
+            29,
+            &[
+                (17, &[1]),
+                (14, &[0, 1]),
+                (15, &[0, 15, MAIN[0], MAIN[1], 17, 18]), // Vertex
+                (15, &[4, 16, FRAG[0], FRAG[1], 19, 20]), // Fragment
+                (16, &[16, 7]),                           // OriginUpperLeft
+                (71, &[17, 30, 0]),                       // Location 0
+                (71, &[19, 30, 0]),                       // Location 0
+                (71, &[18, 11, 0]),                       // Position
+                (71, &[9, 2]),                            // Block
+                (72, &[9, 0, 35, 0]),                     // Offset 0
+                (19, &[1]),
+                (33, &[2, 1]),
+                (22, &[3, 32]),              // float
+                (23, &[4, 3, 2]),            // vec2
+                (23, &[5, 3, 4]),            // vec4
+                (21, &[6, 32, 0]),           // uint
+                (32, &[7, 1, 4]),            // Input vec2 *
+                (32, &[8, 3, 5]),            // Output vec4 *
+                (30, &[9, 5]),               // struct { vec4 }
+                (32, &[10, 9, 9]),           // PushConstant struct *
+                (32, &[11, 9, 5]),           // PushConstant vec4 *
+                (43, &[6, 12, 0]),           // 0u
+                (43, &[3, 13, 0]),           // 0.0
+                (43, &[3, 14, 0x3F80_0000]), // 1.0
+                (59, &[7, 17, 1]),
+                (59, &[8, 18, 3]),
+                (59, &[8, 19, 3]),
+                (59, &[10, 20, 9]),
+                (54, &[1, 15, 0, 2]),
+                (248, &[21]),
+                (61, &[4, 23, 17]),
+                (81, &[3, 24, 23, 0]),
+                (81, &[3, 25, 23, 1]),
+                (80, &[5, 26, 24, 25, 13, 14]),
+                (62, &[18, 26]),
+                (253, &[]),
+                (56, &[]),
+                (54, &[1, 16, 0, 2]),
+                (248, &[22]),
+                (65, &[11, 28, 20, 12]),
+                (61, &[5, 27, 28]),
+                (62, &[19, 27]),
+                (253, &[]),
+                (56, &[]),
+            ],
+        )
+    }
+
+    /// `out = texture(combined, uv)`: a combined image sampler at set 0,
+    /// binding 3, and a blend index of 0 on an output that has no second one.
+    pub(crate) fn sampled() -> Vec<u8> {
+        module(
+            19,
+            &[
+                (17, &[1]),
+                (14, &[0, 1]),
+                (15, &[4, 14, MAIN[0], MAIN[1], 12, 13, 11]), // Fragment
+                (16, &[14, 7]),
+                (71, &[11, 34, 0]), // DescriptorSet 0
+                (71, &[11, 33, 3]), // Binding 3
+                (71, &[12, 30, 0]), // Location 0
+                (71, &[13, 30, 0]), // Location 0
+                (71, &[13, 32, 0]), // Index 0
+                (71, &[18, 0]),     // RelaxedPrecision
+                (19, &[1]),
+                (33, &[2, 1]),
+                (22, &[3, 32]),                  // float
+                (23, &[4, 3, 2]),                // vec2
+                (23, &[5, 3, 4]),                // vec4
+                (25, &[6, 3, 1, 0, 0, 0, 1, 0]), // texture2D
+                (27, &[7, 6]),                   // sampler2D
+                (32, &[8, 0, 7]),                // UniformConstant sampler2D *
+                (32, &[9, 1, 4]),                // Input vec2 *
+                (32, &[10, 3, 5]),               // Output vec4 *
+                (59, &[8, 11, 0]),
+                (59, &[9, 12, 1]),
+                (59, &[10, 13, 3]),
+                (54, &[1, 14, 0, 2]),
+                (248, &[15]),
+                (61, &[7, 16, 11]),
+                (61, &[4, 17, 12]),
+                (87, &[5, 18, 16, 17]), // ImageSampleImplicitLod
+                (62, &[13, 18]),
+                (253, &[]),
+                (56, &[]),
+            ],
+        )
+    }
+}
