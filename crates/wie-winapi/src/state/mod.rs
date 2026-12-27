@@ -1262,11 +1262,12 @@ impl WinApiState {
     /// guest's threads rather than whatever the ACTIVE thread happens to hold:
     /// `active` is a single slot every thread's scheduler loop writes, and a
     /// projection that read only it would make the pointer flicker as
-    /// scheduling moved between threads while one of them had hidden it.
+    /// scheduling moved between threads while one of them had hidden it. The
+    /// running thread is *out* of `by_tid` while it runs, so the union has to go
+    /// through `any_thread` — walking the table alone silently dropped it.
     #[must_use]
     pub fn cursor_hidden(&self) -> bool {
-        let threads = &self.kernel.threads;
-        threads.active.cursor_hidden() || threads.by_tid.values().any(GuestThread::cursor_hidden)
+        self.kernel.threads.any_thread(GuestThread::cursor_hidden)
     }
 
     /// Read the host-pushed mouse-button mask (Win32 `MK_*` bits: `MK_LBUTTON`
@@ -1586,6 +1587,18 @@ impl WinApiState {
     #[must_use]
     pub fn wake_hub(&self) -> crate::wake::WakeHub {
         self.kernel.sync.wake_hub.clone()
+    }
+
+    /// The session's CS/SRW wait queues (clone of the detached handle).
+    ///
+    /// Handed to the lock-free SRW fast path in [`crate::sync_obj`]: a releasing
+    /// thread wakes the peer parked on its address, which would otherwise have
+    /// to be reached through `shared_winapi` — the one mutex every acquisition
+    /// is already serialised on, so waking through it rebuilds the convoy the
+    /// atomic word removed.
+    #[must_use]
+    pub fn srw_waiters_handle(&self) -> crate::sync_obj::SrwWaitersHandle {
+        self.kernel.sync.cs_waiters.clone()
     }
 }
 

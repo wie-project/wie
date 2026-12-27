@@ -10,7 +10,7 @@ use super::RuntimeProfile;
 use super::callback::{CallbackKind, GuestCallbackCompletion, PendingGuestCallback};
 use super::journal_api_return;
 use crate::hooks::ResolvedFakeApi;
-use crate::quantum::{QuantumCore, QuantumHooks, Step};
+use crate::quantum::{FastStop, QuantumCore, QuantumHooks, Step};
 use crate::trace::{EntryTraceEvent, EntryTraceTermination, RuntimeRunSummary};
 use ahash::HashMap;
 use anyhow::{Context, Result};
@@ -239,6 +239,36 @@ impl<'a> SessionPumpHooks<'a> {
         let arc: Arc<str> = Arc::from(name);
         self.outer_api_names.insert(Arc::clone(&arc), arc.clone());
         arc
+    }
+
+    /// Bill one interesting API stop and journal it.
+    ///
+    /// The single shape for a charged stop, so the lock-free fast paths
+    /// (`VirtualAlloc` / `VirtualFree` / `VirtualProtect`) and the dispatched
+    /// ones cannot drift: `max_api` accounting, the run summary and the intern
+    /// table all see the same thing whichever path handled the call.
+    fn journal_charged_stop(
+        &mut self,
+        api_index: usize,
+        hook_address: u64,
+        resolved: &ResolvedFakeApi,
+        return_value: u64,
+        return_address: u64,
+    ) {
+        self.charged_api = self.charged_api.saturating_add(1);
+        // Journal through the intern table: after an export's first stop this
+        // is two refcount bumps, not two string allocations, per charged call.
+        let library = self.intern_api_name(resolved.library.as_str());
+        let name = self.intern_api_name(resolved.name.as_str());
+        self.events.push(EntryTraceEvent {
+            index: api_index,
+            library,
+            name,
+            fake_target_va: hook_address,
+            handled: true,
+            return_value: Some(return_value),
+            return_address: Some(return_address),
+        });
     }
 
     /// Sets up Win64 calling convention and transfers control to a guest WndProc.
@@ -723,7 +753,29 @@ impl QuantumHooks for SessionPumpHooks<'_> {
 
     fn on_resolved(&mut self, _core: &mut QuantumCore<'_>, ns: u128) {
         self.profile.add_resolve_ns(ns);
+        // The one place a stop is counted: `dispatch` runs for exactly the same
+        // stops, so counting there too reported every host stop twice.
         self.profile.inc_host_stops();
+    }
+
+    fn on_fast_stop(&mut self, stop: FastStop<'_>) {
+        if self.profile_enabled
+            && let Some(ns) = stop.handler_ns
+        {
+            let export_key = format!(
+                "{}!{}",
+                stop.resolved.library.as_str(),
+                stop.resolved.name.as_str()
+            );
+            self.profile.record_handler(ns, false, Some(&export_key));
+        }
+        self.journal_charged_stop(
+            stop.api_index,
+            stop.hook_address,
+            stop.resolved,
+            stop.return_value,
+            stop.return_address,
+        );
     }
 
     fn dispatch(
@@ -738,21 +790,16 @@ impl QuantumHooks for SessionPumpHooks<'_> {
             api_index = api_index,
             api = %format!(
                 "{}!{}",
-                resolved.library.as_ref(),
-                resolved.name.as_ref()
+                resolved.library.as_str(),
+                resolved.name.as_str()
             ),
             "host API stop"
         );
-        if self.profile_enabled {
-            self.profile.inc_host_stops();
-        }
-        // Rate-limited inside the engine; a no-op off the VM backend.
-        let _ = core.engine().mem_reclaim_host_maps();
         let export_key = if self.profile_enabled {
             Some(format!(
                 "{}!{}",
-                resolved.library.as_ref(),
-                resolved.name.as_ref()
+                resolved.library.as_str(),
+                resolved.name.as_str()
             ))
         } else {
             None
@@ -786,8 +833,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                 let request = Self::due_callback_request(&mut guard, due)?;
                 if let Some(request) = request {
                     self.charged_api = self.charged_api.saturating_add(1);
-                    let outer_library = self.intern_api_name(resolved.library.as_ref());
-                    let outer_name = self.intern_api_name(resolved.name.as_ref());
+                    let outer_library = self.intern_api_name(resolved.library.as_str());
+                    let outer_name = self.intern_api_name(resolved.name.as_str());
                     self.events.push(EntryTraceEvent {
                         index: api_index,
                         library: Arc::clone(&outer_library),
@@ -946,27 +993,19 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         self.profile
                             .record_handler(handler_ns, false, export_key.as_deref());
                     }
-                    self.charged_api = self.charged_api.saturating_add(1);
-                    // Journal through the intern table: after an export's
-                    // first stop this is two refcount bumps, not two string
-                    // allocations, per charged call.
-                    let library = self.intern_api_name(resolved.library.as_ref());
-                    let name = self.intern_api_name(resolved.name.as_ref());
-                    self.events.push(EntryTraceEvent {
-                        index: api_index,
-                        library,
-                        name,
-                        fake_target_va: hook_address,
-                        handled: true,
-                        return_value: Some(handler_result.return_value),
-                        return_address: Some(handler_result.return_address),
-                    });
+                    self.journal_charged_stop(
+                        api_index,
+                        hook_address,
+                        resolved,
+                        handler_result.return_value,
+                        handler_result.return_address,
+                    );
                 }
                 guard.publish_last_error_to_guest(core.engine());
                 journal_api_return(
                     api_index,
-                    resolved.library.as_ref(),
-                    resolved.name.as_ref(),
+                    resolved.library.as_str(),
+                    resolved.name.as_str(),
                     core.engine(),
                     handler_result.return_value,
                     handler_result.return_address,
@@ -1000,8 +1039,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                                 if let Some(request) = request {
                                     self.charged_api = self.charged_api.saturating_add(1);
                                     let outer_library =
-                                        self.intern_api_name(resolved.library.as_ref());
-                                    let outer_name = self.intern_api_name(resolved.name.as_ref());
+                                        self.intern_api_name(resolved.library.as_str());
+                                    let outer_name = self.intern_api_name(resolved.name.as_str());
                                     self.events.push(EntryTraceEvent {
                                         index: api_index,
                                         library: Arc::clone(&outer_library),
@@ -1068,8 +1107,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                         // subsequent bridged message clones the cached Arc
                         // (refcount bump) instead of allocating a fresh Arc
                         // box + string copy per message.
-                        let outer_library = self.intern_api_name(resolved.library.as_ref());
-                        let outer_name = self.intern_api_name(resolved.name.as_ref());
+                        let outer_library = self.intern_api_name(resolved.library.as_str());
+                        let outer_name = self.intern_api_name(resolved.name.as_str());
                         self.events.push(EntryTraceEvent {
                             index: api_index,
                             library: Arc::clone(&outer_library),
@@ -1098,8 +1137,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                     }) => {
                         self.charged_api = self.charged_api.saturating_add(1);
                         drop(guard);
-                        let outer_library = self.intern_api_name(resolved.library.as_ref());
-                        let outer_name = self.intern_api_name(resolved.name.as_ref());
+                        let outer_library = self.intern_api_name(resolved.library.as_str());
+                        let outer_name = self.intern_api_name(resolved.name.as_str());
                         self.events.push(EntryTraceEvent {
                             index: api_index,
                             library: Arc::clone(&outer_library),
@@ -1137,8 +1176,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                     Ok(WinApiControlSignal::InitOnceCallbackRequested { request }) => {
                         self.charged_api = self.charged_api.saturating_add(1);
                         drop(guard);
-                        let outer_library = self.intern_api_name(resolved.library.as_ref());
-                        let outer_name = self.intern_api_name(resolved.name.as_ref());
+                        let outer_library = self.intern_api_name(resolved.library.as_str());
+                        let outer_name = self.intern_api_name(resolved.name.as_str());
                         self.events.push(EntryTraceEvent {
                             index: api_index,
                             library: Arc::clone(&outer_library),
@@ -1258,10 +1297,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
 
                         // Build the child session OUTSIDE the parent's state
                         // lock: it is fully self-contained (own engine,
-                        // WinApiState, guest memory). The session API does not
-                        // accept a shared JitShared, so each child builds its
-                        // own compilation cache (correctness-neutral; a
-                        // per-process cache).
+                        // WinApiState, guest memory), so a child shares no
+                        // engine state with its parent.
                         let build = crate::RuntimeSession::new_with_options(
                             &host_path,
                             wie_winapi::port::MessageQueueIdlePolicy::ExitOnIdle,
@@ -1405,8 +1442,8 @@ impl QuantumHooks for SessionPumpHooks<'_> {
                     Err(error) => {
                         let api = format!(
                             "{}!{}: {error}",
-                            resolved.library.as_ref(),
-                            resolved.name.as_ref(),
+                            resolved.library.as_str(),
+                            resolved.name.as_str(),
                         );
                         // Surface the failure through tracing so a live run
                         // (console or GUI) shows WHY the session stopped — the
@@ -1564,6 +1601,15 @@ impl super::RuntimeSession {
             // Start any CreateThread workers before the next quantum.
             self.process.drain_spawns()?;
 
+            // Host-map reclamation (VM backend only; a no-op elsewhere). It
+            // used to run inside `dispatch`, under the WinAPI state lock; it
+            // needs none of that state, only the engine and its own memory
+            // write lock, and the engine rate-limits it to one pass a second.
+            // This boundary is outside the lock and is reached by every way a
+            // quantum ends — a plain `Next`, a park, a message-loop yield — so
+            // an idle guest still gets its pass.
+            let _ = self.process.engine.mem_reclaim_host_maps();
+
             // One shared quantum — activate → run → resolve → dispatch →
             // park/finish decision. The primary-only hooks (DllMain phase,
             // callbacks, bridges, journaling) live in `hooks`; the core owns
@@ -1611,7 +1657,8 @@ impl super::RuntimeSession {
                                 tracing::error!("[mt] primary park Sleep {milliseconds}ms");
                             }
                             HostParkReason::CriticalSection { .. }
-                            | HostParkReason::ConditionVariable { .. } => {}
+                            | HostParkReason::ConditionVariable { .. }
+                            | HostParkReason::IocpWait { .. } => {}
                         }
                     }
                     match reason {
@@ -1641,9 +1688,9 @@ impl super::RuntimeSession {
                         } => {
                             drop(self.process.drain_spawns());
                             let t0 = Instant::now();
-                            let queue = self.process.with_mut(|_, winapi_state| {
-                                winapi_state.scheduler().cv_queue(cv)
-                            });
+                            let queue = self
+                                .process
+                                .with_mut(|_, winapi_state| winapi_state.scheduler().cv_queue(cv));
                             let woken = queue.wait(observed_gen, timeout_ms, || {
                                 drop(self.process.drain_spawns());
                                 self.process.with_winapi_ref(winapi_is_dying)
@@ -1652,6 +1699,38 @@ impl super::RuntimeSession {
                                 park_residency_ns.saturating_add(t0.elapsed().as_nanos());
                             self.process.with_mut(|_, winapi_state| {
                                 winapi_state.scheduler().finish_cv_park(primary_tid, woken);
+                                winapi_state.activate_thread(primary_tid);
+                            });
+                            wie_winapi::port::bind_current_tid(primary_tid);
+                            *hooks.next_api_index = hooks.next_api_index.saturating_sub(1);
+                        }
+                        HostParkReason::IocpWait {
+                            port,
+                            observed_gen,
+                            timeout_ms,
+                        } => {
+                            // Same shape as the condition-variable park: wait
+                            // on the port's wake without process locks, then
+                            // re-enter so the handler dequeues or times out.
+                            drop(self.process.drain_spawns());
+                            let t0 = Instant::now();
+                            let wake = self.process.with_mut(|_, winapi_state| {
+                                wie_winapi::port::resolve_iocp_wake(winapi_state, port)
+                            });
+                            let woken = wake.is_some_and(|wake| {
+                                wake.wait(observed_gen, timeout_ms, || {
+                                    drop(self.process.drain_spawns());
+                                    self.process.with_winapi_ref(winapi_is_dying)
+                                })
+                            });
+                            park_residency_ns =
+                                park_residency_ns.saturating_add(t0.elapsed().as_nanos());
+                            self.process.with_mut(|_, winapi_state| {
+                                wie_winapi::port::finish_iocp_park(
+                                    winapi_state,
+                                    primary_tid,
+                                    woken,
+                                );
                                 winapi_state.activate_thread(primary_tid);
                             });
                             wie_winapi::port::bind_current_tid(primary_tid);
@@ -1953,7 +2032,7 @@ impl super::RuntimeSession {
         }
 
         // Per-frame timing sample — sync present accumulators into the
-        // profile and log host-stop / iced-vs-jit deltas on publish. Locks
+        // profile and log host-stop / instruction deltas on publish. Locks
         // are dropped; only active when `WIE_RUNTIME_PROFILE` (or
         // `enable_frame_timing`) is set.
         if self.profile_enabled {

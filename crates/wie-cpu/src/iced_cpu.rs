@@ -49,8 +49,8 @@ fn regs_filter() -> Option<&'static std::collections::HashSet<u64>> {
 
 /// Print one `R <rip> <16 GPRs>` line when the engine is in the state-dump mode
 /// enabled by `WIE_ICED_REGS` + `WIE_REGS_RIPS`, and the rip is in that list.
-/// Called from both interpreted paths (this engine and the JIT pipeline's
-/// fallback), because `WIE_CPU=iced` runs the latter.
+/// Called from every interpreted path: this engine, and the VM backend's
+/// per-instruction fallback.
 pub(crate) fn debug_regs_dump(regs: &RegFile) {
     let Some(rips) = regs_filter() else {
         return;
@@ -230,7 +230,7 @@ impl CpuEngine for IcedCpu {
         let ptr = lock_rd(&self.mem).host_span(address, len, true)?;
         // SAFETY: as `host_slice` above, with `host_span(.., write=true)`
         // additionally denying executable spans, so the slice can never alias
-        // JIT-compiled code and needs no SMC invalidation.
+        // guest code and needs no SMC invalidation.
         #[expect(unsafe_code)]
         Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
     }
@@ -291,13 +291,11 @@ impl CpuEngine for IcedCpu {
         lock_rd(&self.mem).find_region(va).cloned()
     }
 
-    fn cpu_stats(&self) -> Option<crate::JitStats> {
-        Some(crate::JitStats {
+    fn cpu_stats(&self) -> Option<crate::CpuStats> {
+        Some(crate::CpuStats {
             exec: crate::ExecStats {
                 iced_insns: self.iced_steps,
-                ..crate::ExecStats::default()
             },
-            ..crate::JitStats::default()
         })
     }
 

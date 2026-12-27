@@ -1010,3 +1010,102 @@ fn test_get_token_information_reports_the_medium_integrity_level() {
     // sub-authority SECURITY_MANDATORY_MEDIUM_RID (0x2000).
     assert_eq!(&label[16..28], &MEDIUM_MANDATORY_SID[..]);
 }
+
+#[test]
+fn test_crypt_derive_key_derives_handle_and_validates_inputs() {
+    const CALG_SHA_256: u64 = 0x800c;
+    const CALG_AES_256: u64 = 0x6610;
+    const NTE_BAD_HASH: u32 = 0x8009_0002;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const PROV_VA: u64 = 0x4000;
+    const HASH_VA: u64 = 0x4008;
+    const DATA_VA: u64 = 0x4010;
+    const KEY_VA: u64 = 0x4020;
+
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+
+    // Acquire provider.
+    write_regs(&mut engine, PROV_VA, 0, 0, 1);
+    write_stack_args(&mut engine, 0, 0);
+    let res = dispatch_advapi32_extra(
+        &mut HandlerContext::new(&mut engine, test_env(), &mut state),
+        "CryptAcquireContextW",
+    )
+    .expect("CryptAcquireContextW")
+    .expect("dispatched");
+    assert_eq!(res.return_value, 1);
+    let h_prov = u64::from_le_bytes(
+        read_bytes_at(&mut engine, PROV_VA, 8)
+            .try_into()
+            .expect("8-byte HCRYPTPROV"),
+    );
+
+    // Create SHA-256 hash and feed data.
+    write_regs(&mut engine, h_prov, CALG_SHA_256, 0, 0);
+    write_stack_args(&mut engine, HASH_VA, 0);
+    let res = dispatch_advapi32_extra(
+        &mut HandlerContext::new(&mut engine, test_env(), &mut state),
+        "CryptCreateHash",
+    )
+    .expect("CryptCreateHash")
+    .expect("dispatched");
+    assert_eq!(res.return_value, 1);
+    let h_hash = u64::from_le_bytes(
+        read_bytes_at(&mut engine, HASH_VA, 8)
+            .try_into()
+            .expect("8-byte HCRYPTHASH"),
+    );
+
+    engine.mem_write(DATA_VA, b"secret").expect("write data");
+    write_regs(&mut engine, h_hash, DATA_VA, 6, 0);
+    let res = dispatch_advapi32_extra(
+        &mut HandlerContext::new(&mut engine, test_env(), &mut state),
+        "CryptHashData",
+    )
+    .expect("CryptHashData")
+    .expect("dispatched");
+    assert_eq!(res.return_value, 1);
+
+    // NULL phKey fails with ERROR_INVALID_PARAMETER.
+    write_regs(&mut engine, h_prov, CALG_AES_256, h_hash, 0);
+    write_stack_args(&mut engine, 0, 0);
+    let res = dispatch_advapi32_extra(
+        &mut HandlerContext::new(&mut engine, test_env(), &mut state),
+        "CryptDeriveKey",
+    )
+    .expect("CryptDeriveKey null phKey")
+    .expect("dispatched");
+    assert_eq!(res.return_value, 0);
+    assert_eq!(state.process.last_error, ERROR_INVALID_PARAMETER);
+
+    // Bogus hash handle fails with NTE_BAD_HASH.
+    write_regs(&mut engine, h_prov, CALG_AES_256, 0xdead_beef, 0);
+    write_stack_args(&mut engine, KEY_VA, 0);
+    let res = dispatch_advapi32_extra(
+        &mut HandlerContext::new(&mut engine, test_env(), &mut state),
+        "CryptDeriveKey",
+    )
+    .expect("CryptDeriveKey bad hash")
+    .expect("dispatched");
+    assert_eq!(res.return_value, 0);
+    assert_eq!(state.process.last_error, NTE_BAD_HASH);
+
+    // Valid hash succeeds and writes a non-zero HCRYPTKEY handle.
+    write_regs(&mut engine, h_prov, CALG_AES_256, h_hash, 0);
+    write_stack_args(&mut engine, KEY_VA, 0);
+    let res = dispatch_advapi32_extra(
+        &mut HandlerContext::new(&mut engine, test_env(), &mut state),
+        "CryptDeriveKey",
+    )
+    .expect("CryptDeriveKey valid")
+    .expect("dispatched");
+    assert_eq!(res.return_value, 1);
+    let h_key = u64::from_le_bytes(
+        read_bytes_at(&mut engine, KEY_VA, 8)
+            .try_into()
+            .expect("8-byte HCRYPTKEY"),
+    );
+    assert_ne!(h_key, 0);
+    assert_ne!(h_key, h_hash);
+}

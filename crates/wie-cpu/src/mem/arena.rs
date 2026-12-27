@@ -6,7 +6,7 @@
 //! **Ownership:** each [`MmapArena`] owns its `mmap` / `munmap`. Pointers returned
 //! by [`ArenaSet::page_data_ptr`] / [`ArenaSet::host_ptr_for_va`] are non-owning
 //! and stay valid only while the arena set (and the covering arena) is alive.
-//! JIT TLB and any future radix leaves must not free these pointers.
+//! the fast TLB and any future radix leaves must not free these pointers.
 
 #![allow(
     unsafe_code // libc mmap/munmap + forming page slices from raw mapping
@@ -353,19 +353,15 @@ impl ArenaSet {
     /// Any part of the span that no arena covers (unmapped head, tail, or gap)
     /// also answers `false`, so `sync_host_protect`'s fast path hands the span
     /// to its slow path — which skips unmapped VAs itself.
-    pub(super) fn span_all_frames_default_rw(&self, address: u64, end: u64) -> bool {
+    ///
+    /// `host_ps` is the caller's cached host page size (`alloc::host_page_size`):
+    /// frames are host-page sized, and asking `sysconf` here made the check a
+    /// syscall per call.
+    pub(super) fn span_all_frames_default_rw(&self, address: u64, end: u64, host_ps: u64) -> bool {
         if end <= address {
             return true;
         }
         let default_host_prot = libc::PROT_READ | libc::PROT_WRITE;
-        let host_ps = {
-            let sysconf_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            if sysconf_page_size > 0 {
-                u64::try_from(sysconf_page_size).unwrap_or(PAGE_SIZE)
-            } else {
-                PAGE_SIZE
-            }
-        };
         if host_ps == 0 {
             return false;
         }
@@ -657,13 +653,18 @@ impl ArenaSet {
     /// `address`/`size` must be host-page aligned relative to the arena host
     /// base when tightening; if the range is not fully inside one arena, this
     /// is a no-op success (SPC still enforces guest rights).
+    ///
+    /// `host_ps` is the caller's cached host page size: the frame cache is keyed
+    /// by host frames, and this runs once per coalesced run of them, so the value
+    /// must not be re-derived with a syscall here.
     pub(super) fn mprotect_guest_range(
         &mut self,
         address: u64,
         size: usize,
         prot: i32,
+        host_ps: usize,
     ) -> Result<(), ()> {
-        if size == 0 {
+        if size == 0 || host_ps == 0 {
             return Ok(());
         }
         // One guard for the whole body: it reads the arena bounds and writes the
@@ -689,37 +690,26 @@ impl ArenaSet {
         let arena_offset = address.saturating_sub(arena.guest_base());
         let arena_offset_usize = usize::try_from(arena_offset).map_err(|_| ())?;
         // Host base is host-page aligned; require offset multiple of host page size.
-        let host_ps = {
-            let sysconf_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            if sysconf_page_size > 0 {
-                usize::try_from(sysconf_page_size).unwrap_or(0x1000)
-            } else {
-                0x1000
-            }
-        };
-        if host_ps == 0
-            || !arena_offset_usize.is_multiple_of(host_ps)
-            || !size.is_multiple_of(host_ps)
-        {
+        if !arena_offset_usize.is_multiple_of(host_ps) || !size.is_multiple_of(host_ps) {
             return Ok(()); // skip non-aligned (SPC remains the oracle)
         }
         if arena_offset_usize.saturating_add(size) > arena.size() {
             return Ok(());
         }
-        // Skip the syscall when this frame already carries the requested host
-        // protection. Absent from the cache means the frame was never synced,
-        // so it is still at the `mmap` default (RW) — a freshly mapped arena
-        // therefore pays zero syscalls, which matters for the 512 MiB process
-        // heap + shadow at session init (previously ~65K no-op mprotect calls
-        // ≈ 36 ms of startup). A frame that was ever tightened is always
-        // inserted, so "absent" is unambiguous.
+        // Skip the syscall when the run already carries the requested host
+        // protection. Absent from the cache means the frame was never synced, so
+        // it is still at the `mmap` default (RW) — an arena that has never
+        // tightened anything therefore answers the default-prot run from one
+        // `is_empty` test, and a freshly mapped arena pays zero syscalls, which
+        // matters for the 512 MiB process heap + shadow at session init. A frame
+        // that was ever tightened is always inserted, so "absent" is unambiguous.
         let mmap_default = libc::PROT_READ | libc::PROT_WRITE;
-        if arena
-            .host_prot
-            .get(&address)
-            .copied()
-            .unwrap_or(mmap_default)
-            == prot
+        if prot == mmap_default && arena.host_prot.is_empty() {
+            return Ok(());
+        }
+        let host_ps_u64 = u64::try_from(host_ps).map_err(|_| ())?;
+        if !arena.host_prot.is_empty()
+            && run_already_at(&arena.host_prot, address, end, host_ps_u64, prot)
         {
             return Ok(());
         }
@@ -729,7 +719,15 @@ impl ArenaSet {
         if mprotect_result != 0 {
             return Err(()); // host state unchanged — retry on the next sync
         }
-        arena.host_prot.insert(address, prot);
+        // One successful call covers every frame of the run.
+        let mut frame = address;
+        while frame < end {
+            arena.host_prot.insert(frame, prot);
+            let Some(next) = frame.checked_add(host_ps_u64) else {
+                break;
+            };
+            frame = next;
+        }
         Ok(())
     }
 
@@ -792,8 +790,7 @@ impl ArenaSet {
         let end = address
             .checked_add(u64::try_from(size).unwrap_or(0))
             .ok_or_else(|| CpuError::Message("decommit range overflow".into()))?;
-        let zeros = vec![0_u8; usize::try_from(host_page).unwrap_or(PAGE_SIZE_USIZE)];
-        self.zero_range(address, end, &zeros)?;
+        self.zero_run(address, end);
         // The advice only covers whole host pages; the partial edges keep their
         // (just zeroed) resident pages, which costs at most two.
         let aligned_start = address
@@ -809,27 +806,49 @@ impl ArenaSet {
         Ok(())
     }
 
-    /// Zero `[address, end)` with guest-page-granular writes (best-effort: an
-    /// unmapped gap is ignored, the software state already says Reserved).
-    fn zero_range(&mut self, address: u64, end: u64, zeros: &[u8]) -> Result<(), CpuError> {
-        let mut va = address;
-        while va < end {
-            let remaining = usize::try_from(end - va).unwrap_or(0);
-            let page_off = usize::try_from(va & (PAGE_SIZE - 1))
-                .map_err(|_| CpuError::Message("page offset does not fit usize".into()))?;
-            let chunk = remaining
-                .min(PAGE_SIZE_USIZE.saturating_sub(page_off))
-                .min(zeros.len());
-            if chunk == 0 {
+    /// Zero `[address, end)` in bulk.
+    ///
+    /// Best-effort, like the guest-page loop it replaces: an unmapped gap is
+    /// skipped, because the software state already says Reserved and the host
+    /// never had bytes there. One call per contiguous arena run, under one
+    /// guard: the old form re-took the arena lock and copied 4 KiB at a time, so
+    /// a 512 MiB `MEM_DECOMMIT` paid 131 072 lock round-trips to produce one
+    /// memset per arena.
+    ///
+    /// A page nobody wrote is left alone — see [`zero_span`]. That is the
+    /// difference between a decommit of untouched memory costing a syscall per
+    /// host page and costing a write per page that was actually in core.
+    fn zero_run(&mut self, address: u64, end: u64) {
+        if end <= address {
+            return;
+        }
+        let mut arenas = self.write_arenas();
+        // The candidate for `address` is the last arena whose base is ≤ it; a
+        // `None` means every arena starts above it, so start at the first.
+        let from = Self::candidate_index(&arenas, address).unwrap_or(0);
+        for arena in arenas.iter_mut().skip(from) {
+            let base = arena.guest_base();
+            if base >= end {
                 break;
             }
-            let src = zeros
-                .get(..chunk)
-                .ok_or_else(|| CpuError::Message("discard slice OOB".into()))?;
-            drop(self.write(va, src));
-            va = va.saturating_add(u64::try_from(chunk).unwrap_or(0));
+            let lo = base.max(address);
+            let hi = arena.guest_end().min(end);
+            let (Ok(offset), Ok(len)) = (
+                usize::try_from(lo.saturating_sub(base)),
+                usize::try_from(hi.saturating_sub(lo)),
+            ) else {
+                continue;
+            };
+            if len == 0 || arena.host().is_null() || offset.saturating_add(len) > arena.size() {
+                continue;
+            }
+            // SAFETY: `[offset, offset+len)` lies inside this arena's live
+            // mapping, and the exclusive guard keeps a concurrent `munmap` (which
+            // needs the same guard) out for the whole write.
+            unsafe {
+                zero_span(arena.host().add(offset), len);
+            }
         }
-        Ok(())
     }
 
     /// Hint the OS to release physical pages for `[address, address+size)`.
@@ -898,6 +917,132 @@ impl ArenaSet {
         }
     }
 }
+/// Zero `[ptr, ptr + len)` without touching pages that are still untouched
+/// demand-zero memory.
+///
+/// `MEM_DECOMMIT` is overwhelmingly a guest giving back pages it never wrote, so
+/// a plain `write_bytes` faults every one of them in and dirties it — exactly the
+/// memory the decommit exists to get rid of. A 512 MiB commit then costs half a
+/// gigabyte of first-touch faults to write zeros over bytes that already read as
+/// zero. `mincore` names the host pages resident in core, and only those are
+/// written: a page that is not in core reads as zero without being touched, so
+/// the guest sees the same bytes either way, and `hv_vm_map` never sees a change.
+///
+/// The head and tail of the span are written only when the host page holding
+/// them is resident, for the same reason — its absent bytes are zero too, and
+/// faulting the page in for them is what the skip is for. If `mincore` fails,
+/// the whole span is written instead: a stale byte in a resident page is worse
+/// than a fault in a clean one.
+///
+/// # Safety
+/// `[ptr, ptr + len)` must lie inside one live mapping the caller holds
+/// exclusively.
+unsafe fn zero_span(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let page = crate::mem::alloc::host_page_size();
+        let start = ptr.addr();
+        let end = start.saturating_add(len);
+        // The host pages the span touches, whole: `first` is at or before
+        // `start` and never before the caller's mapping, because a mapping is
+        // host-page aligned.
+        let first = start & !(page - 1);
+        let last = end.saturating_add(page - 1) & !(page - 1);
+        // SAFETY: `first` is at or before `start` and no earlier than the
+        // mapping's own base, which is host-page aligned.
+        let base = unsafe { ptr.sub(start - first) };
+        // SAFETY: `base` is the host-page-aligned start of the pages `[base,
+        // base + (last - first))`, all inside the caller's mapping.
+        let Some(resident) = (unsafe { resident_pages(base, last - first) }) else {
+            // SAFETY: the caller's mapping covers the span.
+            unsafe { std::ptr::write_bytes(ptr, 0, len) };
+            return;
+        };
+        for (index, &flags) in resident.iter().enumerate() {
+            // Darwin reports a compressed or swapped dirty page as not INCORE
+            // but MINCORE_PAGED_OUT (0x20, `sys/mman.h`; libc lacks it); its old
+            // bytes would survive the decommit if INCORE alone decided.
+            const INCORE_OR_PAGED_OUT: u8 = 0x1 | 0x20;
+            if flags & INCORE_OR_PAGED_OUT == 0 {
+                continue;
+            }
+            let from = first.saturating_add(index.saturating_mul(page)).max(start);
+            let to = first
+                .saturating_add((index + 1).saturating_mul(page))
+                .min(end);
+            if to > from {
+                // SAFETY: this host page is inside the caller's mapping.
+                unsafe { std::ptr::write_bytes(ptr.add(from - start), 0, to - from) };
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // SAFETY: the caller's mapping covers the span.
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+    }
+}
+
+/// One byte per host page of `[base, base + len)`, low bit set when the kernel
+/// reports the page resident in core. `None` when it would not say.
+///
+/// # Safety
+/// `base` must be host-page aligned and `[base, base + len)` mapped.
+#[cfg(unix)]
+unsafe fn resident_pages(base: *mut u8, len: usize) -> Option<Vec<u8>> {
+    let pages = len.checked_div(crate::mem::alloc::host_page_size())?;
+    if pages == 0 {
+        return Some(Vec::new());
+    }
+    let mut vec = vec![0_u8; pages];
+    // SAFETY: the range is mapped and page-aligned, and `vec` has one byte per
+    // page of it, which is what `mincore` writes.
+    let queried = unsafe {
+        #[cfg(target_os = "macos")]
+        {
+            // Darwin declares the vector `*mut c_char` where Linux has `c_uchar`.
+            libc::mincore(
+                base.cast::<libc::c_void>().cast_const(),
+                len,
+                vec.as_mut_ptr().cast::<libc::c_char>(),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            libc::mincore(base.cast::<libc::c_void>(), len, vec.as_mut_ptr())
+        }
+    };
+    (queried == 0).then_some(vec)
+}
+
+/// True when every host frame of `[address, end)` already carries `prot`.
+///
+/// The per-frame form of this test is what `mprotect_guest_range` used to apply
+/// to a single frame; widened to a run it lets a coalesced call skip a run that a
+/// previous sync already set, which is the repeated-`VirtualProtect` case.
+fn run_already_at(
+    cache: &ahash::HashMap<u64, i32>,
+    address: u64,
+    end: u64,
+    host_ps: u64,
+    prot: i32,
+) -> bool {
+    let default_host_prot = libc::PROT_READ | libc::PROT_WRITE;
+    let mut frame = address;
+    while frame < end {
+        if cache.get(&frame).copied().unwrap_or(default_host_prot) != prot {
+            return false;
+        }
+        let Some(next) = frame.checked_add(host_ps) else {
+            return false;
+        };
+        frame = next;
+    }
+    true
+}
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::as_conversions)]
@@ -945,6 +1090,97 @@ mod tests {
         // Bytes outside the range keep their content.
         set.read(0x60_0000, &mut buf).expect("read before range");
         assert_eq!(buf, [0xAB_u8; 16], "bytes outside the range are untouched");
+    }
+
+    /// Which host pages of the arena starting at `va` the kernel reports
+    /// resident: the same question `zero_span` asks, so a test can say that a
+    /// page was never faulted in.
+    fn resident_pages(set: &ArenaSet, va: u64, size: usize) -> Vec<bool> {
+        let base = set.arena_host_base_for_va(va).expect("arena host base");
+        let ptr = std::ptr::with_exposed_provenance::<u8>(usize::try_from(base).expect("host base"));
+        let ps = usize::try_from(test_host_page_size()).expect("ps");
+        let mut vec = vec![0_u8; size / ps];
+        #[allow(clippy::as_conversions)]
+        let queried = unsafe {
+            #[cfg(target_os = "macos")]
+            {
+                libc::mincore(
+                    ptr.cast::<libc::c_void>(),
+                    size,
+                    vec.as_mut_ptr().cast::<libc::c_char>(),
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                libc::mincore(ptr.cast::<libc::c_void>(), size, vec.as_mut_ptr())
+            }
+        };
+        assert_eq!(queried, 0, "mincore");
+        vec.iter().map(|flags| flags & 1 == 1).collect()
+    }
+
+    /// A decommit of memory the guest never wrote must not fault it in: an
+    /// absent page already reads as zero, so writing it is how a freed heap
+    /// turns into a first-touch fault per host page.
+    #[test]
+    fn decommitting_leaves_untouched_pages_out_of_core() {
+        let mut set = ArenaSet::new();
+        let ps = usize::try_from(test_host_page_size()).expect("ps");
+        let size = 4 * ps;
+        let (addr, end) = check_map_args(0x80_0000, size).expect("args");
+        set.map_range(addr, end, size, 7).expect("map");
+        // The first host page and the last are written; the two between them
+        // never are.
+        set.write(addr, &[0xCD; 8]).expect("dirty head");
+        let tail = addr + u64::try_from(3 * ps).expect("offset");
+        set.write(tail, &[0xCD; 8]).expect("dirty tail");
+        let before = resident_pages(&set, addr, size);
+        assert_eq!(before, [true, false, false, true], "only the two written pages are in core");
+
+        set.zero_run(addr, end);
+
+        // Before any read: reading an untouched page maps it, which is exactly
+        // what the skip is there to avoid and would hide here.
+        assert_eq!(
+            resident_pages(&set, addr, size),
+            before,
+            "the untouched pages were never faulted in"
+        );
+        let mut buf = [0_u8; 8];
+        for probe in [addr, tail] {
+            set.read(probe, &mut buf).expect("read resident page");
+            assert_eq!(buf, [0_u8; 8], "a resident page is zeroed");
+        }
+        let untouched = addr + u64::try_from(ps).expect("offset");
+        set.read(untouched, &mut buf).expect("read untouched page");
+        assert_eq!(buf, [0_u8; 8], "an untouched page reads as zero");
+    }
+
+    /// A decommit that starts and ends inside a host page still zeroes exactly
+    /// the bytes it names, and nothing on either side of them.
+    #[test]
+    fn decommitting_zeroes_partial_host_page_edges() {
+        let mut set = ArenaSet::new();
+        let ps = usize::try_from(test_host_page_size()).expect("ps");
+        let size = 2 * ps;
+        let (addr, end) = check_map_args(0x90_0000, size).expect("args");
+        set.map_range(addr, end, size, 7).expect("map");
+        set.write(addr, &vec![0xAB; size]).expect("dirty both pages");
+
+        // Deliberately NOT host-page aligned at either end.
+        let start = addr + 0x123;
+        let stop = addr + u64::try_from(ps + 0x456).expect("stop");
+        set.zero_run(start, stop);
+
+        let mut buf = [0_u8; 1];
+        for probe in [start, addr + 0x1000, stop - 1] {
+            set.read(probe, &mut buf).expect("read inside");
+            assert_eq!(buf, [0], "{probe:#x} is inside the range");
+        }
+        for probe in [start - 1, stop] {
+            set.read(probe, &mut buf).expect("read outside");
+            assert_eq!(buf, [0xAB], "{probe:#x} is outside the range");
+        }
     }
 
     /// An exact remap reuses the existing arena (no second mapping, data kept).
@@ -1007,20 +1243,20 @@ mod tests {
         let size = usize::try_from(4 * host_ps).expect("size");
         let (a, e) = check_map_args(0x40_0000, size).expect("args");
         set.map_range(a, e, size, 7).expect("map");
-        assert!(set.span_all_frames_default_rw(a, e));
-        assert!(set.span_all_frames_default_rw(a, a), "empty span");
+        assert!(set.span_all_frames_default_rw(a, e, host_ps));
+        assert!(set.span_all_frames_default_rw(a, a, host_ps), "empty span");
 
         let frame = a + host_ps; // second host frame of the arena
         let ps = usize::try_from(host_ps).expect("ps");
-        set.mprotect_guest_range(frame, ps, libc::PROT_READ)
+        set.mprotect_guest_range(frame, ps, libc::PROT_READ, ps)
             .expect("tighten");
-        assert!(!set.span_all_frames_default_rw(a, e));
-        assert!(set.span_all_frames_default_rw(a, frame));
-        assert!(!set.span_all_frames_default_rw(frame, e));
+        assert!(!set.span_all_frames_default_rw(a, e, host_ps));
+        assert!(set.span_all_frames_default_rw(a, frame, host_ps));
+        assert!(!set.span_all_frames_default_rw(frame, e, host_ps));
 
-        set.mprotect_guest_range(frame, ps, libc::PROT_READ | libc::PROT_WRITE)
+        set.mprotect_guest_range(frame, ps, libc::PROT_READ | libc::PROT_WRITE, ps)
             .expect("widen");
-        assert!(set.span_all_frames_default_rw(a, e));
+        assert!(set.span_all_frames_default_rw(a, e, host_ps));
     }
 
     /// A span covering several arenas is answered per arena: fresh arenas
@@ -1037,14 +1273,14 @@ mod tests {
         let (a2, e2) = check_map_args(e1, size).expect("args2"); // adjacent
         set.map_range(a2, e2, size, 7).expect("map2");
         assert_eq!(set.arena_count(), 2);
-        assert!(set.span_all_frames_default_rw(a1, e2));
+        assert!(set.span_all_frames_default_rw(a1, e2, host_ps));
 
         let ps = usize::try_from(host_ps).expect("ps");
-        set.mprotect_guest_range(a1, ps, libc::PROT_READ)
+        set.mprotect_guest_range(a1, ps, libc::PROT_READ, ps)
             .expect("tighten");
-        assert!(!set.span_all_frames_default_rw(a1, e2));
-        assert!(set.span_all_frames_default_rw(a2, e2));
-        assert!(set.span_all_frames_default_rw(a1 + host_ps, e1));
+        assert!(!set.span_all_frames_default_rw(a1, e2, host_ps));
+        assert!(set.span_all_frames_default_rw(a2, e2, host_ps));
+        assert!(set.span_all_frames_default_rw(a1 + host_ps, e1, host_ps));
     }
 
     /// Unmapped VAs are not "default RW": a span with an unmapped head, tail,
@@ -1052,23 +1288,27 @@ mod tests {
     #[test]
     fn spans_over_unmapped_vas_answer_false() {
         let mut set = ArenaSet::new();
+        let host_ps = test_host_page_size();
         let (a1, e1) = check_map_args(0x60_0000, 0x1000).expect("args1");
         set.map_range(a1, e1, 0x1000, 7).expect("map1");
         let (a2, e2) = check_map_args(0x70_0000, 0x1000).expect("args2");
         set.map_range(a2, e2, 0x1000, 7).expect("map2");
-        assert!(set.span_all_frames_default_rw(a1, e1));
-        assert!(set.span_all_frames_default_rw(a2, e2));
+        assert!(set.span_all_frames_default_rw(a1, e1, host_ps));
+        assert!(set.span_all_frames_default_rw(a2, e2, host_ps));
         assert!(
-            !set.span_all_frames_default_rw(a1, e2),
+            !set.span_all_frames_default_rw(a1, e2, host_ps),
             "gap between arenas"
         );
-        assert!(!set.span_all_frames_default_rw(e1, a2), "inside the gap");
         assert!(
-            !set.span_all_frames_default_rw(a1 - 0x1000, e1),
+            !set.span_all_frames_default_rw(e1, a2, host_ps),
+            "inside the gap"
+        );
+        assert!(
+            !set.span_all_frames_default_rw(a1 - 0x1000, e1, host_ps),
             "unmapped head"
         );
         assert!(
-            !set.span_all_frames_default_rw(a2, e2 + 0x1000),
+            !set.span_all_frames_default_rw(a2, e2 + 0x1000, host_ps),
             "unmapped tail"
         );
     }

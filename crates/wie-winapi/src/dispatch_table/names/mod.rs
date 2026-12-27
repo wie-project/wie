@@ -12,16 +12,51 @@
 use super::decl::WINAPI_NAME_ROWS;
 use crate::dispatch_table::WinApiId;
 
+/// One `(library, export)` row of the dense name table.
+type NameRow = (&'static str, &'static str, WinApiId);
+
+/// Case-insensitive ASCII order, without lowering either side into a `String`.
+///
+/// ASCII folding preserves byte order, so this is the ordering the sorted name
+/// table is built and searched with: the table's keys are already lowercase, and
+/// a query in any case compares equal to its lowercase spelling.
+fn cmp_fold_ascii(left: &str, right: &str) -> std::cmp::Ordering {
+    left.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
+/// `WINAPI_NAME_ROWS` sorted by `(library, export)` in [`cmp_fold_ascii`] order.
+///
+/// Built once: the generated rows are immutable, so the sort is a one-time
+/// 486-row pass that turns every later lookup into a binary search instead of a
+/// 486-step scan over `eq_ignore_ascii_case` pairs.
+static NAME_ROWS_SORTED: std::sync::OnceLock<Vec<NameRow>> = std::sync::OnceLock::new();
+
+fn sorted_name_rows() -> &'static [NameRow] {
+    NAME_ROWS_SORTED
+        .get_or_init(|| {
+            let mut rows = WINAPI_NAME_ROWS.to_vec();
+            rows.sort_unstable_by(|left, right| {
+                cmp_fold_ascii(left.0, right.0).then_with(|| cmp_fold_ascii(left.1, right.1))
+            });
+            rows
+        })
+        .as_slice()
+}
+
 /// Resolve library/export to id. Case-insensitive, allocation-free.
-/// Intended for session setup (once per import), not the hot emu loop.
+/// Intended for session setup (once per import) and `GetProcAddress`, not the
+/// hot emu loop.
 #[must_use]
 pub fn resolve_winapi_id(library: &str, name: &str) -> Option<WinApiId> {
-    for &(lib, export, id) in WINAPI_NAME_ROWS {
-        if lib.eq_ignore_ascii_case(library) && export.eq_ignore_ascii_case(name) {
-            return Some(id);
-        }
-    }
-    None
+    let rows = sorted_name_rows();
+    let found = rows
+        .binary_search_by(|(lib, export, _id)| {
+            cmp_fold_ascii(lib, library).then_with(|| cmp_fold_ascii(export, name))
+        })
+        .ok()?;
+    rows.get(found).map(|&(_lib, _export, id)| id)
 }
 
 /// The builtin DLLs whose exports Windows moved into `kernelbase.dll` and the
@@ -658,6 +693,54 @@ mod tests {
                 "{lib}!{name} must resolve back to {id:?}"
             );
         }
+    }
+
+    /// The cached sorted table is the generated row list in strictly ascending
+    /// key order — same row count, no two rows sharing a `(library, export)`
+    /// key. A collision would make the binary search return an arbitrary one of
+    /// the colliding rows, which per-discriminant resolution could not detect.
+    #[test]
+    fn the_sorted_name_table_is_the_generated_rows_with_unique_keys() {
+        let rows = sorted_name_rows();
+        assert_eq!(rows.len(), WINAPI_NAME_ROWS.len());
+        assert!(
+            rows.windows(2)
+                .all(|pair| cmp_fold_ascii(pair[0].0, pair[1].0)
+                    .then_with(|| cmp_fold_ascii(pair[0].1, pair[1].1))
+                    .is_lt()),
+            "sorted name rows must have strictly ascending (library, export) keys"
+        );
+    }
+
+    /// Resolution is ASCII-case-insensitive in the library and the export, and a
+    /// miss is any pair the table does not carry — including a real export
+    /// looked up under the wrong library.
+    #[test]
+    fn resolve_winapi_id_matches_any_case_and_misses_cleanly() {
+        for (lib, name) in [
+            ("kernel32.dll", "getversionexa"),
+            ("KERNEL32.DLL", "getversionexa"),
+            ("kernel32.dll", "GetVersionExA"),
+            ("Kernel32.Dll", "GETVERSIONEXA"),
+        ] {
+            assert_eq!(
+                resolve_winapi_id(lib, name),
+                Some(WinApiId::Kernel32Getversionexa),
+                "{lib}!{name} must resolve case-insensitively"
+            );
+        }
+        // The bare `getdlgitem` alias resolves through the same search.
+        assert_eq!(
+            resolve_winapi_id("USER32.DLL", "GetDlgItem"),
+            Some(WinApiId::User32Getdlgitema)
+        );
+        // Misses: an unknown export, a real export under the wrong library, and
+        // the empty strings (which sort before every row).
+        assert_eq!(resolve_winapi_id("user32.dll", "NoSuchExport"), None);
+        assert_eq!(resolve_winapi_id("kernel32.dll", "getdlgitem"), None);
+        assert_eq!(resolve_winapi_id("", ""), None);
+        assert_eq!(resolve_winapi_id("kernel32.dll", ""), None);
+        assert_eq!(resolve_winapi_id("", "getversionexa"), None);
     }
 
     /// Pins the exact pre-split correspondence: each discriminant's row is the

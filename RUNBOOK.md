@@ -9,9 +9,9 @@ The switches here are a bisecting tool, not configuration. They are read from th
 Work down this ladder and stop at the first step that changes the symptom. Narrow before deep: each step below is cheaper than reading code.
 
 1. **Reproduce it small.** The single test that names the behaviour, or `./target/debug/wie run --console <exe>` for a guest fixture. A guest that fails on `--console` too is not a windowing bug.
-2. **Change the CPU backend.** `WIE_CPU=jit`, then `WIE_CPU=iced`. If `iced` is right and `jit` is wrong, it is a lowering bug. If both are wrong, the bug is above the CPU.
+2. **Change the CPU backend.** `WIE_CPU=iced`, then unset it. If `iced` is right and the default `vm` backend is wrong, it is a translation bug. If both are wrong, the bug is above the CPU.
 3. **Arm the profile.** `WIE_RUNTIME_PROFILE=1` prints the report to stderr at exit, and Ctrl+C dumps it mid-run.
-4. **Turn on only the logs you need.** `RUST_LOG=error,wie_cpu::jit::lower::err=debug` for lowering detail per instruction; `RUST_LOG=wiegui=info` for the window and D3D9 path.
+4. **Turn on only the logs you need.** `RUST_LOG=error,wie_cpu=debug` for CPU-backend detail; `RUST_LOG=wiegui=info` for the window and D3D9 path.
 5. **Then open the symptom table**, which is organized by what you are looking at rather than by subsystem.
 
 If a symptom is an expected limitation rather than a bug, the row says so. Several rows exist only to stop someone debugging behaviour that is deliberate.
@@ -22,7 +22,7 @@ What is actually running, in one screen.
 
 | Check | Command or note |
 | ----- | --------------- |
-| Active CPU | `WIE_CPU` unset means **vm** on Apple Silicon, which needs the hypervisor entitlement; without it the run falls back to `jit` with a warning. `WIE_CPU=jit` or `WIE_CPU=iced` to bisect. |
+| Active CPU | `WIE_CPU` unset means **vm** on Apple Silicon, which needs the hypervisor entitlement; without it the run falls back to `iced` with a warning. `WIE_CPU=vm` or `WIE_CPU=iced` to bisect. |
 | Active memory | Always mmap arenas with soft translation; the profile reports `mem_backend=mmap`. |
 | Active idle | The profile's `idle_policy=…` line names the policy. Parking is event-driven and not switchable. |
 | CLI surface | `inspect`, `run`, `trace`, `bottle`, `dlls` (`run-micro` is an alias for `run`, `entry-trace` for `trace`). |
@@ -30,21 +30,21 @@ What is actually running, in one screen.
 
 ## Symptoms and actions
 
-Read the symptom, do the action, and only then read code. Two entries carry most of the weight: `WIE_CPU=iced` separates the JIT from everything above it, and `WIE_RUNTIME_PROFILE=1` says what the run did.
+Read the symptom, do the action, and only then read code. Two entries carry most of the weight: `WIE_CPU=iced` separates the CPU backend from everything above it, and `WIE_RUNTIME_PROFILE=1` says what the run did.
 
 | Symptom | What to do |
 | ------- | ---------- |
-| Wrong result or crash on the default backend | `WIE_CPU=jit` first, then `WIE_CPU=iced`. Both wrong means the bug is above the CPU. `WIE_RUNTIME_PROFILE=1` shows what the session actually did. |
-| Crash or wrong reads after `VirtualProtect` or a free | The guest-visible oracle is the software permission check; host `mprotect` is always on (`WIE_MPROTECT` was removed, so it can no longer be turned off to bisect). `WIE_CPU=iced` separates a JIT miscompile from a memory-model bug, and the profile's `mem_path` counters show how the access resolved. |
-| Suspected JIT miscompile | `WIE_CPU=iced`. A wrong result that survives the switch is not the JIT. |
-| Stale code after a patch or a protection change | A compiled block bakes the memory generation into its TLB tag, so every protection change must bump it; the chain line's `code_invs` counter shows whether invalidations ran at all. `WIE_CPU=iced` confirms the direction. `WIE_JIT_CHAIN=0` was removed with the other ablation switches, so there is no narrower switch than the backend. |
+| Wrong result or crash on the default backend | `WIE_CPU=iced` first. If `iced` is right and the default `vm` backend is wrong, it is a translation bug; both wrong means the bug is above the CPU. `WIE_RUNTIME_PROFILE=1` shows what the session actually did. |
+| Crash or wrong reads after `VirtualProtect` or a free | The guest-visible oracle is the software permission check; host `mprotect` is always on (`WIE_MPROTECT` was removed, so it can no longer be turned off to bisect). `WIE_CPU=iced` separates a translation bug from a memory-model bug, and the profile's `mem_path` counters show how the access resolved. |
+| Suspected translation bug in the `vm` backend | `WIE_CPU=iced`. A wrong result that survives the switch is not the translation. |
+| Stale code after a patch or a protection change | A translated block bakes the memory generation into its TLB tag, so every protection change must bump it. `WIE_CPU=iced` confirms the direction; the backend is the narrowest switch left, because the ablation switches went with the block JIT. |
 | Idle guest burns 100% CPU in a message wait | Idle parking is event-driven and not switchable (`WIE_IDLE` was removed). For message-loop guests use `--persistent`, which yields on idle instead of gating on `ExitProcess`; the profile's `idle_policy=…` line names the policy in force. |
 | `Sleep(n)` returns immediately or is ignored | Parking is decided by the event-driven idle path, not by a knob: `WIE_HOST_SLEEP` is deprecated and no longer parsed, and `WIE_IDLE` was removed. |
 | DirectInput guest sees no input or hangs | Expected by design: only a keyboard and a mouse exist. `EnumDevices` returns exactly two devices; `CreateDevice` for a joystick, gamepad or HID GUID fails with `DIERR_INVALIDPARAM`, and `CreateEffect` with `DIERR_UNSUPPORTED`. That is the honest "absent", not a bug. Mouse buttons and the wheel always read 0 because WIE tracks no button or scroll state, so a guest that needs clicks has to use the `WM_LBUTTONDOWN` path. `SDL_DIRECTINPUT_ENABLED=0` is deliberate and must stay: flipping it puts SDL2 on this shim. |
 | Guest gets no `WM_INPUT` | `RegisterRawInputDevices` must match the device class (usage page 1, usage 6 for a keyboard, 2 for a mouse). An unregistered window gets nothing, by design. `RIDEV_EXCLUDE` suppresses the legacy `WM_KEY*` and `WM_MOUSE*` messages for that class. Payloads are synthesized from WIE's keyboard and cursor state, not from true hardware raw input. |
 | The micro suite suddenly got slow | Measure, do not guess: `./scripts/check.sh --only perf` compares the median of five `long_loop` runs against the 0.55 s budget, and `./scripts/real-guest-perf.sh` covers real guests. The micro exes exit on `ExitProcess`, so idle parking is not in their path. |
-| A memory-heavy guest is slow, or the helper count is high | `WIE_RUNTIME_PROFILE=1` prints the `mem_path helpers=… resolve: sticky=… multi=… pin=… walk=…` breakdown. The JIT memory mode is pinned to sticky, and the switch that split the trace further (`WIE_JIT_MEM_TRACE`) was removed. |
-| String or SIMD operations return wrong results | `WIE_CPU=iced`. The string bulk, string inline and JIT SIMD switches (`WIE_STRING_BULK`, `WIE_STRING_INLINE`, `WIE_JIT_SIMD`) were removed, so the backend is the narrowest switch left. |
+| A memory-heavy guest is slow, or the helper count is high | `WIE_RUNTIME_PROFILE=1` prints the `mem_path helpers=… resolve: sticky=… multi=… pin=… walk=…` breakdown. Sticky is the only memory mode and the deeper trace split was removed, so nothing there is switchable. |
+| String or SIMD operations return wrong results | `WIE_CPU=iced`. The string bulk, string inline and SIMD switches (`WIE_STRING_BULK`, `WIE_STRING_INLINE`) were removed, so the backend is the narrowest switch left. |
 | TLB Neon trouble on aarch64 | `WIE_CPU=iced`. `WIE_TLB_NEON` was removed; the Neon TLB path is unconditional. |
 | Host `mprotect` noise or faults | Host `mprotect` is always on and cannot be switched off (`WIE_MPROTECT` was removed). A store the software check granted cannot be refused by the OS, so a refusal is a host-layer bug rather than a tuning problem. |
 | Suspicion about the heap freelist | The guest bump/size-class path is the only path (`WIE_GUEST_HEAP` was removed). A wrong `HeapAlloc` result is a guest-heap bug; `WIE_RUNTIME_PROFILE=1` shows `stops_per_1k` for the cost of each host stop. |
@@ -65,10 +65,10 @@ Read the symptom, do the action, and only then read code. Two entries carry most
 ```bash
 cargo build -p wie-cli --release
 ./scripts/run-micro-suite.sh                 # default backend (vm on Apple Silicon)
-WIE_CPU=iced ./scripts/run-micro-suite.sh    # interpreter only: rule out the JIT
+WIE_CPU=iced ./scripts/run-micro-suite.sh    # interpreter only: rule out the vm backend
 ```
 
-The two JIT memory-mode arms (`WIE_JIT_MEM=slow`, `WIE_JIT_MEM=pin`) are gone with their switches; sticky is the only mode. An arm that sets a variable nobody reads is a silent no-op rather than an error, which is why the dead arms were dropped instead of left in.
+`--matrix` is the same pair in one command. There is no third backend and no JIT memory-mode arm left: an arm that sets a variable nobody reads is a silent no-op rather than an error, which is why the dead arms were dropped instead of kept.
 
 ## Profile snapshot
 
@@ -84,19 +84,17 @@ The report is a set of one-line counters, most of them emitted only when they ha
 - `mem_path`, the soft-translation breakdown: how many accesses needed a helper, and how the resolve went.
 - `winapi_lock_wait`, when guest threads contend on the WinAPI state lock.
 - `idle_policy`, the parking policy in force.
-- `jit_chain` (epoch bumps, resync width, `hops`, `store_ops`, `code_invs`), `jit_tier` (how many blocks earned `speed` and how many the verifier rejected), and `jit_bg_ledger` (promotion outcomes), each omitted when nothing was recorded.
-- `jit_code_cache`, printed unconditionally, zeros included. The persistent code cache is off in this build (its knob was removed), so the line reads `restored=0 refused=0 … hit_rate=0%`: measured, and nothing was restored. It stays unconditional on purpose, because an absent line would be indistinguishable from "the cache did nothing".
 - Present and frame counters when frames were published, and the guest-DLL export counters when the session served one.
 
 The report prints on the exit path and on SIGINT (`kill -INT`), so a long-running target can be profiled without a debugger. Micro exes finish in milliseconds, so the SIGINT path never arms for them; use a real guest.
 
 ### Reading `insn_coverage`
 
-`insn_coverage: total=… jit=… iced=… … basis=dynamic_retired` is a **dynamic retired-instruction** count, not the block-entry ratio it once was: a compiled block charges one count per self-loop trip, and worker-thread engines are merged in. `long_loop` legitimately reports around 1.1e9, and a multithreaded guest's `iced` share matches an interpreter-only run to the instruction.
+`insn_coverage: total=… vm=… iced=… … basis=dynamic_retired` is a **dynamic retired-instruction** count, not the block-entry ratio it once was: a translated block charges one count per self-loop trip, and worker-thread engines are merged in. `long_loop` legitimately reports around 1.1e9, and a multithreaded guest's `iced` share matches an interpreter-only run to the instruction.
 
 Use it to rank ISA families and to compare runs. The companion caveat line states the one remaining undercount: a REP string helper is charged one instruction instead of `rcx` iterations, so a `rep movs*`-dominated row is a lower bound. `degraded` is exact everywhere.
 
-`insn_per_entry` is the smell detector. High means a hot self-loop, where one entry retires a lot. Low means call- or edge-bound code. When a number looks wrong, re-run with `WIE_CPU=iced` and compare the `iced` total rather than reasoning about blocks.
+`insn_per_entry` is the smell detector. High means a hot self-loop, where one entry retires a lot. Low means call- or edge-bound code. When a number looks wrong, re-run with `WIE_CPU=iced` and compare the `iced` total rather than reasoning about translated blocks.
 
 ## The inner loop: test what you touched
 
@@ -136,13 +134,7 @@ The whole-package suites (`nextest -p wie-cpu`, `-p wie-runtime`) are push-time 
 
 ## Benchmarks and the regression gate
 
-Criterion suites live in `crates/wie-cpu/benches/jit_hot_paths.rs` (`exec/*`, `compile/*`, `mem/*`):
-
-```bash
-cargo bench -p wie-cpu                      # writes target/criterion/
-```
-
-Baselines are per-machine, stored under `target/criterion/` and never committed. Criterion keeps the previous run's estimates itself, so the comparison is `cargo bench` now against `cargo bench` on a known-good tree; there is no committed reference to diff against, and comparing medians is a manual step. `.github/workflows/bench.yml` runs the same command on demand (`workflow_dispatch`, no schedule) and uploads `target/criterion` as an artifact.
+There is no criterion suite left: the `wie-cpu` bench trained on the block JIT and went with it, so whole-program timing is the gate rather than a micro-benchmark. `.github/workflows/bench.yml` still exists for an on-demand `cargo bench -p wie-cpu`, which has no bench target to run until one is written for the VM backend.
 
 **Whole-program timing is gated** by the `perf` step of `scripts/check.sh`:
 
@@ -150,22 +142,24 @@ Baselines are per-machine, stored under `target/criterion/` and never committed.
 ./scripts/check.sh --only perf          # long_loop budget, best-of-5, median decides
 ```
 
-The budget is a 0.55 s median over five runs of `./scripts/run-micro-suite.sh exe long_loop`, release JIT at the default `none` opt level. That figure is load-dependent: measured 0.25/0.26/0.30 s (min/median/max, n=5) on an idle host, 0.43/0.47/0.50 s at load average ~3.4, and 0.7-0.9 s on a busy one. Treat 0.55 s as a ceiling that catches a real regression rather than a target: one reading tells you about the host as much as about the JIT. This replaces the deleted `bench-gate.sh`, which enforced a >10% criterion regression but gated no whole-program wall time at all.
+The budget is a 0.55 s median over five runs of `./scripts/run-micro-suite.sh exe long_loop`, release build on the default `vm` backend. That figure is load-dependent: measured 0.25/0.26/0.30 s (min/median/max, n=5) on an idle host, 0.43/0.47/0.50 s at load average ~3.4, and 0.7-0.9 s on a busy one. Treat 0.55 s as a ceiling that catches a real regression rather than a target: one reading tells you about the host as much as about the guest. This replaces the deleted `bench-gate.sh`, which enforced a >10% criterion regression but gated no whole-program wall time at all.
 
 Two things make it noisier than it looks, and both have produced a false reading:
 
-- **Host load dominates.** On a loaded machine the same binary reads 0.7-0.9 s and the budget fails for a reason unrelated to the JIT. The median of five damps this without removing it, and `WIE_PERF_MAX_LOAD` (default 2.0) makes the gate decline to measure instead of reporting a number it knows is contaminated. Above that load a rep is skipped and says so, and a sweep with nothing measurable exits non-zero rather than reporting the host.
+- **Host load dominates.** On a loaded machine the same binary reads 0.7-0.9 s and the budget fails for a reason unrelated to the change. The median of five damps this without removing it, and `WIE_PERF_MAX_LOAD` (default 2.0) makes the gate decline to measure instead of reporting a number it knows is contaminated. Above that load a rep is skipped and says so, and a sweep with nothing measurable exits non-zero rather than reporting the host.
 - **Measure through the suite, not the raw exe.** `./target/release/wie run micro-exes/out/long_loop.exe` also stages the exe into the bottle and reads higher than the guest alone.
 
 Not wired into CI on purpose: a timing gate is meaningless on a shared runner.
 
-**Real guests are measured by `scripts/real-guest-perf.sh`**, not by `long_loop`: `long_loop` is a compute micro and says nothing about file I/O, compilation or allocation. The harness owns a deterministic corpus (`--make-corpus`, verified by CRC on every run), writes every archive under `--corpus` so it can be deleted from a host directory (a `C:`-relative archive cannot be deleted, because guest `C:` is the bottle, and the next `7za a` silently becomes an update that halves the work), interleaves reps across arms, warms the per-arm code-cache ledger, and prints per-class ratios from the median of per-rep pairs:
+**Real guests are measured by `scripts/real-guest-perf.sh`**, not by `long_loop`: `long_loop` is a compute micro and says nothing about file I/O, compilation or allocation. The harness owns a deterministic corpus (`--make-corpus`, verified by CRC on every run), writes every archive under `--corpus` so it can be deleted from a host directory (a `C:`-relative archive cannot be deleted, because guest `C:` is the bottle, and the next `7za a` silently becomes an update that halves the work), interleaves reps across arms, warms each arm once, and prints per-class ratios from the median of per-rep pairs:
 
 ```bash
 ./scripts/real-guest-perf.sh --make-corpus /tmp/wie-perf-corpus
-./scripts/real-guest-perf.sh                    # mx1s, mx9s, h × def/chain0/opt_speed
+./scripts/real-guest-perf.sh                    # mx1s, mx9s, h × def/iced
 ./scripts/real-guest-perf.sh --classes mx9 --reps 2     # ~1 min per run, opt-in
 ```
+
+The two arms are the default `vm` backend and the `iced` interpreter, so a ratio answers one question: what the VM translation is worth on this workload.
 
 Absolute times are printed as a spread and are not results; the ratios are. Calibration is a guest-instruction count per class, which is load-independent and is also the number the archive hazard moves.
 
@@ -175,21 +169,17 @@ This is the complete list. There is no shortlist anywhere else, and a switch not
 
 **This table is self-checking.** `crates/wie-runtime/tests/runbook_knobs.rs` scans every crate for `WIE_*` names that appear as the argument of an environment read or write, parses the first column of the table below, and asserts the two sets are equal (modulo `RUST_LOG`). Adding a knob therefore means touching code **and** this table, and the test fails if you forget either half. Because the extraction only matches read call sites, a doc comment that merely mentions a dead knob does not keep its row alive.
 
-> **The knobs that are gone.** Latest-wins coalescing and throttling, pre-reserve, size-class TLS, compact strings, the D3D9 in-place pooled target, sticky JIT memory, block chaining, loop regions, bulk strings, the guest heap accelerator and event-driven idle parking are all unconditional now, with no environment variable. The switches that used to gate them were removed in the great cleanup. Each name below is listed here rather than as a table row, because a row would read as a working switch:
+> **The knobs that are gone.** Latest-wins coalescing and throttling, pre-reserve, size-class TLS, compact strings, the D3D9 in-place pooled target, bulk strings, the guest heap accelerator and event-driven idle parking are all unconditional now, with no environment variable. The switches that used to gate them were removed in the great cleanup. Each name below is listed here rather than as a table row, because a row would read as a working switch:
 >
 > - `WIE_COMPACT_STRING` and `WIE_D3D9_INPLACE` never existed as knobs: compact strings and the D3D9 in-place pooled target are unconditional, and neither ever shipped an env gate.
-> - `WIE_JIT_DIRECT_REGS` removed 2026-09-25. The direct register hand-off was never implemented; the "default on" wording in ADR-0002 is wrong.
-> - `WIE_JIT_TAILCHAIN` removed 2026-09-25. Cranelift 0.133 rejects tail-call hops under every ABI convention these blocks use, so the shipped chain hop is the nested-call plus `MAX_CHAIN_DEPTH` guard shape (ADR-0002 status note, `bcf3880`).
-> - `WIE_JIT_VERIFY` never implemented, and there is no separate verifier switch.
 > - `WIE_HOST_SLEEP` deprecated and no longer parsed: `Sleep(n>0)` parking is decided by the event-driven idle path.
-> - `WIE_JIT_HOTNESS_THRESHOLD` removed; its value was never read. Promotion is always work-weighted.
-> - `WIE_JIT_EAGER_BLOCK_INSNS` removed with the eager-by-size rule. It defaulted to off because the arithmetic never worked: a one-shot 96-instruction block costs about 9 us interpreted against about 1 ms compiled, a roughly 100x loss when it never revisits.
 > - `WIE_IDLE_PARK_MS` removed 2026-11. Persistent and GUI idle parking is event-driven, so there was no quantum left to configure.
 > - `WIE_SURFACE_PAD` removed with the retired 64 px pitch padding: surfaces are pitched at the logical width, `write_texture` needs no `bytes_per_row` alignment, and the padding only forced per-row copies.
+> - The block JIT's compile, optimiser, chaining, tiering, verify and code-cache switches went with the backend, and the memory-mode arms went with them. The VM backend and the interpreter have no tuning switches, so `WIE_CPU` is the only backend control left.
 
 | Variable | Effect |
 | --- | --- |
-| `WIE_CPU=vm` \| `jit` \| `iced` | CPU backend. Default **vm** on Apple Silicon, else `jit`; `vm` needs the hypervisor entitlement. `iced` is the pure interpreter and is the switch that rules the JIT in or out. |
+| `WIE_CPU=vm` \| `iced` | CPU backend. Default **vm** on Apple Silicon, falling back to `iced` when the VM cannot open (no hypervisor entitlement, or a virtualised host); `vm` needs that entitlement. `iced` is the pure interpreter and is the switch that rules a translation bug in the VM backend in or out. |
 | `WIE_ROOT` / `--root` | Bottle root override for guest `C:\` (default `~/Library/Application Support/WIE/bottle`) |
 | `WIE_DRIVE_D` / `--drive-d` | Host directory mounted as guest `D:\` (`auto` = host cwd) |
 | `WIE_GUEST_DLLS=<dir>` | Seed a bottle's `System32` from the DLLs in `<dir>` instead of the guest DLL cache (`~/Library/Caches/WIE/guest-dlls/<release>`); also turns off the first-run download. The test gates point it at `guest-dlls/wine`. |
@@ -202,7 +192,7 @@ This is the complete list. There is no shortlist anywhere else, and a switch not
 | `WIE_PRESENT_PACING_HZ` | Frame-rate cap for `Present`, for example `60`. Unset means uncapped. |
 | `WIE_PRINT_TO=<dir>` | Redirect GDI `EndDoc` printed pages to `<dir>/page-N.bmp` |
 | `WIE_MAIL=capture` | Do not launch the host mail client from `MAPISendMail`/`MAPISendMailW`; the composed `mailto:` URL is only logged. Anything else, including unset, opens it through `/usr/bin/open`. |
-| `WIE_RUNTIME_PROFILE=1` | Runtime profile report to stderr on exit: `mem_backend`, wall and CPU%, host stops, JIT counters, and `winapi_lock_wait:` when guest threads contend. While it is armed, Ctrl+C stops the session cleanly at the next quantum or API-stop boundary, dumps the report and exits 130; guest Ctrl+C delivery is suppressed while profiling. |
+| `WIE_RUNTIME_PROFILE=1` | Runtime profile report to stderr on exit: `mem_backend`, wall and CPU%, host stops, and `winapi_lock_wait:` when guest threads contend. While it is armed, Ctrl+C stops the session cleanly at the next quantum or API-stop boundary, dumps the report and exits 130; guest Ctrl+C delivery is suppressed while profiling. |
 | `RUST_LOG` | Tracing filter. The CLI defaults to `warn`. |
 
 ### The D3D9 frame paths

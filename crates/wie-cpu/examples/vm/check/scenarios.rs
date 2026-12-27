@@ -562,6 +562,9 @@ impl Scenarios<'_> {
                 crate::hv::Exit::Slice => {
                     return Err(format!("tbz {name}: slice without a timer"));
                 }
+                crate::hv::Exit::Kicked => {
+                    return Err(format!("tbz {name}: kick without a peer"));
+                }
             }
             let got = self.engine.vm.gpr(0).map_err(|e| e.to_string())?;
             self.expect(&format!("tbz with {name}"), got, want);

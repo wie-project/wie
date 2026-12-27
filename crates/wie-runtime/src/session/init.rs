@@ -271,7 +271,6 @@ pub(crate) struct SessionInit {
     pub(crate) soft_apis: SoftApiTable,
     pub(crate) layout: RuntimeMemoryLayout,
     pub(crate) stop_bitmap: Arc<[u8]>,
-    pub(crate) shared_jit: Option<Arc<wie_cpu::JitShared>>,
     pub(crate) guest_mem: Option<Arc<RwLock<wie_cpu::GuestMemory>>>,
     /// The VM machine the primary vCPU belongs to (`WIE_CPU=vm`), so worker
     /// threads can join it instead of running interpreted.
@@ -294,7 +293,6 @@ impl SessionInit {
         soft_apis: SoftApiTable,
         layout: RuntimeMemoryLayout,
         stop_bitmap: Arc<[u8]>,
-        shared_jit: Option<Arc<wie_cpu::JitShared>>,
         guest_mem: Option<Arc<RwLock<wie_cpu::GuestMemory>>>,
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))] shared_vm: Option<
             Arc<wie_cpu::vm::VmShared>,
@@ -311,7 +309,6 @@ impl SessionInit {
             soft_apis,
             layout,
             stop_bitmap,
-            shared_jit,
             guest_mem,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             shared_vm,
@@ -430,7 +427,6 @@ impl super::RuntimeSession {
             frame_last_gen: 0,
             frame_last_stops: 0,
             frame_last_iced: 0,
-            frame_last_jit: 0,
         })
     }
 
@@ -443,7 +439,6 @@ impl super::RuntimeSession {
             soft_apis,
             layout,
             stop_bitmap,
-            shared_jit,
             guest_mem,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             shared_vm,
@@ -482,7 +477,6 @@ impl super::RuntimeSession {
         Ok(ProcessResources {
             config,
             engine,
-            shared_jit,
             guest_mem,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             shared_vm,
@@ -567,31 +561,23 @@ impl super::RuntimeSession {
             usize::try_from(identity.size_of_image).context("size_of_image does not fit usize")?;
         t_phase = phase("pe-parse-identity", t_phase);
 
-        // WIE CPU backend (VM default; `WIE_CPU=jit` or `iced` to bisect).
+        // WIE CPU backend (VM default on Apple silicon; `WIE_CPU=iced` to
+        // bisect).
         let backend = wie_cpu::open_cpu().context("failed to open WIE CPU backend")?;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let shared_vm = match &backend {
             wie_cpu::CpuBackend::Vm { shared, .. } => Some(Arc::clone(shared)),
             _ => None,
         };
-        let (mut engine, shared_jit, guest_mem) = match backend {
-            wie_cpu::CpuBackend::Jit { engine, shared } => (engine, Some(shared), None),
-            wie_cpu::CpuBackend::Iced { engine, guest_mem } => (engine, None, Some(guest_mem)),
+        let (mut engine, guest_mem) = match backend {
+            wie_cpu::CpuBackend::Iced { engine, guest_mem } => (engine, Some(guest_mem)),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             wie_cpu::CpuBackend::Vm {
                 engine, guest_mem, ..
-            } => (engine, None, Some(guest_mem)),
+            } => (engine, Some(guest_mem)),
         };
 
         t_phase = phase("backend-open", t_phase);
-
-        // Persistent JIT code-cache (`WIE_JIT_CACHE`): attach the ledger for
-        // this image before any guest execution so warm boots skip threshold
-        // warmup for blocks known-good from a previous run.
-        if let Some(shared) = &shared_jit {
-            shared.attach_pe_cache(wie_cpu::jit_cache_pe_hash(&pe_bytes));
-        }
-        t_phase = phase("jit-cache-attach", t_phase);
 
         // One MEM_IMAGE arena, temporary RWX — headers/sections/IAT are written
         // directly into guest memory (no intermediate Vec<u8> buffer).
@@ -822,30 +808,6 @@ impl super::RuntimeSession {
         )?;
         t_phase = phase("stub-planting+accelerators", t_phase);
 
-        // JIT: direct UCRT imports (malloc/memcpy/strlen/…) + guest heap layout.
-        // Dense: small VA→kind table from soft/IAT names (no runtime HashMap probe on stop).
-        {
-            let mut pairs = Vec::new();
-            for entry in &fake_api_entries {
-                if let Some(kind) = wie_cpu::FastApiKind::from_export_name(&entry.name) {
-                    pairs.push((entry.fake_target_va, kind));
-                }
-            }
-            let heap_end = layout
-                .process_heap
-                .base
-                .saturating_add(layout.process_heap.size as u64);
-            engine.configure_jit_fast_path(wie_cpu::JitFastPathConfig {
-                heap: wie_cpu::JitHeapLayout {
-                    ctrl_va: guest_heap_cfg.ctrl_va,
-                    base: layout.process_heap.base,
-                    end: heap_end,
-                },
-                pairs,
-            });
-        }
-
-        t_phase = phase("jit-fast-path", t_phase);
         // Freeze once — every worker + the primary engine share this Arc
         // instead of paying a per-thread `Vec::clone` of the fake-API bitmap.
         let stop_bitmap: Arc<[u8]> = Arc::from(stop_bitmap.into_boxed_slice());
@@ -854,36 +816,10 @@ impl super::RuntimeSession {
             .context("failed to install persistent runtime hooks")?;
         t_phase = phase("runtime-hooks", t_phase);
 
-        // Nothing is precompiled here, not even the PE entry point.
-        //
-        // Guest stubs were the first to go: the loop that enqueued every
-        // planted stub here (`precompile_deferred_at`) cost init on two axes and
-        // paid for work a short run never uses — the first enqueue is what
-        // spawned the whole background pool, and it queued ~124 Cranelift
-        // compiles at ~0.4–0.5 ms each, which kept `bg_queue_depth` >= 4 for the
-        // whole run so every guest-thread promotion took the defer path.
-        //
-        // The entry point followed, for the same reason. `precompile_at` was
-        // 1.5 ms of *serial* init (measured: `entry-compile` in `init_phases`),
-        // and for a guest that retires a few hundred instructions and enters its
-        // entry block once it bought nothing: on `crt_hello` the block was
-        // compiled, entered once, and accounted for 14 of 472 retired
-        // instructions. Dropping the call moved the first dispatch onto the
-        // ordinary path, which defers a miss to a worker and interprets while the
-        // compile is in flight — the same path every other block already takes.
-        //
-        // Both cases are safe because nothing here is load-bearing for
-        // correctness: no block can be entered before the guest executes, a block
-        // that is never entered is never worth compiling, and a block that IS
-        // entered is compiled by the normal promotion path. The measured cost of
-        // the removal on a guest that *does* need its blocks is nil
-        // (`long_loop`, 1.1e9 retired instructions: 365.6 -> 370.2 ms, inside
-        // noise for that run, `bg_stalls=0` in both arms, JIT share 99.9 % in
-        // both because the worker compiles it).
-        //
-        // The `entry-compile` mark went with the call: it is the phase's own
-        // 1.48 ms that is the record, and a phase that always reports 0.00 is
-        // noise in every run's table rather than a measurement.
+        // Nothing is pre-warmed here, not even the PE entry point: neither
+        // backend has an ahead-of-time step left to drive (the block JIT's
+        // `precompile_at` / `precompile_deferred_at` went with the backend), and
+        // the VM translates a page on its first entry.
 
         engine
             .mem_map(
@@ -1427,7 +1363,6 @@ impl super::RuntimeSession {
             soft_apis,
             layout,
             stop_bitmap,
-            shared_jit,
             guest_mem,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             shared_vm,
@@ -1452,7 +1387,7 @@ impl super::RuntimeSession {
             );
             session
                 .profile
-                .set_jit(session.process.with_mut(|e, _| e.cpu_stats()));
+                .set_cpu_stats(session.process.with_mut(|e, _| e.cpu_stats()));
         }
         tracing::info!(
             target: "wiegui",

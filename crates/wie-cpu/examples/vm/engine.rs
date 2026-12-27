@@ -163,8 +163,10 @@ impl Engine {
                     return Err(format!("{what} at {ip:#x}"));
                 }
                 Exit::Call(code, _) => return Err(format!("unknown exit {code}")),
-                // The harness never arms a slice (the vtimer starts disabled).
+                // The harness never arms a slice (the vtimer starts disabled),
+                // and a kick needs a second vCPU to come from.
                 Exit::Slice => return Err("slice without a timer".into()),
+                Exit::Kicked => return Err("kick without a peer".into()),
                 // The shadow stack over- or underflowed: its entries only
                 // speed `ret` up, so drop them and go on.
                 Exit::Fault { far, .. } if Vm::is_shadow_guard(far) => {

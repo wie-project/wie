@@ -650,10 +650,20 @@ pub(crate) fn sync_flush_for_target_read(state: &mut WinApiState) {
     // publishes no frame (nothing was Presented).
     let flush = build_flush(state, 0, 0);
     let seq = state.present().channel.enqueue_capture_flush(flush);
+    // 8 ms, not seconds. This wait runs with `shared_winapi` held (`state` is
+    // `&mut WinApiState`), so its timeout bounds EVERY other guest thread's
+    // WinAPI calls: the old 2 s here meant one guest locking a render target the
+    // render thread had not served yet stalled every peer for two seconds — and
+    // the render thread itself needs that same lock to post the handback, so the
+    // long wait blocked the very thing it waited for. A flush the render thread
+    // has not replayed within a few milliseconds is not going to land inside the
+    // lock; the handback wait then times out and the caller installs what is
+    // already there (`drain_handback` below) instead of turning one slow frame
+    // into a whole-process convoy.
     state
         .present()
         .channel
-        .capture_wait_for_handback(seq, std::time::Duration::from_secs(2));
+        .capture_wait_for_handback(seq, std::time::Duration::from_millis(8));
     drain_handback(state);
 }
 

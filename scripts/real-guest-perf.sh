@@ -42,11 +42,11 @@
 #   ./scripts/real-guest-perf.sh                  # default matrix, 3 reps
 #   ./scripts/real-guest-perf.sh --classes mx9 --reps 2
 #   ./scripts/real-guest-perf.sh --make-corpus /tmp/wie-perf-corpus
-#   ./scripts/real-guest-perf.sh --arms def,chain0,opt_speed
+#   ./scripts/real-guest-perf.sh --arms def,iced
 #   ./scripts/real-guest-perf.sh --tsv > runs.tsv # rows only, for awk/pandas
 #
 # Default classes: mx1s, mx9s, h (about 14 s of guest work per arm per rep).
-# Default arms:    def, chain0, opt_speed.
+# Default arms:    def, iced.
 # `mx9` and `mx1` (full 6.7 MB corpus) are opt-in: mx9 is about 1 min per run.
 #
 # Classes (corpus, then the guest argv after `--`):
@@ -58,15 +58,8 @@
 #   h     full   h D:\rnd\r0.bin                             read+hash
 #
 # Arms (env difference from `def`):
-#   def        (none)
-#   chain0     WIE_JIT_CHAIN=0       no FuncRef chaining / chain table
-#   opt_speed  WIE_JIT_OPT=speed     Cranelift optimiser on every block
-#   workers0   WIE_JIT_BG=0          no background compile worker
-#   workers1   WIE_JIT_WORKERS=1     one compile worker
-#   mem_slow   WIE_JIT_MEM=slow      helper-only memory (oracle, ~28x)
-#   mem_pin    WIE_JIT_MEM=pin       top-2 data-pin IR added to the sticky TLB
-#   mem_sticky WIE_JIT_MEM=sticky    sticky TLB only, no data-pin stage
-#   simd0      WIE_JIT_SIMD=0        scalar XMM lowering
+#   def        (none) — the default backend, `vm` on Apple Silicon
+#   iced       WIE_CPU=iced   iced-x86 interpreter instead of `vm`
 #
 # Exit status: 0 measured, 1 a run failed, 2 usage/binary/corpus problem,
 # 3 every rep skipped for host load.
@@ -80,13 +73,13 @@ CORPUS="${WIE_PERF_CORPUS:-/tmp/wie-perf-corpus}"
 OUT="${WIE_PERF_OUT:-/tmp/wie-perf}"
 REPS="${WIE_PERF_REPS:-3}"
 CLASSES="mx1s,mx9s,h"
-ARMS="def,chain0,opt_speed"
+ARMS="def,iced"
 MAX_LOAD="${WIE_PERF_MAX_LOAD:-2.0}"
 MAX_API="${WIE_PERF_MAX_API:-400000000}"
 TIMEOUT="${WIE_PERF_TIMEOUT:-900}"
 TSV=0
 
-usage() { sed -n '2,68p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,65p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # ---------------------------------------------------------------------------
 # Corpus: deterministic generator + canonical manifest
@@ -264,14 +257,7 @@ class_insn_band() {
 arm_env() {
   case "$1" in
     def)       echo "" ;;
-    chain0)    echo "WIE_JIT_CHAIN=0" ;;
-    opt_speed) echo "WIE_JIT_OPT=speed" ;;
-    workers0)  echo "WIE_JIT_BG=0" ;;
-    workers1)  echo "WIE_JIT_WORKERS=1" ;;
-    mem_slow)  echo "WIE_JIT_MEM=slow" ;;
-    mem_pin)   echo "WIE_JIT_MEM=pin" ;;
-    mem_sticky) echo "WIE_JIT_MEM=sticky" ;;
-    simd0)     echo "WIE_JIT_SIMD=0" ;;
+    iced)      echo "WIE_CPU=iced" ;;
     *) echo "unknown arm: $1" >&2; return 2 ;;
   esac
 }
@@ -481,19 +467,18 @@ FAILED=0
 for ((rep = 1; rep <= REPS; rep++)); do
   load="$(host_load)"
   if load_above_limit "$load"; then
-    echo "real-guest-perf: rep $rep SKIPPED — host load ${load} > ${MAX_LOAD}; a loaded host reports itself, not the JIT (override with --max-load)" >&2
+    echo "real-guest-perf: rep $rep SKIPPED — host load ${load} > ${MAX_LOAD}; a loaded host reports itself, not the guest (override with --max-load)" >&2
     SKIPPED_REPS=$((SKIPPED_REPS + 1))
     continue
   fi
   RAN_REPS=$((RAN_REPS + 1))
   [[ -n "$load" ]] && LOADS="$LOADS $load"
 
-  # Warm the private code-cache ledger once per (class, arm), so no arm pays a
-  # cold-compile storm the baseline did not pay. The persistent ledger is keyed
-  # on the emit fingerprint, which includes the lowering-shape knobs, so each
-  # arm has its own — warming only `def` would charge every arm for compiling
-  # what the baseline already had cached (measured on `h`: 20.5 s cold vs 0.4 s
-  # warm, i.e. an arm/baseline ratio of 0.17 that is entirely compile cache).
+  # Warm once per (class, arm), so no arm pays a cold-first-touch cost the
+  # baseline did not pay. The warm run is discarded, so warming only `def`
+  # would charge every arm for the cold work the baseline already did
+  # (measured on `h`: 20.5 s cold vs 0.4 s warm, i.e. an arm/baseline ratio of
+  # 0.17 that is entirely cold-start).
   for class in "${CLASS_LIST[@]}"; do
     for arm in "${ARM_LIST[@]}"; do
       spec="$(arm_env "$arm")" || exit 2

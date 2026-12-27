@@ -15,17 +15,26 @@
 //!
 //! # Not finished
 //!
-//! `PF` and `AF` are not maintained (the translator computes them on demand
-//! and the fallback is per-instruction), and self-modifying code is caught
-//! only by `FlushInstructionCache` — the 16 MiB code cache stops the run when
-//! it fills, rather than evicting.
+//! `PF` and `AF` are not maintained (the translator computes them on demand and
+//! the fallback is per-instruction), and the 16 MiB code cache stops the run
+//! when it fills rather than evicting.
+//!
+//! # Self-modifying code
+//!
+//! The page a translated unit lives on is read-only in stage 1 whatever its
+//! protection ([`super::mirror::Mirror::mark_code`]), so a store to it faults,
+//! the engine drops
+//! that page's translations (`VmCpu::fault_in`), and the store then runs
+//! against the bytes the guest has. That is x86-64's contract, and it is why
+//! nothing here relies on the guest calling `FlushInstructionCache`: V8's
+//! `FlushICache` is a no-op on x86-64, and a JIT patches a page it is still
+//! executing from without even a `VirtualProtect`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use ahash::AHashMap;
-
+use super::codemap::{CodeMap, Write};
 use crate::a64::{
     EXIT_DIVIDE, EXIT_INVALID_ACCESS, EXIT_LOOKUP, EXIT_TRAP, EXIT_UNSUPPORTED, TRAP_BREAKPOINT,
     TRAP_STACK_BUFFER_OVERRUN, Unit, decode_divide, decode_invalid_access, decode_trap, table_slot,
@@ -35,7 +44,7 @@ use crate::exec::HookWindow;
 use crate::iced_cpu::IcedCpu;
 use crate::mem::{GuestMemory, GuestRegion, MemoryBasicInformation};
 use crate::{
-    CodeHookOutcome, CpuEngine, CpuError, InvalidMemoryAccess, JitStats, RunUntilHook, RwxPerms,
+    CodeHookOutcome, CpuEngine, CpuError, CpuStats, InvalidMemoryAccess, RunUntilHook, RwxPerms,
     ThreadContext, VmStats, exception_code,
 };
 
@@ -49,11 +58,9 @@ const CODE_WINDOW: u64 = 1 << 20;
 /// Units are bounded by the translator, not by this; the cap only stops a
 /// pathological run from filling the cache without an exit.
 const UNIT_BUDGET: usize = 100_000_000;
-/// Words in one cache segment, at most: the cache is recycled this much at a
-/// time, so the cost of an overflow is one segment's translations, not all of
-/// them. 64 KiB of translated code is far more than the code any hot loop of a
-/// guest needs live at once.
-const SEGMENT_WORDS: usize = 1 << 14;
+/// How many times [`VmCpu::host_address`] retranslates an address whose bytes a
+/// peer thread rewrote while it was being translated.
+const TRANSLATE_ATTEMPTS: usize = 4;
 
 pub struct VmCpu {
     pub(crate) vm: Vm,
@@ -61,38 +68,20 @@ pub struct VmCpu {
     /// The interpreter, on the same memory — the fallback for instructions the
     /// translator refuses, and the oracle for everything else.
     iced: IcedCpu,
-    /// Guest address → `(first word of its translation, instructions)`.
-    translated: AHashMap<u64, (usize, usize)>,
-    /// Per-segment `(cache word, guest address)` sorted by word: the way back
-    /// from a faulting host instruction to the guest one, without BTree node
-    /// allocations.
-    origins: Vec<Vec<(usize, u64)>>,
-    /// Guest addresses of earlier units that a later unit compiled a direct
-    /// branch into (per segment). If `drop_range` overlaps any of these, a
-    /// surviving unit holds a stale direct branch and we fall back to `evict`.
-    cross_targets: Vec<Vec<u64>>,
-    /// Waiting direct-branch lookup stubs keyed by target guest address:
-    /// `target_ip -> [(stub_abs_word, caller_seg), ...]`. Back-patched to
-    /// `b target_word` as soon as `target_ip` is translated.
-    patch_sites: AHashMap<u64, smallvec::SmallVec<[(usize, usize); 4]>>,
-    /// Next free word. Segments are laid out back to back, so this is also
-    /// `segment * segment_words + offset within the segment`.
-    pub(crate) words: usize,
-    /// Words in one cache segment, and the guest addresses placed in each.
-    ///
-    /// A full cache recycles a segment at a time instead of dropping every
-    /// translation: a guest whose working set is most of the cache keeps the
-    /// rest of it, where the old flush lost all of it and re-translated the lot
-    /// on the next instruction. `WIE_VM_SEGMENTS` sets the count, and `1` gives
-    /// back the old flush-everything behaviour for an A/B.
-    segment_words: usize,
-    segment: Vec<Vec<u64>>,
-    /// How many words of translated code the cache holds. `WIE_VM_CACHE_WORDS`
-    /// shrinks it, which is how the eviction path is exercised without a guest
-    /// big enough to fill 16 MiB.
+    /// Where every translation lives and every direct branch into one, plus the
+    /// trampolines that outlive the words they were pointed at. Everything the
+    /// cache knows, in one place: [`CodeMap`] returns the words to write, so a
+    /// recycle or a range drop is testable without a VM.
+    pub(super) map: CodeMap,
+    /// Words the vCPU's code cache holds, so a unit that could never fit it is
+    /// refused rather than translated forever.
     limit: usize,
     /// Times the whole cache was dropped, for `WIE_VM_STATS`.
     pub(crate) evictions: u64,
+    /// Units translated since this engine opened. Not reset by
+    /// [`Self::evict`], unlike a segment's resident ones: it is the count of
+    /// translation work done, not of what the cache happens to hold.
+    pub translations: u64,
     rip: u64,
     hooks: Option<HookWindow>,
     /// Units translated, for the harness and for cost accounting.
@@ -100,6 +89,11 @@ pub struct VmCpu {
     /// Fallback mnemonics, when `WIE_VM_STATS` is set: the coverage work queue
     /// ordered by what guests actually execute.
     pub(crate) unsupported: HashMap<String, u64>,
+    /// The store, and the page it wrote, last re-entered after a
+    /// self-modifying-code fault. The same pair faulting again means the
+    /// store's own re-translation protected that page again, so the
+    /// interpreter runs it instead of looping.
+    smc_reentry: Option<(u64, u64)>,
     /// `PF`/`AF` as the translator carries them, kept across a fallback step so
     /// `restore_thread_context` can hand back what `snapshot_thread_context`
     /// took out: `ThreadContext` has room for `rflags` only.
@@ -167,10 +161,6 @@ fn cache_limit(vm: &Vm) -> usize {
     vm.code_capacity()
 }
 
-fn segment_count(limit: usize) -> usize {
-    limit.div_ceil(SEGMENT_WORDS).clamp(1, 64)
-}
-
 fn watch() -> Option<u32> {
     None
 }
@@ -208,42 +198,6 @@ fn lock_wr(mem: &RwLock<GuestMemory>) -> std::sync::RwLockWriteGuard<'_, GuestMe
     crate::lock::write_unpoisoned(mem)
 }
 
-/// Drop every translation whose guest address is in `[start, end)` and return
-/// those addresses, so the caller can clear their lookup slots.
-///
-/// The words the translations occupy stay in the cache (they are named by
-/// `origins` and by the shadow stack, and the code cache only ever grows until
-/// it is recycled); a range drop only takes the route back to them away, and
-/// the next lookup re-reads the guest's bytes and translates again.
-fn drop_translations(
-    translated: &mut AHashMap<u64, (usize, usize)>,
-    origins: &mut [Vec<(usize, u64)>],
-    segment: &mut [Vec<u64>],
-    start: u64,
-    end: u64,
-) -> Vec<u64> {
-    let dropped: Vec<u64> = translated
-        .keys()
-        .copied()
-        .filter(|ip| (start..end).contains(ip))
-        .collect();
-    for &ip in &dropped {
-        translated.remove(&ip);
-    }
-    // An instruction that emits no words leaves its address on the word the
-    // next one owns, so only origins whose owning address is in `[start, end)`
-    // are dropped.
-    for list in origins.iter_mut() {
-        list.retain(|&(_, ip)| !(start..end).contains(&ip));
-    }
-    // A segment's list is what `recycle` walks: an address left in it would drop
-    // the live translation of the next incarnation of that address.
-    for list in segment.iter_mut() {
-        list.retain(|ip| !(start..end).contains(ip));
-    }
-    dropped
-}
-
 /// The page span a `MEM_DECOMMIT` gives back: whole pages, from the page the
 /// range starts in to the page it ends in. `None` when it names nothing —
 /// `VirtualFree` rejects a zero-size decommit, and there is no range to drop.
@@ -263,10 +217,66 @@ fn decommit_span(addr: u64, size: usize) -> Option<(u64, u64)> {
 /// A protect that *keeps* execute cannot have changed the bytes — a guest that
 /// writes them and does not flush is a guest bug, and `FlushInstructionCache`
 /// is the call that says so. An unparseable value is treated as non-executable:
-/// the JIT's `allows_execute(u32)` answered `false` for everything outside the
-/// supported set, and that is the behaviour being mirrored.
+/// [`crate::mem::protect::PageProtect::allows_execute`] answers `false` for
+/// everything outside the supported set, and that is the behaviour being
+/// mirrored.
 fn loses_execute(protect: u32) -> bool {
     crate::mem::protect::PageProtect::from_win32(protect).is_none_or(|p| !p.allows_execute())
+}
+
+/// Whether `old` let the guest write the range, which makes the range's
+/// translations stale once it does not.
+///
+/// The write bit of the *old* protection is the half of the
+/// self-modifying-code question `loses_execute` cannot see: a guest patches its
+/// code while the range is writable and then protects it back — `RWX -> RX` to
+/// keep execute throughout, `RW -> RX` for the classic `VirtualProtect` dance —
+/// and x86-64 promises the new bytes run with no `FlushInstructionCache` in
+/// between. Masking is enough and modifiers never have to be stripped:
+/// `PAGE_GUARD`, `PAGE_NOCACHE` and `PAGE_WRITECOMBINE` share no bit with the
+/// four writable `PAGE_*` values. A value that is no protection at all reads as
+/// writable, which is the safe answer: dropping translations when in doubt is
+/// never wrong.
+fn was_writable(protect: u32) -> bool {
+    use crate::mem::protect::{PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
+    /// `PAGE_WRITECOPY` and `PAGE_EXECUTE_WRITECOPY`: the copy-on-write pair,
+    /// writable as far as the guest can tell, which [`crate::mem::protect`]
+    /// cannot name because `PageProtect` has no variant for them.
+    const WRITECOPY: u32 = 0x08 | 0x80;
+    protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | WRITECOPY) != 0
+}
+
+/// The generation this engine may record as seen after publishing event `own`.
+///
+/// Its own event needs no catch-up — the drop that published it already applied
+/// it — so `seen` may move past that one. It may not move past anything else:
+/// settling on the current generation instead swallows every event a peer
+/// published in between, and a swallowed drop is one nobody ever applies.
+fn seen_after_publish(seen: u64, own: u64) -> u64 {
+    if seen + 1 == own { own } else { seen }
+}
+
+/// Where a translation landed: the host address to enter it at, and the guest
+/// span its instructions were read from — `None` when the address already had a
+/// translation, which is the case a concurrent write cannot make stale.
+struct Placed {
+    host: u64,
+    span: Option<(u64, u64)>,
+}
+
+/// What the engine has to do about a data abort.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Staged {
+    /// Not stage 1's to answer: the guest takes the fault, or a misaligned
+    /// atomic falls back to the interpreter.
+    Refused,
+    /// Stage 1 allows the access now: run the instruction again where it is.
+    Retry,
+    /// A store to a page that held translated code, which is now unprotected
+    /// and has none. The store is the guest's and has not retired: `guest` is
+    /// the instruction to run against the bytes that are there now, `page` the
+    /// page it writes.
+    Store { guest: u64, page: u64 },
 }
 
 impl VmCpu {
@@ -334,25 +344,20 @@ impl VmCpu {
     fn with_vm(vm: Vm, mem: Arc<RwLock<GuestMemory>>) -> Result<Self, String> {
         vm.set_gpr(SEGMENT_BASE, crate::GS_BASE)?;
         let limit = cache_limit(&vm);
-        let segments = segment_count(limit);
         let code_seen = vm.code_generation();
-        Ok(Self {
+        let cpu = Self {
             vm,
             iced: IcedCpu::new_standalone_with_mem(Arc::clone(&mem)),
             mem,
-            translated: AHashMap::new(),
-            origins: vec![Vec::new(); segments],
-            cross_targets: vec![Vec::new(); segments],
-            patch_sites: AHashMap::new(),
-            words: 0,
-            segment_words: (limit / segments).max(1),
-            segment: vec![Vec::new(); segments],
+            map: CodeMap::new(limit),
             limit,
             evictions: 0,
+            translations: 0,
             rip: 0,
             hooks: None,
             units: 0,
             unsupported: HashMap::new(),
+            smc_reentry: None,
             shadow: 0,
             entries: 0,
             translate_ns: 0,
@@ -372,7 +377,8 @@ impl VmCpu {
             legs: crate::vm::Legs::new(),
             hot_stops: stats().then(|| crate::vm::HotUnits::new("stops")),
             hot: stats().then(|| crate::vm::HotUnits::new("units")),
-        })
+        };
+        Ok(cpu)
     }
 
     /// Borrow the shared guest memory handle.
@@ -416,9 +422,7 @@ impl VmCpu {
     /// The guest instruction whose translation holds the host address `pc`.
     fn origin(&self, pc: u64) -> Option<u64> {
         let word = usize::try_from(pc.checked_sub(self.vm.code_address(0))? / 4).ok()?;
-        let seg = self.origins.get(word / self.segment_words)?;
-        let pos = seg.partition_point(|&(w, _)| w <= word);
-        pos.checked_sub(1).map(|i| seg[i].1)
+        self.map.origin(word)
     }
 
     /// A guest access that stage 1 refused for good, reported as iced reports
@@ -449,19 +453,62 @@ impl VmCpu {
         }
     }
 
-    /// Map the page a data abort names, if the guest may make the access.
-    fn fault_in(&mut self, syndrome: u64, far: u64) -> Result<bool, CpuError> {
+    /// Answer a data abort from `GuestMemory` and the page tables, and drop
+    /// what a self-modifying store makes stale.
+    ///
+    /// The syndrome is parsed here and not in [`super::mirror::Mirror::fault_in`]
+    /// because the abort is the engine's exit, not the mirror's; past the parse,
+    /// stage 1 decides ([`super::mirror::Fault`]).
+    fn fault_in(&mut self, syndrome: u64, far: u64, pc: u64) -> Result<Staged, CpuError> {
         // `EC` 0x24/0x25 is a data abort; of the status codes only translation
         // (0b0001xx) and permission (0b0011xx) faults are stage 1's to answer.
         if !matches!(syndrome >> 26, 0x24 | 0x25) || !matches!(syndrome & 0x3c, 0x04 | 0x0c) {
-            return Ok(false);
+            return Ok(Staged::Refused);
         }
-        let mem = Arc::clone(&self.mem);
-        let guest = lock_rd(&mem);
+        let staged = {
+            let mem = Arc::clone(&self.mem);
+            let guest = lock_rd(&mem);
+            // The mirror belongs to the machine, not to this vCPU. `shared` is a
+            // local clone so the guard does not borrow `self.vm`, which the
+            // mapping needs mutably — and the lock order is `GuestMemory` then
+            // the page tables, the same one `sync_pages` takes.
+            let shared = self.vm.shared_arc();
+            let mut mirror = shared.mirror();
+            mirror
+                .fault_in(&mut self.vm, &guest, far, access_type(syndrome) == 1)
+                .map_err(|e| Self::error("stage 1", e))?
+        };
+        let page = match staged {
+            super::mirror::Fault::Refused => return Ok(Staged::Refused),
+            super::mirror::Fault::Retry => return Ok(Staged::Retry),
+            super::mirror::Fault::CodeWritten(page) => page,
+        };
+        // Self-modifying code, and the only translation drop that happens with a
+        // unit half-run. The guest instruction behind `pc` is read *before* the
+        // drop, because dropping the page takes its `origins` entries with it.
+        let guest = self.origin(pc);
+        self.drop_range(page, crate::mem::PAGE_SIZE);
+        match guest {
+            Some(guest) => Ok(Staged::Store { guest, page }),
+            // A store always emits words and `origins` names one per word, so
+            // this is the shape of "cannot happen" — and resuming at the store
+            // is still better than losing it.
+            None => Ok(Staged::Retry),
+        }
+    }
+
+    /// Take the write permission away from the pages a translated unit lives
+    /// on, so a guest store there faults instead of silently invalidating the
+    /// translation ([`super::mirror::Mirror::mark_code`]).
+    ///
+    /// A span, not the unit's exact pages: an instruction set that straddles a
+    /// page or skips over a data page therefore protects a page it does not use,
+    /// which costs that page's first store one fault and nothing else.
+    fn mark_code(&mut self, va: u64, len: u64) -> Result<(), CpuError> {
         let shared = self.vm.shared_arc();
         let mut mirror = shared.mirror();
         mirror
-            .fault_in(&mut self.vm, &guest, far, access_type(syndrome) == 1)
+            .mark_code(&mut self.vm, va, len)
             .map_err(|e| Self::error("stage 1", e))
     }
 
@@ -472,10 +519,17 @@ impl VmCpu {
     /// on that — a worker thread that returns into the fake-API window (or to
     /// 0) exits through that path, so an `Err` here fails a run the
     /// interpreter finishes.
-    fn executable(&self, guest: u64) -> bool {
-        lock_rd(&self.mem)
-            .fetch_into(guest, &mut [0_u8; 1])
-            .is_ok_and(|got| got != 0)
+    ///
+    /// The reason comes back with the verdict because a refusal here becomes a
+    /// guest `#PF` at `rip` ([`Self::unreadable`]), and the runtime's re-probe of
+    /// that fault reads the page rather than fetching it: a page that reads back
+    /// fine says nothing about why the *fetch* was refused.
+    fn executable(&self, guest: u64) -> Result<(), CpuError> {
+        match lock_rd(&self.mem).fetch_into(guest, &mut [0_u8; 1]) {
+            Ok(0) => Err(CpuError::Message(format!("no byte to fetch at {guest:#x}"))),
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// A `ret` through a forged shadow pair that is worth recovering from: an
@@ -490,7 +544,9 @@ impl VmCpu {
         if !Vm::is_wild_return(syndrome, far, self.vm.gpr(30).unwrap_or(0)) {
             return false;
         }
-        self.vm.gpr(17).is_ok_and(|guest| self.executable(guest))
+        self.vm
+            .gpr(17)
+            .is_ok_and(|guest| self.executable(guest).is_ok())
     }
 
     /// A code fetch that found nothing to run, reported the way iced reports
@@ -514,12 +570,14 @@ impl VmCpu {
     /// Translate the unit at `guest`, with the cache offsets the earlier
     /// translations already occupy.
     fn translate_unit(&self, guest: u64) -> Result<Unit, CpuError> {
-        let known = &self.translated;
-        let mem = lock_rd(&self.mem);
+        let map = &self.map;
         let base = guest & !0xfff;
         // Cache one 4 KiB executable page at a time so `discover` does not pay
-        // a `GuestMemory` permission check per instruction. Page-straddling
-        // fetches (within 14 bytes of a page end) fall back to `fetch_into`.
+        // a `GuestMemory` permission check per instruction. Acquire the read
+        // lock only on a page miss or straddle — never hold it across the full
+        // `translate_from` compile, or every `VirtualAlloc`/`VirtualFree`
+        // writer blocks behind multi-millisecond translations and starves
+        // `mem_read`/`mem_write` callers holding `shared_winapi`.
         let page_cache: RefCell<(u64, [u8; 4096])> = RefCell::new((u64::MAX, [0_u8; 4096]));
         let fetch = |ip: u64, out: &mut [u8; 15]| {
             if ip.wrapping_sub(base) >= CODE_WINDOW {
@@ -533,23 +591,23 @@ impl VmCpu {
                     out.copy_from_slice(&cache.1[off..off + 15]);
                     return 15;
                 }
-                if mem.fetch_exec_page(page, &mut cache.1) {
+                if lock_rd(&self.mem).fetch_exec_page(page, &mut cache.1) {
                     cache.0 = page;
                     out.copy_from_slice(&cache.1[off..off + 15]);
                     return 15;
                 }
             }
-            mem.fetch_into(ip, out).unwrap_or(0)
+            lock_rd(&self.mem).fetch_into(ip, out).unwrap_or(0)
         };
         translate_from(
             &fetch,
             guest,
-            self.words,
+            map.words(),
             self.vm.table(),
             // Units never migrate slots, so the per-slot address is safe to
             // bake in.
             self.vm.ymm_hi_address(),
-            &|ip| known.get(&ip).map(|&(word, _)| word),
+            &|ip| map.word_of(ip),
         )
         .map_err(|e| CpuError::Message(format!("vm: translate: {e}")))
     }
@@ -568,21 +626,12 @@ impl VmCpu {
             // re-translation per unit, and this is the only sign of it.
             eprintln!(
                 "[vm] evict {} words, {} units, {} evictions so far",
-                self.words, self.units, self.evictions
+                self.map.words(),
+                self.units,
+                self.evictions
             );
         }
-        self.translated.clear();
-        for list in &mut self.origins {
-            list.clear();
-        }
-        for list in &mut self.cross_targets {
-            list.clear();
-        }
-        self.patch_sites.clear();
-        for segment in &mut self.segment {
-            segment.clear();
-        }
-        self.words = 0;
+        self.map.evict();
         self.units = 0;
         self.evictions += 1;
         self.vm.reset_table();
@@ -594,68 +643,54 @@ impl VmCpu {
     /// Recycle the segment after the one being filled.
     ///
     /// Only called from the host, with the guest stopped. The reused words
-    /// break the same two holders as [`Self::evict`] does, but only for what
-    /// points into that segment: the lookup slots of the guest addresses it
-    /// held, and the shadow return stack, whose pairs cannot be attributed to a
-    /// segment and so are dropped whole. Everything translated into the other
-    /// segments stays.
+    /// break the same holders as [`Self::evict`] does, but only for what points
+    /// into that segment: the lookup slots of the guest addresses it held, the
+    /// direct branches into them ([`CodeMap::recycle_segment`] points those at a
+    /// trampoline, so a surviving caller keeps working), and the shadow return
+    /// stack, whose pairs cannot be attributed to a segment and so are dropped
+    /// whole. Everything translated into the other segments stays.
     fn recycle(&mut self) -> Result<(), CpuError> {
-        let filling = (self.words / self.segment_words).min(self.segment.len() - 1);
-        let next = (filling + 1) % self.segment.len();
-        let recycled = std::mem::take(&mut self.segment[next]);
+        let next = self.map.recycling();
+        let Some((recycled, writes)) = self.map.recycle_segment(next) else {
+            // Every trampoline is in use: the cache cannot be repaired one
+            // address at a time, so drop it whole rather than leave a branch
+            // pointing into words that are about to be reused.
+            return self.evict();
+        };
+        self.write_all(&writes);
         if trace() {
             eprintln!(
                 "[vm] recycle segment {next}: {} entries dropped, {} resident, {} so far",
                 recycled.len(),
-                self.translated.len(),
+                self.map.resident(),
                 self.evictions
             );
         }
-        for ip in recycled {
-            self.translated.remove(&ip);
-            self.vm.set_table_slot(table_slot(ip), u64::MAX, 0);
+        for ip in &recycled {
+            self.vm.set_table_slot(table_slot(*ip), u64::MAX, 0);
         }
-        // If any surviving segment holds a direct branch into a target we just
-        // recycled, fall back to a full eviction so it cannot jump to reused words.
-        let stale_cross = self
-            .cross_targets
-            .iter()
-            .enumerate()
-            .filter(|&(seg, _)| seg != next)
-            .any(|(_, list)| list.iter().any(|ip| !self.translated.contains_key(ip)));
-        if stale_cross {
-            return self.evict();
-        }
-        self.words = next * self.segment_words;
-        self.origins[next].clear();
-        self.cross_targets[next].clear();
-        self.patch_sites.retain(|_, list| {
-            list.retain(|&mut (_, seg)| seg != next);
-            !list.is_empty()
-        });
         self.evictions += 1;
         self.vm
             .reset_shadow_stack()
             .map_err(|e| CpuError::Message(format!("vm: reset shadow stack: {e}")))
     }
 
-    /// Words free in the segment being filled; zero once the cache is exactly
-    /// full, where `words` is one past the last segment.
-    fn segment_left(&self) -> usize {
-        if self.words / self.segment_words >= self.segment.len() {
-            0
-        } else {
-            self.segment_words - self.words % self.segment_words
+    /// Write the words a [`CodeMap`] edit asks for, each flushed so the vCPU
+    /// fetches them.
+    fn write_all(&mut self, writes: &[Write]) {
+        for write in writes {
+            self.vm
+                .write_code(self.vm.code_offset(write.at), &write.words);
         }
-    }
-
-    /// True when `unit` fits the free space left in the segment being filled.
-    fn fits(&self, unit: &Unit) -> bool {
-        unit.code.len() <= self.segment_left()
     }
 
     /// Drop the translations of guest addresses in `[addr, addr + len)`, so the
     /// next execution of them reads the bytes the guest now has.
+    ///
+    /// The range names the bytes that changed, and every unit holding one of
+    /// them goes whole (see [`CodeMap::drop_translations`]): the rest of a unit
+    /// is the same body of words, compiled from the bytes it shares. Each of
+    /// those addresses loses its published lookup slot with its map entry.
     ///
     /// The words they occupy are *not* recycled: the cache is a bump allocator
     /// and only [`Self::evict`] rewinds it, which is what keeps the shadow
@@ -676,38 +711,32 @@ impl VmCpu {
             eprintln!(
                 "[vm] drop {} translations in {addr:#x}..{end:#x}, {} resident",
                 dropped.len(),
-                self.translated.len()
+                self.map.resident()
             );
         }
         self.publish_invalidation(CodeDrop::Ranges(vec![(addr, end)]));
     }
 
-    /// Take the translations of `[addr, end)` out of this engine's maps, and
-    /// their published lookup slots with them.
+    /// Take the units holding `[addr, end)` out of this engine's maps, and every
+    /// published lookup slot of theirs with them.
     ///
     /// A published slot is how an indirect branch reaches a translation
     /// without this engine's map being consulted, so it goes with the map
     /// entry — the same reasoning as `recycle`, and `u64::MAX` is the empty
-    /// tag `reset_table` writes.
+    /// tag `reset_table` writes. The drop reports every address it took,
+    /// including the ones outside `[addr, end)` that shared a unit: their slots
+    /// are how the stale words used to be reached.
     fn drop_guest_range(&mut self, addr: u64, end: u64) -> Vec<u64> {
-        // If any surviving unit compiled a direct `b`/`bl` into `[addr, end)`,
-        // dropping only the target's map entry would leave that caller jumping
-        // to stale code; evict the cache cleanly instead.
-        let has_stale_caller = self
-            .cross_targets
-            .iter()
-            .any(|list| list.iter().any(|ip| (addr..end).contains(ip)));
-        if has_stale_caller {
+        // A surviving unit may hold a direct `b`/`bl` into `[addr, end)`; the
+        // map points each of those at a trampoline for the address, so the
+        // caller stays valid and the next execution of it looks the target up
+        // and translates it again. Only an exhausted trampoline region falls
+        // back to dropping the cache.
+        let Some((dropped, writes)) = self.map.drop_range(addr, end) else {
             self.evict().ok();
             return Vec::new();
-        }
-        let dropped = drop_translations(
-            &mut self.translated,
-            &mut self.origins,
-            &mut self.segment,
-            addr,
-            end,
-        );
+        };
+        self.write_all(&writes);
         for ip in &dropped {
             self.vm.set_table_slot(table_slot(*ip), u64::MAX, 0);
         }
@@ -729,8 +758,10 @@ impl VmCpu {
     /// its next unit entry ([`Self::catch_up`]) and drops only what the event
     /// names.
     fn publish_invalidation(&mut self, drop: CodeDrop) {
-        self.vm.publish_code_drop(drop);
-        self.code_seen = self.vm.code_generation();
+        let generation = self.vm.publish_code_drop(drop);
+        // Only our own event, and only when nothing else is unseen: see
+        // [`seen_after_publish`].
+        self.code_seen = seen_after_publish(self.code_seen, generation);
     }
 
     /// Drop this engine's translations when a peer thread invalidated code.
@@ -743,17 +774,22 @@ impl VmCpu {
     /// The events name ranges, so a peer whose working set does not overlap
     /// what changed keeps its translations instead of re-translating the lot.
     /// A log it has fallen behind — or any doubt — costs a full
-    /// [`Self::evict`], which is never wrong.
-    fn catch_up(&mut self) -> Result<(), CpuError> {
+    /// [`Self::evict`], which is never wrong; the return value says that
+    /// happened, because the words of the unit in flight are then about to be
+    /// handed out to new translations and may not be resumed.
+    fn catch_up(&mut self) -> Result<bool, CpuError> {
         let now = self.vm.code_generation();
         if now == self.code_seen {
-            return Ok(());
+            return Ok(false);
         }
         let seen = self.code_seen;
         self.code_seen = now;
         let events = match self.vm.code_drops_since(seen) {
             Some(events) => events,
-            None => return self.evict(),
+            None => {
+                self.evict()?;
+                return Ok(true);
+            }
         };
         if trace() {
             eprintln!(
@@ -761,9 +797,13 @@ impl VmCpu {
                 events.len()
             );
         }
+        let mut all = false;
         for (_, drop) in events {
             match drop {
-                CodeDrop::All => self.evict()?,
+                CodeDrop::All => {
+                    self.evict()?;
+                    all = true;
+                }
                 CodeDrop::Ranges(ranges) => {
                     for (addr, end) in ranges {
                         self.drop_guest_range(addr, end);
@@ -771,14 +811,13 @@ impl VmCpu {
                 }
             }
         }
-        Ok(())
+        Ok(all)
     }
 
     /// The guest span a free gives back, read before the VAD forgets it.
     ///
-    /// The counterpart of the JIT's `code_inv_span_for_free`: a `MEM_RELEASE`
-    /// names its base and takes the whole allocation, a `MEM_DECOMMIT` names
-    /// pages.
+    /// A `MEM_RELEASE` names its base and takes the whole allocation, a
+    /// `MEM_DECOMMIT` names pages.
     fn free_span(&self, addr: u64, size: usize, free_type: u32) -> Option<(u64, u64)> {
         if free_type & crate::mem::MEM_RELEASE != 0 {
             let mem = lock_rd(&self.mem);
@@ -793,18 +832,66 @@ impl VmCpu {
 
     /// The host address of `guest`'s translation, translating if needed.
     fn host_address(&mut self, guest: u64) -> Result<Option<u64>, CpuError> {
-        if let Some(&(at, _)) = self.translated.get(&guest) {
-            return Ok(Some(self.vm.code_address(at)));
+        // A translation reads the guest's bytes and installs words, and a peer
+        // thread can rewrite those bytes in between — the drop that says so is
+        // published before the store retires, so a generation that moved under
+        // this translation means the words just placed describe bytes the guest
+        // no longer has. They are dropped and the address translated again.
+        // Bounded: a guest that rewrites the address faster than it can be
+        // translated settles for the last attempt, which the next unit entry's
+        // `catch_up` then drops in its turn.
+        for _ in 0..TRANSLATE_ATTEMPTS {
+            let generation = self.vm.code_generation();
+            let Some(placed) = self.translate_and_place(guest)? else {
+                return Ok(None);
+            };
+            // No span means the address was translated while this looked:
+            // nothing was installed here, so nothing here can be stale.
+            let Some((first, last)) = placed.span else {
+                return Ok(Some(placed.host));
+            };
+            if self.vm.code_generation() == generation {
+                return Ok(Some(placed.host));
+            }
+            self.drop_guest_range(first, last + 1);
+        }
+        // Every attempt lost the generation race, so the last translation was
+        // dropped with the others and there is nothing to enter. The caller
+        // does not take this as a guest fault for an executable page (see the
+        // miss arm in `run_until_stop`); the line is here because the *rate* is
+        // the only measure of how much churn this bound absorbs.
+        tracing::debug!(
+            "[vm] {TRANSLATE_ATTEMPTS} translations of {guest:#x} lost the code-generation race"
+        );
+        Ok(self
+            .map
+            .word_of(guest)
+            .map(|word| self.vm.code_address(word)))
+    }
+
+    /// Translate the unit at `guest` and place it, returning its host address
+    /// and the guest span its instructions live on.
+    fn translate_and_place(&mut self, guest: u64) -> Result<Option<Placed>, CpuError> {
+        if let Some(at) = self.map.word_of(guest) {
+            return Ok(Some(Placed {
+                host: self.vm.code_address(at),
+                span: None,
+            }));
         }
         let begun = std::time::Instant::now();
-        if !self.executable(guest) {
+        if let Err(reason) = self.executable(guest) {
+            // The one path that turns "no translation" into a guest access
+            // violation, and the reason is the only record of which layer refused
+            // the fetch. `debug`, not `warn`: returning into the planted 0 return
+            // address is how a thread exits, so this fires on the normal path too.
+            tracing::debug!("[vm] no executable fetch at {guest:#x}: {reason}");
             return Ok(None);
         }
         if trace() {
             eprintln!("[vm] translate from {guest:#x}");
         }
         let mut unit = self.translate_unit(guest)?;
-        if !self.fits(&unit) {
+        if !self.map.fits(unit.code.len()) {
             // Either unit has to be redone every time the cache drops code: it
             // refers to neighbours, and those are exactly what is going.
             //
@@ -812,13 +899,13 @@ impl VmCpu {
             // units: with one nearly a segment long, every new unit recycles
             // the one before it, nothing is ever `known`, and the guest pays
             // for a full translation at every entry — measured at 40 s against
-            // 0.3 s for `cpp_threads` with `WIE_VM_CACHE_WORDS=18400
-            // WIE_VM_SEGMENTS=2`. A flush at least keeps two units alive.
-            if unit.code.len() * 2 <= self.segment_words {
+            // 0.3 s for `cpp_threads` with a two-unit cache. A flush at least
+            // keeps two units alive.
+            if unit.code.len() * 2 <= self.map.segment_size() {
                 self.recycle()?;
                 unit = self.translate_unit(guest)?;
             }
-            if !self.fits(&unit) {
+            if !self.map.fits(unit.code.len()) {
                 self.evict()?;
                 unit = self.translate_unit(guest)?;
                 if unit.code.len() > self.limit {
@@ -830,7 +917,7 @@ impl VmCpu {
                 }
             }
         }
-        let at = self.words;
+        let at = self.map.words();
         if trace() {
             let list: Vec<String> = unit
                 .entries
@@ -846,55 +933,32 @@ impl VmCpu {
                 eprintln!("[vm] code {}", words.join(" "));
             }
         }
-        let len = unit.entries.len();
+        // The guest pages these instructions live on, first and one past the
+        // last: stage 1 makes them read-only so a store to one faults into
+        // `fault_in` instead of invalidating this translation silently. The
+        // entries are sorted, so the first and the last name the span.
+        let code_span = unit
+            .entries
+            .first()
+            .zip(unit.entries.last())
+            .map(|(&(first, _), &(last, _))| (first & !(crate::mem::PAGE_SIZE - 1), last));
         self.vm.write_code(self.vm.code_offset(at), &unit.code);
-        self.words += unit.code.len();
+        let writes = self.map.place(at, unit);
+        self.write_all(&writes);
         self.units += 1;
-        let seg_idx = at / self.segment_words;
-        self.cross_targets[seg_idx].extend(unit.cross_targets);
-        for (target, stub_word) in unit.patch_sites {
-            self.patch_sites
-                .entry(target)
-                .or_default()
-                .push((stub_word, seg_idx));
-        }
-        let mut unit_origins: smallvec::SmallVec<[(usize, u64); 128]> =
-            smallvec::SmallVec::with_capacity(len);
-        for (ip, word) in unit.entries {
-            self.translated.insert(ip, (word, len));
-            self.segment[seg_idx].push(ip);
-            unit_origins.push((word, ip));
-            if let Some(sites) = self.patch_sites.remove(&ip) {
-                for (stub_word, caller_seg) in sites {
-                    if let Some(branch) = crate::a64::branch_word(word as i64 - stub_word as i64) {
-                        self.vm
-                            .write_code(self.vm.code_offset(stub_word), &[branch]);
-                        self.cross_targets[caller_seg].push(ip);
-                    }
-                }
-            }
-        }
-        // Sort by `(word, ip)` and keep the last `ip` per `word`, matching
-        // address-order overwrite for 0-word instructions (`nop`) while keeping
-        // `origins[seg_idx]` strictly sorted by `word`.
-        unit_origins.sort_unstable();
-        let seg_origins = &mut self.origins[seg_idx];
-        for (word, ip) in unit_origins {
-            if let Some(last) = seg_origins.last_mut()
-                && last.0 == word
-            {
-                last.1 = ip;
-            } else {
-                seg_origins.push((word, ip));
-            }
-        }
+        self.translations += 1;
         let word = self
-            .translated
-            .get(&guest)
-            .map(|&(word, _)| word)
+            .map
+            .word_of(guest)
             .ok_or_else(|| CpuError::Message(format!("vm: no translation for {guest:#x}")))?;
+        if let Some((first, last)) = code_span {
+            self.mark_code(first, last + 1 - first)?;
+        }
         self.translate_ns += u64::try_from(begun.elapsed().as_nanos()).unwrap_or(0);
-        Ok(Some(self.vm.code_address(word)))
+        Ok(Some(Placed {
+            host: self.vm.code_address(word),
+            span: code_span,
+        }))
     }
 
     /// Follow an indirect branch: publish the table slot and return the target.
@@ -964,7 +1028,6 @@ impl VmCpu {
         if trace() {
             eprintln!("[vm] iced step {guest:#x}");
         }
-        self.report_fallback(guest);
         if stats() {
             self.note_unsupported(guest);
         }
@@ -1304,10 +1367,15 @@ impl CpuEngine for VmCpu {
             lock_wr(&mem).virtual_protect(addr, size, new_protect)?
         };
         self.sync_usize(addr, size)?;
-        // X-loss only, as the JIT does it: a protect that keeps execute cannot
-        // have changed the bytes, and a range whose bytes *did* change while it
-        // was writable is what `FlushInstructionCache` is for.
-        if loses_execute(new_protect) {
+        // Two transitions leave translations stale and neither is announced by a
+        // flush: taking execute away, and *ending* a writable range. The second
+        // is the one x86-64 hides — a guest patches code while it could write
+        // the page and then protects it back (`RWX -> RX`, `RW -> RX`), and no
+        // `FlushInstructionCache` follows because none is needed there. A store
+        // the guest makes to a page of translated code faults and is handled
+        // where it happens (`fault_in`); this covers what never faults, a write
+        // the host makes on the guest's behalf.
+        if loses_execute(new_protect) || was_writable(old) {
             self.drop_range(addr, u64::try_from(size).unwrap_or(u64::MAX));
         }
         Ok(old)
@@ -1331,7 +1399,7 @@ impl CpuEngine for VmCpu {
 
     fn flush_instruction_cache(&mut self, addr: u64, size: usize) -> Result<(), CpuError> {
         // Translated code is keyed by guest address, so dropping the entries is
-        // the flush. `size == 0` is the whole-cache form, as on the JIT;
+        // the flush. `size == 0` is the whole-cache form;
         // anything else names a range, and a guest that patches one page should
         // pay for one page. Dropping the map also takes the lookup table with it
         // (a slot would otherwise reach a translation this engine no longer
@@ -1366,7 +1434,7 @@ impl CpuEngine for VmCpu {
         Ok(())
     }
 
-    fn cpu_stats(&self) -> Option<JitStats> {
+    fn cpu_stats(&self) -> Option<CpuStats> {
         None
     }
 
@@ -1386,6 +1454,7 @@ impl CpuEngine for VmCpu {
             wild_returns: self.wild_returns,
             rmw_emulated: self.rmw_emulated,
             instructions: self.instructions,
+            translations: self.translations,
             evictions: self.evictions,
             slices: self.slices,
         })
@@ -1473,12 +1542,12 @@ impl CpuEngine for VmCpu {
                     invalid_memory: InvalidMemoryAccess::default(),
                 });
             }
-            let retired = self.translated.get(&rip).map_or(1, |&(_, len)| len);
+            let retired = self.map.instructions_at(rip).unwrap_or(1);
             if let Some(hot) = self.hot.as_mut() {
                 hot.record(rip, retired);
             }
             if trace()
-                && let Some(&(word, _)) = self.translated.get(&rip)
+                && let Some(word) = self.map.word_of(rip)
             {
                 let mut head = [0_u32; 6];
                 self.vm.read_code(self.vm.code_offset(word), &mut head);
@@ -1500,6 +1569,36 @@ impl CpuEngine for VmCpu {
                 // what this engine holds of it before looking anything up.
                 self.catch_up()?;
                 let Some(host) = self.lookup(rip)? else {
+                    // A miss is the guest's to take only when the address is not
+                    // executable: returning into the planted 0 return address,
+                    // or into the fake-API window, is how a thread exits, and
+                    // iced reports that as `InvalidMemory(Fetch)` at `rip`.
+                    //
+                    // An *executable* address with no translation is this
+                    // engine's own hiccup, never a guest fault. The one path
+                    // that produces it is `host_address` exhausting
+                    // `TRANSLATE_ATTEMPTS`: the code generation is global, a
+                    // peer's code drop bumps it for any page, and a thread that
+                    // loses that race four times running has already dropped
+                    // its own fresh translation by the time it gives up. The
+                    // address is valid `.text` and the fetch just succeeded, so
+                    // a `#PF` here kills a thread that did nothing wrong (the
+                    // measured `[FAULT] … access=exec size=1 … reprobe=ok`).
+                    // Run the one instruction in the interpreter instead — the
+                    // same handling an instruction the translator refuses gets
+                    // — and let the next entry translate again.
+                    if self.executable(rip).is_ok() {
+                        self.legs.record(crate::vm::LegEnd::Fallback);
+                        tracing::debug!(
+                            "[vm] no translation for executable {rip:#x}: interpreting one \
+                             instruction"
+                        );
+                        executed = executed.saturating_add(retired);
+                        if let Some(fault) = self.iced_step(rip)? {
+                            return Ok(fault);
+                        }
+                        continue;
+                    }
                     self.legs.record(crate::vm::LegEnd::Unreadable);
                     return Ok(Self::unreadable(rip));
                 };
@@ -1555,6 +1654,7 @@ impl CpuEngine for VmCpu {
                         )
                     }
                     Exit::Slice => "slice".into(),
+                    Exit::Kicked => "kicked".into(),
                 };
                 // The watched register on both sides of the unit: a value that
                 // turns bad inside one unit shows up as a change between two
@@ -1573,6 +1673,7 @@ impl CpuEngine for VmCpu {
                 }
                 Exit::Call(EXIT_UNSUPPORTED, guest) => {
                     executed = executed.saturating_add(retired);
+                    self.report_fallback(guest);
                     if let Some(fault) = self.iced_step(guest)? {
                         return Ok(fault);
                     }
@@ -1634,6 +1735,43 @@ impl CpuEngine for VmCpu {
                 // Park it here for the next leg of this guest address and
                 // hand the pump its turn — its budget, SIGINT and profiler
                 // hooks are what the slice exists to make room for.
+                // A peer thread dropped translations and kicked this vCPU out of
+                // its run, so that the drop is applied before this engine runs
+                // any more of what it names. The apply is a `catch_up`, and then
+                // the unit we are inside is *continued* where it stood: a write
+                // another thread makes to code this one is executing does not
+                // change the instructions it already fetched, and resuming the
+                // parked words is the only way to avoid re-running an x86
+                // instruction whose lowering the vCPU stopped in the middle of.
+                // What the drop does change is every route out of the unit — the
+                // direct branches (`CodeMap::drop_range` repoints them at
+                // trampolines), the lookup slots and the shadow return pairs —
+                // so execution reaches the guest's current bytes at the next
+                // branch, not at some later entry.
+                Exit::Kicked => {
+                    let pc = self.vm.pc().map_err(|e| Self::error("kick pc", e))?;
+                    let pstate = self
+                        .vm
+                        .pstate()
+                        .map_err(|e| Self::error("kick pstate", e))?;
+                    // The guest instruction the vCPU stands on, read before the
+                    // drop takes the map entry that answers it.
+                    let parked = self.origin(pc);
+                    if self.catch_up()?
+                        && let Some(ip) = parked
+                    {
+                        // The whole cache went, so the words of the unit in
+                        // flight are about to be handed out again. There is no
+                        // parked translation left to continue: re-enter the
+                        // instruction, translated from the bytes the guest has.
+                        self.rip = ip;
+                        continue;
+                    }
+                    self.vm
+                        .resume_slice(pc, pstate)
+                        .map_err(|e| Self::error("kick resume", e))?;
+                    resume_in_place = true;
+                }
                 Exit::Slice => {
                     let pc = self.vm.pc().map_err(|e| Self::error("slice pc", e))?;
                     let pstate = self
@@ -1665,7 +1803,7 @@ impl CpuEngine for VmCpu {
                             self.vm.shadow_pointer().unwrap_or(0),
                             self.vm.gpr(16).unwrap_or(0),
                             self.vm.gpr(4).unwrap_or(0),
-                            self.words,
+                            self.map.words(),
                         );
                     }
                     self.vm
@@ -1688,30 +1826,76 @@ impl CpuEngine for VmCpu {
                     self.rip = guest;
                 }
                 Exit::Fault { syndrome, far, pc } => {
-                    if self.fault_in(syndrome, far)? {
-                        self.faults += 1;
-                        self.vm.retry_fault().map_err(|e| Self::error("retry", e))?;
-                        resume_in_place = true;
-                        continue;
-                    }
-                    // An atomic on a misaligned operand, which x86 allows and
-                    // the CPU does not: nothing has changed yet. A locked
-                    // integer form runs here — the LSE atomic the translated
-                    // form uses, like the exclusive pair of an LDXR/STXR loop,
-                    // refuses the straddle — and anything else interpreted.
-                    if misaligned(syndrome)
-                        && let Some(guest) = self.origin(pc)
-                    {
-                        self.vm.restore_fault_flags().ok();
-                        if !self.locked_rmw(guest, far)?
-                            && let Some(fault) = self.iced_step(guest)?
-                        {
-                            return Ok(fault);
+                    match self.fault_in(syndrome, far, pc)? {
+                        Staged::Retry => {
+                            self.faults += 1;
+                            self.vm.retry_fault().map_err(|e| Self::error("retry", e))?;
+                            resume_in_place = true;
+                            continue;
                         }
-                        continue;
+                        // Self-modifying code: the store is the guest's, the
+                        // page it names has no translations left, and it runs
+                        // here instead of resuming at the fault.
+                        //
+                        // Resuming is what the guard and demand faults do, and
+                        // it is wrong for this one: the unit is still sitting in
+                        // the cache with the direct branches it compiled, and
+                        // `drop_guest_range` evicts rather than leave one
+                        // pointing into a translation it just dropped — but an
+                        // evicted cache does not rewrite the words of a unit
+                        // that is mid-flight, so a resumed unit would branch
+                        // into exactly the stale body the store invalidated.
+                        // Abandoning it makes the next instruction, and any
+                        // branch it takes, a fresh lookup against the patched
+                        // page.
+                        //
+                        // The store itself re-enters translated: the page is
+                        // writable now, so a unit translated from the store
+                        // runs it natively instead of paying an interpreter
+                        // round trip. Not when that unit would protect the
+                        // page again — the store sits on the page it writes,
+                        // or (the guard) the same store faulted straight back
+                        // because its unit reaches into that page.
+                        Staged::Store { guest, page } => {
+                            self.faults += 1;
+                            executed = executed.saturating_add(retired);
+                            self.vm.restore_fault_flags().ok();
+                            // The last byte an x86 instruction can reach.
+                            let own_page = [guest, guest.saturating_add(14)]
+                                .iter()
+                                .any(|at| at & !(crate::mem::PAGE_SIZE - 1) == page);
+                            if own_page || self.smc_reentry == Some((guest, page)) {
+                                self.smc_reentry = None;
+                                if let Some(fault) = self.iced_step(guest)? {
+                                    return Ok(fault);
+                                }
+                            } else {
+                                self.smc_reentry = Some((guest, page));
+                                self.rip = guest;
+                            }
+                        }
+                        Staged::Refused => {
+                            // An atomic on a misaligned operand, which x86 allows and
+                            // the CPU does not: nothing has changed yet. A locked
+                            // integer form runs here — the LSE atomic the translated
+                            // form uses, like the exclusive pair of an LDXR/STXR loop,
+                            // refuses the straddle — and anything else interpreted.
+                            if misaligned(syndrome)
+                                && let Some(guest) = self.origin(pc)
+                            {
+                                self.vm.restore_fault_flags().ok();
+                                if !self.locked_rmw(guest, far)? {
+                                    self.report_fallback(guest);
+                                    if let Some(fault) = self.iced_step(guest)? {
+                                        return Ok(fault);
+                                    }
+                                }
+                                continue;
+                            }
+                            self.legs.record(crate::vm::LegEnd::Violation);
+                            return Ok(self.access_violation(syndrome, pc, far));
+                        }
                     }
-                    self.legs.record(crate::vm::LegEnd::Violation);
-                    return Ok(self.access_violation(syndrome, pc, far));
                 }
             }
         }
@@ -1989,73 +2173,6 @@ fn access_size(syndrome: u64) -> i32 {
 mod tests {
     use super::*;
 
-    type Translated = AHashMap<u64, (usize, usize)>;
-    type Origins = Vec<Vec<(usize, u64)>>;
-
-    /// `units` translated, two words each, alternating between two segments —
-    /// the shape `host_address` builds.
-    fn fixture(units: &[u64]) -> (Translated, Origins, Vec<Vec<u64>>) {
-        let mut translated = Translated::new();
-        let mut origins = vec![Vec::new(), Vec::new()];
-        let mut segment = vec![Vec::new(), Vec::new()];
-        for (index, &ip) in units.iter().enumerate() {
-            let word = index * 2;
-            translated.insert(ip, (word, 1));
-            origins[index % 2].push((word, ip));
-            segment[index % 2].push(ip);
-        }
-        (translated, origins, segment)
-    }
-
-    fn origin_at(origins: &Origins, word: usize) -> Option<u64> {
-        origins
-            .iter()
-            .flat_map(|seg| seg.iter())
-            .find(|&&(w, _)| w == word)
-            .map(|&(_, ip)| ip)
-    }
-
-    /// The flush a patched function needs: the entry points the range names are
-    /// gone, and everything outside it still translates for free.
-    #[test]
-    fn dropping_a_range_keeps_what_is_outside_it() {
-        let (mut translated, mut origins, mut segment) = fixture(&[0x1000, 0x1010, 0x1020, 0x2000]);
-        let mut dropped =
-            drop_translations(&mut translated, &mut origins, &mut segment, 0x1010, 0x1030);
-        dropped.sort_unstable();
-        assert_eq!(dropped, [0x1010, 0x1020]);
-        assert_eq!(translated.len(), 2);
-        assert!(translated.contains_key(&0x1000));
-        assert!(translated.contains_key(&0x2000));
-        // The words themselves stay in the cache, so their `origins` entries are
-        // the only route back from a fault address: a dropped one must not
-        // resolve to a guest instruction the engine no longer holds.
-        assert_eq!(origin_at(&origins, 2), None);
-        assert_eq!(origin_at(&origins, 4), None);
-        assert_eq!(origin_at(&origins, 0), Some(0x1000));
-        assert_eq!(origin_at(&origins, 6), Some(0x2000));
-        // `recycle` walks these lists: an address left in one would drop the
-        // *live* translation of the next incarnation of that address.
-        assert_eq!(segment, [vec![0x1000], vec![0x2000]]);
-    }
-
-    /// An instruction that emits no words leaves its address on the word the
-    /// next one owns, so dropping it must not take the survivor's origin.
-    #[test]
-    fn a_shared_word_keeps_the_origin_of_the_address_that_owns_it() {
-        let mut translated = Translated::new();
-        translated.insert(0x1000, (0, 2));
-        translated.insert(0x1001, (0, 1));
-        let mut origins = vec![vec![(0, 0x1001)]];
-        let mut segment = vec![vec![0x1000, 0x1001]];
-        let dropped =
-            drop_translations(&mut translated, &mut origins, &mut segment, 0x1000, 0x1001);
-        // Half-open, so the address at `end` is not in the drop.
-        assert_eq!(dropped, [0x1000]);
-        assert_eq!(origin_at(&origins, 0), Some(0x1001));
-        assert_eq!(segment, [vec![0x1001]]);
-    }
-
     /// A `MEM_DECOMMIT` names pages, and a range that ends inside one takes it.
     #[test]
     fn a_decommit_names_whole_pages() {
@@ -2065,9 +2182,27 @@ mod tests {
         assert_eq!(decommit_span(0x2000, 0), None);
     }
 
+    /// Publishing an event may advance the generation this engine has seen past
+    /// that event, and never past one a peer published in between.
+    ///
+    /// The difference is not cosmetic: a peer's drop that lands between this
+    /// engine's own drop and the generation load is applied by nobody if it is
+    /// recorded as seen, and the translation it names then outlives the write
+    /// that made it stale — no later entry asks for it again.
+    #[test]
+    fn a_publish_advances_past_its_own_event_only() {
+        assert_eq!(seen_after_publish(7, 8), 8, "own event, nothing unseen");
+        assert_eq!(
+            seen_after_publish(7, 9),
+            7,
+            "a peer's event in between must stay unseen"
+        );
+        assert_eq!(seen_after_publish(9, 8), 9, "never goes backwards");
+    }
+
     /// The `VirtualProtect` trigger: only a protect that takes execute away
-    /// drops translations, which is what the JIT does and what makes the patching
-    /// sequence (drop execute, write, re-add execute, flush) work.
+    /// drops translations, which is what makes the patching sequence (drop
+    /// execute, write, re-add execute, flush) work.
     #[test]
     fn only_a_protect_that_loses_execute_drops_translations() {
         // PAGE_EXECUTE_READWRITE and PAGE_EXECUTE_READ keep execute.
@@ -2077,9 +2212,29 @@ mod tests {
         assert!(loses_execute(0x04));
         assert!(loses_execute(0x02));
         assert!(loses_execute(0x01));
-        // Unsupported values, as the JIT's `allows_execute(u32)` treated them.
+        // Unsupported values, as `PageProtect::allows_execute` treats them.
         assert!(loses_execute(0x1234));
         assert!(loses_execute(0));
+    }
+
+    /// The second `VirtualProtect` trigger: the *old* protection was writable,
+    /// so the guest may have patched the range and `RWX -> RX` / `RW -> RX` has
+    /// to drop it. This is the half `loses_execute` cannot see, and it is the
+    /// one V8 relies on (`FlushICache` is a no-op on x86-64, so it never calls
+    /// `FlushInstructionCache` after patching a code page).
+    #[test]
+    fn a_protect_that_ends_a_writable_range_drops_translations() {
+        // The four writable protections, and their modifiers.
+        for writable in [0x04, 0x08, 0x40, 0x80, 0x40 | 0x100, 0x04 | 0x400] {
+            assert!(was_writable(writable), "{writable:#x}");
+        }
+        // RX, R, X, no access: nothing could have been written.
+        for read_only in [0x02, 0x01, 0x10, 0x20, 0] {
+            assert!(!was_writable(read_only), "{read_only:#x}");
+        }
+        // Not a protection at all — `VirtualProtect` rejects it before an `old`
+        // can come back — reads as writable, which only ever costs a drop.
+        assert!(was_writable(0x1234));
     }
 
     const TEST_CODE: u64 = 0x10_0000;
@@ -2638,5 +2793,293 @@ mod tests {
             0,
             "the pre-increment address must stay untouched"
         );
+    }
+
+    // ── Self-modifying code ────────────────────────────────────────────────
+    //
+    // What x86-64 promises and these three pin: a store to a page holding
+    // translated code is seen by the next execution of that code, with no
+    // `FlushInstructionCache` and (in two of the three) no `VirtualProtect` that
+    // loses execute. `V8` is the guest that needs it — its `FlushICache` is a
+    // no-op on x86-64, so it patches inline caches on pages it is still
+    // executing from.
+
+    /// `PAGE_EXECUTE_READWRITE`: what a JIT keeps its code pages at while it
+    /// patches them, so it never loses execute and never flushes.
+    const RWX_PROTECT: u32 = crate::mem::protect::PAGE_EXECUTE_READWRITE;
+    /// `PAGE_EXECUTE_READ`: the protection a finished JIT page goes back to.
+    const RX_PROTECT: u32 = crate::mem::protect::PAGE_EXECUTE_READ;
+
+    /// A `VmCpu` with the code and stack pages mapped, or `None` because the
+    /// test binary has no hypervisor entitlement — the skip every `VmCpu` test
+    /// here shares.
+    fn smc_setup() -> Option<VmCpu> {
+        let mut vm = match VmCpu::open() {
+            Ok(vm) => vm,
+            Err(err) if err.contains("0xfae94007") => return None,
+            Err(err) => panic!("open VmCpu: {err}"),
+        };
+        vm.mem_map(TEST_CODE, 0x4000, RwxPerms::ALL)
+            .expect("map code");
+        vm.mem_map(TEST_STACK, 0x4000, RwxPerms::READ_WRITE)
+            .expect("map stack");
+        Some(vm)
+    }
+
+    /// `mov eax, imm32; ret`: the stub under test. Its immediate is at
+    /// `stub + 1`, which is what a patch overwrites.
+    fn stub_code(imm: u32) -> Vec<u8> {
+        let mut code = vec![0xb8];
+        code.extend_from_slice(&imm.to_le_bytes());
+        code.push(0xc3);
+        code
+    }
+
+    /// `mov dword ptr [rip + disp32], imm32; call stub; ret`: the guest code
+    /// that patches `stub`'s immediate and then runs it.
+    fn patcher_code(at: u64, stub: u64, imm: u32) -> Vec<u8> {
+        /// `i32` displacement from the end of the instruction at `next`.
+        fn rel32(next: u64, to: u64) -> [u8; 4] {
+            let delta = i64::try_from(to).expect("address") - i64::try_from(next).expect("address");
+            i32::try_from(delta)
+                .expect("displacement fits")
+                .to_le_bytes()
+        }
+        // `mov dword ptr [rip+disp32], imm32` is 10 bytes, `call rel32` 5.
+        let mut code = vec![0xc7, 0x05];
+        code.extend_from_slice(&rel32(at + 10, stub + 1));
+        code.extend_from_slice(&imm.to_le_bytes());
+        code.push(0xe8);
+        code.extend_from_slice(&rel32(at + 15, stub));
+        code.push(0xc3);
+        code
+    }
+
+    /// Run `entry` on the VM backend until the sentinel `ret`, and return what
+    /// it left in `rax`.
+    ///
+    /// The VM alone: iced re-reads the guest's bytes for every instruction, so
+    /// it has no translation to go stale and could only ever agree.
+    fn run_guest(vm: &mut VmCpu, entry: u64) -> u64 {
+        let rsp = TEST_STACK + 0x3000;
+        let mut ctx = ThreadContext::new();
+        ctx.gpr[4] = rsp;
+        ctx.rip = entry;
+        vm.mem_write(rsp, &TEST_SENTINEL.to_le_bytes())
+            .expect("write return sentinel");
+        vm.restore_thread_context(&ctx);
+        let out = vm
+            .run_until_stop(
+                entry,
+                TEST_SENTINEL,
+                0,
+                0,
+                TEST_SENTINEL,
+                TEST_SENTINEL + 0x1000,
+            )
+            .expect("vm run");
+        assert!(
+            !out.invalid_memory.hit,
+            "run from {entry:#x} faulted at {:#x}",
+            out.invalid_memory.address
+        );
+        vm.read_rax().expect("rax")
+    }
+
+    /// Self-modifying code on an `RWX` page, with no `VirtualProtect` and no
+    /// `FlushInstructionCache` — V8 patching an inline cache.
+    ///
+    /// The page is read-only in stage 1 *because* it holds translated code, so
+    /// the store faults, the engine drops the page and re-enters the store
+    /// translated, and the next execution of it translates the new bytes.
+    #[test]
+    fn vm_sees_a_store_to_translated_code_on_an_rwx_page() {
+        let Some(mut vm) = smc_setup() else { return };
+        let stub = TEST_CODE;
+        let patcher = TEST_CODE + 0x2000;
+        assert_ne!(stub & !0xfff, patcher & !0xfff, "different pages");
+        vm.mem_write(stub, &stub_code(1)).expect("write stub");
+        vm.mem_write(patcher, &patcher_code(patcher, stub, 2))
+            .expect("write patcher");
+
+        assert_eq!(run_guest(&mut vm, stub), 1, "the stub before the patch");
+        // The patcher's `call` was compiled as a direct branch into the stub —
+        // so the drop has to evict, which is exactly the case a resumed unit
+        // would run stale code from.
+        assert_eq!(run_guest(&mut vm, patcher), 2, "the stub after the patch");
+        assert!(vm.faults >= 1, "the store never faulted into stage 1");
+    }
+
+    /// `RX -> RWX -> RX` through `VirtualProtect`, patched while writable and
+    /// executed after, with no `FlushInstructionCache`.
+    ///
+    /// The write is the host's here (`mem_write`, the path a Win32 API call
+    /// writing into guest memory takes) because it never faults, so the only
+    /// thing that can notice is the old protection being writable when the
+    /// guest protects the page back to `RX`.
+    #[test]
+    fn vm_sees_a_patch_written_while_the_page_was_writable() {
+        let Some(mut vm) = smc_setup() else { return };
+        let stub = TEST_CODE;
+        vm.mem_write(stub, &stub_code(1)).expect("write stub");
+        vm.virtual_protect(stub, 0x4000, RX_PROTECT).expect("rx");
+
+        assert_eq!(run_guest(&mut vm, stub), 1, "the stub before the patch");
+        assert!(
+            vm.map.word_of(stub).is_some(),
+            "the stub should be translated before the patch"
+        );
+
+        vm.virtual_protect(stub, 0x4000, RWX_PROTECT).expect("rwx");
+        vm.mem_write(stub + 1, &2_u32.to_le_bytes())
+            .expect("patch the immediate");
+        vm.virtual_protect(stub, 0x4000, RX_PROTECT)
+            .expect("rx again");
+        assert!(
+            vm.map.word_of(stub).is_none(),
+            "protecting a writable range back to RX must drop its translations"
+        );
+
+        assert_eq!(
+            run_guest(&mut vm, stub),
+            2,
+            "the stub after RX -> RWX -> RX"
+        );
+    }
+
+    /// A publish must not swallow a peer's event it has not applied.
+    ///
+    /// [`VmCpu::publish_invalidation`] records the generation it has seen so its
+    /// own event does not come back to it. Recording `code_generation()` instead
+    /// moves past every event *between* its own drop and that load, and a peer's
+    /// drop that lands there is applied by nobody: the translation it named
+    /// stays live with nothing left to ask for it again, which is the one way a
+    /// stale unit can outlive the write that made it stale.
+    #[test]
+    fn a_publish_keeps_a_peer_event_it_has_not_applied() {
+        let Some(mut vm) = smc_setup() else { return };
+        let stub = TEST_CODE;
+        vm.mem_write(stub, &stub_code(1)).expect("write stub");
+        assert_eq!(run_guest(&mut vm, stub), 1, "the stub runs");
+        assert!(vm.map.word_of(stub).is_some(), "the stub is translated");
+
+        // A peer thread drops the stub's page. This engine has not caught up.
+        let page = stub & !(crate::mem::PAGE_SIZE - 1);
+        vm.vm
+            .publish_code_drop(CodeDrop::Ranges(vec![(page, page + crate::mem::PAGE_SIZE)]));
+
+        // This engine publishes a drop of its own, of an unrelated page.
+        vm.drop_range(TEST_CODE + 0x2000, crate::mem::PAGE_SIZE);
+
+        vm.catch_up().expect("catch up");
+        assert!(
+            vm.map.word_of(stub).is_none(),
+            "the peer's drop must still be applied after publishing our own"
+        );
+    }
+
+    /// Code and data on one 4 KiB page: the patcher shares its page with the
+    /// stub it patches, so the store's fault drops the translation of the block
+    /// that is running.
+    ///
+    /// This is the case a resumed unit would corrupt: the ARM64 store trapped
+    /// before it retired, and the code cache words are left alone
+    /// ([`VmCpu::drop_range`]), so the store could be re-run in place — but the
+    /// unit still holds the direct branches it compiled into what the store
+    /// invalidated, so it is abandoned instead (see the `Staged::Store` arm in
+    /// `run_until_stop`).
+    #[test]
+    fn vm_sees_a_store_to_code_on_the_page_it_is_running_from() {
+        let Some(mut vm) = smc_setup() else { return };
+        let stub = TEST_CODE;
+        let patcher = TEST_CODE + 0x100;
+        assert_eq!(stub & !0xfff, patcher & !0xfff, "same page");
+        vm.mem_write(stub, &stub_code(1)).expect("write stub");
+        vm.mem_write(patcher, &patcher_code(patcher, stub, 2))
+            .expect("write patcher");
+
+        assert_eq!(run_guest(&mut vm, stub), 1, "the stub before the patch");
+        assert_eq!(
+            run_guest(&mut vm, patcher),
+            2,
+            "the stub after the patch, from the page it shares with it"
+        );
+        assert!(vm.faults >= 1, "the store never faulted into stage 1");
+    }
+
+    /// Each store form a real guest patched translated code with — the
+    /// encodings its interpreter-fallback warnings named — writes a stub on
+    /// another page and runs natively: the fault drops the stub's page and the
+    /// store re-enters translated, with no interpreter step. The `vmovdqu`
+    /// straddles the page before the stub's, which holds no code, so only its
+    /// upper half lands on the protected page.
+    #[test]
+    fn vm_runs_a_store_to_translated_code_on_another_page_natively() {
+        let Some(mut vm) = smc_setup() else { return };
+        let data = TEST_STACK;
+        // `mov reg, imm64` for the REX.W `b8+r` form; `rex` picks the bank.
+        fn mov_imm64(rex: u8, reg: u8, value: u64) -> Vec<u8> {
+            let mut code = vec![rex, 0xb8 + reg];
+            code.extend_from_slice(&value.to_le_bytes());
+            code
+        }
+        // The stub's bytes after the patch: `mov eax, 2; ret`, then `nop`s so
+        // an 8- or 32-byte store leaves a runnable stub behind it.
+        let mut patched = stub_code(2);
+        patched.resize(16, 0x90);
+        let wide = u64::from_le_bytes(patched[1..9].try_into().expect("8 bytes"));
+        let ymm_stub = TEST_CODE + 0x1000;
+        let mut ymm_image = vec![0xcc_u8; 16];
+        ymm_image.extend_from_slice(&patched);
+        vm.mem_write(data, &ymm_image).expect("write ymm source");
+        // (name, stub, setup + store). Every store writes `stub + 1` onwards,
+        // except the `vmovdqu`, which writes `stub - 16 .. stub + 16`.
+        let cases: [(&str, u64, Vec<u8>); 4] = [
+            ("mov [rsi], r15", TEST_CODE + 0x1100, {
+                let mut code = mov_imm64(0x48, 6, TEST_CODE + 0x1101);
+                code.extend(mov_imm64(0x49, 7, wide));
+                code.extend([0x4c, 0x89, 0x3e]);
+                code
+            }),
+            ("mov byte [r11], imm8", TEST_CODE + 0x1200, {
+                let mut code = mov_imm64(0x49, 3, TEST_CODE + 0x1201);
+                code.extend([0x41, 0xc6, 0x03, 0x02]);
+                code
+            }),
+            ("mov dword [rax], imm32", TEST_CODE + 0x1300, {
+                let mut code = mov_imm64(0x48, 0, TEST_CODE + 0x1301);
+                code.extend([0xc7, 0x00, 0x02, 0x00, 0x00, 0x00]);
+                code
+            }),
+            ("vmovdqu [rcx+r9-0x40], ymm0", ymm_stub, {
+                let mut code = mov_imm64(0x48, 2, data);
+                code.extend([0xc5, 0xfe, 0x6f, 0x02]); // vmovdqu ymm0, [rdx]
+                code.extend(mov_imm64(0x48, 1, ymm_stub - 16 + 0x40));
+                code.extend([0x4d, 0x31, 0xc9]); // xor r9, r9
+                code.extend([0xc4, 0xa1, 0x7e, 0x7f, 0x44, 0x09, 0xc0]);
+                code
+            }),
+        ];
+        for (index, (name, stub, store)) in cases.into_iter().enumerate() {
+            let patcher = TEST_CODE + 0x2000 + 0x100 * index as u64;
+            assert_ne!(stub & !0xfff, patcher & !0xfff, "{name}: different pages");
+            let mut code = store;
+            let call_at = patcher + code.len() as u64;
+            let rel = i32::try_from(stub as i64 - (call_at as i64 + 5)).expect("rel32");
+            code.push(0xe8);
+            code.extend_from_slice(&rel.to_le_bytes());
+            code.push(0xc3);
+            vm.mem_write(stub, &stub_code(1)).expect("write stub");
+            vm.mem_write(patcher, &code).expect("write patcher");
+
+            assert_eq!(run_guest(&mut vm, stub), 1, "{name}: before the patch");
+            let faults = vm.faults;
+            assert_eq!(run_guest(&mut vm, patcher), 2, "{name}: after the patch");
+            assert!(vm.faults > faults, "{name}: the store never faulted");
+            assert_eq!(vm.steps, 0, "{name}: interpreter fallback");
+        }
+        let mut low = [0_u8; 16];
+        vm.mem_read(ymm_stub - 16, &mut low).expect("read low half");
+        assert_eq!(low, [0xcc; 16], "vmovdqu: the half below the code page");
     }
 }

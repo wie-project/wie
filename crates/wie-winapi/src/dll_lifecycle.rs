@@ -59,7 +59,7 @@ const PTHREAD_FINISH_OP: &str = "__wie_dll_pthread_finish";
 /// The request this wait raises ends a peer's quantum at the engine's next
 /// checkpoint — `wie_cpu::STOP_POLL_INSNS` instructions, milliseconds even on the
 /// debug dispatcher — so the bound only covers a thread that never reaches one
-/// (a native self-loop the JIT does not return from).
+/// (a native self-loop that makes no guest progress).
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Offsets from the frame base.
@@ -229,10 +229,8 @@ pub(crate) fn acquire_loader_lock(ctx: &mut HandlerContext<'_>) -> Result<()> {
 fn release_loader_lock(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> Result<()> {
     let loader_guard = loader_lock_va(engine, state)?;
     let tid = state.kernel.threads.current_tid();
-    if leave_critical_section_guest(engine, loader_guard, tid)?
-        && let Some(waiters) = state.kernel.sync.cs_waiters.get(&loader_guard)
-    {
-        waiters.notify_one();
+    if leave_critical_section_guest(engine, loader_guard, tid)? {
+        state.kernel.sync.cs_waiters.notify_one(loader_guard);
     }
     Ok(())
 }

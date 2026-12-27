@@ -4,8 +4,9 @@
 # Pipeline:
 #   1. Instrumented release build (-Cprofile-generate).
 #   2. Training runs, all headless:
-#        - criterion wie-cpu hot-path benches (deep, deterministic coverage of
-#          the emulator core: exec/dispatch/compile/mem);
+#        - the `wie-cpu` test binary (deterministic coverage of the emulator
+#          core: exec, dispatch, memory access, both CPU backends, no guest
+#          fixtures needed);
 #        - with --train real|both: real guest workloads via `wie trace`
 #          (PE load + winapi + CPU) and `wie run --screenshot` (full runtime
 #          loop incl. softmmu), skipped automatically when real_exes are
@@ -15,22 +16,26 @@
 #      ship the instrumented intermediate: its numbers include counter overhead.
 #
 # Usage:
-#   ./scripts/build-release-pgo.sh                  # bench training only (CI-safe)
+#   ./scripts/build-release-pgo.sh                  # core training only (CI-safe)
 #   ./scripts/build-release-pgo.sh --train both     # + real workload traces
 #
-# Missing-profile warnings for wie-cli-only functions are expected when
-# training ran benches only; those functions keep default optimization
-# decisions. The perf-critical core (wie-cpu) is always covered.
+# The `wie-cpu` tests replaced the criterion bench this script used to train
+# on, which went with the block JIT. `--train real` and `--train both` are the
+# same run: both add the real-guest traces to the core training.
+#
+# Missing-profile warnings for wie-cli-only functions are expected with the
+# core training alone; those functions keep default optimization decisions. The
+# perf-critical core (`wie-cpu`) is always covered.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-MODE="benches"
+MODE="core"
 if [[ "${1:-}" == "--train" ]]; then
-    MODE="${2:?--train benches|real|both}"
+    MODE="${2:?--train real|both}"
 fi
-case "$MODE" in benches|real|both) ;; *) echo "unknown --train mode: $MODE" >&2; exit 2 ;; esac
+case "$MODE" in core|real|both) ;; *) echo "unknown --train mode: $MODE" >&2; exit 2 ;; esac
 
 PROF_DIR="target/pgo-release-data"
 PROFDATA="$PROF_DIR/merged.profdata"
@@ -53,13 +58,14 @@ cargo build -p wie-cli --release
 
 echo
 echo "== [2/4] training runs =="
-# Benches: small sample counts — this is profile collection, not measurement.
-cargo bench -p wie-cpu --bench jit_hot_paths -- \
-    --sample-size 10 --warm-up-time 1 --measurement-time 1 \
-    >"$PROF_DIR/train-benches.log" 2>&1 || true
-echo "  ok: criterion hot-path benches"
+# The `wie-cpu` tests stand in for the criterion bench that used to train this
+# profile: they drive the instruction paths directly and need no guest fixtures,
+# so the core mode stays CI-safe.
+cargo test -p wie-cpu --release --lib --no-fail-fast \
+    >"$PROF_DIR/train-tests.log" 2>&1 || true
+echo "  ok: wie-cpu test binary"
 
-if [[ "$MODE" != "benches" ]]; then
+if [[ "$MODE" != "core" ]]; then
     train_trace() {
         local exe="$1"
         if [[ -f "$exe" ]]; then

@@ -131,16 +131,74 @@ fn lowercase_ascii(s: &str) -> String {
     out
 }
 
-/// Resolved stop target after bit-decode (no HashMap).
+/// One resolved API name.
 ///
-/// `library` and `name` use [`Cow<'static, str>`] so the Export/Alias path can
-/// borrow the static string slices returned by [`winapi_id_export`] — zero
-/// allocation on the hot path, no ref-counting.  The Unresolved/COM paths that
-/// need owned strings allocate only once, at resolution time.
+/// Two shapes cover every stop: the Export/Alias/COM paths borrow the `'static`
+/// string slices [`winapi_id_export`] and the COM name tables hand out (a copy,
+/// no ref-counting), and the Unresolved (soft-table) path shares the entry's
+/// `Arc<str>`. The soft path used to build two fresh `String`s per stop
+/// (`Cow::Owned(entry.library.to_string())`); soft entries are what every
+/// string-dispatched library produces (`Virtual*`, `Tls*`, shlwapi, ws2_32, …),
+/// so that allocation sat on a hot path the table already had the bytes for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApiName {
+    /// Borrowed `'static` slice (dense export, COM method table).
+    Static(&'static str),
+    /// Shared soft-table name — cloning is a refcount bump.
+    Shared(Arc<str>),
+}
+
+impl ApiName {
+    /// The name as a `&str`, for dispatch, journaling and trace formatting.
+    #[must_use]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Static(name) => name,
+            Self::Shared(name) => name,
+        }
+    }
+}
+
+impl std::ops::Deref for ApiName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for ApiName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<ApiName> for Arc<str> {
+    fn from(name: ApiName) -> Self {
+        match name {
+            ApiName::Static(static_name) => Arc::from(static_name),
+            ApiName::Shared(shared) => shared,
+        }
+    }
+}
+
+/// A `Cow<'static, str>` name into an [`ApiName`].
+///
+/// Keeps the borrowed case (every modelled COM method) allocation-free; the
+/// owned case — only the extended-COM tier formats a name per stop — costs what
+/// it did before.
+fn api_name(name: Cow<'static, str>) -> ApiName {
+    match name {
+        Cow::Borrowed(borrowed) => ApiName::Static(borrowed),
+        Cow::Owned(owned) => ApiName::Shared(Arc::from(owned)),
+    }
+}
+
+/// Resolved stop target after bit-decode (no HashMap).
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedFakeApi {
-    pub library: Cow<'static, str>,
-    pub name: Cow<'static, str>,
+    pub library: ApiName,
+    pub name: ApiName,
     pub winapi_id: Option<WinApiId>,
     pub traits: WinApiTraits,
 }
@@ -219,17 +277,19 @@ pub(crate) fn resolve_fake_api_at(address: u64, soft: &SoftApiTable) -> Option<R
         FakeVa::Export(id) | FakeVa::Alias(id) => {
             let (lib, name) = winapi_id_export(id).unwrap_or(("unknown.dll", "unknown"));
             Some(ResolvedFakeApi {
-                library: Cow::Borrowed(lib),
-                name: Cow::Borrowed(name),
+                library: ApiName::Static(lib),
+                name: ApiName::Static(name),
                 winapi_id: Some(id),
                 traits: id.traits(),
             })
         }
         FakeVa::Unresolved(index) => {
+            // The entry is handed out cloneable so the soft-table read guard can
+            // drop; the two names travel as refcount bumps, not copies.
             let entry = soft.get(index)?;
             Some(ResolvedFakeApi {
-                library: Cow::Owned(entry.library.to_string()),
-                name: Cow::Owned(entry.name.to_string()),
+                library: ApiName::Shared(entry.library),
+                name: ApiName::Shared(entry.name),
                 winapi_id: entry.winapi_id,
                 traits: entry.traits,
             })
@@ -251,8 +311,8 @@ fn resolve_com(iface: ComIface, method: ComMethod) -> Option<ResolvedFakeApi> {
     let winapi_id = resolve_winapi_id(library, name.as_ref());
     let traits = winapi_id.map(WinApiId::traits).unwrap_or_default();
     Some(ResolvedFakeApi {
-        library: Cow::Borrowed(library),
-        name,
+        library: ApiName::Static(library),
+        name: api_name(name),
         winapi_id,
         traits,
     })
@@ -273,8 +333,8 @@ fn resolve_ext_com(address: u64) -> Option<ResolvedFakeApi> {
     let winapi_id = resolve_winapi_id(library, name.as_ref());
     let traits = winapi_id.map(WinApiId::traits).unwrap_or_default();
     Some(ResolvedFakeApi {
-        library: Cow::Borrowed(library),
-        name,
+        library: ApiName::Static(library),
+        name: api_name(name),
         winapi_id,
         traits,
     })
@@ -338,7 +398,7 @@ mod tests {
             let resolved = resolve_com(ComIface::DInput8(DInput8Iface::DirectInput8), method)
                 .expect("an IDirectInput8 stop must resolve");
             assert_eq!(
-                resolved.library.as_ref(),
+                resolved.library.as_str(),
                 "dinput8.dll",
                 "IDirectInput8 slot {slot} must resolve under dinput8.dll"
             );
@@ -355,7 +415,7 @@ mod tests {
             let resolved = resolve_com(ComIface::DInput8(DInput8Iface::DirectInputDevice8), method)
                 .expect("an IDirectInputDevice8 stop must resolve");
             assert_eq!(
-                resolved.library.as_ref(),
+                resolved.library.as_str(),
                 "dinput8.dll",
                 "IDirectInputDevice8 slot {slot} must resolve under dinput8.dll"
             );
@@ -454,8 +514,8 @@ mod tests {
         // proves the name carries the interface id.
         let va = encode_ext_com(EXT_COM_D3D11_BASE, 3);
         let resolved = resolve_fake_api_at(va, &soft).expect("an extended COM stop must resolve");
-        assert_eq!(resolved.library.as_ref(), "d3d11.dll");
-        assert_eq!(resolved.name.as_ref(), "ID3D11_0100::Slot003");
+        assert_eq!(resolved.library.as_str(), "d3d11.dll");
+        assert_eq!(resolved.name.as_str(), "ID3D11_0100::Slot003");
         assert_eq!(
             resolved.winapi_id, None,
             "Tier 5 methods have no dense WinApiId; they dispatch by (library, name)"
@@ -492,8 +552,8 @@ mod tests {
         let device = ComIface::from_byte(1);
         let resolved = resolve_com(device, ComMethod::decode(device, 57))
             .expect("a D3D9 COM stop still resolves");
-        assert_eq!(resolved.library.as_ref(), "D3D9.dll");
-        assert_eq!(resolved.name.as_ref(), "IDirect3DDevice9::SetRenderState");
+        assert_eq!(resolved.library.as_str(), "D3D9.dll");
+        assert_eq!(resolved.name.as_str(), "IDirect3DDevice9::SetRenderState");
 
         // …and the extended decoder leaves that same dense address alone.
         let ext = encode_ext_com(EXT_COM_D2D1_BASE, 6);

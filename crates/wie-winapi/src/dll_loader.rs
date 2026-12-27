@@ -862,69 +862,172 @@ pub struct DllLoadResult {
     /// Section map plan with final protects, as applied to the loaded image.
     ///
     /// Callers that patch IAT slots after [`load_dll`] returns (static
-    /// guest-DLL imports) must relax the slot pages, then re-apply these
-    /// protects to restore the READONLY sections.
+    /// guest-DLL imports) must relax the slot pages, then restore them from
+    /// this plan — see [`bind_guest_imports`], which restores only the span it
+    /// relaxed.
     pub map_plan: wie_pe::PeMapPlan,
+}
+
+/// Guest page size: the granule `VirtualProtect` works in.
+const PAGE_SIZE: u64 = 0x1000;
+
+/// Page-aligned `(first_page, last_page, protect)` entries a plan resolves to,
+/// in apply order: the headers first, then each section, so a section that
+/// overlaps the header pages wins.
+fn plan_protect_entries(plan: &wie_pe::PeMapPlan) -> Vec<(u64, u64, u32)> {
+    let headers = std::iter::once((
+        0,
+        u64::from(plan.header_size),
+        wie_pe::PeMapPlan::header_protect(),
+    ));
+    let sections = plan.sections.iter().map(|sec| {
+        (
+            u64::from(sec.va),
+            u64::from(sec.virtual_size),
+            sec.final_protect,
+        )
+    });
+    headers
+        .chain(sections)
+        .filter_map(|(rva, len, protect)| {
+            wie_pe::page_align_image_range(rva, len, plan.size_of_image)
+                .map(|(start, end)| (start / PAGE_SIZE, end / PAGE_SIZE, protect))
+        })
+        .collect()
+}
+
+/// The `(va, len, protect)` `VirtualProtect` runs a plan resolves to over the
+/// image-relative pages `[first_page, last_page)` of an image mapped at
+/// `image_base`.
+///
+/// Every page takes the protect of the last entry covering it — the headers'
+/// `PAGE_READONLY` or the section's characteristics-derived protect. A page no
+/// entry covers (a hole in the section layout, or the tail of `SizeOfImage`) is
+/// `PAGE_NOACCESS`, so `VirtualQuery` still sees image space there. Neighbouring
+/// pages that agree coalesce into one run.
+///
+/// Derived per page on purpose. The earlier shape protected the whole image
+/// `PAGE_NOACCESS` first and then re-protected the headers and sections, which
+/// reached this same end state by unmapping and remapping every valid page of
+/// the image — a redundant stage-1 flush per page in the VM backend.
+fn image_protect_runs(
+    plan: &wie_pe::PeMapPlan,
+    image_base: u64,
+    first_page: u64,
+    last_page: u64,
+) -> Vec<(u64, usize, u32)> {
+    let image_pages = plan.size_of_image.div_ceil(PAGE_SIZE);
+    let last = last_page.min(image_pages);
+    let first = first_page.min(last);
+    let Ok(page_count) = usize::try_from(last - first) else {
+        return Vec::new();
+    };
+    let mut protects = vec![wie_cpu::protect::PAGE_NOACCESS; page_count];
+    for (entry_first, entry_last, protect) in plan_protect_entries(plan) {
+        let lo = entry_first.max(first);
+        let hi = entry_last.min(last);
+        if hi <= lo {
+            continue;
+        }
+        let (Ok(lo), Ok(hi)) = (
+            usize::try_from(lo.saturating_sub(first)),
+            usize::try_from(hi.saturating_sub(first)),
+        ) else {
+            continue;
+        };
+        if let Some(pages) = protects.get_mut(lo..hi) {
+            pages.fill(protect);
+        }
+    }
+
+    let mut runs = Vec::new();
+    let mut page = 0;
+    while let Some(&protect) = protects.get(page) {
+        let mut end = page + 1;
+        while protects.get(end).is_some_and(|next| *next == protect) {
+            end += 1;
+        }
+        let Ok(pages) = u64::try_from(end - page) else {
+            break;
+        };
+        let Ok(len) = usize::try_from(pages * PAGE_SIZE) else {
+            break;
+        };
+        let Ok(offset) = u64::try_from(page) else {
+            break;
+        };
+        let va = image_base.saturating_add(first.saturating_add(offset).saturating_mul(PAGE_SIZE));
+        runs.push((va, len, protect));
+        page = end;
+    }
+    runs
+}
+
+/// Apply the plan's protects over the image-relative pages
+/// `[first_page, last_page)`.
+fn apply_image_protects(
+    engine: &mut dyn CpuEngine,
+    plan: &wie_pe::PeMapPlan,
+    image_base: u64,
+    first_page: u64,
+    last_page: u64,
+) -> Result<()> {
+    for (va, len, protect) in image_protect_runs(plan, image_base, first_page, last_page) {
+        engine
+            .virtual_protect(va, len, protect)
+            .with_context(|| format!("image protect {va:#x}+{len:#x} (protect {protect:#x})"))?;
+    }
+    Ok(())
 }
 
 /// Apply PE section-level page protections from a map plan at a given base.
 ///
 /// Shared by `wie-runtime::session` (main PE image) and this loader (guest
-/// DLLs): whole image → `PAGE_NOACCESS` (gap pages), headers → RO, each
-/// section → characteristics-derived protect. `image_base` is explicit
-/// because a DLL may load at an alternative base (the plan holds the
-/// preferred base).
+/// DLLs): headers → RO, each section → characteristics-derived protect, and only
+/// the gap pages → `PAGE_NOACCESS`. `image_base` is explicit because a DLL may
+/// load at an alternative base (the plan holds the preferred base).
 pub fn apply_pe_section_protects(
     engine: &mut dyn CpuEngine,
     plan: &wie_pe::PeMapPlan,
     image_base: u64,
 ) -> Result<()> {
-    let image_size = usize::try_from(plan.size_of_image).context("size_of_image")?;
-    if image_size == 0 {
+    if plan.size_of_image == 0 {
         return Ok(());
     }
+    let pages = plan.size_of_image.div_ceil(PAGE_SIZE);
+    apply_image_protects(engine, plan, image_base, 0, pages)
+}
 
-    // Gap pages: NOACCESS so VirtualQuery sees image space.
-    engine
-        .virtual_protect(image_base, image_size, wie_cpu::protect::PAGE_NOACCESS)
-        .context("image gap NOACCESS protect")?;
+/// Restore the plan's protects over the single span a caller relaxed.
+///
+/// The span is rounded outwards to page boundaries (the direction
+/// `VirtualProtect` itself rounds in) and clamped to the image, so a restore
+/// re-protects exactly the pages a load-time protect left in place instead of
+/// walking the whole image again.
+fn restore_image_span(
+    engine: &mut dyn CpuEngine,
+    plan: &wie_pe::PeMapPlan,
+    image_base: u64,
+    span: std::ops::Range<u64>,
+) -> Result<()> {
+    let (first, last) = span_page_range(plan, image_base, span);
+    apply_image_protects(engine, plan, image_base, first, last)
+}
 
-    // Headers: READONLY.
-    let header_len = u64::from(plan.header_size);
-    if let Some((start, end)) = wie_pe::page_align_image_range(0, header_len, plan.size_of_image) {
-        let len = usize::try_from(end.saturating_sub(start)).context("header range")?;
-        if len > 0 {
-            engine
-                .virtual_protect(
-                    image_base.saturating_add(start),
-                    len,
-                    wie_cpu::protect::PAGE_READONLY,
-                )
-                .context("image headers protect")?;
-        }
-    }
-
-    // Sections: per-characteristics protect.
-    for sec in &plan.sections {
-        let rva = u64::from(sec.va);
-        let vsize = u64::from(sec.virtual_size);
-        if vsize == 0 {
-            continue;
-        }
-        let Some((start, end)) = wie_pe::page_align_image_range(rva, vsize, plan.size_of_image)
-        else {
-            continue;
-        };
-        let len = usize::try_from(end.saturating_sub(start)).context("section range")?;
-        if len == 0 {
-            continue;
-        }
-        engine
-            .virtual_protect(image_base.saturating_add(start), len, sec.final_protect)
-            .with_context(|| format!("image section {} protect", sec.name))?;
-    }
-
-    Ok(())
+/// Image-relative page range a `VirtualProtect` of `span` covers.
+fn span_page_range(
+    plan: &wie_pe::PeMapPlan,
+    image_base: u64,
+    span: std::ops::Range<u64>,
+) -> (u64, u64) {
+    let image_pages = plan.size_of_image.div_ceil(PAGE_SIZE);
+    let first = span.start.saturating_sub(image_base) / PAGE_SIZE;
+    let last = span
+        .end
+        .saturating_sub(image_base)
+        .div_ceil(PAGE_SIZE)
+        .min(image_pages);
+    (first.min(last), last)
 }
 
 /// Map a guest PE file read-only.
@@ -1424,8 +1527,8 @@ pub(crate) fn bind_guest_imports(
         }
         Ok(())
     })();
-    let restored = apply_pe_section_protects(engine, &result.map_plan, result.image_base)
-        .context("failed to re-apply DLL section protects after nested static patching");
+    let restored = restore_image_span(engine, &result.map_plan, result.image_base, slots)
+        .context("failed to restore the relaxed nested IAT span after static patching");
     if let Err(patch_err) = patch_result {
         if let Err(restore_err) = restored {
             tracing::warn!(
@@ -1844,5 +1947,124 @@ mod export_name_tests {
         assert_eq!(ordinal_export_name("ORDINAL nope"), None);
         // Out of the u16 ordinal space.
         assert_eq!(ordinal_export_name("ORDINAL 70000"), None);
+    }
+}
+
+#[cfg(test)]
+mod protect_run_tests {
+    //! The protects a map plan resolves to. Valid image pages must take their
+    //! final section protect directly: the old shape protected the whole image
+    //! `PAGE_NOACCESS` first, which unmapped and remapped every mapped page to
+    //! reach the same end state.
+
+    use super::{PAGE_SIZE, image_protect_runs, span_page_range};
+    use wie_pe::{PeMapPlan, PeSectionMap, protect_from_section_characteristics};
+
+    const BASE: u64 = 0x1000_0000;
+    const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+    const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+    const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
+
+    fn section(name: &str, va: u32, virtual_size: u32, characteristics: u32) -> PeSectionMap {
+        PeSectionMap {
+            name: name.to_owned(),
+            va,
+            virtual_size,
+            pointer_to_raw_data: 0,
+            size_of_raw_data: 0,
+            characteristics,
+            final_protect: protect_from_section_characteristics(characteristics),
+        }
+    }
+
+    /// 0x400 of headers, `.text` at 0x1000, `.data` at 0x2000, and a hole from
+    /// 0x3000 to `SizeOfImage` — the tail shape every image has.
+    fn plan() -> PeMapPlan {
+        PeMapPlan {
+            image_base: BASE,
+            size_of_image: 0x5000,
+            header_size: 0x400,
+            sections: vec![
+                section(
+                    ".text",
+                    0x1000,
+                    0x800,
+                    IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+                ),
+                section(
+                    ".data",
+                    0x2000,
+                    0x200,
+                    IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn valid_pages_take_their_section_protect_and_only_gaps_are_noaccess() {
+        let runs = image_protect_runs(&plan(), BASE, 0, 5);
+        assert_eq!(
+            runs,
+            vec![
+                (BASE, 0x1000, PAGE_READONLY),
+                (BASE + 0x1000, 0x1000, PAGE_EXECUTE_READ),
+                (BASE + 0x2000, 0x1000, PAGE_READWRITE),
+                (BASE + 0x3000, 0x2000, PAGE_NOACCESS),
+            ]
+        );
+        // The regression this guards: no mapped page is ever part of a
+        // `PAGE_NOACCESS` run.
+        for (va, _len, protect) in &runs {
+            assert!(
+                *protect != PAGE_NOACCESS || *va >= BASE + 0x3000,
+                "a gap run covers a mapped section page at {va:#x}"
+            );
+        }
+    }
+
+    /// A restore is scoped to the pages it is given: the `.data` page alone is
+    /// one run, so patching an IAT slot there never re-protects the rest of the
+    /// image.
+    #[test]
+    fn a_page_range_restore_touches_only_that_range() {
+        assert_eq!(
+            image_protect_runs(&plan(), BASE, 2, 3),
+            vec![(
+                BASE + 0x2000,
+                usize::try_from(PAGE_SIZE).expect("fits"),
+                PAGE_READWRITE
+            )]
+        );
+        // Out-of-image pages clamp to `SizeOfImage` instead of protecting past it.
+        assert_eq!(
+            image_protect_runs(&plan(), BASE, 4, 99),
+            vec![(BASE + 0x4000, 0x1000, PAGE_NOACCESS)]
+        );
+        assert!(image_protect_runs(&plan(), BASE, 9, 99).is_empty());
+    }
+
+    /// The span a caller relaxed is page-rounded outwards, the way
+    /// `VirtualProtect` rounds it, so a restore covers every page the relax
+    /// touched.
+    #[test]
+    fn a_relaxed_span_rounds_out_to_whole_pages() {
+        // Two IAT slots straddling the 0x1000 boundary.
+        let span = BASE + 0xff8..BASE + 0x1008;
+        assert_eq!(span_page_range(&plan(), BASE, span), (0, 2));
+        // One slot inside a page stays one page.
+        assert_eq!(
+            span_page_range(&plan(), BASE, BASE + 0x2008..BASE + 0x2010),
+            (2, 3)
+        );
+        // A span past the image clamps to it.
+        assert_eq!(
+            span_page_range(&plan(), BASE, BASE + 0x4000..BASE + 0x9000),
+            (4, 5)
+        );
     }
 }

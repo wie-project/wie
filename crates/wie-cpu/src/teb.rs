@@ -18,10 +18,10 @@
 //!
 //! `CpuEngine` carries a per-engine GS base ([`CpuEngine::set_gs_base`] /
 //! [`CpuEngine::gs_base`]); both concrete backends honor it: the iced
-//! `exec::effective_address` and the JIT `jit::lower::gpr::effective_addr`
+//! `exec::effective_address` and the AArch64 translator's address calculation
 //! resolve GS-relative addresses against the engine's current base, and the
-//! JIT last-error trampolines (`jit::trampolines`) read `ctx.gs_base` at run
-//! time. The primary TEB keeps its fixed address (GS_BASE); worker TEBs are
+//! VM's last-error exit path reads it at run time. The primary TEB keeps its
+//! fixed address (GS_BASE); worker TEBs are
 //! bound at spawn and re-affirmed at every quantum activation:
 //!
 //! ```text
@@ -392,13 +392,19 @@ mod tests {
         assert_eq!(read_u64(teb.fls_slot_va(0).unwrap_or(0)), 0);
         // The TLS pointer decodes to the TEB's own slot array, never NULL: a
         // `__declspec(thread)` access is `[gs:[0x58] + index*8]`.
-        assert_eq!(read_u64(teb.tls_pointer_va()), teb.va() + TEB_TLS_SLOTS_OFFSET);
+        assert_eq!(
+            read_u64(teb.tls_pointer_va()),
+            teb.va() + TEB_TLS_SLOTS_OFFSET
+        );
         assert_eq!(teb.tls_slot_va(0), Some(teb.va() + TEB_TLS_SLOTS_OFFSET));
         assert!(
             teb.tls_slot_va(crate::guest_layout::TEB_TLS_SLOT_COUNT - 1)
                 .is_some()
         );
-        assert_eq!(teb.tls_slot_va(crate::guest_layout::TEB_TLS_SLOT_COUNT), None);
+        assert_eq!(
+            teb.tls_slot_va(crate::guest_layout::TEB_TLS_SLOT_COUNT),
+            None
+        );
         assert_eq!(read_u64(teb.tls_slot_va(0).unwrap_or(0)), 0);
 
         // Everything else is zero: the 0xFF poison is fully cleared. The

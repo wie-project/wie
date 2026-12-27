@@ -159,8 +159,8 @@ jobs:
       # here, right after the build that produces it. This runner cannot host an
       # HVF guest (GitHub's arm64 runners are themselves VMs, and Apple's
       # Virtualization.framework has no nested virtualization), which is why the
-      # tests below exercise the JIT: the entitlement check is what CI can still
-      # establish about the VM.
+      # tests below run on the `iced` interpreter: the entitlement check is what
+      # CI can still establish about the VM.
       - name: Release binary entitlement
         run: ./scripts/check.sh --only entitlement
 
@@ -174,8 +174,8 @@ jobs:
       # Deliberately NOT here (they belong on a schedule/nightly axis, see
       # docs/testing-model.md): `all` (the ~70-exe data-driven sweep, which
       # includes long_loop's fixed 40 s window), `--matrix` (repeats a category
-      # under WIE_JIT_MEM=slow/pin and the multi-minute WIE_CPU=iced leg), and
-      # the 40 s fixed-window GUI harnesses.
+      # under the multi-minute WIE_CPU=iced interpreter leg), and the 40 s
+      # fixed-window GUI harnesses.
       - name: Micro-suite
         run: |
           ./scripts/run-micro-suite.sh console_tests

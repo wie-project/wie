@@ -14,9 +14,8 @@ use wie_cpu::guest_layout::{
 
 use crate::guest_memory::{read_u64, write_u64};
 
-/// Size-class ladder + large threshold, shared with the JIT `malloc`/`free`
-/// helpers and the in-guest heap accelerator. Single home:
-/// [`wie_cpu::guest_layout`].
+/// Size-class ladder + large threshold, shared by every consumer of the guest
+/// heap layout. Single home: [`wie_cpu::guest_layout`].
 pub use wie_cpu::guest_layout::{HEAP_SIZE_CLASS_COUNT, LARGE_THRESHOLD, SIZE_CLASSES};
 
 /// One free large block awaiting reuse.
@@ -340,7 +339,8 @@ impl GuestHeap {
     /// (the `u64` length each allocator stores immediately before the payload).
     ///
     /// Shared fallback for `HeapReAlloc`, CRT `realloc`, and `HeapSize` — all
-    /// must size blocks the in-guest JIT helpers allocated (host table miss).
+    /// must size a block the host live table has no entry for, so the guest
+    /// header is the only source of truth.
     pub fn size_from_header(
         &self,
         engine: &mut dyn wie_cpu::CpuEngine,

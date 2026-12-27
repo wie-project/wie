@@ -175,9 +175,7 @@ pub fn handle_leave_critical_section(ctx: &mut HandlerContext<'_>) -> Result<Win
             leave_critical_section_guest(engine, cs, state.kernel.threads.current_tid())?;
         if unlocked {
             // Wake one host waiter (if any) parked on this CS.
-            if let Some(waiters) = state.kernel.sync.cs_waiters.get(&cs) {
-                waiters.notify_one();
-            }
+            state.kernel.sync.cs_waiters.notify_one(cs);
         }
     }
 
@@ -337,20 +335,6 @@ pub(crate) fn read_guest_u32_cs(engine: &mut dyn wie_cpu::CpuEngine, va: u64) ->
 // wait queue of that address exactly as a contended critical section does, then
 // re-enters this handler to retry.
 
-/// Owner word of a guest `SRWLOCK`.
-fn srw_owner(engine: &mut dyn wie_cpu::CpuEngine, lock_va: u64) -> Result<u64> {
-    read_u64(engine, lock_va).context("failed to read SRWLOCK owner")
-}
-
-/// Low bit of the owner word: set while the lock is held *shared*.
-///
-/// One word carries both shapes because a guest may take either on the same
-/// lock: an exclusive owner is its TID (always even — WIE's TIDs start at
-/// `0x5678` and step by one, so an odd TID never occurs), and a shared hold is
-/// `1 | readers << 1`. A reader count of zero therefore cannot be mistaken for
-/// a TID and vice versa.
-const SRW_SHARED_BIT: u64 = 1;
-
 /// Handles `KERNEL32.dll!InitializeSRWLock` — put the lock in its unlocked
 /// state.
 ///
@@ -369,6 +353,12 @@ pub fn handle_initialize_srw_lock(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     ctx.finish(0)
 }
 
+/// The four helpers here are the handler-shaped front ends for the atomic
+/// primitives in [`crate::sync_obj`]: the word arithmetic (host `AtomicU64` CAS
+/// with a plain read/write fallback, own-lock tolerance, shared reader counting)
+/// lives there once, so the detached fast path `wie-runtime` calls and these
+/// handlers cannot drift apart in their encoding.
+///
 /// Take `lock_va` for `owner_id`, reporting whether it is now held by the
 /// caller.
 ///
@@ -381,44 +371,7 @@ fn srw_try_acquire(
     lock_va: u64,
     owner_id: u64,
 ) -> Result<bool> {
-    if lock_va == 0 {
-        return Ok(true);
-    }
-    // Fast path: an 8-byte-aligned host span makes this a real host atomic, so
-    // two guest threads on two host threads cannot both win the word.
-    if lock_va.is_multiple_of(8)
-        && let Some(host) = engine.host_span(lock_va, 8, true)
-    {
-        // SAFETY: host_span validated 8 writable bytes at an 8-byte-aligned
-        // guest address, and soft-translate preserves the offset, so the host
-        // pointer is aligned for AtomicU64. It stays valid while the engine is
-        // borrowed exclusively here (same contract as `interlocked_i64`).
-        #[expect(unsafe_code)]
-        let atom = unsafe { &*(host.cast::<std::sync::atomic::AtomicU64>()) };
-        let current = atom.load(std::sync::atomic::Ordering::Acquire);
-        if current == 0 {
-            if atom
-                .compare_exchange(
-                    0,
-                    owner_id,
-                    std::sync::atomic::Ordering::AcqRel,
-                    std::sync::atomic::Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-        return Ok(current == owner_id);
-    }
-
-    let current = srw_owner(engine, lock_va)?;
-    if current == 0 {
-        write_guest_u64(engine, lock_va, owner_id)?;
-        return Ok(true);
-    }
-    Ok(current == owner_id)
+    crate::sync_obj::srw_try_acquire_exclusive(engine, lock_va, owner_id)
 }
 
 /// Take `lock_va` *shared*: any number of readers hold it at once, and an
@@ -433,23 +386,7 @@ fn srw_try_acquire_shared(
     lock_va: u64,
     owner_id: u64,
 ) -> Result<bool> {
-    if lock_va == 0 {
-        return Ok(true);
-    }
-    let current = srw_owner(engine, lock_va)?;
-    if current & SRW_SHARED_BIT == 0 {
-        // Free, or an exclusive holder. Only the caller's own exclusive hold
-        // counts as acquired.
-        if current == 0 {
-            write_guest_u64(engine, lock_va, SRW_SHARED_BIT | (1_u64 << 1))?;
-            return Ok(true);
-        }
-        return Ok(current == owner_id);
-    }
-    let readers = current >> 1;
-    let next = readers.saturating_add(1);
-    write_guest_u64(engine, lock_va, SRW_SHARED_BIT | (next << 1))?;
-    Ok(true)
+    crate::sync_obj::srw_try_acquire_shared(engine, lock_va, owner_id)
 }
 
 /// Drop a shared hold; the word goes free when the last reader leaves.
@@ -460,26 +397,7 @@ fn srw_release_shared(
     lock_va: u64,
     owner_id: u64,
 ) -> Result<bool> {
-    if lock_va == 0 {
-        return Ok(false);
-    }
-    let current = srw_owner(engine, lock_va);
-    let Ok(current) = current else {
-        return Ok(false);
-    };
-    // An exclusive hold is not a shared hold: releasing shares from a thread
-    // that owns it exclusively is a guest bug, and silently unlocking would
-    // break the mutual exclusion.
-    if current & SRW_SHARED_BIT == 0 {
-        return Ok(current == owner_id);
-    }
-    let readers = current >> 1;
-    if readers <= 1 {
-        write_guest_u64(engine, lock_va, 0)?;
-        return Ok(true);
-    }
-    write_guest_u64(engine, lock_va, SRW_SHARED_BIT | ((readers - 1) << 1))?;
-    Ok(false)
+    crate::sync_obj::srw_release_shared(engine, lock_va, owner_id)
 }
 
 /// Release `lock_va` if `owner_id` holds it; `true` when the word went free.
@@ -488,14 +406,7 @@ fn srw_release_shared(
 /// clearing another thread's ownership — Windows calls that undefined, and
 /// silently unlocking would corrupt the mutual exclusion instead.
 fn srw_release(engine: &mut dyn wie_cpu::CpuEngine, lock_va: u64, owner_id: u64) -> Result<bool> {
-    if lock_va == 0 {
-        return Ok(false);
-    }
-    if srw_owner(engine, lock_va)? != owner_id {
-        return Ok(false);
-    }
-    write_guest_u64(engine, lock_va, 0)?;
-    Ok(true)
+    crate::sync_obj::srw_release_exclusive(engine, lock_va, owner_id)
 }
 
 /// Handles `KERNEL32.dll!AcquireSRWLockExclusive`.
@@ -547,9 +458,7 @@ pub fn handle_release_srw_lock_exclusive(
     if srw_release(engine, lock_va, owner_id)? {
         // Wake one acquirer parked on this address, the same queue a
         // contended critical section parks on (see `srw_try_acquire`).
-        if let Some(waiters) = state.kernel.sync.cs_waiters.get(&lock_va) {
-            waiters.notify_one();
-        }
+        state.kernel.sync.cs_waiters.notify_one(lock_va);
     }
     ctx.finish(0)
 }
@@ -598,10 +507,8 @@ pub fn handle_release_srw_lock_shared(ctx: &mut HandlerContext<'_>) -> Result<Wi
         .context("failed to read RCX for ReleaseSRWLockShared")?;
     let owner_id = u64::from(state.kernel.threads.current_tid());
 
-    if srw_release_shared(engine, lock_va, owner_id)?
-        && let Some(waiters) = state.kernel.sync.cs_waiters.get(&lock_va)
-    {
-        waiters.notify_one();
+    if srw_release_shared(engine, lock_va, owner_id)? {
+        state.kernel.sync.cs_waiters.notify_one(lock_va);
     }
     ctx.finish(0)
 }
@@ -762,9 +669,7 @@ pub fn handle_sleep_condition_variable_cs(
                 break;
             }
         }
-        if let Some(waiters) = state.kernel.sync.cs_waiters.get(&cs) {
-            waiters.notify_one();
-        }
+        state.kernel.sync.cs_waiters.notify_one(cs);
     }
 
     let observed_gen = state.kernel.sync.cv_queue(variable_va).enter();
@@ -831,8 +736,8 @@ pub fn handle_sleep_condition_variable_srw(
         } else {
             srw_release(engine, srw_lock, owner_id)?
         };
-        if released && let Some(waiters) = state.kernel.sync.cs_waiters.get(&srw_lock) {
-            waiters.notify_one();
+        if released {
+            state.kernel.sync.cs_waiters.notify_one(srw_lock);
         }
     }
 

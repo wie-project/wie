@@ -35,7 +35,7 @@ pub trait GuestMemBackend {
     /// Read into `bytes` from guest `address`.
     fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), CpuError>;
 
-    /// Host pointer to a mapped page's data (JIT TLB). `page_key = va >> PAGE_SHIFT`.
+    /// Host pointer to a mapped page's data. `page_key = va >> PAGE_SHIFT`.
     fn page_data_ptr(&self, page_key: u64) -> Option<*mut u8>;
 
     /// Fast page-table walk. Default delegates to [`page_data_ptr`].

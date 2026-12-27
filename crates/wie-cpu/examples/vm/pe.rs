@@ -390,7 +390,7 @@ fn retry_after_flush(
             .map_err(|_| "guest memory lock poisoned".to_string())?;
         mirror.fault_in(vm, &guest, far, true)?
     };
-    if !allowed {
+    if matches!(allowed, wie_cpu::vm::mirror::Fault::Refused) {
         return Err(format!("fault_in refused the store to {far:#x}"));
     }
     vm.retry_fault()?;
@@ -606,5 +606,6 @@ fn describe(exit: &Exit) -> String {
             format!("unexpected fault: esr {syndrome:#x} elr {pc:#x} far {far:#x}")
         }
         Exit::Slice => "unexpected slice".into(),
+        Exit::Kicked => "unexpected kick".into(),
     }
 }

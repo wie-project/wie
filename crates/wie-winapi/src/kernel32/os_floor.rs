@@ -51,7 +51,7 @@
 //! slot is free).
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -110,6 +110,120 @@ struct CompletionPacket {
     bytes: u32,
     key: u64,
     overlapped: u64,
+}
+
+/// One completion port: its packet queue and the wake parked dequeue calls wait
+/// on.
+///
+/// The two are inseparable — a packet is only useful to a thread that is parked
+/// on *this* port's generation — so they live in one record instead of a queue
+/// table plus a wake table keyed by the same handle.
+#[derive(Debug, Default)]
+struct IocpPort {
+    packets: VecDeque<CompletionPacket>,
+    wake: Arc<IocpWake>,
+}
+
+/// Wake generation for one I/O completion port.
+///
+/// Lost-wakeup safe by construction: a `GetQueuedCompletionStatus` handler
+/// samples [`Self::generation`] **while still holding the WinAPI lock**, then
+/// parks outside it, so a `PostQueuedCompletionStatus` that lands in between
+/// bumps the generation and the park's first check sees the difference. The
+/// generation, not the queue, is the signal: the packet itself is re-read from
+/// the shared table after the wake, and a wake that arrives before every waiter
+/// has parked still wakes all of them.
+#[derive(Debug, Default)]
+pub struct IocpWake {
+    generation: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl IocpWake {
+    /// Current generation — sample it before dropping the WinAPI lock.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        *self.generation.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Announce a packet: bump the generation and wake every parked dequeue.
+    ///
+    /// `notify_all`, not `notify_one`: one posted packet may be taken by any
+    /// parked thread, and the ones that wake to an empty queue must re-park
+    /// rather than wait for a generation that has already moved on.
+    pub fn post(&self) {
+        let mut current = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        *current = current.wrapping_add(1);
+        drop(current);
+        self.cv.notify_all();
+    }
+
+    /// Block outside the WinAPI lock until a packet is posted, `timeout_ms`
+    /// elapses, or `poll_dying()` returns `true`.
+    ///
+    /// Same shape as [`crate::sync_obj::CvWaitQueue::wait`]: an `INFINITE` park
+    /// is sliced into 50 ms naps so a dying process and the runtime's spawn
+    /// drain are observed without the caller holding any process lock, and the
+    /// generation is re-checked under the mutex before every sleep so no wakeup
+    /// can be lost between the check and the park.
+    ///
+    /// Returns `true` if woken by a post, `false` on timeout or teardown.
+    pub fn wait(
+        &self,
+        observed_gen: u64,
+        timeout_ms: u32,
+        mut poll_dying: impl FnMut() -> bool,
+    ) -> bool {
+        let deadline = (timeout_ms != crate::INFINITE)
+            .then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
+        let mut current = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if *current != observed_gen {
+                return true;
+            }
+            // Drop the inner mutex before calling `poll_dying` (which may lock
+            // the WinAPI mutex) to keep lock ordering strictly one-way.
+            drop(current);
+            if poll_dying() {
+                return false;
+            }
+            let slice = match deadline {
+                Some(end) => {
+                    let now = Instant::now();
+                    if now >= end {
+                        return false;
+                    }
+                    (end - now).min(Duration::from_millis(50))
+                }
+                None => Duration::from_millis(50),
+            };
+            current = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+            if *current != observed_gen {
+                return true;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(current, slice)
+                .unwrap_or_else(|e| e.into_inner());
+            current = next;
+        }
+    }
+}
+
+/// A `GetQueuedCompletionStatus(Ex)` call parked on an empty port.
+///
+/// Keyed by guest TID because the handler re-enters on the same thread with its
+/// original arguments: the port, the output pointers and the timeout all arrive
+/// again, so only what the *park* learned has to be carried — whether it ended
+/// in a timeout, and how many entries the `Ex` form may take.
+#[derive(Debug, Clone, Copy)]
+struct PendingIocpPark {
+    /// Entries the caller can accept: `1` for the singular form, `ulCount` for
+    /// the `Ex` form.
+    max_entries: usize,
+    /// The park ended on its deadline, so an empty queue is `WAIT_TIMEOUT`
+    /// rather than another park.
+    timed_out: bool,
 }
 
 #[derive(Debug, Default)]
@@ -650,7 +764,9 @@ fn arm_deadline(timeout_ms: u32) -> Option<Instant> {
 /// Process-wide host state for IOCPs, named pipes, threadpool objects, and job objects.
 #[derive(Debug)]
 pub struct OsFloorState {
-    iocps: HashMap<u64, VecDeque<CompletionPacket>>,
+    iocps: HashMap<u64, IocpPort>,
+    /// Per-thread progress of a parked `GetQueuedCompletionStatus(Ex)`.
+    pending_iocp_park: HashMap<u32, PendingIocpPark>,
     /// Pipe instance id → instance.
     pipes: HashMap<u64, PipeInstance>,
     /// Normalized name → instance ids, in creation order.
@@ -674,6 +790,7 @@ impl Default for OsFloorState {
     fn default() -> Self {
         Self {
             iocps: HashMap::new(),
+            pending_iocp_park: HashMap::new(),
             pipes: HashMap::new(),
             pipes_by_name: HashMap::new(),
             pipe_handles: HashMap::new(),
@@ -726,6 +843,86 @@ impl OsFloorState {
         tp_lock(&self.threadpool).complete(tid);
     }
 
+    /// `CreateIoCompletionPort`'s "new port" half: an empty queue plus its wake.
+    fn alloc_iocp(&mut self) -> u64 {
+        let handle = self.alloc_handle();
+        let _previous = self.iocps.insert(
+            handle,
+            IocpPort {
+                packets: VecDeque::new(),
+                wake: Arc::new(IocpWake::default()),
+            },
+        );
+        handle
+    }
+
+    /// Queue one packet on `port` and wake every parked dequeue.
+    ///
+    /// `false` when `port` is not a completion port. The wake fires *after* the
+    /// queue is written and while the WinAPI lock is still held: a parked
+    /// thread cannot dequeue before this handler returns, so the generation it
+    /// sampled in its own handler is strictly older than the packet.
+    fn post_packet(&mut self, port: u64, packet: CompletionPacket) -> bool {
+        let Some(state) = self.iocps.get_mut(&port) else {
+            return false;
+        };
+        state.packets.push_back(packet);
+        state.wake.post();
+        true
+    }
+
+    /// The wake parked `GetQueuedCompletionStatus` callers watch for `port`.
+    fn iocp_wake(&mut self, port: u64) -> Option<Arc<IocpWake>> {
+        self.iocps.get(&port).map(|state| Arc::clone(&state.wake))
+    }
+
+    /// Take up to `max_entries` packets from `port`, oldest first.
+    ///
+    /// `None` when `port` is not a completion port; `Some(vec![])` when it is
+    /// and the queue was empty.
+    fn pop_packets(&mut self, port: u64, max_entries: usize) -> Option<Vec<CompletionPacket>> {
+        let state = self.iocps.get_mut(&port)?;
+        let mut popped = Vec::new();
+        for _ in 0..max_entries {
+            let Some(packet) = state.packets.pop_front() else {
+                break;
+            };
+            popped.push(packet);
+        }
+        Some(popped)
+    }
+
+    /// Record that `tid` is about to park in `GetQueuedCompletionStatus(Ex)`.
+    fn park_iocp(&mut self, tid: u32, park: PendingIocpPark) {
+        let _previous = self.pending_iocp_park.insert(tid, park);
+    }
+
+    /// The pending park of `tid`, if its `GetQueuedCompletionStatus(Ex)` is in
+    /// flight.
+    fn take_iocp_park(&mut self, tid: u32) -> Option<PendingIocpPark> {
+        self.pending_iocp_park.remove(&tid)
+    }
+
+    /// Record whether the park for `tid` was woken by a post or ended on its
+    /// deadline. Kept (not taken) so the re-entry reads it: the handler is the
+    /// one that removes the entry, once it has answered.
+    fn finish_iocp_park(&mut self, tid: u32, woken: bool) {
+        if let Some(park) = self.pending_iocp_park.get_mut(&tid) {
+            park.timed_out = !woken;
+        }
+    }
+
+    /// Wake every parked `GetQueuedCompletionStatus` (process teardown).
+    ///
+    /// The woken threads find either a packet or a dying process and stop; the
+    /// alternative is leaving one host thread per port parked on a session that
+    /// is going away.
+    fn wake_all_iocp_waiters(&mut self) {
+        for state in self.iocps.values() {
+            state.wake.post();
+        }
+    }
+
     fn pipe_handle(&self, handle: u64) -> Option<PipeHandleRecord> {
         self.pipe_handles.get(&handle).copied()
     }
@@ -775,8 +972,7 @@ pub(crate) fn handle_create_io_completion_port(
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
     }
-    let handle = os.alloc_handle();
-    os.iocps.insert(handle, VecDeque::new());
+    let handle = os.alloc_iocp();
     ctx.finish(handle)
 }
 
@@ -789,16 +985,82 @@ pub(crate) fn handle_post_queued_completion_status(
     let bytes = low_u32(ctx.engine.read_rdx()?, "PostQueuedCompletionStatus bytes")?;
     let key = ctx.engine.read_r8()?;
     let overlapped = ctx.engine.read_r9()?;
-    let Some(queue) = ctx.state.os_floor().iocps.get_mut(&port) else {
+    if !ctx.state.os_floor().post_packet(
+        port,
+        CompletionPacket {
+            bytes,
+            key,
+            overlapped,
+        },
+    ) {
         ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
-    };
-    queue.push_back(CompletionPacket {
-        bytes,
-        key,
-        overlapped,
-    });
+    }
     ctx.finish(1)
+}
+
+/// What one `GetQueuedCompletionStatus(Ex)` dispatch does after looking at the
+/// port.
+enum IocpDequeue {
+    /// Packets to hand the guest: exactly one for the singular form, up to
+    /// `ulCount` for the `Ex` form. Never empty.
+    Packets(Vec<CompletionPacket>),
+    /// Nothing arrived and the caller may wait: park and resume this call.
+    Park(crate::WinApiControlSignal),
+    /// Nothing arrived and the call must answer `WAIT_TIMEOUT` now.
+    Timeout,
+}
+
+/// Decide what one `GetQueuedCompletionStatus(Ex)` dispatch does.
+///
+/// `None` means `port` is not a completion port (`ERROR_INVALID_HANDLE`).
+///
+/// The park is what makes these calls blocking. Returning "no packet" instead —
+/// which is what the handlers used to do — turned a guest server thread polling
+/// an idle port into a spin loop through the entire WinAPI dispatch path, a
+/// million dispatches a second for a `GetQueuedCompletionStatus(INFINITE)` that
+/// Windows would have parked on a kernel wait.
+fn iocp_dequeue(
+    state: &mut crate::WinApiState,
+    tid: u32,
+    port: u64,
+    timeout_ms: u32,
+    max_entries: usize,
+) -> Option<IocpDequeue> {
+    // A re-entry after a park: the park is spent either way, and the one thing
+    // it learned — whether its deadline passed with nothing posted — decides
+    // what an empty queue means now.
+    let pending = state.os_floor().take_iocp_park(tid);
+    let max_entries = pending.map_or(max_entries, |park| park.max_entries);
+    let packets = state.os_floor().pop_packets(port, max_entries)?;
+    if !packets.is_empty() {
+        return Some(IocpDequeue::Packets(packets));
+    }
+    // A zero timeout never parks (`GetQueuedCompletionStatus(…, 0)` is the
+    // documented poll), and a park that already timed out must not be repeated:
+    // the guest's deadline has passed, so the answer is `WAIT_TIMEOUT`.
+    if timeout_ms == 0 || pending.is_some_and(|park| park.timed_out) {
+        return Some(IocpDequeue::Timeout);
+    }
+    // Sample the generation while the caller still holds the WinAPI lock: a
+    // `PostQueuedCompletionStatus` that lands after this point bumps it, and the
+    // first check inside the park sees the change instead of sleeping through a
+    // packet that is already queued.
+    let observed_gen = state.os_floor().iocp_wake(port)?.generation();
+    state.os_floor().park_iocp(
+        tid,
+        PendingIocpPark {
+            max_entries,
+            timed_out: false,
+        },
+    );
+    Some(IocpDequeue::Park(crate::WinApiControlSignal::HostPark {
+        reason: crate::HostParkReason::IocpWait {
+            port,
+            observed_gen,
+            timeout_ms,
+        },
+    }))
 }
 
 /// `BOOL GetQueuedCompletionStatus(HANDLE CompletionPort, LPDWORD lpNumberOfBytesTransferred,
@@ -810,18 +1072,28 @@ pub(crate) fn handle_get_queued_completion_status(
     let bytes_out = ctx.engine.read_rdx()?;
     let key_out = ctx.engine.read_r8()?;
     let ovl_out = ctx.engine.read_r9()?;
-    let _timeout_ms = arg(&mut *ctx.engine, 4)?;
-    let packet = {
-        let Some(queue) = ctx.state.os_floor().iocps.get_mut(&port) else {
-            ctx.state.set_last_error(ERROR_INVALID_HANDLE);
-            return ctx.finish(0);
-        };
-        queue.pop_front()
+    let timeout_ms = low_u32(
+        arg(&mut *ctx.engine, 4)?,
+        "GetQueuedCompletionStatus timeout",
+    )?;
+    let tid = ctx.state.kernel.threads.current_tid();
+    let Some(outcome) = iocp_dequeue(ctx.state, tid, port, timeout_ms, 1) else {
+        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+        return ctx.finish(0);
     };
-    let Some(pkt) = packet else {
-        if ovl_out != 0 {
-            write_u64(&mut *ctx.engine, ovl_out, 0)?;
+    let packets = match outcome {
+        IocpDequeue::Park(signal) => return Err(signal.into()),
+        IocpDequeue::Timeout => {
+            if ovl_out != 0 {
+                write_u64(&mut *ctx.engine, ovl_out, 0)?;
+            }
+            ctx.state.set_last_error(WAIT_TIMEOUT);
+            return ctx.finish(0);
         }
+        IocpDequeue::Packets(packets) => packets,
+    };
+    // `Packets` is only built from a non-empty dequeue, with `max_entries == 1`.
+    let Some(pkt) = packets.into_iter().next() else {
         ctx.state.set_last_error(WAIT_TIMEOUT);
         return ctx.finish(0);
     };
@@ -850,24 +1122,25 @@ pub(crate) fn handle_get_queued_completion_status_ex(
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
     }
-    let mut popped = Vec::new();
-    {
-        let Some(queue) = ctx.state.os_floor().iocps.get_mut(&port) else {
-            ctx.state.set_last_error(ERROR_INVALID_HANDLE);
-            return ctx.finish(0);
-        };
-        for _ in 0..max_count {
-            let Some(pkt) = queue.pop_front() else {
-                break;
-            };
-            popped.push(pkt);
-        }
-    }
-    if popped.is_empty() {
-        write_u32(&mut *ctx.engine, removed_out, 0)?;
-        ctx.state.set_last_error(WAIT_TIMEOUT);
+    // `dwMilliseconds` is the fifth argument, i.e. the first stack slot.
+    let timeout_ms = low_u32(
+        arg(&mut *ctx.engine, 4)?,
+        "GetQueuedCompletionStatusEx timeout",
+    )?;
+    let tid = ctx.state.kernel.threads.current_tid();
+    let Some(outcome) = iocp_dequeue(ctx.state, tid, port, timeout_ms, max_count) else {
+        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
         return ctx.finish(0);
-    }
+    };
+    let popped = match outcome {
+        IocpDequeue::Park(signal) => return Err(signal.into()),
+        IocpDequeue::Timeout => {
+            write_u32(&mut *ctx.engine, removed_out, 0)?;
+            ctx.state.set_last_error(WAIT_TIMEOUT);
+            return ctx.finish(0);
+        }
+        IocpDequeue::Packets(popped) => popped,
+    };
     let engine = &mut *ctx.engine;
     for (idx, pkt) in popped.iter().enumerate() {
         // OVERLAPPED_ENTRY on x64 (32 bytes):
@@ -885,6 +1158,35 @@ pub(crate) fn handle_get_queued_completion_status_ex(
         u32::try_from(popped.len()).unwrap_or(0),
     )?;
     ctx.finish(1)
+}
+
+/// The wake a parked `GetQueuedCompletionStatus(Ex)` waits on, for `port`.
+///
+/// The runtime takes this `Arc` under the WinAPI lock, drops the lock, and then
+/// parks on the generation alone — a parked host thread holding `shared_winapi`
+/// would block the `PostQueuedCompletionStatus` that is supposed to wake it.
+#[must_use]
+pub fn resolve_iocp_wake(state: &mut crate::WinApiState, port: u64) -> Option<Arc<IocpWake>> {
+    state.os_floor().iocp_wake(port)
+}
+
+/// Record whether the park for `tid` was woken by a post (`true`) or ended on
+/// its deadline (`false`).
+///
+/// Called by the runtime after the park, before it re-enters the handler: the
+/// re-entry is what reads it, and an empty queue then means `WAIT_TIMEOUT`
+/// instead of another park.
+pub fn finish_iocp_park(state: &mut crate::WinApiState, tid: u32, woken: bool) {
+    state.os_floor().finish_iocp_park(tid, woken);
+}
+
+/// Wake every `GetQueuedCompletionStatus(Ex)` parked on any port.
+///
+/// Teardown companion to [`crate::sync_obj::SyncState::wake_all_waiters`]: the
+/// parked threads find a packet or a dying process and stop instead of holding
+/// one host thread per port for a session that is going away.
+pub fn wake_all_iocp_waiters(state: &mut crate::WinApiState) {
+    state.os_floor().wake_all_iocp_waiters();
 }
 
 pub(crate) fn handle_cancel_io(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -1796,15 +2098,18 @@ pub fn poll_threadpool(engine: &mut dyn CpuEngine, state: &mut crate::WinApiStat
 
 /// Drop the per-thread bookkeeping of callback threads that have returned.
 ///
-/// A threadpool callback thread is invisible to the guest, so its `by_tid`
-/// entry, saved context and (finished) thread object exist only while it runs.
-/// Without this, a guest that posts work in a loop would grow the thread tables
-/// without bound.
+/// A threadpool callback thread is invisible to the guest, so its thread body,
+/// saved context and (finished) thread object exist only while it runs. Without
+/// this, a guest that posts work in a loop would grow the thread tables without
+/// bound.
 fn reap_finished_callback_threads(state: &mut crate::WinApiState) {
     let runtime = Arc::clone(state.os_floor().threadpool());
     let finished = tp_lock(&runtime).take_finished();
     for tid in finished {
-        let _previous = state.kernel.threads.by_tid.remove(&tid);
+        // `remove_tid`, not `by_tid.remove`: a thread harvested right after it
+        // returned can still own the `active` slot, where a table-only removal
+        // would leave its body (and its TLS) behind forever.
+        let _dropped = state.kernel.threads.remove_tid(tid);
         let _context = state.kernel.sync.thread_cpu.remove(&tid);
         state.kernel.sync.objects.retain(
             |_, object| !matches!(object, crate::KernelObject::Thread(thread) if thread.tid == tid),
@@ -3330,12 +3635,12 @@ mod tests {
         h.set_regs(work, 0, 0, 0);
         h.call_ok(handle_tp_post_work);
         let tid = h.state.kernel.sync.pending_spawns[0].tid;
-        assert!(h.state.kernel.threads.by_tid.contains_key(&tid));
+        assert!(h.state.kernel.threads.contains_tid(tid));
 
         h.state.finish_thread_object(tid, 0);
         poll_threadpool(&mut h.engine, &mut h.state);
         assert!(
-            !h.state.kernel.threads.by_tid.contains_key(&tid),
+            !h.state.kernel.threads.contains_tid(tid),
             "a returned callback thread leaves no per-thread state behind"
         );
         assert!(
@@ -3355,5 +3660,320 @@ mod tests {
         assert_eq!(h.state.process.last_error, ERROR_INVALID_HANDLE);
         h.set_regs(0xDEAD_BEEF, 0, 0, 0);
         assert_eq!(h.call_ok(handle_tp_is_timer_set), 0);
+    }
+
+    // ── I/O completion ports ────────────────────────────────────────────────
+    //
+    // These pin the blocking shape of `GetQueuedCompletionStatus(Ex)`: an empty
+    // port with a live timeout parks (`HostParkReason::IocpWait`), a post wakes
+    // the parked wait and the re-entry dequeues the packet, a spent park answers
+    // `WAIT_TIMEOUT`, and a zero timeout never parks at all.
+
+    const PORT_BYTES: u64 = 0xC100;
+    const PORT_KEY: u64 = 0xC108;
+    const PORT_OVL: u64 = 0xC110;
+    const PORT_ENTRIES: u64 = 0xC200;
+    const PORT_REMOVED: u64 = 0xC300;
+
+    fn create_port(h: &mut Harness) -> u64 {
+        h.set_regs(0, 0, 0, 0);
+        let port = h.call_ok(handle_create_io_completion_port);
+        assert!(port >= FIRST_OS_FLOOR_HANDLE, "port handle {port:#x}");
+        port
+    }
+
+    /// Dispatch `GetQueuedCompletionStatus(port, …, timeout_ms)` and return the
+    /// park it raised.
+    fn park_get_queued_completion_status(
+        h: &mut Harness,
+        port: u64,
+        timeout_ms: u32,
+    ) -> crate::WinApiControlSignal {
+        h.set_regs(port, PORT_BYTES, PORT_KEY, PORT_OVL);
+        h.stack_args(&[u64::from(timeout_ms)]);
+        match h.call(handle_get_queued_completion_status) {
+            Ok(value) => panic!("an empty port must park, returned {value}"),
+            Err(signal) => signal,
+        }
+    }
+
+    /// Dispatch `GetQueuedCompletionStatusEx(port, entries, 2, &removed, timeout)`.
+    fn call_get_queued_completion_status_ex(
+        h: &mut Harness,
+        port: u64,
+        timeout_ms: u32,
+    ) -> std::result::Result<u64, crate::WinApiControlSignal> {
+        h.set_regs(port, PORT_ENTRIES, 2, PORT_REMOVED);
+        h.stack_args(&[u64::from(timeout_ms), 0]);
+        h.call(handle_get_queued_completion_status_ex)
+    }
+
+    /// An empty port with a live timeout parks instead of answering.
+    #[test]
+    fn iocp_get_queued_completion_status_parks_on_an_empty_port() {
+        let mut h = Harness::new();
+        let port = create_port(&mut h);
+        let tid = h.state.kernel.threads.current_tid();
+        let generation = h
+            .state
+            .os_floor()
+            .iocp_wake(port)
+            .expect("the port has a wake")
+            .generation();
+
+        match park_get_queued_completion_status(&mut h, port, crate::INFINITE) {
+            crate::WinApiControlSignal::HostPark {
+                reason:
+                    crate::HostParkReason::IocpWait {
+                        port: parked,
+                        observed_gen,
+                        timeout_ms,
+                    },
+            } => {
+                assert_eq!(parked, port, "the park names the port to wake on");
+                assert_eq!(
+                    timeout_ms,
+                    crate::INFINITE,
+                    "the guest's timeout rides along"
+                );
+                assert_eq!(
+                    observed_gen, generation,
+                    "the handler samples the generation before dropping the WinAPI lock"
+                );
+            }
+            other => panic!("expected HostParkReason::IocpWait, got {other:?}"),
+        }
+        assert!(
+            h.state.os_floor().pending_iocp_park.contains_key(&tid),
+            "the park is recorded for the re-entry that resumes this call"
+        );
+    }
+
+    /// The `Ex` form parks the same way, once it has validated its buffers.
+    #[test]
+    fn iocp_get_queued_completion_status_ex_parks_on_an_empty_port() {
+        let mut h = Harness::new();
+        let port = create_port(&mut h);
+        let tid = h.state.kernel.threads.current_tid();
+
+        match call_get_queued_completion_status_ex(&mut h, port, crate::INFINITE) {
+            Ok(value) => panic!("an empty port must park, returned {value}"),
+            Err(crate::WinApiControlSignal::HostPark {
+                reason:
+                    crate::HostParkReason::IocpWait {
+                        port: parked,
+                        timeout_ms,
+                        ..
+                    },
+            }) => {
+                assert_eq!(parked, port);
+                assert_eq!(timeout_ms, crate::INFINITE);
+            }
+            Err(other) => panic!("expected HostParkReason::IocpWait, got {other:?}"),
+        }
+
+        let park = h
+            .state
+            .os_floor()
+            .pending_iocp_park
+            .get(&tid)
+            .copied()
+            .expect("the Ex park is recorded");
+        assert_eq!(
+            park.max_entries, 2,
+            "the re-entry keeps the caller's ulCount, not the singular form's 1"
+        );
+    }
+
+    /// A post wakes the parked wait, and the re-entry takes the packet.
+    ///
+    /// This is the whole runtime sequence: handler parks, runtime waits on the
+    /// port's `IocpWake` and records `woken`, handler re-enters and dequeues.
+    #[test]
+    fn iocp_post_wakes_the_parked_wait_and_the_reentry_dequeues() {
+        let mut h = Harness::new();
+        let port = create_port(&mut h);
+        let tid = h.state.kernel.threads.current_tid();
+        let observed_gen = match park_get_queued_completion_status(&mut h, port, crate::INFINITE) {
+            crate::WinApiControlSignal::HostPark {
+                reason: crate::HostParkReason::IocpWait { observed_gen, .. },
+            } => observed_gen,
+            other => panic!("expected an IocpWait park, got {other:?}"),
+        };
+
+        let wake = h.state.os_floor().iocp_wake(port).expect("the port wake");
+        let parked = std::thread::spawn(move || {
+            let started = Instant::now();
+            let woken = wake.wait(observed_gen, crate::INFINITE, || false);
+            (woken, started.elapsed())
+        });
+        // Let the peer reach the condvar: this is a real park, so a post that
+        // lands too early would be the lost wakeup the generation guards.
+        std::thread::sleep(Duration::from_millis(50));
+
+        h.set_regs(port, 3, 0x0C0D_E000, 0x0000_BEEF);
+        assert_eq!(
+            h.call_ok(handle_post_queued_completion_status),
+            1,
+            "PostQueuedCompletionStatus"
+        );
+
+        let (woken, waited) = parked.join().expect("parked host thread");
+        assert!(woken, "the post must wake the parked wait");
+        assert!(
+            waited < Duration::from_secs(2),
+            "the post must wake it promptly, but it waited {waited:?}"
+        );
+
+        // The runtime records what the park learned, then re-enters the handler.
+        crate::kernel32::os_floor::finish_iocp_park(&mut h.state, tid, true);
+        h.set_regs(port, PORT_BYTES, PORT_KEY, PORT_OVL);
+        h.stack_args(&[u64::from(crate::INFINITE)]);
+        assert_eq!(
+            h.call_ok(handle_get_queued_completion_status),
+            1,
+            "the re-entry dequeues the posted packet"
+        );
+        assert_eq!(h.read_u32_at(PORT_BYTES), 3, "bytes transferred");
+        assert_eq!(
+            read_u64(&mut h.engine, PORT_KEY).expect("completion key"),
+            0x0C0D_E000
+        );
+        assert_eq!(
+            read_u64(&mut h.engine, PORT_OVL).expect("overlapped"),
+            0x0000_BEEF
+        );
+        assert!(
+            !h.state.os_floor().pending_iocp_park.contains_key(&tid),
+            "the answered call leaves no pending park behind"
+        );
+    }
+
+    /// A park that ended on its deadline answers `WAIT_TIMEOUT`, in both forms.
+    #[test]
+    fn iocp_park_that_timed_out_answers_wait_timeout() {
+        let mut h = Harness::new();
+        let port = create_port(&mut h);
+        let tid = h.state.kernel.threads.current_tid();
+
+        // Singular form: park, time out, re-enter.
+        let _park = park_get_queued_completion_status(&mut h, port, crate::INFINITE);
+        crate::kernel32::os_floor::finish_iocp_park(&mut h.state, tid, false);
+        h.set_regs(port, PORT_BYTES, PORT_KEY, PORT_OVL);
+        h.stack_args(&[u64::from(crate::INFINITE)]);
+        assert_eq!(
+            h.call_ok(handle_get_queued_completion_status),
+            0,
+            "a spent park with nothing posted is FALSE"
+        );
+        assert_eq!(h.state.process.last_error, WAIT_TIMEOUT);
+        assert_eq!(
+            read_u64(&mut h.engine, PORT_OVL).expect("overlapped"),
+            0,
+            "lpOverlapped is cleared on timeout"
+        );
+        assert!(
+            !h.state.os_floor().pending_iocp_park.contains_key(&tid),
+            "the timeout consumes the park"
+        );
+
+        // Ex form: same sequence, with `ulNumEntriesRemoved = 0`.
+        match call_get_queued_completion_status_ex(&mut h, port, crate::INFINITE) {
+            Err(crate::WinApiControlSignal::HostPark { .. }) => {}
+            other => panic!("expected the Ex form to park, got {other:?}"),
+        }
+        crate::kernel32::os_floor::finish_iocp_park(&mut h.state, tid, false);
+        assert_eq!(
+            call_get_queued_completion_status_ex(&mut h, port, crate::INFINITE)
+                .expect("a spent park completes"),
+            0
+        );
+        assert_eq!(h.state.process.last_error, WAIT_TIMEOUT);
+        assert_eq!(h.read_u32_at(PORT_REMOVED), 0, "nothing was removed");
+    }
+
+    /// A zero timeout is the documented poll: `WAIT_TIMEOUT`, never a park.
+    #[test]
+    fn iocp_zero_timeout_never_parks() {
+        let mut h = Harness::new();
+        let port = create_port(&mut h);
+        let tid = h.state.kernel.threads.current_tid();
+
+        h.set_regs(port, PORT_BYTES, PORT_KEY, PORT_OVL);
+        h.stack_args(&[0]);
+        assert_eq!(
+            h.call_ok(handle_get_queued_completion_status),
+            0,
+            "GetQueuedCompletionStatus(…, 0) polls"
+        );
+        assert_eq!(h.state.process.last_error, WAIT_TIMEOUT);
+        assert!(
+            !h.state.os_floor().pending_iocp_park.contains_key(&tid),
+            "a zero timeout must not leave a park behind"
+        );
+
+        assert_eq!(
+            call_get_queued_completion_status_ex(&mut h, port, 0).expect("the poll completes"),
+            0
+        );
+        assert_eq!(h.state.process.last_error, WAIT_TIMEOUT);
+        assert_eq!(h.read_u32_at(PORT_REMOVED), 0);
+        assert!(
+            !h.state.os_floor().pending_iocp_park.contains_key(&tid),
+            "nor for the Ex form"
+        );
+    }
+
+    /// A queued packet is returned without parking, and both forms report the
+    /// fields the guest reads.
+    #[test]
+    fn iocp_queued_packet_is_returned_without_parking() {
+        let mut h = Harness::new();
+        let port = create_port(&mut h);
+
+        h.set_regs(port, 5, 0xC0DE, 0xBEEF);
+        assert_eq!(h.call_ok(handle_post_queued_completion_status), 1);
+        h.set_regs(port, PORT_BYTES, PORT_KEY, PORT_OVL);
+        h.stack_args(&[u64::from(crate::INFINITE)]);
+        assert_eq!(h.call_ok(handle_get_queued_completion_status), 1);
+        assert_eq!(h.read_u32_at(PORT_BYTES), 5);
+        assert_eq!(read_u64(&mut h.engine, PORT_KEY).expect("key"), 0xC0DE);
+
+        h.set_regs(port, 7, 0xFEED, 0xF00D);
+        assert_eq!(h.call_ok(handle_post_queued_completion_status), 1);
+        assert_eq!(
+            call_get_queued_completion_status_ex(&mut h, port, crate::INFINITE)
+                .expect("a queued packet completes"),
+            1
+        );
+        assert_eq!(h.read_u32_at(PORT_REMOVED), 1);
+        // OVERLAPPED_ENTRY: key at +0x00, overlapped at +0x08,
+        // Internal at +0x10, dwNumberOfBytesTransferred at +0x18.
+        assert_eq!(
+            read_u64(&mut h.engine, PORT_ENTRIES).expect("entry key"),
+            0xFEED
+        );
+        assert_eq!(
+            read_u64(&mut h.engine, PORT_ENTRIES + 8).expect("entry overlapped"),
+            0xF00D
+        );
+        assert_eq!(
+            read_u32(&mut h.engine, PORT_ENTRIES + 24).expect("entry bytes"),
+            7
+        );
+    }
+
+    /// An unknown port is an invalid handle, not a park.
+    #[test]
+    fn iocp_unknown_port_reports_an_invalid_handle() {
+        let mut h = Harness::new();
+        h.set_regs(0xDEAD_BEEF, PORT_BYTES, PORT_KEY, PORT_OVL);
+        h.stack_args(&[u64::from(crate::INFINITE)]);
+        assert_eq!(h.call_ok(handle_get_queued_completion_status), 0);
+        assert_eq!(h.state.process.last_error, ERROR_INVALID_HANDLE);
+
+        h.set_regs(0xDEAD_BEEF, 1, 0, 0);
+        assert_eq!(h.call_ok(handle_post_queued_completion_status), 0);
+        assert_eq!(h.state.process.last_error, ERROR_INVALID_HANDLE);
     }
 }

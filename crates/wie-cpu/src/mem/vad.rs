@@ -178,9 +178,22 @@ impl VadTable {
     /// Find a free hole of `size` bytes (already granularity-aligned), scanning
     /// upward from a high user-space band.
     ///
-    /// `is_page_busy` reports whether a page key is non-free in the PageMap
-    /// (covers bootstrap `mem_map` without a VAD gap).
-    pub fn find_free_region(&self, size: u64, is_page_busy: &dyn Fn(u64) -> bool) -> Option<u64> {
+    /// `first_busy_run` reports the first page range the caller knows to be busy
+    /// inside `[start_page, end_page)`, as that run's half-open page range, and
+    /// covers what this table cannot see: a page mapped by the bootstrap
+    /// `mem_map` has no VAD behind it.
+    ///
+    /// Both blockers answer with the end of the blockage, so the scan jumps past
+    /// a reserve wholesale. The old form asked only "is this page busy" and
+    /// page-walked the whole requested span at every 64 KiB step, which made a
+    /// NULL `VirtualAlloc` quadratic in its size: a 1 GiB probe re-walked 262 144
+    /// pages per granularity step, and a fragmented heap walked the same span
+    /// thousands of times.
+    pub fn find_free_region(
+        &self,
+        size: u64,
+        first_busy_run: &dyn Fn(u64, u64) -> Option<(u64, u64)>,
+    ) -> Option<u64> {
         if size == 0 || !size.is_multiple_of(GUEST_ALLOC_GRANULARITY) {
             return None;
         }
@@ -188,43 +201,45 @@ impl VadTable {
         // by heaps); start just above 4 GiB to avoid low-VA PE defaults.
         let mut addr = FREE_VA_SEARCH_START;
         while addr.saturating_add(size) <= FREE_VA_SEARCH_END {
-            if self.region_is_free(addr, size, is_page_busy) {
+            let end = addr.saturating_add(size);
+            let vad_jump = self
+                .blocking_vad(addr, end)
+                .map(|node| align_up(node.end(), GUEST_ALLOC_GRANULARITY));
+            let page_jump = first_busy_run(
+                addr >> super::backend::PAGE_SHIFT,
+                end >> super::backend::PAGE_SHIFT,
+            )
+            .map(|(_, busy_end)| {
+                align_up(
+                    busy_end << super::backend::PAGE_SHIFT,
+                    GUEST_ALLOC_GRANULARITY,
+                )
+            });
+            let blocker = match (vad_jump, page_jump) {
+                (Some(vad_end), Some(page_end)) => Some(vad_end.max(page_end)),
+                (Some(one), None) | (None, Some(one)) => Some(one),
+                (None, None) => None,
+            };
+            let Some(next) = blocker else {
                 return Some(addr);
-            }
-            // Skip forward: if a VAD blocks us, jump past it.
-            if let Some(blocker) = self
-                .nodes
-                .iter()
-                .find(|n| n.allocation_base < addr.saturating_add(size) && n.end() > addr)
-            {
-                let next = align_up(blocker.end(), GUEST_ALLOC_GRANULARITY);
-                if next <= addr {
-                    addr = addr.saturating_add(GUEST_ALLOC_GRANULARITY);
-                } else {
-                    addr = next;
-                }
-            } else {
-                // PageMap-busy: advance one granularity (caller is_page_busy).
-                addr = addr.saturating_add(GUEST_ALLOC_GRANULARITY);
-            }
+            };
+            // Always advance: a blocker that ends inside the granularity the
+            // probe started from must not stall the scan on the same address.
+            addr = next.max(addr.saturating_add(GUEST_ALLOC_GRANULARITY));
         }
         None
     }
 
-    fn region_is_free(&self, base: u64, size: u64, is_page_busy: &dyn Fn(u64) -> bool) -> bool {
-        if self.overlaps(base, size) {
-            return false;
-        }
-        let end = base.saturating_add(size);
-        let mut page_key = base >> super::backend::PAGE_SHIFT;
-        let last_page_key = end >> super::backend::PAGE_SHIFT;
-        while page_key < last_page_key {
-            if is_page_busy(page_key) {
-                return false;
-            }
-            page_key = page_key.saturating_add(1);
-        }
-        true
+    /// First VAD overlapping `[base, end)`.
+    ///
+    /// Binary search, not a scan: nodes are sorted and non-overlapping, so their
+    /// exclusive ends are increasing too and the first node ending past `base` is
+    /// the only one that can overlap.
+    fn blocking_vad(&self, base: u64, end: u64) -> Option<&VadNode> {
+        let index = self.nodes.partition_point(|node| node.end() <= base);
+        self.nodes
+            .get(index)
+            .filter(|node| node.allocation_base < end)
     }
 }
 
@@ -346,7 +361,91 @@ mod tests {
                 owns_host: true,
             })
             .expect("insert");
-        let hole = table.find_free_region(0x1_0000, &|_| false).expect("hole");
+        let hole = table
+            .find_free_region(0x1_0000, &|_, _| None)
+            .expect("hole");
         assert!(hole >= 0x0000_0001_0001_0000);
+    }
+
+    fn private_node(allocation_base: u64, size: u64) -> VadNode {
+        VadNode {
+            allocation_base,
+            size,
+            allocation_protect: crate::mem::protect::PageProtect::ReadWrite,
+            mem_type: MemType::Private,
+            owns_host: true,
+        }
+    }
+
+    /// The scan must clear both kinds of blockage — a reservation in this table
+    /// and a mapped page with no VAD behind it (the bootstrap `mem_map`) — and
+    /// must land on the first hole that clears both, not on the first page that
+    /// happens to be free.
+    #[test]
+    fn find_free_region_steps_over_fragmented_reservations_and_untracked_pages() {
+        let mut table = VadTable::new();
+        let mut pages = crate::mem::pagemap::PageMap::new();
+        // Three 64 KiB reservations, every other 64 KiB, from the scan start.
+        for step in 0..3_u64 {
+            let base = FREE_VA_SEARCH_START + step * 0x2_0000;
+            table.insert(private_node(base, 0x1_0000)).expect("insert");
+            pages
+                .set_range(
+                    base,
+                    0x1_0000,
+                    crate::mem::pagemap::PageState::Reserved,
+                    crate::mem::protect::PageProtect::NoAccess,
+                )
+                .expect("reserve");
+        }
+        // Busy with no VAD: the 64 KiB hole at +0x1_0000 has its first page
+        // taken, so the answer has to be the next whole hole, at +0x3_0000.
+        pages
+            .set_range(
+                FREE_VA_SEARCH_START + 0x1_0000,
+                0x1000,
+                crate::mem::pagemap::PageState::Committed,
+                crate::mem::protect::PageProtect::ReadWrite,
+            )
+            .expect("untracked busy page");
+
+        let hole = table
+            .find_free_region(0x1_0000, &|start, end| pages.first_run_in(start, end))
+            .expect("hole");
+        assert_eq!(hole, FREE_VA_SEARCH_START + 0x3_0000);
+    }
+
+    /// A big request must not page-walk its own span at every step. `probes`
+    /// counts candidate spans, not pages: the old form walked `size / 4 KiB`
+    /// pages per 64 KiB probe, so a 1 GiB `VirtualAlloc(NULL, …)` was quadratic
+    /// and this bound is what pins the jump-past-the-blockage shape.
+    #[test]
+    fn a_large_request_is_answered_in_a_handful_of_probes() {
+        let table = VadTable::new();
+        let mut pages = crate::mem::pagemap::PageMap::new();
+        // One busy page in each of the first four 1 GiB bands.
+        for band in 0..4_u64 {
+            pages
+                .set_range(
+                    FREE_VA_SEARCH_START + band * 0x4000_0000 + 0x10_0000,
+                    0x1000,
+                    crate::mem::pagemap::PageState::Committed,
+                    crate::mem::protect::PageProtect::ReadWrite,
+                )
+                .expect("busy page");
+        }
+        let probes = std::cell::Cell::new(0_u32);
+        let hole = table
+            .find_free_region(0x4000_0000, &|start, end| {
+                probes.set(probes.get() + 1);
+                pages.first_run_in(start, end)
+            })
+            .expect("hole");
+        assert_eq!(hole, FREE_VA_SEARCH_START + 0xC011_0000);
+        assert!(
+            probes.get() <= 6,
+            "{} probes for a 1 GiB request: the scan is walking its span again",
+            probes.get()
+        );
     }
 }

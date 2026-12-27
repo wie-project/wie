@@ -37,7 +37,7 @@ Generic PE64 userspace emulator CLI.\n\
 \n\
 Commands: install | apps | uninstall | run | inspect | trace | dlls.\n\
 run modes: micro (default, until ExitProcess) | --persistent | --console | --gui | --screenshot.\n\
-CPU backend: WIE_CPU=vm (default) | jit | iced.\n\
+CPU backend: WIE_CPU=vm (default) | iced.\n\
 Guest memory: mmap arenas only (soft translate).\n\
 ")]
 pub struct Cli {

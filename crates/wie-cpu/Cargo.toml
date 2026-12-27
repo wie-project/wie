@@ -4,40 +4,18 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "WIE CPU engine trait and backends (Hypervisor VM default; Cranelift JIT; iced interpreter)"
+description = "WIE CPU engine trait and backends (Hypervisor VM default on Apple silicon; iced interpreter)"
 
 [dependencies]
 thiserror.workspace = true
 ahash.workspace = true
 smallvec = "1.15"
-papaya.workspace = true
 tracing.workspace = true
 libc = "0.2"
-# Persistent JIT code-cache ledger (bincode v2 native encode/derive, no serde).
-bincode = { version = "2", default-features = false, features = ["std", "derive"] }
 # Slim iced: decoder + Register helpers; drop encoder/formatters.
 # no_xop / no_d3now: unused on PE64 MSVC paths (saves a little table RAM).
 # Keep VEX/EVEX — CRT and many PE64s need them at decode time.
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info", "no_xop", "no_d3now"] }
-# Host-native block JIT (Apple Silicon = ARM64)
-cranelift = "0.138"
-cranelift-codegen = "0.138"
-cranelift-jit = "0.138"
-cranelift-native = "0.138"
-cranelift-module = "0.138"
-# Already in the lock at 0.13.5 as a Cranelift transitive. Needed because
-# `cranelift_codegen::isa::Triple` and `CompiledCodeStencil` are not publicly
-# re-exported, and `TargetIsa::flags()` is the only in-module lever for a
-# per-compilation opt level (`cranelift_jit::JITModule` binds one `TargetIsa`
-# with no setter).
-target-lexicon = "0.13"
-
-[dev-dependencies]
-criterion.workspace = true
-
-[[bench]]
-name = "jit_hot_paths"
-harness = false
 
 [lints]
 workspace = true

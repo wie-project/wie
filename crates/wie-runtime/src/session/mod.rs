@@ -74,7 +74,7 @@ pub(crate) const MAX_API_QUANTUM: usize = 1_000_000;
 /// The session owns the CPU engine, guest memory, WinAPI state and
 /// dispatcher metadata so execution can yield and later resume.
 pub struct RuntimeSession {
-    /// CPU + WinAPI (single struct for both JIT and Iced).
+    /// CPU engine + WinAPI state (one struct for every backend).
     process: ProcessResources,
     /// Session-level heap shard — hot `HeapAlloc`/`HeapFree` stops lock only
     /// this `Mutex<GuestHeap>` next to the `Mutex<WinApiState>` in `process`.
@@ -108,10 +108,8 @@ pub struct RuntimeSession {
     frame_last_gen: u64,
     /// `host_stops` baseline at the last frame boundary.
     frame_last_stops: u64,
-    /// Iced-instruction baseline at the last frame boundary.
+    /// Instruction baseline at the last frame boundary.
     frame_last_iced: u64,
-    /// JIT-instruction baseline at the last frame boundary.
-    frame_last_jit: u64,
 }
 
 /// Rows of the guest's top-level windows, in guest creation order.
@@ -455,13 +453,6 @@ impl Drop for RuntimeSession {
         // Guarding on emptiness also skips re-running the wake/finish pass.
         if !self.process.worker_joins.is_empty() {
             self.process.join_workers();
-        }
-        // Durable JIT code cache (`WIE_JIT_CODE_CACHE`). After the join, so no
-        // worker can record a blob after the file was written; the `Arc` held
-        // here is dropped with `self.process` a moment later, and the cache's
-        // own `Drop` is a no-op backstop by then.
-        if let Some(shared_jit) = self.process.shared_jit.as_ref() {
-            shared_jit.finish_jit_caches();
         }
     }
 }

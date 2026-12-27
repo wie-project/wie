@@ -1,5 +1,5 @@
-//! SSE/FP execution for the iced interpreter, plus the half-lane helpers shared
-//! with the JIT lowering.
+//! SSE/FP execution for the iced interpreter, plus the half-lane helpers the
+//! other backends reuse.
 //!
 //! The ABI-stable opcode enums (`SseIntOp` / `SseShiftOp` / `SseFpUnOp` /
 //! `SseFpBinOp` / `SseCvtOp`) live in [`super::sse_types`].
@@ -555,7 +555,7 @@ pub(super) fn exec_sse_shufpd(
 }
 
 /// `PMINUB/PMAXUB/PMINSW/PMAXSW/PAVGB/PAVGW`, `UNPCKLPS/UNPCKHPS` and
-/// `SHUFPS`. Interpreter only: the JIT ends its block and steps them here.
+/// `SHUFPS`. Interpreter only: the VM leaves them to a single-step fallback.
 pub(super) fn exec_sse_misc(
     mem: &GuestMemory,
     regs: &mut RegFile,
@@ -1121,7 +1121,7 @@ pub(super) fn exec_sse_cvtss2sd(
 }
 
 /// Half-lane SAD: sum of absolute differences of the 8 unsigned bytes in `a`/`b`.
-/// Max 8*255 = 2040, fits the low 16 bits. Shared by interpreter + JIT helper.
+/// Max 8*255 = 2040, fits the low 16 bits. Shared by every backend.
 pub(super) fn sse_psadbw_half(a: u64, b: u64) -> u64 {
     (0..QWORD_BYTES)
         .map(|i| {
@@ -1149,13 +1149,12 @@ pub(super) fn exec_sse_psadbw(
     write_sse_op(mem, regs, instr, 0, result, XMM_BYTES, false)
 }
 
-// --- Packed integer SSE2: shared lane core (interpreter + JIT host helpers) ---
+// --- Packed integer SSE2: shared lane core (interpreter + VM helpers) ---
 //
 // Every op here is *half-aligned*: lanes of 1/2/4/8 bytes never straddle the
 // u64 boundary of an XMM register, so the whole 128-bit op decomposes into two
-// independent 64-bit halves. The JIT (with `WIE_JIT_SIMD=0`) and the iced
-// interpreter therefore share one half-function per op; the JIT's vector path
-// lowers the same ops to NEON directly.
+// independent 64-bit halves. Every backend therefore shares one half-function
+// per op; the VM's vector path lowers the same ops to NEON directly.
 
 /// Mask of the low `bits` bits of a u64 (all 64 for `bits >= 64`).
 fn u64_mask(bits: u32) -> u64 {
@@ -1351,9 +1350,9 @@ fn sse_punpck_half(a: u64, b: u64, bits: u32, high: bool) -> u64 {
     packed
 }
 
-/// One u64 half of a packed shift. `count` holds per-lane counts (the JIT
-/// splats an imm8 into every lane for the immediate forms). Counts at or above
-/// the element width produce 0 (x86 PSLL/PSRL/PSRA semantics).
+/// One u64 half of a packed shift. `count` holds per-lane counts (an imm8 is
+/// splatted into every lane for the immediate forms). Counts at or above the
+/// element width produce 0 (x86 PSLL/PSRL/PSRA semantics).
 pub(crate) fn sse_shift_half(op: SseShiftOp, a: u64, count: u64) -> u64 {
     match op {
         SseShiftOp::Psllw => sse_lane_shift(a, count, WORD_BITS, |x, c| {
@@ -1631,9 +1630,6 @@ pub(crate) fn sse_cvt(op: SseCvtOp, a: u64) -> u64 {
         SseCvtOp::Cvttpd2dq => u64::from(f64_to_i32_trunc(f64::from_bits(a)) as u32),
         // One f64 lane → f32 bits (one single lane of the packed result).
         SseCvtOp::Cvtpd2ps => u64::from((f64::from_bits(a) as f32).to_bits()),
-        // Scalar converts: one lane, 32/64-bit result.
-        SseCvtOp::Cvtsd2ss => u64::from((f64::from_bits(a) as f32).to_bits()),
-        SseCvtOp::Cvtss2sd => f64::from(f32::from_bits(a as u32)).to_bits(),
     }
 }
 

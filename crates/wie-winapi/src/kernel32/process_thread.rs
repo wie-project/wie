@@ -549,12 +549,13 @@ fn spawn_guest_thread(
         return Ok((0, 0));
     }
 
-    // Cap workers: by_tid includes primary; count pending + suspended too.
+    // Cap workers: `total_threads` counts primary AND the running thread, which
+    // `by_tid` alone does not hold — sizing this from the table under-counted by
+    // exactly the caller and let one worker past the cap.
     let live_workers = state
         .kernel
         .threads
-        .by_tid
-        .len()
+        .total_threads()
         .saturating_sub(1)
         .saturating_add(state.kernel.sync.pending_spawns.len())
         .saturating_add(state.kernel.sync.suspended_spawns.len());

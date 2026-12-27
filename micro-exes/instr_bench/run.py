@@ -176,7 +176,7 @@ def build(tmp):
 
 def run(cmd, names):
     """Best ms per case over the warm passes."""
-    env = dict(os.environ, WIE_JIT_CACHE="0")
+    env = dict(os.environ)
     errors = tempfile.TemporaryFile()
     proc = subprocess.Popen([str(c) for c in cmd] + [",".join(names)], stdout=subprocess.PIPE,
                             stderr=errors, env=env)

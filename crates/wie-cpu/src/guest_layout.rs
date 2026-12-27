@@ -2,7 +2,7 @@
 //!
 //! `wie-cpu` is the common dependency of `wie-winapi` and `wie-runtime`, so
 //! constants that cross the crate boundary live here instead of being
-//! restated in each crate. Every consumer — the JIT fast paths, the UCRT
+//! restated in each crate. Every consumer — the guest-heap accelerator, the UCRT
 //! handlers, the runtime session, the guest-heap accelerators — reads or
 //! writes the same guest objects and must agree on their addresses; one
 //! definition keeps them in lockstep.
@@ -254,7 +254,10 @@ mod tests {
         assert_eq!(TEB_FLS_SLOTS_OFFSET, 0x1800);
         assert_eq!(TEB_FLS_SLOT_COUNT, 256);
         assert_eq!(TEB_FLS_SLOTS_OFFSET + TEB_FLS_SLOT_COUNT * 8, 0x2000);
-        assert_eq!(TEB_PAGE_SIZE, usize::try_from(TEB_PAGE_SIZE_U64).unwrap_or(0x2000));
+        assert_eq!(
+            TEB_PAGE_SIZE,
+            usize::try_from(TEB_PAGE_SIZE_U64).unwrap_or(0x2000)
+        );
         // No overlap with the `ReservedForOle` handle the guest DLLs read (the
         // module-level const gate pins this; the test documents it).
         assert_eq!(TEB_FLS_SLOTS_OFFSET - 0x1758, 0xa8);
@@ -282,8 +285,8 @@ mod tests {
     }
 
     /// Heap size classes: the exact ladder both `GuestHeap` (winapi) and the
-    /// JIT `malloc`/`free` helpers round against; the last class equals the
-    /// large threshold.
+    /// in-guest `malloc`/`free` helpers round against; the last class equals
+    /// the large threshold.
     #[test]
     fn heap_size_classes_are_canonical() {
         let expected: [u64; 24] = [
@@ -298,8 +301,8 @@ mod tests {
         assert_eq!(LARGE_THRESHOLD, 65_536);
     }
 
-    /// Heap control block geometry shared by the host `GuestHeap`, the JIT
-    /// helpers, and the in-guest heap accelerator.
+    /// Heap control block geometry shared by the host `GuestHeap` and the
+    /// in-guest heap accelerator.
     #[test]
     fn heap_control_block_layout_matches() {
         assert_eq!(HEAP_CTRL_BUMP_OFFSET, 0);

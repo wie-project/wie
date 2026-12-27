@@ -50,17 +50,12 @@ use sse::{
 use sse_types::{FpOp, SseBitOp};
 use string::{exec_cmps, exec_lods, exec_movs, exec_scas, exec_stos};
 
-// Re-exports preserving the old `exec::` surface for iced_cpu.rs / jit / lib.rs.
+// Re-exports preserving the `exec::` surface for iced_cpu.rs / vm / lib.rs.
 // `iced_decode_cache_flush` is only called from tests today, so the re-export
 // is dead in lib builds (matches the original `#[allow(dead_code)]`).
 #[allow(unused_imports)]
 pub(crate) use cache::iced_decode_cache_flush;
-pub(crate) use sse::{
-    sse_cvt, sse_fp_binop, sse_fp_unop, sse_int_binop_half, sse_pshufb_hi, sse_pshufb_lo,
-    sse_shift_half,
-};
 pub(crate) use sse_types::{SseCvtOp, SseFpBinOp, SseFpUnOp, SseIntOp, SseShiftOp};
-pub(crate) use string::{RepPrefix, StringOpKind, run_string_op};
 
 /// Access kind for invalid-memory reporting.
 ///
@@ -115,10 +110,10 @@ pub(crate) enum StepResult {
 
 /// Decode + execute one instruction at `regs.rip`.
 ///
-/// Lightweight tracer: the first time each non-JIT mnemonic is interpreted,
-/// it is logged once at `info` level (opt-in: `WIE_EXEC_TRACE=1`).  Run with
-/// `WIE_EXEC_TRACE=1 7za …` to discover which instructions keep code in the
-/// interpreter rather than the JIT.
+/// Lightweight tracer: the first time each mnemonic is interpreted here, it is
+/// logged once at `info` level (opt-in: `WIE_EXEC_TRACE=1`). Run with
+/// `WIE_EXEC_TRACE=1 7za …` to discover which instructions fall back to the
+/// interpreter.
 /// Skip unimplemented mnemonics instead of stopping (`WIE_DEGRADE=1`/`true`/`on`).
 static DEGRADE_ENABLED: LazyLock<bool> = LazyLock::new(|| false);
 
@@ -133,8 +128,8 @@ static DEGRADED_INSNS: AtomicU64 = AtomicU64::new(0);
 /// global mutex. It used to be one (`Mutex<ahash::HashSet<u32>>`), which meant
 /// a guest full of a mnemonic nobody implements serialised every thread on one
 /// lock to re-discover a bit it had already set — the lock was taken ~20× per
-/// microsecond on `degrade_test.exe` (a loop of `fsin`, which neither the JIT
-/// nor the interpreter implements).
+/// microsecond on `degrade_test.exe` (a loop of `fsin`, which the interpreter
+/// does not implement).
 ///
 /// The bitset keeps the exactly-once property that the `HashSet::insert`
 /// boolean provided: `fetch_or` returns the previous word, so exactly one
@@ -260,7 +255,7 @@ impl From<CpuError> for StepExecError {
 /// Hook window + stop bitmap (1 = host stop).
 ///
 /// Bitmap is immutable after `install_runtime_hooks` — wrap as `Arc<[u8]>`
-/// so cloning per worker/JIT thread is a refcount bump instead of a full
+/// so cloning per worker thread is a refcount bump instead of a full
 /// Vec copy (was material at spawn time for large fake-API ranges).
 #[derive(Debug, Clone)]
 pub(crate) struct HookWindow {
@@ -342,9 +337,8 @@ fn execute_one(
         // it hints the pipeline to pause; semantically it's a no-op (iced reports
         // op_count == 0, no used registers/memory, rflags_modified() == 0). Failure
         // mode before this stub was intermittent worker crashes in `cpp_threads`
-        // when the CRT lock happened to spin. The JIT drops it for the same reason —
-        // see the true-no-op arm in `jit::lower::insn` and the
-        // `jit::tests::pause_tests` contract test.
+        // when the CRT lock happened to spin. The VM translator emits a bare
+        // `yield` for the same reason: the hint has no architectural effect.
         | Mnemonic::Pause
         // Prefetch hints (0F 18 /0-/3, 0F 0D /1, 0F 0D /2): cache hints with no
         // architectural effect — SDL2's memcpy paths emit them liberally.
@@ -400,8 +394,7 @@ fn execute_one(
         Mnemonic::Rorx => exec_bmi_rorx(mem, regs, instr),
         Mnemonic::Sarx | Mnemonic::Shlx | Mnemonic::Shrx => exec_bmi_shiftx(mem, regs, instr),
         // Bsr/Bsf: bit scan reverse / forward — ZF = (src == 0), dst undefined
-        // on zero (written 0). The JIT lowers Bsr; iced needs both for
-        // fallback blocks (mingw SDL2's video init uses Bsr).
+        // on zero (written 0). mingw SDL2's video init uses Bsr.
         Mnemonic::Bsr => exec_bit_scan(mem, regs, instr, true),
         Mnemonic::Bsf => exec_bit_scan(mem, regs, instr, false),
 
@@ -1741,9 +1734,9 @@ fn exec_xadd(
 /// Whether `instr` is a memory read-modify-write carrying an explicit `LOCK`
 /// prefix, and therefore owes the guest a single atomic update.
 ///
-/// This is the interpreter's half of the contract `jit/block.rs`'s
-/// `mem_rmw_is_lowerable` enforces on the JIT: a `LOCK`ed memory form is refused
-/// there and executed here, so it must actually be atomic here. Note this tests
+/// This is the interpreter's half of the translator's contract: a `LOCK`ed
+/// memory form is left to the interpreter rather than translated, so it must
+/// actually be atomic here. Note this tests
 /// the **prefix**, not the architectural implicit lock — only `XCHG` and
 /// `CMPXCHG` have an implicitly locked memory form, and each of those is
 /// unconditional in its own handler. The ALU / unary / shift group is lockable
@@ -2059,9 +2052,9 @@ fn write_accumulator(regs: &mut RegFile, size: usize, value: u64) -> Result<(), 
 /// entries by count descending, and renders up to 60 rows
 /// (`count  tenths-of-a-percent%  name`), an overflow note, and the
 /// `--- end ---` footer, bracketed by `make_header(total)`. Returns an empty
-/// Vec when every counter is zero and `omit_if_empty` is set (the sampled JIT
-/// histogram stays quiet until samples exist; the interpreter dump always
-/// prints its bracket lines).
+/// Vec when every counter is zero and `omit_if_empty` is set (a sampled
+/// histogram stays quiet until samples exist; the interpreter dump always prints
+/// its bracket lines).
 pub(crate) fn render_mnemonic_histogram(
     counts: &[AtomicU64],
     omit_if_empty: bool,

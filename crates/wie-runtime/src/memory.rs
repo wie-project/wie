@@ -208,10 +208,11 @@ impl RuntimeMemoryLayout {
             // can see, so its limit belongs here, measured.
             // Raised from 512 on 2026-12-01: DOOM Retro's start-up builds its
             // translucency tables in ~12 G pure-compute instructions (603
-            // slices) before the first API stop, which tripped 512 under
-            // `WIE_CPU=jit` (~0.9 G insns/s) while the VM backend finishes it
-            // in under a second. 4096 slices ≈ 82 G instructions: still ~90 s
-            // of JIT time before a genuine spin is called runaway.
+            // slices) before the first API stop, which tripped 512 on the
+            // backend it was measured against (~0.9 G insns/s) while the VM
+            // backend finishes it in under a second. 4096 slices ≈ 82 G
+            // instructions: still ~90 s of execution at that rate before a
+            // genuine spin is called runaway.
             no_hook_slice_limit: 4096,
             process_heap_handle: 0x0000_0000_5000_0000,
             process_heap,

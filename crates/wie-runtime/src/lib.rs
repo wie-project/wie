@@ -1,6 +1,7 @@
 //! WIE runtime: PE64 userspace execution, WinAPI, and tracing.
 //!
-//! CPU backends: see [`wie_cpu`] and `docs/WIE.md` (Cranelift JIT default; iced interpreter).
+//! CPU backends: see [`wie_cpu`] and `docs/WIE.md` (Hypervisor.framework VM on
+//! Apple silicon, falling back to the iced interpreter).
 
 // Machine-checked gate for this crate's *production* code (CLAUDE.md "Lint
 // policy", plan T1.2): no `unwrap`/`expect`/`panic`. This is the run loop: a
@@ -46,7 +47,7 @@ pub use trace::{
     RuntimeRunSummary, entry_trace, run_micro_exe, run_micro_exe_with_options,
     run_micro_exe_with_root, run_persistent_until_yield, run_persistent_until_yield_with_options,
 };
-pub use wie_cpu::{CpuEngine, CpuError, IcedCpu, JitCpu, active_backend_name};
+pub use wie_cpu::{CpuEngine, CpuError, IcedCpu, active_backend_name};
 pub use wie_winapi::port::{
     IdleContext, IdlePolicy, ScanCode, Side, scan_code, scan_code_for_side, virtual_key,
 };

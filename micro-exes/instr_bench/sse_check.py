@@ -2,8 +2,8 @@
 """Check vector instruction results under WIE against Rosetta 2.
 
 Each case loads two fixed 16-byte inputs, runs one instruction and prints the
-result. The same assembly runs under Rosetta, `WIE_CPU=iced` and the JIT. A
-JIT-against-interpreter test cannot catch semantics the two share; this can.
+result. The same assembly runs under Rosetta and under both WIE backends. A
+`vm`-against-`iced` test cannot catch semantics the two share; Rosetta can.
 
     micro-exes/instr_bench/sse_check.py      # exit 1 on any difference
 """
@@ -92,23 +92,23 @@ def main():
 
         def run(cmd, **env):
             out = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
-                                 env=dict(os.environ, WIE_JIT_CACHE="0", **env)).stdout
+                                 env=dict(os.environ, **env)).stdout
             return dict(line.split() for line in out.splitlines()
                         if len(line.split()) == 2 and len(line.split()[1]) == 32)
 
         want = run(["arch", "-x86_64", "./t_mac"])
         bad = 0
         for arm, env in (("iced", {"WIE_CPU": "iced"}),
-                         ("vm", {"WIE_CPU": "vm"}), ("jit", {})):
+                         ("vm", {"WIE_CPU": "vm"})):
             got = run([str(wie), "run", "--root", str(tmp / "root"), "t.exe"], **env)
             for name, value in want.items():
                 if got.get(name) != value:
                     bad += 1
                     print(f"{arm:5}{name:14} rosetta {value}  wie {got.get(name, 'missing')}")
-        # Say how much of the JIT arm really ran compiled code.
+        # Say how much work the default backend really did.
         report = subprocess.run([str(wie), "run", "--root", str(tmp / "root"), "t.exe"],
                                 capture_output=True, text=True, timeout=300,
-                                env=dict(os.environ, WIE_JIT_CACHE="0", WIE_RUNTIME_PROFILE="1"))
+                                env=dict(os.environ, WIE_RUNTIME_PROFILE="1"))
         for line in (report.stdout + report.stderr).splitlines():
             if line.startswith("insn_coverage:"):
                 print(line.split(" stops_per")[0])

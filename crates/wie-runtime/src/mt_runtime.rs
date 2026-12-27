@@ -1,22 +1,24 @@
 //! Process execution state: per-thread engine spawn/join and shared resources.
 //!
-//! Each guest thread runs on its own `CpuEngine` instance. JIT workers share
-//! `Arc<JitShared>` (compilation cache); Iced workers share
-//! `Arc<RwLock<GuestMemory>>`. WinAPI is always behind `Arc<Mutex<>>`. The
+//! Each guest thread runs on its own `CpuEngine` instance. Iced workers share
+//! `Arc<RwLock<GuestMemory>>`; VM workers join the process's one `VmShared`
+//! machine. WinAPI is always behind `Arc<Mutex<>>`. The
 //! per-quantum state machine each worker drives lives in `crate::quantum`;
 //! this module owns the worker loop, the shared `ProcessConfig` /
 //! `ProcessResources`, and the spawn/join lifecycle.
 
 use crate::hooks::{ResolvedFakeApi, SoftApiTable};
 use crate::memory::RuntimeMemoryLayout;
-use crate::quantum::{QuantumCore, QuantumHooks, Step, dispatch_worker_policy, finish_tid};
+use crate::quantum::{
+    FastStop, QuantumCore, QuantumHooks, Step, dispatch_worker_policy, finish_tid,
+};
 use crate::session::GuestTid;
 use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
-use wie_cpu::{CpuEngine, GuestMemory, IcedCpu, JitCpu, RunUntilHook};
+use wie_cpu::{CpuEngine, GuestMemory, IcedCpu, RunUntilHook};
 use wie_winapi::port::{GuestHeap, PendingSpawn, WinApiState};
 
 // ── Worker fault record ────────────────────────────────────────────────
@@ -140,6 +142,20 @@ pub(crate) struct LockWaitStats {
     guest_total_ns: AtomicU64,
     /// Largest single guest-side wait (ns).
     guest_max_ns: AtomicU64,
+    /// Guest-side **contended** acquisitions — every `lock_timed` that found
+    /// the lock taken. `guest_total_ns / guest_waits` is their mean wait, which
+    /// a total alone cannot state.
+    guest_waits: AtomicU64,
+    /// Fake VA of the handler that held `shared_winapi` when `guest_max_ns` was
+    /// recorded (0 = the waiter observed no published holder).
+    guest_max_holder_api_va: AtomicU64,
+    /// Guest TID of that holder (0 = unnamed).
+    guest_max_holder_tid: AtomicU64,
+    /// Current holder of `shared_winapi`: fake VA of the handler running under
+    /// the lock and the guest TID running it (both 0 when none is published).
+    /// This is what makes a wait number attributable — see [`HolderMark`].
+    holder_api_va: AtomicU64,
+    holder_tid: AtomicU64,
     /// Presenter-side accumulated wait nanoseconds (host `GuestHandle`).
     presenter_total_ns: AtomicU64,
     /// Largest single presenter-side wait (ns).
@@ -154,6 +170,11 @@ impl LockWaitStats {
             enabled: AtomicBool::new(false),
             guest_total_ns: AtomicU64::new(0),
             guest_max_ns: AtomicU64::new(0),
+            guest_waits: AtomicU64::new(0),
+            guest_max_holder_api_va: AtomicU64::new(0),
+            guest_max_holder_tid: AtomicU64::new(0),
+            holder_api_va: AtomicU64::new(0),
+            holder_tid: AtomicU64::new(0),
             presenter_total_ns: AtomicU64::new(0),
             presenter_max_ns: AtomicU64::new(0),
         }
@@ -170,10 +191,31 @@ impl LockWaitStats {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    /// Record one guest-side wait of `ns` nanoseconds.
+    /// Record one guest-side wait of `ns` nanoseconds whose holder is unknown.
+    ///
+    /// Test-only: production waits come from [`Self::record_guest_wait`], which
+    /// carries the holder the report attributes them to.
+    #[cfg(test)]
     pub(crate) fn record_guest(&self, ns: u64) {
+        self.record_guest_wait(ns, 0, 0);
+    }
+
+    /// Record one guest-side wait of `ns` nanoseconds, attributed to the holder
+    /// snapshot `(api_va, tid)` taken when the wait began.
+    ///
+    /// The holder travels with the **max**, not with every sample: only the
+    /// attributing case is interesting, and storing on each wait would put two
+    /// more stores on a path every contended acquisition takes. Two threads
+    /// can race here and leave the max with either racer's holder — both were
+    /// holding during this run, so the label stays honest.
+    pub(crate) fn record_guest_wait(&self, ns: u64, api_va: u64, tid: u64) {
+        self.guest_waits.fetch_add(1, Ordering::Relaxed);
         self.guest_total_ns.fetch_add(ns, Ordering::Relaxed);
-        bump_max(&self.guest_max_ns, ns);
+        if bump_max(&self.guest_max_ns, ns) {
+            self.guest_max_holder_api_va
+                .store(api_va, Ordering::Relaxed);
+            self.guest_max_holder_tid.store(tid, Ordering::Relaxed);
+        }
     }
 
     /// Record one presenter-side wait of `ns` nanoseconds.
@@ -182,12 +224,49 @@ impl LockWaitStats {
         bump_max(&self.presenter_max_ns, ns);
     }
 
-    /// Relaxed snapshot of all four accumulators (no lock taken).
+    /// The published holder of `shared_winapi` as `(api_va, tid)`, `(0, 0)`
+    /// when no handler has published itself.
+    #[must_use]
+    pub(crate) fn holder(&self) -> (u64, u64) {
+        (
+            self.holder_api_va.load(Ordering::Relaxed),
+            self.holder_tid.load(Ordering::Relaxed),
+        )
+    }
+
+    fn set_holder(&self, api_va: u64, tid: u64) {
+        self.holder_tid.store(tid, Ordering::Relaxed);
+        // The VA last: a waiter that reads the VA has then also read the TID
+        // it belongs to (`holder` loads them in that order, relaxed).
+        self.holder_api_va.store(api_va, Ordering::Relaxed);
+    }
+
+    /// Publish `tid`'s handler at `api_va` as the `shared_winapi` holder for as
+    /// long as the returned mark lives, so a waiter blocked right now can name
+    /// it. `None` — and one relaxed atomic load, no stores — when profiling is
+    /// off, and the handlers released by [`HolderMark::drop`] restore whatever
+    /// was published before.
+    pub(crate) fn mark_holder(&self, tid: u64, api_va: u64) -> Option<HolderMark<'_>> {
+        self.enabled().then(|| {
+            let previous = self.holder();
+            self.set_holder(api_va, tid);
+            HolderMark {
+                stats: self,
+                previous,
+                api_va,
+            }
+        })
+    }
+
+    /// Relaxed snapshot of every accumulator (no lock taken).
     #[must_use]
     pub(crate) fn snapshot(&self) -> LockWaitSnapshot {
         LockWaitSnapshot {
             guest_total_ns: self.guest_total_ns.load(Ordering::Relaxed),
             guest_max_ns: self.guest_max_ns.load(Ordering::Relaxed),
+            guest_waits: self.guest_waits.load(Ordering::Relaxed),
+            max_holder_api_va: self.guest_max_holder_api_va.load(Ordering::Relaxed),
+            max_holder_tid: self.guest_max_holder_tid.load(Ordering::Relaxed),
             presenter_total_ns: self.presenter_total_ns.load(Ordering::Relaxed),
             presenter_max_ns: self.presenter_max_ns.load(Ordering::Relaxed),
         }
@@ -200,6 +279,34 @@ impl Default for LockWaitStats {
     }
 }
 
+/// Marks `(tid, api_va)` as the `shared_winapi` holder for its lifetime and
+/// restores the previous holder on drop.
+///
+/// Taken around a locked handler dispatch (see `quantum::handle_hook`): the
+/// mutex itself cannot say who owns it, so a waiter blocked inside
+/// [`lock_timed`] would otherwise record a duration with no owner — which is
+/// exactly the number that cannot be acted on. The mark is created while the
+/// guard is held and dropped after the handler returns, so the published owner
+/// is the API whose code is running under the lock.
+pub(crate) struct HolderMark<'a> {
+    stats: &'a LockWaitStats,
+    /// Holder published before this mark (`(0, 0)` at the outermost handler).
+    previous: (u64, u64),
+    /// The VA this mark published, to recognise its own value at drop.
+    api_va: u64,
+}
+
+impl Drop for HolderMark<'_> {
+    fn drop(&mut self) {
+        // Restore only while the mark is still the published holder: a peer
+        // that took the lock (and published itself) after this handler released
+        // it keeps its own attribution instead of being cleared by ours.
+        if self.stats.holder_api_va.load(Ordering::Relaxed) == self.api_va {
+            self.stats.set_holder(self.previous.0, self.previous.1);
+        }
+    }
+}
+
 /// Point-in-time copy of the lock-wait accumulators (read for the report).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct LockWaitSnapshot {
@@ -207,6 +314,12 @@ pub(crate) struct LockWaitSnapshot {
     pub guest_total_ns: u64,
     /// Largest single guest-side wait (ns).
     pub guest_max_ns: u64,
+    /// Guest-side contended acquisitions (one per blocked `lock_timed`).
+    pub guest_waits: u64,
+    /// Fake VA of the handler holding the lock when `guest_max_ns` was set.
+    pub max_holder_api_va: u64,
+    /// Guest TID of that holder.
+    pub max_holder_tid: u64,
     /// Presenter-side accumulated wait nanoseconds.
     pub presenter_total_ns: u64,
     /// Largest single presenter-side wait (ns).
@@ -231,7 +344,7 @@ pub(crate) struct LockWaitSnapshot {
 /// from their own threads concurrently with the report's snapshot read, and
 /// each counter is monotonic so a torn read costs at most one quantum of
 /// latency, never a wrong total.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct WorkerTimeStats {
     /// Profiling gate (armed with the session's `profile_enabled`).
     enabled: AtomicBool,
@@ -249,6 +362,24 @@ pub(crate) struct WorkerTimeStats {
     park_ns: AtomicU64,
     /// Worker host stops (fake-API resolutions on worker engines).
     stops: AtomicU64,
+    /// Per-export `(count, handler_ns)` for worker handler runs — what the
+    /// worker half of `handler_ms` was actually spent on. Lock-free: see
+    /// [`WorkerExportTable`].
+    exports: WorkerExportTable,
+}
+
+impl Default for WorkerTimeStats {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            emu_ns: AtomicU64::new(0),
+            resolve_ns: AtomicU64::new(0),
+            handler_ns: AtomicU64::new(0),
+            park_ns: AtomicU64::new(0),
+            stops: AtomicU64::new(0),
+            exports: WorkerExportTable::new(),
+        }
+    }
 }
 
 impl WorkerTimeStats {
@@ -281,10 +412,17 @@ impl WorkerTimeStats {
             .fetch_add(u64::try_from(ns).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
-    /// Record one worker handler dispatch of `ns` wall nanoseconds.
-    pub(crate) fn add_handler(&self, ns: u128) {
-        self.handler_ns
-            .fetch_add(u64::try_from(ns).unwrap_or(u64::MAX), Ordering::Relaxed);
+    /// Record one worker handler dispatch of `ns` wall nanoseconds against the
+    /// fake VA it stopped on: the aggregate `handler_ns` and the per-export row
+    /// move together, so the `workers:` total and the export table can never
+    /// disagree about how much handler wall there was.
+    ///
+    /// Callers gate on [`Self::enabled`] (the delegate reads the clock only then),
+    /// so the disabled path never reaches here and pays nothing for the table.
+    pub(crate) fn add_handler_for(&self, api_va: u64, ns: u128) {
+        let ns = u64::try_from(ns).unwrap_or(u64::MAX);
+        self.handler_ns.fetch_add(ns, Ordering::Relaxed);
+        self.exports.record(api_va, ns);
     }
 
     /// Record one worker park of `ns` wall nanoseconds.
@@ -309,6 +447,131 @@ impl WorkerTimeStats {
             stops: self.stops.load(Ordering::Relaxed),
         }
     }
+
+    /// Every non-empty per-export row, read without taking the WinAPI lock so
+    /// it is safe while guest workers are still running.
+    #[must_use]
+    pub(crate) fn worker_exports(&self) -> Vec<WorkerExportSample> {
+        self.exports.snapshot()
+    }
+}
+
+/// One worker export's `(count, handler_ns)`, keyed by the fake VA the worker
+/// stopped on (the decode to `library!name` happens once, in the report fold).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorkerExportSample {
+    /// Fake-API VA the handler was dispatched for.
+    pub api_va: u64,
+    /// Handler invocations recorded against `api_va`.
+    pub count: u64,
+    /// Handler wall nanoseconds recorded against `api_va`.
+    pub handler_ns: u64,
+}
+
+/// Lock-free `(count, handler_ns)` table for WORKER handler time, indexed by
+/// the decoded fake VA.
+///
+/// The primary records its per-export numbers into the session profile map
+/// (`RuntimeProfile::by_export`), which is `&mut` in the pump and therefore not
+/// reachable from a worker thread. Workers publish into this instead, and the
+/// report folds it into the same `library!name` shape.
+///
+/// Shape: open addressing over a fixed slot array of relaxed atomics — no
+/// mutex, no allocation, and no clock (callers pass the measured `ns`). A VA
+/// claims a slot with one CAS; the counters then belong to it. Two properties
+/// are deliberate:
+///
+/// * **A lost sample is a bounded, honest loss.** When every slot is taken the
+///   sample is dropped, so a guest with more concurrent exports than slots
+///   undercounts that row rather than blocking a worker thread mid-handler. The
+///   aggregate `handler_ns` still counts it, so the `workers:` total stays the
+///   truth and the table is a breakdown of it.
+/// * **Racy reads are fine.** The snapshot is diagnostics read while workers
+///   run: a slot claimed but not yet counted is skipped (`count == 0`), which
+///   costs at most one sample of latency.
+#[derive(Debug)]
+struct WorkerExportTable {
+    slots: Box<[WorkerExportSlot]>,
+}
+
+impl WorkerExportTable {
+    /// Slot count — one cache line of `(va, count, ns)` triples per 8 slots;
+    /// the table is a few KiB, sized for every export a worker set touches.
+    const SLOTS: usize = 256;
+
+    fn new() -> Self {
+        Self {
+            slots: (0..Self::SLOTS)
+                .map(|_| WorkerExportSlot::default())
+                .collect(),
+        }
+    }
+
+    /// First slot to probe for `api_va` (multiply-shift: encoded fake VAs are
+    /// dense, so the low bits alone would cluster).
+    fn start(api_va: u64) -> usize {
+        let mixed = api_va.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        usize::try_from(mixed >> 32).unwrap_or(0) % Self::SLOTS
+    }
+
+    /// The slot owned by `api_va`, claiming a free one on the way. `None` when
+    /// the table is full (see the type doc's bounded-loss note).
+    fn slot(&self, api_va: u64) -> Option<&WorkerExportSlot> {
+        if api_va == 0 {
+            return None;
+        }
+        let start = Self::start(api_va);
+        for offset in 0..Self::SLOTS {
+            let slot = self.slots.get((start + offset) % Self::SLOTS)?;
+            let mut owner = slot.api_va.load(Ordering::Relaxed);
+            if owner == 0 {
+                match slot
+                    .api_va
+                    .compare_exchange(0, api_va, Ordering::Relaxed, Ordering::Relaxed)
+                {
+                    Ok(_) => return Some(slot),
+                    // Lost the claim: re-read the winner and retest.
+                    Err(current) => owner = current,
+                }
+            }
+            if owner == api_va {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// Record one handler invocation of `ns` nanoseconds against `api_va`.
+    fn record(&self, api_va: u64, ns: u64) {
+        if let Some(slot) = self.slot(api_va) {
+            slot.count.fetch_add(1, Ordering::Relaxed);
+            slot.handler_ns.fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> Vec<WorkerExportSample> {
+        self.slots
+            .iter()
+            .filter_map(|slot| {
+                let api_va = slot.api_va.load(Ordering::Relaxed);
+                let count = slot.count.load(Ordering::Relaxed);
+                (count > 0).then(|| WorkerExportSample {
+                    api_va,
+                    count,
+                    handler_ns: slot.handler_ns.load(Ordering::Relaxed),
+                })
+            })
+            .collect()
+    }
+}
+
+/// One open-addressed [`WorkerExportTable`] slot (`api_va == 0` means free: no
+/// fake-API stop VA is 0).
+#[derive(Debug, Default)]
+struct WorkerExportSlot {
+    api_va: AtomicU64,
+    count: AtomicU64,
+    handler_ns: AtomicU64,
 }
 
 /// Point-in-time copy of the worker-engine wall-time accumulators (read for
@@ -327,15 +590,22 @@ pub(crate) struct WorkerTimeSnapshot {
     pub stops: u64,
 }
 
-/// Track the largest observed wait in `slot` (relaxed CAS loop).
-fn bump_max(slot: &AtomicU64, ns: u64) {
+/// Track the largest observed wait in `slot` (relaxed CAS loop); `true` when
+/// `ns` became the new maximum, so the caller can store what belongs with it.
+fn bump_max(slot: &AtomicU64, ns: u64) -> bool {
     let mut observed = slot.load(Ordering::Relaxed);
     while ns > observed {
         match slot.compare_exchange_weak(observed, ns, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return,
+            Ok(_) => return true,
             Err(current) => observed = current,
         }
     }
+    false
+}
+
+/// Nanoseconds since `t0`, saturating.
+fn elapsed_ns(t0: Instant) -> u64 {
+    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Acquire `m`, timing the wait into `stats` when profiling is enabled.
@@ -396,15 +666,21 @@ pub(crate) fn lock_timed<'a, T>(m: &'a Mutex<T>, stats: &LockWaitStats) -> Mutex
             // like any mutex waiter, so a *long* hold (a handler blocked on
             // host I/O) costs no CPU either. The clock is read once, here, so
             // an uncontended acquisition still pays nothing.
-            let t0 = stats.enabled().then(Instant::now);
+            //
+            // The holder is read at the same instant and for the same reason:
+            // it names the handler that had the lock when this acquisition
+            // first found it taken, i.e. the owner of exactly the interval
+            // being timed.
+            let timed = stats.enabled().then(|| {
+                let (api_va, tid) = stats.holder();
+                (Instant::now(), api_va, tid)
+            });
             for _ in 0..LOCK_SPIN {
                 std::hint::spin_loop();
                 match m.try_lock() {
                     Ok(guard) => {
-                        if let Some(t0) = t0 {
-                            stats.record_guest(
-                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                            );
+                        if let Some((t0, api_va, tid)) = timed {
+                            stats.record_guest_wait(elapsed_ns(t0), api_va, tid);
                         }
                         return guard;
                     }
@@ -415,8 +691,8 @@ pub(crate) fn lock_timed<'a, T>(m: &'a Mutex<T>, stats: &LockWaitStats) -> Mutex
                 }
             }
             let guard = lock(m);
-            if let Some(t0) = t0 {
-                stats.record_guest(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            if let Some((t0, api_va, tid)) = timed {
+                stats.record_guest_wait(elapsed_ns(t0), api_va, tid);
             }
             guard
         }
@@ -436,7 +712,7 @@ pub(crate) use wie_winapi::lock_order::OrderedState;
 ///
 /// A guest worker owns its `Box<dyn CpuEngine>` and drops it on exit, so the
 /// session cannot read its counters back through [`ProcessResources`]. Without
-/// this registry every worker's `JitStats` died with its engine and
+/// this registry every worker's `CpuStats` died with its engine and
 /// `WIE_RUNTIME_PROFILE` reported the *primary* thread's work only — measured
 /// on `micro-exes/cpp_threads`: 46 reported instructions against the 180 the
 /// process-global interpreter counter had actually retired (~500x undercount on
@@ -445,14 +721,14 @@ pub(crate) use wie_winapi::lock_order::OrderedState;
 /// Each worker publishes its **own** live snapshot into its own slot (never a
 /// delta, so publishing twice cannot double-count), and
 /// [`ProcessResources::aggregate_cpu_stats`] folds every slot into the primary
-/// engine's snapshot with [`wie_cpu::JitStats::merge_engine`].
+/// engine's snapshot with [`wie_cpu::CpuStats::merge_engine`].
 ///
 /// ## Why a process global
 ///
 /// [`ProcessResources`] is constructed by struct literal in
 /// `session/init.rs`, which this change must not touch, so the handle cannot
 /// live there. Slots are therefore keyed by the identity of the session's
-/// shared backend object (`JitShared` for JIT, `GuestMemory` for iced) and
+/// shared guest-memory object (both backends expose one) and
 /// [`ProcessResources::aggregate_cpu_stats`] only merges slots whose key
 /// matches its own — two sessions in one process cannot read each other's
 /// numbers. Slots are never removed, so a worker may keep publishing for the
@@ -464,7 +740,7 @@ static WORKER_CPU_SLOTS: std::sync::OnceLock<Mutex<Vec<WorkerCpuSlot>>> =
 struct WorkerCpuSlot {
     /// Session identity (see [`WORKER_CPU_SLOTS`]).
     key: usize,
-    stats: Mutex<wie_cpu::JitStats>,
+    stats: Mutex<wie_cpu::CpuStats>,
     /// VM-backend counters, when the worker's engine is a `VmCpu` (`None`
     /// counter fields are simply absent — an all-zero `VmStats` means the
     /// worker has not published VM work).
@@ -488,7 +764,7 @@ impl WorkerCpuStats {
         let mut slots = lock(worker_cpu_slots());
         slots.push(WorkerCpuSlot {
             key,
-            stats: Mutex::new(wie_cpu::JitStats::default()),
+            stats: Mutex::new(wie_cpu::CpuStats::default()),
             vm: Mutex::new(wie_cpu::VmStats::default()),
         });
         Self {
@@ -497,7 +773,7 @@ impl WorkerCpuStats {
     }
 
     /// Publish this engine's current snapshot. Cheap enough for a quantum
-    /// boundary: a `JitStats` copy plus a few relaxed atomic loads, and one
+    /// boundary: a `CpuStats` copy plus a few relaxed atomic loads, and one
     /// uncontended mutex in the common case.
     pub(crate) fn publish(&self, engine: &dyn CpuEngine) {
         let slots = lock(worker_cpu_slots());
@@ -594,18 +870,15 @@ impl WorkerTebPool {
     }
 }
 
-// ── ProcessResources: single struct for both JIT and Iced ──────────────
+// ── ProcessResources: one struct for every backend ─────────────────────
 
 /// Shared process state: config, primary engine, backend caches, WinAPI.
 pub(crate) struct ProcessResources {
     pub config: ProcessConfig,
     /// Primary (guest-entry) engine; workers get their own engine at spawn.
     pub engine: Box<dyn CpuEngine>,
-    /// `Some` when the JIT backend is active; workers clone this to share
-    /// the compilation cache. `None` for the Iced interpreter backend.
-    pub shared_jit: Option<Arc<wie_cpu::JitShared>>,
-    /// `Some` when the Iced backend is active; workers clone this to share
-    /// guest memory (mmap arenas + page tables). `None` for JIT.
+    /// `Some` when the backend maps guest memory through the shared object;
+    /// workers clone this to share the arenas and page tables.
     pub guest_mem: Option<Arc<RwLock<GuestMemory>>>,
     /// `Some` when the VM backend is active: the machine a worker thread joins
     /// with its own vCPU, in its own slot of the code cache and lookup table.
@@ -677,10 +950,7 @@ impl ProcessResources {
         let mut out = wie_cpu::ExecStats::default();
         for slot in slots.iter().filter(|s| s.key == key) {
             let slot_stats = lock(&slot.stats);
-            out.jit_insns = out.jit_insns.saturating_add(slot_stats.exec.jit_insns);
             out.iced_insns = out.iced_insns.saturating_add(slot_stats.exec.iced_insns);
-            out.cache_hits = out.cache_hits.saturating_add(slot_stats.exec.cache_hits);
-            out.code_invs = out.code_invs.saturating_add(slot_stats.exec.code_invs);
         }
         out
     }
@@ -692,9 +962,6 @@ impl ProcessResources {
     /// Session identity used to key [`WORKER_CPU_SLOTS`]: the address of the
     /// one shared backend object every engine in this session is built from.
     pub(crate) fn cpu_stats_key(&self) -> usize {
-        if let Some(jit) = &self.shared_jit {
-            return std::ptr::from_ref(jit.as_ref()) as usize;
-        }
         if let Some(mem) = &self.guest_mem {
             return std::ptr::from_ref(mem.as_ref()) as usize;
         }
@@ -705,11 +972,9 @@ impl ProcessResources {
     /// worker that has published a snapshot.
     ///
     /// `None` when the backend reports no stats at all (keeps the caller's
-    /// "profiling was never enabled" path intact). Shared-derived counters
-    /// (background compiles, chain-epoch bumps, compile timing) come from the
-    /// primary engine's snapshot exactly once — see
-    /// [`wie_cpu::JitStats::merge_engine`].
-    pub(crate) fn aggregate_cpu_stats(&mut self) -> Option<wie_cpu::JitStats> {
+    /// "profiling was never enabled" path intact). See
+    /// [`wie_cpu::CpuStats::merge_engine`].
+    pub(crate) fn aggregate_cpu_stats(&mut self) -> Option<wie_cpu::CpuStats> {
         let mut agg = self.with_mut(|e, _| e.cpu_stats())?;
         let key = self.cpu_stats_key();
         let slots = lock(worker_cpu_slots());
@@ -794,7 +1059,6 @@ impl ProcessResources {
         let shared_winapi = Arc::clone(&self.shared_winapi);
         let shared_heap = Arc::clone(&self.shared_heap);
         let config = Arc::new(self.config.clone());
-        let shared_jit = self.shared_jit.clone();
         let guest_mem = self.guest_mem.clone();
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let shared_vm = self.shared_vm.clone();
@@ -833,14 +1097,11 @@ impl ProcessResources {
                         .ok_or_else(|| anyhow::anyhow!("no shared memory for worker spawn"))?;
                     break 'pick WorkerEngine::Vm(Arc::clone(shared), Arc::clone(mem));
                 }
-                if let Some(ref jit) = shared_jit {
-                    WorkerEngine::Ready(Box::new(JitCpu::new_shared(Arc::clone(jit))))
-                } else if let Some(ref mem) = guest_mem {
-                    let temp = IcedCpu::new_standalone_with_mem(Arc::clone(mem));
-                    WorkerEngine::Ready(Box::new(IcedCpu::new_shared(&temp)))
-                } else {
-                    anyhow::bail!("no shared memory for worker spawn")
-                }
+                let mem = guest_mem
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("no shared memory for worker spawn"))?;
+                let temp = IcedCpu::new_standalone_with_mem(Arc::clone(mem));
+                WorkerEngine::Ready(Box::new(IcedCpu::new_shared(&temp)))
             };
             // The TEB page is initialized through the worker's OWN engine, so
             // that happens in the thread as well: zero-filled page + standard
@@ -1021,6 +1282,17 @@ impl QuantumHooks for WorkerHooks {
         self.timing.add_stop();
     }
 
+    /// Handler wall time for a lock-free fast-path stop, the same measurement
+    /// [`Self::dispatch`] records for a dispatched one — including the export it
+    /// belongs to (`VirtualAlloc`/`Free`/`Protect` are exactly the stops a
+    /// worker makes without the lock, so they would otherwise be missing from
+    /// the per-export table).
+    fn on_fast_stop(&mut self, stop: FastStop<'_>) {
+        if let Some(ns) = stop.handler_ns {
+            self.timing.add_handler_for(stop.hook_address, ns);
+        }
+    }
+
     fn on_callback_return(
         &mut self,
         core: &mut QuantumCore<'_>,
@@ -1100,7 +1372,8 @@ impl QuantumHooks for WorkerHooks {
             Some(&mut self.pending_callbacks),
         );
         if let Some(t0) = t0 {
-            self.timing.add_handler(t0.elapsed().as_nanos());
+            self.timing
+                .add_handler_for(hook_address, t0.elapsed().as_nanos());
         }
         step
     }
@@ -1261,7 +1534,7 @@ impl QuantumHooks for WorkerHooks {
     }
 }
 
-// ── Single worker main (JIT and Iced) ──────────────────────────────────
+// ── Single worker main (every backend) ─────────────────────────────────
 
 /// Where a worker's engine comes from.
 ///
@@ -1508,7 +1781,10 @@ fn run_worker(
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::indexing_slicing, clippy::as_conversions)]
 mod tests {
-    use super::{LockWaitStats, WorkerTebPool, WorkerTimeStats, lock, lock_timed, lock_wait};
+    use super::{
+        LockWaitStats, WorkerExportSample, WorkerTebPool, WorkerTimeStats, lock, lock_timed,
+        lock_wait,
+    };
     use crate::memory::DEFAULT_LAYOUT;
     use crate::mt_runtime::{ProcessConfig, ProcessResources};
     use crate::session::GuestTid;
@@ -1633,7 +1909,6 @@ mod tests {
         let mut resources = ProcessResources {
             config,
             engine,
-            shared_jit: None,
             guest_mem: Some(Arc::clone(&mem)),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             shared_vm: None,
@@ -1945,6 +2220,170 @@ mod tests {
         assert_eq!(snap.presenter_max_ns, 5_000);
     }
 
+    /// A guest wait is attributed to the handler that published itself as the
+    /// `shared_winapi` holder while the waiter blocked, and the report's wait
+    /// count tracks the contended acquisitions — the two things `guest_ms` alone
+    /// cannot say (who, and one stall or many).
+    ///
+    /// The wait is real (a peer holds the mutex for 10 ms), so the recorded
+    /// `ns` is non-zero and the max path is the one exercised.
+    #[test]
+    fn lock_wait_attributes_the_max_wait_to_its_holder() {
+        const HOLDER_VA: u64 = 0x7ff0_0000_0abc;
+        const HOLDER_TID: u64 = 0x1234;
+        let stats = Arc::new(LockWaitStats::new());
+        stats.set_enabled(true);
+        assert_eq!(stats.holder(), (0, 0), "nobody published yet");
+
+        let state = Arc::new(Mutex::new(5_u32));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn({
+            let state = Arc::clone(&state);
+            let stats = Arc::clone(&stats);
+            move || {
+                let _guard = lock(&state);
+                let _mark = stats
+                    .mark_holder(HOLDER_TID, HOLDER_VA)
+                    .expect("enabled stats publish the holder");
+                let _ = tx.send(());
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let _ = rx.recv();
+        assert_eq!(
+            stats.holder(),
+            (HOLDER_VA, HOLDER_TID),
+            "the holding handler is published while it runs"
+        );
+        let guard = lock_timed(&state, &stats);
+        assert_eq!(*guard, 5);
+        drop(guard);
+        drop(holder.join());
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.guest_waits, 1, "one contended acquisition");
+        assert!(
+            snap.guest_max_ns >= 5_000_000,
+            "the 10 ms held lock must be the max (got {} ns)",
+            snap.guest_max_ns
+        );
+        assert_eq!(
+            snap.max_holder_api_va, HOLDER_VA,
+            "the max wait names the handler that held the lock"
+        );
+        assert_eq!(snap.max_holder_tid, HOLDER_TID);
+        assert_eq!(
+            stats.holder(),
+            (0, 0),
+            "the mark restores the previous (empty) holder on drop"
+        );
+    }
+
+    /// Only a **new max** re-attributes: a shorter wait recorded while some
+    /// other handler is published keeps the label the max earned, and every
+    /// recorded wait still counts toward the contended total.
+    #[test]
+    fn lock_wait_keeps_the_max_holder_when_a_shorter_wait_follows() {
+        const MAX_VA: u64 = 0x7ff0_0000_0100;
+        let stats = LockWaitStats::new();
+        stats.set_enabled(true);
+        stats.record_guest_wait(2_000_000, MAX_VA, 0x11);
+        stats.record_guest_wait(1_000, 0x7ff0_0000_0200, 0x22);
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.guest_waits, 2);
+        assert_eq!(snap.guest_total_ns, 2_001_000);
+        assert_eq!(snap.guest_max_ns, 2_000_000);
+        assert_eq!(
+            snap.max_holder_api_va, MAX_VA,
+            "the attribution belongs to the wait that set the max"
+        );
+        assert_eq!(snap.max_holder_tid, 0x11);
+    }
+
+    /// Disabled profiling publishes no holder: the gate short-circuits before
+    /// any store, so a stale holder can never leak into a later enabled run.
+    #[test]
+    fn mark_holder_is_a_no_op_when_disabled() {
+        let stats = LockWaitStats::new();
+        assert!(stats.mark_holder(0x1234, 0x7ff0_0000_0100).is_none());
+        assert_eq!(stats.holder(), (0, 0));
+    }
+
+    /// Worker handler time accumulates per export, concurrently, with no lock:
+    /// four threads record into two exports and the folded rows are exact
+    /// (count and nanoseconds), while the aggregate stays the sum of the rows.
+    #[test]
+    fn worker_time_stats_accumulate_per_export_lock_free() {
+        const SLEEP_VA: u64 = 0x7ff0_0000_0100;
+        const WAIT_VA: u64 = 0x7ff0_0000_0200;
+        const PER_THREAD: u64 = 250;
+        const THREADS: u64 = 4;
+        let stats = Arc::new(WorkerTimeStats::new());
+        stats.set_enabled(true);
+
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let stats = Arc::clone(&stats);
+                std::thread::spawn(move || {
+                    for _ in 0..PER_THREAD {
+                        stats.add_handler_for(SLEEP_VA, 10);
+                        stats.add_handler_for(WAIT_VA, 3);
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            drop(worker.join());
+        }
+
+        let mut rows = stats.worker_exports();
+        rows.sort_by_key(|row| row.api_va);
+        assert_eq!(
+            rows,
+            vec![
+                WorkerExportSample {
+                    api_va: SLEEP_VA,
+                    count: PER_THREAD * THREADS,
+                    handler_ns: PER_THREAD * THREADS * 10,
+                },
+                WorkerExportSample {
+                    api_va: WAIT_VA,
+                    count: PER_THREAD * THREADS,
+                    handler_ns: PER_THREAD * THREADS * 3,
+                },
+            ],
+            "each export's row is exact under concurrent writers"
+        );
+        let row_total: u64 = rows.iter().map(|row| row.handler_ns).sum();
+        assert_eq!(
+            stats.snapshot().handler_ns,
+            row_total,
+            "the worker handler total must equal the sum of its rows"
+        );
+    }
+
+    /// The table's capacity is a bound, not a panic: past 256 distinct exports
+    /// the extra rows are dropped while the aggregate total keeps counting them,
+    /// so `workers: handler_ms=` stays the truth the breakdown divides.
+    #[test]
+    fn worker_export_table_drops_rows_past_capacity_without_losing_the_total() {
+        let stats = WorkerTimeStats::new();
+        stats.set_enabled(true);
+        for index in 0..300_u64 {
+            stats.add_handler_for(0x7ff0_0000_0000 + index * 0x10, 100);
+        }
+        let rows = stats.worker_exports();
+        assert_eq!(rows.len(), 256, "the table holds exactly its slot count");
+        assert_eq!(stats.snapshot().handler_ns, 30_000, "every call counted");
+        let row_total: u64 = rows.iter().map(|row| row.handler_ns).sum();
+        assert_eq!(
+            row_total,
+            256 * 100,
+            "the retained rows are the dropped ones"
+        );
+    }
+
     /// The required acceptance test for the cross-engine merge: a
     /// multithreaded guest's coverage total must account for its WORKER
     /// threads.
@@ -1992,15 +2431,9 @@ mod tests {
             .exec;
         let aggregate = session.cpu_stats().expect("aggregate stats").exec;
 
-        let worker_total = workers.jit_insns.saturating_add(workers.iced_insns);
         assert!(
-            worker_total > 0,
+            workers.iced_insns > 0,
             "the guest's worker threads must have retired instructions"
-        );
-        assert_eq!(
-            aggregate.jit_insns,
-            primary.jit_insns.saturating_add(workers.jit_insns),
-            "aggregate jit_insns must be the primary engine plus every worker"
         );
         assert_eq!(
             aggregate.iced_insns,

@@ -60,9 +60,10 @@ fn n1_cpu_math_exits_zero() {
 
 /// Hot 64-bit/32-bit division with non-zero remainders, and one-operand imul.
 ///
-/// Regression guard for the JIT's `wie_div64` returning `remainder | quotient`
-/// (it broke DOOM Retro's clock) and for the 64-bit remainder losing its upper
-/// half. Fails with exit 1-11 against either defect.
+/// Regression guard for a division bug that broke DOOM Retro's clock: a
+/// `wie_div64` helper that returned `remainder | quotient`, and a 64-bit
+/// remainder that lost its upper half. Fails with exit 1-11 against either
+/// defect.
 #[test]
 fn n1_div_rem_exits_zero() {
     run_expect_zero("div_rem.exe");
@@ -70,10 +71,10 @@ fn n1_div_rem_exits_zero() {
 
 /// REP MOVS/STOS across every length in [1, 70].
 ///
-/// Regression guard for the JIT inline-REP path, which accepted any length in
-/// [16, 64] but only emitted full 16-byte SIMD chunks — silently dropping the
-/// trailing `len & 15` bytes while still zeroing RCX and advancing RSI/RDI.
-/// Verified to fail (exit 51) against the pre-fix lowering.
+/// Regression guard for an inline-REP path that accepted any length in [16, 64]
+/// but only emitted full 16-byte SIMD chunks — silently dropping the trailing
+/// `len & 15` bytes while still zeroing RCX and advancing RSI/RDI. Verified to
+/// fail (exit 51) against the pre-fix lowering.
 #[test]
 fn n1_rep_lengths_exits_zero() {
     run_expect_zero("rep_lengths.exe");

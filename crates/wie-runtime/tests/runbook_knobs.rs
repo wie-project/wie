@@ -194,7 +194,7 @@ fn documented_knobs(runbook: &str) -> BTreeSet<String> {
 }
 
 /// `WIE_[A-Z0-9_]+` tokens in `text`, trimmed of trailing `_` runs so a
-/// truncated diagnostic like `"WIE_JIT_"` cannot masquerade as a knob.
+/// truncated diagnostic like `"WIE_CPU_"` cannot masquerade as a knob.
 fn extract_wie_names(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
@@ -305,17 +305,31 @@ fn removed_knobs_are_not_listed_as_live() {
     }
 }
 
-/// The three removed JIT knobs are not listed as live, and the RUNBOOK says so
-/// in prose where a reader will actually look.
+/// The removed block-JIT knobs are not listed as live, and the RUNBOOK still
+/// says in prose that they went with the backend — a reader who remembers a
+/// `WIE_JIT_*` switch has no other way to learn it is gone.
+///
+/// The prose names no individual knob on purpose: a name in the table's
+/// neighbourhood reads as a working switch (see [`KNOWN_DEAD`]).
 #[test]
 fn removed_jit_knobs_are_documented_in_prose() {
     let runbook = read(&repo_root().join("RUNBOOK.md"));
-    // The three removed JIT knobs are still mentioned in prose as gone.
-    for name in ["WIE_JIT_DIRECT_REGS", "WIE_JIT_TAILCHAIN", "WIE_JIT_VERIFY"] {
-        assert!(
-            runbook.contains(name),
-            "{name} was removed but the RUNBOOK never says so — a reader who \
-             remembers it has no way to learn it is gone"
-        );
-    }
+    // No `WIE_JIT_*` row can survive the backend it configured.
+    let rows = documented_knobs(&runbook)
+        .into_iter()
+        .filter(|name| name.starts_with("WIE_JIT_"))
+        .collect::<Vec<_>>();
+    assert!(
+        rows.is_empty(),
+        "the block JIT is gone, so no WIE_JIT_* knob can have a RUNBOOK row: {rows:?}"
+    );
+    // The gone-knobs note must still say the JIT switches left with it.
+    assert!(
+        runbook.lines().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("jit") && lower.contains("switch") && lower.contains("backend")
+        }),
+        "the RUNBOOK's gone-knobs note no longer says the JIT switches went with \
+         the backend — a reader who remembers one has no way to learn it is gone"
+    );
 }

@@ -28,6 +28,10 @@ pub enum LegEnd {
     Unreadable,
     /// A fault the host had to resolve without a mapping fill.
     Violation,
+    /// An executable address the translation cache could not answer for, run as
+    /// one interpreted instruction instead of a guest `#PF` — see the miss arm
+    /// in `run_until_stop`.
+    Fallback,
     /// The preemption slice deadline cut the run mid-unit. This is where a
     /// guest's actual work shows up — DOOM Retro runs ~9 ms at a time between
     /// slices — so without this bucket the report's silent majority is exactly
@@ -41,7 +45,7 @@ pub enum LegEnd {
 /// Leg-end tallies, for the `WIE_VM_STATS` printout.
 #[derive(Default)]
 pub struct Legs {
-    counts: [u64; 6],
+    counts: [u64; 7],
 }
 
 impl Legs {
@@ -60,12 +64,14 @@ impl Legs {
     pub fn report(&self) {
         let total: u64 = self.counts.iter().sum();
         eprintln!(
-            "[vm] legs ({total}): slice={} lookup={} hook_stop={} unreadable={} violation={} normal={}",
+            "[vm] legs ({total}): slice={} lookup={} hook_stop={} unreadable={} violation={} \
+             fallback={} normal={}",
             self.counts[LegEnd::Slice as usize],
             self.counts[LegEnd::Lookup as usize],
             self.counts[LegEnd::HookStop as usize],
             self.counts[LegEnd::Unreadable as usize],
             self.counts[LegEnd::Violation as usize],
+            self.counts[LegEnd::Fallback as usize],
             self.counts[LegEnd::Normal as usize],
         );
     }

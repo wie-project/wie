@@ -455,9 +455,9 @@ pub(crate) fn request_profile_stop() {
 
 /// The cached-once diagnostics-SIGINT gate.
 ///
-/// Armed by `WIE_RUNTIME_PROFILE` (full report) or `WIE_JIT_OPCODE_HISTO=1`
-/// (histogram-only): either knob makes Ctrl+C stop the session cleanly so the
-/// opt-in diag sections dump instead of the process dying silently.
+/// Armed by `WIE_RUNTIME_PROFILE`: the knob makes Ctrl+C stop the session
+/// cleanly so the opt-in profile report dumps instead of the process dying
+/// silently.
 ///
 /// Test runs force the value through [`GATE_OVERRIDE`] instead of mutating
 /// the process environment (racy under threads); production reads the env
@@ -472,9 +472,8 @@ fn profile_sigint_gate() -> bool {
     *PROFILE_SIGINT_GATE.get_or_init(|| std::env::var_os("WIE_RUNTIME_PROFILE").is_some())
 }
 
-/// True when profiling is armed (`WIE_RUNTIME_PROFILE` or
-/// `WIE_JIT_OPCODE_HISTO` set): Ctrl+C stops the session instead of reaching
-/// the guest.
+/// True when profiling is armed (`WIE_RUNTIME_PROFILE` set): Ctrl+C stops the
+/// session instead of reaching the guest.
 pub(crate) fn profile_sigint_armed() -> bool {
     profile_sigint_gate()
 }

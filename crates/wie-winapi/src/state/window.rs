@@ -1152,4 +1152,25 @@ pub enum HostParkReason {
         /// Timeout in ms (`INFINITE` = forever).
         timeout_ms: u32,
     },
+    /// Blocked in `GetQueuedCompletionStatus` / `GetQueuedCompletionStatusEx`
+    /// on an I/O completion port.
+    ///
+    /// The handler found the port's queue empty, sampled the port's wake
+    /// generation and stashed a pending park for this TID. The runtime parks
+    /// outside the WinAPI lock on the [`crate::kernel32::os_floor::IocpWake`] for `port` — which
+    /// `PostQueuedCompletionStatus` bumps — records whether the park timed out,
+    /// and re-enters the handler, which dequeues the packet the wake announced
+    /// (or reports `WAIT_TIMEOUT`).
+    ///
+    /// Before this, the handler answered "no packet" immediately: a guest
+    /// server thread polling an idle port burned a million dispatches a second
+    /// through the whole WinAPI entry path instead of sleeping.
+    IocpWait {
+        /// `HANDLE` of the completion port (a [`crate::kernel32::os_floor::OsFloorState`] handle).
+        port: u64,
+        /// Wake generation observed before the park started.
+        observed_gen: u64,
+        /// Timeout in ms (`INFINITE` = forever).
+        timeout_ms: u32,
+    },
 }

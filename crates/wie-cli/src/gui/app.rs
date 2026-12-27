@@ -1372,16 +1372,12 @@ pub fn run_gui_windowed(
                         // Run the guest.
                         let run_t0 = std::time::Instant::now();
                         let result = run_windowed(&mut session, &control);
-                        // Ctrl+C under `WIE_RUNTIME_PROFILE` or
-                        // `WIE_JIT_OPCODE_HISTO`: THIS thread owns the
-                        // session, so the report/diag dump can only print
-                        // here — the event loop never had access to it (same
-                        // shape as gui/headless.rs). CPU-time deltas stay 0;
-                        // wall time plus the JIT/host counters are the part a
-                        // manual Ctrl+C collection cares about. finalize runs
-                        // for either knob: with only the histogram armed,
-                        // profile_enabled() is false but the gated diag dump
-                        // (iced counters, opcode histogram) must still fire.
+                        // Ctrl+C under `WIE_RUNTIME_PROFILE`: THIS thread owns
+                        // the session, so the report can only print here — the
+                        // event loop never had access to it (same shape as
+                        // gui/headless.rs). CPU-time deltas stay 0; wall time
+                        // plus the host counters are the part a manual Ctrl+C
+                        // collection cares about.
                         // A `--screenshot-on-frame` capture requests the same
                         // in-pump stop a Ctrl+C does, so it unwinds here and
                         // the report prints before the process can exit — that

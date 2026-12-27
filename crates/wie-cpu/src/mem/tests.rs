@@ -1,5 +1,5 @@
 //! Unit tests for `crate::mem`: `GuestMemory` facade, mmap backend, VAD,
-//! SPC checks, region pins and generation guards.
+//! SPC checks, protection and generation guards.
 
 #![allow(clippy::expect_used)]
 
@@ -46,65 +46,6 @@ fn region_registry_find() {
         .expect("map stack");
     assert_eq!(mem.find_region(0x2000_0800).expect("found").name, "stack");
     assert_eq!(mem.backend_name(), "mmap");
-}
-
-#[test]
-fn span_pin_and_va_slots_from_private_vad() {
-    let mut mem = GuestMemory::new();
-    // Stack + heap named regions (slots 0/1).
-    mem.map(0x2000_0000, 0x1_0000, crate::RwxPerms::READ_WRITE)
-        .expect("stack");
-    mem.register_region(GuestRegion::new(
-        "stack",
-        RegionKind::Stack,
-        0x2000_0000,
-        0x1_0000,
-        crate::RwxPerms::READ_WRITE,
-    ));
-    mem.map(0x1600_0000_0000, 0x10_0000, crate::RwxPerms::READ_WRITE)
-        .expect("heap");
-    mem.register_region(GuestRegion::new(
-        "process_heap",
-        RegionKind::Heap,
-        0x1600_0000_0000,
-        0x10_0000,
-        crate::RwxPerms::READ_WRITE,
-    ));
-    // Separate VirtualAlloc-like private span (should fill a VA pin slot).
-    let va_base = 0x0000_0001_2000_0000_u64;
-    let va_size = 0x40_0000_usize; // 4 MiB
-    mem.map(va_base, va_size, crate::RwxPerms::READ_WRITE)
-        .expect("va");
-
-    let pins = mem.jit_region_pins();
-    assert!(pins.first().is_some_and(Option::is_some), "stack pin");
-    // Data slots 1.. are size-ranked: 4 MiB VA should outrank 1 MiB heap.
-    let data: Vec<_> = pins.iter().skip(1).flatten().collect();
-    assert!(
-        data.iter().any(|p| p.guest_base == 0x1600_0000_0000),
-        "heap among data pins"
-    );
-    let va_size_u64 = u64::try_from(va_size).expect("va_size fits u64");
-    let va_pin = data
-        .iter()
-        .find(|p| p.guest_base == va_base)
-        .expect("VA pin among data slots");
-    assert_eq!(va_pin.guest_end, va_base.saturating_add(va_size_u64));
-    assert!(va_pin.allow_r && va_pin.allow_w);
-    assert!(!va_pin.host_base.is_null());
-    // Largest data pin should be the VA span (first data slot).
-    assert_eq!(
-        pins.get(1).and_then(|p| p.as_ref()).map(|p| p.guest_base),
-        Some(va_base)
-    );
-
-    // Soft-translate mid-span: pin covers VA and page walk succeeds.
-    let mid = va_base.saturating_add(0x1234);
-    let pin = mem
-        .span_pin(va_base, va_base.saturating_add(va_size_u64))
-        .expect("span");
-    assert!(mid >= pin.guest_base && mid < pin.guest_end);
-    assert!(mem.page_data_ptr_walk(mid >> 12).is_some());
 }
 
 #[test]
@@ -218,45 +159,8 @@ fn page_tlb_entry_none_for_noaccess() {
 }
 
 #[test]
-fn region_pin_requires_host_base_and_intersects_protect() {
-    // Mmap backend fills host_base; uniform RW → full pin.
-    let mut mem = GuestMemory::new();
-    mem.map(0x2000_0000, 0x1_0000, crate::RwxPerms::ALL)
-        .expect("map stack");
-    mem.register_region(GuestRegion::new(
-        "stack",
-        RegionKind::Stack,
-        0x2000_0000,
-        0x1_0000,
-        crate::RwxPerms::ALL,
-    ));
-    let region = mem.find_region(0x2000_0800).expect("region").clone();
-    // Map used ALL (RWX) — pin is R-only when any page is X.
-    let pin = mem.region_pin(&region).expect("pin");
-    assert_eq!(pin.guest_base, 0x2000_0000);
-    assert_eq!(pin.guest_end, 0x2001_0000);
-    assert!(!pin.host_base.is_null());
-    assert!(pin.allow_r);
-    assert!(!pin.allow_w);
-
-    // Pure RW stack: W soft-translate allowed.
-    mem.virtual_protect(0x2000_0000, 0x1_0000, protect::PAGE_READWRITE)
-        .expect("protect whole stack RW");
-    let pin_rw = mem.region_pin(&region).expect("pin RW");
-    assert!(pin_rw.allow_r && pin_rw.allow_w);
-
-    // Mixed protect: one RO page → allow_w false (conservative).
-    mem.virtual_protect(0x2000_1000, 0x1000, protect::PAGE_READONLY)
-        .expect("protect one page RO");
-    let pin2 = mem.region_pin(&region).expect("pin after protect");
-    assert!(pin2.allow_r);
-    assert!(!pin2.allow_w);
-    assert!(pin2.generation > pin.generation);
-}
-
-#[test]
-fn region_pin_disabled_without_host_base() {
-    // Register a named region without any covering arena → no pin.
+fn registered_region_without_a_covering_arena_has_no_host_base() {
+    // Register a named region without any covering arena → no host base.
     let mut mem = GuestMemory::new();
     mem.register_region(GuestRegion::new(
         "stack",
@@ -267,7 +171,6 @@ fn region_pin_disabled_without_host_base() {
     ));
     let region = mem.find_region(0x2000_0000).expect("region").clone();
     assert!(region.host_base.is_none());
-    assert!(mem.region_pin(&region).is_none());
 }
 
 #[test]
@@ -329,30 +232,6 @@ fn host_span_write_denied_on_executable() {
     // No host-span write onto X pages (SMC via write + invalidate).
     assert!(mem.host_span(0x61_0000, 16, true).is_none());
     assert!(mem.host_span(0x61_0000, 16, false).is_some());
-}
-
-#[test]
-fn region_pin_disabled_when_gap_in_range() {
-    let mut mem = GuestMemory::new();
-    // Two committed islands with a free hole between them.
-    mem.map(0x3000_0000, 0x1000, crate::RwxPerms::ALL)
-        .expect("map a");
-    mem.map(0x3000_2000, 0x1000, crate::RwxPerms::ALL)
-        .expect("map b");
-    // Register a region that claims the hole too (host_base from first arena).
-    mem.register_region(GuestRegion::new(
-        "span",
-        RegionKind::Other,
-        0x3000_0000,
-        0x3000,
-        crate::RwxPerms::ALL,
-    ));
-    // host_base may be set from first map only covering part of region —
-    // pin must still reject the free middle page.
-    let region = mem.find_region(0x3000_0000).expect("region").clone();
-    if region.host_base.is_some() {
-        assert!(mem.region_pin(&region).is_none(), "gap must disable pin");
-    }
 }
 
 #[test]
@@ -896,21 +775,6 @@ fn guest_store_observes_protection_change_interpreter() {
 }
 
 #[test]
-fn guest_store_observes_protection_change_jit() {
-    use crate::CpuEngine;
-    let mut cpu = crate::jit::JitCpu::open_x86_64();
-    guest_store_observes_the_current_protection(&mut cpu, "jit");
-    // The claim is about a *compiled* block, so require that one ran: with a
-    // stale translation the run-2 store would have landed and not faulted.
-    let stats = cpu.cpu_stats().expect("jit exposes stats");
-    assert!(
-        stats.exec.cache_hits >= 1,
-        "the JIT must have executed a compiled block (cache_hits={})",
-        stats.exec.cache_hits
-    );
-}
-
-#[test]
 fn protected_writable_page_writes_but_offers_no_fast_pointer() {
     let mut mem = GuestMemory::new();
     let base = 0x1400_0000_u64;
@@ -1157,13 +1021,10 @@ fn host_mprotect_switch_is_off_only_for_explicit_off_values() {
 
 // ── Every protection change bumps the memory generation ────────────────────
 //
-// The JIT's probe folds `page_key ^ mem_gen` into its slot tag and a compiled
-// block bakes the generation at compile time, so a protection change that did
-// not bump this counter is a stale tag — a memory-safety bug, not a slow path.
-// These two tests are the invariant, stated once, for every mutation entry point
-// (`jit/cpu_engine.rs` mirrors the value into `JitShared::mem_gen` and calls
-// `invalidate_tlb` for the same four calls; the store test above exercises the
-// consequence).
+// The fast TLB tags each entry with the generation, so a protection change that
+// did not bump this counter serves a stale tag — a memory-safety bug, not a slow
+// path. These two tests are the invariant, stated once, for every mutation entry
+// point (the store test above exercises the consequence).
 
 fn assert_bumped(mem: &GuestMemory, previous: u64, what: &str) -> u64 {
     let now = mem.generation();
@@ -1188,7 +1049,7 @@ fn every_protection_change_bumps_the_generation() {
     before = assert_bumped(&mem, before, "VirtualProtect to RO");
 
     // Even a protect that sets the protection already in force must invalidate:
-    // the JIT cannot know the guest skipped a real change.
+    // no backend can know the guest skipped a real change.
     mem.virtual_protect(0x1460_0000, 0x1000, protect::PAGE_READONLY)
         .expect("protect ro again");
     before = assert_bumped(&mem, before, "VirtualProtect idempotent");
@@ -1218,14 +1079,13 @@ fn every_protection_change_bumps_the_generation() {
     let _ = assert_bumped(&mem, before, "mem_map_image");
 }
 
-/// The engine-facing generation (`CpuEngine::mem_generation`, i.e.
-/// `JitShared::mem_gen`) must move with the memory it describes — a probe tag
-/// that still matches after a `VirtualProtect` would translate through stale
-/// permissions.
+/// The engine-facing generation (`CpuEngine::mem_generation`) must move with the
+/// memory it describes — a TLB tag that still matches after a `VirtualProtect`
+/// would serve stale permissions.
 #[test]
 fn engine_memory_generation_follows_protection_changes() {
     use crate::{CpuEngine, RwxPerms};
-    let mut cpu = crate::jit::JitCpu::open_x86_64();
+    let mut cpu = crate::IcedCpu::open_x86_64();
     let base = 0x1480_0000_u64;
     cpu.mem_map(base, 0x2000, RwxPerms::READ_WRITE)
         .expect("map");
@@ -1261,7 +1121,7 @@ fn engine_memory_generation_follows_protection_changes() {
 
 /// Stable page + concurrent churn of a *different* region ⇒ no fault.
 ///
-/// The reader uses the same shape the JIT stubs use: a `&GuestMemory` taken once
+/// The reader uses the same shape the fast paths use: a `&GuestMemory` taken once
 /// and used without the outer lock. A read guard, or re-locking per access, would
 /// let the writer serialise against the reader and the test would pass vacuously.
 ///
@@ -1399,4 +1259,241 @@ fn a_peer_churn_of_another_region_never_faults_a_stable_access() {
         ACCESSES * 2,
         unmoved.first()
     );
+}
+
+/// The same churn contract for an instruction fetch, which needs it more.
+///
+/// `read` and `write` have always re-resolved; a *fetch* reported the generation
+/// change as a hard error instead, and the `vm` engine turns a fetch error into
+/// `VmCpu::unreadable` — a guest `#PF` at the address it was about to translate.
+/// So one lost race delivered an exec fault at a valid `.text` prologue, and the
+/// runtime's re-probe of that fault (a *read*, which retries) came back clean:
+/// exactly the report that made a translation bug look likely. A fetch from a
+/// page that is executable and unmoved must therefore never fault either.
+#[test]
+fn a_peer_churn_of_another_region_never_faults_a_stable_fetch() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    const STABLE: u64 = 0x3200_0000;
+    const CHURN_HINT: u64 = 0x3300_0000;
+    const PAGE: usize = 0x1000;
+    const FETCHES: u32 = 100_000;
+
+    let mem = std::sync::Arc::new(std::sync::Mutex::new(GuestMemory::new()));
+    let primed = {
+        let mut m = mem.lock().expect("lock");
+        m.map(STABLE, 0x2000, crate::RwxPerms::ALL)
+            .expect("map stable region");
+        m.write(STABLE, &[0x90; 16]).expect("seed stable region");
+        m.virtual_alloc(
+            CHURN_HINT,
+            PAGE,
+            MEM_COMMIT | MEM_RESERVE,
+            protect::PAGE_READWRITE,
+        )
+        .expect("prime churn region")
+    };
+    let raw: *const GuestMemory = {
+        let guard = mem.lock().expect("lock");
+        std::ptr::from_ref(&*guard)
+    };
+
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let churn_cycles = std::sync::Arc::new(AtomicU64::new(0));
+    let mut failures: Vec<String> = Vec::new();
+    let mut unmapped_still_faults = false;
+
+    std::thread::scope(|scope| {
+        let w_mem = std::sync::Arc::clone(&mem);
+        let w_stop = std::sync::Arc::clone(&stop);
+        let w_cycles = std::sync::Arc::clone(&churn_cycles);
+        scope.spawn(move || {
+            let mut cur = primed;
+            while !w_stop.load(Ordering::Relaxed) {
+                let Ok(mut m) = w_mem.lock() else { break };
+                if m.virtual_free(cur, 0, MEM_RELEASE).is_err() {
+                    break;
+                }
+                match m.virtual_alloc(
+                    CHURN_HINT,
+                    PAGE,
+                    MEM_COMMIT | MEM_RESERVE,
+                    protect::PAGE_READWRITE,
+                ) {
+                    Ok(p) => cur = p,
+                    Err(_) => break,
+                }
+                w_cycles.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        // SAFETY: the reader only calls `&self` methods; the writer's `&mut` on the
+        // same `GuestMemory` is the race under test.
+        #[expect(unsafe_code)]
+        let reader = unsafe { &*raw };
+        std::thread::yield_now();
+        let mut out = [0_u8; 15];
+        for _ in 0..FETCHES {
+            if let Err(e) = reader.fetch_into(STABLE, &mut out) {
+                failures.push(format!("{e}"));
+            }
+        }
+        // A page the map never knew is still a fault, on the first attempt.
+        unmapped_still_faults = reader.fetch_into(STABLE + 0x40_0000, &mut out).is_err();
+        stop.store(true, Ordering::Relaxed);
+    });
+
+    assert!(
+        churn_cycles.load(Ordering::Relaxed) > 0,
+        "the churn thread never ran, so this test proves nothing (vacuous)"
+    );
+    assert!(
+        unmapped_still_faults,
+        "an unmapped page must still refuse a fetch; the re-resolve must not become a silent success"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} of {FETCHES} fetches from a mapped executable page faulted; first: {:?}",
+        failures.len(),
+        failures.first()
+    );
+}
+
+/// The host page size the arena layer keys its per-frame cache by.
+fn host_frame_size() -> u64 {
+    u64::try_from(crate::mem::alloc::host_page_size()).expect("host page size")
+}
+
+/// `VirtualAlloc(MEM_RESERVE)` creates host storage for the whole span, so the
+/// protection sync visits every frame of it — and must leave them all at the
+/// `mmap` default. A reserved page is gated by SPC, never by the host mapping, so
+/// a frame cached as anything but RW would mean the sync tightened a page the
+/// guest is told is inaccessible while the emulator itself must still be able to
+/// write through it (`MEM_COMMIT` widens exactly that frame later).
+#[test]
+fn reserve_only_leaves_every_host_frame_at_the_mmap_default() {
+    let mut mem = GuestMemory::new();
+    let size = 0x4_0000_u64;
+    let base = mem
+        .virtual_alloc(
+            0,
+            usize::try_from(size).expect("size"),
+            MEM_RESERVE,
+            protect::PAGE_READWRITE,
+        )
+        .expect("reserve");
+    let host_ps = host_frame_size();
+    let mut frame = base;
+    while frame < base + size {
+        assert_eq!(
+            mem.backend.frame_host_prot(frame),
+            None,
+            "reserved frame {frame:#x} must stay at the mmap default"
+        );
+        frame += host_ps;
+    }
+}
+
+/// A sync over a span that is uniform at the host level must reach every frame of
+/// it, and one over a mix of protects must reach every frame too: coalescing runs
+/// may not skip a frame the per-frame form would have touched, and a frame that
+/// straddles a protection boundary must answer the union of needs (RW), never the
+/// tighter half.
+#[test]
+fn sync_host_protect_covers_every_frame_of_a_mixed_span() {
+    let mut mem = GuestMemory::new();
+    let size = 0x1_0000_usize; // 16 guest pages
+    let base = mem
+        .virtual_alloc(0, size, MEM_RESERVE | MEM_COMMIT, protect::PAGE_READWRITE)
+        .expect("alloc");
+    let host_ps = host_frame_size();
+    let pages_per_frame = host_ps / PAGE_SIZE;
+    let frames = u64::try_from(size).expect("size") / host_ps;
+
+    // Uniform: one run over the whole span.
+    mem.virtual_protect(base, size, protect::PAGE_READONLY)
+        .expect("whole span read-only");
+    for index in 0..frames {
+        assert_eq!(
+            mem.backend.frame_host_prot(base + index * host_ps),
+            Some(libc::PROT_READ),
+            "frame {index} of a uniformly read-only span"
+        );
+    }
+
+    // Mixed: the middle four guest pages back to RW, so the frames are R, RW, R.
+    mem.virtual_protect(
+        base + 4 * PAGE_SIZE,
+        usize::try_from(4 * PAGE_SIZE).expect("island"),
+        protect::PAGE_READWRITE,
+    )
+    .expect("rw island");
+    for index in 0..frames {
+        let first_page = index * pages_per_frame;
+        let last_page = first_page + pages_per_frame;
+        let outside_the_island = last_page <= 4 || first_page >= 8;
+        let expected = if outside_the_island {
+            libc::PROT_READ
+        } else {
+            libc::PROT_READ | libc::PROT_WRITE
+        };
+        assert_eq!(
+            mem.backend.frame_host_prot(base + index * host_ps),
+            Some(expected),
+            "frame {index} covers guest pages {first_page}..{last_page}"
+        );
+    }
+
+    // The widening is real, not just cached: the island stores through the host,
+    // the read-only half still denies the guest.
+    mem.write(base + 4 * PAGE_SIZE, &[0x5A; 8])
+        .expect("store into the read-write island");
+    assert!(
+        mem.write(base, &[1]).is_err(),
+        "the read-only half still denies the guest"
+    );
+}
+
+/// `MEM_DECOMMIT` must read back as zeros across the whole range, not only on the
+/// pages a 4 KiB-at-a-time writer reached first, while the bytes outside it keep
+/// their content. Both ends are deliberately misaligned against the host page, so
+/// the bulk memset has to cover partial frames at the edges.
+#[test]
+fn decommit_zeroes_the_whole_range_in_bulk() {
+    let mut mem = GuestMemory::new();
+    let size = 0x4_0000_u64;
+    let base = mem
+        .virtual_alloc(
+            0,
+            usize::try_from(size).expect("size"),
+            MEM_RESERVE | MEM_COMMIT,
+            protect::PAGE_READWRITE,
+        )
+        .expect("alloc");
+    mem.write(base, &[0xAB; 0x4_0000]).expect("seed");
+
+    let start = base + 0x1234;
+    let len = 0x2_0000_u64;
+    mem.virtual_free(start, usize::try_from(len).expect("len"), MEM_DECOMMIT)
+        .expect("decommit");
+
+    // The range is Reserved now, so the guest cannot read it back: go through the
+    // backend, which is the layer whose bytes are under test.
+    let mut buf = [0_u8; 16];
+    for probe in [0, PAGE_SIZE, len / 2, len - PAGE_SIZE] {
+        let va = start + probe;
+        mem.backend.read(va, &mut buf).expect("host read in range");
+        assert_eq!(buf, [0_u8; 16], "decommitted bytes at {va:#x}");
+    }
+    mem.backend
+        .read(base, &mut buf)
+        .expect("host read before the range");
+    assert_eq!(buf, [0xAB_u8; 16], "bytes before the range are untouched");
+    // `virtual_free` rounds the decommit out to whole guest pages, so the first
+    // byte that must survive past the range is the page-rounded end.
+    let after = align_up(start + len, PAGE_SIZE);
+    mem.backend
+        .read(after, &mut buf)
+        .expect("host read after the range");
+    assert_eq!(buf, [0xAB_u8; 16], "bytes after the range are untouched");
 }

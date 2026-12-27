@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What WIE is
 
-WIE emulates 64-bit Windows user-mode PE binaries on macOS Apple Silicon. Guest x86-64 code runs through a Cranelift block JIT (default) or an iced-x86 interpreter; Windows API calls are intercepted and handled on the host in Rust. Guest virtual addresses always soft-translate through region tables/arenas — never `mmap(addr = guest_va)`. 32-bit apps and full Windows compatibility are non-goals.
+WIE emulates 64-bit Windows user-mode PE binaries on macOS Apple Silicon. Guest x86-64 code runs translated to ARM64 inside a Hypervisor.framework VM (`WIE_CPU=vm`, the default on Apple Silicon) or through an iced-x86 interpreter (`WIE_CPU=iced`, the fallback); Windows API calls are intercepted and handled on the host in Rust. Guest virtual addresses always soft-translate through region tables/arenas — never `mmap(addr = guest_va)`. 32-bit apps and full Windows compatibility are non-goals.
 
 ## Commands
 
@@ -31,7 +31,7 @@ cargo clippy --workspace --all-targets -- -D warnings   # stricter; worth runnin
 cargo nextest run --workspace
 cargo nextest run -p wie-cpu <test_name>    # single test
 
-# Integration suite (builds micro PEs + runs them under WIE_CPU=jit)
+# Integration suite (builds micro PEs + runs them on the default `vm` backend)
 make -C micro-exes && ./scripts/run-micro-suite.sh
 ./scripts/run-micro-suite.sh cpp_exes      # categories: cpp_exes, seh_exes, dll_tests
 
@@ -40,15 +40,15 @@ make -C micro-exes && ./scripts/run-micro-suite.sh
 ./target/release/wie inspect <pe> --imports
 ./target/release/wie trace <pe>        # first N host API stops
 
-# JIT matrix when touching memory lower / chaining (optional, slower)
-./scripts/run-micro-suite.sh all --matrix
+# Backend matrix when touching a lowering or CPU dispatch (optional, slower)
+./scripts/run-micro-suite.sh all --matrix    # adds the WIE_CPU=iced leg
 ```
 
 Building `micro-exes/` requires the mingw cross-compiler: `x86_64-w64-mingw32-gcc` (Homebrew `mingw-w64`). Real-tool testing uses Windows `7za.exe` in `real_exes/` (gitignored; fetch with `./scripts/fetch.sh 7za`).
 
 ### Debugging / bisecting
 
-Prefer kill-switch env vars over deep debugging first — `RUNBOOK.md` maps symptoms to switches. Key ones: `WIE_CPU=iced` (rule out JIT miscompile), `WIE_JIT_MEM=slow` (helper-only memory), `WIE_JIT_CHAIN=0`, `WIE_STRING_BULK=0`, `WIE_JIT_SIMD=0`, `WIE_MPROTECT=0`. `WIE_RUNTIME_PROFILE=1` prints wall/CPU%, host-stop counts, and JIT counters; while it is armed, Ctrl+C stops the session cleanly, dumps the report to stderr, and exits 130. The full knob table is in RUNBOOK.md.
+Prefer kill-switch env vars over deep debugging first — `RUNBOOK.md` maps symptoms to switches, and its knob table is the complete list. The one that carries most of the weight is `WIE_CPU=iced` (rule out a translation bug in the `vm` backend). `WIE_RUNTIME_PROFILE=1` prints wall/CPU%, host-stop counts and the memory-path breakdown; while it is armed, Ctrl+C stops the session cleanly, dumps the report to stderr, and exits 130.
 
 ## Lint policy (read the enforcement note before quoting any rule as a gate)
 
@@ -78,9 +78,9 @@ exception is `wie-cli`, stated as
 the report to stdout is that crate's product.
 
 *Per-crate, in source.* `#![cfg_attr(not(test), deny(…))]` at the top of each
-`lib.rs`, which is where the panic family lives — `wie-cpu` still measures 63
-sites (39 under `src/jit/**`, 24 in `benches/jit_hot_paths.rs`) and so cannot be
-carried by a workspace entry:
+`lib.rs`, which is where the panic family lives — `wie-cpu` still carries it in
+quantity across its CPU and memory subtrees, so no workspace entry could exempt
+it (the counts below predate the JIT removal; the recount loop is further down):
 
 | lint | `wie-pe` | `wie-cpu` | `wie-winapi` | `wie-runtime` | `wie-cli` |
 | --- | --- | --- | --- | --- | --- |
@@ -115,9 +115,9 @@ inside. A grep count and a lint count are different numbers here, often by 4×:
 | `as_conversions` | 1 (0) | 935 (441) | 689 (323) | 220 (72) | 92 (46) | all but `wie-pe` convention |
 | `pedantic` (group) | 61 | 1,276 | 5,510 | 1,047 | 469 | **never** — 8,363 workspace-wide; `doc_markdown` 2,934 and `missing_errors_doc` 1,844 are the bulk, and they are style |
 
-The remainders are stated, not silent: `wie-cpu`'s 16/27/20 panic-family sites are
-39 under `src/jit/**` (the JIT rewrite in flight — re-check when it lands) and 24
-in its `benches/jit_hot_paths.rs`, which no workspace table could exempt;
+The remainders are stated, not silent: `wie-cpu`'s 16/27/20 panic-family sites
+live in its CPU and memory subtrees, which no workspace table could exempt
+without carrying the asserts into the shared manifest;
 `indexing_slicing` is 1,021 + 198 production sites in `wie-winapi`/`wie-cpu`,
 overwhelmingly guest-buffer reads after an explicit bounds check, and gating them
 would mean more `#[expect]`s than lines of code. `.expect()` in tests remains
@@ -146,21 +146,24 @@ convention above, do **not** claim a build failure will catch a violation.
 **Actual `unsafe` inventory.** Counted as **code sites only** — every line
 matching `\bunsafe\b` under `crates/<crate>/src`, minus lines whose first
 non-space characters are `//` (doc comments included) or `#[` (attributes). It
-counts in-crate test modules too (`jit/tests/**`, `mem/tests.rs`):
+counts in-crate test modules too (`mem/tests.rs`):
 
 | Crate | `unsafe` sites | Files | Machine-enforced? |
 | --- | --- | --- | --- |
-| `wie-cpu` | **145** | 23 | Yes — `unsafe_code = "deny"`, re-permitted per file (`#![allow(unsafe_code)]` in the 10 JIT/memory files) or per item (`#[expect(unsafe_code)]`, 36) |
+| `wie-cpu` | **145** | 23 | Yes — `unsafe_code = "deny"`, re-permitted per file (`#![allow(unsafe_code)]` in the VM and memory files) or per item (`#[expect(unsafe_code)]`, 36) |
 | `wie-cli` | 43 | 3 | Yes — all annotated (`#[expect(unsafe_code)]`) |
 | `wie-winapi` | **33** | 6 | Yes — all annotated (`#[expect(unsafe_code)]`, one `#[allow]`) |
 | `wie-pe` | 0 | 0 | n/a |
 | `wie-runtime` | 0 | 0 | n/a |
 | `safe-metal` | **62** | 10 | Yes — all annotated (`#[expect(unsafe_code, reason)]`) |
 
+The `wie-cpu` row is a pre-removal count: the block JIT's share went with the
+backend, so recount with the loop below before quoting it.
+
 `wie-cpu` is the largest concentration and the one the project treats as the
-legitimate home for `unsafe`; the biggest single files are
-`jit/trampolines.rs` 38, `jit/lower/mem.rs` 19, `mem/arena.rs` 16,
-`jit/fast_api.rs` 13, `jit/lower/tlb.rs` 10. `wie-cli`'s 43 are `gui/print.rs`
+legitimate home for `unsafe`; outside the removed JIT subtree the biggest single
+files are `vm/hv.rs` (the Hypervisor.framework calls), `mem/arena.rs` and
+`simd.rs`. `wie-cli`'s 43 are `gui/print.rs`
 36, `gui/app/native_dialog.rs` 5, `commands/run.rs` 2 — almost entirely macOS
 AppKit FFI for the print and page-setup panels. `wie-winapi`'s 33 are
 `console/host_term.rs` 10, `opengl32_render/neon.rs` 10, `kernel32/sync.rs` 6,
@@ -195,7 +198,7 @@ Six workspace crates: a linear dependency flow, `wie-pe` → `wie-cpu` → `wie-
 | Crate | Role |
 | --- | --- |
 | `wie-pe` | PE64 parse, section map plan, IAT patching with fake API VAs, COFF → `PAGE_*` protects |
-| `wie-cpu` | `JitCpu` (Cranelift x86-64→ARM64 block JIT + iced fallback) and `IcedCpu` (pure interpreter, `WIE_CPU=iced`); guest memory: mmap arenas, `RegionTable`, PageMap/VAD/software permission checks, JIT TLB + region pins |
+| `wie-cpu` | `VmCpu` (x86-64→ARM64 translation executed inside a Hypervisor.framework VM, `WIE_CPU=vm`, the default on Apple Silicon) and `IcedCpu` (pure interpreter, `WIE_CPU=iced`, also the fallback); guest memory: mmap arenas, `RegionTable`, PageMap/VAD/software permission checks, TLB + region pins |
 | `wie-winapi` | KERNEL32/UCRT/USER32/GDI32/… handlers, dense `WinApiId` dispatch, guest heap (24 size classes), VFS/bottle path mapping, sync objects, SEH/MSVC C++ EH |
 | `wie-runtime` | `RuntimeSession`: PE load, region layout, fake-API hooks, in-guest stubs and accelerators, run loop, TEB last-error, multithread runtime |
 | `wie-cli` | Three commands: `inspect` / `run` / `trace` |
@@ -205,13 +208,13 @@ Six workspace crates: a linear dependency flow, `wie-pe` → `wie-cpu` → `wie-
 
 1. `wie-pe` maps the image into one `MEM_IMAGE` arena and rewrites every IAT slot to a fake API VA (`0x7000_0000_0000_xxxx`).
 2. A stop bitmap covers the fake range. Hot APIs (GetLastError, critical sections, PID/TID, …) get in-guest stubs so they never stop the host; optional accelerators (`WIE_GUEST_HEAP/IO/MBWC`) rewire IATs to real guest code.
-3. The CPU backend executes from the PE entry. `JitCpu` compiles hot lowerable basic blocks to ARM64 (cached in `Arc<JitShared>`); everything else falls back to iced stepping.
+3. The CPU backend executes from the PE entry. `VmCpu` runs x86-64 blocks translated to ARM64 inside the hypervisor, one vCPU per guest thread; `IcedCpu` steps the same instructions in the host interpreter.
 4. Hitting a stop-bit fake VA returns control to `RuntimeSession`, which resolves the dense `WinApiId` (no string compare on the hot path) and runs the handler via `dispatch_table::dispatch_winapi_id`. Handlers take a `HandlerContext`, use the Win64 register ABI, and finish with `return_from_win64_api`.
 
 ### Key invariants and gotchas
 
 - **Soft-translate only**: guest VA ≠ host VA everywhere. All guest memory access goes through arena translation with software page-permission checks; host `mprotect` (`WIE_MPROTECT`) is a supplement, never the sole oracle (4K guest vs 16K host page clinch).
-- **Threading is 1:1**: each guest thread gets its own CPU engine on its own host thread. JIT threads share only the compiled-code cache; WinAPI state sits behind a shared mutex that parked threads (WaitFor*, contended CS) must drop.
+- **Threading is 1:1**: each guest thread gets its own CPU engine on its own host thread. Backend threads share only the guest memory; WinAPI state sits behind a shared mutex that parked threads (WaitFor*, contended CS) must drop.
 - **Adding a *dense* API is one row.** `dispatch_table` is a directory, not a file: `dispatch_table/decl.rs` declares the whole surface through the `winapi_ids!` macro (defined `decl.rs:35`, invoked `decl.rs:92`), which emits the `WinApiId` enum, the hot-path `dispatch_winapi_id` match arm, **and** the `(library, export, id)` name rows from a single row. A compile-time assertion (`decl.rs:82-88`) pins the counts at 510 variants / 512 discriminants (two historical holes) / 511 name rows. Fake-VA encoding is *derived* from the id — `encode_export(id)` — so there is no manual fake-VA registration step. Adding an API = one `winapi_ids!` row + the handler function, in the right DLL module. (There is no `dispatch_table.rs`; point at `dispatch_table/decl.rs`.)
 - **Adding a *soft* (string-dispatch) API is single-source for 11 of 19 modules, and hand-kept for the other 8.** No census list lives in `dispatch_table/names/mod.rs` any more: each dispatch module owns a `pub(crate) const EXPORTS` beside the match it describes, and `names/mod.rs` (368 lines) keeps only the lookups (`is_winapi_library`, `is_winapi_implemented`, `resolve_winapi_id`, `winapi_id_export`) plus the test-only `SOFT_EXPORT_CENSUS` table that walks them.
   - **Single-source (10 modules, 121 names):** `winmm` 36, `ws2_32` 26, `setupapi` 12, `shell32` 11, `imm32` 11, `winhttp` 9, `crypt32` 8, `uxtheme` 4, `msimg32` 3, `dinput8` 1. Each declares one `soft_exports!` row list (`soft_dispatch.rs`), and the macro expands it into **both** the `DISPATCH` table and `EXPORTS`. A row is dispatched and advertised or neither, so a missing row is a compile error, not a stale report. Adding a soft API here = one row + the handler.
@@ -220,7 +223,7 @@ Six workspace crates: a linear dependency flow, `wie-pe` → `wie-cpu` → `wie-
   - Outside either shape: `is_winapi_library` (27 DLLs), `PREPLANTED_SOFT_APIS` (156 rows, `dynamic_apis.rs`) and `DYNAMIC_FAKE_APIS` (22 rows) where **order is ABI** and the lists are append-only by construction, plus the four module-own lists `ntdll` 27, `urlmon` 4, `wininet` 17, `opengl32`.
 - **Guest filesystem is a bottle**: guest `C:\…` maps to `{root}/drive_c/…` (`--root` / `WIE_ROOT`); optional `D:` host bridge via `--drive-d`. Path logic lives in `wie-winapi/src/vfs/` and `bottle.rs`.
 - Struct layouts returned to guests must match real Windows exactly — a wrong `WIN32_FIND_DATA` field offset once sent 7-Zip into infinite recursion. Verify offsets against Windows SDK headers, not sibling structs.
-- Performance regressions count as failures for PRs (CONTRIBUTING.md): re-check micro-suite timing, e.g. `long_loop` ≈ 0.40–0.55 s release JIT under the default `WIE_JIT_OPT=none` (~0.28–0.36 s with `WIE_JIT_OPT=speed`). The default is `none` because compile cost dominates real guests; see the Status wiki page (https://github.com/wie-project/wie/wiki/status) for the measured matrix.
+- Performance regressions count as failures for PRs (CONTRIBUTING.md): re-check micro-suite timing, e.g. `long_loop` ≈ 0.11 s release on the default `vm` backend, against the 0.55 s budget the `perf` step enforces. See the Status wiki page (https://github.com/wie-project/wie/wiki/status) for the measured matrix.
 
 ### Docs
 

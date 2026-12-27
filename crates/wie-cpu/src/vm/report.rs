@@ -47,8 +47,11 @@ impl Drop for VmCpu {
         }
         if self.evictions > 0 {
             eprintln!(
-                "[vm] {} cache evictions, {} words in the cache at the end",
-                self.evictions, self.words
+                "[vm] {} cache evictions ({} units translated, {} resident), {} words in the cache at the end",
+                self.evictions,
+                self.translations,
+                self.map.resident(),
+                self.map.words()
             );
         }
         if self.unsupported.is_empty() {

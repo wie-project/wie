@@ -10,6 +10,8 @@
 //!   memory.
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod codemap;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod cpu_engine;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod hot;
@@ -54,8 +56,13 @@ pub struct VmStats {
     /// Host time inside `hv_vcpu_run` (guest execution). 0 unless
     /// `WIE_VM_STATS` is set — see the type doc.
     pub run_ns: u64,
-    /// Guest code units translated.
+    /// Guest code units the cache holds at the end — not the work done: a
+    /// recycle or an eviction drops them, where `translations` keeps counting.
     pub units: u64,
+    /// Guest code units translated since the engine opened, never reset. The
+    /// ratio to `units` is how much re-translation the guest's working set
+    /// cost: a thrashing guest translates the same code repeatedly.
+    pub translations: u64,
     /// Host time translating.
     pub translate_ns: u64,
     /// Stage-1 syncs (mirror refreshes).
@@ -93,6 +100,7 @@ impl VmStats {
         self.runs = self.runs.saturating_add(other.runs);
         self.run_ns = self.run_ns.saturating_add(other.run_ns);
         self.units = self.units.saturating_add(other.units);
+        self.translations = self.translations.saturating_add(other.translations);
         self.translate_ns = self.translate_ns.saturating_add(other.translate_ns);
         self.syncs = self.syncs.saturating_add(other.syncs);
         self.sync_ns = self.sync_ns.saturating_add(other.sync_ns);

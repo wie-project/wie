@@ -167,6 +167,19 @@ pub use crate::kernel32::WinApiHandlerResult;
 /// inside every park — because a fired threadpool timer is a guest thread start,
 /// exactly like `CreateThread`.
 pub use crate::kernel32::os_floor::poll_threadpool;
+/// The wake a parked `GetQueuedCompletionStatus(Ex)` waits on, plus the two
+/// calls that complete or cancel one.
+///
+/// `GetQueuedCompletionStatus(Ex)` parks through
+/// [`HostParkReason::IocpWait`]: the handler sampled the port's generation,
+/// stashed the pending park, and returned. The runtime then resolves the
+/// [`IocpWake`], waits on it **without** the WinAPI lock, records the outcome
+/// with [`finish_iocp_park`], and re-enters the handler, which dequeues the
+/// packet the wake announced (or answers `WAIT_TIMEOUT`). [`wake_all_iocp_waiters`]
+/// is the teardown companion of [`Scheduler::wake_all_waiters`].
+pub use crate::kernel32::os_floor::{
+    IocpWake, finish_iocp_park, resolve_iocp_wake, wake_all_iocp_waiters,
+};
 pub use crate::state::{
     GuestCallbackRequest, HandlerContext, HostParkReason, InitOnceCallbackRequest, OuterReturn,
     WinApiControlSignal, WinApiEnvironment, WinApiState,
@@ -197,8 +210,9 @@ pub use crate::state::{
 pub use crate::state::pthread_return_trampoline_va;
 pub use crate::sync_obj::{
     INFINITE, KernelHandle, KernelObject, MultiWaitRequest, PendingSpawn, ProcessObject,
-    ThreadObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitTarget, wait_multiple,
-    wait_multiple_step,
+    SrwWaitersHandle, ThreadObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitTarget,
+    release_srw_exclusive_fast, release_srw_shared_fast, try_acquire_srw_exclusive_fast,
+    try_acquire_srw_shared_fast, wait_multiple, wait_multiple_step,
 };
 pub use crate::thread::{GuestThread, PRIMARY_THREAD_ID, ThreadState, bind_current_tid};
 pub use crate::wake::{ThreadInbox, Wake, WakeHub};

@@ -16,8 +16,9 @@ pub(crate) use crate::common::{micro_exe, real_exe};
 /// Each test drives its guest synchronously on its own test thread, and the
 /// guest's 50 ms WM_TIMER advances only while `run_until_stop` executes. Under
 /// the harness's default parallel schedule the CPU-heavy tests (gui_blit
-/// JIT-compiles its 1280x800 session for ~11 s in debug) starve the other test
-/// threads' 50 ms sleep quanta, so their guests catch up in multi-tick bursts
+/// spends ~11 s translating its 1280x800 session in a debug build) starve the
+/// other test threads' 50 ms sleep quanta, so their guests catch up in
+/// multi-tick bursts
 /// the next time the thread runs — racing shift-tab's focus transitions
 /// against the dialog's timer-driven auto-close and landing gui_blit's
 /// resting-frame capture after the dialog has composited over the owner.
