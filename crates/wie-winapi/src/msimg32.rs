@@ -189,7 +189,12 @@ fn map_pixels(
 /// opaque. Channels blend with the classic straight-alpha formula and the
 /// output alpha accumulates source-over.
 #[must_use]
-fn blend_pixel(src_px: u32, dst_px: u32, const_alpha: u32, honors_src_alpha: bool) -> u32 {
+pub(crate) fn blend_pixel(
+    src_px: u32,
+    dst_px: u32,
+    const_alpha: u32,
+    honors_src_alpha: bool,
+) -> u32 {
     let src_alpha = (src_px >> 24) & 0xFF;
     let base_alpha = if honors_src_alpha { src_alpha } else { 0xFF };
     let alpha = base_alpha.saturating_mul(const_alpha) / 255;

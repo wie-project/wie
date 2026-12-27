@@ -3575,6 +3575,7 @@ dependencies = [
  "p384",
  "pkcs1",
  "pkcs8",
+ "png",
  "pp-rs",
  "rsa",
  "rustls",

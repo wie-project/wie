@@ -32,6 +32,8 @@ sha2 = "0.11"
 des = "0.9"
 # Guest DLLs are mapped, not read: no whole-file heap copy (10 MB for shell32) per load.
 memmap2 = "0.9"
+# Windows icons above 48 px are PNGs. Pure Rust, already in Cargo.lock.
+png = "0.18"
 
 wie-cpu = { path = "../wie-cpu" }
 goblin.workspace = true
