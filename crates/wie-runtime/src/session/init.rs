@@ -1333,6 +1333,8 @@ impl super::RuntimeSession {
         );
         // Modal-dialog result slot: EndDialog writes, the in-guest stub reads.
         winapi_state.window_state().dialog_result_va = stub_cfg.dialog_result_va;
+        let stub_code = layout.guest_io_code.base..layout.guest_io_code.end();
+        winapi_state.window_state().dialog_loop_code = stub_code;
         engine
             .mem_write(stub_cfg.dialog_result_va, &0_u32.to_le_bytes())
             .context("failed to zero the guest dialog result slot")?;

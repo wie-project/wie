@@ -42,6 +42,8 @@ impl<'a> StubCtx<'a> {
     ///   call DispatchMessageA
     ///   jmp .loop
     /// .quit:
+    ///   mov rcx, [rsp+0x20]
+    ///   call DestroyWindow       ; EndDialog only hid the dialog
     /// mov rax, result_va        ; EndDialog wrote the result here
     /// mov eax, [rax]
     /// ```
@@ -91,8 +93,14 @@ impl<'a> StubCtx<'a> {
         self.buf.extend_from_slice(&[0xff, 0xd0]);
         let jmp_loop = self.buf.len() + 1;
         self.buf.extend_from_slice(&[0xeb, 0x00]);
-        // .quit: mov rax, result_va ; mov eax, [rax]
+        // .quit: mov rcx, [rsp+0x20] ; call DestroyWindow
         let quit_at = self.buf.len();
+        self.buf.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x20]);
+        self.buf.extend_from_slice(&[0x48, 0xb8]);
+        self.buf
+            .extend_from_slice(&self.config.destroy_window_va.to_le_bytes());
+        self.buf.extend_from_slice(&[0xff, 0xd0]);
+        // mov rax, result_va ; mov eax, [rax]
         self.buf.extend_from_slice(&[0x48, 0xb8]);
         self.buf
             .extend_from_slice(&self.config.dialog_result_va.to_le_bytes());
