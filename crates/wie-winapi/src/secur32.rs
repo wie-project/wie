@@ -11,12 +11,13 @@
 //! Kerberos protocol engines live in [`crate::auth_packages`], so
 //! `InitializeSecurityContext` / `AcceptSecurityContext` run an NTLMv2 or
 //! Kerberos AP-REQ/AP-REP exchange end to end, and `QueryContextAttributes`
-//! answers with the resulting identity. Schannel's TLS handshake is still
-//! `SEC_E_UNSUPPORTED_FUNCTION` — that is a different provider, not a fake.
+//! answers with the resulting identity. Schannel's TLS client is in
+//! [`crate::auth_packages::schannel`].
 
 use anyhow::Result;
 use foldhash::{HashMap, HashMapExt};
 
+use crate::auth_packages::schannel::{self, TlsContext, TlsCredential};
 use crate::auth_packages::sspi;
 use crate::auth_packages::sspi::{Credential, SecurityContext};
 use crate::guest_memory::{read_u32, write_u16, write_u32, write_u64};
@@ -44,6 +45,8 @@ const SEC_PKG_INFO_SIZE: u64 = 0x20;
 pub struct Secur32State {
     creds: HashMap<u64, Credential>,
     ctxts: HashMap<u64, SecurityContext>,
+    tls_creds: HashMap<u64, TlsCredential>,
+    tls_ctxts: HashMap<u64, TlsContext>,
     next_handle: u64,
 }
 
@@ -52,6 +55,8 @@ impl Default for Secur32State {
         Self {
             creds: HashMap::new(),
             ctxts: HashMap::new(),
+            tls_creds: HashMap::new(),
+            tls_ctxts: HashMap::new(),
             next_handle: FIRST_SEC_HANDLE,
         }
     }
@@ -71,9 +76,35 @@ impl Secur32State {
         self.creds.get(&handle)
     }
 
+    /// Store a Schannel credential and return its handle.
+    pub(crate) fn alloc_tls_credential(&mut self, credential: TlsCredential) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle = handle.saturating_add(1);
+        self.tls_creds.insert(handle, credential);
+        handle
+    }
+
+    /// The Schannel credential behind `handle`.
+    pub(crate) fn tls_credential(&self, handle: u64) -> Option<TlsCredential> {
+        self.tls_creds.get(&handle).copied()
+    }
+
+    /// Store a TLS connection and return its handle.
+    pub(crate) fn alloc_tls_context(&mut self, context: TlsContext) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle = handle.saturating_add(1);
+        self.tls_ctxts.insert(handle, context);
+        handle
+    }
+
+    /// The TLS connection behind `handle`.
+    pub(crate) fn tls_context(&mut self, handle: u64) -> Option<&mut TlsContext> {
+        self.tls_ctxts.get_mut(&handle)
+    }
+
     /// Release a credential handle; `false` if it was not live.
     pub(crate) fn free_cred(&mut self, handle: u64) -> bool {
-        self.creds.remove(&handle).is_some()
+        self.creds.remove(&handle).is_some() || self.tls_creds.remove(&handle).is_some()
     }
 
     /// Store a security context and return its handle.
@@ -97,7 +128,7 @@ impl Secur32State {
 
     /// Release a context handle; `false` if it was not live.
     pub(crate) fn free_ctxt(&mut self, handle: u64) -> bool {
-        self.ctxts.remove(&handle).is_some()
+        self.ctxts.remove(&handle).is_some() || self.tls_ctxts.remove(&handle).is_some()
     }
 }
 
@@ -105,11 +136,11 @@ crate::soft_dispatch::soft_exports! {
     ("acceptsecuritycontext", sspi::handle_accept_security_context),
     ("acquirecredentialshandlea", sspi::handle_acquire_credentials_handle),
     ("acquirecredentialshandlew", sspi::handle_acquire_credentials_handle),
-    ("applycontroltoken", handle_sec_ok),
+    ("applycontroltoken", schannel::handle_apply_control_token),
     ("completeauthtoken", handle_sec_ok),
-    ("decryptmessage", handle_sec_unsupported),
+    ("decryptmessage", schannel::handle_decrypt_message),
     ("deletesecuritycontext", handle_delete_security_context),
-    ("encryptmessage", handle_sec_unsupported),
+    ("encryptmessage", schannel::handle_encrypt_message),
     ("enumeratesecuritypackagesa", handle_enumerate_security_packages_a),
     ("enumeratesecuritypackagesw", handle_enumerate_security_packages_w),
     ("freecontextbuffer", handle_free_context_buffer),
@@ -119,7 +150,7 @@ crate::soft_dispatch::soft_exports! {
     ("getusernameexa", handle_get_user_name_ex_a),
     ("getusernameexw", handle_get_user_name_ex_w),
     ("impersonatesecuritycontext", handle_sec_ok),
-    ("initializesecuritycontexta", sspi::handle_initialize_security_context),
+    ("initializesecuritycontexta", sspi::handle_initialize_security_context_a),
     ("initializesecuritycontextw", sspi::handle_initialize_security_context),
     ("initsecurityinterfacea", handle_init_security_interface),
     ("initsecurityinterfacew", handle_init_security_interface),
