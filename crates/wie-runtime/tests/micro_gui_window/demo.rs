@@ -9,7 +9,7 @@ use crate::helpers::{
     D3D9_QUAD_WHITE_0RGB, D3D9_RED_QUAD_0RGB, D3D9_RESTING_FRAME_HASH, D3D9_SCISSOR_INSIDE_0RGB,
     DIALOG_OK_BUTTON_SAMPLE, FrameWatcher, GUI_BLIT_RESTING_FRAME_HASH,
     assert_frame_renders_gradient_text_and_controls, drive_gui_session, frame_hash,
-    gui_suite_serialize, micro_exe,
+    gui_suite_serialize, micro_exe, open_dialog,
 };
 
 /// Run gui_d3d9 end-to-end and prove the P3 D3D9 software-render slice:
@@ -522,11 +522,10 @@ fn gui_dialog_modal_loop_and_end_dialog() {
             "gui_dialog.exe did not exit within 300 iterations"
         );
 
-        // Presentation-model check: the dialog composites into the owner's
-        // published surface while it is open.
-        if let Some(owner) = session.first_guest_window_handle()
-            && let Some(frame) = session.take_frame(owner)
-        {
+        // Presentation-model check: the dialog publishes its own surface while
+        // it is open.
+        let dialog = open_dialog(&session);
+        if let Some(frame) = session.take_frame(dialog) {
             let (x, y) = DIALOG_OK_BUTTON_SAMPLE;
             if x < frame.width && y < frame.height {
                 let idx = usize::try_from(y).unwrap_or(0) * frame.stride as usize
@@ -536,17 +535,9 @@ fn gui_dialog_modal_loop_and_end_dialog() {
                 }
             }
         }
-        // Gate the close on the observed face: post ENTER to the dialog
-        // (owner's first child #32770) so IsDialogMessage turns it into
+        // Gate the close on the observed face: post ENTER to the dialog so IsDialogMessage turns it into
         // WM_COMMAND(IDOK) → EndDialog(1).
         if saw_face && !closed_dialog {
-            let owner_now = session.first_guest_window_handle().unwrap_or(0);
-            let dialog = session
-                .guest_windows_snapshot()
-                .iter()
-                .find(|(_, cls, ..)| cls == "#32770")
-                .map(|(h, ..)| *h)
-                .unwrap_or(owner_now);
             handle.post_message(dialog, WM_KEYDOWN, u64::from(VK_RETURN), 0);
             closed_dialog = true;
         }
@@ -736,12 +727,9 @@ fn gui_demo_dialog_opens_on_click() {
     use wie_runtime::EntryTraceTermination;
 
     // Dialog template 100 ("100 DIALOG 10,20,180,70", DLU→px ×2) is
-    // 360×140 px centered in the 640×420 owner → (140,140)-(500,280).
-    // (490,150) is dialog face (DIALOG_BG = BTNFACE 0xF0F0F0), clear of
-    // every dialog control; the owner behind it is plain COLOR_WINDOW
-    // white, so 0xF0F0F0 there proves the dialog composited into the
-    // owner's published surface.
-    const DIALOG_FACE_SAMPLE: (u32, u32) = (490, 150);
+    // 360×140 px, in a window of its own. (350,10) is dialog face
+    // (DIALOG_BG = BTNFACE 0xF0F0F0), clear of every dialog control.
+    const DIALOG_FACE_SAMPLE: (u32, u32) = (350, 10);
 
     // Host-posted OK-button click: the same WM_LBUTTONDOWN/UP pair the
     // interactive test drives (a real user's click).
@@ -772,11 +760,10 @@ fn gui_demo_dialog_opens_on_click() {
             "gui_demo.exe did not exit within 300 iterations"
         );
 
-        // Presentation-model check: the dialog composites into the owner's
-        // published surface while it is open (click path).
-        if let Some(owner) = session.first_guest_window_handle()
-            && let Some(frame) = session.take_frame(owner)
-        {
+        // Presentation-model check: the dialog publishes its own surface while
+        // it is open (click path).
+        let dialog = open_dialog(&session);
+        if let Some(frame) = session.take_frame(dialog) {
             let (x, y) = DIALOG_FACE_SAMPLE;
             if x < frame.width && y < frame.height {
                 let idx = usize::try_from(y).unwrap_or(0) * frame.stride as usize
@@ -788,13 +775,13 @@ fn gui_demo_dialog_opens_on_click() {
         }
 
         // Host hit-testing (the click-routing regression): while the dialog
-        // is open, a point inside the OK (180,228)-(300,268) or Cancel
-        // (340,228)-(460,268) button must resolve to the BUTTON — its
+        // is open, a point inside the OK (40,88)-(160,128) or Cancel
+        // (200,88)-(320,128) button must resolve to the BUTTON — its
         // 120×40 client rect — not to the 360×140 dialog. Pre-fix
         // `window_at` only tested the top-level's direct children, so a
         // dialog-button click resolved to the dialog and no BN_CLICKED fired.
-        for (hx, hy) in [(240_i32, 248_i32), (400_i32, 248_i32)] {
-            if let Some((hwnd, rx, ry)) = handle.window_at(hx, hy)
+        for (hx, hy) in [(100_i32, 108_i32), (260_i32, 108_i32)] {
+            if let Some((hwnd, rx, ry)) = handle.window_at_in(dialog, hx, hy)
                 && hwnd != 0
                 && rx < 120
                 && ry < 40
@@ -815,14 +802,14 @@ fn gui_demo_dialog_opens_on_click() {
         if saw_dialog_face
             && saw_button_hit_test
             && !closed_dialog
-            && let Some((hwnd, rx, ry)) = handle.window_at(240, 248)
+            && let Some((hwnd, rx, ry)) = handle.window_at_in(dialog, 100, 108)
             && hwnd != 0
             && rx < 120
             && ry < 40
         {
             let lparam = u64::from(ry << 16 | rx);
-            handle.post_message_at(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam, 240, 248);
-            handle.post_message_at(hwnd, WM_LBUTTONUP, 0, lparam, 240, 248);
+            handle.post_message_at(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam, 100, 108);
+            handle.post_message_at(hwnd, WM_LBUTTONUP, 0, lparam, 100, 108);
             closed_dialog = true;
         }
 
@@ -844,7 +831,7 @@ fn gui_demo_dialog_opens_on_click() {
     );
     assert!(
         saw_dialog_face,
-        "the dialog's face (0xF0F0F0) was never observed in the owner's published \
+        "the dialog's face (0xF0F0F0) was never observed in its published \
          surface while the dialog was open from the click path"
     );
     assert!(
@@ -883,14 +870,12 @@ fn gui_demo_dialog_ok_click_closes_dialog() {
             .expect("GUI session starts");
 
     // "Dialog…" button: (256,72,90,22) in the 640×420 owner → center (301,83).
-    // Dialog buttons (dialog at (140,140), DLU→px ×2): Cancel at
-    // (340,228)-(460,268) → center (400,248); OK at (180,228)-(300,268) →
-    // center (240,248). Both must close the dialog via host-posted clicks.
+    // Dialog buttons (DLU→px ×2): Cancel at (200,88)-(320,128) → center
+    // (260,108); OK at (40,88)-(160,128) → center (100,108). Both must close the dialog via host-posted clicks.
     let handle = session.guest_handle();
-    for (label, bx, by) in [("Cancel", 400_i32, 248_i32), ("OK", 240_i32, 248_i32)] {
+    for (label, bx, by) in [("Cancel", 260_i32, 108_i32), ("OK", 100_i32, 108_i32)] {
         let mut stage = 0_u8; // 0=open dialog, 1=click button, 2=assert closed
         let mut iterations = 0;
-        let mut saw_face_gone = false;
         loop {
             let summary = session
                 .run_until_stop(1_000_000)
@@ -904,20 +889,6 @@ fn gui_demo_dialog_ok_click_closes_dialog() {
                 EntryTraceTermination::WaitingForMessage => {}
                 other => {
                     panic!("GUI session stopped unexpectedly: {other:?}");
-                }
-            }
-
-            // The dialog face (DIALOG_BG 0xF0F0F0) at (490,150) must
-            // disappear from the OWNER SURFACE once the dialog closes — not
-            // just from the window records. EndDialog must erase the owner so
-            // the class brush covers the dialog region.
-            if stage == 2
-                && let Some(owner) = session.first_guest_window_handle()
-                && let Some(frame) = session.take_frame(owner)
-            {
-                let idx = 150_usize * frame.stride as usize + 490_usize;
-                if frame.pixels.get(idx).copied() != Some(BTNFACE_0RGB) {
-                    saw_face_gone = true;
                 }
             }
 
@@ -938,7 +909,7 @@ fn gui_demo_dialog_ok_click_closes_dialog() {
                 1 => {
                     // The dialog should be open now: the target button is
                     // hit-testable. Click it (host path).
-                    if let Some((hwnd, rx, ry)) = handle.window_at(bx, by)
+                    if let Some((hwnd, rx, ry)) = handle.window_at_in(open_dialog(&session), bx, by)
                         && hwnd != 0
                         && rx < 120
                         && ry < 40
@@ -950,14 +921,8 @@ fn gui_demo_dialog_ok_click_closes_dialog() {
                     }
                 }
                 _ => {
-                    // The dialog must be gone: the button no longer resolves
-                    // (EndDialog removed the subtree) AND the face pixels are
-                    // gone from the owner surface.
-                    let still_button = matches!(
-                        handle.window_at(bx, by),
-                        Some((hwnd, rx, ry)) if hwnd != 0 && rx < 120 && ry < 40
-                    );
-                    if !still_button && saw_face_gone {
+                    // The loop of `DialogBox` destroys the dialog it ended.
+                    if open_dialog(&session) == 0 {
                         break;
                     }
                 }
@@ -967,11 +932,6 @@ fn gui_demo_dialog_ok_click_closes_dialog() {
         assert_eq!(
             stage, 2,
             "the dialog never closed after the host-posted {label} click"
-        );
-        assert!(
-            saw_face_gone,
-            "the dialog face (0xF0F0F0) stayed in the owner surface after the {label} \
-             click — EndDialog must erase the owner"
         );
     }
 }
