@@ -118,6 +118,7 @@ fn handle_set_dlg_item_text_impl(
             window.control_text = text;
             window.invalidate();
         }
+        crate::user32::controls::combo_text_was_set(state, child);
     }
 
     let return_value = u64::from(success);
@@ -155,6 +156,7 @@ pub fn handle_set_dlg_item_int(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
             window.control_text = text;
             window.invalidate();
         }
+        crate::user32::controls::combo_text_was_set(state, child);
         // Real Windows `SetDlgItemInt` sends `WM_SETTEXT` to the child, so an
         // EDIT's caret lands at the END of the new value (typing appends to a
         // prefilled dialog field). The direct write above bypasses that
