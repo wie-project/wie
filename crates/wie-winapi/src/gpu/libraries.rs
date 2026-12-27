@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
-use safe_metal::library::{CompileOptions, Library};
+use safe_metal::library::{CompileOptions, LanguageVersion, Library};
 
 /// Threads that compile. Metal's compiler gains nothing from many more.
 const COMPILERS: usize = 4;
@@ -48,7 +48,19 @@ fn compile_all(queue: &Mutex<Receiver<(Arc<str>, Compiled)>>) {
 
 fn compile(source: &str) -> Result<Arc<Library>, String> {
     let gpu = super::shared_gpu().ok_or("no GPU device")?;
-    Library::from_source(gpu.device(), source, &CompileOptions::default())
+    // naga says on the first line what it wrote for.
+    let version = if source.starts_with("// language: metal3.1") {
+        LanguageVersion::Msl3_1
+    } else {
+        LanguageVersion::default()
+    };
+    // Vulkan and OpenGL shaders count on infinities, NaN and the order they
+    // compute in, which fast math gives up.
+    let from_naga = source.starts_with("// language: metal");
+    let options = CompileOptions::default()
+        .language_version(version)
+        .fast_math(!from_naga);
+    Library::from_source(gpu.device(), source, &options)
         .map(Arc::new)
         .map_err(|error| error.to_string())
 }
