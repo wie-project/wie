@@ -538,6 +538,63 @@ pub(crate) mod fixtures {
         )
     }
 
+    /// `shared uvec2 masks[2]`: element 1 becomes (4, 8), then takes
+    /// `atomicOr(masks[1][values[0]], 3)`, and goes to `values`.
+    pub(crate) fn masks_kernel() -> Vec<u8> {
+        module(
+            40,
+            &[
+                (17, &[1]),                          // Capability Shader
+                (14, &[0, 1]),                       // Logical, GLSL450
+                (15, &[5, 4, MAIN[0], MAIN[1], 14]), // GLCompute
+                (16, &[4, 17, 1, 1, 1]),             // LocalSize 1 1 1
+                (71, &[14, 34, 0]),                  // DescriptorSet 0
+                (71, &[14, 33, 0]),                  // Binding 0
+                (71, &[7, 2]),                       // Block
+                (72, &[7, 0, 35, 0]),                // Offset 0
+                (71, &[6, 6, 4]),                    // ArrayStride 4
+                (19, &[1]),                          // void
+                (33, &[2, 1]),                       // void()
+                (21, &[3, 32, 0]),                   // uint
+                (29, &[6, 3]),                       // uint[]
+                (30, &[7, 6]),                       // struct { uint[] }
+                (32, &[8, 12, 7]),                   // StorageBuffer struct *
+                (32, &[9, 12, 3]),                   // StorageBuffer uint *
+                (43, &[3, 10, 0]),
+                (43, &[3, 11, 1]),
+                (43, &[3, 12, 2]),
+                (43, &[3, 13, 3]),
+                (43, &[3, 15, 4]),
+                (43, &[3, 16, 8]),
+                (43, &[3, 17, 264]),     // AcquireRelease, Workgroup
+                (23, &[18, 3, 2]),       // uvec2
+                (44, &[18, 19, 15, 16]), // uvec2(4, 8)
+                (28, &[20, 18, 12]),     // uvec2[2]
+                (32, &[21, 4, 20]),      // Workgroup uvec2[2] *
+                (32, &[22, 4, 18]),      // Workgroup uvec2 *
+                (32, &[23, 4, 3]),       // Workgroup uint *
+                (59, &[8, 14, 12]),      // the buffer
+                (59, &[21, 24, 4]),      // masks
+                (54, &[1, 4, 0, 2]),
+                (248, &[25]),
+                (65, &[9, 26, 14, 10, 10]),
+                (61, &[3, 27, 26]), // values[0]
+                (65, &[22, 28, 24, 11]),
+                (62, &[28, 19]), // masks[1] = uvec2(4, 8)
+                (65, &[23, 29, 24, 11, 27]),
+                (241, &[3, 30, 29, 12, 17, 13]), // OpAtomicOr
+                (61, &[18, 31, 28]),             // masks[1]
+                (81, &[3, 32, 31, 0]),
+                (81, &[3, 33, 31, 1]),
+                (62, &[26, 32]),
+                (65, &[9, 34, 14, 10, 11]),
+                (62, &[34, 33]),
+                (253, &[]),
+                (56, &[]),
+            ],
+        )
+    }
+
     /// `values[gl_GlobalInvocationID.x] += amount`, where `amount` is
     /// specialization constant 7, 1.0 by default. Set 0, binding 0.
     pub(crate) fn add_kernel() -> Vec<u8> {

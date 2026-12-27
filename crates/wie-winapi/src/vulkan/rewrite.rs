@@ -21,6 +21,7 @@ pub(super) fn prepare(mut words: Vec<u32>) -> Vec<u32> {
         replace_instructions,
         count_ballots,
         mark_atomics,
+        split_atomic_vectors,
         inline_constant_operations,
         pass_indices,
         split_comparisons,
@@ -1059,6 +1060,130 @@ fn mark_atomics(words: &[u32]) -> Option<Vec<u32>> {
                 let texel = [inst.operand(5), mark, mark, mark];
                 let texel = out.value(op::COMPOSITE_CONSTRUCT, vector, &texel);
                 out.emit(op::IMAGE_WRITE, &[image, coordinate, texel]);
+            }
+            _ => out.emit(inst.opcode, inst.words),
+        }
+    }
+    finished(out)
+}
+
+/// The module where a vector the workgroup shares, or each of an array of them,
+/// is an array of its components when an atomic operation reaches one of those:
+/// neither naga nor Metal has an atomic component.
+///
+/// shortcut: only vectors in shared memory, reached from the function that uses
+/// them; one in a buffer needs its layout kept, add it once a shader has one.
+fn split_atomic_vectors(words: &[u32]) -> Option<Vec<u32>> {
+    const TYPE_ARRAY: u32 = 28;
+    const CONSTANT: u32 = 43;
+    const WORKGROUP: u32 = 4;
+    /// `OpAtomicLoad` to `OpAtomicXor`; only the store has no result.
+    const ATOMICS: std::ops::RangeInclusive<u32> = 227..=242;
+    const ATOMIC_STORE: u32 = 228;
+    let source = instructions(words)?;
+    let types: HashMap<u32, &Instruction<'_>> = source
+        .iter()
+        .filter(|inst| matches!(inst.opcode, op::TYPE_VECTOR | TYPE_ARRAY | op::TYPE_POINTER))
+        .map(|inst| (inst.operand(0), inst))
+        .collect();
+    // Each shared variable made of vectors: the vector, and the length of the
+    // array when it is in one.
+    let shared: HashMap<u32, (&Instruction<'_>, Option<u32>)> = source
+        .iter()
+        .filter(|inst| inst.opcode == op::VARIABLE && inst.operand(2) == WORKGROUP)
+        .filter_map(|inst| {
+            let held = types.get(&types.get(&inst.operand(0))?.operand(2))?;
+            let (vector, length) = match held.opcode {
+                TYPE_ARRAY => (*types.get(&held.operand(1))?, Some(held.operand(2))),
+                _ => (*held, None),
+            };
+            (vector.opcode == op::TYPE_VECTOR).then_some((inst.operand(1), (vector, length)))
+        })
+        .collect();
+    // Each pointer into one: the variable, and whether it is to a component.
+    let mut pointers: HashMap<u32, (u32, bool)> = HashMap::default();
+    for inst in source.iter().filter(|inst| inst.opcode == op::ACCESS_CHAIN) {
+        if let Some((_, length)) = shared.get(&inst.operand(2)) {
+            let indices = inst.words.len().checked_sub(3)?;
+            let component = indices > usize::from(length.is_some());
+            pointers.insert(inst.operand(1), (inst.operand(2), component));
+        }
+    }
+    let split: HashSet<u32> = source
+        .iter()
+        .filter(|inst| ATOMICS.contains(&inst.opcode))
+        .filter_map(|inst| {
+            let at = if inst.opcode == ATOMIC_STORE { 0 } else { 2 };
+            let (variable, component) = pointers.get(&inst.operand(at))?;
+            component.then_some(*variable)
+        })
+        .collect();
+    if split.is_empty() {
+        return None;
+    }
+
+    let mut out = writer(words)?;
+    // The pointers to a component and to all of them, and the indices, by
+    // variable.
+    let mut made: HashMap<u32, (u32, u32, Vec<u32>)> = HashMap::default();
+    for inst in &source {
+        // The variable a load or a store takes a whole vector of.
+        let whole = |pointer: u32| match pointers.get(&pointer) {
+            Some((variable, false)) if split.contains(variable) => Some(*variable),
+            None if split.contains(&pointer) => Some(pointer),
+            _ => None,
+        };
+        match inst.opcode {
+            op::VARIABLE if split.contains(&inst.operand(1)) => {
+                let (vector, length) = shared.get(&inst.operand(1))?;
+                let (scalar, count) = (vector.operand(1), vector.operand(2));
+                let mut indices = Vec::new();
+                for index in 0..count {
+                    indices.push(out.value(CONSTANT, scalar, &[index]));
+                }
+                let count = out.value(CONSTANT, scalar, &[count]);
+                let mut define = |opcode, operands: &[u32]| {
+                    let id = out.id();
+                    out.emit(opcode, &[&[id], operands].concat());
+                    id
+                };
+                let parts = define(TYPE_ARRAY, &[scalar, count]);
+                let to_one = define(op::TYPE_POINTER, &[WORKGROUP, scalar]);
+                let to_all = define(op::TYPE_POINTER, &[WORKGROUP, parts]);
+                let ty = match length {
+                    Some(length) => {
+                        let array = define(TYPE_ARRAY, &[parts, *length]);
+                        define(op::TYPE_POINTER, &[WORKGROUP, array])
+                    }
+                    None => to_all,
+                };
+                out.emit(inst.opcode, &[ty, inst.operand(1), WORKGROUP]);
+                made.insert(inst.operand(1), (to_one, to_all, indices));
+            }
+            op::ACCESS_CHAIN if whole(inst.operand(1)).is_some() => {
+                let (_, to_all, _) = made.get(&inst.operand(2))?;
+                let rest = inst.words.get(1..)?;
+                out.emit(inst.opcode, &[&[*to_all], rest].concat());
+            }
+            op::LOAD if let Some(variable) = whole(inst.operand(2)) => {
+                let (vector, _) = shared.get(&variable)?;
+                let (to_one, _, indices) = made.get(&variable)?;
+                let mut vector_of = vec![inst.operand(0), inst.operand(1)];
+                for index in indices {
+                    let one = out.value(op::ACCESS_CHAIN, *to_one, &[inst.operand(2), *index]);
+                    vector_of.push(out.value(op::LOAD, vector.operand(1), &[one]));
+                }
+                out.emit(op::COMPOSITE_CONSTRUCT, &vector_of);
+            }
+            op::STORE if let Some(variable) = whole(inst.operand(0)) => {
+                let (vector, _) = shared.get(&variable)?;
+                let (to_one, _, indices) = made.get(&variable)?;
+                for (place, index) in (0..).zip(indices) {
+                    let from = [inst.operand(1), place];
+                    let value = out.value(op::COMPOSITE_EXTRACT, vector.operand(1), &from);
+                    let one = out.value(op::ACCESS_CHAIN, *to_one, &[inst.operand(0), *index]);
+                    out.emit(op::STORE, &[one, value]);
+                }
             }
             _ => out.emit(inst.opcode, inst.words),
         }

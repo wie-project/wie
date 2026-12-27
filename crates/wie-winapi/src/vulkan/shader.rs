@@ -608,8 +608,15 @@ impl ShaderModule {
             strict_capabilities: false,
             ..naga::front::spv::Options::default()
         };
-        let mut module = naga::front::spv::Frontend::new(words.into_iter(), &options)
-            .parse()
+        // naga panics on some modules it does not support. That must not end the
+        // guest's thread, which another would then wait for without end.
+        // shortcut: a release build aborts on a panic, so there it still ends the
+        // program; upgrade when naga answers with an error.
+        let parsed = std::panic::catch_unwind(|| {
+            naga::front::spv::Frontend::new(words.into_iter(), &options).parse()
+        });
+        let mut module = parsed
+            .map_err(|_| "SPIR-V parse: naga panicked".to_owned())?
             .map_err(|error| format!("SPIR-V parse: {error}"))?;
         repair(&mut module)?;
         Self::new(module)
@@ -980,6 +987,19 @@ mod tests {
         let mut back = [0; 4];
         if run(&stage, &mut back) {
             assert_eq!(back.map(f32::from_bits), [0.25, 2.0, 15872.0, 5.0]);
+        }
+    }
+
+    /// An atomic operation on one component of a shared vector, among reads and
+    /// writes of all of it.
+    #[test]
+    fn a_shared_vector_has_atomic_components() {
+        let compute = naga::ShaderStage::Compute;
+        let stage = stage(&fixtures::masks_kernel(), compute, None);
+        let mut value = [1, 0];
+        if run(&stage, &mut value) {
+            // (4, 8), with 3 joined to the component the buffer names.
+            assert_eq!(value, [4, 11]);
         }
     }
 
