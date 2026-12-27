@@ -544,6 +544,16 @@ pub(crate) fn dispatch_worker_policy(
                     },
                 ));
             }
+            let e = match e.downcast() {
+                Ok(WinApiControlSignal::PrintJobBridgeRequested { request }) => {
+                    let caller_tid = winapi_state.active_tid();
+                    return Ok(crate::session::pump::run_print_job_bridge(
+                        core, guard, caller_tid, request,
+                    ));
+                }
+                Ok(other) => other.into(),
+                Err(e) => e,
+            };
             tracing::warn!(
                 tid = format_args!("{:#x}", winapi_state.active_tid()),
                 library = %resolved.library,
