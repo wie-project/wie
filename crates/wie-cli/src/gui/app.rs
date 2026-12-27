@@ -1425,6 +1425,8 @@ impl ApplicationHandler<WieEvent> for WieApp {
                 );
                 if let Some(handle) = self.handle.as_ref()
                     && let Some((hwnd, _)) = handle.menu_window()
+                    // Not behind a modal dialog.
+                    && handle.window_enabled(hwnd)
                 {
                     handle.post_message(hwnd, input::WM_COMMAND, u64::from(id), 0);
                 }
