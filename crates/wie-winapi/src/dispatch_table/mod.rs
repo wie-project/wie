@@ -104,8 +104,35 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    // GDI32 — device contexts, bitmaps, blits, text (string dispatch).
     if library.eq_ignore_ascii_case("gdi32.dll")
         && let Some(r) = crate::gdi32::dispatch_gdi32_extra(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // CLR HOSTING — `mscoree.dll` and the two runtime aliases it answers for
+    // (`mscorwks.dll` is the CLR 2 runtime, `clr.dll` the CLR 4 one; on Windows
+    // both forward into the shim, so all three names reach one module). Its
+    // `ICLR*` vtable slots arrive here too, because `fake_va` routes the whole
+    // extended-COM CLR window to `"mscoree.dll"`.
+    if (library.eq_ignore_ascii_case("mscoree.dll")
+        || library.eq_ignore_ascii_case("mscorwks.dll")
+        || library.eq_ignore_ascii_case("clr.dll"))
+        && let Some(r) = crate::clr::dispatch_mscoree(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // FUSION — assembly naming, the GAC and enumeration (`fusion.dll`).
+    if library.eq_ignore_ascii_case("fusion.dll")
+        && let Some(r) = crate::clr::dispatch_fusion(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // WIN32U — the NT syscall layer user32/gdi32 sit on. Wine's PE DLLs import
+    // it directly; every export bridges onto the user32/gdi32 handler that
+    // already implements the call, or answers as a traced stub.
+    if library.eq_ignore_ascii_case("win32u.dll")
+        && let Some(r) = crate::win32u::dispatch(ctx, name)?
     {
         return Ok(r);
     }
@@ -341,6 +368,16 @@ pub fn dispatch_winapi(
     }
     if library.eq_ignore_ascii_case("dinput8.dll")
         && let Some(r) = crate::dinput::dispatch_object_method(ctx, name)?
+    {
+        return Ok(r);
+    }
+    // WINDOWS RUNTIME — `combase.dll` (`RoInitialize`, the six `HSTRING`
+    // exports, `RoGetActivationFactory`/`RoActivateInstance`, and every
+    // `IWinRT_*` vtable slot `fake_va` routes here), plus the 10 companion
+    // DLLs and the 29 `windows.*.dll` activation servers. One arm for all of
+    // them: the library name is what tells the router which server answered.
+    if crate::winrt::is_winrt_library(library)
+        && let Some(r) = crate::winrt::dispatch_winrt(ctx, library, name)?
     {
         return Ok(r);
     }

@@ -26,6 +26,9 @@ pub mod bottle;
 )]
 mod capability;
 pub mod clipboard;
+// The .NET / CLR hosting DLLs (`mscoree.dll`, `mscorwks.dll`, `clr.dll`,
+// `fusion.dll`) backed by `wie-clr`.
+pub mod clr;
 pub mod color;
 pub mod console;
 pub mod crt;
@@ -103,11 +106,19 @@ pub mod user32;
 pub mod version;
 pub mod vfs;
 pub mod wake;
+// The NT syscall layer `user32`/`gdi32` sit on: a pure bridge onto their
+// handlers, plus the D3DKMT adapter thunks (`crate::win32u`).
+pub mod win32u;
 mod win64_args;
 pub mod winhttp;
 pub mod wininet;
 pub mod winmm;
 pub mod winspool;
+// The Windows Runtime host stack: `combase.dll` (`Ro*` activation, `HSTRING`,
+// `IWinRT_*` vtable slots), the 10 companion DLLs and the 29 `windows.*.dll`
+// servers (28 families plus `windows.ui.xaml.dll`, the pure-Rust retained UI
+// engine).
+pub mod winrt;
 pub mod wpcap;
 pub mod ws2_32;
 pub use bottle::{bottle_root_from_env, drive_d_from_env, guest_path_to_host};

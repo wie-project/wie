@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/wie-pe",
+    "crates/wie-clr",
     "crates/wie-runtime",
     "crates/wie-winapi",
     "crates/wie-cli",

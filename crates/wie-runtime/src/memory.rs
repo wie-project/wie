@@ -70,7 +70,15 @@ pub struct RuntimeMemoryLayout {
     /// tagged heap-metadata accesses). Shadow base/size derive from this.
     pub process_heap_shadow_delta: u64,
     // ── hook window ──────────────────────────────────────────────────────
-    /// Fake-API stop window (dense kind|payload encoding; see wie_winapi::fake_va).
+    /// Host-stop window: the dense kind|payload encoding (see
+    /// `wie_winapi::fake_va`) in its upper 4 MiB, the extended-COM window in the
+    /// 16 MiB below it.
+    ///
+    /// One region, not two, because a `wie_cpu` hook window is a single
+    /// contiguous range with one stop bit per guest byte: splitting the dense
+    /// window from a remote extended one would need a bitmap of the gap (a
+    /// window 256 GiB away costs ~34 GiB of bitmap). Adjacency keeps it at
+    /// 2.5 MiB.
     pub fake_api: LayoutRegion,
     /// Return trampoline for guest window procedures; must lie inside `fake_api`.
     pub callback_return_trampoline_va: u64,
@@ -129,12 +137,16 @@ impl RuntimeMemoryLayout {
     /// Default layout for PE64 sessions (addresses avoid common ImageBase values).
     #[must_use]
     pub const fn default() -> Self {
-        // 4 MiB window: dense kind|payload encoding (see wie_winapi::fake_va).
+        // 20 MiB host-stop window: the extended-COM half (16 MiB, 20-bit
+        // payload) sits directly below the dense kind|payload half (4 MiB), so
+        // one contiguous `install_runtime_hooks` range covers both. Adjacency is
+        // the reason the extended base is derived rather than remote — a hook
+        // window costs one stop bit per guest byte of its whole range.
         let fake_api = LayoutRegion {
             name: "fake_api",
             kind: RegionKind::FakeApi,
-            base: wie_winapi::port::FAKE_API_BASE,
-            size: wie_winapi::port::FAKE_API_SIZE,
+            base: wie_winapi::port::COM_EXT_BASE,
+            size: wie_winapi::port::COM_EXT_SIZE + wie_winapi::port::FAKE_API_SIZE,
             perms: RwxPerms::ALL,
         };
         // Must not collide with common PE ImageBase values (0x400000 and
@@ -567,10 +579,13 @@ pub const DEFAULT_LAYOUT: RuntimeMemoryLayout = RuntimeMemoryLayout::default();
 /// and the default env-strings block cannot drift apart.
 const SDL_DIRECTINPUT_ENV_PAIR: (&str, &str) = ("SDL_DIRECTINPUT_ENABLED", "0");
 
-/// Fake API address region base.
-pub const FAKE_API_BASE: u64 = DEFAULT_LAYOUT.fake_api.base;
-/// Fake API address region size.
-pub const FAKE_API_SIZE: usize = DEFAULT_LAYOUT.fake_api.size;
+/// Fake API address region base (the dense encoding window, not the whole
+/// host-stop region: that starts [`COM_EXT_SIZE`](wie_winapi::port::COM_EXT_SIZE)
+/// lower, at the extended-COM base).
+pub const FAKE_API_BASE: u64 = wie_winapi::port::FAKE_API_BASE;
+/// Fake API address region size (dense window only; the host-stop region is
+/// `COM_EXT_SIZE + FAKE_API_SIZE`).
+pub const FAKE_API_SIZE: usize = wie_winapi::port::FAKE_API_SIZE;
 /// Fake process heap handle.
 pub const PROCESS_HEAP_HANDLE: u64 = DEFAULT_LAYOUT.process_heap_handle;
 /// Fake process heap base.

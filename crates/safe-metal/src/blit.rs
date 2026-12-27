@@ -20,6 +20,7 @@ use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MT
 use crate::buffer::Buffer;
 use crate::command::{CommandBuffer, EncoderGuard};
 use crate::error::{Error, Result, check_range};
+use crate::sync::Fence;
 use crate::texture::{PixelFormat, Texture};
 
 /// An open blit encoder. Every copy is recorded immediately; nothing runs until
@@ -53,6 +54,17 @@ pub fn begin(command_buffer: &CommandBuffer) -> Result<BlitEncoder<'_>> {
 }
 
 impl BlitEncoder<'_> {
+    /// The underlying Metal object, or an error once the encoder has ended.
+    ///
+    /// Sibling modules (`query`) record on the same encoder through this, so
+    /// that the ended check happens in one place.
+    pub(crate) fn raw_encoder(&self) -> Result<&ProtocolObject<dyn MTLBlitCommandEncoder>> {
+        if self.ended {
+            return Err(Error::InvalidArgument("blit encoder already ended"));
+        }
+        Ok(&self.raw)
+    }
+
     /// Copy `size` bytes between buffers.
     pub fn copy_buffer_to_buffer(
         &self,
@@ -203,6 +215,27 @@ impl BlitEncoder<'_> {
         check_range("blit fill", offset, len, buffer.len())?;
         let range = NSRange::new(to_ns(offset)?, to_ns(len)?);
         self.raw.fillBuffer_range_value(buffer.raw(), range, value);
+        Ok(())
+    }
+
+    /// Publish everything this encoder has recorded so far to any encoder that
+    /// waits on `fence`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when the encoder has already ended.
+    pub fn update_fence(&self, fence: &Fence) -> Result<()> {
+        self.raw_encoder()?.updateFence(fence.raw());
+        Ok(())
+    }
+
+    /// Hold everything this encoder records from here until `fence` is updated.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when the encoder has already ended.
+    pub fn wait_for_fence(&self, fence: &Fence) -> Result<()> {
+        self.raw_encoder()?.waitForFence(fence.raw());
         Ok(())
     }
 

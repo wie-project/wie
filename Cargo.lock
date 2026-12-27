@@ -2852,6 +2852,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wie-clr"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "thiserror 2.0.18",
+ "tracing",
+ "wie-pe",
+]
+
+[[package]]
 name = "wie-cpu"
 version = "0.1.0"
 dependencies = [
@@ -2915,6 +2925,7 @@ dependencies = [
  "strum",
  "thiserror 2.0.18",
  "tracing",
+ "wie-clr",
  "wie-cpu",
  "wie-pe",
  "zerocopy",

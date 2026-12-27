@@ -43,9 +43,11 @@ use bytemuck::Pod;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCullMode, MTLIndexType,
-    MTLLoadAction, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLResource,
-    MTLScissorRect, MTLStorageMode, MTLStoreAction, MTLTriangleFillMode, MTLViewport, MTLWinding,
+    MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCullMode,
+    MTLDrawIndexedPrimitivesIndirectArguments, MTLDrawPrimitivesIndirectArguments, MTLIndexType,
+    MTLLoadAction, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderStages, MTLResource, MTLScissorRect, MTLStorageMode, MTLStoreAction,
+    MTLTriangleFillMode, MTLViewport, MTLWinding,
 };
 
 use crate::buffer::Buffer;
@@ -53,7 +55,9 @@ use crate::command::{CommandBuffer, EncoderGuard};
 use crate::depth_stencil::DepthStencilState;
 use crate::error::{Error, Result, check_range};
 use crate::pipeline::{PipelineInfo, RenderPipelineState, VertexFetch};
+use crate::query::VISIBILITY_SLOT_LEN;
 use crate::sampler::SamplerState;
+use crate::sync::Fence;
 use crate::texture::{PixelFormat, Texture, TextureUsage};
 
 /// Colour attachments Metal allows in one render pass.
@@ -67,6 +71,21 @@ const MAX_TEXTURE_SLOTS: u32 = 31;
 const MAX_SAMPLER_SLOTS: u32 = 16;
 /// Largest payload `setVertexBytes`/`setFragmentBytes` accepts.
 const MAX_INLINE_BYTES: usize = 4096;
+/// Bytes one indirect draw reads from its argument buffer.
+const INDIRECT_PRIMITIVES_ARGS_LEN: u64 = size_of::<MTLDrawPrimitivesIndirectArguments>() as u64;
+/// Bytes one indirect indexed draw reads from its argument buffer.
+const INDIRECT_INDEXED_ARGS_LEN: u64 =
+    size_of::<MTLDrawIndexedPrimitivesIndirectArguments>() as u64;
+/// Alignment Metal requires of an indirect draw's buffer offset.
+const INDIRECT_ARGS_ALIGNMENT: u64 = 4;
+/// Every stage a render pass runs, which is what a whole-pass fence covers.
+///
+/// objc2-metal exposes only the per-stage `updateFence:afterStages:` and
+/// `waitForFence:beforeStages:` on a render encoder, so the plain
+/// `updateFence:` a D3D barrier expects is expressed by naming all stages.
+pub(crate) const ALL_RENDER_STAGES: MTLRenderStages = MTLRenderStages::Vertex
+    .union(MTLRenderStages::Fragment)
+    .union(MTLRenderStages::Tile);
 
 /// The primitive a draw assembles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -275,6 +294,11 @@ pub enum StoreAction {
     Store,
     /// Discard them.
     DontCare,
+    /// Resolve the multisampled attachment into its
+    /// [`ColorAttachment::with_resolve_texture`] and discard the samples.
+    MultisampleResolve,
+    /// Resolve into the resolve texture *and* keep the samples.
+    StoreAndMultisampleResolve,
 }
 
 impl StoreAction {
@@ -282,7 +306,17 @@ impl StoreAction {
         match self {
             Self::Store => MTLStoreAction::Store,
             Self::DontCare => MTLStoreAction::DontCare,
+            Self::MultisampleResolve => MTLStoreAction::MultisampleResolve,
+            Self::StoreAndMultisampleResolve => MTLStoreAction::StoreAndMultisampleResolve,
         }
+    }
+
+    /// Whether this action is the resolve half of `MultisampleResolve`.
+    fn is_resolve(self) -> bool {
+        matches!(
+            self,
+            Self::MultisampleResolve | Self::StoreAndMultisampleResolve
+        )
     }
 }
 
@@ -293,6 +327,7 @@ pub struct ColorAttachment<'a> {
     mip_level: u32,
     load: ColorLoad,
     store: StoreAction,
+    resolve_texture: Option<&'a Texture>,
 }
 
 impl<'a> ColorAttachment<'a> {
@@ -303,7 +338,25 @@ impl<'a> ColorAttachment<'a> {
             mip_level: 0,
             load: ColorLoad::Load,
             store: StoreAction::Store,
+            resolve_texture: None,
         }
+    }
+
+    /// Resolve the multisampled `texture` into `resolve` when the pass ends.
+    ///
+    /// `resolve` must be single-sample, the same size and format as this
+    /// attachment, and created with [`TextureUsage::RENDER_TARGET`]; its mip
+    /// level 0 receives the result. The store action is raised to
+    /// [`StoreAction::StoreAndMultisampleResolve`] so that the samples survive
+    /// as well, which is what a `D3D11_RESOLVE`-then-read sequence needs; choose
+    /// [`StoreAction::MultisampleResolve`] with [`Self::with_store`] to drop
+    /// them instead.
+    pub fn with_resolve_texture(mut self, resolve: &'a Texture) -> Self {
+        self.resolve_texture = Some(resolve);
+        if !self.store.is_resolve() {
+            self.store = StoreAction::StoreAndMultisampleResolve;
+        }
+        self
     }
 
     /// Render into `mip_level` instead of the base level.
@@ -393,6 +446,10 @@ pub struct RenderPassDescriptor<'a> {
     colors: Vec<ColorAttachment<'a>>,
     depth: Option<DepthAttachment<'a>>,
     stencil: Option<StencilAttachment<'a>>,
+    /// Where occlusion-query results land. Set through
+    /// [`crate::query::RenderPassDescriptor::visibility_result_buffer`], so the
+    /// mode and the buffer are described in one place.
+    pub(crate) visibility: Option<&'a Buffer>,
 }
 
 impl fmt::Debug for RenderPassDescriptor<'_> {
@@ -401,6 +458,7 @@ impl fmt::Debug for RenderPassDescriptor<'_> {
             .field("colors", &self.colors.len())
             .field("has_depth", &self.depth.is_some())
             .field("has_stencil", &self.stencil.is_some())
+            .field("has_visibility", &self.visibility.is_some())
             .finish()
     }
 }
@@ -448,6 +506,8 @@ struct PassTarget {
     color_formats: [Option<PixelFormat>; MAX_COLOR_ATTACHMENTS],
     depth_format: Option<PixelFormat>,
     stencil_format: Option<PixelFormat>,
+    /// Byte length of the pass's visibility result buffer, when it has one.
+    visibility_capacity: Option<u64>,
 }
 
 impl PassTarget {
@@ -459,6 +519,7 @@ impl PassTarget {
             color_formats: [None; MAX_COLOR_ATTACHMENTS],
             depth_format: None,
             stencil_format: None,
+            visibility_capacity: None,
         }
     }
 
@@ -507,6 +568,57 @@ fn extent(texture: &Texture, level: u32) -> Result<(u32, u32, u32)> {
 }
 
 impl RenderPassDescriptor<'_> {
+    /// Check one colour attachment's MSAA resolve target against the attachment
+    /// it resolves.
+    fn validate_resolve(
+        &self,
+        attachment: &ColorAttachment<'_>,
+        width: u32,
+        height: u32,
+        samples: u32,
+    ) -> Result<()> {
+        let Some(resolve) = attachment.resolve_texture else {
+            if attachment.store.is_resolve() {
+                return Err(Error::InvalidArgument(
+                    "a resolve store action needs a resolve texture",
+                ));
+            }
+            return Ok(());
+        };
+        if samples <= 1 {
+            return Err(Error::InvalidArgument(
+                "a resolve target needs a multisampled colour attachment",
+            ));
+        }
+        if !attachment.store.is_resolve() {
+            return Err(Error::InvalidArgument(
+                "a resolve texture needs a resolve store action",
+            ));
+        }
+        if resolve.sample_count() != 1 {
+            return Err(Error::InvalidArgument(
+                "a resolve texture must be single-sample",
+            ));
+        }
+        if !resolve.usage().contains(TextureUsage::RENDER_TARGET) {
+            return Err(Error::InvalidArgument(
+                "resolve texture was not created with RENDER_TARGET usage",
+            ));
+        }
+        if resolve.format != attachment.texture.format {
+            return Err(Error::InvalidArgument(
+                "resolve texture format differs from its colour attachment",
+            ));
+        }
+        let (resolve_width, resolve_height, _) = extent(resolve, 0)?;
+        if resolve_width != width || resolve_height != height {
+            return Err(Error::InvalidArgument(
+                "resolve texture differs in size from its colour attachment",
+            ));
+        }
+        Ok(())
+    }
+
     /// Check the description and fold it into the target every draw must match.
     fn validate(&self) -> Result<PassTarget> {
         if self.colors.is_empty() && self.depth.is_none() && self.stencil.is_none() {
@@ -521,9 +633,9 @@ impl RenderPassDescriptor<'_> {
         }
         let mut target = PassTarget::empty();
         for (index, attachment) in self.colors.iter().enumerate() {
-            if attachment.texture.format.is_depth() {
+            if attachment.texture.format.is_depth() || attachment.texture.format.has_stencil() {
                 return Err(Error::InvalidArgument(
-                    "colour attachment uses a depth format",
+                    "colour attachment uses a depth or stencil format",
                 ));
             }
             if !attachment
@@ -536,6 +648,7 @@ impl RenderPassDescriptor<'_> {
                 ));
             }
             let (width, height, samples) = extent(attachment.texture, attachment.mip_level)?;
+            self.validate_resolve(attachment, width, height, samples)?;
             target.fit(width, height, samples)?;
             if let Some(slot) = target.color_formats.get_mut(index) {
                 *slot = Some(attachment.texture.format);
@@ -587,6 +700,14 @@ impl RenderPassDescriptor<'_> {
             target.fit(width, height, samples)?;
             target.stencil_format = Some(stencil.texture.format);
         }
+        if let Some(visibility) = self.visibility {
+            if visibility.len < VISIBILITY_SLOT_LEN {
+                return Err(Error::InvalidArgument(
+                    "a visibility result buffer needs room for one 64-bit counter",
+                ));
+            }
+            target.visibility_capacity = Some(visibility.len);
+        }
         Ok(target)
     }
 }
@@ -617,6 +738,9 @@ fn build_metal_descriptor(
         slot.setLoadAction(action);
         slot.setStoreAction(attachment.store.to_mtl());
         slot.setClearColor(color);
+        if let Some(resolve) = attachment.resolve_texture {
+            slot.setResolveTexture(Some(resolve.raw()));
+        }
     }
     if let Some(depth) = &pass.depth {
         let slot = descriptor.depthAttachment();
@@ -626,6 +750,7 @@ fn build_metal_descriptor(
         slot.setStoreAction(depth.store.to_mtl());
         slot.setClearDepth(clear);
     }
+    descriptor.setVisibilityResultBuffer(pass.visibility.map(Buffer::raw));
     if let Some(stencil) = &pass.stencil {
         let slot = descriptor.stencilAttachment();
         let (action, clear) = stencil.load.to_mtl();
@@ -796,13 +921,22 @@ impl RenderEncoder<'_> {
         self.state.stats
     }
 
+    /// Byte length of the pass's visibility result buffer, when it has one.
+    pub(crate) fn visibility_capacity(&self) -> Option<u64> {
+        self.state.target.visibility_capacity
+    }
+
     fn finish(&mut self) {
         if let Some(raw) = self.raw.take() {
             raw.endEncoding();
         }
     }
 
-    fn encoder(&self) -> Result<&ProtocolObject<dyn MTLRenderCommandEncoder>> {
+    /// The underlying Metal object, or an error once the pass has ended.
+    ///
+    /// Sibling modules (`argument`, `query`) record on the same encoder through
+    /// this, so that the ended check happens in one place.
+    pub(crate) fn raw_encoder(&self) -> Result<&ProtocolObject<dyn MTLRenderCommandEncoder>> {
         self.raw
             .as_deref()
             .ok_or(Error::InvalidArgument("render encoder already ended"))
@@ -1012,7 +1146,7 @@ impl RenderEncoder<'_> {
 
     #[expect(unsafe_code, reason = "setVertex/FragmentTexture take an index")]
     fn bind_texture(&mut self, stage: Stage, index: u32, texture: &Texture) -> Result<()> {
-        let encoder = self.encoder()?;
+        let encoder = self.raw_encoder()?;
         let slot_index = argument_index(index, MAX_TEXTURE_SLOTS, "texture argument index")?;
         // SAFETY: `slot_index` is below Metal's 31 texture slots and the caller
         // keeps `texture` alive while the command buffer may reference it.
@@ -1048,7 +1182,7 @@ impl RenderEncoder<'_> {
 
     #[expect(unsafe_code, reason = "setVertex/FragmentSampler take an index")]
     fn bind_sampler(&mut self, stage: Stage, index: u32, sampler: &SamplerState) -> Result<()> {
-        let encoder = self.encoder()?;
+        let encoder = self.raw_encoder()?;
         let slot_index = argument_index(index, MAX_SAMPLER_SLOTS, "sampler argument index")?;
         // SAFETY: `slot_index` is below Metal's 16 sampler slots, and sampler
         // state objects are immutable once created.
@@ -1215,7 +1349,7 @@ impl RenderEncoder<'_> {
                 "blend colour components must be finite",
             ));
         }
-        let encoder = self.encoder()?;
+        let encoder = self.raw_encoder()?;
         encoder.setBlendColorRed_green_blue_alpha(color[0], color[1], color[2], color[3]);
         Ok(())
     }
@@ -1410,6 +1544,199 @@ impl RenderEncoder<'_> {
             base_vertex,
             base_instance,
         )
+    }
+
+    /// Draw `vertex_count` vertices of `primitive`, once per instance, with a
+    /// base instance.
+    ///
+    /// This is [`RenderEncoder::draw_primitives`] under the name the D3D
+    /// `DrawInstanced` and `DrawInstancedIndirect` paths use, so the mapping
+    /// from a D3D call to a Metal one needs no second validation path.
+    ///
+    /// # Errors
+    ///
+    /// As [`RenderEncoder::draw_primitives`].
+    pub fn draw_primitives_instanced(
+        &mut self,
+        primitive: PrimitiveType,
+        vertex_start: u32,
+        vertex_count: u32,
+        instance_count: u32,
+        base_instance: u32,
+    ) -> Result<()> {
+        self.draw_primitives(
+            primitive,
+            vertex_start,
+            vertex_count,
+            instance_count,
+            base_instance,
+        )
+    }
+
+    /// Draw with indices, once per instance, with a base vertex and instance.
+    ///
+    /// This is [`RenderEncoder::draw_indexed_primitives`] under the D3D
+    /// `DrawIndexedInstanced` name, so both spellings share one validation path.
+    ///
+    /// # Errors
+    ///
+    /// As [`RenderEncoder::draw_indexed_primitives`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parameters mirror the Metal draw call"
+    )]
+    pub fn draw_indexed_primitives_instanced(
+        &mut self,
+        primitive: PrimitiveType,
+        index_count: u32,
+        index_type: IndexType,
+        index_buffer: &Buffer,
+        index_offset: u64,
+        vertex_range: IndexRange,
+        instance_count: u32,
+        base_vertex: i32,
+        base_instance: u32,
+    ) -> Result<()> {
+        self.draw_indexed_primitives(
+            primitive,
+            index_count,
+            index_type,
+            index_buffer,
+            index_offset,
+            vertex_range,
+            instance_count,
+            base_vertex,
+            base_instance,
+        )
+    }
+
+    /// Draw, reading the vertex and instance counts from `indirect_buffer`.
+    ///
+    /// Metal reads one `MTLDrawPrimitivesIndirectArguments` — vertex count,
+    /// instance count, vertex start, base instance — from `indirect_offset`. A
+    /// zero count on the GPU issues nothing, exactly as a zero count passed
+    /// directly does.
+    ///
+    /// The counts are only known to the GPU, so the vertex fetches cannot be
+    /// bounds-checked the way an explicit count allows: a count in the buffer
+    /// that is larger than the bound vertex buffers reaches past them. What is
+    /// checked here is that the argument itself is aligned and inside the buffer,
+    /// and that a pipeline is bound.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MissingBinding`] when no pipeline is bound,
+    /// [`Error::InvalidArgument`] when the offset is not four-byte aligned, and
+    /// [`Error::OutOfBounds`] when the arguments reach past the buffer.
+    #[expect(
+        unsafe_code,
+        reason = "drawPrimitives:indirectBuffer:indirectBufferOffset: is unsafe in objc2-metal"
+    )]
+    pub fn draw_primitives_indirect(
+        &mut self,
+        primitive: PrimitiveType,
+        indirect_buffer: &Buffer,
+        indirect_offset: u64,
+    ) -> Result<()> {
+        let (encoder, state) = self.parts()?;
+        ready_pipeline(&state.pipeline)?;
+        check_indirect_arguments(
+            indirect_buffer,
+            indirect_offset,
+            INDIRECT_PRIMITIVES_ARGS_LEN,
+        )?;
+        // SAFETY: a pipeline is bound, and the argument struct the GPU reads at
+        // `indirect_offset` was checked to lie inside the bound buffer.
+        unsafe {
+            encoder.drawPrimitives_indirectBuffer_indirectBufferOffset(
+                primitive.to_mtl(),
+                indirect_buffer.raw(),
+                nsu_u64(indirect_offset),
+            );
+        }
+        bump(&mut state.stats.draws);
+        Ok(())
+    }
+
+    /// Draw with indices, reading the counts from `indirect_buffer`.
+    ///
+    /// Metal reads one `MTLDrawIndexedPrimitivesIndirectArguments` — index
+    /// count, instance count, first index, base vertex, base instance — from
+    /// `indirect_offset`.
+    ///
+    /// As with [`RenderEncoder::draw_primitives_indirect`], the counts are on
+    /// the GPU, so neither the index list nor the vertex fetches can be
+    /// bounds-checked; only the argument itself and the alignment of the index
+    /// offset are. Counts written into `indirect_buffer` by a compute pass are
+    /// the normal case here, and are why this crate cannot check them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MissingBinding`] when no pipeline is bound,
+    /// [`Error::InvalidArgument`] when either offset is misaligned, and
+    /// [`Error::OutOfBounds`] when the arguments or the first index reach past
+    /// their buffer.
+    #[expect(
+        unsafe_code,
+        reason = "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset: is unsafe in objc2-metal"
+    )]
+    pub fn draw_indexed_primitives_indirect(
+        &mut self,
+        primitive: PrimitiveType,
+        index_type: IndexType,
+        index_buffer: &Buffer,
+        index_offset: u64,
+        indirect_buffer: &Buffer,
+        indirect_offset: u64,
+    ) -> Result<()> {
+        let (encoder, state) = self.parts()?;
+        ready_pipeline(&state.pipeline)?;
+        // One index is enough to prove the offset is aligned and inside the
+        // buffer; the count that would size the real range is on the GPU.
+        check_index_buffer(1, index_type, index_buffer, index_offset)?;
+        check_indirect_arguments(indirect_buffer, indirect_offset, INDIRECT_INDEXED_ARGS_LEN)?;
+        // SAFETY: a pipeline is bound, the index offset lies inside the index
+        // buffer on an index boundary, and the argument struct the GPU reads at
+        // `indirect_offset` was checked to lie inside its buffer.
+        unsafe {
+            encoder.drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
+                primitive.to_mtl(),
+                index_type.to_mtl(),
+                index_buffer.raw(),
+                nsu_u64(index_offset),
+                indirect_buffer.raw(),
+                nsu_u64(indirect_offset),
+            );
+        }
+        bump(&mut state.stats.draws);
+        Ok(())
+    }
+
+    /// Publish everything this pass has encoded so far to any encoder that
+    /// waits on `fence`.
+    ///
+    /// This is the barrier half of a D3D12 resource barrier: the draw or
+    /// dispatch recorded before the update is ordered before whatever an encoder
+    /// that waits on the same fence records after it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when the pass has already ended.
+    pub fn update_fence(&mut self, fence: &Fence) -> Result<()> {
+        self.raw_encoder()?
+            .updateFence_afterStages(fence.raw(), ALL_RENDER_STAGES);
+        Ok(())
+    }
+
+    /// Hold everything this pass encodes from here until `fence` is updated.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when the pass has already ended.
+    pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<()> {
+        self.raw_encoder()?
+            .waitForFence_beforeStages(fence.raw(), ALL_RENDER_STAGES);
+        Ok(())
     }
 }
 
@@ -1643,6 +1970,17 @@ fn check_index_buffer(
     check_range("index buffer", index_offset, bytes, index_buffer.len)
 }
 
+/// Check that the indirect draw arguments the GPU will read are aligned and
+/// inside `buffer`.
+fn check_indirect_arguments(buffer: &Buffer, offset: u64, len: u64) -> Result<()> {
+    if !offset.is_multiple_of(INDIRECT_ARGS_ALIGNMENT) {
+        return Err(Error::InvalidArgument(
+            "indirect draw arguments must be four-byte aligned",
+        ));
+    }
+    check_range("indirect draw arguments", offset, len, buffer.len)
+}
+
 /// Check an indexed draw's vertex fetches and report the element count to use.
 fn check_indexed_vertices(
     fetches: &[VertexFetch],
@@ -1772,7 +2110,7 @@ mod tests {
 
     use super::{
         ColorAttachment, ColorLoad, CullMode, IndexRange, IndexType, PrimitiveType,
-        RenderPassDescriptor, begin,
+        RenderPassDescriptor, StoreAction, begin,
     };
     use crate::blit;
     use crate::buffer::{Buffer, StorageMode};
@@ -1785,6 +2123,7 @@ mod tests {
         VertexAttribute, VertexBufferLayout, VertexDescriptor, VertexFormat,
     };
     use crate::ring::RingBuffer;
+    use crate::sync::Fence;
     use crate::texture::{PixelFormat, Texture, TextureDescriptor, TextureUsage};
 
     const WIDTH: u32 = 4;
@@ -2406,7 +2745,7 @@ mod tests {
         let error = begin(&command_buffer, &pass).expect_err("a depth format cannot be colour");
         assert_eq!(
             error,
-            Error::InvalidArgument("colour attachment uses a depth format")
+            Error::InvalidArgument("colour attachment uses a depth or stencil format")
         );
     }
 
@@ -2589,5 +2928,315 @@ mod tests {
             .draw_primitives(PrimitiveType::Triangle, 0, 0, 1, 0)
             .expect("zero vertices is a no-op without a pipeline");
         assert_eq!(encoder.end().draws, 0);
+    }
+
+    /// A pass that clears every texture it is given to the standard colour.
+    fn mrt_pass<'a>(textures: &'a [Texture]) -> RenderPassDescriptor<'a> {
+        let mut pass = RenderPassDescriptor::new();
+        for texture in textures {
+            pass.push_color(ColorAttachment::new(texture).with_load(ColorLoad::Clear {
+                red: CLEAR_RED,
+                green: CLEAR_GREEN,
+                blue: CLEAR_BLUE,
+                alpha: 1.0,
+            }))
+            .expect("a colour attachment");
+        }
+        pass
+    }
+
+    #[test]
+    fn eight_colour_attachments_take_one_draw_and_a_ninth_is_rejected() {
+        let Some(gpu) = TestGpu::new() else {
+            return;
+        };
+        let textures: Vec<Texture> = (0..8)
+            .map(|_| gpu.texture(PixelFormat::Bgra8Unorm))
+            .collect();
+        let mut pass = mrt_pass(&textures);
+        assert!(
+            matches!(
+                pass.push_color(ColorAttachment::new(&textures[0])),
+                Err(Error::InvalidArgument(_))
+            ),
+            "a ninth colour attachment must be rejected"
+        );
+
+        let mut descriptor = RenderPipelineDescriptor::new(
+            gpu.library
+                .function("vertex_main")
+                .expect("vertex entry point"),
+        )
+        .with_fragment_function(
+            gpu.library
+                .function("fragment_main")
+                .expect("fragment entry point"),
+        )
+        .with_vertex_descriptor(
+            VertexDescriptor::new()
+                .with_layout(VertexBufferLayout::new(0, STRIDE))
+                .with_attribute(VertexAttribute::new(VertexFormat::Float2, 0, 0))
+                .with_attribute(VertexAttribute::new(VertexFormat::Float4, 8, 0)),
+        );
+        for index in 0..textures.len() {
+            descriptor = descriptor.with_color_attachment(
+                index,
+                PipelineColorAttachment::new(PixelFormat::Bgra8Unorm),
+            );
+        }
+        let pipeline = RenderPipelineState::new(&gpu.device, &descriptor).expect("an MRT pipeline");
+        let vertices = gpu.buffer(bytemuck::cast_slice(&TRIANGLE));
+        let command_buffer = gpu.command_buffer();
+        {
+            let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
+            encoder.set_pipeline(&pipeline).expect("pipeline");
+            encoder
+                .set_vertex_buffer(0, &vertices, 0)
+                .expect("vertex buffer");
+            encoder
+                .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .expect("one draw into eight attachments");
+            assert_eq!(encoder.end().draws, 1);
+        }
+        gpu.submit(command_buffer);
+
+        let cleared = [187, 68, 17, 255];
+        for (index, texture) in textures.iter().enumerate().skip(1) {
+            let pixels = read_pixels(texture);
+            assert_eq!(
+                pixel(&pixels, WIDTH / 2, HEIGHT / 2),
+                cleared,
+                "attachment {index} did not take the clear colour"
+            );
+        }
+        assert_eq!(
+            pixel(&read_pixels(&textures[0]), WIDTH / 2, HEIGHT / 2),
+            [0, 0, 255, 255],
+            "the draw did not reach attachment 0"
+        );
+    }
+
+    #[test]
+    fn a_multisampled_pass_resolves_into_the_single_sample_texture() {
+        let Some(gpu) = TestGpu::new() else {
+            return;
+        };
+        let samples = Texture::new(
+            &gpu.device,
+            &TextureDescriptor::new(WIDTH, HEIGHT, PixelFormat::Bgra8Unorm)
+                .with_storage_mode(crate::texture::StorageMode::Private)
+                .with_usage(TextureUsage::RENDER_TARGET)
+                .with_sample_count(4),
+        )
+        .expect("a 4x MSAA colour texture");
+        let resolved = gpu.texture(PixelFormat::Bgra8Unorm);
+        let mut pass = RenderPassDescriptor::new();
+        pass.push_color(
+            ColorAttachment::new(&samples)
+                .with_load(ColorLoad::Clear {
+                    red: CLEAR_RED,
+                    green: CLEAR_GREEN,
+                    blue: CLEAR_BLUE,
+                    alpha: 1.0,
+                })
+                .with_resolve_texture(&resolved),
+        )
+        .expect("one resolving colour attachment");
+        let command_buffer = gpu.command_buffer();
+        begin(&command_buffer, &pass)
+            .expect("a multisampled encoder")
+            .end();
+        gpu.submit(command_buffer);
+
+        let pixels = read_pixels(&resolved);
+        for index in 0..(WIDTH * HEIGHT) {
+            let start = usize::try_from(index * 4).expect("offset");
+            assert_eq!(
+                &pixels[start..start + 4],
+                &[187, 68, 17, 255],
+                "resolved pixel {index} is not the clear colour"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resolve_texture_is_checked_against_its_attachment() {
+        let Some(gpu) = TestGpu::new() else {
+            return;
+        };
+        let single = gpu.texture(PixelFormat::Bgra8Unorm);
+        let samples = Texture::new(
+            &gpu.device,
+            &TextureDescriptor::new(WIDTH, HEIGHT, PixelFormat::Bgra8Unorm)
+                .with_storage_mode(crate::texture::StorageMode::Private)
+                .with_usage(TextureUsage::RENDER_TARGET)
+                .with_sample_count(4),
+        )
+        .expect("a 4x MSAA colour texture");
+
+        // A single-sample attachment has nothing to resolve.
+        let single_resolve = gpu.texture(PixelFormat::Bgra8Unorm);
+        let mut pass = RenderPassDescriptor::new();
+        pass.push_color(ColorAttachment::new(&single).with_resolve_texture(&single_resolve))
+            .expect("attachment");
+        assert!(matches!(pass.validate(), Err(Error::InvalidArgument(_))));
+
+        // A resolve target of another format.
+        let other_format = gpu.texture(PixelFormat::Rgba8Unorm);
+        let mut pass = RenderPassDescriptor::new();
+        pass.push_color(ColorAttachment::new(&samples).with_resolve_texture(&other_format))
+            .expect("attachment");
+        assert!(matches!(pass.validate(), Err(Error::InvalidArgument(_))));
+
+        // A resolve target of another size.
+        let small = gpu.texture_with_size(PixelFormat::Bgra8Unorm, WIDTH / 2, HEIGHT / 2);
+        let mut pass = RenderPassDescriptor::new();
+        pass.push_color(ColorAttachment::new(&samples).with_resolve_texture(&small))
+            .expect("attachment");
+        assert!(matches!(pass.validate(), Err(Error::InvalidArgument(_))));
+
+        // A resolve target that is not a render target.
+        let unrenderable = Texture::new(
+            &gpu.device,
+            &TextureDescriptor::new(WIDTH, HEIGHT, PixelFormat::Bgra8Unorm),
+        )
+        .expect("a shader-read texture");
+        let mut pass = RenderPassDescriptor::new();
+        pass.push_color(ColorAttachment::new(&samples).with_resolve_texture(&unrenderable))
+            .expect("attachment");
+        assert!(matches!(pass.validate(), Err(Error::InvalidArgument(_))));
+
+        // A resolve store action with nothing to resolve.
+        let mut pass = RenderPassDescriptor::new();
+        pass.push_color(ColorAttachment::new(&samples).with_store(StoreAction::MultisampleResolve))
+            .expect("attachment");
+        assert!(matches!(pass.validate(), Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn the_instanced_draw_carries_the_plain_draw_count() {
+        let Some(gpu) = TestGpu::new() else {
+            return;
+        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let vertices = gpu.buffer(bytemuck::cast_slice(&TRIANGLE));
+        let pipeline = gpu.pipeline(PixelFormat::Bgra8Unorm);
+        let pass = clear_pass(&texture);
+        let command_buffer = gpu.command_buffer();
+        {
+            let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
+            encoder.set_pipeline(&pipeline).expect("pipeline");
+            encoder
+                .set_vertex_buffer(0, &vertices, 0)
+                .expect("vertex buffer");
+            encoder
+                .draw_primitives_instanced(PrimitiveType::Triangle, 0, 3, 2, 0)
+                .expect("an instanced draw");
+            assert_eq!(encoder.end().draws, 1);
+        }
+        gpu.submit(command_buffer);
+        assert_eq!(
+            pixel(&read_pixels(&texture), WIDTH / 2, HEIGHT / 2),
+            [0, 0, 255, 255],
+            "the instanced draw did not cover the centre pixel"
+        );
+    }
+
+    #[test]
+    fn indirect_draws_check_their_arguments_and_issue_one_draw() {
+        let Some(gpu) = TestGpu::new() else {
+            return;
+        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let vertices = gpu.buffer(bytemuck::cast_slice(&TRIANGLE));
+        // Zeroed arguments mean a zero vertex and instance count, so the GPU
+        // issues nothing: this test is about the validation around the call.
+        let arguments = gpu.buffer(&[0_u8; 20]);
+        let indices = gpu.buffer(&[0_u8, 0, 1, 0, 2, 0]);
+        let pipeline = gpu.pipeline(PixelFormat::Bgra8Unorm);
+        let pass = clear_pass(&texture);
+        let command_buffer = gpu.command_buffer();
+        let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
+        encoder.set_pipeline(&pipeline).expect("pipeline");
+        encoder
+            .set_vertex_buffer(0, &vertices, 0)
+            .expect("vertex buffer");
+
+        assert!(
+            matches!(
+                encoder.draw_primitives_indirect(PrimitiveType::Triangle, &arguments, 2),
+                Err(Error::InvalidArgument(_))
+            ),
+            "a misaligned argument offset must be rejected"
+        );
+        assert!(
+            matches!(
+                encoder.draw_primitives_indirect(PrimitiveType::Triangle, &arguments, 8),
+                Err(Error::OutOfBounds { .. })
+            ),
+            "arguments past the end of the buffer must be rejected"
+        );
+        encoder
+            .draw_primitives_indirect(PrimitiveType::Triangle, &arguments, 0)
+            .expect("an aligned indirect draw");
+
+        assert!(
+            matches!(
+                encoder.draw_indexed_primitives_indirect(
+                    PrimitiveType::Triangle,
+                    IndexType::U16,
+                    &indices,
+                    1,
+                    &arguments,
+                    0
+                ),
+                Err(Error::InvalidArgument(_))
+            ),
+            "a misaligned index offset must be rejected"
+        );
+        encoder
+            .draw_indexed_primitives_indirect(
+                PrimitiveType::Triangle,
+                IndexType::U16,
+                &indices,
+                0,
+                &arguments,
+                0,
+            )
+            .expect("an aligned indirect indexed draw");
+        assert_eq!(encoder.end().draws, 2);
+    }
+
+    #[test]
+    fn fences_order_a_render_pass_and_a_later_encoder() {
+        let Some(gpu) = TestGpu::new() else {
+            return;
+        };
+        let texture = gpu.texture(PixelFormat::Bgra8Unorm);
+        let pass = clear_pass(&texture);
+        let fence = Fence::new(&gpu.device).expect("a fence");
+        let command_buffer = gpu.command_buffer();
+        {
+            let mut encoder = begin(&command_buffer, &pass).expect("a render encoder");
+            encoder.update_fence(&fence).expect("update the fence");
+            encoder.end();
+        }
+        {
+            let mut encoder = command_buffer.compute_encoder().expect("a compute encoder");
+            encoder.wait_for_fence(&fence).expect("wait on the fence");
+            encoder.update_fence(&fence).expect("update the fence");
+            encoder.end();
+        }
+        {
+            let encoder = blit::begin(&command_buffer).expect("a blit encoder");
+            encoder.wait_for_fence(&fence).expect("wait on the fence");
+            encoder.end();
+        }
+        gpu.submit(command_buffer);
+        assert_eq!(
+            pixel(&read_pixels(&texture), 0, 0),
+            [187, 68, 17, 255],
+            "the fence changed what the pass rendered"
+        );
     }
 }

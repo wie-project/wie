@@ -19,7 +19,7 @@ The crate is empty on targets other than macOS.
 | --- | --- |
 | `device` | `Device` and the capability queries draw validation needs |
 | `command` | `CommandQueue`, `CommandBuffer`, `FramesInFlight`, `FrameSlot` |
-| `sync` | `SharedEvent`, GPU-timeline signals and waits |
+| `sync` | `SharedEvent`, `Event`, `Fence`: signals, waits and barriers |
 | `buffer` | `Buffer`, shared or private storage, checked copies |
 | `texture` | `Texture`, `PixelFormat`, `TextureDescriptor`, `TextureUsage` |
 | `iosurface` | `IoSurface` and `texture_from`, the only path to a presented frame |
@@ -27,7 +27,9 @@ The crate is empty on targets other than macOS.
 | `pipeline` | `RenderPipelineState`, its descriptor, vertex layout and blending |
 | `depth_stencil` | `DepthStencilState` and its descriptor |
 | `sampler` | `SamplerState` and its descriptor |
-| `render` | Render passes, `RenderEncoder`, draw validation |
+| `render` | Render passes, `RenderEncoder`, draw validation, MRT and MSAA resolve |
+| `query` | Visibility result buffers, GPU timestamps, `CounterSampleBuffer` |
+| `argument` | `ResourceUsage`, the residency declarations an encoder records |
 | `blit` | The blit encoder: buffer and texture copies, fills, mip generation |
 | `ring` | `RingBuffer`, a per-frame allocator over one shared buffer |
 | `error` | `Error` and `Result` |

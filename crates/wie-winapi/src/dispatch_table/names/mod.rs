@@ -110,6 +110,11 @@ pub fn is_winapi_library(library: &str) -> bool {
             | "advapi32.dll"
             | "user32.dll"
             | "gdi32.dll"
+            | "win32u.dll"
+            | "mscoree.dll"
+            | "mscorwks.dll"
+            | "clr.dll"
+            | "fusion.dll"
             | "winmm.dll"
             | "d3d9.dll"
             | "shlwapi.dll"
@@ -173,6 +178,10 @@ pub fn is_winapi_library(library: &str) -> bool {
         || lower.starts_with("libwinpthread")
         || lower.starts_with("libstdc++")
         || is_host_api_set(lower)
+        // The Windows Runtime stack: `combase.dll`, the 10 companion DLLs and
+        // the 29 `windows.*.dll` activation servers are host-served modules
+        // with no guest image of their own.
+        || crate::winrt::is_winrt_library(lower)
 }
 
 /// How WIE resolves a DLL under the hybrid boundary: native PE code inside the
@@ -361,6 +370,9 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         "shlwapi.dll" => crate::shlwapi::EXPORTS.contains(&n),
         "user32.dll" => crate::user32::EXPORTS.contains(&n),
         "gdi32.dll" => crate::gdi32::EXPORTS.contains(&n),
+        "win32u.dll" => crate::win32u::EXPORTS.contains(&n),
+        "mscoree.dll" | "mscorwks.dll" | "clr.dll" => crate::clr::RUNTIME_EXPORTS.contains(&n),
+        "fusion.dll" => crate::clr::FUSION_EXPORTS.contains(&n),
         "winmm.dll" => crate::winmm::EXPORTS.contains(&n),
         "advapi32.dll" => crate::advapi32::EXPORTS.contains(&n),
         "kernel32.dll" => crate::kernel32::EXPORTS.contains(&n),
@@ -406,6 +418,7 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         "mfplat.dll" | "mf.dll" | "mfreadwrite.dll" | "mfplay.dll" | "evr.dll" | "dxva2.dll"
         | "winedmo.dll" | "winegstreamer.dll" => crate::mf::EXPORTS.contains(&n),
         "vulkan-1.dll" | "winevulkan.dll" => crate::vulkan::EXPORTS.contains(&n),
+        lib if crate::winrt::is_winrt_library(lib) => crate::winrt::is_export(lib, n),
         _ => false,
     }
 }
@@ -423,6 +436,11 @@ pub(crate) const SOFT_EXPORT_CENSUS: &[(&str, &[&str])] = &[
     ("shlwapi.dll", crate::shlwapi::EXPORTS),
     ("user32.dll", crate::user32::EXPORTS),
     ("gdi32.dll", crate::gdi32::EXPORTS),
+    ("win32u.dll", crate::win32u::EXPORTS),
+    ("mscoree.dll", crate::clr::RUNTIME_EXPORTS),
+    ("mscorwks.dll", crate::clr::RUNTIME_EXPORTS),
+    ("clr.dll", crate::clr::RUNTIME_EXPORTS),
+    ("fusion.dll", crate::clr::FUSION_EXPORTS),
     ("winmm.dll", crate::winmm::EXPORTS),
     ("advapi32.dll", crate::advapi32::EXPORTS),
     ("kernel32.dll", crate::kernel32::EXPORTS),

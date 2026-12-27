@@ -105,6 +105,11 @@ impl Heap {
 
     /// Bytes currently used by live sub-allocations.
     #[must_use]
+    /// The underlying Metal object, for sibling modules.
+    pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLHeap> {
+        &self.raw
+    }
+
     pub fn used_size(&self) -> u64 {
         u64::try_from(self.raw.usedSize()).unwrap_or(u64::MAX)
     }
@@ -210,7 +215,7 @@ impl Heap {
             .raw
             .newTextureWithDescriptor(&mtl_desc)
             .ok_or(Error::Creation("heap texture"))?;
-        Ok(Texture::wrap_from_desc(raw, desc))
+        Ok(Texture::wrap(raw, desc))
     }
 }
 

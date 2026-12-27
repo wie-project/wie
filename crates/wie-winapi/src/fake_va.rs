@@ -15,6 +15,20 @@
 //! | 1 Com | `(iface << 8) \| method` |
 //! | 2 Special | runtime special id |
 //! | 3 Soft | `0x0000..0x7FFF` = alias of `WinApiId`; `0x8000..` = unresolved index |
+//!
+//! ## Extended COM window
+//!
+//! The dense window above carries a single `u8` interface byte, so `KIND_COM`
+//! tops out at 256 interfaces. The Tier 5 stacks (D3D11, D3D10, D3D12, D2D1,
+//! WinRT, CLR) together register more than that, so they get a second window,
+//! [`COM_EXT_BASE`], with a 20-bit payload `(iface: u12) << 8 | slot: u8` at the
+//! same 16-byte stride: 4,096 interfaces × 256 methods in 16 MiB.
+//!
+//! The extended window sits **immediately below** [`FAKE_API_BASE`] rather than
+//! at a remote base because the runtime's host-stop mechanism is one contiguous
+//! range with one bit per guest byte: a window 256 GiB away would need a ~34 GiB
+//! stop bitmap, while an adjacent one shares the single range for free. Nothing
+//! in the dense window moves, and [`decode`] never sees an extended address.
 
 use std::borrow::Cow;
 
@@ -25,6 +39,48 @@ pub const FAKE_API_BASE: u64 = 0x0000_7000_0000_0000;
 
 /// Size of the mapped fake-API window (4 MiB — room for kind/payload encoding).
 pub const FAKE_API_SIZE: usize = 0x0040_0000;
+
+/// Guest base of the extended-COM window (16 MiB, immediately below the dense
+/// window so one host-stop range covers both).
+pub const COM_EXT_BASE: u64 = FAKE_API_BASE - COM_EXT_SPAN;
+
+/// Size of the extended-COM window: 16 MiB of 16-byte slots.
+pub const COM_EXT_SIZE: usize = 0x0100_0000;
+
+/// [`COM_EXT_SIZE`] as `u64` (`u64::try_from` is not const-callable).
+const COM_EXT_SPAN: u64 = 0x0100_0000;
+
+/// Address bits of the extended-COM stride (`[3:0]` are alignment).
+const EXT_ALIGN_SHIFT: u32 = 4;
+
+/// Payload bits carrying the vtable slot in an extended-COM address.
+const EXT_SLOT_BITS: u32 = 8;
+
+/// `(1 << EXT_SLOT_BITS) - 1`: the slot half of an extended payload.
+const EXT_SLOT_MASK: u64 = (1 << EXT_SLOT_BITS) - 1;
+
+/// `(1 << 12) - 1`: the interface half of an extended payload.
+const EXT_IFACE_MASK: u64 = 0x0FFF;
+
+/// Extended-COM interface id blocks, one per Tier 5 stack.
+///
+/// Each block is 256 ids wide (`BASE..=BASE + 0xFF`), which is what a module's
+/// own interface table indexes into; ids `0x0000..=0x00FF` are left free for a
+/// seventh stack, and the whole space is `0x0000..=0x0FFF` (4,096 interfaces,
+/// matching the address encoding).
+///
+/// `ID3D11*` interfaces.
+pub const EXT_COM_D3D11_BASE: u16 = 0x0100;
+/// `ID3D10*` interfaces (D3D10.1 lives in the same block).
+pub const EXT_COM_D3D10_BASE: u16 = 0x0200;
+/// `ID3D12*` interfaces.
+pub const EXT_COM_D3D12_BASE: u16 = 0x0300;
+/// `ID2D1*` interfaces.
+pub const EXT_COM_D2D1_BASE: u16 = 0x0400;
+/// WinRT (`IInspectable`-rooted) interfaces.
+pub const EXT_COM_WINRT_BASE: u16 = 0x0500;
+/// CLR (`_IUnknown`-rooted metadata/interop) interfaces.
+pub const EXT_COM_CLR_BASE: u16 = 0x0600;
 
 const ALIGN_SHIFT: u32 = 4;
 const PAYLOAD_BITS: u32 = 16;
@@ -1525,6 +1581,69 @@ pub const fn encode_com_for(iface: ComIface, method: u8) -> u64 {
     .encode()
 }
 
+/// Encode an extended-COM vtable slot address: `(iface, slot)` inside
+/// [`COM_EXT_BASE..COM_EXT_BASE + COM_EXT_SIZE`](COM_EXT_BASE).
+///
+/// `iface` is masked to its 12 address bits, so an out-of-range id wraps into
+/// the window instead of escaping it; [`decode_ext_com`] always reads back the
+/// masked value. Every result is 16-byte aligned and strictly below
+/// [`FAKE_API_BASE`], which is what keeps the two windows disjoint.
+#[must_use]
+pub const fn encode_ext_com(iface: u16, slot: u8) -> u64 {
+    let payload = ((iface as u64) & EXT_IFACE_MASK) << EXT_SLOT_BITS | (slot as u64);
+    COM_EXT_BASE + (payload << EXT_ALIGN_SHIFT)
+}
+
+/// Decode a guest VA in the extended-COM window into `(iface, slot)`.
+///
+/// `None` outside the window, for unaligned addresses, and for every address in
+/// the dense window — the two windows share one range but no encoding.
+#[must_use]
+pub fn decode_ext_com(va: u64) -> Option<(u16, u8)> {
+    let offset = va.checked_sub(COM_EXT_BASE)?;
+    if offset >= COM_EXT_SPAN || offset & ((1 << EXT_ALIGN_SHIFT) - 1) != 0 {
+        return None;
+    }
+    let payload = offset >> EXT_ALIGN_SHIFT;
+    let slot = u8::try_from(payload & EXT_SLOT_MASK).ok()?;
+    let iface = u16::try_from(payload >> EXT_SLOT_BITS).ok()?;
+    Some((iface, slot))
+}
+
+/// The DLL the extended-COM interface `iface` dispatches under, plus the family
+/// prefix its method names start with.
+///
+/// The prefix is the *family* stem (`"ID3D11"`), not the interface name: the
+/// interface table is the owning module's, and only it can name `ID3D11Device`.
+/// [`ext_com_method_name`] is what turns the pair back into a unique dispatch
+/// name. `None` for an id no stack has claimed.
+#[must_use]
+pub const fn ext_com_library_and_prefix(iface: u16) -> Option<(&'static str, &'static str)> {
+    match iface {
+        EXT_COM_D3D11_BASE..=0x01FF => Some(("d3d11.dll", "ID3D11")),
+        EXT_COM_D3D10_BASE..=0x02FF => Some(("d3d10.dll", "ID3D10")),
+        EXT_COM_D3D12_BASE..=0x03FF => Some(("d3d12.dll", "ID3D12")),
+        EXT_COM_D2D1_BASE..=0x04FF => Some(("d2d1.dll", "ID2D1")),
+        EXT_COM_WINRT_BASE..=0x05FF => Some(("combase.dll", "IWinRT")),
+        EXT_COM_CLR_BASE..=0x06FF => Some(("mscoree.dll", "ICLR")),
+        _ => None,
+    }
+}
+
+/// Dispatch/trace name of an extended-COM vtable slot:
+/// `"{family}_{iface:04X}::Slot{slot:03}"`.
+///
+/// The hex id is what makes the name unique per interface: two `ID3D11*`
+/// interfaces both call slot 3 `QueryInterface`, and a dispatch table keyed on
+/// `(library, name)` must be able to tell them apart. `None` when no stack owns
+/// `iface`, which turns the call into an unresolved stop instead of a
+/// plausible-looking name pointing at nothing.
+#[must_use]
+pub fn ext_com_method_name(iface: u16, slot: u8) -> Option<Cow<'static, str>> {
+    let (_, prefix) = ext_com_library_and_prefix(iface)?;
+    Some(Cow::Owned(format!("{prefix}_{iface:04X}::Slot{slot:03}")))
+}
+
 /// Encode a runtime special address.
 #[must_use]
 pub const fn encode_special(id: u16) -> u64 {
@@ -1832,5 +1951,140 @@ mod tests {
     fn rejects_outside_window() {
         assert!(decode(0x140_000_000).is_none());
         assert!(decode(FAKE_API_BASE + FAKE_API_SIZE as u64).is_none());
+    }
+
+    #[test]
+    fn ext_com_round_trips_every_iface_and_slot() {
+        // The whole 4,096 × 256 space: every address must decode to the pair it
+        // was built from, or a Tier 5 interface silently dispatches as another.
+        for iface in 0..=EXT_IFACE_MASK {
+            let iface = u16::try_from(iface).expect("12-bit iface fits u16");
+            for slot in 0..=u8::MAX {
+                let va = encode_ext_com(iface, slot);
+                assert_eq!(decode_ext_com(va), Some((iface, slot)));
+            }
+        }
+    }
+
+    #[test]
+    fn ext_com_window_is_adjacent_to_the_dense_window() {
+        // Adjacency is load-bearing: the runtime installs ONE host-stop range
+        // over `[COM_EXT_BASE, FAKE_API_BASE + FAKE_API_SIZE)`, and a gap
+        // between the windows would need a stop bitmap of its size.
+        assert_eq!(COM_EXT_BASE + COM_EXT_SIZE as u64, FAKE_API_BASE);
+        assert_eq!(COM_EXT_SIZE, 16 * 1024 * 1024);
+        // The last slot stays inside the window and 16-byte aligned.
+        let last = encode_ext_com(0x0FFF, u8::MAX);
+        assert!(last < FAKE_API_BASE);
+        assert!(last >= COM_EXT_BASE);
+        assert_eq!(last & 0xf, 0);
+        assert_eq!(last + 16, FAKE_API_BASE);
+    }
+
+    #[test]
+    fn ext_com_and_dense_decoders_never_accept_each_others_addresses() {
+        // A dense encoding must not decode as an extended slot, and an extended
+        // slot must not decode as a dense one — the decode paths are exclusive.
+        let dense = encode_com(D3d9Iface::Device9, 57);
+        assert!(decode_ext_com(dense).is_none());
+        assert!(decode(dense).is_some());
+
+        let ext = encode_ext_com(EXT_COM_D3D11_BASE, 3);
+        assert!(decode(ext).is_none());
+        assert_eq!(decode_ext_com(ext), Some((EXT_COM_D3D11_BASE, 3)));
+
+        // Every family's first slot, both directions.
+        for base in [
+            EXT_COM_D3D11_BASE,
+            EXT_COM_D3D10_BASE,
+            EXT_COM_D3D12_BASE,
+            EXT_COM_D2D1_BASE,
+            EXT_COM_WINRT_BASE,
+            EXT_COM_CLR_BASE,
+        ] {
+            let va = encode_ext_com(base, 0);
+            assert!(
+                decode(va).is_none(),
+                "{base:#06x} leaked into the dense decode"
+            );
+            assert_eq!(decode_ext_com(va), Some((base, 0)));
+        }
+    }
+
+    #[test]
+    fn ext_com_decode_rejects_outside_the_window_and_misaligned() {
+        assert!(decode_ext_com(0).is_none());
+        assert!(decode_ext_com(COM_EXT_BASE - 1).is_none());
+        assert!(decode_ext_com(COM_EXT_BASE.wrapping_sub(16)).is_none());
+        assert!(decode_ext_com(COM_EXT_BASE + COM_EXT_SIZE as u64).is_none());
+        assert!(decode_ext_com(FAKE_API_BASE).is_none());
+        // 8-byte and 4-byte alignments are not slots.
+        assert!(decode_ext_com(COM_EXT_BASE + 8).is_none());
+        assert!(decode_ext_com(COM_EXT_BASE + 4).is_none());
+        // Every slot address is accepted.
+        assert_eq!(decode_ext_com(COM_EXT_BASE), Some((0, 0)));
+        assert_eq!(
+            decode_ext_com(COM_EXT_BASE + 16),
+            Some((0, 1)),
+            "the second slot is one stride up"
+        );
+    }
+
+    #[test]
+    fn ext_com_iface_ids_are_masked_into_the_window() {
+        // An id past the 12-bit payload cannot escape the window: it wraps, and
+        // decode reports the masked value.
+        let va = encode_ext_com(EXT_COM_D3D11_BASE | 0x1000, 7);
+        assert!(va < FAKE_API_BASE);
+        assert_eq!(decode_ext_com(va), Some((0x0100, 7)));
+    }
+
+    #[test]
+    fn every_ext_com_family_maps_to_its_library_and_prefix() {
+        for (base, library, prefix) in [
+            (EXT_COM_D3D11_BASE, "d3d11.dll", "ID3D11"),
+            (EXT_COM_D3D10_BASE, "d3d10.dll", "ID3D10"),
+            (EXT_COM_D3D12_BASE, "d3d12.dll", "ID3D12"),
+            (EXT_COM_D2D1_BASE, "d2d1.dll", "ID2D1"),
+            (EXT_COM_WINRT_BASE, "combase.dll", "IWinRT"),
+            (EXT_COM_CLR_BASE, "mscoree.dll", "ICLR"),
+        ] {
+            assert_eq!(
+                ext_com_library_and_prefix(base),
+                Some((library, prefix)),
+                "{base:#06x} must dispatch under {library}"
+            );
+            // The last id of the 256-wide block is still in the family.
+            assert_eq!(
+                ext_com_library_and_prefix(base + 0x00FF),
+                Some((library, prefix)),
+                "{base:#06x} block must be 256 ids wide"
+            );
+            // …and one past it belongs to the next family, not this one.
+            assert_ne!(
+                ext_com_library_and_prefix(base + 0x0100),
+                Some((library, prefix)),
+                "{base:#06x} block must not bleed into the next family"
+            );
+        }
+        // The reserved block and the far end of the space have no owner.
+        assert_eq!(ext_com_library_and_prefix(0x0000), None);
+        assert_eq!(ext_com_library_and_prefix(0x00FF), None);
+        assert_eq!(ext_com_library_and_prefix(0x0FFF), None);
+        assert_eq!(ext_com_method_name(0x0000, 0), None);
+    }
+
+    #[test]
+    fn ext_com_method_names_are_unique_per_interface_and_slot() {
+        let name = ext_com_method_name(EXT_COM_D3D11_BASE + 5, 3).expect("D3D11 has a name");
+        assert_eq!(name, "ID3D11_0105::Slot003");
+        // Two interfaces of one family differ at slot 3 (QueryInterface on both).
+        let other = ext_com_method_name(EXT_COM_D3D11_BASE + 6, 3).expect("D3D11 has a name");
+        assert_ne!(name, other);
+        // The dispatch parser the host-COM path uses still reads the slot.
+        assert_eq!(
+            crate::host_com::parse_com_slot(name.as_ref()),
+            Some(("ID3D11_0105", 3))
+        );
     }
 }

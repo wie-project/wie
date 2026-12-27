@@ -1,0 +1,396 @@
+//! The Naga types, global variables and output structure the lowering builds.
+//!
+//! [`Types`] holds the handful of type handles every operation needs, [`Globals`]
+//! the one `GlobalVariable` handle per planned resource, and
+//! [`declare_resources`] turns a [`BindingPlan`](super::bindings::BindingPlan)
+//! into those global variables.
+
+use naga::{
+    AddressSpace, ArraySize, BuiltIn, GlobalVariable, Handle, ImageClass, ImageDimension, Module,
+    ResourceBinding, Scalar, ScalarKind, StorageAccess, StorageFormat, Type, TypeInner,
+    UniqueArena, VectorSize,
+};
+
+use super::super::ir::TextureShape;
+
+use super::bindings::BindingPlan;
+
+// ── Types ────────────────────────────────────────────────────────────────────
+
+/// The handful of types the lowering needs handles to, all in the module's own
+/// arena so the handles stay valid.
+pub(super) struct Types {
+    pub(super) f32: Handle<Type>,
+    pub(super) u32: Handle<Type>,
+    pub(super) vec2f: Handle<Type>,
+    pub(super) vec3f: Handle<Type>,
+    pub(super) vec4f: Handle<Type>,
+    pub(super) vec3u: Handle<Type>,
+    pub(super) vec4u: Handle<Type>,
+    pub(super) vec2i: Handle<Type>,
+    pub(super) vec3i: Handle<Type>,
+    pub(super) vec4i: Handle<Type>,
+}
+
+impl Types {
+    pub(super) fn new(arena: &mut UniqueArena<Type>) -> Self {
+        let span = naga::Span::UNDEFINED;
+        let scalar = |arena: &mut UniqueArena<Type>, kind: ScalarKind, width: u8| {
+            arena.insert(
+                Type {
+                    name: None,
+                    inner: TypeInner::Scalar(Scalar { kind, width }),
+                },
+                span,
+            )
+        };
+        let f32_ty = scalar(arena, ScalarKind::Float, 4);
+        let u32_ty = scalar(arena, ScalarKind::Uint, 4);
+        let vector = |arena: &mut UniqueArena<Type>, size: VectorSize, scalar: Scalar| {
+            arena.insert(
+                Type {
+                    name: None,
+                    inner: TypeInner::Vector { size, scalar },
+                },
+                span,
+            )
+        };
+        let float = Scalar {
+            kind: ScalarKind::Float,
+            width: 4,
+        };
+        let uint = Scalar {
+            kind: ScalarKind::Uint,
+            width: 4,
+        };
+        let sint = Scalar {
+            kind: ScalarKind::Sint,
+            width: 4,
+        };
+        Self {
+            f32: f32_ty,
+            u32: u32_ty,
+            vec2f: vector(arena, VectorSize::Bi, float),
+            vec3f: vector(arena, VectorSize::Tri, float),
+            vec4f: vector(arena, VectorSize::Quad, float),
+            vec3u: vector(arena, VectorSize::Tri, uint),
+            vec4u: vector(arena, VectorSize::Quad, uint),
+            vec2i: vector(arena, VectorSize::Bi, sint),
+            vec3i: vector(arena, VectorSize::Tri, sint),
+            vec4i: vector(arena, VectorSize::Quad, sint),
+        }
+    }
+}
+
+// ── Globals ──────────────────────────────────────────────────────────────────
+
+/// The global variables a module declared, by register.
+pub(super) struct Globals {
+    pub(super) constant_buffers: Vec<(u32, u32, Handle<GlobalVariable>)>,
+    pub(super) textures: Vec<(u32, u32, Handle<GlobalVariable>)>,
+    pub(super) uav_buffers: Vec<(u32, u32, Handle<GlobalVariable>)>,
+    pub(super) uav_textures: Vec<(u32, u32, Handle<GlobalVariable>)>,
+    pub(super) samplers: Vec<(u32, u32, Handle<GlobalVariable>)>,
+}
+
+impl Globals {
+    /// Every global variable this module declares, in declaration order.
+    pub(super) fn all_handles(&self) -> Vec<Handle<GlobalVariable>> {
+        let mut handles: Vec<Handle<GlobalVariable>> = self
+            .constant_buffers
+            .iter()
+            .chain(&self.uav_buffers)
+            .chain(&self.textures)
+            .chain(&self.uav_textures)
+            .chain(&self.samplers)
+            .map(|(_, _, handle)| *handle)
+            .collect();
+        handles.sort_by_key(|handle| handle.index());
+        handles
+    }
+
+    pub(super) fn constant_buffer(
+        &self,
+        register: u32,
+        space: u32,
+    ) -> Option<Handle<GlobalVariable>> {
+        self.constant_buffers
+            .iter()
+            .find(|(r, s, _)| *r == register && *s == space)
+            .map(|(_, _, handle)| *handle)
+    }
+
+    pub(super) fn texture(&self, register: u32) -> Option<Handle<GlobalVariable>> {
+        self.textures
+            .iter()
+            .find(|(r, _, _)| *r == register)
+            .map(|(_, _, handle)| *handle)
+    }
+
+    pub(super) fn sampler(&self, register: u32) -> Option<Handle<GlobalVariable>> {
+        self.samplers
+            .iter()
+            .find(|(r, _, _)| *r == register)
+            .map(|(_, _, handle)| *handle)
+    }
+
+    pub(super) fn uav_buffer(&self, register: u32) -> Option<Handle<GlobalVariable>> {
+        self.uav_buffers
+            .iter()
+            .find(|(r, _, _)| *r == register)
+            .map(|(_, _, handle)| *handle)
+    }
+}
+
+/// Declare one global variable per planned resource, in plan order.
+///
+/// The order fixes the `(group, binding)` numbering that [`entry_point_map`]
+/// reproduces, and keeps the emitted Metal argument list identical between two
+/// compilations of the same bytecode.
+pub(super) fn declare_resources(plan: &BindingPlan, types: &Types, module: &mut Module) -> Globals {
+    let span = naga::Span::UNDEFINED;
+    let mut globals = Globals {
+        constant_buffers: Vec::new(),
+        textures: Vec::new(),
+        uav_buffers: Vec::new(),
+        uav_textures: Vec::new(),
+        samplers: Vec::new(),
+    };
+    let mut binding = 0u32;
+
+    // Constant buffers: `struct { data: array<vec4<f32>, N> }`, so a register
+    // read is one indexed load of a 16-byte register.
+    for (register, space, registers, _) in &plan.constant_buffers {
+        let count = (*registers).max(1);
+        let size = ArraySize::Constant(
+            std::num::NonZeroU32::new(count).unwrap_or(std::num::NonZeroU32::MIN),
+        );
+        let array = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Array {
+                    base: types.vec4f,
+                    size,
+                    stride: 16,
+                },
+            },
+            span,
+        );
+        let struct_ty = module.types.insert(
+            Type {
+                name: Some(format!("Cb{register}")),
+                inner: TypeInner::Struct {
+                    members: vec![naga::StructMember {
+                        name: Some("data".to_string()),
+                        ty: array,
+                        binding: None,
+                        offset: 0,
+                    }],
+                    span: count.saturating_mul(16),
+                },
+            },
+            span,
+        );
+        let handle = module.global_variables.append(
+            GlobalVariable {
+                name: Some(format!("cb{register}")),
+                space: AddressSpace::Uniform,
+                binding: Some(ResourceBinding { group: 0, binding }),
+                ty: struct_ty,
+                init: None,
+                memory_decorations: naga::MemoryDecorations::empty(),
+            },
+            span,
+        );
+        binding = binding.saturating_add(1);
+        globals.constant_buffers.push((*register, *space, handle));
+    }
+
+    // UAV buffers: `struct { data: array<u32> }`, so an address is a word index
+    // and a structured buffer's stride is arithmetic on the shader side.
+    for (register, space, _, _) in &plan.uav_buffers {
+        let array = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Array {
+                    base: types.u32,
+                    size: ArraySize::Dynamic,
+                    stride: 4,
+                },
+            },
+            span,
+        );
+        let struct_ty = module.types.insert(
+            Type {
+                name: Some(format!("Uav{register}")),
+                inner: TypeInner::Struct {
+                    members: vec![naga::StructMember {
+                        name: Some("data".to_string()),
+                        ty: array,
+                        binding: None,
+                        offset: 0,
+                    }],
+                    span: 4,
+                },
+            },
+            span,
+        );
+        let handle = module.global_variables.append(
+            GlobalVariable {
+                name: Some(format!("uav{register}")),
+                space: AddressSpace::Storage {
+                    access: StorageAccess::LOAD | StorageAccess::STORE,
+                },
+                binding: Some(ResourceBinding { group: 0, binding }),
+                ty: struct_ty,
+                init: None,
+                memory_decorations: naga::MemoryDecorations::empty(),
+            },
+            span,
+        );
+        binding = binding.saturating_add(1);
+        globals.uav_buffers.push((*register, *space, handle));
+    }
+
+    // Sampled textures.
+    for (register, space, shape, arrayed, _) in &plan.textures {
+        let ty = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Image {
+                    dim: image_dimension(*shape),
+                    arrayed: *arrayed,
+                    class: ImageClass::Sampled {
+                        kind: ScalarKind::Float,
+                        multi: false,
+                    },
+                },
+            },
+            span,
+        );
+        let handle = module.global_variables.append(
+            GlobalVariable {
+                name: Some(format!("t{register}")),
+                space: AddressSpace::Handle,
+                binding: Some(ResourceBinding { group: 0, binding }),
+                ty,
+                init: None,
+                memory_decorations: naga::MemoryDecorations::empty(),
+            },
+            span,
+        );
+        binding = binding.saturating_add(1);
+        globals.textures.push((*register, *space, handle));
+    }
+
+    // Typed UAV textures.
+    for (register, space, shape, _) in &plan.uav_textures {
+        let ty = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Image {
+                    dim: image_dimension(*shape),
+                    arrayed: false,
+                    class: ImageClass::Storage {
+                        format: StorageFormat::Rgba32Float,
+                        access: StorageAccess::LOAD | StorageAccess::STORE,
+                    },
+                },
+            },
+            span,
+        );
+        let handle = module.global_variables.append(
+            GlobalVariable {
+                name: Some(format!("u{register}")),
+                space: AddressSpace::Handle,
+                binding: Some(ResourceBinding { group: 0, binding }),
+                ty,
+                init: None,
+                memory_decorations: naga::MemoryDecorations::empty(),
+            },
+            span,
+        );
+        binding = binding.saturating_add(1);
+        globals.uav_textures.push((*register, *space, handle));
+    }
+
+    // Samplers, last so their slots follow the textures.
+    for (register, space, _) in &plan.samplers {
+        let ty = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Sampler { comparison: false },
+            },
+            span,
+        );
+        let handle = module.global_variables.append(
+            GlobalVariable {
+                name: Some(format!("s{register}")),
+                space: AddressSpace::Handle,
+                binding: Some(ResourceBinding { group: 0, binding }),
+                ty,
+                init: None,
+                memory_decorations: naga::MemoryDecorations::empty(),
+            },
+            span,
+        );
+        binding = binding.saturating_add(1);
+        globals.samplers.push((*register, *space, handle));
+    }
+
+    globals
+}
+
+/// The Naga image dimension for a texture shape.
+pub(super) fn image_dimension(shape: TextureShape) -> ImageDimension {
+    match shape {
+        TextureShape::Tex1d => ImageDimension::D1,
+        TextureShape::Tex2d => ImageDimension::D2,
+        TextureShape::Tex3d => ImageDimension::D3,
+        TextureShape::Cube => ImageDimension::Cube,
+    }
+}
+
+pub(super) const fn align_up(value: u32, align: u32) -> u32 {
+    if align == 0 {
+        return value;
+    }
+    let remainder = value % align;
+    if remainder == 0 {
+        value
+    } else {
+        value.saturating_add(align - remainder)
+    }
+}
+
+/// A Metal-identifier-safe name from a semantic.
+pub(super) fn sanitize(semantic: &str, index: u32) -> String {
+    let mut name = String::new();
+    for byte in semantic.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            name.push((byte as char).to_ascii_lowercase());
+        } else {
+            name.push('_');
+        }
+    }
+    if name.is_empty() {
+        name.push_str("varying");
+    }
+    format!("{name}{index}")
+}
+
+/// The conventional parameter name for a builtin.
+pub(super) fn builtin_name(builtin: BuiltIn) -> &'static str {
+    match builtin {
+        BuiltIn::GlobalInvocationId => "thread_position_in_grid",
+        BuiltIn::WorkGroupId => "threadgroup_position_in_grid",
+        BuiltIn::LocalInvocationId => "thread_position_in_threadgroup",
+        BuiltIn::LocalInvocationIndex => "thread_index_in_threadgroup",
+        BuiltIn::Position { .. } => "position",
+        BuiltIn::VertexIndex => "vertex_id",
+        BuiltIn::InstanceIndex => "instance_id",
+        BuiltIn::FrontFacing => "front_facing",
+        BuiltIn::FragDepth => "depth",
+        _ => "builtin",
+    }
+}
