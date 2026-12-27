@@ -831,7 +831,7 @@ pub(super) fn query(ctx: &mut HandlerContext<'_>) -> Result<Option<WinApiHandler
                 blob.extend_from_slice(&u32::try_from(certificate.len())?.to_le_bytes());
                 blob.extend_from_slice(certificate);
             }
-            if blob.is_empty() || crypt32(ctx.state).is_none() {
+            if blob.is_empty() {
                 return ctx.finish(SEC_E_INVALID_HANDLE).map(Some);
             }
             let size = blob.len() as u64;
@@ -860,8 +860,7 @@ pub(super) fn query(ctx: &mut HandlerContext<'_>) -> Result<Option<WinApiHandler
     ctx.finish(SEC_E_OK).map(Some)
 }
 
-/// Where `crypt32.dll` has the functions a certificate context is made with. A
-/// program that asks for one has the library loaded: it needs it to free it.
+/// Where `crypt32.dll` has the functions a certificate context is made with.
 fn crypt32(state: &WinApiState) -> Option<[u64; 3]> {
     let module = state.module_state.loaded_modules.get("crypt32.dll")?;
     Some([
@@ -880,10 +879,12 @@ const LEAF: u64 = 24;
 const CURSOR: u64 = 32;
 const LENGTH: u64 = 40;
 const ENCODED: u64 = 48;
+const LIBRARY: u64 = 56;
 
 /// Put the peer's certificates in a memory store and answer the context of the
 /// first one. The others stay with it: that is where a caller that builds the
-/// chain looks for them. The seeds are the caller's buffer, the copy of the
+/// chain looks for them. `crypt32.dll` is loaded for a program that has not done
+/// so yet: .NET loads it for the first certificate it gets. The seeds are the caller's buffer, the copy of the
 /// certificates and its size.
 fn remote_certificate(
     ctx: &mut HandlerContext<'_>,
@@ -892,18 +893,37 @@ fn remote_certificate(
     const CERT_STORE_PROV_MEMORY: u64 = 2;
     const CERT_STORE_CREATE_NEW_FLAG: u64 = 0x2000;
     const X509_ASN_ENCODING: u64 = 1;
-    const NEXT: usize = 2;
-    const CLOSE: usize = 5;
+    const OPEN: usize = 3;
+    const NEXT: usize = 4;
+    const CLOSE: usize = 7;
 
     fn begin(
         engine: &mut dyn wie_cpu::CpuEngine,
-        _state: &mut WinApiState,
+        state: &mut WinApiState,
         frame: &CallFrame,
     ) -> Result<Verdict> {
         for (word, value) in [(FIFTH_ARG, 0), (LEAF, 0), (CURSOR, frame.seeds[1])] {
             write_u64(engine, frame.scratch.wrapping_add(word), value)?;
         }
+        if crypt32(state).is_some() {
+            return Ok(Verdict::Jump(OPEN));
+        }
+        engine
+            .mem_write(frame.scratch.wrapping_add(LIBRARY), b"crypt32.dll\0")
+            .context("name crypt32.dll")?;
         Ok(Verdict::Continue)
+    }
+
+    fn loaded(
+        _engine: &mut dyn wie_cpu::CpuEngine,
+        state: &mut WinApiState,
+        _frame: &CallFrame,
+    ) -> Result<Verdict> {
+        Ok(if crypt32(state).is_some() {
+            Verdict::Continue
+        } else {
+            Verdict::Stop(SEC_E_INTERNAL_ERROR)
+        })
     }
 
     fn next(
@@ -938,12 +958,19 @@ fn remote_certificate(
         Ok(Verdict::Continue)
     }
 
-    let Some([open, add, close]) = crypt32(ctx.state) else {
-        anyhow::bail!("crypt32.dll went away under a guest call");
-    };
+    // Zero only until `loaded` has run: the script is made anew on each entry.
+    let [open, add, close] = crypt32(ctx.state).unwrap_or_default();
+    let load = crate::dll_lifecycle::host_api(ctx.state, "LoadLibraryA")?;
+    let library = frame.scratch.wrapping_add(LIBRARY);
     let zero = Arg::Value(0);
     let script = [
         Step::Host(begin),
+        Step::Function {
+            address: load,
+            args: [Arg::Value(library), zero, zero, zero],
+            result: None,
+        },
+        Step::Host(loaded),
         Step::Function {
             address: open,
             args: [
