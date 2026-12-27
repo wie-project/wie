@@ -157,20 +157,64 @@ impl WinMsg {
     pub const BM_SETSTATE: Self = Self(0x00F3);
     pub const BM_CLICK: Self = Self(0x00F5);
     pub const LB_ADDSTRING: Self = Self(0x0180);
+    pub const LB_INSERTSTRING: Self = Self(0x0181);
+    pub const LB_DELETESTRING: Self = Self(0x0182);
+    pub const LB_RESETCONTENT: Self = Self(0x0184);
+    pub const LB_SETSEL: Self = Self(0x0185);
     pub const LB_SETCURSEL: Self = Self(0x0186);
-    pub const LB_GETCURSEL: Self = Self(0x0187);
+    pub const LB_GETSEL: Self = Self(0x0187);
+    pub const LB_GETCURSEL: Self = Self(0x0188);
     pub const LB_GETTEXT: Self = Self(0x0189);
+    pub const LB_GETTEXTLEN: Self = Self(0x018A);
     pub const LB_GETCOUNT: Self = Self(0x018B);
+    pub const LB_SELECTSTRING: Self = Self(0x018C);
+    pub const LB_GETTOPINDEX: Self = Self(0x018E);
+    pub const LB_FINDSTRING: Self = Self(0x018F);
+    pub const LB_GETSELCOUNT: Self = Self(0x0190);
+    pub const LB_GETSELITEMS: Self = Self(0x0191);
+    pub const LB_SETTABSTOPS: Self = Self(0x0192);
+    pub const LB_SETTOPINDEX: Self = Self(0x0197);
+    pub const LB_GETITEMRECT: Self = Self(0x0198);
+    pub const LB_GETITEMDATA: Self = Self(0x0199);
+    pub const LB_SETITEMDATA: Self = Self(0x019A);
+    pub const LB_GETCARETINDEX: Self = Self(0x019F);
+    pub const LB_SETITEMHEIGHT: Self = Self(0x01A0);
+    pub const LB_GETITEMHEIGHT: Self = Self(0x01A1);
+    pub const LB_FINDSTRINGEXACT: Self = Self(0x01A2);
+    pub const LB_INITSTORAGE: Self = Self(0x01A8);
+    pub const LB_ITEMFROMPOINT: Self = Self(0x01A9);
 
     // ── Control messages (winuser.h): COMBOBOX ─────────────────────────
-    // CB_* has its own message numbers; the semantics are identical to the
-    // shared LB_* set (a ComboBox is a list + edit), so the control dispatch
-    // aliases them.
+    // The list half of a combo box answers most of these, see `controls::combobox`.
+    pub const CB_GETEDITSEL: Self = Self(0x0140);
+    pub const CB_LIMITTEXT: Self = Self(0x0141);
+    pub const CB_SETEDITSEL: Self = Self(0x0142);
     pub const CB_ADDSTRING: Self = Self(0x0143);
+    pub const CB_DELETESTRING: Self = Self(0x0144);
     pub const CB_GETCOUNT: Self = Self(0x0146);
     pub const CB_GETCURSEL: Self = Self(0x0147);
     pub const CB_GETLBTEXT: Self = Self(0x0148);
+    pub const CB_GETLBTEXTLEN: Self = Self(0x0149);
+    pub const CB_INSERTSTRING: Self = Self(0x014A);
+    pub const CB_RESETCONTENT: Self = Self(0x014B);
+    pub const CB_FINDSTRING: Self = Self(0x014C);
+    pub const CB_SELECTSTRING: Self = Self(0x014D);
     pub const CB_SETCURSEL: Self = Self(0x014E);
+    pub const CB_SHOWDROPDOWN: Self = Self(0x014F);
+    pub const CB_GETITEMDATA: Self = Self(0x0150);
+    pub const CB_SETITEMDATA: Self = Self(0x0151);
+    pub const CB_GETDROPPEDCONTROLRECT: Self = Self(0x0152);
+    pub const CB_SETITEMHEIGHT: Self = Self(0x0153);
+    pub const CB_GETITEMHEIGHT: Self = Self(0x0154);
+    pub const CB_SETEXTENDEDUI: Self = Self(0x0155);
+    pub const CB_GETEXTENDEDUI: Self = Self(0x0156);
+    pub const CB_GETDROPPEDSTATE: Self = Self(0x0157);
+    pub const CB_FINDSTRINGEXACT: Self = Self(0x0158);
+    pub const CB_GETTOPINDEX: Self = Self(0x015B);
+    pub const CB_SETTOPINDEX: Self = Self(0x015C);
+    pub const CB_GETDROPPEDWIDTH: Self = Self(0x015F);
+    pub const CB_SETDROPPEDWIDTH: Self = Self(0x0160);
+    pub const CB_INITSTORAGE: Self = Self(0x0161);
 }
 
 impl From<u32> for WinMsg {

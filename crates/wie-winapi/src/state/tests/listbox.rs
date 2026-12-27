@@ -70,30 +70,18 @@ fn test_listbox_setcursel_getcursel_and_lbn_selchange() {
         "LB_GETCURSEL = LB_ERR without a selection"
     );
 
-    // LB_SETCURSEL(1) selects the second item and delivers LBN_SELCHANGE.
-    let result = crate::user32::controls::dispatch_control_proc(
+    // LB_SETCURSEL(1) selects the second item and answers with it; the program
+    // is not told about its own selection.
+    let selected = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
         listbox,
         crate::user32::LB_SETCURSEL,
         1,
         0,
-    );
-    let error = result.expect_err("LB_SETCURSEL must deliver LBN_SELCHANGE");
-    let signal = error
-        .downcast_ref::<WinApiControlSignal>()
-        .expect("control signal");
-    assert!(
-        matches!(
-            signal,
-            WinApiControlSignal::GuestCallbackRequested { request }
-                if request.window_handle == parent
-                    && request.message == 0x0111
-                    && request.word_parameter == 0x0001_0001
-        ),
-        "LB_SETCURSEL must deliver WM_COMMAND(MAKEWPARAM(1, LBN_SELCHANGE)), \
-             got {signal:?}"
-    );
+    )
+    .expect("setcursel ok");
+    assert_eq!(selected, Some(1));
 
     // Now LB_GETCURSEL = 1.
     let control_result = crate::user32::controls::dispatch_control_proc(
@@ -108,7 +96,7 @@ fn test_listbox_setcursel_getcursel_and_lbn_selchange() {
     .expect("some result");
     assert_eq!(control_result, 1);
 
-    // Re-selecting the same index does not re-notify (returns 0).
+    // So does selecting it again.
     let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
@@ -119,7 +107,7 @@ fn test_listbox_setcursel_getcursel_and_lbn_selchange() {
     )
     .expect("same setcursel ok")
     .expect("some result");
-    assert_eq!(control_result, 0);
+    assert_eq!(control_result, 1);
 
     // Out-of-range index → LB_ERR, selection unchanged.
     let control_result = crate::user32::controls::dispatch_control_proc(
@@ -148,7 +136,7 @@ fn test_listbox_setcursel_getcursel_and_lbn_selchange() {
         u64::from(u32::MAX),
         0,
     )
-    .expect_err("clearing the selection delivers LBN_SELCHANGE");
+    .expect("clearing the selection");
     let control_result = crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
@@ -275,7 +263,7 @@ fn test_listbox_paint_highlights_selected_row() {
         0,
         0,
     )
-    .expect_err("LB_SETCURSEL delivers LBN_SELCHANGE to the parent");
+    .expect("LB_SETCURSEL");
     crate::user32::controls::dispatch_control_proc(
         &mut engine,
         &mut state,
@@ -552,7 +540,7 @@ fn test_listbox_selection_paints_only_the_highlight_rows() {
     // Select item 0: the mark is row 0 alone (nothing selected before).
     let line_h = listbox_line_height(&mut state, listbox);
     let select = |engine: &mut IcedCpu, state: &mut WinApiState, index: u64| {
-        let result = crate::user32::controls::dispatch_control_proc(
+        let selected = crate::user32::controls::dispatch_control_proc(
             engine,
             state,
             listbox,
@@ -560,19 +548,7 @@ fn test_listbox_selection_paints_only_the_highlight_rows() {
             index,
             0,
         );
-        match result {
-            // A changed selection delivers LBN_SELCHANGE to the parent.
-            Err(error) => assert!(
-                error
-                    .downcast_ref::<WinApiControlSignal>()
-                    .is_some_and(|signal| matches!(
-                        signal,
-                        WinApiControlSignal::GuestCallbackRequested { .. }
-                    )),
-                "LB_SETCURSEL must bridge LBN_SELCHANGE, got {error:?}"
-            ),
-            Ok(value) => assert_eq!(value, Some(0), "an unchanged selection answers 0"),
-        }
+        assert_eq!(selected.expect("setcursel ok"), Some(index));
     };
     select(&mut engine, &mut state, 0);
     crate::user32::controls::dispatch_control_proc(
