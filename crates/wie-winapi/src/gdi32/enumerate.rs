@@ -31,13 +31,17 @@ use crate::{
     WinApiState,
 };
 
-use super::font_system::{EnumFamilyMetrics, enum_family_metrics, system_family_names};
+use super::font_system::{
+    EnumFamilyMetrics, enum_family_metrics, family_styles, system_family_names,
+};
 use super::state::resolve_dc_font;
 
 /// `TRUETYPE_FONTTYPE` — the `FontType` reported for every fontdb face.
 const TRUETYPE_FONTTYPE: u32 = 4;
 /// `DEFAULT_CHARSET` — matches every face regardless of script.
 const DEFAULT_CHARSET: u8 = 1;
+/// `ANSI_CHARSET` — the Western script, which every listed face has.
+const ANSI_CHARSET: u8 = 0;
 /// `GGO_BITMAP` — the glyph-outline format this lane implements.
 const GGO_BITMAP: u64 = 1;
 /// `GGO_NATIVE` — the TrueType-outline format (not implemented; honest error).
@@ -190,11 +194,32 @@ fn log_font_w_from_a(lf: &LogFontA) -> LogFontW {
     out
 }
 
+/// What Windows calls a face of this weight and slant.
+fn style_name(weight: u16, italic: bool) -> String {
+    let name = match weight {
+        ..=150 => "Thin",
+        ..=250 => "ExtraLight",
+        ..=350 => "Light",
+        ..=450 => "Regular",
+        ..=550 => "Medium",
+        ..=650 => "SemiBold",
+        ..=750 => "Bold",
+        ..=850 => "ExtraBold",
+        _ => "Black",
+    };
+    match (name, italic) {
+        ("Regular", true) => "Italic".to_owned(),
+        (name, true) => format!("{name} Italic"),
+        (name, false) => name.to_owned(),
+    }
+}
+
 /// Build the enumerated-family item list from the host font database.
 ///
-/// `filter` (when `Some`) restricts to families whose name contains it
-/// (case-insensitive); an empty filter enumerates every family. `charset` is
-/// the requested `lfCharSet` (DEFAULT_CHARSET matches all).
+/// Without a `filter`, one item per family; with one, one item per style of the
+/// family of that name. `charset` is the requested `lfCharSet` (DEFAULT_CHARSET
+/// matches all).
+// shortcut: only the Western script is listed, until an app needs the others.
 fn build_items(
     _state: &mut WinApiState,
     filter: Option<&str>,
@@ -204,7 +229,7 @@ fn build_items(
     let mut items = Vec::with_capacity(families.len().min(1024));
     for family in families {
         if let Some(f) = filter
-            && !family.to_lowercase().contains(&f.to_lowercase())
+            && family.to_lowercase() != f.to_lowercase()
         {
             continue;
         }
@@ -212,14 +237,34 @@ fn build_items(
         // face into an owned FontArc just to report a TEXTMETRIC per family.
         // `enum_family_metrics` caches per family, so a repeated enumeration
         // serves the whole list without reopening any face file.
-        if let Some(metrics) = enum_family_metrics(&family) {
-            items.push(EnumItem {
+        let Some(metrics) = enum_family_metrics(&family) else {
+            continue;
+        };
+        let (charset, script) = match charset {
+            DEFAULT_CHARSET | ANSI_CHARSET => (ANSI_CHARSET, "Western"),
+            other => (other, ""),
+        };
+        let styles = match filter {
+            Some(_) => family_styles(&family),
+            None => vec![(400, false)],
+        };
+        for (weight, italic) in styles {
+            let style = style_name(weight, italic);
+            let mut item = EnumItem {
                 log_font: make_logfont(&family, charset),
-                full_name: family.clone(),
-                style: "Regular".to_string(),
-                script: String::new(),
+                full_name: match style.as_str() {
+                    "Regular" => family.clone(),
+                    style => format!("{family} {style}"),
+                },
+                style,
+                script: script.to_owned(),
                 metrics: text_metrics_from_enum(&metrics, charset),
-            });
+            };
+            item.log_font.weight = i32::from(weight);
+            item.log_font.italic = u8::from(italic);
+            item.metrics.weight = i32::from(weight);
+            item.metrics.italic = italic;
+            items.push(item);
         }
     }
     Ok(items)
@@ -810,6 +855,24 @@ mod tests {
             advance_index(enumeration).is_none(),
             "must complete after the last item"
         );
+    }
+
+    /// A face name lists the styles of that family alone, and the list of
+    /// families leaves out the ones macOS hides.
+    #[test]
+    fn a_face_name_lists_its_styles() {
+        assert_eq!(style_name(400, true), "Italic");
+        assert_eq!(style_name(700, true), "Bold Italic");
+        let mut state = crate::test_support::test_state_with_bump_heap();
+        let all = build_items(&mut state, None, DEFAULT_CHARSET).expect("families");
+        assert!(all.iter().all(|item| !item.full_name.starts_with('.')));
+        let arial = build_items(&mut state, Some("arial"), DEFAULT_CHARSET).expect("styles");
+        if arial.is_empty() {
+            return; // a host without Arial
+        }
+        let styles: Vec<&str> = arial.iter().map(|item| item.style.as_str()).collect();
+        assert_eq!(styles, ["Regular", "Italic", "Bold", "Bold Italic"]);
+        assert!(arial.iter().all(|item| item.script == "Western"));
     }
 
     #[test]

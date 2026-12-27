@@ -59,9 +59,34 @@ pub(crate) fn system_family_names() -> Vec<String> {
         .faces()
         .filter_map(|face| face.families.first().map(|(name, _)| name.to_string()))
         .collect();
+    names.extend(STAND_INS.map(str::to_owned));
     names.sort();
     names.dedup();
+    // macOS keeps the fonts of its own interface out of font lists by this name.
+    names.retain(|name| !name.starts_with('.'));
     names
+}
+
+/// Windows families `family_selection_for` finds a stand-in for. Programs start
+/// out with them, and a font dialog can only preselect what is listed.
+const STAND_INS: [&str; 3] = ["Consolas", "Lucida Console", "Segoe UI"];
+
+/// The `(weight, italic)` of each face `family` has, lightest first.
+pub(crate) fn family_styles(family: &str) -> Vec<(u16, bool)> {
+    let mut styles: Vec<(u16, bool)> = system_font_db()
+        .faces()
+        .filter(|face| {
+            let name = face.families.first().map(|(name, _)| name.as_str());
+            name == Some(family)
+        })
+        .map(|face| (face.weight.0, face.style != fontdb::Style::Normal))
+        .collect();
+    if styles.is_empty() && STAND_INS.contains(&family) {
+        styles = vec![(400, false), (400, true), (700, false), (700, true)];
+    }
+    styles.sort_unstable();
+    styles.dedup();
+    styles
 }
 
 /// The px metrics one enumerated family reports (16 px, weight 400).
