@@ -13,26 +13,20 @@
 
 use foldhash::HashMap;
 use foldhash::HashMapExt;
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Park queue with a monotonic wake sequence.
+use crate::wake::{Interest, ThreadInbox, WaiterRegistry};
+
+/// A change counter, and the threads that wait for it to move.
 ///
-/// A parking thread samples [`WakeQueue::observe`] while it still holds the
-/// WinAPI mutex, drops that mutex, then calls [`WakeQueue::park`] with the
-/// sampled value. [`WakeQueue::wake`] bumps the sequence under the queue's own
-/// mutex, so a wake published in that window is seen by the sequence compare
-/// instead of being lost — the classic lost-wakeup race that a bare condvar
-/// plus "notify without holding the waiter's lock" would hit.
-///
-/// Inbox-parked waiters (Painpoint 1) register through
-/// [`WakeQueue::enter_wait`] / [`WakeQueue::exit_wait`]; `wake` also delivers
-/// a token to each registered inbox so an inbox park wakes without polling.
+/// A thread that found nothing to do samples [`WakeQueue::observe`] while it
+/// still holds the WinAPI mutex, and parks after dropping it until the counter
+/// differs: a wake in between is then seen instead of lost.
 #[derive(Debug, Default)]
 pub struct WakeQueue {
-    seq: Mutex<u64>,
-    cv: Condvar,
-    waiters: crate::wake::WaiterRegistry,
+    seq: AtomicU64,
+    waiters: WaiterRegistry,
 }
 
 impl WakeQueue {
@@ -45,43 +39,23 @@ impl WakeQueue {
     /// Sample the wake sequence. Call while holding the WinAPI mutex.
     #[must_use]
     pub fn observe(&self) -> u64 {
-        self.seq.lock().map_or(0, |g| *g)
+        self.seq.load(Ordering::SeqCst)
     }
 
-    /// Register an inbox-parked waiter (wait-enter; before the sequence check).
-    pub fn enter_wait(&self, inbox: &crate::wake::ThreadInbox) {
-        self.waiters.enter(inbox);
+    /// Hear of every wake from here on, until [`Self::exit_wait`].
+    pub fn enter_wait(&self, inbox: &ThreadInbox) {
+        self.waiters.enter(inbox, Interest::Watch);
     }
 
-    /// Unregister an inbox-parked waiter (wait-exit).
-    pub fn exit_wait(&self, inbox: &crate::wake::ThreadInbox) {
-        self.waiters.exit(inbox);
+    /// Undo [`Self::enter_wait`].
+    pub fn exit_wait(&self, inbox: &ThreadInbox) {
+        self.waiters.exit(inbox, Interest::Watch);
     }
 
-    /// Publish a wake to every parker that sampled an older sequence.
+    /// Move the sequence and wake every waiter.
     pub fn wake(&self) {
-        if let Ok(mut g) = self.seq.lock() {
-            *g = g.wrapping_add(1);
-            self.cv.notify_all();
-        }
-        // Tokens are hints: an inbox-parked waiter re-checks its condition on
-        // re-entry regardless of which token it saw.
-        self.waiters.wake_all(crate::wake::Wake::Shutdown);
-    }
-
-    /// Block until the sequence moves past `observed`, or `timeout` elapses.
-    ///
-    /// Callers **must** hold no process locks: the thread that will wake us
-    /// needs the WinAPI mutex to do it.
-    pub fn park(&self, observed: u64, timeout: Duration) {
-        let Ok(guard) = self.seq.lock() else {
-            return;
-        };
-        if *guard != observed {
-            // A wake landed between our sample and this lock — do not sleep.
-            return;
-        }
-        drop(self.cv.wait_timeout(guard, timeout));
+        let _before = self.seq.fetch_add(1, Ordering::SeqCst);
+        self.waiters.wake_all();
     }
 }
 
@@ -499,7 +473,6 @@ mod tests {
         PtRwLock, PtSem, PtSpin, PtThread, WakeQueue,
     };
     use crate::pthread::{EDEADLK, EPERM, is_pt_id};
-    use std::time::Duration;
 
     // ── WakeQueue ───────────────────────────────────────────────────────
 
@@ -509,16 +482,6 @@ mod tests {
         let s = q.observe();
         q.wake();
         assert_eq!(q.observe(), s.wrapping_add(1));
-    }
-
-    #[test]
-    fn wake_queue_park_returns_immediately_when_seq_changed() {
-        let q = WakeQueue::new();
-        let s = q.observe();
-        q.wake(); // seq advances before park
-        // park(observed = s) should see seq != observed and return
-        q.park(s, Duration::from_secs(10));
-        // If we got here without blocking for 10s, the no-wait worked.
     }
 
     #[test]

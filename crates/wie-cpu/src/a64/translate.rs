@@ -111,44 +111,10 @@ impl Source {
         !self.partial
     }
 
-    /// Each run of bytes and the guest address it was read from.
-    pub fn runs(&self) -> impl Iterator<Item = (u64, &[u8])> {
-        let mut rest = self.bytes.as_slice();
-        self.runs.iter().map(move |&(at, len)| {
-            let (run, after) = rest.split_at(len as usize);
-            rest = after;
-            (at, run)
-        })
-    }
-
     /// The address and length of each run, and the bytes of all of them.
     #[must_use]
     pub fn parts(&self) -> (&[(u64, u32)], &[u8]) {
         (&self.runs, &self.bytes)
-    }
-
-    /// The complete source with these [`Self::parts`]. `None` when the runs are
-    /// not as long as the bytes.
-    #[must_use]
-    pub fn from_parts(runs: Vec<(u64, u32)>, bytes: Vec<u8>) -> Option<Self> {
-        let len: u64 = runs.iter().map(|&(_, len)| u64::from(len)).sum();
-        (len == bytes.len() as u64).then_some(Self {
-            runs,
-            bytes,
-            partial: false,
-        })
-    }
-
-    /// Bytes of memory this holds on to.
-    #[must_use]
-    pub fn footprint(&self) -> usize {
-        self.bytes.capacity() + self.runs.capacity() * size_of::<(u64, u32)>()
-    }
-
-    /// Give back what the vectors grew by.
-    pub fn shrink(&mut self) {
-        self.bytes.shrink_to_fit();
-        self.runs.shrink_to_fit();
     }
 }
 
@@ -1529,11 +1495,11 @@ mod tests {
     }
 
     #[test]
-    fn a_write_before_a_memory_operand_keeps_the_record() {
+    fn a_memory_operand_does_not_keep_a_record_nothing_reads() {
         // `add eax,ecx; mov rax,[rbx]; add ebx,edx; ret`: the first `add`'s
-        // `PF`/`AF` are overwritten before anything reads them in this unit, but
-        // the load can fault and the host reads `FLAGS` there, so the record has
-        // to describe the first `add` when it does.
+        // `PF`/`AF` are overwritten before anything reads them. The load can
+        // fault, but only a handler that looks would see that they are old, as
+        // it would for the other four flags.
         let code = [0x01, 0xc8, 0x48, 0x8b, 0x03, 0x01, 0xd3, 0xc3];
         let fetch = |ip: u64, out: &mut [u8; 15]| {
             let from = &code[usize::try_from(ip).expect("fits").min(code.len())..];
@@ -1542,7 +1508,9 @@ mod tests {
             got
         };
         let discovered = discover(&fetch, 0, false, &|_| None).expect("decodes");
-        assert!(live_shadow_flags(&discovered.insns, &discovered.index).contains(&0));
+        let live = live_shadow_flags(&discovered.insns, &discovered.index);
+        assert!(!live.contains(&0));
+        assert!(live.contains(&5), "the caller may read the second one's");
     }
 
     #[test]

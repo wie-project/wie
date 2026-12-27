@@ -220,7 +220,7 @@ fn test_rnotepad_edit_live_sequence() {
             .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
         {
             window.visible = true;
-            window.invalidated = true;
+            window.invalidate();
         }
     }
 

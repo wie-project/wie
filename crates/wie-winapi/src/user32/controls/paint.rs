@@ -320,7 +320,7 @@ pub(crate) fn reset_edit_bands_in_subtree(state: &mut WinApiState, root: u64) {
 
 pub(crate) fn invalidate(state: &mut WinApiState, hwnd: u64) {
     if let Some(window) = find_window_mut(state, hwnd) {
-        window.invalidated = true;
+        window.invalidate();
     }
 }
 

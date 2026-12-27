@@ -30,6 +30,8 @@ struct Progress {
     /// guest may be parked on it with nobody left to call Winsock.
     event: Option<Arc<EventObject>>,
     signaled: bool,
+    /// The calls that wait for the attempt among other sockets.
+    told: Vec<Arc<WakeQueue>>,
 }
 
 /// A settled attempt, taken out of its [`ConnectAttempt`].
@@ -69,15 +71,29 @@ impl ConnectAttempt {
     }
 
     fn settle(&self, outcome: io::Result<TcpStream>) {
-        {
+        let told = {
             let mut progress = self.progress();
             progress.outcome = Some(outcome);
             if let Some(event) = &progress.event {
                 event.set();
                 progress.signaled = true;
             }
-        }
+            std::mem::take(&mut progress.told)
+        };
         self.wake.wake();
+        for queue in told {
+            queue.wake();
+        }
+    }
+
+    /// Wake `queue` when the attempt settles, or now if it has.
+    pub(super) fn tell(&self, queue: &Arc<WakeQueue>) {
+        let mut progress = self.progress();
+        if progress.outcome.is_some() {
+            queue.wake();
+        } else {
+            progress.told.push(Arc::clone(queue));
+        }
     }
 
     /// Replace the event the attempt signals. One that settled before this call

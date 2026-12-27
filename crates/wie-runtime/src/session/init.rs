@@ -391,13 +391,13 @@ impl super::RuntimeSession {
             process.lock_wait_stats.set_enabled(true);
             process.worker_time.set_enabled(true);
         }
-        // Wire the wake hub (Painpoint 1): queue pushes broadcast tokens to
-        // parked threads, and the session keeps a hub clone so the outer
-        // loop can park on the primary inbox without the state lock.
+        // Before any guest thread runs: posts then wake the thread they are for.
         let wake_hub = process.with_mut(|_, st| {
             st.wire_wake_hub();
             st.wake_hub()
         });
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        wie_cpu::vm::hv::on_vcpu_shortage(wie_winapi::port::wake_vcpu_keepers);
         let heap = Arc::clone(&process.shared_heap);
         // A `kill` of the host must not drop the file data a session holds:
         // the hooks make every session unwind and flush first.
@@ -449,7 +449,7 @@ impl super::RuntimeSession {
         // `SessionOptions` said (a child's is offset into its own TID block), and
         // a bound-TID read would answer for whichever thread ran last.
         let primary_tid = GuestTid(winapi_state.active_tid());
-        let config = ProcessConfig {
+        let config = Arc::new(ProcessConfig {
             soft_apis,
             environment,
             layout,
@@ -458,7 +458,7 @@ impl super::RuntimeSession {
             primary_tid,
             process_id: winapi_state.process.process_id,
             static_dll_mains,
-        };
+        });
         let shared_winapi = Arc::new(Mutex::new(winapi_state));
         let shared_heap = heap;
         // Clone the message-queue Arc so the host can post input without ever
@@ -468,12 +468,24 @@ impl super::RuntimeSession {
             guard.message_queue_arc()
         };
 
-        // Worker TEB pages come from a shared pool: distinct per worker, with
-        // exited workers returning their page for reuse (spawn/join cycles).
-        let worker_teb_pool = Arc::new(Mutex::new(
-            crate::mt_runtime::WorkerTebPool::new(&layout)
-                .context("failed to build worker TEB pool")?,
-        ));
+        let lock_wait_stats = Arc::new(crate::mt_runtime::LockWaitStats::new());
+        let worker_time = Arc::new(crate::mt_runtime::WorkerTimeStats::new());
+        let starter = Arc::new(crate::mt_runtime::ThreadStarter {
+            config: Arc::clone(&config),
+            guest_mem: guest_mem.clone(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            shared_vm: shared_vm.clone(),
+            shared_winapi: Arc::clone(&shared_winapi),
+            shared_heap: Arc::clone(&shared_heap),
+            lock_wait_stats: Arc::clone(&lock_wait_stats),
+            worker_time: Arc::clone(&worker_time),
+            teb_pool: Mutex::new(
+                crate::mt_runtime::WorkerTebPool::new(&layout)
+                    .context("failed to build worker TEB pool")?,
+            ),
+            spawns_waiting,
+            joins: Mutex::default(),
+        });
 
         Ok(ProcessResources {
             config,
@@ -483,15 +495,12 @@ impl super::RuntimeSession {
             shared_vm,
             shared_winapi,
             shared_heap,
-            lock_wait_stats: Arc::new(crate::mt_runtime::LockWaitStats::new()),
-            worker_time: Arc::new(crate::mt_runtime::WorkerTimeStats::new()),
+            lock_wait_stats,
+            worker_time,
             shared_message_queue,
-            worker_joins: Vec::new(),
+            starter,
             primary_link: crate::quantum::ThreadLink::default(),
             frame_stop_target: std::sync::atomic::AtomicU64::new(0),
-            worker_teb_pool,
-            spawns_waiting,
-            drained_at: None,
         })
     }
 

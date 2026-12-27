@@ -23,6 +23,7 @@ use crate::trace::EntryTraceTermination;
 use anyhow::{Context, Result};
 use foldhash::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
+use wie_winapi::port::earliest;
 
 use self::callback::PendingGuestCallback;
 
@@ -175,24 +176,33 @@ impl RuntimeSession {
         self.backend
     }
 
-    /// The primary guest thread's wake inbox, registered on demand.
-    ///
-    /// The outer run loop parks here while the message queue is empty;
-    /// producers (PostMessage / SetTimer / teardown) deliver tokens.
-    #[must_use]
-    pub fn primary_inbox(&self) -> wie_winapi::port::ThreadInbox {
-        self.wake_hub.inbox_for(self.process.primary_tid())
-    }
-
-    /// The nearest armed guest timer deadline (`None` when no timer is due
-    /// to fire). Bounds the idle park so `WM_TIMER`s fire promptly.
-    #[must_use]
-    pub fn next_timer_deadline(&self) -> Option<std::time::Instant> {
-        self.process.with_winapi_ref(|winapi_state| {
-            winapi_state
-                .try_window_state()
-                .and_then(|ws| ws.next_timer_deadline())
-        })
+    /// Sleep while the primary thread's `GetMessage` has nothing to return: until
+    /// something is sent to it or a timer of its process is due, for `at_most`
+    /// if given. Returns how long that took.
+    pub fn wait_for_message(&self, at_most: Option<std::time::Duration>) -> std::time::Duration {
+        let started = std::time::Instant::now();
+        if wie_winapi::port::session_stop_pending() {
+            return std::time::Duration::ZERO;
+        }
+        let _wait = wie_cpu::activity::enter(wie_cpu::activity::Activity::Wait(
+            wie_cpu::activity::Wait::Message,
+        ));
+        let tid = self.process.primary_tid();
+        let due = {
+            let mut state = self.process.starter.lock_state();
+            let poll = wie_winapi::port::next_threadpool_poll(&mut state);
+            let message = state.idle_message_deadline(tid);
+            // A callback in flight holds the WINMM timers back.
+            let winmm = self
+                .pending_callbacks
+                .is_empty()
+                .then(|| pump::winmm_due(&state))
+                .flatten();
+            earliest(earliest(poll, message), winmm)
+        };
+        let until = earliest(due, at_most.map(|at_most| started + at_most));
+        let _sent = self.wake_hub.inbox_for(tid).wait_until(until);
+        started.elapsed()
     }
 
     /// Sets the bottle root for guest `C:\…` → host `{root}/drive_c/…` mapping.
@@ -299,12 +309,7 @@ impl RuntimeSession {
             &queue_arc,
         );
         let tid = queue.queues.resolve_tid(hwnd, queue.primary_tid);
-        // Direct push (the caller owns the full record shape) still owes
-        // parked threads their wake token — `queue.push_to` broadcasts on its
-        // own; this path must do it explicitly.
-        queue.queues.push_message(tid, message);
-        self.wake_hub
-            .broadcast(wie_winapi::port::Wake::MessagePosted);
+        queue.push(tid, message);
     }
 
     /// Returns the first window backed by a guest WndProc.
@@ -485,18 +490,15 @@ impl Drop for RuntimeSession {
         // a peer's `DuplicateHandle` names a session that is really gone
         // instead of a `Weak` that upgrades to a half-torn-down state.
         xproc::unregister_session(self);
-        // Wake any thread parked on an inbox (Painpoint 1) before reaping:
-        // teardown must never leave a park loop blocked past session death.
-        self.wake_hub.broadcast(wie_winapi::port::Wake::Shutdown);
         // Reap guest worker threads when the explicit ExitProcess path
         // (session/pump.rs) never ran: early CLI abort, headless idle exit,
         // budget exhaustion, or test teardown. Without this the JoinHandles
         // go out of scope unjoined and workers leak as detached daemons.
         //
-        // Idempotency: `join_worker_threads` drains `worker_joins` to empty, so
+        // Idempotency: `join_workers` empties the starter's list, so
         // after ExitProcess (or with zero spawned workers) this is a no-op.
         // Guarding on emptiness also skips re-running the wake/finish pass.
-        if !self.process.worker_joins.is_empty() {
+        if self.process.starter.has_workers() {
             self.process.join_workers();
         }
     }

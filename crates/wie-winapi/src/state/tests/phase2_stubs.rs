@@ -142,8 +142,8 @@ fn test_create_mutex_a_and_release_mutex_round_trip() {
             panic!("mutex must be a semaphore-backed object");
         }
     };
-    let wait = crate::wait_multiple(&[crate::WaitTarget::Semaphore(sem)], true, 0);
-    assert_eq!(wait, crate::WAIT_OBJECT_0);
+    let target = crate::WaitTarget::Semaphore(sem);
+    assert!(target.try_wait());
     // ReleaseMutex succeeds and re-signals.
     write_regs(&mut engine, handle, 0, 0, 0, 0);
     assert_eq!(

@@ -238,7 +238,7 @@ pub(crate) fn show_window(
         // zeroed (black) until something else triggers an erase — a modal
         // dialog close, which then visibly "changes the background color".
         if show_command != 0 {
-            window.invalidated = true;
+            window.invalidate();
             window.flags.insert(WindowFlags::ERASE_BACKGROUND);
         }
     }
@@ -257,7 +257,7 @@ pub(crate) fn show_window(
         // hidden, so the WS_CLIPCHILDREN subtraction no longer excludes its
         // rect). The later synthesized erase is then a harmless repeat.
         if let Some(owner) = find_window_mut(state, parent.as_u64()) {
-            owner.invalidated = true;
+            owner.invalidate();
             owner.flags.insert(WindowFlags::ERASE_BACKGROUND);
         }
         crate::user32::message::erase_window_background(state, parent.as_u64());
@@ -631,7 +631,7 @@ pub fn handle_invalidate_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let success = window_handle == 0 || is_known_window(state, window_handle);
 
     if let Some(window) = find_window_mut(state, window_handle) {
-        window.invalidated = true;
+        window.invalidate();
         // bErase: OR so a TRUE erase request survives a later FALSE invalidation
         // of a different region (the update region accumulates, matching Windows).
         if erase_background != 0 {

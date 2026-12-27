@@ -24,8 +24,6 @@ use crate::quantum::{QuantumCore, Step};
 use crate::trace::EntryTraceTermination;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use wie_cpu::activity::{self, Activity, Wait};
 use wie_winapi::port::{InheritedHandle, StartGate};
 
 /// Run a child to its exit code.
@@ -33,8 +31,6 @@ use wie_winapi::port::{InheritedHandle, StartGate};
 /// One `run_until_stop` is a quantum, not a lifetime: a child that used up its
 /// API-stop budget or went idle in `GetMessage` is still running.
 fn run_child(child: &mut RuntimeSession, pid: u32) -> u32 {
-    /// Longest park on an idle message queue, so a missed wake costs one pass.
-    const PARK_CAP: Duration = Duration::from_millis(50);
     loop {
         let summary = match child.run_until_stop(MAX_API_QUANTUM) {
             Ok(summary) => summary,
@@ -48,25 +44,7 @@ fn run_child(child: &mut RuntimeSession, pid: u32) -> u32 {
             EntryTraceTermination::ApiLimit
             | EntryTraceTermination::GuestCallbackRequested { .. } => {}
             EntryTraceTermination::WaitingForMessage => {
-                let wait = child.next_timer_deadline().map_or(PARK_CAP, |deadline| {
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(PARK_CAP)
-                });
-                let _wait = activity::enter(Activity::Wait(Wait::Message));
-                let Some(signal) = child.guest_handle().message_signal() else {
-                    std::thread::sleep(wait);
-                    continue;
-                };
-                let mut triggered = signal.triggered.lock().unwrap_or_else(|e| e.into_inner());
-                if !*triggered {
-                    triggered = signal
-                        .cvar
-                        .wait_timeout(triggered, wait)
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
-                }
-                *triggered = false;
+                let _waited = child.wait_for_message(None);
             }
             other => {
                 tracing::error!(pid, termination = ?other, "child session stopped");

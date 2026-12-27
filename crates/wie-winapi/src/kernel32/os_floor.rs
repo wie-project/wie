@@ -51,7 +51,6 @@
 //! slot is free).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -61,8 +60,8 @@ use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use crate::guest_memory::{read_u32, read_u64, write_u32, write_u64};
 use crate::kernel32::{low_u32, read_ansi_string_from_cpu, read_wide_string_from_cpu};
 use crate::pthread::{PtPark, WakeQueue};
-use crate::sync_obj::DirectoryWatchObject;
-use crate::wake::{ThreadInbox, Wake};
+use crate::sync_obj::{DirectoryWatchObject, WaitTarget};
+use crate::wake::{Interest, ThreadInbox};
 use crate::win64_args::arg;
 use crate::{HandlerContext, KernelObject, WinApiHandlerResult, WinApiState};
 use wie_cpu::CpuEngine;
@@ -107,14 +106,6 @@ const OVERLAPPED_INTERNAL: u64 = 0;
 const OVERLAPPED_INTERNAL_HIGH: u64 = 8;
 /// `OVERLAPPED.hEvent`.
 const OVERLAPPED_EVENT: u64 = 0x18;
-
-/// Longest a parked `GetQueuedCompletionStatus` sleeps before re-checking
-/// liveness and its own deadline.
-///
-/// A packet or a directory change wakes it earlier through the port's wake
-/// queue. An idle Chromium has dozens of threads here, so the slice is what each
-/// of them costs for doing nothing.
-const GQCS_PARK_SLICE: Duration = Duration::from_millis(500);
 
 const FIRST_OS_FLOOR_HANDLE: u64 = 0x5700_0001;
 
@@ -474,15 +465,17 @@ enum PipeWaker {
     /// A completion port with an operation armed on the end, or the end's own
     /// queue of blocked synchronous callers.
     Queue(Arc<WakeQueue>),
-    /// A session whose operation on the end has no port.
-    Portless(Arc<PortlessWaker>),
+    /// The primary thread of a session whose operation on the end has no port:
+    /// only a thread of that session can fill the guest buffer and set the
+    /// event, and [`poll_threadpool`] does.
+    Portless(ThreadInbox),
 }
 
 impl PipeWaker {
     fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Queue(a), Self::Queue(b)) => Arc::ptr_eq(a, b),
-            (Self::Portless(a), Self::Portless(b)) => Arc::ptr_eq(a, b),
+            (Self::Portless(a), Self::Portless(b)) => a.is(b),
             _ => false,
         }
     }
@@ -490,34 +483,8 @@ impl PipeWaker {
     fn wake(&self) {
         match self {
             Self::Queue(queue) => queue.wake(),
-            Self::Portless(waker) => waker.wake(),
+            Self::Portless(primary) => primary.send(),
         }
-    }
-}
-
-/// Wakes a session's primary thread to finish its port-less pipe operations.
-///
-/// Only a thread of the owning session can fill the guest buffer and set the
-/// event, and the primary is the one that does so ([`poll_threadpool`]).
-#[derive(Debug)]
-struct PortlessWaker {
-    inbox: ThreadInbox,
-    /// A token is on its way. An inbox keeps every token it is sent, so a busy
-    /// primary would otherwise find one per write when it next parks.
-    sent: AtomicBool,
-}
-
-impl PortlessWaker {
-    fn wake(&self) {
-        if !self.sent.swap(true, Ordering::AcqRel) {
-            self.inbox.send(Wake::Shutdown);
-        }
-    }
-
-    /// Allow the next token. Call before looking at the pipes: a change made
-    /// after that look then sends a new one.
-    fn rearm(&self) {
-        let _was_sent = self.sent.swap(false, Ordering::AcqRel);
     }
 }
 
@@ -644,7 +611,7 @@ impl PipeInstance {
         PtPark {
             observed: queue.observe(),
             queue,
-            slice: GQCS_PARK_SLICE,
+            deadline: None,
         }
     }
 
@@ -837,6 +804,16 @@ pub(crate) struct TpRuntime {
     live_long: u32,
     /// Handle source for guest-visible threadpool objects.
     next_handle: u64,
+    /// Moves whenever a callback thread returns.
+    returned: Arc<WakeQueue>,
+    /// The thread that polls. Set by the first poll, so before any callback.
+    primary: Option<ThreadInbox>,
+    /// The objects armed waits watch, with `primary` registered on each.
+    watched: HashMap<u64, WaitTarget>,
+    /// When `primary` polls next without being told to.
+    next_poll: Option<Instant>,
+    /// A callback thread could not be started: when to try again.
+    retry: Option<Instant>,
 }
 
 impl Default for TpRuntime {
@@ -851,6 +828,11 @@ impl Default for TpRuntime {
             live: 0,
             live_long: 0,
             next_handle: FIRST_OS_FLOOR_HANDLE,
+            returned: WakeQueue::new(),
+            primary: None,
+            watched: HashMap::new(),
+            next_poll: None,
+            retry: None,
         }
     }
 }
@@ -885,6 +867,7 @@ impl TpRuntime {
     /// Undo a dispatch that could not be started (no free slot, or the session
     /// refused the thread): the work goes back to its queue.
     fn requeue(&mut self, dispatch: TpDispatch) {
+        self.retry = Some(Instant::now() + TP_START_RETRY);
         self.release_slot(dispatch.long);
         match dispatch.kind {
             TpKind::Work => {
@@ -928,6 +911,12 @@ impl TpRuntime {
         };
         self.release_slot(running.long);
         self.finished.push(tid);
+        self.returned.wake();
+        // The slot may be what queued work waits for, and the thread has to be
+        // reaped.
+        if let Some(primary) = &self.primary {
+            primary.send();
+        }
         match running.kind {
             TpKind::Work => {
                 if let Some(work) = self.works.get_mut(&running.object) {
@@ -957,6 +946,24 @@ impl TpRuntime {
 
     fn take_finished(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.finished)
+    }
+
+    /// When something is due next. Nothing while every slot is taken: the
+    /// callback that returns first wakes the primary.
+    fn next_due(&self) -> Option<Instant> {
+        if self.retry.is_some() {
+            return self.retry;
+        }
+        if self.live >= TP_MAX_CONCURRENT_CALLBACKS {
+            return None;
+        }
+        let timers = self.timers.values().filter_map(|timer| timer.due);
+        let waits = self
+            .waits
+            .values()
+            .filter(|wait| wait.armed && wait.target != 0)
+            .filter_map(|wait| wait.deadline);
+        timers.chain(waits).min()
     }
 
     /// Handles armed waits are watching, so the caller can resolve them against
@@ -1124,6 +1131,9 @@ impl TpRuntime {
     }
 }
 
+/// How long to wait before trying again to start a callback thread.
+const TP_START_RETRY: Duration = Duration::from_millis(50);
+
 /// Absolute deadline for a relative timeout (`INFINITE` → none).
 pub(super) fn arm_deadline(timeout_ms: u32) -> Option<Instant> {
     let now = Instant::now();
@@ -1154,6 +1164,9 @@ struct NamedPipeRegistry {
     pipes: HashMap<u64, Arc<Mutex<PipeInstance>>>,
     /// Normalized name → instance ids, in creation order.
     by_name: HashMap<String, Vec<u64>>,
+    /// Moves when an instance starts to listen and when a name goes away: what
+    /// `WaitNamedPipe` waits for.
+    offers: Arc<WakeQueue>,
     next_id: u64,
 }
 
@@ -1195,9 +1208,6 @@ pub struct OsFloorState {
     gqcs_waits: HashMap<u32, (u64, Option<Instant>)>,
     /// User APCs waiting for an alertable wait of their thread.
     pub(super) apcs: super::apc::ApcQueues,
-    /// How a peer reaches this session's port-less pipe operations; made when
-    /// the first one is armed.
-    portless_waker: Option<Arc<PortlessWaker>>,
     /// Per-thread progress for the write-then-read pipe calls.
     pending_transacts: HashMap<u32, PendingTransact>,
     /// Threadpool objects, callbacks and counters.
@@ -1219,7 +1229,6 @@ impl Default for OsFloorState {
             pending_pipe_connects: HashMap::new(),
             gqcs_waits: HashMap::new(),
             apcs: super::apc::ApcQueues::default(),
-            portless_waker: None,
             pending_transacts: HashMap::new(),
             threadpool: Arc::new(Mutex::new(TpRuntime::default())),
             pools: HashSet::new(),
@@ -1457,28 +1466,22 @@ fn wait_for_packet(
     Err(park_until(state, &port.wake, observed, deadline))
 }
 
-/// Park the current thread on `queue` until it is woken past `observed`, for at
-/// most one slice and not past `deadline`. The runtime then re-enters the
-/// handler with its original arguments.
-pub(super) fn park_until(
+/// Park the current thread until `queue` moves past `observed`, but not past
+/// `deadline`. The runtime then re-enters the handler with its original
+/// arguments.
+pub(crate) fn park_until(
     state: &mut WinApiState,
     queue: &Arc<WakeQueue>,
     observed: u64,
     deadline: Option<Instant>,
 ) -> anyhow::Error {
-    let slice = match deadline {
-        Some(deadline) => deadline
-            .saturating_duration_since(Instant::now())
-            .clamp(Duration::from_millis(1), GQCS_PARK_SLICE),
-        None => GQCS_PARK_SLICE,
-    };
     let tid = state.kernel.threads.current_tid();
     state.pthread().parks.insert(
         tid,
         PtPark {
             queue: Arc::clone(queue),
             observed,
-            slice,
+            deadline,
         },
     );
     crate::WinApiControlSignal::HostPark {
@@ -1648,6 +1651,9 @@ pub(crate) fn handle_get_overlapped_result(
     let park = with_pipe(ctx.state, file, |record, pipe| {
         pipe.blocked_park(record.end)
     });
+    let tid = ctx.state.kernel.threads.current_tid();
+    let apcs = ctx.state.os_floor().apcs.wake_queue(tid);
+    let apcs_observed = apcs.observe();
     service_port_reads(&mut *ctx.engine, ctx.state, NO_PORT);
     let status = read_u64(&mut *ctx.engine, ovl + OVERLAPPED_INTERNAL).unwrap_or(0);
     let transferred = read_u64(&mut *ctx.engine, ovl + OVERLAPPED_INTERNAL_HIGH).unwrap_or(0);
@@ -1687,7 +1693,8 @@ pub(crate) fn handle_get_overlapped_result(
     if status == STATUS_PENDING && in_flight && wait && port_less {
         return match park {
             Some(park) => park_on_pipe(ctx.state, park),
-            None => park_for_retry(),
+            // A directory read, which finishes in this thread's alertable waits.
+            None => Err(park_until(ctx.state, &apcs, apcs_observed, None)),
         };
     }
     if status == STATUS_PENDING && in_flight {
@@ -1780,11 +1787,6 @@ pub(super) fn service_portless(engine: &mut dyn CpuEngine, state: &mut WinApiSta
 /// that has something to report, and every pending overlapped pipe read on it
 /// that has bytes (or a failure) waiting.
 fn service_port_reads(engine: &mut dyn CpuEngine, state: &mut WinApiState, port_handle: u64) {
-    if port_handle == NO_PORT
-        && let Some(waker) = &state.os_floor().portless_waker
-    {
-        waker.rearm();
-    }
     let ready: Vec<u64> = state
         .os_floor()
         .pending_dir_reads
@@ -1877,25 +1879,10 @@ fn pipe_write_drained(write: &PendingPipeWrite) -> bool {
     drained
 }
 
-/// The waker of the thread that runs [`poll_threadpool`] for this session.
-fn portless_waker(state: &mut WinApiState) -> Arc<PortlessWaker> {
-    if let Some(known) = state.os_floor().portless_waker.clone() {
-        return known;
-    }
+/// The inbox of the thread that runs [`poll_threadpool`] for this session.
+fn primary_inbox(state: &WinApiState) -> ThreadInbox {
     let primary_tid = state.lock_message_queue().primary_tid;
-    let waker = Arc::new(PortlessWaker {
-        inbox: state.wake_hub().inbox_for(primary_tid),
-        sent: AtomicBool::new(false),
-    });
-    state.os_floor().portless_waker = Some(Arc::clone(&waker));
-    waker
-}
-
-/// For a host thread that sets a guest event: run this afterwards, so a
-/// threadpool wait on that event fires without another guest call.
-pub(crate) fn threadpool_waker(state: &mut WinApiState) -> Box<dyn Fn() + Send + Sync> {
-    let waker = portless_waker(state);
-    Box::new(move || waker.wake())
+    state.wake_hub().inbox_for(primary_tid)
 }
 
 /// Have the peer of `end` wake `port_handle` — or, without a port, the thread
@@ -1905,7 +1892,7 @@ pub(crate) fn threadpool_waker(state: &mut WinApiState) -> Box<dyn Fn() + Send +
 /// flight: the pipe may move between the two.
 fn arm_pipe_waker(state: &mut WinApiState, instance: u64, end: PipeEnd, port_handle: u64) {
     let waker = if port_handle == NO_PORT {
-        PipeWaker::Portless(portless_waker(state))
+        PipeWaker::Portless(primary_inbox(state))
     } else {
         let Some(port) = state.kernel.sync.port(port_handle) else {
             return;
@@ -2462,6 +2449,7 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
             })),
         );
         registry.by_name.entry(name).or_default().push(instance_id);
+        registry.offers.wake();
         instance_id
     };
     let handle = state
@@ -2511,6 +2499,9 @@ pub(crate) fn handle_connect_named_pipe(
         return ctx.finish(0);
     };
     tracing::debug!(handle, ?state, "ConnectNamedPipe");
+    if state == PipeState::Listening {
+        lock_pipes().offers.wake();
+    }
     if state == PipeState::Connected {
         // Already attached: Windows reports failure with ERROR_PIPE_CONNECTED,
         // which callers treat as success.
@@ -2625,6 +2616,8 @@ fn wait_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<WinAp
         ctx.state.set_last_error(ERROR_FILE_NOT_FOUND);
         return ctx.finish(0);
     };
+    let offers = Arc::clone(&lock_pipes().offers);
+    let observed = offers.observe();
     let os = ctx.state.os_floor();
     if !os.name_exists(&name) {
         ctx.state.set_last_error(ERROR_FILE_NOT_FOUND);
@@ -2634,10 +2627,8 @@ fn wait_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<WinAp
         ctx.state.process.last_error = 0;
         return ctx.finish(1);
     }
-    // Every instance is attached. A real WaitNamedPipe waits for one to free up;
-    // WIE re-enters through the same park, so the caller observes its peer
-    // hanging up.
-    park_for_retry()
+    // Every instance is attached: wait for one to free up.
+    Err(park_until(ctx.state, &offers, observed, None))
 }
 
 pub(crate) fn handle_get_named_pipe_info(
@@ -3469,6 +3460,7 @@ fn detach_pipe_end(record: NamedPipeEnd) {
         };
         if empty {
             let _removed = registry.by_name.remove(&name);
+            registry.offers.wake();
         }
     }
 }
@@ -3699,12 +3691,12 @@ fn park_on_pipe(state: &mut WinApiState, park: PtPark) -> Result<WinApiHandlerRe
     .into())
 }
 
-/// Park the calling guest thread for ~1 ms and re-dispatch the same fake API.
-fn park_for_retry() -> Result<WinApiHandlerResult> {
-    Err(crate::WinApiControlSignal::HostPark {
-        reason: crate::HostParkReason::PthreadWait,
-    }
-    .into())
+/// Park the calling guest thread until a callback thread returns, and run the
+/// handler again. None returns meanwhile: that takes the WinAPI lock.
+fn park_on_callbacks(state: &mut WinApiState) -> Result<WinApiHandlerResult> {
+    let returned = Arc::clone(&tp_lock(state.os_floor().threadpool()).returned);
+    let observed = returned.observe();
+    Err(park_until(state, &returned, observed, None))
 }
 
 // ── Vista+ Threadpool ───────────────────────────────────────────────────────
@@ -3716,6 +3708,12 @@ fn park_for_retry() -> Result<WinApiHandlerResult> {
 /// `TpRuntime` borrow.
 pub fn poll_threadpool(engine: &mut dyn CpuEngine, state: &mut crate::WinApiState) {
     reap_finished_callback_threads(state);
+    let primary = primary_inbox(state);
+    {
+        let mut tp = tp_lock(state.os_floor().threadpool());
+        tp.retry = None;
+        let _known = tp.primary.get_or_insert(primary);
+    }
     // Port-less overlapped pipe operations complete by setting their event;
     // do it before resolving the waits below so a wait on that event fires.
     service_port_reads(engine, state, NO_PORT);
@@ -3759,6 +3757,51 @@ pub fn poll_threadpool(engine: &mut dyn CpuEngine, state: &mut crate::WinApiStat
             _ => tp_lock(&runtime).requeue(dispatch),
         }
     }
+    watch_armed_waits(state);
+}
+
+/// Have the primary thread woken for whatever a poll is needed for next: by the
+/// objects the armed waits watch, and by an earlier deadline than the one it
+/// sleeps to.
+fn watch_armed_waits(state: &mut crate::WinApiState) {
+    let runtime = Arc::clone(state.os_floor().threadpool());
+    let armed: HashSet<u64> = tp_lock(&runtime).wait_targets().into_iter().collect();
+    let on_primary = state.kernel.threads.current_tid() == state.lock_message_queue().primary_tid;
+    let mut tp = tp_lock(&runtime);
+    let Some(primary) = tp.primary.clone() else {
+        return;
+    };
+    tp.watched.retain(|handle, target| {
+        let keep = armed.contains(handle);
+        if !keep {
+            target.exit_wait(&primary, Interest::Watch);
+        }
+        keep
+    });
+    let mut missed = false;
+    for handle in armed {
+        if tp.watched.contains_key(&handle) {
+            continue;
+        }
+        if let Some(target) = crate::kernel32::sync::resolve_wait_target(state, handle) {
+            target.enter_wait(&primary, Interest::Watch);
+            // Another process may have signalled it since the poll looked.
+            missed |= target.is_signaled();
+            let _new = tp.watched.insert(handle, target);
+        }
+    }
+    let next = tp.next_due();
+    let sooner = next.is_some_and(|next| tp.next_poll.is_none_or(|known| next < known));
+    tp.next_poll = next;
+    if missed || (sooner && !on_primary) {
+        primary.send();
+    }
+}
+
+/// When the primary thread has to run [`poll_threadpool`] again if nothing wakes
+/// it before.
+pub fn next_threadpool_poll(state: &mut crate::WinApiState) -> Option<Instant> {
+    tp_lock(state.os_floor().threadpool()).next_poll
 }
 
 /// Fire the threadpool wait that `handle`'s signal just satisfied.
@@ -3930,7 +3973,7 @@ pub(crate) fn handle_tp_wait_for_work_callbacks(
     };
     if !idle {
         // Re-entered once the last callback thread exits.
-        return park_for_retry();
+        return park_on_callbacks(ctx.state);
     }
     ctx.state.process.last_error = 0;
     ctx.finish(0)
@@ -4090,7 +4133,7 @@ pub(crate) fn handle_tp_wait_for_timer_callbacks(
         timer.running == 0
     };
     if !idle {
-        return park_for_retry();
+        return park_on_callbacks(ctx.state);
     }
     ctx.state.process.last_error = 0;
     ctx.finish(0)
@@ -4239,7 +4282,7 @@ pub(crate) fn handle_tp_wait_for_wait_callbacks(
         wait.running == 0
     };
     if !idle {
-        return park_for_retry();
+        return park_on_callbacks(ctx.state);
     }
     ctx.state.process.last_error = 0;
     ctx.finish(0)
@@ -4351,12 +4394,7 @@ pub(crate) fn handle_register_wait_for_single_object(
         handle
     };
     write_u64(&mut *ctx.engine, out_ptr, handle)?;
-    // A signal that came before the registration has nothing left to wake it.
-    if crate::kernel32::sync::resolve_wait_target(ctx.state, target)
-        .is_some_and(|object| object.is_signaled())
-    {
-        poll_threadpool(&mut *ctx.engine, &mut *ctx.state);
-    }
+    poll_threadpool(&mut *ctx.engine, &mut *ctx.state);
     ctx.state.process.last_error = 0;
     ctx.finish(1)
 }
@@ -4398,10 +4436,11 @@ pub(crate) fn handle_unregister_wait(
             // Park (the handler re-runs on wake) until those callbacks return;
             // the event is signalled on the run that finds them done.
             drop(tp);
-            return park_for_retry();
+            return park_on_callbacks(ctx.state);
         }
         let _removed = tp.waits.remove(&handle);
     }
+    watch_armed_waits(ctx.state);
     if completion != 0 && completion != INVALID_HANDLE_VALUE {
         let _signalled = ctx.state.kernel.sync.signal_event(completion);
         poll_threadpool_for_signal(&mut *ctx.engine, ctx.state, completion);
@@ -5885,10 +5924,7 @@ mod tests {
         });
 
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        let mut woken = false;
-        while Instant::now() < deadline && !woken {
-            woken = inbox.wait_bounded(Some(deadline), GQCS_PARK_SLICE);
-        }
+        let woken = inbox.wait_until(Some(deadline));
         poster.join().expect("poster thread");
         port.wake.exit_wait(&inbox);
         assert!(woken, "the post must wake the parked getter");
@@ -6408,17 +6444,17 @@ mod tests {
 
         let primary = reader.state.lock_message_queue().primary_tid;
         let inbox = reader.state.wake_hub().inbox_for(primary);
-        assert_eq!(inbox.drain(), 0);
+        assert!(!inbox.take());
         writer.pipe_write(server, b"one");
         writer.pipe_write(server, b"two");
-        assert_eq!(inbox.drain(), 1, "one token until the primary has looked");
+        assert!(inbox.take(), "one token until the primary has looked");
 
         assert!(!event.is_signaled());
         poll_threadpool(&mut reader.engine, &mut reader.state);
         assert!(event.is_signaled(), "the woken primary completes the read");
         assert_eq!(reader.read_bytes(DATA_SCRATCH, 6), b"onetwo");
         writer.pipe_write(server, b"three");
-        assert_eq!(inbox.drain(), 1, "the look re-arms the token");
+        assert!(inbox.take(), "the look re-arms the token");
     }
 
     /// Synchronous calls block on the end they wait for: a read until the peer

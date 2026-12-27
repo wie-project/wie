@@ -843,12 +843,10 @@ impl WinApiState {
 
     /// Point the message queue's wake hub at [`SyncState::wake_hub`].
     ///
-    /// Called once at session init: after this, EVERY handler-side
-    /// `queue.push` (PostMessage, PostQuitMessage, synthesized WM_TIMER /
-    /// WM_PAINT, …) delivers a wake token to any parked guest thread without
-    /// touching per-push call sites. Idempotent.
+    /// Called once at session init, before any guest thread runs.
     pub fn wire_wake_hub(&mut self) {
         let hub = self.kernel.sync.wake_hub.clone();
+        hub.publish();
         self.lock_message_queue().wake = hub;
     }
 
@@ -1698,7 +1696,7 @@ impl WinApiState {
     /// several park loops hold only `&WinApiState`.
     #[must_use]
     pub fn is_process_dying(&self) -> bool {
-        self.kernel.sync.process_dying || self.kernel.sync.killed_with().is_some()
+        self.kernel.sync.wake_hub.is_ending()
     }
 
     /// Resolve `handles` to live wait targets, or `None` if any is unknown.
@@ -1761,6 +1759,22 @@ impl WinApiState {
             .min()
     }
 
+    /// When a thread whose message queue gave it nothing has to look again.
+    ///
+    /// A timer that is already due was kept back by the message filter of the
+    /// call; it does not get to turn the wait into a busy loop.
+    #[must_use]
+    pub fn idle_message_deadline(&self, tid: u32) -> Option<std::time::Instant> {
+        const FILTERED_TIMER_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+        let next = self.next_message_timer_deadline(tid)?;
+        let now = std::time::Instant::now();
+        Some(if next <= now {
+            now + FILTERED_TIMER_RETRY
+        } else {
+            next
+        })
+    }
+
     /// The saved CPU context for `tid`, while it is not running on the engine.
     #[must_use]
     pub fn saved_thread_context(&self, tid: u32) -> Option<wie_cpu::ThreadContext> {
@@ -1781,6 +1795,11 @@ impl WinApiState {
             .get::<crate::kernel32::os_floor::OsFloorState>(DllId::OsFloor)
         {
             os_floor.complete_callback_thread(tid);
+        }
+        // `pthread_join` also waits for a thread that never came back to the
+        // trampoline.
+        if let Some(pthread) = self.dll_states.get::<pthread::PthreadState>(DllId::Pthread) {
+            pthread.wake_joiners(tid);
         }
     }
 

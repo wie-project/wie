@@ -417,6 +417,55 @@ pub(crate) const CASES: &[(&str, &[u8], u64)] = &[
     ),
     ("lea eax,[rcx+rdx*4-7]", &[0x8d, 0x44, 0x91, 0xf9], ALL),
     (
+        "lea eax,[rdx*8-5]",
+        &[0x8d, 0x04, 0xd5, 0xfb, 0xff, 0xff, 0xff],
+        ALL,
+    ),
+    ("lea eax,[rcx-1]", &[0x8d, 0x41, 0xff], ALL),
+    ("lea ecx,[rcx+rcx*2]", &[0x8d, 0x0c, 0x49], ALL),
+    // A scale that is not the access's own: the displacement goes into the
+    // access when it is a multiple of its size.
+    ("mov eax,[rsi+rbx*8+16]", &[0x8b, 0x44, 0xde, 0x10], ALL),
+    (
+        "mov rax,[rsi+rbx*2+24]",
+        &[0x48, 0x8b, 0x44, 0x5e, 0x18],
+        ALL,
+    ),
+    (
+        "mov rax,[rsi+rbx*2+19]",
+        &[0x48, 0x8b, 0x44, 0x5e, 0x13],
+        ALL,
+    ),
+    ("mov [rsi+rbx*2+8],ecx", &[0x89, 0x4c, 0x5e, 0x08], ALL),
+    ("movups xmm1,[rsi+rbx]", &[0x0f, 0x10, 0x0c, 0x1e], ALL),
+    ("movups [rsi+rbx],xmm1", &[0x0f, 0x11, 0x0c, 0x1e], ALL),
+    (
+        "movups xmm1,[rsi+rbx*4+16]",
+        &[0x0f, 0x10, 0x4c, 0x9e, 0x10],
+        ALL,
+    ),
+    (
+        "movups [rsi+rbx*4+32],xmm1",
+        &[0x0f, 0x11, 0x4c, 0x9e, 0x20],
+        ALL,
+    ),
+    (
+        "movss xmm1,[rsi+rbx*4]",
+        &[0xf3, 0x0f, 0x10, 0x0c, 0x9e],
+        ALL,
+    ),
+    ("movsd xmm1,[rsi+rbx]", &[0xf2, 0x0f, 0x10, 0x0c, 0x1e], ALL),
+    (
+        "movss [rsi+rbx*8+8],xmm1",
+        &[0xf3, 0x0f, 0x11, 0x4c, 0xde, 0x08],
+        ALL,
+    ),
+    (
+        "pmovzxbq xmm1,[rsi+rbx]",
+        &[0x66, 0x0f, 0x38, 0x32, 0x0c, 0x1e],
+        ALL,
+    ),
+    (
         "lea rdx,[rcx*8+0x100000]",
         &[0x48, 0x8d, 0x14, 0xcd, 0x00, 0x00, 0x10, 0x00],
         ALL,

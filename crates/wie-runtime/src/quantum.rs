@@ -12,16 +12,16 @@
 
 use crate::hooks::{ResolvedFakeApi, resolve_fake_api_at};
 use crate::memory::RuntimeMemoryLayout;
-use crate::mt_runtime::{LockWaitStats, OrderedState, ProcessConfig, lock_wait};
+use crate::mt_runtime::{LockWaitStats, OrderedState, ProcessConfig, ThreadStarter, lock_wait};
 use crate::trace::EntryTraceTermination;
 use anyhow::{Context, Result};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use wie_cpu::activity::{self, Activity, Wait};
+use wie_cpu::activity;
 use wie_cpu::{CodeHookOutcome, CpuEngine, CpuError, InvalidMemoryAccess, RunUntilHook};
 use wie_winapi::port::{
-    HandlerContext, HostParkReason, WinApiControlSignal, WinApiId, WinApiState, resolve_cs_queue,
-    resolve_wait_target, sleep_park_duration,
+    Attend, HandlerContext, HostParkReason, ThreadInbox, WakeHub, WinApiControlSignal, WinApiId,
+    WinApiState,
 };
 
 /// Atomic SRWLock Try*/Release calls that skip the `shared_winapi` mutex.
@@ -73,6 +73,9 @@ pub(crate) struct ThreadLink {
 /// The parts of the shared WinAPI state that work without its lock.
 struct ProcessLink {
     gate: Arc<wie_winapi::port::QuantumGate>,
+    hub: WakeHub,
+    /// What the thread sleeps on.
+    inbox: ThreadInbox,
     lock_queues: wie_winapi::port::SrwWaitersHandle,
 }
 
@@ -81,164 +84,14 @@ struct ProcessLink {
 pub(crate) enum Step {
     /// Run another quantum immediately.
     Next,
-    /// The quantum ran pure guest code with no fake-API hook. The worker
-    /// yields before retrying; the primary never produces this (its
-    /// no-hook accounting returns `Next` or `Stop` directly).
-    PureCompute,
     /// Park on a host wait outside the WinAPI lock, then re-enter the same
-    /// guest API. Spawn draining and the post-wait dying policy are the
-    /// caller's.
+    /// guest API.
     Park(HostParkReason),
     /// The thread exited. Workers mark the `Thread` kernel object finished;
     /// the primary treats it as `ExitProcess`.
     ExitThread(u32),
     /// Hard stop with a session-level termination reason.
     Stop(EntryTraceTermination),
-}
-
-/// Longest stretch a parked `Sleep` goes without looking for process death.
-const SLEEP_SLICE: Duration = Duration::from_millis(50);
-
-/// How long a `Sleep` or refresh wait parks; nothing for the other reasons.
-pub(crate) fn sleep_of(reason: &HostParkReason) -> Duration {
-    match *reason {
-        HostParkReason::Sleep { milliseconds } => sleep_park_duration(milliseconds),
-        HostParkReason::VBlank => wie_winapi::port::until_vblank(),
-        _ => Duration::ZERO,
-    }
-}
-
-/// Sleep for `duration`, cut short once `dying` holds: a thread in
-/// `Sleep(INFINITE)` must not outlive the process.
-pub(crate) fn sleep_unless(duration: Duration, mut dying: impl FnMut() -> bool) {
-    let started = Instant::now();
-    while let Some(left) = duration.checked_sub(started.elapsed()) {
-        if left.is_zero() {
-            break;
-        }
-        std::thread::sleep(left.min(SLEEP_SLICE));
-        if dying() {
-            break;
-        }
-    }
-}
-
-/// Longest a parked `HostParkReason::PthreadWait` blocks without looking for
-/// process death, alongside the tokens its wake queue delivers.
-pub(crate) const PARK_WAKE_CAP: Duration = Duration::from_millis(50);
-
-/// The same for a worker, whose waits only look for process death: nothing waits
-/// for a parked worker to notice it, while an idle app has a hundred of them, and
-/// at 50 ms their wake-ups took more CPU than the app did. The primary keeps the
-/// short one, because its waits also run the threadpool's timers.
-const WORKER_WAKE_CAP: Duration = Duration::from_millis(500);
-/// [`WORKER_WAKE_CAP`] for a wait that takes milliseconds.
-const WORKER_WAKE_CAP_MS: u32 = 500;
-
-/// How long a thread waits for a guest lock before it offers its vCPU to others.
-const LOCK_PARK_KEEPS_VCPU: Duration = Duration::from_millis(RELEASE_MIN_WAIT_MS);
-
-/// Wait for a release of the guest lock `queue` belongs to; the caller then
-/// retries the lock.
-pub(crate) fn park_on_lock_queue(
-    engine: &mut dyn CpuEngine,
-    queue: &wie_winapi::port::CsWaitQueue,
-) {
-    if queue.spin() || queue.park(LOCK_PARK_KEEPS_VCPU) {
-        return;
-    }
-    engine.release_hw_context_if_scarce();
-    let _released = queue.park(WORKER_WAKE_CAP);
-}
-
-/// `ERROR_TIMEOUT` (winerror.h).
-const ERROR_TIMEOUT: u32 = 1460;
-/// `STATUS_TIMEOUT` (ntstatus.h).
-const STATUS_TIMEOUT: u32 = 0x102;
-
-/// Block in `WaitOnAddress` on the registration the handler left for `tid`, and
-/// return what the call returns. `stop` is asked at least every `cap`; a wait it
-/// ends counts as a wake-up, which the guest checks for itself.
-pub(crate) fn park_on_address(
-    winapi: &Arc<Mutex<WinApiState>>,
-    stats: &LockWaitStats,
-    tid: u32,
-    (timeout_ms, nt_status): (u32, bool),
-    cap: Duration,
-    mut stop: impl FnMut() -> bool,
-) -> u32 {
-    let wait = lock_wait(winapi, stats).scheduler().take_address_wait(tid);
-    let mut stopped = false;
-    let woken = wait.is_none_or(|wait| {
-        wait.wait(timeout_ms, cap, || {
-            stopped = stop();
-            stopped
-        })
-    });
-    match (woken || stopped, nt_status) {
-        (true, false) => 1,
-        (true, true) => 0,
-        (false, true) => STATUS_TIMEOUT,
-        (false, false) => {
-            let mut winapi_state = lock_wait(winapi, stats);
-            winapi_state.activate_thread(tid);
-            winapi_state.set_last_error(ERROR_TIMEOUT);
-            0
-        }
-    }
-}
-
-/// Block on the host park the handler queued for `tid`, outside the WinAPI
-/// lock, then let the caller re-enter that handler — which re-checks its own
-/// condition with whatever guest timeout is left.
-///
-/// The handler samples the wake queue's sequence while it still holds the
-/// WinAPI lock, then returns the park signal. This registers on the same
-/// queue's waiter registry *before* it re-reads that sequence, so a wake
-/// landing between the two is seen rather than lost. The slice the handler
-/// chose caps the block: it is the handler's own liveness bound (a parked
-/// `TerminateThread` / `ExitProcess` is noticed by the re-entry, not by a
-/// token), which is why an idle thread re-enters a handful of times per
-/// second instead of once per millisecond. A spurious re-entry — no queued
-/// park — yields briefly so the handler can re-check right away.
-pub(crate) fn park_on_queued_wake(
-    winapi: &Mutex<WinApiState>,
-    stats: &LockWaitStats,
-    tid: u32,
-    cap: Duration,
-    drain: &mut dyn FnMut(),
-) {
-    // Pending CreateThread spawns start before the park, not after it: a
-    // thread about to block may be the one whose peer is still unstarted.
-    drain();
-    let (park, inbox) = {
-        let mut winapi_state = lock_wait(winapi, stats);
-        let inbox = winapi_state.wake_hub().inbox_for(tid);
-        (wie_winapi::port::take_park(&mut winapi_state, tid), inbox)
-    };
-    let Some(park) = park else {
-        std::thread::sleep(Duration::from_millis(1));
-        return;
-    };
-    let deadline = Instant::now() + park.slice;
-    park.queue.enter_wait(&inbox);
-    loop {
-        if park.queue.observe() != park.observed {
-            break;
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        // Read under the lock and release it before the wait: the thread that
-        // will wake us needs the same mutex to publish its wake.
-        let dying = { lock_wait(winapi, stats).is_process_dying() };
-        if dying {
-            break;
-        }
-        drain();
-        inbox.wait_bounded(Some(deadline), cap);
-    }
-    park.queue.exit_wait(&inbox);
 }
 
 /// Primary-specific behaviors injected into the shared quantum loop.
@@ -262,7 +115,7 @@ pub(crate) trait QuantumHooks {
     }
 
     /// Called right after activation, under the WinAPI lock, before the
-    /// guest quantum. The worker observes `process_dying` and finishes its
+    /// guest quantum. The worker sees that the process ends and finishes its
     /// thread here; the primary returns `None`.
     fn on_activated(
         &mut self,
@@ -332,8 +185,25 @@ pub(crate) trait QuantumHooks {
     /// No fake-API hook this quantum. The worker yields and retries; the
     /// primary accounts no-hook slices and may stop the session.
     fn on_no_hook(&mut self, _core: &mut QuantumCore<'_>, _begin: u64) -> Result<Step> {
-        Ok(Step::PureCompute)
+        Ok(Step::Next)
     }
+
+    /// Between two quanta. `busy` when the last one ended on a plain stop, not
+    /// on a wait. A step ends the thread's run. A worker ends with its process.
+    fn between_quanta(&mut self, core: &mut QuantumCore<'_>, _busy: bool) -> Result<Option<Step>> {
+        Ok(core.process_is_over().then_some(Step::ExitThread(1)))
+    }
+
+    /// Before every sleep of a wait: what the thread does for its process
+    /// meanwhile, and when it has to look again. A wait that is `restartable`
+    /// may be left and entered anew at any time.
+    fn attend(&mut self, _engine: &mut dyn CpuEngine, _restartable: bool) -> Attend {
+        Attend::Until(None)
+    }
+
+    /// A wait for `reason` took `time`. `returned` when it completed the
+    /// guest's call, not when the handler runs again.
+    fn waited(&mut self, _reason: &HostParkReason, _time: Duration, _returned: bool) {}
 
     /// The guest reached a fake-API hook this quantum, so any *run* of
     /// consecutive no-hook slices is over. Called before the stop is claimed or
@@ -484,7 +354,6 @@ pub(crate) fn dispatch_worker_policy(
                 let recent = crate::api_ring::snapshot(core.soft_apis());
                 winapi_state.scheduler().set_exit_code(*code);
                 winapi_state.scheduler().mark_process_dying();
-                winapi_state.scheduler().broadcast_shutdown();
                 winapi_state.flush_console();
                 winapi_state.flush_files_at_exit(core.engine());
                 tracing::error!(
@@ -503,7 +372,6 @@ pub(crate) fn dispatch_worker_policy(
             if let Some(WinApiControlSignal::TerminateProcess { code }) = e.downcast_ref() {
                 winapi_state.scheduler().set_exit_code(*code);
                 winapi_state.scheduler().mark_process_dying();
-                winapi_state.scheduler().broadcast_shutdown();
                 winapi_state.flush_console();
                 winapi_state.flush_files_at_exit(core.engine());
                 tracing::warn!(
@@ -689,19 +557,19 @@ pub(crate) fn dispatch_worker_policy(
 /// thread identity (`tid`) the loop must keep active.
 pub(crate) struct QuantumCore<'a> {
     /// Guest CPU engine for the thread this executor drives.
-    engine: &'a mut dyn CpuEngine,
+    pub(crate) engine: &'a mut dyn CpuEngine,
     /// Process-wide config (layout, environment, soft-API table).
     config: &'a ProcessConfig,
     /// Shared WinAPI state mutex.
-    winapi: &'a Arc<Mutex<WinApiState>>,
+    pub(crate) winapi: &'a Arc<Mutex<WinApiState>>,
     /// Session-level heap shard (`Arc<Mutex<GuestHeap>>` next to `winapi`).
     heap: &'a Arc<Mutex<wie_winapi::port::GuestHeap>>,
     /// Lock-free `shared_winapi` wait accumulators (guest-side timing).
-    lock_wait_stats: &'a LockWaitStats,
+    pub(crate) lock_wait_stats: &'a LockWaitStats,
     /// What this thread kept from its last quantum.
     link: &'a mut ThreadLink,
     /// Guest TID this executor drives.
-    tid: u32,
+    pub(crate) tid: u32,
     /// Inclusive end of the fake-API stop window (precomputed).
     fake_api_end: u64,
 }
@@ -755,6 +623,52 @@ impl<'a> QuantumCore<'a> {
     /// [`Self::with_locked`] on the same diagnostics path.
     pub(crate) fn lock_wait_stats(&self) -> &LockWaitStats {
         self.lock_wait_stats
+    }
+
+    /// Whether the process ended, without the lock.
+    pub(crate) fn process_is_over(&self) -> bool {
+        self.link
+            .shared
+            .as_ref()
+            .is_some_and(|shared| shared.hub.is_ending())
+    }
+
+    /// The process's wake hub and what this thread sleeps on.
+    pub(crate) fn wake_handles(&self) -> (WakeHub, ThreadInbox) {
+        if let Some(shared) = &self.link.shared {
+            return (shared.hub.clone(), shared.inbox.clone());
+        }
+        let hub = lock_wait(self.winapi, self.lock_wait_stats).wake_hub();
+        let inbox = hub.inbox_for(self.tid);
+        (hub, inbox)
+    }
+
+    /// Drive the thread until it ends or its delegate stops it.
+    pub(crate) fn run<H: QuantumHooks>(
+        &mut self,
+        hooks: &mut H,
+        starter: &Arc<ThreadStarter>,
+    ) -> Result<Step> {
+        // After a wait the threadpool is always polled: the guest may be about
+        // to wait again.
+        let mut busy = false;
+        loop {
+            if let Some(end) = hooks.between_quanta(self, busy)? {
+                return Ok(end);
+            }
+            let step = self.step(hooks)?;
+            // Before a wait above all: the thread just created may be the one
+            // that ends it.
+            starter.start_queued(self.engine);
+            busy = match step {
+                Step::Next => true,
+                Step::Park(reason) => {
+                    self.wait(reason, hooks)?;
+                    false
+                }
+                Step::ExitThread(_) | Step::Stop(_) => return Ok(step),
+            };
+        }
     }
 
     /// Run `f` with the engine and the WinAPI lock held. The lock is released
@@ -1110,6 +1024,8 @@ impl<'a> QuantumCore<'a> {
             self.link.shared = Some(ProcessLink {
                 gate: Arc::clone(&gate),
                 lock_queues: winapi_state.srw_waiters_handle(),
+                inbox: winapi_state.wake_hub().inbox_for(self.tid),
+                hub: winapi_state.wake_hub(),
             });
         }
         // Counted under the lock that a process exit is claimed under, so the
@@ -1301,6 +1217,7 @@ impl<'a> QuantumCore<'a> {
                     }
                 }
                 if !outcome.code.hit {
+                    drop(guard);
                     return hooks.on_no_hook(self, begin);
                 }
                 self.handle_hook(hooks, guard, outcome.code.address, api_index)
@@ -1474,356 +1391,6 @@ impl<'a> QuantumCore<'a> {
         let _handler = activity::enter_handler(&resolved.name);
         hooks.dispatch(self, guard, &resolved, address, api_index)
     }
-
-    /// Read `process_dying` under the wait lock, releasing the lock before
-    /// returning: `on_dying` re-acquires the same mutex and would
-    /// self-deadlock if invoked while a guard were still held.
-    fn is_process_dying(winapi: &Arc<Mutex<WinApiState>>, stats: &LockWaitStats) -> bool {
-        let winapi_state = lock_wait(winapi, stats);
-        winapi_state.is_process_dying()
-    }
-
-    /// Block on a host wait reason outside the WinAPI lock, observing
-    /// `process_dying` so teardown never deadlocks.
-    ///
-    /// `drain` runs before infinite-wait slices (the primary drains pending
-    /// `CreateThread` spawns so nested workers keep starting; workers pass a
-    /// no-op — the primary's drain covers the process). `on_dying` runs when
-    /// `process_dying` is observed mid-wait (workers finish their tid; the
-    /// primary just returns `WAIT_FAILED`).
-    ///
-    /// Returns `Some(wait_result)` for the reasons that complete the parked API
-    /// — the wait-carrying `WaitObject` / `WaitMultiple` / `WaitOnAddress`, plus
-    /// `Sleep`, whose result is always 0 —
-    /// so the caller writes it back into RAX via
-    /// `return_from_win64_api` after its own post-wait policy, and `None` for
-    /// the retry reasons (`CriticalSection` / `PthreadWait`), where the handler
-    /// re-enters and re-checks its condition.
-    pub(crate) fn park(
-        &mut self,
-        reason: HostParkReason,
-        drain: &mut dyn FnMut(),
-        on_dying: &mut dyn FnMut(),
-    ) -> Option<u32> {
-        // Every wait below drains once per slice, which is where a thread that
-        // parked while vCPUs were plentiful notices they no longer are. Without
-        // it the idle threads of a large process keep theirs for good and the
-        // ones that have work starve.
-        let _wait = activity::enter(waiting_for(&reason));
-        let engine = &mut *self.engine;
-        let drain: &mut dyn FnMut() = &mut || {
-            release_before_park(engine, &reason);
-            drain();
-        };
-        match reason {
-            HostParkReason::CriticalSection { cs } => {
-                // Clone queue under lock, park **without** process locks so the
-                // CS owner can Leave and wake us.
-                let queue = {
-                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
-                    resolve_cs_queue(&mut winapi_state, cs)
-                };
-                park_on_lock_queue(&mut *self.engine, &queue);
-                None
-            }
-            HostParkReason::WaitObject { handle, timeout_ms } => {
-                drain();
-                let target = {
-                    let winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
-                    resolve_wait_target(&winapi_state, handle)
-                };
-                let result = Self::wait_with_dying(
-                    target,
-                    timeout_ms,
-                    self.winapi,
-                    self.lock_wait_stats,
-                    drain,
-                    on_dying,
-                );
-                Some(result)
-            }
-            HostParkReason::PthreadWait => {
-                // The handler queued a park on its own wake queue: block on it
-                // so an idle worker sleeps until the wake lands instead of
-                // re-entering the handler every millisecond.
-                park_on_queued_wake(
-                    self.winapi,
-                    self.lock_wait_stats,
-                    self.tid,
-                    WORKER_WAKE_CAP,
-                    drain,
-                );
-                None
-            }
-            HostParkReason::Sleep { .. } | HostParkReason::VBlank => {
-                // The handler could not sleep: it runs holding the shared
-                // WinAPI state lock. Park here instead, then complete the call
-                // with `Sleep`'s 0 — nothing to re-check, so no re-entry. The
-                // cap (`WIE_IDLE_CAP_MS`) and the policy stay in
-                // `wie_winapi::idle`, shared with the in-handler `Sleep(0)`
-                // yield.
-                drain();
-                let winapi = self.winapi;
-                let stats = self.lock_wait_stats;
-                sleep_unless(sleep_of(&reason), || Self::is_process_dying(winapi, stats));
-                Some(0)
-            }
-            HostParkReason::WaitOnAddress {
-                timeout_ms,
-                nt_status,
-            } => {
-                drain();
-                let winapi = self.winapi;
-                let stats = self.lock_wait_stats;
-                Some(park_on_address(
-                    winapi,
-                    stats,
-                    self.tid,
-                    (timeout_ms, nt_status),
-                    WORKER_WAKE_CAP,
-                    || {
-                        drain();
-                        Self::is_process_dying(winapi, stats)
-                    },
-                ))
-            }
-            HostParkReason::WaitMultiple => {
-                drain();
-                let req = {
-                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
-                    winapi_state.scheduler().take_multi_wait(self.tid)
-                };
-                let result = Self::wait_multiple_with_dying(
-                    req,
-                    self.winapi,
-                    self.lock_wait_stats,
-                    drain,
-                    on_dying,
-                );
-                Some(result)
-            }
-            HostParkReason::MsgWaitMultiple => {
-                drain();
-                let (req, inbox) = {
-                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
-                    (
-                        winapi_state.scheduler().take_msg_wait(self.tid),
-                        winapi_state.wake_hub().inbox_for(self.tid),
-                    )
-                };
-                let result = Self::msg_wait_with_dying(
-                    req,
-                    self.tid,
-                    inbox,
-                    self.winapi,
-                    self.lock_wait_stats,
-                    drain,
-                    on_dying,
-                );
-                Some(result)
-            }
-            HostParkReason::ConditionVariable {
-                cv,
-                ticket,
-                timeout_ms,
-            } => {
-                drain();
-                let queue = {
-                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
-                    winapi_state.scheduler().cv_queue(cv)
-                };
-                let winapi = self.winapi;
-                let stats = self.lock_wait_stats;
-                let woken = queue.wait(ticket, timeout_ms, WORKER_WAKE_CAP, || {
-                    drain();
-                    Self::is_process_dying(winapi, stats)
-                });
-                {
-                    let mut winapi_state = lock_wait(self.winapi, self.lock_wait_stats);
-                    winapi_state.scheduler().finish_cv_park(self.tid, woken);
-                }
-                if !woken && Self::is_process_dying(winapi, stats) {
-                    on_dying();
-                }
-                None
-            }
-        }
-    }
-
-    /// Slice a `WaitForSingleObject` so the caller can drain spawns and observe
-    /// `process_dying` — for a finite timeout too.
-    ///
-    /// The drain is where the session polls the threadpool (timers and
-    /// wait-handle callbacks), so a park that blocks for its whole timeout with
-    /// no drain would stop every armed threadpool wait in the process from
-    /// firing until some other thread happened to park. Windows needs no drain
-    /// here: the pool runs its callbacks on its own threads.
-    fn wait_with_dying(
-        target: Option<wie_winapi::port::WaitTarget>,
-        timeout_ms: u32,
-        winapi: &Arc<Mutex<WinApiState>>,
-        stats: &LockWaitStats,
-        drain: &mut dyn FnMut(),
-        on_dying: &mut dyn FnMut(),
-    ) -> u32 {
-        let Some(target) = target else {
-            return wie_winapi::port::WAIT_FAILED;
-        };
-        if timeout_ms == wie_winapi::port::INFINITE {
-            loop {
-                let wait_result = target.wait(WORKER_WAKE_CAP_MS);
-                if wait_result == wie_winapi::port::WAIT_OBJECT_0 {
-                    return wait_result;
-                }
-                drain();
-                if Self::is_process_dying(winapi, stats) {
-                    on_dying();
-                    return wie_winapi::port::WAIT_FAILED;
-                }
-            }
-        }
-        let mut remaining = timeout_ms;
-        loop {
-            let slice = remaining.min(WORKER_WAKE_CAP_MS);
-            let wait_result = target.wait(slice);
-            if wait_result != wie_winapi::port::WAIT_TIMEOUT {
-                return wait_result;
-            }
-            drain();
-            remaining = remaining.saturating_sub(slice);
-            if remaining == 0 {
-                return wie_winapi::port::WAIT_TIMEOUT;
-            }
-            // A bounded wait can be minutes long; a process that is over does
-            // not sit it out.
-            if Self::is_process_dying(winapi, stats) {
-                on_dying();
-                return wie_winapi::port::WAIT_FAILED;
-            }
-        }
-    }
-
-    /// Slice a `WaitForMultipleObjects` like [`Self::wait_with_dying`].
-    fn wait_multiple_with_dying(
-        req: Option<wie_winapi::port::MultiWaitRequest>,
-        winapi: &Arc<Mutex<WinApiState>>,
-        stats: &LockWaitStats,
-        drain: &mut dyn FnMut(),
-        on_dying: &mut dyn FnMut(),
-    ) -> u32 {
-        let Some(req) = req else {
-            return wie_winapi::port::WAIT_FAILED;
-        };
-        let targets = {
-            let winapi_state = lock_wait(winapi, stats);
-            winapi_state.wait_targets(&req.handles)
-        };
-        let Some(ts) = targets else {
-            return wie_winapi::port::WAIT_FAILED;
-        };
-        let mut remaining = req.timeout_ms;
-        loop {
-            let slice = remaining.min(50);
-            let wait_result = wie_winapi::port::wait_multiple(&ts, req.wait_all, slice);
-            if wait_result != wie_winapi::port::WAIT_TIMEOUT {
-                return wait_result;
-            }
-            drain();
-            if remaining != wie_winapi::port::INFINITE {
-                remaining = remaining.saturating_sub(slice);
-                if remaining == 0 {
-                    return wait_result;
-                }
-            }
-            if Self::is_process_dying(winapi, stats) {
-                on_dying();
-                return wie_winapi::port::WAIT_FAILED;
-            }
-        }
-    }
-
-    /// Drive a parked `MsgWaitForMultipleObjects(Ex)` to its result.
-    ///
-    /// Re-check loop: satisfied handles, then a message available for `tid`,
-    /// then the deadline — blocking between checks on the thread's wake inbox
-    /// (tokens from PostMessage / SetTimer / kernel-object signals) with the
-    /// slice bounded by the remaining timeout, the nearest due `SetTimer`
-    /// timer for this thread, and a 50 ms liveness cap. The WinAPI lock is
-    /// taken only briefly for each re-check, never across the block.
-    fn msg_wait_with_dying(
-        req: Option<wie_winapi::port::MsgWaitRequest>,
-        tid: u32,
-        inbox: wie_winapi::port::ThreadInbox,
-        winapi: &Arc<Mutex<WinApiState>>,
-        stats: &LockWaitStats,
-        drain: &mut dyn FnMut(),
-        on_dying: &mut dyn FnMut(),
-    ) -> u32 {
-        let Some(req) = req else {
-            return wie_winapi::port::WAIT_FAILED;
-        };
-        let targets = {
-            let winapi_state = lock_wait(winapi, stats);
-            winapi_state.wait_targets(&req.handles)
-        };
-        // Unknown handles were rejected by the handler; an empty list is a
-        // valid pure message wait.
-        let Some(targets) = targets else {
-            return wie_winapi::port::WAIT_FAILED;
-        };
-        // Register on every target's waiter registry FIRST (tokens are hints;
-        // every wake re-checks). No tokens without targets: the 50 ms cap and
-        // the timer deadline carry those wakes.
-        for target in &targets {
-            target.enter_wait(&inbox);
-        }
-        let deadline = (req.timeout_ms != wie_winapi::port::INFINITE).then(|| {
-            std::time::Instant::now()
-                .checked_add(std::time::Duration::from_millis(u64::from(req.timeout_ms)))
-                .unwrap_or_else(std::time::Instant::now)
-        });
-        let message_ready =
-            u32::try_from(u64::from(wie_winapi::port::WAIT_OBJECT_0) + req.handles.len() as u64)
-                .unwrap_or(wie_winapi::port::WAIT_FAILED);
-        let result = loop {
-            if !targets.is_empty()
-                && let Some(code) = wie_winapi::port::wait_multiple_step(&targets, req.wait_all)
-            {
-                break code;
-            }
-            let has_message = {
-                let winapi_state = lock_wait(winapi, stats);
-                winapi_state.thread_has_pending_message(tid)
-            };
-            if has_message {
-                break message_ready;
-            }
-            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                break wie_winapi::port::WAIT_TIMEOUT;
-            }
-            drain();
-            if Self::is_process_dying(winapi, stats) {
-                on_dying();
-                break wie_winapi::port::WAIT_FAILED;
-            }
-            if wie_winapi::port::session_stop_pending() {
-                // A profiling Ctrl+C / host stop: return so the session loop's
-                // boundary check takes it instead of parking through it.
-                break wie_winapi::port::WAIT_FAILED;
-            }
-            let timer_bound = {
-                let winapi_state = lock_wait(winapi, stats);
-                winapi_state
-                    .next_message_timer_deadline(tid)
-                    .map(|d| d.saturating_duration_since(std::time::Instant::now()))
-            };
-            inbox.wait_bounded(deadline, timer_bound.unwrap_or(PARK_WAKE_CAP));
-        };
-        for target in &targets {
-            target.exit_wait(&inbox);
-        }
-        result
-    }
 }
 
 // ── Shared finish transition ───────────────────────────────────────────
@@ -1833,87 +1400,6 @@ impl<'a> QuantumCore<'a> {
 /// joins). Idempotent — the worker and the teardown path may both call it.
 pub(crate) fn finish_tid(winapi_state: &WinApiState, tid: u32, code: u32) {
     winapi_state.finish_thread_object(tid, code);
-}
-
-// ── Yield-on-park: hand the hardware vCPU back while blocked ───────────
-
-/// Waits shorter than this keep their vCPU: destroy + recreate costs more
-/// than the wait, and lock handoffs (critical sections) resolve in microseconds.
-const RELEASE_MIN_WAIT_MS: u64 = 16;
-
-/// What `wie snapshot` calls a park for `reason`.
-pub(crate) fn waiting_for(reason: &HostParkReason) -> Activity {
-    Activity::Wait(match reason {
-        HostParkReason::CriticalSection { .. } => Wait::CriticalSection,
-        HostParkReason::PthreadWait => Wait::Port,
-        HostParkReason::WaitObject { .. } => Wait::Object,
-        HostParkReason::WaitMultiple => Wait::Objects,
-        HostParkReason::MsgWaitMultiple => Wait::Message,
-        HostParkReason::Sleep { .. } | HostParkReason::VBlank => Wait::Sleep,
-        HostParkReason::WaitOnAddress { .. } => Wait::Address,
-        HostParkReason::ConditionVariable { .. } => Wait::ConditionVariable,
-    })
-}
-
-/// Whether a park for `reason` is long enough to be worth giving the vCPU
-/// back to a starved guest thread.
-fn park_may_release(reason: &HostParkReason) -> bool {
-    match *reason {
-        HostParkReason::CriticalSection { .. } => false,
-        HostParkReason::Sleep { milliseconds } => milliseconds >= RELEASE_MIN_WAIT_MS,
-        HostParkReason::WaitObject { timeout_ms, .. }
-        | HostParkReason::ConditionVariable { timeout_ms, .. }
-        | HostParkReason::WaitOnAddress { timeout_ms, .. } => {
-            u64::from(timeout_ms) >= RELEASE_MIN_WAIT_MS
-        }
-        // A frame starts when a refresh wait ends.
-        HostParkReason::VBlank => false,
-        HostParkReason::PthreadWait
-        | HostParkReason::WaitMultiple
-        | HostParkReason::MsgWaitMultiple => true,
-    }
-}
-
-/// Release the engine's hardware context before or during a park when vCPUs are
-/// scarce. Idempotent; every park ends with [`reclaim_after_park`].
-pub(crate) fn release_before_park(engine: &mut dyn CpuEngine, reason: &HostParkReason) {
-    if park_may_release(reason) {
-        engine.release_hw_context_if_scarce();
-    }
-}
-
-/// Outcome of [`reclaim_after_park`].
-pub(crate) enum Reclaim {
-    /// The thread owns a vCPU again and may resume guest code.
-    Ready,
-    /// `should_stop` fired while waiting for a vCPU; finish the thread.
-    Stop,
-}
-
-/// Re-acquire the vCPU released by [`release_before_park`], retrying while
-/// the budget is exhausted. Immediate when none was released. `should_stop` is polled between attempts so a
-/// dying process never strands the thread here.
-pub(crate) fn reclaim_after_park(
-    engine: &mut dyn CpuEngine,
-    tid: u32,
-    should_stop: &mut dyn FnMut() -> bool,
-) -> Result<Reclaim> {
-    let mut warned = false;
-    loop {
-        if engine
-            .reclaim_hw_context(Duration::from_millis(500))
-            .map_err(|e| anyhow::anyhow!("reclaiming vCPU after park: {e:?}"))?
-        {
-            return Ok(Reclaim::Ready);
-        }
-        if should_stop() {
-            return Ok(Reclaim::Stop);
-        }
-        if !warned {
-            tracing::warn!(tid, "woken guest thread is waiting for a free vCPU");
-            warned = true;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2468,7 +1954,7 @@ mod tests {
         let mut hooks = TestHooks::default();
 
         let step = core.step(&mut hooks).expect("step");
-        assert!(matches!(step, Step::PureCompute));
+        assert!(matches!(step, Step::Next));
         assert!(hooks.dispatch_calls.is_empty());
     }
 
@@ -2519,11 +2005,11 @@ mod tests {
             let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
             assert!(matches!(
                 core.step(&mut hooks).expect("first step"),
-                Step::PureCompute
+                Step::Next
             ));
             assert!(matches!(
                 core.step(&mut hooks).expect("second step"),
-                Step::PureCompute
+                Step::Next
             ));
         }
 
@@ -2549,10 +2035,7 @@ mod tests {
         let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
         let mut hooks = DefaultHooks;
 
-        assert!(matches!(
-            core.step(&mut hooks).expect("step"),
-            Step::PureCompute
-        ));
+        assert!(matches!(core.step(&mut hooks).expect("step"), Step::Next));
         assert_eq!(
             engine.gs_base,
             wie_cpu::GS_BASE,
@@ -2809,7 +2292,7 @@ mod tests {
         let mut hooks = TestHooks::default();
 
         let s1 = core.step(&mut hooks).expect("quantum 1");
-        assert!(matches!(s1, Step::PureCompute));
+        assert!(matches!(s1, Step::Next));
         let s2 = core.step(&mut hooks).expect("quantum 2");
         assert!(matches!(s2, Step::Next));
         // The third quantum runs under the default (worker) dispatch policy so
@@ -2885,20 +2368,17 @@ mod tests {
 
         let t0 = Instant::now();
         let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
-        let result = core.park(
+        core.engine.write_rax(7).expect("rax");
+        core.wait(
             HostParkReason::Sleep {
                 milliseconds: SLEEP_MS,
             },
-            &mut || {},
-            &mut || {},
-        );
+            &mut DefaultHooks,
+        )
+        .expect("sleep");
         let slept = t0.elapsed();
 
-        assert_eq!(
-            result,
-            Some(0),
-            "Sleep completes the parked call with its own zero"
-        );
+        assert_eq!(engine.rax, 0, "Sleep completes the parked call with zero");
         assert!(
             slept >= std::time::Duration::from_millis(SLEEP_MS),
             "the park honours the requested sleep, took {slept:?}"
@@ -2914,14 +2394,14 @@ mod tests {
     // ── Event-driven `PthreadWait` park ─────────────────────────────────
 
     /// A `PthreadWait` park sleeps on the queue the handler queued, ends on the
-    /// wake rather than on its slice, and holds no WinAPI lock meanwhile.
+    /// wake rather than on its deadline, and holds no WinAPI lock meanwhile.
     ///
     /// The three properties are one: a blocking API (`GetQueuedCompletion
     /// Status(INFINITE)`, a contended `LockFileEx`, a pthread mutex) is woken by
     /// a peer that needs the same mutex to publish the wake.
     #[test]
     fn pthread_wait_park_ends_on_the_queued_wake_and_holds_no_winapi_lock() {
-        const SLICE: Duration = Duration::from_millis(2_000);
+        const DEADLINE: Duration = Duration::from_millis(2_000);
         const WAKE_DELAY: Duration = Duration::from_millis(400);
         const PROBE_DELAY: Duration = Duration::from_millis(100);
         const PROBE_BOUND: Duration = Duration::from_millis(200);
@@ -2936,7 +2416,7 @@ mod tests {
                 PtPark {
                     queue: Arc::clone(&queue),
                     observed: queue.observe(),
-                    slice: SLICE,
+                    deadline: Some(Instant::now() + DEADLINE),
                 },
             );
         }
@@ -2957,11 +2437,8 @@ mod tests {
         let t0 = Instant::now();
         {
             let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
-            assert_eq!(
-                core.park(HostParkReason::PthreadWait, &mut || {}, &mut || {}),
-                None,
-                "a retry park completes nothing — the handler re-checks"
-            );
+            core.wait(HostParkReason::PthreadWait, &mut DefaultHooks)
+                .expect("wait");
         }
         let waited = t0.elapsed();
         waker.join().expect("waker thread");
@@ -2972,65 +2449,13 @@ mod tests {
             "the park must block until the wake arrives, returned after {waited:?}"
         );
         assert!(
-            waited < SLICE / 2,
-            "the wake must end the park, not its {SLICE:?} slice: {waited:?}"
+            waited < DEADLINE / 2,
+            "the wake must end the park, not its deadline: {waited:?}"
         );
         assert!(
             probe_wait < PROBE_BOUND,
             "a PthreadWait park must hold no WinAPI lock: the probe waited \
              {probe_wait:?} for a park that lasted {waited:?}"
-        );
-    }
-
-    /// The re-entry rate an idle worker parked in a blocking call sees: once
-    /// per handler slice (the handler's own liveness bound), not once per
-    /// millisecond as the old `sleep(1ms)` retry did.
-    ///
-    /// Measured the way the runtime measures it — queue the park, block, count
-    /// the re-entry — with the 50 ms slice `GetQueuedCompletionStatus` uses.
-    #[test]
-    fn an_idle_pthread_wait_park_re_enters_per_slice_not_per_millisecond() {
-        const WINDOW: Duration = Duration::from_millis(200);
-        const SLICE: Duration = Duration::from_millis(50);
-        const MAX_RE_ENTRIES: usize = 12;
-
-        let (config, winapi, heap, stats) = test_env();
-        let queue = WakeQueue::new();
-        let tid = config.primary_tid.0;
-        let mut engine = mock_engine();
-        let mut core = core_for(&mut engine, &config, &winapi, &heap, &stats);
-
-        let started = Instant::now();
-        let mut re_entries: usize = 0;
-        while started.elapsed() < WINDOW {
-            // What the handler does when the port hands it nothing.
-            {
-                let mut state = lock(&winapi);
-                state.pthread().parks.insert(
-                    tid,
-                    PtPark {
-                        queue: Arc::clone(&queue),
-                        observed: queue.observe(),
-                        slice: SLICE,
-                    },
-                );
-            }
-            assert_eq!(
-                core.park(HostParkReason::PthreadWait, &mut || {}, &mut || {}),
-                None
-            );
-            re_entries = re_entries.saturating_add(1);
-        }
-
-        assert!(
-            re_entries >= 2,
-            "the park must return for the handler to re-check its deadline"
-        );
-        assert!(
-            re_entries <= MAX_RE_ENTRIES,
-            "an idle parked worker re-entered {re_entries} times in {WINDOW:?}; \
-             a per-millisecond retry reads ~{}",
-            WINDOW.as_millis()
         );
     }
 
@@ -3124,7 +2549,7 @@ mod tests {
 
         // The next stop that takes the lock must absorb that value, and no start
         // of a quantum may put the state's stale one back.
-        assert!(matches!(step(&mut engine), Step::PureCompute));
+        assert!(matches!(step(&mut engine), Step::Next));
         assert!(
             hooks.dispatch_calls.is_empty(),
             "the fast path must not dispatch under the WinAPI lock"

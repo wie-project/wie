@@ -274,6 +274,11 @@ impl GuestMemory {
         self.backend.host_extent(va)
     }
 
+    /// Arenas released so far; it moves whenever a [`Self::host_extent`] dies.
+    pub(crate) fn arenas_removed(&self) -> u64 {
+        self.backend.arenas_removed()
+    }
+
     /// Committed guest VA ranges inside `[va, end)`, page aligned.
     pub(crate) fn committed_ranges(&self, va: u64, end: u64) -> Vec<(u64, u64)> {
         self.pages

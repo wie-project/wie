@@ -2,6 +2,74 @@
 
 Tree: `80959fde` on `feat/wine-primordial-dlls`, December 2026. Test program: VSCodium 1.143 (Windows x64).
 
+## Status, 22 December 2026
+
+The plan below is carried out, except where this section says otherwise. The rest of the document is the audit as it was written, so its "Today" paragraphs describe the tree before the changes.
+
+VSCodium 1.143, optimisation level 1 build, AC power, medians with the range. "WIE now" alternated with native, with identical settings on both sides. "Before the plan" alternated with "now" in separate rounds; in those rounds "now" launched in 2.04 s.
+
+| Scenario | Native | Before the plan | WIE now | Now / native |
+|---|---|---|---|---|
+| Launch to workbench | 0.66 s (0.65–0.68) | 2.48 s (2.44–2.51) | 1.74 s (1.71–1.78) | 2.6 |
+| First Ctrl+N | 50 ms (31–51) | 205 ms (203–231) | 192 ms (160–202) | 3.8 |
+| Later Ctrl+N | 34 ms | 81 ms | 64 ms | 1.9 |
+| Key to paint | 20 ms | 19 ms | 21 ms | 1.0 |
+| Scrolling 10,000 lines | 60 fps, worst frame 18 ms | 59 fps, 53 ms | 60 fps, 28 ms (one frame of 34 ms in six runs) | 1.0 |
+| Idle CPU | 3.0% | 4.7% (two rounds) | 1.3% (two rounds) | 0.4 |
+| Memory | 864 MB | 2785 MB | 1268 MB | 1.5 |
+
+Typing, scrolling and idle match native. **Launch and Ctrl+N do not.** Earlier notes put launch at about 2x native; that was wrong, because the native profile showed the Welcome page and WIE's did not. The idle rounds still had that difference. WIE's window also has a quarter of the pixels (scale factor 1 against 2), which favours WIE in scrolling and memory.
+
+### What each change did
+
+| # | State | Result |
+|---|---|---|
+| 1 | done | Critical section pair 3.7 µs to 5 ns, `InitOnceBeginInitialize` 2.3 µs to 2 ns, `CharUpperW` 2.4 µs to 3 ns |
+| 2 | done, differently | One cache per guest process. Launch 2.62 to 2.28 s, CPU 17.8 to 16.1 s, memory 2970 to 2542 MB |
+| 3 | done in part | One lock acquisition per stop, or none; host file work runs without the lock. The state is **not** split into domains |
+| 4 | done in part | One inbox per thread, no polling slice left. `WaitOnAddress` round trip 23 to 3.2 µs in one test program (the 490 µs below come from another), idle CPU 5.2% to 0.5% (battery, one build against the previous). The waker does **not** complete the call for the waiter |
+| 5 | done | One handle table; speed unchanged, about 900 lines fewer |
+| 6 | done | An import keeps its handler; no name is compared on a call |
+| 7 | **not done** | See below |
+| 8 | done, and more | Files are read through their descriptor, stored translations are used where their file is mapped, and guest processes share unwind tables and the program file. WIE's heap at launch went from about 949 to 410 MB |
+| 9 | done | One run loop and one wait function, about 1,900 lines fewer |
+| 10 | done in part | SIMD loops about 20% faster. Calls and branches are unchanged |
+
+Two costs that the audit did not name turned up on the way. A code cache listed every instruction, and now lists units. `VirtualAlloc` moved a 40 KB diagnostic buffer on each call, and a commit now takes 3.4 µs instead of 13.
+
+### Where the work left the plan
+
+- **Change 2** uses one shared translation table and keeps the per-CPU data behind `tpidr_el0`, not one page table per CPU: names that differ per CPU were the only obstacle, and a register removes them more cheaply. There was no `WIE_` switch, because both designs side by side would have doubled the code to keep right. One hazard was not foreseen: a CPU can fetch a word before the write to it is visible, and stop on an undefined instruction. The host recognises that case, flushes the word and goes on.
+- **Change 3, domain locks.** Most of the gain came from taking the lock less often. In a launch profile the lock is now held in many short pieces; the longest holder, `LoadLibraryExW`, accounts for about 60 ms per launch. The criterion "eight threads must beat one" is **missed by a little**: `SetEvent` reaches 0.87 M/s on one thread, 1.26 on two, 1.34 on four and 0.84 on eight (0.74, 1.00, 0.90 and 0.49 before). Giving the handle table its own lock is the way to pass it.
+- **Change 4, direct completion.** A woken thread re-runs its call. That is one more stop, about 1.4 µs, against the 5 to 50 µs of the thread switch.
+- **Change 7.** A launch makes about 268,000 stops at 184 ns each: 50 ms over all threads, out of about 13 s of CPU. That does not pay for a second way to reach guest memory which can outlive the page.
+- **Change 10.** Removing the parity and carry record across calls gave nothing more, and hand-written assembly showed at most 10% to gain in call-heavy code. Every indirect jump and return needs a lookup, and that is where the rest goes.
+
+### Correction: generated code against native
+
+The table under change 10 compares gcc output for x86 with clang output for ARM. With clang on both sides (ms, lower is better; measured before the SIMD change, which took that row to about 85):
+
+| Test | WIE | Native | Rosetta |
+|---|---|---|---|
+| Integer | 444 | 340 | 442 |
+| Memory | 685 | 617 | 693 |
+| Floating point | 646 | 687 | 635 |
+| Indirect calls | 118 | 86 | 142 |
+| `memcpy` | 468 | 370 | 534 |
+| Branchy | 1007 | 527 | 900 |
+| SIMD | 102 | 66 | 74 |
+| Many small calls | 440 | 289 | 287 |
+
+So WIE is level with Rosetta or ahead of it in five of eight tests. Rosetta stays ahead on small calls, SIMD and branches.
+
+### What is left
+
+- **Launch.** Over a 4 s launch window the renderer's main thread spends about 1.6 s in guest code, 0.6 s placing and translating, and 0.2 s each in handlers and VM entries. Placing code is the largest removable part: 61,000 units, one by one, 88% of them already translated by an earlier run. Mapping whole blocks of stored code instead of placing units is the next idea to test, and it must still compare the guest bytes.
+- **Lock.** Threads wait 1.5 to 2.6 s in total during a launch, but the renderer's main thread only about 20 ms of it, so a split would save CPU rather than launch time.
+- **Memory.** The code maps (123 MB) and the code caches (206 MB) are the largest parts that native does not have.
+
+The 1.3x to 1.5x launch estimated below is not realistic with this design: guest code on that one thread alone takes longer than the whole native launch.
+
 ## Verdict
 
 Compute-bound guest code is already close to native: 1.05x to 1.6x in most tests, 2.0x to 2.4x in the worst three. The time goes at the boundaries:

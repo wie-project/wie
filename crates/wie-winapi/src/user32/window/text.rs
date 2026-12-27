@@ -66,7 +66,7 @@ fn handle_set_window_text_impl(
                 )
                 .then(|| window.control_text.clone());
                 window.control_text = text.clone();
-                window.invalidated = true;
+                window.invalidate();
                 // Real Windows clears an EDIT's undo buffer when the program
                 // sets the text — WM_UNDO must not revert past it (the
                 // WM_SETTEXT dispatch arm does the same).
@@ -211,7 +211,7 @@ pub(crate) fn set_window_font(state: &mut WinApiState, hwnd: u64, font_handle: u
     if let Some(window) = find_window_mut(state, hwnd) {
         window.font_handle = crate::handles::Hfont::from(font_handle);
         if redraw != 0 {
-            window.invalidated = true;
+            window.invalidate();
             window.flags.insert(WindowFlags::ERASE_BACKGROUND);
         }
     }

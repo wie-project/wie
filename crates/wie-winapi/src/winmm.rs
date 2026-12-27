@@ -574,8 +574,16 @@ pub fn handle_time_set_event(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         periodic,
         kind: DueTimerKind::TimeEvent,
     });
+    wake_the_primary(state);
 
     ctx.finish(handle)
+}
+
+/// The primary thread runs the timer callbacks, and may be asleep until a later
+/// one.
+fn wake_the_primary(state: &crate::WinApiState) {
+    let primary_tid = state.lock_message_queue().primary_tid;
+    state.wake_hub().send_to(primary_tid);
 }
 
 /// Handles `WINMM.dll!timeKillEvent`.
@@ -858,6 +866,7 @@ pub fn handle_wave_out_write(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         state
             .winmm()
             .queue_wave_out_done(wave_out, duration_ms, now);
+        wake_the_primary(state);
     }
 
     ctx.finish(MMSYSERR_NOERROR)

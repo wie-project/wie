@@ -28,6 +28,7 @@
 
 use anyhow::{Context, Result};
 
+use crate::image_file::ImageFile;
 use crate::win64_args::arg;
 use crate::{
     HandlerContext, WinApiHandlerResult, WinApiState,
@@ -230,7 +231,7 @@ fn load_version_block(state: &mut WinApiState, full_path: &str) -> Result<Versio
     {
         return Ok(entry.outcome());
     }
-    let Ok(bytes) = std::fs::read(&host) else {
+    let Ok(bytes) = ImageFile::open(&host) else {
         return Ok(VersionFileOutcome::NotFound);
     };
     let entry = CachedVersionBlock {

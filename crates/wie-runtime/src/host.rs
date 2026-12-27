@@ -52,7 +52,7 @@
 // `wie_runtime::host::…`.
 pub use wie_winapi::port::{
     Dimension, DisplayMetrics, FileDialogFilter, FileDialogPick, FileDialogRequest, FrameStyle,
-    HOST_GEOMETRY_WPARAM, HostShow, Hwnd, IRect, MessageQueueIdlePolicy, RawInputPost,
+    HOST_GEOMETRY_WPARAM, HostShow, Hwnd, IRect, ImageFile, MessageQueueIdlePolicy, RawInputPost,
     RawMouseButton, RawMouseReport, SurfaceFrame, TaskDialogPick, TaskDialogRequest, VolumeConfig,
     WinMsg, bottle_root_from_env, drive_d_from_env, guest_path_to_host, host_path_to_guest,
     is_legacy_keyboard_input_excluded, is_legacy_mouse_input_excluded, is_winapi_implemented,

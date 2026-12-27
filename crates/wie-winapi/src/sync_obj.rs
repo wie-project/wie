@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use wie_cpu::ThreadContext;
 
 use crate::state::handle_newtype;
-use crate::wake::{ThreadInbox, WaiterRegistry, Wake, WakeHub};
+use crate::wake::{Interest, ThreadInbox, WaiterRegistry, WakeHub};
 
 /// `STILL_ACTIVE` — thread has not terminated (`GetExitCodeThread`).
 pub const STILL_ACTIVE: u32 = 259;
@@ -160,8 +160,6 @@ pub struct SyncState {
     /// Waitable-timer handles → arm generation (see
     /// [`crate::kernel32::waitable_timer`]); the timer body is the handle's event.
     pub waitable_timers: HashMap<u64, Arc<std::sync::atomic::AtomicU64>>,
-    /// Process is dying (`ExitProcess`); workers should stop.
-    pub process_dying: bool,
     /// The object other processes know this one by; `None` in a bare state no
     /// session runs.
     own_process: Option<Arc<ProcessObject>>,
@@ -178,8 +176,8 @@ pub struct SyncState {
     pub(crate) stop_signal: wie_cpu::StopSignal,
     /// Per-module function tables (image_base → sorted Vec of RuntimeFunction).
     /// Used by `RtlLookupFunctionEntry` to find unwind info for a given RIP.
-    /// Seeded by the runtime at session init (`parse_pdata`).
-    pub function_tables: HashMap<u64, Vec<crate::exception::RuntimeFunction>>,
+    /// An image's table is shared with the other guest processes that run it.
+    pub function_tables: HashMap<u64, Arc<Vec<crate::exception::RuntimeFunction>>>,
     /// Tables added at run time by `RtlAddFunctionTable`, keyed by the
     /// `RUNTIME_FUNCTION` array the guest passed so `RtlDeleteFunctionTable`
     /// can find and unregister exactly what that call contributed.
@@ -188,11 +186,7 @@ pub struct SyncState {
     /// spawned via `CreateProcessW/A`; the parent's own fixed pid is not
     /// registered). `OpenProcess` resolves through this.
     pub process_by_pid: HashMap<u32, u64>,
-    /// Per-thread wake inboxes (Painpoint 1): guest TID → parked thread's
-    /// channel. Producers (`PostMessage`, `SetTimer`, teardown) send
-    /// [`Wake`] tokens; park sites block on their inbox instead of sleeping
-    /// through poll quanta. Cloned out as an [`Arc`] so producers never need
-    /// the big WinAPI mutex.
+    /// What each thread sleeps on, and whether the process is over.
     pub wake_hub: crate::wake::WakeHub,
 }
 
@@ -270,7 +264,6 @@ impl SyncState {
             multi_wait: HashMap::new(),
             msg_wait: HashMap::new(),
             waitable_timers: HashMap::new(),
-            process_dying: false,
             own_process: None,
             exit_owner: None,
             exit_code: None,
@@ -307,8 +300,7 @@ impl SyncState {
             tid,
             handle: handle_u64,
             exit_code: std::sync::atomic::AtomicU32::new(STILL_ACTIVE),
-            finished: Mutex::new(false),
-            finished_cv: Condvar::new(),
+            finished: AtomicBool::new(false),
             waiters: WaiterRegistry::default(),
             description: Mutex::new(Vec::new()),
             created_at: Instant::now(),
@@ -469,8 +461,7 @@ impl SyncState {
             tid,
             handle: handle_u64,
             exit_code: std::sync::atomic::AtomicU32::new(STILL_ACTIVE),
-            finished: Mutex::new(false),
-            finished_cv: Condvar::new(),
+            finished: AtomicBool::new(false),
             waiters: WaiterRegistry::default(),
             description: Mutex::new(Vec::new()),
             created_at: Instant::now(),
@@ -662,48 +653,24 @@ impl SyncState {
 
     /// `ExitProcess` has been requested; workers must stop.
     pub fn mark_process_dying(&mut self) {
-        self.process_dying = true;
+        self.wake_hub.end();
     }
 
-    /// Wake every blocked waiter: CS wait queues, then every kernel object
-    /// that can hold one.
-    ///
-    /// Files, pipes and sections hold no waiters; a directory watch is deactivated rather
-    /// than signalled; thread objects are finished so a parked
-    /// `WaitForSingleObject` returns instead of outliving the teardown. A
-    /// process object belongs to another process, which outlives this one: its
-    /// waiters are only woken, to notice that they are dying.
-    pub fn wake_all_waiters(&mut self) {
-        self.cs_waiters.close();
-        self.address_waiters.wake_everyone();
-        for queue in self.cv_waiters.values() {
-            queue.wake_all();
-        }
+    /// Finish what other processes and joiners wait for: threads, children that
+    /// never started, directory watches. The threads of this process already
+    /// know that it is over ([`Self::mark_process_dying`]).
+    pub fn release_waiters(&mut self) {
         for object in self.objects.values() {
             match object {
-                KernelObject::Event(event) => event.set(),
-                KernelObject::Semaphore(semaphore) => semaphore.notify_all(),
-                KernelObject::Thread(thread) => {
-                    if !thread.is_finished() {
-                        thread.finish(1);
-                    }
-                }
+                KernelObject::Thread(thread) if !thread.is_finished() => thread.finish(1),
                 KernelObject::DirectoryWatch(watch) => watch.deactivate(),
-                KernelObject::Process(process) => {
-                    // Nobody is left to resume a child that never started.
-                    if process.start_gate.abort(1) {
-                        process.finish(1);
-                    }
-                    process.waiters.wake_all(Wake::Shutdown);
+                // Nobody is left to resume a child that never started.
+                KernelObject::Process(process) if process.start_gate.abort(1) => {
+                    process.finish(1);
                 }
                 _ => {}
             }
         }
-    }
-
-    /// Deliver a shutdown token to every inbox-parked thread.
-    pub fn broadcast_shutdown(&self) {
-        self.wake_hub.broadcast(crate::wake::Wake::Shutdown);
     }
 
     /// Get or create the CV wait queue for a guest `CONDITION_VARIABLE*` VA.
@@ -827,7 +794,7 @@ impl SyncState {
     pub fn install_function_table(
         &mut self,
         image_base: u64,
-        entries: Vec<crate::exception::RuntimeFunction>,
+        entries: Arc<Vec<crate::exception::RuntimeFunction>>,
     ) {
         self.function_tables.insert(image_base, entries);
     }
@@ -1037,10 +1004,8 @@ pub struct ThreadObject {
     /// Exit code or [`STILL_ACTIVE`].
     pub exit_code: std::sync::atomic::AtomicU32,
     /// True after `ExitThread` / natural end.
-    pub finished: Mutex<bool>,
-    /// Notified when the thread finishes.
-    pub finished_cv: Condvar,
-    /// Inbox-parked joiners (Painpoint 1): `finish` wakes ALL of them.
+    pub finished: AtomicBool,
+    /// The joiners.
     pub waiters: WaiterRegistry,
     /// The thread's description (`SetThreadDescription`), as UTF-16 units
     /// without a terminator. Empty until the guest names the thread.
@@ -1078,58 +1043,13 @@ impl ThreadObject {
         );
         self.exit_code
             .store(code, std::sync::atomic::Ordering::Release);
-        if let Ok(mut g) = self.finished.lock() {
-            *g = true;
-            self.finished_cv.notify_all();
-        }
-        // Wake inbox-parked joiners (Painpoint 1). Tokens are hints — a
-        // joiner that also waits on something else re-checks and re-parks.
-        self.waiters.wake_all(Wake::Shutdown);
+        self.finished.store(true, Ordering::Release);
+        self.waiters.wake_all();
     }
 
     /// Whether the thread has terminated.
     pub fn is_finished(&self) -> bool {
-        self.finished.lock().map_or(true, |g| *g)
-    }
-
-    /// Block until finished or timeout. Returns true if finished.
-    pub fn wait_until_finished(&self, timeout_ms: u32) -> bool {
-        let Ok(guard) = self.finished.lock() else {
-            return true;
-        };
-        if *guard {
-            return true;
-        }
-        if timeout_ms == 0 {
-            return false;
-        }
-        if timeout_ms == INFINITE {
-            let mut g = guard;
-            while !*g {
-                g = match self.finished_cv.wait(g) {
-                    Ok(x) => x,
-                    Err(p) => p.into_inner(),
-                };
-            }
-            return true;
-        }
-        let remain = Duration::from_millis(u64::from(timeout_ms));
-        let (next, timeout_result) = match self.finished_cv.wait_timeout(guard, remain) {
-            Ok(x) => x,
-            Err(p) => {
-                let (inner, _) = p.into_inner();
-                return *inner;
-            }
-        };
-        if *next {
-            return true;
-        }
-        // One-shot wait; for short timeouts this is enough for micros.
-        // Extended waits loop with fixed slices.
-        if timeout_result.timed_out() {
-            return false;
-        }
-        true
+        self.finished.load(Ordering::Acquire)
     }
 }
 
@@ -1148,10 +1068,8 @@ pub struct ProcessObject {
     /// Exit code or [`STILL_ACTIVE`].
     pub exit_code: std::sync::atomic::AtomicU32,
     /// True after the child session terminated.
-    pub finished: Mutex<bool>,
-    /// Notified when the child terminates.
-    pub finished_cv: Condvar,
-    /// Inbox-parked waiters (Painpoint 1): `finish` wakes ALL of them.
+    pub finished: AtomicBool,
+    /// The threads waiting for the process to end.
     pub waiters: WaiterRegistry,
     /// Start gate and suspend count of the child's primary thread (see
     /// [`StartGate`]).
@@ -1177,8 +1095,7 @@ impl ProcessObject {
             handle,
             pid,
             exit_code: std::sync::atomic::AtomicU32::new(STILL_ACTIVE),
-            finished: Mutex::new(false),
-            finished_cv: Condvar::new(),
+            finished: AtomicBool::new(false),
             waiters: WaiterRegistry::default(),
             start_gate,
             kill_code: OnceLock::new(),
@@ -1198,7 +1115,7 @@ impl ProcessObject {
                 if self.kill_code.set(code).is_ok() {
                     tracing::info!(target: "wiegui", pid = self.pid, code, "terminated by another process");
                     stop_signal.request();
-                    wake_hub.broadcast(Wake::Shutdown);
+                    wake_hub.end();
                 }
             }
             _ => self.finish(code),
@@ -1215,55 +1132,13 @@ impl ProcessObject {
         self.start_gate.abort(code);
         self.exit_code
             .store(code, std::sync::atomic::Ordering::Release);
-        if let Ok(mut g) = self.finished.lock() {
-            *g = true;
-            self.finished_cv.notify_all();
-        }
-        // Wake inbox-parked waiters (Painpoint 1).
-        self.waiters.wake_all(Wake::Shutdown);
+        self.finished.store(true, Ordering::Release);
+        self.waiters.wake_all();
     }
 
     /// Whether the child has terminated.
     pub fn is_finished(&self) -> bool {
-        self.finished.lock().map_or(true, |g| *g)
-    }
-
-    /// Block until finished or timeout. Returns true if finished.
-    pub fn wait_until_finished(&self, timeout_ms: u32) -> bool {
-        let Ok(guard) = self.finished.lock() else {
-            return true;
-        };
-        if *guard {
-            return true;
-        }
-        if timeout_ms == 0 {
-            return false;
-        }
-        if timeout_ms == INFINITE {
-            let mut g = guard;
-            while !*g {
-                g = match self.finished_cv.wait(g) {
-                    Ok(x) => x,
-                    Err(p) => p.into_inner(),
-                };
-            }
-            return true;
-        }
-        let remain = Duration::from_millis(u64::from(timeout_ms));
-        let (next, timeout_result) = match self.finished_cv.wait_timeout(guard, remain) {
-            Ok(x) => x,
-            Err(p) => {
-                let (inner, _) = p.into_inner();
-                return *inner;
-            }
-        };
-        if *next {
-            return true;
-        }
-        // Spurious wake without finish: report retry so poll-loop callers
-        // re-check rather than returning success on nothing.
-        let _ = timeout_result;
-        false
+        self.finished.load(Ordering::Acquire)
     }
 }
 
@@ -1276,10 +1151,7 @@ pub struct EventObject {
     pub manual_reset: bool,
     /// Signaled flag.
     pub state: Mutex<EventInner>,
-    /// Waiters.
-    pub cv: Condvar,
-    /// Inbox-parked waiters (Painpoint 1): manual-reset `set` wakes ALL,
-    /// auto-reset `set` wakes exactly ONE (Win32 acquire semantics).
+    /// The threads waiting for a signal.
     pub waiters: WaiterRegistry,
 }
 
@@ -1302,7 +1174,6 @@ impl EventObject {
             handle: 0,
             manual_reset,
             state: Mutex::new(EventInner { signaled: initial }),
-            cv: Condvar::new(),
             waiters: WaiterRegistry::default(),
         }
     }
@@ -1313,22 +1184,14 @@ impl EventObject {
         self.state.lock().map_or(true, |guard| guard.signaled)
     }
 
-    /// `SetEvent` — signal; wake all (manual) or one (auto).
+    /// `SetEvent`: every waiter may pass a manual-reset event, one an
+    /// auto-reset event.
     pub fn set(&self) {
-        if let Ok(mut g) = self.state.lock() {
-            g.signaled = true;
-            if self.manual_reset {
-                self.cv.notify_all();
-                // Manual-reset: every waiter may pass — wake all.
-                drop(g);
-                self.waiters.wake_all(Wake::Shutdown);
-            } else {
-                self.cv.notify_one();
-                // Auto-reset: exactly one acquirer wins the state; one token.
-                drop(g);
-                self.waiters.wake_one(Wake::Shutdown);
-            }
+        if let Ok(mut inner) = self.state.lock() {
+            inner.signaled = true;
         }
+        self.waiters
+            .wake_some(if self.manual_reset { usize::MAX } else { 1 });
     }
 
     /// `ResetEvent`.
@@ -1338,64 +1201,16 @@ impl EventObject {
         }
     }
 
-    /// Wait until signaled (auto-reset consumes). Returns false on timeout.
-    ///
-    /// **A wake is not a signal.** `Condvar` is allowed to return from a timed
-    /// wait without either a notification or the deadline expiring (a spurious
-    /// wake), and a notification can arrive for a state change that this wait
-    /// does not consume. Neither may be reported as `WAIT_OBJECT_0`: the return
-    /// value is the guest's only evidence that the object was acquired, so a
-    /// falsely-`true` return is a wrong answer the guest acts on (it consumes a
-    /// handshake it never received, and the peer's signal is left for someone
-    /// else). The timeout branch therefore re-checks `signaled` in a loop until
-    /// the **deadline** — not until the next wake — and only consumption or the
-    /// deadline can end the wait. `timeout_result.timed_out()` is deliberately
-    /// not consulted: a wake that arrives just before the deadline must still be
-    /// honoured, or the last signal before a timeout would be lost instead.
-    pub fn wait(&self, timeout_ms: u32) -> bool {
-        let Ok(mut guard) = self.state.lock() else {
+    /// Whether the event is signaled; takes the signal of an auto-reset one.
+    pub fn try_wait(&self) -> bool {
+        let Ok(mut inner) = self.state.lock() else {
             return true;
         };
-        if guard.signaled {
-            if !self.manual_reset {
-                guard.signaled = false;
-            }
-            return true;
+        let signaled = inner.signaled;
+        if !self.manual_reset {
+            inner.signaled = false;
         }
-        if timeout_ms == 0 {
-            return false;
-        }
-        if timeout_ms == INFINITE {
-            while !guard.signaled {
-                guard = match self.cv.wait(guard) {
-                    Ok(x) => x,
-                    Err(p) => p.into_inner(),
-                };
-            }
-            if !self.manual_reset {
-                guard.signaled = false;
-            }
-            return true;
-        }
-        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
-        loop {
-            if guard.signaled {
-                if !self.manual_reset {
-                    guard.signaled = false;
-                }
-                return true;
-            }
-            let Some(remain) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            if remain.is_zero() {
-                return false;
-            }
-            guard = match self.cv.wait_timeout(guard, remain) {
-                Ok((next, _)) => next,
-                Err(p) => p.into_inner().0,
-            };
-        }
+        signaled
     }
 }
 
@@ -1408,10 +1223,7 @@ pub struct SemaphoreObject {
     pub maximum: i32,
     /// Current count under mutex.
     pub state: Mutex<SemaphoreInner>,
-    /// Waiters for count &gt; 0.
-    pub cv: Condvar,
-    /// Inbox-parked waiters (Painpoint 1): `ReleaseSemaphore(n)` wakes ALL
-    /// registered waiters (tokens are hints; losers re-check the count).
+    /// The threads waiting for a unit.
     pub waiters: WaiterRegistry,
 }
 
@@ -1436,7 +1248,6 @@ impl SemaphoreObject {
             state: Mutex::new(SemaphoreInner {
                 count: initial_count.clamp(0, maximum),
             }),
-            cv: Condvar::new(),
             waiters: WaiterRegistry::default(),
         }
     }
@@ -1463,48 +1274,6 @@ impl SemaphoreObject {
         self.state.lock().is_ok_and(|g| g.count > 0)
     }
 
-    /// Wait until a unit is available (decrements). Returns false on timeout.
-    pub fn wait(&self, timeout_ms: u32) -> bool {
-        let Ok(mut guard) = self.state.lock() else {
-            return true;
-        };
-        if guard.count > 0 {
-            guard.count = guard.count.saturating_sub(1);
-            return true;
-        }
-        if timeout_ms == 0 {
-            return false;
-        }
-        if timeout_ms == INFINITE {
-            while guard.count <= 0 {
-                guard = match self.cv.wait(guard) {
-                    Ok(x) => x,
-                    Err(p) => p.into_inner(),
-                };
-            }
-            guard.count = guard.count.saturating_sub(1);
-            return true;
-        }
-        let remain = Duration::from_millis(u64::from(timeout_ms));
-        let (next, timeout_result) = match self.cv.wait_timeout(guard, remain) {
-            Ok(x) => x,
-            Err(p) => {
-                let (inner, _) = p.into_inner();
-                return inner.count > 0;
-            }
-        };
-        guard = next;
-        if guard.count > 0 {
-            guard.count = guard.count.saturating_sub(1);
-            return true;
-        }
-        if timeout_result.timed_out() {
-            return false;
-        }
-        // Spurious wake: treat as timeout for short waits (caller may retry).
-        false
-    }
-
     /// `ReleaseSemaphore` — add `release_count` units. Returns previous count, or `None` if invalid.
     pub fn release(&self, release_count: i32) -> Option<i32> {
         if release_count <= 0 {
@@ -1519,25 +1288,10 @@ impl SemaphoreObject {
             return None;
         }
         g.count = new_count;
-        // Wake waiters proportional to units released (notify_all is safe).
-        if previous_count == 0 {
-            self.cv.notify_all();
-        } else {
-            for _ in 0..release_count.min(16) {
-                self.cv.notify_one();
-            }
-        }
         drop(g);
-        // ReleaseSemaphore(n): token to ALL registered waiters — losers
-        // re-check the count and re-park (hints-never-data).
-        self.waiters.wake_all(Wake::Shutdown);
+        self.waiters
+            .wake_some(usize::try_from(release_count).unwrap_or(1));
         Some(previous_count)
-    }
-
-    /// Wake all waiters during process teardown (does not change count semantics for dying).
-    pub fn notify_all(&self) {
-        self.cv.notify_all();
-        self.waiters.wake_all(Wake::Shutdown);
     }
 }
 
@@ -1592,9 +1346,7 @@ pub struct DirectoryWatchObject {
     pub mask: AtomicU32,
     /// Pending change records (consumed by `ReadDirectoryChangesW`).
     pub pending: Mutex<Vec<FileNotifyRecord>>,
-    /// Waiter notification: a pushed record wakes parked host waits.
-    pub cv: Condvar,
-    /// Inbox-parked waiters (Painpoint 1): push / deactivate wake ALL.
+    /// The threads waiting for a change.
     pub waiters: WaiterRegistry,
     /// False after close/teardown; wakes waiters so they stop blocking.
     pub active: AtomicBool,
@@ -1636,7 +1388,6 @@ impl DirectoryWatchObject {
             host_path: Arc::from(host_path.as_path()),
             mask: AtomicU32::new(0),
             pending: Mutex::new(Vec::new()),
-            cv: Condvar::new(),
             waiters: WaiterRegistry::default(),
             active: AtomicBool::new(true),
             io_wake: Mutex::new(Vec::new()),
@@ -1700,45 +1451,6 @@ impl DirectoryWatchObject {
         self.active.load(Ordering::Acquire)
     }
 
-    /// Block until a change is pending or the watch closes. Does **not**
-    /// consume records. Returns false only on timeout (or a spurious wake
-    /// with no pending records, which the poll-loop callers treat as retry).
-    pub fn wait(&self, timeout_ms: u32) -> bool {
-        let Ok(mut guard) = self.pending.lock() else {
-            return true;
-        };
-        if !guard.is_empty() || !self.active.load(Ordering::Acquire) {
-            return true;
-        }
-        if timeout_ms == 0 {
-            return false;
-        }
-        if timeout_ms == INFINITE {
-            while guard.is_empty() && self.active.load(Ordering::Acquire) {
-                guard = match self.cv.wait(guard) {
-                    Ok(next) => next,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-            }
-            return !guard.is_empty() || !self.active.load(Ordering::Acquire);
-        }
-        let remain = Duration::from_millis(u64::from(timeout_ms));
-        let (next, timeout_result) = match self.cv.wait_timeout(guard, remain) {
-            Ok(pair) => pair,
-            Err(poisoned) => {
-                let (inner, _) = poisoned.into_inner();
-                return !inner.is_empty() || !self.active.load(Ordering::Acquire);
-            }
-        };
-        guard = next;
-        if !guard.is_empty() || !self.active.load(Ordering::Acquire) {
-            return true;
-        }
-        // Spurious wake without records: report retry so the 50 ms poll-loop
-        // callers re-check rather than returning success on nothing.
-        let _ = timeout_result;
-        false
-    }
     /// `FindNextChangeNotification`: clear pending records so the next wait
     /// re-blocks until NEW changes arrive.
     pub fn reset(&self) {
@@ -1751,8 +1463,7 @@ impl DirectoryWatchObject {
     /// parked waiter (a wait on a closed watch returns satisfied).
     pub fn deactivate(&self) {
         self.active.store(false, Ordering::Release);
-        self.cv.notify_all();
-        self.waiters.wake_all(Wake::Shutdown);
+        self.waiters.wake_all();
         self.wake_io();
     }
 
@@ -1760,9 +1471,8 @@ impl DirectoryWatchObject {
     pub fn push(&self, record: FileNotifyRecord) {
         if let Ok(mut guard) = self.pending.lock() {
             guard.push(record);
-            self.cv.notify_all();
             drop(guard);
-            self.waiters.wake_all(Wake::Shutdown);
+            self.waiters.wake_all();
             self.wake_io();
         }
     }
@@ -1845,9 +1555,8 @@ impl Drop for QuantumPass {
 
 /// Host wait queue for one guest `CONDITION_VARIABLE*` or `WaitOnAddress` address.
 ///
-/// Lost-wakeup safe: callers register (`enter()`) while still holding the
-/// WinAPI lock (atomically with releasing the guest CS/SRW lock), then park
-/// (`wait()`) outside the WinAPI lock.
+/// Callers register ([`Self::enter`]) while still holding the WinAPI lock,
+/// atomically with releasing the guest lock, and park outside it.
 ///
 /// A wake-up picks its thread when it happens, the longest waiting first. A
 /// count of wake-ups that any waiter may take is not enough: a thread that
@@ -1868,22 +1577,21 @@ struct CvWaiters {
 struct CvWaiter {
     ticket: u64,
     woken: bool,
-    /// Only ever used with [`CvWaitQueue::waiters`].
-    signal: Arc<Condvar>,
+    inbox: ThreadInbox,
 }
 
 impl CvWaitQueue {
-    /// Register one waiter before releasing the WinAPI lock. Returns the ticket
-    /// to pass into [`Self::wait`].
+    /// Register the thread `inbox` belongs to, before releasing the WinAPI lock.
+    /// Returns its ticket for [`Self::is_woken`] and [`Self::leave`].
     #[must_use]
-    pub fn enter(&self) -> u64 {
+    pub fn enter(&self, inbox: ThreadInbox) -> u64 {
         let mut waiters = self.waiters();
         let ticket = waiters.next_ticket;
         waiters.next_ticket = ticket.wrapping_add(1);
         waiters.list.push(CvWaiter {
             ticket,
             woken: false,
-            signal: Arc::new(Condvar::new()),
+            inbox,
         });
         ticket
     }
@@ -1893,7 +1601,7 @@ impl CvWaitQueue {
         let mut waiters = self.waiters();
         if let Some(waiter) = waiters.list.iter_mut().find(|waiter| !waiter.woken) {
             waiter.woken = true;
-            waiter.signal.notify_one();
+            waiter.inbox.send();
         }
     }
 
@@ -1901,29 +1609,22 @@ impl CvWaitQueue {
     pub fn wake_all(&self) {
         for waiter in &mut self.waiters().list {
             waiter.woken = true;
-            waiter.signal.notify_one();
+            waiter.inbox.send();
         }
     }
 
-    /// Block outside the WinAPI lock until woken by `Wake[All]ConditionVariable`,
-    /// `timeout_ms` elapses, or `poll_dying()` returns `true`; it is asked at
-    /// least every `slice`. Ends the registration [`Self::enter`] made.
-    ///
-    /// Returns `true` if woken by a signal, `false` on timeout or teardown.
-    pub fn wait(
-        &self,
-        ticket: u64,
-        timeout_ms: u32,
-        slice: Duration,
-        poll_dying: impl FnMut() -> bool,
-    ) -> bool {
-        self.block(ticket, timeout_ms, slice, poll_dying);
-        self.leave(ticket)
+    /// Whether a wake-up was for `ticket`.
+    #[must_use]
+    pub fn is_woken(&self, ticket: u64) -> bool {
+        self.waiters()
+            .list
+            .iter()
+            .any(|waiter| waiter.ticket == ticket && waiter.woken)
     }
 
     /// End a registration; returns whether a wake-up was for it. One that comes
     /// just after the time ran out still counts: no other thread will get it.
-    fn leave(&self, ticket: u64) -> bool {
+    pub fn leave(&self, ticket: u64) -> bool {
         let mut waiters = self.waiters();
         let place = waiters
             .list
@@ -1935,46 +1636,6 @@ impl CvWaitQueue {
     /// Whether no thread is registered.
     fn is_idle(&self) -> bool {
         self.waiters().list.is_empty()
-    }
-
-    fn block(
-        &self,
-        ticket: u64,
-        timeout_ms: u32,
-        slice: Duration,
-        mut poll_dying: impl FnMut() -> bool,
-    ) {
-        let deadline = (timeout_ms != INFINITE)
-            .then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
-        // The signal of a waiter nobody has woken yet.
-        let sleeping = |waiters: &CvWaiters| {
-            waiters
-                .list
-                .iter()
-                .find(|waiter| waiter.ticket == ticket && !waiter.woken)
-                .map(|waiter| Arc::clone(&waiter.signal))
-        };
-        loop {
-            // Asked with no lock held: it may lock the WinAPI mutex.
-            if sleeping(&self.waiters()).is_none() || poll_dying() {
-                return;
-            }
-            let left = deadline.map_or(slice, |end| {
-                end.saturating_duration_since(Instant::now()).min(slice)
-            });
-            if left.is_zero() {
-                return;
-            }
-            let waiters = self.waiters();
-            let Some(signal) = sleeping(&waiters) else {
-                return;
-            };
-            drop(
-                signal
-                    .wait_timeout(waiters, left)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-        }
     }
 
     fn waiters(&self) -> std::sync::MutexGuard<'_, CvWaiters> {
@@ -1993,65 +1654,57 @@ impl CvWaitQueue {
 #[derive(Debug, Default)]
 pub struct CsWaitQueue {
     state: Mutex<LockWake>,
-    cv: Condvar,
 }
 
 #[derive(Debug, Default)]
 struct LockWake {
     /// A release nobody has consumed yet.
     released: bool,
-    /// The process is going away: nobody parks here any more.
-    closed: bool,
+    /// The parked threads, in order of arrival.
+    parked: Vec<ThreadInbox>,
 }
 
 impl CsWaitQueue {
-    /// Wait for a release, at most `limit`. Returns whether one came (or the
-    /// process is going away); the caller retries the lock either way.
-    pub fn park(&self, limit: Duration) -> bool {
+    /// Join the parked threads; [`Self::leave`] ends it.
+    pub fn enter(&self, inbox: &ThreadInbox) {
+        self.state().parked.push(inbox.clone());
+    }
+
+    /// Take a release, if one is left.
+    pub fn take_release(&self) -> bool {
+        std::mem::take(&mut self.state().released)
+    }
+
+    /// Stop being parked. A release this thread was woken for and did not take
+    /// goes to the next one.
+    pub fn leave(&self, inbox: &ThreadInbox) {
         let mut state = self.state();
-        let deadline = Instant::now() + limit;
-        loop {
-            if state.closed {
-                return true;
-            }
-            if std::mem::take(&mut state.released) {
-                return true;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return false;
-            }
-            state = self
-                .cv
-                .wait_timeout(state, left)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
+        if let Some(place) = state.parked.iter().position(|known| known.is(inbox)) {
+            drop(state.parked.remove(place));
+        }
+        if state.released
+            && let Some(next) = state.parked.first()
+        {
+            next.send();
         }
     }
 
     /// Give the owner a few scheduling slots to release the lock before this
     /// thread sleeps: most guest locks are held for less than a sleep costs.
     pub fn spin(&self) -> bool {
-        for _ in 0..14 {
+        (0..14).any(|_| {
             std::thread::yield_now();
-            let mut state = self.state();
-            if state.closed || std::mem::take(&mut state.released) {
-                return true;
-            }
-        }
-        false
+            self.take_release()
+        })
     }
 
     /// Wake one waiter after a release.
     pub fn notify_one(&self) {
-        self.state().released = true;
-        self.cv.notify_one();
-    }
-
-    /// Wake all waiters for good (process teardown).
-    fn close(&self) {
-        self.state().closed = true;
-        self.cv.notify_all();
+        let mut state = self.state();
+        state.released = true;
+        if let Some(first) = state.parked.first() {
+            first.send();
+        }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, LockWake> {
@@ -2072,33 +1725,18 @@ impl CsWaitQueue {
 /// [`Arc`] stays the identity of its address for the whole session.
 #[derive(Debug, Clone, Default)]
 pub struct SrwWaitersHandle {
-    inner: Arc<Mutex<LockQueues>>,
-}
-
-#[derive(Debug, Default)]
-struct LockQueues {
-    by_va: HashMap<u64, Arc<CsWaitQueue>>,
-    /// Set at teardown: a queue made after it starts closed.
-    closed: bool,
+    by_va: Arc<Mutex<HashMap<u64, Arc<CsWaitQueue>>>>,
 }
 
 impl SrwWaitersHandle {
     /// The queue for guest VA `va`, created on first use.
     pub fn queue(&self, va: u64) -> Arc<CsWaitQueue> {
-        let mut queues = self.queues();
-        let closed = queues.closed;
-        Arc::clone(queues.by_va.entry(va).or_insert_with(|| {
-            let queue = CsWaitQueue::default();
-            if closed {
-                queue.close();
-            }
-            Arc::new(queue)
-        }))
+        Arc::clone(self.queues().entry(va).or_default())
     }
 
     /// The queue for `va`, if a thread has ever parked on it.
     pub fn get(&self, va: u64) -> Option<Arc<CsWaitQueue>> {
-        self.queues().by_va.get(&va).map(Arc::clone)
+        self.queues().get(&va).map(Arc::clone)
     }
 
     /// Wake one waiter parked on `va` — a release that freed the word.
@@ -2108,19 +1746,10 @@ impl SrwWaitersHandle {
         }
     }
 
-    /// Wake every waiter on every queue, for good (process teardown).
-    pub fn close(&self) {
-        let mut queues = self.queues();
-        queues.closed = true;
-        for queue in queues.by_va.values() {
-            queue.close();
-        }
-    }
-
     /// Lock the table, treating a poisoned mutex as usable: the map is a table
     /// of `Arc`s, never a partially-updated invariant a panic could break.
-    fn queues(&self) -> std::sync::MutexGuard<'_, LockQueues> {
-        self.inner
+    fn queues(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<CsWaitQueue>>> {
+        self.by_va
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -2149,12 +1778,12 @@ pub struct AddressWait {
 impl AddressWaiters {
     /// Register the calling thread as a waiter on `va`.
     #[must_use]
-    pub fn enter(&self, va: u64) -> AddressWait {
+    pub fn enter(&self, va: u64, inbox: ThreadInbox) -> AddressWait {
         let mut by_va = self.table();
         let queue = Arc::clone(by_va.entry(va).or_default());
         AddressWait {
             waiters: self.clone(),
-            ticket: queue.enter(),
+            ticket: queue.enter(inbox),
             queue,
             va,
         }
@@ -2172,13 +1801,6 @@ impl AddressWaiters {
         }
     }
 
-    /// Wake every waiter (process teardown).
-    pub fn wake_everyone(&self) {
-        for queue in self.table().values() {
-            queue.wake_all();
-        }
-    }
-
     fn table(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<CvWaitQueue>>> {
         self.by_va
             .lock()
@@ -2187,10 +1809,15 @@ impl AddressWaiters {
 }
 
 impl AddressWait {
-    /// Block until a wake-up, for at most `timeout_ms`. Returns `false` when the
-    /// time ran out or `stop` said so; it is asked at least every `slice`.
-    pub fn wait(&self, timeout_ms: u32, slice: Duration, stop: impl FnMut() -> bool) -> bool {
-        self.queue.block(self.ticket, timeout_ms, slice, stop);
+    /// Whether a wake-up was for this wait.
+    #[must_use]
+    pub fn is_woken(&self) -> bool {
+        self.queue.is_woken(self.ticket)
+    }
+
+    /// End the wait; whether a wake-up was for it.
+    #[must_use]
+    pub fn finish(&self) -> bool {
         self.queue.leave(self.ticket)
     }
 }
@@ -2622,7 +2249,7 @@ impl WaitTarget {
     pub fn try_wait(&self) -> bool {
         match self {
             Self::Thread(t) => t.is_finished(),
-            Self::Event(e) => e.wait(0),
+            Self::Event(e) => e.try_wait(),
             Self::Semaphore(s) => s.try_acquire(),
             Self::DirectoryWatch(d) => d.try_wait(),
             Self::Process(p) => p.is_finished(),
@@ -2656,7 +2283,7 @@ impl WaitTarget {
     pub fn consume_signal(&self) {
         match self {
             Self::Event(e) => {
-                let _acquired = e.wait(0);
+                let _acquired = e.try_wait();
             }
             Self::Semaphore(s) => {
                 let _acquired = s.try_acquire();
@@ -2665,69 +2292,28 @@ impl WaitTarget {
         }
     }
 
-    /// Register an inbox-parked waiter on this object (wait-enter).
-    ///
-    /// Call BEFORE the first readiness check: a signal landing between the
-    /// check and a later park then always delivers a token (no lost wakeup).
-    pub fn enter_wait(&self, inbox: &ThreadInbox) {
+    fn waiters(&self) -> &WaiterRegistry {
         match self {
-            Self::Thread(t) => t.waiters.enter(inbox),
-            Self::Event(e) => e.waiters.enter(inbox),
-            Self::Semaphore(s) => s.waiters.enter(inbox),
-            Self::DirectoryWatch(d) => d.waiters.enter(inbox),
-            Self::Process(p) => p.waiters.enter(inbox),
+            Self::Thread(t) => &t.waiters,
+            Self::Event(e) => &e.waiters,
+            Self::Semaphore(s) => &s.waiters,
+            Self::DirectoryWatch(d) => &d.waiters,
+            Self::Process(p) => &p.waiters,
         }
     }
 
-    /// Unregister a parked waiter on this object (wait-exit).
-    pub fn exit_wait(&self, inbox: &ThreadInbox) {
-        match self {
-            Self::Thread(t) => t.waiters.exit(inbox),
-            Self::Event(e) => e.waiters.exit(inbox),
-            Self::Semaphore(s) => s.waiters.exit(inbox),
-            Self::DirectoryWatch(d) => d.waiters.exit(inbox),
-            Self::Process(p) => p.waiters.exit(inbox),
-        }
+    /// Register `inbox` with this object. Call before the first look: a signal
+    /// after that look then always sends a token.
+    pub fn enter_wait(&self, inbox: &ThreadInbox, interest: Interest) {
+        self.waiters().enter(inbox, interest);
     }
 
-    /// Block until signaled / finished. Returns `WAIT_*` codes.
-    pub fn wait(&self, timeout_ms: u32) -> u32 {
-        match self {
-            Self::Thread(t) => {
-                if t.wait_until_finished(timeout_ms) {
-                    WAIT_OBJECT_0
-                } else {
-                    WAIT_TIMEOUT
-                }
-            }
-            Self::Event(e) => {
-                if e.wait(timeout_ms) {
-                    WAIT_OBJECT_0
-                } else {
-                    WAIT_TIMEOUT
-                }
-            }
-            Self::Semaphore(s) => {
-                if s.wait(timeout_ms) {
-                    WAIT_OBJECT_0
-                } else {
-                    WAIT_TIMEOUT
-                }
-            }
-            Self::DirectoryWatch(d) => {
-                if d.wait(timeout_ms) {
-                    WAIT_OBJECT_0
-                } else {
-                    WAIT_TIMEOUT
-                }
-            }
-            Self::Process(p) => {
-                if p.wait_until_finished(timeout_ms) {
-                    WAIT_OBJECT_0
-                } else {
-                    WAIT_TIMEOUT
-                }
-            }
+    /// Undo [`Self::enter_wait`]. A signal that is still there goes to the next
+    /// waiter: this one may have been woken for it.
+    pub fn exit_wait(&self, inbox: &ThreadInbox, interest: Interest) {
+        self.waiters().exit(inbox, interest);
+        if interest == Interest::Take && self.is_signaled() {
+            self.waiters().wake_some(1);
         }
     }
 }
@@ -2735,65 +2321,10 @@ impl WaitTarget {
 /// Maximum handles for `WaitForMultipleObjects` (Windows `MAXIMUM_WAIT_OBJECTS`).
 pub const MAXIMUM_WAIT_OBJECTS: usize = 64;
 
-/// Wait on multiple detached targets (any or all). Parks event-driven on the
-/// waiter registries: every target's signal delivers a token that wakes the
-/// recheck loop, so there are no fixed poll slices. The process lock is never
-/// held while sleeping.
-///
-/// Returns `WAIT_OBJECT_0 + index` for wait-any, `WAIT_OBJECT_0` for wait-all,
-/// or `WAIT_TIMEOUT` / `WAIT_FAILED`.
-pub fn wait_multiple(targets: &[WaitTarget], wait_all: bool, timeout_ms: u32) -> u32 {
-    if targets.is_empty() || targets.len() > MAXIMUM_WAIT_OBJECTS {
-        return WAIT_FAILED;
-    }
-
-    if let Some(code) = multi_try_once(targets, wait_all) {
-        return code;
-    }
-    if timeout_ms == 0 {
-        return WAIT_TIMEOUT;
-    }
-
-    let infinite = timeout_ms == INFINITE;
-    let deadline = (!infinite).then(|| {
-        std::time::Instant::now()
-            .checked_add(Duration::from_millis(u64::from(timeout_ms)))
-            .unwrap_or_else(std::time::Instant::now)
-    });
-
-    // Register BEFORE the first re-check (enter → check → park ordering): a
-    // signal landing after registration always delivers a token, and a signal
-    // landing before it is covered by the check itself.
-    let inbox = crate::wake::ThreadInbox::new();
-    for target in targets {
-        target.enter_wait(&inbox);
-    }
-    let result = loop {
-        if let Some(code) = multi_try_once(targets, wait_all) {
-            break code;
-        }
-        match deadline {
-            Some(dl) if std::time::Instant::now() >= dl => break WAIT_TIMEOUT,
-            _ => {}
-        }
-        // Bounded tick: tokens wake early; the cap only bounds shutdown
-        // latency (this function has no dying-observation hook of its own —
-        // callers driving INFINITE waits layer that outside).
-        inbox.wait_bounded(deadline, Duration::from_millis(50));
-    };
-    for target in targets {
-        target.exit_wait(&inbox);
-    }
-    result
-}
-
-/// One non-blocking multi-wait attempt. `Some` if satisfied.
+/// One non-blocking `WaitForMultipleObjects`: `WAIT_OBJECT_0` plus the index of
+/// the object that satisfied it, 0 for all of them. `None` if none did.
+#[must_use]
 pub fn wait_multiple_step(targets: &[WaitTarget], wait_all: bool) -> Option<u32> {
-    multi_try_once(targets, wait_all)
-}
-
-/// One non-blocking multi-wait attempt (internal). `Some` if satisfied.
-fn multi_try_once(targets: &[WaitTarget], wait_all: bool) -> Option<u32> {
     if wait_all {
         // Threads: readiness is non-destructive. Events/semaphores consume on
         // acquire — only acquire after every thread is finished; if a later
@@ -2849,63 +2380,6 @@ impl SyncState {
 mod wait_registry_tests {
     use super::*;
     use crate::wake::ThreadInbox;
-    use std::time::{Duration, Instant};
-
-    /// A **notification that is not a signal** must not satisfy a wait.
-    ///
-    /// `Condvar` may return from a timed wait with neither the predicate set nor
-    /// the deadline reached. Before the deadline loop in [`EventObject::wait`],
-    /// that shape was reported as `WAIT_OBJECT_0` (`if timed_out { false } else
-    /// { true }` never re-read `signaled`), so the guest consumed a handshake it
-    /// never received and the peer's later `SetEvent` stayed pending — a
-    /// wrong-wake, which on an auto-reset event is a wrong answer the guest acts
-    /// on. This test produces exactly that shape (a bare `notify_one` with no
-    /// state change) and fails if the re-check is dropped: the waiter would then
-    /// return `true` within milliseconds of the notification.
-    #[test]
-    fn spurious_notification_does_not_satisfy_an_event_wait() {
-        let event = Arc::new(EventObject {
-            handle: 0xA003,
-            manual_reset: false,
-            state: Mutex::new(EventInner { signaled: false }),
-            cv: Condvar::new(),
-            waiters: WaiterRegistry::default(),
-        });
-        let returned: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
-        let waiter = {
-            let event = Arc::clone(&event);
-            let returned = Arc::clone(&returned);
-            std::thread::spawn(move || {
-                let value = event.wait(5_000);
-                *returned.lock().unwrap_or_else(|p| p.into_inner()) = Some(value);
-            })
-        };
-        // Let the waiter reach the timed wait, then notify without signalling.
-        std::thread::sleep(Duration::from_millis(50));
-        event.cv.notify_one();
-        std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(
-            *returned.lock().unwrap_or_else(|p| p.into_inner()),
-            None,
-            "a bare notification must leave the wait parked"
-        );
-        // The real signal must still complete it, and be consumed by it.
-        event.set();
-        waiter.join().expect("waiter");
-        assert_eq!(
-            *returned.lock().unwrap_or_else(|p| p.into_inner()),
-            Some(true),
-            "set() satisfies the parked wait"
-        );
-        assert!(
-            !event
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .signaled,
-            "auto-reset consume cleared the signal"
-        );
-    }
 
     /// The threadpool's readiness probe must not acquire.
     ///
@@ -2962,151 +2436,65 @@ mod wait_registry_tests {
         assert!(!target.is_signaled(), "the last unit is gone");
     }
 
-    /// A finite timeout returns `false` at its deadline, and not before it: a
-    /// wait that gave up early would be the mirror-image bug (a missed wake).
-    #[test]
-    fn finite_timeout_returns_false_at_the_deadline_not_before() {
-        let event = EventObject {
-            handle: 0xA004,
-            manual_reset: false,
-            state: Mutex::new(EventInner { signaled: false }),
-            cv: Condvar::new(),
-            waiters: WaiterRegistry::default(),
-        };
-        let t0 = Instant::now();
-        assert!(!event.wait(120), "an unsignalled event times out");
-        assert!(
-            t0.elapsed() >= Duration::from_millis(100),
-            "must wait out the timeout, took {:?}",
-            t0.elapsed()
-        );
-    }
-
-    /// A signal arriving inside the timeout window is honoured even when it
-    /// lands late, so the deadline loop must not swallow the last wake before
-    /// the timeout expires.
-    #[test]
-    fn signal_just_before_the_deadline_is_honoured() {
-        let event = Arc::new(EventObject {
-            handle: 0xA005,
-            manual_reset: false,
-            state: Mutex::new(EventInner { signaled: false }),
-            cv: Condvar::new(),
-            waiters: WaiterRegistry::default(),
-        });
-        let signaler = {
-            let event = Arc::clone(&event);
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(150));
-                event.set();
+    /// `target` is waited for by `count` threads that can each take a signal.
+    fn takers(target: &WaitTarget, count: usize) -> Vec<ThreadInbox> {
+        (0..count)
+            .map(|_| {
+                let inbox = ThreadInbox::new();
+                target.enter_wait(&inbox, Interest::Take);
+                inbox
             })
-        };
-        assert!(event.wait(5_000), "a signal inside the window is consumed");
-        signaler.join().expect("signaler");
+            .collect()
     }
 
-    /// A manual-reset `SetEvent` delivers a token to every inbox-parked
-    /// waiter; an auto-reset set delivers exactly one.
+    fn woken(inboxes: &[ThreadInbox]) -> Vec<bool> {
+        inboxes.iter().map(ThreadInbox::take).collect()
+    }
+
+    /// A signal wakes as many takers as can have it, and every watcher.
     #[test]
-    fn event_set_wakes_registered_inboxes_manual_all_auto_one() {
-        let manual = Arc::new(EventObject {
-            handle: 0xA001,
-            manual_reset: true,
-            state: Mutex::new(EventInner { signaled: false }),
-            cv: Condvar::new(),
-            waiters: WaiterRegistry::default(),
-        });
-        let a = ThreadInbox::new();
-        let b = ThreadInbox::new();
-        manual.waiters.enter(&a);
-        manual.waiters.enter(&b);
+    fn a_signal_wakes_the_threads_that_can_have_it() {
+        let manual = Arc::new(EventObject::new(true, false));
+        let waiting = takers(&WaitTarget::Event(Arc::clone(&manual)), 3);
         manual.set();
-        assert_eq!(a.drain(), 1, "manual reset wakes A");
-        assert_eq!(b.drain(), 1, "manual reset wakes B");
+        assert_eq!(woken(&waiting), [true, true, true]);
 
-        let auto = Arc::new(EventObject {
-            handle: 0xA002,
-            manual_reset: false,
-            state: Mutex::new(EventInner { signaled: false }),
-            cv: Condvar::new(),
-            waiters: WaiterRegistry::default(),
-        });
-        auto.waiters.enter(&a);
-        auto.waiters.enter(&b);
+        let auto = Arc::new(EventObject::new(false, false));
+        let target = WaitTarget::Event(Arc::clone(&auto));
+        let waiting = takers(&target, 3);
+        let watcher = ThreadInbox::new();
+        target.enter_wait(&watcher, Interest::Watch);
         auto.set();
-        let woke_a = a.drain();
-        let woke_b = b.drain();
-        assert_eq!(
-            woke_a + woke_b,
-            1,
-            "auto reset selects exactly one acquirer"
-        );
-    }
+        assert_eq!(woken(&waiting), [true, false, false]);
+        assert!(watcher.take());
 
-    /// `ReleaseSemaphore` and thread finish deliver tokens to ALL registered
-    /// waiters; `exit_wait` stops delivery.
-    #[test]
-    fn semaphore_release_and_thread_finish_wake_all_registered() {
-        let sem = Arc::new(SemaphoreObject {
-            handle: 0xB001,
-            maximum: 4,
-            state: Mutex::new(SemaphoreInner { count: 0 }),
-            cv: Condvar::new(),
-            waiters: WaiterRegistry::default(),
-        });
-        let a = ThreadInbox::new();
-        let b = ThreadInbox::new();
-        sem.waiters.enter(&a);
-        sem.waiters.enter(&b);
-        sem.release(1).expect("release");
-        assert_eq!(a.drain(), 1, "semaphore release wakes A");
-        assert_eq!(b.drain(), 1, "semaphore release wakes B");
+        let semaphore = Arc::new(SemaphoreObject::new(0, 4));
+        let waiting = takers(&WaitTarget::Semaphore(Arc::clone(&semaphore)), 3);
+        semaphore.release(2).expect("release");
+        assert_eq!(woken(&waiting), [true, true, false]);
 
-        let (handle, thread) = SyncState::new().register_thread(7, ThreadContext::default());
-        let target = crate::WaitTarget::Thread(Arc::clone(&thread));
-        let joiner_a = ThreadInbox::new();
-        let joiner_b = ThreadInbox::new();
-        target.enter_wait(&joiner_a);
-        target.enter_wait(&joiner_b);
+        let (_handle, thread) = SyncState::new().register_thread(7, ThreadContext::default());
+        let waiting = takers(&WaitTarget::Thread(Arc::clone(&thread)), 2);
         thread.finish(0);
-        assert_eq!(joiner_a.drain(), 1, "finish wakes parked joiner A");
-        assert_eq!(joiner_b.drain(), 1, "finish wakes parked joiner B");
-        assert!(handle > 0, "registered thread returned a handle");
-
-        // exit removes the entry: later signals deliver nothing.
-        target.exit_wait(&joiner_a);
-        thread.finish(1); // idempotent finish still broadcasts — but A exited
-        std::thread::sleep(Duration::from_millis(10));
-        assert_eq!(joiner_a.drain(), 0, "exited waiter receives nothing");
+        assert_eq!(woken(&waiting), [true, true]);
     }
 
-    /// The rewritten `wait_multiple` returns promptly when one of its targets
-    /// is signaled from another host thread (event-driven, no poll slices).
+    /// The thread an auto-reset signal was sent to may leave without it (its
+    /// timeout passed, its process ends): the next one has to hear of it.
     #[test]
-    fn wait_multiple_wakes_on_signal_within_bound() {
-        let mut sync = SyncState::new();
-        let (_h_event, event) = sync.register_event(true, false);
-        let (_h_thread, thread) = sync.register_thread(9, ThreadContext::default());
-        let targets = vec![
-            crate::WaitTarget::Event(Arc::clone(&event)),
-            crate::WaitTarget::Thread(Arc::clone(&thread)),
-        ];
-        let signaler = {
-            let event = Arc::clone(&event);
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(30));
-                event.set();
-            })
-        };
-        let t0 = Instant::now();
-        let result = wait_multiple(&targets, false, 5_000);
-        assert_eq!(result, WAIT_OBJECT_0, "the event index satisfied the wait");
-        assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "signal-driven wake must be prompt, took {:?}",
-            t0.elapsed()
-        );
-        signaler.join().expect("signaler");
+    fn a_signal_nobody_took_goes_to_the_next_waiter() {
+        let event = Arc::new(EventObject::new(false, false));
+        let target = WaitTarget::Event(Arc::clone(&event));
+        let waiting = takers(&target, 2);
+        event.set();
+        assert_eq!(woken(&waiting), [true, false]);
+        target.exit_wait(&waiting[0], Interest::Take);
+        assert_eq!(woken(&waiting), [false, true], "passed on");
+
+        assert!(target.try_wait());
+        target.exit_wait(&waiting[1], Interest::Take);
+        event.set();
+        assert_eq!(woken(&waiting), [false, false], "nobody waits any more");
     }
 }
 
@@ -3123,7 +2511,6 @@ mod directory_watch_tests {
     fn directory_watch_wait_reset_semantics() {
         let obj = Arc::new(watch_obj());
         assert!(!obj.try_wait(), "fresh watch is not signaled");
-        assert!(!obj.wait(0), "zero-timeout wait on a fresh watch times out");
 
         obj.push(FileNotifyRecord {
             action: FILE_ACTION_ADDED,
@@ -3131,27 +2518,21 @@ mod directory_watch_tests {
         });
         assert!(obj.try_wait(), "pushed record signals the watch");
         // Waiting must NOT consume: FindNextChangeNotification owns the reset.
-        assert!(obj.wait(0), "wait is satisfied while records are pending");
         assert!(obj.try_wait(), "records survive the wait");
 
         obj.reset();
         assert!(!obj.try_wait(), "reset clears the signaled state");
 
+        let inbox = crate::wake::ThreadInbox::new();
+        let target = WaitTarget::DirectoryWatch(Arc::clone(&obj));
+        target.enter_wait(&inbox, Interest::Take);
         obj.push(FileNotifyRecord {
             action: FILE_ACTION_REMOVED,
             file_name: "x.txt".into(),
         });
-        let waiter = {
-            let obj = Arc::clone(&obj);
-            std::thread::spawn(move || obj.wait(5_000))
-        };
-        assert!(
-            waiter.join().expect("waiter thread"),
-            "push wakes a parked waiter"
-        );
+        assert!(inbox.take(), "push wakes a parked waiter");
         obj.deactivate();
         assert!(obj.try_wait(), "a closed watch reads as signaled");
-        assert!(obj.wait(0), "zero-timeout wait on a closed watch succeeds");
     }
 
     #[test]
@@ -3169,11 +2550,6 @@ mod directory_watch_tests {
         });
         let target = sync.wait_target(handle).expect("wait target");
         assert!(target.try_wait(), "signaled watch is immediately waitable");
-        let result = target.wait(0);
-        assert_eq!(
-            result, WAIT_OBJECT_0,
-            "wait on a signaled watch returns WAIT_OBJECT_0"
-        );
     }
 
     #[test]
@@ -3189,10 +2565,13 @@ mod directory_watch_tests {
             STILL_ACTIVE,
             "STILL_ACTIVE until the child terminates"
         );
-        assert!(!obj.wait_until_finished(0), "zero-timeout wait times out");
-        assert!(!obj.wait_until_finished(1), "1 ms wait times out");
+        let target = WaitTarget::Process(Arc::clone(&obj));
+        assert!(!target.try_wait());
+        let inbox = crate::wake::ThreadInbox::new();
+        target.enter_wait(&inbox, Interest::Take);
 
         obj.finish(42);
+        assert!(inbox.take(), "finish wakes a parked waiter");
         assert!(obj.is_finished(), "finish marks the child terminated");
         assert_eq!(
             obj.exit_code.load(std::sync::atomic::Ordering::Acquire),
@@ -3200,29 +2579,7 @@ mod directory_watch_tests {
             "finish stores the exit code"
         );
         // A process handle never resets: it stays signaled forever.
-        assert!(
-            obj.wait_until_finished(0),
-            "finished is immediately waitable"
-        );
-        assert!(
-            obj.wait_until_finished(5_000),
-            "a long wait on a finished process returns immediately"
-        );
-
-        // Parked waiter is woken by finish from another thread.
-        let waiter_obj = Arc::new(ProcessObject::new(
-            0x1235,
-            FIRST_CHILD_PID + 1,
-            Arc::new(StartGate::running()),
-        ));
-        let waiter_clone = Arc::clone(&waiter_obj);
-        let waiter = std::thread::spawn(move || waiter_clone.wait_until_finished(5_000));
-        std::thread::sleep(Duration::from_millis(20));
-        waiter_obj.finish(7);
-        assert!(
-            waiter.join().expect("waiter thread"),
-            "finish wakes a parked waiter"
-        );
+        assert!(target.try_wait() && target.try_wait());
     }
 
     #[test]
@@ -3344,7 +2701,7 @@ mod directory_watch_tests {
             target.try_wait(),
             "a finished process is immediately waitable"
         );
-        assert_eq!(target.wait(0), WAIT_OBJECT_0);
+        assert_eq!(wait_multiple_step(&[target], false), Some(WAIT_OBJECT_0));
     }
 }
 
@@ -3352,7 +2709,6 @@ mod directory_watch_tests {
 #[allow(clippy::expect_used, clippy::indexing_slicing)]
 mod srw_lock_tests {
     use super::*;
-    use std::time::{Duration, Instant};
     use wie_cpu::CpuEngine;
 
     /// Guest address of the 8-byte `SRWLOCK` word.
@@ -3568,14 +2924,8 @@ mod srw_lock_tests {
             "the queue is registered for the address"
         );
 
-        let parked = std::thread::spawn(move || {
-            let started = Instant::now();
-            let _woken = queue.park(Duration::from_secs(5));
-            started.elapsed()
-        });
-        // Let the peer reach the condvar wait: a token sent before it parks is a
-        // lost wakeup, and this queue is a real park, not a rechecked one.
-        std::thread::sleep(Duration::from_millis(50));
+        let inbox = crate::wake::ThreadInbox::new();
+        queue.enter(&inbox);
 
         assert!(acquired(try_acquire_srw_exclusive_fast(
             &mut engine,
@@ -3589,11 +2939,8 @@ mod srw_lock_tests {
             LOCK_VA,
             &waiters
         )));
-        let waited = parked.join().expect("parked peer");
-        assert!(
-            waited < Duration::from_secs(2),
-            "the release must wake the queued waiter, but it slept {waited:?}"
-        );
+        assert!(inbox.take(), "the release must wake the queued waiter");
+        assert!(queue.take_release(), "and leaves it the lock to take");
     }
 
     /// The mark a parking thread leaves is what brings the owner's release to

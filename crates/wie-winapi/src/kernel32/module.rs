@@ -2232,6 +2232,7 @@ pub fn handle_rtl_add_function_table(ctx: &mut HandlerContext<'_>) -> Result<Win
         .function_tables
         .entry(base_address)
         .or_default();
+    let table = std::sync::Arc::make_mut(table);
     table.extend(entries);
     // `lookup_function_entry` binary-searches and range-checks the first and
     // last entry, so the merged table has to stay ordered by RVA.
@@ -2277,7 +2278,8 @@ pub fn handle_rtl_delete_function_table(
         .function_tables
         .get_mut(&removed.base_address)
     {
-        entries.retain(|entry| begins.binary_search(&entry.begin_address).is_err());
+        std::sync::Arc::make_mut(entries)
+            .retain(|entry| begins.binary_search(&entry.begin_address).is_err());
         if entries.is_empty() {
             state
                 .kernel
@@ -3688,11 +3690,11 @@ mod tests {
         // The image's own `.pdata`, seeded the way session init does it.
         state.kernel.sync.install_function_table(
             BASE,
-            vec![crate::exception::RuntimeFunction {
+            std::sync::Arc::new(vec![crate::exception::RuntimeFunction {
                 begin_address: 0x800,
                 end_address: 0x900,
                 unwind_data: 0x7000,
-            }],
+            }]),
         );
 
         let mut raw = Vec::new();

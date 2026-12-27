@@ -37,7 +37,8 @@
 //! fetched: only a synchronisation of its own, such as an exception, makes it
 //! look again. Zero is an undefined instruction. So a vCPU that is too early
 //! stops before it ran anything, and the engine sends it back to the same place
-//! (`VmCpu::fetched_too_early`). Retired words are therefore cleared, and wait
+//! (`VmCpu::fetched_too_early`). That is also why a unit is made fetchable after
+//! the lock is released, and not under it. Retired words are therefore cleared, and wait
 //! once more for every vCPU to have synchronised, before they are free.
 
 #![expect(
@@ -219,8 +220,8 @@ impl CodeCache {
     /// Put `unit`, translated from bytes read after [`Self::changes`] was
     /// `since`, into the cache, and answer with the address of `guest`.
     pub(super) fn place(&self, guest: u64, unit: &Arc<Template>, since: u64) -> Place {
-        let mut state = self.write();
-        let state = &mut *state;
+        let mut guard = self.write();
+        let state = &mut *guard;
         if state.changed_since(since, unit.span()) {
             return Place::Stale;
         }
@@ -249,13 +250,21 @@ impl CodeCache {
         let at = state.map.cursor();
         debug_assert!(at.is_multiple_of(2), "the pool is aligned to the unit");
         // The words first: a branch into them is what makes them reachable.
-        self.write_words(at, code);
+        self.store_code(at, code);
         let writes = state.map.insert(at, unit);
-        self.write_all(&writes);
-        match state.map.word_of(guest) {
-            Some(word) => Place::At(self.address(word)),
-            None => Place::Stale,
+        for write in &writes {
+            self.store_words(write.at, &write.words);
         }
+        let host = state.map.word_of(guest).map(|word| self.address(word));
+        drop(guard);
+        // Not under the lock, where every other vCPU that looks for a unit would
+        // wait for it. One that comes here first finds free words, which send it
+        // back, or a stub that was not patched yet, which still works.
+        self.flush(at, code.len());
+        for write in &writes {
+            self.flush(write.at, write.words.len());
+        }
+        host.map_or(Place::Stale, Place::At)
     }
 
     /// Every vCPU has left the words retired at `generation`: clear them and
@@ -274,10 +283,9 @@ impl CodeCache {
             assert!(words.end <= self.capacity, "outside the code cache");
             // SAFETY: in range, and no vCPU stands in them.
             unsafe {
-                let to = self.words.add(words.start);
-                to.write_bytes(0, words.len());
-                super::hv::flush_code(to.cast(), words.len() * 4);
+                self.words.add(words.start).write_bytes(0, words.len());
             }
+            self.flush(words.start, words.len());
         }
         state.cleared = true;
         self.retire(state);
@@ -415,15 +423,36 @@ impl CodeCache {
         (state.map.touched() * 4, state.map.footprint())
     }
 
-    fn write_all(&self, writes: &[Write]) {
-        for write in writes {
-            self.write_words(write.at, &write.words);
+    /// Have every core look again at the word at the guest-side address `pc`.
+    pub(super) fn refetch(&self, pc: u64) {
+        if let Some(at) = self.word_at(pc) {
+            self.flush(at, 1);
         }
     }
 
-    /// Write `words` from word `at` on and make them fetchable. Under the write
-    /// lock. One word may be one a vCPU is running; more are out of its reach.
-    fn write_words(&self, at: usize, words: &[u32]) {
+    fn write_all(&self, writes: &[Write]) {
+        for write in writes {
+            self.store_words(write.at, &write.words);
+            self.flush(write.at, write.words.len());
+        }
+    }
+
+    /// Write `code` to the free words from `at` on, for [`Self::flush`] to make
+    /// fetchable. Under the write lock.
+    fn store_code(&self, at: usize, code: &[[u8; 4]]) {
+        assert!(at + code.len() <= self.capacity, "outside the code cache");
+        // SAFETY: in range. The bytes are the words as this CPU has them in
+        // memory.
+        unsafe {
+            let to = self.words.add(at).cast();
+            std::ptr::copy_nonoverlapping(code.as_ptr(), to, code.len());
+        }
+    }
+
+    /// Write `words` from word `at` on, for [`Self::flush`] to make fetchable.
+    /// Under the write lock. One word may be one a vCPU is running; more are out
+    /// of its reach.
+    fn store_words(&self, at: usize, words: &[u32]) {
         assert!(at + words.len() <= self.capacity, "outside the code cache");
         // SAFETY: in range, and aligned as `new` was promised. A single word is
         // replaced in one access, so a vCPU fetches the old or the new one.
@@ -433,8 +462,13 @@ impl CodeCache {
                 [word] => AtomicU32::from_ptr(to).store(*word, Ordering::Release),
                 _ => std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()),
             }
-            super::hv::flush_code(to.cast(), words.len() * 4);
         }
+    }
+
+    fn flush(&self, at: usize, len: usize) {
+        assert!(at + len <= self.capacity, "outside the code cache");
+        // SAFETY: in range.
+        unsafe { super::hv::flush_code(self.words.add(at).cast(), len * 4) };
     }
 
     /// Slot `at` of the lookup table: guest address, host address.

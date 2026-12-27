@@ -929,7 +929,6 @@ fn test_assign_process_to_job_object() {
 fn test_terminate_process_of_the_current_process_never_returns() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    state.kernel.sync.process_dying = false;
     write_regs(&mut engine, u64::MAX, 7, 0, 0, STACK_TOP);
     let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
     let error = kernel32::handle_terminate_process(&mut ctx)
@@ -1070,7 +1069,7 @@ fn test_terminate_process_of_a_suspended_child_never_starts_it() {
         "the parked child's wait has to end with the code the parent set, not by starting"
     );
     assert!(
-        child.wait_until_finished(0),
+        child.is_finished(),
         "WaitForSingleObject on the process handle is signaled"
     );
 
@@ -1093,7 +1092,7 @@ fn test_terminate_process_of_a_suspended_child_never_starts_it() {
     // `WaitForSingleObject(pi.hThread)` does not hang.
     assert!(!thread.is_finished(), "nothing has finished it yet");
     thread.finish(5);
-    assert!(thread.wait_until_finished(0));
+    assert!(thread.is_finished());
 }
 
 /// A handle that names nothing fails the call instead of killing the process.
@@ -1101,7 +1100,6 @@ fn test_terminate_process_of_a_suspended_child_never_starts_it() {
 fn test_terminate_process_rejects_an_unknown_handle() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
-    state.kernel.sync.process_dying = false;
     write_regs(&mut engine, 0x8000_0001, 7, 0, 0, STACK_TOP);
     assert_return_value!(
         kernel32::handle_terminate_process(&mut HandlerContext::new(
@@ -1112,7 +1110,7 @@ fn test_terminate_process_rejects_an_unknown_handle() {
         0
     );
     assert!(
-        !state.kernel.sync.process_dying,
+        !state.is_process_dying(),
         "a bad handle must not end the process"
     );
 }

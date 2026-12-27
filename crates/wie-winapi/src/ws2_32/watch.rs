@@ -1,9 +1,9 @@
-//! Host readiness behind `WSAEventSelect`: `FD_READ`, `FD_WRITE`, `FD_ACCEPT`
-//! and `FD_CLOSE`.
+//! Host readiness: what wakes the calls that wait for a socket, and what is
+//! behind `WSAEventSelect` (`FD_READ`, `FD_WRITE`, `FD_ACCEPT`, `FD_CLOSE`).
 //!
-//! A guest that selected network events parks on its event object and makes no
-//! Winsock call until that event fires, so something on the host has to watch
-//! the socket. One thread does it for every session, through `mio`.
+//! A guest that waits for a socket makes no Winsock call meanwhile, so something
+//! on the host has to watch it. One thread does it for every session, through
+//! `mio`.
 //!
 //! Notifications are edge-triggered. That is Winsock's own contract: after it
 //! reports `FD_READ` or `FD_ACCEPT` it stays quiet until the guest calls the
@@ -15,19 +15,17 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
+pub(super) use mio::Interest;
 use mio::unix::SourceFd;
-use mio::{Events, Interest, Poll, Registry, Token};
+use mio::{Events, Poll, Registry, Token};
 
 use super::{FD_ACCEPT_BIT, FD_CLOSE_BIT, FD_READ_BIT, FD_WRITE_BIT, WSAECONNRESET};
+use crate::pthread::WakeQueue;
 use crate::sync_obj::EventObject;
 
 /// The events a watch can report.
 pub(super) const WATCHED_EVENTS: u32 =
     1 << FD_READ_BIT | 1 << FD_WRITE_BIT | 1 << FD_ACCEPT_BIT | 1 << FD_CLOSE_BIT;
-
-/// Runs after the event is set, for a guest that waits on it through the
-/// threadpool instead of parking a thread.
-pub(super) type PoolWake = Box<dyn Fn() + Send + Sync>;
 
 /// What a watch hands to `WSAEnumNetworkEvents`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -38,11 +36,23 @@ pub(super) struct Occurred {
     pub(super) close_code: u32,
 }
 
-/// The side of a watch the host thread reaches.
+/// Who the host thread tells about a socket. `closed` carries the Winsock code
+/// of a peer that is gone, 0 for a graceful close.
+pub(super) trait Listener: Send + Sync {
+    fn report(&self, readable: bool, writable: bool, closed: Option<u32>);
+}
+
+/// A call that waits for the socket looks for itself what happened.
+impl Listener for WakeQueue {
+    fn report(&self, _readable: bool, _writable: bool, _closed: Option<u32>) {
+        self.wake();
+    }
+}
+
+/// The side of a [`SocketWatch`] the host thread reaches.
 struct Signal {
     mask: u32,
     event: Arc<EventObject>,
-    pool_wake: PoolWake,
     /// Whether the socket is a listener: readable then means `FD_ACCEPT`.
     listener: bool,
     state: Mutex<SignalState>,
@@ -62,7 +72,9 @@ impl Signal {
     fn state(&self) -> MutexGuard<'_, SignalState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
 
+impl Listener for Signal {
     /// Record what the host reported and signal the event if the guest asked
     /// for any of it.
     fn report(&self, readable: bool, writable: bool, closed: Option<u32>) {
@@ -92,25 +104,90 @@ impl Signal {
         };
         if fresh {
             self.event.set();
-            (self.pool_wake)();
         }
     }
 }
 
-/// One selected socket. Dropping it stops the notifications.
-pub(super) struct SocketWatch {
+/// A host socket the watcher thread looks at. Dropping it stops that.
+pub(super) struct HostWatch {
     /// A duplicate of the socket, so the descriptor `mio` knows stays valid
     /// for exactly as long as the watch.
     fd: OwnedFd,
     token: Token,
     interest: Interest,
+    _listener: Arc<dyn Listener>,
+}
+
+impl std::fmt::Debug for HostWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostWatch")
+            .field("fd", &self.fd)
+            .field("interest", &self.interest)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HostWatch {
+    /// Tell `listener` whenever `fd` becomes ready for `interest`, and at once
+    /// if it already is.
+    pub(super) fn start(
+        fd: OwnedFd,
+        interest: Interest,
+        listener: Arc<dyn Listener>,
+    ) -> io::Result<Self> {
+        let watcher = watcher()?;
+        let token = Token(watcher.next_token.fetch_add(1, Ordering::Relaxed));
+        watcher.listeners().insert(token, Arc::downgrade(&listener));
+        // Built before registering, so an error unwinds through `Drop`.
+        let watch = Self {
+            fd,
+            token,
+            interest,
+            _listener: listener,
+        };
+        watcher
+            .registry
+            .register(&mut SourceFd(&watch.fd.as_raw_fd()), token, interest)?;
+        Ok(watch)
+    }
+
+    /// Report what is true now once more.
+    fn rearm(&self) {
+        if let Ok(watcher) = watcher() {
+            let outcome = watcher.registry.reregister(
+                &mut SourceFd(&self.fd.as_raw_fd()),
+                self.token,
+                self.interest,
+            );
+            if let Err(error) = outcome {
+                tracing::debug!(%error, "socket watch could not be re-armed");
+            }
+        }
+    }
+}
+
+impl Drop for HostWatch {
+    fn drop(&mut self) {
+        if let Ok(watcher) = watcher() {
+            drop(watcher.listeners().remove(&self.token));
+            // Closing the descriptor removes it anyway.
+            let _removed = watcher
+                .registry
+                .deregister(&mut SourceFd(&self.fd.as_raw_fd()));
+        }
+    }
+}
+
+/// The host side of one socket's `WSAEventSelect`.
+pub(super) struct SocketWatch {
+    host: HostWatch,
     signal: Arc<Signal>,
 }
 
 impl std::fmt::Debug for SocketWatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SocketWatch")
-            .field("fd", &self.fd)
+            .field("host", &self.host)
             .field("mask", &self.signal.mask)
             .finish_non_exhaustive()
     }
@@ -124,48 +201,25 @@ impl SocketWatch {
         listener: bool,
         mask: u32,
         event: Arc<EventObject>,
-        pool_wake: PoolWake,
     ) -> io::Result<Self> {
-        let watcher = watcher()?;
         let signal = Arc::new(Signal {
             mask,
             event,
-            pool_wake,
             listener,
             state: Mutex::default(),
         });
-        let token = Token(watcher.next_token.fetch_add(1, Ordering::Relaxed));
         let interest = if mask & (1 << FD_WRITE_BIT) != 0 && !listener {
             Interest::READABLE | Interest::WRITABLE
         } else {
             Interest::READABLE
         };
-        watcher.signals().insert(token, Arc::downgrade(&signal));
-        // Built before registering, so an error unwinds through `Drop`.
-        let watch = Self {
-            fd,
-            token,
-            interest,
-            signal,
-        };
-        watcher
-            .registry
-            .register(&mut SourceFd(&watch.fd.as_raw_fd()), token, interest)?;
-        Ok(watch)
+        let host = HostWatch::start(fd, interest, Arc::clone(&signal) as _)?;
+        Ok(Self { host, signal })
     }
 
     /// The guest consumed something: report the event again if there is more.
     pub(super) fn rearm(&self) {
-        if let Ok(watcher) = watcher() {
-            let outcome = watcher.registry.reregister(
-                &mut SourceFd(&self.fd.as_raw_fd()),
-                self.token,
-                self.interest,
-            );
-            if let Err(error) = outcome {
-                tracing::debug!(%error, "socket watch could not be re-armed");
-            }
-        }
+        self.host.rearm();
     }
 
     /// Report the socket as readable although the host queue is empty: a
@@ -180,37 +234,27 @@ impl SocketWatch {
     }
 }
 
-impl Drop for SocketWatch {
-    fn drop(&mut self) {
-        if let Ok(watcher) = watcher() {
-            drop(watcher.signals().remove(&self.token));
-            // Closing the descriptor removes it anyway.
-            let _removed = watcher
-                .registry
-                .deregister(&mut SourceFd(&self.fd.as_raw_fd()));
-        }
-    }
-}
-
-type SignalTable = foldhash::HashMap<Token, Weak<Signal>>;
+type ListenerTable = foldhash::HashMap<Token, Weak<dyn Listener>>;
 
 /// The process-wide host thread and what it watches.
 struct Watcher {
     registry: Registry,
-    signals: Mutex<SignalTable>,
+    listeners: Mutex<ListenerTable>,
     next_token: AtomicUsize,
 }
 
 impl Watcher {
-    fn signals(&self) -> MutexGuard<'_, SignalTable> {
-        self.signals.lock().unwrap_or_else(PoisonError::into_inner)
+    fn listeners(&self) -> MutexGuard<'_, ListenerTable> {
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn start() -> io::Result<Arc<Self>> {
         let poll = Poll::new()?;
         let watcher = Arc::new(Self {
             registry: poll.registry().try_clone()?,
-            signals: Mutex::default(),
+            listeners: Mutex::default(),
             next_token: AtomicUsize::new(0),
         });
         let worker = Arc::clone(&watcher);
@@ -235,12 +279,12 @@ impl Watcher {
                 }
             }
             for event in &events {
-                let signal = self.signals().get(&event.token()).and_then(Weak::upgrade);
-                let Some(signal) = signal else { continue };
+                let listener = self.listeners().get(&event.token()).and_then(Weak::upgrade);
+                let Some(listener) = listener else { continue };
                 let closed = event
                     .is_read_closed()
                     .then(|| if event.is_error() { WSAECONNRESET } else { 0 });
-                signal.report(event.is_readable(), event.is_writable(), closed);
+                listener.report(event.is_readable(), event.is_writable(), closed);
             }
         }
     }

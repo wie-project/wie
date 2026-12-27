@@ -441,14 +441,10 @@ pub fn handle_set_timer(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
             "SetTimer"
         );
 
-        // A parked empty-queue GetMessage computed its wake deadline from the
-        // OLD timer table — send a token so it recomputes (hints-never-data:
-        // an unparked receiver just drains the token on its next pass).
-        state
-            .kernel
-            .sync
-            .wake_hub
-            .broadcast(crate::wake::Wake::TimerArmed);
+        // The thread that gets the `WM_TIMER` may be asleep until a later timer.
+        if let Some(owner) = state.window_owner_tid(crate::handles::Hwnd::from(window_handle)) {
+            state.kernel.sync.wake_hub.send_to(owner);
+        }
 
         timer_id
     } else {

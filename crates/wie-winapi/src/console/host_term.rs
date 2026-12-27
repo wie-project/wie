@@ -65,6 +65,9 @@ mod imp {
 
     /// Write end of the termination self-pipe; `-1` until installed.
     static TERM_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+    /// The byte that has the watcher only wake the parked threads, for a Ctrl+C
+    /// their session has to look at.
+    const WATCHER_WAKES: u8 = b'w';
     /// The signal that asked the process to end, re-raised once data is flushed.
     static TERM_SIGNAL: AtomicI32 = AtomicI32::new(0);
     /// Guards one-time installation of the termination hooks.
@@ -100,6 +103,14 @@ mod imp {
     /// in normal context on the guest thread.
     extern "C" fn on_sigint(_signal: libc::c_int) {
         CTRLC_PENDING.store(true, Ordering::Release);
+        let fd = TERM_PIPE_WRITE.load(Ordering::Acquire);
+        if fd >= 0 {
+            let byte = [WATCHER_WAKES];
+            // SAFETY: writes one byte from a live local; `write` is
+            // async-signal-safe.
+            #[expect(unsafe_code)]
+            let _written = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+        }
     }
 
     /// `SIGTERM` / `SIGHUP` (and `SIGINT` outside a console) handler: ask every
@@ -186,6 +197,10 @@ mod imp {
             // SAFETY: reads one byte into a live one-byte local.
             #[expect(unsafe_code)]
             let read = unsafe { libc::read(read_fd, byte.as_mut_ptr().cast(), 1) };
+            if read == 1 && byte == [WATCHER_WAKES] {
+                crate::wake::wake_every_session();
+                continue;
+            }
             if read == 1 {
                 break;
             }
@@ -196,6 +211,7 @@ mod imp {
             }
         }
         tracing::info!("termination signal: flushing guest file data before exit");
+        crate::wake::wake_every_session();
         let deadline = Instant::now() + FLUSH_DEADLINE;
         while LIVE_SESSIONS.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -598,6 +614,7 @@ pub(crate) fn wait_for_sessions_flushed(timeout: std::time::Duration) {
 /// Ask the session to end because the host is closing it.
 pub(crate) fn request_host_stop() {
     HOST_STOP.store(true, Ordering::Release);
+    crate::wake::wake_every_session();
 }
 
 /// Take the pending host-stop request, clearing it.
@@ -639,6 +656,7 @@ pub(crate) fn session_stop_pending() -> bool {
 /// instead of observing it.
 pub(crate) fn request_profile_stop() {
     CTRLC_PENDING.store(true, Ordering::Release);
+    crate::wake::wake_every_session();
 }
 
 /// The cached-once diagnostics-SIGINT gate.

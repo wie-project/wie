@@ -114,7 +114,10 @@ fn required_guest_dlls(exe: &Path) -> Vec<&'static GuestDll> {
         if !seen_files.insert(pe.clone()) {
             continue;
         }
-        let Ok(imports) = wie_pe::inspect_pe_imports(&pe) else {
+        // Mapped if it is large: this runs before every program, and what is read
+        // whole stays with the allocator (228 MB for an Electron app).
+        let image = wie_runtime::host::ImageFile::open(&pe);
+        let Ok(imports) = image.and_then(|image| wie_pe::inspect_pe_imports_bytes(&image)) else {
             continue;
         };
         for import in imports {

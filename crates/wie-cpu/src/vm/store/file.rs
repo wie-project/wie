@@ -2,7 +2,8 @@
 //!
 //! One file holds the units of one program: a [`Header`], one record per unit,
 //! and rows sorted by entry address that say where each record is. It is mapped
-//! and never read as a whole, so a run pays only for the units it asks for.
+//! and its units are used where they are ([`super::record`]), so a run pays only
+//! for the ones it asks for, and not with memory of its own.
 //!
 //! Nothing in the file is trusted. Another build of WIE (its Mach-O UUID) or
 //! another CPU makes the whole file a miss, and a record that does not hash to
@@ -14,12 +15,13 @@
 use std::fs::File;
 use std::hash::BuildHasher as _;
 use std::io::{self, BufWriter, Seek as _, Write};
+use std::ops::Range;
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
 use std::sync::Arc;
 
 use super::Template;
-use crate::a64::Source;
+use super::record::{Record, low_u64};
 
 const MAGIC: [u8; 8] = *b"WIEUNIT1";
 const HEADER_BYTES: usize = 56;
@@ -142,46 +144,6 @@ impl Drop for Mapping {
     }
 }
 
-/// Reads little-endian numbers off the front of a slice.
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn bytes(&mut self, len: usize) -> Option<&'a [u8]> {
-        let (head, rest) = self.0.split_at_checked(len)?;
-        self.0 = rest;
-        Some(head)
-    }
-
-    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
-        self.bytes(N)?.try_into().ok()
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        self.array().map(u32::from_le_bytes)
-    }
-
-    fn u64(&mut self) -> Option<u64> {
-        self.array().map(u64::from_le_bytes)
-    }
-
-    fn many<const N: usize, T, F: Fn(&[u8; N]) -> T>(
-        &mut self,
-        count: u32,
-        read: F,
-    ) -> Option<impl Iterator<Item = T> + use<'a, N, T, F>> {
-        let bytes = self.bytes((count as usize).checked_mul(N)?)?;
-        Some(bytes.as_chunks().0.iter().map(read))
-    }
-}
-
-fn low_u32(bytes: &[u8]) -> u32 {
-    bytes.first_chunk().map_or(0, |&b| u32::from_le_bytes(b))
-}
-
-fn low_u64(bytes: &[u8]) -> u64 {
-    bytes.first_chunk().map_or(0, |&b| u64::from_le_bytes(b))
-}
-
 /// One row: where the record of the unit at `entry` is, and its hash.
 #[derive(Clone, Copy)]
 struct Row {
@@ -225,7 +187,7 @@ fn header(writer: Writer, rows: u64, rows_at: u64) -> [u8; HEADER_BYTES] {
 /// The units one file holds.
 pub(super) struct UnitFile {
     map: Mapping,
-    rows: std::ops::Range<usize>,
+    rows: Range<usize>,
 }
 
 impl UnitFile {
@@ -257,85 +219,27 @@ impl UnitFile {
         rows.as_chunks().0
     }
 
-    /// The record of `row`, if it is the one that was written.
-    fn record(&self, row: &Row) -> Option<&[u8]> {
+    /// Where the record of `row` is, if it is the one that was written.
+    fn record(&self, row: &Row) -> Option<Range<usize>> {
         let at = usize::try_from(row.at).ok()?;
-        let end = at.checked_add(usize::try_from(row.len).ok()?)?;
-        let record = self.map.bytes().get(at..end)?;
-        (hash(record) == row.hash).then_some(record)
+        let range = at..at.checked_add(usize::try_from(row.len).ok()?)?;
+        let record = self.map.bytes().get(range.clone())?;
+        (hash(record) == row.hash).then_some(range)
     }
 
-    /// The unit last saved for `entry`, whatever the guest has there now.
-    pub(super) fn get(&self, entry: u64) -> Option<Template> {
+    pub(super) fn bytes(&self, range: Range<usize>) -> &[u8] {
+        self.map.bytes().get(range).unwrap_or(&[])
+    }
+
+    /// The unit last saved for `entry`, whatever the guest has there now. It
+    /// keeps the file mapped.
+    pub(super) fn unit(self: &Arc<Self>, entry: u64) -> Option<Template> {
         let rows = self.rows();
         let found = rows.binary_search_by_key(&entry, |row| low_u64(row)).ok()?;
-        let unit = decode(self.record(&Row::read(rows.get(found)?))?)?;
-        (unit.entry == entry).then_some(unit)
+        let range = self.record(&Row::read(rows.get(found)?))?;
+        let record = Record::in_file(Arc::clone(self), range)?;
+        (record.entry == entry).then(|| Template::saved(record))
     }
-}
-
-/// `unit` as a record.
-fn encode(unit: &Template, out: &mut Vec<u8>) {
-    let (runs, bytes) = unit.source.parts();
-    out.clear();
-    for number in [unit.entry, unit.span.0, unit.span.1] {
-        out.extend_from_slice(&number.to_le_bytes());
-    }
-    for count in [
-        unit.words.len(),
-        unit.entries.len(),
-        unit.stubs.len(),
-        runs.len(),
-        bytes.len(),
-    ] {
-        out.extend_from_slice(&(count as u32).to_le_bytes());
-    }
-    out.extend(unit.words.iter().flat_map(|word| word.to_le_bytes()));
-    for &(offset, word) in &unit.entries {
-        out.extend_from_slice(&offset.to_le_bytes());
-        out.extend_from_slice(&word.to_le_bytes());
-    }
-    for &(ip, stub) in &unit.stubs {
-        out.extend_from_slice(&ip.to_le_bytes());
-        out.extend_from_slice(&(stub as u64).to_le_bytes());
-    }
-    for &(at, len) in runs {
-        out.extend_from_slice(&at.to_le_bytes());
-        out.extend_from_slice(&u64::from(len).to_le_bytes());
-    }
-    out.extend_from_slice(bytes);
-}
-
-fn decode(record: &[u8]) -> Option<Template> {
-    let mut from = Reader(record);
-    let (entry, first, end) = (from.u64()?, from.u64()?, from.u64()?);
-    let words = from.u32()?;
-    let entries = from.u32()?;
-    let stubs = from.u32()?;
-    let runs = from.u32()?;
-    let bytes = from.u32()?;
-    Some(Template {
-        entry,
-        span: (first, end),
-        words: from.many(words, |b: &[u8; 4]| low_u32(b))?.collect(),
-        entries: from
-            .many(entries, |b: &[u8; 8]| {
-                (low_u32(b).cast_signed(), low_u32(&b[4..]))
-            })?
-            .collect(),
-        stubs: from
-            .many(stubs, |b: &[u8; 16]| {
-                (low_u64(b), low_u64(&b[8..]) as usize)
-            })?
-            .collect(),
-        source: Source::from_parts(
-            from.many(runs, |b: &[u8; 16]| (low_u64(b), low_u64(&b[8..]) as u32))?
-                .collect(),
-            from.bytes(bytes as usize)?.to_vec(),
-        )?,
-        image: true,
-        saved: true.into(),
-    })
 }
 
 /// Replace the file at `path` with `units`, which have no two entries alike,
@@ -377,19 +281,18 @@ fn write_to(
         at += len;
         Ok(at)
     };
-    let mut record = Vec::new();
     let mut size = 0;
     for unit in units {
-        encode(unit, &mut record);
-        size = add(unit.entry, &record, hash(&record))?;
+        let record = unit.record.bytes();
+        size = add(unit.record.entry, record, hash(record))?;
     }
-    let used: foldhash::HashSet<u64> = units.iter().map(|unit| unit.entry).collect();
+    let used: foldhash::HashSet<u64> = units.iter().map(|unit| unit.record.entry).collect();
     for row in old.map_or(&[][..], UnitFile::rows).iter().map(Row::read) {
         if size + row.len > MOST_BYTES {
             break;
         }
         if !used.contains(&row.entry)
-            && let Some(record) = old.and_then(|old| old.record(&row))
+            && let Some(record) = old.and_then(|old| Some(old.bytes(old.record(&row)?)))
         {
             size = add(row.entry, record, row.hash)?;
         }
@@ -417,31 +320,25 @@ mod tests {
     const CODE: [u8; 10] = [0xc5, 0xf4, 0x58, 0xc2, 0xe8, 0, 1, 0, 0, 0xc3];
 
     fn unit(entry: u64) -> Arc<Template> {
-        Arc::new(Template::new(entry, translated(&CODE, entry)).expect("in range"))
+        Arc::new(Template::new(entry, &translated(&CODE, entry)).expect("in range"))
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("wie-units-{}-{name}", std::process::id()))
     }
 
-    fn record(unit: &Template) -> Vec<u8> {
-        let mut out = Vec::new();
-        encode(unit, &mut out);
-        out
-    }
-
     #[test]
     fn a_unit_comes_back_as_it_was_written() {
         let path = scratch("round-trip");
         let (low, high) = (unit(0x1000), unit(0x7fff_0000_1000));
-        assert!(!low.stubs.is_empty());
+        assert!(low.stubs(0).count() != 0);
         write(&path, WRITER, &[Arc::clone(&high), Arc::clone(&low)], None).expect("write");
-        let file = UnitFile::open(&path, WRITER).expect("open");
+        let file = Arc::new(UnitFile::open(&path, WRITER).expect("open"));
         for unit in [&low, &high] {
-            let back = file.get(unit.entry).expect("found");
-            assert_eq!(record(&back), record(unit));
+            let back = file.unit(unit.record.entry).expect("found");
+            assert_eq!(back.record.bytes(), unit.record.bytes());
         }
-        assert!(file.get(0x1001).is_none());
+        assert!(file.unit(0x1001).is_none());
         std::fs::remove_file(path).expect("clean up");
     }
 
@@ -451,16 +348,16 @@ mod tests {
     fn writing_keeps_the_units_of_the_old_file() {
         let path = scratch("merge");
         write(&path, WRITER, &[unit(0x1000), unit(0x2000)], None).expect("write");
-        let old = UnitFile::open(&path, WRITER).expect("open");
+        let old = Arc::new(UnitFile::open(&path, WRITER).expect("open"));
         let entry = 0x2000;
-        let changed = Template::new(entry, translated(&[0xc3], entry)).expect("in range");
+        let changed = Template::new(entry, &translated(&[0xc3], entry)).expect("in range");
         let new = [Arc::new(changed), unit(0x3000)];
-        write(&path, WRITER, &new, Some(&old)).expect("write");
-        let file = UnitFile::open(&path, WRITER).expect("open");
+        write(&path, WRITER, &new, Some(old.as_ref())).expect("write");
+        let file = Arc::new(UnitFile::open(&path, WRITER).expect("open"));
         assert_eq!(file.rows().len(), 3);
         for unit in [&unit(0x1000), &new[0], &new[1]] {
-            let back = file.get(unit.entry).expect("found");
-            assert_eq!(record(&back), record(unit));
+            let back = file.unit(unit.record.entry).expect("found");
+            assert_eq!(back.record.bytes(), unit.record.bytes());
         }
         std::fs::remove_file(path).expect("clean up");
     }
@@ -475,7 +372,7 @@ mod tests {
         let whole = std::fs::read(&path).expect("read");
         let read = |bytes: &[u8]| {
             std::fs::write(&path, bytes).expect("write");
-            UnitFile::open(&path, WRITER).and_then(|file| file.get(0x1000))
+            UnitFile::open(&path, WRITER).and_then(|file| Arc::new(file).unit(0x1000))
         };
         for at in 0..whole.len() {
             let mut bytes = whole.clone();

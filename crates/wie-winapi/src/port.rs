@@ -63,7 +63,7 @@
 //! | `user32::handle_get_dc` (direct handler call) | [`dispatch_winapi_id`] with [`WinApiId::User32Getdc`] |
 //! | `gdi32::handle_*` (direct handler calls) | [`dispatch_winapi_id`] with the matching [`WinApiId`] |
 //! | `state.kernel.sync.<field>` (14 fields) | [`WinApiState::scheduler`] → [`Scheduler`] |
-//! | `state.kernel.sync.process_dying` (read, `&self` callers) | [`WinApiState::is_process_dying`] |
+//! | whether `state.kernel.sync.wake_hub` is ending | [`WinApiState::is_process_dying`] |
 //! | `state.kernel.sync.multi_wait` (read only) | [`WinApiState::wait_targets`] |
 //! | `state.kernel.sync.thread_cpu` | [`WinApiState::saved_thread_context`] |
 //! | `state.kernel.sync.wake_hub` (clone) | [`WinApiState::wake_hub`] |
@@ -170,7 +170,7 @@ pub use crate::kernel32::module::{map_builtin_module_images, ntdll_syscall_expor
 /// The session calls this from its spawn drain — once per primary quantum and
 /// inside every park — because a fired threadpool timer is a guest thread start,
 /// exactly like `CreateThread`.
-pub use crate::kernel32::os_floor::{close_process_pipes, poll_threadpool};
+pub use crate::kernel32::os_floor::{close_process_pipes, next_threadpool_poll, poll_threadpool};
 /// Give a guest thread's stack back once its host thread has left guest code.
 ///
 /// The session calls this from the worker thread itself (and from the
@@ -211,12 +211,14 @@ pub use crate::sync_obj::{
     PendingSpawn, ProcessObject, QuantumGate, QuantumPass, SrwWaitersHandle, StartGate,
     ThreadObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitTarget, release_srw_exclusive_fast,
     release_srw_shared_fast, try_acquire_srw_exclusive_fast, try_acquire_srw_shared_fast,
-    wait_multiple, wait_multiple_step,
+    wait_multiple_step,
 };
 pub use crate::thread::{
     GuestThread, PRIMARY_THREAD_ID, ThreadState, bind_current_tid, session_primary_tid,
 };
-pub use crate::wake::{ThreadInbox, Wake, WakeHub};
+pub use crate::wake::{
+    Attend, Interest, Parked, ThreadInbox, WakeHub, earliest, wake_every_session, wake_vcpu_keepers,
+};
 
 // ── §5 Heap and idle policy ────────────────────────────────────────────────
 pub use crate::guest_heap::{GuestHeap, HEAP_SIZE_CLASS_COUNT, LARGE_THRESHOLD, SIZE_CLASSES};
@@ -247,7 +249,7 @@ pub use crate::handles::{Hmenu, Hwnd};
 // mirror the guest's chrome without naming a winuser.h constant itself.
 pub use crate::present::{
     CaptureStreamerHandle, FileDialogBridge, HostShow, MessageBoxBridge, MessageQueue,
-    MessageSignal, MirrorWindow, PresentChannel, SurfaceFrame, TaskDialogBridge, WakeCallback,
+    MirrorWindow, PresentChannel, SurfaceFrame, TaskDialogBridge, WakeCallback,
     frame_timing_enabled, peer_windows::forget_process as forget_process_windows,
     set_frame_timing_enabled, spawn_capture_streamer,
 };
@@ -371,7 +373,8 @@ impl<'a> Scheduler<'a> {
         Self { inner }
     }
 
-    /// `ExitProcess` has been requested; workers must stop.
+    /// The process is over: no thread parks from here on, and those that are
+    /// parked wake up to leave.
     pub fn mark_process_dying(&mut self) {
         self.inner.mark_process_dying();
     }
@@ -387,14 +390,10 @@ impl<'a> Scheduler<'a> {
         self.inner.quantum_gate()
     }
 
-    /// Wake every blocked waiter — CS queues and every waitable kernel object.
-    pub fn wake_all_waiters(&mut self) {
-        self.inner.wake_all_waiters();
-    }
-
-    /// Deliver a shutdown token to every inbox-parked thread.
-    pub fn broadcast_shutdown(&self) {
-        self.inner.broadcast_shutdown();
+    /// Finish what other processes and joiners wait for, once the process is
+    /// over.
+    pub fn release_waiters(&mut self) {
+        self.inner.release_waiters();
     }
 
     /// Get or create the CV wait queue for a guest `CONDITION_VARIABLE*` VA.
@@ -509,7 +508,11 @@ impl<'a> Scheduler<'a> {
     }
 
     /// Register the unwind tables of one mapped image.
-    pub fn install_function_table(&mut self, image_base: u64, entries: Vec<RuntimeFunction>) {
+    pub fn install_function_table(
+        &mut self,
+        image_base: u64,
+        entries: std::sync::Arc<Vec<RuntimeFunction>>,
+    ) {
         self.inner.install_function_table(image_base, entries);
     }
 }

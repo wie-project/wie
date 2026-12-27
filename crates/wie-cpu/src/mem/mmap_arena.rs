@@ -119,6 +119,11 @@ impl MmapArenaBackend {
     pub(crate) fn host_extent(&self, va: u64) -> Option<HostExtent> {
         self.arenas.host_extent(va)
     }
+
+    /// See [`ArenaSet::removed`].
+    pub(crate) fn arenas_removed(&self) -> u64 {
+        self.arenas.removed()
+    }
 }
 
 impl GuestMemBackend for MmapArenaBackend {

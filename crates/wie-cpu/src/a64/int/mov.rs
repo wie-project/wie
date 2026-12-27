@@ -286,10 +286,7 @@ impl Emitter {
             // iced reports the 32-bit displacement zero-extended.
             a.disp = i64::from(a.disp as i32);
         }
-        self.lea(&a, rd);
-        if !wide || short {
-            self.op(asm::mov(false, rd, rd));
-        }
+        self.sum(wide && !short, &a, rd);
         Ok(())
     }
 

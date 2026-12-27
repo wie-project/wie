@@ -14,7 +14,7 @@ mod publish_tail;
 mod queue;
 mod stream;
 mod window_mirror;
-pub use queue::{MessageQueue, MessageSignal};
+pub use queue::MessageQueue;
 pub use stream::{CaptureStreamerHandle, spawn_capture_streamer};
 pub use window_mirror::MirrorWindow;
 

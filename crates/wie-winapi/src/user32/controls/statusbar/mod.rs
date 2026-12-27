@@ -106,7 +106,7 @@ pub(super) fn status_part_text(state: &WinApiState, hwnd: u64, part: usize) -> S
 /// Mark the bar for a future synthesized WM_PAINT after an SB_* mutation.
 fn status_bar_invalidate(state: &mut WinApiState, hwnd: u64) {
     if let Some(window) = find_window_mut(state, hwnd) {
-        window.invalidated = true;
+        window.invalidate();
     }
 }
 
@@ -306,7 +306,7 @@ fn status_bar_reposition(state: &mut WinApiState, hwnd: u64) -> Result<()> {
         window.y = y;
         window.width = width;
         window.height = height;
-        window.invalidated = true;
+        window.invalidate();
     }
     Ok(())
 }

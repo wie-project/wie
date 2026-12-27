@@ -61,7 +61,7 @@ pub fn handle_move_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
             // bRepaint = TRUE invalidates the window (real Windows generates
             // a WM_PAINT after the move) — the region stays dirty until the
             // next paint cycle repaints it.
-            window.invalidated = true;
+            window.invalidate();
         }
         true
     } else if let Some(window) = find_window_mut(state, window_handle) {
@@ -90,7 +90,7 @@ pub fn handle_move_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
         // multiline EDIT kept the status bar's stale pixels after the
         // View > Status Bar toggle until a click repainted it.)
         if repaint_raw != 0 {
-            window.invalidated = true;
+            window.invalidate();
         }
         true
     } else {
@@ -254,7 +254,7 @@ pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
             window.visible = visible;
         }
         if flags & SWP_NOREDRAW == 0 && (geometry_changed || visible_changed) {
-            window.invalidated = true;
+            window.invalidate();
             // Showing or resizing refills the client with the class-brush
             // background before the guest paints (mirrors ShowWindow and
             // SetWindowPlacement); a plain move only needs the repaint.
@@ -271,7 +271,7 @@ pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         if let Some(owner) = owner_to_repaint
             && let Some(window) = find_window_mut(state, owner)
         {
-            window.invalidated = true;
+            window.invalidate();
             window.flags.insert(WindowFlags::ERASE_BACKGROUND);
         }
         // Bumps the TOP-LEVEL content revision of whichever window this is: a

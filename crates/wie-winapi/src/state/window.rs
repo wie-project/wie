@@ -392,17 +392,6 @@ impl WindowState {
         self.window_mirror_rev = self.window_mirror_rev.wrapping_add(1);
     }
 
-    /// The earliest next-fire deadline across armed timers, if any.
-    ///
-    /// Read by the runtime idle park (Painpoint 1) so an empty-queue
-    /// `GetMessage` park wakes exactly when the nearest `WM_TIMER` is due
-    /// instead of on a fixed poll tick. A brief state-lock read — never held
-    /// across the park itself.
-    #[must_use]
-    pub fn next_timer_deadline(&self) -> Option<std::time::Instant> {
-        self.timers.iter().map(|timer| timer.next_fire).min()
-    }
-
     /// Record the write-back slot for an in-flight `CreateProcessW/A` spawn on
     /// `tid`.
     ///
@@ -844,10 +833,11 @@ pub struct WindowRecord {
     /// Packed window-state flags (enabled / erase-background / press / focus).
     pub flags: WindowFlags,
 
-    /// Whether the window has been invalidated and needs a repaint.
-    ///
-    /// Kept as a plain bool because the runtime crate writes it directly.
+    /// Whether the window needs a repaint; [`Self::invalidate`] sets it.
     pub invalidated: bool,
+
+    /// Wakes the owner: a repaint is a message nobody posts.
+    pub owner_inbox: crate::wake::ThreadInbox,
 
     /// Whether `TrackMouseEvent` armed hover/leave tracking for this window.
     ///
@@ -894,6 +884,14 @@ pub struct WindowRecord {
 
     /// The geometry `SW_RESTORE` returns to, while the window is maximized.
     pub restore_rect: Option<(i32, i32, i32, i32)>,
+}
+
+impl WindowRecord {
+    /// Ask for a repaint, and tell the thread that has to make it.
+    pub fn invalidate(&mut self) {
+        self.invalidated = true;
+        self.owner_inbox.send();
+    }
 }
 
 /// Controls what value the outer API returns after a guest WndProc completes.
@@ -1509,8 +1507,15 @@ pub enum HostParkReason {
         /// Guest `RTL_CRITICAL_SECTION*`.
         cs: u64,
     },
-    /// Waiting on a pthread object.
+    /// Waiting for the [`crate::pthread::PtPark`] the handler left; it runs again
+    /// afterwards.
     PthreadWait,
+    /// A worker's `GetMessage` on an empty queue: until something is sent to the
+    /// thread, or a timer is due. The handler runs again afterwards.
+    Message {
+        /// When the next `WM_TIMER` is due.
+        until: Option<std::time::Instant>,
+    },
     /// `WaitForSingleObject` (or similar) on a kernel handle.
     WaitObject {
         /// Kernel handle.

@@ -277,6 +277,9 @@ pub(super) struct ArenaSet {
     /// 5 of 20 runs, every one of them `generation unmoved` and none from the
     /// re-resolve bound.
     arenas: RwLock<Vec<MmapArena>>,
+    /// How many arenas were dropped so far: whoever keeps something per arena
+    /// has nothing to look for while this stands still.
+    removed: u64,
 }
 
 /// What the data path needs from the arena containing a VA, copied out under the
@@ -341,7 +344,13 @@ impl ArenaSet {
     pub(super) fn new() -> Self {
         Self {
             arenas: RwLock::new(Vec::new()),
+            removed: 0,
         }
+    }
+
+    /// Arenas dropped so far.
+    pub(super) fn removed(&self) -> u64 {
+        self.removed
     }
 
     /// Read guard, recovering from poison: a panic elsewhere must not turn every
@@ -786,6 +795,8 @@ impl ArenaSet {
         if let Some(i) = arenas.iter().position(|a| a.is_exact_range(address, size)) {
             // Drop runs munmap via `MmapArena::Drop`.
             arenas.remove(i);
+            drop(arenas);
+            self.removed += 1;
         }
     }
 
