@@ -460,6 +460,7 @@ pub struct RenderPassDescriptor<'a> {
     pub(crate) visibility: Option<&'a Buffer>,
     /// The size when there is no attachment.
     size: (u32, u32),
+    samples: u32,
 }
 
 impl fmt::Debug for RenderPassDescriptor<'_> {
@@ -496,9 +497,11 @@ impl<'a> RenderPassDescriptor<'a> {
     }
 
     /// The size of a pass that has no attachments, and only runs shaders that
-    /// write somewhere else. Attachments set the size of the others.
-    pub fn set_size_without_attachments(&mut self, width: u32, height: u32) {
+    /// write somewhere else, and how many samples a pixel of it has. Attachments
+    /// say both for the others.
+    pub fn set_size_without_attachments(&mut self, width: u32, height: u32, samples: u32) {
         self.size = (width, height);
+        self.samples = samples;
     }
 
     /// Set, or replace, the depth attachment.
@@ -639,7 +642,7 @@ impl RenderPassDescriptor<'_> {
     fn validate(&self) -> Result<PassTarget> {
         let empty = self.colors.is_empty() && self.depth.is_none() && self.stencil.is_none();
         let fits = |side: u32| (1..=MAX_TEXTURE_DIMENSION_2D).contains(&side);
-        if empty && !(fits(self.size.0) && fits(self.size.1)) {
+        if empty && !(fits(self.size.0) && fits(self.size.1) && matches!(self.samples, 1 | 2 | 4)) {
             return Err(Error::InvalidArgument(
                 "a render pass needs at least one attachment, or a size",
             ));
@@ -651,7 +654,7 @@ impl RenderPassDescriptor<'_> {
         }
         let mut target = PassTarget::empty();
         if empty {
-            target.fit(self.size.0, self.size.1, 1)?;
+            target.fit(self.size.0, self.size.1, self.samples)?;
         }
         for (index, attachment) in self.colors.iter().enumerate() {
             if attachment.texture.format.is_depth() || attachment.texture.format.has_stencil() {
@@ -757,7 +760,7 @@ fn build_metal_descriptor(
     if pass.colors.is_empty() && pass.depth.is_none() && pass.stencil.is_none() {
         descriptor.setRenderTargetWidth(nsu(pass.size.0));
         descriptor.setRenderTargetHeight(nsu(pass.size.1));
-        descriptor.setDefaultRasterSampleCount(1);
+        descriptor.setDefaultRasterSampleCount(nsu(pass.samples));
     }
     let colors = descriptor.colorAttachments();
     for (index, attachment) in pass.colors.iter().enumerate() {
@@ -2825,7 +2828,7 @@ mod tests {
             Error::InvalidArgument("a render pass needs at least one attachment, or a size")
         );
         let mut pass = RenderPassDescriptor::new();
-        pass.set_size_without_attachments(16, 8);
+        pass.set_size_without_attachments(16, 8, 4);
         begin(&command_buffer, &pass).expect("a size is enough");
     }
 

@@ -432,11 +432,25 @@ impl<'a> Encoder<'a> {
             .and_then(|target| Some((target, attachment(&target)?)));
         let first = colors.first().or(depth.as_ref());
         let area = begin.area;
-        // Without an attachment the shaders write to buffers, and only the area
-        // says for which pixels.
+        // Without an attachment the shaders write to buffers. Only the area says
+        // for which pixels, and only the pipeline for how many samples.
+        let bound = rest
+            .iter()
+            .take_while(|command| !matches!(command, Command::EndPass))
+            .find_map(|command| match command {
+                Command::BindPipeline(pipeline) => match state.pipelines.get(pipeline) {
+                    Some(Pipeline::Graphics(pipeline)) => Some(pipeline),
+                    _ => None,
+                },
+                _ => None,
+            });
+        let bound = bound.or_else(|| match state.pipelines.get(&self.graphics.pipeline) {
+            Some(Pipeline::Graphics(pipeline)) => Some(pipeline),
+            _ => None,
+        });
         let (samples, width, height) = first.map_or(
             (
-                1,
+                bound.map_or(1, |pipeline| pipeline.state.sample_count()),
                 area.x
                     .saturating_add_unsigned(area.width)
                     .max(1)
@@ -460,7 +474,7 @@ impl<'a> Encoder<'a> {
         let whole = clip(area, pass.width, pass.height) == Some([0, 0, pass.width, pass.height]);
         let mut clears = Vec::new();
         let mut descriptor = RenderPassDescriptor::new();
-        descriptor.set_size_without_attachments(width, height);
+        descriptor.set_size_without_attachments(width, height, samples);
         for (index, (target, texture)) in (0_u32..).zip(&colors) {
             let load = match target.load {
                 LoadOp::Clear if whole => clear_color(texture.pixel_format(), &target.clear),

@@ -18,9 +18,9 @@
 //! loader may read their first word. Every other handle is a number.
 //!
 //! Not there: triangle fans, geometry and tessellation shaders, arrays of
-//! descriptors other than images, input attachments, texel buffers and sparse
-//! memory. The features and limits say so, except for the fans and the input
-//! attachments, which Vulkan does not let a device refuse.
+//! descriptors other than images, texel buffers and sparse memory. The features
+//! and limits say so, except for the fans, which Vulkan does not let a device
+//! refuse.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -510,6 +510,9 @@ fn properties(name: &str) -> Fields<824> {
     out
 }
 
+/// The numbers of samples every Mac takes, as `VkSampleCountFlags`.
+const SAMPLE_COUNTS: u32 = 1 | 2 | 4;
+
 /// Write a `VkPhysicalDeviceLimits` at `base`. What is left at zero is a count of
 /// something there is none of.
 fn put_limits(out: &mut Fields<824>, base: usize, image: u32) {
@@ -587,10 +590,11 @@ fn put_limits(out: &mut Fields<824>, base: usize, image: u32) {
     ] {
         out.put_u32(base + offset, value);
     }
-    // Everything has one sample.
-    for offset in [376, 380, 384, 388, 396, 400, 404, 408, 412] {
-        out.put_u32(base + offset, 1);
+    // Attachments, passes without any, and sampled images of every kind.
+    for offset in [376, 380, 384, 388, 396, 400, 404, 408] {
+        out.put_u32(base + offset, SAMPLE_COUNTS);
     }
+    out.put_u32(base + 412, 1); // storageImageSampleCounts
     // The texel offsets that go below zero.
     for offset in [336, 344] {
         out.put_u32(base + offset, (-8_i32).cast_unsigned());
@@ -800,6 +804,9 @@ fn image_format_properties(
     out: u64,
 ) -> Result<WinApiHandlerResult> {
     const OPTIMAL: u32 = 0;
+    const FLAT: u32 = 1;
+    const STORAGE: u32 = 0x8;
+    const ATTACHMENT: u32 = 0x10 | 0x20;
     let (features, _) = format::features(format);
     // The usage bits that need a feature: sampled, storage, colour, depth.
     let needed = [(0x4, 0x1), (0x8, 0x2), (0x10, 0x80), (0x20, 0x200)];
@@ -815,6 +822,7 @@ fn image_format_properties(
         2 => ([2048; 3], 1),
         _ => ([image, image, 1], 2048),
     };
+    let multisampled = dimensions == FLAT && usage & ATTACHMENT != 0 && usage & STORAGE == 0;
     let mut answer = Fields([0_u8; 32]);
     let levels = width.checked_ilog2().unwrap_or(0) + 1;
     for (offset, value) in [
@@ -823,7 +831,7 @@ fn image_format_properties(
         (8, depth),
         (12, levels),
         (16, layers),
-        (20, 1),
+        (20, if multisampled { SAMPLE_COUNTS } else { 1 }),
     ] {
         answer.put_u32(offset, value);
     }
