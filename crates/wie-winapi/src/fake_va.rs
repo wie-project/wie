@@ -315,6 +315,12 @@ pub enum HostComIface {
     AudioRenderClient = 206,
     AudioClassFactory = 207,
     PropertyStore = 208,
+    AudioClock = 214,
+    SimpleAudioVolume = 215,
+    AudioSessionManager = 216,
+    AudioSessionControl = 217,
+    AudioEndpointVolume = 218,
+    DWriteTextAnalyzer = 219,
     DxCoreAdapterFactory = 210,
     DxCoreAdapterList = 211,
     DxCoreAdapter = 212,
@@ -387,6 +393,12 @@ impl HostComIface {
             206 => Some(Self::AudioRenderClient),
             207 => Some(Self::AudioClassFactory),
             208 => Some(Self::PropertyStore),
+            214 => Some(Self::AudioClock),
+            215 => Some(Self::SimpleAudioVolume),
+            216 => Some(Self::AudioSessionManager),
+            217 => Some(Self::AudioSessionControl),
+            218 => Some(Self::AudioEndpointVolume),
+            219 => Some(Self::DWriteTextAnalyzer),
             210 => Some(Self::DxCoreAdapterFactory),
             211 => Some(Self::DxCoreAdapterList),
             212 => Some(Self::DxCoreAdapter),
@@ -439,6 +451,7 @@ impl HostComIface {
             | Self::DWriteFontFileLoader
             | Self::DWriteFontFileStream
             | Self::DWriteNumberSubstitution
+            | Self::DWriteTextAnalyzer
             | Self::DWriteFontSet
             | Self::DWriteFontSetBuilder
             | Self::DWriteFontFaceReference
@@ -462,7 +475,13 @@ impl HostComIface {
             | Self::MMDevice
             | Self::AudioClassFactory
             | Self::PropertyStore => "mmdevapi.dll",
-            Self::AudioClient | Self::AudioRenderClient => "audioses.dll",
+            Self::AudioClient
+            | Self::AudioRenderClient
+            | Self::AudioClock
+            | Self::SimpleAudioVolume
+            | Self::AudioSessionManager
+            | Self::AudioSessionControl
+            | Self::AudioEndpointVolume => "audioses.dll",
             Self::DxCoreAdapterFactory | Self::DxCoreAdapterList | Self::DxCoreAdapter => {
                 "dxcore.dll"
             }
@@ -507,6 +526,7 @@ impl HostComIface {
             Self::DWriteFontFileLoader => "IDWriteFontFileLoader",
             Self::DWriteFontFileStream => "IDWriteFontFileStream",
             Self::DWriteNumberSubstitution => "IDWriteNumberSubstitution",
+            Self::DWriteTextAnalyzer => "IDWriteTextAnalyzer",
             Self::DWriteFontSet => "IDWriteFontSet",
             Self::DWriteFontSetBuilder => "IDWriteFontSetBuilder",
             Self::DWriteFontFaceReference => "IDWriteFontFaceReference",
@@ -534,6 +554,11 @@ impl HostComIface {
             Self::AudioRenderClient => "IAudioRenderClient",
             Self::AudioClassFactory => "IAudioClassFactory",
             Self::PropertyStore => "IPropertyStore",
+            Self::AudioClock => "IAudioClock",
+            Self::SimpleAudioVolume => "ISimpleAudioVolume",
+            Self::AudioSessionManager => "IAudioSessionManager",
+            Self::AudioSessionControl => "IAudioSessionControl",
+            Self::AudioEndpointVolume => "IAudioEndpointVolume",
             Self::DxCoreAdapterFactory => "IDXCoreAdapterFactory",
             Self::DxCoreAdapterList => "IDXCoreAdapterList",
             Self::DxCoreAdapter => "IDXCoreAdapter",
@@ -968,7 +993,7 @@ impl Direct3D9Method {
 pub enum Device9Method {
     Release = 2,
     Present = 17,
-    GetDeviceCaps = 20,
+    GetDeviceCaps = 7,
     CreateTexture = 23,
     CreateVertexBuffer = 26,
     CreateIndexBuffer = 27,
@@ -1031,7 +1056,7 @@ impl Device9Method {
         match v {
             2 => Some(Self::Release),
             17 => Some(Self::Present),
-            20 => Some(Self::GetDeviceCaps),
+            7 => Some(Self::GetDeviceCaps),
             23 => Some(Self::CreateTexture),
             26 => Some(Self::CreateVertexBuffer),
             27 => Some(Self::CreateIndexBuffer),
