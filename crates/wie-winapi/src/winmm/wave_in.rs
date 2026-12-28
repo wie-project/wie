@@ -30,29 +30,15 @@ pub(crate) fn handle_wave_in_get_num_devs(
 }
 
 /// Handles `WINMM.dll!waveInGetDevCapsW(id, WAVEINCAPSW *, cb)`.
-pub(crate) fn handle_wave_in_get_dev_caps_w(
+pub(crate) fn handle_wave_in_get_dev_caps<const WIDE: bool>(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let (caps_va, size) = (ctx.engine.read_rdx()?, ctx.engine.read_r8()? & 0xffff_ffff);
     if caps_va == 0 {
         return ctx.finish(MMSYSERR_INVALPARAM);
     }
-    // wMid@0, wPid@2, vDriverVersion@4, szPname[32]@8, dwFormats@72,
-    // wChannels@76, wReserved1@78.
-    let mut caps = [0_u8; 80];
-    for (slot, unit) in caps[8..70]
-        .as_chunks_mut::<2>()
-        .0
-        .iter_mut()
-        .zip("Microphone".encode_utf16())
-    {
-        slot.copy_from_slice(&unit.to_le_bytes());
-    }
-    caps[72..76].copy_from_slice(&0xFFFF_u32.to_le_bytes());
-    caps[76..78].copy_from_slice(&2_u16.to_le_bytes());
-    let size = usize::try_from(size).unwrap_or(0).min(caps.len());
-    ctx.engine
-        .mem_write(caps_va, caps.get(..size).unwrap_or(&caps))?;
+    let whole = if WIDE { 80 } else { 48 };
+    super::write_wave_caps::<WIDE>(ctx, caps_va, size.min(whole), "Microphone")?;
     ctx.finish(MMSYSERR_NOERROR)
 }
 

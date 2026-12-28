@@ -1281,6 +1281,23 @@ crate::soft_dispatch::soft_exports! {
     ("mfshutdown", handle_mf_shutdown),
     ("mfstartup", handle_mf_startup),
     ("mfunlockplatform", handle_mf_unlock_platform),
+    ("mfcreatedevicesource", handle_mf_not_implemented::<1>),
+    ("mfcreatedxgisurfacebuffer", handle_mf_not_implemented::<4>),
+    ("mfcreatemediabufferwrapper", handle_mf_not_implemented::<3>),
+    ("mfcreatemediaevent", handle_mf_not_implemented::<4>),
+    ("mfcreatepmpmediasession", handle_mf_not_implemented::<2>),
+    ("mfcreatesourcereaderfrommediasource", handle_mf_not_implemented::<2>),
+    ("mfcreatewaveformatexfrommfmediatype", handle_mf_not_implemented::<1>),
+    ("mfframeratetoaveragetimeperframe", handle_mf_not_implemented::<2>),
+    ("mfgetservice", handle_mf_not_implemented::<3>),
+    ("mfgetsystemtime", handle_mf_get_system_time),
+    ("mfinitmediatypefromwaveformatex", handle_mf_unsupported),
+    ("mfinvokecallback", handle_mf_unsupported),
+    ("mflockdxgidevicemanager", handle_mf_not_implemented::<1>),
+    ("mfserializeattributestostream", handle_mf_unsupported),
+    ("mftenumex", handle_mft_enum_ex),
+    ("mfunlockdxgidevicemanager", handle_mf_unsupported),
+    ("mfunwrapmediatype", handle_mf_not_implemented::<1>),
 }
 
 /// Dispatch a Media Foundation export or COM vtable slot.
@@ -4840,6 +4857,33 @@ fn not_implemented_out(
         write_u64(&mut *ctx.engine, pp_out, 0)?;
     }
     ctx.finish(E_NOTIMPL)
+}
+
+/// A call WIE cannot serve whose out pointer is argument `OUT`.
+fn handle_mf_not_implemented<const OUT: usize>(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    not_implemented_out(ctx, OUT)
+}
+
+/// A call WIE cannot serve that has nothing to hand out.
+fn handle_mf_unsupported(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(E_NOTIMPL)
+}
+
+/// `MFTIME MFGetSystemTime()`: 100 ns ticks since the machine started.
+fn handle_mf_get_system_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    // The performance counter counts at 10 MHz, which is that unit.
+    ctx.finish(crate::kernel32::clock::performance_counter())
+}
+
+/// `MFTEnumEx(category, flags, input, output, ***activate, *count)`: no
+/// transforms, as on a machine without hardware codecs.
+fn handle_mft_enum_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let (activate, count) = (arg(&mut *ctx.engine, 4)?, arg(&mut *ctx.engine, 5)?);
+    write_u64(&mut *ctx.engine, activate, 0)?;
+    write_u32(&mut *ctx.engine, count, 0)?;
+    ctx.finish(S_OK)
 }
 
 #[cfg(test)]
