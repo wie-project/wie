@@ -106,7 +106,8 @@ pub fn handle_get_console_mode(cx: &mut ConsoleCall<'_>) -> Result<WinApiHandler
     if mode_va == 0 {
         return ret_invalid_handle(cx, "GetConsoleMode");
     }
-    let mode = if handle == FAKE_STDIN_HANDLE {
+    let is_pipe = console::input_is_pipe() && cx.state.console().pty.is_none();
+    let mode = if handle == FAKE_STDIN_HANDLE && !is_pipe {
         cx.state.console().input_mode()
     } else if let Some(buffer) = buffer_handle_for(cx.state.console(), handle) {
         cx.state.console().output_mode(buffer)
