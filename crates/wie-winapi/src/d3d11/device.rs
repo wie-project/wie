@@ -713,6 +713,12 @@ fn check_feature_support(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
             write_bytes(&mut *ctx.engine, data, &[0u8; 8])?;
             ctx.finish(S_OK)
         }
+        // One BOOL, `ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x`:
+        // always TRUE on a feature level 11 device, and gpui asks.
+        FEATURE_D3D10_X_HARDWARE_OPTIONS if size == 4 && data != 0 => {
+            write_bytes(&mut *ctx.engine, data, &1u32.to_le_bytes())?;
+            ctx.finish(S_OK)
+        }
         FEATURE_D3D11_OPTIONS if size == D3D11_OPTIONS_SIZE && data != 0 => {
             // Fourteen BOOLs, all FALSE but the one WIE honours: Qt's RHI
             // refuses a device without constant-buffer offsetting.
@@ -731,6 +737,8 @@ fn check_feature_support(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     }
 }
 
+/// `D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS`.
+const FEATURE_D3D10_X_HARDWARE_OPTIONS: u32 = 4;
 /// `D3D11_FEATURE_D3D11_OPTIONS`.
 const FEATURE_D3D11_OPTIONS: u32 = 5;
 /// `sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS)`: fourteen 4-byte BOOLs.
