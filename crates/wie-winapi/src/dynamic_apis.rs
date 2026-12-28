@@ -278,7 +278,6 @@ pub const DYNAMIC_FAKE_APIS: &[DynamicFakeApi] = fake_api_table![
 /// Names intentionally resolved to NULL by `GetProcAddress`.
 const NULL_GET_PROC_NAMES: &[&str] = &[
     "corexitprocess",
-    "getthreadpreferreduilanguages",
     "getprocesspreferreduilanguages",
     "getsystempreferreduilanguages",
     "getuserdefaultuilanguage",
@@ -335,6 +334,20 @@ mod tests {
     use super::*;
     use crate::fake_va::decode;
     use crate::{FakeVa, WinApiId};
+
+    /// Delphi programs, Inno Setup among them, look these up and call them
+    /// without a check for NULL.
+    #[test]
+    fn thread_ui_language_functions_are_found_by_name() {
+        for name in [
+            "GetThreadPreferredUILanguages",
+            "SetThreadPreferredUILanguages",
+            "GetThreadUILanguage",
+        ] {
+            assert_ne!(resolve_get_proc_address(name), Some(0), "{name}");
+            assert!(crate::is_winapi_implemented("kernel32.dll", name), "{name}");
+        }
+    }
 
     #[test]
     fn dynamic_fake_api_addresses_are_unique() {

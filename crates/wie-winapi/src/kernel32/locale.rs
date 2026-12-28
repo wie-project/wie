@@ -74,9 +74,33 @@ pub fn handle_fixed_locale_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     ctx.finish(USER_LCID)
 }
 
+/// `ConvertDefaultLocale(Locale)`: a default or a neutral locale as the real one
+/// it stands for, and any other as it is.
+pub fn handle_convert_default_locale(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let locale = ctx.engine.read_rcx()? & 0xFFFF_FFFF;
+    ctx.finish(match locale {
+        // LOCALE_NEUTRAL, LOCALE_USER_DEFAULT, LOCALE_SYSTEM_DEFAULT.
+        0 | 0x400 | 0x800 => USER_LCID,
+        neutral @ 1..=0x3FF => neutral | 0x400,
+        real => real,
+    })
+}
+
 /// `SetThreadLocale(Locale)`: accepted, and without effect like the other
 /// locales a program may ask for.
 pub fn handle_set_thread_locale(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(1)
+}
+
+/// `SetThreadPreferredUILanguages(dwFlags, pwszLanguagesBuffer,
+/// pulNumLanguages)`: accepted, and without effect, for WIE has one UI language.
+pub fn handle_set_thread_preferred_ui_languages(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let count_va = ctx.engine.read_r8()?;
+    if count_va != 0 {
+        crate::guest_memory::write_u32(&mut *ctx.engine, count_va, 1)?;
+    }
     ctx.finish(1)
 }
 
@@ -560,7 +584,8 @@ fn calendar_text(cal_type: u32) -> &'static str {
     }
 }
 
-/// `EnumCalendarInfoExEx`, `EnumTimeFormatsEx`: nothing to enumerate.
+/// `EnumCalendarInfoExEx`, `EnumCalendarInfoW`, `EnumTimeFormatsEx`: nothing to
+/// enumerate.
 ///
 /// shortcut: the callback is never called; .NET then uses its invariant formats.
 /// Call it per format when a guest shows the wrong ones.
