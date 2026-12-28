@@ -4,6 +4,8 @@
 
 mod blit;
 pub(crate) mod blit_stages;
+pub(crate) mod canvas;
+mod compat;
 mod d3dkmt;
 mod dc;
 mod dib;
@@ -14,8 +16,13 @@ mod palette;
 mod pixel;
 mod print;
 mod regions;
+mod shapes;
 mod state;
 mod text;
+
+pub(crate) use compat::EXPORTS as COMPAT_EXPORTS;
+pub(crate) use regions::set_region;
+pub(crate) use shapes::EXPORTS as SHAPE_EXPORTS;
 
 // Re-export every public handler function from the submodules.
 pub use blit::*;
@@ -31,8 +38,9 @@ pub use regions::*;
 pub use state::*;
 pub use text::*;
 
-pub(crate) use blit::resolve_32bpp_dib;
+pub(crate) use blit::{fill_area, is_memory_dc, resolve_32bpp_dib};
 pub(crate) use pixel::clip_blit_rect;
+pub(crate) use state::objects::new_bitmap;
 
 // ── Shared CPU argument marshalling ─────────────────────────────────────
 //
@@ -40,7 +48,7 @@ pub(crate) use pixel::clip_blit_rect;
 // module every handler reads its arguments through.
 
 use crate::win64_args::arg;
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 /// Shared tail for benign no-op stub handlers: read and discard the first
 /// `arg_count` integer arguments (so unread-register state is still validated),
@@ -113,6 +121,9 @@ pub(crate) const EXPORTS: &[&str] = &[
     "gdigetchardimensions",
     "gdigradientfill",
     "gditransparentblt",
+    "getcharabcwidthsfloatw",
+    "getcharabcwidthsw",
+    "getcharwidth32w",
     "getcharwidthw",
     "getclipbox",
     "getcliprgn",
@@ -375,7 +386,9 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         // The font queries the same directory resolves: no font-file data, no
         // outline metrics, and one fixed advance per glyph.
-        "getcharwidthw" => state::handle_get_char_width_w,
+        "getcharwidthw" | "getcharwidth32w" => state::handle_get_char_width_w,
+        "getcharabcwidthsw" => state::handle_get_char_abc_widths_w::<false>,
+        "getcharabcwidthsfloatw" => state::handle_get_char_abc_widths_w::<true>,
 
         "getfontdata" => state::handle_get_font_data,
 
@@ -433,7 +446,11 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
             return crate::soft_dispatch::find(crate::msimg32::DISPATCH, "transparentblt");
         }
 
-        _ => return None,
+        _ => {
+            return [shapes::DISPATCH, compat::DISPATCH]
+                .into_iter()
+                .find_map(|table| crate::soft_dispatch::find(table, name));
+        }
     };
     Some(handler)
 }
@@ -481,24 +498,21 @@ pub fn handle_swap_buffers(
 ) -> anyhow::Result<crate::WinApiHandlerResult> {
     crate::gl::swap_buffers(ctx)
 }
-/// Handles `GDI32.dll!CreateBitmap` — a fake HBITMAP handle like
-/// `CreateCompatibleBitmap`; zero dimensions return NULL.
+/// Handles `GDI32.dll!CreateBitmap(width, height, planes, depth, bits)`.
 pub fn handle_create_bitmap(
     ctx: &mut crate::HandlerContext<'_>,
 ) -> anyhow::Result<crate::WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
-    let width = engine.read_rcx()?;
-    let height = engine.read_rdx()?;
-    let _planes = engine.read_r8()?;
-    let _bits_per_pixel = engine.read_r9()?;
-    let _bits = arg(engine, 4).context("failed to read lpvBits")?;
-    let handle = if width == 0 || height == 0 {
-        0
-    } else {
-        crate::gdi32::state::objects::next_gdi_bitmap_handle(state)?
-    };
-    ctx.finish(handle)
+    let width = crate::user32::low_i32(arg(ctx.engine, 0)?, "CreateBitmap width")?;
+    let height = crate::user32::low_i32(arg(ctx.engine, 1)?, "CreateBitmap height")?;
+    let planes = arg(ctx.engine, 2)? & 0xffff_ffff;
+    let depth = u16::try_from(planes * (arg(ctx.engine, 3)? & 0xffff)).unwrap_or(0);
+    let bits = arg(ctx.engine, 4)?;
+    let size = (width, height.saturating_abs().saturating_neg());
+    let handle = state::objects::new_bitmap(ctx.engine, ctx.state, size, depth, true);
+    if let Some(handle) = handle.filter(|_| bits != 0) {
+        dib::copy_bitmap_bits(ctx, handle, bits, u64::MAX, true)?;
+    }
+    ctx.finish(handle.unwrap_or(0))
 }
 /// Handles `GDI32.dll!SetDeviceGammaRamp` — accepted no-op TRUE (SDL's
 /// brightness probe stays happy; the ramp is not applied to the present).
