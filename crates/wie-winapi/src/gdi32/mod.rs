@@ -117,6 +117,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "fillpath",
     "gdialphablend",
     "gdicomment",
+    "gdientry13",
     "gdiflush",
     "gdigetchardimensions",
     "gdigradientfill",
@@ -404,6 +405,9 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         // No batching: every GDI call has already reached its surface.
         "gdiflush" => |ctx| ctx.finish(1),
+        // The display settings' change count: WPF redoes its device when it moves.
+        // shortcut: never moves, count the changes when a mode change must reach WPF.
+        "gdientry13" => |ctx| ctx.finish(1),
 
         // Printing and enhanced-metafile stubs (no metafile device exists).
         "extescape" => metafile::handle_ext_escape,

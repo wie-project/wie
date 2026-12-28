@@ -75,6 +75,12 @@ crate::soft_dispatch::soft_exports! {
     ("setwindoworgex", moved_origin),
     ("translatecharsetinfo", translate_charset_info),
     ("updatecolors", accept),
+    ("createicw", super::handle_create_dc_w),
+    ("getcharwidth32a", super::state::handle_get_char_width_w),
+    ("getfontunicoderanges", get_font_unicode_ranges),
+    ("getglyphoutlinew", no_outline),
+    ("getgraphicsmode", accept),
+    ("getoutlinetextmetricsa", refuse),
 }
 
 /// `ERROR`, `FALSE` or no handle: WIE has no old metafiles, no palette on its 32-bit screen and no GDI fonts from
@@ -318,4 +324,25 @@ fn translate_charset_info(ctx: &mut HandlerContext<'_>) -> Answer {
         write_u32(ctx.engine, out.wrapping_add(index * 4), value)?;
     }
     ctx.finish(1)
+}
+
+/// `GetFontUnicodeRanges(dc, *GLYPHSET)`: one range, from the space on.
+///
+/// shortcut: every character counts as in the font, since macOS falls back to
+/// another one; ask the font when a program does its own falling back.
+fn get_font_unicode_ranges(ctx: &mut HandlerContext<'_>) -> Answer {
+    const SIZE: u32 = 20;
+    let set = arg(ctx.engine, 1)?;
+    if set != 0 {
+        // cbThis, flAccel, cGlyphsSupported, cRanges, then {wcLow, cGlyphs}.
+        for (at, value) in (0..).step_by(4).zip([SIZE, 0, 0xFFDF, 1, 0xFFDF_0020]) {
+            write_u32(ctx.engine, set.wrapping_add(at), value)?;
+        }
+    }
+    ctx.finish(u64::from(SIZE))
+}
+
+/// `GDI_ERROR`: glyph shapes come from DirectWrite.
+fn no_outline(ctx: &mut HandlerContext<'_>) -> Answer {
+    ctx.finish(0xFFFF_FFFF)
 }
