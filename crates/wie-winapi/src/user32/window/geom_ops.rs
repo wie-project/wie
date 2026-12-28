@@ -155,7 +155,6 @@ fn unchanged_flags(old: (i32, i32, i32, i32), new: (i32, i32, i32, i32)) -> u32 
 /// window follows without waiting for the next frame publish.
 pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let state = &mut *ctx.state;
     let window_handle = read_arg(engine, ArgReg::Rcx, "SetWindowPos")?;
     let insert_after = read_arg(engine, ArgReg::Rdx, "SetWindowPos")?;
     let x_raw = read_arg(engine, ArgReg::R8, "SetWindowPos")?;
@@ -172,13 +171,49 @@ pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let cx = low_i32(cx_raw, "SetWindowPos cx")?;
     let cy = low_i32(cy_raw, "SetWindowPos cy")?;
 
-    let outer_return = OuterReturn::Fixed(1);
+    set_window_pos(ctx, window_handle, insert_after, (x, y, cx, cy), flags, 1)
+}
+
+/// Handles `USER32.dll!DeferWindowPos`: `SetWindowPos` with the batch's handle in
+/// front, which it returns. The windows move one by one, not at the end.
+pub fn handle_defer_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let batch = read_arg(engine, ArgReg::Rcx, "DeferWindowPos")?;
+    let window_handle = read_arg(engine, ArgReg::Rdx, "DeferWindowPos")?;
+    let insert_after = read_arg(engine, ArgReg::R8, "DeferWindowPos")?;
+    let x = low_i32(read_arg(engine, ArgReg::R9, "DeferWindowPos")?, "x")?;
+    let y = low_i32(arg(engine, 4)?, "DeferWindowPos y")?;
+    let cx = low_i32(arg(engine, 5)?, "DeferWindowPos cx")?;
+    let cy = low_i32(arg(engine, 6)?, "DeferWindowPos cy")?;
+    let flags = low_u32(arg(engine, 7)?, "DeferWindowPos flags")?;
+    set_window_pos(
+        ctx,
+        window_handle,
+        insert_after,
+        (x, y, cx, cy),
+        flags,
+        batch,
+    )
+}
+
+/// Place a window, and answer `done` once the guest knows of it.
+fn set_window_pos(
+    ctx: &mut HandlerContext<'_>,
+    window_handle: u64,
+    insert_after: u64,
+    (x, y, cx, cy): (i32, i32, i32, i32),
+    flags: u32,
+    done: u64,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let outer_return = OuterReturn::Fixed(done);
     let known = window_handle == FAKE_WINDOW_HANDLE || find_window(state, window_handle).is_some();
     if !known {
         let caller = state.process.process_id;
         let rect = (x, y, cx, cy);
         let asked = super::pos::place_foreign_window(window_handle, caller, rect, flags);
-        return ctx.finish(u64::from(asked));
+        return ctx.finish(if asked { done } else { 0 });
     }
     if let Some(request) = place_window(
         state,
@@ -191,7 +226,7 @@ pub fn handle_set_window_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     )? {
         return Err(WinApiControlSignal::from(request).into());
     }
-    ctx.finish(1)
+    ctx.finish(done)
 }
 
 /// The `SetWindowPos` body, shared with `SetWindowPlacement`. The returned
@@ -240,6 +275,13 @@ pub(super) fn place_window(
         old_height
     };
 
+    tracing::debug!(
+        target: "wiegui",
+        hwnd = window_handle,
+        rect = ?(new_x, new_y, new_width, new_height),
+        flags = format!("{flags:#x}"),
+        "window placed"
+    );
     let geometry_changed =
         (new_x, new_y, new_width, new_height) != (old_x, old_y, old_width, old_height);
     let resized = (new_width, new_height) != (old_width, old_height);
@@ -317,6 +359,10 @@ pub(super) fn place_window(
         }
         // Bumps the TOP-LEVEL content revision of whichever window this is: a
         // child resolves to its ancestor, the surface that composites it.
+        if visible_changed && requested_visible == Some(true) {
+            // What is inside was not drawn while this window was hidden.
+            crate::user32::dialog::invalidate_subtree(state, window_handle.into());
+        }
         crate::present::PresentState::request_paint(state, window_handle);
     }
 
