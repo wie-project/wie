@@ -226,14 +226,21 @@ fn every_export_dispatches_without_falling_through() {
     }
 }
 
+/// A `D2D1_POINT_2F` as Windows passes it: both floats in one register.
+fn packed(x: f32, y: f32) -> u64 {
+    u64::from(y.to_bits()) << 32 | u64::from(x.to_bits())
+}
+
 #[test]
 fn make_rotate_matrix_rotates_about_its_center() {
     let mut fixture = Fixture::new();
-    fixture.write(&super::point_bytes(Point::new(10.0, 10.0)));
-    let centre = SCRATCH;
     let out = SCRATCH + 0x100;
     fixture
-        .call("d2d1makerotatematrix", &[0, centre, out], &[90.0])
+        .call(
+            "d2d1makerotatematrix",
+            &[0, packed(10.0, 10.0), out],
+            &[90.0],
+        )
         .expect("rotate matrix");
     let mut matrix = [0.0_f32; 6];
     let mut bytes = [0_u8; 24];
@@ -261,11 +268,13 @@ fn make_rotate_matrix_rotates_about_its_center() {
 #[test]
 fn make_skew_matrix_shears_about_its_center() {
     let mut fixture = Fixture::new();
-    fixture.write(&super::point_bytes(Point::new(10.0, 10.0)));
-    let centre = SCRATCH;
     let out = SCRATCH + 0x100;
     fixture
-        .call("d2d1makeskewmatrix", &[0, 0, centre, out], &[45.0, 0.0])
+        .call(
+            "d2d1makeskewmatrix",
+            &[0, 0, packed(10.0, 10.0), out],
+            &[45.0, 0.0],
+        )
         .expect("skew matrix");
     let mut bytes = [0_u8; 24];
     fixture
@@ -760,7 +769,7 @@ fn a_factory1_is_created_for_its_iid_and_a_device_comes_from_it() {
     let context_out = SCRATCH + 0x300;
     assert_eq!(
         fixture
-            .call_on(device, super::IFACE_DEVICE, 3, &[0, context_out], &[])
+            .call_on(device, super::IFACE_DEVICE, 4, &[0, context_out], &[])
             .expect("create device context"),
         0
     );
@@ -803,11 +812,11 @@ fn a_path_geometry_built_through_its_sink_measures_itself() {
     let path = u64::from_le_bytes(bytes);
     assert_eq!(fixture.state.d2d1().iface(path), Some(IFACE_PATH_GEOMETRY));
 
-    // Slot 19: Open, which hands back one of this module's sinks.
+    // Slot 17: Open, which hands back one of this module's sinks.
     let sink_out = SCRATCH + 0x300;
     assert_eq!(
         fixture
-            .call_on(path, IFACE_PATH_GEOMETRY, 19, &[sink_out], &[])
+            .call_on(path, IFACE_PATH_GEOMETRY, 17, &[sink_out], &[])
             .expect("open"),
         0
     );
@@ -816,19 +825,22 @@ fn a_path_geometry_built_through_its_sink_measures_itself() {
     assert_eq!(fixture.state.d2d1().iface(sink), Some(IFACE_GEOMETRY_SINK));
 
     // BeginFigure at (0,0), three AddLine calls, EndFigure(closed), Close.
-    fixture.write(&[0_u8; 8]);
-    let point = SCRATCH;
     assert_eq!(
         fixture
-            .call_on(sink, IFACE_GEOMETRY_SINK, 5, &[point, 1], &[])
+            .call_on(sink, IFACE_GEOMETRY_SINK, 5, &[packed(0.0, 0.0), 1], &[])
             .expect("begin figure"),
         0
     );
     for corner in [(10.0_f32, 0.0_f32), (10.0, 10.0), (0.0, 10.0)] {
-        fixture.write(&super::point_bytes(Point::new(corner.0, corner.1)));
         assert_eq!(
             fixture
-                .call_on(sink, IFACE_GEOMETRY_SINK, 10, &[point], &[])
+                .call_on(
+                    sink,
+                    IFACE_GEOMETRY_SINK,
+                    10,
+                    &[packed(corner.0, corner.1)],
+                    &[]
+                )
                 .expect("add line"),
             0
         );
@@ -849,17 +861,17 @@ fn a_path_geometry_built_through_its_sink_measures_itself() {
     // The committed path reports three segments and one figure.
     let count_out = SCRATCH + 0x400;
     fixture
-        .call_on(path, IFACE_PATH_GEOMETRY, 17, &[count_out], &[])
+        .call_on(path, IFACE_PATH_GEOMETRY, 19, &[count_out], &[])
         .expect("segment count");
     let mut word = [0_u8; 4];
     fixture.engine.mem_read(count_out, &mut word).expect("read");
     assert_eq!(u32::from_le_bytes(word), 4, "four closing lines");
 
-    // ComputeArea (slot 8) reports the square's 100 units.
+    // ComputeArea (slot 13) reports the square's 100 units.
     let area_out = SCRATCH + 0x500;
     assert_eq!(
         fixture
-            .call_on(path, IFACE_PATH_GEOMETRY, 8, &[0, 0, area_out], &[])
+            .call_on(path, IFACE_PATH_GEOMETRY, 13, &[0, 0, area_out], &[])
             .expect("compute area"),
         0
     );
@@ -869,13 +881,12 @@ fn a_path_geometry_built_through_its_sink_measures_itself() {
 
     // FillContainsPoint (slot 7) accepts the middle and rejects a corner outside.
     let contains_out = SCRATCH + 0x600;
-    fixture.write(&super::point_bytes(Point::new(5.0, 5.0)));
     fixture
         .call_on(
             path,
             IFACE_PATH_GEOMETRY,
             7,
-            &[SCRATCH, 0, 0, contains_out],
+            &[packed(5.0, 5.0), 0, 0, contains_out],
             &[0.25],
         )
         .expect("fill contains");
@@ -885,13 +896,12 @@ fn a_path_geometry_built_through_its_sink_measures_itself() {
         .mem_read(contains_out, &mut value)
         .expect("read");
     assert_eq!(u32::from_le_bytes(value), 1);
-    fixture.write(&super::point_bytes(Point::new(15.0, 5.0)));
     fixture
         .call_on(
             path,
             IFACE_PATH_GEOMETRY,
             7,
-            &[SCRATCH, 0, 0, contains_out],
+            &[packed(15.0, 5.0), 0, 0, contains_out],
             &[0.25],
         )
         .expect("fill contains");
@@ -965,7 +975,7 @@ fn a_rectangle_geometry_reports_the_rect_it_was_built_with() {
         .call_on(
             geometry,
             super::IFACE_RECTANGLE_GEOMETRY,
-            8,
+            13,
             &[0, 0, area_out],
             &[],
         )
@@ -1000,7 +1010,7 @@ fn a_rectangle_geometry_reports_the_rect_it_was_built_with() {
         .call_on(
             transformed,
             super::IFACE_TRANSFORMED_GEOMETRY,
-            8,
+            13,
             &[0, 0, area_out],
             &[],
         )
