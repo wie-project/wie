@@ -286,7 +286,7 @@ fn sid_text(sid: &[u8]) -> String {
 /// The text is `S-` revision `-` authority, then one `-` and one decimal per
 /// sub-authority. Windows prints the 48-bit authority in decimal while it fits
 /// in 32 bits and in hex otherwise, and callers do compare the string.
-pub(crate) fn handle_convert_sid_to_string_sid_w(
+pub(crate) fn handle_convert_sid_to_string_sid<const WIDE: bool>(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -300,11 +300,11 @@ pub(crate) fn handle_convert_sid_to_string_sid_w(
     };
 
     let text = sid_text(&sid);
-    let mut bytes = Vec::with_capacity(text.len().saturating_mul(2).saturating_add(2));
-    for unit in text.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    let units = text.encode_utf16().chain([0]);
+    let bytes: Vec<u8> = match WIDE {
+        true => units.flat_map(u16::to_le_bytes).collect(),
+        false => text.bytes().chain([0]).collect(),
+    };
     let block = store_block(engine, &ctx.heap, &bytes);
     if block == 0 {
         return fail_bool(engine, &mut *ctx.state, ERROR_NOT_ENOUGH_MEMORY);
@@ -371,6 +371,16 @@ fn well_known_sid(kind: u32) -> Option<Vec<u8>> {
         _ => return None,
     };
     Some(build_sid(&[0, 0, 0, 0, 0, authority], sub_authorities))
+}
+
+/// `BOOL IsWellKnownSid(PSID sid, WELL_KNOWN_SID_TYPE type)`.
+pub(crate) fn handle_is_well_known_sid(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let sid = arg(&mut *ctx.engine, 0)?;
+    let kind = u32::try_from(arg(&mut *ctx.engine, 1)? & 0xffff_ffff)?;
+    let sid = read_sid(&mut *ctx.engine, sid);
+    ctx.finish(u64::from(sid.is_some() && sid == well_known_sid(kind)))
 }
 
 /// `BOOL CreateWellKnownSid(WELL_KNOWN_SID_TYPE type, PSID domain, PSID sid,

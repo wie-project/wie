@@ -9,8 +9,10 @@ use crate::win64_args::arg;
 use crate::{HandlerContext, RegistryKey, WinApiHandlerResult, WinApiState};
 use anyhow::{Context, Result};
 
+mod compat;
 pub(crate) mod crypt;
 pub(crate) mod etw;
+pub(crate) use compat::EXPORTS as COMPAT_EXPORTS;
 mod lsa;
 pub(crate) mod security;
 pub mod services;
@@ -511,7 +513,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "gettokeninformation" => handle_get_token_information,
 
         "lookupaccountnamew" => lsa::handle_lookup_account_name_w,
-        "lookupaccountsidw" => handle_lookup_account_sid_w,
+        "lookupaccountsidw" => handle_lookup_account_sid::<true>,
 
         "lsaclose" => lsa::handle_close,
 
@@ -595,7 +597,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "equalsid" => security::handle_equal_sid,
 
-        "convertsidtostringsidw" => security::handle_convert_sid_to_string_sid_w,
+        "convertsidtostringsidw" => security::handle_convert_sid_to_string_sid::<true>,
 
         "convertstringsidtosidw" => security::handle_convert_string_sid_to_sid_w,
 
@@ -697,7 +699,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "regnotifychangekeyvalue" => handle_reg_notify_change_key_value,
 
-        _ => return None,
+        _ => return crate::soft_dispatch::find(compat::DISPATCH, name),
     };
     Some(handler)
 }
@@ -1202,7 +1204,9 @@ fn handle_privilege_check(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 }
 
 /// `BOOL LookupAccountSidW(LPCWSTR, PSID, LPWSTR, LPDWORD, LPWSTR, LPDWORD, PSID_NAME_USE)`.
-fn handle_lookup_account_sid_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+fn handle_lookup_account_sid<const WIDE: bool>(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
     const SID_TYPE_USER: u32 = 1;
     let engine = &mut *ctx.engine;
     let _system = engine.read_rcx()?;
@@ -1244,22 +1248,21 @@ fn handle_lookup_account_sid_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         return ctx.finish(0);
     }
 
-    let mut name_bytes = Vec::with_capacity(usize::try_from(name_needed).unwrap_or(5) * 2);
-    for u in &name_units {
-        name_bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    name_bytes.extend_from_slice(&0_u16.to_le_bytes());
+    // Both names are ASCII.
+    let text = |units: &[u16]| -> Vec<u8> {
+        let units = units.iter().chain(&[0]);
+        match WIDE {
+            true => units.flat_map(|unit| unit.to_le_bytes()).collect(),
+            false => units
+                .map(|unit| u8::try_from(*unit).unwrap_or(b'?'))
+                .collect(),
+        }
+    };
     if name_va != 0 {
-        engine.mem_write(name_va, &name_bytes)?;
+        engine.mem_write(name_va, &text(&name_units))?;
     }
-
-    let mut domain_bytes = Vec::with_capacity(usize::try_from(domain_needed).unwrap_or(4) * 2);
-    for u in &domain_units {
-        domain_bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    domain_bytes.extend_from_slice(&0_u16.to_le_bytes());
     if domain_va != 0 {
-        engine.mem_write(domain_va, &domain_bytes)?;
+        engine.mem_write(domain_va, &text(&domain_units))?;
     }
 
     write_guest_u32(
