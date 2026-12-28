@@ -146,7 +146,7 @@ pub(crate) fn resolve_loaded_module_handle(
 }
 /// Fake module handles for `BuiltinOnly` host DLLs loaded via `LoadLibrary`.
 ///
-/// All sit in `0x6100_0000..=0x6146_0000`, `0x1_0000` apart (below
+/// All sit in `0x6100_0000..=0x6147_0000`, `0x1_0000` apart (below
 /// `REAL_MODULE_HANDLE_BASE`, and below the resource region at `0x6400_0000`),
 /// so each one has room for a real PE image with an export directory — a handle
 /// is the base of a mapped image, and Windows images publish their exports.
@@ -260,6 +260,7 @@ const BUILTIN_FAKE_HANDLES: &[(&str, u64)] = &[
     ("vulkan-1.dll", 0x613B_0000),
     ("winevulkan.dll", 0x613B_0000),
     ("webview2loader.dll", 0x613D_0000),
+    ("directmanipulation.dll", 0x6147_0000),
     ("combase.dll", FAKE_COMBASE_MODULE),
 ];
 
@@ -1152,7 +1153,7 @@ pub(crate) fn resolve_or_load_dll(
                 }
             }
             crate::dll_lifecycle::record_dependencies(state, &result);
-            crate::dll_lifecycle::queue_attach(state, &result, mains);
+            crate::dll_lifecycle::queue_attach(engine, state, &result, mains);
             if let Some(module) = state.module_state.loaded_modules.get_mut(&result.name) {
                 module.ref_count = 1;
             }
@@ -1767,8 +1768,8 @@ pub fn handle_resolve_delay_loaded_api(
     crate::dll_lifecycle::finish_load_as(ctx, &mains, handle, address)
 }
 /// Shared body of `LoadLibraryExA` / `LoadLibraryExW` — real DLL loading.
-/// The file handle is ignored; of the flags, only those that suppress
-/// `DllMain` have an effect.
+/// The file handle is ignored; of the flags, only those that suppress `DllMain`
+/// or add the DLL's own folder to the search have an effect.
 fn load_library_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     crate::dll_lifecycle::acquire_loader_lock(ctx)?;
     let engine = &mut *ctx.engine;
@@ -1791,8 +1792,22 @@ fn load_library_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHan
     } else {
         read_ansi_string_from_cpu(engine, library_name_va, MAX_PATH)?
     };
+    // `LOAD_WITH_ALTERED_SEARCH_PATH` and `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`:
+    // what the DLL needs may be beside it.
+    // shortcut: searched last, not first; matters when the application's folder
+    // has another DLL of the same name.
+    const BESIDE_DLL_FLAGS: u64 = 0x0000_0008 | 0x0000_0100;
+    let beside = library_name
+        .rfind(['\\', '/'])
+        .filter(|_| flags & BESIDE_DLL_FLAGS != 0)
+        .and_then(|end| library_name.get(..end))
+        .map(|folder| crate::vfs::strip_extended_prefix(folder).to_owned());
+    let directories = &mut state.module_state.dll_directories;
+    let added = directories.len();
+    directories.push(beside);
     let mut mains = Vec::new();
     let return_value = resolve_or_load_dll(&library_name, engine, environment, state, &mut mains);
+    state.module_state.dll_directories.truncate(added);
     tracing::debug!(
         target: "wie_modules",
         library = %library_name,
@@ -2022,7 +2037,8 @@ pub(crate) fn string_resource(
     None
 }
 
-/// Shared body of `FindResourceA` / `FindResourceW`: resolve `(lpType, lpName)`
+/// Shared body of `FindResourceA` / `FindResourceW` / `FindResourceExW`, whose
+/// type comes before the name (`ex`) and a language after it: resolve `(lpType, lpName)`
 /// to a leaf of the module's own `.rsrc` tree and record where its bytes are.
 ///
 /// `hModule` is NULL for the process image or any loaded module base; the tree
@@ -2032,6 +2048,7 @@ fn find_resource(
     ctx: &mut HandlerContext<'_>,
     api: &str,
     wide: bool,
+    ex: bool,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -2040,12 +2057,21 @@ fn find_resource(
     let module_handle = engine
         .read_rcx()
         .with_context(|| format!("failed to read RCX for {api}"))?;
-    let name_value = engine
+    let mut name_value = engine
         .read_rdx()
         .with_context(|| format!("failed to read RDX for {api}"))?;
-    let type_value = engine
+    let mut type_value = engine
         .read_r8()
         .with_context(|| format!("failed to read R8 for {api}"))?;
+    let mut language = state.ui_language();
+    if ex {
+        std::mem::swap(&mut name_value, &mut type_value);
+        // A WORD. Zero is LANG_NEUTRAL: the caller's own language.
+        let asked = engine.read_r9()? & 0xFFFF;
+        if asked != 0 {
+            language = u32::try_from(asked).unwrap_or(language);
+        }
+    }
 
     let name_key = guest_resource_key(engine, name_value, wide, api)?;
     let type_key = guest_resource_key(engine, type_value, wide, api)?;
@@ -2060,7 +2086,7 @@ fn find_resource(
         image_base,
         type_key.to_resource_key(),
         name_key.to_resource_key(),
-        state.ui_language(),
+        language,
     ) {
         Ok(location) => location,
         Err(missing) => {
@@ -2080,11 +2106,15 @@ fn find_resource(
 }
 /// Handles `KERNEL32.dll!FindResourceA`.
 pub fn handle_find_resource_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    find_resource(ctx, "FindResourceA", false)
+    find_resource(ctx, "FindResourceA", false, false)
 }
 /// Handles `KERNEL32.dll!FindResourceW`.
 pub fn handle_find_resource_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    find_resource(ctx, "FindResourceW", true)
+    find_resource(ctx, "FindResourceW", true, false)
+}
+/// Handles `KERNEL32.dll!FindResourceExW`.
+pub fn handle_find_resource_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    find_resource(ctx, "FindResourceExW", true, true)
 }
 /// Handles `KERNEL32.dll!LoadResource`.
 pub fn handle_load_resource(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -3254,7 +3284,7 @@ pub fn handle_search_path_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     handle_search_path(ctx, false)
 }
 
-/// Handles `KERNEL32.dll!EnumResourceNamesW`.
+/// Handles `KERNEL32.dll!EnumResourceNames*` and `EnumResourceLanguages*`.
 ///
 /// WIE does not track the module's `.rsrc` name table, so no resources are
 /// enumerable: returns FALSE with `ERROR_RESOURCE_DATA_NOT_FOUND` without
@@ -4041,6 +4071,20 @@ mod tests {
             mapped.contains(&FAKE_NTDLL_MODULE),
             "ntdll.dll is the handle VSCodium walked"
         );
+    }
+
+    /// A handle taken twice hides the exports of the later module: Chromium
+    /// aborts when `combase.dll` has no `RoInitialize`.
+    #[test]
+    fn only_versions_and_aliases_of_a_module_share_a_handle() {
+        let mut owners: std::collections::HashMap<u64, &str> = std::collections::HashMap::new();
+        for (name, handle) in BUILTIN_FAKE_HANDLES {
+            let owner = *owners.entry(*handle).or_insert(name);
+            assert!(
+                name[..4] == owner[..4] || (owner, *name) == ("vulkan-1.dll", "winevulkan.dll"),
+                "{name} has the handle of {owner}"
+            );
+        }
     }
 
     /// Read an image, then resolve `wanted` from it exactly the way Chromium's

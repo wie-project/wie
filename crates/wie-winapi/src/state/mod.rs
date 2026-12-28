@@ -1761,10 +1761,12 @@ impl WinApiState {
             .timers
             .iter()
             .any(|timer| timer.next_fire <= now && timer_fires_here(timer.window_handle))
-            || window_state
-                .windows
-                .iter()
-                .any(|window| window.owner_tid == tid && window.visible && window.invalidated)
+            || window_state.windows.iter().any(|window| {
+                window.owner_tid == tid
+                    && window.visible
+                    && window.invalidated
+                    && !crate::gdi32::is_hidden_child(&window_state.windows, window.handle)
+            })
     }
 
     /// The earliest `SetTimer` deadline that can produce a message for `tid`
@@ -2016,6 +2018,7 @@ impl WinApiState {
                 lifecycle: Default::default(),
                 tls: crate::tls::TlsRegistry::new(init.tls_arena_base, init.tls_arena_size),
                 dll_directories: Vec::new(),
+                dll_directory: None,
             },
         })
     }
@@ -2099,6 +2102,7 @@ impl WinApiState {
                 lifecycle: Default::default(),
                 tls: Default::default(),
                 dll_directories: Vec::new(),
+                dll_directory: None,
             },
         }
     }
