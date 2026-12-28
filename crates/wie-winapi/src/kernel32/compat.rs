@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use super::file_io::finish_copy_file;
 use super::{ERROR_INVALID_PARAMETER, misc};
 use crate::guest_memory::{read_u64, write_u16, write_u32, write_u64};
-use crate::guest_string::{read_ansi_lossy, read_utf16_lossy};
+use crate::guest_string::{read_ansi_lossy, read_utf16_lossy, utf16_units_to_le};
 use crate::shlwapi::cch;
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
@@ -105,6 +105,52 @@ crate::soft_dispatch::soft_exports! {
     ("wow64getthreadcontext", not_implemented),
     ("writeconsoleinputw", not_implemented),
     ("writefileex", not_implemented),
+    ("createwaitabletimerexa", super::waitable_timer::handle_create_waitable_timer_ex_w),
+    ("getcomputernameexa", misc::handle_get_computer_name_ex_a),
+    ("getconsoledisplaymode", get_console_display_mode),
+    ("getenvironmentstrings", super::environment::handle_get_environment_strings_a),
+    ("getfirmwaretype", get_firmware_type),
+    ("getprocessidofthread", get_process_id_of_thread),
+    ("getsystemcpusetinformation", get_system_cpu_set_information),
+    ("getsystemfirmwaretable", not_implemented),
+    ("k32getmappedfilenamew", get_mapped_file_name_w),
+    ("k32queryworkingset", not_implemented),
+    ("querydosdevicew", query_dos_device_w),
+    ("queryinterrupttime", misc::handle_query_unbiased_interrupt_time),
+    ("queryinterrupttimeprecise", misc::handle_query_unbiased_interrupt_time),
+    ("werunregisterruntimeexceptionmodule", zero),
+    ("wine_get_dos_file_name", wine_get_dos_file_name),
+    ("isprocesscritical", is_process_critical),
+}
+
+/// `IsProcessCritical(process, BOOL *)`: Windows does not stop when this one ends.
+fn is_process_critical(ctx: &mut HandlerContext<'_>) -> Answer {
+    let out = arg(ctx.engine, 1)?;
+    if out == 0 {
+        return fail(ctx, ERROR_INVALID_PARAMETER);
+    }
+    write_u32(ctx.engine, out, 0)?;
+    ctx.finish(1)
+}
+
+/// Wine's `WCHAR *wine_get_dos_file_name(const char *)`, asked by its
+/// `shell32.dll`: the Windows path of a host file, in a block the caller frees.
+/// A file outside the guest's drives has none.
+fn wine_get_dos_file_name(ctx: &mut HandlerContext<'_>) -> Answer {
+    let path = arg(ctx.engine, 0)?;
+    let path = read_ansi_lossy(ctx.engine, path, 4096)?;
+    let Some(path) = crate::vfs::host_path_to_guest(ctx.state.volumes(), path.as_ref()) else {
+        return ctx.finish(0);
+    };
+    let units: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let size = u64::try_from(units.len())
+        .context("path length")?
+        .saturating_mul(2);
+    let block = super::allocate_fake_heap_block(ctx.engine, &ctx.heap, size);
+    if block != 0 {
+        ctx.engine.mem_write(block, &utf16_units_to_le(&units))?;
+    }
+    ctx.finish(block)
 }
 
 fn accept(ctx: &mut HandlerContext<'_>) -> Answer {
@@ -444,6 +490,143 @@ fn get_atom_name_a(ctx: &mut HandlerContext<'_>) -> Answer {
         .mem_write(out, &bytes)
         .context("failed to write the GlobalGetAtomNameA name")?;
     ctx.finish(length)
+}
+
+/// `GetConsoleDisplayMode(*flags)`: a window, never the whole screen.
+fn get_console_display_mode(ctx: &mut HandlerContext<'_>) -> Answer {
+    let flags = arg(ctx.engine, 0)?;
+    write_u32(ctx.engine, flags, 0)?;
+    ctx.finish(1)
+}
+
+/// `GetFirmwareType(*type)`: UEFI, as on every machine with Windows 11.
+fn get_firmware_type(ctx: &mut HandlerContext<'_>) -> Answer {
+    const FIRMWARE_TYPE_UEFI: u32 = 2;
+    let kind = arg(ctx.engine, 0)?;
+    write_u32(ctx.engine, kind, FIRMWARE_TYPE_UEFI)?;
+    ctx.finish(1)
+}
+
+/// `GetProcessIdOfThread(thread)`: this process, whose threads are the only ones
+/// a handle here names.
+fn get_process_id_of_thread(ctx: &mut HandlerContext<'_>) -> Answer {
+    let thread = arg(ctx.engine, 0)?;
+    let known = thread == u64::MAX - 1 || ctx.state.kernel.sync.thread_by_handle(thread).is_some();
+    if !known {
+        return fail(ctx, 6);
+    }
+    let pid = ctx.state.process.process_id;
+    ctx.finish(u64::from(pid))
+}
+
+/// `GetSystemCpuSetInformation(*information, length, *returned, process, flags)`:
+/// one `SYSTEM_CPU_SET_INFORMATION` per processor, all of one kind.
+fn get_system_cpu_set_information(ctx: &mut HandlerContext<'_>) -> Answer {
+    /// What Windows numbers its first CPU set.
+    const FIRST_ID: u32 = 0x100;
+    const SIZE: u32 = 32;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let information = arg(ctx.engine, 0)?;
+    let length = u32::try_from(arg(ctx.engine, 1)? & 0xFFFF_FFFF)?;
+    let returned = arg(ctx.engine, 2)?;
+    let count = misc::processor_count();
+    let needed = count * SIZE;
+    if returned != 0 {
+        write_u32(ctx.engine, returned, needed)?;
+    }
+    if information == 0 || length < needed {
+        return fail(ctx, ERROR_INSUFFICIENT_BUFFER);
+    }
+    for index in 0..count {
+        // Size @0, Type @4 (CpuSetInformation), Id @8, Group @12,
+        // LogicalProcessorIndex @14, CoreIndex @15, the rest zero.
+        let mut set = [0_u8; 32];
+        set[..4].copy_from_slice(&SIZE.to_le_bytes());
+        set[8..12].copy_from_slice(&(FIRST_ID + index).to_le_bytes());
+        set[14..16].fill(u8::try_from(index).unwrap_or(u8::MAX));
+        let at = information.wrapping_add(u64::from(index * SIZE));
+        ctx.engine.mem_write(at, &set)?;
+    }
+    ctx.finish(1)
+}
+
+/// The NT device a drive letter stands for.
+fn device_of_drive(letter: char) -> String {
+    let number = u32::from(letter.to_ascii_uppercase()) - u32::from('A') + 1;
+    format!(r"\Device\HarddiskVolume{number}")
+}
+
+/// Write `text` and its NULs to `buffer` of `room` characters: how many that is,
+/// or 0 and `ERROR_INSUFFICIENT_BUFFER`.
+fn write_counted(ctx: &mut HandlerContext<'_>, buffer: u64, room: u64, text: &str) -> Answer {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let count = u64::try_from(units.len())?;
+    if count > room & 0xFFFF_FFFF {
+        return fail(ctx, 122);
+    }
+    let bytes = crate::guest_string::utf16_units_to_le(&units);
+    ctx.engine.mem_write(buffer, &bytes)?;
+    ctx.finish(count)
+}
+
+/// `QueryDosDeviceW(name, target, characters)`: the drives, or what one is.
+fn query_dos_device_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    let (name, target, room) = (
+        arg(ctx.engine, 0)?,
+        arg(ctx.engine, 1)?,
+        arg(ctx.engine, 2)?,
+    );
+    let mask = crate::vfs::logical_drives_mask(&ctx.state.file_io.volumes);
+    let drives: String = ('A'..='Z')
+        .zip(0..)
+        .filter(|(_, bit)| mask & (1 << bit) != 0)
+        .map(|(letter, _)| letter)
+        .collect();
+    if name == 0 {
+        let list: String = drives
+            .chars()
+            .map(|letter| format!("{letter}:\0"))
+            .collect();
+        return write_counted(ctx, target, room, &format!("{list}\0"));
+    }
+    let name = read_utf16_lossy(ctx.engine, name, 260)?.to_ascii_uppercase();
+    match name.strip_suffix(':').and_then(|name| name.chars().next()) {
+        Some(letter) if name.len() == 2 && drives.contains(letter) => {
+            let device = device_of_drive(letter);
+            write_counted(ctx, target, room, &format!("{device}\0\0"))
+        }
+        _ => fail(ctx, ERROR_FILE_NOT_FOUND),
+    }
+}
+
+/// `K32GetMappedFileNameW(process, address, name, characters)`: the file of the
+/// module or view there, by its device. The count leaves out the NUL.
+fn get_mapped_file_name_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    const ERROR_UNEXP_NET_ERR: u32 = 59;
+    let (address, name, room) = (
+        arg(ctx.engine, 1)?,
+        arg(ctx.engine, 2)?,
+        arg(ctx.engine, 3)?,
+    );
+    let path = super::module::module_containing(ctx.state, ctx.environment, address)
+        .and_then(|(base, _)| super::module::module_image_path(ctx.state, ctx.environment, base))
+        .or_else(|| {
+            let view = super::file_io::coherence::view_containing(ctx.state, address)?;
+            let view = ctx.state.file_io.file_views.get(&view)?;
+            Some(view.path.to_string())
+        });
+    let Some((drive, rest)) = path.as_deref().and_then(|path| path.split_once(':')) else {
+        return fail(ctx, ERROR_UNEXP_NET_ERR);
+    };
+    let device = device_of_drive(drive.chars().next().unwrap_or('C'));
+    let answer = write_counted(ctx, name, room, &format!("{device}{rest}\0"))?;
+    let length = answer.return_value.saturating_sub(1);
+    ctx.engine.write_rax(length)?;
+    Ok(WinApiHandlerResult {
+        return_value: length,
+        ..answer
+    })
 }
 
 #[cfg(test)]
