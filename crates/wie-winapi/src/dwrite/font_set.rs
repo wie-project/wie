@@ -301,6 +301,35 @@ pub(super) fn dispatch_font_set_builder(
     }
 }
 
+/// `CreateFontFaceReference(file, index, simulations, …, ppReference)`, its
+/// out-pointer at `out_index`.
+///
+/// shortcut: a variable font's axis values are ignored, honour them when a guest
+/// needs an instance the file does not name.
+pub(super) fn factory_create_face_reference(
+    ctx: &mut HandlerContext<'_>,
+    out_index: usize,
+) -> Result<WinApiHandlerResult> {
+    let file = arg(&mut *ctx.engine, 1)?;
+    let index = read_u32_arg(ctx, 2)?;
+    match super::font_file::face_in_file(ctx, file, index) {
+        Ok(face) => finish_object(
+            ctx,
+            out_index,
+            HostComIface::DWriteFontFaceReference,
+            FACE_REFERENCE_SLOTS,
+            ObjectRecord::FaceReference(face),
+        ),
+        Err(code) => {
+            let out = arg(&mut *ctx.engine, out_index)?;
+            if out != 0 {
+                write_u64(&mut *ctx.engine, out, 0)?;
+            }
+            ctx.finish(code)
+        }
+    }
+}
+
 /// `IDWriteFontFaceReference`.
 pub(super) fn dispatch_face_reference(
     ctx: &mut HandlerContext<'_>,
@@ -339,13 +368,23 @@ pub(super) fn dispatch_face_reference(
         6 => ctx.finish(u64::from(face.index())),
         // 7: GetSimulations()
         7 => ctx.finish(0),
+        // 8: GetFontFile(ppFile)
+        8 => {
+            let out = arg(&mut *ctx.engine, 1)?;
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let object = super::font_file::file_of_face(ctx, &face)?;
+            write_u64(&mut *ctx.engine, out, object)?;
+            ctx.finish(if object == 0 { E_OUTOFMEMORY } else { S_OK })
+        }
         // 9, 10: GetLocalFileSize() / GetFileSize() — 0 is "unknown".
         9 | 10 => ctx.finish(0),
         // 12: GetLocality()
         12 => ctx.finish(u64::from(DWRITE_LOCALITY_LOCAL)),
         // 13..=16: Enqueue*DownloadRequest(...) — everything is here already.
         13..=16 => ctx.finish(S_OK),
-        // 8: GetFontFile(ppFile); 11: GetFileTime(time)
+        // 11: GetFileTime(time)
         _ => ctx.finish(E_NOTIMPL),
     }
 }
