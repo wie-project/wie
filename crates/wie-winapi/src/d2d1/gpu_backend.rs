@@ -20,10 +20,10 @@
 //!
 //! One vertex function transforms device pixels to clip space and one fragment
 //! function switches on a mode uniform, so a frame stays at a single pipeline.
-//! The target's texels are uploaded once per flush, drawn into, and read back —
-//! `Bgra8Unorm` throughout, so a readback word is the same premultiplied
-//! `0xAARRGGBB` word the CPU rasterizer writes and `crate::present` masks down
-//! to `0RGB`.
+//! A flush draws into a cleared multisampled texture, resolves it, reads it back
+//! and lays it over the target's pixels — `Bgra8Unorm` throughout, so a readback
+//! word is the same premultiplied `0xAARRGGBB` word the CPU rasterizer writes
+//! and `crate::present` masks down to `0RGB`.
 
 use std::sync::Arc;
 
@@ -250,54 +250,66 @@ pub(crate) fn rasterize(buffer: &mut [u32], width: u32, height: u32, ops: &[Draw
         if right <= left || bottom <= top {
             continue;
         }
-        for y in top.max(0)..bottom.min(height_i) {
-            for x in left.max(0)..right.min(width_i) {
-                let coverage = pixel_coverage(&op.triangles, x, y);
-                if coverage <= 0.0 {
-                    continue;
-                }
-                let alpha = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
-                if alpha == 0 {
-                    continue;
-                }
-                let source = modulate(op.paint.argb_at(x, y), alpha);
-                let index = (y as usize)
-                    .saturating_mul(width as usize)
-                    .saturating_add(x as usize);
-                if let Some(slot) = buffer.get_mut(index) {
-                    *slot = over(source, *slot);
-                }
+        let (left, top) = (left.max(0), top.max(0));
+        let (right, bottom) = (right.min(width_i), bottom.min(height_i));
+        let samples = covered_samples(&op.triangles, (left, top, right, bottom));
+        let pixels = (top..bottom).flat_map(|y| (left..right).map(move |x| (x, y)));
+        for (covered, (x, y)) in samples.into_iter().zip(pixels) {
+            if covered == 0 {
+                continue;
+            }
+            let coverage = covered.count_ones() as f32 / (SUBSAMPLES * SUBSAMPLES) as f32;
+            let alpha = (coverage * 255.0).round() as u8;
+            let source = modulate(op.paint.argb_at(x, y), alpha);
+            let index = (y as usize)
+                .saturating_mul(width as usize)
+                .saturating_add(x as usize);
+            if let Some(slot) = buffer.get_mut(index) {
+                *slot = over(source, *slot);
             }
         }
     }
 }
 
-/// The covered fraction of pixel `(x, y)` by the union of `triangles`.
+/// For each pixel of `(left, top, right, bottom)`, row by row, one bit per
+/// sample that the union of `triangles` covers.
 ///
 /// Each sample counts once however many triangles cover it — adjacent triangles
 /// sharing an edge must not double-count, or a filled path would darken along
-/// its own seams.
-fn pixel_coverage(triangles: &[[Point; 3]], x: i32, y: i32) -> f32 {
-    if triangles.is_empty() {
-        return 0.0;
-    }
+/// its own seams. Every triangle is looked for inside its own box only: a line
+/// of text is one draw of thousands of small triangles.
+fn covered_samples(
+    triangles: &[[Point; 3]],
+    (left, top, right, bottom): (i32, i32, i32, i32),
+) -> Vec<u16> {
+    let extent = |from: i32, to: i32| usize::try_from(to.saturating_sub(from)).unwrap_or(0);
+    let row_length = extent(left, right);
+    let mut samples = vec![0_u16; row_length.saturating_mul(extent(top, bottom))];
     let step = 1.0 / SUBSAMPLES as f32;
-    let mut covered = 0_u32;
-    for row in 0..SUBSAMPLES {
-        for column in 0..SUBSAMPLES {
-            let sample = Point::new(
-                x as f32 + (column as f32 + 0.5) * step,
-                y as f32 + (row as f32 + 0.5) * step,
-            );
-            if triangles
-                .iter()
-                .any(|triangle| point_in_triangle(sample, triangle))
-            {
-                covered += 1;
+    for triangle in triangles {
+        let [a, b, c] = triangle;
+        let (low_x, high_x) = (a.x.min(b.x).min(c.x), a.x.max(b.x).max(c.x));
+        let (low_y, high_y) = (a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y));
+        for y in top.max(low_y.floor() as i32)..bottom.min(high_y.ceil() as i32) {
+            for x in left.max(low_x.floor() as i32)..right.min(high_x.ceil() as i32) {
+                let index = extent(top, y) * row_length + extent(left, x);
+                let Some(covered) = samples.get_mut(index) else {
+                    continue;
+                };
+                for sample in 0..SUBSAMPLES * SUBSAMPLES {
+                    let (row, column) = (sample / SUBSAMPLES, sample % SUBSAMPLES);
+                    let point = Point::new(
+                        x as f32 + (column as f32 + 0.5) * step,
+                        y as f32 + (row as f32 + 0.5) * step,
+                    );
+                    if point_in_triangle(point, triangle) {
+                        *covered |= 1 << sample;
+                    }
+                }
             }
         }
     }
-    covered as f32 / (SUBSAMPLES * SUBSAMPLES) as f32
+    samples
 }
 
 /// Whether `point` is inside `triangle`, either winding.
@@ -353,7 +365,7 @@ struct D2DVertex {
 
 struct D2DOut {
     float4 position [[position]];
-    float2 device;
+    float2 pixel;
 };
 
 struct D2DParams {
@@ -368,7 +380,7 @@ struct D2DParams {
 vertex D2DOut d2d_vertex(D2DVertex in [[stage_in]],
                          constant D2DParams &u [[buffer(1)]]) {
     D2DOut out;
-    out.device = in.position;
+    out.pixel = in.position;
     float2 clip = float2(in.position.x * u.to_clip.x - 1.0,
                          1.0 - in.position.y * u.to_clip.y);
     out.position = float4(clip, 0.0, 1.0);
@@ -385,16 +397,16 @@ fragment float4 d2d_fragment(D2DOut in [[stage_in]],
     if (u.mode == 1) {
         float2 direction = u.p1.xy - u.p0.xy;
         float length2 = dot(direction, direction);
-        float t = length2 > 1e-6 ? dot(in.device - u.p0.xy, direction) / length2 : 0.0;
+        float t = length2 > 1e-6 ? dot(in.pixel - u.p0.xy, direction) / length2 : 0.0;
         return source.sample(source_sampler, float2(clamp(t, 0.0, 1.0), 0.5));
     }
     if (u.mode == 2) {
-        float2 delta = (in.device - u.p0.xy) / max(u.p1.xy, float2(1e-6));
+        float2 delta = (in.pixel - u.p0.xy) / max(u.p1.xy, float2(1e-6));
         return source.sample(source_sampler, float2(clamp(length(delta), 0.0, 1.0), 0.5));
     }
     if (u.mode == 3) {
         float2 size = max(u.p1.xy, float2(1.0));
-        float2 uv = (in.device - u.p0.xy) / size;
+        float2 uv = (in.pixel - u.p0.xy) / size;
         if (u.extend == 1) {
             uv = fract(uv);
         } else if (u.extend == 2) {
@@ -408,7 +420,7 @@ fragment float4 d2d_fragment(D2DOut in [[stage_in]],
     }
     // Glyph mask: one coverage channel multiplied into the colour, both already
     // premultiplied.
-    float2 uv = (in.device - u.p0.xy) / max(u.p1.xy, float2(1.0));
+    float2 uv = (in.pixel - u.p0.xy) / max(u.p1.xy, float2(1.0));
     float coverage = source.sample(source_sampler, uv).r;
     return float4(u.color.rgb * coverage, u.color.a * coverage);
 }
@@ -460,6 +472,7 @@ pub(crate) use metal::MetalSurface;
 mod metal {
     use std::sync::Arc;
 
+    use safe_metal::buffer::Buffer;
     use safe_metal::device::Device;
     use safe_metal::library::Library;
     use safe_metal::pipeline::{
@@ -468,13 +481,15 @@ mod metal {
     };
     use safe_metal::render::{
         ColorAttachment as PassColorAttachment, ColorLoad, PrimitiveType, RenderEncoder,
-        RenderPassDescriptor, begin,
+        RenderPassDescriptor, StoreAction, begin,
     };
     use safe_metal::sampler::{AddressMode, Filter, MipFilter, SamplerDescriptor, SamplerState};
-    use safe_metal::texture::{PixelFormat, StorageMode, Texture, TextureDescriptor, TextureUsage};
+    use safe_metal::texture::{
+        PixelFormat, StorageMode, Texture, TextureDescriptor, TextureType, TextureUsage,
+    };
 
     use super::{
-        DrawOp, Paint, SHADER_SOURCE, STOP_TABLE_LEN, source_over_blend, stop_table_bytes,
+        DrawOp, Paint, SHADER_SOURCE, STOP_TABLE_LEN, over, source_over_blend, stop_table_bytes,
     };
     use crate::gpu::GpuDevice;
 
@@ -519,11 +534,17 @@ mod metal {
         [channel(16), channel(8), channel(0), channel(24)]
     }
 
+    /// How many samples a pixel has on the GPU; every Metal device has 4.
+    const GPU_SAMPLES: u32 = 4;
+
     /// A render target's GPU side: one `Bgra8Unorm` texture, the pipeline that
     /// draws into it, and the 1×1 white texture a solid paint binds.
     pub(crate) struct MetalSurface {
         device: Arc<GpuDevice>,
         texture: Texture,
+        /// What the draws land in: it resolves into `texture`, which is where
+        /// Direct2D's antialiased edges come from.
+        samples: Texture,
         pipeline: RenderPipelineState,
         sampler: SamplerState,
         white: Texture,
@@ -553,6 +574,12 @@ mod metal {
                 .with_storage_mode(StorageMode::Shared)
                 .with_usage(TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ);
             let texture = Texture::new(raw, &descriptor).ok()?;
+            let samples = TextureDescriptor::new(width, height, PixelFormat::Bgra8Unorm)
+                .with_texture_type(TextureType::D2Multisample)
+                .with_sample_count(GPU_SAMPLES)
+                .with_storage_mode(StorageMode::Memoryless)
+                .with_usage(TextureUsage::RENDER_TARGET);
+            let samples = Texture::new(raw, &samples).ok()?;
             let white = make_texture(raw, 1, 1, PixelFormat::Bgra8Unorm, &[0xFF; 4]).ok()?;
             let library = Library::from_source(
                 raw,
@@ -569,6 +596,7 @@ mod metal {
                 .with_fragment_function(fragment)
                 .with_vertex_descriptor(vertex_descriptor)
                 .with_primitive_topology(PrimitiveTopology::Triangle)
+                .with_sample_count(GPU_SAMPLES)
                 .with_color_attachment(
                     0,
                     ColorAttachment::new(PixelFormat::Bgra8Unorm)
@@ -584,6 +612,7 @@ mod metal {
             Some(Self {
                 device,
                 texture,
+                samples,
                 pipeline,
                 sampler,
                 white,
@@ -592,16 +621,14 @@ mod metal {
             })
         }
 
-        /// Draw `ops` into the surface, uploading `base` first and reading the
-        /// result back into it.
+        /// Draw `ops` over `base`.
         ///
         /// # Errors
         ///
-        /// A texture upload/readback, an encoder or a commit failed. The caller
+        /// A texture readback, an encoder or a commit failed. The caller
         /// falls the target back to the CPU rasterizer, which is why the error is
         /// a plain string and not a new error type.
         pub(crate) fn render(&self, base: &mut [u32], ops: &[DrawOp]) -> Result<(), String> {
-            self.upload(base)?;
             let command_buffer = self
                 .device
                 .queue()
@@ -609,7 +636,17 @@ mod metal {
                 .map_err(|error| format!("command buffer: {error}"))?;
             {
                 let mut pass = RenderPassDescriptor::new();
-                pass.push_color(PassColorAttachment::new(&self.texture).with_load(ColorLoad::Load))
+                let transparent = ColorLoad::Clear {
+                    red: 0.0,
+                    green: 0.0,
+                    blue: 0.0,
+                    alpha: 0.0,
+                };
+                let color = PassColorAttachment::new(&self.samples)
+                    .with_load(transparent)
+                    .with_resolve_texture(&self.texture)
+                    .with_store(StoreAction::MultisampleResolve);
+                pass.push_color(color)
                     .map_err(|error| format!("colour attachment: {error}"))?;
                 let mut encoder = begin(&command_buffer, &pass)
                     .map_err(|error| format!("render pass: {error}"))?;
@@ -632,19 +669,7 @@ mod metal {
             self.read_back(base)
         }
 
-        /// Upload `pixels` as this surface's contents.
-        fn upload(&self, pixels: &[u32]) -> Result<(), String> {
-            let mut bytes = Vec::with_capacity(pixels.len() * 4);
-            for pixel in pixels {
-                // `0xAARRGGBB` little-endian is `B,G,R,A` — exactly `Bgra8Unorm`.
-                bytes.extend_from_slice(&pixel.to_le_bytes());
-            }
-            self.texture
-                .replace_region(0, 0, 0, self.width, self.height, &bytes, self.width * 4)
-                .map_err(|error| format!("texture upload: {error}"))
-        }
-
-        /// Read the surface back into `pixels`.
+        /// Read the surface back and lay it over `pixels`.
         fn read_back(&self, pixels: &mut [u32]) -> Result<(), String> {
             let mut bytes = vec![0_u8; pixels.len() * 4];
             self.texture
@@ -655,7 +680,7 @@ mod metal {
                 if let Some(slice) = bytes.get(start..start + 4) {
                     let mut word = [0_u8; 4];
                     word.copy_from_slice(slice);
-                    *pixel = u32::from_le_bytes(word);
+                    *pixel = over(u32::from_le_bytes(word), *pixel);
                 }
             }
             Ok(())
@@ -729,9 +754,20 @@ mod metal {
                     u32::try_from(bottom.saturating_sub(top.max(0))).unwrap_or(0),
                 )
                 .map_err(|error| format!("scissor: {error}"))?;
+            // Not inline bytes: Metal limits those to 4 KB, about 170 vertices.
+            // The command buffer keeps the buffer alive.
+            let buffer = Buffer::new(
+                self.device.device(),
+                vertices.len() as u64,
+                safe_metal::buffer::StorageMode::Shared,
+            )
+            .map_err(|error| format!("vertex buffer: {error}"))?;
+            buffer
+                .write_bytes(0, &vertices)
+                .map_err(|error| format!("vertex data: {error}"))?;
             encoder
-                .set_vertex_bytes(0, &vertices)
-                .map_err(|error| format!("vertex bytes: {error}"))?;
+                .set_vertex_buffer(0, &buffer, 0)
+                .map_err(|error| format!("vertex buffer: {error}"))?;
             encoder
                 .set_vertex_bytes(1, &uniform)
                 .map_err(|error| format!("vertex uniforms: {error}"))?;

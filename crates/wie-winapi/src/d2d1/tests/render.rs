@@ -7,7 +7,7 @@
 use super::*;
 
 use crate::d2d1::brush::BrushRecord;
-use crate::d2d1::gpu_backend::{DrawOp, Paint, rasterize};
+use crate::d2d1::gpu_backend::{DrawOp, GpuTarget, Paint, rasterize};
 use crate::d2d1::{
     D2DERR_UNSUPPORTED_PIXEL_FORMAT, E_NOTIMPL, IFACE_DXGI_SURFACE_RENDER_TARGET,
     IFACE_RENDER_TARGET, color_bytes, utf16_bytes,
@@ -999,4 +999,28 @@ fn create_dxgi_surface_render_target_refuses_a_pointer_that_is_not_a_surface() {
     let (status, target) = create_surface_target(&mut fixture, 0x7000);
     assert_eq!(status, crate::d2d1::E_INVALIDARG);
     assert_eq!(target, 0);
+}
+
+/// The shader once failed to compile, and every draw fell back to the CPU
+/// without a word.
+#[test]
+fn a_mac_with_a_gpu_draws_on_it() {
+    if crate::gpu::shared_gpu().is_none() {
+        return;
+    }
+    let gpu = GpuTarget::new(4, 4).expect("the shaders compile");
+    let corner = |x: f32, y: f32| Point::new(x, y);
+    let op = DrawOp {
+        // More vertices than Metal takes as inline bytes.
+        triangles: [
+            [corner(0.0, 0.0), corner(4.0, 0.0), corner(4.0, 2.0)],
+            [corner(0.0, 0.0), corner(4.0, 2.0), corner(0.0, 2.0)],
+        ]
+        .repeat(100),
+        paint: Paint::Solid(0xFF12_3456),
+        clip: None,
+    };
+    let mut pixels = vec![0_u32; 16];
+    gpu.render(&mut pixels, &[op]).expect("render");
+    assert_eq!(pixels, [[0xFF12_3456; 8], [0; 8]].concat());
 }
