@@ -42,6 +42,8 @@
 mod custom_font;
 mod fallback;
 mod font_file;
+mod font_set;
+mod text_draw;
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -100,6 +102,11 @@ const IID_IDWRITE_TEXT_FORMAT: [u8; 16] = [
     0x18, 0x68, 0x90, 0x9C, 0xD7, 0x31, 0xD3, 0x4F, 0xA1, 0x51, 0x7C, 0x5E, 0x22, 0x5D, 0xB5, 0x5A,
 ];
 
+/// `IID_IDWriteTextFormat1` = `{5F174B49-0D8B-4CFB-8BCA-F1CCE9D06C67}`.
+const IID_IDWRITE_TEXT_FORMAT1: [u8; 16] = [
+    0x49, 0x4B, 0x17, 0x5F, 0x8B, 0x0D, 0xFB, 0x4C, 0x8B, 0xCA, 0xF1, 0xCC, 0xE9, 0xD0, 0x6C, 0x67,
+];
+
 /// `IID_IDWriteTextLayout` = `{53737037-6D14-410B-9BFE-0B182BB70961}`.
 const IID_IDWRITE_TEXT_LAYOUT: [u8; 16] = [
     0x37, 0x70, 0x73, 0x53, 0x14, 0x6D, 0x0B, 0x41, 0x9B, 0xFE, 0x0B, 0x18, 0x2B, 0xB7, 0x09, 0x61,
@@ -113,6 +120,21 @@ const IID_IDWRITE_TYPOGRAPHY: [u8; 16] = [
 /// `IID_IDWriteRenderingParams` = `{2F0DA53A-2ADD-47CD-82EE-D9EC34688E75}`.
 const IID_IDWRITE_RENDERING_PARAMS: [u8; 16] = [
     0x3A, 0xA5, 0x0D, 0x2F, 0xDD, 0x2A, 0xCD, 0x47, 0x82, 0xEE, 0xD9, 0xEC, 0x34, 0x68, 0x8E, 0x75,
+];
+
+/// `IID_IDWriteRenderingParams1` = `{94413CF4-A6FC-4248-8B50-6674348FCAD3}`.
+const IID_IDWRITE_RENDERING_PARAMS1: [u8; 16] = [
+    0xF4, 0x3C, 0x41, 0x94, 0xFC, 0xA6, 0x48, 0x42, 0x8B, 0x50, 0x66, 0x74, 0x34, 0x8F, 0xCA, 0xD3,
+];
+
+/// `IID_IDWriteRenderingParams2` = `{F9D711C3-9777-40AE-87E8-3E5AF9BF0948}`.
+const IID_IDWRITE_RENDERING_PARAMS2: [u8; 16] = [
+    0xC3, 0x11, 0xD7, 0xF9, 0x77, 0x97, 0xAE, 0x40, 0x87, 0xE8, 0x3E, 0x5A, 0xF9, 0xBF, 0x09, 0x48,
+];
+
+/// `IID_IDWriteRenderingParams3` = `{B7924BAA-391B-412A-8C5C-E44CC2D867DC}`.
+const IID_IDWRITE_RENDERING_PARAMS3: [u8; 16] = [
+    0xAA, 0x4B, 0x92, 0xB7, 0x1B, 0x39, 0x2A, 0x41, 0x8C, 0x5C, 0xE4, 0x4C, 0xC2, 0xD8, 0x67, 0xDC,
 ];
 
 /// `IID_IDWriteGlyphRunAnalysis` = `{7D97DBF7-E085-42D4-81E3-6A883BDED118}`.
@@ -255,10 +277,13 @@ const FONT_SLOTS: usize = 24;
 const FONT_FACE_SLOTS: usize = 58;
 /// `IDWriteGdiInterop`.
 const GDI_INTEROP_SLOTS: usize = 8;
-const TEXT_FORMAT_SLOTS: usize = 45;
-const TEXT_LAYOUT_SLOTS: usize = 84;
+/// `IDWriteTextFormat` up to `IDWriteTextFormat1`: 28 + 8 slots.
+const TEXT_FORMAT_SLOTS: usize = 36;
+/// `IDWriteTextLayout`: the 28 slots of `IDWriteTextFormat` + 39.
+const TEXT_LAYOUT_SLOTS: usize = 67;
 const TYPOGRAPHY_SLOTS: usize = 6;
-const RENDERING_PARAMS_SLOTS: usize = 8;
+/// `IDWriteRenderingParams` up to `IDWriteRenderingParams3`: 8 + 1 + 1 + 1 slots.
+const RENDERING_PARAMS_SLOTS: usize = 11;
 const GLYPH_RUN_ANALYSIS_SLOTS: usize = 5;
 const LOCALIZED_STRINGS_SLOTS: usize = 9;
 /// `IDWriteNumberSubstitution` is `IUnknown` alone.
@@ -289,6 +314,13 @@ const PIXEL_GEOMETRY_FLAT: u32 = 0;
 const RENDERING_MODE_DEFAULT: u32 = 0;
 /// `DWRITE_RENDERING_MODE_ALIASED`.
 const RENDERING_MODE_ALIASED: u32 = 1;
+const RENDERING_MODE_GDI_CLASSIC: u32 = 2;
+const RENDERING_MODE_GDI_NATURAL: u32 = 3;
+const RENDERING_MODE_NATURAL_SYMMETRIC: u32 = 5;
+/// `DWRITE_GRID_FIT_MODE_DISABLED`: the rasterizer runs no hinting.
+const GRID_FIT_MODE_DISABLED: u32 = 1;
+const MEASURING_MODE_GDI_CLASSIC: u32 = 1;
+const MEASURING_MODE_GDI_NATURAL: u32 = 2;
 /// `DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE`.
 const TEXT_ANTIALIAS_MODE_CLEARTYPE: u32 = 0;
 /// `DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE`.
@@ -321,8 +353,8 @@ const LOGFONTW_ITALIC: usize = 20;
 const LOGFONTW_CHARSET: usize = 23;
 /// `LOGFONTW::lfFaceName` offset.
 const LOGFONTW_FACENAME: usize = 28;
-/// `DWRITE_LOCALITY_REMOTE`'s opposite: a face WIE has loaded is local.
-const DWRITE_LOCALITY_LOCAL: u32 = 0;
+/// `DWRITE_LOCALITY_LOCAL`: a face WIE has loaded is local (0 is `REMOTE`).
+const DWRITE_LOCALITY_LOCAL: u32 = 2;
 
 /// Default `FLOAT` advances are reported in when no system font resolves at
 /// all: 0.5 em per character is the average advance of a humanist sans face.
@@ -336,6 +368,7 @@ const FALLBACK_DESCENT_RATIO: f32 = 0.2;
 /// `CreateRenderingParams` / `CreateMonitorRenderingParams`.
 const DEFAULT_GAMMA: f32 = 1.8;
 const DEFAULT_ENHANCED_CONTRAST: f32 = 0.5;
+const DEFAULT_GRAYSCALE_ENHANCED_CONTRAST: f32 = 1.0;
 const DEFAULT_CLEAR_TYPE_LEVEL: f32 = 1.0;
 
 /// The family DirectWrite's own default text format names, and the synthetic
@@ -365,7 +398,7 @@ fn font_db() -> &'static fontdb::Database {
 }
 
 /// The axis values one face reports, in DirectWrite's numbering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FaceAxes {
     weight: u32,
     style: u32,
@@ -383,6 +416,15 @@ impl Default for FaceAxes {
 }
 
 impl FaceAxes {
+    /// Sorts faces by how close they are to `wanted`.
+    fn distance(self, wanted: Self) -> (bool, u32, u32) {
+        (
+            self.style != wanted.style,
+            self.stretch.abs_diff(wanted.stretch),
+            self.weight.abs_diff(wanted.weight),
+        )
+    }
+
     /// The DirectWrite axes `info` reports.
     fn of(info: &fontdb::FaceInfo) -> Self {
         Self {
@@ -1061,8 +1103,6 @@ struct LaidOut {
     width_including_trailing: f32,
     line_height: f32,
     ascent: f32,
-    /// Positive magnitude below the baseline.
-    descent: f32,
 }
 
 impl LaidOut {
@@ -1082,22 +1122,85 @@ impl LaidOut {
     }
 }
 
-/// Measure `units` in `format`, wrapping at `max_width`.
-fn measure(units: &[u16], format: &TextFormatRecord, max_width: f32) -> LaidOut {
-    let font = font_for(&format.family, format.axes());
-    let scale = match &font {
-        Some(font) => font_scale(font, format.font_size),
-        None => FontScale::fallback(format.font_size),
-    };
-    let font_size = format.font_size;
+/// The font one stretch of a layout is set in.
+struct StyleFont {
+    /// One past the stretch's last UTF-16 unit.
+    end: usize,
+    font: Option<FontArc>,
+    scale: FontScale,
+    font_size: f32,
+}
+
+impl StyleFont {
+    fn new(end: usize, format: &TextFormatRecord) -> Self {
+        let font = format.face().font();
+        let scale = match &font {
+            Some(font) => font_scale(font, format.font_size),
+            None => FontScale::fallback(format.font_size),
+        };
+        Self {
+            end,
+            font,
+            scale,
+            font_size: format.font_size,
+        }
+    }
+
+    fn advance(&self, ch: char) -> f32 {
+        match &self.font {
+            Some(font) => font.h_advance_unscaled(font.glyph_id(ch)) * self.scale.per_unit,
+            None => self.font_size * FALLBACK_ADVANCE_RATIO,
+        }
+    }
+}
+
+/// The fonts of a layout, in text order; never empty.
+fn style_fonts(format: &TextFormatRecord, spans: &[StyleSpan]) -> Vec<StyleFont> {
+    if spans.is_empty() {
+        return vec![StyleFont::new(usize::MAX, format)];
+    }
+    spans
+        .iter()
+        .map(|span| StyleFont::new(span.end, &span.format))
+        .collect()
+}
+
+/// Measure `units` in `format` and its per-range `spans`, wrapping at
+/// `max_width`.
+///
+/// shortcut: a character its font lacks is measured as that font's `.notdef`
+/// although `Draw` substitutes another font; share `text_draw`'s itemization if
+/// a guest's caret drifts in mixed-script text.
+fn measure(
+    units: &[u16],
+    format: &TextFormatRecord,
+    spans: &[StyleSpan],
+    max_width: f32,
+) -> LaidOut {
+    let fonts = style_fonts(format, spans);
     let wrap = matches!(
         format.word_wrapping,
         WORD_WRAPPING_WRAP | WORD_WRAPPING_EMERGENCY_BREAK
     );
-    let lines = lay_out(units, max_width, wrap, |ch| match &font {
-        Some(font) => font.h_advance_unscaled(font.glyph_id(ch)) * scale.per_unit,
-        None => font_size * FALLBACK_ADVANCE_RATIO,
+    let mut unit = 0usize;
+    // `lay_out` asks for every character once, in order.
+    let lines = lay_out(units, max_width, wrap, |ch| {
+        let font = fonts.iter().find(|font| unit < font.end);
+        unit = unit.saturating_add(ch.len_utf16());
+        font.map_or(0.0, |font| font.advance(ch))
     });
+    let tallest = |pick: fn(&FontScale) -> f32| {
+        fonts
+            .iter()
+            .map(|font| pick(&font.scale))
+            .fold(0.0_f32, f32::max)
+    };
+    let scale = FontScale {
+        per_unit: 0.0,
+        ascent: tallest(|scale| scale.ascent),
+        descent: tallest(|scale| scale.descent),
+        line_gap: tallest(|scale| scale.line_gap),
+    };
     let natural_height = scale.ascent + scale.descent + scale.line_gap;
     let line_height = match format.line_spacing_method {
         LINE_SPACING_UNIFORM if format.line_spacing > 0.0 => format.line_spacing,
@@ -1117,7 +1220,6 @@ fn measure(units: &[u16], format: &TextFormatRecord, max_width: f32) -> LaidOut 
             .fold(0.0_f32, f32::max),
         line_height,
         ascent,
-        descent: (line_height - ascent).max(0.0),
         lines,
     }
 }
@@ -1133,10 +1235,21 @@ struct CollectionRecord {
     families: Option<Vec<String>>,
     /// The faces of a custom collection; empty for the system one, whose faces
     /// the font database enumerates.
-    custom: Vec<FontFaceRecord>,
+    custom: Arc<[FontFaceRecord]>,
 }
 
 impl CollectionRecord {
+    /// A collection of exactly `faces`.
+    fn of(faces: Vec<FontFaceRecord>) -> Self {
+        let mut families: Vec<String> = faces.iter().map(|face| face.family.clone()).collect();
+        families.sort();
+        families.dedup();
+        Self {
+            families: Some(families),
+            custom: faces.into(),
+        }
+    }
+
     /// The family names, sorted.
     fn families(&self) -> &[String] {
         self.families
@@ -1260,6 +1373,23 @@ impl FontFaceRecord {
         }
     }
 
+    /// `DWRITE_FONT_METRICS1` (48 bytes): the base metrics, the box that holds
+    /// every glyph, then the sub/superscript boxes and the typographic flag,
+    /// which WIE leaves at zero. A program that culls text against the glyph
+    /// box (gpui) draws nothing on the edge of a clip when the box is empty.
+    fn metrics1_bytes(&self) -> Option<Vec<u8>> {
+        let mut bytes = font_metrics_for(&self.font()?).to_bytes();
+        let head = self.table(b"head")?;
+        // `head` holds xMin, yMin, xMax, yMax from offset 36, big-endian; the
+        // structure wants left, top, right, bottom.
+        for at in [36, 42, 40, 38] {
+            let field: [u8; 2] = head.get(at..at + 2)?.try_into().ok()?;
+            bytes.extend_from_slice(&i16::from_be_bytes(field).to_le_bytes());
+        }
+        bytes.resize(48, 0);
+        Some(bytes)
+    }
+
     fn table(&self, tag: &[u8; 4]) -> Option<Vec<u8>> {
         match &self.custom {
             Some(custom) => sfnt_table_bytes(custom.file.data(), custom.index, tag),
@@ -1293,6 +1423,10 @@ struct TextFormatRecord {
     family: String,
     locale: String,
     collection: u64,
+    /// The faces of a custom `collection`, looked in before the system's.
+    faces: Arc<[FontFaceRecord]>,
+    /// The mappings of the `SetFontFallback` object.
+    fallback: Arc<[fallback::Mapping]>,
     axes: FaceAxes,
     font_size: f32,
     text_alignment: u32,
@@ -1316,6 +1450,8 @@ impl Default for TextFormatRecord {
             family: DEFAULT_FAMILY.to_owned(),
             locale: DEFAULT_LOCALE.to_owned(),
             collection: 0,
+            faces: Arc::default(),
+            fallback: Arc::default(),
             axes: FaceAxes::default(),
             font_size: 12.0,
             text_alignment: TEXT_ALIGNMENT_LEADING,
@@ -1334,15 +1470,42 @@ impl Default for TextFormatRecord {
 }
 
 impl TextFormatRecord {
+    #[cfg(test)]
     fn axes(&self) -> FaceAxes {
         self.axes
     }
+
+    /// The face the format selects.
+    fn face(&self) -> FontFaceRecord {
+        self.faces
+            .iter()
+            .filter(|face| face.family.eq_ignore_ascii_case(&self.family))
+            .min_by_key(|face| face.axes.distance(self.axes))
+            .cloned()
+            .unwrap_or_else(|| FontFaceRecord {
+                family: self.family.clone(),
+                axes: self.axes,
+                custom: None,
+            })
+    }
+}
+
+/// The formatting of one stretch of a text layout.
+#[derive(Debug, Clone)]
+struct StyleSpan {
+    /// One past the stretch's last UTF-16 unit; it starts where the one before
+    /// it ends.
+    end: usize,
+    format: TextFormatRecord,
 }
 
 /// One `IDWriteTextLayout`: a format, the string, and its box.
 #[derive(Debug, Clone)]
 struct TextLayoutRecord {
     format: TextFormatRecord,
+    /// What the ranged setters made of `format`, over the whole text; empty
+    /// while every range still has it.
+    spans: Vec<StyleSpan>,
     units: Vec<u16>,
     max_width: f32,
     max_height: f32,
@@ -1354,6 +1517,7 @@ impl Default for TextLayoutRecord {
     fn default() -> Self {
         Self {
             format: TextFormatRecord::default(),
+            spans: Vec::new(),
             units: Vec::new(),
             max_width: f32::INFINITY,
             max_height: f32::INFINITY,
@@ -1363,6 +1527,51 @@ impl Default for TextLayoutRecord {
 }
 
 impl TextLayoutRecord {
+    /// Apply `change` to the formatting of `length` units from `start`.
+    fn restyle(&mut self, start: usize, length: usize, change: impl Fn(&mut TextFormatRecord)) {
+        let total = self.units.len();
+        let start = start.min(total);
+        let end = start.saturating_add(length).min(total);
+        self.invalidate();
+        if start == 0 && end == total {
+            change(&mut self.format);
+        } else if self.spans.is_empty() {
+            self.spans.push(StyleSpan {
+                end: total,
+                format: self.format.clone(),
+            });
+        }
+        self.split(start);
+        self.split(end);
+        let mut from = 0;
+        for span in &mut self.spans {
+            if from >= start && span.end <= end {
+                change(&mut span.format);
+            }
+            from = span.end;
+        }
+    }
+
+    /// Make a span end at `at`.
+    fn split(&mut self, at: usize) {
+        let Some(index) = self.spans.iter().position(|span| at <= span.end) else {
+            return;
+        };
+        if at != 0 && self.spans[index].end != at {
+            let format = self.spans[index].format.clone();
+            self.spans.insert(index, StyleSpan { end: at, format });
+        }
+    }
+
+    /// The formatting of the unit at `position`.
+    fn style_at(&self, position: usize) -> &TextFormatRecord {
+        self.spans
+            .iter()
+            .find(|span| position < span.end)
+            .or(self.spans.last())
+            .map_or(&self.format, |span| &span.format)
+    }
+
     /// Drop the cached measurement after a change that invalidates it.
     fn invalidate(&mut self) {
         self.measured = None;
@@ -1389,6 +1598,7 @@ struct TypographyRecord {
 struct RenderingParamsRecord {
     gamma: f32,
     enhanced_contrast: f32,
+    grayscale_enhanced_contrast: f32,
     clear_type_level: f32,
     pixel_geometry: u32,
     rendering_mode: u32,
@@ -1399,6 +1609,7 @@ impl Default for RenderingParamsRecord {
         Self {
             gamma: DEFAULT_GAMMA,
             enhanced_contrast: DEFAULT_ENHANCED_CONTRAST,
+            grayscale_enhanced_contrast: DEFAULT_GRAYSCALE_ENHANCED_CONTRAST,
             clear_type_level: DEFAULT_CLEAR_TYPE_LEVEL,
             pixel_geometry: PIXEL_GEOMETRY_FLAT,
             rendering_mode: RENDERING_MODE_DEFAULT,
@@ -1475,7 +1686,14 @@ enum ObjectRecord {
     /// Opaque by design: the interface adds no method to `IUnknown`, and WIE's
     /// layout draws digits as they are written.
     NumberSubstitution,
-    FontFallback,
+    FontSet(font_set::FontSetRecord),
+    FontSetBuilder(Vec<FontFaceRecord>),
+    FaceReference(FontFaceRecord),
+    InMemoryLoader {
+        files: u32,
+    },
+    FontFallback(Arc<[fallback::Mapping]>),
+    FontFallbackBuilder(Vec<fallback::Mapping>),
     FontFile(font_file::FontFileRecord),
     FontFileLoader,
     FontFileStream(font_file::FileSource),
@@ -1521,14 +1739,30 @@ impl ObjectRecord {
                 IID_IDWRITE_FONT_FACE5,
             ],
             Self::GdiInterop => &[IID_IDWRITE_GDI_INTEROP],
-            Self::TextFormat(_) => &[IID_IDWRITE_TEXT_FORMAT],
-            Self::TextLayout(_) => &[IID_IDWRITE_TEXT_LAYOUT],
+            Self::TextFormat(_) => &[IID_IDWRITE_TEXT_FORMAT, IID_IDWRITE_TEXT_FORMAT1],
+            Self::TextLayout(_) => &[IID_IDWRITE_TEXT_FORMAT, IID_IDWRITE_TEXT_LAYOUT],
             Self::Typography(_) => &[IID_IDWRITE_TYPOGRAPHY],
-            Self::RenderingParams(_) => &[IID_IDWRITE_RENDERING_PARAMS],
+            Self::RenderingParams(_) => &[
+                IID_IDWRITE_RENDERING_PARAMS,
+                IID_IDWRITE_RENDERING_PARAMS1,
+                IID_IDWRITE_RENDERING_PARAMS2,
+                IID_IDWRITE_RENDERING_PARAMS3,
+            ],
             Self::GlyphRunAnalysis(_) => &[IID_IDWRITE_GLYPH_RUN_ANALYSIS],
             Self::LocalizedStrings(_) => &[IID_IDWRITE_LOCALIZED_STRINGS],
             Self::NumberSubstitution => &[IID_IDWRITE_NUMBER_SUBSTITUTION],
-            Self::FontFallback => &[fallback::IID_IDWRITE_FONT_FALLBACK],
+            Self::FontSet(_) => &[font_set::IID_IDWRITE_FONT_SET],
+            Self::FontSetBuilder(_) => &[
+                font_set::IID_IDWRITE_FONT_SET_BUILDER,
+                font_set::IID_IDWRITE_FONT_SET_BUILDER1,
+            ],
+            Self::FaceReference(_) => &[font_set::IID_IDWRITE_FONT_FACE_REFERENCE],
+            Self::InMemoryLoader { .. } => &[
+                font_file::IID_IDWRITE_FONT_FILE_LOADER,
+                font_set::IID_IDWRITE_IN_MEMORY_FONT_FILE_LOADER,
+            ],
+            Self::FontFallback(_) => &[fallback::IID_IDWRITE_FONT_FALLBACK],
+            Self::FontFallbackBuilder(_) => &[fallback::IID_IDWRITE_FONT_FALLBACK_BUILDER],
             Self::FontFile(_) => &[font_file::IID_IDWRITE_FONT_FILE],
             Self::FontFileLoader => &[font_file::IID_IDWRITE_FONT_FILE_LOADER],
             Self::FontFileStream(_) => &[font_file::IID_IDWRITE_FONT_FILE_STREAM],
@@ -1568,6 +1802,10 @@ pub struct DWriteState {
     incoming_font: HashMap<u64, Vec<u8>>,
     /// Likewise, the faces a running collection enumeration has found so far.
     incoming_faces: HashMap<u64, Vec<FontFaceRecord>>,
+    /// The font faces handed out through a font set or a text renderer, one
+    /// object per face for the whole session: gpui knows a font by its face's
+    /// address.
+    shared_faces: Vec<(FontFaceRecord, u64)>,
 }
 
 impl DWriteState {
@@ -1650,7 +1888,7 @@ impl DWriteState {
     }
 
     /// The formatting parameters of a text format *or* a text layout — the
-    /// slots `3..=44` are declared by both interfaces with identical
+    /// slots `3..=27` are declared by both interfaces with identical
     /// signatures, so they share one accessor.
     fn text_format(&self, object: u64) -> Option<&TextFormatRecord> {
         match self.record(object)? {
@@ -1788,16 +2026,20 @@ pub(crate) fn glyph_mask(
     font_size: f32,
     glyph: u16,
 ) -> Option<GlyphMask> {
-    if !font_size.is_finite() || font_size <= 0.0 {
-        return None;
-    }
     let axes = FaceAxes {
         weight,
         style,
         stretch,
     };
-    let font = font_for(family, axes)?;
-    let scaled = font.as_scaled(em_px_scale(&font, font_size, font_size));
+    font_glyph_mask(&font_for(family, axes)?, font_size, glyph)
+}
+
+/// The mask of `glyph` in `font`; see [`glyph_mask`].
+pub(crate) fn font_glyph_mask(font: &FontArc, font_size: f32, glyph: u16) -> Option<GlyphMask> {
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return None;
+    }
+    let scaled = font.as_scaled(em_px_scale(font, font_size, font_size));
     let id = ab_glyph::GlyphId(glyph);
     let advance = scaled.h_advance(id);
     let positioned = scaled.outline_glyph(ab_glyph::Glyph {
@@ -2848,14 +3090,6 @@ pub(crate) struct TextFormatSnapshot {
 }
 
 impl TextFormatSnapshot {
-    /// The format a glyph run is drawn with when the guest supplies only a
-    /// font face: `DrawGlyphRun` carries no format, so the renderer needs the
-    /// documented default (`DEFAULT_FAMILY` at 12 DIPs, normal weight).
-    pub(crate) fn glyph_run_default() -> Self {
-        let record = TextFormatRecord::default();
-        Self::of(&record)
-    }
-
     fn of(record: &TextFormatRecord) -> Self {
         Self {
             family: record.family.clone(),
@@ -2890,6 +3124,10 @@ impl DWriteState {
     }
 
     /// The format parameters of a text layout object and its wrapped lines.
+    pub(crate) fn d2d_face_font(&self, address: u64) -> Option<FontArc> {
+        self.face(address)?.font()
+    }
+
     pub(crate) fn d2d_text_layout(&self, address: u64) -> Option<TextLayoutSnapshot> {
         let ObjectRecord::TextLayout(record) = self.record(address)? else {
             return None;
@@ -2898,7 +3136,12 @@ impl DWriteState {
         // and a renderer both ask for it.
         let measured = match record.measured.clone() {
             Some(measured) => measured,
-            None => measure(&record.units, &record.format, record.max_width),
+            None => measure(
+                &record.units,
+                &record.format,
+                &record.spans,
+                record.max_width,
+            ),
         };
         let line_height = measured.line_height.max(0.0);
         let mut baselines = Vec::with_capacity(measured.lines.len());
@@ -2954,6 +3197,11 @@ pub fn dispatch_dwrite(
                 }
             }
             "IDWriteFontFallback" => fallback::dispatch_font_fallback(ctx, slot)?,
+            "IDWriteFontFallbackBuilder" => fallback::dispatch_font_fallback_builder(ctx, slot)?,
+            "IDWriteFontSet" => font_set::dispatch_font_set(ctx, slot)?,
+            "IDWriteFontSetBuilder" => font_set::dispatch_font_set_builder(ctx, slot)?,
+            "IDWriteFontFaceReference" => font_set::dispatch_face_reference(ctx, slot)?,
+            "IDWriteInMemoryFontFileLoader" => font_set::dispatch_in_memory_loader(ctx, slot)?,
             "IDWriteFontFile" => font_file::dispatch_font_file(ctx, slot)?,
             "IDWriteFontFileLoader" => font_file::dispatch_font_file_loader(ctx, slot)?,
             "IDWriteFontFileStream" => font_file::dispatch_font_file_stream(ctx, slot)?,
@@ -3008,7 +3256,7 @@ fn read_utf16_arg(ctx: &mut HandlerContext<'_>, address: u64, length: u32) -> Re
 }
 
 /// Return a `float` in `XMM0`, the Win64 float return register.
-fn finish_f32(ctx: &mut HandlerContext<'_>, value: f32) -> Result<WinApiHandlerResult> {
+pub(crate) fn finish_f32(ctx: &mut HandlerContext<'_>, value: f32) -> Result<WinApiHandlerResult> {
     let bits = u64::from(value.to_bits());
     ctx.engine.write_xmm0(bits)?;
     ctx.finish(bits)
@@ -3231,6 +3479,7 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
                 return ctx.finish(E_INVALIDARG);
             }
             let format = TextFormatRecord {
+                faces: collection_faces(ctx, collection),
                 family: pick(family, DEFAULT_FAMILY),
                 locale: pick(locale, DEFAULT_LOCALE),
                 collection,
@@ -3280,6 +3529,7 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
             let text = read_utf16_arg(ctx, string_ptr, length)?;
             let layout = TextLayoutRecord {
                 format,
+                spans: Vec::new(),
                 units: text.encode_utf16().collect(),
                 max_width,
                 max_height,
@@ -3329,10 +3579,16 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
             1,
             HostComIface::DWriteFontFallback,
             fallback::FONT_FALLBACK_SLOTS,
-            ObjectRecord::FontFallback,
+            ObjectRecord::FontFallback(Arc::default()),
         ),
         // 27: CreateFontFallbackBuilder(ppBuilder)
-        27 => not_implemented(ctx, 1),
+        27 => finish_object(
+            ctx,
+            1,
+            HostComIface::DWriteFontFallbackBuilder,
+            fallback::FONT_FALLBACK_BUILDER_SLOTS,
+            ObjectRecord::FontFallbackBuilder(Vec::new()),
+        ),
         // 28: TranslateColorGlyphRun(originX, originY, run, description,
         //     measuringMode, transform, palette, ppLayers)
         28 => no_color_layers(ctx),
@@ -3353,11 +3609,11 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
         //     ppReference)
         34 => not_implemented(ctx, 5),
         // 35: GetSystemFontSet(ppFontSet)
-        35 => not_implemented(ctx, 1),
+        35 => font_set::finish_font_set(ctx, 1, font_set::FontSetRecord::System),
         // 36: CreateFontSetBuilder(ppFontSetBuilder)
-        36 => not_implemented(ctx, 1),
+        36 => font_set::factory_create_builder(ctx),
         // 37: CreateFontCollectionFromFontSet(fontSet, ppCollection)
-        37 => not_implemented(ctx, 2),
+        37 => font_set::factory_create_collection(ctx, 2),
         // 38: GetSystemFontCollection(includeDownloadable, ppCollection,
         //     checkForUpdates)
         38 => finish_system_font_collection(ctx, 2),
@@ -3372,9 +3628,15 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
         41 | 42 => ctx.finish(E_NOTIMPL),
         // ── IDWriteFactory5 ────────────────────────────────────────────────
         // 43: CreateFontSetBuilder(ppBuilder)
-        43 => not_implemented(ctx, 1),
+        43 => font_set::factory_create_builder(ctx),
         // 44: CreateInMemoryFontFileLoader(ppLoader)
-        44 => not_implemented(ctx, 1),
+        44 => finish_object(
+            ctx,
+            1,
+            HostComIface::DWriteInMemoryFontFileLoader,
+            font_set::IN_MEMORY_LOADER_SLOTS,
+            ObjectRecord::InMemoryLoader { files: 0 },
+        ),
         // 45: CreateHttpFontFileLoader(referrerUrl, fileListUrl, ppLoader)
         45 => not_implemented(ctx, 3),
         // 46: AnalyzeContainerType(data) — returns a `DWRITE_CONTAINER_TYPE`,
@@ -3394,7 +3656,7 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
         //     ppCollection)
         51 => finish_system_font_collection(ctx, 3),
         // 52: CreateFontCollectionFromFontSet(fontSet, familyModel, ppCollection)
-        52 => not_implemented(ctx, 3),
+        52 => font_set::factory_create_collection(ctx, 3),
         // 53: CreateFontSetBuilder(ppBuilder)
         53 => not_implemented(ctx, 1),
         // 54: CreateTextFormat(familyName, collection, weight, stretch, style,
@@ -3421,7 +3683,7 @@ fn finish_system_font_collection(
         COLLECTION_SLOTS,
         ObjectRecord::Collection(CollectionRecord {
             families: None,
-            custom: Vec::new(),
+            custom: Arc::default(),
         }),
     )
 }
@@ -3440,6 +3702,11 @@ fn create_custom_rendering_params(
     let params = RenderingParamsRecord {
         gamma: read_f32_arg(ctx, 1)?,
         enhanced_contrast: read_f32_arg(ctx, 2)?,
+        grayscale_enhanced_contrast: if has_grayscale {
+            read_f32_arg(ctx, 3)?
+        } else {
+            DEFAULT_GRAYSCALE_ENHANCED_CONTRAST
+        },
         clear_type_level: read_f32_arg(ctx, rest)?,
         pixel_geometry: read_u32_arg(ctx, rest + 1)?,
         rendering_mode: read_u32_arg(ctx, rest + 2)?,
@@ -3461,6 +3728,15 @@ fn no_color_layers(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
         write_u64(&mut *ctx.engine, layers, 0)?;
     }
     ctx.finish(DWRITE_E_NOCOLOR)
+}
+
+/// The faces of the custom collection behind `object`; none for the system's.
+fn collection_faces(ctx: &mut HandlerContext<'_>, object: u64) -> Arc<[FontFaceRecord]> {
+    ctx.state
+        .dwrite()
+        .collection(object)
+        .map(|record| Arc::clone(&record.custom))
+        .unwrap_or_default()
 }
 
 /// `text` when it is non-empty, `fallback` otherwise.
@@ -3514,7 +3790,7 @@ fn dispatch_collection(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
         6 => not_implemented(ctx, 2),
         // ── IDWriteFontCollection1 ─────────────────────────────────────────
         // 7: GetFontSet(ppFontSet)
-        7 => not_implemented(ctx, 1),
+        7 => font_set::collection_get_font_set(ctx, this),
         // 8: GetFontFamily(index, ppFamily) — the v1 overload.
         8 => collection_get_font_family(ctx, this),
         // ── IDWriteFontCollection2 ─────────────────────────────────────────
@@ -3740,13 +4016,7 @@ fn best_face(family: &FamilyRecord, axes: FaceAxes) -> FontFaceRecord {
         .faces
         .iter()
         .filter(|face| face.custom.is_some())
-        .min_by_key(|face| {
-            (
-                face.axes.style != axes.style,
-                face.axes.stretch.abs_diff(axes.stretch),
-                face.axes.weight.abs_diff(axes.weight),
-            )
-        });
+        .min_by_key(|face| face.axes.distance(axes));
     custom.cloned().unwrap_or_else(|| FontFaceRecord {
         family: family.name.clone(),
         axes: best_system_axes(&family.name, axes),
@@ -3848,12 +4118,12 @@ fn dispatch_font(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandler
         ),
         // ── IDWriteFont1 ───────────────────────────────────────────────────
         // 14: GetMetrics(metrics) — `DWRITE_FONT_METRICS1`, the base metrics
-        // extended with glyph and sub/superscript boxes WIE leaves at zero.
+        // extended with the glyph box and sub/superscript boxes.
         14 => {
-            let Some(metrics) = font.font().map(|font| font_metrics_for(&font)) else {
+            let Some(metrics) = font.metrics1_bytes() else {
                 return ctx.finish(E_FAIL);
             };
-            finish_struct(ctx, 1, &metrics1_bytes(&metrics))
+            finish_struct(ctx, 1, &metrics)
         }
         // 15: GetPanose(panose) — `fontdb` carries no PANOSE; the all-zero
         // record is the "no classification" answer.
@@ -3895,15 +4165,6 @@ fn dispatch_font(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandler
         23 => ctx.finish(u64::from(DWRITE_LOCALITY_LOCAL)),
         _ => ctx.finish(E_NOTIMPL),
     }
-}
-
-/// Encode `DWRITE_FONT_METRICS1` (48 bytes): the base 20-byte metrics followed
-/// by the four glyph-box and eight sub/superscript `i16`s and the typographic
-/// flag, all of which WIE reports as zero.
-fn metrics1_bytes(metrics: &FontMetrics) -> Vec<u8> {
-    let mut bytes = metrics.to_bytes();
-    bytes.extend_from_slice(&[0u8; 28]);
-    bytes
 }
 
 /// `IDWriteFont1::GetUnicodeRanges` / `IDWriteFontFace1::GetUnicodeRanges`
@@ -4108,19 +4369,19 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
         // ── IDWriteFontFace1 ───────────────────────────────────────────────
         // 18: GetMetrics(metrics) — see the font slot 14 twin.
         18 => {
-            let Some(metrics) = face.font().map(|font| font_metrics_for(&font)) else {
+            let Some(metrics) = face.metrics1_bytes() else {
                 return ctx.finish(E_FAIL);
             };
-            finish_struct(ctx, 1, &metrics1_bytes(&metrics))
+            finish_struct(ctx, 1, &metrics)
         }
         // 19: GetGdiCompatibleMetrics(emSize, pixelsPerDip, transform, metrics) —
         // the Face1 twin of slot 16, with the 48-byte `DWRITE_FONT_METRICS1`
         // the v1 interface declares.
         19 => {
-            let Some(metrics) = face.font().map(|font| font_metrics_for(&font)) else {
+            let Some(metrics) = face.metrics1_bytes() else {
                 return ctx.finish(E_FAIL);
             };
-            finish_struct(ctx, 4, &metrics1_bytes(&metrics))
+            finish_struct(ctx, 4, &metrics)
         }
         // 20: GetCaretMetrics(caretMetrics) — slope/offset values the
         // rasterizer lane does not consume; the zero record is "vertical".
@@ -4202,8 +4463,20 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
             write_u32(&mut *ctx.engine, exists_out, u32::from(present))?;
             ctx.finish(S_OK)
         }
-        // 44: GetRecommendedRenderingMode(...) — the v3 overload.
-        44 => ctx.finish(E_NOTIMPL),
+        // 44: GetRecommendedRenderingMode(emSize, dpiX, dpiY, transform,
+        //     isSideways, threshold, measuringMode, params, ppMode, ppGridFit)
+        44 => {
+            let mode = match read_u32_arg(ctx, 7)? {
+                MEASURING_MODE_GDI_CLASSIC => RENDERING_MODE_GDI_CLASSIC,
+                MEASURING_MODE_GDI_NATURAL => RENDERING_MODE_GDI_NATURAL,
+                _ => RENDERING_MODE_NATURAL_SYMMETRIC,
+            };
+            let grid_fit = arg(&mut *ctx.engine, 10)?;
+            if grid_fit != 0 {
+                write_u32(&mut *ctx.engine, grid_fit, GRID_FIT_MODE_DISABLED)?;
+            }
+            finish_u32(ctx, 9, mode)
+        }
         // 45: IsCharacterLocal(unicodeValue)
         45 => ctx.finish(1),
         // 46: IsGlyphLocal(glyphId)
@@ -4522,7 +4795,7 @@ fn dispatch_font_list(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
     }
 }
 
-// ── the formatting slots shared by format and layout (3..=44) ──────────────
+// ── the formatting slots shared by format and layout (3..=27) ──────────────
 
 /// Apply `change` to the text format behind `this` — a text format, or the
 /// format a text layout embeds — and drop a layout's cached measurement.
@@ -4559,10 +4832,10 @@ fn format_value<T>(
     ctx.state.dwrite().text_format(this).map(pick)
 }
 
-/// Handle one formatting slot (`3..=44`).
+/// Handle one formatting slot (`3..=27`).
 ///
-/// `Ok(None)` means "not a formatting slot"; `IDWriteTextLayout` redeclares
-/// exactly these methods with identical signatures, so both interfaces share
+/// `Ok(None)` means "not a formatting slot"; `IDWriteTextLayout` inherits
+/// exactly these methods from `IDWriteTextFormat`, so both interfaces share
 /// this table rather than keeping two copies that could disagree.
 fn format_slot(
     ctx: &mut HandlerContext<'_>,
@@ -4708,78 +4981,8 @@ fn format_slot(
             write_bytes(&mut *ctx.engine, baseline_out, &resolved.to_le_bytes())?;
             ctx.finish(S_OK)
         }
-        // 19: SetFontCollection(collection)
+        // 19: GetFontCollection(ppCollection)
         19 => {
-            let collection = arg(&mut *ctx.engine, 1)?;
-            with_format(ctx, this, |record| record.collection = collection)
-        }
-        // 20: SetFontFamilyName(name, length)
-        20 => {
-            let name_ptr = arg(&mut *ctx.engine, 1)?;
-            let name_units = read_u32_arg(ctx, 2)?;
-            let name = read_utf16_arg(ctx, name_ptr, name_units)?;
-            if name.is_empty() {
-                return Ok(Some(ctx.finish(E_INVALIDARG)?));
-            }
-            with_format(ctx, this, |record| record.family = name)
-        }
-        // 21: SetFontWeight(weight)
-        21 => {
-            let weight = read_u32_arg(ctx, 1)?;
-            if weight == 0 || weight > 999 {
-                return Ok(Some(ctx.finish(E_INVALIDARG)?));
-            }
-            with_format(ctx, this, |record| record.axes.weight = weight)
-        }
-        // 22: SetFontStyle(style)
-        22 => {
-            let style = read_u32_arg(ctx, 1)?;
-            if style > FONT_STYLE_ITALIC {
-                return Ok(Some(ctx.finish(E_INVALIDARG)?));
-            }
-            with_format(ctx, this, |record| record.axes.style = style)
-        }
-        // 23: SetFontStretch(stretch)
-        23 => {
-            let stretch = read_u32_arg(ctx, 1)?;
-            if stretch > 9 {
-                return Ok(Some(ctx.finish(E_INVALIDARG)?));
-            }
-            with_format(ctx, this, |record| record.axes.stretch = stretch)
-        }
-        // 24: SetFontSize(fontSize)
-        24 => {
-            let size = read_f32_arg(ctx, 1)?;
-            if !size.is_finite() || size <= 0.0 {
-                return Ok(Some(ctx.finish(E_INVALIDARG)?));
-            }
-            with_format(ctx, this, |record| record.font_size = size)
-        }
-        // 25: SetUnderline(underline)
-        25 => {
-            let underline = arg(&mut *ctx.engine, 1)? != 0;
-            with_format(ctx, this, |record| record.underline = underline)
-        }
-        // 26: SetStrikethrough(strikethrough)
-        26 => {
-            let strikethrough = arg(&mut *ctx.engine, 1)? != 0;
-            with_format(ctx, this, |record| record.strikethrough = strikethrough)
-        }
-        // 27, 28, 29: SetDrawingEffect / SetInlineObject / SetTypography — the
-        // record keeps no effect object, so there is nothing to storing them.
-        27..=29 => ctx.finish(S_OK),
-        // 30: SetLocaleName(name, length)
-        30 => {
-            let locale_ptr = arg(&mut *ctx.engine, 1)?;
-            let locale_units = read_u32_arg(ctx, 2)?;
-            let locale = read_utf16_arg(ctx, locale_ptr, locale_units)?;
-            if locale.is_empty() {
-                return Ok(Some(ctx.finish(E_INVALIDARG)?));
-            }
-            with_format(ctx, this, |record| record.locale = locale)
-        }
-        // 31: GetFontCollection(ppCollection)
-        31 => {
             let collection = format_value(ctx, this, |record| record.collection).unwrap_or(0);
             let out = arg(&mut *ctx.engine, 1)?;
             if out == 0 {
@@ -4792,69 +4995,50 @@ fn format_slot(
             write_u64(&mut *ctx.engine, out, collection)?;
             ctx.finish(S_OK)
         }
-        // 32: GetFontFamilyNameLength()
-        32 => {
+        // 20: GetFontFamilyNameLength()
+        20 => {
             let length = format_value(ctx, this, |record| {
                 u32::try_from(wide_length(&record.family)).unwrap_or(u32::MAX)
             })
             .unwrap_or(0);
-            finish_u32(ctx, 1, length)
+            ctx.finish(u64::from(length))
         }
-        // 33: GetFontFamilyName(name, nameSize)
-        33 => {
+        // 21: GetFontFamilyName(name, nameSize)
+        21 => {
             let family =
                 format_value(ctx, this, |record| record.family.clone()).unwrap_or_default();
             write_wide_out(ctx, 1, 2, &family)
         }
-        // 34: GetFontWeight()
-        34 => {
+        // 22: GetFontWeight()
+        22 => {
             let value = format_value(ctx, this, |record| record.axes.weight).unwrap_or(0);
             ctx.finish(u64::from(value))
         }
-        // 35: GetFontStyle()
-        35 => {
+        // 23: GetFontStyle()
+        23 => {
             let value = format_value(ctx, this, |record| record.axes.style).unwrap_or(0);
             ctx.finish(u64::from(value))
         }
-        // 36: GetFontStretch()
-        36 => {
+        // 24: GetFontStretch()
+        24 => {
             let value = format_value(ctx, this, |record| record.axes.stretch).unwrap_or(0);
             ctx.finish(u64::from(value))
         }
-        // 37: GetFontSize()
-        37 => {
+        // 25: GetFontSize()
+        25 => {
             let value = format_value(ctx, this, |record| record.font_size).unwrap_or(0.0);
             finish_f32(ctx, value)
         }
-        // 38: GetUnderline()
-        38 => {
-            let value = format_value(ctx, this, |record| record.underline).unwrap_or(false);
-            ctx.finish(u64::from(value))
-        }
-        // 39: GetStrikethrough()
-        39 => {
-            let value = format_value(ctx, this, |record| record.strikethrough).unwrap_or(false);
-            ctx.finish(u64::from(value))
-        }
-        // 40, 41, 42: GetDrawingEffect / GetInlineObject / GetTypography
-        40..=42 => {
-            let out = arg(&mut *ctx.engine, 2)?;
-            if out == 0 {
-                return Ok(Some(ctx.finish(E_POINTER)?));
-            }
-            write_u64(&mut *ctx.engine, out, 0)?;
-            ctx.finish(S_OK)
-        }
-        // 43: GetLocaleNameLength()
-        43 => {
+        // 26: GetLocaleNameLength()
+        26 => {
             let length = format_value(ctx, this, |record| {
                 u32::try_from(wide_length(&record.locale)).unwrap_or(u32::MAX)
             })
             .unwrap_or(0);
-            finish_u32(ctx, 1, length)
+            ctx.finish(u64::from(length))
         }
-        // 44: GetLocaleName(name, nameSize)
-        44 => {
+        // 27: GetLocaleName(name, nameSize)
+        27 => {
             let locale =
                 format_value(ctx, this, |record| record.locale.clone()).unwrap_or_default();
             write_wide_out(ctx, 1, 2, &locale)
@@ -4894,7 +5078,7 @@ fn wide_length(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
-// ── IDWriteTextFormat (45 slots) ───────────────────────────────────────────
+// ── IDWriteTextFormat (36 slots) ───────────────────────────────────────────
 
 /// `IDWriteTextFormat`.
 fn dispatch_text_format(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
@@ -4905,13 +5089,49 @@ fn dispatch_text_format(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApi
     if let Some(result) = format_slot(ctx, this, slot)? {
         return Ok(result);
     }
-    ctx.finish(E_NOTIMPL)
+    match slot {
+        // ── IDWriteTextFormat1 ─────────────────────────────────────────────
+        // 28, 30, 32: SetVerticalGlyphOrientation / SetLastLineWrapping /
+        // SetOpticalAlignment — the defaults the getters below report are what
+        // a horizontal layout uses either way.
+        28 | 30 | 32 => ctx.finish(S_OK),
+        // 29, 31, 33: their getters; the last line wraps by default.
+        29 | 33 => ctx.finish(0),
+        31 => ctx.finish(1),
+        // 34: SetFontFallback(fallback)
+        34 => {
+            let object = arg(&mut *ctx.engine, 1)?;
+            let mappings = match ctx.state.dwrite().record(object) {
+                Some(ObjectRecord::FontFallback(mappings)) => Arc::clone(mappings),
+                _ if object == 0 => Arc::default(),
+                _ => return ctx.finish(E_INVALIDARG),
+            };
+            with_format(ctx, this, |record| record.fallback = mappings)
+        }
+        // 35: GetFontFallback(ppFallback)
+        35 => {
+            let mappings =
+                format_value(ctx, this, |record| Arc::clone(&record.fallback)).unwrap_or_default();
+            finish_object(
+                ctx,
+                1,
+                HostComIface::DWriteFontFallback,
+                fallback::FONT_FALLBACK_SLOTS,
+                ObjectRecord::FontFallback(mappings),
+            )
+        }
+        _ => ctx.finish(E_NOTIMPL),
+    }
 }
 
-// ── IDWriteTextLayout (84 slots) ───────────────────────────────────────────
+// ── IDWriteTextLayout (67 slots) ───────────────────────────────────────────
 
 /// `IDWriteTextLayout`.
 fn dispatch_text_layout(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
+    // Ahead of every register read: on a re-entry they belong to the callee.
+    if slot == 58 {
+        return text_draw::layout_draw(ctx);
+    }
     let this = ctx.engine.read_rcx()?;
     if let Some(result) = handle_iunknown(ctx, this, slot)? {
         return Ok(result);
@@ -4920,124 +5140,38 @@ fn dispatch_text_layout(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApi
         return Ok(result);
     }
     match slot {
-        // 45: SetMaxWidth(maxWidth)
-        45 => {
+        // 28: SetMaxWidth(maxWidth)
+        28 => {
             let width = read_f32_arg(ctx, 1)?;
             with_layout(ctx, this, |layout| {
                 layout.max_width = width;
                 layout.invalidate();
             })
         }
-        // 46: SetMaxHeight(maxHeight)
-        46 => {
+        // 29: SetMaxHeight(maxHeight)
+        29 => {
             let height = read_f32_arg(ctx, 1)?;
             with_layout(ctx, this, |layout| {
                 layout.max_height = height;
                 layout.invalidate();
             })
         }
-        // 47..=58: the ranged setters. A layout WIE builds is one run, so a
-        // range covering it is accepted and a per-run override is not kept —
-        // there is one font per layout.
-        47..=58 => ctx.finish(S_OK),
-        // 59: GetMaxWidth()
-        59 => {
+        // 30..=41: the ranged setters.
+        30..=41 => layout_set_range(ctx, this, slot),
+        // 42: GetMaxWidth()
+        42 => {
             let width = layout_value(ctx, this, |layout| layout.max_width).unwrap_or(0.0);
             finish_f32(ctx, bounded(width))
         }
-        // 60: GetMaxHeight()
-        60 => {
+        // 43: GetMaxHeight()
+        43 => {
             let height = layout_value(ctx, this, |layout| layout.max_height).unwrap_or(0.0);
             finish_f32(ctx, bounded(height))
         }
-        // 61: GetFontCollection(currentPosition, ppCollection)
-        61 => {
-            let collection =
-                layout_value(ctx, this, |layout| layout.format.collection).unwrap_or(0);
-            let out = arg(&mut *ctx.engine, 2)?;
-            if out == 0 {
-                return ctx.finish(E_POINTER);
-            }
-            if collection == 0 {
-                return finish_object_failed(ctx, out);
-            }
-            ctx.state.dwrite().add_ref(collection);
-            write_u64(&mut *ctx.engine, out, collection)?;
-            ctx.finish(S_OK)
-        }
-        // 62: GetFontFamilyNameLength(currentPosition, nameLength)
-        62 => {
-            let length = layout_value(ctx, this, |layout| {
-                u32::try_from(wide_length(&layout.format.family)).unwrap_or(u32::MAX)
-            })
-            .unwrap_or(0);
-            finish_u32(ctx, 2, length)
-        }
-        // 63: GetFontFamilyName(currentPosition, name, nameSize)
-        63 => {
-            let family =
-                layout_value(ctx, this, |layout| layout.format.family.clone()).unwrap_or_default();
-            write_wide_out(ctx, 2, 3, &family)
-        }
-        // 64: GetFontWeight(currentPosition)
-        64 => {
-            let value = layout_value(ctx, this, |layout| layout.format.axes.weight).unwrap_or(0);
-            ctx.finish(u64::from(value))
-        }
-        // 65: GetFontStyle(currentPosition)
-        65 => {
-            let value = layout_value(ctx, this, |layout| layout.format.axes.style).unwrap_or(0);
-            ctx.finish(u64::from(value))
-        }
-        // 66: GetFontStretch(currentPosition)
-        66 => {
-            let value = layout_value(ctx, this, |layout| layout.format.axes.stretch).unwrap_or(0);
-            ctx.finish(u64::from(value))
-        }
-        // 67: GetFontSize(currentPosition)
-        67 => {
-            let value = layout_value(ctx, this, |layout| layout.format.font_size).unwrap_or(0.0);
-            finish_f32(ctx, value)
-        }
-        // 68: GetUnderline(currentPosition)
-        68 => {
-            let value = layout_value(ctx, this, |layout| layout.format.underline).unwrap_or(false);
-            ctx.finish(u64::from(value))
-        }
-        // 69: GetStrikethrough(currentPosition)
-        69 => {
-            let value =
-                layout_value(ctx, this, |layout| layout.format.strikethrough).unwrap_or(false);
-            ctx.finish(u64::from(value))
-        }
-        // 70, 71, 72: GetDrawingEffect / GetInlineObject / GetTypography
-        70..=72 => {
-            let out = arg(&mut *ctx.engine, 2)?;
-            if out == 0 {
-                return ctx.finish(E_POINTER);
-            }
-            write_u64(&mut *ctx.engine, out, 0)?;
-            ctx.finish(S_OK)
-        }
-        // 73: GetLocaleNameLength(currentPosition, nameLength)
-        73 => {
-            let length = layout_value(ctx, this, |layout| {
-                u32::try_from(wide_length(&layout.format.locale)).unwrap_or(u32::MAX)
-            })
-            .unwrap_or(0);
-            finish_u32(ctx, 2, length)
-        }
-        // 74: GetLocaleName(currentPosition, name, nameSize)
-        74 => {
-            let locale =
-                layout_value(ctx, this, |layout| layout.format.locale.clone()).unwrap_or_default();
-            write_wide_out(ctx, 2, 3, &locale)
-        }
-        // 75: Draw(clientDrawingContext, renderer, originX, originY) — the
-        // renderer is the guest's own; WIE has no device context to draw into.
-        75 => ctx.finish(S_OK),
-        // 76: GetLineMetrics(lineMetrics, maxLineCount, actualLineCount)
-        76 => {
+        // 44..=57: the getters at a text position.
+        44..=57 => layout_get_at(ctx, this, slot),
+        // 59: GetLineMetrics(lineMetrics, maxLineCount, actualLineCount)
+        59 => {
             let buffer = arg(&mut *ctx.engine, 1)?;
             let max_count = read_u32_arg(ctx, 2)?;
             let actual_out = arg(&mut *ctx.engine, 3)?;
@@ -5068,8 +5202,8 @@ fn dispatch_text_layout(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApi
                 S_OK
             })
         }
-        // 77: GetMetrics(textMetrics)
-        77 => {
+        // 60: GetMetrics(textMetrics)
+        60 => {
             let Some(laid) = laid_out(ctx, this) else {
                 return ctx.finish(E_INVALIDARG);
             };
@@ -5089,11 +5223,11 @@ fn dispatch_text_layout(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApi
             let bytes = text_metrics_bytes(&laid, width, height);
             finish_struct(ctx, 1, &bytes)
         }
-        // 78: GetOverhangMetrics(overhangs) — the layout box clips, so nothing
+        // 61: GetOverhangMetrics(overhangs) — the layout box clips, so nothing
         // overhangs it.
-        78 => finish_struct(ctx, 1, &[0u8; 16]),
-        // 79: GetClusterMetrics(clusterMetrics, maxClusterCount, actualClusterCount)
-        79 => {
+        61 => finish_struct(ctx, 1, &[0u8; 16]),
+        // 62: GetClusterMetrics(clusterMetrics, maxClusterCount, actualClusterCount)
+        62 => {
             let actual_out = arg(&mut *ctx.engine, 3)?;
             if actual_out == 0 {
                 return ctx.finish(E_POINTER);
@@ -5101,26 +5235,22 @@ fn dispatch_text_layout(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApi
             write_u32(&mut *ctx.engine, actual_out, 0)?;
             ctx.finish(S_OK)
         }
-        // 80: DetermineMinWidth(minWidth) — the narrowest box that avoids an
+        // 63: DetermineMinWidth(minWidth) — the narrowest box that avoids an
         // emergency break is the widest single character.
-        80 => {
-            let units = layout_value(ctx, this, |layout| layout.units.clone()).unwrap_or_default();
-            let Some(format) = layout_value(ctx, this, |layout| layout.format.clone()) else {
+        63 => {
+            let Some(advances) = layout_value(ctx, this, char_advances) else {
                 return ctx.finish(E_INVALIDARG);
             };
-            let widest = char_advances(&units, &format)
-                .iter()
-                .map(|cell| cell.2)
-                .fold(0.0_f32, f32::max);
+            let widest = advances.iter().map(|cell| cell.2).fold(0.0_f32, f32::max);
             finish_struct(ctx, 1, &widest.to_le_bytes())
         }
-        // 81: HitTestPoint(pointX, pointY, isTrailingHit, isInside, hitTestMetrics)
-        81 => hit_test_point(ctx, this),
-        // 82: HitTestTextPosition(textPosition, isTrailingHit, pointX, pointY, hitTestMetrics)
-        82 => hit_test_text_position(ctx, this),
-        // 83: HitTestTextRange(...) — the range form needs the cluster map WIE
+        // 64: HitTestPoint(pointX, pointY, isTrailingHit, isInside, hitTestMetrics)
+        64 => hit_test_point(ctx, this),
+        // 65: HitTestTextPosition(textPosition, isTrailingHit, pointX, pointY, hitTestMetrics)
+        65 => hit_test_text_position(ctx, this),
+        // 66: HitTestTextRange(...) — the range form needs the cluster map WIE
         // does not build; reporting zero ranges is the "no information" answer.
-        83 => {
+        66 => {
             let actual_out = arg(&mut *ctx.engine, 7)?;
             if actual_out == 0 {
                 return ctx.finish(E_POINTER);
@@ -5129,6 +5259,157 @@ fn dispatch_text_layout(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApi
             ctx.finish(S_OK)
         }
         _ => ctx.finish(E_NOTIMPL),
+    }
+}
+
+/// `IDWriteTextLayout` slots 30..=41: `Set*(value, DWRITE_TEXT_RANGE)`. The
+/// range is an 8-byte struct, so it rides one register: start, then length.
+fn layout_set_range(
+    ctx: &mut HandlerContext<'_>,
+    this: u64,
+    slot: u8,
+) -> Result<WinApiHandlerResult> {
+    let range = arg(&mut *ctx.engine, 2)?;
+    let start = usize::try_from(range & u64::from(u32::MAX)).unwrap_or(usize::MAX);
+    let length = usize::try_from(range >> 32).unwrap_or(usize::MAX);
+    let restyle = |ctx: &mut HandlerContext<'_>, change: &dyn Fn(&mut TextFormatRecord)| {
+        with_layout(ctx, this, |layout| layout.restyle(start, length, change))
+    };
+    match slot {
+        // 30: SetFontCollection(collection, range)
+        30 => {
+            let collection = arg(&mut *ctx.engine, 1)?;
+            let faces = collection_faces(ctx, collection);
+            restyle(ctx, &|format| {
+                format.collection = collection;
+                format.faces = Arc::clone(&faces);
+            })
+        }
+        // 31, 41: SetFontFamilyName(name, range) / SetLocaleName(name, range)
+        31 | 41 => {
+            let address = arg(&mut *ctx.engine, 1)?;
+            let name = read_utf16_arg(ctx, address, u32::MAX)?;
+            if name.is_empty() {
+                return ctx.finish(E_INVALIDARG);
+            }
+            restyle(ctx, &|format| {
+                let field = if slot == 31 {
+                    &mut format.family
+                } else {
+                    &mut format.locale
+                };
+                field.clone_from(&name);
+            })
+        }
+        // 32, 33, 34: SetFontWeight / SetFontStyle / SetFontStretch(value, range)
+        32..=34 => {
+            let value = read_u32_arg(ctx, 1)?;
+            let valid = match slot {
+                32 => (1..=999).contains(&value),
+                33 => value <= FONT_STYLE_ITALIC,
+                _ => (1..=9).contains(&value),
+            };
+            if !valid {
+                return ctx.finish(E_INVALIDARG);
+            }
+            restyle(ctx, &|format| match slot {
+                32 => format.axes.weight = value,
+                33 => format.axes.style = value,
+                _ => format.axes.stretch = value,
+            })
+        }
+        // 35: SetFontSize(size, range)
+        35 => {
+            let size = read_f32_arg(ctx, 1)?;
+            if !size.is_finite() || size <= 0.0 {
+                return ctx.finish(E_INVALIDARG);
+            }
+            restyle(ctx, &|format| format.font_size = size)
+        }
+        // 36, 37: SetUnderline / SetStrikethrough(value, range)
+        36 | 37 => {
+            let value = read_u32_arg(ctx, 1)? != 0;
+            restyle(ctx, &|format| {
+                if slot == 36 {
+                    format.underline = value;
+                } else {
+                    format.strikethrough = value;
+                }
+            })
+        }
+        // 38, 39, 40: SetDrawingEffect / SetInlineObject / SetTypography.
+        // shortcut: accepted and not kept, so `Draw` passes no effect and sets
+        // no OpenType feature; keep them once a guest shows the difference.
+        _ => ctx.finish(S_OK),
+    }
+}
+
+/// `IDWriteTextLayout` slots 44..=57: `Get*(position, ..., textRange)`, all
+/// `HRESULT`s with the value behind argument 2.
+fn layout_get_at(ctx: &mut HandlerContext<'_>, this: u64, slot: u8) -> Result<WinApiHandlerResult> {
+    let position = usize::try_from(read_u32_arg(ctx, 1)?).unwrap_or(usize::MAX);
+    let found = layout_value(ctx, this, |layout| {
+        let start = layout
+            .spans
+            .iter()
+            .map(|span| span.end)
+            .take_while(|end| *end <= position)
+            .last()
+            .unwrap_or(0);
+        let end = layout
+            .spans
+            .iter()
+            .map(|span| span.end)
+            .find(|end| *end > position)
+            .unwrap_or(layout.units.len());
+        (layout.style_at(position).clone(), start, end)
+    });
+    let Some((format, start, end)) = found else {
+        return ctx.finish(E_INVALIDARG);
+    };
+    // The names take a buffer and its size before the range.
+    let range_index = if matches!(slot, 46 | 57) { 4 } else { 3 };
+    let range = arg(&mut *ctx.engine, range_index)?;
+    if range != 0 {
+        let length = u32::try_from(end.saturating_sub(start)).unwrap_or(u32::MAX);
+        write_u32(
+            &mut *ctx.engine,
+            range,
+            u32::try_from(start).unwrap_or(u32::MAX),
+        )?;
+        write_u32(&mut *ctx.engine, range.saturating_add(4), length)?;
+    }
+    let units = |text: &str| u32::try_from(wide_length(text)).unwrap_or(u32::MAX);
+    match slot {
+        // 44: GetFontCollection
+        44 => {
+            let out = arg(&mut *ctx.engine, 2)?;
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            if format.collection == 0 {
+                return finish_object_failed(ctx, out);
+            }
+            ctx.state.dwrite().add_ref(format.collection);
+            write_u64(&mut *ctx.engine, out, format.collection)?;
+            ctx.finish(S_OK)
+        }
+        // 45, 46: GetFontFamilyNameLength / GetFontFamilyName
+        45 => finish_u32(ctx, 2, units(&format.family)),
+        46 => write_wide_out(ctx, 2, 3, &format.family),
+        // 47..=50: GetFontWeight / GetFontStyle / GetFontStretch / GetFontSize
+        47 => finish_u32(ctx, 2, format.axes.weight),
+        48 => finish_u32(ctx, 2, format.axes.style),
+        49 => finish_u32(ctx, 2, format.axes.stretch),
+        50 => finish_u32(ctx, 2, format.font_size.to_bits()),
+        // 51, 52: GetUnderline / GetStrikethrough
+        51 => finish_u32(ctx, 2, u32::from(format.underline)),
+        52 => finish_u32(ctx, 2, u32::from(format.strikethrough)),
+        // 53, 54, 55: GetDrawingEffect / GetInlineObject / GetTypography
+        53..=55 => finish_struct(ctx, 2, &[0u8; 8]),
+        // 56, 57: GetLocaleNameLength / GetLocaleName
+        56 => finish_u32(ctx, 2, units(&format.locale)),
+        _ => write_wide_out(ctx, 2, 3, &format.locale),
     }
 }
 
@@ -5183,10 +5464,14 @@ fn laid_out(ctx: &mut HandlerContext<'_>, this: u64) -> Option<LaidOut> {
     let measured = {
         let state = ctx.state.dwrite();
         let layout = state.layout(this)?;
-        layout
-            .measured
-            .clone()
-            .unwrap_or_else(|| measure(&layout.units, &layout.format, layout.wrap_width()))
+        layout.measured.clone().unwrap_or_else(|| {
+            measure(
+                &layout.units,
+                &layout.format,
+                &layout.spans,
+                layout.wrap_width(),
+            )
+        })
     };
     if let Some(layout) = ctx.state.dwrite().layout_mut(this)
         && layout.measured.is_none()
@@ -5196,32 +5481,25 @@ fn laid_out(ctx: &mut HandlerContext<'_>, this: u64) -> Option<LaidOut> {
     Some(measured)
 }
 
-/// `(unit start, unit length, advance)` for every character of `units`.
+/// `(unit start, unit length, advance)` for every character of `layout`.
 ///
 /// The hit tests need the same advances the line breaker used, per character
 /// rather than per line, so they walk this table instead of re-deriving widths
 /// from the pattern of breaks.
-fn char_advances(units: &[u16], format: &TextFormatRecord) -> Vec<(usize, usize, f32)> {
-    let font = font_for(&format.family, format.axes);
-    let scale = match &font {
-        Some(font) => font_scale(font, format.font_size),
-        None => FontScale::fallback(format.font_size),
-    };
-    let font_size = format.font_size;
+fn char_advances(layout: &TextLayoutRecord) -> Vec<(usize, usize, f32)> {
+    let fonts = style_fonts(&layout.format, &layout.spans);
     let mut cells = Vec::new();
     let mut index = 0usize;
-    while let Some((ch, len)) = decode_next(units, index) {
-        let advance = match &font {
-            Some(font) => font.h_advance_unscaled(font.glyph_id(ch)) * scale.per_unit,
-            None => font_size * FALLBACK_ADVANCE_RATIO,
-        };
-        cells.push((index, len, advance));
+    while let Some((ch, len)) = decode_next(&layout.units, index) {
+        let font = fonts.iter().find(|font| index < font.end);
+        cells.push((index, len, font.map_or(0.0, |font| font.advance(ch))));
         index = index.saturating_add(len);
     }
     cells
 }
 
-/// Encode one `DWRITE_LINE_METRICS` (32 bytes).
+/// Encode one `DWRITE_LINE_METRICS` (24 bytes): length, trailing whitespace,
+/// newline, height, baseline, `isTrimmed`.
 fn line_metrics_bytes(laid: &LaidOut, line: &LaidLine) -> Vec<u8> {
     let length = u32::try_from(line.end.saturating_sub(line.start)).unwrap_or(u32::MAX);
     let trailing = u32::try_from(line.trailing_whitespace).unwrap_or(u32::MAX);
@@ -5231,8 +5509,6 @@ fn line_metrics_bytes(laid: &LaidOut, line: &LaidLine) -> Vec<u8> {
         .u32(u32::from(u8::try_from(line.newline).unwrap_or(u8::MAX)))
         .f32(laid.line_height)
         .f32(laid.ascent)
-        .f32(laid.ascent)
-        .f32(laid.descent)
         .u32(0)
         .take()
 }
@@ -5252,7 +5528,7 @@ fn text_metrics_bytes(laid: &LaidOut, layout_width: f32, layout_height: f32) -> 
         .take()
 }
 
-/// Encode one `DWRITE_HIT_TEST_METRICS` (40 bytes).
+/// Encode one `DWRITE_HIT_TEST_METRICS` (36 bytes).
 fn hit_metrics_bytes(
     position: u32,
     length: u32,
@@ -5264,7 +5540,6 @@ fn hit_metrics_bytes(
     FieldBytes::default()
         .u32(position)
         .u32(length)
-        .u32(length.min(1))
         .f32(left)
         .f32(top)
         .f32(width)
@@ -5311,10 +5586,9 @@ fn hit_test_point(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandl
     if trailing_out == 0 || inside_out == 0 || metrics_out == 0 {
         return ctx.finish(E_POINTER);
     }
-    let Some((laid, units, format)) = layout_snapshot(ctx, this) else {
+    let Some((laid, units, advances)) = layout_snapshot(ctx, this) else {
         return ctx.finish(E_INVALIDARG);
     };
-    let advances = char_advances(&units, &format);
     let (line_index, top) = line_at(&laid, y);
     let line = laid.lines.get(line_index).copied().unwrap_or_default();
     let mut position = line.end.saturating_sub(line.newline);
@@ -5366,10 +5640,9 @@ fn hit_test_text_position(ctx: &mut HandlerContext<'_>, this: u64) -> Result<Win
     if point_x_out == 0 || point_y_out == 0 || metrics_out == 0 {
         return ctx.finish(E_POINTER);
     }
-    let Some((laid, units, format)) = layout_snapshot(ctx, this) else {
+    let Some((laid, _, advances)) = layout_snapshot(ctx, this) else {
         return ctx.finish(E_INVALIDARG);
     };
-    let advances = char_advances(&units, &format);
     let line_index = laid.line_of(text_position);
     let line = laid.lines.get(line_index).copied().unwrap_or_default();
     let top = line_index as f32 * laid.line_height;
@@ -5408,15 +5681,15 @@ fn hit_test_text_position(ctx: &mut HandlerContext<'_>, this: u64) -> Result<Win
     ctx.finish(S_OK)
 }
 
-/// The measured layout plus the string and format the hit tests need.
+/// The measured layout plus the string and advances the hit tests need.
 fn layout_snapshot(
     ctx: &mut HandlerContext<'_>,
     this: u64,
-) -> Option<(LaidOut, Vec<u16>, TextFormatRecord)> {
+) -> Option<(LaidOut, Vec<u16>, Vec<(usize, usize, f32)>)> {
     let laid = laid_out(ctx, this)?;
     let state = ctx.state.dwrite();
     let layout = state.layout(this)?;
-    Some((laid, layout.units.clone(), layout.format.clone()))
+    Some((laid, layout.units.clone(), char_advances(layout)))
 }
 
 // ── IDWriteTypography (6 slots) ────────────────────────────────────────────
@@ -5474,7 +5747,7 @@ fn dispatch_typography(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
     }
 }
 
-// ── IDWriteRenderingParams (8 slots) ───────────────────────────────────────
+// ── IDWriteRenderingParams (11 slots) ───────────────────────────────────────
 
 /// `IDWriteRenderingParams`.
 fn dispatch_rendering_params(
@@ -5497,8 +5770,13 @@ fn dispatch_rendering_params(
         5 => finish_f32(ctx, params.clear_type_level),
         // 6: GetPixelGeometry()
         6 => ctx.finish(u64::from(params.pixel_geometry)),
-        // 7: GetRenderingMode()
-        7 => ctx.finish(u64::from(params.rendering_mode)),
+        // 7: GetRenderingMode(); 10: GetRenderingMode1()
+        7 | 10 => ctx.finish(u64::from(params.rendering_mode)),
+        // 8: GetGrayscaleEnhancedContrast()
+        8 => finish_f32(ctx, params.grayscale_enhanced_contrast),
+        // 9: GetGridFitMode() — `DWRITE_GRID_FIT_MODE_DEFAULT`; the mode a guest
+        // creates its parameters with is not kept, nothing here hints.
+        9 => ctx.finish(0),
         _ => ctx.finish(E_NOTIMPL),
     }
 }
@@ -5867,7 +6145,7 @@ mod tests {
             call(
                 &mut engine,
                 &mut state,
-                "IDWriteTextFormat::Slot34",
+                "IDWriteTextFormat::Slot22",
                 &[format]
             ),
             600,
@@ -5877,7 +6155,7 @@ mod tests {
             call(
                 &mut engine,
                 &mut state,
-                "IDWriteTextFormat::Slot35",
+                "IDWriteTextFormat::Slot23",
                 &[format]
             ),
             1
@@ -5886,7 +6164,7 @@ mod tests {
             call(
                 &mut engine,
                 &mut state,
-                "IDWriteTextFormat::Slot36",
+                "IDWriteTextFormat::Slot24",
                 &[format]
             ),
             5
@@ -5895,7 +6173,7 @@ mod tests {
         let returned = call(
             &mut engine,
             &mut state,
-            "IDWriteTextFormat::Slot37",
+            "IDWriteTextFormat::Slot25",
             &[format],
         );
         let bits = u32::try_from(returned & 0xFFFF_FFFF).expect("low dword");
@@ -5912,30 +6190,119 @@ mod tests {
             "a float return rides XMM0"
         );
 
-        // SetFontSize takes its float in XMM1 and re-reads as the new size.
+        // A layout inherits the 28 format slots, and its own setters start
+        // after them: SetFontSize(size in XMM1, { start, length }) is 35.
+        write_units(&mut engine, BUF + 0x80, "abcd");
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFactory::Slot18",
+                &[factory, BUF + 0x80, 4, format, 0, 0, BUF + 0x20],
+            ),
+            0
+        );
+        let layout = read_u64(&mut engine, BUF + 0x20);
         let mut snapshot = engine.snapshot_thread_context();
         if let Some(slot) = snapshot.xmm.get_mut(1) {
             *slot = u128::from(24.0_f32.to_bits());
         }
         engine.restore_thread_context(&snapshot);
+        let middle = 1 | (2 << 32);
         assert_eq!(
             call(
                 &mut engine,
                 &mut state,
-                "IDWriteTextFormat::Slot24",
-                &[format]
+                "IDWriteTextLayout::Slot35",
+                &[layout, 0, middle],
             ),
             0
         );
-        let returned = call(
-            &mut engine,
-            &mut state,
-            "IDWriteTextFormat::Slot37",
-            &[format],
-        );
+        // GetFontSize(position, size, range) is 50.
+        for (position, size, range) in [
+            (0, font_size, 1_u64 << 32),
+            (2, 24.0, middle),
+            (3, font_size, 3 | (1 << 32)),
+        ] {
+            assert_eq!(
+                call(
+                    &mut engine,
+                    &mut state,
+                    "IDWriteTextLayout::Slot50",
+                    &[layout, position, BUF + 0x20, BUF + 0x28],
+                ),
+                0
+            );
+            assert_eq!(f32::from_bits(read_u32(&mut engine, BUF + 0x20)), size);
+            assert_eq!(read_u64(&mut engine, BUF + 0x28), range);
+        }
+        // GetLineMetrics(metrics, count, actual) is 59 and writes 24 bytes.
+        engine
+            .mem_write(BUF + 0x100, &[0xAA; 32])
+            .expect("fill the buffer");
         assert_eq!(
-            f32::from_bits(u32::try_from(returned & 0xFFFF_FFFF).expect("low dword")),
-            24.0
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteTextLayout::Slot59",
+                &[layout, BUF + 0x100, 1, BUF + 0x20],
+            ),
+            0
+        );
+        assert_eq!(read_u32(&mut engine, BUF + 0x100), 4);
+        assert_eq!(read_u64(&mut engine, BUF + 0x118), 0xAAAA_AAAA_AAAA_AAAA);
+    }
+
+    /// The way gpui picks a font: the collection's set, its matches, the first
+    /// one's face, which is one object however often it is asked for.
+    #[test]
+    fn a_font_set_finds_the_closest_face() {
+        let (mut engine, mut state) = setup();
+        let factory = factory(&mut engine, &mut state);
+        if super::canonical_family(super::font_db(), "Menlo").is_none() {
+            return; // No such font on this host.
+        }
+        write_units(&mut engine, BUF, "Menlo");
+        let out = BUF + 0x20;
+        let mut make = |name: &str, args: &[u64]| {
+            assert_eq!(call(&mut engine, &mut state, name, args), 0, "{name}");
+            read_u64(&mut engine, out)
+        };
+        let system = make("IDWriteFactory::Slot38", &[factory, 0, out, 0]);
+        let set = make("IDWriteFontCollection::Slot7", &[system, out]);
+        let found = make("IDWriteFontSet::Slot11", &[set, BUF, 700, 5, 0, out]);
+        let reference = make("IDWriteFontSet::Slot4", &[found, 0, out]);
+        let face = make("IDWriteFontFaceReference::Slot3", &[reference, out]);
+        assert_eq!(
+            make("IDWriteFontFaceReference::Slot3", &[reference, out]),
+            face
+        );
+        let builder = make("IDWriteFactory::Slot43", &[factory, out]);
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFontSetBuilder::Slot5",
+                &[builder, found]
+            ),
+            0
+        );
+        write_units(&mut engine, BUF, "No Such Font");
+        let mut make = |name: &str, args: &[u64]| {
+            assert_eq!(call(&mut engine, &mut state, name, args), 0, "{name}");
+            read_u64(&mut engine, out)
+        };
+        let own = make("IDWriteFontSetBuilder::Slot6", &[builder, out]);
+        let none = make("IDWriteFontSet::Slot11", &[own, BUF, 400, 5, 0, out]);
+        let weight = call(&mut engine, &mut state, "IDWriteFontFace::Slot37", &[face]);
+        assert_eq!(weight, 700);
+        assert_eq!(
+            call(&mut engine, &mut state, "IDWriteFontSet::Slot3", &[none]),
+            0
+        );
+        assert_ne!(
+            call(&mut engine, &mut state, "IDWriteFontSet::Slot3", &[own]),
+            0
         );
     }
 
@@ -6396,7 +6763,7 @@ mod tests {
             font_size: 12.0,
             ..TextFormatRecord::default()
         };
-        let laid = measure(&[], &format, f32::INFINITY);
+        let laid = measure(&[], &format, &[], f32::INFINITY);
         assert_eq!(laid.lines.len(), 1);
         assert_eq!(laid.width, 0.0);
         assert!(laid.line_height >= 0.0);
@@ -6411,7 +6778,6 @@ mod tests {
             width_including_trailing: 15.0,
             line_height: 10.0,
             ascent: 8.0,
-            descent: 2.0,
         };
         let bytes = text_metrics_bytes(&laid, 40.0, 20.0);
         assert_eq!(bytes.len(), 36);
@@ -6428,7 +6794,7 @@ mod tests {
     fn find_family_name_is_case_insensitive_and_reports_a_miss() {
         let record = CollectionRecord {
             families: Some(vec!["Helvetica".to_owned(), "Zapfino".to_owned()]),
-            custom: Vec::new(),
+            custom: std::sync::Arc::default(),
         };
         assert_eq!(find_family(&record, "helvetica"), Some((0, true)));
         assert_eq!(find_family(&record, "ZAPFINO"), Some((1, true)));
@@ -6439,7 +6805,7 @@ mod tests {
     fn unknown_family_names_fall_back_to_the_synthetic_entry() {
         let record = CollectionRecord {
             families: Some(vec![super::DEFAULT_FAMILY.to_owned()]),
-            custom: Vec::new(),
+            custom: std::sync::Arc::default(),
         };
         assert_eq!(find_family(&record, "Segoe UI"), Some((0, true)));
         assert_eq!(find_family(&record, "segoe ui"), Some((0, true)));
@@ -6537,6 +6903,27 @@ mod tests {
         file.extend(b"data");
         let table = super::sfnt_table_bytes(&file, 0, b"cmap");
         assert_eq!(table.as_deref(), Some(b"data".as_slice()));
+    }
+
+    #[test]
+    fn face_metrics_carry_a_glyph_box_in_left_top_right_bottom_order() {
+        let (mut engine, mut state) = setup();
+        let (_, face, ..) = face_with_table(&mut engine, &mut state, b"head");
+        assert_eq!(
+            call(
+                &mut engine,
+                &mut state,
+                "IDWriteFontFace::Slot18",
+                &[face, BUF + 0x80],
+            ),
+            0
+        );
+        let [left, top] = [0x94, 0x96].map(|at| read_u32(&mut engine, BUF + at) as u16 as i16);
+        let [right, bottom] = [0x98, 0x9A].map(|at| read_u32(&mut engine, BUF + at) as u16 as i16);
+        assert!(
+            left < right && bottom < top,
+            "{left} {top} {right} {bottom}"
+        );
     }
 
     #[test]
