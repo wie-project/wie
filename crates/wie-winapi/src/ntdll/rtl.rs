@@ -79,7 +79,7 @@ const GPR_R12: usize = 12;
 ///
 /// Windows deliberately does not touch the thread last-error here (the caller
 /// gets the code as the return value), so neither does this.
-pub(super) fn handle_rtl_nt_status_to_dos_error(
+pub(crate) fn handle_rtl_nt_status_to_dos_error(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let status = ctx
