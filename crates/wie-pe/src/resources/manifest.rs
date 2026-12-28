@@ -16,14 +16,47 @@ const CREATEPROCESS_MANIFEST_RESOURCE_ID: u16 = 1;
 /// Whether the process manifest of `image` depends on Common Controls 6.
 #[must_use]
 pub fn manifest_wants_common_controls_v6(image: &[u8], sections: &[PeSectionMap]) -> bool {
-    let Some(tree) = ResourceTree::new(image, sections) else {
-        return false;
-    };
-    let mut found = false;
-    tree.walk_leaves(RT_MANIFEST, |id, _lang, bytes| {
-        found |= id == CREATEPROCESS_MANIFEST_RESOURCE_ID && requests_common_controls_v6(bytes);
-    });
-    found
+    process_manifests(image, sections)
+        .iter()
+        .any(|manifest| requests_common_controls_v6(manifest))
+}
+
+/// The names of the assemblies in the process manifest of `image`, its own one
+/// included.
+#[must_use]
+pub fn manifest_assemblies(image: &[u8], sections: &[PeSectionMap]) -> Vec<String> {
+    process_manifests(image, sections)
+        .iter()
+        .flat_map(|manifest| assembly_names(manifest))
+        .collect()
+}
+
+fn process_manifests(image: &[u8], sections: &[PeSectionMap]) -> Vec<Vec<u8>> {
+    let mut manifests = Vec::new();
+    if let Some(tree) = ResourceTree::new(image, sections) {
+        tree.walk_leaves(RT_MANIFEST, |id, _lang, bytes| {
+            if id == CREATEPROCESS_MANIFEST_RESOURCE_ID {
+                manifests.push(bytes.to_vec());
+            }
+        });
+    }
+    manifests
+}
+
+/// The `name` of every `assemblyIdentity` that could be a folder's name.
+fn assembly_names(manifest: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(manifest);
+    let elements = text.split("<assemblyIdentity").skip(1);
+    elements
+        .filter_map(|element| {
+            let element = element.split('>').next()?;
+            let value = element.split_once("name=")?.1;
+            let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            let name = value.split(quote).nth(1)?;
+            let plain = !name.is_empty() && !name.contains(['\\', '/', ':']) && name != "..";
+            plain.then(|| name.to_owned())
+        })
+        .collect()
 }
 
 /// A substring test, not an XML parse: an `assemblyIdentity` element naming
@@ -39,7 +72,15 @@ fn requests_common_controls_v6(manifest: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::requests_common_controls_v6;
+    use super::{assembly_names, requests_common_controls_v6};
+
+    #[test]
+    fn assembly_names_are_read_but_no_paths() {
+        let manifest = br#"<assembly><assemblyIdentity type="win32" name="159.0.8154.113"
+            version="159.0.8154.113"/><assemblyIdentity version='1.0' name='Two Words'/>
+            <assemblyIdentity name="..\up"/><assemblyIdentity name=""/><assemblyIdentity/>"#;
+        assert_eq!(assembly_names(manifest), ["159.0.8154.113", "Two Words"]);
+    }
 
     #[test]
     fn the_common_controls_6_dependency_is_found() {
