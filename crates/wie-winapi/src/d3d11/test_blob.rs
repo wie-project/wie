@@ -723,6 +723,43 @@ const KIND_OUTPUT_CONTROL_POINT_ID: u32 = 22;
 const KIND_INPUT_CONTROL_POINT: u32 = 25;
 const KIND_DOMAIN_POINT: u32 = 28;
 
+/// A compute shader that copies the second half of element 1 of a structured
+/// buffer of 32-byte elements at `t0` to element 0 of `u0`.
+pub(super) fn structured_copy_shader() -> Vec<u8> {
+    let element = |index| immediate([index, 0, 0, 0]);
+    let tokens = vec![
+        vec![opcode(155, 4, 0), 1, 1, 1],
+        vec![opcode(104, 1, 1 << 11)],
+        // The compiler puts the stride in the word after the register.
+        declaration(162, &[binding(KIND_RESOURCE)(0), vec![32]], 0),
+        declaration(158, &[binding(KIND_UAV)(0), vec![16]], 0),
+        // `ld_structured r0.xyzw, l(1), l(16), t0.xyzw`.
+        declaration(
+            167,
+            &[
+                temp(0),
+                element(1),
+                element(16),
+                vec![swizzled(KIND_RESOURCE, [0, 1, 2, 3], 1), 0],
+            ],
+            0,
+        ),
+        // `store_structured u0.xyzw, l(0), l(0), r0.xyzw`.
+        declaration(
+            168,
+            &[
+                binding(KIND_UAV)(0),
+                element(0),
+                element(0),
+                temp_swizzled(0, [0, 1, 2, 3]),
+            ],
+            0,
+        ),
+        vec![opcode(62, 1, 0)],
+    ];
+    container(&[(b"SHEX", program(version(5, 5, 0), &tokens))])
+}
+
 fn control_point_input(point: u32, register: u32, mask: u8) -> Vec<u32> {
     vec![masked(KIND_INPUT_CONTROL_POINT, mask, 2), point, register]
 }
