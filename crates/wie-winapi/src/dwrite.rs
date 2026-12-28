@@ -32,10 +32,9 @@
 //! bytes. `GetGlyphRunOutline` traces each glyph with `ab_glyph`'s outlines
 //! and calls the guest's geometry sink back through a [`guest_call`] script
 //! (see [`font_face_get_glyph_run_outline`]). Fonts the guest
-//! supplies the bytes of are [`custom_font`]'s. What still needs a
-//! path-based font file or a bidi/script analyzer —
-//! `CreateFontFileReference`,
-//! `CreateTextAnalyzer`, `HitTestTextRange` — answers `E_NOTIMPL` with its
+//! supplies the bytes of are [`custom_font`]'s, and shaping for a guest that
+//! lays text out itself is [`text_analyzer`]'s. What is still missing —
+//! `HitTestTextRange` — answers `E_NOTIMPL` with its
 //! out-parameters nulled, so a caller sees "unsupported" and not a plausible
 //! lie.
 
@@ -43,6 +42,7 @@ mod custom_font;
 mod fallback;
 mod font_file;
 mod font_set;
+mod text_analyzer;
 mod text_draw;
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -284,7 +284,7 @@ const TEXT_LAYOUT_SLOTS: usize = 67;
 const TYPOGRAPHY_SLOTS: usize = 6;
 /// `IDWriteRenderingParams` up to `IDWriteRenderingParams3`: 8 + 1 + 1 + 1 slots.
 const RENDERING_PARAMS_SLOTS: usize = 11;
-const GLYPH_RUN_ANALYSIS_SLOTS: usize = 5;
+const GLYPH_RUN_ANALYSIS_SLOTS: usize = 6;
 const LOCALIZED_STRINGS_SLOTS: usize = 9;
 /// `IDWriteNumberSubstitution` is `IUnknown` alone.
 const NUMBER_SUBSTITUTION_SLOTS: usize = 3;
@@ -1686,6 +1686,7 @@ enum ObjectRecord {
     /// Opaque by design: the interface adds no method to `IUnknown`, and WIE's
     /// layout draws digits as they are written.
     NumberSubstitution,
+    TextAnalyzer,
     FontSet(font_set::FontSetRecord),
     FontSetBuilder(Vec<FontFaceRecord>),
     FaceReference(FontFaceRecord),
@@ -1751,6 +1752,7 @@ impl ObjectRecord {
             Self::GlyphRunAnalysis(_) => &[IID_IDWRITE_GLYPH_RUN_ANALYSIS],
             Self::LocalizedStrings(_) => &[IID_IDWRITE_LOCALIZED_STRINGS],
             Self::NumberSubstitution => &[IID_IDWRITE_NUMBER_SUBSTITUTION],
+            Self::TextAnalyzer => &[text_analyzer::IID_IDWRITE_TEXT_ANALYZER],
             Self::FontSet(_) => &[font_set::IID_IDWRITE_FONT_SET],
             Self::FontSetBuilder(_) => &[
                 font_set::IID_IDWRITE_FONT_SET_BUILDER,
@@ -1764,7 +1766,10 @@ impl ObjectRecord {
             Self::FontFallback(_) => &[fallback::IID_IDWRITE_FONT_FALLBACK],
             Self::FontFallbackBuilder(_) => &[fallback::IID_IDWRITE_FONT_FALLBACK_BUILDER],
             Self::FontFile(_) => &[font_file::IID_IDWRITE_FONT_FILE],
-            Self::FontFileLoader => &[font_file::IID_IDWRITE_FONT_FILE_LOADER],
+            Self::FontFileLoader => &[
+                font_file::IID_IDWRITE_FONT_FILE_LOADER,
+                font_file::IID_IDWRITE_LOCAL_FONT_FILE_LOADER,
+            ],
             Self::FontFileStream(_) => &[font_file::IID_IDWRITE_FONT_FILE_STREAM],
         }
     }
@@ -3042,6 +3047,54 @@ fn round_advances_to_pixels(rows: &mut [u8], units_per_em: f32, ppem: f32) {
     }
 }
 
+/// The first three arguments of the `GetGdiCompatible*` methods, `(emSize,
+/// pixelsPerDip, transform)`, as device pixels per em.
+fn pixels_per_em(ctx: &mut HandlerContext<'_>) -> Result<f32> {
+    let em_size = read_f32_arg(ctx, 1)?;
+    let pixels_per_dip = read_f32_arg(ctx, 2)?;
+    let transform_ptr = arg(&mut *ctx.engine, 3)?;
+    let m11 = if transform_ptr == 0 {
+        1.0
+    } else {
+        read_guest_f32(ctx, transform_ptr)?
+    };
+    Ok(em_size * pixels_per_dip * m11.abs())
+}
+
+/// `IDWriteFontFace1`'s advances, for `(glyphCount, glyphIndices,
+/// glyphAdvances)` from argument `first` on: in design units, and whole pixels
+/// at `ppem` if that is given.
+///
+/// shortcut: `isSideways` is ignored; read `vmtx` when vertical text needs it.
+fn glyph_advances(
+    ctx: &mut HandlerContext<'_>,
+    face: &FontFaceRecord,
+    first: usize,
+    ppem: Option<f32>,
+) -> Result<WinApiHandlerResult> {
+    let count = usize::try_from(read_u32_arg(ctx, first)?).unwrap_or(0);
+    let indices_ptr = arg(&mut *ctx.engine, first + 1)?;
+    let advances_ptr = arg(&mut *ctx.engine, first + 2)?;
+    if indices_ptr == 0 || advances_ptr == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let Some(font) = face.font() else {
+        return ctx.finish(E_FAIL);
+    };
+    let mut rows = glyph_metrics_rows(ctx, &font, indices_ptr, count)?;
+    if let Some(ppem) = ppem {
+        round_advances_to_pixels(&mut rows, font.units_per_em().unwrap_or(1000.0), ppem);
+    }
+    let advances: Vec<u8> = rows
+        .chunks_exact(28)
+        .filter_map(|row| row.get(4..8))
+        .flatten()
+        .copied()
+        .collect();
+    write_bytes(&mut *ctx.engine, advances_ptr, &advances)?;
+    ctx.finish(S_OK)
+}
+
 /// Build a `IDWriteTextFormat`-shaped object directly, for `d2d1`'s text tests.
 ///
 /// The DirectWrite factory path needs a guest string, a collection and the whole
@@ -3196,6 +3249,7 @@ pub fn dispatch_dwrite(
                     None => ctx.finish(E_NOTIMPL)?,
                 }
             }
+            "IDWriteTextAnalyzer" => text_analyzer::dispatch(ctx, slot)?,
             "IDWriteFontFallback" => fallback::dispatch_font_fallback(ctx, slot)?,
             "IDWriteFontFallbackBuilder" => fallback::dispatch_font_fallback_builder(ctx, slot)?,
             "IDWriteFontSet" => font_set::dispatch_font_set(ctx, slot)?,
@@ -3435,7 +3489,7 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
         // 5, 6: Register/UnregisterFontCollectionLoader(loader) — see 13, 14.
         5 | 6 => ctx.finish(S_OK),
         // 7: CreateFontFileReference(path, lastWriteTime, ppFile)
-        7 => not_implemented(ctx, 3),
+        7 => font_file::factory_create_file(ctx),
         // 8: CreateCustomFontFileReference(key, keySize, loader, ppFile)
         8 => custom_font::factory_create_custom_file(ctx),
         // 9: CreateFontFace(type, files, count, index, simulations, ppFace)
@@ -3548,7 +3602,7 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
         // 20: CreateEllipsisTrimmingSign(format, ppSign)
         20 => not_implemented(ctx, 2),
         // 21: CreateTextAnalyzer(ppAnalyzer)
-        21 => not_implemented(ctx, 1),
+        21 => text_analyzer::factory_create(ctx),
         // 22: CreateNumberSubstitution(method, locale, ignoreUserOverride, ppSubstitution)
         22 => {
             if read_u32_arg(ctx, 1)? > NUMBER_SUBSTITUTION_TRADITIONAL {
@@ -3604,7 +3658,7 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
         // 32: CreateCustomRenderingParams(...) — same signature as slot 29.
         32 => create_custom_rendering_params(ctx, true, 8),
         // 33: CreateFontFaceReference(file, index, simulations, ppReference)
-        33 => not_implemented(ctx, 4),
+        33 => font_set::factory_create_face_reference(ctx, 4),
         // 34: CreateFontFaceReference(filePath, lastWriteTime, index, simulations,
         //     ppReference)
         34 => not_implemented(ctx, 5),
@@ -3647,7 +3701,7 @@ fn dispatch_factory(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHand
         // ── IDWriteFactory6 ────────────────────────────────────────────────
         // 48: CreateFontFaceReference(file, index, simulations, axisValues,
         //     axisCount, ppFaceReference)
-        48 => not_implemented(ctx, 6),
+        48 => font_set::factory_create_face_reference(ctx, 6),
         // 49: CreateFontResource(file, index, ppFontResource)
         49 => not_implemented(ctx, 3),
         // 50: GetSystemFontSet(includeDownloadable, ppFontSet)
@@ -4348,21 +4402,10 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
             let Some(font) = face.font() else {
                 return ctx.finish(E_FAIL);
             };
-            let em_size = read_f32_arg(ctx, 1)?;
-            let pixels_per_dip = read_f32_arg(ctx, 2)?;
-            let transform_ptr = arg(&mut *ctx.engine, 3)?;
-            let m11 = if transform_ptr == 0 {
-                1.0
-            } else {
-                read_guest_f32(ctx, transform_ptr)?
-            };
+            let ppem = pixels_per_em(ctx)?;
             let count = usize::try_from(glyph_count).unwrap_or(0);
             let mut out = glyph_metrics_rows(ctx, &font, indices_ptr, count)?;
-            round_advances_to_pixels(
-                &mut out,
-                font.units_per_em().unwrap_or(1000.0),
-                em_size * pixels_per_dip * m11.abs(),
-            );
+            round_advances_to_pixels(&mut out, font.units_per_em().unwrap_or(1000.0), ppem);
             write_bytes(&mut *ctx.engine, metrics_ptr, &out)?;
             ctx.finish(S_OK)
         }
@@ -4390,8 +4433,14 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
         21 => finish_unicode_ranges(ctx, &face.unicode_ranges()),
         // 22: IsMonospacedFont()
         22 => ctx.finish(0),
-        // 23, 24: GetDesignGlyphAdvances / GetGdiCompatibleGlyphAdvances
-        23 | 24 => ctx.finish(E_NOTIMPL),
+        // 23: GetDesignGlyphAdvances(glyphCount, glyphIndices, glyphAdvances, isSideways)
+        23 => glyph_advances(ctx, &face, 1, None),
+        // 24: GetGdiCompatibleGlyphAdvances(emSize, pixelsPerDip, transform,
+        //     useGdiNatural, isSideways, glyphCount, glyphIndices, glyphAdvances)
+        24 => {
+            let ppem = pixels_per_em(ctx)?;
+            glyph_advances(ctx, &face, 6, Some(ppem))
+        }
         // 25: GetKerningPairAdjustments(...)
         25 => ctx.finish(E_NOTIMPL),
         // 26: HasKerningPairs()
@@ -5828,6 +5877,28 @@ fn dispatch_glyph_run_analysis(
             }
             create_alpha_texture(ctx, &analysis, 2, 3, 4)
         }
+        // 5: GetAlphaBlendParams(renderingParams, gamma, enhancedContrast,
+        //     clearTypeLevel)
+        5 => {
+            let params = arg(&mut *ctx.engine, 1)?;
+            let Some(ObjectRecord::RenderingParams(params)) = ctx.state.dwrite().record(params)
+            else {
+                return ctx.finish(E_INVALIDARG);
+            };
+            let values = [
+                params.gamma,
+                params.enhanced_contrast,
+                params.clear_type_level,
+            ];
+            for (index, value) in (2..).zip(values) {
+                let out = arg(&mut *ctx.engine, index)?;
+                if out == 0 {
+                    return ctx.finish(E_POINTER);
+                }
+                write_u32(&mut *ctx.engine, out, value.to_bits())?;
+            }
+            ctx.finish(S_OK)
+        }
         _ => ctx.finish(E_NOTIMPL),
     }
 }
@@ -6924,6 +6995,66 @@ mod tests {
             left < right && bottom < top,
             "{left} {top} {right} {bottom}"
         );
+    }
+
+    /// Firefox asks a face for its path and draws with the font at that path.
+    #[test]
+    fn a_font_file_has_a_path_that_opens_the_same_face() {
+        let (mut engine, mut state) = setup();
+        let root = std::env::temp_dir().join(format!("wie-font-path-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("drive_c")).expect("bottle");
+        state.file_io.bottle_root = Some(root.clone());
+        state.file_io.volumes.bottle_root = Some(root.clone());
+        let (factory, face, ..) = face_with_table(&mut engine, &mut state, b"glyf");
+        let mut ok = |engine: &mut IcedCpu, name: &str, args: &[u64]| {
+            assert_eq!(call(engine, &mut state, name, args), 0, "{name}");
+        };
+        engine
+            .mem_write(BUF + 0x100, &1_u32.to_le_bytes())
+            .expect("count");
+        ok(
+            &mut engine,
+            "IDWriteFontFace::Slot4",
+            &[face, BUF + 0x100, BUF + 0x108],
+        );
+        let file = read_u64(&mut engine, BUF + 0x108);
+        ok(
+            &mut engine,
+            "IDWriteFontFile::Slot3",
+            &[file, BUF + 0x110, BUF + 0x118],
+        );
+        ok(&mut engine, "IDWriteFontFile::Slot4", &[file, BUF + 0x120]);
+        let key = read_u64(&mut engine, BUF + 0x110);
+        let loader = read_u64(&mut engine, BUF + 0x120);
+        ok(
+            &mut engine,
+            "IDWriteFontFileLoader::Slot5",
+            &[loader, key, 4, BUF + 0x200, 260],
+        );
+        ok(
+            &mut engine,
+            "IDWriteFactory::Slot7",
+            &[factory, BUF + 0x200, 0, BUF + 0x128],
+        );
+        let index = call(&mut engine, &mut state, "IDWriteFontFace::Slot5", &[face]);
+        let args = [factory, 1, 1, BUF + 0x128, index, 0, BUF + 0x130];
+        assert_eq!(
+            call(&mut engine, &mut state, "IDWriteFactory::Slot9", &args),
+            0
+        );
+        let opened = read_u64(&mut engine, BUF + 0x130);
+        let glyphs = [face, opened]
+            .map(|face| call(&mut engine, &mut state, "IDWriteFontFace::Slot9", &[face]));
+        assert_eq!(glyphs[0], glyphs[1], "the same font");
+        engine
+            .mem_write(BUF + 0x200, b"C\0:\0\\\0x\0\0\0")
+            .expect("path");
+        let args = [factory, BUF + 0x200, 0, BUF + 0x128];
+        assert_eq!(
+            call(&mut engine, &mut state, "IDWriteFactory::Slot7", &args),
+            super::font_file::DWRITE_E_FILENOTFOUND
+        );
+        std::fs::remove_dir_all(root).expect("clean up");
     }
 
     #[test]
