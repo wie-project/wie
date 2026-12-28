@@ -1158,6 +1158,7 @@ pub fn handle_wait_for_multiple_objects(
         let handle_va = handles_va.wrapping_add(u64::from(i).wrapping_mul(8));
         handles.push(read_u64(engine, handle_va)?);
     }
+    state.prepare_console_wait(&handles);
 
     // Fast path: already satisfied (no host park).
     if let Some(targets) = state.kernel.sync.wait_targets(&handles) {
@@ -1575,6 +1576,7 @@ pub(crate) fn handle_wait_for_single_object(
     let handle = engine.read_rcx()?;
     let timeout_raw = engine.read_rdx()?;
     let timeout_ms = u32::try_from(timeout_raw & u64::from(u32::MAX)).unwrap_or(0);
+    state.prepare_console_wait(&[handle]);
 
     // Fast path: already signaled — no park.
     let signaled = state
