@@ -51,6 +51,7 @@ fn every_reported_export_dispatches() {
         .mem_write(HEAP_CTRL, &HEAP_CTRL.to_le_bytes())
         .expect("seed heap bump cursor");
     let mut state = test_state();
+    let mut errors = Vec::new();
     for name in NTDL_EXPORTS {
         // These read a context, and there is none at address zero.
         if name == &"RtlRestoreContext" || name.starts_with("RtlVirtualUnwind") {
@@ -75,10 +76,14 @@ fn every_reported_export_dispatches() {
             // here — a NULL handle means the current process (Wine's own
             // contract), so the all-zero register set asks to terminate it.
             Err(error) if error.downcast_ref::<crate::WinApiControlSignal>().is_some() => continue,
-            Err(e) => panic!("{name} dispatch errored: {e}"),
+            Err(e) => {
+                errors.push(format!("{name}: {e}"));
+                continue;
+            }
         };
         assert!(result.is_some(), "{name} must be dispatched");
     }
+    assert!(errors.is_empty(), "{errors:#?}");
 }
 
 // ─── Handler smoke tests ───────────────────────────────────────────────
@@ -716,6 +721,21 @@ fn rtl_bitmap_trio_sets_tests_and_crosses_words() {
         1,
         "bit 8 is untouched"
     );
+
+    // A range with one bit set is not clear, and a search skips it.
+    write_regs(&mut engine, header, 6, 4, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlarebitsclear").return_value,
+        0
+    );
+    write_regs(&mut engine, header, 4, 1, 0);
+    assert_eq!(
+        dispatch(&mut engine, &mut state, "rtlfindclearbitsandset").return_value,
+        8
+    );
+    write_regs(&mut engine, header, 8, 4, 0);
+    dispatch(&mut engine, &mut state, "rtlclearbits");
+    assert_eq!(read_guest_u32(&mut engine, bits), 0b1111_1000);
 
     // A range that crosses the word boundary: bits 30..34.
     write_regs(&mut engine, header, 30, 4, 0);

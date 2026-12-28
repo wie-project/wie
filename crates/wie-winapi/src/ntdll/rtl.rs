@@ -164,14 +164,55 @@ pub(super) fn handle_rtl_initialize_bit_map(
     ctx.finish(0)
 }
 
-/// Handles `RtlSetBits(BitMapHeader, StartingIndex, NumberToSet)` — set a bit
-/// range. Bits run LSB-first inside each 32-bit word, as `RTL_BITMAP`
-/// documents.
+/// Handles `RtlSetBits(BitMapHeader, StartingIndex, NumberToSet)`.
 pub(super) fn handle_rtl_set_bits(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let header = ctx.engine.read_rcx()?;
+    let start = ctx.engine.read_rdx()?;
+    let count = ctx.engine.read_r8()?;
+    write_bits(&mut *ctx.engine, header, start, count, true)?;
+    ctx.finish(0)
+}
+
+/// Handles `RtlClearBits(BitMapHeader, StartingIndex, NumberToClear)`.
+pub(super) fn handle_rtl_clear_bits(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let header = ctx.engine.read_rcx()?;
+    let start = ctx.engine.read_rdx()?;
+    let count = ctx.engine.read_r8()?;
+    write_bits(&mut *ctx.engine, header, start, count, false)?;
+    ctx.finish(0)
+}
+
+/// Handles `RtlFindClearBitsAndSet(BitMapHeader, NumberToFind, HintIndex)`: the
+/// first clear run from the hint on, else from the start, or `0xFFFF_FFFF`.
+pub(super) fn handle_rtl_find_clear_bits_and_set(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let header = engine.read_rcx()?;
-    let start = engine.read_rdx()?;
-    let count = engine.read_r8()?;
+    let count = engine.read_rdx()? & u64::from(u32::MAX);
+    let (_, size_bits) = read_bit_map(engine, header)?;
+    let size = u64::from(size_bits);
+    let hint = Some(engine.read_r8()? & u64::from(u32::MAX))
+        .filter(|hint| *hint < size)
+        .unwrap_or(0);
+    for start in (hint..size).chain(0..hint) {
+        if are_all_bits_set(engine, header, start, count, false)? {
+            write_bits(engine, header, start, count, true)?;
+            return ctx.finish(start);
+        }
+    }
+    ctx.finish(u64::from(u32::MAX))
+}
+
+/// Set or clear a bit range. Bits run LSB-first inside each 32-bit word, as
+/// `RTL_BITMAP` documents.
+fn write_bits(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    header: u64,
+    start: u64,
+    count: u64,
+    set: bool,
+) -> Result<()> {
     let (buffer, size_bits) = read_bit_map(engine, header)?;
     let end = start.saturating_add(count).min(u64::from(size_bits));
     let mut index = start;
@@ -179,7 +220,7 @@ pub(super) fn handle_rtl_set_bits(ctx: &mut HandlerContext<'_>) -> Result<WinApi
         let word_va = buffer.wrapping_add((index / 32).wrapping_mul(4));
         let bit_in_word = index % 32;
         let take = (32 - bit_in_word).min(end - index);
-        let mut word = read_u32(engine, word_va)?;
+        let word = read_u32(engine, word_va)?;
         // `take` is 32 only when `bit_in_word` is 0, where the shift below
         // would overflow; `u32::MAX` covers exactly that case.
         let run_len = if take >= 32 {
@@ -187,11 +228,11 @@ pub(super) fn handle_rtl_set_bits(ctx: &mut HandlerContext<'_>) -> Result<WinApi
         } else {
             ((1_u32 << take) - 1) << bit_in_word
         };
-        word |= run_len;
+        let word = if set { word | run_len } else { word & !run_len };
         crate::guest_memory::write_u32(engine, word_va, word)?;
         index = index.saturating_add(take);
     }
-    ctx.finish(0)
+    Ok(())
 }
 
 /// Handles `RtlAreBitsClear(BitMapHeader, StartingIndex, Length)`.
@@ -255,7 +296,7 @@ fn are_all_bits_set(
         } else {
             ((1_u32 << take) - 1) << bit_in_word
         };
-        if want_set != (word & run_len == run_len) {
+        if word & run_len != if want_set { run_len } else { 0 } {
             return Ok(false);
         }
         index = index.saturating_add(take);
