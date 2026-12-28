@@ -126,6 +126,9 @@ pub struct DibSection {
     /// DIB with no palette (`biClrUsed` 0), which is every surface the blit lane
     /// rasterises today.
     pub color_table: Vec<u32>,
+    /// A bitmap in the screen's own format, or a monochrome one, that the guest
+    /// never sees the memory of. `CreateDIBSection` makes the other kind.
+    pub device: bool,
 }
 
 /// The color table a freshly created DIB carries: a linear grey ramp for a
