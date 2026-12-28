@@ -308,6 +308,8 @@ pub(crate) const COLOR_INFOBK: u32 = 24;
 
 pub mod accel;
 mod charfmt;
+mod compat;
+pub(crate) use compat::EXPORTS as COMPAT_EXPORTS;
 pub mod controls;
 pub mod dc;
 pub mod dde;
@@ -328,6 +330,8 @@ pub mod popup_menu;
 pub mod raw_input;
 pub mod rect;
 pub mod scancodes;
+mod scroll;
+pub use scroll::{ScrollBar, handle_set_scroll_info};
 pub mod stubs;
 pub mod window;
 pub mod wm;
@@ -880,6 +884,7 @@ pub(crate) fn create_window_record(
     };
     crate::present::peer_windows::register(handle, state.process.process_id, owner_tid, link);
     state.window_state().windows.push(WindowRecord {
+        scroll_bars: Default::default(),
         handle: crate::handles::Hwnd::from(handle),
         class_atom,
         class_name,
@@ -1042,8 +1047,10 @@ pub(crate) const EXPORTS: &[&str] = &[
     "checkdlgbutton",
     "checkradiobutton",
     "charlowera",
+    "charlowerbuffw",
     "charlowerw",
     "charnexta",
+    "charnextw",
     "charnextexa",
     "charpreva",
     "charprevexa",
@@ -1096,6 +1103,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getawarenessfromdpiawarenesscontext",
     "getdpifromdpiawarenesscontext",
     "getcaretpos",
+    "getclassinfoa",
+    "getclassinfoexa",
     "getclassinfoexw",
     "getclassinfow",
     "realgetwindowclassa",
@@ -1116,6 +1125,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getprocesswindowstation",
     "getthreaddesktop",
     "getuserobjectinformationw",
+    "setuserobjectinformationa",
+    "setuserobjectinformationw",
     "getrawinputbuffer",
     "getrawinputdata",
     "getrawinputdeviceinfoa",
@@ -1177,6 +1188,20 @@ pub(crate) const EXPORTS: &[&str] = &[
     "tounicode",
     "toascii",
     "createcursor",
+    "createicon",
+    "createacceleratortablea",
+    "createacceleratortablew",
+    "begindeferwindowpos",
+    "deferwindowpos",
+    "enddeferwindowpos",
+    "showwindowasync",
+    "invalidatergn",
+    "vkkeyscana",
+    "vkkeyscanw",
+    "vkkeyscanexa",
+    "vkkeyscanexw",
+    "getclipboardviewer",
+    "getinputstate",
     "ishungappwindow",
     "setclipboardviewer",
     "changeclipboardchain",
@@ -1290,7 +1315,6 @@ pub(crate) const EXPORTS: &[&str] = &[
     "physicaltologicalpointforpermonitordpi",
     "setclasslongw",
     "setmenuinfo",
-    "setscrollrange",
     "setwindowshookexa",
     "showownedpopups",
     "countclipboardformats",
@@ -1322,7 +1346,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "checkradiobutton" => dialog::handle_check_radio_button,
 
-        "copyimage" => stubs::handle_copy_image,
+        "copyimage" => icons::handle_copy_image,
 
         "createiconfromresource" => icons::handle_create_icon_from_resource,
 
@@ -1362,6 +1386,10 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "getclassinfoexw" => stubs::handle_get_class_info_ex_w,
 
         "getclassinfow" => stubs::handle_get_class_info_w,
+
+        "getclassinfoexa" => stubs::handle_get_class_info_ex_a,
+
+        "getclassinfoa" => stubs::handle_get_class_info_a,
 
         // The class a superclassed system control derives from; WIE models no
         // superclassing, so a window's own class is the answer.
@@ -1427,6 +1455,9 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "getthreaddesktop" => stubs::handle_get_thread_desktop,
 
+        "setuserobjectinformationa" | "setuserobjectinformationw" => {
+            stubs::handle_set_user_object_information
+        }
         "getuserobjectinformationw" => stubs::handle_get_user_object_information_w,
 
         "getsubmenu" => menu::handle_get_sub_menu,
@@ -1525,6 +1556,28 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "tounicode" => input::handle_to_unicode,
         "toascii" => input::handle_to_ascii,
         "createcursor" => icons::handle_create_cursor,
+
+        "createicon" => icons::handle_create_icon,
+
+        "createacceleratortablea" | "createacceleratortablew" => {
+            accel::handle_create_accelerator_table
+        }
+
+        // The batch needs no record: every `DeferWindowPos` moves its window.
+        "begindeferwindowpos" | "enddeferwindowpos" => |ctx| ctx.finish(1),
+
+        "deferwindowpos" => window::handle_defer_window_pos,
+
+        "showwindowasync" => window::handle_show_window,
+
+        // The whole window, as for a rectangle: no partial regions are tracked.
+        "invalidatergn" => window::handle_invalidate_rect,
+
+        "vkkeyscana" | "vkkeyscanw" | "vkkeyscanexa" | "vkkeyscanexw" => input::handle_vk_key_scan,
+
+        "getclipboardviewer" => input::handle_answer_zero,
+
+        "getinputstate" => stubs::handle_get_input_state,
         // No window hangs, and nobody else watches the clipboard.
         "ishungappwindow" | "setclipboardviewer" | "changeclipboardchain" => {
             input::handle_answer_zero
@@ -1571,7 +1624,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "equalrect" => rect::handle_equal_rect,
 
-        "framerect" => stubs::handle_frame_rect,
+        "framerect" => draw::handle_frame_rect,
 
         "getcaretblinktime" => stubs::handle_get_caret_blink_time,
 
@@ -1579,7 +1632,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "getguiresources" => stubs::handle_get_gui_resources,
 
-        "geticoninfo" => stubs::handle_get_icon_info,
+        "geticoninfo" => icons::handle_get_icon_info,
 
         "getkeyboardlayoutnamew" => stubs::handle_get_keyboard_layout_name_w,
 
@@ -1603,7 +1656,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "getwindowrgn" => stubs::handle_get_window_rgn,
 
-        "invertrect" => stubs::handle_invert_rect,
+        "invertrect" => draw::handle_invert_rect,
 
         "isrectempty" => rect::handle_is_rect_empty,
 
@@ -1676,11 +1729,13 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "getmenustringw" => |ctx| menu::handle_get_menu_string(ctx, true),
 
         "mapvirtualkeyexa" => stubs::handle_map_virtual_key_ex_w,
-        "setscrollrange" => stubs::handle_accept_true,
         "setwindowshookexa" => misc::handle_set_windows_hook_ex_w,
         "showownedpopups" => window::handle_show_owned_popups,
 
-        _ => return charfmt::soft_handler(name),
+        _ => {
+            return charfmt::soft_handler(name)
+                .or_else(|| crate::soft_dispatch::find(compat::DISPATCH, name));
+        }
     };
     Some(handler)
 }
