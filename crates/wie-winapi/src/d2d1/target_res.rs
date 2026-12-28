@@ -385,11 +385,7 @@ pub(super) fn dispatch_misc(
             let out = ptr_arg(ctx, 1)?;
             super::mesh::create_mesh(ctx, out)
         }
-        // 55: GetMaximumBitmapSize(this, size)
-        _ => {
-            let out = ptr_arg(ctx, 1)?;
-            crate::guest_memory::write_u32(&mut *ctx.engine, out, 16_384)?;
-            ctx.finish(S_OK)
-        }
+        // 55: GetMaximumBitmapSize(this)
+        _ => ctx.finish(16_384),
     }
 }

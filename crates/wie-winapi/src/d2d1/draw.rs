@@ -162,13 +162,11 @@ fn record(ctx: &mut HandlerContext<'_>, this: u64, triangles: Vec<[Point; 3]>, p
 
 /// `DrawLine(this, x1, y1, x2, y2, brush, strokeWidth, strokeStyle)`.
 pub(crate) fn draw_line(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinApiHandlerResult> {
-    let x1 = f32_arg(ctx, 1)?;
-    let y1 = f32_arg(ctx, 2)?;
-    let x2 = f32_arg(ctx, 3)?;
-    let y2 = f32_arg(ctx, 4)?;
-    let brush = ptr_arg(ctx, 5)?;
-    let stroke_width = f32_arg(ctx, 6)?;
-    let style_address = ptr_arg(ctx, 7)?;
+    let from = super::point_arg(ctx, 1)?;
+    let to = super::point_arg(ctx, 2)?;
+    let brush = ptr_arg(ctx, 3)?;
+    let stroke_width = f32_arg(ctx, 4)?;
+    let style_address = ptr_arg(ctx, 5)?;
     let style = stroke_style_of(ctx, style_address);
     let Some(device) = target_device(ctx, this) else {
         return ctx.finish(E_INVALIDARG);
@@ -177,7 +175,7 @@ pub(crate) fn draw_line(ctx: &mut HandlerContext<'_>, this: u64) -> Result<WinAp
         return ctx.finish(E_INVALIDARG);
     };
     let triangles = stroke_triangles(
-        &line_path(Point::new(x1, y1), Point::new(x2, y2)),
+        &line_path(from, to),
         &device,
         &style,
         stroke_width,
