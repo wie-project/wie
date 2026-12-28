@@ -190,6 +190,23 @@ fn duplicate_process_pid(state: &WinApiState, handle: u64) -> std::result::Resul
     }
 }
 
+/// The object behind `GetCurrentProcess()` (`-1`) or `GetCurrentThread()` (`-2`).
+fn pseudo_object(state: &mut WinApiState, handle: u64) -> crate::KernelObject {
+    let sync = &mut state.kernel.sync;
+    if handle == u64::MAX {
+        let process = sync
+            .own_process()
+            .unwrap_or_else(|| sync.register_process(state.process.process_id).1);
+        return crate::KernelObject::Process(process);
+    }
+    let tid = state.kernel.threads.current_tid();
+    let thread = sync.thread_by_tid(tid).unwrap_or_else(|| {
+        sync.register_thread(tid, wie_cpu::ThreadContext::default())
+            .1
+    });
+    crate::KernelObject::Thread(thread)
+}
+
 pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -266,7 +283,17 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
             return ctx.finish(0);
         }
     };
+    // The pseudo handles of the current process and thread are in no table.
+    let pseudo = source_pid == own_pid && source_handle >= u64::MAX - 1;
     if source_pid != own_pid || target_pid != own_pid {
+        // The runtime reads the source out of a table, after other threads may
+        // have run: give it a real handle of this thread's or process's, to take.
+        let (source_handle, close_source) = if pseudo {
+            let object = pseudo_object(state, source_handle);
+            (state.kernel.sync.insert(object), true)
+        } else {
+            (source_handle, close_source)
+        };
         // Cross-session: this handler cannot reach the other table, because it
         // runs with THIS session's state lock held and taking a second session
         // lock here is the two-lock shape that deadlocks when a parent and a
@@ -322,17 +349,8 @@ pub(crate) fn handle_duplicate_handle(ctx: &mut HandlerContext<'_>) -> Result<Wi
         return ctx.finish(1);
     }
 
-    // The pseudo handles of the current process and thread. Both give the
-    // calling thread's object: this session has none for its own process here.
-    let pseudo = source_handle == u64::MAX || source_handle == u64::MAX - 1;
     let object = if pseudo {
-        let tid = state.kernel.threads.current_tid();
-        let sync = &mut state.kernel.sync;
-        let thread = sync.thread_by_tid(tid).unwrap_or_else(|| {
-            sync.register_thread(tid, wie_cpu::ThreadContext::default())
-                .1
-        });
-        Ok(crate::KernelObject::Thread(thread))
+        Ok(pseudo_object(state, source_handle))
     } else {
         crate::xproc::describe_here(state, source_handle)
     };

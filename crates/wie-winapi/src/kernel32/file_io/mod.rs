@@ -46,6 +46,9 @@ pub fn handle_get_file_type(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         .context("failed to read RCX for GetFileType")?;
 
     let return_value = match handle {
+        FAKE_STDIN_HANDLE if crate::console::input_is_pipe() && state.console().pty.is_none() => {
+            FILE_TYPE_PIPE
+        }
         FAKE_STDIN_HANDLE | FAKE_STDOUT_HANDLE | FAKE_STDERR_HANDLE => FILE_TYPE_CHAR,
         // `NUL` is a character device, not a disk file: the CRT branches on
         // this to decide whether a handle can be sized and seeked, and the
