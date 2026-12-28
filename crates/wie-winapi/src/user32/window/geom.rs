@@ -11,7 +11,7 @@ use crate::user32::{
     COLOR_INACTIVECAPTION, COLOR_INFOBK, COLOR_MENUTEXT, COLOR_SCROLLBAR, COLOR_WINDOW,
     COLOR_WINDOWFRAME, COLOR_WINDOWTEXT, Context, FAKE_DESKTOP_WINDOW_HANDLE,
     FAKE_SYSTEM_COLOR_BRUSH_BASE, FAKE_WINDOW_HANDLE, HandlerContext, Result, WinApiHandlerResult,
-    WinApiState, WindowPlacement, is_known_window, low_i32, read_u32, window_client_size,
+    WinApiState, WindowPlacement, is_known_window, low_i32, read_u32, window_client_extent,
     with_typed_read, with_typed_write, write_guest_u32,
 };
 use crate::win64_args::{ArgReg, arg, read_arg};
@@ -27,7 +27,7 @@ pub fn handle_get_client_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let success = is_known_window(state, window_handle) && rect_va != 0;
 
     if success {
-        let (width, height) = window_client_size(state, window_handle);
+        let (width, height) = window_client_extent(state, window_handle);
         // One shared-lock borrow instead of four per-field writes; the RECT
         // layout + pinned offsets live in `crate::guest_layout::WinRect`.
         with_typed_write::<WinRect, _, _>(engine, rect_va, |rect| {
@@ -450,7 +450,7 @@ pub fn handle_get_window_placement(ctx: &mut HandlerContext<'_>) -> Result<WinAp
             window.window_y,
             window.window_width,
             window.window_height,
-            u32::from(window.window_visible),
+            1,
         ))
     } else {
         find_window(state, window_handle).map(|window| {
@@ -459,10 +459,10 @@ pub fn handle_get_window_placement(ctx: &mut HandlerContext<'_>) -> Result<WinAp
                 window
                     .restore_rect
                     .unwrap_or((window.x, window.y, window.width, window.height));
-            // SW_SHOWMINIMIZED / SW_SHOWMAXIMIZED / SW_SHOWNORMAL / SW_HIDE.
-            let show_cmd = if !window.visible {
-                0
-            } else if window.style & WS_MINIMIZE != 0 {
+            // SW_SHOWMINIMIZED / SW_SHOWMAXIMIZED / SW_SHOWNORMAL: Windows never
+            // answers SW_HIDE, and programs hand the answer back to show a
+            // window they created hidden.
+            let show_cmd = if window.style & WS_MINIMIZE != 0 {
                 2
             } else if window.style & WS_MAXIMIZE != 0 {
                 3
@@ -629,8 +629,8 @@ mod tests {
         COLOR_INFOBK, FAKE_DESKTOP_WINDOW_HANDLE, FAKE_WINDOW_HANDLE, find_window_mut,
         handle_adjust_window_rect, handle_client_to_screen, handle_get_client_rect,
         handle_get_window_thread_process_id, handle_screen_to_client, sys_color,
-        window_client_size,
     };
+    use crate::user32::window_client_size;
 
     use crate::user32::read_i32;
     use wie_cpu::{CpuEngine, IcedCpu};

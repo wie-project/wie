@@ -147,8 +147,10 @@ fn test_get_window_placement_fills_struct() {
     );
 }
 
+/// `showCmd` is how the window shows once shown: Windows never answers `SW_HIDE`,
+/// and a program that hands the placement back would hide its own window.
 #[test]
-fn test_get_window_placement_hidden_window_reports_sw_hide() {
+fn test_get_window_placement_hidden_window_reports_sw_shownormal() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     let hwnd = 0x6610_1000_u64;
@@ -172,8 +174,8 @@ fn test_get_window_placement_hidden_window_reports_sw_hide() {
     );
     assert_eq!(
         read_test_u32(&mut engine, placement_va + 8),
-        0,
-        "hidden window reports SW_HIDE"
+        1,
+        "hidden window reports SW_SHOWNORMAL"
     );
 }
 
