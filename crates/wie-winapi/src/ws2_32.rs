@@ -1263,12 +1263,15 @@ fn handle_gethostname_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 crate::soft_dispatch::soft_exports! {
     ("__wsafdisset", handle_wsa_fd_is_set),
     ("accept", handle_accept),
+    ("acceptex", overlapped::handle_accept_ex),
     ("bind", handle_bind),
     ("closesocket", handle_closesocket),
     ("connect", handle_connect),
     ("connectex", overlapped::handle_connect_ex),
+    ("disconnectex", overlapped::handle_disconnect_ex),
     ("freeaddrinfo", handle_freeaddrinfo),
     ("freeaddrinfow", handle_freeaddrinfo),
+    ("getacceptexsockaddrs", overlapped::handle_get_accept_ex_sockaddrs),
     ("getaddrinfo", handle_getaddrinfo),
     ("getaddrinfow", handle_getaddrinfow),
     ("gethostbyname", handle_gethostbyname),
@@ -6666,6 +6669,44 @@ mod tests {
         let mut got = [0_u8; 5];
         engine.mem_read(DATA, &mut got).expect("data");
         assert_eq!(&got, b"hello");
+
+        // `AcceptEx`: nobody calls at first, then one does.
+        write_args(&mut engine, [2, 1, 6, 0]);
+        let listener = dispatch(&mut engine, &mut state, "WSASocketW");
+        let accepted = dispatch(&mut engine, &mut state, "WSASocketW");
+        write_sockaddr_in(&mut engine, SCRATCH, 0, [127, 0, 0, 1]);
+        write_args(&mut engine, [listener, SCRATCH, 16, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "bind"), 0);
+        write_args(&mut engine, [listener, 5, 0, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "listen"), 0);
+        write_args(&mut engine, [listener, completion_port, 77, 0]);
+        assert_eq!(port(&mut engine, &mut state), completion_port);
+        write_args(&mut engine, [listener, accepted, DATA, 0]);
+        write_stack_args(&mut engine, &[32, 32, 0, OVERLAPPED]);
+        assert_eq!(dispatch(&mut engine, &mut state, "AcceptEx"), 0);
+        assert_eq!(state.process.last_error, WSA_IO_PENDING);
+        let Some(HostSocket::TcpListener(host)) = state.ws2().sockets.get(&listener) else {
+            panic!("a listener");
+        };
+        let caller = TcpStream::connect(host.local_addr().expect("address")).expect("call");
+        assert_eq!(next(&mut engine, &mut state, completion_port), (1, 0, 0));
+        assert!(matches!(
+            state.ws2().sockets.get(&accepted),
+            Some(HostSocket::TcpStream(_))
+        ));
+        write_args(&mut engine, [DATA, 0, 32, 32]);
+        write_stack_args(&mut engine, &[OUT, OUT + 8, OUT + 16, OUT + 24]);
+        let _void = dispatch(&mut engine, &mut state, "GetAcceptExSockaddrs");
+        let remote = read_u64(&mut engine, OUT + 16).expect("remote");
+        assert_eq!(remote, DATA + 32);
+        assert_eq!(read_u32(&mut engine, OUT + 24).expect("length"), 16);
+        let caller_port = caller.local_addr().expect("address").port();
+        assert_eq!(
+            read_u16(&mut engine, remote + 2)
+                .expect("port")
+                .swap_bytes(),
+            caller_port
+        );
 
         // Closing the socket ends the receive that is in flight.
         assert_eq!(receive(&mut engine, &mut state), SOCKET_ERROR);
