@@ -86,7 +86,7 @@ pub(crate) const SEED_SLOTS: usize = 4;
 /// the guest callee and no longer mean anything.
 pub(crate) type Seeds = [u64; SEED_SLOTS];
 
-/// One guest call's integer argument.
+/// One guest call's argument.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Arg {
     /// A literal value.
@@ -96,6 +96,9 @@ pub(crate) enum Arg {
     /// This is how a later call consumes an earlier one's out-parameter — the
     /// `IWICBitmapLock` from `Lock` — without the handler running in between.
     Scratch(u64),
+    /// The `float` in the low half of the `u64` at `frame.scratch + offset`,
+    /// passed in the XMM register of its position.
+    Float(u64),
 }
 
 /// What a failing `HRESULT` return does to the rest of the sequence.
@@ -456,6 +459,15 @@ fn enter(
     args: [Arg; 4],
 ) -> Result<()> {
     let mut values = [0_u64; 4];
+    if args.iter().any(|arg| matches!(arg, Arg::Float(_))) {
+        let mut context = engine.snapshot_thread_context();
+        for (register, arg) in context.xmm.iter_mut().zip(args) {
+            if let Arg::Float(_) = arg {
+                *register = u128::from(resolve_arg(engine, state.scratch, arg)?);
+            }
+        }
+        engine.restore_thread_context(&context);
+    }
     for (slot, arg) in values.iter_mut().zip(args) {
         *slot = resolve_arg(engine, state.scratch, arg)?;
     }
@@ -496,8 +508,10 @@ fn resolve(engine: &mut dyn CpuEngine, scratch: u64, object: u64, slot: u64) -> 
 fn resolve_arg(engine: &mut dyn CpuEngine, scratch: u64, arg: Arg) -> Result<u64> {
     match arg {
         Arg::Value(value) => Ok(value),
-        Arg::Scratch(offset) => read_u64(engine, scratch.saturating_add(offset))
-            .context("read a guest call argument from scratch"),
+        Arg::Scratch(offset) | Arg::Float(offset) => {
+            read_u64(engine, scratch.saturating_add(offset))
+                .context("read a guest call argument from scratch")
+        }
     }
 }
 
