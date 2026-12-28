@@ -54,6 +54,8 @@ impl WinMsg {
     pub const WM_IME_COMPOSITION: Self = Self(0x010F);
     pub const WM_RENDERFORMAT: Self = Self(0x0305);
     pub const WM_PRINT: Self = Self(0x0317);
+    /// `WM_NOTIFYFORMAT`: a common control asks for the text its notes carry.
+    pub const WM_NOTIFYFORMAT: Self = Self(0x0055);
     pub const WM_PRINTCLIENT: Self = Self(0x0318);
     pub const WM_CLIPBOARDUPDATE: Self = Self(0x031D);
     pub const WM_CONTEXTMENU: Self = Self(0x007B);

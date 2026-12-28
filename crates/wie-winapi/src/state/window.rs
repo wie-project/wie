@@ -305,6 +305,9 @@ pub struct WindowState {
     pub(crate) window_classes: Vec<WindowClassRecord>,
     pub(crate) next_window_handle: crate::handles::Hwnd,
     pub windows: Vec<WindowRecord>,
+    /// The places `SetWindowPos` gave children among their siblings, see
+    /// [`Self::child_rank`].
+    pub(crate) child_ranks: std::collections::HashMap<u64, i64>,
     /// Per-window UI state for built-in controls (pressed/focus/items).
     pub(crate) control_states:
         foldhash::HashMap<crate::handles::Hwnd, crate::user32::controls::ControlState>,
@@ -401,6 +404,32 @@ pub struct WindowState {
 }
 
 impl WindowState {
+    /// Where a child lies among its siblings, the topmost first. Windows puts a
+    /// new one below the others, so its handle tells until it is moved.
+    pub(crate) fn child_rank(&self, hwnd: u64) -> i64 {
+        let made = i64::try_from(hwnd).unwrap_or(i64::MAX);
+        self.child_ranks.get(&hwnd).copied().unwrap_or(made)
+    }
+
+    /// Move a child above or below its siblings.
+    ///
+    /// shortcut: only `HWND_TOP` and `HWND_BOTTOM` move one; place it after the
+    /// named sibling when a program stacks its panes that way.
+    pub(crate) fn restack_child(&mut self, hwnd: u64, insert_after: u64) {
+        const HWND_TOP: u64 = 0;
+        const HWND_BOTTOM: u64 = 1;
+        let ranks = self
+            .windows
+            .iter()
+            .map(|w| self.child_rank(w.handle.as_u64()));
+        let rank = match insert_after {
+            HWND_TOP => ranks.min().unwrap_or(0).saturating_sub(1),
+            HWND_BOTTOM => ranks.max().unwrap_or(0).saturating_add(1),
+            _ => return,
+        };
+        let _previous = self.child_ranks.insert(hwnd, rank);
+    }
+
     /// Bump the window-mirror revision — the one-liner every mirror-relevant
     /// mutation site calls so the `HandlerContext::finish` seam knows to
     /// rebuild the presenter-side projection (see `present::window_mirror`).
@@ -623,6 +652,7 @@ impl Default for WindowState {
             dialog_loop_code: 0..0,
             modal_frames: foldhash::HashMap::new(),
             next_window_class_atom: 0xC000,
+            child_ranks: std::collections::HashMap::new(),
             next_window_handle: crate::handles::Hwnd::from(0x0000_0000_6610_0000),
             next_menu_handle: crate::handles::Hmenu::from(0x0000_0000_6620_0000),
             next_accel_handle: crate::handles::Haccel::from(0x0000_0000_6640_0000),
@@ -1142,14 +1172,18 @@ pub struct QueuedWindowMessage {
 
 /// Registered fake USER32 hook.
 ///
-/// Only the handle. `SetWindowsHookExW`'s other four parameters (`idHook`,
-/// `lpfn`, `hmod`, `dwThreadId`) are validated at the handler but not kept:
-/// nothing in the emulator dispatches through a hook yet, so they were state
-/// with no reader. A field comes back when the code that reads it does.
+/// shortcut: only `WH_GETMESSAGE` hooks are called, add the others when a
+/// program needs one.
 #[derive(Debug, Clone)]
 pub struct WindowsHookRecord {
     /// Fake hook handle returned to the guest.
     pub handle: u64,
+    /// `idHook`, a `WH_*` value.
+    pub kind: i32,
+    /// `lpfn`, the hook procedure.
+    pub procedure: u64,
+    /// `dwThreadId`; 0 is every thread.
+    pub thread_id: u32,
 }
 
 /// Fake global atom table entry.
