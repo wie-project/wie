@@ -1,19 +1,25 @@
 //! CLI command implementations.
 
 mod apps;
+mod cabinet;
 mod dlls;
+mod inno;
 mod inspect;
 #[cfg(target_os = "macos")]
 mod launcher;
+mod msi;
+mod nsis;
+mod nsis_bzip2;
 mod run;
 mod snapshot;
 mod trace;
 mod util;
+mod wrapped;
 
 pub use apps::{
     InstalledApp, ResolvedTarget, apps_command, default_bottle_root, drive_c_dir, ensure_bottle,
-    install_command, install_into, is_gui_subsystem_pe, list_installed_apps, resolve_run_target,
-    uninstall_command, uninstall_from,
+    install_command, install_into, is_gui_subsystem_pe, list_installed_apps, register_new_apps,
+    resolve_run_target, stage_setup, uninstall_command, uninstall_from, unpack_setup,
 };
 pub use dlls::{
     ensure_for_exe as ensure_guest_dlls, fetch_command as dlls_fetch, list_command as dlls_list,
