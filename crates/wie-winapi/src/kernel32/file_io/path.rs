@@ -833,17 +833,25 @@ pub fn handle_path_alloc_combine(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         va => read_guest_utf16_lossy(engine, va, PATH_ARG_MAX),
     };
     let combined = combine_paths(&read(base_va)?, &read(more_va)?);
-    let mut units: Vec<u16> = combined.encode_utf16().collect();
+    let block = store_local_text(ctx, combined.encode_utf16().collect())?;
+    if block == 0 {
+        return ctx.finish(E_OUTOFMEMORY);
+    }
+    write_guest_u64(ctx.engine, out_va, block)?;
+    ctx.finish(0)
+}
+
+/// A new heap block with `units` and a NUL, for the guest to `LocalFree`; 0 when
+/// there is no memory.
+pub(crate) fn store_local_text(ctx: &mut HandlerContext<'_>, mut units: Vec<u16>) -> Result<u64> {
     units.push(0);
     let bytes = crate::guest_string::utf16_units_to_le(&units);
     let size = u64::try_from(bytes.len()).unwrap_or(0);
     let block = crate::kernel32::misc::allocate_fake_heap_block(&mut *ctx.engine, &ctx.heap, size);
-    if block == 0 {
-        return ctx.finish(E_OUTOFMEMORY);
+    if block != 0 {
+        ctx.engine.mem_write(block, &bytes)?;
     }
-    ctx.engine.mem_write(block, &bytes)?;
-    write_guest_u64(ctx.engine, out_va, block)?;
-    ctx.finish(0)
+    Ok(block)
 }
 
 // ── GetFinalPathNameByHandleW ───────────────────────────────────────────────
