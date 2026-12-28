@@ -344,8 +344,8 @@ pub(crate) fn dispatch(
             write_u32(&mut *ctx.engine, out, u32::from(contains))?;
             ctx.finish(S_OK)
         }
-        // 8: ComputeArea(this, worldTransform, flatteningTolerance, area)
-        8 => {
+        // 13: ComputeArea(this, worldTransform, flatteningTolerance, area)
+        13 => {
             let world = read_optional_matrix(ctx, 1)?;
             let tolerance = f32_arg(ctx, 2)?;
             let out = ptr_arg(ctx, 3)?;
@@ -356,8 +356,8 @@ pub(crate) fn dispatch(
             write_f32s(&mut *ctx.engine, out, &[filled_area(&contours)])?;
             ctx.finish(S_OK)
         }
-        // 9: ComputeLength(this, worldTransform, flatteningTolerance, length)
-        9 => {
+        // 14: ComputeLength(this, worldTransform, flatteningTolerance, length)
+        14 => {
             let world = read_optional_matrix(ctx, 1)?;
             let tolerance = f32_arg(ctx, 2)?;
             let out = ptr_arg(ctx, 3)?;
@@ -368,9 +368,9 @@ pub(crate) fn dispatch(
             write_f32s(&mut *ctx.engine, out, &[contours_length(&contours)])?;
             ctx.finish(S_OK)
         }
-        // 10: ComputePointAtLength(this, length, worldTransform,
+        // 15: ComputePointAtLength(this, length, worldTransform,
         //     flatteningTolerance, point, tangent)
-        10 => {
+        15 => {
             let distance = f32_arg(ctx, 1)?;
             let world = read_optional_matrix(ctx, 2)?;
             let tolerance = f32_arg(ctx, 3)?;
@@ -385,9 +385,9 @@ pub(crate) fn dispatch(
             write_point(&mut *ctx.engine, tangent_out, tangent)?;
             ctx.finish(S_OK)
         }
-        // 11: Widen(this, strokeWidth, strokeStyle, worldTransform,
+        // 16: Widen(this, strokeWidth, strokeStyle, worldTransform,
         //     flatteningTolerance, geometrySink)
-        11 => {
+        16 => {
             let stroke_width = f32_arg(ctx, 1)?;
             let style_address = ptr_arg(ctx, 2)?;
             let world = read_optional_matrix(ctx, 3)?;
@@ -419,12 +419,12 @@ pub(crate) fn dispatch(
             };
             write_path_to_sink(ctx, sink, flattened)
         }
-        // 13: Simplify(this, worldTransform, flatteningTolerance, geometrySink)
-        13 => super::mesh::simplify(ctx, this),
-        // 14: Tessellate(this, worldTransform, flatteningTolerance,
+        // 9: Simplify(this, worldTransform, flatteningTolerance, geometrySink)
+        9 => super::mesh::simplify(ctx, this),
+        // 10: Tessellate(this, worldTransform, flatteningTolerance,
         //     tessellationSink)
-        14 => super::mesh::tessellate(ctx, this),
-        // 15/16: CombineWithGeometry and CompareWithGeometry need boolean
+        10 => super::mesh::tessellate(ctx, this),
+        // 8: CompareWithGeometry and 11: CombineWithGeometry need boolean
         // geometry, which this module does not have.
         _ => ctx.finish(E_NOTIMPL),
     }
@@ -489,7 +489,7 @@ fn dispatch_shape_slot(
             ctx.finish(S_OK)
         }
         // ID2D1PathGeometry::GetSegmentCount(this, count)
-        (IFACE_PATH_GEOMETRY, 17) => {
+        (IFACE_PATH_GEOMETRY, 19) => {
             let out = ptr_arg(ctx, 1)?;
             let count = match ctx.state.d2d1().geometry(this).map(|g| g.kind.clone()) {
                 Some(GeometryKind::Path(path)) => path.segment_count(),
@@ -499,7 +499,7 @@ fn dispatch_shape_slot(
             ctx.finish(S_OK)
         }
         // ID2D1PathGeometry::GetFigureCount(this, count)
-        (IFACE_PATH_GEOMETRY, 18) => {
+        (IFACE_PATH_GEOMETRY, 20) => {
             let out = ptr_arg(ctx, 1)?;
             let count = match ctx.state.d2d1().geometry(this).map(|g| g.kind.clone()) {
                 Some(GeometryKind::Path(path)) => path.figure_count(),
@@ -509,7 +509,7 @@ fn dispatch_shape_slot(
             ctx.finish(S_OK)
         }
         // ID2D1PathGeometry::Open(this, geometrySink)
-        (IFACE_PATH_GEOMETRY, 19) => {
+        (IFACE_PATH_GEOMETRY, 17) => {
             let out = ptr_arg(ctx, 1)?;
             if out == 0 {
                 return ctx.finish(E_POINTER);
@@ -531,7 +531,7 @@ fn dispatch_shape_slot(
             ctx.finish(if address == 0 { E_POINTER } else { S_OK })
         }
         // ID2D1PathGeometry::Stream(this, geometrySink)
-        (IFACE_PATH_GEOMETRY, 20) => {
+        (IFACE_PATH_GEOMETRY, 18) => {
             let sink = ptr_arg(ctx, 1)?;
             let Some(path) = geometry_path(ctx, this) else {
                 return ctx.finish(E_INVALIDARG);
@@ -558,27 +558,23 @@ fn dispatch_shape_slot(
             write_matrix(&mut *ctx.engine, out, matrix)?;
             ctx.finish(S_OK)
         }
-        // ID2D1GeometryGroup::GetFillMode(this, fillMode)
+        // ID2D1GeometryGroup::GetFillMode(this)
         (IFACE_GEOMETRY_GROUP, 17) => {
-            let out = ptr_arg(ctx, 1)?;
             let fill_mode = match ctx.state.d2d1().geometry(this).map(|g| g.kind.clone()) {
                 Some(GeometryKind::Group { fill_mode, .. }) => fill_mode,
                 _ => FILL_MODE_ALTERNATE,
             };
-            write_u32(&mut *ctx.engine, out, fill_mode)?;
-            ctx.finish(S_OK)
+            ctx.finish(u64::from(fill_mode))
         }
-        // ID2D1GeometryGroup::GetSourceGeometryCount(this, count)
+        // ID2D1GeometryGroup::GetSourceGeometryCount(this)
         (IFACE_GEOMETRY_GROUP, 18) => {
-            let out = ptr_arg(ctx, 1)?;
             let count = match ctx.state.d2d1().geometry(this).map(|g| g.kind.clone()) {
                 Some(GeometryKind::Group { members, .. }) => {
                     u32::try_from(members.len()).unwrap_or(u32::MAX)
                 }
                 _ => 0,
             };
-            write_u32(&mut *ctx.engine, out, count)?;
-            ctx.finish(S_OK)
+            ctx.finish(u64::from(count))
         }
         // ID2D1GeometryGroup::GetSourceGeometries(this, geometries, count)
         (IFACE_GEOMETRY_GROUP, 19) => {
