@@ -967,6 +967,7 @@ mod tests {
             byte_len: 64,
             color_table: default_dib_color_table(bit_count),
             device: false,
+            view: 0,
         });
         let dc = state
             .gdi_state()

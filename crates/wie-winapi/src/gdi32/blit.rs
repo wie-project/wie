@@ -13,6 +13,8 @@ use crate::{
 };
 use wie_cpu::mask_bgra_to_0rgb;
 
+const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+
 /// ROP codes.
 pub(super) const SRCCOPY: u32 = 0x00CC_0020;
 const BLACKNESS: u32 = 0x0000_0042;
@@ -238,15 +240,51 @@ pub(crate) fn is_hidden_child(windows: &[WindowRecord], hwnd: crate::handles::Hw
     }
 }
 
+/// The part of a child that the windows around it leave visible, from its own
+/// corner; `None` when that is nothing.
+fn shown_part(windows: &[WindowRecord], hwnd: crate::handles::Hwnd) -> Option<IRect> {
+    let find = |handle| windows.iter().find(|window| window.handle == handle);
+    let mut window = find(hwnd)?;
+    let mut shown = IRect::from_xywh(0, 0, window.width, window.height);
+    let (mut left, mut top) = (0_i32, 0_i32);
+    while window.style & crate::user32::WS_CHILD != 0
+        && let Some(parent) = find(window.parent_handle)
+    {
+        left = left.saturating_sub(window.x);
+        top = top.saturating_sub(window.y);
+        let around = IRect::from_xywh(left, top, parent.width, parent.height);
+        shown = intersect_rect(shown, around);
+        window = parent;
+    }
+    (shown.width() > 0 && shown.height() > 0).then_some(shown)
+}
+
 /// [`resolve_window_ancestor`] for a window that something is drawn into:
 /// `None` for a hidden child, whose pixels would land on the windows that are
-/// shown.
+/// shown, and the size cut to what its parents show.
+///
+/// shortcut: a child that starts left of or above its parent still draws there;
+/// carry the whole rectangle in [`ResolvedWindow`] when a scrolled pane shows it.
 pub(crate) fn resolve_drawn_window(state: &mut WinApiState, hwnd: u64) -> Option<ResolvedWindow> {
     let windows = &state.window_state().windows;
     if is_hidden_child(windows, crate::handles::Hwnd::from(hwnd)) {
         return None;
     }
-    resolve_window_ancestor(state, hwnd)
+    let is_child = |window: &WindowRecord| window.style & crate::user32::WS_CHILD != 0;
+    let handle = crate::handles::Hwnd::from(hwnd);
+    let child = windows.iter().find(|window| window.handle == handle);
+    let shown = if child.is_some_and(is_child) {
+        Some(shown_part(windows, handle)?)
+    } else {
+        None
+    };
+    let mut resolved = resolve_window_ancestor(state, hwnd)?;
+    if let Some(shown) = shown {
+        let cut = |side: u32, end: i32| side.min(end.unsigned_abs());
+        resolved.dc_w = cut(resolved.dc_w, shown.right);
+        resolved.dc_h = cut(resolved.dc_h, shown.bottom);
+    }
+    Some(resolved)
 }
 
 /// Destination surface info for a window DC or a control paint.
@@ -363,7 +401,42 @@ pub(super) fn dest_rects(
             rects = subtract_rect(rects, child);
         }
     }
+    for sibling in rects_above(state.window_state(), dest_window.dc_window) {
+        rects = subtract_rect(rects, sibling);
+    }
     rects
+}
+
+/// The windows that cover `hwnd` where `WS_CLIPSIBLINGS` keeps it, or a window
+/// it is inside of, from drawing: rectangles from the corner of `hwnd`.
+///
+/// shortcut: only blits and fills keep out of them; clip text and icons too when
+/// a program draws those on a covered window without a buffer.
+fn rects_above(state: &crate::state::WindowState, hwnd: crate::handles::Hwnd) -> Vec<IRect> {
+    let find = |handle| state.windows.iter().find(|w| w.handle == handle);
+    let mut above = Vec::new();
+    let (mut left, mut top) = (0_i32, 0_i32);
+    let mut current = find(hwnd);
+    while let Some(window) = current
+        && window.style & crate::user32::WS_CHILD != 0
+    {
+        left = left.saturating_sub(window.x);
+        top = top.saturating_sub(window.y);
+        if window.style & WS_CLIPSIBLINGS != 0 {
+            let rank = state.child_rank(window.handle.as_u64());
+            let covers = |other: &&WindowRecord| {
+                other.parent_handle == window.parent_handle
+                    && other.visible
+                    && state.child_rank(other.handle.as_u64()) < rank
+            };
+            above.extend(state.windows.iter().filter(covers).map(|other| {
+                let (x, y) = (left.saturating_add(other.x), top.saturating_add(other.y));
+                IRect::from_xywh(x, y, other.width, other.height)
+            }));
+        }
+        current = find(window.parent_handle);
+    }
+    above
 }
 
 /// A resolved 32-bpp DIB surface behind an HDC.
@@ -1048,7 +1121,8 @@ pub fn handle_fill_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 #[cfg(test)]
 mod tests {
     use super::{
-        BLIT_SCRATCH, IRect, ancestor_offset, is_hidden_child, subtract_rect, with_blit_scratch,
+        BLIT_SCRATCH, IRect, WS_CLIPSIBLINGS, ancestor_offset, is_hidden_child, rects_above,
+        shown_part, subtract_rect, with_blit_scratch,
     };
     use crate::WindowRecord;
     use crate::handles::Hwnd;
@@ -1115,6 +1189,66 @@ mod tests {
         assert_eq!(hidden([true, false, true]), [false, true, true]);
         // A hidden top-level window is still drawn into, its children are not.
         assert_eq!(hidden([false, true, true]), [false, true, true]);
+    }
+
+    #[test]
+    fn a_sibling_above_keeps_its_pixels() {
+        let window = |handle: u64, parent: u64, x, width, style| WindowRecord {
+            handle: Hwnd::from(handle),
+            parent_handle: Hwnd::from(parent),
+            style: style | crate::user32::WS_CHILD,
+            x,
+            width,
+            height: 20,
+            visible: true,
+            ..Default::default()
+        };
+        let mut state = crate::test_support::test_state();
+        let state = state.window_state();
+        state.windows = vec![
+            window(11, 10, 0, 50, WS_CLIPSIBLINGS),
+            window(12, 10, 30, 50, WS_CLIPSIBLINGS),
+            window(13, 12, 5, 10, 0),
+        ];
+        let above =
+            |state: &mut crate::state::WindowState, handle| rects_above(state, Hwnd::from(handle));
+        // The older sibling is on top, also for what is inside the other one.
+        assert!(above(state, 11).is_empty());
+        assert_eq!(above(state, 12), [rect(-30, 0, 20, 20)]);
+        assert_eq!(above(state, 13), [rect(-35, 0, 15, 20)]);
+        state.restack_child(12, 0);
+        assert_eq!(above(state, 11), [rect(30, 0, 80, 20)]);
+        assert!(above(state, 12).is_empty());
+        state.restack_child(12, 1);
+        assert!(above(state, 11).is_empty());
+    }
+
+    #[test]
+    fn a_child_shows_no_more_than_its_parents_do() {
+        let window = |handle: u64, x, y, width, height| WindowRecord {
+            handle: Hwnd::from(handle),
+            parent_handle: Hwnd::from(handle - 1),
+            style: if handle == 1 {
+                0
+            } else {
+                crate::user32::WS_CHILD
+            },
+            x,
+            y,
+            width,
+            height,
+            ..Default::default()
+        };
+        let mut windows = vec![
+            window(1, 300, 300, 100, 100),
+            window(2, 10, 60, 80, 80),
+            window(3, 5, 5, 200, 10),
+        ];
+        let shown = |windows: &[WindowRecord]| shown_part(windows, Hwnd::from(3));
+        assert_eq!(shown(&windows), Some(rect(0, 0, 75, 10)));
+        // Notepad++ keeps its find bar in a strip without height.
+        windows[1].height = 0;
+        assert_eq!(shown(&windows), None);
     }
 
     #[test]

@@ -108,16 +108,22 @@ pub fn handle_set_miter_limit(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     finish_after_discarding(ctx, 3, TRUE)
 }
 
-/// Handles `GDI32.dll!SetDCBrushColor` — no DC brush color is tracked, so the
-/// previous color is reported as white (the `DC_BRUSH` stock color).
+/// Handles `GDI32.dll!SetDCBrushColor(HDC, COLORREF)`: the color of the stock
+/// `DC_BRUSH`; answers the previous one.
 pub fn handle_set_dc_brush_color(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    finish_after_discarding(ctx, 2, 0x00FF_FFFF)
+    let color = crate::kernel32::low_u32(ctx.engine.read_rdx()?, "SetDCBrushColor")?;
+    let new = swap_colorref(color);
+    let old = std::mem::replace(&mut ctx.state.gdi_state().dc_brush_color, new);
+    ctx.finish(u64::from(swap_colorref(old)))
 }
 
-/// Handles `GDI32.dll!SetDCPenColor` — no DC pen color is tracked, so the
-/// previous color is reported as black (the `DC_PEN` stock color).
+/// Handles `GDI32.dll!SetDCPenColor(HDC, COLORREF)`: the color of the stock
+/// `DC_PEN`; answers the previous one.
 pub fn handle_set_dc_pen_color(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    finish_after_discarding(ctx, 2, 0)
+    let color = crate::kernel32::low_u32(ctx.engine.read_rdx()?, "SetDCPenColor")?;
+    let new = swap_colorref(color);
+    let old = std::mem::replace(&mut ctx.state.gdi_state().dc_pen_color, new);
+    ctx.finish(u64::from(swap_colorref(old)))
 }
 
 /// Handles `GDI32.dll!SetBrushOrgEx` — writes the untracked origin as the
@@ -609,6 +615,7 @@ mod tests {
             byte_len: 0,
             color_table: Vec::new(),
             device: false,
+            view: 0,
         });
         let dc = state.gdi_state().alloc_dc(DcKind::Memory);
         if let Some(record) = state.gdi_state().find_dc_mut(dc) {
