@@ -174,6 +174,12 @@ fn read_target_bytes<'a>(
     }
 }
 
+/// The bytes of the file a caller names as it would a module, or `None`.
+pub(crate) fn read_module_file(state: &WinApiState, path: &str) -> Option<Vec<u8>> {
+    let full_path = resolve_guest_path(state, path);
+    read_target_bytes(state, &full_path).map(std::borrow::Cow::into_owned)
+}
+
 /// The raw `RT_VERSION` block of a PE image, or `None` when it has none.
 fn version_block_of(image: &[u8]) -> Option<std::sync::Arc<[u8]>> {
     let plan = wie_pe::pe_map_plan_from_bytes(image).ok()?;

@@ -16,19 +16,19 @@ use crate::guest_memory::{read_u32, read_u64, write_u32, write_u64};
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
-/// The first handle this module gives out.
-const ICON_HANDLE_BASE: u64 = 0x0000_0000_6601_0000;
+/// The first handle this module gives out, past the system color brushes.
+const ICON_HANDLE_BASE: u64 = 0x0000_0000_6602_0000;
 
 /// `RT_CURSOR`, `RT_ICON`, `RT_GROUP_CURSOR`, `RT_GROUP_ICON`.
 const RT_CURSOR: u16 = 1;
-const RT_ICON: u16 = 3;
+pub(super) const RT_ICON: u16 = 3;
 const RT_GROUP_CURSOR: u16 = 12;
-const RT_GROUP_ICON: u16 = 14;
+pub(super) const RT_GROUP_ICON: u16 = 14;
 
 /// The size of an icon or cursor at 96 DPI when the caller names none.
 pub(super) const DEFAULT_SIDE: i32 = 32;
 /// No icon is larger than this on a side.
-const MAX_SIDE: i32 = 1024;
+pub(super) const MAX_SIDE: i32 = 1024;
 
 /// One icon or cursor.
 #[derive(Clone, PartialEq, Eq)]
@@ -80,7 +80,7 @@ impl IconStore {
 }
 
 /// The pictures of a `GRPICONDIR` or `GRPCURSORDIR`: side, colour depth and id.
-fn group_entries(group: &[u8]) -> Vec<(u32, u16, u16)> {
+pub(super) fn group_entries(group: &[u8]) -> Vec<(u32, u16, u16)> {
     let word = |entry: &[u8], at: usize| {
         entry
             .get(at..at + 2)
@@ -108,7 +108,7 @@ fn group_entries(group: &[u8]) -> Vec<(u32, u16, u16)> {
 
 /// The id of the smallest picture that is at least `side` wide, or else of the
 /// largest one; the deepest colours win a tie.
-fn best_entry(entries: &[(u32, u16, u16)], side: u32) -> Option<u16> {
+pub(super) fn best_entry(entries: &[(u32, u16, u16)], side: u32) -> Option<u16> {
     let key = |&&(width, depth, _): &&(u32, u16, u16)| {
         let missing = side.saturating_sub(width);
         (missing, width, std::cmp::Reverse(depth))
