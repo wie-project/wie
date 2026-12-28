@@ -1343,6 +1343,16 @@ crate::soft_dispatch::soft_exports! {
     ("wsastringtoaddressa", handle_wsa_string_to_address_a),
     ("wsastringtoaddressw", handle_wsa_string_to_address_w),
     ("wsawaitformultipleevents", handle_wsa_wait_for_multiple_events),
+    ("freeaddrinfoexw", handle_wsa_nothing),
+    ("getaddrinfoexcancel", handle_wsa_nothing),
+    ("getaddrinfoexw", handle_get_addr_info_ex_w),
+    ("wsaduplicatesocketw", handle_wsa_not_supported),
+    ("wsaenumnamespaceprovidersw", handle_wsa_nothing),
+    ("wsaenumprotocolsw", handle_wsa_nothing),
+    ("wsasetservicew", handle_wsa_not_supported),
+    ("wscenumprotocols", handle_wsa_nothing),
+    ("wscgetproviderinfo", handle_wsa_not_supported),
+    ("wscgetproviderpath", handle_wsa_not_supported),
 }
 
 /// Dispatch a `WS2_32.dll` export by name (case-insensitive).
@@ -1697,6 +1707,10 @@ fn handle_accept(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     if err != 0 {
         return finish_wsa_error(engine, state, err);
     }
+    // The new socket has the properties of the listening one, this mode included.
+    let winsock = state.ws2();
+    let nonblocking = winsock.is_nonblocking(socket);
+    winsock.set_nonblocking(value, nonblocking);
     finish(engine, value)
 }
 
@@ -4523,6 +4537,21 @@ fn handle_wsa_wait_for_multiple_events(
     finish(&mut *ctx.engine, 0x102)
 }
 
+/// `WSAEOPNOTSUPP`: layered providers and handing sockets to another process.
+fn handle_wsa_not_supported(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    finish_wsa_error(&mut *ctx.engine, &mut *ctx.state, 10045)
+}
+
+/// No providers to list, and nothing to free or cancel.
+fn handle_wsa_nothing(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(0)
+}
+
+/// `GetAddrInfoExW`, which returns its error: callers then use `getaddrinfo`.
+fn handle_get_addr_info_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(10045)
+}
+
 #[cfg(test)]
 mod tests {
     //! Socket-model, address-layout and readiness tests for the Winsock lane.
@@ -6604,7 +6633,10 @@ mod tests {
         /// `GetQueuedCompletionStatus`: its answer, the bytes and the error.
         fn next(engine: &mut IcedCpu, state: &mut WinApiState, port: u64) -> (u64, u32, u32) {
             let mut answer = None;
+            let rsp = engine.read_rsp().expect("rsp");
             assert!(eventually(|| {
+                // Every answered call pops its return address.
+                engine.write_rsp(rsp).expect("rsp");
                 write_args(engine, [port, OUT, OUT + 8, OUT + 16]);
                 write_stack_args(engine, &[0]);
                 let mut ctx =

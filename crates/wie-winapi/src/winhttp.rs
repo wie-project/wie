@@ -119,6 +119,10 @@ crate::soft_dispatch::soft_exports! {
     ("winhttpsetstatuscallback", handle_win_http_set_status_callback),
     ("winhttpsettimeouts", handle_win_http_set_timeouts),
     ("winhttpwritedata", handle_win_http_write_data),
+    ("winhttpcreateproxyresolver", handle_win_http_no_resolver),
+    ("winhttpfreeproxyresult", handle_win_http_no_resolver),
+    ("winhttpgetproxyforurlex", handle_win_http_no_resolver),
+    ("winhttpgetproxyresult", handle_win_http_no_resolver),
 }
 
 /// Dispatch a `WINHTTP.dll` export by name (case-insensitive).
@@ -632,6 +636,12 @@ fn handle_win_http_get_ie_proxy(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 fn handle_win_http_cannot_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.state.set_last_error(ERROR_WINHTTP_CANNOT_CONNECT);
     ctx.finish(0)
+}
+
+/// The asynchronous proxy resolver, which answers with an error code: the plain
+/// `WinHttpGetProxyForUrl` finds no proxy script either.
+fn handle_win_http_no_resolver(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(u64::from(ERROR_WINHTTP_CANNOT_CONNECT))
 }
 
 #[cfg(test)]
