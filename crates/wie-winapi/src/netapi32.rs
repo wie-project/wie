@@ -38,6 +38,10 @@ crate::soft_dispatch::soft_exports! {
     ("netusergetinfo", handle_net_user_get_info),
     ("netusergetlocalgroups", handle_net_empty_enum),
     ("netwkstagetinfo", handle_net_wksta_get_info),
+    ("dsrolefreememory", handle_net_api_buffer_free),
+    ("dsrolegetprimarydomaininformation", handle_not_joined),
+    ("netfreeaadjoininformation", handle_net_api_buffer_free),
+    ("netgetaadjoininformation", handle_no_aad_join),
 }
 
 fn encode_wide_nul(text: &str) -> Vec<u8> {
@@ -281,4 +285,18 @@ fn handle_net_empty_enum(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 
 fn handle_ds_get_dc_name(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(ERROR_NO_SUCH_DOMAIN)
+}
+
+/// `DsRoleGetPrimaryDomainInformation`: `RPC_S_SERVER_UNAVAILABLE`, as on a
+/// machine without the role service.
+fn handle_not_joined(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(1722)
+}
+
+/// `NetGetAadJoinInformation(tenant, **information)`: `S_OK` and no information,
+/// which is how Windows says "not joined".
+fn handle_no_aad_join(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let out = ctx.engine.read_rdx()?;
+    write_u64(&mut *ctx.engine, out, 0)?;
+    ctx.finish(0)
 }

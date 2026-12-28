@@ -219,6 +219,10 @@ crate::soft_dispatch::soft_exports! {
     ("immsetcompositionwindow", handle_imm_set_composition_window),
     ("immsetopenstatus", handle_imm_set_false),
     ("immsetstatuswindowpos", handle_imm_set_false),
+    ("immgetcompositionfontw", handle_imm_set_false),
+    ("immgetdescriptionw", handle_imm_set_false),
+    ("immgetimefilenamew", handle_imm_get_ime_file_name_a),
+    ("immgetproperty", handle_imm_set_false),
 }
 
 /// Dispatch an `IMM32.dll` export by name (case-insensitive).
