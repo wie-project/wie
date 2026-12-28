@@ -364,10 +364,48 @@ fn load_image_menu(
     Ok(handle)
 }
 
+/// A copy of a class's `lpszMenuName` that lives as long as the class: the
+/// program may free its own once `RegisterClass` returns. A resource id is
+/// returned as it is, and an empty or unreadable name is no menu.
+pub(crate) fn keep_menu_name(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    heap: &std::sync::Mutex<crate::GuestHeap>,
+    name: u64,
+    wide: bool,
+) -> Result<u64> {
+    if name >> 16 == 0 {
+        return Ok(name);
+    }
+    let bytes = if wide {
+        let text = read_guest_utf16_lossy(engine, name, 256).unwrap_or_default();
+        let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        crate::guest_string::utf16_units_to_le(&units)
+    } else {
+        let mut text = Vec::new();
+        let mut unit = [0_u8];
+        while text.len() < 256
+            && engine.mem_read(name + text.len() as u64, &mut unit).is_ok()
+            && unit != [0]
+        {
+            text.extend(unit);
+        }
+        text.push(0);
+        text
+    };
+    if bytes.iter().all(|byte| *byte == 0) {
+        return Ok(0);
+    }
+    let copy = heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .alloc_coherent(engine, bytes.len() as u64);
+    if copy != 0 {
+        engine.mem_write(copy, &bytes)?;
+    }
+    Ok(copy)
+}
+
 /// The menu a class names by a string (`lpszMenuName`), or 0.
-///
-/// shortcut: the name is read when a window is created, not when the class is
-/// registered; copy it at registration if a program frees it in between.
 pub(crate) fn load_named_class_menu(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
