@@ -22,7 +22,6 @@ const BITMAP_STRUCT_SIZE: u64 = 32;
 #[expect(dead_code)]
 const FAKE_COMPATIBLE_DC_HANDLE: u64 = 0x0000_0000_6800_0100;
 const FAKE_PIXEL_COLOR: u64 = 0x0000_0000_00ff_00ff;
-const FAKE_GDI_BITMAP_HANDLE_BASE: u64 = 0x0000_0000_6800_2000;
 
 /// Handle of the stock `WHITE_BRUSH` (0x6800_5001, matches `GetStockObject`).
 pub(crate) const STOCK_WHITE_BRUSH_HANDLE: u64 = 0x0000_0000_6800_5001;
@@ -56,6 +55,10 @@ pub fn handle_get_object_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     handle_get_object_impl(ctx, "GetObjectW")
 }
 
+/// `sizeof(DIBSECTION)`: a `BITMAP`, a `BITMAPINFOHEADER`, three masks, a handle
+/// and an offset.
+const DIBSECTION_SIZE: u64 = 104;
+
 fn handle_get_object_impl(
     ctx: &mut HandlerContext<'_>,
     api_name: &str,
@@ -77,6 +80,11 @@ fn handle_get_object_impl(
         // table): LONG bmType @0 … WORD bmPlanes @16, WORD bmBitsPixel @18,
         // pad @20..23, LPVOID bmBits @24. The typed view zero-fills the pad
         // and leaves bmBits NULL, matching the old per-field writes.
+        let dib = ctx
+            .state
+            .gdi_state()
+            .find_dib(object_handle.into())
+            .cloned();
         with_typed_write::<Bitmap, _, _>(engine, object_buffer_va, |bitmap| {
             bitmap.bm_type = 0;
             bitmap.bm_width = 16;
@@ -85,11 +93,27 @@ fn handle_get_object_impl(
             bitmap.bm_planes = 1;
             bitmap.bm_bits_pixel = 32;
             bitmap.bm_bits = 0;
+            if let Some(dib) = &dib {
+                bitmap.bm_width = dib.width;
+                bitmap.bm_height = dib.height.saturating_abs();
+                bitmap.bm_width_bytes = dib.stride;
+                bitmap.bm_bits_pixel = dib.bit_count;
+                bitmap.bm_bits = if dib.device { 0 } else { dib.bits_va };
+            }
             Ok(())
         })
         .context("failed to write BITMAP")?;
-
-        BITMAP_STRUCT_SIZE
+        match dib {
+            Some(dib) if !dib.device && buffer_byte_len >= DIBSECTION_SIZE => {
+                super::dib::write_dib_section_tail(
+                    engine,
+                    &dib,
+                    object_buffer_va.saturating_add(BITMAP_STRUCT_SIZE),
+                )?;
+                DIBSECTION_SIZE
+            }
+            _ => BITMAP_STRUCT_SIZE,
+        }
     } else {
         0
     };
@@ -439,7 +463,17 @@ pub fn handle_delete_object(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     if existed {
         let gdi = state.gdi_state();
         match object {
-            Some(GdiObject::Dib(bitmap)) => gdi.remove_dib(bitmap),
+            Some(GdiObject::Dib(bitmap)) => {
+                let dib = gdi.find_dib(bitmap).cloned();
+                gdi.remove_dib(bitmap);
+                // Only `new_bitmap` makes these; a DIB section may lie in memory
+                // the guest owns.
+                if let Some(dib) = dib.filter(|dib| dib.device) {
+                    let heap = &state.heap_state.heap;
+                    let mut heap = heap.lock().unwrap_or_else(|e| e.into_inner());
+                    let _freed = heap.free_coherent(engine, dib.bits_va);
+                }
+            }
             Some(GdiObject::Brush(brush)) => gdi.remove_brush(brush),
             Some(GdiObject::Pen(pen)) => gdi.remove_pen(pen),
             Some(GdiObject::Font(font)) => gdi.remove_font(font),

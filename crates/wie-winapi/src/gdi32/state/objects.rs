@@ -13,7 +13,6 @@ use crate::user32::low_i32;
 use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
-use super::FAKE_GDI_BITMAP_HANDLE_BASE;
 use super::records::{DibSection, allocate_gdi_heap_block, swap_colorref};
 use crate::kernel32::low_u32;
 
@@ -54,14 +53,35 @@ pub fn handle_create_brush_indirect(ctx: &mut HandlerContext<'_>) -> Result<WinA
 pub fn handle_create_pattern_brush(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let _bitmap = read_arg(engine, ArgReg::Rcx, "CreatePatternBrush")?;
+    let bitmap = read_arg(engine, ArgReg::Rcx, "CreatePatternBrush")?;
 
-    let handle = state.gdi_state().alloc_brush(0);
+    // shortcut: a brush has one color, so a pattern becomes its average; keep the
+    // picture when a program needs to see the pattern itself.
+    let mut sums = [0_u64; 3];
+    let mut count = 0;
+    if let Some(image) = crate::gdi32::canvas::Image::of_bitmap(state, bitmap) {
+        for y in 0..image.height.min(MAX_PATTERN_ROWS) {
+            for color in image.row(engine, y)? {
+                let [blue, green, red, _] = color.to_le_bytes();
+                for (sum, part) in sums.iter_mut().zip([red, green, blue]) {
+                    *sum += u64::from(part);
+                }
+                count += 1;
+            }
+        }
+    }
+    let color = sums.iter().fold(0_u32, |color, sum| {
+        color << 8 | u32::try_from(sum / count.max(1)).unwrap_or(0)
+    });
+    let handle = state.gdi_state().alloc_brush(color);
 
     tracing::debug!(handle = handle.as_u64(), "CreatePatternBrush");
 
     ctx.finish(handle.as_u64())
 }
+
+/// The rows of a pattern that count for its color.
+const MAX_PATTERN_ROWS: i32 = 64;
 
 /// Handles `GDI32.dll!CreatePen` (object allocated; stroke rendering deferred).
 pub fn handle_create_pen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -120,127 +140,98 @@ pub fn handle_create_dib_section(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         (16, 16, 32, -240) // default bottom-up 16x16
     };
 
-    let bytes_per_pixel = bit_count.div_ceil(8);
-    // DIB rows are DWORD-aligned.
-    let stride = width_abs
-        .checked_mul(bytes_per_pixel)
-        .context("CreateDIBSection stride overflow")?
-        .div_ceil(4)
-        .checked_mul(4)
-        .context("CreateDIBSection stride align overflow")?;
-    let image_byte_len = u64::from(stride)
-        .checked_mul(u64::from(height_abs))
-        .context("CreateDIBSection image size overflow")?;
-
-    let bits_va = allocate_gdi_heap_block(engine, state, image_byte_len.max(16));
-    if bits_va == 0 {
-        tracing::warn!(
-            width_abs,
-            height_abs,
-            bit_count,
-            image_byte_len,
-            "CreateDIBSection heap allocation failed"
-        );
+    let width = i32::try_from(width_abs).unwrap_or(i32::MAX);
+    let depth = u16::try_from(bit_count).unwrap_or(0);
+    let size = (width, height_signed);
+    let Some(handle) = new_bitmap(engine, state, size, depth, false) else {
+        tracing::warn!(width_abs, height_abs, bit_count, "CreateDIBSection failed");
         return ctx.finish(0);
-    }
-
-    // Zero the pixel buffer so guest reads are defined.
-    if image_byte_len > 0 {
-        let zero = vec![0_u8; usize::try_from(image_byte_len).unwrap_or(0)];
-        if !zero.is_empty() {
-            engine
-                .mem_write(bits_va, &zero)
-                .context("failed to zero CreateDIBSection bits")?;
-        }
-    }
-
+    };
+    let bits_va = state
+        .gdi_state()
+        .find_dib(handle.into())
+        .map_or(0, |dib| dib.bits_va);
     if bits_out_va != 0 {
         write_guest_u64(engine, bits_out_va, bits_va)
             .context("failed to write CreateDIBSection *ppvBits")?;
     }
-
-    // Allocate a real bitmap handle and record the DibSection.
-    let dib_handle = state.gdi_state().alloc_bitmap_handle();
-    // Replace the bump-cursor return with the real handle.
-    // (We still call next_gdi_bitmap_handle for the old bump sequence to keep
-    // the cursor moving — but the real handle is what we return to the guest.)
-    let _old_handle = next_gdi_bitmap_handle(state)?;
-
-    let dib_bit_count = u16::try_from(bit_count).unwrap_or(0);
-    state.gdi_state().dibs.push(DibSection {
-        handle: dib_handle,
-        // 32-bpp DIBs are bounded well below i32::MAX by guest memory limits;
-        // saturate rather than wrap if a pathological header is supplied.
-        width: i32::try_from(width_abs).unwrap_or(i32::MAX),
-        height: height_signed, // preserved sign
-        bit_count: dib_bit_count,
-        stride: i32::try_from(stride).unwrap_or(i32::MAX),
-        bits_va,
-        byte_len: image_byte_len,
-        // Palettised depths start at the default ramp; a guest's real colors
-        // arrive through `SetDIBColorTable`.
-        color_table: super::default_dib_color_table(dib_bit_count),
-    });
-
     tracing::debug!(
-        dib_handle = dib_handle.as_u64(),
+        handle,
         bits_va,
         width_abs,
         height_signed,
         bit_count,
-        image_byte_len,
         "CreateDIBSection"
     );
-
-    ctx.finish(dib_handle.as_u64())
+    ctx.finish(handle)
 }
 
-/// Handles `GDI32.dll!CreateCompatibleBitmap`.
+/// A black bitmap with its pixels on the process heap; a negative height puts
+/// the top row first. `device` is explained at [`DibSection::device`].
+pub(crate) fn new_bitmap(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    (width, height): (i32, i32),
+    depth: u16,
+    device: bool,
+) -> Option<u64> {
+    if width <= 0 || height == 0 || !matches!(depth, 1 | 4 | 8 | 16 | 24 | 32) {
+        return None;
+    }
+    let stride = i32::try_from(crate::gdi32::canvas::row_stride(width, depth, 32)).ok()?;
+    let byte_len = u64::from(stride.unsigned_abs()) * u64::from(height.unsigned_abs());
+    let zeros = vec![
+        0;
+        usize::try_from(byte_len)
+            .ok()
+            .filter(|&len| len < 1 << 31)?
+    ];
+    let bits_va = allocate_gdi_heap_block(engine, state, byte_len.max(16));
+    if bits_va == 0 || engine.mem_write(bits_va, &zeros).is_err() {
+        return None;
+    }
+    let handle = state.gdi_state().alloc_bitmap_handle();
+    state.gdi_state().dibs.push(DibSection {
+        handle,
+        width,
+        height,
+        bit_count: depth,
+        stride,
+        bits_va,
+        byte_len,
+        // Palettised depths start at the default ramp; a guest's real colors
+        // arrive through `SetDIBColorTable`.
+        color_table: super::default_dib_color_table(depth),
+        device,
+    });
+    Some(handle.as_u64())
+}
+
+/// Handles `GDI32.dll!CreateCompatibleBitmap(dc, width, height)`: as deep as the
+/// screen, or monochrome for a DC that holds such a bitmap.
 pub fn handle_create_compatible_bitmap(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    let _hdc = read_arg(engine, ArgReg::Rcx, "CreateCompatibleBitmap")?;
-
-    let width = read_arg(engine, ArgReg::Rdx, "CreateCompatibleBitmap")?;
-
-    let height = read_arg(engine, ArgReg::R8, "CreateCompatibleBitmap")?;
-
-    let handle = if width == 0 || height == 0 {
-        0
-    } else {
-        next_gdi_bitmap_handle(state)?
-    };
-
-    tracing::debug!(handle, width, height, "CreateCompatibleBitmap");
-
-    ctx.finish(handle)
-}
-
-pub(crate) fn next_gdi_bitmap_handle(state: &mut WinApiState) -> Result<u64> {
-    // Use bump-heap high bits as a cheap monotonic discriminator.
-    let live_block_count = u64::try_from(
-        state
-            .heap_state
-            .heap
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .live_count(),
-    )
-    .unwrap_or(0);
-    let index = (state
-        .heap_state
-        .heap
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .bump_cursor()
-        >> 4)
-        .wrapping_add(live_block_count);
-    let handle = FAKE_GDI_BITMAP_HANDLE_BASE
-        .checked_add(index)
-        .context("GDI bitmap handle overflow")?;
-    Ok(handle)
+    let hdc = read_arg(engine, ArgReg::Rcx, "CreateCompatibleBitmap")?;
+    let width = low_i32(
+        read_arg(engine, ArgReg::Rdx, "CreateCompatibleBitmap")?,
+        "cx",
+    )?;
+    let height = low_i32(
+        read_arg(engine, ArgReg::R8, "CreateCompatibleBitmap")?,
+        "cy",
+    )?;
+    let gdi = state.gdi_state();
+    let selected = gdi
+        .find_dc(Hdc::from(hdc))
+        .and_then(|dc| dc.selected_bitmap);
+    let selected = selected.and_then(|bitmap| gdi.find_dib(bitmap));
+    let depth = selected.map_or(32, |dib| if dib.bit_count == 1 { 1 } else { 32 });
+    let size = (width, height.saturating_neg());
+    let handle = new_bitmap(engine, state, size, depth, true);
+    ctx.finish(handle.unwrap_or(0))
 }
 
 /// Handles `GDI32.dll!CreateFontA`.
