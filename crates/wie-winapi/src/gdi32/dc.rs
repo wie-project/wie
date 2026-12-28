@@ -227,7 +227,8 @@ pub fn handle_get_clip_box(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 fn clip_box_extent(state: &WinApiState, hdc: Hdc) -> (i32, i32) {
     let extent = state.try_gdi_state().and_then(|gdi| {
         let dib = gdi.find_dib(gdi.find_dc(hdc)?.selected_bitmap?)?;
-        Some((dib.width, dib.height))
+        // A negative height only says that the top row comes first.
+        Some((dib.width, dib.height.saturating_abs()))
     });
     extent.unwrap_or((state.display.width, state.display.height))
 }
@@ -306,7 +307,7 @@ pub fn handle_move_to_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 }
 
 /// Set the current position of a DC; returns the one it had.
-fn move_position(state: &mut WinApiState, hdc: u64, to: (i32, i32)) -> (i32, i32) {
+pub(super) fn move_position(state: &mut WinApiState, hdc: u64, to: (i32, i32)) -> (i32, i32) {
     let dc = state.gdi_state().find_dc_mut(Hdc::from(hdc));
     dc.map_or((0, 0), |dc| std::mem::replace(&mut dc.position, to))
 }
@@ -333,7 +334,7 @@ pub fn handle_line_to(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
 }
 
 /// The pixels of a line as rectangles, without its last point, as GDI draws it.
-fn line_runs(from: (i32, i32), to: (i32, i32)) -> Vec<IRect> {
+pub(super) fn line_runs(from: (i32, i32), to: (i32, i32)) -> Vec<IRect> {
     // No surface is larger: a wild coordinate must not take forever.
     let near = |(x, y): (i32, i32)| {
         let limit = 32_767;
@@ -607,6 +608,7 @@ mod tests {
             bits_va: 0,
             byte_len: 0,
             color_table: Vec::new(),
+            device: false,
         });
         let dc = state.gdi_state().alloc_dc(DcKind::Memory);
         if let Some(record) = state.gdi_state().find_dc_mut(dc) {
@@ -722,5 +724,19 @@ mod tests {
             0,
             "no font is selected"
         );
+    }
+
+    #[test]
+    fn the_clip_box_of_a_top_down_bitmap_is_its_size() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let size = (30, -20);
+        let bitmap =
+            crate::gdi32::state::objects::new_bitmap(&mut engine, &mut state, size, 32, true)
+                .expect("the heap has room");
+        let gdi = state.gdi_state();
+        let dc = gdi.alloc_dc(crate::gdi32::state::DcKind::Memory);
+        gdi.find_dc_mut(dc).expect("DC").selected_bitmap = Some(bitmap.into());
+        assert_eq!(clip_box_extent(&state, dc), (30, 20));
     }
 }

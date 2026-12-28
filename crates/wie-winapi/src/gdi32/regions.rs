@@ -636,6 +636,106 @@ pub fn handle_offset_rgn(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     ctx.finish(u64::try_from(kind).unwrap_or(0))
 }
 
+/// Handles `GDI32.dll!PtInRegion(HRGN, int x, int y)`.
+pub fn handle_pt_in_region(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let region = arg(ctx.engine, 0)?;
+    let x = low_i32(arg(ctx.engine, 1)?, "PtInRegion x")?;
+    let y = low_i32(arg(ctx.engine, 2)?, "PtInRegion y")?;
+    meets(ctx, region, IRect::from_xywh(x, y, 1, 1))
+}
+
+/// Handles `GDI32.dll!RectInRegion(HRGN, const RECT *)`: whether any part of the
+/// rectangle is in the region.
+pub fn handle_rect_in_region(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let region = arg(ctx.engine, 0)?;
+    let rect_va = arg(ctx.engine, 1)?;
+    let mut side = |offset| read_i32(ctx.engine, checked_address(rect_va, offset, "RECT"));
+    let area = IRect {
+        left: side(0)?,
+        top: side(4)?,
+        right: side(8)?,
+        bottom: side(12)?,
+    };
+    meets(ctx, region, area)
+}
+
+/// A new region of these rectangles.
+pub(super) fn new_region(rects: Vec<IRect>) -> u64 {
+    insert_region(&mut lock_regions(), RegionData { rects })
+}
+
+/// Fill the part of `(HDC, HRGN, HBRUSH)` that `part` picks of the region.
+fn fill_part(
+    ctx: &mut HandlerContext<'_>,
+    part: impl FnOnce(Vec<IRect>) -> Vec<IRect>,
+) -> Result<WinApiHandlerResult> {
+    let hdc = arg(ctx.engine, 0)?;
+    let region = arg(ctx.engine, 1)?;
+    let brush = arg(ctx.engine, 2)?;
+    let rects = {
+        let table = lock_regions();
+        let found = table.regions.iter().find(|(handle, _)| *handle == region);
+        found.map(|(_, region)| region.rects.clone())
+    };
+    let Some(rects) = rects else {
+        return ctx.finish(0);
+    };
+    if let Some(color) = super::state::brush_color(ctx.state, brush.into()) {
+        for rect in part(rects) {
+            let _drawn = super::blit::fill_area(ctx.engine, ctx.state, hdc, rect, color)?;
+        }
+    }
+    ctx.finish(1)
+}
+
+/// Handles `GDI32.dll!FillRgn(HDC, HRGN, HBRUSH)`.
+pub(super) fn fill_rgn(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    fill_part(ctx, |rects| rects)
+}
+
+/// Handles `GDI32.dll!FrameRgn(HDC, HRGN, HBRUSH, int width, int height)`: the
+/// points that leave the region when moved that far.
+pub(super) fn frame_rgn(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let width = low_i32(arg(ctx.engine, 3)?, "FrameRgn width")?;
+    let height = low_i32(arg(ctx.engine, 4)?, "FrameRgn height")?;
+    fill_part(ctx, |rects| {
+        let moved = |x: i32, y: i32| -> Vec<IRect> {
+            let moved = rects.iter().map(|rect| {
+                let (left, top) = (rect.left.saturating_add(x), rect.top.saturating_add(y));
+                IRect::from_xywh(left, top, rect.width(), rect.height())
+            });
+            moved.collect()
+        };
+        let sides = [(width, 0), (-width, 0), (0, height), (0, -height)];
+        let inside = sides.into_iter().fold(rects.clone(), |inside, (x, y)| {
+            and_lists(&inside, &moved(x, y))
+        });
+        diff_lists(&rects, &inside)
+    })
+}
+
+/// Make `region` the area of a client this large, and answer its kind.
+pub(crate) fn set_region(region: u64, width: i32, height: i32) -> u64 {
+    let mut table = lock_regions();
+    let found = table
+        .regions
+        .iter_mut()
+        .find(|(handle, _)| *handle == region);
+    let Some((_, region)) = found else {
+        return ERROR;
+    };
+    *region = single_rect_region(0, 0, width, height);
+    u64::try_from(region_kind(&region.rects)).unwrap_or(ERROR)
+}
+
+fn meets(ctx: &mut HandlerContext<'_>, region: u64, area: IRect) -> Result<WinApiHandlerResult> {
+    let table = lock_regions();
+    let found = table.regions.iter().find(|(handle, _)| *handle == region);
+    let meets = found.is_some_and(|(_, region)| !and_lists(&region.rects, &[area]).is_empty());
+    drop(table);
+    ctx.finish(u64::from(meets))
+}
+
 /// Handles `GDI32.dll!GetRegionData` — the region as `RGNDATA`.
 ///
 /// `DWORD GetRegionData(HRGN hrgn, DWORD dwCount, LPRGNDATA lpRgnData)` — with
