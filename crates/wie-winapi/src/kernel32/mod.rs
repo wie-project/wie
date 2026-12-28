@@ -335,6 +335,8 @@ const LOGICAL_DRIVE_TCHARS: u32 = 4;
 pub mod actctx;
 mod apc;
 pub mod clock;
+mod compat;
+pub(crate) use compat::EXPORTS as COMPAT_EXPORTS;
 pub(crate) mod context;
 pub mod environment;
 pub mod file_io;
@@ -449,6 +451,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "createmutexexw",
     "createsemaphoreexw",
     "enumsystemlocalesex",
+    "enumsystemlocalesa",
     "enumsystemlocalesw",
     "getdiskfreespacea",
     "getvolumenameforvolumemountpointw",
@@ -488,6 +491,9 @@ pub(crate) const EXPORTS: &[&str] = &[
     "disablethreadlibrarycalls",
     "dosdatetimetofiletime",
     "duplicatehandle",
+    "enumresourcelanguagesa",
+    "enumresourcelanguagesw",
+    "enumresourcenamesa",
     "enumresourcenamesw",
     "exitthread",
     "enumprocessmodulesex",
@@ -501,6 +507,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "findactctxsectionstringa",
     "findactctxsectionstringw",
     "findfirstfileexw",
+    "findresourceexw",
     "findresourcew",
     "findfirststreamw",
     "findnextstreamw",
@@ -555,6 +562,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "getnumberformatw",
     "getcurrentactctx",
     "getthreadpreferreduilanguages",
+    "setthreadpreferreduilanguages",
+    "getthreaduilanguage",
     "getuserpreferreduilanguages",
     "createwaitabletimerw",
     "createwaitabletimerexw",
@@ -652,8 +661,13 @@ pub(crate) const EXPORTS: &[&str] = &[
     "lstrcmpa",
     "lstrcmpiw",
     "lstrcmpw",
+    "lstrcata",
     "lstrcatw",
+    "lstrcpya",
+    "lstrcpyna",
+    "lstrcpynw",
     "lstrcpyw",
+    "lstrlena",
     "lstrlenw",
     "mapviewoffile",
     "mapviewoffileex",
@@ -714,6 +728,8 @@ pub(crate) const EXPORTS: &[&str] = &[
     "setenvironmentvariablea",
     "setenvironmentvariablew",
     "setdefaultdlldirectories",
+    "setdlldirectoryw",
+    "setsystemtime",
     "setprocessmitigationpolicy",
     "seterrormode",
     "searchpatha",
@@ -829,10 +845,12 @@ pub(crate) const EXPORTS: &[&str] = &[
     "adddlldirectory",
     "removedlldirectory",
     "movefileexa",
+    "isdbcsleadbyte",
     "isdbcsleadbyteex",
     "setthreadidealprocessor",
     "__c_specific_handler",
     "getsystemwow64directoryw",
+    "getsystemwindowsdirectoryw",
     "openprocesstoken",
     "openthreadtoken",
     "process32first",
@@ -843,6 +861,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "compareobjecthandles",
     "getvolumepathnamew",
     "lcidtolocalename",
+    "convertdefaultlocale",
     "getusergeoid",
     "getgeoinfow",
     "getthreadgroupaffinity",
@@ -854,17 +873,20 @@ pub(crate) const EXPORTS: &[&str] = &[
     "resolvelocalename",
     "getcalendarinfoex",
     "enumcalendarinfoexex",
+    "enumcalendarinfow",
     "enumtimeformatsex",
     "findnlsstringex",
     "findstringordinal",
     "localrealloc",
     "copyfileexw",
+    "getprocessworkingsetsize",
     "getprocessworkingsetsizeex",
     "setprocessworkingsetsizeex",
     "getprocesspriorityboost",
     "setprocesspriorityboost",
     "beep",
     "getnumahighestnodenumber",
+    "getnumanodeprocessormaskex",
     "getnumaprocessornodeex",
     "setthreadgroupaffinity",
     "getthreadidealprocessorex",
@@ -1121,6 +1143,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "openthreadtoken" => crate::advapi32::security::handle_open_thread_token,
 
+        "getsystemwindowsdirectoryw" => handle_get_windows_directory_w,
         "getsystemwow64directoryw" => handle_get_system_wow64_directory_w,
 
         "module32firstw" => |ctx| handle_module32_w(ctx, true),
@@ -1135,7 +1158,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         // No code page WIE serves has lead bytes, and every thread runs on the
         // one processor its caller sees as ideal: both answer 0.
-        "isdbcsleadbyteex" | "setthreadidealprocessor" => |ctx| ctx.finish(0),
+        "isdbcsleadbyte" | "isdbcsleadbyteex" | "setthreadidealprocessor" => |ctx| ctx.finish(0),
 
         // The unwinder reads the scope tables itself and never calls this;
         // 1 is `ExceptionContinueSearch`.
@@ -1158,6 +1181,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "getvolumepathnamew" => handle_get_volume_path_name_w,
 
         "lcidtolocalename" => handle_lcid_to_locale_name,
+        "convertdefaultlocale" => handle_convert_default_locale,
 
         "getusergeoid" => handle_get_user_geo_id,
 
@@ -1172,16 +1196,22 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "getcurrentconsolefontex" => |ctx| handle_get_current_console_font_ex(&mut ctx.console()),
         "resolvelocalename" => handle_resolve_locale_name,
         "getcalendarinfoex" => handle_get_calendar_info_ex,
-        "enumcalendarinfoexex" | "enumtimeformatsex" => handle_enumerate_no_formats,
+        "enumcalendarinfoexex" | "enumcalendarinfow" | "enumtimeformatsex" => {
+            handle_enumerate_no_formats
+        }
         "findnlsstringex" => handle_find_nls_string_ex,
         "findstringordinal" => handle_find_string_ordinal,
         "localrealloc" => handle_global_realloc,
         "copyfileexw" => handle_copy_file_ex_w,
+        "getprocessworkingsetsize" => handle_get_process_working_set_size_plain,
+
         "getprocessworkingsetsizeex" => handle_get_process_working_set_size,
         "setprocessworkingsetsizeex" | "setprocesspriorityboost" | "beep" => handle_accepted_hint,
         "getcurrentprocessornumberex" => handle_get_current_processor_number_ex,
 
         "getnumahighestnodenumber" => handle_get_numa_highest_node_number,
+
+        "getnumanodeprocessormaskex" => handle_get_numa_node_processor_mask_ex,
 
         "getnumaprocessornodeex" => handle_get_numa_processor_node_ex,
 
@@ -1380,6 +1410,16 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "getmodulehandlew" => handle_get_module_handle_w,
 
         "lstrlenw" => handle_lstrlen_w,
+
+        "lstrlena" => handle_lstrlen_a,
+
+        "lstrcpya" => handle_lstrcpy_a,
+
+        "lstrcata" => handle_lstrcat_a,
+
+        "lstrcpyna" => handle_lstrcpyn_a,
+
+        "lstrcpynw" => handle_lstrcpyn_w,
 
         "lstrcpyw" => handle_lstrcpy_w,
 
@@ -1700,6 +1740,10 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "setdefaultdlldirectories" => handle_set_default_dll_directories,
 
+        "setdlldirectoryw" => handle_set_dll_directory_w,
+
+        "setsystemtime" => handle_set_system_time,
+
         "setprocessmitigationpolicy" => handle_set_process_mitigation_policy,
 
         "setthreaderrormode" => handle_set_thread_error_mode,
@@ -1878,7 +1922,9 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "lcmapstringex" => handle_lc_map_string_w,
 
-        "isvalidlocale" | "enumsystemlocalesw" | "enumsystemlocalesex" => handle_accepted_locale,
+        "isvalidlocale" | "enumsystemlocalesa" | "enumsystemlocalesw" | "enumsystemlocalesex" => {
+            handle_accepted_locale
+        }
 
         "waitformultipleobjectsex" => handle_wait_for_multiple_objects,
 
@@ -1986,6 +2032,8 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         | "getuserpreferreduilanguages"
         | "getsystempreferreduilanguages" => handle_get_thread_preferred_ui_languages,
 
+        "setthreadpreferreduilanguages" => handle_set_thread_preferred_ui_languages,
+
         "createwaitabletimerw" => waitable_timer::handle_create_waitable_timer_w,
 
         "createwaitabletimerexw" => waitable_timer::handle_create_waitable_timer_ex_w,
@@ -1999,6 +2047,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "getuserdefaultlcid"
         | "getsystemdefaultlcid"
         | "getthreadlocale"
+        | "getthreaduilanguage"
         | "getuserdefaultlangid"
         | "getsystemdefaultlangid"
         | "getuserdefaultuilanguage"
@@ -2010,7 +2059,10 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "verifyversioninfow" => handle_verify_version_info_w,
 
-        "enumresourcenamesw" => handle_enum_resource_names_w,
+        "enumresourcenamesw"
+        | "enumresourcenamesa"
+        | "enumresourcelanguagesa"
+        | "enumresourcelanguagesw" => handle_enum_resource_names_w,
 
         // Activation contexts. Wine's PE DLLs register the manifest they were
         // linked against from `DllMain`; `comdlg32` is the first that does so on
@@ -2040,6 +2092,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         // The rest of the `comdlg32` boundary wave: the missing siblings of
         // handlers that already existed for the A or W spelling.
+        "findresourceexw" => handle_find_resource_ex_w,
         "findresourcew" => handle_find_resource_w,
 
         "lstrcmpa" => handle_lstrcmp_a,
@@ -2191,7 +2244,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "isprocessinjob" => os_floor::handle_is_process_in_job,
 
-        _ => return None,
+        _ => return crate::soft_dispatch::find(compat::DISPATCH, name),
     };
     Some(handler)
 }

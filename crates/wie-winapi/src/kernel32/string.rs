@@ -112,6 +112,113 @@ pub fn handle_lstrcat_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     }
     ctx.finish(dest)
 }
+/// The character at `va`, of `size` bytes.
+fn read_character(engine: &mut dyn wie_cpu::CpuEngine, va: u64, size: u64) -> Result<u16> {
+    let mut unit = [0_u8; 2];
+    let bytes = if size == 1 {
+        &mut unit[..1]
+    } else {
+        &mut unit[..]
+    };
+    engine
+        .mem_read(va, bytes)
+        .context("failed to read a guest character")?;
+    Ok(u16::from_le_bytes(unit))
+}
+
+/// The length in bytes of the string at `va`, without its NUL.
+fn string_bytes(engine: &mut dyn wie_cpu::CpuEngine, va: u64, size: u64) -> Result<u64> {
+    let mut offset = 0;
+    while offset <= MAX_LSTR_SCAN && read_character(engine, va.wrapping_add(offset), size)? != 0 {
+        offset += size;
+    }
+    Ok(offset)
+}
+
+/// Copy the string at `source` to `dest`, which has room for `room` characters
+/// with the NUL.
+fn copy_string(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    dest: u64,
+    source: u64,
+    room: u64,
+    size: u64,
+) -> Result<()> {
+    for index in 0..room.min(MAX_LSTR_SCAN) {
+        let offset = index * size;
+        let last = index + 1 == room;
+        let unit = if last {
+            0
+        } else {
+            read_character(engine, source.wrapping_add(offset), size)?
+        };
+        let bytes = unit.to_le_bytes();
+        let bytes = if size == 1 { &bytes[..1] } else { &bytes[..] };
+        engine
+            .mem_write(dest.wrapping_add(offset), bytes)
+            .context("failed to write a guest character")?;
+        if unit == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Handles `KERNEL32.dll!lstrlenA`.
+pub fn handle_lstrlen_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let string_va = ctx.engine.read_rcx()?;
+    let length = if string_va == 0 {
+        0
+    } else {
+        string_bytes(ctx.engine, string_va, 1)?
+    };
+    ctx.finish(length)
+}
+
+/// Handles `KERNEL32.dll!lstrcpyA`.
+pub fn handle_lstrcpy_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let (dest, source) = (ctx.engine.read_rcx()?, ctx.engine.read_rdx()?);
+    if dest == 0 || source == 0 {
+        return ctx.finish(0);
+    }
+    copy_string(ctx.engine, dest, source, u64::MAX, 1)?;
+    ctx.finish(dest)
+}
+
+/// Handles `KERNEL32.dll!lstrcatA`.
+pub fn handle_lstrcat_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let (dest, source) = (ctx.engine.read_rcx()?, ctx.engine.read_rdx()?);
+    if dest == 0 || source == 0 {
+        return ctx.finish(0);
+    }
+    let end = dest.wrapping_add(string_bytes(ctx.engine, dest, 1)?);
+    copy_string(ctx.engine, end, source, u64::MAX, 1)?;
+    ctx.finish(dest)
+}
+
+/// `LPTSTR lstrcpyn(LPTSTR, LPCTSTR, int iMaxLength)`: the count includes the
+/// NUL, which is always written.
+fn lstrcpyn(ctx: &mut HandlerContext<'_>, size: u64) -> Result<WinApiHandlerResult> {
+    let (dest, source) = (ctx.engine.read_rcx()?, ctx.engine.read_rdx()?);
+    let room = low_i32(ctx.engine.read_r8()?, "lstrcpyn length")?;
+    if dest == 0 || source == 0 {
+        return ctx.finish(0);
+    }
+    let room = u64::try_from(room).unwrap_or(0);
+    copy_string(ctx.engine, dest, source, room, size)?;
+    ctx.finish(dest)
+}
+
+/// Handles `KERNEL32.dll!lstrcpynA`.
+pub fn handle_lstrcpyn_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    lstrcpyn(ctx, 1)
+}
+
+/// Handles `KERNEL32.dll!lstrcpynW`.
+pub fn handle_lstrcpyn_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    lstrcpyn(ctx, 2)
+}
+
 /// A 32-bit argument from the stack. The caller writes only the low half of the
 /// 8-byte slot, so the rest is whatever was there before.
 fn int_arg(engine: &mut dyn wie_cpu::CpuEngine, index: usize) -> Result<u64> {
@@ -801,7 +908,10 @@ fn read_counted_units(
 
 /// `units` with each character that has a one-unit counterpart replaced by it,
 /// so the length never changes, as Windows does.
-fn map_case<I: Iterator<Item = char>>(units: &[u16], to_case: impl Fn(char) -> I) -> Vec<u16> {
+pub(crate) fn map_case<I: Iterator<Item = char>>(
+    units: &[u16],
+    to_case: impl Fn(char) -> I,
+) -> Vec<u16> {
     units
         .iter()
         .map(|&unit| {
@@ -956,5 +1066,33 @@ mod tests {
             ordered.return_value, 1,
             "a longer string that shares its prefix sorts greater"
         );
+    }
+
+    #[test]
+    fn lstr_functions_keep_the_nul_inside_the_count() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let mut call = |handler: fn(&mut HandlerContext<'_>) -> Result<WinApiHandlerResult>,
+                        count: u64| {
+            write_regs(&mut engine, FIRST_VA, SECOND_VA);
+            engine.write_r8(count).expect("r8");
+            let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
+            let _dest = handler(&mut ctx).expect("handler");
+            let mut bytes = [0_u8; 12];
+            engine.mem_read(FIRST_VA, &mut bytes).expect("read");
+            write_ansi(&mut engine, SECOND_VA, "driver");
+            bytes
+        };
+        let _first = call(handle_lstrlen_a, 0);
+        assert_eq!(&call(handle_lstrcpy_a, 0)[..7], b"driver\0");
+        assert_eq!(&call(handle_lstrcat_a, 0), b"driverdriver");
+        assert_eq!(
+            &call(handle_lstrcpyn_a, 4)[..5],
+            b"dri\0e",
+            "three and the NUL"
+        );
+        assert_eq!(&call(handle_lstrcpyn_a, 0)[..5], b"dri\0e", "no room");
+        // The same bytes as wide characters.
+        assert_eq!(&call(handle_lstrcpyn_w, 2)[..5], b"dr\0\0e");
     }
 }
