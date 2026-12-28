@@ -131,7 +131,7 @@ const MAX_PIPE_BUFFER: usize = 1 << 20;
 /// A real threadpool sizes itself from the machine; WIE caps it so a guest that
 /// posts a thousand work items gets a bounded number of guest threads instead of
 /// a thousand. Four covers the producer/consumer shapes that appear in practice
-/// and leaves room under `DEFAULT_MT_MAX_THREADS`.
+/// and leaves room under `MAX_WORKER_THREADS`.
 const TP_MAX_CONCURRENT_CALLBACKS: u32 = 4;
 /// The same for work queued with [`WT_EXECUTELONGFUNCTION`], which blocks for as
 /// long as it likes: counted with the rest, four pipe readers of a Node guest
@@ -794,7 +794,16 @@ struct TpWait {
     /// Distinguishes `RegisterWaitForSingleObject`'s two-argument ABI from
     /// `PTP_WAIT_CALLBACK`'s four-argument one.
     register_wait: bool,
+    /// `WT_EXECUTEINWAITTHREAD`: the thread that waits runs the callback itself,
+    /// so it does not look at `target` again until the callback returned.
+    in_wait_thread: bool,
     running: u32,
+}
+
+impl TpWait {
+    fn is_waiting(&self) -> bool {
+        self.armed && self.target != 0 && !(self.in_wait_thread && self.running > 0)
+    }
 }
 
 /// A callback with no object behind it (`TpSimpleTryPost`,
@@ -942,11 +951,13 @@ impl TpRuntime {
             TpKind::Work => {
                 if let Some(work) = self.works.get_mut(&dispatch.object) {
                     work.queued = work.queued.saturating_add(1);
+                    work.running = work.running.saturating_sub(1);
                 }
             }
             TpKind::Simple => {
                 if let Some(simple) = self.simples.get_mut(&dispatch.object) {
                     simple.queued = simple.queued.saturating_add(1);
+                    simple.running = simple.running.saturating_sub(1);
                 }
             }
             // A timer re-arms for "now": the callback the guest asked for runs on
@@ -954,11 +965,13 @@ impl TpRuntime {
             TpKind::Timer => {
                 if let Some(timer) = self.timers.get_mut(&dispatch.object) {
                     timer.due = Some(Instant::now());
+                    timer.running = timer.running.saturating_sub(1);
                 }
             }
             TpKind::Wait | TpKind::RegisterWait => {
                 if let Some(wait) = self.waits.get_mut(&dispatch.object) {
                     wait.armed = true;
+                    wait.running = wait.running.saturating_sub(1);
                 }
             }
         }
@@ -1030,7 +1043,7 @@ impl TpRuntime {
         let waits = self
             .waits
             .values()
-            .filter(|wait| wait.armed && wait.target != 0)
+            .filter(|wait| wait.is_waiting())
             .filter_map(|wait| wait.deadline);
         timers.chain(waits).min()
     }
@@ -1040,7 +1053,7 @@ impl TpRuntime {
     fn wait_targets(&self) -> Vec<u64> {
         self.waits
             .values()
-            .filter(|wait| wait.armed && wait.target != 0)
+            .filter(|wait| wait.is_waiting())
             .map(|wait| wait.target)
             .collect()
     }
@@ -1053,7 +1066,7 @@ impl TpRuntime {
     fn waits_armed_on(&self, target: u64) -> bool {
         self.waits
             .values()
-            .any(|wait| wait.armed && wait.target == target)
+            .any(|wait| wait.is_waiting() && wait.target == target)
     }
 
     /// Callbacks that are due now, up to the concurrency cap.
@@ -1158,7 +1171,7 @@ impl TpRuntime {
             if budget == 0 {
                 break;
             }
-            if !wait.armed || wait.target == 0 {
+            if !wait.is_waiting() {
                 continue;
             }
             let fired = if signaled.contains(&wait.target) {
@@ -3840,7 +3853,8 @@ fn transact(
     // Phase 1 — write the request, exactly once per call.
     let already_written = pending.is_some_and(|p| p.written && p.handle == handle);
     if !already_written {
-        let length = usize::try_from(in_size).unwrap_or(0);
+        // A `DWORD`: the upper half of its register or slot is the caller's junk.
+        let length = usize::try_from(in_size & 0xFFFF_FFFF).unwrap_or(0);
         let mut data = vec![0_u8; length];
         if length > 0 && in_buffer != 0 {
             ctx.engine.mem_read(in_buffer, &mut data)?;
@@ -3882,7 +3896,7 @@ fn transact(
     }
 
     // Phase 2 — read one reply message.
-    let requested = usize::try_from(out_size).unwrap_or(0);
+    let requested = usize::try_from(out_size & 0xFFFF_FFFF).unwrap_or(0);
     if requested == 0 || out_buffer == 0 {
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
@@ -4645,6 +4659,7 @@ pub(crate) fn handle_register_wait_for_single_object(
     }
     // WT_EXECUTEONLYONCE: fire once; otherwise re-arm after every signal.
     let once = (flags & 0x0000_0008) != 0;
+    let in_wait_thread = (flags & 0x0000_0004) != 0;
     let runtime = Arc::clone(ctx.state.os_floor().threadpool());
     let handle = {
         let mut tp = tp_lock(&runtime);
@@ -4660,6 +4675,7 @@ pub(crate) fn handle_register_wait_for_single_object(
                 rearm: !once,
                 timeout_ms,
                 register_wait: true,
+                in_wait_thread,
                 running: 0,
             },
         );
@@ -5886,6 +5902,24 @@ mod tests {
         h.set_regs(out_va, queue, CALLBACK, PARAMETER);
         assert_eq!(h.call_ok(timer_queue::handle_create_timer_queue_timer), 0);
         assert_eq!(h.state.process.last_error, ERROR_INVALID_HANDLE);
+    }
+
+    #[test]
+    fn a_wait_thread_callback_never_overlaps_itself() {
+        const WT_EXECUTEINWAITTHREAD: u64 = 4;
+        let mut h = Harness::new();
+        // Manual reset: it stays signalled until the callback resets it.
+        let (event, _object) = h.state.kernel.sync.register_event(true, true);
+        h.set_regs(0xC048, event, CALLBACK, PARAMETER);
+        h.stack_args(&[u64::from(crate::INFINITE), WT_EXECUTEINWAITTHREAD]);
+        assert_eq!(h.call_ok(handle_register_wait_for_single_object), 1);
+        poll_threadpool(&mut h.engine, &mut h.state);
+        assert_eq!(h.state.kernel.sync.pending_spawns.len(), 1);
+
+        let tid = h.state.kernel.sync.pending_spawns[0].tid;
+        h.threadpool().complete(tid);
+        poll_threadpool(&mut h.engine, &mut h.state);
+        assert_eq!(h.state.kernel.sync.pending_spawns.len(), 2);
     }
 
     #[test]
