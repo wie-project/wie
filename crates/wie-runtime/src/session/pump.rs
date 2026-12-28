@@ -1829,7 +1829,8 @@ impl super::RuntimeSession {
                 tracing::info!(target: "wiegui", pid, code = *code, "guest exited");
             }
             EntryTraceTermination::ApiLimit => {
-                tracing::warn!(target: "wiegui", "API stop limit hit");
+                // `--console` runs in such pieces; only `run_micro` minds, and says so.
+                tracing::debug!(target: "wiegui", "API stop limit hit");
             }
             EntryTraceTermination::WaitingForMessage => {
                 // Log only meaningful idle transitions: the first idle, or a
