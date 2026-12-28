@@ -65,7 +65,8 @@ crate::soft_dispatch::soft_exports! {
     ("oemtocharw", oem_to_wide::<false>),
     ("opendesktopw", stubs::handle_open_input_desktop),
     ("openwindowstationw", refuse),
-    ("privateextracticonsw", refuse),
+    ("privateextracticonexw", super::extract_icons::private_extract_icon_ex),
+    ("privateextracticonsw", super::extract_icons::private_extract_icons),
     ("registerclipboardformata", crate::clipboard::handle_register_clipboard_format_a),
     ("scrollwindow", scroll_window),
     ("sendnotifymessagea", super::message::handle_send_message_a),
@@ -81,6 +82,22 @@ crate::soft_dispatch::soft_exports! {
     ("tabbedtextoutw", crate::gdi32::handle_text_out_w),
     ("validatergn", super::message::handle_validate_rect),
     ("waitmessage", wait_message),
+    ("animatewindow", animate_window),
+    ("broadcastsystemmessagew", stubs::handle_accept_true),
+    ("closegestureinfohandle", stubs::handle_accept_true),
+    ("getautorotationstate", get_auto_rotation_state),
+    ("getclassword", window::handle_get_class_long_ptr_w),
+    ("getgestureinfo", refuse),
+    ("getmenuinfo", refuse),
+    ("getshellwindow", refuse),
+    ("getwindowdisplayaffinity", get_window_display_affinity),
+    ("getwindowrgnbox", refuse),
+    ("insendmessage", refuse),
+    ("insendmessageex", refuse),
+    ("loadkeyboardlayouta", stubs::handle_get_keyboard_layout),
+    ("replymessage", refuse),
+    ("setgestureconfig", stubs::handle_accept_true),
+    ("unloadkeyboardlayout", stubs::handle_accept_true),
 }
 
 /// `FALSE`, `NULL` or nothing found: WIE has no synthetic pointers, no second
@@ -388,5 +405,38 @@ fn oem_to_wide<const COUNTED: bool>(ctx: &mut HandlerContext<'_>) -> Answer {
     let units = multibyte_to_wide(CP_OEMCP, &text);
     let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
     ctx.engine.mem_write(dest, &bytes)?;
+    ctx.finish(1)
+}
+
+/// `AnimateWindow(window, milliseconds, flags)`: shown or hidden at once.
+fn animate_window(ctx: &mut HandlerContext<'_>) -> Answer {
+    const AW_HIDE: u64 = 0x1_0000;
+    const AW_ACTIVATE: u64 = 0x2_0000;
+    let command = match arg(ctx.engine, 2)? {
+        flags if flags & AW_HIDE != 0 => 0,     // SW_HIDE
+        flags if flags & AW_ACTIVATE != 0 => 5, // SW_SHOW
+        _ => 8,                                 // SW_SHOWNA
+    };
+    ctx.engine.write_rdx(command)?;
+    let answer = super::handle_show_window(ctx)?;
+    ctx.engine.write_rax(1)?;
+    Ok(WinApiHandlerResult {
+        return_value: 1,
+        ..answer
+    })
+}
+
+/// `GetAutoRotationState(*state)`: a Mac's screen does not turn.
+fn get_auto_rotation_state(ctx: &mut HandlerContext<'_>) -> Answer {
+    const AR_NOT_SUPPORTED: u32 = 0x20;
+    let state = arg(ctx.engine, 0)?;
+    write_u32(ctx.engine, state, AR_NOT_SUPPORTED)?;
+    ctx.finish(1)
+}
+
+/// `GetWindowDisplayAffinity(window, *affinity)`: `WDA_NONE`.
+fn get_window_display_affinity(ctx: &mut HandlerContext<'_>) -> Answer {
+    let affinity = arg(ctx.engine, 1)?;
+    write_u32(ctx.engine, affinity, 0)?;
     ctx.finish(1)
 }

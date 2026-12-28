@@ -319,6 +319,7 @@ pub mod dragdrop;
 pub mod draw;
 mod enum_caret;
 pub(crate) use enum_caret::continue_window_enumeration;
+mod extract_icons;
 pub(crate) mod icon_draw;
 pub mod icons;
 pub mod input;
