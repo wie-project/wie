@@ -314,7 +314,7 @@ const ROTATION_IDENTITY: u32 = 1;
 
 /// The `(width, height)` pairs `GetDisplayModeList` reports, widest first — the
 /// order a real driver lists them in, with the desktop resolution leading.
-const DISPLAY_MODE_DIMENSIONS: [(u32, u32); 3] =
+pub(crate) const DISPLAY_MODE_DIMENSIONS: [(u32, u32); 3] =
     [(DESKTOP_WIDTH, DESKTOP_HEIGHT), (1280, 720), (800, 600)];
 /// Every listed mode is 60 Hz: `DXGI_RATIONAL { Numerator, Denominator }`.
 const MODE_REFRESH_NUMERATOR: u32 = 60;

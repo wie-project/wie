@@ -46,8 +46,13 @@ use crate::guest_memory::{read_u32, read_u64, write_bytes, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// `D3D11_CREATE_DEVICE_*` flags WIE accepts.
-const CREATE_DEVICE_ACCEPTED: u32 =
-    CREATE_DEVICE_DEBUG | CREATE_DEVICE_SINGLETHREADED | 0x10 /* BGRA_SUPPORT */;
+///
+/// `VIDEO_SUPPORT` asks for the `ID3D11VideoDevice` interface, which every
+/// device has here; it lists no decoder, so a player decodes by itself.
+const CREATE_DEVICE_ACCEPTED: u32 = CREATE_DEVICE_DEBUG
+    | CREATE_DEVICE_SINGLETHREADED
+    | 0x10 /* BGRA_SUPPORT */
+    | 0x800 /* VIDEO_SUPPORT */;
 
 /// The IID of `IDXGIDevice` = `{54EC77FA-1377-44E6-8C32-88FD5F44C84C}`, defined
 /// with DXGI's other interface ids and re-exported here for this module's
