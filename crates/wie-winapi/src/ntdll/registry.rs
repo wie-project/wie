@@ -255,3 +255,111 @@ pub(super) fn handle_nt_delete_key(ctx: &mut HandlerContext<'_>) -> Result<WinAp
 pub(super) fn key_path(state: &crate::WinApiState, handle: u64) -> Option<String> {
     crate::advapi32::registry_key_full_path(state, handle)
 }
+
+/// Handles `NtQueryValueKey(KeyHandle, ValueName, Class, Information, Length,
+/// *ResultLength)`: the basic, full and partial classes, and the 64-bit aligned
+/// form of the partial one.
+pub(super) fn handle_nt_query_value_key(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const STATUS_BUFFER_OVERFLOW: u64 = 0x8000_0005;
+    let engine = &mut *ctx.engine;
+    let key = engine.read_rcx()?;
+    let name_va = engine.read_rdx()?;
+    let class = engine.read_r8()? & 0xFFFF_FFFF;
+    let info_va = engine.read_r9()?;
+    let room = usize::try_from(arg(engine, 4)? & 0xFFFF_FFFF)?;
+    let result_va = arg(engine, 5)?;
+    let name = read_object_name(engine, name_va)?.unwrap_or_default();
+
+    let state = &mut *ctx.state;
+    let Some(path) = crate::advapi32::registry_key_full_path(state, key) else {
+        return ctx.finish(STATUS_INVALID_HANDLE);
+    };
+    let root = state.file_io.bottle_root.clone();
+    let store = state.registry();
+    store.ensure_loaded(root.as_deref());
+    store.ensure_virtual_subtree(&path);
+    let Some(value) = store.get_value(&path, &name) else {
+        return ctx.finish(STATUS_OBJECT_NAME_NOT_FOUND);
+    };
+
+    let word = |length: usize| u32::try_from(length).unwrap_or(u32::MAX).to_le_bytes();
+    let name: Vec<u8> = value
+        .name
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let kind = value.value_type.to_le_bytes();
+    // TitleIndex, then what the class has, then the text and the bytes. `fixed`
+    // is the part a caller must have room for to get anything at all.
+    let (info, fixed) = match class {
+        0 => ([&[0; 4], &kind, &word(name.len()), &name[..]].concat(), 12),
+        1 => {
+            let data_at = (20 + name.len()).next_multiple_of(8);
+            let mut info = [
+                &[0; 4],
+                &kind,
+                &word(data_at),
+                &word(value.data.len()),
+                &word(name.len()),
+                &name[..],
+            ]
+            .concat();
+            info.resize(data_at, 0);
+            info.extend_from_slice(&value.data);
+            (info, 20)
+        }
+        2 => {
+            let length = word(value.data.len());
+            ([&[0; 4], &kind, &length, &value.data[..]].concat(), 12)
+        }
+        4 => {
+            let length = word(value.data.len());
+            ([&kind, &length, &value.data[..]].concat(), 8)
+        }
+        _ => return ctx.finish(STATUS_INVALID_PARAMETER),
+    };
+    let engine = &mut *ctx.engine;
+    if result_va != 0 {
+        write_guest_u32(engine, result_va, u32::try_from(info.len())?)?;
+    }
+    if room < fixed {
+        return ctx.finish(super::STATUS_BUFFER_TOO_SMALL);
+    }
+    engine.mem_write(info_va, info.get(..room).unwrap_or(&info))?;
+    ctx.finish(if room < info.len() {
+        STATUS_BUFFER_OVERFLOW
+    } else {
+        STATUS_SUCCESS
+    })
+}
+
+/// Handles `NtSetValueKey(KeyHandle, ValueName, TitleIndex, Type, Data,
+/// DataSize)`.
+pub(super) fn handle_nt_set_value_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let key = engine.read_rcx()?;
+    let name_va = engine.read_rdx()?;
+    let kind = u32::try_from(engine.read_r9()? & 0xFFFF_FFFF)?;
+    let data_va = arg(engine, 4)?;
+    let size = u32::try_from(arg(engine, 5)? & 0xFFFF_FFFF)?;
+    let name = read_object_name(engine, name_va)?.unwrap_or_default();
+    let answer = crate::advapi32::set_registry_value(
+        engine,
+        &mut *ctx.state,
+        key,
+        name,
+        kind,
+        data_va,
+        size,
+    )?;
+    // The registry call answers with a Win32 code, 0 for success.
+    let code = u32::try_from(answer.return_value & 0xFFFF_FFFF)?;
+    let status = crate::kernel32::os_floor::packet_ntstatus(code);
+    ctx.engine.write_rax(status)?;
+    Ok(WinApiHandlerResult {
+        return_value: status,
+        ..answer
+    })
+}
