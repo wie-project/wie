@@ -2181,11 +2181,26 @@ fn test_guest_drawn_caption_replaces_the_host_one() {
         press(&mut engine, &mut state, HTCAPTION),
         Some((WM_NCLBUTTONDOWN, HTCAPTION, 0x003C_0078))
     );
-    assert_eq!(
-        state.present().channel.take_show_requests(),
-        vec![(
-            crate::handles::Hwnd::from(HWND),
-            crate::present::HostShow::Moving
-        )]
-    );
+    let moving = vec![(
+        crate::handles::Hwnd::from(HWND),
+        crate::present::HostShow::Moving,
+    )];
+    assert_eq!(state.present().channel.take_show_requests(), moving);
+
+    // A window without any caption: its top moves it, unless the guest captures
+    // the mouse there.
+    let window = &mut state.window_state().windows[0];
+    window.style = 0x8000_0000; // WS_POPUP
+    window.flags.remove(crate::state::WindowFlags::GUEST_FRAME);
+    for (capture, requests) in [(HWND, vec![]), (0, moving)] {
+        let test = dispatch(&mut engine, &mut state, 0x0201, 1);
+        let press = user32::callback_follow_up(&mut state, &mut engine, test.outer_return, 1)
+            .expect("follow-up")
+            .expect("the press");
+        assert_eq!(press.message, 0x0201);
+        state.window_state().capture_window_handle = crate::handles::Hwnd::from(capture);
+        let next = user32::callback_follow_up(&mut state, &mut engine, press.outer_return, 0);
+        assert!(next.expect("follow-up").is_none());
+        assert_eq!(state.present().channel.take_show_requests(), requests);
+    }
 }
