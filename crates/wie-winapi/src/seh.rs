@@ -55,7 +55,8 @@ const GCC_ADJUSTED_PTR_FROM_UNWIND_HDR: u64 = 8;
 const GCC_OBJECT_FROM_UNWIND_HDR: u64 = 0x40;
 
 /// A frame whose own handler has to be called to know what it does: WIE reads
-/// the tables of the C++ compilers itself, but not those of .NET's.
+/// the tables of the C++ compilers itself, but not those of .NET's nor the filters
+/// of a C `__try`.
 #[derive(Debug, Clone, Copy)]
 pub struct HandlerFrame {
     /// The handler, a `PEXCEPTION_ROUTINE`.
@@ -1472,7 +1473,11 @@ fn unwind_one(
         .map_err(|e| anyhow::anyhow!("virtual_unwind failed at rip={:#x} ({e:?})", current.rip))?;
     let handler = result
         .handler_rva
-        .filter(|_rva| state.kernel.sync.is_runtime_code(entry.image_base))
+        .filter(|rva| {
+            state.kernel.sync.is_runtime_code(entry.image_base)
+                || (has_scope_table(read_mem, &entry, result.exception_data_va)
+                    && !is_host_import(read_mem, entry.image_base.saturating_add(u64::from(*rva))))
+        })
         .map(|rva| HandlerFrame {
             handler: entry.image_base.saturating_add(u64::from(rva)),
             searches: result.handler_flags & exception::UnwindInfo::FLAG_EHANDLER != 0,
@@ -1498,6 +1503,51 @@ fn unwind_one(
         },
         handler_data,
     ))
+}
+
+/// Whether a frame's handler data is the `SCOPE_TABLE_AMD64` of a C `__try`: a
+/// count, then the begin, end, filter and target of each block. The filters are
+/// the program's functions, and `__C_specific_handler`, also below the wrappers
+/// the C runtime puts around it, is what calls them.
+fn has_scope_table(
+    read_mem: &mut MemRead<'_>,
+    entry: &exception::FunctionEntry<'_>,
+    data_va: Option<u64>,
+) -> bool {
+    let mut table = [0_u8; 20];
+    if data_va.is_none_or(|at| read_mem(at, &mut table).is_err()) {
+        return false;
+    }
+    let mut fields = table
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|raw| u32::from_le_bytes(*raw));
+    let mut field = || fields.next().unwrap_or(0);
+    let (count, begin, end, filter) = (field(), field(), field(), field());
+    // What the C++ compilers put there instead starts with an RVA or with the
+    // `0xff` of a GCC table, either of them no count.
+    (1..0x1000).contains(&count)
+        && begin < end
+        && begin >= entry.entry.begin_address
+        && end <= entry.entry.end_address
+        && filter != 0
+}
+
+/// Whether the code at `va` only jumps to a function WIE serves on the host.
+fn is_host_import(read_mem: &mut MemRead<'_>, va: u64) -> bool {
+    let mut jump = [0_u8; 6];
+    let mut slot = [0_u8; 8];
+    if read_mem(va, &mut jump).is_err() {
+        return false;
+    }
+    let [0xff, 0x25, offset @ ..] = jump else {
+        return false;
+    };
+    let offset = i64::from(i32::from_le_bytes(offset));
+    let slot_va = va.wrapping_add(6).wrapping_add_signed(offset);
+    read_mem(slot_va, &mut slot).is_ok()
+        && crate::decode_fake_va(u64::from_le_bytes(slot)).is_some()
 }
 
 /// The guest call stack at the engine's current context, innermost first, as
@@ -1629,8 +1679,10 @@ fn resolve_landing_pad(
         return None;
     }
 
-    // Mingw / Itanium LSDA (embedded ExceptionData or relocated pointer).
-    for &lsda_va in &candidates {
+    // Mingw / Itanium LSDA (embedded ExceptionData or relocated pointer). GCC's
+    // personality lets every exception it did not throw pass, and the scope table
+    // of a `__try` reads as an LSDA with a landing pad in no code.
+    for &lsda_va in candidates.iter().filter(|_| payload.gcc_throw) {
         if let Some(m) = exception::find_landing_pad_ex(
             read_mem,
             lsda_va,
@@ -2626,4 +2678,41 @@ fn unwind_to_teb_frame(
         return_address: target_ip,
         return_value,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scope_table_is_told_from_other_handler_data() {
+        let function = exception::RuntimeFunction {
+            begin_address: 0x1000,
+            end_address: 0x1100,
+            unwind_data: 0,
+        };
+        let entry = exception::FunctionEntry {
+            entry: &function,
+            image_base: 0,
+        };
+        let is_table = |fields: [u32; 5]| {
+            let bytes: Vec<u8> = fields
+                .iter()
+                .flat_map(|field| field.to_le_bytes())
+                .collect();
+            let mut read = |_: u64, out: &mut [u8]| {
+                out.copy_from_slice(&bytes);
+                Ok(())
+            };
+            has_scope_table(&mut read, &entry, Some(0x2000))
+        };
+        assert!(is_table([1, 0x1010, 0x1020, 0x5000, 0x1030]));
+        assert!(!is_table([0, 0x1010, 0x1020, 0x5000, 0x1030]), "empty");
+        assert!(!is_table([0x5000, 0x1010, 0x1020, 0x5000, 0]), "an RVA");
+        assert!(!is_table([1, 0x1010, 0x1200, 0x5000, 0]), "past the end");
+        assert!(!is_table([1, 0x1010, 0x1020, 0, 0]), "no filter");
+        let mut unmapped = |_: u64, _: &mut [u8]| Err(exception::ReadError::Unmapped);
+        assert!(!has_scope_table(&mut unmapped, &entry, Some(0x2000)));
+        assert!(!has_scope_table(&mut unmapped, &entry, None));
+    }
 }
