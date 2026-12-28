@@ -568,21 +568,6 @@ impl WindowState {
         }
     }
 
-    /// The text of a status-bar part (`SB_SETTEXT`/`SBPART_*`), when `hwnd`
-    /// is a STATUSCLASSNAMEW window whose state has been seeded.
-    ///
-    /// Read by the GUI micro-tests to observe the Ln/Col indicator text
-    /// without going through a guest `SB_GETTEXT` round-trip.
-    #[must_use]
-    pub fn status_bar_part_text(&self, hwnd: u64, part: usize) -> Option<String> {
-        match self.control_states.get(&crate::handles::Hwnd::from(hwnd)) {
-            Some(crate::user32::controls::ControlState::StatusBar { part_texts, .. }) => {
-                part_texts.get(part).cloned()
-            }
-            _ => None,
-        }
-    }
-
     /// The `control_text` of `hwnd` (the buffer `SetWindowText`/`WM_SETTEXT`
     /// maintain for built-in controls), when it is a known window.
     ///
@@ -795,6 +780,9 @@ impl WindowFlags {
 /// USER32 window created inside the compatibility runtime.
 #[derive(Debug, Clone, Default)]
 pub struct WindowRecord {
+    /// `SB_HORZ`, `SB_VERT` and, of a scroll-bar control, `SB_CTL`.
+    pub scroll_bars: [crate::user32::ScrollBar; 3],
+
     /// Runtime-owned fake HWND.
     pub handle: crate::handles::Hwnd,
 
@@ -956,6 +944,9 @@ pub enum OuterReturn {
         /// Whether the window class uses the Unicode contract.
         unicode: bool,
     },
+    /// A left press at the top of this window, which has no title bar, is running
+    /// (see `user32::window::frame::title_pressed`).
+    TitlePress(u64),
     /// A dialog procedure is handling this message; when it returns FALSE,
     /// `DefDlgProc`'s part follows (see `user32::dialog::default_message`).
     DialogMessage {
