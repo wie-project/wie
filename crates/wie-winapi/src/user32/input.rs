@@ -516,6 +516,115 @@ fn translate_key(ctx: &mut HandlerContext<'_>, capacity: u64) -> Result<WinApiHa
     ctx.finish(1)
 }
 
+/// Handles `USER32.dll!VkKeyScanW`, `VkKeyScanA` and their `Ex` forms: the key
+/// that types a character, with 1 above it for Shift and 2 for Control.
+pub fn handle_vk_key_scan(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let character = ctx.engine.read_rcx()? & 0xffff;
+    ctx.finish(u64::from(key_for(character).unwrap_or(0xffff)))
+}
+
+/// Without the number pad, whose characters the main keys type too.
+fn key_for(character: u64) -> Option<u16> {
+    let character = u8::try_from(character).ok()?;
+    let keys = (0x08..0x60_u16).chain(0xBA..=0xDE);
+    let typed = |key, shift, control| {
+        us_layout_char(u64::from(key), shift, false, control, false) == Some(character)
+    };
+    [
+        (0, false, false),
+        (0x100, true, false),
+        (0x200, false, true),
+    ]
+    .into_iter()
+    .find_map(|(above, shift, control)| {
+        let key = keys.clone().find(|key| typed(*key, shift, control))?;
+        Some(key | above)
+    })
+}
+
+/// The US name of the key with this scan code.
+fn key_name(scan_code: u8, extended: bool) -> Option<String> {
+    const TYPED: &[(u8, &str)] = &[
+        (0x02, "1234567890-="),
+        (0x10, "QWERTYUIOP[]"),
+        (0x1e, "ASDFGHJKL;'`"),
+        (0x2b, "\\ZXCVBNM,./"),
+    ];
+    /// From `0x47` on, and what the gray keys next to them are.
+    const NUMBER_PAD: [(&str, &str); 13] = [
+        ("Num 7", "Home"),
+        ("Num 8", "Up"),
+        ("Num 9", "Page Up"),
+        ("Num -", ""),
+        ("Num 4", "Left"),
+        ("Num 5", ""),
+        ("Num 6", "Right"),
+        ("Num +", ""),
+        ("Num 1", "End"),
+        ("Num 2", "Down"),
+        ("Num 3", "Page Down"),
+        ("Num 0", "Insert"),
+        ("Num Del", "Delete"),
+    ];
+    let typed = TYPED.iter().find_map(|&(first, keys)| {
+        let index = scan_code.checked_sub(first)?;
+        keys.chars().nth(usize::from(index))
+    });
+    let name = match (scan_code, extended) {
+        (0x35, true) => "Num /",
+        _ if typed.is_some() => return typed.map(String::from),
+        (0x01, _) => "Esc",
+        (0x0e, _) => "Backspace",
+        (0x0f, _) => "Tab",
+        (0x1c, false) => "Enter",
+        (0x1c, true) => "Num Enter",
+        (0x1d, false) => "Ctrl",
+        (0x1d, true) => "Right Ctrl",
+        (0x2a, _) => "Shift",
+        (0x36, _) => "Right Shift",
+        (0x37, false) => "Num *",
+        (0x37, true) => "Prnt Scrn",
+        (0x38, false) => "Alt",
+        (0x38, true) => "Right Alt",
+        (0x39, _) => "Space",
+        (0x3a, _) => "Caps Lock",
+        (0x3b..=0x44, _) => return Some(format!("F{}", scan_code - 0x3a)),
+        (0x45, false) => "Pause",
+        (0x45, true) => "Num Lock",
+        (0x46, _) => "Scroll Lock",
+        (0x47..=0x53, _) => {
+            let &(pad, gray) = NUMBER_PAD.get(usize::from(scan_code - 0x47))?;
+            if extended { gray } else { pad }
+        }
+        (0x57 | 0x58, _) => return Some(format!("F{}", scan_code - 0x4c)),
+        (0x5b, true) => "Left Windows",
+        (0x5c, true) => "Right Windows",
+        (0x5d, true) => "Application",
+        _ => "",
+    };
+    Some(name).filter(|name| !name.is_empty()).map(String::from)
+}
+
+/// Handles `USER32.dll!GetKeyNameTextW(LONG, LPWSTR, int)`, whose first argument
+/// is the one of a key message.
+pub(super) fn handle_get_key_name_text_w(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let message = ctx.engine.read_rcx()?;
+    let out = ctx.engine.read_rdx()?;
+    let room = usize::try_from(ctx.engine.read_r8()? & 0x7fff_ffff)?;
+    let scan_code = message.to_le_bytes()[2];
+    let name = key_name(scan_code, message >> 24 & 1 != 0).unwrap_or_default();
+    let length = name.len().min(room.saturating_sub(1));
+    if out == 0 || room == 0 {
+        return ctx.finish(0);
+    }
+    let units = name.encode_utf16().take(length).chain([0]);
+    let bytes: Vec<u8> = units.flat_map(u16::to_le_bytes).collect();
+    crate::guest_memory::write_bytes(ctx.engine, out, &bytes)?;
+    ctx.finish(length as u64)
+}
+
 const VK_SHIFT: usize = 0x10;
 const VK_CONTROL: usize = 0x11;
 const VK_MENU: usize = 0x12;
@@ -588,7 +697,7 @@ fn vk_to_char(code: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{map_virtual_key, us_layout_char};
+    use super::{key_for, key_name, map_virtual_key, us_layout_char};
 
     #[test]
     fn us_layout_follows_the_modifiers() {
@@ -666,5 +775,33 @@ mod tests {
         assert_eq!(map_virtual_key(0x25, VK_TO_CHAR), 0);
         assert_eq!(map_virtual_key(0x0D, VK_TO_CHAR), 0, "VK_RETURN");
         assert_eq!(map_virtual_key(0xBE, VK_TO_CHAR), 0, "VK_OEM_PERIOD");
+    }
+
+    #[test]
+    fn a_character_has_its_key_and_modifiers() {
+        let keys = [b'a', b'A', b'2', b'@', 0x13].map(|character| key_for(character.into()));
+        assert_eq!(
+            keys,
+            [0x41, 0x141, 0x32, 0x132, 0x253].map(Some),
+            "shift is 0x100, control 0x200"
+        );
+        assert_eq!(key_for(0xE9), None, "not on a US keyboard");
+        assert_eq!(key_for(0x141), None);
+    }
+
+    #[test]
+    fn keys_have_their_us_names() {
+        let name = |scan_code, extended| key_name(scan_code, extended).unwrap_or_default();
+        assert_eq!(name(0x1e, false), "A");
+        assert_eq!([false, true].map(|gray| name(0x35, gray)), ["/", "Num /"]);
+        assert_eq!(
+            [false, true].map(|gray| name(0x47, gray)),
+            ["Num 7", "Home"]
+        );
+        assert_eq!(
+            [0x3b, 0x44, 0x57, 0x58].map(|key| name(key, false)),
+            ["F1", "F10", "F11", "F12"]
+        );
+        assert_eq!(key_name(0x7f, false), None);
     }
 }
