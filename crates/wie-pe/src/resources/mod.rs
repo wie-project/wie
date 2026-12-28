@@ -50,7 +50,7 @@ mod string;
 pub(crate) mod version;
 
 pub use accel::{AccelEntry, AccelTemplate, parse_accelerators};
-pub use common::{ResourceBundle, parse_resource_bundle};
+pub use common::{ResourceBundle, parse_resource_bundle, resource_payloads};
 pub use dialog::{
     DialogItemTemplate, DialogTemplate, ItemClass, PixelRect, dlu_to_px, parse_dialog_template,
     parse_dialogs,
@@ -60,7 +60,7 @@ pub use icon::{
     IconData, IconGroup, IconGroupEntry, IconImage, RgbaImage, choose_group_entry,
     decode_dib_to_rgba, decode_icon, decode_icon_group, parse_pe_icon_groups, parse_pe_icons,
 };
-pub use manifest::manifest_wants_common_controls_v6;
+pub use manifest::{manifest_assemblies, manifest_wants_common_controls_v6};
 pub use menu::{MenuItemTemplate, MenuTemplate, parse_menu_template, parse_menus};
 pub use string::{StringBlock, parse_strings};
 pub use version::{

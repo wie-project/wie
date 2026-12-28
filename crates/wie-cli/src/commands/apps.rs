@@ -1,4 +1,4 @@
-//! Single-bottle app management (`wie install`, `wie apps`, `wie uninstall`)
+//! Single-bottle app management (`wie install`, `wie setup`, `wie apps`, `wie uninstall`)
 //! and in-bottle target resolution for `wie run`.
 //!
 //! WIE uses one default bottle (`~/Library/Application Support/WIE/bottle`,
@@ -39,7 +39,7 @@ const SYSTEM_COMMON_FILES: &str = "common files";
 
 /// Per-app preference file storing the relative path to the default `.exe`
 /// when an installed folder contains multiple executables.
-const PREFERRED_EXE_FILE: &str = ".wie-exe";
+pub(super) const PREFERRED_EXE_FILE: &str = ".wie-exe";
 
 /// Read the saved default executable preference for an installed app, if
 /// present and still pointing to a regular file inside `app_dir`.
@@ -345,8 +345,150 @@ pub fn install_command(
 ) -> Result<()> {
     let root = default_bottle_root();
     let (app_name, dest_dir) = install_into(&root, host_path, name, exe, force)?;
-    let exes = collect_app_exes(&dest_dir);
-    let guest_dir = guest_label(&root, &dest_dir);
+    register_app(&root, &app_name, &dest_dir)
+}
+
+/// Where a setup program works: a folder of its own in the bottle, outside
+/// `Program Files`, where it would pass for an app.
+fn setup_folder(bottle_root: &Path) -> PathBuf {
+    drive_c_dir(bottle_root)
+        .join("Temp")
+        .join(format!("wie-setup-{}", std::process::id()))
+}
+
+/// Whether Windows runs `image` as a 64-bit program.
+fn check_64_bit(path: &Path, image: Vec<u8>) -> Result<()> {
+    let image = wie_pe::assembly_as_pe64(&image).unwrap_or(image);
+    wie_pe::inspect_pe_bytes(path, &image).map(drop)
+}
+
+/// Install the app of a setup program by unpacking it, which works for the
+/// 32-bit ones WIE cannot run and needs no wizard. `false` when the setup has to
+/// run instead.
+pub fn unpack_setup(bottle_root: &Path, setup: &Path) -> Result<bool> {
+    let bytes = fs::read(setup).with_context(|| format!("failed to read {}", setup.display()))?;
+    ensure_bottle(bottle_root)?;
+    let folder = setup_folder(bottle_root);
+    let placed = super::wrapped::unpack(&bytes, setup, &folder.join("app"), 0)
+        .with_context(|| format!("failed to unpack {}", setup.display()))
+        .and_then(|name| {
+            name.map(|name| place_unpacked(bottle_root, setup, &folder.join("app"), &name))
+                .transpose()
+        });
+    if folder.exists()
+        && let Err(error) = fs::remove_dir_all(&folder)
+    {
+        eprintln!("wie: {} stays behind: {error}", folder.display());
+    }
+    let (app_name, dest_dir) = match placed {
+        Ok(Some(placed)) => placed,
+        Ok(None) => return Ok(false),
+        // The setup may know better.
+        Err(error) if check_64_bit(setup, bytes).is_ok() => {
+            eprintln!("wie: {error:#}; running the setup instead");
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut out = std::io::stdout().lock();
+    let _ = write_line(
+        &mut out,
+        "unpacked the setup's files instead of running it: no registry entries, shortcuts \
+         or extra runtimes were added",
+    )?;
+    drop(out);
+    register_app(bottle_root, &app_name, &dest_dir)?;
+    Ok(true)
+}
+
+/// Move an unpacked app into `Program Files`, under the name its setup gives
+/// it, or else that of the program its setup is named after, or its largest one.
+fn place_unpacked(
+    bottle_root: &Path,
+    setup: &Path,
+    folder: &Path,
+    name: &str,
+) -> Result<(String, PathBuf)> {
+    let mut exes = collect_app_exes(folder);
+    exes.retain(|exe| fs::read(exe).is_ok_and(|image| check_64_bit(exe, image).is_ok()));
+    let setup_name = setup.file_name().unwrap_or_default();
+    let setup_name = setup_name.to_string_lossy().to_ascii_lowercase();
+    let main = exes.iter().max_by_key(|exe| {
+        let stem = exe.file_stem().unwrap_or_default().to_string_lossy();
+        let same = setup_name.starts_with(&stem.to_ascii_lowercase());
+        let named_after = if same { stem.len() } else { 0 };
+        (named_after, fs::metadata(exe).map_or(0, |meta| meta.len()))
+    });
+    let Some(main) = main else {
+        bail!("{} installs no 64-bit program", setup.display());
+    };
+    let app_name = if validate_app_name(name).is_ok() {
+        name.to_owned()
+    } else {
+        default_app_name(main, false)?
+    };
+    if let Some(present) = find_installed_app_dir(bottle_root, &app_name) {
+        bail!(
+            "app '{app_name}' is already installed at {}; remove it first with: \
+             wie uninstall '{app_name}'",
+            present.display()
+        );
+    }
+    let dest_dir = program_files_dir(bottle_root).join(&app_name);
+    fs::create_dir_all(program_files_dir(bottle_root))?;
+    fs::rename(folder, &dest_dir)
+        .with_context(|| format!("failed to create {}", dest_dir.display()))?;
+    Ok((app_name, dest_dir))
+}
+
+/// Copy a setup program into a folder of its own in the bottle, and return the
+/// copy. The caller removes the folder when the setup is done.
+pub fn stage_setup(bottle_root: &Path, setup: &Path) -> Result<PathBuf> {
+    let bytes = fs::read(setup).with_context(|| format!("failed to read {}", setup.display()))?;
+    check_64_bit(setup, bytes).with_context(|| {
+        format!(
+            "{} is not a 64-bit setup program, nor a 32-bit one WIE knows how to unpack; \
+             look for a portable (zip) download and use `wie install <folder>`",
+            setup.display()
+        )
+    })?;
+    let file_name = setup
+        .file_name()
+        .with_context(|| format!("file has no name: {}", setup.display()))?;
+    ensure_bottle(bottle_root)?;
+    let copy = setup_folder(bottle_root).join(file_name);
+    copy_into(setup, &copy)?;
+    Ok(copy)
+}
+
+/// The apps in the bottle that are not in `before`.
+fn new_apps(bottle_root: &Path, before: &[InstalledApp]) -> Result<Vec<InstalledApp>> {
+    let mut apps = list_installed_apps(bottle_root)?;
+    apps.retain(|app| before.iter().all(|old| old.dir != app.dir));
+    Ok(apps)
+}
+
+/// Register the apps a setup program added since `before` was listed.
+pub fn register_new_apps(bottle_root: &Path, before: &[InstalledApp]) -> Result<()> {
+    let apps = new_apps(bottle_root, before)?;
+    if apps.is_empty() {
+        let mut out = std::io::stdout().lock();
+        let _ = write_line(
+            &mut out,
+            "the setup ended, and added no new folder to C:\\Program Files",
+        )?;
+    }
+    for app in apps {
+        register_app(bottle_root, &app.name, &app.dir)?;
+    }
+    Ok(())
+}
+
+/// Make the app in `dest_dir` ready to run: its default executable, the runtime
+/// DLLs that needs, and its Mac application.
+fn register_app(root: &Path, app_name: &str, dest_dir: &Path) -> Result<()> {
+    let exes = collect_app_exes(dest_dir);
+    let guest_dir = guest_label(root, dest_dir);
     {
         let mut out = std::io::stdout().lock();
         let _ = write_line(&mut out, &format!("installed '{app_name}' -> {guest_dir}"))?;
@@ -355,13 +497,16 @@ pub fn install_command(
     // If multiple executables exist and none was auto-selected by --exe or
     // stem match, offer an interactive selector and remember the choice.
     if exes.len() > 1
-        && read_preferred_exe(&dest_dir).is_none()
-        && let Some(chosen) = prompt_select_exe(&app_name, &dest_dir, &exes)?
+        && read_preferred_exe(dest_dir).is_none()
+        && let Some(chosen) = match find_stem_matching_exe(app_name, &exes) {
+            Some(matched) => Some(matched),
+            None => prompt_select_exe(app_name, dest_dir, &exes)?,
+        }
     {
-        write_preferred_exe(&dest_dir, &chosen)?;
+        write_preferred_exe(dest_dir, &chosen)?;
     }
 
-    let chosen = read_preferred_exe(&dest_dir).or_else(|| match exes.as_slice() {
+    let chosen = read_preferred_exe(dest_dir).or_else(|| match exes.as_slice() {
         [single] => Some(single.clone()),
         _ => None,
     });
@@ -373,7 +518,7 @@ pub fn install_command(
     }
     let mut out = std::io::stdout().lock();
     if let Some(exe) = chosen {
-        let rel = exe.strip_prefix(&dest_dir).unwrap_or(&exe).display();
+        let rel = exe.strip_prefix(dest_dir).unwrap_or(&exe).display();
         let mode = if is_gui_subsystem_pe(&exe) {
             ""
         } else {
@@ -387,7 +532,7 @@ pub fn install_command(
         {
             let made = std::env::current_exe()
                 .map_err(Into::into)
-                .and_then(|wie| super::launcher::create(&applications, &wie, &dest_dir, &exe));
+                .and_then(|wie| super::launcher::create(&applications, &wie, dest_dir, &exe));
             // The program is installed all the same.
             let line = match made {
                 Ok(bundle) => format!("  app: {}", bundle.display()),
@@ -404,7 +549,7 @@ pub fn install_command(
                 let names: Vec<String> = many
                     .iter()
                     .take(AMBIGUITY_LIST_LIMIT)
-                    .filter_map(|p| p.strip_prefix(&dest_dir).ok())
+                    .filter_map(|p| p.strip_prefix(dest_dir).ok())
                     .map(|p| p.display().to_string())
                     .collect();
                 let _ = write_line(&mut out, &format!("  exes: {}", names.join(", ")))?;
@@ -604,10 +749,13 @@ pub fn resolve_run_target(
             "GUI apps must run from inside the bottle (got host path '{}').\n\
              Install it first:\n  \
              wie install {}\n  \
-             wie run {}",
+             wie run {}\n\
+             Or, if it is a setup program:\n  \
+             wie setup {}",
             target.display(),
             install_hint.display(),
-            app_hint
+            app_hint,
+            target.display()
         );
     }
 
@@ -895,6 +1043,49 @@ mod tests {
         let (name, dest) = install_into(&bottle, &exe, None, None, false).unwrap();
         assert_eq!(name, "notepad");
         assert!(dest.join("notepad.exe").is_file());
+    }
+
+    #[test]
+    fn setup_is_staged_outside_program_files_and_only_new_apps_are_found() {
+        let root = temp_dir("setup");
+        let bottle = root.path().join("bottle");
+        let old = program_files_dir(&bottle).join("Old");
+        fs::create_dir_all(&old).unwrap();
+        let before = list_installed_apps(&bottle).unwrap();
+
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../wie-pe/tests/fixtures/no_rsrc.exe");
+        let setup = root.path().join("Setup.exe");
+        fs::copy(fixture, &setup).unwrap();
+        let copy = stage_setup(&bottle, &setup).unwrap();
+        assert_eq!(copy.file_name(), setup.file_name());
+        assert!(copy.is_file() && copy.starts_with(drive_c_dir(&bottle)));
+        assert!(new_apps(&bottle, &before).unwrap().is_empty());
+
+        let added = program_files_dir(&bottle).join("Added");
+        fs::create_dir_all(&added).unwrap();
+        let new = new_apps(&bottle, &before).unwrap();
+        assert_eq!(new.iter().map(|app| &app.dir).collect::<Vec<_>>(), [&added]);
+    }
+
+    #[test]
+    fn a_32_bit_setup_is_refused_before_it_reaches_the_bottle() {
+        let root = temp_dir("setup-32");
+        let bottle = root.path().join("bottle");
+        let mut pe = vec![0u8; 0x200];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x014Cu16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xE0u16.to_le_bytes());
+        pe[0x98..0x9A].copy_from_slice(&0x010Bu16.to_le_bytes());
+        let setup = root.path().join("Setup.exe");
+        fs::write(&setup, &pe).unwrap();
+
+        let error = format!("{:#}", stage_setup(&bottle, &setup).unwrap_err());
+        assert!(error.contains("not a 64-bit setup"), "{error}");
+        assert!(error.contains("got PE32"), "{error}");
+        assert!(!bottle.exists());
     }
 
     #[test]

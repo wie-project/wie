@@ -46,8 +46,13 @@ use crate::guest_memory::{read_u32, read_u64, write_bytes, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// `D3D11_CREATE_DEVICE_*` flags WIE accepts.
-const CREATE_DEVICE_ACCEPTED: u32 =
-    CREATE_DEVICE_DEBUG | CREATE_DEVICE_SINGLETHREADED | 0x10 /* BGRA_SUPPORT */;
+///
+/// `VIDEO_SUPPORT` asks for the `ID3D11VideoDevice` interface, which every
+/// device has here; it lists no decoder, so a player decodes by itself.
+const CREATE_DEVICE_ACCEPTED: u32 = CREATE_DEVICE_DEBUG
+    | CREATE_DEVICE_SINGLETHREADED
+    | 0x10 /* BGRA_SUPPORT */
+    | 0x800 /* VIDEO_SUPPORT */;
 
 /// The IID of `IDXGIDevice` = `{54EC77FA-1377-44E6-8C32-88FD5F44C84C}`, defined
 /// with DXGI's other interface ids and re-exported here for this module's
@@ -713,6 +718,12 @@ fn check_feature_support(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
             write_bytes(&mut *ctx.engine, data, &[0u8; 8])?;
             ctx.finish(S_OK)
         }
+        // One BOOL, `ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x`:
+        // always TRUE on a feature level 11 device, and gpui asks.
+        FEATURE_D3D10_X_HARDWARE_OPTIONS if size == 4 && data != 0 => {
+            write_bytes(&mut *ctx.engine, data, &1u32.to_le_bytes())?;
+            ctx.finish(S_OK)
+        }
         FEATURE_D3D11_OPTIONS if size == D3D11_OPTIONS_SIZE && data != 0 => {
             // Fourteen BOOLs, all FALSE but the one WIE honours: Qt's RHI
             // refuses a device without constant-buffer offsetting.
@@ -731,6 +742,8 @@ fn check_feature_support(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     }
 }
 
+/// `D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS`.
+const FEATURE_D3D10_X_HARDWARE_OPTIONS: u32 = 4;
 /// `D3D11_FEATURE_D3D11_OPTIONS`.
 const FEATURE_D3D11_OPTIONS: u32 = 5;
 /// `sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS)`: fourteen 4-byte BOOLs.

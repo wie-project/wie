@@ -28,12 +28,12 @@ pub(super) const IID_IDWRITE_FONT_FILE: [u8; 16] = [
     0x6A, 0x88, 0x9D, 0x73, 0xF5, 0xCE, 0xDC, 0x47, 0x87, 0x69, 0x1A, 0x8B, 0x41, 0xBE, 0xBB, 0xB0,
 ];
 /// `IID_IDWriteFontFileLoader` = `{727CAD4E-D6AF-4C9E-8A08-D695B11CAA49}`.
-///
-/// `IDWriteLocalFontFileLoader` is deliberately not answered: its whole point
-/// is a guest file path, and the host's font files have none. Its methods are
-/// there and fail all the same: Godot calls them without asking first.
 pub(super) const IID_IDWRITE_FONT_FILE_LOADER: [u8; 16] = [
     0x4E, 0xAD, 0x7C, 0x72, 0xAF, 0xD6, 0x9E, 0x4C, 0x8A, 0x08, 0xD6, 0x95, 0xB1, 0x1C, 0xAA, 0x49,
+];
+/// `IID_IDWriteLocalFontFileLoader` = `{B2D9F3EC-C9FE-4A11-A2EC-D86208F7C0A2}`.
+pub(super) const IID_IDWRITE_LOCAL_FONT_FILE_LOADER: [u8; 16] = [
+    0xEC, 0xF3, 0xD9, 0xB2, 0xFE, 0xC9, 0x11, 0x4A, 0xA2, 0xEC, 0xD8, 0x62, 0x08, 0xF7, 0xC0, 0xA2,
 ];
 /// `IID_IDWriteFontFileStream` = `{6D4865FE-0AB8-4D91-8F62-5DD6BE34A3E0}`.
 pub(super) const IID_IDWRITE_FONT_FILE_STREAM: [u8; 16] = [
@@ -80,6 +80,23 @@ fn face_at(index: u32) -> Option<&'static fontdb::FaceInfo> {
 fn face_position(id: fontdb::ID) -> Option<u32> {
     let position = font_db().faces().position(|face| face.id == id)?;
     u32::try_from(position).ok()
+}
+
+/// Every usable face of a font file.
+pub(super) fn faces_of(source: &FileSource) -> Vec<FontFaceRecord> {
+    match source {
+        FileSource::Custom(file) => CustomFile::records(file),
+        FileSource::System(face) => face_at(*face)
+            .and_then(|face| {
+                Some(FontFaceRecord {
+                    family: face.families.first()?.0.clone(),
+                    axes: super::FaceAxes::of(face),
+                    custom: None,
+                })
+            })
+            .into_iter()
+            .collect(),
+    }
 }
 
 /// Run `read` over the bytes of the font file.
@@ -136,6 +153,84 @@ fn file_object(ctx: &mut HandlerContext<'_>, face: u32) -> Result<u64> {
     Ok(object)
 }
 
+/// The `IDWriteFontFile` `record` is in, with a reference for the caller; 0 when
+/// there is none to give.
+pub(super) fn file_of_face(ctx: &mut HandlerContext<'_>, record: &FontFaceRecord) -> Result<u64> {
+    if let Some(custom) = &record.custom {
+        return forge(
+            ctx,
+            HostComIface::DWriteFontFile,
+            FONT_FILE_SLOTS,
+            ObjectRecord::FontFile(FontFileRecord {
+                key: custom.file.key_address(),
+                source: FileSource::Custom(Arc::clone(&custom.file)),
+            }),
+        );
+    }
+    let Some(face) = resolve_face(&record.family, record.axes).and_then(face_position) else {
+        return Ok(0);
+    };
+    let object = file_object(ctx, face)?;
+    ctx.state.dwrite().add_ref(object);
+    Ok(object)
+}
+
+/// `IDWriteFactory::CreateFontFileReference(filePath, lastWriteTime, fontFile)`.
+pub(super) fn factory_create_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let path = arg(&mut *ctx.engine, 1)?;
+    let out = arg(&mut *ctx.engine, 3)?;
+    if out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    write_u64(&mut *ctx.engine, out, 0)?;
+    if path == 0 {
+        return ctx.finish(E_INVALIDARG);
+    }
+    let path = crate::guest_string::read_utf16_lossy(&mut *ctx.engine, path, MAX_PATH_UNITS)?;
+    let Some(host) = crate::vfs::guest_path_to_host(&ctx.state.file_io.volumes, &path) else {
+        return ctx.finish(DWRITE_E_FILENOTFOUND);
+    };
+    let object = if let Some(face) = copied_face(&host.host) {
+        let object = file_object(ctx, face)?;
+        ctx.state.dwrite().add_ref(object);
+        object
+    } else {
+        let Ok(data) = std::fs::read(&host.host) else {
+            return ctx.finish(DWRITE_E_FILENOTFOUND);
+        };
+        let Some(file) = super::custom_font::intern(ctx, data)? else {
+            return ctx.finish(E_OUTOFMEMORY);
+        };
+        forge(
+            ctx,
+            HostComIface::DWriteFontFile,
+            FONT_FILE_SLOTS,
+            ObjectRecord::FontFile(FontFileRecord {
+                key: file.key_address(),
+                source: FileSource::Custom(file),
+            }),
+        )?
+    };
+    if object == 0 {
+        return ctx.finish(E_OUTOFMEMORY);
+    }
+    write_u64(&mut *ctx.engine, out, object)?;
+    ctx.finish(S_OK)
+}
+
+/// The system face whose file `copy` is a copy of, made by [`file_in_bottle`]:
+/// it needs no second reading, and keeps the face's own family.
+fn copied_face(copy: &std::path::Path) -> Option<u32> {
+    let size = copy.metadata().ok()?.len();
+    let position = font_db().faces().position(|face| {
+        source_path(&face.source).is_some_and(|path| {
+            path.file_name() == copy.file_name()
+                && path.metadata().is_ok_and(|file| file.len() == size)
+        })
+    })?;
+    u32::try_from(position).ok()
+}
+
 /// `IDWriteFontFace::GetFiles(numberOfFiles, fontFiles)`.
 ///
 /// A NULL `fontFiles` is the count query; otherwise `numberOfFiles` is the
@@ -153,25 +248,7 @@ pub(super) fn face_get_files(
         if read_u32(&mut *ctx.engine, count_ptr)? == 0 {
             return ctx.finish(super::E_NOT_SUFFICIENT_BUFFER);
         }
-        let object = if let Some(custom) = &record.custom {
-            forge(
-                ctx,
-                HostComIface::DWriteFontFile,
-                FONT_FILE_SLOTS,
-                ObjectRecord::FontFile(FontFileRecord {
-                    key: custom.file.key_address(),
-                    source: FileSource::Custom(Arc::clone(&custom.file)),
-                }),
-            )?
-        } else {
-            let Some(face) = resolve_face(&record.family, record.axes).and_then(face_position)
-            else {
-                return ctx.finish(E_FAIL);
-            };
-            let object = file_object(ctx, face)?;
-            ctx.state.dwrite().add_ref(object);
-            object
-        };
+        let object = file_of_face(ctx, record)?;
         if object == 0 {
             return ctx.finish(E_OUTOFMEMORY);
         }
@@ -198,50 +275,51 @@ pub(super) fn factory_create_font_face(
         return ctx.finish(E_INVALIDARG);
     }
     let file = read_u64(&mut *ctx.engine, files)?;
+    match face_in_file(ctx, file, index) {
+        Ok(face) => finish_object(
+            ctx,
+            6,
+            HostComIface::DWriteFontFace,
+            FONT_FACE_SLOTS,
+            ObjectRecord::Face(face),
+        ),
+        Err(code) => ctx.finish(code),
+    }
+}
+
+/// The face at `index` of the `IDWriteFontFile` at `file`, or an `HRESULT`.
+pub(super) fn face_in_file(
+    ctx: &mut HandlerContext<'_>,
+    file: u64,
+    index: u32,
+) -> std::result::Result<FontFaceRecord, u64> {
     let Some(ObjectRecord::FontFile(record)) = ctx.state.dwrite().record(file) else {
-        return ctx.finish(E_NOTIMPL);
+        return Err(E_NOTIMPL);
     };
     let system_face = match record.source.clone() {
         FileSource::System(face) => face,
         FileSource::Custom(file) => {
-            let Some(face) = file.face(index) else {
-                return ctx.finish(DWRITE_E_FILEFORMAT);
-            };
-            let record = FontFaceRecord {
+            let face = file.face(index).ok_or(DWRITE_E_FILEFORMAT)?;
+            return Ok(FontFaceRecord {
                 family: face.family.clone(),
                 axes: face.axes,
                 custom: Some(super::CustomFace { file, index }),
-            };
-            return finish_object(
-                ctx,
-                6,
-                HostComIface::DWriteFontFace,
-                FONT_FACE_SLOTS,
-                ObjectRecord::Face(record),
-            );
+            });
         }
     };
-    let Some(source) = face_at(system_face) else {
-        return ctx.finish(E_FAIL);
-    };
-    let sibling = font_db().faces().find(|face| {
-        face.index == index && source_path(&face.source) == source_path(&source.source)
-    });
-    let Some((face, (family, _))) = sibling.and_then(|face| Some((face, face.families.first()?)))
-    else {
-        return ctx.finish(E_INVALIDARG);
-    };
-    finish_object(
-        ctx,
-        6,
-        HostComIface::DWriteFontFace,
-        FONT_FACE_SLOTS,
-        ObjectRecord::Face(FontFaceRecord {
-            family: family.clone(),
-            axes: super::FaceAxes::of(face),
-            custom: None,
-        }),
-    )
+    let source = face_at(system_face).ok_or(E_FAIL)?;
+    let face = font_db()
+        .faces()
+        .find(|face| {
+            face.index == index && source_path(&face.source) == source_path(&source.source)
+        })
+        .ok_or(E_INVALIDARG)?;
+    let (family, _) = face.families.first().ok_or(E_INVALIDARG)?;
+    Ok(FontFaceRecord {
+        family: family.clone(),
+        axes: super::FaceAxes::of(face),
+        custom: None,
+    })
 }
 
 fn source_path(source: &fontdb::Source) -> Option<&std::path::Path> {
@@ -252,7 +330,10 @@ fn source_path(source: &fontdb::Source) -> Option<&std::path::Path> {
 }
 
 /// `DWRITE_E_FILEFORMAT` — the file's contents are not a usable font.
-const DWRITE_E_FILEFORMAT: u64 = 0x8898_5000;
+pub(super) const DWRITE_E_FILEFORMAT: u64 = 0x8898_5000;
+pub(super) const DWRITE_E_FILENOTFOUND: u64 = 0x8898_5003;
+/// Longest path read from the guest, in UTF-16 units.
+const MAX_PATH_UNITS: usize = 0x8000;
 
 /// `IDWriteFontFile`.
 pub(super) fn dispatch_font_file(
@@ -346,10 +427,6 @@ pub(super) fn dispatch_font_file_loader(
     if let Some(result) = handle_iunknown(ctx, this, slot)? {
         return Ok(result);
     }
-    if slot != 3 {
-        return ctx.finish(E_NOTIMPL);
-    }
-    // 3: CreateStreamFromKey(key, keySize, ppStream)
     let key = arg(&mut *ctx.engine, 1)?;
     if key == 0 || read_u32_arg(ctx, 2)? != KEY_SIZE {
         return ctx.finish(E_INVALIDARG);
@@ -363,13 +440,81 @@ pub(super) fn dispatch_font_file_loader(
     let Some(source) = source else {
         return ctx.finish(E_INVALIDARG);
     };
-    finish_object(
-        ctx,
-        3,
-        HostComIface::DWriteFontFileStream,
-        FONT_FILE_STREAM_SLOTS,
-        ObjectRecord::FontFileStream(source),
-    )
+    match slot {
+        // 3: CreateStreamFromKey(key, keySize, ppStream)
+        3 => finish_object(
+            ctx,
+            3,
+            HostComIface::DWriteFontFileStream,
+            FONT_FILE_STREAM_SLOTS,
+            ObjectRecord::FontFileStream(source),
+        ),
+        // 4: GetFilePathLengthFromKey(key, keySize, *length)
+        // 5: GetFilePathFromKey(key, keySize, path, size), with the NUL
+        4 | 5 => {
+            let out = arg(&mut *ctx.engine, 3)?;
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let bottle = ctx.state.file_io.bottle_root.clone();
+            let Some(name) = bottle.and_then(|bottle| file_in_bottle(&source, &bottle)) else {
+                return ctx.finish(E_FAIL);
+            };
+            let path = format!(r"C:\Windows\Fonts\{name}");
+            let length = u32::try_from(path.encode_utf16().count())?;
+            if slot == 4 {
+                write_u32(&mut *ctx.engine, out, length)?;
+            } else if read_u32_arg(ctx, 4)? <= length {
+                return ctx.finish(super::E_NOT_SUFFICIENT_BUFFER);
+            } else {
+                crate::guest_string::write_utf16_c_string(
+                    &mut *ctx.engine,
+                    out,
+                    usize::try_from(length)? + 1,
+                    &path,
+                )?;
+            }
+            ctx.finish(S_OK)
+        }
+        // 6: GetLastWriteTimeFromKey(key, keySize, *time)
+        6 => {
+            let out = arg(&mut *ctx.engine, 3)?;
+            write_u64(
+                &mut *ctx.engine,
+                out,
+                crate::kernel32::FIXED_SYSTEM_FILETIME,
+            )?;
+            ctx.finish(S_OK)
+        }
+        _ => ctx.finish(E_NOTIMPL),
+    }
+}
+
+/// The name of the font's file in the bottle's `Windows\Fonts`, where it is
+/// copied when first asked for: a program that wants the path opens the file.
+/// The copy shares its blocks with the original on APFS.
+fn file_in_bottle(source: &FileSource, bottle: &std::path::Path) -> Option<String> {
+    let FileSource::System(face) = source else {
+        return None;
+    };
+    let host = match &face_at(*face)?.source {
+        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => path,
+        fontdb::Source::Binary(_) => return None,
+    };
+    let name = host.file_name()?.to_str()?;
+    let fonts = bottle.join("drive_c/Windows/Fonts");
+    let file = fonts.join(name);
+    if !file.exists() {
+        // Another thread or process may be doing the same: rename a finished copy.
+        let part = fonts.join(format!("{name}.{}.part", std::process::id()));
+        std::fs::create_dir_all(&fonts).ok()?;
+        let copied = std::fs::copy(host, &part).and_then(|_| std::fs::rename(&part, &file));
+        if let Err(error) = copied {
+            tracing::warn!(%error, name, "could not copy a font into the bottle");
+            return None;
+        }
+    }
+    Some(name.to_owned())
 }
 
 /// `IDWriteFontFileStream`.

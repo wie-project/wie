@@ -205,6 +205,8 @@ pub struct ModuleState {
     /// What `AddDllDirectory` added; its cookie is the index plus one, so a
     /// removed one leaves its place empty.
     pub(crate) dll_directories: Vec<Option<String>>,
+    /// The one of `SetDllDirectory`.
+    pub(crate) dll_directory: Option<String>,
 }
 
 #[derive(Debug, Clone)]

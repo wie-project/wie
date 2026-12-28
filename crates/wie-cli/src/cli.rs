@@ -35,7 +35,7 @@ const TRACE_MAX_API_DEFAULT: usize = 1_000;
 #[command(long_about = "\
 Generic PE64 userspace emulator CLI.\n\
 \n\
-Commands: install | apps | uninstall | run | ps | snapshot | inspect | trace | dlls.\n\
+Commands: install | setup | apps | uninstall | run | ps | snapshot | inspect | trace | dlls.\n\
 run modes: micro (default, until ExitProcess) | --persistent | --console | --gui | --screenshot.\n\
 CPU backend: WIE_CPU=vm (default) | iced.\n\
 Guest memory: mmap arenas only (soft translate).\n\
@@ -178,6 +178,21 @@ pub enum Command {
         /// Overwrite an already-installed app with the same name.
         #[arg(long)]
         force: bool,
+    },
+
+    /// Install an app from its setup program, and register it like `install`.
+    ///
+    /// Inno Setup, NSIS, Squirrel, WiX and self-extracting setups are unpacked,
+    /// as are `.msi`, `.msix`, zip, 7z and RAR packages; any other 64-bit setup
+    /// runs in the default bottle.
+    Setup {
+        /// Host path of the setup program or package.
+        path: PathBuf,
+
+        /// Guest argv for the setup: everything after `--` passes verbatim
+        /// (`wie setup app-setup.exe -- /SILENT`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        guest_args: Vec<String>,
     },
 
     /// List apps installed in the default bottle.
@@ -458,6 +473,29 @@ pub fn run_command(command: Command) -> Result<()> {
             force,
         } => {
             commands::install_command(&path, name.as_deref(), exe.as_deref(), force)?;
+        }
+        Command::Setup { path, guest_args } => {
+            let root = commands::default_bottle_root();
+            if commands::unpack_setup(&root, &path)? {
+                return Ok(());
+            }
+            let before = commands::list_installed_apps(&root)?;
+            let setup = commands::stage_setup(&root, &path)?;
+            let args = RunArgs {
+                gui: true,
+                ..RunArgs::default()
+            };
+            wie_runtime::snapshot::serve();
+            let ran = run_entry(&setup, Some(root.clone()), None, args, guest_args);
+            wie_runtime::snapshot::stop_serving();
+            // Whether it worked or not: setups are large, and this one is a copy.
+            if let Some(dir) = setup.parent()
+                && let Err(error) = std::fs::remove_dir_all(dir)
+            {
+                eprintln!("wie: {} stays behind: {error}", dir.display());
+            }
+            ran?;
+            commands::register_new_apps(&root, &before)?;
         }
         Command::Apps => {
             commands::apps_command()?;

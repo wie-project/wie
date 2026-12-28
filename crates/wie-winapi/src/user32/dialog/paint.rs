@@ -3,7 +3,7 @@
 use crate::capability::PresentAccess;
 use crate::gdi32::IRect;
 use crate::gdi32::fill_rect_surface;
-use crate::gdi32::resolve_window_ancestor;
+use crate::gdi32::resolve_drawn_window;
 use crate::gdi32::subtract_rect;
 use crate::user32::controls::{clip_rects_around_above, is_group_box, repaint_group_boxes};
 use crate::user32::{FrameStyle, WS_CAPTION, WinApiState, find_window};
@@ -29,7 +29,7 @@ pub(crate) fn paint_dialog(state: &mut WinApiState, hwnd: u64) {
     if width <= 0 || height <= 0 {
         return;
     }
-    let Some(info) = resolve_window_ancestor(state, hwnd) else {
+    let Some(info) = resolve_drawn_window(state, hwnd) else {
         return;
     };
     // WS_CLIPCHILDREN: decompose the face rect around every visible child so

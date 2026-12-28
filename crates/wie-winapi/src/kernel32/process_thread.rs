@@ -1,7 +1,7 @@
 use super::{
     CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, Context,
-    DEFAULT_MT_MAX_THREADS, ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND,
-    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED_MT,
+    ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE,
+    ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED_MT,
     EXTENDED_STARTUPINFO_PRESENT, FIXED_SYSTEM_FILETIME, HandlerContext, MEM_COMMIT, MEM_RESERVE,
     OTHER_CONSOLE, PAGE_READWRITE, Result, STACK_SIZE_PARAM_IS_A_RESERVATION,
     THREAD_ENTRY_HOME_AND_RET, WinApiHandlerResult, WinApiState, allocate_fake_heap_block,
@@ -651,9 +651,6 @@ pub fn handle_get_thread_times(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 pub(crate) fn is_create_thread_supported() -> bool {
     true
 }
-pub(crate) fn max_worker_threads() -> u32 {
-    DEFAULT_MT_MAX_THREADS
-}
 pub(crate) fn trunc_i32(reg: u64) -> i32 {
     i32::from_le_bytes(u32::try_from(reg & 0xffff_ffff).unwrap_or(0).to_le_bytes())
 }
@@ -755,7 +752,7 @@ fn spawn_guest_thread(
     // free again, as on Windows, and a churning thread pool does not run the
     // cap out.
     let live_workers = state.kernel.sync.live_thread_count();
-    let max_workers = usize::try_from(max_worker_threads()).unwrap_or(64);
+    let max_workers = wie_cpu::guest_layout::MAX_WORKER_THREADS;
     if live_workers >= max_workers {
         // Chromium turns this error into a fatal out-of-memory exception
         // (0xE0000008), so the refusal is worth a line of its own.

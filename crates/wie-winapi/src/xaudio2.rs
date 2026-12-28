@@ -2744,7 +2744,7 @@ fn read_vec3(engine: &mut dyn wie_cpu::CpuEngine, address: u64) -> Result<Vec3> 
 /// argument index they occupy, so the `float` that is a COM method's first
 /// *after* `this` is in `XMM1` — the same convention `crate::dcomp` reads
 /// `IDCompositionVisual::SetOffsetX` with.
-fn read_xmm_f32(engine: &mut dyn wie_cpu::CpuEngine, slot: usize) -> f32 {
+pub(crate) fn read_xmm_f32(engine: &mut dyn wie_cpu::CpuEngine, slot: usize) -> f32 {
     let raw = engine
         .snapshot_thread_context()
         .xmm

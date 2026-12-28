@@ -16,7 +16,7 @@ use super::{
 use crate::guest_layout::{WinRect, WinWindowInfo};
 use crate::win64_args::{ArgReg, read_arg};
 
-mod class;
+pub(super) mod class;
 mod create;
 mod destroy;
 mod frame;
@@ -50,7 +50,7 @@ pub use geom::{
     handle_is_iconic, handle_is_zoomed, handle_screen_to_client, handle_scroll_window_ex,
     handle_set_rect, handle_set_window_placement,
 };
-pub use geom_ops::{handle_move_window, handle_set_window_pos};
+pub use geom_ops::{handle_defer_window_pos, handle_move_window, handle_set_window_pos};
 pub use mgr::{
     handle_enable_window, handle_get_active_window, handle_get_ancestor, handle_get_focus,
     handle_get_foreground_window, handle_get_parent, handle_invalidate_rect, handle_is_window,

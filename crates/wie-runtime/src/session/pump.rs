@@ -751,8 +751,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
         if let Some(first) = self.static_dll_mains.first() {
             prepare_dll_main_call(
                 core.engine(),
-                first.image_base,
-                first.entry_rva,
+                first,
                 DLL_PROCESS_ATTACH,
                 1, // lpvReserved: non-zero marks a static (loader) call.
                 self.dll_main_return_va,
@@ -808,8 +807,7 @@ impl QuantumHooks for SessionPumpHooks<'_> {
             if let Some(next) = self.static_dll_mains.get(self.dll_main_index) {
                 prepare_dll_main_call(
                     core.engine(),
-                    next.image_base,
-                    next.entry_rva,
+                    next,
                     DLL_PROCESS_ATTACH,
                     1,
                     self.dll_main_return_va,
@@ -1831,7 +1829,8 @@ impl super::RuntimeSession {
                 tracing::info!(target: "wiegui", pid, code = *code, "guest exited");
             }
             EntryTraceTermination::ApiLimit => {
-                tracing::warn!(target: "wiegui", "API stop limit hit");
+                // `--console` runs in such pieces; only `run_micro` minds, and says so.
+                tracing::debug!(target: "wiegui", "API stop limit hit");
             }
             EntryTraceTermination::WaitingForMessage => {
                 // Log only meaningful idle transitions: the first idle, or a
@@ -1841,6 +1840,11 @@ impl super::RuntimeSession {
                     tracing::debug!(target: "wiegui", "guest went idle waiting for messages");
                 }
                 self.was_waiting_for_message = true;
+            }
+            EntryTraceTermination::RuntimeStop(_) | EntryTraceTermination::UnsupportedApi(_) => {
+                // What a program printed as it died usually says why.
+                self.process.with_mut(|_, state| state.flush_console());
+                self.was_waiting_for_message = false;
             }
             _ => {
                 self.was_waiting_for_message = false;

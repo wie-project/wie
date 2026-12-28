@@ -5,8 +5,8 @@ use crate::capability::PresentAccess;
 use crate::gdi32::IRect;
 use crate::gdi32::brush_color;
 use crate::gdi32::fill_rect_surface;
-use crate::gdi32::resolve_window_ancestor;
 use crate::gdi32::subtract_rect;
+use crate::gdi32::{is_hidden_child, resolve_drawn_window};
 use crate::state::WindowFlags;
 use crate::user32::misc::timer_deadline;
 use crate::user32::{
@@ -294,6 +294,7 @@ fn synthesize_wm_paint(
             .find(|window| {
                 window.invalidated
                     && window.visible
+                    && !is_hidden_child(windows, window.handle)
                     && (window_filter == 0
                         || window.handle == crate::handles::Hwnd::from(window_filter)
                         || dialog_matches.contains(&window.handle))
@@ -353,7 +354,7 @@ pub(super) fn synthesize_idle_messages(
 /// the classic `COLOR_x + 1` ordinal, a `GetSysColorBrush` handle
 /// (`FAKE_SYSTEM_COLOR_BRUSH_BASE + index`), or a live `CreateSolidBrush`
 /// record. Returns `None` for no brush / `NULL_BRUSH`.
-fn class_brush_color(state: &mut WinApiState, hwnd: u64) -> Option<u32> {
+pub(super) fn class_brush_color(state: &mut WinApiState, hwnd: u64) -> Option<u32> {
     let brush = {
         let window_state = state.try_window_state()?;
         let window = window_state
@@ -390,7 +391,7 @@ pub(crate) fn erase_window_background(state: &mut WinApiState, hwnd: u64) -> boo
     if let Some(window) = find_window_mut(state, hwnd) {
         window.flags.remove(WindowFlags::ERASE_BACKGROUND);
     }
-    let Some(info) = resolve_window_ancestor(state, hwnd) else {
+    let Some(info) = resolve_drawn_window(state, hwnd) else {
         return true;
     };
     // F2 no-black: record the erase color as the owning surface's background

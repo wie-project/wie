@@ -16,6 +16,7 @@ use crate::guest_memory::{
     read_u64, write_u16 as write_guest_u16, write_u32 as write_guest_u32,
     write_u64 as write_guest_u64,
 };
+use crate::kernel32::memory::in_other_process;
 use crate::kernel32::{
     INVALID_HANDLE_VALUE, handle_delete_critical_section, handle_enter_critical_section,
     handle_heap_alloc, handle_heap_free, handle_heap_realloc, handle_initialize_condition_variable,
@@ -24,6 +25,7 @@ use crate::kernel32::{
     handle_wake_all_condition_variable, handle_wake_condition_variable, read_wide_string_from_cpu,
 };
 use crate::win64_args::arg;
+use crate::xproc_mem::RemoteMemoryOp;
 use crate::{HandlerContext, WinApiHandlerResult};
 
 const STATUS_SUCCESS: u64 = 0;
@@ -107,16 +109,21 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "_setjmp",
     "_setjmpex",
     "_vsnprintf",
+    "LdrLockLoaderLock",
+    "LdrUnlockLoaderLock",
     "longjmp",
     "NtAllocateVirtualMemory",
     "NtCancelIoFileEx",
     "NtClose",
+    "NtCreateFile",
     "NtCreateKey",
+    "NtCreateNamedPipeFile",
     "NtDeleteKey",
     "NtDelayExecution",
     "NtDeviceIoControlFile",
     "NtFreeVirtualMemory",
     "NtFsControlFile",
+    "NtOpenFile",
     "NtOpenKey",
     "NtPowerInformation",
     "NtProtectVirtualMemory",
@@ -124,6 +131,7 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "NtQueryInformationFile",
     "NtQueryInformationProcess",
     "NtQueryInformationThread",
+    "NtQueryKey",
     "NtQueryObject",
     "NtQueryPerformanceCounter",
     "NtQuerySection",
@@ -132,7 +140,9 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "NtQueryVolumeInformationFile",
     "NtQueryVirtualMemory",
     "NtReadFile",
+    "NtSetEaFile",
     "NtSetInformationFile",
+    "NtSetInformationProcess",
     "NtTerminateProcess",
     "NtWriteFile",
     "PowerDeterminePlatformRoleEx",
@@ -141,6 +151,7 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlAreBitsClear",
     "RtlAreBitsSet",
     "RtlCaptureContext",
+    "RtlCaptureStackBackTrace",
     "RtlCloseHandle",
     "RtlCompareMemory",
     "RtlComputeCrc32",
@@ -159,7 +170,10 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlFreeHeap",
     "RtlGetCurrentPeb",
     "RtlGetCurrentThread",
+    "RtlGetLastNtStatus",
     "RtlGetVersion",
+    "RtlVerifyVersionInfo",
+    "VerSetConditionMask",
     "RtlGrowFunctionTable",
     "RtlQueryProcessPlaceholderCompatibilityMode",
     "RtlSetProcessPlaceholderCompatibilityMode",
@@ -187,6 +201,14 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlReAllocateHeap",
     "RtlRestoreContext",
     "RtlSetBits",
+    "RtlClearBits",
+    "RtlFindClearBitsAndSet",
+    "RtlInitializeSListHead",
+    "RtlInterlockedFlushSList",
+    "RtlInterlockedPopEntrySList",
+    "RtlInterlockedPushEntrySList",
+    "RtlQueryDepthSList",
+    "DbgPrintEx",
     "RtlSetEnvironmentVariable",
     "RtlSleepConditionVariableCS",
     "RtlSleepConditionVariableSRW",
@@ -202,6 +224,39 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlWakeAllConditionVariable",
     "RtlWakeConditionVariable",
     "RtlZeroMemory",
+    "PowerGetActiveScheme",
+    "PowerReadACValue",
+    "PowerReadDCValue",
+    "NtCreateSection",
+    "NtDuplicateObject",
+    "NtMapViewOfSection",
+    "NtOpenDirectoryObject",
+    "NtOpenKeyEx",
+    "NtQueryDirectoryObject",
+    "NtQueryValueKey",
+    "NtReadVirtualMemory",
+    "NtSetValueKey",
+    "NtUnmapViewOfSection",
+    "NtWriteVirtualMemory",
+    "RtlAcquireSRWLockExclusive",
+    "RtlAcquireSRWLockShared",
+    "RtlAddFunctionTable",
+    "RtlAnsiStringToUnicodeString",
+    "RtlCompareUnicodeString",
+    "RtlDuplicateUnicodeString",
+    "RtlEqualUnicodeString",
+    "RtlFormatCurrentUserKeyPath",
+    "RtlGetLastWin32Error",
+    "RtlInitAnsiString",
+    "RtlInitializeSRWLock",
+    "RtlQueryPerformanceCounter",
+    "RtlReleaseSRWLockExclusive",
+    "RtlReleaseSRWLockShared",
+    "RtlRunOnceExecuteOnce",
+    "RtlRunOnceInitialize",
+    "RtlSetLastWin32Error",
+    "RtlTryAcquireSRWLockExclusive",
+    "RtlTryAcquireSRWLockShared",
     "wine_get_build_id",
     "wine_get_host_version",
 ];
@@ -223,6 +278,23 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "ldraddrefdll" => |ctx| ctx.finish(STATUS_SUCCESS),
 
         "ldrgetdllhandle" => handle_ldr_get_dll_handle,
+        "ldrlockloaderlock" => crate::dll_lifecycle::handle_ldr_lock_loader_lock,
+        "ldrunlockloaderlock" => crate::dll_lifecycle::handle_ldr_unlock_loader_lock,
+        "ntcreatefile" => files::handle_nt_create_file,
+        "ntcreatenamedpipefile" => files::handle_nt_create_named_pipe_file,
+        "ntopenfile" => files::handle_nt_open_file,
+        // STATUS_EAS_NOT_SUPPORTED: no volume here keeps extended attributes.
+        "ntseteafile" => |ctx| ctx.finish(0xC000_004F),
+        // No class of either is modelled, and callers go on without them.
+        "ntquerykey" | "ntsetinformationprocess" => |ctx| ctx.finish(STATUS_INVALID_INFO_CLASS),
+        "rtlcapturestackbacktrace" => crate::kernel32::misc::handle_rtl_capture_stack_back_trace,
+        "rtlgetlastntstatus" => |ctx| {
+            /// `TEB.LastStatusValue` (x64).
+            const LAST_STATUS: u64 = 0x1250;
+            let teb = ctx.engine.gs_base();
+            let status = crate::guest_memory::read_u32(ctx.engine, teb.wrapping_add(LAST_STATUS));
+            ctx.finish(u64::from(status.unwrap_or(0)))
+        },
 
         "ldrfindresourcedirectory_u" => resource::handle_ldr_find_resource_directory_u,
 
@@ -301,6 +373,16 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "rtlgetcurrentthread" => handle_rtl_get_current_thread,
 
         "rtlgetversion" => handle_rtl_get_version,
+        "versetconditionmask" => crate::kernel32::handle_ver_set_condition_mask,
+        "rtlverifyversioninfo" => |ctx| {
+            const STATUS_REVISION_MISMATCH: u64 = 0xC000_0059;
+            let holds = crate::kernel32::version_info_holds(ctx, 276)?;
+            ctx.finish(if holds {
+                STATUS_SUCCESS
+            } else {
+                STATUS_REVISION_MISMATCH
+            })
+        },
         // No file here is a cloud placeholder, so whether a process sees them as
         // such is always "yes" (`PHCM_EXPOSE_PLACEHOLDERS`), before and after.
         "rtlqueryprocessplaceholdercompatibilitymode"
@@ -340,6 +422,40 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "ntopenkey" => registry::handle_nt_open_key,
 
         "ntdeletekey" => registry::handle_nt_delete_key,
+
+        "ntcreatesection" => compat::create_section,
+        "ntduplicateobject" => compat::duplicate_object,
+        "ntmapviewofsection" => compat::map_view_of_section,
+        "ntopendirectoryobject" => |ctx| ctx.finish(STATUS_OBJECT_NAME_NOT_FOUND),
+        "ntopenkeyex" => registry::handle_nt_open_key,
+        "ntquerydirectoryobject" => |ctx| ctx.finish(STATUS_INVALID_HANDLE),
+        "ntqueryvaluekey" => registry::handle_nt_query_value_key,
+        "ntreadvirtualmemory" => compat::read_virtual_memory,
+        "ntsetvaluekey" => registry::handle_nt_set_value_key,
+        "ntunmapviewofsection" => compat::unmap_view_of_section,
+        "ntwritevirtualmemory" => compat::write_virtual_memory,
+        "rtlacquiresrwlockexclusive" => crate::kernel32::handle_acquire_srw_lock_exclusive,
+        "rtlacquiresrwlockshared" => crate::kernel32::handle_acquire_srw_lock_shared,
+        "rtladdfunctiontable" => crate::kernel32::handle_rtl_add_function_table,
+        "rtlansistringtounicodestring" => compat::ansi_string_to_unicode_string,
+        "rtlcompareunicodestring" => compat::compare_unicode_string,
+        "rtlduplicateunicodestring" => compat::duplicate_unicode_string,
+        "rtlequalunicodestring" => compat::equal_unicode_string,
+        "rtlformatcurrentuserkeypath" => compat::format_current_user_key_path,
+        "rtlgetlastwin32error" => crate::kernel32::misc::handle_get_last_error,
+        "rtlinitansistring" => compat::init_ansi_string,
+        "rtlinitializesrwlock" => crate::kernel32::handle_initialize_srw_lock,
+        "rtlqueryperformancecounter" => crate::kernel32::misc::handle_query_performance_counter,
+        "rtlreleasesrwlockexclusive" => crate::kernel32::handle_release_srw_lock_exclusive,
+        "rtlreleasesrwlockshared" => crate::kernel32::handle_release_srw_lock_shared,
+        "rtlrunonceexecuteonce" => crate::kernel32::init_once::handle_init_once_execute_once,
+        "rtlrunonceinitialize" => crate::kernel32::init_once::handle_init_once_initialize,
+        "rtlsetlastwin32error" => crate::kernel32::misc::handle_set_last_error,
+        "rtltryacquiresrwlockexclusive" => crate::kernel32::handle_try_acquire_srw_lock_exclusive,
+        "rtltryacquiresrwlockshared" => crate::kernel32::handle_try_acquire_srw_lock_shared,
+
+        // `ERROR_FILE_NOT_FOUND`: macOS has no Windows power schemes.
+        "powergetactivescheme" | "powerreadacvalue" | "powerreaddcvalue" => |ctx| ctx.finish(2),
 
         "ntpowerinformation" => power::handle_nt_power_information,
 
@@ -382,6 +498,20 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "rtlinitializebitmap" => rtl::handle_rtl_initialize_bit_map,
 
         "rtlsetbits" => rtl::handle_rtl_set_bits,
+
+        "rtlclearbits" => rtl::handle_rtl_clear_bits,
+
+        "rtlfindclearbitsandset" => rtl::handle_rtl_find_clear_bits_and_set,
+
+        // kernel32 forwards its names to these.
+        "rtlinitializeslisthead" => crate::kernel32::handle_initialize_slist_head,
+        "rtlinterlockedflushslist" => crate::kernel32::handle_interlocked_flush_slist,
+        "rtlinterlockedpopentryslist" => crate::kernel32::handle_interlocked_pop_entry_slist,
+        "rtlinterlockedpushentryslist" => crate::kernel32::handle_interlocked_push_entry_slist,
+        "rtlquerydepthslist" => crate::kernel32::handle_query_depth_slist,
+
+        // No kernel debugger listens.
+        "dbgprintex" => |ctx| ctx.finish(STATUS_SUCCESS),
 
         "rtlarebitsclear" => rtl::handle_rtl_are_bits_clear,
 
@@ -475,25 +605,20 @@ pub fn is_export(name: &str) -> bool {
 /// [`NTDL_EXPORTS`] — `every_extra_export_is_unimplemented` enforces it.
 pub(crate) const NTDLL_UNIMPLEMENTED_EXPORTS: &[&str] = &[
     "NtAlpcConnectPort",
-    "NtCreateFile",
-    "NtCreateSection",
-    "NtDuplicateObject",
-    "NtMapViewOfSection",
-    "NtOpenFile",
+    "NtImpersonateAnonymousToken",
     "NtOpenProcess",
     "NtOpenProcessToken",
     "NtOpenProcessTokenEx",
+    "NtOpenSection",
     "NtOpenThread",
     "NtOpenThreadToken",
     "NtOpenThreadTokenEx",
     "NtQueryAttributesFile",
     "NtQueryFullAttributesFile",
-    "NtReadVirtualMemory",
     "NtResumeProcess",
     "NtSetInformationThread",
     "NtSignalAndWaitForSingleObject",
     "NtSuspendProcess",
-    "NtUnmapViewOfSection",
     "NtWaitForSingleObject",
     "NtWow64QueryInformationProcess64",
     "NtWow64ReadVirtualMemory64",
@@ -797,7 +922,7 @@ fn handle_nt_query_performance_counter(
 /// base-address and region-size pointers written back on success.
 fn handle_nt_allocate_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _process_handle = engine.read_rcx()?;
+    let process = engine.read_rcx()?;
     let base_ptr = engine.read_rdx()?;
     let _zero_bits = engine.read_r8()?;
     let size_ptr = engine.read_r9()?;
@@ -813,6 +938,17 @@ fn handle_nt_allocate_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<Win
     let size = read_u64(engine, size_ptr)?;
     let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
 
+    let op = RemoteMemoryOp::Alloc {
+        addr: base,
+        size: size_usize,
+        alloc_type,
+        protect,
+    };
+    if let Some(answer) = in_other_process(ctx, process, op)? {
+        write_guest_u64(&mut *ctx.engine, base_ptr, answer.return_value)?;
+        return compat::with_status(ctx, answer);
+    }
+    let engine = &mut *ctx.engine;
     match engine.virtual_alloc(base, size_usize, alloc_type, protect) {
         Ok(new_base) => {
             write_guest_u64(engine, base_ptr, new_base)?;
@@ -830,7 +966,7 @@ fn handle_nt_allocate_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<Win
 /// base/size pointers zeroed on success.
 fn handle_nt_free_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _process_handle = engine.read_rcx()?;
+    let process = engine.read_rcx()?;
     let base_ptr = engine.read_rdx()?;
     let size_ptr = engine.read_r9()?;
     let free_type_raw = arg(engine, 4)?;
@@ -843,6 +979,15 @@ fn handle_nt_free_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let size = read_u64(engine, size_ptr)?;
     let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
 
+    let op = RemoteMemoryOp::Free {
+        addr: base,
+        size: size_usize,
+        free_type,
+    };
+    if let Some(answer) = in_other_process(ctx, process, op)? {
+        return compat::with_status(ctx, answer);
+    }
+    let engine = &mut *ctx.engine;
     match engine.virtual_free(base, size_usize, free_type) {
         Ok(()) => {
             write_guest_u64(engine, base_ptr, 0)?;
@@ -857,7 +1002,7 @@ fn handle_nt_free_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
 /// in/out base/size pointers and the old-protection out pointer.
 fn handle_nt_protect_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _process_handle = engine.read_rcx()?;
+    let process = engine.read_rcx()?;
     let base_ptr = engine.read_rdx()?;
     let size_ptr = engine.read_r9()?;
     let new_protect_raw = arg(engine, 4)?;
@@ -871,6 +1016,16 @@ fn handle_nt_protect_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<WinA
     let size = read_u64(engine, size_ptr)?;
     let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
 
+    let op = RemoteMemoryOp::Protect {
+        addr: base,
+        size: size_usize,
+        new_protect,
+        old_protect_va: old_protect_ptr,
+    };
+    if let Some(answer) = in_other_process(ctx, process, op)? {
+        return compat::with_status(ctx, answer);
+    }
+    let engine = &mut *ctx.engine;
     match engine.virtual_protect(base, size_usize, new_protect) {
         Ok(old) => {
             if old_protect_ptr != 0 {
@@ -900,7 +1055,7 @@ fn handle_nt_protect_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<WinA
 /// for the wrong size sees the same `STATUS_INFO_LENGTH_MISMATCH`.
 fn handle_nt_query_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let _process_handle = engine.read_rcx()?;
+    let process = engine.read_rcx()?;
     let address = engine.read_rdx()?;
     let info_class = engine.read_r8()?;
     let info_va = engine.read_r9()?;
@@ -923,6 +1078,14 @@ fn handle_nt_query_virtual_memory(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     if info_va == 0 || info_len < 48 {
         return ctx.finish(STATUS_INFO_LENGTH_MISMATCH);
     }
+    let op = RemoteMemoryOp::Query {
+        addr: address,
+        info_va,
+    };
+    if let Some(answer) = in_other_process(ctx, process, op)? {
+        return compat::with_status(ctx, answer);
+    }
+    let engine = &mut *ctx.engine;
     let mbi = engine.virtual_query(address);
     engine
         .mem_write(info_va, &mbi.to_bytes())
@@ -1497,7 +1660,11 @@ fn handle_rtl_get_version(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
     ctx.finish(STATUS_SUCCESS)
 }
 
+mod compat;
 pub(crate) mod env;
+pub(crate) use rtl::handle_rtl_nt_status_to_dos_error;
+
+mod files;
 mod nt_io;
 pub(crate) use nt_io::query_information_file;
 mod power;

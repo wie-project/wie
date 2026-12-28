@@ -46,8 +46,10 @@ pub struct AccelRecord {
     pub handle: u64,
     /// Module instance the table was loaded from.
     pub instance_handle: u64,
-    /// Resource id the table was loaded under.
+    /// Resource id the table was loaded under, 0 for one the guest made.
     pub table_id: u16,
+    /// The entries of `CreateAcceleratorTable`.
+    pub own: Vec<AccelEntry>,
 }
 
 /// Allocate the next fake `HACCEL` handle (mirrors `allocate_menu_handle`).
@@ -143,8 +145,43 @@ fn load_accel_handle(state: &mut WinApiState, instance_handle: u64, table_id: u1
         handle,
         instance_handle,
         table_id,
+        own: Vec::new(),
     });
     Ok(handle)
+}
+
+/// Handles `USER32.dll!CreateAcceleratorTableW(LPACCEL, int)`, and the `A` form,
+/// whose characters are the same below 128.
+pub fn handle_create_accelerator_table(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let entries_va = ctx.engine.read_rcx()?;
+    let count = ctx.engine.read_rdx()? & 0xffff_ffff;
+    // `BYTE fVirt` @0, `WORD key` @2, `WORD cmd` @4.
+    if entries_va == 0 || !(1..=0x7fff).contains(&count) {
+        return ctx.finish(0);
+    }
+    let mut bytes = vec![0_u8; usize::try_from(count)? * 6];
+    ctx.engine
+        .mem_read(entries_va, &mut bytes)
+        .context("failed to read the accelerators")?;
+    let entries = bytes.as_chunks::<6>().0.iter();
+    let own = entries.map(
+        |&[flags, _, key, key_high, command, command_high]| AccelEntry {
+            flags: flags.into(),
+            key: u16::from_le_bytes([key, key_high]),
+            command_id: u16::from_le_bytes([command, command_high]),
+        },
+    );
+    let own = own.collect();
+    let handle = allocate_accel_handle(ctx.state)?;
+    ctx.state.window_state().accel_tables.push(AccelRecord {
+        handle,
+        instance_handle: 0,
+        table_id: 0,
+        own,
+    });
+    ctx.finish(handle)
 }
 
 /// Handles `USER32.dll!DestroyAcceleratorTable`.
@@ -204,12 +241,13 @@ fn handle_translate_accelerator_impl(
             .with_context(|| format!("failed to read {api_name} MSG"))?;
 
     // Resolve handle → table id → parsed entries, then match.
-    let table_id = state
+    let record = state
         .window_state()
         .accel_tables
         .iter()
         .find(|record| record.handle == accel_handle)
-        .map(|record| record.table_id);
+        .cloned();
+    let table_id = record.as_ref().map(|record| record.table_id);
     // Borrow the keyboard state rather than clone 256 bytes per keystroke.
     // All borrows in this span are shared — `try_window_state` takes `&self`
     // and `.iter()` reborrows `state.process` immutably — so the reference
@@ -227,9 +265,9 @@ fn handle_translate_accelerator_impl(
         .main_module_accelerators
         .iter()
         .find(|table| table_id.is_some_and(|id| table.id == u32::from(id)))
-        .and_then(|table| {
-            find_matching_command(&table.entries, message, word_parameter, keyboard?)
-        });
+        .map(|table| table.entries.as_slice())
+        .or(record.as_ref().map(|record| record.own.as_slice()))
+        .and_then(|entries| find_matching_command(entries, message, word_parameter, keyboard?));
 
     let return_value = if let Some(command_id) = command_id {
         // The WM_COMMAND goes to the queue of the thread that owns the window

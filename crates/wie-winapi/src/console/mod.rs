@@ -55,6 +55,7 @@ pub(crate) mod records;
 // The console's stdin buffer, whose storage is a `FileIoState` field but whose
 // every reader is a console call.
 pub(crate) mod stdin;
+mod wait;
 
 use std::collections::VecDeque;
 
@@ -367,6 +368,8 @@ pub struct ConsoleState {
     pub(crate) control_keys: u32,
     /// Ctrl+C ended a read, which waits this long for the handlers.
     pub(crate) interrupted: Option<std::time::Instant>,
+    /// Made by the first wait for the input handle.
+    pub(crate) input_wait: Option<wait::InputWait>,
 }
 
 /// Handle of the screen buffer bound to `STD_OUTPUT_HANDLE` / `STD_ERROR_HANDLE`.
@@ -397,6 +400,7 @@ impl Default for ConsoleState {
             needs_flush: false,
             control_keys: 0,
             interrupted: None,
+            input_wait: None,
         }
     }
 }
@@ -590,6 +594,19 @@ impl ConsoleState {
 /// immediately.
 pub fn set_raw_mode(processed_input: bool) -> bool {
     host_term::enter_raw(processed_input)
+}
+
+/// Whether the guest's input is a host file or pipe that it is to see as one.
+static INPUT_IS_PIPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Show the guest its input as a pipe, not as a console: it then reads to the
+/// end instead of waiting for keys that nobody can press.
+pub fn show_input_as_pipe() {
+    INPUT_IS_PIPE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn input_is_pipe() -> bool {
+    INPUT_IS_PIPE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Restore the host terminal after an interactive run.

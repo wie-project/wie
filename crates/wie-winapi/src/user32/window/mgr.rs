@@ -46,8 +46,10 @@ pub fn handle_is_window_visible(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     let return_value = u64::from(if window_handle == FAKE_WINDOW_HANDLE {
         state.window_state().window_visible
     } else {
+        let windows = &state.window_state().windows;
+        let hidden_child = crate::gdi32::is_hidden_child(windows, window_handle.into());
         match find_window(state, window_handle) {
-            Some(window) => window.visible,
+            Some(window) => window.visible && !hidden_child,
             None => peer_windows::foreign_window(window_handle, state.process.process_id)
                 .is_some_and(|window| window.visible),
         }
@@ -113,6 +115,18 @@ pub fn handle_set_parent(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let state = &mut *ctx.state;
     let child_handle = read_arg(engine, ArgReg::Rcx, "SetParent")?;
     let new_parent_handle = read_arg(engine, ArgReg::Rdx, "SetParent")?;
+
+    // A window cannot be inside of itself: every walk over the window tree relies
+    // on that.
+    let mut above = new_parent_handle;
+    while let Some(window) = find_window(state, above) {
+        if above == child_handle {
+            const ERROR_INVALID_PARAMETER: u32 = 87;
+            state.process.last_error = ERROR_INVALID_PARAMETER;
+            return ctx.finish(0);
+        }
+        above = window.parent_handle.as_u64();
+    }
 
     let Some(window) = find_window_mut(state, child_handle) else {
         // A window of another guest process: its owner keeps the record, and its
@@ -327,6 +341,10 @@ pub(crate) fn show_window(
         // Showing a window is a visible change: bump the content revision so
         // the idle reconcile republishes its first painted frame (an unknown
         // window resolves to nothing and is a silent no-op).
+        if toggled.is_some() {
+            // What is inside was not drawn while this window was hidden.
+            crate::user32::dialog::invalidate_subtree(state, window_handle.into());
+        }
         crate::present::PresentState::request_paint(state, window_handle);
     } else if let Some(parent) = hidden_child_parent {
         // Hiding a visible CHILD vacates its rect in the owner surface —
@@ -805,28 +823,54 @@ pub fn handle_invalidate_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 
     ctx.finish(return_value)
 }
+/// `RDW_*`, the flags of `RedrawWindow`.
+const RDW_INVALIDATE: u64 = 0x001;
+const RDW_INTERNALPAINT: u64 = 0x002;
+const RDW_ERASE: u64 = 0x004;
+const RDW_VALIDATE: u64 = 0x008;
+const RDW_ALLCHILDREN: u64 = 0x080;
+const RDW_UPDATENOW: u64 = 0x100;
+
 /// Handles `USER32.dll!RedrawWindow`.
 pub fn handle_redraw_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let window_handle = read_arg(engine, ArgReg::Rcx, "RedrawWindow")?;
 
-    let _update_rect_va = read_arg(engine, ArgReg::Rdx, "RedrawWindow")?;
-
-    let _update_region = read_arg(engine, ArgReg::R8, "RedrawWindow")?;
-
-    let _flags = read_arg(engine, ArgReg::R9, "RedrawWindow")?;
+    // No partial regions are tracked: any update rect or region is the whole
+    // client area.
+    let flags = read_arg(engine, ArgReg::R9, "RedrawWindow")?;
 
     let success = window_handle == 0 || is_known_window(state, window_handle);
 
-    if let Some(window) = find_window_mut(state, window_handle) {
+    if flags & (RDW_INVALIDATE | RDW_INTERNALPAINT) != 0 {
+        if flags & RDW_ALLCHILDREN != 0 {
+            crate::user32::dialog::invalidate_subtree(state, window_handle.into());
+        } else if let Some(window) = find_window_mut(state, window_handle) {
+            window.invalidate();
+        }
+        if flags & RDW_ERASE != 0
+            && let Some(window) = find_window_mut(state, window_handle)
+        {
+            window.flags.insert(WindowFlags::ERASE_BACKGROUND);
+        }
+        // A requested redraw is a visible change: bump the content revision so
+        // the idle reconcile republishes the surface (an unknown window resolves
+        // to nothing and is a silent no-op).
+        crate::present::PresentState::request_paint(state, window_handle);
+    } else if flags & RDW_VALIDATE != 0
+        && let Some(window) = find_window_mut(state, window_handle)
+    {
         window.invalidated = false;
+        window.flags.remove(WindowFlags::UPDATE_PENDING);
     }
 
-    // A requested redraw is a visible change: bump the content revision so
-    // the idle reconcile republishes the surface (an unknown window resolves
-    // to nothing and is a silent no-op).
-    crate::present::PresentState::request_paint(state, window_handle);
+    // Only the thread that owns the window can run its WndProc; another one's
+    // request is answered by that thread's next message.
+    let owner = find_window_mut(state, window_handle).map(|window| window.owner_tid);
+    if flags & RDW_UPDATENOW != 0 && owner == Some(state.kernel.threads.current_tid()) {
+        return handle_update_window(ctx);
+    }
 
     let return_value = u64::from(success);
 
@@ -836,7 +880,10 @@ pub fn handle_redraw_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{handle_get_ancestor, handle_is_window_unicode};
+    use super::{
+        RDW_INVALIDATE, RDW_VALIDATE, handle_get_ancestor, handle_is_window_unicode,
+        handle_redraw_window,
+    };
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
     use crate::{HandlerContext, WinApiHandlerResult, WinApiState, WindowRecord};
     use wie_cpu::{CpuEngine, IcedCpu};
@@ -869,6 +916,24 @@ mod tests {
         push_window(&mut state, CHILD, ROOT);
         push_window(&mut state, GRANDCHILD, CHILD);
         state
+    }
+
+    #[test]
+    fn redraw_window_marks_and_clears_the_update_region() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        for (flags, expected) in [(RDW_INVALIDATE, true), (RDW_VALIDATE, false)] {
+            engine.write_rcx(ROOT).expect("rcx");
+            engine.write_rdx(0).expect("rdx");
+            engine.write_r8(0).expect("r8");
+            engine.write_r9(flags).expect("r9");
+            engine.write_rsp(STACK_TOP).expect("rsp");
+            let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
+            let result = handle_redraw_window(&mut ctx).expect("RedrawWindow");
+            assert_eq!(result.return_value, 1);
+            let window = super::find_window_mut(&mut state, ROOT).expect("the window");
+            assert_eq!(window.invalidated, expected, "flags {flags:#x}");
+        }
     }
 
     fn get_ancestor(engine: &mut IcedCpu, state: &mut WinApiState, hwnd: u64, flags: u64) -> u64 {

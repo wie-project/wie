@@ -580,6 +580,73 @@ fn clear_draw_and_dispatch_reach_the_gpu_replay() {
     assert_eq!(fixture.call("ID3D11_0101::Slot041", &[context, 2, 2, 1]), 0);
 }
 
+/// A read through a buffer view needs both the view and the length table: with
+/// either missing it answers zeros.
+#[test]
+fn a_compute_shader_reads_a_structured_buffer_through_a_resource_view() {
+    let mut fixture = Fixture::new();
+    let (device, context) = fixture.create_device();
+    // D3D11_BUFFER_DESC: size, usage, bind, CPU access, misc, stride.
+    let buffer = |fixture: &mut Fixture, words: [u32; 6], initial: u64| {
+        let desc = SCRATCH + 0x200;
+        for (word, at) in words.into_iter().zip((desc..).step_by(4)) {
+            fixture.write_u32(at, word);
+        }
+        let status = fixture.call(
+            "ID3D11_0100::Slot003",
+            &[device, desc, initial, SCRATCH + 0x18],
+        );
+        assert_eq!(status, S_OK, "CreateBuffer must succeed");
+        fixture.read_u64(SCRATCH + 0x18)
+    };
+    for word in 0..16_u32 {
+        fixture.write_u32(SCRATCH + 0x300 + u64::from(word) * 4, 100 + word);
+    }
+    fixture.write_u64(SCRATCH + 0x400, SCRATCH + 0x300);
+    const MISC_STRUCTURED: u32 = 0x40;
+    let source = buffer(
+        &mut fixture,
+        [64, 0, 0x08, 0, MISC_STRUCTURED, 32],
+        SCRATCH + 0x400,
+    );
+    let target = buffer(&mut fixture, [16, 0, 0x80, 0, MISC_STRUCTURED, 16], 0);
+    let staging = buffer(&mut fixture, [16, 3, 0, 0x2_0000, 0, 0], 0);
+    let views = SCRATCH + 0x500;
+    for (slot, resource, out) in [
+        ("ID3D11_0100::Slot007", source, views),
+        ("ID3D11_0100::Slot008", target, views + 8),
+    ] {
+        assert_eq!(fixture.call(slot, &[device, resource, 0, out]), S_OK);
+    }
+    let shader = create_shader(
+        &mut fixture,
+        "ID3D11_0100::Slot018",
+        &test_blob::structured_copy_shader(),
+        SCRATCH + 0x1000,
+        SCRATCH + 0x48,
+    );
+    fixture.call("ID3D11_0101::Slot069", &[context, shader]);
+    fixture.call("ID3D11_0101::Slot067", &[context, 0, 1, views]);
+    fixture.call("ID3D11_0101::Slot068", &[context, 0, 1, views + 8, 0]);
+    fixture.call("ID3D11_0101::Slot041", &[context, 1, 1, 1]);
+    if !crate::gpu::gpu_device_created() {
+        return;
+    }
+    fixture.call("ID3D11_0101::Slot047", &[context, staging, target]);
+    let mapped = SCRATCH + 0x600;
+    let status = fixture.call("ID3D11_0101::Slot014", &[context, staging, 0, 1, 0, mapped]);
+    assert_eq!(status, S_OK, "Map must succeed");
+    let data = fixture.read_u64(mapped);
+    let words: Vec<u32> = fixture
+        .read_bytes(data, 16)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .collect();
+    assert_eq!(words, [112, 113, 114, 115]);
+}
+
 #[test]
 fn a_deferred_context_records_until_execute_command_list() {
     let mut fixture = Fixture::new();

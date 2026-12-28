@@ -364,10 +364,48 @@ fn load_image_menu(
     Ok(handle)
 }
 
+/// A copy of a class's `lpszMenuName` that lives as long as the class: the
+/// program may free its own once `RegisterClass` returns. A resource id is
+/// returned as it is, and an empty or unreadable name is no menu.
+pub(crate) fn keep_menu_name(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    heap: &std::sync::Mutex<crate::GuestHeap>,
+    name: u64,
+    wide: bool,
+) -> Result<u64> {
+    if name >> 16 == 0 {
+        return Ok(name);
+    }
+    let bytes = if wide {
+        let text = read_guest_utf16_lossy(engine, name, 256).unwrap_or_default();
+        let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        crate::guest_string::utf16_units_to_le(&units)
+    } else {
+        let mut text = Vec::new();
+        let mut unit = [0_u8];
+        while text.len() < 256
+            && engine.mem_read(name + text.len() as u64, &mut unit).is_ok()
+            && unit != [0]
+        {
+            text.extend(unit);
+        }
+        text.push(0);
+        text
+    };
+    if bytes.iter().all(|byte| *byte == 0) {
+        return Ok(0);
+    }
+    let copy = heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .alloc_coherent(engine, bytes.len() as u64);
+    if copy != 0 {
+        engine.mem_write(copy, &bytes)?;
+    }
+    Ok(copy)
+}
+
 /// The menu a class names by a string (`lpszMenuName`), or 0.
-///
-/// shortcut: the name is read when a window is created, not when the class is
-/// registered; copy it at registration if a program frees it in between.
 pub(crate) fn load_named_class_menu(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
@@ -802,6 +840,57 @@ pub fn handle_get_menu_item_count(ctx: &mut HandlerContext<'_>) -> Result<WinApi
             u32::try_from(menu.items.len()).unwrap_or(u32::MAX)
         });
     ctx.finish(u64::from(count))
+}
+
+/// Handles `USER32.dll!GetMenuItemID(HMENU, int)`: -1 for a submenu or for no
+/// item.
+pub fn handle_get_menu_item_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let menu_handle = Hmenu::from(read_arg(ctx.engine, ArgReg::Rcx, "GetMenuItemID")?);
+    let position = read_arg(ctx.engine, ArgReg::Rdx, "GetMenuItemID")? & u64::from(u32::MAX);
+    let position = usize::try_from(position)?;
+    let menus = &ctx.state.window_state().menus;
+    let menu = menus.iter().find(|menu| menu.handle == menu_handle);
+    let id = match menu.and_then(|menu| menu.items.get(position)) {
+        Some(MenuEntry::Item { id, .. }) => *id,
+        Some(MenuEntry::Separator) => 0,
+        Some(MenuEntry::Popup { .. }) | None => u32::MAX,
+    };
+    ctx.finish(u64::from(id))
+}
+
+/// Handles `USER32.dll!InsertMenuA/W(HMENU, UINT position, UINT flags, UINT_PTR
+/// id, LPCTSTR text)`: at the end when there is no such item.
+pub fn handle_insert_menu<const WIDE: bool>(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const API: &str = "InsertMenu";
+    let engine = &mut *ctx.engine;
+    let menu_handle = Hmenu::from(read_arg(engine, ArgReg::Rcx, API)?);
+    let position = low_u32(read_arg(engine, ArgReg::Rdx, API)?, API)?;
+    let flags = low_u32(read_arg(engine, ArgReg::R8, API)?, API)?;
+    let id = low_u32(read_arg(engine, ArgReg::R9, API)?, API)?;
+    let text_va = crate::win64_args::arg(engine, 4)?;
+    let entry = read_menu_entry(engine, API, flags, id, text_va, WIDE)?;
+    let window_state = ctx.state.window_state();
+    let menu = window_state
+        .menus
+        .iter_mut()
+        .find(|menu| menu.handle == menu_handle);
+    let Some(menu) = menu else {
+        return ctx.finish(0);
+    };
+    let at = if flags & MF_BYPOSITION == 0 {
+        menu.items
+            .iter()
+            .position(|item| entry_id(item) == position)
+    } else {
+        usize::try_from(position).ok()
+    };
+    let end = menu.items.len();
+    menu.items.insert(at.unwrap_or(end).min(end), entry);
+    window_state.menu_dirty = true;
+    window_state.touch_window_mirror();
+    ctx.finish(1)
 }
 
 /// `int GetMenuString(HMENU, UINT uIDItem, LPTSTR, int cchMax, UINT flags)`:

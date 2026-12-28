@@ -100,8 +100,8 @@ pub struct DllLifecycle {
     /// reads NULL as "this Windows predates DXGI", silently skipping
     /// DirectComposition. The count is what tells the two apart, and it is keyed
     /// by handle rather than by name because `FreeLibrary` is given the handle,
-    /// and because several names alias one handle (`kernelbase`/`kernel32`,
-    /// `d3dcompiler_33`/…/`_47`, `winspool.dll`/`winspool.drv`).
+    /// and because several names alias one handle (`d3dcompiler_33`/…/`_47`,
+    /// `winspool.dll`/`winspool.drv`).
     builtin_loads: foldhash::HashMap<u64, u32>,
 }
 
@@ -185,8 +185,36 @@ pub(crate) fn key_of_handle(state: &WinApiState, value: u64) -> Option<String> {
         .map(|(name, _)| name.clone())
 }
 
-/// Queue the attach call of a freshly loaded module, after its dependencies'.
+/// The window classes Wine's version-6 `comctl32` leaves unregistered until its
+/// `RegisterClassNameW` is called: its own `user32` does that on a class miss,
+/// ours before the program can look. The classes `user32` draws are not listed.
+const COMMON_CONTROL_CLASSES: &[&str] = &[
+    "ComboBoxEx32",
+    "NativeFontCtl",
+    "ReBarWindow32",
+    "SysAnimate32",
+    "SysDateTimePick32",
+    "SysHeader32",
+    "SysIPAddress32",
+    "SysLink",
+    "SysListView32",
+    "SysMonthCal32",
+    "SysPager",
+    "SysTabControl32",
+    "SysTreeView32",
+    "ToolbarWindow32",
+    "msctls_hotkey32",
+    "msctls_progress32",
+    "msctls_statusbar32",
+    "msctls_trackbar32",
+    "msctls_updown32",
+    "tooltips_class32",
+];
+
+/// Queue the attach call of a freshly loaded module, after its dependencies',
+/// and the registration of the window classes it only registers when asked.
 pub(crate) fn queue_attach(
+    engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
     result: &DllLoadResult,
     mains: &mut Vec<StaticDllMain>,
@@ -202,8 +230,41 @@ pub(crate) fn queue_attach(
     mains.push(StaticDllMain {
         image_base: result.image_base,
         entry_rva: result.entry_rva,
+        first_arg: result.image_base,
         name: result.name.clone(),
     });
+    let register = state
+        .module_state
+        .loaded_modules
+        .get(&result.name)
+        // Version 5 registers them all in its `DllMain`; it has no task dialogs.
+        .filter(|module| module.get_export_va("TaskDialogIndirect").is_some())
+        .and_then(|module| module.get_export_va("RegisterClassNameW"));
+    let Some(register) = register.filter(|_| result.name == "comctl32.dll") else {
+        return;
+    };
+    for class in COMMON_CONTROL_CLASSES {
+        let name: Vec<u8> = class
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let at = state
+            .heap_state
+            .heap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alloc_coherent(engine, name.len() as u64);
+        if at == 0 || engine.mem_write(at, &name).is_err() {
+            return;
+        }
+        mains.push(StaticDllMain {
+            image_base: result.image_base,
+            entry_rva: register.wrapping_sub(result.image_base),
+            first_arg: at,
+            name: result.name.clone(),
+        });
+    }
 }
 
 /// Drop queued attach calls that will never run.
@@ -283,6 +344,31 @@ fn release_loader_lock(engine: &mut dyn CpuEngine, state: &mut WinApiState) -> R
     let loader_guard = loader_lock_va(engine, state)?;
     let _unlocked = leave_critical_section_guest(engine, state, loader_guard)?;
     Ok(())
+}
+
+/// `LdrLockLoaderLock(flags, disposition *, cookie *)`.
+pub(crate) fn handle_ldr_lock_loader_lock(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<crate::WinApiHandlerResult> {
+    const LOCK_ACQUIRED: u32 = 1;
+    acquire_loader_lock(ctx)?;
+    let disposition = ctx.engine.read_rdx()?;
+    let cookie = ctx.engine.read_r8()?;
+    if disposition != 0 {
+        crate::guest_memory::write_u32(ctx.engine, disposition, LOCK_ACQUIRED)?;
+    }
+    if cookie != 0 {
+        crate::guest_memory::write_u64(ctx.engine, cookie, 1)?;
+    }
+    ctx.finish(0)
+}
+
+/// `LdrUnlockLoaderLock(flags, cookie)`.
+pub(crate) fn handle_ldr_unlock_loader_lock(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<crate::WinApiHandlerResult> {
+    release_loader_lock(ctx.engine, ctx.state)?;
+    ctx.finish(0)
 }
 
 /// Byte offset of `PEB.LoaderLock` (x64).
@@ -388,7 +474,7 @@ pub(crate) fn finish_load_as(
             flags: MUST_SUCCEED,
             ..Call::new(
                 main.image_base.wrapping_add(main.entry_rva),
-                [main.image_base, u64::from(DLL_PROCESS_ATTACH), 0, 0],
+                [main.first_arg, u64::from(DLL_PROCESS_ATTACH), 0, 0],
             )
         })
         .collect();

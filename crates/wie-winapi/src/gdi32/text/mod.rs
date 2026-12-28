@@ -12,12 +12,15 @@ use anyhow::{Context, Result};
 
 use crate::color::unpack_rgb;
 use crate::gdi32::state::resolve_dc_font;
-use crate::gdi32::{FontEngine, FontKey, IRect, ResolvedFont};
+use crate::gdi32::{
+    FontEngine, FontKey, IRect, ResolvedFont, ResolvedWindow, resolve_drawn_window,
+};
 use crate::guest_layout::Rect;
 use crate::guest_memory::{with_typed_read, with_typed_write};
 use crate::guest_string::{read_ansi_bytes as read_guest_ansi_bytes, read_utf16_lossy};
+use crate::handles::Hdc;
 use crate::kernel32::low_u32;
-use crate::user32::{low_i32, window_client_size};
+use crate::user32::low_i32;
 use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState, gdi32::DcKind};
 
@@ -60,12 +63,14 @@ enum TextTarget<'a> {
         top_down: bool,
     },
     /// Window present surface (0RGB pixels, top-down). `stride` is the row
-    /// pitch (64-padded, ADR-0001) — rows index `row * stride + x`.
+    /// pitch (64-padded, ADR-0001) — rows index `row * stride + x`. `width` and
+    /// `height` are the window's own; a child lies at `origin` in the surface.
     Surface {
         pixels: &'a mut [u32],
         width: u32,
         stride: u32,
         height: u32,
+        origin: (i32, i32),
     },
     /// A print job's active page canvas (0RGB white pixels, top-down). Same
     /// shape as [`Self::Surface`] — the row blend is shared — but there is no
@@ -139,19 +144,22 @@ impl TextTarget<'_> {
             Self::Surface {
                 pixels: surf,
                 stride,
+                origin: (left, top),
                 ..
             } => {
                 let row_w = usize::try_from(*stride).unwrap_or(0);
-                let row_start = usize::try_from(visual_row)
-                    .unwrap_or(0)
-                    .saturating_mul(row_w)
-                    .saturating_add(usize::try_from(x0).unwrap_or(0));
-                let pixel_count = usize::try_from(x1.saturating_sub(x0)).unwrap_or(0);
-                let Some(dst) = surf.get_mut(row_start..row_start.saturating_add(pixel_count))
-                else {
-                    return Ok(());
-                };
-                blend_row_surface(dst, fg, alphas);
+                // What sticks out of the surface on the left is not drawn.
+                let start = x0.saturating_add(*left);
+                let hidden = usize::try_from(start.saturating_neg()).unwrap_or(0);
+                let start = usize::try_from(start).unwrap_or(0);
+                let row = usize::try_from(visual_row.saturating_add(*top)).ok();
+                let row = row.and_then(|row| surf.chunks_mut(row_w.max(1)).nth(row));
+                let count = usize::try_from(x1.saturating_sub(x0)).unwrap_or(0);
+                if let Some(dst) = row.and_then(|row| row.get_mut(start..))
+                    && let Some(alphas) = alphas.get(hidden..count.min(alphas.len()))
+                {
+                    blend_row_surface(dst, fg, alphas);
+                }
             }
             Self::Page {
                 pixels: surf,
@@ -291,12 +299,10 @@ fn dc_text_attrs(state: &WinApiState, dc_handle: u64) -> TextAttrs {
 struct ResolvedTextTarget<'a> {
     /// The pixel target the run renders into.
     target: TextTarget<'a>,
-    /// The surface hwnd for a window-DC target (`None` for DIBs) — the
-    /// rendered band must be marked dirty on this surface so the next
-    /// publish's region covers the text. The surface is keyed by the DC
-    /// window's hwnd (see `resolve_text_target`), so the band's local
-    /// coordinates ARE the surface coordinates.
-    surface_hwnd: Option<crate::handles::Hwnd>,
+    /// Where the window of a window-DC target lies in its surface (`None` for
+    /// DIBs) — the rendered band must be marked dirty on this surface so the
+    /// next publish's region covers the text.
+    window: Option<ResolvedWindow>,
 }
 
 /// Resolve a DC handle to a writable pixel target.
@@ -326,22 +332,22 @@ fn resolve_text_target(state: &mut WinApiState, dc_handle: u64) -> Option<Resolv
                     height: dib.height.unsigned_abs(),
                     top_down: dib.height < 0,
                 },
-                surface_hwnd: None,
+                window: None,
             })
         }
         DcKind::Window(hwnd) => {
-            let (w, h) = window_client_size(state, hwnd.as_u64());
-            let (w, h) = (u32::try_from(w.max(1)).ok()?, u32::try_from(h.max(1)).ok()?);
-            state.ensure_surface(hwnd, w, h);
-            let surface = state.surface_mut(hwnd)?;
+            let window = resolve_drawn_window(state, hwnd.as_u64())?;
+            state.ensure_surface(window.hwnd, window.width, window.height);
+            let surface = state.surface_mut(window.hwnd)?;
             Some(ResolvedTextTarget {
                 target: TextTarget::Surface {
                     pixels: &mut surface.pixels[..],
-                    width: surface.width,
+                    width: window.dc_w,
                     stride: surface.stride,
-                    height: surface.height,
+                    height: window.dc_h,
+                    origin: (window.offset_x, window.offset_y),
                 },
-                surface_hwnd: Some(hwnd),
+                window: Some(window),
             })
         }
         // The print DC's canvas lives in the job (not the DcRecord — a
@@ -358,29 +364,30 @@ fn resolve_text_target(state: &mut WinApiState, dc_handle: u64) -> Option<Resolv
                     width,
                     height,
                 },
-                surface_hwnd: None,
+                window: None,
             })
         }
         DcKind::Screen => None,
     }
 }
 
-/// Mark `rect` (already clipped to the surface, in surface coordinates) as
+/// Mark `rect` (already clipped to the window, in its coordinates) as
 /// dirty on the surface a window-DC target resolves to. No-op for DIB targets
 /// (memory DCs have no present-surface dirty state) and for degenerate rects.
 ///
 /// Called AFTER the target's surface borrow has ended (NLL), so it can take
 /// `&mut state` while the render's `TextTarget` no longer borrows it.
-fn mark_surface_dirty(
-    state: &mut WinApiState,
-    surface_hwnd: Option<crate::handles::Hwnd>,
-    rect: IRect,
-) {
-    if let Some(hwnd) = surface_hwnd
+fn mark_surface_dirty(state: &mut WinApiState, window: Option<ResolvedWindow>, rect: IRect) {
+    if let Some(window) = window
         && rect.right > rect.left
         && rect.bottom > rect.top
     {
-        state.mark_dirty(hwnd, rect);
+        let (left, top) = (
+            rect.left.saturating_add(window.offset_x),
+            rect.top.saturating_add(window.offset_y),
+        );
+        let rect = IRect::from_xywh(left, top, rect.width(), rect.height());
+        state.mark_dirty(window.hwnd, rect);
     }
 }
 
@@ -463,6 +470,42 @@ pub(crate) fn read_text_chars(
     }
 }
 
+/// Where the line of a `TextOut` at `(x, y)` has its top left corner: that point
+/// is where `SetTextAlign` put it on the text.
+///
+/// shortcut: `TA_UPDATECP` is ignored, read the DC's position when a program
+/// writes text piece by piece.
+fn aligned_origin(
+    state: &WinApiState,
+    hdc: u64,
+    font_engine: &mut FontEngine,
+    key: &FontKey,
+    font: &ResolvedFont,
+    (x, y): (i32, i32),
+    chars: &[u32],
+) -> (i32, i32) {
+    const TA_RIGHT: u32 = 2;
+    const TA_CENTER: u32 = 6;
+    const TA_BOTTOM: u32 = 8;
+    const TA_BASELINE: u32 = 24;
+    let align = state
+        .try_gdi_state()
+        .and_then(|gdi| gdi.find_dc(Hdc::from(hdc)))
+        .map_or(0, |dc| dc.text_align);
+    let mut width = || font_engine.text_advance_codepoints(&font.scaled(), font, key, chars);
+    let left = match align & TA_CENTER {
+        TA_RIGHT => width(),
+        TA_CENTER => width() / 2,
+        _ => 0,
+    };
+    let above = match align & TA_BASELINE {
+        TA_BASELINE => round_i32(font.ascent),
+        TA_BOTTOM => font.line_height(),
+        _ => 0,
+    };
+    (x.saturating_sub(left), y.saturating_sub(above))
+}
+
 /// Shared `TextOutA/W` implementation.
 ///
 /// Draws a single run at (`x`, `y`) into the DC's backing store. Returns the
@@ -485,6 +528,7 @@ fn handle_text_out_impl(
     if cch != 0 {
         let chars = read_text_chars(engine, text_va, cch, wide)?;
         let attrs = dc_text_attrs(state, hdc);
+        tracing::trace!(target: "wie_gdi", x, y, ?chars, ?attrs, "TextOut");
         if !chars.is_empty() {
             // Take the font engine out of gdi state so the surface borrow
             // below can coexist; `with_font_engine` puts it back when the
@@ -492,11 +536,10 @@ fn handle_text_out_impl(
             let rendered: Result<()> = state.with_font_engine(|state, font_engine| {
                 let resolved = resolve_dc_font(state, hdc, font_engine);
                 if let Some((key, resolved)) = resolved {
+                    let (x, y) =
+                        aligned_origin(state, hdc, font_engine, &key, &resolved, (x, y), &chars);
                     match resolve_text_target(state, hdc) {
-                        Some(ResolvedTextTarget {
-                            mut target,
-                            surface_hwnd,
-                        }) => {
+                        Some(ResolvedTextTarget { mut target, window }) => {
                             // Window-DC text marks its clipped line band as the
                             // surface's dirty rect, so the next publish uploads
                             // only the repainted line.
@@ -512,7 +555,7 @@ fn handle_text_out_impl(
                                 &attrs,
                                 None,
                             )?;
-                            mark_surface_dirty(state, surface_hwnd, band.unwrap_or(IRect::empty()));
+                            mark_surface_dirty(state, window, band.unwrap_or(IRect::empty()));
                             Ok(())
                         }
                         None => Ok(()),
@@ -572,6 +615,15 @@ pub(super) fn fill_bitmap(
 /// and `ETO_CLIPPED` (clip glyphs to the option rect); other option bits are
 /// ignored. Always returns 1 (success).
 pub fn handle_ext_text_out_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ext_text_out(ctx, true)
+}
+
+/// Handles `GDI32.dll!ExtTextOutA`.
+pub fn handle_ext_text_out_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ext_text_out(ctx, false)
+}
+
+fn ext_text_out(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let hdc = read_arg(engine, ArgReg::Rcx, "ExtTextOutW")?;
@@ -591,10 +643,7 @@ pub fn handle_ext_text_out_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         .context("failed to read ExtTextOutW RECT")?;
         if options & ETO_OPAQUE != 0 {
             let attrs = dc_text_attrs(state, hdc);
-            if let Some(ResolvedTextTarget {
-                mut target,
-                surface_hwnd,
-            }) = resolve_text_target(state, hdc)
+            if let Some(ResolvedTextTarget { mut target, window }) = resolve_text_target(state, hdc)
             {
                 // The fill is clipped to the surface dims inside `fill_rect`;
                 // mirror that clip so the marked rect is the exact written
@@ -621,7 +670,7 @@ pub fn handle_ext_text_out_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
                 )?;
                 mark_surface_dirty(
                     state,
-                    surface_hwnd,
+                    window,
                     IRect {
                         left: x0,
                         top: y0,
@@ -637,17 +686,16 @@ pub fn handle_ext_text_out_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     }
 
     if cch != 0 {
-        let chars = read_text_chars(engine, text_va, cch, true)?;
+        let chars = read_text_chars(engine, text_va, cch, wide)?;
         let attrs = dc_text_attrs(state, hdc);
         if !chars.is_empty() {
             let rendered: Result<()> = state.with_font_engine(|state, font_engine| {
                 let resolved = resolve_dc_font(state, hdc, font_engine);
                 if let Some((key, resolved)) = resolved {
+                    let (x, y) =
+                        aligned_origin(state, hdc, font_engine, &key, &resolved, (x, y), &chars);
                     match resolve_text_target(state, hdc) {
-                        Some(ResolvedTextTarget {
-                            mut target,
-                            surface_hwnd,
-                        }) => {
+                        Some(ResolvedTextTarget { mut target, window }) => {
                             let band = render_run(
                                 engine,
                                 font_engine,
@@ -660,7 +708,7 @@ pub fn handle_ext_text_out_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
                                 &attrs,
                                 clip,
                             )?;
-                            mark_surface_dirty(state, surface_hwnd, band.unwrap_or(IRect::empty()));
+                            mark_surface_dirty(state, window, band.unwrap_or(IRect::empty()));
                             Ok(())
                         }
                         None => Ok(()),
@@ -765,10 +813,7 @@ fn handle_draw_text_impl(
                 let rendered: Result<()> = state.with_font_engine(|state, font_engine| {
                     if let Some((key, resolved)) = resolve_dc_font(state, hdc, font_engine) {
                         match resolve_text_target(state, hdc) {
-                            Some(ResolvedTextTarget {
-                                mut target,
-                                surface_hwnd,
-                            }) => {
+                            Some(ResolvedTextTarget { mut target, window }) => {
                                 let band = render_run(
                                     engine,
                                     font_engine,
@@ -781,11 +826,7 @@ fn handle_draw_text_impl(
                                     &attrs,
                                     clip,
                                 )?;
-                                mark_surface_dirty(
-                                    state,
-                                    surface_hwnd,
-                                    band.unwrap_or(IRect::empty()),
-                                );
+                                mark_surface_dirty(state, window, band.unwrap_or(IRect::empty()));
                                 Ok(())
                             }
                             None => Ok(()),
@@ -854,6 +895,7 @@ pub(crate) fn render_text_into_surface(
         width,
         stride,
         height,
+        origin: (0, 0),
     };
     render_run(
         engine,
@@ -1163,6 +1205,7 @@ mod tests {
                 lifecycle: Default::default(),
                 tls: Default::default(),
                 dll_directories: Vec::new(),
+                dll_directory: None,
             },
         }
     }
@@ -1449,5 +1492,31 @@ mod tests {
             .expect("print job");
         assert!(job.current.is_none(), "no page was started");
         assert!(job.pages.is_empty());
+    }
+
+    /// A child's text lies at the child's place in the window, and what sticks
+    /// out of the surface is left out.
+    #[test]
+    fn a_surface_row_is_moved_to_its_window() {
+        let mut engine = test_engine();
+        let mut row_at = |origin, visual_row| {
+            let mut pixels = [0_u32; 8];
+            let mut target = super::TextTarget::Surface {
+                pixels: &mut pixels,
+                width: 3,
+                stride: 4,
+                height: 1,
+                origin,
+            };
+            target
+                .write_row(&mut engine, visual_row, 0, 2, 7, &[255, 255])
+                .expect("write row");
+            pixels
+        };
+        assert_eq!(row_at((1, 1), 0), [0, 0, 0, 0, 0, 7, 7, 0]);
+        assert_eq!(row_at((-1, 0), 0), [7, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(row_at((3, 0), 0), [0, 0, 0, 7, 0, 0, 0, 0]);
+        assert_eq!(row_at((0, -1), 0), [0; 8]);
+        assert_eq!(row_at((0, 2), 0), [0; 8]);
     }
 }

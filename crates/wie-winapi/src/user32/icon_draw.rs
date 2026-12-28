@@ -203,7 +203,7 @@ pub(crate) fn draw_on_window(
 ///
 /// shortcut: a printed page gets no icon; draw on its canvas when a program
 /// prints one.
-fn draw(
+pub(super) fn draw(
     ctx: &mut HandlerContext<'_>,
     dc: u64,
     icon: u64,

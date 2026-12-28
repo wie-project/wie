@@ -147,8 +147,26 @@ fn test_get_window_placement_fills_struct() {
     );
 }
 
+/// The rectangle counts from the work area, so below the Mac's menu bar.
 #[test]
-fn test_get_window_placement_hidden_window_reports_sw_hide() {
+fn a_placement_counts_from_the_work_area() {
+    const PLACEMENT: u64 = 0x4000;
+    let mut engine = test_engine();
+    let mut state = default_winapi_state();
+    state.display.work_area.1 += 34;
+    let hwnd = push_geometry_window(&mut state);
+    write_regs(&mut engine, hwnd, PLACEMENT, 0, 0, 0);
+    let mut ctx = HandlerContext::new(&mut engine, test_environment(), &mut state);
+    user32::handle_get_window_placement(&mut ctx).expect("a placement");
+    assert_eq!(read_test_i32(&mut engine, PLACEMENT + 28), 40);
+    assert_eq!(read_test_i32(&mut engine, PLACEMENT + 32), 50 - 34);
+    assert_eq!(read_test_i32(&mut engine, PLACEMENT + 40), 450 - 34);
+}
+
+/// `showCmd` is how the window shows once shown: Windows never answers `SW_HIDE`,
+/// and a program that hands the placement back would hide its own window.
+#[test]
+fn test_get_window_placement_hidden_window_reports_sw_shownormal() {
     let mut engine = test_engine();
     let mut state = default_winapi_state();
     let hwnd = 0x6610_1000_u64;
@@ -172,8 +190,8 @@ fn test_get_window_placement_hidden_window_reports_sw_hide() {
     );
     assert_eq!(
         read_test_u32(&mut engine, placement_va + 8),
-        0,
-        "hidden window reports SW_HIDE"
+        1,
+        "hidden window reports SW_SHOWNORMAL"
     );
 }
 

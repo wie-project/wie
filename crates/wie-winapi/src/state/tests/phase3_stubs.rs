@@ -108,10 +108,10 @@ fn test_winmm_wave_out_get_dev_caps_w_writes_struct() {
     );
     let mut caps_bytes = [0_u8; 84];
     engine.mem_read(caps_va, &mut caps_bytes).expect("caps");
-    let channels = u16::from_le_bytes([caps_bytes[12], caps_bytes[13]]);
+    let channels = u16::from_le_bytes([caps_bytes[76], caps_bytes[77]]);
     assert_eq!(channels, 2, "stereo fake device");
     let name = String::from_utf16_lossy(
-        caps_bytes[20..]
+        caps_bytes[8..72]
             .as_chunks::<2>()
             .0
             .iter()

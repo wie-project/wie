@@ -41,6 +41,9 @@ Run a Windows binary. Wine runtime DLLs download automatically on first use, and
 wie install path/to/app_folder
 wie run app_folder
 
+# Or install an app from its setup program or package (.exe, .msi, .msix, .zip)
+wie setup path/to/app-setup.exe
+
 # List or remove installed apps
 wie apps
 wie uninstall app_folder

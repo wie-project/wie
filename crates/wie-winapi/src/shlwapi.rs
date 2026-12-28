@@ -16,10 +16,15 @@
 //! path — and written back in the same width. Returned pointers are unit
 //! strides apart, so `pszPath + offset` is right for both.
 //!
+//! The functions that need nothing but their text are in [`text`].
+//!
 //! String dispatch, stateless apart from the two VFS probes
 //! (`PathFileExistsW`, `PathIsDirectoryW`).
 
 use anyhow::Result;
+
+pub(crate) mod cch;
+mod text;
 
 use crate::guest_string::{encode_cp1252, read_ansi_lossy, read_utf16_lossy, write_utf16_units};
 use crate::win64_args::{ArgReg, read_arg};
@@ -81,6 +86,104 @@ crate::soft_dispatch::soft_exports! {
     ("strstriw", handle_str_str_i_w),
     ("urlisa", handle_url_is_a),
     ("urlisw", handle_url_is_w),
+    ("chrcmpia", text::chr_cmp_i::<false>),
+    ("chrcmpiw", text::chr_cmp_i::<true>),
+    ("ischarspacea", text::is_char_space::<false>),
+    ("ischarspacew", text::is_char_space::<true>),
+    ("ischarblankw", text::is_char_blank_w),
+    ("ischarcntrlw", text::is_char_cntrl_w),
+    ("ischardigitw", text::is_char_digit_w),
+    ("ischarpunctw", text::is_char_punct_w),
+    ("ischarxdigitw", text::is_char_x_digit_w),
+    ("pathaddextensiona", text::path_add_extension::<false>),
+    ("pathaddextensionw", text::path_add_extension::<true>),
+    ("pathcanonicalizea", text::path_canonicalize::<false>),
+    ("pathcanonicalizew", text::path_canonicalize::<true>),
+    ("pathcommonprefixa", text::path_common_prefix::<false>),
+    ("pathcommonprefixw", text::path_common_prefix::<true>),
+    ("pathfindnextcomponenta", text::path_find_next_component::<false>),
+    ("pathfindnextcomponentw", text::path_find_next_component::<true>),
+    ("pathgetargsa", text::path_get_args::<false>),
+    ("pathgetargsw", text::path_get_args::<true>),
+    ("pathgetchartypea", text::path_get_char_type::<false>),
+    ("pathgetchartypew", text::path_get_char_type::<true>),
+    ("pathgetdrivenumbera", text::path_get_drive_number::<false>),
+    ("pathgetdrivenumberw", text::path_get_drive_number::<true>),
+    ("pathislfnfilespeca", text::path_is_lfn_file_spec::<false>),
+    ("pathislfnfilespecw", text::path_is_lfn_file_spec::<true>),
+    ("pathisprefixa", text::path_is_prefix::<false>),
+    ("pathisprefixw", text::path_is_prefix::<true>),
+    ("pathisroota", text::path_is_root::<false>),
+    ("pathisrootw", text::path_is_root::<true>),
+    ("pathissameroota", text::path_is_same_root::<false>),
+    ("pathissamerootw", text::path_is_same_root::<true>),
+    ("pathmatchspecexa", text::path_match_spec_ex::<false>),
+    ("pathmatchspecexw", text::path_match_spec_ex::<true>),
+    ("pathparseiconlocationa", text::path_parse_icon_location::<false>),
+    ("pathparseiconlocationw", text::path_parse_icon_location::<true>),
+    ("pathquotespacesa", text::path_quote_spaces::<false>),
+    ("pathquotespacesw", text::path_quote_spaces::<true>),
+    ("pathrelativepathtoa", text::path_relative_path_to::<false>),
+    ("pathrelativepathtow", text::path_relative_path_to::<true>),
+    ("pathremoveblanksa", text::path_remove_blanks::<false>),
+    ("pathremoveblanksw", text::path_remove_blanks::<true>),
+    ("pathremoveextensiona", text::path_remove_extension::<false>),
+    ("pathremoveextensionw", text::path_remove_extension::<true>),
+    ("pathrenameextensiona", text::path_rename_extension::<false>),
+    ("pathrenameextensionw", text::path_rename_extension::<true>),
+    ("pathskiproota", text::path_skip_root::<false>),
+    ("pathskiprootw", text::path_skip_root::<true>),
+    ("pathstriptoroota", text::path_strip_to_root::<false>),
+    ("pathstriptorootw", text::path_strip_to_root::<true>),
+    ("pathunquotespacesa", text::path_unquote_spaces::<false>),
+    ("pathunquotespacesw", text::path_unquote_spaces::<true>),
+    ("strcatbuffa", text::str_cat_buff::<false>),
+    ("strcatbuffw", text::str_cat_buff::<true>),
+    ("strpbrka", text::str_p_brk::<false>),
+    ("strpbrkw", text::str_p_brk::<true>),
+    ("strrstria", text::str_r_str_i::<false>),
+    ("strrstriw", text::str_r_str_i::<true>),
+    ("strtointa", text::str_to_int::<false>),
+    ("strtointw", text::str_to_int::<true>),
+    ("strtrima", text::str_trim::<false>),
+    ("strtrimw", text::str_trim::<true>),
+    ("strchra", text::str_chr::<false, false, false>),
+    ("strchrw", text::str_chr::<true, false, false>),
+    ("strchria", text::str_chr::<false, true, false>),
+    ("strchriw", text::str_chr::<true, true, false>),
+    ("strchrnw", text::str_chr::<true, false, true>),
+    ("strchrniw", text::str_chr::<true, true, true>),
+    ("strrchra", text::str_r_chr::<false, false>),
+    ("strrchrw", text::str_r_chr::<true, false>),
+    ("strrchria", text::str_r_chr::<false, true>),
+    ("strrchriw", text::str_r_chr::<true, true>),
+    ("strstra", text::str_str::<false, false, false>),
+    ("strstrw", text::str_str::<true, false, false>),
+    ("strstrnw", text::str_str::<true, false, true>),
+    ("strstrniw", text::str_str::<true, true, true>),
+    ("strspna", text::str_span::<false, true, false>),
+    ("strspnw", text::str_span::<true, true, false>),
+    ("strcspna", text::str_span::<false, false, false>),
+    ("strcspnw", text::str_span::<true, false, false>),
+    ("strcspnia", text::str_span::<false, false, true>),
+    ("strcspniw", text::str_span::<true, false, true>),
+    ("strcpynw", text::str_cpy_n::<true, false>),
+    ("strcpynxa", text::str_cpy_n::<false, true>),
+    ("strcpynxw", text::str_cpy_n::<true, true>),
+    ("strcatchainw", text::str_cat_chain_w),
+    ("strcmplogicalw", text::str_cmp_logical_w),
+    ("strtointexa", text::str_to_int_ex::<false, false>),
+    ("strtointexw", text::str_to_int_ex::<true, false>),
+    ("strtoint64exa", text::str_to_int_ex::<false, true>),
+    ("strtoint64exw", text::str_to_int_ex::<true, true>),
+    ("strcmpca", handle_str_cmp_a),
+    ("strcmpcw", handle_str_cmp_w),
+    ("strcmpica", handle_str_cmp_i_a),
+    ("strcmpicw", handle_str_cmp_i_w),
+    ("strcmpnca", handle_str_cmp_n_a),
+    ("strcmpncw", handle_str_cmp_n_w),
+    ("strcmpnica", handle_str_cmp_n_i_a),
+    ("strcmpnicw", handle_str_cmp_n_i_w),
 }
 
 /// Dispatch a `SHLWAPI.dll` export by name (case-insensitive).
@@ -378,13 +481,13 @@ fn path_combine(
 /// The `StrCmp*` family: `psz1` against `psz2`, answering <0, 0, >0 the way
 /// the C runtimes do.
 ///
-/// `n_va` is `0` for the uncapped variants; otherwise at most that many units
-/// are compared. `insensitive` folds ASCII case, the documented scope of every
+/// Only the `N` variants are `limited` to a count, in R8. `insensitive` folds ASCII case, the documented scope of every
 /// `Str*I*` helper.
 fn str_cmp(
     ctx: &mut HandlerContext<'_>,
     wide: bool,
     insensitive: bool,
+    limited: bool,
     api_name: &str,
 ) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -393,10 +496,10 @@ fn str_cmp(
     let capacity = read_arg(engine, ArgReg::R8, api_name)?;
     let left = read_path(engine, left_va, wide, api_name)?;
     let right = read_path(engine, right_va, wide, api_name)?;
-    let limit = if capacity == 0 {
-        usize::MAX
+    let limit = if limited {
+        usize::try_from(capacity & 0xffff_ffff).unwrap_or(usize::MAX)
     } else {
-        usize::try_from(capacity).unwrap_or(usize::MAX)
+        usize::MAX
     };
     let mut answer = 0_i64;
     for index in 0..limit {
@@ -420,35 +523,35 @@ fn str_cmp(
 
 /// Handles `SHLWAPI.dll!StrCmpA`.
 pub fn handle_str_cmp_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    str_cmp(ctx, false, false, "StrCmpA")
+    str_cmp(ctx, false, false, false, "StrCmpA")
 }
 /// Handles `SHLWAPI.dll!StrCmpIA`.
 pub fn handle_str_cmp_i_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    str_cmp(ctx, false, true, "StrCmpIA")
+    str_cmp(ctx, false, true, false, "StrCmpIA")
 }
 /// Handles `SHLWAPI.dll!StrCmpIW`.
 pub fn handle_str_cmp_i_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    str_cmp(ctx, true, true, "StrCmpIW")
+    str_cmp(ctx, true, true, false, "StrCmpIW")
 }
 /// Handles `SHLWAPI.dll!StrCmpNA`.
 pub fn handle_str_cmp_n_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    str_cmp(ctx, false, false, "StrCmpNA")
+    str_cmp(ctx, false, false, true, "StrCmpNA")
 }
 /// Handles `SHLWAPI.dll!StrCmpNIA`.
 pub fn handle_str_cmp_n_i_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    str_cmp(ctx, false, true, "StrCmpNIA")
+    str_cmp(ctx, false, true, true, "StrCmpNIA")
 }
 /// Handles `SHLWAPI.dll!StrCmpNIW`.
 pub fn handle_str_cmp_n_i_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    str_cmp(ctx, true, true, "StrCmpNIW")
+    str_cmp(ctx, true, true, true, "StrCmpNIW")
 }
 /// Handles `SHLWAPI.dll!StrCmpNW`.
 pub fn handle_str_cmp_n_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    str_cmp(ctx, true, false, "StrCmpNW")
+    str_cmp(ctx, true, false, true, "StrCmpNW")
 }
 /// Handles `SHLWAPI.dll!StrCmpW`.
 pub fn handle_str_cmp_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    str_cmp(ctx, true, false, "StrCmpW")
+    str_cmp(ctx, true, false, false, "StrCmpW")
 }
 
 /// `LPWSTR StrStrIW` / `LPSTR StrStrIA` — first case-insensitive occurrence of

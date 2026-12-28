@@ -23,6 +23,7 @@ use crate::guest_memory::{
 };
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
+mod adapter;
 mod blend;
 mod buffer;
 pub(crate) mod capture;
@@ -33,6 +34,11 @@ pub(crate) mod raster;
 mod shader;
 mod texture;
 
+pub use adapter::{
+    handle_check_depth_stencil_match, handle_check_device_format,
+    handle_check_device_multi_sample_type, handle_check_device_type, handle_enum_adapter_modes,
+    handle_get_adapter_mode_count,
+};
 pub use blend::{
     handle_create_depth_stencil_surface, handle_get_depth_stencil_surface, handle_get_render_state,
     handle_set_depth_stencil_surface,
@@ -46,14 +52,14 @@ pub use buffer::{
 };
 pub use device::{
     handle_begin_scene, handle_clear, handle_create_index_buffer, handle_create_render_target,
-    handle_create_vertex_buffer, handle_device_release, handle_direct3d9_release,
-    handle_draw_indexed_primitive, handle_draw_indexed_primitive_up, handle_draw_primitive,
-    handle_draw_primitive_up, handle_end_scene, handle_get_indices, handle_get_render_target,
-    handle_get_stream_source, handle_get_transform, handle_get_viewport, handle_multiply_transform,
-    handle_present, handle_set_fvf, handle_set_indices, handle_set_render_state,
-    handle_set_render_target, handle_set_sampler_state, handle_set_scissor_rect,
-    handle_set_stream_source, handle_set_texture_stage_state, handle_set_transform,
-    handle_set_viewport,
+    handle_create_vertex_buffer, handle_device_release, handle_direct3d_add_ref,
+    handle_direct3d_query_interface, handle_direct3d9_release, handle_draw_indexed_primitive,
+    handle_draw_indexed_primitive_up, handle_draw_primitive, handle_draw_primitive_up,
+    handle_end_scene, handle_get_indices, handle_get_render_target, handle_get_stream_source,
+    handle_get_transform, handle_get_viewport, handle_multiply_transform, handle_present,
+    handle_set_fvf, handle_set_indices, handle_set_render_state, handle_set_render_target,
+    handle_set_sampler_state, handle_set_scissor_rect, handle_set_stream_source,
+    handle_set_texture_stage_state, handle_set_transform, handle_set_viewport,
 };
 pub use shader::{
     IDIRECT3DSHADER9_METHOD_COUNT, handle_create_pixel_shader, handle_create_vertex_shader,
@@ -770,11 +776,19 @@ pub fn handle_get_adapter_display_mode(
     let return_value = if adapter != 0 || display_mode_address == 0 {
         D3DERR_INVALIDCALL
     } else {
-        let width = u32::try_from(state.window_state().window_width)
-            .context("D3D display width is negative or does not fit u32")?;
-
-        let height = u32::try_from(state.window_state().window_height)
-            .context("D3D display height is negative or does not fit u32")?;
+        // The display is as large as the window, once there is one.
+        let window = (
+            state.window_state().window_width,
+            state.window_state().window_height,
+        );
+        let (width, height) = match window {
+            (0, _) | (_, 0) => (state.display.width, state.display.height),
+            size => size,
+        };
+        let width =
+            u32::try_from(width).context("D3D display width is negative or does not fit u32")?;
+        let height =
+            u32::try_from(height).context("D3D display height is negative or does not fit u32")?;
 
         write_guest_u32(engine, display_mode_address, width)
             .context("failed to write D3DDISPLAYMODE.Width")?;

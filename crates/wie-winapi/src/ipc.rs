@@ -595,6 +595,25 @@ pub fn section_access_for_protect(fl_protect: u32) -> u32 {
     }
 }
 
+/// `desired` with its `GENERIC_*` bits replaced by the section rights they mean.
+#[must_use]
+pub fn map_generic_section_access(desired: u32) -> u32 {
+    // Each with `READ_CONTROL`: query and map-read, map-write, map-execute, all.
+    const GENERIC: [(u32, u32); 4] = [
+        (0x8000_0000, 0x0002_0005),
+        (0x4000_0000, 0x0002_0002),
+        (0x2000_0000, 0x0002_0008),
+        (0x1000_0000, SECTION_ALL_ACCESS),
+    ];
+    GENERIC.iter().fold(desired, |access, &(generic, rights)| {
+        if access & generic == 0 {
+            access
+        } else {
+            access & !generic | rights
+        }
+    })
+}
+
 /// Whether a handle granting `granted` may be duplicated for `desired`.
 ///
 /// `DuplicateHandle` treats a zero `dwDesiredAccess` as "same access" and

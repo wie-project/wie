@@ -36,6 +36,15 @@ crate::soft_dispatch::soft_exports! {
     ("setupdigetclassdevsw", handle_setup_di_get_class_devs),
     ("setupdigetdeviceinterfacedetaila", handle_setup_di_no_more_items),
     ("setupdigetdeviceregistrypropertya", handle_setup_di_no_more_items),
+    ("cm_get_device_idw", handle_cm_no_such_devnode),
+    ("cm_get_child", handle_cm_no_such_devnode),
+    ("cm_get_sibling", handle_cm_no_such_devnode),
+    ("cm_get_devnode_status", handle_cm_no_such_devnode),
+    ("cm_get_devnode_registry_propertyw", handle_cm_no_such_devnode),
+    ("cm_get_device_id_list_sizew", handle_cm_no_such_devnode),
+    ("cm_open_devnode_key", handle_cm_no_such_devnode),
+    ("cm_register_notification", handle_cm_register_notification),
+    ("cm_unregister_notification", handle_cm_success),
 }
 
 /// Dispatch a `SETUPAPI.dll` / `CFGMGR32.dll` export by name.
@@ -190,5 +199,17 @@ fn handle_setup_di_no_more_items(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let _arg2 = ctx.engine.read_r8()?;
     let _arg3 = ctx.engine.read_r9()?;
     ctx.state.process.last_error = ERROR_NO_MORE_ITEMS;
+    ctx.finish(0)
+}
+
+/// `CM_Register_Notification(filter, context, callback, *notification)`: taken,
+/// and never called, since no device comes or goes.
+fn handle_cm_register_notification(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let out = ctx.engine.read_r9()?;
+    crate::guest_memory::write_u64(&mut *ctx.engine, out, 1)?;
+    ctx.finish(0)
+}
+
+fn handle_cm_success(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(0)
 }

@@ -71,6 +71,18 @@ pub(crate) fn system_family_names() -> Vec<String> {
 /// out with them, and a font dialog can only preselect what is listed.
 const STAND_INS: [&str; 3] = ["Consolas", "Lucida Console", "Segoe UI"];
 
+/// Names Windows maps to another font: found when asked for, never listed. Qt
+/// takes the first font of the whole list when it does not find its default.
+const SUBSTITUTED: [&str; 4] = ["MS Shell Dlg", "MS Shell Dlg 2", "MS Sans Serif", "Tahoma"];
+
+/// The name of [`SUBSTITUTED`] that `family` is.
+pub(crate) fn substituted_family(family: &str) -> Option<String> {
+    let found = SUBSTITUTED
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(family))?;
+    Some((*found).to_owned())
+}
+
 /// The `(weight, italic)` of each face `family` has, lightest first.
 pub(crate) fn family_styles(family: &str) -> Vec<(u16, bool)> {
     let mut styles: Vec<(u16, bool)> = system_font_db()
@@ -81,7 +93,7 @@ pub(crate) fn family_styles(family: &str) -> Vec<(u16, bool)> {
         })
         .map(|face| (face.weight.0, face.style != fontdb::Style::Normal))
         .collect();
-    if styles.is_empty() && STAND_INS.contains(&family) {
+    if styles.is_empty() && (STAND_INS.contains(&family) || SUBSTITUTED.contains(&family)) {
         styles = vec![(400, false), (400, true), (700, false), (700, true)];
     }
     styles.sort_unstable();
@@ -268,13 +280,12 @@ enum FamilySelection {
 #[must_use]
 fn family_selection_for(face_name: &str, fixed_pitch: bool) -> FamilySelection {
     match face_name.to_ascii_lowercase().as_str() {
-        "" | "ms shell dlg" | "ms shell dlg 2" | "tahoma" | "segoe ui" | "system" => {
-            FamilySelection::Generic(if fixed_pitch {
-                Family::Monospace
-            } else {
-                Family::SansSerif
-            })
-        }
+        "" | "ms shell dlg" | "ms shell dlg 2" | "ms sans serif" | "tahoma" | "segoe ui"
+        | "system" => FamilySelection::Generic(if fixed_pitch {
+            Family::Monospace
+        } else {
+            Family::SansSerif
+        }),
         "lucida console" | "courier new" | "terminal" | "fixedsys" | "consolas" => {
             FamilySelection::Generic(Family::Monospace)
         }

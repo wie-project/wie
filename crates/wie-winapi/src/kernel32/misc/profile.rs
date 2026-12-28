@@ -163,7 +163,13 @@ fn read_profile_text(state: &WinApiState, file: &str) -> Option<String> {
 
 /// The value `GetPrivateProfileString*` answers for one call: the key's value
 /// when the `.ini` names one, otherwise the caller's default.
-fn profile_value(state: &WinApiState, app: &str, key: &str, default: &str, file: &str) -> String {
+pub(crate) fn profile_value(
+    state: &WinApiState,
+    app: &str,
+    key: &str,
+    default: &str,
+    file: &str,
+) -> String {
     if app.is_empty() || key.is_empty() {
         return default.to_owned();
     }

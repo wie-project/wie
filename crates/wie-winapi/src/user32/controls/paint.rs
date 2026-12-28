@@ -34,9 +34,9 @@ use super::{
     text_color,
 };
 use crate::gdi32::fill_rect_surface;
-use crate::gdi32::resolve_window_ancestor;
 use crate::gdi32::subtract_rect;
 use crate::gdi32::{IRect, ResolvedWindow, intersect_rect, union_rect};
+use crate::gdi32::{is_hidden_child, resolve_drawn_window};
 use crate::state::WindowFlags;
 use crate::user32::{
     WinApiState, find_window, find_window_mut, write_guest_ansi_c_string,
@@ -121,7 +121,10 @@ pub(crate) fn above_window_rects(state: &WinApiState, top_hwnd: u64, dc_window: 
     };
     let mut clip = Vec::new();
     for window in windows {
-        if !window.visible || window.handle.as_u64() == dc_window {
+        if !window.visible
+            || window.handle.as_u64() == dc_window
+            || is_hidden_child(windows, window.handle)
+        {
             continue;
         }
         let Some(zchild) = direct_child_ancestor(windows, top_hwnd, window.handle.as_u64()) else {
@@ -365,7 +368,7 @@ pub(crate) fn paint_control(
         return Ok(());
     }
     tracing::trace!(target: "wiegui", kind = ?kind, hwnd, "control paint");
-    let Some(info) = resolve_window_ancestor(state, hwnd) else {
+    let Some(info) = resolve_drawn_window(state, hwnd) else {
         return Ok(());
     };
     let text = find_window(state, hwnd).map_or_else(String::new, |w| w.control_text.clone());

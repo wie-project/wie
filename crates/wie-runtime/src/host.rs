@@ -97,6 +97,7 @@ pub use wie_winapi::{PrintJobRequest, global_bottle_root};
 pub use wie_winapi::bottle::guest_path_to_host as bottle_guest_path_to_host;
 pub use wie_winapi::console::{
     ensure_hooks_installed, profile_sigint_armed, restore_terminal, set_raw_mode,
+    show_input_as_pipe,
 };
 pub use wie_winapi::vfs::path::{drive_letter, normalize_windows_path_separators};
 

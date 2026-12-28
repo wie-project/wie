@@ -249,7 +249,7 @@ pub fn decode_icon_group(icons: &[IconImage], group: &IconGroup) -> Option<IconD
 }
 
 /// Parse the image's `RT_GROUP_ICON` groups out of an already-located tree.
-pub(crate) fn groups_from(tree: &ResourceTree<'_>) -> Vec<IconGroup> {
+pub(crate) fn groups_from(tree: &ResourceTree<'_, '_>) -> Vec<IconGroup> {
     tree.parse_type(RT_GROUP_ICON, parse_icon_group)
 }
 
@@ -258,7 +258,10 @@ pub(crate) fn groups_from(tree: &ResourceTree<'_>) -> Vec<IconGroup> {
 /// [`parse_pe_icons`] copies **every** payload of the image (all sizes, all
 /// languages — easily hundreds of KB) to hand back one; this walks the
 /// `RT_ICON` leaves and decodes the matching one in place.
-pub(crate) fn decode_chosen_from(tree: &ResourceTree<'_>, group: &IconGroup) -> Option<IconData> {
+pub(crate) fn decode_chosen_from(
+    tree: &ResourceTree<'_, '_>,
+    group: &IconGroup,
+) -> Option<IconData> {
     let chosen = choose_group_entry(&group.entries)?;
     let mut same_language: Option<&[u8]> = None;
     let mut any_language: Option<&[u8]> = None;

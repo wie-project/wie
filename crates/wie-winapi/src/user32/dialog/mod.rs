@@ -424,7 +424,7 @@ fn modal_result_value(result: ModalResult) -> u64 {
 /// repaints the whole subtree in one pass — the full-window rerender after a
 /// modal dialog closes (the dialog composited into the owner surface, so the
 /// owner background and all remaining controls must repaint over its region).
-fn invalidate_subtree(state: &mut WinApiState, hwnd: Hwnd) {
+pub(crate) fn invalidate_subtree(state: &mut WinApiState, hwnd: Hwnd) {
     if let Some(window) = find_window_mut(state, hwnd.as_u64()) {
         window.invalidate();
     }
@@ -454,6 +454,6 @@ pub use modal::{
     handle_dialog_box_indirect_param_w, handle_end_dialog,
 };
 pub use proc::{
-    handle_def_dlg_proc_a, handle_def_dlg_proc_w, handle_is_dialog_message_a,
-    handle_is_dialog_message_w,
+    handle_def_dlg_proc_a, handle_def_dlg_proc_w, handle_get_next_dlg_group_item,
+    handle_get_next_dlg_tab_item, handle_is_dialog_message_a, handle_is_dialog_message_w,
 };

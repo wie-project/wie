@@ -40,6 +40,7 @@ pub mod ctapi32;
 pub mod d3d10;
 mod dark_mode;
 mod desktop;
+mod direct_manipulation;
 mod dpi;
 // Direct3D 11: device, resources and the immediate/deferred context, executed
 // on `safe-metal` through `gpu::shader`'s DXBC/DXIL front end.

@@ -680,6 +680,7 @@ mod tests {
                 lifecycle: Default::default(),
                 tls: Default::default(),
                 dll_directories: Vec::new(),
+                dll_directory: None,
             },
         }
     }

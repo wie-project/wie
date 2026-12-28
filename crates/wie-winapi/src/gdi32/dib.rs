@@ -13,7 +13,9 @@ use crate::win64_args::arg;
 use crate::win64_args::{ArgReg, read_arg};
 use anyhow::{Context, Result};
 
-use crate::gdi32::blit::{IRect, resolve_dest_info};
+use crate::gdi32::blit::{IRect, SRCCOPY, resolve_dest_info};
+use crate::gdi32::canvas::{self, Image, Source, Span};
+use crate::gdi32::state::objects::new_bitmap;
 use crate::guest_layout::BitmapInfoHeader;
 use crate::guest_memory::{checked_address, read_typed_copy, read_u32, with_typed_write};
 use crate::handles::Hbitmap;
@@ -34,14 +36,12 @@ struct DibView {
     height: i32,
     /// Bits per pixel (1, 4, 8, 16, 24, 32).
     bit_count: u16,
+    /// See `DibSection::device`.
+    device: bool,
 }
 
 /// Resolve an HBITMAP to its DIB pixel surface.
 ///
-/// Compatible bitmaps (`CreateCompatibleBitmap`) return fake handles with no
-/// `DibSection` record and no backing buffer, so they are not resolvable
-/// (KISS — the caller returns 0). Only `CreateDIBSection` DIBs have pixels to
-/// copy.
 fn resolve_dib(state: &mut WinApiState, hbm: u64) -> Option<DibView> {
     let dib = state.gdi_state().find_dib(Hbitmap::from(hbm))?;
     Some(DibView {
@@ -50,6 +50,7 @@ fn resolve_dib(state: &mut WinApiState, hbm: u64) -> Option<DibView> {
         width: dib.width.max(0),
         height: dib.height,
         bit_count: dib.bit_count,
+        device: dib.device,
     })
 }
 
@@ -211,7 +212,7 @@ pub fn handle_get_dib_bits(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         // pixel format (SDL2's video init probes a 1×1 compatible bitmap);
         // report 32bpp BI_BITFIELDS with the standard RGB888 channel masks.
         if lpv_bits == 0 && lpbi != 0 {
-            write_compatible_bitmap_info_header(ctx.engine, lpbi)?;
+            write_compatible_bitmap_info_header(ctx.engine, lpbi, (1, 1))?;
             let rows = if c_lines > 0 { u64::from(c_lines) } else { 1 };
             return ctx.finish(rows);
         }
@@ -225,7 +226,12 @@ pub fn handle_get_dib_bits(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         if lpbi == 0 {
             return ctx.finish(0);
         }
-        write_bitmap_info_header(ctx.engine, &dib, lpbi)?;
+        if dib.device && dib.bit_count == 32 {
+            // Programs read the screen's pixel format from the masks.
+            write_compatible_bitmap_info_header(ctx.engine, lpbi, (dib.width, dib.height))?;
+        } else {
+            write_bitmap_info_header(ctx.engine, &dib, lpbi)?;
+        }
         let rows = if c_lines > 0 {
             u64::from(c_lines)
         } else {
@@ -234,24 +240,31 @@ pub fn handle_get_dib_bits(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
         return ctx.finish(rows);
     }
 
+    if let Some(copied) = convert_scan_lines(ctx, hbm, (start, c_lines), (lpv_bits, lpbi), true)? {
+        return ctx.finish(copied);
+    }
     let copied = copy_scan_lines(ctx.engine, &dib, start, c_lines, lpv_bits, true)?;
     ctx.finish(copied)
 }
 
-/// Write the 40-byte `BITMAPINFOHEADER` for a 1×1 32bpp `BI_BITFIELDS` bitmap
+/// Write the 40-byte `BITMAPINFOHEADER` for a 32bpp `BI_BITFIELDS` bitmap
 /// plus the three channel masks, then the header for a compatible bitmap.
 fn write_compatible_bitmap_info_header(
     engine: &mut dyn wie_cpu::CpuEngine,
     lpbi: u64,
+    (width, height): (i32, i32),
 ) -> Result<()> {
     with_typed_write::<BitmapInfoHeader, _, _>(engine, lpbi, |header| {
         header.bi_size = u32::try_from(std::mem::size_of::<BitmapInfoHeader>()).unwrap_or(0);
-        header.bi_width = 1;
-        header.bi_height = 1;
+        header.bi_width = width;
+        header.bi_height = height.saturating_abs();
         header.bi_planes = 1;
         header.bi_bit_count = 32;
         header.bi_compression = 3; // BI_BITFIELDS
-        header.bi_size_image = 4;
+        header.bi_size_image = width
+            .unsigned_abs()
+            .saturating_mul(height.unsigned_abs())
+            .saturating_mul(4);
         Ok(())
     })
     .context("failed to write compatible-bitmap BITMAPINFOHEADER")?;
@@ -275,7 +288,7 @@ fn write_compatible_bitmap_info_header(
 ///
 /// Returns the number of scan lines written; 0 on failure.
 pub fn handle_set_dib_bits(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let (hbm, start, c_lines, lpv_bits, _lpbi) = read_dib_bits_args(ctx, "SetDIBits")?;
+    let (hbm, start, c_lines, lpv_bits, lpbi) = read_dib_bits_args(ctx, "SetDIBits")?;
     let state = &mut *ctx.state;
     let Some(dib) = resolve_dib(state, hbm) else {
         tracing::debug!(hbm, "SetDIBits: unknown DIB");
@@ -283,6 +296,9 @@ pub fn handle_set_dib_bits(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
     };
     if lpv_bits == 0 {
         return ctx.finish(0);
+    }
+    if let Some(copied) = convert_scan_lines(ctx, hbm, (start, c_lines), (lpv_bits, lpbi), false)? {
+        return ctx.finish(copied);
     }
     let copied = copy_scan_lines(ctx.engine, &dib, start, c_lines, lpv_bits, false)?;
     ctx.finish(copied)
@@ -592,6 +608,153 @@ fn publish_device_dib_blit(
     Ok(true)
 }
 
+/// Draw a picture in memory with any raster operation, on any DC.
+fn draw_dib(
+    ctx: &mut HandlerContext<'_>,
+    hdc: u64,
+    to: Span,
+    (bits, info): (u64, u64),
+    from: Span,
+    rop: u32,
+) -> Result<bool> {
+    let Some(image) = Image::of_info(ctx.engine, info, Some(bits))? else {
+        return Ok(false);
+    };
+    canvas::raster(ctx, hdc, to, Some((Source::Image(image), from)), rop)
+}
+
+/// A new bitmap in the screen's format, `size` large, showing `picture`
+/// stretched to that size; `0` when there is no room.
+pub(crate) fn bitmap_of(
+    ctx: &mut HandlerContext<'_>,
+    (width, height): (i32, i32),
+    picture: Option<Image>,
+) -> Result<u64> {
+    let size = (width, height.saturating_abs().saturating_neg());
+    let Some(handle) = new_bitmap(ctx.engine, ctx.state, size, 32, true) else {
+        return Ok(0);
+    };
+    let bitmap = Image::of_bitmap(ctx.state, handle);
+    if let Some((bitmap, picture)) = bitmap.zip(picture) {
+        let nearest =
+            |at: i32, from: i32, to: i32| i64::from(at) * i64::from(from) / i64::from(to).max(1);
+        for y in 0..bitmap.height {
+            let from = nearest(y, picture.height, bitmap.height);
+            let mut row = picture.row(ctx.engine, i32::try_from(from)?)?;
+            if picture.width != bitmap.width {
+                let columns = (0..bitmap.width).map(|x| nearest(x, picture.width, bitmap.width));
+                let color = |x| row.get(usize::try_from(x).ok()?).copied();
+                row = columns.map(|x| color(x).unwrap_or(0)).collect();
+            }
+            bitmap.put_row(ctx.engine, (0, y), &row)?;
+        }
+    }
+    Ok(handle)
+}
+
+/// Copy the raw rows of a bitmap to or from `bits`, where they lie top row first
+/// in whole 16-bit words, `limit` bytes at most. Answers how many were copied,
+/// or would be when `bits` is 0.
+pub(crate) fn copy_bitmap_bits(
+    ctx: &mut HandlerContext<'_>,
+    bitmap: u64,
+    bits: u64,
+    limit: u64,
+    set: bool,
+) -> Result<u64> {
+    let Some(dib) = resolve_dib(ctx.state, bitmap) else {
+        return Ok(0);
+    };
+    let stride = u64::try_from(canvas::row_stride(dib.width, dib.bit_count, 16))?;
+    let rows = u64::from(dib.height.unsigned_abs()).min(limit / stride.max(1));
+    if bits == 0 {
+        return Ok(rows * stride);
+    }
+    let mut row = vec![0; usize::try_from(stride)?];
+    for y in 0..rows {
+        let Some(at) = buffer_row_for_scanline(&dib, i64::try_from(y)?) else {
+            break;
+        };
+        let inside = dib.bits_va + u64::try_from(at)? * u64::from(dib.stride.unsigned_abs());
+        let outside = bits.saturating_add(y * stride);
+        let (from, to) = if set {
+            (outside, inside)
+        } else {
+            (inside, outside)
+        };
+        ctx.engine.mem_read(from, &mut row)?;
+        ctx.engine.mem_write(to, &row)?;
+    }
+    Ok(rows * stride)
+}
+
+/// Copy scan lines between a bitmap and memory laid out as the caller's
+/// `BITMAPINFO` says; `None` without a usable one. Lines count from the bottom
+/// unless the caller's picture has its top row first.
+fn convert_scan_lines(
+    ctx: &mut HandlerContext<'_>,
+    bitmap: u64,
+    (start, count): (u32, u32),
+    (bits, info): (u64, u64),
+    get: bool,
+) -> Result<Option<u64>> {
+    let Some(mut outside) = Image::of_info(ctx.engine, info, Some(bits))? else {
+        return Ok(None);
+    };
+    let Some(inside) = Image::of_bitmap(ctx.state, bitmap) else {
+        return Ok(None);
+    };
+    if get {
+        outside.write_colors(ctx.engine, info, &inside)?;
+    }
+    let mut copied = 0;
+    for index in 0..count {
+        let line = i64::from(start) + i64::from(index);
+        let y = if outside.top_down {
+            line
+        } else {
+            i64::from(inside.height) - 1 - line
+        };
+        let Some(y) = i32::try_from(y)
+            .ok()
+            .filter(|y| (0..inside.height).contains(y))
+        else {
+            break;
+        };
+        // The buffer starts with the first line asked for.
+        let lines = outside.lines_at(i32::try_from(index)?);
+        let (from, to, from_y, to_y) = if get {
+            (&inside, &outside, y, lines)
+        } else {
+            (&outside, &inside, lines, y)
+        };
+        let mut row = from.row(ctx.engine, from_y)?;
+        row.truncate(usize::try_from(to.width)?);
+        to.put_row(ctx.engine, (0, to_y), &row)?;
+        copied += 1;
+    }
+    Ok(Some(copied))
+}
+
+/// The part of a `DIBSECTION` behind its `BITMAP`.
+pub(super) fn write_dib_section_tail(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    dib: &super::state::DibSection,
+    at: u64,
+) -> Result<()> {
+    let view = DibView {
+        bits_va: dib.bits_va,
+        stride: dib.stride,
+        width: dib.width,
+        height: dib.height,
+        bit_count: dib.bit_count,
+        device: false,
+    };
+    write_bitmap_info_header(engine, &view, at)?;
+    // No masks, no file behind the pixels.
+    crate::guest_memory::write_bytes(engine, at.saturating_add(40), &[0; 32])
+}
+
 /// Handles `GDI32.dll!SetDIBitsToDevice` — a top-level DIB blit into the
 /// window's present surface.
 ///
@@ -621,9 +784,19 @@ pub fn handle_set_dib_bits_to_device(ctx: &mut HandlerContext<'_>) -> Result<Win
     if lpv_bits == 0 {
         return ctx.finish(0); // null source buffer: no scan lines set
     }
-    publish_device_dib_blit(
+    if !publish_device_dib_blit(
         state, engine, hdc, lpv_bits, lpbmi, x_dest, y_dest, w, h, x_src, y_src, w, h,
-    )?;
+    )? {
+        let to = (x_dest, y_dest, w, h);
+        draw_dib(
+            ctx,
+            hdc,
+            to,
+            (lpv_bits, lpbmi),
+            (x_src, y_src, w, h),
+            SRCCOPY,
+        )?;
+    }
     ctx.finish(u64::from(c_lines))
 }
 
@@ -655,21 +828,28 @@ pub fn handle_stretch_dib_bits(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
     if lp_bits == 0 {
         return ctx.finish(0); // null source buffer: no scan lines copied
     }
-    publish_device_dib_blit(
-        state,
-        engine,
-        hdc,
-        lp_bits,
-        lp_bits_info,
-        x_dest,
-        y_dest,
-        n_dest_width,
-        n_dest_height,
-        x_src,
-        y_src,
-        n_src_width,
-        n_src_height,
-    )?;
+    let rop = low_u32(arg(engine, 12)?, "StretchDIBits dwRop")?;
+    let drawn = rop == SRCCOPY
+        && publish_device_dib_blit(
+            state,
+            engine,
+            hdc,
+            lp_bits,
+            lp_bits_info,
+            x_dest,
+            y_dest,
+            n_dest_width,
+            n_dest_height,
+            x_src,
+            y_src,
+            n_src_width,
+            n_src_height,
+        )?;
+    if !drawn {
+        let to = (x_dest, y_dest, n_dest_width, n_dest_height);
+        let from = (x_src, y_src, n_src_width, n_src_height);
+        draw_dib(ctx, hdc, to, (lp_bits, lp_bits_info), from, rop)?;
+    }
     ctx.finish(u64::try_from(n_src_height.max(0)).unwrap_or(0))
 }
 
@@ -786,6 +966,8 @@ mod tests {
             bits_va: 0x10_0000,
             byte_len: 64,
             color_table: default_dib_color_table(bit_count),
+            device: false,
+            view: 0,
         });
         let dc = state
             .gdi_state()

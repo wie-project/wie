@@ -206,7 +206,11 @@ fn test_get_text_metrics_a_writes_textmetrica_byte_layout() {
     assert!(height > 0, "resolved font height is positive");
     assert_eq!(weight, 400, "regular weight default");
     // A char fields are single BYTEs at 44..47; flags follow at 48..52.
-    assert_eq!(&bytes[44..48], &[0, 0, 0, 0], "tmFirstChar..tmBreakChar");
+    assert_eq!(
+        &bytes[44..48],
+        &[0x1E, 0xFF, 0x1F, 0x20],
+        "tmFirstChar..tmBreakChar"
+    );
     assert_eq!(bytes[48], 0, "tmItalic @48");
     assert_eq!(bytes[51], 0x01, "tmPitchAndFamily @51");
     assert_eq!(bytes[52], 0, "tmCharSet @52");
@@ -236,7 +240,11 @@ fn test_get_text_metrics_w_writes_textmetricw_byte_layout() {
     assert!(height > 0, "resolved font height is positive");
     assert_eq!(weight, 400, "regular weight default");
     // W char fields are 2-byte WCHARs at 44..51 (vs BYTEs at 44..47 in A).
-    assert_eq!(&bytes[44..52], &[0; 8], "tmFirstChar..tmBreakChar WCHARs");
+    assert_eq!(
+        &bytes[44..52],
+        &[0x1E, 0, 0xFC, 0xFF, 0x1F, 0, 0x20, 0],
+        "tmFirstChar..tmBreakChar WCHARs"
+    );
     assert_eq!(bytes[52], 0, "tmItalic @52");
     assert_eq!(bytes[55], 0x01, "tmPitchAndFamily @55");
     assert_eq!(bytes[56], 0, "tmCharSet @56");

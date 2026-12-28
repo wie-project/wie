@@ -306,3 +306,31 @@ fn no_package_identity(
     ctx.state.process.last_error = 0;
     ctx.finish(APPMODEL_ERROR_NO_PACKAGE)
 }
+
+/// Handles `KERNEL32.dll!GetComputerNameExA`: the `W` call's names, which have
+/// only ASCII characters.
+pub fn handle_get_computer_name_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let kind = ctx.engine.read_rcx()?;
+    let name_va = ctx.engine.read_rdx()?;
+    let size_va = ctx.engine.read_r8()?;
+    let mut name = match kind {
+        0 | 4 => netbios_name(),
+        1 | 3 | 5 | 7 => dns_hostname(),
+        _ => String::new(),
+    }
+    .into_bytes();
+    if name.is_empty() || size_va == 0 {
+        ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    name.push(0);
+    let needed = u32::try_from(name.len())?;
+    if name_va == 0 || crate::kernel32::read_u32(ctx.engine, size_va)? < needed {
+        write_guest_u32(ctx.engine, size_va, needed)?;
+        ctx.state.set_last_error(ERROR_MORE_DATA);
+        return ctx.finish(0);
+    }
+    ctx.engine.mem_write(name_va, &name)?;
+    write_guest_u32(ctx.engine, size_va, needed - 1)?;
+    ctx.finish(1)
+}

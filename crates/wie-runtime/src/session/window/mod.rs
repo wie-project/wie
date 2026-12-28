@@ -294,18 +294,6 @@ impl GuestHandle {
             .map(str::to_owned)
     }
 
-    /// The text of status-bar part `part` (`SB_SETTEXT`), when `hwnd` is a
-    /// STATUSCLASSNAMEW window. Read by the GUI micro-tests to observe the
-    /// Ln/Col indicator text after a guest mutation.
-    ///
-    /// Wave 2 Step 2 note: legitimately still takes the big lock — test-only
-    /// observation accessor (same reasoning as [`Self::edit_selection`]).
-    #[must_use]
-    pub fn status_bar_part_text(&self, hwnd: u64, part: usize) -> Option<String> {
-        let state = self.lock_state()?;
-        state.try_window_state()?.status_bar_part_text(hwnd, part)
-    }
-
     /// The child control of `dialog` whose id is `id` (`GetDlgItem`'s lookup).
     ///
     /// Read by the GUI micro-tests so a test can find a dialog button by its

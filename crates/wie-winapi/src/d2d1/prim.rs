@@ -350,10 +350,12 @@ pub(crate) fn write_color(engine: &mut dyn CpuEngine, address: u64, color: Color
 // engine that reads it must not overlap the borrow that fetches the pointer.
 // One helper per shape keeps every call site to a single statement.
 
-/// The `D2D1_POINT_2F` at argument `index`.
+/// The `D2D1_POINT_2F` passed by value as argument `index`: a structure of 8
+/// bytes travels in an integer register, `x` in the low half.
 pub(crate) fn point_arg(ctx: &mut HandlerContext<'_>, index: usize) -> Result<Point> {
-    let address = ptr_arg(ctx, index)?;
-    read_point(&mut *ctx.engine, address)
+    let raw = ptr_arg(ctx, index)?;
+    let half = |bits: u64| f32::from_bits((bits & u64::from(u32::MAX)) as u32);
+    Ok(Point::new(half(raw), half(raw >> 32)))
 }
 
 /// The `D2D1_RECT_F` at argument `index`.

@@ -166,6 +166,16 @@ const IID_IDXGI_SWAP_CHAIN1: [u8; 16] = [
     0xF7, 0x45, 0x0A, 0x79, 0x07, 0x0D, 0x76, 0x48, 0x83, 0xA0, 0x0A, 0x55, 0xCF, 0xE6, 0xF4, 0xAA,
 ];
 
+/// `IID_IDXGISwapChain2` = `{A8BE2AC4-199F-4946-B331-79599FB98DE7}`.
+const IID_IDXGI_SWAP_CHAIN2: [u8; 16] = [
+    0xC4, 0x2A, 0xBE, 0xA8, 0x9F, 0x19, 0x46, 0x49, 0xB3, 0x31, 0x79, 0x59, 0x9F, 0xB9, 0x8D, 0xE7,
+];
+
+/// `IID_IDXGISwapChain3` = `{94D99BDB-F1F8-4AB0-B236-7DA0170EDAB1}`.
+const IID_IDXGI_SWAP_CHAIN3: [u8; 16] = [
+    0xDB, 0x9B, 0xD9, 0x94, 0xF8, 0xF1, 0xB0, 0x4A, 0xB2, 0x36, 0x7D, 0xA0, 0x17, 0x0E, 0xDA, 0xB1,
+];
+
 /// `IID_IDXGISurface` = `{CAFCB56C-6AC3-4889-BF47-9E23BBD260EC}`.
 const IID_IDXGI_SURFACE: [u8; 16] = [
     0x6C, 0xB5, 0xFC, 0xCA, 0xC3, 0x6A, 0x89, 0x48, 0xBF, 0x47, 0x9E, 0x23, 0xBB, 0xD2, 0x60, 0xEC,
@@ -206,12 +216,14 @@ const ADAPTER_IIDS: &[[u8; 16]] = &[
 /// Every IID `IDXGIOutput` / `IDXGIOutput1` answers to.
 const OUTPUT_IIDS: &[[u8; 16]] = &[IID_IDXGI_OBJECT, IID_IDXGI_OUTPUT, IID_IDXGI_OUTPUT1];
 
-/// Every IID `IDXGISwapChain` / `IDXGISwapChain1` answers to.
+/// Every IID `IDXGISwapChain` … `IDXGISwapChain3` answers to.
 const SWAP_CHAIN_IIDS: &[[u8; 16]] = &[
     IID_IDXGI_OBJECT,
     IID_IDXGI_DEVICE_SUB_OBJECT,
     IID_IDXGI_SWAP_CHAIN,
     IID_IDXGI_SWAP_CHAIN1,
+    IID_IDXGI_SWAP_CHAIN2,
+    IID_IDXGI_SWAP_CHAIN3,
 ];
 
 /// Every IID `IDXGISurface` / `IDXGISurface1` answers to.
@@ -235,8 +247,8 @@ const ADAPTER_SLOTS: usize = 19;
 /// `IUnknown` (3) + `IDXGIObject` (4) + `IDXGIOutput` + `IDXGIOutput1`.
 const OUTPUT_SLOTS: usize = 23;
 /// `IUnknown` (3) + `IDXGIObject` (4) + `GetDevice` + `IDXGISwapChain` +
-/// `IDXGISwapChain1`: through `GetRotation`.
-const SWAP_CHAIN_SLOTS: usize = 29;
+/// `IDXGISwapChain1` … `IDXGISwapChain3`: through `ResizeBuffers1`.
+const SWAP_CHAIN_SLOTS: usize = 40;
 /// `IUnknown` (3) + `IDXGIObject` (4) + `GetDevice` + `IDXGISurface` +
 /// `IDXGISurface1`: through `ReleaseDC`.
 const SURFACE_SLOTS: usize = 13;
@@ -302,7 +314,7 @@ const ROTATION_IDENTITY: u32 = 1;
 
 /// The `(width, height)` pairs `GetDisplayModeList` reports, widest first — the
 /// order a real driver lists them in, with the desktop resolution leading.
-const DISPLAY_MODE_DIMENSIONS: [(u32, u32); 3] =
+pub(crate) const DISPLAY_MODE_DIMENSIONS: [(u32, u32); 3] =
     [(DESKTOP_WIDTH, DESKTOP_HEIGHT), (1280, 720), (800, 600)];
 /// Every listed mode is 60 Hz: `DXGI_RATIONAL { Numerator, Denominator }`.
 const MODE_REFRESH_NUMERATOR: u32 = 60;
@@ -399,6 +411,9 @@ const MAX_SURFACE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Zero page used to scrub a recycled guest block a surface is mapped onto.
 const ZEROS: [u8; 4096] = [0u8; 4096];
+
+/// `DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709`, the one a frame is shown in.
+const COLOR_SPACE_SRGB: u32 = 0;
 
 /// One live `IDXGISwapChain` guest COM object.
 #[derive(Debug, Clone, Copy)]
@@ -1744,7 +1759,7 @@ pub(crate) fn create_backbuffer_surface(
     Ok(Some(surface))
 }
 
-/// `IDXGISwapChain` / `IDXGISwapChain1` (29 slots).
+/// `IDXGISwapChain` … `IDXGISwapChain3` (40 slots).
 fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = ctx.engine.read_rcx()?;
     if let Some(result) = handle_dxgi_iunknown(ctx, this, slot, SWAP_CHAIN_IIDS)? {
@@ -1941,7 +1956,8 @@ fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
         }
         // 13: ResizeBuffers(this, BufferCount, Width, Height, NewFormat,
         //                    SwapChainFlags)
-        13 => {
+        // 39: ResizeBuffers1, whose two more arguments only Direct3D 12 needs
+        13 | 39 => {
             let count = low_u32(ctx.engine.read_rdx()?, "ResizeBuffers")?;
             let width = low_u32(ctx.engine.read_r8()?, "ResizeBuffers")?;
             let height = low_u32(ctx.engine.read_r9()?, "ResizeBuffers")?;
@@ -2051,6 +2067,77 @@ fn dispatch_swap_chain(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
                 .map_or(0, |chain| chain.hwnd);
             write_u64(&mut *ctx.engine, out, hwnd)?;
             ctx.finish(S_OK)
+        }
+        // 29: SetSourceSize(this, Width, Height) — the whole buffer is shown
+        29 => {
+            let width = low_u32(ctx.engine.read_rdx()?, "SetSourceSize")?;
+            let height = low_u32(ctx.engine.read_r8()?, "SetSourceSize")?;
+            let chain = ctx.state.dxgi().swap_chains.get(&this).copied();
+            let whole = chain.is_some_and(|chain| (chain.width, chain.height) == (width, height));
+            ctx.finish(if whole { S_OK } else { DXGI_ERROR_INVALID_CALL })
+        }
+        // 30: GetSourceSize(this, pWidth, pHeight)
+        30 => {
+            let (width, height) = (ctx.engine.read_rdx()?, ctx.engine.read_r8()?);
+            let Some(chain) = ctx.state.dxgi().swap_chains.get(&this).copied() else {
+                return ctx.finish(DXGI_ERROR_INVALID_CALL);
+            };
+            if width == 0 || height == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            write_u32(&mut *ctx.engine, width, chain.width)?;
+            write_u32(&mut *ctx.engine, height, chain.height)?;
+            ctx.finish(S_OK)
+        }
+        // 31: SetMaximumFrameLatency(this, MaxLatency) — `Present` paces itself
+        31 => ctx.finish(S_OK),
+        // 32: GetMaximumFrameLatency(this, pMaxLatency)
+        32 => {
+            let out = ctx.engine.read_rdx()?;
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            write_u32(&mut *ctx.engine, out, 1)?;
+            ctx.finish(S_OK)
+        }
+        // 33: GetFrameLatencyWaitableObject(this) — an event that stays set, as
+        //     `Present` is what waits; the caller closes it
+        33 => {
+            ctx.engine.write_rcx(0)?;
+            ctx.engine.write_rdx(1)?;
+            ctx.engine.write_r8(1)?;
+            ctx.engine.write_r9(0)?;
+            crate::kernel32::handle_create_event_w(ctx)
+        }
+        // 34: SetMatrixTransform, 35: GetMatrixTransform — for XAML panels only
+        34 | 35 => ctx.finish(DXGI_ERROR_INVALID_CALL),
+        // 36: GetCurrentBackBufferIndex(this)
+        36 => {
+            let chain = ctx.state.dxgi().swap_chains.get(&this).copied();
+            let index = chain.map_or(0, |chain| chain.present_count % chain.buffer_count.max(1));
+            ctx.finish(u64::from(index))
+        }
+        // 37: CheckColorSpaceSupport(this, ColorSpace, pColorSpaceSupport)
+        37 => {
+            const PRESENT: u32 = 1;
+            let space = low_u32(ctx.engine.read_rdx()?, "CheckColorSpaceSupport")?;
+            let out = ctx.engine.read_r8()?;
+            if out == 0 {
+                return ctx.finish(E_POINTER);
+            }
+            let support = if space == COLOR_SPACE_SRGB {
+                PRESENT
+            } else {
+                0
+            };
+            write_u32(&mut *ctx.engine, out, support)?;
+            ctx.finish(S_OK)
+        }
+        // 38: SetColorSpace1(this, ColorSpace)
+        38 => {
+            let space = low_u32(ctx.engine.read_rdx()?, "SetColorSpace1")?;
+            let known = space == COLOR_SPACE_SRGB;
+            ctx.finish(if known { S_OK } else { E_INVALIDARG })
         }
         _ => ctx.finish(E_NOTIMPL),
     }
@@ -2295,6 +2382,24 @@ mod tests {
         );
         assert_eq!(status, S_OK, "CreateSwapChain must succeed");
         read_u64_at(engine, SCRATCH + 0x70)
+    }
+
+    /// Chromium's GPU process stops itself when the chain has no
+    /// `IDXGISwapChain3`.
+    #[test]
+    fn a_swap_chain_answers_to_its_third_version() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let chain = open_swap_chain(&mut engine, &mut state);
+        for iid in [IID_IDXGI_SWAP_CHAIN2, IID_IDXGI_SWAP_CHAIN3] {
+            engine.mem_write(SCRATCH, &iid).expect("write the IID");
+            let args = [chain, SCRATCH, SCRATCH + 0x20];
+            let status = call(&mut engine, &mut state, "IDXGISwapChain::Slot000", &args);
+            assert_eq!(status, S_OK);
+            assert_eq!(read_u64_at(&mut engine, SCRATCH + 0x20), chain);
+        }
+        let current = call(&mut engine, &mut state, "IDXGISwapChain::Slot036", &[chain]);
+        assert_eq!(current, 0, "GetCurrentBackBufferIndex");
     }
 
     /// `CreateSwapChainForComposition(this, pDevice, pDesc, pRestrictToOutput,

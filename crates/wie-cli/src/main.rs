@@ -114,6 +114,17 @@ mod tests {
     }
 
     #[test]
+    fn setup_passes_the_setups_own_flags_verbatim() {
+        assert!(matches!(
+            Cli::try_parse_from(["wie", "setup", "a-setup.exe", "--", "/SILENT", "-x"])
+                .expect("parse setup")
+                .command,
+            Command::Setup { ref path, ref guest_args }
+                if path == std::path::Path::new("a-setup.exe") && guest_args == &["/SILENT", "-x"]
+        ));
+    }
+
+    #[test]
     fn snapshot_takes_a_pid_or_waits_for_the_next_run() {
         let parse = |args: &[&str]| {
             Cli::try_parse_from(["wie", "snapshot"].iter().chain(args)).map(|cli| cli.command)

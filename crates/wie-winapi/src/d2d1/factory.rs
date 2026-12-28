@@ -3,7 +3,8 @@
 
 use anyhow::Result;
 
-use crate::guest_memory::{read_bytes, read_u32, write_u32, write_u64};
+use crate::dwrite::finish_f32;
+use crate::guest_memory::{read_bytes, read_u32, write_u64};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 use super::geometry::{GeometryKind, GeometryRecord};
@@ -247,15 +248,15 @@ fn dispatch_factory1(
     }
 }
 
-/// `ID2D1Device`'s eight slots.
+/// `ID2D1Device`'s nine slots.
 fn dispatch_device(
     ctx: &mut HandlerContext<'_>,
     _this: u64,
     slot: u8,
 ) -> Result<WinApiHandlerResult> {
     match slot {
-        // 3: CreateDeviceContext(this, options, deviceContext)
-        3 => {
+        // 4: CreateDeviceContext(this, options, deviceContext)
+        4 => {
             let _options = u32_arg(ctx, 1)?;
             let out = ptr_arg(ctx, 2)?;
             let record = RenderTargetRecord::device_context(0, 0);
@@ -266,26 +267,26 @@ fn dispatch_device(
             )?;
             write_object_out(ctx, out, address)
         }
-        // 4: CreatePrintControl — no print pipeline in this module.
-        4 => ctx.finish(E_NOTIMPL),
-        // 5: SetMaximumTextureMemory(this, megabytes)
-        5 => {
+        // 5: CreatePrintControl — no print pipeline in this module.
+        5 => ctx.finish(E_NOTIMPL),
+        // 6: SetMaximumTextureMemory(this, megabytes)
+        6 => {
             let megabytes = f32_arg(ctx, 1)?.max(0.0);
             if let Some(D2DObject::Device(device)) = ctx.state.d2d1().get_mut(_this) {
                 device.maximum_texture_memory = megabytes as u32;
             }
             ctx.finish(S_OK)
         }
-        // 6: GetMaximumTextureMemory(this) — a FLOAT return, in XMM0.
-        6 => {
+        // 7: GetMaximumTextureMemory(this) — a FLOAT return, in XMM0.
+        7 => {
             let megabytes = match ctx.state.d2d1().get(_this) {
                 Some(D2DObject::Device(device)) => device.maximum_texture_memory,
                 _ => 0,
             };
             super::finish_f32(ctx, megabytes as f32)
         }
-        // 7: ClearResources(this, millisecondsSinceUse)
-        7 => {
+        // 8: ClearResources(this, millisecondsSinceUse)
+        8 => {
             let _ = u32_arg(ctx, 1)?;
             ctx.finish(S_OK)
         }
@@ -304,61 +305,34 @@ pub(crate) fn dispatch_stroke_style(
     };
     let style = style.clone();
     match slot {
-        // 3..=6: GetStartCap, GetEndCap, GetDashCap, GetMiterLimit
-        3..=5 => {
-            let out = ptr_arg(ctx, 1)?;
+        // 4..=7: GetStartCap, GetEndCap, GetDashCap, GetMiterLimit
+        4..=6 => {
             let value = match slot {
-                3 => style.start_cap,
-                4 => style.end_cap,
+                4 => style.start_cap,
+                5 => style.end_cap,
                 _ => style.dash_cap,
             };
-            write_u32(&mut *ctx.engine, out, value)?;
-            ctx.finish(S_OK)
+            ctx.finish(u64::from(value))
         }
-        6 => {
-            let out = ptr_arg(ctx, 1)?;
-            super::write_f32s(&mut *ctx.engine, out, &[style.miter_limit])?;
-            ctx.finish(S_OK)
-        }
-        // 7: GetLineJoin(this, lineJoin)
-        7 => {
-            let out = ptr_arg(ctx, 1)?;
-            write_u32(&mut *ctx.engine, out, style.line_join)?;
-            ctx.finish(S_OK)
-        }
-        // 8: GetDashOffset(this, dashOffset)
-        8 => {
-            let out = ptr_arg(ctx, 1)?;
-            super::write_f32s(&mut *ctx.engine, out, &[style.dash_offset])?;
-            ctx.finish(S_OK)
-        }
-        // 9: GetDashStyle(this, dashStyle)
-        9 => {
-            let out = ptr_arg(ctx, 1)?;
-            write_u32(&mut *ctx.engine, out, style.dash_style)?;
-            ctx.finish(S_OK)
-        }
-        // 10: GetDashesCount(this, dashesCount)
-        10 => {
-            let out = ptr_arg(ctx, 1)?;
-            let count = u32::try_from(style.dashes.len()).unwrap_or(u32::MAX);
-            write_u32(&mut *ctx.engine, out, count)?;
-            ctx.finish(S_OK)
-        }
-        // 11: GetDashes(this, dashes, dashesCount)
-        11 => {
+        7 => finish_f32(ctx, style.miter_limit),
+        // 8: GetLineJoin(this)
+        8 => ctx.finish(u64::from(style.line_join)),
+        // 9: GetDashOffset(this)
+        9 => finish_f32(ctx, style.dash_offset),
+        // 10: GetDashStyle(this)
+        10 => ctx.finish(u64::from(style.dash_style)),
+        // 11: GetDashesCount(this)
+        11 => ctx.finish(u64::try_from(style.dashes.len()).unwrap_or(0)),
+        // 12: GetDashes(this, dashes, dashesCount)
+        12 => {
             let out = ptr_arg(ctx, 1)?;
             let count = usize::try_from(u32_arg(ctx, 2)?).unwrap_or(0);
             let dashes: Vec<f32> = style.dashes.iter().copied().take(count).collect();
             super::write_f32s(&mut *ctx.engine, out, &dashes)?;
             ctx.finish(S_OK)
         }
-        // 12: ID2D1StrokeStyle1::GetStrokeTransformType
-        12 => {
-            let out = ptr_arg(ctx, 1)?;
-            write_u32(&mut *ctx.engine, out, style.transform_type)?;
-            ctx.finish(S_OK)
-        }
+        // 13: ID2D1StrokeStyle1::GetStrokeTransformType
+        13 => ctx.finish(u64::from(style.transform_type)),
         _ => ctx.finish(E_NOTIMPL),
     }
 }
@@ -580,4 +554,4 @@ pub(crate) fn optional_matrix(ctx: &mut HandlerContext<'_>, index: usize) -> Res
 
 /// `ID2D1Device`'s slot count is asserted against the table in `mod.rs`; this
 /// keeps the constant referenced from the module that owns the interface.
-const _: () = assert!(DEVICE_SLOTS == 8);
+const _: () = assert!(DEVICE_SLOTS == 9);

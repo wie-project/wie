@@ -35,6 +35,8 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "charnexta" => |ctx| char_next(ctx, ArgReg::Rcx),
 
+        "charnextw" => handle_char_next_w,
+
         "charnextexa" => |ctx| char_next(ctx, ArgReg::Rdx),
 
         "ischaralphaw" => handle_is_char_alpha_w,
@@ -43,7 +45,9 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "charuppera" => handle_char_upper_a,
 
-        "charupperbuffw" => handle_char_upper_buff_w,
+        "charupperbuffw" => |ctx| char_case_buff_w(ctx, true),
+
+        "charlowerbuffw" => |ctx| char_case_buff_w(ctx, false),
 
         "charupperw" => handle_char_upper_w,
 
@@ -157,19 +161,17 @@ fn char_case(
     ctx.finish(value)
 }
 
-/// Handles `USER32.dll!CharUpperBuffW`.
+/// Handles `USER32.dll!CharUpperBuffW` and `CharLowerBuffW`.
 ///
 /// Win64 ABI: `rcx` = `lpsz`, `rdx` = `cchLength`. Exactly `cchLength` UTF-16
-/// code units are uppercased in place — no NUL is involved, and nothing past
+/// code units change case in place — no NUL is involved, and nothing past
 /// the count is touched — and the count actually converted is returned. The
 /// raw units are read and written as units rather than round-tripped through a
 /// lossy decode, so a lone surrogate in the buffer survives unchanged.
-pub(crate) fn handle_char_upper_buff_w(
-    ctx: &mut HandlerContext<'_>,
-) -> Result<WinApiHandlerResult> {
+fn char_case_buff_w(ctx: &mut HandlerContext<'_>, upper: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
-    let address = read_arg(engine, ArgReg::Rcx, "CharUpperBuffW")?;
-    let count_raw = read_arg(engine, ArgReg::Rdx, "CharUpperBuffW")?;
+    let address = read_arg(engine, ArgReg::Rcx, "Char*BuffW")?;
+    let count_raw = read_arg(engine, ArgReg::Rdx, "Char*BuffW")?;
     let count = u32::try_from(count_raw & u64::from(u32::MAX)).unwrap_or(0);
     if address == 0 || count == 0 {
         return ctx.finish(0);
@@ -180,17 +182,17 @@ pub(crate) fn handle_char_upper_buff_w(
         .min(CHAR_BUFF_MAX_UNITS);
     let byte_length = units
         .checked_mul(std::mem::size_of::<u16>())
-        .context("CharUpperBuffW byte length overflow")?;
+        .context("Char*BuffW byte length overflow")?;
     let mut bytes = vec![0_u8; byte_length];
     engine
         .mem_read(address, &mut bytes)
-        .context("failed to read CharUpperBuffW buffer")?;
+        .context("failed to read Char*BuffW buffer")?;
     for pair in bytes.as_chunks_mut::<2>().0 {
-        *pair = case_unit(u16::from_le_bytes(*pair), true).to_le_bytes();
+        *pair = case_unit(u16::from_le_bytes(*pair), upper).to_le_bytes();
     }
     engine
         .mem_write(address, &bytes)
-        .context("failed to write CharUpperBuffW buffer")?;
+        .context("failed to write Char*BuffW buffer")?;
 
     ctx.finish(u64::try_from(units).unwrap_or(0))
 }
@@ -249,6 +251,16 @@ fn char_next(ctx: &mut HandlerContext<'_>, current: ArgReg) -> Result<WinApiHand
         .mem_read(current, &mut byte)
         .context("failed to read CharNextA character")?;
     ctx.finish(current.wrapping_add(u64::from(byte != [0])))
+}
+
+/// Handles `CharNextW(lpsz)`: one unit on, but never past the NUL.
+fn handle_char_next_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let current = read_arg(ctx.engine, ArgReg::Rcx, "CharNextW")?;
+    let mut unit = [0_u8; 2];
+    ctx.engine
+        .mem_read(current, &mut unit)
+        .context("failed to read CharNextW character")?;
+    ctx.finish(current.wrapping_add(if unit == [0; 2] { 0 } else { 2 }))
 }
 
 /// Handles `USER32.dll!IsCharAlphaW`.
@@ -406,8 +418,8 @@ fn conversion(after: &str) -> Option<(&str, &str)> {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{
-        handle_char_lower_a, handle_char_lower_w, handle_char_upper_buff_w, handle_char_upper_w,
-        handle_wsprintf_a, handle_wsprintf_w,
+        char_case_buff_w, handle_char_lower_a, handle_char_lower_w, handle_char_next_w,
+        handle_char_upper_w, handle_wsprintf_a, handle_wsprintf_w,
     };
     use crate::test_support::{test_engine, test_environment, test_state_with_bump_heap};
     use crate::{HandlerContext, WinApiHandlerResult};
@@ -474,6 +486,27 @@ mod tests {
 
     fn read_ansi(engine: &mut IcedCpu, address: u64, bytes: usize) -> String {
         crate::guest_string::read_ansi_lossy(engine, address, bytes).expect("read ANSI")
+    }
+
+    #[test]
+    fn char_lower_buff_w_and_char_next_w() {
+        let mut engine = test_engine();
+        let text: Vec<u8> = "AbC\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        engine.mem_write(TEXT_BUF, &text).expect("write text");
+        let lower: Handler = |ctx| char_case_buff_w(ctx, false);
+        assert_eq!(call(&mut engine, [TEXT_BUF, 2, 0, 0], [0; 2], lower), 2);
+        let mut out = [0_u8; 6];
+        engine.mem_read(TEXT_BUF, &mut out).expect("read text");
+        assert_eq!(out, *b"a\0b\0C\0", "only the first two units change");
+
+        let next =
+            |engine: &mut IcedCpu, at| call(engine, [at, 0, 0, 0], [0; 2], handle_char_next_w);
+        assert_eq!(next(&mut engine, TEXT_BUF), TEXT_BUF + 2);
+        assert_eq!(
+            next(&mut engine, TEXT_BUF + 6),
+            TEXT_BUF + 6,
+            "stays at the NUL"
+        );
     }
 
     #[test]
@@ -576,12 +609,9 @@ mod tests {
     fn char_upper_buff_w_converts_exactly_the_requested_units() {
         let mut engine = test_engine();
         write_utf16(&mut engine, TEXT_BUF, "abcde");
-        let value = call(
-            &mut engine,
-            [TEXT_BUF, 3, 0, 0],
-            [0, 0],
-            handle_char_upper_buff_w,
-        );
+        let value = call(&mut engine, [TEXT_BUF, 3, 0, 0], [0, 0], |ctx| {
+            char_case_buff_w(ctx, true)
+        });
         assert_eq!(value, 3, "the return is cchLength converted");
         assert_eq!(
             read_utf16(&mut engine, TEXT_BUF, 8),
@@ -594,12 +624,9 @@ mod tests {
     fn char_upper_buff_w_answers_zero_for_an_empty_count() {
         let mut engine = test_engine();
         write_utf16(&mut engine, TEXT_BUF, "abc");
-        let value = call(
-            &mut engine,
-            [TEXT_BUF, 0, 0, 0],
-            [0, 0],
-            handle_char_upper_buff_w,
-        );
+        let value = call(&mut engine, [TEXT_BUF, 0, 0, 0], [0, 0], |ctx| {
+            char_case_buff_w(ctx, true)
+        });
         assert_eq!(value, 0);
         assert_eq!(read_utf16(&mut engine, TEXT_BUF, 8), "abc");
     }

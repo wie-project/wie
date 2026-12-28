@@ -6,9 +6,10 @@ use crate::state::handle_newtype;
 use super::{
     BITMAP_HANDLE_BASE, BITMAP_HANDLE_STRIDE, BRUSH_HANDLE_BASE, BRUSH_HANDLE_STRIDE,
     DC_HANDLE_BASE, DC_HANDLE_STRIDE, FONT_HANDLE_BASE, FONT_HANDLE_STRIDE, PEN_HANDLE_BASE,
-    PEN_HANDLE_STRIDE, STOCK_BLACK_BRUSH_HANDLE, STOCK_BLACK_PEN_HANDLE, STOCK_DKGRAY_BRUSH_HANDLE,
-    STOCK_GRAY_BRUSH_HANDLE, STOCK_LTGRAY_BRUSH_HANDLE, STOCK_NULL_BRUSH_HANDLE,
-    STOCK_NULL_PEN_HANDLE, STOCK_WHITE_BRUSH_HANDLE, STOCK_WHITE_PEN_HANDLE,
+    PEN_HANDLE_STRIDE, STOCK_BLACK_BRUSH_HANDLE, STOCK_BLACK_PEN_HANDLE, STOCK_DC_BRUSH_HANDLE,
+    STOCK_DC_PEN_HANDLE, STOCK_DKGRAY_BRUSH_HANDLE, STOCK_GRAY_BRUSH_HANDLE,
+    STOCK_LTGRAY_BRUSH_HANDLE, STOCK_NULL_BRUSH_HANDLE, STOCK_NULL_PEN_HANDLE,
+    STOCK_WHITE_BRUSH_HANDLE, STOCK_WHITE_PEN_HANDLE,
 };
 
 // ── Allocator-counter newtypes (ADR-003) ───────────────────────────────
@@ -126,6 +127,12 @@ pub struct DibSection {
     /// DIB with no palette (`biClrUsed` 0), which is every surface the blit lane
     /// rasterises today.
     pub color_table: Vec<u32>,
+    /// A bitmap in the screen's own format, or a monochrome one, that the guest
+    /// never sees the memory of. `CreateDIBSection` makes the other kind.
+    pub device: bool,
+    /// The view of the file mapping the pixels lie in, which goes away with the
+    /// bitmap; 0 without one.
+    pub view: u64,
 }
 
 /// The color table a freshly created DIB carries: a linear grey ramp for a
@@ -355,6 +362,12 @@ pub struct GdiState {
     pub pens: Vec<PenRecord>,
     /// All allocated fonts.
     pub fonts: Vec<FontRecord>,
+    /// The 0RGB colors of the `DC_BRUSH` and the `DC_PEN`.
+    ///
+    /// shortcut: one of each for all DCs, since programs set the color right before
+    /// they draw; keep them per DC when two DCs are used in turns.
+    pub dc_brush_color: u32,
+    pub dc_pen_color: u32,
     /// Live print jobs — one per `DcKind::Print` DC. Kept OUT of `DcRecord`
     /// because a 300-DPI page canvas is ~34 MB and `DcRecord` is cloned on
     /// some paths.
@@ -381,6 +394,8 @@ impl Default for GdiState {
             brushes: Vec::new(),
             pens: Vec::new(),
             fonts: Vec::new(),
+            dc_brush_color: 0x00FF_FFFF,
+            dc_pen_color: 0,
             print_jobs: Vec::new(),
             font_engine: FontEngine::default(),
             next_dc_handle: DcHandle::from(DC_HANDLE_BASE),
@@ -504,6 +519,16 @@ impl GdiState {
         handle
     }
 
+    /// The stock font `id` (wingdi.h), made on its first use.
+    pub(super) fn stock_font(&mut self, id: u64) -> Hfont {
+        let record = stock_font_record(id);
+        let handle = record.handle;
+        if self.find_font(handle).is_none() {
+            self.fonts.push(record);
+        }
+        handle
+    }
+
     /// Record the `lfPitchAndFamily` byte on a font (the pitch hint drives
     /// the monospace fallback at resolution time). A no-op for an unknown
     /// handle — the caller allocates the font first, so a miss is a bug.
@@ -603,12 +628,63 @@ impl GdiState {
 
     /// Remove a font by handle.
     pub fn remove_font(&mut self, handle: Hfont) {
-        self.fonts.retain(|font| font.handle != handle);
+        // The stock fonts stay.
+        self.fonts.retain(|font| {
+            font.handle != handle || !font.handle.as_u64().is_multiple_of(FONT_HANDLE_STRIDE)
+        });
     }
 
     /// Drop a print job (its page canvases go with it) by DC handle.
     pub fn remove_print_job(&mut self, dc: Hdc) {
         self.print_jobs.retain(|job| job.dc != dc);
+    }
+}
+
+/// The stock font `id` as Windows describes it. Its handle lies between two of
+/// those [`GdiState::alloc_font`] gives out.
+pub(super) fn stock_font_record(id: u64) -> FontRecord {
+    const FIXED_PITCH: u8 = 1;
+    let (family, height, pitch) = match id {
+        10 => ("Terminal", 12, FIXED_PITCH),
+        11 => ("Courier New", 12, FIXED_PITCH),
+        12 => ("MS Sans Serif", 12, 0),
+        16 => ("Fixedsys", 15, FIXED_PITCH),
+        17 => ("MS Shell Dlg", -11, 0),
+        _ => ("System", 16, 0),
+    };
+    FontRecord {
+        handle: Hfont::from(FONT_HANDLE_BASE + (id - 9)),
+        family: family.to_owned(),
+        height,
+        weight: 400,
+        italic: false,
+        charset: 0,
+        pitch,
+        strike_out: false,
+        underline: false,
+    }
+}
+
+impl FontRecord {
+    /// The font's `LOGFONTW` or `LOGFONTA`.
+    pub(super) fn log_font(&self, wide: bool) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(92);
+        for number in [self.height, 0, 0, 0, i32::from(self.weight)] {
+            bytes.extend(number.to_le_bytes());
+        }
+        let flags = [self.italic, self.underline, self.strike_out].map(u8::from);
+        bytes.extend(flags);
+        bytes.extend([self.charset, 0, 0, 0, self.pitch]);
+        // 31 characters and a NUL.
+        if wide {
+            let name = self.family.encode_utf16().take(31);
+            bytes.extend(name.flat_map(u16::to_le_bytes));
+            bytes.resize(92, 0);
+        } else {
+            bytes.extend(self.family.bytes().take(31));
+            bytes.resize(60, 0);
+        }
+        bytes
     }
 }
 
@@ -639,7 +715,7 @@ impl GdiObject {
     /// collision would mean an allocator reused a value across kinds.
     #[must_use]
     pub fn classify(handle: u64, state: &GdiState) -> Option<Self> {
-        let classified = match handle & 0xFFFF_0000 {
+        let classified = match handle & !0xF_FFFF {
             BITMAP_HANDLE_BASE => Some(Self::Dib(Hbitmap::from(handle))),
             BRUSH_HANDLE_BASE => Some(Self::Brush(Hbrush::from(handle))),
             PEN_HANDLE_BASE => Some(Self::Pen(Hpen::from(handle))),
@@ -690,6 +766,7 @@ pub fn brush_color(state: &mut WinApiState, brush_handle: Hbrush) -> Option<u32>
         STOCK_LTGRAY_BRUSH_HANDLE => Some(0x00C0_C0C0),
         STOCK_DKGRAY_BRUSH_HANDLE => Some(0x0040_4040),
         STOCK_NULL_BRUSH_HANDLE => None, // NULL_BRUSH — no fill
+        STOCK_DC_BRUSH_HANDLE => Some(state.gdi_state().dc_brush_color),
         _ => state
             .gdi_state()
             .find_brush(brush_handle)
@@ -715,6 +792,7 @@ pub fn pen_color(state: &mut WinApiState, pen_handle: Hpen) -> Option<u32> {
         STOCK_WHITE_PEN_HANDLE => Some(0x00FF_FFFF),
         STOCK_BLACK_PEN_HANDLE => Some(0),
         STOCK_NULL_PEN_HANDLE => None, // NULL_PEN — no stroke
+        STOCK_DC_PEN_HANDLE => Some(state.gdi_state().dc_pen_color),
         _ => state.gdi_state().find_pen(pen_handle).map(|pen| pen.color),
     }
 }
@@ -738,16 +816,20 @@ pub enum StockSelectKind {
 /// Classify a stock-object handle into a selectable kind, if it is one.
 #[must_use]
 pub fn stock_select_kind(handle: u64) -> Option<StockSelectKind> {
+    use crate::user32::FAKE_SYSTEM_COLOR_BRUSH_BASE as SYSTEM_BRUSHES;
     match handle {
         STOCK_WHITE_BRUSH_HANDLE
         | STOCK_LTGRAY_BRUSH_HANDLE
         | STOCK_GRAY_BRUSH_HANDLE
         | STOCK_DKGRAY_BRUSH_HANDLE
         | STOCK_BLACK_BRUSH_HANDLE
-        | STOCK_NULL_BRUSH_HANDLE => Some(StockSelectKind::Brush),
-        STOCK_WHITE_PEN_HANDLE | STOCK_BLACK_PEN_HANDLE | STOCK_NULL_PEN_HANDLE => {
-            Some(StockSelectKind::Pen)
-        }
+        | STOCK_NULL_BRUSH_HANDLE
+        | STOCK_DC_BRUSH_HANDLE => Some(StockSelectKind::Brush),
+        brush @ SYSTEM_BRUSHES.. if brush - SYSTEM_BRUSHES <= 32 => Some(StockSelectKind::Brush),
+        STOCK_WHITE_PEN_HANDLE
+        | STOCK_BLACK_PEN_HANDLE
+        | STOCK_NULL_PEN_HANDLE
+        | STOCK_DC_PEN_HANDLE => Some(StockSelectKind::Pen),
         _ => None,
     }
 }
@@ -756,6 +838,15 @@ pub fn stock_select_kind(handle: u64) -> Option<StockSelectKind> {
 #[allow(clippy::expect_used)]
 mod tests {
     use crate::gdi32::{MAX_FONT_HEIGHT_PX, height_px_from_lf};
+
+    #[test]
+    fn a_system_color_brush_can_be_selected() {
+        use super::{StockSelectKind, stock_select_kind};
+        let brushes = crate::user32::FAKE_SYSTEM_COLOR_BRUSH_BASE;
+        let kind = stock_select_kind(brushes + 20);
+        assert!(matches!(kind, Some(StockSelectKind::Brush)));
+        assert!(stock_select_kind(brushes + 0x100).is_none());
+    }
 
     #[test]
     fn height_px_mapping_does_not_need_system_fonts() {

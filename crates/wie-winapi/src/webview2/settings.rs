@@ -89,7 +89,7 @@ impl Field {
 pub(super) fn dispatch(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = this_pointer(ctx)?;
     match slot {
-        0 => query_interface(ctx),
+        0 => query_interface(ctx, &super::IID_SETTINGS),
         1 => {
             let refs = ctx.state.webview2().add_ref(this);
             ctx.finish(u64::from(refs))

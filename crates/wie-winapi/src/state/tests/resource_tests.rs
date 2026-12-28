@@ -252,6 +252,24 @@ fn find_resource_w_resolves_named_and_hash_names_and_reports_misses() {
         hash_size, id_size,
         "#{OPEN_FILE_ID} names id {OPEN_FILE_ID}"
     );
+    // FindResourceExW takes the type before the name.
+    let by_type_first = dispatch_handler(
+        &mut engine,
+        &mut state,
+        kernel32::handle_find_resource_ex_w,
+        image_base,
+        RT_DIALOG,
+        OPEN_FILE_ID,
+    );
+    let ex_size = dispatch_handler(
+        &mut engine,
+        &mut state,
+        kernel32::handle_sizeof_resource,
+        image_base,
+        by_type_first,
+        0,
+    );
+    assert_eq!(ex_size, id_size, "both functions find one resource");
     let name_size = dispatch_handler(
         &mut engine,
         &mut state,

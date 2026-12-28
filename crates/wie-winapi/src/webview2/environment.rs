@@ -38,7 +38,7 @@ const SLOT_REMOVE_VERSION_AVAILABLE: u8 = 7;
 pub(super) fn dispatch(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = this_pointer(ctx)?;
     match slot {
-        0 => query_interface(ctx),
+        0 => query_interface(ctx, &super::IID_ENVIRONMENT),
         1 => {
             let refs = ctx.state.webview2().add_ref(this);
             ctx.finish(u64::from(refs))
@@ -51,11 +51,12 @@ pub(super) fn dispatch(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
             if let Some(done) = completion_reentry(ctx)? {
                 return Ok(done);
             }
-            let handler = arg(&mut *ctx.engine, 1).context("read the controller handler")?;
+            let parent = arg(&mut *ctx.engine, 1).context("read the parent window")?;
+            let handler = arg(&mut *ctx.engine, 2).context("read the controller handler")?;
             if handler == 0 {
                 return ctx.finish(E_INVALIDARG);
             }
-            super::controller::create(ctx, handler)
+            super::controller::create(ctx, parent, handler)
         }
         // A web-resource response needs a body object WIE does not model, and a
         // guest that gets one it cannot fill would hand WebKit an empty frame.

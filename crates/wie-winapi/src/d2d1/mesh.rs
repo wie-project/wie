@@ -50,11 +50,11 @@ pub(super) fn create_mesh(ctx: &mut HandlerContext<'_>, out: u64) -> Result<WinA
     ctx.finish(if address == 0 { E_OUTOFMEMORY } else { S_OK })
 }
 
-/// `ID2D1Mesh` (4 slots).
+/// `ID2D1Mesh` (5 slots).
 fn dispatch_mesh(ctx: &mut HandlerContext<'_>, this: u64, slot: u8) -> Result<WinApiHandlerResult> {
     match slot {
-        // 3: Open(this, ID2D1TessellationSink **tessellationSink)
-        3 => {
+        // 4: Open(this, ID2D1TessellationSink **tessellationSink)
+        4 => {
             let out = ptr_arg(ctx, 1)?;
             if out == 0 {
                 return ctx.finish(E_POINTER);

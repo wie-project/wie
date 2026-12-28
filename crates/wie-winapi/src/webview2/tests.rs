@@ -480,6 +480,16 @@ fn query_interface_answers_the_object_or_no_interface() {
         settings
     );
 
+    // Its own IID, which a loader linked into the program asks for.
+    fixture
+        .engine
+        .mem_write(iid, &super::IID_SETTINGS)
+        .expect("guest memory is mapped");
+    let result = fixture
+        .run_slot(settings, IFACE_SETTINGS, 0, [iid, out, 0])
+        .expect("the slot runs");
+    assert_eq!(result.return_value, 0);
+
     // Any other IID: E_NOINTERFACE, and the out pointer is cleared.
     let other = fixture.write_wide(0x9800, "");
     fixture

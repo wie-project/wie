@@ -46,6 +46,9 @@ pub fn handle_get_file_type(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         .context("failed to read RCX for GetFileType")?;
 
     let return_value = match handle {
+        FAKE_STDIN_HANDLE if crate::console::input_is_pipe() && state.console().pty.is_none() => {
+            FILE_TYPE_PIPE
+        }
         FAKE_STDIN_HANDLE | FAKE_STDOUT_HANDLE | FAKE_STDERR_HANDLE => FILE_TYPE_CHAR,
         // `NUL` is a character device, not a disk file: the CRT branches on
         // this to decide whether a handle can be sized and seeked, and the
@@ -183,6 +186,32 @@ pub(crate) const PATH_ARG_MAX: usize = 32_768;
 
 /// Shared body of `CreateFileA` / `CreateFileW`.
 fn create_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
+    let security_attributes = ctx
+        .engine
+        .read_r9()
+        .context("failed to read R9 for CreateFile")?;
+    // 5th argument is CreationDisposition, 6th is FlagsAndAttributes; an
+    // unreadable slot degrades to the documented default.
+    let creation_disposition = arg(ctx.engine, 4).map_or(OPEN_EXISTING, |raw| raw & 0xffff_ffff);
+    let flags_and_attributes =
+        arg(ctx.engine, 5).map_or(0, |raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0));
+    create_file_as(
+        ctx,
+        wide,
+        security_attributes,
+        creation_disposition,
+        flags_and_attributes,
+    )
+}
+
+/// Open the file the first argument names for the access in the second one.
+pub(crate) fn create_file_as(
+    ctx: &mut HandlerContext<'_>,
+    wide: bool,
+    security_attributes: u64,
+    creation_disposition: u64,
+    flags_and_attributes: u32,
+) -> Result<WinApiHandlerResult> {
     let api = if wide { "CreateFileW" } else { "CreateFileA" };
     let file_name_va = ctx
         .engine
@@ -192,14 +221,6 @@ fn create_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandler
         .engine
         .read_rdx()
         .context("failed to read RDX for CreateFile")?;
-    let _share_mode = ctx
-        .engine
-        .read_r8()
-        .context("failed to read R8 for CreateFile")?;
-    let security_attributes = ctx
-        .engine
-        .read_r9()
-        .context("failed to read R9 for CreateFile")?;
 
     let file_name = if wide {
         read_wide_string_from_cpu(ctx.engine, file_name_va, PATH_ARG_MAX)
@@ -208,14 +229,6 @@ fn create_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandler
         read_ansi_string_from_cpu(ctx.engine, file_name_va, PATH_ARG_MAX)
             .context("failed to read CreateFile file name")?
     };
-
-    // 5th argument is CreationDisposition, 6th is FlagsAndAttributes; an
-    // unreadable slot degrades to the documented default.
-    let creation_disposition = arg(ctx.engine, 4).map_or(OPEN_EXISTING, |raw| {
-        u64::from(u32::try_from(raw & 0xffff_ffff).unwrap_or(0))
-    });
-    let flags_and_attributes =
-        arg(ctx.engine, 5).map_or(0, |raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0));
 
     // The console devices are the standard handles; Wine's `_getch` and
     // `_kbhit` open `CONIN$` by name.
@@ -226,10 +239,18 @@ fn create_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandler
         return ctx.finish(FAKE_STDOUT_HANDLE);
     }
 
+    let inherit = super::ipc::security_attributes_inherit(ctx.engine, security_attributes);
     // `\\.\pipe\…` is a named-pipe client end, not a file: the pipe table owns
     // it, and the read/write/close handlers route back to it by handle.
     if crate::kernel32::os_floor::is_pipe_path(&file_name) {
-        return crate::kernel32::os_floor::handle_create_pipe_client(ctx, &file_name);
+        // Chromium marks the client end it hands the child inheritable here,
+        // before `CreateProcessW` ever runs.
+        return crate::kernel32::os_floor::handle_create_pipe_client(
+            ctx,
+            &file_name,
+            inherit,
+            flags_and_attributes,
+        );
     }
 
     let opened = Opened {
@@ -237,37 +258,52 @@ fn create_file(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandler
         desired_access,
         creation_disposition,
         flags_and_attributes,
-        inherit: super::ipc::security_attributes_inherit(ctx.engine, security_attributes),
+        inherit,
         api,
     };
+    open_with(ctx, opened, |ctx, handle| ctx.finish(handle))
+}
+
+/// Open what `opened` says without the state lock, and end the call with what
+/// `answer` makes of the handle; it is `INVALID_HANDLE_VALUE` when the open
+/// failed, for the reason in the last error.
+pub(crate) fn open_with(
+    ctx: &mut HandlerContext<'_>,
+    opened: Opened,
+    answer: impl FnOnce(&mut HandlerContext<'_>, u64) -> Result<WinApiHandlerResult> + 'static,
+) -> Result<WinApiHandlerResult> {
     let request = OpenRequest::new(
         ctx.state,
         &opened.file_name,
-        desired_access,
-        creation_disposition,
-        flags_and_attributes,
+        opened.desired_access,
+        opened.creation_disposition,
+        opened.flags_and_attributes,
     );
     match request {
         Ok(request) => ctx.unlocked(
             move |_| (request.open_on_host(), request),
             move |ctx, (found, request)| {
                 let outcome = found.and_then(|found| request.finish(ctx.state, found));
-                finish_create_file(ctx, &opened, outcome)
+                let handle = settle_create_file(ctx, &opened, outcome);
+                answer(ctx, handle)
             },
         ),
-        Err(error) => finish_create_file(ctx, &opened, Err(error)),
+        Err(error) => {
+            let handle = settle_create_file(ctx, &opened, Err(error));
+            answer(ctx, handle)
+        }
     }
 }
 
 /// What a `CreateFile*` call asked for.
-struct Opened {
-    file_name: String,
-    desired_access: u64,
-    creation_disposition: u64,
-    flags_and_attributes: u32,
+pub(crate) struct Opened {
+    pub(crate) file_name: String,
+    pub(crate) desired_access: u64,
+    pub(crate) creation_disposition: u64,
+    pub(crate) flags_and_attributes: u32,
     /// `SECURITY_ATTRIBUTES::bInheritHandle`.
-    inherit: bool,
-    api: &'static str,
+    pub(crate) inherit: bool,
+    pub(crate) api: &'static str,
 }
 /// Handles `KERNEL32.dll!CreateFileW`.
 pub fn handle_create_file_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -1269,11 +1305,11 @@ pub(crate) fn finish_find_next(
 }
 
 /// Turn the outcome of the open into the call's return value and last error.
-fn finish_create_file(
+fn settle_create_file(
     ctx: &mut HandlerContext<'_>,
     opened: &Opened,
     outcome: std::result::Result<OpenFileOutcome, u32>,
-) -> Result<WinApiHandlerResult> {
+) -> u64 {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let Opened {
@@ -1378,7 +1414,7 @@ fn finish_create_file(
         }
     }
 
-    ctx.finish(return_value)
+    return_value
 }
 
 pub(crate) fn temp_name_id_u32(id: u64) -> u32 {
@@ -1449,6 +1485,11 @@ pub fn handle_find_first_file_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let find_data_va = ctx.engine.read_r8()?;
     let _search_op = ctx.engine.read_r9()?;
     find_first(ctx, find_data_va, true)
+}
+/// Handles `KERNEL32.dll!FindFirstFileExA`.
+pub fn handle_find_first_file_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let find_data_va = ctx.engine.read_r8()?;
+    find_first(ctx, find_data_va, false)
 }
 
 #[cfg(test)]

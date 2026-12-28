@@ -2,9 +2,8 @@ use super::{
     Context, DIALOG_BASE_UNIT_X, DIALOG_BASE_UNIT_Y, FAKE_CURSOR_HANDLE, FAKE_ICON_HANDLE,
     FAKE_IMAGE_HANDLE, HandlerContext, IDCANCEL, IDOK, ModalResult, NativePanelCtx,
     NativePanelKind, Result, TimerRecord, WinApiHandlerResult, WinApiState, WindowClassRecord,
-    WindowsHookRecord, checked_address, dispatch_control_proc_host_default, low_i32,
-    read_guest_ansi_lossy, read_guest_utf16_lossy, read_i32, register_window_class,
-    with_typed_read, write_out_string,
+    WindowsHookRecord, dispatch_control_proc_host_default, low_i32, read_guest_ansi_lossy,
+    read_guest_utf16_lossy, register_window_class, with_typed_read, write_out_string,
 };
 use crate::guest_layout::WndClassEx;
 use crate::kernel32::low_u32;
@@ -154,6 +153,7 @@ fn register_class_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiH
                 .with_context(|| format!("failed to read {api_name} class name"))?
         };
 
+        let menu_name = crate::user32::menu::keep_menu_name(engine, &ctx.heap, menu_name, wide)?;
         register_window_class(
             state,
             WindowClassRecord {
@@ -358,6 +358,7 @@ pub(crate) fn handle_load_image(
     ctx: &mut HandlerContext<'_>,
     api_name: &str,
 ) -> Result<WinApiHandlerResult> {
+    const IMAGE_BITMAP: u64 = 0;
     const IMAGE_ICON: u64 = 1;
     const IMAGE_CURSOR: u64 = 2;
     let engine = &mut *ctx.engine;
@@ -369,13 +370,56 @@ pub(crate) fn handle_load_image(
     let handle = match kind {
         IMAGE_CURSOR if instance == 0 && name >> 16 == 0 => super::stock_cursor_handle(name),
         IMAGE_ICON | IMAGE_CURSOR if instance != 0 => {
-            super::icons::load(ctx, (instance, name, wide), kind == IMAGE_CURSOR, width)?
-                .unwrap_or(FAKE_IMAGE_HANDLE)
+            const LR_LOADMAP3DCOLORS: u64 = 0x1000;
+            let maps_grays = arg(engine, 5)? & LR_LOADMAP3DCOLORS != 0;
+            let source = (instance, name, wide);
+            let icon = super::icons::load(ctx, source, kind == IMAGE_CURSOR, width)?;
+            let mapped = icon.filter(|_| maps_grays);
+            let mapped = mapped.and_then(|icon| super::icons::with_system_grays(ctx, icon));
+            mapped.or(icon).unwrap_or(FAKE_IMAGE_HANDLE)
+        }
+        IMAGE_BITMAP if instance != 0 => {
+            load_bitmap(ctx, (instance, name, wide))?.unwrap_or(FAKE_IMAGE_HANDLE)
         }
         _ => FAKE_IMAGE_HANDLE,
     };
     ctx.finish(handle)
 }
+/// The bitmap resource a program names with `(module, name, wide)`, in the
+/// screen's format.
+fn load_bitmap(ctx: &mut HandlerContext<'_>, source: (u64, u64, bool)) -> Result<Option<u64>> {
+    const RT_BITMAP: u16 = 2;
+    let environment = ctx.environment;
+    let resource = crate::kernel32::module::module_resource(
+        ctx.engine,
+        ctx.state,
+        environment,
+        source,
+        RT_BITMAP,
+    )?;
+    let Some((bytes, _)) = resource else {
+        return Ok(None);
+    };
+    // A picture is read from guest memory.
+    let heap = std::sync::Arc::clone(&ctx.state.heap_state.heap);
+    let lock = || heap.lock().unwrap_or_else(|e| e.into_inner());
+    let at = lock().alloc_coherent(ctx.engine, bytes.len() as u64);
+    if at == 0 {
+        return Ok(None);
+    }
+    ctx.engine.mem_write(at, &bytes)?;
+    let image = crate::gdi32::canvas::Image::of_info(ctx.engine, at, None)?;
+    let bitmap = match image {
+        Some(image) => {
+            let size = (image.width, image.height);
+            Some(crate::gdi32::bitmap_of(ctx, size, Some(image))?)
+        }
+        None => None,
+    };
+    let _freed = lock().free_coherent(ctx.engine, at);
+    Ok(bitmap)
+}
+
 /// Handles `USER32.dll!GetDialogBaseUnits`.
 pub fn handle_get_dialog_base_units(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let return_value = u64::from(DIALOG_BASE_UNIT_X | (DIALOG_BASE_UNIT_Y << 16));
@@ -489,26 +533,16 @@ pub fn handle_kill_timer(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 pub fn handle_set_windows_hook_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
-    // Every argument is still read and validated — a malformed frame must fail
-    // here exactly as it did before — but only `lpfn` is *stored*. Nothing in
-    // the emulator dispatches through a hook yet: `SetWindowsHookExW`
-    // registers, `UnhookWindowsHookEx` removes, and no message ever reaches a
-    // hook procedure. Keeping the four parameters in `WindowsHookRecord` was
-    // state with no reader, so the record holds the handle alone. When hook
-    // dispatch is implemented, the fields come back *with* their consumer.
     let hook_type_raw = read_arg(engine, ArgReg::Rcx, "SetWindowsHookExW")?;
 
     let callback_address = read_arg(engine, ArgReg::Rdx, "SetWindowsHookExW")?;
 
-    let module_handle_raw = read_arg(engine, ArgReg::R8, "SetWindowsHookExW")?;
-
     let thread_id_raw = read_arg(engine, ArgReg::R9, "SetWindowsHookExW")?;
 
-    let _hook_type = low_i32(hook_type_raw, "SetWindowsHookExW hook type")?;
-    let _module_handle = module_handle_raw;
+    let kind = low_i32(hook_type_raw, "SetWindowsHookExW hook type")?;
 
     let thread_id_low = thread_id_raw & u64::from(u32::MAX);
-    let _thread_id = u32::try_from(thread_id_low)
+    let thread_id = u32::try_from(thread_id_low)
         .context("SetWindowsHookExW thread identifier does not fit u32")?;
 
     let return_value = if callback_address == 0 {
@@ -525,10 +559,12 @@ pub fn handle_set_windows_hook_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
                 .context("SetWindowsHookExW handle overflow")?,
         );
 
-        state
-            .window_state()
-            .windows_hooks
-            .push(WindowsHookRecord { handle });
+        state.window_state().windows_hooks.push(WindowsHookRecord {
+            handle,
+            kind,
+            procedure: callback_address,
+            thread_id,
+        });
 
         handle
     };
@@ -555,48 +591,6 @@ pub fn handle_unhook_windows_hook_ex(ctx: &mut HandlerContext<'_>) -> Result<Win
     }
 
     let return_value = u64::from(existed);
-
-    ctx.finish(return_value)
-}
-/// Handles `USER32.dll!SetScrollInfo`.
-pub fn handle_set_scroll_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let window_handle = read_arg(engine, ArgReg::Rcx, "SetScrollInfo")?;
-
-    let bar = read_arg(engine, ArgReg::Rdx, "SetScrollInfo")?;
-
-    let scroll_info_va = read_arg(engine, ArgReg::R8, "SetScrollInfo")?;
-
-    let _redraw = read_arg(engine, ArgReg::R9, "SetScrollInfo")?;
-
-    // SCROLLINFO (Win64):
-    // UINT cbSize;    0
-    // UINT fMask;     4
-    // int  nMin;      8
-    // int  nMax;      12
-    // UINT nPage;     16
-    // int  nPos;      20
-    // int  nTrackPos; 24
-    let return_value = if scroll_info_va != 0 {
-        let n_pos = read_i32(
-            engine,
-            checked_address(scroll_info_va, 20, "SCROLLINFO.nPos"),
-        )
-        .unwrap_or(0);
-        // Win32 returns the current scroll-box position after the update.
-        // Bitcast i32 → u32 (two's complement), then zero-extend to RAX.
-        u64::from(u32::from_le_bytes(n_pos.to_le_bytes()))
-    } else {
-        0
-    };
-
-    tracing::debug!(
-        window_handle,
-        bar,
-        scroll_info_va,
-        return_value,
-        "SetScrollInfo"
-    );
 
     ctx.finish(return_value)
 }
@@ -782,25 +776,23 @@ fn resolve_string_text(state: &WinApiState, string_id: u16) -> String {
         .unwrap_or_default()
 }
 
+/// The client size of a window as a drawing surface: at least one pixel a side.
 pub(crate) fn window_client_size(state: &mut WinApiState, handle: u64) -> (i32, i32) {
-    // Extract window dimensions before any other mutable access.
-    if let Some(window) = super::find_window(state, handle) {
-        let width = if window.width > 0 {
-            window.width
-        } else {
-            return (1, 1);
-        };
-        let height = if window.height > 0 {
-            window.height
-        } else {
-            return (1, 1);
-        };
-        return (width.max(1), height.max(1));
-    }
-    (
-        state.window_state().window_width.max(1),
-        state.window_state().window_height.max(1),
-    )
+    let (width, height) = window_client_extent(state, handle);
+    (width.max(1), height.max(1))
+}
+
+/// The client size `GetClientRect` reports. A window with no height keeps its
+/// width: Notepad++ makes its toolbar strip 1024x0 and lays it out from there.
+pub(crate) fn window_client_extent(state: &mut WinApiState, handle: u64) -> (i32, i32) {
+    let (width, height) = match super::find_window(state, handle) {
+        Some(window) => (window.width, window.height),
+        None => {
+            let window = state.window_state();
+            (window.window_width, window.window_height)
+        }
+    };
+    (width.max(0), height.max(0))
 }
 
 /// Host-clock deadline for the next timer fire, `interval_ms` from now.

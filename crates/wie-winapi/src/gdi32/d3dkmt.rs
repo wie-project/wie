@@ -712,6 +712,8 @@ pub fn handle_create_dc_from_memory(ctx: &mut HandlerContext<'_>) -> Result<WinA
         bits_va: memory,
         byte_len,
         color_table: entries,
+        device: false,
+        view: 0,
     });
 
     let dc = state.gdi_state().alloc_dc(DcKind::Memory);

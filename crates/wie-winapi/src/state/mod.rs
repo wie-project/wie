@@ -1562,6 +1562,27 @@ impl WinApiState {
         self.process.common_controls_v6 = wanted;
     }
 
+    /// Search the private assemblies among `names`: the folders beside the program
+    /// that hold a manifest of their own name (Chrome keeps `chrome_elf.dll` in
+    /// one).
+    ///
+    /// shortcut: every DLL of such a folder is found, not only those its manifest
+    /// lists; read the list when a program has two versions of one DLL.
+    pub fn add_private_assemblies(&mut self, names: &[String]) {
+        let Some(app) = crate::vfs::guest_dir_of(&self.process.main_module_path) else {
+            return;
+        };
+        for name in names {
+            let folder = format!("{app}\\{name}");
+            let manifest = format!("{folder}\\{name}.manifest");
+            if crate::vfs::guest_path_to_host(&self.file_io.volumes, &manifest)
+                .is_some_and(|map| map.host.is_file())
+            {
+                self.module_state.dll_directories.push(Some(folder));
+            }
+        }
+    }
+
     /// Guest path of the main module, as the identity APIs report it.
     #[must_use]
     pub fn main_module_path(&self) -> &str {
@@ -1761,10 +1782,12 @@ impl WinApiState {
             .timers
             .iter()
             .any(|timer| timer.next_fire <= now && timer_fires_here(timer.window_handle))
-            || window_state
-                .windows
-                .iter()
-                .any(|window| window.owner_tid == tid && window.visible && window.invalidated)
+            || window_state.windows.iter().any(|window| {
+                window.owner_tid == tid
+                    && window.visible
+                    && window.invalidated
+                    && !crate::gdi32::is_hidden_child(&window_state.windows, window.handle)
+            })
     }
 
     /// The earliest `SetTimer` deadline that can produce a message for `tid`
@@ -2016,6 +2039,7 @@ impl WinApiState {
                 lifecycle: Default::default(),
                 tls: crate::tls::TlsRegistry::new(init.tls_arena_base, init.tls_arena_size),
                 dll_directories: Vec::new(),
+                dll_directory: None,
             },
         })
     }
@@ -2099,6 +2123,7 @@ impl WinApiState {
                 lifecycle: Default::default(),
                 tls: Default::default(),
                 dll_directories: Vec::new(),
+                dll_directory: None,
             },
         }
     }

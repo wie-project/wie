@@ -11,7 +11,7 @@ use naga::{
     StorageFormat, Type, TypeInner, UniqueArena, VectorSize,
 };
 
-use super::super::ir::{LANES, ShaderModule, TextureShape};
+use super::super::ir::{LANES, SRV_BUFFER, ShaderModule, TextureShape};
 
 use super::bindings::BindingPlan;
 
@@ -299,7 +299,11 @@ pub(super) fn declare_resources(
             GlobalVariable {
                 name: Some(format!("uav{register}")),
                 space: AddressSpace::Storage {
-                    access: StorageAccess::LOAD | StorageAccess::STORE,
+                    access: if register & SRV_BUFFER == 0 {
+                        StorageAccess::LOAD | StorageAccess::STORE
+                    } else {
+                        StorageAccess::LOAD
+                    },
                 },
                 binding: Some(ResourceBinding { group: 0, binding }),
                 ty: struct_ty,

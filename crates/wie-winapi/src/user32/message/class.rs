@@ -76,6 +76,7 @@ fn register_class(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHand
             .context("failed to read WNDCLASS.lpszClassName for RegisterClassA")?
     };
 
+    let menu_name = crate::user32::menu::keep_menu_name(engine, &ctx.heap, menu_name, wide)?;
     let atom = register_window_class(
         state,
         WindowClassRecord {

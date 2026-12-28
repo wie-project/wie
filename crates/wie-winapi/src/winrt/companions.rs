@@ -7,7 +7,7 @@
 //! | `twinapi.appcore.dll` | the application model's host half: `CoreApplication`, `CoreWindow`, `CoreApplicationView` |
 //! | `threadpoolwinrt.dll` | `Windows.System.Threading.ThreadPool` and `ThreadPoolTimer` — no timers exist, so their statics report unsupported |
 //! | `cryptowinrt.dll` | the WinRT crypto data-protection and CNG wrapper classes |
-//! | `directmanipulation.dll` | `Windows.UI.Input.GestureRecognizer` |
+//! | `directmanipulation.dll` | `Windows.UI.Input.GestureRecognizer`; its COM class is in [`crate::direct_manipulation`] |
 //! | `dataexchange.dll` | the clipboard and `DataPackage` classes |
 //! | `bcp47langs.dll` | the BCP-47 flat API: `GetUserLanguages`, `Bcp47GetNeutralForm`, `Bcp47IsValidLanguageTag` |
 //! | `geolocation.dll` | the legacy location bridge |
@@ -96,7 +96,7 @@ pub(crate) const COMPANIONS: &[Companion] = &[
     },
     Companion {
         library: "directmanipulation.dll",
-        exports: SERVER_PAIR,
+        exports: SERVER_TRIPLE,
     },
     Companion {
         library: "dataexchange.dll",

@@ -627,9 +627,7 @@ struct TerminalRawGuard;
 impl TerminalRawGuard {
     fn enter() -> Self {
         if !wie_runtime::host::set_raw_mode(true) {
-            tracing::warn!(
-                "warning: --console needs a terminal (stdin is not a tty); keys will require Enter"
-            );
+            wie_runtime::host::show_input_as_pipe();
         }
         Self
     }

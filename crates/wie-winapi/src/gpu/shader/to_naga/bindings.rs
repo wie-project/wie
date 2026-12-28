@@ -9,21 +9,13 @@
 use naga::ResourceBinding;
 use naga::back::msl;
 
-use super::super::ir::{ShaderModule, TextureShape, UavKind};
+use super::super::ir::{SRV_BUFFER, ShaderModule, TextureShape, UavKind};
 use super::super::{
     AtomicBindingEntry, BindingEntry, CBV_BUFFER_BASE, ResourceBindingMap, SAMPLER_BASE,
-    SRV_TEXTURE_BASE, ShaderError,
+    SIZES_BUFFER_SLOT, SRV_TEXTURE_BASE, ShaderError,
 };
 
 // ── Binding plan ─────────────────────────────────────────────────────────────
-
-/// The Metal buffer slot the buffer-size table is bound to.
-///
-/// Metal allows 31 buffer arguments per function (0–30) and the plan hands
-/// resources out from [`CBV_BUFFER_BASE`] upward, so the last index is reserved
-/// for the lengths Naga's backend needs for runtime-sized arrays. A shader with
-/// no such array never mentions it.
-pub(super) const SIZES_BUFFER_SLOT: u32 = 30;
 
 /// The resource declarations, ordered, with the Metal slot each one takes.
 pub(super) struct BindingPlan {
@@ -88,8 +80,13 @@ pub(super) fn plan_bindings(module: &ShaderModule) -> BindingPlan {
         .collect();
     uav_buffers.sort_by_key(|(register, space, _)| (*space, *register));
     for (index, (register, space, _)) in uav_buffers.iter().enumerate() {
-        map.uav_buffers.push(BindingEntry {
-            register: *register,
+        let entries = if register & SRV_BUFFER == 0 {
+            &mut map.uav_buffers
+        } else {
+            &mut map.srv_buffers
+        };
+        entries.push(BindingEntry {
+            register: register & !SRV_BUFFER,
             space: *space,
             metal_index: CBV_BUFFER_BASE
                 .saturating_add(cbv_slots)

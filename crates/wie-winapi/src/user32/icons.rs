@@ -11,23 +11,24 @@ use anyhow::Result;
 use wie_pe::resources::{IconData, RgbaImage, decode_icon};
 
 use super::{BLANK_CURSOR_HANDLE, FAKE_CURSOR_HANDLE, FAKE_ICON_HANDLE};
-use crate::guest_memory::{read_u32, read_u64};
+use crate::gdi32::{canvas::Image, new_bitmap};
+use crate::guest_memory::{read_u32, read_u64, write_u32, write_u64};
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
-/// The first handle this module gives out.
-const ICON_HANDLE_BASE: u64 = 0x0000_0000_6601_0000;
+/// The first handle this module gives out, past the system color brushes.
+const ICON_HANDLE_BASE: u64 = 0x0000_0000_6602_0000;
 
 /// `RT_CURSOR`, `RT_ICON`, `RT_GROUP_CURSOR`, `RT_GROUP_ICON`.
 const RT_CURSOR: u16 = 1;
-const RT_ICON: u16 = 3;
+pub(super) const RT_ICON: u16 = 3;
 const RT_GROUP_CURSOR: u16 = 12;
-const RT_GROUP_ICON: u16 = 14;
+pub(super) const RT_GROUP_ICON: u16 = 14;
 
 /// The size of an icon or cursor at 96 DPI when the caller names none.
 pub(super) const DEFAULT_SIDE: i32 = 32;
 /// No icon is larger than this on a side.
-const MAX_SIDE: i32 = 1024;
+pub(super) const MAX_SIDE: i32 = 1024;
 
 /// One icon or cursor.
 #[derive(Clone, PartialEq, Eq)]
@@ -79,7 +80,7 @@ impl IconStore {
 }
 
 /// The pictures of a `GRPICONDIR` or `GRPCURSORDIR`: side, colour depth and id.
-fn group_entries(group: &[u8]) -> Vec<(u32, u16, u16)> {
+pub(super) fn group_entries(group: &[u8]) -> Vec<(u32, u16, u16)> {
     let word = |entry: &[u8], at: usize| {
         entry
             .get(at..at + 2)
@@ -107,7 +108,7 @@ fn group_entries(group: &[u8]) -> Vec<(u32, u16, u16)> {
 
 /// The id of the smallest picture that is at least `side` wide, or else of the
 /// largest one; the deepest colours win a tie.
-fn best_entry(entries: &[(u32, u16, u16)], side: u32) -> Option<u16> {
+pub(super) fn best_entry(entries: &[(u32, u16, u16)], side: u32) -> Option<u16> {
     let key = |&&(width, depth, _): &&(u32, u16, u16)| {
         let missing = side.saturating_sub(width);
         (missing, width, std::cmp::Reverse(depth))
@@ -224,6 +225,35 @@ pub(crate) fn load(
     Ok(Some(handle))
 }
 
+/// A copy of an icon whose three classic grays are those of a dialog, which is
+/// how old toolbar pictures blend in.
+///
+/// shortcut: Windows leaves pictures of more than 256 colors alone; keep the
+/// depth in [`Icon`] when one of those comes out wrong.
+pub(super) fn with_system_grays(ctx: &mut HandlerContext<'_>, handle: u64) -> Option<u64> {
+    const COLOR_3DFACE: u32 = 15;
+    let icon = ctx.state.window_state().icons.get(handle)?;
+    let mut image = icon.pixels()?;
+    let grays = [
+        ([0x80; 3], super::COLOR_BTNSHADOW),
+        ([0xc0; 3], COLOR_3DFACE),
+        ([0xdf; 3], super::COLOR_3DLIGHT),
+    ];
+    for [red, green, blue, _] in image.pixels.as_chunks_mut::<4>().0 {
+        let found = grays
+            .iter()
+            .find(|(gray, _)| *gray == [*red, *green, *blue]);
+        if let Some((_, color)) = found {
+            [*blue, *green, *red, _] = super::sys_color(*color).to_le_bytes();
+        }
+    }
+    let icon = Icon {
+        image: IconData::Rgba(image),
+        ..*icon
+    };
+    Some(ctx.state.window_state().icons.add(Arc::new(icon)))
+}
+
 /// Keep a picture the program made and answer its handle.
 fn made(ctx: &mut HandlerContext<'_>, image: RgbaImage, hotspot: (u32, u32)) -> u64 {
     let icon = Icon {
@@ -283,48 +313,126 @@ pub fn handle_create_icon_from_resource(
     ctx.finish(handle)
 }
 
-/// The pixels of a 32-bit DIB section, top row first, as RGBA.
-fn dib_pixels(ctx: &mut HandlerContext<'_>, bitmap: u64) -> Result<Option<RgbaImage>> {
-    let handle = crate::handles::Hbitmap::from(bitmap);
-    let Some(dib) = ctx.state.gdi_state().find_dib(handle).cloned() else {
+/// The rows of a bitmap no larger than an icon, top row first.
+fn bitmap_rows(ctx: &mut HandlerContext<'_>, bitmap: u64) -> Result<Option<Vec<Vec<u32>>>> {
+    let sides = 1..=MAX_SIDE;
+    let image = Image::of_bitmap(ctx.state, bitmap);
+    let Some(image) =
+        image.filter(|image| sides.contains(&image.width) && sides.contains(&image.height))
+    else {
         return Ok(None);
     };
-    let sides = 1..=MAX_SIDE;
-    let height = i32::try_from(dib.height.unsigned_abs()).unwrap_or(0);
-    if dib.bit_count != 32 || !sides.contains(&dib.width) || !sides.contains(&height) {
+    let rows = (0..image.height).map(|y| image.row(ctx.engine, y));
+    rows.collect::<Result<_>>().map(Some)
+}
+
+/// The picture of an `ICONINFO`: its color bitmap with either its own alpha or
+/// the mask's, or for a monochrome icon the two halves of the mask.
+fn bitmaps_to_image(
+    ctx: &mut HandlerContext<'_>,
+    mask: u64,
+    color: u64,
+) -> Result<Option<RgbaImage>> {
+    let Some(mut mask) = bitmap_rows(ctx, mask)? else {
         return Ok(None);
-    }
-    let row = usize::try_from(dib.width)? * 4;
-    let stride = u64::from(dib.stride.unsigned_abs());
-    let mut pixels = Vec::with_capacity(row * usize::try_from(height)?);
-    for y in 0..height {
-        let line = if dib.height < 0 { y } else { height - 1 - y };
-        let at = dib.bits_va + u64::from(line.unsigned_abs()) * stride;
-        pixels.extend(read_bytes(ctx.engine, at, row)?);
-    }
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
+    };
+    let color = if color == 0 {
+        mask.split_off(mask.len() / 2)
+    } else if let Some(color) = bitmap_rows(ctx, color)? {
+        color
+    } else {
+        return Ok(None);
+    };
+    let has_alpha = color.iter().flatten().any(|pixel| pixel >> 24 != 0);
+    let width = color.first().map_or(0, Vec::len);
+    let clear = |x: usize, y: usize| {
+        let bit = mask.get(y).and_then(|row| row.get(x));
+        bit.is_some_and(|bit| bit & 0x00ff_ffff != 0)
+    };
+    let mut pixels = Vec::with_capacity(width * color.len() * 4);
+    for (y, row) in color.iter().enumerate() {
+        for (x, pixel) in row.iter().enumerate() {
+            let [alpha, red, green, blue] = pixel.to_be_bytes();
+            let alpha = match (has_alpha, clear(x, y)) {
+                (true, _) => alpha,
+                (false, true) => 0,
+                (false, false) => 0xff,
+            };
+            pixels.extend([red, green, blue, alpha]);
+        }
     }
     Ok(Some(RgbaImage {
-        width: dib.width.unsigned_abs(),
-        height: height.unsigned_abs(),
+        width: u32::try_from(width)?,
+        height: u32::try_from(color.len())?,
         pixels,
     }))
 }
 
-/// Handles `USER32.dll!CreateIconIndirect`.
+/// `ICONINFO`: fIcon, xHotspot, yHotspot, hbmMask, hbmColor.
+const HOTSPOT_X: u64 = 4;
+const HOTSPOT_Y: u64 = 8;
+const MASK: u64 = 16;
+const COLOR: u64 = 24;
+
+/// Handles `USER32.dll!GetIconInfo(icon, info)`: the picture as two bitmaps the
+/// caller deletes.
 ///
-/// shortcut: only a 32-bit colour bitmap with alpha is read, which is what
-/// Chromium, Qt and SDL pass; `CreateBitmap` keeps no pixels, so a picture that
-/// needs its mask becomes the placeholder.
+/// shortcut: a cursor answers that it is an icon; keep the kind in [`Icon`] when
+/// a program asks to tell them apart.
+pub fn handle_get_icon_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let info = ctx.engine.read_rdx()?;
+    let icon = ctx.state.window_state().icons.get(handle);
+    let Some((icon, image)) = icon
+        .and_then(|icon| {
+            Some((
+                super::icon_draw::resized(&icon.pixels()?, icon.side, icon.side),
+                icon,
+            ))
+        })
+        .map(|(image, icon)| (icon, image))
+        .filter(|_| info != 0)
+    else {
+        return ctx.finish(0);
+    };
+    let side = i32::try_from(icon.side)?;
+    let color = crate::gdi32::bitmap_of(ctx, (side, side), None)?;
+    let mask = new_bitmap(ctx.engine, ctx.state, (side, -side), 1, true).unwrap_or(0);
+    let (Some(color_image), Some(mask_image)) = (
+        Image::of_bitmap(ctx.state, color),
+        Image::of_bitmap(ctx.state, mask),
+    ) else {
+        return ctx.finish(0);
+    };
+    let row_bytes = usize::try_from(icon.side)? * 4;
+    for (y, row) in (0..).zip(image.pixels.chunks(row_bytes.max(1))) {
+        let pixels = row.as_chunks::<4>().0.iter();
+        let colors: Vec<u32> = pixels
+            .map(|&[red, green, blue, alpha]| u32::from_be_bytes([alpha, red, green, blue]))
+            // Programs add these colors to what is behind the clear pixels.
+            .map(|color| if color >> 24 == 0 { 0 } else { color })
+            .collect();
+        let clear = |color: &u32| if color >> 24 == 0 { 0x00ff_ffff } else { 0 };
+        let bits: Vec<u32> = colors.iter().map(clear).collect();
+        color_image.put_row(ctx.engine, (0, y), &colors)?;
+        mask_image.put_row(ctx.engine, (0, y), &bits)?;
+    }
+    write_u32(ctx.engine, info, 1)?;
+    write_u32(ctx.engine, info.saturating_add(HOTSPOT_X), icon.hotspot.0)?;
+    write_u32(ctx.engine, info.saturating_add(HOTSPOT_Y), icon.hotspot.1)?;
+    write_u64(ctx.engine, info.saturating_add(MASK), mask)?;
+    write_u64(ctx.engine, info.saturating_add(COLOR), color)?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!CreateIconIndirect`.
 pub fn handle_create_icon_indirect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    /// `ICONINFO`: fIcon, xHotspot, yHotspot, hbmMask, hbmColor.
-    const HOTSPOT_X: u64 = 4;
-    const HOTSPOT_Y: u64 = 8;
-    const MASK: u64 = 16;
-    const COLOR: u64 = 24;
     let info = ctx.engine.read_rcx()?;
-    if info == 0 || read_u64(ctx.engine, info.saturating_add(MASK))? == 0 {
+    if info == 0 {
+        return ctx.finish(0);
+    }
+    let mask = read_u64(ctx.engine, info.saturating_add(MASK))?;
+    if mask == 0 {
         return ctx.finish(0);
     }
     let is_icon = read_u32(ctx.engine, info)? != 0;
@@ -333,7 +441,7 @@ pub fn handle_create_icon_indirect(ctx: &mut HandlerContext<'_>) -> Result<WinAp
         read_u32(ctx.engine, info.saturating_add(HOTSPOT_Y))?,
     );
     let color = read_u64(ctx.engine, info.saturating_add(COLOR))?;
-    let image = dib_pixels(ctx, color)?;
+    let image = bitmaps_to_image(ctx, mask, color)?;
     let visible = |image: &RgbaImage| image.pixels.iter().skip(3).step_by(4).any(|&a| a != 0);
     let handle = match image {
         Some(image) if visible(&image) => made(ctx, image, hotspot),
@@ -397,12 +505,92 @@ pub fn handle_create_cursor(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     ctx.finish(handle)
 }
 
+/// Handles `USER32.dll!CreateIcon(instance, width, height, planes, depth, and,
+/// xor)`.
+pub fn handle_create_icon(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let low = |value: u64| u32::try_from(value & 0xffff_ffff).unwrap_or(0);
+    let engine = &mut *ctx.engine;
+    let (width, height) = (low(engine.read_rdx()?), low(engine.read_r8()?));
+    // Two `BYTE`s; the rest of their slots is not the caller's.
+    let depth = (engine.read_r9()? & 0xff) * (arg(engine, 4)? & 0xff);
+    let and_va = arg(engine, 5)?;
+    let xor_va = arg(engine, 6)?;
+    if width == 0 || height == 0 || width > 256 || height > 256 || and_va == 0 || xor_va == 0 {
+        return ctx.finish(0);
+    }
+    // Rows of whole words.
+    let stride = |depth: u32| (width * depth).div_ceil(16) * 2;
+    let mut plane = |va: u64, depth: u32| -> Result<Vec<u8>> {
+        read_bytes(engine, va, usize::try_from(stride(depth) * height)?)
+    };
+    let and = plane(and_va, 1)?;
+    let image = match depth {
+        1 => planes_to_image(width, height, &and, &plane(xor_va, 1)?),
+        24 => colour_image(width, height, &and, &plane(xor_va, 24)?, 3),
+        32 => colour_image(width, height, &and, &plane(xor_va, 32)?, 4),
+        // Colours of the display's palette, which no display has any more.
+        _ => return ctx.finish(FAKE_ICON_HANDLE),
+    };
+    let handle = made(ctx, image, (0, 0));
+    ctx.finish(handle)
+}
+
+/// An icon from its mask and BGR or BGRA pixels, of `size` bytes each. The mask
+/// decides what shows when no pixel has an alpha.
+fn colour_image(width: u32, height: u32, and: &[u8], colours: &[u8], size: usize) -> RgbaImage {
+    let has_alpha = size == 4 && colours.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0);
+    let row = usize::try_from(width).unwrap_or(0) * size;
+    // Opaque where the mask is not set.
+    let mut image = planes_to_image(width, height, and, &[]);
+    let colours = colours.chunks_exact(row.next_multiple_of(2));
+    let colours = colours.flat_map(|line| line.get(..row).unwrap_or_default().chunks_exact(size));
+    for (pixel, colour) in image.pixels.as_chunks_mut::<4>().0.iter_mut().zip(colours) {
+        if let [blue, green, red, alpha @ ..] = colour {
+            let shown = match alpha {
+                [alpha] if has_alpha => *alpha,
+                _ => pixel[3],
+            };
+            *pixel = [*red, *green, *blue, shown];
+        }
+    }
+    image
+}
+
 /// Handles `USER32.dll!CopyIcon` and `CopyCursor`: a handle of its own, since
 /// the program destroys both.
 pub fn handle_copy_icon(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
     let store = &mut ctx.state.window_state().icons;
     let copy = store.get(handle).map_or(handle, |icon| store.add(icon));
+    ctx.finish(copy)
+}
+
+/// Handles `USER32.dll!CopyImage(HANDLE, UINT type, int cx, int cy, UINT)`; a
+/// size of zero is the image's own.
+pub fn handle_copy_image(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const IMAGE_BITMAP: u32 = 0;
+    let handle = ctx.engine.read_rcx()?;
+    let kind = crate::kernel32::low_u32(ctx.engine.read_rdx()?, "CopyImage type")?;
+    let width = super::low_i32(ctx.engine.read_r8()?, "CopyImage cx")?;
+    let height = super::low_i32(ctx.engine.read_r9()?, "CopyImage cy")?;
+    if kind == IMAGE_BITMAP {
+        let Some(image) = crate::gdi32::canvas::Image::of_bitmap(ctx.state, handle) else {
+            return ctx.finish(0);
+        };
+        let or = |wanted: i32, own: i32| if wanted == 0 { own } else { wanted };
+        let size = (or(width, image.width), or(height, image.height));
+        let copy = crate::gdi32::bitmap_of(ctx, size, Some(image))?;
+        return ctx.finish(copy);
+    }
+    let icons = &mut ctx.state.window_state().icons;
+    let copy = icons.get(handle).map_or(0, |icon| {
+        let side = width.unsigned_abs();
+        icons.add(Arc::new(Icon {
+            image: icon.image.clone(),
+            side: if side == 0 { icon.side } else { side },
+            hotspot: icon.hotspot,
+        }))
+    });
     ctx.finish(copy)
 }
 
@@ -417,6 +605,22 @@ pub fn handle_destroy_icon(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandler
 #[expect(clippy::expect_used, reason = "a failed step is a failed test")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_colour_icon_shows_its_alpha_or_else_its_mask() {
+        // Two pixels: the mask hides the second.
+        let mask = [0b0100_0000, 0];
+        let shown = |colours: &[u8], size| colour_image(2, 1, &mask, colours, size).pixels;
+        assert_eq!(
+            shown(&[1, 2, 3, 0, 4, 5, 6, 128], 4),
+            [3, 2, 1, 0, 6, 5, 4, 128]
+        );
+        assert_eq!(
+            shown(&[1, 2, 3, 0, 4, 5, 6, 0], 4),
+            [3, 2, 1, 255, 6, 5, 4, 0]
+        );
+        assert_eq!(shown(&[1, 2, 3, 4, 5, 6], 3), [3, 2, 1, 255, 6, 5, 4, 0]);
+    }
 
     #[test]
     fn the_smallest_picture_that_is_large_enough_wins() {

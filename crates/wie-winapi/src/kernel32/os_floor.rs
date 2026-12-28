@@ -74,6 +74,7 @@ const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_SHARING_VIOLATION: u32 = 32;
+const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_DIR_NOT_EMPTY: u32 = 145;
 const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -112,11 +113,9 @@ const OVERLAPPED_EVENT: u64 = 0x18;
 const FIRST_OS_FLOOR_HANDLE: u64 = 0x5700_0001;
 
 // Named-pipe request bits (winbase.h).
-const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001;
 /// `FILE_FLAG_OVERLAPPED`, in `CreateNamedPipe`'s open mode and `CreateFile`'s
 /// flags alike.
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-const PIPE_ACCESS_OUTBOUND: u32 = 0x0000_0002;
 const PIPE_TYPE_MESSAGE: u32 = 0x0000_0004;
 const PIPE_READMODE_MESSAGE: u32 = 0x0000_0002;
 const PIPE_NOWAIT: u32 = 0x0000_0001;
@@ -132,7 +131,7 @@ const MAX_PIPE_BUFFER: usize = 1 << 20;
 /// A real threadpool sizes itself from the machine; WIE caps it so a guest that
 /// posts a thousand work items gets a bounded number of guest threads instead of
 /// a thousand. Four covers the producer/consumer shapes that appear in practice
-/// and leaves room under `DEFAULT_MT_MAX_THREADS`.
+/// and leaves room under `MAX_WORKER_THREADS`.
 const TP_MAX_CONCURRENT_CALLBACKS: u32 = 4;
 /// The same for work queued with [`WT_EXECUTELONGFUNCTION`], which blocks for as
 /// long as it likes: counted with the rest, four pipe readers of a Node guest
@@ -795,7 +794,16 @@ struct TpWait {
     /// Distinguishes `RegisterWaitForSingleObject`'s two-argument ABI from
     /// `PTP_WAIT_CALLBACK`'s four-argument one.
     register_wait: bool,
+    /// `WT_EXECUTEINWAITTHREAD`: the thread that waits runs the callback itself,
+    /// so it does not look at `target` again until the callback returned.
+    in_wait_thread: bool,
     running: u32,
+}
+
+impl TpWait {
+    fn is_waiting(&self) -> bool {
+        self.armed && self.target != 0 && !(self.in_wait_thread && self.running > 0)
+    }
 }
 
 /// A callback with no object behind it (`TpSimpleTryPost`,
@@ -943,11 +951,13 @@ impl TpRuntime {
             TpKind::Work => {
                 if let Some(work) = self.works.get_mut(&dispatch.object) {
                     work.queued = work.queued.saturating_add(1);
+                    work.running = work.running.saturating_sub(1);
                 }
             }
             TpKind::Simple => {
                 if let Some(simple) = self.simples.get_mut(&dispatch.object) {
                     simple.queued = simple.queued.saturating_add(1);
+                    simple.running = simple.running.saturating_sub(1);
                 }
             }
             // A timer re-arms for "now": the callback the guest asked for runs on
@@ -955,11 +965,13 @@ impl TpRuntime {
             TpKind::Timer => {
                 if let Some(timer) = self.timers.get_mut(&dispatch.object) {
                     timer.due = Some(Instant::now());
+                    timer.running = timer.running.saturating_sub(1);
                 }
             }
             TpKind::Wait | TpKind::RegisterWait => {
                 if let Some(wait) = self.waits.get_mut(&dispatch.object) {
                     wait.armed = true;
+                    wait.running = wait.running.saturating_sub(1);
                 }
             }
         }
@@ -1031,7 +1043,7 @@ impl TpRuntime {
         let waits = self
             .waits
             .values()
-            .filter(|wait| wait.armed && wait.target != 0)
+            .filter(|wait| wait.is_waiting())
             .filter_map(|wait| wait.deadline);
         timers.chain(waits).min()
     }
@@ -1041,7 +1053,7 @@ impl TpRuntime {
     fn wait_targets(&self) -> Vec<u64> {
         self.waits
             .values()
-            .filter(|wait| wait.armed && wait.target != 0)
+            .filter(|wait| wait.is_waiting())
             .map(|wait| wait.target)
             .collect()
     }
@@ -1054,7 +1066,7 @@ impl TpRuntime {
     fn waits_armed_on(&self, target: u64) -> bool {
         self.waits
             .values()
-            .any(|wait| wait.armed && wait.target == target)
+            .any(|wait| wait.is_waiting() && wait.target == target)
     }
 
     /// Callbacks that are due now, up to the concurrency cap.
@@ -1159,7 +1171,7 @@ impl TpRuntime {
             if budget == 0 {
                 break;
             }
-            if !wait.armed || wait.target == 0 {
+            if !wait.is_waiting() {
                 continue;
             }
             let fired = if signaled.contains(&wait.target) {
@@ -1750,14 +1762,16 @@ pub(crate) fn packet_ntstatus(status: u32) -> u64 {
         ERROR_SHARING_VIOLATION => 0xC000_0043, // STATUS_SHARING_VIOLATION
         ERROR_INVALID_PARAMETER => 0xC000_000D, // STATUS_INVALID_PARAMETER
         ERROR_DIR_NOT_EMPTY => 0xC000_0101, // STATUS_DIRECTORY_NOT_EMPTY
-        ERROR_ALREADY_EXISTS => 0xC000_0035, // STATUS_OBJECT_NAME_COLLISION
-        10051 => 0xC000_023C,             // WSAENETUNREACH: STATUS_NETWORK_UNREACHABLE
-        10053 => 0xC000_0241,             // WSAECONNABORTED: STATUS_CONNECTION_ABORTED
-        10054 => 0xC000_020D,             // WSAECONNRESET: STATUS_CONNECTION_RESET
-        10060 => 0xC000_00B5,             // WSAETIMEDOUT: STATUS_IO_TIMEOUT
-        10061 => 0xC000_0236,             // WSAECONNREFUSED: STATUS_CONNECTION_REFUSED
-        10065 => 0xC000_023D,             // WSAEHOSTUNREACH: STATUS_HOST_UNREACHABLE
-        _ => 0xC000_0001,                 // STATUS_UNSUCCESSFUL
+        // STATUS_OBJECT_NAME_COLLISION
+        ERROR_ALREADY_EXISTS | ERROR_FILE_EXISTS => 0xC000_0035,
+        ERROR_PIPE_BUSY => 0xC000_00AC, // STATUS_PIPE_NOT_AVAILABLE
+        10051 => 0xC000_023C,           // WSAENETUNREACH: STATUS_NETWORK_UNREACHABLE
+        10053 => 0xC000_0241,           // WSAECONNABORTED: STATUS_CONNECTION_ABORTED
+        10054 => 0xC000_020D,           // WSAECONNRESET: STATUS_CONNECTION_RESET
+        10060 => 0xC000_00B5,           // WSAETIMEDOUT: STATUS_IO_TIMEOUT
+        10061 => 0xC000_0236,           // WSAECONNREFUSED: STATUS_CONNECTION_REFUSED
+        10065 => 0xC000_023D,           // WSAEHOSTUNREACH: STATUS_HOST_UNREACHABLE
+        _ => 0xC000_0001,               // STATUS_UNSUCCESSFUL
     }
 }
 
@@ -2544,34 +2558,66 @@ pub(crate) fn handle_create_named_pipe_a(
     create_named_pipe(ctx, &name)
 }
 
-fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<WinApiHandlerResult> {
-    let open_mode = low_u32(ctx.engine.read_rdx()?, "CreateNamedPipe open mode")?;
-    let pipe_mode = low_u32(ctx.engine.read_r8()?, "CreateNamedPipe pipe mode")?;
-    let max_instances_raw = low_u32(ctx.engine.read_r9()?, "CreateNamedPipe max instances")?;
-    let out_buffer = arg(&mut *ctx.engine, 4).unwrap_or(0);
-    let in_buffer = arg(&mut *ctx.engine, 5).unwrap_or(0);
-    let security_attributes = arg(&mut *ctx.engine, 7).unwrap_or(0);
-    let inherit = security_attributes_inherit(&mut *ctx.engine, security_attributes);
+/// What a new pipe instance is asked to be.
+pub(crate) struct NewPipe {
+    pub(crate) byte_mode: bool,
+    pub(crate) read_mode_byte: bool,
+    pub(crate) nowait: bool,
+    pub(crate) overlapped: bool,
+    pub(crate) inherit: bool,
+    pub(crate) max_instances: u32,
+    /// The requested buffer sizes, out of and into the server; 0 is the default.
+    pub(crate) buffers: (u64, u64),
+}
 
-    let Some(name) = normalize_pipe_name(raw_name) else {
-        ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
-        return ctx.finish(INVALID_HANDLE_VALUE);
-    };
-    let name_disp = name.clone();
+fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<WinApiHandlerResult> {
     // PIPE_ACCESS_* asks for a direction. WIE models every instance as duplex:
     // the guest-visible difference is which calls fail, and a half-duplex pipe
     // still rejects the unrequested direction by having no peer for it.
-    let _direction = open_mode & (PIPE_ACCESS_INBOUND | PIPE_ACCESS_OUTBOUND);
-    let byte_mode = (pipe_mode & PIPE_TYPE_MESSAGE) == 0;
-    let nowait = (pipe_mode & PIPE_NOWAIT) != 0;
-    let read_mode_byte = (pipe_mode & PIPE_READMODE_MESSAGE) == 0;
-    let max_instances = if max_instances_raw == 0 {
+    let open_mode = low_u32(ctx.engine.read_rdx()?, "CreateNamedPipe open mode")?;
+    let pipe_mode = low_u32(ctx.engine.read_r8()?, "CreateNamedPipe pipe mode")?;
+    let max_instances = low_u32(ctx.engine.read_r9()?, "CreateNamedPipe max instances")?;
+    let out_buffer = arg(&mut *ctx.engine, 4).unwrap_or(0);
+    let in_buffer = arg(&mut *ctx.engine, 5).unwrap_or(0);
+    let security_attributes = arg(&mut *ctx.engine, 7).unwrap_or(0);
+    let pipe = NewPipe {
+        byte_mode: (pipe_mode & PIPE_TYPE_MESSAGE) == 0,
+        read_mode_byte: (pipe_mode & PIPE_READMODE_MESSAGE) == 0,
+        nowait: (pipe_mode & PIPE_NOWAIT) != 0,
+        overlapped: open_mode & FILE_FLAG_OVERLAPPED != 0,
+        inherit: security_attributes_inherit(&mut *ctx.engine, security_attributes),
+        max_instances,
+        buffers: (out_buffer, in_buffer),
+    };
+    let made = make_named_pipe(ctx.state, raw_name, &pipe);
+    ctx.state.process.last_error = made.err().unwrap_or(0);
+    ctx.finish(made.unwrap_or(INVALID_HANDLE_VALUE))
+}
+
+/// Make an instance of the pipe `raw_name` and the handle of its server end, or
+/// answer why not.
+pub(crate) fn make_named_pipe(
+    state: &mut WinApiState,
+    raw_name: &str,
+    new: &NewPipe,
+) -> std::result::Result<u64, u32> {
+    let &NewPipe {
+        byte_mode,
+        read_mode_byte,
+        nowait,
+        overlapped,
+        inherit,
+        max_instances,
+        buffers: (out_buffer, in_buffer),
+    } = new;
+    let name = normalize_pipe_name(raw_name).ok_or(ERROR_INVALID_PARAMETER)?;
+    let name_disp = name.clone();
+    let max_instances = if max_instances == 0 {
         PIPE_UNLIMITED_INSTANCES
     } else {
-        max_instances_raw.min(PIPE_UNLIMITED_INSTANCES)
+        max_instances.min(PIPE_UNLIMITED_INSTANCES)
     };
 
-    let state = &mut *ctx.state;
     let capacity = |requested: u64| -> usize {
         let requested = usize::try_from(requested).unwrap_or(0);
         if requested == 0 {
@@ -2598,12 +2644,10 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
                     })
             {
                 if first.byte_mode != byte_mode {
-                    state.process.last_error = ERROR_ACCESS_DENIED;
-                    return ctx.finish(INVALID_HANDLE_VALUE);
+                    return Err(ERROR_ACCESS_DENIED);
                 }
                 if u32::try_from(instances.len()).unwrap_or(u32::MAX) >= first.max_instances {
-                    state.process.last_error = ERROR_PIPE_BUSY;
-                    return ctx.finish(INVALID_HANDLE_VALUE);
+                    return Err(ERROR_PIPE_BUSY);
                 }
             }
         }
@@ -2641,7 +2685,7 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
             end: PipeEnd::Server,
             nowait,
             read_mode_byte,
-            overlapped: open_mode & FILE_FLAG_OVERLAPPED != 0,
+            overlapped,
         }));
     if inherit {
         state.kernel.sync.set_inheritable(handle, true);
@@ -2653,8 +2697,7 @@ fn create_named_pipe(ctx: &mut HandlerContext<'_>, raw_name: &str) -> Result<Win
         inherit,
         "named pipe created"
     );
-    state.process.last_error = 0;
-    ctx.finish(handle)
+    Ok(handle)
 }
 
 pub(crate) fn handle_connect_named_pipe(
@@ -3140,12 +3183,9 @@ fn peer_write_failure(end: PipeEnd, pipe: &PipeInstance) -> Option<u32> {
 pub(crate) fn handle_create_pipe_client(
     ctx: &mut HandlerContext<'_>,
     raw_name: &str,
+    inherit: bool,
+    flags: u32,
 ) -> Result<WinApiHandlerResult> {
-    // Argument 4 is `lpSecurityAttributes`: Chromium marks the client end it
-    // hands the child inheritable here, before `CreateProcessW` ever runs.
-    let security_attributes = arg(&mut *ctx.engine, 3).unwrap_or(0);
-    let inherit = security_attributes_inherit(&mut *ctx.engine, security_attributes);
-    let flags = low_u32(arg(&mut *ctx.engine, 5).unwrap_or(0), "CreateFile flags").unwrap_or(0);
     match open_pipe_client(ctx.state, raw_name, flags & FILE_FLAG_OVERLAPPED != 0) {
         Some(handle) => {
             tracing::debug!(name = %raw_name, handle, "pipe client opened");
@@ -3169,9 +3209,14 @@ pub(crate) fn handle_create_pipe_client(
     }
 }
 
+/// The name of the pipe `handle` is an end of.
+pub(crate) fn pipe_name(state: &WinApiState, handle: u64) -> Option<String> {
+    with_pipe(state, handle, |_end, pipe| pipe.name.clone())
+}
+
 /// Attach a client end to a free instance of `raw_name`, or fail with the
 /// documented last-error (`ERROR_FILE_NOT_FOUND` / `ERROR_PIPE_BUSY`).
-fn open_pipe_client(
+pub(crate) fn open_pipe_client(
     state: &mut crate::WinApiState,
     raw_name: &str,
     overlapped: bool,
@@ -3808,7 +3853,8 @@ fn transact(
     // Phase 1 — write the request, exactly once per call.
     let already_written = pending.is_some_and(|p| p.written && p.handle == handle);
     if !already_written {
-        let length = usize::try_from(in_size).unwrap_or(0);
+        // A `DWORD`: the upper half of its register or slot is the caller's junk.
+        let length = usize::try_from(in_size & 0xFFFF_FFFF).unwrap_or(0);
         let mut data = vec![0_u8; length];
         if length > 0 && in_buffer != 0 {
             ctx.engine.mem_read(in_buffer, &mut data)?;
@@ -3850,7 +3896,7 @@ fn transact(
     }
 
     // Phase 2 — read one reply message.
-    let requested = usize::try_from(out_size).unwrap_or(0);
+    let requested = usize::try_from(out_size & 0xFFFF_FFFF).unwrap_or(0);
     if requested == 0 || out_buffer == 0 {
         ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
         return ctx.finish(0);
@@ -4282,11 +4328,15 @@ pub(crate) fn handle_tp_set_timer(ctx: &mut HandlerContext<'_>) -> Result<WinApi
         // A NULL due time stops the timer.
         None
     } else {
-        // Relative, in 100 ns units. A negative value is an absolute FILETIME,
-        // which WIE fires immediately (every documented caller uses relative).
+        // In 100 ns units: negative is relative to now, positive an absolute
+        // FILETIME, and zero is "at once".
         let raw = read_u64(&mut *ctx.engine, due_va)?;
         let signed = i64::from_le_bytes(raw.to_le_bytes());
-        let hundred_ns = u64::try_from(signed).unwrap_or(0);
+        let hundred_ns = if signed < 0 {
+            signed.unsigned_abs()
+        } else {
+            raw.saturating_sub(crate::port::system_time_filetime())
+        };
         let now = Instant::now();
         Some(
             now.checked_add(Duration::from_nanos(hundred_ns.saturating_mul(100)))
@@ -4609,6 +4659,7 @@ pub(crate) fn handle_register_wait_for_single_object(
     }
     // WT_EXECUTEONLYONCE: fire once; otherwise re-arm after every signal.
     let once = (flags & 0x0000_0008) != 0;
+    let in_wait_thread = (flags & 0x0000_0004) != 0;
     let runtime = Arc::clone(ctx.state.os_floor().threadpool());
     let handle = {
         let mut tp = tp_lock(&runtime);
@@ -4624,6 +4675,7 @@ pub(crate) fn handle_register_wait_for_single_object(
                 rearm: !once,
                 timeout_ms,
                 register_wait: true,
+                in_wait_thread,
                 running: 0,
             },
         );
@@ -5061,7 +5113,8 @@ mod tests {
         fn open_client_named(&mut self, name: &str, security_attributes: u64) -> u64 {
             self.write_wide(NAME_SCRATCH, name);
             self.set_regs(NAME_SCRATCH, 0, 0, security_attributes);
-            self.call_ok(|ctx| handle_create_pipe_client(ctx, name))
+            let inherit = security_attributes_inherit(&mut self.engine, security_attributes);
+            self.call_ok(|ctx| handle_create_pipe_client(ctx, name, inherit, 0))
         }
 
         fn pipe_write(&mut self, handle: u64, data: &[u8]) -> u64 {
@@ -5722,14 +5775,18 @@ mod tests {
         let timer = read_u64(&mut h.engine, out_va).expect("timer handle");
 
         let due_va = 0xC030;
-        // One second in the future, in 100 ns units.
-        h.write_bytes(due_va, &10_000_000_u64.to_le_bytes());
-        h.set_regs(timer, due_va, 0, 0);
-        let _ = h.call_ok(handle_tp_set_timer);
+        // A minute in the future, in 100 ns units: from now, then as a FILETIME.
+        const MINUTE: i64 = 600_000_000;
+        let now = i64::try_from(crate::port::system_time_filetime()).expect("a FILETIME");
+        for due in [-MINUTE, now + MINUTE] {
+            h.write_bytes(due_va, &due.to_le_bytes());
+            h.set_regs(timer, due_va, 0, 0);
+            let _ = h.call_ok(handle_tp_set_timer);
 
-        h.set_regs(timer, 0, 0, 0);
-        assert_eq!(h.call_ok(handle_tp_is_timer_set), 1);
-        assert!(h.state.kernel.sync.pending_spawns.is_empty(), "not due yet");
+            h.set_regs(timer, 0, 0, 0);
+            assert_eq!(h.call_ok(handle_tp_is_timer_set), 1);
+            assert!(h.state.kernel.sync.pending_spawns.is_empty(), "not due yet");
+        }
 
         // A null due time stops it.
         h.set_regs(timer, 0, 0, 0);
@@ -5845,6 +5902,24 @@ mod tests {
         h.set_regs(out_va, queue, CALLBACK, PARAMETER);
         assert_eq!(h.call_ok(timer_queue::handle_create_timer_queue_timer), 0);
         assert_eq!(h.state.process.last_error, ERROR_INVALID_HANDLE);
+    }
+
+    #[test]
+    fn a_wait_thread_callback_never_overlaps_itself() {
+        const WT_EXECUTEINWAITTHREAD: u64 = 4;
+        let mut h = Harness::new();
+        // Manual reset: it stays signalled until the callback resets it.
+        let (event, _object) = h.state.kernel.sync.register_event(true, true);
+        h.set_regs(0xC048, event, CALLBACK, PARAMETER);
+        h.stack_args(&[u64::from(crate::INFINITE), WT_EXECUTEINWAITTHREAD]);
+        assert_eq!(h.call_ok(handle_register_wait_for_single_object), 1);
+        poll_threadpool(&mut h.engine, &mut h.state);
+        assert_eq!(h.state.kernel.sync.pending_spawns.len(), 1);
+
+        let tid = h.state.kernel.sync.pending_spawns[0].tid;
+        h.threadpool().complete(tid);
+        poll_threadpool(&mut h.engine, &mut h.state);
+        assert_eq!(h.state.kernel.sync.pending_spawns.len(), 2);
     }
 
     #[test]

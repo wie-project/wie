@@ -707,16 +707,14 @@ fn post_key_edge<S: InputSink>(sink: &S, hwnd: u64, vk: u16, pressed: bool) {
 fn post_type<S: InputSink>(sink: &S, hwnd: u64, text: &str) {
     for c in text.chars() {
         let vk = vk_from_char(c);
+        let mut key = 0;
         if vk != 0 {
             sink.set_key_state(vk, true);
-            sink.post_message(
-                hwnd,
-                input::WM_KEYDOWN,
-                u64::from(vk),
-                input::key_lparam(vk, Side::Left, true),
-            );
+            key = input::key_lparam(vk, Side::Left, true);
+            sink.post_message(hwnd, input::WM_KEYDOWN, u64::from(vk), key);
         }
-        sink.post_message(hwnd, input::WM_CHAR, u64::from(u32::from(c)), 0);
+        // Firefox drops a character that names another key than its press.
+        sink.post_message(hwnd, input::WM_CHAR, u64::from(u32::from(c)), key);
         if vk != 0 {
             sink.set_key_state(vk, false);
             sink.post_message(
@@ -1145,15 +1143,15 @@ type q
         );
     }
 
-    /// `type` names the typed letter's scan code around its WM_CHAR, which
-    /// itself stays 0 — the char carries the text, the key messages the code.
+    /// `type` names the typed letter's scan code in all three messages: a
+    /// `WM_CHAR` carries the `lParam` of its key press.
     #[test]
     fn execute_type_posts_scan_codes_for_the_typed_letter() {
         let sink = RecordingSink::default();
         execute_script(&sink, 0x1234, &[ScriptStep::Type("a".to_owned())]);
         assert_eq!(
             sink.lparams(),
-            vec![0x001E_0001, 0, 0xC01E_0001],
+            vec![0x001E_0001, 0x001E_0001, 0xC01E_0001],
             "keydown, WM_CHAR, keyup"
         );
     }

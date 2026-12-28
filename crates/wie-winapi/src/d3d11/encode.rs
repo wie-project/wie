@@ -29,6 +29,7 @@ use super::state::{
     Bindings, BlendDesc, Command, D3d11State, DrawArgs, MAX_RENDER_TARGETS, ResourceRecord,
     SamplerDesc, StateDesc, ViewKind, ViewRecord,
 };
+use crate::gpu::shader::{ResourceBindingMap, SIZES_BUFFER_SLOT};
 use crate::gpu::{RenderTarget, stats};
 
 /// What a draw's pipeline depends on.
@@ -657,6 +658,34 @@ impl Renderer {
             };
             bound.map_err(|error| format!("bind constant buffer {}: {error}", entry.register))?;
         }
+        // shortcut: a pixel shader's own UAV buffers stay unbound and empty,
+        // bind them when a program writes one from a draw.
+        let mut lengths: Vec<(u32, u32)> = unbound_lengths(&program.bindings);
+        for entry in &program.bindings.srv_buffers {
+            let view = bindings
+                .shader_resources
+                .get(stage)
+                .and_then(|slot| slot.get(usize::try_from(entry.register).unwrap_or(usize::MAX)))
+                .copied()
+                .unwrap_or(0);
+            let (buffer, offset) = self.bound_view(view, state);
+            lengths.push((entry.metal_index, view_length(&buffer, offset)));
+            let bound = if vertex_stage {
+                encoder.set_vertex_buffer(entry.metal_index, &buffer, offset)
+            } else {
+                encoder.set_fragment_buffer(entry.metal_index, &buffer, offset)
+            };
+            bound.map_err(|error| format!("bind buffer view {}: {error}", entry.register))?;
+        }
+        if !lengths.is_empty() {
+            let table = length_table(lengths);
+            let bound = if vertex_stage {
+                encoder.set_vertex_bytes(SIZES_BUFFER_SLOT, &table)
+            } else {
+                encoder.set_fragment_bytes(SIZES_BUFFER_SLOT, &table)
+            };
+            bound.map_err(|error| format!("bind buffer lengths: {error}"))?;
+        }
         // Bind every texture and sampler the shader declares: Metal validates
         // that each declared argument is bound at draw time.
         for entry in &program.bindings.textures {
@@ -696,6 +725,14 @@ impl Renderer {
             bound.map_err(|error| format!("bind sampler {}: {error}", entry.register))?;
         }
         Ok(())
+    }
+
+    /// The buffer and byte offset a buffer view names, or zeros.
+    fn bound_view(&self, view: u64, state: &D3d11State) -> (Arc<Buffer>, u64) {
+        let record = state.view(view);
+        let buffer = self.bound_buffer(record.map_or(0, |record| record.resource));
+        let offset = record.map_or(0, |record| element_offset(record, state));
+        (buffer, offset)
     }
 
     /// The buffer and byte offset of constant buffer `register`, or zeros.
@@ -745,16 +782,31 @@ impl Renderer {
         // atomically has one more slot per atomic view of the same buffer.
         let plain = program.bindings.uav_buffers.iter();
         let atomic = program.bindings.uav_atomics.iter();
-        for (register, metal_index) in plain
-            .map(|entry| (entry.register, entry.metal_index))
-            .chain(atomic.map(|entry| (entry.register, entry.metal_index)))
+        let read_only = program.bindings.srv_buffers.iter().map(|entry| {
+            let slot = usize::try_from(entry.register).unwrap_or(usize::MAX);
+            let view = bindings.shader_resources[2].get(slot).copied();
+            (view.unwrap_or(0), entry.metal_index)
+        });
+        let mut lengths = Vec::new();
+        for (view, metal_index) in plain
+            .map(|entry| (view(entry.register), entry.metal_index))
+            .chain(atomic.map(|entry| (view(entry.register), entry.metal_index)))
+            .chain(read_only)
         {
-            let record = state.view(view(register));
-            let buffer = self.bound_buffer(record.map_or(0, |record| record.resource));
-            let offset = record.map_or(0, |record| element_offset(record, state));
+            let (buffer, offset) = self.bound_view(view, state);
+            lengths.push((metal_index, view_length(&buffer, offset)));
             encoder
                 .set_buffer(metal_index, &buffer, offset)
-                .map_err(|error| format!("bind UAV buffer {register}: {error}"))?;
+                .map_err(|error| format!("bind buffer view at {metal_index}: {error}"))?;
+        }
+        if !lengths.is_empty() {
+            let table: Vec<u8> = length_table(lengths)
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            encoder
+                .set_bytes(SIZES_BUFFER_SLOT, &table)
+                .map_err(|error| format!("bind buffer lengths: {error}"))?;
         }
         for entry in &program.bindings.uav_textures {
             if let Some(texture) = self.view_texture(view(entry.register), state) {
@@ -1098,6 +1150,24 @@ pub(super) fn note_pass(key: &PassKey, state: &D3d11State, presentation: &mut Pr
     for view in key.colors {
         note_view(view, state, presentation);
     }
+}
+
+/// The bytes a shader may read of `buffer` from `offset` on.
+fn view_length(buffer: &Buffer, offset: u64) -> u32 {
+    u32::try_from(buffer.len().saturating_sub(offset)).unwrap_or(u32::MAX)
+}
+
+/// The `(slot, 0)` of every buffer view a graphics stage has no binding for.
+fn unbound_lengths(bindings: &ResourceBindingMap) -> Vec<(u32, u32)> {
+    let plain = bindings.uav_buffers.iter().map(|entry| entry.metal_index);
+    let atomic = bindings.uav_atomics.iter().map(|entry| entry.metal_index);
+    plain.chain(atomic).map(|slot| (slot, 0)).collect()
+}
+
+/// The words of the table at [`SIZES_BUFFER_SLOT`], from `(slot, bytes)` pairs.
+fn length_table(mut lengths: Vec<(u32, u32)>) -> Vec<u32> {
+    lengths.sort_unstable();
+    lengths.into_iter().map(|(_slot, bytes)| bytes).collect()
 }
 
 /// The byte offset of a buffer view's first element.

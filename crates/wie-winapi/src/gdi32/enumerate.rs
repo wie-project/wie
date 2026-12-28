@@ -19,7 +19,8 @@ use crate::win64_args::{ArgReg, read_arg};
 use anyhow::{Context, Result};
 
 use crate::guest_layout::{
-    EnumLogFontExA, EnumLogFontExW, GlyphMetrics, LogFontA, LogFontW, TextMetricA, TextMetricW,
+    CHARS_A, CHARS_W, EnumLogFontExA, EnumLogFontExW, GlyphMetrics, LogFontA, LogFontW,
+    TextMetricA, TextMetricW,
 };
 use crate::guest_memory::{read_typed_copy, with_typed_write, write_bytes};
 use crate::guest_string::{
@@ -32,7 +33,7 @@ use crate::{
 };
 
 use super::font_system::{
-    EnumFamilyMetrics, enum_family_metrics, family_styles, system_family_names,
+    EnumFamilyMetrics, enum_family_metrics, family_styles, substituted_family, system_family_names,
 };
 use super::state::resolve_dc_font;
 
@@ -225,7 +226,10 @@ fn build_items(
     filter: Option<&str>,
     charset: u8,
 ) -> Result<Vec<EnumItem>> {
-    let families = system_family_names();
+    let families = match filter.and_then(substituted_family) {
+        Some(family) => vec![family],
+        None => system_family_names(),
+    };
     let mut items = Vec::with_capacity(families.len().min(1024));
     for family in families {
         if let Some(f) = filter
@@ -396,8 +400,9 @@ fn fill_text_metric_w(tm: &mut TextMetricW, metrics: &TextMetrics) {
     tm.digitized_aspect_x = 0;
     tm.digitized_aspect_y = 0;
     tm.italic = u8::from(metrics.italic);
-    tm.pitch_and_family = 0x01; // TMPF_VECTOR
+    tm.pitch_and_family = 0x01; // variable pitch
     tm.charset = metrics.charset;
+    (tm.first_char, tm.last_char, tm.default_char, tm.break_char) = CHARS_W;
 }
 
 fn fill_text_metric_a(tm: &mut TextMetricA, metrics: &TextMetrics) {
@@ -413,8 +418,9 @@ fn fill_text_metric_a(tm: &mut TextMetricA, metrics: &TextMetrics) {
     tm.digitized_aspect_x = 0;
     tm.digitized_aspect_y = 0;
     tm.italic = u8::from(metrics.italic);
-    tm.pitch_and_family = 0x01; // TMPF_VECTOR
+    tm.pitch_and_family = 0x01; // variable pitch
     tm.charset = metrics.charset;
+    (tm.first_char, tm.last_char, tm.default_char, tm.break_char) = CHARS_A;
 }
 
 /// Shared enumeration driver: build the item list, register it, write the

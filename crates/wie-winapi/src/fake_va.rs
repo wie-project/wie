@@ -89,6 +89,8 @@ pub const EXT_COM_WEBVIEW2_BASE: u16 = 0x0B00;
 pub const EXT_COM_COMDLG_BASE: u16 = 0x0C00;
 /// The taskbar's `ITaskbarList` of `shell32.dll`.
 pub const EXT_COM_SHELL_BASE: u16 = 0x0D00;
+/// The gesture manager of `directmanipulation.dll`.
+pub const EXT_COM_DIRECT_MANIPULATION_BASE: u16 = 0x0E00;
 
 const ALIGN_SHIFT: u32 = 4;
 const PAYLOAD_BITS: u32 = 16;
@@ -299,6 +301,11 @@ pub enum HostComIface {
     DWriteFontFileLoader = 180,
     DWriteFontFileStream = 181,
     DWriteNumberSubstitution = 182,
+    DWriteFontSet = 183,
+    DWriteFontSetBuilder = 184,
+    DWriteFontFaceReference = 185,
+    DWriteInMemoryFontFileLoader = 186,
+    DWriteFontFallbackBuilder = 187,
     DirectSound8 = 200,
     DirectSoundBuffer8 = 201,
     MMDeviceEnumerator = 202,
@@ -308,6 +315,12 @@ pub enum HostComIface {
     AudioRenderClient = 206,
     AudioClassFactory = 207,
     PropertyStore = 208,
+    AudioClock = 214,
+    SimpleAudioVolume = 215,
+    AudioSessionManager = 216,
+    AudioSessionControl = 217,
+    AudioEndpointVolume = 218,
+    DWriteTextAnalyzer = 219,
     DxCoreAdapterFactory = 210,
     DxCoreAdapterList = 211,
     DxCoreAdapter = 212,
@@ -353,6 +366,11 @@ impl HostComIface {
             180 => Some(Self::DWriteFontFileLoader),
             181 => Some(Self::DWriteFontFileStream),
             182 => Some(Self::DWriteNumberSubstitution),
+            183 => Some(Self::DWriteFontSet),
+            184 => Some(Self::DWriteFontSetBuilder),
+            185 => Some(Self::DWriteFontFaceReference),
+            186 => Some(Self::DWriteInMemoryFontFileLoader),
+            187 => Some(Self::DWriteFontFallbackBuilder),
             165 => Some(Self::XAudio2),
             166 => Some(Self::XAudio2MasteringVoice),
             167 => Some(Self::XAudio2SourceVoice),
@@ -375,6 +393,12 @@ impl HostComIface {
             206 => Some(Self::AudioRenderClient),
             207 => Some(Self::AudioClassFactory),
             208 => Some(Self::PropertyStore),
+            214 => Some(Self::AudioClock),
+            215 => Some(Self::SimpleAudioVolume),
+            216 => Some(Self::AudioSessionManager),
+            217 => Some(Self::AudioSessionControl),
+            218 => Some(Self::AudioEndpointVolume),
+            219 => Some(Self::DWriteTextAnalyzer),
             210 => Some(Self::DxCoreAdapterFactory),
             211 => Some(Self::DxCoreAdapterList),
             212 => Some(Self::DxCoreAdapter),
@@ -426,7 +450,13 @@ impl HostComIface {
             | Self::DWriteFontFile
             | Self::DWriteFontFileLoader
             | Self::DWriteFontFileStream
-            | Self::DWriteNumberSubstitution => "dwrite.dll",
+            | Self::DWriteNumberSubstitution
+            | Self::DWriteTextAnalyzer
+            | Self::DWriteFontSet
+            | Self::DWriteFontSetBuilder
+            | Self::DWriteFontFaceReference
+            | Self::DWriteInMemoryFontFileLoader
+            | Self::DWriteFontFallbackBuilder => "dwrite.dll",
             Self::XAudio2
             | Self::XAudio2MasteringVoice
             | Self::XAudio2SourceVoice
@@ -445,7 +475,13 @@ impl HostComIface {
             | Self::MMDevice
             | Self::AudioClassFactory
             | Self::PropertyStore => "mmdevapi.dll",
-            Self::AudioClient | Self::AudioRenderClient => "audioses.dll",
+            Self::AudioClient
+            | Self::AudioRenderClient
+            | Self::AudioClock
+            | Self::SimpleAudioVolume
+            | Self::AudioSessionManager
+            | Self::AudioSessionControl
+            | Self::AudioEndpointVolume => "audioses.dll",
             Self::DxCoreAdapterFactory | Self::DxCoreAdapterList | Self::DxCoreAdapter => {
                 "dxcore.dll"
             }
@@ -490,6 +526,12 @@ impl HostComIface {
             Self::DWriteFontFileLoader => "IDWriteFontFileLoader",
             Self::DWriteFontFileStream => "IDWriteFontFileStream",
             Self::DWriteNumberSubstitution => "IDWriteNumberSubstitution",
+            Self::DWriteTextAnalyzer => "IDWriteTextAnalyzer",
+            Self::DWriteFontSet => "IDWriteFontSet",
+            Self::DWriteFontSetBuilder => "IDWriteFontSetBuilder",
+            Self::DWriteFontFaceReference => "IDWriteFontFaceReference",
+            Self::DWriteInMemoryFontFileLoader => "IDWriteInMemoryFontFileLoader",
+            Self::DWriteFontFallbackBuilder => "IDWriteFontFallbackBuilder",
             Self::XAudio2 => "IXAudio2",
             Self::XAudio2MasteringVoice => "IXAudio2MasteringVoice",
             Self::XAudio2SourceVoice => "IXAudio2SourceVoice",
@@ -512,6 +554,11 @@ impl HostComIface {
             Self::AudioRenderClient => "IAudioRenderClient",
             Self::AudioClassFactory => "IAudioClassFactory",
             Self::PropertyStore => "IPropertyStore",
+            Self::AudioClock => "IAudioClock",
+            Self::SimpleAudioVolume => "ISimpleAudioVolume",
+            Self::AudioSessionManager => "IAudioSessionManager",
+            Self::AudioSessionControl => "IAudioSessionControl",
+            Self::AudioEndpointVolume => "IAudioEndpointVolume",
             Self::DxCoreAdapterFactory => "IDXCoreAdapterFactory",
             Self::DxCoreAdapterList => "IDXCoreAdapterList",
             Self::DxCoreAdapter => "IDXCoreAdapter",
@@ -946,7 +993,7 @@ impl Direct3D9Method {
 pub enum Device9Method {
     Release = 2,
     Present = 17,
-    GetDeviceCaps = 20,
+    GetDeviceCaps = 7,
     CreateTexture = 23,
     CreateVertexBuffer = 26,
     CreateIndexBuffer = 27,
@@ -1009,7 +1056,7 @@ impl Device9Method {
         match v {
             2 => Some(Self::Release),
             17 => Some(Self::Present),
-            20 => Some(Self::GetDeviceCaps),
+            7 => Some(Self::GetDeviceCaps),
             23 => Some(Self::CreateTexture),
             26 => Some(Self::CreateVertexBuffer),
             27 => Some(Self::CreateIndexBuffer),
@@ -1702,6 +1749,9 @@ pub const fn ext_com_library_and_prefix(iface: u16) -> Option<(&'static str, &'s
         EXT_COM_WEBVIEW2_BASE..=0x0BFF => Some(("webview2loader.dll", "IWebView2")),
         EXT_COM_COMDLG_BASE..=0x0CFF => Some(("comdlg32.dll", "ICommDlg")),
         EXT_COM_SHELL_BASE..=0x0DFF => Some(("shell32.dll", "IShell")),
+        EXT_COM_DIRECT_MANIPULATION_BASE..=0x0EFF => {
+            Some(("directmanipulation.dll", "IDirectManipulation"))
+        }
         _ => None,
     }
 }

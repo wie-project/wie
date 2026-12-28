@@ -1,0 +1,228 @@
+//! Small advapi32 calls: the `A` forms of calls that exist, and what a machine with
+//! one user and no other machine answers.
+
+use anyhow::Result;
+
+use super::security::{handle_convert_sid_to_string_sid, handle_is_well_known_sid};
+use super::{etw, handle_lookup_account_sid, handle_set_entries_in_acl_w};
+use crate::win64_args::arg;
+use crate::{HandlerContext, WinApiHandlerResult};
+
+type Answer = Result<WinApiHandlerResult>;
+
+crate::soft_dispatch::soft_exports! {
+    ("changeserviceconfig2a", accept),
+    ("changeserviceconfig2w", accept),
+    ("convertsidtostringsida", handle_convert_sid_to_string_sid::<false>),
+    ("getsididentifierauthority", get_sid_identifier_authority),
+    ("istextunicode", super::handle_istextunicode),
+    ("iswellknownsid", handle_is_well_known_sid),
+    ("lookupaccountsida", handle_lookup_account_sid::<false>),
+    ("lsantstatustowinerror", crate::ntdll::handle_rtl_nt_status_to_dos_error),
+    ("regconnectregistrya", reg_connect_registry),
+    ("regconnectregistryw", reg_connect_registry),
+    ("registereventsourcea", etw::handle_register_event_source_w),
+    ("regloadkeya", privilege_not_held),
+    ("regloadkeyw", privilege_not_held),
+    ("reporteventa", etw::handle_event_log_call),
+    // Only entries that name a SID count, and those have no text.
+    ("setentriesinacla", handle_set_entries_in_acl_w),
+    ("allocatelocallyuniqueid", allocate_locally_unique_id),
+    ("changeserviceconfigw", accept),
+    ("createprivateobjectsecurityex", not_implemented),
+    ("createprocesswithtokenw", create_process_with_token_w),
+    ("creddeletea", no_credential),
+    ("creddeletew", no_credential),
+    ("credenumeratea", no_credential),
+    ("credenumeratew", no_credential),
+    ("credfree", accept),
+    ("credreada", no_credential),
+    ("credreadw", no_credential),
+    ("credwritea", no_logon_session),
+    ("credwritew", no_logon_session),
+    ("destroyprivateobjectsecurity", accept),
+    ("gettraceenableflags", success),
+    ("gettraceenablelevel", success),
+    ("gettraceloggerhandle", no_trace_session),
+    ("logonuserw", logon_failure),
+    ("lsaaddaccountrights", nt_access_denied),
+    ("regcreatekeytransactedw", super::handle_reg_create_key_ex_w),
+    ("regdeletekeyvaluew", reg_delete_key_value_w),
+    ("registertraceguidsw", register_trace_guids_w),
+    ("regsetkeyvaluew", reg_set_key_value_w),
+    ("traceevent", trace_event),
+    ("tracemessage", trace_event),
+    ("unregistertraceguids", success),
+    ("regloadmuistringa", mui_string_a),
+}
+
+/// `RegLoadMUIStringA`: Windows only has the `W` form. The answer is the error
+/// itself, as from every registry call.
+fn mui_string_a(ctx: &mut HandlerContext<'_>) -> Answer {
+    const ERROR_CALL_NOT_IMPLEMENTED: u64 = 120;
+    ctx.finish(ERROR_CALL_NOT_IMPLEMENTED)
+}
+
+fn accept(ctx: &mut HandlerContext<'_>) -> Answer {
+    ctx.finish(1)
+}
+
+/// `ERROR_PRIVILEGE_NOT_HELD`, as for every user who is not a backup operator.
+fn privilege_not_held(ctx: &mut HandlerContext<'_>) -> Answer {
+    ctx.finish(1314)
+}
+
+/// `GetSidIdentifierAuthority(sid)`: the address of its six bytes.
+fn get_sid_identifier_authority(ctx: &mut HandlerContext<'_>) -> Answer {
+    let sid = arg(ctx.engine, 0)?;
+    ctx.finish(sid.wrapping_add(2))
+}
+
+/// `RegConnectRegistry(machine, key, out *)`: this machine only.
+fn reg_connect_registry(ctx: &mut HandlerContext<'_>) -> Answer {
+    const ERROR_BAD_NETPATH: u64 = 53;
+    let (machine, key, out) = (
+        arg(ctx.engine, 0)?,
+        arg(ctx.engine, 1)?,
+        arg(ctx.engine, 2)?,
+    );
+    if machine != 0 {
+        return ctx.finish(ERROR_BAD_NETPATH);
+    }
+    crate::guest_memory::write_u64(ctx.engine, out, key)?;
+    ctx.finish(0)
+}
+
+/// `ERROR_SUCCESS`, or a count of 0: nobody traces a program in WIE.
+fn success(ctx: &mut HandlerContext<'_>) -> Answer {
+    ctx.finish(0)
+}
+
+fn fail(ctx: &mut HandlerContext<'_>, error: u32) -> Answer {
+    ctx.state.set_last_error(error);
+    ctx.finish(0)
+}
+
+fn not_implemented(ctx: &mut HandlerContext<'_>) -> Answer {
+    fail(ctx, 120)
+}
+
+/// `ERROR_NOT_FOUND`: the credential store is empty.
+fn no_credential(ctx: &mut HandlerContext<'_>) -> Answer {
+    fail(ctx, 1168)
+}
+
+/// `ERROR_NO_SUCH_LOGON_SESSION`: there is nowhere to keep a credential, and a
+/// program must not believe a password was stored.
+fn no_logon_session(ctx: &mut HandlerContext<'_>) -> Answer {
+    fail(ctx, 1312)
+}
+
+/// `ERROR_LOGON_FAILURE`: the one user has no password to give.
+fn logon_failure(ctx: &mut HandlerContext<'_>) -> Answer {
+    fail(ctx, 1326)
+}
+
+/// `STATUS_ACCESS_DENIED`: rights are for an administrator to give.
+fn nt_access_denied(ctx: &mut HandlerContext<'_>) -> Answer {
+    ctx.finish(0xC000_0022)
+}
+
+/// `INVALID_HANDLE_VALUE`: there is no trace session.
+fn no_trace_session(ctx: &mut HandlerContext<'_>) -> Answer {
+    ctx.finish(u64::MAX)
+}
+
+/// `ERROR_INVALID_HANDLE`, for an event sent to no session.
+fn trace_event(ctx: &mut HandlerContext<'_>) -> Answer {
+    ctx.finish(6)
+}
+
+/// `RegisterTraceGuidsW(…, *RegistrationHandle)`: registered, and never asked.
+fn register_trace_guids_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    let handle = arg(ctx.engine, 7)?;
+    if handle != 0 {
+        crate::guest_memory::write_u64(ctx.engine, handle, 1)?;
+    }
+    ctx.finish(0)
+}
+
+/// `AllocateLocallyUniqueId(PLUID)`: a number no other call in this run of WIE got.
+fn allocate_locally_unique_id(ctx: &mut HandlerContext<'_>) -> Answer {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x1_0000);
+    let luid = arg(ctx.engine, 0)?;
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::guest_memory::write_u64(ctx.engine, luid, id)?;
+    ctx.finish(1)
+}
+
+/// `CreateProcessWithTokenW(token, logon flags, application, command line,
+/// creation flags, environment, directory, startup, information)`: like
+/// `CreateProcessAsUserW`, with the token dropped.
+fn create_process_with_token_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    let mut from = [0_u64; 9];
+    for (index, value) in from.iter_mut().enumerate() {
+        *value = arg(ctx.engine, index)?;
+    }
+    let [
+        _,
+        _,
+        application,
+        command,
+        flags,
+        environment,
+        directory,
+        startup,
+        information,
+    ] = from;
+    crate::kernel32::process_thread::create_process(
+        ctx,
+        true,
+        application,
+        command,
+        environment,
+        directory,
+        information,
+        "CreateProcessWithTokenW",
+        false,
+        flags,
+        startup,
+        None,
+    )
+}
+
+/// The key `RegSetKeyValueW` and its like name: `key`, or `subkey` under it.
+fn key_under(ctx: &mut HandlerContext<'_>, create: bool) -> Result<Option<u64>> {
+    let (key, subkey) = (arg(ctx.engine, 0)?, arg(ctx.engine, 1)?);
+    let subkey = super::read_optional_utf16_string(ctx.engine, subkey)?;
+    if subkey.is_empty() {
+        return Ok(Some(key));
+    }
+    let opened = super::open_or_create_registry_key(ctx.state, key, subkey, create)?;
+    Ok(opened.map(|(handle, _)| handle))
+}
+
+/// `RegSetKeyValueW(key, subkey, name, type, data, size)`.
+fn reg_set_key_value_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    const ERROR_INVALID_HANDLE: u64 = 6;
+    let Some(key) = key_under(ctx, true)? else {
+        return ctx.finish(ERROR_INVALID_HANDLE);
+    };
+    let name = arg(ctx.engine, 2)?;
+    let name = super::read_optional_utf16_string(ctx.engine, name)?;
+    let kind = u32::try_from(arg(ctx.engine, 3)? & 0xFFFF_FFFF)?;
+    let data = arg(ctx.engine, 4)?;
+    let size = u32::try_from(arg(ctx.engine, 5)? & 0xFFFF_FFFF)?;
+    super::set_registry_value(ctx.engine, ctx.state, key, name, kind, data, size)
+}
+
+/// `RegDeleteKeyValueW(key, subkey, name)`.
+fn reg_delete_key_value_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    const ERROR_FILE_NOT_FOUND: u64 = 2;
+    let Some(key) = key_under(ctx, false)? else {
+        return ctx.finish(ERROR_FILE_NOT_FOUND);
+    };
+    let name = arg(ctx.engine, 2)?;
+    let name = super::read_optional_utf16_string(ctx.engine, name)?;
+    super::delete_registry_value(ctx.engine, ctx.state, key, &name)
+}

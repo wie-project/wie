@@ -394,7 +394,7 @@ fn set_entry(entries: &mut Vec<(String, String)>, name: &str, value: Option<&str
 /// An empty `Length` is the *empty string*, not an absent one: the RTL spells
 /// "unset this variable" as a NULL buffer, and a caller that sets a variable to
 /// an empty value passes a real buffer with no text.
-fn read_unicode_string(
+pub(super) fn read_unicode_string(
     engine: &mut dyn wie_cpu::CpuEngine,
     string_va: u64,
 ) -> Result<Option<String>> {

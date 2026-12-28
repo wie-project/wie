@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 
-use crate::guest_layout::{TextMetricA, TextMetricW};
+use crate::guest_layout::{CHARS_A, CHARS_W, TextMetricA, TextMetricW};
 use crate::guest_memory::with_typed_write;
 use crate::handles::Hdc;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
@@ -8,7 +8,7 @@ use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 use super::objects::resolve_dc_font;
 use super::records::swap_colorref;
 use crate::kernel32::low_u32;
-use crate::win64_args::{ArgReg, read_arg};
+use crate::win64_args::{ArgReg, arg, read_arg};
 
 /// Round an `f32` px metric to an `i32`.
 fn round_i32(value: f32) -> i32 {
@@ -114,7 +114,8 @@ pub fn handle_get_text_metrics_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let success = metrics_va != 0;
     if success {
         let metrics = resolve_text_metrics(state, hdc);
-        // System fonts are vector (variable-pitch); TMPF_VECTOR = 0x01.
+        // Variable pitch (TMPF_FIXED_PITCH, which means the opposite). Not
+        // TMPF_TRUETYPE: `GetFontData` serves no tables.
         let pitch_and_family: u8 = 0x01;
 
         // TEXTMETRICA: 11 LONGs, 9 BYTEs, 3 pad bytes = 56 bytes. The typed
@@ -136,6 +137,7 @@ pub fn handle_get_text_metrics_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
             tm.italic = u8::from(metrics.italic);
             tm.pitch_and_family = pitch_and_family;
             tm.charset = metrics.charset;
+            (tm.first_char, tm.last_char, tm.default_char, tm.break_char) = CHARS_A;
             Ok(())
         })
         .context("failed to write TEXTMETRICA")?;
@@ -173,7 +175,8 @@ fn write_text_metrics_w(
     metrics_va: u64,
     metrics: &TextMetrics,
 ) -> Result<()> {
-    // System fonts are vector (variable-pitch); TMPF_VECTOR = 0x01.
+    // Variable pitch (TMPF_FIXED_PITCH, which means the opposite). Not
+    // TMPF_TRUETYPE: `GetFontData` serves no tables.
     let pitch_and_family: u8 = 0x01;
 
     // TEXTMETRICW: 11 LONGs, 4 WCHARs, 5 BYTEs, 3 pad bytes = 60 bytes.
@@ -194,6 +197,7 @@ fn write_text_metrics_w(
         tm.italic = u8::from(metrics.italic);
         tm.pitch_and_family = pitch_and_family;
         tm.charset = metrics.charset;
+        (tm.first_char, tm.last_char, tm.default_char, tm.break_char) = CHARS_W;
         Ok(())
     })
     .context("failed to write TEXTMETRICW")
@@ -335,11 +339,7 @@ pub fn handle_set_layout(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 /// back (wingdi.h).
 const GDI_ERROR: u64 = 0xFFFF_FFFF;
 
-/// The advance `GetCharWidthW` reports for every glyph.
-///
-/// WIE keeps no per-character width table: the guest shapes its own text, and
-/// the widths are only ever used to size a control, so one fixed advance (the
-/// same fallback `TEXTMETRIC` average width) answers every code point.
+/// The advance `GetCharWidthW` reports for every glyph of a DC without a font.
 const CHAR_WIDTH_PX: i32 = 8;
 
 /// Cap on the characters one `GetCharWidthW` fills: the range comes straight
@@ -350,37 +350,161 @@ const MAX_CHAR_WIDTHS: u32 = 4096;
 /// shell's default UI face.
 const DEFAULT_FACE_NAME: &str = "Segoe UI";
 
-/// Handles `GDI32.dll!GetCharWidthW` — fills the caller's buffer with
-/// [`CHAR_WIDTH_PX`] per character of `[first, last]` and reports success.
-///
-/// An inverted range reports the documented failure `0` and writes nothing.
-pub fn handle_get_char_width_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+/// The advances of `[first, last]` in the DC's font, for the calls that take
+/// `(hdc, first, last, buffer)`, with the buffer. `None` for a bad range.
+fn char_widths(ctx: &mut HandlerContext<'_>, api_name: &str) -> Result<Option<(u64, Vec<i32>)>> {
     let engine = &mut *ctx.engine;
-    let _hdc = read_arg(engine, ArgReg::Rcx, "GetCharWidthW")?;
-    let first = low_u32(
-        read_arg(engine, ArgReg::Rdx, "GetCharWidthW")?,
-        "GetCharWidthW first",
-    )?;
-    let last = low_u32(
-        read_arg(engine, ArgReg::R8, "GetCharWidthW")?,
-        "GetCharWidthW last",
-    )?;
-    let buffer_va = read_arg(engine, ArgReg::R9, "GetCharWidthW")?;
+    let hdc = read_arg(engine, ArgReg::Rcx, api_name)?;
+    let first = low_u32(read_arg(engine, ArgReg::Rdx, api_name)?, api_name)?;
+    let last = low_u32(read_arg(engine, ArgReg::R8, api_name)?, api_name)?;
+    let buffer_va = read_arg(engine, ArgReg::R9, api_name)?;
+    if last < first || buffer_va == 0 {
+        return Ok(None);
+    }
+    let last = last.min(first.saturating_add(MAX_CHAR_WIDTHS - 1));
+    let codes: Vec<u32> = (first..=last).collect();
+    Ok(Some((buffer_va, advances(ctx, hdc, &codes))))
+}
 
-    if last < first {
+fn advances(ctx: &mut HandlerContext<'_>, hdc: u64, codes: &[u32]) -> Vec<i32> {
+    ctx.state.with_font_engine(|state, font_engine| {
+        let font = resolve_dc_font(state, hdc, font_engine);
+        let width = |code| match &font {
+            Some((key, resolved)) => {
+                font_engine.text_advance_codepoints(&resolved.scaled(), resolved, key, &[code])
+            }
+            None => CHAR_WIDTH_PX,
+        };
+        codes.iter().copied().map(width).collect()
+    })
+}
+
+/// Handles `GDI32.dll!GetCharWidthI(hdc, first, count, glyphs, int *)` and
+/// `GetCharABCWidthsI`, whose last argument takes an `ABC` each. A glyph has the
+/// number of its character, as `GetGlyphIndicesW` hands them out.
+pub fn handle_get_glyph_widths<const ABC: bool>(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let hdc = arg(ctx.engine, 0)?;
+    let first = low_u32(arg(ctx.engine, 1)?, "GetCharWidthI first")?;
+    let count = low_u32(arg(ctx.engine, 2)?, "GetCharWidthI count")?.min(MAX_CHAR_WIDTHS);
+    let glyphs = arg(ctx.engine, 3)?;
+    let out = arg(ctx.engine, 4)?;
+    if out == 0 {
         return ctx.finish(0);
     }
-    let count = last
-        .saturating_sub(first)
-        .saturating_add(1)
-        .min(MAX_CHAR_WIDTHS);
-    if buffer_va != 0 {
-        let mut widths = Vec::with_capacity(usize::try_from(count).unwrap_or(0).saturating_mul(4));
-        for _ in 0..count {
-            widths.extend_from_slice(&CHAR_WIDTH_PX.to_le_bytes());
+    let codes = if glyphs == 0 {
+        (first..first.saturating_add(count)).collect()
+    } else {
+        let mut bytes = vec![0; usize::try_from(count)? * 2];
+        crate::guest_memory::read_bytes(ctx.engine, glyphs, &mut bytes)?;
+        let glyphs = bytes.as_chunks().0.iter();
+        glyphs
+            .map(|glyph| u32::from(u16::from_le_bytes(*glyph)))
+            .collect::<Vec<_>>()
+    };
+    let widths = advances(ctx, hdc, &codes).into_iter();
+    let fields: Vec<i32> = if ABC {
+        widths.flat_map(|width| [0, width, 0]).collect()
+    } else {
+        widths.collect()
+    };
+    let bytes: Vec<u8> = fields
+        .iter()
+        .flat_map(|field| field.to_le_bytes())
+        .collect();
+    crate::guest_memory::write_bytes(ctx.engine, out, &bytes)?;
+    ctx.finish(1)
+}
+
+/// Handles `GDI32.dll!GetCharWidthW` and `GetCharWidth32W`: one advance per
+/// character of `[first, last]`, or the documented failure `0` for an inverted
+/// range.
+pub fn handle_get_char_width_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let Some((buffer_va, widths)) = char_widths(ctx, "GetCharWidthW")? else {
+        return ctx.finish(0);
+    };
+    let bytes: Vec<u8> = widths
+        .iter()
+        .flat_map(|width| width.to_le_bytes())
+        .collect();
+    crate::guest_memory::write_bytes(ctx.engine, buffer_va, &bytes)
+        .context("failed to write the GetCharWidthW widths")?;
+    ctx.finish(1)
+}
+
+/// Handles `GDI32.dll!GetCharABCWidthsW` and `GetCharABCWidthsFloatW`: an `ABC`
+/// or `ABCFLOAT` per character, three 4-byte fields each.
+///
+/// shortcut: the whole advance is `B`; split it into bearings and black box
+/// when a program lays glyphs out by those.
+pub fn handle_get_char_abc_widths_w<const FLOAT: bool>(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let Some((buffer_va, widths)) = char_widths(ctx, "GetCharABCWidthsW")? else {
+        return ctx.finish(0);
+    };
+    let field = |width: i32| {
+        if FLOAT {
+            // Advances are pixels, far below what an `f32` holds exactly.
+            f32::from(i16::try_from(width).unwrap_or(i16::MAX)).to_le_bytes()
+        } else {
+            width.to_le_bytes()
         }
-        crate::guest_memory::write_bytes(engine, buffer_va, &widths)
-            .context("failed to write the GetCharWidthW widths")?;
+    };
+    let bytes: Vec<u8> = widths
+        .iter()
+        .flat_map(|width| [field(0), field(*width), field(0)])
+        .flatten()
+        .collect();
+    crate::guest_memory::write_bytes(ctx.engine, buffer_va, &bytes)
+        .context("failed to write the GetCharABCWidthsW widths")?;
+    ctx.finish(1)
+}
+
+/// Handles `GDI32.dll!GetTextExtentExPointA/W`: `(hdc, text, count, max
+/// extent, int *fit, int *widths, SIZE *)`, how much of a text fits and where
+/// each character ends.
+pub fn handle_get_text_extent_ex_point<const WIDE: bool>(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const API: &str = "GetTextExtentExPoint";
+    let engine = &mut *ctx.engine;
+    let hdc = arg(engine, 0)?;
+    let text_va = arg(engine, 1)?;
+    let count = low_u32(arg(engine, 2)?, API)?;
+    let max_extent = crate::user32::low_i32(arg(engine, 3)?, API)?;
+    let (fit_va, widths_va, size_va) = (arg(engine, 4)?, arg(engine, 5)?, arg(engine, 6)?);
+    let chars = crate::gdi32::text::read_text_chars(engine, text_va, count, WIDE)?;
+    let (ends, height) = ctx.state.with_font_engine(|state, font_engine| {
+        let font = resolve_dc_font(state, hdc, font_engine);
+        let mut end = 0_i32;
+        let mut ends = Vec::with_capacity(chars.len());
+        for code in &chars {
+            end = end.saturating_add(match &font {
+                Some((key, resolved)) => {
+                    let scaled = resolved.scaled();
+                    font_engine.text_advance_codepoints(&scaled, resolved, key, &[*code])
+                }
+                None => CHAR_WIDTH_PX,
+            });
+            ends.push(end);
+        }
+        let height = font.map_or(16, |(_, resolved)| resolved.line_height());
+        (ends, height)
+    });
+    if fit_va != 0 {
+        let fit = ends.iter().take_while(|end| **end <= max_extent).count();
+        crate::guest_memory::write_i32(ctx.engine, fit_va, i32::try_from(fit)?)?;
+    }
+    if widths_va != 0 {
+        let bytes: Vec<u8> = ends.iter().flat_map(|end| end.to_le_bytes()).collect();
+        crate::guest_memory::write_bytes(ctx.engine, widths_va, &bytes)?;
+    }
+    if size_va != 0 {
+        let width = ends.last().copied().unwrap_or(0);
+        crate::guest_memory::write_i32(ctx.engine, size_va, width)?;
+        crate::guest_memory::write_i32(ctx.engine, size_va.wrapping_add(4), height)?;
     }
     ctx.finish(1)
 }
@@ -549,6 +673,27 @@ mod tests {
             )
             .expect("read past the widths");
         assert_eq!(past, [0xFF; 4], "nothing written past the range");
+    }
+
+    #[test]
+    fn abc_widths_are_three_fields_that_add_up_to_the_advance() {
+        let mut engine = test_engine();
+        let mut state = test_state_with_bump_heap();
+        let args = [UNKNOWN_DC, u64::from(b'A'), u64::from(b'B'), SCRATCH];
+        type Handler = fn(&mut HandlerContext<'_>) -> Result<WinApiHandlerResult>;
+        for (handler, field) in [
+            (
+                handle_get_char_abc_widths_w::<false> as Handler,
+                8_i32.to_le_bytes(),
+            ),
+            (handle_get_char_abc_widths_w::<true>, 8_f32.to_le_bytes()),
+        ] {
+            assert_eq!(call(&mut engine, &mut state, handler, &args), 1);
+            let mut bytes = [0xFF_u8; 24];
+            engine.mem_read(SCRATCH, &mut bytes).expect("read widths");
+            let expected = [[0; 4], field, [0; 4], [0; 4], field, [0; 4]];
+            assert_eq!(bytes.as_slice(), expected.as_flattened());
+        }
     }
 
     /// An inverted character range reports failure instead of filling a buffer.

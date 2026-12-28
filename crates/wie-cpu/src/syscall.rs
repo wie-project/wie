@@ -84,7 +84,9 @@ pub const fn syscall_slot_va(ssn: u16) -> u64 {
 pub const fn syscall_slot_ssn(va: u64) -> Option<u16> {
     let payload = (va >> PAYLOAD_SHIFT) & 0xffff;
     let kind = (va >> KIND_SPECIAL_SHIFT) & 0b11;
-    if kind != KIND_SPECIAL || payload < SYSCALL_SLOT_FIRST as u64 {
+    // The extended-COM window below this one repeats the same low bits.
+    let outside = va >> (KIND_SPECIAL_SHIFT + 2) != FAKE_API_BASE >> (KIND_SPECIAL_SHIFT + 2);
+    if outside || kind != KIND_SPECIAL || payload < SYSCALL_SLOT_FIRST as u64 {
         return None;
     }
     let ssn = payload - SYSCALL_SLOT_FIRST as u64;
@@ -145,5 +147,10 @@ mod tests {
             | (((SYSCALL_SLOT_FIRST as u64) + SYSCALL_SLOT_COUNT as u64) << 4);
         assert_eq!(syscall_slot_ssn(past), None);
         assert_eq!(syscall_slot_ssn(0x1400_0000), None);
+        // The same low bits in the extended-COM window, 4 MiB down and more.
+        for below in 1..=4 {
+            let va = syscall_slot_va(0x34) - below * 0x0040_0000;
+            assert_eq!(syscall_slot_ssn(va), None);
+        }
     }
 }

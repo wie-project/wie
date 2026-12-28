@@ -152,9 +152,9 @@ impl PerThreadTeb {
         self.va + TEB_TLS_POINTER_OFFSET
     }
 
-    /// Guest VA of the first static-TLS block pointer — the TEB's own
-    /// 64-entry array that [`Self::tls_pointer_va`] points at. `None` past the
-    /// last slot in that array.
+    /// Guest VA of a `TlsAlloc` slot in the TEB's own 64-entry array, where
+    /// [`Self::tls_pointer_va`] points until an image has static TLS. `None`
+    /// past the last slot in that array.
     #[must_use]
     pub const fn tls_slot_va(self, index: u64) -> Option<u64> {
         if index >= crate::guest_layout::TEB_TLS_SLOT_COUNT {

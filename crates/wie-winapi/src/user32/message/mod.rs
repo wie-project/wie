@@ -15,6 +15,7 @@ use super::{
 use super::{SC_CLOSE, SC_MOVE};
 use crate::OuterReturn;
 use crate::capability::PresentAccess;
+use crate::guest_call;
 use crate::kernel32::low_u32;
 use crate::state::WindowFlags;
 use crate::win64_args::arg;
@@ -33,6 +34,9 @@ use synth::{first_matching_message, retarget_keyboard_messages, synthesize_idle_
 
 /// Handles `USER32.dll!PeekMessageA`.
 pub fn handle_peek_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    if let Some(frame) = guest_call::in_flight(ctx)? {
+        return run_get_message_hook(ctx, frame);
+    }
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let message_address = read_arg(engine, ArgReg::Rcx, "PeekMessageA")?;
@@ -44,10 +48,9 @@ pub fn handle_peek_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let maximum_message_raw = read_arg(engine, ArgReg::R9, "PeekMessageA")?;
 
     // wRemoveMsg is the 5th argument; an unreadable slot degrades to 0
-    // (`PM_NOREMOVE`).
-    let w_remove_msg = arg(engine, 4)
-        .map(|raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0))
-        .unwrap_or(0);
+    // (`PM_NOREMOVE`). Its other bits (`PM_NOYIELD`, `PM_QS_*`) remove nothing.
+    const PM_REMOVE: u64 = 1;
+    let removes = arg(engine, 4).is_ok_and(|flags| flags & PM_REMOVE != 0);
 
     let minimum_message = low_u32(minimum_message_raw, "PeekMessageA minimum message")?;
 
@@ -73,7 +76,7 @@ pub fn handle_peek_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     };
 
     let return_value = if let Some(index) = matching_index {
-        let queued = if w_remove_msg != 0 {
+        let queued = if removes {
             // PM_REMOVE: remove from queue.
             state
                 .lock_message_queue()
@@ -113,7 +116,7 @@ pub fn handle_peek_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
             drop(queue);
             return ctx.finish(0);
         };
-        let queued = if w_remove_msg != 0 {
+        let queued = if removes {
             // PM_REMOVE: remove from queue.
             messages.remove(synthesized_index)
         } else {
@@ -141,10 +144,10 @@ pub fn handle_peek_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         // full repaint cycle, then the pull-half reconcile.
         state.drain_pending_publishes();
         state.reconcile_and_publish();
-        0
+        return ctx.finish(0);
     };
 
-    ctx.finish(return_value)
+    finish_read(ctx, return_value, message_address, removes)
 }
 /// Handles `USER32.dll!CallMsgFilterA/W`.
 ///
@@ -294,8 +297,12 @@ pub(crate) fn handle_send_message(
 
     // Modal dialogs have a dialog proc instead of a guest WndProc; bridge
     // synchronous sends (e.g. WM_COMMAND from a timer) straight to it.
+    //
+    // shortcut: a dialog proc is not asked about WM_NOTIFYFORMAT; ask it first
+    // when one answers other than its own A or W.
     if let Some(dialog_window) = super::find_window(state, window_handle)
         && dialog_window.dialog_proc != 0
+        && WinMsg::from(message) != WinMsg::WM_NOTIFYFORMAT
     {
         return Err(WinApiControlSignal::from(super::dialog::proc_request(
             dialog_window,
@@ -317,24 +324,89 @@ pub(crate) fn handle_send_message(
         let font = super::window::window_font(state, window_handle);
         return ctx.finish(font);
     }
+    if WinMsg::from(message) == WinMsg::WM_NOTIFYFORMAT {
+        let format = notify_format(state, window_handle);
+        return ctx.finish(format);
+    }
 
     ctx.finish(0)
 }
+/// The `WH_GETMESSAGE` hook of thread `tid` that comes after `handle` in the
+/// chain, or the first one. The newest hook comes first.
+fn get_message_hook(state: &WinApiState, tid: u32, after: Option<u64>) -> Option<u64> {
+    const WH_GETMESSAGE: i32 = 3;
+    state
+        .try_window_state()?
+        .windows_hooks
+        .iter()
+        .rev()
+        .skip_while(|hook| after.is_some_and(|handle| hook.handle != handle))
+        .skip(usize::from(after.is_some()))
+        .find(|hook| hook.kind == WH_GETMESSAGE && (hook.thread_id == 0 || hook.thread_id == tid))
+        .map(|hook| hook.procedure)
+}
+
+/// Finish a `GetMessage`/`PeekMessage` that filled the `MSG` at `message`,
+/// after the thread's `WH_GETMESSAGE` hook has seen it.
+fn finish_read(
+    ctx: &mut HandlerContext<'_>,
+    return_value: u64,
+    message: u64,
+    removes: bool,
+) -> Result<WinApiHandlerResult> {
+    let tid = ctx.state.current_tid();
+    let Some(procedure) = get_message_hook(ctx.state, tid, None) else {
+        return ctx.finish(return_value);
+    };
+    let frame = guest_call::open(ctx, [return_value, message, u64::from(removes), procedure])?;
+    run_get_message_hook(ctx, frame)
+}
+
+/// Enter the hook procedure `finish_read` found, or finish once it returned.
+fn run_get_message_hook(
+    ctx: &mut HandlerContext<'_>,
+    frame: guest_call::CallFrame,
+) -> Result<WinApiHandlerResult> {
+    const HC_ACTION: u64 = 0;
+    let [return_value, message, removes, procedure] = frame.seeds;
+    let script = [guest_call::Step::Function {
+        address: procedure,
+        args: [HC_ACTION, removes, message, 0].map(guest_call::Arg::Value),
+        result: None,
+    }];
+    match guest_call::drive(ctx, &script)? {
+        guest_call::Outcome::Pending(pending) => Ok(pending),
+        guest_call::Outcome::Done { .. } => ctx.finish(return_value),
+    }
+}
+
 /// Handles `USER32.dll!CallNextHookEx`.
 pub fn handle_call_next_hook_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let _hook_handle = read_arg(engine, ArgReg::Rcx, "CallNextHookEx")?;
-
-    let _code = read_arg(engine, ArgReg::Rdx, "CallNextHookEx")?;
-
-    let _word_parameter = read_arg(engine, ArgReg::R8, "CallNextHookEx")?;
-
-    let _long_parameter = read_arg(engine, ArgReg::R9, "CallNextHookEx")?;
-
-    // There is currently no host-side hook chain after the guest hook.
-    let return_value = 0;
-
-    ctx.finish(return_value)
+    if guest_call::in_flight(ctx)?.is_none() {
+        let hook = read_arg(ctx.engine, ArgReg::Rcx, "CallNextHookEx")?;
+        let code = read_arg(ctx.engine, ArgReg::Rdx, "CallNextHookEx")?;
+        let word_parameter = read_arg(ctx.engine, ArgReg::R8, "CallNextHookEx")?;
+        let long_parameter = read_arg(ctx.engine, ArgReg::R9, "CallNextHookEx")?;
+        let tid = ctx.state.current_tid();
+        let Some(procedure) = get_message_hook(ctx.state, tid, Some(hook)) else {
+            return ctx.finish(0);
+        };
+        let _frame = guest_call::open(ctx, [code, word_parameter, long_parameter, procedure])?;
+    }
+    let frame = guest_call::open(ctx, [0; guest_call::SEED_SLOTS])?;
+    let [code, word_parameter, long_parameter, procedure] = frame.seeds;
+    let script = [guest_call::Step::Function {
+        address: procedure,
+        args: [code, word_parameter, long_parameter, 0].map(guest_call::Arg::Value),
+        result: None,
+    }];
+    match guest_call::drive(ctx, &script)? {
+        guest_call::Outcome::Pending(pending) => Ok(pending),
+        guest_call::Outcome::Done { .. } => {
+            let result = ctx.engine.read_rax().context("read a hook's result")?;
+            ctx.finish(result)
+        }
+    }
 }
 /// Have the calling thread hear of posts from here on, before it looks at its
 /// queue: the host posts without the WinAPI lock, so a message can land between
@@ -418,6 +490,9 @@ fn empty_queue_result(
 
 /// Handles `USER32.dll!GetMessageA`.
 pub fn handle_get_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    if let Some(frame) = guest_call::in_flight(ctx)? {
+        return run_get_message_hook(ctx, frame);
+    }
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let message_address = read_arg(engine, ArgReg::Rcx, "GetMessageA")?;
@@ -503,7 +578,10 @@ pub fn handle_get_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
         return empty_queue_result(engine, state, message_address, "GetMessageA");
     };
 
-    ctx.finish(return_value)
+    if message_address == 0 {
+        return ctx.finish(return_value);
+    }
+    finish_read(ctx, return_value, message_address, true)
 }
 /// Handles `USER32.dll!TranslateMessage`.
 pub fn handle_translate_message(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -576,7 +654,36 @@ pub(crate) fn handle_default_window_procedure(
         WinMsg::WM_ERASEBKGND => {
             // DefWindowProc fills the class-brush background and returns
             // nonzero when a brush erased it (host-side, no guest callback).
-            u64::from(erase_window_background(state, hwnd))
+            let erased = if crate::gdi32::is_memory_dc(state, wparam) {
+                erase_bitmap(engine, state, hwnd, wparam)?
+            } else {
+                erase_window_background(state, hwnd)
+            };
+            u64::from(erased)
+        }
+        // shortcut: neither the frame nor the children are printed; do them when a
+        // program shows such a picture instead of the window.
+        WinMsg::WM_PRINT => {
+            const PRF_CLIENT: u64 = 4;
+            const PRF_ERASEBKGND: u64 = 8;
+            // One part per call: the next one starts over without it.
+            let part = if lparam & PRF_ERASEBKGND != 0 {
+                Some((PRF_ERASEBKGND, WM_ERASEBKGND, 0))
+            } else if lparam & PRF_CLIENT != 0 {
+                Some((PRF_CLIENT, WinMsg::WM_PRINTCLIENT.as_u32(), lparam))
+            } else {
+                None
+            };
+            if let Some((flag, message, parameter)) = part {
+                engine.write_r9(lparam & !flag)?;
+                let parameters = (wparam, parameter);
+                if let Some(request) = crate::user32::popup_menu::call_window_then_again(
+                    engine, state, hwnd, message, parameters,
+                )? {
+                    return Err(WinApiControlSignal::from(request).into());
+                }
+            }
+            0
         }
         WinMsg::WM_ACTIVATE => {
             if let Some(signal) =
@@ -608,6 +715,7 @@ pub(crate) fn handle_default_window_procedure(
             0
         }
         WinMsg::WM_GETFONT => super::window::window_font(state, hwnd),
+        WinMsg::WM_NOTIFYFORMAT => notify_format(state, hwnd),
         WinMsg::WM_PAINT => {
             // F2 no-black: DefWindowProc validates the window, but it must
             // also honor the pending erase — real Windows runs WM_ERASEBKGND
@@ -678,6 +786,36 @@ pub(crate) fn handle_default_window_procedure(
     ctx.finish(return_value)
 }
 
+/// The default answer to `WM_NOTIFYFORMAT`: whether the common controls below
+/// `hwnd` send it the A or the W form of their notifications.
+fn notify_format(state: &mut WinApiState, hwnd: u64) -> u64 {
+    const NFR_ANSI: u64 = 1;
+    const NFR_UNICODE: u64 = 2;
+    let unicode = find_window(state, hwnd).is_none_or(|window| {
+        if window.dialog_proc != 0 {
+            window.dialog_unicode
+        } else {
+            window.unicode
+        }
+    });
+    if unicode { NFR_UNICODE } else { NFR_ANSI }
+}
+
+/// Fill the memory DC `hdc` with the class brush of `hwnd`; whether it has one.
+fn erase_bitmap(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    hwnd: u64,
+    hdc: u64,
+) -> Result<bool> {
+    let size = find_window(state, hwnd).map(|window| (window.width, window.height));
+    let (Some(color), Some((width, height))) = (synth::class_brush_color(state, hwnd), size) else {
+        return Ok(false);
+    };
+    let whole = crate::gdi32::IRect::from_xywh(0, 0, width, height);
+    crate::gdi32::fill_area(engine, state, hdc, whole, color)
+}
+
 /// F2 no-black fallback: fill `hwnd`'s background with the system default
 /// (`COLOR_WINDOW`) when its class has no brush.
 ///
@@ -688,7 +826,7 @@ pub(crate) fn handle_default_window_procedure(
 /// surface; like the class-brush erase, the color is recorded as the
 /// surface's background so the presenter clears with it.
 fn erase_with_system_background(state: &mut WinApiState, hwnd: u64) {
-    let Some(info) = crate::gdi32::resolve_window_ancestor(state, hwnd) else {
+    let Some(info) = crate::gdi32::resolve_drawn_window(state, hwnd) else {
         return;
     };
     let (width, height) =

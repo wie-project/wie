@@ -83,7 +83,14 @@ pub fn ensure_for_exe(exe: &Path) -> Result<()> {
     if guest_dll_override().is_some() {
         return Ok(());
     }
-    let (required, libraries) = imported_dlls(exe, vec![exe.to_path_buf()], false);
+    let (mut required, libraries) = imported_dlls(exe, vec![exe.to_path_buf()], false);
+    // The manifest, not an import, tells version 6 from the one in System32.
+    if required.iter().any(|dll| dll.name == "comctl32.dll")
+        && wants_common_controls_v6(exe)
+        && let Some(dll) = managed_guest_dll("comctl32_v6.dll")
+    {
+        add_with_deps(dll, &mut required);
+    }
     let missing = not_cached(&required);
     if !missing.is_empty() {
         let name = exe
@@ -104,6 +111,15 @@ pub fn ensure_for_exe(exe: &Path) -> Result<()> {
         eprintln!("wie: going on without some DLLs: {error:#}");
     }
     Ok(())
+}
+
+fn wants_common_controls_v6(exe: &Path) -> bool {
+    let Ok(image) = wie_runtime::host::ImageFile::open(exe) else {
+        return false;
+    };
+    wie_pe::pe_map_plan_from_bytes(&image).is_ok_and(|plan| {
+        wie_pe::resources::manifest_wants_common_controls_v6(&image, &plan.sections)
+    })
 }
 
 fn not_cached(dlls: &[&'static GuestDll]) -> Vec<&'static GuestDll> {

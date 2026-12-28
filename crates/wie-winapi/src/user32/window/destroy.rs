@@ -244,6 +244,10 @@ pub fn callback_follow_up(
             word_parameter,
         ),
         OuterReturn::FrameQuery(rect_va) => super::frame::frame_answered(state, engine, rect_va),
+        OuterReturn::TitlePress(window_handle) => {
+            super::frame::title_pressed(state, window_handle);
+            Ok(None)
+        }
         OuterReturn::HitTest { .. } => Ok(super::frame::press_after_hit_test(
             state,
             outer_return,

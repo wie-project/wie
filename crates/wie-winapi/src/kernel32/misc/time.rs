@@ -158,7 +158,7 @@ const DAYLIGHT_DATE: u64 = 152;
 const DAYLIGHT_BIAS: u64 = 168;
 
 /// Write the zone of the Mac as the `TIME_ZONE_INFORMATION` at `base`.
-fn fill_time_zone_information(engine: &mut dyn wie_cpu::CpuEngine, base: u64) -> Result<()> {
+pub fn fill_time_zone_information(engine: &mut dyn wie_cpu::CpuEngine, base: u64) -> Result<()> {
     let zone = time_zone::host();
     let field = |offset| checked_address(base, offset, "TIME_ZONE_INFORMATION");
     for (offset, bias) in [

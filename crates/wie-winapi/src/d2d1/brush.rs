@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 
+use crate::dwrite::finish_f32;
 use crate::guest_memory::{read_bytes, write_u32};
 use crate::{HandlerContext, WinApiHandlerResult};
 
@@ -317,16 +318,8 @@ fn dispatch_collection(
             crate::guest_memory::write_u64(&mut *ctx.engine, out, record.factory)?;
             ctx.finish(S_OK)
         }
-        // 4: GetGradientStopCount(this, count)
-        4 => {
-            let out = ptr_arg(ctx, 1)?;
-            write_u32(
-                &mut *ctx.engine,
-                out,
-                u32::try_from(record.stops.len()).unwrap_or(u32::MAX),
-            )?;
-            ctx.finish(S_OK)
-        }
+        // 4: GetGradientStopCount(this)
+        4 => ctx.finish(u64::try_from(record.stops.len()).unwrap_or(0)),
         // 5: GetGradientStops(this, gradientStops, gradientStopsCount)
         5 => {
             let out = ptr_arg(ctx, 1)?;
@@ -342,18 +335,10 @@ fn dispatch_collection(
             crate::guest_memory::write_bytes(&mut *ctx.engine, out, &bytes)?;
             ctx.finish(S_OK)
         }
-        // 6: GetColorInterpolationMode(this, mode)
-        6 => {
-            let out = ptr_arg(ctx, 1)?;
-            write_u32(&mut *ctx.engine, out, record.color_interpolation)?;
-            ctx.finish(S_OK)
-        }
-        // 7: GetExtendMode(this, mode)
-        7 => {
-            let out = ptr_arg(ctx, 1)?;
-            write_u32(&mut *ctx.engine, out, record.extend_mode)?;
-            ctx.finish(S_OK)
-        }
+        // 6: GetColorInterpolationGamma(this)
+        6 => ctx.finish(u64::from(record.color_interpolation)),
+        // 7: GetExtendMode(this)
+        7 => ctx.finish(u64::from(record.extend_mode)),
         _ => ctx.finish(E_NOTIMPL),
     }
 }
@@ -388,19 +373,17 @@ fn dispatch_brush(
             }
             ctx.finish(S_OK)
         }
-        // 5: GetOpacity(this, opacity)
-        5 => {
-            let extra = ctx
+        // 6: GetOpacity(this)
+        6 => {
+            let opacity = ctx
                 .state
                 .d2d1()
                 .brush(this)
                 .map_or(1.0, BrushRecord::opacity);
-            let out = ptr_arg(ctx, 1)?;
-            write_f32s(&mut *ctx.engine, out, &[extra])?;
-            ctx.finish(S_OK)
+            finish_f32(ctx, opacity)
         }
-        // 6: SetTransform(this, transform)
-        6 => {
+        // 5: SetTransform(this, transform)
+        5 => {
             let matrix = matrix_arg(ctx, 1)?;
             if let Some(brush) = ctx.state.d2d1().brush_mut(this) {
                 match brush {
@@ -457,7 +440,7 @@ fn dispatch_solid(
             };
             let out = ptr_arg(ctx, 1)?;
             super::write_color(&mut *ctx.engine, out, color)?;
-            ctx.finish(S_OK)
+            ctx.finish(out)
         }
         _ => ctx.finish(E_NOTIMPL),
     }
@@ -470,11 +453,11 @@ fn dispatch_linear(
     slot: u8,
 ) -> Result<WinApiHandlerResult> {
     match slot {
-        // 8: GetStartPoint
-        8 | 10 => {
+        // 10: GetStartPoint, 11: GetEndPoint
+        10 | 11 => {
             let value = match ctx.state.d2d1().brush(this) {
                 Some(BrushRecord::Linear { start, end, .. }) => {
-                    if slot == 8 {
+                    if slot == 10 {
                         *start
                     } else {
                         *end
@@ -484,13 +467,13 @@ fn dispatch_linear(
             };
             let out = ptr_arg(ctx, 1)?;
             write_point(&mut *ctx.engine, out, value)?;
-            ctx.finish(S_OK)
+            ctx.finish(out)
         }
-        // 9: SetStartPoint / 11: SetEndPoint
-        9 | 11 => {
+        // 8: SetStartPoint, 9: SetEndPoint
+        8 | 9 => {
             let point = point_arg(ctx, 1)?;
             if let Some(BrushRecord::Linear { start, end, .. }) = ctx.state.d2d1().brush_mut(this) {
-                if slot == 9 {
+                if slot == 8 {
                     *start = point;
                 } else {
                     *end = point;
@@ -523,15 +506,15 @@ fn dispatch_radial(
     slot: u8,
 ) -> Result<WinApiHandlerResult> {
     match slot {
-        // 8/10/12/14: GetCenter, GetGradientOriginOffset, GetRadiusX/GetRadiusY
-        8 | 10 => {
+        // 12: GetCenter, 13: GetGradientOriginOffset
+        12 | 13 => {
             let value = match ctx.state.d2d1().brush(this) {
                 Some(BrushRecord::Radial {
                     center,
                     origin_offset,
                     ..
                 }) => {
-                    if slot == 8 {
+                    if slot == 12 {
                         *center
                     } else {
                         *origin_offset
@@ -541,14 +524,15 @@ fn dispatch_radial(
             };
             let out = ptr_arg(ctx, 1)?;
             write_point(&mut *ctx.engine, out, value)?;
-            ctx.finish(S_OK)
+            ctx.finish(out)
         }
-        12 | 14 => {
+        // 14: GetRadiusX, 15: GetRadiusY
+        14 | 15 => {
             let value = match ctx.state.d2d1().brush(this) {
                 Some(BrushRecord::Radial {
                     radius_x, radius_y, ..
                 }) => {
-                    if slot == 12 {
+                    if slot == 14 {
                         *radius_x
                     } else {
                         *radius_y
@@ -556,12 +540,10 @@ fn dispatch_radial(
                 }
                 _ => 0.0,
             };
-            let out = ptr_arg(ctx, 1)?;
-            write_f32s(&mut *ctx.engine, out, &[value])?;
-            ctx.finish(S_OK)
+            finish_f32(ctx, value)
         }
-        // 9/11: SetCenter / SetGradientOriginOffset
-        9 | 11 => {
+        // 8: SetCenter, 9: SetGradientOriginOffset
+        8 | 9 => {
             let point = point_arg(ctx, 1)?;
             if let Some(BrushRecord::Radial {
                 center,
@@ -569,7 +551,7 @@ fn dispatch_radial(
                 ..
             }) = ctx.state.d2d1().brush_mut(this)
             {
-                if slot == 9 {
+                if slot == 8 {
                     *center = point;
                 } else {
                     *origin_offset = point;
@@ -577,14 +559,14 @@ fn dispatch_radial(
             }
             ctx.finish(S_OK)
         }
-        // 13/15: SetRadiusX / SetRadiusY
-        13 | 15 => {
+        // 10: SetRadiusX, 11: SetRadiusY
+        10 | 11 => {
             let value = f32_arg(ctx, 1)?;
             if let Some(BrushRecord::Radial {
                 radius_x, radius_y, ..
             }) = ctx.state.d2d1().brush_mut(this)
             {
-                if slot == 13 {
+                if slot == 10 {
                     *radius_x = value;
                 } else {
                     *radius_y = value;
@@ -659,9 +641,7 @@ fn dispatch_bitmap_brush(
                 },
                 _ => 0,
             };
-            let out = ptr_arg(ctx, 1)?;
-            write_u32(&mut *ctx.engine, out, value)?;
-            ctx.finish(S_OK)
+            ctx.finish(u64::from(value))
         }
         // 15: GetBitmap(this, bitmap)
         15 => {
@@ -713,14 +693,14 @@ fn dispatch_bitmap(
                     record.height as f32 * 96.0 / dpi_y,
                 ],
             )?;
-            ctx.finish(S_OK)
+            ctx.finish(out)
         }
         // 5: GetPixelSize
         5 => {
             let out = ptr_arg(ctx, 1)?;
             write_u32(&mut *ctx.engine, out, record.width)?;
             write_u32(&mut *ctx.engine, out.saturating_add(4), record.height)?;
-            ctx.finish(S_OK)
+            ctx.finish(out)
         }
         // 6: GetPixelFormat(this, pixelFormat)
         6 => {
@@ -731,7 +711,7 @@ fn dispatch_bitmap(
                 out.saturating_add(4),
                 ALPHA_MODE_PREMULTIPLIED,
             )?;
-            ctx.finish(S_OK)
+            ctx.finish(out)
         }
         // 7: GetDpi
         7 => {

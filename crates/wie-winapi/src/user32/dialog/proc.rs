@@ -151,6 +151,67 @@ fn handle_is_dialog_message_impl(
     }
 }
 
+/// The control `(dialog, control, previous)` asks for among those `offered`
+/// takes, going round at the ends.
+fn next_item(
+    ctx: &mut HandlerContext<'_>,
+    offered: impl Fn(&[crate::WindowRecord], usize) -> std::ops::Range<usize>,
+    wanted_style: u32,
+) -> Result<WinApiHandlerResult> {
+    let dialog = ctx.engine.read_rcx()?;
+    let control = ctx.engine.read_rdx()?;
+    let previous = ctx.engine.read_r8()? & 0xffff_ffff != 0;
+    let windows = &ctx.state.window_state().windows;
+    let children: Vec<crate::WindowRecord> = windows
+        .iter()
+        .filter(|window| window.parent_handle.as_u64() == dialog)
+        .cloned()
+        .collect();
+    let at = children
+        .iter()
+        .position(|child| child.handle.as_u64() == control);
+    let range = offered(&children, at.unwrap_or(0));
+    let usable = |index: &usize| {
+        children.get(*index).is_some_and(|child| {
+            child.visible
+                && child.style & crate::user32::WS_DISABLED == 0
+                && child.style & wanted_style == wanted_style
+        })
+    };
+    let found = match (at, previous) {
+        (None, false) => range.clone().find(usable),
+        (None, true) => range.clone().rev().find(usable),
+        (Some(at), false) => (at + 1..range.end).chain(range.start..=at).find(usable),
+        (Some(at), true) => (range.start..at)
+            .rev()
+            .chain((at..range.end).rev())
+            .find(usable),
+    };
+    let found = found.and_then(|index| children.get(index));
+    ctx.finish(found.map_or(control, |child| child.handle.as_u64()))
+}
+
+/// Handles `USER32.dll!GetNextDlgTabItem(HWND, HWND, BOOL)`.
+pub fn handle_get_next_dlg_tab_item(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    next_item(ctx, |children, _| 0..children.len(), WS_TABSTOP)
+}
+
+/// Handles `USER32.dll!GetNextDlgGroupItem(HWND, HWND, BOOL)`: a group goes from
+/// one control with `WS_GROUP` to the next.
+pub fn handle_get_next_dlg_group_item(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const WS_GROUP: u32 = 0x0002_0000;
+    let group = |children: &[crate::WindowRecord], at: usize| {
+        let starts = |child: &crate::WindowRecord| child.style & WS_GROUP != 0;
+        let start = (0..=at)
+            .rev()
+            .find(|&index| children.get(index).is_some_and(starts));
+        let start = start.unwrap_or(0);
+        let length = children.iter().skip(at + 1).position(starts);
+        start..length.map_or(children.len(), |length| at + 1 + length)
+    };
+    next_item(ctx, group, 0)
+}
+
 /// Advance keyboard focus across a dialog's `WS_TABSTOP` children.
 ///
 /// `reverse` mirrors Shift+Tab. Focus wraps at both ends, matching Windows.

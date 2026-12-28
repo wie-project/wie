@@ -242,10 +242,13 @@ fn ordinal_export_name(name: &str) -> Option<u16> {
 /// a `FALSE` result as a failed process init.
 #[derive(Debug, Clone)]
 pub struct StaticDllMain {
-    /// Guest image base (the `hinstDLL` argument).
+    /// Guest image base.
     pub image_base: u64,
     /// Entry point RVA (nonzero — modules without `DllMain` are not recorded).
     pub entry_rva: u64,
+    /// First argument: `hinstDLL`, or the class name of a
+    /// [`crate::dll_lifecycle::queue_attach`] class registration.
+    pub first_arg: u64,
     /// Module base name for the failure diagnostic ("sdl2.dll").
     pub name: String,
 }
@@ -470,6 +473,9 @@ pub(crate) fn crt_alias_target(normalized_name: &str) -> Option<&'static str> {
     {
         return Some("combase.dll");
     }
+    if normalized_name.starts_with("ext-ms-win-shell32-") {
+        return Some("shell32.dll");
+    }
     if normalized_name.starts_with("api-ms-win-shcore-") {
         return Some("shcore.dll");
     }
@@ -481,6 +487,9 @@ pub(crate) fn crt_alias_target(normalized_name: &str) -> Option<&'static str> {
     // missing function.
     if normalized_name.starts_with("api-ms-win-power-base-") {
         return Some("ntdll.dll");
+    }
+    if normalized_name == "bthprops.cpl" {
+        return Some("bluetoothapis.dll");
     }
     if normalized_name.starts_with("api-ms-win-shell-") {
         return Some("shell32.dll");
@@ -669,11 +678,25 @@ pub fn resolve_process_dll_path(
         }
     }
     search(dll_name).or_else(|| {
-        let added = state.module_state.dll_directories.iter().flatten();
+        let set = state.module_state.dll_directory.iter();
+        let added = set.chain(state.module_state.dll_directories.iter().flatten());
         added
             .filter(|_| !dll_name.contains(['\\', '/', ':']))
             .find_map(|directory| search(&format!("{directory}\\{dll_name}")))
     })
+}
+
+/// The guest path of a DLL that lies in one of the folders the program added to
+/// the search.
+pub(crate) fn loaded_from(state: &crate::WinApiState, host: &std::path::Path) -> Option<String> {
+    let set = state.module_state.dll_directory.iter();
+    let mut added = set.chain(state.module_state.dll_directories.iter().flatten());
+    let name = host.file_name()?.to_str()?;
+    let folder = added.find(|folder| {
+        crate::vfs::guest_path_to_host(&state.file_io.volumes, folder)
+            .is_some_and(|map| Some(map.host.as_path()) == host.parent())
+    })?;
+    Some(format!("{}\\{name}", folder.trim_end_matches(['\\', '/'])))
 }
 
 /// Search for a DLL file across standard Windows search locations.
@@ -1726,11 +1749,13 @@ pub fn resolve_static_guest_import(
     }
 
     let guest_cwd = state.file_io.cwd_utf8();
-    let guest_path = crate::kernel32::resolve_windows_dll_path(
-        &resolved_key,
-        &state.process.main_module_path,
-        &guest_cwd,
-    );
+    let guest_path = loaded_from(state, &host).unwrap_or_else(|| {
+        crate::kernel32::resolve_windows_dll_path(
+            &resolved_key,
+            &state.process.main_module_path,
+            &guest_cwd,
+        )
+    });
 
     // Load the DLL. Its own imports go through the callback: WinAPI libraries
     // resolve via `fake_resolve` (dense or placeholder, as in LoadLibrary);
@@ -1740,6 +1765,7 @@ pub fn resolve_static_guest_import(
     let mut nested_first: Option<u64> = None;
     let mut nested_last: Option<u64> = None;
     let result = load_dll(engine, state, &host, &guest_path, &mut |lib, imp, slot| {
+        let lib = crate::dispatch_table::import_library(lib, imp);
         if !crate::dispatch_table::prefers_native_dll(lib) {
             return fake_resolve(lib, imp, slot);
         }
@@ -1776,7 +1802,7 @@ pub fn resolve_static_guest_import(
 
     crate::dll_lifecycle::record_dependencies(state, &result);
     // Queued after the dependencies, so theirs run first.
-    crate::dll_lifecycle::queue_attach(state, &result, static_dll_mains);
+    crate::dll_lifecycle::queue_attach(engine, state, &result, static_dll_mains);
 
     if let Some(fake_va) = host_export_override(engine, state, library, name, fake_resolve)? {
         return Ok(Some(fake_va));
@@ -1813,8 +1839,7 @@ pub const DLL_PROCESS_DETACH: u32 = 0;
 ///
 /// # Arguments
 /// * `engine` - CPU engine to modify guest state.
-/// * `image_base` - Guest image base of the DLL (the `hinstDLL` argument).
-/// * `entry_rva` - DLL entry point RVA (zero → nothing to call).
+/// * `main` - The DLL, its entry point (RVA zero → nothing to call) and argument.
 /// * `reason` - DllMain reason code (DLL_PROCESS_ATTACH, etc.).
 /// * `reserved` - Reserved parameter (0 for dynamic loads, 1 for static).
 /// * `fake_return_va` - A fake VA in the host-stop hook range that the
@@ -1825,17 +1850,16 @@ pub const DLL_PROCESS_DETACH: u32 = 0;
 /// * `Err` if guest state could not be modified.
 pub fn prepare_dll_main_call(
     engine: &mut dyn CpuEngine,
-    image_base: u64,
-    entry_rva: u64,
+    main: &StaticDllMain,
     reason: u32,
     reserved: u64,
     fake_return_va: u64,
 ) -> Result<()> {
-    if entry_rva == 0 {
+    if main.entry_rva == 0 {
         return Ok(()); // No entry point — nothing to call.
     }
 
-    let entry_va = image_base.wrapping_add(entry_rva);
+    let entry_va = main.image_base.wrapping_add(main.entry_rva);
 
     // Push the fake return address onto the guest stack.
     let rsp = engine
@@ -1851,7 +1875,7 @@ pub fn prepare_dll_main_call(
 
     // Set calling convention registers (Microsoft x64 calling convention).
     engine
-        .write_rcx(image_base)
+        .write_rcx(main.first_arg)
         .context("failed to write RCX (hinstDLL) for DllMain")?;
     engine
         .write_rdx(u64::from(reason))

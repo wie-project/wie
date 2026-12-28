@@ -206,8 +206,9 @@ pub(crate) fn create_window_return_value(lresult: u64, outer_return: OuterReturn
         OuterReturn::Fixed(value) | OuterReturn::Showing { result: value, .. } => value,
         OuterReturn::Destroying(_) | OuterReturn::MovedThenShow { .. } => 1,
         OuterReturn::FileOk(_) => wie_winapi::port::file_dialog_show_result(lresult),
-        // The last three complete no API: two owe a follow-up, one starts over.
+        // These complete no API: the result goes on as it is, to a follow-up if any.
         OuterReturn::Passthrough
+        | OuterReturn::TitlePress(_)
         | OuterReturn::DialogMessage { .. }
         | OuterReturn::FrameQuery(_)
         | OuterReturn::HitTest { .. }

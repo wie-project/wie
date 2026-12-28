@@ -672,26 +672,23 @@ impl super::RuntimeSession {
                     } else {
                         import.name.clone()
                     };
-                    let prefers_native = wie_winapi::port::prefers_native_dll(&import.library);
+                    let library = wie_winapi::port::import_library(&import.library, &name);
+                    let prefers_native = wie_winapi::port::prefers_native_dll(library);
                     // Hybrid/app DLL import: record the IAT slot for pass 2,
                     // which loads the real PE DLL if present on disk and
                     // overwrites the slot. Pass 1 still fills the host/soft
                     // placeholder below so absent hybrid DLLs fall back cleanly.
                     if prefers_native {
                         let slot = import.iat_slot_va;
-                        deferred_guest_imports.push((import.library.clone(), name.clone(), slot));
+                        deferred_guest_imports.push((library.to_owned(), name.clone(), slot));
                         let slot_end = slot.saturating_add(8);
                         deferred_first_slot =
                             Some(deferred_first_slot.map_or(slot, |first| first.min(slot)));
                         deferred_last_slot =
                             Some(deferred_last_slot.map_or(slot_end, |last| last.max(slot_end)));
                     }
-                    let (va, entry) = resolve_import_fake_va(
-                        &import.library,
-                        &name,
-                        import.iat_slot_va,
-                        &mut soft_apis,
-                    )?;
+                    let (va, entry) =
+                        resolve_import_fake_va(library, &name, import.iat_slot_va, &mut soft_apis)?;
                     iat_entries.push(entry);
                     Ok(va)
                 },
@@ -1321,6 +1318,10 @@ impl super::RuntimeSession {
         // optional header, the section table and the root directory.
         let resources = wie_pe::resources::parse_resource_bundle(&pe_bytes, &pe_map_plan.sections);
         winapi_state.set_common_controls_v6(wie_pe::resources::manifest_wants_common_controls_v6(
+            &pe_bytes,
+            &pe_map_plan.sections,
+        ));
+        winapi_state.add_private_assemblies(&wie_pe::resources::manifest_assemblies(
             &pe_bytes,
             &pe_map_plan.sections,
         ));

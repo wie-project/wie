@@ -124,9 +124,9 @@ struct ResourceDir {
 /// One value per image, so a caller that wants several resource types
 /// ([`Self::parse_type`] called repeatedly, or [`parse_resource_bundle`]) resolves the
 /// optional header and the section table once instead of once per type.
-pub(crate) struct ResourceTree<'a> {
+pub(crate) struct ResourceTree<'a, 's> {
     image: &'a [u8],
-    sections: &'a [PeSectionMap],
+    sections: &'s [PeSectionMap],
     root_rva: u32,
     root_off: usize,
     /// File offset one past the section that holds the resource tree.
@@ -138,11 +138,11 @@ pub(crate) struct ResourceTree<'a> {
     extent_end: usize,
 }
 
-impl<'a> ResourceTree<'a> {
+impl<'a, 's> ResourceTree<'a, 's> {
     /// Locate the resource tree of `image`.
     ///
     /// `None` when the image carries no resource directory at all.
-    pub(crate) fn new(image: &'a [u8], sections: &'a [PeSectionMap]) -> Option<Self> {
+    pub(crate) fn new(image: &'a [u8], sections: &'s [PeSectionMap]) -> Option<Self> {
         let root_rva = resource_root_rva(image, sections)?;
         let root_off = rva_to_file(image, sections, root_rva)?;
         let extent_end = section_file_end(sections, root_rva).unwrap_or(image.len());
@@ -350,6 +350,21 @@ pub(crate) fn parse_resource_type<T>(
         Some(tree) => tree.parse_type(type_id, parse_template),
         None => Vec::new(),
     }
+}
+
+/// The id and the bytes of every resource of `type_id`, in directory order. A
+/// named one has the id 0.
+#[must_use]
+pub fn resource_payloads<'a>(
+    image: &'a [u8],
+    sections: &[PeSectionMap],
+    type_id: u16,
+) -> Vec<(u16, &'a [u8])> {
+    let mut found = Vec::new();
+    if let Some(tree) = ResourceTree::new(image, sections) {
+        tree.walk_leaves(type_id, |id, _, bytes| found.push((id, bytes)));
+    }
+    found
 }
 
 /// The template tables the module loader caches, read in one descent.

@@ -176,6 +176,42 @@ pub fn handle_set_rect_empty(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
 }
 
 /// Read one RECT as `(left, top, right, bottom)`.
+/// Handles `USER32.dll!SubtractRect(LPRECT, const RECT *, const RECT *)`: the
+/// first rectangle less the second one, when that leaves a rectangle.
+pub fn handle_subtract_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let out = ctx.engine.read_rcx()?;
+    let first = ctx.engine.read_rdx()?;
+    let second = ctx.engine.read_r8()?;
+    if out == 0 || first == 0 || second == 0 {
+        return ctx.finish(0);
+    }
+    let (mut left, mut top, mut right, mut bottom) = read_rect(ctx.engine, first)?;
+    let cut = read_rect(ctx.engine, second)?;
+    if cut.1 <= top && cut.3 >= bottom && cut.0 < right && cut.2 > left {
+        // It spans the height: a side goes, or everything.
+        if cut.0 <= left {
+            left = cut.2.min(right);
+        } else if cut.2 >= right {
+            right = cut.0;
+        }
+    } else if cut.0 <= left && cut.2 >= right && cut.1 < bottom && cut.3 > top {
+        if cut.1 <= top {
+            top = cut.3.min(bottom);
+        } else if cut.3 >= bottom {
+            bottom = cut.1;
+        }
+    }
+    let filled = left < right && top < bottom;
+    let sides = if filled {
+        [left, top, right, bottom]
+    } else {
+        [0; 4]
+    };
+    let bytes: Vec<u8> = sides.iter().flat_map(|side| side.to_le_bytes()).collect();
+    crate::guest_memory::write_bytes(ctx.engine, out, &bytes)?;
+    ctx.finish(u64::from(filled))
+}
+
 fn read_rect(engine: &mut dyn wie_cpu::CpuEngine, rect_va: u64) -> Result<(i32, i32, i32, i32)> {
     with_typed_read::<WinRect, _, _>(engine, rect_va, |rect| {
         Ok((rect.left, rect.top, rect.right, rect.bottom))

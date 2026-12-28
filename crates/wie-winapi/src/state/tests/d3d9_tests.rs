@@ -71,7 +71,7 @@ fn test_d3d9_caps_declare_pixel_shader_pipeline() {
     assert_eq!(read_u32_at(300), 512, "MaxPixelShader30InstructionSlots");
 }
 
-/// `IDirect3DDevice9::GetDeviceCaps` (vtable slot 20) must report the same
+/// `IDirect3DDevice9::GetDeviceCaps` (vtable slot 7) must report the same
 /// `D3DCAPS9` the `IDirect3D9` surface does — a game that asks the device (the
 /// common path after `CreateDevice`) must see the Shader Model 3.0 levels.
 #[test]

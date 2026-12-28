@@ -76,6 +76,8 @@ crate::soft_dispatch::soft_exports! {
     ("getbestinterface", handle_get_best_interface),
     ("getbestinterfaceex", handle_get_best_interface),
     ("getbestroute2", handle_return_not_supported),
+    ("getextendedtcptable", handle_get_empty_mib_table),
+    ("getextendedudptable", handle_get_empty_mib_table),
     ("getiftable", handle_get_if_table),
     ("getiftable2", handle_get_if_table2),
     ("getinterfaceinfo", handle_get_interface_info),
@@ -101,6 +103,7 @@ crate::soft_dispatch::soft_exports! {
     ("nsigetallparameters", handle_return_not_supported),
     ("nsigetparameter", handle_return_not_supported),
     ("sendarp", handle_return_not_supported),
+    ("getipinterfacetable", handle_return_not_supported),
 }
 
 /// Dispatch an `IPHLPAPI.dll` / `NSI.dll` / `ICMP.dll` export by name.
@@ -538,7 +541,8 @@ fn handle_free_mib_table(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     ctx.finish(0)
 }
 
-/// Shared empty-table handler for `GetTcpTable` / `GetUdpTable` / `GetIpForwardTable`.
+/// Shared empty-table handler for `GetTcpTable`, `GetUdpTable`, their
+/// `GetExtended` forms and `GetIpForwardTable`.
 fn handle_get_empty_mib_table(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let table_ptr = engine.read_rcx()?;

@@ -412,6 +412,17 @@ fn count_status_bar_face(frame: &wie_winapi::port::SurfaceFrame, rows: u32) -> u
     face
 }
 
+/// The left end of the status bar, where notepad writes the caret position.
+fn caret_indicator(frame: &wie_winapi::port::SurfaceFrame) -> Vec<u32> {
+    frame
+        .pixels
+        .chunks(frame.stride as usize)
+        .take(frame.height as usize)
+        .skip(frame.height.saturating_sub(16) as usize)
+        .flat_map(|row| row.iter().take(frame.width as usize / 4).copied())
+        .collect()
+}
+
 /// LIVE-symptom regression: toggling the status bar OFF (View → Status Bar)
 /// must remove the bar from the PUBLISHED frame with NO further input.
 ///
@@ -652,7 +663,6 @@ fn new_resets_status_bar_line_col_to_one() {
     const WM_COMMAND: u32 = 0x0111;
     const WM_CHAR: u32 = 0x0102;
     const CMD_NEW: u32 = 0x100;
-    const SBPART_CURPOS: usize = 0;
 
     let mut session =
         wie_runtime::RuntimeSession::new(&path, wie_winapi::MessageQueueIdlePolicy::YieldOnIdle)
@@ -673,58 +683,51 @@ fn new_resets_status_bar_line_col_to_one() {
         .find(|(_, cls, ..)| cls == "EDIT")
         .map(|(h, ..)| *h)
         .unwrap_or(main);
-    let status_bar = session
-        .guest_windows_snapshot()
-        .iter()
-        .find(|(_, cls, ..)| cls == "msctls_statusbar32")
-        .map(|(h, ..)| *h)
-        .unwrap_or(0);
     assert_ne!(main, 0, "notepad main window exists");
     assert_ne!(edit, 0, "notepad main EDIT exists");
-    assert_ne!(status_bar, 0, "notepad status bar exists");
 
-    // The document-start indicator the guest itself renders, captured BEFORE
-    // any typing. The guest formats this from its RT_STRING STRING_LINE_COLUMN
-    // (0x188), so the text is localized to the host UI language — English
-    // "Line 1, column 1", German "Zeile 1, Spalte 1". Asserting against the
-    // guest's own rendering keeps the intent ("New puts the caret back at the
-    // document start") without pinning a language the test never chose.
-    let mut start_text = handle.status_bar_part_text(status_bar, SBPART_CURPOS);
+    // The document-start indicator as drawn, captured BEFORE any typing: the
+    // pixels hold whatever the language and whichever control draws the bar.
+    let mut start = None;
     for _ in 0..20 {
-        if start_text.is_some() {
-            break;
-        }
         let summary = session
             .run_until_stop(1_000_000)
             .expect("run for the startup indicator");
-        start_text = handle.status_bar_part_text(status_bar, SBPART_CURPOS);
+        start = session
+            .take_frame(main)
+            .as_ref()
+            .map(caret_indicator)
+            .or(start);
         if let EntryTraceTermination::WaitingForMessage = summary.termination {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
-    let start_text = start_text.expect("the status bar must render the startup Ln/Col part");
+    let start = start.expect("the main window must publish a startup frame");
     assert!(
-        !start_text.trim().is_empty(),
+        start.iter().any(|pixel| *pixel & 0xFF < 0x80),
         "the startup Ln/Col indicator must not be blank"
     );
 
     // Type a multi-line document and leave the caret somewhere with a column
-    // > 1, so the pre-New status-bar part differs from {start_text}.
+    // > 1, so the pre-New indicator differs from the startup one.
     for n in 0..3 {
         for ch in format!("line {n}\r").chars() {
             handle.post_message(edit, WM_CHAR, u64::from(ch as u32), 0);
         }
     }
+    let mut before = start.clone();
     for _ in 0..30 {
         let summary = session.run_until_stop(1_000_000).expect("run after typing");
+        before = session
+            .take_frame(main)
+            .as_ref()
+            .map_or(before, caret_indicator);
         if let EntryTraceTermination::WaitingForMessage = summary.termination {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
-    let before_text = handle.status_bar_part_text(status_bar, SBPART_CURPOS);
-    assert_ne!(
-        before_text.as_deref(),
-        Some(start_text.as_str()),
+    assert!(
+        before != start,
         "the typed document must move the indicator away from the document start, \
          or the New reset this test pins has nothing to prove"
     );
@@ -733,11 +736,14 @@ fn new_resets_status_bar_line_col_to_one() {
     // save prompt bridge answers IDNO, so no further input is needed.
     handle.post_message(main, WM_COMMAND, u64::from(CMD_NEW), 0);
 
-    let mut after_text = None;
+    let mut after = before;
     for _ in 0..80 {
         let summary = session.run_until_stop(1_000_000).expect("run after New");
-        after_text = handle.status_bar_part_text(status_bar, SBPART_CURPOS);
-        if after_text.as_deref() == Some(start_text.as_str()) {
+        after = session
+            .take_frame(main)
+            .as_ref()
+            .map_or(after, caret_indicator);
+        if after == start {
             break;
         }
         if let EntryTraceTermination::WaitingForMessage = summary.termination {
@@ -748,13 +754,11 @@ fn new_resets_status_bar_line_col_to_one() {
         prompt_fired.load(std::sync::atomic::Ordering::SeqCst),
         "New on a dirty doc must fire the save prompt (the bridge)"
     );
-    assert_eq!(
-        after_text.as_deref(),
-        Some(start_text.as_str()),
+    assert!(
+        after == start,
         "New must reset the status-bar Ln/Col indicator to the document start \
          on its own pump cycles (the guest refreshes the bar after \
-         SetWindowText(NULL); a stale edit caret makes it read the old \
-         position) — before New it was {before_text:?}"
+         SetWindowText(NULL); a stale edit caret makes it read the old position)"
     );
 }
 

@@ -155,7 +155,7 @@ fn to_screen(state: &mut WinApiState, message: &GuestCallbackRequest) -> Option<
 }
 
 /// The `WM_NCHITTEST` a left press owes the guest before it is delivered, when
-/// the press lands in a window whose caption the guest draws.
+/// the press lands in a window without a host title bar.
 ///
 /// Windows asks for every mouse message. WIE asks only where the answer changes
 /// something: a press that turns out to be on the caption.
@@ -169,9 +169,9 @@ pub(crate) fn hit_test_press(
         return None;
     }
     let root = root_of(state, press.window_handle);
-    if !find_window(state, root.as_u64())?
-        .flags
-        .contains(WindowFlags::GUEST_FRAME)
+    let window = find_window(state, root.as_u64())?;
+    if FrameStyle::from_guest_style(window.style).decorated
+        && !window.flags.contains(WindowFlags::GUEST_FRAME)
     {
         return None;
     }
@@ -225,6 +225,12 @@ pub(super) fn press_after_hit_test(
         (false, false) => (WinMsg::WM_LBUTTONDOWN, word_parameter, long_parameter),
         (false, true) => (WinMsg::WM_LBUTTONDBLCLK, word_parameter, long_parameter),
     };
+    let outer_return = if hit == HTCLIENT && !double && in_title_strip(state, window_handle, screen)
+    {
+        OuterReturn::TitlePress(window_handle)
+    } else {
+        OuterReturn::Passthrough
+    };
     Some(GuestCallbackRequest {
         callback_address,
         window_handle,
@@ -232,8 +238,30 @@ pub(super) fn press_after_hit_test(
         word_parameter,
         long_parameter,
         unicode,
-        outer_return: OuterReturn::Passthrough,
+        outer_return,
     })
+}
+
+/// Whether a screen point is where a Mac window has its title bar, in a window
+/// and not in a tooltip or a menu.
+fn in_title_strip(state: &mut WinApiState, window_handle: u64, screen: u64) -> bool {
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    let root = root_of(state, window_handle);
+    find_window(state, root.as_u64()).is_some_and(|window| {
+        let below = i32::from((screen >> 16) as i16).saturating_sub(window.y);
+        window.extended_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0
+            && (0..crate::dpi::scaled(CAPTION_INSET)).contains(&below)
+    })
+}
+
+/// The guest saw a press at the top of a window that has no title bar for it. As
+/// on a Mac, that moves the window, unless something there took the mouse: a
+/// button, a tab or a text field captures it.
+pub(super) fn title_pressed(state: &mut WinApiState, window_handle: u64) {
+    if state.window_state().capture_window_handle == Hwnd::NULL {
+        begin_move(state, window_handle);
+    }
 }
 
 /// Let the user move the window until the button is released: what

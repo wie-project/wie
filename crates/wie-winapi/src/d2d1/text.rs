@@ -7,16 +7,15 @@
 //! Direct2D is the same font at the same size. A glyph becomes a
 //! [`Paint::Glyph`] draw: a coverage mask multiplied by the brush's colour.
 //!
-//! `DrawGlyphRun` carries no text format, only a font face; the run is drawn with
-//! [`TextFormatSnapshot::glyph_run_default`], because a face handle this module
-//! cannot resolve into a family would otherwise have to be guessed at.
+//! `DrawGlyphRun` carries no text format, only a font face, which may be of a
+//! font file that the guest brought along.
 
 use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::dwrite::TextFormatSnapshot;
-use crate::guest_memory::read_bytes;
+use crate::dwrite::{GlyphMask, TextFormatSnapshot};
+use crate::guest_memory::{read_u16, read_u32, read_u64};
 use crate::guest_string::read_utf16_lossy;
 use crate::{HandlerContext, WinApiHandlerResult};
 
@@ -95,32 +94,56 @@ pub(crate) fn draw_text_layout(
     ctx.finish(S_OK)
 }
 
-/// `DrawGlyphRun(this, baselineOrigin, glyphRun, glyphRunDescription,
-/// measuringMode, baseline)` — the last argument is the brush.
+/// `DrawGlyphRun(this, baselineOrigin, glyphRun, foregroundBrush,
+/// measuringMode)`; `ID2D1DeviceContext`'s own one has the run's description
+/// before the brush.
+///
+/// shortcut: a sideways run is drawn upright.
 pub(crate) fn draw_glyph_run(
     ctx: &mut HandlerContext<'_>,
     this: u64,
+    brush_index: usize,
 ) -> Result<WinApiHandlerResult> {
     let origin = point_arg(ctx, 1)?;
     let run = ptr_arg(ctx, 2)?;
-    let brush = ptr_arg(ctx, 4)?;
-    let (indices, advances) = read_glyph_run(ctx, run)?;
+    let brush = ptr_arg(ctx, brush_index)?;
+    let run = read_glyph_run(ctx, run)?;
     let Some(device) = device_of(ctx, this) else {
         return ctx.finish(E_INVALIDARG);
     };
     let Some(paint) = super::draw::paint_for(ctx, brush, &device) else {
         return ctx.finish(E_INVALIDARG);
     };
-    let format = TextFormatSnapshot::glyph_run_default();
+    let Some(font) = ctx.state.dwrite().d2d_face_font(run.face) else {
+        return ctx.finish(E_INVALIDARG);
+    };
     let mut ops: Vec<DrawOp> = Vec::new();
     let mut pen = origin;
-    for (index, glyph) in indices.iter().enumerate() {
-        let run_advance = emit_glyph(&format, *glyph, pen, &device, &paint, &mut ops);
+    for glyph in run.glyphs {
+        let mask = crate::dwrite::font_glyph_mask(&font, run.em_size, glyph.id);
         // A run without its own advances still moves by the glyph's own.
-        pen.x += advances
-            .get(index)
-            .copied()
-            .unwrap_or(run_advance.unwrap_or(0.0));
+        let advance = glyph
+            .advance
+            .or(mask.as_ref().map(|mask| mask.advance))
+            .unwrap_or(0.0);
+        // The even levels run to the right, the odd ones to the left of the
+        // origin.
+        if run.leftward {
+            pen.x -= advance;
+        }
+        if let Some(mask) = mask {
+            let along = if run.leftward {
+                -glyph.offset.x
+            } else {
+                glyph.offset.x
+            };
+            // `ascenderOffset` is positive above the baseline.
+            let at = Point::new(pen.x + along, pen.y - glyph.offset.y);
+            emit_mask(mask, at, &device, &paint, &mut ops);
+        }
+        if !run.leftward {
+            pen.x += advance;
+        }
     }
     if let Some(target) = ctx.state.d2d1().render_target_mut(this) {
         target.ops.extend(ops);
@@ -243,20 +266,6 @@ fn emit_character(
         format.stretch,
         character,
     );
-    emit_glyph(format, glyph, pen, device, paint, ops);
-    advance_of(format, character)
-}
-
-/// Rasterize one glyph and record its paint, returning the advance its mask
-/// carries.
-fn emit_glyph(
-    format: &TextFormatSnapshot,
-    glyph: u16,
-    pen: Point,
-    device: &Matrix,
-    paint: &Paint,
-    ops: &mut Vec<DrawOp>,
-) -> Option<f32> {
     let mask = crate::dwrite::glyph_mask(
         &format.family,
         format.weight,
@@ -264,9 +273,17 @@ fn emit_glyph(
         format.stretch,
         format.font_size,
         glyph,
-    )?;
+    );
+    if let Some(mask) = mask {
+        emit_mask(mask, pen, device, paint, ops);
+    }
+    advance_of(format, character)
+}
+
+/// Record the paint of one rasterized glyph.
+fn emit_mask(mask: GlyphMask, pen: Point, device: &Matrix, paint: &Paint, ops: &mut Vec<DrawOp>) {
     if mask.width == 0 || mask.height == 0 || mask.coverage.is_empty() {
-        return Some(mask.advance);
+        return;
     }
     let corner = Point::new(pen.x + mask.left as f32, pen.y + mask.top as f32);
     let origin = corner.transform(device);
@@ -306,7 +323,6 @@ fn emit_glyph(
         },
         clip: None,
     });
-    Some(mask.advance)
 }
 
 /// Nearest-sample a coverage mask to a new pixel size.
@@ -339,41 +355,52 @@ fn resample_mask(
     resampled
 }
 
-/// Read a `D2D1_GLYPH_RUN`: `{IDWriteFontFace* fontFace, FLOAT fontSize, const
-/// UINT16* glyphIndices, const FLOAT* glyphAdvances, const D2D1_GLYPH_OFFSET*
-/// glyphOffsets, UINT32 glyphCount, BOOL isSideways, BOOL bidiLevel}` — 48
-/// bytes.
-fn read_glyph_run(ctx: &mut HandlerContext<'_>, address: u64) -> Result<(Vec<u16>, Vec<f32>)> {
-    if address == 0 {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let mut bytes = [0_u8; 48];
-    read_bytes(&mut *ctx.engine, address, &mut bytes)?;
-    let word = |offset: usize| -> u64 {
-        let mut raw = [0_u8; 8];
-        if let Some(slice) = bytes.get(offset..offset + 8) {
-            raw.copy_from_slice(slice);
-        }
-        u64::from_le_bytes(raw)
-    };
-    let indices_address = word(16);
-    let advances_address = word(24);
-    let mut count_bytes = [0_u8; 4];
-    count_bytes.copy_from_slice(&bytes[40..44]);
-    let count = usize::try_from(u32::from_le_bytes(count_bytes))
-        .unwrap_or(0)
-        .min(4096);
-    let mut indices = Vec::with_capacity(count);
-    let mut advances = Vec::with_capacity(count);
-    for index in 0..count {
-        let element = indices_address.saturating_add((index as u64).saturating_mul(2));
-        indices.push(crate::guest_memory::read_u16(&mut *ctx.engine, element).unwrap_or(0));
-        let advance_address = advances_address.saturating_add((index as u64).saturating_mul(4));
-        advances.push(super::read_f32s::<1>(&mut *ctx.engine, advance_address)?[0]);
-    }
-    Ok((indices, advances))
+struct GlyphRun {
+    face: u64,
+    em_size: f32,
+    glyphs: Vec<RunGlyph>,
+    /// An odd `bidiLevel`.
+    leftward: bool,
 }
 
-/// The brush argument index `DrawText` and `DrawGlyphRun` disagree about, kept
-/// named so the two call sites read as the ABI they are.
-const _: () = ();
+struct RunGlyph {
+    id: u16,
+    advance: Option<f32>,
+    /// `advanceOffset` and `ascenderOffset`.
+    offset: Point,
+}
+
+/// Read the `DWRITE_GLYPH_RUN` (`dwrite.h`) at `address`: `fontFace`,
+/// `fontEmSize` at 8, `glyphCount` at 12, `glyphIndices` at 16,
+/// `glyphAdvances` at 24, `glyphOffsets` at 32 (both may be NULL),
+/// `isSideways` at 40 and `bidiLevel` at 44.
+fn read_glyph_run(ctx: &mut HandlerContext<'_>, address: u64) -> Result<GlyphRun> {
+    let engine = &mut *ctx.engine;
+    let field = |offset: u64| address.wrapping_add(offset);
+    let indices = read_u64(engine, field(16))?;
+    let advances = read_u64(engine, field(24))?;
+    let offsets = read_u64(engine, field(32))?;
+    let count = u64::from(read_u32(engine, field(12))?).min(4096);
+    let mut glyphs = Vec::new();
+    for index in 0..count {
+        let advance = match advances {
+            0 => None,
+            at => Some(super::read_f32s::<1>(engine, at.wrapping_add(index * 4))?[0]),
+        };
+        let [x, y] = match offsets {
+            0 => [0.0; 2],
+            at => super::read_f32s::<2>(engine, at.wrapping_add(index * 8))?,
+        };
+        glyphs.push(RunGlyph {
+            id: read_u16(engine, indices.wrapping_add(index * 2))?,
+            advance,
+            offset: Point::new(x, y),
+        });
+    }
+    Ok(GlyphRun {
+        face: read_u64(engine, address)?,
+        em_size: super::read_f32s::<1>(engine, field(8))?[0],
+        glyphs,
+        leftward: read_u32(engine, field(44))? & 1 != 0,
+    })
+}

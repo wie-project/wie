@@ -794,7 +794,8 @@ pub fn handle_get_system_wow64_directory_w(
     ctx.state.set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
     ctx.finish(0)
 }
-/// Handles `KERNEL32.dll!GetWindowsDirectoryW`.
+/// Handles `KERNEL32.dll!GetWindowsDirectoryW` and `GetSystemWindowsDirectoryW`,
+/// which differ only on a terminal server.
 pub fn handle_get_windows_directory_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     write_fixed_dir_w(ctx, crate::vfs::GUEST_WINDOWS_DIR)
 }

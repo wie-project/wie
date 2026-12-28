@@ -28,8 +28,8 @@
 use super::super::ir::{
     AtomicOp, BinOp, Condition, ConstantBuffer, ConvertOp, Dest, DomainLayout, DoubleOp,
     GeometryLayout, HullLayout, InfoKind, InputPrimitive, IrExpr, IrStmt, LANES, Level, MASK_ALL,
-    OutputTopology, PatchConstant, Sampler, ShaderModule, SwitchCase, TerOp, Texture, TextureShape,
-    Uav, UavKind, UnOp, WriteMask,
+    OutputTopology, PatchConstant, SRV_BUFFER, Sampler, ShaderModule, SwitchCase, TerOp, Texture,
+    TextureShape, Uav, UavKind, UnOp, WriteMask,
 };
 use super::super::tessellator::{Domain, OutputPrimitive, Partitioning};
 use super::super::{ComponentType, ShaderError, ShaderStage, SignatureParam};
@@ -139,6 +139,7 @@ pub(super) fn decode_program(
     let mut tokenizer = Tokenizer {
         words: stream,
         position: 2,
+        instruction_end: 0,
         module: ShaderModule::new(stage, (major, minor)),
         opcode: OP_ADD,
         frames: vec![Frame {
@@ -179,6 +180,8 @@ pub(super) fn decode_program(
 pub(super) struct Tokenizer {
     pub(super) words: Vec<u32>,
     pub(super) position: usize,
+    /// One past the last word of the instruction being decoded.
+    instruction_end: usize,
     pub(super) module: ShaderModule,
     /// The opcode whose operands are being decoded, which decides how an
     /// operand modifier's `_neg` negates (float sign bit or two's complement).
@@ -285,6 +288,7 @@ impl Tokenizer {
             if length == 0 {
                 return Err(malformed(format!("opcode {opcode} declares zero length")));
             }
+            self.instruction_end = start.saturating_add(length);
             let extended = self.extended_tokens(token)?;
             let stop = self.instruction(opcode, token, length, extended)?;
             let end = start.saturating_add(length);
@@ -1083,9 +1087,18 @@ impl Tokenizer {
                     });
                 }
             }
-            OP_DCL_RESOURCE | OP_DCL_RESOURCE_RAW | OP_DCL_RESOURCE_STRUCTURED => {
+            OP_DCL_RESOURCE => {
                 let register = self.binding_register(&[register::RESOURCE])?;
                 self.declare_texture(register, extended.dimension);
+            }
+            OP_DCL_RESOURCE_RAW => {
+                let register = self.binding_register(&[register::RESOURCE])?;
+                self.declare_uav(register | SRV_BUFFER, UavKind::Raw { stride: 4 });
+            }
+            OP_DCL_RESOURCE_STRUCTURED => {
+                let register = self.binding_register(&[register::RESOURCE])?;
+                let stride = self.declared_stride(extended)?;
+                self.declare_uav(register | SRV_BUFFER, UavKind::Structured { stride });
             }
             OP_DCL_UAV_TYPED => {
                 let register = self.binding_register(&[register::UAV])?;
@@ -1106,12 +1119,8 @@ impl Tokenizer {
             }
             OP_DCL_UAV_STRUCTURED => {
                 let register = self.binding_register(&[register::UAV])?;
-                self.declare_uav(
-                    register,
-                    UavKind::Structured {
-                        stride: extended.stride.unwrap_or(16).max(4),
-                    },
-                );
+                let stride = self.declared_stride(extended)?;
+                self.declare_uav(register, UavKind::Structured { stride });
             }
             OP_DCL_INPUT | OP_DCL_INPUT_SGV | OP_DCL_INPUT_SIV | OP_DCL_INPUT_PS
             | OP_DCL_INPUT_PS_SGV | OP_DCL_INPUT_PS_SIV => {
@@ -1411,6 +1420,17 @@ impl Tokenizer {
         });
     }
 
+    /// The stride a `dcl_*_structured` declares, in bytes: the word after the
+    /// register.
+    fn declared_stride(&mut self, extended: Extended) -> Result<u32, ShaderError> {
+        let stride = if self.position < self.instruction_end {
+            self.word()?
+        } else {
+            extended.stride.unwrap_or(16)
+        };
+        Ok(stride.max(4))
+    }
+
     /// Record a UAV declaration.
     fn declare_uav(&mut self, register: u32, kind: UavKind) {
         if self
@@ -1694,7 +1714,7 @@ impl Tokenizer {
             let offset = self.source()?;
             (element, Some(offset))
         };
-        let (register, lanes) = self.read_binding(&[register::UAV])?;
+        let (register, lanes) = self.read_buffer_binding()?;
         let word = self.word_address(register, element, raw, offset)?;
         let value = IrExpr::BufferRead {
             register,

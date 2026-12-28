@@ -669,7 +669,7 @@ crate::soft_dispatch::soft_exports! {
     ("timesetevent", handle_time_set_event),
     ("waveinaddbuffer", wave_in::handle_wave_in_add_buffer),
     ("waveinclose", wave_in::handle_wave_in_close),
-    ("waveingetdevcapsw", wave_in::handle_wave_in_get_dev_caps_w),
+    ("waveingetdevcapsw", wave_in::handle_wave_in_get_dev_caps::<true>),
     ("waveingeterrortextw", handle_wave_out_get_error_text_w),
     ("waveingetnumdevs", wave_in::handle_wave_in_get_num_devs),
     ("waveinmessage", handle_wave_out_message),
@@ -680,7 +680,7 @@ crate::soft_dispatch::soft_exports! {
     ("waveinstop", wave_in::handle_wave_in_stop),
     ("waveinunprepareheader", handle_wave_out_unprepare_header),
     ("waveoutclose", handle_wave_out_close),
-    ("waveoutgetdevcapsw", handle_wave_out_get_dev_caps_w),
+    ("waveoutgetdevcapsw", handle_wave_out_get_dev_caps::<true>),
     ("waveoutgeterrortextw", handle_wave_out_get_error_text_w),
     ("waveoutgetnumdevs", handle_wave_out_get_num_devs),
     ("waveoutgetposition", handle_wave_out_get_position),
@@ -692,6 +692,18 @@ crate::soft_dispatch::soft_exports! {
     ("waveoutrestart", handle_wave_out_restart),
     ("waveoutunprepareheader", handle_wave_out_unprepare_header),
     ("waveoutwrite", handle_wave_out_write),
+    ("midiinaddbuffer", handle_midi_no_driver),
+    ("midiinmessage", handle_midi_no_driver),
+    ("midiinprepareheader", handle_midi_no_driver),
+    ("midiinreset", handle_midi_no_driver),
+    ("midiinunprepareheader", handle_midi_no_driver),
+    ("midioutclose", handle_midi_no_driver),
+    ("midioutlongmsg", handle_midi_no_driver),
+    ("midioutmessage", handle_midi_no_driver),
+    ("midioutopen", handle_midi_no_driver),
+    ("playsoundw", handle_play_sound),
+    ("waveingetdevcapsa", wave_in::handle_wave_in_get_dev_caps::<false>),
+    ("waveoutgetdevcapsa", handle_wave_out_get_dev_caps::<false>),
 }
 
 /// Dispatch a `WINMM.dll` export by name (case-insensitive) — the string
@@ -1094,36 +1106,48 @@ const MMSYSERR_NODRIVER: u64 = 6;
 
 /// Handles `WINMM.dll!waveOutGetDevCapsW` — the single fake wave-out device's
 /// capabilities (kept consistent with `waveOutGetNumDevs` = 1).
-pub fn handle_wave_out_get_dev_caps_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let _device_id = engine
-        .read_rcx()
-        .context("failed to read RCX for waveOutGetDevCapsW")?;
-    let caps_va = engine
-        .read_rdx()
-        .context("failed to read RDX for waveOutGetDevCapsW")?;
-    let _caps_size = engine
-        .read_r8()
-        .context("failed to read R8 for waveOutGetDevCapsW")?;
+pub fn handle_wave_out_get_dev_caps<const WIDE: bool>(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let (caps_va, size) = (ctx.engine.read_rdx()?, ctx.engine.read_r8()? & 0xffff_ffff);
     if caps_va == 0 {
         return ctx.finish(MMSYSERR_INVALPARAM);
     }
-    // WAVEOUTCAPSW (84 bytes): wMid@0, wPid@2, vDriverVersion@4, dwFormats@8,
-    // wChannels@12, wReserved1@14, dwSupport@16, wszPname[32]@20.
-    let mut caps = [0_u8; 84];
-    caps[8..12].copy_from_slice(&0xFFFF_u32.to_le_bytes()); // all WAVE_FORMAT_* bits
-    caps[12..14].copy_from_slice(&2_u16.to_le_bytes()); // stereo
-    let name = "WIE Virtual Audio";
-    for (i, b) in name.encode_utf16().enumerate() {
-        let offset = 20 + i * 2;
-        if offset + 2 <= caps.len() {
-            caps[offset..offset + 2].copy_from_slice(&b.to_le_bytes());
-        }
-    }
-    engine
-        .mem_write(caps_va, &caps)
-        .context("failed to write WAVEOUTCAPSW")?;
+    write_wave_caps::<WIDE>(ctx, caps_va, size, "WIE Virtual Audio")?;
     ctx.finish(MMSYSERR_NOERROR)
+}
+
+/// Write the first `size` bytes of a `WAVEOUTCAPS`, or of the `WAVEINCAPS` that
+/// is the same without the last field: `wMid`, `wPid`, `vDriverVersion`,
+/// `szPname[32]`, `dwFormats`, `wChannels`, `wReserved1`, `dwSupport`.
+fn write_wave_caps<const WIDE: bool>(
+    ctx: &mut HandlerContext<'_>,
+    caps_va: u64,
+    size: u64,
+    name: &str,
+) -> Result<()> {
+    let mut caps = vec![0_u8; 8];
+    if WIDE {
+        caps.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        caps.resize(72, 0);
+    } else {
+        caps.extend_from_slice(name.as_bytes());
+        caps.resize(40, 0);
+    }
+    caps.extend_from_slice(&0xFFFF_u32.to_le_bytes()); // every WAVE_FORMAT_*
+    caps.extend_from_slice(&2_u32.to_le_bytes()); // stereo
+    caps.extend_from_slice(&0_u32.to_le_bytes());
+    let size = usize::try_from(size).unwrap_or(0).min(caps.len());
+    ctx.engine
+        .mem_write(caps_va, caps.get(..size).unwrap_or(&caps))
+        .context("failed to write the wave device's description")
+}
+
+/// `PlaySoundW(name, module, flags)`.
+///
+/// shortcut: silent, play the file when a program's sounds are missed.
+fn handle_play_sound(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(1)
 }
 
 /// `MMSYSERR_NOTSUPPORTED` — the driver does not implement the message.

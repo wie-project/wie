@@ -9,8 +9,10 @@ use crate::win64_args::arg;
 use crate::{HandlerContext, RegistryKey, WinApiHandlerResult, WinApiState};
 use anyhow::{Context, Result};
 
+mod compat;
 pub(crate) mod crypt;
 pub(crate) mod etw;
+pub(crate) use compat::EXPORTS as COMPAT_EXPORTS;
 mod lsa;
 pub(crate) mod security;
 pub mod services;
@@ -511,7 +513,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "gettokeninformation" => handle_get_token_information,
 
         "lookupaccountnamew" => lsa::handle_lookup_account_name_w,
-        "lookupaccountsidw" => handle_lookup_account_sid_w,
+        "lookupaccountsidw" => handle_lookup_account_sid::<true>,
 
         "lsaclose" => lsa::handle_close,
 
@@ -595,7 +597,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "equalsid" => security::handle_equal_sid,
 
-        "convertsidtostringsidw" => security::handle_convert_sid_to_string_sid_w,
+        "convertsidtostringsidw" => security::handle_convert_sid_to_string_sid::<true>,
 
         "convertstringsidtosidw" => security::handle_convert_string_sid_to_sid_w,
 
@@ -697,7 +699,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "regnotifychangekeyvalue" => handle_reg_notify_change_key_value,
 
-        _ => return None,
+        _ => return crate::soft_dispatch::find(compat::DISPATCH, name),
     };
     Some(handler)
 }
@@ -1202,7 +1204,9 @@ fn handle_privilege_check(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 }
 
 /// `BOOL LookupAccountSidW(LPCWSTR, PSID, LPWSTR, LPDWORD, LPWSTR, LPDWORD, PSID_NAME_USE)`.
-fn handle_lookup_account_sid_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+fn handle_lookup_account_sid<const WIDE: bool>(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
     const SID_TYPE_USER: u32 = 1;
     let engine = &mut *ctx.engine;
     let _system = engine.read_rcx()?;
@@ -1244,22 +1248,21 @@ fn handle_lookup_account_sid_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         return ctx.finish(0);
     }
 
-    let mut name_bytes = Vec::with_capacity(usize::try_from(name_needed).unwrap_or(5) * 2);
-    for u in &name_units {
-        name_bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    name_bytes.extend_from_slice(&0_u16.to_le_bytes());
+    // Both names are ASCII.
+    let text = |units: &[u16]| -> Vec<u8> {
+        let units = units.iter().chain(&[0]);
+        match WIDE {
+            true => units.flat_map(|unit| unit.to_le_bytes()).collect(),
+            false => units
+                .map(|unit| u8::try_from(*unit).unwrap_or(b'?'))
+                .collect(),
+        }
+    };
     if name_va != 0 {
-        engine.mem_write(name_va, &name_bytes)?;
+        engine.mem_write(name_va, &text(&name_units))?;
     }
-
-    let mut domain_bytes = Vec::with_capacity(usize::try_from(domain_needed).unwrap_or(4) * 2);
-    for u in &domain_units {
-        domain_bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    domain_bytes.extend_from_slice(&0_u16.to_le_bytes());
     if domain_va != 0 {
-        engine.mem_write(domain_va, &domain_bytes)?;
+        engine.mem_write(domain_va, &text(&domain_units))?;
     }
 
     write_guest_u32(
@@ -2191,7 +2194,7 @@ pub fn handle_reg_set_value_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
 /// Shared `RegSetValueEx` body — stores the raw bytes exactly as given
 /// (`REG_SZ` keeps its terminating NUL, `REG_DWORD` its 4 bytes) and writes the
 /// whole hive through to disk so the value survives a relaunch.
-fn set_registry_value(
+pub(crate) fn set_registry_value(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
     key: u64,
@@ -2558,18 +2561,11 @@ fn handle_reg_query_info_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     if registry_key_full_path(state, key).is_none() {
         return return_status(engine, ERROR_INVALID_HANDLE);
     }
-    let subkey_count = state
-        .process
-        .registry_keys
+    let subkeys = subkeys_of(state, key);
+    let subkey_count = u32::try_from(subkeys.len()).unwrap_or(u32::MAX);
+    let max_subkey_len = subkeys
         .iter()
-        .filter(|k| k.parent == key)
-        .count() as u32;
-    let max_subkey_len = state
-        .process
-        .registry_keys
-        .iter()
-        .filter(|k| k.parent == key)
-        .map(|k| k.subkey.len() as u32)
+        .map(|name| u32::try_from(name.encode_utf16().count()).unwrap_or(u32::MAX))
         .max()
         .unwrap_or(0);
 
@@ -2796,30 +2792,38 @@ fn handle_reg_enum_key(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinAp
     return_status(ctx.engine, status)
 }
 
-/// The name of subkey number `index` of `hkey`: the open in-memory subkeys, then
-/// the persisted and seeded ones.
+/// The name of subkey number `index` of `hkey`.
 fn subkey_at(state: &mut WinApiState, hkey: u64, index: u64) -> Option<String> {
-    let mut subkeys: Vec<String> = state
-        .process
-        .registry_keys
-        .iter()
-        .filter(|k| k.parent == hkey)
-        .map(|k| k.subkey.clone())
-        .collect();
+    let mut subkeys = subkeys_of(state, hkey);
+    let index = usize::try_from(index).ok()?;
+    (index < subkeys.len()).then(|| subkeys.swap_remove(index))
+}
+
+/// The names of the keys directly under `hkey`: the open in-memory ones, then
+/// the persisted and seeded ones.
+fn subkeys_of(state: &mut WinApiState, hkey: u64) -> Vec<String> {
+    let mut subkeys: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        if !name.is_empty() && !subkeys.iter().any(|k| k.eq_ignore_ascii_case(name)) {
+            subkeys.push(name.to_owned());
+        }
+    };
+    for key in &state.process.registry_keys {
+        // A key may have been opened by a path of several levels.
+        if key.parent == hkey {
+            add(key.subkey.split('\\').next().unwrap_or_default());
+        }
+    }
     if let Some(parent_path) = registry_key_full_path(state, hkey) {
         let root = state.file_io.bottle_root.clone();
         let store = state.registry();
         store.ensure_loaded(root.as_deref());
         store.ensure_virtual_subtree(&parent_path);
         for child in store.subkeys(&parent_path) {
-            if !subkeys.iter().any(|k| k.eq_ignore_ascii_case(&child)) {
-                subkeys.push(child);
-            }
+            add(&child);
         }
     }
-
-    let index = usize::try_from(index).ok()?;
-    (index < subkeys.len()).then(|| subkeys.swap_remove(index))
+    subkeys
 }
 
 /// Write a key's name into a buffer of `capacity` characters. Its length without

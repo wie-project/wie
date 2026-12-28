@@ -1,12 +1,13 @@
 //! Overlapped calls on a socket that a completion port hears of.
 //!
-//! .NET and libuv start a `ConnectEx` or a `WSARecv`, go back to their loop and
-//! learn the outcome from `GetQueuedCompletionStatus`. A receive with nothing
-//! to read is kept here with a watch that wakes the port; the thread that waits
-//! on the port then does the read, since only a handler reaches guest memory.
+//! .NET, libuv and Dart start a `ConnectEx`, an `AcceptEx` or a `WSARecv`, go
+//! back to their loop and learn the outcome from `GetQueuedCompletionStatus`. A
+//! receive with nothing to read is kept here with a watch that wakes the port;
+//! the thread that waits on the port then does the read, since only a handler
+//! reaches guest memory. An accept without a caller is kept the same way.
 //!
-//! shortcut: a call on a socket without a port is not kept: `ConnectEx` fails
-//! there and a receive parks its thread. `AcceptEx` is missing. Add them when a
+//! shortcut: a call on a socket without a port is not kept: `ConnectEx` and
+//! `AcceptEx` fail there and a receive parks its thread. Add them when a
 //! program needs them.
 
 use std::io::Write;
@@ -26,7 +27,7 @@ use super::{
     read_guest_sockaddr, read_io_buffer, read_wsa_recv_flags, write_guest_sockaddr,
     wsa_error_from_io,
 };
-use crate::guest_memory::{read_u32, read_u64, write_u32};
+use crate::guest_memory::{read_u32, read_u64, write_u32, write_u64};
 use crate::kernel32::low_u32;
 use crate::kernel32::os_floor::{
     completion_port_for, finish_on_port, packet_ntstatus, write_overlapped,
@@ -37,6 +38,18 @@ use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 /// `WSAID_CONNECTEX` as it lies in guest memory.
 const CONNECTEX_ID: [u8; 16] = [
     0xB9, 0x07, 0xA2, 0x25, 0xF3, 0xDD, 0x60, 0x46, 0x8E, 0xE9, 0x76, 0xE5, 0x8C, 0x74, 0x06, 0x3E,
+];
+/// `WSAID_ACCEPTEX` as it lies in guest memory.
+const ACCEPTEX_ID: [u8; 16] = [
+    0xF1, 0x7D, 0x36, 0xB5, 0xAC, 0xCB, 0xCF, 0x11, 0x95, 0xCA, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92,
+];
+/// `WSAID_GETACCEPTEXSOCKADDRS` as it lies in guest memory.
+const GETACCEPTEXSOCKADDRS_ID: [u8; 16] = [
+    0xF2, 0x7D, 0x36, 0xB5, 0xAC, 0xCB, 0xCF, 0x11, 0x95, 0xCA, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92,
+];
+/// `WSAID_DISCONNECTEX` as it lies in guest memory.
+const DISCONNECTEX_ID: [u8; 16] = [
+    0x11, 0x2E, 0xDA, 0x7F, 0x30, 0x86, 0x6F, 0x43, 0xA0, 0x31, 0xF5, 0x36, 0xA6, 0xEE, 0xC1, 0x57,
 ];
 /// `ERROR_OPERATION_ABORTED`: a cancelled call, or one whose socket was closed.
 const ABORTED: u32 = 995;
@@ -62,6 +75,19 @@ enum Kind {
         into: Destination,
         _watch: Option<HostWatch>,
     },
+    Accept {
+        into: Accepted,
+        _watch: Option<HostWatch>,
+    },
+}
+
+/// Where an `AcceptEx` puts the connection.
+#[derive(Debug, Clone, Copy)]
+struct Accepted {
+    socket: u64,
+    /// The two addresses in the caller's buffer.
+    local: u64,
+    remote: u64,
 }
 
 /// Where a receive puts what it reads.
@@ -79,13 +105,17 @@ struct Destination {
 pub(super) fn extension_function(ctx: &mut HandlerContext<'_>, id_va: u64) -> Result<Option<u64>> {
     let mut id = [0_u8; 16];
     ctx.engine.mem_read(id_va, &mut id)?;
-    if id != CONNECTEX_ID {
-        return Ok(None);
-    }
+    let name = match id {
+        CONNECTEX_ID => "ConnectEx",
+        ACCEPTEX_ID => "AcceptEx",
+        GETACCEPTEXSOCKADDRS_ID => "GetAcceptExSockaddrs",
+        DISCONNECTEX_ID => "DisconnectEx",
+        _ => return Ok(None),
+    };
     let Some(mut resolver) = ctx.state.module_state.import_resolver.clone() else {
         return Ok(None);
     };
-    resolver.resolve("WS2_32.dll", "ConnectEx", 0).map(Some)
+    resolver.resolve("WS2_32.dll", name, 0).map(Some)
 }
 
 /// `BOOL ConnectEx(SOCKET s, const sockaddr *name, int namelen, PVOID
@@ -172,6 +202,162 @@ fn start_connect(ctx: &mut HandlerContext<'_>) -> Result<u32> {
         kind: Kind::Connect { attempt, sent },
     });
     Ok(WSA_IO_PENDING)
+}
+
+/// `BOOL AcceptEx(SOCKET sListenSocket, SOCKET sAcceptSocket, PVOID
+/// lpOutputBuffer, DWORD dwReceiveDataLength, DWORD dwLocalAddressLength, DWORD
+/// dwRemoteAddressLength, LPDWORD lpdwBytesReceived, LPOVERLAPPED)`
+pub(super) fn handle_accept_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    match start_accept(ctx)? {
+        0 => finish(ctx.engine, 1),
+        code => {
+            ctx.state.set_last_error(code);
+            finish(ctx.engine, 0)
+        }
+    }
+}
+
+/// Take a caller that is there or wait for one; the result is a Winsock code.
+///
+/// shortcut: an accept that also wants the first data is refused. libuv, Dart
+/// and Go ask for none.
+fn start_accept(ctx: &mut HandlerContext<'_>) -> Result<u32> {
+    let listener = ctx.engine.read_rcx()?;
+    let socket = ctx.engine.read_rdx()?;
+    let buffer = ctx.engine.read_r8()?;
+    let data_length = low_u32(ctx.engine.read_r9()?, "AcceptEx dwReceiveDataLength")?;
+    let local_length = low_u32(arg(ctx.engine, 4)?, "AcceptEx dwLocalAddressLength")?;
+    let overlapped = arg(ctx.engine, 7)?;
+    if buffer == 0 {
+        return Ok(WSAEFAULT);
+    }
+    let Some(association) = completion_port_for(ctx.engine, ctx.state, listener, overlapped) else {
+        return Ok(WSAEOPNOTSUPP);
+    };
+    let Some(port) = ctx.state.kernel.sync.port(association.0).cloned() else {
+        return Ok(WSAEOPNOTSUPP);
+    };
+    if data_length != 0 {
+        return Ok(WSAEOPNOTSUPP);
+    }
+    let into = Accepted {
+        socket,
+        local: buffer,
+        remote: buffer.wrapping_add(u64::from(local_length)),
+    };
+    match accept(ctx.engine, ctx.state.ws2(), listener, into)? {
+        Ok(bytes) => {
+            finish_on_port(ctx.engine, ctx.state, association, overlapped, 0, bytes);
+            Ok(0)
+        }
+        Err(WSAEWOULDBLOCK) => {
+            write_overlapped(ctx.engine, overlapped, super::STATUS_PENDING, 0);
+            let winsock = ctx.state.ws2();
+            let watch = match watch(winsock, listener, port.wake_queue()) {
+                Ok(watch) => watch,
+                Err(error) => return Ok(wsa_error_from_io(&error)),
+            };
+            winsock.pending_calls.push(PendingCall {
+                socket: listener,
+                association,
+                overlapped,
+                kind: Kind::Accept {
+                    into,
+                    _watch: watch,
+                },
+            });
+            Ok(WSA_IO_PENDING)
+        }
+        Err(code) => Ok(code),
+    }
+}
+
+/// Give the next caller of `listener` to the socket the program made for it.
+/// The inner error is a Winsock code, `WSAEWOULDBLOCK` without a caller.
+fn accept(
+    engine: &mut dyn CpuEngine,
+    winsock: &mut super::Ws2State,
+    listener: u64,
+    into: Accepted,
+) -> Result<std::result::Result<u32, u32>> {
+    match winsock.sockets.get(&into.socket) {
+        Some(HostSocket::Unbound {
+            kind: SocketKind::Stream,
+            ..
+        }) => {}
+        Some(_) => return Ok(Err(WSAEINVAL)),
+        None => return Ok(Err(WSAENOTSOCK)),
+    }
+    if !matches!(
+        winsock.sockets.get(&listener),
+        Some(HostSocket::TcpListener(_))
+    ) {
+        return Ok(Err(WSAEINVAL));
+    }
+    // The look takes the caller off the host's queue.
+    if !winsock.is_readable(listener) {
+        return Ok(Err(WSAEWOULDBLOCK));
+    }
+    let waiting = winsock.pending_accepts.get_mut(&listener);
+    let Some(stream) = waiting.and_then(Vec::pop) else {
+        return Ok(Err(WSAEWOULDBLOCK));
+    };
+    for (va, address) in [
+        (into.local, stream.local_addr()),
+        (into.remote, stream.peer_addr()),
+    ] {
+        if let Ok(address) = address {
+            let address = GuestSockAddr::from_socket_addr(address);
+            if let Err(code) = write_guest_sockaddr(engine, va, 0, address)? {
+                return Ok(Err(code));
+            }
+        }
+    }
+    winsock
+        .sockets
+        .insert(into.socket, HostSocket::TcpStream(stream));
+    Ok(Ok(0))
+}
+
+/// `void GetAcceptExSockaddrs(PVOID lpOutputBuffer, DWORD dwReceiveDataLength,
+/// DWORD dwLocalAddressLength, DWORD dwRemoteAddressLength, LPSOCKADDR *local,
+/// LPINT localLength, LPSOCKADDR *remote, LPINT remoteLength)`
+pub(super) fn handle_get_accept_ex_sockaddrs(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let low = |value: u64| value & u64::from(u32::MAX);
+    let local = ctx
+        .engine
+        .read_rcx()?
+        .wrapping_add(low(ctx.engine.read_rdx()?));
+    let remote = local.wrapping_add(low(ctx.engine.read_r8()?));
+    for (address, out, length_out) in [(local, 4, 5), (remote, 6, 7)] {
+        let (out, length_out) = (arg(ctx.engine, out)?, arg(ctx.engine, length_out)?);
+        let family = crate::guest_memory::read_u16(ctx.engine, address)?;
+        let length = if family == AF_INET6 { 28 } else { 16 };
+        write_u64(ctx.engine, out, address)?;
+        write_u32(ctx.engine, length_out, length)?;
+    }
+    finish(ctx.engine, 0)
+}
+
+/// `BOOL DisconnectEx(SOCKET, LPOVERLAPPED, DWORD dwFlags, DWORD dwReserved)`:
+/// both directions are closed, and an overlapped call hears of it on its port.
+///
+/// shortcut: `TF_REUSE_SOCKET` is not honoured, the socket cannot connect again.
+pub(super) fn handle_disconnect_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let socket = ctx.engine.read_rcx()?;
+    let overlapped = ctx.engine.read_rdx()?;
+    let Some(HostSocket::TcpStream(stream)) = ctx.state.ws2().sockets.get(&socket) else {
+        ctx.state.set_last_error(WSAENOTCONN);
+        return finish(ctx.engine, 0);
+    };
+    // A peer that is gone already is as disconnected as asked.
+    let _gone = stream.shutdown(std::net::Shutdown::Both);
+    if let Some(association) = completion_port_for(ctx.engine, ctx.state, socket, overlapped) {
+        finish_on_port(ctx.engine, ctx.state, association, overlapped, 0, 0);
+    }
+    finish(ctx.engine, 1)
 }
 
 /// Run an overlapped `WSARecv` or `WSARecvFrom` whose socket has a port.
@@ -307,6 +493,17 @@ pub(crate) fn service_port(engine: &mut dyn CpuEngine, state: &mut WinApiState, 
                         code => Err(code),
                     }
                 })
+            }
+            Kind::Accept { into, .. } => {
+                let into = *into;
+                match accept(engine, state.ws2(), socket, into) {
+                    Ok(Err(WSAEWOULDBLOCK)) => None,
+                    Ok(outcome) => Some(outcome),
+                    Err(error) => {
+                        tracing::warn!(socket, %error, "overlapped accept");
+                        Some(Err(WSAEFAULT))
+                    }
+                }
             }
             Kind::Receive { into, .. } => {
                 let into = *into;

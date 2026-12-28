@@ -399,37 +399,35 @@ impl RuntimeMemoryLayout {
                 size: wie_cpu::guest_layout::TEB_PAGE_SIZE,
                 perms: RwxPerms::READ_WRITE,
             },
-            // 64 TEBs — one per concurrent worker, matching the 64-thread cap
-            // (`DEFAULT_MT_MAX_THREADS`). Exited workers return their TEB to
+            // One TEB per concurrent worker (`MAX_WORKER_THREADS`). Exited workers return their TEB to
             // the pool (free list), so sequential spawn/join cycles reuse them.
             worker_tebs: LayoutRegion {
                 name: "worker_tebs",
                 kind: RegionKind::Teb,
                 base: 0x0000_7000_0040_C000,
-                size: 64 * wie_cpu::guest_layout::TEB_PAGE_SIZE,
+                size: wie_cpu::guest_layout::MAX_WORKER_THREADS
+                    * wie_cpu::guest_layout::TEB_PAGE_SIZE,
                 perms: RwxPerms::READ_WRITE,
             },
-            // One 64 KiB area per TEB slot (the primary plus the 64 worker
-            // TEBs), immediately above the worker pool and clear of the
-            // 20 MiB hook window that ends at 0x7000_0014_0000 and of the
-            // 4 KiB fast-API stub at 0x7000_0040_0000.
+            // One 64 KiB area per TEB slot (the primary plus the worker TEBs),
+            // above everything else in this neighbourhood.
             tls_blocks: LayoutRegion {
                 name: "tls_blocks",
                 kind: RegionKind::Other,
-                base: 0x0000_7000_0050_0000,
-                size: 65 * wie_winapi::tls::TLS_THREAD_AREA_SIZE,
+                base: 0x0000_7000_0100_0000,
+                size: wie_cpu::guest_layout::HEAP_TCACHE_SLOT_COUNT
+                    * wie_winapi::tls::TLS_THREAD_AREA_SIZE,
                 perms: RwxPerms::READ_WRITE,
             },
             // One `HEAP_TCACHE_BLOCK_SIZE`-byte heap cache per TEB slot
-            // (`HEAP_TCACHE_SLOT_COUNT` × `HEAP_TCACHE_SLOT_STRIDE` = 0x10400,
-            // rounded up to 0x11000 because a region is page-sized), in the gap
-            // between the static-TLS arena (which ends at 0x7000_0091_0000) and
-            // the next reserved page.
+            // (`HEAP_TCACHE_SLOT_COUNT` × `HEAP_TCACHE_SLOT_STRIDE` = 0x40400,
+            // rounded up to 0x41000 because a region is page-sized), in the gap
+            // between the worker TEBs and the next reserved page.
             heap_tcaches: LayoutRegion {
                 name: "heap_tcaches",
                 kind: RegionKind::Heap,
                 base: 0x0000_7000_00A0_0000,
-                size: 0x1_1000,
+                size: 0x4_1000,
                 perms: RwxPerms::READ_WRITE,
             },
             // One slot per identity string ([`ENV_COMMAND_LINE_A`] and friends),

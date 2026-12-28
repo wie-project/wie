@@ -498,6 +498,23 @@ fn publish_hwnd(
         return;
     }
     let window = crate::handles::Hwnd::from(hwnd);
+    // A child shows on the surface of the window it is inside of.
+    let has_parent = crate::user32::find_window(state, hwnd)
+        .is_some_and(|window| window.parent_handle.as_u64() != 0);
+    if has_parent {
+        if let Some(target) = crate::gdi32::resolve_drawn_window(state, hwnd) {
+            let rows: Vec<Vec<u32>> = pixels
+                .chunks(width as usize)
+                .map(|row| {
+                    row.iter()
+                        .map(|&pixel| gpu_backend::flatten_to_rgb(pixel, 0))
+                        .collect()
+                })
+                .collect();
+            crate::gdi32::canvas::put_on_window(state, &target, (0, 0), &rows);
+        }
+        return;
+    }
     let present = state.present();
     present.ensure_surface(window, width, height);
     if let Some(surface) = present.surfaces.get_mut(&window) {
@@ -589,7 +606,7 @@ pub(crate) fn dispatch(
         slots::DRAW_BITMAP => super::draw::draw_bitmap(ctx, this),
         slots::DRAW_TEXT => super::text::draw_text(ctx, this),
         slots::DRAW_TEXT_LAYOUT => super::text::draw_text_layout(ctx, this),
-        slots::DRAW_GLYPH_RUN => super::text::draw_glyph_run(ctx, this),
+        slots::DRAW_GLYPH_RUN => super::text::draw_glyph_run(ctx, this, 3),
         slots::SET_TRANSFORM => {
             let matrix = matrix_arg(ctx, 1)?;
             if let Some(target) = ctx.state.d2d1().render_target_mut(this) {
@@ -623,7 +640,6 @@ pub(crate) fn dispatch(
         }
         // 33/35: GetAntialiasMode / GetTextAntialiasMode
         33 | 35 => {
-            let out = ptr_arg(ctx, 1)?;
             let mode = ctx.state.d2d1().render_target(this).map_or(0, |rt| {
                 if slot == 33 {
                     rt.antialias()
@@ -631,8 +647,7 @@ pub(crate) fn dispatch(
                     rt.text_antialias()
                 }
             });
-            crate::guest_memory::write_u32(&mut *ctx.engine, out, mode)?;
-            ctx.finish(S_OK)
+            ctx.finish(u64::from(mode))
         }
         // 36: SetTextRenderingParams — accepted, and the target's own text
         // options are what actually reach the renderer.
@@ -713,7 +728,7 @@ pub(crate) fn dispatch(
                     WicFormat::alpha_mode,
                 );
             crate::guest_memory::write_u32(&mut *ctx.engine, out.saturating_add(4), alpha_mode)?;
-            ctx.finish(S_OK)
+            ctx.finish(out)
         }
         slots::SET_DPI => {
             let dpi_x = f32_arg(ctx, 1)?;
@@ -755,7 +770,7 @@ pub(crate) fn dispatch(
                     )
                 });
             write_f32s(&mut *ctx.engine, out, &[width, height])?;
-            ctx.finish(S_OK)
+            ctx.finish(out)
         }
         slots::GET_PIXEL_SIZE => {
             let out = ptr_arg(ctx, 1)?;
@@ -766,7 +781,7 @@ pub(crate) fn dispatch(
                 .map_or((0, 0), |rt| (rt.width(), rt.height()));
             crate::guest_memory::write_u32(&mut *ctx.engine, out, width)?;
             crate::guest_memory::write_u32(&mut *ctx.engine, out.saturating_add(4), height)?;
-            ctx.finish(S_OK)
+            ctx.finish(out)
         }
         _ => ctx.finish(E_NOTIMPL),
     }
@@ -781,27 +796,25 @@ fn dispatch_derived(
     slot: u8,
 ) -> Result<WinApiHandlerResult> {
     match (iface, slot) {
-        // ID2D1HwndRenderTarget::Resize(this, pixelSize)
-        (IFACE_HWND_RENDER_TARGET, 57) => {
-            let packed = crate::win64_args::arg(&mut *ctx.engine, 1)?;
-            let width = u32::try_from(packed & u64::from(u32::MAX)).unwrap_or(0);
-            let height = u32::try_from(packed >> 32).unwrap_or(0);
+        // ID2D1HwndRenderTarget::CheckWindowState(this): never occluded.
+        (IFACE_HWND_RENDER_TARGET, 57) => ctx.finish(0),
+        // ID2D1HwndRenderTarget::Resize(this, const D2D1_SIZE_U *pixelSize)
+        (IFACE_HWND_RENDER_TARGET, 58) => {
+            let size = ptr_arg(ctx, 1)?;
+            let width = crate::guest_memory::read_u32(&mut *ctx.engine, size)?;
+            let height = crate::guest_memory::read_u32(&mut *ctx.engine, size.wrapping_add(4))?;
             if let Some(target) = ctx.state.d2d1().render_target_mut(this) {
                 target.resize(width, height);
             }
             ctx.finish(S_OK)
         }
-        // ID2D1HwndRenderTarget::GetHwnd(this, hwnd)
-        (IFACE_HWND_RENDER_TARGET, 58) => {
-            let out = ptr_arg(ctx, 1)?;
+        // ID2D1HwndRenderTarget::GetHwnd(this)
+        (IFACE_HWND_RENDER_TARGET, 59) => {
             let hwnd = match ctx.state.d2d1().render_target(this).map(|rt| rt.kind) {
                 Some(TargetKind::Hwnd(hwnd)) => hwnd,
                 _ => 0,
             };
-            if out != 0 {
-                write_u64(&mut *ctx.engine, out, hwnd)?;
-            }
-            ctx.finish(S_OK)
+            ctx.finish(hwnd)
         }
         // ID2D1DCRenderTarget::BindDC(this, hdc, pSubRect)
         (IFACE_DC_RENDER_TARGET, 57) => {
@@ -810,11 +823,14 @@ fn dispatch_derived(
             let (width, height) = if rect == 0 {
                 (0, 0)
             } else {
-                let values = super::read_f32s::<4>(&mut *ctx.engine, rect)?;
-                (
-                    (values[2] - values[0]).abs() as u32,
-                    (values[3] - values[1]).abs() as u32,
-                )
+                // A `RECT`, in pixels.
+                let mut edges = [0_i32; 4];
+                for (offset, edge) in (0_u64..).step_by(4).zip(&mut edges) {
+                    let at = rect.wrapping_add(offset);
+                    *edge = crate::guest_memory::read_u32(&mut *ctx.engine, at)?.cast_signed();
+                }
+                let [left, top, right, bottom] = edges;
+                (right.abs_diff(left), bottom.abs_diff(top))
             };
             if let Some(target) = ctx.state.d2d1().render_target_mut(this) {
                 target.kind = TargetKind::Dc(hdc);
@@ -902,6 +918,8 @@ fn dispatch_derived(
             }
             ctx.finish(S_OK)
         }
+        // DrawGlyphRun, with the run's description before the brush
+        (IFACE_DEVICE_CONTEXT, 82) => super::text::draw_glyph_run(ctx, this, 4),
         // DrawImage
         (IFACE_DEVICE_CONTEXT, 83) => super::draw::draw_image(ctx, this),
         _ => ctx.finish(E_NOTIMPL),

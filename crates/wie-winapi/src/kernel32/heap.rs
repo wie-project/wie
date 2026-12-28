@@ -512,7 +512,7 @@ fn heap_names_a_heap(ctx: &mut HandlerContext<'_>, heap_handle: u64) -> bool {
 /// Mock `dwMemoryLoad` reported by the memory-status structs (25% busy).
 const MEM_LOAD_PERCENT: u32 = 25;
 /// Mock `dwTotalPhys`: 8 GiB of physical memory.
-const MEM_TOTAL_PHYS: u64 = 8 * 1024 * 1024 * 1024;
+pub(super) const MEM_TOTAL_PHYS: u64 = 8 * 1024 * 1024 * 1024;
 /// Mock `dwAvailPhys`: 6 GiB of physical memory available.
 const MEM_AVAIL_PHYS: u64 = 6 * 1024 * 1024 * 1024;
 /// Mock `dwTotalPageFile`: 16 GiB committed-page limit.

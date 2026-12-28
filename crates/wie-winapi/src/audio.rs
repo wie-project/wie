@@ -25,11 +25,15 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use foldhash::{HashMap, HashMapExt};
 
+mod session;
+
 use crate::audio_out::{
     AudioSink, PcmFormat, Stream, WAVE_FORMAT_IEEE_FLOAT, dsound_pan_gains, dsound_volume_gain,
 };
 use crate::fake_va::HostComIface;
-use crate::guest_memory::{read_bytes, read_u32, write_bytes, write_u16, write_u32, write_u64};
+use crate::guest_memory::{
+    read_bytes, read_u32, read_u64, write_bytes, write_u16, write_u32, write_u64,
+};
 use crate::host_com::{IID_ICLASSFACTORY, IID_IUNKNOWN, alloc_host_com_object, parse_com_slot};
 use crate::sync_obj::EventObject;
 use crate::win64_args::arg;
@@ -215,6 +219,10 @@ pub struct AudioState {
     com_refcounts: HashMap<u64, u32>,
     wasapi_clients: HashMap<u64, WasapiClient>,
     render_client_to_audio_client: HashMap<u64, u64>,
+    clock_to_audio_client: HashMap<u64, u64>,
+    /// `ISimpleAudioVolume`: 0 to 1, for all the program plays through WASAPI.
+    session_volume: f32,
+    session_muted: bool,
     sink: AudioSink,
 }
 
@@ -228,6 +236,9 @@ impl Default for AudioState {
             com_refcounts: HashMap::new(),
             wasapi_clients: HashMap::new(),
             render_client_to_audio_client: HashMap::new(),
+            clock_to_audio_client: HashMap::new(),
+            session_volume: 1.0,
+            session_muted: false,
             sink: AudioSink::default(),
         }
     }
@@ -264,6 +275,7 @@ impl AudioState {
         let remaining = *rc;
         if remaining == 0 {
             self.com_refcounts.remove(&obj);
+            self.clock_to_audio_client.remove(&obj);
         }
         remaining
     }
@@ -457,6 +469,11 @@ fn dispatch_audio_com(
         "IPropertyStore" => dispatch_property_store(ctx, slot)?,
         "IAudioClient" => dispatch_audio_client(ctx, slot)?,
         "IAudioRenderClient" => dispatch_audio_render_client(ctx, slot)?,
+        "IAudioClock" => session::clock(ctx, slot)?,
+        "ISimpleAudioVolume" => session::simple_volume(ctx, slot)?,
+        "IAudioSessionManager" => session::session_manager(ctx, slot)?,
+        "IAudioSessionControl" => session::session_control(ctx, slot)?,
+        "IAudioEndpointVolume" => session::endpoint_volume(ctx, slot)?,
         _ => return Ok(None),
     };
     Ok(Some(res))
@@ -1286,6 +1303,12 @@ fn dispatch_mmdev_device(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
             if iid_ptr != 0 {
                 let mut iid = [0u8; 16];
                 read_bytes(&mut *ctx.engine, iid_ptr, &mut iid)?;
+                if iid == session::IID_AUDIO_SESSION_MANAGER {
+                    return session::hand_out(ctx, HostComIface::AudioSessionManager, pp_iface);
+                }
+                if iid == session::IID_AUDIO_ENDPOINT_VOLUME {
+                    return session::hand_out(ctx, HostComIface::AudioEndpointVolume, pp_iface);
+                }
                 if iid != IID_IAUDIO_CLIENT && iid != IID_IUNKNOWN {
                     return ctx.finish(E_NOINTERFACE);
                 }
@@ -1734,6 +1757,18 @@ fn dispatch_audio_client(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinAp
             if riid_ptr != 0 {
                 let mut iid = [0u8; 16];
                 read_bytes(&mut *ctx.engine, riid_ptr, &mut iid)?;
+                if iid == session::IID_AUDIO_CLOCK {
+                    let done = session::hand_out(ctx, HostComIface::AudioClock, ppv)?;
+                    let clock = read_u64(&mut *ctx.engine, ppv)?;
+                    ctx.state.audio().clock_to_audio_client.insert(clock, this);
+                    return Ok(done);
+                }
+                if iid == session::IID_SIMPLE_AUDIO_VOLUME {
+                    return session::hand_out(ctx, HostComIface::SimpleAudioVolume, ppv);
+                }
+                if iid == session::IID_AUDIO_SESSION_CONTROL {
+                    return session::hand_out(ctx, HostComIface::AudioSessionControl, ppv);
+                }
                 if iid != IID_IAUDIO_RENDER_CLIENT && iid != IID_IUNKNOWN {
                     return ctx.finish(E_NOINTERFACE);
                 }
@@ -1828,10 +1863,15 @@ fn dispatch_audio_render_client(
             {
                 let mut pcm = vec![0u8; length];
                 read_bytes(&mut *ctx.engine, buffer_va, &mut pcm)?;
-                ctx.state
-                    .audio()
+                let audio = ctx.state.audio();
+                let volume = if audio.session_muted {
+                    0.0
+                } else {
+                    audio.session_volume
+                };
+                audio
                     .sink()
-                    .submit_pcm(Stream::Wasapi, &pcm, format, (1.0, 1.0));
+                    .submit_pcm(Stream::Wasapi, &pcm, format, (volume, volume));
             }
             if let Some(cv) = ctx
                 .state

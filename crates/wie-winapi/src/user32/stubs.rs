@@ -36,6 +36,7 @@ pub fn handle_bring_window_to_top(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     let hwnd = read_arg(engine, ArgReg::Rcx, "BringWindowToTop")?;
     if crate::user32::window::find_window(state, hwnd).is_some() {
         state.z_order_to_top(crate::handles::Hwnd::from(hwnd));
+        state.window_state().restack_child(hwnd, 0);
         return ctx.finish(1);
     }
     ctx.finish(0)
@@ -49,14 +50,6 @@ pub fn handle_change_display_settings_ex_w(
     let _window = ctx.engine.read_r8()?;
     let _flags = ctx.engine.read_r9()?;
     ctx.finish(0) // DISP_CHANGE_SUCCESSFUL
-}
-/// Handles `USER32.dll!CopyImage` — no image copying; returns NULL.
-pub fn handle_copy_image(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _image = ctx.engine.read_rcx()?;
-    let _type = ctx.engine.read_rdx()?;
-    let _cx = ctx.engine.read_r8()?;
-    let _cy = ctx.engine.read_r9()?;
-    ctx.finish(0)
 }
 /// Write the session's single DEVMODEW at `mode_va`.
 ///
@@ -238,6 +231,15 @@ pub fn handle_enum_display_settings_a(ctx: &mut HandlerContext<'_>) -> Result<Wi
 /// Handles `USER32.dll!GetClassInfoExW` — resolves the registered class and
 /// fills the `WNDCLASSEXW` from its record.
 pub fn handle_get_class_info_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_class_info_ex(ctx, true)
+}
+
+/// Handles `USER32.dll!GetClassInfoExA`.
+pub fn handle_get_class_info_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_class_info_ex(ctx, false)
+}
+
+fn get_class_info_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let _instance = engine.read_rcx()?;
@@ -245,8 +247,12 @@ pub fn handle_get_class_info_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     let out_va = read_arg(engine, ArgReg::R8, "GetClassInfoExW")?;
     // `MAKEINTATOM(atom)` — an atom is a value that fits in 16 bits; anything
     // larger is a guest string pointer.
-    let identifier = super::read_window_class_identifier_w(engine, class_name_va)?;
-    let Some(record) = super::find_window_class(state, &identifier, true).cloned() else {
+    let identifier = if wide {
+        super::read_window_class_identifier_w(engine, class_name_va)?
+    } else {
+        super::read_window_class_identifier_a(engine, class_name_va)?
+    };
+    let Some(record) = super::find_window_class(state, &identifier, wide).cloned() else {
         return ctx.finish(0);
     };
     if out_va != 0 {
@@ -285,13 +291,26 @@ pub fn handle_get_class_info_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 /// class and then re-reads it through this one would otherwise see a different
 /// window procedure than the one it registered.
 pub fn handle_get_class_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_class_info(ctx, true)
+}
+
+/// Handles `USER32.dll!GetClassInfoA`.
+pub fn handle_get_class_info_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_class_info(ctx, false)
+}
+
+fn get_class_info(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let _instance = engine.read_rcx()?;
     let class_name_va = read_arg(engine, ArgReg::Rdx, "GetClassInfoW")?;
     let out_va = read_arg(engine, ArgReg::R8, "GetClassInfoW")?;
-    let identifier = super::read_window_class_identifier_w(engine, class_name_va)?;
-    let Some(record) = super::find_window_class(state, &identifier, true).cloned() else {
+    let identifier = if wide {
+        super::read_window_class_identifier_w(engine, class_name_va)?
+    } else {
+        super::read_window_class_identifier_a(engine, class_name_va)?
+    };
+    let Some(record) = super::find_window_class(state, &identifier, wide).cloned() else {
         return ctx.finish(0);
     };
     if out_va != 0 {
@@ -659,7 +678,7 @@ pub fn handle_msg_wait_for_multiple_objects_ex(
 /// else stashes the request and hands the park to the runtime
 /// ([`crate::HostParkReason::MsgWaitMultiple`]), which re-checks without
 /// holding the WinAPI state lock.
-fn msg_wait_common(
+pub(super) fn msg_wait_common(
     ctx: &mut HandlerContext<'_>,
     count: u32,
     handles_va: u64,
@@ -903,12 +922,10 @@ pub fn handle_system_parameters_info_impl(
     let value_va = read_arg(engine, ArgReg::R8, "SystemParametersInfo")?;
     let _modify = engine.read_r9()?;
     const SPI_GETWORKAREA: u64 = 0x0030;
-    const SPI_GETSCREENSAVEACTIVE: u64 = 0x0010;
-    const SPI_GETPOWEROFFACTIVE: u64 = 0x0014;
-    const SPI_GETSCREENSAVERTIMEOUT: u64 = 0x000E;
     const SPI_GETMOUSE: u64 = 0x0003;
     const SPI_GETICONTITLELOGFONT: u64 = 0x001F;
     const SPI_GETNONCLIENTMETRICS: u64 = 0x0029;
+    const SPI_GETICONMETRICS: u64 = 0x002D;
     const SPI_GETFONTSMOOTHING: u64 = 0x004A;
     const SPI_GETFONTSMOOTHINGTYPE: u64 = 0x200A;
     const SPI_GETFONTSMOOTHINGCONTRAST: u64 = 0x200C;
@@ -948,12 +965,6 @@ pub fn handle_system_parameters_info_impl(
             }
             ctx.finish(1)
         }
-        SPI_GETSCREENSAVEACTIVE | SPI_GETPOWEROFFACTIVE | SPI_GETSCREENSAVERTIMEOUT
-            if value_va != 0 =>
-        {
-            write_u32(engine, value_va, 0)?;
-            ctx.finish(1)
-        }
         SPI_GETMOUSE if value_va != 0 => {
             // Three 32-bit mouse params (thresholds + acceleration).
             for i in 0_u64..3 {
@@ -969,11 +980,94 @@ pub fn handle_system_parameters_info_impl(
             let answered = write_icon_title_log_font(engine, value_va, param, wide, dpi)?;
             ctx.finish(answered)
         }
-        _ => {
-            let _unused = param;
-            ctx.finish(0)
+        SPI_GETICONMETRICS if value_va != 0 => {
+            // cbSize, the horizontal and vertical spacing, bTitleWrap, lfFont.
+            for (offset, value) in [(4, 75), (8, 75), (12, 1)] {
+                write_u32(engine, value_va.wrapping_add(offset), value)?;
+            }
+            let font = value_va.wrapping_add(16);
+            let answered = write_icon_title_log_font(engine, font, 0, wide, dpi)?;
+            ctx.finish(answered)
         }
+        _ if value_va != 0 && system_setting(action).is_some() => {
+            write_u32(engine, value_va, system_setting(action).unwrap_or(0))?;
+            ctx.finish(1)
+        }
+        // The structs that lead with their size and describe something that is
+        // off: animation, high contrast and the keyboard and sound aids.
+        0x0032 | 0x0034 | 0x0036 | 0x003A | 0x003C | 0x0040 | 0x0042 | 0x0048 | 0x0074
+            if value_va != 0 =>
+        {
+            const LARGEST: u32 = 64;
+            let size = super::read_u32(engine, value_va)?;
+            if !(8..=LARGEST).contains(&size) {
+                return ctx.finish(0);
+            }
+            for offset in (4..u64::from(size)).step_by(4) {
+                write_u32(engine, value_va.wrapping_add(offset), 0)?;
+            }
+            ctx.finish(1)
+        }
+        _ => ctx.finish(0),
     }
+}
+
+/// The settings `SystemParametersInfo` answers with one number: the Windows
+/// defaults, but with the animations of menus, lists and tips off.
+fn system_setting(action: u64) -> Option<u32> {
+    Some(match action {
+        0x0001 => 1,       // SPI_GETBEEP
+        0x0005 => 1,       // SPI_GETBORDER
+        0x000A => 31,      // SPI_GETKEYBOARDSPEED
+        0x000E => 0,       // SPI_GETSCREENSAVETIMEOUT
+        0x0010 => 0,       // SPI_GETSCREENSAVEACTIVE
+        0x0016 => 1,       // SPI_GETKEYBOARDDELAY
+        0x0019 => 1,       // SPI_GETICONTITLEWRAP
+        0x001B => 0,       // SPI_GETMENUDROPALIGNMENT
+        0x0026 => 1,       // SPI_GETDRAGFULLWINDOWS
+        0x0044 => 0,       // SPI_GETKEYBOARDPREF
+        0x0046 => 0,       // SPI_GETSCREENREADER
+        0x0053 => 0,       // SPI_GETLOWPOWERACTIVE
+        0x0054 => 0,       // SPI_GETPOWEROFFACTIVE
+        0x005E => 0,       // SPI_GETMOUSETRAILS
+        0x005F => 0,       // SPI_GETSNAPTODEFBUTTON
+        0x0062 => 4,       // SPI_GETMOUSEHOVERWIDTH
+        0x0064 => 4,       // SPI_GETMOUSEHOVERHEIGHT
+        0x0066 => 400,     // SPI_GETMOUSEHOVERTIME
+        0x006A => 400,     // SPI_GETMENUSHOWDELAY
+        0x0070 => 10,      // SPI_GETMOUSESPEED
+        0x0072 => 0,       // SPI_GETSCREENSAVERRUNNING
+        0x1000 => 0,       // SPI_GETACTIVEWINDOWTRACKING
+        0x1002 => 0,       // SPI_GETMENUANIMATION
+        0x1004 => 0,       // SPI_GETCOMBOBOXANIMATION
+        0x1006 => 0,       // SPI_GETLISTBOXSMOOTHSCROLLING
+        0x1008 => 1,       // SPI_GETGRADIENTCAPTIONS
+        0x100A => 0,       // SPI_GETKEYBOARDCUES
+        0x100C => 0,       // SPI_GETACTIVEWNDTRKZORDER
+        0x100E => 1,       // SPI_GETHOTTRACKING
+        0x1012 => 0,       // SPI_GETMENUFADE
+        0x1014 => 0,       // SPI_GETSELECTIONFADE
+        0x1016 => 0,       // SPI_GETTOOLTIPANIMATION
+        0x1018 => 0,       // SPI_GETTOOLTIPFADE
+        0x101A => 0,       // SPI_GETCURSORSHADOW
+        0x101C => 0,       // SPI_GETMOUSESONAR
+        0x101E => 0,       // SPI_GETMOUSECLICKLOCK
+        0x1020 => 0,       // SPI_GETMOUSEVANISH
+        0x1022 => 1,       // SPI_GETFLATMENU
+        0x1024 => 0,       // SPI_GETDROPSHADOW
+        0x103E => 0,       // SPI_GETUIEFFECTS
+        0x1040 => 0,       // SPI_GETDISABLEOVERLAPPEDCONTENT
+        0x1042 => 1,       // SPI_GETCLIENTAREAANIMATION
+        0x1048 => 0,       // SPI_GETCLEARTYPE
+        0x2000 => 200_000, // SPI_GETFOREGROUNDLOCKTIMEOUT
+        0x2002 => 0,       // SPI_GETACTIVEWNDTRKTIMEOUT
+        0x2004 => 7,       // SPI_GETFOREGROUNDFLASHCOUNT
+        0x2006 => 1,       // SPI_GETCARETWIDTH
+        0x2008 => 1200,    // SPI_GETMOUSECLICKLOCKTIME
+        0x200E => 1,       // SPI_GETFOCUSBORDERWIDTH
+        0x2010 => 1,       // SPI_GETFOCUSBORDERHEIGHT
+        _ => return None,
+    })
 }
 
 /// Writes the default `NONCLIENTMETRICSA`/`NONCLIENTMETRICSW` for `dpi` and
@@ -2177,6 +2271,17 @@ pub fn handle_close_desktop(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     ctx.finish(1)
 }
 
+/// `BOOL SetUserObjectInformationA/W(HANDLE hObj, int nIndex, PVOID pvInfo,
+/// DWORD nLength)`: the flags of the process's one desktop and window station.
+///
+/// shortcut: accepted and not kept; what programs set here only concerns other
+/// desktops' hooks and exceptions in timer callbacks, which WIE does not have.
+pub fn handle_set_user_object_information(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.finish(1)
+}
+
 /// `BOOL GetUserObjectInformationW(HANDLE hObj, int nIndex, PVOID pvInfo,
 /// DWORD nLength, LPDWORD lpnLengthNeeded)`
 ///
@@ -2364,6 +2469,16 @@ pub fn handle_get_message_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 /// exists: 0 means "nothing queued", which is what an empty queue holds.
 pub fn handle_get_queue_status(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(0)
+}
+
+/// Handles `USER32.dll!GetInputState`: whether a key or a click waits.
+///
+/// shortcut: any message counts, as in `MsgWaitForMultipleObjects`; a program
+/// that polls this only looks at its queue once more.
+pub fn handle_get_input_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let thread = ctx.state.current_tid();
+    let waiting = ctx.state.thread_has_pending_message(thread);
+    ctx.finish(u64::from(waiting))
 }
 
 /// Handles `USER32.dll!GetLastInputInfo` — report "now" as the last input time.
@@ -2734,13 +2849,6 @@ pub fn handle_set_menu_default_item(ctx: &mut HandlerContext<'_>) -> Result<WinA
     ctx.finish(1)
 }
 
-/// Handles `USER32.dll!GetIconInfo` — no icon bitmap masks exist to report.
-pub fn handle_get_icon_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _icon = ctx.engine.read_rcx()?;
-    let _info = ctx.engine.read_rdx()?;
-    ctx.finish(0)
-}
-
 /// Handles `USER32.dll!DrawFocusRect` — the focus rectangle is host-drawn.
 pub fn handle_draw_focus_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _device_context = ctx.engine.read_rcx()?;
@@ -2755,21 +2863,6 @@ pub fn handle_draw_frame_control(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let _rect = ctx.engine.read_rdx()?;
     let _type = ctx.engine.read_r8()?;
     let _state = ctx.engine.read_r9()?;
-    ctx.finish(1)
-}
-
-/// Handles `USER32.dll!FrameRect` — the legacy frame draw; accepted.
-pub fn handle_frame_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _device_context = ctx.engine.read_rcx()?;
-    let _rect = ctx.engine.read_rdx()?;
-    let _brush = ctx.engine.read_r8()?;
-    ctx.finish(1)
-}
-
-/// Handles `USER32.dll!InvertRect` — the legacy invert draw; accepted.
-pub fn handle_invert_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _device_context = ctx.engine.read_rcx()?;
-    let _rect = ctx.engine.read_rdx()?;
     ctx.finish(1)
 }
 

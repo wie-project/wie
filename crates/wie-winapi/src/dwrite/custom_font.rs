@@ -93,7 +93,7 @@ impl CustomFile {
     }
 
     /// Every usable face of the file.
-    fn records(file: &Arc<Self>) -> Vec<FontFaceRecord> {
+    pub(super) fn records(file: &Arc<Self>) -> Vec<FontFaceRecord> {
         (0..u32::try_from(file.faces.len()).unwrap_or(0))
             .filter_map(|index| {
                 let face = file.face(index)?;
@@ -306,7 +306,10 @@ fn take_fragment(
 }
 
 /// The [`CustomFile`] for `data`; `None` when the guest heap is exhausted.
-fn intern(ctx: &mut HandlerContext<'_>, data: Vec<u8>) -> Result<Option<Arc<CustomFile>>> {
+pub(super) fn intern(
+    ctx: &mut HandlerContext<'_>,
+    data: Vec<u8>,
+) -> Result<Option<Arc<CustomFile>>> {
     if let Some(file) = ctx.state.dwrite().custom_file_with(&data) {
         return Ok(Some(file));
     }
@@ -409,17 +412,11 @@ pub(super) fn factory_create_custom_collection(
     if let Some(code) = failed {
         return ctx.finish(code);
     }
-    let mut families: Vec<String> = custom.iter().map(|face| face.family.clone()).collect();
-    families.sort();
-    families.dedup();
     let object = forge(
         ctx,
         HostComIface::DWriteFontCollection,
         COLLECTION_SLOTS,
-        ObjectRecord::Collection(CollectionRecord {
-            families: Some(families),
-            custom,
-        }),
+        ObjectRecord::Collection(CollectionRecord::of(custom)),
     )?;
     if object == 0 {
         return ctx.finish(E_OUTOFMEMORY);
