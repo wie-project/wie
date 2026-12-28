@@ -50,14 +50,6 @@ pub fn handle_change_display_settings_ex_w(
     let _flags = ctx.engine.read_r9()?;
     ctx.finish(0) // DISP_CHANGE_SUCCESSFUL
 }
-/// Handles `USER32.dll!CopyImage` — no image copying; returns NULL.
-pub fn handle_copy_image(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _image = ctx.engine.read_rcx()?;
-    let _type = ctx.engine.read_rdx()?;
-    let _cx = ctx.engine.read_r8()?;
-    let _cy = ctx.engine.read_r9()?;
-    ctx.finish(0)
-}
 /// Write the session's single DEVMODEW at `mode_va`.
 ///
 /// Shared by `EnumDisplaySettingsW` and `EnumDisplaySettingsExW`, which differ
@@ -238,6 +230,15 @@ pub fn handle_enum_display_settings_a(ctx: &mut HandlerContext<'_>) -> Result<Wi
 /// Handles `USER32.dll!GetClassInfoExW` — resolves the registered class and
 /// fills the `WNDCLASSEXW` from its record.
 pub fn handle_get_class_info_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_class_info_ex(ctx, true)
+}
+
+/// Handles `USER32.dll!GetClassInfoExA`.
+pub fn handle_get_class_info_ex_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_class_info_ex(ctx, false)
+}
+
+fn get_class_info_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let _instance = engine.read_rcx()?;
@@ -245,8 +246,12 @@ pub fn handle_get_class_info_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     let out_va = read_arg(engine, ArgReg::R8, "GetClassInfoExW")?;
     // `MAKEINTATOM(atom)` — an atom is a value that fits in 16 bits; anything
     // larger is a guest string pointer.
-    let identifier = super::read_window_class_identifier_w(engine, class_name_va)?;
-    let Some(record) = super::find_window_class(state, &identifier, true).cloned() else {
+    let identifier = if wide {
+        super::read_window_class_identifier_w(engine, class_name_va)?
+    } else {
+        super::read_window_class_identifier_a(engine, class_name_va)?
+    };
+    let Some(record) = super::find_window_class(state, &identifier, wide).cloned() else {
         return ctx.finish(0);
     };
     if out_va != 0 {
@@ -285,13 +290,26 @@ pub fn handle_get_class_info_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApi
 /// class and then re-reads it through this one would otherwise see a different
 /// window procedure than the one it registered.
 pub fn handle_get_class_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_class_info(ctx, true)
+}
+
+/// Handles `USER32.dll!GetClassInfoA`.
+pub fn handle_get_class_info_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    get_class_info(ctx, false)
+}
+
+fn get_class_info(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let _instance = engine.read_rcx()?;
     let class_name_va = read_arg(engine, ArgReg::Rdx, "GetClassInfoW")?;
     let out_va = read_arg(engine, ArgReg::R8, "GetClassInfoW")?;
-    let identifier = super::read_window_class_identifier_w(engine, class_name_va)?;
-    let Some(record) = super::find_window_class(state, &identifier, true).cloned() else {
+    let identifier = if wide {
+        super::read_window_class_identifier_w(engine, class_name_va)?
+    } else {
+        super::read_window_class_identifier_a(engine, class_name_va)?
+    };
+    let Some(record) = super::find_window_class(state, &identifier, wide).cloned() else {
         return ctx.finish(0);
     };
     if out_va != 0 {
@@ -659,7 +677,7 @@ pub fn handle_msg_wait_for_multiple_objects_ex(
 /// else stashes the request and hands the park to the runtime
 /// ([`crate::HostParkReason::MsgWaitMultiple`]), which re-checks without
 /// holding the WinAPI state lock.
-fn msg_wait_common(
+pub(super) fn msg_wait_common(
     ctx: &mut HandlerContext<'_>,
     count: u32,
     handles_va: u64,
@@ -2177,6 +2195,17 @@ pub fn handle_close_desktop(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     ctx.finish(1)
 }
 
+/// `BOOL SetUserObjectInformationA/W(HANDLE hObj, int nIndex, PVOID pvInfo,
+/// DWORD nLength)`: the flags of the process's one desktop and window station.
+///
+/// shortcut: accepted and not kept; what programs set here only concerns other
+/// desktops' hooks and exceptions in timer callbacks, which WIE does not have.
+pub fn handle_set_user_object_information(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.finish(1)
+}
+
 /// `BOOL GetUserObjectInformationW(HANDLE hObj, int nIndex, PVOID pvInfo,
 /// DWORD nLength, LPDWORD lpnLengthNeeded)`
 ///
@@ -2364,6 +2393,16 @@ pub fn handle_get_message_pos(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 /// exists: 0 means "nothing queued", which is what an empty queue holds.
 pub fn handle_get_queue_status(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(0)
+}
+
+/// Handles `USER32.dll!GetInputState`: whether a key or a click waits.
+///
+/// shortcut: any message counts, as in `MsgWaitForMultipleObjects`; a program
+/// that polls this only looks at its queue once more.
+pub fn handle_get_input_state(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let thread = ctx.state.current_tid();
+    let waiting = ctx.state.thread_has_pending_message(thread);
+    ctx.finish(u64::from(waiting))
 }
 
 /// Handles `USER32.dll!GetLastInputInfo` — report "now" as the last input time.
@@ -2734,13 +2773,6 @@ pub fn handle_set_menu_default_item(ctx: &mut HandlerContext<'_>) -> Result<WinA
     ctx.finish(1)
 }
 
-/// Handles `USER32.dll!GetIconInfo` — no icon bitmap masks exist to report.
-pub fn handle_get_icon_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _icon = ctx.engine.read_rcx()?;
-    let _info = ctx.engine.read_rdx()?;
-    ctx.finish(0)
-}
-
 /// Handles `USER32.dll!DrawFocusRect` — the focus rectangle is host-drawn.
 pub fn handle_draw_focus_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let _device_context = ctx.engine.read_rcx()?;
@@ -2755,21 +2787,6 @@ pub fn handle_draw_frame_control(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let _rect = ctx.engine.read_rdx()?;
     let _type = ctx.engine.read_r8()?;
     let _state = ctx.engine.read_r9()?;
-    ctx.finish(1)
-}
-
-/// Handles `USER32.dll!FrameRect` — the legacy frame draw; accepted.
-pub fn handle_frame_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _device_context = ctx.engine.read_rcx()?;
-    let _rect = ctx.engine.read_rdx()?;
-    let _brush = ctx.engine.read_r8()?;
-    ctx.finish(1)
-}
-
-/// Handles `USER32.dll!InvertRect` — the legacy invert draw; accepted.
-pub fn handle_invert_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _device_context = ctx.engine.read_rcx()?;
-    let _rect = ctx.engine.read_rdx()?;
     ctx.finish(1)
 }
 

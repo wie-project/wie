@@ -346,9 +346,14 @@ pub fn handle_is_clipboard_format_available(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
     let format = read_format(ctx, "IsClipboardFormatAvailable")?;
-    follow_host(ctx.state);
-    let available = ctx.state.clipboard().has_format(format);
+    let available = has_format(ctx.state, format);
     ctx.finish(u64::from(available))
+}
+
+/// Whether the clipboard, the Mac's included, has `format`.
+pub(crate) fn has_format(state: &mut crate::WinApiState, format: u32) -> bool {
+    follow_host(state);
+    state.clipboard().has_format(format)
 }
 
 fn read_format(ctx: &mut HandlerContext<'_>, api_name: &str) -> Result<u32> {
