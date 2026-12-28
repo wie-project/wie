@@ -206,6 +206,7 @@ fn test_rnotepad_edit_live_sequence() {
         (0, 0),
         "child CW_USEDEFAULT x/y must be (0,0), not the top-level (100,100)"
     );
+    assert_eq!((window.width, window.height), (0, 0), "nor a default size");
 
     // The real flow shows the windows (notepad's ShowWindow(SW_SHOW) on the
     // main window and the edit) before the message loop; a hidden control
@@ -219,6 +220,8 @@ fn test_rnotepad_edit_live_sequence() {
             .iter_mut()
             .find(|window| window.handle == crate::handles::Hwnd::from(hwnd))
         {
+            // Notepad sizes the edit to its client area on WM_SIZE.
+            (window.width, window.height) = (640, 480);
             window.visible = true;
             window.invalidate();
         }

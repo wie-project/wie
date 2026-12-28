@@ -116,6 +116,18 @@ pub fn handle_set_parent(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
     let child_handle = read_arg(engine, ArgReg::Rcx, "SetParent")?;
     let new_parent_handle = read_arg(engine, ArgReg::Rdx, "SetParent")?;
 
+    // A window cannot be inside of itself: every walk over the window tree relies
+    // on that.
+    let mut above = new_parent_handle;
+    while let Some(window) = find_window(state, above) {
+        if above == child_handle {
+            const ERROR_INVALID_PARAMETER: u32 = 87;
+            state.process.last_error = ERROR_INVALID_PARAMETER;
+            return ctx.finish(0);
+        }
+        above = window.parent_handle.as_u64();
+    }
+
     let Some(window) = find_window_mut(state, child_handle) else {
         // A window of another guest process: its owner keeps the record, and its
         // frames are shown in the new parent's top-level window from now on.

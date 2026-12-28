@@ -82,11 +82,9 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
             .with_context(|| format!("failed to read {api_name} window title"))?
     };
 
-    // Convert style/ex_style to u32 once (avoids repeated `as` conversions).
-    let style =
-        u32::try_from(style_raw).with_context(|| format!("{api_name}: style does not fit u32"))?;
-    let ex_style = u32::try_from(ex_style_raw)
-        .with_context(|| format!("{api_name}: ex_style does not fit u32"))?;
+    // Both are 32-bit arguments: a caller may leave anything above them.
+    let style = crate::kernel32::low_u32(style_raw, "window style")?;
+    let ex_style = crate::kernel32::low_u32(ex_style_raw, "extended window style")?;
 
     // Only a WS_CHILD window lives inside `hWndParent`. For any other window it
     // names the owner, and the window is a top-level one. A message-only window
@@ -120,13 +118,23 @@ fn create_window_ex(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHa
     } else {
         y_raw
     };
+    // The default size is for overlapped windows; any other gets none.
+    let overlapped = style & (WS_CHILD | WS_POPUP) == 0;
     let width = if width_raw == CW_USEDEFAULT {
-        crate::dpi::scaled(CW_USEDEFAULT_WIDTH)
+        if overlapped {
+            crate::dpi::scaled(CW_USEDEFAULT_WIDTH)
+        } else {
+            0
+        }
     } else {
         width_raw
     };
     let height = if height_raw == CW_USEDEFAULT {
-        crate::dpi::scaled(CW_USEDEFAULT_HEIGHT)
+        if overlapped {
+            crate::dpi::scaled(CW_USEDEFAULT_HEIGHT)
+        } else {
+            0
+        }
     } else {
         height_raw
     };
