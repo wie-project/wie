@@ -418,6 +418,20 @@ pub(crate) fn dll_load_policy_with_overrides(
 pub fn prefers_native_dll(library: &str) -> bool {
     dll_load_policy(library).prefers_native()
 }
+
+/// The library that serves `library!name`: `library`, but the C runtime for the
+/// `memcpy` and other C functions that `ntdll.dll` has too.
+#[must_use]
+pub fn import_library<'a>(library: &'a str, name: &str) -> &'a str {
+    let c_name = name.starts_with(|first: char| first.is_ascii_lowercase() || first == '_');
+    if c_name && library.eq_ignore_ascii_case("ntdll.dll") && !is_winapi_implemented(library, name)
+    {
+        "ucrtbase.dll"
+    } else {
+        library
+    }
+}
+
 /// Export name a hosted DLL publishes at `ordinal`, when it publishes ordinals.
 ///
 /// A guest import library may bind an export by ordinal instead of by name
@@ -432,6 +446,8 @@ pub fn prefers_native_dll(library: &str) -> bool {
 pub fn resolve_ordinal_export(library: &str, ordinal: u16) -> Option<&'static str> {
     match library.to_ascii_lowercase().as_str() {
         "ws2_32.dll" => crate::ws2_32::ordinal_export(ordinal),
+        "d3d12.dll" if ordinal == 101 => Some("D3D12CreateDevice"),
+        "mmdevapi.dll" if ordinal == 17 => Some("ActivateAudioInterfaceAsync"),
         _ => None,
     }
 }
