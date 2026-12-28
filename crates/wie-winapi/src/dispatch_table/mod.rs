@@ -313,6 +313,11 @@ pub fn dispatch_winapi(
     {
         return Ok(r);
     }
+    if library.eq_ignore_ascii_case("directmanipulation.dll")
+        && let Some(r) = crate::direct_manipulation::dispatch(ctx, name)?
+    {
+        return Ok(r);
+    }
     if library.eq_ignore_ascii_case("avicap32.dll")
         && let Some(r) = crate::avicap32::dispatch(ctx, name)?
     {
