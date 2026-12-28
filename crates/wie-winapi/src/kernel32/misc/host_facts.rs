@@ -400,6 +400,33 @@ pub fn handle_get_process_working_set_size(
     ctx.finish(1)
 }
 
+/// Handles `KERNEL32.dll!GetProcessWorkingSetSize`: the `Ex` form without flags,
+/// whose register holds nothing.
+pub fn handle_get_process_working_set_size_plain(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.engine.write_r9(0)?;
+    handle_get_process_working_set_size(ctx)
+}
+
+/// `BOOL GetNumaNodeProcessorMaskEx(USHORT Node, PGROUP_AFFINITY)`: node 0 has
+/// every processor, and there is no other.
+pub fn handle_get_numa_node_processor_mask_ex(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    if ctx.engine.read_rcx()? & 0xffff != 0 {
+        return fail(ctx, ERROR_INVALID_PARAMETER);
+    }
+    handle_get_thread_group_affinity(ctx)
+}
+
+/// Handles `KERNEL32.dll!SetSystemTime`: only an administrator sets the clock.
+pub fn handle_set_system_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    /// `ERROR_PRIVILEGE_NOT_HELD`
+    const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+    fail(ctx, ERROR_PRIVILEGE_NOT_HELD)
+}
+
 /// `IsValidLocale` and `EnumSystemLocales*`: any locale will do, and there is
 /// none to name beyond the user's own.
 pub fn handle_accepted_locale(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
