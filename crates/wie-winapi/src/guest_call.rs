@@ -280,9 +280,9 @@ fn take_resumed(ctx: &mut HandlerContext<'_>, tid: u32) -> Result<Option<Sequenc
             return Ok(Some(state));
         }
         let rsp = ctx.engine.read_rsp().context("read RSP for a guest call")?;
-        if rsp < state.frame_rsp {
-            // Deeper than the planted frame: that callee is still running, and
-            // it is what called this handler.
+        if rsp <= state.frame_rsp {
+            // Not above the planted frame: that callee is still running, and it
+            // called this handler, or jumped to it as its last act.
             ctx.state.guest_calls.put(tid, state);
             return Ok(None);
         }
