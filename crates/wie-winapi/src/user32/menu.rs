@@ -804,6 +804,57 @@ pub fn handle_get_menu_item_count(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     ctx.finish(u64::from(count))
 }
 
+/// Handles `USER32.dll!GetMenuItemID(HMENU, int)`: -1 for a submenu or for no
+/// item.
+pub fn handle_get_menu_item_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let menu_handle = Hmenu::from(read_arg(ctx.engine, ArgReg::Rcx, "GetMenuItemID")?);
+    let position = read_arg(ctx.engine, ArgReg::Rdx, "GetMenuItemID")? & u64::from(u32::MAX);
+    let position = usize::try_from(position)?;
+    let menus = &ctx.state.window_state().menus;
+    let menu = menus.iter().find(|menu| menu.handle == menu_handle);
+    let id = match menu.and_then(|menu| menu.items.get(position)) {
+        Some(MenuEntry::Item { id, .. }) => *id,
+        Some(MenuEntry::Separator) => 0,
+        Some(MenuEntry::Popup { .. }) | None => u32::MAX,
+    };
+    ctx.finish(u64::from(id))
+}
+
+/// Handles `USER32.dll!InsertMenuA/W(HMENU, UINT position, UINT flags, UINT_PTR
+/// id, LPCTSTR text)`: at the end when there is no such item.
+pub fn handle_insert_menu<const WIDE: bool>(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    const API: &str = "InsertMenu";
+    let engine = &mut *ctx.engine;
+    let menu_handle = Hmenu::from(read_arg(engine, ArgReg::Rcx, API)?);
+    let position = low_u32(read_arg(engine, ArgReg::Rdx, API)?, API)?;
+    let flags = low_u32(read_arg(engine, ArgReg::R8, API)?, API)?;
+    let id = low_u32(read_arg(engine, ArgReg::R9, API)?, API)?;
+    let text_va = crate::win64_args::arg(engine, 4)?;
+    let entry = read_menu_entry(engine, API, flags, id, text_va, WIDE)?;
+    let window_state = ctx.state.window_state();
+    let menu = window_state
+        .menus
+        .iter_mut()
+        .find(|menu| menu.handle == menu_handle);
+    let Some(menu) = menu else {
+        return ctx.finish(0);
+    };
+    let at = if flags & MF_BYPOSITION == 0 {
+        menu.items
+            .iter()
+            .position(|item| entry_id(item) == position)
+    } else {
+        usize::try_from(position).ok()
+    };
+    let end = menu.items.len();
+    menu.items.insert(at.unwrap_or(end).min(end), entry);
+    window_state.menu_dirty = true;
+    window_state.touch_window_mirror();
+    ctx.finish(1)
+}
+
 /// `int GetMenuString(HMENU, UINT uIDItem, LPTSTR, int cchMax, UINT flags)`:
 /// the characters copied, or the length of the text when there is no buffer.
 pub fn handle_get_menu_string(
