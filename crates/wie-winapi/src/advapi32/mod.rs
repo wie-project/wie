@@ -2194,7 +2194,7 @@ pub fn handle_reg_set_value_ex_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
 /// Shared `RegSetValueEx` body — stores the raw bytes exactly as given
 /// (`REG_SZ` keeps its terminating NUL, `REG_DWORD` its 4 bytes) and writes the
 /// whole hive through to disk so the value survives a relaunch.
-fn set_registry_value(
+pub(crate) fn set_registry_value(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
     key: u64,
@@ -2561,18 +2561,11 @@ fn handle_reg_query_info_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     if registry_key_full_path(state, key).is_none() {
         return return_status(engine, ERROR_INVALID_HANDLE);
     }
-    let subkey_count = state
-        .process
-        .registry_keys
+    let subkeys = subkeys_of(state, key);
+    let subkey_count = u32::try_from(subkeys.len()).unwrap_or(u32::MAX);
+    let max_subkey_len = subkeys
         .iter()
-        .filter(|k| k.parent == key)
-        .count() as u32;
-    let max_subkey_len = state
-        .process
-        .registry_keys
-        .iter()
-        .filter(|k| k.parent == key)
-        .map(|k| k.subkey.len() as u32)
+        .map(|name| u32::try_from(name.encode_utf16().count()).unwrap_or(u32::MAX))
         .max()
         .unwrap_or(0);
 
@@ -2799,30 +2792,38 @@ fn handle_reg_enum_key(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinAp
     return_status(ctx.engine, status)
 }
 
-/// The name of subkey number `index` of `hkey`: the open in-memory subkeys, then
-/// the persisted and seeded ones.
+/// The name of subkey number `index` of `hkey`.
 fn subkey_at(state: &mut WinApiState, hkey: u64, index: u64) -> Option<String> {
-    let mut subkeys: Vec<String> = state
-        .process
-        .registry_keys
-        .iter()
-        .filter(|k| k.parent == hkey)
-        .map(|k| k.subkey.clone())
-        .collect();
+    let mut subkeys = subkeys_of(state, hkey);
+    let index = usize::try_from(index).ok()?;
+    (index < subkeys.len()).then(|| subkeys.swap_remove(index))
+}
+
+/// The names of the keys directly under `hkey`: the open in-memory ones, then
+/// the persisted and seeded ones.
+fn subkeys_of(state: &mut WinApiState, hkey: u64) -> Vec<String> {
+    let mut subkeys: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        if !name.is_empty() && !subkeys.iter().any(|k| k.eq_ignore_ascii_case(name)) {
+            subkeys.push(name.to_owned());
+        }
+    };
+    for key in &state.process.registry_keys {
+        // A key may have been opened by a path of several levels.
+        if key.parent == hkey {
+            add(key.subkey.split('\\').next().unwrap_or_default());
+        }
+    }
     if let Some(parent_path) = registry_key_full_path(state, hkey) {
         let root = state.file_io.bottle_root.clone();
         let store = state.registry();
         store.ensure_loaded(root.as_deref());
         store.ensure_virtual_subtree(&parent_path);
         for child in store.subkeys(&parent_path) {
-            if !subkeys.iter().any(|k| k.eq_ignore_ascii_case(&child)) {
-                subkeys.push(child);
-            }
+            add(&child);
         }
     }
-
-    let index = usize::try_from(index).ok()?;
-    (index < subkeys.len()).then(|| subkeys.swap_remove(index))
+    subkeys
 }
 
 /// Write a key's name into a buffer of `capacity` characters. Its length without

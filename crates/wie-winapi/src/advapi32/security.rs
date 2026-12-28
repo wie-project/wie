@@ -86,6 +86,9 @@ const USER_SID: [u8; 28] = [
     0xE8, 0x03, 0, 0,
 ];
 
+/// [`USER_SID`] as text, the name of the user's key under `HKEY_USERS`.
+pub(crate) const USER_SID_TEXT: &str = "S-1-5-21-0-0-0-1000";
+
 /// A `SID` string taken apart: the 6-byte authority and the sub-authorities.
 struct ParsedSid {
     authority: [u8; 6],
