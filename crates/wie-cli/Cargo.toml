@@ -27,6 +27,15 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+# NSIS setup programs hold their files as one deflate or raw LZMA stream
+# (commands/nsis.rs). Both decoders are pure Rust; flate2 was in the lockfile.
+flate2 = "1.1"
+# Reads Inno Setup programs (commands/inno.rs): about thirty file layouts, in
+# Rust without `unsafe` or a build script.
+innospect = "0.3"
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "optimization"] }
+# Reads the tables of `.msi` packages (commands/msi.rs).
+msi = "0.11"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
