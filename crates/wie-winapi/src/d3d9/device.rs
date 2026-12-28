@@ -294,6 +294,42 @@ pub fn handle_device_release(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     ctx.finish(return_value)
 }
 
+/// Handles `IDirect3D9::QueryInterface`: there is no `IDirect3D9Ex`.
+pub fn handle_direct3d_query_interface(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    /// `{81BDCBCA-64D4-426D-AE8D-AD0147F4275C}`.
+    const IID_IDIRECT3D9: [u8; 16] = [
+        0xCA, 0xCB, 0xBD, 0x81, 0xD4, 0x64, 0x6D, 0x42, 0xAE, 0x8D, 0xAD, 0x01, 0x47, 0xF4, 0x27,
+        0x5C,
+    ];
+    const E_NOINTERFACE: u64 = 0x8000_4002;
+    const E_POINTER: u64 = 0x8000_4003;
+    let this = read_arg(ctx.engine, ArgReg::Rcx, "IDirect3D9::QueryInterface")?;
+    let riid = read_arg(ctx.engine, ArgReg::Rdx, "IDirect3D9::QueryInterface")?;
+    let object = read_arg(ctx.engine, ArgReg::R8, "IDirect3D9::QueryInterface")?;
+    if riid == 0 || object == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let mut iid = [0_u8; 16];
+    crate::guest_memory::read_bytes(ctx.engine, riid, &mut iid)?;
+    if iid != IID_IDIRECT3D9 && iid != crate::host_com::IID_IUNKNOWN {
+        write_guest_u64(ctx.engine, object, 0)?;
+        return ctx.finish(E_NOINTERFACE);
+    }
+    write_guest_u64(ctx.engine, object, this)?;
+    ctx.state.d3d9().d3d9_ref_count += 1;
+    ctx.finish(D3D_OK)
+}
+
+/// Handles `IDirect3D9::AddRef`.
+pub fn handle_direct3d_add_ref(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let d3d9 = ctx.state.d3d9();
+    d3d9.d3d9_ref_count += 1;
+    let count = u64::from(d3d9.d3d9_ref_count);
+    ctx.finish(count)
+}
+
 /// Handles `IDirect3D9::Release`.
 pub fn handle_direct3d9_release(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
