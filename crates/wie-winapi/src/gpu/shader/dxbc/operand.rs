@@ -6,8 +6,8 @@
 //! *nested operand token*, so [`Tokenizer::operand`] recurses.
 
 use super::super::ir::{
-    BinOp, ConvertOp, Dest, IrExpr, LANES, MASK_ALL, PRIMITIVE_ID_REGISTER, TerOp, ThreadSpace,
-    UnOp, WriteMask,
+    BinOp, ConvertOp, Dest, IrExpr, LANES, MASK_ALL, PRIMITIVE_ID_REGISTER, SRV_BUFFER, TerOp,
+    ThreadSpace, UnOp, WriteMask,
 };
 use super::super::{ShaderError, ShaderStage};
 use super::opcodes::{integer_operands, register};
@@ -619,6 +619,25 @@ impl Tokenizer {
     /// A resource (`t#`), UAV (`u#`) or sampler (`s#`) register number.
     pub(super) fn binding_register(&mut self, expected: &[u32]) -> Result<u32, ShaderError> {
         Ok(self.read_binding(expected)?.0)
+    }
+
+    /// The buffer `ld_raw`/`ld_structured` reads: `u#`, or `t#` as
+    /// [`SRV_BUFFER`] marks it.
+    pub(super) fn read_buffer_binding(&mut self) -> Result<(u32, [u8; LANES]), ShaderError> {
+        let operand = self.operand()?;
+        let space = match operand.kind {
+            register::UAV => 0,
+            register::RESOURCE => SRV_BUFFER,
+            other => {
+                return Err(unsupported(format!(
+                    "register kind {other} where a buffer was expected"
+                )));
+            }
+        };
+        let register = operand
+            .register()
+            .ok_or_else(|| unsupported("relative resource binding"))?;
+        Ok((register | space, operand.swizzle))
     }
 
     /// A binding an instruction reads through: its register, and the swizzle

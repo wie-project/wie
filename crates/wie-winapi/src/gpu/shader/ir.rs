@@ -706,6 +706,13 @@ pub(crate) struct Texture {
     pub depth: bool,
 }
 
+/// Set in the register of a [`Uav`] that is really a buffer read through `t#`.
+///
+/// A `StructuredBuffer` and a `ByteAddressBuffer` are addressed exactly like
+/// their `RW` forms and only the binding differs, so they share the list. The
+/// bit keeps `t0` apart from `u0`, and leaves with [`super::ResourceBindingMap`].
+pub(crate) const SRV_BUFFER: u32 = 0x1_0000;
+
 /// A UAV (`u#`): a typed texture, a raw buffer, or a structured buffer.
 #[derive(Debug, Clone)]
 pub(crate) struct Uav {
