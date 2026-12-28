@@ -2,11 +2,12 @@ use super::{
     Context, ERROR_BAD_EXE_FORMAT, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,
     FAKE_ADVAPI32_MODULE, FAKE_COMBASE_MODULE, FAKE_GDI32_MODULE, FAKE_KERNEL32_MODULE,
-    FAKE_NTDLL_MODULE, FAKE_USER32_MODULE, FAKE_WINMM_MODULE, HandlerContext,
-    INVALID_FILE_ATTRIBUTES, Result, WinApiHandlerResult, WinApiState, copy_path_a_to_guest_buffer,
-    copy_path_w_to_guest_buffer, dll_loader, find_resource_by_handle, guest_basename, low_u32,
-    paths_match_guest, read_ansi_string_from_cpu, read_guest_ansi_lossy, read_guest_utf16_lossy,
-    read_wide_string_from_cpu, register_resource, write_guest_u32, write_guest_u64,
+    FAKE_KERNELBASE_MODULE, FAKE_NTDLL_MODULE, FAKE_USER32_MODULE, FAKE_WINMM_MODULE,
+    HandlerContext, INVALID_FILE_ATTRIBUTES, Result, WinApiHandlerResult, WinApiState,
+    copy_path_a_to_guest_buffer, copy_path_w_to_guest_buffer, dll_loader, find_resource_by_handle,
+    guest_basename, low_u32, paths_match_guest, read_ansi_string_from_cpu, read_guest_ansi_lossy,
+    read_guest_utf16_lossy, read_wide_string_from_cpu, register_resource, write_guest_u32,
+    write_guest_u64,
 };
 use crate::win64_args::arg;
 use wie_pe::resources::{ResourceKey, ResourceLocation, ResourceMissing, ResourceSection, find};
@@ -137,6 +138,9 @@ pub(crate) fn resolve_loaded_module_handle(
             // stay absent, because `GetModuleHandle` answers a module only
             // after `LoadLibrary` put it there.
             let handle = builtin_fake_handle_for_name(name).unwrap_or(0);
+            if handle == FAKE_KERNELBASE_MODULE {
+                return handle;
+            }
             if handle == 0 || state.module_state.lifecycle.builtin_load_count(handle) == 0 {
                 return 0;
             }
@@ -146,13 +150,13 @@ pub(crate) fn resolve_loaded_module_handle(
 }
 /// Fake module handles for `BuiltinOnly` host DLLs loaded via `LoadLibrary`.
 ///
-/// All sit in `0x6100_0000..=0x6147_0000`, `0x1_0000` apart (below
+/// All sit in `0x6100_0000..=0x6148_0000`, `0x1_0000` apart (below
 /// `REAL_MODULE_HANDLE_BASE`, and below the resource region at `0x6400_0000`),
 /// so each one has room for a real PE image with an export directory — a handle
 /// is the base of a mapped image, and Windows images publish their exports.
 const BUILTIN_FAKE_HANDLES: &[(&str, u64)] = &[
     ("kernel32.dll", FAKE_KERNEL32_MODULE),
-    ("kernelbase.dll", FAKE_KERNEL32_MODULE),
+    ("kernelbase.dll", FAKE_KERNELBASE_MODULE),
     ("ntdll.dll", FAKE_NTDLL_MODULE),
     ("user32.dll", FAKE_USER32_MODULE),
     ("gdi32.dll", FAKE_GDI32_MODULE),
@@ -308,11 +312,11 @@ pub fn note_static_builtin_imports<'a>(
 }
 
 /// The module an API set forwards to. The `core` sets without an alias of their
-/// own are `kernelbase.dll` on Windows, which WIE serves as `kernel32.dll`.
+/// own are `kernelbase.dll`.
 fn host_api_set_target(norm: &str) -> Option<&'static str> {
     dll_loader::crt_alias_target(norm).or_else(|| {
         let sets = [
-            ("api-ms-win-core-", "kernel32.dll"),
+            ("api-ms-win-core-", "kernelbase.dll"),
             ("api-ms-win-eventing-", "advapi32.dll"),
             ("api-ms-win-security-", "advapi32.dll"),
         ];
@@ -330,6 +334,16 @@ fn host_api_set_target(norm: &str) -> Option<&'static str> {
 pub(crate) fn is_host_builtin_api_set(name: &str) -> bool {
     host_api_set_target(&dll_loader::normalize_dll_name(name))
         .is_some_and(|alias| builtin_fake_handle_for_name(alias).is_some())
+}
+
+/// Exports of `kernelbase.dll` that `kernel32.dll` does not have. VLC takes
+/// another road when it finds them there, one Windows never sends it down.
+const KERNELBASE_ONLY: &[&str] = &["WaitOnAddress", "WakeByAddressAll", "WakeByAddressSingle"];
+
+fn is_kernelbase_only(name: &str) -> bool {
+    KERNELBASE_ONLY
+        .iter()
+        .any(|only| only.eq_ignore_ascii_case(name))
 }
 
 fn builtin_library_for_fake_handle(handle: u64) -> Option<&'static str> {
@@ -863,8 +877,7 @@ pub(crate) fn builtin_image_page(
 /// Every distinct host-served module handle, with the first name the table gives
 /// it.
 ///
-/// Aliases share a handle by construction (`kernelbase.dll` is `kernel32.dll`,
-/// every `d3dcompiler_4x.dll` is one handle), so the first row wins and each
+/// Aliases share a handle by construction (every `d3dcompiler_4x.dll` is one), so the first row wins and each
 /// page is written once. The scan is quadratic over a ~110-row table, run once
 /// per session.
 fn builtin_module_images() -> impl Iterator<Item = (u64, &'static str)> {
@@ -900,9 +913,15 @@ fn builtin_module_exports(
         .iter()
         .filter(|(_, row_handle)| *row_handle == handle)
         .flat_map(|(library, _)| {
-            crate::dispatch_table::builtin_export_names(library)
+            // WIE keeps the exports of `kernelbase.dll` under `kernel32.dll`.
+            let served = match *library {
+                "kernelbase.dll" => "kernel32.dll",
+                library => library,
+            };
+            crate::dispatch_table::builtin_export_names(served)
                 .into_iter()
-                .map(move |name| (*library, name))
+                .filter(|name| *library != "kernel32.dll" || !is_kernelbase_only(name))
+                .map(move |name| (served, name))
         })
     {
         let folded = name.to_ascii_lowercase();
@@ -1087,13 +1106,16 @@ pub(crate) fn resolve_or_load_dll(
     // Synthesize a guest-style path for the module descriptor, derived from
     // the process identity (main module dir → guest cwd → drive root).
     let guest_cwd = state.file_io.cwd_utf8();
-    let guest_path = resolve_windows_dll_path(name, &state.process.main_module_path, &guest_cwd);
+    let guest_path = crate::dll_loader::loaded_from(state, host).unwrap_or_else(|| {
+        resolve_windows_dll_path(name, &state.process.main_module_path, &guest_cwd)
+    });
 
     let queued = mains.len();
     // Imports served by guest DLLs are collected here and bound below.
     let mut guest_imports: Vec<(String, String, u64)> = Vec::new();
     let loaded = crate::kernel32::load_stages::timed_map(|| {
         crate::dll_loader::load_dll(engine, state, host, &guest_path, &mut |lib, name, slot| {
+            let lib = crate::dispatch_table::import_library(lib, name);
             if crate::dispatch_table::prefers_native_dll(lib) {
                 guest_imports.push((lib.to_owned(), name.to_owned(), slot));
                 return Ok(0);
@@ -1461,6 +1483,10 @@ fn lookup_export(
                 .and_then(|library| crate::dispatch_table::resolve_ordinal_export(library, ordinal))
         })
         .unwrap_or(proc_name);
+
+    if module_handle == FAKE_KERNEL32_MODULE && is_kernelbase_only(proc_name) {
+        return Ok(0);
+    }
 
     // Two modules may export one name, so the module is part of the key.
     let name_key = format!("{module_handle:#x}!{}", proc_name.to_ascii_lowercase());
@@ -2579,7 +2605,7 @@ fn module_image_by_handle(
 /// a bottle DLL resolved from `System32` reports itself as a sibling of the
 /// exe. Callers act on this path (`dbghelp` reopens it to read the image), so
 /// the bottle mapping of the module's real host file wins when there is one.
-fn module_image_path(
+pub(crate) fn module_image_path(
     state: &WinApiState,
     environment: crate::WinApiEnvironment,
     handle: u64,

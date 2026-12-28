@@ -100,8 +100,8 @@ pub struct DllLifecycle {
     /// reads NULL as "this Windows predates DXGI", silently skipping
     /// DirectComposition. The count is what tells the two apart, and it is keyed
     /// by handle rather than by name because `FreeLibrary` is given the handle,
-    /// and because several names alias one handle (`kernelbase`/`kernel32`,
-    /// `d3dcompiler_33`/…/`_47`, `winspool.dll`/`winspool.drv`).
+    /// and because several names alias one handle (`d3dcompiler_33`/…/`_47`,
+    /// `winspool.dll`/`winspool.drv`).
     builtin_loads: foldhash::HashMap<u64, u32>,
 }
 

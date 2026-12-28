@@ -82,6 +82,9 @@ const PF_RDWRFSGSBASE_AVAILABLE: u32 = 22;
 const PF_FASTFAIL_AVAILABLE: u32 = 23;
 
 const FAKE_KERNEL32_MODULE: u64 = 0x0000_0000_6100_0000;
+/// Always loaded too, and a module of its own: a few exports are only here, see
+/// `module::KERNELBASE_ONLY`.
+const FAKE_KERNELBASE_MODULE: u64 = 0x0000_0000_6148_0000;
 const FAKE_USER32_MODULE: u64 = 0x0000_0000_6101_0000;
 const FAKE_GDI32_MODULE: u64 = 0x0000_0000_6102_0000;
 /// `ntdll.dll` is always loaded on Windows, and Wine's PE modules look it up by
@@ -2275,9 +2278,6 @@ const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
 const PAGE_READWRITE: u32 = 0x04;
-
-// Default max guest worker threads (`CreateThread`), overridable by env.
-const DEFAULT_MT_MAX_THREADS: u32 = 64;
 
 /// Win32 `ERROR_NOT_ENOUGH_MEMORY` — the allocation failed.
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
