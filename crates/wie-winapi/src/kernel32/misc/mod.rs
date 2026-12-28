@@ -866,6 +866,19 @@ pub fn handle_add_dll_directory(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     ctx.finish(cookie)
 }
 
+/// `BOOL SetDllDirectoryW(LPCWSTR)`: one more folder to search, instead of the
+/// one from the last call. NULL and an empty path name none.
+pub fn handle_set_dll_directory_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let path_va = ctx.engine.read_rcx()?;
+    let path = if path_va == 0 {
+        String::new()
+    } else {
+        super::read_wide_string_from_cpu(ctx.engine, path_va, 32_768)?
+    };
+    ctx.state.module_state.dll_directory = (!path.is_empty()).then_some(path);
+    ctx.finish(1)
+}
+
 /// `BOOL RemoveDllDirectory(DLL_DIRECTORY_COOKIE)`.
 pub fn handle_remove_dll_directory(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let cookie = usize::try_from(ctx.engine.read_rcx()?).unwrap_or(0);
@@ -1298,19 +1311,46 @@ const VER_CONDITION_BITS: u64 = 3;
 /// minor and service pack numbers are one version: the first that differs
 /// decides.
 pub fn handle_verify_version_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    verify_version_info(ctx, 276)
+}
+
+/// `BOOL VerifyVersionInfoA`: `szCSDVersion` is 128 bytes shorter.
+pub fn handle_verify_version_info_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    verify_version_info(ctx, 148)
+}
+
+fn verify_version_info(
+    ctx: &mut HandlerContext<'_>,
+    service_pack: u64,
+) -> Result<WinApiHandlerResult> {
     /// `ERROR_OLD_WIN_VERSION`
     const ERROR_OLD_WIN_VERSION: u32 = 1150;
+    let holds = version_info_holds(ctx, service_pack)?;
+    if !holds {
+        ctx.state.set_last_error(ERROR_OLD_WIN_VERSION);
+    }
+    ctx.finish(u64::from(holds))
+}
+
+/// Whether the version the caller asks about is this one, for `VerifyVersionInfo`
+/// and ntdll's `RtlVerifyVersionInfo`, which take the same arguments.
+pub(crate) fn version_info_holds(
+    ctx: &mut HandlerContext<'_>,
+    service_pack_at: u64,
+) -> Result<bool> {
     let info_va = ctx.engine.read_rcx()?;
+    if info_va == 0 {
+        return Ok(false);
+    }
     let type_mask = low_u32(ctx.engine.read_rdx()?, "VerifyVersionInfoW type mask")?;
     let conditions = ctx.engine.read_r8()?;
     let mut field = |offset| super::read_u32(ctx.engine, info_va.wrapping_add(offset));
     let (major, minor, build, platform) = (field(4)?, field(8)?, field(12)?, field(16)?);
-    // `WORD wServicePackMajor` @276 and `wServicePackMinor` @278, only there in
-    // the longer `OSVERSIONINFOEX`, which a caller that asks about them passes.
+    // `WORD wServicePackMajor` and `wServicePackMinor`, only there in the longer `OSVERSIONINFOEX`, which a caller that asks about them passes.
     let service_pack = if type_mask & 0x30 == 0 {
         0
     } else {
-        field(276)?
+        field(service_pack_at)?
     };
     let met = |bit: u64, ours: u32, asked: u32| {
         let ordering = ours.cmp(&asked);
@@ -1345,10 +1385,7 @@ pub fn handle_verify_version_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinA
     ] {
         holds &= type_mask & (1 << bit) == 0 || met(bit, ours, asked);
     }
-    if !holds {
-        ctx.state.set_last_error(ERROR_OLD_WIN_VERSION);
-    }
-    ctx.finish(u64::from(holds))
+    Ok(holds)
 }
 
 #[cfg(test)]
