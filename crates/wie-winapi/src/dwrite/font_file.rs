@@ -82,6 +82,23 @@ fn face_position(id: fontdb::ID) -> Option<u32> {
     u32::try_from(position).ok()
 }
 
+/// Every usable face of a font file.
+pub(super) fn faces_of(source: &FileSource) -> Vec<FontFaceRecord> {
+    match source {
+        FileSource::Custom(file) => CustomFile::records(file),
+        FileSource::System(face) => face_at(*face)
+            .and_then(|face| {
+                Some(FontFaceRecord {
+                    family: face.families.first()?.0.clone(),
+                    axes: super::FaceAxes::of(face),
+                    custom: None,
+                })
+            })
+            .into_iter()
+            .collect(),
+    }
+}
+
 /// Run `read` over the bytes of the font file.
 fn with_file<T>(source: &FileSource, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
     match source {
@@ -252,7 +269,7 @@ fn source_path(source: &fontdb::Source) -> Option<&std::path::Path> {
 }
 
 /// `DWRITE_E_FILEFORMAT` — the file's contents are not a usable font.
-const DWRITE_E_FILEFORMAT: u64 = 0x8898_5000;
+pub(super) const DWRITE_E_FILEFORMAT: u64 = 0x8898_5000;
 
 /// `IDWriteFontFile`.
 pub(super) fn dispatch_font_file(
