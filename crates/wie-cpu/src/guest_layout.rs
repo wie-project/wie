@@ -460,7 +460,11 @@ pub const HEAP_ACCEL_CODE_SIZE: u64 = 4 * HEAP_ACCEL_CODE_STRIDE;
 /// Number of heap cache blocks: one per TEB slot (the primary thread plus one
 /// per worker TEB), so a cache block is recycled exactly when its thread's TEB
 /// page is.
-pub const HEAP_TCACHE_SLOT_COUNT: usize = 65;
+pub const HEAP_TCACHE_SLOT_COUNT: usize = 1 + MAX_WORKER_THREADS;
+
+/// Guest threads one process may have besides its first. Firefox starts with
+/// about eighty; a blocked thread keeps no vCPU, so only memory limits them.
+pub const MAX_WORKER_THREADS: usize = 256;
 
 /// Bytes between two cache blocks.
 ///
@@ -767,7 +771,7 @@ mod tests {
     /// and the pointer slot stays inside the span WIE owns in the TEB.
     #[test]
     fn heap_thread_cache_layout_matches() {
-        assert_eq!(HEAP_TCACHE_SLOT_COUNT, 65);
+        assert_eq!(HEAP_TCACHE_SLOT_COUNT, 257);
         assert_eq!(HEAP_TCACHE_ENTRY_STRIDE, 32);
         assert_eq!(HEAP_TCACHE_BLOCK_SIZE, 24 * 32);
         assert_eq!(HEAP_TCACHE_SLOT_STRIDE, 0x400);

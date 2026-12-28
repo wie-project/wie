@@ -64,11 +64,21 @@ const UPPER: u64 = 0xFFFF_8000_0000_0000;
 /// memory, so an unused slot costs address space only.
 const UPPER_SIZE: u64 = (CODE_BASE + CODE_SIZE).next_multiple_of(1 << 20);
 const VECTORS: u64 = 0;
-/// vCPUs the machine can host, one per thread: each has its own vector area,
-/// `ymm` page and shadow stack.
-/// 64 is what Hypervisor.framework allows on current Apple cores; a guest thread
-/// past that, or past what the host allows, runs interpreted.
-pub const SLOTS: u32 = 64;
+/// Guest threads of one session that run translated: each has its own vector
+/// area, `ymm` page and shadow stack.
+///
+/// More than the 64 vCPUs Hypervisor.framework allows, because a blocked thread
+/// lends its vCPU ([`Vm::release_vcpu`]) and keeps its slot; Firefox alone has
+/// some 80 threads. A guest thread past this runs interpreted.
+pub const SLOTS: u32 = 192;
+const SLOT_WORDS: usize = (SLOTS as usize).div_ceil(64);
+/// One bit for each of the [`SLOTS`].
+type SlotMask = [u64; SLOT_WORDS];
+
+fn in_mask(mask: &SlotMask, slot: usize) -> bool {
+    mask.get(slot / 64)
+        .is_some_and(|word| word & (1 << (slot % 64)) != 0)
+}
 
 /// The lookup table is fixed at `2^TABLE_BITS` 16-byte slots by the emitted
 /// lookup.
@@ -668,7 +678,7 @@ pub struct VmShared {
     /// `VirtualProtect` is how a guest stumbles into its own code.
     mirror: Mutex<Mirror>,
     /// Bit `n` set: slot `n` has a live vCPU.
-    slots: AtomicU64,
+    slots: [AtomicU64; SLOT_WORDS],
     /// Slot `n`'s `hv_vcpu_t`, so any thread can kick it out of its run: nothing
     /// else can make a running vCPU notice that a translation went before the
     /// end of the run it is in. A kick stays inside the session, whose code no
@@ -797,7 +807,7 @@ impl VmShared {
             next_image_page: AtomicU64::new(0),
             mapped: Mutex::new(Vec::new()),
             mirror: Mutex::new(Mirror::new()),
-            slots: AtomicU64::new(0),
+            slots: [const { AtomicU64::new(0) }; SLOT_WORDS],
             vcpus: std::array::from_fn(|_| AtomicU64::new(NO_VCPU)),
             stage1: AtomicU64::new(0),
             running: std::array::from_fn(|_| AtomicU64::new(NOT_RUNNING)),
@@ -839,7 +849,7 @@ impl VmShared {
     /// child's `ntdll` stub means the interceptor is never entered.
     pub fn publish_code_written(&self, start: u64, end: u64) {
         if self.drop_code(start, end).is_some() {
-            self.kick_slots(!0);
+            self.kick_slots(&[!0; SLOT_WORDS]);
         }
     }
 
@@ -851,18 +861,26 @@ impl VmShared {
         self.cache.drop_range(start, end)
     }
 
+    fn live_slots(&self) -> SlotMask {
+        std::array::from_fn(|word| {
+            self.slots
+                .get(word)
+                .map_or(0, |word| word.load(Ordering::Acquire))
+        })
+    }
+
     /// Stop every vCPU whose slot bit is set in `kick_mask` at its next
     /// instruction boundary ([`Exit::Kicked`]).
     ///
     /// An unresponsive handle (the vCPU went away under us) is not an error:
     /// the slot bit is what says it was alive, and the translation drop is
     /// correct without it.
-    fn kick_slots(&self, kick_mask: u64) {
+    fn kick_slots(&self, kick_mask: &SlotMask) {
         let mut handles = [0_u64; KICK_BATCH];
         let mut count = 0_usize;
-        let live = self.slots.load(Ordering::Acquire) & kick_mask;
+        let live = self.live_slots();
         for (slot, handle) in self.vcpus.iter().enumerate() {
-            if live & (1 << slot) == 0 {
+            if !in_mask(&live, slot) || !in_mask(kick_mask, slot) {
                 continue;
             }
             let handle = handle.load(Ordering::Acquire);
@@ -944,28 +962,20 @@ pub(super) fn code_cache_bytes() -> (usize, usize) {
         .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1))
 }
 
-/// Take a free slot, or `None` when the machine is full.
-fn take_slot(slots: &AtomicU64) -> Option<u32> {
-    let mut current = slots.load(Ordering::Acquire);
-    loop {
-        if current.count_ones() >= SLOTS {
-            return None;
-        }
-        let slot = (!current).trailing_zeros();
-        match slots.compare_exchange_weak(
-            current,
-            current | 1 << slot,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return Some(slot),
-            Err(now) => current = now,
-        }
-    }
+/// Take the first free slot, or `None` when the session is full.
+fn take_slot(slots: &[AtomicU64; SLOT_WORDS]) -> Option<u32> {
+    (0..SLOTS).find(|&slot| {
+        let bit = 1_u64 << (slot % 64);
+        slots
+            .get(slot as usize / 64)
+            .is_some_and(|word| word.fetch_or(bit, Ordering::AcqRel) & bit == 0)
+    })
 }
 
-fn release_slot(slots: &AtomicU64, slot: u32) {
-    slots.fetch_and(!(1 << slot), Ordering::Release);
+fn release_slot(slots: &[AtomicU64; SLOT_WORDS], slot: u32) {
+    if let Some(word) = slots.get(slot as usize / 64) {
+        word.fetch_and(!(1 << (slot % 64)), Ordering::Release);
+    }
 }
 
 /// Where the host side of the boundary spends its time, for `WIE_VM_STATS`.
@@ -2030,31 +2040,34 @@ impl Vm {
     /// every [`SHOOT_DOWN_REKICK`] and giving up after `limit`.
     /// Returns whether it waited them all out.
     fn wait_for_peers(&self, what: &str, limit: Duration, pending: impl Fn(usize) -> bool) -> bool {
-        let others = !(1_u64 << self.slot);
+        let own = self.slot as usize;
         let waiting = || {
-            let live = self.shared.slots.load(Ordering::Acquire) & others;
-            (0..SLOTS as usize)
-                .filter(|&slot| live & (1 << slot) != 0 && pending(slot))
-                .fold(0_u64, |mask, slot| mask | (1 << slot))
+            let mut mask = self.shared.live_slots();
+            for slot in 0..SLOTS as usize {
+                if in_mask(&mask, slot) && (slot == own || !pending(slot)) {
+                    mask[slot / 64] &= !(1 << (slot % 64));
+                }
+            }
+            mask
         };
         let begun = Instant::now();
         let mut kicked_at: Option<Instant> = None;
         loop {
             let mask = waiting();
-            if mask == 0 {
+            if mask == [0; SLOT_WORDS] {
                 return true;
             }
             let now = Instant::now();
             if now.duration_since(begun) >= limit {
                 if limit.is_zero() {
-                    self.shared.kick_slots(mask);
+                    self.shared.kick_slots(&mask);
                     return false;
                 }
-                tracing::warn!(mask = %format!("{mask:#x}"), "vm: {what} timed out");
+                tracing::warn!(mask = %format!("{mask:x?}"), "vm: {what} timed out");
                 return false;
             }
             if kicked_at.is_none_or(|at| now.duration_since(at) >= SHOOT_DOWN_REKICK) {
-                self.shared.kick_slots(mask);
+                self.shared.kick_slots(&mask);
                 kicked_at = Some(now);
             }
             // The peer needs a core to take the kick on.
