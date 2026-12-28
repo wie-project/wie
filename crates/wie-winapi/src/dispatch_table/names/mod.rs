@@ -292,6 +292,8 @@ pub fn is_hybrid_user_mode_library(library: &str) -> bool {
             | "propsys.dll"
             | "setupapi.dll"
     ) || lower.starts_with("libwinpthread")
+        // What `combase.dll` is called by programs that name the API set.
+        || lower.starts_with("api-ms-win-core-com-")
         || lower.starts_with("libstdc++")
         || lower.starts_with("libgcc_s")
         || lower.starts_with("vcruntime")
@@ -445,17 +447,29 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
     let n = n.as_str();
     match library.to_ascii_lowercase().as_str() {
         "shlwapi.dll" => crate::shlwapi::EXPORTS.contains(&n),
-        "user32.dll" => crate::user32::EXPORTS.contains(&n),
-        "gdi32.dll" => crate::gdi32::EXPORTS.contains(&n),
+        "user32.dll" => {
+            crate::user32::EXPORTS.contains(&n) || crate::user32::COMPAT_EXPORTS.contains(&n)
+        }
+        "gdi32.dll" => [
+            crate::gdi32::EXPORTS,
+            crate::gdi32::SHAPE_EXPORTS,
+            crate::gdi32::COMPAT_EXPORTS,
+        ]
+        .iter()
+        .any(|exports| exports.contains(&n)),
         "win32u.dll" => crate::win32u::EXPORTS.contains(&n),
         "mscoree.dll" | "mscorwks.dll" | "clr.dll" => crate::clr::RUNTIME_EXPORTS.contains(&n),
         "fusion.dll" => crate::clr::FUSION_EXPORTS.contains(&n),
         "winmm.dll" => crate::winmm::EXPORTS.contains(&n),
         "rpcrt4.dll" => crate::rpcrt4::EXPORTS.contains(&n),
         "ole32.dll" => crate::ole32::EXPORTS.contains(&n),
-        "advapi32.dll" => crate::advapi32::EXPORTS.contains(&n),
+        "advapi32.dll" => {
+            crate::advapi32::EXPORTS.contains(&n) || crate::advapi32::COMPAT_EXPORTS.contains(&n)
+        }
         "kernel32.dll" => {
-            crate::kernel32::EXPORTS.contains(&n) || crate::kernel32::EXTRA_EXPORTS.contains(&n)
+            crate::kernel32::EXPORTS.contains(&n)
+                || crate::kernel32::EXTRA_EXPORTS.contains(&n)
+                || crate::kernel32::COMPAT_EXPORTS.contains(&n)
         }
         "ws2_32.dll" => crate::ws2_32::EXPORTS.contains(&n),
         "msimg32.dll" => crate::msimg32::EXPORTS.contains(&n),
@@ -572,7 +586,10 @@ pub(crate) fn builtin_export_names(library: &str) -> Vec<&'static str> {
 pub(crate) const SOFT_EXPORTS: &[(&str, &[&str])] = &[
     ("shlwapi.dll", crate::shlwapi::EXPORTS),
     ("user32.dll", crate::user32::EXPORTS),
+    ("user32.dll", crate::user32::COMPAT_EXPORTS),
     ("gdi32.dll", crate::gdi32::EXPORTS),
+    ("gdi32.dll", crate::gdi32::SHAPE_EXPORTS),
+    ("gdi32.dll", crate::gdi32::COMPAT_EXPORTS),
     ("win32u.dll", crate::win32u::EXPORTS),
     ("mscoree.dll", crate::clr::RUNTIME_EXPORTS),
     ("mscorwks.dll", crate::clr::RUNTIME_EXPORTS),
@@ -584,7 +601,9 @@ pub(crate) const SOFT_EXPORTS: &[(&str, &[&str])] = &[
     ("d3d10core.dll", crate::d3d10::EXPORTS),
     ("winmm.dll", crate::winmm::EXPORTS),
     ("advapi32.dll", crate::advapi32::EXPORTS),
+    ("advapi32.dll", crate::advapi32::COMPAT_EXPORTS),
     ("kernel32.dll", crate::kernel32::EXPORTS),
+    ("kernel32.dll", crate::kernel32::COMPAT_EXPORTS),
     ("ws2_32.dll", crate::ws2_32::EXPORTS),
     ("msimg32.dll", crate::msimg32::EXPORTS),
     ("imm32.dll", crate::imm32::EXPORTS),
@@ -673,6 +692,9 @@ mod tests {
             // Visual styles are Wine's PE code: WIE keeps no stub for them, so
             // `uxtheme` loads from disk only.
             "uxtheme.dll",
+            // The shell, also by the name of its API set.
+            "shell32.dll",
+            "ext-ms-win-shell32-shellfolders-l1-1-0.dll",
             // URL handling is Wine's `urlmon` PE DLL (`CreateUri`,
             // `CoInternetParseUrl`, `URLDownloadToFile`); there is no host
             // fallback.
@@ -1061,6 +1083,7 @@ mod tests {
             "combase.dll",
             "propsys.dll",
             "COMBase.DLL",
+            "api-ms-win-core-com-l1-1-0.dll",
             "PROPSYS.DLL",
         ] {
             assert_eq!(
