@@ -49,6 +49,11 @@ pub(super) fn set_app_name(name: &str) {
     }
 }
 
+/// A window with a side below this, in points, is a tooltip or a short menu. The
+/// system's corners would cut into its text.
+const SMALL_WINDOW: f64 = 60.0;
+const SMALL_RADIUS: f64 = 6.0;
+
 /// Where a request to quit that did not come from the menu bar goes.
 pub(super) static QUIT: OnceLock<EventLoopProxy<WieEvent>> = OnceLock::new();
 
@@ -317,6 +322,47 @@ pub(super) fn style_title_bar(window: &Arc<Window>, frame: FrameStyle, look: Win
             )
         };
         add_method(view.class(), sel!(mouseDownCanMoveWindow), method, c"B@:");
+    }
+}
+
+/// Round the corners of a window that has no title bar, which AppKit leaves
+/// square. A titled one is rounded by the system, and a fullscreen surface has
+/// the corners of the display.
+pub(super) fn round_corners(window: &Arc<Window>, frame: FrameStyle, fullscreen: bool) {
+    let Some(ns_window) = ns_window_of(window) else {
+        return;
+    };
+    let Some(view) = ns_window.contentView() else {
+        return;
+    };
+    let size = view.bounds().size;
+    let radius = if fullscreen || frame.is_titled() {
+        0.0
+    } else if size.width.min(size.height) < SMALL_WINDOW {
+        SMALL_RADIUS
+    } else if objc2::available!(macos = 26.0) {
+        16.0
+    } else {
+        10.0
+    };
+    view.setWantsLayer(true);
+    let Some(layer) = view.layer() else {
+        return;
+    };
+    if layer.cornerRadius() == radius {
+        return;
+    }
+    layer.setCornerRadius(radius);
+    layer.setMasksToBounds(radius > 0.0);
+    if radius > 0.0 {
+        // What the corners leave free shows the desktop.
+        ns_window.setOpaque(false);
+        ns_window.setBackgroundColor(Some(&NSColor::clearColor()));
+        // The shadow follows the shape, which AppKit worked out before.
+        ns_window.invalidateShadow();
+    } else {
+        ns_window.setOpaque(true);
+        ns_window.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
     }
 }
 

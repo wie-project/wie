@@ -805,7 +805,10 @@ impl WieApp {
             let window = Arc::new(window);
             let look = handle.window_look(hwnd);
             #[cfg(target_os = "macos")]
-            chrome::style_title_bar(&window, frame, look);
+            {
+                chrome::round_corners(&window, frame, fullscreen);
+                chrome::style_title_bar(&window, frame, look);
+            }
             let asked = origin.filter(|&(x, y)| {
                 // (0, 0) is also what a guest that did not choose gets, and a
                 // window outside the desktop could not be moved back.
@@ -1043,7 +1046,10 @@ impl WindowRuntime {
         self.window.set_decorations(frame.is_titled());
         self.window.set_resizable(frame.resizable);
         #[cfg(target_os = "macos")]
-        chrome::style_title_bar(&self.window, frame, look);
+        {
+            chrome::round_corners(&self.window, frame, self.fullscreen);
+            chrome::style_title_bar(&self.window, frame, look);
+        }
         let _ = self.window.request_inner_size(size);
         if let Some((x, y)) = self.origin {
             self.origin = place_window(&self.window, x, y);

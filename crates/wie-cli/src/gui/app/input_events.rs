@@ -787,6 +787,8 @@ impl WieApp {
                 if let Some(presenter) = rt.surface.as_mut() {
                     presenter.resize(size.width.max(1), size.height.max(1));
                 }
+                #[cfg(target_os = "macos")]
+                super::chrome::round_corners(&rt.window, rt.frame, rt.fullscreen);
                 // The guest lays out at every step of the drag, as on Windows;
                 // the queue keeps only the newest size, so a slow guest skips
                 // the steps in between. Guest sizes are LOGICAL 96-DPI.
