@@ -10,21 +10,19 @@
 //!
 //! # Scope
 //!
-//! The four straight sides are rasterized. `BF_DIAGONAL` (the diagonal hatch) and
-//! `BF_MIDDLE` (fill the interior with `COLOR_BTNFACE`) are accepted and draw
-//! nothing: no supported guest uses them, and a wrong diagonal is worse than an
-//! absent one. `BF_ADJUST` is honoured — the RECT is shrunk in place to the area
+//! The four straight sides are rasterized, and `BF_MIDDLE` fills the interior with
+//! `COLOR_BTNFACE`. `BF_DIAGONAL` (the diagonal hatch) is accepted and draws
+//! nothing: a wrong diagonal is worse than an absent one. `BF_ADJUST` is honoured — the RECT is shrunk in place to the area
 //! the drawn sides left free.
 //!
 //! The answer matches `FillRect`: TRUE when the edge was drawn, FALSE when the
-//! DC has no writable surface (memory/screen/print DCs, which WIE has no bitmap
-//! for), so both functions report "I painted" identically.
+//! DC has neither a 32-bit bitmap nor a window, so both functions report "I painted" identically.
 
 use super::{
     COLOR_3DDKSHADOW, COLOR_3DLIGHT, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW, Context, HandlerContext,
     Result, WinApiHandlerResult, sys_color, with_typed_read, with_typed_write,
 };
-use crate::gdi32::{IRect, fill_rect_surface, resolve_dest_info};
+use crate::gdi32::{IRect, fill_area};
 use crate::guest_layout::WinRect;
 use crate::kernel32::low_u32;
 use crate::win64_args::{ArgReg, read_arg};
@@ -48,6 +46,10 @@ const BF_RIGHT: u32 = 0x0004;
 const BF_BOTTOM: u32 = 0x0008;
 /// `BF_RECT` — all four sides.
 const BF_RECT: u32 = BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM;
+/// `BF_MIDDLE` — fill the interior.
+const BF_MIDDLE: u32 = 0x0800;
+/// `COLOR_BTNFACE` — the face of a button.
+const COLOR_BTNFACE: u32 = 15;
 /// `BF_ADJUST` — shrink the guest RECT to the undrawn interior.
 const BF_ADJUST: u32 = 0x2000;
 
@@ -229,36 +231,14 @@ pub fn handle_draw_edge(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     let rect = read_draw_rect(engine, rect_va)?;
     let (bands, adjusted) = edge_bands(rect, edge, flags);
 
-    let Some(dest) = resolve_dest_info(state, hdc) else {
-        // A DC with no writable surface (memory/screen/print) has nothing to
-        // paint into — the same FALSE `FillRect` answers for those DCs.
-        return ctx.finish(0);
-    };
-
-    let clip_right = i32::try_from(dest.dc_w).unwrap_or(i32::MAX);
-    let clip_bottom = i32::try_from(dest.dc_h).unwrap_or(i32::MAX);
-    for band in &bands {
-        // The band rect is in the DC window's client space; clip it to that
-        // client area, then place it in the ancestor surface the DC paints
-        // into.
-        let x0 = band.rect.left.max(0);
-        let y0 = band.rect.top.max(0);
-        let x1 = band.rect.right.min(clip_right);
-        let y1 = band.rect.bottom.min(clip_bottom);
-        if x1 <= x0 || y1 <= y0 {
-            continue;
+    let middle = (flags & BF_MIDDLE != 0).then(|| (adjusted, sys_color(COLOR_BTNFACE)));
+    let bands = bands.iter().map(|band| (band.rect, band.color));
+    for (rect, color) in middle.into_iter().chain(bands) {
+        // A DC with neither a bitmap nor a window has nothing to paint into —
+        // the same FALSE `FillRect` answers for those DCs.
+        if !fill_area(engine, state, hdc, rect, color)? {
+            return ctx.finish(0);
         }
-        fill_rect_surface(
-            state,
-            dest.hwnd,
-            dest.width,
-            dest.height,
-            x0.saturating_add(dest.offset_x),
-            y0.saturating_add(dest.offset_y),
-            x1.saturating_sub(x0),
-            y1.saturating_sub(y0),
-            band.color,
-        );
     }
 
     if flags & BF_ADJUST != 0 {
@@ -268,12 +248,55 @@ pub fn handle_draw_edge(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
     ctx.finish(1)
 }
 
-/// Read the guest `RECT` `DrawEdge` draws inside.
+/// Handles `USER32.dll!FrameRect(HDC, const RECT *, HBRUSH)`: a border one pixel
+/// wide.
+pub fn handle_frame_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let hdc = read_arg(ctx.engine, ArgReg::Rcx, "FrameRect")?;
+    let rect_va = read_arg(ctx.engine, ArgReg::Rdx, "FrameRect")?;
+    let brush = read_arg(ctx.engine, ArgReg::R8, "FrameRect")?;
+    if rect_va == 0 {
+        return ctx.finish(0);
+    }
+    let rect = read_draw_rect(ctx.engine, rect_va)?;
+    let (width, height) = (rect.width(), rect.height());
+    if width <= 0 || height <= 0 {
+        return ctx.finish(0);
+    }
+    if let Some(color) = crate::gdi32::brush_color(ctx.state, brush.into()) {
+        let sides = [
+            (rect.left, rect.top, width, 1),
+            (rect.left, rect.bottom.saturating_sub(1), width, 1),
+            (rect.left, rect.top, 1, height),
+            (rect.right.saturating_sub(1), rect.top, 1, height),
+        ];
+        for (x, y, width, height) in sides {
+            let side = IRect::from_xywh(x, y, width, height);
+            let _drawn = fill_area(ctx.engine, ctx.state, hdc, side, color)?;
+        }
+    }
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!InvertRect(HDC, const RECT *)`.
+pub fn handle_invert_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const DSTINVERT: u32 = 0x0055_0009;
+    let hdc = read_arg(ctx.engine, ArgReg::Rcx, "InvertRect")?;
+    let rect_va = read_arg(ctx.engine, ArgReg::Rdx, "InvertRect")?;
+    if rect_va == 0 {
+        return ctx.finish(0);
+    }
+    let rect = read_draw_rect(ctx.engine, rect_va)?;
+    let span = (rect.left, rect.top, rect.width(), rect.height());
+    let drawn = crate::gdi32::canvas::raster(ctx, hdc, span, None, DSTINVERT)?;
+    ctx.finish(u64::from(drawn))
+}
+
+/// Read the guest `RECT` a drawing function takes.
 fn read_draw_rect(engine: &mut dyn wie_cpu::CpuEngine, rect_va: u64) -> Result<IRect> {
     let (left, top, right, bottom) = with_typed_read::<WinRect, _, _>(engine, rect_va, |rect| {
         Ok((rect.left, rect.top, rect.right, rect.bottom))
     })
-    .context("failed to read DrawEdge RECT")?;
+    .context("failed to read the RECT to draw")?;
     Ok(IRect {
         left,
         top,
