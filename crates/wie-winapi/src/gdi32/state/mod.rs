@@ -41,6 +41,12 @@ pub(crate) const STOCK_WHITE_PEN_HANDLE: u64 = 0x0000_0000_6800_5009;
 pub(crate) const STOCK_BLACK_PEN_HANDLE: u64 = 0x0000_0000_6800_500A;
 /// Handle of the stock `NULL_PEN`.
 pub(crate) const STOCK_NULL_PEN_HANDLE: u64 = 0x0000_0000_6800_500B;
+/// Handle of the stock `SYSTEM_FONT`, the font of a DC that got no other.
+pub(crate) const STOCK_SYSTEM_FONT_HANDLE: u64 = 0x0000_0000_6800_5005;
+/// Handle of the stock `DC_BRUSH`, whose color `SetDCBrushColor` sets.
+pub(crate) const STOCK_DC_BRUSH_HANDLE: u64 = 0x0000_0000_6800_500C;
+/// Handle of the stock `DC_PEN`, whose color `SetDCPenColor` sets.
+pub(crate) const STOCK_DC_PEN_HANDLE: u64 = 0x0000_0000_6800_500D;
 
 /// Handles `GDI32.dll!GetObjectA`.
 pub fn handle_get_object_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -69,6 +75,20 @@ fn handle_get_object_impl(
     let buffer_byte_len = read_arg(engine, ArgReg::Rdx, api_name)?;
 
     let object_buffer_va = read_arg(engine, ArgReg::R8, api_name)?;
+
+    if let Some(description) = describe_object(ctx.state, object_handle, api_name == "GetObjectW") {
+        let size = u64::try_from(description.len()).unwrap_or(0);
+        if object_buffer_va == 0 {
+            return ctx.finish(size);
+        }
+        // As much as fits: an old program may know a shorter structure.
+        let wanted = size.min(buffer_byte_len & 0xFFFF_FFFF);
+        let part = description.get(..usize::try_from(wanted)?);
+        ctx.engine
+            .mem_write(object_buffer_va, part.unwrap_or_default())
+            .context("failed to write the object's description")?;
+        return ctx.finish(wanted);
+    }
 
     let can_write_bitmap =
         object_handle != 0 && object_buffer_va != 0 && buffer_byte_len >= BITMAP_STRUCT_SIZE;
@@ -121,6 +141,37 @@ fn handle_get_object_impl(
     ctx.finish(return_value)
 }
 
+/// The `LOGFONT`, `LOGPEN` or `LOGBRUSH` of an object, `None` for a bitmap or an
+/// unknown handle.
+fn describe_object(state: &mut WinApiState, handle: u64, wide: bool) -> Option<Vec<u8>> {
+    const BS_NULL: u32 = 1;
+    const PS_NULL: u32 = 5;
+    let words = |words: [u32; 4]| words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let font = if handle == STOCK_SYSTEM_FONT_HANDLE {
+        Some(records::stock_font_record(STOCK_SYSTEM_FONT))
+    } else {
+        state.gdi_state().find_font(handle.into()).cloned()
+    };
+    if let Some(font) = font {
+        return Some(font.log_font(wide));
+    }
+    let object = GdiObject::classify(handle, state.gdi_state());
+    let stock = stock_select_kind(handle);
+    if stock == Some(StockSelectKind::Brush) || matches!(object, Some(GdiObject::Brush(_))) {
+        // `UINT lbStyle`, `COLORREF lbColor` and, aligned to 8, `ULONG_PTR lbHatch`.
+        let color = brush_color(state, handle.into());
+        let style = if color.is_some() { 0 } else { BS_NULL };
+        return Some(words([style, swap_colorref(color.unwrap_or(0)), 0, 0]));
+    }
+    if stock == Some(StockSelectKind::Pen) || matches!(object, Some(GdiObject::Pen(_))) {
+        // `UINT lopnStyle`, `POINT lopnWidth`, `COLORREF lopnColor`.
+        let color = pen_color(state, handle.into());
+        let style = if color.is_some() { 0 } else { PS_NULL };
+        return Some(words([style, 1, 0, swap_colorref(color.unwrap_or(0))]));
+    }
+    None
+}
+
 /// Stock object identifiers (wingdi.h). Verified against the Windows SDK:
 /// WHITE_BRUSH 0, LTGRAY_BRUSH 1, GRAY_BRUSH 2, DKGRAY_BRUSH 3, BLACK_BRUSH 4,
 /// NULL_BRUSH 5, WHITE_PEN 6, BLACK_PEN 7, NULL_PEN 8, SYSTEM_FONT 13,
@@ -138,6 +189,8 @@ const STOCK_BLACK_PEN: u64 = 7;
 const STOCK_NULL_PEN: u64 = 8;
 const STOCK_SYSTEM_FONT: u64 = 13;
 const STOCK_DEFAULT_PALETTE: u64 = 15;
+const STOCK_DC_BRUSH: u64 = 18;
+const STOCK_DC_PEN: u64 = 19;
 
 /// Handles `GDI32.dll!GetStockObject` — returns predefined stock object handles.
 pub fn handle_get_stock_object(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -153,7 +206,10 @@ pub fn handle_get_stock_object(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         STOCK_WHITE_PEN => STOCK_WHITE_PEN_HANDLE,
         STOCK_BLACK_PEN => STOCK_BLACK_PEN_HANDLE,
         STOCK_NULL_PEN => STOCK_NULL_PEN_HANDLE,
-        STOCK_SYSTEM_FONT => 0x0000_0000_6800_5005,
+        STOCK_SYSTEM_FONT => STOCK_SYSTEM_FONT_HANDLE,
+        STOCK_DC_BRUSH => STOCK_DC_BRUSH_HANDLE,
+        STOCK_DC_PEN => STOCK_DC_PEN_HANDLE,
+        10..=12 | 14 | 16 | 17 => ctx.state.gdi_state().stock_font(stock_object_id).as_u64(),
         STOCK_DEFAULT_PALETTE => 0x0000_0000_6800_5006,
         _ => 0, // NULL for unknown stock objects
     };
@@ -181,17 +237,15 @@ pub fn handle_select_object(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
                 .gdi_state()
                 .find_dc_mut(Hdc::from(dc_handle))
                 .map(|dc| {
-                    dc.selected_brush
-                        .replace(Hbrush::from(object_handle))
-                        .map(Hbrush::as_u64)
+                    let old = dc.selected_brush.replace(Hbrush::from(object_handle));
+                    Some(old.map_or(STOCK_WHITE_BRUSH_HANDLE, Hbrush::as_u64))
                 }),
             (Some(StockSelectKind::Pen), _) => state
                 .gdi_state()
                 .find_dc_mut(Hdc::from(dc_handle))
                 .map(|dc| {
-                    dc.selected_pen
-                        .replace(Hpen::from(object_handle))
-                        .map(Hpen::as_u64)
+                    let old = dc.selected_pen.replace(Hpen::from(object_handle));
+                    Some(old.map_or(STOCK_BLACK_PEN_HANDLE, Hpen::as_u64))
                 }),
             (None, Some(GdiObject::Dib(bitmap))) => state
                 .gdi_state()
@@ -200,15 +254,36 @@ pub fn handle_select_object(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
             (None, Some(GdiObject::Brush(brush))) => state
                 .gdi_state()
                 .find_dc_mut(Hdc::from(dc_handle))
-                .map(|dc| dc.selected_brush.replace(brush).map(Hbrush::as_u64)),
+                .map(|dc| {
+                    let old = dc.selected_brush.replace(brush);
+                    Some(old.map_or(STOCK_WHITE_BRUSH_HANDLE, Hbrush::as_u64))
+                }),
             (None, Some(GdiObject::Pen(pen))) => state
                 .gdi_state()
                 .find_dc_mut(Hdc::from(dc_handle))
-                .map(|dc| dc.selected_pen.replace(pen).map(Hpen::as_u64)),
+                .map(|dc| {
+                    let old = dc.selected_pen.replace(pen);
+                    Some(old.map_or(STOCK_BLACK_PEN_HANDLE, Hpen::as_u64))
+                }),
             (None, Some(GdiObject::Font(font))) => state
                 .gdi_state()
                 .find_dc_mut(Hdc::from(dc_handle))
-                .map(|dc| dc.selected_font.replace(font).map(Hfont::as_u64)),
+                .map(|dc| {
+                    let old = dc.selected_font.replace(font);
+                    Some(old.map_or(STOCK_SYSTEM_FONT_HANDLE, Hfont::as_u64))
+                }),
+            // Back to what the DC began with.
+            (None, None) if object_handle == STOCK_SYSTEM_FONT_HANDLE => state
+                .gdi_state()
+                .find_dc_mut(Hdc::from(dc_handle))
+                .map(|dc| {
+                    let old = dc.selected_font.take();
+                    Some(old.map_or(STOCK_SYSTEM_FONT_HANDLE, Hfont::as_u64))
+                }),
+            (None, None) if object_handle == FAKE_PREVIOUS_GDI_OBJECT_HANDLE => state
+                .gdi_state()
+                .find_dc_mut(Hdc::from(dc_handle))
+                .map(|dc| dc.selected_bitmap.take().map(Hbitmap::as_u64)),
             (None, None) => None,
         };
     tracing::debug!(
@@ -466,6 +541,9 @@ pub fn handle_delete_object(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
             Some(GdiObject::Dib(bitmap)) => {
                 let dib = gdi.find_dib(bitmap).cloned();
                 gdi.remove_dib(bitmap);
+                if let Some(dib) = dib.as_ref().filter(|dib| dib.view != 0) {
+                    crate::kernel32::memory::unmap_view_of_file(engine, state, dib.view)?;
+                }
                 // Only `new_bitmap` makes these; a DIB section may lie in memory
                 // the guest owns.
                 if let Some(dib) = dib.filter(|dib| dib.device) {

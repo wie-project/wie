@@ -102,8 +102,8 @@ pub fn handle_create_pen(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 
 /// Handles `GDI32.dll!CreateDIBSection`.
 ///
-/// Allocates a guest pixel buffer from the process heap and returns a fake
-/// `HBITMAP`. Pixel contents are zeroed; rendering is not implemented.
+/// The pixels are a view of `hSection`, or zeroed memory from the process heap
+/// without one.
 pub fn handle_create_dib_section(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
@@ -143,7 +143,16 @@ pub fn handle_create_dib_section(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let width = i32::try_from(width_abs).unwrap_or(i32::MAX);
     let depth = u16::try_from(bit_count).unwrap_or(0);
     let size = (width, height_signed);
-    let Some(handle) = new_bitmap(engine, state, size, depth, false) else {
+    let section = arg(engine, 4)?;
+    let handle = if section == 0 {
+        new_bitmap(engine, state, size, depth, false)
+    } else {
+        let offset = arg(engine, 5)? & 0xFFFF_FFFF;
+        bitmap_in_section(ctx, size, depth, section, offset)?
+    };
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let Some(handle) = handle else {
         tracing::warn!(width_abs, height_abs, bit_count, "CreateDIBSection failed");
         return ctx.finish(0);
     };
@@ -175,11 +184,7 @@ pub(crate) fn new_bitmap(
     depth: u16,
     device: bool,
 ) -> Option<u64> {
-    if width <= 0 || height == 0 || !matches!(depth, 1 | 4 | 8 | 16 | 24 | 32) {
-        return None;
-    }
-    let stride = i32::try_from(crate::gdi32::canvas::row_stride(width, depth, 32)).ok()?;
-    let byte_len = u64::from(stride.unsigned_abs()) * u64::from(height.unsigned_abs());
+    let (stride, byte_len) = bitmap_extent((width, height), depth)?;
     let zeros = vec![
         0;
         usize::try_from(byte_len)
@@ -203,8 +208,63 @@ pub(crate) fn new_bitmap(
         // arrive through `SetDIBColorTable`.
         color_table: super::default_dib_color_table(depth),
         device,
+        view: 0,
     });
     Some(handle.as_u64())
+}
+
+/// The row stride and the size in bytes of a bitmap GDI can make.
+fn bitmap_extent((width, height): (i32, i32), depth: u16) -> Option<(i32, u64)> {
+    if width <= 0 || height == 0 || !matches!(depth, 1 | 4 | 8 | 16 | 24 | 32) {
+        return None;
+    }
+    let stride = i32::try_from(crate::gdi32::canvas::row_stride(width, depth, 32)).ok()?;
+    let byte_len = u64::from(stride.unsigned_abs()) * u64::from(height.unsigned_abs());
+    Some((stride, byte_len))
+}
+
+/// A bitmap whose pixels lie `offset` bytes into a file mapping: a program and
+/// its GPU process draw into one picture this way.
+fn bitmap_in_section(
+    ctx: &mut HandlerContext<'_>,
+    (width, height): (i32, i32),
+    depth: u16,
+    section: u64,
+    offset: u64,
+) -> Result<Option<u64>> {
+    const FILE_MAP_READ_WRITE: u64 = 2 | 4;
+    let Some((stride, byte_len)) = bitmap_extent((width, height), depth) else {
+        return Ok(None);
+    };
+    // A view starts at a multiple of 64 KiB, the pixels at any multiple of 4.
+    let into = offset & 0xFFFF;
+    let view = crate::kernel32::memory::map_view_of_file(
+        ctx,
+        section,
+        FILE_MAP_READ_WRITE,
+        0,
+        offset - into,
+        into + byte_len,
+        0,
+    )?;
+    if view == 0 {
+        return Ok(None);
+    }
+    let gdi = ctx.state.gdi_state();
+    let handle = gdi.alloc_bitmap_handle();
+    gdi.dibs.push(DibSection {
+        handle,
+        width,
+        height,
+        bit_count: depth,
+        stride,
+        bits_va: view + into,
+        byte_len,
+        color_table: super::default_dib_color_table(depth),
+        device: false,
+        view,
+    });
+    Ok(Some(handle.as_u64()))
 }
 
 /// Handles `GDI32.dll!CreateCompatibleBitmap(dc, width, height)`: as deep as the
