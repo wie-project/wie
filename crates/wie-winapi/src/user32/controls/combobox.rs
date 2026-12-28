@@ -79,6 +79,29 @@ fn parts(state: &WinApiState, hwnd: u64) -> Option<(u64, u64)> {
     }
 }
 
+/// Handles `USER32.dll!GetComboBoxInfo(HWND, PCOMBOBOXINFO)`: `DWORD cbSize`,
+/// the field's and the button's `RECT`s, `DWORD stateButton` @36, and the handles
+/// of the box @40, its field @48 and its list @56.
+pub(crate) fn handle_get_combo_box_info(
+    ctx: &mut crate::HandlerContext<'_>,
+) -> Result<crate::WinApiHandlerResult> {
+    let hwnd = crate::win64_args::arg(ctx.engine, 0)?;
+    let info = crate::win64_args::arg(ctx.engine, 1)?;
+    let size = find_window(ctx.state, hwnd).map(|window| (window.width, window.height));
+    let (Some((edit, list)), Some((width, height))) = (parts(ctx.state, hwnd), size) else {
+        return ctx.finish(0);
+    };
+    if info == 0 {
+        return ctx.finish(0);
+    }
+    let button = width.saturating_sub(BUTTON_WIDTH);
+    let rects = [0, 0, button, height, button, 0, width, height, 0];
+    let handles = [hwnd, edit, list].map(u64::to_le_bytes).concat();
+    let bytes = [rects.map(i32::to_le_bytes).concat(), handles].concat();
+    ctx.engine.mem_write(info.wrapping_add(4), &bytes)?;
+    ctx.finish(1)
+}
+
 /// The combo box whose field `hwnd` is.
 pub(super) fn field_owner(state: &mut WinApiState, hwnd: u64) -> Option<u64> {
     let parent = find_window(state, hwnd)?.parent_handle.as_u64();

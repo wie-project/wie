@@ -26,7 +26,7 @@ use crate::gdi32::{FontEngine, FontKey, IRect, ResolvedFont};
 use crate::state::WindowFlags;
 
 mod button;
-mod combobox;
+pub(super) mod combobox;
 mod edit;
 mod listbox;
 mod paint;
