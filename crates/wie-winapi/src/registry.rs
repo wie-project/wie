@@ -60,6 +60,8 @@ pub struct RegistryState {
     /// Whether the ACM/ICM codec table has been populated into
     /// `virtual_values`.
     drivers32_loaded: bool,
+    /// Whether [`WIC_CODECS`] has been populated into `virtual_values`.
+    wic_codecs_loaded: bool,
 }
 
 impl RegistryState {
@@ -83,11 +85,15 @@ impl RegistryState {
         seed_virtual_com_classes(&mut self.virtual_values);
         seed_virtual_address_openers(&mut self.virtual_values);
         seed_virtual_program_folders(&mut self.virtual_values);
+        // WPF draws in software, as on a PC without a capable GPU: its hardware
+        // path needs shared surfaces and much of Direct3D 9Ex.
+        let wpf = self.virtual_values.entry(WPF_GRAPHICS.to_owned());
+        wpf.or_default().push(reg_dword("DisableHWAcceleration", 1));
         let Some(root) = root else { return };
         let path = hive_file_path(root);
         match std::fs::read(&path) {
             Ok(bytes) => match deserialize_hive(&bytes) {
-                Ok(values) => self.values = values,
+                Ok(values) => self.values = join_classes(values),
                 Err(err) => tracing::warn!(
                     path = %path.display(),
                     %err,
@@ -125,7 +131,19 @@ impl RegistryState {
 
     /// Create or overwrite one value under `path`.
     pub fn set_value(&mut self, path: &str, value: RegistryValue) {
-        let entry = self.values.entry(path.to_owned()).or_default();
+        // `SOFTWARE\Classes` and `Software\Classes` are one key.
+        let stored = if self.values.contains_key(path) {
+            None
+        } else {
+            self.values
+                .keys()
+                .find(|key| key.eq_ignore_ascii_case(path))
+                .cloned()
+        };
+        let entry = self
+            .values
+            .entry(stored.unwrap_or_else(|| path.to_owned()))
+            .or_default();
         if let Some(existing) = entry.iter_mut().find(|v| v.name == value.name) {
             *existing = value;
         } else {
@@ -147,6 +165,13 @@ impl RegistryState {
                 .or_default();
             for (name, module) in DRIVERS32_VALUES {
                 entry.push(reg_sz(name, module));
+            }
+        }
+        if !self.wic_codecs_loaded && path_touches(CLASS_IDS_KEY, path) {
+            self.wic_codecs_loaded = true;
+            match deserialize_hive(WIC_CODECS) {
+                Ok(codecs) => self.virtual_values.extend(codecs),
+                Err(err) => tracing::error!(%err, "the built-in WIC codec keys are damaged"),
             }
         }
         if path_touches(crate::dark_mode::PERSONALIZE_KEY, path) {
@@ -308,6 +333,37 @@ impl RegistryState {
     }
 }
 
+/// What `HKEY_CLASSES_ROOT` shows.
+///
+/// shortcut: Windows lays `HKCU\Software\Classes` over it, which a program sees
+/// here only under its own name; merge the two when one registers a class for the
+/// user and looks it up in `HKCR`.
+const CLASSES_KEY: &str = r"HKLM\Software\Classes";
+const CLASS_IDS_KEY: &str = r"HKLM\Software\Classes\CLSID";
+
+/// The keys `DllRegisterServer` of Wine's `windowscodecs.dll` writes, in the
+/// format of the hive file. That DLL, and GDI+ through it, finds its picture
+/// formats and converters nowhere else.
+const WIC_CODECS: &[u8] = include_bytes!("registry/wic_codecs.hive");
+
+/// Move the keys of a hive file from when `HKCR` was a tree of its own to where
+/// that root points now.
+fn join_classes(
+    values: HashMap<String, Vec<RegistryValue>>,
+) -> HashMap<String, Vec<RegistryValue>> {
+    let (old, mut joined): (HashMap<_, _>, HashMap<_, _>) = values
+        .into_iter()
+        .partition(|(key, _)| key == "HKCR" || key.starts_with(r"HKCR\"));
+    for (key, entry) in old {
+        let below = key.trim_start_matches("HKCR");
+        joined
+            .entry(format!("{CLASSES_KEY}{below}"))
+            .or_default()
+            .extend(entry);
+    }
+    joined
+}
+
 /// Canonical path prefix for the well-known root handles (WinNT.h `HKEY_*`).
 ///
 /// `None` for anything else: such a handle is either unknown (bad guest) or a
@@ -318,7 +374,7 @@ pub(crate) fn root_prefix(handle: u64) -> Option<&'static str> {
     // (`(HKEY)(ULONG_PTR)((LONG)0x8000_000x)` = `0xffff_ffff_8000_000x`); the
     // zero-extended spelling is accepted too for robustness.
     match handle {
-        HKEY_CLASSES_ROOT | 0x8000_0000 => Some("HKCR"),
+        HKEY_CLASSES_ROOT | 0x8000_0000 => Some(CLASSES_KEY),
         HKEY_CURRENT_USER | 0x8000_0001 => Some("HKCU"),
         HKEY_LOCAL_MACHINE | 0x8000_0002 => Some("HKLM"),
         HKEY_USERS | 0x8000_0003 => Some("HKU"),
@@ -510,6 +566,9 @@ const NT_CURRENT_VERSION: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVer
 /// Standard CPU description key read by WMI (`wbemprox`) and sysinfo crates.
 const CPU_DESCRIPTION_KEY: &str = r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0";
 
+/// WPF's own graphics settings.
+const WPF_GRAPHICS: &str = r"HKCU\Software\Microsoft\Avalon.Graphics";
+
 /// The default-mail-client key a shell reads before it hands a message to MAPI
 /// (`mapi32.dll`).
 const CLIENTS_MAIL: &str = r"HKLM\SOFTWARE\Clients\Mail";
@@ -572,6 +631,17 @@ const SEEDED_COM_CLASSES: &[(&str, &str, &str)] = &[
         "Apartment",
     ),
     (OLE_PROXIES, "ole32.dll", "Both"),
+    // CLSID_WICImagingFactory1 and 2 -> Wine windowscodecs.dll
+    (
+        "{CACAF262-9370-4615-A13B-9F5539DA4C0A}",
+        "windowscodecs.dll",
+        "Both",
+    ),
+    (
+        "{317D06E8-5F24-433D-BDF7-79CE68D8ABC2}",
+        "windowscodecs.dll",
+        "Both",
+    ),
     // CLSID_FileOpenDialog -> WIE host builtin (crate::comdlg32)
     (
         "{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}",
@@ -627,18 +697,14 @@ const SEEDED_COM_CLASSES: &[(&str, &str, &str)] = &[
 /// for it, see [`ADDRESS_OPENER`].
 fn seed_virtual_address_openers(values: &mut HashMap<String, Vec<RegistryValue>>) {
     let command = format!(r#""C:\Windows\System32\{ADDRESS_OPENER}" "%1""#);
-    // shortcut: `HKCR` is a tree of its own here, make it the view of the two
-    // `Software\Classes` keys when a program writes one and reads the other.
-    for root in ["HKCR", r"HKLM\Software\Classes"] {
-        for scheme in ["http", "https", "mailto"] {
-            let class = format!(r"{root}\{scheme}");
-            let opener = format!(r"{class}\shell\open\command");
-            values.entry(class).or_default().extend([
-                reg_sz("", &format!("URL:{scheme}")),
-                reg_sz("URL Protocol", ""),
-            ]);
-            values.entry(opener).or_default().push(reg_sz("", &command));
-        }
+    for scheme in ["http", "https", "mailto"] {
+        let class = format!(r"{CLASSES_KEY}\{scheme}");
+        let opener = format!(r"{class}\shell\open\command");
+        values.entry(class).or_default().extend([
+            reg_sz("", &format!("URL:{scheme}")),
+            reg_sz("URL Protocol", ""),
+        ]);
+        values.entry(opener).or_default().push(reg_sz("", &command));
     }
 }
 
@@ -853,7 +919,12 @@ fn write_hive(root: &Path, values: &HashMap<String, Vec<RegistryValue>>) -> Resu
     let dir = path.parent().context("registry hive path has no parent")?;
     std::fs::create_dir_all(dir)
         .with_context(|| format!("create registry dir {}", dir.display()))?;
-    std::fs::write(&path, serialize_hive(values))
+    // Another app may be reading the hive: a rename never shows it half of one.
+    // shortcut: two apps that write at once keep the last one's hive, merge the
+    // changes when an app loses a setting that way.
+    let partial = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&partial, serialize_hive(values))
+        .and_then(|()| std::fs::rename(&partial, &path))
         .with_context(|| format!("write registry hive {}", path.display()))
 }
 
@@ -1103,6 +1174,27 @@ mod tests {
         assert!(bare.get_value(EDGE_WEBVIEW2_CLIENT_KEY, "pv").is_some());
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn class_keys_have_one_home_and_hold_the_wic_codecs() {
+        /// `CATID_WICBitmapDecoders` holds the PNG decoder of Wine.
+        const PNG_DECODER: &str = r"{7ED96837-96F0-4812-B211-F13C24117ED3}\Instance\{389EA17B-5078-4CDE-B6EF-25C15175C751}";
+        assert_eq!(root_prefix(HKEY_CLASSES_ROOT), Some(CLASSES_KEY));
+
+        let old = HashMap::from([(r"HKCR\.rar".to_owned(), vec![reg_sz("", "WinRAR")])]);
+        let mut state = RegistryState {
+            values: join_classes(old),
+            ..RegistryState::default()
+        };
+        state.set_value(r"HKLM\SOFTWARE\Classes\.rar", reg_sz("", "7-Zip"));
+        let value = state.get_value(r"HKLM\Software\Classes\.rar", "");
+        assert_eq!(value.map(reg_sz_text).as_deref(), Some("7-Zip"));
+
+        let decoder = format!(r"{CLASS_IDS_KEY}\{PNG_DECODER}");
+        assert!(!state.has_key(&decoder));
+        state.ensure_virtual_subtree(&decoder);
+        assert!(state.has_key(&decoder));
     }
 
     #[test]
