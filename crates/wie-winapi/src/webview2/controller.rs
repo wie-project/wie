@@ -59,7 +59,7 @@ const SLOT_GET_CORE_WEBVIEW2: u8 = 25;
 pub(super) fn dispatch(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = this_pointer(ctx)?;
     match slot {
-        0 => query_interface(ctx),
+        0 => query_interface(ctx, &super::IID_CONTROLLER),
         1 => {
             let refs = ctx.state.webview2().add_ref(this);
             ctx.finish(u64::from(refs))
@@ -218,7 +218,11 @@ pub(super) fn dispatch(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
 /// The three objects are allocated before the handler runs so the guest handler
 /// can use the controller immediately; if any allocation fails the call answers
 /// `E_OUTOFMEMORY` and no handler runs, which is the loader's own contract.
-pub(super) fn create(ctx: &mut HandlerContext<'_>, handler: u64) -> Result<WinApiHandlerResult> {
+pub(super) fn create(
+    ctx: &mut HandlerContext<'_>,
+    parent: u64,
+    handler: u64,
+) -> Result<WinApiHandlerResult> {
     let Some(webview) = alloc_object(ctx, IFACE_WEBVIEW)? else {
         return ctx.finish(E_OUTOFMEMORY);
     };
@@ -230,7 +234,9 @@ pub(super) fn create(ctx: &mut HandlerContext<'_>, handler: u64) -> Result<WinAp
     };
     let view = host::create_view(Rect::default());
     let state = ctx.state.webview2();
-    state.insert_controller(controller, ControllerRecord::new(webview, view));
+    let mut record = ControllerRecord::new(webview, view);
+    record.parent_window = parent;
+    state.insert_controller(controller, record);
     state.insert_webview(
         webview,
         WebViewRecord {

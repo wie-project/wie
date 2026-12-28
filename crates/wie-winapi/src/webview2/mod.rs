@@ -63,7 +63,7 @@ use foldhash::HashMap;
 
 use crate::fake_va::EXT_COM_WEBVIEW2_BASE;
 use crate::guest_memory::write_u64;
-use crate::host_com::{ComRefCounter, IID_IUNKNOWN, alloc_ext_com_object};
+use crate::host_com::{ComRefCounter, IID_IUNKNOWN, alloc_ext_com_object, guid};
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
@@ -157,6 +157,12 @@ pub(crate) const IFACE_SLOTS: &[(u16, u8)] = &[
     (IFACE_WEBVIEW, WEBVIEW_SLOTS),
     (IFACE_SETTINGS, SETTINGS_SLOTS),
 ];
+
+/// The interface ids of `WebView2.h`, for `query_interface`.
+const IID_ENVIRONMENT: [u8; 16] = guid(0xb96d_755e, 0x0319, 0x4e92, 0xa296_2343_6f46_a1fc);
+const IID_CONTROLLER: [u8; 16] = guid(0x4d00_c0d1, 0x9434, 0x4eb6, 0x8078_8697_a560_334f);
+const IID_WEBVIEW: [u8; 16] = guid(0x76ec_eacb, 0x0462, 0x4d94, 0xac83_423a_6793_775e);
+const IID_SETTINGS: [u8; 16] = guid(0xe562_e4f0, 0xc7fa, 0x43ac, 0x8d71_c051_5049_9f00);
 
 /// The vtable size of `iface`, or `None` for an id this module does not own.
 pub(crate) fn iface_slots(iface: u16) -> Option<u8> {
@@ -273,11 +279,14 @@ pub(crate) fn hand_out(
 
 /// `IUnknown::QueryInterface` for an object of this module.
 ///
-/// `IID_IUnknown` answers the object itself; every other IID is
+/// `IID_IUnknown` and `own` answer the object itself; every other IID is
 /// [`E_NOINTERFACE`], for the reason `crate::d3d11` states: WIE's tables are
 /// keyed by interface id, not by GUID, so claiming an id it cannot name would
 /// hand the guest a pointer it cannot call.
-pub(crate) fn query_interface(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub(crate) fn query_interface(
+    ctx: &mut HandlerContext<'_>,
+    own: &[u8; 16],
+) -> Result<WinApiHandlerResult> {
     let riid = ctx.engine.read_rdx()?;
     let ppv = ctx.engine.read_r8()?;
     if ppv == 0 {
@@ -287,7 +296,7 @@ pub(crate) fn query_interface(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     if riid != 0 {
         crate::guest_memory::read_bytes(&mut *ctx.engine, riid, &mut iid)?;
     }
-    if riid != 0 && iid != IID_IUNKNOWN {
+    if riid != 0 && iid != IID_IUNKNOWN && iid != *own {
         write_u64(&mut *ctx.engine, ppv, 0)?;
         return ctx.finish(E_NOINTERFACE);
     }
