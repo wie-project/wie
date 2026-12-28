@@ -37,16 +37,12 @@ use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// `OBJECT_ATTRIBUTES.RootDirectory` (x64: `Length` u32 @0, pointer @8).
-const OA_ROOT_DIRECTORY: u64 = 8;
+pub(super) const OA_ROOT_DIRECTORY: u64 = 8;
 /// `OBJECT_ATTRIBUTES.ObjectName` — a `PUNICODE_STRING`.
-const OA_OBJECT_NAME: u64 = 16;
+pub(super) const OA_OBJECT_NAME: u64 = 16;
 
 /// `UNICODE_STRING.Buffer` (x64: `Length` u16 @0, `MaximumLength` u16 @2).
 const UNICODE_BUFFER: u64 = 8;
-
-/// Longest NT key path WIE reads, in UTF-16 units. Real keys stop far short of
-/// this; the cap only bounds a bogus `Length`.
-const MAX_PATH_UNITS: usize = 1024;
 
 /// Handles `NTDLL.dll!NtCreateKey` — `RegCreateKeyEx` for the NT namespace.
 pub(super) fn handle_nt_create_key(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
@@ -149,7 +145,10 @@ fn is_key_handle(state: &crate::WinApiState, handle: u64) -> bool {
 
 /// The text of a `PUNICODE_STRING` at `name_va`, or `None` when the pointer or
 /// its length is zero (a nameless open, which NT rejects).
-fn read_object_name(engine: &mut dyn wie_cpu::CpuEngine, name_va: u64) -> Result<Option<String>> {
+pub(super) fn read_object_name(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    name_va: u64,
+) -> Result<Option<String>> {
     if name_va == 0 {
         return Ok(None);
     }
@@ -159,9 +158,9 @@ fn read_object_name(engine: &mut dyn wie_cpu::CpuEngine, name_va: u64) -> Result
     if length_bytes == 0 || buffer == 0 {
         return Ok(None);
     }
-    let units = usize::from(length_bytes / 2).min(MAX_PATH_UNITS);
+    let units = usize::from(length_bytes / 2);
     let name = read_utf16(engine, buffer, units, Utf16Decode::Lossy)
-        .context("failed to read the NT key path")?;
+        .context("failed to read the NT object name")?;
     Ok(Some(name))
 }
 

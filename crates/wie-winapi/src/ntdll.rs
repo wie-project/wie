@@ -107,16 +107,21 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "_setjmp",
     "_setjmpex",
     "_vsnprintf",
+    "LdrLockLoaderLock",
+    "LdrUnlockLoaderLock",
     "longjmp",
     "NtAllocateVirtualMemory",
     "NtCancelIoFileEx",
     "NtClose",
+    "NtCreateFile",
     "NtCreateKey",
+    "NtCreateNamedPipeFile",
     "NtDeleteKey",
     "NtDelayExecution",
     "NtDeviceIoControlFile",
     "NtFreeVirtualMemory",
     "NtFsControlFile",
+    "NtOpenFile",
     "NtOpenKey",
     "NtPowerInformation",
     "NtProtectVirtualMemory",
@@ -124,6 +129,7 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "NtQueryInformationFile",
     "NtQueryInformationProcess",
     "NtQueryInformationThread",
+    "NtQueryKey",
     "NtQueryObject",
     "NtQueryPerformanceCounter",
     "NtQuerySection",
@@ -132,7 +138,9 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "NtQueryVolumeInformationFile",
     "NtQueryVirtualMemory",
     "NtReadFile",
+    "NtSetEaFile",
     "NtSetInformationFile",
+    "NtSetInformationProcess",
     "NtTerminateProcess",
     "NtWriteFile",
     "PowerDeterminePlatformRoleEx",
@@ -141,6 +149,7 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlAreBitsClear",
     "RtlAreBitsSet",
     "RtlCaptureContext",
+    "RtlCaptureStackBackTrace",
     "RtlCloseHandle",
     "RtlCompareMemory",
     "RtlComputeCrc32",
@@ -159,7 +168,10 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlFreeHeap",
     "RtlGetCurrentPeb",
     "RtlGetCurrentThread",
+    "RtlGetLastNtStatus",
     "RtlGetVersion",
+    "RtlVerifyVersionInfo",
+    "VerSetConditionMask",
     "RtlGrowFunctionTable",
     "RtlQueryProcessPlaceholderCompatibilityMode",
     "RtlSetProcessPlaceholderCompatibilityMode",
@@ -223,6 +235,23 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "ldraddrefdll" => |ctx| ctx.finish(STATUS_SUCCESS),
 
         "ldrgetdllhandle" => handle_ldr_get_dll_handle,
+        "ldrlockloaderlock" => crate::dll_lifecycle::handle_ldr_lock_loader_lock,
+        "ldrunlockloaderlock" => crate::dll_lifecycle::handle_ldr_unlock_loader_lock,
+        "ntcreatefile" => files::handle_nt_create_file,
+        "ntcreatenamedpipefile" => files::handle_nt_create_named_pipe_file,
+        "ntopenfile" => files::handle_nt_open_file,
+        // STATUS_EAS_NOT_SUPPORTED: no volume here keeps extended attributes.
+        "ntseteafile" => |ctx| ctx.finish(0xC000_004F),
+        // No class of either is modelled, and callers go on without them.
+        "ntquerykey" | "ntsetinformationprocess" => |ctx| ctx.finish(STATUS_INVALID_INFO_CLASS),
+        "rtlcapturestackbacktrace" => crate::kernel32::misc::handle_rtl_capture_stack_back_trace,
+        "rtlgetlastntstatus" => |ctx| {
+            /// `TEB.LastStatusValue` (x64).
+            const LAST_STATUS: u64 = 0x1250;
+            let teb = ctx.engine.gs_base();
+            let status = crate::guest_memory::read_u32(ctx.engine, teb.wrapping_add(LAST_STATUS));
+            ctx.finish(u64::from(status.unwrap_or(0)))
+        },
 
         "ldrfindresourcedirectory_u" => resource::handle_ldr_find_resource_directory_u,
 
@@ -301,6 +330,16 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "rtlgetcurrentthread" => handle_rtl_get_current_thread,
 
         "rtlgetversion" => handle_rtl_get_version,
+        "versetconditionmask" => crate::kernel32::handle_ver_set_condition_mask,
+        "rtlverifyversioninfo" => |ctx| {
+            const STATUS_REVISION_MISMATCH: u64 = 0xC000_0059;
+            let holds = crate::kernel32::version_info_holds(ctx, 276)?;
+            ctx.finish(if holds {
+                STATUS_SUCCESS
+            } else {
+                STATUS_REVISION_MISMATCH
+            })
+        },
         // No file here is a cloud placeholder, so whether a process sees them as
         // such is always "yes" (`PHCM_EXPOSE_PLACEHOLDERS`), before and after.
         "rtlqueryprocessplaceholdercompatibilitymode"
@@ -475,11 +514,9 @@ pub fn is_export(name: &str) -> bool {
 /// [`NTDL_EXPORTS`] — `every_extra_export_is_unimplemented` enforces it.
 pub(crate) const NTDLL_UNIMPLEMENTED_EXPORTS: &[&str] = &[
     "NtAlpcConnectPort",
-    "NtCreateFile",
     "NtCreateSection",
     "NtDuplicateObject",
     "NtMapViewOfSection",
-    "NtOpenFile",
     "NtOpenProcess",
     "NtOpenProcessToken",
     "NtOpenProcessTokenEx",
@@ -1498,6 +1535,9 @@ fn handle_rtl_get_version(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerR
 }
 
 pub(crate) mod env;
+pub(crate) use rtl::handle_rtl_nt_status_to_dos_error;
+
+mod files;
 mod nt_io;
 pub(crate) use nt_io::query_information_file;
 mod power;
