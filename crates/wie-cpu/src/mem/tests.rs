@@ -352,6 +352,18 @@ fn virtual_alloc_commit_null_implies_reserve() {
 }
 
 #[test]
+fn virtual_alloc_takes_top_down_as_a_hint() {
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    let mut mem = GuestMemory::new();
+    let mut alloc = |flags| mem.virtual_alloc(0, 0x1000, flags, protect::PAGE_READWRITE);
+    assert_ne!(alloc(MEM_COMMIT | MEM_TOP_DOWN).expect("a hint"), 0);
+    assert!(
+        alloc(MEM_COMMIT | 0x1).is_err(),
+        "an unknown flag still fails"
+    );
+}
+
+#[test]
 fn virtual_alloc_recommit_ok() {
     let mut mem = GuestMemory::new();
     let base = mem

@@ -687,8 +687,11 @@ impl super::GuestMemory {
                 "VirtualAlloc size/type invalid",
             ));
         }
-        // Reject unknown type bits beyond RESERVE|COMMIT.
-        let known = MEM_RESERVE | MEM_COMMIT;
+        // A hint about where to look for room, which changes no result a guest
+        // may rely on. Delphi asks for it with every large block.
+        const MEM_TOP_DOWN: u32 = 0x10_0000;
+        // Reject unknown type bits beyond these.
+        let known = MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN;
         if alloc_type & !known != 0 {
             return Err(va_error(
                 ERROR_INVALID_PARAMETER,
