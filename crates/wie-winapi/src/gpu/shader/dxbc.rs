@@ -40,8 +40,8 @@
 use std::fmt::Write as _;
 
 use super::ir::{
-    ConstantBuffer, LANES, PatchConstant, Sampler, ShaderModule, Texture, TextureShape, Uav,
-    UavKind,
+    ConstantBuffer, LANES, PatchConstant, SRV_BUFFER, Sampler, ShaderModule, Texture, TextureShape,
+    Uav, UavKind,
 };
 use super::{BuiltinSlot, ComponentType, ShaderError, ShaderStage, SignatureParam, SignatureSlot};
 
@@ -583,10 +583,17 @@ impl ResourceDefinitions {
                 space: binding.space,
                 comparison: false,
             }),
-            Self::SIT_TEXTURE
-            | Self::SIT_TBUFFER
-            | Self::SIT_STRUCTURED
-            | Self::SIT_BYTEADDRESS => {
+            Self::SIT_STRUCTURED => self.uavs.push(Uav {
+                register: binding.bind_point | SRV_BUFFER,
+                space: binding.space,
+                kind: UavKind::Structured { stride: 16 },
+            }),
+            Self::SIT_BYTEADDRESS => self.uavs.push(Uav {
+                register: binding.bind_point | SRV_BUFFER,
+                space: binding.space,
+                kind: UavKind::Raw { stride: 4 },
+            }),
+            Self::SIT_TEXTURE | Self::SIT_TBUFFER => {
                 self.textures.push(Texture {
                     register: binding.bind_point,
                     space: binding.space,

@@ -45,7 +45,8 @@
 //! |--------------------|---------------------------------------|
 //! | CBV `b#`           | `[[buffer(8 + n)]]`, by `(space, reg)` |
 //! | UAV buffer `u#`    | `[[buffer(8 + n_cbv + n)]]`            |
-//! | atomic view of `u#`| `[[buffer(8 + n_cbv + n_uav + n)]]`    |
+//! | SRV buffer `t#`    | `[[buffer(8 + n_cbv + n_uav + n)]]`    |
+//! | atomic view of `u#`| after those                            |
 //! | SRV `t#`           | `[[texture(n)]]`, by `(space, reg)`    |
 //! | typed UAV `u#`     | `[[texture(n_srv + n)]]`               |
 //! | Sampler `s#`       | `[[sampler(n)]]`                       |
@@ -151,6 +152,14 @@ pub(crate) const CBV_BUFFER_BASE: u32 = 8;
 
 /// The Metal texture slot the first shader resource view is bound to.
 pub(crate) const SRV_TEXTURE_BASE: u32 = 0;
+/// The Metal buffer slot of the buffer-length table.
+///
+/// Metal allows 31 buffer arguments per function (0–30) and the plan hands
+/// resources out from [`CBV_BUFFER_BASE`] upward, so the last index is reserved
+/// for the lengths Naga's backend needs for runtime-sized arrays: one `u32` of
+/// bytes per buffer view, in slot order. Unbound, every bounds check fails and
+/// every read answers zero. A shader with no such array never mentions it.
+pub(crate) const SIZES_BUFFER_SLOT: u32 = 30;
 
 /// The Metal sampler slot the first sampler is bound to.
 pub(crate) const SAMPLER_BASE: u32 = 0;
@@ -337,6 +346,8 @@ pub(crate) struct ResourceBindingMap {
     pub uav_textures: Vec<BindingEntry>,
     /// Buffer UAV `u#` → `[[buffer(n)]]`.
     pub uav_buffers: Vec<BindingEntry>,
+    /// Buffer SRV `t#` → `[[buffer(n)]]`, after the UAVs.
+    pub srv_buffers: Vec<BindingEntry>,
     /// Atomic views of buffer UAVs → `[[buffer(n)]]`.
     pub uav_atomics: Vec<AtomicBindingEntry>,
     /// Sampler `s#` → `[[sampler(n)]]`.
@@ -383,6 +394,7 @@ impl ResourceBindingMap {
             .chain(&self.textures)
             .chain(&self.uav_textures)
             .chain(&self.uav_buffers)
+            .chain(&self.srv_buffers)
             .chain(&self.samplers)
     }
 }
