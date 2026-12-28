@@ -1229,6 +1229,19 @@ pub(crate) const EXPORTS: &[&str] = &[
     "windowsduplicatestring",
     "windowsgetstringlen",
     "windowscomparestringordinal",
+    "getrestrictederrorinfo",
+    "rocaptureerrorcontext",
+    "roclearerror",
+    "rogeterrorreportingflags",
+    "rooriginateerror",
+    "rooriginateerrorw",
+    "rooriginatelanguageexception",
+    "roreportfaileddelegate",
+    "roreportunhandlederror",
+    "roseterrorreportingflags",
+    "rotransformerror",
+    "rotransformerrorw",
+    "setrestrictederrorinfo",
 ];
 
 /// Dispatch a `combase.dll` export.
@@ -1258,6 +1271,30 @@ fn dispatch_combase(
         "windowsduplicatestring" => hstring::handle_duplicate_string(ctx)?,
         "windowsgetstringlen" => hstring::handle_get_length(ctx)?,
         "windowscomparestringordinal" => hstring::handle_compare_ordinal(ctx)?,
+        // The error's text is for a debugger; the `HRESULT` the caller returns or
+        // throws next carries the error itself.
+        "rooriginateerror"
+        | "rooriginateerrorw"
+        | "rooriginatelanguageexception"
+        | "rotransformerror"
+        | "rotransformerrorw" => ctx.finish(1)?,
+        "rocaptureerrorcontext"
+        | "roclearerror"
+        | "roreportfaileddelegate"
+        | "roreportunhandlederror"
+        | "roseterrorreportingflags"
+        | "setrestrictederrorinfo" => ctx.finish(S_OK)?,
+        "rogeterrorreportingflags" => {
+            let out = ctx.engine.read_rcx()?;
+            crate::guest_memory::write_u32(&mut *ctx.engine, out, 0)?;
+            ctx.finish(S_OK)?
+        }
+        "getrestrictederrorinfo" => {
+            const S_FALSE: u64 = 1;
+            let out = ctx.engine.read_rcx()?;
+            crate::guest_memory::write_u64(&mut *ctx.engine, out, 0)?;
+            ctx.finish(S_FALSE)?
+        }
         _ => return Ok(None),
     };
     Ok(Some(result))
