@@ -4,6 +4,7 @@
 use super::class::{find_window, find_window_mut};
 use super::pos::{SWP_NOACTIVATE, SWP_NOZORDER, WS_MAXIMIZE, WS_MINIMIZE};
 use crate::guest_layout::{WinPoint, WinRect};
+use crate::present::peer_windows::foreign_window;
 use crate::user32::{
     COLOR_3DDKSHADOW, COLOR_ACTIVEBORDER, COLOR_ACTIVECAPTION, COLOR_APPWORKSPACE,
     COLOR_BACKGROUND, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW, COLOR_BTNTEXT, COLOR_CAPTIONTEXT,
@@ -24,10 +25,16 @@ pub fn handle_get_client_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
 
     let rect_va = read_arg(engine, ArgReg::Rdx, "GetClientRect")?;
 
-    let success = is_known_window(state, window_handle) && rect_va != 0;
+    let extent = if is_known_window(state, window_handle) {
+        Some(window_client_extent(state, window_handle))
+    } else {
+        // Firefox's GPU process sizes its picture by the browser's window.
+        foreign_window(window_handle, state.process.process_id)
+            .map(|window| (window.width.max(0), window.height.max(0)))
+    };
+    let success = extent.is_some() && rect_va != 0;
 
-    if success {
-        let (width, height) = window_client_extent(state, window_handle);
+    if let Some((width, height)) = extent.filter(|_| rect_va != 0) {
         // One shared-lock borrow instead of four per-field writes; the RECT
         // layout + pinned offsets live in `crate::guest_layout::WinRect`.
         with_typed_write::<WinRect, _, _>(engine, rect_va, |rect| {
@@ -134,9 +141,10 @@ pub(crate) fn window_screen_origin(
         return Some((window_state.window_x, window_state.window_y));
     }
 
-    let (own_x, own_y, mut parent) = {
-        let window = find_window(state, window_handle)?;
-        (window.x, window.y, window.parent_handle)
+    let own = find_window(state, window_handle).map(|it| (it.x, it.y, it.parent_handle));
+    let Some((own_x, own_y, mut parent)) = own else {
+        return foreign_window(window_handle, state.process.process_id)
+            .map(|window| (window.x, window.y));
     };
 
     let (mut origin_x, mut origin_y) = (own_x, own_y);
@@ -266,11 +274,18 @@ pub fn handle_set_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
 
     ctx.finish(return_value)
 }
+/// The `WS_*` style of a window of any process.
+fn window_style(state: &mut WinApiState, window_handle: u64) -> Option<u32> {
+    let own = find_window(state, window_handle).map(|window| window.style);
+    own.or_else(|| {
+        foreign_window(window_handle, state.process.process_id).map(|window| window.style)
+    })
+}
 /// Handles `USER32.dll!IsIconic`.
 pub fn handle_is_iconic(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let window_handle = read_arg(&mut *ctx.engine, ArgReg::Rcx, "IsIconic")?;
     let return_value = u64::from(
-        find_window(ctx.state, window_handle).is_some_and(|window| window.style & WS_MINIMIZE != 0),
+        window_style(ctx.state, window_handle).is_some_and(|style| style & WS_MINIMIZE != 0),
     );
 
     ctx.finish(return_value)
@@ -279,7 +294,7 @@ pub fn handle_is_iconic(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 pub fn handle_is_zoomed(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let window_handle = read_arg(&mut *ctx.engine, ArgReg::Rcx, "IsZoomed")?;
     let return_value = u64::from(
-        find_window(ctx.state, window_handle).is_some_and(|window| window.style & WS_MAXIMIZE != 0),
+        window_style(ctx.state, window_handle).is_some_and(|style| style & WS_MAXIMIZE != 0),
     );
 
     ctx.finish(return_value)
@@ -433,6 +448,30 @@ pub fn handle_scroll_window_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 /// it back as `length`, `Set` rejects structs below it.
 pub(crate) const WINDOWPLACEMENT_LENGTH: u32 = 44;
 
+/// How far the work area lies from the corner of the display `rect` is on.
+///
+/// The rectangle in a `WINDOWPLACEMENT` counts from the work area, except that
+/// of a child or a tool window. VLC takes a window whose two rectangles differ
+/// by anything else for one the user snapped, and stops resizing it.
+fn workspace_offset(
+    state: &mut WinApiState,
+    window_handle: u64,
+    (x, y, width, height): (i32, i32, i32, i32),
+) -> (i32, i32) {
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    if find_window(state, window_handle).is_some_and(|window| {
+        window.style & crate::user32::WS_CHILD != 0 || window.extended_style & WS_EX_TOOLWINDOW != 0
+    }) {
+        return (0, 0);
+    }
+    let rect = crate::monitors::rect_of(x, y, width, height);
+    let monitor = state.display.nearest_monitor(rect).1;
+    (
+        monitor.work.0.saturating_sub(monitor.rect.0),
+        monitor.work.1.saturating_sub(monitor.rect.1),
+    )
+}
+
 /// Handles `USER32.dll!GetWindowPlacement`.
 pub fn handle_get_window_placement(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
@@ -480,8 +519,8 @@ pub fn handle_get_window_placement(ctx: &mut HandlerContext<'_>) -> Result<WinAp
     let success = placement.is_some() && placement_va != 0;
 
     if let Some((x, y, width, height, show_cmd)) = placement.filter(|_| placement_va != 0) {
-        // rcNormalPosition is the outer window rect in screen coordinates
-        // (GetWindowRect semantics).
+        let (left, top) = workspace_offset(state, window_handle, (x, y, width, height));
+        let (x, y) = (x.saturating_sub(left), y.saturating_sub(top));
         let right = x
             .checked_add(width)
             .context("GetWindowPlacement right coordinate overflow")?;
@@ -552,6 +591,9 @@ pub fn handle_set_window_placement(ctx: &mut HandlerContext<'_>) -> Result<WinAp
         let height = bottom
             .checked_sub(top)
             .context("SetWindowPlacement height overflow")?;
+
+        let offset = workspace_offset(state, window_handle, (left, top, width, height));
+        let (left, top) = (left.saturating_add(offset.0), top.saturating_add(offset.1));
 
         // For a window that is, or becomes, maximized or minimized the rect is
         // the one to restore to, not where the window goes now.

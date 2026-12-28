@@ -299,6 +299,9 @@ pub(super) fn place_window(
     // SWP_NOZORDER (0x0004): the caller explicitly leaves the z-order alone.
     if flags & SWP_NOZORDER == 0 {
         apply_z_order(state, window_handle, insert_after);
+        state
+            .window_state()
+            .restack_child(window_handle, insert_after);
     }
 
     let mut top_level = window_handle == FAKE_WINDOW_HANDLE;
