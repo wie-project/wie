@@ -89,6 +89,8 @@ pub const EXT_COM_WEBVIEW2_BASE: u16 = 0x0B00;
 pub const EXT_COM_COMDLG_BASE: u16 = 0x0C00;
 /// The taskbar's `ITaskbarList` of `shell32.dll`.
 pub const EXT_COM_SHELL_BASE: u16 = 0x0D00;
+/// The gesture manager of `directmanipulation.dll`.
+pub const EXT_COM_DIRECT_MANIPULATION_BASE: u16 = 0x0E00;
 
 const ALIGN_SHIFT: u32 = 4;
 const PAYLOAD_BITS: u32 = 16;
@@ -299,6 +301,11 @@ pub enum HostComIface {
     DWriteFontFileLoader = 180,
     DWriteFontFileStream = 181,
     DWriteNumberSubstitution = 182,
+    DWriteFontSet = 183,
+    DWriteFontSetBuilder = 184,
+    DWriteFontFaceReference = 185,
+    DWriteInMemoryFontFileLoader = 186,
+    DWriteFontFallbackBuilder = 187,
     DirectSound8 = 200,
     DirectSoundBuffer8 = 201,
     MMDeviceEnumerator = 202,
@@ -353,6 +360,11 @@ impl HostComIface {
             180 => Some(Self::DWriteFontFileLoader),
             181 => Some(Self::DWriteFontFileStream),
             182 => Some(Self::DWriteNumberSubstitution),
+            183 => Some(Self::DWriteFontSet),
+            184 => Some(Self::DWriteFontSetBuilder),
+            185 => Some(Self::DWriteFontFaceReference),
+            186 => Some(Self::DWriteInMemoryFontFileLoader),
+            187 => Some(Self::DWriteFontFallbackBuilder),
             165 => Some(Self::XAudio2),
             166 => Some(Self::XAudio2MasteringVoice),
             167 => Some(Self::XAudio2SourceVoice),
@@ -426,7 +438,12 @@ impl HostComIface {
             | Self::DWriteFontFile
             | Self::DWriteFontFileLoader
             | Self::DWriteFontFileStream
-            | Self::DWriteNumberSubstitution => "dwrite.dll",
+            | Self::DWriteNumberSubstitution
+            | Self::DWriteFontSet
+            | Self::DWriteFontSetBuilder
+            | Self::DWriteFontFaceReference
+            | Self::DWriteInMemoryFontFileLoader
+            | Self::DWriteFontFallbackBuilder => "dwrite.dll",
             Self::XAudio2
             | Self::XAudio2MasteringVoice
             | Self::XAudio2SourceVoice
@@ -490,6 +507,11 @@ impl HostComIface {
             Self::DWriteFontFileLoader => "IDWriteFontFileLoader",
             Self::DWriteFontFileStream => "IDWriteFontFileStream",
             Self::DWriteNumberSubstitution => "IDWriteNumberSubstitution",
+            Self::DWriteFontSet => "IDWriteFontSet",
+            Self::DWriteFontSetBuilder => "IDWriteFontSetBuilder",
+            Self::DWriteFontFaceReference => "IDWriteFontFaceReference",
+            Self::DWriteInMemoryFontFileLoader => "IDWriteInMemoryFontFileLoader",
+            Self::DWriteFontFallbackBuilder => "IDWriteFontFallbackBuilder",
             Self::XAudio2 => "IXAudio2",
             Self::XAudio2MasteringVoice => "IXAudio2MasteringVoice",
             Self::XAudio2SourceVoice => "IXAudio2SourceVoice",
@@ -1702,6 +1724,9 @@ pub const fn ext_com_library_and_prefix(iface: u16) -> Option<(&'static str, &'s
         EXT_COM_WEBVIEW2_BASE..=0x0BFF => Some(("webview2loader.dll", "IWebView2")),
         EXT_COM_COMDLG_BASE..=0x0CFF => Some(("comdlg32.dll", "ICommDlg")),
         EXT_COM_SHELL_BASE..=0x0DFF => Some(("shell32.dll", "IShell")),
+        EXT_COM_DIRECT_MANIPULATION_BASE..=0x0EFF => {
+            Some(("directmanipulation.dll", "IDirectManipulation"))
+        }
         _ => None,
     }
 }

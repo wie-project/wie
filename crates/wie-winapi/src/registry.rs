@@ -82,6 +82,7 @@ impl RegistryState {
         seed_virtual_edge_webview2(&mut self.virtual_values);
         seed_virtual_com_classes(&mut self.virtual_values);
         seed_virtual_address_openers(&mut self.virtual_values);
+        seed_virtual_program_folders(&mut self.virtual_values);
         let Some(root) = root else { return };
         let path = hive_file_path(root);
         match std::fs::read(&path) {
@@ -583,6 +584,37 @@ const SEEDED_COM_CLASSES: &[(&str, &str, &str)] = &[
         "comdlg32.dll",
         "Both",
     ),
+    // CLSID_ShellLink -> Wine shell32.dll
+    (
+        "{00021401-0000-0000-C000-000000000046}",
+        "shell32.dll",
+        "Apartment",
+    ),
+    // CLSID_DragDropHelper -> Wine shell32.dll
+    (
+        "{4657278A-411B-11D2-839A-00C04FD918D0}",
+        "shell32.dll",
+        "Apartment",
+    ),
+    // CLSID_DestinationList -> Wine shell32.dll
+    (
+        "{77F10CF0-3DB5-4966-B520-B7C54FD35ED6}",
+        "shell32.dll",
+        "Apartment",
+    ),
+    // CLSID_EnumerableObjectCollection -> Wine shell32.dll
+    (
+        "{2D3468C1-36A7-43B6-AC24-D3F02FD9607A}",
+        "shell32.dll",
+        "Apartment",
+    ),
+    // CLSID_DirectManipulationManager -> WIE host builtin
+    // (crate::direct_manipulation)
+    (
+        "{54E211B6-3650-4F75-8334-FA359598E1C5}",
+        "directmanipulation.dll",
+        "Both",
+    ),
     // CLSID_TaskbarList -> WIE host builtin (crate::desktop)
     (
         "{56FDF344-FD6D-11D0-958A-006097C9A090}",
@@ -608,6 +640,18 @@ fn seed_virtual_address_openers(values: &mut HashMap<String, Vec<RegistryValue>>
             values.entry(opener).or_default().push(reg_sz("", &command));
         }
     }
+}
+
+/// Where programs go. Setup programs read it here rather than ask the shell,
+/// and install to `C:\` when it is missing (7-Zip).
+fn seed_virtual_program_folders(values: &mut HashMap<String, Vec<RegistryValue>>) {
+    let key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion";
+    values.entry(key.to_owned()).or_default().extend([
+        reg_sz("ProgramFilesDir", r"C:\Program Files"),
+        reg_sz("ProgramW6432Dir", r"C:\Program Files"),
+        reg_sz("CommonFilesDir", r"C:\Program Files\Common Files"),
+        reg_sz("CommonW6432Dir", r"C:\Program Files\Common Files"),
+    ]);
 }
 
 /// The program that stands for the host's browser and mail client. There is no
