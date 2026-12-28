@@ -576,7 +576,36 @@ pub(crate) fn handle_default_window_procedure(
         WinMsg::WM_ERASEBKGND => {
             // DefWindowProc fills the class-brush background and returns
             // nonzero when a brush erased it (host-side, no guest callback).
-            u64::from(erase_window_background(state, hwnd))
+            let erased = if crate::gdi32::is_memory_dc(state, wparam) {
+                erase_bitmap(engine, state, hwnd, wparam)?
+            } else {
+                erase_window_background(state, hwnd)
+            };
+            u64::from(erased)
+        }
+        // shortcut: neither the frame nor the children are printed; do them when a
+        // program shows such a picture instead of the window.
+        WinMsg::WM_PRINT => {
+            const PRF_CLIENT: u64 = 4;
+            const PRF_ERASEBKGND: u64 = 8;
+            // One part per call: the next one starts over without it.
+            let part = if lparam & PRF_ERASEBKGND != 0 {
+                Some((PRF_ERASEBKGND, WM_ERASEBKGND, 0))
+            } else if lparam & PRF_CLIENT != 0 {
+                Some((PRF_CLIENT, WinMsg::WM_PRINTCLIENT.as_u32(), lparam))
+            } else {
+                None
+            };
+            if let Some((flag, message, parameter)) = part {
+                engine.write_r9(lparam & !flag)?;
+                let parameters = (wparam, parameter);
+                if let Some(request) = crate::user32::popup_menu::call_window_then_again(
+                    engine, state, hwnd, message, parameters,
+                )? {
+                    return Err(WinApiControlSignal::from(request).into());
+                }
+            }
+            0
         }
         WinMsg::WM_ACTIVATE => {
             if let Some(signal) =
@@ -678,6 +707,21 @@ pub(crate) fn handle_default_window_procedure(
     ctx.finish(return_value)
 }
 
+/// Fill the memory DC `hdc` with the class brush of `hwnd`; whether it has one.
+fn erase_bitmap(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut WinApiState,
+    hwnd: u64,
+    hdc: u64,
+) -> Result<bool> {
+    let size = find_window(state, hwnd).map(|window| (window.width, window.height));
+    let (Some(color), Some((width, height))) = (synth::class_brush_color(state, hwnd), size) else {
+        return Ok(false);
+    };
+    let whole = crate::gdi32::IRect::from_xywh(0, 0, width, height);
+    crate::gdi32::fill_area(engine, state, hdc, whole, color)
+}
+
 /// F2 no-black fallback: fill `hwnd`'s background with the system default
 /// (`COLOR_WINDOW`) when its class has no brush.
 ///
@@ -688,7 +732,7 @@ pub(crate) fn handle_default_window_procedure(
 /// surface; like the class-brush erase, the color is recorded as the
 /// surface's background so the presenter clears with it.
 fn erase_with_system_background(state: &mut WinApiState, hwnd: u64) {
-    let Some(info) = crate::gdi32::resolve_window_ancestor(state, hwnd) else {
+    let Some(info) = crate::gdi32::resolve_drawn_window(state, hwnd) else {
         return;
     };
     let (width, height) =
