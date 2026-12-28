@@ -39,6 +39,10 @@ pub(crate) struct TextMetricA {
     pub(crate) _pad: [u8; 3],
 }
 
+/// First, last, default and break character of the system fonts, as Windows
+/// reports Arial's: Qt takes a character outside the range for a missing one.
+pub(crate) const CHARS_A: (u8, u8, u8, u8) = (0x1E, 0xFF, 0x1F, 0x20);
+
 /// Compile-time layout check for [`TextMetricA`].
 const _: () = {
     assert!(
@@ -156,6 +160,9 @@ pub(crate) struct TextMetricW {
     /// Trailing alignment padding (57 payload bytes → 60).
     pub(crate) _pad: [u8; 3],
 }
+
+/// [`CHARS_A`] for a [`TextMetricW`].
+pub(crate) const CHARS_W: (u16, u16, u16, u16) = (0x1E, 0xFFFC, 0x1F, 0x20);
 
 /// Compile-time layout check for [`TextMetricW`].
 const _: () = {

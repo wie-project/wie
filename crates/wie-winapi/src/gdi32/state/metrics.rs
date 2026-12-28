@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 
-use crate::guest_layout::{TextMetricA, TextMetricW};
+use crate::guest_layout::{CHARS_A, CHARS_W, TextMetricA, TextMetricW};
 use crate::guest_memory::with_typed_write;
 use crate::handles::Hdc;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
@@ -114,7 +114,8 @@ pub fn handle_get_text_metrics_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let success = metrics_va != 0;
     if success {
         let metrics = resolve_text_metrics(state, hdc);
-        // System fonts are vector (variable-pitch); TMPF_VECTOR = 0x01.
+        // Variable pitch (TMPF_FIXED_PITCH, which means the opposite). Not
+        // TMPF_TRUETYPE: `GetFontData` serves no tables.
         let pitch_and_family: u8 = 0x01;
 
         // TEXTMETRICA: 11 LONGs, 9 BYTEs, 3 pad bytes = 56 bytes. The typed
@@ -136,6 +137,7 @@ pub fn handle_get_text_metrics_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
             tm.italic = u8::from(metrics.italic);
             tm.pitch_and_family = pitch_and_family;
             tm.charset = metrics.charset;
+            (tm.first_char, tm.last_char, tm.default_char, tm.break_char) = CHARS_A;
             Ok(())
         })
         .context("failed to write TEXTMETRICA")?;
@@ -173,7 +175,8 @@ fn write_text_metrics_w(
     metrics_va: u64,
     metrics: &TextMetrics,
 ) -> Result<()> {
-    // System fonts are vector (variable-pitch); TMPF_VECTOR = 0x01.
+    // Variable pitch (TMPF_FIXED_PITCH, which means the opposite). Not
+    // TMPF_TRUETYPE: `GetFontData` serves no tables.
     let pitch_and_family: u8 = 0x01;
 
     // TEXTMETRICW: 11 LONGs, 4 WCHARs, 5 BYTEs, 3 pad bytes = 60 bytes.
@@ -194,6 +197,7 @@ fn write_text_metrics_w(
         tm.italic = u8::from(metrics.italic);
         tm.pitch_and_family = pitch_and_family;
         tm.charset = metrics.charset;
+        (tm.first_char, tm.last_char, tm.default_char, tm.break_char) = CHARS_W;
         Ok(())
     })
     .context("failed to write TEXTMETRICW")

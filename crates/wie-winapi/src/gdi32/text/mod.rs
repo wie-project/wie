@@ -18,6 +18,7 @@ use crate::gdi32::{
 use crate::guest_layout::Rect;
 use crate::guest_memory::{with_typed_read, with_typed_write};
 use crate::guest_string::{read_ansi_bytes as read_guest_ansi_bytes, read_utf16_lossy};
+use crate::handles::Hdc;
 use crate::kernel32::low_u32;
 use crate::user32::low_i32;
 use crate::win64_args::{ArgReg, read_arg};
@@ -469,6 +470,42 @@ pub(crate) fn read_text_chars(
     }
 }
 
+/// Where the line of a `TextOut` at `(x, y)` has its top left corner: that point
+/// is where `SetTextAlign` put it on the text.
+///
+/// shortcut: `TA_UPDATECP` is ignored, read the DC's position when a program
+/// writes text piece by piece.
+fn aligned_origin(
+    state: &WinApiState,
+    hdc: u64,
+    font_engine: &mut FontEngine,
+    key: &FontKey,
+    font: &ResolvedFont,
+    (x, y): (i32, i32),
+    chars: &[u32],
+) -> (i32, i32) {
+    const TA_RIGHT: u32 = 2;
+    const TA_CENTER: u32 = 6;
+    const TA_BOTTOM: u32 = 8;
+    const TA_BASELINE: u32 = 24;
+    let align = state
+        .try_gdi_state()
+        .and_then(|gdi| gdi.find_dc(Hdc::from(hdc)))
+        .map_or(0, |dc| dc.text_align);
+    let mut width = || font_engine.text_advance_codepoints(&font.scaled(), font, key, chars);
+    let left = match align & TA_CENTER {
+        TA_RIGHT => width(),
+        TA_CENTER => width() / 2,
+        _ => 0,
+    };
+    let above = match align & TA_BASELINE {
+        TA_BASELINE => round_i32(font.ascent),
+        TA_BOTTOM => font.line_height(),
+        _ => 0,
+    };
+    (x.saturating_sub(left), y.saturating_sub(above))
+}
+
 /// Shared `TextOutA/W` implementation.
 ///
 /// Draws a single run at (`x`, `y`) into the DC's backing store. Returns the
@@ -499,6 +536,8 @@ fn handle_text_out_impl(
             let rendered: Result<()> = state.with_font_engine(|state, font_engine| {
                 let resolved = resolve_dc_font(state, hdc, font_engine);
                 if let Some((key, resolved)) = resolved {
+                    let (x, y) =
+                        aligned_origin(state, hdc, font_engine, &key, &resolved, (x, y), &chars);
                     match resolve_text_target(state, hdc) {
                         Some(ResolvedTextTarget { mut target, window }) => {
                             // Window-DC text marks its clipped line band as the
@@ -653,6 +692,8 @@ fn ext_text_out(ctx: &mut HandlerContext<'_>, wide: bool) -> Result<WinApiHandle
             let rendered: Result<()> = state.with_font_engine(|state, font_engine| {
                 let resolved = resolve_dc_font(state, hdc, font_engine);
                 if let Some((key, resolved)) = resolved {
+                    let (x, y) =
+                        aligned_origin(state, hdc, font_engine, &key, &resolved, (x, y), &chars);
                     match resolve_text_target(state, hdc) {
                         Some(ResolvedTextTarget { mut target, window }) => {
                             let band = render_run(
