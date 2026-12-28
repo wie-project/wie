@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result};
 
+use crate::gdi32::canvas::{Source, combine};
 use crate::gdi32::clip_blit_rect;
 use crate::guest_memory::{checked_address, read_i32, read_u16, read_u32};
 use crate::kernel32::low_u32;
@@ -301,7 +302,7 @@ impl BltPixelOp {
 /// hSrc, BLENDFUNCTION blendFunction)` — 11 args, so the 4-byte
 /// `blendFunction` (passed by value) sits at `[rsp+0x58]`. The copy is sized
 /// by the destination rect; the source rect offset is honored. Returns FALSE
-/// (0) when either HDC does not resolve to a 32-bpp DIB surface.
+/// (0) when either HDC has no pixels.
 fn handle_alpha_blend(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     blit_dib_to_dib(ctx, "AlphaBlend", &ALPHABLEND_NAMES, |engine| {
         let blend_bytes = low_u32(arg(engine, 10)?, "AlphaBlend BLENDFUNCTION")
@@ -360,22 +361,24 @@ fn blit_dib_to_dib(
         .with_context(|| format!("failed to read {}", names.x_src))?;
     let y_src = low_i32(arg(engine, 7)?, names.y_src)
         .with_context(|| format!("failed to read {}", names.y_src))?;
-    // wSrc/hSrc are ignored: the source and destination rects have the same
-    // size by contract, so the destination size drives the copy.
-    let _w_src = low_i32(arg(engine, 8)?, names.w_src)
+    let w_src = low_i32(arg(engine, 8)?, names.w_src)
         .with_context(|| format!("failed to read {}", names.w_src))?;
-    let _h_src = low_i32(arg(engine, 9)?, names.h_src)
+    let h_src = low_i32(arg(engine, 9)?, names.h_src)
         .with_context(|| format!("failed to read {}", names.h_src))?;
     // The 11th argument differs per handler and yields its pixel operation.
     let op = read_pixel_op(engine)?;
 
-    let Some(src) = resolve_dib_surface(state, hdc_src) else {
-        tracing::debug!("{api_name}: invalid source HDC");
-        return ctx.finish(0);
-    };
-    let Some(dst) = resolve_dib_surface(state, hdc_dst) else {
-        tracing::debug!("{api_name}: invalid destination HDC");
-        return ctx.finish(0);
+    let same_size = (w_src, h_src) == (w_dst, h_dst);
+    let surfaces = resolve_dib_surface(state, hdc_src).zip(resolve_dib_surface(state, hdc_dst));
+    // A window, another depth or another size.
+    let Some((src, dst)) = surfaces.filter(|_| same_size) else {
+        let source = Source::Dc(hdc_src);
+        let from = (x_src, y_src, w_src, h_src);
+        let to = (x_dst, y_dst, w_dst, h_dst);
+        let drawn = combine(ctx, hdc_dst, to, Some((source, from)), |new, old| {
+            op.apply(new, old)
+        })?;
+        return ctx.finish(u64::from(drawn));
     };
     let Some((dx, dy, sx, sy, clip_w, clip_h)) = clip_blit_rect(
         dst.width, dst.height, src.width, src.height, x_dst, y_dst, x_src, y_src, w_dst, h_dst,

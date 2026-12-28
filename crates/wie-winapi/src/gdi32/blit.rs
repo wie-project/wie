@@ -2,6 +2,7 @@ use crate::win64_args::arg;
 use anyhow::{Context, Result};
 
 use crate::capability::PresentAccess;
+use crate::gdi32::canvas::{self, Source};
 use crate::guest_layout::Rect;
 use crate::guest_memory::with_typed_read;
 use crate::user32::WS_CLIPCHILDREN;
@@ -13,8 +14,9 @@ use crate::{
 use wie_cpu::mask_bgra_to_0rgb;
 
 /// ROP codes.
-const SRCCOPY: u32 = 0x00CC_0020;
+pub(super) const SRCCOPY: u32 = 0x00CC_0020;
 const BLACKNESS: u32 = 0x0000_0042;
+const PATCOPY: u32 = 0x00F0_0021;
 const WHITENESS: u32 = 0x00FF_0062;
 
 /// Axis-aligned integer rect with an exclusive right/bottom edge.
@@ -216,6 +218,37 @@ pub(crate) fn ancestor_offset(
     }
 }
 
+/// Whether `hwnd` is a child that cannot be seen because it, or a window it is
+/// inside of, is hidden. Windows gives such a child no visible region.
+#[must_use]
+pub(crate) fn is_hidden_child(windows: &[WindowRecord], hwnd: crate::handles::Hwnd) -> bool {
+    let mut current = hwnd;
+    loop {
+        let Some(window) = windows.iter().find(|w| w.handle == current) else {
+            return false;
+        };
+        let parent = window.parent_handle;
+        if parent == crate::handles::Hwnd::NULL || parent == current {
+            return current != hwnd && !window.visible;
+        }
+        if !window.visible {
+            return true;
+        }
+        current = parent;
+    }
+}
+
+/// [`resolve_window_ancestor`] for a window that something is drawn into:
+/// `None` for a hidden child, whose pixels would land on the windows that are
+/// shown.
+pub(crate) fn resolve_drawn_window(state: &mut WinApiState, hwnd: u64) -> Option<ResolvedWindow> {
+    let windows = &state.window_state().windows;
+    if is_hidden_child(windows, crate::handles::Hwnd::from(hwnd)) {
+        return None;
+    }
+    resolve_window_ancestor(state, hwnd)
+}
+
 /// Destination surface info for a window DC or a control paint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResolvedWindow {
@@ -277,7 +310,7 @@ pub(crate) fn resolve_dest_info(state: &mut WinApiState, dc_handle: u64) -> Opti
         .find_dc(crate::handles::Hdc::from(dc_handle))?
         .clone();
     match dc.kind {
-        DcKind::Window(hwnd) => resolve_window_ancestor(state, hwnd.as_u64()),
+        DcKind::Window(hwnd) => resolve_drawn_window(state, hwnd.as_u64()),
         DcKind::Memory | DcKind::Screen => None,
         // Print DCs have no window destination — P1a rasterizes them on the
         // page canvas only (see gdi32::print).
@@ -291,7 +324,7 @@ pub(crate) fn resolve_dest_info(state: &mut WinApiState, dc_handle: u64) -> Opti
 /// The requested rect is clipped to the DC window's client area, then — when
 /// the window has `WS_CLIPCHILDREN` — each visible child's rect is subtracted
 /// so a parent repaint cannot erase its children.
-fn dest_rects(
+pub(super) fn dest_rects(
     state: &mut WinApiState,
     dest_window: &ResolvedWindow,
     x: i32,
@@ -638,13 +671,16 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     let x1 = low_i32(arg(engine, 6)?, "BitBlt x1").context("failed to read BitBlt x1")?;
     let y1 = low_i32(arg(engine, 7)?, "BitBlt y1").context("failed to read BitBlt y1")?;
     let rop_raw = low_i32(arg(engine, 8)?, "BitBlt rop").context("failed to read BitBlt rop")?;
-    // ROP is a DWORD; a negative value is an unsupported code either way.
-    let rop = u32::try_from(rop_raw).unwrap_or(0);
+    // The high byte holds flags (`CAPTUREBLT`, `NOMIRRORBITMAP`) that change
+    // nothing here.
+    let rop = rop_raw.cast_unsigned() & 0x00FF_FFFF;
 
     tracing::trace!(target: "wiegui", x, y, cx, cy, rop, "BitBlt");
 
+    let (to, from) = ((x, y, cx, cy), (x1, y1, cx, cy));
     if rop != SRCCOPY && rop != BLACKNESS && rop != WHITENESS {
-        tracing::debug!(rop, "BitBlt unsupported ROP, returning success");
+        let source = Some((Source::Dc(hdc_src), from));
+        let _drawn = canvas::raster(ctx, hdc_dst, to, source, rop)?;
         return ctx.finish(1);
     }
 
@@ -691,14 +727,20 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
             hdc_src = format_args!("0x{hdc_src:#x}"),
             dc_found = dc_bitmap.is_some(),
             selected_bitmap = ?dc_bitmap.flatten(),
-            "BitBlt: invalid source"
+            "BitBlt: not a 32-bit source"
         );
+        let source = Some((Source::Dc(hdc_src), from));
+        let _drawn = canvas::raster(ctx, hdc_dst, to, source, rop)?;
         return ctx.finish(1);
     };
     let dest_resolved =
         crate::gdi32::blit_stages::timed_resolve_dst(|| resolve_dest_info(state, hdc_dst));
     let Some(dest_window) = dest_resolved else {
-        crate::gdi32::blit_stages::note_nothing("no destination info for the DC");
+        // A bitmap rather than a window.
+        let source = Some((Source::Dc(hdc_src), from));
+        if !canvas::raster(ctx, hdc_dst, to, source, rop)? {
+            crate::gdi32::blit_stages::note_nothing("no destination info for the DC");
+        }
         return ctx.finish(1);
     };
 
@@ -875,13 +917,16 @@ pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     ctx.finish(1)
 }
 
-/// Handles `GDI32.dll!StretchBlt` (stub).
+/// Handles `GDI32.dll!StretchBlt(dst, x, y, width, height, src, x, y, width,
+/// height, rop)`.
 pub fn handle_stretch_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let _hdc_dst = read_arg(engine, ArgReg::Rcx, "StretchBlt")?;
-    let _x = read_arg(engine, ArgReg::Rdx, "StretchBlt")?;
-    let _y = read_arg(engine, ArgReg::R8, "StretchBlt")?;
-    let _cx = read_arg(engine, ArgReg::R9, "StretchBlt")?;
+    let mut int = |index| low_i32(arg(ctx.engine, index)?, "StretchBlt");
+    let to = (int(1)?, int(2)?, int(3)?, int(4)?);
+    let from = (int(6)?, int(7)?, int(8)?, int(9)?);
+    let rop = int(10)?.cast_unsigned();
+    let (hdc_dst, hdc_src) = (arg(ctx.engine, 0)?, arg(ctx.engine, 5)?);
+    let source = Some((Source::Dc(hdc_src), from));
+    let _drawn = canvas::raster(ctx, hdc_dst, to, source, rop)?;
     ctx.finish(1)
 }
 
@@ -895,7 +940,11 @@ pub fn handle_pat_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     let y = low_i32(read_arg(engine, ArgReg::R8, "PatBlt")?, "PatBlt y")?;
     let cx = low_i32(read_arg(engine, ArgReg::R9, "PatBlt")?, "PatBlt cx")?;
     let cy = low_i32(arg(engine, 4)?, "PatBlt cy").context("failed to read PatBlt cy")?;
-    let _rop = low_i32(arg(engine, 5)?, "PatBlt rop").context("failed to read PatBlt rop")?;
+    let rop = low_i32(arg(engine, 5)?, "PatBlt rop").context("failed to read PatBlt rop")?;
+    if rop.cast_unsigned() != PATCOPY {
+        let _drawn = canvas::raster(ctx, hdc, (x, y, cx, cy), None, rop.cast_unsigned())?;
+        return ctx.finish(1);
+    }
 
     // A DC's default brush is WHITE_BRUSH, mirroring real GDI.
     let selected_brush = state
@@ -929,9 +978,15 @@ pub fn handle_pat_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResul
     ctx.finish(1)
 }
 
+/// Whether `hdc` came from `CreateCompatibleDC`.
+pub(crate) fn is_memory_dc(state: &mut WinApiState, hdc: u64) -> bool {
+    let dc = state.gdi_state().find_dc(crate::handles::Hdc::from(hdc));
+    dc.is_some_and(|dc| matches!(dc.kind, super::state::DcKind::Memory))
+}
+
 /// Fill `area` of the bitmap or window a DC draws on; `false` for a DC that has
 /// neither.
-pub(super) fn fill_area(
+pub(crate) fn fill_area(
     engine: &mut dyn wie_cpu::CpuEngine,
     state: &mut WinApiState,
     hdc: u64,
@@ -992,7 +1047,9 @@ pub fn handle_fill_rect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 }
 #[cfg(test)]
 mod tests {
-    use super::{BLIT_SCRATCH, IRect, ancestor_offset, subtract_rect, with_blit_scratch};
+    use super::{
+        BLIT_SCRATCH, IRect, ancestor_offset, is_hidden_child, subtract_rect, with_blit_scratch,
+    };
     use crate::WindowRecord;
     use crate::handles::Hwnd;
 
@@ -1037,6 +1094,27 @@ mod tests {
             },
         ];
         assert_eq!(ancestor_offset(&windows, 3), Some((Hwnd::from(1), 25, 37)));
+    }
+
+    #[test]
+    fn a_child_is_hidden_with_any_window_around_it() {
+        let hidden = |shown: [bool; 3]| {
+            let windows: Vec<_> = (1..)
+                .zip(shown)
+                .map(|(handle, visible)| WindowRecord {
+                    handle: Hwnd::from(handle),
+                    parent_handle: Hwnd::from(handle - 1),
+                    visible,
+                    ..Default::default()
+                })
+                .collect();
+            [1, 2, 3].map(|handle| is_hidden_child(&windows, Hwnd::from(handle)))
+        };
+        assert_eq!(hidden([true, true, true]), [false, false, false]);
+        assert_eq!(hidden([true, true, false]), [false, false, true]);
+        assert_eq!(hidden([true, false, true]), [false, true, true]);
+        // A hidden top-level window is still drawn into, its children are not.
+        assert_eq!(hidden([false, true, true]), [false, true, true]);
     }
 
     #[test]
