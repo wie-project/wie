@@ -138,6 +138,7 @@ pub fn insert(
     if desired_access != 0 {
         match &mut object {
             KernelObject::Section(entry) => {
+                let desired_access = crate::ipc::map_generic_section_access(desired_access);
                 if !section_grants(entry.access, desired_access) {
                     return Err(ERROR_ACCESS_DENIED);
                 }

@@ -88,6 +88,28 @@ fn defer_cross_memory(
     Err(crate::WinApiControlSignal::CrossProcessMemoryRequested { target_pid, op }.into())
 }
 
+/// Run `op` in the process `process` names, or `None` when that is this one.
+///
+/// The answer's `return_value` is the Win32 one: 0 is a failure whose code is
+/// the last error.
+pub(crate) fn in_other_process(
+    ctx: &mut HandlerContext<'_>,
+    process: u64,
+    op: RemoteMemoryOp,
+) -> Result<Option<WinApiHandlerResult>> {
+    if let Some(reentry) = cross_memory_reentry(ctx)? {
+        return Ok(Some(reentry));
+    }
+    match xproc_mem::process_pid(ctx.state, process) {
+        Ok(pid) if pid == ctx.state.process.process_id => Ok(None),
+        Ok(pid) => defer_cross_memory(ctx, pid, op).map(Some),
+        Err(code) => {
+            ctx.last_error().set_process_last_error(code);
+            ctx.finish(0).map(Some)
+        }
+    }
+}
+
 /// Handles `KERNEL32.dll!CreateFileMappingW`.
 ///
 /// Creates a file-mapping object bound to an open file handle. The mapping
@@ -198,7 +220,7 @@ pub fn handle_map_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         .context("failed to read R9 for MapViewOfFile")?;
     let num_bytes =
         arg(engine, 4).context("failed to read dwNumberOfBytesToMap for MapViewOfFile")?;
-    map_view_of_file(
+    let view = map_view_of_file(
         ctx,
         mapping_handle,
         desired_access,
@@ -206,7 +228,8 @@ pub fn handle_map_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
         offset_low,
         num_bytes,
         0,
-    )
+    )?;
+    ctx.finish(view)
 }
 
 /// Handles `KERNEL32.dll!MapViewOfFileEx`.
@@ -231,7 +254,7 @@ pub fn handle_map_view_of_file_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     let num_bytes =
         arg(engine, 4).context("failed to read dwNumberOfBytesToMap for MapViewOfFileEx")?;
     let base = arg(engine, 5).context("failed to read lpBaseAddress for MapViewOfFileEx")?;
-    map_view_of_file(
+    let view = map_view_of_file(
         ctx,
         mapping_handle,
         desired_access,
@@ -239,13 +262,14 @@ pub fn handle_map_view_of_file_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApi
         offset_low,
         num_bytes,
         base,
-    )
+    )?;
+    ctx.finish(view)
 }
 
 /// Shared `MapViewOfFile`/`MapViewOfFileEx` body: copy the mapping's bytes at
 /// `offset_high:offset_low` into a guest region, at `base` if that is not 0, and
-/// return its VA.
-fn map_view_of_file(
+/// return its VA, or 0 with the last error set.
+pub(crate) fn map_view_of_file(
     ctx: &mut HandlerContext<'_>,
     mapping_handle: u64,
     desired_access: u64,
@@ -253,7 +277,7 @@ fn map_view_of_file(
     offset_low: u64,
     num_bytes: u64,
     base: u64,
-) -> Result<WinApiHandlerResult> {
+) -> Result<u64> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
 
@@ -272,16 +296,16 @@ fn map_view_of_file(
         )?
         else {
             state.process.last_error = ERROR_INVALID_HANDLE;
-            return ret_u64(engine, 0, "MapViewOfFile");
+            return Ok(0);
         };
-        return ret_u64(engine, view, "MapViewOfFile");
+        return Ok(view);
     }
 
     let Some(crate::KernelObject::FileMapping(mapping)) =
         state.kernel.sync.object(mapping_handle).cloned()
     else {
         state.process.last_error = ERROR_INVALID_HANDLE;
-        return ret_u64(engine, 0, "MapViewOfFile");
+        return Ok(0);
     };
 
     // The view shows the file as it is now, not as it was when the mapping was
@@ -297,7 +321,7 @@ fn map_view_of_file(
     };
     if offset > file_len {
         state.process.last_error = ERROR_INVALID_PARAMETER;
-        return ret_u64(engine, 0, "MapViewOfFile");
+        return Ok(0);
     }
     let view_len = if num_bytes == 0 {
         file_len - offset
@@ -307,7 +331,7 @@ fn map_view_of_file(
     let view_len_usize = usize::try_from(view_len).unwrap_or(0);
     if view_len_usize == 0 {
         state.process.last_error = ERROR_NOT_ENOUGH_MEMORY;
-        return ret_u64(engine, 0, "MapViewOfFile");
+        return Ok(0);
     }
 
     // A view nobody can write is one copy for every process that maps it.
@@ -320,7 +344,7 @@ fn map_view_of_file(
             Ok(va) => va,
             Err(error) => {
                 state.process.last_error = memory_error(&error);
-                return ret_u64(engine, 0, "MapViewOfFile");
+                return Ok(0);
             }
         };
         crate::kernel32::file_io::coherence::register_view(
@@ -333,13 +357,13 @@ fn map_view_of_file(
         );
         state.process.last_error = 0;
         tracing::info!(mapping_handle, va, view_len, "MapViewOfFile, shared");
-        return ret_u64(engine, va, "MapViewOfFile");
+        return Ok(va);
     }
 
     // Allocate a private guest region and copy the file's bytes into it.
     if !base.is_multiple_of(wie_cpu::GUEST_ALLOC_GRANULARITY) {
         state.process.last_error = ERROR_MAPPED_ALIGNMENT;
-        return ret_u64(engine, 0, "MapViewOfFile");
+        return Ok(0);
     }
     let va = match engine.virtual_alloc(
         base,
@@ -350,7 +374,7 @@ fn map_view_of_file(
         Ok(va) => va,
         Err(error) => {
             state.process.last_error = memory_error(&error);
-            return ret_u64(engine, 0, "MapViewOfFile");
+            return Ok(0);
         }
     };
     let read = match (&mapping.file, engine.host_slice_mut(va, view_len_usize)) {
@@ -380,7 +404,7 @@ fn map_view_of_file(
         tracing::warn!(path = %mapping.guest_path, %error, "MapViewOfFile could not read the file");
         let _unused = engine.virtual_free(va, 0, MEM_RELEASE);
         state.process.last_error = crate::kernel32::ERROR_READ_FAULT;
-        return ret_u64(engine, 0, "MapViewOfFile");
+        return Ok(0);
     }
     // Only a view mapped for writing has changes to find later: the others keep
     // no second copy (`FILE_MAP_COPY` changes stay private to the view).
@@ -401,7 +425,7 @@ fn map_view_of_file(
     );
     state.process.last_error = 0;
     tracing::info!(mapping_handle, va, view_len, "MapViewOfFile");
-    ret_u64(engine, va, "MapViewOfFile")
+    Ok(va)
 }
 
 /// The `len` bytes of `file` at `offset`, in pages every guest process maps: an
@@ -454,12 +478,22 @@ pub fn handle_unmap_view_of_file(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     let base = engine
         .read_rcx()
         .context("failed to read RCX for UnmapViewOfFile")?;
+    unmap_view_of_file(engine, state, base)?;
+    ret_bool_true(engine, "UnmapViewOfFile")
+}
+
+/// Release the view at `base`, writing the guest's changes back first.
+pub(crate) fn unmap_view_of_file(
+    engine: &mut dyn wie_cpu::CpuEngine,
+    state: &mut crate::WinApiState,
+    base: u64,
+) -> Result<()> {
     if state.file_io.file_views.contains_key(&base) {
         crate::kernel32::file_io::coherence::write_back_view(engine, state, base)?;
         state.file_io.file_views.remove(&base);
     }
     let _unused = engine.virtual_free(base, 0, MEM_RELEASE);
-    ret_bool_true(engine, "UnmapViewOfFile")
+    Ok(())
 }
 
 /// Handles `KERNEL32.dll!FlushViewOfFile(lpBaseAddress, dwNumberOfBytesToFlush)`.
