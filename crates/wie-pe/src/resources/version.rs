@@ -245,7 +245,7 @@ pub fn parse_pe_version_resources(image: &[u8], sections: &[PeSectionMap]) -> Ve
 ///
 /// [`parse_pe_version_resources`] also copies each raw block; a caller that
 /// only wants the parsed tree (the shell identity) does not need that copy.
-pub(crate) fn infos_from(tree: &ResourceTree<'_>) -> Vec<VersionInfo> {
+pub(crate) fn infos_from(tree: &ResourceTree<'_, '_>) -> Vec<VersionInfo> {
     tree.parse_type(RT_VERSION, |_id, _lang, bytes| parse_version_info(bytes))
 }
 
