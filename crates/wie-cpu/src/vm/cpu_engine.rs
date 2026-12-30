@@ -3729,6 +3729,24 @@ mod tests {
         });
     }
 
+    /// A process that ends while its thread waits is asked for the registers of
+    /// a vCPU that was given back.
+    #[test]
+    fn vm_a_released_vcpu_still_answers_for_its_registers() {
+        let Some(mut vm) = smc_setup_at(0x3040_0000) else {
+            return;
+        };
+        vm.write_rsp(0x1234_5678).expect("a live vCPU");
+        assert!(vm.vm.release_vcpu().expect("released"));
+        assert_eq!(vm.read_rsp().expect("saved"), 0x1234_5678);
+        assert!(
+            vm.vm
+                .reclaim_vcpu(std::time::Duration::from_secs(5))
+                .expect("reclaimed")
+        );
+        assert_eq!(vm.read_rsp().expect("live again"), 0x1234_5678);
+    }
+
     /// Two guest processes have their own memory at one address: they share a
     /// unit while the bytes agree, and each runs its own when they do not.
     #[test]

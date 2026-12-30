@@ -2329,7 +2329,17 @@ impl Vm {
     }
 
     /// One guest general-purpose register, `x0`..`x15` = `rax`..`r15`.
+    ///
+    /// A wait that the end of the process cut short leaves the vCPU released;
+    /// what the thread had is in the saved state then.
     pub fn gpr(&self, index: u32) -> Result<u64, String> {
+        if let Some(value) = self
+            .released
+            .as_ref()
+            .and_then(|saved| saved.x.get(index as usize))
+        {
+            return Ok(*value);
+        }
         self.get(index)
     }
 
