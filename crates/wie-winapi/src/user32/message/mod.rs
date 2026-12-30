@@ -1106,7 +1106,7 @@ fn deliver_open_url(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
         .rsplit_once('\\')
         .map(|(dir, _)| dir.to_owned())
         .unwrap_or_else(|| r"C:\".to_owned());
-    let cmd_line = format!("\"{exe}\" \"{url}\"");
+    let cmd_line = resolve_url_command_line(ctx.state, &exe, &url);
     let mut payload_units: Vec<u16> = Vec::new();
     for part in ["START", cwd.as_str(), cmd_line.as_str()] {
         payload_units.extend(part.encode_utf16());
@@ -1137,6 +1137,7 @@ fn deliver_open_url(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
     tracing::info!(
         target: "wiegui",
         %url,
+        %cmd_line,
         hwnd = window_handle,
         %class_name,
         %title,
@@ -1152,6 +1153,61 @@ fn deliver_open_url(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
         outer_return: OuterReturn::Passthrough,
     };
     Err(WinApiControlSignal::GuestCallbackRequested { request }.into())
+}
+
+/// Build the Windows command line for a custom-scheme URL by expanding the
+/// registered `shell\open\command` template (e.g. `"App.exe" --protocol-launcher "%1"`).
+fn resolve_url_command_line(state: &mut crate::WinApiState, exe: &str, url: &str) -> String {
+    let scheme = url
+        .split_once("://")
+        .or_else(|| url.split_once(':'))
+        .map(|(s, _)| s.to_ascii_lowercase());
+    if let Some(scheme) = scheme {
+        let bottle_root = state.file_io.bottle_root.clone();
+        let reg = state.registry();
+        reg.ensure_loaded(bottle_root.as_deref());
+        let hkcu = format!(r"HKCU\Software\Classes\{scheme}\shell\open\command");
+        let hklm = format!(r"HKLM\Software\Classes\{scheme}\shell\open\command");
+        if let Some(val) = reg
+            .get_value(&hkcu, "")
+            .or_else(|| reg.get_value(&hklm, ""))
+            && let Some(template) = decode_registry_command(&val.data)
+        {
+            if template.contains("%1") {
+                return template.replace("%1", url);
+            }
+            if template.contains("%L") {
+                return template.replace("%L", url);
+            }
+            if template.contains("%l") {
+                return template.replace("%l", url);
+            }
+            return format!("{template} \"{url}\"");
+        }
+    }
+    format!("\"{exe}\" \"{url}\"")
+}
+
+/// Decode a `REG_SZ` / `REG_EXPAND_SZ` registry command string (UTF-16LE or ANSI).
+fn decode_registry_command(data: &[u8]) -> Option<String> {
+    if data.is_empty() {
+        return None;
+    }
+    let text = if data.len() >= 2 && data.len().is_multiple_of(2) && data.get(1) == Some(&0) {
+        let units: Vec<u16> = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .take_while(|&u| u != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+        String::from_utf8_lossy(data.get(..end).unwrap_or(data)).into_owned()
+    };
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Handles `USER32.dll!PostQuitMessage`.
@@ -1658,5 +1714,36 @@ mod tests {
         );
         peer_windows::forget_process(caller + 1);
         assert!(peer_windows::foreign_top_levels(caller).is_empty());
+    }
+
+    #[test]
+    fn resolve_url_command_line_expands_registered_protocol_template() {
+        let mut state = WinApiState::empty(0, 0);
+        let template =
+            r#""C:\Program Files\GitHubDesktop\GitHubDesktop.exe" --protocol-launcher "%1""#;
+        let data: Vec<u8> = template
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        state.registry().set_value(
+            r"HKCU\Software\Classes\x-github-desktop-auth\shell\open\command",
+            crate::registry::RegistryValue::new(String::new(), 1, data),
+        );
+
+        let url = "x-github-desktop-auth://oauth?code=abc&state=xyz";
+        let resolved = super::resolve_url_command_line(
+            &mut state,
+            r"C:\Program Files\GitHubDesktop\GitHubDesktop.exe",
+            url,
+        );
+        assert_eq!(
+            resolved,
+            r#""C:\Program Files\GitHubDesktop\GitHubDesktop.exe" --protocol-launcher "x-github-desktop-auth://oauth?code=abc&state=xyz""#
+        );
+
+        let fallback =
+            super::resolve_url_command_line(&mut state, r"C:\App\App.exe", "unknown://open");
+        assert_eq!(fallback, r#""C:\App\App.exe" "unknown://open""#);
     }
 }

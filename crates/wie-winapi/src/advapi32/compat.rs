@@ -31,15 +31,15 @@ crate::soft_dispatch::soft_exports! {
     ("changeserviceconfigw", accept),
     ("createprivateobjectsecurityex", not_implemented),
     ("createprocesswithtokenw", create_process_with_token_w),
-    ("creddeletea", no_credential),
-    ("creddeletew", no_credential),
-    ("credenumeratea", no_credential),
-    ("credenumeratew", no_credential),
-    ("credfree", accept),
-    ("credreada", no_credential),
-    ("credreadw", no_credential),
-    ("credwritea", no_logon_session),
-    ("credwritew", no_logon_session),
+    ("creddeletea", super::credentials::handle_cred_delete::<false>),
+    ("creddeletew", super::credentials::handle_cred_delete::<true>),
+    ("credenumeratea", super::credentials::handle_cred_enumerate::<false>),
+    ("credenumeratew", super::credentials::handle_cred_enumerate::<true>),
+    ("credfree", super::credentials::handle_cred_free),
+    ("credreada", super::credentials::handle_cred_read::<false>),
+    ("credreadw", super::credentials::handle_cred_read::<true>),
+    ("credwritea", super::credentials::handle_cred_write::<false>),
+    ("credwritew", super::credentials::handle_cred_write::<true>),
     ("destroyprivateobjectsecurity", accept),
     ("gettraceenableflags", success),
     ("gettraceenablelevel", success),
@@ -54,6 +54,9 @@ crate::soft_dispatch::soft_exports! {
     ("tracemessage", trace_event),
     ("unregistertraceguids", success),
     ("regloadmuistringa", mui_string_a),
+    ("cryptsetprovparam", not_implemented),
+    ("cryptsignhasha", not_implemented),
+    ("reggetvaluea", super::handle_reg_get_value_a),
 }
 
 /// `RegLoadMUIStringA`: Windows only has the `W` form. The answer is the error
@@ -105,17 +108,6 @@ fn fail(ctx: &mut HandlerContext<'_>, error: u32) -> Answer {
 
 fn not_implemented(ctx: &mut HandlerContext<'_>) -> Answer {
     fail(ctx, 120)
-}
-
-/// `ERROR_NOT_FOUND`: the credential store is empty.
-fn no_credential(ctx: &mut HandlerContext<'_>) -> Answer {
-    fail(ctx, 1168)
-}
-
-/// `ERROR_NO_SUCH_LOGON_SESSION`: there is nowhere to keep a credential, and a
-/// program must not believe a password was stored.
-fn no_logon_session(ctx: &mut HandlerContext<'_>) -> Answer {
-    fail(ctx, 1312)
 }
 
 /// `ERROR_LOGON_FAILURE`: the one user has no password to give.

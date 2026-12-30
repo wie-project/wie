@@ -10,6 +10,7 @@ use crate::{HandlerContext, RegistryKey, WinApiHandlerResult, WinApiState};
 use anyhow::{Context, Result};
 
 mod compat;
+pub(crate) mod credentials;
 pub(crate) mod crypt;
 pub(crate) mod etw;
 pub(crate) use compat::EXPORTS as COMPAT_EXPORTS;
@@ -2054,26 +2055,46 @@ pub fn handle_reg_query_value_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
 /// different value. `RRF_ZEROONFAIL` is likewise not honored (it is a
 /// zero-on-failure convenience, not a value change).
 pub fn handle_reg_get_value_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    reg_get_value::<true>(ctx, "RegGetValueW")
+}
+
+/// Handles `ADVAPI32.dll!RegGetValueA`.
+pub(crate) fn handle_reg_get_value_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    reg_get_value::<false>(ctx, "RegGetValueA")
+}
+
+fn reg_get_value<const WIDE: bool>(
+    ctx: &mut HandlerContext<'_>,
+    api: &str,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let key = engine
         .read_rcx()
-        .context("failed to read RCX for RegGetValueW")?;
+        .with_context(|| format!("failed to read RCX for {api}"))?;
     let subkey_va = engine
         .read_rdx()
-        .context("failed to read RDX for RegGetValueW")?;
+        .with_context(|| format!("failed to read RDX for {api}"))?;
     let value_name_va = engine
         .read_r8()
-        .context("failed to read R8 for RegGetValueW")?;
+        .with_context(|| format!("failed to read R8 for {api}"))?;
     let _flags = engine
         .read_r9()
-        .context("failed to read R9 for RegGetValueW")?;
-    let type_va = arg(engine, 4).context("failed to read RegGetValueW pdwType")?;
-    let data_va = arg(engine, 5).context("failed to read RegGetValueW pvData")?;
-    let cb_va = arg(engine, 6).context("failed to read RegGetValueW pcbData")?;
+        .with_context(|| format!("failed to read R9 for {api}"))?;
+    let type_va = arg(engine, 4).with_context(|| format!("failed to read {api} pdwType"))?;
+    let data_va = arg(engine, 5).with_context(|| format!("failed to read {api} pvData"))?;
+    let cb_va = arg(engine, 6).with_context(|| format!("failed to read {api} pcbData"))?;
 
-    let subkey = read_optional_utf16_string(engine, subkey_va)?;
-    let value_name = read_optional_utf16_string(engine, value_name_va)?;
+    let subkey = if WIDE {
+        read_optional_utf16_string(engine, subkey_va)?
+    } else {
+        read_optional_ansi_string(engine, subkey_va)?
+    };
+    let value_name = if WIDE {
+        read_optional_utf16_string(engine, value_name_va)?
+    } else {
+        read_optional_ansi_string(engine, value_name_va)?
+    };
 
     // `hkey` + sub-key resolve through the same open path `RegOpenKeyExW` uses;
     // an empty sub-key addresses `hkey` itself.
