@@ -81,8 +81,8 @@ pub fn app_identity_from_bytes(stem: &str, image: &[u8], sections: &[PeSectionMa
     let icon = tree.as_ref().and_then(|tree| {
         let groups = icon::groups_from(tree);
         groups
-            .first()
-            .and_then(|group| icon::decode_chosen_from(tree, group))
+            .iter()
+            .find_map(|group| icon::decode_chosen_from(tree, group))
     });
     AppIdentity {
         name,

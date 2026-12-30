@@ -253,28 +253,40 @@ pub(crate) fn groups_from(tree: &ResourceTree<'_, '_>) -> Vec<IconGroup> {
     tree.parse_type(RT_GROUP_ICON, parse_icon_group)
 }
 
-/// Decode the payload [`choose_group_entry`] selects, reading only that leaf.
+/// Decode the best decodable payload out of `group`.
 ///
-/// [`parse_pe_icons`] copies **every** payload of the image (all sizes, all
-/// languages — easily hundreds of KB) to hand back one; this walks the
-/// `RT_ICON` leaves and decodes the matching one in place.
+/// Entries are tried in [`choose_group_entry`] preference order (largest side,
+/// highest bit depth, lowest id) so an unreadable or unsupported largest entry
+/// degrades to the next best size instead of dropping the icon.
 pub(crate) fn decode_chosen_from(
     tree: &ResourceTree<'_, '_>,
     group: &IconGroup,
 ) -> Option<IconData> {
-    let chosen = choose_group_entry(&group.entries)?;
-    let mut same_language: Option<&[u8]> = None;
-    let mut any_language: Option<&[u8]> = None;
-    tree.walk_leaves(RT_ICON, |id, lang, bytes| {
-        if id != chosen.id {
-            return;
-        }
-        if lang == group.lang {
-            same_language = Some(bytes);
-        }
-        any_language.get_or_insert(bytes);
+    let mut ranked: Vec<&IconGroupEntry> = group.entries.iter().collect();
+    ranked.sort_by_key(|entry| {
+        std::cmp::Reverse((
+            entry.width_px().max(entry.height_px()),
+            entry.bit_count,
+            std::cmp::Reverse(entry.id),
+        ))
     });
-    decode_icon(same_language.or(any_language)?)
+    for chosen in ranked {
+        let mut same_language: Option<&[u8]> = None;
+        let mut any_language: Option<&[u8]> = None;
+        tree.walk_leaves(RT_ICON, |id, lang, bytes| {
+            if id != chosen.id {
+                return;
+            }
+            if lang == group.lang {
+                same_language = Some(bytes);
+            }
+            any_language.get_or_insert(bytes);
+        });
+        if let Some(decoded) = same_language.or(any_language).and_then(decode_icon) {
+            return Some(decoded);
+        }
+    }
+    None
 }
 
 /// Decode one `RT_ICON` payload: PNG streams pass through, DIBs become RGBA8.
