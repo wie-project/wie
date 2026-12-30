@@ -306,6 +306,27 @@ pub(crate) const EXPORTS: &[&str] = &[
     "reggetvaluew",
     "regopencurrentuser",
     "regopenkeyexw",
+    "regopenkeytransactedw",
+    "addace",
+    "closetrace",
+    "controltracew",
+    "cryptexportkey",
+    "cryptgetuserkey",
+    "enabletrace",
+    "getaclinformation",
+    "getkernelobjectsecurity",
+    "getsidlengthrequired",
+    "initializesid",
+    "istokenrestricted",
+    "makeabsolutesd",
+    "makeselfrelativesd",
+    "opentracew",
+    "processtrace",
+    "queryserviceobjectsecurity",
+    "setsecuritydescriptorcontrol",
+    "setserviceobjectsecurity",
+    "starttracew",
+    "tracesetinformation",
     "regqueryinfokeya",
     "regqueryinfokeyw",
     "regqueryvaluea",
@@ -428,7 +449,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "regopencurrentuser" => handle_reg_open_current_user,
 
-        "regopenkeyexw" => handle_reg_open_key_ex_w,
+        "regopenkeyexw" | "regopenkeytransactedw" => handle_reg_open_key_ex_w,
 
         "regqueryinfokeyw" | "regqueryinfokeya" => handle_reg_query_info_key,
 
@@ -579,7 +600,54 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "deregistereventsource" | "reporteventw" => etw::handle_event_log_call,
 
         // WIE keeps no access rights on kernel objects.
-        "setkernelobjectsecurity" => |ctx| ctx.finish(1),
+        "setkernelobjectsecurity" | "setsecuritydescriptorcontrol" | "setserviceobjectsecurity" => {
+            |ctx| ctx.finish(1)
+        }
+
+        "istokenrestricted"
+        | "addace"
+        | "getaclinformation"
+        | "getkernelobjectsecurity"
+        | "makeabsolutesd"
+        | "makeselfrelativesd"
+        | "queryserviceobjectsecurity"
+        | "cryptexportkey"
+        | "cryptgetuserkey" => |ctx| {
+            ctx.state.set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+            ctx.finish(0)
+        },
+
+        "getsidlengthrequired" => |ctx| {
+            let sub_auth_count = ctx.engine.read_rcx()? & 0xFF;
+            ctx.finish(8 + 4 * sub_auth_count)
+        },
+
+        "initializesid" => |ctx| {
+            let sid = ctx.engine.read_rcx()?;
+            let auth_ptr = ctx.engine.read_rdx()?;
+            let sub_auth_count = u8::try_from(ctx.engine.read_r8()? & 0xFF).unwrap_or(0);
+            if sid == 0 || auth_ptr == 0 {
+                ctx.state.set_last_error(87);
+                return ctx.finish(0);
+            }
+            let mut auth = [0u8; 6];
+            ctx.engine.mem_read(auth_ptr, &mut auth)?;
+            let mut header = [0u8; 8];
+            header[0] = 1; // SID_REVISION
+            header[1] = sub_auth_count;
+            header[2..8].copy_from_slice(&auth);
+            ctx.engine.mem_write(sid, &header)?;
+            ctx.finish(1)
+        },
+
+        "opentracew" => |ctx| ctx.finish(u64::MAX), // INVALID_PROCESSTRACE_HANDLE
+
+        "closetrace"
+        | "controltracew"
+        | "enabletrace"
+        | "processtrace"
+        | "starttracew"
+        | "tracesetinformation" => |ctx| ctx.finish(120), // ERROR_CALL_NOT_IMPLEMENTED
 
         "eventwritetransfer" => etw::handle_event_write_transfer,
 
@@ -2229,7 +2297,45 @@ pub(crate) fn set_registry_value(
     if root.is_some() {
         state.registry().persist(root.as_deref());
     }
+    if let Some(scheme) = registered_url_scheme(state.registry(), &path) {
+        crate::desktop::notify_url_scheme(state, scheme);
+    }
     return_status(engine, ERROR_SUCCESS)
+}
+
+/// If a registry write under `HKCU\Software\Classes\<scheme>` completed a
+/// custom URL protocol registration (both `URL Protocol` and
+/// `shell\open\command` present), return the lowercased scheme name.
+fn registered_url_scheme(store: &crate::registry::RegistryState, path: &str) -> Option<String> {
+    let prefix = r"hkcu\software\classes\";
+    let lower = path.to_ascii_lowercase();
+    let rest = lower.strip_prefix(prefix)?;
+    let (scheme, tail) = match rest.split_once('\\') {
+        Some((s, t)) => (s, t),
+        None => (rest, ""),
+    };
+    if !(tail.is_empty() || tail == r"shell\open\command") {
+        return None;
+    }
+    if scheme.is_empty()
+        || !scheme.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    if matches!(
+        scheme,
+        "http" | "https" | "file" | "mailto" | "ftp" | "tel" | "sms"
+    ) {
+        return None;
+    }
+    let root_key = format!(r"HKCU\Software\Classes\{scheme}");
+    let cmd_key = format!(r"HKCU\Software\Classes\{scheme}\shell\open\command");
+    let has_proto = store.get_value(&root_key, "URL Protocol").is_some();
+    let has_cmd = store.get_value(&cmd_key, "").is_some();
+    (has_proto && has_cmd).then(|| scheme.to_owned())
 }
 
 /// Handles `ADVAPI32.dll!RegDeleteValueA`.

@@ -259,6 +259,36 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlTryAcquireSRWLockShared",
     "wine_get_build_id",
     "wine_get_host_version",
+    "AlpcGetMessageAttribute",
+    "AlpcInitializeMessageAttribute",
+    "DbgPrompt",
+    "NtAllocateReserveObject",
+    "NtAlpcAcceptConnectPort",
+    "NtAlpcConnectPort",
+    "NtAlpcCreatePort",
+    "NtAlpcDisconnectPort",
+    "NtAlpcImpersonateClientOfPort",
+    "NtAlpcQueryInformation",
+    "NtAlpcSendWaitReceivePort",
+    "NtAssociateWaitCompletionPacket",
+    "NtCancelWaitCompletionPacket",
+    "NtCreateIoCompletion",
+    "NtCreateWaitCompletionPacket",
+    "NtQueryWnfStateData",
+    "NtRemoveIoCompletionEx",
+    "NtResumeProcess",
+    "NtSetInformationThread",
+    "NtSetIoCompletionEx",
+    "RtlActivateActivationContextUnsafeFast",
+    "RtlDeactivateActivationContextUnsafeFast",
+    "RtlGetDeviceFamilyInfoEnum",
+    "RtlIpv4AddressToStringExA",
+    "RtlIpv6AddressToStringExA",
+    "RtlIsMultiSessionSku",
+    "RtlQueryInformationActiveActivationContext",
+    "RtlReleaseActivationContext",
+    "RtlSubscribeWnfStateChangeNotification",
+    "RtlUnsubscribeWnfStateChangeNotification",
 ];
 
 /// Cold-path string dispatch for `ntdll.dll` exports.
@@ -571,6 +601,109 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "longjmp" => rtl::handle_longjmp,
 
+        "ntresumeprocess"
+        | "ntsetinformationthread"
+        | "rtlactivateactivationcontextunsafefast"
+        | "rtldeactivateactivationcontextunsafefast"
+        | "rtlreleaseactivationcontext"
+        | "rtlsubscribewnfstatechangenotification"
+        | "rtlunsubscribewnfstatechangenotification" => |ctx| ctx.finish(STATUS_SUCCESS),
+
+        "rtlgetdevicefamilyinfoenum" => |ctx| {
+            let uap_out = ctx.engine.read_rcx()?;
+            let dev_form_out = ctx.engine.read_rdx()?;
+            let form_out = ctx.engine.read_r8()?;
+            if uap_out != 0 {
+                crate::guest_memory::write_u64(ctx.engine, uap_out, 0)?;
+            }
+            if dev_form_out != 0 {
+                crate::guest_memory::write_u32(ctx.engine, dev_form_out, 3)?; // DEVICEFAMILYINFOENUM_DESKTOP
+            }
+            if form_out != 0 {
+                crate::guest_memory::write_u32(ctx.engine, form_out, 0)?;
+            }
+            ctx.finish(STATUS_SUCCESS)
+        },
+
+        "rtlismultisessionsku" | "dbgprompt" | "alpcgetmessageattribute" => |ctx| ctx.finish(0),
+
+        "alpcinitializemessageattribute"
+        | "ntallocatereserveobject"
+        | "ntalpcacceptconnectport"
+        | "ntalpcconnectport"
+        | "ntalpccreateport"
+        | "ntalpcdisconnectport"
+        | "ntalpcimpersonateclientofport"
+        | "ntalpcqueryinformation"
+        | "ntalpcsendwaitreceiveport"
+        | "ntassociatewaitcompletionpacket"
+        | "ntcancelwaitcompletionpacket"
+        | "ntcreateiocompletion"
+        | "ntcreatewaitcompletionpacket"
+        | "ntquerywnfstatedata"
+        | "ntremoveiocompletionex"
+        | "ntsetiocompletionex"
+        | "rtlqueryinformationactiveactivationcontext" => {
+            |ctx| ctx.finish(0xC000_0002) // STATUS_NOT_IMPLEMENTED
+        }
+
+        "rtlipv4addresstostringexa" => |ctx| {
+            let addr_ptr = ctx.engine.read_rcx()?;
+            let port = u16::from_be(u16::try_from(ctx.engine.read_rdx()? & 0xFFFF).unwrap_or(0));
+            let buf_ptr = ctx.engine.read_r8()?;
+            let len_ptr = ctx.engine.read_r9()?;
+            if addr_ptr == 0 || len_ptr == 0 {
+                return ctx.finish(0xC000_000D); // STATUS_INVALID_PARAMETER
+            }
+            let mut octets = [0u8; 4];
+            ctx.engine.mem_read(addr_ptr, &mut octets)?;
+            let ip = std::net::Ipv4Addr::from(octets);
+            let s = if port != 0 {
+                format!("{ip}:{port}")
+            } else {
+                ip.to_string()
+            };
+            let needed = u32::try_from(s.len().saturating_add(1)).unwrap_or(u32::MAX);
+            let cap = crate::guest_memory::read_u32(ctx.engine, len_ptr)?;
+            crate::guest_memory::write_u32(ctx.engine, len_ptr, needed)?;
+            if buf_ptr == 0 || cap < needed {
+                return ctx.finish(0xC000_0023); // STATUS_BUFFER_TOO_SMALL
+            }
+            let mut bytes = s.into_bytes();
+            bytes.push(0);
+            ctx.engine.mem_write(buf_ptr, &bytes)?;
+            ctx.finish(STATUS_SUCCESS)
+        },
+
+        "rtlipv6addresstostringexa" => |ctx| {
+            let addr_ptr = ctx.engine.read_rcx()?;
+            let _scope = ctx.engine.read_rdx()?;
+            let port = u16::from_be(u16::try_from(ctx.engine.read_r8()? & 0xFFFF).unwrap_or(0));
+            let buf_ptr = ctx.engine.read_r9()?;
+            let len_ptr = crate::win64_args::arg(ctx.engine, 4)?;
+            if addr_ptr == 0 || len_ptr == 0 {
+                return ctx.finish(0xC000_000D); // STATUS_INVALID_PARAMETER
+            }
+            let mut octets = [0u8; 16];
+            ctx.engine.mem_read(addr_ptr, &mut octets)?;
+            let ip = std::net::Ipv6Addr::from(octets);
+            let s = if port != 0 {
+                format!("[{ip}]:{port}")
+            } else {
+                ip.to_string()
+            };
+            let needed = u32::try_from(s.len().saturating_add(1)).unwrap_or(u32::MAX);
+            let cap = crate::guest_memory::read_u32(ctx.engine, len_ptr)?;
+            crate::guest_memory::write_u32(ctx.engine, len_ptr, needed)?;
+            if buf_ptr == 0 || cap < needed {
+                return ctx.finish(0xC000_0023); // STATUS_BUFFER_TOO_SMALL
+            }
+            let mut bytes = s.into_bytes();
+            bytes.push(0);
+            ctx.engine.mem_write(buf_ptr, &bytes)?;
+            ctx.finish(STATUS_SUCCESS)
+        },
+
         _ => return None,
     };
     Some(handler)
@@ -604,7 +737,6 @@ pub fn is_export(name: &str) -> bool {
 /// Spellings are Windows'; see [`NTDL_EXPORTS`]. A name here must NOT be in
 /// [`NTDL_EXPORTS`] — `every_extra_export_is_unimplemented` enforces it.
 pub(crate) const NTDLL_UNIMPLEMENTED_EXPORTS: &[&str] = &[
-    "NtAlpcConnectPort",
     "NtImpersonateAnonymousToken",
     "NtOpenProcess",
     "NtOpenProcessToken",
@@ -615,8 +747,6 @@ pub(crate) const NTDLL_UNIMPLEMENTED_EXPORTS: &[&str] = &[
     "NtOpenThreadTokenEx",
     "NtQueryAttributesFile",
     "NtQueryFullAttributesFile",
-    "NtResumeProcess",
-    "NtSetInformationThread",
     "NtSignalAndWaitForSingleObject",
     "NtSuspendProcess",
     "NtWaitForSingleObject",

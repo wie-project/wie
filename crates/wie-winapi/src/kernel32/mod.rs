@@ -1258,6 +1258,10 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "werregisterruntimeexceptionmodule" => handle_wer_hint,
 
+        "wergetflags" => handle_wer_get_flags,
+
+        "wersetflags" => handle_wer_hint,
+
         "registerapplicationrestart" => handle_register_application_restart,
 
         "reopenfile" => handle_reopen_file,
@@ -1597,7 +1601,11 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "addatomw" => handle_add_atom_w,
 
-        "addvectoredexceptionhandler" => handle_add_vectored_exception_handler,
+        "addvectoredexceptionhandler" | "addvectoredcontinuehandler" => {
+            handle_add_vectored_exception_handler
+        }
+
+        "removevectoredcontinuehandler" => handle_remove_vectored_exception_handler,
 
         "deleteatom" | "deleteatomw" => handle_global_delete_atom,
 
@@ -1998,6 +2006,8 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "isbadstringptrw" => handle_is_bad_string_ptr_w,
 
         "localenametolcid" => handle_locale_name_to_lcid,
+
+        "isvalidlocalename" => handle_is_valid_locale_name,
 
         "getversionexw" => handle_get_version_ex_w,
 

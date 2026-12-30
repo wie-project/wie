@@ -134,6 +134,7 @@ fn is_known_handle(state: &mut crate::WinApiState, handle: u64) -> bool {
     }
     state.kernel.sync.object(handle).is_some()
         || crate::kernel32::os_floor::is_guest_handle(state, handle)
+        || state.ws2().has_socket(handle)
 }
 
 /// Handles `KERNEL32.dll!SetHandleInformation`.

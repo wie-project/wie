@@ -14,9 +14,11 @@ use crate::{HandlerContext, WinApiHandlerResult};
 type Answer = Result<WinApiHandlerResult>;
 
 crate::soft_dispatch::soft_exports! {
+    ("apppolicygetwindowingmodel", app_policy_get_windowing_model),
     ("beginupdateresourcew", not_implemented),
     ("buildcommdcbw", not_implemented),
     ("clearcommerror", no_serial_port),
+    ("closepackageinfo", zero),
     ("continuedebugevent", not_implemented),
     ("convertfibertothread", not_implemented),
     ("convertthreadtofiber", not_implemented),
@@ -27,11 +29,14 @@ crate::soft_dispatch::soft_exports! {
     ("createfile2", create_file_2),
     ("createremotethreadex", not_implemented),
     ("debugactiveprocess", not_implemented),
+    ("debugactiveprocessstop", not_implemented),
+    ("deletefiber", zero),
     ("endupdateresourcew", not_implemented),
     ("escapecommfunction", no_serial_port),
     ("findfirstfileexa", super::file_io::handle_find_first_file_ex_a),
     ("findfirstvolumew", find_first_volume_w),
     ("findnextvolumew", no_more_files),
+    ("findpackagesbypackagefamily", no_current_application),
     ("findvolumeclose", accept),
     ("foldstringw", fold_string_w),
     ("generateconsolectrlevent", not_implemented),
@@ -44,11 +49,14 @@ crate::soft_dispatch::soft_exports! {
     ("getcurrencyformatw", not_implemented),
     ("getcurrentapplicationusermodelid", no_current_application),
     ("getcurrentpackageid", misc::handle_get_current_package_family_name),
+    ("getcurrentpackageinfo", no_current_application),
     ("getdiskfreespaceexa", super::file_io::handle_get_disk_free_space_ex_w),
+    ("getfinalpathnamebyhandlea", not_implemented),
     ("getlogicaldrivestringsa", get_logical_drive_strings_a),
     ("getnamedpipehandlestatea", super::os_floor::handle_get_named_pipe_handle_state_w),
     ("getnumanodeprocessormask", get_numa_node_processor_mask),
     ("getpackagefullname", misc::handle_get_package_family_name),
+    ("getpackageinfo", no_current_application),
     ("getphysicallyinstalledsystemmemory", get_physically_installed_system_memory),
     ("getprivateprofileintw", get_private_profile_int_w),
     ("getstringtypea", get_string_type_a),
@@ -61,6 +69,10 @@ crate::soft_dispatch::soft_exports! {
     ("globalgetatomnamew", super::heap::handle_get_atom_name_w),
     ("globalhandle", super::heap::handle_global_lock),
     ("isvalidlanguagegroup", accept),
+    ("openpackageinfobyfullname", no_current_application),
+    ("packagefamilynamefromfullname", no_current_application),
+    ("packagefamilynamefromid", no_current_application),
+    ("packageidfromfullname", no_current_application),
     ("lcmapstringa", lc_map_string_a),
     ("pathalloccanonicalize", cch::alloc_canonicalize),
     ("pathcchaddbackslash", cch::add_backslash),
@@ -86,8 +98,13 @@ crate::soft_dispatch::soft_exports! {
     ("psscapturesnapshot", snapshot_not_supported),
     ("pssfreesnapshot", snapshot_not_supported),
     ("pssquerysnapshot", snapshot_not_supported),
+    ("psswalkmarkercreate", snapshot_not_supported),
+    ("psswalkmarkerfree", snapshot_not_supported),
+    ("psswalksnapshot", snapshot_not_supported),
     ("purgecomm", no_serial_port),
+    ("queryactctxw", not_implemented),
     ("readfileex", not_implemented),
+    ("setthreadpoolwaitex", super::os_floor::handle_tp_set_wait),
     ("setcommstate", no_serial_port),
     ("setcommtimeouts", no_serial_port),
     ("setcriticalsectionspincount", zero),
@@ -121,6 +138,16 @@ crate::soft_dispatch::soft_exports! {
     ("werunregisterruntimeexceptionmodule", zero),
     ("wine_get_dos_file_name", wine_get_dos_file_name),
     ("isprocesscritical", is_process_critical),
+}
+
+/// `AppPolicyGetWindowingModel(processToken, policy *)`: ClassicDesktop (1).
+fn app_policy_get_windowing_model(ctx: &mut HandlerContext<'_>) -> Answer {
+    let out = arg(ctx.engine, 1)?;
+    if out == 0 {
+        return ctx.finish(u64::from(ERROR_INVALID_PARAMETER));
+    }
+    write_u32(ctx.engine, out, 1)?; // AppPolicyWindowingModel_ClassicDesktop
+    ctx.finish(0)
 }
 
 /// `IsProcessCritical(process, BOOL *)`: Windows does not stop when this one ends.

@@ -221,6 +221,16 @@ pub fn handle_wer_hint(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
     ctx.finish(0)
 }
 
+/// `HRESULT WerGetFlags(HANDLE hProcess, PDWORD pdwFlags)`: WIE has no Windows
+/// Error Reporting flags set.
+pub fn handle_wer_get_flags(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let flags_out = ctx.engine.read_rdx()?;
+    if flags_out != 0 {
+        crate::guest_memory::write_u32(ctx.engine, flags_out, 0)?;
+    }
+    ctx.finish(0)
+}
+
 /// Requests Windows is free to ignore, which WIE does: `SetThreadPriorityBoost`,
 /// `SetProcessInformation` (throttling and memory priority), `PowerSetRequest`,
 /// `PowerClearRequest`.

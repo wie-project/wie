@@ -41,6 +41,13 @@ pub fn handle_locale_name_to_lcid(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     ctx.finish(lcid)
 }
 
+/// `BOOL IsValidLocaleName(LPCWSTR lpLocaleName)`.
+pub fn handle_is_valid_locale_name(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let name_va = ctx.engine.read_rcx()?;
+    let valid = lcid_of_name(ctx.engine, name_va)? != 0;
+    ctx.finish(u64::from(valid))
+}
+
 /// The LCID of the locale name at `name_va`, 0 for one WIE does not know.
 pub(crate) fn lcid_of_name(engine: &mut dyn wie_cpu::CpuEngine, name_va: u64) -> Result<u64> {
     /// `LOCALE_INVARIANT` (winnls.h).
