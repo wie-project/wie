@@ -29,6 +29,7 @@
 #   winrar    — WinRAR win64 installer            [curl]
 #   tightvnc  — TightVNC win64 MSI                [curl]
 #   python    — Python win64 installer            [curl]
+#   kyty      — Kyty PS4/PS5 emulator win64       [curl + unzip]
 #   wine      — Wine's CRT DLLs into guest-dlls/  [curl + mingw-w64]
 set -euo pipefail
 
@@ -57,6 +58,7 @@ NOTEPADPP_VERSION=8.9.9.1
 WINRAR_VERSION=711
 TIGHTVNC_VERSION=2.8.85
 PYTHON_VERSION=3.14.0
+KYTY_VERSION=0.2.0
 
 # Wine's PE builds of the C and C++ runtimes, from WineHQ's Debian package. The
 # test gates run guests on them (`wie` itself downloads the published copies,
@@ -854,6 +856,31 @@ fetch_python() {
   file "$OUT"
 }
 
+# ------------------------------------------------------------------- Kyty
+fetch_kyty() {
+  # Kyty PS4/PS5 emulator win64 portable zip (Vulkan/SDL2/VirtualAlloc2).
+  FORCE="${1:-}"
+  DIR="$DEST/kyty"
+  ASSET="Kyty-v${KYTY_VERSION}.zip"
+  EXE="$DIR/launcher.exe"
+
+  if [[ -f "$EXE" && "$FORCE" != "--force" ]]; then
+    echo "kyty already present at $EXE (pass --force to re-fetch)"
+    file "$EXE"
+    exit 0
+  fi
+
+  TMP="/tmp/kyty-$$"
+  mkdir -p "$TMP" "$DIR"
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/InoriRus/Kyty/releases/download/v${KYTY_VERSION}/$ASSET"
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  echo "downloaded:"
+  file "$EXE"
+}
+
 # ------------------------------------------------------------------ main
 # ------------------------------------------------------------------- Wine
 fetch_wine() {
@@ -929,6 +956,7 @@ main() {
       echo "  winrar    — WinRAR $WINRAR_VERSION win64 installer  [curl]"
       echo "  tightvnc  — TightVNC v$TIGHTVNC_VERSION win64 MSI  [curl]"
       echo "  python    — Python v$PYTHON_VERSION win64 installer  [curl]"
+      echo "  kyty      — Kyty v$KYTY_VERSION PS4/PS5 emulator win64  [curl + unzip]"
       echo "  wine      — Wine $WINE_VERSION CRT DLLs into guest-dlls/wine  [curl + mingw-w64]"
       echo
       echo "Fetch one:  ./scripts/fetch.sh <app>"
@@ -996,6 +1024,9 @@ main() {
       ;;
     python)
       fetch_python "$force"
+      ;;
+    kyty | kytyps5 | kityps5)
+      fetch_kyty "$force"
       ;;
     wine)
       fetch_wine "$force"
