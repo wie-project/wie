@@ -177,6 +177,59 @@ pub fn handle_module32_w(ctx: &mut HandlerContext<'_>, first: bool) -> Result<Wi
     ctx.finish(1)
 }
 
+/// `Module32First` / `Module32Next`: ANSI `MODULEENTRY32` (568 bytes on x64).
+pub fn handle_module32_a(ctx: &mut HandlerContext<'_>, first: bool) -> Result<WinApiHandlerResult> {
+    const SIZE: u32 = 568;
+    let handle = ctx.engine.read_rcx()?;
+    let entry_va = ctx.engine.read_rdx()?;
+    let Some(KernelObject::ProcessSnapshot(snapshot)) = ctx.state.kernel.sync.object(handle) else {
+        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+        return ctx.finish(0);
+    };
+    let snapshot = Arc::clone(snapshot);
+    if super::read_u32(ctx.engine, entry_va)? < SIZE {
+        ctx.state.set_last_error(ERROR_BAD_LENGTH);
+        return ctx.finish(0);
+    }
+    let mut next = snapshot
+        .next_module
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if first {
+        *next = 0;
+    }
+    let Some((base, size, path)) = super::module::nth_module(ctx.state, ctx.environment, *next)
+    else {
+        ctx.state.set_last_error(ERROR_NO_MORE_FILES);
+        return ctx.finish(0);
+    };
+    *next += 1;
+    let mut out = vec![0; usize::try_from(SIZE)?];
+    put(&mut out, 0, &SIZE.to_le_bytes());
+    put(&mut out, 4, &1_u32.to_le_bytes()); // th32ModuleID
+    put(&mut out, 8, &ctx.state.process.process_id.to_le_bytes());
+    put(&mut out, 24, &base.to_le_bytes());
+    put(
+        &mut out,
+        32,
+        &u32::try_from(size).unwrap_or(0).to_le_bytes(),
+    );
+    put(&mut out, 40, &base.to_le_bytes()); // hModule
+    let name = path.rsplit('\\').next().unwrap_or(&path);
+    let name_bytes = name.as_bytes();
+    put(&mut out, 48, &name_bytes[..name_bytes.len().min(255)]);
+    let path_bytes = path.as_bytes();
+    put(
+        &mut out,
+        304,
+        &path_bytes[..path_bytes.len().min(MAX_PATH - 1)],
+    );
+    ctx.engine
+        .mem_write(entry_va, &out)
+        .context("failed to write MODULEENTRY32")?;
+    ctx.finish(1)
+}
+
 fn process32(ctx: &mut HandlerContext<'_>, wide: bool, first: bool) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
     let entry_va = ctx.engine.read_rdx()?;

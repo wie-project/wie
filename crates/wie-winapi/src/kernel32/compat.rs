@@ -173,6 +173,22 @@ crate::soft_dispatch::soft_exports! {
     ("powerunregisterfromeffectivepowermodenotifications", zero),
     ("powerunregistersuspendresumenotification", zero),
     ("recordfeatureerror", zero),
+    ("__chkstk", chkstk),
+    ("createwaitabletimera", super::waitable_timer::handle_create_waitable_timer_w),
+    ("debugsetprocesskillonexit", accept),
+    ("getdlldirectoryw", get_dll_directory_w),
+    ("getsystemdefaultlocalename", super::locale::handle_get_user_default_locale_name),
+    ("getvolumeinformationbyhandlew", get_volume_information_by_handle_w),
+    ("getwritewatch", get_write_watch),
+    ("mapviewoffile3", map_view_of_file_3),
+    ("module32first", module32_first_a),
+    ("module32next", module32_next_a),
+    ("querydosdevicea", query_dos_device_a),
+    ("querymemoryresourcenotification", query_memory_resource_notification),
+    ("quirkisenabled", quirk_is_enabled),
+    ("unmapviewoffile2", unmap_view_of_file_2),
+    ("werregistercustommetadata", zero),
+    ("werunregistercustommetadata", zero),
     ("recordfeatureusage", zero),
     ("setprocesspreferreduilanguages", accept),
     ("subscribefeaturestatechangenotification", zero),
@@ -778,6 +794,171 @@ fn get_currency_format_w(ctx: &mut HandlerContext<'_>) -> Answer {
 /// `ScrollConsoleScreenBufferA`: delegates to the W handler.
 fn scroll_console_screen_buffer_a(ctx: &mut HandlerContext<'_>) -> Answer {
     super::handle_scroll_console_screen_buffer_w(&mut ctx.console())
+}
+
+/// `__chkstk`: stack probe helper; preserves `RAX` (requested stack size).
+fn chkstk(ctx: &mut HandlerContext<'_>) -> Answer {
+    let size = ctx.engine.read_rax()?;
+    ctx.finish(size)
+}
+
+/// `DWORD GetDllDirectoryW(DWORD nBufferLength, LPWSTR lpBuffer)`.
+fn get_dll_directory_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    let cap = arg(ctx.engine, 0)? & 0xffff_ffff;
+    let buf = arg(ctx.engine, 1)?;
+    if buf != 0 && cap > 0 {
+        write_u16(ctx.engine, buf, 0)?;
+    }
+    ctx.finish(0)
+}
+
+/// `BOOL GetVolumeInformationByHandleW(...)`: reports WIE's virtual NTFS volume.
+fn get_volume_information_by_handle_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    let vol_name_va = arg(ctx.engine, 1)?;
+    let vol_name_cap = arg(ctx.engine, 2)? & 0xffff_ffff;
+    let serial_va = arg(ctx.engine, 3)?;
+    let max_comp_va = arg(ctx.engine, 4)?;
+    let fs_flags_va = arg(ctx.engine, 5)?;
+    let fs_name_va = arg(ctx.engine, 6)?;
+    let fs_name_cap = arg(ctx.engine, 7)? & 0xffff_ffff;
+
+    if vol_name_va != 0 && vol_name_cap > 0 {
+        let units: Vec<u16> = "WIE"
+            .encode_utf16()
+            .take(usize::try_from(vol_name_cap).unwrap_or(1).saturating_sub(1))
+            .chain([0])
+            .collect();
+        ctx.engine
+            .mem_write(vol_name_va, &utf16_units_to_le(&units))?;
+    }
+    if serial_va != 0 {
+        write_u32(ctx.engine, serial_va, 0x5749_4501)?;
+    }
+    if max_comp_va != 0 {
+        write_u32(ctx.engine, max_comp_va, 255)?;
+    }
+    if fs_flags_va != 0 {
+        // FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK
+        write_u32(ctx.engine, fs_flags_va, 0x0000_0006)?;
+    }
+    if fs_name_va != 0 && fs_name_cap > 0 {
+        let units: Vec<u16> = "NTFS"
+            .encode_utf16()
+            .take(usize::try_from(fs_name_cap).unwrap_or(1).saturating_sub(1))
+            .chain([0])
+            .collect();
+        ctx.engine
+            .mem_write(fs_name_va, &utf16_units_to_le(&units))?;
+    }
+    ctx.finish(1)
+}
+
+/// `UINT GetWriteWatch(dwFlags, lpBaseAddress, dwRegionSize, lpAddresses, lpdwCount, lpdwGranularity)`.
+fn get_write_watch(ctx: &mut HandlerContext<'_>) -> Answer {
+    let count_va = arg(ctx.engine, 4)?;
+    let gran_va = arg(ctx.engine, 5)?;
+    if count_va != 0 {
+        write_u64(ctx.engine, count_va, 0)?;
+    }
+    if gran_va != 0 {
+        write_u32(ctx.engine, gran_va, 4096)?;
+    }
+    ctx.finish(0)
+}
+
+/// `PVOID MapViewOfFile3(FileMapping, Process, BaseAddress, Offset, ViewSize, AllocationType, PageProtection, ...)`.
+fn map_view_of_file_3(ctx: &mut HandlerContext<'_>) -> Answer {
+    let mapping = arg(ctx.engine, 0)?;
+    let base = arg(ctx.engine, 2)?;
+    let offset = arg(ctx.engine, 3)?;
+    let view_size = arg(ctx.engine, 4)?;
+    let page_prot = arg(ctx.engine, 6)? & 0xffff_ffff;
+    // PAGE_READWRITE (0x04) / PAGE_EXECUTE_READWRITE (0x40) -> FILE_MAP_WRITE (2), else FILE_MAP_READ (4).
+    let desired_access = if matches!(page_prot & 0xff, 0x04 | 0x40) {
+        2
+    } else {
+        4
+    };
+    let view = super::memory::map_view_of_file(
+        ctx,
+        mapping,
+        desired_access,
+        offset >> 32,
+        offset & 0xffff_ffff,
+        view_size,
+        base,
+    )?;
+    ctx.finish(view)
+}
+
+/// `BOOL UnmapViewOfFile2(HANDLE Process, PVOID BaseAddress, ULONG UnmapFlags)`.
+fn unmap_view_of_file_2(ctx: &mut HandlerContext<'_>) -> Answer {
+    let base = arg(ctx.engine, 1)?;
+    ctx.engine.write_rcx(base)?;
+    super::memory::handle_unmap_view_of_file(ctx)
+}
+
+fn module32_first_a(ctx: &mut HandlerContext<'_>) -> Answer {
+    super::process_list::handle_module32_a(ctx, true)
+}
+
+fn module32_next_a(ctx: &mut HandlerContext<'_>) -> Answer {
+    super::process_list::handle_module32_a(ctx, false)
+}
+
+/// `DWORD QueryDosDeviceA(LPCSTR lpDeviceName, LPSTR lpTargetPath, DWORD ucchMax)`.
+fn query_dos_device_a(ctx: &mut HandlerContext<'_>) -> Answer {
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let name_va = arg(ctx.engine, 0)?;
+    let target = arg(ctx.engine, 1)?;
+    let room = usize::try_from(arg(ctx.engine, 2)? & 0xffff_ffff).unwrap_or(0);
+    let mask = crate::vfs::logical_drives_mask(&ctx.state.file_io.volumes);
+    let drives: String = ('A'..='Z')
+        .zip(0..)
+        .filter(|(_, bit)| mask & (1 << bit) != 0)
+        .map(|(letter, _)| letter)
+        .collect();
+    let payload = if name_va == 0 {
+        let mut s: String = drives
+            .chars()
+            .map(|letter| format!("{letter}:\0"))
+            .collect();
+        s.push('\0');
+        s
+    } else {
+        let name = read_ansi_lossy(ctx.engine, name_va, 260)?.to_ascii_uppercase();
+        match name.strip_suffix(':').and_then(|n| n.chars().next()) {
+            Some(letter) if name.len() == 2 && drives.contains(letter) => {
+                format!("{}\0\0", device_of_drive(letter))
+            }
+            _ => return fail(ctx, ERROR_FILE_NOT_FOUND),
+        }
+    };
+    let bytes = payload.as_bytes();
+    if target == 0 || room < bytes.len() {
+        return fail(ctx, ERROR_INSUFFICIENT_BUFFER);
+    }
+    ctx.engine.mem_write(target, bytes)?;
+    ctx.finish(u64::try_from(bytes.len()).unwrap_or(0))
+}
+
+/// `BOOL QueryMemoryResourceNotification(HANDLE, PBOOL ResourceState)`: not low memory.
+fn query_memory_resource_notification(ctx: &mut HandlerContext<'_>) -> Answer {
+    let state_va = arg(ctx.engine, 1)?;
+    if state_va != 0 {
+        write_u32(ctx.engine, state_va, 0)?;
+    }
+    ctx.finish(1)
+}
+
+/// `BOOL QuirkIsEnabled(ULONG quirkId, BOOL *enabled)`: quirk disabled, call succeeds.
+fn quirk_is_enabled(ctx: &mut HandlerContext<'_>) -> Answer {
+    let enabled_va = arg(ctx.engine, 1)?;
+    if enabled_va != 0 {
+        write_u32(ctx.engine, enabled_va, 0)?;
+    }
+    ctx.finish(1)
 }
 
 #[cfg(test)]

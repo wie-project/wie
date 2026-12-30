@@ -321,6 +321,7 @@ fn host_api_set_target(norm: &str) -> Option<&'static str> {
             ("api-ms-win-core-", "kernelbase.dll"),
             ("api-ms-win-eventing-", "advapi32.dll"),
             ("api-ms-win-security-", "advapi32.dll"),
+            ("api-ms-win-service-", "advapi32.dll"),
         ];
         sets.iter()
             .find(|(set, _module)| norm.starts_with(set))

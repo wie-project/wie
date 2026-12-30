@@ -386,6 +386,17 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlUnicodeStringToAnsiString",
     "RtlUpcaseUnicodeChar",
     "RtlUpcaseUnicodeString",
+    "LdrProcessRelocationBlock",
+    "NtCreateDebugObject",
+    "NtDebugActiveProcess",
+    "NtOpenProcess",
+    "NtResumeThread",
+    "NtSuspendProcess",
+    "NtSuspendThread",
+    "RtlDestroyProcessParameters",
+    "RtlFindMessage",
+    "RtlQueryWnfStateData",
+    "RtlUnsubscribeWnfNotificationWaitForCompletion",
 ];
 
 /// Cold-path string dispatch for `ntdll.dll` exports.
@@ -699,12 +710,62 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         "longjmp" => rtl::handle_longjmp,
 
         "ntresumeprocess"
+        | "ntsuspendprocess"
         | "ntsetinformationthread"
         | "rtlactivateactivationcontextunsafefast"
         | "rtldeactivateactivationcontextunsafefast"
+        | "rtldestroyprocessparameters"
         | "rtlreleaseactivationcontext"
         | "rtlsubscribewnfstatechangenotification"
-        | "rtlunsubscribewnfstatechangenotification" => |ctx| ctx.finish(STATUS_SUCCESS),
+        | "rtlunsubscribewnfstatechangenotification"
+        | "rtlunsubscribewnfnotificationwaitforcompletion" => |ctx| ctx.finish(STATUS_SUCCESS),
+
+        "ntresumethread" | "ntsuspendthread" => |ctx| {
+            let prev_count_out = ctx.engine.read_rdx()?;
+            if prev_count_out != 0 {
+                crate::guest_memory::write_u32(ctx.engine, prev_count_out, 0)?;
+            }
+            ctx.finish(STATUS_SUCCESS)
+        },
+
+        "ntopenprocess" => |ctx| {
+            let handle_out = ctx.engine.read_rcx()?;
+            let client_id = ctx.engine.read_r9()?;
+            if handle_out == 0 {
+                return ctx.finish(0xC000_000D); // STATUS_INVALID_PARAMETER
+            }
+            let pid = if client_id != 0 {
+                crate::guest_memory::read_u64(ctx.engine, client_id)?
+            } else {
+                0
+            };
+            if pid == 0 || pid == u64::from(ctx.state.process.process_id) {
+                crate::guest_memory::write_u64(ctx.engine, handle_out, u64::MAX)?;
+                ctx.finish(STATUS_SUCCESS)
+            } else {
+                ctx.finish(0xC000_0022) // STATUS_ACCESS_DENIED
+            }
+        },
+
+        "ldrprocessrelocationblock" => |ctx| {
+            let count = ctx.engine.read_rdx()? & 0xffff_ffff;
+            let entries = ctx.engine.read_r8()?;
+            ctx.finish(entries.wrapping_add(count.wrapping_mul(2)))
+        },
+
+        "rtlfindmessage" => |ctx| ctx.finish(0xC000_0109), // STATUS_MESSAGE_NOT_FOUND
+
+        "rtlquerywnfstatedata" => |ctx| {
+            let stamp_out = crate::win64_args::arg(ctx.engine, 3)?;
+            let size_inout = crate::win64_args::arg(ctx.engine, 5)?;
+            if stamp_out != 0 {
+                crate::guest_memory::write_u32(ctx.engine, stamp_out, 0)?;
+            }
+            if size_inout != 0 {
+                crate::guest_memory::write_u32(ctx.engine, size_inout, 0)?;
+            }
+            ctx.finish(STATUS_SUCCESS)
+        },
 
         "rtlgetdevicefamilyinfoenum" => |ctx| {
             let uap_out = ctx.engine.read_rcx()?;
@@ -756,6 +817,8 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         | "ntalpcqueryinformation"
         | "ntalpcsendwaitreceiveport"
         | "ntcreateiocompletion"
+        | "ntcreatedebugobject"
+        | "ntdebugactiveprocess"
         | "ntquerywnfstatedata"
         | "ntremoveiocompletionex"
         | "ntsetiocompletionex"
