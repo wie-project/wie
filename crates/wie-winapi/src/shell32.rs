@@ -167,6 +167,16 @@ fn is_package(folder: &Path) -> bool {
     folder.extension().is_some() || folder.join("Contents").exists()
 }
 
+/// Show a web page in the browser of macOS. No other URL.
+pub(crate) fn open_web_page(url: &str) {
+    if ["http://", "https://"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme))
+    {
+        let _shown = open(&Target::WebPage(url.to_owned()));
+    }
+}
+
 fn open(target: &Target) -> bool {
     let mut command = Command::new("/usr/bin/open");
     let command = match target {

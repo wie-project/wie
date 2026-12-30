@@ -35,7 +35,7 @@
 //! completes it with.
 //!
 //! Known limits (documented, never fake success):
-//! * `connect` on an already-`bind`-ed TCP socket fails with `WSAEINVAL` —
+//! * `connect` on an already-`bind`-ed TCP socket takes a new local port —
 //!   `std::net` cannot connect a socket that was materialised as a listener.
 //! * `send` and the overlapped receives keep their synchronous contract even on
 //!   a non-blocking socket: they wait instead of answering `WSAEWOULDBLOCK`. A
@@ -75,7 +75,9 @@ use crate::kernel32::{low_u32, read_ansi_string_from_cpu, read_wide_string_from_
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult, WinApiState};
 
+pub(crate) mod afd;
 mod connect;
+mod duplicate;
 pub(crate) mod overlapped;
 mod wait;
 mod watch;
@@ -239,6 +241,8 @@ pub struct Ws2State {
     connects: foldhash::HashMap<u64, Arc<ConnectAttempt>>,
     /// The overlapped calls whose end a completion port will hear of.
     pending_calls: Vec<overlapped::PendingCall>,
+    /// The readiness polls on `\Device\Afd` that have nothing to report yet.
+    polls: Vec<afd::PendingPoll>,
     /// Bytes the socket's last `WSASend*`/`WSARecv*` moved, keyed by handle.
     /// That is what `WSAGetOverlappedResult` reports: the operations here
     /// complete synchronously, so the count has to be kept for the query that
@@ -343,6 +347,7 @@ impl Default for Ws2State {
             event_selections: foldhash::HashMap::new(),
             connects: foldhash::HashMap::new(),
             pending_calls: Vec::new(),
+            polls: Vec::new(),
             transfers: foldhash::HashMap::new(),
             next_handle: SOCKET_HANDLE_BASE,
             lookups: foldhash::HashMap::new(),
@@ -504,6 +509,21 @@ impl Ws2State {
         }
     }
 
+    /// Take back the `bind` of the stream socket `handle`, which is about to
+    /// connect. Callers bind to "any" because `ConnectEx` asks for it, or because
+    /// their network library supports a local address.
+    ///
+    /// shortcut: the host picks the local address again; keep it when a program
+    /// binds to one that matters.
+    fn unbind_for_connect(&mut self, handle: u64, peer: SocketAddr) {
+        if let Some(slot @ HostSocket::TcpListener(_)) = self.sockets.get_mut(&handle) {
+            *slot = HostSocket::Unbound {
+                family: if peer.is_ipv4() { AF_INET } else { AF_INET6 },
+                kind: SocketKind::Stream,
+            };
+        }
+    }
+
     /// Settle every non-blocking attempt whose host connect ended, handing back
     /// the `FD_CONNECT` events that still have to be signalled. A blocking one
     /// is left for the `connect` call that waits for it.
@@ -597,7 +617,7 @@ impl Ws2State {
 /// host socket at set time; the rest are stored only, because their windows
 /// effect (Nagle coalescing, buffer sizing, IPv6-only) is not observable
 /// between two host sockets.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct SocketOptions {
     /// Last value set per `(level, optname)`, in guest byte order.
     values: foldhash::HashMap<(i32, i32), Vec<u8>>,
@@ -816,6 +836,29 @@ fn read_guest_sockaddr(
     }
 }
 
+/// `address` as a `sockaddr_in` or `sockaddr_in6`.
+pub(crate) fn sockaddr_bytes(address: SocketAddr) -> Vec<u8> {
+    let port = address.port().to_be_bytes();
+    match address {
+        SocketAddr::V4(address) => [
+            &AF_INET.to_le_bytes()[..],
+            &port,
+            &address.ip().octets(),
+            // sin_zero: Windows zeroes the 8 padding bytes.
+            &[0; 8],
+        ]
+        .concat(),
+        SocketAddr::V6(address) => [
+            &AF_INET6.to_le_bytes()[..],
+            &port,
+            &address.flowinfo().to_le_bytes(),
+            &address.ip().octets(),
+            &address.scope_id().to_le_bytes(),
+        ]
+        .concat(),
+    }
+}
+
 /// Write a host address into a guest `sockaddr_in`/`sockaddr_in6`, updating
 /// `*namelen` to its full length.
 ///
@@ -835,22 +878,7 @@ fn write_guest_sockaddr(
         }
     }
     if name_va != 0 {
-        match addr {
-            GuestSockAddr::V4(addr) => {
-                write_u16(engine, name_va, AF_INET)?;
-                write_u16(engine, name_va.wrapping_add(2), addr.port().swap_bytes())?;
-                engine.mem_write(name_va.wrapping_add(4), &addr.ip().octets())?;
-                // sin_zero: Windows zeroes the 8 padding bytes.
-                engine.mem_write(name_va.wrapping_add(8), &[0_u8; 8])?;
-            }
-            GuestSockAddr::V6(addr) => {
-                write_u16(engine, name_va, AF_INET6)?;
-                write_u16(engine, name_va.wrapping_add(2), addr.port().swap_bytes())?;
-                write_u32(engine, name_va.wrapping_add(4), addr.flowinfo())?;
-                engine.mem_write(name_va.wrapping_add(8), &addr.ip().octets())?;
-                write_u32(engine, name_va.wrapping_add(24), addr.scope_id())?;
-            }
-        }
+        engine.mem_write(name_va, &sockaddr_bytes(addr.to_socket_addr()))?;
     }
     if namelen_va != 0 {
         write_u32(
@@ -1338,7 +1366,7 @@ crate::soft_dispatch::soft_exports! {
     ("wsasetevent", handle_wsa_set_event),
     ("wsasetlasterror", handle_wsasetlasterror),
     ("wsasocketa", handle_socket),
-    ("wsasocketw", handle_socket),
+    ("wsasocketw", duplicate::handle_wsa_socket_w),
     ("wsastartup", handle_wsastartup),
     ("wsastringtoaddressa", handle_wsa_string_to_address_a),
     ("wsastringtoaddressw", handle_wsa_string_to_address_w),
@@ -1346,7 +1374,7 @@ crate::soft_dispatch::soft_exports! {
     ("freeaddrinfoexw", handle_wsa_nothing),
     ("getaddrinfoexcancel", handle_wsa_nothing),
     ("getaddrinfoexw", handle_get_addr_info_ex_w),
-    ("wsaduplicatesocketw", handle_wsa_not_supported),
+    ("wsaduplicatesocketw", duplicate::handle_wsa_duplicate_socket_w),
     ("wsaenumnamespaceprovidersw", handle_wsa_nothing),
     ("wsaenumprotocolsw", handle_wsa_nothing),
     ("wsasetservicew", handle_wsa_not_supported),
@@ -1731,6 +1759,7 @@ fn handle_connect(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let guest_addr = addr.to_socket_addr();
     let (value, err) = {
         let winsock = state.ws2();
+        winsock.unbind_for_connect(socket, guest_addr);
         match winsock.sockets.get_mut(&socket) {
             Some(slot) => match slot {
                 HostSocket::Unbound { kind, family } => match kind {
@@ -1793,7 +1822,8 @@ fn connect_stream(state: &mut WinApiState, socket: u64, peer: SocketAddr) -> Res
                 .filter(|selection| selection.mask & (1 << FD_CONNECT_BIT) != 0)
                 .map(|selection| selection.announce.clone());
             let waiter = (!nonblocking).then_some(tid);
-            let started = ConnectAttempt::start(waiter, selected, move || TcpStream::connect(peer));
+            let started =
+                ConnectAttempt::start(waiter, peer, selected, move || connect::connect(peer));
             let attempt = match started {
                 Ok(attempt) => attempt,
                 Err(e) => return Ok(wsa_error_from_io(&e)),
@@ -2903,6 +2933,8 @@ fn getaddrinfo_common(
             let engine = &mut *ctx.engine;
             let state = &mut *ctx.state;
             let Some(addrs) = addrs else {
+                // Rust's standard library asks `WSAGetLastError` instead.
+                ctx.state.set_last_error(WSAHOST_NOT_FOUND);
                 return finish(engine, u64::from(WSAHOST_NOT_FOUND));
             };
             let canon = if node.is_empty() {
@@ -3411,6 +3443,21 @@ fn handle_wsa_ioctl(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
             Err(error) => finish_wsa_error(&mut *ctx.engine, ctx.state, error),
         };
     }
+    if code == SIO_BASE_HANDLE {
+        // No layered providers here: every socket is its own base.
+        let out_buf = arg(&mut *ctx.engine, 4)?;
+        if out_buf == 0 {
+            return finish_wsa_error(&mut *ctx.engine, ctx.state, WSAEFAULT);
+        }
+        if !ctx.state.ws2().sockets.contains_key(&sock) {
+            return finish_wsa_error(&mut *ctx.engine, ctx.state, WSAENOTSOCK);
+        }
+        write_u64(&mut *ctx.engine, out_buf, sock)?;
+        if out_bytes_ptr != 0 {
+            write_u32(&mut *ctx.engine, out_bytes_ptr, 8)?;
+        }
+        return finish(&mut *ctx.engine, 0);
+    }
     if code == SIO_ADDRESS_LIST_SORT {
         return address_list_sort(ctx, in_buf, out_bytes_ptr);
     }
@@ -3433,6 +3480,9 @@ fn handle_wsa_ioctl(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult>
 
 /// `SIO_GET_EXTENSION_FUNCTION_POINTER` (`mswsock.h`, `_WSAIORW(IOC_WS2, 6)`).
 const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
+
+/// `SIO_BASE_HANDLE` (`mswsock.h`, `_WSAIOR(IOC_WS2, 34)`).
+const SIO_BASE_HANDLE: u32 = 0x4800_0022;
 
 /// `SIO_ADDRESS_LIST_SORT` (`ws2ipdef.h`, `_WSAIORW(IOC_WS2, 25)`).
 const SIO_ADDRESS_LIST_SORT: u32 = 0xC800_0019;
@@ -4641,9 +4691,10 @@ mod tests {
         let (release, held) = std::sync::mpsc::channel::<()>();
         let event = event.and_then(|handle| event_object(state, handle));
         let announce = event.map(Announce::Event);
-        let attempt = ConnectAttempt::start(waiter, announce, move || {
+        let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let attempt = ConnectAttempt::start(waiter, peer, announce, move || {
             let _released = held.recv();
-            TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            TcpStream::connect(peer)
         })
         .expect("connection thread");
         state.ws2().connects.insert(socket, attempt);
@@ -5742,6 +5793,33 @@ mod tests {
         assert_eq!(state.process.last_error, WSAEISCONN);
     }
 
+    /// The socket pair Firefox wakes its network thread with: it sends on the
+    /// connecting end as soon as `accept` returned.
+    #[test]
+    fn both_ends_of_an_accepted_connection_are_connected() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let (listener, port) = loopback_listener(&mut engine, &mut state);
+        let client = new_socket(&mut engine, &mut state, 2, 1);
+        for socket in [listener, client] {
+            state.ws2().set_nonblocking(socket, true);
+        }
+        let release = held_connect(&mut state, client, None, None, port);
+        // The host has a connection for the listener already.
+        let _arrived = TcpStream::connect(("127.0.0.1", port)).expect("host connect");
+        assert!(eventually(|| state.ws2().is_readable(listener)));
+
+        write_args(&mut engine, [listener, 0, 0, 0]);
+        let error = dispatch_once(&mut engine, &mut state, "accept")
+            .expect_err("the other end does not know yet");
+        assert!(parked(&error));
+        release.send(()).expect("the attempt is still held");
+        write_args(&mut engine, [listener, 0, 0, 0]);
+        assert_ne!(dispatch(&mut engine, &mut state, "accept"), INVALID_SOCKET);
+        write_args(&mut engine, [client, SCRATCH, 1, 0]);
+        assert_eq!(dispatch(&mut engine, &mut state, "send"), 1);
+    }
+
     #[test]
     fn test_a_pending_connect_reports_nothing_until_it_settles() {
         let mut engine = test_engine();
@@ -6268,6 +6346,32 @@ mod tests {
         assert_eq!(state.process.last_error, WSAENOTSOCK);
     }
 
+    #[test]
+    fn a_duplicated_socket_outlives_the_first() {
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let first = bind_udp_loopback(&mut engine, &mut state);
+        let info = 0x9000;
+        drop(engine.write_rcx(first));
+        drop(engine.write_r8(info));
+        assert_eq!(dispatch(&mut engine, &mut state, "wsaduplicatesocketw"), 0);
+        drop(engine.write_rcx(first));
+        assert_eq!(dispatch(&mut engine, &mut state, "closesocket"), 0);
+        drop(engine.write_r9(info));
+        let second = dispatch(&mut engine, &mut state, "wsasocketw");
+        assert_ne!(second, first);
+        assert!(matches!(
+            state.ws2().sockets.get(&second),
+            Some(HostSocket::Udp(_))
+        ));
+        drop(engine.write_r9(info));
+        assert_eq!(
+            dispatch(&mut engine, &mut state, "wsasocketw"),
+            SOCKET_ERROR,
+            "one WSASocket per WSADuplicateSocket"
+        );
+    }
+
     // --- namespace provider (NLA) ---
 
     /// Chromium's shape: a `WSAQUERYSET` whose only relevant member is
@@ -6745,5 +6849,87 @@ mod tests {
         write_args(&mut engine, [socket, 0, 0, 0]);
         assert_eq!(dispatch(&mut engine, &mut state, "closesocket"), 0);
         assert_eq!(next(&mut engine, &mut state, completion_port), (0, 0, 995));
+    }
+
+    /// mio's selector: a poll on `\Device\Afd` ends on the port when the socket
+    /// is ready, and `NtCancelIoFileEx` ends one early.
+    #[test]
+    fn a_readiness_poll_ends_on_its_completion_port() {
+        const DEVICE: u64 = 0x77;
+        const IO_STATUS: u64 = SCRATCH_ALT + 0x100;
+        const INFO: u64 = SCRATCH_ALT + 0x200;
+        const OUT: u64 = SCRATCH_ALT + 0x400;
+        const CONTEXT: u64 = 0x1234;
+        let mut engine = test_engine();
+        let mut state = test_state();
+        let socket = bind_udp_loopback(&mut engine, &mut state);
+        let mut port = |engine: &mut IcedCpu, state: &mut WinApiState, args| {
+            write_args(engine, args);
+            let mut ctx =
+                HandlerContext::new(engine, crate::test_support::test_environment(), state);
+            crate::kernel32::os_floor::handle_create_io_completion_port(&mut ctx)
+                .expect("port")
+                .return_value
+        };
+        let completion_port = port(&mut engine, &mut state, [u64::MAX, 0, 0, 0]);
+        let _same = port(&mut engine, &mut state, [DEVICE, completion_port, 5, 0]);
+        let poll = |engine: &mut IcedCpu, state: &mut WinApiState| {
+            write_u32(engine, INFO + 8, 1).expect("count");
+            write_u64(engine, INFO + 16, socket).expect("handle");
+            write_u32(engine, INFO + 24, 0x1).expect("AFD_POLL_RECEIVE");
+            let request = afd::Request {
+                device: DEVICE,
+                io_status: IO_STATUS,
+                context: CONTEXT,
+                input: INFO,
+                output: INFO,
+            };
+            afd::start_poll(engine, state, request, (32, 32)).expect("poll")
+        };
+        let rsp = engine.read_rsp().expect("rsp");
+        let next = |engine: &mut IcedCpu, state: &mut WinApiState| {
+            engine.write_rsp(rsp).expect("rsp");
+            write_args(engine, [completion_port, OUT, OUT + 8, OUT + 16]);
+            write_stack_args(engine, &[0]);
+            let mut ctx =
+                HandlerContext::new(engine, crate::test_support::test_environment(), state);
+            crate::kernel32::os_floor::handle_get_queued_completion_status(&mut ctx)
+                .expect("no wait was asked for");
+            (
+                state.process.last_error != 258,
+                read_u64(engine, OUT + 16).expect("context"),
+            )
+        };
+
+        assert_eq!(poll(&mut engine, &mut state), STATUS_PENDING);
+        assert!(!next(&mut engine, &mut state).0, "nothing has arrived");
+        let (guest_port, _) = bound_port(&mut engine, &mut state, socket);
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        sender
+            .send_to(b"x", ("127.0.0.1", guest_port))
+            .expect("send");
+        assert!(eventually(
+            || next(&mut engine, &mut state) == (true, CONTEXT)
+        ));
+        assert_eq!(read_u32(&mut engine, INFO + 24).expect("events"), 0x1);
+        assert_eq!(read_u64(&mut engine, IO_STATUS).expect("status"), 0);
+
+        // The datagram goes, so the next poll waits until it is cancelled.
+        state.ws2().pending_datagrams.clear();
+        assert_eq!(poll(&mut engine, &mut state), STATUS_PENDING);
+        engine.write_rsp(rsp).expect("rsp");
+        write_args(&mut engine, [DEVICE, IO_STATUS, OUT, 0]);
+        let mut ctx = HandlerContext::new(
+            &mut engine,
+            crate::test_support::test_environment(),
+            &mut state,
+        );
+        crate::ntdll::dispatch_ntdll(&mut ctx, "NtCancelIoFileEx").expect("cancel");
+        assert_eq!(engine.read_rax().expect("rax"), 0, "STATUS_SUCCESS");
+        assert_eq!(next(&mut engine, &mut state), (true, CONTEXT));
+        assert_eq!(
+            read_u64(&mut engine, IO_STATUS).expect("status"),
+            0xC000_0120
+        );
     }
 }

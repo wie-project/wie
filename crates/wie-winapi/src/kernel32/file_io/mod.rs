@@ -321,6 +321,7 @@ pub(crate) fn before_close(
 ) {
     if let Some(engine) = engine.as_deref_mut() {
         let _ = crate::guest_io_host::unregister_open_file(engine, state, handle).ok();
+        crate::httpapi::cancel(engine, state, handle, None);
     }
     if let Some(open_file) = find_open_file(state, handle) {
         let path = open_file.path.clone();

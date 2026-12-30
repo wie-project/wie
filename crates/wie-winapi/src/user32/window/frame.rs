@@ -268,6 +268,8 @@ pub(super) fn title_pressed(state: &mut WinApiState, window_handle: u64) {
 /// `DefWindowProc` does for a press on the caption and for `SC_MOVE` by mouse.
 pub(crate) fn begin_move(state: &mut WinApiState, window_handle: u64) {
     let root = root_of(state, window_handle);
+    // The host window hears nothing of a button that is down on a web page.
+    crate::webview2::host::move_window();
     state
         .present()
         .channel

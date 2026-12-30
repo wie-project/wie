@@ -593,6 +593,10 @@ const EDGE_WEBVIEW2_CLIENT_KEY: &str = r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Edg
 /// The client name Edge registers beside the runtime.
 const EDGE_WEBVIEW2_CLIENT_NAME: &str = "Microsoft Edge WebView2 Runtime";
 
+/// Where a loader that is linked into a program finds the runtime's folder.
+const EDGE_WEBVIEW2_STATE_KEY: &str =
+    r"HKLM\SOFTWARE\Microsoft\EdgeUpdate\ClientState\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+
 /// Seed the Edge WebView2 runtime client key, virtually.
 ///
 /// `pv` is the same string `crate::webview2` reports from
@@ -606,6 +610,12 @@ fn seed_virtual_edge_webview2(values: &mut HashMap<String, Vec<RegistryValue>>) 
     entry.push(reg_sz("pv", crate::webview2::EDGE_RUNTIME_VERSION));
     entry.push(reg_sz("name", EDGE_WEBVIEW2_CLIENT_NAME));
     entry.push(reg_dword("isWebView2Runtime", 1));
+    let folder = format!(
+        r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\{}",
+        crate::webview2::EDGE_RUNTIME_VERSION
+    );
+    let state = values.entry(EDGE_WEBVIEW2_STATE_KEY.to_owned());
+    state.or_default().push(reg_sz("EBWebView", &folder));
 }
 
 /// COM classes combase cannot find on its own, as

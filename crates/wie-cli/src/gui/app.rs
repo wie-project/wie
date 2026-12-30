@@ -702,6 +702,7 @@ impl WieApp {
                 if let Ok(mut slots) = self.window_slots.lock() {
                     slots.remove(&rt.hwnd.as_u64());
                 }
+                wie_runtime::host::set_native_window(rt.hwnd.as_u64(), None);
                 tracing::debug!(
                     target: "wiegui",
                     hwnd = rt.hwnd.as_u64(),
@@ -836,6 +837,11 @@ impl WieApp {
             if let Ok(mut slots) = self.window_slots.lock() {
                 slots.insert(hwnd, window.clone());
             }
+            #[cfg(target_os = "macos")]
+            wie_runtime::host::set_native_window(
+                hwnd,
+                native_dialog::ns_window_of(&window).map(|native| native.windowNumber()),
+            );
             // winit reports the device scale factor (physical px per logical
             // px); the input and resize paths divide winit's physical
             // coordinates by it.
@@ -1803,6 +1809,7 @@ pub fn run_gui_windowed(
         let proxy = proxy.clone();
         let control = Arc::new(GuiControl::new());
 
+        wie_runtime::host::enable_web_views();
         thread::Builder::new()
             .name("wie-guest-primary".into())
             .stack_size(GUEST_THREAD_STACK_BYTES)

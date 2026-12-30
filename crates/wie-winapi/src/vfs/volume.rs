@@ -455,7 +455,23 @@ pub fn seed_default_skeleton(bottle_root: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(&path)?;
     }
     super::guest_dlls::seed(&drive_c.join("Windows/System32"))?;
+    seed_web_view_runtime(&drive_c)?;
     seed_gm_dls(&drive_c)
+}
+
+/// Mark where the WebView2 runtime is. A program looks for the file and then
+/// loads it, which gives it [`crate::webview2`] by name.
+fn seed_web_view_runtime(drive_c: &Path) -> std::io::Result<()> {
+    let folder = drive_c
+        .join("Program Files (x86)/Microsoft/EdgeWebView/Application")
+        .join(crate::webview2::EDGE_RUNTIME_VERSION)
+        .join("EBWebView/x64");
+    let file = folder.join("EmbeddedBrowserWebView.dll");
+    if file.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(folder)?;
+    std::fs::write(file, [])
 }
 
 /// Guest location of the General MIDI DLS bank, as `dmsynth.dll` opens it.

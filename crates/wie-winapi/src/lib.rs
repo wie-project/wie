@@ -96,6 +96,7 @@ pub mod handles;
 // are the surface, this is their shared implementation.
 mod host_facts;
 mod http_client; // Host-fact prefetch (fonts / UI language / host names) for session init.
+mod httpapi;
 pub mod idle;
 mod image_file;
 pub mod image_layout;

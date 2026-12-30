@@ -264,6 +264,8 @@ const BUILTIN_FAKE_HANDLES: &[(&str, u64)] = &[
     ("vulkan-1.dll", 0x613B_0000),
     ("winevulkan.dll", 0x613B_0000),
     ("webview2loader.dll", 0x613D_0000),
+    ("embeddedbrowserwebview.dll", 0x6149_0000),
+    ("httpapi.dll", 0x614A_0000),
     ("directmanipulation.dll", 0x6147_0000),
     ("combase.dll", FAKE_COMBASE_MODULE),
 ];

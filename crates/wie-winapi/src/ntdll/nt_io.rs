@@ -2,7 +2,7 @@
 //! the one Rtl helper (`RtlVirtualUnwind2`) with no separate contract.
 //!
 //! `NtReadFile`/`NtWriteFile` forward to `ReadFile`/`WriteFile` and
-//! `NtCancelIoFileEx` to `CancelIo`; the query calls answer from WIE's own
+//! `NtCancelIoFileEx` aborts what `CancelIoEx` does; the query calls answer from WIE's own
 //! open-file record and handle tables. Nothing here reports a success it did
 //! not perform: an unsupported class or code gets the NTSTATUS a real file
 //! system would return, never `STATUS_SUCCESS` with zero bytes behind it.
@@ -11,14 +11,16 @@ use anyhow::{Context, Result};
 
 use super::{
     STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS,
-    STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS,
 };
 use crate::guest_memory::{
     read_u16 as read_guest_u16, read_u64 as read_guest_u64, write_u32 as write_guest_u32,
     write_u64 as write_guest_u64,
 };
+use crate::kernel32::os_floor::cancel_pending;
 use crate::kernel32::{find_open_file, find_open_file_mut, is_open_file_handle};
 use crate::win64_args::arg;
+use crate::ws2_32::afd::{IOCTL_AFD_POLL, Request, start_poll};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 /// `IO_STATUS_BLOCK`: `Status`/`Pointer` u64 @0, `Information` u64 @8.
@@ -548,8 +550,8 @@ pub(super) fn handle_nt_fs_control_file(
 /// ULONG IoControlCode, PVOID InputBuffer, ULONG InputBufferLength,
 /// PVOID OutputBuffer, ULONG OutputBufferLength)`.
 ///
-/// The `DeviceIoControl` sibling of [`handle_nt_fs_control_file`]: WIE models
-/// files and the console, not devices, so a valid file handle answers
+/// The one device is `\Device\Afd` with its readiness poll. Otherwise this is the
+/// `DeviceIoControl` sibling of [`handle_nt_fs_control_file`]: a valid file handle answers
 /// `STATUS_INVALID_DEVICE_REQUEST` — the status a real file system returns for
 /// a code it does not implement — and an unknown handle
 /// `STATUS_INVALID_HANDLE`. Both are honest "no such request", never a success
@@ -564,7 +566,20 @@ pub(super) fn handle_nt_device_io_control_file(
     let engine = &mut *ctx.engine;
     let handle = engine.read_rcx()?;
     let io_status_va = arg(engine, 4)?;
-    let _io_control_code = arg(engine, 5)? & u64::from(u32::MAX);
+    let control_code = arg(engine, 5)? & u64::from(u32::MAX);
+    if control_code == IOCTL_AFD_POLL && is_open_file_handle(ctx.state, handle) {
+        let request = Request {
+            device: handle,
+            io_status: io_status_va,
+            context: arg(engine, 3)?,
+            input: arg(engine, 6)?,
+            output: arg(engine, 8)?,
+        };
+        let mut length = |index| arg(engine, index).map(|value| value & u64::from(u32::MAX));
+        let lengths = (length(7)?, length(9)?);
+        let status = start_poll(engine, ctx.state, request, lengths)?;
+        return ctx.finish(status);
+    }
     let status = if is_open_file_handle(ctx.state, handle) {
         STATUS_INVALID_DEVICE_REQUEST
     } else {
@@ -1069,28 +1084,22 @@ pub(super) fn handle_nt_set_information_file(
 }
 
 /// Handles `NtCancelIoFileEx(HANDLE FileHandle, PIO_STATUS_BLOCK
-/// IoStatusBlockToCancel, PIO_STATUS_BLOCK IoStatusBlock)` — forwards to
-/// `CancelIo`.
-///
-/// WIE tracks one overlapped operation per handle, so a per-request
-/// cancellation has nothing more granular to name.
+/// IoStatusBlockToCancel, PIO_STATUS_BLOCK IoStatusBlock)`, what `CancelIoEx`
+/// is made of.
 pub(super) fn handle_nt_cancel_io_file_ex(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    let engine = &mut *ctx.engine;
-    let _request_va = engine.read_rdx()?;
-    let io_status_va = engine.read_r8()?;
-    let forwarded = crate::kernel32::handle_cancel_io(ctx)?;
-    let status = if forwarded.return_value != 0 {
-        STATUS_SUCCESS
-    } else {
-        STATUS_UNSUCCESSFUL
-    };
-    fill_io_status(&mut *ctx.engine, io_status_va, status)?;
-    Ok(WinApiHandlerResult {
-        return_address: forwarded.return_address,
-        return_value: status,
-    })
+    let handle = ctx.engine.read_rcx()?;
+    let request = ctx.engine.read_rdx()?;
+    let io_status_va = ctx.engine.read_r8()?;
+    cancel_pending(
+        ctx.engine,
+        ctx.state,
+        handle,
+        (request != 0).then_some(request),
+    );
+    fill_io_status(&mut *ctx.engine, io_status_va, STATUS_SUCCESS)?;
+    ctx.finish(STATUS_SUCCESS)
 }
 
 /// Handles `NtQueryInformationThread(HANDLE ThreadHandle, THREADINFOCLASS

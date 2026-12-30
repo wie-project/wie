@@ -14,34 +14,59 @@ publish = false
 workspace = true
 
 # `default-features = false` everywhere and an explicit feature list: the
-# umbrella defaults of these crates pull every class in their framework, and
-# this crate needs exactly one view, its configuration and one block type.
+# umbrella defaults of these crates pull every class in their framework.
 # `cargo tree --workspace -i cc` must stay empty, so no feature may reach a
 # crate that compiles C.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
+    "block2",
     "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSEnumerator",
     "NSError",
+    "NSJSONSerialization",
+    "NSKeyValueCoding",
+    "NSKeyValueObserving",
     "NSObject",
+    "NSOperation",
     "NSString",
     "NSURL",
     "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "NSValue",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
+    "NSApplication",
+    "NSEvent",
+    "NSMenu",
     "NSResponder",
     "NSView",
+    "NSWindow",
 ] }
 objc2-web-kit = { version = "0.3", default-features = false, features = [
     "std",
     "block2",
     "objc2-app-kit",
     "objc2-core-foundation",
+    "WKFrameInfo",
     "WKNavigation",
-    "WKPreferences",
+    "WKNavigationAction",
+    "WKNavigationDelegate",
+    "WKScriptMessage",
+    "WKScriptMessageHandler",
+    "WKUIDelegate",
+    "WKURLSchemeHandler",
+    "WKURLSchemeTask",
+    "WKUserContentController",
+    "WKUserScript",
     "WKWebView",
     "WKWebViewConfiguration",
+    "WKWindowFeatures",
 ] }
 block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }

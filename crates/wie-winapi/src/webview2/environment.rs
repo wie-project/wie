@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result};
 
 use super::host::compare_versions;
 use super::{
-    E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IFACE_ENVIRONMENT, S_OK,
+    E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, ENVIRONMENT_SLOTS, IFACE_ENVIRONMENT, S_OK,
     WinApiHandlerResult, alloc_object, arg, completion_reentry, deliver_completion, out_pointer,
     query_interface, this_pointer, wide_arg, write_out_wide_string,
 };
@@ -38,7 +38,7 @@ const SLOT_REMOVE_VERSION_AVAILABLE: u8 = 7;
 pub(super) fn dispatch(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandlerResult> {
     let this = this_pointer(ctx)?;
     match slot {
-        0 => query_interface(ctx, &super::IID_ENVIRONMENT),
+        0 => query_interface(ctx, super::IIDS_ENVIRONMENT),
         1 => {
             let refs = ctx.state.webview2().add_ref(this);
             ctx.finish(u64::from(refs))
@@ -56,11 +56,9 @@ pub(super) fn dispatch(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiH
             if handler == 0 {
                 return ctx.finish(E_INVALIDARG);
             }
-            super::controller::create(ctx, parent, handler)
+            super::controller::create(ctx, this, parent, handler)
         }
-        // A web-resource response needs a body object WIE does not model, and a
-        // guest that gets one it cannot fill would hand WebKit an empty frame.
-        SLOT_CREATE_WEB_RESOURCE_RESPONSE => ctx.finish(E_NOTIMPL),
+        SLOT_CREATE_WEB_RESOURCE_RESPONSE => super::args::create_response(ctx),
         SLOT_GET_BROWSER_VERSION_STRING => {
             let Ok(out) = out_pointer(ctx, 1)? else {
                 return ctx.finish(E_POINTER);
@@ -109,6 +107,19 @@ pub(super) fn create_with_options(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     create_environment(ctx, handler)
 }
 
+/// `CreateWebViewEnvironmentWithOptionsInternal(checkRunningInstance,
+/// runtimeType, userDataFolder, options, handler)` of the runtime's own DLL.
+pub(super) fn create_internal(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    if let Some(done) = completion_reentry(ctx)? {
+        return Ok(done);
+    }
+    let handler = arg(&mut *ctx.engine, 4).context("read the completion handler")?;
+    if handler == 0 {
+        return ctx.finish(E_INVALIDARG);
+    }
+    create_environment(ctx, handler)
+}
+
 /// `GetAvailableCoreWebView2BrowserVersionString(folder, LPWSTR* version)`.
 pub(super) fn browser_version(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let Ok(out) = out_pointer(ctx, 1)? else {
@@ -137,7 +148,7 @@ pub(super) fn compare_versions_export(ctx: &mut HandlerContext<'_>) -> Result<Wi
 
 /// Create the environment object and hand it to `handler`.
 fn create_environment(ctx: &mut HandlerContext<'_>, handler: u64) -> Result<WinApiHandlerResult> {
-    let Some(environment) = alloc_object(ctx, IFACE_ENVIRONMENT)? else {
+    let Some(environment) = alloc_object(ctx, IFACE_ENVIRONMENT, ENVIRONMENT_SLOTS)? else {
         return ctx.finish(E_OUTOFMEMORY);
     };
     deliver_completion(ctx, handler, environment)

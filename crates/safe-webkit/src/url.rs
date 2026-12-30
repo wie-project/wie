@@ -81,6 +81,36 @@ fn scheme_of(text: &str) -> Option<&str> {
     (!host_like).then_some(head)
 }
 
+/// Whether a WebView2 resource filter covers `url`: `*` stands for any text and
+/// `?` for any character.
+pub(crate) fn matches_filter(filter: &str, url: &str) -> bool {
+    let (filter, url) = (filter.as_bytes(), url.as_bytes());
+    let (mut at, mut from) = (0, 0);
+    // Where the last `*` was, and how much of `url` it stands for.
+    let mut star = None;
+    while let Some(byte) = url.get(at) {
+        match filter.get(from) {
+            Some(b'*') => {
+                star = Some((from, at));
+                from += 1;
+            }
+            Some(wanted) if *wanted == b'?' || wanted.eq_ignore_ascii_case(byte) => {
+                at += 1;
+                from += 1;
+            }
+            _ => {
+                let Some((back, taken)) = star else {
+                    return false;
+                };
+                star = Some((back, taken + 1));
+                at = taken + 1;
+                from = back + 1;
+            }
+        }
+    }
+    filter.iter().skip(from).all(|byte| *byte == b'*')
+}
+
 /// True when `rest` (what follows the colon) starts with a numeric port segment,
 /// which makes the whole text a host-and-port rather than a scheme.
 fn is_port_segment(rest: &str) -> bool {
@@ -91,6 +121,29 @@ fn is_port_segment(rest: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filter_covers_what_its_wildcards_stand_for() {
+        for (filter, url, covered) in [
+            (
+                "https://tauri.*",
+                "https://tauri.localhost/index.html",
+                true,
+            ),
+            (
+                "https://tauri.*",
+                "https://example.com/?https://tauri.",
+                false,
+            ),
+            ("*", "http://a/", true),
+            ("*.png", "https://a/b.png.c.png", true),
+            ("*.png", "https://a/b.png?x", false),
+            ("https://a/?.js", "https://a/x.js", true),
+            ("https://a/", "https://a/b", false),
+        ] {
+            assert_eq!(matches_filter(filter, url), covered, "{filter} {url}");
+        }
+    }
 
     #[test]
     fn absolute_urls_survive_unchanged() {

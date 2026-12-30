@@ -96,6 +96,7 @@ pub fn find_handler(library: &str, name: &str) -> Option<SoftHandler> {
         "opencl.dll" => crate::opencl::DISPATCH,
         "vulkan-1.dll" | "winevulkan.dll" => crate::vulkan::DISPATCH,
         "mapi32.dll" => crate::mapi32::DISPATCH,
+        "httpapi.dll" => crate::httpapi::DISPATCH,
         // The rest of its names are found by `dispatch_opengl32`.
         "opengl32.dll" => crate::gl::DISPATCH,
         _ => return None,
@@ -341,6 +342,11 @@ pub fn dispatch_winapi(
     // Every other `ole32` export stays with the guest module.
     if library.eq_ignore_ascii_case("ole32.dll")
         && let Some(r) = crate::ole32::dispatch_ole32(ctx, name)?
+    {
+        return Ok(r);
+    }
+    if library.eq_ignore_ascii_case("embeddedbrowserwebview.dll")
+        && let Some(r) = crate::webview2::dispatch_runtime(ctx, name)?
     {
         return Ok(r);
     }

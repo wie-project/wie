@@ -297,6 +297,7 @@ pub use crate::user32::sys_colorref;
 pub use crate::user32::wm::WinMsg;
 pub use crate::user32::{Dimension, MenuEntry, MenuRecord};
 pub use crate::user32::{HOST_GEOMETRY_WPARAM, WS_DISABLED, callback_follow_up};
+pub use crate::webview2::host::{enable_web_views, set_native_window};
 
 // ── §7 Platform services the runtime drives ────────────────────────────────
 //

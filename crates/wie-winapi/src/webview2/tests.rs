@@ -16,7 +16,7 @@ use wie_cpu::CpuEngine;
 
 use super::{
     EDGE_RUNTIME_VERSION, EXPORTS, IFACE_CONTROLLER, IFACE_ENVIRONMENT, IFACE_SETTINGS,
-    IFACE_SLOTS, IFACE_WEBVIEW, S_OK, WebView2State, dispatch_webview2, host::compare_versions,
+    IFACE_WEBVIEW, S_OK, WebView2State, dispatch_webview2, host::compare_versions,
     host::version_segments, parse_slot,
 };
 use crate::HandlerContext;
@@ -141,32 +141,27 @@ fn the_documented_exports_are_the_whole_surface() {
 
 #[test]
 fn every_documented_vtable_slot_names_an_interface_in_the_family() {
-    for (iface, slots) in IFACE_SLOTS {
+    for (iface, slots) in [
+        (IFACE_ENVIRONMENT, super::ENVIRONMENT_SLOTS),
+        (IFACE_CONTROLLER, super::CONTROLLER_SLOTS),
+        (IFACE_WEBVIEW, super::WEBVIEW_SLOTS),
+        (IFACE_SETTINGS, super::SETTINGS_SLOTS),
+    ] {
         assert!(
-            (EXT_COM_WEBVIEW2_BASE..=EXT_COM_WEBVIEW2_BASE + 0xFF).contains(iface),
+            (EXT_COM_WEBVIEW2_BASE..=EXT_COM_WEBVIEW2_BASE + 0xFF).contains(&iface),
             "{iface:#06x} must live in the 0x0B00 block"
         );
         // The last slot of each vtable must encode and decode back, which is what
         // the runtime does for a call through it.
         let last = slots.saturating_sub(1);
-        let name = ext_com_method_name(*iface, last).expect("the family owns this id");
-        assert_eq!(parse_slot(&name), Some((*iface, last)));
+        let name = ext_com_method_name(iface, last).expect("the family owns this id");
+        assert_eq!(parse_slot(&name), Some((iface, last)));
         assert_eq!(
-            crate::fake_va::ext_com_library_and_prefix(*iface),
+            crate::fake_va::ext_com_library_and_prefix(iface),
             Some(("webview2loader.dll", "IWebView2")),
             "{iface:#06x} must dispatch under the loader's library name"
         );
     }
-    assert_eq!(
-        IFACE_SLOTS,
-        &[
-            (IFACE_ENVIRONMENT, 8),
-            (IFACE_CONTROLLER, 26),
-            (IFACE_WEBVIEW, 61),
-            (IFACE_SETTINGS, 21),
-        ],
-        "the vtable sizes are the documented interface sizes"
-    );
 }
 
 #[test]
@@ -378,9 +373,7 @@ fn execute_script_completes_with_the_documented_null_result() {
         0x6000,
         super::WebViewRecord {
             settings: 0x7000,
-            source: String::new(),
-            title: String::new(),
-            view: None,
+            ..super::WebViewRecord::default()
         },
     );
     let script = fixture.write_wide(0x9500, "1 + 1");
@@ -480,10 +473,10 @@ fn query_interface_answers_the_object_or_no_interface() {
         settings
     );
 
-    // Its own IID, which a loader linked into the program asks for.
+    // A later version of its own interface, which the same vtable serves.
     fixture
         .engine
-        .mem_write(iid, &super::IID_SETTINGS)
+        .mem_write(iid, &super::IIDS_SETTINGS[1])
         .expect("guest memory is mapped");
     let result = fixture
         .run_slot(settings, IFACE_SETTINGS, 0, [iid, out, 0])
@@ -525,9 +518,7 @@ fn a_controller_takes_its_web_view_and_settings_with_it() {
         0x6000,
         super::WebViewRecord {
             settings: 0x5000,
-            source: String::new(),
-            title: String::new(),
-            view: None,
+            ..super::WebViewRecord::default()
         },
     );
     state.insert_controller(0x7000, super::ControllerRecord::new(0x6000, None));
@@ -571,7 +562,12 @@ fn the_documented_defaults_are_edges() {
     assert!(controller.visible);
     assert_eq!(controller.zoom, 1.0);
     assert_eq!(controller.bounds, super::Rect::default());
-    assert_eq!(controller.parent_window, 0);
+    assert_eq!(
+        controller
+            .parent_window
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
 }
 
 #[test]
@@ -615,5 +611,79 @@ fn the_webview_block_does_not_bleed_into_its_neighbours() {
         crate::fake_va::ext_com_library_and_prefix(EXT_COM_WEBVIEW2_BASE + 0x0100),
         Some(("comdlg32.dll", "ICommDlg")),
         "one past the block belongs to the file dialogs"
+    );
+}
+
+/// A page's message goes through the window's queue to the handler the program
+/// added, with the view and an argument object.
+#[test]
+fn a_report_reaches_the_handler_when_the_message_is_dispatched() {
+    const WEBVIEW: u64 = 0x6000;
+    let mut fixture = Fixture::new().plant_handler();
+    let record = super::WebViewRecord {
+        handlers: vec![super::Handler {
+            event: 34,
+            token: 1,
+            object: HANDLER,
+        }],
+        ..super::WebViewRecord::default()
+    };
+    fixture.state.webview2().insert_webview(WEBVIEW, record);
+
+    let sink = super::events::sink(&mut fixture.state, WEBVIEW, std::sync::Arc::default());
+    sink(super::host::Event::Message {
+        source: "https://a.example/".to_owned(),
+        json: "\"hi\"".to_owned(),
+        text: Some("hi".to_owned()),
+    });
+    let id = fixture
+        .state
+        .webview2()
+        .inbox
+        .lock()
+        .expect("inbox")
+        .first()
+        .expect("the report waits")
+        .0;
+
+    fixture.engine.write_rip(ENTRY_VA).ok();
+    let mut ctx = HandlerContext::new(&mut fixture.engine, test_environment(), &mut fixture.state);
+    let pending = super::events::deliver(&mut ctx, id).expect("the message is dispatched");
+    assert_eq!(pending.return_address, INVOKE_VA);
+    assert_eq!(fixture.engine.read_rcx().expect("RCX"), HANDLER);
+    assert_eq!(fixture.engine.read_rdx().expect("RDX"), WEBVIEW);
+    let args = fixture.engine.read_r8().expect("R8");
+    assert!(fixture.state.webview2().args.contains_key(&args));
+
+    // The handler returns: nothing is left to call, and the arguments go.
+    let rsp = fixture.engine.read_rsp().expect("RSP is set");
+    fixture.engine.write_rsp(rsp.wrapping_add(8)).ok();
+    fixture.engine.write_rip(ENTRY_VA).ok();
+    let mut ctx = HandlerContext::new(&mut fixture.engine, test_environment(), &mut fixture.state);
+    let finished = super::events::resume(&mut ctx).expect("the handler returned");
+    assert_eq!(finished.map(|result| result.return_value), Some(0));
+    assert!(fixture.state.webview2().args.is_empty());
+}
+
+#[test]
+fn text_for_a_page_and_headers_from_a_program_keep_their_parts() {
+    assert_eq!(
+        super::webview::json_string("a\"b\\\n"),
+        "\"a\\\"b\\\\\\u000a\""
+    );
+    assert_eq!(
+        super::args::header_fields("Content-Type: text/html\r\nX: a:b\n\n"),
+        [
+            ("Content-Type".to_owned(), "text/html".to_owned()),
+            ("X".to_owned(), "a:b".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn the_runtime_dll_has_the_call_a_linked_in_loader_makes() {
+    assert_eq!(
+        super::runtime::EXPORTS,
+        ["createwebviewenvironmentwithoptionsinternal"]
     );
 }

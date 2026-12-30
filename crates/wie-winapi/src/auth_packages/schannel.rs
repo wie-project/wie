@@ -175,7 +175,12 @@ fn config(manual: bool, any_name: bool) -> Result<Arc<ClientConfig>> {
     if let Some(config) = slot.get() {
         return Ok(Arc::clone(config));
     }
-    let provider = Arc::new(rustls_rustcrypto::provider());
+    let mut provider = rustls_rustcrypto::provider();
+    // Some servers refuse a hello with TLS 1.3 suites that does not offer 1.3.
+    provider
+        .cipher_suites
+        .retain(|suite| matches!(suite, rustls::SupportedCipherSuite::Tls12(_)));
+    let provider = Arc::new(provider);
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let inner = WebPkiServerVerifier::builder_with_provider(roots.into(), Arc::clone(&provider))

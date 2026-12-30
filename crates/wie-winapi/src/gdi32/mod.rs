@@ -2,7 +2,7 @@
 //! text). Re-exports the handler functions so `crate::gdi32::handle_*`
 //! resolves the same way it did when gdi32 was a single flat module.
 
-mod blit;
+pub(crate) mod blit;
 pub(crate) mod blit_stages;
 pub(crate) mod canvas;
 mod compat;

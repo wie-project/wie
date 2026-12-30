@@ -203,7 +203,9 @@ pub fn is_winapi_library(library: &str) -> bool {
             | "localspl.dll"
             | "wpcap.dll"
             | "mapi32.dll"
+            | "httpapi.dll"
             | "webview2loader.dll"
+            | "embeddedbrowserwebview.dll"
             | "dcomp.dll"
             | "opencl.dll"
             | "dxgi.dll"
@@ -516,7 +518,9 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         "graphicscapture.dll" => crate::graphicscapture::EXPORTS.contains(&n),
         "localspl.dll" => crate::localspl::EXPORTS.contains(&n),
         "mapi32.dll" => crate::mapi32::EXPORTS.contains(&n),
+        "httpapi.dll" => crate::httpapi::EXPORTS.contains(&n),
         "webview2loader.dll" => crate::webview2::EXPORTS.contains(&n),
+        "embeddedbrowserwebview.dll" => crate::webview2::runtime::EXPORTS.contains(&n),
         "wpcap.dll" => crate::wpcap::EXPORTS.contains(&n),
         "dcomp.dll" => crate::dcomp::EXPORTS.contains(&n),
         "opencl.dll" => crate::opencl::EXPORTS.contains(&n),
@@ -643,7 +647,12 @@ pub(crate) const SOFT_EXPORTS: &[(&str, &[&str])] = &[
     ("graphicscapture.dll", crate::graphicscapture::EXPORTS),
     ("localspl.dll", crate::localspl::EXPORTS),
     ("mapi32.dll", crate::mapi32::EXPORTS),
+    ("httpapi.dll", crate::httpapi::EXPORTS),
     ("webview2loader.dll", crate::webview2::EXPORTS),
+    (
+        "embeddedbrowserwebview.dll",
+        crate::webview2::runtime::EXPORTS,
+    ),
     ("wpcap.dll", crate::wpcap::EXPORTS),
     ("dcomp.dll", crate::dcomp::EXPORTS),
     ("opencl.dll", crate::opencl::EXPORTS),
