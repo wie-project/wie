@@ -752,9 +752,48 @@ impl super::RuntimeSession {
             .mem_map(
                 wie_cpu::guest_layout::KUSER_SHARED_DATA_BASE,
                 wie_cpu::guest_layout::KUSER_SHARED_DATA_SIZE,
-                wie_cpu::RwxPerms::READ,
+                wie_cpu::RwxPerms::READ_WRITE,
             )
             .context("failed to map KUSER_SHARED_DATA")?;
+        // Seed non-zero clock and OS version fields so Go and CRT runtimes that
+        // read `KUSER_SHARED_DATA` directly (e.g. `InterruptTime` at +0x008 for
+        // Go's `nanotime`, `SystemTime` at +0x014 for `walltime`) do not see 0.
+        {
+            const WINDOWS_EPOCH_OFFSET_100NS: u64 = 116_444_736_000_000_000;
+            let now_100ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_nanos() / 100).unwrap_or(0))
+                .saturating_add(WINDOWS_EPOCH_OFFSET_100NS);
+            let interrupt_100ns: u64 = 10_000_000; // 1s since boot (non-zero)
+            let mut kusd = vec![0_u8; wie_cpu::guest_layout::KUSER_SHARED_DATA_SIZE];
+            let write_ksystem_time = |buf: &mut [u8], off: usize, val: u64| {
+                let lo = (val & 0xFFFF_FFFF) as u32;
+                let hi = (val >> 32) as u32;
+                if let Some(s) = buf.get_mut(off..off + 12) {
+                    s[0..4].copy_from_slice(&lo.to_le_bytes());
+                    s[4..8].copy_from_slice(&hi.to_le_bytes());
+                    s[8..12].copy_from_slice(&hi.to_le_bytes());
+                }
+            };
+            if let Some(s) = kusd.get_mut(0x004..0x008) {
+                s.copy_from_slice(&0x0FA0_0000_u32.to_le_bytes()); // TickCountMultiplier
+            }
+            write_ksystem_time(&mut kusd, 0x008, interrupt_100ns); // InterruptTime
+            write_ksystem_time(&mut kusd, 0x014, now_100ns); // SystemTime
+            if let Some(s) = kusd.get_mut(0x260..0x264) {
+                s.copy_from_slice(&19045_u32.to_le_bytes()); // NtBuildNumber
+            }
+            if let Some(s) = kusd.get_mut(0x264..0x268) {
+                s.copy_from_slice(&1_u32.to_le_bytes()); // NtProductWinNt
+            }
+            if let Some(s) = kusd.get_mut(0x26C..0x270) {
+                s.copy_from_slice(&10_u32.to_le_bytes()); // NtMajorVersion
+            }
+            write_ksystem_time(&mut kusd, 0x320, 1000); // TickCount
+            engine
+                .mem_write(wie_cpu::guest_layout::KUSER_SHARED_DATA_BASE, &kusd)
+                .context("failed to seed KUSER_SHARED_DATA")?;
+        }
         engine.register_region(wie_cpu::GuestRegion::new(
             "kuser_shared_data",
             wie_cpu::RegionKind::Other,

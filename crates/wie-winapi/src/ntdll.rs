@@ -627,6 +627,28 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "rtlismultisessionsku" | "dbgprompt" | "alpcgetmessageattribute" => |ctx| ctx.finish(0),
 
+        "ntcreatewaitcompletionpacket" => |ctx| {
+            static NEXT_PACKET: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0x0000_0000_6A00_0001);
+            let handle_out = ctx.engine.read_rcx()?;
+            if handle_out == 0 {
+                return ctx.finish(0xC000_000D); // STATUS_INVALID_PARAMETER
+            }
+            let handle = NEXT_PACKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::guest_memory::write_u64(ctx.engine, handle_out, handle)?;
+            ctx.finish(STATUS_SUCCESS)
+        },
+
+        "ntassociatewaitcompletionpacket" => |ctx| {
+            let already_signaled_out = crate::win64_args::arg(ctx.engine, 7)?;
+            if already_signaled_out != 0 {
+                crate::guest_memory::write_u8(ctx.engine, already_signaled_out, 0)?;
+            }
+            ctx.finish(STATUS_SUCCESS)
+        },
+
+        "ntcancelwaitcompletionpacket" => |ctx| ctx.finish(STATUS_SUCCESS),
+
         "alpcinitializemessageattribute"
         | "ntallocatereserveobject"
         | "ntalpcacceptconnectport"
@@ -636,10 +658,7 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         | "ntalpcimpersonateclientofport"
         | "ntalpcqueryinformation"
         | "ntalpcsendwaitreceiveport"
-        | "ntassociatewaitcompletionpacket"
-        | "ntcancelwaitcompletionpacket"
         | "ntcreateiocompletion"
-        | "ntcreatewaitcompletionpacket"
         | "ntquerywnfstatedata"
         | "ntremoveiocompletionex"
         | "ntsetiocompletionex"
