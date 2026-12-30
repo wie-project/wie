@@ -1,14 +1,82 @@
-//! The seam between the `ICoreWebView2*` object graph and the host engine.
+//! Which macOS window each web view is in, and the version comparison.
 //!
-//! Every function here has two implementations with one signature: on macOS the
-//! call reaches `safe-webkit` and a real `WKWebView`; everywhere else — and on
-//! macOS when the creation call is not on the main thread — it is a no-op that
-//! reports what it can. That is why the COM layer never mentions `safe-webkit`:
-//! the objects keep their own state and this module mirrors it into a renderer
-//! when there is one, so a platform without WebKit still answers every getter
-//! correctly.
+//! A program makes its web view on its own thread, often before its window is on
+//! screen. The host window tells its number when it appears, and every view that
+//! waits for it moves in.
 
-use super::Rect;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+pub(crate) use safe_webkit::{Bounds, Event, EventSink, Response, WebViewHandle, move_window};
+
+static HOST: Mutex<Host> = Mutex::new(Host {
+    on: false,
+    windows: Vec::new(),
+    views: Vec::new(),
+});
+
+struct Host {
+    /// Something runs the main thread's queue, which every view needs.
+    on: bool,
+    /// Top-level window and number of its `NSWindow`.
+    windows: Vec<(u64, isize)>,
+    /// Each view and the top-level window it belongs to.
+    views: Vec<(WebViewHandle, u64)>,
+}
+
+impl Host {
+    fn number_of(&self, hwnd: u64) -> Option<isize> {
+        let known = self.windows.iter().find(|(known, _)| *known == hwnd);
+        known.map(|(_, number)| *number)
+    }
+}
+
+fn host() -> MutexGuard<'static, Host> {
+    HOST.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Let programs have web views. The caller runs the main thread's event loop.
+pub fn enable_web_views() {
+    host().on = true;
+}
+
+/// The top-level window `hwnd` has the `NSWindow` with this number now, or none.
+pub fn set_native_window(hwnd: u64, number: Option<isize>) {
+    let mut host = host();
+    host.windows.retain(|(known, _)| *known != hwnd);
+    host.windows.extend(number.map(|number| (hwnd, number)));
+    for (view, _) in host.views.iter().filter(|(_, of)| *of == hwnd) {
+        view.set_window(number);
+    }
+}
+
+/// A web view that reports to `events`, if this process shows any.
+pub(super) fn create_view(events: EventSink) -> Option<WebViewHandle> {
+    let mut host = host();
+    host.on.then(|| {
+        let view = WebViewHandle::create(events);
+        host.views.push((view, 0));
+        view
+    })
+}
+
+/// Put `view` into the top-level window `hwnd`.
+pub(super) fn show_in(view: WebViewHandle, hwnd: u64) {
+    let mut host = host();
+    let number = host.number_of(hwnd);
+    if let Some((_, of)) = host.views.iter_mut().find(|(known, _)| *known == view)
+        && *of != hwnd
+    {
+        *of = hwnd;
+        view.set_window(number);
+    }
+}
+
+pub(super) fn release_view(view: Option<WebViewHandle>) {
+    if let Some(view) = view {
+        host().views.retain(|(known, _)| *known != view);
+        view.close();
+    }
+}
 
 /// The version of the runtime this host reports, as three comparable segments.
 ///
@@ -44,171 +112,3 @@ pub(crate) fn compare_versions(left: &str, right: &str) -> i32 {
     }
     0
 }
-
-#[cfg(target_os = "macos")]
-mod imp {
-    //! The macOS seam: a real `WKWebView` behind every controller.
-    //!
-    //! `safe-webkit` answers these on the main thread only. Creating one off the
-    //! main thread — which is where a guest thread runs — returns
-    //! `WebViewError::MainThread`, and the controller then works without a
-    //! renderer instead of failing: a guest that never sees a window on screen
-    //! has nothing to notice.
-
-    use super::Rect;
-    use safe_webkit::{Bounds, WebViewConfig, WebViewHandle};
-
-    fn bounds(rect: Rect) -> Bounds {
-        Bounds::new(
-            f64::from(rect.left),
-            f64::from(rect.top),
-            f64::from(rect.width()),
-            f64::from(rect.height()),
-        )
-    }
-
-    /// Add `error` to the trace when a host call refused to run.
-    fn note(operation: &str, result: Result<(), safe_webkit::WebViewError>) {
-        if let Err(error) = result {
-            tracing::debug!(%error, operation, "webview2: the host web view did nothing");
-        }
-    }
-
-    /// Create a host web view for a new controller, if this thread can have one.
-    pub(crate) fn create_view(rect: Rect) -> Option<u32> {
-        match WebViewHandle::create(&WebViewConfig::default(), bounds(rect)) {
-            Ok(view) => Some(view.id()),
-            Err(error) => {
-                tracing::debug!(%error, "webview2: no host web view for this controller");
-                None
-            }
-        }
-    }
-
-    /// Drop a host web view the controller owned.
-    pub(crate) fn release_view(view: Option<u32>) {
-        if let Some(view) = view {
-            WebViewHandle::from_id(view).close();
-        }
-    }
-
-    /// Load `url` in the host view.
-    pub(crate) fn navigate(view: Option<u32>, url: &str) {
-        if let Some(view) = view {
-            note("navigate", WebViewHandle::from_id(view).navigate(url));
-        }
-    }
-
-    /// Load `html` as the document.
-    pub(crate) fn navigate_html(view: Option<u32>, html: &str) {
-        if let Some(view) = view {
-            note(
-                "navigate_html",
-                WebViewHandle::from_id(view).navigate_html(html, None),
-            );
-        }
-    }
-
-    /// Move and resize the host view.
-    pub(crate) fn set_bounds(view: Option<u32>, rect: Rect) {
-        if let Some(view) = view {
-            note(
-                "set_bounds",
-                WebViewHandle::from_id(view).set_bounds(bounds(rect)),
-            );
-        }
-    }
-
-    /// Show or hide the host view.
-    pub(crate) fn set_visible(view: Option<u32>, visible: bool) {
-        if let Some(view) = view {
-            note(
-                "set_visible",
-                WebViewHandle::from_id(view).set_visible(visible),
-            );
-        }
-    }
-
-    /// One step back in the host view's history.
-    pub(crate) fn go_back(view: Option<u32>) {
-        if let Some(view) = view {
-            note("go_back", WebViewHandle::from_id(view).go_back());
-        }
-    }
-
-    /// One step forward in the host view's history.
-    pub(crate) fn go_forward(view: Option<u32>) {
-        if let Some(view) = view {
-            note("go_forward", WebViewHandle::from_id(view).go_forward());
-        }
-    }
-
-    /// Reload the host view's document.
-    pub(crate) fn reload(view: Option<u32>) {
-        if let Some(view) = view {
-            note("reload", WebViewHandle::from_id(view).reload());
-        }
-    }
-
-    /// Stop the host view's load.
-    pub(crate) fn stop_loading(view: Option<u32>) {
-        if let Some(view) = view {
-            note("stop_loading", WebViewHandle::from_id(view).stop_loading());
-        }
-    }
-
-    /// The host view's own answer, when there is one.
-    pub(crate) fn can_go_back(view: Option<u32>) -> Option<bool> {
-        let view = view?;
-        WebViewHandle::from_id(view).can_go_back().ok()
-    }
-
-    /// The host view's own answer, when there is one.
-    pub(crate) fn can_go_forward(view: Option<u32>) -> Option<bool> {
-        let view = view?;
-        WebViewHandle::from_id(view).can_go_forward().ok()
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod imp {
-    //! Everywhere else: no renderer, so every verb is a no-op and every query
-    //! answers `None` — which is the COM layer's signal to use its own state.
-
-    use super::Rect;
-
-    pub(crate) fn create_view(_rect: Rect) -> Option<u32> {
-        None
-    }
-
-    pub(crate) fn release_view(_view: Option<u32>) {}
-
-    pub(crate) fn navigate(_view: Option<u32>, _url: &str) {}
-
-    pub(crate) fn navigate_html(_view: Option<u32>, _html: &str) {}
-
-    pub(crate) fn set_bounds(_view: Option<u32>, _rect: Rect) {}
-
-    pub(crate) fn set_visible(_view: Option<u32>, _visible: bool) {}
-
-    pub(crate) fn go_back(_view: Option<u32>) {}
-
-    pub(crate) fn go_forward(_view: Option<u32>) {}
-
-    pub(crate) fn reload(_view: Option<u32>) {}
-
-    pub(crate) fn stop_loading(_view: Option<u32>) {}
-
-    pub(crate) fn can_go_back(_view: Option<u32>) -> Option<bool> {
-        None
-    }
-
-    pub(crate) fn can_go_forward(_view: Option<u32>) -> Option<bool> {
-        None
-    }
-}
-
-pub(crate) use imp::{
-    can_go_back, can_go_forward, create_view, go_back, go_forward, navigate, navigate_html,
-    release_view, reload, set_bounds, set_visible, stop_loading,
-};

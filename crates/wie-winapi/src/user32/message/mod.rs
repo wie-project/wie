@@ -887,6 +887,9 @@ pub fn handle_def_mdi_child_proc_w(ctx: &mut HandlerContext<'_>) -> Result<WinAp
 }
 /// Handles `USER32.dll!DispatchMessageA`.
 pub fn handle_dispatch_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    if let Some(result) = crate::webview2::events::resume(ctx)? {
+        return Ok(result);
+    }
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;
     let message_address = read_arg(engine, ArgReg::Rcx, "DispatchMessageA")?;
@@ -903,6 +906,10 @@ pub fn handle_dispatch_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
             Ok((msg.hwnd, msg.message, msg.wparam, msg.lparam))
         })
         .context("failed to read MSG for DispatchMessageA")?;
+
+    if message == crate::webview2::events::MESSAGE {
+        return crate::webview2::events::deliver(ctx, word_parameter);
+    }
 
     // WM_ERASEBKGND is handled host-side (DefWindowProc semantics) — the
     // class-brush fill happens here and DispatchMessage returns TRUE, exactly
