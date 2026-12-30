@@ -49,6 +49,9 @@ struct Child {
 pub(super) struct GuestApps {
     /// The process `wie run` started. It keeps the reason the run ended.
     pub(super) root: WieApp,
+    /// Host directory of the root executable (for syncing URL schemes to its `.app` bundle).
+    #[cfg(target_os = "macos")]
+    root_dir: Option<PathBuf>,
     children: BTreeMap<u32, Child>,
     /// The child the user works in, `None` for the root.
     front: Option<u32>,
@@ -93,11 +96,14 @@ fn has_window(handle: &GuestHandle) -> bool {
 impl GuestApps {
     pub(super) fn new(
         root: WieApp,
+        #[cfg(target_os = "macos")] root_dir: Option<PathBuf>,
         front_handle: FrontHandle,
         proxy: EventLoopProxy<WieEvent>,
     ) -> Self {
         Self {
             root,
+            #[cfg(target_os = "macos")]
+            root_dir,
             children: BTreeMap::new(),
             front: None,
             front_handle,
@@ -173,7 +179,8 @@ impl GuestApps {
                 {
                     let name = child.app.as_ref().map(|app| app.identity.name.as_str());
                     let name = name.unwrap_or(&self.root.identity.name);
-                    self.desktop.serve(pid, &child.handle, name);
+                    self.desktop
+                        .serve(pid, &child.handle, name, child.path.parent());
                 }
                 let first = child.app.is_none();
                 if first && child.handle.visible_top_levels().is_empty() {
@@ -381,7 +388,12 @@ impl ApplicationHandler<WieEvent> for GuestApps {
             event => {
                 #[cfg(target_os = "macos")]
                 if let Some(handle) = &self.root.handle {
-                    self.desktop.serve(ROOT, handle, &self.root.identity.name);
+                    self.desktop.serve(
+                        ROOT,
+                        handle,
+                        &self.root.identity.name,
+                        self.root_dir.as_deref(),
+                    );
                 }
                 self.root.user_event(event_loop, event);
             }

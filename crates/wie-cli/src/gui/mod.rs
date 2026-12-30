@@ -63,3 +63,5 @@ pub mod present;
 #[cfg(target_os = "macos")]
 pub mod present_layer;
 pub mod print;
+#[cfg(target_os = "macos")]
+pub(crate) mod url_handler;

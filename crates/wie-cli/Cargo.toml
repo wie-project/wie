@@ -137,8 +137,11 @@ objc2 = { version = "0.6", default-features = false, features = ["std", "alloc"]
 # the CALayer frame type the presenter builds.
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFCGTypes", "CFBundle", "CFDictionary"] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
+    "NSAppleEventDescriptor",
+    "NSAppleEventManager",
     "NSArray",
     "NSData",
+    "NSDate",
     "NSDictionary",
     "NSDistributedNotificationCenter",
     "NSGeometry",
@@ -146,6 +149,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSObject",
     "NSOperation",
     "NSRange",
+    "NSRunLoop",
     "NSString",
     "NSURL",
     "NSUserDefaults",

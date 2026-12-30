@@ -40,7 +40,7 @@ Run a Windows binary. Wine runtime DLLs download automatically on first use, and
 
 ```bash
 # Install an app folder (or .exe) into the default bottle and run it.
-# A windowed app also gets a Mac application in ~/Applications.
+# A windowed app also gets a Mac application in ~/Applications/WIE.
 wie install path/to/app_folder
 wie run app_folder
 

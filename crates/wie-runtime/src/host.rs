@@ -51,14 +51,15 @@
 // pass-through: the CLI named it as `wie_winapi::…`, it now names it as
 // `wie_runtime::host::…`.
 pub use wie_winapi::port::{
-    ClipItem, ClipKind, Composition, DesktopRequest, Dimension, DisplayMetrics, FileDialogFilter,
-    FileDialogPick, FileDialogRequest, FrameStyle, HOST_GEOMETRY_WPARAM, HostClipboard, HostShow,
-    Hwnd, IRect, Icon, ImageFile, MAX_OTHERS, MessageQueueIdlePolicy, Monitor, Progress,
-    RawInputPost, RawMouseButton, RawMouseReport, SurfaceFrame, TaskDialogPick, TaskDialogRequest,
-    TrayIcon, VolumeConfig, WakeCallback, WinMsg, WindowLook, bottle_root_from_env, decode_png,
-    drive_d_from_env, enable_web_views, guest_path_to_host, host_path_to_guest, host_scale,
-    is_legacy_keyboard_input_excluded, is_legacy_mouse_input_excluded, is_winapi_implemented,
-    owner_across_processes, post_raw_keyboard_event, post_raw_mouse_event, rect_of, resized,
+    ClipItem, ClipKind, Composition, DELIVER_URL_MESSAGE, DesktopRequest, Dimension,
+    DisplayMetrics, FileDialogFilter, FileDialogPick, FileDialogRequest, FrameStyle,
+    HOST_GEOMETRY_WPARAM, HostClipboard, HostShow, Hwnd, IRect, Icon, ImageFile, MAX_OTHERS,
+    MessageQueueIdlePolicy, Monitor, Progress, RawInputPost, RawMouseButton, RawMouseReport,
+    SurfaceFrame, TaskDialogPick, TaskDialogRequest, TrayIcon, VolumeConfig, WakeCallback, WinMsg,
+    WindowLook, bottle_root_from_env, decode_png, drive_d_from_env, enable_web_views,
+    guest_path_to_host, host_path_to_guest, host_scale, is_legacy_keyboard_input_excluded,
+    is_legacy_mouse_input_excluded, is_winapi_implemented, owner_across_processes,
+    post_raw_keyboard_event, post_raw_mouse_event, queue_open_url, rect_of, resized,
     seed_default_skeleton, set_host_clipboard, set_host_dark, set_native_window,
 };
 

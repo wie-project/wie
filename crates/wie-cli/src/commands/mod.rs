@@ -6,7 +6,9 @@ mod dlls;
 mod inno;
 mod inspect;
 #[cfg(target_os = "macos")]
-mod launcher;
+pub(crate) mod launcher;
+#[cfg(target_os = "macos")]
+pub use launcher::bundle_program_dir;
 mod msi;
 mod nsis;
 mod nsis_bzip2;

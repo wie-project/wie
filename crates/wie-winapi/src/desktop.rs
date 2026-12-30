@@ -38,6 +38,11 @@ pub enum DesktopRequest {
         id: u32,
     },
     Progress(Progress),
+    /// The guest registered a custom URL protocol (e.g. `x-github-desktop-auth`)
+    /// under `HKCU\Software\Classes\<scheme>`.
+    RegisterUrlScheme {
+        scheme: String,
+    },
 }
 
 /// The bar on the taskbar button.
@@ -74,11 +79,49 @@ pub struct DesktopState {
     done: f64,
     /// The live `ITaskbarList` objects and their class factories.
     objects: HashMap<u64, ComRefCounter>,
+    /// Process-wide AppUserModelID set via `SetCurrentProcessExplicitAppUserModelID`.
+    pub(crate) app_user_model_id: Option<String>,
 }
 
 fn request(state: &mut WinApiState, request: DesktopRequest) {
     state.present().channel.push_desktop_request(request);
     state.wake_presenter();
+}
+
+/// Internal message posted to the primary thread when the macOS host receives
+/// a custom URL callback (`kAEGetURL`) for this app.
+pub const DELIVER_URL_MESSAGE: u32 = 0x7FFE;
+
+static PENDING_URLS: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<String>>> =
+    std::sync::OnceLock::new();
+
+/// Queue a custom-scheme URL received from macOS so `DispatchMessage` delivers
+/// it to the guest's `ProcessSingleton` window via `WM_COPYDATA`.
+pub fn queue_open_url(url: String) {
+    let queue = PENDING_URLS.get_or_init(Default::default);
+    if let Ok(mut guard) = queue.lock() {
+        guard.push_back(url);
+    }
+}
+
+/// Pop the next queued custom-scheme URL for delivery on the guest thread.
+pub(crate) fn take_open_url() -> Option<String> {
+    PENDING_URLS
+        .get()?
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.pop_front())
+}
+
+/// Ask the host to register `scheme` (e.g. `x-github-desktop-auth`) on the
+/// macOS application bundle for this guest.
+pub(crate) fn notify_url_scheme(state: &mut WinApiState, scheme: String) {
+    request(state, DesktopRequest::RegisterUrlScheme { scheme });
+}
+
+/// Forward a WinRT toast notification to the host desktop notification center.
+pub(crate) fn notify_toast(state: &mut WinApiState, title: String, text: String) {
+    request(state, DesktopRequest::Notification { title, text });
 }
 
 /// The two layouts of `NOTIFYICONDATA`: where the fields after the tip are.

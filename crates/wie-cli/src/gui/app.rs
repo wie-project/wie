@@ -1714,6 +1714,16 @@ pub fn run_gui_windowed(
     // by default; `--app-dir` names a complete folder instead. The resolved
     // roots reach the session through `SessionOptions` (typed, `Send`), not
     // through `WIE_ROOT` / `WIE_DRIVE_D`: the session is constructed on the
+    #[cfg(target_os = "macos")]
+    let url_bridge = if input_script.is_none() {
+        match crate::gui::url_handler::try_relay_or_bind(bottle_root, path, guest_args) {
+            crate::gui::url_handler::BridgeStart::Relayed => return Ok(()),
+            crate::gui::url_handler::BridgeStart::Primary(bridge) => Some(bridge),
+            crate::gui::url_handler::BridgeStart::Disabled => None,
+        }
+    } else {
+        None
+    };
     // spawned guest thread, and mutating the process environment there would
     // be a data race with every other reader of it.
     let prepared = crate::commands::prepare_run(
@@ -1913,9 +1923,23 @@ pub fn run_gui_windowed(
 
     // Windows are created lazily when frames arrive (in user_event):
     // reconciliation creates a winit window per guest top-level.
+    #[cfg(target_os = "macos")]
+    let _url_bridge = match url_bridge {
+        Some(bridge) => Some(bridge.attach(handle.clone())),
+        None => {
+            crate::gui::url_handler::attach_direct(handle.clone());
+            None
+        }
+    };
     let mut root = WieApp::new(handle, window_slots, identity, desktop, scripted);
     root.capture = capture;
-    let mut app = GuestApps::new(root, front, proxy);
+    let mut app = GuestApps::new(
+        root,
+        #[cfg(target_os = "macos")]
+        path.parent().map(std::path::Path::to_path_buf),
+        front,
+        proxy,
+    );
 
     event_loop
         .run_app(&mut app)

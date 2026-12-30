@@ -251,7 +251,13 @@ pub(super) struct Desktop {
 impl Desktop {
     /// Do what the process `pid` asked for. `name` heads a notification that has
     /// no title of its own.
-    pub(super) fn serve(&mut self, pid: u32, handle: &GuestHandle, name: &str) {
+    pub(super) fn serve(
+        &mut self,
+        pid: u32,
+        handle: &GuestHandle,
+        name: &str,
+        program_dir: Option<&std::path::Path>,
+    ) {
         let Some(marker) = MainThreadMarker::new() else {
             return;
         };
@@ -284,6 +290,31 @@ impl Desktop {
                 DesktopRequest::Progress(progress) => {
                     self.progress = (progress != Progress::None).then_some(pid);
                     show_progress(progress, marker);
+                }
+                DesktopRequest::RegisterUrlScheme { scheme } => {
+                    if let (Some(applications), Some(dir)) =
+                        (crate::commands::launcher::applications_dir(), program_dir)
+                    {
+                        match crate::commands::launcher::register_url_scheme(
+                            &applications,
+                            dir,
+                            &scheme,
+                        ) {
+                            Ok(true) => tracing::info!(
+                                target: "wiegui",
+                                %scheme,
+                                dir = %dir.display(),
+                                "registered URL scheme on macOS application bundle"
+                            ),
+                            Ok(false) => {}
+                            Err(error) => tracing::warn!(
+                                target: "wiegui",
+                                %scheme,
+                                %error,
+                                "failed to register URL scheme on macOS application bundle"
+                            ),
+                        }
+                    }
                 }
             }
         }

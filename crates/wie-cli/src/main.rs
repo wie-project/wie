@@ -58,7 +58,34 @@ fn main() -> Result<()> {
         drop(std::io::stdout().write_all(version.as_bytes()));
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    if let Some(bundle_argv) = bundle_launch_argv(&argv) {
+        return run_command(Cli::parse_from(bundle_argv).command);
+    }
     run_command(Cli::parse_from(argv).command)
+}
+
+/// When macOS LaunchServices launches a WIE `.app` bundle (`Contents/MacOS/wie`),
+/// translate the bare invocation (with optional `-psn_*` argument) into
+/// `wie run --gui -- <folder>`.
+#[cfg(target_os = "macos")]
+fn bundle_launch_argv(argv: &[std::ffi::OsString]) -> Option<Vec<std::ffi::OsString>> {
+    let exe = argv.first()?;
+    let has_cli_args = argv
+        .iter()
+        .skip(1)
+        .any(|arg| !arg.to_string_lossy().starts_with("-psn_"));
+    if has_cli_args {
+        return None;
+    }
+    let program_dir = wie_cli::commands::bundle_program_dir(std::path::Path::new(exe))?;
+    let folder = program_dir.file_name()?;
+    Some(vec![
+        exe.clone(),
+        std::ffi::OsString::from("run"),
+        std::ffi::OsString::from("--gui"),
+        folder.to_os_string(),
+    ])
 }
 
 #[cfg(test)]

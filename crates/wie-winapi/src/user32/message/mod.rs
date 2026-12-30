@@ -910,6 +910,9 @@ pub fn handle_dispatch_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
     if message == crate::webview2::events::MESSAGE {
         return crate::webview2::events::deliver(ctx, word_parameter);
     }
+    if message == crate::desktop::DELIVER_URL_MESSAGE {
+        return deliver_open_url(ctx);
+    }
 
     // WM_ERASEBKGND is handled host-side (DefWindowProc semantics) — the
     // class-brush fill happens here and DispatchMessage returns TRUE, exactly
@@ -1038,6 +1041,116 @@ pub fn handle_dispatch_message_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
         outer_return: OuterReturn::Passthrough,
     };
     let request = super::window::hit_test_press(state, request).unwrap_or(request);
+    Err(WinApiControlSignal::GuestCallbackRequested { request }.into())
+}
+
+/// Deliver a macOS `kAEGetURL` callback to a running Chromium/Electron guest's
+/// `ProcessSingleton` window (`Chrome_WidgetWin_0` whose title is the user data
+/// directory) via `WM_COPYDATA`, matching `process_singleton_win.cc`'s
+/// `START\0<cwd>\0"<exe>" "<url>"\0` wire format.
+fn deliver_open_url(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const WM_COPYDATA: u32 = 0x004A;
+    let Some(url) = crate::desktop::take_open_url() else {
+        return ctx.finish(0);
+    };
+    let target = {
+        let windows = &ctx.state.window_state().windows;
+        windows
+            .iter()
+            .find(|window| {
+                window.window_proc != 0
+                    && (window.class_name.starts_with("Chrome_")
+                        || window.class_name.starts_with("Electron"))
+                    && window.title.contains(":\\")
+            })
+            .or_else(|| {
+                windows
+                    .iter()
+                    .find(|window| window.window_proc != 0 && window.title.contains(":\\"))
+            })
+            .map(|window| {
+                (
+                    window.handle.as_u64(),
+                    window.window_proc,
+                    window.unicode,
+                    window.class_name.clone(),
+                    window.title.clone(),
+                )
+            })
+    };
+    let Some((window_handle, window_proc, unicode, class_name, title)) = target else {
+        let summary: Vec<String> = ctx
+            .state
+            .window_state()
+            .windows
+            .iter()
+            .map(|w| {
+                format!(
+                    "({:#x}, {:?}, {:?})",
+                    w.handle.as_u64(),
+                    w.class_name,
+                    w.title
+                )
+            })
+            .collect();
+        tracing::warn!(
+            target: "wiegui",
+            %url,
+            windows = ?summary,
+            "no ProcessSingleton window found to receive custom URL"
+        );
+        return ctx.finish(0);
+    };
+    let exe = ctx.state.process.main_module_path.clone();
+    let cwd = exe
+        .rsplit_once('\\')
+        .map(|(dir, _)| dir.to_owned())
+        .unwrap_or_else(|| r"C:\".to_owned());
+    let cmd_line = format!("\"{exe}\" \"{url}\"");
+    let mut payload_units: Vec<u16> = Vec::new();
+    for part in ["START", cwd.as_str(), cmd_line.as_str()] {
+        payload_units.extend(part.encode_utf16());
+        payload_units.push(0);
+    }
+    let payload_bytes = crate::guest_string::utf16_units_to_le(&payload_units);
+    let cb_data = u32::try_from(payload_bytes.len()).unwrap_or(u32::MAX);
+
+    let (payload_va, copydata_va) = {
+        let mut heap = ctx
+            .heap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let p = heap.alloc_coherent(ctx.engine, payload_bytes.len().max(2) as u64);
+        let c = heap.alloc_coherent(ctx.engine, 24);
+        (p, c)
+    };
+    if payload_va == 0 || copydata_va == 0 {
+        return ctx.finish(0);
+    }
+    ctx.engine.mem_write(payload_va, &payload_bytes)?;
+    let mut cds = [0_u8; 24];
+    // COPYDATASTRUCT (x64): dwData (u64 @0 = 0), cbData (u32 @8), pad @12, lpData (u64 @16).
+    cds[8..12].copy_from_slice(&cb_data.to_le_bytes());
+    cds[16..24].copy_from_slice(&payload_va.to_le_bytes());
+    ctx.engine.mem_write(copydata_va, &cds)?;
+
+    tracing::info!(
+        target: "wiegui",
+        %url,
+        hwnd = window_handle,
+        %class_name,
+        %title,
+        "delivering custom URL via WM_COPYDATA"
+    );
+    let request = GuestCallbackRequest {
+        callback_address: window_proc,
+        window_handle,
+        message: WM_COPYDATA,
+        word_parameter: 0,
+        long_parameter: copydata_va,
+        unicode,
+        outer_return: OuterReturn::Passthrough,
+    };
     Err(WinApiControlSignal::GuestCallbackRequested { request }.into())
 }
 
