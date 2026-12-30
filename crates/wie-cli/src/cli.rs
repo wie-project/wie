@@ -160,6 +160,24 @@ pub enum Command {
         out: Option<PathBuf>,
     },
 
+    /// Scan a PE binary, app folder, or installed app name for unimplemented WinAPI imports.
+    Scan {
+        /// PE file, app directory, or installed app name (from `wie apps`).
+        target: PathBuf,
+
+        /// Bottle root directory (defaults to WIE's default bottle).
+        #[arg(long)]
+        root: Option<PathBuf>,
+
+        /// Also list imports whose DLL is provided by Wine's `system32`.
+        #[arg(long)]
+        include_wine: bool,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Install an app folder (or single `.exe`) into the default bottle under
     /// `C:\Program Files\<name>\`. Creates the bottle lazily on first use.
     Install {
@@ -537,6 +555,18 @@ pub fn run_command(command: Command) -> Result<()> {
                     commands::winapi_map(&path, out.as_deref())?;
                 }
             }
+        }
+        Command::Scan {
+            target,
+            root,
+            include_wine,
+            json,
+        } => {
+            commands::scan_command(
+                &target,
+                root.as_deref(),
+                commands::ScanOptions { include_wine, json },
+            )?;
         }
         Command::Run {
             path,

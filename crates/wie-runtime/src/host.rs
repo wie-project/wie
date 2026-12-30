@@ -60,7 +60,8 @@ pub use wie_winapi::port::{
     guest_path_to_host, host_path_to_guest, host_scale, is_legacy_keyboard_input_excluded,
     is_legacy_mouse_input_excluded, is_winapi_implemented, owner_across_processes,
     post_raw_keyboard_event, post_raw_mouse_event, queue_open_url, rect_of, resized,
-    seed_default_skeleton, set_host_clipboard, set_host_dark, set_native_window,
+    resolve_ordinal_export, seed_default_skeleton, set_host_clipboard, set_host_dark,
+    set_native_window,
 };
 
 // The process-wide GPU device and the guest render targets, published for the

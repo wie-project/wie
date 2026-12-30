@@ -449,6 +449,8 @@ pub fn resolve_ordinal_export(library: &str, ordinal: u16) -> Option<&'static st
     match library.to_ascii_lowercase().as_str() {
         "ws2_32.dll" => crate::ws2_32::ordinal_export(ordinal),
         "d3d12.dll" if ordinal == 101 => Some("D3D12CreateDevice"),
+        "d3d12.dll" if ordinal == 102 => Some("D3D12GetDebugInterface"),
+        "d2d1.dll" if ordinal == 1 => Some("D2D1CreateFactory"),
         "mmdevapi.dll" if ordinal == 17 => Some("ActivateAudioInterfaceAsync"),
         _ => None,
     }

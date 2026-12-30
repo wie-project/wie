@@ -31,6 +31,20 @@ The integration suite builds the guest PEs and runs them. `-j` applies to the `a
 
 `./scripts/check.sh` is the pre-PR gate, and it is meant to be slow. `--list` prints its ten steps (`dep-direction`, `winapi-port`, `fmt`, `guest-dlls`, `clippy`, `micro-exes`, `nextest`, `micro-suite`, `entitlement`, `perf`); `--only <step>` runs one of them.
 
+## Finding missing WinAPI handlers
+
+Before running a new Windows binary or after installing an app, use `wie scan` to inspect the static PE import tables against WIE's dispatch tables and the bottle's Wine `system32` DLLs:
+
+```bash
+./target/debug/wie scan <exe|dir|app-name>
+./target/debug/wie scan GitHubDesktop --json
+./target/debug/wie scan path/to/app/ --include-wine --root /path/to/bottle
+```
+
+- Pass a single `.exe`/`.dll`, a directory (scanned recursively for `.exe`, `.dll`, `.node`, `.ocx`, `.cpl`, `.pyd`), or an installed app name from `wie apps`.
+- App-bundled DLLs and Wine-provided `system32` DLLs are filtered out by default so the output focuses on host WinAPI gaps; add `--include-wine` to list Wine-served imports too.
+- `--json` emits a machine-readable summary for scripting across multiple apps.
+
 ## Before you open a pull request
 
 **1. The gate is clean.** Run `./scripts/check.sh` and fix what it reports. Formatting problems, clippy warnings and test failures are all yours to fix before review, not after.
