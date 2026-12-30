@@ -97,6 +97,8 @@ pub fn find_handler(library: &str, name: &str) -> Option<SoftHandler> {
         "vulkan-1.dll" | "winevulkan.dll" => crate::vulkan::DISPATCH,
         "mapi32.dll" => crate::mapi32::DISPATCH,
         "httpapi.dll" => crate::httpapi::DISPATCH,
+        "icu.dll" | "icuuc.dll" => crate::icu::DISPATCH,
+        "d3d9.dll" => crate::d3d9::DISPATCH,
         // The rest of its names are found by `dispatch_opengl32`.
         "opengl32.dll" => crate::gl::DISPATCH,
         _ => return None,
@@ -141,7 +143,8 @@ pub fn dispatch_winapi(
     // extended-COM CLR window to `"mscoree.dll"`.
     if (library.eq_ignore_ascii_case("mscoree.dll")
         || library.eq_ignore_ascii_case("mscorwks.dll")
-        || library.eq_ignore_ascii_case("clr.dll"))
+        || library.eq_ignore_ascii_case("clr.dll")
+        || library.eq_ignore_ascii_case("rometadata.dll"))
         && let Some(r) = crate::clr::dispatch_mscoree(ctx, name)?
     {
         return Ok(r);

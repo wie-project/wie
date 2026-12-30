@@ -36,6 +36,7 @@ pub mod color;
 pub mod console;
 pub mod crt;
 pub mod ctapi32;
+pub(crate) mod icu;
 // Direct3D 10 / 10.1 / 10core: a thin device facade over the D3D11 stack.
 pub mod d3d10;
 mod dark_mode;

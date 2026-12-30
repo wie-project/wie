@@ -154,6 +154,7 @@ pub fn is_winapi_library(library: &str) -> bool {
             | "mscoree.dll"
             | "mscorwks.dll"
             | "clr.dll"
+            | "rometadata.dll"
             | "fusion.dll"
             | "winmm.dll"
             | "d3d9.dll"
@@ -177,6 +178,8 @@ pub fn is_winapi_library(library: &str) -> bool {
             | "nsi.dll"
             | "icmp.dll"
             | "dnsapi.dll"
+            | "icu.dll"
+            | "icuuc.dll"
             | "secur32.dll"
             | "sspicli.dll"
             | "schannel.dll"
@@ -452,6 +455,16 @@ pub fn resolve_ordinal_export(library: &str, ordinal: u16) -> Option<&'static st
         "d3d12.dll" if ordinal == 102 => Some("D3D12GetDebugInterface"),
         "d2d1.dll" if ordinal == 1 => Some("D2D1CreateFactory"),
         "mmdevapi.dll" if ordinal == 17 => Some("ActivateAudioInterfaceAsync"),
+        "dcomp.dll" if ordinal == 1038 => Some("DCompPrivate1038"),
+        "dcomp.dll" if ordinal == 1040 => Some("DCompPrivate1040"),
+        "api-ms-win-rtcore-ntuser-private-l1-1-1.dll" if ordinal == 2503 => {
+            Some("NtUserPrivate2503")
+        }
+        "api-ms-win-rtcore-ntuser-private-l1-1-1.dll" if ordinal == 2505 => {
+            Some("NtUserPrivate2505")
+        }
+        "ext-ms-win-ntuser-private-l1-1-1.dll" if ordinal == 2546 => Some("NtUserPrivate2546"),
+        "user32.dll" if ordinal == 2557 => Some("NtUserPrivate2557"),
         _ => None,
     }
 }
@@ -478,7 +491,9 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         .iter()
         .any(|exports| exports.contains(&n)),
         "win32u.dll" => crate::win32u::EXPORTS.contains(&n),
-        "mscoree.dll" | "mscorwks.dll" | "clr.dll" => crate::clr::RUNTIME_EXPORTS.contains(&n),
+        "mscoree.dll" | "mscorwks.dll" | "clr.dll" | "rometadata.dll" => {
+            crate::clr::RUNTIME_EXPORTS.contains(&n)
+        }
         "fusion.dll" => crate::clr::FUSION_EXPORTS.contains(&n),
         "winmm.dll" => crate::winmm::EXPORTS.contains(&n),
         "rpcrt4.dll" => crate::rpcrt4::EXPORTS.contains(&n),
@@ -521,6 +536,7 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         "localspl.dll" => crate::localspl::EXPORTS.contains(&n),
         "mapi32.dll" => crate::mapi32::EXPORTS.contains(&n),
         "httpapi.dll" => crate::httpapi::EXPORTS.contains(&n),
+        "icu.dll" | "icuuc.dll" => crate::icu::EXPORTS.contains(&n),
         "webview2loader.dll" => crate::webview2::EXPORTS.contains(&n),
         "embeddedbrowserwebview.dll" => crate::webview2::runtime::EXPORTS.contains(&n),
         "wpcap.dll" => crate::wpcap::EXPORTS.contains(&n),
@@ -528,6 +544,7 @@ pub fn is_winapi_implemented(library: &str, name: &str) -> bool {
         "opencl.dll" => crate::opencl::EXPORTS.contains(&n),
         lib if lib.starts_with("d3dcompiler_") => crate::d3dcompiler::EXPORTS.contains(&n),
         "dxgi.dll" => crate::dxgi::EXPORTS.contains(&n),
+        "d3d9.dll" => crate::d3d9::EXPORTS.contains(&n),
         "d3d11.dll" => crate::d3d11::EXPORTS.contains(&n),
         "d3d10.dll" | "d3d10_1.dll" | "d3d10core.dll" => crate::d3d10::EXPORTS.contains(&n),
         "dwrite.dll" => crate::dwrite::EXPORTS.contains(&n),
@@ -616,7 +633,9 @@ pub(crate) const SOFT_EXPORTS: &[(&str, &[&str])] = &[
     ("mscoree.dll", crate::clr::RUNTIME_EXPORTS),
     ("mscorwks.dll", crate::clr::RUNTIME_EXPORTS),
     ("clr.dll", crate::clr::RUNTIME_EXPORTS),
+    ("rometadata.dll", crate::clr::RUNTIME_EXPORTS),
     ("fusion.dll", crate::clr::FUSION_EXPORTS),
+    ("d3d9.dll", crate::d3d9::EXPORTS),
     ("d3d11.dll", crate::d3d11::EXPORTS),
     ("d3d10.dll", crate::d3d10::EXPORTS),
     ("d3d10_1.dll", crate::d3d10::EXPORTS),
@@ -650,6 +669,8 @@ pub(crate) const SOFT_EXPORTS: &[(&str, &[&str])] = &[
     ("localspl.dll", crate::localspl::EXPORTS),
     ("mapi32.dll", crate::mapi32::EXPORTS),
     ("httpapi.dll", crate::httpapi::EXPORTS),
+    ("icu.dll", crate::icu::EXPORTS),
+    ("icuuc.dll", crate::icu::EXPORTS),
     ("webview2loader.dll", crate::webview2::EXPORTS),
     (
         "embeddedbrowserwebview.dll",

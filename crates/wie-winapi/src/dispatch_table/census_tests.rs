@@ -471,7 +471,7 @@ fn every_winapi_library_has_an_oracle_arm() {
     /// Libraries with no soft census list: their exports resolve through the
     /// dense `WinApiId` table, so `is_winapi_implemented`'s early
     /// `resolve_winapi_id` check covers them and the match needs no arm.
-    const DENSE_ONLY: &[&str] = &["d3d9.dll", "version.dll"];
+    const DENSE_ONLY: &[&str] = &["version.dll"];
 
     /// Libraries whose census lives in their own module rather than in
     /// `names::SOFT_EXPORT_CENSUS`.
