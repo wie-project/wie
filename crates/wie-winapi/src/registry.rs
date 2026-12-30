@@ -737,9 +737,17 @@ pub(crate) const ADDRESS_OPENER: &str = "wie-open.exe";
 /// The class in `ole32.dll` that makes the proxies of OLE's own interfaces.
 const OLE_PROXIES: &str = "{00000320-0000-0000-C000-000000000046}";
 
-/// The interfaces it is looked up for: `IDropTarget`, which `RegisterDragDrop`
-/// marshals.
-const OLE_PROXIED_INTERFACES: &[&str] = &["{00000122-0000-0000-C000-000000000046}"];
+/// The interfaces it is looked up for: `IDropTarget` (`RegisterDragDrop`),
+/// `IDataObject` (`OleSetClipboard` / drag-and-drop), `IEnumFORMATETC`,
+/// `IAdviseSink`, `IDropSource`, and `IStream`.
+const OLE_PROXIED_INTERFACES: &[&str] = &[
+    "{0000000C-0000-0000-C000-000000000046}", // IStream
+    "{00000103-0000-0000-C000-000000000046}", // IEnumFORMATETC
+    "{0000010E-0000-0000-C000-000000000046}", // IDataObject
+    "{0000010F-0000-0000-C000-000000000046}", // IAdviseSink
+    "{00000121-0000-0000-C000-000000000046}", // IDropSource
+    "{00000122-0000-0000-C000-000000000046}", // IDropTarget
+];
 
 /// Seed the `InprocServer32` keys of [`SEEDED_COM_CLASSES`], virtually: they
 /// describe this WIE build's servers, not the bottle.
