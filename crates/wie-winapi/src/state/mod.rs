@@ -275,6 +275,8 @@ pub enum DllId {
     /// In-flight `IPHLPAPI.dll` notifications (`NotifyAddrChange` requests a
     /// guest armed with an `OVERLAPPED`).
     Iphlpapi,
+    /// Server sessions, URL groups and request queues (`httpapi.dll`).
+    Httpapi,
 }
 
 impl DllId {
@@ -284,7 +286,7 @@ impl DllId {
     /// here too. The assertion after this impl catches a duplicate; a
     /// missing entry is not a compile error (its slot falls outside
     /// [`DllStateMap`] and `set`/`get` report it at runtime instead).
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 50] = [
         Self::Console,
         Self::Window,
         Self::D3D9,
@@ -334,6 +336,7 @@ impl DllId {
         Self::ItemDialogs,
         Self::WebView2,
         Self::Iphlpapi,
+        Self::Httpapi,
     ];
 
     /// Number of variants — the slot-array length.
@@ -442,6 +445,7 @@ const fn dll_slot(id: DllId) -> (usize, &'static str) {
         DllId::ItemDialogs => (47, "comdlg32"),
         DllId::WebView2 => (45, "webview2"),
         DllId::Iphlpapi => (46, "iphlpapi"),
+        DllId::Httpapi => (49, "httpapi"),
     }
 }
 
@@ -1047,6 +1051,11 @@ impl WinApiState {
     pub fn webview2(&mut self) -> &mut crate::webview2::WebView2State {
         self.dll_states
             .get_or_init::<crate::webview2::WebView2State>(DllId::WebView2)
+    }
+
+    /// The HTTP server of this process (`httpapi.dll`).
+    pub(crate) fn httpapi(&mut self) -> &mut crate::httpapi::HttpState {
+        self.dll_states.get_or_init(DllId::Httpapi)
     }
 
     /// The `IPHLPAPI.dll` notification requests currently in flight — the ones

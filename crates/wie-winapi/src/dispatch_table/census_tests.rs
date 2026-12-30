@@ -253,6 +253,7 @@ fn dispatch_soft(
         // The Edge WebView2 loader exports; the `ICoreWebView2*` vtable slots
         // are not in any census (they are not exports).
         "webview2loader.dll" => e(crate::webview2::dispatch_webview2(ctx, name)),
+        "embeddedbrowserwebview.dll" => e(crate::webview2::dispatch_runtime(ctx, name)),
         // dinput8 has two entry points (the `DirectInput8Create` export and the
         // two COM interfaces); a census name reaching either is reachable.
         "dinput8.dll" => {
@@ -496,7 +497,9 @@ fn every_winapi_library_has_an_oracle_arm() {
         "version.dll",
         "d3d12.dll",
         "mapi32.dll",
+        "httpapi.dll",
         "webview2loader.dll",
+        "embeddedbrowserwebview.dll",
     ] {
         assert!(
             crate::is_winapi_library(library),

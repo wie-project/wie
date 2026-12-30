@@ -237,11 +237,20 @@ pub fn handle_power_create_request(ctx: &mut HandlerContext<'_>) -> Result<WinAp
 
 /// `BOOL SetFileCompletionNotificationModes(HANDLE, UCHAR)`: WIE always queues
 /// the completion packet, so skipping it cannot be promised. Callers fall back
-/// to waiting for the packet.
+/// to waiting for the packet. Leaving the file handle unsignalled, the other
+/// mode, is what it does anyway. No overlapped call on a request queue of
+/// `httpapi` succeeds without a wait, so there is no packet to skip there.
 pub fn handle_set_file_completion_notification_modes(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
-    fail(ctx, ERROR_NOT_SUPPORTED)
+    const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: u64 = 1;
+    let handle = ctx.engine.read_rcx()?;
+    if ctx.engine.read_rdx()? & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS != 0
+        && !ctx.state.httpapi().is_queue(handle)
+    {
+        return fail(ctx, ERROR_NOT_SUPPORTED);
+    }
+    ctx.finish(1)
 }
 
 /// `GetNamedPipeClientProcessId` / `GetNamedPipeServerProcessId`: the pipe
