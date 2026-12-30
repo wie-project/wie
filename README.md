@@ -24,6 +24,9 @@ Unmodified Windows programs, each in its own macOS window:
 | ![VSCodium editing a Python file](docs/images/vscodium.png)<br>VSCodium | ![The Godot editor with a 3D scene](docs/images/godot.png)<br>Godot, on Vulkan |
 | ![Audacity with a stereo track](docs/images/audacity.png)<br>Audacity 4 | ![ILSpy showing a decompiled .NET library](docs/images/ilspy.png)<br>ILSpy, on .NET 10 |
 | ![DOOM Retro playing a Freedoom level](docs/images/doom-retro.png)<br>DOOM Retro, with Freedoom | ![The PPSSPP main screen](docs/images/ppsspp.png)<br>PPSSPP |
+| ![Firefox showing Wikipedia's Windows API page](docs/images/firefox.png)<br>Firefox | ![Google Chrome showing rust-lang.org](docs/images/chrome.png)<br>Google Chrome |
+| ![HandBrake with a video source loaded](docs/images/handbrake.png)<br>HandBrake | ![VLC playing a video clip](docs/images/vlc.png)<br>VLC |
+| ![LocalSend ready to receive files](docs/images/localsend.png)<br>LocalSend | ![GitHub Desktop welcome screen](docs/images/github-desktop.png)<br>GitHub Desktop |
 
 ## Quick start
 
