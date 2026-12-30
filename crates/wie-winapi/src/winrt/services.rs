@@ -114,6 +114,12 @@ pub(crate) fn create_instance(
             };
             (iface, Payload::XamlHost)
         }
+        ClassKind::XmlDocument => {
+            let doc_id = state.winrt().notifications.create_document();
+            return Ok(Some(super::notifications::alloc_xml_document(
+                engine, state, doc_id,
+            )?));
+        }
     };
     let object = alloc_object(engine, state, iface, spec.name, payload)?;
     Ok(Some(object))
@@ -1135,6 +1141,11 @@ pub(crate) fn dispatch_statics(
             write_u64(&mut *ctx.engine, out, buffer)?;
             ctx.finish(S_OK)
         }
+        StaticsOp::ToastCreateNotifier
+        | StaticsOp::ToastCreateNotifierWithId
+        | StaticsOp::ToastGetTemplateContent
+        | StaticsOp::ToastHistory
+        | StaticsOp::ToastCreateNotification => super::notifications::dispatch_statics(ctx, op),
     }
 }
 

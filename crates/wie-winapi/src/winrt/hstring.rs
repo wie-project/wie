@@ -274,3 +274,106 @@ pub(crate) fn handle_compare_ordinal(ctx: &mut HandlerContext<'_>) -> Result<Win
     )?;
     ctx.finish(S_OK)
 }
+
+/// `BOOL WindowsIsStringEmpty(HSTRING string)`.
+pub(crate) fn handle_is_string_empty(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let value = ctx.engine.read_rcx()?;
+    let empty = value == 0 || length(&mut *ctx.engine, value)? == 0;
+    ctx.finish(u64::from(empty))
+}
+
+/// `HRESULT WindowsStringHasEmbeddedNull(HSTRING string, BOOL *hasEmbedNull)`.
+pub(crate) fn handle_string_has_embedded_null(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let value = ctx.engine.read_rcx()?;
+    let out = ctx.engine.read_rdx()?;
+    if out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let has_null = if value == 0 {
+        false
+    } else {
+        let units = usize::try_from(length(&mut *ctx.engine, value)?).unwrap_or(0);
+        if units == 0 {
+            false
+        } else {
+            let buffer = read_u64(&mut *ctx.engine, value.saturating_add(BUFFER_OFFSET))?;
+            if buffer == 0 {
+                false
+            } else {
+                let mut bytes = vec![0_u8; units.saturating_mul(2)];
+                read_bytes(&mut *ctx.engine, buffer, &mut bytes)?;
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|pair| u16::from_le_bytes(*pair) == 0)
+            }
+        }
+    };
+    write_u32(&mut *ctx.engine, out, u32::from(has_null))?;
+    ctx.finish(S_OK)
+}
+
+/// `HRESULT WindowsPreallocateStringBuffer(UINT32 length, WCHAR **charBuffer, HSTRING_BUFFER *bufferHandle)`.
+pub(crate) fn handle_preallocate_string_buffer(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let raw_len = u32::try_from(ctx.engine.read_rcx()? & 0xFFFF_FFFF).unwrap_or(0);
+    let char_buf_out = ctx.engine.read_rdx()?;
+    let handle_out = ctx.engine.read_r8()?;
+    if char_buf_out == 0 || handle_out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let units = usize::try_from(raw_len).unwrap_or(0).min(MAX_UNITS);
+    let total = u64::try_from(units.saturating_add(1).saturating_mul(2))
+        .unwrap_or(0)
+        .saturating_add(HEADER_BYTES);
+    let base = ctx
+        .state
+        .heap_state
+        .heap
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .alloc_coherent(&mut *ctx.engine, total);
+    if base == 0 {
+        return ctx.finish(E_OUTOFMEMORY);
+    }
+    let buffer = base.saturating_add(HEADER_BYTES);
+    let len_u32 = u32::try_from(units).unwrap_or(0);
+    write_u32(&mut *ctx.engine, base, 0)?;
+    write_u32(
+        &mut *ctx.engine,
+        base.saturating_add(LENGTH_OFFSET),
+        len_u32,
+    )?;
+    write_u32(&mut *ctx.engine, base.saturating_add(8), 0)?;
+    write_u32(&mut *ctx.engine, base.saturating_add(12), 0)?;
+    write_u64(&mut *ctx.engine, base.saturating_add(BUFFER_OFFSET), buffer)?;
+    let zeros = vec![0_u8; units.saturating_add(1).saturating_mul(2)];
+    write_bytes(&mut *ctx.engine, buffer, &zeros)?;
+    write_u64(&mut *ctx.engine, char_buf_out, buffer)?;
+    write_u64(&mut *ctx.engine, handle_out, base)?;
+    ctx.finish(S_OK)
+}
+
+/// `HRESULT WindowsPromoteStringBuffer(HSTRING_BUFFER bufferHandle, HSTRING *string)`.
+pub(crate) fn handle_promote_string_buffer(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let out = ctx.engine.read_rdx()?;
+    if out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    write_u64(&mut *ctx.engine, out, handle)?;
+    ctx.finish(S_OK)
+}
+
+/// `HRESULT WindowsDeleteStringBuffer(HSTRING_BUFFER bufferHandle)`.
+pub(crate) fn handle_delete_string_buffer(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.finish(S_OK)
+}

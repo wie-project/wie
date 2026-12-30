@@ -52,6 +52,7 @@ pub(crate) mod collections;
 pub(crate) mod companions;
 pub(crate) mod core_dlls;
 pub(crate) mod hstring;
+pub(crate) mod notifications;
 pub(crate) mod objects;
 pub(crate) mod registry;
 pub(crate) mod services;
@@ -299,6 +300,37 @@ pub(crate) const IFACE_XAML_WINDOW: u16 = EXT_COM_WINRT_BASE + 0x1B;
 /// `QueryInterface` hands out a sibling object instead.
 pub(crate) const IFACE_UI_SETTINGS3: u16 = EXT_COM_WINRT_BASE + 0x1D;
 
+/// `IXmlDocument` (`Windows.Data.Xml.Dom.XmlDocument`).
+pub(crate) const IFACE_XML_DOCUMENT: u16 = EXT_COM_WINRT_BASE + 0x25;
+/// `IXmlDocumentIO`.
+pub(crate) const IFACE_XML_DOCUMENT_IO: u16 = EXT_COM_WINRT_BASE + 0x26;
+/// `IXmlNode`.
+pub(crate) const IFACE_XML_NODE: u16 = EXT_COM_WINRT_BASE + 0x27;
+/// `IXmlNodeSerializer`.
+pub(crate) const IFACE_XML_NODE_SERIALIZER: u16 = EXT_COM_WINRT_BASE + 0x28;
+/// `IXmlNodeSelector`.
+pub(crate) const IFACE_XML_NODE_SELECTOR: u16 = EXT_COM_WINRT_BASE + 0x29;
+/// `IXmlElement`.
+pub(crate) const IFACE_XML_ELEMENT: u16 = EXT_COM_WINRT_BASE + 0x2A;
+/// `IXmlAttribute`.
+pub(crate) const IFACE_XML_ATTRIBUTE: u16 = EXT_COM_WINRT_BASE + 0x2B;
+/// `IXmlText`.
+pub(crate) const IFACE_XML_TEXT: u16 = EXT_COM_WINRT_BASE + 0x2C;
+/// `IXmlNodeList`.
+pub(crate) const IFACE_XML_NODE_LIST: u16 = EXT_COM_WINRT_BASE + 0x2D;
+/// `IXmlNamedNodeMap`.
+pub(crate) const IFACE_XML_NAMED_NODE_MAP: u16 = EXT_COM_WINRT_BASE + 0x2E;
+/// `IToastNotifier`.
+pub(crate) const IFACE_TOAST_NOTIFIER: u16 = EXT_COM_WINRT_BASE + 0x2F;
+/// `IToastNotification`.
+pub(crate) const IFACE_TOAST_NOTIFICATION: u16 = EXT_COM_WINRT_BASE + 0x30;
+/// `IToastNotification2`.
+pub(crate) const IFACE_TOAST_NOTIFICATION2: u16 = EXT_COM_WINRT_BASE + 0x31;
+/// `IToastNotificationHistory`.
+pub(crate) const IFACE_TOAST_NOTIFICATION_HISTORY: u16 = EXT_COM_WINRT_BASE + 0x32;
+/// `IToastNotificationHistory2`.
+pub(crate) const IFACE_TOAST_NOTIFICATION_HISTORY2: u16 = EXT_COM_WINRT_BASE + 0x33;
+
 /// Vtable length of `IActivationFactory` (slots 0–6).
 pub(crate) const ACTIVATION_FACTORY_SLOTS: u8 = 7;
 
@@ -428,6 +460,39 @@ pub(crate) const IID_IDISPATCHER_QUEUE2: [u8; 16] = [
     0x47, 0xC6, 0x22, 0xC8, 0xEF, 0x30, 0x6E, 0x50, 0xBD, 0x1E, 0xA6, 0x47, 0xAE, 0x66, 0x75, 0xFF,
 ];
 
+/// `IID_IXmlDocument`.
+pub(crate) const IID_IXML_DOCUMENT: [u8; 16] = iid(0xF7F3A506_1E87_42D6_BCFB_B8C809FA5494);
+/// `IID_IXmlDocumentIO`.
+pub(crate) const IID_IXML_DOCUMENT_IO: [u8; 16] = iid(0x6CD0E74E_EE65_4489_9EBF_CA43E87BA637);
+/// `IID_IXmlNode`.
+pub(crate) const IID_IXML_NODE: [u8; 16] = iid(0x1C741D59_2122_47D5_A856_83F3D4214875);
+/// `IID_IXmlNodeSerializer`.
+pub(crate) const IID_IXML_NODE_SERIALIZER: [u8; 16] = iid(0x5CC5B382_E6DD_4991_ABEF_06D8D2E7BD0C);
+/// `IID_IXmlNodeSelector`.
+pub(crate) const IID_IXML_NODE_SELECTOR: [u8; 16] = iid(0x63DBBA8B_D0DB_4FE1_B745_F9433AFDC25B);
+/// `IID_IXmlElement`.
+pub(crate) const IID_IXML_ELEMENT: [u8; 16] = iid(0x2DFB8A1F_6B10_4EF8_9F83_EFCCE8FAEC37);
+/// `IID_IXmlAttribute`.
+pub(crate) const IID_IXML_ATTRIBUTE: [u8; 16] = iid(0xAC144AA4_B4F1_4DB6_B206_8A22C308DB0A);
+/// `IID_IXmlText`.
+pub(crate) const IID_IXML_TEXT: [u8; 16] = iid(0xF931A4CB_308D_4760_A1D5_43B67450AC7E);
+/// `IID_IXmlNodeList`.
+pub(crate) const IID_IXML_NODE_LIST: [u8; 16] = iid(0x8C60AD77_83A4_4EC1_9C54_7BA429E13DA6);
+/// `IID_IXmlNamedNodeMap`.
+pub(crate) const IID_IXML_NAMED_NODE_MAP: [u8; 16] = iid(0xB3A69EB0_AAB0_4B82_A6FA_B1453F7C021B);
+/// `IID_IToastNotifier`.
+pub(crate) const IID_ITOAST_NOTIFIER: [u8; 16] = iid(0x75927B93_03F3_41EC_91D3_6E5BAC1B38E7);
+/// `IID_IToastNotification`.
+pub(crate) const IID_ITOAST_NOTIFICATION: [u8; 16] = iid(0x997E2675_059E_4E60_8B06_1760917C8B80);
+/// `IID_IToastNotification2`.
+pub(crate) const IID_ITOAST_NOTIFICATION2: [u8; 16] = iid(0x9DFB9FD1_143A_490E_90BF_B9FBA7132DE7);
+/// `IID_IToastNotificationHistory`.
+pub(crate) const IID_ITOAST_NOTIFICATION_HISTORY: [u8; 16] =
+    iid(0x5CADDC63_01D3_4C97_986F_0533483FEE14);
+/// `IID_IToastNotificationHistory2`.
+pub(crate) const IID_ITOAST_NOTIFICATION_HISTORY2: [u8; 16] =
+    iid(0x3BC3D253_2F31_4092_9129_8AD5ABF067DA);
+
 /// The IIDs an object of interface shape `iface` answers besides `IUnknown`.
 ///
 /// This is the whole of `QueryInterface`'s knowledge: an IID outside it is
@@ -456,6 +521,21 @@ pub(crate) const fn answer_iids(iface: u16) -> &'static [[u8; 16]] {
         IFACE_UI_SETTINGS => &[IID_IUISETTINGS],
         IFACE_UI_SETTINGS2 => &[IID_IUISETTINGS2],
         IFACE_UI_SETTINGS3 => &[IID_IUISETTINGS3],
+        IFACE_XML_DOCUMENT => &[IID_IXML_DOCUMENT],
+        IFACE_XML_DOCUMENT_IO => &[IID_IXML_DOCUMENT_IO],
+        IFACE_XML_NODE => &[IID_IXML_NODE],
+        IFACE_XML_NODE_SERIALIZER => &[IID_IXML_NODE_SERIALIZER],
+        IFACE_XML_NODE_SELECTOR => &[IID_IXML_NODE_SELECTOR],
+        IFACE_XML_ELEMENT => &[IID_IXML_ELEMENT],
+        IFACE_XML_ATTRIBUTE => &[IID_IXML_ATTRIBUTE],
+        IFACE_XML_TEXT => &[IID_IXML_TEXT],
+        IFACE_XML_NODE_LIST => &[IID_IXML_NODE_LIST],
+        IFACE_XML_NAMED_NODE_MAP => &[IID_IXML_NAMED_NODE_MAP],
+        IFACE_TOAST_NOTIFIER => &[IID_ITOAST_NOTIFIER],
+        IFACE_TOAST_NOTIFICATION => &[IID_ITOAST_NOTIFICATION],
+        IFACE_TOAST_NOTIFICATION2 => &[IID_ITOAST_NOTIFICATION2],
+        IFACE_TOAST_NOTIFICATION_HISTORY => &[IID_ITOAST_NOTIFICATION_HISTORY],
+        IFACE_TOAST_NOTIFICATION_HISTORY2 => &[IID_ITOAST_NOTIFICATION_HISTORY2],
         _ => &[],
     }
 }
@@ -552,6 +632,18 @@ pub(crate) enum Payload {
     XamlChildren(xaml::NodeId),
     /// A `XamlApplication` / `XamlWindow` singleton.
     XamlHost,
+    /// An XML DOM node (`XmlDocument`, `XmlElement`, `XmlText`, `XmlAttribute`).
+    XmlNode(notifications::XmlNodeId),
+    /// An `XmlNodeList`.
+    XmlNodeList(Vec<notifications::XmlNodeId>),
+    /// An `XmlNamedNodeMap` over an element's attributes.
+    XmlNamedNodeMap(notifications::XmlNodeId),
+    /// A `ToastNotifier` bound to an AppUserModelID.
+    ToastNotifier(String),
+    /// A `ToastNotification`.
+    ToastNotification(notifications::ToastId),
+    /// A `ToastNotificationHistory`.
+    ToastHistory,
     /// An object whose only contract is identity.
     Inspectable,
 }
@@ -582,6 +674,8 @@ pub struct WinrtState {
     next_async_id: async_op::AsyncOpId,
     /// The XAML element tree and its dependency-property store.
     pub(crate) xaml: xaml::XamlState,
+    /// The XML DOM and Windows Toast Notification store.
+    pub(crate) notifications: notifications::NotificationState,
     /// How many `RoInitialize` calls are outstanding.
     apartment_inits: u32,
     /// The apartment the guest asked for (`0` MTA, `1` STA).
@@ -803,6 +897,21 @@ pub(crate) fn vtable_len(iface: u16) -> Result<u8> {
         IFACE_ELEMENT_COLLECTION => 18,
         IFACE_XAML_APPLICATION => 18,
         IFACE_XAML_WINDOW => 22,
+        IFACE_XML_DOCUMENT => 23,
+        IFACE_XML_DOCUMENT_IO => 9,
+        IFACE_XML_NODE => 29,
+        IFACE_XML_NODE_SERIALIZER => 9,
+        IFACE_XML_NODE_SELECTOR => 10,
+        IFACE_XML_ELEMENT => 19,
+        IFACE_XML_ATTRIBUTE => 10,
+        IFACE_XML_TEXT => 7,
+        IFACE_XML_NODE_LIST => 8,
+        IFACE_XML_NAMED_NODE_MAP => 14,
+        IFACE_TOAST_NOTIFIER => 12,
+        IFACE_TOAST_NOTIFICATION => 15,
+        IFACE_TOAST_NOTIFICATION2 => 12,
+        IFACE_TOAST_NOTIFICATION_HISTORY => 13,
+        IFACE_TOAST_NOTIFICATION_HISTORY2 => 8,
         other => {
             anyhow::bail!("no vtable shape for WinRT interface {other:#06X}");
         }
@@ -844,6 +953,24 @@ fn sibling_shape(payload: &Payload, iid: &[u8; 16]) -> Option<u16> {
         (Payload::Xaml(_), IID_IFRAMEWORK_ELEMENT) => Some(IFACE_FRAMEWORK_ELEMENT),
         // Whether the element is a panel is the caller's to check.
         (Payload::Xaml(_), IID_IPANEL) => Some(IFACE_PANEL),
+        (Payload::XmlNode(_), IID_IXML_DOCUMENT) => Some(IFACE_XML_DOCUMENT),
+        (Payload::XmlNode(_), IID_IXML_DOCUMENT_IO) => Some(IFACE_XML_DOCUMENT_IO),
+        (Payload::XmlNode(_), IID_IXML_NODE) => Some(IFACE_XML_NODE),
+        (Payload::XmlNode(_), IID_IXML_NODE_SERIALIZER) => Some(IFACE_XML_NODE_SERIALIZER),
+        (Payload::XmlNode(_), IID_IXML_NODE_SELECTOR) => Some(IFACE_XML_NODE_SELECTOR),
+        (Payload::XmlNode(_), IID_IXML_ELEMENT) => Some(IFACE_XML_ELEMENT),
+        (Payload::XmlNode(_), IID_IXML_ATTRIBUTE) => Some(IFACE_XML_ATTRIBUTE),
+        (Payload::XmlNode(_), IID_IXML_TEXT) => Some(IFACE_XML_TEXT),
+        (Payload::ToastNotification(_), IID_ITOAST_NOTIFICATION) => Some(IFACE_TOAST_NOTIFICATION),
+        (Payload::ToastNotification(_), IID_ITOAST_NOTIFICATION2) => {
+            Some(IFACE_TOAST_NOTIFICATION2)
+        }
+        (Payload::ToastHistory, IID_ITOAST_NOTIFICATION_HISTORY) => {
+            Some(IFACE_TOAST_NOTIFICATION_HISTORY)
+        }
+        (Payload::ToastHistory, IID_ITOAST_NOTIFICATION_HISTORY2) => {
+            Some(IFACE_TOAST_NOTIFICATION_HISTORY2)
+        }
         _ => None,
     }
 }
@@ -1064,7 +1191,9 @@ pub(crate) const RUNTIME_DLLS: &[&str] = &[
     "windows.security.cryptography.dll",
     "windows.applicationmodel.dll",
     "windows.data.json.dll",
+    "windows.data.xml.dom.dll",
     "windows.ui.dll",
+    "windows.ui.notifications.dll",
     "windows.ui.viewmanagement.dll",
     "windows.ui.composition.dll",
     "windows.ui.xaml.dll",
@@ -1205,6 +1334,23 @@ fn dispatch_slot(
         | IFACE_PANEL
         | IFACE_ELEMENT_COLLECTION => xaml::dispatch_element_slot(ctx, iface, slot)?,
         IFACE_XAML_APPLICATION | IFACE_XAML_WINDOW => xaml::dispatch_host_slot(ctx, iface, slot)?,
+        IFACE_XML_DOCUMENT
+        | IFACE_XML_DOCUMENT_IO
+        | IFACE_XML_NODE
+        | IFACE_XML_NODE_SERIALIZER
+        | IFACE_XML_NODE_SELECTOR
+        | IFACE_XML_ELEMENT
+        | IFACE_XML_ATTRIBUTE
+        | IFACE_XML_TEXT
+        | IFACE_XML_NODE_LIST
+        | IFACE_XML_NAMED_NODE_MAP
+        | IFACE_TOAST_NOTIFIER
+        | IFACE_TOAST_NOTIFICATION
+        | IFACE_TOAST_NOTIFICATION2
+        | IFACE_TOAST_NOTIFICATION_HISTORY
+        | IFACE_TOAST_NOTIFICATION_HISTORY2 => {
+            notifications::dispatch_object_slot(ctx, iface, slot)?
+        }
         _ => services::dispatch_object_slot(ctx, iface, slot)?,
     };
     Ok(Some(result))
@@ -1222,6 +1368,13 @@ pub(crate) const EXPORTS: &[&str] = &[
     "rouninitialize",
     "rogetactivationfactory",
     "roactivateinstance",
+    "roregisteractivationfactories",
+    "rorevokeactivationfactories",
+    "coregisterclassobject",
+    "corevokeclassobject",
+    "coresumeclassobjects",
+    "coaddrefserverprocess",
+    "coreleaseserverprocess",
     "windowscreatestring",
     "windowscreatestringreference",
     "windowsdeletestring",
@@ -1229,15 +1382,26 @@ pub(crate) const EXPORTS: &[&str] = &[
     "windowsduplicatestring",
     "windowsgetstringlen",
     "windowscomparestringordinal",
+    "windowsisstringempty",
+    "windowsstringhasembeddednull",
+    "windowspreallocatestringbuffer",
+    "windowspromotestringbuffer",
+    "windowsdeletestringbuffer",
     "getrestrictederrorinfo",
+    "iserrorpropagationenabled",
     "rocaptureerrorcontext",
     "roclearerror",
+    "rofailfastwitherrorcontext",
+    "rogetagilereference",
     "rogeterrorreportingflags",
+    "rogetmatchingrestrictederrorinfo",
+    "rogetmetadatafile",
     "rooriginateerror",
     "rooriginateerrorw",
     "rooriginatelanguageexception",
     "roreportfaileddelegate",
     "roreportunhandlederror",
+    "roresolvenamespace",
     "roseterrorreportingflags",
     "rotransformerror",
     "rotransformerrorw",
@@ -1264,6 +1428,20 @@ fn dispatch_combase(
         }
         "rogetactivationfactory" => registry::handle_get_activation_factory(ctx)?,
         "roactivateinstance" => registry::handle_activate_instance(ctx)?,
+        "roregisteractivationfactories" => {
+            let cookie_out = crate::win64_args::arg(&mut *ctx.engine, 3)?;
+            if cookie_out == 0 {
+                return ctx.finish(E_POINTER).map(Some);
+            }
+            crate::guest_memory::write_u64(&mut *ctx.engine, cookie_out, 1)?;
+            ctx.finish(S_OK)?
+        }
+        "rorevokeactivationfactories" => ctx.finish(S_OK)?,
+        "coregisterclassobject" => crate::ole32::handle_co_register_class_object(ctx)?,
+        "corevokeclassobject" => crate::ole32::handle_co_revoke_class_object(ctx)?,
+        "coresumeclassobjects" => crate::ole32::handle_co_resume_class_objects(ctx)?,
+        "coaddrefserverprocess" => crate::ole32::handle_co_add_ref_server_process(ctx)?,
+        "coreleaseserverprocess" => crate::ole32::handle_co_release_server_process(ctx)?,
         "windowscreatestring" => hstring::handle_create_string(ctx)?,
         "windowscreatestringreference" => hstring::handle_create_string_reference(ctx)?,
         "windowsdeletestring" => hstring::handle_delete_string(ctx)?,
@@ -1271,6 +1449,11 @@ fn dispatch_combase(
         "windowsduplicatestring" => hstring::handle_duplicate_string(ctx)?,
         "windowsgetstringlen" => hstring::handle_get_length(ctx)?,
         "windowscomparestringordinal" => hstring::handle_compare_ordinal(ctx)?,
+        "windowsisstringempty" => hstring::handle_is_string_empty(ctx)?,
+        "windowsstringhasembeddednull" => hstring::handle_string_has_embedded_null(ctx)?,
+        "windowspreallocatestringbuffer" => hstring::handle_preallocate_string_buffer(ctx)?,
+        "windowspromotestringbuffer" => hstring::handle_promote_string_buffer(ctx)?,
+        "windowsdeletestringbuffer" => hstring::handle_delete_string_buffer(ctx)?,
         // The error's text is for a debugger; the `HRESULT` the caller returns or
         // throws next carries the error itself.
         "rooriginateerror"
@@ -1295,6 +1478,12 @@ fn dispatch_combase(
             crate::guest_memory::write_u64(&mut *ctx.engine, out, 0)?;
             ctx.finish(S_FALSE)?
         }
+        "iserrorpropagationenabled" => ctx.finish(0)?,
+        "rofailfastwitherrorcontext" => ctx.finish(0)?,
+        "rogetagilereference"
+        | "rogetmatchingrestrictederrorinfo"
+        | "rogetmetadatafile"
+        | "roresolvenamespace" => ctx.finish(E_NOTIMPL)?,
         _ => return Ok(None),
     };
     Ok(Some(result))

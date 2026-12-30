@@ -730,7 +730,7 @@ fn every_library_serves_an_activation_factory() {
         assert!(matches!(object.payload, Payload::Factory(None)));
         served += 1;
     }
-    assert_eq!(served, 39, "29 windows.*.dll servers plus 10 companions");
+    assert_eq!(served, 41, "31 windows.*.dll servers plus 10 companions");
 }
 
 #[test]
@@ -2404,5 +2404,165 @@ fn xaml_framework_element_and_window_follow_sdk_slots() {
     assert!(
         w > 100.0 && h > 100.0,
         "expected float display bounds, got {w}x{h}"
+    );
+}
+
+#[test]
+fn toast_notification_flow_emits_desktop_notification() {
+    let (mut engine, mut state) = setup();
+    let mgr = statics_object(
+        &mut engine,
+        &mut state,
+        "Windows.UI.Notifications.ToastNotificationManager",
+    );
+
+    // GetTemplateContent(ToastText02 = 5) -> IXmlDocument
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STATICS,
+            8,
+            &[mgr, 5, BUF]
+        ),
+        0
+    );
+    let doc = read_u64_at(&mut engine, BUF);
+    assert_ne!(doc, 0);
+
+    // GetElementsByTagName("text") -> IXmlNodeList (2 elements)
+    let tag_text = hstr(&mut engine, &mut state, "text");
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_XML_DOCUMENT,
+            16,
+            &[doc, tag_text, BUF + 0x10]
+        ),
+        0
+    );
+    let list = read_u64_at(&mut engine, BUF + 0x10);
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_XML_NODE_LIST,
+            6,
+            &[list, BUF + 0x18]
+        ),
+        0
+    );
+    assert_eq!(read_u32_at(&mut engine, BUF + 0x18), 2);
+
+    // Populate first and second <text> elements via CreateTextNode + AppendChild.
+    for (idx, content) in [
+        (0_u64, "Pull Request Merged"),
+        (1_u64, "main is up to date"),
+    ] {
+        assert_eq!(
+            call_slot(
+                &mut engine,
+                &mut state,
+                super::IFACE_XML_NODE_LIST,
+                7,
+                &[list, idx, BUF + 0x20]
+            ),
+            0
+        );
+        let elem_node = read_u64_at(&mut engine, BUF + 0x20);
+        let text_hstr = hstr(&mut engine, &mut state, content);
+        assert_eq!(
+            call_slot(
+                &mut engine,
+                &mut state,
+                super::IFACE_XML_DOCUMENT,
+                11,
+                &[doc, text_hstr, BUF + 0x28]
+            ),
+            0
+        );
+        let text_node = read_u64_at(&mut engine, BUF + 0x28);
+        assert_eq!(
+            call_slot(
+                &mut engine,
+                &mut state,
+                super::IFACE_XML_NODE,
+                22,
+                &[elem_node, text_node, BUF + 0x30]
+            ),
+            0
+        );
+    }
+
+    // CreateToastNotification(doc)
+    let toast_factory = statics_object(
+        &mut engine,
+        &mut state,
+        "Windows.UI.Notifications.ToastNotification",
+    );
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STATICS,
+            6,
+            &[toast_factory, doc, BUF + 0x38]
+        ),
+        0
+    );
+    let toast = read_u64_at(&mut engine, BUF + 0x38);
+    assert_ne!(toast, 0);
+
+    // CreateToastNotifierWithId("com.squirrel.GitHubDesktop.GitHubDesktop")
+    let app_id = hstr(
+        &mut engine,
+        &mut state,
+        "com.squirrel.GitHubDesktop.GitHubDesktop",
+    );
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_STATICS,
+            7,
+            &[mgr, app_id, BUF + 0x40]
+        ),
+        0
+    );
+    let notifier = read_u64_at(&mut engine, BUF + 0x40);
+    assert_ne!(notifier, 0);
+
+    // get_Setting -> Enabled (0)
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_TOAST_NOTIFIER,
+            8,
+            &[notifier, BUF + 0x48]
+        ),
+        0
+    );
+    assert_eq!(read_u32_at(&mut engine, BUF + 0x48), 0);
+
+    // Show(toast) -> DesktopRequest::Notification
+    assert_eq!(
+        call_slot(
+            &mut engine,
+            &mut state,
+            super::IFACE_TOAST_NOTIFIER,
+            6,
+            &[notifier, toast]
+        ),
+        0
+    );
+    let requests = state.present().channel.take_desktop_requests();
+    assert!(
+        requests.contains(&crate::desktop::DesktopRequest::Notification {
+            title: "Pull Request Merged".to_owned(),
+            text: "main is up to date".to_owned(),
+        }),
+        "expected Notification desktop request, got {requests:?}"
     );
 }

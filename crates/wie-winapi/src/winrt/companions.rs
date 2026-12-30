@@ -56,13 +56,17 @@ const SERVER_TRIPLE: &[&str] = &[
 /// `coremessaging.dll`'s exports: the server pair plus the flat queue creation.
 const CORE_MESSAGING: &[&str] = &[
     "createdispatcherqueuecontroller",
+    "coreuicreate",
     "dllgetactivationfactory",
     "dllcanunloadnow",
 ];
 
-/// `bcp47langs.dll`'s exports: the three BCP-47 helpers plus the server pair.
+/// `bcp47langs.dll`'s exports: the BCP-47 helpers plus the server pair.
 const BCP47_LANGS: &[&str] = &[
     "getuserlanguages",
+    "getapplicationlanguages",
+    "getfontfallbacklanguagelist",
+    "languagelistasmuiform",
     "bcp47getneutralform",
     "bcp47isvalidlanguagetag",
     "dllgetactivationfactory",
@@ -146,7 +150,9 @@ pub(crate) fn dispatch(
             ctx.finish(super::CLASS_E_CLASSNOTAVAILABLE)?
         }
         "createdispatcherqueuecontroller" => handle_create_dispatcher_queue_controller(ctx)?,
-        "getuserlanguages" => handle_get_user_languages(ctx)?,
+        "coreuicreate" => ctx.finish(super::E_NOTIMPL)?,
+        "getuserlanguages" | "getapplicationlanguages" => handle_get_user_languages(ctx)?,
+        "getfontfallbacklanguagelist" | "languagelistasmuiform" => ctx.finish(super::E_NOTIMPL)?,
         "bcp47getneutralform" => handle_bcp47_neutral_form(ctx)?,
         "bcp47isvalidlanguagetag" => handle_bcp47_is_valid(ctx)?,
         // The game-invite UI is a native overlay WIE does not have; the call

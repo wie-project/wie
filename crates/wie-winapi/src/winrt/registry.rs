@@ -90,6 +90,8 @@ pub(crate) enum ClassKind {
     XamlApplication,
     /// `Windows.UI.Xaml.Window`.
     XamlWindow,
+    /// `Windows.Data.Xml.Dom.XmlDocument`.
+    XmlDocument,
 }
 
 /// What a statics method does.
@@ -180,6 +182,16 @@ pub(crate) enum StaticsOp {
     XamlApplicationCurrent,
     /// `Window.Current`.
     XamlWindowCurrent,
+    /// `ToastNotificationManager.CreateToastNotifier()`.
+    ToastCreateNotifier,
+    /// `ToastNotificationManager.CreateToastNotifier(HSTRING)`.
+    ToastCreateNotifierWithId,
+    /// `ToastNotificationManager.GetTemplateContent(ToastTemplateType)`.
+    ToastGetTemplateContent,
+    /// `ToastNotificationManager.History`.
+    ToastHistory,
+    /// `ToastNotification.CreateToastNotification(IXmlDocument)`.
+    ToastCreateNotification,
 }
 
 /// One statics interface of a class: its IID as the number its `{…}` spelling
@@ -224,6 +236,7 @@ use ClassKind::{
     ApplicationData, ApplicationView, Buffer, CoreWindow, DispatcherQueue,
     DispatcherQueueController, DisplayInformation, File, Folder, Gamepad, Inspectable, Language,
     Map, Region, StaticsOnly, UISettings, Uri, XamlApplication, XamlElement, XamlWindow,
+    XmlDocument,
 };
 use StaticsOp::{
     AccelerometerDefault, ApplicationDataCurrent, ApplicationViewCurrent, BluetoothDefault,
@@ -233,8 +246,9 @@ use StaticsOp::{
     EventAdd, EventRemove, FileFromPath, FolderFromPath, Gamepads, GeolocationAccess,
     HostNameFromString, InternetConnectionProfile, LaunchUri, PackageCurrent, PicturesLibrary,
     PrimaryLanguage, PropertyFromBoolean, PropertyFromDouble, PropertyFromInt32,
-    PropertyFromString, PropertyFromUInt32, RandomBuffer, SpeechVoices, Unsupported, UriCreate,
-    XamlApplicationCurrent, XamlReaderLoad, XamlWindowCurrent,
+    PropertyFromString, PropertyFromUInt32, RandomBuffer, SpeechVoices, ToastCreateNotification,
+    ToastCreateNotifier, ToastCreateNotifierWithId, ToastGetTemplateContent, ToastHistory,
+    Unsupported, UriCreate, XamlApplicationCurrent, XamlReaderLoad, XamlWindowCurrent,
 };
 
 /// The file `Windows.Storage.StorageFile` activates to: the bottle's scratch
@@ -717,6 +731,13 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
         Map,
         &[],
     ),
+    // ── windows.data.xml.dom.dll ───────────────────────────────────────
+    class(
+        "Windows.Data.Xml.Dom.XmlDocument",
+        "windows.data.xml.dom.dll",
+        XmlDocument,
+        &[],
+    ),
     // ── windows.ui.dll ─────────────────────────────────────────────────
     class(
         "Windows.UI.Colors",
@@ -741,6 +762,43 @@ pub(crate) const CLASSES: &[ClassSpec] = &[
                 0x8504DBEA_FB6A_4144_A6C2_33499C9284F5,
                 7,
                 &[(6, "FromArgb", ColorFromArgb)],
+            ),
+        ],
+    ),
+    // ── windows.ui.notifications.dll ───────────────────────────────────
+    class(
+        "Windows.UI.Notifications.ToastNotificationManager",
+        "windows.ui.notifications.dll",
+        StaticsOnly,
+        &[
+            // IToastNotificationManagerStatics
+            Statics(
+                0x50AC103F_D235_4598_BBEF_98FE4D1A3AD4,
+                9,
+                &[
+                    (6, "CreateToastNotifier", ToastCreateNotifier),
+                    (7, "CreateToastNotifierWithId", ToastCreateNotifierWithId),
+                    (8, "GetTemplateContent", ToastGetTemplateContent),
+                ],
+            ),
+            // IToastNotificationManagerStatics2
+            Statics(
+                0x7AB93C52_0E48_4750_BA9D_1A4113981847,
+                7,
+                &[(6, "get_History", ToastHistory)],
+            ),
+        ],
+    ),
+    class(
+        "Windows.UI.Notifications.ToastNotification",
+        "windows.ui.notifications.dll",
+        StaticsOnly,
+        &[
+            // IToastNotificationFactory
+            Statics(
+                0x04124B20_82C6_4229_B109_FD9ED4662B53,
+                7,
+                &[(6, "CreateToastNotification", ToastCreateNotification)],
             ),
         ],
     ),

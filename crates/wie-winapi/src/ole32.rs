@@ -13,7 +13,11 @@
 //! code, so this module claims three names of a module it does not own.
 
 use foldhash::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+
+/// Process-wide COM server reference count (`CoAddRefServerProcess` / `CoReleaseServerProcess`).
+static SERVER_PROCESS_REFS: AtomicU32 = AtomicU32::new(0);
 
 use crate::win64_args::arg;
 use crate::{HandlerContext, WinApiHandlerResult};
@@ -250,19 +254,68 @@ pub fn handle_co_get_class_object(ctx: &mut HandlerContext<'_>) -> Result<WinApi
     ctx.finish(u64::from(S_OK))
 }
 
+/// Handles `OLE32.dll!CoResumeClassObjects`.
+pub fn handle_co_resume_class_objects(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.last_error().set_process_last_error(S_OK);
+    ctx.finish(u64::from(S_OK))
+}
+
+/// Handles `OLE32.dll!CoAddRefServerProcess`.
+pub fn handle_co_add_ref_server_process(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let next = SERVER_PROCESS_REFS
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    ctx.finish(u64::from(next))
+}
+
+/// Handles `OLE32.dll!CoReleaseServerProcess`.
+pub fn handle_co_release_server_process(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let prev = SERVER_PROCESS_REFS
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(1))
+        })
+        .unwrap_or(0);
+    ctx.finish(u64::from(prev.saturating_sub(1)))
+}
+
 /// Dispatch table for `ole32.dll`.
 const DISPATCH: &[(&str, crate::soft_dispatch::SoftHandler)] = &[
     ("coregisterclassobject", handle_co_register_class_object),
     ("corevokeclassobject", handle_co_revoke_class_object),
     ("cogetclassobject", handle_co_get_class_object),
+    ("coresumeclassobjects", handle_co_resume_class_objects),
+    ("coaddrefserverprocess", handle_co_add_ref_server_process),
+    ("coreleaseserverprocess", handle_co_release_server_process),
 ];
 
-/// The `ole32.dll` exports this module hosts (three of many).
+/// The `ole32.dll` exports this module hosts.
 pub(crate) const EXPORTS: &[&str] = &[
+    "coaddrefserverprocess",
     "cogetclassobject",
     "coregisterclassobject",
+    "coreleaseserverprocess",
+    "coresumeclassobjects",
     "corevokeclassobject",
 ];
+
+/// Is `library!name` a local-server COM registration export hosted here?
+///
+/// `CoGetClassObject` stays with Wine's guest `ole32.dll` for in-proc COM
+/// servers; registration/revocation/resume/server-refcount are intercepted so
+/// guest factories succeed without an external `rpcss` daemon.
+#[must_use]
+pub(crate) fn is_host_export(library: &str, name: &str) -> bool {
+    library.eq_ignore_ascii_case("ole32.dll")
+        && (name.eq_ignore_ascii_case("CoRegisterClassObject")
+            || name.eq_ignore_ascii_case("CoRevokeClassObject")
+            || name.eq_ignore_ascii_case("CoResumeClassObjects")
+            || name.eq_ignore_ascii_case("CoAddRefServerProcess")
+            || name.eq_ignore_ascii_case("CoReleaseServerProcess"))
+}
 
 /// Soft dispatch for the `ole32.dll` names WIE hosts.
 pub fn dispatch_ole32(

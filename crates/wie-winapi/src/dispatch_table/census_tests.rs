@@ -296,7 +296,7 @@ fn every_census_name_has_a_dispatch_arm() {
 #[test]
 fn every_winrt_library_export_dispatches() {
     let rows = crate::winrt::census();
-    assert_eq!(rows.len(), 40, "one row per WinRT library");
+    assert_eq!(rows.len(), 42, "one row per WinRT library");
     for (library, names) in rows {
         assert!(
             crate::winrt::is_winrt_library(library),

@@ -20,7 +20,7 @@ use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
 const LIBRARY: &str = "shell32.dll";
-const EXPORTS: [&str; 7] = [
+const EXPORTS: [&str; 9] = [
     "ShellExecuteA",
     "ShellExecuteW",
     "ShellExecuteExA",
@@ -28,6 +28,8 @@ const EXPORTS: [&str; 7] = [
     "Shell_NotifyIconA",
     "Shell_NotifyIconW",
     "DllGetClassObject",
+    "SetCurrentProcessExplicitAppUserModelID",
+    "GetCurrentProcessExplicitAppUserModelID",
 ];
 
 /// Any value above 32 is success.
@@ -65,10 +67,68 @@ pub(crate) fn dispatch(
             None => crate::host_exports::fall_through(ctx, LIBRARY, name),
         },
         "Shell_NotifyIconA" | "Shell_NotifyIconW" => crate::desktop::handle_notify_icon(ctx, wide),
+        "SetCurrentProcessExplicitAppUserModelID" => set_app_user_model_id(ctx),
+        "GetCurrentProcessExplicitAppUserModelID" => get_app_user_model_id(ctx),
         "ShellExecuteA" | "ShellExecuteW" => execute(ctx, name, wide),
         _ => execute_info(ctx, name, wide),
     }
     .map(Some)
+}
+
+/// `HRESULT SetCurrentProcessExplicitAppUserModelID(PCWSTR AppID)`.
+fn set_app_user_model_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const S_OK: u64 = 0;
+    const E_INVALIDARG: u64 = 0x8007_0057;
+    let ptr = read_arg(
+        ctx.engine,
+        ArgReg::Rcx,
+        "SetCurrentProcessExplicitAppUserModelID",
+    )?;
+    if ptr == 0 {
+        return ctx.finish(E_INVALIDARG);
+    }
+    let id = read_arg_string(ctx.engine, ptr, true)?;
+    ctx.state.desktop().app_user_model_id = Some(id);
+    ctx.finish(S_OK)
+}
+
+/// `HRESULT GetCurrentProcessExplicitAppUserModelID(PWSTR *AppID)`.
+fn get_app_user_model_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const S_OK: u64 = 0;
+    const E_POINTER: u64 = 0x8000_4003;
+    const E_FAIL: u64 = 0x8000_4005;
+    const E_OUTOFMEMORY: u64 = 0x8007_000E;
+    let out_ptr = read_arg(
+        ctx.engine,
+        ArgReg::Rcx,
+        "GetCurrentProcessExplicitAppUserModelID",
+    )?;
+    if out_ptr == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    write_u64(ctx.engine, out_ptr, 0)?;
+    let id = ctx.state.desktop().app_user_model_id.clone().or_else(|| {
+        let name = ctx.state.process.main_module_file_name.trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    });
+    let Some(id) = id else {
+        return ctx.finish(E_FAIL);
+    };
+    let mut bytes = Vec::new();
+    for unit in id.encode_utf16().chain(std::iter::once(0)) {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let address = ctx
+        .heap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .alloc_coherent(ctx.engine, bytes.len() as u64);
+    if address == 0 {
+        return ctx.finish(E_OUTOFMEMORY);
+    }
+    crate::guest_memory::write_bytes(ctx.engine, address, &bytes)?;
+    write_u64(ctx.engine, out_ptr, address)?;
+    ctx.finish(S_OK)
 }
 
 /// `HINSTANCE ShellExecute(hwnd, verb, file, parameters, directory, show)`.

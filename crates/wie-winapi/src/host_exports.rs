@@ -119,6 +119,7 @@ pub(crate) fn is_host_export(library: &str, name: &str) -> bool {
         || crate::crypt32::is_host_export(library, name)
         || crate::dwmapi::is_host_export(library, name)
         || crate::shell32::is_host_export(library, name)
+        || crate::ole32::is_host_export(library, name)
         || crate::winrt::is_host_export(library, name)
         || crate::d3dcompiler::is_host_export(library, name)
 }
