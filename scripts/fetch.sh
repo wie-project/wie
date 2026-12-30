@@ -17,6 +17,18 @@
 #   godot     — Godot win64 (Vulkan/D3D12/GL3)    [curl + unzip]
 #   ppsspp    — PPSSPP win64 (D3D11/Vulkan/GL)    [curl + unzip]
 #   ilspy     — ILSpy win64 (.NET/WPF/D3D9/DWrite)[curl + unzip]
+#   firefox   — Mozilla Firefox win64 installer   [curl]
+#   chrome    — Google Chrome win64 MSI           [curl]
+#   vlc       — VLC win64 portable (DirectShow)   [curl + unzip]
+#   handbrake — HandBrake win64 portable (.NET)   [curl + unzip]
+#   pot       — pot win64 installer (WebView2)    [curl]
+#   localsend — LocalSend win64 portable (Flutter)[curl + unzip]
+#   github-desktop — GitHub Desktop win64 setup   [curl]
+#   keepassxc — KeePassXC win64 portable (Qt)     [curl + unzip]
+#   notepadpp — Notepad++ win64 portable (Win32)  [curl + unzip]
+#   winrar    — WinRAR win64 installer            [curl]
+#   tightvnc  — TightVNC win64 MSI                [curl]
+#   python    — Python win64 installer            [curl]
 #   wine      — Wine's CRT DLLs into guest-dlls/  [curl + mingw-w64]
 set -euo pipefail
 
@@ -34,6 +46,17 @@ GODOT_VERSION=4.7.2-stable
 PPSSPP_VERSION=1.20.4
 ILSPY_TAG=v11.2
 ILSPY_VERSION=11.2.0.10050
+FIREFOX_VERSION=162.0.2
+VLC_VERSION=3.0.21
+HANDBRAKE_VERSION=1.12.0
+POT_VERSION=3.0.7
+LOCALSEND_VERSION=1.19.1
+GITHUB_DESKTOP_RELEASE=4.0.1-53be01da
+KEEPASSXC_VERSION=2.8.0
+NOTEPADPP_VERSION=8.9.9.1
+WINRAR_VERSION=711
+TIGHTVNC_VERSION=2.8.85
+PYTHON_VERSION=3.14.0
 
 # Wine's PE builds of the C and C++ runtimes, from WineHQ's Debian package. The
 # test gates run guests on them (`wie` itself downloads the published copies,
@@ -551,6 +574,286 @@ fetch_ilspy() {
   file "$EXE"
 }
 
+# ---------------------------------------------------------------- Firefox
+fetch_firefox() {
+  # Mozilla Firefox win64 installer (install with `wie setup`).
+  FORCE="${1:-}"
+  OUT="$DEST/firefox-${FIREFOX_VERSION}-setup.exe"
+
+  if [[ -f "$OUT" && "$FORCE" != "--force" ]]; then
+    echo "firefox already present at $OUT (pass --force to re-fetch)"
+    file "$OUT"
+    exit 0
+  fi
+
+  mkdir -p "$DEST"
+  curl -fL -o "$OUT" \
+    "https://download-installer.cdn.mozilla.net/pub/firefox/releases/${FIREFOX_VERSION}/win64/en-US/Firefox%20Setup%20${FIREFOX_VERSION}.exe"
+
+  echo "downloaded (install with: wie setup $OUT):"
+  file "$OUT"
+}
+
+# ----------------------------------------------------------------- Chrome
+fetch_chrome() {
+  # Google Chrome win64 standalone MSI installer (install with `wie setup`).
+  FORCE="${1:-}"
+  OUT="$DEST/GoogleChromeStandaloneEnterprise64.msi"
+
+  if [[ -f "$OUT" && "$FORCE" != "--force" ]]; then
+    echo "chrome already present at $OUT (pass --force to re-fetch)"
+    file "$OUT"
+    exit 0
+  fi
+
+  mkdir -p "$DEST"
+  curl -fL -o "$OUT" \
+    "https://dl.google.com/chrome/install/GoogleChromeStandaloneEnterprise64.msi"
+
+  echo "downloaded (install with: wie setup $OUT):"
+  file "$OUT"
+}
+
+# -------------------------------------------------------------------- VLC
+fetch_vlc() {
+  # VLC media player win64 portable zip.
+  FORCE="${1:-}"
+  DIR="$DEST/vlc"
+  ASSET="vlc-${VLC_VERSION}-win64.zip"
+  EXISTING="$(find "$DIR" -maxdepth 2 -iname 'vlc.exe' -type f 2>/dev/null | head -n 1 || true)"
+
+  if [[ -n "$EXISTING" && "$FORCE" != "--force" ]]; then
+    echo "vlc already present at $EXISTING (pass --force to re-fetch)"
+    file "$EXISTING"
+    exit 0
+  fi
+
+  TMP="/tmp/vlc-$$"
+  mkdir -p "$TMP" "$DIR"
+  curl -fL -o "$TMP/$ASSET" \
+    "https://get.videolan.org/vlc/${VLC_VERSION}/win64/$ASSET"
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  EXE="$(find "$DIR" -maxdepth 2 -iname 'vlc.exe' -type f | head -n 1)"
+  echo "downloaded:"
+  file "$EXE"
+}
+
+# -------------------------------------------------------------- HandBrake
+fetch_handbrake() {
+  # HandBrake win64 portable zip (.NET/WPF + isolated HTTP worker).
+  FORCE="${1:-}"
+  DIR="$DEST/handbrake"
+  ASSET="HandBrake-${HANDBRAKE_VERSION}-x86_64-Win_GUI.zip"
+  EXE="$DIR/HandBrake.exe"
+
+  if [[ -f "$EXE" && "$FORCE" != "--force" ]]; then
+    echo "handbrake already present at $EXE (pass --force to re-fetch)"
+    file "$EXE"
+    exit 0
+  fi
+
+  TMP="/tmp/handbrake-$$"
+  mkdir -p "$TMP" "$DIR"
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/HandBrake/HandBrake/releases/download/${HANDBRAKE_VERSION}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 HandBrake/HandBrake "${HANDBRAKE_VERSION}" "$ASSET")" \
+    "HandBrake $HANDBRAKE_VERSION"
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  echo "downloaded:"
+  file "$EXE"
+}
+
+# -------------------------------------------------------------------- pot
+fetch_pot() {
+  # pot translator win64 installer (Tauri/WebView2; install with `wie setup`).
+  FORCE="${1:-}"
+  ASSET="pot_${POT_VERSION}_x64-setup.exe"
+  OUT="$DEST/$ASSET"
+
+  if [[ -f "$OUT" && "$FORCE" != "--force" ]]; then
+    echo "pot already present at $OUT (pass --force to re-fetch)"
+    file "$OUT"
+    exit 0
+  fi
+
+  mkdir -p "$DEST"
+  curl -fL -o "$OUT" \
+    "https://github.com/pot-app/pot-desktop/releases/download/${POT_VERSION}/$ASSET"
+
+  echo "downloaded (install with: wie setup $OUT):"
+  file "$OUT"
+}
+
+# -------------------------------------------------------------- LocalSend
+fetch_localsend() {
+  # LocalSend win64 portable zip (Flutter).
+  FORCE="${1:-}"
+  DIR="$DEST/localsend"
+  ASSET="LocalSend-${LOCALSEND_VERSION}-windows-x86-64.zip"
+  EXE="$DIR/localsend_app.exe"
+
+  if [[ -f "$EXE" && "$FORCE" != "--force" ]]; then
+    echo "localsend already present at $EXE (pass --force to re-fetch)"
+    file "$EXE"
+    exit 0
+  fi
+
+  TMP="/tmp/localsend-$$"
+  mkdir -p "$TMP" "$DIR"
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/localsend/localsend/releases/download/v${LOCALSEND_VERSION}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 localsend/localsend "v${LOCALSEND_VERSION}" "$ASSET")" \
+    "LocalSend $LOCALSEND_VERSION"
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  echo "downloaded:"
+  file "$EXE"
+}
+
+# --------------------------------------------------------- GitHub Desktop
+fetch_github_desktop() {
+  # GitHub Desktop win64 installer (Electron; install with `wie setup`).
+  FORCE="${1:-}"
+  OUT="$DEST/GitHubDesktopSetup-x64.exe"
+
+  if [[ -f "$OUT" && "$FORCE" != "--force" ]]; then
+    echo "github-desktop already present at $OUT (pass --force to re-fetch)"
+    file "$OUT"
+    exit 0
+  fi
+
+  mkdir -p "$DEST"
+  curl -fL -o "$OUT" \
+    "https://desktop.githubusercontent.com/releases/${GITHUB_DESKTOP_RELEASE}/GitHubDesktopSetup-x64.exe"
+
+  echo "downloaded (install with: wie setup $OUT):"
+  file "$OUT"
+}
+
+# -------------------------------------------------------------- KeePassXC
+fetch_keepassxc() {
+  # KeePassXC win64 portable zip (Qt).
+  FORCE="${1:-}"
+  DIR="$DEST/keepassxc"
+  ASSET="KeePassXC-${KEEPASSXC_VERSION}-x64.zip"
+  EXISTING="$(find "$DIR" -maxdepth 2 -iname 'KeePassXC.exe' -type f 2>/dev/null | head -n 1 || true)"
+
+  if [[ -n "$EXISTING" && "$FORCE" != "--force" ]]; then
+    echo "keepassxc already present at $EXISTING (pass --force to re-fetch)"
+    file "$EXISTING"
+    exit 0
+  fi
+
+  TMP="/tmp/keepassxc-$$"
+  mkdir -p "$TMP" "$DIR"
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/keepassxreboot/keepassxc/releases/download/${KEEPASSXC_VERSION}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 keepassxreboot/keepassxc "${KEEPASSXC_VERSION}" "$ASSET")" \
+    "KeePassXC $KEEPASSXC_VERSION"
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  EXE="$(find "$DIR" -maxdepth 2 -iname 'KeePassXC.exe' -type f | head -n 1)"
+  echo "downloaded:"
+  file "$EXE"
+}
+
+# -------------------------------------------------------------- Notepad++
+fetch_notepadpp() {
+  # Notepad++ win64 portable zip (Win32/Scintilla).
+  FORCE="${1:-}"
+  DIR="$DEST/notepadpp"
+  ASSET="npp.${NOTEPADPP_VERSION}.portable.x64.zip"
+  EXE="$DIR/notepad++.exe"
+
+  if [[ -f "$EXE" && "$FORCE" != "--force" ]]; then
+    echo "notepadpp already present at $EXE (pass --force to re-fetch)"
+    file "$EXE"
+    exit 0
+  fi
+
+  TMP="/tmp/notepadpp-$$"
+  mkdir -p "$TMP" "$DIR"
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v${NOTEPADPP_VERSION}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 notepad-plus-plus/notepad-plus-plus "v${NOTEPADPP_VERSION}" "$ASSET")" \
+    "Notepad++ $NOTEPADPP_VERSION"
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  echo "downloaded:"
+  file "$EXE"
+}
+
+# ----------------------------------------------------------------- WinRAR
+fetch_winrar() {
+  # WinRAR win64 installer (install with `wie setup`).
+  FORCE="${1:-}"
+  OUT="$DEST/winrar-x64-${WINRAR_VERSION}.exe"
+
+  if [[ -f "$OUT" && "$FORCE" != "--force" ]]; then
+    echo "winrar already present at $OUT (pass --force to re-fetch)"
+    file "$OUT"
+    exit 0
+  fi
+
+  mkdir -p "$DEST"
+  curl -fL -o "$OUT" \
+    "https://www.rarlab.com/rar/winrar-x64-${WINRAR_VERSION}.exe"
+
+  echo "downloaded (install with: wie setup $OUT):"
+  file "$OUT"
+}
+
+# --------------------------------------------------------------- TightVNC
+fetch_tightvnc() {
+  # TightVNC win64 MSI installer (install with `wie setup`).
+  FORCE="${1:-}"
+  OUT="$DEST/tightvnc-${TIGHTVNC_VERSION}-gpl-setup-64bit.msi"
+
+  if [[ -f "$OUT" && "$FORCE" != "--force" ]]; then
+    echo "tightvnc already present at $OUT (pass --force to re-fetch)"
+    file "$OUT"
+    exit 0
+  fi
+
+  mkdir -p "$DEST"
+  curl -fL -o "$OUT" \
+    "https://www.tightvnc.com/download/${TIGHTVNC_VERSION}/tightvnc-${TIGHTVNC_VERSION}-gpl-setup-64bit.msi"
+
+  echo "downloaded (install with: wie setup $OUT):"
+  file "$OUT"
+}
+
+# ----------------------------------------------------------------- Python
+fetch_python() {
+  # Python win64 installer (install with `wie setup`).
+  FORCE="${1:-}"
+  OUT="$DEST/python-${PYTHON_VERSION}-amd64.exe"
+
+  if [[ -f "$OUT" && "$FORCE" != "--force" ]]; then
+    echo "python already present at $OUT (pass --force to re-fetch)"
+    file "$OUT"
+    exit 0
+  fi
+
+  mkdir -p "$DEST"
+  curl -fL -o "$OUT" \
+    "https://www.python.org/ftp/python/${PYTHON_VERSION}/python-${PYTHON_VERSION}-amd64.exe"
+
+  echo "downloaded (install with: wie setup $OUT):"
+  file "$OUT"
+}
+
 # ------------------------------------------------------------------ main
 # ------------------------------------------------------------------- Wine
 fetch_wine() {
@@ -614,6 +917,18 @@ main() {
       echo "  godot     — Godot v$GODOT_VERSION win64 (Vulkan/D3D12/GL3)  [curl + unzip]"
       echo "  ppsspp    — PPSSPP v$PPSSPP_VERSION win64 (D3D11/Vulkan/GL)  [curl + unzip]"
       echo "  ilspy     — ILSpy v$ILSPY_VERSION win64 (.NET/WPF/D3D9/DWrite)  [curl + unzip]"
+      echo "  firefox   — Mozilla Firefox v$FIREFOX_VERSION win64 installer  [curl]"
+      echo "  chrome    — Google Chrome win64 standalone MSI  [curl]"
+      echo "  vlc       — VLC v$VLC_VERSION win64 portable  [curl + unzip]"
+      echo "  handbrake — HandBrake v$HANDBRAKE_VERSION win64 portable  [curl + unzip]"
+      echo "  pot       — pot v$POT_VERSION win64 installer (WebView2)  [curl]"
+      echo "  localsend — LocalSend v$LOCALSEND_VERSION win64 portable  [curl + unzip]"
+      echo "  github-desktop — GitHub Desktop ($GITHUB_DESKTOP_RELEASE) win64 setup  [curl]"
+      echo "  keepassxc — KeePassXC v$KEEPASSXC_VERSION win64 portable  [curl + unzip]"
+      echo "  notepadpp — Notepad++ v$NOTEPADPP_VERSION win64 portable  [curl + unzip]"
+      echo "  winrar    — WinRAR $WINRAR_VERSION win64 installer  [curl]"
+      echo "  tightvnc  — TightVNC v$TIGHTVNC_VERSION win64 MSI  [curl]"
+      echo "  python    — Python v$PYTHON_VERSION win64 installer  [curl]"
       echo "  wine      — Wine $WINE_VERSION CRT DLLs into guest-dlls/wine  [curl + mingw-w64]"
       echo
       echo "Fetch one:  ./scripts/fetch.sh <app>"
@@ -645,6 +960,42 @@ main() {
       ;;
     ilspy | dotnet)
       fetch_ilspy "$force"
+      ;;
+    firefox)
+      fetch_firefox "$force"
+      ;;
+    chrome | google-chrome)
+      fetch_chrome "$force"
+      ;;
+    vlc)
+      fetch_vlc "$force"
+      ;;
+    handbrake)
+      fetch_handbrake "$force"
+      ;;
+    pot)
+      fetch_pot "$force"
+      ;;
+    localsend)
+      fetch_localsend "$force"
+      ;;
+    github-desktop | githubdesktop)
+      fetch_github_desktop "$force"
+      ;;
+    keepassxc)
+      fetch_keepassxc "$force"
+      ;;
+    notepadpp | notepad++ | npp)
+      fetch_notepadpp "$force"
+      ;;
+    winrar)
+      fetch_winrar "$force"
+      ;;
+    tightvnc)
+      fetch_tightvnc "$force"
+      ;;
+    python)
+      fetch_python "$force"
       ;;
     wine)
       fetch_wine "$force"
