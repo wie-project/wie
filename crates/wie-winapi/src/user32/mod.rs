@@ -1088,9 +1088,14 @@ pub(crate) const EXPORTS: &[&str] = &[
     "dialogboxindirectparamw",
     "dialogboxparamw",
     "drawedge",
+    "drawicon",
     "drawicona",
     "drawiconex",
     "drawiconw",
+    "copyacceleratortablew",
+    "evaluateproximitytopolygon",
+    "evaluateproximitytorect",
+    "loadkeyboardlayoutw",
     "enumchildwindows",
     "enumdisplaysettingsa",
     "enumdisplaysettingsexw",
@@ -1426,7 +1431,11 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "setthreaddpiawarenesscontext" => stubs::handle_set_thread_dpi_awareness_context,
 
-        "getkeyboardlayout" => stubs::handle_get_keyboard_layout,
+        "getkeyboardlayout" | "loadkeyboardlayoutw" => stubs::handle_get_keyboard_layout,
+
+        "copyacceleratortablew" | "evaluateproximitytopolygon" | "evaluateproximitytorect" => {
+            |ctx| ctx.finish(0)
+        }
 
         "activatekeyboardlayout" => stubs::handle_activate_keyboard_layout,
 

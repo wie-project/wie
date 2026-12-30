@@ -223,6 +223,7 @@ crate::soft_dispatch::soft_exports! {
     ("immgetdescriptionw", handle_imm_set_false),
     ("immgetimefilenamew", handle_imm_get_ime_file_name_a),
     ("immgetproperty", handle_imm_set_false),
+    ("immescapew", handle_imm_set_false),
 }
 
 /// Dispatch an `IMM32.dll` export by name (case-insensitive).
