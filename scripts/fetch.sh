@@ -30,6 +30,12 @@
 #   tightvnc  — TightVNC win64 MSI                [curl]
 #   python    — Python win64 installer            [curl]
 #   kyty      — Kyty PS4/PS5 emulator win64       [curl + unzip]
+#   obs       — OBS Studio win64 portable (Qt/D3D11/MF) [curl + unzip]
+#   pcsx2     — PCSX2 PS2 emulator win64 (Qt/D3D12/Vk)  [curl + p7zip]
+#   sharex    — ShareX win64 portable (.NET/WinForms)   [curl + unzip]
+#   shotcut   — Shotcut video editor win64 (Qt/MLT)     [curl + unzip]
+#   wezterm   — WezTerm win64 portable (ConPTY/GL/EGL)  [curl + unzip]
+#   x64dbg    — x64dbg debugger win64 (Win32/DbgHelp)   [curl + unzip]
 #   wine      — Wine's CRT DLLs into guest-dlls/  [curl + mingw-w64]
 set -euo pipefail
 
@@ -59,6 +65,13 @@ WINRAR_VERSION=711
 TIGHTVNC_VERSION=2.8.85
 PYTHON_VERSION=3.14.0
 KYTY_VERSION=0.2.0
+OBS_VERSION=33.1.0
+PCSX2_VERSION=2.8.2
+SHAREX_VERSION=22.5.0
+SHOTCUT_VERSION=26.11.15
+WEZTERM_VERSION=20240203-110809-5046fc22
+X64DBG_TAG=2026.05.27
+X64DBG_ASSET=snapshot_2026-05-27_12-11.zip
 
 # Wine's PE builds of the C and C++ runtimes, from WineHQ's Debian package. The
 # test gates run guests on them (`wie` itself downloads the published copies,
@@ -881,6 +894,179 @@ fetch_kyty() {
   file "$EXE"
 }
 
+# ------------------------------------------------------------- OBS Studio
+fetch_obs() {
+  # OBS Studio win64 portable zip (Qt6/D3D11/DXGI/WASAPI/Media Foundation/FFmpeg).
+  FORCE="${1:-}"
+  DIR="$DEST/obs"
+  ASSET="OBS-Studio-${OBS_VERSION}-Windows-x64.zip"
+  EXE="$DIR/bin/64bit/obs64.exe"
+
+  if [[ -f "$EXE" && "$FORCE" != "--force" ]]; then
+    echo "obs already present at $EXE (pass --force to re-fetch)"
+    file "$EXE"
+    exit 0
+  fi
+
+  TMP="/tmp/obs-$$"
+  mkdir -p "$TMP" "$DIR"
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/obsproject/obs-studio/releases/download/${OBS_VERSION}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 obsproject/obs-studio "${OBS_VERSION}" "$ASSET")" \
+    "OBS Studio $OBS_VERSION"
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  echo "downloaded:"
+  file "$EXE"
+}
+
+# ------------------------------------------------------------------ PCSX2
+fetch_pcsx2() {
+  # PCSX2 PS2 emulator win64 portable .7z (Qt6/D3D11/D3D12/Vulkan/XInput/SDL).
+  FORCE="${1:-}"
+  DIR="$DEST/pcsx2"
+  ASSET="pcsx2-v${PCSX2_VERSION}-windows-x64-Qt.7z"
+  EXE="$DIR/pcsx2-qt.exe"
+
+  if [[ -f "$EXE" && "$FORCE" != "--force" ]]; then
+    echo "pcsx2 already present at $EXE (pass --force to re-fetch)"
+    file "$EXE"
+    exit 0
+  fi
+
+  if ! command -v 7za &>/dev/null; then
+    echo "Installing p7zip (needed to unpack the PCSX2 archive)…"
+    brew install p7zip
+  fi
+
+  TMP="/tmp/pcsx2-$$"
+  mkdir -p "$TMP" "$DIR"
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/PCSX2/pcsx2/releases/download/v${PCSX2_VERSION}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 PCSX2/pcsx2 "v${PCSX2_VERSION}" "$ASSET")" \
+    "PCSX2 $PCSX2_VERSION"
+  7za x -y -o"$DIR" "$TMP/$ASSET" >/dev/null
+  rm -rf "$TMP"
+
+  echo "downloaded:"
+  file "$EXE"
+}
+
+# ----------------------------------------------------------------- ShareX
+fetch_sharex() {
+  # ShareX win64 portable zip (.NET/WinForms/GDI+/DWM/Shell/Hotkeys).
+  FORCE="${1:-}"
+  DIR="$DEST/sharex"
+  ASSET="ShareX-${SHAREX_VERSION}-portable-x64.zip"
+  EXE="$DIR/ShareX.exe"
+
+  if [[ -f "$EXE" && "$FORCE" != "--force" ]]; then
+    echo "sharex already present at $EXE (pass --force to re-fetch)"
+    file "$EXE"
+    exit 0
+  fi
+
+  TMP="/tmp/sharex-$$"
+  mkdir -p "$TMP" "$DIR"
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/ShareX/ShareX/releases/download/v${SHAREX_VERSION}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 ShareX/ShareX "v${SHAREX_VERSION}" "$ASSET")" \
+    "ShareX $SHAREX_VERSION"
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  echo "downloaded:"
+  file "$EXE"
+}
+
+# ---------------------------------------------------------------- Shotcut
+fetch_shotcut() {
+  # Shotcut video editor win64 portable zip (Qt6/MLT/FFmpeg/OpenGL/D3D11).
+  FORCE="${1:-}"
+  DIR="$DEST/shotcut"
+  ASSET="shotcut-win64-${SHOTCUT_VERSION}.zip"
+  EXISTING="$(find "$DIR" -maxdepth 2 -iname 'shotcut.exe' -type f 2>/dev/null | head -n 1 || true)"
+
+  if [[ -n "$EXISTING" && "$FORCE" != "--force" ]]; then
+    echo "shotcut already present at $EXISTING (pass --force to re-fetch)"
+    file "$EXISTING"
+    exit 0
+  fi
+
+  TMP="/tmp/shotcut-$$"
+  mkdir -p "$TMP" "$DIR"
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/mltframework/shotcut/releases/download/v${SHOTCUT_VERSION}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 mltframework/shotcut "v${SHOTCUT_VERSION}" "$ASSET")" \
+    "Shotcut $SHOTCUT_VERSION"
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  EXE="$(find "$DIR" -maxdepth 2 -iname 'shotcut.exe' -type f | head -n 1)"
+  echo "downloaded:"
+  file "$EXE"
+}
+
+# ---------------------------------------------------------------- WezTerm
+fetch_wezterm() {
+  # WezTerm win64 portable zip (Rust/ConPTY/DirectWrite/OpenGL/EGL/Schannel).
+  FORCE="${1:-}"
+  DIR="$DEST/wezterm"
+  ASSET="WezTerm-windows-${WEZTERM_VERSION}.zip"
+  EXISTING="$(find "$DIR" -maxdepth 2 -iname 'wezterm-gui.exe' -type f 2>/dev/null | head -n 1 || true)"
+
+  if [[ -n "$EXISTING" && "$FORCE" != "--force" ]]; then
+    echo "wezterm already present at $EXISTING (pass --force to re-fetch)"
+    file "$EXISTING"
+    exit 0
+  fi
+
+  TMP="/tmp/wezterm-$$"
+  mkdir -p "$TMP" "$DIR"
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/wezterm/wezterm/releases/download/${WEZTERM_VERSION}/$ASSET"
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  EXE="$(find "$DIR" -maxdepth 2 -iname 'wezterm-gui.exe' -type f | head -n 1)"
+  echo "downloaded:"
+  file "$EXE"
+}
+
+# ----------------------------------------------------------------- x64dbg
+fetch_x64dbg() {
+  # x64dbg debugger win64 portable zip (Win32/Qt/DbgHelp/Toolhelp/Psapi/Debug APIs).
+  FORCE="${1:-}"
+  DIR="$DEST/x64dbg"
+  ASSET="$X64DBG_ASSET"
+  EXISTING="$(find "$DIR" -maxdepth 3 -iname 'x64dbg.exe' -type f 2>/dev/null | head -n 1 || true)"
+
+  if [[ -n "$EXISTING" && "$FORCE" != "--force" ]]; then
+    echo "x64dbg already present at $EXISTING (pass --force to re-fetch)"
+    file "$EXISTING"
+    exit 0
+  fi
+
+  TMP="/tmp/x64dbg-$$"
+  mkdir -p "$TMP" "$DIR"
+  curl -fL -o "$TMP/$ASSET" \
+    "https://github.com/x64dbg/x64dbg/releases/download/${X64DBG_TAG}/$ASSET"
+  verify_sha256 "$TMP/$ASSET" \
+    "$(release_asset_sha256 x64dbg/x64dbg "${X64DBG_TAG}" "$ASSET")" \
+    "x64dbg $X64DBG_TAG"
+  unzip -q -o "$TMP/$ASSET" -d "$DIR"
+  rm -rf "$TMP"
+
+  EXE="$(find "$DIR" -maxdepth 3 -iname 'x64dbg.exe' -type f | head -n 1)"
+  echo "downloaded:"
+  file "$EXE"
+}
+
 # ------------------------------------------------------------------ main
 # ------------------------------------------------------------------- Wine
 fetch_wine() {
@@ -957,6 +1143,12 @@ main() {
       echo "  tightvnc  — TightVNC v$TIGHTVNC_VERSION win64 MSI  [curl]"
       echo "  python    — Python v$PYTHON_VERSION win64 installer  [curl]"
       echo "  kyty      — Kyty v$KYTY_VERSION PS4/PS5 emulator win64  [curl + unzip]"
+      echo "  obs       — OBS Studio v$OBS_VERSION win64 portable (Qt/D3D11/MF)  [curl + unzip]"
+      echo "  pcsx2     — PCSX2 v$PCSX2_VERSION PS2 emulator win64 (Qt/D3D12/Vk)  [curl + p7zip]"
+      echo "  sharex    — ShareX v$SHAREX_VERSION win64 portable (.NET/WinForms)  [curl + unzip]"
+      echo "  shotcut   — Shotcut v$SHOTCUT_VERSION video editor win64 (Qt/MLT)  [curl + unzip]"
+      echo "  wezterm   — WezTerm $WEZTERM_VERSION win64 portable (ConPTY/GL/EGL)  [curl + unzip]"
+      echo "  x64dbg    — x64dbg $X64DBG_TAG debugger win64 (Win32/DbgHelp)  [curl + unzip]"
       echo "  wine      — Wine $WINE_VERSION CRT DLLs into guest-dlls/wine  [curl + mingw-w64]"
       echo
       echo "Fetch one:  ./scripts/fetch.sh <app>"
@@ -1027,6 +1219,24 @@ main() {
       ;;
     kyty | kytyps5 | kityps5)
       fetch_kyty "$force"
+      ;;
+    obs | obs-studio)
+      fetch_obs "$force"
+      ;;
+    pcsx2)
+      fetch_pcsx2 "$force"
+      ;;
+    sharex)
+      fetch_sharex "$force"
+      ;;
+    shotcut)
+      fetch_shotcut "$force"
+      ;;
+    wezterm)
+      fetch_wezterm "$force"
+      ;;
+    x64dbg)
+      fetch_x64dbg "$force"
       ;;
     wine)
       fetch_wine "$force"
