@@ -336,7 +336,7 @@ const FAKE_DISK_GIB: u64 = 1024 * 1024 * 1024;
 const LOGICAL_DRIVE_TCHARS: u32 = 4;
 
 pub mod actctx;
-mod apc;
+pub(crate) mod apc;
 pub mod clock;
 mod compat;
 pub(crate) use compat::EXPORTS as COMPAT_EXPORTS;
@@ -1941,7 +1941,14 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
             handle_accepted_locale
         }
 
-        "waitformultipleobjectsex" => handle_wait_for_multiple_objects,
+        "waitformultipleobjectsex" => |ctx| {
+            if crate::win64_args::arg(&mut *ctx.engine, 4)? & 0xffff_ffff != 0
+                && let Some(result) = apc::drain_ready_apcs(ctx)?
+            {
+                return Ok(result);
+            }
+            handle_wait_for_multiple_objects(ctx)
+        },
 
         "createeventexw" => ipc::handle_create_event_ex_w,
 

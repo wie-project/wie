@@ -657,9 +657,15 @@ pub fn handle_msg_wait_for_multiple_objects_ex(
     let timeout_raw = engine.read_r8()?;
     let timeout_ms = u32::try_from(timeout_raw & u64::from(u32::MAX)).unwrap_or(0);
     let wake_mask = u32::try_from(engine.read_r9()? & u64::from(u32::MAX)).unwrap_or(0);
+    const MWMO_ALERTABLE: u32 = 0x0002;
     let flags = crate::win64_args::arg(engine, 4)
         .map(|raw| u32::try_from(raw & 0xffff_ffff).unwrap_or(0))
         .unwrap_or(0);
+    if flags & MWMO_ALERTABLE != 0
+        && let Some(result) = crate::kernel32::apc::drain_ready_apcs(ctx)?
+    {
+        return Ok(result);
+    }
     msg_wait_common(
         ctx,
         count,

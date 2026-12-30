@@ -1147,11 +1147,16 @@ pub fn handle_query_depth_slist(ctx: &mut HandlerContext<'_>) -> Result<WinApiHa
     ctx.finish(depth)
 }
 
-/// Handles `KERNEL32.dll!WaitForSingleObjectEx` — same semantics as
-/// `WaitForSingleObject`; the `bAlertable` flag is accepted and ignored.
+/// Handles `KERNEL32.dll!WaitForSingleObjectEx` — drains queued user APCs when
+/// `bAlertable` is set, otherwise delegates to `WaitForSingleObject`.
 pub fn handle_wait_for_single_object_ex(
     ctx: &mut HandlerContext<'_>,
 ) -> Result<WinApiHandlerResult> {
+    if ctx.engine.read_r8()? & 0xffff_ffff != 0
+        && let Some(result) = super::apc::drain_ready_apcs(ctx)?
+    {
+        return Ok(result);
+    }
     handle_wait_for_single_object(ctx)
 }
 pub fn handle_release_semaphore(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

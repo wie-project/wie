@@ -275,6 +275,8 @@ struct PendingPipeRead {
     /// `CancelIo` asked for it: finish with `ERROR_OPERATION_ABORTED` even when
     /// bytes are available.
     cancelled: bool,
+    /// `ReadFileEx` completion routine: `(caller_tid, lpCompletionRoutine)`.
+    routine: Option<(u32, u64)>,
 }
 
 /// One overlapped `WriteFile` whose bytes do not fit the pipe's buffer yet.
@@ -2254,6 +2256,16 @@ fn complete_pending_pipe_read(engine: &mut dyn CpuEngine, state: &mut WinApiStat
         }
     }
     write_overlapped(engine, read.overlapped, packet_ntstatus(status), bytes);
+    if let Some((tid, routine)) = read.routine {
+        state.os_floor().apcs.push(
+            tid,
+            super::apc::Apc {
+                routine,
+                args: [u64::from(status), u64::from(bytes), read.overlapped],
+            },
+        );
+        return;
+    }
     signal_overlapped_event(engine, state, read.overlapped);
     push_pipe_packet(
         state,
@@ -3537,12 +3549,120 @@ fn arm_pipe_read(
             end: record.end,
             read_mode_byte: record.read_mode_byte,
             cancelled: false,
+            routine: None,
         },
     );
     arm_pipe_waker(ctx.state, record.instance, record.end, port);
     service_port_reads(&mut *ctx.engine, ctx.state, port);
     ctx.state.set_last_error(ERROR_IO_PENDING);
     ctx.finish(0)
+}
+
+/// Handles `KERNEL32.dll!ReadFileEx(hFile, lpBuffer, nNumberOfBytesToRead,
+/// lpOverlapped, lpCompletionRoutine)` for named pipes.
+///
+/// Arms an overlapped read whose completion queues `lpCompletionRoutine` as a
+/// user APC on the calling thread (`SleepEx` / alertable wait), and returns
+/// `TRUE` on async launch as Windows specifies.
+pub(crate) fn handle_read_file_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let buffer_va = ctx.engine.read_rdx()?;
+    let to_read = ctx.engine.read_r8()? & 0xffff_ffff;
+    let overlapped = ctx.engine.read_r9()?;
+    let routine = arg(&mut *ctx.engine, 4)?;
+    let requested = usize::try_from(to_read).unwrap_or(0);
+    if (requested != 0 && buffer_va == 0) || overlapped == 0 {
+        ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    let Some(record) = ctx.state.kernel.sync.named_pipe(handle).copied() else {
+        ctx.state.set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+        return ctx.finish(0);
+    };
+    let tid = ctx.state.current_tid();
+    write_overlapped(&mut *ctx.engine, overlapped, STATUS_PENDING, 0);
+    let _replaced = ctx.state.os_floor().pending_pipe_reads.insert(
+        handle,
+        PendingPipeRead {
+            port: NO_PORT,
+            key: 0,
+            overlapped,
+            buffer_va,
+            to_read: requested,
+            instance: record.instance,
+            end: record.end,
+            read_mode_byte: record.read_mode_byte,
+            cancelled: false,
+            routine: (routine != 0).then_some((tid, routine)),
+        },
+    );
+    arm_pipe_waker(ctx.state, record.instance, record.end, NO_PORT);
+    service_port_reads(&mut *ctx.engine, ctx.state, NO_PORT);
+    ctx.state.set_last_error(0);
+    ctx.finish(1)
+}
+
+/// Handles `KERNEL32.dll!WriteFileEx(hFile, lpBuffer, nNumberOfBytesToWrite,
+/// lpOverlapped, lpCompletionRoutine)` for named pipes.
+///
+/// Writes bytes into the pipe ring, wakes any blocked readers, updates
+/// `lpOverlapped`, and queues `lpCompletionRoutine` as a user APC on the
+/// calling thread.
+pub(crate) fn handle_write_file_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    let buffer_va = ctx.engine.read_rdx()?;
+    let to_write = ctx.engine.read_r8()? & 0xffff_ffff;
+    let overlapped = ctx.engine.read_r9()?;
+    let routine = arg(&mut *ctx.engine, 4)?;
+    let requested = usize::try_from(to_write).unwrap_or(0);
+    if (requested != 0 && buffer_va == 0) || overlapped == 0 {
+        ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    if ctx.state.kernel.sync.named_pipe(handle).is_none() {
+        ctx.state.set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+        return ctx.finish(0);
+    }
+    let mut bytes = vec![0_u8; requested];
+    if requested > 0 {
+        ctx.engine.mem_read(buffer_va, &mut bytes)?;
+    }
+    let Some(outcome) = with_pipe(ctx.state, handle, |record, pipe| {
+        if let Some(error) = peer_write_failure(record.end, pipe) {
+            return Err(error);
+        }
+        let ring = match record.end {
+            PipeEnd::Server => &mut pipe.to_client,
+            PipeEnd::Client => &mut pipe.to_server,
+        };
+        ring.push(&bytes);
+        Ok((bytes.len(), pipe.wake_end(record.end.peer())))
+    }) else {
+        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+        return ctx.finish(0);
+    };
+    let (written, wake) = match outcome {
+        Ok(res) => res,
+        Err(error) => {
+            ctx.state.set_last_error(error);
+            return ctx.finish(0);
+        }
+    };
+    wake.send();
+    let written_u32 = u32::try_from(written).unwrap_or(u32::MAX);
+    write_overlapped(&mut *ctx.engine, overlapped, 0, written_u32);
+    if routine != 0 {
+        let tid = ctx.state.current_tid();
+        ctx.state.os_floor().apcs.push(
+            tid,
+            super::apc::Apc {
+                routine,
+                args: [0, u64::from(written_u32), overlapped],
+            },
+        );
+    }
+    ctx.state.set_last_error(0);
+    ctx.finish(1)
 }
 
 /// `WriteFile` on a pipe end.

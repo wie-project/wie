@@ -60,6 +60,40 @@ impl ApcQueues {
     }
 }
 
+/// Service portless overlapped I/O and run any queued user APCs for the
+/// current thread, returning `WAIT_IO_COMPLETION` when at least one ran.
+pub(crate) fn drain_ready_apcs(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<Option<WinApiHandlerResult>> {
+    let tid = ctx.state.current_tid();
+    super::os_floor::service_portless(&mut *ctx.engine, ctx.state);
+    let ready: Vec<Apc> = ctx
+        .state
+        .os_floor()
+        .apcs
+        .threads
+        .entry(tid)
+        .or_default()
+        .pending
+        .drain(..)
+        .collect();
+    if ready.is_empty() {
+        return Ok(None);
+    }
+    let calls: Vec<(u64, [u64; 4])> = ready
+        .iter()
+        .map(|apc| {
+            let [first, second, third] = apc.args;
+            (apc.routine, [first, second, third, 0])
+        })
+        .collect();
+    Ok(Some(crate::dll_lifecycle::call_then_return(
+        ctx,
+        &calls,
+        WAIT_IO_COMPLETION,
+    )?))
+}
+
 /// `DWORD QueueUserAPC(PAPCFUNC pfnAPC, HANDLE hThread, ULONG_PTR dwData)`
 pub(crate) fn handle_queue_user_apc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let routine = ctx.engine.read_rcx()?;
