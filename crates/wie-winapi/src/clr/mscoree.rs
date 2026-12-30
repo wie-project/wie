@@ -64,10 +64,21 @@ const HRESULT_INVALID_PARAMETER: u64 = 0x8007_0057;
 /// results are `u32` rather than HRESULTs.
 const TRUE_VALUE: u64 = 1;
 
+/// `HRESULT MetaDataGetDispenser(REFCLSID, REFIID, LPVOID *ppv)` — exported by
+/// `rometadata.dll` and `mscoree.dll`; WIE has no WinMD metadata dispenser.
+fn handle_metadata_get_dispenser(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let out_va = ctx.engine.read_r8()?;
+    if out_va != 0 {
+        write_u64(ctx.engine, out_va, 0)?;
+    }
+    ctx.finish(CLASS_E_CLASSNOTAVAILABLE)
+}
+
 crate::soft_dispatch::soft_exports! {
     ("_corexemain", handle_cor_exe_main),
     ("_corexemain2", handle_cor_exe_main2),
     ("_cordllmain", handle_cor_dll_main),
+    ("metadatagetdispenser", handle_metadata_get_dispenser),
     ("corexitprocess", handle_cor_exit_process),
     ("clrcreateinstance", handle_clr_create_instance),
     ("corbindtoruntimeex", handle_cor_bind_to_runtime_ex),

@@ -1061,6 +1061,8 @@ crate::soft_dispatch::soft_exports! {
     ("dwmenablemmcss", handle_s_ok),
     ("dwmflush", handle_dwm_flush),
     ("dwmpenableddasupport", handle_s_ok),
+    ("dcompprivate1038", handle_e_notimpl),
+    ("dcompprivate1040", handle_e_notimpl),
     ("serializeeffectdescription", handle_e_notimpl),
 }
 

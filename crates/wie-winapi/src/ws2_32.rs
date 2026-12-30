@@ -1224,7 +1224,12 @@ pub(crate) const ORDINALS: &[(u16, &str)] = &[
     (21, "setsockopt"),
     (22, "shutdown"),
     (23, "socket"),
+    (51, "gethostbyaddr"),
     (52, "gethostbyname"),
+    (53, "getprotobyname"),
+    (54, "getprotobynumber"),
+    (55, "getservbyname"),
+    (56, "getservbyport"),
     (57, "gethostname"),
     (101, "wsaasyncselect"),
     (111, "wsagetlasterror"),
@@ -1241,6 +1246,80 @@ pub(crate) fn ordinal_export(ordinal: u16) -> Option<&'static str> {
         .iter()
         .find(|(published, _)| *published == ordinal)
         .map(|(_, name)| *name)
+}
+
+/// Write a `struct protoent { char *p_name; char **p_aliases; short p_proto; }`
+/// into the process heap and return its guest VA, or 0 on allocation failure.
+fn write_protoent(
+    ctx: &mut HandlerContext<'_>,
+    name: &str,
+    proto: i16,
+) -> Result<WinApiHandlerResult> {
+    const WSAENOBUFS: u32 = 10055;
+    // Layout: [protoent (24 bytes)] [NULL alias ptr (8 bytes)] [name + NUL].
+    let total = u64::try_from(32 + name.len() + 1).unwrap_or(64);
+    let base = crate::kernel32::allocate_fake_heap_block(ctx.engine, &ctx.heap, total);
+    if base == 0 {
+        return finish_wsa_error(ctx.engine, ctx.state, WSAENOBUFS);
+    }
+    let aliases_va = base.saturating_add(24);
+    let name_va = base.saturating_add(32);
+    write_u64(ctx.engine, base, name_va)?;
+    write_u64(ctx.engine, base.saturating_add(8), aliases_va)?;
+    write_u16(ctx.engine, base.saturating_add(16), proto.cast_unsigned())?;
+    write_u64(ctx.engine, aliases_va, 0)?;
+    let mut bytes = name.as_bytes().to_vec();
+    bytes.push(0);
+    ctx.engine.mem_write(name_va, &bytes)?;
+    ctx.state.process.last_error = 0;
+    finish(ctx.engine, base)
+}
+
+/// `struct protoent *getprotobyname(const char *name)`.
+fn handle_getprotobyname(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const WSANO_DATA: u32 = 11004;
+    let name_va = ctx.engine.read_rcx()?;
+    if name_va == 0 {
+        ctx.state.process.last_error = WSANO_DATA;
+        return finish(ctx.engine, 0);
+    }
+    let name = read_ansi_string_from_cpu(ctx.engine, name_va, 64)?;
+    let found = match name.to_ascii_lowercase().as_str() {
+        "ip" => Some(("ip", 0_i16)),
+        "icmp" => Some(("icmp", 1)),
+        "igmp" => Some(("igmp", 2)),
+        "tcp" => Some(("tcp", 6)),
+        "udp" => Some(("udp", 17)),
+        "ipv6" => Some(("ipv6", 41)),
+        "icmpv6" | "ipv6-icmp" => Some(("ipv6-icmp", 58)),
+        _ => None,
+    };
+    let Some((canon, proto)) = found else {
+        ctx.state.process.last_error = WSANO_DATA;
+        return finish(ctx.engine, 0);
+    };
+    write_protoent(ctx, canon, proto)
+}
+
+/// `struct protoent *getprotobynumber(int number)`.
+fn handle_getprotobynumber(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const WSANO_DATA: u32 = 11004;
+    let number = low_u32(ctx.engine.read_rcx()?, "getprotobynumber")?.cast_signed();
+    let found = match number {
+        0 => Some(("ip", 0_i16)),
+        1 => Some(("icmp", 1)),
+        2 => Some(("igmp", 2)),
+        6 => Some(("tcp", 6)),
+        17 => Some(("udp", 17)),
+        41 => Some(("ipv6", 41)),
+        58 => Some(("ipv6-icmp", 58)),
+        _ => None,
+    };
+    let Some((canon, proto)) = found else {
+        ctx.state.process.last_error = WSANO_DATA;
+        return finish(ctx.engine, 0);
+    };
+    write_protoent(ctx, canon, proto)
 }
 
 /// `int gethostname(char *name, int namelen)`.
@@ -1315,6 +1394,8 @@ crate::soft_dispatch::soft_exports! {
     ("getnameinfo", handle_getnameinfo),
     ("getnameinfow", handle_getnameinfo_w),
     ("getpeername", handle_getpeername),
+    ("getprotobyname", handle_getprotobyname),
+    ("getprotobynumber", handle_getprotobynumber),
     ("getservbyname", handle_getservbyname),
     ("getservbyport", handle_getservbyport),
     ("getsockname", handle_getsockname),

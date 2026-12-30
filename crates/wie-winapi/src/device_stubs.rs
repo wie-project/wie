@@ -131,6 +131,8 @@ crate::soft_dispatch::soft_exports! {
     ("bluetoothisconnectable", ble::handle_is_connectable),
     ("bluetoothisdiscoverable", ble::handle_is_discoverable),
     // WINSCARD.dll
+    ("g_rgscardt0pci", scard::handle_success),
+    ("g_rgscardt1pci", scard::handle_success),
     ("scardbegintransaction", scard::handle_success),
     ("scardcancel", scard::handle_cancel),
     ("scardconnecta", scard::handle_connect),

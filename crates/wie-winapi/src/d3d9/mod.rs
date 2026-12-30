@@ -1114,6 +1114,19 @@ pub fn handle_create_device(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandle
     ctx.finish(return_value)
 }
 
+crate::soft_dispatch::soft_exports! {
+    ("d3dperf_beginevent", handle_d3dperf_noop),
+    ("d3dperf_endevent", handle_d3dperf_noop),
+    ("d3dperf_getstatus", handle_d3dperf_noop),
+    ("d3dperf_setmarker", handle_d3dperf_noop),
+}
+
+/// PIX performance marker exports (`D3DPERF_*`): no profiler is attached, so
+/// return 0.
+fn handle_d3dperf_noop(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::gpu_mode_from_value;
