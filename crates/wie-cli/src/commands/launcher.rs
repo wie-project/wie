@@ -6,10 +6,12 @@
 //! bundle, because macOS takes a process for the application its executable's
 //! path lies in.
 
-use crate::gui::identity::{GuiIdentity, icns};
+use crate::gui::identity::{GuiIdentity, decode_ico, icns};
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::{Path, PathBuf};
+use wie_pe::identity::NameSource;
+use wie_pe::resources::RgbaImage;
 
 /// Names the installed folder a bundle starts. Only a bundle that has it is ever
 /// replaced or removed.
@@ -52,8 +54,16 @@ pub(super) fn create(
     remove(applications, program_dir)?;
 
     let identity = GuiIdentity::load(exe);
+    // When the executable has no VERSIONINFO resource (NameSource::ExeStem),
+    // prefer the installed app name (`folder`, e.g. `kyty`) over a generic exe
+    // filename like `launcher.exe`.
+    let raw_name = if identity.name_source == NameSource::ExeStem {
+        folder
+    } else {
+        identity.name.as_str()
+    };
     // Finder shows a ':' as '/', and hides a name that starts with a dot.
-    let name = identity.name.replace(['/', ':'], "-");
+    let name = raw_name.replace(['/', ':'], "-");
     let name = name.trim_matches(['.', ' ']);
     let name = if name.is_empty() { folder } else { name };
     let display_name = if name.ends_with(" (WIE)") {
@@ -66,28 +76,104 @@ pub(super) fn create(
         bail!("{} exists and is not WIE's", bundle.display());
     }
 
-    let macos = bundle.join("Contents/MacOS");
-    let resources = bundle.join("Contents/Resources");
-    fs::create_dir_all(&macos)?;
-    fs::create_dir_all(&resources)?;
-    // First, so that a bundle left half made is still known as ours.
-    fs::write(
-        bundle.join(MARKER),
-        program_dir.as_os_str().as_encoded_bytes(),
-    )?;
-    fs::write(bundle.join(NAME_FILE), &display_name)?;
-    // Copy (APFS copy-on-write clone) rather than symlink: macOS LaunchServices
-    // resolves `CFBundleExecutable` symlinks before setting `argv[0]`, which
-    // would hide the `.app` bundle from `bundle_program_dir` and break `kAEGetURL`.
-    fs::copy(wie, macos.join("wie"))?;
-    if let Some(icon) = identity.icon.as_ref().and_then(icns) {
-        fs::write(resources.join("icon.icns"), icon)?;
+    fs::create_dir_all(applications)?;
+    // Stage in a hidden sibling directory so Finder and LaunchServices never
+    // observe a half-built `.app` without its `icon.icns` and `Info.plist`.
+    let staging = applications.join(format!(
+        ".{display_name}.wie-staging-{}",
+        std::process::id()
+    ));
+    drop(fs::remove_dir_all(&staging));
+    let build = (|| -> Result<()> {
+        let macos = staging.join("Contents/MacOS");
+        let resources = staging.join("Contents/Resources");
+        fs::create_dir_all(&macos)?;
+        fs::create_dir_all(&resources)?;
+        // First, so that a bundle left half made is still known as ours.
+        fs::write(
+            staging.join(MARKER),
+            program_dir.as_os_str().as_encoded_bytes(),
+        )?;
+        fs::write(staging.join(NAME_FILE), &display_name)?;
+        // Copy (APFS copy-on-write clone) rather than symlink: macOS LaunchServices
+        // resolves `CFBundleExecutable` symlinks before setting `argv[0]`, which
+        // would hide the `.app` bundle from `bundle_program_dir` and break `kAEGetURL`.
+        fs::copy(wie, macos.join("wie"))?;
+        let icon_image = identity.icon.or_else(|| fallback_icon(program_dir, exe));
+        let has_icon = if let Some(icon) = icon_image.as_ref().and_then(icns) {
+            fs::write(resources.join("icon.icns"), icon)?;
+            true
+        } else {
+            false
+        };
+        fs::write(
+            staging.join("Contents/Info.plist"),
+            info_plist(&display_name, folder, &[], has_icon),
+        )?;
+        fs::rename(&staging, &bundle)?;
+        Ok(())
+    })();
+    if let Err(err) = build {
+        drop(fs::remove_dir_all(&staging));
+        return Err(err);
     }
-    fs::write(
-        bundle.join("Contents/Info.plist"),
-        info_plist(&display_name, folder, &[]),
-    )?;
+    register_bundle(&bundle);
     Ok(bundle)
+}
+
+/// Best-effort fallback icon when the selected `.exe` has no embedded PE icon:
+/// checks sibling top-level `.exe` files first, then top-level `.ico` files.
+fn fallback_icon(program_dir: &Path, primary_exe: &Path) -> Option<RgbaImage> {
+    let entries = fs::read_dir(program_dir).ok()?;
+    let mut exes = Vec::new();
+    let mut icos = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || path == primary_exe {
+            continue;
+        }
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("exe") => exes.push(path),
+            Some("ico") => icos.push(path),
+            _ => {}
+        }
+    }
+    exes.sort();
+    for other_exe in exes {
+        if let Some(icon) = GuiIdentity::load(&other_exe).icon {
+            return Some(icon);
+        }
+    }
+    icos.sort();
+    for ico in icos {
+        if let Ok(bytes) = fs::read(&ico)
+            && let Some(icon) = decode_ico(&bytes)
+        {
+            return Some(icon);
+        }
+    }
+    None
+}
+
+fn register_bundle(bundle: &Path) {
+    #[cfg(not(test))]
+    drop(
+        std::process::Command::new(
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+        )
+        .args(["-f"])
+        .arg(bundle)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status(),
+    );
+    #[cfg(test)]
+    let _ = bundle;
 }
 
 /// Register a custom URL scheme (e.g. `x-github-desktop-auth`) on the macOS
@@ -135,21 +221,12 @@ pub(crate) fn register_url_scheme(
                 .map(ToOwned::to_owned)
         })
         .unwrap_or_else(|| folder.to_owned());
+    let has_icon = bundle.join("Contents/Resources/icon.icns").is_file();
     fs::write(
         bundle.join("Contents/Info.plist"),
-        info_plist(&name, folder, &schemes),
+        info_plist(&name, folder, &schemes, has_icon),
     )?;
-    #[cfg(not(test))]
-    drop(
-        std::process::Command::new(
-            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
-        )
-        .args(["-f"])
-        .arg(&bundle)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status(),
-    );
+    register_bundle(&bundle);
     Ok(true)
 }
 
@@ -189,7 +266,7 @@ pub(super) fn remove(applications: &Path, program_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn info_plist(name: &str, folder: &str, schemes: &[String]) -> String {
+fn info_plist(name: &str, folder: &str, schemes: &[String], has_icon: bool) -> String {
     let escape = |text: &str| {
         text.replace('&', "&amp;")
             .replace('<', "&lt;")
@@ -201,6 +278,11 @@ fn info_plist(name: &str, folder: &str, schemes: &[String]) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
     let name = escape(name);
+    let icon_entry = if has_icon {
+        "\t<key>CFBundleIconFile</key><string>icon.icns</string>\n"
+    } else {
+        ""
+    };
     let url_types = if schemes.is_empty() {
         String::new()
     } else {
@@ -219,8 +301,7 @@ fn info_plist(name: &str, folder: &str, schemes: &[String]) -> String {
 <plist version="1.0">
 <dict>
 	<key>CFBundleExecutable</key><string>wie</string>
-	<key>CFBundleIconFile</key><string>icon</string>
-	<key>CFBundleIdentifier</key><string>wie.program.{id}</string>
+{icon_entry}	<key>CFBundleIdentifier</key><string>wie.program.{id}</string>
 	<key>CFBundleName</key><string>{name}</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>NSHighResolutionCapable</key><true/>
@@ -253,7 +334,7 @@ mod tests {
         // Installing again replaces the application.
         let bundle = create(&applications, &wie, &program, &exe).unwrap();
         assert_eq!(create(&applications, &wie, &program, &exe).unwrap(), bundle);
-        assert_eq!(bundle, applications.join("tool (WIE).app"));
+        assert_eq!(bundle, applications.join("It's <A> & B (WIE).app"));
         assert_eq!(
             bundle_program_dir(&bundle.join("Contents/MacOS/wie")).as_deref(),
             Some(program.as_path())
@@ -281,5 +362,51 @@ mod tests {
         assert!(create(&applications, &wie, &program, &exe).is_err());
         remove(&applications, &program).unwrap();
         assert!(bundle.exists());
+    }
+
+    #[test]
+    fn fallback_ico_writes_valid_multi_size_icns() {
+        let root = TempDir::new("wie-launcher-ico");
+        let applications = root.path().join("Applications");
+        let program = root.path().join("MyApp");
+        fs::create_dir_all(&program).unwrap();
+        let exe = program.join("launcher.exe");
+        fs::write(&exe, b"MZ").unwrap();
+
+        // Build a minimal 1-entry .ico holding a 16x16 red PNG.
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, 16, 16);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[255, 0, 0, 255].repeat(16 * 16))
+                .unwrap();
+            w.finish().unwrap();
+        }
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]); // ICONDIR: reserved=0, type=1, count=1
+        ico.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0]); // 16x16, 32bpp
+        ico.extend_from_slice(&(u32::try_from(png.len()).unwrap()).to_le_bytes());
+        ico.extend_from_slice(&22_u32.to_le_bytes()); // image offset = 6 + 16
+        ico.extend_from_slice(&png);
+        fs::write(program.join("app.ico"), &ico).unwrap();
+
+        let wie = root.path().join("wie");
+        fs::write(&wie, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&wie, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bundle = create(&applications, &wie, &program, &exe).unwrap();
+        let icns_path = bundle.join("Contents/Resources/icon.icns");
+        assert!(icns_path.is_file(), "icon.icns should be written from .ico");
+        let plist = fs::read_to_string(bundle.join("Contents/Info.plist")).unwrap();
+        assert!(plist.contains("<key>CFBundleIconFile</key><string>icon.icns</string>"));
+        let iconutil = std::process::Command::new("/usr/bin/iconutil")
+            .args(["-c", "iconset", "-o"])
+            .arg(root.path().join("out.iconset"))
+            .arg(&icns_path)
+            .status()
+            .unwrap();
+        assert!(iconutil.success(), "macOS iconutil should accept icon.icns");
     }
 }

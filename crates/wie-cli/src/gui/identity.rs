@@ -249,26 +249,79 @@ fn icon_geometry(image: &NSImage) -> Option<(f64, f64, isize, isize)> {
     Some((size.width, size.height, wide, high))
 }
 
-/// `image` as an icon file for Finder: one picture of 256 pixels, the size
-/// Windows icons stop at.
+/// Standard macOS `.icns` PNG chunk types and their pixel side lengths.
+const ICNS_SIZES: &[(&[u8; 4], u32)] = &[
+    (b"icp4", 16),
+    (b"icp5", 32),
+    (b"icp6", 64),
+    (b"ic07", 128),
+    (b"ic08", 256),
+    (b"ic09", 512),
+];
+
+/// `image` as a multi-resolution `.icns` file for Finder, Spotlight and Dock.
 pub(crate) fn icns(image: &RgbaImage) -> Option<Vec<u8>> {
-    const SIDE: u32 = 256;
-    let image = wie_runtime::host::resized(image, SIDE, SIDE);
-    let mut png = Vec::new();
-    let mut encoder = png::Encoder::new(&mut png, SIDE, SIDE);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().ok()?;
-    writer.write_image_data(&image.pixels).ok()?;
-    writer.finish().ok()?;
-    // Two nested headers: a tag, and a length that counts the header itself.
-    let picture = u32::try_from(png.len()).ok()?.checked_add(8)?;
-    let mut file = b"icns".to_vec();
-    file.extend(picture.checked_add(8)?.to_be_bytes());
-    file.extend(b"ic08");
-    file.extend(picture.to_be_bytes());
-    file.append(&mut png);
+    let mut body = Vec::new();
+    for &(tag, side) in ICNS_SIZES {
+        let scaled = wie_runtime::host::resized(image, side, side);
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, side, side);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&scaled.pixels).ok()?;
+        writer.finish().ok()?;
+        let chunk_len = u32::try_from(png.len()).ok()?.checked_add(8)?;
+        body.extend_from_slice(tag);
+        body.extend_from_slice(&chunk_len.to_be_bytes());
+        body.extend_from_slice(&png);
+    }
+    let total_len = u32::try_from(body.len()).ok()?.checked_add(8)?;
+    let mut file = Vec::with_capacity(usize::try_from(total_len).ok()?);
+    file.extend_from_slice(b"icns");
+    file.extend_from_slice(&total_len.to_be_bytes());
+    file.extend_from_slice(&body);
     Some(file)
+}
+
+/// Decode the best icon image from a standalone Windows `.ico` file.
+pub(crate) fn decode_ico(bytes: &[u8]) -> Option<RgbaImage> {
+    if bytes.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let kind = u16::from_le_bytes([bytes[2], bytes[3]]);
+    let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    if reserved != 0 || kind != 1 || count == 0 {
+        return None;
+    }
+    let mut entries = Vec::new();
+    for i in 0..count {
+        let off = 6_usize.checked_add(i.checked_mul(16)?)?;
+        let raw = bytes.get(off..off.checked_add(16)?)?;
+        let w = if raw[0] == 0 { 256 } else { u32::from(raw[0]) };
+        let h = if raw[1] == 0 { 256 } else { u32::from(raw[1]) };
+        let bpp = u16::from_le_bytes([raw[6], raw[7]]);
+        let size = usize::try_from(u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]])).ok()?;
+        let data_off =
+            usize::try_from(u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]])).ok()?;
+        entries.push((w.max(h), bpp, data_off, size));
+    }
+    entries.sort_by_key(|&(side, bpp, _, _)| std::cmp::Reverse((side, bpp)));
+    for (_, _, data_off, size) in entries {
+        let Some(slice) = bytes.get(data_off..data_off.checked_add(size)?) else {
+            continue;
+        };
+        let decoded = match wie_pe::resources::decode_icon(slice) {
+            Some(IconData::Rgba(img)) => Some(img),
+            Some(IconData::Png(png_bytes)) => wie_runtime::host::decode_png(&png_bytes),
+            None => None,
+        };
+        if let Some(img) = decoded {
+            return Some(img);
+        }
+    }
+    None
 }
 
 /// The identity tests: the title rule, the PNG decode, and the real binaries.
@@ -296,10 +349,18 @@ mod tests {
         let file = icns(&red).expect("an icon file");
         let data = objc2_foundation::NSData::with_bytes(&file);
         let image = NSImage::initWithData(NSImage::alloc(), &data).expect("a picture");
-        assert_eq!(
-            icon_geometry(&image).map(|(_, _, wide, high)| (wide, high)),
-            Some((256, 256))
-        );
+        let sizes: Vec<(isize, isize)> = image
+            .representations()
+            .iter()
+            .map(|rep| (rep.pixelsWide(), rep.pixelsHigh()))
+            .collect();
+        for &(_, side) in ICNS_SIZES {
+            let s = isize::try_from(side).unwrap();
+            assert!(
+                sizes.contains(&(s, s)),
+                "missing {s}x{s} representation in {sizes:?}"
+            );
+        }
     }
 
     #[test]
