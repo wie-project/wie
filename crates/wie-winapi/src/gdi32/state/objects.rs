@@ -129,12 +129,14 @@ pub fn handle_create_dib_section(ctx: &mut HandlerContext<'_>) -> Result<WinApiH
             })
             .context("failed to read CreateDIBSection BITMAPINFOHEADER")?;
         // Preserve the signed height: negative = top-down DIB.
-        // Use absolute values only for stride/allocation calculations.
+        // Use absolute values only for stride/allocation calculations, and
+        // clamp a zero height to 1 so it stays consistent with `height_abs`.
+        let height_signed = if bi_height == 0 { 1 } else { bi_height };
         (
             bi_width.unsigned_abs().max(1),
             bi_height.unsigned_abs().max(1),
             bit_count.max(1),
-            bi_height, // keep signed for the record
+            height_signed,
         )
     } else {
         (16, 16, 32, -240) // default bottom-up 16x16

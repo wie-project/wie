@@ -2403,9 +2403,12 @@ pub fn handle_set_process_dpi_awareness_internal(
     const DPI_AWARENESS_PER_MONITOR_AWARE: u64 = 2;
 
     let engine = &mut *ctx.engine;
-    let _process = read_arg(engine, ArgReg::Rcx, "SetProcessDpiAwarenessInternal")?;
-    let awareness = read_arg(engine, ArgReg::Rdx, "SetProcessDpiAwarenessInternal")?;
-    ctx.finish(u64::from(awareness <= DPI_AWARENESS_PER_MONITOR_AWARE))
+    let awareness = read_arg(engine, ArgReg::Rcx, "SetProcessDpiAwarenessInternal")? & 0xffff_ffff;
+    if awareness > DPI_AWARENESS_PER_MONITOR_AWARE {
+        ctx.state.process.last_error = ERROR_INVALID_PARAMETER;
+        return ctx.finish(0);
+    }
+    ctx.finish(1)
 }
 
 /// Handles `USER32.dll!SetProcessDpiAwarenessContext`.
