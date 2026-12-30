@@ -1298,6 +1298,40 @@ crate::soft_dispatch::soft_exports! {
     ("mftenumex", handle_mft_enum_ex),
     ("mfunlockdxgidevicemanager", handle_mf_unsupported),
     ("mfunwrapmediatype", handle_mf_not_implemented::<1>),
+    ("mfcreateaggregatesource", handle_mf_not_implemented::<1>),
+    ("mfcreateaudiorenderer", handle_mf_not_implemented::<1>),
+    ("mfcreateaudiorendereractivate", handle_mf_not_implemented::<0>),
+    ("mfcreatemediasession", handle_mf_not_implemented::<1>),
+    ("mfcreatesourceresolver", handle_mf_not_implemented::<0>),
+    ("mfcreatetopoloader", handle_mf_not_implemented::<0>),
+    ("mfcreatetopology", handle_mf_not_implemented::<0>),
+    ("mfcreatetopologynode", handle_mf_not_implemented::<1>),
+    ("mfcreatevideosamplefromsurface", handle_mf_not_implemented::<1>),
+    ("mfgetstrideforbitmapinfoheader", handle_mf_get_stride_for_bitmap_info_header),
+}
+
+/// `HRESULT MFGetStrideForBitmapInfoHeader(DWORD format, DWORD dwWidth, LONG *plStride)`.
+fn handle_mf_get_stride_for_bitmap_info_header(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let format = (ctx.engine.read_rcx()? & 0xffff_ffff) as u32;
+    let width = (ctx.engine.read_rdx()? & 0xffff_ffff) as u32;
+    let stride_out = ctx.engine.read_r8()?;
+    if stride_out == 0 {
+        return ctx.finish(E_POINTER);
+    }
+    let stride: i32 = match format {
+        // D3DFMT_R8G8B8
+        20 => i32::try_from((width.saturating_mul(3).saturating_add(3)) & !3).unwrap_or(0),
+        // D3DFMT_R5G6B5, D3DFMT_X1R5G5B5, YUY2, UYVY
+        23 | 24 | 0x3259_5559 | 0x5956_5955 => i32::try_from(width.saturating_mul(2)).unwrap_or(0),
+        // NV12, YV12, I420, IYUV
+        0x3231_564E | 0x3231_5659 | 0x3032_3449 | 0x5655_5949 => i32::try_from(width).unwrap_or(0),
+        // 32-bit RGB/ARGB/XRGB and default
+        _ => i32::try_from(width.saturating_mul(4)).unwrap_or(0),
+    };
+    write_u32(ctx.engine, stride_out, stride.cast_unsigned())?;
+    ctx.finish(S_OK)
 }
 
 /// `HRESULT MFFrameRateToAverageTimePerFrame(UINT32 unNumerator,

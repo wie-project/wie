@@ -35,7 +35,7 @@
 //! walks — so a name is either already implemented (and reached by its own
 //! arm) or the bridge fails loudly instead of silently answering zero.
 
-mod d3dkmt;
+pub(crate) mod d3dkmt;
 mod exports;
 mod nt_gdi;
 mod nt_user;

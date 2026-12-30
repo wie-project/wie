@@ -78,9 +78,12 @@ crate::soft_dispatch::soft_exports! {
     ("createicw", super::handle_create_dc_w),
     ("getcharwidth32a", super::state::handle_get_char_width_w),
     ("getfontunicoderanges", get_font_unicode_ranges),
+    ("getglyphoutlinea", no_outline),
     ("getglyphoutlinew", no_outline),
     ("getgraphicsmode", accept),
     ("getoutlinetextmetricsa", refuse),
+    ("d3dkmtqueryadapterinfo", crate::win32u::d3dkmt::handle_query_adapter_info),
+    ("d3dkmtsetprocessschedulingpriorityclass", refuse),
 }
 
 /// `ERROR`, `FALSE` or no handle: WIE has no old metafiles, no palette on its 32-bit screen and no GDI fonts from

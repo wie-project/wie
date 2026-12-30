@@ -1119,6 +1119,18 @@ crate::soft_dispatch::soft_exports! {
     ("d3dperf_endevent", handle_d3dperf_noop),
     ("d3dperf_getstatus", handle_d3dperf_noop),
     ("d3dperf_setmarker", handle_d3dperf_noop),
+    ("direct3dcreate9ex", handle_direct3d_create9_ex),
+}
+
+/// `HRESULT Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex **ppD3D)`: WIE
+/// exposes D3D9 without the Ex extension, so return `D3DERR_NOTAVAILABLE`.
+fn handle_direct3d_create9_ex(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const D3DERR_NOTAVAILABLE: u64 = 0x8876_086A;
+    let out_va = ctx.engine.read_rdx()?;
+    if out_va != 0 {
+        write_guest_u64(ctx.engine, out_va, 0)?;
+    }
+    ctx.finish(D3DERR_NOTAVAILABLE)
 }
 
 /// PIX performance marker exports (`D3DPERF_*`): no profiler is attached, so

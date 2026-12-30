@@ -388,7 +388,9 @@ fn handle_close_adapter(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRes
 }
 
 /// `NtGdiDdDDIQueryAdapterInfo(D3DKMT_QUERYADAPTERINFO *desc)`
-fn handle_query_adapter_info(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub(crate) fn handle_query_adapter_info(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
     let descriptor = ctx.engine.read_rcx()?;
     if descriptor == 0 {
         return ctx.finish(STATUS_INVALID_PARAMETER);

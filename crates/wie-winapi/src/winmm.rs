@@ -705,9 +705,12 @@ crate::soft_dispatch::soft_exports! {
     ("midioutlongmsg", handle_midi_no_driver),
     ("midioutmessage", handle_midi_no_driver),
     ("midioutopen", handle_midi_no_driver),
+    ("playsounda", handle_play_sound),
     ("playsoundw", handle_play_sound),
     ("waveingetdevcapsa", wave_in::handle_wave_in_get_dev_caps::<false>),
     ("waveoutgetdevcapsa", handle_wave_out_get_dev_caps::<false>),
+    ("waveoutgeterrortexta", handle_midi_out_get_error_text_a),
+    ("waveoutgetid", handle_wave_out_get_id),
 }
 
 /// Dispatch a `WINMM.dll` export by name (case-insensitive) — the string
@@ -1390,6 +1393,16 @@ pub fn handle_midi_out_get_error_text_a(
         "midiOutGetErrorTextA",
         crate::guest_string::write_ansi_c_string,
     )
+}
+
+/// `MMRESULT waveOutGetID(HWAVEOUT hwo, LPUINT puDeviceID)`.
+fn handle_wave_out_get_id(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let out = ctx.engine.read_rdx()?;
+    if out == 0 {
+        return ctx.finish(MMSYSERR_INVALPARAM);
+    }
+    crate::guest_memory::write_u32(ctx.engine, out, 0)?;
+    ctx.finish(MMSYSERR_NOERROR)
 }
 
 /// Handles `WINMM.dll!waveOutReset`: silence at once, and every buffer back.

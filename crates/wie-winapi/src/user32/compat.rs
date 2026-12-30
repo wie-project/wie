@@ -98,6 +98,10 @@ crate::soft_dispatch::soft_exports! {
     ("replymessage", refuse),
     ("setgestureconfig", stubs::handle_accept_true),
     ("unloadkeyboardlayout", stubs::handle_accept_true),
+    ("dialogboxparama", super::handle_create_dialog_param_w),
+    ("getclipboardformatnamea", crate::clipboard::handle_get_clipboard_format_name_a),
+    ("getdisplayautorotationpreferences", get_display_auto_rotation_preferences),
+    ("postthreadmessagea", stubs::handle_post_thread_message_w),
     ("charlowerbuffa", char_lower_buff_a),
     ("ddeabandontransaction", refuse),
     ("ddeaccessdata", refuse),
@@ -448,6 +452,16 @@ fn get_auto_rotation_state(ctx: &mut HandlerContext<'_>) -> Answer {
     const AR_NOT_SUPPORTED: u32 = 0x20;
     let state = arg(ctx.engine, 0)?;
     write_u32(ctx.engine, state, AR_NOT_SUPPORTED)?;
+    ctx.finish(1)
+}
+
+/// `BOOL GetDisplayAutoRotationPreferences(ORIENTATION_PREFERENCE *pOrientation)`:
+/// writes `ORIENTATION_PREFERENCE_NONE` (0) and succeeds.
+fn get_display_auto_rotation_preferences(ctx: &mut HandlerContext<'_>) -> Answer {
+    let out = arg(ctx.engine, 0)?;
+    if out != 0 {
+        write_u32(ctx.engine, out, 0)?;
+    }
     ctx.finish(1)
 }
 
