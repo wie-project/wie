@@ -310,9 +310,7 @@ pub(super) fn face_in_file(
     let source = face_at(system_face).ok_or(E_FAIL)?;
     let face = font_db()
         .faces()
-        .find(|face| {
-            face.index == index && source_path(&face.source) == source_path(&source.source)
-        })
+        .find(|face| face.index == index && same_source(&face.source, &source.source))
         .ok_or(E_INVALIDARG)?;
     let (family, _) = face.families.first().ok_or(E_INVALIDARG)?;
     Ok(FontFaceRecord {
@@ -320,6 +318,13 @@ pub(super) fn face_in_file(
         axes: super::FaceAxes::of(face),
         custom: None,
     })
+}
+
+fn same_source(a: &fontdb::Source, b: &fontdb::Source) -> bool {
+    match (a, b) {
+        (fontdb::Source::Binary(x), fontdb::Source::Binary(y)) => Arc::ptr_eq(x, y),
+        _ => source_path(a).is_some() && source_path(a) == source_path(b),
+    }
 }
 
 fn source_path(source: &fontdb::Source) -> Option<&std::path::Path> {
@@ -497,24 +502,49 @@ fn file_in_bottle(source: &FileSource, bottle: &std::path::Path) -> Option<Strin
     let FileSource::System(face) = source else {
         return None;
     };
-    let host = match &face_at(*face)?.source {
-        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => path,
-        fontdb::Source::Binary(_) => return None,
-    };
-    let name = host.file_name()?.to_str()?;
+    let info = face_at(*face)?;
     let fonts = bottle.join("drive_c/Windows/Fonts");
-    let file = fonts.join(name);
-    if !file.exists() {
-        // Another thread or process may be doing the same: rename a finished copy.
-        let part = fonts.join(format!("{name}.{}.part", std::process::id()));
-        std::fs::create_dir_all(&fonts).ok()?;
-        let copied = std::fs::copy(host, &part).and_then(|_| std::fs::rename(&part, &file));
-        if let Err(error) = copied {
-            tracing::warn!(%error, name, "could not copy a font into the bottle");
-            return None;
+    let name = match &info.source {
+        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+            let name = path.file_name()?.to_str()?.to_owned();
+            let file = fonts.join(&name);
+            if !file.exists() {
+                // Another thread or process may be doing the same: rename a finished copy.
+                let part = fonts.join(format!("{name}.{}.part", std::process::id()));
+                std::fs::create_dir_all(&fonts).ok()?;
+                let copied = std::fs::copy(path, &part).and_then(|_| std::fs::rename(&part, &file));
+                if let Err(error) = copied {
+                    tracing::warn!(%error, name, "could not copy a font into the bottle");
+                    return None;
+                }
+            }
+            name
         }
-    }
-    Some(name.to_owned())
+        fontdb::Source::Binary(bytes) => {
+            let stem: String = info
+                .families
+                .first()
+                .map(|(f, _)| f.as_str())
+                .unwrap_or("font")
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            let name = format!("{stem}.ttf");
+            let file = fonts.join(&name);
+            if !file.exists() {
+                let part = fonts.join(format!("{name}.{}.part", std::process::id()));
+                std::fs::create_dir_all(&fonts).ok()?;
+                let wrote = std::fs::write(&part, bytes.as_ref().as_ref())
+                    .and_then(|_| std::fs::rename(&part, &file));
+                if let Err(error) = wrote {
+                    tracing::warn!(%error, name, "could not write an embedded font into the bottle");
+                    return None;
+                }
+            }
+            name
+        }
+    };
+    Some(name)
 }
 
 /// `IDWriteFontFileStream`.

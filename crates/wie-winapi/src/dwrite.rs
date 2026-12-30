@@ -773,23 +773,71 @@ fn glyph_top(font: &FontArc, ch: char) -> Option<f32> {
 
 /// The 20-byte design-unit metrics of one loaded font.
 ///
-/// `ab_glyph` exposes the `head`/`hhea`/`OS2` fields DirectWrite reports
-/// directly except for the four post-table values: underline and strikethrough
-/// positions and thicknesses come from the font's `post` table, which
-/// `ab_glyph` does not surface. Those four are derived from the em square with
-/// the ratios the OpenType specification's default `post` version 3 metrics
-/// use, so a font that dropped its `post` table still reports the shape
-/// DirectWrite would synthesize.
-fn font_metrics_for(font: &FontArc) -> FontMetrics {
+/// DirectWrite prefers the `OS/2` table over Apple's `hhea`: when
+/// `fsSelection`'s `USE_TYPO_METRICS` bit (0x0080) is set it uses
+/// `sTypoAscender`/`sTypoDescender`/`sTypoLineGap`; otherwise it uses
+/// `usWinAscent`/`usWinDescent` with `lineGap` derived from `hhea`. On macOS
+/// fonts like `Helvetica.ttc`, `hhea.ascender` (1577) is 369 units shorter than
+/// `usWinAscent` (1946), which shifts text upward in CSS flex/button boxes.
+fn font_metrics_for(font: &FontArc, os2: Option<&[u8]>) -> FontMetrics {
     let design_units_per_em = font.units_per_em().unwrap_or(1000.0).max(1.0);
     let upem = design_units_per_em;
+    let hhea_asc = font.ascent_unscaled();
+    let hhea_desc = -font.descent_unscaled();
+    let hhea_gap = font.line_gap_unscaled();
+    let (mut ascent, mut descent, mut line_gap) = (
+        design_u16(hhea_asc),
+        design_u16(hhea_desc),
+        design_u16(hhea_gap),
+    );
+    let mut cap_height = glyph_top(font, 'H').map_or(0, design_u16);
+    let mut x_height = glyph_top(font, 'x').map_or(0, design_u16);
+    if let Some(table) = os2
+        && table.len() >= 78
+    {
+        let u16_at = |at: usize| u16::from_be_bytes([table[at], table[at + 1]]);
+        let i16_at = |at: usize| i16::from_be_bytes([table[at], table[at + 1]]);
+        let version = u16_at(0);
+        let fs_selection = u16_at(62);
+        const USE_TYPO_METRICS: u16 = 0x0080;
+        if fs_selection & USE_TYPO_METRICS != 0 {
+            let typo_asc = i16_at(68);
+            let typo_desc = i16_at(70);
+            let typo_gap = i16_at(72);
+            if typo_asc > 0 {
+                ascent = typo_asc as u16;
+                descent = (-i32::from(typo_desc)).clamp(0, i32::from(u16::MAX)) as u16;
+                line_gap = i32::from(typo_gap).clamp(0, i32::from(u16::MAX)) as u16;
+            }
+        } else {
+            let win_asc = u16_at(74);
+            let win_desc = u16_at(76);
+            if win_asc > 0 || win_desc > 0 {
+                ascent = win_asc;
+                descent = win_desc;
+                let hhea_total = hhea_asc + hhea_desc + hhea_gap;
+                let win_total = f32::from(win_asc) + f32::from(win_desc);
+                line_gap = design_u16((hhea_total - win_total).max(0.0));
+            }
+        }
+        if version >= 2 && table.len() >= 90 {
+            let sx = i16_at(86);
+            let sc = i16_at(88);
+            if sx > 0 {
+                x_height = sx as u16;
+            }
+            if sc > 0 {
+                cap_height = sc as u16;
+            }
+        }
+    }
     FontMetrics {
         design_units_per_em: design_u16(design_units_per_em),
-        ascent: design_u16(font.ascent_unscaled()),
-        descent: design_u16(-font.descent_unscaled()),
-        line_gap: design_u16(font.line_gap_unscaled()),
-        cap_height: glyph_top(font, 'H').map_or(0, design_u16),
-        x_height: glyph_top(font, 'x').map_or(0, design_u16),
+        ascent,
+        descent,
+        line_gap,
+        cap_height,
+        x_height,
         underline_position: design_i16(-upem * 0.10),
         underline_thickness: design_u16(upem * 0.05).max(1),
         strikethrough_position: design_i16(upem * 0.26),
@@ -1373,12 +1421,18 @@ impl FontFaceRecord {
         }
     }
 
+    fn metrics(&self) -> Option<FontMetrics> {
+        let font = self.font()?;
+        let os2 = self.table(b"OS/2");
+        Some(font_metrics_for(&font, os2.as_deref()))
+    }
+
     /// `DWRITE_FONT_METRICS1` (48 bytes): the base metrics, the box that holds
     /// every glyph, then the sub/superscript boxes and the typographic flag,
     /// which WIE leaves at zero. A program that culls text against the glyph
     /// box (gpui) draws nothing on the edge of a clip when the box is empty.
     fn metrics1_bytes(&self) -> Option<Vec<u8>> {
-        let mut bytes = font_metrics_for(&self.font()?).to_bytes();
+        let mut bytes = self.metrics()?.to_bytes();
         let head = self.table(b"head")?;
         // `head` holds xMin, yMin, xMax, yMax from offset 36, big-endian; the
         // structure wants left, top, right, bottom.
@@ -4144,7 +4198,7 @@ fn dispatch_font(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHandler
         10 => ctx.finish(0),
         // 11: GetMetrics(metrics)
         11 => {
-            let Some(metrics) = font.font().map(|font| font_metrics_for(&font)) else {
+            let Some(metrics) = font.metrics() else {
                 return ctx.finish(E_FAIL);
             };
             finish_struct(ctx, 1, &metrics.to_bytes())
@@ -4315,7 +4369,7 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
         7 => ctx.finish(0),
         // 8: GetMetrics(metrics)
         8 => {
-            let Some(metrics) = face.font().map(|font| font_metrics_for(&font)) else {
+            let Some(metrics) = face.metrics() else {
                 return ctx.finish(E_FAIL);
             };
             finish_struct(ctx, 1, &metrics.to_bytes())
@@ -4383,7 +4437,7 @@ fn dispatch_font_face(ctx: &mut HandlerContext<'_>, slot: u8) -> Result<WinApiHa
         // — the design-unit answer the base `GetMetrics` gives; the GDI
         // rounding the parameters select is not required for WIE's callers.
         16 => {
-            let Some(metrics) = face.font().map(|font| font_metrics_for(&font)) else {
+            let Some(metrics) = face.metrics() else {
                 return ctx.finish(E_FAIL);
             };
             finish_struct(ctx, 4, &metrics.to_bytes())

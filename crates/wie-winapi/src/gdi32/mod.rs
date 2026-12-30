@@ -16,6 +16,7 @@ mod palette;
 mod pixel;
 mod print;
 mod regions;
+mod segoe_icons;
 mod shapes;
 mod state;
 mod text;

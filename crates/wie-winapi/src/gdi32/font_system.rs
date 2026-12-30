@@ -29,6 +29,16 @@ pub(crate) fn system_font_db() -> &'static fontdb::Database {
     SYSTEM_FONT_DB.get_or_init(|| {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
+        for family in ["Segoe Fluent Icons", "Segoe MDL2 Assets"] {
+            let has_family = db.faces().any(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(family))
+            });
+            if !has_family {
+                db.load_font_data(super::segoe_icons::build_ttf(family));
+            }
+        }
         db
     })
 }
@@ -434,12 +444,17 @@ pub(crate) fn load_face(id: fontdb::ID) -> Option<FontArc> {
         return Some(font.clone());
     }
     let info = system_font_db().face(id)?;
-    let (fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _)) = &info.source else {
-        return None;
+    let font = match &info.source {
+        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+            let file = std::fs::File::open(path).ok()?;
+            let data: &'static [u8] = Box::leak(Box::new(crate::image_file::map_file(&file).ok()?));
+            FontArc::from(FontRef::try_from_slice_and_index(data, info.index).ok()?)
+        }
+        fontdb::Source::Binary(bytes) => FontArc::from(
+            ab_glyph::FontVec::try_from_vec_and_index(bytes.as_ref().as_ref().to_vec(), info.index)
+                .ok()?,
+        ),
     };
-    let file = std::fs::File::open(path).ok()?;
-    let data: &'static [u8] = Box::leak(Box::new(crate::image_file::map_file(&file).ok()?));
-    let font = FontArc::from(FontRef::try_from_slice_and_index(data, info.index).ok()?);
     loaded.insert(id, font.clone());
     Some(font)
 }
