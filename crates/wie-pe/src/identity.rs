@@ -72,9 +72,11 @@ pub fn app_identity_from_bytes(stem: &str, image: &[u8], sections: &[PeSectionMa
     // payload: the three used to be three separate walks, and the icon walk
     // copied every payload of the image to hand back one.
     let tree = ResourceTree::new(image, sections);
-    let named = tree
-        .as_ref()
-        .and_then(|tree| version::infos_from(tree).iter().find_map(display_name));
+    let named = tree.as_ref().and_then(|tree| {
+        version::infos_from(tree)
+            .iter()
+            .find_map(|info| display_name(info, stem))
+    });
     let (name, name_source) = named.unwrap_or_else(|| (fallback_name(stem), NameSource::ExeStem));
     let icon = tree.as_ref().and_then(|tree| {
         let groups = icon::groups_from(tree);
@@ -89,14 +91,52 @@ pub fn app_identity_from_bytes(stem: &str, image: &[u8], sections: &[PeSectionMa
     }
 }
 
+/// Normalize a name for loose identity comparison (ASCII alphanumerics, lowercased).
+fn norm_name(s: &str) -> String {
+    s.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Runtime host names left behind when a packaged app (e.g. Electron, NW.js)
+/// patches `ProductName` or renames the binary without updating `FileDescription`.
+fn is_generic_runtime_name(name: &str) -> bool {
+    matches!(norm_name(name).as_str(), "electron" | "nwjs")
+}
+
 /// Resolve the display-name chain for one version block.
-fn display_name(info: &VersionInfo) -> Option<(String, NameSource)> {
-    // `ProductName` is only read when `FileDescription` is absent: the old
-    // version looked both up and cloned both, then dropped one.
-    if let Some(value) = string_value(info, "FileDescription") {
-        return Some((value.to_owned(), NameSource::FileDescription));
+fn display_name(info: &VersionInfo, stem: &str) -> Option<(String, NameSource)> {
+    let desc = string_value(info, "FileDescription");
+    let product = string_value(info, "ProductName");
+    let stem_norm = norm_name(stem);
+
+    if let Some(desc) = desc {
+        let desc_norm = norm_name(desc);
+        let orig_stem_norm = string_value(info, "OriginalFilename")
+            .and_then(|orig| Path::new(orig).file_stem()?.to_str())
+            .map(norm_name);
+        // Unpatched renamed runtime host: e.g. `GitHubDesktop.exe` carrying
+        // `OriginalFilename = "electron.exe"` and `FileDescription = "Electron"`.
+        let unpatched_host = is_generic_runtime_name(desc)
+            || orig_stem_norm.as_deref().is_some_and(|orig| {
+                !orig.is_empty() && orig == desc_norm && !stem_norm.is_empty() && orig != stem_norm
+            });
+
+        if let Some(product) = product {
+            let product_norm = norm_name(product);
+            let product_matches_stem =
+                !stem_norm.is_empty() && product_norm == stem_norm && desc_norm != stem_norm;
+            if (unpatched_host && !is_generic_runtime_name(product)) || product_matches_stem {
+                return Some((product.to_owned(), NameSource::ProductName));
+            }
+        }
+        if unpatched_host && !stem_norm.is_empty() && desc_norm != stem_norm {
+            return None;
+        }
+        return Some((desc.to_owned(), NameSource::FileDescription));
     }
-    string_value(info, "ProductName").map(|value| (value.to_owned(), NameSource::ProductName))
+    product.map(|value| (value.to_owned(), NameSource::ProductName))
 }
 
 /// The stem as a name, trimmed; never empty.
@@ -227,6 +267,38 @@ mod tests {
         assert_eq!(identity.name_source, NameSource::ExeStem);
         let blank = app_identity_from_bytes("  ", &[], &[]);
         assert_eq!(blank.name, "app");
+    }
+
+    #[test]
+    fn unpatched_runtime_file_description_prefers_product_name_or_stem() {
+        // Electron app (like GitHub Desktop): FileDescription left as "Electron".
+        let (image, sections) = image_with_version(&version_block(&[
+            ("FileDescription", "Electron"),
+            ("OriginalFilename", "electron.exe"),
+            ("ProductName", "GitHub Desktop"),
+        ]));
+        let identity = app_identity_from_bytes("GitHubDesktop", &image, &sections);
+        assert_eq!(identity.name, "GitHub Desktop");
+        assert_eq!(identity.name_source, NameSource::ProductName);
+
+        // Renamed runtime host with custom framework name in OriginalFilename + FileDescription.
+        let (image, sections) = image_with_version(&version_block(&[
+            ("FileDescription", "HostShell"),
+            ("OriginalFilename", "hostshell.exe"),
+            ("ProductName", "My Cool App"),
+        ]));
+        let identity = app_identity_from_bytes("MyCoolApp", &image, &sections);
+        assert_eq!(identity.name, "My Cool App");
+        assert_eq!(identity.name_source, NameSource::ProductName);
+
+        // Generic runtime name with no ProductName falls back to the exe stem.
+        let (image, sections) = image_with_version(&version_block(&[
+            ("FileDescription", "Electron"),
+            ("OriginalFilename", "electron.exe"),
+        ]));
+        let identity = app_identity_from_bytes("MyElectronApp", &image, &sections);
+        assert_eq!(identity.name, "MyElectronApp");
+        assert_eq!(identity.name_source, NameSource::ExeStem);
     }
 
     #[test]
