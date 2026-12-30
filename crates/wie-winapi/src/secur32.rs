@@ -171,6 +171,7 @@ crate::soft_dispatch::soft_exports! {
     ("querysecuritypackageinfoa", handle_query_security_package_info_a),
     ("querysecuritypackageinfow", handle_query_security_package_info_w),
     ("revertsecuritycontext", handle_sec_ok),
+    ("setcontextattributesa", handle_sec_unsupported),
     ("setcontextattributesw", handle_sec_unsupported),
     ("setcredentialsattributesw", handle_sec_unsupported),
     ("translatenamea", handle_translate_name_fail),

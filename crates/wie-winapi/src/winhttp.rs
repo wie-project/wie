@@ -129,6 +129,8 @@ crate::soft_dispatch::soft_exports! {
     ("winhttpwebsocketsend", handle_win_http_ws_error),
     ("winhttpwebsocketreceive", handle_win_http_ws_error),
     ("winhttpwebsocketclose", handle_win_http_ws_error),
+    ("winhttpqueryauthschemes", handle_win_http_query_auth_schemes),
+    ("winhttpsetcredentials", handle_win_http_set_credentials),
 }
 
 /// Dispatch a `WINHTTP.dll` export by name (case-insensitive).
@@ -149,6 +151,35 @@ fn handle_win_http_detect_auto_proxy(ctx: &mut HandlerContext<'_>) -> Result<Win
     }
     ctx.state.set_last_error(ERROR_WINHTTP_AUTODETECTION_FAILED);
     ctx.finish(0)
+}
+
+/// `BOOL WinHttpQueryAuthSchemes(hRequest, lpdwSupportedSchemes, lpdwFirstScheme, pdwAuthTarget)`.
+fn handle_win_http_query_auth_schemes(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let supported = ctx.engine.read_rdx()?;
+    let first = ctx.engine.read_r8()?;
+    let target = ctx.engine.read_r9()?;
+    if supported != 0 {
+        write_u32(&mut *ctx.engine, supported, 0)?;
+    }
+    if first != 0 {
+        write_u32(&mut *ctx.engine, first, 0)?;
+    }
+    if target != 0 {
+        write_u32(&mut *ctx.engine, target, 0)?;
+    }
+    ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
+    ctx.finish(0)
+}
+
+/// `BOOL WinHttpSetCredentials(hRequest, AuthTargets, AuthScheme, pwszUserName, pwszPassword, pAuthParams)`.
+fn handle_win_http_set_credentials(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let handle = ctx.engine.read_rcx()?;
+    if ctx.state.winhttp().objects.contains_key(&handle) {
+        ctx.finish(1)
+    } else {
+        ctx.state.set_last_error(ERROR_INVALID_HANDLE);
+        ctx.finish(0)
+    }
 }
 
 /// `BOOL WinHttpGetDefaultProxyConfiguration(WINHTTP_PROXY_INFO *)`: direct access.

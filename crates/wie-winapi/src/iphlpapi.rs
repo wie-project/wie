@@ -111,6 +111,15 @@ crate::soft_dispatch::soft_exports! {
     ("getiftable2ex", handle_return_not_supported),
     ("getipnetentry2", handle_return_not_supported),
     ("resolveipnetentry2", handle_return_not_supported),
+    ("convertlengthtoipv4mask", handle_convert_length_to_ipv4_mask),
+    ("getbestroute", handle_return_not_supported),
+    ("getifstacktable", handle_return_not_supported),
+    ("getipforwardtable2", handle_return_not_supported),
+    ("gettcp6table2", handle_get_empty_mib_table),
+    ("icmpparsereplies", handle_return_void),
+    ("icmpsendecho2", handle_icmp_send_echo),
+    ("icmpsendecho2ex", handle_icmp_send_echo),
+    ("notifyroutechange2", handle_return_not_supported),
 }
 
 /// Dispatch an `IPHLPAPI.dll` / `NSI.dll` / `ICMP.dll` export by name.
@@ -807,4 +816,23 @@ fn handle_get_current_thread_compartment_id(
 
 fn handle_return_void(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(0)
+}
+
+/// `NETIO_STATUS ConvertLengthToIpv4Mask(ULONG MaskLength, PULONG Mask)`.
+fn handle_convert_length_to_ipv4_mask(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let len = low_u32(ctx.engine.read_rcx()?, "ConvertLengthToIpv4Mask MaskLength")?;
+    let mask_out = ctx.engine.read_rdx()?;
+    if len > 32 || mask_out == 0 {
+        if mask_out != 0 {
+            write_u32(&mut *ctx.engine, mask_out, u32::MAX)?;
+        }
+        return ctx.finish(ERROR_INVALID_PARAMETER);
+    }
+    let host_mask = if len == 0 {
+        0_u32
+    } else {
+        !0_u32 << (32 - len)
+    };
+    write_u32(&mut *ctx.engine, mask_out, host_mask.to_be())?;
+    ctx.finish(ERROR_SUCCESS)
 }
