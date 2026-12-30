@@ -104,6 +104,17 @@ crate::soft_dispatch::soft_exports! {
     ("ddegetdata", refuse),
     ("ddepostadvise", refuse),
     ("ddeunaccessdata", refuse),
+    ("getpointerdeviceproperties", stubs::handle_get_pointer_no_pointer),
+    ("getpointerframeinfo", stubs::handle_get_pointer_no_pointer),
+    ("getpointerframeinfohistory", stubs::handle_get_pointer_no_pointer),
+    ("getpointerframepeninfohistory", stubs::handle_get_pointer_no_pointer),
+    ("getpointerinputtransform", stubs::handle_get_pointer_no_pointer),
+    ("getrawpointerdevicedata", stubs::handle_get_pointer_no_pointer),
+    ("iswindowindestroy", refuse),
+    ("ntuserprivate2503", refuse),
+    ("ntuserprivate2505", refuse),
+    ("ntuserprivate2546", refuse),
+    ("ntuserprivate2557", refuse),
 }
 
 /// `FALSE`, `NULL` or nothing found: WIE has no synthetic pointers, no second

@@ -222,7 +222,10 @@ pub(super) fn scan_path(
                 continue;
             }
 
+            let is_ntdll_crt = dll_lower == "ntdll.dll"
+                && fn_name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
             let is_wine = wine_dlls.contains(&dll_lower)
+                || is_ntdll_crt
                 || dll_lower.starts_with("api-ms-win-crt-")
                 || wine_api_set_target(&dll_lower).is_some_and(|target| wine_dlls.contains(target));
             if is_wine {

@@ -310,6 +310,7 @@ pub(crate) const EXPORTS: &[&str] = &[
     "regopenkeytransactedw",
     "addace",
     "closetrace",
+    "controltracea",
     "controltracew",
     "cryptexportkey",
     "cryptgetuserkey",
@@ -321,11 +322,13 @@ pub(crate) const EXPORTS: &[&str] = &[
     "istokenrestricted",
     "makeabsolutesd",
     "makeselfrelativesd",
+    "opentracea",
     "opentracew",
     "processtrace",
     "queryserviceobjectsecurity",
     "setsecuritydescriptorcontrol",
     "setserviceobjectsecurity",
+    "starttracea",
     "starttracew",
     "tracesetinformation",
     "regqueryinfokeya",
@@ -641,12 +644,14 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
             ctx.finish(1)
         },
 
-        "opentracew" => |ctx| ctx.finish(u64::MAX), // INVALID_PROCESSTRACE_HANDLE
+        "opentracea" | "opentracew" => |ctx| ctx.finish(u64::MAX), // INVALID_PROCESSTRACE_HANDLE
 
         "closetrace"
+        | "controltracea"
         | "controltracew"
         | "enabletrace"
         | "processtrace"
+        | "starttracea"
         | "starttracew"
         | "tracesetinformation" => |ctx| ctx.finish(120), // ERROR_CALL_NOT_IMPLEMENTED
 
@@ -1652,7 +1657,7 @@ fn handle_is_valid_sid(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
 
 /// `DWORD GetLengthSid(PSID sid)` — `8 + 4 * SubAuthorityCount`, or 0 when the
 /// pointer is not a readable SID (Windows has no answer for that either).
-fn handle_get_length_sid(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub(crate) fn handle_get_length_sid(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let sid = engine
         .read_rcx()
@@ -1664,7 +1669,7 @@ fn handle_get_length_sid(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 
 /// `BOOL CopySid(DWORD nDestinationSidLength, PSID pDestinationSid,
 /// PSID pSourceSid)`.
-fn handle_copy_sid(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub(crate) fn handle_copy_sid(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     /// `ERROR_INVALID_SID`.
     const ERROR_INVALID_SID: u32 = 1337;
     let engine = &mut *ctx.engine;
@@ -1692,7 +1697,9 @@ fn handle_copy_sid(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> 
 }
 
 /// `PUCHAR GetSidSubAuthorityCount(PSID sid)` — the count byte itself.
-fn handle_get_sid_sub_authority_count(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub(crate) fn handle_get_sid_sub_authority_count(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let sid = engine
         .read_rcx()
@@ -1706,7 +1713,9 @@ fn handle_get_sid_sub_authority_count(ctx: &mut HandlerContext<'_>) -> Result<Wi
 }
 
 /// `PDWORD GetSidSubAuthority(PSID sid, DWORD index)` — NULL past the count.
-fn handle_get_sid_sub_authority(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+pub(crate) fn handle_get_sid_sub_authority(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let sid = engine
         .read_rcx()

@@ -56,6 +56,8 @@ crate::soft_dispatch::soft_exports! {
     ("regloadmuistringa", mui_string_a),
     ("cryptsetprovparam", not_implemented),
     ("cryptsignhasha", not_implemented),
+    ("derivecapabilitysidsfromname", not_implemented),
+    ("geteffectiverightsfromaclw", get_effective_rights_from_acl_w),
     ("reggetvaluea", super::handle_reg_get_value_a),
 }
 
@@ -217,4 +219,18 @@ fn reg_delete_key_value_w(ctx: &mut HandlerContext<'_>) -> Answer {
     let name = arg(ctx.engine, 2)?;
     let name = super::read_optional_utf16_string(ctx.engine, name)?;
     super::delete_registry_value(ctx.engine, ctx.state, key, &name)
+}
+
+/// `DWORD GetEffectiveRightsFromAclW(PACL, PTRUSTEE_W, PACCESS_MASK)`:
+/// grants full file/object rights (`FILE_ALL_ACCESS`) under WIE's single-user
+/// model so callers like `Qt5Core` see readable/writable/executable entries.
+fn get_effective_rights_from_acl_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    const ERROR_INVALID_PARAMETER: u64 = 87;
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+    let rights_va = arg(ctx.engine, 2)?;
+    if rights_va == 0 {
+        return ctx.finish(ERROR_INVALID_PARAMETER);
+    }
+    crate::guest_memory::write_u32(ctx.engine, rights_va, FILE_ALL_ACCESS)?;
+    ctx.finish(0)
 }

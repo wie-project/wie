@@ -30,6 +30,39 @@ use crate::guest_string::{encode_cp1252, read_ansi_lossy, read_utf16_lossy, writ
 use crate::win64_args::{ArgReg, read_arg};
 use crate::{HandlerContext, WinApiHandlerResult};
 
+/// `HRESULT PathCreateFromUrlW(PCWSTR pszUrl, PWSTR pszPath, DWORD *pcchPath, DWORD dwFlags)`.
+fn handle_path_create_from_url_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const S_OK: u64 = 0;
+    const E_INVALIDARG: u64 = 0x8007_0057;
+    const E_POINTER: u64 = 0x8000_4003;
+    let url_va = read_arg(ctx.engine, ArgReg::Rcx, "PathCreateFromUrlW")?;
+    let out_va = read_arg(ctx.engine, ArgReg::Rdx, "PathCreateFromUrlW")?;
+    let cap_va = read_arg(ctx.engine, ArgReg::R8, "PathCreateFromUrlW")?;
+    if url_va == 0 || out_va == 0 || cap_va == 0 {
+        return ctx.finish(E_INVALIDARG);
+    }
+    let url = read_utf16_lossy(ctx.engine, url_va, PATH_MAX_UNITS)?;
+    let lower = url.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("file:///")
+        .or_else(|| lower.strip_prefix("file://"))
+        .map(|tail| &url[url.len() - tail.len()..])
+    else {
+        return ctx.finish(E_INVALIDARG);
+    };
+    let path = rest.replace('/', "\\");
+    let units: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let cap = crate::guest_memory::read_u32(ctx.engine, cap_va)?;
+    let needed = u32::try_from(units.len()).unwrap_or(u32::MAX);
+    if cap < needed {
+        crate::guest_memory::write_u32(ctx.engine, cap_va, needed)?;
+        return ctx.finish(E_POINTER);
+    }
+    write_utf16_units(ctx.engine, out_va, &units)?;
+    crate::guest_memory::write_u32(ctx.engine, cap_va, needed.saturating_sub(1))?;
+    ctx.finish(S_OK)
+}
+
 /// Cap for a guest path argument, in units. Same 32 KiB window the `Path*`
 /// buffers are read with; the page-safe reader stops at the NUL far earlier
 /// for a real path.
@@ -46,6 +79,7 @@ crate::soft_dispatch::soft_exports! {
     ("pathappendw", handle_path_append_w),
     ("pathcombinea", handle_path_combine_a),
     ("pathcombinew", handle_path_combine_w),
+    ("pathcreatefromurlw", handle_path_create_from_url_w),
     ("pathfileexistsa", handle_path_file_exists_a),
     ("pathfileexistsw", handle_path_file_exists_w),
     ("pathfindextensiona", handle_path_find_extension_a),

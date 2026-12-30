@@ -289,6 +289,103 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlReleaseActivationContext",
     "RtlSubscribeWnfStateChangeNotification",
     "RtlUnsubscribeWnfStateChangeNotification",
+    "DbgBreakPoint",
+    "NtAccessCheck",
+    "NtAdjustPrivilegesToken",
+    "NtAllocateLocallyUniqueId",
+    "NtAssignProcessToJobObject",
+    "NtCancelTimer",
+    "NtCommitTransaction",
+    "NtCreateDirectoryObject",
+    "NtCreateEvent",
+    "NtCreateJobObject",
+    "NtCreateMutant",
+    "NtCreateSemaphore",
+    "NtCreateSymbolicLinkObject",
+    "NtCreateTimer",
+    "NtCreateTransaction",
+    "NtDuplicateToken",
+    "NtFlushBuffersFile",
+    "NtLockFile",
+    "NtLockVirtualMemory",
+    "NtOpenEvent",
+    "NtOpenJobObject",
+    "NtOpenMutant",
+    "NtOpenProcessToken",
+    "NtOpenSection",
+    "NtOpenSemaphore",
+    "NtOpenSymbolicLinkObject",
+    "NtOpenThreadToken",
+    "NtPrivilegeCheck",
+    "NtQueryAttributesFile",
+    "NtQueryEaFile",
+    "NtQueryEvent",
+    "NtQueryInformationJobObject",
+    "NtQueryInformationToken",
+    "NtQueryQuotaInformationFile",
+    "NtQuerySecurityObject",
+    "NtQuerySemaphore",
+    "NtQuerySymbolicLinkObject",
+    "NtQueryTimer",
+    "NtQueryTimerResolution",
+    "NtRollbackTransaction",
+    "NtSetEvent",
+    "NtSetInformationJobObject",
+    "NtSetInformationToken",
+    "NtSetQuotaInformationFile",
+    "NtSetSecurityObject",
+    "NtSetTimer",
+    "NtSetVolumeInformationFile",
+    "NtUnlockFile",
+    "NtUnlockVirtualMemory",
+    "NtWaitForSingleObject",
+    "RtlAbsoluteToSelfRelativeSD",
+    "RtlAddAccessAllowedAce",
+    "RtlAddAccessAllowedAceEx",
+    "RtlAddAccessDeniedAceEx",
+    "RtlAppendUnicodeStringToString",
+    "RtlAppendUnicodeToString",
+    "RtlCheckRegistryKey",
+    "RtlConvertSidToUnicodeString",
+    "RtlCopySid",
+    "RtlCopyUnicodeString",
+    "RtlCreateAcl",
+    "RtlCreateQueryDebugBuffer",
+    "RtlCreateSecurityDescriptor",
+    "RtlDeleteElementGenericTable",
+    "RtlDestroyQueryDebugBuffer",
+    "RtlDowncaseUnicodeString",
+    "RtlEnumerateGenericTableWithoutSplaying",
+    "RtlEqualPrefixSid",
+    "RtlEqualSid",
+    "RtlFirstFreeAce",
+    "RtlGetAce",
+    "RtlGetControlSecurityDescriptor",
+    "RtlGetCurrentTransaction",
+    "RtlGetDaclSecurityDescriptor",
+    "RtlGetGroupSecurityDescriptor",
+    "RtlGetNtVersionNumbers",
+    "RtlGetOwnerSecurityDescriptor",
+    "RtlIdentifierAuthoritySid",
+    "RtlInitializeGenericTable",
+    "RtlInitializeSid",
+    "RtlInsertElementGenericTable",
+    "RtlLengthSid",
+    "RtlLookupElementGenericTable",
+    "RtlPrefixUnicodeString",
+    "RtlQueryProcessDebugInformation",
+    "RtlQueryRegistryValues",
+    "RtlSetControlSecurityDescriptor",
+    "RtlSetCurrentDirectory_U",
+    "RtlSetCurrentTransaction",
+    "RtlSetDaclSecurityDescriptor",
+    "RtlSetGroupSecurityDescriptor",
+    "RtlSetOwnerSecurityDescriptor",
+    "RtlSubAuthorityCountSid",
+    "RtlSubAuthoritySid",
+    "RtlUnicodeStringToAnsiString",
+    "RtlUpcaseUnicodeChar",
+    "RtlUpcaseUnicodeString",
 ];
 
 /// Cold-path string dispatch for `ntdll.dll` exports.
@@ -723,6 +820,146 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
             ctx.finish(STATUS_SUCCESS)
         },
 
+        "dbgbreakpoint"
+        | "ntcanceltimer"
+        | "ntflushbuffersfile"
+        | "ntlockvirtualmemory"
+        | "ntsetevent"
+        | "ntunlockvirtualmemory"
+        | "ntwaitforsingleobject"
+        | "rtldestroyquerydebugbuffer" => |ctx| ctx.finish(STATUS_SUCCESS),
+
+        "rtlgetntversionnumbers" => |ctx| {
+            let major = ctx.engine.read_rcx()?;
+            let minor = ctx.engine.read_rdx()?;
+            let build = ctx.engine.read_r8()?;
+            if major != 0 {
+                crate::guest_memory::write_u32(ctx.engine, major, 10)?;
+            }
+            if minor != 0 {
+                crate::guest_memory::write_u32(ctx.engine, minor, 0)?;
+            }
+            if build != 0 {
+                crate::guest_memory::write_u32(ctx.engine, build, 0xF000_0000 | 19045)?;
+            }
+            ctx.finish(0)
+        },
+
+        "ntquerytimerresolution" => |ctx| {
+            let min = ctx.engine.read_rcx()?;
+            let max = ctx.engine.read_rdx()?;
+            let cur = ctx.engine.read_r8()?;
+            if min != 0 {
+                crate::guest_memory::write_u32(ctx.engine, min, 156_250)?;
+            }
+            if max != 0 {
+                crate::guest_memory::write_u32(ctx.engine, max, 5_000)?;
+            }
+            if cur != 0 {
+                crate::guest_memory::write_u32(ctx.engine, cur, 10_000)?;
+            }
+            ctx.finish(STATUS_SUCCESS)
+        },
+
+        "rtlupcaseunicodechar" => |ctx| {
+            let ch = u32::try_from(ctx.engine.read_rcx()? & 0xFFFF).unwrap_or(0);
+            let up = char::from_u32(ch).map_or(ch, |c| u32::from(c.to_ascii_uppercase()));
+            ctx.finish(u64::from(up & 0xFFFF))
+        },
+
+        "rtlsetcurrenttransaction" => |ctx| ctx.finish(1),
+
+        "rtlcreatequerydebugbuffer"
+        | "rtldeleteelementgenerictable"
+        | "rtlenumerategenerictablewithoutsplaying"
+        | "rtlequalprefixsid"
+        | "rtlequalsid"
+        | "rtlfirstfreeace"
+        | "rtlgetcurrenttransaction"
+        | "rtlinitializegenerictable"
+        | "rtlinsertelementgenerictable"
+        | "rtllookupelementgenerictable"
+        | "rtlprefixunicodestring" => |ctx| ctx.finish(0),
+
+        "rtlcopysid" => crate::advapi32::handle_copy_sid,
+        "rtllengthsid" => crate::advapi32::handle_get_length_sid,
+        "rtlsubauthoritycountsid" => crate::advapi32::handle_get_sid_sub_authority_count,
+        "rtlsubauthoritysid" => crate::advapi32::handle_get_sid_sub_authority,
+        "rtlidentifierauthoritysid" => |ctx| {
+            let sid = ctx.engine.read_rcx()?;
+            ctx.finish(sid.wrapping_add(2))
+        },
+
+        "ntaccesscheck"
+        | "ntadjustprivilegestoken"
+        | "ntallocatelocallyuniqueid"
+        | "ntassignprocesstojobobject"
+        | "ntcommittransaction"
+        | "ntcreatedirectoryobject"
+        | "ntcreateevent"
+        | "ntcreatejobobject"
+        | "ntcreatemutant"
+        | "ntcreatesemaphore"
+        | "ntcreatesymboliclinkobject"
+        | "ntcreatetimer"
+        | "ntcreatetransaction"
+        | "ntduplicatetoken"
+        | "ntlockfile"
+        | "ntopenevent"
+        | "ntopenjobobject"
+        | "ntopenmutant"
+        | "ntopenprocesstoken"
+        | "ntopensection"
+        | "ntopensemaphore"
+        | "ntopensymboliclinkobject"
+        | "ntopenthreadtoken"
+        | "ntprivilegecheck"
+        | "ntqueryattributesfile"
+        | "ntqueryeafile"
+        | "ntqueryevent"
+        | "ntqueryinformationjobobject"
+        | "ntqueryinformationtoken"
+        | "ntqueryquotainformationfile"
+        | "ntquerysecurityobject"
+        | "ntquerysemaphore"
+        | "ntquerysymboliclinkobject"
+        | "ntquerytimer"
+        | "ntrollbacktransaction"
+        | "ntsetinformationjobobject"
+        | "ntsetinformationtoken"
+        | "ntsetquotainformationfile"
+        | "ntsetsecurityobject"
+        | "ntsettimer"
+        | "ntsetvolumeinformationfile"
+        | "ntunlockfile"
+        | "rtlabsolutetoselfrelativesd"
+        | "rtladdaccessallowedace"
+        | "rtladdaccessallowedaceex"
+        | "rtladdaccessdeniedaceex"
+        | "rtlappendunicodestringtostring"
+        | "rtlappendunicodetostring"
+        | "rtlcheckregistrykey"
+        | "rtlconvertsidtounicodestring"
+        | "rtlcopyunicodestring"
+        | "rtlcreateacl"
+        | "rtlcreatesecuritydescriptor"
+        | "rtldowncaseunicodestring"
+        | "rtlgetace"
+        | "rtlgetcontrolsecuritydescriptor"
+        | "rtlgetdaclsecuritydescriptor"
+        | "rtlgetgroupsecuritydescriptor"
+        | "rtlgetownersecuritydescriptor"
+        | "rtlinitializesid"
+        | "rtlqueryprocessdebuginformation"
+        | "rtlqueryregistryvalues"
+        | "rtlsetcontrolsecuritydescriptor"
+        | "rtlsetcurrentdirectory_u"
+        | "rtlsetdaclsecuritydescriptor"
+        | "rtlsetgroupsecuritydescriptor"
+        | "rtlsetownersecuritydescriptor"
+        | "rtlunicodestringtoansistring"
+        | "rtlupcaseunicodestring" => |ctx| ctx.finish(0xC000_0002),
+
         _ => return None,
     };
     Some(handler)
@@ -758,17 +995,12 @@ pub fn is_export(name: &str) -> bool {
 pub(crate) const NTDLL_UNIMPLEMENTED_EXPORTS: &[&str] = &[
     "NtImpersonateAnonymousToken",
     "NtOpenProcess",
-    "NtOpenProcessToken",
     "NtOpenProcessTokenEx",
-    "NtOpenSection",
     "NtOpenThread",
-    "NtOpenThreadToken",
     "NtOpenThreadTokenEx",
-    "NtQueryAttributesFile",
     "NtQueryFullAttributesFile",
     "NtSignalAndWaitForSingleObject",
     "NtSuspendProcess",
-    "NtWaitForSingleObject",
     "NtWow64QueryInformationProcess64",
     "NtWow64ReadVirtualMemory64",
 ];

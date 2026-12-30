@@ -161,6 +161,24 @@ crate::soft_dispatch::soft_exports! {
     ("virtualalloc2", virtual_alloc_2),
     ("waitcommevent", no_serial_port),
     ("writetapemark", no_serial_port),
+    ("apisetqueryapisetpresence", api_set_query_presence),
+    ("findatomw", find_atom::<true>),
+    ("geteffectivepackagestatusforusersid", no_current_application),
+    ("getfeatureenabledstate", zero),
+    ("getfeaturevariant", zero),
+    ("getsystemmetadatapathforpackage", no_current_application),
+    ("isapisetimplemented", zero),
+    ("powerregisterforeffectivepowermodenotifications", zero),
+    ("powerregistersuspendresumenotification", zero),
+    ("powerunregisterfromeffectivepowermodenotifications", zero),
+    ("powerunregistersuspendresumenotification", zero),
+    ("recordfeatureerror", zero),
+    ("recordfeatureusage", zero),
+    ("setprocesspreferreduilanguages", accept),
+    ("subscribefeaturestatechangenotification", zero),
+    ("unsubscribefeaturestatechangenotification", zero),
+    ("verifypackagefamilyname", no_current_application),
+    ("verifypackagefullname", no_current_application),
 }
 
 /// `AppPolicyGetWindowingModel(processToken, policy *)`: ClassicDesktop (1).
@@ -717,6 +735,16 @@ fn virtual_alloc_2(ctx: &mut HandlerContext<'_>) -> Answer {
         ctx.engine.write_rcx(u64::MAX)?;
     }
     super::memory::handle_virtual_alloc_ex(ctx)
+}
+
+/// `NTSTATUS ApiSetQueryApiSetPresence(PCUNICODE_STRING, PBOOLEAN Present)`:
+/// writes `FALSE` to `*Present` and returns `STATUS_SUCCESS`.
+fn api_set_query_presence(ctx: &mut HandlerContext<'_>) -> Answer {
+    let present_va = arg(ctx.engine, 1)?;
+    if present_va != 0 {
+        ctx.engine.mem_write(present_va, &[0])?;
+    }
+    ctx.finish(0)
 }
 
 #[cfg(test)]
