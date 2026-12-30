@@ -108,6 +108,7 @@ crate::soft_dispatch::soft_exports! {
     ("getcurrentthreadcompartmentid", handle_get_current_thread_compartment_id),
     ("setcurrentthreadcompartmentid", handle_return_success),
     ("getifentry2", handle_return_not_supported),
+    ("getiftable2ex", handle_return_not_supported),
     ("getipnetentry2", handle_return_not_supported),
     ("resolveipnetentry2", handle_return_not_supported),
 }

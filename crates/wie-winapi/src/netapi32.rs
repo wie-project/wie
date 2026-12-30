@@ -29,6 +29,7 @@ crate::soft_dispatch::soft_exports! {
     ("netapibufferreallocate", handle_net_api_buffer_reallocate),
     ("netapibuffersize", handle_net_api_buffer_size),
     ("netgetjoininformation", handle_net_get_join_information),
+    ("netgetdcname", handle_ds_get_dc_name),
     ("netlocalgroupenum", handle_net_empty_enum),
     ("netservergetinfo", handle_net_server_get_info),
     ("netshareenum", handle_net_empty_enum),

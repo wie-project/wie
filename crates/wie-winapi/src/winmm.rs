@@ -621,6 +621,8 @@ crate::soft_dispatch::soft_exports! {
     ("mcifreecommandresource", mci::handle_mci_free_command_resource),
     ("mcigetdriverdata", mci::handle_mci_get_driver_data),
     ("mciloadcommandresource", mci::handle_mci_load_command_resource),
+    ("mcisendcommanda", handle_mci_not_supported),
+    ("mcisendcommandw", handle_mci_not_supported),
     ("mcisetdriverdata", mci::handle_mci_set_driver_data),
     ("midiinclose", handle_midi_no_driver),
     ("midiingetdevcapsa", handle_midi_no_driver),
@@ -684,12 +686,14 @@ crate::soft_dispatch::soft_exports! {
     ("waveoutgeterrortextw", handle_wave_out_get_error_text_w),
     ("waveoutgetnumdevs", handle_wave_out_get_num_devs),
     ("waveoutgetposition", handle_wave_out_get_position),
+    ("waveoutgetvolume", handle_wave_out_get_volume),
     ("waveoutmessage", handle_wave_out_message),
     ("waveoutopen", handle_wave_out_open),
     ("waveoutpause", handle_wave_out_pause),
     ("waveoutprepareheader", handle_wave_out_prepare_header),
     ("waveoutreset", handle_wave_out_reset),
     ("waveoutrestart", handle_wave_out_restart),
+    ("waveoutsetvolume", handle_wave_out_set_volume),
     ("waveoutunprepareheader", handle_wave_out_unprepare_header),
     ("waveoutwrite", handle_wave_out_write),
     ("midiinaddbuffer", handle_midi_no_driver),
@@ -1444,4 +1448,27 @@ pub fn handle_def_driver_proc(ctx: &mut HandlerContext<'_>) -> Result<WinApiHand
     let msg = ctx.engine.read_r8()? & 0xffff_ffff;
     let ret = u64::from(matches!(msg, 1 | 2 | 5 | 6));
     ctx.finish(ret)
+}
+
+/// Handles `WINMM.dll!mciSendCommandA/W` — no MCI devices are open, so return
+/// `MCIERR_UNSUPPORTED_FUNCTION` (274).
+fn handle_mci_not_supported(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const MCIERR_UNSUPPORTED_FUNCTION: u64 = 274;
+    ctx.finish(MCIERR_UNSUPPORTED_FUNCTION)
+}
+
+/// Handles `WINMM.dll!waveOutGetVolume(hwo, pdwVolume)`: reports full stereo
+/// volume (`0xFFFF_FFFF`).
+fn handle_wave_out_get_volume(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let out_va = ctx.engine.read_rdx()?;
+    if out_va == 0 {
+        return ctx.finish(MMSYSERR_INVALPARAM);
+    }
+    ctx.engine.mem_write(out_va, &u32::MAX.to_le_bytes())?;
+    ctx.finish(MMSYSERR_NOERROR)
+}
+
+/// Handles `WINMM.dll!waveOutSetVolume(hwo, dwVolume)`: accepted as a no-op.
+fn handle_wave_out_set_volume(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(MMSYSERR_NOERROR)
 }

@@ -299,6 +299,14 @@ pub(crate) const WININET_EXPORTS: &[(&str, ExportHandler)] = &[
     ("internetsetoptionw", handle_internet_set_option_w),
     ("internetsetoptiona", handle_internet_set_option_a),
     (
+        "internetsetstatuscallbackw",
+        handle_internet_set_status_callback,
+    ),
+    (
+        "internetsetstatuscallbacka",
+        handle_internet_set_status_callback,
+    ),
+    (
         "internetgetconnectedstate",
         handle_internet_get_connected_state,
     ),
@@ -1837,6 +1845,13 @@ fn handle_internet_crack_url_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 
 fn handle_internet_crack_url_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     handle_internet_crack_url(ctx, StringEncoding::Ansi)
+}
+
+/// `INTERNET_STATUS_CALLBACK InternetSetStatusCallback{W,A}(...)`: no previous callback.
+fn handle_internet_set_status_callback(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    finish(&mut *ctx.engine, 0)
 }
 
 #[cfg(test)]

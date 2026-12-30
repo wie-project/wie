@@ -1040,6 +1040,58 @@ pub fn handle_interlocked_push_entry_slist(
     ctx.finish(previous)
 }
 
+/// Handles `KERNEL32.dll!InterlockedPushListSListEx`.
+///
+/// Links the singly-linked sublist `[List..=ListEnd]` (of length `Count`) in
+/// front of the current head and returns the entry that was previously first.
+pub fn handle_interlocked_push_list_slist_ex(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let head_va = engine
+        .read_rcx()
+        .context("failed to read RCX for InterlockedPushListSListEx")?;
+    let first_va = engine
+        .read_rdx()
+        .context("failed to read RDX for InterlockedPushListSListEx")?;
+    let last_va = engine
+        .read_r8()
+        .context("failed to read R8 for InterlockedPushListSListEx")?;
+    let count = engine
+        .read_r9()
+        .context("failed to read R9 for InterlockedPushListSListEx")?
+        & 0xffff;
+    let mut header = [0_u8; 16];
+    if head_va == 0
+        || first_va == 0
+        || last_va == 0
+        || engine.mem_read(head_va, &mut header).is_err()
+    {
+        ctx.last_error()
+            .set_process_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    let head = u64::from_le_bytes(header[..8].try_into().unwrap_or([0; 8]));
+    let previous = head & SLIST_POINTER_MASK;
+    let mut link = [0_u8; 8];
+    engine
+        .mem_read(last_va, &mut link)
+        .context("failed to read SLIST_ENTRY.Next for InterlockedPushListSListEx")?;
+    let tagged = previous | (u64::from_le_bytes(link) & !SLIST_POINTER_MASK);
+    engine
+        .mem_write(last_va, &tagged.to_le_bytes())
+        .context("failed to write SLIST_ENTRY.Next for InterlockedPushListSListEx")?;
+    header[..8].copy_from_slice(&(first_va | (head & !SLIST_POINTER_MASK)).to_le_bytes());
+    let depth = u64::from_le_bytes(header[8..].try_into().unwrap_or([0; 8]));
+    let depth = (depth & !0xffff) | ((depth & 0xffff).wrapping_add(count) & 0xffff);
+    header[8..].copy_from_slice(&depth.to_le_bytes());
+    engine
+        .mem_write(head_va, &header)
+        .context("failed to write SLIST_HEADER for InterlockedPushListSListEx")?;
+    ctx.last_error().set_process_last_error(0);
+    ctx.finish(previous)
+}
+
 /// Handles `KERNEL32.dll!InterlockedPopEntrySList`.
 ///
 /// Unlinks and returns the first entry, NULL when the list is empty. Uses the

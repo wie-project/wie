@@ -98,6 +98,12 @@ crate::soft_dispatch::soft_exports! {
     ("replymessage", refuse),
     ("setgestureconfig", stubs::handle_accept_true),
     ("unloadkeyboardlayout", stubs::handle_accept_true),
+    ("charlowerbuffa", char_lower_buff_a),
+    ("ddeabandontransaction", refuse),
+    ("ddeaccessdata", refuse),
+    ("ddegetdata", refuse),
+    ("ddepostadvise", refuse),
+    ("ddeunaccessdata", refuse),
 }
 
 /// `FALSE`, `NULL` or nothing found: WIE has no synthetic pointers, no second
@@ -439,4 +445,21 @@ fn get_window_display_affinity(ctx: &mut HandlerContext<'_>) -> Answer {
     let affinity = arg(ctx.engine, 1)?;
     write_u32(ctx.engine, affinity, 0)?;
     ctx.finish(1)
+}
+
+/// `DWORD CharLowerBuffA(LPSTR lpsz, DWORD cchLength)`: ASCII-lowercase in place.
+fn char_lower_buff_a(ctx: &mut HandlerContext<'_>) -> Answer {
+    let ptr = arg(ctx.engine, 0)?;
+    let count = arg(ctx.engine, 1)? & 0xffff_ffff;
+    if ptr == 0 || count == 0 {
+        return ctx.finish(0);
+    }
+    let len = usize::try_from(count.min(0x10_0000))?;
+    let mut buf = vec![0_u8; len];
+    ctx.engine.mem_read(ptr, &mut buf)?;
+    for byte in &mut buf {
+        byte.make_ascii_lowercase();
+    }
+    ctx.engine.mem_write(ptr, &buf)?;
+    ctx.finish(u64::try_from(len)?)
 }

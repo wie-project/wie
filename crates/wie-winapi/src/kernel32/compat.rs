@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 
 use super::file_io::finish_copy_file;
+use super::sync::handle_interlocked_push_list_slist_ex;
 use super::{ERROR_INVALID_PARAMETER, misc};
 use crate::guest_memory::{read_u64, write_u16, write_u32, write_u64};
 use crate::guest_string::{read_ansi_lossy, read_utf16_lossy, utf16_units_to_le};
@@ -138,6 +139,28 @@ crate::soft_dispatch::soft_exports! {
     ("werunregisterruntimeexceptionmodule", zero),
     ("wine_get_dos_file_name", wine_get_dos_file_name),
     ("isprocesscritical", is_process_critical),
+    ("clearcommbreak", no_serial_port),
+    ("createdirectoryexw", create_directory_ex_w),
+    ("createtapepartition", no_serial_port),
+    ("erasetape", no_serial_port),
+    ("getcurrentconsolefont", get_current_console_font),
+    ("gettapeparameters", no_serial_port),
+    ("gettapeposition", no_serial_port),
+    ("gettapestatus", no_serial_port),
+    ("interlockedpushlistslistex", handle_interlocked_push_list_slist_ex),
+    ("openfile", open_file_not_implemented),
+    ("preparetape", no_serial_port),
+    ("readconsoleoutputw", not_implemented),
+    ("scrollconsolescreenbuffera", not_implemented),
+    ("setcommbreak", no_serial_port),
+    ("setcommmask", no_serial_port),
+    ("setcomputernameexw", not_implemented),
+    ("settapeparameters", no_serial_port),
+    ("settapeposition", no_serial_port),
+    ("transmitcommchar", no_serial_port),
+    ("virtualalloc2", virtual_alloc_2),
+    ("waitcommevent", no_serial_port),
+    ("writetapemark", no_serial_port),
 }
 
 /// `AppPolicyGetWindowingModel(processToken, policy *)`: ClassicDesktop (1).
@@ -654,6 +677,46 @@ fn get_mapped_file_name_w(ctx: &mut HandlerContext<'_>) -> Answer {
         return_value: length,
         ..answer
     })
+}
+
+/// `BOOL CreateDirectoryExW(lpTemplateDirectory, lpNewDirectory, lpSecurityAttributes)`:
+/// ignores the template directory and delegates to `CreateDirectoryW`.
+fn create_directory_ex_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    let new_dir = arg(ctx.engine, 1)?;
+    let security = arg(ctx.engine, 2)?;
+    ctx.engine.write_rcx(new_dir)?;
+    ctx.engine.write_rdx(security)?;
+    super::file_io::handle_create_directory_w(ctx)
+}
+
+/// `BOOL GetCurrentConsoleFont(hConsoleOutput, bMaximumWindow, lpConsoleCurrentFont)`:
+/// writes a default 8x16 cell font descriptor (`CONSOLE_FONT_INFO`).
+fn get_current_console_font(ctx: &mut HandlerContext<'_>) -> Answer {
+    let out_va = arg(ctx.engine, 2)?;
+    if out_va == 0 {
+        return fail(ctx, ERROR_INVALID_PARAMETER);
+    }
+    write_u32(ctx.engine, out_va, 0)?; // nFont
+    write_u16(ctx.engine, out_va.saturating_add(4), 8)?; // dwFontSize.X
+    write_u16(ctx.engine, out_va.saturating_add(6), 16)?; // dwFontSize.Y
+    ctx.finish(1)
+}
+
+/// `HFILE OpenFile(...)`: legacy 16-bit API; returns `HFILE_ERROR` (-1).
+fn open_file_not_implemented(ctx: &mut HandlerContext<'_>) -> Answer {
+    const HFILE_ERROR: u64 = 0xffff_ffff;
+    ctx.state.set_last_error(120);
+    ctx.finish(HFILE_ERROR)
+}
+
+/// `PVOID VirtualAlloc2(Process, BaseAddress, Size, AllocationType, PageProtection, ...)`:
+/// shares the first five arguments with `VirtualAllocEx`, except `Process == NULL`
+/// means the current process (`-1`).
+fn virtual_alloc_2(ctx: &mut HandlerContext<'_>) -> Answer {
+    if ctx.engine.read_rcx()? == 0 {
+        ctx.engine.write_rcx(u64::MAX)?;
+    }
+    super::memory::handle_virtual_alloc_ex(ctx)
 }
 
 #[cfg(test)]
