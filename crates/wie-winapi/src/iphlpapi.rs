@@ -104,6 +104,12 @@ crate::soft_dispatch::soft_exports! {
     ("nsigetparameter", handle_return_not_supported),
     ("sendarp", handle_return_not_supported),
     ("getipinterfacetable", handle_return_not_supported),
+    ("convertinterfaceluidtoguid", handle_convert_interface_luid_to_guid),
+    ("getcurrentthreadcompartmentid", handle_get_current_thread_compartment_id),
+    ("setcurrentthreadcompartmentid", handle_return_success),
+    ("getifentry2", handle_return_not_supported),
+    ("getipnetentry2", handle_return_not_supported),
+    ("resolveipnetentry2", handle_return_not_supported),
 }
 
 /// Dispatch an `IPHLPAPI.dll` / `NSI.dll` / `ICMP.dll` export by name.
@@ -774,6 +780,28 @@ fn handle_return_success(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 
 fn handle_return_not_supported(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(ERROR_NOT_SUPPORTED)
+}
+
+fn handle_convert_interface_luid_to_guid(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let luid_ptr = ctx.engine.read_rcx()?;
+    let guid_ptr = ctx.engine.read_rdx()?;
+    if luid_ptr == 0 || guid_ptr == 0 {
+        return ctx.finish(ERROR_INVALID_PARAMETER);
+    }
+    let mut luid = [0u8; 8];
+    ctx.engine.mem_read(luid_ptr, &mut luid)?;
+    let mut guid = [0u8; 16];
+    guid[..8].copy_from_slice(&luid);
+    ctx.engine.mem_write(guid_ptr, &guid)?;
+    ctx.finish(ERROR_SUCCESS)
+}
+
+fn handle_get_current_thread_compartment_id(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    ctx.finish(1) // UNSPECIFIED_COMPARTMENT_ID=0, DEFAULT_COMPARTMENT_ID=1
 }
 
 fn handle_return_void(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

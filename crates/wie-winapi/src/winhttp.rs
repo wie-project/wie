@@ -123,6 +123,12 @@ crate::soft_dispatch::soft_exports! {
     ("winhttpfreeproxyresult", handle_win_http_no_resolver),
     ("winhttpgetproxyforurlex", handle_win_http_no_resolver),
     ("winhttpgetproxyresult", handle_win_http_no_resolver),
+    ("winhttpdetectautoproxyconfigurl", handle_win_http_detect_auto_proxy),
+    ("winhttpgetdefaultproxyconfiguration", handle_win_http_get_default_proxy),
+    ("winhttpwebsocketcompleteupgrade", handle_win_http_ws_unsupported),
+    ("winhttpwebsocketsend", handle_win_http_ws_error),
+    ("winhttpwebsocketreceive", handle_win_http_ws_error),
+    ("winhttpwebsocketclose", handle_win_http_ws_error),
 }
 
 /// Dispatch a `WINHTTP.dll` export by name (case-insensitive).
@@ -132,6 +138,42 @@ pub fn dispatch_winhttp(
     name: &str,
 ) -> Result<Option<WinApiHandlerResult>> {
     crate::soft_dispatch::dispatch_soft_table(ctx, DISPATCH, name)
+}
+
+/// `BOOL WinHttpDetectAutoProxyConfigUrl(DWORD, LPWSTR*)`: no WPAD server.
+fn handle_win_http_detect_auto_proxy(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const ERROR_WINHTTP_AUTODETECTION_FAILED: u32 = 12180;
+    let out = ctx.engine.read_rdx()?;
+    if out != 0 {
+        crate::guest_memory::write_u64(&mut *ctx.engine, out, 0)?;
+    }
+    ctx.state.set_last_error(ERROR_WINHTTP_AUTODETECTION_FAILED);
+    ctx.finish(0)
+}
+
+/// `BOOL WinHttpGetDefaultProxyConfiguration(WINHTTP_PROXY_INFO *)`: direct access.
+fn handle_win_http_get_default_proxy(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
+    let info = ctx.engine.read_rcx()?;
+    if info == 0 {
+        ctx.state.set_last_error(ERROR_INVALID_PARAMETER);
+        return ctx.finish(0);
+    }
+    write_u32(&mut *ctx.engine, info, WINHTTP_ACCESS_TYPE_NO_PROXY)?;
+    crate::guest_memory::write_u64(&mut *ctx.engine, info.saturating_add(8), 0)?;
+    crate::guest_memory::write_u64(&mut *ctx.engine, info.saturating_add(16), 0)?;
+    ctx.finish(1)
+}
+
+/// `HINTERNET WinHttpWebSocketCompleteUpgrade(...)`: WebSocket upgrade unsupported.
+fn handle_win_http_ws_unsupported(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.state.set_last_error(50); // ERROR_NOT_SUPPORTED
+    ctx.finish(0)
+}
+
+/// `DWORD WinHttpWebSocket{Send,Receive,Close}(...)`: WebSocket unsupported.
+fn handle_win_http_ws_error(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(50) // ERROR_NOT_SUPPORTED
 }
 
 /// `HINTERNET WinHttpOpen(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD)`.

@@ -157,17 +157,22 @@ crate::soft_dispatch::soft_exports! {
     ("lsacallauthenticationpackage", handle_lsa_unsupported),
     ("lsaconnectuntrusted", handle_lsa_connect_untrusted),
     ("lsaderegisterlogonprocess", handle_sec_ok),
+    ("lsaenumeratelogonsessions", handle_lsa_enumerate_logon_sessions),
     ("lsafreereturnbuffer", handle_free_context_buffer),
+    ("lsagetlogonsessiondata", handle_lsa_get_logon_session_data),
     ("lsalogonuser", handle_lsa_unsupported),
     ("lsalookupauthenticationpackage", handle_lsa_lookup_package),
     ("lsaregisterlogonprocess", handle_lsa_connect_untrusted),
     ("makesignature", handle_sec_unsupported),
     ("querycontextattributesa", sspi::handle_query_context_attributes),
+    ("querycontextattributesexw", sspi::handle_query_context_attributes),
     ("querycontextattributesw", sspi::handle_query_context_attributes),
+    ("querysecuritycontexttoken", handle_sec_unsupported),
     ("querysecuritypackageinfoa", handle_query_security_package_info_a),
     ("querysecuritypackageinfow", handle_query_security_package_info_w),
     ("revertsecuritycontext", handle_sec_ok),
     ("setcontextattributesw", handle_sec_unsupported),
+    ("setcredentialsattributesw", handle_sec_unsupported),
     ("translatenamea", handle_translate_name_fail),
     ("translatenamew", handle_translate_name_fail),
     ("verifysignature", handle_sec_unsupported),
@@ -484,6 +489,28 @@ fn handle_lsa_lookup_package(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
         write_u32(&mut *ctx.engine, out_pkg, 1)?;
     }
     ctx.finish(SEC_E_OK)
+}
+
+fn handle_lsa_enumerate_logon_sessions(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let count_out = ctx.engine.read_rcx()?;
+    let list_out = ctx.engine.read_rdx()?;
+    if count_out != 0 {
+        write_u32(&mut *ctx.engine, count_out, 0)?;
+    }
+    if list_out != 0 {
+        write_u64(&mut *ctx.engine, list_out, 0)?;
+    }
+    ctx.finish(SEC_E_OK)
+}
+
+fn handle_lsa_get_logon_session_data(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let data_out = ctx.engine.read_rdx()?;
+    if data_out != 0 {
+        write_u64(&mut *ctx.engine, data_out, 0)?;
+    }
+    ctx.finish(0xC000_0002) // STATUS_NOT_IMPLEMENTED
 }
 
 fn handle_lsa_unsupported(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {

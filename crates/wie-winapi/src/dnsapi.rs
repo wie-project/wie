@@ -27,6 +27,7 @@ const DNS_TYPE_ANY: u16 = 255;
 const DNS_RECORD_SIZE: u64 = 0x38;
 
 crate::soft_dispatch::soft_exports! {
+    ("dnsextractrecordsfrommessage_w", handle_dns_unsupported),
     ("dnsflushresolvercache", handle_dns_flush_resolver_cache),
     ("dnsfree", handle_dns_free),
     ("dnsnamecompare_a", handle_dns_name_compare_a),
@@ -38,6 +39,7 @@ crate::soft_dispatch::soft_exports! {
     ("dnsrecordlistfree", handle_dns_record_list_free),
     ("dnsvalidatename_a", handle_dns_validate_name),
     ("dnsvalidatename_w", handle_dns_validate_name),
+    ("dnswritequestiontobuffer_w", handle_dns_write_question_fail),
 }
 
 fn resolve_and_write_records(
@@ -222,4 +224,12 @@ fn handle_dns_name_compare_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandl
     let a = read_ansi_string_from_cpu(&mut *ctx.engine, a_ptr, 512)?;
     let b = read_ansi_string_from_cpu(&mut *ctx.engine, b_ptr, 512)?;
     ctx.finish(u64::from(a.eq_ignore_ascii_case(&b)))
+}
+
+fn handle_dns_unsupported(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(50) // ERROR_NOT_SUPPORTED
+}
+
+fn handle_dns_write_question_fail(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.finish(0) // FALSE
 }

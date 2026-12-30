@@ -282,6 +282,12 @@ pub(crate) const WININET_EXPORTS: &[(&str, ExportHandler)] = &[
     ("internetopenurla", handle_internet_open_url_a),
     ("httpopenrequestw", handle_http_open_request_w),
     ("httpopenrequesta", handle_http_open_request_a),
+    ("httpaddrequestheadersw", handle_http_add_request_headers_w),
+    ("httpaddrequestheadersa", handle_http_add_request_headers_a),
+    ("httpqueryinfow", handle_http_query_info_w),
+    ("httpqueryinfoa", handle_http_query_info_a),
+    ("internetcrackurlw", handle_internet_crack_url_w),
+    ("internetcrackurla", handle_internet_crack_url_a),
     ("httpsendrequestw", handle_http_send_request_w),
     ("httpsendrequesta", handle_http_send_request_a),
     ("internetreadfile", handle_internet_read_file),
@@ -1596,6 +1602,241 @@ fn handle_ftp_put_file_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerRe
 /// `BOOL FtpPutFileA(...)` — ANSI variant.
 fn handle_ftp_put_file_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     handle_ftp_put_file(ctx, StringEncoding::Ansi)
+}
+
+/// `BOOL HttpAddRequestHeaders{W,A}(HINTERNET hRequest, LPCTSTR lpszHeaders, DWORD dwHeadersLength, DWORD dwModifiers)`.
+fn handle_http_add_request_headers(
+    ctx: &mut HandlerContext<'_>,
+    encoding: StringEncoding,
+) -> Result<WinApiHandlerResult> {
+    let handle = RequestHandle::from(ctx.engine.read_rcx()?);
+    let headers_va = ctx.engine.read_rdx()?;
+    let _len = ctx.engine.read_r8()?;
+    let _modifiers = ctx.engine.read_r9()?;
+    if headers_va == 0 {
+        return finish_false(&mut *ctx.engine, ctx.state, ERROR_INVALID_PARAMETER);
+    }
+    let text = encoding.read_string(&mut *ctx.engine, headers_va, 4096)?;
+    let Some(req) = ctx.state.wininet().requests.get_mut(&handle) else {
+        return finish_false(&mut *ctx.engine, ctx.state, ERROR_INVALID_HANDLE);
+    };
+    req.headers.extend_from_slice(text.as_bytes());
+    if !text.ends_with("\r\n") {
+        req.headers.extend_from_slice(b"\r\n");
+    }
+    ctx.state.process.last_error = 0;
+    finish(&mut *ctx.engine, 1)
+}
+
+fn handle_http_add_request_headers_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_http_add_request_headers(ctx, StringEncoding::Wide)
+}
+
+fn handle_http_add_request_headers_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_http_add_request_headers(ctx, StringEncoding::Ansi)
+}
+
+/// `BOOL HttpQueryInfo{W,A}(HINTERNET hRequest, DWORD dwInfoLevel, LPVOID lpBuffer, LPDWORD lpdwBufferLength, LPDWORD lpdwIndex)`.
+fn handle_http_query_info(
+    ctx: &mut HandlerContext<'_>,
+    encoding: StringEncoding,
+) -> Result<WinApiHandlerResult> {
+    const HTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+    const HTTP_QUERY_STATUS_CODE: u32 = 19;
+    const HTTP_QUERY_STATUS_TEXT: u32 = 20;
+    const HTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
+    const HTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_HTTP_HEADER_NOT_FOUND: u32 = 12150;
+
+    let handle = RequestHandle::from(ctx.engine.read_rcx()?);
+    let info_level = u32::try_from(ctx.engine.read_rdx()? & 0xFFFF_FFFF).unwrap_or(0);
+    let buf_va = ctx.engine.read_r8()?;
+    let len_va = ctx.engine.read_r9()?;
+    if len_va == 0 {
+        return finish_false(&mut *ctx.engine, ctx.state, ERROR_INVALID_PARAMETER);
+    }
+    let Some(req) = ctx.state.wininet().requests.get(&handle) else {
+        return finish_false(&mut *ctx.engine, ctx.state, ERROR_INVALID_HANDLE);
+    };
+    let status_code = req.status_code;
+    let status_line = req.status_line.clone();
+    let body_len = req.data.len();
+
+    let as_number = (info_level & HTTP_QUERY_FLAG_NUMBER) != 0;
+    let base_level = info_level & 0xFFFF;
+    let cap = crate::guest_memory::read_u32(&mut *ctx.engine, len_va)?;
+
+    if as_number {
+        let num = match base_level {
+            HTTP_QUERY_STATUS_CODE => u32::from(status_code),
+            HTTP_QUERY_CONTENT_LENGTH => u32::try_from(body_len).unwrap_or(u32::MAX),
+            _ => return finish_false(&mut *ctx.engine, ctx.state, ERROR_HTTP_HEADER_NOT_FOUND),
+        };
+        if buf_va == 0 || cap < 4 {
+            crate::guest_memory::write_u32(&mut *ctx.engine, len_va, 4)?;
+            return finish_false(&mut *ctx.engine, ctx.state, ERROR_INSUFFICIENT_BUFFER);
+        }
+        crate::guest_memory::write_u32(&mut *ctx.engine, buf_va, num)?;
+        crate::guest_memory::write_u32(&mut *ctx.engine, len_va, 4)?;
+        ctx.state.process.last_error = 0;
+        return finish(&mut *ctx.engine, 1);
+    }
+
+    let text = match base_level {
+        HTTP_QUERY_STATUS_CODE => status_code.to_string(),
+        HTTP_QUERY_STATUS_TEXT => status_line,
+        HTTP_QUERY_CONTENT_LENGTH => body_len.to_string(),
+        HTTP_QUERY_RAW_HEADERS_CRLF => format!("{status_line}\r\n\r\n"),
+        _ => return finish_false(&mut *ctx.engine, ctx.state, ERROR_HTTP_HEADER_NOT_FOUND),
+    };
+    let bytes: Vec<u8> = match encoding {
+        StringEncoding::Wide => text
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect(),
+        StringEncoding::Ansi => text
+            .as_bytes()
+            .iter()
+            .copied()
+            .chain(std::iter::once(0))
+            .collect(),
+    };
+    let needed = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    if buf_va == 0 || cap < needed {
+        crate::guest_memory::write_u32(&mut *ctx.engine, len_va, needed)?;
+        return finish_false(&mut *ctx.engine, ctx.state, ERROR_INSUFFICIENT_BUFFER);
+    }
+    ctx.engine.mem_write(buf_va, &bytes)?;
+    let nul_bytes = match encoding {
+        StringEncoding::Wide => 2_u32,
+        StringEncoding::Ansi => 1_u32,
+    };
+    crate::guest_memory::write_u32(&mut *ctx.engine, len_va, needed.saturating_sub(nul_bytes))?;
+    ctx.state.process.last_error = 0;
+    finish(&mut *ctx.engine, 1)
+}
+
+fn handle_http_query_info_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_http_query_info(ctx, StringEncoding::Wide)
+}
+
+fn handle_http_query_info_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_http_query_info(ctx, StringEncoding::Ansi)
+}
+
+/// `BOOL InternetCrackUrl{W,A}(LPCTSTR lpszUrl, DWORD dwUrlLength, DWORD dwFlags, LPURL_COMPONENTS lpUrlComponents)`.
+fn handle_internet_crack_url(
+    ctx: &mut HandlerContext<'_>,
+    encoding: StringEncoding,
+) -> Result<WinApiHandlerResult> {
+    let url_va = ctx.engine.read_rcx()?;
+    let _url_len = ctx.engine.read_rdx()?;
+    let _flags = ctx.engine.read_r8()?;
+    let comp_va = ctx.engine.read_r9()?;
+    if url_va == 0 || comp_va == 0 {
+        return finish_false(&mut *ctx.engine, ctx.state, ERROR_INVALID_PARAMETER);
+    }
+    let url = encoding.read_string(&mut *ctx.engine, url_va, 4096)?;
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return finish_false(&mut *ctx.engine, ctx.state, ERROR_INTERNET_INVALID_URL);
+    };
+    let n_scheme: u32 = if scheme.eq_ignore_ascii_case("https") {
+        4 // INTERNET_SCHEME_HTTPS
+    } else if scheme.eq_ignore_ascii_case("http") {
+        3 // INTERNET_SCHEME_HTTP
+    } else if scheme.eq_ignore_ascii_case("ftp") {
+        1 // INTERNET_SCHEME_FTP
+    } else {
+        0
+    };
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => rest.split_at_checked(idx).unwrap_or((rest, "/")),
+        None => (rest, "/"),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => match p.parse::<u16>() {
+            Ok(port) => (h, port),
+            Err(_) => (authority, if n_scheme == 4 { 443 } else { 80 }),
+        },
+        None => (authority, if n_scheme == 4 { 443 } else { 80 }),
+    };
+    let (url_path, extra_info) = match path_and_query.find(['?', '#']) {
+        Some(idx) => path_and_query
+            .split_at_checked(idx)
+            .unwrap_or((path_and_query, "")),
+        None => (path_and_query, ""),
+    };
+
+    // URL_COMPONENTS x64 layout (104 bytes):
+    // +0x00 dwStructSize (u32), +0x08 lpszScheme (u64), +0x10 dwSchemeLength (u32),
+    // +0x14 nScheme (u32), +0x18 lpszHostName (u64), +0x20 dwHostNameLength (u32),
+    // +0x24 nPort (u16), +0x28 lpszUserName (u64), +0x30 dwUserNameLength (u32),
+    // +0x38 lpszPassword (u64), +0x40 dwPasswordLength (u32),
+    // +0x48 lpszUrlPath (u64), +0x50 dwUrlPathLength (u32),
+    // +0x58 lpszExtraInfo (u64), +0x60 dwExtraInfoLength (u32).
+    crate::guest_memory::write_u32(&mut *ctx.engine, comp_va.saturating_add(0x14), n_scheme)?;
+    crate::guest_memory::write_u16(&mut *ctx.engine, comp_va.saturating_add(0x24), port)?;
+
+    let write_part = |engine: &mut dyn wie_cpu::CpuEngine,
+                      ptr_off: u64,
+                      len_off: u64,
+                      val: &str|
+     -> Result<()> {
+        let buf = crate::guest_memory::read_u64(engine, comp_va.saturating_add(ptr_off))?;
+        let cap = crate::guest_memory::read_u32(engine, comp_va.saturating_add(len_off))?;
+        if buf != 0 && cap > 0 {
+            let max_chars = usize::try_from(cap.saturating_sub(1)).unwrap_or(0);
+            match encoding {
+                StringEncoding::Wide => {
+                    let units: Vec<u16> = val.encode_utf16().take(max_chars).collect();
+                    let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
+                    for u in &units {
+                        bytes.extend_from_slice(&u.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&0u16.to_le_bytes());
+                    engine.mem_write(buf, &bytes)?;
+                    crate::guest_memory::write_u32(
+                        engine,
+                        comp_va.saturating_add(len_off),
+                        u32::try_from(units.len()).unwrap_or(0),
+                    )?;
+                }
+                StringEncoding::Ansi => {
+                    let slice = val
+                        .as_bytes()
+                        .get(..val.len().min(max_chars))
+                        .unwrap_or(&[]);
+                    let mut bytes = Vec::with_capacity(slice.len() + 1);
+                    bytes.extend_from_slice(slice);
+                    bytes.push(0);
+                    engine.mem_write(buf, &bytes)?;
+                    crate::guest_memory::write_u32(
+                        engine,
+                        comp_va.saturating_add(len_off),
+                        u32::try_from(slice.len()).unwrap_or(0),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    write_part(&mut *ctx.engine, 0x08, 0x10, scheme)?;
+    write_part(&mut *ctx.engine, 0x18, 0x20, host)?;
+    write_part(&mut *ctx.engine, 0x48, 0x50, url_path)?;
+    write_part(&mut *ctx.engine, 0x58, 0x60, extra_info)?;
+    ctx.state.process.last_error = 0;
+    finish(&mut *ctx.engine, 1)
+}
+
+fn handle_internet_crack_url_w(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_internet_crack_url(ctx, StringEncoding::Wide)
+}
+
+fn handle_internet_crack_url_a(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    handle_internet_crack_url(ctx, StringEncoding::Ansi)
 }
 
 #[cfg(test)]

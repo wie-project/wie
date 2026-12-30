@@ -359,6 +359,12 @@ impl Default for Ws2State {
 }
 
 impl Ws2State {
+    /// Whether `handle` names an open socket in this session.
+    #[must_use]
+    pub(crate) fn has_socket(&self, handle: u64) -> bool {
+        self.sockets.contains_key(&handle)
+    }
+
     /// Allocate a fake `SOCKET` for `sock` and hand back the handle.
     fn insert_socket(&mut self, sock: HostSocket) -> u64 {
         let handle = self.next_handle;
@@ -1302,12 +1308,15 @@ crate::soft_dispatch::soft_exports! {
     ("getacceptexsockaddrs", overlapped::handle_get_accept_ex_sockaddrs),
     ("getaddrinfo", handle_getaddrinfo),
     ("getaddrinfow", handle_getaddrinfow),
+    ("gethostbyaddr", handle_gethostbyaddr),
     ("gethostbyname", handle_gethostbyname),
     ("gethostname", handle_gethostname),
     ("gethostnamew", handle_gethostname_w),
     ("getnameinfo", handle_getnameinfo),
     ("getnameinfow", handle_getnameinfo_w),
     ("getpeername", handle_getpeername),
+    ("getservbyname", handle_getservbyname),
+    ("getservbyport", handle_getservbyport),
     ("getsockname", handle_getsockname),
     ("getsockopt", handle_getsockopt),
     ("htonl", handle_htonl),
@@ -2987,6 +2996,26 @@ fn handle_freeaddrinfo(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResu
             .free_coherent(engine, ai);
     }
     finish(engine, 0)
+}
+
+/// `struct hostent *gethostbyaddr(const char *addr, int len, int type)`
+fn handle_gethostbyaddr(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    ctx.state.set_last_error(WSAHOST_NOT_FOUND);
+    ctx.finish(0)
+}
+
+/// `struct servent *getservbyname(const char *name, const char *proto)`
+fn handle_getservbyname(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const WSANO_DATA: u32 = 11004;
+    ctx.state.set_last_error(WSANO_DATA);
+    ctx.finish(0)
+}
+
+/// `struct servent *getservbyport(int port, const char *proto)`
+fn handle_getservbyport(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const WSANO_DATA: u32 = 11004;
+    ctx.state.set_last_error(WSANO_DATA);
+    ctx.finish(0)
 }
 
 /// `struct hostent *gethostbyname(const char *name)`
