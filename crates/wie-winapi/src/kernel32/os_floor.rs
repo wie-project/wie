@@ -1793,11 +1793,23 @@ pub(crate) fn handle_cancel_io(ctx: &mut HandlerContext<'_>) -> Result<WinApiHan
 
 fn cancel_io(ctx: &mut HandlerContext<'_>, one: Option<u64>) -> Result<WinApiHandlerResult> {
     let handle = ctx.engine.read_rcx()?;
-    crate::ws2_32::overlapped::cancel(&mut *ctx.engine, ctx.state, handle, one);
-    abort_pending_read(&mut *ctx.engine, ctx.state, handle);
-    abort_pending_pipe_read(&mut *ctx.engine, ctx.state, handle);
+    cancel_pending(&mut *ctx.engine, ctx.state, handle, one);
     ctx.state.set_last_error(0);
     ctx.finish(1)
+}
+
+/// Abort what is in flight on `handle`: the operation of the `OVERLAPPED` or
+/// `IO_STATUS_BLOCK` `one`, or everything.
+pub(crate) fn cancel_pending(
+    engine: &mut dyn CpuEngine,
+    state: &mut WinApiState,
+    handle: u64,
+    one: Option<u64>,
+) {
+    crate::ws2_32::overlapped::cancel(engine, state, handle, one);
+    crate::httpapi::cancel(engine, state, handle, one);
+    abort_pending_read(engine, state, handle);
+    abort_pending_pipe_read(engine, state, handle);
 }
 
 /// `BOOL GetOverlappedResult(HANDLE hFile, LPOVERLAPPED lpOverlapped,
@@ -1995,6 +2007,7 @@ fn service_port_reads(engine: &mut dyn CpuEngine, state: &mut WinApiState, port_
         complete_pending_pipe_connect(engine, state, handle);
     }
     crate::ws2_32::overlapped::service_port(engine, state, port_handle);
+    crate::httpapi::service_port(engine, state, port_handle);
 }
 
 /// Complete the pending overlapped pipe writes `selected` picks whose bytes the
@@ -2460,13 +2473,29 @@ pub(crate) fn finish_file_overlapped(
 pub(crate) fn finish_on_port(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
-    (port, key): (u64, u64),
+    association: (u64, u64),
     overlapped: u64,
     status: u32,
     bytes: u32,
 ) {
     write_overlapped(engine, overlapped, packet_ntstatus(status), bytes);
     signal_overlapped_event(engine, state, overlapped);
+    post_packet(state, association, overlapped, status, bytes);
+}
+
+/// The completion port `(handle, key)` that `handle` is bound to.
+pub(crate) fn completion_port_of(state: &mut WinApiState, handle: u64) -> Option<(u64, u64)> {
+    state.os_floor().iocp_associations.get(&handle).copied()
+}
+
+/// Queue a packet for `overlapped` on a port, if that is still open.
+pub(crate) fn post_packet(
+    state: &mut WinApiState,
+    (port, key): (u64, u64),
+    overlapped: u64,
+    status: u32,
+    bytes: u32,
+) {
     if let Some(port) = state.kernel.sync.port(port).cloned() {
         port.push(CompletionPacket {
             bytes,
@@ -3677,6 +3706,8 @@ pub fn close_process_pipes(state: &mut crate::WinApiState) {
 /// `handle` closed: nothing it does completes on a port any more.
 pub(crate) fn forget_port_of(state: &mut crate::WinApiState, handle: u64) {
     state.os_floor().iocp_associations.remove(&handle);
+    state.ws2().forget_polls(handle);
+    state.httpapi().forget(handle);
 }
 
 /// Drop one end of an instance: tell the shared instance which side went away,

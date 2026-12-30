@@ -77,7 +77,8 @@ fn from_nt_path(path: &str) -> Option<Name> {
             pipe => Name::Path(format!(r"\\.\pipe\{pipe}")),
         });
     }
-    if below(r"\Device\Null").is_some_and(str::is_empty) {
+    // The poll device keeps nothing in its handle: `ws2_32::afd` has the polls.
+    if below(r"\Device\Null").is_some_and(str::is_empty) || below(r"\Device\Afd").is_some() {
         return Some(Name::Path("NUL".to_owned()));
     }
     let path = below(r"\??\").or_else(|| below(r"\DosDevices\"))?;

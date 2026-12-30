@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use super::connect::ConnectAttempt;
 use super::watch::{HostWatch, Interest};
 use super::{HostSocket, POLLERR, POLLHUP, POLLIN, Ws2State, probe_events};
 use crate::kernel32::low_u32;
@@ -20,6 +21,9 @@ use crate::{HandlerContext, WinApiState};
 
 /// How soon to look again at a socket the host would not watch.
 const UNWATCHED_LOOK: Duration = Duration::from_millis(8);
+
+/// How long an `accept` waits for the other end to hear that it is connected.
+const PEER_SETTLES: Duration = Duration::from_millis(200);
 
 /// One guest call: its thread and its stack pointer, which is the same when the
 /// handler runs again. A callback that runs in between has another one.
@@ -38,12 +42,34 @@ impl Ws2State {
     /// Have the calls that wait for `socket` look again: it was closed, or got
     /// its host object. Their watches go, since each keeps the host socket open.
     pub(super) fn wake_waits(&mut self, socket: u64) {
+        self.wake_polls(socket);
         for wait in self.waits.values_mut() {
             if wait.sockets.contains(&socket) {
                 wait.watches.clear();
                 wait.wake.wake();
             }
         }
+    }
+
+    /// The sockets with a non-blocking `connect` to the listener `socket` that
+    /// has not ended yet.
+    fn connecting_to(&self, socket: u64) -> Vec<u64> {
+        let Some(HostSocket::TcpListener(listener)) = self.sockets.get(&socket) else {
+            return Vec::new();
+        };
+        let Ok(address) = listener.local_addr() else {
+            return Vec::new();
+        };
+        let reaches = |attempt: &ConnectAttempt| {
+            attempt.waiter.is_none()
+                && attempt.peer.port() == address.port()
+                && (address.ip().is_unspecified() || attempt.peer.ip() == address.ip())
+        };
+        self.connects
+            .iter()
+            .filter(|(_, attempt)| reaches(attempt))
+            .map(|(socket, _)| *socket)
+            .collect()
     }
 
     /// Whether `socket` has something to read, a peer that is gone included.
@@ -185,7 +211,22 @@ pub(super) fn before_receive(
     name: &str,
     socket: u64,
 ) -> Result<Before> {
-    let look = Look::begin(ctx)?;
+    let mut look = Look::begin(ctx)?;
+    // On Windows both ends of an accepted connection are connected. A program
+    // that makes itself a socket pair sends on the other end at once, but here
+    // that end hears of it from the thread of its `connect`.
+    if name.eq_ignore_ascii_case("accept") || name.eq_ignore_ascii_case("wsaaccept") {
+        let winsock = ctx.state.ws2();
+        let connecting = winsock.connecting_to(socket);
+        if !connecting.is_empty() && winsock.is_readable(socket) {
+            // The wait for a connection, which had no end, is over.
+            look.waited = look.waited.filter(Option::is_some);
+            return match look.park(ctx.state, connecting, Some(PEER_SETTLES)) {
+                Some(park) => Err(park),
+                None => Ok(Before::Run),
+            };
+        }
+    }
     if !blocks(ctx, name, socket)? {
         return Ok(Before::Run);
     }

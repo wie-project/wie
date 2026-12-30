@@ -11,21 +11,19 @@
 //! program needs them.
 
 use std::io::Write;
-use std::net::TcpStream;
 use std::sync::Arc;
 
 use anyhow::Result;
 use wie_cpu::CpuEngine;
 
-use super::connect::ConnectAttempt;
+use super::connect::{ConnectAttempt, connect};
 use super::wait::watch;
 use super::watch::HostWatch;
 use super::{
-    AF_INET, AF_INET6, GuestSockAddr, HostSocket, MAX_IO_COPY, SocketKind, WSA_IO_PENDING,
-    WSAEALREADY, WSAEFAULT, WSAEINVAL, WSAEISCONN, WSAENOTCONN, WSAENOTSOCK, WSAEOPNOTSUPP,
-    WSAEWOULDBLOCK, ensure_datagram, finish, finish_wsa_error, read_datagram_or_stream,
-    read_guest_sockaddr, read_io_buffer, read_wsa_recv_flags, write_guest_sockaddr,
-    wsa_error_from_io,
+    AF_INET6, GuestSockAddr, HostSocket, MAX_IO_COPY, SocketKind, WSA_IO_PENDING, WSAEALREADY,
+    WSAEFAULT, WSAEINVAL, WSAEISCONN, WSAENOTCONN, WSAENOTSOCK, WSAEOPNOTSUPP, WSAEWOULDBLOCK,
+    ensure_datagram, finish, finish_wsa_error, read_datagram_or_stream, read_guest_sockaddr,
+    read_io_buffer, read_wsa_recv_flags, write_guest_sockaddr, wsa_error_from_io,
 };
 use crate::guest_memory::{read_u32, read_u64, write_u32, write_u64};
 use crate::kernel32::low_u32;
@@ -161,31 +159,20 @@ fn start_connect(ctx: &mut HandlerContext<'_>) -> Result<u32> {
     if winsock.pending_calls.iter().any(in_flight) {
         return Ok(WSAEALREADY);
     }
-    match winsock.sockets.get_mut(&socket) {
+    winsock.unbind_for_connect(socket, peer.to_socket_addr());
+    match winsock.sockets.get(&socket) {
         Some(HostSocket::Unbound {
             kind: SocketKind::Stream,
             ..
         }) => {}
-        // `ConnectEx` asks for a bound socket, and callers bind to "any".
-        // shortcut: the host picks the local address again; keep it when a
-        // program binds to one that matters.
-        Some(slot @ HostSocket::TcpListener(_)) => {
-            *slot = HostSocket::Unbound {
-                family: match peer {
-                    GuestSockAddr::V4(_) => AF_INET,
-                    GuestSockAddr::V6(_) => AF_INET6,
-                },
-                kind: SocketKind::Stream,
-            };
-        }
         Some(HostSocket::TcpStream(_)) => return Ok(WSAEISCONN),
         Some(_) => return Ok(WSAEINVAL),
         None => return Ok(WSAENOTSOCK),
     }
     let sent = u32::try_from(first.len()).unwrap_or(0);
     let peer = peer.to_socket_addr();
-    let attempt = ConnectAttempt::start(None, None, move || {
-        let mut stream = TcpStream::connect(peer)?;
+    let attempt = ConnectAttempt::start(None, peer, None, move || {
+        let mut stream = connect(peer)?;
         stream.write_all(&first)?;
         Ok(stream)
     });
@@ -477,6 +464,7 @@ fn take(
 
 /// Finish the calls of the port `port` that can finish now.
 pub(crate) fn service_port(engine: &mut dyn CpuEngine, state: &mut WinApiState, port: u64) {
+    super::afd::service_port(engine, state, port);
     let mut index = 0;
     while let Some(call) = state.ws2().pending_calls.get(index) {
         if call.association.0 != port {
@@ -535,13 +523,15 @@ pub(crate) fn service_port(engine: &mut dyn CpuEngine, state: &mut WinApiState, 
     }
 }
 
-/// Abort the calls in flight on `socket`: the one with `overlapped`, or all.
+/// Abort the calls in flight on `socket`, a socket or the `\Device\Afd` handle:
+/// the one with `overlapped`, or all.
 pub(crate) fn cancel(
     engine: &mut dyn CpuEngine,
     state: &mut WinApiState,
     socket: u64,
     overlapped: Option<u64>,
 ) {
+    super::afd::cancel(engine, state, socket, overlapped);
     let cancelled: Vec<PendingCall> = state
         .ws2()
         .pending_calls
