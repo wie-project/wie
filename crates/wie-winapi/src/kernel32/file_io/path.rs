@@ -991,6 +991,44 @@ pub fn handle_get_final_path_name_by_handle_w(
     ctx.finish(needed)
 }
 
+/// Handles `KERNEL32.dll!GetFinalPathNameByHandleA`.
+pub(crate) fn handle_get_final_path_name_by_handle_a(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let engine = &mut *ctx.engine;
+    let state = &mut *ctx.state;
+    let handle = engine.read_rcx()?;
+    let out_va = engine.read_rdx()?;
+    let out_chars = engine.read_r8()?;
+    let flags = low_u32(engine.read_r9()?, "GetFinalPathNameByHandleA flags")?;
+
+    let resolved =
+        super::find_open_file(state, handle).map(|file| (file.path.to_string(), file.null_device));
+    let Some((guest_path, null_device)) = resolved else {
+        state.process.last_error = ERROR_INVALID_HANDLE;
+        return ctx.finish(0);
+    };
+    if null_device {
+        state.process.last_error = ERROR_INVALID_FUNCTION;
+        return ctx.finish(0);
+    }
+
+    let text = final_path_for_handle(&guest_path, flags);
+    let bytes = text.as_bytes();
+    let needed = u64::try_from(bytes.len()).unwrap_or(0);
+    let capacity = out_chars & 0xffff_ffff;
+    if out_va == 0 || capacity < needed.saturating_add(1) {
+        state.process.last_error = 0;
+        return ctx.finish(needed.saturating_add(1));
+    }
+
+    let mut terminated = bytes.to_vec();
+    terminated.push(0);
+    engine.mem_write(out_va, &terminated)?;
+    state.process.last_error = 0;
+    ctx.finish(needed)
+}
+
 #[cfg(test)]
 pub(crate) fn normalize_windows_path_components(path: &str) -> String {
     crate::vfs::normalize_windows_path_components(path)

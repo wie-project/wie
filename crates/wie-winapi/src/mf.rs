@@ -1288,7 +1288,7 @@ crate::soft_dispatch::soft_exports! {
     ("mfcreatepmpmediasession", handle_mf_not_implemented::<2>),
     ("mfcreatesourcereaderfrommediasource", handle_mf_not_implemented::<2>),
     ("mfcreatewaveformatexfrommfmediatype", handle_mf_not_implemented::<1>),
-    ("mfframeratetoaveragetimeperframe", handle_mf_not_implemented::<2>),
+    ("mfframeratetoaveragetimeperframe", handle_mf_frame_rate_to_avg_time),
     ("mfgetservice", handle_mf_not_implemented::<3>),
     ("mfgetsystemtime", handle_mf_get_system_time),
     ("mfinitmediatypefromwaveformatex", handle_mf_unsupported),
@@ -1298,6 +1298,20 @@ crate::soft_dispatch::soft_exports! {
     ("mftenumex", handle_mft_enum_ex),
     ("mfunlockdxgidevicemanager", handle_mf_unsupported),
     ("mfunwrapmediatype", handle_mf_not_implemented::<1>),
+}
+
+/// `HRESULT MFFrameRateToAverageTimePerFrame(UINT32 unNumerator,
+/// UINT32 unDenominator, UINT64 *punAverageTimePerFrame)`.
+fn handle_mf_frame_rate_to_avg_time(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let num = ctx.engine.read_rcx()? & 0xffff_ffff;
+    let den = ctx.engine.read_rdx()? & 0xffff_ffff;
+    let out_va = ctx.engine.read_r8()?;
+    if num == 0 || out_va == 0 {
+        return ctx.finish(E_INVALIDARG);
+    }
+    let avg = 10_000_000_u64.saturating_mul(den) / num;
+    write_u64(ctx.engine, out_va, avg)?;
+    ctx.finish(S_OK)
 }
 
 /// Dispatch a Media Foundation export or COM vtable slot.

@@ -29,7 +29,7 @@ crate::soft_dispatch::soft_exports! {
     ("setentriesinacla", handle_set_entries_in_acl_w),
     ("allocatelocallyuniqueid", allocate_locally_unique_id),
     ("changeserviceconfigw", accept),
-    ("createprivateobjectsecurityex", not_implemented),
+    ("createprivateobjectsecurityex", create_private_object_security_ex),
     ("createprocesswithtokenw", create_process_with_token_w),
     ("creddeletea", super::credentials::handle_cred_delete::<false>),
     ("creddeletew", super::credentials::handle_cred_delete::<true>),
@@ -54,7 +54,7 @@ crate::soft_dispatch::soft_exports! {
     ("tracemessage", trace_event),
     ("unregistertraceguids", success),
     ("regloadmuistringa", mui_string_a),
-    ("cryptsetprovparam", not_implemented),
+    ("cryptsetprovparam", accept),
     ("cryptsignhasha", not_implemented),
     ("derivecapabilitysidsfromname", not_implemented),
     ("geteffectiverightsfromaclw", get_effective_rights_from_acl_w),
@@ -233,4 +233,24 @@ fn get_effective_rights_from_acl_w(ctx: &mut HandlerContext<'_>) -> Answer {
     }
     crate::guest_memory::write_u32(ctx.engine, rights_va, FILE_ALL_ACCESS)?;
     ctx.finish(0)
+}
+
+/// `BOOL CreatePrivateObjectSecurityEx(..., PSECURITY_DESCRIPTOR *NewDescriptor, ...)`:
+/// allocates a 20-byte self-relative `SECURITY_DESCRIPTOR` (revision 1,
+/// `SE_SELF_RELATIVE`) and stores it in `*NewDescriptor` (arg 2).
+fn create_private_object_security_ex(ctx: &mut HandlerContext<'_>) -> Answer {
+    let out_va = arg(ctx.engine, 2)?;
+    if out_va == 0 {
+        return fail(ctx, 87);
+    }
+    let sd_va = crate::kernel32::allocate_fake_heap_block(ctx.engine, &ctx.heap, 20);
+    if sd_va == 0 {
+        return fail(ctx, 8);
+    }
+    let mut sd = [0_u8; 20];
+    sd[0] = 1; // SECURITY_DESCRIPTOR_REVISION
+    sd[2..4].copy_from_slice(&0x8000_u16.to_le_bytes()); // SE_SELF_RELATIVE
+    ctx.engine.mem_write(sd_va, &sd)?;
+    crate::guest_memory::write_u64(ctx.engine, out_va, sd_va)?;
+    ctx.finish(1)
 }

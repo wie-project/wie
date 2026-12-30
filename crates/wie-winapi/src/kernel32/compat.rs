@@ -46,13 +46,13 @@ crate::soft_dispatch::soft_exports! {
     ("getcommmodemstatus", no_serial_port),
     ("getcommstate", no_serial_port),
     ("getcommtimeouts", no_serial_port),
-    ("getcurrencyformatex", not_implemented),
-    ("getcurrencyformatw", not_implemented),
+    ("getcurrencyformatex", get_currency_format_w),
+    ("getcurrencyformatw", get_currency_format_w),
     ("getcurrentapplicationusermodelid", no_current_application),
     ("getcurrentpackageid", misc::handle_get_current_package_family_name),
     ("getcurrentpackageinfo", no_current_application),
     ("getdiskfreespaceexa", super::file_io::handle_get_disk_free_space_ex_w),
-    ("getfinalpathnamebyhandlea", not_implemented),
+    ("getfinalpathnamebyhandlea", super::file_io::handle_get_final_path_name_by_handle_a),
     ("getlogicaldrivestringsa", get_logical_drive_strings_a),
     ("getnamedpipehandlestatea", super::os_floor::handle_get_named_pipe_handle_state_w),
     ("getnumanodeprocessormask", get_numa_node_processor_mask),
@@ -104,7 +104,7 @@ crate::soft_dispatch::soft_exports! {
     ("psswalksnapshot", snapshot_not_supported),
     ("purgecomm", no_serial_port),
     ("queryactctxw", not_implemented),
-    ("readfileex", not_implemented),
+    ("readfileex", super::os_floor::handle_read_file_ex),
     ("setthreadpoolwaitex", super::os_floor::handle_tp_set_wait),
     ("setcommstate", no_serial_port),
     ("setcommtimeouts", no_serial_port),
@@ -122,7 +122,7 @@ crate::soft_dispatch::soft_exports! {
     ("waitfordebugevent", not_implemented),
     ("wow64getthreadcontext", not_implemented),
     ("writeconsoleinputw", not_implemented),
-    ("writefileex", not_implemented),
+    ("writefileex", super::os_floor::handle_write_file_ex),
     ("createwaitabletimerexa", super::waitable_timer::handle_create_waitable_timer_ex_w),
     ("getcomputernameexa", misc::handle_get_computer_name_ex_a),
     ("getconsoledisplaymode", get_console_display_mode),
@@ -151,7 +151,7 @@ crate::soft_dispatch::soft_exports! {
     ("openfile", open_file_not_implemented),
     ("preparetape", no_serial_port),
     ("readconsoleoutputw", not_implemented),
-    ("scrollconsolescreenbuffera", not_implemented),
+    ("scrollconsolescreenbuffera", scroll_console_screen_buffer_a),
     ("setcommbreak", no_serial_port),
     ("setcommmask", no_serial_port),
     ("setcomputernameexw", not_implemented),
@@ -745,6 +745,39 @@ fn api_set_query_presence(ctx: &mut HandlerContext<'_>) -> Answer {
         ctx.engine.mem_write(present_va, &[0])?;
     }
     ctx.finish(0)
+}
+
+/// `GetCurrencyFormatW` / `GetCurrencyFormatEx`: formats a numeric string as
+/// `$<value>` in the default en-US locale.
+fn get_currency_format_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    let value_va = arg(ctx.engine, 2)?;
+    let out_va = arg(ctx.engine, 4)?;
+    let cap = arg(ctx.engine, 5)? & 0xffff_ffff;
+    if value_va == 0 {
+        return fail(ctx, ERROR_INVALID_PARAMETER);
+    }
+    let raw = read_utf16_lossy(ctx.engine, value_va, 256)?;
+    let trimmed = raw.trim();
+    let formatted = if let Some(rest) = trimmed.strip_prefix('-') {
+        format!("-${rest}")
+    } else {
+        format!("${trimmed}")
+    };
+    let units: Vec<u16> = formatted.encode_utf16().chain([0]).collect();
+    let needed = u64::try_from(units.len()).unwrap_or(0);
+    if cap == 0 {
+        return ctx.finish(needed);
+    }
+    if out_va == 0 || cap < needed {
+        return fail(ctx, 122); // ERROR_INSUFFICIENT_BUFFER
+    }
+    ctx.engine.mem_write(out_va, &utf16_units_to_le(&units))?;
+    ctx.finish(needed)
+}
+
+/// `ScrollConsoleScreenBufferA`: delegates to the W handler.
+fn scroll_console_screen_buffer_a(ctx: &mut HandlerContext<'_>) -> Answer {
+    super::handle_scroll_console_screen_buffer_w(&mut ctx.console())
 }
 
 #[cfg(test)]
