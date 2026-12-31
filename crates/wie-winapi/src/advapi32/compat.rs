@@ -63,6 +63,30 @@ crate::soft_dispatch::soft_exports! {
     ("reggetvaluea", super::handle_reg_get_value_a),
     ("regloadmuistringw", reg_load_mui_string_w),
     ("regsetvaluew", reg_set_value_w),
+    ("closethreadwaitchainsession", success),
+    ("convertstringsecuritydescriptortosecuritydescriptora", not_implemented),
+    ("createprocesswithlogonw", logon_failure),
+    ("enabletraceex2", success),
+    ("enumdependentservicesw", enum_dependent_services_w),
+    ("getinheritancesourcew", mui_string_a),
+    ("getthreadwaitchain", not_implemented),
+    ("getwindowsaccountdomainsid", not_implemented),
+    ("initiateshutdownw", privilege_not_held),
+    ("lsaenumerateaccounts", nt_no_more_entries),
+    ("lsaenumerateprivileges", nt_no_more_entries),
+    ("lsalookupnames2", nt_none_mapped),
+    ("lsalookupprivilegedisplayname", nt_no_such_privilege),
+    ("lsalookupprivilegename", nt_no_such_privilege),
+    ("lsalookupprivilegevalue", nt_no_such_privilege),
+    ("lsaquerysecurityobject", nt_access_denied),
+    ("lsasetsecurityobject", nt_access_denied),
+    ("openthreadwaitchainsession", not_implemented),
+    ("perfaddcounters", mui_string_a),
+    ("perfclosequeryhandle", success),
+    ("perfopenqueryhandle", mui_string_a),
+    ("perfquerycounterdata", mui_string_a),
+    ("registerwaitchaincomcallback", success),
+    ("setsecuritydescriptorsacl", accept),
 }
 
 /// `RegLoadMUIStringA`: Windows only has the `W` form. The answer is the error
@@ -124,6 +148,34 @@ fn logon_failure(ctx: &mut HandlerContext<'_>) -> Answer {
 /// `STATUS_ACCESS_DENIED`: rights are for an administrator to give.
 fn nt_access_denied(ctx: &mut HandlerContext<'_>) -> Answer {
     ctx.finish(0xC000_0022)
+}
+
+/// `STATUS_NO_MORE_ENTRIES`: LSA enumeration has no further items.
+fn nt_no_more_entries(ctx: &mut HandlerContext<'_>) -> Answer {
+    ctx.finish(0x8000_001A)
+}
+
+/// `STATUS_NONE_MAPPED`: no account name matched.
+fn nt_none_mapped(ctx: &mut HandlerContext<'_>) -> Answer {
+    ctx.finish(0xC000_0073)
+}
+
+/// `STATUS_NO_SUCH_PRIVILEGE`: privilege lookup not present on single-user WIE.
+fn nt_no_such_privilege(ctx: &mut HandlerContext<'_>) -> Answer {
+    ctx.finish(0xC000_0060)
+}
+
+/// `BOOL EnumDependentServicesW(hService, dwServiceState, lpServices, cbBufSize, pcbBytesNeeded, lpServicesReturned)`.
+fn enum_dependent_services_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    let needed_va = arg(ctx.engine, 4)?;
+    let returned_va = arg(ctx.engine, 5)?;
+    if needed_va != 0 {
+        crate::guest_memory::write_u32(ctx.engine, needed_va, 0)?;
+    }
+    if returned_va != 0 {
+        crate::guest_memory::write_u32(ctx.engine, returned_va, 0)?;
+    }
+    ctx.finish(1)
 }
 
 /// `INVALID_HANDLE_VALUE`: there is no trace session.

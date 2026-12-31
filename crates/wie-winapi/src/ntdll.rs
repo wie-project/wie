@@ -397,6 +397,135 @@ pub(crate) const NTDL_EXPORTS: &[&str] = &[
     "RtlFindMessage",
     "RtlQueryWnfStateData",
     "RtlUnsubscribeWnfNotificationWaitForCompletion",
+    "LdrAccessResource",
+    "LdrFindResource_U",
+    "LdrGetProcedureAddress",
+    "LdrLoadAlternateResourceModule",
+    "LdrLoadDll",
+    "LdrUnloadAlternateResourceModule",
+    "LdrUnloadDll",
+    "NtAcceptConnectPort",
+    "NtAdjustGroupsToken",
+    "NtAlertThread",
+    "NtCancelSynchronousIoFile",
+    "NtClearEvent",
+    "NtConnectPort",
+    "NtCreateKeyedEvent",
+    "NtCreatePort",
+    "NtCreatePrivateNamespace",
+    "NtCreateProcessEx",
+    "NtCreateThreadEx",
+    "NtDeleteValueKey",
+    "NtEnumerateKey",
+    "NtEnumerateSystemEnvironmentValuesEx",
+    "NtEnumerateValueKey",
+    "NtFlushInstructionCache",
+    "NtGetContextThread",
+    "NtGetNextProcess",
+    "NtGetNextThread",
+    "NtInitiatePowerAction",
+    "NtIsProcessInJob",
+    "NtLoadDriver",
+    "NtLoadKeyEx",
+    "NtOpenPrivateNamespace",
+    "NtOpenThread",
+    "NtPulseEvent",
+    "NtQueryDefaultLocale",
+    "NtQueryFullAttributesFile",
+    "NtQueryInformationAtom",
+    "NtQueryMutant",
+    "NtQueryOpenSubKeysEx",
+    "NtQuerySecurityAttributesToken",
+    "NtQuerySystemEnvironmentValueEx",
+    "NtQuerySystemInformationEx",
+    "NtQueueApcThread",
+    "NtQueueApcThreadEx",
+    "NtReleaseKeyedEvent",
+    "NtReleaseSemaphore",
+    "NtRemoveIoCompletion",
+    "NtRemoveProcessDebug",
+    "NtReplyWaitReceivePort",
+    "NtRequestWaitReplyPort",
+    "NtResetEvent",
+    "NtSetContextThread",
+    "NtSetEventBoostPriority",
+    "NtSetHighEventPair",
+    "NtSetInformationDebugObject",
+    "NtSetInformationObject",
+    "NtSetLowEventPair",
+    "NtSetSystemEnvironmentValueEx",
+    "NtSetSystemInformation",
+    "NtSetSystemPowerState",
+    "NtSetTimerEx",
+    "NtShutdownSystem",
+    "NtSystemDebugControl",
+    "NtTerminateJobObject",
+    "NtTerminateThread",
+    "NtTestAlert",
+    "NtTraceControl",
+    "NtUnloadDriver",
+    "NtWaitForKeyedEvent",
+    "NtWaitForMultipleObjects",
+    "RtlAddSIDToBoundaryDescriptor",
+    "RtlComputeImportTableHash",
+    "RtlCreateBoundaryDescriptor",
+    "RtlCreateHeap",
+    "RtlCreateProcessParameters",
+    "RtlCreateProcessReflection",
+    "RtlCreateTimer",
+    "RtlCreateTimerQueue",
+    "RtlCreateUserProcess",
+    "RtlDeleteBoundaryDescriptor",
+    "RtlDeleteTimer",
+    "RtlDeregisterWaitEx",
+    "RtlDestroyHeap",
+    "RtlDowncaseUnicodeChar",
+    "RtlEncodePointer",
+    "RtlExitUserProcess",
+    "RtlFirstEntrySList",
+    "RtlFormatMessage",
+    "RtlGetFullPathName_UEx",
+    "RtlGetUnloadEventTraceEx",
+    "RtlIpv4AddressToStringExW",
+    "RtlIpv4StringToAddressExW",
+    "RtlIpv6StringToAddressExW",
+    "RtlLcidToLocaleName",
+    "RtlLengthSecurityDescriptor",
+    "RtlMultiByteToUnicodeN",
+    "RtlMultiByteToUnicodeSize",
+    "RtlNtStatusToDosErrorNoTeb",
+    "RtlNumberOfSetBits",
+    "RtlQueryElevationFlags",
+    "RtlQueryEnvironmentVariable",
+    "RtlQueryHeapInformation",
+    "RtlQueryPerformanceFrequency",
+    "RtlQueueApcWow64Thread",
+    "RtlRaiseStatus",
+    "RtlRandomEx",
+    "RtlRegisterWait",
+    "RtlSelfRelativeToAbsoluteSD2",
+    "RtlSetHeapInformation",
+    "RtlSetSecurityObject",
+    "RtlSizeHeap",
+    "RtlStringFromGUID",
+    "RtlTimeFieldsToTime",
+    "RtlTimeToTimeFields",
+    "RtlUTF8ToUnicodeN",
+    "RtlUnicodeToUTF8N",
+    "RtlUpdateTimer",
+    "RtlValidAcl",
+    "RtlValidRelativeSecurityDescriptor",
+    "RtlValidSecurityDescriptor",
+    "TpAllocIoCompletion",
+    "TpAllocPool",
+    "TpCancelAsyncIoOperation",
+    "TpReleaseIoCompletion",
+    "TpReleasePool",
+    "TpSetPoolMaxThreads",
+    "TpSetPoolMinThreads",
+    "TpSimpleTryPost",
+    "TpStartAsyncIoOperation",
+    "TpWaitForIoCompletion",
 ];
 
 /// Cold-path string dispatch for `ntdll.dll` exports.
@@ -930,6 +1059,177 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
             ctx.finish(u64::from(up & 0xFFFF))
         },
 
+        "rtldowncaseunicodechar" => |ctx| {
+            let ch = u32::try_from(ctx.engine.read_rcx()? & 0xFFFF).unwrap_or(0);
+            let down = char::from_u32(ch).map_or(ch, |c| u32::from(c.to_ascii_lowercase()));
+            ctx.finish(u64::from(down & 0xFFFF))
+        },
+
+        "rtlencodepointer" => |ctx| {
+            let ptr = ctx.engine.read_rcx()?;
+            ctx.finish(ptr)
+        },
+
+        "rtlexituserprocess" => |ctx| {
+            let code = u32::try_from(ctx.engine.read_rcx()? & 0xFFFF_FFFF).unwrap_or(0);
+            Err(crate::WinApiControlSignal::TerminateProcess { code }.into())
+        },
+        "rtlntstatustodoserrornoteb" => handle_rtl_nt_status_to_dos_error,
+        "rtlqueryperformancefrequency" => crate::kernel32::handle_query_performance_frequency,
+        "rtlsizeheap" => crate::kernel32::heap::handle_heap_size,
+
+        "rtlcreateheap" => |ctx| ctx.finish(0x0000_0000_1000_0000),
+        "rtldestroyheap" => |ctx| ctx.finish(0),
+
+        "rtlvalidacl" | "rtlvalidrelativesecuritydescriptor" | "rtlvalidsecuritydescriptor" => {
+            |ctx| {
+                let ptr = ctx.engine.read_rcx()?;
+                ctx.finish(u64::from(ptr != 0))
+            }
+        }
+
+        "rtllengthsecuritydescriptor" => |ctx| {
+            let ptr = ctx.engine.read_rcx()?;
+            ctx.finish(if ptr != 0 { 20 } else { 0 })
+        },
+
+        "rtlqueryelevationflags" => |ctx| {
+            let out = ctx.engine.read_rcx()?;
+            if out != 0 {
+                crate::guest_memory::write_u32(ctx.engine, out, 0)?;
+            }
+            ctx.finish(STATUS_SUCCESS)
+        },
+
+        "ntquerydefaultlocale" => |ctx| {
+            let out = ctx.engine.read_rdx()?;
+            if out != 0 {
+                crate::guest_memory::write_u32(ctx.engine, out, 0x0409)?;
+            }
+            ctx.finish(STATUS_SUCCESS)
+        },
+
+        "rtlrandomex" => |ctx| {
+            let seed_va = ctx.engine.read_rcx()?;
+            if seed_va == 0 {
+                return ctx.finish(0);
+            }
+            let seed = crate::guest_memory::read_u32(ctx.engine, seed_va)?;
+            let next = seed.wrapping_mul(0x07FF_FFED).wrapping_add(0x7FFF_FFC3) & 0x7FFF_FFFF;
+            crate::guest_memory::write_u32(ctx.engine, seed_va, next)?;
+            ctx.finish(u64::from(next))
+        },
+
+        "tpallocpool" | "tpallociocompletion" => |ctx| {
+            let out = ctx.engine.read_rcx()?;
+            if out != 0 {
+                crate::guest_memory::write_u64(ctx.engine, out, 1)?;
+            }
+            ctx.finish(STATUS_SUCCESS)
+        },
+
+        "rtlmultibytetounicodesize" => |ctx| {
+            let out = ctx.engine.read_rcx()?;
+            let mb_len = u32::try_from(ctx.engine.read_r8()? & 0xFFFF_FFFF).unwrap_or(0);
+            if out != 0 {
+                crate::guest_memory::write_u32(ctx.engine, out, mb_len.saturating_mul(2))?;
+            }
+            ctx.finish(STATUS_SUCCESS)
+        },
+
+        "rtlmultibytetounicoden" | "rtlutf8tounicoden" => |ctx| {
+            let dst = ctx.engine.read_rcx()?;
+            let max_dst = usize::try_from(ctx.engine.read_rdx()? & 0xFFFF_FFFF).unwrap_or(0);
+            let out_len = ctx.engine.read_r8()?;
+            let src = ctx.engine.read_r9()?;
+            let src_len = usize::try_from(arg(ctx.engine, 4)? & 0xFFFF_FFFF).unwrap_or(0);
+            let mut input = vec![0_u8; src_len.min(0x10_0000)];
+            if !input.is_empty() && src != 0 {
+                ctx.engine.mem_read(src, &mut input)?;
+            }
+            let text = String::from_utf8_lossy(&input);
+            let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let copy_len = wide.len().min(max_dst & !1);
+            if dst != 0 && copy_len > 0 {
+                if let Some(slice) = wide.get(..copy_len) {
+                    ctx.engine.mem_write(dst, slice)?;
+                }
+            }
+            if out_len != 0 {
+                let reported =
+                    u32::try_from(if dst == 0 { wide.len() } else { copy_len }).unwrap_or(u32::MAX);
+                crate::guest_memory::write_u32(ctx.engine, out_len, reported)?;
+            }
+            ctx.finish(STATUS_SUCCESS)
+        },
+
+        "rtlunicodetoutf8n" => |ctx| {
+            let dst = ctx.engine.read_rcx()?;
+            let max_dst = usize::try_from(ctx.engine.read_rdx()? & 0xFFFF_FFFF).unwrap_or(0);
+            let out_len = ctx.engine.read_r8()?;
+            let src = ctx.engine.read_r9()?;
+            let src_bytes = usize::try_from(arg(ctx.engine, 4)? & 0xFFFF_FFFF).unwrap_or(0);
+            let mut raw = vec![0_u8; (src_bytes & !1).min(0x10_0000)];
+            if !raw.is_empty() && src != 0 {
+                ctx.engine.mem_read(src, &mut raw)?;
+            }
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| {
+                    let b0 = c.first().copied().unwrap_or(0);
+                    let b1 = c.get(1).copied().unwrap_or(0);
+                    u16::from_le_bytes([b0, b1])
+                })
+                .collect();
+            let utf8 = String::from_utf16_lossy(&units).into_bytes();
+            let copy_len = utf8.len().min(max_dst);
+            if dst != 0 && copy_len > 0 {
+                if let Some(slice) = utf8.get(..copy_len) {
+                    ctx.engine.mem_write(dst, slice)?;
+                }
+            }
+            if out_len != 0 {
+                let reported =
+                    u32::try_from(if dst == 0 { utf8.len() } else { copy_len }).unwrap_or(u32::MAX);
+                crate::guest_memory::write_u32(ctx.engine, out_len, reported)?;
+            }
+            ctx.finish(STATUS_SUCCESS)
+        },
+
+        "rtlfirstentryslist" | "rtlnumberofsetbits" => |ctx| ctx.finish(0),
+
+        "ldrunloadalternateresourcemodule"
+        | "ldrunloaddll"
+        | "ntalertthread"
+        | "ntcancelsynchronousiofile"
+        | "ntclearevent"
+        | "ntflushinstructioncache"
+        | "ntpulseevent"
+        | "ntreleasekeyedevent"
+        | "ntreleasesemaphore"
+        | "ntremoveprocessdebug"
+        | "ntresetevent"
+        | "ntseteventboostpriority"
+        | "ntsethigheventpair"
+        | "ntsetinformationdebugobject"
+        | "ntsetinformationobject"
+        | "ntsetloweventpair"
+        | "ntterminatejobobject"
+        | "ntterminatethread"
+        | "nttestalert"
+        | "rtldeleteboundarydescriptor"
+        | "rtldeletetimer"
+        | "rtlderegisterwaitex"
+        | "rtlsetheapinformation"
+        | "rtlupdatetimer"
+        | "tpcancelasynciooperation"
+        | "tpreleaseiocompletion"
+        | "tpreleasepool"
+        | "tpsetpoolmaxthreads"
+        | "tpsetpoolminthreads"
+        | "tpstartasynciooperation"
+        | "tpwaitforiocompletion" => |ctx| ctx.finish(STATUS_SUCCESS),
+
         "rtlsetcurrenttransaction" => |ctx| ctx.finish(1),
 
         "rtlcreatequerydebugbuffer"
@@ -1021,7 +1321,82 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
         | "rtlsetgroupsecuritydescriptor"
         | "rtlsetownersecuritydescriptor"
         | "rtlunicodestringtoansistring"
-        | "rtlupcaseunicodestring" => |ctx| ctx.finish(0xC000_0002),
+        | "rtlupcaseunicodestring"
+        | "ldraccessresource"
+        | "ldrfindresource_u"
+        | "ldrgetprocedureaddress"
+        | "ldrloadalternateresourcemodule"
+        | "ldrloaddll"
+        | "ntacceptconnectport"
+        | "ntadjustgroupstoken"
+        | "ntconnectport"
+        | "ntcreatekeyedevent"
+        | "ntcreateport"
+        | "ntcreateprivatenamespace"
+        | "ntcreateprocessex"
+        | "ntcreatethreadex"
+        | "ntdeletevaluekey"
+        | "ntenumeratekey"
+        | "ntenumeratesystemenvironmentvaluesex"
+        | "ntenumeratevaluekey"
+        | "ntgetcontextthread"
+        | "ntgetnextprocess"
+        | "ntgetnextthread"
+        | "ntinitiatepoweraction"
+        | "ntisprocessinjob"
+        | "ntloaddriver"
+        | "ntloadkeyex"
+        | "ntopenprivatenamespace"
+        | "ntopenthread"
+        | "ntqueryfullattributesfile"
+        | "ntqueryinformationatom"
+        | "ntquerymutant"
+        | "ntqueryopensubkeysex"
+        | "ntquerysecurityattributestoken"
+        | "ntquerysystemenvironmentvalueex"
+        | "ntquerysysteminformationex"
+        | "ntqueueapcthread"
+        | "ntqueueapcthreadex"
+        | "ntremoveiocompletion"
+        | "ntreplywaitreceiveport"
+        | "ntrequestwaitreplyport"
+        | "ntsetcontextthread"
+        | "ntsetsystemenvironmentvalueex"
+        | "ntsetsysteminformation"
+        | "ntsetsystempowerstate"
+        | "ntsettimerex"
+        | "ntshutdownsystem"
+        | "ntsystemdebugcontrol"
+        | "nttracecontrol"
+        | "ntunloaddriver"
+        | "ntwaitforkeyedevent"
+        | "ntwaitformultipleobjects"
+        | "rtladdsidtoboundarydescriptor"
+        | "rtlcomputeimporttablehash"
+        | "rtlcreateboundarydescriptor"
+        | "rtlcreateprocessparameters"
+        | "rtlcreateprocessreflection"
+        | "rtlcreatetimer"
+        | "rtlcreatetimerqueue"
+        | "rtlcreateuserprocess"
+        | "rtlformatmessage"
+        | "rtlgetfullpathname_uex"
+        | "rtlgetunloadeventtraceex"
+        | "rtlipv4addresstostringexw"
+        | "rtlipv4stringtoaddressexw"
+        | "rtlipv6stringtoaddressexw"
+        | "rtllcidtolocalename"
+        | "rtlqueryenvironmentvariable"
+        | "rtlqueryheapinformation"
+        | "rtlqueueapcwow64thread"
+        | "rtlraisestatus"
+        | "rtlregisterwait"
+        | "rtlselfrelativetoabsolutesd2"
+        | "rtlsetsecurityobject"
+        | "rtlstringfromguid"
+        | "rtltimefieldstotime"
+        | "rtltimetotimefields"
+        | "tpsimpletrypost" => |ctx| ctx.finish(0xC000_0002),
 
         _ => return None,
     };
@@ -1057,13 +1432,9 @@ pub fn is_export(name: &str) -> bool {
 /// [`NTDL_EXPORTS`] — `every_extra_export_is_unimplemented` enforces it.
 pub(crate) const NTDLL_UNIMPLEMENTED_EXPORTS: &[&str] = &[
     "NtImpersonateAnonymousToken",
-    "NtOpenProcess",
     "NtOpenProcessTokenEx",
-    "NtOpenThread",
     "NtOpenThreadTokenEx",
-    "NtQueryFullAttributesFile",
     "NtSignalAndWaitForSingleObject",
-    "NtSuspendProcess",
     "NtWow64QueryInformationProcess64",
     "NtWow64ReadVirtualMemory64",
 ];
