@@ -286,25 +286,44 @@ pub(crate) fn icns(image: &RgbaImage) -> Option<Vec<u8>> {
 
 /// Decode the best icon image from a standalone Windows `.ico` file.
 pub(crate) fn decode_ico(bytes: &[u8]) -> Option<RgbaImage> {
-    if bytes.len() < 6 {
+    let [r0, r1, k0, k1, c0, c1, ..] = *bytes else {
         return None;
-    }
-    let reserved = u16::from_le_bytes([bytes[0], bytes[1]]);
-    let kind = u16::from_le_bytes([bytes[2], bytes[3]]);
-    let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    };
+    let reserved = u16::from_le_bytes([r0, r1]);
+    let kind = u16::from_le_bytes([k0, k1]);
+    let count = usize::from(u16::from_le_bytes([c0, c1]));
     if reserved != 0 || kind != 1 || count == 0 {
         return None;
     }
     let mut entries = Vec::new();
     for i in 0..count {
         let off = 6_usize.checked_add(i.checked_mul(16)?)?;
-        let raw = bytes.get(off..off.checked_add(16)?)?;
-        let w = if raw[0] == 0 { 256 } else { u32::from(raw[0]) };
-        let h = if raw[1] == 0 { 256 } else { u32::from(raw[1]) };
-        let bpp = u16::from_le_bytes([raw[6], raw[7]]);
-        let size = usize::try_from(u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]])).ok()?;
-        let data_off =
-            usize::try_from(u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]])).ok()?;
+        let &[
+            w_raw,
+            h_raw,
+            _,
+            _,
+            _,
+            _,
+            b0,
+            b1,
+            s0,
+            s1,
+            s2,
+            s3,
+            o0,
+            o1,
+            o2,
+            o3,
+        ] = bytes.get(off..off.checked_add(16)?)?
+        else {
+            return None;
+        };
+        let w = if w_raw == 0 { 256 } else { u32::from(w_raw) };
+        let h = if h_raw == 0 { 256 } else { u32::from(h_raw) };
+        let bpp = u16::from_le_bytes([b0, b1]);
+        let size = usize::try_from(u32::from_le_bytes([s0, s1, s2, s3])).ok()?;
+        let data_off = usize::try_from(u32::from_le_bytes([o0, o1, o2, o3])).ok()?;
         entries.push((w.max(h), bpp, data_off, size));
     }
     entries.sort_by_key(|&(side, bpp, _, _)| std::cmp::Reverse((side, bpp)));
