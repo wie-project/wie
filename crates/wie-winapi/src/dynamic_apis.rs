@@ -240,6 +240,14 @@ pub const PREPLANTED_SOFT_APIS: &[DynamicFakeApi] = fake_api_table![
     ("opengl32.dll", "gltranslated"),
     ("opengl32.dll", "glteximage1d"),
     ("opengl32.dll", "glgettexlevelparameteriv"),
+    ("opengl32.dll", "glinterleavedarrays"),
+    ("opengl32.dll", "gllinestipple"),
+    ("opengl32.dll", "glrectd"),
+    ("opengl32.dll", "glalphafunc"),
+    ("opengl32.dll", "glfogf"),
+    ("opengl32.dll", "glfogfv"),
+    ("opengl32.dll", "glfogi"),
+    ("opengl32.dll", "glrectf"),
 ];
 
 /// Dynamic exports resolvable via `GetProcAddress` (generic PE64 + legacy apps).

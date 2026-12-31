@@ -224,6 +224,8 @@ crate::soft_dispatch::soft_exports! {
     ("immgetimefilenamew", handle_imm_get_ime_file_name_a),
     ("immgetproperty", handle_imm_set_false),
     ("immescapew", handle_imm_set_false),
+    ("immgetconversionstatus", handle_imm_get_conversion_status),
+    ("immsetconversionstatus", handle_imm_set_conversion_status),
 }
 
 /// Dispatch an `IMM32.dll` export by name (case-insensitive).
@@ -255,6 +257,29 @@ fn context_of(state: &mut WinApiState, window: Hwnd) -> u64 {
 /// `HIMC ImmCreateContext()`.
 fn handle_imm_create_context(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     ctx.finish(FAKE_HIMC)
+}
+
+/// `BOOL ImmGetConversionStatus(HIMC, LPDWORD lpfdwConversion, LPDWORD lpfdwSentence)`.
+fn handle_imm_get_conversion_status(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let himc = read_arg(ctx.engine, ArgReg::Rcx, "ImmGetConversionStatus")?;
+    let conv_out = read_arg(ctx.engine, ArgReg::Rdx, "ImmGetConversionStatus")?;
+    let sent_out = read_arg(ctx.engine, ArgReg::R8, "ImmGetConversionStatus")?;
+    if himc == 0 {
+        return ctx.finish(0);
+    }
+    if conv_out != 0 {
+        crate::guest_memory::write_u32(ctx.engine, conv_out, 0)?;
+    }
+    if sent_out != 0 {
+        crate::guest_memory::write_u32(ctx.engine, sent_out, 0)?;
+    }
+    ctx.finish(1)
+}
+
+/// `BOOL ImmSetConversionStatus(HIMC, DWORD, DWORD)`.
+fn handle_imm_set_conversion_status(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    let himc = read_arg(ctx.engine, ArgReg::Rcx, "ImmSetConversionStatus")?;
+    ctx.finish(u64::from(himc != 0))
 }
 
 /// `BOOL ImmGetOpenStatus(HIMC himc)` — the (absent) IME is never open.

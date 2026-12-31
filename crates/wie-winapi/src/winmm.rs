@@ -614,9 +614,17 @@ impl WinmmState {
     }
 }
 
+/// `MMRESULT joyGetDevCapsW` / `joyGetPosEx`: no legacy winmm joystick attached.
+fn handle_joy_unplugged(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
+    const JOYERR_UNPLUGGED: u64 = 167;
+    ctx.finish(JOYERR_UNPLUGGED)
+}
+
 crate::soft_dispatch::soft_exports! {
     ("closedriver", handle_driver_noop),
     ("defdriverproc", handle_def_driver_proc),
+    ("joygetdevcapsw", handle_joy_unplugged),
+    ("joygetposex", handle_joy_unplugged),
     ("mcidrivernotify", mci::handle_mci_driver_notify),
     ("mcifreecommandresource", mci::handle_mci_free_command_resource),
     ("mcigetdriverdata", mci::handle_mci_get_driver_data),

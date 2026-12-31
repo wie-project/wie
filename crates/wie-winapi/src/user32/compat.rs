@@ -119,6 +119,20 @@ crate::soft_dispatch::soft_exports! {
     ("ntuserprivate2505", refuse),
     ("ntuserprivate2546", refuse),
     ("ntuserprivate2557", refuse),
+    ("changedisplaysettingsw", refuse),
+    ("charprevw", char_prev_w),
+    ("enumdesktopsw", stubs::handle_accept_true),
+    ("getmenucheckmarkdimensions", get_menu_check_mark_dimensions),
+    ("gettabbedtextextentw", get_tabbed_text_extent_w),
+    ("graystringw", refuse),
+    ("ismenu", refuse),
+    ("loadmenuindirectw", refuse),
+    ("lookupiconidfromdirectoryex", refuse),
+    ("menuitemfrompoint", minus_one),
+    ("realchildwindowfrompoint", child_window_from_point),
+    ("reuseddelparam", refuse),
+    ("translatemdisysaccel", refuse),
+    ("unpackddelparam", refuse),
 }
 
 /// `FALSE`, `NULL` or nothing found: WIE has no synthetic pointers, no second
@@ -487,4 +501,35 @@ fn char_lower_buff_a(ctx: &mut HandlerContext<'_>) -> Answer {
     }
     ctx.engine.mem_write(ptr, &buf)?;
     ctx.finish(u64::try_from(len)?)
+}
+
+/// `LPWSTR CharPrevW(LPCWSTR lpszStart, LPCWSTR lpszCurrent)`.
+fn char_prev_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    let start = arg(ctx.engine, 0)?;
+    let current = arg(ctx.engine, 1)?;
+    let prev = if current > start {
+        current.saturating_sub(2)
+    } else {
+        start
+    };
+    ctx.finish(prev)
+}
+
+/// `LONG GetMenuCheckMarkDimensions()`: standard 15x15 checkmark.
+fn get_menu_check_mark_dimensions(ctx: &mut HandlerContext<'_>) -> Answer {
+    ctx.finish((15_u64 << 16) | 15_u64)
+}
+
+/// `DWORD GetTabbedTextExtentW(HDC, LPCWSTR lpString, int chCount, int nTabPositions, const INT *lpnTabStopPositions)`.
+fn get_tabbed_text_extent_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    let count = arg(ctx.engine, 2)?.cast_signed() as i32;
+    let chars = u32::try_from(count.max(0)).unwrap_or(0);
+    let width = chars.saturating_mul(8) & 0xffff;
+    let height = 16_u32;
+    ctx.finish(u64::from((height << 16) | width))
+}
+
+/// `-1` (`0xFFFF_FFFF`): no item at point (`MenuItemFromPoint`).
+fn minus_one(ctx: &mut HandlerContext<'_>) -> Answer {
+    ctx.finish(0xFFFF_FFFF)
 }

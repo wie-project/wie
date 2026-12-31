@@ -1288,6 +1288,34 @@ crate::soft_dispatch::soft_exports! {
     ("vkgetswapchainimageskhr", wsi::handle_vk_get_swapchain_images_khr),
     ("vkacquirenextimagekhr", wsi::handle_vk_acquire_next_image_khr),
     ("vkqueuepresentkhr", wsi::handle_vk_queue_present_khr),
+    // VK_KHR_display: WIE presents through Win32 surfaces, never direct-to-display.
+    ("vkgetphysicaldevicedisplaypropertieskhr", handle_vk_empty_display_list::<1>),
+    ("vkgetphysicaldevicedisplayplanepropertieskhr", handle_vk_empty_display_list::<1>),
+    ("vkgetdisplayplanesupporteddisplayskhr", handle_vk_empty_display_list::<2>),
+    ("vkgetdisplaymodepropertieskhr", handle_vk_empty_display_list::<2>),
+    ("vkcreatedisplayplanesurfacekhr", handle_vk_create_display_plane_surface_khr),
+}
+
+/// `VK_KHR_display` enumeration calls: write 0 to `*pCount` at argument `COUNT_ARG`.
+fn handle_vk_empty_display_list<const COUNT_ARG: usize>(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let count_out = arg(ctx.engine, COUNT_ARG)?;
+    if count_out != 0 {
+        write_u32(ctx.engine, count_out, 0)?;
+    }
+    finish_success(ctx)
+}
+
+/// `vkCreateDisplayPlaneSurfaceKHR`: no direct-to-display surface is available.
+fn handle_vk_create_display_plane_surface_khr(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let surface_out = arg(ctx.engine, 3)?;
+    if surface_out != 0 {
+        write_u64(ctx.engine, surface_out, 0)?;
+    }
+    finish_result(ctx, VK_ERROR_EXTENSION_NOT_PRESENT)
 }
 
 #[cfg(test)]

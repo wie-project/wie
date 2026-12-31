@@ -84,6 +84,23 @@ crate::soft_dispatch::soft_exports! {
     ("getoutlinetextmetricsa", refuse),
     ("d3dkmtqueryadapterinfo", crate::win32u::d3dkmt::handle_query_adapter_info),
     ("d3dkmtsetprocessschedulingpriorityclass", refuse),
+    ("copymetafilew", refuse),
+    ("d3dkmtopenadapterfromdevicename", d3dkmt_not_supported),
+    ("d3dkmtquerystatistics", d3dkmt_not_supported),
+    ("escape", refuse),
+    ("getcurrentpositionex", get_origin),
+    ("getenhmetafiledescriptionw", refuse),
+    ("getenhmetafilepaletteentries", refuse),
+    ("getmetafilebitsex", refuse),
+    ("getpolyfillmode", accept),
+    ("getstretchbltmode", get_stretch_blt_mode),
+    ("gettextalign", refuse),
+    ("getviewportextex", get_unit_extent),
+    ("getwindowextex", get_unit_extent),
+    ("ptvisible", accept),
+    ("scaleviewportextex", scale_unit_extent),
+    ("scalewindowextex", scale_unit_extent),
+    ("setboundsrect", accept),
 }
 
 /// `ERROR`, `FALSE` or no handle: WIE has no old metafiles, no palette on its 32-bit screen and no GDI fonts from
@@ -348,4 +365,35 @@ fn get_font_unicode_ranges(ctx: &mut HandlerContext<'_>) -> Answer {
 /// `GDI_ERROR`: glyph shapes come from DirectWrite.
 fn no_outline(ctx: &mut HandlerContext<'_>) -> Answer {
     ctx.finish(0xFFFF_FFFF)
+}
+
+/// `STATUS_NOT_SUPPORTED` for D3DKMT kernel graphics queries WIE does not expose.
+fn d3dkmt_not_supported(ctx: &mut HandlerContext<'_>) -> Answer {
+    ctx.finish(0xC000_00BB)
+}
+
+/// `COLORONCOLOR` (3): default stretch blit mode.
+fn get_stretch_blt_mode(ctx: &mut HandlerContext<'_>) -> Answer {
+    ctx.finish(3)
+}
+
+/// `BOOL GetViewportExtEx(HDC, LPSIZE)` / `GetWindowExtEx`: unit extent (1, 1).
+fn get_unit_extent(ctx: &mut HandlerContext<'_>) -> Answer {
+    let out = arg(ctx.engine, 1)?;
+    if out == 0 {
+        return ctx.finish(0);
+    }
+    write_i32(ctx.engine, out, 1)?;
+    write_i32(ctx.engine, out.wrapping_add(4), 1)?;
+    ctx.finish(1)
+}
+
+/// `BOOL ScaleViewportExtEx(HDC, xNum, xDenom, yNum, yDenom, LPSIZE lpSize)`.
+fn scale_unit_extent(ctx: &mut HandlerContext<'_>) -> Answer {
+    let prev = arg(ctx.engine, 5)?;
+    if prev != 0 {
+        write_i32(ctx.engine, prev, 1)?;
+        write_i32(ctx.engine, prev.wrapping_add(4), 1)?;
+    }
+    ctx.finish(1)
 }

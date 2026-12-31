@@ -1393,18 +1393,21 @@ pub(crate) const EXPORTS: &[&str] = &[
     "roclearerror",
     "rofailfastwitherrorcontext",
     "rogetagilereference",
+    "rogetapartmentidentifier",
     "rogeterrorreportingflags",
     "rogetmatchingrestrictederrorinfo",
     "rogetmetadatafile",
     "rooriginateerror",
     "rooriginateerrorw",
     "rooriginatelanguageexception",
+    "roregisterforapartmentshutdown",
     "roreportfaileddelegate",
     "roreportunhandlederror",
     "roresolvenamespace",
     "roseterrorreportingflags",
     "rotransformerror",
     "rotransformerrorw",
+    "rounregisterforapartmentshutdown",
     "setrestrictederrorinfo",
 ];
 
@@ -1472,6 +1475,26 @@ fn dispatch_combase(
             crate::guest_memory::write_u32(&mut *ctx.engine, out, 0)?;
             ctx.finish(S_OK)?
         }
+        "rogetapartmentidentifier" => {
+            let out = ctx.engine.read_rcx()?;
+            if out == 0 {
+                return ctx.finish(E_INVALIDARG).map(Some);
+            }
+            crate::guest_memory::write_u64(&mut *ctx.engine, out, 1)?;
+            ctx.finish(S_OK)?
+        }
+        "roregisterforapartmentshutdown" => {
+            let id_out = ctx.engine.read_rdx()?;
+            let cookie_out = ctx.engine.read_r8()?;
+            if id_out != 0 {
+                crate::guest_memory::write_u64(&mut *ctx.engine, id_out, 1)?;
+            }
+            if cookie_out != 0 {
+                crate::guest_memory::write_u64(&mut *ctx.engine, cookie_out, 1)?;
+            }
+            ctx.finish(S_OK)?
+        }
+        "rounregisterforapartmentshutdown" => ctx.finish(S_OK)?,
         "getrestrictederrorinfo" => {
             const S_FALSE: u64 = 1;
             let out = ctx.engine.read_rcx()?;

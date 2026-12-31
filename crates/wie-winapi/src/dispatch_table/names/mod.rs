@@ -465,6 +465,7 @@ pub fn resolve_ordinal_export(library: &str, ordinal: u16) -> Option<&'static st
         }
         "ext-ms-win-ntuser-private-l1-1-1.dll" if ordinal == 2546 => Some("NtUserPrivate2546"),
         "user32.dll" if ordinal == 2557 => Some("NtUserPrivate2557"),
+        "winspool.drv" if ordinal == 203 => Some("GetDefaultPrinterW"),
         _ => None,
     }
 }

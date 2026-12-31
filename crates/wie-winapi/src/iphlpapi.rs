@@ -120,6 +120,8 @@ crate::soft_dispatch::soft_exports! {
     ("icmpsendecho2", handle_icmp_send_echo),
     ("icmpsendecho2ex", handle_icmp_send_echo),
     ("notifyroutechange2", handle_return_not_supported),
+    ("getperadapterinfo", handle_return_not_supported),
+    ("getunicastipaddresstable", handle_return_not_supported),
 }
 
 /// Dispatch an `IPHLPAPI.dll` / `NSI.dll` / `ICMP.dll` export by name.
