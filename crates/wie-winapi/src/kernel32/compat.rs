@@ -195,6 +195,14 @@ crate::soft_dispatch::soft_exports! {
     ("unsubscribefeaturestatechangenotification", zero),
     ("verifypackagefamilyname", no_current_application),
     ("verifypackagefullname", no_current_application),
+    ("copyfileexa", copy_file_ex_a),
+    ("deletevolumemountpointw", not_implemented),
+    ("fatalappexita", fatal_app_exit_a),
+    ("getbinarytypea", not_implemented),
+    ("getprofileintw", get_profile_int_w),
+    ("setfileattributesa", set_file_attributes_a),
+    ("setprocessdeppolicy", accept),
+    ("setthreaduilanguage", set_thread_ui_language),
 }
 
 /// `AppPolicyGetWindowingModel(processToken, policy *)`: ClassicDesktop (1).
@@ -215,6 +223,44 @@ fn is_process_critical(ctx: &mut HandlerContext<'_>) -> Answer {
     }
     write_u32(ctx.engine, out, 0)?;
     ctx.finish(1)
+}
+
+/// `BOOL CopyFileExA(lpExistingFileName, lpNewFileName, lpProgressRoutine, lpData, pbCancel, dwCopyFlags)`.
+fn copy_file_ex_a(ctx: &mut HandlerContext<'_>) -> Answer {
+    const COPY_FILE_FAIL_IF_EXISTS: u64 = 0x1;
+    let src_va = arg(ctx.engine, 0)?;
+    let dst_va = arg(ctx.engine, 1)?;
+    let flags = arg(ctx.engine, 5)?;
+    let src = read_ansi_lossy(ctx.engine, src_va, 4096)?;
+    let dst = read_ansi_lossy(ctx.engine, dst_va, 4096)?;
+    let ok = finish_copy_file(ctx.state, &src, &dst, flags & COPY_FILE_FAIL_IF_EXISTS != 0);
+    ctx.finish(ok)
+}
+
+/// `void FatalAppExitA(UINT uAction, LPCSTR lpMessageText)`: terminate process with exit code 1.
+fn fatal_app_exit_a(_ctx: &mut HandlerContext<'_>) -> Answer {
+    Err(crate::WinApiControlSignal::TerminateProcess { code: 1 }.into())
+}
+
+/// `UINT GetProfileIntW(LPCWSTR lpAppName, LPCWSTR lpKeyName, INT nDefault)`: returns `nDefault`.
+fn get_profile_int_w(ctx: &mut HandlerContext<'_>) -> Answer {
+    let default = arg(ctx.engine, 2)? & 0xffff_ffff;
+    ctx.finish(default)
+}
+
+/// `BOOL SetFileAttributesA(LPCSTR lpFileName, DWORD dwFileAttributes)`.
+fn set_file_attributes_a(ctx: &mut HandlerContext<'_>) -> Answer {
+    let path_va = arg(ctx.engine, 0)?;
+    if path_va == 0 {
+        return fail(ctx, ERROR_INVALID_PARAMETER);
+    }
+    ctx.finish(1)
+}
+
+/// `LANGID SetThreadUILanguage(LANGID LangId)`: returns en-US (0x0409) when 0, else echoes `LangId`.
+fn set_thread_ui_language(ctx: &mut HandlerContext<'_>) -> Answer {
+    let lang_id = arg(ctx.engine, 0)? & 0xffff;
+    ctx.finish(if lang_id == 0 { 0x0409 } else { lang_id })
 }
 
 /// Wine's `WCHAR *wine_get_dos_file_name(const char *)`, asked by its
@@ -743,12 +789,57 @@ fn open_file_not_implemented(ctx: &mut HandlerContext<'_>) -> Answer {
     ctx.finish(HFILE_ERROR)
 }
 
-/// `PVOID VirtualAlloc2(Process, BaseAddress, Size, AllocationType, PageProtection, ...)`:
-/// shares the first five arguments with `VirtualAllocEx`, except `Process == NULL`
-/// means the current process (`-1`).
+/// `PVOID VirtualAlloc2(Process, BaseAddress, Size, AllocationType, PageProtection, ExtendedParameters, ParameterCount)`:
+/// honors `MemExtendedParameterAddressRequirements` (`LowestStartingAddress`,
+/// `HighestEndingAddress`, `Alignment`) and placeholder flags when targeting
+/// the current process; falls back to `VirtualAllocEx` for cross-process calls.
 fn virtual_alloc_2(ctx: &mut HandlerContext<'_>) -> Answer {
-    if ctx.engine.read_rcx()? == 0 {
+    const MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS: u64 = 1;
+    let process = arg(ctx.engine, 0)?;
+    if process == 0 {
         ctx.engine.write_rcx(u64::MAX)?;
+    }
+    let addr = arg(ctx.engine, 1)?;
+    let size = arg(ctx.engine, 2)?;
+    let alloc_type = u32::try_from(arg(ctx.engine, 3)? & 0xffff_ffff).unwrap_or(0);
+    let protect = u32::try_from(arg(ctx.engine, 4)? & 0xffff_ffff).unwrap_or(0);
+    let ext_ptr = arg(ctx.engine, 5)?;
+    let ext_count = (arg(ctx.engine, 6)? & 0xffff_ffff).min(16);
+
+    let mut lowest = 0_u64;
+    let mut highest = 0_u64;
+    let mut alignment = 0_u64;
+    if ext_ptr != 0 {
+        for i in 0..ext_count {
+            let entry = ext_ptr.wrapping_add(i.saturating_mul(16));
+            let kind = read_u64(ctx.engine, entry)? & 0xff;
+            if kind == MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS {
+                let req_ptr = read_u64(ctx.engine, entry.wrapping_add(8))?;
+                if req_ptr != 0 {
+                    lowest = read_u64(ctx.engine, req_ptr)?;
+                    highest = read_u64(ctx.engine, req_ptr.wrapping_add(8))?;
+                    alignment = read_u64(ctx.engine, req_ptr.wrapping_add(16))?;
+                }
+            }
+        }
+    }
+
+    if (process == 0 || process == u64::MAX) && (lowest != 0 || highest != 0 || alignment != 0) {
+        let Some(size_usize) = usize::try_from(size).ok().filter(|&s| s != usize::MAX) else {
+            return fail(ctx, ERROR_INVALID_PARAMETER);
+        };
+        return match ctx.engine.virtual_alloc_with_requirements(
+            addr, size_usize, alloc_type, protect, lowest, highest, alignment,
+        ) {
+            Ok(base) => {
+                ctx.state.set_last_error(0);
+                ctx.finish(base)
+            }
+            Err(error) => {
+                let code = wie_cpu::win32_from_cpu_error(&error).unwrap_or(ERROR_INVALID_PARAMETER);
+                fail(ctx, code)
+            }
+        };
     }
     super::memory::handle_virtual_alloc_ex(ctx)
 }
@@ -868,11 +959,17 @@ fn get_write_watch(ctx: &mut HandlerContext<'_>) -> Answer {
 
 /// `PVOID MapViewOfFile3(FileMapping, Process, BaseAddress, Offset, ViewSize, AllocationType, PageProtection, ...)`.
 fn map_view_of_file_3(ctx: &mut HandlerContext<'_>) -> Answer {
+    const MEM_REPLACE_PLACEHOLDER: u64 = 0x4000;
+    const MEM_RELEASE: u32 = 0x8000;
     let mapping = arg(ctx.engine, 0)?;
     let base = arg(ctx.engine, 2)?;
     let offset = arg(ctx.engine, 3)?;
     let view_size = arg(ctx.engine, 4)?;
+    let alloc_type = arg(ctx.engine, 5)? & 0xffff_ffff;
     let page_prot = arg(ctx.engine, 6)? & 0xffff_ffff;
+    if alloc_type & MEM_REPLACE_PLACEHOLDER != 0 && base != 0 {
+        drop(ctx.engine.virtual_free(base, 0, MEM_RELEASE));
+    }
     // PAGE_READWRITE (0x04) / PAGE_EXECUTE_READWRITE (0x40) -> FILE_MAP_WRITE (2), else FILE_MAP_READ (4).
     let desired_access = if matches!(page_prot & 0xff, 0x04 | 0x40) {
         2

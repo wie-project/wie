@@ -568,6 +568,21 @@ pub trait CpuEngine: Send {
         Err(CpuError::Win32(120, "VirtualAlloc not implemented"))
     }
 
+    /// `VirtualAlloc2` with optional `MEM_ADDRESS_REQUIREMENTS` (`lowest`, `highest`, `alignment`).
+    #[allow(clippy::too_many_arguments)]
+    fn virtual_alloc_with_requirements(
+        &mut self,
+        addr: u64,
+        size: usize,
+        alloc_type: u32,
+        protect: u32,
+        _lowest: u64,
+        _highest: u64,
+        _alignment: u64,
+    ) -> Result<u64, CpuError> {
+        self.virtual_alloc(addr, size, alloc_type, protect)
+    }
+
     /// `VirtualFree` — decommit or release.
     ///
     /// # Errors
@@ -889,6 +904,20 @@ impl CpuEngine for Box<dyn CpuEngine> {
         protect: u32,
     ) -> Result<u64, CpuError> {
         (**self).virtual_alloc(addr, size, alloc_type, protect)
+    }
+    fn virtual_alloc_with_requirements(
+        &mut self,
+        addr: u64,
+        size: usize,
+        alloc_type: u32,
+        protect: u32,
+        lowest: u64,
+        highest: u64,
+        alignment: u64,
+    ) -> Result<u64, CpuError> {
+        (**self).virtual_alloc_with_requirements(
+            addr, size, alloc_type, protect, lowest, highest, alignment,
+        )
     }
     fn virtual_free(&mut self, addr: u64, size: usize, free_type: u32) -> Result<(), CpuError> {
         (**self).virtual_free(addr, size, free_type)

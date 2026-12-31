@@ -299,6 +299,21 @@ impl CpuEngine for IcedCpu {
         lock_wr(&self.mem).virtual_alloc(addr, size, alloc_type, protect)
     }
 
+    fn virtual_alloc_with_requirements(
+        &mut self,
+        addr: u64,
+        size: usize,
+        alloc_type: u32,
+        protect: u32,
+        lowest: u64,
+        highest: u64,
+        alignment: u64,
+    ) -> Result<u64, CpuError> {
+        lock_wr(&self.mem).virtual_alloc_with_requirements(
+            addr, size, alloc_type, protect, lowest, highest, alignment,
+        )
+    }
+
     fn virtual_free(&mut self, addr: u64, size: usize, free_type: u32) -> Result<(), CpuError> {
         lock_wr(&self.mem).virtual_free(addr, size, free_type, &mut |_, replace| replace())
     }

@@ -1965,11 +1965,29 @@ impl CpuEngine for VmCpu {
         alloc_type: u32,
         protect: u32,
     ) -> Result<u64, CpuError> {
+        self.virtual_alloc_with_requirements(addr, size, alloc_type, protect, 0, 0, 0)
+    }
+
+    fn virtual_alloc_with_requirements(
+        &mut self,
+        addr: u64,
+        size: usize,
+        alloc_type: u32,
+        protect: u32,
+        lowest: u64,
+        highest: u64,
+        alignment: u64,
+    ) -> Result<u64, CpuError> {
         let base = {
             let mem = Arc::clone(&self.mem);
-            lock_wr(&mem).virtual_alloc(addr, size, alloc_type, protect)?
+            lock_wr(&mem).virtual_alloc_with_requirements(
+                addr, size, alloc_type, protect, lowest, highest, alignment,
+            )?
         };
-        self.sync_usize(base, size)?;
+        const MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000;
+        if (alloc_type & MEM_RESERVE_PLACEHOLDER) == 0 {
+            self.sync_usize(base, size)?;
+        }
         Ok(base)
     }
 
@@ -1997,6 +2015,10 @@ impl CpuEngine for VmCpu {
         // VAD, and `GuestMemory` rejects a release that names a size (win32 87).
         // The extent is only needed here to resync the mirror, so it is read
         // from the VAD before the free drops it.
+        let was_placeholder = {
+            let mem = Arc::clone(&self.mem);
+            lock_rd(&mem).is_placeholder_at(addr)
+        };
         let extent = if size == 0 {
             usize::try_from(self.virtual_query(addr).region_size).unwrap_or(0x1000)
         } else {
@@ -2009,11 +2031,13 @@ impl CpuEngine for VmCpu {
             let mem = Arc::clone(&self.mem);
             lock_wr(&mem).virtual_free(addr, size, free_type, &mut self.pages_apart())?;
         }
-        self.sync_usize(addr, extent.max(0x1000))?;
-        // The bytes are gone, so every translation of them is a translation of
-        // something else now. After the free, so a refused one drops nothing.
-        if let Some((base, len)) = freed {
-            self.drop_if_code(base, len);
+        if !was_placeholder {
+            self.sync_usize(addr, extent.max(0x1000))?;
+            // The bytes are gone, so every translation of them is a translation of
+            // something else now. After the free, so a refused one drops nothing.
+            if let Some((base, len)) = freed {
+                self.drop_if_code(base, len);
+            }
         }
         Ok(())
     }

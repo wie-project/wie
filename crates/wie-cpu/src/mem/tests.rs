@@ -1970,3 +1970,70 @@ fn two_views_in_one_address_space_are_both_live() {
     mem.read(first, &mut seen).expect("the first view survives");
     assert_eq!(&seen, b"written through the first view");
 }
+
+#[test]
+fn placeholder_reserve_split_replace_coalesce_and_alignment() {
+    const MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000;
+    const MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000;
+    const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002;
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
+
+    let mut mem = GuestMemory::new();
+    let align = 0x40_0000_u64; // 4 MiB alignment
+    let base = mem
+        .virtual_alloc_with_requirements(
+            0,
+            0x30_0000,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            protect::PAGE_NOACCESS,
+            0,
+            0,
+            align,
+        )
+        .expect("reserve aligned placeholder");
+    assert_eq!(base % align, 0, "placeholder respects Alignment");
+
+    // Split middle 1 MiB slice out of the 3 MiB placeholder.
+    let mid = base + 0x10_0000;
+    mem.virtual_free(
+        mid,
+        0x10_0000,
+        MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+        &mut alone,
+    )
+    .expect("split placeholder");
+
+    // Replace middle placeholder with a real committed allocation and verify R/W.
+    let replaced = mem
+        .virtual_alloc(
+            mid,
+            0x10_0000,
+            MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+            protect::PAGE_READWRITE,
+        )
+        .expect("replace placeholder");
+    assert_eq!(replaced, mid);
+    mem.write(mid, b"subspace").expect("write replaced");
+    let mut buf = [0_u8; 8];
+    mem.read(mid, &mut buf).expect("read replaced");
+    assert_eq!(&buf, b"subspace");
+
+    // Turn middle allocation back into a placeholder, coalesce all three, and release.
+    mem.virtual_free(
+        mid,
+        0x10_0000,
+        MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+        &mut alone,
+    )
+    .expect("preserve back to placeholder");
+    mem.virtual_free(
+        base,
+        0x30_0000,
+        MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+        &mut alone,
+    )
+    .expect("coalesce placeholders");
+    mem.virtual_free(base, 0, MEM_RELEASE, &mut alone)
+        .expect("release coalesced placeholder");
+    assert_eq!(mem.virtual_query(base).state, MEM_FREE);
+}

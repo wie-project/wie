@@ -22,6 +22,14 @@ pub const MEM_RESERVE: u32 = 0x2000;
 pub const MEM_DECOMMIT: u32 = 0x4000;
 /// `MEM_RELEASE`
 pub const MEM_RELEASE: u32 = 0x8000;
+/// `MEM_COALESCE_PLACEHOLDERS` (with `MEM_RELEASE`)
+pub(super) const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
+/// `MEM_PRESERVE_PLACEHOLDER` (with `MEM_RELEASE`)
+pub(super) const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002;
+/// `MEM_REPLACE_PLACEHOLDER` (with `MEM_RESERVE` / `MapViewOfFile3`)
+pub(super) const MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000;
+/// `MEM_RESERVE_PLACEHOLDER` (with `MEM_RESERVE`)
+pub(super) const MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000;
 /// `MEM_FREE` (VirtualQuery state)
 pub const MEM_FREE: u32 = 0x1_0000;
 /// `MEM_PRIVATE`
@@ -200,27 +208,49 @@ impl VadTable {
         size: u64,
         first_busy_run: &dyn Fn(u64, u64) -> Option<(u64, u64)>,
     ) -> Option<u64> {
+        self.find_free_region_with_requirements(size, 0, 0, GUEST_ALLOC_GRANULARITY, first_busy_run)
+    }
+
+    /// Find a free guest VA span satisfying optional `MEM_ADDRESS_REQUIREMENTS`
+    /// (`lowest`, `highest`, and power-of-two `alignment`).
+    pub fn find_free_region_with_requirements(
+        &self,
+        size: u64,
+        lowest: u64,
+        highest: u64,
+        alignment: u64,
+        first_busy_run: &dyn Fn(u64, u64) -> Option<(u64, u64)>,
+    ) -> Option<u64> {
         if size == 0 || !size.is_multiple_of(GUEST_ALLOC_GRANULARITY) {
             return None;
         }
-        // Prefer high user-space similar to existing layout (0x7000_… region used
-        // by heaps); start just above 4 GiB to avoid low-VA PE defaults.
-        let mut addr = FREE_VA_SEARCH_START;
-        while addr.saturating_add(size) <= FREE_VA_SEARCH_END {
+        let align = if alignment == 0 {
+            GUEST_ALLOC_GRANULARITY
+        } else if alignment.is_power_of_two() {
+            alignment.max(GUEST_ALLOC_GRANULARITY)
+        } else {
+            return None;
+        };
+        let search_start = align_up(lowest.max(FREE_VA_SEARCH_START), align);
+        let search_end = if highest != 0 {
+            highest.saturating_add(1).min(FREE_VA_SEARCH_END)
+        } else {
+            FREE_VA_SEARCH_END
+        };
+        if search_start == 0 || search_start >= search_end {
+            return None;
+        }
+        let mut addr = search_start;
+        while addr.checked_add(size).is_some_and(|end| end <= search_end) {
             let end = addr.saturating_add(size);
             let vad_jump = self
                 .blocking_vad(addr, end)
-                .map(|node| align_up(node.end(), GUEST_ALLOC_GRANULARITY));
+                .map(|node| align_up(node.end(), align));
             let page_jump = first_busy_run(
                 addr >> super::backend::PAGE_SHIFT,
                 end >> super::backend::PAGE_SHIFT,
             )
-            .map(|(_, busy_end)| {
-                align_up(
-                    busy_end << super::backend::PAGE_SHIFT,
-                    GUEST_ALLOC_GRANULARITY,
-                )
-            });
+            .map(|(_, busy_end)| align_up(busy_end << super::backend::PAGE_SHIFT, align));
             let blocker = match (vad_jump, page_jump) {
                 (Some(vad_end), Some(page_end)) => Some(vad_end.max(page_end)),
                 (Some(one), None) | (None, Some(one)) => Some(one),
@@ -229,9 +259,11 @@ impl VadTable {
             let Some(next) = blocker else {
                 return Some(addr);
             };
-            // Always advance: a blocker that ends inside the granularity the
-            // probe started from must not stall the scan on the same address.
-            addr = next.max(addr.saturating_add(GUEST_ALLOC_GRANULARITY));
+            let stepped = next.max(addr.saturating_add(align));
+            if stepped <= addr {
+                return None;
+            }
+            addr = stepped;
         }
         None
     }
