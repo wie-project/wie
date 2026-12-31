@@ -732,6 +732,116 @@ pub(crate) fn fill_rect_surface(
 }
 
 /// Handles `GDI32.dll!BitBlt` — real 32-bpp SRCCOPY blit to window surfaces.
+/// Blits the source memory DC of `UpdateLayeredWindow` / `UpdateLayeredWindowIndirect`
+/// into `hwnd`'s window surface, updating position/size when provided and marking
+/// the surface dirty for presentation.
+pub(crate) fn update_layered_window_surface(
+    ctx: &mut HandlerContext<'_>,
+    hwnd_raw: u64,
+    ppt_dst: u64,
+    psize: u64,
+    hdc_src: u64,
+    ppt_src: u64,
+) -> Result<()> {
+    let hwnd = crate::handles::Hwnd::from(hwnd_raw);
+    let dst_pt = if ppt_dst != 0 {
+        Some((
+            crate::guest_memory::read_i32(ctx.engine, ppt_dst)?,
+            crate::guest_memory::read_i32(ctx.engine, ppt_dst.wrapping_add(4))?,
+        ))
+    } else {
+        None
+    };
+    let req_size = if psize != 0 {
+        let cx = crate::guest_memory::read_i32(ctx.engine, psize)?;
+        let cy = crate::guest_memory::read_i32(ctx.engine, psize.wrapping_add(4))?;
+        (cx > 0 && cy > 0).then_some((cx, cy))
+    } else {
+        None
+    };
+    let (src_x, src_y) = if ppt_src != 0 {
+        (
+            crate::guest_memory::read_i32(ctx.engine, ppt_src)?,
+            crate::guest_memory::read_i32(ctx.engine, ppt_src.wrapping_add(4))?,
+        )
+    } else {
+        (0, 0)
+    };
+
+    let mut win_size = req_size;
+    if let Some(window) = ctx
+        .state
+        .window_state()
+        .windows
+        .iter_mut()
+        .find(|w| w.handle == hwnd)
+    {
+        if let Some((x, y)) = dst_pt {
+            window.x = x;
+            window.y = y;
+        }
+        if let Some((w, h)) = req_size {
+            window.width = w;
+            window.height = h;
+        } else if window.width > 0 && window.height > 0 {
+            win_size = Some((window.width, window.height));
+        }
+    }
+
+    if hdc_src == 0 {
+        return Ok(());
+    }
+    let Some((src_va, src_stride, src_w, src_h, top_down)) = resolve_src_info(ctx.state, hdc_src)
+    else {
+        return Ok(());
+    };
+    let (width_i, height_i) = win_size.unwrap_or((src_w.max(0), src_h.max(0)));
+    if width_i <= 0 || height_i <= 0 {
+        return Ok(());
+    }
+    let width = width_i.cast_unsigned();
+    let height = height_i.cast_unsigned();
+    let Some((dx, dy, sx, sy, clip_w, clip_h)) = clip_blit_rect(
+        width_i, height_i, src_w, src_h, 0, 0, src_x, src_y, width_i, height_i,
+    ) else {
+        return Ok(());
+    };
+
+    ctx.state.ensure_surface(hwnd, width, height);
+    let copied = {
+        let (dest, dest_stride) = ctx
+            .state
+            .surface_mut(hwnd)
+            .map(|s| (&mut s.pixels[..], s.stride))
+            .unwrap_or((&mut [][..], 0));
+        if dest.is_empty() {
+            false
+        } else {
+            blit_row(
+                ctx.engine,
+                src_va,
+                src_stride,
+                sx,
+                sy,
+                src_h,
+                top_down,
+                dest,
+                dest_stride,
+                dx,
+                dy,
+                clip_w,
+                clip_h,
+            );
+            true
+        }
+    };
+    if copied {
+        ctx.state
+            .mark_dirty(hwnd, IRect::from_xywh(dx, dy, clip_w, clip_h));
+    }
+    Ok(())
+}
+
 pub fn handle_bit_blt(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
     let engine = &mut *ctx.engine;
     let state = &mut *ctx.state;

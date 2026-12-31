@@ -1704,9 +1704,8 @@ pub(crate) fn soft_handler(name: &str) -> Option<crate::soft_dispatch::SoftHandl
 
         "unhookwinevent" => stubs::handle_unhook_win_event,
 
-        "updatelayeredwindow" | "updatelayeredwindowindirect" => {
-            stubs::handle_update_layered_window
-        }
+        "updatelayeredwindow" => stubs::handle_update_layered_window,
+        "updatelayeredwindowindirect" => stubs::handle_update_layered_window_indirect,
 
         "childwindowfrompointex" => stubs::handle_child_window_from_point_ex,
         "windowfrompoint" => stubs::handle_window_from_point,

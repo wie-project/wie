@@ -2791,10 +2791,29 @@ pub fn handle_set_window_display_affinity(
 /// Handles `USER32.dll!UpdateLayeredWindow` — the pixels are not composited by
 /// the guest, so the update is accepted without effect.
 pub fn handle_update_layered_window(ctx: &mut HandlerContext<'_>) -> Result<WinApiHandlerResult> {
-    let _window_handle = ctx.engine.read_rcx()?;
-    let _screen_dc = ctx.engine.read_rdx()?;
-    let _destination = ctx.engine.read_r8()?;
-    let _source = ctx.engine.read_r9()?;
+    let hwnd = ctx.engine.read_rcx()?;
+    let ppt_dst = ctx.engine.read_r8()?;
+    let psize = ctx.engine.read_r9()?;
+    let hdc_src = crate::win64_args::arg(ctx.engine, 4)?;
+    let ppt_src = crate::win64_args::arg(ctx.engine, 5)?;
+    crate::gdi32::blit::update_layered_window_surface(ctx, hwnd, ppt_dst, psize, hdc_src, ppt_src)?;
+    ctx.finish(1)
+}
+
+/// Handles `USER32.dll!UpdateLayeredWindowIndirect(HWND, const UPDATELAYEREDWINDOWINFO *)`.
+pub fn handle_update_layered_window_indirect(
+    ctx: &mut HandlerContext<'_>,
+) -> Result<WinApiHandlerResult> {
+    let hwnd = ctx.engine.read_rcx()?;
+    let info_va = ctx.engine.read_rdx()?;
+    if info_va == 0 {
+        return ctx.finish(0);
+    }
+    let ppt_dst = crate::guest_memory::read_u64(ctx.engine, info_va.wrapping_add(16))?;
+    let psize = crate::guest_memory::read_u64(ctx.engine, info_va.wrapping_add(24))?;
+    let hdc_src = crate::guest_memory::read_u64(ctx.engine, info_va.wrapping_add(32))?;
+    let ppt_src = crate::guest_memory::read_u64(ctx.engine, info_va.wrapping_add(40))?;
+    crate::gdi32::blit::update_layered_window_surface(ctx, hwnd, ppt_dst, psize, hdc_src, ppt_src)?;
     ctx.finish(1)
 }
 
